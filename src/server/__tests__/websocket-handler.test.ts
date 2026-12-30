@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, mock, spyOn } from 'bun:test'
 import type { ServerWebSocket } from 'bun'
+import { EventEmitter } from 'node:events'
+import { PLAN_EXECUTION_CONTINUE_MESSAGE } from '../../constants/messages.js'
 import type { ExpertiseSelection } from '../../shared/expertise.js'
 import {
   __enqueueRuntimeTransitionForTests,
@@ -52,7 +54,11 @@ import { resetSettingsCache, setSessionSettingsCache } from '../../utils/setting
 import { clearGrokModelCatalogCache, getGrokModelCatalog } from '../../services/grokAuth/modelCatalog.js'
 import { hahaGrokOAuthService } from '../services/hahaGrokOAuthService.js'
 import { createResumableSocketHandler, parseResumeRequest } from '../ws/resumableStreams.js'
+import { submitImPermissionDecision, syncImPermissionState } from '../../../adapters/common/permission-sync.js'
+import { WsBridge } from '../../../adapters/common/ws-bridge.js'
 import { notificationPermissionResponse } from '../../../mobile/src/core/chatActions.js'
+import { ApprovalHandoff } from '../../../mobile/src/core/approvalHandoff.js'
+import { chatReducer, createChatState, parseServerEvent } from '../../../mobile/src/core/chat.js'
 import { SessionTransport, type SocketLike } from '../../../mobile/src/core/sessionTransport.js'
 import { decisionResponse } from '../../../mobile/src/ui/approvalData.js'
 
@@ -128,6 +134,21 @@ function deferred<T = void>() {
   const promise = new Promise<T>(done => { resolve = done })
   return { promise, resolve }
 }
+
+describe('WebSocket default provider selection', () => {
+  afterEach(() => mock.restore())
+
+  it('guards automatic fallback with the stale provider observed during lookup', async () => {
+    spyOn(ProviderService.prototype, 'listProviders').mockResolvedValue({
+      providers: [], providerOrder: [], activeId: 'removed-provider',
+    })
+    const changed = Object.assign(new Error('Provider changed'), { statusCode: 409 })
+    const activate = spyOn(ProviderService.prototype, 'activateOfficial').mockRejectedValue(changed)
+
+    await expect(getRuntimeSettings()).rejects.toBe(changed)
+    expect(activate).toHaveBeenCalledWith(undefined, undefined, 'removed-provider')
+  })
+})
 
 describe('WebSocket Grok catalog runtime selection', () => {
   afterEach(() => {
@@ -587,20 +608,23 @@ describe('WebSocket approval maintenance gate', () => {
       for (const ws of [first, second, unrelated]) ws.sent.length = 0
       migrationMaintenance.begin()
       const requestId = permissionType === 'tool' ? toolRequest.requestId : cuRequest.requestId
-      const decision = JSON.stringify(permissionType === 'tool' ? {
+      const decision = permissionType === 'tool' ? {
         type: 'permission_response', requestId, allowed: true,
         runtimeOverride: { providerId: null, modelId: 'claude-sonnet-5' },
       } : {
         type: 'computer_use_permission_response', requestId,
         response: { granted: [], denied: [], flags: { clipboardRead: false, clipboardWrite: false, systemKeyCombos: false }, userConsented: true },
-      })
-      for (const ws of [first, second]) handleWebSocket.message(ws, decision)
+      }
+      handleWebSocket.message(first, JSON.stringify(decision))
+      handleWebSocket.message(second, JSON.stringify({ ...decision, inputAttemptId: 'second' }))
       await flushMicrotasks(30)
       const error = {
         type: 'error', code: 'MIGRATION_IN_PROGRESS', message: 'Data migration is in progress',
         requestId, permissionType, approvalOutcome: 'rejected',
       }
-      for (const ws of [first, second]) expect(ws.sent.map(payload => JSON.parse(payload))).toEqual([error, error])
+      for (const ws of [first, second]) expect(ws.sent.map(payload => JSON.parse(payload))).toEqual([
+        error, { ...error, inputAttemptId: 'second' },
+      ])
       expect(unrelated.sent).toEqual([])
       expect(conversationService.getPendingPermissionRequests(sessionId)).toEqual([toolRequest])
       expect(computerUseApprovalService.getPendingRequests(sessionId)).toEqual([cuRequest])
@@ -611,7 +635,7 @@ describe('WebSocket approval maintenance gate', () => {
         handleWebSocket.message(ws, JSON.stringify({ type: 'sync_state' }))
         expect(ws.sent.map(payload => JSON.parse(payload))).toEqual([
           { type: 'input_turn_snapshot', messageUuids: [] },
-          { type: 'permission_request', ...toolRequest },
+          { type: 'permission_request', ...toolRequest, ...(permissionType === 'tool' && { rejectedInputAttemptIds: ['second'] }) },
           { type: 'computer_use_permission_request', requestId: cuRequest.requestId, request: cuRequest },
           { type: 'permission_requests_snapshot', toolRequestIds: [toolRequest.requestId], computerUseRequestIds: [cuRequest.requestId], turnActive: true },
           { type: 'session_state', turnState: 'running', activeBackgroundTaskIds: [] },
@@ -671,7 +695,7 @@ describe('WebSocket approval maintenance gate', () => {
     if (active) __markActiveTurnForTests(sessionId)
     sender.sent.length = peer.sent.length = 0
     migrationMaintenance.begin()
-    const prompt = { type: 'user_message', content: 'Draft', clientMessageId: 'draft-1' }
+    const prompt = { type: 'user_message', content: 'Draft', clientMessageId: 'draft-1', inputAttemptId: 'approval-only' }
     handleWebSocket.message(sender, JSON.stringify(prompt))
     for (const fields of [{ clientMessageId: 'invalid id' }, { guideId: 'guide' }, { content: '/clear' }]) {
       handleWebSocket.message(sender, JSON.stringify({ ...prompt, ...fields }))
@@ -1216,11 +1240,17 @@ describe('WebSocket handler session isolation', () => {
     })
   })
 
-  it.each(['worker', 'lead'])('blocks ambiguous actions and keeps a colliding request through partial settlement (%s and worker)', async owner => {
+  it.each([
+    ['worker', 'first'],
+    ['lead', 'first'],
+    ['worker', 'second'],
+    ['lead', 'second'],
+  ] as const)('blocks ambiguous actions and keeps a colliding request through partial settlement (%s and worker, %s cancelled first)', async (owner, cancelled) => {
     const sessionId = crypto.randomUUID()
     const ws = makeClientSocket(sessionId)
-    const sessions = (conversationService as any).sessions
-    const owners = [owner === 'lead' ? sessionId : crypto.randomUUID(), crypto.randomUUID()]
+    const peer = makeClientSocket(sessionId)
+    const sessions = (conversationService as unknown as { sessions: Map<string, unknown> }).sessions
+    const owners = [owner === 'lead' ? sessionId : crypto.randomUUID(), crypto.randomUUID()] as const
     const send = mock(() => 1)
     const prepare = spyOn(conversationService, 'materializePermissionAttachments').mockResolvedValue([])
     const raw = JSON.stringify({
@@ -1241,6 +1271,7 @@ describe('WebSocket handler session isolation', () => {
     sessions.set(sessionId, fixture())
     try {
       handleWebSocket.open(ws)
+      handleWebSocket.open(peer)
       owners.forEach((id, index) => {
         if (id !== sessionId) {
           sessions.set(id, {
@@ -1249,24 +1280,51 @@ describe('WebSocket handler session isolation', () => {
         }
         conversationService.handleSdkPayload(id, raw)
       })
-      expect(messages('permission_request').at(-1)).toMatchObject({ agentId: 'sam@second', submitting: true })
-      for (const frame of messages('permission_request')) {
+      const requests = messages('permission_request')
+      expect(requests).toHaveLength(2)
+      expect(requests[0].requestInstanceId).not.toBe(requests[1].requestInstanceId)
+      expect(requests.at(-1)).toMatchObject({ agentId: 'sam@second', submitting: true })
+      for (const frame of requests) {
         handleWebSocket.message(ws, JSON.stringify({ ...JSON.parse(answer), requestInstanceId: frame.requestInstanceId }))
       }
       handleWebSocket.message(ws, answer)
       const cancel = JSON.stringify({ type: 'control_cancel_request', request_id: 'shared' })
-      conversationService.handleSdkPayload(owners[0]!, cancel)
+      const first = cancelled === 'first' ? 0 : 1
+      const last = first === 0 ? 1 : 0
+      conversationService.handleSdkPayload(owners[first], cancel)
       expect(messages('permission_resolved')).toHaveLength(0)
       handleWebSocket.message(ws, JSON.stringify({ type: 'sync_state' }))
-      expect(messages('permission_request').at(-1)).toMatchObject({ agentId: 'sam@second', submitting: true })
+      const remaining = messages('permission_request').at(-1)
+      expect(remaining.requestInstanceId).toBe(requests[last].requestInstanceId)
+      expect(remaining.agentId).toBe(requests[last].agentId)
+      expect(remaining.submitting).toBe(true)
       handleWebSocket.message(ws, answer)
       await flushMicrotasks()
       expect(prepare).not.toHaveBeenCalled()
       expect(send).not.toHaveBeenCalled()
-      conversationService.handleSdkPayload(owners[1]!, cancel)
+      conversationService.handleSdkPayload(sessionId, JSON.stringify({
+        type: 'control_request', request_id: 'independent', request: { subtype: 'can_use_tool', tool_name: 'Read', input: {} },
+      }))
+      conversationService.handleSdkPayload(owners[last], cancel)
       expect(messages('permission_resolved')).toEqual([expect.objectContaining({
-        requestId: 'shared', requestInstanceId: messages('permission_request').at(-1).requestInstanceId,
+        requestId: 'shared', requestInstanceId: remaining.requestInstanceId,
       })])
+      for (const client of [ws, peer]) {
+        const handoff = new ApprovalHandoff(crypto.randomUUID(), sessionId)
+        let state = createChatState(sessionId)
+        let independentPrompts = 0
+        try {
+          for (const raw of client.sent) {
+            const event = parseServerEvent(JSON.parse(raw))
+            if (event?.type === 'permission_request' && event.requestId === 'independent') independentPrompts++
+            if (event && handoff.observe(event)) state = chatReducer(state, event)
+          }
+          expect(independentPrompts).toBe(1)
+          expect(state.permissions.map(request => request.requestId)).toEqual(['independent'])
+        } finally {
+          handoff.dispose()
+        }
+      }
     } finally {
       for (const id of [sessionId, ...owners]) sessions.delete(id)
     }
@@ -1681,7 +1739,7 @@ describe('WebSocket handler session isolation', () => {
     handleWebSocket.open(second)
 
     expect(second.sent.map((payload) => JSON.parse(payload))).toEqual([
-      { type: 'connected', sessionId, stopTurnId: null, teamStopApproval: true },
+      { type: 'connected', sessionId, stopTurnId: null, teamStopApproval: true, inputAttemptIds: true },
       { type: 'input_turn_snapshot', messageUuids: [] },
       {
         type: 'computer_use_permission_request',
@@ -5663,7 +5721,7 @@ describe('WebSocket handler session isolation', () => {
     const image = Promise.withResolvers<never>()
     spyOn(conversationService, 'materializePermissionAttachments').mockResolvedValue([]).mockReturnValueOnce(image.promise)
     const answer = {
-      type: 'permission_response', requestId: 'q', allowed: true, attachmentAttemptId: 'upload-1',
+      type: 'permission_response', requestId: 'q', allowed: true, attachmentAttemptId: 'upload-1', inputAttemptId: 'answer-1',
       attachments: [{ type: 'image', name: 'blue.png', data: 'data:image/png;base64,YQ==' }],
     }
     const sync = () => {
@@ -5677,14 +5735,17 @@ describe('WebSocket handler session isolation', () => {
       image.reject(new Error('image failed while disconnected'))
       await flushMicrotasks()
       expect(sync()).toMatchObject({ requestId: 'q', rejectedAttachmentAttemptId: 'upload-1' })
-      expect(JSON.parse(first.sent.at(-1)!)).toMatchObject({ approvalOutcome: 'rejected', attachmentAttemptId: 'upload-1' })
+      expect(JSON.parse(first.sent.at(-1)!)).toMatchObject({
+        approvalOutcome: 'rejected', attachmentAttemptId: 'upload-1', inputAttemptId: 'answer-1',
+      })
       expect(sync().rejectedAttachmentAttemptId).toBe('upload-1')
       expect(send).not.toHaveBeenCalled()
       requests.set('q', { ...question, input: {} })
       expect(sync().rejectedAttachmentAttemptId).toBeNull()
       requests.set('q', question)
-      handleWebSocket.message(next, JSON.stringify({ ...answer, attachmentAttemptId: 'upload-2' }))
+      handleWebSocket.message(next, JSON.stringify({ ...answer, attachmentAttemptId: 'upload-2', inputAttemptId: 'answer-2' }))
       await flushMicrotasks()
+      expect(JSON.parse(next.sent.at(-1)!)).toMatchObject({ approvalOutcome: 'uncertain', inputAttemptId: 'answer-2' })
       expect(sync()).toMatchObject({ submitting: true, rejectedAttachmentAttemptId: null })
       expect(send).toHaveBeenCalledTimes(1)
     } finally {
@@ -6194,13 +6255,14 @@ describe('WebSocket handler session isolation', () => {
     handleWebSocket.message(ws, JSON.stringify({
       type: 'permission_response',
       requestId: 'side-plan-approval',
+      inputAttemptId: 'side-attempt',
       allowed: true,
       runtimeOverride: { providerId: 'deleted-provider', modelId: 'old-model' },
     }))
     await flushMicrotasks()
 
     expect(ws.sent.map(payload => JSON.parse(payload))).toContainEqual(expect.objectContaining({
-      type: 'error', code: 'SIDE_CHAT_RUNTIME_RESTART_UNAVAILABLE',
+      type: 'error', code: 'SIDE_CHAT_RUNTIME_RESTART_UNAVAILABLE', inputAttemptId: 'side-attempt',
     }))
     expect(listProviders).not.toHaveBeenCalled()
     expect(setModel).not.toHaveBeenCalled()
@@ -6266,6 +6328,50 @@ describe('WebSocket handler session isolation', () => {
   function emitPlanInterruption(sdk: ReturnType<typeof makeSdkSocket>) {
     for (const frame of interruptedPlanFrames()) handleWebSocket.message(sdk, JSON.stringify(frame))
   }
+
+  it.each(['automatic', 'legacy human', 'numbered human', 'ordinary'] as const)(
+    'sends one SDK turn with trusted plan provenance after restart (%s)', async source => {
+      const f = openPlanApproval()
+      f.send.mockRestore()
+      const content = source === 'ordinary' ? 'Review only.' : PLAN_EXECUTION_CONTINUE_MESSAGE
+      try {
+        handleWebSocket.message(f.client, JSON.stringify(f.decision))
+        await flushMicrotasks(50)
+        expect(f.sdkSend).toHaveBeenCalledTimes(2)
+        if (source !== 'automatic') {
+          handleWebSocket.message(f.client, JSON.stringify({
+            type: 'user_message', content,
+            ...(source !== 'legacy human' && { clientMessageId: 'manual', planExecution: true }),
+          }))
+        }
+        emitPlanInterruption(f.sdk)
+        await migrationMaintenance.drain()
+        expect(f.start).toHaveBeenCalledTimes(1)
+        expect(f.start.mock.calls[0]?.[3]?.resumeInterruptedTurn).toBe(false)
+
+        // The follow-up waits for the replacement SDK. A late result, a
+        // duplicate approval and reconnect must not enqueue another copy.
+        const sdk = makeSdkSocket(f.sessionId, 'replacement')
+        Object.assign(f.sessions.get(f.sessionId)!, { sdkToken: 'replacement' })
+        const send = spyOn(sdk, 'send').mockReturnValue(1)
+        handleWebSocket.open(sdk)
+        handleWebSocket.message(f.sdk, JSON.stringify(interruptedPlanFrames()[1]))
+        expect(f.sdk.close).toHaveBeenCalledWith(4003, 'Stale SDK token')
+        handleWebSocket.message(f.client, JSON.stringify(f.decision))
+        await migrationMaintenance.drain()
+        handleWebSocket.close(sdk, 1006, 'detached')
+        handleWebSocket.open(sdk)
+        expect(f.start).toHaveBeenCalledTimes(1)
+        expect(send.mock.calls.map(([line]) => JSON.parse(String(line)))).toEqual([{
+          type: 'user', uuid: expect.any(String), parent_tool_use_id: null, session_id: '',
+          message: { role: 'user', content: [{ type: 'text', text: content }] },
+          ...(source !== 'ordinary' && { planExecution: source === 'automatic' }),
+        }])
+      } finally {
+        f.dispose()
+      }
+    },
+  )
 
   it.each(['dropped interrupt', 'ordinary success', 'replayed text', 'child result', 'timeout'] as const)(
     'does not auto-continue an approved plan after %s', async outcome => {
@@ -6982,6 +7088,242 @@ describe('WebSocket handler session isolation', () => {
     expect(replay.map(frame => frame.submitting)).toEqual([true, undefined])
     handleWebSocket.message(second, deny)
     expect(respond.mock.calls.map(call => call[2])).toEqual([true, false])
+  })
+
+  it('correlates a dropped SDK answer to the submitting attempt across clients', async () => {
+    const sessionId = crypto.randomUUID()
+    const first = makeClientSocket(sessionId)
+    const second = makeClientSocket(sessionId)
+    spyOn(conversationService, 'getPendingPermissionToolName').mockReturnValue('Read')
+    const respond = spyOn(conversationService, 'respondToPermission').mockReturnValue(false)
+    handleWebSocket.open(first)
+    handleWebSocket.open(second)
+    const decision = { type: 'permission_response', requestId: 'request', allowed: false, inputAttemptId: 'submission-1' }
+    handleWebSocket.message(first, JSON.stringify(decision))
+    await migrationMaintenance.drain()
+    expect(respond).toHaveBeenCalledTimes(1)
+    for (const ws of [first, second]) expect(JSON.parse(ws.sent.at(-1)!)).toMatchObject({
+      type: 'error', requestId: 'request', code: 'PERMISSION_RESPONSE_DROPPED',
+      approvalOutcome: 'rejected', inputAttemptId: 'submission-1',
+    })
+    handleWebSocket.message(first, JSON.stringify({ ...decision, inputAttemptId: 'bad id' }))
+    expect(JSON.parse(first.sent.at(-1)!)).not.toHaveProperty('inputAttemptId')
+  })
+
+  it('rejects both numbered decisions coalesced behind a refused plan without a second SDK response', async () => {
+    const sessionId = crypto.randomUUID()
+    const first = makeClientSocket(sessionId)
+    const second = makeClientSocket(sessionId)
+    spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue(null)
+    spyOn(conversationService, 'getPendingPermissionToolName').mockReturnValue('ExitPlanMode')
+    const respond = spyOn(conversationService, 'respondToPermission')
+    handleWebSocket.open(first)
+    handleWebSocket.open(second)
+    const message = { type: 'permission_response', requestId: 'invalid', allowed: true, runtimeOverride: { providerId: null, modelId: ' ' } }
+    for (const [ws, inputAttemptId] of [[first, 'one'], [second, 'two']] as const) {
+      handleWebSocket.message(ws, JSON.stringify({ ...message, inputAttemptId }))
+    }
+    await migrationMaintenance.drain()
+    expect(respond).not.toHaveBeenCalled()
+    for (const [ws, inputAttemptId] of [[first, 'one'], [second, 'two']] as const) {
+      expect(ws.sent.map(raw => JSON.parse(raw))).toContainEqual(expect.objectContaining({
+        type: 'error', requestId: 'invalid', approvalOutcome: 'rejected', inputAttemptId,
+      }))
+    }
+  })
+
+  it('reconciles coalesced plan refusals across socket replacement without reusing the receipt for another request', async () => {
+    const sessionId = crypto.randomUUID()
+    const first = makeClientSocket(sessionId)
+    const second = makeClientSocket(sessionId)
+    const resumed = makeClientSocket(sessionId)
+    const pending = { requestId: 'same', toolName: 'ExitPlanMode', input: {} }
+    spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue(null)
+    spyOn(conversationService, 'getPendingPermissionToolName').mockReturnValue('ExitPlanMode')
+    spyOn(conversationService, 'getPendingPermissionRequests').mockReturnValue([pending])
+    const respond = spyOn(conversationService, 'respondToPermission')
+    handleWebSocket.open(first)
+    handleWebSocket.open(second)
+    const message = { type: 'permission_response', requestId: 'same', allowed: true, runtimeOverride: { providerId: null, modelId: ' ' } }
+    handleWebSocket.message(first, JSON.stringify({ ...message, inputAttemptId: 'first' }))
+    handleWebSocket.message(second, JSON.stringify({ ...message, inputAttemptId: 'second' }))
+    handleWebSocket.close(second, 1006, 'reconnecting')
+    handleWebSocket.open(resumed)
+    await migrationMaintenance.drain()
+    expect(respond).not.toHaveBeenCalled()
+    expect(resumed.sent.map(raw => JSON.parse(raw))).toContainEqual(expect.objectContaining({
+      type: 'error', requestId: 'same', approvalOutcome: 'rejected', rejectedInputAttemptIds: ['first', 'second'],
+    }))
+    const replay = () => {
+      resumed.sent.length = 0
+      handleWebSocket.message(resumed, JSON.stringify({ type: 'sync_state' }))
+      return resumed.sent.map(raw => JSON.parse(raw)).find(frame => frame.type === 'permission_request')
+    }
+    expect(replay()).toMatchObject({ requestId: 'same', rejectedInputAttemptIds: ['first', 'second'] })
+    handleWebSocket.message(first, JSON.stringify({ ...message, inputAttemptId: 'retry' }))
+    const submitting = replay()
+    expect(submitting.submitting).toBe(true)
+    expect(submitting).not.toHaveProperty('rejectedInputAttemptIds')
+    await migrationMaintenance.drain()
+    expect(replay().rejectedInputAttemptIds).toEqual(['first', 'second', 'retry'])
+    pending.input = {}
+    expect(replay()).not.toHaveProperty('rejectedInputAttemptIds')
+  })
+
+  it('unlocks a disconnected IM approval through the bridge once and ignores late refusals on retry', async () => {
+    class Peer extends EventEmitter {
+      readyState = 1
+      sent: string[] = []
+      send(raw: string) { this.sent.push(raw) }
+      close(code: number) {
+        this.readyState = 3
+        this.emit('close', code, 'fixture')
+      }
+      async receive(...frames: string[]) {
+        for (const frame of frames) this.emit('message', frame)
+        // The bridge delivers through a per-chat promise chain.
+        await new Promise<void>(resolve => setImmediate(resolve))
+      }
+    }
+    const sockets: { default: () => Peer } = await import(Bun.resolveSync('ws', import.meta.dir + '/../../../adapters/common'))
+    const transport = spyOn(sockets, 'default')
+    Object.assign(transport, { OPEN: 1, CLOSED: 3 })
+    const f = openPlanApproval()
+    const bridge = new WsBridge('fixture://offline', 'test', 'fixture-token')
+    const pending = new Map<string, Set<string>>()
+    const submittingPermissions = new Map<string, Set<string>>()
+    const runtime = { state: 'idle' as const, pendingPermissionCount: 0 }
+    const submit = () => submitImPermissionDecision(
+      'chat', { requestId: f.requestId, allowed: false }, pending.get('chat'), submittingPermissions, bridge,
+    )
+    const connect = async () => {
+      const peer = new Peer()
+      transport.mockImplementationOnce(() => peer)
+      const client = makeClientSocket(f.sessionId)
+      bridge.connectSession('chat', f.sessionId)
+      bridge.onServerMessage('chat', message => syncImPermissionState('chat', message, runtime, pending, {
+        submittingPermissions, requestSyncState: id => bridge.requestSyncState(id),
+      }))
+      handleWebSocket.open(client)
+      await peer.receive(...client.sent)
+      return { peer, client }
+    }
+    try {
+      const first = await connect()
+      const instance = f.frames().find(frame => frame.type === 'permission_request').requestInstanceId
+      expect(instance).toBeString()
+      handleWebSocket.message(f.client, JSON.stringify({
+        ...f.decision, inputAttemptId: 'desktop', runtimeOverride: { providerId: null, modelId: ' ' },
+      }))
+      expect(submit()).toBe('sent')
+      const original = JSON.parse(first.peer.sent[0]!)
+      expect(original).toMatchObject({ type: 'permission_response', requestId: f.requestId, requestInstanceId: instance })
+      expect(original.inputAttemptId).toMatch(/^[\w-]{1,128}$/)
+      handleWebSocket.message(first.client, first.peer.sent[0]!)
+      handleWebSocket.close(first.client, 1006, 'lost receipt')
+      first.peer.close(1006)
+      await migrationMaintenance.drain()
+      const refusal = f.client.sent.find(raw => JSON.parse(raw).type === 'error')!
+      expect(JSON.parse(refusal)).toMatchObject({
+        approvalOutcome: 'rejected', requestInstanceId: instance, rejectedInputAttemptIds: ['desktop', original.inputAttemptId],
+      })
+      expect(submit()).toBe('submitting')
+      const { peer, client } = await connect()
+      const replay = client.sent.find(raw => JSON.parse(raw).type === 'permission_request')!
+      expect(JSON.parse(replay)).toMatchObject({
+        requestInstanceId: instance, rejectedInputAttemptIds: ['desktop', original.inputAttemptId],
+      })
+      expect(peer.sent).toEqual([])
+      expect(f.sdkSend).not.toHaveBeenCalled()
+      expect(submit()).toBe('sent')
+      const retry = JSON.parse(peer.sent[0]!)
+      expect(retry.inputAttemptId).toBeString()
+      expect(retry.inputAttemptId).not.toBe(original.inputAttemptId)
+      expect(retry.requestInstanceId).toBe(instance)
+      await peer.receive(refusal, replay)
+      expect(submit()).toBe('submitting')
+      expect(peer.sent).toHaveLength(1)
+      client.sent.length = 0
+      handleWebSocket.message(client, peer.sent[0]!)
+      await peer.receive(...client.sent)
+      expect(f.sdkSend).toHaveBeenCalledTimes(1)
+      expect(submit()).toBe('not_pending')
+      expect(submittingPermissions.size).toBe(0)
+    } finally {
+      bridge.destroy()
+      transport.mockRestore()
+      f.dispose()
+    }
+  })
+
+  it('replays a direct plan refusal and never forwards the refused attempt after SDK reconnect', async () => {
+    const f = openPlanApproval()
+    try {
+      const instance = f.frames().find(frame => frame.type === 'permission_request').requestInstanceId
+      const answer = {
+        type: 'permission_response', requestId: f.requestId, requestInstanceId: instance,
+        allowed: true, inputAttemptId: 'dropped',
+      }
+      handleWebSocket.close(f.sdk, 1006, 'offline')
+      handleWebSocket.message(f.client, JSON.stringify(answer))
+      await migrationMaintenance.drain()
+      const resumed = makeClientSocket(f.sessionId)
+      handleWebSocket.open(resumed)
+      expect(resumed.sent.map(raw => JSON.parse(raw))).toContainEqual(expect.objectContaining({
+        type: 'permission_request', requestInstanceId: instance, rejectedInputAttemptIds: ['dropped'],
+      }))
+      handleWebSocket.open(f.sdk)
+      handleWebSocket.message(resumed, JSON.stringify(answer))
+      expect(f.sdkSend).not.toHaveBeenCalled()
+      handleWebSocket.message(resumed, JSON.stringify({ ...answer, allowed: false, inputAttemptId: 'fresh' }))
+      expect(f.sdkSend).toHaveBeenCalledTimes(1)
+      expect(JSON.parse(String(f.sdkSend.mock.calls[0]![0])).response.response.behavior).toBe('deny')
+    } finally {
+      f.dispose()
+    }
+  })
+
+  it('keeps a replacement plan actionable while an earlier instance is queued for a model switch', async () => {
+    const sessionId = crypto.randomUUID()
+    const ws = makeClientSocket(sessionId)
+    const pending = { requestId: 'same', requestInstanceId: 'first', toolName: 'ExitPlanMode', input: {} }
+    spyOn(conversationService, 'getPendingPermissionToolName').mockImplementation((_id, _requestId, instance) =>
+      instance === undefined || instance === pending.requestInstanceId ? pending.toolName : undefined)
+    spyOn(conversationService, 'getPendingPermissionRequests').mockReturnValue([pending])
+    spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue(null)
+    const respond = spyOn(conversationService, 'respondToPermission').mockReturnValue(false)
+    const barrier = deferred()
+    void __enqueueRuntimeTransitionForTests(sessionId, barrier.promise)
+    handleWebSocket.open(ws)
+    try {
+      handleWebSocket.message(ws, JSON.stringify({
+        type: 'permission_response', requestId: 'same', requestInstanceId: 'first', allowed: true,
+        inputAttemptId: 'old', runtimeOverride: { providerId: null, modelId: ' ' },
+      }))
+      pending.requestInstanceId = 'replacement'
+      pending.input = {}
+      ws.sent.length = 0
+      handleWebSocket.message(ws, JSON.stringify({ type: 'sync_state' }))
+      handleWebSocket.message(ws, JSON.stringify({
+        type: 'permission_response', requestId: 'same', requestInstanceId: 'replacement',
+        allowed: false, inputAttemptId: 'new',
+      }))
+    } finally {
+      barrier.resolve()
+      await __enqueueRuntimeTransitionForTests(sessionId, Promise.resolve())
+    }
+    const frames = ws.sent.map(raw => JSON.parse(raw))
+    expect(respond.mock.calls.map(call => call[2])).toEqual([false])
+    expect(frames.find(frame => frame.type === 'permission_request')?.submitting).toBeUndefined()
+    expect(frames.filter(frame => frame.type === 'error')).toEqual([expect.objectContaining({
+      code: 'PERMISSION_RESPONSE_DROPPED', requestInstanceId: 'replacement', inputAttemptId: 'new',
+    })])
+    pending.requestInstanceId = 'third'
+    ws.sent.length = 0
+    handleWebSocket.message(ws, JSON.stringify({ type: 'sync_state' }))
+    const third = ws.sent.map(raw => JSON.parse(raw)).find(frame => frame.type === 'permission_request')
+    expect(third.requestInstanceId).toBe('third')
+    expect(third).not.toHaveProperty('rejectedInputAttemptIds')
   })
 
   it('releases every submitting client after a definite plan approval rejection', async () => {

@@ -2,16 +2,18 @@ import { createHash, randomUUID } from 'node:crypto'
 import { realpath } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
 import {
-  matchesTicket, type HandoffKey, type HandoffSubmission, type HandoffTicket,
+  handoffFileVersion, handoffLineCount, matchesTicket, maxHandoffHistoryPages,
+  type HandoffKey, type HandoffSubmission, type HandoffTarget, type HandoffTicket,
   type PrepareHandoff, type WorkspaceHandoff,
 } from '../../shared/workspaceHandoff.js'
+import { HISTORY_SCAN_BYTES } from './boundedSessionHistory.js'
 import { conversationService } from './conversationService.js'
 import { remoteHostIdentity } from './remoteHostDiagnostics.js'
 import { pinDirectory, readRuntimeFile, runtimeHistoryScope, type RuntimeDirectory } from './runtimeFileHistoryFiles.js'
 import { sessionService } from './sessionService.js'
 import { normalizeDriveRootPathForPlatform } from './windowsDrivePath.js'
 import { WorkspaceGitReviewService } from './workspaceGitReviewService.js'
-import { isProtectedDownloadPath } from './workspaceService.js'
+import { isProtectedDownloadPath, workspaceTextPreview } from './workspaceService.js'
 
 const lifetime = 5 * 60_000
 const capacity = 32
@@ -33,9 +35,31 @@ async function session(id: string): Promise<Session | null> {
 }
 
 async function hasMessage(id: string, messageId: string, signal: AbortSignal) {
-  const { messages } = await sessionService.getSessionHistoryPage(id, { signal, projectContext: false, mediaRefs: true })
-  return messages.some(message => message.id === messageId && !message.isSidechain &&
-    !message.parentToolUseId && (message.type === 'user' || message.type === 'assistant'))
+  const seen = new Set<string>()
+  let cursor: string | undefined
+  let sourceVersion: string | undefined
+  let scanned = 0
+  while (!signal.aborted && seen.size < maxHandoffHistoryPages && scanned < HISTORY_SCAN_BYTES) {
+    const { messages, page } = await sessionService.getSessionHistoryPage(id, {
+      cursor, signal, projectContext: false, mediaRefs: true,
+    })
+    sourceVersion ??= page.sourceVersion
+    if (signal.aborted || page.sourceVersion !== sourceVersion) return false
+    const message = messages.find(row => row.id === messageId)
+    if (message) {
+      if (message.isSidechain || message.parentToolUseId || message.type === 'system') return false
+      const { content } = message
+      if (typeof content === 'string') return (message.type === 'user' || message.type === 'assistant') && !!content.trim()
+      // Only a sibling text block renders as a chat row. Text nested in a result belongs to the tool.
+      return Array.isArray(content) && content.some(block =>
+        block?.type === 'text' && typeof block.text === 'string' && block.text.trim())
+    }
+    if (!page.nextCursor || seen.has(page.nextCursor)) return false
+    cursor = page.nextCursor
+    seen.add(cursor)
+    scanned += page.scannedBytes
+  }
+  return false
 }
 
 async function reviewSnapshot(id: string, root: string) {
@@ -47,17 +71,20 @@ async function reviewSnapshot(id: string, root: string) {
   return revision.viewRevision ?? revision.snapshot
 }
 
-async function fileVersion(root: RuntimeDirectory, path: string, line: number) {
+async function fileVersion(root: RuntimeDirectory, target: Extract<HandoffTarget, { kind: 'file' }>) {
+  const { path, line } = target
   if (isProtectedDownloadPath(join(root.path, path)) || runtimeHistoryScope(root.path, 'workspace').relativePath(path) !== path) return
   // The bounded reader pins every directory and rejects links, binary data and replaced files.
   const bytes = await readRuntimeFile(root, path)
   if (!bytes) return
-  let offset = 0
-  for (let current = 1; current < line; current++) {
-    offset = bytes.indexOf(10, offset) + 1
-    if (!offset || offset >= 1024 * 1024) return
+  const preview = workspaceTextPreview(bytes)
+  if (line > handoffLineCount(preview.content)) return
+  const version = preview.version ?? createHash('sha256').update(bytes).digest('hex')
+  if (target.version !== undefined && target.version !== version) {
+    // Older previews only supplied the displayed text and total byte count.
+    if (!preview.truncated || target.version !== await handoffFileVersion(preview.content, bytes.length)) return
   }
-  return createHash('sha256').update(bytes).digest('hex')
+  return version
 }
 
 /** One instance per running host. No transcript, file contents or credentials are retained. */
@@ -154,8 +181,12 @@ export class WorkspaceHandoffService {
     if (target.kind === 'message' && !await this.deps.hasMessage(sessionId, target.messageId, signal)) return false
     if (target.kind === 'review' && target.snapshot !== await this.deps.reviewSnapshot(sessionId, root.path)) return false
     if (target.kind === 'file') {
-      const version = await fileVersion(root, target.path, target.line)
+      const version = await fileVersion(root, target)
       if (!version || (entry.fileVersion && version !== entry.fileVersion)) return false
+      if (target.version !== undefined && target.version !== version) {
+        // Upgrade a verified legacy preview before publishing it to the desktop.
+        entry.item = { ...item, target: { ...target, version } }
+      }
       entry.fileVersion = version
     }
     return await bound() && active()

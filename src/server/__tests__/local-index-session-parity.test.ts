@@ -1050,6 +1050,42 @@ describe('SessionService local-index routing parity', () => {
     expect((await oldIndexedRequest).sessions[0]?.title).toBe('Renamed during indexed hydration')
   })
 
+  it.each(['clear', 'rewind'] as const)('protects both originals on %s when the index only knows one transcript', async operation => {
+    const first = await writeSession('-tmp-a', SESSION_A, 'First', '2026-07-15T00:00:00.000Z')
+    const second = await writeSession('-tmp-b', SESSION_A, 'Second', '2026-07-15T00:01:00.000Z')
+    const gateway = new FakeLocalIndexGateway()
+    gateway.setReady()
+    gateway.matches = [{ filePath: first, projectDir: '-tmp-a' }]
+    const writer = new SessionService(gateway)
+    const before = [await fs.readFile(first), await fs.readFile(second)]
+    const change = operation === 'rewind' ? writer.trimSessionMessagesFrom(SESSION_A, SESSION_A + '-user')
+      : writer.clearSessionTranscript(SESSION_A, configDir)
+    await expect(change).rejects.toMatchObject({ statusCode: 409 })
+    expect([await fs.readFile(first), await fs.readFile(second)]).toEqual(before)
+  })
+
+  it('excludes a deleted legacy archive from a freshly opened stale index', async () => {
+    const project = '-tmp-legacy'
+    const file = await writeSession(project, SESSION_A, 'Legacy', '2026-07-15T00:00:00.000Z')
+    await fs.appendFile(file, '{"type":"session-archive","archived":true}\n')
+    const warm = new SessionService(new FakeLocalIndexGateway())
+    expect((await warm.listSessions({ archived: true })).total).toBe(1)
+    await warm.listProjectPreviews()
+    expect(warm.listArchivedSessionIds()).toEqual([SESSION_A])
+    await new SessionService().deleteSession(SESSION_A)
+    expect(warm.listArchivedSessionIds()).toEqual([])
+    expect(await warm.listSessions({ archived: true })).toEqual({ sessions: [], total: 0 })
+    const gateway = new FakeLocalIndexGateway()
+    gateway.setReady()
+    const stale = { ...indexedRow(file, project, SESSION_A, 'Legacy'), legacyArchived: true }
+    gateway.page = { sessions: [stale], total: 1 }
+    const cold = new SessionService(gateway)
+    expect(cold.listArchivedSessionIds()).toEqual([])
+    expect((await cold.listProjectPreviews()).projects).toEqual([])
+    expect(cold.listArchivedSessionIds()).toEqual([])
+    expect(await cold.findSessionFile(SESSION_A)).toBeNull()
+  })
+
   it('falls back when the shared mutation epoch changes during indexed find hydration', async () => {
     const oldProjectDir = '-tmp-old'
     const newProjectDir = '-tmp-new'
@@ -1085,13 +1121,28 @@ describe('SessionService local-index routing parity', () => {
       return delayedHydration
     }
 
+    const oldBytes = await fs.readFile(oldPath)
+    const newBytes = await fs.readFile(newPath)
     const oldIndexedRequest = reader.findSessionFile(SESSION_A)
     await started
-    await writer.deleteSession(SESSION_A)
-    releaseHydration(oldStat)
+    try {
+      // An incomplete index cannot authorize deleting one of two originals.
+      await expect(writer.deleteSession(SESSION_A)).rejects.toMatchObject({ statusCode: 409 })
+      expect(await fs.readFile(oldPath)).toEqual(oldBytes)
+      expect(await fs.readFile(newPath)).toEqual(newBytes)
+      // Model a publisher installing the second copy after the original is
+      // uniquely deletable, while the reader still holds its old index row.
+      await fs.rename(newPath, newPath + '.pending')
+      await writer.deleteSession(SESSION_A)
+      await fs.rename(newPath + '.pending', newPath)
+    } finally {
+      releaseHydration(oldStat)
+    }
 
     expect((await oldIndexedRequest)?.filePath).toBe(newPath)
     expect(await fs.stat(oldPath).then(() => true, () => false)).toBe(false)
+    expect(await fs.readFile(newPath)).toEqual(newBytes)
+    expect((await new SessionService().findSessionFile(SESSION_A))?.filePath).toBe(newPath)
   })
 
   it('uses the SQL tie-break order for equal modified timestamps in file and indexed modes', async () => {

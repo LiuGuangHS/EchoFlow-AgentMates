@@ -3,6 +3,7 @@ import { Database } from 'bun:sqlite'
 import { appendFile, mkdtemp, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import * as bundledCli from '../../utils/desktopBundledCli.js'
 import { readHistoryContexts } from './sessionHistoryContext.js'
 
 let directory: string
@@ -37,6 +38,20 @@ test('an empty snapshot finishes without scanning and a later append can establi
   await rename(file + '.next', file)
   await expect(readHistoryContexts({ ...empty, signal })).rejects.toMatchObject({ statusCode: 409 })
   await expect(readHistoryContexts({ ...empty, signal: AbortSignal.abort() })).rejects.toMatchObject({ name: 'AbortError' })
+})
+
+test('truncating a mobile transcript releases the in-memory index and drops its old owner', async () => {
+  using mobile = spyOn(bundledCli, 'isMobileSidecar').mockReturnValue(true)
+  const lookup = async (offsets: number[]) => readHistoryContexts({
+    filePath: file, sourceVersion: await version(), offsets, agentToolId,
+  })
+  await writeFile(file, row('previous', { parent_tool_use_id: 'previous-owner' }) + '\n')
+  expect((await lookup([0])).contexts.get(0)?.owner).toBe('previous-owner')
+  await writeFile(file, '')
+  expect((await lookup([])).contexts.size).toBe(0)
+  await appendFile(file, row('fresh') + '\n')
+  expect((await lookup([0])).contexts.get(0)).toEqual({ owner: undefined, hidden: false })
+  expect(mobile).toHaveBeenCalledTimes(2)
 })
 
 test('a failed first history read releases the scratch database and a retry can rebuild the context', async () => {

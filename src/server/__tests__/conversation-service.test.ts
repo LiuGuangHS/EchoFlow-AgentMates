@@ -2,6 +2,9 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
+import { StructuredIO } from '../../cli/structuredIO.js'
+import { PLAN_EXECUTION_CONTINUE_MESSAGE } from '../../constants/messages.js'
+import { SDKUserMessageSchema } from '../../entrypoints/sdk/coreSchemas.js'
 import {
   buildConversationCliSpawnOptions,
   ConversationService,
@@ -1327,6 +1330,35 @@ describe('ConversationService', () => {
     expect(await pendingSend).toBe(false)
     expect(committed).toBe(false)
     expect(sent.map((line) => JSON.parse(line).type)).not.toContain('user')
+  })
+
+  test('plan execution provenance survives SDK input while legacy and synthetic sends keep their shape', async () => {
+    const service = new ConversationService()
+    const sent: string[] = []
+    const id = 'plan-provenance'
+    installNetworkTestSession(service, id, sent)
+    const text = PLAN_EXECUTION_CONTINUE_MESSAGE
+    const automatic = { messageUuid: crypto.randomUUID(), planExecution: true }
+    await service.sendMessage(id, text, undefined, automatic)
+    await service.sendMessage(id, text, undefined, { planExecution: false })
+    await service.sendMessage(id, text)
+    await service.sendMessage(id, text, undefined, { synthetic: true, planExecution: true })
+    await service.sendMessage(id, 'Review only.', undefined, { planExecution: true })
+
+    async function* input() { yield* sent }
+    const frames = []
+    for await (const frame of new StructuredIO(input()).structuredInput) frames.push(frame)
+    expect(frames).toHaveLength(5)
+    const legacy = {
+      type: 'user', session_id: '', parent_tool_use_id: null,
+      message: { role: 'user', content: [{ type: 'text', text }] },
+    }
+    expect(SDKUserMessageSchema().parse(frames[0])).toMatchObject({ ...legacy, uuid: automatic.messageUuid })
+    expect(frames[1]).toEqual({ ...legacy, planExecution: false })
+    expect(frames[2]).toEqual(legacy)
+    expect(frames[3]).toEqual({ ...legacy, isSynthetic: true })
+    expect(frames[4]).not.toHaveProperty('planExecution')
+    expect(frames[0]).toEqual({ ...legacy, uuid: automatic.messageUuid, planExecution: true })
   })
 
   test('sendMessage commits the caller UUID with the SDK user payload', async () => {

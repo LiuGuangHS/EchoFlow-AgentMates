@@ -91,6 +91,73 @@ describe('classified archive browsing snapshots', () => {
 })
 
 describe('legacy archive migration publication and recovery', () => {
+  test('archive protection preserves precise metadata through import and an explicit restore', async () => {
+    await mkdir(dirname(archivePath), { recursive: true })
+    const raw = '{"sessions":{"kept":{"archived":true,"source":9007199254740993}},"ratio":1.0000000000000001}'
+    await writeFile(archivePath, raw)
+    await ensureSessionArchivesMigrated(root)
+    await withSessionArchiveLock(root, async () => writeSessionArchive(root, 'kept', false))
+    const saved = await readFile(archivePath, 'utf8')
+    expect(JSON.parse(saved).sessions.kept.archived).toBe(false)
+    expect(saved).toContain('9007199254740993')
+    expect(saved).toContain('1.0000000000000001')
+  })
+
+  test.each(['marker', 'state'])('archive protection rejects hidden future decisions in the %s before cleanup', async kind => {
+    await transcript(true)
+    await mkdir(dirname(archivePath), { recursive: true })
+    const file = kind === 'marker' ? markerPath : archivePath
+    const raw = kind === 'marker'
+      ? '{"schemaVersion":2,"schemaVersion":1,"archiveStateRequired":false}'
+      : '{"sessions":{"kept":{"archived":true,"archived":false}}}'
+    await writeFile(file, raw)
+    expect(() => readSessionArchiveSnapshot(root)).toThrow()
+    await expect(ensureSessionArchivesMigrated(root)).rejects.toThrow()
+    expect(await readFile(file, 'utf8')).toBe(raw)
+    expect(await Bun.file(kind === 'marker' ? archivePath : markerPath).exists()).toBe(false)
+  })
+
+  test.each(['state', 'marker', 'lease'])('archive protection stops publication after a %s replacement during staging', async kind => {
+    await transcript(true)
+    await mkdir(dirname(archivePath), { recursive: true })
+    const file = kind === 'marker' ? markerPath : archivePath
+    const newer = '{"schemaVersion":2,"newer":true}'
+    const lock = archivePath + '.lock'
+    const flush = fs.fsyncSync
+    const replace = spyOn(fs, 'fsyncSync').mockImplementationOnce(fd => {
+      flush(fd)
+      if (kind === 'lease') {
+        fs.renameSync(lock, lock + '.retired')
+        fs.mkdirSync(lock)
+      } else fs.writeFileSync(file, newer)
+    })
+    try {
+      await expect(ensureSessionArchivesMigrated(root)).rejects.toThrow()
+      expect(replace).toHaveBeenCalled()
+      if (kind !== 'lease') expect(await readFile(file, 'utf8')).toBe(newer)
+      expect(fs.existsSync(lock)).toBe(kind === 'lease')
+      expect(fs.existsSync(markerPath)).toBe(kind === 'marker')
+      expect(fs.existsSync(archivePath)).toBe(kind === 'state')
+      expect(fs.readdirSync(dirname(archivePath)).filter(name => name.endsWith('.tmp'))).toEqual([])
+    } finally { replace.mockRestore() }
+  })
+
+  test('archive protection verifies the imported state again before claiming migration completed', async () => {
+    await transcript(true)
+    const newer = '{"schemaVersion":2,"newer":true}'
+    const flush = fs.fsyncSync
+    let staged = 0
+    const replace = spyOn(fs, 'fsyncSync').mockImplementation(fd => {
+      flush(fd)
+      if (fs.fstatSync(fd).isFile() && ++staged === 2) fs.writeFileSync(archivePath, newer)
+    })
+    try {
+      await expect(ensureSessionArchivesMigrated(root)).rejects.toThrow()
+      expect(await readFile(archivePath, 'utf8')).toBe(newer)
+      expect(fs.existsSync(markerPath)).toBe(false)
+    } finally { replace.mockRestore() }
+  })
+
   test('marks an empty import without creating archive state or rescanning after restart', async () => {
     await ensureSessionArchivesMigrated(root)
     expect(JSON.parse(await readFile(markerPath, 'utf8'))).toEqual({ schemaVersion: 1, archiveStateRequired: false })

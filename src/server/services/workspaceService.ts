@@ -1,4 +1,5 @@
 import { ApiError } from '../middleware/errorHandler.js'
+import { createHash } from 'node:crypto'
 import * as fs from 'node:fs/promises'
 import { constants as fsConstants, watch, type FSWatcher, type Stats } from 'node:fs'
 import { execFile as execFileCallback } from 'node:child_process'
@@ -138,9 +139,21 @@ export type WorkspaceReadFileResult = {
   size: number
   truncated?: boolean
   readBytes?: number
-  /** Document types only: changes whenever the bytes may have changed. */
+  /** Document revision, or the full SHA-256 for clipped text within the handoff limit. */
   version?: string
   error?: string
+}
+
+/** Handoffs must check the same complete UTF-8 lines the workspace can display. */
+export function workspaceTextPreview(bytes: Buffer, size = bytes.length) {
+  const preview = bytes.subarray(0, MAX_PREVIEW_BYTES)
+  const truncated = preview.length < size
+  return {
+    content: truncated ? new StringDecoder('utf8').write(preview) : preview.toString('utf8'),
+    truncated,
+    readBytes: preview.length,
+    ...(truncated && bytes.length === size && { version: createHash('sha256').update(bytes).digest('hex') }),
+  }
 }
 
 /** A validated file the `raw` route may stream. */
@@ -529,7 +542,9 @@ export class WorkspaceService {
         // Bound even a small read: the file may grow between stat and open.
         const fileHandle = await fs.open(resolvedPath.absolutePath, 'r')
         try {
-          content = Buffer.alloc(Math.min(stat.stat.size, MAX_PREVIEW_BYTES))
+          // Pin the preview and its digest to the same read. Larger files only need the preview.
+          const limit = stat.stat.size <= MAX_FILE_BYTES ? stat.stat.size : MAX_PREVIEW_BYTES
+          content = Buffer.alloc(limit)
           let offset = 0
           while (offset < content.length) {
             const { bytesRead } = await fileHandle.read(content, offset, content.length - offset, offset)
@@ -538,7 +553,7 @@ export class WorkspaceService {
           }
           const current = await fileHandle.stat()
           if (offset !== content.length || current.dev !== stat.stat.dev || current.ino !== stat.stat.ino ||
-            workspaceFileVersion(current) !== workspaceFileVersion(stat.stat)) {
+            current.ctimeMs !== stat.stat.ctimeMs || workspaceFileVersion(current) !== workspaceFileVersion(stat.stat)) {
             throw new Error('File changed while reading the preview')
           }
         } finally {
@@ -570,7 +585,7 @@ export class WorkspaceService {
       }
     }
 
-    if (content.includes(0)) {
+    if (content.subarray(0, MAX_PREVIEW_BYTES).includes(0)) {
       return {
         state: 'binary',
         path: resolvedPath.relativePath,
@@ -579,17 +594,13 @@ export class WorkspaceService {
       }
     }
 
-    const truncated = content.length < stat.stat.size
     return {
       state: 'ok',
       path: resolvedPath.relativePath,
       previewType: 'text',
-      // Leave an incomplete final UTF-8 sequence buffered only at the preview boundary.
-      content: truncated ? new StringDecoder('utf8').write(content) : content.toString('utf8'),
+      ...workspaceTextPreview(content, stat.stat.size),
       language,
       size: stat.stat.size,
-      truncated,
-      readBytes: content.length,
     }
   }
 

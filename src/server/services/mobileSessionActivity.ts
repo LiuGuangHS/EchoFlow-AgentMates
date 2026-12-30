@@ -29,6 +29,37 @@ type Dependencies = {
   now?: () => number
 }
 
+// The host observes a result before it reaches the collaboration store's
+// write queue. Keep this read barrier scoped to the installed host.
+let terminalWrites: ReadonlyMap<string, Promise<void>> | undefined
+
+export function bindMobileTerminalWrites(writes: ReadonlyMap<string, Promise<void>>) {
+  terminalWrites = writes
+  return () => {
+    if (terminalWrites === writes) terminalWrites = undefined
+  }
+}
+
+async function waitForTerminalWrites(live: MobileSessionActivity[]) {
+  if (!terminalWrites?.size || live.some(item => item.activityState === 'waiting')) return
+  const pending = new Map(terminalWrites)
+  for (const item of live) {
+    if (item.activityState === 'running' || item.activityState === 'failed') pending.delete(item.id)
+  }
+  if (!pending.size) return
+  // A host event can also dispatch unrelated inbox work. Bound the extra
+  // wait to a fraction of a dashboard poll and always re-read live state.
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    await Promise.race([
+      Promise.all(pending.values()),
+      new Promise<void>(resolve => { timer = setTimeout(resolve, 500) }),
+    ])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 /** Durable completion evidence supplements live state; it never invents running work. */
 export function projectMobileSessionActivity(
   live: MobileSessionActivity[],
@@ -66,7 +97,9 @@ export function projectMobileSessionActivity(
     // The runtime clock also finishes failed/stopped work. Only the persistent
     // successful-result projection may supply the dashboard completion field.
     const { completedAt: _runtimeFinishedAt, terminalOutcome: _runtimeOutcome, ...current } = activity
-    const completedAt = rows.get(activity.id)?.completedAt
+    const success = rows.get(activity.id)?.completedAt
+    const completedAt = success !== undefined && activity.startedAt !== undefined && success < activity.startedAt
+      ? undefined : success
     const settled = ['idle', 'review', 'failed'].includes(activity.activityState)
     const terminalOutcome = activity.activityState === 'failed' ? 'failed'
       : completedAt !== undefined ? 'completed' : outcomes.get(activity.id)
@@ -114,7 +147,17 @@ export async function loadMobileSessionActivity(deps: Dependencies): Promise<Mob
     if (cursor) cursors.add(cursor)
   } while (cursor)
   // Read live state last so history I/O cannot age an approval snapshot.
-  const completions = await deps.completions()
   const reviews = deps.teamReviews ? await deps.teamReviews() : []
-  return projectMobileSessionActivity(deps.live(), completions, runs, since, reviews)
+  if (terminalWrites?.size && !reviews.length) await waitForTerminalWrites(deps.live())
+  const completions = await deps.completions()
+  // If an approval bypassed the wait or the host is still busy, neither an
+  // old foreground result nor a scheduled fallback proves this turn finished.
+  const pending = terminalWrites
+  return projectMobileSessionActivity(
+    deps.live(),
+    pending?.size ? completions.filter(item => !pending.has(item.id)) : completions,
+    pending?.size ? runs.filter(run => !run.sessionId || !pending.has(run.sessionId)) : runs,
+    since,
+    reviews,
+  )
 }

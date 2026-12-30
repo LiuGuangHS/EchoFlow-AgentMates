@@ -842,6 +842,8 @@ export function startServer(port = PORT, host = HOST, browserDrivers?: BrowserOp
               if (!mobile) {
                 context.localRuntime = { host: runtimeHost, browsers: browserSessions, tools: localTools }
                 context.remoteHostApi = remoteHostApi
+              } else {
+                context.localPhone = true
               }
               context.promptAssist = { host: runtimeHost, signal: browserSessions.signal }
             } else if (!petAccessAuthorized && authRequired && h5Revocations.isCurrent(h5AuthorizationIdentity)) {

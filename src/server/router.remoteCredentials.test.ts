@@ -35,7 +35,9 @@ test('remote endpoint changes reject retained secrets before persistence', async
 test('explicit replacement permits remote endpoint edit and remains redacted', async () => {
   const response = await update({ baseUrl: 'https://new.invalid', apiKey: 'fake-new-key' })
   expect(response.status).toBe(200)
-  expect(ProviderService.prototype.updateProvider).toHaveBeenCalledWith('fixture', { baseUrl: 'https://new.invalid', apiKey: 'fake-new-key' })
+  expect(ProviderService.prototype.updateProvider).toHaveBeenCalledWith(
+    'fixture', { baseUrl: 'https://new.invalid', apiKey: 'fake-new-key' }, expect.any(AbortSignal),
+  )
   expect(await response.text()).not.toContain('fake-new-key')
 })
 
@@ -49,7 +51,7 @@ test('remote proxy changes reject retained keys before persistence and preserve 
   }
   expect(ProviderService.prototype.updateProvider).not.toHaveBeenCalled()
   expect((await update({ name: 'Renamed' })).status).toBe(200)
-  expect(ProviderService.prototype.updateProvider).toHaveBeenCalledWith('fixture', { name: 'Renamed' })
+  expect(ProviderService.prototype.updateProvider).toHaveBeenCalledWith('fixture', { name: 'Renamed' }, expect.any(AbortSignal))
 })
 
 test('remote proxy changes accept explicit replacement keys without exposing the proxy URL', async () => {
@@ -62,7 +64,7 @@ test('remote proxy changes accept explicit replacement keys without exposing the
   const input = { proxy, apiKey: 'fake-new-main', imageGeneration: { model: 'image', apiKey: 'fake-new-image' } }
   const accepted = await update(input)
   expect(accepted.status).toBe(200)
-  expect(ProviderService.prototype.updateProvider).toHaveBeenCalledWith('fixture', input)
+  expect(ProviderService.prototype.updateProvider).toHaveBeenCalledWith('fixture', input, expect.any(AbortSignal))
   const text = await accepted.text()
   expect(JSON.parse(text).provider.proxy).toEqual({ mode: 'manual' })
   for (const secret of ['new-user', 'new-password', 'fake-new-main', 'fake-new-image']) expect(text).not.toContain(secret)
@@ -70,7 +72,7 @@ test('remote proxy changes accept explicit replacement keys without exposing the
 
 test('desktop retains the existing endpoint editing contract', async () => {
   expect((await update({ baseUrl: 'https://new.invalid' }, false)).status).toBe(200)
-  expect(ProviderService.prototype.updateProvider).toHaveBeenCalledWith('fixture', { baseUrl: 'https://new.invalid' })
+  expect(ProviderService.prototype.updateProvider).toHaveBeenCalledWith('fixture', { baseUrl: 'https://new.invalid' }, expect.any(AbortSignal))
   expect((await update({ proxy: { mode: 'direct' } }, false)).status).toBe(200)
-  expect(ProviderService.prototype.updateProvider).toHaveBeenCalledWith('fixture', { proxy: { mode: 'direct' } })
+  expect(ProviderService.prototype.updateProvider).toHaveBeenCalledWith('fixture', { proxy: { mode: 'direct' } }, expect.any(AbortSignal))
 })

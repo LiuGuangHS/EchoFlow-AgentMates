@@ -1,9 +1,12 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test'
+import { createHash } from 'node:crypto'
 import { mkdir, mkdtemp, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { HandoffTarget } from '../../shared/workspaceHandoff.js'
+import { handoffFileVersion, type HandoffTarget } from '../../shared/workspaceHandoff.js'
+import { MAX_FILE_BYTES } from './runtimeFileHistoryFiles.js'
 import { WorkspaceHandoffService } from './workspaceHandoff.js'
+import { WorkspaceService } from './workspaceService.js'
 
 let dir: string
 let root: string
@@ -61,6 +64,79 @@ test('the host, owner and session must match and both phases are consumed once u
   expect(await service.submit(input, owner, signal)).toBe(false)
 })
 
+test('a changed phone preview consumes its ticket even if the line and byte count still match', async () => {
+  const { owner, service, prepare } = fixture()
+  const original = 'title\nprivate content\n'
+  const version = createHash('sha256').update(original).digest('hex')
+  const target = { ...file, version }
+  const { input } = await prepare(target)
+  await writeFile(join(root, file.path), 'title\nchanged content\n')
+  expect(await service.submit(input, owner, signal)).toBe(false)
+  await writeFile(join(root, file.path), original)
+  expect(await service.submit(input, owner, signal)).toBe(false)
+  expect(service.peek()).toBeNull()
+  const fresh = await prepare(target)
+  expect(await service.submit(fresh.input, owner, signal)).toBe(true)
+  expect(await service.take(fresh.key, true, signal)).toEqual({ ...fresh.ticket, target })
+})
+
+test('rejects an equal-size edit beyond the workspace preview before submit and before open', async () => {
+  const { owner, service, prepare } = fixture()
+  const workspace = new WorkspaceService(async () => root)
+  const path = join(root, file.path)
+  const prefix = 'a\n' + 'x'.repeat(1024 * 1024 - 3)
+  const original = prefix + '文tail'
+  const changed = prefix + '文edit'
+  await writeFile(path, original)
+  const preview = await workspace.readFile(sessionId, file.path)
+  expect(preview.truncated).toBe(true)
+  expect(preview.content === prefix).toBe(true)
+  const version = await handoffFileVersion(preview.content!, preview.size, preview.version)
+  const first = await prepare({ ...file, version })
+  await writeFile(path, changed)
+  expect(await service.submit(first.input, owner, signal)).toBe(false)
+  expect(service.peek()).toBeNull()
+  const next = await workspace.readFile(sessionId, file.path)
+  expect(next.size).toBe(preview.size)
+  expect(next.content === preview.content).toBe(true)
+  expect(next.version).toBe(createHash('sha256').update(changed).digest('hex'))
+  expect(next.version).not.toBe(version)
+  const fresh = await prepare({ ...file, version: next.version })
+  expect(await service.submit(fresh.input, owner, signal)).toBe(true)
+  await writeFile(path, original)
+  expect(await service.submit(first.input, owner, signal)).toBe(false)
+  expect(await service.take(fresh.key, true, signal)).toBeUndefined()
+})
+
+test('only hashes truncated workspace text up to the handoff byte limit', async () => {
+  const workspace = new WorkspaceService(async () => root)
+  for (const size of [MAX_FILE_BYTES, MAX_FILE_BYTES + 1]) {
+    const bytes = Buffer.alloc(size, 'a')
+    await writeFile(join(root, file.path), bytes)
+    const preview = await workspace.readFile(sessionId, file.path)
+    expect(preview.state).toBe('ok')
+    expect(preview.size).toBe(size)
+    expect(preview.readBytes).toBe(1024 * 1024)
+    expect(preview.content?.length).toBe(1024 * 1024)
+    expect(preview.version).toBe(size === MAX_FILE_BYTES ? createHash('sha256').update(bytes).digest('hex') : undefined)
+  }
+})
+
+test('a clipped UTF-8 preview binds its displayed prefix and size, then pins the complete file until open', async () => {
+  const { owner, service, prepare } = fixture()
+  const prefix = 'a\n' + 'x'.repeat(1024 * 1024 - 3)
+  const content = prefix + '文tail'
+  const version = await handoffFileVersion(prefix, Buffer.byteLength(content))
+  const { input, key } = await prepare({ ...file, version })
+  await writeFile(join(root, file.path), content + '!')
+  expect(await service.submit((await prepare(input.target)).input, owner, signal)).toBe(false)
+  await writeFile(join(root, file.path), content)
+  expect(await service.submit(input, owner, signal)).toBe(true)
+  expect(service.peek()?.target).toEqual({ ...file, version: createHash('sha256').update(content).digest('hex') })
+  await writeFile(join(root, file.path), prefix + '文edit')
+  expect(await service.take(key, true, signal)).toBeUndefined()
+})
+
 test('physical containment, ordinary text, line bounds and file identity are rechecked before navigation', async () => {
   const { owner, service, prepare } = fixture()
   await writeFile(join(dir, 'outside'), 'private\n')
@@ -68,7 +144,7 @@ test('physical containment, ordinary text, line bounds and file identity are rec
   await writeFile(join(root, 'binary'), new Uint8Array([0, 1]))
   await symlink(dir, join(root, 'outside-dir'), 'junction')
   for (const target of [
-    { ...file, line: 99 }, { ...file, path: 'outside-dir/outside' }, { ...file, path: '.env' },
+    { ...file, line: 99 }, { ...file, line: 3 }, { ...file, path: 'outside-dir/outside' }, { ...file, path: '.env' },
     { ...file, path: 'binary' }, { ...file, path: 'missing' }, { ...file, path: 'outside-dir' },
   ]) {
     const { input } = await prepare(target)

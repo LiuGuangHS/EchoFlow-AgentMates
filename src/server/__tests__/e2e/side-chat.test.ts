@@ -1,6 +1,6 @@
 import { expect, spyOn, test } from 'bun:test'
 import { existsSync } from 'node:fs'
-import { mkdtemp, mkdir, rm, appendFile, readFile, readdir, rename, stat, symlink, unlink, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, rm, appendFile, copyFile, link, readFile, readdir, rename, stat, symlink, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -277,12 +277,12 @@ test('a paired side chat checks expiry before registration and protects another 
     const child = 'side-' + sideChatId
     const device = new AbortController()
     let current = true
-    const request = (method: 'POST' | 'GET' | 'DELETE') => {
+    const request = (method: 'POST' | 'GET' | 'DELETE', client = device) => {
       const path = '/api/sessions/' + parent.sessionId + '/side-chats' + (method === 'POST' ? '' : '/' + child)
       const url = new URL(path, 'http://127.0.0.1')
       const req = new Request(url, { method, body: method === 'POST' ? JSON.stringify({ sideChatId }) : undefined })
       return handleSessionsApi(req, url, path.split('/').filter(Boolean), {
-        deviceSignal: device.signal, isDeviceCurrent: () => current,
+        deviceSignal: client.signal, isDeviceCurrent: () => current,
       })
     }
     const lookup = sessionService.getSessionLaunchInfo.bind(sessionService)
@@ -301,11 +301,20 @@ test('a paired side chat checks expiry before registration and protects another 
       spy.mockRestore()
     }
     current = true
-    const entry = await parent.open(sideChatId)
+    expect((await request('POST')).status).toBe(200)
+    const entry = parent.getSideChat(child)!
+    const other = new AbortController()
+    expect((await request('GET', other)).status).toBe(200)
+    await parent.verifySideChatRoots(entry)
+    const input = entry.resumePath
     device.abort()
     for (const method of ['POST', 'GET', 'DELETE'] as const) expect((await request(method)).status).toBe(401)
     expect(await parent.open(sideChatId)).toBe(entry)
     expect(entry.closed).toBe(false)
+    expect(await readFile(input)).toEqual(await readFile(parent.filePath))
+    expect((await request('DELETE', other)).status).toBe(200)
+    expect(entry.closed).toBe(true)
+    expect(existsSync(dirname(input))).toBe(false)
   })
 })
 
@@ -353,7 +362,7 @@ test('delayed CLI side chats resume the chain at open, including an already comp
   })
 }, 30_000)
 
-test.each(['stop', 'new input', 'new owner', 'permissions', 'workspace', 'rewrite', 'copy replacement', 'append'] as const)(
+test.each(['stop', 'new input', 'new owner', 'permissions', 'workspace', 'rewrite', 'copy replacement', 'marker replacement', 'append'] as const)(
   'first side chat spawn rechecks its admission after %s', async change => {
     await withDelayedParent(async parent => {
       const { ConversationService } = await import('../../services/conversationService.js')
@@ -392,6 +401,12 @@ test.each(['stop', 'new input', 'new owner', 'permissions', 'workspace', 'rewrit
           await rename(input, input + '.old')
           await writeFile(input, prefix)
         }
+        if (change === 'marker replacement') {
+          const marker = join(dirname(input), '.echoflow-side-chat')
+          const saved = join(parent.workDir, 'old-marker')
+          await rename(marker, saved)
+          await copyFile(saved, marker)
+        }
         if (change === 'append') await parent.compact(false)
         injected = true
         return false
@@ -403,6 +418,10 @@ test.each(['stop', 'new input', 'new owner', 'permissions', 'workspace', 'rewrit
           expect(injected).toBe(true)
           expect(spawn).not.toHaveBeenCalled()
           expect(entry.started).toBe(false)
+          if (change === 'marker replacement') {
+            expect(await readFile(input, 'utf8')).toBe(prefix)
+            expect(await readFile(join(dirname(input), '.echoflow-side-chat'))).toEqual(await readFile(join(parent.workDir, 'old-marker')))
+          }
           if (change === 'stop') expect(entry.resumePath).toBe('')
           if (change !== 'new input') return
           expect(entry.resumePath).not.toBe(input)
@@ -570,58 +589,173 @@ test.each(['committed', 'unknown'] as const)('WS Stop before init keeps the spaw
 
 test('a side chat after SIGKILL recovers only abandoned private inputs', async () => {
   await withDelayedParent(async parent => {
+    await appendFile(parent.filePath, JSON.stringify({ type: 'summary', leafUuid: parent.original[1], summary: '界'.repeat(100_000) }) + '\n')
     const source = await readFile(parent.filePath)
     const ready = join(parent.workDir, 'inputs-ready')
+    const cases = [
+      'complete', 'replaced', 'extra', 'future', 'foreign', 'wrongPid', 'edited', 'marker', 'directory',
+      'hardlink', 'markerHardlink', 'directoryLink', 'inputLink', 'markerLink',
+    ] as const
     // A second server process shares only the sandbox and the parent transcript.
     const writer = `
-      import { writeFile, rename } from 'node:fs/promises'
+      import { open, writeFile, rename } from 'node:fs/promises'
       import { handleSideChatsRoute } from ${JSON.stringify(new URL('../../api/sideChats.ts', import.meta.url).href)}
       import { getSideChat, verifySideChatRoots } from ${JSON.stringify(new URL('../../services/sideChatRegistry.ts', import.meta.url).href)}
       const id = process.env.PARENT_SESSION
       const ready = process.env.READY_FILE
-      const inputs = []
-      for (let i = 0; i < 3; i++) {
+      const inputs = {}
+      async function admit() {
         const request = new Request('http://127.0.0.1/api/sessions/' + id + '/side-chats', { method: 'POST', body: '{}' })
         const response = await handleSideChatsRoute(request, id)
         const child = getSideChat((await response.json()).sessionId)
         await verifySideChatRoots(child)
-        inputs.push(child.resumePath)
+        return child.resumePath
       }
-      await writeFile(ready + '.tmp', JSON.stringify(inputs))
-      await rename(ready + '.tmp', ready)
-      setTimeout(() => process.exit(2), 20_000)
+      for (const name of ${JSON.stringify(cases)}) inputs[name] = await admit()
+      // Freeze the next writer after a real prefix write, before the completed stamp.
+      const probe = await open(inputs.complete)
+      const prototype = Object.getPrototypeOf(probe)
+      await probe.close()
+      const write = prototype.write
+      prototype.write = async function (data, ...args) {
+        const result = await write.call(this, data, ...args)
+        if (Buffer.isBuffer(data) && data.includes('original question')) {
+          setTimeout(() => process.exit(2), 20_000)
+          await writeFile(ready + '.tmp', JSON.stringify(inputs))
+          await rename(ready + '.tmp', ready)
+          await new Promise(() => {})
+        }
+        return result
+      }
+      await admit()
     `
     const child = Bun.spawn([process.execPath, '--no-env-file', '--no-install', '--eval', writer], {
       cwd: parent.workDir, stdin: 'ignore', stdout: 'ignore', stderr: 'pipe',
       env: { ...process.env, PARENT_SESSION: parent.sessionId, READY_FILE: ready },
     })
     const stderr = new Response(child.stderr).text()
-    let paths: [string, string, string]
+    let paths: Record<typeof cases[number], string>
+    let partial: string
     try {
       await eventually(() => existsSync(ready) || child.exitCode !== null, 'private inputs ready')
       if (child.exitCode !== null) throw new Error(await stderr)
       paths = JSON.parse(await readFile(ready, 'utf8'))
-      expect(paths).not.toContain(parent.filePath)
-      expect(new Set(paths).size).toBe(3)
+      const complete = new Set(Object.values(paths))
+      expect(complete.has(parent.filePath)).toBe(false)
+      expect(complete.size).toBe(cases.length)
+      const root = dirname(dirname(paths.complete))
+      const pending = (await readdir(root)).filter(name => name.startsWith('side-chat-' + child.pid + '-'))
+        .map(name => join(root, name, 'resume.jsonl')).filter(path => !complete.has(path))
+      expect(pending).toHaveLength(1)
+      partial = pending[0]!
+      const prefix = await readFile(partial)
+      expect(prefix.length).toBeGreaterThan(0)
+      expect(prefix.length).toBeLessThan(source.length)
+      expect(prefix.equals(source.subarray(0, prefix.length))).toBe(true)
       await parent.open()
-      for (const input of paths) expect(await readFile(input)).toEqual(source)
+      for (const input of complete) expect((await readFile(input)).equals(source)).toBe(true)
+      expect(existsSync(partial)).toBe(true)
     } finally {
       if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
       await child.exited
       await stderr
     }
     if (process.platform !== 'win32') expect(['SIGKILL', 9]).toContain(child.signalCode ?? '')
-    const [abandoned, replaced, extra] = paths
-    await rename(replaced, join(parent.workDir, 'saved-input'))
-    await writeFile(replaced, 'new contents')
-    const notes = join(dirname(extra), 'notes')
+    const marker = (input: string) => join(dirname(input), '.echoflow-side-chat')
+    const changeMarker = async (input: string, change: object) => {
+      const path = marker(input)
+      await writeFile(path, JSON.stringify({ ...JSON.parse(await readFile(path, 'utf8')), ...change }))
+    }
+    await changeMarker(paths.future, { version: 2 })
+    await changeMarker(paths.foreign, { host: 'other-' + crypto.randomUUID() })
+    await changeMarker(paths.wrongPid, { pid: process.pid })
+    const notes = join(dirname(paths.extra), 'notes')
     await writeFile(notes, 'keep')
-    await parent.open()
-    expect(existsSync(dirname(abandoned))).toBe(false)
-    expect(await readFile(replaced, 'utf8')).toBe('new contents')
-    expect(await readFile(notes, 'utf8')).toBe('keep')
-    expect(await readFile(extra)).toEqual(source)
-    expect(await readFile(parent.filePath)).toEqual(source)
+    for (const path of [paths.replaced, marker(paths.marker)]) {
+      const saved = join(parent.workDir, crypto.randomUUID())
+      await rename(path, saved)
+      await copyFile(saved, path)
+    }
+    const directory = dirname(paths.directory)
+    const old = join(parent.workDir, 'old-directory')
+    await rename(directory, old)
+    await mkdir(directory)
+    for (const name of await readdir(old)) await rename(join(old, name), join(directory, name))
+    await writeFile(paths.edited, 'new contents')
+    await link(paths.hardlink, join(parent.workDir, 'input-alias'))
+    await link(marker(paths.markerHardlink), join(parent.workDir, 'marker-alias'))
+    const moved = join(parent.workDir, 'moved')
+    await rename(dirname(paths.directoryLink), moved)
+    await symlink(moved, dirname(paths.directoryLink), 'junction')
+    if (process.platform !== 'win32') {
+      for (const path of [paths.inputLink, marker(paths.markerLink)]) {
+        const target = join(parent.workDir, crypto.randomUUID())
+        await rename(path, target)
+        await symlink(target, path)
+      }
+    } else {
+      await changeMarker(paths.inputLink, { purpose: 'other' })
+      await changeMarker(paths.markerLink, { owner: 'other' })
+    }
+    const root = dirname(dirname(paths.complete))
+    const unknown = join(root, 'side-chat-' + child.pid + '-ABC123')
+    const legacy = join(root, 'side-chat-XYZ123')
+    for (const path of [unknown, legacy]) {
+      await mkdir(path)
+      await writeFile(join(path, 'resume.jsonl'), 'unowned')
+    }
+
+    const ws = await sideChatSocket(parent)
+    try {
+      expect(existsSync(dirname(paths.complete))).toBe(false)
+      expect(existsSync(dirname(partial))).toBe(false)
+      for (const input of Object.values(paths)) {
+        if (input === paths.complete) continue
+        expect(existsSync(input)).toBe(true)
+        expect(existsSync(marker(input))).toBe(true)
+      }
+      for (const path of [unknown, legacy]) expect(await readFile(join(path, 'resume.jsonl'), 'utf8')).toBe('unowned')
+      expect(await readFile(paths.edited, 'utf8')).toBe('new contents')
+      expect(await readFile(notes, 'utf8')).toBe('keep')
+      expect(await readFile(paths.extra)).toEqual(source)
+      expect(await readFile(parent.filePath)).toEqual(source)
+
+      await parent.compact(false)
+      const compacted = await readFile(parent.filePath)
+      ws.send('first question after recovery')
+      await ws.drain()
+      expect(ws.errors).toEqual([])
+      expect(ws.users).toEqual(['first question after recovery'])
+      expect(ws.inputs).toHaveLength(1)
+      const input = ws.inputs[0]!
+      expect(await readFile(input)).toEqual(source)
+      const { loadConversationForResume } = await import('../../../utils/conversationRecovery.js')
+      const resumed = await loadConversationForResume(ws.entry.cliSessionId, input, { resumeSessionAt: ws.entry.resumeAt })
+      expect(resumed?.messages.map(message => message.uuid)).toEqual(parent.original)
+      ws.init()
+      await eventually(() => !existsSync(dirname(input)), 'release recovered first turn after init')
+      expect(await readFile(parent.filePath)).toEqual(compacted)
+    } finally {
+      await ws.dispose()
+    }
+  })
+}, 30_000)
+
+test('repeat admission reuses a side chat input across appends and releases it on a later rewrite', async () => {
+  await withDelayedParent(async parent => {
+    const entry = await parent.open()
+    const source = await readFile(parent.filePath)
+    await parent.verifySideChatRoots(entry)
+    const input = entry.resumePath
+    await parent.compact(false)
+    await parent.verifySideChatRoots(entry)
+    expect(entry.resumePath).toBe(input)
+    expect(await readFile(input)).toEqual(source)
+    const edited = (await readFile(parent.filePath, 'utf8')).replace('original question', 'modified question')
+    await writeFile(parent.filePath, edited)
+    await expect(parent.verifySideChatRoots(entry)).rejects.toMatchObject({ statusCode: 409 })
+    expect(existsSync(dirname(input))).toBe(false)
+    expect(await readFile(parent.filePath, 'utf8')).toBe(edited)
   })
 }, 30_000)
 

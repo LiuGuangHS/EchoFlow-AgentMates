@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test'
-import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises'
+import { appendFile, mkdtemp, mkdir, readFile, writeFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { SessionService } from './sessionService.js'
 import { SessionCollaborationService } from './sessionCollaborationService.js'
 import { resolveSessionReferenceContext } from './sessionReferenceContext.js'
@@ -50,6 +50,59 @@ test('a fresh history service restores reference pills from persisted string and
     { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'fixture' } },
   ])
   expect(restoredRead.messages.find(message => message.id === 'legacy')?.sessionReferences).toBeUndefined()
+})
+
+test('reference authorization expires on cold reopen and explicit @ reselection restores only reads', async () => {
+  const scope = { callerSessionId: id }
+  const statePath = join(directory, 'collaboration.json')
+  const reads: string[] = []
+  const dispatched: string[] = []
+  const reopen = () => {
+    const sessions = historyService()
+    return new SessionCollaborationService({
+      statePath,
+      sessions: {
+        list: async () => ({ sessions: [] }), exists: async sessionId => sessionId === referenced,
+        create: async () => { throw new Error('Unused fixture operation') },
+        read: (sessionId, options) => {
+          reads.push(sessionId)
+          return sessions.getSessionHistoryPage(sessionId, { ...options, projectContext: false })
+        },
+      },
+      runtime: {
+        start: async sessionId => { dispatched.push(sessionId) },
+        enqueue: async sessionId => { dispatched.push(sessionId) },
+        stop: async () => {},
+      },
+    })
+  }
+  const select = (text: string) => resolveSessionReferenceContext(text, [{ sessionId: referenced }], async target => target === referenced)
+  const target = { ...entry('target', 'Prior result'), sessionId: referenced }
+  await writeFile(join(dirname(file), `${referenced}.jsonl`), JSON.stringify(target) + '\n')
+  const entries = [
+    entry('first-selection', await select('Review the result')),
+    ...Array.from({ length: 99 }, (_, index) => entry(`later-${index}`, 'Next turn')),
+  ]
+  await writeFile(file, entries.map(value => JSON.stringify(value)).join('\n') + '\n')
+  const result = { messages: [{ content: 'Prior result' }] }
+  await expect(reopen().read(referenced, {}, scope)).resolves.toMatchObject(result)
+
+  // Plain text pushes the only structured reference out of the latest 100 records.
+  await appendFile(file, JSON.stringify(entry('plain-mention', `@${referenced}`)) + '\n')
+  const restored = reopen()
+  reads.length = 0
+  await expect(restored.read(referenced, {}, scope)).rejects.toMatchObject({ statusCode: 403, code: 'FORBIDDEN' })
+  expect(reads).toEqual([id])
+  const send = () => restored.send(id, referenced, 'Continue', 'same-message', scope)
+  await expect(send()).rejects.toMatchObject({
+    statusCode: 403, code: 'FORBIDDEN', message: 'Session outside the current collaboration scope',
+  })
+
+  await appendFile(file, JSON.stringify(entry('reselection', await select('Review again'))) + '\n')
+  await expect(restored.read(referenced, {}, scope)).resolves.toMatchObject(result)
+  await expect(send()).rejects.toMatchObject({ statusCode: 403, code: 'FORBIDDEN', message: expect.stringContaining('read-only') })
+  expect(dispatched).toEqual([])
+  await expect(readFile(statePath)).rejects.toMatchObject({ code: 'ENOENT' })
 })
 
 test('collaboration cursors traverse real bounded history pages without dropping turns', async () => {

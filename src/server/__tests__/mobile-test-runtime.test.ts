@@ -213,7 +213,7 @@ test('the phone API limits authenticated requests to supported methods and resou
       session + '/background-tasks', session + '/background-tasks/shell-1/output',
       session + '/subagents/by-tool/call_1?taskId=agent-1', session + '/subagents/by-agent/agent-1',
       session + '/workspace/stat', session + '/workspace/search', session + '/tool-images/call-1/0'],
-    POST: ['/proxy/v1/messages', '/proxy/providers/fixture/v1/messages',
+    POST: ['/proxy/v1/messages', '/proxy/providers/fixture/v1/messages', session + '/discard-placeholder',
       '/api/providers', '/api/providers/' + id + '/activate', '/api/sessions', '/api/sessions/prompt-history', '/api/themes/apply'],
     PUT: ['/api/settings/user', '/api/models/current', '/api/providers/reorder', '/api/providers/' + id],
     PATCH: [session, session + '/archive'],
@@ -222,7 +222,7 @@ test('the phone API limits authenticated requests to supported methods and resou
     for (const path of paths) expect(rejection(method, path), path).toBeNull()
   }
   for (const path of [
-    '/api/models/catalog', session + '/discard-placeholder', '/api/teams/a%2Fb/plan',
+    '/api/models/catalog', session + '/discard-placeholder/extra', '/api/sessions/other/discard-placeholder', '/api/teams/a%2Fb/plan',
     '/api/scheduled-tasks/invalid/run', '/proxy/providers/x/v1/messages/extra',
     '/api/providers/settings', '/api/providers/official', '/api/settings/project', '/api/remote-host',
     '/api/search', '/api/search/sessions/extra',
@@ -296,6 +296,29 @@ async function createPhoneSession(rows: object[], workDir?: string) {
   await appendFile(filePath, lines.join('\n') + '\n')
   return { sessionId, session: base + '/api/sessions/' + sessionId, filePath }
 }
+
+test('a cancelled first turn discards only its unused placeholder, never a session with history', async () => {
+  const created = await fetch(base + '/api/sessions', { method: 'POST', headers, body: JSON.stringify({ workDir: project }) })
+  expect(created.status).toBe(201)
+  const { sessionId } = await created.json() as { sessionId: string }
+  const { filePath } = (await sessionService.findSessionFile(sessionId))!
+  const discard = base + '/api/sessions/' + sessionId + '/discard-placeholder'
+  expect((await fetch(discard, { method: 'POST' })).status).toBe(401)
+  for (const method of ['GET', 'PATCH', 'PUT', 'DELETE']) {
+    expect((await fetch(discard, { method, headers })).status).toBe(404)
+  }
+  const discarded = await fetch(discard, { method: 'POST', headers })
+  expect(discarded.status).toBe(200)
+  expect(await discarded.json()).toEqual({ ok: true })
+  expect(await sessionService.findSessionFile(sessionId)).toBeFalsy()
+  await expect(lstat(filePath)).rejects.toMatchObject({ code: 'ENOENT' })
+  expect((await fetch(discard, { method: 'POST', headers })).status).toBe(409)
+
+  const saved = await createPhoneSession([{ type: 'user', message: { role: 'user', content: 'keep this turn' } }])
+  const history = await readFile(saved.filePath, 'utf8')
+  expect((await fetch(saved.session + '/discard-placeholder', { method: 'POST', headers })).status).toBe(409)
+  expect(await readFile(saved.filePath, 'utf8')).toBe(history)
+})
 
 test('phone project history and memory keep named directories separate inside a parent repository', async () => {
   const marker = join(project, '.git')
@@ -583,6 +606,80 @@ test('the phone reads projected settings and can change only phone preferences',
   expect((await fetch(base + '/api/settings/project', { headers })).status).toBe(404)
 })
 
+test('local phone settings require the launch bearer and a direct request to the mobile listener', async () => {
+  const url = base + '/api/settings/user?localPhone=true'
+  const { token } = await new H5AccessService().enable()
+  const file = join(sandbox.configDir, 'settings.json')
+  const before = await readFile(file, 'utf8').catch(() => null)
+  const mutation = { method: 'PUT', body: JSON.stringify({ leanModeEnabled: true }) }
+  for (const Authorization of ['', 'Bearer model-key', 'Bearer pet-key', 'Bearer ' + token]) {
+    const fakeHeaders = { ...headers, Authorization, 'X-Local-Phone': 'true' }
+    expect((await fetch(url, { headers: fakeHeaders })).status).toBe(401)
+    expect((await fetch(url, { ...mutation, headers: fakeHeaders })).status).toBe(401)
+  }
+  expect((await fetch(url + '&localToken=' + credential, { ...mutation, headers })).status).toBe(401)
+  for (const extra of [{ Origin: 'https://other.invalid' }, { 'X-Forwarded-For': '192.0.2.1' }]) {
+    expect((await fetch(url, { ...mutation, headers: { ...headers, ...extra } })).status).toBe(403)
+  }
+  expect(await readFile(file, 'utf8').catch(() => null)).toBe(before)
+})
+
+test('local phone settings use the desktop runtime fields and retain private network and future values', async () => {
+  const url = base + '/api/settings/user'
+  const put = (patch: object) => fetch(url, { headers, method: 'PUT', body: JSON.stringify(patch) })
+  const file = join(sandbox.configDir, 'settings.json')
+  const originalSettings = await readFile(file, 'utf8').catch(() => '{}')
+  const proxy = { mode: 'manual', url: 'http://fixture:secret@localhost:7777' }
+  const customWords = ['private word', 'word two']
+  const localRedaction = { enabled: true, personalInfo: true, customWords }
+  try {
+    await writeFile(file, JSON.stringify({
+      ...JSON.parse(originalSettings),
+      network: { proxy, future: 'retain network' },
+      localRedaction: { enabled: false, future: 'retain redaction' },
+      autoQuestion: { enabled: false, timeoutMinutes: 5, future: 'retain question' },
+      future: 'retain top level',
+    }))
+    const runtime = {
+      leanModeEnabled: true, agentTeamsEnabled: false, autoDreamEnabled: false,
+      autoCompactPercent: 27, outputLimitRetry: 'off', maxConcurrentSubagents: 3,
+      skipWebFetchPreflight: false, autoQuestion: { enabled: true, timeoutMinutes: 10 },
+    }
+    const network = { aiRequestTimeoutMs: 43_000 }
+    const results = await Promise.all([put(runtime), put({ network }), put({ localRedaction })])
+    expect(results.map(response => response.status)).toEqual([200, 200, 200])
+    const settings = await (await fetch(url, { headers })).json()
+    expect(settings).toMatchObject(runtime)
+    expect(settings.localRedaction).toEqual(localRedaction)
+    expect(settings.network).toEqual(network)
+    expect(settings.autoQuestion).toEqual(runtime.autoQuestion)
+    expect(settings).not.toHaveProperty('future')
+    expect(JSON.parse(await readFile(file, 'utf8'))).toMatchObject({
+      ...runtime, future: 'retain top level',
+      network: { ...network, proxy, future: 'retain network' },
+      localRedaction: { ...localRedaction, future: 'retain redaction' },
+      autoQuestion: { ...runtime.autoQuestion, future: 'retain question' },
+    })
+    expect((await put({ autoCompactPercent: null, maxConcurrentSubagents: null })).status).toBe(200)
+    const before = await readFile(file, 'utf8')
+    for (const patch of [
+      { network: { ...network, proxy } }, { network: { aiRequestTimeoutMs: 29_999 } },
+      { network: { aiRequestTimeoutMs: 2_147_483_648 } }, { network: { aiRequestTimeoutMs: '60000' } },
+      { localRedaction: { ...localRedaction, customWords: [false] } },
+      { localRedaction: { ...localRedaction, customWords: Array(101).fill('word') } },
+      { localRedaction: { ...localRedaction, future: true } }, { localRedaction: { enabled: true } },
+      { agentTeamsEnabled: 1 }, { autoDreamEnabled: 1 }, { autoCompactPercent: 101 },
+      { outputLimitRetry: 'on-demand' }, { maxConcurrentSubagents: -1 }, { skipWebFetchPreflight: 'no' },
+      { leanModeEnabled: false, cleanupPeriodDays: 0 }, { webSearch: { mode: 'auto' } },
+    ]) {
+      expect((await put(patch)).status).toBe(400)
+    }
+    expect(await readFile(file, 'utf8')).toBe(before)
+  } finally {
+    await writeFile(file, originalSettings)
+  }
+})
+
 test('phone lists use the first attachment caption or filename before truncating long titles', async () => {
   const upload = join(sandbox.configDir, 'uploads', crypto.randomUUID(), crypto.randomUUID() + '-notes 1.txt')
   const file = '@"' + upload + '"'
@@ -847,12 +944,18 @@ test('a missing or unreadable phone session never starts a CLI in the app home',
 })
 
 test('the ordinary desktop still uses its home when the session has no saved directory', async () => {
-  const sessionId = crypto.randomUUID()
+  const missingSessionId = crypto.randomUUID()
+  const legacyChannel = `desktop-channel-${crypto.randomUUID()}`
   const stop = new Error('fixture: captured desktop start')
   const start = spyOn(conversationService, 'startSession').mockRejectedValue(stop)
   try {
     process.execPath = execPath
-    await expect(ensureCliSessionStartedForControl(sessionId, new URL(base))).rejects.toBe(stop)
+    await expect(ensureCliSessionStartedForControl(missingSessionId, new URL(base))).rejects.toMatchObject({ code: 'SESSION_DELETED' })
+    expect(start).not.toHaveBeenCalled()
+
+    await expect(ensureCliSessionStartedForControl(legacyChannel, new URL(base))).rejects.toBe(stop)
+    expect(start).toHaveBeenCalledTimes(1)
+    expect(start.mock.calls[0]?.[0]).toBe(legacyChannel)
     expect(start.mock.calls[0]?.[1]).toBe(homedir())
   } finally {
     process.execPath = executable

@@ -122,6 +122,8 @@ export const COLLABORATION_READ_MAX_PAGES = 8
 export const COLLABORATION_WAIT_MIN_MS = 10_000
 export const COLLABORATION_WAIT_DEFAULT_MS = 30_000
 export const COLLABORATION_WAIT_MAX_MS = 300_000
+const OUTSIDE_COLLABORATION_SCOPE = 'Session outside the current collaboration scope'
+const READ_SCOPE_GUIDANCE = `${OUTSIDE_COLLABORATION_SCOPE}. For read-only access, ask the user to select the session again with @ in their next message here.`
 export const UNKNOWN_WAIT_TARGET_GUIDANCE = 'These are your Agent Team members, not collaboration sessions, so WaitSessions will never report on them. Their results, failures and questions arrive automatically as teammate messages. If you are waiting for teammates, end your turn instead of polling or sleeping.'
 export type CollaborationSnapshot = { revision: number; members: CollaborationMember[]; messages: CollaborationMessage[]; waitReason?: 'capacity_blocked'; guidance?: string; truncated?: boolean; omittedMessages?: number; omittedMembers?: number; requestedTimeoutMs?: number; timeoutMs?: number }
 
@@ -211,7 +213,12 @@ export class SessionCollaborationService {
   private userInputs = new Map<string, number>()
   private heldCreations = new Set<string>()
   private changeOperations = new Map<string, Promise<void>>()
-  private userAdmissions = new Map<string, { token: symbol; previous: { state: CollaborationState; stopped: boolean } }>()
+  private userAdmissions = new Map<string, {
+    token: symbol
+    isCurrent: () => boolean
+    inputStarted: boolean
+    previous: { state: CollaborationState; stopped: boolean; permissionResolved?: boolean }
+  }>()
   private missingDecisionCallers = new Set<string>()
 
   constructor(private readonly deps: SessionCollaborationDependencies) {
@@ -769,14 +776,21 @@ export class SessionCollaborationService {
     return [...ids]
   }
 
-  private async authorizeTarget(sessionId: string, scope?: CollaborationCallerScope, permission: 'read' | 'write' = 'read'): Promise<void> {
+  private async authorizeTarget(
+    sessionId: string,
+    scope: CollaborationCallerScope | undefined,
+    permission: 'read' | 'write',
+    signal?: AbortSignal,
+  ): Promise<void> {
     if (!scope || sessionId === scope.callerSessionId) return
     if (permission === 'write' && this.writableSessionIds(scope).has(sessionId)) return
-    if ((await this.readableSessionIds(scope)).has(sessionId)) {
+    const allowed = await this.readableSessionIds(scope, signal)
+    signal?.throwIfAborted()
+    if (allowed.has(sessionId)) {
       if (permission === 'read') return
       throw new ApiError(403, 'The referenced session is read-only; sending messages is not allowed', 'FORBIDDEN')
     }
-    throw new ApiError(403, 'Session outside the current collaboration scope', 'FORBIDDEN')
+    throw new ApiError(403, permission === 'read' ? READ_SCOPE_GUIDANCE : OUTSIDE_COLLABORATION_SCOPE, 'FORBIDDEN')
   }
 
   async candidates(query?: string, signal?: AbortSignal): Promise<{ sessions: Array<{ sessionId: string; title: string; cwd: string; status: string; updatedAt: string }> }> {
@@ -801,7 +815,7 @@ export class SessionCollaborationService {
   }
 
   async read(sessionId: string, options: { cursor?: string; limit?: number; includeOutputs?: boolean; maxOutputCharsPerItem?: number; signal?: AbortSignal } = {}, scope?: CollaborationCallerScope): Promise<unknown> {
-    await this.authorizeTarget(sessionId, scope)
+    await this.authorizeTarget(sessionId, scope, 'read', options.signal)
     options.signal?.throwIfAborted()
     let baseCursor: string | undefined
     let end: number | undefined
@@ -947,7 +961,7 @@ export class SessionCollaborationService {
     if (!await this.deps.sessions.exists(targetSessionId)) throw ApiError.notFound('Target session not found')
     const message = await this.mutate(() => {
       if (scope && !this.writableSessionIds(scope).has(targetSessionId)) {
-        throw new ApiError(403, 'Session outside the current collaboration scope', 'FORBIDDEN')
+        throw new ApiError(403, OUTSIDE_COLLABORATION_SCOPE, 'FORBIDDEN')
       }
       if (this.ensureMember(callerSessionId).stopped) throw ApiError.conflict('Caller session was stopped; new user input is required')
       this.ensureMember(targetSessionId)
@@ -995,8 +1009,9 @@ export class SessionCollaborationService {
     const noteTimeout = (snapshot: CollaborationSnapshot): CollaborationSnapshot => requestedTimeoutMs === clampedTimeoutMs ? snapshot : { ...snapshot, requestedTimeoutMs, timeoutMs: clampedTimeoutMs, guidance: [`Requested timeout of ${requestedTimeoutMs}ms was clamped to ${clampedTimeoutMs}ms.`, snapshot.guidance].filter(Boolean).join('\n\n') }
     const inputVersion = callerSessionId ? this.userInputs.get(callerSessionId) ?? 0 : 0
     // The agent bridge names its caller: waits never report on sessions outside its scope.
-    const allowed = scope ? await this.readableSessionIds(scope) : undefined
-    if (allowed && sessionIds?.some(id => !allowed.has(id))) throw new ApiError(403, 'Session outside the current collaboration scope', 'FORBIDDEN')
+    const allowed = scope ? await this.readableSessionIds(scope, signal) : undefined
+    signal?.throwIfAborted()
+    if (allowed && sessionIds?.some(id => !allowed.has(id))) throw new ApiError(403, READ_SCOPE_GUIDANCE, 'FORBIDDEN')
     const current = await this.status(allowed && !sessionIds ? [...allowed] : sessionIds)
     if (sessionIds?.length && callerSessionId && this.deps.sessions.teamMemberIdentities) {
       // A team lead that waits on its own members' names or worker session ids
@@ -1166,7 +1181,7 @@ export class SessionCollaborationService {
   async admitUserTurn(sessionId: string, canAdmit: () => boolean = () => true): Promise<{ release(): Promise<void> }> {
     await this.ready; await this.tail
     const token = Symbol(sessionId)
-    const previous = await this.mutate(() => {
+    await this.mutate(() => {
       if (Object.values(this.store.modelChanges ?? {}).some(change => (change.state === 'pending' || change.state === 'applying') && change.selections.some(item => item.sessionId === sessionId))) throw ApiError.conflict('Model change in progress; wait before sending a new message')
       if (!canAdmit()) throw ApiError.conflict('Session turn was cancelled before admission')
       const member = this.ensureMember(sessionId)
@@ -1174,15 +1189,20 @@ export class SessionCollaborationService {
       if (!this.hasWorkerCapacity(sessionId)) throw new ApiError(409, 'All three worker slots are occupied. Wait for a worker to finish before sending this turn.', 'SESSION_WORKER_CAPACITY')
       member.state = 'running'
       member.stopped = false
-      this.userAdmissions.set(sessionId, { token, previous })
-      return previous
+      this.userAdmissions.set(sessionId, { token, previous, isCurrent: canAdmit, inputStarted: false })
     })
     return { release: async () => {
       await this.mutate(() => {
-        if (this.userAdmissions.get(sessionId)?.token !== token) return
+        const admission = this.userAdmissions.get(sessionId)
+        if (admission?.token !== token) return
         this.userAdmissions.delete(sessionId)
         const member = this.store.members[sessionId]
-        if (member?.state === 'running') Object.assign(member, previous)
+        const { previous } = admission
+        if (member?.state === 'running' || (member?.state === 'blocked' && previous.stopped)) {
+          member.stopped = previous.stopped
+          // The preparing turn itself looked running at approval time.
+          member.state = previous.permissionResolved ? this.deps.runtime.getState?.(sessionId) ?? 'idle' : previous.state
+        }
       })
       await this.pump()
     } }
@@ -1193,6 +1213,8 @@ export class SessionCollaborationService {
     this.userInputs.set(sessionId, (this.userInputs.get(sessionId) ?? 0) + 1)
     await this.mutate(() => {
       if (Object.values(this.store.modelChanges ?? {}).some(change => change.state === 'applying' && change.selections.some(item => item.sessionId === sessionId))) return
+      const admission = this.userAdmissions.get(sessionId)
+      if (admission) this.userAdmissions.set(sessionId, { ...admission, inputStarted: true })
       const member = this.ensureMember(sessionId); member.stopped = false; member.state = 'running'
       delete member.continuationId; delete member.continuationSourceSessionId
       for (const message of this.store.messages) if (message.targetSessionId === sessionId && message.status === 'queued') { delete message.error; delete message.errorCode }
@@ -1236,7 +1258,27 @@ export class SessionCollaborationService {
       // Replayed terminal events cannot move a completion into another day, or
       // complete a newer turn that has already started on this session.
       if (state === 'completed' && eventId && member.completionResultId === eventId) return
-      this.userAdmissions.delete(sessionId)
+      const admission = this.userAdmissions.get(sessionId)
+      if ((state === 'running' || state === 'idle') && eventId !== undefined) {
+        // A matching decision releases only the permission wait. A reservation
+        // still owns its slot and must not roll back to a resolved request.
+        if (admission?.previous.state === 'blocked') {
+          this.userAdmissions.set(sessionId, { ...admission, previous: { ...admission.previous, permissionResolved: true } })
+        }
+        if (!member.stopped && member.state === 'blocked') {
+          member.state = admission ? 'running' : state
+          delete member.result
+        }
+        return
+      }
+      if (admission && state !== 'blocked') {
+        // Only the current input can commit. Historical consumption returns
+        // idle, and a terminal result can precede the scheduled enqueue ack
+        // only after the handler has relinquished that turn.
+        if (state === 'idle' || !admission.inputStarted) return
+        if (state !== 'running' && admission.isCurrent()) return
+        this.userAdmissions.delete(sessionId)
+      }
       const changed = member.state !== state || member.result !== result
       if (state === 'completed' && !member.stopped && (changed || eventId || !member.completedAt)) {
         member.completedAt = (this.deps.now?.() ?? new Date()).toISOString()

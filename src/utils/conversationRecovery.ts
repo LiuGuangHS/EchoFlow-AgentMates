@@ -4,7 +4,14 @@ import type { UUID } from 'crypto'
 import { relative } from 'path'
 import { getCwd } from 'src/utils/cwd.js'
 import { addInvokedSkill } from '../bootstrap/state.js'
+import {
+  isPlanExecutionContent,
+  PLAN_EXECUTION_ORIGIN,
+  PLAN_REJECTION_MESSAGE,
+  PLAN_REJECTION_WITH_REASON_PREFIX,
+} from '../constants/messages.js'
 import type { ExecutionMetadata } from '../server/services/sessionExecutionBinding.js'
+import { EXIT_PLAN_MODE_TOOL_NAME } from '../tools/ExitPlanModeTool/constants.js'
 import { asSessionId } from '../types/ids.js'
 import type {
   AttributionSnapshotMessage,
@@ -13,6 +20,7 @@ import type {
   LogOption,
   PersistedWorktreeSession,
   SerializedMessage,
+  TranscriptMessage,
 } from '../types/logs.js'
 import type {
   Message,
@@ -33,6 +41,7 @@ import {
   filterOrphanedThinkingOnlyMessages,
   filterUnresolvedToolUses,
   filterWhitespaceOnlyAssistantMessages,
+  isSyntheticMessage,
   isToolUseResultMessage,
   NO_RESPONSE_REQUESTED,
   normalizeMessages,
@@ -42,6 +51,7 @@ import { processSessionStartHooks } from './sessionStart.js'
 import {
   buildConversationChain,
   checkResumeConsistency,
+  findLatestTranscriptLeaf,
   getLastSessionLog,
   getSessionIdFromLog,
   isLiteLog,
@@ -292,11 +302,11 @@ export function deserializeMessagesWithInterruptDetection(
       filteredToolUses,
     ) as NormalizedMessage[]
 
-    // Filter out assistant messages with only whitespace text content.
-    // This can happen when model outputs "\n\n" before thinking, user cancels mid-stream.
-    const filteredMessages = filterWhitespaceOnlyAssistantMessages(
-      filteredThinking,
-    ) as NormalizedMessage[]
+    // The API filter also merges adjacent users after removing whitespace.
+    // Keep each input's UUID and origin separate until resume selects the prompt.
+    const filteredMessages = filteredThinking.filter(message =>
+      message.type !== 'assistant' || filterWhitespaceOnlyAssistantMessages([message]).length > 0,
+    )
 
     // A caller-chosen rewind point is an exact boundary, not an interrupted
     // turn: nothing synthetic (continuation prompt, assistant sentinel) may be
@@ -308,7 +318,7 @@ export function deserializeMessagesWithInterruptDetection(
       }
     }
 
-    const internalState = detectTurnInterruption(filteredMessages)
+    const internalState = detectTurnInterruption(filteredMessages, migratedMessages)
 
     // Transform mid-turn interruptions into interrupted_prompt by appending
     // a synthetic continuation message. This unifies both interruption kinds
@@ -366,6 +376,56 @@ type InternalInterruptionState =
   | TurnInterruptionState
   | { kind: 'interrupted_turn' }
 
+// Inspect the original chain: an unresolved ExitPlanMode is filtered out of
+// the API history, but its approval may already have reached the old process.
+// An unmarked legacy follow-up needs a plan exit across the restart sentinel.
+function isPlanExecutionTurn(history: Message[], lastMessage: NormalizedMessage): boolean {
+  let legacyFollowUp = false
+  const stopped = isSyntheticMessage(lastMessage)
+  const deniedByToolUseId = new Map<string, boolean>()
+  for (let i = history.length - 1; i >= 0; i--) {
+    const record = history[i]!
+    if (record.type === 'assistant') {
+      if (record.isApiErrorMessage || isSyntheticMessage(record)) continue
+      const content = record.message.content
+      if (Array.isArray(content) && content.some(block =>
+        block.type === 'tool_use' && block.name === EXIT_PLAN_MODE_TOOL_NAME &&
+        !deniedByToolUseId.get(block.id),
+      )) {
+        return legacyFollowUp || ('entrypoint' in record && record.entrypoint === 'claude-desktop')
+      }
+      // A completed response separates an older plan from a new human prompt.
+      if (legacyFollowUp) return false
+      continue
+    }
+    if (record.type !== 'user' || record.isMeta) continue
+    if (isToolUseResultMessage(record)) {
+      // A later Stop supersedes the denial's instruction to revise the plan.
+      if (stopped || !Array.isArray(record.message.content)) continue
+      for (const block of record.message.content) {
+        if (block.type !== 'tool_result' || !block.tool_use_id) continue
+        // Only an explicit desktop denial means "keep planning". A generic
+        // error or a conflicting receipt leaves the approval outcome unknown.
+        const denied = block.is_error === true && typeof block.content === 'string' &&
+          (block.content === PLAN_REJECTION_MESSAGE || block.content.startsWith(PLAN_REJECTION_WITH_REASON_PREFIX))
+        const id = block.tool_use_id
+        deniedByToolUseId.set(id, denied && deniedByToolUseId.get(id) !== false)
+      }
+      continue
+    }
+    if (record.origin) {
+      return !legacyFollowUp && record.origin.kind === 'channel' &&
+        record.origin.server === PLAN_EXECUTION_ORIGIN.server
+    }
+    if (isSyntheticMessage(record)) continue
+    if ('entrypoint' in record && record.entrypoint === 'cli') return false
+    if (legacyFollowUp || !isPlanExecutionContent(record.message.content)) return false
+    legacyFollowUp = true
+    deniedByToolUseId.clear()
+  }
+  return false
+}
+
 /**
  * Determines whether the conversation was interrupted mid-turn based on the
  * last message after filtering. An assistant as last message (after filtering
@@ -378,6 +438,7 @@ type InternalInterruptionState =
  */
 function detectTurnInterruption(
   messages: NormalizedMessage[],
+  history: Message[],
 ): InternalInterruptionState {
   if (messages.length === 0) {
     return { kind: 'none' }
@@ -409,6 +470,8 @@ function detectTurnInterruption(
     // the last message means the turn most likely completed normally.
     return { kind: 'none' }
   }
+
+  if (isPlanExecutionTurn(history, lastMessage)) return { kind: 'none' }
 
   // An inbox delivery owns its stable ID even if the last record is a tool
   // result. Auto-resume would turn it into a new, unrelated human prompt.
@@ -521,34 +584,50 @@ export function restoreSkillStateFromMessages(messages: Message[]): void {
   }
 }
 
+function hasAmbiguousWorkerBranches(
+  messages: ReadonlyMap<UUID, TranscriptMessage>,
+  leaves: ReadonlySet<UUID>,
+): boolean {
+  const mainTips = [...leaves].filter(uuid => !messages.get(uuid)?.isSidechain)
+  if (mainTips.length < 2 || mainTips.length === leaves.size) return false
+
+  // Match the leaf reader: walk through trailing metadata to the nearest
+  // conversation message. Shared tails and corrupt cycles are visited once.
+  const workerParents = new Set<UUID>()
+  for (const row of messages.values()) {
+    if (!row.isSidechain) continue
+    let parent = row.parentUuid ? messages.get(row.parentUuid) : undefined
+    while (parent && !parent.isSidechain && !workerParents.has(parent.uuid)) {
+      workerParents.add(parent.uuid)
+      if (parent.type === 'user' || parent.type === 'assistant') break
+      parent = parent.parentUuid ? messages.get(parent.parentUuid) : undefined
+    }
+  }
+  return mainTips.every(uuid => workerParents.has(uuid))
+}
+
 /**
  * Chain-walk a transcript jsonl by path.  Same sequence loadFullLog
  * runs internally — loadTranscriptFile → find newest non-sidechain
  * leaf → buildConversationChain → removeExtraFields — just starting
  * from an arbitrary path instead of the sid-derived one.
  *
- * leafUuids is populated by loadTranscriptFile as "uuids that no
- * other message's parentUuid points at" — the chain tips.  There can
- * be several (sidechains, orphans); newest non-sidechain is the main
- * conversation's end.
+ * A worker can start at a main reply. Resume from the main thread even
+ * when the worker continued after that reply.
  */
 export async function loadMessagesFromJsonlPath(path: string): Promise<{
   messages: SerializedMessage[]
   sessionId: UUID | undefined
 }> {
-  const { messages: byUuid, leafUuids } = await loadTranscriptFile(path)
-  let tip: (typeof byUuid extends Map<UUID, infer T> ? T : never) | null = null
-  let tipTs = 0
-  for (const m of byUuid.values()) {
-    if (m.isSidechain || !leafUuids.has(m.uuid)) continue
-    const ts = new Date(m.timestamp).getTime()
-    if (ts > tipTs) {
-      tipTs = ts
-      tip = m
-    }
+  // The large-file single-chain filter would discard competing worker branches.
+  const { messages: byUuid, leafUuids } = await loadTranscriptFile(path, { keepAllLeaves: true })
+  const tip = findLatestTranscriptLeaf(byUuid, leafUuids)
+  if (!tip || hasAmbiguousWorkerBranches(byUuid, leafUuids)) {
+    return { messages: [], sessionId: undefined }
   }
-  if (!tip) return { messages: [], sessionId: undefined }
   const chain = buildConversationChain(byUuid, tip)
+  // removeExtraFields would turn a worker ancestor into a main-thread message.
+  if (chain.some(row => row.isSidechain)) return { messages: [], sessionId: undefined }
   return {
     messages: removeExtraFields(chain),
     // Leaf's sessionId — forked sessions copy chain[0] from the source

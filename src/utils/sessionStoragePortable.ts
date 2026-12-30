@@ -110,6 +110,98 @@ export function extractLastJsonStringField(
   return lastValue
 }
 
+/**
+ * Like extractJsonStringField but returns the first `maxLen` characters of the
+ * value even when the closing quote is missing (truncated buffer). Newline
+ * escapes are replaced with spaces and the result is trimmed.
+ */
+function extractJsonStringFieldPrefix(
+  text: string,
+  key: string,
+  maxLen: number,
+): string {
+  const patterns = [`"${key}":"`, `"${key}": "`]
+  for (const pattern of patterns) {
+    const idx = text.indexOf(pattern)
+    if (idx < 0) continue
+
+    const valueStart = idx + pattern.length
+    // Grab up to maxLen characters from the value, stopping at closing quote
+    let i = valueStart
+    let collected = 0
+    while (i < text.length && collected < maxLen) {
+      if (text[i] === '\\') {
+        i += 2 // skip escaped char
+        collected++
+        continue
+      }
+      if (text[i] === '"') break
+      i++
+      collected++
+    }
+    const raw = text.slice(valueStart, i)
+    return raw.replace(/\\n/g, ' ').replace(/\\t/g, ' ').trim()
+  }
+  return ''
+}
+
+type SessionHeader = {
+  isSidechain: boolean
+  teamName?: string
+  agentSetting?: string
+  cwd?: string
+  promptPreview?: string
+}
+
+function parseHeadRecord(line: string): Record<string, unknown> | undefined {
+  try {
+    return JSON.parse(line)
+  } catch {
+    return undefined
+  }
+}
+
+// A session-meta record can precede the first message. Old files may also
+// contain worker messages or nested tool fields named isSidechain/teamName.
+// Read ownership only from the envelope of the first main conversation row.
+export function extractSessionHeader(head: string): SessionHeader {
+  const header: SessionHeader = { isSidechain: false }
+  const lines = head.split('\n')
+  let foundMain = false
+  for (const [index, line] of lines.entries()) {
+    if (!line || (foundMain && !line.includes('"agentSetting"'))) continue
+    let row = parseHeadRecord(line)
+    const truncated = !row && index === lines.length - 1
+    if (truncated) {
+      // insertMessageChain writes ownership before message. A large body can
+      // cross the head window, so parse only the complete fields before it.
+      const end = line.search(/,\s*"message"\s*:/)
+      if (end > 0) row = parseHeadRecord(line.slice(0, end) + '}')
+    }
+    if (!row) continue
+    if (row.type === 'agent-setting' && typeof row.agentSetting === 'string') {
+      header.agentSetting = row.agentSetting
+    }
+    if (foundMain) continue
+    if (row.type !== 'user' && row.type !== 'assistant') continue
+    if (row.isSidechain === true) {
+      header.isSidechain = true
+      continue
+    }
+    foundMain = true
+    header.isSidechain = false
+    if (typeof row.cwd === 'string') header.cwd = row.cwd
+    if (typeof row.teamName === 'string') header.teamName = row.teamName
+    if (truncated && row.type === 'user' && !row.isMeta && !row.isCompactSummary && !line.includes('"tool_result"')) {
+      const preview = extractJsonStringFieldPrefix(line, 'content', 200) ||
+        extractJsonStringFieldPrefix(line, 'text', 200)
+      if (!SKIP_FIRST_PROMPT_PATTERN.test(preview)) header.promptPreview = preview
+    }
+    if (!head.includes('"agentSetting"')) break
+  }
+  return header
+}
+
 // ---------------------------------------------------------------------------
 // First prompt extraction from head chunk
 // ---------------------------------------------------------------------------
@@ -154,7 +246,7 @@ export function extractFirstPromptFromHead(head: string): string {
 
     try {
       const entry = JSON.parse(line) as Record<string, unknown>
-      if (entry.type !== 'user') continue
+      if (entry.type !== 'user' || entry.isSidechain === true) continue
 
       const message = entry.message as Record<string, unknown> | undefined
       if (!message) continue

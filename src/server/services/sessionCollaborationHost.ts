@@ -8,6 +8,7 @@ import { sessionService } from './sessionService.js'
 import { SearchService } from './searchService.js'
 import { SettingsService } from './settingsService.js'
 import { conversationService, ControlRequestOutcomeUnknownError } from './conversationService.js'
+import { computerUseApprovalService } from './computerUseApprovalService.js'
 import { getRepositoryContext } from './repositoryLaunchService.js'
 import { SessionCollaborationService } from './sessionCollaborationService.js'
 import { registerSessionTurnAdmissionGuard, observeSessionTurns, type SessionTurnEvent } from './sessionTurnEvents.js'
@@ -18,6 +19,7 @@ import { applyCollaborationRuntime, stopCollaborationRuntime, getCollaborationRu
 import { ApiError } from '../middleware/errorHandler.js'
 import { powerActivityClock } from './powerActivityClock.js'
 import { migrationMaintenance } from '../migrationMaintenance.js'
+import { bindMobileTerminalWrites } from './mobileSessionActivity.js'
 
 /** Explicit choices do not depend on a parent provider that may have been removed. */
 export async function resolveCollaborationRuntime(callerSessionId: string, input: SessionRuntimeInput) {
@@ -66,6 +68,8 @@ export function configureSessionCollaborationHost(serverHost: string, serverPort
   // Read persisted decisions now, including in migration validation mode.
   void getSessionCollaborationOwner().ready.catch(error => console.error('[SessionCollaboration] State load failed', error))
   let eventTail: Promise<void> = Promise.resolve()
+  const terminalWrites = new Map<string, Promise<void>>()
+  const unbind = bindMobileTerminalWrites(terminalWrites)
   const removeGuard = registerSessionTurnAdmissionGuard(async (sessionId, canAdmit) => {
     // Previously emitted lifecycle events belong before this new reservation.
     await eventTail
@@ -77,19 +81,26 @@ export function configureSessionCollaborationHost(serverHost: string, serverPort
   let disposed = false
   const removeObserver = observeSessionTurns(event => {
     pendingTurnEvents += 1
-    eventTail = eventTail.then(async () => {
+    const settled = eventTail.then(async () => {
       if (disposed) return
       await handleSessionCollaborationEvent(await getSessionCollaborationService(), event)
     }).catch(error => console.error('[SessionCollaboration] Event failed', error)).finally(() => {
+      if (terminalWrites.get(event.sessionId) === settled) terminalWrites.delete(event.sessionId)
       pendingTurnEvents -= 1
       if (pendingTurnEvents === 0) powerActivityClock.changed()
     })
+    eventTail = settled
+    if (event.type === 'stopped' || event.type === 'deleted' ||
+        (event.type === 'output' && isRootResult(event.message))) {
+      terminalWrites.set(event.sessionId, settled)
+    }
   })
   unsubscribe = removeObserver
   return () => {
     disposed = true
     removeGuard()
     removeObserver()
+    unbind()
     if (unsubscribe === removeObserver) { unsubscribe = undefined; current = undefined }
   }
 }
@@ -260,11 +271,22 @@ export async function getSessionCollaborationService(): Promise<SessionCollabora
   return owner.service
 }
 
+// Nested results and incomplete envelopes cannot settle a root turn.
+function isRootResult(message: Record<string, unknown>) {
+  return message.type === 'result' && !message.parent_tool_use_id && typeof message.is_error === 'boolean'
+}
+
+// Control IDs are scoped to the current host. MCP registration, model changes
+// and inbox acknowledgments share the same response envelope as approvals.
+type SessionApprovals = Map<string, Map<string, string | undefined>>
+const observedApprovals = new WeakMap<SessionCollaborationService, SessionApprovals>()
+
 export async function handleSessionCollaborationEvent(service: SessionCollaborationService, event: SessionTurnEvent): Promise<boolean> {
   // A renderer input arrives before the CLI is started. Only reopen its fence
   // here; the shared admission's committed event proves the SDK can accept the
   // pending collaboration inbox without racing process startup.
   if (event.type !== 'output') {
+    if (event.type === 'stopped' || event.type === 'deleted') observedApprovals.get(service)?.delete(event.sessionId)
     if (event.type === 'user-input') await service.onUserInput(event.sessionId, { dispatch: false })
     else if (event.type === 'input-committed') await service.onSessionState(event.sessionId, 'running')
     else if (event.type === 'stopped') await service.onStopped(event.sessionId)
@@ -276,19 +298,53 @@ export async function handleSessionCollaborationEvent(service: SessionCollaborat
   if (message.type === 'system' && message.subtype === 'session_message_receipt' && message.status === 'consumed') {
     await service.onMessageConsumed(message.message_id, event.sessionId)
     collaborationStateChanged = true
-  } else if (message.type === 'result') {
-    // Nested results and incomplete envelopes are not proof that the root turn succeeded.
-    if (message.parent_tool_use_id || typeof message.is_error !== 'boolean') return false
+  } else if (isRootResult(message)) {
+    // A lead can finish while its workers still have pending requests. Keep
+    // their decisions observable without carrying dead CLI requests forward.
+    const sessions = observedApprovals.get(service)
+    const pending = sessions?.get(event.sessionId)
+    if (pending) {
+      const live = new Set([
+        ...conversationService.getPendingPermissionRequests(event.sessionId),
+        ...computerUseApprovalService.getPendingRequests(event.sessionId),
+      ].map(request => request.requestId))
+      for (const id of pending.keys()) if (!live.has(id)) pending.delete(id)
+      if (!pending.size) sessions?.delete(event.sessionId)
+    }
     const succeeded = !message.is_error && (!message.subtype || message.subtype === 'success')
     await service.onSessionState(event.sessionId, succeeded ? 'completed' : 'failed',
       String(message.result ?? message.errors?.join('\n') ?? '').slice(0, 8000), message.uuid)
     collaborationStateChanged = true
   } else if (message.type === 'control_request' && message.request?.subtype === 'can_use_tool') {
+    if (typeof message.request_id !== 'string' || !message.request_id) return false
+    const sessions: SessionApprovals = observedApprovals.get(service) ?? new Map()
+    const pending = sessions.get(event.sessionId) ?? new Map<string, string | undefined>()
+    pending.set(message.request_id, message.request.request_instance_id)
+    sessions.set(event.sessionId, pending)
+    observedApprovals.set(service, sessions)
     await service.onSessionState(event.sessionId, 'blocked', `Waiting for permission: ${message.request.tool_name ?? 'tool'}`, message.request_id)
     collaborationStateChanged = true
   } else if (message.type === 'control_response' || message.type === 'control_cancel_request') {
-    if (getSessionTurnState(event.sessionId) === 'running') {
-      await service.onSessionState(event.sessionId, 'running')
+    const requestId = message.response?.request_id ?? message.request_id
+    const sessions = observedApprovals.get(service)
+    const pending = sessions?.get(event.sessionId)
+    if (!pending?.has(requestId)) return false
+    const instance = pending.get(requestId)
+    if (message.request_instance_id !== undefined && instance !== message.request_instance_id) return false
+    // A worker can finish before another owner of the same SDK ID. Follow
+    // the surviving instance, including an early cancellation during shutdown.
+    const remaining = conversationService.getPendingPermissionRequests(event.sessionId, true)
+      .find(request => request.requestId === requestId)
+    if (remaining) {
+      if (remaining.requestInstanceId) pending.set(requestId, remaining.requestInstanceId)
+      return false
+    }
+    pending.delete(requestId)
+    if (pending.size) return false
+    sessions?.delete(event.sessionId)
+    const state = getSessionTurnState(event.sessionId)
+    if (state !== 'blocked') {
+      await service.onSessionState(event.sessionId, state, undefined, requestId)
       collaborationStateChanged = true
     }
   }

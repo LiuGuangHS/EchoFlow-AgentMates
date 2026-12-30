@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test'
-import { access, mkdir, mkdtemp, readFile, rm, symlink, utimes, writeFile } from 'node:fs/promises'
+import { access, mkdir, mkdtemp, readFile, rename, rm, symlink, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { cleanupOldFileHistoryBackups, cleanupOldSessionEnvDirs, cleanupOldSessionFiles } from './cleanup.js'
@@ -258,6 +258,46 @@ describe('archived session retention', () => {
       expect(archivedDuringScan).toBe(true)
       expect(result).toEqual({ messages: 0, errors: 0 })
       for (const file of files) expect(await readFile(file, 'utf8')).toBe(fixtureBytes)
+    } finally { probe.mockRestore() }
+  })
+
+  it.each([
+    ['file-history', 'refreshed'], ['session-env', 'refreshed'],
+    ['file-history', 'replaced'], ['session-env', 'replaced'], ['transcript', 'replaced'],
+    ['transcript', 'future marker'], ['file-history', 'missing marker'], ['session-env', 'future marker'],
+  ])('retention rechecks the %s candidate under lock when %s', async (kind, change) => {
+    const files = await fixture(ordinaryId)
+    for (const file of files) await utimes(file, new Date(), new Date())
+    const backing = files[kind === 'transcript' ? 0 : kind === 'file-history' ? 4 : 5]!
+    const candidate = kind === 'transcript' ? backing : dirname(backing)
+    await utimes(candidate, oldDate, oldDate)
+    const marker = join(getEchoFlowInternalDir(configDir), 'session-archives.legacy-jsonl-migration.json')
+    const fsImpl = getFsImplementation()
+    const stat = fsImpl.stat.bind(fsImpl)
+    let changed = false
+    const probe = spyOn(fsImpl, 'stat').mockImplementation(async file => {
+      const snapshot = await stat(file)
+      if (file === candidate && !changed) {
+        changed = true
+        if (change === 'refreshed') await utimes(candidate, new Date(), new Date())
+        if (change === 'replaced') {
+          await rename(candidate, candidate + '.before')
+          if (candidate !== backing) await mkdir(candidate)
+          await writeFile(backing, 'replacement')
+          await utimes(candidate, oldDate, oldDate)
+        }
+        if (change === 'future marker') await writeFile(marker, '{"schemaVersion":2,"archiveStateRequired":false}')
+        if (change === 'missing marker') await rm(marker)
+      }
+      return snapshot
+    })
+    try {
+      const result = kind === 'file-history' ? await cleanupOldFileHistoryBackups()
+        : kind === 'session-env' ? await cleanupOldSessionEnvDirs()
+          : await cleanupOldSessionFiles(cutoff)
+      expect(changed).toBe(true)
+      expect(result).toEqual({ messages: 0, errors: change.includes('marker') ? 1 : 0 })
+      expect(await readFile(backing, 'utf8')).toBe(change === 'replaced' ? 'replacement' : fixtureBytes)
     } finally { probe.mockRestore() }
   })
 

@@ -2,10 +2,11 @@ import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, st
 import { randomUUID } from 'node:crypto'
 import { basename, dirname, join } from 'node:path'
 import { getEchoFlowInternalDir } from './echoFlowConfigRoot.js'
-import { lock } from './lockfile.js'
+import { decodeJsonText, parseStoredJson, stringifyJsonUpdate } from './jsonRead.js'
+import { assertHeld, lock, lockDirectoryGuard, withLease } from './lockfile.js'
 import { listLegacyArchiveTranscripts, migrateArchiveState, parseSessionArchiveMarker, readLegacyArchiveTranscript, sessionArchiveMarkerName, sessionArchiveStateName, type ArchiveRecord, type ArchiveState } from './sessionArchiveData.js'
 
-type Snapshot = { revision: string; state: ArchiveState; ids: ReadonlySet<string> }
+type Snapshot = { revision: string; state: ArchiveState; ids: ReadonlySet<string>; raw?: Buffer }
 const cache = new Map<string, Snapshot>()
 const mutationQueues = new Map<string, Promise<void>>()
 
@@ -20,8 +21,12 @@ export async function withSessionArchiveLock<T>(configDir: string, action: () =>
   const previous = mutationQueues.get(filePath) ?? Promise.resolve()
   const operation = previous.catch(() => {}).then(async () => {
     mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 })
-    const release = await lock(filePath, { realpath: false, retries: { retries: 30, minTimeout: 10, maxTimeout: 100 } })
-    try { return await action() } finally { await release() }
+    const lockfilePath = filePath + '.lock'
+    const guard = lockDirectoryGuard(lockfilePath)
+    return withLease(onCompromised => lock(filePath, {
+      realpath: false, lockfilePath, fs: guard.fs, onCompromised,
+      retries: { retries: 30, minTimeout: 10, maxTimeout: 100 },
+    }), action, guard.inspect)
   })
   const queued = operation.then(() => {}, () => {})
   mutationQueues.set(filePath, queued)
@@ -34,16 +39,17 @@ export function readSessionArchives(configDir: string): Snapshot {
   const filePath = statePath(configDir)
   let revision: string
   try {
-    const stat = statSync(filePath)
-    revision = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`
+    const stat = statSync(filePath, { bigint: true })
+    revision = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
     return { revision: 'missing', state: { schemaVersion: 1, sessions: {} }, ids: new Set() }
   }
   const previous = cache.get(filePath)
   if (previous?.revision === revision) return previous
-  const state = migrateArchiveState(JSON.parse(readFileSync(filePath, 'utf8')))
-  const snapshot = { revision, state, ids: new Set(Object.entries(state.sessions).filter(([, value]) => value.archived).map(([id]) => id)) }
+  const raw = readFileSync(filePath)
+  const state = migrateArchiveState(parseStoredJson(decodeJsonText(raw)))
+  const snapshot = { revision, state, raw, ids: new Set(Object.entries(state.sessions).filter(([, value]) => value.archived).map(([id]) => id)) }
   cache.delete(filePath)
   cache.set(filePath, snapshot)
   while (cache.size > 16) cache.delete(cache.keys().next().value!)
@@ -54,24 +60,25 @@ function legacyMigrationPath(configDir: string): string {
   return join(getEchoFlowInternalDir(configDir), sessionArchiveMarkerName)
 }
 
-function readLegacyMigrationMarker(configDir: string): { revision: string; archiveStateRequired: boolean } | null {
-  let raw: string
-  try { raw = readFileSync(legacyMigrationPath(configDir), 'utf8') } catch (error) {
+function readLegacyMigrationMarker(configDir: string) {
+  let raw: Buffer
+  try { raw = readFileSync(legacyMigrationPath(configDir)) } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
     throw error
   }
-  const marker = parseSessionArchiveMarker(JSON.parse(raw))
+  const revision = decodeJsonText(raw)
+  const marker = parseSessionArchiveMarker(parseStoredJson(revision))
   if (marker.archiveStateRequired && readSessionArchives(configDir).revision === 'missing') {
     throw new Error('Migrated session archive state is missing; cleanup was stopped')
   }
-  return { revision: raw, archiveStateRequired: marker.archiveStateRequired }
+  return { revision, raw, archiveStateRequired: marker.archiveStateRequired }
 }
 
 function legacyMigrationComplete(configDir: string): boolean {
   return readLegacyMigrationMarker(configDir) !== null
 }
 
-export type SessionArchiveSnapshot = Snapshot & { migrationComplete: boolean }
+export type SessionArchiveSnapshot = Snapshot & { migrationComplete: boolean; markerRaw?: Buffer }
 
 /** Browsing observes validated state without importing transcripts or publishing completion. */
 export function readSessionArchiveSnapshot(configDir: string): SessionArchiveSnapshot {
@@ -80,7 +87,7 @@ export function readSessionArchiveSnapshot(configDir: string): SessionArchiveSna
   if (marker?.archiveStateRequired && snapshot.revision === 'missing') {
     throw new Error('Migrated session archive state is missing; cleanup was stopped')
   }
-  return { ...snapshot, migrationComplete: marker !== null, revision: JSON.stringify([snapshot.revision, marker?.revision ?? null]) }
+  return { ...snapshot, markerRaw: marker?.raw, migrationComplete: marker !== null, revision: JSON.stringify([snapshot.revision, marker?.revision ?? null]) }
 }
 
 export function resolveSessionArchive(snapshot: SessionArchiveSnapshot, sessionId: string, legacyArchived?: boolean | null): boolean | null {
@@ -129,36 +136,74 @@ export async function ensureSessionArchivesMigrated(configDir: string): Promise<
   if (legacyMigrationComplete(configDir)) return
   await withSessionArchiveLock(configDir, async () => {
     if (legacyMigrationComplete(configDir)) return
-    const { state, revision } = readSessionArchives(configDir)
+    const snapshot = readSessionArchives(configDir)
+    const { state, revision } = snapshot
+    let raw = snapshot.raw
     const imported = await scanLegacySessionArchives(configDir, state)
     if (revision !== 'missing' || imported.size > 0) {
       const sessions: Record<string, ArchiveRecord> = Object.assign(Object.create(null), state.sessions)
       for (const [id, archived] of imported) sessions[id] = { archived }
-      writeArchiveJson(statePath(configDir), { ...state, sessions })
+      raw = writeArchiveJson(configDir, sessionArchiveStateName, { ...state, sessions }, snapshot)
     }
-    writeArchiveJson(legacyMigrationPath(configDir), { schemaVersion: 1, archiveStateRequired: revision !== 'missing' || imported.size > 0 })
+    writeArchiveJson(configDir, sessionArchiveMarkerName, { schemaVersion: 1, archiveStateRequired: raw !== undefined }, { raw })
   })
 }
 
 /** Synchronous read-modify-rename keeps the final activity check and mutation
  * in one server turn. Archives never rewrite, move, or remove transcripts. */
 export function writeSessionArchive(configDir: string, sessionId: string, archived: boolean): void {
-  const { state } = readSessionArchives(configDir)
-  writeArchiveJson(statePath(configDir), {
+  const snapshot = readSessionArchiveSnapshot(configDir)
+  const { state } = snapshot
+  writeArchiveJson(configDir, sessionArchiveStateName, {
     ...state,
     sessions: { ...state.sessions, [sessionId]: { ...state.sessions[sessionId], archived } },
-  })
+  }, snapshot)
 }
 
-function writeArchiveJson(filePath: string, value: unknown): void {
+/** Explicit deletion retires the decision itself, including a prior restore.
+ * Keep the state file even when empty, as the migration marker may require it. */
+export function removeSessionArchive(configDir: string, sessionId: string, expected: SessionArchiveSnapshot): void {
+  if (!Object.hasOwn(expected.state.sessions, sessionId)) return
+  const current = readSessionArchiveSnapshot(configDir)
+  if (current.revision !== expected.revision) throw new Error('Session archives changed during deletion')
+  const sessions = { ...current.state.sessions }
+  delete sessions[sessionId]
+  writeArchiveJson(configDir, sessionArchiveStateName, { ...current.state, sessions }, current)
+}
+
+function assertArchiveUnchanged(filePath: string, expected?: Buffer) {
+  try {
+    const latest = readFileSync(filePath)
+    if (expected?.equals(latest)) return
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    if (!expected) return
+  }
+  throw new Error('Session archive data changed during publication')
+}
+
+function writeArchiveJson(
+  configDir: string,
+  name: typeof sessionArchiveStateName | typeof sessionArchiveMarkerName,
+  value: unknown,
+  expected: { raw?: Buffer; markerRaw?: Buffer },
+): Buffer {
+  const filePath = join(getEchoFlowInternalDir(configDir), name)
+  const previous = name === sessionArchiveStateName ? expected.raw : expected.markerRaw
+  const bytes = Buffer.from(stringifyJsonUpdate(value, previous) + '\n')
   mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 })
   const temporary = `${filePath}.${randomUUID()}.tmp`
+  const file = openSync(temporary, 'wx', 0o600)
   try {
-    const file = openSync(temporary, 'wx', 0o600)
     try {
-      writeFileSync(file, JSON.stringify(value, null, 2) + '\n')
+      writeFileSync(file, bytes)
       fsyncSync(file)
     } finally { closeSync(file) }
+    // Legacy writers may replace either participant while transcripts are
+    // being scanned or while this file is flushed.
+    assertArchiveUnchanged(statePath(configDir), expected.raw)
+    assertArchiveUnchanged(legacyMigrationPath(configDir), expected.markerRaw)
+    assertHeld()
     renameSync(temporary, filePath)
     if (process.platform !== 'win32') {
       const directory = openSync(dirname(filePath), 'r')
@@ -173,4 +218,5 @@ function writeArchiveJson(filePath: string, value: unknown): void {
     }
   }
   cache.delete(filePath)
+  return bytes
 }

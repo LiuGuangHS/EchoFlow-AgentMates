@@ -70,6 +70,20 @@ test('LAN and public provider CRUD redact and preserve keys; General edits isola
 }, 20_000)
 
 
+test('paired phones can read the Lean capability and cannot write or sync host-owned controls', () => {
+  const settings = {
+    autoCompactPercent: 72, maxConcurrentSubagents: 4, outputLimitRetry: 'auto', leanModeEnabled: true,
+    network: { aiRequestTimeoutMs: 60_000, proxy: { mode: 'direct' } },
+    localRedaction: { enabled: true, personalInfo: true, customWords: ['private'] },
+  }
+  expect(projectRemoteSettings(settings)).toEqual({ leanModeEnabled: true })
+  expect(projectRemoteSettings({ leanModeEnabled: false })).toEqual({ leanModeEnabled: false })
+  expect(projectRemoteSettings({ leanModeEnabled: 'true' })).toEqual({})
+  for (const [key, value] of Object.entries({ ...settings, agentTeamsEnabled: true, autoDreamEnabled: false, skipWebFetchPreflight: false })) {
+    expect(validateRemoteSettingsPatch({ [key]: value })).toBe(false)
+  }
+})
+
 test('remote auto-question settings reject malformed input and project only normalized fields', () => {
   for (const autoQuestion of [null, [], true, 'true', {}, { enabled: 'true', timeoutMinutes: 5 }, { enabled: true }, { enabled: false, timeoutMinutes: -1 }]) expect(validateRemoteSettingsPatch({ autoQuestion })).toBe(false)
   expect(projectRemoteSettings({ autoQuestion: { enabled: true, timeoutMinutes: 5, secret: 'hidden' }, env: { TOKEN: 'hidden' } })).toEqual({ autoQuestion: { enabled: true, timeoutMinutes: 5 } })

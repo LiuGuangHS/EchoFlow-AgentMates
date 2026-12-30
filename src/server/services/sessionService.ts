@@ -45,7 +45,7 @@ import {
 } from './sessionExecutionBinding.js'
 import { HISTORY_SEMANTIC_RECORD_BYTES, HISTORY_PAGE_BYTES, displayPreview, readBoundedHistoryPage, streamBoundedHistory, withHistoryReadBudget, type HistoryPageBudget, type HistoryPageInfo } from './boundedSessionHistory.js'
 import { measureEntryWithMediaRefs, projectMessageMedia } from './toolImageMedia.js'
-import { constants, createReadStream, createWriteStream, lstatSync, renameSync, unlinkSync, type Stats } from 'node:fs'
+import { constants, createReadStream, createWriteStream, lstatSync, readdirSync, renameSync, unlinkSync, type BigIntStats, type Stats } from 'node:fs'
 import { createHash, type Hash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import * as fs from 'node:fs/promises'
@@ -101,7 +101,8 @@ import type { ClaudeCodeRuntimeId } from './claudeCodeRuntimeService.js'
 import { shouldHideCommandMetadataContent } from '../../utils/commandMetadata.js'
 import { getClaudeConfigHomeDir } from '../../utils/envUtils.js'
 import { getSettings_DEPRECATED } from '../../utils/settings/settings.js'
-import { classifySessionArchives, readSessionArchiveSnapshot, resolveSessionArchive, withSessionArchiveLock, writeSessionArchive, type SessionArchiveSnapshot } from '../../utils/sessionArchiveStore.js'
+import { assertHeld } from '../../utils/lockfile.js'
+import { classifySessionArchives, readSessionArchiveSnapshot, removeSessionArchive, resolveSessionArchive, withSessionArchiveLock, writeSessionArchive, type SessionArchiveSnapshot } from '../../utils/sessionArchiveStore.js'
 import {
   extractGoalCreationTitle,
   extractTranscriptUserTitle,
@@ -263,6 +264,12 @@ export type DeleteSessionsResult = {
 }
 
 type ReserveSessionDeletion = (sessionId: string) => () => void
+type TranscriptSource = SessionFileMatch & { scope: string; sessionId: string; version: BigIntStats }
+type TrimSessionOptions = {
+  signal?: AbortSignal
+  beforeCommit?: () => Promise<void>
+  expected?: TranscriptSource
+}
 
 const sessionCreationRequestId = z.uuidv4()
 
@@ -934,6 +941,12 @@ const stoppedBeforeDispatch = Symbol('stoppedBeforeDispatch')
 export class SessionService {
   // Startup and init may use different instances; cleanup must wait for metadata transfer.
   private static readonly metadataMutations = new Map<string, Promise<void>>()
+  // Creation receipts belong to their writer, but deletion invalidates every
+  // live reader of the same storage root, even when it uses another index.
+  private static readonly instances = new Set<WeakRef<SessionService>>()
+  private static readonly collected = new FinalizationRegistry<WeakRef<SessionService>>(ref => {
+    SessionService.instances.delete(ref)
+  })
   // Only the original writer has the launch proof. A null entry is a spent
   // request and prevents a delayed retry from creating a second placeholder.
   private static readonly creationRequests = new Map<string, string | null>()
@@ -975,8 +988,8 @@ export class SessionService {
     return getSettings_DEPRECATED()?.cleanupPeriodDays !== 0
   }
 
-  private memorySessionKey(sessionId: string): string {
-    return `${this.getConfigDir()}:${sessionId}`
+  private memorySessionKey(sessionId: string, scope = this.getConfigDir()): string {
+    return `${scope}:${sessionId}`
   }
 
   /** Creation or a previous launch can outlive retention cleanup, but not explicit deletion. */
@@ -1058,6 +1071,9 @@ export class SessionService {
     localIndexGateway: LocalIndexGateway = localIndexCoordinator,
     options: SessionServiceLocalIndexOptions = {},
   ) {
+    const instance = new WeakRef(this)
+    SessionService.instances.add(instance)
+    SessionService.collected.register(this, instance)
     this.localIndexGateway = localIndexGateway
     this.observedSharedMutationEpoch = getSharedSessionMutationState(localIndexGateway).epoch
     this.now = options.now ?? Date.now
@@ -1088,7 +1104,9 @@ export class SessionService {
       revision: () => this.projectHistoryRevision(),
       mutation: () => `${this.getConfigDir()}:${getSharedSessionMutationState(this.localIndexGateway).epoch}:${readSessionArchiveSnapshot(this.getConfigDir()).revision}`,
       load: () => this.loadProjectHistoryRows(),
-      archiveSnapshot: () => readSessionArchiveSnapshot(this.getConfigDir()),
+      // Classify the catalog from the full decisions in state.sessions. Only
+      // catalog rows can supply sidebar IDs, never a leftover decision alone.
+      archiveSnapshot: () => ({ ...readSessionArchiveSnapshot(this.getConfigDir()), ids: new Set<string>() }),
       hydrate: async (row, archived) => {
         try {
           await this.validateIndexedTranscriptPath(
@@ -2142,22 +2160,22 @@ export class SessionService {
     signal?: AbortSignal,
     current?: () => boolean,
     expectedVersion?: string,
-    prependNewline = false,
+    metadata?: { prependNewline?: boolean; relocating?: boolean },
   ): Promise<string | undefined> {
     if (!expectedVersion && !this.shouldPersistSession()) return
     const entries = Array.isArray(input) ? input : [input]
     const entry = entries[0]
     if (!entry) return
-    const line = (prependNewline ? '\n' : '') + entries.map(item => JSON.stringify(item)).join('\n') + '\n'
-    // A delayed title/notification must not recreate a transcript removed by
-    // retention cleanup after lookup. Metadata relocation opts into creation.
+    const line = (metadata?.prependNewline ? '\n' : '') + entries.map(item => JSON.stringify(item)).join('\n') + '\n'
+    // Only relocation can create a new target. A delayed append to a known
+    // path must not recreate a transcript removed after lookup.
     const pending = SessionService.pendingAppends
     pending.set(filePath, (pending.get(filePath) ?? 0) + 1)
     let handle: fs.FileHandle | undefined
     try {
       try {
         handle = await fs.open(filePath, constants.O_WRONLY | constants.O_APPEND |
-          (entry.type === 'session-meta' && !expectedVersion ? constants.O_CREAT : 0))
+          (metadata?.relocating && !expectedVersion ? constants.O_CREAT : 0))
       } catch (error) {
         if (!expectedVersion && (error as NodeJS.ErrnoException).code === 'ENOENT' && entry.type !== 'user' && entry.type !== 'assistant') return
         throw error
@@ -4103,6 +4121,11 @@ export class SessionService {
             if (offset + page.sessions.length >= page.total) break
             if (page.sessions.length === 0) break
           }
+          // A cold index can still carry an inline archive after its only
+          // transcript was deleted. Such rows also feed sidebar archive IDs.
+          const archive = readSessionArchiveSnapshot(scope)
+          indexedRows = indexedRows.filter(row =>
+            !resolveSessionArchive(archive, row.id, row.legacyArchived) || this.hasArchiveSource(row))
           if (degradedPlan) indexedRows.push(...await this.readExcludedTranscriptRows(degradedPlan, scope, undefined, unknownIds))
         } catch {
           this.markIndexReadFailure()
@@ -4309,16 +4332,42 @@ export class SessionService {
     return archived
   }
 
+  private hasArchiveSource(row: IndexedSessionRow): boolean {
+    try {
+      return lstatSync(row.transcriptPath, { throwIfNoEntry: false })?.isFile() === true
+    } catch {
+      // Transient I/O failures are not proof of deletion.
+      return true
+    }
+  }
+
   listArchivedSessionIds(): string[] {
-    const snapshot = readSessionArchiveSnapshot(this.getConfigDir())
-    if (snapshot.migrationComplete) return [...snapshot.ids]
     const catalog = this.projectHistory.listArchivedSessionIds()
     if (catalog) return catalog
-    const ids = new Set(snapshot.ids)
-    if (this.getUsableIndexMode() === 'on') {
+    const snapshot = readSessionArchiveSnapshot(this.getConfigDir())
+    const ids = new Set<string>()
+    // Direct callers can ask before the sidebar has loaded its catalog. A
+    // crash between unlink and archive cleanup can leave orphaned decisions.
+    if (snapshot.ids.size) {
+      const root = this.getProjectsDir()
+      if (lstatSync(root, { throwIfNoEntry: false })?.isDirectory()) {
+        for (const project of readdirSync(root, { withFileTypes: true })) {
+          if (!project.isDirectory()) continue
+          for (const file of readdirSync(path.join(root, project.name), { withFileTypes: true })) {
+            if (!file.isFile() || !file.name.endsWith('.jsonl')) continue
+            const id = path.basename(file.name, '.jsonl')
+            if (snapshot.ids.has(id)) ids.add(id)
+          }
+          if (ids.size === snapshot.ids.size) break
+        }
+      }
+    }
+    if (!snapshot.migrationComplete && this.getUsableIndexMode() === 'on') {
       for (let offset = 0; ; offset += 500) {
         const page = this.readArchiveFilteredIndexPage({ archived: true, limit: 500, offset }, snapshot)
-        for (const row of page.sessions) ids.add(row.id)
+        for (const row of page.sessions) {
+          if (!ids.has(row.id) && this.hasArchiveSource(row)) ids.add(row.id)
+        }
         if (offset + page.sessions.length >= page.total || !page.sessions.length) break
       }
     }
@@ -5604,40 +5653,113 @@ export class SessionService {
     return { sessionId, workDir: absWorkDir, agentProfile }
   }
 
-  private assertDeletionDirectory(filePath: string): void {
-    if (!lstatSync(this.getProjectsDir()).isDirectory() || !lstatSync(path.dirname(filePath)).isDirectory()) {
-      throw ApiError.conflict('Cannot delete a session through a linked project directory')
+  private assertTranscriptDirectory(filePath: string): void {
+    if (!lstatSync(this.getProjectsDir(), { throwIfNoEntry: false })?.isDirectory() ||
+        !lstatSync(path.dirname(filePath), { throwIfNoEntry: false })?.isDirectory()) {
+      throw ApiError.conflict('Session project directory changed or is linked')
     }
   }
 
-  async deleteSession(sessionId: string, reserve?: ReserveSessionDeletion): Promise<void> {
+  private async mutationSource(sessionId: string, scope: string): Promise<TranscriptSource | null> {
     if (!this.isValidSessionId(sessionId)) throw ApiError.notFound(`Session not found: ${sessionId}`)
-    const key = this.memorySessionKey(sessionId)
-    return this.withMetadataMutation(sessionId, async () => {
-      if (key !== this.memorySessionKey(sessionId)) throw ApiError.conflict('Session storage changed; retry')
-      const matches = await this.findSessionFilesFromFiles(sessionId, true)
-      if (key !== this.memorySessionKey(sessionId)) throw ApiError.conflict('Session storage changed; retry')
-      if (matches.length > 1) throw ApiError.conflict('Multiple transcripts share this session ID')
-      const file = matches[0]
-      if (!file && !this.hasSessionLifetime(sessionId)) throw ApiError.notFound(`Session not found: ${sessionId}`)
-      if (file) {
-        this.assertDeletionDirectory(file.filePath)
-        const current = lstatSync(file.filePath)
-        if (!current.isFile() || current.dev !== file.stat.dev || current.ino !== file.stat.ino) {
-          throw ApiError.conflict('Session transcript changed or is linked outside its project')
-        }
-      }
+    if (scope !== this.getConfigDir()) throw ApiError.conflict('Session storage changed; retry')
+    const matches = await this.findSessionFilesFromFiles(sessionId, true)
+    if (scope !== this.getConfigDir()) throw ApiError.conflict('Session storage changed; retry')
+    if (matches.length > 1) throw ApiError.conflict('Multiple transcripts share this session ID')
+    const file = matches[0]
+    if (!file) return null
+    this.assertTranscriptDirectory(file.filePath)
+    const version = lstatSync(file.filePath, { bigint: true, throwIfNoEntry: false })
+    if (!version?.isFile() || Number(version.dev) !== file.stat.dev || Number(version.ino) !== file.stat.ino) {
+      throw ApiError.conflict('Session transcript changed or is linked outside its project')
+    }
+    return { scope, sessionId, filePath: file.filePath, projectDir: file.projectDir, version }
+  }
 
-      // Only a proven live target can acquire a rollback. Finish it under the
-      // same lock so a late batch failure cannot undo a later successful delete.
-      const rollback = reserve?.(sessionId)
-      try {
-        if (file) await fs.unlink(file.filePath)
-      } catch (error) {
-        rollback?.()
-        throw error
+  private assertCurrentTranscript(source: TranscriptSource, operation: 'delete' | 'clear' | 'rewind'): void {
+    if (source.scope !== this.getConfigDir()) throw ApiError.conflict('Session storage changed; retry')
+    const { version } = source
+    const stat = lstatSync(source.filePath, { bigint: true, throwIfNoEntry: false })
+    if (!stat && operation === 'clear') throw ApiError.notFound(`Session not found: ${source.sessionId}`)
+    this.assertTranscriptDirectory(source.filePath)
+    if ((operation === 'rewind' && SessionService.pendingAppends.has(source.filePath)) ||
+        !stat?.isFile() || !isSameFileIdentity(version, stat) || stat.birthtimeNs !== version.birthtimeNs ||
+        stat.size !== version.size || stat.mtimeNs !== version.mtimeNs || stat.ctimeNs !== version.ctimeNs) {
+      if (operation === 'rewind') {
+        throw new ApiError(409, 'The session changed. Review the rewind preview again.', 'REWIND_PREVIEW_CHANGED')
       }
-      this.forgetDeletedSession(key, file?.filePath)
+      throw ApiError.conflict('Session transcript changed; retry')
+    }
+  }
+
+  private mutationArchive(scope: string): SessionArchiveSnapshot {
+    if (scope !== this.getConfigDir()) throw ApiError.conflict('Session storage changed; retry')
+    try {
+      return readSessionArchiveSnapshot(scope)
+    } catch {
+      throw ApiError.conflict('Session archive state is unavailable or unsupported')
+    }
+  }
+
+  private async legacyArchiveChoice(filePath: string): Promise<boolean | undefined> {
+    let archived: boolean | null = false
+    let found = false
+    const scan = await streamSessionMetadata(filePath, (entry, completeLine) => {
+      if (entry.type !== 'session-archive' && !(entry.type === 'session-meta' && Object.hasOwn(entry, 'archived'))) return
+      found = true
+      archived = completeLine ? reduceLegacyArchive(archived, entry) : null
+    })
+    if (archived === null || scan.omittedRecords > 0) throw ApiError.conflict('Session archive state is not yet classified')
+    return found ? archived : undefined
+  }
+
+  async deleteSession(
+    sessionId: string,
+    reserve?: ReserveSessionDeletion,
+    onArchiveFailure?: (id: string) => void,
+  ): Promise<void> {
+    const scope = this.getConfigDir()
+    return this.withMetadataMutation(sessionId, async () => {
+      const file = await this.mutationSource(sessionId, scope)
+      if (!file && !this.hasSessionLifetime(sessionId)) throw ApiError.notFound(`Session not found: ${sessionId}`)
+
+      // Validate any inline decision before taking the shared lock. An explicit
+      // deletion can retire an archived session, unlike retention cleanup.
+      const legacy = file && resolveSessionArchive(this.mutationArchive(scope), sessionId) === null
+      if (legacy) await this.legacyArchiveChoice(file.filePath)
+      let committed = false
+      try {
+        await withSessionArchiveLock(scope, async () => {
+          const current = await this.mutationSource(sessionId, scope)
+          if (current?.filePath !== file?.filePath) throw ApiError.conflict('Session transcript changed; retry')
+          const archive = this.mutationArchive(scope)
+          if (file) {
+            if (!legacy && resolveSessionArchive(archive, sessionId) === null) throw ApiError.conflict('Session archives changed; retry')
+            this.assertCurrentTranscript(file, 'delete')
+          }
+          assertHeld()
+          const rollback = reserve?.(sessionId)
+          try {
+            if (file) {
+              assertHeld()
+              await fs.unlink(file.filePath)
+            }
+          } catch (error) {
+            rollback?.()
+            throw error
+          }
+          committed = true
+          this.forgetDeletedSession(sessionId, scope, file?.filePath)
+          // Referenced tool results and subagent files remain owned by retention.
+          removeSessionArchive(scope, sessionId, archive)
+        })
+      } catch (error) {
+        if (!committed) throw error
+        // An archive write or lock release may fail after unlink. Never undo the
+        // deletion fence or tell the caller to repeat the destructive operation.
+        console.warn(`[Sessions] Deleted ${sessionId}, but archive cleanup failed`)
+        onArchiveFailure?.(sessionId)
+      }
     })
   }
 
@@ -5665,12 +5787,12 @@ export class SessionService {
     key: string,
     filePath: string,
     fields: Record<string, unknown>,
-    options: { current?: () => boolean; expectedVersion?: string; prependNewline?: boolean } = {},
+    options: { current?: () => boolean; expectedVersion?: string; prependNewline?: boolean; relocating?: boolean } = {},
   ): Promise<void> {
     const source = this.knownSessions.get(key)?.source
     const line = await this.appendJsonlEntry(filePath, {
       type: 'session-meta', isMeta: true, ...fields, timestamp: new Date().toISOString(),
-    }, undefined, options.current, options.expectedVersion, options.prependNewline)
+    }, undefined, options.current, options.expectedVersion, options)
     // Extend only by our own bytes. A title, notification or user turn added
     // independently must still invalidate the original placeholder receipt.
     if (line && source && 'hash' in source && source.filePath === filePath &&
@@ -5685,7 +5807,7 @@ export class SessionService {
   async discardPlaceholder(sessionId: string, assertUnused: () => void): Promise<void> {
     await this.withUnusedPlaceholder(sessionId, assertUnused, filePath => {
       if (filePath) unlinkSync(filePath)
-      this.forgetDeletedSession(this.memorySessionKey(sessionId), filePath)
+      this.forgetDeletedSession(sessionId, this.getConfigDir(), filePath)
     })
   }
 
@@ -5703,7 +5825,7 @@ export class SessionService {
       if (!initial) throw claimed
       const matches = await this.findSessionFilesFromFiles(sessionId, true)
       const file = matches[0]
-      let version: import('node:fs').BigIntStats | undefined
+      let version: BigIntStats | undefined
       if ('hash' in initial) {
         if (!file || file.filePath !== initial.filePath || matches.length !== 1 || this.memoryLaunchInfo.has(key)) throw claimed
         version = await fs.lstat(file.filePath, { bigint: true })
@@ -5721,32 +5843,49 @@ export class SessionService {
         if (this.knownSessions.get(key)?.source !== initial) throw claimed
         // No async gap between the last activity/version checks and unlink.
         if (file && version) {
-          this.assertDeletionDirectory(file.filePath)
+          this.assertTranscriptDirectory(file.filePath)
           const stat = lstatSync(file.filePath, { bigint: true })
           if (!stat.isFile() || stat.dev !== version.dev || stat.ino !== version.ino ||
               stat.size !== version.size || stat.mtimeNs !== version.mtimeNs || stat.ctimeNs !== version.ctimeNs) throw claimed
         }
+        assertHeld()
         commit?.(file?.filePath)
       })
     })
   }
 
-  private forgetDeletedSession(key: string, filePath?: string): void {
-    this.spendCreation(this.knownSessions.get(key))
-    this.knownSessions.delete(key)
-    this.memoryLaunchInfo.delete(key)
-    this.privateTitles.delete(key)
-    if (filePath) this.sessionListSummaryCache.delete(filePath)
+  private forgetDeletedSession(sessionId: string, scope: string, filePath?: string): void {
+    const key = this.memorySessionKey(sessionId, scope)
+    for (const ref of SessionService.instances) {
+      const reader = ref.deref()
+      if (!reader) continue
+      reader.spendCreation(reader.knownSessions.get(key))
+      reader.knownSessions.delete(key)
+      reader.memoryLaunchInfo.delete(key)
+      reader.privateTitles.delete(key)
+      reader.historyRecoveryCache.delete(key)
+      if (filePath) reader.sessionListSummaryCache.delete(filePath)
+      // Inline archives have no side-table revision to invalidate a warm
+      // catalog on a different gateway. Keep each gateway's epoch independent.
+      if (reader.localIndexGateway !== this.localIndexGateway && reader.activeSessionListCacheScope === scope) {
+        reader.sessionListCache.clear()
+        reader.sessionListCacheGeneration++
+      }
+    }
     this.invalidateSessionListCache()
   }
 
-  async deleteSessions(sessionIds: string[], reserve?: ReserveSessionDeletion): Promise<DeleteSessionsResult> {
+  async deleteSessions(
+    sessionIds: string[],
+    reserve?: ReserveSessionDeletion,
+    onArchiveFailure?: (id: string) => void,
+  ): Promise<DeleteSessionsResult> {
     const successes: string[] = []
     const failures: DeleteSessionFailure[] = []
 
     const results = await Promise.all(sessionIds.map(async (sessionId) => {
       try {
-        await this.deleteSession(sessionId, reserve)
+        await this.deleteSession(sessionId, reserve, onArchiveFailure)
         return { type: 'success' as const, sessionId }
       } catch (error) {
         return {
@@ -6076,17 +6215,20 @@ export class SessionService {
     preservedPermissionMode?: string,
     preservedCustomTitle?: string | null,
   ): Promise<void> {
+    const scope = this.getConfigDir()
     return this.withMetadataMutation(sessionId, () => this.clearTranscriptUnderLock(
-      sessionId, fallbackWorkDir, preservedPermissionMode, preservedCustomTitle,
+      sessionId, scope, fallbackWorkDir, preservedPermissionMode, preservedCustomTitle,
     ))
   }
 
   private async clearTranscriptUnderLock(
     sessionId: string,
+    scope: string,
     fallbackWorkDir?: string,
     preservedPermissionMode?: string,
     preservedCustomTitle?: string | null,
   ): Promise<void> {
+    if (scope !== this.getConfigDir()) throw ApiError.conflict('Session storage changed; retry')
     if (isSideChatId(sessionId)) throw ApiError.conflict('Open a new side chat to clear temporary history')
     const persist = this.shouldPersistSession()
     const nextEpoch = (this.taskNotificationMutationEpochs.get(sessionId) ?? 0) + 1
@@ -6094,15 +6236,20 @@ export class SessionService {
     this.clearingTaskNotificationSessions.add(sessionId)
     const pendingWrites = [...(this.pendingTaskNotificationWrites.get(sessionId) ?? [])]
     for (const pending of pendingWrites) pending.controller.abort()
+    let committed = false
 
     try {
       await Promise.allSettled(pendingWrites.map((pending) => pending.promise))
 
+      const found = persist ? await this.mutationSource(sessionId, scope) : null
       const stored = await this.readSessionLaunch(sessionId)
       const storedInfo = stored?.launchInfo
+      if (scope !== this.getConfigDir()) throw ApiError.conflict('Session storage changed; retry')
       if (!storedInfo && !this.hasSessionLifetime(sessionId)) throw ApiError.notFound(`Session not found: ${sessionId}`)
       const executionBinding = clearedExecutionBinding(storedInfo?.executionBinding)
-      if (!persist || !this.shouldPersistSession()) {
+      // An open tab can outlast retention. A fallback directory alone cannot
+      // authorize creating another transcript for it.
+      if (!persist || !this.shouldPersistSession() || (!found && this.hasSessionLifetime(sessionId))) {
         const workDir = fallbackWorkDir && normalizeDriveRootPathForPlatform(fallbackWorkDir)
         const projectDir = workDir && this.sanitizePath(workDir)
         const info = storedInfo ?? (workDir && projectDir ? {
@@ -6121,41 +6268,12 @@ export class SessionService {
         }
         return
       }
-      const scope = this.getConfigDir()
+      if (!found) throw ApiError.notFound(`Session not found: ${sessionId}`)
       await withSessionArchiveLock(scope, async () => {
-        const archive = readSessionArchiveSnapshot(scope)
-        const needsLegacyArchive = resolveSessionArchive(archive, sessionId) === null
-        let found = await this.findSessionFile(sessionId)
-        if (!found && fallbackWorkDir) {
-          const resolvedPath = path.resolve(normalizeDriveRootPathForPlatform(fallbackWorkDir))
-          const absWorkDir = await fs.realpath(resolvedPath).catch(() => resolvedPath)
-          const dirPath = path.join(this.getProjectsDir(), this.sanitizePath(absWorkDir))
-          await fs.mkdir(dirPath, { recursive: true })
-          found = {
-            filePath: path.join(dirPath, `${sessionId}.jsonl`),
-            projectDir: this.sanitizePath(absWorkDir),
-          }
-        }
-        if (!found) {
-          throw ApiError.notFound(`Session not found: ${sessionId}`)
-        }
-
-        const original = lstatSync(found.filePath, { bigint: true, throwIfNoEntry: false })
-        if (original && !original.isFile()) throw ApiError.conflict('Session transcript is no longer a file.')
-        let legacyArchived: boolean | null = false
-        let hasLegacyArchive = false
-        if (needsLegacyArchive) {
-          const scan = await streamSessionMetadata(found.filePath, (entry, completeLine) => {
-            if (entry.type !== 'session-archive' && !(entry.type === 'session-meta' && Object.hasOwn(entry, 'archived'))) return
-            hasLegacyArchive = true
-            legacyArchived = completeLine ? reduceLegacyArchive(legacyArchived, entry) : null
-          }).catch(error => {
-            if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-          })
-          if (legacyArchived === null || (scan && scan.omittedRecords > 0)) {
-            throw ApiError.conflict('Session archive state is not yet classified')
-          }
-        }
+        this.assertCurrentTranscript(found, 'clear')
+        const archive = this.mutationArchive(scope)
+        const legacyArchived = resolveSessionArchive(archive, sessionId) === null
+          ? await this.legacyArchiveChoice(found.filePath) : undefined
 
         // Only the newest metadata survives a clear. Walk the transcript one
         // record at a time so a large session is not parsed into one array.
@@ -6186,9 +6304,7 @@ export class SessionService {
           if (typeof record.cwd === 'string' && record.cwd.trim()) preserved.cwd = record.cwd
           const repository = (record as Record<string, unknown>).repository
           if (repository && typeof repository === 'object') preserved.repository = repository as PreparedSessionWorkspace['repository']
-        }, undefined, { maxRecordBytes: HISTORY_SEMANTIC_RECORD_BYTES }).catch(error => {
-          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-        })
+        }, undefined, { maxRecordBytes: HISTORY_SEMANTIC_RECORD_BYTES })
         const workDir = (preserved.workDir && normalizeDriveRootPathForPlatform(preserved.workDir))
           || (preserved.cwd && normalizeDriveRootPathForPlatform(preserved.cwd))
           || this.desanitizePath(found.projectDir) || fallbackWorkDir || process.cwd()
@@ -6218,7 +6334,7 @@ export class SessionService {
           // The CLI stamps the worker entrypoint on turns removed by clear.
           ...(storedInfo?.isTeamWorker && { entrypoint: TEAM_WORKER_ENTRYPOINT }),
           ...(stored?.source?.rawExpertise !== undefined && { expertise: stored.source.rawExpertise }),
-          ...(hasLegacyArchive ? { archived: legacyArchived } : {}),
+          ...(legacyArchived !== undefined ? { archived: legacyArchived } : {}),
           agentProfile: preserved.agentProfile,
           type: 'session-meta',
           isMeta: true,
@@ -6247,8 +6363,7 @@ export class SessionService {
         // Replace the inode so delayed CLI writes and already-open append
         // handles cannot put old entries back into the cleared transcript.
         const tempPath = `${found.filePath}.clear-${crypto.randomUUID()}.tmp`
-        const temp = await fs.open(tempPath, 'wx', original ? Number(original.mode) : 0o600)
-        let staged = true
+        const temp = await fs.open(tempPath, 'wx', Number(found.version.mode))
         try {
           try {
             const lines = [initialEntry, metaEntry, ...(customTitleEntry ? [customTitleEntry] : [])]
@@ -6256,24 +6371,29 @@ export class SessionService {
           } finally {
             await temp.close()
           }
-          if (scope !== this.getConfigDir()) throw ApiError.conflict('Session storage changed; retry')
+          const current = await this.mutationSource(sessionId, scope)
+          if (current?.filePath !== found.filePath) throw ApiError.conflict('Session changed during clear')
           if (!this.shouldPersistSession()) return
-          const current = lstatSync(found.filePath, { bigint: true, throwIfNoEntry: false })
-          if (original ? !current || !isSameFileIdentity(original, current) : current !== undefined) {
-            throw ApiError.conflict('Session transcript changed during clear; retry')
-          }
+          if (this.mutationArchive(scope).revision !== archive.revision) throw ApiError.conflict('Session archives changed; retry')
+          this.assertCurrentTranscript(found, 'clear')
+          assertHeld()
           renameSync(tempPath, found.filePath)
-          staged = false
+          committed = true
         } finally {
-          if (staged) await fs.rm(tempPath, { force: true })
+          if (!committed) await fs.rm(tempPath, { force: true })
         }
         this.memoryLaunchInfo.delete(this.memorySessionKey(sessionId))
+        this.invalidateSessionListCache()
         if (customTitleEntry) {
           this.syncIndexedSessionTitle(sessionId, customTitleEntry.customTitle)
         }
-        this.invalidateSessionListCache()
       })
     } catch (error) {
+      if (committed) {
+        // Replaying aborted notifications after publication would undo clear.
+        console.warn(`[Sessions] Cleared ${sessionId}, but post-clear cleanup failed`)
+        return
+      }
       // Clear aborts old-generation appends so none can land after a successful
       // transcript replacement. If replacement itself fails, restore any
       // terminal notification that the barrier interrupted; otherwise a
@@ -6742,7 +6862,7 @@ export class SessionService {
         }
       }
 
-      await fs.mkdir(path.dirname(targetFilePath), { recursive: true })
+      if (!target) await fs.mkdir(path.dirname(targetFilePath), { recursive: true })
       if ((expectedRuntime?.currentOwner && !expectedRuntime.currentOwner()) ||
           (expectedRuntime?.openingCurrent && !expectedRuntime.openingCurrent())) {
         throw ApiError.conflict('Runtime changed during configuration')
@@ -6766,7 +6886,7 @@ export class SessionService {
           ? { effortLevel: metadata.effortLevel }
           : {}),
         ...readRuntimeModes(metadata),
-      }, native ? { current: expectedRuntime?.openingCurrent, expectedVersion: version } : undefined)
+      }, native ? { current: expectedRuntime?.openingCurrent, expectedVersion: version } : { relocating: !target })
 
       if (customTitle && this.canPersistTitle(sessionId, customTitle)) {
         await this.appendJsonlEntry(targetFilePath, {
@@ -6827,14 +6947,36 @@ export class SessionService {
     })
   }
 
+  async getRewindSource(sessionId: string, beforeStop?: TranscriptSource): Promise<TranscriptSource> {
+    const source = await this.mutationSource(sessionId, beforeStop?.scope ?? this.getConfigDir())
+    if (!source) throw ApiError.notFound(`Session not found: ${sessionId}`)
+    // Shutdown may finish appending a turn, but only on the selected original.
+    if (beforeStop && (source.filePath !== beforeStop.filePath || !isSameFileIdentity(source.version, beforeStop.version) ||
+        source.version.birthtimeNs !== beforeStop.version.birthtimeNs)) {
+      throw ApiError.conflict('Session changed while stopping the runtime')
+    }
+    this.mutationArchive(source.scope)
+    return source
+  }
+
+  assertRewindSource(source: TranscriptSource): void {
+    this.mutationArchive(source.scope)
+    this.assertCurrentTranscript(source, 'rewind')
+  }
+
   async trimSessionMessagesFrom(
     sessionId: string,
     startMessageId: string,
-    options: { signal?: AbortSignal; beforeCommit?: () => Promise<void> } = {},
+    options: TrimSessionOptions = {},
   ): Promise<TrimSessionResult> {
-    return this.withMetadataMutation(sessionId, () =>
-      this.trimSessionUnderLock(sessionId, startMessageId, options),
-    )
+    const scope = this.getConfigDir()
+    return this.withMetadataMutation(sessionId, async () => {
+      options.signal?.throwIfAborted()
+      if (scope !== this.getConfigDir()) throw ApiError.conflict('Session storage changed; retry')
+      const source = await this.getRewindSource(sessionId, options.expected)
+      if (options.expected) this.assertRewindSource(options.expected)
+      return this.trimSessionUnderLock(source, startMessageId, options)
+    })
   }
 
   private taskOwnersForTrim(messages: MessageEntry[]) {
@@ -6864,18 +7006,11 @@ export class SessionService {
   }
 
   private async trimSessionUnderLock(
-    sessionId: string,
+    found: TranscriptSource,
     startMessageId: string,
-    { signal, beforeCommit }: { signal?: AbortSignal; beforeCommit?: () => Promise<void> },
+    { signal, beforeCommit }: TrimSessionOptions,
   ): Promise<TrimSessionResult> {
-    signal?.throwIfAborted()
-    const found = await this.findSessionFile(sessionId)
-    if (!found) {
-      throw ApiError.notFound(`Session not found: ${sessionId}`)
-    }
-
-    const transcriptStats = await fs.lstat(found.filePath, { bigint: true })
-    if (!transcriptStats.isFile()) throw ApiError.conflict('Session transcript is no longer a file.')
+    const { sessionId } = found
     const trimLineNumbers: number[] = []
     const { entries } = await this.readJsonlFileWithDiagnostics(found.filePath, { signal, trimLineNumbers })
     const activeMessages = this.entriesToMessages(entries, sessionId)
@@ -6968,30 +7103,42 @@ export class SessionService {
     })
     const tempFilePath = `${found.filePath}.rewind-${crypto.randomUUID()}.tmp`
     let staged = false
-    const output = createWriteStream(tempFilePath, { flags: 'wx', mode: Number(transcriptStats.mode) })
+    let committed = false
+    const output = createWriteStream(tempFilePath, { flags: 'wx', mode: Number(found.version.mode) })
     output.once('open', () => { staged = true })
     try {
       await pipeline(retainedTranscriptBytes(found.filePath, removedLines, signal), output, { signal })
-      if (!this.shouldPersistSession()) {
-        if (beforeCommit) throw ApiError.conflict('History retention changed during rewind.')
-        return { removedCount: 0, removedMessageIds: [] }
-      }
-      await beforeCommit?.()
-      signal?.throwIfAborted()
-      // Checking all agent transcripts can take long enough for the parent
-      // to change again. Leave no async gap before publishing the trim.
-      const current = lstatSync(found.filePath, { bigint: true, throwIfNoEntry: false })
-      if (SessionService.pendingAppends.has(found.filePath) || !current?.isFile() ||
-          !isSameFileIdentity(transcriptStats, current) || current.size !== transcriptStats.size ||
-          current.mtimeNs !== transcriptStats.mtimeNs || current.ctimeNs !== transcriptStats.ctimeNs) {
-        throw new ApiError(409, 'The session changed. Review the rewind preview again.', 'REWIND_PREVIEW_CHANGED')
-      }
-      renameSync(tempFilePath, found.filePath)
-      staged = false
+      await withSessionArchiveLock(found.scope, async () => {
+        signal?.throwIfAborted()
+        const current = await this.mutationSource(sessionId, found.scope)
+        if (current?.filePath !== found.filePath) {
+          throw new ApiError(409, 'The session changed. Review the rewind preview again.', 'REWIND_PREVIEW_CHANGED')
+        }
+        if (!this.shouldPersistSession()) {
+          if (beforeCommit) throw ApiError.conflict('History retention changed during rewind.')
+          return
+        }
+        if (beforeCommit) {
+          await beforeCommit()
+          if (!this.shouldPersistSession()) throw ApiError.conflict('History retention changed during rewind.')
+        }
+        signal?.throwIfAborted()
+        // Checking agent transcripts may yield to another writer. Revalidate
+        // the parent and lease synchronously before publishing the trim.
+        this.assertRewindSource(found)
+        assertHeld()
+        renameSync(tempFilePath, found.filePath)
+        committed = true
+        this.invalidateSessionListCache()
+      })
+      if (!committed) return { removedCount: 0, removedMessageIds: [] }
+    } catch (error) {
+      if (!committed) throw error
+      // Propagating release failure would roll back the workspace alone.
+      console.warn(`[Sessions] Rewound ${sessionId}, but archive lock cleanup failed`)
     } finally {
-      if (staged) await fs.rm(tempFilePath, { force: true })
+      if (staged && !committed) await fs.rm(tempFilePath, { force: true })
     }
-    this.invalidateSessionListCache()
 
     return {
       removedCount: removedMessageIds.length,

@@ -89,6 +89,7 @@ import type { PermissionMode } from './permissions/PermissionMode.js'
 import {
   extractJsonStringField,
   extractLastJsonStringField,
+  extractSessionHeader,
   LITE_READ_BUF_SIZE,
   readHeadAndTail,
   readTranscriptForLoad,
@@ -2495,14 +2496,14 @@ function applySnipRemovals(messages: Map<UUID, TranscriptMessage>): void {
   // subsequent survivors sharing the same chain segment don't re-walk.
   const resolve = (start: UUID): UUID | null => {
     const path: UUID[] = []
-    let cur: UUID | null | undefined = start
+    let cur: UUID | null = start
     while (cur && toDelete.has(cur)) {
       path.push(cur)
-      cur = deletedParent.get(cur)
-      if (cur === undefined) {
-        cur = null
-        break
-      }
+      const parent: UUID | null = deletedParent.get(cur) ?? null
+      // A corrupt cycle inside the deleted range has no surviving ancestor.
+      // Mark this hop until path compression replaces it with the final link.
+      deletedParent.set(cur, null)
+      cur = parent
     }
     for (const p of path) deletedParent.set(p, cur)
     return cur
@@ -2546,6 +2547,16 @@ function findLatestMessage<T extends { timestamp: string }>(
     }
   }
   return tied && resolveTie ? resolveTie(tied) : latest
+}
+
+export function findLatestTranscriptLeaf(
+  messages: ReadonlyMap<UUID, TranscriptMessage>,
+  leaves: ReadonlySet<UUID>,
+  isSidechain = false,
+): TranscriptMessage | undefined {
+  return findLatestMessage(messages.values(), row =>
+    Boolean(row.isSidechain) === isSidechain && leaves.has(row.uuid),
+  )
 }
 
 /**
@@ -2592,10 +2603,16 @@ export function buildConversationChain(
   return result
 }
 
+// A fork can inherit an ancestor stamped with the source session ID. A
+// sidechain, however, has its own tip even when it starts at the same parent.
+function sameTranscriptBranch(left: TranscriptMessage, right: TranscriptMessage): boolean {
+  return Boolean(left.isSidechain) === Boolean(right.isSidechain) &&
+    (!left.isSidechain || left.agentId === right.agentId)
+}
+
 function sameTranscriptThread(left: TranscriptMessage, right: TranscriptMessage): boolean {
   return (
-    Boolean(left.isSidechain) === Boolean(right.isSidechain) &&
-    (!left.isSidechain || left.agentId === right.agentId) &&
+    sameTranscriptBranch(left, right) &&
     (!left.sessionId || !right.sessionId || left.sessionId === right.sessionId)
   )
 }
@@ -2890,10 +2907,10 @@ export async function loadTranscriptFromFile(
       throw new Error('No messages found in JSONL file')
     }
 
-    // Find the most recent leaf message using pre-computed leaf UUIDs
-    const leafMessage = findLatestMessage(messages.values(), msg =>
-      leafUuids.has(msg.uuid),
-    )
+    // Standalone worker transcripts can contain only sidechain messages.
+    const leafMessage =
+      findLatestTranscriptLeaf(messages, leafUuids) ??
+      findLatestTranscriptLeaf(messages, leafUuids, true)
 
     if (!leafMessage) {
       throw new Error('No valid conversation chain found in JSONL file')
@@ -2909,7 +2926,7 @@ export async function loadTranscriptFromFile(
     return {
       ...convertToLogOption(
         transcript,
-        0,
+        leafMessage,
         summary,
         customTitle,
         buildFileHistorySnapshotChain(fileHistorySnapshots, transcript),
@@ -2959,7 +2976,7 @@ export async function loadTranscriptFromFile(
 
   return convertToLogOption(
     messages,
-    0,
+    messages.at(-1)!,
     undefined,
     undefined,
     undefined,
@@ -3054,7 +3071,7 @@ function countVisibleMessages(transcript: TranscriptMessage[]): number {
 
 function convertToLogOption(
   transcript: TranscriptMessage[],
-  value: number = 0,
+  lastMessage: TranscriptMessage,
   summary?: string,
   customTitle?: string,
   fileHistorySnapshots?: FileHistorySnapshot[],
@@ -3064,7 +3081,6 @@ function convertToLogOption(
   agentSetting?: string,
   contentReplacements?: ContentReplacementRecord[],
 ): LogOption {
-  const lastMessage = transcript.at(-1)!
   const firstMessage = transcript[0]!
 
   // Get the first user message for the prompt
@@ -3078,12 +3094,12 @@ function convertToLogOption(
     date: lastMessage.timestamp,
     messages: removeExtraFields(transcript),
     fullPath,
-    value,
+    value: 0,
     created,
     modified,
     firstPrompt,
     messageCount: countVisibleMessages(transcript),
-    isSidechain: firstMessage.isSidechain,
+    isSidechain: Boolean(lastMessage.isSidechain),
     teamName: firstMessage.teamName,
     agentName: firstMessage.agentName,
     agentSetting,
@@ -3606,12 +3622,7 @@ export async function loadFullLog(log: LogOption): Promise<LogOption> {
     }
 
     // Find the most recent user/assistant leaf message from the transcript
-    const mostRecentLeaf = findLatestMessage(
-      messages.values(),
-      msg =>
-        leafUuids.has(msg.uuid) &&
-        (msg.type === 'user' || msg.type === 'assistant'),
-    )
+    const mostRecentLeaf = findLatestTranscriptLeaf(messages, leafUuids, log.isSidechain)
     if (!mostRecentLeaf) {
       return log
     }
@@ -3626,9 +3637,7 @@ export async function loadFullLog(log: LogOption): Promise<LogOption> {
       messages: removeExtraFields(transcript),
       firstPrompt: extractFirstPrompt(transcript),
       messageCount: countVisibleMessages(transcript),
-      summary: mostRecentLeaf
-        ? summaries.get(mostRecentLeaf.uuid)
-        : log.summary,
+      summary: summaries.get(mostRecentLeaf.uuid),
       customTitle: sessionId ? customTitles.get(sessionId) : log.customTitle,
       tag: sessionId ? tags.get(sessionId) : log.tag,
       agentName: sessionId ? agentNames.get(sessionId) : log.agentName,
@@ -3644,10 +3653,10 @@ export async function loadFullLog(log: LogOption): Promise<LogOption> {
       prRepository: sessionId
         ? prRepositories.get(sessionId)
         : log.prRepository,
-      gitBranch: mostRecentLeaf?.gitBranch ?? log.gitBranch,
-      isSidechain: transcript[0]?.isSidechain ?? log.isSidechain,
+      gitBranch: mostRecentLeaf.gitBranch ?? log.gitBranch,
+      isSidechain: Boolean(mostRecentLeaf.isSidechain),
       teamName: transcript[0]?.teamName ?? log.teamName,
-      leafUuid: mostRecentLeaf?.uuid ?? log.leafUuid,
+      leafUuid: mostRecentLeaf.uuid,
       fileHistorySnapshots: buildFileHistorySnapshotChain(
         fileHistorySnapshots,
         transcript,
@@ -4391,84 +4400,40 @@ export async function loadTranscriptFile(
   applyPreservedSegmentRelinks(messages)
   applySnipRemovals(messages)
 
-  // Compute leaf UUIDs once at load time
-  // Only user/assistant messages should be considered as leaves for anchoring resume.
-  // Other message types (system, attachment) are metadata or auxiliary and shouldn't
-  // anchor a conversation chain.
-  //
-  // We use standard parent relationship for main chain detection, but also need to
-  // handle cases where the last message is a system/metadata message.
-  // For each conversation chain (identified by following parent links), the leaf
-  // is the most recent user/assistant message.
-  const allMessages = [...messages.values()]
+  // An agent can start at the last main-thread reply. That reply remains
+  // a resume point for its own thread even when the agent continues.
+  const parentUuids = new Set<UUID>()
+  const hasUserAssistantChild = getFeatureValue_CACHED_MAY_BE_STALE('tengu_pebble_leaf_prune', false)
+    ? new Set<UUID>()
+    : undefined
+  for (const msg of messages.values()) {
+    const parent = msg.parentUuid && messages.get(msg.parentUuid)
+    if (!parent || !sameTranscriptBranch(parent, msg)) continue
+    parentUuids.add(parent.uuid)
+    if (msg.type === 'user' || msg.type === 'assistant') {
+      hasUserAssistantChild?.add(parent.uuid)
+    }
+  }
 
-  // Standard leaf computation using parent relationships
-  const parentUuids = new Set(
-    allMessages
-      .map(msg => msg.parentUuid)
-      .filter((uuid): uuid is UUID => uuid !== null),
-  )
-
-  // Find all terminal messages (messages with no children)
-  const terminalMessages = allMessages.filter(msg => !parentUuids.has(msg.uuid))
-
+  // Walk past trailing metadata to the nearest conversation message. The
+  // pruning experiment skips ancestors whose conversation already continued.
   const leafUuids = new Set<UUID>()
   let hasCycle = false
-
-  if (getFeatureValue_CACHED_MAY_BE_STALE('tengu_pebble_leaf_prune', false)) {
-    // Build a set of UUIDs that have user/assistant children
-    // (these are mid-conversation nodes, not dead ends)
-    const hasUserAssistantChild = new Set<UUID>()
-    for (const msg of allMessages) {
-      if (msg.parentUuid && (msg.type === 'user' || msg.type === 'assistant')) {
-        hasUserAssistantChild.add(msg.parentUuid)
+  for (const terminal of messages.values()) {
+    if (parentUuids.has(terminal.uuid)) continue
+    const seen = new Set<UUID>()
+    let current: TranscriptMessage | undefined = terminal
+    while (current && sameTranscriptBranch(terminal, current)) {
+      if (seen.has(current.uuid)) {
+        hasCycle = true
+        break
       }
-    }
-
-    // For each terminal message, walk back to find the nearest user/assistant ancestor.
-    // Skip ancestors that already have user/assistant children - those are mid-conversation
-    // nodes where the conversation continued (e.g., an assistant tool_use message whose
-    // progress child is terminal, but whose tool_result child continues the conversation).
-    for (const terminal of terminalMessages) {
-      const seen = new Set<UUID>()
-      let current: TranscriptMessage | undefined = terminal
-      while (current) {
-        if (seen.has(current.uuid)) {
-          hasCycle = true
-          break
-        }
-        seen.add(current.uuid)
-        if (current.type === 'user' || current.type === 'assistant') {
-          if (!hasUserAssistantChild.has(current.uuid)) {
-            leafUuids.add(current.uuid)
-          }
-          break
-        }
-        current = current.parentUuid
-          ? messages.get(current.parentUuid)
-          : undefined
+      seen.add(current.uuid)
+      if (current.type === 'user' || current.type === 'assistant') {
+        if (!hasUserAssistantChild?.has(current.uuid)) leafUuids.add(current.uuid)
+        break
       }
-    }
-  } else {
-    // Original leaf computation: walk back from terminal messages to find
-    // the nearest user/assistant ancestor unconditionally
-    for (const terminal of terminalMessages) {
-      const seen = new Set<UUID>()
-      let current: TranscriptMessage | undefined = terminal
-      while (current) {
-        if (seen.has(current.uuid)) {
-          hasCycle = true
-          break
-        }
-        seen.add(current.uuid)
-        if (current.type === 'user' || current.type === 'assistant') {
-          leafUuids.add(current.uuid)
-          break
-        }
-        current = current.parentUuid
-          ? messages.get(current.parentUuid)
-          : undefined
-      }
+      current = current.parentUuid ? messages.get(current.parentUuid) : undefined
     }
   }
 
@@ -4652,7 +4617,7 @@ export async function getLastSessionLog(
   return {
     ...convertToLogOption(
       transcript,
-      0,
+      lastMessage,
       summary,
       customTitle,
       buildFileHistorySnapshotChain(fileHistorySnapshots, transcript),
@@ -4662,8 +4627,6 @@ export async function getLastSessionLog(
       agentSetting,
       contentReplacements.get(sessionId) ?? [],
     ),
-    // Recovered parallel blocks can follow the selected summary's anchor.
-    leafUuid: lastMessage.uuid,
     worktreeSession: worktreeStates.get(sessionId),
     contextCollapseCommits: contextCollapseCommits.filter(
       e => e.sessionId === sessionId,
@@ -5383,7 +5346,9 @@ export async function loadAllLogsFromSessionFile(
   for (const msg of messages.values()) {
     if (leafUuids.has(msg.uuid)) {
       leafMessages.push(msg)
-    } else if (msg.parentUuid) {
+    } else if (msg.parentUuid && leafUuids.has(msg.parentUuid)) {
+      const parent = messages.get(msg.parentUuid)
+      if (!parent || !sameTranscriptThread(parent, msg)) continue
       const siblings = childrenByParent.get(msg.parentUuid)
       if (siblings) {
         siblings.push(msg)
@@ -5402,10 +5367,7 @@ export async function loadAllLogsFromSessionFile(
     // Append trailing messages that are children of the leaf
     const trailingMessages = childrenByParent.get(leafMessage.uuid)
     if (trailingMessages) {
-      // ISO-8601 UTC timestamps are lexically sortable
-      trailingMessages.sort((a, b) =>
-        a.timestamp < b.timestamp ? -1 : a.timestamp > b.timestamp ? 1 : 0,
-      )
+      sortTranscriptSiblings(trailingMessages)
       chain.push(...trailingMessages)
     }
 
@@ -5421,7 +5383,7 @@ export async function loadAllLogsFromSessionFile(
       modified: new Date(leafMessage.timestamp),
       firstPrompt: extractFirstPrompt(chain),
       messageCount: countVisibleMessages(chain),
-      isSidechain: firstMessage.isSidechain ?? false,
+      isSidechain: Boolean(leafMessage.isSidechain),
       sessionId,
       leafUuid: leafMessage.uuid,
       summary: summaries.get(leafMessage.uuid),
@@ -5525,13 +5487,7 @@ async function readLiteMetadata(
   const { head, tail } = await readHeadAndTail(filePath, fileSize, buf)
   if (!head) return { firstPrompt: '', isSidechain: false }
 
-  // Extract stable metadata from the first line via string search.
-  // Works even when the first line is truncated (>64KB message).
-  const isSidechain =
-    head.includes('"isSidechain":true') || head.includes('"isSidechain": true')
-  const projectPath = extractJsonStringField(head, 'cwd')
-  const teamName = extractJsonStringField(head, 'teamName')
-  const agentSetting = extractJsonStringField(head, 'agentSetting')
+  const { isSidechain, cwd: projectPath, teamName, agentSetting, promptPreview } = extractSessionHeader(head)
 
   // Prefer the last-prompt tail entry — captured by extractFirstPrompt at
   // write time (filtered, authoritative) and shows what the user was most
@@ -5541,8 +5497,7 @@ async function readLiteMetadata(
   const firstPrompt =
     extractLastJsonStringField(tail, 'lastPrompt') ||
     extractFirstPromptFromChunk(head) ||
-    extractJsonStringFieldPrefix(head, 'content', 200) ||
-    extractJsonStringFieldPrefix(head, 'text', 200) ||
+    promptPreview ||
     ''
 
   // Extract tail metadata via string search (last occurrence wins).
@@ -5616,7 +5571,7 @@ function extractFirstPromptFromChunk(chunk: string): string {
 
     try {
       const entry = jsonParse(line) as Record<string, unknown>
-      if (entry.type !== 'user') continue
+      if (entry.type !== 'user' || entry.isSidechain === true) continue
 
       const message = entry.message as Record<string, unknown> | undefined
       if (!message) continue
@@ -5692,41 +5647,6 @@ function extractFirstPromptFromChunk(chunk: string): string {
   // so they're not filtered out by enrichLogs
   if ((feature('PROACTIVE') || feature('KAIROS')) && hasTickMessages)
     return 'Proactive session'
-  return ''
-}
-
-/**
- * Like extractJsonStringField but returns the first `maxLen` characters of the
- * value even when the closing quote is missing (truncated buffer). Newline
- * escapes are replaced with spaces and the result is trimmed.
- */
-function extractJsonStringFieldPrefix(
-  text: string,
-  key: string,
-  maxLen: number,
-): string {
-  const patterns = [`"${key}":"`, `"${key}": "`]
-  for (const pattern of patterns) {
-    const idx = text.indexOf(pattern)
-    if (idx < 0) continue
-
-    const valueStart = idx + pattern.length
-    // Grab up to maxLen characters from the value, stopping at closing quote
-    let i = valueStart
-    let collected = 0
-    while (i < text.length && collected < maxLen) {
-      if (text[i] === '\\') {
-        i += 2 // skip escaped char
-        collected++
-        continue
-      }
-      if (text[i] === '"') break
-      i++
-      collected++
-    }
-    const raw = text.slice(valueStart, i)
-    return raw.replace(/\\n/g, ' ').replace(/\\t/g, ' ').trim()
-  }
   return ''
 }
 

@@ -1,4 +1,5 @@
 import * as fs from 'fs/promises'
+import type { Stats } from 'node:fs'
 import { homedir } from 'os'
 import { basename, join } from 'path'
 import { logEvent } from '../services/analytics/index.js'
@@ -20,7 +21,7 @@ import {
 import { TOOL_RESULTS_SUBDIR } from './toolResultStorage.js'
 import { validateUuid } from './uuid.js'
 import { cleanupStaleAgentWorktrees } from './worktree.js'
-import { ensureSessionArchivesMigrated, readSessionArchiveRetentionIds, readSessionArchives, withSessionArchiveLock } from './sessionArchiveStore.js'
+import { ensureSessionArchivesMigrated, readSessionArchiveRetentionIds, readSessionArchiveSnapshot, withSessionArchiveLock } from './sessionArchiveStore.js'
 
 /** Subagent transcripts live under `<projectsDir>/<project>/<sessionId>/subagents`. */
 const SUBAGENTS_SUBDIR = 'subagents'
@@ -153,26 +154,45 @@ export async function cleanupOldMessageFiles(): Promise<CleanupResult> {
   return result
 }
 
+function archivedSessions(configDir: string) {
+  const snapshot = readSessionArchiveSnapshot(configDir)
+  if (!snapshot.migrationComplete) throw new Error('Archive migration marker missing during retention cleanup')
+  return snapshot.ids
+}
+
+// A sweep can wait behind an archive, restore or replacement. Deletion only
+// applies to the expired entry it inspected, even when a copy kept its mtime.
+function stillExpired(
+  fsImpl: FsOperations,
+  file: string,
+  scanned: Stats,
+  cutoff: Date,
+  configDir: string,
+  sessionId: string,
+): boolean {
+  if (archivedSessions(configDir).has(sessionId)) return false
+  const current = fsImpl.lstatSync(file)
+  lockfile.assertHeld()
+  return !current.isSymbolicLink() && current.dev === scanned.dev && current.ino === scanned.ino
+    && current.size === scanned.size && current.ctimeMs === scanned.ctimeMs && current.mtimeMs === scanned.mtimeMs && current.mtime < cutoff
+}
+
 async function unlinkIfOld(
   filePath: string,
   cutoffDate: Date,
   fsImpl: FsOperations,
   dryRun = false,
-  archiveSessionId?: string,
+  session?: { configDir: string; id: string },
 ): Promise<boolean> {
   const stats = await fsImpl.stat(filePath)
   if (stats.mtime < cutoffDate) {
     if (dryRun) return true
     const remove = async () => {
-      if (archiveSessionId) {
-        if (readSessionArchives(getClaudeConfigHomeDir()).ids.has(archiveSessionId)) return false
-        // Clear can refresh the transcript while this sweep waits for the archive lock.
-        if ((await fsImpl.stat(filePath)).mtime >= cutoffDate) return false
-      }
+      if (session && !stillExpired(fsImpl, filePath, stats, cutoffDate, session.configDir, session.id)) return false
       await fsImpl.unlink(filePath)
       return true
     }
-    return archiveSessionId ? withSessionArchiveLock(getClaudeConfigHomeDir(), remove) : remove()
+    return session ? withSessionArchiveLock(session.configDir, remove) : remove()
   }
   return false
 }
@@ -211,7 +231,7 @@ export async function cleanupOldSessionFiles(
   if (!dryRun) await ensureSessionArchivesMigrated(configDir)
   const archivedIds = dryRun
     ? await readSessionArchiveRetentionIds(configDir)
-    : readSessionArchives(configDir).ids
+    : archivedSessions(configDir)
   const removeEmptyDir = async (dirPath: string): Promise<void> => {
     if (!dryRun) {
       await tryRmdir(dirPath, fsImpl)
@@ -233,7 +253,7 @@ export async function cleanupOldSessionFiles(
         await removeEmptyDir(entryPath)
       } else if (entry.isFile()) {
         try {
-          if (await unlinkIfOld(entryPath, cutoffDate, fsImpl, dryRun, sessionId)) {
+          if (await unlinkIfOld(entryPath, cutoffDate, fsImpl, dryRun, { configDir, id: sessionId })) {
             result.messages++
           }
         } catch {
@@ -290,7 +310,7 @@ export async function cleanupOldSessionFiles(
       transcriptIds.add(sessionId)
       if (archivedIds.has(sessionId)) continue
       try {
-        if (await unlinkIfOld(join(projectDir, entry.name), cutoffDate, fsImpl, dryRun, sessionId)) {
+        if (await unlinkIfOld(join(projectDir, entry.name), cutoffDate, fsImpl, dryRun, { configDir, id: sessionId })) {
           result.messages++
         }
       } catch {
@@ -363,11 +383,11 @@ export async function cleanupOldFileHistoryBackups(): Promise<CleanupResult> {
   const cutoffDate = getGeneralCleanupCutoffDate()
   const result: CleanupResult = { messages: 0, errors: 0 }
   const fsImpl = getFsImplementation()
-  await ensureSessionArchivesMigrated(getClaudeConfigHomeDir())
-  const archivedIds = readSessionArchives(getClaudeConfigHomeDir()).ids
+  const configDir = getClaudeConfigHomeDir()
+  await ensureSessionArchivesMigrated(configDir)
+  const archivedIds = archivedSessions(configDir)
 
   try {
-    const configDir = getClaudeConfigHomeDir()
     const fileHistoryStorageDir = join(configDir, 'file-history')
 
     let dirents
@@ -387,7 +407,7 @@ export async function cleanupOldFileHistoryBackups(): Promise<CleanupResult> {
           const stats = await fsImpl.stat(fileHistorySessionDir)
           if (stats.mtime < cutoffDate) {
             await withSessionArchiveLock(configDir, async () => {
-              if (readSessionArchives(configDir).ids.has(basename(fileHistorySessionDir))) return
+              if (!stillExpired(fsImpl, fileHistorySessionDir, stats, cutoffDate, configDir, basename(fileHistorySessionDir))) return
               await fsImpl.rm(fileHistorySessionDir, {
                 recursive: true,
                 force: true,
@@ -413,11 +433,11 @@ export async function cleanupOldSessionEnvDirs(): Promise<CleanupResult> {
   const cutoffDate = getGeneralCleanupCutoffDate()
   const result: CleanupResult = { messages: 0, errors: 0 }
   const fsImpl = getFsImplementation()
-  await ensureSessionArchivesMigrated(getClaudeConfigHomeDir())
-  const archivedIds = readSessionArchives(getClaudeConfigHomeDir()).ids
+  const configDir = getClaudeConfigHomeDir()
+  await ensureSessionArchivesMigrated(configDir)
+  const archivedIds = archivedSessions(configDir)
 
   try {
-    const configDir = getClaudeConfigHomeDir()
     const sessionEnvBaseDir = join(configDir, 'session-env')
 
     let dirents
@@ -436,7 +456,7 @@ export async function cleanupOldSessionEnvDirs(): Promise<CleanupResult> {
         const stats = await fsImpl.stat(sessionEnvDir)
         if (stats.mtime < cutoffDate) {
           await withSessionArchiveLock(configDir, async () => {
-            if (readSessionArchives(configDir).ids.has(basename(sessionEnvDir))) return
+            if (!stillExpired(fsImpl, sessionEnvDir, stats, cutoffDate, configDir, basename(sessionEnvDir))) return
             await fsImpl.rm(sessionEnvDir, { recursive: true, force: true })
             result.messages++
           })

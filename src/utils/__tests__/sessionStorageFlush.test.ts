@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, it, spyOn } from 'bun:test'
 import type { ContentBlockParam } from '@anthropic-ai/sdk/resources/messages.mjs'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
@@ -8,11 +8,17 @@ import {
   adoptResumedSessionFile,
   buildConversationChain,
   clearSessionMessagesCache,
+  doesMessageExistInSession,
   enqueueSessionEntryAfterPendingForTesting,
+  enrichLogs,
   flushSessionStorage,
   getLastSessionLog,
+  getSessionFilesLite,
   getTranscriptPathForSession,
+  loadAllLogsFromSessionFile,
+  loadFullLog,
   loadTranscriptFile,
+  loadTranscriptFromFile,
   readAgentMetadata,
   recordTranscript,
   resetProjectForTesting,
@@ -29,7 +35,10 @@ import {
 import { createAssistantMessage, createUserMessage, normalizeMessagesForAPI } from '../messages.js'
 import { getSessionId, getSessionProjectDir, switchSession } from '../../bootstrap/state.js'
 import { asAgentId, asSessionId, type SessionId } from '../../types/ids.js'
-import { SKIP_PRECOMPACT_THRESHOLD } from '../sessionStoragePortable.js'
+import { PLAN_EXECUTION_CONTINUE_MESSAGE, PLAN_EXECUTION_ORIGIN } from '../../constants/messages.js'
+import { deserializeMessagesWithInterruptDetection } from '../conversationRecovery.js'
+import { parseSessionIdentifier } from '../sessionUrl.js'
+import { LITE_READ_BUF_SIZE, SKIP_PRECOMPACT_THRESHOLD } from '../sessionStoragePortable.js'
 import type { CustomTitleMessage } from '../../types/logs.js'
 import { deleteEnvWithLegacy, readLegacyProductEnv } from '../../shared/brandCompatibility.js'
 
@@ -259,6 +268,125 @@ describe('sessionStorage flush', () => {
     expect(cliTranscript).not.toContain('must remain filtered outside desktop')
   })
 
+  it.each([false, true])('evaluates trailing metadata and sidechain leaves within each thread (prune=%p)', async prune => {
+    const flags = await import('../../services/analytics/growthbook.js')
+    const file = path.join(tmpDir, 'leaves.jsonl')
+    const root = createUserMessage({ content: 'read' })
+    const main = createAssistantMessage({ content: 'reply' })
+    const agent = createAssistantMessage({ content: 'agent reply' })
+    const end = createUserMessage({ content: 'agent finished' })
+    const rows = [
+      { ...root, parentUuid: null },
+      { type: 'system', uuid: crypto.randomUUID(), parentUuid: root.uuid, subtype: 'informational' },
+      { ...main, parentUuid: root.uuid },
+      { ...agent, parentUuid: main.uuid, isSidechain: true },
+      { ...end, parentUuid: agent.uuid, isSidechain: true },
+    ]
+    await fs.writeFile(file, rows.map(row => JSON.stringify(row)).join('\n') + '\n')
+    using feature = spyOn(flags, 'getFeatureValue_CACHED_MAY_BE_STALE')
+      .mockReturnValueOnce(prune)
+    const { leafUuids } = await loadTranscriptFile(file)
+    expect(feature.mock.calls[0]).toEqual(['tengu_pebble_leaf_prune', false])
+    expect(leafUuids).toEqual(new Set([...(prune ? [] : [root.uuid]), main.uuid, end.uuid]))
+    feature.mockClear().mockReturnValueOnce(prune)
+    const logs = await loadAllLogsFromSessionFile(file)
+    expect(feature.mock.calls[0]).toEqual(['tengu_pebble_leaf_prune', false])
+    expect(logs.find(log => log.leafUuid === main.uuid)?.messages.map(row => row.uuid)).toEqual([root.uuid, main.uuid])
+    expect(logs.find(log => log.leafUuid === end.uuid)?.isSidechain).toBe(true)
+  })
+
+  it('keeps the selected leaf and summary when recovering a sibling behind that leaf', async () => {
+    const file = path.join(tmpDir, 'parallel-summary.jsonl')
+    const prompt = createUserMessage({ content: 'read' })
+    const selected = createAssistantMessage({ content: 'first part' })
+    const sibling = createAssistantMessage({ content: 'second part' })
+    const rows = [
+      { ...prompt, parentUuid: null, timestamp: '2026-01-01T00:00:00.000Z' },
+      ...[selected, sibling].map(row => ({
+        ...row, parentUuid: prompt.uuid, timestamp: '2026-01-01T00:00:01.000Z',
+        message: { ...row.message, id: 'response' },
+      })),
+      { type: 'summary', leafUuid: selected.uuid, summary: 'first summary' },
+      { type: 'summary', leafUuid: sibling.uuid, summary: 'other summary' },
+    ]
+    await fs.writeFile(file, rows.map(row => JSON.stringify(row)).join('\n') + '\n')
+    const log = await loadTranscriptFromFile(file)
+    expect(log.messages.map(row => row.uuid)).toEqual([prompt.uuid, selected.uuid, sibling.uuid])
+    expect(log).toMatchObject({ leafUuid: selected.uuid, summary: 'first summary' })
+  })
+
+  it.each(['session ID', 'JSONL path', 'resume picker'])('keeps the first tied main reply across a sidechain by %s', async source => {
+    const { loadMessagesFromJsonlPath } = await import('../conversationRecovery.js')
+    const sessionId = crypto.randomUUID()
+    const transcriptPath = path.join(tmpDir, `${sessionId}.jsonl`)
+    const prompt = createUserMessage({ content: 'choose a reply' })
+    const first = createAssistantMessage({ content: 'selected' })
+    const last = createAssistantMessage({ content: 'other reply' })
+    const timestamp = '2026-01-01T12:00:00.000Z'
+    const rows = [
+      { ...prompt, parentUuid: null },
+      { ...first, parentUuid: prompt.uuid },
+      { ...last, parentUuid: prompt.uuid },
+    ]
+    const history = rows.map(row => ({
+      ...row, timestamp: row.parentUuid ? timestamp : '2025-12-30T00:00:00.000Z',
+      sessionId, isSidechain: false, userType: 'external', cwd: tmpDir, version: '1.0.0',
+    }))
+    const other = { ...history[1], uuid: crypto.randomUUID() }
+    const bytes = [
+      { type: 'session-meta', sessionId, isMeta: true, workDir: tmpDir },
+      ...history,
+      { ...other, timestamp: '2025-12-31T23:59:59.000Z' },
+      { ...other, uuid: crypto.randomUUID(), parentUuid: first.uuid, isSidechain: true,
+        teamName: 'worker', timestamp: '2026-01-02T00:00:00.000Z' },
+    ].map(row => JSON.stringify(row)).join('\n') + '\n'
+    await fs.writeFile(transcriptPath, bytes)
+    const previousSession = getSessionId()
+    const previousDir = getSessionProjectDir()
+    try {
+      switchSession(asSessionId(sessionId), tmpDir)
+      const read = {
+        'session ID': () => getLastSessionLog(sessionId),
+        'JSONL path': () => loadMessagesFromJsonlPath(transcriptPath),
+        'resume picker': async () => {
+          const { logs } = await enrichLogs(await getSessionFilesLite(tmpDir), 0, 1)
+          expect(logs.map(log => log.sessionId)).toEqual([sessionId])
+          expect(logs[0]).toMatchObject({ firstPrompt: 'choose a reply', projectPath: tmpDir })
+          return loadFullLog(logs[0]!)
+        },
+      }
+      const log = await read[source]()
+      expect(log?.messages.map(message => message.uuid)).toEqual([prompt.uuid, first.uuid])
+      expect(await fs.readFile(transcriptPath, 'utf8')).toBe(bytes)
+    } finally {
+      clearSessionMessagesCache()
+      switchSession(previousSession, previousDir)
+    }
+  })
+
+  it.each([false, true])('uses top-level ownership in the resume picker after metadata (truncated=%p)', async large => {
+    const mainId = crypto.randomUUID()
+    const prompt = 'the main prompt' + (large ? 'x'.repeat(LITE_READ_BUF_SIZE) : '')
+    const header = JSON.stringify({ type: 'session-meta', timestamp: 'earlier', isMeta: true })
+    for (const { id, owner } of [
+      { id: mainId, owner: {} },
+      { id: crypto.randomUUID(), owner: { isSidechain: true } },
+      { id: crypto.randomUUID(), owner: { teamName: 'worker' } },
+    ]) {
+      const file = path.join(tmpDir, `${id}.jsonl`)
+      const user = {
+        parentUuid: null, ...owner, type: 'user', uuid: crypto.randomUUID(),
+        message: { role: 'user', extra: { teamName: 'nested', isSidechain: true }, content: prompt },
+      }
+      const setting = JSON.stringify({ sessionId: id, type: 'agent-setting', agentSetting: 'owner' })
+      await fs.writeFile(file, header + '\n' + setting + '\n' + JSON.stringify(user) + '\n')
+    }
+    const { logs } = await enrichLogs(await getSessionFilesLite(tmpDir), 0, 3)
+    expect(logs.map(log => log.sessionId)).toEqual([mainId])
+    expect(logs[0]?.agentSetting).toBe('owner')
+    expect(logs[0]!.firstPrompt.startsWith('the main prompt')).toBe(true)
+  })
+
   describe('UUID resume timestamp ties', () => {
     const sessionId = crypto.randomUUID()
     const timestamp = '2026-12-01T08:00:00.000Z'
@@ -292,6 +420,49 @@ describe('sessionStorage flush', () => {
         switchSession(previousSession, previousDir)
       }
     }
+
+    async function recordAndResume(messages: Parameters<typeof recordTranscript>[0]) {
+      const previousSession = getSessionId()
+      const previousDir = getSessionProjectDir()
+      try {
+        switchSession(asSessionId(sessionId), tmpDir)
+        process.env.ECHOFLOW_TRANSCRIPT_ENTRYPOINT = 'claude-desktop'
+        await recordTranscript(messages)
+        await flushSessionStorage()
+        clearSessionMessagesCache()
+        const log = await getLastSessionLog(sessionId)
+        expect(await doesMessageExistInSession(sessionId, messages.at(-1)!.uuid)).toBe(true)
+        return log
+      } finally {
+        clearSessionMessagesCache()
+        switchSession(previousSession, previousDir)
+      }
+    }
+
+    it.each(['notice', 'plan'])('keeps a deduplicated human prompt after a same-millisecond %s', async source => {
+      const first = source === 'notice'
+        ? { ...createUserMessage({ content: 'background notice', isMeta: true, timestamp }), isSynthetic: true as const }
+        : createUserMessage({ content: PLAN_EXECUTION_CONTINUE_MESSAGE, origin: PLAN_EXECUTION_ORIGIN, timestamp })
+      const human = createUserMessage({ content: 'Review only.', timestamp })
+      const log = await recordAndResume([first, human])
+      expect(log?.messages.map(message => message.uuid)).toEqual([first.uuid, human.uuid])
+      expect(log?.leafUuid).toBe(human.uuid)
+      const restored = deserializeMessagesWithInterruptDetection(log!.messages)
+      expect(restored.turnInterruptionState).toMatchObject({
+        kind: 'interrupted_prompt', message: { uuid: human.uuid, message: human.message },
+      })
+    })
+
+    it.each(['reply', 'plan'])('does not requeue a human prompt preceding a same-millisecond %s', async source => {
+      const human = createUserMessage({ content: 'Original question', timestamp })
+      const last = source === 'reply'
+        ? { ...createAssistantMessage({ content: 'Done.' }), timestamp }
+        : createUserMessage({ content: PLAN_EXECUTION_CONTINUE_MESSAGE, origin: PLAN_EXECUTION_ORIGIN, timestamp })
+      const log = await recordAndResume([human, last])
+      expect(deserializeMessagesWithInterruptDetection(log!.messages).turnInterruptionState).toEqual({ kind: 'none' })
+      expect(log?.leafUuid).toBe(last.uuid)
+      if (source === 'plan') expect(log?.messages.at(-1)).toMatchObject({ origin: PLAN_EXECUTION_ORIGIN })
+    })
 
     it('recovers the child and its summary in either physical order', async () => {
       for (const rows of [[prompt, reply], [reply, prompt]]) {
@@ -389,6 +560,64 @@ describe('sessionStorage flush', () => {
       const loopBack = { ...other, parentUuid: loop.uuid }
       expect((await resume([prompt, loop, loopBack])).messages).toEqual([prompt.uuid])
     })
+  })
+
+  it.each([false, true])('resumes a JSONL path when the main reply has only a sidechain child (prune=%p)', async prune => {
+    const flags = await import('../../services/analytics/growthbook.js')
+    const sessionId = crypto.randomUUID()
+    const file = path.join(tmpDir, 'legacy.jsonl')
+    const prompt = createUserMessage({ content: 'question' })
+    const reply = createAssistantMessage({ content: 'answer' })
+    const side = createAssistantMessage({ content: 'side branch' })
+    const bytes = [
+      { ...prompt, parentUuid: null, isSidechain: false },
+      { ...reply, parentUuid: prompt.uuid, isSidechain: false },
+      { ...side, parentUuid: reply.uuid, isSidechain: true },
+    ].map((row, index) => JSON.stringify({
+      ...row, sessionId, cwd: tmpDir, version: '1.0.0', userType: 'external',
+      timestamp: new Date(1_700_000_000_000 + index).toISOString(),
+    })).join('\n') + '\n'
+    await fs.writeFile(file, bytes)
+
+    const simple = process.env.CLAUDE_CODE_SIMPLE
+    try {
+      process.env.CLAUDE_CODE_SIMPLE = '1'
+      const { loadConversationForResume, loadMessagesFromJsonlPath } = await import('../conversationRecovery.js')
+      expect((await loadTranscriptFile(file)).leafUuids).toEqual(new Set([reply.uuid, side.uuid]))
+      using feature = spyOn(flags, 'getFeatureValue_CACHED_MAY_BE_STALE').mockReturnValueOnce(prune)
+      const snapshot = await loadMessagesFromJsonlPath(file)
+      expect(feature.mock.calls[0]).toEqual(['tengu_pebble_leaf_prune', false])
+      expect(snapshot.messages.map(m => m.uuid)).toEqual([prompt.uuid, reply.uuid])
+      const parsed = parseSessionIdentifier(file)!
+      feature.mockClear().mockReturnValueOnce(prune)
+      const resumed = await loadConversationForResume(parsed.sessionId, parsed.jsonlFile!, {
+        resumeSessionAt: snapshot.messages.at(-1)!.uuid,
+      })
+      expect(feature.mock.calls[0]).toEqual(['tengu_pebble_leaf_prune', false])
+      expect(resumed?.sessionId).toBe(sessionId)
+      expect(resumed?.messages.map(m => m.uuid)).toEqual([prompt.uuid, reply.uuid])
+      expect(await fs.readFile(file, 'utf8')).toBe(bytes)
+    } finally {
+      if (simple === undefined) delete process.env.CLAUDE_CODE_SIMPLE
+      else process.env.CLAUDE_CODE_SIMPLE = simple
+    }
+  })
+
+  it('does not guess between multiple main tips hidden by sidechains on path resume', async () => {
+    const file = path.join(tmpDir, 'branches.jsonl')
+    const sessionId = crypto.randomUUID()
+    const prompt = createUserMessage({ content: 'question' })
+    const branches = ['first', 'second'].flatMap(content => {
+      const reply = createAssistantMessage({ content })
+      return [
+        { ...reply, parentUuid: prompt.uuid, isSidechain: false },
+        { ...createAssistantMessage({ content: 'side' }), parentUuid: reply.uuid, isSidechain: true },
+      ]
+    })
+    const rows = [{ ...prompt, parentUuid: null, isSidechain: false }, ...branches]
+    await fs.writeFile(file, rows.map(row => JSON.stringify({ ...row, sessionId })).join('\n') + '\n')
+    const { loadMessagesFromJsonlPath } = await import('../conversationRecovery.js')
+    expect(await loadMessagesFromJsonlPath(file)).toEqual({ messages: [], sessionId: undefined })
   })
 
   it('resumes legacy JSONL across consecutive progress entries and appends after both tool results', async () => {
@@ -491,6 +720,27 @@ describe('sessionStorage flush', () => {
       await fs.writeFile(file, bytes)
       return { file, bytes }
     }
+
+    it.each([false, true])('rejects competing worker branches through trailing metadata on JSONL resume (prune=%p)', async prune => {
+      const flags = await import('../../services/analytics/growthbook.js')
+      const { loadMessagesFromJsonlPath } = await import('../conversationRecovery.js')
+      const prompt = user(null, 'question')
+      const first = answer(prompt.uuid, 'first')
+      const duration = { type: 'system', subtype: 'turn_duration', uuid: crypto.randomUUID(), parentUuid: first.uuid }
+      const newer = answer(prompt.uuid, 'newer')
+      // A large first branch would be lost by the single-chain byte filter.
+      for (const size of [1, SKIP_PRECOMPACT_THRESHOLD]) {
+        const { file, bytes } = await fixture([
+          prompt, first, duration,
+          { ...user(duration.uuid, 'a'.repeat(size)), isSidechain: true },
+          newer, { ...user(newer.uuid, 'second worker'), isSidechain: true },
+        ])
+        using feature = spyOn(flags, 'getFeatureValue_CACHED_MAY_BE_STALE').mockReturnValueOnce(prune)
+        expect(await loadMessagesFromJsonlPath(file)).toEqual({ messages: [], sessionId: undefined })
+        expect(feature.mock.calls[0]).toEqual(['tengu_pebble_leaf_prune', false])
+        expect(await fs.readFile(file, 'utf8')).toBe(bytes)
+      }
+    })
 
     it('keeps results in their own batch and the final answer last when a gateway reuses an ID', async () => {
       const { loadMessagesFromJsonlPath, deserializeMessagesWithInterruptDetection } = await import('../conversationRecovery.js')
@@ -648,6 +898,26 @@ describe('sessionStorage flush', () => {
       const { messages } = await loadTranscriptFile(file)
       expect(buildConversationChain(messages, messages.get(reply.uuid)!).map(row => row.uuid)).toEqual([prompt.uuid, reply.uuid])
     })
+  })
+
+  it('terminates a cyclic chain of removed parents at the surviving boundary', async () => {
+    const transcriptPath = path.join(tmpDir, 'cyclic-snip.jsonl')
+    const first = crypto.randomUUID()
+    const second = crypto.randomUUID()
+    const boundary = crypto.randomUUID()
+    const leaf = crypto.randomUUID()
+    const rows = [
+      { type: 'user', uuid: first, parentUuid: second, message: { role: 'user', content: 'first' } },
+      { type: 'user', uuid: second, parentUuid: first, message: { role: 'user', content: 'second' } },
+      { type: 'system', uuid: boundary, parentUuid: second, snipMetadata: { removedUuids: [first, second] } },
+      { type: 'user', uuid: leaf, parentUuid: boundary, message: { role: 'user', content: 'continue' } },
+    ]
+    const bytes = rows.map(row => JSON.stringify(row)).join('\n') + '\n'
+    await fs.writeFile(transcriptPath, bytes)
+    const { messages } = await loadTranscriptFile(transcriptPath)
+    expect(messages.get(boundary)?.parentUuid).toBeNull()
+    expect(buildConversationChain(messages, messages.get(leaf)!).map(m => m.uuid)).toEqual([boundary, leaf])
+    expect(await fs.readFile(transcriptPath, 'utf8')).toBe(bytes)
   })
 
   const keptUuid = 'cccccccc-1111-4111-8111-cccccccccccc'

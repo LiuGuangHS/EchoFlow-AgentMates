@@ -87,13 +87,15 @@ async function handleApiRequestWithoutPerformance(req: Request, url: URL, contex
   if ((isProvider && !remoteProviderRouteAllowed(parts, req.method)) || (isSettings && !remoteSettingsRouteAllowed(parts, req.method))) {
     return Response.json({ error: 'Desktop-only capability' }, { status: 403 })
   }
+  const localPhone = context.localPhone === true && !context.deviceSignal &&
+    context.remoteDeviceId === undefined && !context.isDeviceCurrent
   try {
     const createsProvider = isProvider && parts.length === 2 && req.method === 'POST'
     if (createsProvider || (req.method === 'PUT' && (isSettings || (isProvider && parts.length === 3 && parts[2] !== 'reorder')))) {
       const body: unknown = await req.json()
       if (!body || typeof body !== 'object' || Array.isArray(body)) return Response.json({ error: 'Object required' }, { status: 400 })
       const input = { ...body } as Record<string, unknown>
-      if (isSettings && !validateRemoteSettingsPatch(input)) return Response.json({ error: 'Unsupported General setting' }, { status: 400 })
+      if (isSettings && !validateRemoteSettingsPatch(input, localPhone)) return Response.json({ error: 'Unsupported General setting' }, { status: 400 })
       if (isProvider) {
         const saved = createsProvider ? undefined : await new ProviderService().getProvider(parts[2]!)
         if (saved && remoteProviderNeedsCredentials(saved, input)) {
@@ -118,9 +120,14 @@ async function handleApiRequestWithoutPerformance(req: Request, url: URL, contex
     const response = await routeApiRequest(req, url, context)
     if (!response.ok) return response
     const body = await response.json() as Record<string, unknown>
-    if (isSettings && req.method === 'GET') return Response.json(projectRemoteSettings(body))
+    if (isSettings && req.method === 'GET') return Response.json(projectRemoteSettings(body, localPhone))
     if (isProvider) {
-      if (Array.isArray(body.providers)) body.providers = (body.providers as SavedProvider[]).map(projectRemoteProvider)
+      if (Array.isArray(body.providers)) {
+        body.providers = body.providers.map((provider: SavedProvider & { editRevision?: string }) => ({
+          ...projectRemoteProvider(provider),
+          editRevision: provider.editRevision,
+        }))
+      }
       if (body.provider && typeof body.provider === 'object') body.provider = projectRemoteProvider(body.provider as SavedProvider)
     }
     return Response.json(body, { status: response.status })

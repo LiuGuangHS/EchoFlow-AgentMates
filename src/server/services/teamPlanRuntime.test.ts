@@ -204,6 +204,24 @@ describe('ending a team at the user\'s request', () => {
     expect(await subjects()).toEqual(['materialized by the launch', 'write'])
   })
 
+  test('a refused launch failure notice remains pending until a lead message accepts it', async () => {
+    const { conversationService } = await import('./conversationService.js')
+    const { mutateTeamPlan } = await import('../../utils/swarm/teamPlanStore.js')
+    const { noteLeadUserMessage } = await import('./teamPlanRuntime.js')
+    const plan = await team([])
+    await mutateTeamPlan('review', { ...plan, expectedRevision: plan.revision }, current => ({
+      ...current, state: 'launch_failed', launch: { status: 'failed', error: 'worker unavailable' },
+    }))
+    const send = spyOn(conversationService, 'sendMessage').mockResolvedValueOnce(false).mockResolvedValue(true)
+    try {
+      await noteLeadUserMessage('session')
+      await noteLeadUserMessage('session')
+      await noteLeadUserMessage('session')
+      expect(send).toHaveBeenCalledTimes(2)
+      expect(send.mock.calls[1]?.[1]).toContain('worker unavailable')
+    } finally { send.mockRestore() }
+  })
+
   test('the lead hears once, with the reason, that its team did not start', async () => {
     const { conversationService } = await import('./conversationService.js')
     const { mutateTeamPlan } = await import('../../utils/swarm/teamPlanStore.js')

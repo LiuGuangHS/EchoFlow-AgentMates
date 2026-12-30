@@ -2872,6 +2872,7 @@ async function executeExclusiveRewind(
   signal?: AbortSignal,
 ): Promise<SessionRewindExecuteResult> {
   signal?.throwIfAborted()
+  const original = await sessionService.getRewindSource(sessionId)
   await assertRewindSupported(sessionId)
   let previewMode = mode
   if (selector.previewToken !== undefined) {
@@ -2888,6 +2889,7 @@ async function executeExclusiveRewind(
   // tool result or a final checkpoint may land during shutdown.
   signal?.throwIfAborted()
   assertIdle()
+  sessionService.assertRewindSource(original)
   // Only detach the HTTP waiter here. Once publication starts, cancellation
   // must wait for rollback. During stop, keep both locks through exit and EOF.
   signal?.addEventListener('abort', onDisconnect, { once: true })
@@ -2903,6 +2905,13 @@ async function executeExclusiveRewind(
   }
   signal?.throwIfAborted()
   assertIdle()
+  // Exit may append final records to the selected transcript. From here on,
+  // every write must still belong to that exact post-exit version.
+  const source = await sessionService.getRewindSource(sessionId, original)
+  const assertRestoreCurrent = () => {
+    assertIdle()
+    sessionService.assertRewindSource(source)
+  }
   const { preview, previewToken, restoreRevision, signature, checkpointBaseDir, plan } = await prepareSessionRewind(
     sessionId,
     {
@@ -2915,7 +2924,7 @@ async function executeExclusiveRewind(
     previewMode,
     signal,
   )
-  assertIdle()
+  assertRestoreCurrent()
   const restoreFiles = mode !== 'conversation'
   if (restoreFiles) {
     if (selector.previewToken !== undefined && previewToken !== selector.previewToken) throw previewChanged()
@@ -2940,7 +2949,7 @@ async function executeExclusiveRewind(
       await assertFileUnchanged(entry.absolutePath, entry.targetState)
     }
     await assertHistoryUnchanged(sessionId, signature, signal)
-    assertIdle()
+    assertRestoreCurrent()
     if (conversationService.hasSession(sessionId)) throw previewChanged()
   }
   let filesReady = false
@@ -2969,11 +2978,11 @@ async function executeExclusiveRewind(
         )
       }
       await assertHistoryUnchanged(sessionId, signature, signal)
-      assertIdle()
+      assertRestoreCurrent()
       for (const entry of plan) {
         signal?.throwIfAborted()
         await verifyRestorePoint(sessionId, checkpointBaseDir, entry)
-        await applyRestoreFile(entry, applied, { createdDirectories, assertIdle, signal })
+        await applyRestoreFile(entry, applied, { createdDirectories, assertIdle: assertRestoreCurrent, signal })
       }
     }
     filesReady = true
@@ -2981,9 +2990,9 @@ async function executeExclusiveRewind(
       await beforeCommit()
     } else {
       await assertHistoryUnchanged(sessionId, signature, signal)
-      assertIdle()
+      assertRestoreCurrent()
       trimResult = await sessionService.trimSessionMessagesFrom(
-        sessionId, preview.target.targetUserMessageId, { beforeCommit, signal },
+        sessionId, preview.target.targetUserMessageId, { beforeCommit, signal, expected: source },
       )
     }
   } catch (error) {

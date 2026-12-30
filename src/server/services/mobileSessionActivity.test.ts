@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { loadMobileSessionActivity, projectMobileSessionActivity } from './mobileSessionActivity.js'
+import { bindMobileTerminalWrites, loadMobileSessionActivity, projectMobileSessionActivity } from './mobileSessionActivity.js'
 import type { TaskRun } from './cronScheduler.js'
 
 const now = Date.parse('2026-10-24T12:00:00Z')
@@ -45,6 +45,45 @@ describe('team plans waiting for review', () => {
 })
 
 describe('persistent mobile completion projection', () => {
+  test('an outstanding stop cannot expose the previous success while approvals bypass the read barrier', async () => {
+    const stop = Promise.withResolvers<void>()
+    const unbind = bindMobileTerminalWrites(new Map([['stopping', stop.promise]]))
+    try {
+      const rows = await loadMobileSessionActivity({
+        runs: async () => ({ runs: [run('stopping')], revisionToken: 'r' }),
+        completions: async () => [{ id: 'stopping', state: 'completed', completedAt }],
+        teamReviews: async () => [{ sessionId: 'review', addition: false }],
+        live: () => [{ id: 'stopping', activityState: 'idle' }],
+        now: () => now,
+      })
+      expect(rows.find(row => row.id === 'review')).toMatchObject({ activityState: 'waiting' })
+      expect(rows.find(row => row.id === 'stopping')).toEqual({ id: 'stopping', activityState: 'idle' })
+    } finally {
+      stop.resolve()
+      unbind()
+    }
+  })
+
+  test('a stalled host event has a bounded wait and a disposed host cannot block its replacement', async () => {
+    const pending = Promise.withResolvers<void>()
+    const stale = bindMobileTerminalWrites(new Map([['old', pending.promise]]))
+    const fresh = bindMobileTerminalWrites(new Map([['current', pending.promise]]))
+    stale()
+    try {
+      const rows = await loadMobileSessionActivity({
+        runs: async () => ({ runs: [run('old'), run('current')], revisionToken: 'r' }),
+        completions: async () => [],
+        live: () => [{ id: 'current', activityState: 'idle' }],
+        now: () => now,
+      })
+      expect(rows.find(row => row.id === 'old')?.terminalOutcome).toBe('completed')
+      expect(rows.find(row => row.id === 'current')?.terminalOutcome).toBeUndefined()
+    } finally {
+      pending.resolve()
+      fresh()
+    }
+  })
+
   test('an older success cannot finish a newer idle turn, including across a scheduled fallback', () => {
     const previous = Date.parse(completedAt)
     const rows = projectMobileSessionActivity([

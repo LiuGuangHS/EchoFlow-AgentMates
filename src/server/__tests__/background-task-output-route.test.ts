@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, test } from 'bun:test'
+import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -140,4 +140,72 @@ test('a terminal shell older than the display page still exposes the shell reade
   const value = await response.json() as { tasks: Record<string, unknown>[] }
   expect(value.tasks.find(task => task.taskId === 'shell-task')).toMatchObject({ taskType: 'local_bash', status: 'completed' })
   expect(await (await request()).json()).toMatchObject({ state: 'available', text: 'HTTP server listening on 127.0.0.1:3111\n' })
+})
+
+test('a completed shell and its notification older than the display page survive a cold activity read', async () => {
+  const finished = { taskId: 'shell-task', toolUseId: 'shell-use', status: 'completed', summary: 'Command ended' }
+  const nested = { ...finished, taskId: 'child-task', ownerAgentId: 'child', status: 'failed' }
+  const notices = [finished, nested].map(taskNotification => ({
+    type: 'agentmates-task-notification', sessionId, isMeta: true, taskNotification,
+  }))
+  const later = Array.from({ length: 220 }, (_, i) => ({
+    type: 'user', sessionId, uuid: crypto.randomUUID(), message: { role: 'user', content: 'Later message ' + i },
+  }))
+  const rows = [...notices, ...later].map((row, i) => JSON.stringify({
+    ...row, timestamp: new Date(Date.UTC(2026, 9, 24, 0, 1, i)).toISOString(),
+  }))
+  await fs.appendFile(transcriptPath, rows.join('\n') + '\n')
+
+  const session = `${baseUrl}/api/sessions/${sessionId}`
+  const headers = { Authorization: `Bearer ${token}` }
+  const activity = await fetch(session + '/background-tasks', { headers })
+  expect(activity.status).toBe(200)
+  const { tasks } = await activity.json() as { tasks: unknown[] }
+  const recovery = await fetch(session + '/history-recovery', { headers })
+  expect(recovery.status).toBe(200)
+  expect(await recovery.json()).toMatchObject({
+    completeness: { activity: true },
+    taskNotifications: expect.arrayContaining([expect.objectContaining(finished), expect.objectContaining(nested)]),
+  })
+  expect(tasks).toEqual([expect.objectContaining({ ...finished, taskType: 'local_bash', description: 'bun run server.ts' })])
+  expect(await (await request()).json()).toMatchObject({ state: 'available', text: 'HTTP server listening on 127.0.0.1:3111\n' })
+})
+
+test('background activity rejects history drift during recovery and returns a consistent snapshot on retry', async () => {
+  const { sessionService } = await import('../services/sessionService.js')
+  const load = () => fetch(`${baseUrl}/api/sessions/${sessionId}/background-tasks`, {
+    headers: { Authorization: `Bearer ${token}` },
+  })
+  const finished = { taskId: 'shell-task', toolUseId: 'shell-use', status: 'completed', summary: 'Finished during recovery' }
+  const readRecovery = sessionService.getSessionHistoryRecovery.bind(sessionService)
+  const readPage = sessionService.getSessionHistoryPage.bind(sessionService)
+  // Order the two real readers around a single append. The retry must also invalidate the old recovery cache.
+  const recovered = Promise.withResolvers<void>()
+  const recovery = spyOn(sessionService, 'getSessionHistoryRecovery').mockImplementationOnce(
+    (id, options) => readRecovery(id, options).finally(recovered.resolve),
+  )
+  const page = spyOn(sessionService, 'getSessionHistoryPage').mockImplementationOnce(async (id, options) => {
+    await recovered.promise
+    await fs.appendFile(transcriptPath, JSON.stringify({
+      type: 'agentmates-task-notification', sessionId, isMeta: true, taskNotification: finished,
+      timestamp: '2026-10-24T00:01:00Z',
+    }) + '\n')
+    return readPage(id, options)
+  })
+  try {
+    const conflict = await load()
+    expect(conflict.status).toBe(409)
+    const body = await conflict.json()
+    expect(body).toMatchObject({ error: 'HISTORY_CHANGED' })
+    expect(body).not.toHaveProperty('tasks')
+  } finally {
+    page.mockRestore()
+    recovery.mockRestore()
+  }
+  const retry = await load()
+  expect(retry.status).toBe(200)
+  expect(await retry.json()).toMatchObject({
+    historyComplete: true,
+    tasks: [expect.objectContaining({ ...finished, taskType: 'local_bash', description: 'bun run server.ts' })],
+  })
 })

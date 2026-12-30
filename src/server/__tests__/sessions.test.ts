@@ -3,12 +3,16 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, spyOn } from 'bun:test'
+import * as syncFs from 'node:fs'
 import * as fs from 'node:fs/promises'
 import { execFileSync } from 'node:child_process'
 import * as path from 'node:path'
 import * as os from 'node:os'
 import type { ExpertiseSelection } from '../../shared/expertise.js'
+import { isPhoneWorkspaceRoute } from '../../shared/phoneWorkspace.js'
+import type { TeamPlanRecord } from '../../shared/teamPlan.js'
 import type { SkillSlashCommand } from '../api/skills.js'
+import { PET_ACCESS_TOKEN_ENV } from '../localAccessAuth.js'
 import type { SessionTurnCheckpointPreview } from '../services/sessionRewindService.js'
 import { SessionService, sessionService } from '../services/sessionService.js'
 import { ProviderService } from '../services/providerService.js'
@@ -24,12 +28,14 @@ import { conversationService } from '../services/conversationService.js'
 import * as boundedSessionHistory from '../services/boundedSessionHistory.js'
 import { clearCommandsCache } from '../../commands.js'
 import { parseJSONL } from '../../utils/json.js'
+import * as lockfile from '../../utils/lockfile.js'
 import { formatSessionCollaborationPrompt } from '../../utils/sessionCollaborationEnvelope.js'
 import { createSessionBranch } from '../../utils/sessionBranching.js'
 import { sanitizePath } from '../../utils/sessionStoragePortable.js'
 import { clearInstalledPluginsCache } from '../../utils/plugins/installedPluginsManager.js'
 import { clearPluginCache } from '../../utils/plugins/pluginLoader.js'
 import { resetSettingsCache } from '../../utils/settings/settingsCache.js'
+import * as teamPlans from '../../utils/swarm/teamPlanStore.js'
 import { updateSessionSlashCommands } from '../ws/handler.js'
 import { reduceTranscript } from '../services/localIndex/transcriptReducer.js'
 import { openLocalIndexDatabase } from '../services/localIndex/database.js'
@@ -4261,6 +4267,128 @@ describe('SessionService', () => {
     expect(await new SessionService().getSessionLaunchInfo(sessionId)).toBeNull()
   })
 
+  it.each(['created', 'resumed'] as const)('invalidates a stale %s lifetime when another service deletes the session', async origin => {
+    const { sessionId, workDir } = await service.createSession(tmpDir)
+    const other = new SessionService()
+    const reader = origin === 'created' ? service : other
+    if (origin === 'resumed') {
+      await fs.writeFile(path.join(tmpDir, 'settings.json'), JSON.stringify({ cleanupPeriodDays: 0 }))
+      resetSettingsCache()
+      await reader.appendSessionMetadata(sessionId, { workDir, customTitle: 'private title' })
+      await fs.writeFile(path.join(tmpDir, 'settings.json'), JSON.stringify({ cleanupPeriodDays: 365 }))
+      resetSettingsCache()
+    }
+    expect(reader.hasSessionLifetime(sessionId)).toBe(true)
+    const writer = origin === 'created' ? other : service
+    const deleted = writer.deleteSession(sessionId)
+    const clear = reader.clearSessionTranscript(sessionId, workDir)
+    await deleted
+    await expect(clear).rejects.toMatchObject({ statusCode: 404 })
+    expect(reader.hasSessionLifetime(sessionId)).toBe(false)
+    expect(await reader.getSessionLaunchInfo(sessionId)).toBeNull()
+    expect(await new SessionService().findSessionFile(sessionId)).toBeNull()
+  })
+
+  it('does not rebuild a transcript removed between clear admission and the archive lock', async () => {
+    const sessionId = crypto.randomUUID()
+    const file = await writeSessionFile('-tmp-clear-race', sessionId, [makeUserEntry('old')])
+    const lock = lockfile.lock
+    const intercepted = spyOn(lockfile, 'lock').mockImplementationOnce(async (...args) => {
+      await fs.unlink(file)
+      return lock(...args)
+    })
+    try {
+      await expect(service.clearSessionTranscript(sessionId, tmpDir)).rejects.toMatchObject({ statusCode: 404 })
+      expect(intercepted).toHaveBeenCalled()
+      expect(await new SessionService().findSessionFile(sessionId)).toBeNull()
+    } finally {
+      intercepted.mockRestore()
+    }
+  })
+
+  it('rejects a clear when delayed metadata reads race a transcript replacement', async () => {
+    const id = crypto.randomUUID()
+    const file = await writeSessionFile('-tmp-clear-replaced', id, [makeUserEntry('first')])
+    const replacement = JSON.stringify(makeUserEntry('replacement')) + '\n'
+    const scan = boundedSessionHistory.streamBoundedHistory
+    const intercepted = spyOn(boundedSessionHistory, 'streamBoundedHistory').mockImplementation(async (...args) => {
+      const result = await scan(...args)
+      if (args[0] === file) {
+        await fs.rename(file, file + '.original')
+        await fs.writeFile(file, replacement)
+      }
+      return result
+    })
+    try {
+      await expect(service.clearSessionTranscript(id, tmpDir)).rejects.toMatchObject({ statusCode: 409 })
+      expect(await fs.readFile(file, 'utf8')).toBe(replacement)
+    } finally {
+      intercepted.mockRestore()
+    }
+  })
+
+  it.each(['delete', 'clear', 'append'] as const)('rejects a staged rewind after a concurrent %s', async change => {
+    const id = crypto.randomUUID()
+    const prompt = crypto.randomUUID()
+    const file = await writeSessionFile('-tmp-rewind-race', id, [
+      makeSessionMetaEntry(tmpDir), makeUserEntry('old', prompt), makeAssistantEntry('old reply', prompt),
+    ])
+    const original = await fs.readFile(file, 'utf8')
+    const replacement = JSON.stringify(makeSessionMetaEntry(tmpDir)) + '\n'
+    const extra = JSON.stringify(makeUserEntry('new turn')) + '\n'
+    const create = syncFs.createWriteStream
+    let changed = false
+    const staged = spyOn(syncFs, 'createWriteStream').mockImplementation((target, options) => {
+      const output = create(target, options)
+      if (String(target).startsWith(file + '.rewind-')) {
+        output.once('finish', () => {
+          if (change === 'delete') syncFs.unlinkSync(file)
+          else if (change === 'clear') syncFs.writeFileSync(file, replacement)
+          else syncFs.appendFileSync(file, extra)
+          changed = true
+        })
+      }
+      return output
+    })
+    try {
+      await expect(service.trimSessionMessagesFrom(id, prompt)).rejects.toMatchObject({ statusCode: 409 })
+      expect(changed).toBe(true)
+      if (change === 'delete') expect(await new SessionService().findSessionFile(id)).toBeNull()
+      else expect(await fs.readFile(file, 'utf8')).toBe(change === 'clear' ? replacement : original + extra)
+      expect((await fs.readdir(path.dirname(file))).filter(name => name.includes('.rewind-'))).toEqual([])
+    } finally {
+      staged.mockRestore()
+    }
+  })
+
+  it('rejects a staged rewind request if storage changes while reading its body', async () => {
+    const { handleSessionsApi } = await import('../api/sessions.js')
+    const id = crypto.randomUUID()
+    const prompt = crypto.randomUUID()
+    const file = await writeSessionFile('-tmp-rewind', id, [makeUserEntry('first', prompt)])
+    const alternate = path.join(tmpDir, 'alternate')
+    const second = path.join(alternate, 'projects', '-tmp-rewind', id + '.jsonl')
+    const before = await fs.readFile(file)
+    await fs.mkdir(path.dirname(second), { recursive: true })
+    await fs.writeFile(second, before)
+    const url = new URL('http://127.0.0.1/api/sessions/' + id + '/rewind')
+    const req = new Request(url, { method: 'POST', body: JSON.stringify({ targetUserMessageId: prompt, mode: 'conversation' }) })
+    const signature = spyOn(sessionService, 'getSessionMessagesSignature').mockResolvedValue('same-signature')
+    const stop = spyOn(conversationService, 'stopSessionAndWait')
+    try {
+      const request = handleSessionsApi(req, url, url.pathname.split('/').filter(Boolean))
+      process.env.CLAUDE_CONFIG_DIR = alternate
+      expect((await request).status).toBe(409)
+      expect(stop).not.toHaveBeenCalled()
+      expect(await fs.readFile(file)).toEqual(before)
+      expect(await fs.readFile(second)).toEqual(before)
+    } finally {
+      process.env.CLAUDE_CONFIG_DIR = tmpDir
+      stop.mockRestore()
+      signature.mockRestore()
+    }
+  })
+
   it('rejects late launch metadata as evidence of a deleted memory session', async () => {
     await fs.writeFile(path.join(tmpDir, 'settings.json'), JSON.stringify({ cleanupPeriodDays: 0 }))
     resetSettingsCache()
@@ -4852,6 +4980,119 @@ describe('Sessions API', () => {
     expect(body.index?.lastErrorCode === null || typeof body.index?.lastErrorCode === 'string').toBe(true)
   })
 
+  describe('sidebar team reviews', () => {
+    async function seed(index: number, legacyArchived = false) {
+      const sessionId = crypto.randomUUID()
+      const cwd = await fs.realpath(tmpDir)
+      const timestamp = new Date(Date.UTC(2026, 1, 1, 0, 10 - index)).toISOString()
+      await writeSessionFile(sanitizePath(cwd), sessionId, [
+        makeSessionMetaEntry(cwd),
+        { ...makeUserEntry('History ' + index), timestamp, cwd, sessionId },
+        ...(legacyArchived ? [{ type: 'session-archive', archived: true }] : []),
+      ])
+      return sessionId
+    }
+
+    async function list(query: string, headers?: HeadersInit) {
+      const response = await fetch(baseUrl + '/api/sessions' + query, { headers })
+      expect(response.status).toBe(200)
+      return await response.json() as {
+        sessions: Array<{ id: string }>
+        projects?: unknown[]
+        total: number
+        archivedSessionIds?: string[]
+        teamReviews?: unknown[]
+      }
+    }
+
+    it('includes older leads without changing preview counts or exposing plan content', async () => {
+      const projectRoot = await fs.realpath(tmpDir)
+      const recent = await seed(0)
+      const older = await seed(1)
+      const archived = await seed(2)
+      const legacy = await seed(3, true)
+      await sessionService.setSessionArchived(archived, true)
+      const review = (sessionId: string) => ({
+        sessionId, planId: 'plan-' + sessionId, incarnationId: 'run-' + sessionId, revision: 3,
+      })
+      const runtime = { providerId: 'fixture', modelId: 'fixture' }
+      const pending = [recent, older, archived, legacy, crypto.randomUUID()].map((id): TeamPlanRecord => ({
+        ...review(id), schemaVersion: 1, state: 'review_pending', workDir: projectRoot,
+        teamName: 'fixture', createdAt: 1, updatedAt: 1, leaderRuntime: runtime, tasks: [],
+        members: [{ id: 'member', name: 'writer', agentType: 'writer', runtime, prompt: 'private-plan-prompt' }],
+        ...(id === older && { parentPlanId: 'parent' }),
+      }))
+      const plans = spyOn(teamPlans, 'listTeamPlansAwaitingReview').mockResolvedValue(pending)
+      const summary = spyOn(sessionService, 'getSessionSummary')
+      const detail = spyOn(sessionService, 'getSession')
+      const worker = spyOn(conversationService, 'isTeamWorkerSession').mockReturnValue(false)
+      try {
+        const query = '?view=sidebar&perProjectLimit=1'
+        const body = await list(query)
+        expect(body.sessions.map(session => session.id)).toEqual([recent])
+        expect(body.projects).toEqual([{ projectRoot, total: 2, archivedTotal: 2 }])
+        expect(body.total).toBe(2)
+        expect(body.archivedSessionIds?.sort()).toEqual([archived, legacy].sort())
+        expect(body).toHaveProperty('index')
+        expect(body.teamReviews).toEqual([
+          review(recent),
+          { ...review(older), session: expect.objectContaining({ id: older, projectRoot, title: 'History 1' }) },
+        ])
+        expect(JSON.stringify(body)).not.toContain('private-plan-prompt')
+        expect(plans).toHaveBeenCalledTimes(1)
+        expect(summary).toHaveBeenCalledWith(older)
+        for (const id of [recent, archived, legacy]) expect(summary).not.toHaveBeenCalledWith(id)
+        expect(detail).not.toHaveBeenCalled()
+
+        worker.mockImplementation(id => id === older)
+        expect((await list(query)).teamReviews).toEqual([review(recent)])
+        plans.mockResolvedValue([])
+        expect((await list(query)).teamReviews).toEqual([])
+        plans.mockRejectedValue(new Error('team directory unavailable'))
+        const fallback = await list(query)
+        expect(fallback.sessions).toEqual(body.sessions)
+        expect(fallback.projects).toEqual(body.projects)
+        expect(fallback.total).toBe(body.total)
+        expect(fallback.teamReviews).toEqual([])
+      } finally {
+        worker.mockRestore()
+        detail.mockRestore()
+        summary.mockRestore()
+        plans.mockRestore()
+      }
+    })
+
+    it('keeps ordinary, archived, project and pet reads compatible with the legacy response', async () => {
+      const id = await seed(0)
+      const previous = process.env[PET_ACCESS_TOKEN_ENV]
+      const plans = spyOn(teamPlans, 'listTeamPlansAwaitingReview').mockResolvedValue([])
+      try {
+        process.env[PET_ACCESS_TOKEN_ENV] = 'fixture-pet'
+        const pet = await list('?view=sidebar', { Authorization: 'Bearer fixture-pet' })
+        expect(pet.sessions[0]).toMatchObject({ id, workDir: null, projectPath: '' })
+        expect(pet).not.toHaveProperty('teamReviews')
+        for (const query of ['', '?archived=true', '?view=sidebar&archived=true', '?view=sidebar&project=/new']) {
+          expect(await list(query)).not.toHaveProperty('teamReviews')
+        }
+        expect(plans).not.toHaveBeenCalled()
+      } finally {
+        plans.mockRestore()
+        if (previous === undefined) delete process.env[PET_ACCESS_TOKEN_ENV]
+        else process.env[PET_ACCESS_TOKEN_ENV] = previous
+      }
+    })
+
+    it('skips the team directory for an empty sidebar', async () => {
+      const plans = spyOn(teamPlans, 'listTeamPlansAwaitingReview').mockResolvedValue([])
+      try {
+        expect(await list('?view=sidebar')).toMatchObject({ sessions: [], projects: [], total: 0, teamReviews: [] })
+        expect(plans).not.toHaveBeenCalled()
+      } finally {
+        plans.mockRestore()
+      }
+    })
+  })
+
   it('GET turn-checkpoints accepts a known memory session across workspace changes and persistence restore', async () => {
     await fs.writeFile(path.join(tmpDir, 'settings.json'), JSON.stringify({ cleanupPeriodDays: 0 }))
     resetSettingsCache()
@@ -5011,6 +5252,138 @@ describe('Sessions API', () => {
     }
     expect(inspection.active).toBe(false)
     expect(inspection.status.permissionMode).toBe('bypassPermissions')
+  })
+
+  describe('MCP inspection', () => {
+    let sessionId: string
+    let endpoint: string
+
+    beforeEach(async () => {
+      sessionId = crypto.randomUUID()
+      await writeSessionFile(sanitizePath(tmpDir), sessionId, [makeSessionMetaEntry(tmpDir)])
+      endpoint = `/api/sessions/${sessionId}/inspection`
+    })
+
+    async function read(query: string) {
+      const response = await fetch(baseUrl + endpoint + query)
+      expect(response.status).toBe(200)
+      const body = await response.json() as {
+        active: boolean
+        status: { sessionId: string; mcpServers: unknown[] }
+        errors: Record<string, string>
+      }
+      expect(JSON.stringify(body)).not.toContain('private-')
+      return body
+    }
+
+    it('projects live CLI records and filters startup snapshots without extra controls', async () => {
+      const boot = {
+        name: 'startup', status: 'Connected', scope: 'user',
+        config: { type: 'stdio', command: 'private-command', args: ['private-arg'], env: { KEY: 'private-key' } },
+      }
+      const snapshot = { type: 'system', subtype: 'init', mcp_servers: [boot] }
+      const servers = [
+        {
+          name: 'docs', status: 'Connected', scope: 'project', transport: 'stdio', toolCount: 99,
+          config: { type: 'http', url: 'private-url', headers: { Authorization: 'private-token' }, oauth: { clientId: 'private-id' } },
+          serverInfo: { name: 'private-info' }, tools: [{ name: 'private-tool' }], capabilities: { experimental: 'private-value' },
+        },
+        { name: 'api', status: 'failed', scope: 'local', config: { type: 'sse' }, error: 'private-error', tools: [] },
+        { name: 'empty', status: 'connected', tools: [] },
+        { name: 'other', status: 'private-detail', scope: 'private-scope', config: { type: 'private-transport' } },
+        null, { name: {}, status: 'failed' }, { name: 'bad status', status: {} },
+      ]
+      const active = spyOn(conversationService, 'hasSession').mockReturnValue(true)
+      const init = spyOn(conversationService, 'getSessionInitMessage').mockReturnValue(snapshot)
+      const control = spyOn(conversationService, 'requestControl').mockImplementation(async (_, request) =>
+        request.subtype === 'mcp_status' ? { mcpServers: servers } : {},
+      )
+      try {
+        for (const query of ['?statusOnly=1', '', '?includeContext=0']) {
+          const body = await read(query)
+          expect(body.errors).toEqual({})
+          expect(body.status.mcpServers).toEqual([
+            { name: 'docs', status: 'connected', scope: 'project', transport: 'http', toolCount: 1 },
+            { name: 'api', status: 'failed', scope: 'local', transport: 'sse' },
+            { name: 'empty', status: 'connected', toolCount: 0 },
+            { name: 'other', status: 'unknown' },
+          ])
+        }
+        const startup = [{ name: 'startup', status: 'connected', scope: 'user', transport: 'stdio' }]
+        for (const query of ['?includeContext=0&usageOnly=1', '?contextOnly=1']) {
+          const body = await read(query)
+          expect(body.status.mcpServers).toEqual(startup)
+          expect(body.errors).toEqual({})
+        }
+        active.mockReturnValue(false)
+        const inactive = await read('?statusOnly=1')
+        expect(inactive).toMatchObject({ active: false, status: { mcpServers: startup } })
+        expect(inactive.errors).toEqual({})
+        expect(control.mock.calls.map(([, request]) => request.subtype)).toEqual([
+          'mcp_status', 'get_session_usage', 'get_context_usage', 'mcp_status',
+          'get_session_usage', 'mcp_status', 'get_session_usage', 'get_context_usage',
+        ])
+        expect(snapshot.mcp_servers[0]?.config.command).toBe('private-command')
+      } finally {
+        control.mockRestore()
+        init.mockRestore()
+        active.mockRestore()
+      }
+    })
+
+    it('distinguishes an unavailable live lookup from an empty list without replaying startup connections', async () => {
+      const active = spyOn(conversationService, 'hasSession').mockReturnValue(true)
+      const init = spyOn(conversationService, 'getSessionInitMessage').mockReturnValue({
+        mcp_servers: [{ name: 'stale', status: 'connected' }],
+      })
+      const control = spyOn(conversationService, 'requestControl')
+        .mockRejectedValueOnce(new Error('private-control-error'))
+        .mockResolvedValueOnce({})
+        .mockResolvedValueOnce({ mcpServers: 'private-invalid' })
+        .mockResolvedValueOnce({ mcpServers: [null, { name: 'missing-status' }] })
+        .mockResolvedValueOnce({ mcpServers: [] })
+      try {
+        const unavailable = { mcp: 'unavailable' }
+        for (const errors of [unavailable, unavailable, unavailable, unavailable, {}]) {
+          const body = await read('?statusOnly=1')
+          expect(body).toMatchObject({ active: true, status: { sessionId, mcpServers: [] } })
+          expect(body.errors).toEqual(errors)
+        }
+        expect(control.mock.calls.map(([, request]) => request.subtype)).toEqual(Array(5).fill('mcp_status'))
+      } finally {
+        control.mockRestore()
+        init.mockRestore()
+        active.mockRestore()
+      }
+    })
+
+    it('keeps local and paired phone inspection read-only and filters legacy SDK snapshots', async () => {
+      const writes = ['POST', 'PUT', 'PATCH', 'DELETE']
+      for (const local of [true, false]) {
+        expect(isPhoneWorkspaceRoute('GET', endpoint, local)).toBe(true)
+        for (const method of writes) {
+          expect(isPhoneWorkspaceRoute(method, endpoint, local)).toBe(false)
+        }
+      }
+      for (const method of writes) {
+        expect((await fetch(baseUrl + endpoint, { method })).status).toBe(405)
+      }
+      expect(await read('?statusOnly=1')).toMatchObject({ active: false, status: { sessionId, mcpServers: [] } })
+      const recent = spyOn(conversationService, 'getRecentSdkMessages').mockReturnValue([{
+        type: 'system', subtype: 'init',
+        mcp_servers: [
+          null, { name: 'missing status' },
+          { name: 'legacy', status: 'Connected', config: { type: 'stdio', command: 'private-command' }, tools: [] },
+        ],
+      }])
+      try {
+        expect((await read('?statusOnly=1')).status.mcpServers).toEqual([
+          { name: 'legacy', status: 'connected', transport: 'stdio', toolCount: 0 },
+        ])
+      } finally {
+        recent.mockRestore()
+      }
+    })
   })
 
   it('counts a multi-block assistant reply once when rebuilding transcript usage', async () => {
@@ -6270,6 +6643,35 @@ describe('Sessions API', () => {
   const attemptStaleStart = (id: string) =>
     conversationService.startSession(id, path.join(tmpDir, 'absent'), 'ws://127.0.0.1:1/sdk/fixture')
 
+  it.each(['single', 'batch'] as const)('reports archive failures after committed DELETE and batch-delete requests (%s)', async kind => {
+    const id = crypto.randomUUID()
+    const file = await writeSessionFile('-tmp-archive-cleanup', id, [makeSnapshotEntry()])
+    await sessionService.setSessionArchived(id, true)
+    const archive = path.join(tmpDir, ECHOFLOW_INTERNAL_DIR, 'session-archives.json')
+    const newer = '{"schemaVersion":8,"sessions":{}}'
+    const unlink = fs.unlink
+    const intercepted = spyOn(fs, 'unlink').mockImplementation(async target => {
+      await unlink(target)
+      if (target === file) await fs.writeFile(archive, newer)
+    })
+    retireSession = async () => { throw new Error('fixture retirement failed') }
+    try {
+      const response = kind === 'batch' ? await deleteBatch([id]) : await deleteOne(id)
+      expect(response.status).toBe(200)
+      expect(await response.json()).toEqual({
+        ok: true,
+        ...(kind === 'batch' ? { successes: [id], failures: [] } : {}),
+        cleanupFailures: [{ sessionId: id, stage: 'archive' }, { sessionId: id, stage: 'runtime' }],
+      })
+      expect(await fs.readFile(archive, 'utf8')).toBe(newer)
+      await expect(fs.stat(file)).rejects.toMatchObject({ code: 'ENOENT' })
+      await expect(attemptStaleStart(id)).rejects.toMatchObject({ code: 'SESSION_DELETED' })
+    } finally {
+      intercepted.mockRestore()
+      conversationService.unmarkSessionDeleted(id)
+    }
+  })
+
   it.each(['single', 'batch', 'discard'] as const)('keeps a committed deletion fenced after a %s delete and retry', async first => {
     const { sessionId } = await sessionService.createSession(tmpDir)
     const retired: string[] = []
@@ -6315,21 +6717,27 @@ describe('Sessions API', () => {
     }
   })
 
-  it('rolls back only a refused unlink before a successful retry overtakes the rest of its batch', async () => {
+  it('POST /api/sessions/batch-delete rolls back only a refused unlink before a successful retry overtakes the rest of its batch', async () => {
     const id = crypto.randomUUID()
     const delayed = crypto.randomUUID()
     const file = await writeSessionFile('-tmp-refused', id, [makeSnapshotEntry()])
-    const otherFile = await writeSessionFile('-tmp-refused', delayed, [makeSnapshotEntry()])
+    await writeSessionFile('-tmp-refused', delayed, [makeSnapshotEntry()])
     const blocked = Promise.withResolvers<void>()
     const resume = Promise.withResolvers<void>()
     const failed = Promise.withResolvers<void>()
     const unlink = fs.unlink
     let refuse = true
-    const intercepted = spyOn(fs, 'unlink').mockImplementation(async target => {
-      if (target === otherFile) {
+    // Delay the sibling before it acquires the directory-wide archive lock,
+    // so the real unlink failure and retry can both run while the batch waits.
+    const remove = sessionService.deleteSession.bind(sessionService)
+    const sibling = spyOn(sessionService, 'deleteSession').mockImplementation(async (...args) => {
+      if (args[0] === delayed) {
         blocked.resolve()
         await resume.promise
       }
+      return remove(...args)
+    })
+    const intercepted = spyOn(fs, 'unlink').mockImplementation(async target => {
       if (target === file && refuse) {
         refuse = false
         failed.resolve()
@@ -6348,6 +6756,7 @@ describe('Sessions API', () => {
     } finally {
       resume.resolve()
       await batch
+      sibling.mockRestore()
       intercepted.mockRestore()
       conversationService.unmarkSessionsDeleted([id, delayed])
     }
@@ -10865,6 +11274,109 @@ describe('Sessions API', () => {
         .toContain(userId)
     } finally {
       await fs.chmod(secondFile, 0o600)
+    }
+  })
+
+  it.each(['original', 'storage root'] as const)('rejects a staged rewind when stopping the runtime replaces the %s with identical messages', async change => {
+    const id = crypto.randomUUID()
+    const fixture = await createThreeTurnCheckpointFixture(id)
+    const file = (await service.findSessionFile(id))!.filePath
+    const original = await fs.readFile(file)
+    const alternate = path.join(tmpDir, 'alternate')
+    const second = change === 'original' ? file + '.original' : path.join(alternate, path.relative(tmpDir, file))
+    if (change === 'storage root') {
+      await fs.mkdir(path.dirname(second), { recursive: true })
+      await fs.writeFile(second, original)
+      await fs.cp(path.join(tmpDir, 'file-history', id), path.join(alternate, 'file-history', id), { recursive: true })
+    }
+    // Rolling a restore back could leave identical bytes after a forbidden write.
+    const workspaceVersions = () => [fixture.stepFile, fixture.createdFile].map(target => {
+      const { ino, ctimeNs } = syncFs.statSync(target, { bigint: true })
+      return { ino, ctimeNs }
+    })
+    const before = workspaceVersions()
+    const signature = spyOn(sessionService, 'getSessionMessagesSignature').mockResolvedValue('same-signature')
+    const trim = spyOn(sessionService, 'trimSessionMessagesFrom')
+    const stop = spyOn(conversationService, 'stopSessionAndWait').mockImplementationOnce(async () => {
+      if (change === 'storage root') {
+        process.env.CLAUDE_CONFIG_DIR = alternate
+      } else {
+        await fs.rename(file, second)
+        await fs.writeFile(file, original)
+      }
+    })
+    try {
+      const response = await fetch(`${baseUrl}/api/sessions/${id}/rewind`, {
+        method: 'POST', body: JSON.stringify({ targetUserMessageId: fixture.thirdUserId }),
+      })
+      expect(stop).toHaveBeenCalledWith(id, undefined, { requireExit: true, reason: 'rewind' })
+      expect(signature).toHaveBeenCalledWith(id)
+      expect(response.status).toBe(409)
+      expect(trim).not.toHaveBeenCalled()
+      expect(await fs.readFile(file)).toEqual(original)
+      expect(await fs.readFile(second)).toEqual(original)
+      expect(workspaceVersions()).toEqual(before)
+      expect(await fs.readFile(fixture.stepFile, 'utf8')).toBe("export const STEP = 'v3'\n")
+      expect(await fs.readFile(fixture.createdFile, 'utf8')).toBe('generated third turn\n')
+    } finally {
+      process.env.CLAUDE_CONFIG_DIR = tmpDir
+      stop.mockRestore()
+      trim.mockRestore()
+      signature.mockRestore()
+    }
+  })
+
+  it('rewind keeps a committed trim and its file restore together after lock cleanup fails', async () => {
+    const fixture = await createThreeTurnCheckpointFixture(crypto.randomUUID())
+    const acquire = lockfile.lock
+    let failed = false
+    const intercepted = spyOn(lockfile, 'lock').mockImplementation(async (file, options) => {
+      const release = await acquire(file, options)
+      if (!file.endsWith('session-archives.json')) return release
+      return async () => {
+        await release()
+        failed = true
+        throw new Error('fixture release failed')
+      }
+    })
+    try {
+      const response = await fetch(`${baseUrl}/api/sessions/${fixture.sessionId}/rewind`, {
+        method: 'POST', body: JSON.stringify({ targetUserMessageId: fixture.thirdUserId }),
+      })
+      expect(failed).toBe(true)
+      expect(response.status).toBe(200)
+      expect(await fs.readFile(fixture.stepFile, 'utf8')).toBe("export const STEP = 'v2'\n")
+      await expect(fs.stat(fixture.createdFile)).rejects.toMatchObject({ code: 'ENOENT' })
+      const history = await new SessionService().getSessionMessages(fixture.sessionId)
+      expect(history.map(message => message.id)).not.toContain(fixture.thirdUserId)
+    } finally {
+      intercepted.mockRestore()
+    }
+  })
+
+  it.each(['both', 'code'] as const)('rewind rolls back %s when the transcript changes during file restore', async mode => {
+    const sessionId = crypto.randomUUID()
+    const fixture = await createThreeTurnCheckpointFixture(sessionId)
+    const transcript = (await service.findSessionFile(sessionId))!.filePath
+    const original = await fs.readFile(transcript, 'utf8')
+    const extra = JSON.stringify(makeUserEntry('appended after stop')) + '\n'
+    const rename = fs.rename
+    const intercepted = spyOn(fs, 'rename').mockImplementation(async (file, destination) => {
+      await rename(file, destination)
+      if (file === fixture.createdFile) await fs.appendFile(transcript, extra)
+    })
+    try {
+      const response = await fetch(`${baseUrl}/api/sessions/${sessionId}/rewind`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ targetUserMessageId: fixture.thirdUserId, mode }),
+      })
+      expect(intercepted).toHaveBeenCalledWith(fixture.createdFile, expect.stringMatching(/\.previous$/))
+      expect(response.status).toBe(409)
+      expect(await fs.readFile(transcript, 'utf8')).toBe(original + extra)
+      expect(await fs.readFile(fixture.stepFile, 'utf8')).toBe("export const STEP = 'v3'\n")
+      expect(await fs.readFile(fixture.createdFile, 'utf8')).toBe('generated third turn\n')
+    } finally {
+      intercepted.mockRestore()
     }
   })
 

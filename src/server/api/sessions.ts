@@ -46,7 +46,7 @@ import * as os from 'node:os'
 import { handleSideQuestionRoute } from './sideQuestions.js'
 import { handlePromptHistory } from './promptHistory.js'
 import { handleOptimizeDraft, readSessionPromptBody } from './sessionPrompts.js'
-import { sessionService } from '../services/sessionService.js'
+import { sessionService, sessionTaskNotificationIdentity, type SessionTaskNotification } from '../services/sessionService.js'
 import { HISTORY_PAGE_BUDGET_MAX } from '../services/boundedSessionHistory.js'
 import {
   loadRenderedSessionMediaImage,
@@ -64,7 +64,7 @@ import { canonicalizeExistingFilesystemPath } from '../services/filesystemPathSe
 import { isSameOrInsidePathForPlatform, normalizeDriveRootPathForPlatform } from '../services/windowsDrivePath.js'
 import { isAllowedFilesystemPath } from './filesystem.js'
 import { projectSessionBackgroundActivity, readSessionBackgroundTaskOutputFromTranscript } from '../services/sessionBackgroundActivity.js'
-import { getMobileSessionActivity } from '../services/mobileSessionActivityRuntime.js'
+import { getMobileSessionActivity, getTeamReviewSessions } from '../services/mobileSessionActivityRuntime.js'
 import { getSessionAttention } from '../services/sessionAttention.js'
 import { getPowerActivitySnapshot } from '../services/powerActivityRuntime.js'
 import { handlePowerActivityLease } from '../services/powerActivityLease.js'
@@ -122,6 +122,7 @@ import { getClaudeConfigHomeDir } from '../../utils/envUtils.js'
 import { isLocalExpertiseAuthorized, isPetAccessAuthorized } from '../localAccessAuth.js'
 import { PET_SESSION_LIMIT } from '../petAccessPolicy.js'
 import { readLegacyProductEnv } from '../../shared/brandCompatibility.js'
+import { projectMcpServers } from '../../shared/mcpInspection.js'
 
 const DEFAULT_GIT_INFO_COMMAND_TIMEOUT_MS = 3_000
 
@@ -509,7 +510,18 @@ export async function handleSessionsApi(
         sessionService.getSessionHistoryPage(sessionId, { limit: 200, signal: req.signal }),
         sessionService.getSessionHistoryRecovery(sessionId, { signal: req.signal }),
       ])
-      return Response.json({ tasks: projectSessionBackgroundActivity(sessionId, [...recovery.messages, ...history.messages], history.taskNotifications), historyComplete: history.page.historyComplete })
+      if (history.page.sourceVersion !== recovery.sourceVersion) {
+        throw new ApiError(409, 'Session history changed during activity lookup; retry', 'HISTORY_CHANGED')
+      }
+      // Recovery includes older completions. Prefer the full page payload when both contain the same notice.
+      const notices = new Map<string, SessionTaskNotification>()
+      for (const notice of [...recovery.taskNotifications, ...history.taskNotifications]) {
+        notices.set(sessionTaskNotificationIdentity(notice), notice)
+      }
+      const tasks = projectSessionBackgroundActivity(
+        sessionId, [...recovery.messages, ...history.messages], [...notices.values()],
+      )
+      return Response.json({ tasks, historyComplete: history.page.historyComplete })
     }
 
     if (subResource === 'subagents') {
@@ -663,9 +675,19 @@ async function listSessions(req: Request, url: URL): Promise<Response> {
     if (!Number.isSafeInteger(perProjectLimit) || perProjectLimit <= 0) {
       throw ApiError.badRequest('Invalid perProjectLimit parameter')
     }
+    const preview = await sessionService.listProjectPreviews(perProjectLimit)
+    const archivedSessionIds = sessionService.listArchivedSessionIds()
+    // A missing or unreadable team directory must not block ordinary history.
+    const reviews = archived || project ? undefined : await getTeamReviewSessions(preview, archivedSessionIds).catch(() => [])
+    const teamReviews = reviews?.flatMap(({ plan, session, inPreview }) => {
+      const { sessionId, planId, incarnationId, revision } = plan
+      if (session.archived || isSideChatId(sessionId) || conversationService.isTeamWorkerSession(sessionId)) return []
+      return [{ sessionId, planId, incarnationId, revision, ...(!inPreview && { session }) }]
+    })
     return Response.json({
-      ...await sessionService.listProjectPreviews(perProjectLimit),
-      archivedSessionIds: sessionService.listArchivedSessionIds(),
+      ...preview,
+      teamReviews,
+      archivedSessionIds,
       index: localIndexCoordinator.getPublicStatus(),
     })
   }
@@ -1542,15 +1564,21 @@ function reserveSessionDeletion(sessionId: string) {
 
 async function deleteSession(sessionId: string, context: ApiRequestContext): Promise<Response> {
   const mappings = new SessionStore()
-  await sessionService.deleteSession(sessionId, reserveSessionDeletion)
-  return finishSessionDeletion(sessionId, context, mappings)
+  const archiveFailures: string[] = []
+  await sessionService.deleteSession(sessionId, reserveSessionDeletion, id => archiveFailures.push(id))
+  return finishSessionDeletion(sessionId, context, mappings, archiveFailures)
 }
 
 // The transcript is gone. A failed observer must not turn this into a
 // retryable DELETE or prevent the other owners from retiring their state.
-async function cleanupDeletedSessions(sessionIds: string[], context: ApiRequestContext, mappings: SessionStore) {
-  const cleanupFailures: Array<{ sessionId: string; stage: string }> = []
+async function cleanupDeletedSessions(
+  sessionIds: string[],
+  context: ApiRequestContext,
+  mappings: SessionStore,
+  archiveFailures: string[],
+) {
   if (!sessionIds.length) return {}
+  const cleanupFailures = archiveFailures.map(sessionId => ({ sessionId, stage: 'archive' }))
   recentProjectsCache = null
   for (const sessionId of sessionIds) {
     const report = (stage: string) => {
@@ -1567,8 +1595,13 @@ async function cleanupDeletedSessions(sessionIds: string[], context: ApiRequestC
   return cleanupFailures.length ? { cleanupFailures } : {}
 }
 
-async function finishSessionDeletion(sessionId: string, context: ApiRequestContext, mappings: SessionStore): Promise<Response> {
-  const cleanup = await cleanupDeletedSessions([sessionId], context, mappings)
+async function finishSessionDeletion(
+  sessionId: string,
+  context: ApiRequestContext,
+  mappings: SessionStore,
+  archiveFailures: string[] = [],
+): Promise<Response> {
+  const cleanup = await cleanupDeletedSessions([sessionId], context, mappings, archiveFailures)
   return Response.json({ ok: true, ...cleanup })
 }
 
@@ -1584,8 +1617,9 @@ async function batchDeleteSessions(req: Request, context: ApiRequestContext): Pr
   const sessionIds = normalizeSessionIds(body.sessionIds)
   if (scope !== activeStorageRoot()) throw ApiError.conflict('Session storage changed; retry')
   const mappings = new SessionStore()
-  const result = await sessionService.deleteSessions(sessionIds, reserveSessionDeletion)
-  const cleanup = await cleanupDeletedSessions(result.successes, context, mappings)
+  const archiveFailures: string[] = []
+  const result = await sessionService.deleteSessions(sessionIds, reserveSessionDeletion, id => archiveFailures.push(id))
+  const cleanup = await cleanupDeletedSessions(result.successes, context, mappings, archiveFailures)
 
   return Response.json({
     ok: result.failures.length === 0,
@@ -1779,25 +1813,22 @@ async function getSessionInspection(req: Request, sessionId: string, url: URL): 
     : fallbackSlashCommands.length
 
   const errors: Record<string, string> = {}
-  const response: Record<string, unknown> = {
-    active,
-    status: {
-      sessionId,
-      workDir,
-      permissionMode,
-      version: typeof initMessage?.claude_code_version === 'string' ? initMessage.claude_code_version : transcriptMetadata?.version,
-      cwd: typeof initMessage?.cwd === 'string' ? initMessage.cwd : transcriptMetadata?.cwd ?? workDir,
-      model,
-      contextWindow,
-      apiKeySource: typeof initMessage?.apiKeySource === 'string' ? initMessage.apiKeySource : undefined,
-      outputStyle: typeof initMessage?.output_style === 'string' ? initMessage.output_style : undefined,
-      tools: Array.isArray(initMessage?.tools) ? initMessage.tools : [],
-      mcpServers: Array.isArray(initMessage?.mcp_servers) ? initMessage.mcp_servers : [],
-      slashCommandCount,
-      skillCount: Array.isArray(initMessage?.skills) ? initMessage.skills.length : 0,
-    },
-    errors,
+  const status = {
+    sessionId,
+    workDir,
+    permissionMode,
+    version: typeof initMessage?.claude_code_version === 'string' ? initMessage.claude_code_version : transcriptMetadata?.version,
+    cwd: typeof initMessage?.cwd === 'string' ? initMessage.cwd : transcriptMetadata?.cwd ?? workDir,
+    model,
+    contextWindow,
+    apiKeySource: typeof initMessage?.apiKeySource === 'string' ? initMessage.apiKeySource : undefined,
+    outputStyle: typeof initMessage?.output_style === 'string' ? initMessage.output_style : undefined,
+    tools: Array.isArray(initMessage?.tools) ? initMessage.tools : [],
+    mcpServers: !active || usageOnly || contextOnly ? projectMcpServers(initMessage?.mcp_servers, 'cli') ?? [] : [],
+    slashCommandCount,
+    skillCount: Array.isArray(initMessage?.skills) ? initMessage.skills.length : 0,
   }
+  const response: Record<string, unknown> = { active, status, errors }
 
   if (!active) {
     if (statusOnly) return Response.json(response)
@@ -1887,12 +1918,10 @@ async function getSessionInspection(req: Request, sessionId: string, url: URL): 
       errors.context = contextResult.reason instanceof Error ? contextResult.reason.message : String(contextResult.reason)
     }
 
-    if (mcpResult.status === 'fulfilled' && response.status && typeof response.status === 'object') {
-      response.status = {
-        ...response.status,
-        mcpServers: Array.isArray(mcpResult.value.mcpServers) ? mcpResult.value.mcpServers : (response.status as Record<string, unknown>).mcpServers,
-      }
-    }
+    // A failed live lookup must not turn the CLI's startup snapshot into a live connection.
+    const liveServers = mcpResult.status === 'fulfilled' ? projectMcpServers(mcpResult.value?.mcpServers, 'cli') : undefined
+    if (liveServers !== undefined) status.mcpServers = liveServers
+    else errors.mcp = 'unavailable'
   }
 
   if (includeContext && !response.context) {
@@ -2143,18 +2172,22 @@ async function getGitInfo(sessionId: string, req: Request, context: ApiRequestCo
 
 async function rewindSession(req: Request, sessionId: string, context: ApiRequestContext): Promise<Response> {
   const signal = context.deviceSignal ? AbortSignal.any([req.signal, context.deviceSignal]) : req.signal
-  const assertCurrent = context.isDeviceCurrent ? () => assertSessionRequestCurrent(req, context) : undefined
-  assertCurrent?.()
+  const scope = activeStorageRoot()
+  const assertCurrent = () => {
+    if (context.isDeviceCurrent) assertSessionRequestCurrent(req, context)
+    if (scope !== activeStorageRoot()) throw ApiError.conflict('Session storage changed; retry')
+  }
+  assertCurrent()
   if (signal.aborted) return new Response(null, { status: 499 })
   let body: RewindTargetSelector & { dryRun?: boolean; mode?: unknown }
   try {
     body = (await req.json()) as RewindTargetSelector & { dryRun?: boolean; mode?: unknown }
   } catch {
-    assertCurrent?.()
+    assertCurrent()
     throw ApiError.badRequest('Invalid JSON body')
   }
 
-  assertCurrent?.()
+  assertCurrent()
   if (isMobileSidecar()) {
     // Phone edits must match the saved prompt. An index fallback could trim a different turn.
     if (body?.mode !== 'conversation') {
@@ -2182,13 +2215,13 @@ async function rewindSession(req: Request, sessionId: string, context: ApiReques
   try {
     if (body.dryRun) {
       const preview = await previewSessionRewind(sessionId, body, mode, signal)
-      assertCurrent?.()
+      assertCurrent()
       return Response.json(preview)
     }
     return Response.json(await executeSessionRewind(sessionId, body, mode, signal, assertCurrent))
   } catch (error) {
     if (signal.aborted && (error === signal.reason || (error instanceof Error && error.name === 'AbortError'))) {
-      assertCurrent?.()
+      assertCurrent()
     }
     throw error
   }

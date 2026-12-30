@@ -235,11 +235,44 @@ describe('remote browser API routing', () => {
   })
 
   test('general reads exclude secrets and valid edits including language reset keep exact requested fields', async () => {
-    expect(await (await request('/api/settings/user')).json()).toEqual({ language: 'en', alwaysThinkingEnabled: true, agentTeamsEnabled: true })
+    expect(await (await request('/api/settings/user')).json()).toEqual({
+      language: 'en', alwaysThinkingEnabled: true, agentTeamsEnabled: true, leanModeEnabled: false,
+    })
     const patch = { language: '', chatSendBehavior: 'modifierEnter', workflowKeywordTriggerEnabled: true, alwaysThinkingEnabled: false, outputStyle: 'Learning' }
     const response = await request('/api/settings/user', 'PUT', patch)
     expect(response.status).toBe(200)
     expect(SettingsService.prototype.updateUserSettings).toHaveBeenCalledWith(patch)
+  })
+
+  test.each(['LAN', 'public'] as const)('%s pairing reads Lean without granting access to local phone settings', async channel => {
+    const settings = {
+      language: 'en', leanModeEnabled: true, autoCompactPercent: 80, maxConcurrentSubagents: 3, outputLimitRetry: 'on',
+      network: { aiRequestTimeoutMs: 60_000, proxy: { mode: 'manual', url: 'http://private.invalid' } },
+      localRedaction: { enabled: true, personalInfo: true, customWords: ['private word'] },
+      env: { API_KEY: 'private key' }, hooks: { dangerous: true }, permissions: { allow: ['Read'] },
+      webSearch: { apiKey: 'private search key' }, autoUpdateEnabled: true,
+    }
+    spyOn(SettingsService.prototype, 'getUserSettings').mockResolvedValue(settings)
+    const url = new URL('https://fixture.invalid/api/settings/user?localPhone=true')
+    const headers = { 'X-Local-Phone': 'true' }
+    const paired = {
+      remoteBrowser: true, deviceSignal: new AbortController().signal,
+      ...(channel === 'public' && { remoteDeviceId: 'paired-device', isDeviceCurrent: () => true }),
+    }
+    for (const context of [paired, { ...paired, localPhone: true }]) {
+      const read = await handleApiRequest(new Request(url, { headers }), url, context)
+      expect(read.status).toBe(200)
+      expect(await read.json()).toEqual({ language: 'en', leanModeEnabled: true, agentTeamsEnabled: true })
+      for (const patch of [
+        { leanModeEnabled: false }, { language: 'zh-CN', leanModeEnabled: false },
+        { network: { aiRequestTimeoutMs: 60_000 } }, { localRedaction: settings.localRedaction },
+        { maxConcurrentSubagents: 2 }, { env: settings.env }, { permissions: settings.permissions },
+      ]) {
+        const write = await handleApiRequest(new Request(url, { method: 'PUT', headers, body: JSON.stringify(patch) }), url, context)
+        expect(write.status).toBe(400)
+      }
+    }
+    expect(SettingsService.prototype.updateUserSettings).not.toHaveBeenCalled()
   })
 
   test('exposes the same team capability as desktop but rejects remote changes before persistence', async () => {
@@ -287,6 +320,7 @@ describe('remote browser API routing', () => {
     })
     expect(await (await request('/api/settings/user')).json()).toEqual({
       agentTeamsEnabled: true,
+      leanModeEnabled: false,
       autoQuestion: { enabled: true, timeoutMinutes: 10 },
     })
   })

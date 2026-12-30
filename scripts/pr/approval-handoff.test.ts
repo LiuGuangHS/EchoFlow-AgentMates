@@ -125,12 +125,25 @@ function approvePlan(request: PermissionRequest, execution: (typeof approvals)[n
     import { mock } from 'bun:test'
     const ui = resolve('../../mobile/src/ui')
     const states = []
+    const layoutEffects = []
+    const cleanups = []
     let cursor = 0
     mock.module(Bun.resolveSync('react', ui), () => ({
+      useRef: initial => states[cursor++] ??= { current: initial },
+      useLayoutEffect(effect, deps) {
+        // The fixture keeps a single plan card mounted until it submits.
+        assert.deepEqual(deps, [])
+        const index = cursor++
+        if (index in states) return
+        states[index] = deps
+        layoutEffects.push(effect)
+      },
       useState(initial) {
         const index = cursor++
-        if (!(index in states)) states[index] = initial
-        return [states[index], value => { states[index] = value }]
+        if (!(index in states)) states[index] = typeof initial === 'function' ? initial() : initial
+        return [states[index], next => {
+          states[index] = typeof next === 'function' ? next(states[index]) : next
+        }]
       },
     }))
     const controls = new Map()
@@ -163,6 +176,7 @@ function approvePlan(request: PermissionRequest, execution: (typeof approvals)[n
         send: frame => { sent.push(frame); return true },
       })
       page.type(page.props)
+      for (const effect of layoutEffects.splice(0)) cleanups.push(effect())
     }
     render()
     const mode = controls.get('Segmented')
@@ -180,6 +194,7 @@ function approvePlan(request: PermissionRequest, execution: (typeof approvals)[n
     assert.equal(approve.disabled, false)
     approve.onPress()
     assert.equal(sent.length, 1)
+    for (const cleanup of cleanups) cleanup?.()
     console.log(JSON.stringify(sent[0]))
   `
   return JSON.parse(execFileSync(process.execPath, ['--no-env-file', '--no-install', '-e', script], {

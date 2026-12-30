@@ -75,6 +75,7 @@ import {
 import {
   ASK_USER_QUESTION_CLARIFY_MESSAGE,
   ASK_USER_QUESTION_CLARIFY_WITH_QUESTIONS_PREFIX,
+  isPlanExecutionContent,
   PLAN_REJECTION_MESSAGE,
   PLAN_REJECTION_WITH_REASON_PREFIX,
   REJECT_MESSAGE,
@@ -210,6 +211,8 @@ export type ScheduledTaskProcess = {
 type SendMessageOptions = {
   browserSessions?: BrowserSessions
   ultracode?: boolean
+  /** Explicit false distinguishes a human copy of the plan prompt from a legacy sender. */
+  planExecution?: boolean
   expertise?: ExpertiseSelection
   canSend?: () => boolean
   /** The caller retains durable mail until the SDK accepts the frame. */
@@ -1470,6 +1473,8 @@ export class ConversationService {
       parent_tool_use_id: null,
       session_id: '',
       ...(options?.synthetic ? { isSynthetic: true } : {}),
+      ...(typeof options?.planExecution === 'boolean' && !options.synthetic && isPlanExecutionContent(userContent)
+        ? { planExecution: options.planExecution } : {}),
       ...(options?.ultracode === true && !options.synthetic ? { ultracode: true } : {}),
       ...(expertise && { expertise }),
     })

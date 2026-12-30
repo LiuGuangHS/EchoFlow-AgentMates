@@ -327,6 +327,295 @@ test('user input reopens the inbox only after the shared admission commits to a 
   expect(delivered.map(message => message.id)).toEqual(['pending'])
 })
 
+test.each(['success', 'error'])('browser registration %s cannot commit a manual admission', async subtype => {
+  const handler = await import('../ws/handler.js')
+  const state = spyOn(handler, 'getSessionTurnState').mockReturnValue('running')
+  const delivered: string[] = []
+  const service = new SessionCollaborationService({
+    statePath: join(directory, 'state.json'),
+    sessions: { exists: async () => true, list: async () => [], read: async () => [], create: async () => ({ sessionId: 'unused' }) },
+    runtime: {
+      getState: () => 'running', start: async () => { throw new Error('Unexpected start') }, stop: async () => {},
+      enqueue: async (_, message) => { delivered.push(message.id) },
+    },
+  })
+  const sessionId = 'target'
+  try {
+    await service.onStopped(sessionId)
+    await service.send('sender', sessionId, 'Queued message', 'pending')
+    const admission = await service.admitUserTurn(sessionId)
+    await handleSessionCollaborationEvent(service, { type: 'user-input', sessionId })
+    const changed = await handleSessionCollaborationEvent(service, {
+      type: 'output', sessionId, message: {
+        type: 'control_response', response: { subtype, request_id: 'mcp-set-servers', response: { errors: {} } },
+      },
+    })
+    expect(delivered).toEqual([])
+    expect(changed).toBe(false)
+    if (subtype === 'success') {
+      await handleSessionCollaborationEvent(service, { type: 'input-committed', sessionId })
+      expect(delivered).toEqual(['pending'])
+    } else {
+      await admission.release()
+      expect((await service.status()).members.find(item => item.sessionId === sessionId)?.state).toBe('stopped')
+      expect(delivered).toEqual([])
+    }
+  } finally { state.mockRestore() }
+})
+
+test.each(['manual', 'automatic', 'cancel'])('only the matching %s tool decision can reopen a blocked worker', async source => {
+  const handler = await import('../ws/handler.js')
+  const state = spyOn(handler, 'getSessionTurnState').mockReturnValue('running')
+  const delivered: string[] = []
+  const service = new SessionCollaborationService({
+    statePath: join(directory, 'state.json'),
+    sessions: { exists: async () => true, list: async () => [], read: async () => [], create: async () => ({ sessionId: 'unused' }) },
+    runtime: {
+      getState: () => 'running', start: async () => { throw new Error('Unexpected start') }, stop: async () => {},
+      enqueue: async (_, message) => { delivered.push(message.id) },
+    },
+  })
+  const sessionId = 'target'
+  const output = (message: Record<string, unknown>) => handleSessionCollaborationEvent(service, { type: 'output', sessionId, message })
+  try {
+    for (const request_id of ['one', 'two']) {
+      await output({ type: 'control_request', request_id, request: { subtype: 'can_use_tool', tool_name: 'Read' } })
+    }
+    await service.send('sender', sessionId, 'Review', 'pending')
+    await output({ type: 'control_response', response: { request_id: 'mcp', subtype: 'success' } })
+    await output({ type: 'control_cancel_request', request_id: 'other' })
+    expect(delivered).toEqual([])
+    await output({ type: 'control_response', request_id: 'one' })
+    expect(delivered).toEqual([])
+    const decision = source === 'cancel' ? { type: 'control_cancel_request', request_id: 'two' }
+      : source === 'manual' ? { type: 'control_response', request_id: 'two' }
+      : { type: 'control_response', response: { request_id: 'two', response: { behavior: 'allow' } } }
+    expect(await output(decision)).toBe(true)
+    expect(delivered).toEqual(['pending'])
+    expect(await output(decision)).toBe(false)
+  } finally { state.mockRestore() }
+})
+
+test('an older approval instance cannot release mail held for a reused request ID', async () => {
+  const { service, delivered } = leadInbox(() => 'idle')
+  const sessionId = 'target'
+  const output = (message: object) => handleSessionCollaborationEvent(service, { type: 'output', sessionId, message })
+  for (const instance of ['old', 'replacement']) {
+    await output({
+      type: 'control_request', request_id: 'same',
+      request: { subtype: 'can_use_tool', tool_name: 'Read', request_instance_id: instance },
+    })
+  }
+  await service.send('sender', sessionId, 'Review', 'mail')
+  expect(await output({ type: 'control_cancel_request', request_id: 'same', request_instance_id: 'old' })).toBe(false)
+  expect(delivered).toEqual([])
+  expect(await output({ type: 'control_response', request_id: 'same', request_instance_id: 'replacement' })).toBe(true)
+  expect(delivered).toEqual(['start:mail'])
+})
+
+function leadInbox(getState: (id: string) => 'idle' | 'running' | 'blocked') {
+  const delivered: string[] = []
+  const service = new SessionCollaborationService({
+    statePath: join(directory, 'state.json'),
+    sessions: { exists: async () => true, list: async () => [], read: async () => [], create: async () => ({ sessionId: 'unused' }) },
+    runtime: {
+      getState,
+      start: async (_, message) => { delivered.push(`start:${message.id}`) },
+      enqueue: async (_, message) => { delivered.push(`enqueue:${message.id}`) },
+      stop: async () => {},
+    },
+  })
+  return { service, delivered }
+}
+
+test.each([
+  ['reader', 'writer', 'control_cancel_request'],
+  ['writer', 'reader', 'control_cancel_request'],
+  ['writer', 'reader', 'control_response'],
+] as const)('colliding worker approvals release mail once after %s then %s (%s)', async (first, last, type) => {
+  const handler = await import('../ws/handler.js')
+  const { ConversationService, conversationService } = await import('./conversationService.js')
+  const sdk = new ConversationService()
+  const sessions = (sdk as unknown as { sessions: Map<string, unknown> }).sessions
+  const sessionId = 'colliding-lead'
+  const { service, delivered } = leadInbox(handler.getSessionTurnState)
+  const forwarded: Record<string, unknown>[] = []
+  sessions.set(sessionId, {
+    pendingPermissionRequests: new Map(), outputCallbacks: [(message: Record<string, unknown>) => forwarded.push(message)],
+  })
+  const output = (message: Record<string, unknown>) => handleSessionCollaborationEvent(service, { type: 'output', sessionId, message })
+  const send = (worker: string, message: object) => {
+    sdk.handleSdkPayload(worker, JSON.stringify(message))
+    expect(forwarded).toHaveLength(1)
+    return forwarded.shift()!
+  }
+  const pending = spyOn(conversationService, 'getPendingPermissionRequests')
+    .mockImplementation((id, instances) => sdk.getPendingPermissionRequests(id, instances))
+  handler.__markActiveTurnForTests(sessionId)
+  try {
+    for (const name of ['reader', 'writer']) {
+      sessions.set(name, {
+        pendingPermissionRequests: new Map(), sdkMessages: [], outputCallbacks: [],
+        teamWorker: { parentSessionId: sessionId, teamName: 'fixture', name },
+      })
+      await output(send(name, { type: 'control_request', request_id: 'shared', request: { subtype: 'can_use_tool', tool_name: 'Read' } }))
+    }
+    await service.send('sender', sessionId, 'Waiting for both owners', 'mail')
+    const cancel = { type: 'control_cancel_request', request_id: 'shared' }
+    const partial = send(first, type === 'control_cancel_request' ? cancel :
+      { type, response: { request_id: 'shared', response: { behavior: 'deny' } } })
+    expect(await output(partial)).toBe(false)
+    expect(handler.getSessionTurnState(sessionId)).toBe('blocked')
+    expect(delivered).toEqual([])
+    const terminal = send(last, cancel)
+    expect(await output(terminal)).toBe(true)
+    expect(handler.getSessionTurnState(sessionId)).toBe('running')
+    expect((await service.status([sessionId])).members[0]?.state).toBe('running')
+    expect(await output(partial)).toBe(false)
+    expect(await output(terminal)).toBe(false)
+    expect(delivered).toEqual(['enqueue:mail'])
+  } finally {
+    pending.mockRestore()
+    handler.__settleActiveTurnForTests(sessionId, { type: 'result', is_error: false })
+    handler.clearLegacySessionChatState(sessionId)
+  }
+})
+
+test.each(['idle', 'completed', 'running', 'stopped', 'worker exiting'] as const)('forwarded worker approvals retain mail until the last decision (lead %s)', async phase => {
+  const handler = await import('../ws/handler.js')
+  const { ConversationService, conversationService } = await import('./conversationService.js')
+  const sdk = new ConversationService()
+  const sessions = (sdk as unknown as { sessions: Map<string, unknown> }).sessions
+  const sessionId = 'team-lead'
+  const forwarded: Record<string, unknown>[] = []
+  const { service, delivered } = leadInbox(handler.getSessionTurnState)
+  const processState = () => ({ pendingPermissionRequests: new Map(), sdkMessages: [], outputCallbacks: [] })
+  sessions.set(sessionId, { ...processState(), outputCallbacks: [(message: Record<string, unknown>) => forwarded.push(message)] })
+  for (const name of ['reader', 'writer']) {
+    sessions.set(name, { ...processState(), teamWorker: { parentSessionId: sessionId, teamName: 'fixture', name } })
+  }
+  const receive = async () => {
+    expect(forwarded).toHaveLength(1)
+    await handleSessionCollaborationEvent(service, { type: 'output', sessionId, message: forwarded.shift()! })
+  }
+  const send = (sender: string, frame: object) => {
+    sdk.handleSdkPayload(sender, JSON.stringify(frame))
+    return receive()
+  }
+  const pending = spyOn(conversationService, 'getPendingPermissionRequests').mockImplementation(id => sdk.getPendingPermissionRequests(id))
+  try {
+    if (phase === 'running') handler.__markActiveTurnForTests(sessionId)
+    for (const [worker, id] of [['reader', 'one'], ['writer', 'two'], ['reader', 'three']] as const) {
+      await send(worker, { type: 'control_request', request_id: id, request: { subtype: 'can_use_tool', tool_name: 'Read' } })
+    }
+    expect(handler.getSessionTurnState(sessionId)).toBe('blocked')
+    if (phase === 'completed') await send(sessionId, { type: 'result', is_error: false, result: 'Lead finished', uuid: 'lead-result' })
+    await service.send('sender', sessionId, 'Waiting for a decision', 'mail')
+    await send('reader', { type: 'control_cancel_request', request_id: 'one' })
+    await send('writer', { type: 'control_response', response: { request_id: 'two', response: { behavior: 'deny' } } })
+    expect(sdk.getPendingPermissionRequests(sessionId).map(request => request.requestId)).toEqual(['three'])
+    expect(delivered).toEqual([])
+    if (phase === 'stopped') await handleSessionCollaborationEvent(service, { type: 'stopped', sessionId })
+    if (phase === 'worker exiting') {
+      // An early cancellation cannot release live mail. The worker stop
+      // retires the request and relays its final instance before exit.
+      await handleSessionCollaborationEvent(service, {
+        type: 'output', sessionId, message: { type: 'control_cancel_request', request_id: 'three' },
+      })
+      expect(handler.getSessionTurnState(sessionId)).toBe('blocked')
+      expect(delivered).toEqual([])
+      const exit = Promise.withResolvers<void>()
+      Object.assign(sessions.get('reader')!, {
+        proc: { pid: 123, exited: exit.promise, exitCode: null }, outputDrain: Promise.resolve(),
+      })
+      const stopProcess = spyOn(sdk as unknown as { stopProcessAndWait(): Promise<void> }, 'stopProcessAndWait').mockReturnValue(exit.promise)
+      const stopping = sdk.stopSessionAndWait('reader', undefined, { requireExit: true })
+      try {
+        await receive()
+        expect(sdk.getPendingPermissionRequests(sessionId)).toHaveLength(0)
+        sdk.handleSdkPayload('reader', JSON.stringify({ type: 'control_cancel_request', request_id: 'three' }))
+        expect(forwarded).toEqual([])
+      } finally {
+        exit.resolve()
+        await stopping
+        stopProcess.mockRestore()
+      }
+    } else {
+      await send('reader', { type: 'control_response', response: { request_id: 'three', response: { behavior: 'allow' } } })
+    }
+    expect(handler.getSessionTurnState(sessionId)).toBe(phase === 'running' ? 'running' : 'idle')
+    if (phase === 'stopped') {
+      expect(delivered).toEqual([])
+      expect((await service.status([sessionId])).members[0]).toMatchObject({ stopped: true, state: 'stopped' })
+      await service.resume(sessionId)
+    }
+    const route = phase === 'running' ? 'enqueue' : 'start'
+    expect(delivered).toEqual([`${route}:mail`])
+    await service.send('sender', sessionId, 'Next message', 'next')
+    expect(delivered).toEqual([`${route}:mail`, `${route}:next`])
+  } finally {
+    pending.mockRestore()
+    if (phase === 'running') {
+      handler.__settleActiveTurnForTests(sessionId, { type: 'result', is_error: false })
+      handler.clearLegacySessionChatState(sessionId)
+    }
+  }
+})
+
+test.each(['commit', 'rollback', 'restore Stop'] as const)('lead approval during manual startup respects the reservation on %s', async outcome => {
+  const handler = await import('../ws/handler.js')
+  const sessionId = 'manual-lead'
+  const { service, delivered } = leadInbox(handler.getSessionTurnState)
+  const output = (message: object) => handleSessionCollaborationEvent(service, { type: 'output', sessionId, message })
+  const request = { type: 'control_request', request_id: 'member', request: { subtype: 'can_use_tool', tool_name: 'Read', agent_id: 'reader@team' } }
+  const resolve = () => output({ type: 'control_response', request_id: 'member' })
+  try {
+    if (outcome === 'restore Stop') await service.onStopped(sessionId)
+    else await output(request)
+    await service.send('sender', sessionId, 'Queued for manual input', 'mail')
+    handler.__registerPendingUserTurnForTests(sessionId)
+    const lease = await service.admitUserTurn(sessionId)
+    await handleSessionCollaborationEvent(service, { type: 'user-input', sessionId })
+    if (outcome === 'restore Stop') await output(request)
+    else await resolve()
+    expect(delivered).toEqual([])
+    if (outcome === 'commit') {
+      handler.__markActiveTurnForTests(sessionId)
+      await handleSessionCollaborationEvent(service, { type: 'input-committed', sessionId })
+      expect(delivered).toEqual(['enqueue:mail'])
+    } else {
+      handler.__settleActiveTurnForTests(sessionId, { type: 'result', is_error: true })
+      await lease.release()
+      if (outcome === 'restore Stop') {
+        await resolve()
+        expect((await service.status([sessionId])).members[0]).toMatchObject({ stopped: true, state: 'stopped' })
+        expect(delivered).toEqual([])
+        await service.resume(sessionId)
+      }
+      expect(delivered).toEqual(['start:mail'])
+    }
+  } finally {
+    handler.__settleActiveTurnForTests(sessionId, { type: 'result', is_error: false })
+    handler.clearLegacySessionChatState(sessionId)
+  }
+})
+
+test('an old input-committed cannot release a replacement reservation before its user input', async () => {
+  const { service, delivered } = leadInbox(() => 'running')
+  const sessionId = 'replaced'
+  await service.onStopped(sessionId)
+  await service.send('sender', sessionId, 'Held for the new input', 'pending')
+  const first = await service.admitUserTurn(sessionId)
+  await handleSessionCollaborationEvent(service, { type: 'user-input', sessionId })
+  await service.admitUserTurn(sessionId)
+  await first.release()
+  await handleSessionCollaborationEvent(service, { type: 'input-committed', sessionId })
+  expect(delivered).toEqual([])
+  await handleSessionCollaborationEvent(service, { type: 'user-input', sessionId })
+  await handleSessionCollaborationEvent(service, { type: 'input-committed', sessionId })
+  expect(delivered).toEqual(['enqueue:pending'])
+})
+
 test.each(['running', 'idle', 'finishing'] as const)('%s target survives host restart after the write but before consumption', async state => {
   const previous = process.env.CLAUDE_CONFIG_DIR
   process.env.CLAUDE_CONFIG_DIR = directory
@@ -473,7 +762,9 @@ test('mobile activity reads the emitted root result on its first poll without ho
     await service.onUserInput('resumed', { dispatch: false })
     spyOn(cronScheduler, 'getRunsPage').mockResolvedValue({ runs: [], revisionToken: 'fixture' } as never)
     spyOn(plans, 'listTeamPlansAwaitingReview').mockResolvedValue([])
-    const live = spyOn(handler, 'listMobileSessionActivity').mockReturnValue([{ id: 'resumed', activityState: 'idle' }])
+    const timing = { startedAt: 1000, lastProgressAt: 2000 }
+    const resumed = { id: 'resumed', activityState: 'idle', ...timing } as const
+    const live = spyOn(handler, 'listMobileSessionActivity').mockReturnValue([resumed])
     const save = service.onSessionState.bind(service)
     spyOn(service, 'onSessionState').mockImplementationOnce(async (...args) => {
       entered.resolve()
@@ -489,21 +780,24 @@ test('mobile activity reads the emitted root result on its first poll without ho
     let read = false
     first = getMobileSessionActivity().then(rows => { read = true; return rows })
     await new Promise<void>(resolve => setImmediate(resolve))
-    live.mockReturnValue([{ id: 'other', activityState: 'waiting', requestId: 'ask', toolName: 'AskUserQuestion' }])
+    live.mockReturnValue([{
+      ...timing, id: 'other', activityState: 'waiting', requestId: 'ask',
+      toolName: 'AskUserQuestion', preview: '等待你回答问题',
+    }])
     const waiting = await getMobileSessionActivity()
     expect(waiting.find(row => row.id === 'other')).toMatchObject({ activityState: 'waiting', requestId: 'ask' })
     expect(waiting.find(row => row.id === 'resumed')?.terminalOutcome).toBeUndefined()
-    live.mockReturnValue([{ id: 'resumed', activityState: 'idle' }])
+    live.mockReturnValue([resumed])
     expect(read).toBe(false)
     hold.resolve()
     const completed = (await first).find(row => row.id === 'resumed')
     expect(completed?.terminalOutcome).toBe('completed')
     expect(completed?.completedAt).toBeGreaterThan(0)
     expect((await getMobileSessionActivity()).find(row => row.id === 'resumed')).toEqual(completed)
-    live.mockReturnValue([{ id: 'resumed', activityState: 'running' }])
+    live.mockReturnValue([{ ...resumed, activityState: 'running' }])
     expect((await getMobileSessionActivity()).find(row => row.id === 'resumed')?.terminalOutcome).toBeUndefined()
     emitSessionTurnEvent({ type: 'stopped', sessionId: 'resumed' })
-    live.mockReturnValue([{ id: 'resumed', activityState: 'idle' }])
+    live.mockReturnValue([resumed])
     expect((await getMobileSessionActivity()).find(row => row.id === 'resumed')).toMatchObject({ terminalOutcome: 'stopped' })
   } finally {
     hold.resolve()

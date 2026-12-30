@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { lstatSync, readFileSync, readdirSync, rmdirSync, unlinkSync, type BigIntStats } from 'node:fs'
+import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readSync, rmdirSync, unlinkSync, type BigIntStats } from 'node:fs'
 import { open, readdir, stat, type FileHandle } from 'node:fs/promises'
 import { hostname } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -45,7 +45,7 @@ async function readPrefix(
         const { bytesRead } = await parent.read(buffer, 0, Math.min(buffer.length, bytes - offset), offset)
         if (!bytesRead) throw changed()
         hash.update(buffer.subarray(0, bytesRead))
-        if (output) await writeChunk(output, buffer, bytesRead, offset)
+        if (output) await writeChunk(output, buffer, bytesRead, offset, signal)
         offset += bytesRead
       }
       signal.throwIfAborted()
@@ -58,9 +58,10 @@ async function readPrefix(
   }, 'recovery')
 }
 
-async function writeChunk(file: FileHandle, data: Buffer, size: number, offset: number) {
+async function writeChunk(file: FileHandle, data: Buffer, size: number, offset: number, signal?: AbortSignal) {
   let written = 0
   while (written < size) {
+    signal?.throwIfAborted()
     const { bytesWritten } = await file.write(data, written, size - written, offset + written)
     if (!bytesWritten) throw new Error('Incomplete side chat resume input')
     written += bytesWritten
@@ -102,36 +103,60 @@ function ownerRecord(directory: string, pid: number, folder: BigIntStats, input:
   }
 }
 
-// Validate the exact marker and both entries on normal release and after a
-// crash. Never recurse into a directory, even one created by this process.
+function readMarker(path: string, marker: BigIntStats) {
+  const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0))
+  try {
+    const opened = fstatSync(fd, { bigint: true })
+    if (!opened.isFile() || opened.nlink !== 1n || revision(opened) !== revision(marker)) return
+    const data = Buffer.alloc(Number(marker.size))
+    if (readSync(fd, data, 0, data.length, 0) === data.length) return data.toString('utf8')
+  } finally {
+    closeSync(fd)
+  }
+}
+
+// A copying marker is valid before the first transcript byte lands. A completed
+// marker additionally pins the closed file's revision. Never adopt a new marker
+// while finishing a copy, admitting the first turn or releasing a live input.
+function inspectInput(directory: string, pid: number, expected?: string) {
+  const root = dirname(directory)
+  if (root !== scratchRoot()) return
+  const folder = lstatSync(directory, { bigint: true, throwIfNoEntry: false })
+  if (!folder?.isDirectory() || !folder.ino || folder.dev !== lstatSync(root, { bigint: true }).dev) return
+  const uid = process.geteuid?.()
+  if (uid !== undefined && folder.uid !== BigInt(uid)) return
+  const names = readdirSync(directory)
+  if (names.length !== 2 || !names.includes(inputName) || !names.includes(markerName)) return
+  const path = join(directory, inputName)
+  const markerPath = join(directory, markerName)
+  const input = lstatSync(path, { bigint: true, throwIfNoEntry: false })
+  const marker = lstatSync(markerPath, { bigint: true, throwIfNoEntry: false })
+  if (!input?.isFile() || !marker?.isFile() || input.nlink !== 1n || marker.nlink !== 1n ||
+      !input.ino || !marker.ino || input.dev !== folder.dev || marker.dev !== folder.dev ||
+      input.uid !== folder.uid || marker.uid !== folder.uid) return
+  const owner = ownerRecord(directory, pid, folder, input, marker)
+  const copying = JSON.stringify(owner)
+  const complete = JSON.stringify({ ...owner, revision: revision(input) })
+  if (marker.size !== BigInt(Buffer.byteLength(copying)) && marker.size !== BigInt(Buffer.byteLength(complete))) return
+  const record = readMarker(markerPath, marker)
+  if ((expected && record !== expected) || (record !== copying && record !== complete)) return
+  if (root !== scratchRoot()) return
+  for (const [item, before] of [[directory, folder], [markerPath, marker], [path, input]] as const) {
+    const current = lstatSync(item, { bigint: true, throwIfNoEntry: false })
+    if (!current || current.nlink !== before.nlink || revision(current) !== revision(before)) return
+  }
+  return { path, markerPath, input, complete }
+}
+
 function removeInput(directory: string, pid = process.pid) {
   const expected = ownedInputs.get(directory)
   if (pid === process.pid && !expected) return
   ownedInputs.delete(directory)
   try {
-    if (dirname(directory) !== scratchRoot()) return
-    const folder = lstatSync(directory, { bigint: true })
-    if (!folder.isDirectory()) return
-    const names = readdirSync(directory)
-    if (names.length !== 2 || !names.includes(inputName) || !names.includes(markerName)) return
-    const path = join(directory, inputName)
-    const markerPath = join(directory, markerName)
-    const input = lstatSync(path, { bigint: true })
-    const marker = lstatSync(markerPath, { bigint: true })
-    if (!input.isFile() || !marker.isFile() || input.nlink !== 1n || marker.nlink !== 1n ||
-        !folder.ino || !input.ino || !marker.ino) return
-    const owner = ownerRecord(directory, pid, folder, input, marker)
-    const copying = JSON.stringify(owner)
-    const complete = JSON.stringify({ ...owner, revision: revision(input) })
-    if (marker.size !== BigInt(Buffer.byteLength(copying)) && marker.size !== BigInt(Buffer.byteLength(complete))) return
-    const record = readFileSync(markerPath, 'utf8')
-    if ((expected && record !== expected) || (record !== copying && record !== complete)) return
-    if (dirname(directory) !== scratchRoot()) return
-    for (const [item, before] of [[directory, folder], [markerPath, marker], [path, input]] as const) {
-      if (revision(lstatSync(item, { bigint: true })) !== revision(before)) return
-    }
-    unlinkSync(path)
-    unlinkSync(markerPath)
+    const owned = inspectInput(directory, pid, expected)
+    if (!owned) return
+    unlinkSync(owned.path)
+    unlinkSync(owned.markerPath)
     rmdirSync(directory)
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
@@ -176,21 +201,24 @@ async function copyPrefix(directory: string, history: SideChatHistory, signal: A
       ownedInputs.set(directory, record)
     }
     const input = await open(path, 'wx', 0o600)
-    let owner: ReturnType<typeof ownerRecord>
+    let copying: string
     let version: string
     try {
-      owner = ownerRecord(directory, process.pid, folder, await input.stat({ bigint: true }), await marker.stat({ bigint: true }))
+      const owner = ownerRecord(directory, process.pid, folder, await input.stat({ bigint: true }), await marker.stat({ bigint: true }))
       // Establish ownership before writing even a partial transcript.
-      await stamp(JSON.stringify(owner))
+      copying = JSON.stringify(owner)
+      await stamp(copying)
+      if (!inspectInput(directory, process.pid, copying)) throw changed()
       version = (await readPrefix(history.path, signal, history, input)).version
     } finally {
       await input.close()
     }
     // Windows may finalize the write timestamp only when the handle closes.
-    const file = lstatSync(path, { bigint: true })
-    if (!file.isFile() || identity(file) !== owner.input || file.size !== BigInt(history.bytes)) throw changed()
-    await stamp(JSON.stringify({ ...owner, revision: revision(file) }))
-    return { path, version, folder: owner.folder, input: revision(file) }
+    signal.throwIfAborted()
+    const owned = inspectInput(directory, process.pid, copying)
+    if (!owned || owned.input.size !== BigInt(history.bytes)) throw changed()
+    await stamp(owned.complete)
+    return { path, version, complete: owned.complete }
   } finally {
     await marker.close()
   }
@@ -216,10 +244,7 @@ export async function prepareSideChatHistory(history: SideChatHistory, signal: A
           if (await currentRevision(history.path) !== copy.version) throw changed()
         }
         signal.throwIfAborted()
-        const folder = lstatSync(directory, { bigint: true, throwIfNoEntry: false })
-        const input = lstatSync(copy.path, { bigint: true, throwIfNoEntry: false })
-        if (dirname(directory) !== scratchRoot() || !folder?.isDirectory() || identity(folder) !== copy.folder ||
-            !input?.isFile() || input.nlink !== 1n || revision(input) !== copy.input) throw changed()
+        if (!inspectInput(directory, process.pid, copy.complete)) throw changed()
       },
     }
   } catch (error) {

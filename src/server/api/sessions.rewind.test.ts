@@ -421,6 +421,7 @@ test.each(['turn', 'approval', 'appended', 'replaced', 'during drain', 'unchange
       if (change === 'appended') await appendFile(path, row('user', 'new prompt'))
       if (change === 'replaced') await writeFile(path, (await readFile(path, 'utf8')).replace(secondId, crypto.randomUUID()))
       const before = await readFile(path, 'utf8')
+      const { dev, ino, birthtimeNs } = await stat(path, { bigint: true })
       const result = await post(sessionId, {
         ...selector, expectedUserMessageCount: preview.target.userMessageCount,
         expectedLastUserMessageId: preview.lastUserMessageId, mode: 'conversation',
@@ -431,6 +432,10 @@ test.each(['turn', 'approval', 'appended', 'replaced', 'during drain', 'unchange
       expect(result.status).toBe(success ? 200 : 409)
       if (success) {
         expect(trim).toHaveBeenCalledWith(sessionId, firstId, {
+          expected: expect.objectContaining({
+            sessionId, filePath: path, scope: configDir,
+            version: expect.objectContaining({ dev, ino, birthtimeNs }),
+          }),
           beforeCommit: expect.any(Function),
           signal: expect.any(AbortSignal),
         })

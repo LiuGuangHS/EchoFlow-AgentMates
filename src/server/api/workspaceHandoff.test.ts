@@ -1,5 +1,6 @@
 import { expect, spyOn, test } from 'bun:test'
 import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { ApiClient } from '../../../mobile/src/core/client.js'
@@ -7,7 +8,7 @@ import { createWorkspaceBridge } from '../../../mobile/src/core/workspaceBridge.
 import { Drafts } from '../../../mobile/src/state/storage.js'
 import { createQualityGateSandbox } from '../../../scripts/quality-gate/sandbox.js'
 import type { WorkspaceEvent } from '../../shared/phoneWorkspace.js'
-import { handoffRoute, isHandoffTicket, type HandoffTarget } from '../../shared/workspaceHandoff.js'
+import { handoffFileVersion, handoffRoute, isHandoffTicket, type HandoffTarget } from '../../shared/workspaceHandoff.js'
 import { startServer, stopServerRuntimeForShutdown } from '../serverRuntime.js'
 import * as launcher from '../services/desktopCliLauncherService.js'
 import { H5AccessService } from '../services/h5AccessService.js'
@@ -70,6 +71,11 @@ test('paired phone → loopback host → explicit desktop open uses the real lis
     Object.assign(process.env, sandbox.env, { CLAUDE_APP_ROOT: sandbox.home })
     const sessionId = crypto.randomUUID()
     const messageId = crypto.randomUUID()
+    const mixedUseId = crypto.randomUUID()
+    const mixedResultId = crypto.randomUUID()
+    const toolOnlyId = crypto.randomUUID()
+    const sideId = crypto.randomUUID()
+    const childId = crypto.randomUUID()
     const cwd = join(sandbox.home, 'work')
     const project = join(sandbox.configDir, 'projects', 'fixture')
     const transcriptPath = join(project, sessionId + '.jsonl')
@@ -77,10 +83,21 @@ test('paired phone → loopback host → explicit desktop open uses the real lis
     await mkdir(cwd)
     execFileSync('git', ['init', '-b', 'fixture'], { cwd, stdio: 'ignore' })
     await writeFile(join(cwd, 'notes.txt'), 'one\ntwo\n')
-    const transcript = JSON.stringify({
-      sessionId, uuid: messageId, cwd, type: 'user', parentUuid: null, timestamp: '2026-12-30T01:00:00Z',
-      message: { role: 'user', content: 'private prompt' },
+    const row = (uuid: string, role: string, content: unknown, extra = {}) => JSON.stringify({
+      sessionId, uuid, cwd, type: role, timestamp: '2026-12-30T01:00:01Z', message: { role, content }, ...extra,
     }) + '\n'
+    const text = { type: 'text', text: 'Visible reply' }
+    const call = { type: 'tool_use', id: 'read', name: 'Read', input: {} }
+    const result = { type: 'tool_result', tool_use_id: 'read', content: [text] }
+    const transcript = [
+      row(messageId, 'user', 'private prompt', { parentUuid: null, timestamp: '2026-12-30T01:00:00Z' }),
+      row(mixedUseId, 'assistant', [text, call]),
+      ...Array.from({ length: 205 }, () => row(crypto.randomUUID(), 'user', [{ ...result, content: 'x'.repeat(1500) }])),
+      row(mixedResultId, 'user', [result, text]),
+      row(toolOnlyId, 'user', [result]),
+      row(sideId, 'assistant', [text, call], { isSidechain: true }),
+      row(childId, 'assistant', [text], { parent_tool_use_id: 'agent' }),
+    ].join('')
     await writeFile(transcriptPath, transcript)
     server = startServer(0, '127.0.0.1')
     const base = 'http://127.0.0.1:' + server.port
@@ -122,14 +139,14 @@ test('paired phone → loopback host → explicit desktop open uses the real lis
     expect((await phone.send(prepare, { ...intent, text: 'x'.repeat(9000) })).status).toBe(400)
     expect((await phone.send(prepare, { ...intent, sessionId: crypto.randomUUID() })).status).toBe(409)
 
-    async function send(target: HandoffTarget['kind'], transport = phone.send) {
+    async function send(target: HandoffTarget['kind'], transport = phone.send, selectedId = messageId) {
       const prepared = await transport(prepare, { sessionId, review: target === 'review' })
       expect(prepared.status).toBe(200)
       const ticket = await prepared.json()
       if (!isHandoffTicket(ticket)) throw new Error('Missing handoff ticket')
       const key = { id: ticket.id, hostId: ticket.hostId }
       const input = {
-        ...key, sessionId, target: target === 'message' ? { kind: target, messageId }
+        ...key, sessionId, target: target === 'message' ? { kind: target, messageId: selectedId }
           : target === 'file' ? { kind: target, path: 'notes.txt', line: 2 }
           : target === 'review' ? { kind: target, snapshot: ticket.snapshot } : { kind: target },
       }
@@ -149,6 +166,50 @@ test('paired phone → loopback host → explicit desktop open uses the real lis
       expect(await (await desktop(open, key)).json()).toEqual(pending)
       expect((await desktop(open, key)).status).toBe(409)
     }
+    for (const uuid of [mixedUseId, mixedResultId]) {
+      const { key, pending } = await send('message', phone.send, uuid)
+      expect(await (await desktop(open, key)).json()).toEqual(pending)
+    }
+    for (const uuid of [toolOnlyId, sideId, childId, crypto.randomUUID()]) {
+      const { id, hostId } = await (await phone.send(prepare, intent)).json() as { id: string; hostId: string }
+      const input = { id, hostId, sessionId, target: { kind: 'message', messageId: uuid } }
+      expect((await phone.send(handoffRoute, input)).status).toBe(409)
+      expect(await (await desktop(inbox)).json()).toEqual({ pending: null })
+    }
+    const preview = await phone.send('/api/sessions/' + sessionId + '/workspace/file?path=notes.txt')
+    expect(preview.status).toBe(200)
+    const file = await preview.json() as { content: string; size: number }
+    expect(file).toMatchObject({ content: 'one\ntwo\n', size: 8 })
+    const target = { kind: 'file', path: 'notes.txt', line: 2, version: await handoffFileVersion(file.content, file.size) }
+    const prepareFile = async (location = target) => {
+      const ticket = await (await phone.send(prepare, intent)).json()
+      if (!isHandoffTicket(ticket)) throw new Error('Missing file ticket')
+      const key = { id: ticket.id, hostId: ticket.hostId }
+      return { key, input: { ...key, sessionId, target: location } }
+    }
+    const stale = await prepareFile()
+    await writeFile(join(cwd, target.path), 'two\none\n')
+    expect((await phone.send(handoffRoute, stale.input)).status).toBe(409)
+    await writeFile(join(cwd, target.path), file.content)
+    expect((await phone.send(handoffRoute, stale.input)).status).toBe(409)
+    const fresh = await prepareFile()
+    expect((await phone.send(handoffRoute, fresh.input)).status).toBe(200)
+    expect(await (await desktop(inbox)).json()).toMatchObject({ pending: { target } })
+    expect(await (await desktop(open, fresh.key)).json()).toMatchObject({ target })
+    expect((await desktop(open, fresh.key)).status).toBe(409)
+    const prefix = file.content + 'x'.repeat(1024 * 1024 - file.size)
+    const largePath = join(cwd, 'large.txt')
+    await writeFile(largePath, prefix + 'tail')
+    const large = await (await phone.send('/api/sessions/' + sessionId + '/workspace/file?path=large.txt')).json() as {
+      content: string; size: number; version?: string
+    }
+    expect(large.content === prefix).toBe(true)
+    expect(large.version).toBe(createHash('sha256').update(prefix + 'tail').digest('hex'))
+    const version = await handoffFileVersion(large.content, large.size, large.version)
+    const clipped = await prepareFile({ ...target, path: 'large.txt', version })
+    await writeFile(largePath, prefix + 'edit')
+    expect((await phone.send(handoffRoute, clipped.input)).status).toBe(409)
+    expect(await (await desktop(inbox)).json()).toEqual({ pending: null })
     const review = await sendReviewFromWorkspace(origin, gateway, phone.token, sessionId)
     expect(await (await desktop(inbox)).json()).toMatchObject({ pending: { sessionId, target: review.target } })
     expect(await (await desktop(open, review.key)).json()).toMatchObject({ target: review.target })

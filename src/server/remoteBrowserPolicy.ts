@@ -1,5 +1,7 @@
 import type { RequestCompatibility, SavedProvider } from './types/provider.js'
 import { AUTO_QUESTION_TIMEOUT_OPTIONS, normalizeAutoQuestionSettings } from '../shared/autoQuestionSettings.js'
+import { MAX_REDACTION_WORDS, normalizeLocalRedactionSettings } from '../shared/localRedactionSettings.js'
+import { MAX_AI_REQUEST_TIMEOUT_MS, MIN_AI_REQUEST_TIMEOUT_MS, normalizeNetworkSettings } from '../shared/networkSettings.js'
 
 export type ApiRequestContext = {
   promptAssist?: { host: import('./runtime/controlPlane.js').RuntimeHost; signal: AbortSignal }
@@ -8,6 +10,8 @@ export type ApiRequestContext = {
   localRuntime?: import('./services/sessionExecutionBinding.js').LocalRuntime
   retireSession?: (sessionId: string) => Promise<void>
   remoteBrowser?: boolean
+  /** Set by the mobile listener after verifying the launch bearer and direct loopback origin. */
+  localPhone?: boolean
   localTrustedRequest?: boolean
   remoteDeviceId?: string
   remoteDeviceExpiresAt?: number
@@ -22,6 +26,8 @@ export type ApiRequestContext = {
 // on the extra per-turn request stays a desktop-only decision.
 const READ_SETTINGS = ['agentTeamsEnabled', 'alwaysThinkingEnabled', 'workflowKeywordTriggerEnabled', 'nextPromptSuggestionsEnabled', 'autoDreamEnabled', 'skipAutoPermissionPrompt', 'chatSendBehavior', 'outputStyle', 'skipWebFetchPreflight', 'language']
 const WRITE_SETTINGS = new Set(['language', 'chatSendBehavior', 'alwaysThinkingEnabled', 'workflowKeywordTriggerEnabled', 'outputStyle', 'autoQuestion'])
+const LOCAL_RUNTIME_SETTINGS = ['autoCompactPercent', 'outputLimitRetry', 'maxConcurrentSubagents']
+const LOCAL_RUNTIME_SWITCHES = ['agentTeamsEnabled', 'autoDreamEnabled', 'skipWebFetchPreflight', 'leanModeEnabled']
 const RESERVED_PROVIDER_PATHS = new Set(['settings', 'cc-switch', 'test', 'models', 'presets', 'auth-status', 'official', 'reorder'])
 const REMOTE_COMPATIBILITY_KEYS = new Set(['maxOutputTokens', 'outputTokenLimit', 'outputTokenField', 'sampling', 'reasoning', 'parallelTools', 'structuredOutput'])
 
@@ -49,18 +55,41 @@ export function remoteSettingsRouteAllowed(parts: string[], method: string): boo
   return parts.length === 3 && parts[2] === 'user' && ['GET', 'PUT'].includes(method)
 }
 
-export function projectRemoteSettings(settings: Record<string, unknown>) {
+export function projectRemoteSettings(settings: Record<string, unknown>, localPhone = false) {
   return {
-    ...Object.fromEntries(READ_SETTINGS.filter(key => ['string', 'boolean', 'number'].includes(typeof settings[key])).map(key => [key, settings[key]])),
+    ...pickScalars(settings, READ_SETTINGS),
+    ...(typeof settings.leanModeEnabled === 'boolean' ? { leanModeEnabled: settings.leanModeEnabled } : {}),
+    ...(localPhone ? {
+      ...pickScalars(settings, LOCAL_RUNTIME_SETTINGS),
+      network: { aiRequestTimeoutMs: normalizeNetworkSettings(settings.network).aiRequestTimeoutMs },
+      localRedaction: normalizeLocalRedactionSettings(settings.localRedaction),
+    } : {}),
     ...(settings.autoQuestion !== undefined
       ? { autoQuestion: normalizeAutoQuestionSettings(settings.autoQuestion) }
       : {}),
   }
 }
 
-export function validateRemoteSettingsPatch(input: Record<string, unknown>): boolean {
+function isLocalRuntimeSetting(key: string, value: unknown): boolean {
+  // SettingsService enforces the desktop scalar ranges, including explicit resets.
+  if (LOCAL_RUNTIME_SETTINGS.includes(key)) return true
+  if (LOCAL_RUNTIME_SWITCHES.includes(key)) return typeof value === 'boolean'
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const patch = value as Record<string, unknown>
+  if (key === 'network') {
+    const timeout = patch.aiRequestTimeoutMs
+    return Object.keys(patch).length === 1 && typeof timeout === 'number' && Number.isInteger(timeout) &&
+      timeout >= MIN_AI_REQUEST_TIMEOUT_MS && timeout <= MAX_AI_REQUEST_TIMEOUT_MS
+  }
+  return key === 'localRedaction' && Object.keys(patch).length === 3 &&
+    typeof patch.enabled === 'boolean' && typeof patch.personalInfo === 'boolean' &&
+    Array.isArray(patch.customWords) && patch.customWords.length <= MAX_REDACTION_WORDS &&
+    patch.customWords.every(word => typeof word === 'string')
+}
+
+export function validateRemoteSettingsPatch(input: Record<string, unknown>, localPhone = false): boolean {
   return Object.entries(input).every(([key, value]) => {
-    if (!WRITE_SETTINGS.has(key)) return false
+    if (!WRITE_SETTINGS.has(key)) return localPhone && isLocalRuntimeSetting(key, value)
     if (key === 'language') return typeof value === 'string' && value.length <= 80
     if (key === 'outputStyle') return typeof value === 'string' && ['default', 'Explanatory', 'Learning'].includes(value)
     if (key === 'chatSendBehavior') return value === 'enter' || value === 'modifierEnter'

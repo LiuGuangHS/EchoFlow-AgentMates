@@ -22,6 +22,15 @@ process.once('exit', () => {
   }
 })
 
+async function discardContext(filePath: string, entry: Cache) {
+  cache.delete(filePath)
+  try {
+    entry.database.close()
+  } finally {
+    if (entry.directory) await rm(entry.directory, { recursive: true, force: true })
+  }
+}
+
 async function sourceAnchors(filePath: string, size: number, signal: AbortSignal): Promise<string> {
   const handle = await open(filePath, 'r')
   try {
@@ -61,11 +70,7 @@ export async function readHistoryContexts(options: {
     const current = await stat(options.filePath, { bigint: true })
     if (Number(current.size) === 0) {
       const previous = cache.get(options.filePath)
-      if (previous) {
-        cache.delete(options.filePath)
-        previous.database.close()
-        await rm(previous.directory, { recursive: true, force: true })
-      }
+      if (previous) await discardContext(options.filePath, previous)
     }
     if (`${current.dev}:${current.ino}` !== identity || Number(current.size) < targetSize || (Number(current.size) === targetSize && String(current.mtimeNs) !== mtime)) {
       throw new ApiError(409, 'Session history changed during context lookup', 'HISTORY_CHANGED')
@@ -84,18 +89,13 @@ export async function readHistoryContexts(options: {
     const rewrittenGrowth = state?.fingerprint && Number(current.size) > state.size
       ? state.fingerprint !== await sourceAnchors(options.filePath, state.size, signal) : false
     if (state && (rewrittenGrowth || state.identity !== identity || Number(current.size) < state.size || (Number(current.size) === state.size && String(current.mtimeNs) !== state.mtime))) {
-      cache.delete(options.filePath)
-      state.database.close()
-      if (state.directory) await rm(state.directory, { recursive: true, force: true })
+      await discardContext(options.filePath, state)
       state = undefined
     }
     if (!state) {
-      while (cache.size >= 4) {
-        const key = cache.keys().next().value!
-        const evicted = cache.get(key)!
-        cache.delete(key)
-        evicted.database.close()
-        if (evicted.directory) await rm(evicted.directory, { recursive: true, force: true })
+      for (const [key, evicted] of cache) {
+        if (cache.size < 4) break
+        await discardContext(key, evicted)
       }
       // Android ARM translation can truncate SQLite paths. Only this derived index is temporary.
       const directory = isMobileSidecar() ? undefined : await createPrivateStorageTempDirectory('claude-history-context-')
@@ -148,9 +148,7 @@ export async function readHistoryContexts(options: {
       try { state.database.exec('ROLLBACK') } catch { /* Validation may fail before BEGIN. */ }
       // journal_mode=OFF cannot guarantee rollback restoration after a failed
       // build; discard this regenerable index entirely.
-      cache.delete(options.filePath)
-      state.database.close()
-      if (state.directory) await rm(state.directory, { recursive: true, force: true })
+      await discardContext(options.filePath, state)
       throw error
     }
   }, 'context')

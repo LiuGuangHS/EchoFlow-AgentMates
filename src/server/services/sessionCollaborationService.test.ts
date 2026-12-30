@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { SessionCollaborationService, projectCollaborationHistory, type SessionCollaborationDependencies, type CollaborationMessage } from './sessionCollaborationService.js'
 import { ControlRequestOutcomeUnknownError } from './conversationService.js'
+import { handleSessionCollaborationApi } from '../api/sessionCollaboration.js'
 import { ApiError } from '../middleware/errorHandler.js'
 
 let directory: string
@@ -90,6 +91,58 @@ describe('session collaboration', () => {
     }
     await expect(service.list({ signal: controller.signal }, { callerSessionId: 'root' })).rejects.toThrow('Query replaced')
     expect(reads).toBe(0)
+  })
+
+  function referenceRequest(action: 'read' | 'wait', signal?: AbortSignal) {
+    const body = action === 'read' ? { sessionId: 'refd' } : { sessionIds: ['refd'], afterRevision: 0 }
+    return new Request(`http://127.0.0.1/api/session-collaboration/${action}`, {
+      method: 'POST', body: JSON.stringify(body), signal,
+    })
+  }
+
+  test('reference authorization skips caller history for an already cancelled ReadSession', async () => {
+    const signal = AbortSignal.abort(new Error('Read cancelled'))
+    const reads: string[] = []
+    deps.sessions.read = async id => {
+      reads.push(id)
+      return { messages: [] }
+    }
+    await expect(service.read('refd', { signal }, { callerSessionId: 'root' })).rejects.toThrow('Read cancelled')
+    expect(reads).toEqual([])
+  })
+
+  test.each(['read', 'wait'] as const)('reference authorization cancels %s before target history or status lookup', async action => {
+    // A completed target would return immediately even if WaitSessions missed the abort.
+    await service.onSessionState('refd', 'completed')
+    const controller = new AbortController()
+    const request = referenceRequest(action, controller.signal)
+    const reads: string[] = []
+    let callerSignal: AbortSignal | undefined
+    deps.sessions.read = async (id, { signal }) => {
+      reads.push(id)
+      if (id === 'root') {
+        callerSignal = signal
+        controller.abort()
+      }
+      // The page can finish concurrently with cancellation and still carry a valid grant.
+      return { messages: [{ type: 'user', sessionReferences: [{ sessionId: 'refd' }] }], page: {} }
+    }
+    deps.sessions.titles = ids => { reads.push(...ids); return {} }
+    const response = await handleSessionCollaborationApi(request, action, 'root', service)
+    expect(response.status).toBe(499)
+    expect(callerSignal).toBe(request.signal)
+    expect(reads).toEqual(['root'])
+  })
+
+  test.each(['read', 'wait'] as const)('reference authorization guides the user to reselect with @ on out-of-scope %s', async action => {
+    await service.onSessionState('refd', 'completed')
+    const response = await handleSessionCollaborationApi(referenceRequest(action), action, 'root', service)
+    expect(response.status).toBe(403)
+    const body = await response.json() as { error: string; message: string }
+    expect(body.error).toBe('FORBIDDEN')
+    expect(body.message).toMatch(/^Session outside the current collaboration scope/)
+    expect(body.message).toContain('@')
+    expect(body.message).toMatch(/select|choose|pick/i)
   })
 
   test('tool API scope: explicit references and established message relations allow cross-group access', async () => {
@@ -806,6 +859,38 @@ test('a reserved manual turn does not accept inbox messages until its CLI input 
   expect(injected.map(message => message.content)).toEqual(['old assignment', 'arrived during startup'])
 })
 
+
+test.each(['consumed receipt', 'root result'] as const)('a late %s cannot release a newer manual reservation', async event => {
+  let live: 'idle' | 'running' = 'idle'
+  deps.runtime.getState = () => live
+  deps.runtime.start = async (sessionId, message) => {
+    started.push(message)
+    live = 'running'
+    await service.admitUserTurn(sessionId)
+    await service.onUserInput(sessionId, { dispatch: false })
+    return event === 'consumed receipt' ? 'consumed' : 'queued'
+  }
+  await service.send('root', 'peer', 'Earlier task', 'earlier')
+  if (event === 'root result') await service.onSessionState('peer', 'completed', 'Earlier task done', 'earlier-result')
+  await service.send('root', 'peer', 'Wait for the user turn', 'later')
+  expect(injected).toEqual([])
+  expect((await service.status(['peer'])).members[0]?.state).toBe('running')
+  await service.onSessionState('peer', 'running')
+  expect(injected.map(message => message.id)).toEqual(['later'])
+  expect(started.map(message => message.id)).toEqual(['earlier'])
+})
+
+test('a terminal result after ownership ends releases the reservation even before the enqueue ack', async () => {
+  let current = true
+  await service.admitUserTurn('peer', () => current)
+  await service.onUserInput('peer', { dispatch: false })
+  await service.send('root', 'peer', 'Next task', 'next')
+  expect(started).toEqual([])
+  current = false
+  await service.onSessionState('peer', 'completed', 'Task finished', 'scheduled-result')
+  expect(started.map(message => message.id)).toEqual(['next'])
+  expect((await service.status(['peer'])).members[0]?.completionResultId).toBe('scheduled-result')
+})
 
 test('sending while the host temporarily blocks admission does not persist a permission block', async () => {
   deps.runtime.getState = () => 'blocked'

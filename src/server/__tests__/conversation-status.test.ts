@@ -336,7 +336,9 @@ describe('live session activity for the phone session list', () => {
     const rows = listMobileSessionActivity()
     expect(rows).toContainEqual(expect.objectContaining({ id: 'running-clock', startedAt: 1000, lastProgressAt: 2000, stalled: true }))
     expect(rows).toContainEqual(expect.objectContaining({ id: 'question-clock', preview: '第一行 第二行', stalled: false }))
-    expect(rows.find(row => row.id === 'command-clock')?.preview).toHaveLength(200)
+    const command = rows.find(row => row.id === 'command-clock')
+    if (!command || !('preview' in command)) throw new Error('Missing command preview')
+    expect(command.preview).toHaveLength(200)
     expect(JSON.stringify(rows)).not.toContain('NEVER_PROJECT')
   })
 

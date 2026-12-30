@@ -17,6 +17,7 @@ import { cleanupOldFileHistoryBackups, cleanupOldSessionEnvDirs, cleanupOldSessi
 import { getFsImplementation } from '../../utils/fsOperations.js'
 import { sanitizePath } from '../../utils/sessionStoragePortable.js'
 import { getEchoFlowInternalDir } from '../../utils/echoFlowConfigRoot.js'
+import { ensureSessionArchivesMigrated, readSessionArchiveSnapshot } from '../../utils/sessionArchiveStore.js'
 import * as lockfile from '../../utils/lockfile.js'
 import { createSandboxedTestEnvironment } from '../../../scripts/pr/test-environment.js'
 
@@ -372,6 +373,310 @@ describe('reversible session archive', () => {
     expect(JSON.parse((await fs.readFile(conversation, 'utf8')).trim().split('\n').at(-1)!)).toMatchObject({ cliRuntimeId: 'installed' })
     expect(await service.deletePlaceholderSessionFiles(idFor(0), worktree)).toBe(1)
     expect(await new SessionService().getSessionLaunchInfo(idFor(0))).toMatchObject({ cliRuntimeId: 'installed' })
+  })
+
+  it.each(['single', 'batch'] as const)('explicit %s deletion retires only the selected archive across reload', async kind => {
+    const file = await seed(0)
+    const other = await seed(1)
+    const original = await fs.readFile(other)
+    const archive = path.join(getEchoFlowInternalDir(configDir), 'session-archives.json')
+    const keep = { archived: true, futureRecord: [1] }
+    await fs.mkdir(path.dirname(archive), { recursive: true })
+    await fs.writeFile(archive, JSON.stringify({
+      extra: 'keep', sessions: { [idFor(0)]: { archived: true }, [idFor(1)]: keep },
+    }))
+    await ensureSessionArchivesMigrated(configDir)
+    const attachment = path.join(path.dirname(file), idFor(0), 'tool-results', 'shared.txt')
+    await fs.mkdir(path.dirname(attachment), { recursive: true })
+    await fs.writeFile(attachment, 'referenced by another session')
+    try {
+      const response = kind === 'single' ? await request('/' + idFor(0), 'DELETE')
+        : await request('/batch-delete', 'POST', { sessionIds: [idFor(0)] })
+      expect(await response.json()).toEqual(kind === 'single' ? { ok: true }
+        : { ok: true, successes: [idFor(0)], failures: [] })
+      await expect(fs.stat(file)).rejects.toMatchObject({ code: 'ENOENT' })
+      expect(await fs.readFile(other)).toEqual(original)
+      expect(await fs.readFile(attachment, 'utf8')).toBe('referenced by another session')
+      expect(new SessionService().listArchivedSessionIds()).toEqual([idFor(1)])
+      expect((await (await request('?view=sidebar')).json()).archivedSessionIds).toEqual([idFor(1)])
+      expect(JSON.parse(await fs.readFile(archive, 'utf8'))).toEqual({
+        schemaVersion: 1, extra: 'keep', sessions: { [idFor(1)]: keep },
+      })
+    } finally {
+      conversationService.unmarkSessionDeleted(idFor(0))
+    }
+  })
+
+  it.each(['future', 'malformed', 'missing', 'legacy'] as const)('refuses explicit deletion with %s archive evidence before retirement', async kind => {
+    const file = await seed(0)
+    const archive = path.join(getEchoFlowInternalDir(configDir), 'session-archives.json')
+    await fs.mkdir(path.dirname(archive), { recursive: true })
+    if (kind === 'legacy') await fs.appendFile(file, '{"type":"session-archive","archived":"unknown"}\n')
+    else if (kind === 'missing') {
+      await fs.writeFile(path.join(path.dirname(archive), 'session-archives.legacy-jsonl-migration.json'),
+        JSON.stringify({ schemaVersion: 1, archiveStateRequired: true }))
+    } else await fs.writeFile(archive, kind === 'future' ? '{"schemaVersion":8,"sessions":{}}' : '{broken')
+    const original = await fs.readFile(file)
+    const before = await fs.readFile(archive).catch(() => null)
+    const reserve = spyOn(conversationService, 'markSessionDeleted')
+    try {
+      expect((await request('/' + idFor(0), 'DELETE')).status).toBe(409)
+      expect(await (await request('/batch-delete', 'POST', { sessionIds: [idFor(0)] })).json())
+        .toMatchObject({ ok: false, successes: [], failures: [{ sessionId: idFor(0), code: 'CONFLICT' }] })
+      expect(reserve).not.toHaveBeenCalled()
+      expect(await fs.readFile(file)).toEqual(original)
+      expect(await fs.readFile(archive).catch(() => null)).toEqual(before)
+    } finally {
+      reserve.mockRestore()
+      conversationService.unmarkSessionDeleted(idFor(0))
+    }
+  })
+
+  it.each(['state', 'marker'] as const)('preserves damaged UTF-8 in archive %s on explicit deletion', async kind => {
+    const file = await seed(0)
+    const original = await fs.readFile(file)
+    const internal = getEchoFlowInternalDir(configDir)
+    await fs.mkdir(internal, { recursive: true })
+    const state = kind === 'state'
+    const archive = path.join(internal, state ? 'session-archives.json' : 'session-archives.legacy-jsonl-migration.json')
+    const data = state ? { sessions: { [idFor(0)]: { archived: true } } } : { archiveStateRequired: false }
+    const bytes = Buffer.from(JSON.stringify({ schemaVersion: 1, ...data, extra: '?' }))
+    bytes[bytes.indexOf('?')] = 0xff
+    await fs.writeFile(archive, bytes)
+    await expect(new SessionService().deleteSession(idFor(0))).rejects.toMatchObject({ statusCode: 409 })
+    expect(await fs.readFile(file)).toEqual(original)
+    expect(await fs.readFile(archive)).toEqual(bytes)
+  })
+
+  it('retires the last BOM archive and reads its required empty state on reload', async () => {
+    const file = await seed(0)
+    const internal = getEchoFlowInternalDir(configDir)
+    await fs.mkdir(internal, { recursive: true })
+    const marker = path.join(internal, 'session-archives.legacy-jsonl-migration.json')
+    const state = path.join(internal, 'session-archives.json')
+    await fs.writeFile(marker, '\uFEFF{"schemaVersion":1,"archiveStateRequired":true}')
+    await fs.writeFile(state, '\uFEFF' + JSON.stringify({ sessions: { [idFor(0)]: { archived: false } }, keep: 7 }))
+    await new SessionService().deleteSession(idFor(0))
+    await expect(fs.stat(file)).rejects.toMatchObject({ code: 'ENOENT' })
+    await ensureSessionArchivesMigrated(configDir)
+    expect(new SessionService().listArchivedSessionIds()).toEqual([])
+    expect(readSessionArchiveSnapshot(configDir).state).toEqual({ schemaVersion: 1, sessions: {}, keep: 7 })
+  })
+
+  it('retires a restored session across readers before queued clear and launch metadata can recreate it', async () => {
+    const reader = new SessionService()
+    const { sessionId, workDir } = await reader.createSession(projectRoot)
+    await reader.setSessionArchived(sessionId, true)
+    await reader.setSessionArchived(sessionId, false)
+    const deleting = new SessionService().deleteSession(sessionId)
+    const clearing = reader.clearSessionTranscript(sessionId, workDir)
+    await deleting
+    await expect(clearing).rejects.toMatchObject({ statusCode: 404 })
+    expect(reader.hasSessionLifetime(sessionId)).toBe(false)
+    await reader.appendSessionMetadata(sessionId, { workDir, customTitle: 'late metadata' })
+    expect(await reader.getSessionLaunchInfo(sessionId)).toBeNull()
+    expect(await new SessionService().findSessionFile(sessionId)).toBeNull()
+    expect(readSessionArchiveSnapshot(configDir).state.sessions).toEqual({})
+  })
+
+  it.each(['delete', 'clear'] as const)('refuses to %s a replacement admitted under the same archived ID', async action => {
+    const file = await seed(0)
+    await sessionService.setSessionArchived(idFor(0), true)
+    const bytes = await fs.readFile(file)
+    const lock = lockfile.lock
+    const change = spyOn(lockfile, 'lock').mockImplementationOnce(async (...args) => {
+      await fs.rename(file, file + '.previous')
+      await fs.writeFile(file, bytes)
+      return lock(...args)
+    })
+    try {
+      const service = new SessionService()
+      const operation = action === 'delete'
+        ? service.deleteSession(idFor(0))
+        : service.clearSessionTranscript(idFor(0), projectRoot)
+      await expect(operation).rejects.toMatchObject({ statusCode: 409 })
+      expect(change).toHaveBeenCalled()
+      expect(await fs.readFile(file)).toEqual(bytes)
+      expect(service.listArchivedSessionIds()).toEqual([idFor(0)])
+    } finally { change.mockRestore() }
+  })
+
+  it('a delayed metadata append cannot recreate an existing transcript deleted just before open', async () => {
+    const file = await seed(0)
+    const open = fs.open
+    let removed = false
+    const delayed = spyOn(fs, 'open').mockImplementation(async (...args) => {
+      const [target, flags] = args
+      if (target === file && typeof flags === 'number' && (flags & fs.constants.O_APPEND) && !removed) {
+        await fs.unlink(file)
+        removed = true
+      }
+      return open(...args)
+    })
+    try {
+      await new SessionService().appendSessionMetadata(idFor(0), { workDir: projectRoot, permissionMode: 'plan' })
+      expect(removed).toBe(true)
+      expect(await new SessionService().findSessionFile(idFor(0))).toBeNull()
+    } finally { delayed.mockRestore() }
+  })
+
+  it('keeps a vanished transcript absent when clear waits for the archive lock', async () => {
+    const file = await seed(0)
+    const lock = lockfile.lock
+    const change = spyOn(lockfile, 'lock').mockImplementationOnce(async (...args) => {
+      await fs.unlink(file)
+      return lock(...args)
+    })
+    try {
+      await expect(sessionService.clearSessionTranscript(idFor(0), projectRoot)).rejects.toMatchObject({ statusCode: 404 })
+      expect(change).toHaveBeenCalled()
+      expect(await new SessionService().findSessionFile(idFor(0))).toBeNull()
+    } finally { change.mockRestore() }
+  })
+
+  it.each(['clear', 'rewind'] as const)('keeps a committed %s when the archive lock release fails', async operation => {
+    const file = await seed(0)
+    const lock = lockfile.lock
+    const cleanup = spyOn(lockfile, 'lock').mockImplementation(async (...args) => {
+      const release = await lock(...args)
+      return async () => {
+        await release()
+        throw new Error('fixture release failed')
+      }
+    })
+    try {
+      if (operation === 'clear') {
+        await sessionService.clearSessionTranscript(idFor(0), projectRoot)
+      } else {
+        const source = await sessionService.getRewindSource(idFor(0))
+        const trim = await sessionService.trimSessionMessagesFrom(idFor(0), 'user-0', { expected: source })
+        expect(trim.removedMessageIds).toEqual(['user-0', 'assistant-0'])
+      }
+      expect(cleanup).toHaveBeenCalled()
+      expect(await fs.readFile(file, 'utf8')).not.toContain('Archive fixture 0')
+      expect(await new SessionService().getSessionMessages(idFor(0))).toEqual([])
+    } finally {
+      cleanup.mockRestore()
+    }
+  })
+
+  it('rechecks explicit deletion against a competing archive writer under the archive lock', async () => {
+    const file = await seed(0)
+    const archive = path.join(getEchoFlowInternalDir(configDir), 'session-archives.json')
+    const original = await fs.readFile(file)
+    const lock = lockfile.lock
+    const competing = spyOn(lockfile, 'lock').mockImplementation(async (target, options) => {
+      if (target === archive) await fs.writeFile(archive, '{"schemaVersion":8,"sessions":{}}')
+      return lock(target, options)
+    })
+    try {
+      await expect(new SessionService().deleteSession(idFor(0))).rejects.toMatchObject({ statusCode: 409 })
+      expect(await fs.readFile(file)).toEqual(original)
+      expect(await fs.readFile(archive, 'utf8')).toBe('{"schemaVersion":8,"sessions":{}}')
+    } finally {
+      competing.mockRestore()
+    }
+  })
+
+  it('retains archive protection on a refused unlink and reports a committed archive cleanup failure', async () => {
+    const file = await seed(0)
+    const archive = path.join(getEchoFlowInternalDir(configDir), 'session-archives.json')
+    await sessionService.setSessionArchived(idFor(0), true)
+    const before = await fs.readFile(archive)
+    const unlink = fs.unlink
+    let refuse = true
+    const intercepted = spyOn(fs, 'unlink').mockImplementation(async target => {
+      if (target !== file) return unlink(target)
+      if (refuse) throw new Error('fixture busy')
+      await unlink(file)
+      await fs.writeFile(archive, '{"schemaVersion":8,"sessions":{}}')
+    })
+    try {
+      await expect(new SessionService().deleteSession(idFor(0))).rejects.toThrow('fixture busy')
+      expect(await fs.readFile(archive)).toEqual(before)
+      refuse = false
+      const failures: string[] = []
+      const rolledBack: string[] = []
+      const result = await sessionService.deleteSessions([idFor(0)], id => () => { rolledBack.push(id) }, id => failures.push(id))
+      expect(result).toEqual({ successes: [idFor(0)], failures: [] })
+      expect(failures).toEqual([idFor(0)])
+      expect(rolledBack).toEqual([])
+      expect(await fs.readFile(archive, 'utf8')).toBe('{"schemaVersion":8,"sessions":{}}')
+      await expect(fs.stat(file)).rejects.toMatchObject({ code: 'ENOENT' })
+    } finally {
+      intercepted.mockRestore()
+    }
+  })
+
+  it('ignores a retired archive on cold start after archive cleanup fails before publication', async () => {
+    const file = await seed(0)
+    await seed(1)
+    await sessionService.setSessionArchived(idFor(0), true)
+    await sessionService.setSessionArchived(idFor(1), true)
+    await ensureSessionArchivesMigrated(configDir)
+    // Crash boundary after unlink and before archive publication.
+    await fs.unlink(file)
+    const restarted = new SessionService()
+    expect(restarted.listArchivedSessionIds()).toEqual([idFor(1)])
+    expect(await restarted.getSessionSummary(idFor(0))).toBeNull()
+    await expect(restarted.clearSessionTranscript(idFor(0), projectRoot)).rejects.toMatchObject({ statusCode: 404 })
+    expect((await (await request('?view=sidebar')).json()).archivedSessionIds).toEqual([idFor(1)])
+  })
+
+  it('accepts a final append during stop and refuses to rewind a replacement with identical bytes', async () => {
+    const file = await seed(0)
+    const service = new SessionService()
+    const original = await service.getRewindSource(idFor(0))
+    await fs.appendFile(file, '{"type":"session-meta","permissionMode":"plan"}\n')
+    const stopped = await service.getRewindSource(idFor(0), original)
+    expect(() => service.assertRewindSource(original)).toThrow()
+    service.assertRewindSource(stopped)
+    const bytes = await fs.readFile(file)
+    await fs.rename(file, file + '.previous')
+    await fs.writeFile(file, bytes)
+    await expect(service.getRewindSource(idFor(0), stopped)).rejects.toMatchObject({ statusCode: 409 })
+    await expect(service.trimSessionMessagesFrom(idFor(0), 'user-0', { expected: stopped }))
+      .rejects.toMatchObject({ statusCode: 409 })
+    expect(await fs.readFile(file)).toEqual(bytes)
+  })
+
+  it('rechecks archive protection after the rewind preview and before replacing the transcript', async () => {
+    const file = await seed(0)
+    const before = await fs.readFile(file)
+    const archive = path.join(getEchoFlowInternalDir(configDir), 'session-archives.json')
+    await fs.mkdir(path.dirname(archive), { recursive: true })
+    const future = '{"schemaVersion":8,"sessions":{}}'
+    await expect(sessionService.trimSessionMessagesFrom(idFor(0), 'user-0', {
+      beforeCommit: () => fs.writeFile(archive, future),
+    })).rejects.toMatchObject({ statusCode: 409 })
+    expect(await fs.readFile(archive, 'utf8')).toBe(future)
+    expect(await fs.readFile(file)).toEqual(before)
+    expect(await fs.readdir(path.dirname(file))).toEqual([path.basename(file)])
+  })
+
+  it('skips the rewind commit callback when history retention is disabled', async () => {
+    const file = await seed(0)
+    const original = await fs.readFile(file)
+    const service = new SessionService()
+    const persist = spyOn(service, 'shouldPersistSession').mockReturnValue(false)
+    let attempted = false
+    try {
+      await expect(service.trimSessionMessagesFrom(idFor(0), 'user-0', {
+        beforeCommit: async () => { attempted = true },
+      })).rejects.toMatchObject({ statusCode: 409 })
+      expect(attempted).toBe(false)
+      expect(await fs.readFile(file)).toEqual(original)
+    } finally { persist.mockRestore() }
+  })
+
+  it('refuses a rewind under a future archive version', async () => {
+    const file = await seed(0)
+    const before = await fs.readFile(file)
+    const archive = path.join(getEchoFlowInternalDir(configDir), 'session-archives.json')
+    await fs.mkdir(path.dirname(archive), { recursive: true })
+    await fs.writeFile(archive, '{"schemaVersion":8,"sessions":{}}')
+    await expect(sessionService.trimSessionMessagesFrom(idFor(0), 'user-0')).rejects.toMatchObject({ statusCode: 409 })
+    expect(await fs.readFile(file)).toEqual(before)
   })
 
   it('preserves unsupported or corrupt archive files instead of overwriting them', async () => {

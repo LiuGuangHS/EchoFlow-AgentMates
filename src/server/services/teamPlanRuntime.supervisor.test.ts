@@ -67,6 +67,8 @@ async function startHarness(memberNames: string[], options: {
   instructedAtLaunch?: string[]
   /** Hold the initial member reply while an independently delayed lead speaks. */
   initialMemberReply?: Promise<void>
+  /** Keep user turns in flight after the lead's initial launch notice. */
+  followupLeadReply?: Promise<void>
   cliRuntime?: CliRuntime
 } = {}) {
   const { conversationService: service } = await import('./conversationService.js')
@@ -86,6 +88,7 @@ async function startHarness(memberNames: string[], options: {
     const body = await request.json() as { agent?: string | null; resumed?: string | null; prompt?: unknown; model?: string }
     if (!body.agent || !memberNames.includes(body.agent)) {
       leadRequests.push({ prompt: JSON.stringify(body.prompt ?? '') })
+      if (leadRequests.length > 1 && options.followupLeadReply) await options.followupLeadReply
       return new Response('fixture result')
     }
     const initialMemberRequest = !requests.some(item => item.agent === body.agent)
@@ -94,6 +97,7 @@ async function startHarness(memberNames: string[], options: {
     await held
     return new Response(replies.shift() ?? 'fixture result')
   } })
+  const sockets = new Map<string, Parameters<typeof service.attachSdkConnection>[1]>()
   const bridge = Bun.serve<{ id: string }>({ hostname: '127.0.0.1', port: 0,
     fetch(request, server) {
       const url = new URL(request.url)
@@ -101,7 +105,17 @@ async function startHarness(memberNames: string[], options: {
       if (!service.authorizeSdkConnection(id, url.searchParams.get('token'))) return new Response('denied', { status: 401 })
       return server.upgrade(request, { data: { id } }) ? undefined : new Response('bad', { status: 400 })
     },
-    websocket: { open(ws) { service.attachSdkConnection(ws.data.id, ws) }, message(ws, msg) { service.handleSdkPayload(ws.data.id, String(msg)) }, close(ws) { service.detachSdkConnection(ws.data.id, ws) } },
+    websocket: {
+      open(ws) {
+        sockets.set(ws.data.id, ws)
+        service.attachSdkConnection(ws.data.id, ws)
+      },
+      message(ws, msg) { service.handleSdkPayload(ws.data.id, String(msg)) },
+      close(ws) {
+        if (sockets.get(ws.data.id) === ws) sockets.delete(ws.data.id)
+        service.detachSdkConnection(ws.data.id, ws)
+      },
+    },
   })
   const oldPort = ProviderService.getServerPort()
   ProviderService.setServerPort(bridge.port!)
@@ -151,6 +165,12 @@ async function startHarness(memberNames: string[], options: {
     service, teamName, parentId, planId, memberIds, requests, leadRequests, replies, waitFor, providerId: provider.id, upstreamUrl: upstream.url.toString(),
     memberRequests(name: string) {
       return requests.filter(request => request.agent === name)
+    },
+    detachSdk(id: string) {
+      const socket = sockets.get(id)
+      if (!socket) throw new Error('Fixture SDK is not attached')
+      service.detachSdkConnection(id, socket)
+      return () => service.attachSdkConnection(id, socket)
     },
     /** Keeps model replies (and so member turns) pending until released. */
     holdReplies() {
@@ -498,12 +518,14 @@ async function openStopClient(sessionId: string) {
   })
   const client = new WebSocket(`ws://127.0.0.1:${channel.port}/ws/${sessionId}`)
   const replies: import('../ws/events.js').ServerMessage[] = []
+  const turnIds: string[] = []
   client.onmessage = event => {
     const message = JSON.parse(String(event.data))
     if (message.type === 'stop_accepted' || message.type === 'error') replies.push(message)
+    if (message.type === 'status' && message.state === 'thinking' && message.stopTurnId) turnIds.push(message.stopTurnId)
   }
   return {
-    client, replies,
+    client, replies, turnIds,
     async close() {
       client.close()
       await channel.stop(true)
@@ -999,6 +1021,78 @@ test('detached workers keep unread mail until a live SDK write, then deliver exa
     await h.waitFor(async () => (await h.leadNotifications()).length === 2, 'reconnected worker result')
     expect(h.requests.filter(req => req.prompt.includes('Read after reconnect'))).toHaveLength(1)
     expect(await readUnreadMessages('reader', h.teamName)).toHaveLength(0)
+  } finally { await h.cleanup() }
+}, 30_000)
+
+test.each(['live', 'restarted'])('a refused worker retry keeps the %s worker failure and unread instruction until SDK acceptance', async state => {
+  const { memberControl } = await import('./teamRuntimeControl.js')
+  const { readUnreadMessages } = await import('../../utils/teammateMailbox.js')
+  const h = await startHarness(['reader'])
+  try {
+    await h.waitFor(async () => (await h.leadNotifications()).length === 1, 'initial result')
+    h.replies.push(state === 'live' ? 'FIXTURE_ERROR:Credit balance is too low' : 'FIXTURE_CRASH')
+    await messageMember(h, 'reader', 'team-lead', 'Review')
+    await h.waitFor(async () => (await h.leadNotifications()).some(item => item.idleReason === 'failed'), 'failure')
+    const lastError = (await h.teamMember('reader'))?.lastError
+    expect(lastError).toBeTruthy()
+    let reconnect: (() => boolean) | undefined
+    const send = h.service.sendMessage.bind(h.service)
+    const sender = spyOn(h.service, 'sendMessage').mockImplementation((...args: Parameters<typeof send>) => {
+      if (args[0] === h.memberIds.reader) reconnect ??= h.detachSdk(args[0])
+      return send(...args)
+    })
+    try {
+      await messageMember(h, 'reader', 'user', 'Try the review again')
+      await h.waitFor(async () => !!reconnect &&
+        !memberControl((await h.teamMember('reader'))!).mailDelivery, 'refused reservation released')
+      expect(await h.teamMember('reader')).toMatchObject({ isActive: false, lastError })
+      expect(await readUnreadMessages('reader', h.teamName)).toMatchObject([{ text: 'Try the review again' }])
+    } finally {
+      sender.mockRestore()
+      reconnect?.()
+    }
+    await h.waitFor(async () => (await h.leadNotifications()).length === 3, 'accepted retry')
+    expect(h.memberRequests('reader').filter(item => item.prompt.includes('Try the review again'))).toHaveLength(1)
+    expect((await h.teamMember('reader'))?.lastError).toBeUndefined()
+  } finally { await h.cleanup() }
+}, 30_000)
+
+test('an offline automatic continuation reports failure without buffering the retry', async () => {
+  const runtime = await import('./teamPlanRuntime.js')
+  const { readUnreadMessages } = await import('../../utils/teammateMailbox.js')
+  runtime.setTeamRuntimeTimingForTests({ autoContinueDelaysMs: [40] })
+  const h = await startHarness(['reader'])
+  try {
+    await h.waitFor(async () => (await h.leadNotifications()).length === 1, 'initial result')
+    const release = h.holdReplies()
+    let reconnect: (() => boolean) | undefined
+    const writes: boolean[] = []
+    const send = h.service.sendMessage.bind(h.service)
+    const sender = spyOn(h.service, 'sendMessage').mockImplementation(async (...args: Parameters<typeof h.service.sendMessage>) => {
+      if (!args[1].includes('[Team runtime notice]')) return send(...args)
+      if (args[0] === h.memberIds.reader) reconnect = h.detachSdk(args[0])
+      const sent = await send(...args)
+      writes.push(sent)
+      return sent
+    })
+    try {
+      h.replies.push('FIXTURE_ERROR:API Error: 502 Bad Gateway')
+      await messageMember(h, 'reader', 'team-lead', 'Review')
+      await h.waitFor(async () => h.requests.length === 2 && !(await readUnreadMessages('reader', h.teamName)).length, 'mail receipt')
+      release()
+      await h.waitFor(() => writes.length > 0, 'offline continuation')
+      expect(writes).toEqual([false])
+      await h.waitFor(async () => (await h.leadNotifications()).some(item => item.idleReason === 'failed'), 'failure notice')
+      expect((await h.teamMember('reader'))?.autoRetry).toBeUndefined()
+      expect((await h.teamMember('reader'))?.isActive).toBe(false)
+    } finally {
+      release()
+      sender.mockRestore()
+      reconnect?.()
+    }
+    await runtime.noteLeadUserMessage(h.parentId)
+    await h.waitFor(() => h.leadRequests.some(item => item.prompt.includes('could not continue automatically')), 'lead sees failed retry')
+    expect(h.memberRequests('reader')).toHaveLength(2)
   } finally { await h.cleanup() }
 }, 30_000)
 
@@ -1587,6 +1681,147 @@ test.each(['busy', 'idle'])('an interrupted Stop write leaves %s legacy mail ava
   }
 }, 30_000)
 
+test('an offline lead keeps its wake notice until a current turn reaches the SDK', async () => {
+  const { noteLeadUserMessage } = await import('./teamPlanRuntime.js')
+  const h = await startHarness(['reader'])
+  try {
+    h.service.sendInterrupt(h.parentId)
+    await h.service.waitForTeamWorkersStopped(h.parentId)
+    const reconnect = h.detachSdk(h.parentId)
+    try { await noteLeadUserMessage(h.parentId) } finally { reconnect() }
+    const writes: boolean[] = []
+    let current = true
+    const send = h.service.sendMessage.bind(h.service)
+    const sender = spyOn(h.service, 'sendMessage').mockImplementation(async (...args: Parameters<typeof send>) => {
+      if (!writes.length) current = false
+      const sent = await send(...args)
+      writes.push(sent)
+      return sent
+    })
+    try {
+      await noteLeadUserMessage(h.parentId, () => current)
+      await noteLeadUserMessage(h.parentId)
+      await noteLeadUserMessage(h.parentId)
+      expect(writes).toEqual([false, true])
+      await h.waitFor(() => h.leadRequests.some(request => request.prompt.includes("The user's Stop")), 'accepted notice')
+    } finally { sender.mockRestore() }
+  } finally { await h.cleanup() }
+}, 30_000)
+
+test('a failed launch without workers checks the user turn after lookup and at the SDK write', async () => {
+  const runtime = await import('./teamPlanRuntime.js')
+  const { readTeamPlan, mutateTeamPlan } = await import('../../utils/swarm/teamPlanStore.js')
+  const h = await startHarness(['reader'])
+  try {
+    await h.waitFor(async () => (await h.leadNotifications()).length === 1, 'initial result')
+    await runtime.stopTeamPlanRuntime(h.planId)
+    const plan = (await readTeamPlan(h.teamName))!
+    await mutateTeamPlan(h.teamName, { ...plan, expectedRevision: plan.revision }, current => ({
+      ...current, state: 'launch_failed', launch: { status: 'failed', error: 'fixture launch refused' },
+    }))
+    let current = true
+    let stopAtWrite = false
+    const writes: boolean[] = []
+    const send = h.service.sendMessage.bind(h.service)
+    const sender = spyOn(h.service, 'sendMessage').mockImplementation(async (...args: Parameters<typeof send>) => {
+      if (stopAtWrite) current = false
+      const sent = await send(...args)
+      writes.push(sent)
+      return sent
+    })
+    try {
+      const note = () => runtime.noteLeadUserMessage(h.parentId, () => current)
+      const pending = note()
+      current = false
+      await pending
+      expect(writes).toEqual([])
+      current = true
+      stopAtWrite = true
+      await note()
+      expect(writes).toEqual([false])
+      current = true
+      stopAtWrite = false
+      const reconnect = h.detachSdk(h.parentId)
+      try { await note() } finally { reconnect() }
+      await note()
+      await note()
+      expect(writes).toEqual([false, false, true])
+      await h.waitFor(() => h.leadRequests.some(request => request.prompt.includes('fixture launch refused')), 'fresh notice')
+    } finally { sender.mockRestore() }
+  } finally { await h.cleanup() }
+}, 30_000)
+
+test('WS Stop and a replacement turn revoke late launch notices before the SDK write', async () => {
+  const runtime = await import('./teamPlanRuntime.js')
+  const { readTeamPlan, mutateTeamPlan } = await import('../../utils/swarm/teamPlanStore.js')
+  const { sessionService } = await import('./sessionService.js')
+  const repliesHeld = Promise.withResolvers<void>()
+  const h = await startHarness(['reader'], { followupLeadReply: repliesHeld.promise })
+  const { client, replies, turnIds, close } = await openStopClient(h.parentId)
+  const title = spyOn(sessionService, 'getCustomTitle').mockResolvedValue('Team launch')
+  const notices = [Promise.withResolvers<void>(), Promise.withResolvers<void>()]
+  const replacement = Promise.withResolvers<void>()
+  const writes: boolean[] = []
+  let attempts = 0
+  let replacing = false
+  const send = h.service.sendMessage.bind(h.service)
+  const sender = spyOn(h.service, 'sendMessage').mockImplementation(async (...args: Parameters<typeof h.service.sendMessage>) => {
+    if (args[0] !== h.parentId) return send(...args)
+    if (args[1] === 'Replacement turn') {
+      // The new turn owns the socket while the previous notice is still reserved.
+      replacing = true
+      await replacement.promise
+    }
+    if (!args[3]?.synthetic || !args[1].includes('fixture launch refused')) return send(...args)
+    const pending = notices[attempts++]
+    if (pending) await pending.promise
+    const sent = await send(...args)
+    writes.push(sent)
+    return sent
+  })
+  try {
+    await h.waitFor(() => client.readyState === WebSocket.OPEN &&
+      h.service.getRecentSdkMessages(h.parentId).some(message => message.type === 'result'), 'lead launch result')
+    await runtime.stopTeamPlanRuntime(h.planId)
+    const plan = (await readTeamPlan(h.teamName))!
+    await mutateTeamPlan(h.teamName, { ...plan, expectedRevision: plan.revision }, current => ({
+      ...current, state: 'launch_failed', launch: { status: 'failed', error: 'fixture launch refused' },
+    }))
+    const speak = (content: string) => client.send(JSON.stringify({ type: 'user_message', content }))
+    speak('First turn')
+    await h.waitFor(() => attempts === 1 && turnIds.length > 0, 'first notice pending')
+    client.send(JSON.stringify({ type: 'stop_generation', target: { sessionId: h.parentId, turnId: turnIds[0] } }))
+    await h.waitFor(() => replies.length > 0, 'targeted Stop')
+    expect(replies).toEqual([{ type: 'stop_accepted' }])
+    notices[0]!.resolve()
+    await h.waitFor(() => writes.length === 1, 'stopped notice settled')
+    expect(writes).toEqual([false])
+
+    speak('Second turn')
+    await h.waitFor(() => attempts === 2, 'second notice pending')
+    speak('Replacement turn')
+    await h.waitFor(() => replacing, 'replacement owns the turn')
+    notices[1]!.resolve()
+    await h.waitFor(() => writes.length === 2, 'displaced notice settled')
+    expect(writes).toEqual([false, false])
+    replacement.resolve()
+    await h.waitFor(() => h.leadRequests.some(item => item.prompt.includes('fixture launch refused')) &&
+      h.leadRequests.some(item => item.prompt.includes('Replacement turn')), 'replacement and current notice delivered')
+    expect(writes).toEqual([false, false, true])
+    expect(h.leadRequests.filter(item => item.prompt.includes('fixture launch refused'))).toHaveLength(1)
+    expect(h.leadRequests.some(item => item.prompt.includes('Replacement turn'))).toBe(true)
+    expect(replies).toEqual([{ type: 'stop_accepted' }])
+  } finally {
+    for (const notice of notices) notice.resolve()
+    replacement.resolve()
+    repliesHeld.resolve()
+    sender.mockRestore()
+    title.mockRestore()
+    await close()
+    await h.cleanup()
+  }
+}, 30_000)
+
 test.each(['plan lookup', 'notice delivery'])('Stop during %s revokes a pending lead message', async phase => {
   const runtime = await import('./teamPlanRuntime.js')
   const h = await startHarness(['reader'])
@@ -1865,6 +2100,27 @@ test("after a Stop, the lead's next message tells it which members stopped and h
   } finally {
     await h.cleanup()
   }
+}, 30_000)
+
+test('a rejected wake notice waits for the next user message but an uncertain one stays consumed', async () => {
+  const { noteLeadUserMessage } = await import('./teamPlanRuntime.js')
+  const h = await startHarness(['reader'])
+  try {
+    await h.waitFor(async () => (await h.leadNotifications()).length === 1, 'initial result')
+    h.service.sendInterrupt(h.parentId)
+    await h.service.waitForTeamWorkersStopped(h.parentId)
+    const rejected = spyOn(h.service, 'sendMessage').mockResolvedValue(false)
+    try {
+      await noteLeadUserMessage(h.parentId)
+      expect(rejected).toHaveBeenCalledTimes(1)
+    } finally { rejected.mockRestore() }
+    const uncertain = spyOn(h.service, 'sendMessage').mockRejectedValue(new Error('connection closed after write'))
+    try {
+      await expect(noteLeadUserMessage(h.parentId)).rejects.toThrow('connection closed after write')
+      expect(uncertain).toHaveBeenCalledTimes(1)
+    } finally { uncertain.mockRestore() }
+    expect(await userMessagesLead(h)).toEqual([])
+  } finally { await h.cleanup() }
 }, 30_000)
 
 test("after any failure, the user's next message tells the lead which members to wake, once per failure", async () => {
@@ -2147,6 +2403,72 @@ test("after a server restart, the user's next message tells the lead which membe
   } finally {
     await h.cleanup()
   }
+}, 30_000)
+
+test.each(['active', 'retired'])('the first lead input joins cold recovery once for the %s team', async state => {
+  const runtime = await import('./teamPlanRuntime.js')
+  const { migrationMaintenance } = await import('../migrationMaintenance.js')
+  const { ProviderService } = await import('./providerService.js')
+  const mailbox = await import('../../utils/teammateMailbox.js')
+  const h = await startHarness(['reader'])
+  try {
+    await h.waitFor(async () => (await h.leadNotifications()).length === 1, 'initial result')
+    h.service.sendInterrupt(h.parentId)
+    await h.service.waitForTeamWorkersStopped(h.parentId)
+    await h.service.stopSessionAndWait(h.parentId)
+    runtime.forgetTeamPlanRuntimesForTests()
+    const gate = Promise.withResolvers<void>()
+    const read = mailbox.readUnreadMessages
+    let restoring = false
+    const blocked = spyOn(mailbox, 'readUnreadMessages').mockImplementation(async (name, team) => {
+      if (!restoring && team === h.teamName && name === 'reader') {
+        restoring = true
+        await gate.promise
+      }
+      return read(name, team)
+    })
+    const send = spyOn(h.service, 'sendMessage')
+    const control = spyOn(h.service, 'requestControl')
+    try {
+      await h.service.startSession(h.parentId, home, `ws://127.0.0.1:${ProviderService.getServerPort()}/sdk/${h.parentId}?token=cold`, {
+        providerId: h.providerId, model: 'cheap',
+      })
+      await h.waitFor(() => restoring, 'cold mailbox read')
+      expect(await h.service.sendMessage(h.parentId, 'Continue the review')).toBe(true)
+      let current = true
+      const first = runtime.noteLeadUserMessage(h.parentId, () => current)
+      const next = runtime.noteLeadUserMessage(h.parentId, () => current)
+      if (state === 'retired') {
+        // The plan page recovered first. Session teardown then retired that owner.
+        expect((await planRequest(h)).plan.state).toBe('running')
+        current = false
+        await runtime.stopTeamPlanRuntimesForParent(h.parentId)
+      }
+      gate.resolve()
+      await Promise.all([first, next, migrationMaintenance.drain()])
+      if (state === 'retired') {
+        expect(runtime.isTeamPlanRuntimeActive(h.planId)).toBe(false)
+        expect(control.mock.calls.filter(([, request]) => request.subtype === 'team_runtime_snapshot')).toHaveLength(0)
+        expect(send.mock.calls.filter(([, text]) => text.includes("The user's Stop"))).toHaveLength(0)
+        return
+      }
+      expect(control.mock.calls.filter(([, request]) => request.subtype === 'team_runtime_snapshot')).toHaveLength(1)
+      expect(send.mock.calls.filter(([id, text]) => id === h.parentId && text.includes("The user's Stop"))).toHaveLength(1)
+      expect(h.memberRequests('reader')).toHaveLength(1)
+      await messageMember(h, 'reader', 'team-lead', 'Continue after the restart')
+      await h.waitFor(async () => (await h.leadNotifications()).length === 2, 'authorized instruction')
+      expect(h.memberRequests('reader').slice(1)).toMatchObject([{ resumed: h.memberIds.reader, prompt: expect.stringContaining('Continue after the restart') }])
+      await runtime.stopTeamPlanRuntime(h.planId)
+      await runtime.noteLeadUserMessage(h.parentId)
+      expect(runtime.isTeamPlanRuntimeActive(h.planId)).toBe(false)
+    } finally {
+      gate.resolve()
+      blocked.mockRestore()
+      send.mockRestore()
+      control.mockRestore()
+      await migrationMaintenance.drain()
+    }
+  } finally { await h.cleanup() }
 }, 30_000)
 
 test('after a server restart the next lead start re-owns the team and restores its roster', async () => {

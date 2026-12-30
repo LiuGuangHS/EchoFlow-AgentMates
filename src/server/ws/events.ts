@@ -39,6 +39,8 @@ export type ClientMessage =
       type: 'permission_response'
       requestId: string
       requestInstanceId?: string
+      /** One client submission to this approval, independent of the attachment upload. */
+      inputAttemptId?: string
       allowed: boolean
       rule?: string
       updatedInput?: Record<string, unknown>
@@ -56,6 +58,7 @@ export type ClientMessage =
   | {
       type: 'computer_use_permission_response'
       requestId: string
+      inputAttemptId?: string
       response: ComputerUsePermissionResponse
     }
   | { type: 'set_permission_mode'; mode: PermissionMode }
@@ -117,7 +120,7 @@ export type RuntimeTurnMessage = {
 
 export type ServerMessage =
   | RuntimeTurnMessage
-  | { type: 'connected'; sessionId: string; stopTurnId?: string | null; teamStopApproval?: boolean }
+  | { type: 'connected'; sessionId: string; stopTurnId?: string | null; teamStopApproval?: boolean; inputAttemptIds?: boolean }
   | { type: 'stop_accepted' }
   | { type: 'antigravity_session'; state: 'available' | 'active' | 'resume' | 'failed'; modelId?: string; repositoryLaunch?: boolean; workDir?: string; image?: boolean; localSkills?: boolean; snapshot?: RuntimeSnapshot; canConfigure?: boolean; configStatus?: 'applied' | 'deferred' | 'failed' }
   | { type: 'native_agent_session'; state: 'available' | 'active' | 'resume' | 'failed'; providerId?: string; modelId?: string; workDir?: string; pendingMessageUuid?: string; reason?: 'unavailable' | 'provider' | 'binding' | 'startup' | 'history'; repositoryLaunch?: boolean }
@@ -147,6 +150,8 @@ export type ServerMessage =
       requestInstanceId?: string
       /** Submission is blocked while delivery or the owner is uncertain. */
       submitting?: boolean
+      /** Confirmed refusals for this still-pending plan, including coalesced decisions. */
+      rejectedInputAttemptIds?: string[]
       toolName: string
       toolUseId?: string
       parentToolUseId?: string
@@ -217,7 +222,7 @@ export type ServerMessage =
   // 期间没有任何增量输出，前端据此显示"慢速模式"轻提示而不是裸转圈。
   | { type: 'streaming_fallback'; cause: StreamingFallbackCause }
   // Only a definite rejection makes a submitted decision safe to retry.
-  | { type: 'error'; message: string; code: string; clientMessageId?: string; guideId?: string; replyAnchor?: string | null; retryable?: boolean; businessErrorCode?: string; requestId?: string; requestInstanceId?: string; permissionType?: 'tool' | 'computer_use'; approvalOutcome?: 'rejected' | 'uncertain'; attachmentAttemptId?: string }
+  | { type: 'error'; message: string; code: string; clientMessageId?: string; guideId?: string; replyAnchor?: string | null; retryable?: boolean; businessErrorCode?: string; requestId?: string; requestInstanceId?: string; permissionType?: 'tool' | 'computer_use'; approvalOutcome?: 'rejected' | 'uncertain'; inputAttemptId?: string; rejectedInputAttemptIds?: string[]; attachmentAttemptId?: string }
   | { type: 'background_task_stop_failed'; taskId: string; message: string }
   | { type: 'system_notification'; subtype: string; message?: string; data?: unknown }
   | { type: 'pong' }

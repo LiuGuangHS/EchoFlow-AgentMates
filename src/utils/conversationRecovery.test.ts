@@ -1,15 +1,147 @@
-import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { afterAll, beforeAll, describe, expect, spyOn, test } from 'bun:test'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import {
+  PLAN_EXECUTION_CONTINUE_MESSAGE,
+  PLAN_REJECTION_MESSAGE,
+  PLAN_REJECTION_WITH_REASON_PREFIX,
+} from '../constants/messages.js'
 import type { Message } from '../types/message.js'
 import {
   deserializeMessages,
   deserializeMessagesWithInterruptDetection,
   loadConversationForResume,
+  loadMessagesFromJsonlPath,
   ResumeMessageNotFoundError,
 } from './conversationRecovery.js'
-import { createAssistantMessage, createUserMessage, normalizeMessagesForAPI } from './messages.js'
+import {
+  createAssistantMessage,
+  createUserInterruptionMessage,
+  createUserMessage,
+  NO_RESPONSE_REQUESTED,
+  normalizeMessagesForAPI,
+} from './messages.js'
+
+describe('plan execution recovery', () => {
+  const request = createUserMessage({ content: 'Plan this change.' })
+  const exit = createAssistantMessage({
+    content: [{ type: 'tool_use', id: 'exit', name: 'ExitPlanMode', input: { plan: 'Fixture' } }],
+  })
+  const desktopExit = { ...exit, entrypoint: 'claude-desktop' }
+  const approved = createUserMessage({
+    content: [{ type: 'tool_result', tool_use_id: 'exit', content: 'User has approved your plan.' }],
+  })
+  const interrupted = [
+    request, exit, approved, createUserInterruptionMessage({ toolUse: true }),
+    createAssistantMessage({ content: NO_RESPONSE_REQUESTED }),
+  ]
+  const execution = createUserMessage({
+    content: [{ type: 'text', text: PLAN_EXECUTION_CONTINUE_MESSAGE }],
+    origin: { kind: 'channel', server: 'plan-execution' },
+  })
+  const tool = createAssistantMessage({
+    content: [{ type: 'tool_use', id: 'edit', name: 'Edit', input: {} }],
+  })
+  const result = createUserMessage({
+    content: [{ type: 'tool_result', tool_use_id: 'edit', content: 'done' }],
+  })
+
+  test.each([
+    ['desktop exit with unknown outcome', [request, desktopExit]],
+    ['desktop approval before the follow-up', [request, desktopExit, approved]],
+    ['marked prompt', [execution]],
+    ['marked turn after a tool result', [execution, tool, result]],
+    ['legacy text after a pending plan exit', [request, exit, createUserMessage({ content: PLAN_EXECUTION_CONTINUE_MESSAGE })]],
+    ['legacy blocks after a restart', [...interrupted, createUserMessage({ content: execution.message.content }), tool, result]],
+  ] as const)('keeps %s without reissuing it', (_name, history) => {
+    const restored = deserializeMessagesWithInterruptDetection([...history])
+    expect(restored.turnInterruptionState).toEqual({ kind: 'none' })
+    const users = (messages: readonly Message[]) => messages.filter(m => m.type === 'user').map(m => m.uuid)
+    expect(users(restored.messages)).toEqual(users(history))
+  })
+
+  test('resumes identical human text independently of an older plan', () => {
+    const human = createUserMessage({ content: execution.message.content, origin: { kind: 'human' } })
+    const sameText = createUserMessage({ content: PLAN_EXECUTION_CONTINUE_MESSAGE })
+    const done = createAssistantMessage({ content: 'Finished.' })
+    for (const history of [[sameText], [...interrupted, human], [request, desktopExit, approved, done, sameText]]) {
+      const restored = deserializeMessagesWithInterruptDetection(history)
+      expect(restored.turnInterruptionState).toMatchObject({
+        kind: 'interrupted_prompt', message: { uuid: history.at(-1)!.uuid },
+      })
+    }
+  })
+
+  test('keeps a keyboard follow-up after reopening a desktop plan in the CLI', () => {
+    const keyboard = { ...createUserMessage({ content: PLAN_EXECUTION_CONTINUE_MESSAGE }), entrypoint: 'cli' }
+    const restored = deserializeMessagesWithInterruptDetection([request, desktopExit, approved, keyboard])
+    expect(restored.turnInterruptionState).toMatchObject({
+      kind: 'interrupted_prompt', message: { uuid: keyboard.uuid },
+    })
+  })
+
+  test('resumes a later human turn even when a tool returns the plan text', () => {
+    const echo = createUserMessage({
+      content: [{ type: 'tool_result', tool_use_id: 'edit', content: PLAN_EXECUTION_CONTINUE_MESSAGE }],
+    })
+    const restored = deserializeMessagesWithInterruptDetection([execution, request, tool, echo])
+    expect(restored.turnInterruptionState).toMatchObject({ kind: 'interrupted_prompt', message: { isMeta: true } })
+  })
+
+  function denial(content: string, id = 'exit', isError = true) {
+    return createUserMessage({
+      content: [{ type: 'tool_result', tool_use_id: id, content, is_error: isError }],
+      toolUseResult: `Error: ${content}`,
+      sourceToolAssistantUUID: desktopExit.uuid,
+    })
+  }
+
+  test('a matching plan denial resumes planning after the rejected tool result', () => {
+    const rejected = denial(PLAN_REJECTION_MESSAGE)
+    const restored = deserializeMessagesWithInterruptDetection([request, desktopExit, rejected])
+    expect(restored.turnInterruptionState).toMatchObject({
+      kind: 'interrupted_prompt',
+      message: {
+        isMeta: true,
+        message: { content: [{ type: 'text', text: 'Continue from where you left off.' }] },
+      },
+    })
+    expect(restored.messages.filter(m => m.uuid === rejected.uuid)).toHaveLength(1)
+  })
+
+  test('a plan denial with feedback allows an unmarked human follow-up with identical text', () => {
+    const rejected = denial(`${PLAN_REJECTION_WITH_REASON_PREFIX}Revise the scope.`)
+    const human = createUserMessage({ content: PLAN_EXECUTION_CONTINUE_MESSAGE })
+    const restored = deserializeMessagesWithInterruptDetection([request, desktopExit, rejected, human])
+    expect(restored.turnInterruptionState).toMatchObject({
+      kind: 'interrupted_prompt', message: { uuid: human.uuid },
+    })
+  })
+
+  test('a Stop after a plan denial never requeues the interruption as human input', () => {
+    const stopped = createUserInterruptionMessage({ toolUse: true })
+    const restored = deserializeMessagesWithInterruptDetection([
+      request, desktopExit, denial(PLAN_REJECTION_MESSAGE), stopped,
+    ])
+    expect(restored.turnInterruptionState).toEqual({ kind: 'none' })
+    expect(restored.messages.some(m => m.uuid === stopped.uuid)).toBe(true)
+  })
+
+  test('ambiguous plan denial evidence keeps automatic recovery blocked', () => {
+    for (const receipts of [
+      [denial('Tool execution failed')],
+      [denial(PLAN_REJECTION_MESSAGE, 'other')],
+      [denial(PLAN_REJECTION_MESSAGE, 'exit', false)],
+      [approved, denial(PLAN_REJECTION_MESSAGE)],
+    ]) {
+      const restored = deserializeMessagesWithInterruptDetection([request, desktopExit, ...receipts])
+      expect(restored.turnInterruptionState).toEqual({ kind: 'none' })
+    }
+    const nested = deserializeMessagesWithInterruptDetection([execution, desktopExit, denial(PLAN_REJECTION_MESSAGE)])
+    expect(nested.turnInterruptionState).toEqual({ kind: 'none' })
+  })
+})
 
 describe('scheduled turn recovery', () => {
   const prompt = createUserMessage({ content: 'scheduled check' })
@@ -263,6 +395,54 @@ describe('loadConversationForResume resumeSessionAt', () => {
 
   const load = (resumeSessionAt?: string) =>
     loadConversationForResume(sessionId, transcript, { resumeSessionAt })
+
+  test.each([false, true])('rejects a main reply rooted in a sidechain on JSONL resume (prune=%p)', async prune => {
+    const flags = await import('../services/analytics/growthbook.js')
+    const path = join(dir, 'sidechain-parent.jsonl')
+    const prompt = createUserMessage({ content: 'worker input' })
+    const reply = createAssistantMessage({ content: 'mislabelled reply' })
+    const worker = createUserMessage({ content: 'worker continuation' })
+    const bytes = [
+      { ...prompt, parentUuid: null, isSidechain: true },
+      { ...reply, parentUuid: prompt.uuid, isSidechain: false },
+      { ...worker, parentUuid: reply.uuid, isSidechain: true },
+    ].map(row => JSON.stringify({ ...row, sessionId })).join('\n') + '\n'
+    await writeFile(path, bytes)
+
+    using feature = spyOn(flags, 'getFeatureValue_CACHED_MAY_BE_STALE').mockReturnValueOnce(prune)
+    expect(await loadMessagesFromJsonlPath(path)).toEqual({ messages: [], sessionId: undefined })
+    expect(feature.mock.calls[0]).toEqual(['tengu_pebble_leaf_prune', false])
+    feature.mockClear().mockReturnValueOnce(prune)
+    await expect(loadConversationForResume(sessionId, path, { resumeSessionAt: reply.uuid }))
+      .rejects.toBeInstanceOf(ResumeMessageNotFoundError)
+    expect(feature.mock.calls[0]).toEqual(['tengu_pebble_leaf_prune', false])
+    expect(await readFile(path, 'utf8')).toBe(bytes)
+  })
+
+  test('plan whitespace response keeps the last human input separate on cold resume', async () => {
+    const execution = createUserMessage({
+      content: [{ type: 'text', text: PLAN_EXECUTION_CONTINUE_MESSAGE }],
+      origin: { kind: 'channel', server: 'plan-execution' },
+    })
+    const blank = createAssistantMessage({ content: '\n\n' })
+    const human = createUserMessage({ content: [{ type: 'text', text: 'Review only.' }] })
+    const chain = [execution, blank, human]
+    const rows = chain.map((message, index) => JSON.stringify({
+      ...message, sessionId, cwd: dir, entrypoint: 'claude-desktop', isSidechain: false,
+      parentUuid: chain[index - 1]?.uuid ?? null,
+    }))
+    const path = join(dir, 'plan-whitespace.jsonl')
+    await writeFile(path, rows.join('\n') + '\n')
+
+    const restored = await loadConversationForResume(sessionId, path)
+    expect(restored?.turnInterruptionState).toMatchObject({
+      kind: 'interrupted_prompt', message: { uuid: human.uuid, message: human.message },
+    })
+    expect(restored?.messages.filter(m => m.type === 'user').map(m => m.uuid))
+      .toEqual([execution.uuid, human.uuid])
+    expect(restored?.messages[0]).toMatchObject({ origin: execution.origin, message: execution.message })
+    expect(restored?.messages.some(m => m.uuid === blank.uuid)).toBe(false)
+  })
 
   test('without a boundary the whole chain is resumed', async () => {
     const result = await load()
