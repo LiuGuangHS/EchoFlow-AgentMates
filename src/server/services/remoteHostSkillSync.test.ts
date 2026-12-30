@@ -285,7 +285,7 @@ test('startup retains a replacement with an unexpected original beside the refer
   expect(existsSync(marker)).toBe(true)
 })
 
-test('a fresh process recovers a killed replacement without overwriting an external edit', async () => {
+async function replacementFixture() {
   const [item] = await exportSkillBundle('example', true, signal)
   const config = join(home, 'remote')
   process.env.CLAUDE_CONFIG_DIR = config
@@ -370,12 +370,21 @@ test('a fresh process recovers a killed replacement without overwriting an exter
       return output.trim()
     }
   }
+  return { run, document, storage, backup, original }
+}
+
+test('a fresh process recovers a killed replacement even when the writer PID is reused', async () => {
+  const { run, document, storage } = await replacementFixture()
   for (const mode of ['recover', 'recover-with-reused-pid'] as const) {
     await run('kill')
     expect(await run(mode)).toBe('ready')
     expect(readFileSync(document, 'utf8')).toBe('original')
     expect(readdirSync(storage)).toEqual([])
   }
+}, 30000)
+
+test('a fresh process recovers a replacement after a busy destination blocks rollback', async () => {
+  const { run, document, storage, backup } = await replacementFixture()
   // Both publishing and restoring the original fail while the destination
   // is busy. A new process must still be able to find the displaced skill.
   expect(await run('busy')).toBe('failed')
@@ -385,6 +394,10 @@ test('a fresh process recovers a killed replacement without overwriting an exter
   expect(await run('recover')).toBe('ready')
   expect(readFileSync(document, 'utf8')).toBe('original')
   expect(readdirSync(storage)).toEqual([])
+}, 30000)
+
+test('a fresh process recovers a killed replacement without overwriting an external edit', async () => {
+  const { run, document, storage, backup, original } = await replacementFixture()
   mkdirSync(backup, { recursive: true })
   writeFileSync(join(backup, 'SKILL.md'), 'original')
   await run('kill')
@@ -402,6 +415,11 @@ test('a fresh process recovers a killed replacement without overwriting an exter
   expect(readFileSync(document, 'utf8')).toBe('# Example')
   expect(await run('recover')).toBe('added')
   expect(readdirSync(storage)).toEqual(['example-' + original.data.version])
+}, 30000)
+
+test('replacement retries preserve the existing backup after a busy destination or revoked grant', async () => {
+  const { run, document, storage, backup, original } = await replacementFixture()
+  cpSync(target, backup, { recursive: true })
   for (const mode of ['retry', 'revoke'] as const) {
     rmSync(target, { recursive: true })
     cpSync(backup, target, { recursive: true })
