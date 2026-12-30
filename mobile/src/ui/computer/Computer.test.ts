@@ -96,6 +96,10 @@ test.each(['@phone', 'lan', 'remote'])('同设备权限和代答回通用，定�
     })
     page.render()
     await tick()
+    if (host.id !== '@phone') {
+      assert.equal(row('运行状态'), undefined)
+      assert.ok(!reads.includes('/api/status'))
+    }
     for (const title of ['权限', '提问没人回，AI 代答', '定时任务', '后台活动']) {
       assert.ok(!row(title).disabled)
       row(title).onPress()
@@ -177,6 +181,121 @@ test('此手机复用设备设置，定时任务摘要、跳转和写入都指�
     app.phoneInstance = 'second'
     assert.notEqual(Computer().key, previous)
     choices.dispose()
+    page.dispose()
+  `)
+})
+
+const phoneRuntime = "route.host = '@phone'\n" + setup + `
+  const { ApiClient } = require('./src/core/client')
+  app.registry.selectedId = host.id
+  const requests = []
+  const receipt = { status: 'ok', instanceId: 'first', version: '1.2.3', uptime: 3921999, rssBytes: 48 * 1024 * 1024 }
+  function connect(instanceId, result) {
+    connection.client = new ApiClient(host, 'fixture-bearer', {
+      localInstanceId: instanceId,
+      async fetch(url, init) {
+        const path = new URL(url).pathname
+        if (path !== '/api/status') return Response.json(await client.get(path))
+        requests.push({ url, init })
+        const reply = await result
+        return reply instanceof Response ? reply : Response.json(reply)
+      },
+    })
+  }
+`
+
+test('本机核心只读已校验实例的状态快照，按毫秒和字节显示时长与进程内存', () => {
+  phoneScreen(phoneRuntime + `
+    connect('first', { ...receipt, configDir: '/hidden/config', message: 'private command', token: 'private token' })
+    assert.equal(row('运行状态').value, '核实中…')
+    await tick()
+    assert.equal(row('运行状态').value, '运行中')
+    assert.equal(row('核心版本').value, '1.2.3')
+    assert.equal(row('已运行').value, '1:05:21')
+    assert.equal(row('进程内存（RSS）').value, '48 MB')
+    for (const title of ['运行状态', '核心版本', '已运行', '进程内存（RSS）']) {
+      assert.equal(row(title).onPress, undefined)
+    }
+    assert.doesNotMatch(JSON.stringify(page.render()), /hidden|private command|private token|fixture-bearer|first/)
+    assert.equal(requests.length, 1)
+    assert.equal(requests[0].url, host.url + '/api/status')
+    assert.equal(requests[0].init.method, 'GET')
+    assert.equal(requests[0].init.headers.Authorization, 'Bearer fixture-bearer')
+    assert.ok(!reads.includes('/api/status/diagnostics'))
+    assert.deepEqual(writes, [])
+    page.dispose()
+  `)
+})
+
+test('本机核心兼容旧回执，过滤开发占位、异常版本和无效度量', () => {
+  phoneScreen(phoneRuntime + `
+    connect('first', { status: 'ok', instanceId: 'first', uptime: 0 })
+    page.render()
+    await tick()
+    assert.equal(row('运行状态').value, '运行中')
+    assert.equal(row('已运行').value, '0:00')
+    assert.equal(row('进程内存（RSS）').value, '未提供')
+    assert.equal(row('核心版本').value, '无法核实')
+    for (const version of [
+      '999.0.0-local', 'unknown', '0.0.0', '1.02.3', '1.2.3+secret',
+      '1.2.3 /hidden', '1'.repeat(100) + '.2.3', ['1.2.3'],
+    ]) {
+      connect('first', { ...receipt, version, uptime: -1, rssBytes: '1024' })
+      page.render()
+      await tick()
+      assert.equal(row('运行状态').value, '运行中')
+      assert.equal(row('核心版本').value, '无法核实')
+      assert.equal(row('已运行').value, '未提供')
+      assert.equal(row('进程内存（RSS）').value, '未提供')
+    }
+    page.dispose()
+  `)
+})
+
+test('本机核心拒绝旧实例、未绑定客户端和失败回执，断开或切换设备立即清除', () => {
+  phoneScreen(phoneRuntime + `
+    let finish
+    connect('first', new Promise(resolve => { finish = resolve }))
+    page.render()
+    app.phoneInstance = 'second'
+    connect('second', { ...receipt, instanceId: 'second', version: '2.0.1' })
+    page.render()
+    await tick()
+    assert.ok(requests[0].init.signal.aborted)
+    finish(receipt)
+    await tick()
+    assert.equal(row('核心版本').value, '2.0.1')
+    app.registry.selectedId = 'desk'
+    assert.equal(row('运行状态'), undefined)
+    assert.equal(requests.length, 2)
+    app.registry.selectedId = host.id
+    assert.equal(row('运行状态').value, '核实中…')
+    await tick()
+    assert.equal(row('核心版本').value, '2.0.1')
+    connection.client = null
+    assert.equal(row('核心版本'), undefined)
+    for (const id of ['first', undefined]) {
+      connect(id, receipt)
+      page.render()
+      await tick()
+      assert.equal(row('运行状态').value, '无法核实')
+      assert.equal(row('核心版本'), undefined)
+    }
+    assert.equal(requests.length, 3)
+    for (const reply of [
+      receipt, { ...receipt, instanceId: 'second', status: 'error' },
+      Response.json({ message: 'private failure /hidden' }, { status: 401 }),
+    ]) {
+      connect('second', reply)
+      page.render()
+      await tick()
+      assert.equal(row('运行状态').value, '无法核实')
+      assert.equal(row('核心版本'), undefined)
+      assert.equal(row('已运行'), undefined)
+      assert.equal(row('进程内存（RSS）'), undefined)
+      assert.equal(row('模型').value, '测试模型')
+      assert.doesNotMatch(JSON.stringify(page.render()), /private failure|hidden/)
+    }
     page.dispose()
   `)
 })
@@ -571,6 +690,12 @@ test('H5 的电脑列表回首页，设备设置保留地址且隐藏切换和�
     assert.ok(row('地址'))
     assert.equal(find(page.render(), 'DangerRowButton'), undefined)
     assert.doesNotMatch(JSON.stringify(page.render()), /切换电脑|从这台手机移除/)
+    assert.equal(row('运行状态'), undefined)
+    assert.ok(!reads.includes('/api/status'))
+    assert.match(JSON.stringify(page.render()), /在浏览器中点「模型」，可从电脑已配置的服务商中选择。要添加、编辑服务商或更换 API Key，请在电脑上操作。/)
+    require('expo-router').router.push = target => navigation.push(target)
+    row('模型').onPress()
+    assert.deepEqual(navigation, [{ pathname: '/models', params: { host: 'desk' } }])
     page.dispose()
   `)
 })

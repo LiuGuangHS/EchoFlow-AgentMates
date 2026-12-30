@@ -6,6 +6,8 @@ import { radius, type } from '../palette'
 import { useApp } from '../../state/AppContext'
 import { isH5 } from '../../state/h5'
 import type { ApiClient } from '../../core/client'
+import { formatBytes } from '../../core/changesView'
+import { formatDuration } from '../../core/dashboard'
 import { phoneId } from '../../core/localRuntime'
 import type { Host, PermissionMode } from '../../core/types'
 import {
@@ -55,8 +57,10 @@ export function DeviceSettings({
 }: PropsWithChildren<DeviceProps & { status?: ReturnType<typeof computerStatus>; pairedOnline?: boolean }>) {
   const colors = useColors()
   const local = host.id === phoneId
-  const { phoneProject } = useApp()
-  const { values, patch } = useComputerValues(client)
+  const { phoneProject, phoneInstance, registry } = useApp()
+  const activeInstance = local && !isH5 && registry.selectedId === phoneId && client?.host.id === phoneId && !error
+    ? phoneInstance : undefined
+  const { values, patch, runtime } = useComputerValues(client, activeInstance)
   const [permissionOpen, setPermissionOpen] = useState(false)
   const [autoOpen, setAutoOpen] = useState(false)
 
@@ -181,7 +185,9 @@ export function DeviceSettings({
         {pairedOnline && (
           <Footnote>{connected
             ? '点「模型」可添加、编辑或切换服务商，也可更换 API Key。已保存的密钥不会显示。'
-            : '点「模型」可切换电脑上已配置的服务商。要添加、编辑服务商或更换 API Key，请在电脑上操作。'}
+            : isH5
+              ? '在浏览器中点「模型」，可从电脑已配置的服务商中选择。要添加、编辑服务商或更换 API Key，请在电脑上操作。'
+              : '点「模型」可切换电脑上已配置的服务商。要添加、编辑服务商或更换 API Key，请在电脑上操作。'}
           </Footnote>
         )}
 
@@ -218,6 +224,30 @@ export function DeviceSettings({
           />
         </Group>
 
+        {activeInstance && (
+          <>
+            <SectionHeader title="本机核心" />
+            <Group>
+              <SettingRow
+                title="运行状态"
+                value={runtime === undefined ? '核实中…' : runtime ? '运行中' : '无法核实'}
+              />
+              {runtime && (
+                <>
+                  <Separator />
+                  <SettingRow title="核心版本" value={runtime.version ?? '无法核实'} />
+                  <Separator />
+                  <SettingRow
+                    title="已运行"
+                    value={runtime.uptime === undefined ? '未提供' : formatDuration(runtime.uptime / 1000)}
+                  />
+                  <Separator />
+                  <SettingRow title="进程内存（RSS）" value={formatBytes(runtime.rssBytes) || '未提供'} />
+                </>
+              )}
+            </Group>
+          </>
+        )}
         {local && phoneProject && (
           <>
             <SectionHeader title="本机项目目录" />

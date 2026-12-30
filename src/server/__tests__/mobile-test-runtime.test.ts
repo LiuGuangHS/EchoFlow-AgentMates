@@ -8,6 +8,7 @@ import { resolveClaudeCliLauncher } from '../../utils/desktopBundledCli.js'
 import { projectMemoryIdentity } from '../../memdir/projectMemory.js'
 import { sanitizePath } from '../../utils/path.js'
 import { withTimeout } from '../../utils/sleep.js'
+import { handleStatusApi } from '../api/status.js'
 import { createMobileRuntimeAccess } from '../localAccessAuth.js'
 import { ApiError } from '../middleware/errorHandler.js'
 import { conversationService } from '../services/conversationService.js'
@@ -148,6 +149,27 @@ test('mobile startup requires a launch UUID, the IPv4 loopback host and explicit
   } finally {
     await unexpected?.stop(true)
     Object.assign(process.env, sandbox.env)
+  }
+})
+
+test('only the authenticated mobile status receipt adds process RSS and a sampling failure keeps verification usable', async () => {
+  const rssBytes = 48 * 1024 * 1024
+  const rss = spyOn(process.memoryUsage, 'rss').mockReturnValue(rssBytes)
+  try {
+    const url = new URL('/api/status', base)
+    const ordinary = await handleStatusApi(new Request(url), url, ['api', 'status'])
+    const health = { status: 'ok', version: expect.any(String), uptime: expect.any(Number) }
+    expect(await ordinary.json()).toEqual(health)
+    expect(rss).not.toHaveBeenCalled()
+    const response = await fetch(url, { headers })
+    expect(response.headers.get('Cache-Control')).toBe('no-store')
+    expect(await response.json()).toEqual({ ...health, instanceId, rssBytes })
+
+    rss.mockImplementation(() => { throw new Error('private sampling failure') })
+    const unavailable = await fetch(url, { headers })
+    expect(await unavailable.json()).toEqual({ ...health, instanceId })
+  } finally {
+    rss.mockRestore()
   }
 })
 

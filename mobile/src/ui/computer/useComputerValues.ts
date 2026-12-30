@@ -1,6 +1,6 @@
 import { useCallback, useState } from 'react'
 import { useFocusEffect } from 'expo-router'
-import type { ApiClient } from '../../core/client'
+import type { ApiClient, LocalRuntimeStatus } from '../../core/client'
 import { runningTaskCount } from '../../core/hostActivity'
 import { phoneId } from '../../core/localRuntime'
 import type { ScheduledTask } from '../../core/operations'
@@ -45,9 +45,14 @@ export async function currentModelName(client: ApiClient, signal: AbortSignal, t
 /**
  * 设备设置概况，每次页面聚焦时重新读取。按设备 id 存放，每项独立读，一项失败不影响其他。
  */
-export function useComputerValues(client: ApiClient | null) {
+export function useComputerValues(client: ApiClient | null, phoneInstance?: string) {
   const loadActivity = useHostActivityLoader()
   const [state, setState] = useState<{ hostId: string; values: ComputerValues } | null>(null)
+  const [snapshot, setSnapshot] = useState<{
+    client: ApiClient
+    instanceId: string
+    status: LocalRuntimeStatus | null
+  }>()
   const hostId = client?.host.id
 
   useFocusEffect(
@@ -76,6 +81,13 @@ export function useComputerValues(client: ApiClient | null) {
           .then((value) => merge(apply(value)))
           .catch((e) => merge({ [key]: undefined }, key, errorText(e)))
 
+      if (id === phoneId && phoneInstance) {
+        void client.localStatus(phoneInstance, { signal, timeoutMs: 6000 })
+          .catch(() => null)
+          .then(status => {
+            if (!signal.aborted) setSnapshot({ client, instanceId: phoneInstance, status })
+          })
+      }
       void read('model', currentModelName(client, signal), (model) => ({ model }))
       void read('effort', client.get<{ level: string }>('/api/effort', { signal }), (value) => ({
         effort: value.level,
@@ -106,8 +118,11 @@ export function useComputerValues(client: ApiClient | null) {
           }) ?? '暂时读不到',
         })
       )
-      return () => controller.abort()
-    }, [client, loadActivity])
+      return () => {
+        controller.abort()
+        if (phoneInstance) setSnapshot(undefined)
+      }
+    }, [client, phoneInstance, loadActivity])
   )
 
   /** 本页写成功后直接更新本地值，不等下次聚焦重读。 */
@@ -120,5 +135,8 @@ export function useComputerValues(client: ApiClient | null) {
       ),
     [hostId]
   )
-  return { values: state && state.hostId === hostId ? state.values : empty, patch }
+  // 重启后仍使用同一个 @phone，渲染时先排除旧连接的快照。
+  const runtime = snapshot && snapshot.client === client && snapshot.instanceId === phoneInstance
+    ? snapshot.status : undefined
+  return { values: state && state.hostId === hostId ? state.values : empty, patch, runtime }
 }

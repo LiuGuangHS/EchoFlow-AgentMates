@@ -28,6 +28,12 @@ export type RequestOptions = {
   timeoutMs?: number
 }
 type RequestControlOptions = Pick<RequestOptions, 'signal' | 'timeoutMs'>
+export type LocalRuntimeStatus = {
+  version?: string
+  uptime?: number
+  rssBytes?: number
+}
+
 export type FetchResponse = {
   ok: boolean
   status: number
@@ -297,13 +303,29 @@ export class ApiClient {
   delete<T>(path: string) {
     return this.request<T>(path, { method: 'DELETE' })
   }
+  /** 只读取原生启动器绑定的实例。旧核心只需提供成功状态和实例 ID。 */
+  async localStatus(instanceId: string, options?: RequestControlOptions): Promise<LocalRuntimeStatus> {
+    const result = this.#localInstanceId && this.#localInstanceId === instanceId
+      ? await this.get<LocalRuntimeStatus & { status: string; instanceId: string }>('/api/status', options)
+      : undefined
+    if (result?.status !== 'ok' || result.instanceId !== instanceId)
+      throw new ApiError('本机服务已更换，请重新连接本机。', 0, 'LOCAL_INSTANCE_MISMATCH')
+
+    const { version, uptime, rssBytes } = result
+    // 仅接受正式发布使用的三段数字，忽略开发占位符和任意构建标记。
+    const released = typeof version === 'string' && version.length <= 32 && version !== '0.0.0' &&
+      /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(version)
+    return {
+      version: released ? version : undefined,
+      uptime: typeof uptime === 'number' && Number.isSafeInteger(uptime) && uptime >= 0 ? uptime : undefined,
+      rssBytes: typeof rssBytes === 'number' && Number.isSafeInteger(rssBytes) && rssBytes > 0 ? rssBytes : undefined,
+    }
+  }
   async verify(
     options?: RequestControlOptions
   ): Promise<{ ok: true }> {
     if (this.#localInstanceId) {
-      const result = await this.get<{ status: string; instanceId: string }>('/api/status', options)
-      if (result?.status !== 'ok' || result.instanceId !== this.#localInstanceId)
-        throw new ApiError('本机服务已更换，请重新连接本机。', 0, 'LOCAL_INSTANCE_MISMATCH')
+      await this.localStatus(this.#localInstanceId, options)
       return { ok: true }
     }
     // An H5 page opened on the computer itself is trusted by its loopback

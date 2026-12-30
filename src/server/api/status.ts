@@ -78,8 +78,18 @@ export function handleHealthCheck(instanceId?: string): Response {
     status: 'ok',
     version: getVersion(),
     uptime: Date.now() - startedAt,
-    ...(instanceId && { instanceId }),
+    ...(instanceId && { instanceId, rssBytes: localRssBytes() }),
   }, instanceId ? { headers: { 'Cache-Control': 'no-store' } } : undefined)
+}
+
+function localRssBytes() {
+  try {
+    const bytes = process.memoryUsage.rss()
+    return Number.isSafeInteger(bytes) && bytes > 0 ? bytes : undefined
+  } catch {
+    // 采样不可用时仍须允许本机校验启动实例。
+    return undefined
+  }
 }
 
 function handleDiagnostics(): Response {
