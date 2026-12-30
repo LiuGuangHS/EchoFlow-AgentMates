@@ -2337,7 +2337,7 @@ function assertSplitTranscripts(paths: unknown): void {
   }
 }
 
-type SplitTranscriptIndex = { sizes: Set<number>; fingerprints: Set<string> }
+type SplitTranscriptIndex = Map<number, Set<string>>
 
 async function indexedSessionPaths(binding: StorageBinding, shared: string): Promise<Map<string, SplitTranscriptIndex>> {
   const transcripts = new Map<string, SplitTranscriptIndex>()
@@ -2352,23 +2352,26 @@ async function indexedSessionPaths(binding: StorageBinding, shared: string): Pro
       if (typeof file !== 'string' || typeof id !== 'string' || typeof size !== 'number' || !path.isAbsolute(file)) continue
       const relative = path.relative(shared, file)
       if (!splitTranscript(relative) || path.basename(relative) !== id + '.jsonl') continue
-      const entry = transcripts.get(relative) ?? { sizes: new Set<number>(), fingerprints: new Set<string>() }
-      entry.sizes.add(size)
-      if (typeof encoded === 'string' && encoded) entry.fingerprints.add(encoded)
-      transcripts.set(relative, entry)
+      const bySize = transcripts.get(relative) ?? new Map<number, Set<string>>()
+      const fingerprints = bySize.get(size) ?? new Set<string>()
+      if (typeof encoded === 'string' && encoded) fingerprints.add(encoded)
+      bySize.set(size, fingerprints)
+      transcripts.set(relative, bySize)
     }
   }
   return transcripts
 }
 
-// The two legacy indexes may describe different revisions of one transcript.
-// A size-only row cannot override a mismatch in every usable fingerprint.
 async function assertSplitTranscriptFingerprint(file: string, size: number, fingerprints: Set<string>) {
-  let fingerprinted = false
+  let requiresMatch = false
   for (const encoded of fingerprints) {
     const expected = deserializeSourceFingerprint(encoded)
-    if (!expected || expected.size !== size) continue
-    fingerprinted = true
+    if (!expected) {
+      if (encoded.includes('-source-fingerprint:')) requiresMatch = true
+      continue
+    }
+    requiresMatch = true
+    if (expected.size !== size) continue
     const actual = await captureSourceFingerprint({
       path: file, indexedBytes: expected.indexedBytes, parserVersion: expected.parserVersion,
     })
@@ -2379,7 +2382,7 @@ async function assertSplitTranscriptFingerprint(file: string, size: number, fing
       actual.boundaryWindowHash === expected.boundaryWindowHash
     ) return
   }
-  if (fingerprinted) throw new Error('Windows legacy storage changed: indexed session fingerprint mismatch')
+  if (requiresMatch) throw new Error('Windows legacy storage changed: indexed session fingerprint mismatch')
 }
 
 async function indexedSessionFiles(shared: string, paths: readonly string[], indexed?: Map<string, SplitTranscriptIndex>): Promise<SplitFile[]> {
@@ -2396,7 +2399,7 @@ async function indexedSessionFiles(shared: string, paths: readonly string[], ind
       continue
     }
     const identity = await regularIdentity(file)
-    if (indexed && !indexed.get(relative)?.sizes.has(identity.size)) throw new Error('Indexed session changed since the last legacy snapshot')
+    if (indexed && !indexed.get(relative)?.has(identity.size)) throw new Error('Indexed session changed since the last legacy snapshot')
     files.push({ relative, identity })
     if (!await present(children)) continue
     await assertUnlinkedDirectoryPath(children)
@@ -2422,7 +2425,7 @@ async function retainedSessionFiles(snapshots: string): Promise<SplitFile[]> {
 
 async function readSplitReceipt(file: string, digest?: string): Promise<{ receipt: SplitReceipt; identity: FileIdentity }> {
   const identity = await regularIdentity(file)
-  const receipt = JSON.parse(await fs.readFile(file, 'utf8'))
+  const receipt = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(await fs.readFile(file)))
   await checkFile(file, identity)
   if (!receipt || ![1, 2].includes(receipt.version) ||
       typeof receipt.digest !== 'string' || !/^[a-f0-9]{64}$/.test(receipt.digest) ||
@@ -2441,8 +2444,6 @@ async function readSplitReceipt(file: string, digest?: string): Promise<{ receip
   return { receipt, identity }
 }
 
-// Only destinations known to predate the intent may differ from the source.
-// Old pending receipts cannot prove ownership of a conflicting local file.
 async function preservedSplitDesktopState(root: string, history: string, files: SplitFile[], previous?: SplitReceipt) {
   const recorded = previous?.version === 2 ? previous.preservedDesktopState : undefined
   const preserved: Record<string, string> = {}
@@ -2499,6 +2500,9 @@ async function importWindowsSplitProfile(input: StorageMigrationInput): Promise<
     const digest = splitDigest(files)
     const pending = await splitReceiptState(history) === 'pending' ? await readSplitReceipt(intent, digest) : undefined
     const previous = pending?.receipt
+    if (previous?.version === 1 && ['preservedDesktopState', 'transcripts', 'sessions'].some(key => Object.hasOwn(previous, key))) {
+      throw new Error('Conflicting Windows snapshot receipt extensions')
+    }
     const indexed = await indexedSessionPaths(binding, shared)
     const transcripts = [...indexed.keys()].sort()
     assertSplitTranscripts(transcripts)
@@ -2523,13 +2527,12 @@ async function importWindowsSplitProfile(input: StorageMigrationInput): Promise<
     }
     await held.check()
     await verifySource()
-    // Once an intent exists, its retained bytes or v2 digest govern recovery.
     if (!previous) {
       for (const { relative, identity } of sessions) {
-        const entry = indexed.get(relative)
-        if (!entry?.fingerprints.size) continue
+        const fingerprints = indexed.get(relative)?.get(identity.size)
+        if (!fingerprints?.size) continue
         signal.throwIfAborted()
-        await assertSplitTranscriptFingerprint(path.join(shared, relative), identity.size, entry.fingerprints)
+        await assertSplitTranscriptFingerprint(path.join(shared, relative), identity.size, fingerprints)
       }
       signal.throwIfAborted()
     }

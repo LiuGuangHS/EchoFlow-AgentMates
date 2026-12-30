@@ -75,45 +75,64 @@ async function indexTranscript(directory: string, file: string, indexedBytes: nu
 }
 
 test('a matching byte count cannot override a changed indexed transcript fingerprint', async () => {
-  const f = await fixture()
-  const source = join(f.shared, transcript)
-  const run = () => migrateStartupStorage({ ...f, hooks })
-  const providers = await fs.readFile(join(f.local, 'providers.json'))
+  const profile = await fixture()
+  const source = join(profile.shared, transcript)
+  const run = () => migrateStartupStorage({ ...profile, hooks })
+  const providers = await fs.readFile(join(profile.local, 'providers.json'))
   const rewritten = original.replace('offline', 'altered')
   expect(Buffer.byteLength(rewritten)).toBe(Buffer.byteLength(original))
-  // A size-only sibling cannot override a known mismatch.
-  await indexTranscript(f.old, source, Buffer.byteLength(original), true)
+  await indexTranscript(profile.old, source, Buffer.byteLength(original), true)
   await fs.writeFile(source, rewritten)
   await expect(run()).rejects.toThrow(/changed.*fingerprint/i)
   expect(await fs.readFile(source, 'utf8')).toBe(rewritten)
-  expect(await fs.readFile(join(f.local, 'providers.json'))).toEqual(providers)
-  expect(await fs.exists(join(f.root, transcript))).toBe(false)
-  expect(await fs.exists(join(f.root, 'projects/example/memory'))).toBe(false)
-  expect(await fs.exists(join(history(f.local), 'pending.json'))).toBe(false)
-  expect(await fs.exists(join(history(f.local), 'accepted.json'))).toBe(false)
+  expect(await fs.readFile(join(profile.local, 'providers.json'))).toEqual(providers)
+  expect(await fs.exists(join(profile.root, transcript))).toBe(false)
+  expect(await fs.exists(join(profile.root, 'projects/example/memory'))).toBe(false)
+  expect(await fs.exists(join(history(profile.local), 'pending.json'))).toBe(false)
+  expect(await fs.exists(join(history(profile.local), 'accepted.json'))).toBe(false)
 
-  // Either historical namespace can supply a matching fingerprint on retry.
-  await indexTranscript(f.sibling, source, Buffer.byteLength(rewritten))
+  await indexTranscript(profile.sibling, source, Buffer.byteLength(rewritten))
   expect((await run()).state).toBe('ready')
-  expect(await fs.readFile(join(f.root, transcript), 'utf8')).toBe(rewritten)
-  expect(await fs.readFile(join(history(f.local), 'sources', transcript), 'utf8')).toBe(rewritten)
-  expect(JSON.parse(await fs.readFile(join(history(f.local), 'accepted.json'), 'utf8')).version).toBe(2)
+  expect(await fs.readFile(join(profile.root, transcript), 'utf8')).toBe(rewritten)
+  expect(await fs.readFile(join(history(profile.local), 'sources', transcript), 'utf8')).toBe(rewritten)
+  expect(JSON.parse(await fs.readFile(join(history(profile.local), 'accepted.json'), 'utf8')).version).toBe(2)
 })
 
 test('split import checks the indexed boundary even when the first and last windows match', async () => {
-  const f = await fixture()
-  const source = join(f.shared, transcript)
+  const profile = await fixture()
+  const source = join(profile.shared, transcript)
   const padding = ' '.repeat(64 * 1024)
   const indexed = padding + original
   const contents = indexed + padding
   await fs.writeFile(source, contents)
-  await indexTranscript(f.sibling, source, Buffer.byteLength(indexed))
+  await indexTranscript(profile.sibling, source, Buffer.byteLength(indexed))
   await fs.writeFile(source, contents.replace('offline', 'altered'))
-  await expect(migrateStartupStorage({ ...f, hooks })).rejects.toThrow(/changed.*fingerprint/i)
-  expect(await fs.exists(join(f.root, transcript))).toBe(false)
+  await expect(migrateStartupStorage({ ...profile, hooks })).rejects.toThrow(/changed.*fingerprint/i)
+  expect(await fs.exists(join(profile.root, transcript))).toBe(false)
   await fs.writeFile(source, contents)
-  expect((await migrateStartupStorage({ ...f, hooks })).state).toBe('ready')
-  expect(await fs.readFile(join(f.root, transcript), 'utf8')).toBe(contents)
+  expect((await migrateStartupStorage({ ...profile, hooks })).state).toBe('ready')
+  expect(await fs.readFile(join(profile.root, transcript), 'utf8')).toBe(contents)
+})
+
+test.each(['damaged', 'wrong row', 'wrong length'])('an inconsistent fingerprint cannot authorize another row: %s', async mismatch => {
+  const profile = await fixture()
+  const source = join(profile.shared, transcript)
+  const size = Buffer.byteLength(original)
+  if (mismatch === 'wrong row') {
+    await indexTranscript(profile.sibling, source, size)
+    await fs.writeFile(source, original.replace('offline', 'altered'))
+  }
+  if (mismatch === 'wrong length') await fs.writeFile(source, original + ' ')
+  await indexTranscript(profile.old, source, size, mismatch === 'damaged')
+  const database = new Database(join(profile.old, 'db', 'index-v1.sqlite'))
+  try {
+    database.run('UPDATE source_files SET size_bytes = ? WHERE path = ?', [mismatch === 'wrong row' ? size + 1 : size, source])
+    if (mismatch === 'damaged') database.run('UPDATE source_files SET prefix_hash = substr(prefix_hash, 1, length(prefix_hash) - 8) WHERE path = ?', [source])
+  } finally { database.close() }
+  if (mismatch === 'wrong length') await fs.writeFile(source, original)
+  await expect(migrateStartupStorage({ ...profile, hooks })).rejects.toThrow(/fingerprint/i)
+  expect(await fs.exists(join(history(profile.local), 'pending.json'))).toBe(false)
+  expect(await fs.exists(join(profile.root, transcript))).toBe(false)
 })
 
 test('split admission requires a bounded read snapshot, never a shared profile move', async () => {
@@ -329,15 +348,15 @@ test.each(['pending', 'accepted'])('interruption after provider publication resp
   await writer.release()
 })
 
-async function interruptAfterProviderPublication(f: Awaited<ReturnType<typeof fixture>>) {
+async function interruptAfterProviderPublication(profile: Awaited<ReturnType<typeof fixture>>) {
   const lockWindowsSnapshot = async () => ({
     check: async () => {
-      const index = JSON.parse(await fs.readFile(join(f.local, 'providers.json'), 'utf8'))
+      const index = JSON.parse(await fs.readFile(join(profile.local, 'providers.json'), 'utf8'))
       if (index.providers.length === 2) throw new Error('interrupted after publication')
     },
     release: async () => {},
   })
-  await expect(migrateStartupStorage({ ...f, hooks: { ...hooks, lockWindowsSnapshot } }))
+  await expect(migrateStartupStorage({ ...profile, hooks: { ...hooks, lockWindowsSnapshot } }))
     .rejects.toThrow('interrupted after publication')
 }
 
@@ -346,18 +365,18 @@ test.each([
   ['terminal-config.json', '{"bash_path":null}'],
   ['appearance-state.json', '{"isDark":true,"followSystem":false,"background":"#000000","lightBackground":"#ffffff"}'],
 ])('a pending import verifies the already published %s on restart', async (name, bytes) => {
-  const f = await fixture()
-  const source = join(f.shared, name)
-  const target = join(f.root, name)
+  const profile = await fixture()
+  const source = join(profile.shared, name)
+  const target = join(profile.root, name)
   await fs.writeFile(source, bytes)
-  await interruptAfterProviderPublication(f)
+  await interruptAfterProviderPublication(profile)
   expect(await fs.readFile(target, 'utf8')).toBe(bytes)
   const changed = bytes + '\n'
   await fs.writeFile(target, changed)
-  const run = () => migrateStartupStorage({ ...f, hooks })
+  const run = () => migrateStartupStorage({ ...profile, hooks })
   await expect(run()).rejects.toThrow(/changed|conflict/i)
-  expect(await fs.exists(join(history(f.local), 'accepted.json'))).toBe(false)
-  await expect(acquireStorageWriter(f.binding)).rejects.toThrow('pending')
+  expect(await fs.exists(join(history(profile.local), 'accepted.json'))).toBe(false)
+  await expect(acquireStorageWriter(profile.binding)).rejects.toThrow('pending')
   expect(await fs.readFile(target, 'utf8')).toBe(changed)
   expect(await fs.readFile(source, 'utf8')).toBe(bytes)
   await fs.writeFile(target, bytes)
@@ -368,55 +387,73 @@ test.each([
 })
 
 test('a pending import preserves the original desktop destination across interruption and retry', async () => {
-  const f = await fixture()
-  const target = join(f.root, 'window-state.json')
+  const profile = await fixture()
+  const target = join(profile.root, 'window-state.json')
   const original = '{"x":0,"y":0,"width":800,"height":600,"maximized":true,"extra":1}'
   await fs.writeFile(target, original)
-  await interruptAfterProviderPublication(f)
+  await interruptAfterProviderPublication(profile)
   expect(await fs.readFile(target, 'utf8')).toBe(original)
   await fs.writeFile(target, original + ' ')
-  await expect(migrateStartupStorage({ ...f, hooks })).rejects.toThrow(/changed/i)
+  await expect(migrateStartupStorage({ ...profile, hooks })).rejects.toThrow(/changed/i)
   expect(await fs.readFile(target, 'utf8')).toBe(original + ' ')
   await fs.writeFile(target, original)
   const retained = join(home, 'retained-window.json')
   await fs.rename(target, retained)
-  await expect(migrateStartupStorage({ ...f, hooks })).rejects.toThrow(/changed|conflict/i)
+  await expect(migrateStartupStorage({ ...profile, hooks })).rejects.toThrow(/changed|conflict/i)
   expect(await fs.exists(target)).toBe(false)
   await fs.rename(retained, target)
-  expect((await migrateStartupStorage({ ...f, hooks })).state).toBe('ready')
+  expect((await migrateStartupStorage({ ...profile, hooks })).state).toBe('ready')
   expect(await fs.readFile(target, 'utf8')).toBe(original)
   await fs.writeFile(target, original + '\n')
-  expect((await migrateStartupStorage({ ...f, hooks })).state).toBe('ready')
+  expect((await migrateStartupStorage({ ...profile, hooks })).state).toBe('ready')
   expect(await fs.readFile(target, 'utf8')).toBe(original + '\n')
 })
 
 test('an original desktop destination changed during publication cannot be certified', async () => {
-  const f = await fixture()
-  const target = join(f.root, 'window-state.json')
-  const original = await fs.readFile(join(f.shared, 'window-state.json'), 'utf8')
+  const profile = await fixture()
+  const target = join(profile.root, 'window-state.json')
+  const original = await fs.readFile(join(profile.shared, 'window-state.json'), 'utf8')
   await fs.writeFile(target, original)
   const permissions = { ...hooks.permissions!, preserve: async () => { await fs.writeFile(target, original + ' ') } }
-  await expect(migrateStartupStorage({ ...f, hooks: { ...hooks, permissions } })).rejects.toThrow(/changed/i)
+  await expect(migrateStartupStorage({ ...profile, hooks: { ...hooks, permissions } })).rejects.toThrow(/changed/i)
   expect(await fs.readFile(target, 'utf8')).toBe(original + ' ')
-  await expect(acquireStorageWriter(f.binding)).rejects.toThrow('pending')
+  await expect(acquireStorageWriter(profile.binding)).rejects.toThrow('pending')
 })
 
 test.each([1, 2])('an old v%i pending receipt cannot establish ownership of a different desktop destination', async version => {
-  const f = await fixture()
-  await interruptAfterProviderPublication(f)
-  const intent = join(history(f.local), 'pending.json')
+  const profile = await fixture()
+  await interruptAfterProviderPublication(profile)
+  const intent = join(history(profile.local), 'pending.json')
   const { digest, provider, transcripts, sessions } = JSON.parse(await fs.readFile(intent, 'utf8'))
   const legacy = JSON.stringify({ version, digest, provider, ...(version === 2 ? { transcripts, sessions } : {}), extra: true })
   await fs.writeFile(intent, legacy)
-  const target = join(f.root, 'window-state.json')
+  const target = join(profile.root, 'window-state.json')
   const bytes = await fs.readFile(target, 'utf8')
   await fs.writeFile(target, bytes + ' ')
-  await expect(migrateStartupStorage({ ...f, hooks })).rejects.toThrow(/changed|conflict/i)
+  await expect(migrateStartupStorage({ ...profile, hooks })).rejects.toThrow(/changed|conflict/i)
   expect(await fs.readFile(intent, 'utf8')).toBe(legacy)
   expect(await fs.readFile(target, 'utf8')).toBe(bytes + ' ')
   await fs.writeFile(target, bytes)
-  expect((await migrateStartupStorage({ ...f, hooks })).state).toBe('ready')
-  expect(JSON.parse(await fs.readFile(join(history(f.local), 'accepted.json'), 'utf8')).extra).toBe(true)
+  expect((await migrateStartupStorage({ ...profile, hooks })).state).toBe('ready')
+  expect(JSON.parse(await fs.readFile(join(history(profile.local), 'accepted.json'), 'utf8')).extra).toBe(true)
+})
+
+test('v1 recovery preserves conflicting extensions and invalid UTF-8 without publishing', async () => {
+  const profile = await fixture()
+  await interruptAfterProviderPublication(profile)
+  const intent = join(history(profile.local), 'pending.json')
+  const { digest, provider } = JSON.parse(await fs.readFile(intent, 'utf8'))
+  const legacy = { version: 1, digest, provider }
+  const reserved = ['preservedDesktopState', 'transcripts', 'sessions']
+  for (const bytes of [
+    ...reserved.map(key => Buffer.from(JSON.stringify({ ...legacy, [key]: 'external' }))),
+    Buffer.from(JSON.stringify({ ...legacy, extra: '\xff' }), 'latin1'),
+  ]) {
+    await fs.writeFile(intent, bytes)
+    await expect(migrateStartupStorage({ ...profile, hooks })).rejects.toThrow()
+    expect(await fs.readFile(intent)).toEqual(bytes)
+    expect(await fs.exists(join(history(profile.local), 'accepted.json'))).toBe(false)
+  }
 })
 
 test.each(['pending', 'accepted'])('v1 %s is checked against retained session bytes without replay', async phase => {
