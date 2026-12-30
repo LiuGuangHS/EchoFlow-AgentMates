@@ -132,8 +132,16 @@ test('remote team status stays readable without pause or resume and a LAN connec
   `)
 })
 
+const cardSetup = `
+  const react = require('react')
+  mock.module('react', () => ({ ...react, useSyncExternalStore(subscribe, read) {
+    effect(() => subscribe(() => {}), [subscribe])
+    return read()
+  } }))
+`
+
 test('the pending cleanup card asks for confirmation before retrying', () => {
-  phoneScreen(`
+  phoneScreen(cardSetup + `
     const { TeamPlanCard } = require('./src/ui/team/TeamPlanCard')
     const calls = []
     const card = screen(TeamPlanCard)
@@ -146,6 +154,246 @@ test('the pending cleanup card asks for confirmation before retrying', () => {
     alerts[0][2].find(option => option.style === 'destructive').onPress()
     assert.deepEqual(calls, ['end'])
     card.dispose()
+  `)
+})
+
+test.each(['@phone', 'desk'])('中断卡只向同设备工作区交接原主会话，恢复由用户另行确认 %s', hostId => {
+  phoneScreen(cardSetup + `
+    const { router } = require('expo-router')
+    router.dismissTo = path => navigation.push(path)
+    const { bindWorkspaceSettings } = require('./src/ui/navigation')
+    const { TeamPlanCard } = require('./src/ui/team/TeamPlanCard')
+    const { ApiClient } = require('./src/core/client')
+    const id = ${JSON.stringify(hostId)}
+    const sessionId = '5c48c5e4-a8e3-4087-aecc-0d07649272e1'
+    const plan = { teamName: 'Board', state: 'interrupted', sessionId, planId: 'p', incarnationId: 'run', revision: 4 }
+    const calls = [], opened = [], drafts = new Map()
+    const client = new ApiClient({ id, auth: 'lan', url: 'http://127.0.0.1:3457' }, 'fixture', {
+      localInstanceId: id === '@phone' ? 'local' : undefined,
+      fetch: async (url, init) => {
+        calls.push([init.method, new URL(url).pathname])
+        return Response.json({ plan })
+      },
+    })
+    const workspace = { client, sessionId, isCurrent: () => true }
+    const team = { plan, pending: null, act: action => calls.push(action), controlTeam: action => calls.push(action) }
+    const card = screen(TeamPlanCard)
+    const view = (changes = {}) => card.render({ plan, surface: 'interrupted', ready: true, team, workspace, ...changes })
+    const recovery = changes => find(view(changes), 'Button', '去工作区恢复团队')
+    const bind = host => bindWorkspaceSettings(host, () => assert.fail(), { drafts, open: target => opened.push(target) })
+    assert.equal(recovery(), undefined)
+    bind('other')
+    assert.equal(recovery(), undefined)
+    const release = bind(id)
+    assert.ok(find(view(), 'Button', '结束团队'))
+    for (const changes of [
+      { workspace: undefined }, { ready: false }, { team: { ...team, pending: 'end' } },
+      { hostId: 'another' },
+      { workspace: { ...workspace, sessionId: 'another' } },
+      { workspace: { ...workspace, client: { host: { id, auth: 'remote' } } } },
+      { workspace: { ...workspace, client: { host: { id, auth: 'lan', page: true } } } },
+    ]) assert.equal(recovery(changes), undefined)
+    const ending = { ...plan, pendingEnd: { version: 1 } }
+    assert.equal(recovery({ plan: ending, team: { ...team, plan: ending } }), undefined)
+    const legacy = { ...plan, sessionId: 'lead' }
+    assert.equal(recovery({ plan: legacy, team: { ...team, plan: legacy }, workspace: { ...workspace, sessionId: 'lead' } }), undefined)
+    const beforeDraft = recovery()
+    drafts.set(id + ':' + sessionId, '留在原生')
+    await beforeDraft.props.onPress()
+    assert.equal(recovery(), undefined)
+    assert.equal(drafts.get(id + ':' + sessionId), '留在原生')
+    drafts.clear()
+    const { putPendingTask, takePendingTask } = require('./src/core/pendingTask')
+    const task = putPendingTask(id, sessionId, { content: '尚未首发', attachments: [] })
+    assert.equal(recovery(), undefined)
+    assert.equal(takePendingTask(id, sessionId, task), true)
+    assert.deepEqual(calls, [])
+    const button = recovery()
+    await Promise.all([button.props.onPress(), button.props.onPress()])
+    assert.deepEqual(calls, [['GET', '/api/teams/session/' + sessionId + '/plan']])
+    assert.deepEqual(opened, [{ type: 'session', sessionId }])
+    assert.deepEqual(navigation, ['/'])
+    release()
+    card.dispose()
+  `)
+})
+
+test('中断卡拒绝同名新团队、过期回执、旧主机和换机后的迟到交接', () => {
+  phoneScreen(cardSetup + `
+    const { router } = require('expo-router')
+    router.dismissTo = path => navigation.push(path)
+    const { bindWorkspaceSettings } = require('./src/ui/navigation')
+    const { TeamPlanCard } = require('./src/ui/team/TeamPlanCard')
+    const { ApiError } = require('./src/core/client')
+    const sessionId = '5c48c5e4-a8e3-4087-aecc-0d07649272e1'
+    const plan = { teamName: 'Board', state: 'interrupted', sessionId, planId: 'p', incarnationId: 'run', revision: 4 }
+    const opened = [], requests = [], drafts = new Map()
+    const release = bindWorkspaceSettings('desk', () => assert.fail(), { drafts, open: target => opened.push(target) })
+    let reply, current = true
+    const client = { host: { id: 'desk', auth: 'lan' }, get: async (path, { signal }) => {
+      requests.push(signal)
+      if (reply instanceof Error) throw reply
+      return { plan: await reply }
+    } }
+    const workspace = { client, sessionId, isCurrent: () => current }
+    const card = screen(TeamPlanCard)
+    const render = (target = workspace, record = plan) => card.render({
+      plan: record, surface: 'interrupted', ready: true, team: { plan: record, pending: null }, workspace: target,
+    })
+    const press = () => find(render(), 'Button', '去工作区恢复团队').props.onPress
+    for (const change of [
+      { sessionId: 'other' }, { planId: 'other' }, { teamName: 'other' }, { incarnationId: 'new' },
+      { revision: 5 }, { pendingEnd: {} }, { state: 'running' },
+    ]) {
+      reply = { ...plan, ...change }
+      await press()()
+      assert.ok(find(render(), 'InlineError').props.text)
+    }
+    for (const status of [401, 403, 404, 405]) {
+      reply = new ApiError('unavailable', status)
+      await press()()
+      assert.ok(find(render(), 'InlineError').props.text)
+    }
+    const oldPress = press()
+    render(workspace, { ...plan, incarnationId: 'new' })
+    await oldPress()
+    assert.equal(requests.length, 11)
+    const waiting = Promise.withResolvers()
+    reply = waiting.promise
+    const inFlight = press()()
+    assert.equal(find(render(), 'Button', '结束团队').props.disabled, true)
+    drafts.set('desk:' + sessionId, '另一页的草稿')
+    waiting.resolve(plan)
+    await inFlight
+    assert.equal(drafts.get('desk:' + sessionId), '另一页的草稿')
+    assert.deepEqual(opened, [])
+    drafts.clear()
+    for (const change of ['client', 'revoked', 'dispose']) {
+      const delayed = Promise.withResolvers()
+      reply = delayed.promise
+      const before = requests.length
+      const checking = press()()
+      assert.equal(requests.length, before + 1)
+      const signal = requests.at(-1)
+      assert.equal(signal.aborted, false)
+      if (change === 'client') render({ ...workspace, client: { ...client } })
+      if (change === 'revoked') current = false
+      if (change === 'dispose') card.dispose()
+      delayed.resolve(plan)
+      await checking
+      if (change !== 'revoked') assert.equal(signal.aborted, true)
+      current = true
+    }
+    assert.deepEqual(opened, [])
+    assert.deepEqual(navigation, [])
+    release()
+  `)
+})
+
+test.each(['@phone', 'desk'])('同号工作区重复登记后，旧卡片、结束确认和未完成的交接全部失效 %s', hostId => {
+  phoneScreen(cardSetup + `
+    const { router } = require('expo-router')
+    router.dismissTo = path => navigation.push(path)
+    const { bindWorkspaceSettings } = require('./src/ui/navigation')
+    const { TeamPlanCard } = require('./src/ui/team/TeamPlanCard')
+    const id = ${JSON.stringify(hostId)}
+    const sessionId = '5c48c5e4-a8e3-4087-aecc-0d07649272e1'
+    const plan = { teamName: 'Board', state: 'interrupted', sessionId, planId: 'p', incarnationId: 'run', revision: 4 }
+    const opened = [], writes = [], reads = []
+    const team = { plan, pending: null, act: async action => { writes.push(action); return false } }
+    const client = { host: { id, auth: 'lan' }, get: async (_, { signal }) => {
+      const reply = Promise.withResolvers()
+      reads.push({ reply, signal })
+      return { plan: await reply.promise }
+    } }
+    const workspace = { client, sessionId, isCurrent: () => true }
+    // 保持同一连接、同一组回调和草稿对象，只替换工作区登记。
+    const targets = { drafts: new Map(), open: target => opened.push(target) }
+    const bind = () => bindWorkspaceSettings(id, assert.fail, targets)
+    const card = screen(TeamPlanCard)
+    const render = () => card.render({ plan, team, ready: true, surface: 'interrupted', hostId: id, workspace })
+    const recover = () => find(render(), 'Button', '去工作区恢复团队').props.onPress
+    const end = () => find(render(), 'Button', '结束团队').props.onPress
+    const confirm = () => alerts.at(-1)[2].find(option => option.style === 'destructive').onPress
+    const releaseFirst = bind()
+    const oldPress = recover(), oldEnd = end()
+    oldEnd()
+    const oldConfirm = confirm()
+    const releaseSecond = bind()
+    releaseFirst()
+    const retired = oldPress()
+    oldEnd()
+    oldConfirm()
+    assert.equal(reads.length, 0)
+    await retired
+    assert.equal(alerts.length, 1)
+    assert.deepEqual(writes, [])
+    const inFlight = recover()()
+    assert.equal(reads.length, 1)
+    releaseSecond()
+    const releaseThird = bind()
+    reads[0].reply.resolve(plan)
+    await inFlight
+    assert.deepEqual(opened, [])
+    assert.deepEqual(navigation, [])
+    const fresh = recover()
+    const expired = oldPress()
+    oldConfirm()
+    assert.equal(reads.length, 1)
+    await expired
+    assert.deepEqual(writes, [])
+    end()()
+    const replaced = confirm()
+    end()()
+    const accepted = confirm()
+    replaced()
+    assert.deepEqual(writes, [])
+    accepted()
+    accepted()
+    assert.deepEqual(writes, ['end'])
+    const next = fresh()
+    reads[1].reply.resolve(plan)
+    await next
+    assert.deepEqual(opened, [{ type: 'session', sessionId }])
+    assert.deepEqual(navigation, ['/'])
+    releaseThird()
+    card.dispose()
+  `)
+})
+
+test('只提供结束的卡片也隔离旧弹框，换绑后可以重新确认原有操作', () => {
+  phoneScreen(cardSetup + `
+    const { bindWorkspaceSettings } = require('./src/ui/navigation')
+    const { TeamPlanCard } = require('./src/ui/team/TeamPlanCard')
+    const plan = { state: 'interrupted', teamName: 'Board', pendingEnd: { version: 1 } }
+    const writes = []
+    const team = { plan, pending: null, act: action => writes.push(action) }
+    const card = screen(TeamPlanCard)
+    const render = () => card.render({ plan, team, surface: 'interrupted', hostId: 'desk', ready: true })
+    const show = () => {
+      const tree = render()
+      assert.equal(find(tree, 'Button', '去工作区恢复团队'), undefined)
+      find(tree, 'Button', '重试结束团队').props.onPress()
+      return alerts.at(-1)[2].find(option => option.style === 'destructive').onPress
+    }
+    const standalone = show()
+    const release = bindWorkspaceSettings('desk', assert.fail)
+    standalone()
+    const first = show()
+    release()
+    const detach = bindWorkspaceSettings('desk', assert.fail)
+    first()
+    const cancelled = show()
+    alerts.at(-1)[2].find(option => option.style === 'cancel').onPress()
+    cancelled()
+    assert.deepEqual(writes, [])
+    show()()
+    assert.deepEqual(writes, ['end'])
+    const stale = show()
+    card.dispose()
+    stale()
+    assert.deepEqual(writes, ['end'])
+    detach()
   `)
 })
 

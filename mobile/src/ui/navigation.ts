@@ -32,16 +32,33 @@ type Workspace = {
   host: string
   open(tab: PhoneSettingsTab, control?: PhoneSettingsControl): void
   targets?: WorkspaceTargets
+  current(): boolean
 }
 let workspace: Workspace | undefined
+const bindingListeners = new Set<() => void>()
+
+function setWorkspace(next: Workspace | undefined) {
+  workspace = next
+  for (const listener of bindingListeners) listener()
+}
 
 // Native panels cover the live workspace. Reuse that document only while it owns this device.
 export function bindWorkspaceSettings(host: string, open: Workspace['open'], targets?: WorkspaceTargets) {
-  const binding = { host, open, targets }
-  workspace = binding
+  const binding: Workspace = { host, open, targets, current: () => workspace === binding }
+  setWorkspace(binding)
   return () => {
-    if (workspace === binding) workspace = undefined
+    if (binding.current()) setWorkspace(undefined)
   }
+}
+
+/** 同一设备重开工作区也会换文档。只暴露本次登记的有效性，不交出打开页面的回调。 */
+export function getWorkspaceBinding(host: string | undefined) {
+  return workspace && workspace.host === host ? workspace.current : undefined
+}
+
+export function watchWorkspaceBinding(listener: () => void) {
+  bindingListeners.add(listener)
+  return () => { bindingListeners.delete(listener) }
 }
 
 export function hasWorkspace(host: string) {
@@ -87,10 +104,12 @@ export function canOpenSessionInWorkspace(host: string, sessionId: string) {
 }
 
 export function openWorkspaceTarget(host: string, target: PhoneWorkspaceTarget, phoneRoot?: string): boolean {
+  const binding = workspace
   const targets = workspaceForTarget(host, target, phoneRoot)
-  if (!targets) return false
+  if (!targets || !binding?.current()) return false
   targets.open(target)
-  goHome()
+  // A synchronous failure may dispose the document while posting the target.
+  if (binding.current()) goHome()
   return true
 }
 

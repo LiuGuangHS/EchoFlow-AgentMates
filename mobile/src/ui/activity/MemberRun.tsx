@@ -49,16 +49,17 @@ const toggle = (set: ReadonlySet<string>, key: string) => {
  * 团队成员全屏页：顶栏是名字 + 状态 + 模型，下面先列它认领的任务，再是和主对话同一种
  * 只读时间线（队长交给它的任务、聚合的工具行、当前一步、回复）。团队在跑时定时刷新。
  */
-export function MemberRun({ hostId, sessionId, agentId, incarnationId }: {
+export function MemberRun({ hostId, sessionId, agentId, incarnationId, memberSessionId }: {
   hostId: string
   sessionId: string
   agentId: string
   incarnationId?: string
+  memberSessionId?: string
 }) {
   const colors = useColors()
   const { client, error: connectionError } = useConnection(hostId)
   const appActive = useAppActive()
-  const pinned = useRef(incarnationId)
+  const pinned = useRef({ incarnationId, memberSessionId })
   const decisions = useSyncExternalStore(
     useCallback(listener => watchSessionDecisions(hostId, sessionId, listener), [hostId, sessionId]),
     () => sessionDecisions(hostId, sessionId),
@@ -68,16 +69,17 @@ export function MemberRun({ hostId, sessionId, agentId, incarnationId }: {
     useCallback(
       async (signal: AbortSignal) => {
         if (!client || !appActive) return null
-        const timeline = await loadTeam(client, sessionId, signal, pinned.current)
+        const timeline = await loadTeam(client, sessionId, signal, pinned.current.incarnationId)
         if (signal.aborted) return null
         const team = teamModel(timeline, [], { ended: true })
         const member = team?.members.find((row) => row.id === agentId) ?? null
         const source = { client, sessionId, agentId }
-        if (!team || !member) return { ...source, member: null, messages: [], ended: true }
-        // 旧入口只有成员名。首次取得名单后也要固定这次建队的身份。
-        pinned.current = team.incarnationId
+        if (!team || !member || (pinned.current.memberSessionId && pinned.current.memberSessionId !== member.sessionId))
+          return { ...source, member: null, messages: [], ended: true }
+        // 同一次建队也可能重新启动同名成员。详情页只跟随首次选中的执行。
+        pinned.current = { incarnationId: team.incarnationId, memberSessionId: member.sessionId }
         try {
-          const messages = await loadMemberHistory(client, team, agentId, signal)
+          const messages = await loadMemberHistory(client, team, agentId, signal, member.sessionId)
           const live = liveTeam(timeline)
           const ambiguous = live?.team.members.filter(row =>
             row.agentId === agentId || row.sessionId === member.sessionId).length !== 1

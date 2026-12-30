@@ -22,6 +22,7 @@ test('本机成员页读取指定实例的输出，记录失效时清空并能�
     const { ApiClient } = require('./src/core/client')
     const paths = []
     let missing = false, incarnationId = 'original', live = false, duplicate = false
+    let execution = 'child', receipt = 'child', hold
     const client = new ApiClient({ id: '@phone', name: '此手机', auth: 'lan', url: 'http://127.0.0.1:3457' }, 'fixture', {
       localInstanceId: 'fixture',
       fetch: async (url, init) => {
@@ -29,16 +30,21 @@ test('本机成员页读取指定实例的输出，记录失效时清空并能�
         assert.equal(init.method, 'GET')
         paths.push(pathname + search)
         const team = { name: 'board', leadSessionId: 'lead', incarnationId, members: [
-          { name: 'qa', agentId: 'qa@board', sessionId: 'child', activity: 'active', status: 'running' },
+          { name: 'qa', agentId: 'qa@board', sessionId: execution, activity: 'active', status: 'running' },
           ...(duplicate ? [{ name: 'qa', agentId: 'other@board', sessionId: 'child', activity: 'active', status: 'running' }] : []),
         ] }
         const status = missing && pathname.endsWith('/transcript') ? 404 : 200
         const body = pathname.endsWith('/summary') ? { workDir: '/fixture' }
           : pathname.endsWith('/workbench') ? { sessionId: 'lead', teamName: 'board', incarnationId, source: live ? 'live' : 'archive',
             snapshots: [{ team, tasks: [], messages: [] }] }
-          : missing ? { error: 'NOT_FOUND' } : { messages: [
+          : missing ? { error: 'NOT_FOUND' } : { memberSessionId: receipt, messages: [
             { id: 'output', type: 'assistant', content: '验证通过', timestamp: '2026-01-01' },
           ] }
+        if (hold && pathname.endsWith('/transcript')) {
+          const pending = hold
+          hold = undefined
+          await pending.promise
+        }
         return { url, ok: status === 200, status, redirected: false, text: async () => JSON.stringify(body) }
       }
     })
@@ -55,7 +61,7 @@ test('本机成员页读取指定实例的输出，记录失效时清空并能�
     assert.equal(find(firstView, 'FlatList').props.data[0].item.text, '验证通过')
     assert.deepEqual(paths.filter(path => path.startsWith('/api/teams/')), [
       '/api/teams/session/lead/workbench?incarnationId=original',
-      '/api/teams/board/members/qa%40board/transcript?leadSessionId=lead&incarnationId=original',
+      '/api/teams/board/members/qa%40board/transcript?leadSessionId=lead&incarnationId=original&memberSessionId=child',
     ])
     const refresh = async () => {
       find(render(), 'NavBar').props.right.props.onPress()
@@ -79,11 +85,45 @@ test('本机成员页读取指定实例的输出，记录失效时清空并能�
     assert.ok(find(await refresh(), 'ReadOnlyBar'), 'archive')
     live = true
     assert.ok(find(await refresh(), 'Approval'), 'unique legacy session')
+    receipt = 'another'
+    const wrong = await refresh()
+    assert.equal(find(wrong, 'FlatList'), undefined)
+    assert.equal(find(wrong, 'Approval'), undefined)
+    assert.match(find(wrong, 'InlineError').props.text, /记录/)
+    receipt = 'child'
+    assert.ok(find(await refresh(), 'Approval'))
+    const delayed = hold = Promise.withResolvers()
+    await refresh()
+    assert.equal(hold, undefined, 'the original transcript is in flight')
+    const reads = paths.filter(path => path.includes('/transcript')).length
+    execution = 'replacement'
+    assert.ok(find(await refresh(), 'EmptyState'), 'same team and agent, different execution')
+    delayed.resolve()
+    await tick()
+    assert.ok(find(render(), 'EmptyState'))
+    assert.equal(find(render(), 'FlatList'), undefined)
+    assert.equal(find(render(), 'Approval'), undefined)
+    assert.equal(paths.filter(path => path.includes('/transcript')).length, reads)
+    execution = 'child'
     duplicate = true
     const ambiguous = await refresh()
     assert.ok(find(ambiguous, 'ReadOnlyBar'), 'two live agent IDs share one session')
     assert.equal(find(ambiguous, 'NavBar').props.title, 'qa@board', 'duplicate names need a distinct member title')
     lead()
+    // 成员在活动面板点击与详情页第一次读取之间已被替换。
+    duplicate = false
+    route.memberSessionId = 'previous'
+    const selected = entry.render()
+    assert.notEqual(selected.key, first.key)
+    assert.equal(selected.props.memberSessionId, 'previous')
+    const moved = screen(selected.type)
+    const beforeOpen = paths.filter(path => path.includes('/transcript')).length
+    moved.render(selected.props)
+    await tick()
+    assert.ok(find(moved.render(selected.props), 'EmptyState'))
+    assert.equal(paths.filter(path => path.includes('/transcript')).length, beforeOpen)
+    moved.dispose()
+    delete route.memberSessionId
     app.phoneInstance = 'b'
     assert.notEqual(entry.render().key, first.key)
     app.phoneBusy = true

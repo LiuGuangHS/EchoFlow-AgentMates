@@ -140,12 +140,33 @@ export function isLocalCommandEntry(entry: HistoryEntry) {
 }
 
 /** 一个成员最近的执行记录（原始条目，由页面和主对话走同一套归一化）。 */
-export async function loadMemberHistory(client: ApiClient, team: { name: string; incarnationId?: string; leadSessionId?: string }, agentId: string, signal: AbortSignal) {
+export async function loadMemberHistory(
+  client: ApiClient,
+  team: { name: string; incarnationId?: string; leadSessionId?: string },
+  agentId: string,
+  signal: AbortSignal,
+  memberSessionId?: string,
+) {
   const params = new URLSearchParams()
   if (team.leadSessionId) params.set('leadSessionId', team.leadSessionId)
   if (team.incarnationId) params.set('incarnationId', team.incarnationId)
+  // Native Swarm resolves its own transcript by agent ID and rejects a CLI session ID.
+  const execution = /^native-swarm-[a-f0-9]{64}$/.test(team.name) ? undefined : memberSessionId
+  if (execution) params.set('memberSessionId', execution)
   const query = params.toString()
-  const response = await client.get<{ messages?: HistoryEntry[] }>(`/api/teams/${encodeURIComponent(team.name)}/members/${encodeURIComponent(agentId)}/transcript${query ? `?${query}` : ''}`, { signal })
+  const response = await client.get<{ messages?: HistoryEntry[]; memberSessionId?: string }>(
+    `/api/teams/${encodeURIComponent(team.name)}/members/${encodeURIComponent(agentId)}/transcript${query ? `?${query}` : ''}`,
+    { signal },
+  )
+  if (execution) {
+    let confirmed = response.memberSessionId
+    // Older hosts may ignore the parameter. Check the roster again before showing their output.
+    if (confirmed === undefined && team.leadSessionId && !signal.aborted) {
+      const latest = await loadTeam(client, team.leadSessionId, signal, team.incarnationId)
+      if (latest?.teamName === team.name) confirmed = teamMembers(latest).find(row => row.agentId === agentId)?.sessionId
+    }
+    if (confirmed !== execution) throw new ApiError('成员执行记录已失效，请刷新后重试。', 409)
+  }
   return (response.messages ?? []).filter((entry) => !isLocalCommandEntry(entry))
 }
 

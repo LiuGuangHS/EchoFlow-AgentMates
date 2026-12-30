@@ -1,5 +1,6 @@
 import { expect, test } from 'bun:test'
 import { ApiClient } from '../../core/client'
+import type { HistoryEntry } from '../../core/types'
 import { loadTaskList, loadTeam, loadMemberHistory, taskState, teamMessageText, memberState, memberTasks, teamMembers, type TaskInfo, type TeamMember, type TeamWorkbenchSnapshot } from './activityData'
 const task = (patch: Partial<TaskInfo>): TaskInfo => ({ id: '1', subject: '任务', description: '', status: 'pending', blocks: [], blockedBy: [], taskListId: 'session', ...patch })
 const member = (patch: Partial<TeamMember>): TeamMember => ({ agentId: 'qa@team', name: 'qa', agentType: 'QA', status: 'running', ...patch })
@@ -48,6 +49,58 @@ test('real API paths encode identity and distinguish absent team from failure', 
   expect(transcript.paths[0]).toContain('/api/teams/team%2Fa/members/qa%40team/transcript?')
   expect(transcript.paths[0]).toContain('incarnationId=first')
   expect(transcript.paths[0]).toContain('leadSessionId=session%2Fa')
+})
+
+test('成员记录按执行 ID 精确读取，拒绝其他执行的回执', async () => {
+  const signal = new AbortController().signal
+  const team = snapshot([member({})]).team
+  const messages: HistoryEntry[] = [
+    { id: 'reply', timestamp: '2026-12-12T09:00:00Z', type: 'assistant', content: '本次输出' },
+  ]
+  const execution = 'child/a+b'
+  const current = client({ memberSessionId: execution, messages })
+  expect(await loadMemberHistory(current.api, team, 'qa@team', signal, execution)).toEqual(messages)
+  expect(current.paths).toEqual([
+    'http://127.0.0.1:3457/api/teams/team%2Fa/members/qa%40team/transcript?leadSessionId=session%2Fa&incarnationId=first&memberSessionId=child%2Fa%2Bb',
+  ])
+  for (const memberSessionId of ['other', '', null, 1]) {
+    const stale = client({ memberSessionId, messages })
+    await expect(loadMemberHistory(stale.api, team, 'qa@team', signal, execution)).rejects.toMatchObject({ status: 409 })
+    expect(stale.paths).toHaveLength(1)
+  }
+})
+
+test('旧主机未回显执行 ID 时核对同代名单，成员已更换则丢弃输出', async () => {
+  const signal = new AbortController().signal
+  for (const sessionId of ['original', 'replacement', undefined]) {
+    const frame = snapshot([member({ sessionId })])
+    const messages: HistoryEntry[] = [
+      { id: 'old-reply', timestamp: '2026-12-12T08:00:00Z', type: 'assistant', content: '旧主机输出' },
+    ]
+    const legacy = client({
+      messages, teamName: frame.team.name, sessionId: frame.team.leadSessionId,
+      incarnationId: 'first', snapshots: [frame], source: 'live',
+    })
+    const read = loadMemberHistory(legacy.api, frame.team, 'qa@team', signal, 'original')
+    if (sessionId === 'original') expect(await read).toEqual(messages)
+    else await expect(read).rejects.toMatchObject({ status: 409 })
+    expect(legacy.paths).toHaveLength(2)
+    expect(legacy.paths[1]).toEndWith('/api/teams/session/session%2Fa/workbench?incarnationId=first')
+  }
+})
+
+test('Native Swarm 和无执行 ID 的旧成员沿用原查询，普通同前缀团队仍绑定执行', async () => {
+  const signal = new AbortController().signal
+  const swarm = 'native-swarm-' + 'a'.repeat(64)
+  const team = snapshot([]).team
+  const legacy = client({ messages: [] })
+  await loadMemberHistory(legacy.api, { ...team, name: swarm }, 'worker', signal, 'unused')
+  await loadMemberHistory(legacy.api, team, 'worker', signal)
+  expect(legacy.paths).toHaveLength(2)
+  for (const path of legacy.paths) expect(path).toEndWith('/transcript?leadSessionId=session%2Fa&incarnationId=first')
+  const ordinary = client({ memberSessionId: 'child', messages: [] })
+  await loadMemberHistory(ordinary.api, { ...team, name: swarm + '-qa' }, 'worker', signal, 'child')
+  expect(ordinary.paths[0]).toEndWith('&memberSessionId=child')
 })
 
 test('team communications show human text instead of protocol JSON', () => {

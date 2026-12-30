@@ -59,7 +59,7 @@ import { validApprovalIdentity } from '../../ui/approvalData'
 import { teamLaunchNotice, teamPlanSurface, teamRuntime } from '../../core/teamPlan'
 import { teamStopTarget } from '../../../../src/shared/stopTarget'
 import { useTeamPlan } from '../../ui/team/useTeamPlan'
-import { TeamPlanCard } from '../../ui/team/TeamPlanCard'
+import { TeamPlanCard, type TeamWorkspace } from '../../ui/team/TeamPlanCard'
 import { TeamPlanSheet } from '../../ui/team/TeamPlanSheet'
 import { TeamControlSheet } from '../../ui/team/TeamControlSheet'
 import { ChatComposer } from '../../ui/ChatComposer'
@@ -174,6 +174,11 @@ function chatBusy(state: ChatState) {
     state.items.some(item => item.type === 'user' && item.pending)
 }
 
+function hasUnconfirmedInput(state: ChatState) {
+  return state.items.some(item => item.type === 'user' &&
+    (item.pending || item.delivery === 'pending' || item.delivery === 'uncertain'))
+}
+
 function matchesEditRuntime(edit: EditPreview, live: ChatState, fallback: ChatState['runtime']) {
   const current = live.runtime ?? fallback
   return !live.antigravity && (edit.runtime ? runtimeMatches(current, edit.runtime) : !current)
@@ -232,7 +237,7 @@ function ChatSession({
 }) {
   const { client, host, credential, error: connectionError } = useConnection(hostId)
   const {
-    drafts, startPhone, phoneBusy, phoneError, phoneProject, registry,
+    drafts, startPhone, phoneBusy, phoneError, phoneProject, registry, workspaceAvailable,
     ready: loadedRegistry, error: registryError,
   } = useApp()
   const local = hostId === phoneId
@@ -1478,12 +1483,12 @@ function ChatSession({
     }
     return false
   }
-  const [archiveTarget, setArchiveTarget] = useState<{ client: ApiClient; signal: AbortSignal }>()
+  const [focusedTarget, setFocusedTarget] = useState<{ client: ApiClient; signal: AbortSignal }>()
   const archiving = useRef(false)
   useFocusEffect(useCallback(() => {
     if (!client || !ready) return
     const controller = new AbortController()
-    setArchiveTarget({ client, signal: controller.signal })
+    setFocusedTarget({ client, signal: controller.signal })
     return () => {
       controller.abort()
       setPanel(current => current === 'menu' ? null : current)
@@ -1493,18 +1498,52 @@ function ChatSession({
       }
     }
   }, [client, ready]))
-  const archiveDisabled = !ready || !client || client.host.id !== hostId || archiveTarget?.client !== client ||
+  // 普通队列只在本页，离开后才退回草稿。交接前先核对本页输入和当前设备的连接代次。
+  const canHandoffTeam = teamSurface === 'interrupted' && workspaceAvailable && loadedRegistry && !registryError &&
+    registry.selectedId === hostId && host === registry.hosts.find(entry => entry.id === hostId) &&
+    workbenchClient?.host.id === hostId && workbenchClient.host.auth === 'lan' && !workbenchClient.host.page &&
+    loaded.owner === workbenchClient && !connectionError && !(local && (phoneBusy || phoneError)) &&
+    session?.id === id && !session.archived && !workspaceMissing && !working && !panel && !selected &&
+    !queue.length && !draft && !attachments.length && !references.length && !team && !composer.selectedCommand &&
+    !state.retiredInputs?.length && !state.configPending && !hasUnconfirmedInput(state)
+  const currentTeamWorkspace = useRef<TeamWorkspace | undefined>(undefined)
+  const teamWorkspace = useMemo(() => {
+    if (plan?.sessionId !== id) return
+    if (!canHandoffTeam || !focusedTarget || focusedTarget.client !== workbenchClient) return
+    const workspace: TeamWorkspace = {
+      client: focusedTarget.client,
+      sessionId: id,
+      isCurrent() {
+        const live = transport.current?.state
+        const { task, phase, edit } = handoff.current
+        return registry.selectedId === hostId && currentTeamWorkspace.current === workspace && !focusedTarget.signal.aborted &&
+          mounted.current && focused.current && AppState.currentState === 'active' &&
+          !draftOwner.aborted && !deleted.current && !mutating.current && deleteTarget.current !== workbenchClient &&
+          !archiving.current && !activeMenu.current && !activeEdit.current && !edit && (!task || phase === 'done' || phase === 'failed') &&
+          !firstDelivery.current && !retiredInputs.current.length && leaving.current === composer &&
+          connectionRef.current === 'ready' && connectionEpoch.current === workbenchEpoch &&
+          live?.sessionId === id && live.teamPlanSignal === state.teamPlanSignal && !live.configPending &&
+          !hasUnconfirmedInput(live)
+      },
+    }
+    return workspace
+  }, [canHandoffTeam, focusedTarget, workbenchClient, workbenchEpoch, registry, hostId, id, draftOwner, composer, plan, state.teamPlanSignal])
+  useLayoutEffect(() => {
+    currentTeamWorkspace.current = teamWorkspace
+    return () => { currentTeamWorkspace.current = undefined }
+  }, [teamWorkspace])
+  const archiveDisabled = !ready || !client || client.host.id !== hostId || focusedTarget?.client !== client ||
     session?.id !== id || busy || teamWorking || backgroundCount > 0 || working || !!menuBusy ||
     state.configPending || queue.length > 0
   async function archive() {
-    if (archiveDisabled || !archiveTarget || archiveTarget.signal.aborted || archiving.current ||
+    if (archiveDisabled || !focusedTarget || focusedTarget.signal.aborted || archiving.current ||
         draftOwner.aborted || connectionRef.current !== 'ready') return
-    const { signal } = archiveTarget
+    const { signal } = focusedTarget
     archiving.current = true
     setWorking(true)
     setError('')
     try {
-      await setSessionArchived(archiveTarget.client, id, true, signal)
+      await setSessionArchived(focusedTarget.client, id, true, signal)
     } catch (e) {
       if (signal.aborted) return
       archiving.current = false
@@ -2006,6 +2045,8 @@ function ChatSession({
         surface={teamSurface}
         team={teamPlan}
         ready={ready}
+        hostId={hostId}
+        workspace={teamWorkspace}
         onOpen={() => setTeamSheet({ planId: teamPlan.plan?.planId, open: true })}
       />
     ) : null,
@@ -2569,7 +2610,13 @@ function ChatSession({
         launching={teamLaunching}
         onOpenMember={(team, member) => {
           setPanel(null)
-          router.push({ pathname: '/member', params: { host: hostId, id, agent: member.id, incarnationId: team.incarnationId } })
+          router.push({
+            pathname: '/member',
+            params: {
+              host: hostId, id, agent: member.id, incarnationId: team.incarnationId,
+              ...(member.sessionId && { memberSessionId: member.sessionId }),
+            },
+          })
         }}
       />
       <MessageMenu

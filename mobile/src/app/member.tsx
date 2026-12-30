@@ -5,10 +5,10 @@ import { PhoneUnavailable } from '../ui/computer/PhoneUnavailable'
 import { EmptyState, NavBar, ScreenView } from '../ui/kit'
 import { MemberRun } from '../ui/activity/MemberRun'
 
-/** /member?host&id&agent&incarnationId —— 团队里一个成员的任务和只读执行记录。 */
+/** /member?host&id&agent&incarnationId&memberSessionId —— 团队里一个成员的任务和只读执行记录。 */
 export default function Member() {
-  const { host, id, agent, incarnationId } = useLocalSearchParams<{
-    host?: string; id?: string; agent?: string; incarnationId?: string
+  const { host, id, agent, incarnationId, memberSessionId } = useLocalSearchParams<{
+    host?: string; id?: string; agent?: string; incarnationId?: string; memberSessionId?: string
   }>()
   const { registry, phoneInstance, phoneBusy, phoneError } = useApp()
   const hostId = host ?? registry.selectedId ?? ''
@@ -21,6 +21,6 @@ export default function Member() {
         <EmptyState title="找不到这个成员" detail="团队可能已经结束，请回到会话重新打开。" />
       </ScreenView>
     )
-  return <MemberRun key={JSON.stringify([hostId, local && phoneInstance, id, agent, incarnationId])}
-    hostId={hostId} sessionId={id} agentId={agent} incarnationId={incarnationId} />
+  return <MemberRun key={JSON.stringify([hostId, local && phoneInstance, id, agent, incarnationId, memberSessionId])}
+    hostId={hostId} sessionId={id} agentId={agent} incarnationId={incarnationId} memberSessionId={memberSessionId} />
 }

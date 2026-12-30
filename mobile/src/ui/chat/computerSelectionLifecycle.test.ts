@@ -2572,6 +2572,153 @@ const mutationSession = networkClock + `
   const { beginSessionMutation, takeSessionStale } = require('./src/core/sessionStale')
 `
 
+test('从聊天活动面板点入成员详情时携带选中执行，旧成员保留原路由', () => {
+  runChat(mutationSession + `
+    const visits = []
+    require('expo-router').router.push = next => visits.push(next)
+    const open = view('ActivitySheet').onOpenMember
+    const board = { incarnationId: 'run' }
+    open(board, { id: 'qa', sessionId: 'child' })
+    open(board, { id: 'legacy' })
+    const params = { host: host.id, id: route.id, incarnationId: 'run' }
+    assert.deepEqual(visits, [
+      { pathname: '/member', params: { ...params, agent: 'qa', memberSessionId: 'child' } },
+      { pathname: '/member', params: { ...params, agent: 'legacy' } },
+    ])
+    assert.deepEqual(writes, [])
+    blur()
+  `, 'android')
+})
+
+const interruptedTeam = mutationSession + `
+  team.plan = { state: 'interrupted', planId: 'p', incarnationId: 'run', teamName: 'Board', revision: 4, sessionId: route.id }
+  const teamCard = () => find(composer().above, 'TeamPlanCard').props
+  const recovery = () => teamCard().workspace
+  assert.equal(teamCard().hostId, host.id)
+  assert.equal(recovery(), undefined)
+  app.workspaceAvailable = true
+  await flushEffects()
+  const original = recovery()
+  assert.equal(original?.client, client)
+  assert.equal(original.sessionId, route.id)
+  assert.equal(original.isCurrent(), true)
+  assert.equal(recovery(), original)
+`
+
+test('中断团队交接保留原生草稿、材料和仍在聊天页的待提交队列', () => {
+  runChat(interruptedTeam + `
+    composer().onDraft('草稿')
+    assert.equal(original.isCurrent(), false)
+    assert.equal(recovery(), undefined)
+    assert.equal(drafts.get(key), '草稿')
+    composer().onDraft('')
+    composer().onReferences([computerUseReference])
+    assert.equal(recovery(), undefined)
+    composer().onReferences([])
+    composer().onAttachments([{ type: 'file', id: 'f', name: 'f.txt', bytes: 1 }])
+    assert.equal(recovery(), undefined)
+    composer().onAttachments([])
+    await flushEffects()
+    assert.equal(recovery().isCurrent(), true)
+    assert.equal(original.isCurrent(), false)
+    socket.receive({ type: 'status', state: 'thinking' })
+    composer().onDraft('Q')
+    assert.equal(composer().onSend(), true)
+    assert.equal(drafts.has(key), false)
+    assert.equal(recovery(), undefined)
+    assert.deepEqual(queued().items.map(item => item.text), ['Q'])
+    assert.deepEqual(messages(), [])
+    assert.deepEqual(writes, [])
+    blur()
+  `, 'android')
+})
+
+test('中断团队交接在失焦、设备切换和同号连接重建后拒绝旧点击', () => {
+  runChat(interruptedTeam + `
+    blur()
+    assert.equal(original.isCurrent(), false)
+    focus()
+    await flushEffects()
+    assert.equal(original.isCurrent(), false)
+    const refocused = recovery()
+    assert.equal(refocused.isCurrent(), true)
+    app.registry = { ...app.registry }
+    await flushEffects()
+    assert.equal(refocused.isCurrent(), false)
+    const reselected = recovery()
+    assert.equal(reselected.isCurrent(), true)
+    app.registry.selectedId = 'other'
+    await flushEffects()
+    assert.equal(recovery(), undefined)
+    app.registry.selectedId = host.id
+    await flushEffects()
+    assert.equal(reselected.isCurrent(), false)
+    const previous = recovery()
+    app.registry = { ...app.registry, hosts: [{ ...host }] }
+    await flushEffects()
+    assert.equal(previous.isCurrent(), false)
+    assert.equal(recovery(), undefined)
+    app.registry.hosts = [host]
+    await flushEffects()
+    const beforeChange = recovery()
+    assert.equal(beforeChange.isCurrent(), true)
+    client = { ...client }
+    await sync()
+    blur()
+    focus()
+    await flushEffects()
+    assert.equal(beforeChange.isCurrent(), false)
+    assert.equal(recovery().client, client)
+    assert.equal(recovery().isCurrent(), true)
+    host.auth = 'remote'
+    await flushEffects()
+    assert.equal(recovery(), undefined)
+    assert.deepEqual(writes, [])
+    blur()
+  `, 'android')
+})
+
+test.each(['changed', 'deleted'])('回退或删除中同步撤销中断团队交接，旧点击不能跨过 %s', outcome => {
+  runChat(interruptedTeam + `
+    const finish = beginSessionMutation(client, route.id)
+    assert.equal(original.isCurrent(), false)
+    assert.equal(recovery(), undefined)
+    finish(${JSON.stringify(outcome)})
+    assert.equal(original.isCurrent(), false)
+    assert.equal(recovery(), undefined)
+    assert.deepEqual(writes, [])
+    blur()
+  `, 'android')
+})
+
+test('中断团队点击不能越过本页删除确认或待确认的发送', () => {
+  runChat(interruptedTeam + `
+    view('ActionMenu').items.find(item => item?.key === 'delete').onPress()
+    assert.equal(original.isCurrent(), false)
+    assert.equal(recovery(), undefined)
+    await flushEffects()
+    view('ConfirmSheet').onClose()
+    await flushEffects()
+    const current = recovery()
+    assert.equal(current.isCurrent(), true)
+    assert.equal(original.isCurrent(), false)
+    socket.lost = true
+    composer().onDraft('pending')
+    assert.equal(composer().onSend(), true)
+    assert.equal(current.isCurrent(), false)
+    assert.equal(recovery(), undefined)
+    // 回合错误可以清掉 pending 气泡，发送仍在等确认。
+    socket.receive({ type: 'error', code: 'CLI_ERROR', message: 'failed turn' })
+    const unconfirmed = channel.state.items.find(item => item.text === 'pending')
+    assert.equal(unconfirmed.pending, false)
+    assert.equal(unconfirmed.delivery, 'pending')
+    assert.equal(recovery(), undefined)
+    assert.equal(messages().length, 1)
+    assert.deepEqual(writes, [])
+    blur()
+  `, 'android')
+})
+
 const coveredStream = mutationSession + `
   const material = { type: 'file', id: 'old', name: 'old.txt', data: 'YQ==', bytes: 1 }
   socket.lost = true
