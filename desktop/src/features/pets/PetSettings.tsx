@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useState, useSyncExternalStore, type ReactNode } from 'react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { createStore, useStore } from 'zustand'
 import {
   ArrowLeft,
@@ -115,6 +115,7 @@ function createPetEditor(owner: AbortSignal) {
   let confirmed: DesktopPetPreferences
   let revision = 0
   let lastRead = 0
+  let selectionRevision = 0
 
   function publish() {
     if (owner.aborted) return
@@ -124,6 +125,8 @@ function createPetEditor(owner: AbortSignal) {
       if (edit.pending) Object.assign(pet, { [key]: edit.value })
       else if (edit.error === 'unknown' || !error) error = edit.error
     }
+    // Returning to the original pet is also a newer choice.
+    if (view.getState().pet?.selectedPetId !== pet.selectedPetId) selectionRevision++
     view.setState({ pet, error })
   }
 
@@ -207,7 +210,12 @@ function createPetEditor(owner: AbortSignal) {
     }
   }
 
-  const editor = { view, read, save }
+  const editor = {
+    view,
+    read,
+    save,
+    get selectionRevision() { return selectionRevision },
+  }
   return editor
 }
 
@@ -218,6 +226,7 @@ export function PetSettings() {
   const owner = useSyncExternalStore(subscribeConnection, connectionSignal)
   const editor = useMemo(() => pendingEditors.get(owner) ?? createPetEditor(owner), [owner])
   const { pet: preferences, error } = useStore(editor.view)
+  const catalogRevision = useRef(0)
   const [customPets, setCustomPets] = useState<CustomPet[]>([])
   const [invalidPetCount, setInvalidPetCount] = useState(0)
   const [loading, setLoading] = useState(true)
@@ -236,10 +245,18 @@ export function PetSettings() {
     ? actionSheetGuideZh
     : actionSheetGuideEn
 
+  const beginCatalogRequest = useCallback(() => {
+    const request = ++catalogRevision.current
+    return () => !owner.aborted && request === catalogRevision.current
+  }, [owner])
+
   const load = useCallback(async () => {
+    const isCurrent = beginCatalogRequest()
     setLoading(true)
     setLoadError(false)
     setSaveError(null)
+    setCreateOpen(false)
+    setCreateBusy(false)
 
     try {
       const host = getDesktopHost()
@@ -247,18 +264,19 @@ export function PetSettings() {
         editor.read(true),
         host.isDesktop ? host.pets.list() : Promise.resolve({ pets: [], errors: [] }),
       ])
-      if (owner.aborted) return
+      if (!isCurrent()) return
       setCustomPets(petsResult.pets.map((pet) => ({ source: 'custom' as const, ...pet })))
       setInvalidPetCount(petsResult.errors.length)
     } catch {
-      if (!owner.aborted) setLoadError(true)
+      if (isCurrent()) setLoadError(true)
     } finally {
-      if (!owner.aborted) setLoading(false)
+      if (isCurrent()) setLoading(false)
     }
-  }, [editor, owner])
+  }, [beginCatalogRequest, editor])
 
   useEffect(() => {
     void load()
+    return () => { catalogRevision.current++ }
   }, [load])
 
   useEffect(() => {
@@ -346,6 +364,8 @@ export function PetSettings() {
 
   const handleCreate = async () => {
     if (!createMethod || !createFormValid || createBusy || !preferences) return
+    const isCurrent = beginCatalogRequest()
+    const selectionAtStart = editor.selectionRevision
     setCreateBusy(true)
     setCreateError(null)
     setSaveError(null)
@@ -376,11 +396,13 @@ export function PetSettings() {
             : { errorCode: outcome.errorCode }
       }
     } catch {
+      if (!isCurrent()) return
       setCreateError(t('settings.pets.createError'))
       setCreateBusy(false)
       return
     }
 
+    if (!isCurrent()) return
     if (!created) {
       setCreateBusy(false)
       return
@@ -396,14 +418,18 @@ export function PetSettings() {
 
     try {
       const petsResult = await host.pets.list()
+      if (!isCurrent()) return
       setCustomPets(petsResult.pets.map((pet) => ({ source: 'custom' as const, ...pet })))
       setInvalidPetCount(petsResult.errors.length)
     } catch {
+      if (!isCurrent()) return
       setSaveError(t('settings.pets.loadError'))
     }
 
-    await editor.save('selectedPetId', created.id)
-    setCreateBusy(false)
+    if (editor.selectionRevision === selectionAtStart) {
+      await editor.save('selectedPetId', created.id)
+    }
+    if (isCurrent()) setCreateBusy(false)
   }
 
   const pets: readonly PetDescriptor[] = [...BUILTIN_PETS, ...customPets]

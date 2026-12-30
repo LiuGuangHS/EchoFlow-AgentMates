@@ -65,6 +65,11 @@ type SessionObservation = {
   resolvedChat?: PerSessionState
 }
 
+type PreferenceWrite = {
+  owner: AbortSignal
+  settledAtRead?: number
+}
+
 type ApprovalNavigation = {
   id: string
   controller: AbortController
@@ -107,9 +112,8 @@ export function PetApp() {
     DEFAULT_PANEL_PLACEMENT,
   )
   const preferencesRef = useRef<DesktopPetPreferences | null>(null)
-  const pendingPreferencePatchesRef = useRef(new Map<number, Partial<DesktopPetPreferences>>())
-  const nextPreferencePatchIdRef = useRef(0)
-  const attemptedMissingCustomIdRef = useRef<string | null>(null)
+  const preferenceReads = useRef({ started: 0, applied: 0 })
+  const preferenceWrites = useRef(new Map<keyof DesktopPetPreferences, PreferenceWrite>())
   const transientTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const stackRef = useRef<HTMLDivElement | null>(null)
   const mascotRef = useRef<HTMLButtonElement | null>(null)
@@ -147,49 +151,62 @@ export function PetApp() {
     }
   }, [])
 
-  const persistPreferences = useCallback(async (patch: Partial<DesktopPetPreferences>) => {
+  const persistPreference = useCallback(async <K extends keyof DesktopPetPreferences>(
+    key: K,
+    value: DesktopPetPreferences[K],
+  ) => {
     const current = preferencesRef.current
     if (!current) return false
 
-    const requestId = ++nextPreferencePatchIdRef.current
-    pendingPreferencePatchesRef.current.set(requestId, patch)
-    const next = { ...current, ...patch }
+    const write: PreferenceWrite = { owner: connectionSignal() }
+    preferenceWrites.current.set(key, write)
+    const next = { ...current, [key]: value }
     preferencesRef.current = next
     setPreferences(next)
     try {
-      await desktopUiPreferencesApi.updatePetPreferences(patch)
+      await desktopUiPreferencesApi.updatePetPreferences({ [key]: value })
       return true
     } catch {
       // The next preference refresh reconciles a rejected optimistic update.
       return false
     } finally {
-      pendingPreferencePatchesRef.current.delete(requestId)
+      write.settledAtRead = preferenceReads.current.started
     }
+  }, [])
+
+  const refreshPreferences = useCallback(async (signal: AbortSignal) => {
+    const owner = connectionSignal()
+    const read = ++preferenceReads.current.started
+    const { pet } = await desktopUiPreferencesApi.getPetPreferences()
+    const current = preferencesRef.current
+    if (signal.aborted || owner.aborted || !current || read < preferenceReads.current.applied) return
+
+    preferenceReads.current.applied = read
+    const next = { ...pet }
+    for (const [key, write] of preferenceWrites.current) {
+      // Only reads started after the receipt can reconcile this field.
+      if (write.owner.aborted || (write.settledAtRead !== undefined && read > write.settledAtRead)) {
+        preferenceWrites.current.delete(key)
+      } else {
+        Object.assign(next, { [key]: current[key] })
+      }
+    }
+    preferencesRef.current = next
+    setPreferences(next)
+    return next
   }, [])
 
   useEffect(() => {
     if (!preferences) return
-    let cancelled = false
-    const refresh = async () => {
-      try {
-        const { pet: nextPetPreferences } = await desktopUiPreferencesApi.getPetPreferences()
-        if (cancelled) return
-        let nextPet = nextPetPreferences
-        for (const pendingPatch of pendingPreferencePatchesRef.current.values()) {
-          nextPet = { ...nextPet, ...pendingPatch }
-        }
-        preferencesRef.current = nextPet
-        setPreferences(nextPet)
-      } catch {
-        // Settings remain usable with the last known local preferences.
-      }
-    }
-    const timer = setInterval(() => void refresh(), 1_500)
+    const controller = new AbortController()
+    const timer = setInterval(() => {
+      void refreshPreferences(controller.signal).catch(() => {})
+    }, 1_500)
     return () => {
-      cancelled = true
+      controller.abort()
       clearInterval(timer)
     }
-  }, [preferences !== null])
+  }, [preferences !== null, refreshPreferences])
 
   useEffect(() => {
     if (!preferences) return
@@ -212,57 +229,45 @@ export function PetApp() {
     }
   }, [preferences !== null])
 
+  const selectedPetId = preferences?.selectedPetId
+  const missingCustomPet = selectedPetId?.startsWith('custom:')
+    && !customPets.some(pet => pet.id === selectedPetId)
+
   useEffect(() => {
-    if (!preferences) return
-    let cancelled = false
+    if (!selectedPetId) return
+    const controller = new AbortController()
     let inFlight = false
     const refresh = async () => {
       if (inFlight) return
       inFlight = true
+      const owner = connectionSignal()
+      const isCurrent = () => !controller.signal.aborted && !owner.aborted
+        && preferencesRef.current?.selectedPetId === selectedPetId
       try {
         const result = await getDesktopHost().pets.list()
-        if (!cancelled) setCustomPets(toCustomPets(result))
+        if (!isCurrent()) return
+        const nextPets = toCustomPets(result)
+        setCustomPets(nextPets)
+        if (missingCustomPet && !nextPets.some(pet => pet.id === selectedPetId)) {
+          // The settings window can save another choice between polls.
+          const confirmed = await refreshPreferences(controller.signal)
+          if (isCurrent() && confirmed?.selectedPetId === selectedPetId) {
+            void persistPreference('selectedPetId', BUILTIN_PETS[0]!.id)
+          }
+        }
       } catch {
         // Keep the last validated catalog while a package is being replaced.
       } finally {
         inFlight = false
       }
     }
+    if (missingCustomPet) void refresh()
     const timer = setInterval(() => void refresh(), CUSTOM_PET_REFRESH_INTERVAL_MS)
     return () => {
-      cancelled = true
+      controller.abort()
       clearInterval(timer)
     }
-  }, [preferences !== null])
-
-  useEffect(() => {
-    const selectedPetId = preferences?.selectedPetId
-    if (!selectedPetId?.startsWith('custom:')) {
-      attemptedMissingCustomIdRef.current = null
-      return
-    }
-    if (customPets.some((pet) => pet.id === selectedPetId)) {
-      attemptedMissingCustomIdRef.current = null
-      return
-    }
-    if (attemptedMissingCustomIdRef.current === selectedPetId) return
-
-    attemptedMissingCustomIdRef.current = selectedPetId
-    let cancelled = false
-    void getDesktopHost().pets.list()
-      .then((result) => {
-        if (cancelled) return
-        const nextPets = toCustomPets(result)
-        setCustomPets(nextPets)
-        if (!nextPets.some((pet) => pet.id === selectedPetId)) {
-          void persistPreferences({ selectedPetId: BUILTIN_PETS[0]!.id })
-        }
-      })
-      .catch(() => {})
-    return () => {
-      cancelled = true
-    }
-  }, [customPets, persistPreferences, preferences?.selectedPetId])
+  }, [missingCustomPet, persistPreference, refreshPreferences, selectedPetId])
 
   const observedSessions = useMemo(
     () => [...sessions]
@@ -385,7 +390,7 @@ export function PetApp() {
 
   const closePet = useCallback(async () => {
     cancelNavigation()
-    const persisted = await persistPreferences({ enabled: false })
+    const persisted = await persistPreference('enabled', false)
     if (!persisted) {
       setActionError(t('pet.window.saveError'))
       return
@@ -394,10 +399,10 @@ export function PetApp() {
     try {
       await getDesktopHost().pets.hide()
     } catch {
-      await persistPreferences({ enabled: true })
+      await persistPreference('enabled', true)
       setActionError(t('pet.window.closeError'))
     }
-  }, [cancelNavigation, persistPreferences, t])
+  }, [cancelNavigation, persistPreference, t])
 
   const primaryActivity = permissionActivities[0] ?? activities[0]
   const baseAnimation = primaryActivity ? petStatusAnimation(primaryActivity.status) : 'idle'
@@ -405,8 +410,8 @@ export function PetApp() {
     ? `running-${dragDirection}` as const
     : transientState ?? baseAnimation
   const allPets: readonly PetDescriptor[] = [...BUILTIN_PETS, ...customPets]
-  const selectedPet = allPets.find((pet) => pet.id === preferences?.selectedPetId)
-    ?? findBuiltinPet(preferences?.selectedPetId ?? '')
+  const selectedPet = allPets.find((pet) => pet.id === selectedPetId)
+    ?? findBuiltinPet(selectedPetId ?? '')
   const showPermissionCard = permissionPanelOpen && permissionActivities.length > 0
   const showTaskCard = !showPermissionCard && (
     Boolean(actionError) || Boolean(preferences?.showTaskPanel && activities.length > 0)
@@ -753,7 +758,7 @@ export function PetApp() {
               onMouseLeave={(event) => releasePointerPassthrough(event.relatedTarget)}
               onClick={() => {
                 setPermissionPanelOpen(false)
-                void persistPreferences({ showTaskPanel: true })
+                void persistPreference('showTaskPanel', true)
               }}
             >
               {activities.length}
@@ -791,7 +796,7 @@ export function PetApp() {
             onCollapse={() => {
               setPermissionPanelOpen(false)
               setActionError(null)
-              if (!showPermissionCard) void persistPreferences({ showTaskPanel: false })
+              if (!showPermissionCard) void persistPreference('showTaskPanel', false)
             }}
           />
         )}

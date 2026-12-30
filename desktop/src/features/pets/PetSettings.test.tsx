@@ -4,6 +4,7 @@ import '@testing-library/jest-dom'
 import { ApiError } from '@/api/client'
 import { endConnection } from '@/api/connectionLifetime'
 import type { DesktopPetPreferences, DesktopPetPreferencesUpdateResponse } from '../../api/desktopUiPreferences'
+import type { DesktopPetListResult } from '../../lib/desktopHost/types'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { PetSettings } from './PetSettings'
 
@@ -575,22 +576,154 @@ describe('PetSettings', () => {
     )
   })
 
+  const orbitFoxCatalog: DesktopPetListResult = {
+    pets: [{
+      id: 'custom:orbit-fox',
+      displayName: 'Orbit Fox',
+      description: 'A bright local companion.',
+      manifestVersion: 1,
+      spriteVersionNumber: 1,
+      imagePath: 'pet.webp',
+      motionProfile: 'soft-spring-v1',
+      mimeType: 'image/webp',
+      dataUrl: 'data:image/webp;base64,AAAA',
+    }],
+    errors: [],
+  }
+
+  describe('selection during pet creation', () => {
+    async function startCreation() {
+      fireEvent.click(await screen.findByRole('button', { name: 'Add pet' }))
+      fireEvent.click(screen.getByRole('button', { name: /Use a picture you already have/ }))
+      fireEvent.change(screen.getByRole('textbox', { name: 'Pet ID' }), { target: { value: 'orbit-fox' } })
+      fireEvent.change(screen.getByRole('textbox', { name: 'Display name' }), { target: { value: 'Orbit Fox' } })
+      fireEvent.change(screen.getByRole('textbox', { name: 'Description' }), { target: { value: 'A bright local companion.' } })
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Pick a picture' })) })
+      expect(createFromImageMock).toHaveBeenCalledOnce()
+    }
+
+    function selectButton(name: string) {
+      return screen.getByRole('heading', { name }).closest('article')!.querySelector('button')!
+    }
+
+    it('keeps a manual choice after reopening settings while the native picker is pending', async () => {
+      const creation = Promise.withResolvers<{ id: string }>()
+      createFromImageMock.mockReturnValueOnce(creation.promise)
+      const page = render(<PetSettings />)
+      await startCreation()
+      page.unmount()
+      render(<PetSettings />)
+      await screen.findByText('Moon Cat')
+      await act(async () => { fireEvent.click(selectButton('Moon Cat')) })
+      listPetsMock.mockResolvedValueOnce(orbitFoxCatalog)
+      await act(async () => { creation.resolve({ id: 'custom:orbit-fox' }) })
+
+      expect(updatePetPreferencesMock.mock.calls).toEqual([[{ selectedPetId: 'custom:moon-cat' }]])
+      expect(selectButton('Moon Cat')).toHaveAttribute('aria-pressed', 'true')
+      expect((await getPetPreferencesMock()).pet.selectedPetId).toBe('custom:moon-cat')
+    })
+
+    it('honors a selection observed on focus before the native creation result arrives', async () => {
+      const creation = Promise.withResolvers<{ id: string }>()
+      createFromImageMock.mockReturnValueOnce(creation.promise)
+      render(<PetSettings />)
+      await startCreation()
+      getPreferencesMock.mockResolvedValueOnce(preferencesResponse({
+        ...defaultPetPreferences, selectedPetId: 'huhu-plan', size: 160, motionEnabled: false,
+      }))
+      await act(async () => { window.dispatchEvent(new Event('focus')) })
+      listPetsMock.mockResolvedValueOnce(orbitFoxCatalog)
+      await act(async () => { creation.resolve({ id: 'custom:orbit-fox' }) })
+
+      expect(selectButton('弧弧 Huhu')).toHaveAttribute('aria-pressed', 'true')
+      expect(selectButton('Orbit Fox')).toHaveAttribute('aria-pressed', 'false')
+      expect(screen.getByRole('slider')).toHaveValue('160')
+      expect(screen.getByRole('switch', { name: 'Play animations' })).not.toBeChecked()
+      expect(updatePetPreferencesMock).not.toHaveBeenCalled()
+    })
+
+    it('shows the installed pet without overriding a manual round trip during the list refresh', async () => {
+      const list = Promise.withResolvers<DesktopPetListResult>()
+      createFromImageMock.mockResolvedValueOnce({ id: 'custom:orbit-fox' })
+      render(<PetSettings />)
+      await screen.findByText('Moon Cat')
+      listPetsMock.mockReturnValueOnce(list.promise)
+      await startCreation()
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+      await act(async () => { fireEvent.click(selectButton('弧弧 Huhu')) })
+      await act(async () => { fireEvent.click(selectButton('搭搭 Dada')) })
+      await act(async () => { list.resolve(orbitFoxCatalog) })
+
+      expect(selectButton('Orbit Fox')).toHaveAttribute('aria-pressed', 'false')
+      expect(selectButton('搭搭 Dada')).toHaveAttribute('aria-pressed', 'true')
+      expect(updatePetPreferencesMock.mock.calls).toEqual([
+        [{ selectedPetId: 'huhu-plan' }],
+        [{ selectedPetId: 'dada-code' }],
+      ])
+      expect((await getPetPreferencesMock()).pet).toEqual(defaultPetPreferences)
+    })
+
+    it('keeps a newer catalog and its selected custom pet when the creation list returns last', async () => {
+      const list = Promise.withResolvers<DesktopPetListResult>()
+      createFromImageMock.mockResolvedValueOnce({ id: 'custom:orbit-fox' })
+      render(<PetSettings />)
+      await screen.findByText('Moon Cat')
+      listPetsMock.mockReturnValueOnce(list.promise)
+      await startCreation()
+      fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+      await screen.findByText('Moon Cat')
+      await act(async () => { fireEvent.click(selectButton('Moon Cat')) })
+      await act(async () => { list.resolve(orbitFoxCatalog) })
+
+      expect(selectButton('Moon Cat')).toHaveAttribute('aria-pressed', 'true')
+      expect(screen.getByText(/1 custom pet folders were skipped/)).toBeInTheDocument()
+      expect(updatePetPreferencesMock.mock.calls).toEqual([[{ selectedPetId: 'custom:moon-cat' }]])
+    })
+
+    it('still selects the created pet when only the size changed during the list refresh', async () => {
+      const list = Promise.withResolvers<DesktopPetListResult>()
+      createFromImageMock.mockResolvedValueOnce({ id: 'custom:orbit-fox' })
+      render(<PetSettings />)
+      await screen.findByText('Moon Cat')
+      listPetsMock.mockReturnValueOnce(list.promise)
+      await startCreation()
+      fireEvent.change(screen.getByRole('slider'), { target: { value: '176' } })
+      await act(async () => { list.resolve(orbitFoxCatalog) })
+
+      expect(selectButton('Orbit Fox')).toHaveAttribute('aria-pressed', 'true')
+      expect((await getPetPreferencesMock()).pet).toEqual({
+        ...defaultPetPreferences, size: 176, selectedPetId: 'custom:orbit-fox',
+      })
+    })
+
+    it('queues a manual choice behind an already submitted selection and opens only the chosen pet', async () => {
+      const receipt = Promise.withResolvers<DesktopPetPreferencesUpdateResponse>()
+      createFromImageMock.mockResolvedValueOnce({ id: 'custom:orbit-fox' })
+      render(<PetSettings />)
+      const enabled = await screen.findByRole('switch', { name: 'Show desktop pet' })
+      await act(async () => { fireEvent.click(enabled) })
+      listPetsMock.mockResolvedValueOnce(orbitFoxCatalog)
+      updatePetPreferencesMock.mockReturnValueOnce(receipt.promise)
+      await startCreation()
+      expect(selectButton('Orbit Fox')).toHaveAttribute('aria-pressed', 'true')
+      fireEvent.click(selectButton('补补 Bubu'))
+      expect(updatePetPreferencesMock.mock.calls).toEqual([[{ enabled: true }], [{ selectedPetId: 'custom:orbit-fox' }]])
+      await act(async () => {
+        receipt.resolve({ ok: true, pet: { ...defaultPetPreferences, enabled: true, selectedPetId: 'custom:orbit-fox' } })
+      })
+
+      expect(selectButton('补补 Bubu')).toHaveAttribute('aria-pressed', 'true')
+      expect(updatePetPreferencesMock).toHaveBeenLastCalledWith({ selectedPetId: 'bubu-fix' })
+      expect((await getPetPreferencesMock()).pet).toEqual({
+        ...defaultPetPreferences, enabled: true, selectedPetId: 'bubu-fix',
+      })
+      expect(showPetMock).toHaveBeenCalledTimes(2)
+    })
+  })
+
   it('creates a lightweight animated pet from one local image and selects it', async () => {
     createFromImageMock.mockResolvedValueOnce({ id: 'custom:orbit-fox' })
-    listPetsMock.mockResolvedValueOnce({ pets: [], errors: [] }).mockResolvedValueOnce({
-      pets: [{
-        id: 'custom:orbit-fox',
-        displayName: 'Orbit Fox',
-        description: 'A bright local companion.',
-        manifestVersion: 1,
-        spriteVersionNumber: 1,
-        imagePath: 'pet.webp',
-        motionProfile: 'soft-spring-v1',
-        mimeType: 'image/webp',
-        dataUrl: 'data:image/webp;base64,AAAA',
-      }],
-      errors: [],
-    })
+    listPetsMock.mockResolvedValueOnce({ pets: [], errors: [] }).mockResolvedValueOnce(orbitFoxCatalog)
     render(<PetSettings />)
 
     fireEvent.click(await screen.findByRole('button', { name: 'Add pet' }))

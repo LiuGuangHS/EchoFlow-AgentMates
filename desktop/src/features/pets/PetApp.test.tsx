@@ -3,7 +3,9 @@ import '@testing-library/jest-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError } from '@/api/client'
 import { endConnection } from '@/api/connectionLifetime'
+import type { DesktopPetPreferencesResponse } from '@/api/desktopUiPreferences'
 import type { SessionChatStatusResponse } from '@/api/sessions'
+import type { DesktopPetListResult } from '../../lib/desktopHost/types'
 import type { SessionListItem } from '../../types/session'
 
 const mocks = vi.hoisted(() => ({
@@ -20,6 +22,8 @@ const mocks = vi.hoisted(() => ({
   sessions: [] as SessionListItem[],
   fetchSessions: vi.fn(),
   getChatStatus: vi.fn(),
+  getPetPreferences: vi.fn(),
+  listPets: vi.fn(),
   updatePetPreferences: vi.fn(),
   initializeDesktopServerUrl: vi.fn(),
   focusSession: vi.fn(),
@@ -34,7 +38,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock('../../api/desktopUiPreferences', () => ({
   desktopUiPreferencesApi: {
-    getPetPreferences: vi.fn(async () => ({ exists: true, pet: { ...mocks.preferences } })),
+    getPetPreferences: mocks.getPetPreferences,
     updatePetPreferences: mocks.updatePetPreferences,
   },
 }))
@@ -52,7 +56,7 @@ vi.mock('../../lib/desktopRuntime', () => ({
 vi.mock('../../lib/desktopHost', () => ({
   getDesktopHost: () => ({
     pets: {
-      list: vi.fn(async () => ({ pets: [], errors: [] })),
+      list: mocks.listPets,
       focusSession: mocks.focusSession,
       focusMainWindow: mocks.focusMainWindow,
       hide: mocks.hidePet,
@@ -140,6 +144,8 @@ describe('PetApp', () => {
     mocks.preferences.collapsed = false
     mocks.preferences.motionEnabled = true
     mocks.preferences.lastSessionId = 'session-running'
+    mocks.getPetPreferences.mockReset().mockImplementation(async () => ({ exists: true, pet: { ...mocks.preferences } }))
+    mocks.listPets.mockReset().mockResolvedValue({ pets: [], errors: [] })
     mocks.sessions = [
       session('session-running', 'Build pet window', '2026-07-19T12:01:00Z'),
       session('session-idle', 'Review animation', '2026-07-19T12:00:00Z'),
@@ -199,6 +205,129 @@ describe('PetApp', () => {
     expect(props.onOpen).toHaveBeenCalledTimes(2)
     expect(props.onCollapse).toHaveBeenCalledOnce()
     expect(mocks.focusSession).not.toHaveBeenCalled()
+  })
+
+  describe('pet preference polling', () => {
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+      mocks.preferences.motionEnabled = false
+    })
+
+    afterEach(() => {
+      cleanup()
+      vi.useRealTimers()
+    })
+
+    async function poll(ms = 1_500) {
+      await act(async () => { await vi.advanceTimersByTimeAsync(ms) })
+    }
+
+    it('ignores a late poll for a missing custom pet after a newer manual choice', async () => {
+      render(<PetApp />)
+      await screen.findByRole('img', { name: '搭搭 Dada' })
+      const old = Promise.withResolvers<DesktopPetPreferencesResponse>()
+      mocks.getPetPreferences.mockReturnValueOnce(old.promise)
+      await poll()
+      mocks.preferences.selectedPetId = 'huhu-plan'
+      mocks.preferences.size = 176
+      await poll()
+      expect(screen.getByRole('img')).toHaveAccessibleName('弧弧 Huhu')
+      await act(async () => {
+        old.resolve({ exists: true, pet: { ...mocks.preferences, selectedPetId: 'custom:gone', size: 96 } })
+      })
+
+      expect(screen.getByRole('img')).toHaveAccessibleName('弧弧 Huhu')
+      expect(screen.getByRole('img')).toHaveStyle({ width: '176px' })
+      expect(mocks.listPets).toHaveBeenCalledOnce()
+      expect(mocks.updatePetPreferences).not.toHaveBeenCalled()
+    })
+
+    it('discards a poll from the previous connection before accepting the new one', async () => {
+      render(<PetApp />)
+      await screen.findByRole('img', { name: '搭搭 Dada' })
+      const old = Promise.withResolvers<DesktopPetPreferencesResponse>()
+      mocks.getPetPreferences.mockReturnValueOnce(old.promise)
+      await poll()
+      await act(async () => { endConnection() })
+      await act(async () => {
+        old.resolve({ exists: true, pet: { ...mocks.preferences, selectedPetId: 'huhu-plan' } })
+      })
+      expect(screen.getByRole('img')).toHaveAccessibleName('搭搭 Dada')
+      mocks.preferences.selectedPetId = 'bubu-fix'
+      await poll()
+      expect(screen.getByRole('img')).toHaveAccessibleName('补补 Bubu')
+      expect(mocks.updatePetPreferences).not.toHaveBeenCalled()
+    })
+
+    it('merges a changed pet and size without undoing a panel write settled after the poll began', async () => {
+      const write = Promise.withResolvers<void>()
+      mocks.updatePetPreferences.mockReturnValueOnce(write.promise)
+      render(<PetApp />)
+      fireEvent.click(await screen.findByRole('button', { name: 'pet.window.hideTasks:1' }))
+      const read = Promise.withResolvers<DesktopPetPreferencesResponse>()
+      mocks.getPetPreferences.mockReturnValueOnce(read.promise)
+      await poll()
+      await act(async () => { write.resolve() })
+      mocks.preferences.selectedPetId = 'bubu-fix'
+      mocks.preferences.size = 160
+      await act(async () => { read.resolve({ exists: true, pet: { ...mocks.preferences } }) })
+
+      expect(screen.getByRole('img')).toHaveAccessibleName('补补 Bubu')
+      expect(screen.getByRole('img')).toHaveStyle({ width: '160px' })
+      expect(screen.queryByRole('list')).not.toBeInTheDocument()
+      expect(mocks.updatePetPreferences.mock.calls).toEqual([[{ showTaskPanel: false }]])
+      await poll()
+      expect(screen.getByRole('list')).toBeInTheDocument()
+    })
+
+    it('retains a newly loaded custom pet when a periodic catalog request returns last', async () => {
+      render(<PetApp />)
+      await screen.findByRole('img', { name: '搭搭 Dada' })
+      const list = Promise.withResolvers<DesktopPetListResult>()
+      mocks.listPets.mockReturnValueOnce(list.promise)
+      await poll(30_000)
+      expect(mocks.listPets).toHaveBeenCalledTimes(2)
+      mocks.preferences.selectedPetId = 'custom:moon-cat'
+      mocks.listPets.mockResolvedValueOnce({
+        pets: [{
+          id: 'custom:moon-cat',
+          displayName: 'Moon Cat',
+          description: 'A quiet pet.',
+          spriteVersionNumber: 2,
+          spritesheetPath: 'spritesheet.webp',
+          mimeType: 'image/webp',
+          dataUrl: 'data:image/webp;base64,AAAA',
+        }],
+        errors: [],
+      })
+      await poll()
+      expect(screen.getByRole('img')).toHaveAccessibleName('Moon Cat')
+      await act(async () => { list.resolve({ pets: [], errors: [] }) })
+
+      expect(screen.getByRole('img')).toHaveAccessibleName('Moon Cat')
+      expect(mocks.updatePetPreferences).not.toHaveBeenCalled()
+    })
+
+    it('checks the saved choice before replacing a missing pet between polls', async () => {
+      const list = Promise.withResolvers<DesktopPetListResult>()
+      mocks.preferences.selectedPetId = 'custom:gone'
+      mocks.listPets.mockResolvedValueOnce({ pets: [], errors: [] }).mockReturnValueOnce(list.promise)
+      render(<PetApp />)
+      await screen.findByRole('img')
+      expect(mocks.listPets).toHaveBeenCalledTimes(2)
+      mocks.preferences.selectedPetId = 'huihui-build'
+      await act(async () => { list.resolve({ pets: [], errors: [] }) })
+
+      expect(mocks.updatePetPreferences).not.toHaveBeenCalled()
+      expect(screen.getByRole('img')).toHaveAccessibleName('回回 Huihui')
+    })
+
+    it('still patches only the selection for a confirmed missing pet', async () => {
+      mocks.preferences.selectedPetId = 'custom:gone'
+      render(<PetApp />)
+      await screen.findByRole('img', { name: '搭搭 Dada' })
+      expect(mocks.updatePetPreferences.mock.calls).toEqual([[{ selectedPetId: 'dada-code' }]])
+    })
   })
 
   it('hides the task panel by preference even while work is active', async () => {
