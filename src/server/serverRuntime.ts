@@ -365,7 +365,6 @@ export function startServer(port = PORT, host = HOST, browserDrivers?: BrowserOp
   // Phone ↔ desktop direct connections, signaled through the gateway and
   // carried by the desktop's WebRTC endpoint (see p2p/broker.ts).
   let p2pBroker: P2PBroker | undefined
-  if (standaloneIm) standaloneChannels.add(standaloneIm)
   const resources: RuntimeResources = { browsers: browserSessions, tools: localTools }
   function startSkillRecovery() {
     if (mobile || browserSessions.signal.aborted) return
@@ -450,11 +449,8 @@ export function startServer(port = PORT, host = HOST, browserDrivers?: BrowserOp
     },
   }
   if (!mobile) publicAccessServers.add(publicAccess)
-  if (!mobile && !migrationMaintenance.isActive) getMobilePushService().start(
-    id => [...publicAccessServers].some(remote => remote.isDeviceActive(id)),
-    id => [...publicAccessServers].some(remote => remote.isDevicePaired(id)),
-  )
   let server: ReturnType<typeof Bun.serve<WebSocketData>>
+  const startupCleanup: Array<() => void> = []
 
   // Index startup runs after `Bun.serve` (see below), never before it. Opening
   // SQLite and scanning `source_files` happen before the first `await` inside
@@ -931,10 +927,19 @@ export function startServer(port = PORT, host = HOST, browserDrivers?: BrowserOp
 
       websocket: mainSockets,
     })
+    const stop = server.stop.bind(server)
+    startupCleanup.push(() => { void stop(true) })
+    const boundPort = server.port
+    if (boundPort === undefined || !Number.isInteger(boundPort) || boundPort < 1 || boundPort > 65535) {
+      throw new Error('The API server requires a TCP port')
+    }
+    serverPort = boundPort
     // Phone dashboards read the same durable turn outcomes as desktop clients.
-    const disposeCollaboration = configureSessionCollaborationHost(localConnectHost, server.port)
-    const disposeScheduledTaskHost = configureScheduledTaskHost(localConnectHost, server.port)
-    browserSessions.protectPort(server.port)
+    const disposeCollaboration = configureSessionCollaborationHost(localConnectHost, serverPort)
+    startupCleanup.push(disposeCollaboration)
+    const disposeScheduledTaskHost = configureScheduledTaskHost(localConnectHost, serverPort)
+    startupCleanup.push(disposeScheduledTaskHost)
+    browserSessions.protectPort(serverPort)
     if (!mobile) {
       const browserChannel = startBrowserHostChannel()
       browserSessions.signal.addEventListener('abort', browserChannel.dispose, { once: true })
@@ -980,6 +985,7 @@ export function startServer(port = PORT, host = HOST, browserDrivers?: BrowserOp
         if (event.kind === 'approval.requested') scheduleDisconnectedRuntimeApprovalCleanup(event.sessionId, runtimeHost)
       },
     })
+    startupCleanup.push(() => { void closeRuntimeHost(runtimeHost) })
     if (!mobile) {
       let probe: Promise<string | undefined> | undefined
       nativeAgentNode = () => {
@@ -993,7 +999,6 @@ export function startServer(port = PORT, host = HOST, browserDrivers?: BrowserOp
         }
       }))
     }
-    const stop = server.stop.bind(server)
     server.stop = async (closeActiveConnections?: boolean) => {
       const closing = closeRuntimeHost(runtimeHost)
       disposeH5Connections()
@@ -1009,11 +1014,16 @@ export function startServer(port = PORT, host = HOST, browserDrivers?: BrowserOp
       publicAccessServers.delete(publicAccess)
       await Promise.all([stop(closeActiveConnections), closing])
     }
-    serverPort = server.port
-    ProviderService.setServerPort(serverPort)
+    if (!mobile && !migrationMaintenance.isActive) getMobilePushService().start(
+      id => [...publicAccessServers].some(remote => remote.isDeviceActive(id)),
+      id => [...publicAccessServers].some(remote => remote.isDevicePaired(id)),
+    )
     if (!mobile) apiPerformanceMonitor.start()
+    ProviderService.setServerPort(serverPort)
+    if (standaloneIm) standaloneChannels.add(standaloneIm)
     runtimeHosts.set(runtimeHost, resources)
   } catch (error) {
+    for (const dispose of startupCleanup) dispose()
     void localTools.close()
     void browserSessions.close()
     disposeH5Connections()

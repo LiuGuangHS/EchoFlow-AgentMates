@@ -3,25 +3,105 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { startServer, stopServerRuntimeForShutdown } from '../serverRuntime.js'
+import { BrowserSessions } from '../services/browserSessions.js'
 import { localIndexCoordinator } from '../services/localIndex/coordinator.js'
+import { ProviderService } from '../services/providerService.js'
+import { getScheduledSessionTaskExecutor } from '../services/scheduledTaskExecution.js'
 
 let configDir = ''
 let originalConfigDir: string | undefined
 let server: ReturnType<typeof startServer> | undefined
+let originalServerPort: number
 
 beforeEach(async () => {
   configDir = await mkdtemp(join(tmpdir(), 'agentmates-health-startup-'))
   originalConfigDir = process.env.CLAUDE_CONFIG_DIR
+  originalServerPort = ProviderService.getServerPort()
   process.env.CLAUDE_CONFIG_DIR = configDir
 })
 
 afterEach(async () => {
-  server?.stop(true)
+  await server?.stop(true)
   server = undefined
+  ProviderService.setServerPort(originalServerPort)
   await stopServerRuntimeForShutdown({ waitForCli: false })
   if (originalConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR
   else process.env.CLAUDE_CONFIG_DIR = originalConfigDir
   await rm(configDir, { recursive: true, force: true })
+})
+
+function listen(port = 0) {
+  return Bun.serve<unknown>({ port, hostname: '127.0.0.1', fetch: () => new Response('') })
+}
+
+test('a missing API port closes the listener before registration and allows a retry', async () => {
+  const listener = listen()
+  const port = listener.port
+  Object.defineProperty(listener, 'port', { value: undefined })
+  const serve = spyOn(Bun, 'serve').mockReturnValueOnce(listener)
+  const protect = spyOn(BrowserSessions.prototype, 'protectPort')
+  const start = spyOn(localIndexCoordinator, 'start').mockResolvedValue(undefined)
+  try {
+    if (!port) throw new Error('Expected a bound probe port')
+    expect(() => { server = startServer(0, '127.0.0.1') }).toThrow('The API server requires a TCP port')
+    expect(protect).not.toHaveBeenCalled()
+    expect(start).not.toHaveBeenCalled()
+    expect(getScheduledSessionTaskExecutor()).toBeUndefined()
+    expect(ProviderService.getServerPort()).toBe(originalServerPort)
+
+    server = startServer(port, '127.0.0.1')
+    expect(ProviderService.getServerPort()).toBe(port)
+    expect(protect).toHaveBeenCalledWith(port)
+    expect(getScheduledSessionTaskExecutor()).toBeDefined()
+    const response = await fetch(`http://127.0.0.1:${port}/health`)
+    expect(await response.json()).toMatchObject({ status: 'ok' })
+    await server.stop(true)
+    server = undefined
+    expect(getScheduledSessionTaskExecutor()).toBeUndefined()
+    await listen(port).stop(true)
+  } finally {
+    start.mockRestore()
+    protect.mockRestore()
+    serve.mockRestore()
+    await listener.stop(true)
+  }
+})
+
+test('API registration reads the assigned port once', async () => {
+  const listener = listen()
+  const port = listener.port
+  let reads = 0
+  Object.defineProperty(listener, 'port', { get() {
+    reads++
+    return port
+  } })
+  const serve = spyOn(Bun, 'serve').mockReturnValueOnce(listener)
+  const protect = spyOn(BrowserSessions.prototype, 'protectPort')
+  try {
+    server = startServer(0, '127.0.0.1')
+    expect(reads).toBe(1)
+    expect(protect).toHaveBeenCalledWith(port)
+    expect(ProviderService.getServerPort()).toBe(port)
+  } finally {
+    protect.mockRestore()
+    serve.mockRestore()
+    if (!server) await listener.stop(true)
+  }
+})
+
+test('a registration failure releases the bound port and scheduled task host', async () => {
+  const port = await reservePort()
+  const protect = spyOn(BrowserSessions.prototype, 'protectPort').mockImplementationOnce(() => {
+    throw new Error('port registration failed')
+  })
+  try {
+    expect(() => { server = startServer(port, '127.0.0.1') }).toThrow('port registration failed')
+    expect(getScheduledSessionTaskExecutor()).toBeUndefined()
+    expect(ProviderService.getServerPort()).toBe(originalServerPort)
+    await listen(port).stop(true)
+  } finally {
+    protect.mockRestore()
+  }
 })
 
 /**
@@ -83,6 +163,12 @@ async function readUntil(
 
 test('binds the port before the synchronous part of index startup', async () => {
   const busyMs = 1_500
+  // Reserve a concrete port so the probe can start before the server exists.
+  const probePort = await reservePort()
+  const probe = Bun.spawn([process.execPath, '--no-env-file', '-e', PROBE_SCRIPT, String(probePort)], {
+    stdout: 'pipe',
+    stderr: 'ignore',
+  })
   const startSpy = spyOn(localIndexCoordinator, 'start').mockImplementation(() => {
     // Mirrors openLocalIndexDatabase + listSources: work that happens before the
     // first await and therefore cannot yield to the event loop.
@@ -90,13 +176,7 @@ test('binds the port before the synchronous part of index startup', async () => 
     while (Date.now() < until) { /* synchronously initializing the index */ }
     return Promise.resolve()
   })
-  // Reserve a concrete port so the probe can start before the server exists.
-  const probePort = await reservePort()
   try {
-    const probe = Bun.spawn([process.execPath, '-e', PROBE_SCRIPT, String(probePort)], {
-      stdout: 'pipe',
-      stderr: 'ignore',
-    })
     const reader = probe.stdout.getReader()
     expect(await readUntil(reader, text => text.includes('\n'))).toBe('ready\n')
     expect(startSpy).not.toHaveBeenCalled()
@@ -104,7 +184,7 @@ test('binds the port before the synchronous part of index startup', async () => 
     const startedAt = Date.now()
     server = startServer(probePort, '127.0.0.1')
     const output = (await readUntil(reader, () => false)).trim()
-    await probe.exited
+    expect(await probe.exited).toBe(0)
     // The listener accepts connections while the startup pass still owns the
     // event loop. Measured from the startServer() call, a bind that waited for
     // that pass lands at or after busyMs; a probe that crashed or timed out
@@ -116,6 +196,8 @@ test('binds the port before the synchronous part of index startup', async () => 
     expect((await fetch(`http://127.0.0.1:${server.port}/health`)).status).toBe(200)
   } finally {
     startSpy.mockRestore()
+    if (probe.exitCode === null) probe.kill()
+    await probe.exited
   }
 })
 
@@ -154,8 +236,9 @@ test('answers /health while an asynchronous index startup is still running', asy
 })
 
 async function reservePort(): Promise<number> {
-  const listener = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: () => new Response('') })
+  const listener = listen()
   const port = listener.port
-  listener.stop(true)
+  await listener.stop(true)
+  if (!port) throw new Error('Expected a bound TCP port for the startup probe')
   return port
 }

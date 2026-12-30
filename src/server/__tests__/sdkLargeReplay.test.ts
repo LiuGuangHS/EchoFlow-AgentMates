@@ -14,7 +14,9 @@ test('large image replay reaches the SDK consumer intact before the terminal res
   const server = Bun.serve<WebSocketData>({
     hostname: '127.0.0.1', port: 0,
     fetch(req, host) {
-      return host.upgrade(req, { data: { sessionId: 'fixture', channel: 'sdk', sdkToken: 'fake', clientKind: 'full', connectedAt: Date.now(), serverPort: host.port, serverHost: '127.0.0.1' } })
+      const serverPort = host.port
+      if (!serverPort) throw new Error('Expected a TCP port for the SDK server')
+      return host.upgrade(req, { data: { sessionId: 'fixture', channel: 'sdk', sdkToken: 'fake', clientKind: 'full', connectedAt: Date.now(), serverPort, serverHost: '127.0.0.1' } })
         ? undefined : new Response('upgrade failed', { status: 400 })
     },
     websocket: handleWebSocket,
@@ -35,7 +37,7 @@ test('large image replay reaches the SDK consumer intact before the terminal res
     expect(received).toEqual([replay, result])
   } finally {
     socket.close()
-    server.stop(true)
+    await server.stop(true)
     for (const spy of spies) spy.mockRestore()
   }
 }, 10_000)

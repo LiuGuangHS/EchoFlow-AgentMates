@@ -85,6 +85,7 @@ async function startRemoteServer(options: { authRequired?: boolean } = {}): Prom
 
   server = startServer(0, '0.0.0.0')
   const port = server.port
+  if (!port) throw new Error('Expected a TCP port for the remote server')
   baseUrl = `http://127.0.0.1:${port}`
   wsBaseUrl = `ws://127.0.0.1:${port}`
   lanBaseUrl = resolvePrivateLanBaseUrl(port) ?? ''

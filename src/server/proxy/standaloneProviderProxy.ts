@@ -3,11 +3,7 @@ import { handleProxyRequest } from './handler.js'
 let standaloneProviderProxy: ReturnType<typeof Bun.serve> | null = null
 
 export function ensureStandaloneProviderProxy(): number {
-  if (standaloneProviderProxy) {
-    return standaloneProviderProxy.port
-  }
-
-  standaloneProviderProxy = Bun.serve({
+  standaloneProviderProxy ??= Bun.serve({
     port: 0,
     hostname: '127.0.0.1',
     async fetch(req) {
@@ -22,10 +18,22 @@ export function ensureStandaloneProviderProxy(): number {
     },
   })
 
-  return standaloneProviderProxy.port
+  try {
+    const port = standaloneProviderProxy.port
+    if (port === undefined || !Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new Error('The standalone provider proxy requires a TCP port')
+    }
+    return port
+  } catch (error) {
+    stopStandaloneProviderProxy()
+    throw error
+  }
 }
 
-export function stopStandaloneProviderProxyForTests(): void {
-  standaloneProviderProxy?.stop(true)
+function stopStandaloneProviderProxy(): void {
+  const proxy = standaloneProviderProxy
   standaloneProviderProxy = null
+  void proxy?.stop(true)
 }
+
+export { stopStandaloneProviderProxy as stopStandaloneProviderProxyForTests }

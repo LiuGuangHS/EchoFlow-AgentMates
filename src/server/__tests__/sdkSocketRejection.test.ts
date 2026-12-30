@@ -31,6 +31,8 @@ beforeAll(() => {
     fetch(req, srv) {
       const url = new URL(req.url)
       if (!url.pathname.startsWith('/sdk/')) return new Response('not found', { status: 404 })
+      const serverPort = srv.port
+      if (!serverPort) throw new Error('Expected a TCP port for the SDK server')
       upgrades++
       const upgraded = srv.upgrade(req, {
         data: {
@@ -39,7 +41,7 @@ beforeAll(() => {
           channel: 'sdk',
           clientKind: 'full',
           sdkToken: url.searchParams.get('token'),
-          serverPort: srv.port,
+          serverPort,
           serverHost: '127.0.0.1',
         },
       })
@@ -55,8 +57,8 @@ afterEach(() => {
   upgrades = 0
 })
 
-afterAll(() => {
-  server.stop(true)
+afterAll(async () => {
+  await server.stop(true)
   for (const key of proxyEnvKeys) {
     const value = savedProxyEnv.get(key)
     if (value === undefined) delete process.env[key]

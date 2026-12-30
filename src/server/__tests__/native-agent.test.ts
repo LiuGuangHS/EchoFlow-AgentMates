@@ -29,7 +29,8 @@ function restore(env: Readonly<Record<string, string | undefined>>) {
   Object.assign(process.env, env)
 }
 
-function client(port: number, sessionId: string, desktop = true) {
+function client(port: number | undefined, sessionId: string, desktop = true) {
+  if (!port) throw new Error('Expected a TCP port for the native agent server')
   const token = desktop ? '?localToken=offline-desktop' : ''
   const socket = new WebSocket(`ws://127.0.0.1:${port}/ws/${sessionId}${token}`)
   const closed = new Promise<void>(resolve => { socket.onclose = () => resolve() })

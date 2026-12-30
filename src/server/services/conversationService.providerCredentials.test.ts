@@ -179,7 +179,9 @@ test.each([
   })
   try {
     const envOnly = binding === 'env-only'
-    ProviderService.setServerPort(bridge.port)
+    const port = bridge.port
+    if (!port) throw new Error('Expected the SDK bridge to listen on a TCP port')
+    ProviderService.setServerPort(port)
     const cliPath = join(sandbox, 'provider-cli.ts')
     Object.assign(process.env, {
       BUN_OPTIONS: '--no-env-file --no-install',
@@ -226,7 +228,7 @@ test.each([
       presetId: 'custom', name: 'selected', baseUrl: bridge.url.origin, apiFormat: 'openai_chat', apiKey: 'fake-selected',
       models: { main: 'fixture', haiku: 'fixture', sonnet: 'fixture', opus: 'fixture' },
     })
-    await service.startSession(id, sandbox, 'ws://127.0.0.1:' + bridge.port + '/sdk/' + id + '?token=fixture', {
+    await service.startSession(id, sandbox, 'ws://127.0.0.1:' + port + '/sdk/' + id + '?token=fixture', {
       providerId: provider?.id,
     })
     expect(await service.sendMessage(id, envOnly ? 'inspect' : 'hello')).toBe(true)
@@ -243,7 +245,7 @@ test.each([
   } finally {
     await service.stopAllSessionsAndWait(1000)
     ProviderService.setServerPort(originalPort)
-    bridge.stop(true)
+    await bridge.stop(true)
   }
 }, 15_000)
 
@@ -289,7 +291,9 @@ test('process proxy keeps tool continuations and retries on the original provide
     },
   })
   try {
-    ProviderService.setServerPort(bridge.port!)
+    const port = bridge.port
+    if (!port) throw new Error('Expected the SDK bridge to listen on a TCP port')
+    ProviderService.setServerPort(port)
     process.env.CLAUDE_CLI_PATH = join(sandbox, 'proxy-fixture.ts')
     await writeFile(process.env.CLAUDE_CLI_PATH, `
       const ws = new WebSocket(process.argv[process.argv.indexOf('--sdk-url') + 1])
@@ -311,7 +315,7 @@ test('process proxy keeps tool continuations and retries on the original provide
       models: { main: 'fixture', haiku: 'fixture', sonnet: 'fixture', opus: 'fixture' },
     })
     const start = async (id: string) => {
-      await service.startSession(id, sandbox, 'ws://127.0.0.1:' + bridge.port + '/sdk/' + id + '?token=fixture', {
+      await service.startSession(id, sandbox, 'ws://127.0.0.1:' + port + '/sdk/' + id + '?token=fixture', {
         providerId: provider.id, model: 'fixture',
       })
       const base = routes.get(id)!
@@ -377,9 +381,7 @@ test('process proxy keeps tool continuations and retries on the original provide
   } finally {
     await service.stopAllSessionsAndWait(1000)
     ProviderService.setServerPort(originalPort)
-    bridge.stop(true)
-    a.stop(true)
-    b.stop(true)
+    await Promise.all([bridge.stop(true), a.stop(true), b.stop(true)])
   }
 }, 20_000)
 
