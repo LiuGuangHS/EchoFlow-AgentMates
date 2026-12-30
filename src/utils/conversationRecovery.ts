@@ -12,6 +12,7 @@ import {
 } from '../constants/messages.js'
 import type { ExecutionMetadata } from '../server/services/sessionExecutionBinding.js'
 import { EXIT_PLAN_MODE_TOOL_NAME } from '../tools/ExitPlanModeTool/constants.js'
+import { SEND_USER_FILE_HISTORY_NAME } from '../tools/SendUserFileTool/capability.js'
 import { asSessionId } from '../types/ids.js'
 import type {
   AttributionSnapshotMessage,
@@ -79,11 +80,6 @@ const LEGACY_BRIEF_TOOL_NAME: string | null =
         require('../tools/BriefTool/prompt.js') as typeof import('../tools/BriefTool/prompt.js')
       ).LEGACY_BRIEF_TOOL_NAME
     : null
-const SEND_USER_FILE_TOOL_NAME: string | null = feature('KAIROS')
-  ? (
-      require('../tools/SendUserFileTool/prompt.js') as typeof import('../tools/SendUserFileTool/prompt.js')
-    ).SEND_USER_FILE_TOOL_NAME
-  : null
 /* eslint-enable @typescript-eslint/no-require-imports */
 
 /**
@@ -548,7 +544,7 @@ function isTerminalToolResult(
         return (
           b.name === BRIEF_TOOL_NAME ||
           b.name === LEGACY_BRIEF_TOOL_NAME ||
-          b.name === SEND_USER_FILE_TOOL_NAME
+          (SEND_USER_FILE_HISTORY_NAME !== null && b.name === SEND_USER_FILE_HISTORY_NAME)
         )
       }
     }

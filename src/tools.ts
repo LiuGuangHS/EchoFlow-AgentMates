@@ -45,9 +45,13 @@ const RemoteTriggerTool = feature('AGENT_TRIGGERS_REMOTE')
 const MonitorTool = feature('MONITOR_TOOL')
   ? require('./tools/MonitorTool/MonitorTool.js').MonitorTool
   : null
-const SendUserFileTool = feature('KAIROS')
-  ? require('./tools/SendUserFileTool/SendUserFileTool.js').SendUserFileTool
+const sendUserFileModule:
+  | typeof import('./tools/SendUserFileTool/SendUserFileTool.js')
+  | null = feature('KAIROS')
+  ? require('./tools/SendUserFileTool/SendUserFileTool.js')
   : null
+const SendUserFileTool =
+  sendUserFileModule && getOptionalTool(sendUserFileModule, 'SendUserFileTool')
 const PushNotificationTool =
   feature('KAIROS') || feature('KAIROS_PUSH_NOTIFICATION')
     ? require('./tools/PushNotificationTool/PushNotificationTool.js')

@@ -5,6 +5,7 @@ import type { UUID } from 'crypto';
 import type { RefObject } from 'react';
 import * as React from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import stripAnsi from 'strip-ansi'
 import { every } from 'src/utils/set.js';
 import { getIsRemoteMode } from '../bootstrap/state.js';
 import type { Command } from '../commands.js';
@@ -18,6 +19,7 @@ import type { Screen } from '../screens/REPL.js';
 import type { Tools } from '../Tool.js';
 import { findToolByName } from '../Tool.js';
 import type { AgentDefinitionsResult } from '../tools/AgentTool/loadAgentsDir.js';
+import { SEND_USER_FILE_HISTORY_NAME } from '../tools/SendUserFileTool/capability.js'
 import type { Message as MessageType, NormalizedMessage, ProgressMessage as ProgressMessageType, RenderableMessage } from '../types/message.js';
 import { type AdvisorBlock, isAdvisorBlock } from '../utils/advisor.js';
 import { collapseBackgroundBashNotifications } from '../utils/collapseBackgroundBashNotifications.js';
@@ -30,7 +32,7 @@ import { isFullscreenEnvEnabled } from '../utils/fullscreen.js';
 import { applyGrouping } from '../utils/groupToolUses.js';
 import { buildMessageLookups, createAssistantMessage, deriveUUID, getMessagesAfterCompactBoundary, getToolUseID, getToolUseIDs, hasUnresolvedHooksFromLookup, isNotEmptyMessage, normalizeMessages, reorderMessagesInUI, type StreamingThinking, type StreamingToolUse, shouldShowUserMessage } from '../utils/messages.js';
 import { plural } from '../utils/stringUtils.js';
-import { renderableSearchText } from '../utils/transcriptSearch.js';
+import { renderableSearchText, toolUseSearchText } from '../utils/transcriptSearch.js'
 import { Divider } from './design-system/Divider.js';
 import type { UnseenDivider } from './FullscreenLayout.js';
 import { LogoV2 } from './LogoV2/LogoV2.js';
@@ -77,11 +79,42 @@ const LogoHeader = React.memo(function LogoHeader(t0: { agentDefinitions: AgentD
 
 import { proactiveModule } from '../proactive/runtime.js'
 /* eslint-disable @typescript-eslint/no-require-imports */
-const BRIEF_TOOL_NAME: string | null = feature('KAIROS') || feature('KAIROS_BRIEF') ? (require('../tools/BriefTool/prompt.js') as typeof import('../tools/BriefTool/prompt.js')).BRIEF_TOOL_NAME : null;
-const SEND_USER_FILE_TOOL_NAME: string | null = feature('KAIROS') ? (require('../tools/SendUserFileTool/prompt.js') as typeof import('../tools/SendUserFileTool/prompt.js')).SEND_USER_FILE_TOOL_NAME : null;
-
+const briefPrompt: typeof import('../tools/BriefTool/prompt.js') | null =
+  feature('KAIROS') || feature('KAIROS_BRIEF') ? require('../tools/BriefTool/prompt.js') : null
 /* eslint-enable @typescript-eslint/no-require-imports */
 import { VirtualMessageList } from './VirtualMessageList.js';
+
+const briefToolNames = briefPrompt
+  ? [briefPrompt.BRIEF_TOOL_NAME, briefPrompt.LEGACY_BRIEF_TOOL_NAME, SEND_USER_FILE_HISTORY_NAME]
+      .filter((name): name is string => name !== null)
+  : []
+
+function renderFileHistory(
+  message: RenderableMessage,
+  tools: Tools,
+  lookups: ReturnType<typeof buildMessageLookups>,
+) {
+  if (!SEND_USER_FILE_HISTORY_NAME || message.type !== 'assistant') return null
+  const block = message.message.content[0]
+  if (
+    block.type !== 'tool_use' ||
+    block.name !== SEND_USER_FILE_HISTORY_NAME ||
+    !lookups.toolResultByToolUseID.has(block.id) ||
+    findToolByName(tools, block.name)
+  ) return null
+
+  // Only file paths belong in the fallback. The result is for the model.
+  const { input } = block
+  const files = input && typeof input === 'object' && 'files' in input
+    ? stripAnsi(toolUseSearchText({ files: input.files }))
+    : ''
+  return (
+    <Box marginTop={1}>
+      <Text>{block.name}{files && `(${files})`}</Text>
+      {lookups.erroredToolUseIDs.has(block.id) && <Text color="error"> (error)</Text>}
+    </Box>
+  )
+}
 
 /**
  * In brief-only mode, filter messages to show ONLY Brief tool_use blocks,
@@ -505,12 +538,14 @@ const MessagesImpl = ({
     // Brief-only: SendUserMessage + user input only. Default: drop redundant
     // assistant text in turns where SendUserMessage was called (the model's
     // text is working-notes that duplicate the SendUserMessage content).
-    const briefToolNames = [BRIEF_TOOL_NAME, SEND_USER_FILE_TOOL_NAME].filter((n): n is string => n !== null);
     // dropTextInBriefTurns should only trigger on SendUserMessage turns —
     // SendUserFile delivers a file without replacement text, so dropping
     // assistant text for file-only turns would leave the user with no context.
-    const dropTextToolNames = [BRIEF_TOOL_NAME].filter((n_0): n_0 is string => n_0 !== null);
-    const briefFiltered = briefToolNames.length > 0 && !isTranscriptMode ? isBriefOnly ? filterForBriefTool(messagesToShowNotTruncated, briefToolNames) : dropTextToolNames.length > 0 ? dropTextInBriefTurns(messagesToShowNotTruncated, dropTextToolNames) : messagesToShowNotTruncated : messagesToShowNotTruncated;
+    const briefFiltered = !briefPrompt || isTranscriptMode
+      ? messagesToShowNotTruncated
+      : isBriefOnly
+        ? filterForBriefTool(messagesToShowNotTruncated, briefToolNames)
+        : dropTextInBriefTurns(messagesToShowNotTruncated, [briefPrompt.BRIEF_TOOL_NAME])
     const messagesToShow = shouldTruncate ? briefFiltered.slice(-MAX_MESSAGES_TO_SHOW_IN_TRANSCRIPT_MODE) : briefFiltered;
     const hasTruncatedMessages = shouldTruncate && briefFiltered.length > MAX_MESSAGES_TO_SHOW_IN_TRANSCRIPT_MODE;
     const {
@@ -625,7 +660,7 @@ const MessagesImpl = ({
     // Per-row Provider — only 2 rows re-render on selection change.
     // Wrapped BEFORE divider branch so both return paths get it.
     const wrapped = <MessageActionsSelectedContext.Provider key={k_0} value={index === selectedIdx}>
-        {row}
+        {feature('KAIROS') ? renderFileHistory(msg_8, tools, lookups_0) ?? row : row}
       </MessageActionsSelectedContext.Provider>;
     if (unseenDivider && index === dividerBeforeIndex) {
       return [<Box key="unseen-divider" marginTop={1}>
