@@ -2,7 +2,7 @@ import { readRuntimeModes, reportedServiceTier, sameRuntimeModes, supportsClaude
 
 import { getMobileActivityTiming, mobileActivityClock } from './mobileActivityClock.js'
 
-import { getSideChat, isSideChatId, verifySideChatRoots } from '../services/sideChatRegistry.js'
+import { captureSideChatStartup, getSideChat, isSideChatId, verifySideChatRoots } from '../services/sideChatRegistry.js'
 
 import { runtimeIncomplete, runtimeTurnOutput } from '../services/runtimeTurnOutput.js'
 
@@ -936,9 +936,11 @@ function isPermissionMode(value: unknown): value is PermissionMode {
 
 const runtimeTransitionPromises = new Map<string, Promise<void>>()
 
-// A withdrawn control request can finish preparation without ever starting
-// a CLI. Only its owner receives the refusal. Other callers still need a CLI.
-type SessionStartup = Promise<void | { skipped: true; error?: unknown }>
+type SideChatStartup = ReturnType<typeof captureSideChatStartup>
+
+// A withdrawn control or stopped side input can finish before spawn. Only
+// another live input may take over from a stopped side chat startup.
+type SessionStartup = Promise<void | { skipped: true; error?: unknown; stoppedInput?: AbortSignal }>
 const sessionStartupPromises = new Map<string, SessionStartup>()
 
 const runtimeOverrideVersions = new Map<string, number>()
@@ -2014,12 +2016,14 @@ async function handleUserMessage(
       if (delivery.scheduledTask) emitSessionTurnEvent({ type: 'user-input', sessionId })
     }
     const host = ws.data.runtimeHost
+    let sideStartup: SideChatStartup | undefined
     if (isSideChatId(sessionId)) {
       const side = getSideChat(sessionId)
       if (!side) throw ApiError.conflict('Side chat expired')
       await verifySideChatRoots(side)
       if (activeUserTurns.get(sessionId) !== activeTurn || activeTurn.cancelled) return
       if (side.runtime && !host?.hasSession(sessionId)) throw ApiError.conflict('Side chat engine unavailable')
+      if (side.history && !side.started) sideStartup = captureSideChatStartup(side, side.launchInfo.workDir)
     }
     const binding = !conversationService.hasSession(sessionId)
       ? (await sessionService.getSessionLaunchInfo(sessionId))?.executionBinding : undefined
@@ -2114,7 +2118,7 @@ async function handleUserMessage(
     }
     // 启动 CLI 子进程（如果还没有）
     try {
-      await ensureCliSessionStarted(ws, sessionId, 'user_message')
+      await ensureCliSessionStarted(ws, sessionId, 'user_message', sideStartup)
     } catch (err) {
       if (activeUserTurns.get(sessionId) !== activeTurn || activeTurn.cancelled) return
       const errMsg = err instanceof Error ? err.message : String(err)
@@ -5999,6 +6003,7 @@ async function ensureCliSessionStarted(
   ws: SessionConnection,
   sessionId: string,
   reason: 'user_message' | 'prewarm_session',
+  sideStartup?: SideChatStartup,
 ): Promise<void> {
   const turn = activeUserTurns.get(sessionId)
   // Wait before registering startup; a transition may itself await an existing
@@ -6011,11 +6016,17 @@ async function ensureCliSessionStarted(
   if (pendingStartup) {
     const skipped = await pendingStartup
     if (!skipped) return
-    // A withdrawn approval does not authorize a stopped or superseded waiter.
+    // A skipped startup does not authorize a stopped or superseded waiter.
     if (reason === 'user_message') {
       if (!turn || turn.cancelled || activeUserTurns.get(sessionId) !== turn) return
     } else if (!prewarmPendingSessions.has(sessionId)) return
-    return ensureCliSessionStarted(ws, sessionId, reason)
+    if (skipped.stoppedInput) {
+      if (!sideStartup?.input || sideStartup.input === skipped.stoppedInput || turn?.sendStarted || turn?.messageSent) {
+        throw skipped.error
+      }
+      sideStartup.assertCurrent()
+    }
+    return ensureCliSessionStarted(ws, sessionId, reason, sideStartup)
   }
 
   if (conversationService.hasSession(sessionId)) return
@@ -6023,7 +6034,8 @@ async function ensureCliSessionStarted(
   const startupRuntimeVersion = runtimeOverrideVersions.get(sessionId) ?? 0
   sessionStartupRuntimeVersions.set(sessionId, startupRuntimeVersion)
 
-  const startup = (async () => {
+  const start = (async () => {
+    sideStartup?.assertCurrent()
     const workDir = await resolveSessionWorkDir(sessionId)
     lastResolvedStartupWorkDirs.set(sessionId, workDir)
     const runtimeSettings = await getRuntimeSettings(sessionId)
@@ -6033,16 +6045,26 @@ async function ensureCliSessionStarted(
       : runtimeSettings
     const sdkUrl = buildSdkWebSocketUrl(ws, sessionId)
     await sendRepositoryStartupStatus(ws, sessionId, reason)
+    sideStartup?.assertCurrent()
     console.log(`[WS] Starting CLI for ${sessionId} due to ${reason}`)
     await conversationService.startSession(sessionId, workDir, sdkUrl, startupSettings)
     bindSessionTurnObserver(sessionId)
     runtimeExitStoppedSessions.delete(sessionId)
     runtimeExitFailedSessions.delete(sessionId)
   })()
+  const startup: SessionStartup = sideStartup ? start.catch(error => {
+    // The input signal is cancelled only while still owned by preparation.
+    // After a spawn attempt, even an uncertain outcome belongs to all waiters.
+    if (sideStartup.input?.aborted && turn?.cancelled && !turn.sendStarted && !turn.messageSent) {
+      return { skipped: true as const, stoppedInput: sideStartup.input, error }
+    }
+    throw error
+  }) : start
 
   sessionStartupPromises.set(sessionId, startup)
   try {
-    await startup
+    const skipped = await startup
+    if (skipped && 'error' in skipped) throw skipped.error
   } finally {
     if (sessionStartupPromises.get(sessionId) === startup) {
       sessionStartupPromises.delete(sessionId)
@@ -6065,6 +6087,7 @@ export async function ensureCliSessionStartedForControl(
     if (!pendingStartup) break
     const skipped = await pendingStartup
     if (!skipped) return
+    if (skipped.stoppedInput) throw skipped.error
   }
 
   if (conversationService.hasSession(sessionId)) return

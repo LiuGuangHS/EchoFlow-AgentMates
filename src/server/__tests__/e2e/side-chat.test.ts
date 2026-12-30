@@ -1,10 +1,11 @@
-import { expect, test } from 'bun:test'
+import { expect, spyOn, test } from 'bun:test'
 import { existsSync } from 'node:fs'
 import { mkdtemp, mkdir, rm, appendFile, readFile, readdir, rename, stat, symlink, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createSandboxedTestEnvironment } from '../../../../scripts/pr/test-environment.js'
+import type { SessionConnection } from '../../ws/handler.js'
 
 async function eventually(check: () => boolean, label: string): Promise<void> {
   const until = Date.now() + 10_000
@@ -243,7 +244,7 @@ async function delayedParent(workDir: string) {
     await append({ ...boundary, compactMetadata: { trigger: 'auto', preservedSegment } }, summary)
     return [boundary.uuid, summary.uuid, kept.uuid, tail.uuid]
   }
-  return { ...registry, sessionId, filePath, open, post, compact, emitSessionTurnEvent, original: [first.uuid, reply.uuid, kept.uuid, tail.uuid] }
+  return { ...registry, sessionId, workDir, filePath, open, post, compact, emitSessionTurnEvent, original: [first.uuid, reply.uuid, kept.uuid, tail.uuid] }
 }
 
 async function withDelayedParent(run: (parent: Awaited<ReturnType<typeof delayedParent>>) => Promise<void>) {
@@ -268,13 +269,55 @@ async function withDelayedParent(run: (parent: Awaited<ReturnType<typeof delayed
   }
 }
 
+test('a paired side chat checks expiry before registration and protects another client on reentry', async () => {
+  await withDelayedParent(async parent => {
+    const { sessionService } = await import('../../services/sessionService.js')
+    const { handleSessionsApi } = await import('../../api/sessions.js')
+    const sideChatId = crypto.randomUUID()
+    const child = 'side-' + sideChatId
+    const device = new AbortController()
+    let current = true
+    const request = (method: 'POST' | 'GET' | 'DELETE') => {
+      const path = '/api/sessions/' + parent.sessionId + '/side-chats' + (method === 'POST' ? '' : '/' + child)
+      const url = new URL(path, 'http://127.0.0.1')
+      const req = new Request(url, { method, body: method === 'POST' ? JSON.stringify({ sideChatId }) : undefined })
+      return handleSessionsApi(req, url, path.split('/').filter(Boolean), {
+        deviceSignal: device.signal, isDeviceCurrent: () => current,
+      })
+    }
+    const lookup = sessionService.getSessionLaunchInfo.bind(sessionService)
+    let reads = 0
+    const spy = spyOn(sessionService, 'getSessionLaunchInfo').mockImplementation(async id => {
+      const info = await lookup(id)
+      if (id === parent.sessionId && ++reads === 2) current = false
+      return info
+    })
+    try {
+      const response = await request('POST')
+      expect(current).toBe(false)
+      expect(response.status).toBe(401)
+      expect(parent.getSideChat(child)).toBeUndefined()
+    } finally {
+      spy.mockRestore()
+    }
+    current = true
+    const entry = await parent.open(sideChatId)
+    device.abort()
+    for (const method of ['POST', 'GET', 'DELETE'] as const) expect((await request(method)).status).toBe(401)
+    expect(await parent.open(sideChatId)).toBe(entry)
+    expect(entry.closed).toBe(false)
+  })
+})
+
 test('delayed CLI side chats resume the chain at open, including an already compacted prefix with the same leaf', async () => {
   await withDelayedParent(async parent => {
     const { loadConversationForResume } = await import('../../../utils/conversationRecovery.js')
     const id = crypto.randomUUID()
     const early = await parent.open(id)
+    const original = await readFile(parent.filePath)
     const preserved = await parent.compact(true)
     const later = await parent.open()
+    const compacted = await readFile(parent.filePath)
     expect(later.resumeAt).toBe(early.resumeAt)
     expect(await parent.open(id)).toBe(early)
     const cancelled = new AbortController()
@@ -283,26 +326,302 @@ test('delayed CLI side chats resume the chain at open, including an already comp
     expect(early.closed).toBe(false)
     await parent.compact(false)
     const source = await readFile(parent.filePath)
-    for (const [entry, expected] of [[early, parent.original], [later, preserved]] as const) {
+    for (const [entry, expected, prefix] of [[early, parent.original, original], [later, preserved, compacted]] as const) {
       await Promise.all([parent.verifySideChatRoots(entry), parent.verifySideChatRoots(entry)])
       const input = entry.resumePath
+      entry.started = true
+      parent.emitSessionTurnEvent({ sessionId: entry.sessionId, type: 'input-committed' })
       // The mock CLI slices raw rows. The real CLI rebuilds the live chain before applying resumeAt.
       const resumed = await loadConversationForResume(entry.cliSessionId, input, { resumeSessionAt: entry.resumeAt })
       expect(resumed?.messages.map(message => message.uuid)).toEqual(expected)
       expect(input).not.toBe(parent.filePath)
+      expect(await readFile(input)).toEqual(prefix)
       if (process.platform !== 'win32') {
         expect((await stat(dirname(input))).mode & 0o777).toBe(0o700)
         expect((await stat(input)).mode & 0o777).toBe(0o600)
       }
-      entry.started = true
-      parent.emitSessionTurnEvent({ sessionId: entry.sessionId, type: 'input-committed' })
       expect(existsSync(input)).toBe(true)
       parent.emitSessionTurnEvent({ sessionId: entry.sessionId, type: 'output', message: { type: 'system', subtype: 'init' } })
       await eventually(() => !existsSync(dirname(input)), 'release consumed resume input')
     }
     expect(await readFile(parent.filePath)).toEqual(source)
+    const unused = crypto.randomUUID()
+    expect((await parent.post(unused, cancelled.signal)).status).toBe(499)
+    expect(parent.getSideChat('side-' + unused)).toBeUndefined()
     await unlink(parent.filePath)
     await parent.verifySideChatRoots(early)
+  })
+}, 30_000)
+
+test.each(['stop', 'new input', 'new owner', 'permissions', 'workspace', 'rewrite', 'copy replacement', 'append'] as const)(
+  'first side chat spawn rechecks its admission after %s', async change => {
+    await withDelayedParent(async parent => {
+      const { ConversationService } = await import('../../services/conversationService.js')
+      const { SettingsService } = await import('../../services/settingsService.js')
+      const { sessionService } = await import('../../services/sessionService.js')
+      const service = new ConversationService({ platform: 'linux' })
+      const entry = await parent.open()
+      const { sessionId } = entry
+      await parent.verifySideChatRoots(entry)
+      const input = entry.resumePath
+      const prefix = await readFile(parent.filePath, 'utf8')
+      const exit = Promise.withResolvers<number>()
+      let args: string[] = []
+      const spawn = spyOn(Bun, 'spawn').mockImplementation(((command: string[]) => {
+        args = command
+        queueMicrotask(() => service.attachSdkConnection(sessionId, { send: () => 1 }))
+        return { pid: 0, exited: exit.promise, kill: () => exit.resolve(143) }
+      }) as unknown as typeof Bun.spawn)
+      let injected = false
+      const settings = spyOn(SettingsService.prototype, 'getAgentTeamsEnabled').mockImplementationOnce(async () => {
+        if (change === 'stop' || change === 'new input') {
+          parent.emitSessionTurnEvent({ type: 'stopped', sessionId })
+          if (change === 'new input') await parent.verifySideChatRoots(entry)
+        }
+        if (change === 'new owner') parent.registerSideChat({ ...entry })
+        if (change === 'permissions') {
+          await sessionService.appendSessionMetadata(parent.sessionId, { workDir: parent.workDir, permissionMode: 'plan' })
+        }
+        if (change === 'workspace') {
+          const workDir = join(parent.workDir, 'another-project')
+          await mkdir(workDir)
+          await sessionService.appendSessionMetadata(parent.sessionId, { workDir })
+        }
+        if (change === 'rewrite') await writeFile(parent.filePath, prefix.replace('original question', 'modified question'))
+        if (change === 'copy replacement' && input !== parent.filePath) {
+          await rename(input, input + '.old')
+          await writeFile(input, prefix)
+        }
+        if (change === 'append') await parent.compact(false)
+        injected = true
+        return false
+      })
+      const start = () => service.startSession(sessionId, parent.workDir, 'ws://127.0.0.1:1/sdk/' + sessionId + '?token=fixture')
+      try {
+        if (change !== 'append') {
+          await expect(start()).rejects.toThrow()
+          expect(injected).toBe(true)
+          expect(spawn).not.toHaveBeenCalled()
+          expect(entry.started).toBe(false)
+          if (change === 'stop') expect(entry.resumePath).toBe('')
+          if (change !== 'new input') return
+          expect(entry.resumePath).not.toBe(input)
+        }
+        const selected = entry.resumePath
+        await start()
+        expect(injected).toBe(true)
+        expect(spawn).toHaveBeenCalledTimes(1)
+        expect(args[args.indexOf('--resume') + 1]).toBe(selected)
+        expect(selected).not.toBe(parent.filePath)
+        expect(await readFile(selected, 'utf8')).toBe(prefix)
+      } finally {
+        settings.mockRestore()
+        spawn.mockRestore()
+        exit.resolve(143)
+        await service.stopAllSessionsAndWait(100)
+        if (parent.getSideChat(sessionId) !== entry) await parent.closeSideChat(entry)
+      }
+    })
+  }, 30_000,
+)
+
+async function sideChatSocket(parent: Awaited<ReturnType<typeof delayedParent>>, throwAfterWrite = false) {
+  const { handleWebSocket, closeSessionConnection } = await import('../../ws/handler.js')
+  const { conversationService } = await import('../../services/conversationService.js')
+  const { diagnosticsService } = await import('../../services/diagnosticsService.js')
+  const { migrationMaintenance } = await import('../../migrationMaintenance.js')
+  const entry = await parent.open()
+  const { sessionId } = entry
+  const errors: string[] = []
+  const users: string[] = []
+  const inputs: string[] = []
+  const exit = Promise.withResolvers<number>()
+  const client: SessionConnection = {
+    data: { sessionId, connectedAt: Date.now(), channel: 'client', sdkToken: null, serverHost: '127.0.0.1', serverPort: 1 },
+    send(payload) {
+      const frame = JSON.parse(String(payload))
+      if (frame.type === 'error') errors.push(frame.code)
+      return 1
+    },
+    close() {},
+  }
+  const sdk: SessionConnection = {
+    ...client,
+    data: { ...client.data, channel: 'sdk' },
+    send(payload) {
+      const frame = JSON.parse(String(payload))
+      if (frame.type === 'user') {
+        users.push(frame.message.content[0].text)
+        if (throwAfterWrite) throw new Error('SDK write outcome unknown')
+      }
+      return 1
+    },
+  }
+  handleWebSocket.open(client)
+  const spawn = spyOn(Bun, 'spawn').mockImplementation(((args: string[]) => {
+    inputs.push(args[args.indexOf('--resume') + 1]!)
+    sdk.data.sdkToken = new URL(args[args.indexOf('--sdk-url') + 1]!).searchParams.get('token')
+    queueMicrotask(() => handleWebSocket.open(sdk))
+    return { pid: 0, exited: exit.promise, kill() {} }
+  }) as unknown as typeof Bun.spawn)
+  const timers = spyOn(globalThis, 'setTimeout')
+  return {
+    entry, inputs, users, errors,
+    send: (content: string) => handleWebSocket.message(client, JSON.stringify({ type: 'user_message', content })),
+    stop: () => handleWebSocket.message(client, JSON.stringify({ type: 'stop_generation' })),
+    init: () => handleWebSocket.message(sdk, JSON.stringify({ type: 'system', subtype: 'init' })),
+    drain: () => migrationMaintenance.drain(),
+    detach: () => conversationService.stopSession(sessionId),
+    exit: () => exit.resolve(143),
+    expireFirstInput() {
+      const expire = timers.mock.calls.find(([, delay]) => delay === 120_000)?.[0]
+      if (typeof expire !== 'function') throw new Error('Missing side chat input timeout')
+      expire()
+    },
+    async dispose() {
+      try {
+        await migrationMaintenance.drain()
+        closeSessionConnection(sessionId)
+        conversationService.stopSession(sessionId)
+        exit.resolve(143)
+        await exit.promise
+        await diagnosticsService.drainForMigration()
+      } finally {
+        timers.mockRestore()
+        spawn.mockRestore()
+      }
+    },
+  }
+}
+
+test('WS Stop during side chat startup lets an immediate replacement claim its own resume input exactly once', async () => {
+  await withDelayedParent(async parent => {
+    const { SettingsService } = await import('../../services/settingsService.js')
+    const ws = await sideChatSocket(parent)
+    const blocked = Promise.withResolvers<boolean>()
+    const settings = spyOn(SettingsService.prototype, 'getAgentTeamsEnabled').mockImplementationOnce(() => blocked.promise)
+    try {
+      ws.send('cancelled')
+      await eventually(() => settings.mock.calls.length > 0, 'first CLI preparing its environment')
+      const first = ws.entry.resumePath
+      expect(existsSync(first)).toBe(true)
+      ws.stop()
+      ws.send('replacement')
+      // The replacement has finished verification and joined the still-blocked startup.
+      await eventually(() => !!ws.entry.resumePath && ws.entry.resumePath !== first, 'replacement input ready')
+      const replacement = ws.entry.resumePath
+      expect(existsSync(first)).toBe(false)
+      expect(ws.inputs).toEqual([])
+      blocked.resolve(false)
+      await ws.drain()
+      expect(ws.errors).toEqual([])
+      expect(ws.inputs).toEqual([replacement])
+      expect(ws.users).toEqual(['replacement'])
+      ws.expireFirstInput()
+      expect(await readFile(replacement)).toEqual(await readFile(parent.filePath))
+      ws.init()
+      await eventually(() => !existsSync(dirname(replacement)), 'release replacement after init')
+    } finally {
+      blocked.resolve(false)
+      settings.mockRestore()
+      await ws.dispose()
+    }
+  })
+}, 30_000)
+
+test.each(['committed', 'unknown'] as const)('WS Stop before init keeps the spawned side chat input after a %s SDK write', async outcome => {
+  await withDelayedParent(async parent => {
+    const ws = await sideChatSocket(parent, outcome === 'unknown')
+    try {
+      ws.send('send once')
+      await ws.drain()
+      expect(ws.errors).toEqual(outcome === 'unknown' ? ['USER_TURN_FAILED'] : [])
+      const input = ws.inputs[0]!
+      expect(input).toBe(ws.entry.resumePath)
+      ws.stop()
+      ws.expireFirstInput()
+      expect(ws.entry.resumePath).toBe(input)
+      expect(await readFile(input)).toEqual(await readFile(parent.filePath))
+      if (outcome === 'committed') {
+        const { loadConversationForResume } = await import('../../../utils/conversationRecovery.js')
+        const resumed = await loadConversationForResume(ws.entry.cliSessionId, input, { resumeSessionAt: ws.entry.resumeAt })
+        expect(resumed?.messages.map(message => message.uuid)).toEqual(parent.original)
+        ws.init()
+        await eventually(() => !existsSync(dirname(input)), 'release after SDK init')
+      } else {
+        const replacement = { ...ws.entry, started: false, resumePath: '' }
+        await parent.closeSideChat(ws.entry)
+        ws.detach()
+        parent.registerSideChat(replacement)
+        await parent.verifySideChatRoots(replacement)
+        expect(replacement.resumePath).not.toBe(input)
+        expect(existsSync(input)).toBe(true)
+        ws.exit()
+        await eventually(() => !existsSync(dirname(input)), 'release after confirmed exit')
+        expect(await readFile(replacement.resumePath)).toEqual(await readFile(parent.filePath))
+      }
+      expect(ws.inputs).toHaveLength(1)
+      expect(ws.users).toEqual(['send once'])
+    } finally {
+      await ws.dispose()
+    }
+  })
+}, 30_000)
+
+test('a side chat after SIGKILL recovers only abandoned private inputs', async () => {
+  await withDelayedParent(async parent => {
+    const source = await readFile(parent.filePath)
+    const ready = join(parent.workDir, 'inputs-ready')
+    // A second server process shares only the sandbox and the parent transcript.
+    const writer = `
+      import { writeFile, rename } from 'node:fs/promises'
+      import { handleSideChatsRoute } from ${JSON.stringify(new URL('../../api/sideChats.ts', import.meta.url).href)}
+      import { getSideChat, verifySideChatRoots } from ${JSON.stringify(new URL('../../services/sideChatRegistry.ts', import.meta.url).href)}
+      const id = process.env.PARENT_SESSION
+      const ready = process.env.READY_FILE
+      const inputs = []
+      for (let i = 0; i < 3; i++) {
+        const request = new Request('http://127.0.0.1/api/sessions/' + id + '/side-chats', { method: 'POST', body: '{}' })
+        const response = await handleSideChatsRoute(request, id)
+        const child = getSideChat((await response.json()).sessionId)
+        await verifySideChatRoots(child)
+        inputs.push(child.resumePath)
+      }
+      await writeFile(ready + '.tmp', JSON.stringify(inputs))
+      await rename(ready + '.tmp', ready)
+      setTimeout(() => process.exit(2), 20_000)
+    `
+    const child = Bun.spawn([process.execPath, '--no-env-file', '--no-install', '--eval', writer], {
+      cwd: parent.workDir, stdin: 'ignore', stdout: 'ignore', stderr: 'pipe',
+      env: { ...process.env, PARENT_SESSION: parent.sessionId, READY_FILE: ready },
+    })
+    const stderr = new Response(child.stderr).text()
+    let paths: [string, string, string]
+    try {
+      await eventually(() => existsSync(ready) || child.exitCode !== null, 'private inputs ready')
+      if (child.exitCode !== null) throw new Error(await stderr)
+      paths = JSON.parse(await readFile(ready, 'utf8'))
+      expect(paths).not.toContain(parent.filePath)
+      expect(new Set(paths).size).toBe(3)
+      await parent.open()
+      for (const input of paths) expect(await readFile(input)).toEqual(source)
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+      await child.exited
+      await stderr
+    }
+    if (process.platform !== 'win32') expect(['SIGKILL', 9]).toContain(child.signalCode ?? '')
+    const [abandoned, replaced, extra] = paths
+    await rename(replaced, join(parent.workDir, 'saved-input'))
+    await writeFile(replaced, 'new contents')
+    const notes = join(dirname(extra), 'notes')
+    await writeFile(notes, 'keep')
+    await parent.open()
+    expect(existsSync(dirname(abandoned))).toBe(false)
+    expect(await readFile(replaced, 'utf8')).toBe('new contents')
+    expect(await readFile(notes, 'utf8')).toBe('keep')
+    expect(await readFile(extra)).toEqual(source)
+    expect(await readFile(parent.filePath)).toEqual(source)
   })
 }, 30_000)
 
@@ -321,8 +640,13 @@ test('delayed CLI side chats reject an in-place rewrite and a replacement with e
 
 test('pending CLI side chat inputs are released on startup failure, stop and parent or child closure', async () => {
   await withDelayedParent(async parent => {
+    const pending = await parent.open()
+    const admission = parent.verifySideChatRoots(pending)
+    parent.emitSessionTurnEvent({ type: 'stopped', sessionId: pending.sessionId })
+    await expect(admission).rejects.toMatchObject({ statusCode: 409 })
+    expect(pending.closed).toBe(false)
     for (const reason of ['failure', 'stop', 'child', 'parent']) {
-      const entry = await parent.open()
+      const entry = reason === 'failure' ? pending : await parent.open()
       await parent.verifySideChatRoots(entry)
       const input = entry.resumePath
       expect(input).not.toBe(parent.filePath)

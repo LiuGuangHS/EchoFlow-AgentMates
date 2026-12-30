@@ -399,7 +399,10 @@ export async function handleSessionsApi(
 
     if (subResource === 'side-chats') {
       if (segments.length > 5) throw ApiError.notFound('Side chat route not found')
-      return await handleSideChatsRoute(req, sessionId, segments[4], context.localRuntime)
+      return await handleSideChatsRoute(req, sessionId, segments[4], context.localRuntime, {
+        deviceSignal: context.deviceSignal,
+        assertCurrent: () => assertSessionRequestCurrent(req, context),
+      })
     }
 
     if (subResource === 'side-question') {
@@ -2063,14 +2066,18 @@ async function getGitInfo(sessionId: string, req: Request, context: ApiRequestCo
 
 async function rewindSession(req: Request, sessionId: string, context: ApiRequestContext): Promise<Response> {
   const signal = context.deviceSignal ? AbortSignal.any([req.signal, context.deviceSignal]) : req.signal
+  const assertCurrent = context.isDeviceCurrent ? () => assertSessionRequestCurrent(req, context) : undefined
+  assertCurrent?.()
   if (signal.aborted) return new Response(null, { status: 499 })
   let body: RewindTargetSelector & { dryRun?: boolean; mode?: unknown }
   try {
     body = (await req.json()) as RewindTargetSelector & { dryRun?: boolean; mode?: unknown }
   } catch {
+    assertCurrent?.()
     throw ApiError.badRequest('Invalid JSON body')
   }
 
+  assertCurrent?.()
   if (isMobileSidecar()) {
     // Phone edits must match the saved prompt. An index fallback could trim a different turn.
     if (body?.mode !== 'conversation') {
@@ -2095,11 +2102,19 @@ async function rewindSession(req: Request, sessionId: string, context: ApiReques
     throw ApiError.badRequest('A rewind preview token is only valid on confirmation.')
   }
   const mode = parseSessionRewindMode(body.mode)
-  const result = body.dryRun
-    ? await previewSessionRewind(sessionId, body, mode, signal)
-    : await executeSessionRewind(sessionId, body, mode, signal)
-
-  return Response.json(result)
+  try {
+    if (body.dryRun) {
+      const preview = await previewSessionRewind(sessionId, body, mode, signal)
+      assertCurrent?.()
+      return Response.json(preview)
+    }
+    return Response.json(await executeSessionRewind(sessionId, body, mode, signal, assertCurrent))
+  } catch (error) {
+    if (signal.aborted && (error === signal.reason || (error instanceof Error && error.name === 'AbortError'))) {
+      assertCurrent?.()
+    }
+    throw error
+  }
 }
 
 function assertSessionRequestCurrent(req: Request, context: ApiRequestContext): void {

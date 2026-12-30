@@ -222,8 +222,14 @@ test('stopping a parent stops its workers and cancels relayed pending approvals'
   const killed: string[] = []
   const events: any[] = []
   service.killProcess = (id: string) => killed.push(id)
-  service.sessions.set('parent', { outputCallbacks: [(message: any) => events.push(message)], pendingPermissionRequests: new Map() })
-  service.sessions.set('child', { teamWorker: worker, pendingPermissionRequests: new Map([['approval', { toolName: 'Bash', input: {} }]]) })
+  service.sessions.set('parent', {
+    proc: { pid: 0, exited: Promise.resolve(143) }, outputDrain: Promise.resolve(),
+    outputCallbacks: [(message: any) => events.push(message)], pendingPermissionRequests: new Map(),
+  })
+  service.sessions.set('child', {
+    proc: { pid: 0, exited: Promise.resolve(143) }, outputDrain: Promise.resolve(),
+    teamWorker: worker, pendingPermissionRequests: new Map([['approval', { toolName: 'Bash', input: {} }]]),
+  })
   service.stopSession('parent')
   expect(killed).toEqual(['child', 'parent'])
   expect(service.hasSession('child')).toBe(false)

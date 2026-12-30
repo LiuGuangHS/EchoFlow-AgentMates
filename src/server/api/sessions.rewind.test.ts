@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, spyOn, test } from 'bun:test'
-import { appendFileSync, constants, readdirSync, writeFileSync } from 'node:fs'
+import { appendFileSync, constants, existsSync, mkdirSync, readdirSync, renameSync, writeFileSync } from 'node:fs'
 import * as fs from 'node:fs/promises'
 import { appendFile, chmod, mkdir, mkdtemp, readFile, rm, stat, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -69,7 +69,7 @@ async function createTwoPromptSession() {
   return { sessionId, firstId, secondId }
 }
 
-function post(sessionId: string, body: unknown, signal?: AbortSignal, deviceSignal?: AbortSignal) {
+function post(sessionId: string, body: unknown, signal?: AbortSignal, deviceSignal?: AbortSignal, isDeviceCurrent?: () => boolean) {
   const request = new Request(`http://localhost/api/sessions/${sessionId}/rewind`, {
     method: 'POST',
     signal,
@@ -77,7 +77,7 @@ function post(sessionId: string, body: unknown, signal?: AbortSignal, deviceSign
     body: JSON.stringify(body),
   })
   const url = new URL(request.url)
-  return handleSessionsApi(request, url, url.pathname.split('/').filter(Boolean), { deviceSignal })
+  return handleSessionsApi(request, url, url.pathname.split('/').filter(Boolean), { deviceSignal, isDeviceCurrent })
 }
 
 async function errorBody(response: Response) {
@@ -90,27 +90,28 @@ async function errorText(response: Response) {
   return body.message ?? body.error ?? ''
 }
 
-async function createFileRewind(unchanged = false) {
+async function createFileRewind(unchanged = false, missingPath?: string) {
   const { sessionService } = await import('../services/sessionService.js')
   const sessionId = crypto.randomUUID()
   const targetUserMessageId = crypto.randomUUID()
   const folder = join(workDir, sessionId)
   const history = join(configDir, 'file-history', sessionId)
   const transcript = join(configDir, 'projects', 'fixture', sessionId + '.jsonl')
-  const first = join(folder, 'first.bin')
+  const firstName = missingPath ?? 'first.bin'
+  const first = join(folder, firstName)
   const second = join(folder, 'second.txt')
   const backup = join(history, 'first@v1')
   await mkdir(folder)
   await mkdir(history, { recursive: true })
   await writeFile(backup, Buffer.from([0, 1]))
   await writeFile(join(history, 'second@v1'), 'before\r\n')
-  await writeFile(first, Buffer.from([0, unchanged ? 1 : 0xfe]))
+  if (!missingPath) await writeFile(first, Buffer.from([0, unchanged ? 1 : 0xfe]))
   await writeFile(second, unchanged ? 'before\r\n' : 'after\r\n')
   const timestamp = '2026-10-01T08:00:00.000Z'
   const snapshot = {
     messageId: targetUserMessageId, timestamp,
     trackedFileBackups: {
-      'first.bin': { backupFileName: 'first@v1', version: 1, backupTime: timestamp },
+      [firstName]: { backupFileName: 'first@v1', version: 1, backupTime: timestamp },
       'second.txt': { backupFileName: 'second@v1', version: 1, backupTime: timestamp },
     },
   }
@@ -144,7 +145,7 @@ async function createFileRewind(unchanged = false) {
     transcript: await readFile(transcript),
     messages: await sessionService.getSessionMessages(sessionId),
   })
-  return { first, second, backup, preview, execute, state }
+  return { sessionId, selector, transcript, first, second, backup, preview, execute, state }
 }
 
 test.each(['external', 'backup changed', 'missing backup', 'deleted', 'new change', 'reverted', 'during drain'])(
@@ -851,6 +852,69 @@ test.each(['request', 'device'] as const)('cancelling the %s during runtime drai
   }
 })
 
+test('a paired device expiring during drain loses rewind authority before any file changes', async () => {
+  const { conversationService } = await import('../services/conversationService.js')
+  const { sessionId, edited, created, deleted, transcript, confirm } = await previewTwoTurns()
+  const paths = [edited, created, deleted, transcript]
+  const before = await fileEvidence(paths)
+  let current = true
+  const stop = spyOn(conversationService, 'stopSessionAndWait').mockImplementationOnce(async () => { current = false })
+  try {
+    const response = await post(sessionId, confirm, undefined, new AbortController().signal, () => current)
+    expect(current).toBe(false)
+    expect(response.status).toBe(401)
+    expect(await fileEvidence(paths)).toEqual(before)
+  } finally {
+    stop.mockRestore()
+  }
+  expect((await post(sessionId, confirm, undefined, undefined, () => true)).status).toBe(200)
+})
+
+test.each(['partial', 'empty', 'nonempty', 'replaced'] as const)(
+  'device expiry rolls back only empty directories owned by the rewind (%s)',
+  async scenario => {
+    const fixture = await createFileRewind(true, 'missing/nested/deleted.txt')
+    const { sessionId, selector, transcript, first } = fixture
+    const nested = dirname(first)
+    const missing = dirname(nested)
+    const { previewToken, code } = await fixture.preview()
+    expect(previewToken).toEqual(expect.any(String))
+    expect(code.filesChanged).toEqual([first])
+    const confirm = { ...selector, previewToken }
+    const before = await fixture.state()
+    let partialEntries: string[] | undefined
+    const current = () => {
+      if (scenario === 'partial') {
+        if (!existsSync(missing)) return true
+        partialEntries = readdirSync(missing)
+        return false
+      }
+      if (!readdirSync(dirname(transcript)).some(name => name.startsWith(basename(transcript) + '.rewind-'))) return true
+      if (scenario === 'nonempty') writeFileSync(join(missing, 'manual.txt'), 'keep')
+      if (scenario === 'replaced') {
+        renameSync(nested, nested + '.moved')
+        mkdirSync(nested)
+      }
+      return false
+    }
+    const response = await post(sessionId, confirm, undefined, new AbortController().signal, current)
+    expect(response.status).toBe(scenario === 'replaced' ? 409 : 401)
+    expect(await fixture.state()).toEqual(before)
+    if (scenario === 'replaced') {
+      expect(readdirSync(nested)).toEqual([])
+      expect(await readFile(join(nested + '.moved', basename(first)))).toEqual(Buffer.from([0, 1]))
+    } else if (scenario === 'nonempty') {
+      expect(readdirSync(missing)).toEqual(['manual.txt'])
+      expect(await readFile(join(missing, 'manual.txt'), 'utf8')).toBe('keep')
+    } else {
+      if (scenario === 'partial') expect(partialEntries).toEqual([])
+      await expect(stat(missing)).rejects.toMatchObject({ code: 'ENOENT' })
+      expect((await post(sessionId, confirm, undefined, undefined, () => true)).status).toBe(200)
+      expect(await readFile(first)).toEqual(Buffer.from([0, 1]))
+    }
+  },
+)
+
 test('simultaneous confirms cannot both trim, and a cancelled attempt releases its session', async () => {
   const { conversationService } = await import('../services/conversationService.js')
   const { sessionId, transcript, confirm } = await previewTwoTurns()
@@ -878,7 +942,7 @@ test('simultaneous confirms cannot both trim, and a cancelled attempt releases i
   expect((await post(sessionId, confirm)).status).toBe(200)
 })
 
-for (const change of ['new turn', 'external save', 'disconnect', 'retention disabled'] as const) {
+for (const change of ['new turn', 'external save', 'disconnect', 'device expiry', 'retention disabled'] as const) {
   test(`rechecks ${change} after staging the trimmed transcript and before publication`, async () => {
     const { sessionService } = await import('../services/sessionService.js')
     const { sessionId, edited, created, deleted, transcript, confirm } = await previewTwoTurns()
@@ -897,9 +961,10 @@ for (const change of ['new turn', 'external save', 'disconnect', 'retention disa
       return !injected || change !== 'retention disabled'
     })
     try {
-      const response = await post(sessionId, confirm, undefined, device.signal)
+      const current = change === 'device expiry' ? () => !injected : undefined
+      const response = await post(sessionId, confirm, undefined, device.signal, current)
       expect(injected).toBe(true)
-      expect(response.status).toBe(change === 'disconnect' ? 499 : 409)
+      expect(response.status).toBe(change === 'device expiry' ? 401 : change === 'disconnect' ? 499 : 409)
       expect(await readFile(transcript, 'utf8')).toBe(original + (change === 'new turn' ? addition : ''))
       expect(await readFile(edited)).toEqual(change === 'external save' ? Buffer.from('manual edit') : Buffer.from([0xfe]))
       expect(await readFile(created, 'utf8')).toBe('generated')

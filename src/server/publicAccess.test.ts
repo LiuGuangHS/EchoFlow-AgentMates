@@ -111,6 +111,67 @@ test.each(['paired', 'revoked', 'expired'] as const)('checks a %s device again b
   expect(Boolean(await sessionService.findSessionFile(sessionId))).toBe(state !== 'paired')
 }, 20_000)
 
+for (const state of ['revoked', 'expired'] as const) {
+  test.each(['branch', 'side-chats', 'rewind'] as const)(
+    'paired session %s stops when the device is ' + state + ' during the parent read', async action => {
+      const { handleApiRequest } = await import('./router.js')
+      const { sessionService } = await import('./services/sessionService.js')
+      const { closeSideChat, getSideChat, SIDE_CHAT_PREFIX } = await import('./services/sideChatRegistry.js')
+      const root = mkdtempSync(path.join(os.tmpdir(), 'paired-session-'))
+      const previous = process.env.CLAUDE_CONFIG_DIR
+      process.env.CLAUDE_CONFIG_DIR = root
+      cleanups.push(() => {
+        if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR
+        else process.env.CLAUDE_CONFIG_DIR = previous
+        rmSync(root, { recursive: true, force: true })
+      })
+      const sessionId = crypto.randomUUID()
+      const uuid = crypto.randomUUID()
+      const sideChatId = crypto.randomUUID()
+      const project = path.join(root, 'projects', 'fixture')
+      mkdirSync(project, { recursive: true })
+      const file = path.join(project, sessionId + '.jsonl')
+      const transcript = JSON.stringify({
+        sessionId, uuid, cwd: root, type: 'user', parentUuid: null, timestamp: '2026-10-01T08:00:00Z',
+        message: { role: 'user', content: 'Keep this prompt' },
+      }) + '\n'
+      writeFileSync(file, transcript)
+      const route = '/api/sessions/' + sessionId + '/' + action
+      const body = action === 'branch' ? { targetMessageId: uuid }
+        : action === 'side-chats' ? { sideChatId } : { targetUserMessageId: uuid, mode: 'conversation' }
+      let access: ApiRequestContext | undefined
+      const host = fixture((request, url, context) => {
+        access = context
+        return handleApiRequest(request, url, context)
+      })
+      const read = sessionService.getSessionLaunchInfo.bind(sessionService)
+      const parent = spyOn(sessionService, 'getSessionLaunchInfo').mockImplementationOnce(async id => {
+        const info = await read(id)
+        if (state === 'revoked') await host.control('revoke', { id: access?.remoteDeviceId })
+        else host.advance(31 * 24 * 60 * 60_000)
+        return info
+      })
+      try {
+        const response = state === 'revoked'
+          ? await host.remote(route, body, (await host.pair()).cookie)
+          : await host.native(route, (await host.pairNative()).claim.token, { method: 'POST', body: JSON.stringify(body) })
+        const result = await response.json()
+        expect(parent).toHaveBeenCalledWith(sessionId)
+        expect(response.status).toBe(401)
+        expect(result).toMatchObject({ error: 'UNAUTHORIZED' })
+        if (state === 'revoked') expect(access?.deviceSignal?.aborted).toBe(true)
+        expect(readFileSync(file, 'utf8')).toBe(transcript)
+        expect(readdirSync(project)).toEqual([path.basename(file)])
+        expect(getSideChat(SIDE_CHAT_PREFIX + sideChatId)).toBeUndefined()
+      } finally {
+        parent.mockRestore()
+        const side = getSideChat(SIDE_CHAT_PREFIX + sideChatId)
+        if (side && !side.closed) await closeSideChat(side)
+      }
+    }, 20_000,
+  )
+}
+
 test('failed revocation closes access immediately and keeps the device available for a durable retry', async () => {
   const signals = new Map<string, AbortSignal>()
   const ended: string[] = []

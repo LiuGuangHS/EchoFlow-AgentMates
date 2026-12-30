@@ -4,18 +4,18 @@ import { createThemeStudioWorkspace, releaseThemeStudioWorkspace } from '../serv
 import { THEME_STUDIO_PARENT } from '../services/themeSchema.js'
 import { sessionService } from '../services/sessionService.js'
 import { conversationService } from '../services/conversationService.js'
+import { captureSideChatHistory } from '../services/sideChatHistory.js'
 import { closeSideChat, getSideChat, isSideChatId, registerSideChat, resolveSideChatRoots, SIDE_CHAT_PREFIX, type SideChat } from '../services/sideChatRegistry.js'
 import { inheritAntigravityBinding, startAntigravitySession, type LocalRuntime } from '../services/sessionExecutionBinding.js'
 import { readRuntimeHistory } from '../services/runtimeHistory.js'
 import { closeSessionConnection, getSessionTurnState } from '../ws/handler.js'
 import { ApiError } from '../middleware/errorHandler.js'
-import { loadMessagesFromJsonlPath } from '../../utils/conversationRecovery.js'
 
 const inputSchema = z.strictObject({ sideChatId: z.uuid().optional() })
 const responded = new WeakSet<SideChat>()
 const STUDIO_ATTACH_TIMEOUT_MS = 120_000
 const waiting = new WeakMap<SideChat, number>()
-async function response(req: Request, entry: SideChat, parentSessionId: string, local?: LocalRuntime): Promise<Response> {
+async function response(entry: SideChat, parentSessionId: string, assertCurrent: () => void, local?: LocalRuntime): Promise<Response> {
   if (entry.parentSessionId !== parentSessionId || entry.closed) throw ApiError.conflict('Side chat ID is already used')
   if (entry.runtime && !local) throw new ApiError(403, 'Antigravity side chats require desktop control')
   waiting.set(entry, (waiting.get(entry) ?? 0) + 1)
@@ -24,11 +24,13 @@ async function response(req: Request, entry: SideChat, parentSessionId: string, 
   } finally {
     waiting.set(entry, waiting.get(entry)! - 1)
   }
-  if (req.signal.aborted) {
+  try {
+    assertCurrent()
+  } catch (error) {
     if (!waiting.get(entry) && !responded.has(entry)) await closeSideChat(entry)
-    return new Response(null, { status: 499 })
+    throw error
   }
-  if (entry.closed) throw ApiError.conflict('Side chat has closed')
+  if (entry.closed || getSideChat(entry.sessionId) !== entry) throw ApiError.conflict('Side chat has closed')
   responded.add(entry)
   return Response.json({
     sessionId: entry.sessionId, parentSessionId, workDir: entry.launchInfo.workDir,
@@ -38,8 +40,8 @@ async function response(req: Request, entry: SideChat, parentSessionId: string, 
   })
 }
 
-async function openRuntimeSideChat(req: Request, entry: SideChat, local: LocalRuntime, context?: string, checkParent?: () => Promise<void>) {
-  const { sessionId, parentSessionId, launchInfo } = entry
+function openRuntimeSideChat(entry: SideChat, local: LocalRuntime, context?: string, checkParent?: () => Promise<void>) {
+  const { sessionId, launchInfo } = entry
   const { workDir, executionBinding, permissionMode } = launchInfo
   let attachTimer: ReturnType<typeof setTimeout> | undefined
   let attached = false
@@ -77,14 +79,37 @@ async function openRuntimeSideChat(req: Request, entry: SideChat, local: LocalRu
     await closeSideChat(entry)
     throw ApiError.conflict('Could not open the independent Antigravity conversation')
   }).finally(() => { runtime.opening = undefined })
-  return response(req, entry, parentSessionId, local)
 }
 
-export async function handleSideChatsRoute(req: Request, parentSessionId: string, childId?: string, local?: LocalRuntime): Promise<Response> {
+export async function handleSideChatsRoute(
+  req: Request, parentSessionId: string, childId?: string, local?: LocalRuntime,
+  access?: { deviceSignal?: AbortSignal; assertCurrent: () => void },
+): Promise<Response> {
+  const signal = access?.deviceSignal ? AbortSignal.any([req.signal, access.deviceSignal]) : req.signal
+  const assertCurrent = () => {
+    access?.assertCurrent()
+    signal.throwIfAborted()
+  }
+  try {
+    assertCurrent()
+    return await sideChatRequest(req, parentSessionId, childId, local, signal, assertCurrent)
+  } catch (error) {
+    if (access?.deviceSignal?.aborted) access.assertCurrent()
+    if (req.signal.aborted) return new Response(null, { status: 499 })
+    throw error
+  }
+}
+
+async function sideChatRequest(
+  req: Request, parentSessionId: string, childId: string | undefined, local: LocalRuntime | undefined,
+  signal: AbortSignal, assertCurrent: () => void,
+): Promise<Response> {
+  const respond = (entry: SideChat) => response(entry, parentSessionId, assertCurrent, local)
   const theme = parentSessionId === THEME_STUDIO_PARENT
   if (theme && !local) throw new ApiError(403, 'Theme design requires desktop control')
   if (isSideChatId(parentSessionId)) throw ApiError.badRequest('Nested side chats are not supported')
   const parentInfo = theme ? undefined : await sessionService.getSessionLaunchInfo(parentSessionId)
+  assertCurrent()
   if (parentInfo?.agentProfile === 'lean') throw ApiError.conflict('Side chats are unavailable in lean sessions')
   if ((req.method === 'DELETE' || req.method === 'GET') && childId) {
     const entry = getSideChat(childId)
@@ -103,6 +128,7 @@ export async function handleSideChatsRoute(req: Request, parentSessionId: string
   }
   if (req.method !== 'POST' || childId) return new Response(null, { status: 405 })
   const text = await req.text()
+  assertCurrent()
   if (text.length > 1024) throw ApiError.badRequest('Side chat request is too large')
   let input: unknown
   try { input = text ? JSON.parse(text) : {} } catch { throw ApiError.badRequest('Invalid JSON') }
@@ -111,13 +137,19 @@ export async function handleSideChatsRoute(req: Request, parentSessionId: string
   const cliSessionId = parsed.data.sideChatId ?? crypto.randomUUID()
   const sessionId = SIDE_CHAT_PREFIX + cliSessionId
   const existing = getSideChat(sessionId)
-  if (existing) return response(req, existing, parentSessionId, local)
+  if (existing) return respond(existing)
   if (theme && local) {
     const workDir = await createThemeStudioWorkspace()
-    const raced = getSideChat(sessionId)
-    if (raced || req.signal.aborted) {
+    try {
+      assertCurrent()
+    } catch (error) {
       await releaseThemeStudioWorkspace(workDir)
-      return raced ? response(req, raced, parentSessionId, local) : new Response(null, { status: 499 })
+      throw error
+    }
+    const raced = getSideChat(sessionId)
+    if (raced) {
+      await releaseThemeStudioWorkspace(workDir)
+      return respond(raced)
     }
     const entry: SideChat = {
       purpose: 'theme', sessionId, parentSessionId, cliSessionId, resumePath: '', resumeAt: '',
@@ -127,31 +159,39 @@ export async function handleSideChatsRoute(req: Request, parentSessionId: string
       },
       createdAt: new Date().toISOString(), started: false, closed: false,
     }
-    return openRuntimeSideChat(req, entry, local)
+    openRuntimeSideChat(entry, local)
+    return respond(entry)
   }
   const info = parentInfo ?? await sessionService.getSessionLaunchInfo(parentSessionId)
   if (info?.agentProfile === 'lean') throw ApiError.conflict('Side chats are unavailable in lean sessions')
   if (!info) throw ApiError.notFound('Parent session not found')
   const permissionMode = info.permissionMode === 'bypassPermissions' ? 'default' : info.permissionMode ?? 'default'
   const roots = await resolveSideChatRoots(info)
+  assertCurrent()
+  const acp = info.executionBinding?.driverId === 'antigravity-acp'
+  // The first parent CLI launch may persist an implicit default.
+  const parentMode = (mode?: string) => acp ? mode : mode ?? 'default'
   const checkParent = async () => {
     const parent = await sessionService.getSessionLaunchInfo(parentSessionId)
     if (!parent || parent.filePath !== info.filePath || parent.workDir !== info.workDir ||
+        parent.agentProfile !== info.agentProfile || parent.cliRuntimeId !== info.cliRuntimeId ||
         !isDeepStrictEqual(parent.executionBinding, info.executionBinding) ||
         !isDeepStrictEqual(parent.additionalDirectories, info.additionalDirectories) ||
-        !isDeepStrictEqual(parent.repository, info.repository) || parent.permissionMode !== info.permissionMode ||
+        !isDeepStrictEqual(parent.repository, info.repository) ||
+        !isDeepStrictEqual(parent.worktreeSession, info.worktreeSession) ||
+        parentMode(parent.permissionMode) !== parentMode(info.permissionMode) ||
         !isDeepStrictEqual(await resolveSideChatRoots(parent), roots)) {
       throw ApiError.conflict('Parent session changed during side chat startup')
     }
   }
-  if (info.executionBinding?.driverId === 'antigravity-acp') {
+  if (acp) {
     const binding = inheritAntigravityBinding(parentSessionId, info)
     if (!local) throw new ApiError(403, 'Antigravity side chats require desktop control')
-    const history = await readRuntimeHistory(info.filePath, parentSessionId, info.runtimeTail?.uuid, req.signal)
+    const history = await readRuntimeHistory(info.filePath, parentSessionId, info.runtimeTail?.uuid, signal)
     await checkParent()
-    if (req.signal.aborted) return new Response(null, { status: 499 })
+    assertCurrent()
     const raced = getSideChat(sessionId)
-    if (raced) return response(req, raced, parentSessionId, local)
+    if (raced) return respond(raced)
     const entry: SideChat = {
       roots, sessionId, parentSessionId, cliSessionId, resumePath: info.filePath, resumeAt: history.through,
       launchInfo: {
@@ -160,19 +200,18 @@ export async function handleSideChatsRoute(req: Request, parentSessionId: string
       },
       createdAt: new Date().toISOString(), started: false, closed: false,
     }
-    return openRuntimeSideChat(req, entry, local, history.text, checkParent)
+    openRuntimeSideChat(entry, local, history.text, checkParent)
+    return respond(entry)
   }
   if (info.executionBinding && info.executionBinding.driverId !== 'legacy-echoflow-runtime') {
     throw ApiError.conflict('The bound runtime does not support CLI side chats')
   }
-  // Capture a stable transcript boundary. The CLI truncates at this UUID even
-  // if the parent appends more messages before the child starts.
-  const { messages } = await loadMessagesFromJsonlPath(info.filePath)
-  const last = messages.findLast(message => message.type !== 'system')
-  if (!last) throw ApiError.conflict('Start a conversation before opening a side chat')
+  const history = await captureSideChatHistory(info.filePath, checkParent, signal)
+  assertCurrent()
   await checkParent()
+  assertCurrent()
   const entry: SideChat = {
-    roots, sessionId, parentSessionId, cliSessionId, resumePath: info.filePath, resumeAt: last.uuid,
+    roots, sessionId, parentSessionId, cliSessionId, history, resumePath: '', resumeAt: history.resumeAt,
     launchInfo: {
       ...info, permissionMode, filePath: '', repository: undefined, worktreeSession: undefined, transcriptMessageCount: 0, customTitle: 'Side chat',
       ...(info.executionBinding ? { executionBinding: { ...info.executionBinding, nativeSessionId: cliSessionId } } : {}),
@@ -180,7 +219,7 @@ export async function handleSideChatsRoute(req: Request, parentSessionId: string
     createdAt: new Date().toISOString(), started: false, closed: false,
   }
   const raced = getSideChat(sessionId)
-  if (raced) return response(req, raced, parentSessionId, local)
+  if (raced) return respond(raced)
   registerSideChat(entry)
-  return response(req, entry, parentSessionId, local)
+  return respond(entry)
 }

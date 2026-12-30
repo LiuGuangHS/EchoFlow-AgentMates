@@ -547,14 +547,15 @@ export class PublicAccessServer {
       if (!this.server || !this.publicUrl) return json({ error: 'Remote access unavailable' }, 503)
       const url = new URL(request.url)
       const origin = request.headers.get('Origin')
-      const isApiOrSocket = ['api', 'ws'].includes(url.pathname.split('/').filter(Boolean)[0] ?? '')
+      const parts = url.pathname.split('/').filter(Boolean)
+      const isApiOrSocket = ['api', 'ws'].includes(parts[0] ?? '')
       const crossSite = ['cross-site', 'same-site'].includes(request.headers.get('Sec-Fetch-Site') ?? '')
       if ((origin && origin !== this.publicUrl) || (isApiOrSocket && crossSite)) return json({ error: 'Origin rejected' }, 403)
       if ((request.method !== 'GET' && request.method !== 'HEAD') || url.pathname.startsWith('/ws/')) {
         if (origin !== this.publicUrl) return json({ error: 'Origin required' }, 403)
       }
       if (url.pathname === '/health' && request.method === 'GET') return json({ status: 'ok', gatewayId: this.gatewayId })
-      const route = url.pathname.split('/').filter(Boolean).join('/')
+      const route = parts.join('/')
       // Direct-connection signaling: an authenticated device only, with its own
       // limit, so it never competes with the shared pairing budget.
       if (route === 'api/public-access/p2p' || route.startsWith('api/public-access/p2p/')) return await this.p2pRoute(request, route)
@@ -594,7 +595,7 @@ export class PublicAccessServer {
         }
         return json({ error: 'Not found' }, 404)
       }
-      const protectedPath = ['api', 'ws', 'sdk', 'proxy', 'local-file', 'preview-fs'].includes(url.pathname.split('/').filter(Boolean)[0] ?? '')
+      const protectedPath = ['api', 'ws', 'sdk', 'proxy', 'local-file', 'preview-fs'].includes(parts[0] ?? '')
       if (protectedPath) {
         const device = this.deviceFor(request)
         if (!device) return json({ error: 'Device pairing required' }, 401)
@@ -622,8 +623,10 @@ export class PublicAccessServer {
         if (route.endsWith('/optimize-draft') || route === 'api/sessions/prompt-history') {
           context.deviceSignal = this.deviceSignal(device.id)
         }
-        if (route.endsWith('/discard-placeholder')) {
+        if (parts[1] === 'sessions' && ['discard-placeholder', 'branch', 'rewind', 'side-chats'].includes(parts[3] ?? '')) {
+          // Revocation aborts in-flight reads. Expiry can precede the next prune tick.
           const signal = this.deviceSignal(device.id)
+          context.deviceSignal = signal
           context.isDeviceCurrent = () => !signal.aborted && this.authorizedDevice(device.id)
         }
         if (url.pathname === '/api/browser-use') {

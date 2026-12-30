@@ -1,6 +1,6 @@
 import { createHash, type UUID } from 'node:crypto'
-import { constants, type BigIntStats } from 'node:fs'
-import { access, copyFile, link, lstat, mkdir, open, realpath, rename, stat, unlink, type FileHandle } from 'node:fs/promises'
+import { constants, lstatSync, mkdirSync, rmdirSync, type BigIntStats } from 'node:fs'
+import { access, copyFile, link, lstat, open, realpath, rename, stat, unlink, type FileHandle } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, parse, relative, resolve } from 'node:path'
 import { createTwoFilesPatch, diffLines } from 'diff'
 import { LRUCache } from 'lru-cache'
@@ -1542,6 +1542,12 @@ type RestorableFileState =
 
 type RestoreDirectory = { path: string; identity: string | null }
 
+type RestoreWriteOptions = {
+  createdDirectories: Map<string, string>
+  assertIdle: () => void
+  signal?: AbortSignal
+}
+
 type RestorePlanEntry = {
   trackingPath: string
   absolutePath: string
@@ -1569,12 +1575,21 @@ function fileEvidence(state: RestorableFileState) {
   return { fingerprint, identity: [state.revision, state.changedAt, ...fingerprint] }
 }
 
+function directoryRevision(info: BigIntStats): string {
+  // Staging files changes directory mtime/ctime, even on an untouched checkout.
+  return [info.dev, info.ino, info.birthtimeNs].join(':')
+}
+
+function createdDirectoryIdentity(path: string): string | null {
+  const info = lstatSync(path, { bigint: true, throwIfNoEntry: false })
+  return info?.isDirectory() ? directoryRevision(info) : null
+}
+
 async function directoryIdentity(path: string): Promise<string | null> {
   try {
     const info = await stat(path, { bigint: true })
     if (!info.isDirectory()) throw previewChanged()
-    // Staging files changes directory mtime/ctime, even on an untouched checkout.
-    return [info.dev, info.ino, info.birthtimeNs].join(':')
+    return directoryRevision(info)
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
     throw error
@@ -1606,18 +1621,22 @@ async function captureRestoreDirectories(
   return directories
 }
 
-async function checkRestoreDirectories(entry: RestorePlanEntry, create = false) {
+async function checkRestoreDirectories(entry: RestorePlanEntry, create?: RestoreWriteOptions) {
   for (const directory of entry.directories) {
     if (await directoryIdentity(directory.path) !== directory.identity) throw previewChanged()
     if (!create || directory.identity !== null) continue
+    // Keep authorization, exclusive creation and identity capture in one turn.
+    create.signal?.throwIfAborted()
+    create.assertIdle()
     try {
-      await mkdir(directory.path)
+      mkdirSync(directory.path)
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw previewChanged()
       throw error
     }
-    directory.identity = await directoryIdentity(directory.path)
+    directory.identity = createdDirectoryIdentity(directory.path)
     if (directory.identity === null) throw previewChanged()
+    create.createdDirectories.set(directory.path, directory.identity)
   }
 }
 
@@ -1753,9 +1772,9 @@ async function publishRestoreFile(
 async function applyRestoreFile(
   entry: RestorePlanEntry,
   applied: AppliedRestore[],
-  assertIdle: () => void,
-  signal?: AbortSignal,
+  options: RestoreWriteOptions,
 ) {
+  const { assertIdle, signal } = options
   const temporary = join(dirname(entry.absolutePath), `.rewind-${crypto.randomUUID()}`)
   const previous = `${temporary}.previous`
   const written: AppliedRestore = { ...entry, targetState: { ...entry.targetState } }
@@ -1763,7 +1782,7 @@ async function applyRestoreFile(
   const state = written.targetState
   try {
     if (state.exists) {
-      await checkRestoreDirectories(entry, true)
+      await checkRestoreDirectories(entry, options)
       const next = await open(temporary, 'wx', 0o600)
       written.staged = temporary
       try {
@@ -1910,6 +1929,7 @@ async function verifyRestorePoint(sessionId: string, checkpointBaseDir: string, 
 async function rollbackRestorePlan(
   checkpointBaseDir: string,
   plan: AppliedRestore[],
+  createdDirectories: Map<string, string>,
 ) {
   const rollbackErrors: string[] = []
   let conflict = false
@@ -1949,6 +1969,17 @@ async function rollbackRestorePlan(
       rollbackErrors.push(
         rollbackError instanceof Error ? rollbackError.message : String(rollbackError),
       )
+    }
+  }
+  // Even a failure before the first publication can leave directories behind.
+  // Recheck ownership immediately before rmdir, which preserves concurrent saves.
+  for (const [path, identity] of [...createdDirectories].reverse()) {
+    try {
+      if (createdDirectoryIdentity(path) === identity) rmdirSync(path)
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code === 'ENOENT' || code === 'ENOTDIR' || code === 'ENOTEMPTY' || code === 'EEXIST') continue
+      rollbackErrors.push(error instanceof Error ? error.message : String(error))
     }
   }
   return { rollbackErrors, conflict }
@@ -2791,15 +2822,45 @@ export async function getSessionTurnCheckpointDiff(
   return transcriptResult ?? missingResult
 }
 
+// Only a disconnected stop may still own both locks after its HTTP response.
+// Let an immediate retry join that bounded cleanup before it rechecks history.
+const disconnectedRewinds = new Map<string, Promise<void>>()
+
 export async function executeSessionRewind(
   sessionId: string,
   selector: RewindTargetSelector,
   mode: SessionRewindMode = 'both',
   signal?: AbortSignal,
+  assertCurrent?: () => void,
 ): Promise<SessionRewindExecuteResult> {
   signal?.throwIfAborted()
-  return withSessionRewind(sessionId, selector.stoppedTurnId, assertIdle =>
-    executeExclusiveRewind(sessionId, selector, mode, assertIdle, signal))
+  const disconnected = Promise.withResolvers<never>()
+  const cancelWait = () => disconnected.reject(new DOMException('Request cancelled', 'AbortError'))
+  const previous = disconnectedRewinds.get(sessionId)
+  if (previous) {
+    signal?.addEventListener('abort', cancelWait, { once: true })
+    try {
+      await Promise.race([previous, disconnected.promise])
+    } finally {
+      signal?.removeEventListener('abort', cancelWait)
+    }
+  }
+  assertCurrent?.()
+  signal?.throwIfAborted()
+  const onDisconnect = (): void => {
+    const release = () => { disconnectedRewinds.delete(sessionId) }
+    disconnectedRewinds.set(sessionId, operation.then(release, release))
+    cancelWait()
+  }
+  const operation = withSessionRewind(sessionId, selector.stoppedTurnId, assertIdle => {
+    const assertCanRewind = () => {
+      assertCurrent?.()
+      assertIdle()
+    }
+    return conversationService.withRewindGuard(sessionId, () =>
+      executeExclusiveRewind(sessionId, selector, mode, assertCanRewind, onDisconnect, signal))
+  })
+  return Promise.race([operation, disconnected.promise])
 }
 
 async function executeExclusiveRewind(
@@ -2807,6 +2868,7 @@ async function executeExclusiveRewind(
   selector: RewindTargetSelector,
   mode: SessionRewindMode,
   assertIdle: () => void,
+  onDisconnect: () => void,
   signal?: AbortSignal,
 ): Promise<SessionRewindExecuteResult> {
   signal?.throwIfAborted()
@@ -2826,6 +2888,9 @@ async function executeExclusiveRewind(
   // tool result or a final checkpoint may land during shutdown.
   signal?.throwIfAborted()
   assertIdle()
+  // Only detach the HTTP waiter here. Once publication starts, cancellation
+  // must wait for rollback. During stop, keep both locks through exit and EOF.
+  signal?.addEventListener('abort', onDisconnect, { once: true })
   try {
     await conversationService.stopSessionAndWait(sessionId, undefined, { requireExit: true })
   } catch (error) {
@@ -2833,6 +2898,8 @@ async function executeExclusiveRewind(
       throw ApiError.conflict('The session is still stopping. Review the rewind preview after it exits.')
     }
     throw error
+  } finally {
+    signal?.removeEventListener('abort', onDisconnect)
   }
   signal?.throwIfAborted()
   assertIdle()
@@ -2848,6 +2915,7 @@ async function executeExclusiveRewind(
     previewMode,
     signal,
   )
+  assertIdle()
   const restoreFiles = mode !== 'conversation'
   if (restoreFiles) {
     if (selector.previewToken !== undefined && previewToken !== selector.previewToken) throw previewChanged()
@@ -2864,6 +2932,7 @@ async function executeExclusiveRewind(
   }
 
   const applied: AppliedRestore[] = []
+  const createdDirectories = new Map<string, string>()
   const beforeCommit = async () => {
     for (const entry of applied) {
       signal?.throwIfAborted()
@@ -2904,7 +2973,7 @@ async function executeExclusiveRewind(
       for (const entry of plan) {
         signal?.throwIfAborted()
         await verifyRestorePoint(sessionId, checkpointBaseDir, entry)
-        await applyRestoreFile(entry, applied, assertIdle, signal)
+        await applyRestoreFile(entry, applied, { createdDirectories, assertIdle, signal })
       }
     }
     filesReady = true
@@ -2918,7 +2987,7 @@ async function executeExclusiveRewind(
       )
     }
   } catch (error) {
-    const { rollbackErrors, conflict } = await rollbackRestorePlan(checkpointBaseDir, applied)
+    const { rollbackErrors, conflict } = await rollbackRestorePlan(checkpointBaseDir, applied, createdDirectories)
     if (rollbackErrors.length > 0) {
       throw new Error(
         `Rewind failed and file rollback was incomplete: ${rollbackErrors.join('; ')}`,

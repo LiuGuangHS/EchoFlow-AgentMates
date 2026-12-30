@@ -420,6 +420,10 @@ test.each(['accepted', 'uncertain'])('revoking a process retires only its owner 
     expect(oldResults).toEqual([expect.objectContaining({ type: 'result', is_error: true })])
     expect(inputs).toEqual([['old']])
     expect(service.getProcessIds()).toEqual([45678])
+    // Rewind stops the lead by session ID, after revocation dropped SDK ownership.
+    await expect(service.stopSessionAndWait(id, 15, { requireExit: true })).rejects.toMatchObject({
+      name: 'ProcessExitUnconfirmedError', sessionId: id,
+    })
     let quiescent = false
     const stopping = service.stopForMigration().then(() => { quiescent = true })
     await providers.updateProvider(provider.id, { apiKey: 'restored' })

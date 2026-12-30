@@ -1,7 +1,10 @@
 import { imageUpload, isInlineImageAttachment, uploadName } from '../../shared/attachmentReferences.js'
 import { readRuntimeModes, supportsClaudeFast, type RuntimeModes } from '../../shared/runtimeModes.js'
 import { sanitizeRetryDiagnosticText } from '../../services/api/errorUtils.js'
-import { closeSideChatsForParent, getSideChat, isSideChatId, SIDE_CHAT_BOUNDARY } from './sideChatRegistry.js'
+import {
+  captureSideChatStartup, closeSideChatsForParent, getSideChat, isSideChatId,
+  releaseSideChatInput, SIDE_CHAT_BOUNDARY,
+} from './sideChatRegistry.js'
 import type { TeamPlanRecord } from '../../shared/teamPlan.js'
 import { migrationMaintenance, waitForMigrationExit } from '../migrationMaintenance.js'
 import type { BrowserSessions } from './browserSessions.js'
@@ -334,7 +337,21 @@ type DesktopOAuthBinding = {
   recovery?: Promise<boolean>
 }
 
+type ProcessExit = {
+  pid: number | null
+  drained: Promise<void>
+  blocksStartup: boolean
+}
+
+type SessionStopOptions = {
+  keepTeamWorkers?: boolean
+  requireExit?: boolean
+  signal?: AbortSignal
+  worker?: Pick<TeamWorkerStart, 'parentSessionId' | 'memberId' | 'planId'>
+}
+
 type SessionProcess = {
+  releaseSideChatInput?: () => Promise<void>
   browser?: { sessions: BrowserSessions; lifetime: AbortController }
   lean?: boolean
   providerBinding?: ProviderProcessBinding
@@ -364,6 +381,7 @@ type SessionProcess = {
   stdoutLines: string[]
   stderrLines: string[]
   outputDrain: Promise<void>
+  stopping?: ProcessExit
   scheduledTaskLifetime?: AbortController
   /**
    * UUID 的 SDK 消息一旦处理过就记在这里，用于挡掉 CLI 重连时的整轮重放。
@@ -504,8 +522,11 @@ export type ConversationServiceProcessDeps = {
 
 export class ConversationService {
   private sessions = new Map<string, SessionProcess>()
+  private readonly starting = new Map<string, number>()
+  private readonly rewinding = new Set<string>()
+  private readonly pendingExits = new Map<string, Set<ProcessExit>>()
   // Keep the exit barrier through prewarms and failed starts until fresh user input.
-  private revokedProviderSessions = new Map<string, { pid: number | null; drained: Promise<void> }>()
+  private revokedProviderSessions = new Map<string, ProcessExit>()
   private teamStopOperations = new Map<string, Promise<void>>()
   private teamRuntimeListeners = new Set<TeamRuntimeListener>()
   private deletedSessions = new Set<string>()
@@ -803,13 +824,45 @@ export class ConversationService {
     return cliCommand ? [...cliCommand, ...args] : this.resolveCliArgs(args)
   }
 
+  // A prewarm can be resolving settings long before it owns a registered CLI.
+  async withRewindGuard<T>(sessionId: string, run: () => Promise<T>): Promise<T> {
+    if (this.starting.has(sessionId) || this.rewinding.has(sessionId)) {
+      throw ApiError.conflict('Session startup or rewind is already in progress.')
+    }
+    this.rewinding.add(sessionId)
+    try {
+      return await run()
+    } finally {
+      this.rewinding.delete(sessionId)
+    }
+  }
+
   async startSession(
     sessionId: string,
     workDir: string,
     sdkUrl: string,
     options?: SessionStartOptions,
   ): Promise<void> {
-    return this.startSessionWithRuntime(sessionId, workDir, sdkUrl, options)
+    options?.startupSignal?.throwIfAborted()
+    if (this.rewinding.has(sessionId) || Array.from(this.pendingExits.get(sessionId) ?? []).some(exit => exit.blocksStartup)) {
+      throw new ConversationStartupError('The session is still rewinding.', 'CLI_SESSION_CONFLICT', true)
+    }
+    const side = isSideChatId(sessionId) ? getSideChat(sessionId) : undefined
+    const admission = side && !side.closed && !side.started && !this.sessions.has(sessionId)
+      ? captureSideChatStartup(side, workDir)
+      : undefined
+    this.starting.set(sessionId, (this.starting.get(sessionId) ?? 0) + 1)
+    try {
+      admission?.assertCurrent()
+      await this.startSessionWithRuntime(sessionId, workDir, sdkUrl, options, admission)
+    } catch (error) {
+      if (admission && !side?.started) await admission.release()
+      throw error
+    } finally {
+      const count = this.starting.get(sessionId)!
+      if (count === 1) this.starting.delete(sessionId)
+      else this.starting.set(sessionId, count - 1)
+    }
   }
 
   private async startSessionWithRuntime(
@@ -817,6 +870,7 @@ export class ConversationService {
     workDir: string,
     sdkUrl: string,
     options?: SessionStartOptions,
+    admission?: ReturnType<typeof captureSideChatStartup>,
     resolvedRuntime?: ResolvedCliRuntime,
   ): Promise<void> {
     const signal = options?.startupSignal
@@ -833,13 +887,12 @@ export class ConversationService {
       )
     }
     if (this.sessions.has(sessionId)) return
-    // Re-read so an edit made outside the settings API applies to new CLIs.
-    this.promptSuggestionsSettingEnabled = await new SettingsService().getNextPromptSuggestionsEnabled()
-
     const side = getSideChat(sessionId)
-    if (isSideChatId(sessionId) && (!side || side.closed || side.started)) {
+    if (isSideChatId(sessionId) && (!side || side.closed || side.started || !admission)) {
       throw new ConversationStartupError('This temporary side chat has expired. Open a new side chat.', 'SESSION_DELETED')
     }
+    // Re-read so an edit made outside the settings API applies to new CLIs.
+    this.promptSuggestionsSettingEnabled = await new SettingsService().getNextPromptSuggestionsEnabled()
     const parentSessionId = options?.teamWorker?.parentSessionId
     const parentLaunchInfo = parentSessionId ? await sessionService.getSessionLaunchInfo(parentSessionId) : null
     if (parentLaunchInfo?.agentProfile === 'lean') {
@@ -962,6 +1015,7 @@ export class ConversationService {
       ? await sessionService.resolveResumeLaunchDir(sessionId, launchWorkDir)
       : launchWorkDir
 
+    admission?.assertCurrent()
     const args = this.buildSessionCliArgs(
       sessionId,
       sdkUrl,
@@ -987,6 +1041,7 @@ export class ConversationService {
     // 工作目录就变成 `/`。把 CALLER_DIR / PWD 显式覆盖成 workDir，preload.ts
     // chdir 后落到正确目录。
     //
+    const sdkToken = this.getSdkTokenFromUrl(sdkUrl)
     const networkSettings = await loadNetworkSettings()
     const networkRuntimeMetadata = {
       firstTokenTimeoutDerived: false,
@@ -999,8 +1054,10 @@ export class ConversationService {
       childEnv = await this.buildChildEnv(
         cliCwd, sdkUrl, options, networkSettings, networkRuntimeMetadata, providerCapture,
       )
-      // A delete or provider revocation can land during any startup await.
-      if (side?.closed) throw new ConversationStartupError('This temporary side chat has expired. Open a new side chat.', 'SESSION_DELETED')
+      // A stop, ownership change or provider revocation can land during any startup await.
+      signal?.throwIfAborted()
+      if (admission) await admission.verify()
+      admission?.assertCurrent()
       if (this.deletedSessions.has(sessionId)) {
         throw new ConversationStartupError(
           `Session was deleted before startup completed: ${sessionId}`,
@@ -1055,6 +1112,7 @@ export class ConversationService {
       this.stopSession(sessionId, { keepTeamWorkers: true })
     }
     try {
+      admission?.claimForSpawn()
       proc = Bun.spawn(args, buildConversationCliSpawnOptions(cliCwd, childEnv))
       if (side) side.started = true
     } catch (spawnErr) {
@@ -1085,6 +1143,7 @@ export class ConversationService {
       resolveSdkAttached = resolve
     })
     const session: SessionProcess = {
+      releaseSideChatInput: admission?.release,
       proc,
       cliRuntime: resolvedRuntime,
       teamWorker: options?.teamWorker,
@@ -1110,7 +1169,7 @@ export class ConversationService {
       networkDerivedFirstTokenTimeout: networkRuntimeMetadata.firstTokenTimeoutDerived,
       networkDerivedStreamMaxDuration: networkRuntimeMetadata.streamMaxDurationDerived,
       networkDerivedToolInputDuration: networkRuntimeMetadata.toolInputDurationDerived,
-      sdkToken: this.getSdkTokenFromUrl(sdkUrl),
+      sdkToken,
       sdkSocket: null,
       seenSdkMessageUuids: new Set<string>(),
       sdkAttached,
@@ -1146,10 +1205,15 @@ export class ConversationService {
       this.readProcessOutputStream(sessionId, proc.stderr, 'stderr'),
     ]).then(() => undefined)
 
-    proc.exited.then((code) => {
+    void proc.exited.then((code) => {
+      void session.releaseSideChatInput?.()
       session.browser?.lifetime.abort()
       session.providerBinding?.controller.abort()
       void this.handleProcessExit(sessionId, proc, code)
+    }, () => {
+      // A failed exit observation must not be mistaken for an exited process.
+      session.browser?.lifetime.abort()
+      session.providerBinding?.controller.abort()
     })
 
     const STARTUP_GRACE_MS = 3000
@@ -1160,15 +1224,22 @@ export class ConversationService {
     signal?.addEventListener('abort', wakeStartup, { once: true })
     if (signal?.aborted) wakeStartup()
     let startupGraceTimer: ReturnType<typeof setTimeout> | undefined
-    const earlyExitCode = await Promise.race([
-      proc.exited,
-      session.sdkAttached.then(() => null),
-      new Promise<null>((resolve) =>
-        startupGraceTimer = setTimeout(() => resolve(null), STARTUP_GRACE_MS),
-      ),
-    ])
-    if (startupGraceTimer) clearTimeout(startupGraceTimer)
-    signal?.removeEventListener('abort', wakeStartup)
+    let earlyExitCode: number | null
+    try {
+      earlyExitCode = await Promise.race([
+        proc.exited,
+        session.sdkAttached.then(() => null),
+        new Promise<null>((resolve) =>
+          startupGraceTimer = setTimeout(() => resolve(null), STARTUP_GRACE_MS),
+        ),
+      ])
+    } catch (error) {
+      retireStartup()
+      throw error
+    } finally {
+      if (startupGraceTimer) clearTimeout(startupGraceTimer)
+      signal?.removeEventListener('abort', wakeStartup)
+    }
     if (signal?.aborted) {
       retireStartup()
       signal.throwIfAborted()
@@ -1178,13 +1249,8 @@ export class ConversationService {
     if (!currentSession && this.revokedProviderSessions.get(sessionId) !== revoked) {
       throw new ConversationStartupError('Provider binding expired during startup.', 'CLI_START_FAILED')
     }
-    if (currentSession && currentSession !== session) {
-      // A newer start retired this process while it was still starting and
-      // now owns the session. Its exit is not a startup failure: tearing down,
-      // retrying or writing metadata here would act on the newer CLI.
-      console.log(`[ConversationService] CLI startup for ${sessionId} was superseded by a newer start`)
-      return
-    }
+    // A stop or replacement retired this startup while the SDK was attaching.
+    if (currentSession !== session) return
 
     const startupExitCode = earlyExitCode ?? session.startupExitCode
     if (startupExitCode !== null) {
@@ -1192,13 +1258,14 @@ export class ConversationService {
       if (this.sessions.get(sessionId) !== session) return
       const startupError = this.buildStartupError(sessionId, startupExitCode)
       this.clearSessionAutoAnswerWaits(session)
-      this.sessions.delete(sessionId)
+      this.detachSession(sessionId, session)
+      signal?.throwIfAborted()
 
-      if (this.clearStaleLock(sessionId)) {
+      if (!side && this.clearStaleLock(sessionId)) {
         console.log(
           `[ConversationService] Removed stale lock for ${sessionId}, retrying...`,
         )
-        return this.startSessionWithRuntime(sessionId, workDir, sdkUrl, options, resolvedRuntime)
+        return this.startSessionWithRuntime(sessionId, workDir, sdkUrl, options, admission, resolvedRuntime)
       }
 
       console.error(
@@ -1255,10 +1322,12 @@ export class ConversationService {
         }, undefined, prewarm ? 'prewarm' : undefined)
         // If init moved it during the write, restore init's cwd and drop the placeholder.
         signal?.throwIfAborted()
+        if (this.sessions.get(sessionId) !== session) return
         const initWorkDir = this.getSessionWorkDir(sessionId)
         if (initWorkDir && initWorkDir !== metadataWorkDir) {
           await sessionService.appendSessionMetadata(sessionId, { workDir: initWorkDir })
           signal?.throwIfAborted()
+          if (this.sessions.get(sessionId) !== session) return
           await sessionService.deletePlaceholderSessionFiles(sessionId, initWorkDir)
         }
       } catch (error) {
@@ -1270,6 +1339,7 @@ export class ConversationService {
     }
 
     signal?.throwIfAborted()
+    if (this.sessions.get(sessionId) !== session) return
     console.log(`[ConversationService] CLI started successfully for ${sessionId}`)
     for (const listener of this.teamRuntimeListeners) {
       try {
@@ -2411,6 +2481,8 @@ export class ConversationService {
           }
         }
         if (msg?.type === 'system' && msg.subtype === 'init') {
+          void session.releaseSideChatInput?.()
+          session.releaseSideChatInput = undefined
           session.initMessage = msg
         }
         if (
@@ -2650,26 +2722,49 @@ export class ConversationService {
     pending.clear()
   }
 
-  private retireRevokedProvider(sessionId: string, session: SessionProcess): void {
-    if (this.sessions.get(sessionId) !== session) return
-    // Revocation ends input ownership immediately. The detached writer still
-    // belongs to the migration inventory until its process and output settle.
-    const retired = {
-      pid: session.proc.pid as number | null,
+  // SDK ownership can end well before the last pipe closes. Retain one small
+  // barrier per process, even across multiple replacements of the same ID.
+  private trackExit(sessionId: string, session: SessionProcess): ProcessExit {
+    if (session.stopping) return session.stopping
+    const pending = this.pendingExits.get(sessionId) ?? new Set<ProcessExit>()
+    const exit: ProcessExit = {
+      pid: session.proc.pid,
       drained: Promise.all([session.proc.exited, session.outputDrain]).then(() => {}),
+      blocksStartup: this.rewinding.has(sessionId),
     }
-    this.revokedProviderSessions.set(sessionId, retired)
-    void retired.drained.then(() => {
-      retired.pid = null
-      if (this.deletedSessions.has(sessionId) && this.revokedProviderSessions.get(sessionId) === retired) {
+    session.stopping = exit
+    pending.add(exit)
+    this.pendingExits.set(sessionId, pending)
+    void exit.drained.then(() => {
+      exit.pid = null
+      pending.delete(exit)
+      if (!pending.size) this.pendingExits.delete(sessionId)
+      if (this.deletedSessions.has(sessionId) && this.revokedProviderSessions.get(sessionId) === exit) {
         this.revokedProviderSessions.delete(sessionId)
       }
     }, () => {
-      // A rejected exit cannot prove quiescence. Keep the barrier for migration and restart.
+      // A failed observation proves neither exit nor EOF. Keep the barrier.
     })
-    // Detach synchronously so the next admission starts a fresh CLI. Only this
-    // owner's observers may receive the terminal event, before any replacement.
-    void this.stopSessionAndWait(sessionId, undefined, { keepTeamWorkers: true })
+    return exit
+  }
+
+  private detachSession(sessionId: string, session: SessionProcess): ProcessExit {
+    const exit = this.trackExit(sessionId, session)
+    if (this.sessions.get(sessionId) === session) this.sessions.delete(sessionId)
+    return exit
+  }
+
+  private prepareSessionStop(session: SessionProcess): void {
+    session.providerBinding?.controller.abort()
+    this.cancelPendingControlRequests(session)
+    this.clearSessionAutoAnswerWaits(session)
+  }
+
+  private retireRevokedProvider(sessionId: string, session: SessionProcess): void {
+    if (this.sessions.get(sessionId) !== session) return
+    this.revokedProviderSessions.set(sessionId, this.detachSession(sessionId, session))
+    this.prepareSessionStop(session)
+    void this.stopProcessAndWait(sessionId, session, DESKTOP_CLI_GRACEFUL_SHUTDOWN_TIMEOUT_MS)
     if (session.providerTurnPending || session.providerRunActive) {
       this.notifyOutputCallbacks(sessionId, session.outputCallbacks, {
         type: 'result', subtype: 'error', is_error: true, session_id: sessionId,
@@ -2691,7 +2786,11 @@ export class ConversationService {
       }
     }
     const session = this.sessions.get(sessionId)
-    if (!session) return
+    if (!session) {
+      const side = isSideChatId(sessionId) && getSideChat(sessionId)
+      if (side) void releaseSideChatInput(side)
+      return
+    }
 
     if (session.teamWorker?.planId) {
       // A synchronous lead close can precede endTeamsForParent. Keep the
@@ -2700,52 +2799,71 @@ export class ConversationService {
         .catch(error => console.error('[ConversationService] Worker exit unconfirmed', error))
       return
     }
-    session.providerBinding?.controller.abort()
-    this.cancelPendingControlRequests(session)
-    this.clearSessionAutoAnswerWaits(session)
-    this.sessions.delete(sessionId)
+    this.prepareSessionStop(session)
+    this.detachSession(sessionId, session)
     this.killProcess(sessionId, session)
   }
 
   async stopSessionAndWait(
     sessionId: string,
     timeoutMs = DESKTOP_CLI_GRACEFUL_SHUTDOWN_TIMEOUT_MS,
-    options?: {
-      keepTeamWorkers?: boolean
-      requireExit?: boolean
-      worker?: Pick<TeamWorkerStart, 'parentSessionId' | 'memberId' | 'planId'>
-    },
+    options: SessionStopOptions = {},
   ): Promise<void> {
-    if (!options?.keepTeamWorkers) {
-      for (const [childId, child] of this.sessions) {
-        if (child.teamWorker?.parentSessionId === sessionId) await this.stopSessionAndWait(childId, timeoutMs, options)
-      }
+    const { signal } = options
+    signal?.throwIfAborted()
+    // Cancelling one caller must not cancel escalation or make a replacement
+    // the target of the old stop. The bounded cleanup owns its captured CLI.
+    const cleanup = this.stopOwnedSession(sessionId, timeoutMs, options)
+    if (!signal) return cleanup
+    const cancelled = Promise.withResolvers<never>()
+    const abort = () => cancelled.reject(controlRequestAbortReason(signal))
+    signal.addEventListener('abort', abort, { once: true })
+    if (signal.aborted) abort()
+    try {
+      await Promise.race([cleanup, cancelled.promise])
+    } finally {
+      signal.removeEventListener('abort', abort)
     }
+  }
+
+  private async stopOwnedSession(sessionId: string, timeoutMs: number, options: SessionStopOptions): Promise<void> {
     const session = this.sessions.get(sessionId)
-    if (!session) {
-      const retired = options?.worker && this.revokedProviderSessions.get(sessionId)
-      if (retired && !await waitForMigrationExit(retired.drained, timeoutMs)) {
-        throw new ProcessExitUnconfirmedError(sessionId)
-      }
-      return
-    }
-    const expected = options?.worker
-    if (expected && (session.teamWorker?.parentSessionId !== expected.parentSessionId ||
+    const side = !session && isSideChatId(sessionId) && getSideChat(sessionId)
+    if (side) await releaseSideChatInput(side)
+    const expected = options.worker
+    if (session && expected && (session.teamWorker?.parentSessionId !== expected.parentSessionId ||
         session.teamWorker.memberId !== expected.memberId || session.teamWorker.planId !== expected.planId)) {
       throw new Error('Team worker changed')
     }
-
-    session.providerBinding?.controller.abort()
-    this.cancelPendingControlRequests(session)
-    this.clearSessionAutoAnswerWaits(session)
-    // Keep the process for exit verification without reporting a deliberate
-    // worker shutdown as a new model failure to the supervisor.
-    if (session.teamWorker && options?.requireExit) session.outputCallbacks = []
-    if (!options?.requireExit) this.sessions.delete(sessionId)
-    await this.stopProcessAndWait(sessionId, session, timeoutMs, options?.requireExit)
+    if (!options.keepTeamWorkers) {
+      for (const [childId, child] of [...this.sessions]) {
+        if (child.teamWorker?.parentSessionId === sessionId && this.sessions.get(childId) === child) {
+          await this.stopOwnedSession(childId, timeoutMs, options)
+        }
+      }
+    }
+    if (this.rewinding.has(sessionId)) {
+      // A timed-out rewind can be retried, but a prewarm must still wait for EOF.
+      for (const exit of this.pendingExits.get(sessionId) ?? []) exit.blocksStartup = true
+    }
+    if (session && this.sessions.get(sessionId) === session) {
+      this.prepareSessionStop(session)
+      // Keep strict stops retryable without reporting deliberate worker shutdown
+      // as a new model failure to the supervisor.
+      if (session.teamWorker && options.requireExit) session.outputCallbacks = []
+      if (options.requireExit) this.trackExit(sessionId, session)
+      else this.detachSession(sessionId, session)
+      await this.stopProcessAndWait(sessionId, session, timeoutMs, options.requireExit)
+      if (this.sessions.get(sessionId) === session) this.sessions.delete(sessionId)
+    }
+    if (!options.requireExit && !expected) return
+    const pending = this.pendingExits.get(sessionId)
+    if (pending && !await waitForMigrationExit(Promise.all(Array.from(pending, exit => exit.drained)), timeoutMs)) {
+      throw new ProcessExitUnconfirmedError(sessionId)
+    }
     const current = this.sessions.get(sessionId)
     if (expected && current && current !== session) throw new Error('Team worker changed')
-    if (current === session) this.sessions.delete(sessionId)
+    if (current || this.pendingExits.has(sessionId)) throw new ProcessExitUnconfirmedError(sessionId)
   }
 
   stopAllSessions(): void {
@@ -2757,14 +2875,16 @@ export class ConversationService {
   async stopAllSessionsAndWait(
     timeoutMs = DESKTOP_CLI_GRACEFUL_SHUTDOWN_TIMEOUT_MS,
   ): Promise<void> {
+    const previous = Array.from(this.pendingExits.values()).flatMap(pending =>
+      Array.from(pending, exit => waitForMigrationExit(exit.drained, timeoutMs)),
+    )
     const activeSessions = Array.from(this.sessions.entries())
-    for (const [, session] of activeSessions) {
-      session.providerBinding?.controller.abort()
-      this.cancelPendingControlRequests(session)
+    for (const [sessionId, session] of activeSessions) {
+      this.prepareSessionStop(session)
+      this.detachSession(sessionId, session)
     }
-    this.sessions.clear()
     await Promise.all([
-      ...Array.from(this.revokedProviderSessions.values(), retired => waitForMigrationExit(retired.drained, timeoutMs)),
+      ...previous,
       ...activeSessions.map(([sessionId, session]) =>
         this.stopProcessAndWait(sessionId, session, timeoutMs),
       ),
@@ -2779,19 +2899,14 @@ export class ConversationService {
   ): Promise<void> {
     this.killProcess(sessionId, session, 'SIGTERM')
 
-    const exited = await Promise.race([
-      session.proc.exited.then(() => true, () => !requireExit),
-      new Promise<boolean>((resolve) => setTimeout(() => resolve(false), timeoutMs)),
-    ])
-    if (!exited) {
+    const exit = requireExit ? session.proc.exited : session.proc.exited.catch(() => undefined)
+    if (!await waitForMigrationExit(exit, timeoutMs)) {
       this.killProcess(sessionId, session, 'SIGKILL')
-      const killed = await Promise.race([
-        session.proc.exited.then(() => true, () => !requireExit),
-        new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 500)),
-      ])
+      const killed = await waitForMigrationExit(exit, 500)
       if (requireExit && !killed) throw new ProcessExitUnconfirmedError(sessionId)
     }
-    await this.waitForProcessOutputDrain(session, timeoutMs)
+    const drained = await this.waitForProcessOutputDrain(session, timeoutMs)
+    if (requireExit && !drained) throw new ProcessExitUnconfirmedError(sessionId)
   }
 
   private killProcess(
@@ -2867,16 +2982,15 @@ export class ConversationService {
   hasPendingTeamStops(): boolean { return this.teamStopOperations.size > 0 }
 
   getProcessIds(): number[] {
-    const ids = [...this.sessions.values()].map(session => session.proc.pid)
-    for (const { pid } of this.revokedProviderSessions.values()) {
-      if (pid !== null) ids.push(pid)
+    const ids = new Set([...this.sessions.values()].map(session => session.proc.pid))
+    for (const pending of this.pendingExits.values()) {
+      for (const { pid } of pending) if (pid !== null) ids.add(pid)
     }
-    return ids.filter(pid => pid > 0)
+    return [...ids].filter(pid => pid > 0)
   }
 
   async stopForMigration(): Promise<void> {
     const sessions = [...this.sessions.entries()]
-    const revoked = [...this.revokedProviderSessions.entries()]
     await Promise.all(sessions.map(async ([sessionId, session]) => {
       if (session.proc.exitCode == null) {
         await this.requestControl(sessionId, { subtype: 'end_session', reason: 'data_migration' }, 10_000)
@@ -2886,9 +3000,9 @@ export class ConversationService {
       await session.outputDrain
       if (this.sessions.get(sessionId) === session) this.sessions.delete(sessionId)
     }))
-    await Promise.all(revoked.map(async ([sessionId, retired]) => {
-      if (!await waitForMigrationExit(retired.drained)) {
-        throw new Error(`Revoked provider process did not exit: ${sessionId}`)
+    await Promise.all(Array.from(this.pendingExits, async ([sessionId, pending]) => {
+      if (!await waitForMigrationExit(Promise.all(Array.from(pending, exit => exit.drained)))) {
+        throw new Error(`CLI process did not exit: ${sessionId}`)
       }
     }))
     await Promise.all([...this.teamStopOperations.values()])
@@ -2939,15 +3053,11 @@ export class ConversationService {
     }
   }
 
-  private async waitForProcessOutputDrain(
+  private waitForProcessOutputDrain(
     session: SessionProcess,
     timeoutMs = 250,
-  ): Promise<void> {
-    const outputDrain = session.outputDrain ?? Promise.resolve()
-    await Promise.race([
-      outputDrain.catch(() => undefined),
-      new Promise<void>((resolve) => setTimeout(resolve, timeoutMs)),
-    ])
+  ): Promise<boolean> {
+    return waitForMigrationExit(session.outputDrain ?? Promise.resolve(), timeoutMs)
   }
 
   private sendSdkMessage(
@@ -3013,7 +3123,7 @@ export class ConversationService {
       })
       const callbacks = [...activeSession.outputCallbacks]
       this.clearSessionAutoAnswerWaits(activeSession)
-      this.sessions.delete(sessionId)
+      this.detachSession(sessionId, activeSession)
       this.notifyOutputCallbacks(sessionId, callbacks, {
         type: 'result',
         subtype: 'error',
