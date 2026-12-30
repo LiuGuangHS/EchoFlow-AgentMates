@@ -38,6 +38,12 @@ import { clearOpenAIOAuthTokenCache, deleteOpenAIOAuthTokens, saveOpenAIOAuthTok
 import { getAPIMetadata, getAPIRequestIdentity, queryModelWithStreaming } from './claude.js'
 import { getAnthropicClient } from './client.js'
 import { flushPromptSnapshotWritesForTests, resetPromptSnapshotStateForTests } from './promptSnapshot.js'
+import {
+  clearTraceCaptureStateForTests,
+  drainTraceCaptureForTests,
+  setTraceAppendBeforeWriteHookForTests,
+  traceCaptureService,
+} from './traceCapture.js'
 
 const globals = globalThis as typeof globalThis & { MACRO?: { BUILD_TIME: string } }
 const originalMacro = globals.MACRO
@@ -127,7 +133,9 @@ afterEach(() => {
 })
 
 afterAll(async () => {
-  server?.stop(true)
+  await server?.stop(true)
+  await drainTraceCaptureForTests()
+  clearTraceCaptureStateForTests()
   if (originalMacro === undefined) delete globals.MACRO
   else globals.MACRO = originalMacro
   for (const key of Object.keys(process.env)) delete process.env[key]
@@ -778,9 +786,12 @@ test('query scopes ctx and req together for background REPL and explicitly ident
   const path = join(sandbox, 'query-snapshots.jsonl')
   const background = 'background'
   const child = asAgentId('a0000000000000003')
+  const releaseWrites = Promise.withResolvers<void>()
   try {
     process.env.CLAUDE_CODE_ENTRYPOINT = 'claude-desktop'
     resetPromptSnapshotStateForTests({ resolvePath: () => path })
+    // Keep real trace writes pending until both queries and their prompt snapshots finish.
+    setTraceAppendBeforeWriteHookForTests(() => releaseWrites.promise)
     failures.push(404)
     await runWithAgentContext({ agentType: 'subagent', agentId: background, subagentName: 'main-session' }, async () => {
       await runSnapshotQuery()
@@ -802,11 +813,17 @@ test('query scopes ctx and req together for background REPL and explicitly ident
       [background, background, child].map(agentId => getAPIRequestIdentity(model, { agentId }).sessionId),
     )
   } finally {
+    setTraceAppendBeforeWriteHookForTests(null)
+    releaseWrites.resolve()
+    await drainTraceCaptureForTests()
     await flushPromptSnapshotWritesForTests()
     resetPromptSnapshotStateForTests()
     if (entrypoint === undefined) delete process.env.CLAUDE_CODE_ENTRYPOINT
     else process.env.CLAUDE_CODE_ENTRYPOINT = entrypoint
   }
+  const trace = await traceCaptureService.getSessionTrace(getSessionId())
+  expect(trace.calls.map(call => call.response?.status)).toEqual([404, 200, 200])
+  expect(trace.events.filter(event => event.phase === 'api_call_completed')).toHaveLength(3)
 })
 
 test('official endpoint and native cloud SDK retain the local identity without header overrides', () => {
