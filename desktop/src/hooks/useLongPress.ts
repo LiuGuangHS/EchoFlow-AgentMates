@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, type MouseEvent, type PointerEvent } from 'react'
+import { useCallback, useEffect, useRef, type MouseEvent, type PointerEvent, type TouchEvent } from 'react'
 
 export const LONG_PRESS_DELAY_MS = 450
 const MOVE_TOLERANCE_PX = 10
@@ -24,10 +24,9 @@ type Options = {
  * Callers add `select-none [-webkit-touch-callout:none]` to the element, or
  * iOS shows its own copy/lookup callout on top.
  *
- * Events from a portal rendered by the element's children (the menu this
- * press opens is one) still bubble to it through React. Only events whose
- * DOM target is inside the element count, or a tap in that menu would be
- * swallowed as the end of the press that opened it.
+ * The menu can be a React portal. Only the row can start a hold, but the
+ * release click can land on the new menu or its scrim. A fresh pointerdown
+ * or keydown anywhere in that React subtree starts a separate interaction.
  */
 function fromInside(event: { currentTarget: HTMLElement; target: EventTarget | null }): boolean {
   return event.target instanceof Node && event.currentTarget.contains(event.target)
@@ -57,9 +56,9 @@ export function useLongPress({ onLongPress, disabled = false, delayMs = LONG_PRE
   }, [clear])
 
   const onPointerDown = useCallback((event: PointerEvent<HTMLElement>) => {
-    if (!fromInside(event)) return
+    if (event.isPrimary === false) return
     firedRef.current = false
-    if (disabled || event.pointerType === 'mouse' || event.isPrimary === false) return
+    if (disabled || event.pointerType === 'mouse' || !fromInside(event)) return
     clear()
     const point = { clientX: event.clientX, clientY: event.clientY }
     startRef.current = point
@@ -84,8 +83,21 @@ export function useLongPress({ onLongPress, disabled = false, delayMs = LONG_PRE
     fire({ clientX: event.clientX, clientY: event.clientY })
   }, [disabled, fire])
 
+  const onTouchEnd = useCallback((event: TouchEvent<HTMLElement>) => {
+    // Stop the browser from synthesizing a click at the finger's new hit target.
+    if (event.cancelable && firedRef.current && fromInside(event)) event.preventDefault()
+  }, [])
+
+  const onKeyDownCapture = useCallback(() => {
+    // After Escape, Enter can activate a link back in the original message.
+    firedRef.current = false
+  }, [])
+
   const onClickCapture = useCallback((event: MouseEvent<HTMLElement>) => {
-    if (!firedRef.current || !fromInside(event)) return
+    if (!firedRef.current) return
+    // A click may still arrive without a cancelable touchend. Let keyboard
+    // activation and the phone's programmatic back action through the portal.
+    if (event.detail === 0 && !fromInside(event)) return
     firedRef.current = false
     event.preventDefault()
     event.stopPropagation()
@@ -97,7 +109,9 @@ export function useLongPress({ onLongPress, disabled = false, delayMs = LONG_PRE
     onPointerUp: clear,
     onPointerCancel: clear,
     onPointerLeave: clear,
+    onTouchEnd,
     onContextMenu,
+    onKeyDownCapture,
     onClickCapture,
   }
 }

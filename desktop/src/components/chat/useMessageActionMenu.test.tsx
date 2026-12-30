@@ -89,6 +89,56 @@ describe('message actions on a phone', () => {
     ])
   })
 
+  it.each(['Branch from here', 'Edit and resend', 'Copy', 'scrim'])(
+    'ignores the long-press release retargeted to %s',
+    name => {
+      const { shell, onBranch, onStart } = renderPrompt()
+      hold(shell)
+      const sheet = screen.getByTestId('message-action-sheet')
+      const target = name === 'scrim' ? sheet.parentElement! : within(sheet).getByRole('menuitem', { name })
+
+      // A release that cannot be cancelled can still generate a click over the new sheet.
+      fireEvent.touchEnd(shell, { cancelable: false })
+      fireEvent.click(target, { detail: 1 })
+
+      expect(onBranch).not.toHaveBeenCalled()
+      expect(onStart).not.toHaveBeenCalled()
+      expect(clipboard.copy).not.toHaveBeenCalled()
+      expect(sheet).toBeInTheDocument()
+    },
+  )
+
+  it.each(['touch', 'mouse'])('accepts the next %s press when touchend prevented the release click', pointerType => {
+    const { shell, onBranch } = renderPrompt()
+    hold(shell)
+    expect(fireEvent.touchEnd(shell)).toBe(false)
+
+    const branch = screen.getByRole('menuitem', { name: 'Branch from here' })
+    fireEvent.pointerDown(branch, { pointerType, isPrimary: true })
+    fireEvent.pointerUp(branch, { pointerType })
+    if (pointerType === 'touch') expect(fireEvent.touchEnd(branch)).toBe(true)
+    fireEvent.click(branch, { detail: 1 })
+
+    expect(onBranch).toHaveBeenCalledOnce()
+    expect(screen.queryByTestId('message-action-sheet')).not.toBeInTheDocument()
+  })
+
+  it('allows Enter on the original message link after Escape dismisses the sheet', () => {
+    renderPrompt({ content: 'https://example.test/' })
+    const link = screen.getByRole('link')
+    const follow = vi.fn((event: Event) => event.preventDefault())
+    link.addEventListener('click', follow)
+    link.focus()
+    hold(link)
+    fireEvent.touchEnd(link)
+    fireEvent.keyDown(screen.getByTestId('message-action-sheet'), { key: 'Escape' })
+    expect(link).toHaveFocus()
+
+    fireEvent.keyDown(link, { key: 'Enter' })
+    fireEvent.click(link, { detail: 0 })
+    expect(follow).toHaveBeenCalledOnce()
+  })
+
   it('copies the prompt and says so', async () => {
     const { shell } = renderPrompt()
     hold(shell)

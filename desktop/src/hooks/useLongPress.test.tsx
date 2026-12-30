@@ -59,6 +59,7 @@ describe('useLongPress', () => {
     touchDown(row)
     act(() => { vi.advanceTimersByTime(LONG_PRESS_DELAY_MS - 100) })
     fireEvent.pointerUp(row)
+    expect(fireEvent.touchEnd(row)).toBe(true)
     fireEvent.click(row)
     act(() => { vi.advanceTimersByTime(LONG_PRESS_DELAY_MS) })
 
@@ -74,6 +75,8 @@ describe('useLongPress', () => {
     touchDown(row, 10, 10)
     fireEvent.pointerMove(row, { pointerType: 'touch', clientX: 10, clientY: 40 })
     act(() => { vi.advanceTimersByTime(LONG_PRESS_DELAY_MS * 2) })
+    fireEvent.pointerUp(row)
+    expect(fireEvent.touchEnd(row)).toBe(true)
 
     expect(onLongPress).not.toHaveBeenCalled()
   })
