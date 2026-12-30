@@ -11,7 +11,10 @@ import { expertMarketApi } from '@/api/expertMarket'
 import type { ExpertCatalogResponse } from '@/api/expertMarket'
 
 vi.mock('@/i18n', () => ({ useTranslation: () => (key: string) => key }))
-vi.mock('@/api/client', () => ({ apiGetBlob: vi.fn().mockRejectedValue(new Error('no image')) }))
+vi.mock('@/api/client', async importOriginal => ({
+  ...await importOriginal<typeof import('@/api/client')>(),
+  apiGetBlob: vi.fn().mockRejectedValue(new Error('no image')),
+}))
 vi.mock('@/api/expertMarket', () => ({
   expertMarketApi: {
     getCatalog: vi.fn(),
