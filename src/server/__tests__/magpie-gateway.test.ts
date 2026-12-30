@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import * as fs from 'fs/promises'
 import * as os from 'os'
 import * as path from 'path'
@@ -16,6 +16,7 @@ import {
   readMagpiePort,
 } from '../services/magpieGateway.js'
 import { ProviderService } from '../services/providerService.js'
+import * as magpiePlugin from '../services/magpieAgentPlugin.js'
 import { getEchoFlowInternalDir } from '../services/echoFlowConfigRoot.js'
 import { buildSessionModelCatalog } from '../services/sessionModelCatalog.js'
 
@@ -230,6 +231,53 @@ describe('Saved Magpie providers follow the running gateway', () => {
       expect((await service.getProvider(local.id)).modelMaxOutputTokens).toHaveProperty('kimi/kimi-k3', 32768)
     } finally {
       globalThis.fetch = originalFetch
+    }
+  })
+
+  test.each(['ordinary', 'with proxy', 'concurrent edit'])('a dialog catalog refresh advances only the corresponding edit revision (%s)', async scenario => {
+    const service = new ProviderService()
+    const provider = await service.addProvider({
+      presetId: 'magpie', name: 'Dialog', apiKey: '', baseUrl: 'http://127.0.0.1:3425', apiFormat: 'anthropic',
+      models: { main: 'kimi/kimi-k3', haiku: 'kimi/kimi-k3', sonnet: 'kimi/kimi-k3', opus: 'kimi/kimi-k3' },
+      ...(scenario === 'with proxy' && { proxy: { mode: 'direct' as const } }),
+    })
+    const request = (path: string, body?: object) => {
+      const url = new URL('http://localhost/api/providers' + path)
+      const req = new Request(url, body ? { method: 'PUT', body: JSON.stringify(body) } : {})
+      return handleProvidersApi(req, url, url.pathname.slice(1).split('/'))
+    }
+    const previous = (await (await request('')).json()).providers[0].editRevision
+    await writeMagpieSettings({ port: 4123 })
+    const plugin = spyOn(magpiePlugin, 'ensureMagpieAgentPlugin').mockResolvedValue(false)
+    const fetchBefore = globalThis.fetch
+    globalThis.fetch = (async input => {
+      if (String(input).endsWith('/api/hello')) return Response.json({ name: 'magpie' })
+      if (scenario === 'concurrent edit') await service.updateProvider(provider.id, { name: 'Edited elsewhere' })
+      return Response.json(CATALOG)
+    }) as typeof fetch
+    try {
+      const refresh = '/magpie?providerId=' + provider.id
+      const refreshed = await (await request(refresh)).json()
+      const current = (await (await request('')).json()).providers[0].editRevision
+      expect(current).not.toBe(previous)
+      expect((await request('/' + provider.id, { expectedRevision: previous, name: 'Stale' })).status).toBe(409)
+      if (scenario === 'concurrent edit') {
+        expect(refreshed).not.toHaveProperty('catalogUpdate')
+        expect(await service.getProvider(provider.id)).toMatchObject({ name: 'Edited elsewhere', baseUrl: provider.baseUrl })
+        return
+      }
+      expect(refreshed.catalogUpdate).toEqual({ previousRevision: previous, editRevision: current })
+      expect(await (await request(refresh)).json()).not.toHaveProperty('catalogUpdate')
+      const edit = { expectedRevision: current, autoCompactWindow: 180000 }
+      expect((await request('/' + provider.id, edit)).status).toBe(200)
+      expect((await request('/' + provider.id, { ...edit, autoCompactWindow: 170000 })).status).toBe(409)
+      expect(await service.getProvider(provider.id)).toMatchObject({
+        baseUrl: 'http://127.0.0.1:4123', autoCompactWindow: 180000,
+        modelMaxOutputTokens: { 'kimi/kimi-k3': 32768 },
+      })
+    } finally {
+      globalThis.fetch = fetchBefore
+      plugin.mockRestore()
     }
   })
 

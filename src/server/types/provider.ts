@@ -275,6 +275,20 @@ export const UpdateProviderSchema = z.object({
   notes: z.string().optional(),
 })
 
+export const ProviderSettingsChangeSchema = z.object({
+  key: z.string().min(1),
+  env: z.boolean().optional(),
+  previous: z.unknown().optional(),
+  value: z.unknown().refine(value => value !== undefined),
+}).strict().or(z.object({
+  env: z.literal(true),
+  key: z.string().min(1),
+  previous: z.string(),
+  remove: z.literal(true),
+}).strict())
+
+export type ProviderSettingsChange = z.infer<typeof ProviderSettingsChangeSchema>
+
 export const TestProviderSchema = z.object({
   baseUrl: z.string().url(),
   apiKey: z.string(),

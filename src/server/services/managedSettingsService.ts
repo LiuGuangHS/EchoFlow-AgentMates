@@ -43,9 +43,8 @@ export class ManagedSettingsService {
     }
   }
 
-  async readSettings(filePath = this.getSettingsPath()): Promise<Record<string, unknown>> {
+  async readSettings(filePath = this.getSettingsPath(), snapshot: JsonFileSnapshot = {}): Promise<Record<string, unknown>> {
     await ensureSettingsFileUpgraded('settings.json')
-    const snapshot: JsonFileSnapshot = {}
     const value = await this.readSnapshot(filePath, snapshot)
     await assertProviderSettingsReady(this.getConfigDir())
     await assertJsonFileUnchanged(filePath, snapshot.raw)

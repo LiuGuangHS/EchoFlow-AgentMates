@@ -47,6 +47,44 @@ describe('CLI settings writeback', () => {
     expect(JSON.parse(await fs.readFile(file, 'utf8'))).toEqual(published)
   })
 
+  it('edits the latest private settings snapshot under the writer lease', async () => {
+    await fs.writeFile(file, '{"model":"cached"}')
+    const cached = getSettingsForSource('userSettings')
+    await fs.writeFile(file, '{"model":"current","future":{"id":9007199254740993}}')
+    const result = updateSettingsForSource('userSettings', current => {
+      expect(syncFs.existsSync(file + '.lock')).toBe(true)
+      expect(current.model).toBe('current')
+      current.model = 'edited'
+      return true
+    })
+    expect(result.error).toBeNull()
+    expect(cached?.model).toBe('cached')
+    expect(getSettingsForSource('userSettings')?.model).toBe('edited')
+    expect(await fs.readFile(file, 'utf8')).toContain('9007199254740993')
+    expect(consumeInternalWrite(file, 10_000)).toBe(true)
+  })
+
+  it('discards a declined local edit without publishing, invalidating caches or updating gitignore', async () => {
+    const local = path.join(root, '.claude', 'settings.local.json')
+    const original = '{"model":"keep"}'
+    await fs.mkdir(path.dirname(local))
+    await fs.writeFile(local, original)
+    await fs.writeFile(file, original)
+    const cached = getSettingsForSource('userSettings')
+    using ignore = spyOn(gitignore, 'addFileGlobRuleToGitignore').mockResolvedValue(undefined)
+    const result = updateSettingsForSource('localSettings', current => {
+      current.model = 'discard'
+      return false
+    }, root)
+    expect(result.error).toBeNull()
+    expect(await fs.readFile(local, 'utf8')).toBe(original)
+    expect(getSettingsForSource('userSettings')).toBe(cached)
+    expect(cached?.model).toBe('keep')
+    expect(consumeInternalWrite(local, 10_000)).toBe(false)
+    expect(ignore).not.toHaveBeenCalled()
+    expect(await fs.readdir(path.dirname(local))).toEqual(['settings.local.json'])
+  })
+
   it('declines the update while the server owns the settings lease', async () => {
     const before = '{"model":"keep"}'
     await fs.writeFile(file, before)
@@ -228,7 +266,7 @@ describe('CLI settings writeback', () => {
     expect((await fs.readdir(root)).filter(name => name.includes('.tmp.'))).toEqual([])
   })
 
-  it.each(['file', 'lease', 'pending receipt'])('aborts when the %s changes during staging', async replaced => {
+  it.each(['file', 'lease', 'pending receipt'])('aborts when another writer replaces the %s during staging', async replaced => {
     const original = '{"model":"original"}'
     const newer = '{"model":"newer","unknown":true}'
     const lock = file + '.lock'

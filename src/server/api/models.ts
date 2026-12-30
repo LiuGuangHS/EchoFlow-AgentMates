@@ -11,17 +11,20 @@
 
 import { join } from 'node:path'
 import { SettingsService } from '../services/settingsService.js'
+import { ManagedSettingsService } from '../services/managedSettingsService.js'
 import { ProviderService } from '../services/providerService.js'
 import { getEchoFlowConfigDir, getEchoFlowInternalDir } from '../services/echoFlowConfigRoot.js'
 import { ensureSettingsFileUpgraded } from '../services/persistentStorageMigrations.js'
 import { assertProviderSettingsReady } from '../services/providerSettingsCommit.js'
 import {
-  assertJsonFileUnchanged, readOptionalBytes, replaceSnapshot, withJsonFileLease,
+  assertJsonFileUnchanged, normalizeJsonObject, readOptionalBytes, replaceSnapshot, withJsonFileLease,
+  type JsonFileSnapshot,
 } from '../services/recoverableJsonFile.js'
 import type { SavedProvider } from '../types/provider.js'
 import { ApiError, errorResponse } from '../middleware/errorHandler.js'
 import { hasSavedModelCatalog, type ApiRequestContext } from '../remoteBrowserPolicy.js'
 import { resolveEchoFlowSiHubFormat } from '../../shared/modelApiFormats.js'
+import { baseProviderModelId, resolveProviderSlotModelId } from '../../shared/providerModelSlots.js'
 import { hasOpenAIAuthLogin } from '../../utils/auth.js'
 import { getOpenAICodexModelCatalog } from '../../services/openaiAuth/modelCatalog.js'
 import { getDesktopOpenAICodexModelCatalog } from '../services/openaiModelCatalog.js'
@@ -59,6 +62,8 @@ import { CLAUDE_MODEL_CATALOG as DEFAULT_MODELS, getDesktopClaudeModelCatalog } 
 import {
   getPresetDefaultEnv,
   getPresetReasoningProviderKind,
+  isManagedProviderDefault,
+  resolveProviderRuntimeModels,
 } from '../services/providerRuntimeEnv.js'
 import {
   getModelReasoningCapabilityOverride,
@@ -80,6 +85,7 @@ const DEFAULT_MODEL = 'claude-opus-5-5'
 const DEFAULT_EFFORT = 'low'
 
 const settingsService = new SettingsService()
+const managedSettingsService = new ManagedSettingsService()
 const providerService = new ProviderService()
 
 type ApiModelInfo = {
@@ -288,7 +294,7 @@ export async function handleModelsApi(
 
     // ── /api/effort ───────────────────────────────────────────────────
     if (resource === 'effort') {
-      return await handleEffort(req)
+      return await handleEffort(req, context)
     }
 
     // ── /api/models/* ─────────────────────────────────────────────────
@@ -299,7 +305,7 @@ export async function handleModelsApi(
         return await handleModelsList(context)
 
       case 'current':
-        return await handleCurrentModel(req)
+        return await handleCurrentModel(req, context)
 
       case 'catalog':
         if (req.method !== 'GET') throw methodNotAllowed(req.method)
@@ -356,7 +362,7 @@ function withDeepSeekAccountCatalog(
 
 async function buildActiveProviderModelList(provider: SavedProvider): Promise<ApiModelInfo[]> {
   const mapped = buildProviderModelList(
-    provider.models,
+    resolveProviderRuntimeModels(provider),
     provider.apiFormat,
     getPresetDefaultEnv(provider.presetId),
     getPresetReasoningProviderKind(provider.presetId),
@@ -448,15 +454,25 @@ async function handleModelCatalog(url: URL, context: ApiRequestContext): Promise
   }
 }
 
-async function handleCurrentModel(req: Request): Promise<Response> {
+function assertSelectionCurrent(req: Request, context: ApiRequestContext) {
+  if (context.deviceSignal?.aborted || context.isDeviceCurrent?.() === false) {
+    throw new ApiError(401, 'Remote access revoked', 'UNAUTHORIZED')
+  }
+  if (req.signal.aborted) throw new ApiError(499, 'Request cancelled', 'ABORTED')
+}
+
+async function handleCurrentModel(req: Request, context: ApiRequestContext): Promise<Response> {
   if (req.method === 'GET') {
     // Build the full model list: prefer active provider's models, fall back to defaults
+    const root = getEchoFlowConfigDir()
     const { providers, activeId } = await providerService.listProviders()
     const isOpenAIProviderActive = isOpenAIOfficialProviderId(activeId)
     const isGrokProviderActive = isGrokOfficialProviderId(activeId)
     const activeProvider = await resolveActiveProvider(providers, activeId)
-    const settings = activeProvider || isOpenAIProviderActive || isGrokProviderActive
-      ? await providerService.getManagedSettings()
+    const managedPath = join(getEchoFlowInternalDir(root), 'settings.json')
+    const snapshot: JsonFileSnapshot = {}
+    const settings = activeId
+      ? await managedSettingsService.readSettings(managedPath, snapshot)
       : await settingsService.getUserSettings()
     const storedModel = typeof settings.model === 'string' ? settings.model : ''
     const storedTier = typeof settings.modelContext === 'string' ? settings.modelContext : undefined
@@ -490,14 +506,11 @@ async function handleCurrentModel(req: Request): Promise<Response> {
       // Provider is active — only use the provider-managed AgentMates settings.
       // This avoids leaking global ~/.claude/settings.json model choices into
       // the active provider flow.
-      const providerEnvModel = env.ANTHROPIC_MODEL
-      if (providerEnvModel && !explicitModel) {
-        currentModelId = providerEnvModel
-        currentModelName = providerEnvModel
-      } else {
-        currentModelId = explicitModel || providerEnvModel || activeProvider.models.main
-        currentModelName = currentModelId
-      }
+      const mappedMain = resolveProviderSlotModelId(activeProvider, 'main')
+      currentModelId = !contextTier && isManagedProviderDefault(activeProvider, explicitModel, env)
+        ? mappedMain
+        : explicitModel || settingsEnvModel || mappedMain
+      currentModelName = currentModelId
     } else if (claudeOfficialModel) {
       currentModelId = claudeOfficialModel
       currentModelName = claudeOfficialModel
@@ -535,28 +548,39 @@ async function handleCurrentModel(req: Request): Promise<Response> {
         context: contextTier || 'unknown',
       }
 
-    return Response.json({ model: {
-      ...modelEntry,
-      ...(activeId && contextTier && { id: lookupId }),
-      context: contextTier || modelEntry.context,
-    } })
+    // An A → B → A switch can leave the same active ID but a model read from B.
+    if (getEchoFlowConfigDir() !== root || (await providerService.listProviders()).activeId !== activeId) {
+      throw ApiError.conflict('The active provider changed. Reload the model list.')
+    }
+    if (activeId) await assertJsonFileUnchanged(managedPath, snapshot.raw)
+    return Response.json({
+      providerId: activeId,
+      ...(explicitModel && !claudeOfficialModel && lookupId !== modelEntry.id && { selectedModelId: lookupId }),
+      model: {
+        ...modelEntry,
+        ...(activeId && contextTier && { id: lookupId }),
+        context: contextTier || modelEntry.context,
+      },
+    })
   }
 
   if (req.method === 'PUT') {
     const body = await parseJsonBody(req)
     const modelId = body.modelId
-    if (typeof modelId !== 'string' || !modelId) {
+    if (typeof modelId !== 'string' || !baseProviderModelId(modelId)) {
       throw ApiError.badRequest('Missing or invalid "modelId" in request body')
     }
 
-    await providerService.setCurrentModel(modelId, expectedProviderId(body))
+    const assertCurrent = () => assertSelectionCurrent(req, context)
+    assertCurrent()
+    await providerService.setCurrentModel(modelId, expectedProviderId(body), assertCurrent)
     return Response.json({ ok: true, model: modelId })
   }
 
   throw methodNotAllowed(req.method)
 }
 
-async function handleEffort(req: Request): Promise<Response> {
+async function handleEffort(req: Request, context: ApiRequestContext): Promise<Response> {
   if (req.method === 'GET') {
     const settings = await settingsService.getUserSettings()
     const level = normalizeEffortLevel(settings.effort)
@@ -575,8 +599,14 @@ async function handleEffort(req: Request): Promise<Response> {
       )
     }
     const target = expectedProviderId(body)
-    if (target === undefined) await settingsService.updateUserSettings({ effort: level })
-    else await saveBoundEffort(level, target)
+    const assertCurrent = () => assertSelectionCurrent(req, context)
+    assertCurrent()
+    if (target === undefined) {
+      await settingsService.updateUserSettings({ effort: level }, update =>
+        replaceSnapshot({ ...update, beforePublish: assertCurrent }))
+    } else {
+      await saveBoundEffort(level, target, assertCurrent)
+    }
     return Response.json({ ok: true, level })
   }
 
@@ -587,7 +617,7 @@ async function handleEffort(req: Request): Promise<Response> {
 
 // Effort stays in user settings. Serialize with activation, and recheck the
 // index at publication since older writers may ignore the activation lease.
-async function saveBoundEffort(level: string, target: string | null) {
+async function saveBoundEffort(level: string, target: string | null, assertCurrent: () => void) {
   const root = getEchoFlowConfigDir()
   const index = join(getEchoFlowInternalDir(root), 'providers.json')
   await ensureSettingsFileUpgraded('providers.json')
@@ -598,7 +628,7 @@ async function saveBoundEffort(level: string, target: string | null) {
       const { activeId } = await providerService.listProviders()
       if (activeId !== target) throw ApiError.conflict('The active provider changed. Select the model again.')
       await settingsService.updateUserSettings({ effort: level }, async update => {
-        await replaceSnapshot(update, undefined, async () => {
+        await replaceSnapshot({ ...update, beforePublish: assertCurrent }, undefined, async () => {
           if (getEchoFlowConfigDir() !== root) throw ApiError.conflict('Provider storage changed. Reload before retrying.')
           await assertProviderSettingsReady(root)
           await assertJsonFileUnchanged(index, previous)
@@ -623,10 +653,12 @@ function expectedProviderId(body: Record<string, unknown>): string | null | unde
 
 async function parseJsonBody(req: Request): Promise<Record<string, unknown>> {
   try {
-    return (await req.json()) as Record<string, unknown>
+    const body = normalizeJsonObject(await req.json())
+    if (body) return body
   } catch {
     throw ApiError.badRequest('Invalid JSON body')
   }
+  throw ApiError.badRequest('Expected a JSON object')
 }
 
 function methodNotAllowed(method: string): ApiError {

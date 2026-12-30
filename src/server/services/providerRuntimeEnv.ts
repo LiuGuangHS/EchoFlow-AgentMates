@@ -12,6 +12,7 @@ import {
   withoutClientIdentityOption,
   type ModelApiFormatRule,
 } from '../../shared/modelApiFormats.js'
+import { resolveProviderSlotModelId } from '../../shared/providerModelSlots.js'
 import { decodeJsonText, parseStoredJson } from '../../utils/jsonRead.js'
 import {
   MODEL_CONTEXT_WINDOWS_ENV_KEY,
@@ -213,7 +214,8 @@ function normalizeModel1mSupport(
   model1mSupport: SavedProvider['model1mSupport'] | undefined,
 ): SavedProvider['model1mSupport'] | undefined {
   if (!model1mSupport) return undefined
-  const normalized = {
+  // All false explicitly disables a tier encoded in a legacy model ID.
+  return {
     ...model1mSupport,
     main: model1mSupport.main === true,
     fable: model1mSupport.fable === true,
@@ -221,8 +223,6 @@ function normalizeModel1mSupport(
     sonnet: model1mSupport.sonnet === true,
     opus: model1mSupport.opus === true,
   }
-  const hasExtensions = Object.keys(normalized).some(key => key !== 'fable' && !MODEL_SLOTS.some(slot => slot === key))
-  return hasExtensions || Object.values(normalized).some(Boolean) ? normalized : undefined
 }
 
 export function normalizeImageGeneration(
@@ -242,12 +242,6 @@ export function normalizeImageGeneration(
   }
 }
 
-function applyModel1mSupport(model: string, enabled: boolean | undefined): string {
-  const trimmed = model.trim()
-  if (!enabled) return trimmed
-  return `${trimmed.replace(/\[1m\]$/i, '').replace(/:1m$/i, '').trim()}[1m]`
-}
-
 // Activation writes both the main pick and its runtime mapping. A model alone
 // can also be an explicit selection from an older settings file.
 export function isManagedProviderDefault(
@@ -255,22 +249,18 @@ export function isManagedProviderDefault(
   model: string | undefined,
   env: unknown,
 ): boolean {
-  return model === provider.models.main && isRecord(env) &&
-    env.ANTHROPIC_MODEL === applyModel1mSupport(model, provider.model1mSupport?.main)
+  const main = resolveProviderSlotModelId(provider, 'main')
+  return (model === provider.models.main || model === main) && isRecord(env) && env.ANTHROPIC_MODEL === main
 }
 
-function applyModel1mSupportMapping(
-  models: SavedProvider['models'],
-  model1mSupport: SavedProvider['model1mSupport'] | undefined,
-): SavedProvider['models'] {
+export function resolveProviderRuntimeModels(provider: SavedProvider): ModelMapping {
+  const fable = resolveProviderSlotModelId(provider, 'fable')
   return {
-    main: applyModel1mSupport(models.main, model1mSupport?.main),
-    ...(models.fable !== undefined
-      ? { fable: applyModel1mSupport(models.fable, model1mSupport?.fable) }
-      : {}),
-    haiku: applyModel1mSupport(models.haiku, model1mSupport?.haiku),
-    sonnet: applyModel1mSupport(models.sonnet, model1mSupport?.sonnet),
-    opus: applyModel1mSupport(models.opus, model1mSupport?.opus),
+    main: resolveProviderSlotModelId(provider, 'main'),
+    ...(fable && { fable }),
+    haiku: resolveProviderSlotModelId(provider, 'haiku'),
+    sonnet: resolveProviderSlotModelId(provider, 'sonnet'),
+    opus: resolveProviderSlotModelId(provider, 'opus'),
   }
 }
 
@@ -701,7 +691,7 @@ export function buildProviderManagedEnv(
     : provider.baseUrl
 
   const models = runtimeModelMapping(provider.models)
-  const runtimeModels = applyModel1mSupportMapping(models, provider.model1mSupport)
+  const runtimeModels = resolveProviderRuntimeModels({ ...provider, models })
   const fable52 = 'claude-fable-5-2'
   const modelContextWindows = {
     ...(Object.values(models).some(model => normalizeModelContextKey(model) === fable52) && { [fable52]: 1_000_000 }),

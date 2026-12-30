@@ -492,11 +492,15 @@ function applySettingsValue(
   return Array.isArray(srcValue) ? srcValue : undefined
 }
 
+// Edits that depend on current keys run under the same lease as ordinary patches.
+// Return false to discard the private snapshot without publishing it.
+type SettingsEdit = (current: Record<string, unknown>) => boolean
+
 function writeSettingsPatch(
   filePath: string,
   source: EditableSettingSource,
-  settings: SettingsJson,
-): void {
+  settings: SettingsJson | SettingsEdit,
+): boolean {
   const fs = getFsImplementation()
   fs.mkdirSync(dirname(filePath))
   // Share the server's file lease. A synchronous caller must fail immediately
@@ -528,7 +532,11 @@ function writeSettingsPatch(
     }
 
     assertUnambiguousJson(content)
-    mergeWith(existingSettings, settings, applySettingsValue)
+    if (typeof settings === 'function') {
+      if (!settings(existingSettings as Record<string, unknown>)) return false
+    } else {
+      mergeWith(existingSettings, settings, applySettingsValue)
+    }
 
     const contents = stringifyJsonUpdate(existingSettings, bytes) + '\n'
     const temporary = before.target + '.tmp.' + randomUUID()
@@ -563,21 +571,30 @@ function writeSettingsPatch(
     }
     markInternalWrite(filePath)
     resetSettingsCache()
+    return true
   } finally {
     release()
   }
 }
 
 /**
- * Merges `settings` into the existing settings for `source` using lodash mergeWith.
- *
- * To delete a key from a record field (e.g. enabledPlugins, extraKnownMarketplaces),
- * set it to `undefined` — do NOT use `delete`. mergeWith only detects deletion when
- * the key is present with an explicit `undefined` value.
+ * Merge a patch into the latest on-disk settings. Mark a record key with
+ * explicit undefined to remove it. For a change that depends on current keys,
+ * edit the private unvalidated object synchronously under the file lease.
  */
 export function updateSettingsForSource(
   source: EditableSettingSource,
+  edit: SettingsEdit,
+  projectRootOverride?: string,
+): { error: Error | null }
+export function updateSettingsForSource(
+  source: EditableSettingSource,
   settings: SettingsJson,
+  projectRootOverride?: string,
+): { error: Error | null }
+export function updateSettingsForSource(
+  source: EditableSettingSource,
+  settings: SettingsJson | SettingsEdit,
   projectRootOverride?: string,
 ): { error: Error | null } {
   if (
@@ -593,9 +610,9 @@ export function updateSettingsForSource(
   }
 
   try {
-    writeSettingsPatch(filePath, source, settings)
+    const changed = writeSettingsPatch(filePath, source, settings)
 
-    if (source === 'localSettings') {
+    if (changed && source === 'localSettings') {
       // Okay to add to gitignore async without awaiting
       void addFileGlobRuleToGitignore(
         getRelativeSettingsFilePathForSource('localSettings'),

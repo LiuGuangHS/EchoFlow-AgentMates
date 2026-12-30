@@ -4323,6 +4323,464 @@ describe('Providers API', () => {
   beforeEach(setup)
   afterEach(teardown)
 
+  describe('desktop provider editor commit', () => {
+    async function save(body: Record<string, unknown>) {
+      const { req, url, segments } = makeRequest('POST', '/api/providers/settings', body)
+      return handleProvidersApi(req, url, segments)
+    }
+
+    test('creates a provider with only the edited shared fields and rejects stale fragments', async () => {
+      const service = new ProviderService()
+      const previous = { nested: { value: 1, extra: true }, list: ['a', 'b'] }
+      await service.updateManagedSettings({
+        future: true, model: 'manual', custom: previous,
+        env: { KEEP: 'original', ANTHROPIC_BASE_URL: 'https://active.invalid' },
+      })
+      const input = sampleInput({ requestCompatibility: { maxOutputTokens: 48000 } })
+      const change = { key: 'custom', previous, value: { nested: { value: null }, list: ['c'] } }
+      const result = await save({ input, changes: [change, { env: true, key: 'EXTRA', value: 'edited' }] })
+      expect(result.status).toBe(201)
+      const { provider } = await result.json()
+      expect(provider).not.toHaveProperty('changes')
+      expect((await service.listProviders()).activeId).toBeNull()
+      const saved = await readSettings()
+      expect(saved).toEqual({
+        future: true, model: 'manual', custom: { nested: { value: null, extra: true }, list: ['c'] },
+        env: { KEEP: 'original', EXTRA: 'edited', ANTHROPIC_BASE_URL: 'https://active.invalid' },
+      })
+      expect((await save({ input, changes: [change] })).status).toBe(409)
+      expect((await service.listProviders()).providers).toHaveLength(1)
+      expect(await readSettings()).toEqual(saved)
+      await service.activateProvider(provider.id)
+      expect(await readSettings()).toMatchObject({
+        future: true, env: { KEEP: 'original', EXTRA: 'edited', CLAUDE_CODE_PROVIDER_MAX_OUTPUT_TOKENS: '48000' },
+      })
+    })
+
+    test('returns the activated model from the authorized combined create and never repeats it', async () => {
+      const service = new ProviderService()
+      const changes = [{ key: 'appearance', value: { color: 'blue' } }]
+      const input = { ...sampleInput(), activateOnSave: true }
+      const { req, url, segments } = makeRequest('POST', '/api/providers/settings', { input, changes })
+      const save = spyOn(service, 'addProviderWithReceipt')
+      const ordinary = spyOn(service, 'addProvider')
+      try {
+        const response = await handleProvidersApi(req, url, segments, service)
+        expect(response.status).toBe(201)
+        const receipt = await response.json()
+        expect(receipt).toMatchObject({ modelSelectionCommitted: true, committedModelId: input.models.main })
+        expect(save).toHaveBeenCalledTimes(1)
+        expect(save).toHaveBeenCalledWith(expect.objectContaining({ activateOnSave: true }), req.signal, changes)
+        expect(ordinary).not.toHaveBeenCalled()
+        expect((await service.listProviders()).activeId).toBe(receipt.provider.id)
+        expect(await readSettings()).toMatchObject({ model: receipt.committedModelId, appearance: { color: 'blue' } })
+      } finally {
+        ordinary.mockRestore()
+        save.mockRestore()
+      }
+    })
+
+    test('removes a shared environment entry only for its unchanged value and active editor', async () => {
+      const service = new ProviderService()
+      const provider = await service.addProvider(sampleInput())
+      const other = await service.addProvider(sampleInput({ name: 'Other' }))
+      await service.activateProvider(provider.id)
+      await service.updateManagedSettings({}, { KEEP: 'new', REMOVE: 'old' })
+      const drop = (id: string, key = 'REMOVE', previous = 'old') => save({
+        id, input: { notes: 'full editor' }, changes: [{ key, previous, env: true, remove: true }],
+      })
+      const before = await readSettings()
+      expect((await drop(other.id)).status).toBe(409)
+      expect((await drop(provider.id, 'KEEP')).status).toBe(409)
+      expect((await drop(provider.id, 'ANTHROPIC_MODEL', provider.models.main)).status).toBe(400)
+      expect(await readSettings()).toEqual(before)
+      expect((await service.getProvider(provider.id)).notes).not.toBe('full editor')
+      expect((await drop(provider.id)).status).toBe(200)
+      const saved = await readSettings()
+      expect(saved.env).not.toHaveProperty('REMOVE')
+      expect(saved.env).toMatchObject({ KEEP: 'new', ANTHROPIC_MODEL: provider.models.main })
+      expect((await service.getProvider(provider.id)).notes).toBe('full editor')
+    })
+
+    test.each(['new', 'inactive'])('activation cannot authorize an omitted shared field deletion (%s provider)', async kind => {
+      const service = new ProviderService()
+      const active = await service.addProvider(sampleInput())
+      const other = await service.addProvider(sampleInput({ name: 'Other' }))
+      await service.activateProvider(active.id)
+      await service.updateManagedSettings({}, { KEEP: 'old' })
+      const before = await readSettings()
+      const providers = await service.listProviders()
+      const result = await save({
+        ...(kind === 'inactive' && { id: other.id }),
+        input: { ...sampleInput({ name: 'Replacement' }), activateOnSave: true },
+        changes: [{ env: true, key: 'KEEP', previous: 'old', remove: true }],
+      })
+      expect(result.status).toBe(409)
+      expect(await readSettings()).toEqual(before)
+      expect(await service.listProviders()).toEqual(providers)
+    })
+
+    test('commits a changed active main once and preserves a later user selection on a combined edit', async () => {
+      const service = new ProviderService()
+      const provider = await service.addProvider(sampleInput())
+      const edit = (main: string, key: string) => save({
+        id: provider.id, input: { models: { ...provider.models, main } }, changes: [{ key, value: true }],
+      })
+      const inactive = await edit('inactive', 'first')
+      expect(inactive.status).toBe(200)
+      expect(await inactive.json()).not.toHaveProperty('committedModelId')
+      await service.activateProvider(provider.id)
+      const result = await edit('new:7b:1m', 'second')
+      expect(await result.json()).toMatchObject({ modelSelectionCommitted: true, committedModelId: 'new:7b:1m' })
+      expect(await readSettings()).toMatchObject({ model: 'new:7b', modelContext: '1m', first: true, second: true })
+      await service.setCurrentModel('later', provider.id)
+      const next = await edit('new:7b:1m', 'third')
+      expect(next.status).toBe(200)
+      expect(await next.json()).not.toHaveProperty('committedModelId')
+      expect(await readSettings()).toMatchObject({ model: 'later', third: true })
+    })
+
+    test('leaves both files intact when either the provider revision or the shared edit conflicts', async () => {
+      const service = new ProviderService()
+      const provider = await service.addProvider(sampleInput())
+      await service.activateProvider(provider.id)
+      const { req, url, segments } = makeRequest('GET', '/api/providers')
+      const { providers: [first] } = await (await handleProvidersApi(req, url, segments)).json()
+      await service.updateProvider(provider.id, { apiKey: 'fixture-rotated' })
+      await service.updateManagedSettings({ future: true }, { EXTRA: 'current' })
+      const index = await readProvidersConfig()
+      const settings = await readSettings()
+      const input = { name: 'changed' }
+      const change = { key: 'added', value: 1 }
+      const stale = await save({
+        id: provider.id, input: { ...input, expectedRevision: first.editRevision }, changes: [change],
+      })
+      expect(stale.status).toBe(409)
+      expect(await stale.text()).not.toContain('fixture-rotated')
+      expect(await readProvidersConfig()).toEqual(index)
+      expect(await readSettings()).toEqual(settings)
+      for (const [invalid, status] of [
+        [{ env: true, key: 'EXTRA', previous: 'old', value: 'overwrite' }, 409],
+        [{ env: true, key: 'ANTHROPIC_BASE_URL', value: 'https://other.invalid' }, 400],
+        [{ key: 'schemaVersion', value: 100 }, 400],
+        [{ env: true, key: 'EXTRA', previous: 'current', value: {} }, 400],
+        [{ key: 'missingValue' }, 400],
+      ] as const) {
+        expect((await save({ id: provider.id, input, changes: [change, invalid] })).status).toBe(status)
+        expect(await readProvidersConfig()).toEqual(index)
+        expect(await readSettings()).toEqual(settings)
+      }
+      await service.activateOfficial()
+      await service.deleteProvider(provider.id)
+      const afterDelete = await readSettings()
+      expect((await save({ id: provider.id, input, changes: [change] })).status).toBe(404)
+      expect((await service.listProviders()).providers).toEqual([])
+      expect(await readSettings()).toEqual(afterDelete)
+    })
+
+    test('rejects remote, malformed and cancelled combined saves before writing either file', async () => {
+      const { handleApiRequest } = await import('../router.js')
+      const service = new ProviderService()
+      const provider = await service.addProvider(sampleInput())
+      await service.updateManagedSettings({ future: true })
+      const index = await readProvidersConfig()
+      const settings = await readSettings()
+      const changes = [{ key: 'added', value: 1 }]
+      const input = sampleInput()
+      const { req, url, segments } = makeRequest('POST', '/api/providers/settings', { input, changes })
+      expect((await handleApiRequest(req, url, { remoteBrowser: true })).status).toBe(403)
+      for (const invalid of [
+        { input, changes: [] }, { input: {}, changes }, { input, changes, extra: true },
+        { input, changes: [{ key: 'added', value: 1, extra: true }] },
+        { id: '', input, changes }, { id: provider.id, input: { expectedRevision: null }, changes },
+      ]) {
+        expect((await save(invalid)).status).toBe(400)
+      }
+      const nested = makeRequest('POST', '/api/providers/settings/extra', { input, changes })
+      expect((await handleProvidersApi(nested.req, nested.url, nested.segments)).status).toBe(405)
+      const create = spyOn(service, 'addProvider')
+      const update = spyOn(service, 'updateProviderWithReceipt')
+      try {
+        const cancel = async (body: Record<string, unknown>) => {
+          const cancelled = new Request(url, { method: 'POST', body: JSON.stringify(body), signal: AbortSignal.abort() })
+          expect((await handleProvidersApi(cancelled, url, segments, service)).status).toBe(499)
+          return cancelled.signal
+        }
+        const createSignal = await cancel({ input, changes })
+        expect(create).toHaveBeenCalledWith(expect.objectContaining({ name: input.name }), createSignal, changes)
+        const updateSignal = await cancel({ id: provider.id, input: { notes: 'changed' }, changes })
+        expect(update).toHaveBeenCalledWith(provider.id, { notes: 'changed' }, updateSignal, changes)
+      } finally {
+        create.mockRestore()
+        update.mockRestore()
+      }
+      expect(await readProvidersConfig()).toEqual(index)
+      expect(await readSettings()).toEqual(settings)
+    })
+  })
+
+  describe('provider selection receipts', () => {
+    async function request(method: string, route: string, body?: Record<string, unknown>) {
+      const { req, url, segments } = makeRequest(method, '/api/providers' + route, body)
+      return handleProvidersApi(req, url, segments)
+    }
+
+    test('rejects a stale edit without changing credentials or either file', async () => {
+      const service = new ProviderService()
+      const provider = await service.addProvider(sampleInput())
+      await service.activateProvider(provider.id)
+      const { providers: [first] } = await (await request('GET', '')).json()
+      await service.updateProvider(provider.id, {
+        apiKey: 'fake-new', models: { ...provider.models, main: 'changed-in-another-window' },
+      })
+      const index = await readProvidersConfig()
+      const settings = await readSettings()
+      const result = await request('PUT', '/' + provider.id, {
+        apiKey: first.apiKey, models: first.models, notes: 'only notes changed', expectedRevision: first.editRevision,
+      })
+      expect(result.status).toBe(409)
+      expect(await readProvidersConfig()).toEqual(index)
+      expect(await readSettings()).toEqual(settings)
+      expect(JSON.stringify(await result.json())).not.toContain('fake-new')
+    })
+
+    test('ordinary edit identifies a changed active main only and preserves a later picker choice', async () => {
+      const service = new ProviderService()
+      const provider = await service.addProvider(sampleInput())
+      const edit = async (main: string) => {
+        const response = await request('PUT', '/' + provider.id, { models: { ...provider.models, main } })
+        expect(response.status).toBe(200)
+        return response.json()
+      }
+      expect(await edit('not-active')).not.toHaveProperty('committedModelId')
+      await service.activateProvider(provider.id)
+      expect(await edit('next:1m')).toMatchObject({ modelSelectionCommitted: true, committedModelId: 'next:1m' })
+      expect(await readSettings()).toMatchObject({ model: 'next', modelContext: '1m' })
+      await service.setCurrentModel('later', provider.id)
+      expect(await edit('next:1m')).not.toHaveProperty('committedModelId')
+      expect(await readSettings()).toMatchObject({ model: 'later' })
+    })
+
+    test.each(['create', 'inactive', 'active'])('phone save and use commits the selected main and provider together (%s)', async mode => {
+      const service = new ProviderService()
+      const input = sampleInput({ model1mSupport: { main: true, fable: false, haiku: false, sonnet: false, opus: false } })
+      const existing = mode === 'create' ? undefined : await service.addProvider(input)
+      if (mode === 'active' && existing) {
+        await service.activateProvider(existing.id)
+        await service.updateCurrentModel(existing.id, { model: 'selected-earlier' }, {})
+      }
+      const response = existing
+        ? await request('PUT', '/' + existing.id, { apiKey: 'fixture-next', activateOnSave: true })
+        : await request('POST', '', { ...input, activateOnSave: true })
+      expect(response.status).toBe(existing ? 200 : 201)
+      const receipt = await response.json()
+      expect(receipt).toMatchObject({ modelSelectionCommitted: true, committedModelId: 'model-main[1m]' })
+      const saved = await service.listProviders()
+      expect(saved.activeId).toBe(receipt.provider.id)
+      expect(saved.providers[0]).not.toHaveProperty('activateOnSave')
+      expect(saved.providers[0]?.apiKey).toBe(existing ? 'fixture-next' : input.apiKey)
+      expect(await readSettings()).toMatchObject({ model: 'model-main[1m]' })
+    })
+
+    test('phone model edits retain a redacted key and commit once through the remote browser router', async () => {
+      const { handleApiRequest } = await import('../router.js')
+      const { ApiClient } = await import('../../../mobile/src/core/client.js')
+      const { savePhoneModel } = await import('../../../mobile/src/core/runtimeCatalog.js')
+      const writes: string[] = []
+      const edits: unknown[] = []
+      const service = new ProviderService()
+      const host = { name: 'Phone', id: '@phone', auth: 'lan' as const, url: 'http://127.0.0.1:41911' }
+      const client = new ApiClient(host, 'fixture', {
+        fetch: async (url, init) => {
+          if (init.method !== 'GET') writes.push(init.method + ' ' + new URL(url).pathname)
+          const request = new Request(url, init)
+          if (init.method === 'PUT') edits.push(await request.clone().json())
+          const response = await handleApiRequest(request, new URL(url), { remoteBrowser: true })
+          expect(await response.clone().text()).not.toContain('fixture-key')
+          if (init.method !== 'GET') {
+            expect(await response.clone().json()).toMatchObject({
+              provider: { apiKey: '', hasApiKey: true }, modelSelectionCommitted: true,
+              committedModelId: init.method === 'POST' ? 'main' : 'edited:1m',
+            })
+          }
+          return response
+        },
+      })
+      const form = { model: 'main', apiFormat: 'anthropic' as const, baseUrl: 'https://fixture.invalid', apiKey: 'fixture-key' }
+      await savePhoneModel(client, form)
+      expect(writes).toEqual(['POST /api/providers'])
+      const { providers, activeId } = await client.get<import('../../../mobile/src/core/runtimeCatalog.js').ProviderList>('/api/providers')
+      const existing = providers[0]!
+      expect(existing).toMatchObject({ id: activeId, apiKey: '', hasApiKey: true })
+      expect(existing.editRevision).toMatch(/^[0-9a-f]{64}$/)
+      await savePhoneModel(client, { ...form, model: 'edited:1m', apiKey: '' }, existing)
+      expect(writes).toEqual(['POST /api/providers', 'PUT /api/providers/' + activeId])
+      expect(edits).toEqual([expect.objectContaining({
+        expectedRevision: existing.editRevision, apiKey: '', activateOnSave: true,
+      })])
+      expect((await service.getProvider(existing.id)).apiKey).toBe(form.apiKey)
+      expect(await readSettings()).toMatchObject({ model: 'edited', modelContext: '1m' })
+    })
+
+    test('remote list and reorder preserve the revision used to reject a stale redacted edit', async () => {
+      const { handleApiRequest } = await import('../router.js')
+      const service = new ProviderService()
+      const original = await service.addProvider(sampleInput())
+      const remote = async (method: string, route: string, body?: Record<string, unknown>) => {
+        const { req, url } = makeRequest(method, '/api/providers' + route, body)
+        return handleApiRequest(req, url, { remoteBrowser: true })
+      }
+      const list = await (await remote('GET', '')).json()
+      expect(list.selectModelOnActivation).toBe(true)
+      const { editRevision } = list.providers[0]
+      expect(editRevision).toMatch(/^[0-9a-f]{64}$/)
+      const reordered = await (await remote('PUT', '/reorder', { orderedIds: [original.id] })).json()
+      expect(reordered.providers[0]).toMatchObject({ apiKey: '', hasApiKey: true, editRevision })
+      await service.updateProvider(original.id, { apiKey: 'fixture-rotated' })
+      const before = await readProvidersConfig()
+      const response = await remote('PUT', '/' + original.id, {
+        apiKey: '', models: original.models, expectedRevision: editRevision, activateOnSave: true,
+      })
+      expect(response.status).toBe(409)
+      expect(await response.text()).not.toContain('fixture-rotated')
+      expect(await readProvidersConfig()).toEqual(before)
+    })
+
+    test('rejects malformed revision and activation fields before publishing any change', async () => {
+      const service = new ProviderService()
+      const provider = await service.addProvider(sampleInput())
+      const before = await readProvidersConfig()
+      for (const expectedRevision of [null, '', 'invalid', 'a'.repeat(65), 1]) {
+        const response = await request('PUT', '/' + provider.id, { name: 'invalid', expectedRevision })
+        expect(response.status).toBe(400)
+      }
+      const bad = { ...sampleInput(), activateOnSave: 'true' }
+      expect((await request('POST', '', bad)).status).toBe(400)
+      expect((await request('PUT', '/' + provider.id, bad)).status).toBe(400)
+      expect(await readProvidersConfig()).toEqual(before)
+    })
+
+    test('routes receipt writes through the authorized writer and preserves cancellation', async () => {
+      const service = new ProviderService()
+      const provider = await service.addProvider(sampleInput())
+      const before = await readProvidersConfig()
+      const create = spyOn(service, 'addProviderWithReceipt')
+      const update = spyOn(service, 'updateProviderWithReceipt')
+      const activate = spyOn(service, 'activateProvider')
+      const official = spyOn(service, 'activateOfficial')
+      const aborted = async (method: string, route: string, body: Record<string, unknown>) => {
+        const { req, url, segments } = makeRequest(method, '/api/providers' + route, body)
+        const cancelled = new Request(req, { signal: AbortSignal.abort() })
+        expect((await handleProvidersApi(cancelled, url, segments, service)).status).toBe(499)
+        return cancelled.signal
+      }
+      try {
+        const createSignal = await aborted('POST', '', { ...sampleInput(), activateOnSave: true })
+        expect(create).toHaveBeenCalledWith(expect.objectContaining({ activateOnSave: true }), createSignal)
+        const updateSignal = await aborted('PUT', '/' + provider.id, { model1mSupport: null })
+        expect(update).toHaveBeenCalledWith(provider.id, { model1mSupport: null }, updateSignal)
+        const pick = { selectModelId: 'selected' }
+        const activationSignal = await aborted('POST', '/' + provider.id + '/activate', pick)
+        expect(activate).toHaveBeenCalledWith(provider.id, activationSignal, 'selected')
+        const officialSignal = await aborted('POST', '/official', pick)
+        expect(official).toHaveBeenCalledWith(officialSignal, 'selected')
+        expect(await readProvidersConfig()).toEqual(before)
+      } finally {
+        create.mockRestore()
+        update.mockRestore()
+        activate.mockRestore()
+        official.mockRestore()
+      }
+    })
+
+    test('a missing phone key cannot activate or partially save a provider', async () => {
+      const service = new ProviderService()
+      const original = await service.addProvider(sampleInput())
+      const before = await readProvidersConfig()
+      expect((await request('PUT', '/' + original.id, { apiKey: '', activateOnSave: true })).status).toBe(400)
+      expect((await request('POST', '', { ...sampleInput({ apiKey: '' }), activateOnSave: true })).status).toBe(400)
+      expect(await readProvidersConfig()).toEqual(before)
+    })
+
+    test.each(['saved', 'openai-official', 'official'])('an explicit picker selection shares the provider activation commit (%s)', async kind => {
+      const service = new ProviderService()
+      const provider = await service.addProvider(sampleInput())
+      const saved = kind === 'saved'
+      const claude = kind === 'official'
+      if (claude) await service.activateProvider(provider.id)
+      const id = saved ? provider.id : kind
+      const route = claude ? '/official' : '/' + id + '/activate'
+      const target = 'another:7b:1m'
+      const response = await request('POST', route, { selectModelId: target })
+      expect(response.status).toBe(200)
+      expect(await response.json()).toMatchObject({ modelSelectionCommitted: true, committedModelId: target })
+      const list = await (await request('GET', '')).json()
+      expect(list.selectModelOnActivation).toBe(true)
+      expect(list.activeId).toBe(claude ? null : id)
+      const actual = claude ? JSON.parse(await fs.readFile(path.join(tmpDir, 'settings.json'), 'utf8')) : await readSettings()
+      expect(actual).toMatchObject({ model: 'another:7b', modelContext: '1m' })
+      expect(actual.env?.ANTHROPIC_MODEL).not.toBe(target)
+      for (const selectModelId of [':1m', '  ', null, 7]) {
+        expect((await request('POST', route, { selectModelId })).status).toBe(400)
+      }
+      expect((await service.listProviders()).activeId).toBe(list.activeId)
+    })
+
+    test('keeps the edit revision across unrelated writes and reorder without persisting it', async () => {
+      const service = new ProviderService()
+      const first = await service.addProvider(sampleInput())
+      const second = await service.addProvider(sampleInput({ name: 'Second' }))
+      const list = await (await request('GET', '')).json()
+      const revision = list.providers[0].editRevision
+      expect(revision).toEqual(expect.any(String))
+      await service.updateProvider(second.id, { name: 'Changed separately' })
+      const reordered = await (await request('PUT', '/reorder', { orderedIds: [second.id, first.id] })).json()
+      expect(reordered.providers[1].editRevision).toBe(revision)
+      const update = await request('PUT', '/' + first.id, { notes: 'current edit', expectedRevision: revision })
+      expect(update.status).toBe(200)
+      const changed = await service.getProvider(first.id)
+      expect(changed.notes).toBe('current edit')
+      expect(changed).not.toHaveProperty('expectedRevision')
+      expect(changed).not.toHaveProperty('editRevision')
+      expect((await request('PUT', '/' + first.id, { name: 'old edit', expectedRevision: revision })).status).toBe(409)
+      expect((await request('PUT', '/' + first.id, { name: 'invalid', expectedRevision: null })).status).toBe(400)
+    })
+
+    test('activation and edit receipts match the actual flagged main slot committed to managed settings', async () => {
+      const service = new ProviderService()
+      const support = { main: true, fable: false, haiku: false, sonnet: false, opus: false }
+      const provider = await service.addProvider(sampleInput({ model1mSupport: support }))
+      const path = '/' + provider.id
+      const activated = await (await request('POST', path + '/activate')).json()
+      expect(activated.committedModelId).toBe('model-main[1m]')
+      expect((await readSettings()).model).toBe('model-main[1m]')
+      const edit = await request('PUT', path, { models: { ...provider.models, main: 'local:7b' } })
+      expect(await edit.json()).toMatchObject({ committedModelId: 'local:7b[1m]' })
+      expect(await readSettings()).toMatchObject({
+        model: 'local:7b[1m]', env: { ANTHROPIC_MODEL: 'local:7b[1m]' },
+      })
+      await service.updateCurrentModel(provider.id, { model: 'model-haiku' }, {})
+      const clear = await request('PUT', path, { model1mSupport: null })
+      expect(await clear.json()).not.toHaveProperty('committedModelId')
+      expect(await readSettings()).toMatchObject({ model: 'model-haiku', env: { ANTHROPIC_MODEL: 'local:7b' } })
+    })
+
+    test('a change to the current main tier follows that slot while an explicit off survives restart', async () => {
+      const service = new ProviderService()
+      const provider = await service.addProvider(sampleInput({
+        models: { ...sampleInput().models, main: 'model-main:1m' },
+      }))
+      await service.activateProvider(provider.id)
+      const flags = { main: false, fable: false, haiku: false, sonnet: false, opus: false }
+      const response = await request('PUT', '/' + provider.id, { model1mSupport: flags })
+      expect(await response.json()).toMatchObject({ committedModelId: 'model-main' })
+      expect(await readSettings()).not.toHaveProperty('modelContext')
+      expect(await new ProviderService().getProviderRuntimeEnv(provider.id)).toMatchObject({ ANTHROPIC_MODEL: 'model-main' })
+      await service.updateProvider(provider.id, { model1mSupport: { ...flags, main: true } })
+      expect(await readSettings()).toMatchObject({ model: 'model-main[1m]', env: { ANTHROPIC_MODEL: 'model-main[1m]' } })
+    })
+  })
+
   test('PUT /settings preserves omitted provider environment and nested fields in a pasted fragment', async () => {
     const service = new ProviderService()
     await service.updateManagedSettings({
@@ -4753,6 +5211,57 @@ describe('Providers API', () => {
   })
 
   // ─── POST /api/providers/:id/activate ────────────────────────────────────
+
+  test('acknowledges atomic model selection and preserves later picks on unrelated edits and reactivation', async () => {
+    const service = new ProviderService()
+    const provider = await service.addProvider(sampleInput({
+      proxy: { mode: 'direct' }, requestCompatibility: { maxOutputTokens: 4096 },
+    }))
+    const request = async (method: string, route: string, body?: Record<string, unknown>) => {
+      const { req, url, segments } = makeRequest(method, '/api/providers/' + route, body)
+      const response = await handleProvidersApi(req, url, segments)
+      expect(response.status).toBe(200)
+      return response.json()
+    }
+    const activate = provider.id + '/activate'
+    expect(await request('POST', activate, { modelId: 'session-only' })).toMatchObject({
+      ok: true, modelSelectionCommitted: true,
+    })
+    expect(await readSettings()).toMatchObject({ model: provider.models.main })
+    await service.setCurrentModel('claude-current:1m', provider.id)
+    const edit = await request('PUT', provider.id, { models: provider.models, notes: 'new' })
+    expect(edit).toMatchObject({
+      modelSelectionCommitted: true,
+      provider: { id: provider.id, notes: 'new', proxy: provider.proxy, requestCompatibility: provider.requestCompatibility },
+    })
+    expect(edit).not.toHaveProperty('committedModelId')
+    expect(await request('POST', activate)).not.toHaveProperty('committedModelId')
+    expect(await readSettings()).toMatchObject({
+      model: 'claude-current', modelContext: '1m', env: { CLAUDE_CODE_ATTRIBUTION_HEADER: '1' },
+    })
+    const models = { ...provider.models, main: 'local:7b:1m' }
+    expect(await request('PUT', provider.id, { models })).toMatchObject({ modelSelectionCommitted: true })
+    expect(await readSettings()).toMatchObject({
+      model: 'local:7b', modelContext: '1m', env: { CLAUDE_CODE_ATTRIBUTION_HEADER: '0' },
+    })
+    expect(await request('POST', 'official')).toMatchObject({ ok: true, modelSelectionCommitted: true })
+  })
+
+  test('uses the authorized provider writer and request signal instead of retrying a revoked activation', async () => {
+    const service = new ProviderService()
+    const provider = await service.addProvider(sampleInput())
+    const { req, url, segments } = makeRequest('POST', '/api/providers/' + provider.id + '/activate')
+    const writer = spyOn(service, 'activateProvider').mockRejectedValue(new DOMException('Revoked', 'AbortError'))
+    try {
+      const response = await handleProvidersApi(req, url, segments, service)
+      expect(response.status).toBe(499)
+      expect(writer).toHaveBeenCalledTimes(1)
+      expect(writer).toHaveBeenCalledWith(provider.id, req.signal)
+      expect((await service.listProviders()).activeId).toBeNull()
+    } finally {
+      writer.mockRestore()
+    }
+  })
 
   test('POST /api/providers/:id/activate should activate a provider', async () => {
     const svc = new ProviderService()

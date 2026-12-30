@@ -9,7 +9,9 @@ import * as os from 'os'
 import { SettingsService } from '../services/settingsService.js'
 import { getEchoFlowInternalDir } from '../services/echoFlowConfigRoot.js'
 import { conversationService } from '../services/conversationService.js'
-import { handleSettingsApi } from '../api/settings.js'
+import { handleSettingsApi, saveUserSettings } from '../api/settings.js'
+import { ApiError } from '../middleware/errorHandler.js'
+import { replaceSnapshot } from '../services/recoverableJsonFile.js'
 import { handleModelsApi } from '../api/models.js'
 import { handleStatusApi, resetUsage, addUsage } from '../api/status.js'
 import { ProviderService } from '../services/providerService.js'
@@ -596,6 +598,29 @@ describe('SettingsService', () => {
 describe('Settings API', () => {
   beforeEach(setup)
   afterEach(teardown)
+
+  it('only syncs a guarded preference edit after publication and retains unrelated user fields', async () => {
+    const settings = new SettingsService()
+    const proxy = { mode: 'manual', url: 'http://127.0.0.1:8888' }
+    const original = { future: { keep: true }, model: 'existing', network: { proxy, extra: true } }
+    await settings.updateUserSettings(original)
+    const sync = spyOn(conversationService, 'setMaxThinkingTokensForActiveSessions').mockReturnValue(0)
+    const edit = { alwaysThinkingEnabled: false, network: { aiRequestTimeoutMs: 60000 } }
+    try {
+      const revoked = new ApiError(401, 'Remote access revoked', 'UNAUTHORIZED')
+      await expect(saveUserSettings(edit, async () => { throw revoked })).rejects.toBe(revoked)
+      expect(sync).not.toHaveBeenCalled()
+      expect(await settings.getUserSettings()).toEqual(original)
+      await saveUserSettings(edit, update => replaceSnapshot(update))
+      expect(sync).toHaveBeenCalledTimes(1)
+      expect(sync).toHaveBeenCalledWith(0)
+      expect(await settings.getUserSettings()).toEqual({
+        ...original, ...edit, network: { ...original.network, ...edit.network },
+      })
+    } finally {
+      sync.mockRestore()
+    }
+  })
 
   it('GET /api/settings should return merged settings', async () => {
     // Seed some user settings
@@ -1190,6 +1215,173 @@ describe('Models API', () => {
   })
   afterEach(() => claudeCatalogSpy.mockRestore())
 
+  it.each(['/api/models/current', '/api/effort'])('rejects a null JSON body on %s', async endpoint => {
+    const { url, segments } = makeRequest('PUT', endpoint)
+    const req = new Request(url, { method: 'PUT', body: 'null' })
+    expect((await handleModelsApi(req, url, segments)).status).toBe(400)
+  })
+
+  it('returns the provider that owns the model and distinguishes same-name slots with different tiers', async () => {
+    const service = new ProviderService()
+    const provider = await service.addProvider({
+      presetId: 'custom', name: 'Shared', apiKey: 'fake', baseUrl: 'http://127.0.0.1',
+      apiFormat: 'anthropic', models: { main: 'local:7b', haiku: 'local:7b', sonnet: 'fast', opus: 'fast' },
+      model1mSupport: { main: true, haiku: false, fable: false, sonnet: false, opus: false },
+    })
+    await service.activateProvider(provider.id)
+    const list = makeRequest('GET', '/api/models')
+    const catalog = await (await handleModelsApi(list.req, list.url, list.segments)).json()
+    expect(catalog.models.map((model: { id: string }) => model.id)).toEqual(['local:7b[1m]', 'local:7b', 'fast'])
+    const get = makeRequest('GET', '/api/models/current')
+    const current = async () => (await handleModelsApi(get.req, get.url, get.segments)).json()
+    expect(await current()).toMatchObject({ providerId: provider.id, model: { id: 'local:7b[1m]' } })
+    const put = makeRequest('PUT', '/api/models/current', { modelId: 'fast:1m', expectedProviderId: provider.id })
+    expect((await handleModelsApi(put.req, put.url, put.segments)).status).toBe(200)
+    expect(await current()).toMatchObject({
+      providerId: provider.id, selectedModelId: 'fast:1m', model: { id: 'fast:1m', context: '1m' },
+    })
+  })
+
+  it.each(['qwen:7b', 'vendor:family:8b', 'vendor:family:8b:1m'])(
+    'round-trips a custom model tag without splitting its identifier (%s)', async modelId => {
+      const service = new ProviderService()
+      const id = modelId.replace(/:1m$/, '')
+      const provider = await service.addProvider({
+        presetId: 'custom', name: 'Tagged', apiKey: 'fake', baseUrl: 'http://127.0.0.1',
+        apiFormat: 'anthropic', models: { main: 'model', haiku: '', sonnet: '', opus: '' },
+      })
+      await service.activateProvider(provider.id)
+      const put = makeRequest('PUT', '/api/models/current', { modelId, expectedProviderId: provider.id })
+      expect((await handleModelsApi(put.req, put.url, put.segments)).status).toBe(200)
+      const managed = await service.getManagedSettings()
+      expect(managed.model).toBe(id)
+      expect(managed.modelContext).toBe(modelId === id ? undefined : '1m')
+      const get = makeRequest('GET', '/api/models/current')
+      const current = await (await handleModelsApi(get.req, get.url, get.segments)).json()
+      expect(current.model.id).toBe(modelId)
+      if (id !== modelId) expect(current.selectedModelId).toBe(modelId)
+
+      // Standalone readers use the base catalog entry plus the exact selection.
+      await service.activateOfficial()
+      const standalone = makeRequest('PUT', '/api/models/current', { modelId, expectedProviderId: null })
+      expect((await handleModelsApi(standalone.req, standalone.url, standalone.segments)).status).toBe(200)
+      const result = await (await handleModelsApi(get.req, get.url, get.segments)).json()
+      expect(result.providerId).toBeNull()
+      expect(result.model.id).toBe(id)
+      expect(result.selectedModelId ?? result.model.id).toBe(modelId)
+    },
+  )
+
+  it('reads a legacy split custom model without rewriting the shared settings file', async () => {
+    const settings = new SettingsService()
+    await settings.updateUserSettings({ model: 'vendor', modelContext: 'family:8b', extra: true })
+    const original = await fs.readFile(path.join(tmpDir, 'settings.json'))
+    const get = makeRequest('GET', '/api/models/current')
+    const current = async () => (await handleModelsApi(get.req, get.url, get.segments)).json()
+    expect(await current()).toMatchObject({ providerId: null, model: { id: 'vendor:family:8b' } })
+    expect(await fs.readFile(path.join(tmpDir, 'settings.json'))).toEqual(original)
+  })
+
+  it.each([null, 'old-provider', {}, ''])('checks the provider selected by the caller before applying a model (%j)', async expectedProviderId => {
+    const service = new ProviderService()
+    const provider = await service.addProvider({
+      presetId: 'custom', name: 'New', apiKey: 'fake', baseUrl: 'http://127.0.0.1',
+      apiFormat: 'anthropic', models: { main: 'new-model', haiku: '', sonnet: '', opus: '' },
+    })
+    await service.activateProvider(provider.id)
+    const before = await service.getManagedSettings()
+    const put = makeRequest('PUT', '/api/models/current', { modelId: 'stale-model', expectedProviderId })
+    const result = await handleModelsApi(put.req, put.url, put.segments)
+    expect(result.status).toBe(expectedProviderId === null || expectedProviderId === 'old-provider' ? 409 : 400)
+    expect(await service.getManagedSettings()).toEqual(before)
+  })
+
+  it.each([false, true])('refuses a provider change between catalog and settings reads (switched back=%s)', async switchedBack => {
+    const service = new ProviderService()
+    const create = (main: string) => service.addProvider({
+      presetId: 'custom', name: main, apiKey: 'fake', baseUrl: 'http://127.0.0.1',
+      apiFormat: 'anthropic', models: { main, haiku: '', sonnet: '', opus: '' },
+    })
+    const first = await create('first')
+    const next = await create('next')
+    await service.activateProvider(first.id)
+    const read = ManagedSettingsService.prototype.readSettings
+    const trap = spyOn(ManagedSettingsService.prototype, 'readSettings').mockImplementationOnce(async (...args) => {
+      await service.activateProvider(next.id)
+      const result = await read.call(new ManagedSettingsService(), ...args)
+      if (switchedBack) await service.activateProvider(first.id)
+      return result
+    })
+    const { req, url, segments } = makeRequest('GET', '/api/models/current')
+    try {
+      expect((await handleModelsApi(req, url, segments)).status).toBe(409)
+    } finally {
+      trap.mockRestore()
+    }
+    const expected = switchedBack ? first : next
+    expect(await (await handleModelsApi(req, url, segments)).json()).toMatchObject({
+      providerId: expected.id, model: { id: expected.models.main },
+    })
+  })
+
+  it('an obsolete automatic fallback cannot replace the users newly selected provider', async () => {
+    const service = new ProviderService()
+    await service.activateProvider('openai-official')
+    const before = await service.getManagedSettings()
+    await expect(service.activateOfficial(undefined, undefined, 'removed-provider')).rejects.toMatchObject({ statusCode: 409 })
+    expect((await service.listProviders()).activeId).toBe('openai-official')
+    expect(await service.getManagedSettings()).toEqual(before)
+  })
+
+  it.each(['/api/models/current', '/api/effort'])('rejects a revoked device before a bound write on %s', async endpoint => {
+    const { req, url, segments } = makeRequest('PUT', endpoint, {
+      expectedProviderId: null, modelId: 'stale', level: 'high',
+    })
+    const response = await handleModelsApi(req, url, segments, { remoteBrowser: true, isDeviceCurrent: () => false })
+    expect(response.status).toBe(401)
+    expect(await new SettingsService().getUserSettings()).toEqual({})
+  })
+
+  it.each(['managed model', 'user model', 'bound effort', 'legacy effort'])(
+    'rechecks device access after the last file read before publishing a %s', async kind => {
+      const service = new ProviderService()
+      const managed = kind === 'managed model'
+      const target = managed ? 'openai-official' : null
+      if (target) await service.activateProvider(target)
+      else await new SettingsService().updateUserSettings({ model: 'manual', effort: 'medium', untouched: true })
+      const file = path.join(managed ? getEchoFlowInternalDir(tmpDir) : tmpDir, 'settings.json')
+      const before = await fs.readFile(file)
+      const endpoint = kind.endsWith('effort') ? '/api/effort' : '/api/models/current'
+      const { req, url, segments } = makeRequest('PUT', endpoint, {
+        ...(kind !== 'legacy effort' && { expectedProviderId: target }), modelId: 'stale', level: 'high',
+      })
+      const device = new AbortController()
+      let staged = false
+      const write = fs.writeFile
+      const read = fs.readFile
+      const stage = spyOn(fs, 'writeFile').mockImplementation(async (...args) => {
+        await write(...args)
+        if (String(args[0]).startsWith(file + '.tmp.')) staged = true
+      })
+      const revoke = spyOn(fs, 'readFile').mockImplementation(new Proxy(read, {
+        async apply(target, receiver, args) {
+          const data = await Reflect.apply(target, receiver, args)
+          if (staged && args[0] === file) device.abort()
+          return data
+        },
+      }))
+      try {
+        const response = await handleModelsApi(req, url, segments, { remoteBrowser: true, deviceSignal: device.signal })
+        expect(device.signal.aborted).toBe(true)
+        expect(response.status).toBe(401)
+      } finally {
+        revoke.mockRestore()
+        stage.mockRestore()
+      }
+      expect(await fs.readFile(file)).toEqual(before)
+    },
+  )
+
   it('GET /api/models should return available models', async () => {
     const { req, url, segments } = makeRequest('GET', '/api/models')
     const res = await handleModelsApi(req, url, segments)
@@ -1596,6 +1788,14 @@ describe('Models API', () => {
     const { req, url, segments } = makeRequest('PUT', '/api/models/current', {})
     const res = await handleModelsApi(req, url, segments)
     expect(res.status).toBe(400)
+  })
+
+  it('rejects a bare context tier without clearing the current model', async () => {
+    const service = new SettingsService()
+    await service.updateUserSettings({ model: 'current', other: true })
+    const { req, url, segments } = makeRequest('PUT', '/api/models/current', { modelId: ':1m', expectedProviderId: null })
+    expect((await handleModelsApi(req, url, segments)).status).toBe(400)
+    expect(await service.getUserSettings()).toMatchObject({ model: 'current', other: true })
   })
 
   it('GET /api/models/current should prefer cc-haha managed model over global user model when provider is active', async () => {

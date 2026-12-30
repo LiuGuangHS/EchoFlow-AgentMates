@@ -291,6 +291,7 @@ export class SettingsService {
     models: ModelMapping,
     selectMain = true,
     commitProvider?: CommitJsonUpdate,
+    selectedModelId?: string,
   ): Promise<void> {
     const filePath = this.getUserSettingsPath()
     await this.withWriteLock(filePath, async (current, previous) => {
@@ -309,7 +310,9 @@ export class SettingsService {
 
       // Read the pick inside the lock so an alias edit keeps a concurrent selection and tier.
       const empty = current.model == null || (typeof current.model === 'string' && !current.model.trim())
-      const selection = selectMain || empty ? modelSelection(models.main) : undefined
+      const selection = selectedModelId !== undefined || selectMain || empty
+        ? modelSelection(selectedModelId ?? models.main)
+        : undefined
       await this.writeJsonFile(filePath, { ...current, ...selection, env }, previous, commitProvider)
     })
   }

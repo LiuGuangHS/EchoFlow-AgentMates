@@ -82,6 +82,13 @@ describe('network settings', () => {
     })
   })
 
+  it('isolates default proxy objects between missing and partial legacy settings', () => {
+    const first = normalizeNetworkSettings(undefined)
+    const second = normalizeNetworkSettings({ network: { aiRequestTimeoutMs: 60_501 } })
+    expect(first.proxy).not.toBe(second.proxy)
+    expect(second).toEqual({ aiRequestTimeoutMs: 60_501, proxy: { mode: 'system', url: '' } })
+  })
+
   it('preserves explicit direct mode and clears inherited HTTP, HTTPS, and ALL proxy environment', () => {
     const settings = normalizeNetworkSettings({
       network: {
@@ -260,6 +267,18 @@ describe('network settings', () => {
       NO_PROXY: 'localhost,127.0.0.1,::1',
       no_proxy: 'localhost,127.0.0.1,::1',
     })
+  })
+
+  it('keeps the desktop proxy and unknown fields when a phone edits just the timeout', async () => {
+    const proxy = { mode: 'manual', url: 'https://fixture:fake@proxy.invalid:8443', futureProxyOption: true }
+    const before = { aiRequestTimeoutMs: 60_501, proxy, futureNetworkOption: 'keep' }
+    const service = new SettingsService()
+    await service.updateUserSettings({ network: before })
+    await service.updateUserSettings({ network: { aiRequestTimeoutMs: 90_000 } })
+    expect((await service.getUserSettings()).network).toEqual({ ...before, aiRequestTimeoutMs: 90_000 })
+    const loaded = await loadNetworkSettings()
+    expect(loaded.aiRequestTimeoutMs).toBe(90_000)
+    expect(getManualNetworkProxyUrl(loaded)).toBe(proxy.url)
   })
 
   it('preserves custom no_proxy entries while adding loopback bypasses for manual proxies', () => {

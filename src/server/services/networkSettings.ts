@@ -2,16 +2,9 @@ import { SettingsService } from './settingsService.js'
 import type { ProviderProxyConfig } from '../types/provider.js'
 import { getProxyFetchOptions, getProxyUrl } from '../../utils/proxy.js'
 import { currentEnvName, readEnvWithLegacy } from '../../shared/brandCompatibility.js'
+import { normalizeNetworkSettings as normalizeNetwork, type NetworkSettings } from '../../shared/networkSettings.js'
 
-export type NetworkProxyMode = 'direct' | 'system' | 'manual'
-
-export type NetworkSettings = {
-  aiRequestTimeoutMs: number
-  proxy: {
-    mode: NetworkProxyMode
-    url: string
-  }
-}
+export type { NetworkProxyMode, NetworkSettings } from '../../shared/networkSettings.js'
 
 // aiRequestTimeoutMs is the user-facing "wait for the first reply" budget. It
 // drives two CLI knobs in lockstep (see conversationService.buildChildEnv):
@@ -26,12 +19,12 @@ export type NetworkSettings = {
 // for minutes while prefilling a large context (#766, #826). Once tokens start
 // flowing the CLI hands off to the shorter mid-stream idle watchdog. The
 // default allows 30 minutes for slow local-model reasoning.
-export const DEFAULT_AI_REQUEST_TIMEOUT_MS = 1_800_000
-export const MIN_AI_REQUEST_TIMEOUT_MS = 30_000
-// Keep only the JavaScript timer safety boundary, not a product-duration cap.
-// Larger delays overflow signed 32-bit timers and can fire almost immediately.
-// Use whole seconds to match the desktop input without rounding past the limit.
-export const MAX_AI_REQUEST_TIMEOUT_MS = Math.floor(2_147_483_647 / 1000) * 1000
+export {
+  DEFAULT_AI_REQUEST_TIMEOUT_MS,
+  MIN_AI_REQUEST_TIMEOUT_MS,
+  MAX_AI_REQUEST_TIMEOUT_MS,
+} from '../../shared/networkSettings.js'
+
 // Floor for the CLI's overall stream-duration cap (CLAUDE_STREAM_MAX_DURATION_MS).
 // That cap is what frees an endlessly-trickling provider stream (#766), but it is
 // a wall-clock budget that no incoming chunk resets. It must therefore never be
@@ -60,58 +53,12 @@ export function resolveStreamToolInputDurationMs(
 export const SYSTEM_PROXY_URL_ENV = currentEnvName('SYSTEM_PROXY_URL')
 export const SYSTEM_PROXY_ERROR_ENV = currentEnvName('SYSTEM_PROXY_ERROR')
 
-const DEFAULT_NETWORK_SETTINGS: NetworkSettings = {
-  aiRequestTimeoutMs: DEFAULT_AI_REQUEST_TIMEOUT_MS,
-  proxy: {
-    mode: 'system',
-    url: '',
-  },
-}
 const LOOPBACK_NO_PROXY_ENTRIES = ['localhost', '127.0.0.1', '::1'] as const
 
-function isNetworkProxyMode(value: unknown): value is NetworkProxyMode {
-  return value === 'direct' || value === 'system' || value === 'manual'
-}
-
-function clampTimeoutMs(value: number): number {
-  return Math.min(Math.max(value, MIN_AI_REQUEST_TIMEOUT_MS), MAX_AI_REQUEST_TIMEOUT_MS)
-}
-
-function parseTimeoutMs(value: unknown): number {
-  if (typeof value !== 'number' || !Number.isFinite(value)) {
-    return DEFAULT_NETWORK_SETTINGS.aiRequestTimeoutMs
-  }
-  return clampTimeoutMs(Math.round(value))
-}
-
-function parseProxy(value: unknown): NetworkSettings['proxy'] {
-  if (!value || typeof value !== 'object') {
-    return DEFAULT_NETWORK_SETTINGS.proxy
-  }
-
-  const record = value as Record<string, unknown>
-  const mode = isNetworkProxyMode(record.mode) ? record.mode : DEFAULT_NETWORK_SETTINGS.proxy.mode
-  return {
-    mode,
-    url: mode === 'manual' && typeof record.url === 'string' ? record.url.trim() : '',
-  }
-}
-
+/** Server callers pass the complete user settings document. */
 export function normalizeNetworkSettings(settings: unknown): NetworkSettings {
-  if (!settings || typeof settings !== 'object') {
-    return DEFAULT_NETWORK_SETTINGS
-  }
-
-  const record = settings as Record<string, unknown>
-  const rawNetwork = record.network
-  const network = rawNetwork && typeof rawNetwork === 'object'
-    ? rawNetwork as Record<string, unknown>
-    : {}
-
-  return {
-    aiRequestTimeoutMs: parseTimeoutMs(network.aiRequestTimeoutMs),
-    proxy: parseProxy(network.proxy),
-  }
+  const network = settings && typeof settings === 'object' && 'network' in settings ? settings.network : undefined
+  return normalizeNetwork(network)
 }
 
 /**

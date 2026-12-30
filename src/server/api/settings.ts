@@ -12,6 +12,7 @@
  */
 
 import { SettingsService } from '../services/settingsService.js'
+import { normalizeJsonObject, type CommitJsonUpdate } from '../services/recoverableJsonFile.js'
 import { ApiError, errorResponse } from '../middleware/errorHandler.js'
 import { ensureDesktopCliLauncherInstalled } from '../services/desktopCliLauncherService.js'
 import { conversationService } from '../services/conversationService.js'
@@ -111,19 +112,19 @@ async function handleUserSettings(req: Request): Promise<Response> {
   }
 
   if (req.method === 'PUT') {
-    const body = await parseJsonBody(req)
-    await settingsService.updateUserSettings(body)
-    syncThinkingSettingToActiveSessions(body)
-    if (Object.prototype.hasOwnProperty.call(body, 'autoQuestion')) {
-      conversationService.refreshAutoQuestionSettings()
-    }
-    if (Object.prototype.hasOwnProperty.call(body, 'nextPromptSuggestionsEnabled')) {
-      await conversationService.refreshPromptSuggestionsSetting()
-    }
+    await saveUserSettings(await parseJsonBody(req))
     return Response.json({ ok: true })
   }
 
   throw methodNotAllowed(req.method)
+}
+
+export async function saveUserSettings(body: Record<string, unknown>, commit?: CommitJsonUpdate) {
+  if (commit) await settingsService.updateUserSettings(body, commit)
+  else await settingsService.updateUserSettings(body)
+  syncThinkingSettingToActiveSessions(body)
+  if (Object.hasOwn(body, 'autoQuestion')) conversationService.refreshAutoQuestionSettings()
+  if (Object.hasOwn(body, 'nextPromptSuggestionsEnabled')) await conversationService.refreshPromptSuggestionsSetting()
 }
 
 async function handleProjectSettings(req: Request, url: URL): Promise<Response> {
@@ -270,10 +271,12 @@ async function handlePermissionMode(req: Request): Promise<Response> {
 
 async function parseJsonBody(req: Request): Promise<Record<string, unknown>> {
   try {
-    return (await req.json()) as Record<string, unknown>
+    const body = normalizeJsonObject(await req.json())
+    if (body) return body
   } catch {
     throw ApiError.badRequest('Invalid JSON body')
   }
+  throw ApiError.badRequest('Expected a JSON object')
 }
 
 function methodNotAllowed(method: string): ApiError {

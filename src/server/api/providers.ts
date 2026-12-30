@@ -13,6 +13,7 @@
  * POST   /api/providers/cc-switch/import  — import scanned cc-switch providers
  * POST   /api/providers/models            — list upstream models for a config
  * PUT    /api/providers/settings          — update AgentMates managed settings.json
+ * POST   /api/providers/settings          — commit a provider and explicit desktop JSON edits together
  * PUT    /api/providers/:id              — update a provider
  * DELETE /api/providers/:id              — delete a provider
  * POST   /api/providers/:id/activate     — activate a saved provider
@@ -25,7 +26,8 @@
  */
 
 import { z } from 'zod'
-import { ProviderService } from '../services/providerService.js'
+import { baseProviderModelId } from '../../shared/providerModelSlots.js'
+import { ProviderService, providerEditRevision } from '../services/providerService.js'
 import { openMagpieApp } from '../services/magpieGateway.js'
 import { PROVIDER_PRESETS } from '../config/providerPresets.js'
 import {
@@ -36,9 +38,11 @@ import {
   DEEPSEEK_ACCOUNT_PROVIDER_ID,
   ModelMappingSchema,
   ProviderProxyConfigSchema,
+  ProviderSettingsChangeSchema,
   UpdateProviderSchema,
   TestProviderSchema,
   ReorderProvidersSchema,
+  type SavedProvider,
 } from '../types/provider.js'
 import { ApiError, errorResponse } from '../middleware/errorHandler.js'
 import { diagnosticsService } from '../services/diagnosticsService.js'
@@ -55,6 +59,25 @@ import { MainStationContentClient } from '../services/mainStationContent/content
 import { getProviderQuota } from '../services/providerQuota.js'
 
 const providerService = new ProviderService()
+
+const CreateRequestSchema = CreateProviderSchema.extend({
+  activateOnSave: z.boolean().optional(),
+})
+
+const UpdateRequestSchema = UpdateProviderSchema.extend({
+  activateOnSave: z.boolean().optional(),
+  expectedRevision: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+})
+
+const ProviderEditorSchema = z.object({
+  id: z.string().min(1).optional(),
+  input: z.unknown(),
+  changes: z.array(ProviderSettingsChangeSchema).min(1),
+}).strict()
+
+function editorRecord(provider: SavedProvider) {
+  return { ...provider, editRevision: providerEditRevision(provider) }
+}
 
 const CcSwitchImportSchema = z.object({
   sourceIds: z.array(z.string().min(1)).min(1),
@@ -81,10 +104,22 @@ const OfficialProviderModelsUpdateSchema = z.object({
   }),
 })
 
+// Legacy modelId is session-only. Only selectModelId changes the global picker.
+async function readActivationSelection(req: Request) {
+  if (!req.body) return
+  const { selectModelId } = await parseJsonBody(req)
+  if (selectModelId === undefined) return
+  if (typeof selectModelId !== 'string' || !baseProviderModelId(selectModelId)) {
+    throw ApiError.badRequest('Invalid selected model')
+  }
+  return selectModelId
+}
+
 export async function handleProvidersApi(
   req: Request,
   url: URL,
   segments: string[],
+  writer: ProviderService = providerService,
 ): Promise<Response> {
   try {
     const id = segments[2]
@@ -108,7 +143,7 @@ export async function handleProvidersApi(
       }
       if (action === 'import') {
         if (req.method !== 'POST') throw methodNotAllowed(req.method)
-        return await handleCcSwitchImport(req)
+        return await handleCcSwitchImport(req, writer)
       }
       throw ApiError.notFound(`Unknown cc-switch route: ${action ?? ''}`)
     }
@@ -144,12 +179,13 @@ export async function handleProvidersApi(
 
     // /api/providers/settings
     if (id === 'settings') {
+      if (req.method === 'POST' && segments.length === 3) return await handleEditorSave(req, writer)
       if (req.method === 'GET') {
         return Response.json(await providerService.getManagedSettings())
       }
       if (req.method === 'PUT') {
         const body = await parseJsonBody(req)
-        await providerService.applyManagedSettingsEdit(body)
+        await writer.applyManagedSettingsEdit(body)
         return Response.json({ ok: true })
       }
       throw methodNotAllowed(req.method)
@@ -157,14 +193,17 @@ export async function handleProvidersApi(
 
     // POST /api/providers/official
     if (id === 'official' && req.method === 'POST') {
-      await providerService.activateOfficial(req.signal)
-      return Response.json({ ok: true })
+      const selected = await readActivationSelection(req)
+      const committedModelId = selected === undefined
+        ? await writer.activateOfficial(req.signal)
+        : await writer.activateOfficial(req.signal, selected)
+      return Response.json({ ok: true, modelSelectionCommitted: true, committedModelId })
     }
 
     // PUT /api/providers/reorder
     if (id === 'reorder') {
       if (req.method !== 'PUT') throw methodNotAllowed(req.method)
-      return await handleReorder(req)
+      return await handleReorder(req, writer)
     }
 
     // /api/providers (no ID)
@@ -175,10 +214,13 @@ export async function handleProvidersApi(
         // picker shows its alias rows like one, from the mapping the user saved.
         const deepSeekAccountModels =
           await providerService.getOfficialProviderModels(DEEPSEEK_ACCOUNT_PROVIDER_ID)
-        return Response.json({ providers, activeId, providerOrder, deepSeekAccountModels })
+        return Response.json({
+          providers: providers.map(editorRecord), activeId, providerOrder, deepSeekAccountModels,
+          selectModelOnActivation: true,
+        })
       }
       if (req.method === 'POST') {
-        return await handleCreate(req)
+        return await handleCreate(req, writer)
       }
       throw methodNotAllowed(req.method)
     }
@@ -186,8 +228,11 @@ export async function handleProvidersApi(
     // /api/providers/:id/activate
     if (action === 'activate') {
       if (req.method !== 'POST') throw methodNotAllowed(req.method)
-      await providerService.activateProvider(id, req.signal)
-      return Response.json({ ok: true })
+      const selected = await readActivationSelection(req)
+      const committedModelId = selected === undefined
+        ? await writer.activateProvider(id, req.signal)
+        : await writer.activateProvider(id, req.signal, selected)
+      return Response.json({ ok: true, modelSelectionCommitted: true, committedModelId })
     }
 
     if (action === 'quota') {
@@ -211,7 +256,7 @@ export async function handleProvidersApi(
         if (!parsed.success) {
           throw ApiError.badRequest(parsed.error.issues.map((issue) => issue.message).join('; '))
         }
-        const models = await providerService.updateOfficialProviderModels(id, parsed.data.models, req.signal)
+        const models = await writer.updateOfficialProviderModels(id, parsed.data.models, req.signal)
         return Response.json({ models })
       }
       throw methodNotAllowed(req.method)
@@ -265,10 +310,10 @@ export async function handleProvidersApi(
       return Response.json({ provider })
     }
     if (req.method === 'PUT') {
-      return await handleUpdate(req, id)
+      return await handleUpdate(req, id, writer)
     }
     if (req.method === 'DELETE') {
-      await providerService.deleteProvider(id, req.signal)
+      await writer.deleteProvider(id, req.signal)
       return Response.json({ ok: true })
     }
 
@@ -278,11 +323,36 @@ export async function handleProvidersApi(
   }
 }
 
-async function handleCreate(req: Request): Promise<Response> {
+// Older hosts reject POST on this desktop-only route before writing either file.
+async function handleEditorSave(req: Request, writer: ProviderService): Promise<Response> {
+  const body = ProviderEditorSchema.safeParse(await parseJsonBody(req))
+  if (!body.success) throw ApiError.badRequest('Invalid provider settings edit')
+  const { id, input, changes } = body.data
+  if (id !== undefined) {
+    const parsed = UpdateRequestSchema.safeParse(input)
+    if (!parsed.success) throw ApiError.badRequest('Invalid provider update')
+    const receipt = await writer.updateProviderWithReceipt(id, parsed.data, req.signal, changes)
+    return Response.json({ ...receipt, modelSelectionCommitted: true })
+  }
+  const parsed = CreateRequestSchema.safeParse(input)
+  if (!parsed.success) throw ApiError.badRequest('Invalid provider')
+  if (parsed.data.activateOnSave) {
+    const receipt = await writer.addProviderWithReceipt(parsed.data, req.signal, changes)
+    return Response.json({ ...receipt, modelSelectionCommitted: true }, { status: 201 })
+  }
+  const provider = await writer.addProvider(parsed.data, req.signal, changes)
+  return Response.json({ provider }, { status: 201 })
+}
+
+async function handleCreate(req: Request, writer: ProviderService): Promise<Response> {
   const body = await parseJsonBody(req)
   try {
-    const input = CreateProviderSchema.parse(body)
-    const provider = await providerService.addProvider(input, req.signal)
+    const input = CreateRequestSchema.parse(body)
+    if (input.activateOnSave) {
+      const receipt = await writer.addProviderWithReceipt(input, req.signal)
+      return Response.json({ ...receipt, modelSelectionCommitted: true }, { status: 201 })
+    }
+    const provider = await writer.addProvider(input, req.signal)
     return Response.json({ provider }, { status: 201 })
   } catch (err) {
     if (err instanceof z.ZodError) throw ApiError.badRequest(err.issues.map((i) => i.message).join('; '))
@@ -290,12 +360,17 @@ async function handleCreate(req: Request): Promise<Response> {
   }
 }
 
-async function handleUpdate(req: Request, id: string): Promise<Response> {
+async function handleUpdate(req: Request, id: string, writer: ProviderService): Promise<Response> {
   const body = await parseJsonBody(req)
   try {
-    const input = UpdateProviderSchema.parse(body)
-    const provider = await providerService.updateProvider(id, input, req.signal)
-    return Response.json({ provider })
+    const input = UpdateRequestSchema.parse(body)
+    const needsReceipt = input.activateOnSave || input.expectedRevision !== undefined
+      || input.models !== undefined || input.model1mSupport !== undefined
+    const receipt = needsReceipt
+      ? await writer.updateProviderWithReceipt(id, input, req.signal)
+      : { provider: await writer.updateProvider(id, input, req.signal) }
+    // The service owns the selection, including preserving a user's existing pick.
+    return Response.json({ ...receipt, modelSelectionCommitted: true })
   } catch (err) {
     if (err instanceof z.ZodError) throw ApiError.badRequest(err.issues.map((i) => i.message).join('; '))
     throw err
@@ -309,14 +384,14 @@ async function handleCcSwitchScan(): Promise<Response> {
   return Response.json(toCcSwitchScanResult(scan))
 }
 
-async function handleCcSwitchImport(req: Request): Promise<Response> {
+async function handleCcSwitchImport(req: Request, writer: ProviderService): Promise<Response> {
   const body = await parseJsonBody(req)
   try {
     const input = CcSwitchImportSchema.parse(body)
     const { providers } = await providerService.listProviders()
     const scan = await readCcSwitchProviders({ existingProviders: providers })
     const { inputs, skipped } = resolveCcSwitchImports(scan, input.sourceIds)
-    const imported = await providerService.importProviders(inputs, req.signal)
+    const imported = await writer.importProviders(inputs, req.signal)
     return Response.json({ imported, skipped })
   } catch (err) {
     if (err instanceof z.ZodError) throw ApiError.badRequest(err.issues.map((i) => i.message).join('; '))
@@ -344,12 +419,12 @@ async function handleFetchModels(req: Request): Promise<Response> {
   }
 }
 
-async function handleReorder(req: Request): Promise<Response> {
+async function handleReorder(req: Request, writer: ProviderService): Promise<Response> {
   const body = await parseJsonBody(req)
   try {
     const input = ReorderProvidersSchema.parse(body)
-    const { providers, providerOrder } = await providerService.reorderProviders(input.orderedIds, req.signal)
-    return Response.json({ providers, providerOrder })
+    const { providers, providerOrder } = await writer.reorderProviders(input.orderedIds, req.signal)
+    return Response.json({ providers: providers.map(editorRecord), providerOrder })
   } catch (err) {
     if (err instanceof z.ZodError) throw ApiError.badRequest(err.issues.map((i) => i.message).join('; '))
     throw err
@@ -404,10 +479,12 @@ function readAuthStatusProviderId(url: URL): string | undefined {
 
 async function parseJsonBody(req: Request): Promise<Record<string, unknown>> {
   try {
-    return (await req.json()) as Record<string, unknown>
+    const body: unknown = await req.json()
+    if (body && typeof body === 'object' && !Array.isArray(body)) return body as Record<string, unknown>
   } catch {
     throw ApiError.badRequest('Invalid JSON body')
   }
+  throw ApiError.badRequest('Expected a JSON object')
 }
 
 function methodNotAllowed(method: string): ApiError {

@@ -8,7 +8,7 @@
 
 import * as fs from 'fs/promises'
 import * as path from 'path'
-import { createHash } from 'node:crypto'
+import { createHash, createHmac, randomBytes } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { stringifyJsonUpdate } from '../../utils/jsonRead.js'
 import { PROVIDER_DERIVED_ENV_KEYS } from '../../utils/managedEnvConstants.js'
@@ -92,6 +92,7 @@ import {
   normalizeModelMapping,
   normalizeProviderProxyConfig,
   normalizeProvidersIndex,
+  normalizeSavedProvider,
   providerEnvForWrite,
   runtimeModelMapping,
   runtimeProviderProxy,
@@ -107,7 +108,7 @@ import {
   type ModelApiFormatRule,
 } from '../../shared/modelApiFormats.js'
 import { resolveModelReasoningProfile } from '../../shared/modelReasoning.js'
-import { isFullProviderSettingsEnv } from '../../shared/providerModelSlots.js'
+import { isFullProviderSettingsEnv, resolveProviderSlotModelId } from '../../shared/providerModelSlots.js'
 import { applyUpstreamHeaders, resolveUpstreamHeaders } from '../proxy/upstreamHeaders.js'
 import {
   getNetworkProxyFetchOptions,
@@ -125,6 +126,7 @@ import type {
   EchoFlowMainFreeSource,
   ProviderProxyConfig,
   ProvidersIndex,
+  ProviderSettingsChange,
   CreateProviderInput,
   UpdateProviderInput,
   TestProviderInput,
@@ -280,6 +282,17 @@ function mergeSavedOrderIntoDisplayOrder(providerOrder: string[], savedOrder: st
 
 // Older service callers rely on the same API format default as CreateProviderSchema.
 type ProviderDraft = Omit<CreateProviderInput, 'apiFormat'> & { apiFormat?: ApiFormat }
+type ProviderCreate = ProviderDraft & { activateOnSave?: boolean }
+type ProviderEdit = UpdateProviderInput & { activateOnSave?: boolean; expectedRevision?: string }
+type CatalogUpdate = { previousRevision: string; editRevision: string }
+
+// Include redacted credentials in the comparison without exposing a reusable
+// hash of them. Restarting the host also expires outstanding edit forms.
+const editRevisionKey = randomBytes(32)
+
+export function providerEditRevision(provider: SavedProvider): string {
+  return createHmac('sha256', editRevisionKey).update(JSON.stringify(provider)).digest('hex')
+}
 
 function buildSavedProvider(input: ProviderDraft): SavedProvider {
   const imageGeneration = normalizeImageGeneration(input.imageGeneration)
@@ -306,6 +319,18 @@ function buildSavedProvider(input: ProviderDraft): SavedProvider {
     ...(input.proxy !== undefined && { proxy: input.proxy }),
     ...(input.notes !== undefined && { notes: input.notes }),
   }
+}
+
+function appendProvider(index: ProvidersIndex, input: ProviderDraft) {
+  const provider = buildSavedProvider(input)
+  index.providerOrder = appendNewProviderToOrder(index.providerOrder, provider.id, index.providers)
+  index.providers.push(provider)
+  return provider
+}
+
+function activateSavedProvider(index: ProvidersIndex, provider: SavedProvider) {
+  if (!provider.apiKey.trim()) throw ApiError.badRequest('An API key is required to save and use this provider')
+  index.activeId = provider.id
 }
 
 function appendNewProviderToOrder(providerOrder: string[], providerId: string, existingProviders: SavedProvider[]): string[] {
@@ -346,17 +371,57 @@ function mergeSettingsFragment(stored: Record<string, unknown>, fragment: Record
   return { ...stored, ...Object.fromEntries(edits) }
 }
 
+function applySettingsChanges(settings: Record<string, unknown>, changes: ProviderSettingsChange[], editingActive: boolean) {
+  const managed = new Set(getManagedEnvKeys())
+  const next = { ...settings }
+  const env = { ...providerEnvForWrite(settings.env) }
+  for (const change of changes) {
+    const { key, env: inEnv, previous } = change
+    if (inEnv) {
+      if (managed.has(key.toUpperCase()) || ('value' in change && typeof change.value !== 'string')) {
+        throw ApiError.badRequest('Invalid provider environment edit')
+      }
+      next.env = env
+    } else if (['env', 'model', 'modelContext', 'requestCompatibility', 'schemaVersion'].includes(key)) {
+      throw ApiError.badRequest('This field is managed by the provider or the model picker')
+    }
+    const target = inEnv ? env : next
+    const current = Object.hasOwn(target, key) ? target[key] : undefined
+    if (!isDeepStrictEqual(current, previous)) {
+      throw ApiError.conflict('Model settings changed while editing. Reload before retrying.')
+    }
+    if ('remove' in change) {
+      if (!editingActive) throw ApiError.conflict('The active provider changed. Reload before removing settings.')
+      delete env[key]
+      continue
+    }
+    const { value } = change
+    const stored = normalizeJsonObject(current)
+    const fragment = normalizeJsonObject(value)
+    Object.defineProperty(target, key, {
+      value: stored && fragment ? mergeSettingsFragment(stored, fragment) : value,
+      enumerable: true, configurable: true, writable: true,
+    })
+  }
+  return next
+}
+
 type ProviderCommit = {
   // Omitted leaves managed settings alone. Null removes the current overrides.
   provider?: SavedProvider | null
   selectMain?: boolean
+  selectedModelId?: string
+  followMainFrom?: string
   officialModels?: ModelMapping
+  changes?: ProviderSettingsChange[]
+  editingActive?: boolean
+  beforePublish?: () => void
   onCommitted?: () => void
 }
 
 type ProviderIndexWrite = {
   index: ProvidersIndex
-  commit: (options?: ProviderCommit) => Promise<void>
+  commit: (options?: ProviderCommit) => Promise<string | undefined>
   verifyIndex: () => Promise<void>
 }
 
@@ -429,9 +494,11 @@ export class ProviderService {
         const commit = async (options: ProviderCommit = {}) => {
           assertSupportedSchema(index, CURRENT_PROVIDER_INDEX_SCHEMA_VERSION)
           const contents = Buffer.from(stringifyJsonUpdate(index, snapshot.raw) + '\n')
-          await this.commitSelection(root, { filePath, previous: snapshot.raw, contents }, options, signal)
+          const update = { filePath, previous: snapshot.raw, contents, beforePublish: options.beforePublish }
+          const committedModelId = await this.commitSelection(root, update, options, signal)
           published = true
           options.onCommitted?.()
+          return committedModelId
         }
         // An older client may switch providers while the picker waits for settings.
         const verifyIndex = async () => {
@@ -458,17 +525,20 @@ export class ProviderService {
   private async commitSelection(
     root: string,
     index: JsonFileUpdate,
-    { provider, officialModels, selectMain }: ProviderCommit,
+    options: ProviderCommit,
     signal?: AbortSignal,
-  ): Promise<void> {
+  ): Promise<string | undefined> {
+    const { provider, officialModels, selectMain, selectedModelId } = options
     let committed = false
-    const commit = async (managed?: JsonFileUpdate) => {
+    let committedModelId: string | undefined
+    const commit = async (managed?: JsonFileUpdate, managedModelId?: string) => {
       const publish = async (user?: JsonFileUpdate) => {
         if (this.getConfigDir() !== root) throw ApiError.conflict('Provider storage changed. Reload before retrying.')
         await commitProviderSettings(root, index, managed, user, signal)
         committed = true
+        committedModelId = officialModels && selectMain ? selectedModelId ?? officialModels.main : managedModelId
       }
-      if (officialModels) return this.settingsService.updateOfficialModelMapping(officialModels, selectMain, publish)
+      if (officialModels) return this.settingsService.updateOfficialModelMapping(officialModels, selectMain, publish, selectedModelId)
       await publish()
     }
 
@@ -477,12 +547,12 @@ export class ProviderService {
     await assertJsonFileUnchanged(index.filePath, index.previous)
     if (provider === null) clearingProviderAt = index.filePath
     try {
-      if (provider === undefined) await commit()
-      else await this.syncToSettings(provider, commit, selectMain)
+      if (provider === undefined && !options.changes?.length) await commit()
+      else await this.syncToSettings(provider, commit, options)
     } catch (error) {
       if (committed) {
         console.warn('[provider] The provider change committed, but releasing a settings lease failed.')
-        return
+        return committedModelId
       }
       signal?.throwIfAborted()
       if (error instanceof ApiError) throw error
@@ -490,6 +560,7 @@ export class ProviderService {
     } finally {
       clearingProviderAt = undefined
     }
+    return committedModelId
   }
 
   async getManagedSettings(): Promise<Record<string, unknown>> {
@@ -544,23 +615,24 @@ export class ProviderService {
     }, undefined, commitProvider)
   }
 
-  async setCurrentModel(id: string, expectedId?: string | null): Promise<void> {
+  async setCurrentModel(id: string, expectedId?: string | null, beforePublish?: () => void): Promise<void> {
     const selection = modelSelection(id)
     const activeId = expectedId === undefined ? (await this.listProviders()).activeId : expectedId
-    await this.updateCurrentModel(activeId, selection, attributionHeaderEnvForModel(selection.model))
+    await this.updateCurrentModel(activeId, selection, attributionHeaderEnvForModel(selection.model), beforePublish)
   }
 
   async updateCurrentModel(
     expectedId: string | null,
     settings: Record<string, unknown>,
     envPatch: Record<string, string>,
+    beforePublish?: () => void,
   ): Promise<void> {
     let committed = false
     try {
       await this.withProviderWrite(async ({ index, verifyIndex }) => {
         if (index.activeId !== expectedId) throw ApiError.conflict('The active provider changed. Select the model again.')
         const publish: CommitJsonUpdate = async update => {
-          await replaceSnapshot(update, undefined, verifyIndex)
+          await replaceSnapshot({ ...update, beforePublish }, undefined, verifyIndex)
           committed = true
         }
         if (expectedId) return this.updateManagedSettings(settings, envPatch, publish)
@@ -817,9 +889,21 @@ export class ProviderService {
     })
   }
 
-  async addProvider(input: ProviderDraft, signal?: AbortSignal): Promise<SavedProvider> {
-    const [provider] = await this.importProviders([input], signal)
-    return provider!
+  async addProvider(input: ProviderCreate, signal?: AbortSignal, changes?: ProviderSettingsChange[]): Promise<SavedProvider> {
+    return (await this.addProviderWithReceipt(input, signal, changes)).provider
+  }
+
+  async addProviderWithReceipt(input: ProviderCreate, signal?: AbortSignal, changes?: ProviderSettingsChange[]) {
+    return this.withProviderWrite(async ({ index, commit }) => {
+      const provider = appendProvider(index, input)
+      if (input.activateOnSave) activateSavedProvider(index, provider)
+      const committedModelId = await commit({
+        provider: input.activateOnSave ? provider : undefined,
+        selectMain: input.activateOnSave,
+        changes,
+      })
+      return { provider, committedModelId }
+    }, signal)
   }
 
   /**
@@ -829,28 +913,48 @@ export class ProviderService {
    * failure cannot leave half the batch behind. The persisted shape is identical
    * to addProvider, so no storage migration is involved.
    */
-  async importProviders(inputs: ProviderDraft[], signal?: AbortSignal): Promise<SavedProvider[]> {
+  async importProviders(
+    inputs: ProviderDraft[],
+    signal?: AbortSignal,
+    options: { skipExistingNames?: boolean; isCurrent?: () => boolean } = {},
+  ): Promise<SavedProvider[]> {
     if (inputs.length === 0) return []
 
     return this.withProviderWrite(async ({ index, commit }) => {
+      const beforePublish = () => {
+        if (options.isCurrent?.() === false) throw ApiError.conflict('Provider import target changed.')
+      }
+      beforePublish()
+      // The remote preview can predate a local edit. Reserve names only after
+      // acquiring the index lease, including entries accepted in this batch.
+      const names = options.skipExistingNames
+        ? new Set(index.providers.map(provider => provider.name.trim()))
+        : undefined
       const imported: SavedProvider[] = []
       for (const input of inputs) {
-        const provider = buildSavedProvider(input)
-        index.providerOrder = appendNewProviderToOrder(index.providerOrder, provider.id, index.providers)
-        index.providers.push(provider)
+        if (names?.has(input.name.trim())) continue
+        const provider = appendProvider(index, input)
+        names?.add(provider.name.trim())
         imported.push(provider)
       }
 
-      await commit()
+      if (imported.length) await commit({ beforePublish })
       return imported
     }, signal)
   }
 
-  async updateProvider(id: string, input: UpdateProviderInput, signal?: AbortSignal): Promise<SavedProvider> {
+  async updateProvider(id: string, input: ProviderEdit, signal?: AbortSignal): Promise<SavedProvider> {
+    return (await this.updateProviderWithReceipt(id, input, signal)).provider
+  }
+
+  async updateProviderWithReceipt(id: string, input: ProviderEdit, signal?: AbortSignal, changes?: ProviderSettingsChange[]) {
     return this.withProviderWrite(async ({ index, commit }) => {
       const idx = index.providers.findIndex((p) => p.id === id)
       const existing = index.providers[idx]
       if (!existing) throw ApiError.notFound(`Provider not found: ${id}`)
+      if (input.expectedRevision !== undefined && providerEditRevision(existing) !== input.expectedRevision) {
+        throw ApiError.conflict('This provider changed while editing. Reload it before saving.')
+      }
       if (existing.credentialSource?.kind === 'echoflowsihub-app-oauth') {
         throw ApiError.badRequest('Manage EchoFlow SiHub through account authorization')
       }
@@ -915,10 +1019,18 @@ export class ProviderService {
         delete updated.imageGeneration
       }
 
+      // Only the provider that already owned the preview may remove omitted fields.
+      const editingActive = index.activeId === id
+      if (input.activateOnSave) activateSavedProvider(index, updated)
       index.providers[idx] = updated
-      await commit({
+      const previousMain = resolveProviderSlotModelId(existing, 'main')
+      const mainChanged = previousMain !== resolveProviderSlotModelId(updated, 'main')
+      const committedModelId = await commit({
         provider: index.activeId === id ? updated : undefined,
-        selectMain: existing.models.main !== updated.models.main,
+        changes,
+        editingActive,
+        selectMain: input.activateOnSave || (mainChanged && existing.models.main !== updated.models.main),
+        followMainFrom: mainChanged ? previousMain : undefined,
         onCommitted: () => {
           if ((existing.apiKey && !updated.apiKey) ||
               existing.credentialSource?.kind !== updated.credentialSource?.kind ||
@@ -933,7 +1045,7 @@ export class ProviderService {
         },
       })
 
-      return updated
+      return { provider: updated, committedModelId }
     }, signal)
   }
 
@@ -993,7 +1105,7 @@ export class ProviderService {
 
   // --- Activation ---
 
-  async activateProvider(id: string, signal?: AbortSignal): Promise<void> {
+  async activateProvider(id: string, signal?: AbortSignal, selectedModelId?: string): Promise<string | undefined> {
     return this.withProviderWrite(async ({ index, commit }) => {
       const provider = isOpenAIOfficialProviderId(id)
         ? {
@@ -1017,9 +1129,10 @@ export class ProviderService {
       index.activeId = id
       const officialAccount = provider.runtimeKind === 'openai_oauth' ||
         provider.runtimeKind === 'grok_oauth' || provider.runtimeKind === 'deepseek_oauth'
-      await commit({
+      return commit({
         provider: !officialAccount && provider.presetId === 'official' ? null : provider,
         selectMain: switching || officialAccount,
+        selectedModelId,
       })
     }, signal)
   }
@@ -1032,7 +1145,11 @@ export class ProviderService {
    * are written back to them, so every session, settings sync and Agent route
    * built from the saved provider sees the same limits.
    */
-  async getMagpieState(options?: { force?: boolean; providerId?: string }): Promise<{ status: MagpieStatus; models: MagpieModel[] | null }> {
+  async getMagpieState(options?: { force?: boolean; providerId?: string }): Promise<{
+    status: MagpieStatus
+    models: MagpieModel[] | null
+    catalogUpdate?: CatalogUpdate
+  }> {
     const index = await this.readIndex()
     const saved = index.providers.filter(isMagpieProvider)
     const target = options?.providerId
@@ -1056,15 +1173,15 @@ export class ProviderService {
       status = await probeMagpie({ baseUrl: discovered })
     }
     const models = status.running ? await fetchMagpieModels(status.baseUrl, { force: options?.force, apiKey }) : null
-    if (status.running && target) {
-      await this.syncMagpieProvider(target, status.baseUrl, models)
-    }
+    const catalogUpdate = status.running && target
+      ? await this.syncMagpieProvider(target, status.baseUrl, models)
+      : undefined
     if (status.running) {
       // Best-effort branding for Magpie's Agents list, Usage and Routing cards;
       // failures never block Magpie model discovery or session startup.
       void ensureMagpieAgentPlugin().catch(() => {})
     }
-    return { status, models }
+    return { status, models, ...(options?.providerId && catalogUpdate && { catalogUpdate }) }
   }
 
   /** Before a Magpie session starts, so it launches with the current catalog's limits. */
@@ -1079,7 +1196,9 @@ export class ProviderService {
     }
   }
 
-  private async syncMagpieProvider(target: SavedProvider, baseUrl: string, models: MagpieModel[] | null): Promise<void> {
+  private async syncMagpieProvider(
+    target: SavedProvider, baseUrl: string, models: MagpieModel[] | null,
+  ): Promise<CatalogUpdate | undefined> {
     return this.withProviderWrite(async ({ index, commit }) => {
       const position = index.providers.findIndex(provider => provider.id === target.id)
       // An external editor may have changed the endpoint or limits during the probe.
@@ -1096,16 +1215,25 @@ export class ProviderService {
       if (JSON.stringify(next) === JSON.stringify(target)) return
       index.providers[position] = next
       await commit({ provider: next.id === index.activeId ? next : undefined })
+      // Reading back reorders optional fields such as proxy after the new limits.
+      return {
+        previousRevision: providerEditRevision(target),
+        editRevision: providerEditRevision(normalizeSavedProvider(next)),
+      }
     })
   }
 
-  async activateOfficial(signal?: AbortSignal): Promise<void> {
+  async activateOfficial(signal?: AbortSignal, selectedModelId?: string, expectedId?: string): Promise<string | undefined> {
     return this.withProviderWrite(async ({ index, commit }) => {
+      if (expectedId !== undefined && index.activeId !== expectedId) {
+        throw ApiError.conflict('The active provider changed before fallback.')
+      }
       index.activeId = null
-      await commit({
+      return commit({
         provider: null,
         officialModels: this.resolveOfficialProviderModels(index, CLAUDE_OFFICIAL_PROVIDER_ID),
         selectMain: true,
+        selectedModelId,
       })
     }, signal)
   }
@@ -1278,8 +1406,15 @@ export class ProviderService {
     }
   }
 
-  private async syncToSettings(provider: SavedProvider | null, commit: CommitJsonUpdate, selectMain = false): Promise<void> {
-    await this.managedSettingsService.updateSettings((settings) => {
+  private async syncToSettings(
+    provider: SavedProvider | null | undefined,
+    commit: (update: JsonFileUpdate, selectedModelId?: string) => Promise<void>,
+    { selectMain, followMainFrom, selectedModelId: requested, changes, editingActive = false }: ProviderCommit,
+  ): Promise<void> {
+    let selectedModelId: string | undefined
+    await this.managedSettingsService.updateSettings(current => {
+      const settings = changes?.length ? applySettingsChanges(current, changes, editingActive) : current
+      if (provider === undefined) return { settings, result: undefined }
       const cleanedEnv = { ...providerEnvForWrite(settings.env) }
 
       for (const key of getManagedEnvKeys()) {
@@ -1290,7 +1425,15 @@ export class ProviderService {
       // persisted settings that outlive the authenticated catalog cache.
       delete providerEnv[GROK_MODEL_CATALOG_ENV_KEY]
 
-      const selection = selectMain && provider ? modelSelection(provider.models.main) : undefined
+      // Only a pick still following the main slot should track a tier-only
+      // change. Read the effective pick while holding the settings lease.
+      const currentModel = typeof settings.model === 'string' ? settings.model : undefined
+      const currentId = settings.modelContext ? `${currentModel}:${settings.modelContext}` : currentModel
+      const followMain = followMainFrom !== undefined && (!currentModel || currentId === followMainFrom)
+      selectedModelId = provider
+        ? requested ?? (selectMain || followMain ? providerEnv.ANTHROPIC_MODEL : undefined)
+        : undefined
+      const selection = selectedModelId !== undefined ? modelSelection(selectedModelId) : undefined
       const model = selection ? selection.model : settings.model
       const env = {
         ...cleanedEnv,
@@ -1305,7 +1448,7 @@ export class ProviderService {
         },
         result: undefined,
       }
-    }, undefined, commit)
+    }, undefined, update => commit(update, selectedModelId))
   }
 
   // --- Auth status ---
