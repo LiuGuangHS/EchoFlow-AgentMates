@@ -85,7 +85,7 @@ function LoginRow({ bridge, connection, provider }: Props & { provider: RemoteLo
       {link && phase === 'paste' && (
         <div className="grid w-full min-w-0 gap-2 text-sm">
           <CopyButton text={link.authorizeUrl} label={t('settings.chatgptOfficialLogin.copyAuthorizeUrl')}
-            copiedLabel={t('common.copied')} className="justify-self-start underline focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]" />
+            copiedLabel={t('common.copied')} failedLabel={t('common.copyFailed')} className="justify-self-start underline focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]" />
           <Input label={t('remoteHost.pasteCallback')} type="password" autoComplete="off" maxLength={16384}
             value={value} onChange={event => setValue(event.target.value)}
             error={invalid ? t('remoteHost.invalidCallback') : undefined}

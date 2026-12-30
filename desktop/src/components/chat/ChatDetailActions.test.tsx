@@ -8,6 +8,7 @@ import { CodeViewer } from '@/components/chat/CodeViewer'
 import { DiffViewer } from '@/components/chat/DiffViewer'
 import { ToolCallBlock } from '@/components/chat/ToolCallBlock'
 import { ToolResultBlock } from '@/components/chat/ToolResultBlock'
+import { MessageActionBar } from './MessageActionBar'
 
 vi.mock('@/lib/clipboard', () => ({ copyTextToClipboard: vi.fn(async () => true) }))
 
@@ -47,6 +48,25 @@ it.each(['src/example.ts', '/项目/源 代码/示例.ts', 'C:\\Work Space\\示�
     expect(vi.mocked(copyTextToClipboard).mock.calls).toEqual([[filePath], [filePath]])
   },
 )
+
+it('shows a localized failure and retry in place in both the code block and the message bar', async () => {
+  useSettingsStore.setState({ locale: 'zh' })
+  render(<><CodeViewer code="hello" /><MessageActionBar copyText="message" copyLabel="复制消息" /></>)
+  for (const name of ['复制', '复制消息']) {
+    const button = screen.getByRole('button', { name })
+    const classes = button.className
+    vi.mocked(copyTextToClipboard).mockResolvedValueOnce(false)
+    await act(async () => { fireEvent.click(button) })
+    expect(button).toHaveAccessibleName(name)
+    expect(button).toHaveAccessibleDescription('复制失败。')
+    expect(button).toHaveAttribute('title', '复制失败。')
+    expect(button.querySelector('svg.lucide-circle-alert')).toBeVisible()
+    expect(button.className).toBe(classes)
+    await act(async () => { fireEvent.click(button) })
+    expect(button).toHaveAccessibleName('已复制')
+    expect(button.className).toBe(classes)
+  }
+})
 
 it('shares tool expansion across header, footer and virtual row remounts', () => {
   useSettingsStore.setState({ locale: 'en' })

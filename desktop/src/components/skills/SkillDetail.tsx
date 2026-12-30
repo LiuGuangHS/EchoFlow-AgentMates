@@ -194,6 +194,7 @@ export function SkillDetail({ embedded = false }: { embedded?: boolean }) {
         text={selectedSkill.skillRoot}
         label={t('openWith.copyPath')}
         copiedLabel={t('common.copied')}
+        failedLabel={t('common.copyFailed')}
         className="min-h-6 self-start underline focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]"
       />
       <Button

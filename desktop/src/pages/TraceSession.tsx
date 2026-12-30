@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowLeft,
   CheckCircle2,
+  CircleAlert,
   Copy,
   ExternalLink,
   RadioTower,
@@ -586,8 +587,10 @@ function TraceHeader({
             text={sessionId}
             label={t('trace.copySessionId')}
             copiedLabel={t('common.copied')}
+            failedLabel={t('common.copyFailed')}
             displayLabel={<Copy size={16} strokeWidth={2} />}
             displayCopiedLabel={<CheckCircle2 size={16} strokeWidth={2} />}
+            displayFailedLabel={<CircleAlert size={16} strokeWidth={2} aria-hidden="true" />}
             // Mirrors IconButton size="md" tone="secondary" bordered, so this
             // sits flush with the two IconButtons beside it. CopyButton owns its
             // own copied/reset state, so it cannot be swapped for IconButton.

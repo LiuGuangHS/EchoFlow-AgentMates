@@ -1,6 +1,7 @@
-import { Check, Copy, GitFork, Pencil } from 'lucide-react'
+import { Check, CircleAlert, Copy, GitFork, Pencil } from 'lucide-react'
 import { useId, type ReactNode } from 'react'
 import { useSettingsStore } from '../../stores/settingsStore'
+import { translate } from '../../i18n'
 import { formatExactMessageTimestamp, formatMessageHoverTime } from '../../lib/formatMessageTimestamp'
 import { CopyButton } from '@/components/ui/CopyButton'
 import { IconButton } from '@/components/ui/IconButton'
@@ -108,8 +109,11 @@ export function MessageActionBar({
           <CopyButton
             text={copyText!}
             label={copyLabel}
+            copiedLabel={translate(locale, 'common.copied')}
+            failedLabel={translate(locale, 'common.copyFailed')}
             displayLabel={<Copy size={ICON_SIZE} strokeWidth={ICON_STROKE} aria-hidden="true" />}
             displayCopiedLabel={<Check size={ICON_SIZE} strokeWidth={ICON_STROKE} aria-hidden="true" />}
+            displayFailedLabel={<CircleAlert size={ICON_SIZE} strokeWidth={ICON_STROKE} aria-hidden="true" />}
             onPointerUp={(event) => event.currentTarget.blur()}
             className={ACTION_CHIP_CLASS}
           />

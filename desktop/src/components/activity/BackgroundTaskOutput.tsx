@@ -91,7 +91,7 @@ function OutputReader({ sessionId, taskId, toolUseId, running }: Props) {
       <Button size="sm" variant="secondary" disabled={busy} onClick={() => { follow.current = true; setPage({}) }}>
         {t('workspace.review.refresh')}
       </Button>
-      {text && <CopyButton text={text} label={t('common.copy')} copiedLabel={t('common.copied')} />}
+      {text && <CopyButton text={text} label={t('common.copy')} copiedLabel={t('common.copied')} failedLabel={t('common.copyFailed')} />}
       {output?.truncated && <span role="status">{t('trace.truncatedShort')} · {output.totalBytes} B</span>}
       {!!output?.startOffset && output.truncated && <Button size="sm" variant="secondary" disabled={busy}
         onClick={() => { follow.current = false; setPage({ before: output.startOffset }) }}>

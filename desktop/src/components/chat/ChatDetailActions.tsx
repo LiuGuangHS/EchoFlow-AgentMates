@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react'
-import { CircleCheck, Copy } from 'lucide-react'
+import { CircleAlert, CircleCheck, Copy } from 'lucide-react'
 import { Button } from '@/components/ui/Button'
 import { CopyButton } from '@/components/ui/CopyButton'
 import { useTranslation } from '@/i18n'
@@ -13,8 +13,10 @@ export function DetailCopyButton({ text, label }: { text: string; label?: string
       text={text}
       label={copy}
       copiedLabel={copied}
+      failedLabel={t('common.copyFailed')}
       displayLabel={<><Copy size={12} strokeWidth={1.75} aria-hidden="true" />{copy}</>}
       displayCopiedLabel={<><CircleCheck size={12} strokeWidth={1.75} aria-hidden="true" />{copied}</>}
+      displayFailedLabel={<><CircleAlert size={12} strokeWidth={1.75} aria-hidden="true" />{copy}</>}
       className="inline-flex h-6 shrink-0 items-center gap-1 rounded-[var(--radius-sm)] px-1.5 text-xs font-medium text-[var(--color-text-secondary)] transition-colors hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]"
     />
   )

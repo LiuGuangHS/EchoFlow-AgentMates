@@ -1398,8 +1398,10 @@ function ReviewFileSection({
             text={file.path}
             label={t('openWith.copyPath')}
             copiedLabel={t('common.copied')}
+            failedLabel={t('common.copyFailed')}
             displayLabel={<Copy size={14} strokeWidth={1.75} aria-hidden="true" />}
             displayCopiedLabel={<Check size={14} strokeWidth={1.75} aria-hidden="true" />}
+            displayFailedLabel={<CircleAlert size={14} strokeWidth={1.75} aria-hidden="true" />}
             className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-[var(--radius-sm)] text-[var(--color-text-tertiary)] transition-colors hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]"
           />
           <IconButton

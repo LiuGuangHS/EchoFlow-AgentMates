@@ -100,6 +100,7 @@ function TextBlock({ text }: { text: string }) {
         text={text}
         label={t('common.copy')}
         copiedLabel={t('common.copied')}
+        failedLabel={t('common.copyFailed')}
         className="absolute right-2 top-2 rounded-[var(--radius-sm)] border border-[var(--color-border)] bg-[var(--color-surface)] px-2 py-0.5 text-[11px] text-[var(--color-text-tertiary)] transition-colors hover:text-[var(--color-text-primary)]"
       />
     </div>

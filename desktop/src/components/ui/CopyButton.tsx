@@ -1,12 +1,14 @@
-import { useEffect, useState, type PointerEventHandler, type ReactNode } from 'react'
+import { useLayoutEffect, useRef, useState, type PointerEventHandler, type ReactNode } from 'react'
 import { copyTextToClipboard } from '@/lib/clipboard'
 
 type Props = {
   text: string
   label?: string
   copiedLabel?: string
+  failedLabel?: string
   displayLabel?: ReactNode
   displayCopiedLabel?: ReactNode
+  displayFailedLabel?: ReactNode
   className?: string
   onPointerUp?: PointerEventHandler<HTMLButtonElement>
 }
@@ -15,36 +17,41 @@ export function CopyButton({
   text,
   label = 'Copy',
   copiedLabel = 'Copied',
+  failedLabel = 'Copy failed.',
   displayLabel,
   displayCopiedLabel,
+  displayFailedLabel,
   className = '',
   onPointerUp,
 }: Props) {
-  const [copied, setCopied] = useState(false)
+  const [status, setStatus] = useState<'idle' | 'copied' | 'failed'>('idle')
+  const attempt = useRef(0)
+  const timer = useRef<number | undefined>(undefined)
 
-  useEffect(() => {
-    if (!copied) return
-    const timer = window.setTimeout(() => setCopied(false), 1500)
-    return () => window.clearTimeout(timer)
-  }, [copied])
+  useLayoutEffect(() => {
+    setStatus('idle')
+    return () => {
+      attempt.current++
+      window.clearTimeout(timer.current)
+    }
+  }, [text])
 
   const handleCopy = async () => {
-    try {
-      const ok = await copyTextToClipboard(text)
-      if (!ok) {
-        setCopied(false)
-        return
-      }
-      setCopied(true)
-    } catch {
-      setCopied(false)
-    }
+    const current = ++attempt.current
+    const copied = await copyTextToClipboard(text).catch(() => false)
+    if (attempt.current !== current) return
+    window.clearTimeout(timer.current)
+    setStatus(copied ? 'copied' : 'failed')
+    timer.current = window.setTimeout(() => setStatus('idle'), 1500)
   }
 
-  const currentLabel = copied ? copiedLabel : label
-  const buttonText = copied
-    ? (displayCopiedLabel ?? copiedLabel)
-    : (displayLabel ?? label)
+  const currentLabel = status === 'copied' ? copiedLabel : label
+  const failure = status === 'failed' ? failedLabel : undefined
+  const buttonText = {
+    idle: displayLabel ?? label,
+    copied: displayCopiedLabel ?? copiedLabel,
+    failed: displayFailedLabel ?? failedLabel,
+  }
 
   return (
     <button
@@ -53,9 +60,10 @@ export function CopyButton({
       onPointerUp={onPointerUp}
       className={className}
       aria-label={currentLabel}
-      title={currentLabel}
+      aria-description={failure}
+      title={failure ?? currentLabel}
     >
-      {buttonText}
+      {buttonText[status]}
     </button>
   )
 }

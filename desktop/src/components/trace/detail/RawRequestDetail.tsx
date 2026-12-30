@@ -339,6 +339,7 @@ export function RawRequestDetail({
               text={parsed.request.system}
               label={t('common.copy')}
               copiedLabel={t('common.copied')}
+              failedLabel={t('common.copyFailed')}
               className="inline-flex h-[22px] items-center gap-1 rounded-[var(--radius-xs)] px-1.5 text-[11px] text-[var(--color-text-tertiary)] transition-colors hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)]"
             />
           }

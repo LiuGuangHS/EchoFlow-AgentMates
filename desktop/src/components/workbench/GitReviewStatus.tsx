@@ -115,6 +115,7 @@ function PullRequestStatus({ pr, head, summaryOnly }: { pr: GitPrStatus & { chec
               className="py-1 underline focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]"
               label={t('workspace.review.git.copyTask')}
               copiedLabel={t('common.copied')}
+              failedLabel={t('common.copyFailed')}
               text={t('workspace.review.git.task', { number: pr.number, sha: head.headSha ?? '' })}
             />
           )}

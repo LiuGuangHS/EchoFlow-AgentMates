@@ -24,7 +24,7 @@ export function DetailSection({ title, actions, children }: { title: string; act
 
 export function CopyAction({ text }: { text: string }) {
   const t = useTranslation()
-  return <CopyButton text={text} label={t('trajectory.detail.copy')} copiedLabel={t('common.copied')} className={COPY_CLASS} />
+  return <CopyButton text={text} label={t('trajectory.detail.copy')} copiedLabel={t('common.copied')} failedLabel={t('common.copyFailed')} className={COPY_CLASS} />
 }
 
 /** Grows with its text; the detail panel is the one scroll container. */
