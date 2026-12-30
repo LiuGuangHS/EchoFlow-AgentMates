@@ -14,6 +14,7 @@ export type ApiRequestContext = {
   remoteHostAccess?: import('./api/remoteHost.js').RemoteHostAccess
   remoteHostApi?: (request: Request, url: URL, context: ApiRequestContext) => Promise<Response>
   mobileUpdateAccess?: import('./api/mobileUpdate.js').MobileUpdateAccess
+  workspaceHandoff?: import('./services/workspaceHandoff.js').WorkspaceHandoffService
   browserAccess?: import('./api/sessionWorkspaceBrowser.js').BrowserAccess
 }
 // `nextPromptSuggestionsEnabled` is readable so a remote desktop-class browser,

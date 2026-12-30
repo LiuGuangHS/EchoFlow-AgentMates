@@ -41,6 +41,143 @@ const permissionPayload = JSON.stringify({
   request: { subtype: 'can_use_tool', tool_name: 'Read', input: { file_path: '/fixture' } },
 })
 
+function answerInstance(service: ConversationService, instance: string) {
+  return service.respondToPermission(
+    'session-1', 'req-1', true, undefined, undefined, undefined, undefined, false, undefined, instance,
+  )
+}
+
+function installWorker(service: ConversationService, id: string, send: (line: string) => number | void) {
+  ;(service as any).sessions.set(id, {
+    teamWorker: { parentSessionId: 'session-1', teamName: id, name: 'sam' },
+    sdkSocket: { send },
+    pendingPermissionRequests: new Map(),
+    pendingOutbound: [],
+    outputCallbacks: [],
+    sdkMessages: [],
+  })
+}
+
+test('approval instance comes from the server and survives reconnect and UUID replay', () => {
+  const { service, session } = createPendingService(() => 1)
+  session.pendingPermissionRequests.clear()
+  const requests: string[] = []
+  service.onOutput('session-1', frame => requests.push(frame.request.request_instance_id))
+  const frame = JSON.parse(permissionPayload)
+  frame.uuid = 'same-frame'
+  frame.request.request_instance_id = 'sdk-value'
+  let admitted: string | undefined
+  service.handleSdkPayload('session-1', JSON.stringify(frame), {
+    canAcceptPermissionRequest(message) {
+      admitted = message.request.request_instance_id
+      return true
+    },
+  })
+  service.detachSdkConnection('session-1', session.sdkSocket!)
+  service.attachSdkConnection('session-1', { send: () => 1 })
+  service.handleSdkPayload('session-1', JSON.stringify(frame))
+  expect(admitted).toBeString()
+  expect(admitted).not.toBe('sdk-value')
+  expect(requests).toEqual([admitted])
+  expect(service.getPendingPermissionRequests('session-1', true)[0]?.requestInstanceId).toBe(admitted)
+  expect(service.getPendingPermissionRequests('session-1')[0]).not.toHaveProperty('requestInstanceId')
+  expect(service.getPendingPermissionToolName('session-1', 'req-1', 'sdk-value')).toBeUndefined()
+  expect(service.getPendingPermissionToolName('session-1', 'req-1', admitted)).toBe('Read')
+})
+
+test.each(['prompt', 'process'])('approval instance rejects an old decision after replacing the %s', change => {
+  const sent: string[] = []
+  const { service, session } = createPendingService(line => sent.push(line))
+  const ask = () => {
+    service.handleSdkPayload('session-1', permissionPayload)
+    return service.getPendingPermissionRequests('session-1', true)[0]!.requestInstanceId!
+  }
+  const first = ask()
+  if (change === 'process') {
+    ;(service as any).sessions.set('session-1', { ...session, pendingPermissionRequests: new Map() })
+    expect(answerInstance(service, first)).toBe(false)
+  }
+  const current = ask()
+  expect(current).toBeString()
+  expect(current).not.toBe(first)
+  expect(answerInstance(service, first)).toBe(false)
+  expect(sent).toEqual([])
+  expect(service.getPendingPermissionToolName('session-1', 'req-1', first)).toBeUndefined()
+  expect(service.hasPendingPermissionRequest('session-1', 'req-1')).toBe(true)
+  expect(answerInstance(service, current)).toBe(true)
+  expect(answerInstance(service, current)).toBe(false)
+  expect(service.hasPendingPermissionRequest('session-1', 'req-1')).toBe(false)
+  expect(sent).toHaveLength(1)
+  expect(JSON.parse(sent[0]!).response.request_id).toBe('req-1')
+})
+
+test('approval instance keeps worker identity on countdowns and ignores stale activity', async () => {
+  const sent: string[] = []
+  const { service, session } = createPendingService()
+  session.pendingPermissionRequests.clear()
+  const frames: Array<{ agent_id: string; request_instance_id: string }> = []
+  service.onOutput('session-1', frame => frames.push(frame.request))
+  const settings = spyOn(SettingsService.prototype, 'getUserSettings')
+    .mockResolvedValue({ autoQuestion: { enabled: true, timeoutMinutes: 1 } } as never)
+  try {
+    for (const worker of ['alpha', 'beta']) {
+      installWorker(service, worker, () => sent.push(worker))
+      service.handleSdkPayload(worker, JSON.stringify({
+        type: 'control_request', request_id: worker,
+        request: { subtype: 'can_use_tool', tool_name: 'AskUserQuestion', input: {}, agent_id: 'wrong' },
+      }))
+    }
+    await Promise.resolve()
+    const [alpha, beta] = service.getPendingPermissionRequests('session-1', true)
+    expect(alpha?.requestInstanceId).not.toBe(beta?.requestInstanceId)
+    service.cancelAutoQuestionAnswer('session-1', 'beta', alpha!.requestInstanceId)
+    expect(service.getPendingPermissionRequests('beta')[0]?.autoAnswerDeadline).toBeNumber()
+    service.cancelAutoQuestionAnswer('session-1', 'beta', beta!.requestInstanceId)
+    expect(service.getPendingPermissionRequests('beta')[0]?.autoAnswerDeadline).toBeNull()
+    expect(frames.map(frame => frame.agent_id)).toEqual(['sam@alpha', 'sam@beta', 'sam@alpha', 'sam@beta', 'sam@beta'])
+    for (const frame of frames) {
+      const row = frame.agent_id === 'sam@alpha' ? alpha : beta
+      expect(frame.request_instance_id).toBe(row?.requestInstanceId)
+    }
+    expect(service.respondToPermission('session-1', 'beta', false)).toBe(true)
+    expect(sent).toEqual(['beta'])
+  } finally {
+    settings.mockRestore()
+    for (const holder of service['sessions'].values()) service['clearSessionAutoAnswerWaits'](holder)
+  }
+})
+
+test('approval countdown cannot follow a synchronous worker cancellation to the lead or start a timer', async () => {
+  const { service, session } = createPendingService()
+  session.pendingPermissionRequests.clear()
+  installWorker(service, 'worker', () => 1)
+  const worker = service['sessions'].get('worker')!
+  const observed: string[] = []
+  service.onOutput('session-1', frame => observed.push(frame.type))
+  service.onOutput('worker', frame => {
+    if (typeof frame.request?.auto_answer_deadline === 'number') {
+      service.handleSdkPayload('worker', JSON.stringify({ type: 'control_cancel_request', request_id: 'req-1' }))
+    }
+  })
+  const settings = spyOn(SettingsService.prototype, 'getUserSettings')
+    .mockResolvedValue({ autoQuestion: { enabled: true, timeoutMinutes: 1 } } as never)
+  let question: ReturnType<typeof worker.pendingPermissionRequests.get>
+  try {
+    service.handleSdkPayload('worker', JSON.stringify({
+      type: 'control_request', request_id: 'req-1',
+      request: { subtype: 'can_use_tool', tool_name: 'AskUserQuestion', input: {} },
+    }))
+    question = worker.pendingPermissionRequests.get('req-1')
+    await Promise.resolve()
+    expect(observed).toEqual(['control_request', 'control_cancel_request'])
+    expect(question!.autoAnswerTimer).toBeUndefined()
+    expect(service.getPendingPermissionRequests('session-1')).toEqual([])
+  } finally {
+    settings.mockRestore()
+    service['clearAutoAnswerWait'](question)
+  }
+})
+
 test('a model change cannot cross an SDK reattachment while waiting to write', async () => {
   const sent: string[] = []
   const { service, session } = createPendingService(line => sent.push(line))
@@ -153,6 +290,93 @@ test('successful responses clear pending and cannot be replayed or submitted aga
   expect(sent).toHaveLength(1)
 })
 
+test('approval continuity invalidates the old prompt before aborting its countdown', () => {
+  const sent: string[] = []
+  const { service, request } = createPendingService(line => sent.push(line))
+  const controller = new AbortController()
+  Object.assign(request, { toolName: 'AskUserQuestion', requestInstanceId: 'old', autoAnswerAbortController: controller })
+  controller.signal.addEventListener('abort', () => { answerInstance(service, 'old') })
+  service.handleSdkPayload('session-1', permissionPayload)
+  expect(controller.signal.aborted).toBe(true)
+  expect(sent).toEqual([])
+  expect(service.respondToPermission('session-1', 'req-1', false)).toBe(true)
+  expect(sent).toHaveLength(1)
+})
+
+test('approval activity cannot publish a stale deadline after an abort listener replaces the prompt', () => {
+  const { service, request } = createPendingService()
+  const controller = new AbortController()
+  Object.assign(request, { toolName: 'AskUserQuestion', requestInstanceId: 'old', autoAnswerAbortController: controller })
+  controller.signal.addEventListener('abort', () => service.handleSdkPayload('session-1', permissionPayload))
+  const observed: string[] = []
+  service.onOutput('session-1', frame => observed.push(frame.request.tool_name))
+  service.cancelAutoQuestionAnswer('session-1', 'req-1', 'old')
+  expect(observed).toEqual(['Read'])
+  expect(service.getPendingPermissionToolName('session-1', 'req-1')).toBe('Read')
+})
+
+test.each(['abort', 'send'])('approval handoff isolates a replacement installed during %s', phase => {
+  const sent: string[] = []
+  const { service, session, request } = createPendingService(() => {
+    sent.push('original')
+    if (phase === 'send') replace()
+    return -1
+  })
+  function replace() {
+    ;(service as any).sessions.set('session-1', {
+      ...session, pendingPermissionRequests: new Map(), permissionResponseRequestIds: new Set(),
+      sdkSocket: { send: () => sent.push('replacement') },
+    })
+    service.handleSdkPayload('session-1', permissionPayload)
+  }
+  const controller = new AbortController()
+  Object.assign(request, { toolName: 'AskUserQuestion', autoAnswerAbortController: controller })
+  if (phase === 'abort') controller.signal.addEventListener('abort', replace)
+  expect(service.respondToPermission('session-1', 'req-1', true)).toBe(phase === 'send')
+  expect(service.hasPendingPermissionRequest('session-1', 'req-1')).toBe(true)
+  expect(service.isPermissionResponsePending('session-1', 'req-1')).toBe(false)
+  expect(service.respondToPermission('session-1', 'req-1', false)).toBe(true)
+  expect(sent).toEqual(phase === 'send' ? ['original', 'replacement'] : ['replacement'])
+})
+
+test('approval owner cannot redirect a refusal to a replacement installed during admission', () => {
+  const sent: string[] = []
+  const { service, session } = createPendingService(line => sent.push(line))
+  session.pendingPermissionRequests.clear()
+  service.handleSdkPayload('session-1', permissionPayload, {
+    canAcceptPermissionRequest() {
+      ;(service as any).sessions.set('session-1', { ...session, pendingPermissionRequests: new Map() })
+      service.handleSdkPayload('session-1', permissionPayload)
+      return false
+    },
+  })
+  expect(sent).toEqual([])
+  expect(service.respondToPermission('session-1', 'req-1', true)).toBe(true)
+  expect(sent).toHaveLength(1)
+})
+
+test.each(['control_cancel_request', 'control_response'])('approval owner forwards only the server instance for a synchronous %s', type => {
+  const { service, session } = createPendingService()
+  session.pendingPermissionRequests.clear()
+  const terminal = type === 'control_response'
+    ? { type, response: { subtype: 'success', request_id: 'req-1', response: { behavior: 'deny' } } }
+    : { type, request_id: 'req-1' }
+  installWorker(service, 'worker', () => {
+    service.handleSdkPayload('worker', JSON.stringify({ ...terminal, request_instance_id: 'sdk-value' }))
+    return -1
+  })
+  service.handleSdkPayload('worker', permissionPayload)
+  const instance = service.getPendingPermissionRequests('session-1', true)[0]!.requestInstanceId!
+  const observed: unknown[] = []
+  service.onOutput('session-1', frame => observed.push(frame))
+  service.onOutput('worker', frame => observed.push(frame))
+  expect(answerInstance(service, instance)).toBe(false)
+  const expected = { ...terminal, request_instance_id: instance }
+  expect(observed).toEqual([expected, expected])
+  expect(service.hasPendingPermissionRequest('session-1', 'req-1')).toBe(false)
+  expect(service.respondToPermission('worker', 'req-1', false)).toBe(false)
+})
+
 test('a successful SDK send only retires the request it claimed', () => {
   const replacement = { toolName: 'Read', input: { file_path: '/replacement' } }
   let sends = 0
@@ -232,7 +456,9 @@ test('a surviving worker keeps only the unambiguous lead decisions after the lea
   })
   service.handleSdkPayload('worker', permissionPayload)
   service.handleSdkPayload('worker', permissionPayload.replace('req-1', 'unique'))
+  const pending = service.getPendingPermissionRequests('worker', true)
   sessions.delete('session-1')
+  expect(service.getPendingPermissionRequests('session-1', true)).toEqual(pending)
   service.handleSdkPayload('worker', permissionPayload)
   expect(service.respondToPermission('session-1', 'req-1', true)).toBe(false)
   expect(service.respondToPermission('session-1', 'unique', true)).toBe(true)
@@ -341,6 +567,37 @@ test('Stop rejects an unregistered request once without creating replayable pend
 
 test('missing sessions still return false', () => {
   expect(new ConversationService().respondToPermission('missing', 'req-1', true)).toBe(false)
+})
+
+test('approval instance follows an automatic answer to its receipt', async () => {
+  const sent: string[] = []
+  const { service, session, request } = createPendingService(line => sent.push(line))
+  Object.assign(request, {
+    toolName: 'AskUserQuestion', requestInstanceId: 'automatic',
+    input: { questions: [{ question: 'Scope', options: [{ label: 'Local' }, { label: 'Global' }] }] },
+  })
+  const observed: unknown[] = []
+  service.onOutput('session-1', event => observed.push(event))
+  const settings = spyOn(SettingsService.prototype, 'getUserSettings')
+    .mockResolvedValue({ autoQuestion: { enabled: true, timeoutMinutes: 1 } } as never)
+  const history = spyOn(sessionService, 'getSessionHistoryPage').mockResolvedValue({ messages: [{ type: 'user', content: 'Choose local.' }] } as never)
+  const launch = spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue(null)
+  const decision = spyOn(questionDecision, 'decideAutoQuestionAnswers').mockResolvedValue({ Scope: 'Local' })
+  try {
+    await (service as any).autoAnswerQuestion('session-1', session, 'req-1', request)
+    expect(sent).toHaveLength(1)
+    expect(JSON.parse(sent[0]!).response.request_id).toBe('req-1')
+    expect(observed).toEqual([{
+      type: 'control_response', request_instance_id: 'automatic',
+      response: { request_id: 'req-1', response: { behavior: 'allow' } },
+    }])
+    expect(service.hasPendingPermissionRequest('session-1', 'req-1')).toBe(false)
+  } finally {
+    settings.mockRestore()
+    history.mockRestore()
+    launch.mockRestore()
+    decision.mockRestore()
+  }
 })
 
 test.each(['uncertain', 'dropped'])('%s automatic answers retain pending without repeating model decisions or losing their marker', async outcome => {

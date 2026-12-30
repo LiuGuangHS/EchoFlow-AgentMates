@@ -32,6 +32,7 @@ const originalEnv = {
   ECHOFLOW_IMAGE_MODEL: readLegacyProductEnv('IMAGE_MODEL'),
   ECHOFLOW_IMAGE_PROTOCOL: readLegacyProductEnv('IMAGE_PROTOCOL'),
   CLAUDE_CODE_PROVIDER_MAX_OUTPUT_TOKENS: process.env.CLAUDE_CODE_PROVIDER_MAX_OUTPUT_TOKENS,
+  CLAUDE_CODE_PROVIDER_CLIENT_IDENTITY: process.env.CLAUDE_CODE_PROVIDER_CLIENT_IDENTITY,
 }
 
 function restoreEnv(key: keyof typeof originalEnv): void {
@@ -76,6 +77,7 @@ describe('managedEnv', () => {
     deleteEnvWithLegacy(process.env, 'IMAGE_MODEL')
     deleteEnvWithLegacy(process.env, 'IMAGE_PROTOCOL')
     delete process.env.CLAUDE_CODE_PROVIDER_MAX_OUTPUT_TOKENS
+    delete process.env.CLAUDE_CODE_PROVIDER_CLIENT_IDENTITY
   })
 
   afterEach(async () => {
@@ -107,6 +109,7 @@ describe('managedEnv', () => {
     restoreEnv('ECHOFLOW_IMAGE_MODEL')
     restoreEnv('ECHOFLOW_IMAGE_PROTOCOL')
     restoreEnv('CLAUDE_CODE_PROVIDER_MAX_OUTPUT_TOKENS')
+    restoreEnv('CLAUDE_CODE_PROVIDER_CLIENT_IDENTITY')
   })
 
   test.each([applySafeConfigEnvironmentVariables, applyConfigEnvironmentVariables])(
@@ -118,6 +121,21 @@ describe('managedEnv', () => {
       apply()
       expect(process.env.ANTHROPIC_MODEL).toBeUndefined()
       expect(await fs.readFile(file)).toEqual(bytes)
+      const duplicate = '{"env":{},"env":{"ANTHROPIC_MODEL":"shadowed"}}'
+      for (const ambiguous of [
+        Buffer.from(duplicate),
+        Buffer.from('\uFEFF' + duplicate),
+        Buffer.from('\uFEFF' + duplicate, 'utf16le'),
+      ]) {
+        await fs.writeFile(file, ambiguous)
+        apply()
+        expect(process.env.ANTHROPIC_MODEL).toBeUndefined()
+        expect(await fs.readFile(file)).toEqual(ambiguous)
+      }
+      await fs.writeFile(file, '\uFEFF{"env":{"ANTHROPIC_MODEL":"wide"}}', 'utf16le')
+      apply()
+      expect(process.env.ANTHROPIC_MODEL).toBe('wide')
+      delete process.env.ANTHROPIC_MODEL
       await fs.writeFile(file, '\uFEFF{"env":{"ANTHROPIC_MODEL":"real-model"}}')
       apply()
       expect(process.env.ANTHROPIC_MODEL).toBe('real-model')
@@ -245,6 +263,7 @@ describe('managedEnv', () => {
         ECHOFLOW_IMAGE_MODEL: 'gpt-image-2',
         ECHOFLOW_IMAGE_PROTOCOL: 'gemini_native',
         CLAUDE_CODE_PROVIDER_MAX_OUTPUT_TOKENS: '32000',
+        CLAUDE_CODE_PROVIDER_CLIENT_IDENTITY: 'omit',
       },
     })
     process.env.CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST = '1'
@@ -264,6 +283,7 @@ describe('managedEnv', () => {
     expect(readLegacyProductEnv('IMAGE_MODEL')).toBe('grok-imagine-image-quality')
     expect(readLegacyProductEnv('IMAGE_PROTOCOL')).toBe('xai_images')
     expect(process.env.CLAUDE_CODE_PROVIDER_MAX_OUTPUT_TOKENS).toBe('96000')
+    expect(process.env.CLAUDE_CODE_PROVIDER_CLIENT_IDENTITY).toBeUndefined()
     applyConfigEnvironmentVariables()
     expect(readLegacyProductEnv('IMAGE_PROTOCOL')).toBe('xai_images')
   })

@@ -65,15 +65,14 @@ export async function probeCloudProvider(
     }
     const { data, requestId } = await post(wire.serialized)
     let modelUsed = request.model
-    if (step === 'connectivity') {
+    // Azure can return HTTP 200 and a failed/cancelled result with choices or
+    // output. Use the production converters before sending the second probe.
+    if (step === 'connectivity' && protocol !== 'openai_chat' && protocol !== 'openai_responses') {
       const message = (data?.output as { message?: { content?: unknown } })?.message
-      const value = protocol === 'openai_chat' ? data?.choices
-        : protocol === 'openai_responses' ? data?.output
-        : protocol === 'bedrock_converse' ? message?.content
+      const value = protocol === 'bedrock_converse' ? message?.content
         : protocol === 'vertex_anthropic' ? data?.content
         : data?.candidates ?? (data?.response as { candidates?: unknown })?.candidates
-      if (!Array.isArray(value) || (protocol === 'openai_chat' && !value.length) ||
-          (protocol === 'vertex_anthropic' && data.type !== 'message')) {
+      if (!Array.isArray(value) || (protocol === 'vertex_anthropic' && data.type !== 'message')) {
         throw new Error('Invalid ' + protocol + ' response from cloud endpoint')
       }
       const reported = data.modelVersion ?? data.model

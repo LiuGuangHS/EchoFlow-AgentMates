@@ -82,6 +82,11 @@ const MANUAL_COMPACT_BUFFER_NAME = 'Compact buffer'
  */
 export const TOOL_TOKEN_COUNT_OVERHEAD = 500
 
+function toolContentTokens(tokens: number, estimateOnly: boolean): number {
+  // Local schema estimates contain no API tool preamble.
+  return estimateOnly ? tokens : Math.max(0, tokens - TOOL_TOKEN_COUNT_OVERHEAD)
+}
+
 async function countTokensWithFallback(
   messages: Array<
     UserMessage['message'] | Pick<AssistantMessage['message'], 'role' | 'content'>
@@ -407,8 +412,9 @@ async function countBuiltInToolTokens(
     }
   }
 
-  // Check if tool search is enabled
-  const { isToolSearchEnabled } = await import('./toolSearch.js')
+  const { extractDiscoveredToolNames, isToolSearchEnabled } = await import(
+    './toolSearch.js'
+  )
   const { isDeferredTool } = await import('../tools/ToolSearchTool/prompt.js')
   const isDeferred = await isToolSearchEnabled(
     model ?? '',
@@ -447,10 +453,7 @@ async function countBuiltInToolTokens(
         roughTokenCountEstimation(jsonStringify(t.inputSchema ?? {})),
       )
       const estimateTotal = estimates.reduce((s, e) => s + e, 0) || 1
-      const distributable = Math.max(
-        0,
-        alwaysLoadedTokens - TOOL_TOKEN_COUNT_OVERHEAD,
-      )
+      const distributable = toolContentTokens(alwaysLoadedTokens, estimateOnly)
       systemToolDetails = toolsForBreakdown
         .map((t, i) => ({
           name: t.name,
@@ -466,26 +469,7 @@ async function countBuiltInToolTokens(
   let totalDeferredTokens = 0
 
   if (deferredBuiltinTools.length > 0 && isDeferred) {
-    // Find which deferred tools have been used in messages
-    const loadedToolNames = new Set<string>()
-    if (messages) {
-      const deferredToolNameSet = new Set(deferredBuiltinTools.map(t => t.name))
-      for (const msg of messages) {
-        if (msg.type === 'assistant') {
-          for (const block of msg.message.content) {
-            if (
-              'type' in block &&
-              block.type === 'tool_use' &&
-              'name' in block &&
-              typeof block.name === 'string' &&
-              deferredToolNameSet.has(block.name)
-            ) {
-              loadedToolNames.add(block.name)
-            }
-          }
-        }
-      }
-    }
+    const loadedToolNames = extractDiscoveredToolNames(messages ?? [])
 
     // Count each deferred tool
     const tokensByTool = await Promise.all(
@@ -501,10 +485,7 @@ async function countBuiltInToolTokens(
     )
 
     for (const [i, tool] of deferredBuiltinTools.entries()) {
-      const tokens = Math.max(
-        0,
-        (tokensByTool[i] || 0) - TOOL_TOKEN_COUNT_OVERHEAD,
-      )
+      const tokens = toolContentTokens(tokensByTool[i] ?? 0, estimateOnly)
       const isLoaded = loadedToolNames.has(tool.name)
       deferredBuiltinDetails.push({
         name: tool.name,
@@ -670,11 +651,7 @@ export async function countMcpToolTokens(
     model,
     estimateOnly,
   )
-  // Subtract the single overhead since we made one bulk call
-  const totalTokens = Math.max(
-    0,
-    (totalTokensRaw || 0) - TOOL_TOKEN_COUNT_OVERHEAD,
-  )
+  const totalTokens = toolContentTokens(totalTokensRaw, estimateOnly)
 
   // Estimate per-tool proportions for display using local estimation.
   // Include name + description + input schema to match what toolToAPISchema
@@ -702,7 +679,9 @@ export async function countMcpToolTokens(
 
   // Check if tool search is enabled - if so, MCP tools are deferred
   // isToolSearchEnabled handles threshold calculation internally for TstAuto mode
-  const { isToolSearchEnabled } = await import('./toolSearch.js')
+  const { extractDiscoveredToolNames, isToolSearchEnabled } = await import(
+    './toolSearch.js'
+  )
   const { isDeferredTool } = await import('../tools/ToolSearchTool/prompt.js')
 
   const isDeferred = await isToolSearchEnabled(
@@ -713,34 +692,21 @@ export async function countMcpToolTokens(
     'analyzeMcp',
   )
 
-  // Find MCP tools that have been used in messages (loaded via ToolSearchTool)
+  // Match the actual request builder, including references saved at compaction.
+  const discovered = isDeferred
+    ? extractDiscoveredToolNames(messages ?? [])
+    : new Set<string>()
   const loadedMcpToolNames = new Set<string>()
-  if (isDeferred && messages) {
-    const mcpToolNameSet = new Set(mcpTools.map(t => t.name))
-    for (const msg of messages) {
-      if (msg.type === 'assistant') {
-        for (const block of msg.message.content) {
-          if (
-            'type' in block &&
-            block.type === 'tool_use' &&
-            'name' in block &&
-            typeof block.name === 'string' &&
-            mcpToolNameSet.has(block.name)
-          ) {
-            loadedMcpToolNames.add(block.name)
-          }
-        }
-      }
-    }
-  }
-
-  // Build tool details with isLoaded flag
   for (const [i, tool] of mcpTools.entries()) {
+    const isLoaded =
+      !isDeferred || !isDeferredTool(tool) || discovered.has(tool.name)
+    if (isLoaded) loadedMcpToolNames.add(tool.name)
     mcpToolDetails.push({
       name: tool.name,
-      serverName: tool.name.split('__')[1] || 'unknown',
+      serverName:
+        tool.mcpInfo?.serverName ?? (tool.name.split('__')[1] || 'unknown'),
       tokens: mcpToolTokensByTool[i]!,
-      isLoaded: loadedMcpToolNames.has(tool.name) || !isDeferredTool(tool),
+      isLoaded,
     })
   }
 

@@ -134,7 +134,13 @@ function Section({ title, footnote, children }: { title: string; footnote?: stri
   )
 }
 
-function Row({ label, value, fill, first }: { label: string; value: string; fill?: number; first?: boolean }) {
+function Row({ label, value, fill, first, wrap }: {
+  label: string
+  value: string
+  fill?: number
+  first?: boolean
+  wrap?: boolean
+}) {
   const colors = useColors()
   return (
     <View
@@ -149,8 +155,13 @@ function Row({ label, value, fill, first }: { label: string; value: string; fill
         borderTopColor: colors.hair,
       }}
     >
-      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
-        <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontSize: 15, color: colors.ink }}>
+      <View style={wrap
+        ? { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between', columnGap: 12, rowGap: 4 }
+        : { flexDirection: 'row', alignItems: 'center', gap: 12 }}>
+        <Text
+          numberOfLines={wrap ? undefined : 1}
+          style={{ flex: wrap ? undefined : 1, minWidth: 0, fontSize: 15, color: colors.ink }}
+        >
           {label}
         </Text>
         <Mono style={{ fontSize: 14, color: colors.ink2 }}>{value}</Mono>
@@ -158,6 +169,13 @@ function Row({ label, value, fill, first }: { label: string; value: string; fill
       {fill !== undefined ? <Meter fill={fill} color={colors.faint} height={3} /> : null}
     </View>
   )
+}
+
+function costLabel(kind: SessionUsageStats['costKind'], byModel = false) {
+  if (kind === 'estimate') return '估算费用'
+  if (kind === 'mixed') return '费用含估算'
+  if (kind === 'reported') return byModel ? '服务商回报费用' : '会话费用（服务商回报）'
+  return '会话费用'
 }
 
 const sourceNote: Record<NonNullable<ContextSummary['source']>, string> = {
@@ -215,9 +233,12 @@ export function ContextSheet({
       : null,
     stats?.costKind ? {
       key: 'cost',
-      label: stats.costKind === 'estimate' ? '估算费用' : '会话费用',
+      label: costLabel(stats.costKind),
       value: stats.cost ?? (stats.costKind === 'includes-unknown' ? '含未知报价' : '报价未知'),
     } : null,
+    ...(stats?.modelCosts ?? []).map(({ model, cost, costKind }) => ({
+      key: `cost-${model}`, label: `${model} · ${costLabel(costKind, true)}`, value: cost,
+    })),
   ].filter((row): row is { key: string; label: string; value: string } => row !== null)
   const color = toneColor(summary.tone, colors)
   const hasData = summary.source !== null
@@ -298,7 +319,7 @@ export function ContextSheet({
         {sessionRows.length ? (
           <Section title="本会话">
             {sessionRows.map((row, index) => (
-              <Row key={row.key} label={row.label} value={row.value} first={index === 0} />
+              <Row key={row.key} label={row.label} value={row.value} first={index === 0} wrap={row.key.startsWith('cost')} />
             ))}
           </Section>
         ) : null}

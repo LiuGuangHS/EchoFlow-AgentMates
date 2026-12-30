@@ -149,7 +149,7 @@ export async function handleProvidersApi(
       }
       if (req.method === 'PUT') {
         const body = await parseJsonBody(req)
-        await providerService.updateManagedSettings(body)
+        await providerService.applyManagedSettingsEdit(body)
         return Response.json({ ok: true })
       }
       throw methodNotAllowed(req.method)

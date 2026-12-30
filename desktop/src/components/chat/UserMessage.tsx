@@ -2,7 +2,8 @@ import { Button } from '@/components/ui/Button'
 import { openSessionSource, sessionSourceTitle } from '@/lib/sessionNavigation'
 import { memo, useCallback, useMemo } from 'react'
 import type { MouseEvent as ReactMouseEvent, ReactNode } from 'react'
-import { Box, Puzzle, SquareSlash, UsersRound } from 'lucide-react'
+import { Box, Layers, Puzzle, SquareSlash, UsersRound } from 'lucide-react'
+import type { ExpertiseSelection } from '../../../../src/shared/expertise'
 import type { UIAttachment } from '../../types/chat'
 import { useTranslation } from '../../i18n'
 import { stripAgentTeamRequest } from '../../lib/agentTeamRequest'
@@ -40,6 +41,7 @@ export type UserMessageEditAction = {
 
 type Props = {
   content: string
+  expertise?: ExpertiseSelection
   /** What reached the model; the composer's team switch and pills live only here. */
   modelContent?: string
   sessionReferences?: Array<{ sessionId: string }>
@@ -59,6 +61,7 @@ type Props = {
 
 export const UserMessage = memo(function UserMessage({
   content,
+  expertise,
   modelContent,
   sessionReferences,
   collaboration,
@@ -257,6 +260,7 @@ export const UserMessage = memo(function UserMessage({
     )
   }
 
+  const selection = expertise?.ids.map(id => t(`expertise.${id}`)).join(t('toolGroup.separator')) || t('expertise.general')
   return (
     <div className="flex justify-end">
       <div
@@ -264,6 +268,17 @@ export const UserMessage = memo(function UserMessage({
         {...actionMenu.pressProps}
         className={`group relative flex min-w-0 max-w-[82%] flex-col items-end lg:max-w-[640px] ${actionMenu.pressClassName}`}
       >
+        {expertise && (
+          <div
+            role="note"
+            aria-label={t('expertise.label')}
+            title={t('expertise.trigger', { selection })}
+            className="mb-1 flex min-w-0 max-w-full select-none items-center gap-1 px-1 text-[11px] leading-4 text-[var(--color-text-tertiary)]"
+          >
+            <Layers aria-hidden="true" size={12} strokeWidth={1.75} className="shrink-0" />
+            <span className="truncate">{selection}</span>
+          </div>
+        )}
         <div className="flex max-w-full flex-col items-end gap-2">
           {collaboration ? <div className="px-0.5 text-[11px] text-[var(--color-text-tertiary)]">
             <Button size="sm" variant="ghost" onClick={() => openSessionSource(collaboration.sourceSessionId)}>{t('chat.collaborationMessageFrom', { id: sessionSourceTitle(collaboration.sourceSessionId) })}</Button>

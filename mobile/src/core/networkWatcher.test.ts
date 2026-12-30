@@ -3,7 +3,7 @@ import { NETWORK_SETTLE_MS, watchNetwork, type NetworkSnapshot } from './network
 
 function fixture(current?: () => Promise<NetworkSnapshot>) {
   let emit!: (state: NetworkSnapshot) => void
-  let removed = false
+  let removals = 0
   const jobs = new Map<number, () => void>()
   let id = 0
   const timers = {
@@ -21,7 +21,7 @@ function fixture(current?: () => Promise<NetworkSnapshot>) {
   const stop = watchNetwork(
     (listener) => {
       emit = listener
-      return { remove: () => { removed = true } }
+      return { remove: () => { removals++ } }
     },
     () => changes++,
     timers,
@@ -40,7 +40,7 @@ function fixture(current?: () => Promise<NetworkSnapshot>) {
     immediate: () => immediate,
     pending: () => jobs.size,
     stop,
-    removed: () => removed,
+    removals: () => removals,
   }
 }
 
@@ -63,6 +63,21 @@ test('a second loss cancels the pending recovery probe', () => {
   device.emit({ type: 'NONE', isConnected: false })
   device.settle()
   expect(device.changes()).toBe(0)
+})
+
+test('a type-only offline report cancels a pending probe until connectivity returns', () => {
+  const f = fixture()
+  f.emit({ type: 'WIFI', isConnected: true })
+  f.emit({ type: 'CELLULAR', isConnected: true })
+  f.emit({ type: 'NONE' })
+  expect(f.immediate()).toBe(2)
+  expect(f.pending()).toBe(0)
+  f.emit({ type: 'NONE', isConnected: false })
+  expect(f.immediate()).toBe(2)
+  f.emit({ type: 'WIFI', isConnected: true })
+  f.settle()
+  expect(f.changes()).toBe(1)
+  f.stop()
 })
 
 test('losing the network waits; getting it back checks at once', () => {
@@ -117,6 +132,70 @@ test('a failed read treats an early online report like a late one', async () => 
   f.stop()
 })
 
+test('after a failed baseline the first offline report invalidates the send but only recovery probes', async () => {
+  const f = fixture(async () => { throw Error('unavailable') })
+  await f.stop.baselineReady
+  f.emit({ type: 'NONE', isConnected: false })
+  expect(f.immediate()).toBe(1)
+  expect(f.pending()).toBe(0)
+  f.emit({ type: 'WIFI', isConnected: true })
+  expect(f.immediate()).toBe(2)
+  f.settle()
+  expect(f.changes()).toBe(1)
+  f.stop()
+})
+
+test.each(['late', 'failed'])('an early transition is not repeated by a %s baseline', async kind => {
+  const baseline = Promise.withResolvers<NetworkSnapshot>()
+  const f = fixture(() => baseline.promise)
+  f.emit({ type: 'WIFI', isConnected: true })
+  f.emit({ type: 'CELLULAR', isConnected: true })
+  expect(f.immediate()).toBe(1)
+  f.settle()
+  if (kind === 'failed') baseline.reject(Error('unavailable'))
+  else baseline.resolve({ type: 'WIFI', isConnected: true })
+  await f.stop.baselineReady
+  f.emit({ type: 'CELLULAR', isConnected: true })
+  expect(f.immediate()).toBe(1)
+  expect(f.pending()).toBe(0)
+  expect(f.changes()).toBe(1)
+  f.stop()
+})
+
+test('a failed baseline after stopping cannot trigger a probe or remove the subscription twice', async () => {
+  const baseline = Promise.withResolvers<NetworkSnapshot>()
+  const f = fixture(() => baseline.promise)
+  f.emit({ type: 'WIFI', isConnected: true })
+  f.stop()
+  baseline.reject(Error('unavailable'))
+  await f.stop.baselineReady
+  f.stop()
+  expect(f.removals()).toBe(1)
+  expect(f.immediate()).toBe(0)
+  expect(f.pending()).toBe(0)
+})
+
+test('an interrupted baseline cannot seed a later subscription after its rejection', async () => {
+  const first = Promise.withResolvers<NetworkSnapshot>()
+  let initial = true
+  const f = fixture(async () => {
+    if (initial) return first.promise
+    return { type: 'WIFI', isConnected: true }
+  })
+  f.emit({ type: 'CELLULAR', isConnected: true })
+  f.stop()
+  first.reject(Error('unavailable'))
+  await f.stop.baselineReady
+  initial = false
+  const stop = f.stop.resume()
+  await stop.baselineReady
+  expect(f.immediate()).toBe(0)
+  f.emit({ type: 'CELLULAR', isConnected: true })
+  expect(f.immediate()).toBe(1)
+  stop()
+  expect(f.pending()).toBe(0)
+})
+
 test('an initial report that only repeats the current state is not a change', async () => {
   let read!: (state: NetworkSnapshot) => void
   const f = fixture(() => new Promise((resolve) => { read = resolve }))
@@ -153,6 +232,6 @@ test('a burst of reports collapses into one check, and stopping cancels it', () 
   f.emit({ type: 'CELLULAR', isConnected: true })
   expect(f.immediate()).toBe(2)
   expect(f.pending()).toBe(0)
-  expect(f.removed()).toBe(true)
+  expect(f.removals()).toBe(1)
   expect(f.changes()).toBe(0)
 })

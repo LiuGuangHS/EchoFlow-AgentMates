@@ -14,6 +14,8 @@ import { emitSessionTurnEvent } from '../services/sessionTurnEvents.js'
  *   GET    /api/sessions/project-history — 按逻辑项目分批浏览历史会话
  *   GET    /api/sessions/:id        — 获取会话详情
  *   GET    /api/sessions/:id/summary — 获取不含消息的会话元数据
+ *   GET    /api/sessions/:id/expertise — 读取当前会话专长
+ *   PUT    /api/sessions/:id/expertise — 比较上次选择后更新会话专长
  *   GET    /api/sessions/:id/messages — 获取会话消息
  *   GET    /api/sessions/:id/subagents/by-tool/:toolUseId — 获取 SubAgent 运行详情
  *   POST   /api/sessions/:id/subagents/by-tool/:toolUseId/messages — 继续与 SubAgent 对话
@@ -29,6 +31,7 @@ import { emitSessionTurnEvent } from '../services/sessionTurnEvents.js'
  *   GET    /api/sessions/:id/review/diff — 获取单个文件在该来源下的 diff
  *   POST   /api/sessions/:id/review/stage|unstage|stage-hunk|unstage-hunk|revert — 真实 Git 写操作
  *   POST   /api/sessions            — 创建新会话
+ *   POST   /api/sessions/recover-create — 仅找回尚未使用的创建结果
  *   POST   /api/sessions/batch-delete — 批量删除会话
  *   DELETE /api/sessions/:id        — 删除会话
  *   POST   /api/sessions/:id/discard-placeholder — 仅清理未使用的占位会话
@@ -37,12 +40,12 @@ import { emitSessionTurnEvent } from '../services/sessionTurnEvents.js'
  */
 
 import * as path from 'node:path'
-import { resolveMobileProject } from '../services/mobileProject.js'
+import type { ExpertiseSelection } from '../../shared/expertise.js'
 import { isMobileSidecar, mobileInstanceId } from '../../utils/desktopBundledCli.js'
 import * as os from 'node:os'
 import { handleSideQuestionRoute } from './sideQuestions.js'
 import { handlePromptHistory } from './promptHistory.js'
-import { handleOptimizeDraft } from './sessionPrompts.js'
+import { handleOptimizeDraft, readSessionPromptBody } from './sessionPrompts.js'
 import { sessionService } from '../services/sessionService.js'
 import { HISTORY_PAGE_BUDGET_MAX } from '../services/boundedSessionHistory.js'
 import {
@@ -62,6 +65,7 @@ import { isSameOrInsidePathForPlatform, normalizeDriveRootPathForPlatform } from
 import { isAllowedFilesystemPath } from './filesystem.js'
 import { projectSessionBackgroundActivity, readSessionBackgroundTaskOutputFromTranscript } from '../services/sessionBackgroundActivity.js'
 import { getMobileSessionActivity } from '../services/mobileSessionActivityRuntime.js'
+import { getSessionAttention } from '../services/sessionAttention.js'
 import { getPowerActivitySnapshot } from '../services/powerActivityRuntime.js'
 import { handlePowerActivityLease } from '../services/powerActivityLease.js'
 import { conversationService } from '../services/conversationService.js'
@@ -115,7 +119,7 @@ import { handleWorkspaceSearchRoute } from './workspaceSearch.js'
 import { handleWorkspaceWatchRoute } from './workspaceWatch.js'
 import { localIndexCoordinator } from '../services/localIndex/coordinator.js'
 import { getClaudeConfigHomeDir } from '../../utils/envUtils.js'
-import { isPetAccessAuthorized } from '../localAccessAuth.js'
+import { isLocalExpertiseAuthorized, isPetAccessAuthorized } from '../localAccessAuth.js'
 import { PET_SESSION_LIMIT } from '../petAccessPolicy.js'
 import { readLegacyProductEnv } from '../../shared/brandCompatibility.js'
 
@@ -173,13 +177,25 @@ export async function handleSessionsApi(
         case 'GET':
           return await listSessions(req, url)
         case 'POST':
-          return await createSession(req)
+          return await createSession(req, context)
         default:
           return Response.json(
             { error: 'METHOD_NOT_ALLOWED', message: `Method ${req.method} not allowed` },
             { status: 405 }
           )
       }
+    }
+
+    // A dedicated endpoint lets older hosts reject recovery without creating a second session.
+    if (sessionId === 'recover-create') {
+      if (segments.length !== 3) throw ApiError.notFound('Session recovery route not found')
+      if (req.method !== 'POST') return Response.json({ error: 'METHOD_NOT_ALLOWED' }, { status: 405 })
+      return await createSession(req, context, true)
+    }
+
+    if (subResource === 'expertise') {
+      if (segments.length !== 4) throw ApiError.notFound('Expertise route not found')
+      return await handleSessionExpertise(req, sessionId, context)
     }
 
     if (sessionId === 'prompt-history') return handlePromptHistory(req, url, context)
@@ -214,6 +230,9 @@ export async function handleSessionsApi(
           { error: 'METHOD_NOT_ALLOWED', message: `Method ${req.method} not allowed` },
           { status: 405 }
         )
+      }
+      if (sessionId === 'live-status' && url.searchParams.get('scope') === 'attention') {
+        return Response.json(await getSessionAttention(), { headers: { 'Cache-Control': 'no-store' } })
       }
       return Response.json({ sessions: sessionId === 'mobile-status'
         ? await getMobileSessionActivity()
@@ -1249,15 +1268,62 @@ function isReviewPathRejection(error: unknown): error is Error {
   return error instanceof Error && error.message.includes('version-control metadata')
 }
 
-async function createSession(req: Request): Promise<Response> {
-  let body: { workDir?: string; repository?: CreateSessionRepositoryOptions; permissionMode?: string; agentProfile?: 'standard' | 'lean' }
+function assertLocalExpertiseAccess(req: Request, context: ApiRequestContext): void {
+  if (!isLocalExpertiseAuthorized(req, context)) {
+    throw new ApiError(403, 'Session expertise requires local access', 'FORBIDDEN')
+  }
+}
+
+async function handleSessionExpertise(req: Request, sessionId: string, context: ApiRequestContext): Promise<Response> {
+  assertLocalExpertiseAccess(req, context)
+  if (req.method !== 'GET' && req.method !== 'PUT') {
+    return Response.json({ error: 'METHOD_NOT_ALLOWED' }, { status: 405 })
+  }
+  if (isSideChatId(sessionId) || conversationService.isTeamWorkerSession(sessionId)) {
+    throw new ApiError(409, 'Expertise is unavailable in side chats and team workers.', 'EXPERTISE_UNAVAILABLE')
+  }
+
+  const headers = { 'Cache-Control': 'no-store' }
+  if (req.method === 'GET') {
+    const info = await sessionService.getSessionLaunchInfo(sessionId)
+    if (!info) throw ApiError.notFound('Session not found')
+    if (info.isTeamWorker) throw new ApiError(409, 'Expertise is unavailable in team workers.', 'EXPERTISE_UNAVAILABLE')
+    if (!info.expertise) throw ApiError.conflict('Invalid or unsupported session expertise')
+    return Response.json({ expertise: info.expertise }, { headers })
+  }
+
+  const body = await readSessionPromptBody(req, 'Expertise')
+  if (!body || typeof body !== 'object' || !('expertise' in body) || !('previous' in body)) {
+    throw ApiError.badRequest('Expertise and previous selections are required')
+  }
+  // The active runtime may already own a session before its binding reaches the transcript.
+  if (context.localRuntime?.host?.hasSession(sessionId) ||
+      (conversationService.hasSession(sessionId) && !conversationService.supportsExpertise(sessionId))) {
+    throw new ApiError(409, 'Expertise requires the bundled standard CLI.', 'EXPERTISE_UNAVAILABLE')
+  }
+  const expertise = await sessionService.updateSessionExpertise(sessionId, body.expertise, body.previous)
+  return Response.json({ expertise }, { headers })
+}
+
+async function createSession(req: Request, context: ApiRequestContext, recoverOnly = false): Promise<Response> {
+  let body: {
+    workDir?: string
+    repository?: CreateSessionRepositoryOptions
+    permissionMode?: string
+    agentProfile?: 'standard' | 'lean'
+    expertise?: ExpertiseSelection
+    requestId?: string
+  }
   try {
-    body = (await req.json()) as { workDir?: string; repository?: CreateSessionRepositoryOptions; permissionMode?: string; agentProfile?: 'standard' | 'lean' }
+    body = await req.json() as typeof body
   } catch {
     throw ApiError.badRequest('Invalid JSON body')
   }
 
-  if (body.workDir && typeof body.workDir !== 'string') {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw ApiError.badRequest('Session options must be an object')
+  if (body.expertise !== undefined) assertLocalExpertiseAccess(req, context)
+
+  if (body.workDir !== undefined && typeof body.workDir !== 'string') {
     throw ApiError.badRequest('workDir must be a string')
   }
 
@@ -1282,13 +1348,24 @@ async function createSession(req: Request): Promise<Response> {
 
   if (body.agentProfile !== undefined && body.agentProfile !== 'standard' && body.agentProfile !== 'lean') throw ApiError.badRequest('agentProfile must be standard or lean')
   if (body.agentProfile === 'lean' && body.permissionMode === 'plan') throw ApiError.badRequest('Plan mode is unavailable in lean sessions. Choose another permission mode.')
-  if (mobileInstanceId()) {
-    if (body.repository) throw ApiError.badRequest('Invalid mobile project')
-    body.workDir = await resolveMobileProject(body.workDir, { create: true })
-  }
-  const result = await sessionService.createSession(body.workDir, body.repository, body.permissionMode, body.agentProfile)
+  const mobile = mobileInstanceId()
+  if (mobile && body.repository) throw ApiError.badRequest('Invalid mobile project')
+  const result = await sessionService.createSession(
+    body.workDir, body.repository, body.permissionMode, body.agentProfile, body.expertise,
+    {
+      requestId: body.requestId,
+      recoverOnly,
+      mobileInstanceId: mobile,
+      remoteDeviceId: context.remoteDeviceId,
+      remoteBrowser: context.remoteBrowser,
+      // Pairing survives listener restarts. LAN access belongs to one H5 authorization.
+      lanAuthorization: context.remoteDeviceId === undefined ? context.deviceSignal : undefined,
+      assertCurrent: () => assertSessionRequestCurrent(req, context),
+      assertUnused: assertSessionCanDiscardPlaceholder,
+    },
+  )
   recentProjectsCache = null
-  return Response.json(result, { status: 201 })
+  return Response.json(result, { status: recoverOnly ? 200 : 201 })
 }
 
 async function getSessionRepositoryContext(url: URL): Promise<Response> {

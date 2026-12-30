@@ -5,6 +5,7 @@ import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { pathToFileURL } from 'node:url'
+import { addCosts } from '../../utils/modelCost.js'
 import {
   countUtcCalendarDaysInclusive, processedStatsToClaudeCodeStats, resolveStatsDateRange,
   type ClaudeCodeStats, type DailyActivity, type ProcessedStats, type StatsDateRange,
@@ -333,9 +334,19 @@ export async function aggregateAntigravityStats(range: StatsDateRange, now: Date
   return processedStatsToClaudeCodeStats(stats, now)
 }
 
+function modelUsageForMerge({ modelUsage, unpricedModels }: ClaudeCodeStats) {
+  const models = { ...modelUsage }
+  // Older bills only marked missing rates in the list. Mark each source
+  // before addCosts interprets a legacy costUSD as a token estimate.
+  for (const name of unpricedModels) {
+    if (Object.hasOwn(models, name)) models[name] = { ...models[name]!, costUnavailable: true }
+  }
+  return models
+}
+
 export function mergeActivityStats(base: ClaudeCodeStats, native: ClaudeCodeStats, now: Date): ClaudeCodeStats {
-  if (!native.totalSessions) return base
-  if (!base.totalSessions && !base.dailyActivity.length) return native
+  if (!native.totalSessions && !native.dailyActivity.length && !Object.keys(native.modelUsage).length) return base
+  if (!base.totalSessions && !base.dailyActivity.length && !Object.keys(base.modelUsage).length) return native
   const daily = new Map(base.dailyActivity.map(day => [day.date, { ...day }]))
   for (const day of native.dailyActivity) {
     const previous = daily.get(day.date)
@@ -353,14 +364,16 @@ export function mergeActivityStats(base: ClaudeCodeStats, native: ClaudeCodeStat
     }
     tokens.set(day.date, totals)
   }
-  const modelUsage = { ...base.modelUsage }
-  for (const [name, usage] of Object.entries(native.modelUsage)) {
+  const modelUsage = modelUsageForMerge(base)
+  for (const [name, usage] of Object.entries(modelUsageForMerge(native))) {
     const previous = modelUsage[name]
     if (previous) {
       const sum = { ...previous }
-      for (const field of ['inputTokens', 'outputTokens', 'cacheReadInputTokens', 'cacheCreationInputTokens', 'costUSD', 'webSearchRequests'] as const) {
+      for (const field of ['inputTokens', 'outputTokens', 'cacheReadInputTokens', 'cacheCreationInputTokens', 'webSearchRequests'] as const) {
         sum[field] += usage[field]
       }
+      if (previous.reportedCosts) sum.reportedCosts = { ...previous.reportedCosts }
+      addCosts(sum, usage)
       modelUsage[name] = sum
     } else modelUsage[name] = usage
   }

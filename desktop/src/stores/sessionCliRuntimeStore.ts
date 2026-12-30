@@ -4,12 +4,18 @@ import type { ClaudeCodeRuntimeId } from '../lib/desktopHost'
 type CliRuntimeRequestStatus = 'pending' | 'applied' | 'failed'
 
 type SessionCliRuntimeStore = {
+  defaultRuntime?: ClaudeCodeRuntimeId
   effectiveBySessionId: Record<string, ClaudeCodeRuntimeId>
   requestedBySessionId: Record<string, ClaudeCodeRuntimeId>
   statusBySessionId: Record<string, CliRuntimeRequestStatus>
   apply: (sessionId: string, runtimeId: ClaudeCodeRuntimeId) => void
   request: (sessionId: string, runtimeId: ClaudeCodeRuntimeId) => void
   fail: (sessionId: string) => void
+}
+
+export function usesBundledCli(state: SessionCliRuntimeStore, sessionId?: string): boolean {
+  const runtime = sessionId ? state.effectiveBySessionId[sessionId] : undefined
+  return (runtime ?? state.defaultRuntime) !== 'installed'
 }
 
 export const useSessionCliRuntimeStore = create<SessionCliRuntimeStore>((set, get) => ({

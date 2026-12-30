@@ -12,7 +12,7 @@ import {
   transcriptUsageSource,
   type TranscriptUsageSource,
   sharedUsageKey,
-  usageIncrementCost,
+  usageIncrementEstimate,
   usageReports,
   isBillableUsageRecord,
   usageRecordKey,
@@ -122,6 +122,7 @@ type ReducerState = {
   activityUsageLedger: UsageLedger
   activitySource: TranscriptUsageSource
   activityClaims: ActivityUsageClaim[]
+  pendingModels: { claimIndex: number; increment: UsageIncrement }[]
 }
 
 export type TranscriptReductionOptions = {
@@ -271,6 +272,7 @@ function cloneState(state: ReducerState): ReducerState {
       [...state.activitySkills].map(([key, value]) => [key, { ...value }]),
     ),
     activityClaims: state.activityClaims.slice(),
+    pendingModels: state.pendingModels.slice(),
     activityUsageLedger: new Map(
       [...state.activityUsageLedger].map(([key, value]) => [key, { ...value }]),
     ),
@@ -345,6 +347,7 @@ function createInitialState(
     activityUsageLedger: new Map(),
     activitySource: 'unknown',
     activityClaims: [],
+    pendingModels: [],
   }
 }
 
@@ -390,7 +393,6 @@ function accumulateUsage(
   state: ReducerState,
   date: string,
   model: string,
-  speed: string | undefined,
   increment: UsageIncrement,
 ): void {
   const key = `${date}\0${model}`
@@ -418,7 +420,7 @@ function accumulateUsage(
   aggregate.cacheCreationInputTokens += delta.cacheCreationInputTokens
   aggregate.webSearchRequests += delta.webSearchRequests
 
-  aggregate.costUSD += usageIncrementCost(model, increment, speed)
+  aggregate.costUSD += usageIncrementEstimate(model, increment)
 }
 
 function applyActivityEntry(state: ReducerState, entry: ReducerEntry): void {
@@ -498,14 +500,24 @@ function applyActivityEntry(state: ReducerState, entry: ReducerEntry): void {
   if (!isBillableUsageRecord(identity)) return
   for (const report of usageReports(model, usage)) {
     const key = usageRecordKey(identity, report.suffix)
-    const increment = claimUsageIncrement(state.activityUsageLedger, key, report.tokens)
+    const increment = claimUsageIncrement(state.activityUsageLedger, key, report.tokens, report)
     if (increment.isEmpty && increment.previous) continue
-    accumulateUsage(state, timestamp.date, report.model, report.speed, increment)
+    const { model = report.model, speed, ...total } = increment.total
+    if (key && model === 'unknown') {
+      state.pendingModels.push({ claimIndex: state.activityClaims.length, increment })
+    } else {
+      accumulateUsage(state, timestamp.date, model, increment)
+    }
     const sharedKey = sharedUsageKey(identity, report.suffix)
-    if (sharedKey && !increment.isEmpty) {
+    if (key || total.cost) {
+      // The counters are cumulative. Only an explicit receipt has authority
+      // to correct a bill in another file, not a subsequent token-only block.
+      if (!report.tokens.cost) delete total.cost
       state.activityClaims.push({
-        key: sharedKey, date: timestamp.date, model: report.model,
-        speed: report.speed, total: increment.total,
+        key: key ?? '\0unkeyed:' + state.activityClaims.length,
+        date: timestamp.date, model, speed, total,
+        ...(!sharedKey && { local: true as const }),
+        ...(total.cost && { costTime: timestamp.time }),
       })
     }
   }
@@ -794,6 +806,26 @@ export function reduceTranscriptWithLocators(
   // Retain the ledger in the seed in case later metadata identifies a mixed history.
   const native = state.activitySource === 'antigravity'
   const hasActivity = !native && state.activityFirstTimestampValid && state.activityLastTimestampValid
+  // A later block can identify a request without changing its fee or counters.
+  // Finalize resolved claims once, copying rather than mutating an earlier seed.
+  if (state.pendingModels.length) {
+    state.pendingModels = state.pendingModels.filter(({ claimIndex, increment }) => {
+      const claim = state.activityClaims[claimIndex]!
+      const model = state.activityUsageLedger.get(claim.key)?.model ?? claim.model
+      if (model === 'unknown') return true
+      state.activityClaims[claimIndex] = { ...claim, model }
+      accumulateUsage(state, claim.date, model, increment)
+      return false
+    })
+  }
+  // Unresolved counters are visible in this snapshot but stay pending in
+  // the continuation, so the next append cannot count them twice.
+  const continuation = cloneState(state)
+  if (hasActivity) {
+    for (const { claimIndex, increment } of state.pendingModels) {
+      accumulateUsage(state, state.activityClaims[claimIndex]!.date, 'unknown', increment)
+    }
+  }
   const projection: TranscriptProjection = {
     summary: { ...summaryFromState(state), legacyArchived: pendingTailBytes > 0 ? null : state.legacyArchived },
     indexedBytes,
@@ -837,6 +869,6 @@ export function reduceTranscriptWithLocators(
         : [],
     },
   }
-  projectionStates.set(projection, cloneState(state))
+  projectionStates.set(projection, continuation)
   return { projection, locators }
 }

@@ -18,6 +18,12 @@ export type ServerEvent = Exclude<ServerMessage, { type: 'permission_requests_sn
   turnActive: boolean
 }
 
+export type Storage = {
+  getItem(key: string): Promise<string | null>
+  setItem(key: string, value: string): Promise<void>
+  removeItem(key: string): Promise<void>
+}
+
 /** Safe metadata only. Never put credentials or pairing secrets in this shape. */
 export type Host = Readonly<{
   id: string
@@ -58,6 +64,9 @@ export type Session = {
   effortLevel?: string
 }
 export type CreateSessionInput = {
+  requestId?: string
+  /** Client routing flag. Recovery must never fall back to creating another session. */
+  recoverOnly?: true
   workDir?: string
   permissionMode?: PermissionMode
   agentProfile?: 'standard' | 'lean'

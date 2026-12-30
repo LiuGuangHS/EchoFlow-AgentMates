@@ -1,8 +1,10 @@
 import { createHash } from 'node:crypto'
 import { unlink } from 'node:fs/promises'
 import { join } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
-import { decodeJsonText } from '../../utils/jsonRead.js'
+import { decodeJsonText, parseStoredJson, preserveStoredNumber } from '../../utils/jsonRead.js'
+import { ProvidersIndexSchema } from '../types/provider.js'
 import { getEchoFlowInternalDir } from './echoFlowConfigRoot.js'
 import { ApiError } from '../middleware/errorHandler.js'
 import {
@@ -48,15 +50,20 @@ function backup(update?: JsonFileUpdate) {
   }
 }
 
+function settingsObject(data: Buffer | undefined) {
+  const text = data && decodeJsonText(data)
+  if (!text?.trim()) return {}
+  const value = normalizeJsonObject(parseStoredJson(text))
+  if (!value) throw new Error('Invalid provider settings snapshot')
+  return value
+}
+
 function decodeBackup(saved: z.infer<typeof settingsBackup>) {
   const before = saved.before === null ? undefined : Buffer.from(saved.before, 'base64')
   if (hash(before) !== saved.beforeHash || (before && before.toString('base64') !== saved.before)) {
     throw new Error('Invalid provider recovery snapshot')
   }
-  if (before) {
-    const text = decodeJsonText(before)
-    if (text.trim() && !normalizeJsonObject(JSON.parse(text))) throw new Error('Invalid provider settings snapshot')
-  }
+  settingsObject(before)
   return before
 }
 
@@ -65,9 +72,14 @@ async function removeSnapshot(filePath: string, expected: Buffer) {
   await unlink(filePath)
 }
 
-async function restore(filePath: string, current: Buffer, previous?: Buffer) {
-  if (previous === undefined) return removeSnapshot(filePath, current)
-  await replaceSnapshot({ filePath, previous: current, contents: previous })
+async function restore(
+  filePath: string, current: Buffer, previous: Buffer | undefined, verify: () => Promise<void>,
+) {
+  if (previous === undefined) {
+    await verify()
+    return removeSnapshot(filePath, current)
+  }
+  await replaceSnapshot({ filePath, previous: current, contents: previous }, undefined, verify)
 }
 
 export async function recoverProviderSettings(root: string): Promise<void> {
@@ -76,7 +88,7 @@ export async function recoverProviderSettings(root: string): Promise<void> {
   await withJsonFileLease(files.index, async () => {
     const raw = await readOptionalBytes(files.receipt)
     if (!raw) return
-    const receipt = receiptSchema.parse(JSON.parse(decodeJsonText(raw)))
+    const receipt = receiptSchema.parse(parseStoredJson(decodeJsonText(raw)))
     if (!receipt.managed && !receipt.user) throw new Error('Missing provider settings recovery data')
     const index = await readOptionalBytes(files.index)
     const current = hash(index)
@@ -103,9 +115,10 @@ export async function recoverProviderSettings(root: string): Promise<void> {
       }
       if (current !== receipt.afterIndex || !published) {
         for (const change of changes.reverse()) {
-          await assertJsonFileUnchanged(files.receipt, raw)
-          await assertJsonFileUnchanged(files.index, index)
-          await restore(change.filePath, change.data, change.before)
+          await restore(change.filePath, change.data, change.before, async () => {
+            await assertJsonFileUnchanged(files.receipt, raw)
+            await assertJsonFileUnchanged(files.index, index)
+          })
         }
       }
       await assertJsonFileUnchanged(files.index, index)
@@ -122,11 +135,57 @@ export async function assertProviderSettingsReady(root: string): Promise<void> {
   }
 }
 
-// An older editor can write an unrelated replacement, or preserve part of a
-// staged route in its own edit. Only the latter requires further reconciliation.
-function hasProviderFields(data: Buffer) {
-  const value = normalizeJsonObject(JSON.parse(decodeJsonText(data)))
-  return !value || ['env', 'model', 'modelContext', 'schemaVersion'].some(key => Object.hasOwn(value, key))
+// An older editor may have merged its changes into a published settings file.
+// Compare JSON paths, including array indices. An unchanged sibling can
+// distinguish a retained deletion from an unrelated replacement.
+function publishedOverlap(before: unknown, after: unknown, current: unknown): 'changed' | 'unchanged' | 'none' {
+  if (isDeepStrictEqual(after, current)) return isDeepStrictEqual(before, after) ? 'unchanged' : 'changed'
+  if (!after || typeof after !== 'object' || !current || typeof current !== 'object' ||
+      Array.isArray(after) !== Array.isArray(current)) return 'none'
+
+  const previous = before && typeof before === 'object' ? before : {}
+  const entries = Object.entries(after)
+  let retained = false
+  for (const [key, value] of entries) {
+    if (!Object.hasOwn(current, key)) continue
+    const original = Object.hasOwn(previous, key) ? Reflect.get(previous, key) : undefined
+    const overlap = publishedOverlap(original, value, Reflect.get(current, key))
+    if (overlap === 'changed') return 'changed'
+    if (overlap === 'unchanged') retained = true
+  }
+  // An empty published object has no siblings to confirm a deletion.
+  if (retained || entries.length === 0) {
+    const deleted = Object.keys(previous).some(key => !Object.hasOwn(after, key) && !Object.hasOwn(current, key))
+    if (deleted) return 'changed'
+  }
+  return retained ? 'unchanged' : 'none'
+}
+
+// A live writer still owns the original bytes. It can undo its own settings
+// after an unrelated index extension, but never after a route or schema change.
+// Crash recovery only has hashes and must still require an exact match.
+async function rollbackIndexSnapshot(index: JsonFileUpdate) {
+  const current = await readOptionalBytes(index.filePath)
+  if (current === undefined && index.previous === undefined) return
+  const conflict = () => ApiError.conflict('Provider index changed during the update.')
+  if (!index.previous || !current) throw conflict()
+  if (current.equals(index.previous)) return current
+  const parse = (data: Buffer) => {
+    try {
+      return normalizeJsonObject(parseStoredJson(decodeJsonText(data), { reviver: preserveStoredNumber }))
+    } catch {
+      // A partial or ambiguous external edit cannot establish ownership for rollback.
+      throw conflict()
+    }
+  }
+  const before = parse(index.previous)
+  const latest = parse(current)
+  if (!before || !latest) throw conflict()
+  const fields = new Set([...Object.keys(before), ...Object.keys(ProvidersIndexSchema.shape), 'activeProviderId'])
+  for (const key of fields) {
+    if (!isDeepStrictEqual(before[key], latest[key])) throw conflict()
+  }
+  return current
 }
 
 /** Called with leases held in index → managed → user order. */
@@ -164,15 +223,26 @@ export async function commitProviderSettings(
     })
   } catch (error) {
     let unresolved = false
+    const snapshot = published.length ? await rollbackIndexSnapshot(index) : index.previous
+    const verify = async () => {
+      await assertJsonFileUnchanged(files.receipt, receipt)
+      await assertJsonFileUnchanged(files.index, snapshot)
+    }
     for (const update of published.reverse()) {
       // A newer edit belongs to another writer, even if it ignored our lease.
-      await assertJsonFileUnchanged(files.receipt, receipt)
-      await assertJsonFileUnchanged(files.index, index.previous)
       const data = await readOptionalBytes(update.filePath)
-      if (data?.equals(update.contents)) await restore(update.filePath, data, update.previous)
-      else if (data && !update.previous?.equals(data) && hasProviderFields(data)) unresolved = true
+      if (!data || update.previous?.equals(data)) continue
+      if (data.equals(update.contents)) {
+        await restore(update.filePath, data, update.previous, verify)
+        continue
+      }
+      const overlap = publishedOverlap(settingsObject(update.previous), settingsObject(update.contents), settingsObject(data))
+      if (overlap === 'changed') unresolved = true
     }
-    if (!unresolved) await removeSnapshot(files.receipt, receipt)
+    if (!unresolved) {
+      if (published.length) await assertJsonFileUnchanged(files.index, snapshot)
+      await removeSnapshot(files.receipt, receipt)
+    }
     throw error
   }
   // Cleanup errors cannot undo a committed change or suppress revocations.

@@ -23,7 +23,6 @@ import { withDeadline } from '../common/transport.js'
 import { TelegramStreamDelivery } from './stream-delivery.js'
 import {
   formatPermissionInstructions,
-  parsePermissionCommand,
   parsePermitCallbackData,
   type PermissionDecision,
 } from '../common/permission.js'
@@ -35,7 +34,12 @@ import {
   type SessionBinding, type SessionRestoreResult,
 } from '../common/session-recovery.js'
 import { SessionSelectionController } from '../common/session-selection.js'
-import { formatImPermissionSubmissionNotice, submitImPermissionDecision, syncImPermissionState } from '../common/permission-sync.js'
+import {
+  captureImPermissionCommands,
+  formatImPermissionSubmissionNotice,
+  submitImPermissionDecision,
+  syncImPermissionState,
+} from '../common/permission-sync.js'
 import { isAllowedUser, tryPair } from '../common/pairing.js'
 import { PAIRING_REQUIRED, PAIRING_SUCCESS } from '../common/pairing-notice.js'
 import { TelegramMediaService } from './media.js'
@@ -72,7 +76,11 @@ async function withGrammySignal<T>(
   }
 }
 
-type TelegramContext = Context & { queuedStop?: ReturnType<typeof prepareStop> }
+type TelegramContext = Context & {
+  queuedStop?: ReturnType<typeof prepareStop>
+  permissionCommands?: ReturnType<typeof captureImPermissionCommands>
+}
+type TelegramPermissionPrompt = { messageId?: number }
 export const bot = new Bot<TelegramContext>(config.telegram.botToken)
 bot.use((_ctx, next) => adapterMigrationLifecycle.isQuiescing ? Promise.resolve() : adapterMigrationLifecycle.track(next()))
 const bridge = new WsBridge(config.serverUrl, 'tg', undefined, { onDisconnect: discardReply })
@@ -107,6 +115,7 @@ bot.use((ctx, next) => {
   const chatId = String(ctx.chat.id)
   // The command handler runs inside this update's queue slot, after the lease.
   if (ctx.hasCommand('stop')) ctx.queuedStop = prepareStop(bridge, sessionStore, chatId)
+  if (ctx.message?.text) ctx.permissionCommands = captureImPermissionCommands(pendingPermissions.get(chatId))
   return enqueue(chatId, async () => { await next() }, (_, message) => ctx.reply(message))
 })
 const attachmentStore = new AttachmentStore()
@@ -116,7 +125,7 @@ const media = new TelegramMediaService(bot, attachmentStore)
 const pendingProjectSelection = new ProjectPicker(httpClient)
 const runtimeStates = new Map<string, ChatRuntimeState>()
 const pendingPermissions = new Map<string, Set<string>>()
-const promptedPermissions = new Map<string, Set<string>>()
+const promptedPermissions = new Map<string, Map<string, TelegramPermissionPrompt>>()
 const submittingPermissions = new Map<string, Set<string>>()
 /** Per-chat outbound image watcher for Agent-produced markdown images. */
 const tgImageWatchers = new Map<string, ImageBlockWatcher>()
@@ -428,9 +437,10 @@ async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<
 
     case 'permission_request': {
       const pending = pendingPermissions.get(chatId) ?? new Set<string>()
-      const prompted = promptedPermissions.get(chatId) ?? new Set<string>()
+      const prompted = promptedPermissions.get(chatId) ?? new Map<string, TelegramPermissionPrompt>()
       if (prompted.has(msg.requestId) || submittingPermissions.get(chatId)?.has(msg.requestId)) break
-      prompted.add(msg.requestId)
+      const prompt: TelegramPermissionPrompt = {}
+      prompted.set(msg.requestId, prompt)
       promptedPermissions.set(chatId, prompted)
       pending.add(msg.requestId)
       pendingPermissions.set(chatId, pending)
@@ -448,7 +458,9 @@ async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<
         .text('♾️ 永久允许', `permit:${msg.requestId}:always`)
         .row()
         .text('❌ 拒绝', `permit:${msg.requestId}:no`)
-      await bot.api.sendMessage(numericChatId, text, { reply_markup: keyboard })
+      // onSettled drops this prompt on replacement. A late send can only update its own card.
+      const sent = await bot.api.sendMessage(numericChatId, text, { reply_markup: keyboard })
+      prompt.messageId = sent.message_id
       break
     }
 
@@ -589,7 +601,7 @@ for (const command of ['allow', 'always', 'allow-always', 'deny'] as const) {
  *  routing, enqueue, ensureSession, sendUserMessage with attachments.
  *  Caller has already extracted text and attachments from the context. */
 async function routeUserMessage(
-  ctx: Context,
+  ctx: TelegramContext,
   text: string,
   attachments: AttachmentRef[],
   loadAttachments?: () => Promise<AttachmentRef[]>,
@@ -617,9 +629,7 @@ async function routeUserMessage(
       attachments = await loadAttachments()
       target.assertUnchanged()
     }
-    const permissionDecision = !hasAttachments
-      ? parsePermissionCommand(text, pendingPermissions.get(chatId))
-      : null
+    const permissionDecision = !hasAttachments ? ctx.permissionCommands?.(text) : null
     if (permissionDecision) {
       await handlePermissionDecision(chatId, permissionDecision)
       return
@@ -745,13 +755,19 @@ bot.on('callback_query:data', async (ctx) => {
   }
   if (!dedup.tryRecord(`telegram:callback:${ctx.callbackQuery.id}`)) return
   const data = ctx.callbackQuery.data
-  await enqueue(String(ctx.chat.id), async () => {
+  const chatId = String(ctx.chat.id)
+  await enqueue(chatId, async () => {
     if (await tryHandleTelegramSelectionCallback(data, ctx, commandController)) return
 
     if (!data.startsWith('permit:')) return
 
     const decision = parsePermitCallbackData(data)
     if (!decision) return
+    const prompt = promptedPermissions.get(chatId)?.get(decision.requestId)
+    if (prompt?.messageId === undefined || prompt.messageId !== ctx.callbackQuery.message?.message_id) {
+      await ctx.answerCallbackQuery('权限请求已失效').catch(() => {})
+      return
+    }
     await commandController.handlePermissionCallback(ctx, decision, pendingPermissions, submittingPermissions)
   })
 })

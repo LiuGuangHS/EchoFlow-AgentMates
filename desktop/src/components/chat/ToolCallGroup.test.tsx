@@ -2,10 +2,14 @@ import '@testing-library/jest-dom/vitest'
 import { act, fireEvent, render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { subagentsApi } from '@/api/subagents'
+import * as clipboard from '@/lib/clipboard'
+import { clearDisclosureMemory } from '@/lib/disclosureMemory'
 import { createDefaultSessionState, useChatStore } from '@/stores/chatStore'
 import { useSettingsStore } from '@/stores/settingsStore'
 import type { UIMessage } from '@/types/chat'
 import { ToolCallGroup } from './ToolCallGroup'
+import { resetAgentRunActivityCache } from './useAgentRunActivity'
 
 type Call = Extract<UIMessage, { type: 'tool_use' }>
 type Result = Extract<UIMessage, { type: 'tool_result' }>
@@ -21,6 +25,12 @@ function result(id: string, content: unknown, isError = false): [string, Result]
 const first = agent('review')
 const second = agent('build')
 const child: Call = { ...agent('read'), toolName: 'Read', input: { file_path: 'source.ts' }, parentToolUseId: first.id }
+
+afterEach(() => {
+  clearDisclosureMemory()
+  resetAgentRunActivityCache()
+  vi.restoreAllMocks()
+})
 
 function group(toolCalls: Call[], results: [string, Result][] = [], props: Partial<React.ComponentProps<typeof ToolCallGroup>> = {}) {
   return (
@@ -137,6 +147,107 @@ describe('Agent dispatch status', () => {
     expect(Array.from(locations, element => element.textContent)).toEqual([
       'src/build`notes.ts:12', '`draft``notes`', 'docs/guide.md',
     ])
+  })
+
+  it('keeps disclosure choices with the original call when another run reuses a message block', () => {
+    const renderCall = (call: Call) => group([call], [result(call.toolUseId, 'Reviewed')], {
+      sessionId: 'local',
+      childToolCallsByParent: new Map([[call.toolUseId, [{ ...child, parentToolUseId: call.toolUseId }]]]),
+    })
+    const header = () => screen.getByRole('button', { name: /dispatched an agent/i })
+    const { rerender } = render(renderCall(first))
+    fireEvent.click(header())
+    fireEvent.click(screen.getByRole('button', { name: 'Expand agent' }))
+
+    rerender(renderCall({ ...second, id: first.id }))
+    expect(header()).toHaveAttribute('aria-expanded', 'false')
+    fireEvent.click(header())
+    expect(screen.getByRole('button', { name: 'Expand agent' })).toHaveAttribute('aria-expanded', 'false')
+
+    rerender(renderCall(first))
+    expect(header()).toHaveAttribute('aria-expanded', 'true')
+    expect(screen.getByRole('button', { name: 'Collapse agent' })).toHaveAttribute('aria-expanded', 'true')
+  })
+
+  it('restores a nested agent result after remount with current counts and a working copy button', async () => {
+    const copy = vi.spyOn(clipboard, 'copyTextToClipboard').mockResolvedValue(true)
+    const shell: Call = { ...agent('shell'), toolName: 'Bash', input: { command: 'ls src' }, parentToolUseId: child.id }
+    const props = {
+      sessionId: 'local',
+      childToolCallsByParent: new Map([[first.id, [child]], [child.id, [shell]]]),
+    }
+    const header = () => screen.getByRole('button', { name: /dispatched 2 agents/i })
+    const output = result(shell.id, 'original.ts')
+    const view = render(group([first, second], [output], props))
+    fireEvent.click(header())
+    fireEvent.click(screen.getAllByRole('button', { name: 'Expand agent' })[0]!)
+    fireEvent.click(screen.getByText('ls src'))
+    expect(screen.getByText('original.ts', { selector: 'pre' })).toBeVisible()
+    view.unmount()
+
+    const results = [output, result(first.id, 'Reviewed'), result(second.id, 'Build failed', true)]
+    const restored = render(group([first, second], results, props))
+    expect(header()).toHaveAccessibleName(/1 failed · 1 done/)
+    expect(header()).toHaveAttribute('aria-expanded', 'true')
+    expect(screen.getByRole('button', { name: 'Collapse agent' })).toHaveAttribute('data-chat-disclosure', 'true')
+    expect(screen.getByText('original.ts', { selector: 'pre' })).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: 'Copy' }))
+    expect(copy).toHaveBeenCalledExactlyOnceWith('original.ts')
+    expect(await screen.findByRole('button', { name: 'Copied' })).toBeEnabled()
+    fireEvent.click(header())
+    restored.unmount()
+    render(group([first, second], results, props))
+    expect(header()).toHaveAttribute('aria-expanded', 'false')
+  })
+
+  it('restores lazy tool details only in their original session without refetching', async () => {
+    const fetch = vi.spyOn(subagentsApi, 'getRunByTool').mockResolvedValue({
+      sessionId: 'local', toolUseId: first.id, agentId: 'agent', status: 'completed',
+      truncated: false, source: 'subagent-jsonl',
+      messages: [
+        { id: 'cmd', type: 'tool_use', timestamp: '2026-01-01T00:00:01Z',
+          content: [{ type: 'tool_use', id: 'shell', name: 'Bash', input: { command: 'ls lib' } }] },
+        { id: 'output', type: 'tool_result', timestamp: '2026-01-01T00:00:02Z',
+          content: [{ type: 'tool_result', tool_use_id: 'shell', content: 'cached.ts' }] },
+      ],
+    })
+    const card = (sessionId: string) => group([first], [result(first.id, 'Reviewed')], { sessionId })
+    const view = render(card('local'))
+    const header = () => screen.getByRole('button', { name: /dispatched an agent/i })
+    fireEvent.click(header())
+    fireEvent.click(screen.getByRole('button', { name: 'Expand agent' }))
+    fireEvent.click(await screen.findByText('ls lib'))
+    expect(screen.getByText('cached.ts', { selector: 'pre' })).toBeVisible()
+    view.unmount()
+
+    const branch = render(card('branch'))
+    expect(header()).toHaveAttribute('aria-expanded', 'false')
+    fireEvent.click(header())
+    expect(screen.getByRole('button', { name: 'Expand agent' })).toHaveAttribute('aria-expanded', 'false')
+    branch.rerender(card('local'))
+    expect(await screen.findByText('cached.ts', { selector: 'pre' })).toBeVisible()
+    expect(fetch).toHaveBeenCalledExactlyOnceWith('local', first.id, undefined)
+  })
+
+  it('keeps a pinned run and restores only the matching execution of a replaced step', () => {
+    const stable = { ...child, parentToolUseId: undefined }
+    const run = (toolUseId: string, earlier: Call[] = []) => group([
+      ...earlier, stable, { ...stable, id: 'reused', toolUseId, input: { file_path: 'second.ts' } },
+    ], [result(toolUseId, 'File body')], { sessionId: 'local' })
+    const view = render(run('first'))
+    const activity = () => screen.getByTestId('activity-group')
+    fireEvent.click(activity().querySelector('[data-chat-disclosure]')!)
+    fireEvent.click(screen.getByText('second.ts'))
+    expect(activity().querySelector('[data-tool-call-details]')).toBeVisible()
+    view.rerender(run('second'))
+    expect(activity()).toHaveAttribute('data-expanded', 'true')
+    expect(activity().querySelector('[data-tool-call-details]')).toBeNull()
+    view.rerender(run('first'))
+    expect(activity().querySelector('[data-tool-call-details]')).toBeVisible()
+    view.unmount()
+    render(run('first', [{ ...stable, id: 'earlier', toolUseId: 'earlier' }]))
+    expect(activity()).toHaveAttribute('data-expanded', 'true')
+    expect(activity().querySelectorAll('[data-tool-call-details]')).toHaveLength(1)
   })
 
   it('keeps failure first and counts agents as a parallel group settles', () => {
@@ -308,6 +419,54 @@ describe('Memory tool summaries', () => {
     expect(summary).not.toHaveTextContent(/Awaiting approval|Running/)
     expect(summary).toHaveTextContent('1 failed')
     expect(summary).toHaveTextContent('1ms')
+  })
+
+  it('restores memory details independently when an older page extends a mixed run', () => {
+    const regular = { ...agent('regular'), toolName: 'Bash', input: { command: 'bun test' } }
+    const calls = [memory, regular, { ...child, parentToolUseId: undefined }]
+    const run = (sessionId: string, tools: Call[] = calls) => group(tools, [result(memory.id, 'Preferences')], { sessionId })
+    const header = () => screen.getByRole('button', { name: /memory reference/ })
+    const details = () => screen.getByRole('button', { name: 'Tool details' })
+    const memoryRow = () => screen.getByTestId('memory-tool-activity-card').querySelector('[data-tool-call-chrome]')!
+    const view = render(run('local'))
+    fireEvent.click(header())
+    fireEvent.click(details())
+    fireEvent.click(memoryRow().querySelector('button[data-chat-disclosure]')!)
+    expect(memoryRow().querySelector('[data-tool-call-details]')).toBeVisible()
+    view.unmount()
+
+    const restored = render(run('local', [pending, ...calls]))
+    expect(header()).toHaveAttribute('aria-expanded', 'true')
+    expect(details()).toHaveAttribute('data-chat-disclosure', 'true')
+    expect(details()).toHaveAttribute('aria-expanded', 'true')
+    const card = screen.getByTestId('memory-tool-activity-card')
+    expect(card.querySelectorAll('[data-tool-call-details]')).toHaveLength(1)
+    expect(card.querySelector('[data-tool-use-id="read-memory"] [data-tool-call-details]')).toBeVisible()
+    expect(screen.getByTestId('activity-group')).toHaveAttribute('data-expanded', 'false')
+    restored.rerender(run('branch'))
+    expect(header()).toHaveAttribute('aria-expanded', 'false')
+    fireEvent.click(header())
+    expect(details()).toHaveAttribute('aria-expanded', 'false')
+  })
+
+  it('keeps a thought separate from the memory summary across sessions and remounts', () => {
+    const run = (sessionId: string) => group([memory], [], {
+      sessionId,
+      steps: [
+        { kind: 'thinking', message: { id: 'thought', type: 'thinking', content: 'Review preferences.', timestamp: 0 } },
+        { kind: 'tool', toolCall: memory },
+      ],
+    })
+    const view = render(run('local'))
+    fireEvent.click(screen.getByText('Review preferences.'))
+    expect(view.container.querySelector('[data-thinking-content]')).toBeVisible()
+    view.rerender(run('branch'))
+    expect(view.container.querySelector('[data-thinking-content]')).toBeNull()
+    view.unmount()
+
+    const restored = render(run('local'))
+    expect(restored.container.querySelector('[data-thinking-content]')).toBeVisible()
+    expect(screen.getByRole('button', { name: /memory reference/ })).toHaveAttribute('aria-expanded', 'false')
   })
 
   it('keeps completed memory separate from ongoing regular calls', () => {

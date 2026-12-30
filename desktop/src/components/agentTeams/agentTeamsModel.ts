@@ -211,7 +211,7 @@ function sameTeamMember(left: TeamMember, right: TeamMember): boolean {
   return leftAliases.some(alias => rightAliases.includes(alias))
 }
 
-function sameWorkbenchRun(left: TeamWorkbenchSnapshot['team'], right: TeamWorkbenchSnapshot['team']): boolean {
+export function sameWorkbenchRun(left: TeamWorkbenchSnapshot['team'], right: TeamWorkbenchSnapshot['team']): boolean {
   return left.name === right.name &&
     left.leadSessionId === right.leadSessionId &&
     left.incarnationId === right.incarnationId &&
@@ -780,7 +780,8 @@ export function parseCommunicationMessage(message: TeamWorkbenchMessage) {
   const fields = payload ?? { reason: message.bodyTruncated && raw.startsWith('{') ? undefined : raw }
   const idleReason = firstNonEmptyString(fields, ['idleReason'])
   const completedTaskId = firstNonEmptyString(fields, ['completedTaskId'])
-  const taskId = message.taskId ?? firstNonEmptyString(fields, ['taskId']) ?? completedTaskId
+  const payloadTaskId = firstNonEmptyString(fields, ['taskId'])
+  const taskId = message.taskId ?? payloadTaskId ?? completedTaskId
   const summaries = [message.summary?.trim(), firstNonEmptyString(fields, ['summary'])]
   const details = LIFECYCLE_DETAIL_FIELDS.map(field => firstNonEmptyString(fields, [field]))
   if (completedTaskId && completedTaskId !== taskId) details.push(`#${completedTaskId}`)
@@ -800,6 +801,7 @@ export function parseCommunicationMessage(message: TeamWorkbenchMessage) {
     body: {
       kind: body.kind,
       type,
+      conflictingTaskId: [completedTaskId, payloadTaskId].some(id => id && id !== taskId),
       idleReason,
       completedStatus: firstNonEmptyString(fields, ['completedStatus']),
       detail: [...new Set(details.filter(Boolean))].join(' · '),

@@ -1898,6 +1898,43 @@ it('prompts once after snapshot restoration and isolates identical request IDs b
   expect(runtime.getRuntimeState(chat).pendingPermissionCount).toBe(1)
 })
 
+it.each(['允许一次', '2', '/always approval', '/deny approval'])(
+  'WeChat never applies queued %s to a replacement approval with the same request ID', async text => {
+    const peer = new WechatPeer()
+    const socket = spyOn(sockets as unknown as { default: () => WechatPeer }, 'default').mockReturnValue(peer)
+    Object.assign(socket, { OPEN: 1, CLOSED: 3 })
+    try {
+      runtime.sessionStore.set(chat, 'fixture', home)
+      runtime.bridge.connectSession(chat, 'fixture')
+      runtime.bridge.onServerMessage(chat, msg => runtime.handleServerMessage(chat, msg))
+      await peer.receive({ ...request, requestInstanceId: 'original' })
+      const hold = Promise.withResolvers<void>()
+      const previous = enqueue(chat, () => hold.promise)
+      const queued = command(text)
+      const next = { ...request, requestInstanceId: 'replacement', toolName: 'Write' }
+      try {
+        await peer.receive(next, snapshot, next)
+      } finally {
+        hold.resolve()
+        await Promise.all([previous, queued])
+      }
+      expect(peer.sent).toEqual([])
+      expect(attempts.map(message => message.item_list[0].text_item.text)).toEqual([
+        expect.stringContaining('Read'), expect.stringContaining('Write'), expect.stringContaining('未找到待确认'),
+      ])
+      expect(runtime.getRuntimeState(chat).pendingPermissionCount).toBe(1)
+      await command('/always approval')
+      await command('3')
+      expect(peer.sent).toEqual([{
+        type: 'permission_response', requestId: 'approval', requestInstanceId: 'replacement', allowed: true, rule: 'always',
+      }])
+    } finally {
+      runtime.bridge.destroy()
+      socket.mockRestore()
+    }
+  },
+)
+
 it('suppresses a retry while the decision is submitted and forgets the notice on settlement', async () => {
   replies.push(Response.json({ ret: 42 }))
   await expect(runtime.handleServerMessage(chat, request)).rejects.toThrow('returned 42')

@@ -236,7 +236,7 @@ export class SettingsService {
     )
   }
 
-  /** 更新用户级设置（顶层浅合并，并保留桌面终端的未知子字段） */
+  /** 顶层浅合并，在写锁内保留各偏好分组未涉及的子字段。 */
   async updateUserSettings(settings: Record<string, unknown>, commitProvider?: CommitJsonUpdate): Promise<void> {
     if (Object.hasOwn(settings, 'outputLimitRetry')) {
       const value = settings.outputLimitRetry
@@ -268,14 +268,10 @@ export class SettingsService {
     const filePath = this.getUserSettingsPath()
     await this.withWriteLock(filePath, async (current, previous) => {
       const merged = Object.assign({}, current, settings)
-      const currentDesktopTerminal = normalizeJsonObject(current.desktopTerminal)
-      const updatedDesktopTerminal = normalizeJsonObject(settings.desktopTerminal)
-      if (currentDesktopTerminal && updatedDesktopTerminal) {
-        merged.desktopTerminal = Object.assign(
-          {},
-          currentDesktopTerminal,
-          updatedDesktopTerminal,
-        )
+      for (const key of ['desktopTerminal', 'network', 'localRedaction', 'autoQuestion']) {
+        const stored = normalizeJsonObject(current[key])
+        const patch = normalizeJsonObject(settings[key])
+        if (stored && patch) merged[key] = { ...stored, ...patch }
       }
       await this.writeJsonFile(filePath, merged, previous, commitProvider)
       if (Object.hasOwn(settings, 'nextPromptSuggestionsEnabled') && merged.nextPromptSuggestionsEnabled !== true) {

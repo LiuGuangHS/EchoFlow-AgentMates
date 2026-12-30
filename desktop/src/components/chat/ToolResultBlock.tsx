@@ -5,9 +5,9 @@ import { CircleAlert, CircleCheck } from 'lucide-react'
 import { Badge } from '@/components/ui/Badge'
 import { t as translateNow, useTranslation } from '../../i18n'
 import { useToolDisclosure } from '@/components/chat/useToolDisclosure'
-import { extractToolResultImages } from '../../lib/toolResultContent'
+import { extractToolResultImages, toolResultBlockText } from '../../lib/toolResultContent'
 import { InlineImageGallery } from './InlineImageGallery'
-import { ToolResultImages } from './ToolResultImages'
+import { ToolResultMedia } from './ToolResultImages'
 
 type Props = {
   content: unknown
@@ -59,15 +59,7 @@ export const ToolResultBlock = memo(function ToolResultBlock({ content, isError,
         </Badge>
       </button>
 
-      {/* Pictures the tool returned as image blocks */}
-      {hasImages ? (
-        <ToolResultImages
-          images={toolImages.images}
-          omitted={toolImages.dropped}
-          toolName={toolName}
-          className="px-3 py-2"
-        />
-      ) : null}
+      <ToolResultMedia key={disclosureKey} content={content} isError={isError} toolName={toolName} className="px-3 py-2" />
 
       {/* Inline image gallery from detected paths */}
       <InlineImageGallery text={text} />
@@ -101,41 +93,6 @@ export const ToolResultBlock = memo(function ToolResultBlock({ content, isError,
   )
 })
 
-// A tool can also return ordinary JSON. Only unwrap a content envelope when
-// every field and block is accounted for, otherwise keep the whole structure.
-function blockText(content: object): string | undefined {
-  let blocks: unknown[]
-  if (Array.isArray(content)) {
-    blocks = content
-  } else {
-    if (!('content' in content) || !Array.isArray(content.content)) return
-    const completed = 'status' in content && content.status === 'completed'
-    if (Object.keys(content).some(key => key !== 'content' && !(completed && key === 'status'))) return
-    blocks = content.content
-  }
-
-  const lines: string[] = []
-  for (const block of blocks) {
-    if (typeof block === 'string') {
-      lines.push(block)
-      continue
-    }
-    if (!block || typeof block !== 'object') return
-    const type = 'type' in block ? block.type : undefined
-    // The image strip owns both displayed and rejected images. In particular,
-    // never inspect a source the extractor skipped after the count limit.
-    if (type === 'image') {
-      if (Object.keys(block).some(key => !['type', 'source', 'mimeType', 'data'].includes(key))) return
-      continue
-    }
-    if (type !== undefined && type !== 'text') return
-    if (!('text' in block) || typeof block.text !== 'string') return
-    if (Object.keys(block).some(key => key !== 'text' && key !== 'type')) return
-    lines.push(block.text)
-  }
-  return lines.filter(Boolean).join('\n')
-}
-
 // Nested tool results can also occur inside business data or error details.
 // Remove only the image bytes before serializing, never edit literal strings.
 function withoutImageBytes(_key: string, value: unknown): unknown {
@@ -151,7 +108,7 @@ function withoutImageBytes(_key: string, value: unknown): unknown {
 export function extractTextContent(content: unknown, jsonIndent = 2): string {
   if (!content || typeof content !== 'object') return String(content ?? '')
   try {
-    return blockText(content) ?? JSON.stringify(content, withoutImageBytes, jsonIndent) ?? ''
+    return toolResultBlockText(content) ?? JSON.stringify(content, withoutImageBytes, jsonIndent) ?? ''
   } catch {
     // Keep a diagnostic even when a malformed result cannot be serialized.
     for (const key of ['error', 'message', 'text']) {

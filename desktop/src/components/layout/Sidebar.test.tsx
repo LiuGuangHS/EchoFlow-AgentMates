@@ -5,6 +5,7 @@ import { endConnection } from '@/api/connectionLifetime'
 import { reviewApi } from '@/api/review'
 import { useKeyboardShortcuts } from '@/hooks/useKeyboardShortcuts'
 import * as phone from '@/lib/phoneWorkspace'
+import type { WorkspaceEvent, WorkspaceRequest } from '../../../../src/shared/phoneWorkspace'
 import { TOUCH_H5_ATTRIBUTE } from '@/lib/touchH5'
 import { usePhoneWorkspaceBack } from '../mobile/mobileNavigation'
 vi.mock('../../pages/ActiveSession', () => ({ ActiveSession: () => null }))
@@ -41,6 +42,7 @@ const sessionsApiMock = vi.hoisted(() => ({
   pinSession: vi.fn(),
   setArchived: vi.fn(),
   getSummary: vi.fn(),
+  getAttention: vi.fn(),
   getFullHistory: vi.fn(),
   create: vi.fn(),
   list: vi.fn(),
@@ -136,6 +138,15 @@ vi.mock('../../i18n', () => ({
       'sidebar.sessionNeedsAttention': 'Waiting for your approval',
       'sidebar.taskView': 'Task view',
       'sidebar.tasks': 'Tasks',
+      'inbox.itemMenu': 'Task actions for {name}',
+      'inbox.attentionCount': 'Chats: {sessions} · Requests: {requests}',
+      'inbox.pendingCount': 'Pending: {count}',
+      'inbox.question': 'Answer question',
+      'inbox.teamPlan': 'Review team plan',
+      'inbox.remindShort': 'Remind in 15 minutes',
+      'inbox.cancel': 'Cancel reminder',
+      'inbox.later': 'Snoozed',
+      'inbox.uncertain': 'Check in chat',
       'sidebar.taskGroup.running': 'In progress',
       'sidebar.taskGroup.today': 'Today',
       'sidebar.taskGroup.yesterday': 'Yesterday',
@@ -471,6 +482,8 @@ describe('Sidebar', () => {
     repositoryContextMock.mockReset()
     repositoryContextMock.mockImplementation(async (workDir: string) => ({ repoRoot: null, workDir }))
     sessionsApiMock.create.mockReset()
+    sessionsApiMock.getFullHistory.mockReset()
+    sessionsApiMock.getAttention.mockReset().mockImplementation(() => new Promise(() => {}))
     sessionsApiMock.list.mockReset()
     sessionsApiMock.listProjectHistory.mockReset()
     sessionsApiMock.listProjectHistory.mockResolvedValue({ sessions: [], nextCursor: null })
@@ -530,6 +543,7 @@ describe('Sidebar', () => {
       setSessionsArchived,
     })
     useChatStore.setState({
+      sessions: {},
       connectToSession,
       disconnectSession,
     } as Partial<ReturnType<typeof useChatStore.getState>>)
@@ -542,6 +556,7 @@ describe('Sidebar', () => {
   afterEach(() => {
     vi.useRealTimers()
     cleanup()
+    window.localStorage.removeItem('agentmates-task-reminders')
     act(() => {
       hydrateProjectDisplayNames({}, Number.MAX_SAFE_INTEGER)
     })
@@ -1937,6 +1952,23 @@ describe('Sidebar', () => {
     expect(repositoryContextMock).toHaveBeenCalledTimes(1)
   })
 
+  it('uses the resolved project key for expertise defaults while launching the chosen subdirectory', async () => {
+    const sourceFolder = '/workspace/repository/packages/app'
+    const projectKey = '/workspace/repository'
+    desktopUiPreferencesApiMock.updateProjectDirectories.mockResolvedValueOnce({
+      ok: true, projectKey, mainDirectory: sourceFolder, additionalDirectories: [],
+    })
+    createSession.mockResolvedValue('created-project-session')
+    render(<Sidebar />)
+    fireEvent.click(screen.getByRole('button', { name: 'New project' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Use existing folder' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Choose project source' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Submit create project' }))
+    await waitFor(() => expect(connectToSession).toHaveBeenCalledWith('created-project-session'))
+    expect(createSession).toHaveBeenCalledExactlyOnceWith(sourceFolder, { projectKey })
+    expect(repositoryContextMock).toHaveBeenCalledOnce()
+  })
+
   it('opens the session before repository context resolves and falls back after lookup failure', async () => {
     const repositoryContext = createDeferred<{ repoRoot: string | null; workDir?: string }>()
     repositoryContextMock.mockReturnValueOnce(repositoryContext.promise)
@@ -2384,6 +2416,77 @@ describe('Sidebar', () => {
       }
     })
 
+    it.each([
+      [200, { type: 'success', message: 'common.fileSaved' }],
+      [204, undefined],
+      [500, { type: 'error', message: 'sidebar.exportFailed' }],
+    ] as const)('waits for the phone Markdown picker receipt (%i) for the tapped session', async (status, toast) => {
+      const row = makeSession('2d28cbfc-601a-456b-be67-d2aa729605cd', '旅行/计划', '/repo', '2026-01-01')
+      useSessionStore.setState({ sessions: [row, session] })
+      useTabStore.setState({ activeTabId: session.id })
+      const saves: Extract<WorkspaceRequest, { type: 'saveExport' }>[] = []
+      const workspace = new phone.PhoneWorkspace({ postMessage: data => {
+        const message: WorkspaceRequest = JSON.parse(data)
+        if (message.type === 'saveExport') saves.push(message)
+      } })
+      vi.mocked(phone.getPhoneWorkspace).mockReturnValue(workspace)
+      const receive = (event: WorkspaceEvent) => window.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(event) }))
+      const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+      try {
+        const started = workspace.start()
+        receive({ type: 'welcome', name: 'Desk', remote: true, fileExport: true, markdownExport: true })
+        await started
+        sessionsApiMock.getFullHistory.mockResolvedValueOnce({
+          messages: [{ id: '1', type: 'user', timestamp: '', content: '出发 🌱' }],
+        })
+        render(<Sidebar />)
+        fireEvent.click(screen.getByRole('button', { name: 'More actions for ' + row.title }))
+        fireEvent.click(screen.getByRole('menuitem', { name: 'sidebar.exportMarkdown' }))
+        expect(sessionsApiMock.getFullHistory).toHaveBeenCalledExactlyOnceWith(row.id, { signal: expect.any(AbortSignal) })
+        await waitFor(() => expect(saves).toHaveLength(1))
+        expect(saves[0]).toMatchObject({
+          sessionId: row.id, name: '旅行-计划.md',
+          data: Buffer.from('# 旅行/计划\n\n## User\n\n出发 🌱\n').toString('base64'),
+        })
+        expect(addToast).not.toHaveBeenCalled()
+        await act(async () => { receive({ type: 'response', id: saves[0]!.id, status }) })
+        if (toast) expect(addToast).toHaveBeenCalledExactlyOnceWith(toast)
+        else expect(addToast).not.toHaveBeenCalled()
+        expect(click).not.toHaveBeenCalled()
+        expect(connectToSession).not.toHaveBeenCalled()
+      } finally {
+        click.mockRestore()
+        window.dispatchEvent(new Event('pagehide'))
+      }
+    })
+
+    it.each([
+      ['an older phone', '2d28cbfc-601a-456b-be67-d2aa729605cd', false],
+      ['an unsupported session ID', 'phone-session', true],
+    ] as const)('disables only Markdown export for %s', async (_, id, markdownExport) => {
+      const workspace = phone.getPhoneWorkspace()!
+      workspace.connected = true
+      workspace.fileExport = true
+      workspace.markdownExport = markdownExport
+      const row = makeSession(id, 'Plan', '/repo', '2026-01-01')
+      useSessionStore.setState({ sessions: [row] })
+      const copy = vi.spyOn(await import('@/lib/clipboard'), 'copyTextToClipboard').mockResolvedValue(true)
+      try {
+        render(<Sidebar />)
+        fireEvent.click(screen.getByRole('button', { name: 'More actions for Plan' }))
+        const download = screen.getByRole('menuitem', { name: 'sidebar.exportMarkdown' })
+        expect(download).toBeDisabled()
+        fireEvent.click(download)
+        expect(sessionsApiMock.getFullHistory).not.toHaveBeenCalled()
+        sessionsApiMock.getFullHistory.mockResolvedValueOnce({ messages: [] })
+        fireEvent.click(screen.getByRole('menuitem', { name: 'sidebar.copyMarkdown' }))
+        await waitFor(() => expect(addToast).toHaveBeenCalledExactlyOnceWith({ type: 'success', message: 'common.copied' }))
+        expect(copy).toHaveBeenCalledExactlyOnceWith('# Plan\n')
+      } finally {
+        copy.mockRestore()
+      }
+    })
+
     it('opens GitHub in the phone browser without navigating this workspace', () => {
       const post = vi.fn()
       vi.mocked(phone.getPhoneWorkspace).mockReturnValue(new phone.PhoneWorkspace({ postMessage: data => post(JSON.parse(data)) }))
@@ -2672,6 +2775,7 @@ describe('Sidebar', () => {
       // The batch toolbar and fixed desktop dock used to cover the list on a short screen.
       expect(screen.getByRole('complementary')).toHaveClass('overflow-y-auto')
       expect(screen.getByTestId('sidebar-session-scroll-area')).toHaveClass('shrink-0')
+      expect(screen.getByTestId('sidebar-session-scroll-area')).not.toHaveClass('scroll-pb-[60px]')
       expect(screen.getByTestId('sidebar-settings-dock')).toHaveClass('sticky')
       expect(screen.queryByRole('button', { name: /More actions for/ })).not.toBeInTheDocument()
       fireEvent.click(screen.getByTitle(session.title))
@@ -2881,6 +2985,25 @@ describe('Sidebar', () => {
     expect(result.current.ids).toEqual([])
     expect(sessionsApiMock.pinSession).toHaveBeenLastCalledWith('a', false)
     expect(sessionsApiMock.pinSession).not.toHaveBeenCalledWith('b', false)
+  })
+
+  it('downloads Markdown from the browser menu for a legacy ID without a save toast', async () => {
+    const item = makeSession('abc', 'Browser plan', '/workspace/alpha', '2026-01-01')
+    useSessionStore.setState({ sessions: [item] })
+    sessionsApiMock.getFullHistory.mockResolvedValueOnce({ messages: [] })
+    const downloads: string[] = []
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+      downloads.push(this.download)
+    })
+    try {
+      render(<Sidebar />)
+      fireEvent.contextMenu(screen.getByText(item.title))
+      await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'sidebar.exportMarkdown' })) })
+      expect(downloads).toEqual(['Browser plan.md'])
+      expect(addToast).not.toHaveBeenCalled()
+    } finally {
+      click.mockRestore()
+    }
   })
 
   it('pins a session above projects without duplicating it and exports the original history', async () => {
@@ -3641,6 +3764,7 @@ describe('Sidebar', () => {
 
     expect(screen.getByTestId('sidebar-settings-dock')).toHaveClass('sidebar-settings-dock')
     expect(screen.getByTestId('sidebar-settings-dock')).toHaveClass('absolute', 'bottom-0')
+    expect(screen.getByTestId('sidebar-session-scroll-area')).toHaveClass('scroll-pt-3', 'scroll-pb-[60px]')
   })
 
   // 「素」: refresh and batch-manage are list maintenance, not peers of search.
@@ -4291,6 +4415,7 @@ describe('Sidebar', () => {
 
     it('marks a session that is stopped on a permission prompt as waiting, not running', async () => {
       seedSessions()
+      sessionsApiMock.getAttention.mockResolvedValue({ version: 1, scope: 'attention', complete: true, sessions: [] })
       useChatStore.setState({
         sessions: {
           // chatState 故意不是 'permission_pending'：`status` 消息会在卡片还开着时
@@ -4302,10 +4427,123 @@ describe('Sidebar', () => {
       render(<Sidebar />)
       await act(async () => { toggleBell() })
 
-      const runningGroup = screen.getByTestId('sidebar-task-group-running')
-      const waitingRow = within(runningGroup).getByRole('button', { name: /Today Session/ })
+      const attentionGroup = screen.getByTestId('sidebar-task-group-attention')
+      expect(within(attentionGroup).getByText('Chats: 1 · Requests: 1')).toBeInTheDocument()
+      expect(screen.queryByTestId('sidebar-task-group-running')).not.toBeInTheDocument()
+      const waitingRow = within(attentionGroup).getByRole('button', { name: /^Today Session/ })
       expect(within(waitingRow).getByLabelText('Waiting for your approval')).toBeInTheDocument()
       expect(within(waitingRow).queryByLabelText('Session running')).not.toBeInTheDocument()
+    })
+
+    it('gets an older lead with multiple decisions, snoozes it, and protects its active work from archive', async () => {
+      seedSessions()
+      const row = makeSession('older', 'Archived project work', '/workspace/alpha', daysAgoIso(150))
+      sessionsApiMock.getAttention.mockResolvedValue({
+        scope: 'attention', version: 1, hostId: 'dev', complete: true, sessions: [
+          { id: row.id, complete: true, activityState: 'waiting', decisions: [
+            { kind: 'question', toolName: 'AskUserQuestion', requestId: 'q', requestInstanceId: 'i' },
+            { kind: 'team_plan', planId: 'plan', incarnationId: 'team', revision: 1 },
+          ] },
+        ],
+      })
+      sessionsApiMock.getSummary.mockResolvedValue(row)
+      render(<Sidebar />)
+      expect(sessionsApiMock.getAttention).not.toHaveBeenCalled()
+      await act(async () => { toggleBell() })
+      const group = await screen.findByTestId('sidebar-task-group-attention')
+      expect(within(group).getByText('Chats: 1 · Requests: 2')).toBeInTheDocument()
+      expect(within(group).getByText('Pending: 2')).toBeInTheDocument()
+      expect(screen.getAllByText(row.title)).toHaveLength(1)
+      expect(useSessionStore.getState().sessions.some(session => session.id === row.id)).toBe(false)
+      const menu = () => screen.getByRole('button', { name: 'Task actions for ' + row.title })
+      fireEvent.click(menu())
+      const list = await screen.findByRole('listbox')
+      expect(within(list).getByRole('option', { name: '1. Answer question' })).toBeInTheDocument()
+      expect(within(list).getByRole('option', { name: '2. Review team plan' })).toBeInTheDocument()
+      await act(async () => {
+        fireEvent.click(within(list).getByRole('option', { name: 'Remind in 15 minutes' }))
+      })
+      const later = screen.getByTestId('sidebar-task-group-later')
+      expect(screen.queryByTestId('sidebar-task-group-attention')).not.toBeInTheDocument()
+      const button = within(later).getByRole('button', { name: /^Archived project work/ })
+      expect(menu()).toHaveFocus()
+      expect(within(button).queryByLabelText('Session running')).not.toBeInTheDocument()
+      fireEvent.contextMenu(button)
+      expect(screen.getByRole('menuitem', { name: 'sidebar.archiveSession' })).toBeDisabled()
+      fireEvent.keyDown(document, { key: 'Escape' })
+      fireEvent.click(menu())
+      const cancel = await screen.findByRole('option', { name: 'Cancel reminder' })
+      await act(async () => { fireEvent.click(cancel) })
+      expect(menu()).toHaveFocus()
+      expect(screen.getByTestId('sidebar-task-group-attention')).toBeInTheDocument()
+      expect(screen.queryByTestId('sidebar-task-group-later')).not.toBeInTheDocument()
+      expect(connectToSession).not.toHaveBeenCalled()
+      sessionsApiMock.getSummary.mockReset()
+    })
+
+    it('restores keyboard focus across groups and never shows a spinner for a snoozed approval', async () => {
+      seedSessions()
+      const id = 'today-1'
+      useChatStore.setState({ sessions: {
+        [id]: makeChatSessionState({ ...openRequest, chatState: 'permission_pending' }),
+        'week-1': makeChatSessionState({ chatState: 'thinking' }),
+      } })
+      sessionsApiMock.getAttention.mockResolvedValue({
+        version: 1, scope: 'attention', hostId: 'dev', complete: true, sessions: [],
+      })
+      render(<Sidebar />)
+      await act(async () => { toggleBell() })
+      const trigger = () => screen.getByRole('button', { name: 'Task actions for Today Session' })
+      trigger().focus()
+      fireEvent.keyDown(trigger(), { key: 'Enter' })
+      const menu = await screen.findByRole('listbox')
+      await waitFor(() => expect(menu).toHaveFocus())
+      fireEvent.keyDown(menu, { key: 'End' })
+      fireEvent.keyDown(menu, { key: 'ArrowUp' })
+      await act(async () => { fireEvent.keyDown(menu, { key: 'Enter' }) })
+      const later = screen.getByTestId('sidebar-task-group-later')
+      expect(within(later).getByText('Today Session')).toBeInTheDocument()
+      expect(within(later).queryByLabelText('Session running')).not.toBeInTheDocument()
+      expect(trigger()).toHaveFocus()
+      expect(screen.getAllByLabelText('Session running')).toHaveLength(1)
+      expect(useChatStore.getState().sessions[id]?.pendingPermission).toEqual(openRequest.pendingPermission)
+    })
+
+    it('keeps focus on the new control when a failed reminder write is followed by a rerender', async () => {
+      seedSessions()
+      sessionsApiMock.getAttention.mockResolvedValue({
+        version: 1, scope: 'attention', hostId: 'dev', complete: true, sessions: [],
+      })
+      const { rerender } = render(<Sidebar />)
+      await act(async () => { toggleBell() })
+      fireEvent.click(screen.getByRole('button', { name: 'Task actions for Today Session' }))
+      // Another client upgraded the reminder file while the menu was open.
+      localStorage.setItem('agentmates-task-reminders', JSON.stringify({ version: 99, reminders: [] }))
+      fireEvent.click(await screen.findByRole('option', { name: 'Remind in 15 minutes' }))
+      expect(addToast).toHaveBeenCalledWith({ type: 'error', message: 'inbox.reminderFailed' })
+      expect(screen.queryByTestId('sidebar-task-group-later')).not.toBeInTheDocument()
+
+      const bell = screen.getByRole('button', { name: 'Task view' })
+      bell.focus()
+      rerender(<Sidebar />)
+      expect(bell).toHaveFocus()
+    })
+
+    it('omits exact counts on a coarse host and never revives an archived row', async () => {
+      seedSessions()
+      const archived = { ...makeSession('archived', 'Already archived', '/workspace/alpha', daysAgoIso(7)), archived: true }
+      useSessionStore.setState({ sessions: [...useSessionStore.getState().sessions, archived] })
+      sessionsApiMock.getAttention.mockResolvedValue({
+        scope: 'attention', version: 1, complete: false,
+        sessions: ['today-1', archived.id].map(id => ({ id, complete: false, activityState: 'waiting', decisions: [] })),
+      })
+      render(<Sidebar />)
+      await act(async () => { toggleBell() })
+      const group = await screen.findByTestId('sidebar-task-group-attention')
+      expect(within(group).getByText('Check in chat')).toBeInTheDocument()
+      expect(within(group).queryByText(/Chats:/)).not.toBeInTheDocument()
+      expect(screen.queryByText(archived.title)).not.toBeInTheDocument()
+      expect(within(group).queryByRole('button', { name: /Task actions/ })).not.toBeInTheDocument()
     })
 
     it('does not call a session waiting from chatState alone, since no card exists for it', async () => {

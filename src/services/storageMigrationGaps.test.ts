@@ -363,6 +363,42 @@ describe('headless restricted storage validation', () => {
     await expect(validateRestrictedHeadlessStorage(bindingFor(root))).resolves.toBeUndefined()
   })
 
+  const providersPath = path.join('echoflow-code', 'providers.json')
+  const settingsPath = path.join('echoflow-code', 'settings.json')
+  const providersJson = JSON.stringify(upgradePersistentStorageValue(providersPath, {}))
+
+  test.each(['utf8', 'utf16le'] as const)('accepts managed snapshots with a %s BOM without changing their bytes', async encoding => {
+    const root = await tempDir('json-bom')
+    await fs.mkdir(path.join(root, 'echoflow-code'))
+    const documents = [
+      [providersPath, providersJson],
+      [settingsPath, '{"schemaVersion":0.10e1,"env":{"CUSTOM":"原始偏好"},"ratio":1.0000000000000001}'],
+      ['scheduled_tasks.json', '{"schemaVersion":1,"tasks":[{"id":"fixture","revision":1,"extensionId":9007199254740993}]}'],
+    ] as const
+    for (const [relative, raw] of documents) {
+      await fs.writeFile(path.join(root, relative), Buffer.from('\uFEFF' + raw, encoding))
+    }
+    await expect(validateRestrictedHeadlessStorage(bindingFor(root))).resolves.toBeUndefined()
+    for (const [relative, raw] of documents) {
+      expect(await fs.readFile(path.join(root, relative))).toEqual(Buffer.from('\uFEFF' + raw, encoding))
+    }
+  })
+
+  test.each([
+    ['escaped provider schema', providersPath, Buffer.from('{"\\u0073chemaVersion":999,' + providersJson.slice(1)), 'Duplicate JSON key'],
+    ['duplicate task schema', 'scheduled_tasks.json', Buffer.from('{"schemaVersion":2,"schemaVersion":1,"tasks":[]}'), 'Duplicate JSON key'],
+    ['rounded task revision', 'scheduled_tasks.json', Buffer.from('{"schemaVersion":1,"tasks":[{"id":"fixture","revision":1.0000000000000001}]}'), 'Rounded JSON version'],
+    ['rounded settings schema', settingsPath, Buffer.from('{"schemaVersion":1.0000000000000001}'), 'Rounded JSON version'],
+    ['nested UTF-16LE key', settingsPath, Buffer.from('\uFEFF{"env":{"KEY":"a","\\u004bEY":"b"}}', 'utf16le'), 'Duplicate JSON key'],
+  ] as const)('rejects ambiguous managed JSON (%s) without changing its bytes', async (_kind, relative, bytes, reason) => {
+    const root = await tempDir('json-ambiguous')
+    const file = path.join(root, relative)
+    await fs.mkdir(path.dirname(file), { recursive: true })
+    await fs.writeFile(file, bytes)
+    await expect(validateRestrictedHeadlessStorage(bindingFor(root))).rejects.toThrow(reason)
+    expect(await fs.readFile(file)).toEqual(bytes)
+  })
+
   test('rejects managed JSON that still needs an upgrade', async () => {
     const root = await tempDir('json-stale')
     await fs.mkdir(path.join(root, 'echoflow-code'))

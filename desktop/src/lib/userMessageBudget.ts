@@ -3,12 +3,25 @@ import { useUIStore } from '../stores/uiStore'
 import type { AttachmentRef, ClientMessage } from '../types/chat'
 import { isPublicAccessRuntime } from './publicAccessRuntime'
 import { getPhoneWorkspace } from './phoneWorkspace'
+import { parseExpertiseSelection } from '../../../src/shared/expertise'
 import { PHONE_MESSAGE_LIMIT_BYTES } from '../../../src/shared/phoneWorkspace'
 
 type UserFrame = Extract<ClientMessage, { type: 'user_message' }>
 
-export function userMessageFrame(content: string, attachments?: AttachmentRef[], sessionReferences?: UserFrame['sessionReferences'], ultracode?: boolean): UserFrame {
-  return { type: 'user_message', content, attachments, ...(ultracode ? { ultracode: true } : {}), ...(sessionReferences?.length ? { sessionReferences } : {}) }
+export function userMessageFrame(
+  content: string,
+  attachments?: AttachmentRef[],
+  sessionReferences?: UserFrame['sessionReferences'],
+  ultracode?: boolean,
+  selection?: UserFrame['expertise'],
+): UserFrame {
+  const expertise = parseExpertiseSelection(selection)
+  return {
+    type: 'user_message', content, attachments,
+    ...(ultracode ? { ultracode: true } : {}),
+    ...(sessionReferences?.length ? { sessionReferences } : {}),
+    ...(expertise?.ids.length ? { expertise } : {}),
+  }
 }
 
 // Count the actual UTF-8 frame, including JSON escapes, references and base64.

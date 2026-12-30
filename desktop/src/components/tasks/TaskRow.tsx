@@ -90,9 +90,10 @@ export function TaskRow({ task, showLogs, onToggleLogs, onDeleted }: Props) {
 
   // A finished one-time task has no future run to resume; it is not "disabled".
   const finished = task.scheduleState === 'completed'
+  const reviewBlock = task.reviewState?.blocked
   // A claimed one-shot has no next run, even before its terminal revision arrives.
   const claimed = task.schedule?.kind === 'once' && !!task.lastFiredAt && task.nextRunAt === undefined
-  const canRun = enabled && !claimed
+  const canRun = enabled && !claimed && !reviewBlock
   const prompts = {
     run: { message: oneTime ? 'tasks.confirmRunOnce' : 'tasks.confirmRun', label: 'tasks.runNow' },
     delete: { message: 'tasks.confirmDelete', label: 'common.delete' },
@@ -108,13 +109,13 @@ export function TaskRow({ task, showLogs, onToggleLogs, onDeleted }: Props) {
     confirmation.revision !== task.revision ||
     confirmation.enabled !== enabled ||
     (confirmation.action === 'run' && (!canRun || confirmation.oneTime !== oneTime)) ||
-    (confirmation.action === 'toggle' && finished)
+    (confirmation.action === 'toggle' && (finished || reviewBlock))
   )) {
     setConfirmation(null)
   }
 
   const handleRunNow = async ({ id, revision, owner }: Confirmation) => {
-    let refreshTask = oneTime
+    let refreshTask = oneTime || !!task.review
     try {
       if (!showLogs) onToggleLogs() // open logs panel (accordion will close others)
       if (revision === undefined) await runTask(id)
@@ -191,6 +192,7 @@ export function TaskRow({ task, showLogs, onToggleLogs, onDeleted }: Props) {
   // single caption. Dates sit in tabular mono so they line up down the list;
   // the labels and the free-text description stay in the UI face.
   const meta: Array<{ key: string; label?: string; value: string; mono: boolean }> = [
+    ...(task.review ? [{ key: 'review', label: t('newTask.review') + ' · ', value: task.review.branch, mono: true }] : []),
     { key: 'created', label: t('tasks.createdAt'), value: new Date(task.createdAt).toLocaleDateString(), mono: true },
     ...(task.lastFiredAt
       ? [{ key: 'last', label: t('tasks.lastRunAt'), value: new Date(task.lastFiredAt).toLocaleDateString(), mono: true }]
@@ -211,7 +213,7 @@ export function TaskRow({ task, showLogs, onToggleLogs, onDeleted }: Props) {
           openTaskEditor(task.id)
         }}
       />
-      {!finished && (
+      {!finished && !reviewBlock && (
         <TaskMenuItem
           touch={touch}
           icon={enabled ? CirclePause : CirclePlay}
@@ -243,9 +245,9 @@ export function TaskRow({ task, showLogs, onToggleLogs, onDeleted }: Props) {
       >
         {/* Left: status + info */}
         <StatusDot
-          tone={enabled ? 'success' : 'neutral'}
+          tone={reviewBlock ? 'warning' : enabled ? 'success' : 'neutral'}
           size="md"
-          label={finished ? t('scheduledChat.completed') : enabled ? t('tasks.active') : t('tasks.disabled')}
+          label={reviewBlock ? t('tasks.reviewBlocked') : finished ? t('scheduledChat.completed') : enabled ? t('tasks.active') : t('tasks.disabled')}
         />
         <div className="min-w-0 flex-1 @max-xl:contents">
           <div className="text-sm font-medium text-[var(--color-text-primary)] [overflow-wrap:anywhere] @xl:truncate">{task.name}</div>
@@ -254,9 +256,11 @@ export function TaskRow({ task, showLogs, onToggleLogs, onDeleted }: Props) {
               <Fragment key={part.key}>
                 {index > 0 && ' · '}
                 {part.label}
-                {part.mono
-                  ? <span className="font-mono text-[11px] tabular-nums">{part.value}</span>
-                  : part.value}
+                {part.mono ? (
+                  <span className="font-mono text-[11px] tabular-nums" title={part.key === 'review' ? part.value : undefined}>
+                    {part.value}
+                  </span>
+                ) : part.value}
               </Fragment>
             ))}
           </div>
@@ -389,6 +393,11 @@ export function TaskRow({ task, showLogs, onToggleLogs, onDeleted }: Props) {
         </div>
       </div>
 
+      {reviewBlock && (
+        <p role="status" className="mx-3 mb-3 rounded-[var(--radius-sm)] bg-[var(--color-warning-container)] px-2 py-1 text-[13px] leading-5 text-[var(--color-on-warning-container)] @xl:mx-4">
+          {t(reviewBlock.reason === 'diverged' ? 'tasks.reviewDiverged' : 'tasks.reviewUncertain')}
+        </p>
+      )}
       {unconfirmedRun && unconfirmedRun.revision === task.revision && (
         <p role="status" className="px-4 pb-3 text-xs text-[var(--color-warning)]">
           {t('tasks.runUnconfirmed')}
@@ -401,6 +410,7 @@ export function TaskRow({ task, showLogs, onToggleLogs, onDeleted }: Props) {
         <TaskRunsPanel
           id={logsId}
           taskId={task.id}
+          review={task.review !== undefined}
           onClose={() => {
             onToggleLogs()
             logsTrigger.current?.focus()

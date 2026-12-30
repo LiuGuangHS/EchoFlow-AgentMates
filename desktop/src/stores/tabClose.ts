@@ -3,7 +3,7 @@ import { ApiError } from '../api/client'
 import { connectionSignal, subscribeConnection } from '../api/connectionLifetime'
 import { t } from '../i18n'
 import { useUIStore } from './uiStore'
-import { sessionsApi } from '../api/sessions'
+import { getPhoneWorkspace } from '../lib/phoneWorkspace'
 import { hasRunningBackgroundTasks, listRunningBackgroundTasks } from '../lib/backgroundTasks'
 import { reconcileRuntimeSelection, resolveDefaultRuntimeSelection } from '../lib/runtimeSelection'
 import { isPlaceholderSessionTitle } from '../lib/sessionTitle'
@@ -27,6 +27,8 @@ import {
   TEAM_TAB_PREFIX,
   TERMINAL_TAB_PREFIX,
   WORKBENCH_TAB_PREFIX,
+  getRestorableSession,
+  getTabNavigationVersion,
   useTabStore,
   type Tab,
 } from './tabStore'
@@ -277,32 +279,43 @@ export function closeTabsWithPolicy(
  */
 export async function reopenClosedSessionTab(): Promise<boolean> {
   const owner = connectionSignal()
-  for (;;) {
-    const closed = useTabStore.getState().takeClosedSessionTab()
-    if (!closed) return false
+  const workspace = getPhoneWorkspace()
+  const { closedSessionTabs, takeClosedSessionTab } = useTabStore.getState()
+  const navigation = getTabNavigationVersion()
+  for (const closed of [...closedSessionTabs].reverse()) {
+    // Leave the entry in place until we can open it. Deleting it or closing
+    // the same id again supersedes this request, unlike a title/status change.
+    const isCurrent = () => {
+      const state = useTabStore.getState()
+      return !owner.aborted && workspace === getPhoneWorkspace() && getTabNavigationVersion() === navigation &&
+        state.closedSessionTabs[state.closedSessionTabs.length - 1] === closed
+    }
+    if (!isCurrent()) return false
     const deletion = pendingEmptySessionDeletions.get(closed.sessionId)
     if (deletion) {
-      const deleted = await deletion
-      if (owner.aborted) return false
-      if (deleted) continue
+      if (await deletion) continue
+      if (!isCurrent()) return false
     }
-    if (useTabStore.getState().tabs.some((tab) => tab.sessionId === closed.sessionId)) continue
+    if (useTabStore.getState().tabs.some((tab) => tab.sessionId === closed.sessionId)) {
+      takeClosedSessionTab()
+      continue
+    }
 
     let session = useSessionStore.getState().sessions.find((s) => s.id === closed.sessionId)
     if (!session) {
       try {
-        session = await sessionsApi.getSummary(closed.sessionId, { signal: owner })
-        if (owner.aborted) return false
+        session = await getRestorableSession(closed.sessionId, owner, isCurrent)
+        if (!isCurrent()) return false
       } catch (error) {
-        if (owner.aborted) return false
-        if (error instanceof ApiError && error.status === 404) continue
-        // Unreachable server: keep the entry for the next try.
-        useTabStore.getState().rememberClosedSessionTab(closed)
-        return false
+        if (!isCurrent() || !(error instanceof ApiError && error.status === 404)) return false
+        takeClosedSessionTab()
+        continue
       }
     }
+    takeClosedSessionTab()
     useSessionStore.getState().openHistoricalSession(session)
     useChatStore.getState().connectToSession(session.id)
     return true
   }
+  return false
 }

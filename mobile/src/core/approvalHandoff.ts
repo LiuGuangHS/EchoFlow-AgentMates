@@ -197,6 +197,12 @@ export class ApprovalHandoff {
     const kind = message.type === 'computer_use_permission_response' ? 'computer_use' : 'tool'
     const key = approvalKey(message)
     if (this.#seen[kind].get(message.requestId)?.key !== key || this.#session[kind].settled.has(key)) return false
+    // 两页可能各自只收到一张卡。服务端会把无实例的旧回复绑定到当前请求。
+    if (message.type !== 'computer_use_permission_response' && message.requestInstanceId === undefined) {
+      for (const [otherKey, attempt] of this.#session.tool.requests) {
+        if (attempt.requestId === message.requestId && otherKey !== key) return false
+      }
+    }
     const decision = this.#session[kind].requests.get(key)?.decision
     if (kind === 'tool' && state.permissions.some(item => approvalKey(item) === key && item.submitting)) return false
     if (message.type === 'ask_user_question_activity') {
@@ -226,21 +232,25 @@ export class ApprovalHandoff {
         if (previous && previous.key !== key) {
           // A partial legacy projection cannot replace a known SDK instance.
           if (event.type !== 'permission_request' || !event.requestInstanceId) return false
-          this.#settle(kind, event.requestId)
+          this.#settle(kind, event.requestId, previous.key)
           this.#notify(kind)
         }
         this.#remember(kind, event.requestId, key)
-        if (event.type === 'permission_request' && event.submitting &&
-            !this.#session.tool.requests.get(key)?.decision) {
-          this.#record('tool', event.requestId, 'submitting')
+        if (event.type === 'permission_request') {
+          // 新页面的首份快照也能替换旧页尚未提交的审批。
+          const attempt = this.#attempt('tool', event.requestId)
+          if (event.submitting && !attempt.decision) this.#record('tool', event.requestId, 'submitting')
         }
         break
       }
-      case 'permission_resolved':
-        if (event.requestInstanceId && this.#seen[event.permissionType].get(event.requestId)?.key !== approvalKey(event)) return false
-        this.#settle(event.permissionType, event.requestId)
+      case 'permission_resolved': {
+        const key = approvalKey(event)
+        const seen = this.#seen[event.permissionType].get(event.requestId)
+        if (seen && seen.key !== key) return false
+        this.#settle(event.permissionType, event.requestId, key)
         this.#notify(event.permissionType)
         break
+      }
       case 'permission_requests_snapshot':
         this.#reconcile('tool', event.toolRequestIds)
         this.#reconcile('computer_use', event.computerUseRequestIds)
@@ -251,7 +261,7 @@ export class ApprovalHandoff {
         const { permissionType: kind, requestId: id } = event
         const seen = this.#seen[kind].get(id)
         if (!seen || this.#session[kind].settled.has(seen.key) ||
-            (event.requestInstanceId && seen.key !== approvalKey({ requestId: id, requestInstanceId: event.requestInstanceId }))) return false
+            seen.key !== approvalKey({ requestId: id, requestInstanceId: event.requestInstanceId })) return false
         if (event.approvalOutcome !== 'rejected') {
           this.#record(kind, id, 'uncertain')
           return true
@@ -288,8 +298,7 @@ export class ApprovalHandoff {
     if (!this.#seen[kind].has(id)) this.#seen[kind].set(id, { key, generation: 0 })
   }
 
-  #settle(kind: Kind, id: string) {
-    const key = this.#seen[kind].get(id)?.key ?? approvalKey({ requestId: id })
+  #settle(kind: Kind, id: string, key: string) {
     this.#seen[kind].delete(id)
     const { requests, settled } = this.#session[kind]
     const attempt = requests.get(key)
@@ -302,8 +311,8 @@ export class ApprovalHandoff {
   #reconcile(kind: Kind, ids?: string[]) {
     if (ids === undefined) return
     const pending = new Set(ids)
-    for (const id of this.#seen[kind].keys()) {
-      if (!pending.has(id)) this.#settle(kind, id)
+    for (const [id, seen] of this.#seen[kind]) {
+      if (!pending.has(id)) this.#settle(kind, id, seen.key)
     }
     for (const id of pending) this.#remember(kind, id)
   }

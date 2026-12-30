@@ -598,6 +598,31 @@ describe('AgentTeamsWorkbench', () => {
     expect(screen.getByTestId('agent-teams-task-detail').getAttribute('data-task-id')).toBe('2')
   })
 
+  it.each([390, 1100])('navigates from a handoff to the downstream task and back to the owner report at %ipx', width => {
+    const measured = vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockReturnValue(width)
+    onTestFinished(() => measured.mockRestore())
+    const frame = workbench('v1', ['completed', 'pending', 'pending'])
+    frame.messages = [{
+      ...frame.messages[0]!, taskId: '1', id: 'evidence', to: 'team-lead',
+      recipients: ['team-lead'], text: 'Both builds passed',
+    }]
+    installTimeline(frame)
+    render(<AgentTeamsWorkbench sessionId="lead-session" />)
+    fireEvent.click(screen.getByTestId('agent-teams-canvas-member-builder@visual-team'))
+    fireEvent.click(screen.getByRole('button', { name: 'Handoff summary for task #1' }))
+    const inspector = screen.getByTestId('agent-teams-member-inspector')
+    const downstream = within(inspector).getByRole('button', { name: 'View task #2' })
+    fireEvent.click(downstream)
+    const detail = () => within(screen.getByTestId('agent-teams-task-detail'))
+    expect(detail().getByText('Task 2 detail')).toBeTruthy()
+    expect(document.activeElement).toBe(detail().getByRole('button', { name: 'Close task details' }))
+    fireEvent.click(detail().getByRole('button', { name: 'View task #1' }))
+    expect(detail().getByText('Both builds passed')).toBeTruthy()
+    fireEvent.click(detail().getByRole('button', { name: 'Go to report' }))
+    expect(document.activeElement).toBe(screen.getByTestId('agent-teams-member-message-evidence'))
+    expect(useTabStore.getState().activeTabId).toBeNull()
+  })
+
   it('shows the same remaining dependency as the canvas when an earlier task is missing', () => {
     const snapshot = workbench('v1', ['completed', 'in_progress', 'pending'])
     snapshot.tasks[2]!.blockedBy.unshift('99')

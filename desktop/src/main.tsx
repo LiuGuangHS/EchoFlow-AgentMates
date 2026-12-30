@@ -74,13 +74,14 @@ export async function bootstrapDesktopApp(
   loadModules: () => Promise<DesktopBootstrapModules> = loadDesktopBootstrapModules,
 ) {
   try {
-    if (import.meta.env?.MODE === 'phone-workspace') {
+    const phoneWorkspace = import.meta.env?.MODE === 'phone-workspace'
+    if (phoneWorkspace) {
       await initializePhoneWorkspace()
       const storage = getPhoneWorkspace()!.preferenceStorage(window.localStorage)
       Object.defineProperty(window, 'localStorage', { configurable: true, value: storage })
     }
     if (!isBrowserWindowLocation()) {
-      runDesktopPersistenceMigrations()
+      runDesktopPersistenceMigrations(undefined, { phoneWorkspace })
       initializeChatAppearance()
       initializeOpenTargetPreferences()
     }

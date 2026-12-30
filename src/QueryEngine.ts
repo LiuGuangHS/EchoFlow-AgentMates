@@ -60,7 +60,10 @@ import { toSDKRetryMessage } from './services/api/errors.js'
 
 import type { MCPServerConnection } from './services/mcp/types.js'
 
+import { parseExpertiseSelection, type ExpertiseSelection } from './shared/expertise.js'
+
 import { getComputerUsePrompt } from './skills/bundled/computerUse.js'
+import { expertiseContext } from './skills/expertise.js'
 
 import type { AppState } from './state/AppState.js'
 
@@ -75,13 +78,17 @@ import type { AgentDefinition } from './tools/AgentTool/loadAgentsDir.js'
 
 import { ASK_USER_QUESTION_TOOL_NAME } from './tools/AskUserQuestionTool/prompt.js'
 
+import { SKILL_TOOL_NAME } from './tools/SkillTool/constants.js'
+
 import { SYNTHETIC_OUTPUT_TOOL_NAME } from './tools/SyntheticOutputTool/SyntheticOutputTool.js'
 
 import type { Message, MessageOrigin } from './types/message.js'
 
-import type { OrphanedPermission, PromptSegment } from './types/textInputTypes.js'
+import { isUserStartedCommand, type OrphanedPermission, type PromptSegment } from './types/textInputTypes.js'
 
 import { createAbortController } from './utils/abortController.js'
+
+import { getAgentProfile } from './utils/agentProfile.js'
 
 import type { AttributionState } from './utils/commitAttribution.js'
 
@@ -259,6 +266,7 @@ function workerPresetSource(agent: AgentDefinition): AgentDefinition['source'] {
 type PromptOptions = {
   uuid?: string
   onInputStart?: () => void
+  expertise?: ExpertiseSelection
   isMeta?: boolean
   isSynthetic?: boolean
   skipSlashCommands?: boolean
@@ -293,6 +301,8 @@ function promptRecords(user: ReturnType<typeof createUserMessage>, options?: Pro
     if (options?.isSynthetic) {
       user.isSynthetic = true
       user.isMeta = true
+    } else if (options?.expertise && !user.isMeta) {
+      user.expertise = options.expertise
     }
     return [user]
   }
@@ -329,6 +339,7 @@ function replayPrompt(user: ReturnType<typeof createUserMessage>): SDKUserMessag
     parent_tool_use_id: null,
     isReplay: true,
     ...(user.scheduledTask ? { scheduledTask: user.scheduledTask } : {}),
+    ...(user.expertise ? { expertise: user.expertise } : {}),
     ...(user.isSynthetic ? { isSynthetic: true } : {}),
   }
 }
@@ -389,6 +400,18 @@ export class QueryEngine {
 
     setCwd(cwd)
     const isTeamWorker = readLegacyProductEnv('TEAM_WORKER') === '1'
+    if (options?.expertise) {
+      // Snapshot before input hooks or tool discovery can yield. Only a single
+      // human prompt owns a selection, including an explicit return to General.
+      const humanPrompt = isUserStartedCommand({ ...options, mode: 'prompt' }) &&
+        !options.promptSegments?.length && !isPendingSessionMessage(options.uuid)
+      options = {
+        ...options,
+        expertise: humanPrompt && !isTeamWorker && getAgentProfile() === 'standard'
+          ? parseExpertiseSelection(options.expertise)
+          : undefined,
+      }
+    }
     const selectedWorkerAgent = isTeamWorker
       ? agents.find(agent => agent.agentType === (getMainThreadAgentType() ?? getAppState().agent))
       : undefined
@@ -529,8 +552,13 @@ export class QueryEngine {
       customSystemPrompt: customPrompt,
     })
     headlessProfilerCheckpoint('after_getSystemPrompt')
-    const userContext = {
+    const userContext: Record<string, string> = {
       ...baseUserContext,
+      ...(options?.expertise && expertiseContext(
+        options.expertise,
+        commands,
+        tools.some(tool => toolMatchesName(tool, SKILL_TOOL_NAME)),
+      )),
       ...getCoordinatorUserContext(
         mcpClients,
         isScratchpadEnabled() ? getScratchpadDir() : undefined,
@@ -729,7 +757,10 @@ export class QueryEngine {
     }
 
     const first = messagesFromUserInput[0]
-    if (first?.type === 'user' && (options?.isSynthetic || options?.promptSegments?.length)) {
+    if (
+      first?.type === 'user' &&
+      (options?.expertise || options?.isSynthetic || options?.promptSegments?.length)
+    ) {
       messagesFromUserInput.splice(0, 1, ...promptRecords(first, options))
     }
 
@@ -1014,6 +1045,7 @@ export class QueryEngine {
       messages,
       systemPrompt,
       userContext,
+      hasExpertiseSelection: options?.expertise !== undefined,
       systemContext,
       canUseTool: wrappedCanUseTool,
       toolUseContext: processUserInputContext,
@@ -1547,6 +1579,7 @@ export async function* ask({
   prompt,
   promptUuid,
   onInputStart,
+  expertise,
   isMeta,
   isSynthetic,
   skipSlashCommands,
@@ -1659,6 +1692,7 @@ export async function* ask({
     yield* engine.submitMessage(prompt, {
       uuid: promptUuid,
       onInputStart,
+      expertise,
       isMeta,
       isSynthetic,
       skipSlashCommands,

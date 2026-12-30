@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { createHighlighterCore } from 'shiki/core'
+import { layoutWorkspaceDiff } from './workspaceDiffLayout'
 import { parseWorkspaceDiff } from './workspaceDiffModel'
 import {
   buildWorkspaceDiffWordRanges,
@@ -78,6 +79,73 @@ describe('workspaceDiffHighlighter', () => {
     expect(tokens.some((token) => token.content === 'package' && token.color === 'var(--color-code-keyword)')).toBe(true)
     expect(tokens.some((token) => token.content === 'MentalHealthTrendController' && token.color === 'var(--color-code-type)')).toBe(true)
     expect(tokens.some((token) => token.content === 'countVisibleOrganizations' && token.color === 'var(--color-code-function)')).toBe(true)
+  })
+
+  it.each([999, 1_000, 1_001])('respects diff comment boundaries at %i characters on both sides', async (length) => {
+    const open = 'const a = 1;'.padEnd(length - 2) + '/*'
+    const close = 'x'.repeat(length - 2) + '*/'
+    const files = parseWorkspaceDiff([
+      '--- a/sample.ts',
+      '+++ b/sample.ts',
+      '@@ -1,4 +1,4 @@',
+      '-const head = 0',
+      `-${open}`,
+      '-const next = 41',
+      '-*/',
+      '+/*',
+      `+${close}`,
+      '+const next = 42',
+      '+const end = 3',
+      '@@ -10 +10 @@',
+      ' const safe = 4',
+    ].join('\n'))
+    const result = await highlightWorkspaceDiff({ files, path: 'sample.ts' })
+    const rows = files[0]!.rows.filter(row => row.selectable)
+    const tokens = (line: string) => result.tokensByRowId[rows.find(row => row.text === line)!.id]!
+
+    for (const row of rows) {
+      expect(result.tokensByRowId[row.id]?.map(token => token.content).join('')).toBe(row.text)
+      if (row.text.startsWith('const next')) {
+        const words = result.wordRangesByRowId[row.id]?.map(range => row.text.slice(range.start, range.end))
+        expect(words).toEqual([row.kind === 'deletion' ? '41' : '42'])
+      }
+    }
+    // A skipped delimiter makes the remaining grammar state unreliable. A neutral
+    // fallback is safe there, but the next hunk must start with a fresh grammar.
+    const neutral = length >= 1_000 ? [''] : []
+    expect.soft([...neutral, 'var(--color-diff-syntax-comment)']).toContain(tokens('const next = 41')[0]?.color ?? '')
+    expect.soft([...neutral, 'var(--color-diff-syntax-keyword)']).toContain(tokens('const next = 42')[0]?.color ?? '')
+    expect(tokens('const safe = 4')[0]?.color).toBe('var(--color-diff-syntax-keyword)')
+  })
+
+  it.each([999, 1_000, 1_001])('keeps the word matching budget at %i characters', (length) => {
+    const oldLine = 'const value = 41 // '.padEnd(length, 'x')
+    const newLine = 'const value = 42 // '.padEnd(length, 'x')
+    const { files, rowId } = findRowId([
+      '--- a/sample.ts', '+++ b/sample.ts', '@@ -1 +1 @@', `-${oldLine}`, `+${newLine}`,
+    ].join('\n'), newLine)
+
+    const ranges = buildWorkspaceDiffWordRanges(files)
+    const words = ranges[rowId]?.map(range => newLine.slice(range.start, range.end)) ?? []
+    expect(words).toEqual(length === 1_001 ? [] : ['42'])
+  })
+
+  it.each(['unified', 'split'] as const)('isolates %s context after a skipped new-side delimiter', async (mode) => {
+    const files = layoutWorkspaceDiff(parseWorkspaceDiff([
+      '--- a/sample.ts', '+++ b/sample.ts', '@@ -1,3 +1,4 @@',
+      ' const head = 1',
+      '-const old = 2',
+      '+' + '/*'.padEnd(1_000, 'x'),
+      ' const shared = 3',
+      '+*/',
+    ].join('\n')), mode)
+    const result = await highlightWorkspaceDiff({ files, path: 'sample.ts' })
+    const colors = (text: string) => files[0]!.rows.filter(row => row.text === text)
+      .map(row => result.tokensByRowId[row.id]![0]?.color ?? '')
+    const keyword = 'var(--color-diff-syntax-keyword)'
+    expect(colors('const head = 1')).toEqual(mode === 'split' ? [keyword, keyword] : [keyword])
+    expect(colors('const old = 2')).toEqual([keyword])
+    expect(colors('const shared = 3')).toEqual(mode === 'split' ? [keyword, ''] : [''])
   })
 
   it('keeps TextMate grammar state across the rows in one diff hunk', async () => {

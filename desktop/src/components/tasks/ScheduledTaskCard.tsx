@@ -62,7 +62,7 @@ export function ScheduledTaskCard({ result }: { result: ScheduledTaskResult | Sc
     {result.runs.length === 0 ? <p className="text-[12px] text-[var(--color-text-secondary)]">{t('scheduledChat.noRuns')}</p> : null}
     {result.runs.map(run => <div key={run.id} className="flex flex-wrap items-center gap-2 text-[12px]">
       <span className="min-w-0 [overflow-wrap:anywhere]">{run.taskName || run.taskId}{run.startedAt && ` · ${formatTaskDate(run.startedAt)}`}</span>
-      <TaskRunStatusBadge status={run.status} />
+      <TaskRunStatusBadge status={run.status} review={run.review} />
       <TaskRunSessionButton run={run} inChat />
       {run.output || run.error || run.outputPreview || run.errorPreview ? <details className="w-full"><summary className="cursor-pointer">{t('scheduledChat.results')}</summary><pre className="max-h-64 overflow-auto whitespace-pre-wrap font-mono text-[12px]">{run.error || run.errorPreview || run.output || run.outputPreview}</pre></details> : null}
     </div>)}

@@ -4,7 +4,9 @@ import { Database } from 'bun:sqlite'
 import { assertUnlinkedDirectoryPath } from './storageMigration.js'
 import { validateStorageSQLite } from './storageMigrationValidation.js'
 import type { StorageBinding } from '../utils/echoFlowConfigRoot.js'
+import { decodeJsonText, parseStoredJson } from '../utils/jsonRead.js'
 import { upgradePersistentStorageValue } from '../server/services/persistentStorageMigrations.js'
+import { isScheduledTaskRevision } from '../server/services/scheduledTaskMigrations.js'
 import { openLocalIndexDatabase } from '../server/services/localIndex/database.js'
 import { openTraceIndexDatabase } from '../server/services/localIndex/traceDatabase.js'
 import { openSearchContentDatabase } from '../server/services/localIndex/searchContentDatabase.js'
@@ -27,7 +29,9 @@ export async function validateRestrictedHeadlessStorage(binding: StorageBinding)
       await assertUnlinkedDirectoryPath(path.dirname(file))
       const stat = await fs.lstat(file)
       if (!stat.isFile() || stat.nlink !== 1) throw new Error('Invalid managed JSON snapshot')
-      const value: unknown = JSON.parse(await fs.readFile(file, 'utf8'))
+      const value = parseStoredJson(decodeJsonText(await fs.readFile(file)), {
+        isVersionField: relative === 'scheduled_tasks.json' ? isScheduledTaskRevision : undefined,
+      })
       if (JSON.stringify(upgradePersistentStorageValue(relative, value)) !== JSON.stringify(value)) throw new Error('Published managed JSON was not upgraded by its schema owner')
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error

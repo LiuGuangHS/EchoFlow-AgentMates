@@ -145,6 +145,31 @@ describe('plan mode permission UI', () => {
     })
   })
 
+  it('isolates plan feedback and the staged execution model by approval instance', async () => {
+    const input = { plan: PLAN }
+    const prompt = (requestInstanceId: string) => useChatStore.getState().handleServerMessage('session-1', {
+      type: 'permission_request', requestId: 'perm-plan', requestInstanceId, toolName: 'ExitPlanMode',
+      toolUseId: 'toolu-plan', input,
+    })
+    prompt('first')
+    render(<PermissionDialog sessionId="session-1" requestId="perm-plan" toolName="ExitPlanMode" input={input} />)
+    const feedback = () => screen.getByRole('textbox', { name: 'What should change?' })
+    const model = () => screen.getByRole('button', { name: 'Execution model' })
+    fireEvent.change(feedback(), { target: { value: 'For the old plan only' } })
+    fireEvent.click(model())
+    fireEvent.click(await screen.findByRole('option', { name: /^Sonnet 5(?![.\d])/ }))
+    act(() => prompt('first'))
+    expect(feedback()).toHaveValue('For the old plan only')
+    expect(model()).toHaveTextContent('Sonnet 5')
+    act(() => prompt('second'))
+    expect(feedback()).toHaveValue('')
+    expect(model()).not.toHaveTextContent('Sonnet 5')
+    fireEvent.click(screen.getByRole('button', { name: 'Keep planning' }))
+    expect(sendMock).toHaveBeenCalledExactlyOnceWith('session-1', {
+      type: 'permission_response', requestId: 'perm-plan', requestInstanceId: 'second', allowed: false,
+    })
+  })
+
   it('locks the plan and its draft until a correlated rejection restores editing', async () => {
     render(<PermissionDialog sessionId="session-1" requestId="perm-plan" toolName="ExitPlanMode" input={{ plan: PLAN }} />)
     const feedback = screen.getByRole('textbox', { name: 'What should change?' })
@@ -190,6 +215,29 @@ describe('plan mode permission UI', () => {
     })
     expect(feedback).toBeDisabled()
     expect(model).toBeDisabled()
+  })
+
+  it('cannot approve or deny a replacement from an older command card', () => {
+    const first = {
+      requestId: 'perm-command', requestInstanceId: 'first', toolName: 'Bash', input: { command: 'echo old' },
+    }
+    const second = { ...first, requestInstanceId: 'second', input: { command: 'echo current' } }
+    const receive = useChatStore.getState().handleServerMessage
+    receive('session-1', { type: 'permission_request', ...first })
+    const view = render(<PermissionDialog sessionId="session-1" {...first} />)
+    const allow = screen.getByRole('button', { name: 'Allow: echo old' })
+    const deny = screen.getByRole('button', { name: 'Deny: echo old' })
+    act(() => receive('session-1', { type: 'permission_request', ...second }))
+    fireEvent.click(allow)
+    fireEvent.click(deny)
+    expect(sendMock).not.toHaveBeenCalled()
+    expect(screen.queryByRole('button', { name: /^Allow/ })).toBeNull()
+    view.rerender(<PermissionDialog sessionId="session-1" {...second} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Allow: echo current' }))
+    expect(screen.getByRole('button', { name: 'Deny: echo current' })).toBeDisabled()
+    expect(sendMock).toHaveBeenCalledExactlyOnceWith('session-1', {
+      type: 'permission_response', requestId: 'perm-command', requestInstanceId: 'second', allowed: true,
+    })
   })
 
   it('keeps a concurrent command and its exact approval scope actionable while a plan is submitting', () => {
@@ -532,12 +580,14 @@ describe('plan mode permission UI', () => {
       providerId: null,
       modelId: 'claude-sonnet-5',
     })
-    useChatStore.getState().handleServerMessage('session-1', {
-      type: 'runtime_config_applied', providerId: null, modelId: 'claude-sonnet-5',
+    act(() => {
+      useChatStore.getState().handleServerMessage('session-1', {
+        type: 'runtime_config_applied', providerId: null, modelId: 'claude-sonnet-5',
+      })
+      useSessionRuntimeStore.getState().syncFromSessions([{
+        id: 'session-1', runtimeProviderId: 'deepseek', runtimeModelId: 'deepseek-v4-flash',
+      } as never])
     })
-    useSessionRuntimeStore.getState().syncFromSessions([{
-      id: 'session-1', runtimeProviderId: 'deepseek', runtimeModelId: 'deepseek-v4-flash',
-    } as never])
     expect(useSessionRuntimeStore.getState().selections['session-1']?.modelId).toBe('deepseek-v4-flash')
   })
 

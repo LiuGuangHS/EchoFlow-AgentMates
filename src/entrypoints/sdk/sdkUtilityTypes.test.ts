@@ -4,6 +4,7 @@ import { makeResultMessage } from '../../bridge/bridgeMessaging.js'
 import { accumulateUsage, updateUsage } from '../../services/api/claude.js'
 import { EMPTY_USAGE, normalizeUsage } from '../../services/api/emptyUsage.js'
 import type { NonNullableUsage } from '../agentSdkTypes.js'
+import type { ReportedCost } from './sdkUtilityTypes.js'
 
 test('independent results and missing provider usage own their mutable counters', () => {
   const first = makeResultMessage('first').usage
@@ -27,6 +28,14 @@ test('SDK usage defaults missing counters without inventing provider details', (
     output_tokens_details: null,
   })
   expect(normalizeUsage({ cache_creation: null, server_tool_use: null })).toEqual(usage)
+})
+
+test('SDK usage distinguishes a reported zero from a missing price', () => {
+  const free: NonNullableUsage = normalizeUsage({ cost: 0, currency: 'eur' })
+  expectTypeOf(free.cost).toEqualTypeOf<ReportedCost | undefined>()
+  expect(free.cost).toEqual({ amount: 0, currency: 'EUR' })
+  expect(normalizeUsage({ input_tokens: 4 }).cost).toBeUndefined()
+  expect(EMPTY_USAGE).not.toHaveProperty('cost')
 })
 
 test('stream snapshots replace counters and preserve matching provider details', () => {

@@ -1,4 +1,10 @@
 import { envNamesWithLegacy } from '../../../src/shared/brandCompatibility'
+import { PROVIDER_DERIVED_ENV_KEYS } from '../../../src/utils/managedEnvConstants'
+import {
+  parseCompatibilityForm, PROVIDER_OUTPUT_BUDGET_ENV_KEY, readCompatibilityEditorJson,
+  readCompatibilityJson, type RequestCompatibilityForm,
+} from './providerRequestCompatibility'
+
 export const API_KEY_JSON_PLACEHOLDER = '••••••••'
 
 const API_KEY_JSON_KEYS = ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN'] as const
@@ -28,14 +34,33 @@ const PROVIDER_SETTINGS_JSON_ENV_KEYS = new Set([
   'ANTHROPIC_SMALL_FAST_MODEL',
   'ENABLE_TOOL_SEARCH',
   'CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS',
-  ...envNamesWithLegacy('OPENAI_OAUTH_PROVIDER'),
+  ...PROVIDER_DERIVED_ENV_KEYS,
   ...envNamesWithLegacy('SEND_DISABLED_THINKING'),
   'CLAUDE_CODE_AUTO_COMPACT_WINDOW',
-  'CLAUDE_CODE_PROVIDER_MAX_OUTPUT_TOKENS',
+  PROVIDER_OUTPUT_BUDGET_ENV_KEY,
   'CLAUDE_CODE_MODEL_CONTEXT_WINDOWS',
   'CLAUDE_CODE_SUBAGENT_MODEL',
-  'OPENAI_CODEX_OAUTH_FILE',
 ])
+
+export function readCompatibilityFragment(
+  settings: Record<string, unknown>,
+  previousRaw: string,
+  current: RequestCompatibilityForm,
+) {
+  const patch = readCompatibilityJson(settings.requestCompatibility)
+  if (settings.requestCompatibility !== undefined && !patch) return undefined
+  const env = settings.env as Record<string, unknown> | undefined
+  const budget = env?.[PROVIDER_OUTPUT_BUDGET_ENV_KEY]
+  if (budget !== undefined && typeof budget !== 'string') throw new Error('settings.providers.compatibilityNumberError')
+
+  // A second edit may change either side of a previously mirrored budget.
+  if (patch?.maxOutputTokens !== undefined && budget !== undefined) {
+    const requestCompatibility = { ...parseCompatibilityForm(current), ...patch }
+    return readCompatibilityEditorJson({ ...settings, requestCompatibility }, previousRaw)
+  }
+  const retained = parseCompatibilityForm({ ...current, maxOutputTokens: budget ?? current.maxOutputTokens })
+  return patch ? { ...retained, ...patch } : retained
+}
 
 function getEnvRecord(raw: string): Record<string, unknown> | null {
   try {
@@ -113,4 +138,20 @@ export function stripProviderSettingsJsonEnv(
       return !PROVIDER_SETTINGS_JSON_ENV_KEYS.has(upperKey) && !extraKeys.has(upperKey)
     }),
   )
+}
+
+/** Compare against the shared fields that were visible when the editor opened. */
+export function providerSettingsEnvChanges(
+  originalShared: Record<string, string>,
+  edited: Record<string, string>,
+  presetKeys: Iterable<string>,
+  removeOmitted: boolean,
+) {
+  const shared = stripProviderSettingsJsonEnv(edited, presetKeys)
+  const updates = Object.entries(shared).filter(([key, value]) => value !== originalShared[key])
+  const removed = removeOmitted
+    ? Object.keys(originalShared).filter(key => !Object.prototype.hasOwnProperty.call(shared, key))
+    : []
+  if (!updates.length && !removed.length) return undefined
+  return { updates: Object.fromEntries(updates), removed }
 }

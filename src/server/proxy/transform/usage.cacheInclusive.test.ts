@@ -15,6 +15,77 @@ const ISSUE_1516_USAGE = {
   cache_read_input_tokens: 32512,
 }
 
+describe('Prompt cache hit and miss counters', () => {
+  const split = { prompt_cache_hit_tokens: 640, prompt_cache_miss_tokens: 160 }
+  const expected = { input_tokens: 160, cache_read_input_tokens: 640, output_tokens: 20 }
+
+  test('plain Chat preserves an explicit receipt alongside the split and requires a unit for bare amounts', () => {
+    const usage = { ...split, prompt_tokens: 800, completion_tokens: 20, cost: 0.15 }
+    const upstream: OpenAIChatResponse = {
+      id: 'fixture', object: 'chat.completion', created: 0, model: 'fixture',
+      choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+      usage,
+    }
+    expect(openaiChatToAnthropic(upstream, 'fixture').usage).toEqual(expected)
+    expect(openaiChatToAnthropic(upstream, 'fixture', 'USD').usage).toEqual({
+      ...expected, cost: { amount: 0.15, currency: 'USD' },
+    })
+    const reported = { ...usage, currency: 'cny' }
+    expect(openaiChatToAnthropic({ ...upstream, usage: reported }, 'fixture', 'USD').usage).toEqual({
+      ...expected, cost: { amount: 0.15, currency: 'CNY' },
+    })
+  })
+
+  test('splits an inclusive prompt once even when the relay repeats the cache count', () => {
+    const usage = { ...split, prompt_tokens: 800, completion_tokens: 20 }
+    expect(openaiUsageToAnthropic(usage)).toEqual(expected)
+    expect(openaiUsageToAnthropic({
+      ...usage, prompt_tokens_details: { cached_tokens: 640 }, cache_read_input_tokens: 640,
+    })).toEqual(expected)
+    expect(openaiUsageToAnthropic({
+      ...split, input_tokens: 160, output_tokens: 20, cache_read_input_tokens: 640,
+    })).toEqual(expected)
+  })
+
+  test('recovers a missing prompt from the split, or a missing counter from a known prompt', () => {
+    expect(openaiUsageToAnthropic({ ...split, total_tokens: 820 })).toEqual(expected)
+    expect(openaiUsageToAnthropic({ ...split, completion_tokens: 20 })).toEqual(expected)
+    expect(openaiUsageToAnthropic({
+      ...split, total_tokens: 820, completion_tokens: 20, cache_read_input_tokens: 640,
+    })).toEqual(expected)
+    expect(openaiUsageToAnthropic({
+      prompt_cache_hit_tokens: 640, prompt_tokens: 800, completion_tokens: 20,
+    })).toEqual(expected)
+    expect(openaiUsageToAnthropic({
+      prompt_cache_miss_tokens: 160, total_tokens: 820, completion_tokens: 20,
+    })).toEqual(expected)
+    expect(openaiUsageToAnthropic({
+      prompt_cache_miss_tokens: 0, prompt_tokens: 800, completion_tokens: 20,
+    })).toEqual({ input_tokens: 0, cache_read_input_tokens: 800, output_tokens: 20 })
+    expect(openaiUsageToAnthropic({
+      prompt_cache_miss_tokens: 160, total_tokens: 820,
+    })).toEqual({ input_tokens: 820, output_tokens: 0 })
+  })
+
+  test('invalid or contradictory counters cannot inflate a prompt or override standard cache details', () => {
+    const usage = { prompt_tokens: 800, completion_tokens: 20 }
+    for (const fields of [
+      { prompt_cache_hit_tokens: 801 }, { prompt_cache_miss_tokens: 801 },
+      { prompt_cache_hit_tokens: -1 }, { prompt_cache_hit_tokens: 0.25 },
+      { prompt_cache_hit_tokens: 700, prompt_cache_miss_tokens: 160 },
+    ]) {
+      expect(openaiUsageToAnthropic({ ...usage, ...fields })).toEqual({ input_tokens: 800, output_tokens: 20 })
+    }
+    expect(openaiUsageToAnthropic({
+      ...usage, ...split, prompt_tokens_details: { cached_tokens: 400 },
+    })).toEqual({ input_tokens: 400, output_tokens: 20, cache_read_input_tokens: 400 })
+    expect(openaiUsageToAnthropic({
+      ...split, total_tokens: 520, completion_tokens: 20,
+    })).toEqual({ input_tokens: 500, output_tokens: 20 })
+    expect(openaiUsageToAnthropic({ ...split, total_tokens: 520 })).toEqual({ input_tokens: 520, output_tokens: 0 })
+  })
+})
+
 describe('OpenAI-shaped usage with a redundant direct cache_read_input_tokens (#1516)', () => {
   test('prompt_tokens stays inclusive: input = prompt - cache_read, cache_read preserved', () => {
     expect(openaiUsageToAnthropic(ISSUE_1516_USAGE)).toEqual({
@@ -27,6 +98,12 @@ describe('OpenAI-shaped usage with a redundant direct cache_read_input_tokens (#
   test('the Anthropic invariant input + cache_read equals the upstream prompt_tokens', () => {
     const usage = openaiUsageToAnthropic(ISSUE_1516_USAGE)
     expect(usage.input_tokens + (usage.cache_read_input_tokens ?? 0)).toBe(38800)
+  })
+
+  test('a recovered prompt already includes a redundant direct cache read', () => {
+    expect(openaiUsageToAnthropic({
+      total_tokens: 39245, completion_tokens: 445, cache_read_input_tokens: 32512,
+    })).toEqual({ input_tokens: 6288, output_tokens: 445, cache_read_input_tokens: 32512 })
   })
 
   test('non-streaming Chat response applies the same mapping', () => {

@@ -5,6 +5,7 @@ import type { Stats } from 'fs'
 import { dirname, isAbsolute, join, resolve } from 'path'
 import { getClaudeConfigHomeDir, isEnvDefinedFalsy, isEnvTruthy } from '../../utils/envUtils.js'
 import { getEchoFlowInternalDir } from '../../utils/echoFlowConfigRoot.js'
+import { decodeJsonText, parseStoredJson } from '../../utils/jsonRead.js'
 import { resolveManagedStoragePath } from '../../utils/managedStoragePath.js'
 import { ManagedSettingsService } from '../../server/services/managedSettingsService.js'
 import { normalizeJsonObject } from '../../server/services/recoverableJsonFile.js'
@@ -3568,6 +3569,10 @@ function normalizeTraceCaptureSettings(
   }
 }
 
+function parseManagedSettings(bytes: Uint8Array): Record<string, unknown> {
+  return normalizeJsonObject(parseStoredJson(decodeJsonText(bytes))) ?? {}
+}
+
 function readManagedSettingsSync(
   scope = getClaudeConfigHomeDir(),
 ): Record<string, unknown> {
@@ -3576,10 +3581,7 @@ function readManagedSettingsSync(
     if (!existsSync(filePath)) return {}
     const stat = statSync(filePath)
     if (!stat.isFile()) return {}
-    const parsed = JSON.parse(readFileSync(filePath, 'utf-8')) as unknown
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-      ? parsed as Record<string, unknown>
-      : {}
+    return parseManagedSettings(readFileSync(filePath))
   } catch {
     return {}
   }
@@ -3589,15 +3591,8 @@ async function readManagedSettings(
   scope = getClaudeConfigHomeDir(),
 ): Promise<Record<string, unknown>> {
   try {
-    const parsed = JSON.parse(await fs.readFile(
-      getManagedSettingsPath(scope),
-      'utf-8',
-    )) as unknown
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-      ? parsed as Record<string, unknown>
-      : {}
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return {}
+    return parseManagedSettings(await fs.readFile(getManagedSettingsPath(scope)))
+  } catch {
     return {}
   }
 }

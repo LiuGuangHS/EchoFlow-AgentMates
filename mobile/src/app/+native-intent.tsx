@@ -1,14 +1,42 @@
 import { parseConnectionInput, queueIncomingConnection } from '../core/connection'
 import { queueNotificationApproval } from '../core/approvalHandoff'
+import { isPhoneWorkspaceSession } from '../../../src/shared/phoneWorkspace'
 
 // Live Activity and Android duty buttons enter through the native URL, outside Expo Notifications.
 const notificationLinks = new Map<string, string>()
+const dutyLinks = new Set<string>()
+
+function dutyResultPath(path: string, initial: boolean, hostId: string, sessionId: string, protocol: string) {
+  const native = `/chat/${sessionId}?host=${hostId}`
+  if (!isPhoneWorkspaceSession(sessionId)) return native
+  // The same delivery can be read at launch and then arrive as a URL event.
+  // A falsy live redirect stops Expo Router from also pushing the native chat.
+  const live = initial === false
+  if (dutyLinks.has(path)) return live ? '' : native
+  dutyLinks.add(path)
+  if (dutyLinks.size > 256) dutyLinks.delete(dutyLinks.values().next().value!)
+  if (!live) return native
+  try {
+    // Resolve the current owner synchronously. Cold links must work before native modules load.
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { openDutyResult } = require('../state/NotificationBridge') as typeof import('../state/NotificationBridge')
+    return openDutyResult?.(hostId, sessionId, protocol) ? '' : native
+  } catch {
+    // Keep the native chat destination if the workspace closes mid-handoff.
+    return native
+  }
+}
 
 function notificationPath(url: URL, path: string, initial: boolean) {
   const chat = /^\/chat\/([^/]+)$/.exec(url.pathname)
   const params = url.searchParams
-  if (!chat || url.host || (!params.has('notificationAction') && !params.has('notificationTap') &&
-      !params.has('requestInstanceId'))) return path
+  if (!chat || url.host) return path
+  // URL parsing can normalize a different path into /chat/. Match the original DutyService URI too.
+  const result = /^\?host=([\w-]{1,100})&dutyResult=(?:completed|error)&dutyId=[\w-]{1,100}$/.exec(url.search)
+  if (result && path === `${url.protocol}//${url.pathname}${url.search}`) {
+    return dutyResultPath(path, initial, result[1], chat[1], url.protocol)
+  }
+  if (!params.has('notificationAction') && !params.has('notificationTap') && !params.has('requestInstanceId')) return path
   const hostId = params.get('host')
   const requestId = params.get('requestId')
   const requestInstanceId = params.get('requestInstanceId') ?? undefined

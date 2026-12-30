@@ -58,7 +58,7 @@ const CHEVRON = <ChevronDown size={14} strokeWidth={1.75} aria-hidden="true" cla
 export function AgentTeamsPlanCard({ sessionId }: { sessionId: string }) {
   const t = useTranslation()
   const entry = useTeamPlanStore(state => state.bySession[sessionId])
-  const { refresh, beginEdit, edit, discard, reapply, save, act } = useTeamPlanStore()
+  const { refresh, beginEdit, edit, discard, reapply, save, act, reviewTarget } = useTeamPlanStore()
   const providers = useProviderStore(state => state.providers)
   const [open, setOpen] = useState(false)
   const [batch, setBatch] = useState<{ revision: number; ids: string[] }>()
@@ -86,6 +86,18 @@ export function AgentTeamsPlanCard({ sessionId }: { sessionId: string }) {
   useEffect(() => {
     setOpen(false)
   }, [approved, cleanup?.cleanupStage, plan?.planId, plan?.incarnationId])
+
+  useEffect(() => {
+    if (reviewTarget?.sessionId !== sessionId || !entry || entry.loading) return
+    if (useTeamPlanStore.getState().reviewTarget !== reviewTarget) return
+    useTeamPlanStore.setState({ reviewTarget: undefined })
+    if (entry.error || plan?.state !== 'review_pending' || plan.planId !== reviewTarget.planId ||
+        plan.incarnationId !== reviewTarget.incarnationId || plan.revision !== reviewTarget.expectedRevision) return
+    beginEdit(sessionId)
+    setBatch(undefined)
+    setActiveMemberId(null)
+    setOpen(true)
+  }, [beginEdit, entry, plan, reviewTarget, sessionId])
 
   useLayoutEffect(() => {
     // A replaced picker can leave focus on the body. Keep other fields focused.

@@ -819,7 +819,14 @@ export class SessionTransport {
       this.#options.onError(new ApiError('停止目标已变化，请核对当前任务后重试。', 0, event.code))
       return
     }
-    if (!this.#approvals.observe(event)) return
+    if (!this.#approvals.observe(event)) {
+      // 只带请求号的回执无法确认当前实例已结束，交给待办快照核对。
+      if ((event.type === 'permission_resolved' || event.type === 'error') &&
+          event.permissionType === 'tool' && event.requestInstanceId === undefined &&
+          this.state.permissions.some(item => item.requestId === event.requestId && item.requestInstanceId))
+        this.#syncApproval('tool')
+      return
+    }
     const guide = this.#guide
     if (event.type === 'error' && event.guideId) {
       if (event.guideId !== guide?.guideId) return
@@ -865,19 +872,22 @@ export class SessionTransport {
     }
     this.#publish(next)
     this.#collapseInitialOverlap()
-    if (event.type === 'error' && event.requestId && event.permissionType && this.#socket?.readyState === 1) {
-      if (this.#replaying()) {
-        // 补发里可能紧跟着终态或快照，收完再统一查询。
-        if (event.permissionType === 'tool') this.#toolPermissionSnapshotSeen = false
-      } else {
-        try { this.#socket.send(JSON.stringify({ type: 'sync_state' })) }
-        catch (error) { this.#report(error) }
-      }
-    }
+    if (event.type === 'error' && event.requestId && event.permissionType) this.#syncApproval(event.permissionType)
     // A stopped turn can finish with idle alone after its final tool results are persisted.
     if (event.type === 'message_complete' || (wasActive && event.type === 'status' && event.state === 'idle')) {
       this.#scheduleReconcile()
     }
+  }
+
+  #syncApproval(kind: 'tool' | 'computer_use') {
+    if (this.#socket?.readyState !== 1) return
+    if (this.#replaying()) {
+      // 补发里可能紧跟着终态或快照，收完再统一查询。
+      if (kind === 'tool') this.#toolPermissionSnapshotSeen = false
+      return
+    }
+    try { this.#socket.send(JSON.stringify({ type: 'sync_state' })) }
+    catch (error) { this.#report(error) }
   }
 
   #maybeReady() {

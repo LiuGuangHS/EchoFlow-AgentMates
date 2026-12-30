@@ -4,6 +4,8 @@
  * Original work by Jason Young, MIT License
  */
 
+import type { ReportedCost } from '../../../services/api/emptyUsage.js'
+
 // ─── OpenAI Chat Completions ────────────────────────────────
 
 export type OpenAIReasoningEffort =
@@ -72,9 +74,14 @@ export type OpenAIChatRequest = {
  * Anthropic-style cache fields directly.
  */
 export type OpenAICompatibleUsage = {
+  cost?: number | ReportedCost
+  currency?: string
+  cost_usd?: number
   input_tokens?: number
   output_tokens?: number
   prompt_tokens?: number
+  prompt_cache_hit_tokens?: number
+  prompt_cache_miss_tokens?: number
   completion_tokens?: number
   total_tokens?: number
   input_tokens_details?: { cached_tokens?: number }
@@ -287,6 +294,7 @@ export type AnthropicResponse = {
   usage: {
     input_tokens: number
     output_tokens: number
+    cost?: ReportedCost
     cache_read_input_tokens?: number
     cache_creation_input_tokens?: number
   }

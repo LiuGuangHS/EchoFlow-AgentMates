@@ -21,7 +21,7 @@ To learn by doing, choose a task from the [practical guides](../cases/index.md).
 
 ## What you'll use daily
 
-- [Sessions, permissions, and review](./sessions.md) — starting a session, reading tool cards, answering permission prompts, undoing a turn that went wrong.
+- [Sessions, permissions, and review](./sessions.md) — start a session, combine areas of expertise, read tool cards, answer permission prompts, and undo a turn.
 - [Workspace](./workspace.md) — the right-hand panel: changed files, diff review, line comments, isolated worktrees, built-in browser.
 - [Settings reference](./settings.md) — find settings by topic: themes, languages, proxy, terminal, MCP, token usage.
 

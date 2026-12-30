@@ -1,5 +1,6 @@
 import { create } from 'zustand'
 import { parseWorkspaceDiff } from '@/components/workspace/workspaceDiffModel'
+import { useWorkspaceChatContextStore } from './workspaceChatContextStore'
 import { sessionsApi } from '../api/sessions'
 import {
   reviewApi,
@@ -284,6 +285,7 @@ export const useWorkspaceReviewStore = create<WorkspaceReviewStore>((set, get) =
           },
         }
       })
+      useWorkspaceChatContextStore.getState().refreshReviewNotes(sessionId, source, get().getEntry(sessionId, source))
     } catch (error) {
       if (requests.get(key) !== request) return
       set((state) => ({
@@ -378,6 +380,9 @@ export const useWorkspaceReviewStore = create<WorkspaceReviewStore>((set, get) =
         }
       })
     }
+    if (requests.get(key) === generation && get().byKey[key]) {
+      useWorkspaceChatContextStore.getState().refreshReviewNotes(sessionId, source, get().getEntry(sessionId, source))
+    }
   },
 
   restoreViewed: (sessionId, source, paths, snapshot) => set(state => {
@@ -445,7 +450,12 @@ export const useWorkspaceReviewStore = create<WorkspaceReviewStore>((set, get) =
         ),
       }
     }),
-  clearTurnReviews: (sessionId, fromUserMessageIndex) =>
+  clearTurnReviews: (sessionId, fromUserMessageIndex) => {
+    useWorkspaceChatContextStore.getState().updateReviewNotes(sessionId, note => {
+      if (note.source.kind !== 'turn' || note.status === 'resolved' ||
+          (note.source.userMessageIndex !== undefined && note.source.userMessageIndex < fromUserMessageIndex)) return note
+      return { ...note, location: null, status: note.status === 'pending' ? 'stale' : note.status }
+    })
     set((state) => {
       const prefix = `${sessionId}::turn:`
       const invalid = (key: string) => {
@@ -461,7 +471,8 @@ export const useWorkspaceReviewStore = create<WorkspaceReviewStore>((set, get) =
           Object.entries(state.byKey).filter(([key]) => !invalid(key)),
         ),
       }
-    }),
+    })
+  },
 }))
 
 function samePaths(a: string[], b: string[]) {

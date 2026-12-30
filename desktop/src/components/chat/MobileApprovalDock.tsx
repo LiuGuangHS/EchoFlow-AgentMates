@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useState, type FormEvent } from 'react'
+import { useId, useMemo, useState, type FormEvent } from 'react'
 import { ArrowUp, ListChecks, MessageCircleQuestion, Shield } from 'lucide-react'
 import { useTranslation } from '../../i18n'
 import { Button } from '@/components/ui/Button'
@@ -39,27 +39,12 @@ function firstQuestionText(input: unknown): string {
 export function MobileApprovalDock({ sessionId }: { sessionId: string }) {
   const t = useTranslation()
   const session = useChatStore((state) => state.sessions[sessionId])
-  const respondToPermission = useChatStore((state) => state.respondToPermission)
   const pending = useMemo(() => listPendingPermissions(session), [session])
   const currentIndex = Math.max(0, pending.findIndex(request => !request.submitting))
   const current = pending[currentIndex]
-  const requestId = current?.requestId ?? null
-  const [detailOpen, setDetailOpen] = useState(false)
-  const [reasonOpen, setReasonOpen] = useState(false)
-  const [reason, setReason] = useState('')
-  const reasonId = useId()
-
-  // A new request starts closed and empty, whatever the last one was doing.
-  useEffect(() => {
-    setDetailOpen(false)
-    setReasonOpen(false)
-    setReason('')
-  }, [sessionId, requestId])
-
   if (!current) return null
 
   const kind = kindOf(current)
-  const detailLabel = t(kind === 'question' && !current.submitting ? 'mobile.approval.answer' : 'mobile.approval.viewDetails')
   const position = pending.length > 1 ? t('mobile.approval.position', { index: currentIndex + 1, total: pending.length }) : null
 
   let Icon = PERMISSION_TOOL_ICONS[current.toolName] ?? Shield
@@ -80,14 +65,6 @@ export function MobileApprovalDock({ sessionId }: { sessionId: string }) {
 
   const source = permissionSource(current)
   if (kind !== 'tool' && source) title += ` · ${source}`
-  const canDecide = () => !current.submitting &&
-    getPendingPermission(useChatStore.getState().sessions[sessionId], current.requestId) === current
-  const submitReason = (event: FormEvent) => {
-    event.preventDefault()
-    const message = reason.trim()
-    if (!canDecide() || !message) return
-    respondToPermission(sessionId, current.requestId, false, { denyMessage: message })
-  }
 
   return (
     <div
@@ -126,6 +103,43 @@ export function MobileApprovalDock({ sessionId }: { sessionId: string }) {
       {current.approvalError && (
         <p role="alert" className="text-sm text-[var(--color-error)]">{t(current.approvalError)}</p>
       )}
+      <MobileApprovalActions
+        key={JSON.stringify([sessionId, current.requestId, current.requestInstanceId])}
+        sessionId={sessionId}
+        current={current}
+        kind={kind}
+        title={title}
+      />
+    </div>
+  )
+}
+
+// Remount the controls with their draft so a press begun on the previous
+// request cannot finish on the next one. The dock itself stays mounted.
+function MobileApprovalActions({ sessionId, current, kind, title }: {
+  sessionId: string
+  current: PendingPermission
+  kind: DecisionKind
+  title: string
+}) {
+  const t = useTranslation()
+  const respondToPermission = useChatStore((state) => state.respondToPermission)
+  const [detailOpen, setDetailOpen] = useState(false)
+  const [reasonOpen, setReasonOpen] = useState(false)
+  const [reason, setReason] = useState('')
+  const reasonId = useId()
+  const detailLabel = t(kind === 'question' && !current.submitting ? 'mobile.approval.answer' : 'mobile.approval.viewDetails')
+  const canDecide = () => !current.submitting &&
+    getPendingPermission(useChatStore.getState().sessions[sessionId], current.requestId) === current
+  const submitReason = (event: FormEvent) => {
+    event.preventDefault()
+    const message = reason.trim()
+    if (!canDecide() || !message) return
+    respondToPermission(sessionId, current.requestId, false, { denyMessage: message })
+  }
+
+  return (
+    <>
       {kind === 'tool' ? (
         <>
           <div className="grid grid-cols-[1fr_1.4fr] gap-2">
@@ -216,13 +230,14 @@ export function MobileApprovalDock({ sessionId }: { sessionId: string }) {
       >
         {kind === 'question' ? (
           <AskUserQuestion sessionId={sessionId} requestId={current.requestId}
+            requestInstanceId={current.requestInstanceId}
             agentId={current.agentId} displayName={current.displayName}
             toolUseId={current.toolUseId ?? current.requestId} input={current.input} />
         ) : (
           <PermissionDialog
-            key={JSON.stringify([sessionId, current.requestId])}
             sessionId={sessionId}
             requestId={current.requestId}
+            requestInstanceId={current.requestInstanceId}
             toolName={current.toolName}
             input={current.input}
             description={current.description}
@@ -231,6 +246,6 @@ export function MobileApprovalDock({ sessionId }: { sessionId: string }) {
           />
         )}
       </MobileBottomSheet>
-    </div>
+    </>
   )
 }

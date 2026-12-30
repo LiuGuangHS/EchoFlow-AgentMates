@@ -50,7 +50,7 @@ function fixture(): TeamPlanRecord {
 beforeEach(() => {
   vi.clearAllMocks()
   useSettingsStore.setState({ locale: 'en' })
-  useTeamPlanStore.setState({ bySession: {} })
+  useTeamPlanStore.setState({ bySession: {}, reviewTarget: undefined })
   useProviderStore.setState({ providers: [] })
   useSessionRuntimeStore.setState({ selections: {} })
   vi.mocked(teamPlansApi.get).mockResolvedValue({ plan: fixture() })
@@ -62,6 +62,20 @@ async function open() {
 }
 
 describe('AgentTeamsPlanCard', () => {
+  it.each([
+    { planId: 'plan', incarnationId: 'incarnation', expectedRevision: 1, opens: true },
+    { planId: 'replaced', incarnationId: 'incarnation', expectedRevision: 1, opens: false },
+    { planId: 'plan', incarnationId: 'previous-team', expectedRevision: 1, opens: false },
+    { planId: 'plan', incarnationId: 'incarnation', expectedRevision: 2, opens: false },
+  ])('opens only the exact pending plan requested from the task list $planId/$incarnationId/$expectedRevision', async ({ opens, ...identity }) => {
+    useTeamPlanStore.setState({ reviewTarget: { sessionId: 'session', ...identity } })
+    render(<AgentTeamsPlanCard sessionId="session" />)
+    await waitFor(() => expect(useTeamPlanStore.getState().reviewTarget).toBeUndefined())
+    expect(!!screen.queryByRole('dialog')).toBe(opens)
+    expect(teamPlansApi.act).not.toHaveBeenCalled()
+    expect(teamPlansApi.save).not.toHaveBeenCalled()
+  })
+
   it.each(['local', 'LAN', 'public'])('offers only reachable Android plan actions on %s', async device => {
     const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
     if (device === 'local') workspace.projectRoot = '/projects'

@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promi
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
-import { clearFilesystemAccessRootsForTests } from './filesystemAccessRoots.js'
+import { clearFilesystemAccessRootsForTests, isWithinRegisteredFilesystemRoot } from './filesystemAccessRoots.js'
 import {
   getRepositoryContext,
   prepareRuntimeWorkspace,
@@ -36,13 +36,24 @@ async function createRepository() {
   return { main, git, root: fixture }
 }
 
+test('a failed Git plan leaves a plain directory unregistered until explicit selection', async () => {
+  fixture = await realpath(await mkdtemp(join(tmpdir(), 'repository-plain-')))
+  await expect(resolveSessionWorkspaceLaunch(fixture, { worktree: true }, 'planned'))
+    .rejects.toMatchObject({ code: 'REPOSITORY_NOT_GIT' })
+  expect(isWithinRegisteredFilesystemRoot(fixture)).toBe(false)
+  expect((await getRepositoryContext(fixture)).state).toBe('not_git_repo')
+  expect(isWithinRegisteredFilesystemRoot(fixture)).toBe(true)
+})
+
 test('runtime launch owns a single worktree across retries and verifies its checkout on resume', async () => {
   const { main, git } = await createRepository()
   const sessionId = 'deadbeef-owner'
   const plan = await resolveSessionWorkspaceLaunch(main, { branch: 'main', worktree: true }, sessionId)
   const headCommit = (await git('rev-parse', 'HEAD')).stdout.trim()
   expect(plan.workDir).toBe(main)
+  expect(isWithinRegisteredFilesystemRoot(main)).toBe(false)
   const launch = await prepareRuntimeWorkspace(sessionId, plan)
+  expect(isWithinRegisteredFilesystemRoot(main)).toBe(true)
   const cwd = launch.workDir
   expect(cwd).toBe(plan.repository!.worktreePath!)
   expect(launch.repository).toMatchObject({ headCommit, checkoutRoot: cwd, requestedWorkDir: main })

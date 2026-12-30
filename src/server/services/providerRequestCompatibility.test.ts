@@ -2,15 +2,18 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
-import { ProviderService } from './providerService.js'
+import { offlineFetch } from '../__tests__/helpers/offlineFetch.js'
+import { ProviderService, type ProviderProcessBinding } from './providerService.js'
 import {
   resetPersistentStorageMigrationsForTests,
 } from './persistentStorageMigrations.js'
 import { buildProviderManagedEnv, mergeActiveProviderManagedEnv } from './providerRuntimeEnv.js'
 import { CreateProviderSchema, TestProviderSchema, UpdateProviderSchema } from '../types/provider.js'
 import { isProviderManagedEnvVar, SAFE_ENV_VARS } from '../../utils/managedEnvConstants.js'
+import { omitClientIdentityForModel } from '../../utils/model/providers.js'
 
 const budgetEnvKey = 'CLAUDE_CODE_PROVIDER_MAX_OUTPUT_TOKENS'
+const identityKey = 'CLAUDE_CODE_PROVIDER_CLIENT_IDENTITY'
 const fixture = {
   presetId: 'custom',
   name: 'Fixture compatible provider',
@@ -74,6 +77,107 @@ describe('provider request compatibility configuration', () => {
     expect((await service.getProviderForProxy(added.id))?.requestCompatibility).toBeUndefined()
   })
 
+  test('client identity accepts only booleans for create, edit and draft tests', () => {
+    for (const omitClientIdentity of [true, false, 'true', 'false', 1, 0, null, {}]) {
+      const input = { ...fixture, modelId: fixture.models.main, requestCompatibility: { omitClientIdentity } }
+      const valid = typeof omitClientIdentity === 'boolean'
+      expect(CreateProviderSchema.safeParse(input).success).toBe(valid)
+      expect(UpdateProviderSchema.safeParse(input).success).toBe(valid)
+      expect(TestProviderSchema.safeParse(input).success).toBe(valid)
+    }
+  })
+
+  test('client identity follows the saved provider across activation, a fresh read, switch and reset', async () => {
+    const service = new ProviderService()
+    const prior = await service.addProvider(fixture)
+    const options = { omitClientIdentity: true, maxOutputTokens: 2048 }
+    const custom = await service.addProvider({ ...fixture, name: 'Custom role', requestCompatibility: options })
+    await service.activateProvider(custom.id)
+    const restored = new ProviderService()
+    expect((await restored.getProvider(custom.id)).requestCompatibility).toEqual(options)
+    let env = mergeActiveProviderManagedEnv({ OTHER: 'keep' }, configDir)
+    expect(env[identityKey]).toBe('omit')
+    expect(env[budgetEnvKey]).toBe('2048')
+    expect(isProviderManagedEnvVar(identityKey)).toBe(true)
+    expect((await restored.getManagedSettings()).env).toHaveProperty(identityKey, 'omit')
+    await restored.activateProvider(prior.id)
+    env = mergeActiveProviderManagedEnv(env, configDir)
+    expect(env[identityKey]).toBeUndefined()
+    expect(env.OTHER).toBe('keep')
+    await restored.activateProvider(custom.id)
+    await restored.updateProvider(custom.id, { requestCompatibility: null })
+    expect((await restored.getManagedSettings()).env).not.toHaveProperty(identityKey)
+    expect((await restored.getProviderRuntimeEnv(custom.id))[identityKey]).toBeUndefined()
+  })
+
+  test('client identity protects official accounts and native protocols before proxy routing', () => {
+    const provider = {
+      ...fixture, id: 'fixture', runtimeKind: 'anthropic_compatible' as const,
+      requestCompatibility: { omitClientIdentity: true },
+    }
+    for (const apiFormat of ['anthropic', 'openai_chat', 'openai_responses'] as const) {
+      expect(buildProviderManagedEnv({ ...provider, apiFormat })[identityKey]).toBe('omit')
+    }
+    for (const apiFormat of ['gemini', 'google_vertex', 'azure_openai', 'bedrock_converse'] as const) {
+      expect(buildProviderManagedEnv({ ...provider, apiFormat })[identityKey]).toBeUndefined()
+    }
+    for (const baseUrl of ['https://api.anthropic.com/', 'https://api-staging.anthropic.com.', 'https://claude.ai', 'invalid']) {
+      expect(buildProviderManagedEnv({ ...provider, baseUrl })[identityKey]).toBeUndefined()
+    }
+    for (const presetId of ['official', 'echoflowsihub', 'magpie', 'claude-official', 'deepseek-account']) {
+      expect(buildProviderManagedEnv({ ...provider, presetId })[identityKey]).toBeUndefined()
+    }
+    for (const runtimeKind of ['deepseek_oauth', 'grok_oauth', 'openai_oauth'] as const) {
+      expect(buildProviderManagedEnv({ ...provider, runtimeKind })[identityKey]).toBeUndefined()
+    }
+    expect(buildProviderManagedEnv({ ...provider, id: 'openai-official' })[identityKey]).toBeUndefined()
+    expect(buildProviderManagedEnv({ ...provider, requestCompatibility: { omitClientIdentity: false } })[identityKey]).toBeUndefined()
+    expect(buildProviderManagedEnv({ ...provider, credentialSource: {
+      kind: 'echoflowsihub-app-oauth', subject: 'fixture', bindingId: 'fixture', models: [],
+    } })[identityKey]).toBeUndefined()
+  })
+
+  test('client identity uses the same ordered model routes as the bound process proxy', async () => {
+    const service = new ProviderService()
+    const options = { ...compatibility, futureOption: { keep: true } }
+    const provider = await service.addProvider({
+      ...fixture, apiFormat: 'anthropic', presetId: 'opencode-go',
+      requestCompatibility: { omitClientIdentity: true, ...options },
+    })
+    const capture: { binding?: ProviderProcessBinding } = {}
+    try {
+      const { env } = await service.resolveProcessProvider(provider.id, capture)
+      const reference = new URL(env.ANTHROPIC_BASE_URL).pathname.split('/').at(-1)
+      expect(reference).toStartWith('~process-')
+      const proxy = await service.getProviderForProxy(reference)
+      expect(proxy?.baseUrl).toBe(fixture.baseUrl)
+      expect(proxy?.modelApiFormats.length).toBeGreaterThan(0)
+      expect(env[identityKey]).toBe(JSON.stringify(proxy?.modelApiFormats))
+      expect(omitClientIdentityForModel(env, 'glm-5.3')).toBe(true)
+      expect(omitClientIdentityForModel(env, 'gpt-5')).toBe(true)
+      expect(omitClientIdentityForModel(env, 'gemini-3-pro')).toBe(false)
+      expect(proxy?.requestCompatibility).toEqual(options)
+    } finally {
+      capture.binding?.controller.abort()
+    }
+  })
+
+  test('client identity does not invalidate a native model grant or leak to the proxy configuration', async () => {
+    const service = new ProviderService()
+    const provider = await service.addProvider(fixture)
+    const grant = () => service.nativeModelFingerprint(provider.id, fixture.models.main)
+    const before = await grant()
+    await service.updateProvider(provider.id, { requestCompatibility: { omitClientIdentity: true } })
+    expect(await grant()).toBe(before)
+    expect((await service.getProviderForProxy(provider.id))?.requestCompatibility).toBeUndefined()
+    await service.updateProvider(provider.id, { requestCompatibility: { maxOutputTokens: 1234, omitClientIdentity: true } })
+    const changed = await grant()
+    expect(changed).not.toBe(before)
+    expect((await service.getProviderForProxy(provider.id))?.requestCompatibility).toEqual({ maxOutputTokens: 1234 })
+    await service.updateProvider(provider.id, { requestCompatibility: { maxOutputTokens: 1234, omitClientIdentity: false } })
+    expect(await grant()).toBe(changed)
+  })
+
   test('clears managed budget after reset and provider switch without changing explicit global budgets', async () => {
     const service = new ProviderService()
     const configured = await service.addProvider({ ...fixture, requestCompatibility: compatibility })
@@ -113,9 +217,9 @@ describe('provider request compatibility configuration', () => {
     const service = new ProviderService()
     const previousFetch = globalThis.fetch
     const requests: Array<Record<string, unknown>> = []
-    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    globalThis.fetch = offlineFetch(async (input, init) => {
       requests.push(JSON.parse(String(init?.body)))
-      return Response.json(String(input).endsWith('/responses')
+      return Response.json(new URL(String(input)).pathname.endsWith('/responses')
         ? {
             id: 'response-fixture', object: 'response', status: 'completed', model: 'fixture-model',
             output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'ok' }] }],
@@ -126,14 +230,20 @@ describe('provider request compatibility configuration', () => {
             choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
             usage: { prompt_tokens: 1, completion_tokens: 1 },
           })
-    }) as typeof fetch
+    })
     try {
-      for (const apiFormat of ['openai_chat', 'openai_responses'] as const) {
+      for (const [apiFormat, baseUrl] of [
+        ['openai_chat', fixture.baseUrl],
+        ['openai_responses', fixture.baseUrl],
+        ['openai_chat', 'https://fixture.openai.azure.com/openai/v1?route=west'],
+        ['openai_responses', 'https://fixture.openai.azure.com/openai/v1?route=west'],
+      ] as const) {
         requests.length = 0
         const provider = await service.addProvider({
           ...fixture,
           apiFormat,
-          requestCompatibility: { ...compatibility, outputTokenLimit: 32 },
+          baseUrl,
+          requestCompatibility: { ...compatibility, outputTokenLimit: 32, serviceTier: 'priority', omitClientIdentity: true },
         })
         const result = await service.testProvider(provider.id)
         expect(result.connectivity.success).toBe(true)
@@ -141,6 +251,8 @@ describe('provider request compatibility configuration', () => {
         const field = apiFormat === 'openai_chat' ? 'max_completion_tokens' : 'max_output_tokens'
         expect(requests).toHaveLength(2)
         expect(requests.map(request => request[field])).toEqual([16, 32])
+        expect(requests.map(request => request.service_tier)).toEqual(['priority', 'priority'])
+        expect(requests.every(request => request.omitClientIdentity === undefined)).toBe(true)
         expect(requests.every(request => request.max_tokens === undefined)).toBe(true)
       }
     } finally {
@@ -148,5 +260,70 @@ describe('provider request compatibility configuration', () => {
     }
   })
 
+  for (const apiFormat of ['openai_chat', 'openai_responses'] as const) {
+    test(`${apiFormat} stops on failed or cancelled HTTP 200 responses from a non-Azure gateway`, async () => {
+      const service = new ProviderService()
+      const provider = await service.addProvider({ ...fixture, apiFormat })
+      const payload = apiFormat === 'openai_chat'
+        ? { choices: [{ message: { content: 'partial' }, finish_reason: 'stop' }] }
+        : { output: [] }
+      const previousFetch = globalThis.fetch
+      try {
+        for (const status of ['failed', 'cancelled']) {
+          const calls: string[] = []
+          globalThis.fetch = offlineFetch(async input => {
+            calls.push(String(input))
+            return Response.json({ ...payload, status, message: status + ' ' + fixture.apiKey })
+          })
+          const result = await service.testProvider(provider.id)
+          const endpoint = apiFormat === 'openai_chat' ? 'chat/completions' : 'responses'
+          expect(calls).toEqual([fixture.baseUrl + '/' + endpoint])
+          expect(result.connectivity).toMatchObject({ success: false, httpStatus: 200 })
+          expect(result.connectivity.error).toContain(status)
+          expect(result.connectivity.error).not.toContain(fixture.apiKey)
+          expect(result.proxy).toBeUndefined()
+        }
+      } finally {
+        globalThis.fetch = previousFetch
+      }
+    })
+  }
 
+  for (const [apiFormat, status, endpoint, payload] of [
+    ['openai_chat', 'failed', 'deployments/blue/chat/completions', {
+      choices: [{ message: { content: 'partial' }, finish_reason: 'stop' }],
+    }],
+    ['openai_responses', 'cancelled', 'responses', { output: [] }],
+  ] as const) {
+    test(`${apiFormat} stops after a ${status} Azure connectivity response even with HTTP 200`, async () => {
+      const service = new ProviderService()
+      const active = await service.addProvider(fixture)
+      await service.activateProvider(active.id)
+      const base = 'https://fixture.openai.azure.com/prefix/openai'
+      const query = '?api-version=2025-04-01-preview&route=west'
+      const provider = await service.addProvider({
+        ...fixture, apiFormat, baseUrl: base + '/deployments/blue' + query,
+        requestCompatibility: { ...compatibility, serviceTier: 'flex' },
+      })
+      const calls: Array<{ url: string; body: Record<string, unknown> }> = []
+      const previousFetch = globalThis.fetch
+      globalThis.fetch = offlineFetch(async (input, init) => {
+        calls.push({ url: String(input), body: JSON.parse(String(init?.body)) })
+        return Response.json({ ...payload, status })
+      })
+      try {
+        const result = await service.testProvider(provider.id)
+        expect(calls).toHaveLength(1)
+        expect(calls[0]?.url).toBe(base + '/' + endpoint + query)
+        const field = apiFormat === 'openai_chat' ? 'max_completion_tokens' : 'max_output_tokens'
+        expect(calls[0]?.body).toMatchObject({ model: fixture.models.main, stream: false, service_tier: 'flex', [field]: 16 })
+        expect(result.connectivity).toMatchObject({ success: false, httpStatus: 200 })
+        expect(result.connectivity.error).toContain(status)
+        expect(result.proxy).toBeUndefined()
+        expect((await service.listProviders()).activeId).toBe(active.id)
+      } finally {
+        globalThis.fetch = previousFetch
+      }
+    })
+  }
 })

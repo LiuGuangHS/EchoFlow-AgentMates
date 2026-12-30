@@ -5,7 +5,14 @@ const fixture = `
   const { ApiError } = require('./src/core/client')
   const { peekPendingTask } = require('./src/core/pendingTask')
   const { Drafts } = require('./src/state/storage')
-  const reads = [], creates = [], drafts = new Drafts(), authChecks = [], requests = []
+  const reads = [], creates = [], recoveries = [], drafts = new Drafts(), authChecks = [], requests = []
+  const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
+  let sequence = 0
+  const getRandomValues = bytes => bytes.fill(++sequence)
+  mock.module('expo-crypto', () => ({
+    randomUUID: () => '12345678-1234-4123-8123-' + String(++sequence).padStart(12, '0'),
+    getRandomValues,
+  }))
   let host = { name: 'Fixture', auth: route.host === '@phone' ? 'lan' : 'remote', id: route.host ?? 'h' }
   let configured = host.id === '@phone' && !route.missing
   route.host = host.id
@@ -29,8 +36,9 @@ const fixture = `
         providers: configured ? [{ id: 'mine', name: '本机服务', hasApiKey: true }] : [],
       })
     },
-    createSession(input) {
-      return new Promise((resolve, reject) => creates.push({ input, resolve, reject }))
+    createSession({ requestId, recoverOnly, ...input }) {
+      const calls = recoverOnly ? recoveries : creates
+      return new Promise((resolve, reject) => calls.push({ input, requestId, resolve, reject }))
     },
   })
   let client = connection()
@@ -75,6 +83,7 @@ const fixture = `
 
 const mounted = fixture + `
   const { default: NewSession } = require('./src/app/new')
+  const { ConfirmSheet } = require('./src/ui/activity/ConfirmSheet')
   const posting = []
   const open = () => screen(() => {
     const tree = NewSession()
@@ -233,7 +242,9 @@ test('switching away during preflight or creation ignores late results and keeps
     box().onSend()
     reads[2].resolve(repo)
     await tick()
-    creates[1].reject(new ApiError('rejected', 400))
+    assert.equal(creates.length, 1)
+    assert.equal(recoveries[0].requestId, creates[0].requestId)
+    recoveries[0].reject(new ApiError('rejected', 400))
     await tick()
     assert.equal(box().busy, false)
     reopen('/other')
@@ -816,6 +827,236 @@ test('new task confirms a checkout once per tap sequence and hands the exact dra
     reopen()
     assert.equal(box().draft, '')
     assert.deepEqual(box().references, [])
+    page.dispose()
+  `)
+})
+
+test('a lost create receipt recovers the original checkout and hands off the full draft only once', () => {
+  phoneScreen(setup + materials + `
+    fill(box())
+    where().onBranch('release')
+    where().onWorktree(true)
+    box().onSend()
+    reads[0].resolve(repo)
+    await tick()
+    creates[0].reject(new ApiError('timeout', 0, 'TIMEOUT'))
+    await tick()
+    check('draft-A', [file], refs, true)
+    assert.deepEqual(recoveries, [])
+    const { mergeComposerReferences } = require('./src/core/composerReferences')
+    box().onReferences(mergeComposerReferences(box().references, [refs[0]]))
+    box().onAttachments([...box().attachments])
+    const retry = box().onSend
+    retry()
+    retry()
+    reads[1].resolve(repo)
+    await tick()
+    assert.equal(creates.length, 1)
+    assert.match(creates[0].requestId, uuid)
+    assert.equal(recoveries.length, 1)
+    assert.equal(recoveries[0].requestId, creates[0].requestId)
+    assert.deepEqual(recoveries[0].input, creates[0].input)
+    assert.deepEqual(recoveries[0].input.repository, { branch: 'release', worktree: true })
+    recoveries[0].resolve({ sessionId: 'original' })
+    await tick()
+    retry()
+    assert.deepEqual(navigation, [{ pathname: '/chat/[id]', params: { id: 'original', host: 'h' } }])
+    const task = peekPendingTask(host.id, 'original')
+    assert.deepEqual([task.displayText, task.attachments, task.references], ['draft-A', [file], refs])
+    reopen()
+    check('')
+    box().onDraft('draft-A')
+    box().onSend()
+    reads[2].resolve(repo)
+    await tick()
+    assert.notEqual(creates[1].requestId, creates[0].requestId)
+    page.dispose()
+  `)
+})
+
+test.each(['<html>proxy</html>', '', '{}', 'null'])('only a confirmed rejection releases the create ID before a broken 400 response (%s)', broken => {
+  phoneScreen(setup + `
+    const { ApiClient } = require('./src/core/client')
+    const calls = []
+    const responses = [
+      JSON.stringify({ error: 'BAD_REQUEST', message: 'rejected' }),
+      JSON.stringify({ message: 'legacy rejection' }),
+    ]
+    const api = new ApiClient({ ...host, url: 'https://fixture.invalid' }, 'fixture', {
+      fetch: async (url, init) => {
+        calls.push({ path: new URL(url).pathname, body: JSON.parse(init.body) })
+        const text = responses.shift() ?? ${JSON.stringify(broken)}
+        return { status: 400, ok: false, redirected: false, url, text: async () => text }
+      },
+    })
+    client.createSession = input => api.createSession(input)
+    const submit = async () => {
+      box().onSend()
+      reads.at(-1).resolve(repo)
+      await tick()
+    }
+    await submit()
+    assert.equal(view('InlineError').text, 'rejected')
+    await submit()
+    assert.equal(view('InlineError').text, 'legacy rejection')
+    assert.notEqual(calls[1].body.requestId, calls[0].body.requestId)
+    await submit()
+    assert.notEqual(calls[2].body.requestId, calls[1].body.requestId)
+    await submit()
+    assert.deepEqual(calls.map(item => item.path), [
+      '/api/sessions', '/api/sessions', '/api/sessions', '/api/sessions/recover-create',
+    ])
+    assert.deepEqual(calls[3].body, calls[2].body)
+    assert.ok(view(ConfirmSheet).visible)
+    assert.equal(box().draft, 'start')
+    assert.deepEqual(navigation, [])
+    page.dispose()
+  `)
+})
+
+test('a late rejection after refocus cannot clear the receipt or authorize a replacement draft', () => {
+  phoneScreen(twoPages + `
+    fill(box())
+    box().onSend()
+    reads[0].resolve(repo)
+    await tick()
+    focused = false
+    page.render()
+    focused = true
+    page.render()
+    const retry = box().onSend
+    retry()
+    retry()
+    assert.equal(reads.length, 2)
+    creates[0].reject(new ApiError('late', 400, 'BAD_REQUEST'))
+    reads[1].resolve(repo)
+    await tick()
+    assert.equal(creates.length, 1)
+    assert.equal(recoveries.length, 1)
+    assert.equal(recoveries[0].requestId, creates[0].requestId)
+    recoveries[0].reject(new ApiError('conflict', 409))
+    await tick()
+    const review = view(ConfirmSheet)
+    assert.ok(review.visible)
+    otherPage(item => item.onAttachments([replacement]))
+    review.onConfirm()
+    review.onConfirm()
+    assert.equal(reads.length, 2)
+    check('draft-A', [replacement], refs, true)
+    assert.deepEqual(navigation, [])
+    page.dispose()
+  `)
+})
+
+test('an unchanged draft keeps its receipt through redundant input and rechecks the current permission with the server', () => {
+  phoneScreen(setup + `
+    view(RunSheet).onMode('bypassPermissions')
+    box().onSend()
+    reads[0].resolve(repo)
+    await tick()
+    creates[0].reject(new ApiError('timeout', 0))
+    await tick()
+    box().onDraft('start')
+    view(RunSheet).onMode('default')
+    view(RunSheet).profile.onChange('lean')
+    box().onSend()
+    reads[1].resolve(repo)
+    await tick()
+    assert.equal(creates.length, 1)
+    assert.equal(recoveries[0].requestId, creates[0].requestId)
+    assert.deepEqual(recoveries[0].input, { workDir: '/project', permissionMode: 'default', agentProfile: 'lean' })
+    recoveries[0].reject(new ApiError('changed', 409))
+    await tick()
+    const review = view(ConfirmSheet)
+    assert.ok(review.visible)
+    review.onClose()
+    box().onDraft('different task')
+    assert.equal(view('InlineError').text, '')
+    review.onConfirm()
+    assert.equal(reads.length, 2)
+    page.dispose()
+  `)
+})
+
+test.each([201, 401, 499, 503])('phone first task retains an uncertain creation across remount and reconnect (%i)', status => {
+  phoneScreen("route.host = '@phone'; route.embedded = true\n" + setup + `
+    view('FieldRow').onChangeText(' 笔记 ')
+    box().onSend()
+    await tick()
+    creates[0].reject(new ApiError('unknown', ${status}))
+    await tick()
+    assert.match(view('InlineError').text, /核对/)
+    client = connection()
+    reopen('/private/project/笔记')
+    assert.equal(box().draft, 'start')
+    await tick()
+    assert.deepEqual(recoveries, [])
+    box().onSend()
+    await tick()
+    assert.equal(creates.length, 1)
+    assert.match(creates[0].requestId, uuid)
+    assert.equal(recoveries[0].requestId, creates[0].requestId)
+    assert.deepEqual(recoveries[0].input, { workDir: '/private/project/笔记', permissionMode: 'default' })
+    recoveries[0].resolve({ sessionId: 'phone' })
+    await tick()
+    assert.deepEqual(posting, [true, false, true, false])
+    assert.equal(peekPendingTask('@phone', 'phone').content, 'start')
+    assert.deepEqual(navigation, [{ pathname: '/chat/[id]', params: { id: 'phone', host: '@phone' } }])
+    page.dispose()
+  `)
+})
+
+test.each([404, 405, 409, 0])('failed recovery (%i) requires a fresh explicit decision before creating another session', status => {
+  phoneScreen(setup + `
+    require('react-native').Platform.OS = 'web'
+    Object.defineProperty(globalThis, 'crypto', { value: { getRandomValues } })
+    const submit = async () => {
+      box().onSend()
+      reads.at(-1).resolve(repo)
+      await tick()
+    }
+    await submit()
+    creates[0].resolve({})
+    await tick()
+    const fail = async () => {
+      await submit()
+      assert.equal(creates.length, 1)
+      const recovery = recoveries.at(-1)
+      assert.equal(recovery.requestId, creates[0].requestId)
+      recovery.reject(new ApiError('unavailable', ${status}))
+      await tick()
+      const sheet = view(ConfirmSheet)
+      assert.equal(sheet.visible, true)
+      assert.match(sheet.detail, /核对/)
+      assert.match(sheet.confirmTitle, /另建/)
+      assert.equal(box().draft, 'start')
+      assert.deepEqual(navigation, [])
+      return sheet
+    }
+    const cancelled = await fail()
+    cancelled.onClose()
+    cancelled.onConfirm()
+    assert.equal(reads.length, 2)
+    const stale = await fail()
+    client = connection()
+    box()
+    stale.onConfirm()
+    assert.equal(reads.length, 3)
+    const current = await fail()
+    cancelled.onConfirm()
+    const confirm = find(ConfirmSheet(current), 'Button', current.confirmTitle).props.onPress
+    confirm()
+    confirm()
+    assert.equal(reads.length, 5)
+    reads[4].resolve(repo)
+    await tick()
+    assert.equal(creates.length, 2)
+    assert.match(creates[1].requestId, uuid)
+    assert.notEqual(creates[1].requestId, creates[0].requestId)
+    creates[1].resolve({ sessionId: 'replacement' })
+    await tick()
+    assert.equal(peekPendingTask('h', 'replacement').content, 'start')
+    assert.equal(navigation.length, 1)
     page.dispose()
   `)
 })

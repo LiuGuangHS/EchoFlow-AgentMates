@@ -1,6 +1,7 @@
 import { getConfiguredProviderOutputBudget, getOutputBudgetHeaders, isLocalProtocolProxy, markOutputBudgetSource, markOutputRetry, usesDefaultOutputBudget } from './outputBudget.js'
 import { getSettingsForSource } from '../../utils/settings/settings.js'
 import { resolveOpenAIRequestIdentity } from '../openaiAuth/requestIdentity.js'
+import { reportedCost, usageCostCurrency, USAGE_COST_CURRENCY_HEADER } from './emptyUsage.js'
 
 import { OpenAICodexTurnState } from '../openaiAuth/turnState.js';
 
@@ -31,6 +32,7 @@ import { randomUUID } from "crypto";
 import {
   getAPIProvider,
   isFirstPartyAnthropicBaseUrl,
+  omitClientIdentityForModel,
 } from "src/utils/model/providers.js";
 
 import {
@@ -680,6 +682,7 @@ type APIRequestIdentity = {
   model: string
   routed: boolean
   localProxy: boolean
+  omitClientIdentity?: boolean
   headers: Record<string, string>
 }
 
@@ -691,7 +694,8 @@ export function getAPIRequestIdentity(
   const agentId = conversation?.agentId
   const route = getRequestProviderRoute() ?? getProviderRouteForModel(model)
   const context = { agentId, model, routed: route !== undefined }
-  const baseUrl = route ? route.env.ANTHROPIC_BASE_URL : process.env.ANTHROPIC_BASE_URL
+  const env = route?.env ?? process.env
+  const baseUrl = env.ANTHROPIC_BASE_URL
   if (!baseUrl || (!route && (getAPIProvider() !== 'firstParty' || isFirstPartyAnthropicBaseUrl()))) {
     return { ...context, sessionId: root, headers: {}, localProxy: false }
   }
@@ -713,6 +717,7 @@ export function getAPIRequestIdentity(
     ...context,
     sessionId,
     localProxy,
+    omitClientIdentity: omitClientIdentityForModel(env, model),
     headers: localProxy ? {} : { 'X-Claude-Code-Session-Id': sessionId },
   }
 }
@@ -1034,6 +1039,22 @@ function isNonStreamingFallbackDisabled(): boolean {
   );
 }
 
+function responseCostCurrency(response: Response, baseURL: string): 'USD' | undefined {
+  const endpoint = response.url || baseURL
+  if (isLocalProtocolProxy(endpoint)) {
+    return response.headers.get(USAGE_COST_CURRENCY_HEADER) === 'USD' ? 'USD' : undefined
+  }
+  return usageCostCurrency(endpoint)
+}
+
+// Keep the same unit on the raw SDK stream event and the normalized message.
+// Look it up once on the response, before a later request can change providers.
+function withUsageCurrency<T>(usage: T, currency?: 'USD'): T {
+  if (!currency || !usage || typeof usage !== 'object' || !('cost' in usage) ||
+      typeof usage.cost !== 'number' || 'currency' in usage) return usage
+  return { ...usage, currency }
+}
+
 function getNonstreamingFallbackTimeoutMs(): number {
   const override = parseInt(process.env.API_TIMEOUT_MS || "", 10);
   if (override) return override;
@@ -1097,9 +1118,10 @@ export async function* executeNonStreamingRequest(
 
       try {
         // biome-ignore lint/plugin: non-streaming API call
-        return await anthropic.beta.messages.create(
+        const { data, response } = await anthropic.beta.messages.create(
           {
             ...adjustedParams,
+            stream: false,
             model: normalizeModelStringForAPI(adjustedParams.model),
           },
           {
@@ -1107,7 +1129,9 @@ export async function* executeNonStreamingRequest(
             timeout: fallbackTimeoutMs,
             headers: { ...getOutputBudgetHeaders(adjustedParams), ...clientOptions.sessionHeaders },
           },
-        );
+        ).withResponse()
+        const currency = responseCostCurrency(response, anthropic.baseURL)
+        return { ...data, usage: withUsageCurrency(data.usage, currency) }
       } catch (err) {
         // User aborts are not errors — re-throw immediately without logging
         if (err instanceof APIUserAbortError) throw err;
@@ -1648,7 +1672,7 @@ async function* queryModel(
   systemPrompt = asSystemPrompt(
     [
       getAttributionHeader(fingerprint),
-      getCLISyspromptPrefix({
+      identity.omitClientIdentity ? '' : getCLISyspromptPrefix({
         isNonInteractive: options.isNonInteractiveSession,
         hasAppendSystemPrompt: options.hasAppendSystemPrompt,
       }),
@@ -2135,8 +2159,10 @@ async function* queryModel(
   let partialMessage: BetaMessage | undefined = undefined;
   const contentBlocks: (BetaContentBlock | ConnectorTextBlock)[] = [];
   let usage: NonNullableUsage = EMPTY_USAGE;
+  let transcriptRequestId: string | undefined
   let costUSD = 0;
   let hasStreamingUsage = false;
+  let costCurrency: 'USD' | undefined
   let stopReason: BetaStopReason | null = null;
   // True while the last content-bearing event was a message_delta carrying a
   // stop_reason. Gateways that omit the blank line after their final SSE event
@@ -2213,7 +2239,7 @@ async function* queryModel(
       completedBlockIndexes.add(index);
       const partialTextMessage: AssistantMessage = {
         message: { ...partialMessage, content: [block], usage },
-        requestId: streamRequestId ?? undefined,
+        requestId: transcriptRequestId,
         type: "assistant",
         uuid: randomUUID(),
         timestamp: new Date().toISOString(),
@@ -2222,6 +2248,17 @@ async function* queryModel(
       assistantCommitBuffer.add(partialTextMessage, "text");
     }
   };
+
+  // Keep visible text on interruption without turning message_start counters
+  // into a bill on the next transcript scan. A confirmed snapshot can belong
+  // to a tool block that the interrupted stream is about to discard.
+  const interruptedMessages = () => {
+    const partial = assistantCommitBuffer.flushWithoutToolUse()
+    for (const message of partial) {
+      message.message.usage = hasStreamingUsage ? usage : normalizeUsage(undefined)
+    }
+    return partial
+  }
 
   // Stream creation and both fallback paths belong to one logical request.
   const clientOptions = {
@@ -2303,6 +2340,7 @@ async function* queryModel(
         queryCheckpoint("query_response_headers_received");
         streamRequestId = result.request_id;
         streamResponse = result.response;
+        costCurrency = responseCostCurrency(result.response, anthropic.baseURL)
         return result.data;
       },
       {
@@ -2341,7 +2379,7 @@ async function* queryModel(
     ttftMs = null;
     // A gateway can omit request-id and reuse message.id, even across tool
     // continuations. Correlate its blocks locally without changing wire headers.
-    const transcriptRequestId = streamRequestId || "local:" + randomUUID();
+    transcriptRequestId = streamRequestId || "local:" + randomUUID();
     decodeSpan.reset();
     partialMessage = undefined;
     contentBlocks.length = 0;
@@ -2633,8 +2671,10 @@ async function* queryModel(
 
         switch (part.type) {
           case "message_start": {
+            if (part.message) part.message.usage = withUsageCurrency(part.message.usage, costCurrency)
             partialMessage = { ...part.message, role: "assistant" };
             usage = updateUsage(usage, part.message?.usage);
+            if (usage.cost) hasStreamingUsage = true
             // Capture research from message_start if available (internal only).
             // Always overwrite with the latest value.
             if (
@@ -2889,6 +2929,7 @@ async function* queryModel(
             break;
           }
           case "message_delta": {
+            part.usage = withUsageCurrency(part.usage, costCurrency)
             usage = updateUsage(usage, part.usage);
             hasStreamingUsage = true;
             // Capture research from message_delta if available (internal only).
@@ -3067,7 +3108,7 @@ async function* queryModel(
       // Never synthesize a completed tool or unsigned thinking block from EOF.
       preservePartialText();
       if (signal.aborted) {
-        for (const committedMessage of assistantCommitBuffer.flushWithoutToolUse()) {
+        for (const committedMessage of interruptedMessages()) {
           yield committedMessage;
         }
         throw new APIUserAbortError();
@@ -3216,7 +3257,7 @@ async function* queryModel(
       // and propagate the interrupt, not that incidental provider error.
       if (signal.aborted) {
         preservePartialText();
-        for (const committedMessage of assistantCommitBuffer.flushWithoutToolUse()) {
+        for (const committedMessage of interruptedMessages()) {
           yield committedMessage;
         }
         throw new APIUserAbortError();
@@ -3275,7 +3316,7 @@ async function* queryModel(
           assistantCommitBuffer.hasCrossedSideEffectBoundary() ||
           isStreamRequestRejection(streamingError))
       ) {
-        for (const committedMessage of assistantCommitBuffer.flushWithoutToolUse()) {
+        for (const committedMessage of interruptedMessages()) {
           yield committedMessage;
         }
         throw interruptedStream ?? streamingError;
@@ -3363,7 +3404,7 @@ async function* queryModel(
         // uncommitted local tool_use is dropped with the attempt.
         throw new RetriableStreamError(
           streamingError,
-          assistantCommitBuffer.flushWithoutToolUse(),
+          interruptedMessages(),
           retryKind,
           interruptedStream,
         );
@@ -3782,7 +3823,9 @@ export function updateUsage(
     return { ...usage };
   }
   const outputTokens = partUsage.output_tokens ?? usage.output_tokens;
+  const cost = reportedCost(partUsage) ?? usage.cost
   return {
+    ...(cost && { cost }),
     input_tokens:
       partUsage.input_tokens !== null && partUsage.input_tokens > 0
         ? partUsage.input_tokens
@@ -3844,11 +3887,21 @@ export function updateUsage(
   };
 }
 
+function accumulatedCost(total: Readonly<NonNullableUsage>, current: Readonly<NonNullableUsage>) {
+  // Only the initial seed is empty. A completed request may cost money even
+  // when the provider omitted every token counter.
+  if (total === EMPTY_USAGE) return current.cost
+  if (current === EMPTY_USAGE) return total.cost
+  if (!total.cost || !current.cost || total.cost.currency !== current.cost.currency) return
+  return reportedCost({ cost: total.cost.amount + current.cost.amount, currency: total.cost.currency })
+}
+
 export function accumulateUsage(
   totalUsage: Readonly<NonNullableUsage>,
   messageUsage: Readonly<NonNullableUsage>,
 ): NonNullableUsage {
   // A missing breakdown for a non-empty message makes the total unknown.
+  const cost = accumulatedCost(totalUsage, messageUsage)
   const previous = totalUsage.output_tokens_details;
   const current = messageUsage.output_tokens_details;
   let outputDetails: BetaUsage["output_tokens_details"] = null;
@@ -3863,6 +3916,7 @@ export function accumulateUsage(
   }
 
   return {
+    ...(cost && { cost }),
     input_tokens: totalUsage.input_tokens + messageUsage.input_tokens,
     cache_creation_input_tokens:
       totalUsage.cache_creation_input_tokens +

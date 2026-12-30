@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from 'vitest'
 import type { ActivityStatsResponse } from '../../../api/activityStats'
 import { translate, type Locale } from '../../../i18n'
 import { DEFAULT_PROFILE } from '../useActivityProfile'
-import type { RankedModel } from '../usageModel'
+import { buildDailyModelSeries, rankModels, type RankedModel } from '../usageModel'
 import { buildShareImageData, niceStep } from './data'
 import {
   SHARE_SIZES,
@@ -169,6 +169,96 @@ describe('buildShareImageData', () => {
     t: (key, params) => translate(locale, key, params),
     profile,
     now: new Date('2026-10-17T12:00:00'),
+  })
+
+  describe('activity cost provenance', () => {
+    function card(modelUsage: ActivityStatsResponse['modelUsage'], locale: Locale = 'en') {
+      const now = new Date('2026-10-17T12:00:00')
+      const snapshot = {
+        ...stats,
+        modelUsage,
+        dailyModelTokens: [{ date: '2026-10-17', tokensByModel: { paid: 40 } }],
+      }
+      const models = rankModels(snapshot, 'Other models')
+      return buildShareImageData({
+        stats: snapshot,
+        models,
+        daily: buildDailyModelSeries(snapshot, models, 1, now),
+        totalTokens: 40,
+        locale,
+        t: (key, params) => translate(locale, key, params),
+        profile: DEFAULT_PROFILE,
+        now,
+      })
+    }
+
+    it('draws original currencies and explicit estimates only after opting into cost', () => {
+      const data = card({
+        paid: { inputTokens: 40, costUSD: 99.99, reportedCosts: { JPY: 2, USD: 0.2 } },
+        mixed: { inputTokens: 3, costUSD: 88.88, reportedCosts: { CAD: 0.14 }, estimatedCostUSD: 0.0002 },
+        unknown: { inputTokens: 1, costUSD: 77.77, costUnavailable: true },
+        free: { costUSD: 0, reportedCosts: { EUR: 0 } },
+      })
+      const draw = (options: ShareOptions) => texts(buildShareLayout(data, THEME, options, measure).ops)
+      const shared = draw({ ...OPTIONS, showCost: true })
+      expect(data.models[2]).toMatchObject({ label: 'Unknown', cost: null })
+      expect(shared).toContain('0.2 USD + 2 JPY')
+      expect(shared).toContain('0.14 CAD + ~$0.0002')
+      expect(shared).toContain('0 EUR')
+      expect(shared.join('\n')).not.toMatch(/99\.99|88\.88|77\.77|\$0\.00\b/)
+      expect(draw(OPTIONS).join('\n')).not.toMatch(/USD|JPY|CAD|EUR|\$/)
+      expect(draw({ ...OPTIONS, showCost: true, showModels: false }).join('\n')).not.toMatch(/USD|JPY|CAD|EUR|\$/)
+    })
+
+    it.each(['en', 'zh', 'zh-TW', 'jp', 'kr'] as const)('marks only the estimate in a partial mixed charge in %s', (locale) => {
+      const data = card({
+        paid: {
+          inputTokens: 40, costUSD: 99.99, reportedCosts: { JPY: 2, CAD: 0 },
+          estimatedCostUSD: 0.0002, costUnavailable: true,
+        },
+      }, locale)
+      const shared = texts(buildShareLayout(data, THEME, { ...OPTIONS, showCost: true }, measure).ops)
+      const charge = shared.find(text => text.includes('CAD'))
+      expect(charge).toMatch(/^0 CAD \+ 2 JPY \+ ~[^~]+0\.0002 · /)
+      expect(charge).toContain(translate(locale, 'settings.activity.partialCost'))
+      expect(texts(buildShareLayout(data, THEME, OPTIONS, measure).ops)).not.toContain(charge)
+    })
+
+    it('marks a folded receipt as partial when another model has no known price', () => {
+      const data = card({
+        paid: { inputTokens: 40, costUSD: 2.5 }, b: { inputTokens: 30, costUSD: 1 },
+        c: { inputTokens: 20, costUSD: 1 }, d: { inputTokens: 10, costUSD: 1 },
+        unknown: { inputTokens: 5, costUSD: 77.77, costUnavailable: true },
+        tiny: { costUSD: 0.000007, reportedCosts: { USD: 0.000007 } },
+      })
+      const shared = texts(buildShareLayout(data, THEME, { ...OPTIONS, size: 'wide', showCost: true }, measure).ops)
+      expect(shared).toContain('0.000007 USD · Partial cost')
+      expect(shared).toContain('~$2.50')
+      expect(shared.join('\n')).not.toContain('77.77')
+    })
+
+    it('never substitutes the budget for an invalid receipt or an explicit estimate', () => {
+      const data = card({
+        paid: { inputTokens: 40, costUSD: 88.88, reportedCosts: { USD: -1 } },
+        broken: { inputTokens: 3, costUSD: 77.77, reportedCosts: { '?': 1 } },
+        estimated: { inputTokens: 1, costUSD: 66.66, estimatedCostUSD: 0.0002 },
+      })
+      expect(data.models.slice(0, 2).map(row => row.cost)).toEqual([null, null])
+      const shared = texts(buildShareLayout(data, THEME, { ...OPTIONS, showCost: true }, measure).ops)
+      expect(shared).toContain('~$0.0002')
+    })
+
+    it('distinguishes an explicit zero estimate, a partial zero receipt and a missing price', () => {
+      const data = card({
+        paid: { inputTokens: 40, costUSD: 33.33, estimatedCostUSD: 0 },
+        partial: { inputTokens: 3, costUSD: 44.44, reportedCosts: { CAD: 0 }, costUnavailable: true },
+        unknown: { inputTokens: 1 },
+      })
+      expect(data.models.map(row => row.cost)).toEqual(['$0.00', '0 CAD · Partial cost', null])
+      const shared = texts(buildShareLayout(data, THEME, { ...OPTIONS, showCost: true }, measure).ops)
+      expect(shared).toContain('~$0.00')
+      expect(shared).toContain('0 CAD · Partial cost')
+    })
   })
 
   describe.each(['en', 'zh', 'zh-TW', 'jp', 'kr'] as const)('usage cards in %s', (locale) => {

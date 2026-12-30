@@ -477,6 +477,123 @@ describe('hydrate', () => {
 })
 
 describe('bridge', () => {
+  it('protects saved tabs after a failed initial read until the workspace is restored', () => {
+    const storage = memoryStorage()
+    const raw = JSON.stringify({
+      version: WORKSPACE_STORAGE_VERSION, sideWidth: 720, bottomHeight: 300,
+      sessions: { s1: { layout: 'split', tabs: [{ kind: 'file', id: 'f1', path: 'keep.ts' }] } },
+    })
+    storage.setItem(WORKSPACE_STORAGE_KEY, raw)
+    expect(runDesktopPersistenceMigrations(storage).status).toBe('completed')
+    storage.getItem = vi.fn(storage.getItem).mockImplementationOnce(() => { throw new Error('read unavailable') })
+    const stop = initWorkspacePersistence(storage)
+    try {
+      expect(useWorkspaceStore.getState().bySession).toEqual({})
+      useWorkspaceStore.getState().setSideWidth(640)
+      window.dispatchEvent(new Event('pagehide'))
+      useWorkspaceStore.getState().setBottomHeight(320)
+    } finally {
+      stop()
+    }
+    expect(storage.getItem(WORKSPACE_STORAGE_KEY)).toBe(raw)
+
+    const stopRestored = initWorkspacePersistence(storage)
+    try {
+      expect(useWorkspaceStore.getState().getTabs('s1', 'side')).toMatchObject([{ path: 'keep.ts' }])
+      useWorkspaceStore.getState().setSideWidth(800)
+    } finally {
+      stopRestored()
+    }
+    expect(JSON.parse(storage.getItem(WORKSPACE_STORAGE_KEY)!)).toMatchObject({
+      sideWidth: 800, bottomHeight: 300, sessions: { s1: { tabs: [{ path: 'keep.ts' }] } },
+    })
+  })
+
+  it('allows new edits after a failed initial read when storage confirms the workspace is missing', () => {
+    const storage = memoryStorage()
+    storage.getItem = vi.fn(storage.getItem).mockImplementationOnce(() => { throw new Error('read unavailable') })
+    const stop = initWorkspacePersistence(storage)
+    try {
+      useWorkspaceStore.getState().openTarget('s1', { kind: 'file', path: 'new.ts' })
+      window.dispatchEvent(new Event('pagehide'))
+      useWorkspaceStore.getState().setSideWidth(640)
+    } finally {
+      stop()
+    }
+    expect(JSON.parse(storage.getItem(WORKSPACE_STORAGE_KEY)!)).toMatchObject({
+      sideWidth: 640, sessions: { s1: { tabs: [{ path: 'new.ts' }] } },
+    })
+  })
+
+  it('isolates review source extensions by tab and exact turn when storage changes before flush', () => {
+    const storage = memoryStorage()
+    vi.useFakeTimers()
+    const stop = initWorkspacePersistence(storage)
+    try {
+      const source = { kind: 'turn', turnKey: 'message', userMessageIndex: 4 } as const
+      const id = useWorkspaceStore.getState().openTarget('s1', { kind: 'review', source })
+      storage.setItem(WORKSPACE_STORAGE_KEY, JSON.stringify({
+        version: WORKSPACE_STORAGE_VERSION,
+        sessions: { s1: { tabs: [
+          { kind: 'review', id: 'other', source: { ...source, extra: 'other tab' } },
+          { kind: 'review', id, source: { kind: 'turn', turnKey: 'message:4', extra: 'other turn' } },
+        ] } },
+      }))
+      vi.advanceTimersByTime(250)
+      const saved = JSON.parse(storage.getItem(WORKSPACE_STORAGE_KEY)!)
+      expect(saved.sessions.s1.tabs).toHaveLength(1)
+      expect(saved.sessions.s1.tabs[0].source).toEqual(source)
+    } finally {
+      stop()
+      vi.useRealTimers()
+    }
+  })
+
+  it.each([
+    { version: 1, source: { kind: 'branch', baseRef: 'main' }, next: { kind: 'branch', baseRef: 'release' } },
+    { version: 2, source: { kind: 'commit', commit: 'abc' }, next: { kind: 'commit', commit: 'def' } },
+    { version: 2, source: { kind: 'turn', turnKey: 'u1', userMessageIndex: 0 }, next: { kind: 'turn', turnKey: 'u1', userMessageIndex: 2 } },
+    { version: 2, source: { kind: 'staged' }, next: { kind: 'unstaged' } },
+  ] as const)('keeps review source extensions only for the restored $source.kind comparison at 250ms', ({ version, source, next }) => {
+    const storage = memoryStorage()
+    const tab = {
+      kind: 'review', id: 'r1', tabExtra: true,
+      source: {
+        ...source, runtimeId: 'stale',
+        extra: { labels: [{ name: 'keep', ptyHandle: 'stale' }], cookies: ['private'] },
+      },
+    }
+    storage.setItem(WORKSPACE_STORAGE_KEY, JSON.stringify({
+      version, sessions: { s1: { layout: 'split', tabs: [tab] } },
+    }))
+    runDesktopPersistenceMigrations(storage)
+    const restored = storage.getItem(WORKSPACE_STORAGE_KEY)
+    vi.useFakeTimers()
+    const stop = initWorkspacePersistence(storage)
+    try {
+      const store = useWorkspaceStore.getState()
+      const review = store.getTabs('s1', 'side')[0]
+      expect(review?.kind === 'review' && review.source).toEqual(source)
+      store.setLayout('s1', 'full')
+      vi.advanceTimersByTime(249)
+      expect(storage.getItem(WORKSPACE_STORAGE_KEY)).toBe(restored)
+      vi.advanceTimersByTime(1)
+      const saved = JSON.parse(storage.getItem(WORKSPACE_STORAGE_KEY)!)
+      expect(saved.version).toBe(WORKSPACE_STORAGE_VERSION)
+      expect(saved.sessions.s1.layout).toBe('full')
+      expect(saved.sessions.s1.tabs[0].source).toEqual({ ...source, extra: { labels: [{ name: 'keep' }] } })
+
+      store.setReviewSource('s1', 'r1', next)
+      vi.advanceTimersByTime(250)
+      const changed = JSON.parse(storage.getItem(WORKSPACE_STORAGE_KEY)!).sessions.s1.tabs[0]
+      expect(changed.tabExtra).toBe(true)
+      expect(changed.source).toEqual(next)
+    } finally {
+      stop()
+      vi.useRealTimers()
+    }
+  })
+
   it('loads on init and writes back after a change', () => {
     vi.useFakeTimers()
     const storage = memoryStorage()

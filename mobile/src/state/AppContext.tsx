@@ -60,13 +60,14 @@ export const backgroundDuty = new BackgroundDuty(
   Platform.OS === 'android' ? AgentMatesDuty : null
 )
 const phoneSelection = 'agentmates.phone.selected'
-const runtime = Platform.OS === 'android' && localRuntime?.available ? localRuntime : null
-const workspaceAvailable = runtime?.workspaceAvailable === true
-const workspaceStorage: Storage | undefined = workspaceAvailable && runtime?.getWorkspaceItem && runtime.setWorkspaceItem
+const android = Platform.OS === 'android' ? localRuntime : null
+const runtime = android?.available ? android : null
+const workspaceAvailable = android?.workspaceAvailable === true
+const workspaceStorage: Storage | undefined = workspaceAvailable && android?.getWorkspaceItem && android.setWorkspaceItem
   ? {
-      getItem: key => runtime.getWorkspaceItem!(key),
-      setItem: (key, value) => runtime.setWorkspaceItem!(key, value),
-      removeItem: key => runtime.setWorkspaceItem!(key, null),
+      getItem: key => android.getWorkspaceItem!(key),
+      setItem: (key, value) => android.setWorkspaceItem!(key, value),
+      removeItem: key => android.setWorkspaceItem!(key, null),
     }
   : undefined
 
@@ -351,12 +352,13 @@ function NativeAppProvider({ children }: React.PropsWithChildren) {
           void pushTokens.forget(id).catch(() => {})
           // The unregister request above may have created this computer's link.
           hostLinks.forget(id)
+          // Invalidate old routes before their cleanup can write back during storage I/O.
+          clearHostComposers(id)
+          clearHostPendingTasks(id)
+          sessionHistory.forgetHost(id)
           await drafts.removeHost(id).catch(() => {
             Alert.alert('电脑已移除', '手机上的工作区数据清理失败。')
           })
-          sessionHistory.forgetHost(id)
-          clearHostPendingTasks(id)
-          clearHostComposers(id)
         },
       }}
     >

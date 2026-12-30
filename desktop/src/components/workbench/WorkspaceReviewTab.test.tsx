@@ -726,6 +726,21 @@ describe('change tree shape', () => {
 describe('per-file header', () => {
   const LONG = '.agent-teams/archive/ui-backend-review/inbox/captain.jsonl'
 
+  it('limits an oversized basename to the path column, retaining its suffix and the file actions', async () => {
+    const name = 'calculateCustomerDiscountWithRegionalOverrides.ts'
+    const path = `src/cart/${name}`
+    reviewApi.getStatus.mockResolvedValue(status({ files: [file(path)], untracked: [] }))
+    await renderReview()
+    const tail = await screen.findByTestId(`workspace-review-path-tail-${path}`)
+    expect(tail).toHaveClass('max-w-full', 'truncate')
+    expect(tail).toHaveAttribute('dir', 'rtl')
+    expect(tail.querySelector('[dir="ltr"]')).toHaveTextContent('/' + name)
+    const section = within(screen.getByTestId(`workspace-review-section-${path}`))
+    for (const label of ['Copy path', 'Open file in tab', 'Mark as viewed', 'Discard changes', 'Stage file']) {
+      expect(section.getByRole('button', { name: label })).toBeVisible()
+    }
+  })
+
   it('ellipsises a long path from the front so the filename survives', async () => {
     // Truncating at the end hid the one part that says what is on screen. R4
     // reads "...w/inbox/captain.jsonl".

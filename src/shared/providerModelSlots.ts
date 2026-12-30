@@ -1,6 +1,15 @@
 export const MODEL_SLOTS = ['main', 'fable', 'haiku', 'sonnet', 'opus'] as const
 export type ModelSlot = typeof MODEL_SLOTS[number]
 
+// Only a complete generated preview can express a deletion by omission.
+// Fable is optional in older mappings.
+export function isFullProviderSettingsEnv(env: Record<string, unknown> | undefined): boolean {
+  return !!env && [
+    'ANTHROPIC_BASE_URL', 'ANTHROPIC_MODEL', 'ANTHROPIC_DEFAULT_HAIKU_MODEL',
+    'ANTHROPIC_DEFAULT_SONNET_MODEL', 'ANTHROPIC_DEFAULT_OPUS_MODEL',
+  ].every(key => Object.prototype.hasOwnProperty.call(env, key))
+}
+
 type ProviderMapping = {
   models: Partial<Record<ModelSlot, string>>
   model1mSupport?: Partial<Record<ModelSlot, boolean>>

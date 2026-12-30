@@ -8,6 +8,7 @@ import type { ContentBlockParam } from '@anthropic-ai/sdk/resources/messages.mjs
 import type { UUID } from 'node:crypto'
 import type { BusinessErrorCode } from '../constants/businessErrors.js'
 import type { SDKAPIRetryMessage, SDKAssistantMessage, SDKAssistantMessageError } from '../entrypoints/sdk/coreTypes.js'
+import type { ExpertiseSelection } from '../shared/expertise.js'
 import type { Progress } from '../Tool.js'
 import type { BranchAction, CommitKind, PrAction } from '../tools/shared/gitOperationTracking.js'
 import type { Attachment } from '../utils/attachments.js'
@@ -35,6 +36,7 @@ export type UserMessage = MessageBase & {
   message: { role: 'user'; content: string | ContentBlockParam[] }
   origin?: MessageOrigin
   scheduledTask?: ScheduledTaskMetadata
+  expertise?: ExpertiseSelection
   permissionMode?: PermissionMode
   isVisibleInTranscriptOnly?: true
   isSynthetic?: boolean

@@ -9,7 +9,7 @@ import { ensureStandaloneProviderProxy } from '../server/proxy/standaloneProvide
 import { clearCACertsCache } from './caCerts.js'
 import { getGlobalConfig } from './config.js'
 import { isEnvTruthy } from './envUtils.js'
-import { decodeJsonText } from './jsonRead.js'
+import { decodeJsonText, parseStoredJson } from './jsonRead.js'
 import { getEchoFlowConfigDir, getEchoFlowInternalDir } from './echoFlowConfigRoot.js'
 import {
   isProviderManagedEnvVar,
@@ -167,7 +167,7 @@ function getEchoFlowSettingsEnv(): Record<string, string> {
   try {
     const internalSettings = join(getEchoFlowInternalDir(configDir), 'settings.json')
     const raw = decodeJsonText(readFileSync(internalSettings))
-    const parsed = JSON.parse(raw) as { env?: Record<string, string> }
+    const parsed = parseStoredJson(raw) as { env?: Record<string, string> }
     settingsEnv = normalizeLegacyDeepSeekManagedEnv(parsed.env ?? {}).env
   } catch {
     // A missing or unreadable settings file can still have a valid saved provider.

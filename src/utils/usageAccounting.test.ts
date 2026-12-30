@@ -1,10 +1,93 @@
 import { describe, expect, it } from 'bun:test'
 import {
+  claimUsageIncrement,
+  createReceiptCoverage,
   createTranscriptTimingAccumulator,
   estimateCostUSD,
   isBillableUsageRecord,
+  requestCosts,
   resolveModelCosts,
+  usageIncrementCost,
+  usageRecordKey,
+  usageReports,
+  usageUnits,
+  type TranscriptUsage,
+  type UsageLedger,
 } from './usageAccounting.js'
+
+it('reported cost replaces the estimate once, survives sparse blocks and accepts an explicit zero correction', () => {
+  const model = 'claude-sonnet-4'
+  const ledger: UsageLedger = new Map()
+  function claim(usage: TranscriptUsage) {
+    const [report] = usageReports(model, usage)
+    return claimUsageIncrement(ledger, 'reply\0request', report!.tokens)
+  }
+  const initial = claim({ output_tokens: 1_000 })
+  expect(usageIncrementCost(model, initial)).toBeCloseTo(0.015, 10)
+  const paid = claim({ cost_usd: 0.25 })
+  expect(paid.isEmpty).toBe(false)
+  expect(paid.delta).not.toHaveProperty('cost')
+  expect(paid.delta.outputTokens).toBe(0)
+  expect(usageIncrementCost(model, paid)).toBeCloseTo(0.235, 10)
+  expect(claim({ cost: 0.25, currency: 'USD' }).isEmpty).toBe(true)
+  const sparse = claim({ output_tokens: 1_200 })
+  expect(sparse.delta.outputTokens).toBe(200)
+  expect(usageIncrementCost(model, sparse)).toBe(0)
+  const revised = claim({ cost_usd: 0.125 })
+  expect(revised.isEmpty).toBe(false)
+  expect(usageIncrementCost(model, revised)).toBe(-0.125)
+  const corrected = claim({ cost: { amount: 0, currency: 'EUR' } })
+  expect(corrected.isEmpty).toBe(false)
+  expect(corrected.previous?.cost).toEqual({ amount: 0.125, currency: 'USD' })
+  expect(corrected.total.cost).toEqual({ amount: 0, currency: 'EUR' })
+  expect(usageIncrementCost(model, corrected)).toBe(-0.125)
+  expect(claim({ cost: 0, currency: 'CAD' }).isEmpty).toBe(false)
+  expect(claim({ cost: 0, currency: 'CAD' }).isEmpty).toBe(true)
+  expect(claim({}).isEmpty).toBe(true)
+})
+
+it('reported cost can arrive before tokens and an unpriced request stays unknown without a receipt', () => {
+  const ledger: UsageLedger = new Map()
+  const paid = usageReports('external', { cost: { amount: 0, currency: 'CAD' } })[0]!
+  const first = claimUsageIncrement(ledger, 'reply', paid.tokens, paid)
+  expect(first.isEmpty).toBe(false)
+  expect(usageUnits(first.total)).toBe(0)
+  const tail = usageReports('unknown', { input_tokens: 50 })[0]!
+  const next = claimUsageIncrement(ledger, 'reply', tail.tokens, tail)
+  expect(usageUnits({ ...next.total, webSearchRequests: 1 })).toBe(51)
+  expect(next.total.model).toBe('external')
+  expect(requestCosts('external', next.total)).toEqual({ costUSD: 0, reportedCosts: { CAD: 0 } })
+  expect(requestCosts('external', next.delta)).toEqual({ costUSD: 0, costUnavailable: true })
+})
+
+it('reconciles repeated blocks within one attempt and counts distinct retries and advisor receipts once', () => {
+  const ledger: UsageLedger = new Map()
+  const receipts = createReceiptCoverage()
+  const model = 'claude-sonnet-4'
+  for (const requestId of ['interrupted', 'retry']) {
+    const usage = {
+      output_tokens: 12, cache_read_input_tokens: 15,
+      cache_creation: { ephemeral_5m_input_tokens: 7, ephemeral_1h_input_tokens: 3 },
+      cost_usd: requestId === 'interrupted' ? 0.2 : 0.5,
+      iterations: [
+        { type: 'message', model, output_tokens: 12, cost_usd: 0.5 },
+        { type: 'advisor_message', model: 'advisor', input_tokens: 5, cost: 0.1, currency: 'CAD' },
+      ],
+    }
+    for (const block of [usage, usage, ...(requestId === 'retry' ? [{ cost_usd: 0 }] : [])]) {
+      for (const report of usageReports(model, block)) {
+        const key = usageRecordKey({ messageId: 'same-reply', requestId }, report.suffix)
+        const claim = claimUsageIncrement(ledger, key, report.tokens, report)
+        receipts.observe(claim, true)
+      }
+    }
+  }
+  expect(ledger.size).toBe(4)
+  expect(receipts.finish()).toMatchObject({
+    [model]: { units: 74, reportedCosts: { USD: 0.2 } },
+    advisor: { units: 10, reportedCosts: { CAD: 0.2 } },
+  })
+})
 
 describe('request timing from a session transcript', () => {
   const reply = { type: 'assistant', requestId: 'call', message: { id: 'reused' } }

@@ -175,7 +175,11 @@ function ActivityReport({ browserMode }: { browserMode: boolean }) {
     [profile.profile.displayName, profile.profile.subtitle],
   )
 
-  const hasUsage = Boolean(stats && (stats.totalSessions > 0 || totalTokens > 0))
+  const hasUsage = Boolean(stats && (
+    stats.totalSessions > 0 ||
+    totalTokens > 0 ||
+    models.some((model) => model.reportedCosts || (model.estimatedCostUSD ?? 0) > 0)
+  ))
   const ready = Boolean(stats) && !isLoading && !error
 
   const tiles: StatTile[] = []

@@ -18,6 +18,7 @@ import {
   H5ConnectionRequiredError,
   initializeDesktopServerUrl,
   isDesktopRuntime,
+  isLoopbackServerUrl,
   isH5ConnectionRequiredError,
   readStoredH5Connection,
 } from '../../lib/desktopRuntime'
@@ -33,6 +34,7 @@ import {
 import { openDesktopNotificationTarget } from '../../lib/desktopNotificationNavigation'
 import { TabBar } from './TabBar'
 import { WorkspaceHeaderProvider } from './WorkspaceHeaderContext'
+import { WorkspaceHandoffInbox } from '@/components/workbench/WorkspaceHandoffInbox'
 import { StartupErrorView } from './StartupErrorView'
 import { useTabStore, SETTINGS_TAB_ID } from '../../stores/tabStore'
 import { useChatStore } from '../../stores/chatStore'
@@ -46,6 +48,10 @@ import { getPhoneWorkspace } from '../../lib/phoneWorkspace'
 import { useMobileShellLayout } from '../mobile/mobileShellLayout'
 import { phoneAppCanAuthenticate, useMobileH5Handoff } from '../mobile/mobileH5Handoff'
 import { getAuthToken, getBaseUrl } from '../../api/client'
+import { connectionSignal, subscribeConnection } from '../../api/connectionLifetime'
+import { isPublicAccessRuntime } from '../../lib/publicAccessRuntime'
+import { connectExpertise } from '../../stores/expertiseStore'
+import { useSessionCliRuntimeStore } from '../../stores/sessionCliRuntimeStore'
 import { isLocalStoragePersistent } from '../../lib/browserStorage'
 import type { Tab } from '../../stores/tabStore'
 
@@ -137,6 +143,20 @@ export function AppShell() {
 
   useEffect(() => {
     let cancelled = false
+    let unsubscribeExpertise: (() => void) | undefined
+
+    const loadExpertise = (request?: Promise<DesktopUiPreferencesResponse>) => {
+      if (isPublicAccessRuntime() || !isLoopbackServerUrl(getBaseUrl())) return
+      const owner = connectionSignal()
+      const host = getDesktopHost()
+      const runtime = host.isDesktop && host.runtime?.getClaudeCode
+        ? host.runtime.getClaudeCode().then(status => {
+            if (!cancelled && !owner.aborted) useSessionCliRuntimeStore.setState({ defaultRuntime: status.defaultRuntimeId })
+          }).catch(() => undefined)
+        : undefined
+      const preferences = request ?? desktopUiPreferencesApi.getPreferences()
+      void connectExpertise(Promise.all([preferences, runtime]).then(([result]) => result))
+    }
 
     const bootstrap = async () => {
       if (!cancelled) {
@@ -156,6 +176,15 @@ export function AppShell() {
           const displayNameHydrationRevision = captureProjectDisplayNameHydrationRevision()
           const preferencesRequest = desktopUiPreferencesApi.getPreferences()
           setDesktopUiPreferencesRequest(preferencesRequest)
+          loadExpertise(preferencesRequest)
+          unsubscribeExpertise = subscribeConnection(() => {
+            void connectExpertise()
+            // URL and credentials can change together. Read only the final connection.
+            const owner = connectionSignal()
+            queueMicrotask(() => {
+              if (!cancelled && !owner.aborted) loadExpertise()
+            })
+          })
           void preferencesRequest
             .then(({ preferences }) => {
               if (cancelled) return
@@ -202,6 +231,9 @@ export function AppShell() {
 
     return () => {
       cancelled = true
+      unsubscribeExpertise?.()
+      void connectExpertise()
+      useSessionCliRuntimeStore.setState({ defaultRuntime: undefined })
     }
   }, [bootstrapNonce, fetchSettings, desktopRuntime, workspace])
 
@@ -339,6 +371,13 @@ export function AppShell() {
       </div>
       <main
         id="content-area"
+        onInputCapture={workspace && activeTabId === null ? event => {
+          // A restored draft already has content. Mark the edit before the
+          // composer's effect saves the updated text to the phone.
+          if (event.target instanceof Element && event.target.closest('[data-composer-editor]')) {
+            useTabStore.getState().noteDraftInput()
+          }
+        } : undefined}
         {...(drawerOpen ? { inert: '' } : {})}
         data-sidebar-state={sidebarOpen ? 'open' : 'closed'}
         className="min-w-0 flex-1 flex flex-col overflow-hidden"
@@ -352,6 +391,7 @@ export function AppShell() {
             />
           )}
           {(!workspace || tabs.length > 0) && <TabBar />}
+          {desktopRuntime && nativeNavigationReady && !workspace && <WorkspaceHandoffInbox />}
           <ContentRouter />
         </WorkspaceHeaderProvider>
       </main>

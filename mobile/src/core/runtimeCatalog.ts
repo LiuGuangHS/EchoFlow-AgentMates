@@ -161,14 +161,15 @@ function hasPhoneProvider(list: ProviderList, id = list.activeId) {
 }
 
 export async function saveRuntimeDefaults(client: ApiClient, config: RuntimeConfig) {
-  const { providerId, modelId, effortLevel } = config
+  const { modelId, effortLevel } = config
+  const providerId = runtimeProviderIdentity(config.providerId)
   const local = client.host.id === phoneId
   if (local && !providerId) throw new Error('请选择本机模型服务。')
   const saved = await client.get<ProviderList>('/api/providers')
   if (local && !hasPhoneProvider(saved, providerId))
     throw new ApiError('本机服务商已失效，请重新选择或编辑服务商并填写密钥', 0, 'PROVIDER_UNAVAILABLE')
   if (!local && Array.isArray(saved.providers)) {
-    const official = OFFICIAL_RUNTIME_SOURCES.find(source => source.id === runtimeProviderIdentity(providerId))
+    const official = OFFICIAL_RUNTIME_SOURCES.find(source => source.id === providerId)
     const provider = official ? { id: official.authId } : saved.providers.find(entry => entry.id === providerId)
     if (!provider || !canUsePairedModel(provider, await sourceAccess(client, undefined, provider), modelId))
       throw new ApiError('电脑上的服务商授权或模型已变更，请重新读取。', 0, 'PROVIDER_UNAVAILABLE')
@@ -179,8 +180,8 @@ export async function saveRuntimeDefaults(client: ApiClient, config: RuntimeConf
       : '/api/providers/' + encodeURIComponent(providerId) + '/activate'
     await client.post(path, {})
   }
-  await client.put('/api/models/current', { modelId })
-  if (effortLevel) await client.put('/api/effort', { level: effortLevel })
+  await client.put('/api/models/current', { modelId, expectedProviderId: providerId })
+  if (effortLevel) await client.put('/api/effort', { level: effortLevel, expectedProviderId: providerId })
 }
 
 export async function readDefaultModel(client: ApiClient, signal: AbortSignal) {

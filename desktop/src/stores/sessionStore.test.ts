@@ -1,4 +1,6 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
+import { useWorkspaceChatContextStore } from './workspaceChatContextStore'
+import type { WorkspaceEvent } from '../../../src/shared/phoneWorkspace'
 
 const { branchMock, createMock, deleteMock, discardMock, historyMock, batchDeleteMock, listMock, projectHistoryMock, archiveMock, summaryMock, invalidateRecentProjectsCacheMock } = vi.hoisted(() => ({
   branchMock: vi.fn(),
@@ -35,15 +37,41 @@ vi.mock('../lib/recentProjectsCache', () => ({
 }))
 
 import { useSessionStore } from './sessionStore'
+import { useExpertiseStore } from './expertiseStore'
+import { useSessionCliRuntimeStore } from './sessionCliRuntimeStore'
 import { useSessionRuntimeStore } from './sessionRuntimeStore'
 import { useSettingsStore } from './settingsStore'
 import { useTabStore } from './tabStore'
 import { ApiError } from '../api/client'
-import { endConnection } from '../api/connectionLifetime'
+import { connectionSignal, endConnection } from '../api/connectionLifetime'
 import { wsManager } from '../api/websocket'
+import { goMobileHome } from '../components/mobile/mobileNavigation'
 import * as phone from '../lib/phoneWorkspace'
 
 const initialState = useSessionStore.getState()
+
+function phoneWorkspace(postMessage = vi.fn()) {
+  const workspace = new phone.PhoneWorkspace({ postMessage })
+  const host = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+  onTestFinished(() => { host.mockRestore() })
+  return workspace
+}
+
+function receivePhoneEvent(event: WorkspaceEvent) {
+  window.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(event) }))
+}
+
+async function startPhoneWorkspace(
+  snapshot: Pick<Extract<WorkspaceEvent, { type: 'welcome' }>, 'sessionDrafts' | 'queues'> = {},
+) {
+  const postMessage = vi.fn()
+  const workspace = phoneWorkspace(postMessage)
+  const started = workspace.start()
+  onTestFinished(() => { window.dispatchEvent(new Event('pagehide')) })
+  receivePhoneEvent({ type: 'welcome', name: 'Fixture', durableDrafts: true, ...snapshot })
+  await started
+  return { workspace, postMessage }
+}
 
 function makeSession(id: string, modifiedAt: string, title = id) {
   return {
@@ -121,6 +149,115 @@ describe('sessionStore', () => {
     useSettingsStore.setState({ permissionMode: 'default' })
     useTabStore.setState({ tabs: [], activeTabId: null })
     useSessionRuntimeStore.setState({ selections: {} })
+  })
+
+  describe('expertise', () => {
+    beforeEach(() => {
+      createMock.mockResolvedValue({ sessionId: 'created' })
+      listMock.mockResolvedValue({ sessions: [] })
+    })
+
+    afterEach(() => {
+      useExpertiseStore.setState(useExpertiseStore.getInitialState(), true)
+      useSessionCliRuntimeStore.setState(useSessionCliRuntimeStore.getInitialState(), true)
+    })
+
+    it('applies expertise defaults to standard sessions created outside the composer, respecting explicit general and lean', async () => {
+      useExpertiseStore.setState({ status: 'ready', preferences: {
+        defaults: ['writing'], revision: 1, presets: [], projects: { 'c:/paper': ['research'], '/plain': [] },
+      } })
+      const create = useSessionStore.getState().createSession
+      await create('C:\\Paper\\')
+      await create('C:\\Paper\\code', { projectKey: 'c:/paper' })
+      await create('/another')
+      await create('/plain')
+      await create('/another', { expertise: { version: 1, ids: [] } })
+      await create('/another', { agentProfile: 'lean' })
+      await create('/another', { agentProfile: 'lean', expertise: { version: 1, ids: ['coding'] } })
+      useSessionCliRuntimeStore.setState({ defaultRuntime: 'installed' })
+      await create('/another')
+      // An explicitly bundled session keeps its selection when its placeholder is replaced.
+      await create('/another', { expertise: { version: 1, ids: ['research'] } })
+      expect(createMock.mock.calls.map(([options]) => options)).toStrictEqual([
+        { workDir: 'C:\\Paper\\', expertise: { version: 1, ids: ['research'] } },
+        { workDir: 'C:\\Paper\\code', expertise: { version: 1, ids: ['research'] } },
+        { workDir: '/another', expertise: { version: 1, ids: ['writing'] } },
+        { workDir: '/plain' },
+        { workDir: '/another' },
+        { workDir: '/another', agentProfile: 'lean' },
+        { workDir: '/another', agentProfile: 'lean' },
+        { workDir: '/another' },
+        { workDir: '/another', expertise: { version: 1, ids: ['research'] } },
+      ])
+    })
+
+    it('waits for startup expertise when a sidebar or connector launch inherits defaults', async () => {
+      const create = useSessionStore.getState().createSession
+      useExpertiseStore.setState({ status: 'loading' })
+      const project = create('/paper/code', { projectKey: '/paper' })
+      const connector = create()
+      const lean = create('/lean', { agentProfile: 'lean' })
+      const general = create('/plain', { expertise: { version: 1, ids: [] } })
+      const earlyCalls = createMock.mock.calls.map(([options]) => options.workDir)
+      useExpertiseStore.setState({ status: 'ready', preferences: {
+        revision: 1, defaults: ['writing'], projects: { '/paper': ['research'] }, presets: [],
+      } })
+      await Promise.all([project, connector, lean, general])
+      expect(earlyCalls).toEqual(['/lean', '/plain'])
+      expect(createMock.mock.calls.map(([options]) => [options.workDir, options.expertise?.ids])).toEqual([
+        ['/lean', undefined], ['/plain', undefined], ['/paper/code', ['research']], [undefined, ['writing']],
+      ])
+    })
+
+    it('uses the default CLI resolved during startup before inheriting expertise', async () => {
+      useExpertiseStore.setState({ status: 'loading' })
+      const pending = useSessionStore.getState().createSession('/paper')
+      expect(createMock).not.toHaveBeenCalled()
+      useSessionCliRuntimeStore.setState({ defaultRuntime: 'installed' })
+      useExpertiseStore.setState({ status: 'ready', preferences: {
+        revision: 1, defaults: ['writing'], projects: {}, presets: [],
+      } })
+      await pending
+      expect(createMock.mock.calls).toStrictEqual([[{ workDir: '/paper' }]])
+    })
+
+    it.each(['disabled', 'failed'] as const)('keeps the legacy create request when preferences become %s', async status => {
+      useExpertiseStore.setState({ status: 'loading' })
+      const pending = useSessionStore.getState().createSession('/paper/code', {
+        projectKey: '/paper', permissionMode: 'acceptEdits', repository: { worktree: true },
+      })
+      useExpertiseStore.setState({ status })
+      await pending
+      expect(createMock.mock.calls).toStrictEqual([[
+        { workDir: '/paper/code', permissionMode: 'acceptEdits', repository: { worktree: true } },
+      ]])
+    })
+
+    it('cancels a pending expertise launch when the desktop connection changes', async () => {
+      useExpertiseStore.setState({ status: 'loading' })
+      const pending = useSessionStore.getState().createSession('/paper')
+      endConnection()
+      await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+      expect(createMock).not.toHaveBeenCalled()
+    })
+
+    it('uses the submitted expertise snapshot for recovery and keeps projectKey local', async () => {
+      const requestId = '11111111-1111-4111-8111-111111111111'
+      useExpertiseStore.setState({ status: 'ready', preferences: {
+        revision: 1, defaults: ['writing'], projects: { '/paper': ['research'] }, presets: [],
+      } })
+      const { createSession } = useSessionStore.getState()
+      createMock.mockRejectedValueOnce(new TypeError('Connection lost'))
+      await expect(createSession('/paper/code', { projectKey: '/paper', requestId })).rejects.toThrow('Connection lost')
+      useExpertiseStore.setState({ status: 'ready', preferences: {
+        revision: 2, defaults: ['writing'], projects: { '/paper': ['coding'] }, presets: [],
+      } })
+      await createSession('/paper/code', {
+        requestId, recoverOnly: true, expertise: { version: 1, ids: ['research'] }, projectKey: '/paper',
+      })
+      const launch = { workDir: '/paper/code', requestId, expertise: { version: 1, ids: ['research'] } }
+      expect(createMock.mock.calls).toStrictEqual([[launch], [{ ...launch, recoverOnly: true }]])
+    })
   })
 
   it('keeps the runtime checkout through a stale index refresh and honors subsequent removal', async () => {
@@ -286,6 +423,119 @@ describe('sessionStore', () => {
     expect(listMock).toHaveBeenCalledOnce()
   })
 
+  it('forwards the original launch and requestId on explicit recovery after a lost create response', async () => {
+    const workDir = '/workspace/repo'
+    const launch = {
+      requestId: '11111111-1111-4111-8111-111111111111',
+      repository: { branch: 'feature/one', worktree: true },
+      permissionMode: 'acceptEdits',
+      agentProfile: 'lean',
+    } as const
+    const lost = new TypeError('Connection closed')
+    createMock.mockRejectedValueOnce(lost).mockResolvedValueOnce({ sessionId: 'recovered', workDir: '/checkout' })
+    listMock.mockImplementation(() => new Promise(() => {}))
+    const { createSession } = useSessionStore.getState()
+    await expect(createSession(workDir, launch)).rejects.toBe(lost)
+    expect(createMock.mock.calls).toEqual([[{ workDir, ...launch }]])
+    expect(listMock).not.toHaveBeenCalled()
+    expect(useSessionStore.getState()).toMatchObject({ sessions: [], activeSessionId: null })
+
+    useSettingsStore.setState({ permissionMode: 'bypassPermissions' })
+    await expect(createSession(workDir, { ...launch, recoverOnly: true })).resolves.toBe('recovered')
+    expect(createMock).toHaveBeenCalledTimes(2)
+    expect(createMock).toHaveBeenLastCalledWith({ workDir, ...launch, recoverOnly: true })
+    expect(useSessionStore.getState()).toMatchObject({
+      activeSessionId: 'recovered',
+      sessions: [{ id: 'recovered', workDir: '/checkout', permissionMode: 'acceptEdits', agentProfile: 'lean' }],
+    })
+    expect(listMock).toHaveBeenCalledOnce()
+  })
+
+  it('keeps the selected session and original error when create recovery conflicts', async () => {
+    const current = makeSession('selected', '2026-10-01T00:00:00Z')
+    useSessionStore.setState({ sessions: [current], activeSessionId: current.id })
+    const error = new ApiError(409, { message: 'Session creation could not be confirmed' })
+    createMock.mockRejectedValue(error)
+    const recovery = { requestId: '11111111-1111-4111-8111-111111111111', recoverOnly: true } as const
+    await expect(useSessionStore.getState().createSession(undefined, recovery)).rejects.toBe(error)
+    expect(createMock.mock.calls).toEqual([[recovery]])
+    expect(useSessionStore.getState()).toMatchObject({ sessions: [current], activeSessionId: current.id })
+    expect(invalidateRecentProjectsCacheMock).not.toHaveBeenCalled()
+    expect(listMock).not.toHaveBeenCalled()
+  })
+
+  it('keeps an empty phone receipt unconfirmed and recovers only through the original native launch', async () => {
+    const { workspace, postMessage } = await startPhoneWorkspace()
+    const transport = vi.spyOn(phone, 'getPhoneTransport').mockReturnValue(workspace)
+    onTestFinished(() => { transport.mockRestore() })
+    const { sessionsApi } = await vi.importActual<typeof import('../api/sessions')>('../api/sessions')
+    createMock.mockImplementation(sessionsApi.create)
+    listMock.mockResolvedValue({ sessions: [] })
+    const requestId = '11111111-1111-4111-8111-111111111111'
+    const sessionId = 'cd62c69b-502d-496c-ad15-c48e9fb18b93'
+    const { createSession } = useSessionStore.getState()
+    const first = createSession('/repo', { requestId })
+    const body = { workDir: '/repo', requestId }
+    expect(JSON.parse(postMessage.mock.calls[1]![0])).toEqual({
+      type: 'request', method: 'POST', path: '/api/sessions', body, id: 1,
+    })
+    receivePhoneEvent({ type: 'response', id: 1, status: 204 })
+    await expect(first).rejects.toThrow()
+    expect(useSessionStore.getState()).toMatchObject({ sessions: [], activeSessionId: null })
+    expect(listMock).not.toHaveBeenCalled()
+    const recovery = createSession('/repo', { requestId, recoverOnly: true })
+    expect(JSON.parse(postMessage.mock.calls[2]![0])).toEqual({
+      type: 'request', method: 'POST', path: '/api/sessions/recover-create', body, id: 2,
+    })
+    receivePhoneEvent({ type: 'response', id: 2, status: 200, body: { sessionId } })
+    await expect(recovery).resolves.toBe(sessionId)
+    expect(useSessionStore.getState().activeSessionId).toBe(sessionId)
+    expect(postMessage).toHaveBeenCalledTimes(3)
+    expect(listMock).toHaveBeenCalledOnce()
+  })
+
+  it.each([undefined, {}, { sessionId: ' ' }, { sessionId: 2 }, { sessionId: 'invalid/id' }])(
+    'keeps the phone draft and selection for an unconfirmed creation receipt %j', async receipt => {
+      const workspace = phoneWorkspace()
+      const current = makeSession('selected', '2026-10-01T00:00:00Z')
+      useSessionStore.setState({ sessions: [current], activeSessionId: current.id })
+      const requestId = '11111111-1111-4111-8111-111111111111'
+      const draft = { input: 'review', attachments: [], workDir: '/repo', team: false, pendingCreationId: requestId }
+      workspace.saveNewDraft(draft)
+      createMock.mockResolvedValue(receipt)
+      const { createSession } = useSessionStore.getState()
+      await expect(createSession('/repo', { requestId })).rejects.toThrow()
+      await expect(createSession('/repo', { requestId, recoverOnly: true })).rejects.toThrow()
+      expect(workspace.newDraft).toEqual(draft)
+      expect(useSessionStore.getState()).toMatchObject({ sessions: [current], activeSessionId: current.id })
+      expect(invalidateRecentProjectsCacheMock).not.toHaveBeenCalled()
+      expect(listMock).not.toHaveBeenCalled()
+      expect(createMock).toHaveBeenCalledTimes(2)
+    },
+  )
+
+  it.each(['connection', 'workspace'])('ignores an old recovery receipt after replacing the %s', async change => {
+    phoneWorkspace()
+    const current = makeSession('1a993a0d-c88a-4526-af76-2178a1245cb0', '2026-10-01T00:00:00Z')
+    const receipt = createDeferred<{ sessionId: string }>()
+    createMock.mockReturnValue(receipt.promise)
+    const pending = useSessionStore.getState().createSession('/old', {
+      requestId: '11111111-1111-4111-8111-111111111111', recoverOnly: true,
+    })
+    if (change === 'connection') {
+      endConnection()
+      endConnection()
+    } else {
+      vi.mocked(phone.getPhoneWorkspace).mockReturnValue(new phone.PhoneWorkspace({ postMessage: vi.fn() }))
+    }
+    useSessionStore.setState({ sessions: [current], activeSessionId: 'selected' })
+    receipt.resolve({ sessionId: current.id })
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+    expect(useSessionStore.getState()).toMatchObject({ sessions: [current], activeSessionId: 'selected' })
+    expect(invalidateRecentProjectsCacheMock).not.toHaveBeenCalled()
+    expect(listMock).not.toHaveBeenCalled()
+  })
+
   it('retains a locally created session until the refreshed list has observed it', async () => {
     const existing = makeSession('session-existing', '2026-05-07T00:00:00.000Z')
     const created = {
@@ -341,12 +591,316 @@ describe('sessionStore', () => {
     const deleting = mode === 'batch' ? store.deleteSessions([item.id])
       : store.deleteSession(item.id, mode === 'placeholder' ? mode : undefined)
     endConnection()
+    const current = phoneWorkspace()
+    current.saveSessionDraft(item.id, { input: 'other device', attachments: [] })
     useSessionStore.setState({ activeSessionId: item.id, sessions: [item] })
     response.resolve({ ok: true, successes: [item.id], failures: [] })
     await expect(deleting).rejects.toMatchObject({ name: 'AbortError' })
     expect(useSessionStore.getState().activeSessionId).toBe(item.id)
     expect(useSessionStore.getState().sessions).toEqual([item])
+    expect(current.getSessionDraft(item.id)?.input).toBe('other device')
     expect(historyMock).not.toHaveBeenCalled()
+  })
+
+  it('clears phone drafts and queues only for confirmed single and batch deletions', async () => {
+    const workspace = phoneWorkspace()
+    const clearSession = vi.spyOn(workspace, 'clearSession')
+    onTestFinished(() => { clearSession.mockRestore() })
+    for (const id of ['one', 'two', 'three', 'locked']) {
+      workspace.saveSessionDraft(id, { input: 'draft', attachments: [] })
+      workspace.saveQueue(id, [{ id, content: 'next', displayContent: 'next', createdAt: 1 }])
+    }
+    const store = useSessionStore.getState()
+    deleteMock.mockRejectedValueOnce(new ApiError(409, 'In use'))
+    await expect(store.deleteSession('locked')).rejects.toMatchObject({ status: 409 })
+    expect(clearSession).not.toHaveBeenCalled()
+    const response = createDeferred<{ ok: true }>()
+    deleteMock.mockReturnValueOnce(response.promise)
+    const removing = store.deleteSession('one')
+    expect(clearSession).not.toHaveBeenCalled()
+    response.resolve({ ok: true })
+    await removing
+    batchDeleteMock.mockResolvedValueOnce({
+      ok: false, successes: ['two', 'three'], failures: [{ sessionId: 'locked', message: 'In use' }],
+    })
+    await store.deleteSessions(['two', 'locked', 'three'])
+    expect(clearSession.mock.calls).toEqual([['one'], ['two'], ['three']])
+    for (const id of ['one', 'two', 'three']) {
+      expect(workspace.getSessionDraft(id)).toBeUndefined()
+      expect(workspace.getQueue(id)).toBeUndefined()
+    }
+    expect(workspace.getSessionDraft('locked')?.input).toBe('draft')
+    expect(workspace.getQueue('locked')).toMatchObject([{ content: 'next' }])
+  })
+
+  it.each(['no layout', 'closed', 'disabled'])('recovers phone first turns in the sidebar without taking focus (%s)', async layout => {
+    const workspace = phoneWorkspace()
+    const first = makeSession('c07ec981-2011-498f-957e-d6108da3c6e5', '2026-10-01T00:00:00Z')
+    const retryId = '63c4ef51-9ed3-4b65-95ad-11bcc900ef03'
+    const layoutKey = 'agentmates-open-tabs'
+    const behaviorKey = 'agentmates-tab-behavior'
+    const previous = localStorage.getItem(layoutKey)
+    const behavior = localStorage.getItem(behaviorKey)
+    try {
+      localStorage.removeItem(layoutKey)
+      localStorage.removeItem(behaviorKey)
+      if (layout === 'closed') localStorage.setItem(layoutKey, JSON.stringify({ openTabs: [], activeTabId: null }))
+      if (layout === 'disabled') {
+        localStorage.setItem(behaviorKey, JSON.stringify({ restoreOnLaunch: false }))
+        localStorage.setItem(layoutKey, JSON.stringify({ openTabs: [{ sessionId: first.id, title: 'Saved' }], activeTabId: first.id }))
+      }
+      const originalLayout = localStorage.getItem(layoutKey)
+      workspace.saveSessionDraft(first.id, { input: 'pending', attachments: [], pendingFirstSend: true })
+      workspace.saveSessionDraft(retryId, { input: 'unsent', attachments: [], retryFirstSend: true })
+      workspace.saveSessionDraft('74289606-0f85-441b-af3d-9813c7bdb944', { input: 'ordinary', attachments: [] })
+      workspace.saveSessionDraft('invalid-id', { input: 'invalid', attachments: [], pendingFirstSend: true })
+      listMock.mockResolvedValue({ sessions: [], total: 0 })
+      summaryMock.mockImplementation(async id => {
+        if (id === first.id) return first
+        throw new ApiError(404, 'No summary')
+      })
+      historyMock.mockResolvedValue({ messages: [] })
+      const store = useSessionStore.getState()
+      await useTabStore.getState().restoreTabs()
+      await store.fetchSessions()
+      await store.fetchSessions()
+      expect(useSessionStore.getState().sessions).toMatchObject([first, { id: retryId, messageCount: 0, workDir: null }])
+      expect(summaryMock.mock.calls.map(([id]) => id)).toEqual([first.id, retryId])
+      expect(historyMock).toHaveBeenCalledExactlyOnceWith(retryId, undefined, { signal: expect.any(AbortSignal) })
+      expect(useTabStore.getState()).toMatchObject({ tabs: [], activeTabId: null })
+      expect(localStorage.getItem(layoutKey)).toBe(originalLayout)
+      const retry = useSessionStore.getState().sessions.find(row => row.id === retryId)!
+      store.openHistoricalSession(retry)
+      expect(useTabStore.getState().activeTabId).toBe(retryId)
+      useTabStore.getState().closeTab(retryId)
+      await store.fetchSessions()
+      expect(useTabStore.getState().tabs).toEqual([])
+      expect(useSessionStore.getState().sessions).toContainEqual(retry)
+      workspace.saveSessionDraft(retryId)
+      await store.fetchSessions()
+      expect(useSessionStore.getState().sessions).toEqual([first])
+      expect(createMock).not.toHaveBeenCalled()
+    } finally {
+      if (previous === null) localStorage.removeItem(layoutKey)
+      else localStorage.setItem(layoutKey, previous)
+      if (behavior === null) localStorage.removeItem(behaviorKey)
+      else localStorage.setItem(behaviorKey, behavior)
+    }
+  })
+
+  it('restores only a sidebar row for an off-page empty phone session with just a pendingCreationId', async () => {
+    const id = 'e232aa83-cc47-4811-9828-93b7cb9cea59'
+    const draft = { input: '', pendingCreationId: '11111111-1111-4111-8111-111111111111' }
+    const { workspace, postMessage } = await startPhoneWorkspace({
+      sessionDrafts: { [id]: { composer: JSON.stringify(draft) } },
+    })
+    listMock.mockResolvedValue({ sessions: [], total: 0 })
+    summaryMock.mockRejectedValue(new ApiError(404, 'Memory only'))
+    historyMock.mockResolvedValue({ messages: [], page: { sourceVersion: 'memory' } })
+
+    const { fetchSessions } = useSessionStore.getState()
+    await fetchSessions()
+    await fetchSessions()
+    expect(useSessionStore.getState()).toMatchObject({
+      sessions: [{ id, messageCount: 0, workDir: null }],
+      historicalSessionIds: new Set([id]), recentSessionIds: new Set(), activeSessionId: null,
+    })
+    expect(useTabStore.getState()).toMatchObject({ tabs: [], activeTabId: null })
+    expect(summaryMock).toHaveBeenCalledExactlyOnceWith(id, { signal: connectionSignal() })
+    expect(historyMock).toHaveBeenCalledExactlyOnceWith(id, undefined, { signal: connectionSignal() })
+    expect(workspace.getSessionDraft(id)).toMatchObject(draft)
+    expect(workspace.getQueue(id)).toBeUndefined()
+    expect(postMessage.mock.calls.map(([frame]) => JSON.parse(frame))).toEqual([{ type: 'hello' }])
+
+    workspace.saveSessionDraft(id, { input: 'keep editing', attachments: [], pendingCreationId: undefined })
+    await fetchSessions()
+    expect(useSessionStore.getState().sessions).toEqual([])
+    expect(workspace.getSessionDraft(id)?.input).toBe('keep editing')
+    expect(createMock).not.toHaveBeenCalled()
+  })
+
+  it('restores a saved phone queue from the welcome event without dispatching it', async () => {
+    const session = makeSession('c9f85ab0-b4bd-4194-aa26-52af1f37c245', '2026-10-01T00:00:00Z')
+    const queued = { id: 'queued', content: 'next', displayContent: 'next', createdAt: 1 }
+    const { workspace, postMessage } = await startPhoneWorkspace({ queues: { [session.id]: JSON.stringify([queued]) } })
+    listMock.mockResolvedValue({ sessions: [] })
+    summaryMock.mockResolvedValue(session)
+    await useSessionStore.getState().fetchSessions()
+    expect(useSessionStore.getState()).toMatchObject({ sessions: [session], activeSessionId: null })
+    expect(workspace.getQueue(session.id)).toMatchObject([{ ...queued, paused: true }])
+    expect(postMessage.mock.calls.map(([frame]) => JSON.parse(frame))).toEqual([{ type: 'hello' }])
+    expect(createMock).not.toHaveBeenCalled()
+  })
+
+  it.each(['sidebar', 'tab'])('keeps the other reader when the %s yields a shared phone lookup', async cancelled => {
+    const id = '87b1351c-e546-4d41-b861-42fb4580b346'
+    const workspace = phoneWorkspace()
+    workspace.saveSessionDraft(id, {
+      input: '', attachments: [], pendingCreationId: '11111111-1111-4111-8111-111111111111',
+    })
+    const key = 'agentmates-open-tabs'
+    const previous = localStorage.getItem(key)
+    onTestFinished(() => {
+      if (previous === null) localStorage.removeItem(key)
+      else localStorage.setItem(key, previous)
+      useTabStore.setState({ pendingRestore: null })
+    })
+    localStorage.setItem(key, JSON.stringify({ openTabs: [{ sessionId: id, title: 'Saved' }], activeTabId: id }))
+    listMock.mockResolvedValue({ sessions: [] })
+    const summary = createDeferred<void>()
+    summaryMock.mockImplementation(async () => {
+      await summary.promise
+      throw new ApiError(404, 'Memory only')
+    })
+    historyMock.mockResolvedValue({ messages: [] })
+    const sidebar = useSessionStore.getState().fetchSessions()
+    const restoring = useTabStore.getState().restoreTabs()
+    await Promise.resolve()
+    const nextList = createDeferred<{ sessions: [] }>()
+    listMock.mockReturnValueOnce(nextList.promise)
+    const refresh = cancelled === 'sidebar' ? useSessionStore.getState().fetchSessions() : undefined
+    if (cancelled === 'tab') useTabStore.getState().openTab('manual', 'Manual')
+    summary.resolve()
+    await Promise.all([sidebar, restoring])
+    nextList.resolve({ sessions: [] })
+    await refresh
+
+    expect(summaryMock).toHaveBeenCalledExactlyOnceWith(id, { signal: connectionSignal() })
+    expect(historyMock).toHaveBeenCalledExactlyOnceWith(id, undefined, { signal: connectionSignal() })
+    expect(useSessionStore.getState().sessions).toMatchObject([{ id, title: 'Saved', messageCount: 0 }])
+    const selected = cancelled === 'sidebar' ? id : 'manual'
+    expect(useTabStore.getState()).toMatchObject({ tabs: [{ sessionId: selected }], activeTabId: selected })
+    expect(createMock).not.toHaveBeenCalled()
+  })
+
+  it('keeps a queued memory-only session reachable without opening it or polling its history again', async () => {
+    const workspace = phoneWorkspace()
+    const id = 'a5b0c55c-0db8-49f6-b74b-ac2015e1e9ee'
+    const archived = 'cc9247e7-1547-4c8d-a248-ef2042cfe050'
+    const recent = makeSession('830ac9e1-597f-4380-88a9-92e5fdf65212', '2026-10-01T00:00:00Z')
+    const queue = [{ id: 'second', content: 'next', displayContent: 'next', createdAt: 1 }]
+    for (const key of [id, archived, recent.id, 'invalid-id']) workspace.saveQueue(key, queue)
+    listMock.mockResolvedValue({ sessions: [recent], archivedSessionIds: [archived] })
+    summaryMock.mockRejectedValue(new ApiError(404, 'No transcript'))
+    historyMock.mockResolvedValue({ messages: [], page: { sourceVersion: 'memory' } })
+
+    const store = useSessionStore.getState()
+    await store.fetchSessions()
+    await store.fetchSessions()
+    expect(useSessionStore.getState().sessions).toMatchObject([recent, { id, messageCount: 0, workDir: null }])
+    expect(useSessionStore.getState().recentSessionIds).toEqual(new Set([recent.id]))
+    expect(useSessionStore.getState().activeSessionId).toBeNull()
+    expect(useTabStore.getState()).toMatchObject({ tabs: [], activeTabId: null })
+    expect(workspace.getQueue(id)).toEqual(queue)
+    workspace.saveSessionDraft(id, { input: 'still editing', attachments: [] })
+    workspace.saveQueue(id, [])
+    await store.fetchSessions()
+    expect(useSessionStore.getState().sessions).toEqual([recent])
+    expect(workspace.getSessionDraft(id)?.input).toBe('still editing')
+    expect(summaryMock).toHaveBeenCalledExactlyOnceWith(id, { signal: connectionSignal() })
+    expect(historyMock).toHaveBeenCalledExactlyOnceWith(id, undefined, { signal: connectionSignal() })
+    expect(createMock).not.toHaveBeenCalled()
+  })
+
+  it('stops recovering cleared queues even when ordinary editors remain during a history probe', async () => {
+    const workspace = phoneWorkspace()
+    const ids = ['d8d89226-5c3d-4958-bf6b-dd9d99c13bc3', '6848b244-719f-4220-bf09-7611714a752b']
+    for (const id of ids) {
+      workspace.saveSessionDraft(id, { input: 'ordinary', attachments: [] })
+      workspace.saveQueue(id, [{ id: 'queued', content: 'next', displayContent: 'next', createdAt: 1 }])
+    }
+    listMock.mockResolvedValue({ sessions: [] })
+    summaryMock.mockRejectedValue(new ApiError(404, 'No summary'))
+    historyMock.mockImplementationOnce(async () => {
+      for (const id of ids) workspace.saveQueue(id, [])
+      return { messages: [] }
+    })
+    await useSessionStore.getState().fetchSessions()
+    expect(summaryMock).toHaveBeenCalledExactlyOnceWith(ids[0], { signal: expect.any(AbortSignal) })
+    expect(historyMock).toHaveBeenCalledOnce()
+    expect(useSessionStore.getState().sessions).toEqual([])
+    expect(useTabStore.getState().tabs).toEqual([])
+    expect(createMock).not.toHaveBeenCalled()
+  })
+
+  it('isolates a missing or unreachable first draft and retries on the next sidebar refresh', async () => {
+    const workspace = phoneWorkspace()
+    const current = makeSession('a348b315-3a20-4970-8b16-1155e7a989c4', '2026-10-01T00:00:00Z')
+    const missing = [
+      '057676c2-3d1f-46d0-bb2c-7f8f816625c1',
+      'f54d8798-2fe2-4a5b-9d93-49f6ed787070',
+      'c0742734-1f19-40da-a780-164c87762fe7',
+    ]
+    for (const id of [...missing, current.id]) {
+      workspace.saveSessionDraft(id, { input: id, attachments: [], pendingFirstSend: true })
+    }
+    listMock.mockResolvedValue({ sessions: [current], total: 1 })
+    summaryMock.mockRejectedValueOnce(new ApiError(404, 'No summary'))
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce({ ...current, id: 'different' })
+    historyMock.mockRejectedValueOnce(new ApiError(404, 'Gone'))
+    await useSessionStore.getState().fetchSessions()
+    expect(useSessionStore.getState().sessions).toEqual([current])
+    expect(summaryMock.mock.calls.map(([id]) => id)).toEqual(missing)
+    expect(historyMock).toHaveBeenCalledTimes(1)
+    expect(workspace.recoverableSessionIds()).toHaveLength(4)
+    summaryMock.mockImplementation(async id => ({ ...current, id }))
+    await useSessionStore.getState().fetchSessions()
+    expect(useSessionStore.getState().sessions.map(row => row.id).sort()).toEqual([...missing, current.id].sort())
+  })
+
+  it('recovers the original phone id even if the sidebar index fails', async () => {
+    const workspace = phoneWorkspace()
+    const id = 'c30e96bd-2112-4e27-86ce-0c4d8240c8be'
+    workspace.saveSessionDraft(id, { input: 'first', attachments: [], retryFirstSend: true })
+    const unavailable = new ApiError(503, 'Index unavailable')
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    onTestFinished(() => { log.mockRestore() })
+    listMock.mockRejectedValueOnce(unavailable)
+    summaryMock.mockRejectedValueOnce(new ApiError(404, 'Memory only'))
+    historyMock.mockResolvedValueOnce({ messages: [] })
+    await useSessionStore.getState().fetchSessions()
+    expect(log).toHaveBeenCalledExactlyOnceWith('[session-list] refresh failed', unavailable)
+    expect(useSessionStore.getState().sessions).toMatchObject([{ id, messageCount: 0 }])
+    expect(useTabStore.getState().activeTabId).toBeNull()
+    expect(createMock).not.toHaveBeenCalled()
+  })
+
+  it.each(['switch', 'cleared'])('drops a late sidebar first draft after %s', async reason => {
+    const workspace = phoneWorkspace()
+    const id = '358dedf0-08cf-47e5-ae54-40a7451940d2'
+    workspace.saveSessionDraft(id, { input: 'review', attachments: [], pendingFirstSend: true })
+    listMock.mockResolvedValue({ sessions: [], total: 0 })
+    const history = createDeferred<{ messages: [] }>()
+    summaryMock.mockRejectedValue(new ApiError(404, 'No summary'))
+    historyMock.mockReturnValue(history.promise)
+    const pending = useSessionStore.getState().fetchSessions()
+    await vi.waitFor(() => expect(historyMock).toHaveBeenCalledOnce())
+    if (reason === 'switch') {
+      endConnection()
+      endConnection()
+    } else workspace.saveSessionDraft(id)
+    history.resolve({ messages: [] })
+    await pending
+    expect(useSessionStore.getState().sessions).toEqual([])
+    expect(useTabStore.getState().tabs).toEqual([])
+  })
+
+  it.each(['connection', 'workspace', 'queue'])('stops before a late summary fallback after replacing the %s', async change => {
+    const workspace = phoneWorkspace()
+    const id = '9822d118-44bb-49dd-9185-fadd9df1105e'
+    workspace.saveQueue(id, [{ id: 'queued', content: 'next', displayContent: 'next', createdAt: 1 }])
+    listMock.mockResolvedValue({ sessions: [] })
+    summaryMock.mockImplementationOnce(async () => {
+      if (change === 'connection') endConnection()
+      if (change === 'workspace') vi.mocked(phone.getPhoneWorkspace).mockReturnValue(new phone.PhoneWorkspace({ postMessage: vi.fn() }))
+      if (change === 'queue') workspace.saveQueue(id, [])
+      throw new ApiError(404, 'Memory only')
+    })
+    await useSessionStore.getState().fetchSessions()
+    expect(summaryMock).toHaveBeenCalledOnce()
+    expect(historyMock).not.toHaveBeenCalled()
+    expect(useSessionStore.getState().sessions).toEqual([])
   })
 
   it('retains an unlisted memory session after reopening, closing and refreshing again', async () => {
@@ -502,6 +1056,43 @@ describe('sessionStore', () => {
     await useSessionStore.getState().fetchSessions()
 
     expect(useSessionStore.getState().sessions[0]?.title).toBe('安全相关更新分析')
+  })
+
+  it('keeps phone home through a late sidebar title refresh and the next launch', async () => {
+    const workspace = phoneWorkspace()
+    const key = 'agentmates-open-tabs'
+    const previous = localStorage.getItem(key)
+    onTestFinished(() => {
+      if (previous === null) localStorage.removeItem(key)
+      else localStorage.setItem(key, previous)
+    })
+    const row = {
+      ...makeSession('68340df5-b993-4578-8b4a-ae7c8b4458ad', '2026-12-29T01:00:00Z', 'Updated'),
+      messageCount: 0,
+    }
+    workspace.saveSessionDraft(row.id, { input: 'pending', attachments: [], pendingFirstSend: true })
+    useTabStore.getState().openTab(row.id, 'New Session')
+    const updated = { sessions: [row], total: 1 }
+    const request = createDeferred<typeof updated>()
+    listMock.mockReturnValueOnce(request.promise)
+    const refreshing = useSessionStore.getState().fetchSessions()
+    goMobileHome()
+    request.resolve(updated)
+    await refreshing
+
+    expect(useTabStore.getState()).toMatchObject({ activeTabId: null, tabs: [{ title: row.title }] })
+    expect(useSessionStore.getState().activeSessionId).toBeNull()
+    expect(JSON.parse(localStorage.getItem(key)!)).toMatchObject({
+      activeTabId: null, openTabs: [{ sessionId: row.id, title: row.title }],
+    })
+    useTabStore.setState(useTabStore.getInitialState())
+    useSessionStore.setState(initialState)
+    listMock.mockResolvedValueOnce(updated)
+    await useTabStore.getState().restoreTabs()
+    expect(useTabStore.getState()).toMatchObject({ activeTabId: null, tabs: [{ sessionId: row.id, title: row.title }] })
+    expect(useSessionStore.getState().activeSessionId).toBeNull()
+    expect(workspace.getPendingFirstDraft(row.id)?.input).toBe('pending')
+    expect(createMock).not.toHaveBeenCalled()
   })
 
   it('syncs refreshed session titles into already-open tabs', async () => {
@@ -1383,6 +1974,25 @@ describe('sessionStore', () => {
     expect(invalidateRecentProjectsCacheMock).toHaveBeenCalledOnce()
     expect(useSessionStore.getState().sessions).toEqual([])
     expect(useSessionStore.getState().activeSessionId).toBeNull()
+  })
+
+  it('cleans up review comments only for confirmed deletions, including partial success', async () => {
+    const store = useWorkspaceChatContextStore.getState()
+    const notes = () => useWorkspaceChatContextStore.getState().reviewNotesBySession
+    for (const id of ['removed', 'retained']) {
+      store.addReference(id, {
+        kind: 'code-comment', source: { kind: 'commit', commit: 'abc' },
+        quote: 'x', note: 'Check', path: 'a.ts', name: 'a.ts', snapshot: 'v1',
+        lineStart: 1, lineEnd: 1, hunkId: 'hunk', diffSide: 'new',
+      })
+    }
+    batchDeleteMock.mockResolvedValue({ successes: ['removed'], failures: [{ sessionId: 'retained', message: 'locked' }] })
+    await useSessionStore.getState().deleteSessions(['removed', 'retained'])
+    expect(notes().removed).toBeUndefined()
+    expect(notes().retained).toHaveLength(1)
+    deleteMock.mockResolvedValue({ ok: true })
+    await useSessionStore.getState().deleteSession('retained')
+    expect(notes().retained).toBeUndefined()
   })
 
   it('invalidates cached recent projects after successful batch deletion', async () => {

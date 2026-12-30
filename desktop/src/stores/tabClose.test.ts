@@ -6,6 +6,7 @@ const sessionsApiMock = vi.hoisted(() => ({
   batchDelete: vi.fn(async (ids: string[]) => ({ successes: ids, failures: [] })),
   list: vi.fn(async () => ({ sessions: [] })),
   getSummary: vi.fn(),
+  getHistoryPage: vi.fn(),
 }))
 vi.mock('../api/sessions', () => ({ sessionsApi: sessionsApiMock }))
 
@@ -62,6 +63,7 @@ beforeEach(() => {
   disconnectSession.mockClear()
   useUIStore.setState({ toasts: [] })
   sessionsApiMock.getSummary.mockReset()
+  sessionsApiMock.getHistoryPage.mockReset()
   connectToSession.mockReset()
   useTabStore.setState({ tabs: [], activeTabId: null, closedSessionTabs: [] })
   useSessionStore.setState({ ...initialSessionState, sessions: [], historicalSessionIds: new Set() })
@@ -345,6 +347,120 @@ describe('reopening a closed chat tab', () => {
 
     expect(useTabStore.getState().tabs.map((tab) => tab.sessionId)).toEqual(['old'])
     expect(useTabStore.getState().closedSessionTabs).toEqual([])
+  })
+
+  it('reopens a phone first turn with an empty history and no disk summary', async () => {
+    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    const host = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    onTestFinished(() => { host.mockRestore() })
+    const id = 'reopen-first'
+    workspace.saveSessionDraft(id, { input: 'first', attachments: [], retryFirstSend: true })
+    useTabStore.getState().rememberClosedSessionTab({ sessionId: id, title: 'Saved' })
+    sessionsApiMock.getSummary.mockRejectedValue(new ApiError(404, 'No disk summary'))
+    sessionsApiMock.getHistoryPage.mockResolvedValue({ messages: [] })
+    await expect(reopenClosedSessionTab()).resolves.toBe(true)
+    expect(useTabStore.getState().tabs).toMatchObject([{ sessionId: id, title: 'Saved' }])
+    expect(connectToSession).toHaveBeenCalledExactlyOnceWith(id)
+    expect(workspace.getSessionDraft(id)?.input).toBe('first')
+  })
+
+  it('does not undo a manual open and close while a reopen request is pending', async () => {
+    const id = 'manual-close'
+    const read = deferred<ReturnType<typeof summary>>()
+    sessionsApiMock.getSummary.mockReturnValueOnce(read.promise)
+    const tabs = useTabStore.getState()
+    tabs.rememberClosedSessionTab({ sessionId: id, title: 'Saved' })
+    const opening = reopenClosedSessionTab()
+    tabs.openTab(id, 'Manual')
+    tabs.closeTab(id)
+    read.resolve(summary(id))
+    await expect(opening).resolves.toBe(false)
+    expect(connectToSession).not.toHaveBeenCalled()
+    expect(useTabStore.getState().closedSessionTabs).toEqual([{ sessionId: id, title: 'Manual' }])
+    expect(useTabStore.getState().tabs).toEqual([])
+  })
+
+  it.each(['status', 'navigate', 'delete'])('respects a concurrent %s during reopen', async change => {
+    const closed = { sessionId: 'reopen-' + change, title: 'Saved' }
+    const read = deferred<ReturnType<typeof summary>>()
+    sessionsApiMock.getSummary.mockReturnValueOnce(read.promise)
+    const tabs = useTabStore.getState()
+    tabs.openTab('other', 'Other')
+    tabs.rememberClosedSessionTab(closed)
+    const opening = reopenClosedSessionTab()
+    if (change === 'status') tabs.updateTabStatus('other', 'running')
+    if (change === 'navigate') tabs.setActiveTab(null)
+    if (change === 'delete') await useSessionStore.getState().deleteSession(closed.sessionId)
+    read.resolve(summary(closed.sessionId))
+    await expect(opening).resolves.toBe(change === 'status')
+    expect(useTabStore.getState().closedSessionTabs).toEqual(change === 'navigate' ? [closed] : [])
+    expect(connectToSession).toHaveBeenCalledTimes(change === 'status' ? 1 : 0)
+    if (change === 'navigate') expect(useTabStore.getState().activeTabId).toBeNull()
+  })
+
+  it('skips a missing phone session without deleting its draft or blocking older tabs', async () => {
+    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    const host = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    onTestFinished(() => { host.mockRestore() })
+    workspace.saveSessionDraft('missing', { input: 'first', attachments: [], pendingFirstSend: true })
+    useSessionStore.setState({ sessions: [summary('older')] })
+    useTabStore.setState({ closedSessionTabs: [{ sessionId: 'older', title: 'Older' }, { sessionId: 'missing', title: 'Gone' }] })
+    sessionsApiMock.getSummary.mockRejectedValueOnce(new ApiError(404, 'No disk summary'))
+    sessionsApiMock.getHistoryPage.mockRejectedValueOnce(new ApiError(404, 'No session'))
+    await expect(reopenClosedSessionTab()).resolves.toBe(true)
+    expect(connectToSession).toHaveBeenCalledExactlyOnceWith('older')
+    expect(workspace.recoverableSessionIds()).toEqual(['missing'])
+    expect(sessionsApiMock.getHistoryPage).toHaveBeenCalledOnce()
+  })
+
+  it('keeps the closed entry when a manual reopen returns a different session id', async () => {
+    const tab = { sessionId: 'requested', title: 'Saved' }
+    useTabStore.getState().rememberClosedSessionTab(tab)
+    sessionsApiMock.getSummary.mockResolvedValueOnce(summary('wrong'))
+    await expect(reopenClosedSessionTab()).resolves.toBe(false)
+    expect(connectToSession).not.toHaveBeenCalled()
+    expect(useTabStore.getState()).toMatchObject({ tabs: [], closedSessionTabs: [tab] })
+    expect(useSessionStore.getState().sessions).toEqual([])
+  })
+
+  it.each(['tab', 'home'])('rejects an old reopen when the user navigates away and back to the same %s', async origin => {
+    const read = deferred<ReturnType<typeof summary>>()
+    sessionsApiMock.getSummary.mockReturnValueOnce(read.promise)
+    const tabs = useTabStore.getState()
+    tabs.openTab('other', 'Other')
+    tabs.openTab('current', 'Current')
+    const selected = origin === 'home' ? null : 'current'
+    if (origin === 'home') tabs.setActiveTab(null)
+    const closed = { sessionId: 'reopen-after-navigation', title: 'Saved' }
+    tabs.rememberClosedSessionTab(closed)
+    const opening = reopenClosedSessionTab()
+    tabs.setActiveTab('other')
+    tabs.setActiveTab(selected)
+    read.resolve(summary(closed.sessionId))
+    await expect(opening).resolves.toBe(false)
+    expect(connectToSession).not.toHaveBeenCalled()
+    expect(useTabStore.getState()).toMatchObject({ activeTabId: selected, closedSessionTabs: [closed] })
+  })
+
+  it('keeps the explicit reopen target when the phone queue is cleared during its history probe', async () => {
+    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    const host = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    onTestFinished(() => { host.mockRestore() })
+    const id = 'reopen-queue'
+    const closed = { sessionId: id, title: 'Saved' }
+    workspace.saveQueue(id, [{ id: 'second', content: 'next', displayContent: 'next', createdAt: 1 }])
+    useTabStore.setState({ closedSessionTabs: [{ sessionId: 'older', title: 'Older' }, closed] })
+    useSessionStore.setState({ sessions: [summary('older')] })
+    sessionsApiMock.getSummary.mockRejectedValueOnce(new ApiError(404, 'No disk summary'))
+    sessionsApiMock.getHistoryPage.mockImplementationOnce(async () => {
+      workspace.saveQueue(id, [])
+      return { messages: [] }
+    })
+    await expect(reopenClosedSessionTab()).resolves.toBe(false)
+    expect(sessionsApiMock.getHistoryPage).toHaveBeenCalledOnce()
+    expect(connectToSession).not.toHaveBeenCalled()
+    expect(useTabStore.getState().closedSessionTabs).toEqual([{ sessionId: 'older', title: 'Older' }, closed])
+    expect(useTabStore.getState().tabs).toEqual([])
   })
 
   it('skips a chat whose tab is already open again', async () => {

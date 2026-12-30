@@ -137,12 +137,14 @@ describe('runtime choices use desktop provider identities and capability contrac
 
   test('saving an active model only updates the requested settings on its own device', async () => {
     const writes: string[] = []
+    const bodies: unknown[] = []
     const client = new ApiClient({ name: 'Desk', id: 'computer', auth: 'remote', url: 'https://fixture.invalid' }, 'fixture', {
       fetch: async (input, init) => {
         const url = new URL(input)
         expect(url.hostname).toBe('fixture.invalid')
         if (init.method === 'GET') return Response.json({ activeId: 'active' })
         writes.push(init.method + ' ' + url.pathname)
+        bodies.push(JSON.parse(String(init.body)))
         return Response.json({})
       },
     })
@@ -150,6 +152,54 @@ describe('runtime choices use desktop provider identities and capability contrac
     expect(writes).toEqual(['PUT /api/models/current', 'PUT /api/effort'])
     await saveRuntimeDefaults(client, { providerId: null, modelId: 'official' })
     expect(writes.slice(2)).toEqual(['POST /api/providers/official', 'PUT /api/models/current'])
+    expect(bodies).toEqual([
+      { modelId: 'model', expectedProviderId: 'active' },
+      { level: 'medium', expectedProviderId: 'active' },
+      {},
+      { modelId: 'official', expectedProviderId: null },
+    ])
+  })
+
+  test('the Claude alias checks official authorization and binds to the active null identity', async () => {
+    const requests: unknown[] = []
+    const client = new ApiClient({ name: 'Desk', id: 'computer', auth: 'remote', url: 'https://fixture.invalid' }, 'fixture', {
+      fetch: async (input, init) => {
+        const url = new URL(input)
+        requests.push([init.method, url.pathname + url.search, init.body && JSON.parse(String(init.body))])
+        if (url.pathname === '/api/providers') return Response.json({ activeId: null, providers: [] })
+        if (url.pathname === '/api/providers/auth-status') return Response.json({ hasAuth: true })
+        return Response.json({ ok: true })
+      },
+    })
+    await saveRuntimeDefaults(client, { providerId: 'claude-official', modelId: 'claude-haiku-5-5', effortLevel: 'low' })
+    expect(requests).toEqual([
+      ['GET', '/api/providers', undefined],
+      ['GET', '/api/providers/auth-status?providerId=claude-official', undefined],
+      ['PUT', '/api/models/current', { modelId: 'claude-haiku-5-5', expectedProviderId: null }],
+      ['PUT', '/api/effort', { level: 'low', expectedProviderId: null }],
+    ])
+  })
+
+  test.each(['/api/models/current', '/api/effort'])('stops on a bound model conflict at %s without replaying activation or effort', async conflictAt => {
+    const writes: unknown[] = []
+    const client = new ApiClient({ name: 'Desk', id: 'computer', auth: 'lan', url: 'https://fixture.invalid' }, 'fixture', {
+      fetch: async (input, init) => {
+        const { pathname } = new URL(input)
+        if (pathname === '/api/providers') return Response.json({ providers: [provider('next')], activeId: 'previous' })
+        if (pathname === '/api/providers/auth-status') return Response.json({ hasAuth: true })
+        writes.push([pathname, JSON.parse(String(init.body))])
+        return pathname === conflictAt
+          ? Response.json({ error: 'CONFLICT', message: 'Provider changed' }, { status: 409 })
+          : Response.json({ ok: true })
+      },
+    })
+    await expect(saveRuntimeDefaults(client, { providerId: 'next', modelId: 'deepseek-flash', effortLevel: 'medium' }))
+      .rejects.toMatchObject({ status: 409 })
+    expect(writes).toEqual([
+      ['/api/providers/next/activate', {}],
+      ['/api/models/current', { modelId: 'deepseek-flash', expectedProviderId: 'next' }],
+      ...(conflictAt === '/api/effort' ? [['/api/effort', { level: 'medium', expectedProviderId: 'next' }]] : []),
+    ])
   })
 
   test('a removed saved account cannot overwrite the current model after the picker was opened', async () => {

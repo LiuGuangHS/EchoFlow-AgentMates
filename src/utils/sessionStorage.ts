@@ -81,6 +81,7 @@ import { getBranch } from './git.js'
 import { gracefulShutdownSync, isShuttingDown } from './gracefulShutdown.js'
 import { parseJSONL } from './json.js'
 import { logError } from './log.js'
+import { assistantResponseKey, hasToolResultContent, isToolResultBlock } from './messagePredicates.js'
 import { extractTag, isCompactBoundaryMessage, isToolUseRequestMessage } from './messages.js'
 import type { EffortLevel } from './effort.js'
 import { sanitizePath } from './path.js'
@@ -2300,11 +2301,12 @@ export function removeExtraFields(
  * preservedUuids) is deleted, which handles all multi-boundary shapes
  * without special-casing.
  *
- * Mutates the Map in place.
+ * Mutates the Map in place. A malformed segment returns false before mutation.
+ * Resume can keep the original history, but a fork must reject the cut.
  */
-function applyPreservedSegmentRelinks(
+export function applyPreservedSegmentRelinks(
   messages: Map<UUID, TranscriptMessage>,
-): void {
+): boolean {
   type Seg = NonNullable<
     SystemCompactBoundaryMessage['compactMetadata']['preservedSegment']
   >
@@ -2329,7 +2331,7 @@ function applyPreservedSegmentRelinks(
     i++
   }
   // No seg anywhere → no-op. findUnresolvedToolUse etc. read the full map.
-  if (!lastSeg) return
+  if (!lastSeg) return true
 
   // Seg stale (no-seg boundary came after): skip relink, still prune at
   // absolute — otherwise the stale preserved chain becomes a phantom leaf.
@@ -2365,7 +2367,7 @@ function applyPreservedSegmentRelinks(
         walkSteps: preservedUuids.size,
         transcriptSize: messages.size,
       })
-      return
+      return false
     }
     // The single parent walk misses parallel tool calls and their results.
     // Preserve them before pruning so resume can rebuild the full response.
@@ -2425,6 +2427,7 @@ function applyPreservedSegmentRelinks(
     }
   }
   for (const uuid of toDelete) messages.delete(uuid)
+  return true
 }
 
 // A corrupt boundary must be ignored as a unit on both resume and fork.
@@ -2589,14 +2592,6 @@ export function buildConversationChain(
   return result
 }
 
-// The provider can reuse its response ID. Without either identifier, only
-// results pointing to this exact row can be attributed to the response.
-function assistantResponseKey(row: AssistantMessage): string {
-  const id = row.message?.id
-  if (!id && !row.requestId) return row.uuid
-  return JSON.stringify([id || null, row.requestId || null])
-}
-
 function sameTranscriptThread(left: TranscriptMessage, right: TranscriptMessage): boolean {
   return (
     Boolean(left.isSidechain) === Boolean(right.isSidechain) &&
@@ -2609,18 +2604,6 @@ function sortTranscriptSiblings(rows: TranscriptMessage[]): void {
   // Missing legacy timestamps and ties retain append order.
   if (rows.length < 2 || !rows.every(row => typeof row.timestamp === 'string')) return
   rows.sort((a, b) => a.timestamp.localeCompare(b.timestamp))
-}
-
-function hasToolResultContent(
-  content: UserMessage['message']['content'],
-  matches?: (id: string) => boolean,
-): boolean {
-  if (!Array.isArray(content)) return false
-  return content.some(block =>
-    block?.type === 'tool_result' &&
-    typeof block.tool_use_id === 'string' &&
-    (!matches || matches(block.tool_use_id)),
-  )
 }
 
 // FileReadTool emits the PDF, extracted pages or image dimensions in a
@@ -2718,7 +2701,7 @@ function parallelToolInserts(
       if (!parent || !sameTranscriptThread(parent.anchor, row)) continue
       // Selected results win over earlier retries, including mixed rows.
       for (const block of row.message.content) {
-        if (block?.type !== 'tool_result') continue
+        if (!isToolResultBlock(block)) continue
         parent.answered.add(block.tool_use_id)
         byMember.set(row.uuid, parent)
       }
@@ -2779,7 +2762,7 @@ function parallelToolInserts(
       const kept = new Set<string>()
       let hasRead = false
       const content = result.message.content.filter(block => {
-        if (block?.type !== 'tool_result') return true
+        if (!isToolResultBlock(block)) return true
         if (!missingResult(group, block.tool_use_id)) return false
         group.answered.add(block.tool_use_id)
         if (!block.is_error) {

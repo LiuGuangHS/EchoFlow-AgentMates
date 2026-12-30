@@ -24,6 +24,8 @@ export type ContextSnapshot = {
   estimate: boolean
 }
 
+type UsageCost = { cost: string; costKind: 'reported' | 'estimate' | 'mixed' }
+
 export type SessionUsageStats = {
   sessionUsage?: UsageFields['sessionUsage']
   totalTtftMs?: number
@@ -34,7 +36,8 @@ export type SessionUsageStats = {
   cacheHitRate: number | null
   /** 仅展示服务商返回的金额或没有已知报价缺口的估算。 */
   cost?: string
-  costKind?: 'reported' | 'estimate' | 'unknown' | 'includes-unknown'
+  costKind?: UsageCost['costKind'] | 'unknown' | 'includes-unknown'
+  modelCosts?: Array<UsageCost & { model: string }>
 }
 
 const record = (value: unknown): Record<string, unknown> | null =>
@@ -85,6 +88,13 @@ function runtimeStats({ cost, sessionUsage }: UsageFields): SessionUsageStats | 
   }
 }
 
+function readCost(row: Record<string, unknown>, allowLegacy: boolean): UsageCost | undefined {
+  const cost = typeof row.costDisplay === 'string' ? row.costDisplay.trim() : ''
+  if (!cost || cost.toLowerCase() === 'n/a') return
+  const costKind = row.costKind === undefined && allowLegacy ? 'estimate' : row.costKind
+  if (costKind === 'reported' || costKind === 'estimate' || costKind === 'mixed') return { cost, costKind }
+}
+
 /** 取 `/inspection?usageOnly=1` 里的会话累计：生成速度、缓存命中、费用。 */
 export function parseSessionUsage(raw: unknown): SessionUsageStats | null {
   const body = record(raw)
@@ -99,22 +109,31 @@ export function parseSessionUsage(raw: unknown): SessionUsageStats | null {
   const totalTtftMs = count(usage.totalTtftDuration)
   const latency = samples && Number.isSafeInteger(samples) && totalTtftMs !== undefined
     ? { count: samples, average: totalTtftMs / samples, last: count(usage.lastTtftDuration) } : undefined
-  if (input + output + cacheRead + cacheWrite === 0 && !latency) return null
+  const unknown = usage.hasUnknownModelCost === true
+  const price = unknown ? undefined : readCost(usage, true)
+  const models = Array.isArray(usage.models) ? usage.models : []
+  const modelCosts = models.flatMap((entry) => {
+    const row = record(entry)
+    if (!row || typeof row.model !== 'string' || !row.model.trim()) return []
+    // 旧版总价缺失或不可用时，未标明来源的分项也可能含兜底价。
+    const item = readCost(row, price !== undefined)
+    return item ? [{ model: row.model.trim(), ...item }] : []
+  })
+  const hasReceipt = price?.costKind === 'reported' || price?.costKind === 'mixed' ||
+    modelCosts.some((item) => item.costKind !== 'estimate')
+  if (input + output + cacheRead + cacheWrite === 0 && !latency && !hasReceipt) return null
   const prompt = input + cacheRead + cacheWrite
   const apiMs = count(usage.totalAPIDuration) ?? 0
-  const cost = typeof usage.costDisplay === 'string' ? usage.costDisplay.trim() : ''
   const stats: SessionUsageStats = {
     tokensPerSecond: apiMs > 0 && output > 0 ? output / (apiMs / 1000) : null,
     cacheHitRate: prompt > 0 ? cacheRead / prompt : null,
     ...(totalTtftMs ? { totalTtftMs } : {}),
     ...(latency ? { latency } : {}),
+    ...price,
   }
-  if (usage.hasUnknownModelCost === true) {
-    // 费用合计含兜底价格，快照未单列有报价的部分。
-    stats.costKind = Array.isArray(usage.models) && usage.models.length > 1 ? 'includes-unknown' : 'unknown'
-  } else if (cost) {
-    stats.costKind = 'estimate'
-    stats.cost = cost
+  if (unknown) stats.costKind = models.length > 1 ? 'includes-unknown' : 'unknown'
+  if (modelCosts.length && (models.length > 1 || !price)) {
+    stats.modelCosts = modelCosts
   }
   return stats
 }

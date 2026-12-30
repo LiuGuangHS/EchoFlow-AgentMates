@@ -1,13 +1,17 @@
 import '@testing-library/jest-dom'
 import { act, cleanup, createEvent, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 
 import { AttachmentGallery } from '@/components/chat/AttachmentGallery'
 import { collectConversationImages } from '@/components/chat/conversationImages'
 import { ImageGalleryModal } from './ImageGalleryModal'
+import { ToolResultMedia } from './ToolResultImages'
 import { browserHost } from '../../lib/desktopHost/browserHost'
 import { openLocalFileWithSystem, reportOpenFailure } from '../../lib/systemFileOpen'
 import { useSettingsStore } from '../../stores/settingsStore'
+import { useUIStore } from '../../stores/uiStore'
+import * as phone from '../../lib/phoneWorkspace'
+import type { WorkspaceEvent, WorkspaceRequest } from '../../../../src/shared/phoneWorkspace'
 import { ConversationImageGalleryContext, type GalleryImage } from '@/components/chat/conversationImageGallery'
 
 vi.mock('../../lib/systemFileOpen', () => ({
@@ -134,6 +138,139 @@ describe('ImageGalleryModal · navigation', () => {
 
     fireEvent.keyDown(document, { key: 'Escape' })
     expect(onClose).toHaveBeenCalled()
+  })
+})
+
+describe('ImageGalleryModal · phone save', () => {
+  const button = () => screen.queryByRole('button', { name: 'Download image' })
+
+  beforeEach(() => {
+    vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unexpected network request'))
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+    vi.stubGlobal('URL', class extends URL {
+      static createObjectURL = vi.fn(() => 'blob:preview')
+      static revokeObjectURL = vi.fn()
+    })
+  })
+
+  afterEach(() => {
+    try {
+      cleanup()
+      expect(fetch).not.toHaveBeenCalled()
+      expect(HTMLAnchorElement.prototype.click).not.toHaveBeenCalled()
+    } finally {
+      vi.restoreAllMocks()
+      vi.unstubAllGlobals()
+    }
+  })
+
+  async function startPhone() {
+    const requests: WorkspaceRequest[] = []
+    const workspace = new phone.PhoneWorkspace({ postMessage: data => requests.push(JSON.parse(data)) })
+    const receive = (event: WorkspaceEvent) => window.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(event) }))
+    const ready = workspace.start()
+    onTestFinished(() => { window.dispatchEvent(new Event('pagehide')) })
+    expect(requests.shift()).toEqual({ type: 'hello' })
+    receive({ type: 'welcome', name: 'Computer', remote: true, fileExport: true })
+    await ready
+    vi.spyOn(phone, 'isPhoneWorkspaceMode').mockReturnValue(true)
+    vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    vi.spyOn(phone, 'getPhoneTransport').mockReturnValue(workspace)
+    const notify = vi.spyOn(useUIStore.getState(), 'addToast').mockImplementation(() => {})
+    return { requests, receive, notify }
+  }
+
+  it.each([false, true])('keeps external URLs out of the lightbox and download action (phone %s)', (native) => {
+    const host = native ? new phone.PhoneWorkspace({ postMessage: vi.fn() }) : null
+    if (host) host.fileExport = true
+    vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(host)
+    const image = { src: 'https://images.example.test/secret.png?sig=fixture', name: 'attachment.png' }
+    render(<ImageGalleryModal open images={[image]} activeIndex={0} onClose={vi.fn()} onSelect={vi.fn()} />)
+    expect(screen.queryByRole('img')).toBeNull()
+    expect(button()).toBeNull()
+  })
+
+  it('only offers a save action for supported originals on a capable host', () => {
+    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    const view = (src: string) => (
+      <ImageGalleryModal open images={[{ src, name: 'a.png' }]} activeIndex={0} onClose={vi.fn()} onSelect={vi.fn()} />
+    )
+    const { rerender } = render(view(images[0]!.src))
+    expect(button()).not.toBeInTheDocument()
+    workspace.fileExport = true
+    rerender(view('data:image/svg+xml;base64,PHN2Zy8+'))
+    expect(button()).not.toBeInTheDocument()
+    rerender(view('blob:unavailable'))
+    expect(button()).not.toBeInTheDocument()
+    rerender(view(images[0]!.src))
+    expect(button()).toBeEnabled()
+  })
+
+  it('saves only the inline MCP capture while the signed resource link stays private', async () => {
+    const { requests, receive, notify } = await startPhone()
+    const data = 'iVBORw0KGgoB'
+    const content = [
+      { type: 'image', source: { type: 'base64', media_type: 'image/png', data } },
+      { type: 'text', text: '[Resource link: Another] https://images.example.test/other.png?sig=fixture' },
+    ]
+    render(<ToolResultMedia toolName="mcp__shots__take" content={content} isError={false} className="" />)
+    expect(screen.getByText(/Previews are unavailable in this workspace/)).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: 'Open image 1 of 1' }))
+    expect(document.body.innerHTML).not.toContain('sig=fixture')
+    expect(requests).toEqual([])
+    fireEvent.click(button()!)
+    await waitFor(() => expect(requests).toEqual([{
+      type: 'saveExport', id: 1, name: expect.stringMatching(/^agentmates-image-\d{1,16}\.png$/), data,
+    }]))
+    await act(async () => { receive({ type: 'response', id: 1, status: 200 }) })
+    expect(notify).toHaveBeenCalledExactlyOnceWith({ type: 'success', message: 'Saved to the selected folder' })
+  })
+
+  it('loads the session thumbnail over the port and stops when the full image is refused', async () => {
+    const { requests, receive, notify } = await startPhone()
+    const session = '159eed03-87d3-444a-9c26-2c5672b0bb12'
+    const active = { src: '/preview-fs/' + session + '/out/photo.png', name: 'photo.png' }
+    const path = '/api/sessions/' + session + '/media-image?path=out%2Fphoto.png'
+    render(<ImageGalleryModal open images={[active]} activeIndex={0} onClose={vi.fn()} onSelect={vi.fn()} />)
+    expect(screen.queryByRole('img')).toBeNull()
+    expect(requests.shift()).toEqual({ type: 'request', method: 'GET', image: true, path, id: 1 })
+    await act(async () => { receive({ type: 'response', id: 1, status: 200, body: 'data:image/png;base64,iVBORw0KGgoB' }) })
+    expect(await screen.findByRole('img')).toHaveAttribute('src', 'blob:preview')
+    expect(requests).toEqual([])
+    fireEvent.click(button()!)
+    expect(requests.shift()).toEqual({ type: 'request', method: 'GET', image: true, path: path + '&variant=full', id: 2 })
+    await act(async () => { receive({ type: 'response', id: 2, status: 403 }) })
+    expect(notify).toHaveBeenCalledExactlyOnceWith({ type: 'error', message: 'Could not download this image.' })
+    expect(screen.getByRole('img')).toHaveAttribute('src', 'blob:preview')
+    expect(button()).toBeEnabled()
+    expect(requests).toEqual([])
+  })
+
+  it('waits for the native receipt, ignores cancellation and lets the user retry a failure', async () => {
+    const { requests, receive, notify } = await startPhone()
+    const data = 'iVBORw0KGgoB'
+    const active = { src: 'data:image/png;base64,' + data, name: 'picked.png' }
+    render(<ImageGalleryModal open images={[...images, active]} activeIndex={1} onClose={vi.fn()} onSelect={vi.fn()} />)
+
+    for (const [index, status] of [204, 403, 500, 200].entries()) {
+      const id = index + 1
+      requests.length = 0
+      notify.mockClear()
+      fireEvent.click(button()!)
+      expect(button()).toBeDisabled()
+      fireEvent.click(button()!)
+      await waitFor(() => expect(requests).toEqual([{
+        type: 'saveExport', id, name: expect.stringMatching(/^agentmates-image-\d{1,16}\.png$/), data,
+      }]))
+      expect(notify).not.toHaveBeenCalled()
+      await act(async () => { receive({ type: 'response', id, status }) })
+      expect(button()).toBeEnabled()
+      if (status === 204) expect(notify).not.toHaveBeenCalled()
+      if (status === 403 || status === 500) expect(notify).toHaveBeenCalledWith({ type: 'error', message: 'Could not download this image.' })
+      if (status === 200) expect(notify).toHaveBeenCalledWith({ type: 'success', message: 'Saved to the selected folder' })
+      expect(requests).toHaveLength(1)
+    }
   })
 })
 

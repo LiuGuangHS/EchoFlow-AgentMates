@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { lock, withLease, type LockLease } from '../../utils/lockfile.js'
 import { ApiError } from '../middleware/errorHandler.js'
 import type { CronTask } from './cronService.js'
+import type { TaskReviewRange } from '../../shared/taskSchedule.js'
 
 export class ScheduledTaskBusyError extends ApiError {
   constructor(kind: 'task' | 'session') {
@@ -50,6 +51,7 @@ export async function withScheduledTaskExecution<T>(
 
 export type ScheduledSessionTaskInput = {
   task: CronTask
+  review?: { workDir: string; range: TaskReviewRange }
   runId: string
   occurrenceId: string
   scheduledFor: string
@@ -59,6 +61,7 @@ export type ScheduledSessionTaskInput = {
 }
 export type ScheduledSessionTaskResult = {
   status: 'completed' | 'failed' | 'timeout'
+  delivery?: 'not-sent' | 'uncertain'
   sessionId?: string
   output?: string
   error?: string

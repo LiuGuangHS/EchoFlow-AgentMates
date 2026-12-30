@@ -2,19 +2,33 @@ import * as fs from 'node:fs/promises'
 import { getEchoFlowInternalDir } from '../../utils/echoFlowConfigRoot.js'
 import * as path from 'node:path'
 import { randomBytes } from 'node:crypto'
+import { decodeJsonText, parseStoredJson } from '../../utils/jsonRead.js'
 import { PRODUCT_IDENTITY, PRODUCT_NAME, PRODUCT_REPO_URL } from '../../utils/productIdentity.generated.js'
 import { ApiError } from '../middleware/errorHandler.js'
-import { readRecoverableJsonFile } from './recoverableJsonFile.js'
+import {
+  normalizeJsonObject,
+  publishJsonFile,
+  readOptionalBytes,
+  readRecoverableJsonFile,
+  withJsonFileLease,
+} from './recoverableJsonFile.js'
 import { ensurePersistentStorageUpgraded } from './persistentStorageMigrations.js'
 import { normalizeVoicePreferences } from './voice/preferences.js'
 import { normalizeProjectAdditionalDirectories, resolveProjectDirectories, validateProjectAdditionalDirectories, type ProjectAdditionalDirectories, type ProjectDirectories } from './projectDirectories.js'
 import { DEFAULT_VOICE_PREFERENCES, type VoicePreferences } from './voice/types.js'
 import { LEGACY_UPSTREAM } from '../../shared/brandCompatibility.js'
+import {
+  MAX_EXPERTISE_PRESET_NAME_LENGTH,
+  parseExpertiseIds,
+  type ExpertisePreferences,
+  type ExpertisePreset,
+  type ExpertiseUpdate,
+} from '../../shared/expertise.js'
 
 const CURRENT_DESKTOP_UI_PREFERENCES_SCHEMA_VERSION = 7
 const MAX_PROJECT_PREFERENCE_ENTRIES = 2_000
 const MAX_PROJECT_DISPLAY_NAME_ENTRIES = 2_000
-const MAX_PROJECT_DISPLAY_NAME_KEY_LENGTH = 4_096
+const MAX_PROJECT_KEY_LENGTH = 4_096
 const MAX_PROJECT_DISPLAY_NAME_LENGTH = 80
 const MAX_PROFILE_DISPLAY_NAME_LENGTH = 80
 const MAX_PROFILE_SUBTITLE_LENGTH = 160
@@ -76,6 +90,7 @@ export type DesktopUiPreferences = {
   profile: DesktopProfilePreferences
   pet: DesktopPetPreferences
   voiceInput: DesktopVoiceInputPreferences
+  expertise?: ExpertisePreferences
   projectDisplayNames: ProjectDisplayNames
   projectAdditionalDirectories: ProjectAdditionalDirectories
   [key: string]: unknown
@@ -85,6 +100,8 @@ export type DesktopUiPreferencesReadResult = {
   preferences: DesktopUiPreferences
   exists: boolean
 }
+
+type WritableDesktopUiPreferences = DesktopUiPreferences & { expertise: ExpertisePreferences }
 
 const DEFAULT_SIDEBAR_PROJECT_PREFERENCES: SidebarProjectPreferences = {
   projectOrder: [],
@@ -123,6 +140,10 @@ function createProjectDisplayNames(): ProjectDisplayNames {
   return Object.fromEntries([]) as ProjectDisplayNames
 }
 
+function emptyExpertise(): ExpertisePreferences {
+  return { presets: [], projects: {}, defaults: [], revision: 0 }
+}
+
 function defaultPreferences(): DesktopUiPreferences {
   return {
     schemaVersion: CURRENT_DESKTOP_UI_PREFERENCES_SCHEMA_VERSION,
@@ -130,6 +151,7 @@ function defaultPreferences(): DesktopUiPreferences {
     profile: { ...DEFAULT_PROFILE_PREFERENCES },
     pet: { ...DEFAULT_PET_PREFERENCES },
     voiceInput: { ...DEFAULT_VOICE_PREFERENCES },
+    expertise: emptyExpertise(),
     projectDisplayNames: createProjectDisplayNames(),
     projectAdditionalDirectories: {},
   }
@@ -154,11 +176,79 @@ function isSessionPinId(value: unknown): value is string {
   return typeof value === 'string' && /^[a-z0-9_-][a-z0-9_.:-]{0,199}$/i.test(value)
 }
 
-function isValidProjectDisplayNameKey(value: unknown): value is string {
+function isValidProjectKey(value: unknown): value is string {
   return typeof value === 'string' &&
     value.length > 0 &&
     value.trim().length > 0 &&
-    value.length <= MAX_PROJECT_DISPLAY_NAME_KEY_LENGTH
+    value.length <= MAX_PROJECT_KEY_LENGTH
+}
+
+function isNonNegativeInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+}
+
+function expertisePresetName(value: unknown): string | undefined {
+  if (typeof value !== 'string') return
+  const name = value.trim()
+  if (name && [...name].length <= MAX_EXPERTISE_PRESET_NAME_LENGTH) return name
+}
+
+function parseExpertisePreset(value: unknown): ExpertisePreset | undefined {
+  const preset = normalizeJsonObject(value)
+  const name = expertisePresetName(preset?.name)
+  const ids = parseExpertiseIds(preset?.ids)
+  if (name && ids?.length) return { name, ids }
+}
+
+function parseExpertiseUpdate(value: unknown): ExpertiseUpdate {
+  const change = normalizeJsonObject(value)
+  switch (change?.type) {
+    case 'savePreset': {
+      const preset = parseExpertisePreset(change.preset)
+      if (preset) return { type: 'savePreset', preset }
+      break
+    }
+    case 'deletePreset': {
+      const name = expertisePresetName(change.name)
+      if (name) return { type: 'deletePreset', name }
+      break
+    }
+    case 'project': {
+      const ids = change.ids === null ? null : parseExpertiseIds(change.ids)
+      if (isValidProjectKey(change.projectKey) && ids !== undefined) {
+        return { type: 'project', projectKey: change.projectKey, ids }
+      }
+      break
+    }
+    case 'defaults': {
+      const ids = parseExpertiseIds(change.ids)
+      if (ids) return { type: 'defaults', ids }
+      break
+    }
+  }
+  throw ApiError.badRequest('Invalid expertise update')
+}
+
+function isExpertiseVersion(path: readonly (string | number)[]): boolean {
+  return path.length === 2 && path[0] === 'expertise' && (path[1] === 'schemaVersion' || path[1] === 'revision')
+}
+
+function isStoredExpertise(value: unknown): value is ExpertisePreferences {
+  const record = normalizeJsonObject(value)
+  if (!record || !isNonNegativeInteger(record.revision) || !parseExpertiseIds(record.defaults)) return false
+  if (record.schemaVersion !== undefined && record.schemaVersion !== 1) return false
+  const projects = normalizeJsonObject(record.projects)
+  if (!projects || !Array.isArray(record.presets)) return false
+  for (const [key, ids] of Object.entries(projects)) {
+    if (!isValidProjectKey(key) || !parseExpertiseIds(ids)) return false
+  }
+  const names = new Set<string>()
+  for (const item of record.presets) {
+    const preset = parseExpertisePreset(item)
+    if (!preset || item.name !== preset.name || names.has(preset.name)) return false
+    names.add(preset.name)
+  }
+  return true
 }
 
 function normalizeProjectDisplayName(value: unknown): string | null {
@@ -189,7 +279,7 @@ export function normalizeProjectDisplayNames(value: unknown): ProjectDisplayName
 
   let entryCount = 0
   for (const [projectKey, displayName] of Object.entries(value)) {
-    if (!isValidProjectDisplayNameKey(projectKey)) continue
+    if (!isValidProjectKey(projectKey)) continue
     const normalizedDisplayName = normalizeProjectDisplayName(displayName)
     if (!normalizedDisplayName) continue
 
@@ -210,9 +300,9 @@ function validateProjectDisplayNameUpdate(value: unknown): {
   }
 
   const patch = value as Record<string, unknown>
-  if (!isValidProjectDisplayNameKey(patch.projectKey)) {
+  if (!isValidProjectKey(patch.projectKey)) {
     throw ApiError.badRequest(
-      `projectKey must be a non-empty string up to ${MAX_PROJECT_DISPLAY_NAME_KEY_LENGTH} characters`,
+      `projectKey must be a non-empty string up to ${MAX_PROJECT_KEY_LENGTH} characters`,
     )
   }
   if (patch.displayName === null) {
@@ -365,19 +455,17 @@ function normalizeProjectSortBy(value: unknown): SidebarProjectPreferences['proj
 }
 
 function normalizeDesktopUiPreferences(value: unknown): DesktopUiPreferences | null {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    return null
+  const record = normalizeJsonObject(value)
+  if (!record) return null
+  const { schemaVersion = 0, expertise = emptyExpertise() } = record
+  if (!isNonNegativeInteger(schemaVersion)) {
+    throw ApiError.conflict('Invalid desktop UI preferences schema version')
   }
-
-  const record = value as Record<string, unknown>
-  const sourceSchemaVersion = record.schemaVersion
   return {
     ...record,
-    schemaVersion: typeof sourceSchemaVersion === 'number'
-      && Number.isSafeInteger(sourceSchemaVersion)
-      && sourceSchemaVersion > CURRENT_DESKTOP_UI_PREFERENCES_SCHEMA_VERSION
-      ? sourceSchemaVersion
-      : CURRENT_DESKTOP_UI_PREFERENCES_SCHEMA_VERSION,
+    schemaVersion: Math.max(schemaVersion, CURRENT_DESKTOP_UI_PREFERENCES_SCHEMA_VERSION),
+    // Only a missing section is legacy. Unsupported data must not become an editable revision zero.
+    expertise: isStoredExpertise(expertise) ? expertise : undefined,
     sidebar: normalizeSidebarProjectPreferences(record.sidebar),
     profile: normalizeProfilePreferences(record.profile),
     pet: normalizeDesktopPetPreferences(record.pet),
@@ -423,11 +511,25 @@ export class DesktopUiPreferencesService {
   }
 
   private async withWriteLock<T>(
-    filePath: string,
-    task: () => Promise<T>,
+    task: (
+      preferences: WritableDesktopUiPreferences,
+      save: (patch: Partial<DesktopUiPreferences>) => Promise<void>,
+    ) => Promise<T>,
   ): Promise<T> {
+    const filePath = this.getPreferencesPath()
     const previousWrite = DesktopUiPreferencesService.writeLocks.get(filePath) ?? Promise.resolve()
-    const nextWrite = previousWrite.catch(() => {}).then(task)
+    const nextWrite = previousWrite
+      .then(() => ensurePersistentStorageUpgraded())
+      .then(() => withJsonFileLease(filePath, async () => {
+        const { preferences, raw, stored } = await this.readWritablePreferences(filePath)
+        // A partial update must preserve values this platform cannot interpret, such as foreign paths.
+        return task(preferences, patch => this.writePreferences(filePath, raw, {
+          ...preferences,
+          ...stored,
+          schemaVersion: preferences.schemaVersion,
+          ...patch,
+        }))
+      }))
     const trackedWrite = nextWrite.then(() => {}, () => {})
 
     DesktopUiPreferencesService.writeLocks.set(filePath, trackedWrite)
@@ -441,20 +543,16 @@ export class DesktopUiPreferencesService {
     }
   }
 
-  private async writePreferences(preferences: DesktopUiPreferences): Promise<void> {
+  private async writePreferences(
+    filePath: string,
+    previous: Buffer | undefined,
+    preferences: DesktopUiPreferences,
+  ): Promise<void> {
     this.assertWritablePreferences(preferences)
-    const filePath = this.getPreferencesPath()
-    const dir = path.dirname(filePath)
-    const contents = JSON.stringify(preferences, null, 2) + '\n'
-    const tmpFile = `${filePath}.tmp.${process.pid}.${Date.now()}.${randomBytes(6).toString('hex')}`
-
-    await fs.mkdir(dir, { recursive: true })
-
     try {
-      await fs.writeFile(tmpFile, contents, 'utf-8')
-      await fs.rename(tmpFile, filePath)
+      await publishJsonFile(filePath, previous, preferences)
     } catch (error) {
-      await fs.unlink(tmpFile).catch(() => {})
+      if (error instanceof ApiError) throw error
       throw ApiError.internal(`Failed to write desktop-ui.json: ${error}`)
     }
   }
@@ -468,6 +566,7 @@ export class DesktopUiPreferencesService {
       label: LEGACY_UPSTREAM.legacyDesktopLabel,
       defaultValue: defaultPreferences(),
       normalize: normalizeDesktopUiPreferences,
+      isVersionField: isExpertiseVersion,
     })
     const existsAfterRead = await this.fileExists(filePath)
 
@@ -477,29 +576,59 @@ export class DesktopUiPreferencesService {
     }
   }
 
+  async updateExpertise(input: unknown, revision: unknown): Promise<ExpertisePreferences> {
+    if (!isNonNegativeInteger(revision)) throw ApiError.badRequest('Invalid expertise revision')
+    const change = parseExpertiseUpdate(input)
+    return this.withWriteLock(async (preferences, save) => {
+      const expertise = preferences.expertise
+      if (revision !== expertise.revision || revision === Number.MAX_SAFE_INTEGER) {
+        throw ApiError.conflict('Expertise preferences changed, reload before saving')
+      }
+
+      switch (change.type) {
+        case 'savePreset': {
+          const existing = expertise.presets.find(preset => preset.name === change.preset.name)
+          if (existing) existing.ids = change.preset.ids
+          else expertise.presets.push(change.preset)
+          break
+        }
+        case 'deletePreset':
+          expertise.presets = expertise.presets.filter(preset => preset.name !== change.name)
+          break
+        case 'project':
+          if (change.ids === null) delete expertise.projects[change.projectKey]
+          else expertise.projects = { ...expertise.projects, [change.projectKey]: change.ids }
+          break
+        case 'defaults':
+          expertise.defaults = change.ids
+          break
+      }
+      expertise.revision += 1
+      await save({ expertise })
+      return expertise
+    })
+  }
+
   async setSessionPinned(input: unknown): Promise<string[]> {
     if (!input || typeof input !== 'object' || Array.isArray(input)) throw ApiError.badRequest('Expected a pin request')
     const { sessionId, pinned } = input as Record<string, unknown>
     if (!isSessionPinId(sessionId)) throw ApiError.badRequest('Invalid sessionId')
     if (typeof pinned !== 'boolean') throw ApiError.badRequest('pinned must be a boolean')
 
-    return this.withWriteLock(this.getPreferencesPath(), async () => {
-      const preferences = await this.readWritablePreferences()
+    return this.withWriteLock(async (preferences, save) => {
       const current = preferences.sidebar.pinnedSessions ?? []
       if (current.includes(sessionId) === pinned) return current
       if (pinned && current.length >= MAX_PROJECT_PREFERENCE_ENTRIES) {
         throw ApiError.conflict('Too many pinned sessions')
       }
       const pinnedSessions = pinned ? [sessionId, ...current] : current.filter(id => id !== sessionId)
-      await this.writePreferences({ ...preferences, sidebar: { ...preferences.sidebar, pinnedSessions } })
+      await save({ ...preferences, sidebar: { ...preferences.sidebar, pinnedSessions } })
       return pinnedSessions
     })
   }
 
   async updateSidebarPreferences(sidebar: unknown): Promise<DesktopUiPreferences> {
-    const filePath = this.getPreferencesPath()
-    return this.withWriteLock(filePath, async () => {
-      const preferences = await this.readWritablePreferences()
+    return this.withWriteLock(async (preferences, save) => {
       const sidebarPatch = sidebar && typeof sidebar === 'object' && !Array.isArray(sidebar)
         ? { ...sidebar } as Record<string, unknown>
         : {}
@@ -518,15 +647,13 @@ export class DesktopUiPreferencesService {
         projectDisplayNames: normalizeProjectDisplayNames(preferences.projectDisplayNames),
       }
 
-      await this.writePreferences(nextPreferences)
+      await save(nextPreferences)
       return nextPreferences
     })
   }
 
   async updateProfilePreferences(profile: unknown): Promise<DesktopUiPreferences> {
-    const filePath = this.getPreferencesPath()
-    return this.withWriteLock(filePath, async () => {
-      const preferences = await this.readWritablePreferences()
+    return this.withWriteLock(async (preferences, save) => {
       const currentProfile = normalizeProfilePreferences(preferences.profile)
       const patch = validateProfilePreferencesPatch(profile)
       const nextProfile = normalizeProfilePreferences({
@@ -552,7 +679,7 @@ export class DesktopUiPreferencesService {
         projectDisplayNames: normalizeProjectDisplayNames(preferences.projectDisplayNames),
       }
 
-      await this.writePreferences(nextPreferences)
+      await save(nextPreferences)
       return nextPreferences
     })
   }
@@ -569,13 +696,12 @@ export class DesktopUiPreferencesService {
     const patch = value as Record<string, unknown>
     const project = await resolveProjectDirectories(patch.workDir)
     const additionalDirectories = await validateProjectAdditionalDirectories(project.mainDirectory, patch.additionalDirectories)
-    return this.withWriteLock(this.getPreferencesPath(), async () => {
-      const preferences = await this.readWritablePreferences()
+    return this.withWriteLock(async (preferences, save) => {
       const projectAdditionalDirectories = {
         ...preferences.projectAdditionalDirectories,
         [project.projectKey]: additionalDirectories,
       }
-      await this.writePreferences({ ...preferences, projectAdditionalDirectories })
+      await save({ ...preferences, projectAdditionalDirectories })
       return { ...project, additionalDirectories }
     })
   }
@@ -585,9 +711,7 @@ export class DesktopUiPreferencesService {
     displayName: string | null
   }> {
     const update = validateProjectDisplayNameUpdate(value)
-    const filePath = this.getPreferencesPath()
-    return this.withWriteLock(filePath, async () => {
-      const preferences = await this.readWritablePreferences()
+    return this.withWriteLock(async (preferences, save) => {
       const projectDisplayNames = normalizeProjectDisplayNames(preferences.projectDisplayNames)
       if (update.displayName === null) {
         delete projectDisplayNames[update.projectKey]
@@ -613,15 +737,13 @@ export class DesktopUiPreferencesService {
         projectDisplayNames,
       }
 
-      await this.writePreferences(nextPreferences)
+      await save(nextPreferences)
       return update
     })
   }
 
   async updatePetPreferences(pet: unknown): Promise<DesktopUiPreferences> {
-    const filePath = this.getPreferencesPath()
-    return this.withWriteLock(filePath, async () => {
-      const preferences = await this.readWritablePreferences()
+    return this.withWriteLock(async (preferences, save) => {
       const currentPet = normalizeDesktopPetPreferences(preferences.pet)
       const patch = pet && typeof pet === 'object' && !Array.isArray(pet)
         ? pet as Record<string, unknown>
@@ -639,15 +761,13 @@ export class DesktopUiPreferencesService {
         projectDisplayNames: normalizeProjectDisplayNames(preferences.projectDisplayNames),
       }
 
-      await this.writePreferences(nextPreferences)
+      await save(nextPreferences)
       return nextPreferences
     })
   }
 
   async updateVoiceInputPreferences(voiceInput: unknown): Promise<DesktopUiPreferences> {
-    const filePath = this.getPreferencesPath()
-    return this.withWriteLock(filePath, async () => {
-      const preferences = await this.readWritablePreferences()
+    return this.withWriteLock(async (preferences, save) => {
       const currentVoiceInput = normalizeVoicePreferences(preferences.voiceInput)
       const patch = voiceInput && typeof voiceInput === 'object' && !Array.isArray(voiceInput)
         ? voiceInput as Record<string, unknown>
@@ -665,7 +785,7 @@ export class DesktopUiPreferencesService {
         projectDisplayNames: normalizeProjectDisplayNames(preferences.projectDisplayNames),
       }
 
-      await this.writePreferences(nextPreferences)
+      await save(nextPreferences)
       return nextPreferences
     })
   }
@@ -680,9 +800,7 @@ export class DesktopUiPreferencesService {
       throw ApiError.badRequest('Avatar image is too large')
     }
 
-    const filePath = this.getPreferencesPath()
-    return this.withWriteLock(filePath, async () => {
-      const preferences = await this.readWritablePreferences()
+    return this.withWriteLock(async (preferences, save) => {
       const profileDir = this.getProfileDir()
       const avatarFile = `profile/avatar.${avatarType.extension}`
       const avatarPath = this.getProfileAvatarPath(avatarFile)
@@ -717,15 +835,13 @@ export class DesktopUiPreferencesService {
         projectDisplayNames: normalizeProjectDisplayNames(preferences.projectDisplayNames),
       }
 
-      await this.writePreferences(nextPreferences)
+      await save(nextPreferences)
       return nextPreferences
     })
   }
 
   async clearProfileAvatar(): Promise<DesktopUiPreferences> {
-    const filePath = this.getPreferencesPath()
-    return this.withWriteLock(filePath, async () => {
-      const preferences = await this.readWritablePreferences()
+    return this.withWriteLock(async (preferences, save) => {
       const profileDir = this.getProfileDir()
       await Promise.all(
         Object.values(AVATAR_CONTENT_TYPES)
@@ -745,7 +861,7 @@ export class DesktopUiPreferencesService {
         projectDisplayNames: normalizeProjectDisplayNames(preferences.projectDisplayNames),
       }
 
-      await this.writePreferences(nextPreferences)
+      await save(nextPreferences)
       return nextPreferences
     })
   }
@@ -784,15 +900,33 @@ export class DesktopUiPreferencesService {
     }
   }
 
-  private async readWritablePreferences(): Promise<DesktopUiPreferences> {
-    const { preferences } = await this.readPreferences()
+  private async readWritablePreferences(filePath: string) {
+    // Read-side recovery can quarantine a corrupt file. A mutation must never replace it with defaults.
+    const raw = await readOptionalBytes(filePath).catch(error => {
+      throw ApiError.internal(`Failed to read desktop-ui.json: ${error}`)
+    })
+    let stored: Record<string, unknown> | null = null
+    try {
+      if (raw !== undefined) {
+        stored = normalizeJsonObject(parseStoredJson(decodeJsonText(raw), { isVersionField: isExpertiseVersion }))
+      }
+    } catch {
+      throw ApiError.conflict('Invalid desktop UI preferences JSON')
+    }
+    const preferences = raw === undefined ? defaultPreferences() : normalizeDesktopUiPreferences(stored)
+    if (!preferences) throw ApiError.conflict('Invalid desktop UI preferences')
     this.assertWritablePreferences(preferences)
-    return preferences
+    return { preferences, raw, stored }
   }
 
-  private assertWritablePreferences(preferences: DesktopUiPreferences): void {
+  private assertWritablePreferences(
+    preferences: DesktopUiPreferences,
+  ): asserts preferences is WritableDesktopUiPreferences {
     if (preferences.schemaVersion > CURRENT_DESKTOP_UI_PREFERENCES_SCHEMA_VERSION) {
       throw ApiError.conflict('Newer desktop UI preferences cannot be modified')
+    }
+    if (!preferences.expertise) {
+      throw ApiError.conflict('Invalid or unsupported expertise preferences cannot be modified')
     }
   }
 }

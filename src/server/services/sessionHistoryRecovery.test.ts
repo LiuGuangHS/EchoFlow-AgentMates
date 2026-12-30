@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { SessionService } from './sessionService.js'
 import { HISTORY_SCAN_BYTES } from './boundedSessionHistory.js'
+import { hasUnknownModelCost } from '../../bootstrap/state.js'
 
 let directory: string
 let configBefore: string | undefined
@@ -24,6 +25,73 @@ afterEach(async () => {
   if (configBefore === undefined) delete process.env.CLAUDE_CONFIG_DIR
   else process.env.CLAUDE_CONFIG_DIR = configBefore
   await rm(directory, { recursive: true, force: true })
+})
+
+test('goal recovery pairs the objective with the latest team wait until continuation, completion or clear', async () => {
+  const append = async (uuid: string, output: string) => {
+    const row = {
+      type: 'system', subtype: 'local_command', uuid,
+      content: `<local-command-stdout>${output}</local-command-stdout>`,
+      timestamp: '2026-01-01T00:00:00.000Z',
+    }
+    await appendFile(file, JSON.stringify(row) + '\n')
+  }
+  const recoveredIds = async () => {
+    const recovery = await service.getSessionHistoryRecovery(id)
+    expect(recovery.completeness?.goal).toBe(true)
+    return recovery.messages.map(message => message.id)
+  }
+  await append('base', 'Goal set: ship docs')
+  await append('previous', 'Goal continuing: finish writing')
+  await append('wait', 'Goal waiting for teammates: review pending')
+  expect((await service.getSessionHistoryPage(id)).messages.map(message => message.id)).toEqual(['base', 'previous', 'wait'])
+  expect(await recoveredIds()).toEqual(['base', 'wait'])
+  await append('next', 'Goal continuing: apply feedback')
+  expect(await recoveredIds()).toEqual(['base', 'next'])
+  await append('wait-again', 'Goal waiting for teammates: final review')
+  await append('complete', 'Goal marked complete.')
+  expect(await recoveredIds()).toEqual(['base', 'complete'])
+  await append('new-base', 'Goal set: ship build')
+  await append('build', 'Goal waiting for teammates: building')
+  expect(await recoveredIds()).toEqual(['new-base', 'build'])
+  await append('clear', 'Goal cleared: ship build')
+  expect(await recoveredIds()).toEqual(['clear'])
+  await append('empty', 'No active goal.')
+  expect(await recoveredIds()).toEqual(['empty'])
+})
+
+test('goal recovery and full history ignore team wait text owned by an unrelated command', async () => {
+  const entries = [
+    '<local-command-stdout>Goal set: ship docs</local-command-stdout>',
+    '<command-name>/cost</command-name>',
+    '<local-command-stdout>Goal waiting for teammates: unrelated text</local-command-stdout>',
+    '<local-command-stdout>Goal waiting for teammates: review pending</local-command-stdout>',
+  ].map((content, index) => ({
+    type: 'system', subtype: 'local_command', uuid: `row-${index}`, content,
+    timestamp: '2026-01-01T00:00:00.000Z',
+  }))
+  await writeFile(file, entries.map(row => JSON.stringify(row)).join('\n') + '\n')
+  const expected = ['row-0', 'row-3']
+  expect((await service.getSessionMessages(id)).map(message => message.id)).toEqual(expected)
+  expect((await service.getSessionHistoryPage(id)).messages.map(message => message.id)).toEqual(expected)
+  expect((await service.getSessionHistoryRecovery(id)).messages.map(message => message.id)).toEqual(expected)
+  const latest = await service.getSessionHistoryPage(id, { limit: 1 })
+  expect(latest.messages.map(message => message.id)).toEqual(['row-3'])
+  const unrelated = await service.getSessionHistoryPage(id, { limit: 1, cursor: latest.page.nextCursor! })
+  expect(unrelated.messages).toEqual([])
+})
+
+test('preserves the command preceding a newly appended page across an unterminated final record', async () => {
+  const record = (uuid: string, content: string) => JSON.stringify({ uuid, content, type: 'system', subtype: 'local_command' })
+  await writeFile(file, record('command', '<command-name>/cost</command-name>'))
+  expect((await service.getSessionHistoryPage(id)).messages).toEqual([])
+  const output = '<local-command-stdout>Goal waiting for teammates: hold</local-command-stdout>'
+  await appendFile(file, '\n' + record('other', output))
+  expect((await service.getSessionHistoryPage(id, { limit: 1 })).messages).toEqual([])
+  await appendFile(file, '\n' + record('goal', output) + '\n')
+  const latest = await service.getSessionHistoryPage(id, { limit: 1 })
+  expect(latest.messages.map(message => message.id)).toEqual(['goal'])
+  expect((await service.getSessionHistoryPage(id, { limit: 1, cursor: latest.page.nextCursor! })).messages).toEqual([])
 })
 
 test('recovery retains goal and todo evidence outside the visible tail, including dismissal boundary and exact usage deduplication', async () => {
@@ -91,6 +159,84 @@ test('history, inspection and cold recovery agree when a provider reports only c
     model: inspection?.usage?.models[0]?.cacheCreationInputTokens,
   }).toEqual({ page: [300, 300], recovery: 300, context: 300, session: 300, model: 300 })
   expect(inspection?.usage?.totalCostUSD).toBeCloseTo(0.001725, 10)
+})
+
+test('cold inspection prices only identified models without affecting live cost state', async () => {
+  const before = hasUnknownModelCost()
+  function block(uuid: string, model?: string) {
+    return entry('assistant', uuid, [], {
+      sessionId: id, requestId: uuid,
+      message: {
+        role: 'assistant', model, id: uuid, content: [{ type: 'text', text: uuid }],
+        usage: { input_tokens: 100, output_tokens: 20 },
+      },
+    })
+  }
+  const privateModel = 'lab-claude-sonnet-4-6-custom'
+  const normal = 'claude-sonnet-4-6'
+  const rows = [block('one', privateModel), block('two', normal), block('three')]
+  await writeFile(file, rows.map(row => JSON.stringify(row)).join('\n') + '\n')
+  const inspection = await service.getInspectionTranscriptSnapshot(id)
+  expect(inspection?.usage).toMatchObject({
+    hasUnknownModelCost: true, totalInputTokens: 300, totalOutputTokens: 60, costDisplay: 'n/a',
+    models: [
+      { model: privateModel, displayName: privateModel, costDisplay: 'n/a', costUSD: 0 },
+      { model: normal, costKind: 'estimate', costDisplay: '$0.0006' },
+      { model: 'unknown', costDisplay: 'n/a', costUSD: 0 },
+    ],
+  })
+  expect(inspection?.usage?.totalCostUSD).toBeCloseTo(0.0006, 10)
+  expect(hasUnknownModelCost()).toBe(before)
+})
+
+test('cold inspection associates model-free reported costs with the original request and keeps independent estimates', async () => {
+  const normal = 'claude-sonnet-4-6'
+  const block = (requestId: string, usage: object, model?: string) =>
+    entry('assistant', crypto.randomUUID(), [], {
+      sessionId: id, requestId,
+      message: { role: 'assistant', model, id: 'reply', content: [], usage },
+    })
+  await writeFile(file, [
+    block('one', { output_tokens: 10 }, normal),
+    block('one', { cost_usd: 0.42 }),
+    block('one', { cost: 0, currency: 'CHF' }),
+    block('one', { cost: 0, currency: 'CHF' }),
+    block('two', { input_tokens: 100, output_tokens: 20 }, normal),
+    block('three', { cost_usd: 0.000007 }),
+  ].map(row => JSON.stringify(row)).join('\n') + '\n')
+  const inspection = await service.getInspectionTranscriptSnapshot(id)
+  expect(inspection?.usage).toMatchObject({
+    costKind: 'mixed', costDisplay: '0.000007 USD + 0 CHF + ~$0.0006',
+    hasUnknownModelCost: false, totalInputTokens: 100, totalOutputTokens: 30,
+    models: [
+      { model: normal, costKind: 'mixed', costDisplay: '0 CHF + ~$0.0006' },
+      { model: 'unknown', costKind: 'reported', costDisplay: '0.000007 USD' },
+    ],
+  })
+  expect(inspection?.usage?.totalCostUSD).toBeCloseTo(0.000607, 10)
+})
+
+test('cold inspection keeps the model on an empty opening block and counts anonymous receipts independently', async () => {
+  const block = (usage: object, messageId?: string, model?: string) =>
+    entry('assistant', crypto.randomUUID(), [], {
+      sessionId: id, message: { role: 'assistant', model, id: messageId, content: [], usage },
+    })
+  await writeFile(file, [
+    block({}, 'empty', 'unbilled'),
+    block({ input_tokens: 0 }, 'first', 'initial-model'),
+    block({ cost_usd: 0 }, 'first'),
+    block({ cost_usd: 0.01 }),
+    block({ cost_usd: 0.01 }),
+  ].map(row => JSON.stringify(row)).join('\n') + '\n')
+  const inspection = await service.getInspectionTranscriptSnapshot(id)
+  expect(inspection?.usage).toMatchObject({
+    costKind: 'reported', costDisplay: '0.02 USD', totalInputTokens: 0, totalOutputTokens: 0,
+  })
+  expect(inspection?.usage?.models).toHaveLength(2)
+  expect(inspection?.usage?.models).toEqual(expect.arrayContaining([
+    expect.objectContaining({ model: 'initial-model', costDisplay: '0 USD' }),
+    expect.objectContaining({ model: 'unknown', costDisplay: '0.02 USD' }),
+  ]))
 })
 
 test('session costs include advisor calls once without expanding the main model context', async () => {

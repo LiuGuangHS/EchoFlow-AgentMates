@@ -233,6 +233,45 @@ describe('content states', () => {
   })
 
   it.each([
+    ['src/note.ts', { truncated: true }],
+    ['note.md', { size: 8 }],
+  ] as const)('labels a truncated phone preview and copies only the loaded text for %s', async (path, metadata) => {
+    const content = '中😀'
+    const write = vi.spyOn(clipboard, 'copyTextToClipboard').mockResolvedValue(true)
+    const toast = vi.spyOn(useUIStore.getState(), 'addToast').mockImplementation(() => {})
+    try {
+      seedEntry(path, { previewType: 'text', content, ...metadata })
+      render(<WorkspaceFileTab sessionId={SESSION} tab={fileTab(path)} phone />)
+      const notice = screen.getByRole('status')
+      expect(notice).toBeVisible()
+      expect(notice).toHaveTextContent('Preview truncated')
+      const copy = screen.getByRole('button', { name: 'Copy (Preview)' })
+      expect(copy).toHaveClass('min-h-11')
+      expect(copy).toHaveAccessibleDescription(notice.textContent!)
+      expect(write).not.toHaveBeenCalled()
+      await act(async () => { fireEvent.click(copy) })
+      expect(write).toHaveBeenCalledExactlyOnceWith(content)
+      expect(loadFile).toHaveBeenCalledTimes(1)
+    } finally {
+      write.mockRestore()
+      toast.mockRestore()
+    }
+  })
+
+  it.each([
+    ['a complete seven-byte phone preview', true, { size: 7 }],
+    ['an explicit complete flag on the phone', true, { size: 8, truncated: false }],
+    ['a desktop preview without a flag', false, { size: 8 }],
+  ] as const)('skips the truncation notice for %s', (_, phone, metadata) => {
+    const path = 'note.md'
+    seedEntry(path, { previewType: 'text', content: '中😀', ...metadata })
+    render(<WorkspaceFileTab sessionId={SESSION} tab={fileTab(path)} phone={phone} />)
+    expect(screen.getByText('中😀')).toBeVisible()
+    expect(screen.queryByRole('status')).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Copy (Preview)' })).toBeNull()
+  })
+
+  it.each([
     ['demo/声音 #1.mp3', 'binary', 'audio'],
     ['demo/movie.mov', 'too_large', 'video'],
   ] as const)('streams %s, shows metadata and releases the player when hidden', (path, state, tag) => {

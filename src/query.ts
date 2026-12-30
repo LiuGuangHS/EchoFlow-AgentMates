@@ -1,4 +1,4 @@
-import { getAgentProfile } from './utils/agentProfile.js'
+import { getSkillSearch } from './services/skillSearch/runtime.js'
 import { isPendingSessionMessage } from './utils/sessionMessageInbox.js'
 // biome-ignore-all assist/source/organizeImports: ANT-ONLY import markers must not be reordered
 import { OpenAICodexTurnState } from './services/openaiAuth/turnState.js'
@@ -34,6 +34,7 @@ import { ImageSizeError } from './utils/imageValidation.js'
 import { ImageResizeError } from './utils/imageResizer.js'
 import { findToolByName, type ToolUseContext } from './Tool.js'
 import { asSystemPrompt, type SystemPrompt } from './utils/systemPromptType.js'
+import { isUserStartedCommand } from './types/textInputTypes.js'
 import type {
   AssistantMessage,
   AttachmentMessage,
@@ -72,9 +73,6 @@ import {
   startRelevantMemoryPrefetch,
 } from './utils/attachments.js'
 /* eslint-disable @typescript-eslint/no-require-imports */
-const skillPrefetch = feature('EXPERIMENTAL_SKILL_SEARCH')
-  ? (require('./services/skillSearch/prefetch.js') as typeof import('./services/skillSearch/prefetch.js'))
-  : null
 const jobClassifier = feature('TEMPLATES')
   ? (require('./jobs/classifier.js') as typeof import('./jobs/classifier.js'))
   : null
@@ -122,12 +120,19 @@ import {
 } from './bootstrap/state.js'
 import { createBudgetTracker, checkTokenBudget } from './query/tokenBudget.js'
 import { count } from './utils/array.js'
+import type { CacheSafeParams } from './utils/forkedAgent.js'
 
-/* eslint-disable @typescript-eslint/no-require-imports */
-const taskSummaryModule = feature('BG_SESSIONS')
-  ? (require('./utils/taskSummary.js') as typeof import('./utils/taskSummary.js'))
-  : null
-/* eslint-enable @typescript-eslint/no-require-imports */
+function taskSummaries(source: { __stubMissing: true } | {
+  shouldGenerateTaskSummary(): boolean
+  maybeGenerateTaskSummary(params: CacheSafeParams): void | Promise<void>
+}) {
+  if (
+    '__stubMissing' in source ||
+    typeof source.shouldGenerateTaskSummary !== 'function' ||
+    typeof source.maybeGenerateTaskSummary !== 'function'
+  ) return null
+  return source
+}
 
 function* yieldMissingToolResultBlocks(
   assistantMessages: AssistantMessage[],
@@ -191,6 +196,8 @@ export type QueryParams = {
   messages: Message[]
   systemPrompt: SystemPrompt
   userContext: { [k: string]: string }
+  // Explicit General owns its SDK turn even though it adds no guidance.
+  hasExpertiseSelection?: boolean
   systemContext: { [k: string]: string }
   canUseTool: CanUseToolFn
   toolUseContext: ToolUseContext
@@ -274,6 +281,7 @@ async function* queryLoop(
   const {
     systemPrompt,
     userContext,
+    hasExpertiseSelection = Boolean(userContext.expertise),
     systemContext,
     canUseTool,
     fallbackModel,
@@ -359,7 +367,8 @@ async function* queryLoop(
     // nothing in prod). Turn-0 user-input discovery still blocks in
     // userInputAttachments — that's the one signal where there's no prior
     // work to hide under.
-    const pendingSkillPrefetch = getAgentProfile() === 'lean' ? undefined : skillPrefetch?.startSkillDiscoveryPrefetch(
+    const skillPrefetch = getSkillSearch()
+    const pendingSkillPrefetch = skillPrefetch?.startSkillDiscoveryPrefetch(
       null,
       messages,
       toolUseContext,
@@ -1663,6 +1672,13 @@ async function* queryLoop(
       // Explicit desktop requests need their own SDK turn and its refreshed
       // Computer Use inventory. Do not merge them into a general-tool turn.
       if (querySource === 'sdk' && requiresComputerUse(cmd)) return false
+      // A human switch into or out of expertise belongs to the next ask().
+      // Notifications can still reach the model during this tool continuation.
+      if (
+        querySource === 'sdk' &&
+        (cmd.expertise || hasExpertiseSelection) &&
+        isUserStartedCommand(cmd)
+      ) return false
       if (isMainThread) return cmd.agentId === undefined
       // Subagents only drain task-notifications addressed to them — never
       // user prompts, even if someone stamps an agentId on one.
@@ -1774,16 +1790,14 @@ async function* queryLoop(
     // Each time we have tool results and are about to recurse, that's a turn
     const nextTurnCount = turnCount + 1
 
-    // Periodic task summary for `claude ps` — fires mid-turn so a
-    // long-running agent still refreshes what it's working on. Gated
-    // only on !agentId so every top-level conversation (REPL, SDK, HFI,
-    // remote) generates summaries; subagents/forks don't.
-    if (feature('BG_SESSIONS')) {
-      if (
-        !toolUseContext.agentId &&
-        taskSummaryModule!.shouldGenerateTaskSummary()
-      ) {
-        taskSummaryModule!.maybeGenerateTaskSummary({
+    // Refresh the top-level `ps` summary without delaying the next request.
+    // A synchronous throw or a rejection must not interrupt completed tools.
+    if (feature('BG_SESSIONS') && !toolUseContext.agentId) {
+      void (async () => {
+        const source: typeof import('./utils/taskSummary.js') = require('./utils/taskSummary.js')
+        const summary = taskSummaries(source)
+        if (!summary?.shouldGenerateTaskSummary()) return
+        await summary.maybeGenerateTaskSummary({
           systemPrompt,
           userContext,
           systemContext,
@@ -1794,7 +1808,7 @@ async function* queryLoop(
             ...toolResults,
           ],
         })
-      }
+      })().catch(logError)
     }
 
     // Check if we've reached the max turns limit

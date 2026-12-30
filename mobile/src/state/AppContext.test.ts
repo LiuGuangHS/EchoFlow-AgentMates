@@ -1,11 +1,8 @@
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
 import { test } from 'bun:test'
 
 /** Isolated process: native modules are mocked before AppContext can load them. */
 function runCase(body: string, platform: 'ios' | 'android' | 'web' = 'ios', setup = '') {
-  const directory = mkdtempSync(join(import.meta.dir, '../../.tmp-mobile-credential-recovery-'))
   const script = `
     globalThis.__DEV__ = false
     import { mock } from 'bun:test'
@@ -136,17 +133,12 @@ function runCase(body: string, platform: 'ios' | 'android' | 'web' = 'ios', setu
     assert.equal(writes.length, 0, 'recovery must not mutate metadata or secrets')
     assert.equal(metadata.get('agentmates.hosts'), expectedMetadata)
   `
-  try {
-    const path = join(directory, 'recovery.ts')
-    writeFileSync(path, script)
-    return execFileSync(process.execPath, ['--no-env-file', path], {
-      cwd: join(import.meta.dir, '../..'),
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'inherit'],
-    })
-  } finally {
-    rmSync(directory, { recursive: true, force: true })
-  }
+  return execFileSync(process.execPath, ['--no-env-file', '--no-install', '-'], {
+    cwd: new URL('../', import.meta.url),
+    input: script,
+    encoding: 'utf8',
+    stdio: ['pipe', 'pipe', 'inherit'],
+  })
 }
 
 const dutySetup = `
@@ -543,7 +535,7 @@ test('native app startup owns one automatic update watcher on Android only', () 
   runCase('assert.equal(updates, 0)')
 })
 
-test('only a standalone Android runtime with a bundled workspace enables the renderer', () => {
+test('Android enables the bundled renderer independently of the local runtime', () => {
   const bundled = 'runtime.workspaceAvailable = true'
   runCase(`
     assert.equal(context.value.workspaceAvailable, true)
@@ -553,7 +545,30 @@ test('only a standalone Android runtime with a bundled workspace enables the ren
   const fallback = 'assert.ok(!context.value.workspaceAvailable)'
   runCase(fallback, 'android')
   runCase(fallback, 'android', 'runtime.workspaceAvailable = false')
-  runCase(fallback, 'android', bundled + '; runtime.available = false')
+  runCase(fallback, 'android', 'runtime.available = false')
+  runCase(`
+    assert.equal(context.value.workspaceAvailable, true)
+    assert.equal(context.value.startPhone, undefined)
+    assert.equal(context.value.registry.selectedId, hostA.id)
+    assert.equal(launches, 0)
+    const page = context.value.drafts.workspace.bind(hostA.id)
+    await page.load()
+    page.update({ type: 'preference', key: 'agentmates-locale', value: 'en' })
+    await flush()
+    assert.equal(JSON.parse(saved.get('@ui')).preferences['agentmates-locale'], 'en')
+  `, 'android', `
+    runtime.available = false
+    runtime.workspaceAvailable = true
+    const saved = new Map()
+    runtime.getWorkspaceItem = async key => saved.get(key) ?? null
+    runtime.setWorkspaceItem = async (key, value) => { saved.set(key, value) }
+  `)
+  runCase(`
+    assert.equal(context.value.workspaceAvailable, true)
+    assert.equal(context.value.startPhone, undefined)
+    assert.ok(!context.value.registry.selectedId)
+    assert.equal(launches, 0)
+  `, 'android', bundled + '; runtime.available = false; metadata.clear(); secrets.clear()')
   runCase(fallback, 'ios', bundled)
   runCase(fallback, 'web', bundled)
 })
@@ -862,6 +877,60 @@ test('the Android workspace uses private app storage and reports an unavailable 
     runtime.setWorkspaceItem = async (key, value) => {
       if (key === hostA.id) throw new Error('out of space')
       saved.set(key, value)
+    }
+  `)
+})
+
+test('removing a device retires native editors and pending turns before workspace deletion settles', () => {
+  runCase(`
+    const { parkComposer, parkedComposer } = require('../src/ui/chat/queue')
+    const { taskDraftStore } = require('../src/ui/newtask/taskDraft')
+    const { sessionHistory } = require('../src/core/historyCache')
+    const { putPendingTask, peekPendingTask } = require('../src/core/pendingTask')
+    module.pushRegistrations.removeHost = (_id, _client, removeLocal) => removeLocal()
+    module.pushTokens.forget = async () => {}
+    const { drafts, remove } = context.value
+    const key = hostA.id + ':session'
+    const editor = taskDraftStore(drafts, hostA.id)
+    const other = taskDraftStore(drafts, hostB.id)
+    const first = editor.load('/project')
+    const second = other.load('/project')
+    editor.setRequestId(first.key, 'create-a')
+    other.setRequestId(second.key, 'create-b')
+    const history = sessionHistory.store(hostA.id, 'session')
+    history.write({ messages: [] })
+    drafts.set(key, 'old text')
+    parkComposer(key, { attachments: [], team: true })
+    putPendingTask(hostA.id, 'session', { content: 'waiting', attachments: [] })
+    const page = drafts.workspace.bind(hostA.id)
+    const removal = remove(hostA.id)
+    await deleting.promise
+    assert.equal(page.current(), false)
+    assert.equal(page.signal.aborted, true)
+    if (!editor.owner.aborted) drafts.set(key, 'late cleanup')
+    assert.equal(drafts.get(key), undefined)
+    assert.equal(editor.current(first), false)
+    assert.equal(editor.requestId(first.key), undefined)
+    assert.equal(parkedComposer(key), undefined)
+    assert.equal(peekPendingTask(hostA.id, 'session'), undefined)
+    assert.equal(history.read(), undefined)
+    assert.equal(other.current(second), true)
+    assert.equal(other.requestId(second.key), 'create-b')
+    finish.reject(Error('storage unavailable'))
+    await removal
+    assert.deepEqual(alerts.map(alert => alert[0]), ['电脑已移除'])
+    expectedMetadata = JSON.stringify({ version: 1, hosts: [hostB], selectedId: hostB.id })
+    assert.deepEqual(writes.splice(0).map(([action]) => action), ['secret-remove', 'secret-remove', 'metadata-set'])
+  `, 'android', `
+    const deleting = Promise.withResolvers()
+    const finish = Promise.withResolvers()
+    runtime.workspaceAvailable = true
+    runtime.getWorkspaceItem = async () => null
+    runtime.setWorkspaceItem = (key, value) => {
+      assert.equal(key, hostA.id)
+      assert.equal(value, null)
+      deleting.resolve()
+      return finish.promise
     }
   `)
 })

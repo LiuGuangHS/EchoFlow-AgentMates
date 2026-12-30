@@ -88,6 +88,40 @@ async function sourceHash(path: string): Promise<string> {
 }
 
 describe('session projector', () => {
+  it('preserves receipts written by a future parser during backfill and forced activity repair', async () => {
+    const root = await createTempDir('future-usage')
+    const candidate = await createCandidate({
+      root, projectPath: '-repo', sessionId: 'future',
+      content: line({
+        type: 'assistant', timestamp: '2026-01-01T01:00:00Z',
+        message: { id: 'reply', role: 'assistant', content: [], model: 'external', usage: { cost_usd: 0 } },
+      }),
+    })
+    const database = openLocalIndexDatabase({ path: join(root, 'index.sqlite') })
+    const index = createSessionIndex(database)
+    try {
+      const next = createSessionProjector({
+        database, index, scope: root, parserVersion: SESSION_SUMMARY_PARSER_VERSION + 1,
+      })
+      await next.projectSource(candidate)
+      const receipts = JSON.stringify([{ futureReceipt: { amount: '0.00', unit: 'XYZ' } }])
+      database.write(db => db.run('UPDATE activity_sessions SET usage_claims = ?', receipts))
+      const source = index.getSource(candidate.path)
+      const activity = index.getActivitySource(candidate.path)
+      const current = createSessionProjector({ database, index, scope: root })
+      await expect(current.projectSource(candidate)).rejects.toMatchObject({ code: 'LOCAL_INDEX_SCHEMA_UNSUPPORTED' })
+      await expect(current.projectActivitySource(candidate, { forceRebuild: true }))
+        .rejects.toMatchObject({ code: 'LOCAL_INDEX_SCHEMA_UNSUPPORTED' })
+      expect(index.getSource(candidate.path)).toEqual(source)
+      expect(index.getActivitySource(candidate.path)).toEqual(activity)
+      expect(database.read(db => db.get<{ usage_claims: string }>(
+        'SELECT usage_claims FROM activity_sessions WHERE transcript_path = ?', candidate.path,
+      ))?.usage_claims).toBe(receipts)
+    } finally {
+      database.close()
+    }
+  })
+
   it('rebuilds parser 16 roleless summaries and locators, including streamed tool records', async () => {
     const root = await createTempDir('missing-role')
     const database = openLocalIndexDatabase({ path: join(root, 'index.sqlite') })

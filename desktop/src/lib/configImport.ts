@@ -1,5 +1,6 @@
 import type { ShareableConfig, ShareableProvider } from '../types/configShare'
 import type { CreateProviderInput, SavedProvider } from '../types/provider'
+import { withoutClientIdentityOption } from '../../../src/shared/modelApiFormats'
 
 export type ConfigImportResult = { imported: number; skipped: number; skippedNames: string[] }
 
@@ -19,7 +20,7 @@ export function providerToCreateInput(provider: ShareableProvider, apiKey = ''):
     toolSearchEnabled: provider.toolSearchEnabled,
     disableExperimentalBetas: provider.disableExperimentalBetas,
     supportsNestedToolResultMedia: provider.supportsNestedToolResultMedia,
-    requestCompatibility: provider.requestCompatibility,
+    requestCompatibility: withoutClientIdentityOption(provider.requestCompatibility),
     imageGeneration: provider.imageGeneration,
     notes: provider.notes,
   }

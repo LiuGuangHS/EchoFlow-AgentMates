@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createSandboxedTestEnvironment } from '../scripts/pr/test-environment.js'
 import type { SDKAPIRetryMessage, SDKMessage } from './entrypoints/agentSdkTypes.js'
+import type { QueryEngineConfig } from './QueryEngine.js'
 
 const home = mkdtempSync(join(tmpdir(), 'query-session-message-'))
 const originalEnv = { ...process.env }
@@ -44,12 +45,13 @@ const { QueryEngine } = await import('./QueryEngine.js')
 const { getDefaultAppState } = await import('./state/AppStateStore.js')
 const { createSessionMessageInbox, sessionMessageUuid } = await import('./utils/sessionMessageInbox.js')
 
-function engine() {
+function engine(options: Pick<QueryEngineConfig, 'replayUserMessages' | 'requiredComputerUse'> = {}) {
   let state = getDefaultAppState()
   return new QueryEngine({ cwd: home, tools: [], commands: [], mcpClients: [], agents: [], readFileCache: new Map() as any,
     customSystemPrompt: 'fixture', userSpecifiedModel: 'claude-sonnet-4-5', thinkingConfig: { type: 'disabled' },
     canUseTool: async () => ({ behavior: 'allow', updatedInput: {} }),
     getAppState: () => state, setAppState: update => { state = update(state) },
+    ...options,
   })
 }
 async function untilFlush() {
@@ -129,6 +131,28 @@ test('a prompt without an origin stays the human\'s own input', async () => {
     expect(user).toBeDefined()
     expect(user.origin).toBeUndefined()
   } finally { await iterator.return() }
+})
+
+test('a desktop turn rejected before querying preserves its expertise in history and replay', async () => {
+  const expertise = { version: 1 as const, ids: ['research' as const, 'writing' as const] }
+  const content = 'Use Computer Use to inspect the source.'
+  const request = engine({
+    requiredComputerUse: { unavailableMessage: 'Desktop tools unavailable' },
+    replayUserMessages: true,
+  }).submitMessage(content, { expertise })
+  try {
+    const first = request.next()
+    await untilFlush()
+    releaseFlush!()
+    expect((await first).value).toMatchObject({ type: 'user', isReplay: true, message: { content }, expertise })
+    expect(writes[0]).toMatchObject({ type: 'user', message: { content }, expertise })
+    expect(writes[1]).not.toHaveProperty('expertise')
+    expect((await request.next()).value).toMatchObject({ type: 'result', is_error: true, errors: ['Desktop tools unavailable'] })
+    expect(inputOptions).toBeUndefined()
+  } finally {
+    releaseFlush?.()
+    await request.return()
+  }
 })
 
 test('busy peer attachments persist their stable ID before consumption acknowledgement', async () => {

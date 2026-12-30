@@ -10,8 +10,8 @@ import { streamSessionMetadata } from './sessionMetadataReader.js'
 import { ApiError } from '../middleware/errorHandler.js'
 
 /** `hidden` marks an unowned sidechain record that a root-only view must not show. */
-type Context = { owner?: string; hidden: boolean }
-type Cache = { database: Database; directory?: string; identity: string; size: number; mtime: string; offset: number; fingerprint?: string }
+type Context = { owner?: string; hidden: boolean; skipGoalOutput?: true }
+type Cache = { database: Database; directory?: string; identity: string; size: number; mtime: string; offset: number; fingerprint?: string; skipGoalOutput?: boolean }
 type Flight = { promise: Promise<void>; controller: AbortController; users: number }
 const cache = new Map<string, Cache>()
 const flights = new Map<string, Flight>()
@@ -50,6 +50,7 @@ export async function readHistoryContexts(options: {
   signal?: AbortSignal
   includeUnownedSidechains?: boolean
   agentToolId: (entry: Record<string, unknown>) => string | undefined
+  observeLocalCommand?: (entry: Record<string, unknown>, context: { skipOutput: boolean }) => void
 }): Promise<{ contexts: Map<number, Context>; scannedBytes: number }> {
   if (options.signal?.aborted) throw options.signal.reason ?? new DOMException('Aborted', 'AbortError')
   const [dev, ino, size, mtime] = options.sourceVersion.split(':')
@@ -101,7 +102,7 @@ export async function readHistoryContexts(options: {
       let database: Database | undefined
       try {
         database = new Database(directory ? join(directory, 'context.sqlite') : ':memory:')
-        database.exec('PRAGMA journal_mode=OFF; PRAGMA cache_size=-512; PRAGMA temp_store=MEMORY; CREATE TABLE parents (id TEXT PRIMARY KEY, chain TEXT); CREATE TABLE context (offset INTEGER PRIMARY KEY, owner TEXT, unowned_sidechain INTEGER)')
+        database.exec('PRAGMA journal_mode=OFF; PRAGMA cache_size=-512; PRAGMA temp_store=MEMORY; CREATE TABLE parents (id TEXT PRIMARY KEY, chain TEXT); CREATE TABLE context (offset INTEGER PRIMARY KEY, owner TEXT, unowned_sidechain INTEGER, skip_goal_output INTEGER)')
         state = { database, directory, identity, size: 0, mtime: '', offset: 0 }
         cache.set(options.filePath, state)
       } catch (error) {
@@ -116,12 +117,13 @@ export async function readHistoryContexts(options: {
     if (state.size >= targetSize) return
     const getParent = state.database.query('SELECT chain FROM parents WHERE id = ?')
     const saveParent = state.database.query('INSERT OR REPLACE INTO parents VALUES (?, ?)')
-    const saveContext = state.database.query('INSERT OR REPLACE INTO context VALUES (?, ?, ?)')
+    const saveContext = state.database.query('INSERT OR REPLACE INTO context VALUES (?, ?, ?, ?)')
     const originalOffset = state.offset
+    const command = { skipOutput: state.skipGoalOutput ?? false }
     try {
       const fingerprint = await sourceAnchors(options.filePath, targetSize, signal)
       state.database.exec('BEGIN')
-      const result = await streamSessionMetadata(options.filePath, (entry, _completeLine, offset) => {
+      const result = await streamSessionMetadata(options.filePath, (entry, completeLine, offset) => {
         const inherited = typeof entry.parentUuid === 'string' ? (getParent.get(entry.parentUuid) as { chain?: string } | null)?.chain : undefined
         const explicit = typeof entry.parent_tool_use_id === 'string' && entry.parent_tool_use_id ? entry.parent_tool_use_id : undefined
         const owner = explicit ?? (entry.isSidechain === true ? inherited : undefined)
@@ -129,7 +131,10 @@ export async function readHistoryContexts(options: {
         if (typeof entry.uuid === 'string') saveParent.run(entry.uuid, chain ?? null)
         // Root-only ownership filtering: a dedicated child transcript legitimately
         // lacks its parent's Agent call, so the flag is kept per record.
-        saveContext.run(offset, owner ?? null, entry.isSidechain === true && !owner ? 1 : 0)
+        saveContext.run(offset, owner ?? null, entry.isSidechain === true && !owner ? 1 : 0, command.skipOutput ? 1 : 0)
+        // A page may start between a command and its output. A partial EOF
+        // record will be read again when the writer appends its newline.
+        if (completeLine) options.observeLocalCommand?.(entry, command)
       }, signal, { startOffset: originalOffset, endOffset: targetSize })
       if (fingerprint !== await sourceAnchors(options.filePath, targetSize, signal)) throw new ApiError(409, 'History was rewritten during context scan', 'HISTORY_CHANGED')
       state.database.exec('COMMIT')
@@ -137,6 +142,7 @@ export async function readHistoryContexts(options: {
       state.size = targetSize
       state.mtime = mtime!
       state.offset = result.nextOffset
+      state.skipGoalOutput = command.skipOutput
       scannedBytes += result.scannedBytes
     } catch (error) {
       try { state.database.exec('ROLLBACK') } catch { /* Validation may fail before BEGIN. */ }
@@ -184,12 +190,16 @@ export async function readHistoryContexts(options: {
     })
   }
   const state = cache.get(options.filePath)!
-  const query = state.database.query('SELECT owner, unowned_sidechain FROM context WHERE offset = ?')
+  const query = state.database.query('SELECT owner, unowned_sidechain, skip_goal_output FROM context WHERE offset = ?')
   const contexts = new Map<number, Context>()
   for (const offset of options.offsets) {
-    const row = query.get(offset) as { owner: string | null; unowned_sidechain: number } | null
+    const row = query.get(offset) as { owner: string | null; unowned_sidechain: number; skip_goal_output: number } | null
     if (!row) throw new ApiError(409, 'History context is unavailable; reload the page', 'HISTORY_CHANGED')
-    contexts.set(offset, { owner: row.owner ?? undefined, hidden: !options.includeUnownedSidechains && row.unowned_sidechain === 1 })
+    contexts.set(offset, {
+      owner: row.owner ?? undefined,
+      hidden: !options.includeUnownedSidechains && row.unowned_sidechain === 1,
+      ...(row.skip_goal_output === 1 && { skipGoalOutput: true }),
+    })
   }
   return { contexts, scannedBytes }
 }

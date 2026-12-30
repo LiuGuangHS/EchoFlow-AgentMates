@@ -63,6 +63,63 @@ describe('scheduled task snapshots with a writer that ignores the lease', () => 
     return Promise.all(names.map(name => fs.readFile(join(directory, name))))
   }
 
+  test('precise task extensions survive migration and a later edit', async () => {
+    const raw = JSON.stringify({ tasks: [task], future: 'large' }).replace('"large"', '9007199254740993')
+      .replace('"extra":true', '"extra":9007199254740995')
+    await writeFile(file, raw)
+    await ensurePersistentStorageUpgraded()
+    await service.updateTask(task.id, { prompt: 'edited' })
+    const saved = await fs.readFile(file, 'utf8')
+    expect(JSON.parse(saved).tasks[0].prompt).toBe('edited')
+    expect(saved).toContain('9007199254740993')
+    expect(saved).toContain('9007199254740995')
+    expect(await backups()).toEqual([Buffer.from(raw)])
+  })
+
+  test('precise task extensions reject a duplicate schema before migration or edit', async () => {
+    const raw = '{"schemaVersion":2,"schemaVersion":1,"tasks":[' + JSON.stringify(task) + ']}'
+    await writeFile(file, raw)
+    await expect(service.updateTask(task.id, { prompt: 'edited' })).rejects.toThrow()
+    expect(await fs.readFile(file, 'utf8')).toBe(raw)
+    expect(await backups()).toEqual([])
+  })
+
+  const versioned = JSON.stringify({ schemaVersion: 1, tasks: [task] })
+  test.each([
+    ['escaped duplicate task ID', versioned.replace('"id":', '"\\u0069d":"other","id":'), 'Duplicate JSON key'],
+    ['rounded schema version', versioned.replace('"schemaVersion":1', '"schemaVersion":1.0000000000000001'), 'Rounded JSON version'],
+    ['rounded task revision', versioned.replace('"revision":1', '"revision":1.0000000000000001'), 'Rounded JSON version'],
+  ])('task snapshots reject %s before edit and migration', async (_name, raw, reason) => {
+    const original = Buffer.from(raw)
+    await writeFile(file, original)
+    await expect(service.updateTask(task.id, { prompt: 'edited' }, { expectedRevision: 1 })).rejects.toThrow(reason)
+    const report = await ensurePersistentStorageUpgraded()
+    expect(report.failures).toEqual([expect.stringContaining(reason)])
+    expect(report.migratedEntries).not.toContain(tasks)
+    expect(await fs.readFile(file)).toEqual(original)
+    expect(await backups()).toEqual([])
+  })
+
+  test('precise task extensions follow the surviving ID after deleting a UTF-16LE task', async () => {
+    const raw = JSON.stringify({
+      schemaVersion: 1,
+      tasks: [
+        { ...task, extra: { revision: 'first' } },
+        { ...task, id: 'two', extra: { revision: 'second' } },
+      ],
+    }).replace('"revision":1,', '"revision":0.10e1,')
+      .replace('"first"', '1.00000000000000001')
+      .replace('"second"', '1.00000000000000002')
+    await writeFile(file, Buffer.from('\uFEFF' + raw, 'utf16le'))
+    await service.deleteTask(task.id, { expectedRevision: 1 })
+    await service.updateTask('two', { prompt: 'edited' }, { expectedRevision: 1 })
+    const saved = await fs.readFile(file, 'utf8')
+    expect(JSON.parse(saved).tasks).toEqual([expect.objectContaining({ id: 'two', revision: 2, prompt: 'edited' })])
+    expect(saved).toContain('1.00000000000000002')
+    expect(saved).not.toContain('1.00000000000000001')
+    expect(await backups()).toEqual([])
+  })
+
   test('startup migration rejects an edit made after the original read', async () => {
     await writeFile(file, legacy)
     const updated = Buffer.from(JSON.stringify({ tasks: [task], extension: 'updated' }))

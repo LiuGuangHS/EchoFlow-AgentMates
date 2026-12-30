@@ -9,8 +9,15 @@
  * PUT  /api/effort          — 设置 Effort 等级
  */
 
+import { join } from 'node:path'
 import { SettingsService } from '../services/settingsService.js'
 import { ProviderService } from '../services/providerService.js'
+import { getEchoFlowConfigDir, getEchoFlowInternalDir } from '../services/echoFlowConfigRoot.js'
+import { ensureSettingsFileUpgraded } from '../services/persistentStorageMigrations.js'
+import { assertProviderSettingsReady } from '../services/providerSettingsCommit.js'
+import {
+  assertJsonFileUnchanged, readOptionalBytes, replaceSnapshot, withJsonFileLease,
+} from '../services/recoverableJsonFile.js'
 import type { SavedProvider } from '../types/provider.js'
 import { ApiError, errorResponse } from '../middleware/errorHandler.js'
 import { hasSavedModelCatalog, type ApiRequestContext } from '../remoteBrowserPolicy.js'
@@ -542,8 +549,7 @@ async function handleCurrentModel(req: Request): Promise<Response> {
       throw ApiError.badRequest('Missing or invalid "modelId" in request body')
     }
 
-    const { activeId } = await providerService.listProviders()
-    await providerService.setCurrentModel(modelId, activeId)
+    await providerService.setCurrentModel(modelId, expectedProviderId(body))
     return Response.json({ ok: true, model: modelId })
   }
 
@@ -568,7 +574,9 @@ async function handleEffort(req: Request): Promise<Response> {
         `Invalid effort level: "${level}". Valid levels: ${EFFORT_LEVELS.join(', ')}`,
       )
     }
-    await settingsService.updateUserSettings({ effort: level })
+    const target = expectedProviderId(body)
+    if (target === undefined) await settingsService.updateUserSettings({ effort: level })
+    else await saveBoundEffort(level, target)
     return Response.json({ ok: true, level })
   }
 
@@ -576,6 +584,42 @@ async function handleEffort(req: Request): Promise<Response> {
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
+
+// Effort stays in user settings. Serialize with activation, and recheck the
+// index at publication since older writers may ignore the activation lease.
+async function saveBoundEffort(level: string, target: string | null) {
+  const root = getEchoFlowConfigDir()
+  const index = join(getEchoFlowInternalDir(root), 'providers.json')
+  await ensureSettingsFileUpgraded('providers.json')
+  let committed = false
+  try {
+    await withJsonFileLease(index + '.active', async () => {
+      const previous = await readOptionalBytes(index)
+      const { activeId } = await providerService.listProviders()
+      if (activeId !== target) throw ApiError.conflict('The active provider changed. Select the model again.')
+      await settingsService.updateUserSettings({ effort: level }, async update => {
+        await replaceSnapshot(update, undefined, async () => {
+          if (getEchoFlowConfigDir() !== root) throw ApiError.conflict('Provider storage changed. Reload before retrying.')
+          await assertProviderSettingsReady(root)
+          await assertJsonFileUnchanged(index, previous)
+        })
+        committed = true
+      })
+    })
+  } catch (error) {
+    if (!committed) throw error
+    console.warn('[provider] The effort selection committed, but releasing a storage lease failed.')
+  }
+}
+
+// Omitted by older clients. An explicit null binds the Claude / standalone target.
+function expectedProviderId(body: Record<string, unknown>): string | null | undefined {
+  const id = body.expectedProviderId
+  if (id === undefined) return undefined
+  if (id === null) return null
+  if (typeof id !== 'string' || !id.trim()) throw ApiError.badRequest('Invalid "expectedProviderId" in request body')
+  return id
+}
 
 async function parseJsonBody(req: Request): Promise<Record<string, unknown>> {
   try {

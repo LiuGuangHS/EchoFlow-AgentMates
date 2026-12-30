@@ -12,6 +12,7 @@
  */
 
 import { z } from 'zod/v4'
+import { isReviewBranch, isReviewCommit } from '../../shared/taskSchedule.js'
 import { isMobileSidecar } from '../../utils/desktopBundledCli.js'
 import { validateUuid } from '../../utils/uuid.js'
 import { resolveMobileProject } from '../services/mobileProject.js'
@@ -31,6 +32,11 @@ const taskMutationSchema = scheduledTaskEditableSchema.extend({
   permissionMode: z.string().max(100).optional(), model: z.string().max(200).optional(),
   providerId: z.string().max(200).nullable().optional(), folderPath: z.string().max(4096).optional(),
   useWorktree: z.boolean().optional(),
+  review: z.strictObject({
+    branch: z.string().trim().refine(isReviewBranch),
+    startAfter: z.string().trim().toLowerCase().refine(isReviewCommit).optional(),
+  }).nullable().optional(),
+  reviewResetRunId: z.string().min(1).max(200).optional(),
   notification: z.strictObject({ enabled: z.boolean(), channels: z.array(z.enum(['desktop', 'telegram', 'feishu'])).max(3) }).optional(),
   expectedRevision: z.number().int().positive().optional(),
 })
@@ -128,7 +134,8 @@ export async function handleScheduledTasksApi(
       if (ids.length > 1 || (ids.length === 1 && !validateUuid(ids[0]))) {
         throw ApiError.badRequest('Expected a single UUID for requestId')
       }
-      const { expectedRevision: _revision, ...body } = await parseJsonBody(req)
+      const { expectedRevision: _revision, reviewResetRunId, ...body } = await parseJsonBody(req)
+      if (reviewResetRunId !== undefined) throw ApiError.badRequest('Review progress can only be reset on an existing task')
       if (!body.prompt) throw ApiError.badRequest('prompt is required')
       if (isMobileSidecar()) await validateMobileTask(body)
       const task = await cronService.createTask({ ...body, prompt: body.prompt }, { requestId: ids[0] })
@@ -151,8 +158,8 @@ export async function handleScheduledTasksApi(
 
     // ── PUT /api/scheduled-tasks/:id ──────────────────────────────────────
     if (method === 'PUT' && taskId && !subResource) {
-      const { expectedRevision, ...body } = await parseJsonBody(req)
-      const task = await cronService.updateTask(taskId, body, { expectedRevision })
+      const { expectedRevision, reviewResetRunId, ...body } = await parseJsonBody(req)
+      const task = await cronService.updateTask(taskId, body, { expectedRevision, reviewResetRunId })
       if (isMobileSidecar() && body.enabled) cronScheduler.start()
       return Response.json({ task })
     }
@@ -176,6 +183,7 @@ export async function handleScheduledTasksApi(
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
 async function validateMobileTask(task: z.infer<typeof taskMutationSchema>) {
+  if (task.review) throw ApiError.badRequest('Git review requires a desktop session')
   if (!task.execution || !task.schedule) throw ApiError.badRequest('请选择执行会话和时间')
   if (task.execution.kind === 'session') {
     const id = validateUuid(task.execution.targetSessionId)
@@ -215,6 +223,8 @@ async function parseJsonBody(req: Request): Promise<z.infer<typeof taskMutationS
   if (!parsed.success) throw ApiError.badRequest(parsed.error.issues.map(issue => `${issue.path.join('.')}: ${issue.message}`).join('; ').slice(0, 2000))
   const body = parsed.data
   if (isMobileSidecar()) {
+    if (body.review !== undefined || body.reviewResetRunId !== undefined)
+      throw ApiError.badRequest('Git review requires a desktop session')
     if (body.useWorktree || body.permissionMode !== undefined || body.notification?.enabled ||
         (body.notificationPolicy && body.notificationPolicy !== 'none'))
       throw ApiError.badRequest('本机任务沿用会话权限，不支持工作树和电脑通知')

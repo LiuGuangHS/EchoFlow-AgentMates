@@ -16,12 +16,11 @@ import {
   formatPermissionRequest,
   splitMessage,
 } from '../common/format.js'
-import {
-  formatPermissionInstructions,
-  parsePermissionCommand,
-} from '../common/permission.js'
+import { formatPermissionInstructions } from '../common/permission.js'
 import { SessionStore, SessionStoreError, type SessionEntry } from '../common/session-store.js'
-import { formatImPermissionSubmissionNotice, submitImPermissionDecision, syncImPermissionState } from '../common/permission-sync.js'
+import {
+  captureImPermissionCommands, formatImPermissionSubmissionNotice, submitImPermissionDecision, syncImPermissionState,
+} from '../common/permission-sync.js'
 import { SessionSelectionController } from '../common/session-selection.js'
 import { createAdapterClient } from '../common/adapter-client.js'
 import {
@@ -1049,6 +1048,7 @@ async function routeUserMessage(
   const stop = !hasAttachments && (text === '/stop' || text === '停止')
     ? prepareStop(bridge, sessionStore, chatId) : undefined
   const video = stop && videoJobs.get(chatId)
+  const permissionDecision = hasAttachments ? null : captureImPermissionCommands(pendingPermissions.get(chatId))(text)
   let startVideo: (() => void) | undefined
   await enqueueWechat(chatId, async () => {
     if (!isAllowedUser('wechat', chatId)) return
@@ -1094,7 +1094,6 @@ async function routeUserMessage(
       await sendText(chatId, sent ? '已清空当前会话上下文。' : '无法发送 /clear，请先发送 /new 重新连接会话。')
       return
     }
-    const permissionDecision = !hasAttachments ? parsePermissionCommand(text, pendingPermissions.get(chatId)) : null
     if (permissionDecision) {
       const result = submitImPermissionDecision(
         chatId, permissionDecision, pendingPermissions.get(chatId), submittingPermissions, bridge,

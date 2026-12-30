@@ -1,10 +1,19 @@
 import type { z } from 'zod/v4'
 import type { ModelUsageSchema } from '../entrypoints/sdk/coreSchemas.js'
-import { cacheCreationTokens, usageCount as count, validUsageCount } from '../services/api/emptyUsage.js'
+import {
+  cacheCreationTokens,
+  reportedCost,
+  usageCount as count,
+  validCostAmount,
+  validUsageCount,
+  type ReportedCost,
+} from '../services/api/emptyUsage.js'
 import {
   getPromptLengthCosts,
   knownModelCosts,
   normalizePricingModelId,
+  validReportedCosts,
+  type CostTotals,
   type ModelCosts,
 } from './modelCost.js'
 
@@ -34,6 +43,9 @@ export type PricedTokens = {
 }
 
 export type TranscriptUsage = {
+  cost?: unknown
+  cost_usd?: unknown
+  currency?: unknown
   input_tokens?: number
   output_tokens?: number
   cache_read_input_tokens?: number
@@ -51,8 +63,10 @@ export type TranscriptUsage = {
 
 export { validUsageCount }
 
-function pricedTokens(usage: TranscriptUsage): PricedTokens {
+function pricedTokens(usage: TranscriptUsage): PricedTokens & { cost?: ReportedCost } {
+  const cost = reportedCost(usage)
   return {
+    ...(cost && { cost }),
     inputTokens: count(usage.input_tokens),
     outputTokens: count(usage.output_tokens),
     cacheReadInputTokens: count(usage.cache_read_input_tokens),
@@ -244,14 +258,21 @@ export function usageRecordKey(
  * the reply's running figure, so tiered pricing can be applied to the whole reply and billed as
  * `cost(total) - cost(previous)` instead of pricing each fragment as a tiny prompt.
  */
+type RequestUsage = Required<PricedTokens> & {
+  cost?: ReportedCost
+  model?: string
+  speed?: string
+  receipt?: { source: string; time: number }
+}
+
 export type UsageIncrement = {
-  previous: Required<PricedTokens> | null
-  total: Required<PricedTokens>
+  previous: RequestUsage | null
+  total: RequestUsage
   delta: Required<PricedTokens>
   isEmpty: boolean
 }
 
-export type UsageLedger = Map<string, Required<PricedTokens>>
+export type UsageLedger = Map<string, RequestUsage>
 
 // Missing request ids still deduplicate blocks inside one file, but do not establish
 // that an agent copied the same API request from another transcript.
@@ -260,11 +281,108 @@ export function sharedUsageKey(identity: UsageRecordIdentity, suffix = ''): stri
   return usageRecordKey(identity, suffix)
 }
 
+/** The final cost of one request, in the original unit. No budget fallback or conversion. */
+export function requestCosts(model: string, tokens: UsageIncrement['total'], speed?: string): CostTotals {
+  if (tokens.cost) {
+    const { amount, currency } = tokens.cost
+    return { costUSD: currency === 'USD' ? amount : 0, reportedCosts: { [currency]: amount } }
+  }
+  const costUSD = estimateCostUSD(model, tokens, speed ?? tokens.speed)
+  return costUSD === null ? { costUSD: 0, costUnavailable: true } : { costUSD }
+}
+
 export function usageIncrementCost(model: string, increment: UsageIncrement, speed?: string): number {
-  const total = estimateCostUSD(model, increment.total, speed)
-  if (total === null) return 0
-  const previous = increment.previous ? estimateCostUSD(model, increment.previous, speed) : 0
-  return total - (previous ?? 0)
+  const { previous, total } = increment
+  return requestCosts(model, total, speed).costUSD -
+    (previous ? requestCosts(model, previous, previous.speed ?? speed).costUSD : 0)
+}
+
+// Daily projections and v11 caches retain their token estimates. Only the
+// part covered by final provider receipts is replaced at the range boundary.
+export function usageIncrementEstimate(model: string, { total, previous }: UsageIncrement): number {
+  return (estimateCostUSD(model, total, total.speed) ?? 0) -
+    (previous ? estimateCostUSD(model, previous, previous.speed) ?? 0 : 0)
+}
+
+export type ReceiptCoverage = Record<string, {
+  reportedCosts: Record<string, number>
+  estimateUSD: number
+  units: number
+}>
+
+export function usageUnits(tokens: PricedTokens): number {
+  return tokens.inputTokens + tokens.outputTokens + tokens.cacheReadInputTokens +
+    tokens.cacheCreationInputTokens + (tokens.webSearchRequests ?? 0)
+}
+
+// A ledger replaces its snapshot on each block. Follow that identity so
+// unrelated transcripts reusing an ID, and unkeyed legacy rows, stay distinct.
+export function createReceiptCoverage() {
+  const baseline = new WeakMap<RequestUsage, RequestUsage>()
+  const paid = new Map<RequestUsage, RequestUsage | undefined>()
+  function observe({ previous, total }: UsageIncrement, inRange: boolean) {
+    if (!inRange && (!previous || baseline.get(previous) === previous)) {
+      baseline.set(total, total)
+      return
+    }
+    const before = previous ? baseline.get(previous) : undefined
+    if (before) baseline.set(total, before)
+    if (!total.cost) return
+    if (previous) paid.delete(previous)
+    paid.set(total, before)
+  }
+
+  function finish(): ReceiptCoverage | undefined {
+    if (!paid.size) return
+    const result: ReceiptCoverage = Object.create(null)
+    for (const [total, before] of paid) {
+      const model = total.model ?? 'unknown'
+      const { amount, currency } = total.cost!
+      const covered: ReceiptCoverage[string] = result[model] ??= { reportedCosts: {}, estimateUSD: 0, units: 0 }
+      // An unchanged receipt from before a bounded range is already accounted
+      // for. Further token updates on that request still have no extra charge.
+      if (before?.cost?.currency !== currency || before?.cost?.amount !== amount) {
+        covered.reportedCosts[currency] = (covered.reportedCosts[currency] ?? 0) + amount
+      }
+      covered.estimateUSD += (estimateCostUSD(model, total, total.speed) ?? 0) -
+        (before ? estimateCostUSD(model, before, before.speed) ?? 0 : 0)
+      covered.units += usageUnits(total) - (before ? usageUnits(before) : 0)
+    }
+    paid.clear()
+    return result
+  }
+  return { observe, finish }
+}
+
+export function applyReceiptCoverage(models: Record<string, ModelUsage>, families: Iterable<ReceiptCoverage>): void {
+  const coveredUnits = new Map<string, number>()
+  for (const family of families) {
+    for (const [model, covered] of Object.entries(family)) {
+      const usage = models[model]
+      if (!Object.hasOwn(models, model) || !usage) continue
+      coveredUnits.set(model, (coveredUnits.get(model) ?? 0) + covered.units)
+      usage.costUSD -= covered.estimateUSD
+      for (const [currency, amount] of Object.entries(covered.reportedCosts)) {
+        const amounts: Record<string, number> = usage.reportedCosts ??= {}
+        amounts[currency] = (amounts[currency] ?? 0) + amount
+      }
+    }
+  }
+  for (const [model, units] of coveredUnits) {
+    const usage = models[model]!
+    const estimate = units >= usageUnits(usage) ? 0 : Math.max(0, usage.costUSD)
+    if (usage.reportedCosts && estimate > 0) usage.estimatedCostUSD = estimate
+    usage.costUSD = estimate + (usage.reportedCosts?.USD ?? 0)
+    if (!validCostAmount(usage.costUSD) || (usage.reportedCosts && !validReportedCosts(usage.reportedCosts))) {
+      usage.costUnavailable = true
+    } else if (!resolveModelCosts(model)) {
+      if (units < usageUnits(usage)) usage.costUnavailable = true
+      else if (!usage.reportedCosts) usage.costUnavailable = false
+    }
+  }
+  // A receipt-only placeholder can acquire a model from a later block.
+  const unknown = models.unknown
+  if (coveredUnits.size && unknown && !unknown.reportedCosts && !usageUnits(unknown)) delete models.unknown
 }
 
 function withWebSearch(tokens: PricedTokens): Required<PricedTokens> {
@@ -274,11 +392,13 @@ function withWebSearch(tokens: PricedTokens): Required<PricedTokens> {
 export function claimUsageIncrement(
   ledger: UsageLedger,
   key: string | null,
-  current: PricedTokens,
+  current: PricedTokens & { cost?: ReportedCost },
+  report?: { model: string; speed?: string },
+  receipt?: { source: string; time: number },
 ): UsageIncrement {
   const next = withWebSearch(current)
   const previous = key === null ? undefined : ledger.get(key)
-  const total: Required<PricedTokens> = previous
+  const total: RequestUsage = previous
     ? {
         inputTokens: Math.max(previous.inputTokens, next.inputTokens),
         outputTokens: Math.max(previous.outputTokens, next.outputTokens),
@@ -290,7 +410,19 @@ export function claimUsageIncrement(
         webSearchRequests: Math.max(previous.webSearchRequests, next.webSearchRequests),
       }
     : next
-  if (key !== null) ledger.set(key, total)
+  // A usage-only tail can correct the bill even when no counter increases.
+  // Keep the complete last receipt, including zero, and the original model.
+  // A worker can contain an older copy of a parent's receipt. Within one
+  // transcript append order wins, across copies prefer the newer timestamp.
+  const copied = receipt && previous?.receipt && receipt.source !== previous.receipt.source &&
+    receipt.time <= previous.receipt.time
+  const cost = copied ? previous?.cost : current.cost ?? previous?.cost
+  if (cost) total.cost = cost
+  if (receipt || previous?.receipt) total.receipt = copied ? previous?.receipt : receipt ?? previous?.receipt
+  if (report) {
+    total.model = previous?.model && previous.model !== 'unknown' ? previous.model : report.model
+    total.speed = report.speed ?? previous?.speed
+  }
   const base = previous ?? withWebSearch({
     inputTokens: 0,
     outputTokens: 0,
@@ -305,11 +437,17 @@ export function claimUsageIncrement(
     webSearchRequests: total.webSearchRequests - base.webSearchRequests,
   }
   const isEmpty =
+    cost?.currency === previous?.cost?.currency &&
+    cost?.amount === previous?.cost?.amount &&
     delta.inputTokens === 0 &&
     delta.outputTokens === 0 &&
     delta.cacheReadInputTokens === 0 &&
     delta.cacheCreationInputTokens === 0 &&
     delta.webSearchRequests === 0
+  // The index coalesces identical blocks. Repeats must not advance the
+  // receipt timestamp relative to a correction in a different transcript.
+  if (isEmpty && previous?.receipt) total.receipt = previous.receipt
+  if (key !== null) ledger.set(key, total)
   return { previous: previous ?? null, total, delta, isEmpty }
 }
 

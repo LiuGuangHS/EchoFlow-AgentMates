@@ -46,6 +46,7 @@ type Props = {
   useWorktree: boolean
   onUseWorktreeChange: (enabled: boolean) => void
   onLaunchReadyChange?: (ready: boolean) => void
+  onProjectKeyChange?: (projectKey: string) => void
   disabled?: boolean
   /**
    * `toolbar` sits inside the composer's control row and shares its 36px
@@ -188,6 +189,7 @@ export const RepositoryLaunchControls = forwardRef<RepositoryLaunchControlsHandl
   useWorktree,
   onUseWorktreeChange,
   onLaunchReadyChange,
+  onProjectKeyChange,
   disabled = false,
   placement = 'outside',
   visible = true,
@@ -773,6 +775,9 @@ export const RepositoryLaunchControls = forwardRef<RepositoryLaunchControlsHandl
   const projectKey = contextSourceWorkDir === workDir && context
     ? (context.repoRoot || context.workDir)
     : workDir
+  useEffect(() => {
+    if (isLaunchReady) onProjectKeyChange?.(projectKey)
+  }, [isLaunchReady, projectKey, onProjectKeyChange])
   const displayName = useProjectDisplayName(projectKey)
   const repoLabel = displayName || context?.repoName || basename(context?.repoRoot) || basename(workDir)
   const selectedBranchName = isGitReady ? (selectedBranch?.name ?? null) : null

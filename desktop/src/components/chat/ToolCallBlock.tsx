@@ -1,5 +1,5 @@
 import { MAX_PREVIEW_CHARS, previewHead } from './toolTextPreview'
-import { sanitizeShellOutput, stripAnsi } from '@/lib/shellOutput'
+import { isShellTool, sanitizeShellOutput, stripAnsi } from '@/lib/shellOutput'
 import { SessionToolLinks, SESSION_TOOL_NAMES } from '@/components/chat/SessionToolLinks'
 import { memo, useMemo, useState, type ReactNode } from 'react'
 import { useToolDisclosure } from '@/components/chat/useToolDisclosure'
@@ -36,13 +36,12 @@ import { Spinner } from '@/components/ui/Spinner'
 import { Badge } from '@/components/ui/Badge'
 import { Button } from '@/components/ui/Button'
 import { DetailCopyButton, DetailToggle } from '@/components/chat/ChatDetailActions'
-import { toolResultImagesFor } from '@/lib/toolResultContent'
 import { buildPartialToolInputPreview } from '@/lib/toolInputPreview'
 import { useTranslation } from '../../i18n'
 import type { TranslationKey } from '../../i18n'
 import { InlineImageGallery } from './InlineImageGallery'
 import { extractTextContent } from './ToolResultBlock'
-import { ToolResultImages } from './ToolResultImages'
+import { ToolResultMedia } from './ToolResultImages'
 import { ImageGenerationBlock } from './ImageGenerationBlock'
 import { isImageGenerationToolName } from './imageGenerationTools'
 import { ViewInTrajectoryButton } from '../trajectory/TrajectoryLinkContext'
@@ -102,12 +101,7 @@ type Props = {
 const WRITER_PREVIEW_MAX_LINES = 120
 const SEARCH_RESULT_MAX_ROWS = 200
 
-/**
- * Shell-style tools whose stdout is echoed back into the terminal block (#1149).
- * `PowerShell` mirrors `Bash` on Windows — both carry a `command` input and
- * produce plain-text output, so they share one rendering path.
- */
-const SHELL_TOOL_NAMES = new Set(['Bash', 'PowerShell'])
+export { isShellTool }
 
 /**
  * Shell input keys already echoed by the terminal block itself: `command` shows
@@ -119,10 +113,6 @@ const SHELL_ECHOED_INPUT_KEYS = new Set(['command', 'description'])
 const SHELL_OUTPUT_COLLAPSED_LINES = 12
 
 const SEARCH_TOOL_NAMES = new Set(['Grep', 'Glob'])
-
-export function isShellTool(toolName: string): boolean {
-  return SHELL_TOOL_NAMES.has(toolName)
-}
 
 /**
  * The CLI never sends an empty tool_result: `isToolResultContentEmpty` in
@@ -218,11 +208,6 @@ export const ToolCallBlock = memo(function ToolCallBlock({ toolName, input, resu
           : (running || Boolean(pendingSummary))
             ? 'running'
             : 'idle'
-  // The text extractors below skip image blocks; this is what gives them a thumbnail.
-  const toolImages = useMemo(
-    () => toolResultImagesFor({ toolName, input, content: result?.content }),
-    [input, result?.content, toolName],
-  )
   const durationSummary = typeof durationMs === 'number' && durationMs >= 0 && result
     ? formatDuration(durationMs)
     : ''
@@ -387,11 +372,12 @@ export const ToolCallBlock = memo(function ToolCallBlock({ toolName, input, resu
     </>
   )
 
-  const imageStrip = toolImages.images.length > 0 || toolImages.dropped > 0 ? (
-    <ToolResultImages
-      images={toolImages.images}
-      omitted={toolImages.dropped}
-      originalPath={toolImages.originalPath}
+  const imageStrip = result ? (
+    <ToolResultMedia
+      key={disclosureKey ?? toolUseId}
+      input={input}
+      content={result.content}
+      isError={result.isError}
       toolName={toolName}
       // Row: under the text column, where the expanded details also start.
       className={isRow ? 'pb-1.5 pl-[30px] pt-0.5' : 'px-3 pb-3'}

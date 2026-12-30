@@ -12,7 +12,7 @@ type QueryEvent = ReturnType<typeof query> extends AsyncIterable<infer Event> ? 
  * can repeat or be absent on a terminal EOF.
  */
 export class QueryUsage {
-  private completed = normalizeUsage(undefined)
+  private completed?: NonNullableUsage
   private stream?: NonNullableUsage
   private pending?: Readonly<NonNullableUsage>
   private fallback = false
@@ -20,10 +20,10 @@ export class QueryUsage {
   constructor(private readonly source: 'sdk' | 'fork') {}
 
   get total(): NonNullableUsage {
-    if (!this.pending) return this.completed
+    if (!this.pending) return this.completed ?? normalizeUsage(undefined)
     // Reconcile each request before adding it to the previous ones. Keep the
     // stream raw so a later duration update can replace an earlier estimate.
-    return accumulateUsage(this.completed, {
+    return accumulateUsage(this.completed ?? EMPTY_USAGE, {
       ...this.pending,
       cache_creation_input_tokens: cacheCreationTokens(this.pending),
     })
@@ -41,16 +41,18 @@ export class QueryUsage {
       message.type === 'stream_request_start' ||
       (message.type === 'system' && message.subtype === 'streaming_fallback')
     ) {
-      this.completed = this.total
+      if (this.pending) this.completed = this.total
       this.pending = undefined
       this.stream = undefined
       this.fallback = message.type === 'system' && message.cause !== 'stream_retry'
     } else if (message.type === 'stream_event') {
       const { event } = message
       if (event?.type === 'message_start') {
-        // As in claude.ts, wait for a delta before counting the stream.
+        // Opening counters are provisional until the first delta, but a
+        // provider may already have supplied a complete receipt.
         if (!this.stream) this.pending = undefined
         this.stream = updateUsage(this.stream ?? EMPTY_USAGE, event.message?.usage)
+        if (this.stream.cost) this.pending = this.stream
       } else if (event?.type === 'message_delta') {
         this.stream = updateUsage(this.stream ?? EMPTY_USAGE, event.usage)
         this.pending = this.stream

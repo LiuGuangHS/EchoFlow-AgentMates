@@ -8,6 +8,7 @@ import {
   ThemeValidationError,
   type ThemeManifest,
 } from '@/api/themes'
+import { downloadBlob } from '@/lib/downloadBlob'
 import { inspectOfficeZip } from '@/lib/workspace/officeZipGuard'
 
 const imageFormats = new Set(['png', 'jpeg', 'webp'])
@@ -93,15 +94,12 @@ export function encodeThemePack(theme: ThemeManifest) {
 
 export function downloadTheme(theme: ThemeManifest) {
   const bytes = encodeThemePack(theme)
-  const url = URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: 'application/zip' }))
-  try {
-    const link = document.createElement('a')
-    link.href = url
-    link.download = theme.name.replace(/[\\/:*?"<>|]/g, '-') + '.echoflow-skin.zip'
-    link.click()
-  } finally {
-    URL.revokeObjectURL(url)
-  }
+  const stem = theme.name.replace(/[\\/:*?"<>|\x00-\x1f\x7f]/g, '-')
+  const suffix = '.echoflow-skin.zip'
+  // Keep the compound suffix intact when Android adds a numbered copy.
+  const { read } = new TextEncoder().encodeInto(stem, new Uint8Array(255 - 8 - suffix.length))
+  const name = stem.slice(0, read) + suffix
+  return downloadBlob(name, new Blob([new Uint8Array(bytes)], { type: 'application/zip' }))
 }
 
 export async function readThemeFile(file: File, kind?: 'wallpaper' | 'mascot', draft?: ThemeManifest | null) {

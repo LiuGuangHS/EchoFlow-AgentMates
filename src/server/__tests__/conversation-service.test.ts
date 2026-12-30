@@ -221,6 +221,30 @@ describe('ConversationService', () => {
     return session
   }
 
+  test('expertise reaches only the requested bundled standard CLI user frame', async () => {
+    const service = new ConversationService()
+    const sent: string[] = []
+    const session = installNetworkTestSession(service, 'expertise-turn', sent)
+    const expertise = { version: 1, ids: ['research', 'coding'] } as const
+    const options = { expertise: { version: expertise.version, ids: [...expertise.ids] } }
+    Object.assign(session, { cliRuntime: { cliRuntimeId: 'bundled' } })
+    const first = service.sendMessage('expertise-turn', 'Study', undefined, options)
+    options.expertise.ids.pop()
+    expect(await first).toBe(true)
+    expect(await service.sendMessage('expertise-turn', 'Plain')).toBe(true)
+    const frames = sent.map(line => JSON.parse(line)).filter(frame => frame.type === 'user')
+    expect(frames).toHaveLength(2)
+    expect(frames[0].expertise).toEqual(expertise)
+    expect(frames[1]).not.toHaveProperty('expertise')
+    await expect(service.sendMessage('expertise-turn', 'Synthetic', undefined, { ...options, synthetic: true }))
+      .rejects.toThrow('Expertise')
+    for (const extra of [{ lean: true }, { lean: false, teamWorker: true }, { teamWorker: false, cliRuntime: { cliRuntimeId: 'installed' } }]) {
+      Object.assign(session, extra)
+      await expect(service.sendMessage('expertise-turn', 'Unsupported', undefined, options)).rejects.toThrow('Expertise')
+    }
+    expect(sent.map(line => JSON.parse(line)).filter(frame => frame.type === 'user')).toHaveLength(2)
+  })
+
   test('keeps inherited provider env when no desktop provider config exists', async () => {
     const service = new ConversationService() as any
     const env = (await service.buildChildEnv('D:\\workspace\\code\\myself_code\\cc-haha')) as Record<string, string>
@@ -408,11 +432,18 @@ describe('ConversationService', () => {
     )
 
     const service = new ConversationService() as any
-    const env = (await service.buildChildEnv('D:\\workspace\\code\\myself_code\\cc-haha')) as Record<string, string>
-
-    expect(env.ANTHROPIC_AUTH_TOKEN).toBeUndefined()
-    expect(env.ANTHROPIC_BASE_URL).toBeUndefined()
-    expect(env.ANTHROPIC_MODEL).toBeUndefined()
+    const previous = process.env.CLAUDE_CODE_PROVIDER_CLIENT_IDENTITY
+    process.env.CLAUDE_CODE_PROVIDER_CLIENT_IDENTITY = 'omit'
+    try {
+      const env = (await service.buildChildEnv('D:\\workspace\\code\\myself_code\\cc-haha')) as Record<string, string>
+      expect(env.ANTHROPIC_AUTH_TOKEN).toBeUndefined()
+      expect(env.ANTHROPIC_BASE_URL).toBeUndefined()
+      expect(env.ANTHROPIC_MODEL).toBeUndefined()
+      expect(env.CLAUDE_CODE_PROVIDER_CLIENT_IDENTITY).toBeUndefined()
+    } finally {
+      if (previous === undefined) delete process.env.CLAUDE_CODE_PROVIDER_CLIENT_IDENTITY
+      else process.env.CLAUDE_CODE_PROVIDER_CLIENT_IDENTITY = previous
+    }
   })
 
   for (const entrypoint of ['sdk-cli', 'claude-desktop']) {

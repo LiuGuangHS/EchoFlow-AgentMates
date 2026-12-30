@@ -8,8 +8,12 @@
 const MAX_ENTRIES = 4096
 const store = new Map<string, boolean>()
 
-export function getDisclosure(key: string): boolean | undefined {
-  return store.get(key)
+export function disclosureKeyFor(scope: string | null | undefined, ...parts: string[]) {
+  return scope ? JSON.stringify([scope, ...parts]) : undefined
+}
+
+export function getDisclosure(key: string | undefined): boolean | undefined {
+  return key === undefined ? undefined : store.get(key)
 }
 
 export function setDisclosure(key: string, open: boolean) {

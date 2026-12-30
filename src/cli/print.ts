@@ -417,6 +417,9 @@ import { sleep } from '../utils/sleep.js'
 import { isExtractModeActive } from '../memdir/paths.js'
 import { proactiveModule, PROACTIVE_UNAVAILABLE } from '../proactive/runtime.js'
 import { readLegacyProductEnv } from '../shared/brandCompatibility.js'
+import { parseExpertiseSelection } from '../shared/expertise.js'
+import { getSessionBridgeConfig } from '../tools/SessionCollaborationTool/bridge.js'
+import { isMobileSidecar } from '../utils/desktopBundledCli.js'
 
 // Dead code elimination: conditional imports
 /* eslint-disable @typescript-eslint/no-require-imports */
@@ -697,6 +700,38 @@ export function partitionBatchSegments(batch: readonly QueuedCommand[]): PromptS
   return segments
 }
 
+// Capture the desktop launch identity before the SDK can send environment updates.
+function desktopExpertiseSession(sdkUrl: string | undefined): string | undefined {
+  const sessionId = readLegacyProductEnv('SESSION_ID')
+  if (!sessionId || sessionId !== getSessionId() || getAgentProfile() !== 'standard' ||
+      readLegacyProductEnv('TRANSCRIPT_ENTRYPOINT') !== 'claude-desktop' ||
+      readLegacyProductEnv('TEAM_WORKER') === '1' || isMobileSidecar() ||
+      process.env.CLAUDE_CODE_ENVIRONMENT_KIND === 'bridge' || isEnvTruthy(process.env.CLAUDE_CODE_REMOTE) ||
+      getIsRemoteMode()) return
+
+  // A local pipe has no URL. A network stream must be the desktop's own loopback socket.
+  if (!sdkUrl) return sessionId
+  try {
+    const bridge = getSessionBridgeConfig()
+    if (bridge && sdkUrl === `ws://${new URL(bridge.endpoint).host}/sdk/${sessionId}?token=${bridge.token}`) {
+      return sessionId
+    }
+  } catch {
+    // A non-local or invalid endpoint cannot own a desktop selection.
+    return
+  }
+}
+
+function promptExpertise(message: SDKUserMessage | SDKUserMessageReplay, sessionId: string | undefined) {
+  if (!message.expertise || !sessionId || sessionId !== getSessionId() ||
+      (message.session_id && message.session_id !== sessionId)) return
+  if (message.isSynthetic || message.isReplay || message.parent_tool_use_id !== null ||
+      message.tool_use_result !== undefined) return
+  const content = message.message.content
+  if (Array.isArray(content) && content.some(block => block.type === 'tool_result')) return
+  return parseExpertiseSelection(message.expertise)
+}
+
 /**
  * Whether `next` can be batched into the same ask() call as `head`. Only
  * prompt-mode commands batch, and only when the workload tag matches (so the
@@ -714,6 +749,8 @@ export function canBatchWith(
     !isPendingSessionMessage(head.uuid) &&
     !isPendingSessionMessage(next.uuid) &&
     !head.ultracode && !next.ultracode &&
+    // Even an explicit return to General owns a separate prompt and replay.
+    !head.expertise && !next.expertise &&
     next.workload === head.workload &&
     next.isMeta === head.isMeta &&
     !requiresComputerUse(head) &&
@@ -1344,6 +1381,7 @@ function runHeadlessStreaming(
     jsonSchema: Record<string, unknown> | undefined
     permissionPromptToolName: string | undefined
     hostPermissionPromptAvailable?: boolean
+    sdkUrl?: string
     allowedTools: string[] | undefined
     computerUse?: boolean
     thinkingConfig: ThinkingConfig | undefined
@@ -1366,6 +1404,7 @@ function runHeadlessStreaming(
   turnInterruptionState?: TurnInterruptionState,
   inboxHistoryPath?: string,
 ): AsyncIterable<StdoutMessage> {
+  const expertiseSessionId = desktopExpertiseSession(options.sdkUrl)
   let running = false
   let runPhase:
     | 'draining_commands'
@@ -2595,6 +2634,7 @@ function runHeadlessStreaming(
               prompt: input,
               promptUuid: cmd.uuid,
               onInputStart,
+              expertise: userStartedTurn && turnSession === expertiseSessionId ? cmd.expertise : undefined,
               isMeta: cmd.isMeta,
               isSynthetic: cmd.isSynthetic,
               skipSlashCommands: cmd.skipSlashCommands,
@@ -4825,6 +4865,7 @@ function runHeadlessStreaming(
       // The user speaking again ends a host pause: mail held since then reaches
       // the lead after this turn, alongside whatever the user now wants.
       leadMailboxPoll.held = false
+      const expertise = promptExpertise(message, expertiseSessionId)
       enqueue({
         mode: 'prompt' as const,
         // file_attachments rides the protobuf catchall from the web composer.
@@ -4835,6 +4876,7 @@ function runHeadlessStreaming(
         uuid: message.uuid ?? (message.isSynthetic ? randomUUID() : undefined),
         priority: message.priority,
         ...(message.isSynthetic ? { isSynthetic: true } : {}),
+        ...(expertise && { expertise }),
         ...(readLegacyProductEnv('SESSION_ID') && !message.isSynthetic && message.ultracode === true
           ? { ultracode: true } : {}),
       })

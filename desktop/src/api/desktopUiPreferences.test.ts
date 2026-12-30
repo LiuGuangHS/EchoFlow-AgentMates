@@ -36,6 +36,31 @@ describe('desktopUiPreferencesApi', () => {
     vi.restoreAllMocks()
   })
 
+  it('sends the project key and revision with one expertise change and surfaces conflicts', async () => {
+    setBaseUrl('http://127.0.0.1:49237')
+    const projectKey = 'c:/代码 space/repo'
+    const change = { type: 'project' as const, projectKey, ids: [] }
+    const expertise = {
+      presets: [], projects: { [projectKey]: [] }, defaults: ['research'], revision: 3,
+      futureField: { enabled: true },
+    }
+    const fetchMock = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(Response.json({ ok: true, expertise }))
+      .mockResolvedValueOnce(Response.json({ error: 'CONFLICT', message: 'Expertise changed' }, { status: 409 }))
+      .mockImplementation(async () => new Response(null, { status: 204 }))
+
+    await expect(desktopUiPreferencesApi.updateExpertise(change, 2)).resolves.toEqual({ ok: true, expertise })
+    await expect(desktopUiPreferencesApi.updateExpertise({ ...change, ids: null }, 2)).rejects.toMatchObject({ status: 409 })
+    const endpoint = 'http://127.0.0.1:49237/api/desktop-ui/preferences/expertise'
+    expect(fetchMock).toHaveBeenNthCalledWith(1, endpoint, expect.objectContaining({
+      method: 'PUT', body: JSON.stringify({ change, revision: 2 }),
+    }))
+    expect(fetchMock).toHaveBeenNthCalledWith(2, endpoint, expect.objectContaining({
+      method: 'PUT', body: JSON.stringify({ change: { ...change, ids: null }, revision: 2 }),
+    }))
+    expect(fetchMock.mock.calls.filter(([url]) => url === endpoint)).toHaveLength(2)
+  })
+
   it('saves server-owned directory configuration and encodes space, Unicode and Windows paths when reloading', async () => {
     setBaseUrl('http://127.0.0.1:49237')
     const project = { projectKey: 'C:\\代码 space', mainDirectory: 'C:\\代码 space', additionalDirectories: ['C:\\数据 files'] }

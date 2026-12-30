@@ -89,6 +89,15 @@ describe('AttachmentGallery', () => {
     )
   })
 
+  it('wraps unbroken review notes inside a narrow attachment card', () => {
+    const note = 'CUSTOMER_CODE_'.repeat(20)
+    const view = render(<AttachmentGallery variant="composer" attachments={[{
+      id: 'comment', type: 'file', name: 'cart.ts', diffSide: 'old', lineStart: 11, note,
+    }]} />)
+    expect(view.getByText(note)).toHaveClass('[overflow-wrap:anywhere]')
+    expect(view.getByTestId('diff-comment-card')).toHaveClass('min-w-[min(240px,100%)]')
+  })
+
   it('renders a compact quote preview for selected workspace text', () => {
     render(
       <AttachmentGallery

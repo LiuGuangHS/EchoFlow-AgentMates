@@ -118,6 +118,10 @@ const CONTAINERS: Record<string, Classification> = {
     kind: 'self-managed',
     reason: 'Timer registry: every scheduling site clears its own entry when the timer fires or is cancelled.',
   },
+  sessionRewinds: {
+    kind: 'self-managed',
+    reason: 'withSessionRewind reserves the session until its finally block, including while the old CLI is cleaned up.',
+  },
   sessionClearInProgress: {
     kind: 'self-managed',
     reason: 'Re-entrancy guard added and removed around one awaited block.',

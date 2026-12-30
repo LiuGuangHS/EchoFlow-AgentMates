@@ -18,17 +18,18 @@ const lan: Host = { ...remote, auth: 'lan', url: 'http://192.168.1.2:3456' }
 const tab = {
   hostId: 'local', sessionId: 'session', turnId: 'turn', messageId: 'msg', runId: 'run', tabId: 'a+b',
   action: 'open', driver: 'system', state: 'active', revision: 1, sequence: 1, timestamp: 10,
-}
+} as const
 const target = { runId: 'run', tabId: 'a+b' }
 
 function viewer(host: Host, token = credential) {
+  const drafts = new Drafts()
   const sockets: SocketLike[] = []
   const sent: string[] = []
   const events: WorkspaceEvent[] = []
   const views: (WorkspaceBrowser | undefined)[] = []
   const bridge = createWorkspaceBridge({
     client: new ApiClient(host, token, { fetch: async () => { throw Error('Unexpected request') } }),
-    credential: token, drafts: new Drafts(),
+    credential: token, drafts,
     post(event) { events.push(event) },
     showBrowser(view) { views.push(view) },
     socketFactory() {
@@ -55,7 +56,7 @@ function viewer(host: Host, token = credential) {
       return data
     }
   }
-  return { ...bridge, send, connect, sockets, sent, events, views }
+  return { ...bridge, send, connect, sockets, sent, events, views, drafts }
 }
 
 test.each([lan, remote])('the paired viewer consumes only its existing session socket ($auth)', host => {
@@ -85,7 +86,7 @@ test.each([lan, remote])('the paired viewer consumes only its existing session s
     })
     other([{ ...tab, sessionId: 'other' }])
     expect(page.views).toHaveLength(1)
-    const closed = { ...tab, state: 'closed', action: 'close', sequence: 2, revision: 2 }
+    const closed = { ...tab, state: 'closed', action: 'close', sequence: 2, revision: 2 } as const
     publish([closed])
     expect(page.views.at(-1)?.tabs).toEqual([closed])
     page.dismissBrowser()
@@ -97,6 +98,25 @@ test.each([lan, remote])('the paired viewer consumes only its existing session s
     expect(page.views.at(-1)).toMatchObject({ sessionId: 'session', tabs: [], ready: true })
     expect(page.views.at(-1)?.initialKey).toBeUndefined()
     expect(page.sockets).toHaveLength(2)
+    expect(page.sent).toEqual([])
+  } finally {
+    page.dispose()
+  }
+})
+
+test('rebinding closes the native viewer and drops frames from the previous device', () => {
+  const page = viewer(remote)
+  try {
+    const publish = page.connect(1)
+    publish([tab])
+    page.send({ type: 'browser', id: 1, target })
+    expect(page.views.at(-1)?.ready).toBe(true)
+    const count = page.events.length
+    page.drafts.workspace.bind(phoneId)
+    publish([tab])
+    page.send({ type: 'browser', id: 1, target })
+    expect(page.views.at(-1)).toBeUndefined()
+    expect(page.events).toHaveLength(count)
     expect(page.sent).toEqual([])
   } finally {
     page.dispose()

@@ -660,6 +660,35 @@ describe('WebSocket goal command events', () => {
     ])
   })
 
+  it('forwards the standalone team wait from the /goal pre-turn gate through the socket', () => {
+    const message = 'Goal waiting for teammates: reviewers are still writing'
+    const frame = {
+      type: 'system',
+      subtype: 'local_command_output',
+      content: `<local-command-stdout>${message}</local-command-stdout>`,
+    }
+    const shouldForward = createCurrentTurnLocalCommandForwarder(parseSlashCommand('/goal ship docs'))
+    expect(shouldForward(frame)).toBe(true)
+    expect(shouldForward({ ...frame, content: 'unrelated' })).toBe(false)
+    expect(createCurrentTurnLocalCommandForwarder(parseSlashCommand('/cost'))(frame)).toBe(false)
+    const event = {
+      type: 'system_notification',
+      subtype: 'goal_event',
+      message,
+      data: { action: 'status', status: 'waiting_team', message },
+    } as const
+    expect(translateCliMessage(frame, 'team-wait')).toEqual([event])
+    expect(runGoalCommand('team-wait-user', 'ship docs', message, 'user')).toEqual([event])
+
+    translateCliMessage({
+      type: 'system', subtype: 'local_command', content: '<command-name>/cost</command-name>',
+    }, 'other-command')
+    expect(translateCliMessage(frame, 'other-command')).toEqual([
+      { type: 'content_start', blockType: 'text' },
+      { type: 'content_delta', text: message },
+    ])
+  })
+
   it('allows direct /goal local command output through the pre-turn mute gate', () => {
     const shouldForward = createCurrentTurnLocalCommandForwarder(
       parseSlashCommand('/goal ship the smoke test'),

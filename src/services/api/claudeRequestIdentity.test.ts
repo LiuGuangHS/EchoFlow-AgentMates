@@ -11,8 +11,10 @@ import {
   setLastAPIRequest,
   setLastAPIRequestMessages,
 } from '../../bootstrap/state.js'
+import { CLI_SYSPROMPT_PREFIXES, getCLISyspromptPrefix } from '../../constants/system.js'
 import { resolvePromptCacheKey } from '../../server/proxy/promptCacheKey.js'
 import type { AnthropicRequest } from '../../server/proxy/transform/types.js'
+import { buildProviderManagedEnv } from '../../server/services/providerRuntimeEnv.js'
 import { getDefaultAppState } from '../../state/AppStateStore.js'
 import { asAgentId } from '../../types/ids.js'
 import { getEmptyToolPermissionContext } from '../../Tool.js'
@@ -21,6 +23,7 @@ import { clearOAuthTokenCache } from '../../utils/auth.js'
 import { enableConfigs } from '../../utils/config.js'
 import { getEchoFlowConfigDir } from '../../utils/echoFlowConfigRoot.js'
 import { createFileStateCacheWithSizeLimit } from '../../utils/fileStateCache.js'
+import { PROVIDER_CLIENT_IDENTITY_ENV_KEY } from '../../utils/managedEnvConstants.js'
 import { createUserMessage } from '../../utils/messages.js'
 import { runWithAgentProviderRoute, withRequestProviderRoute } from '../../utils/model/providerEnvScope.js'
 import { getQuerySourceForAgent } from '../../utils/promptCategory.js'
@@ -51,6 +54,9 @@ const requests: Array<{
   device?: string
   stream?: boolean
   maxTokens?: number
+  system: string[]
+  fixtureAuth: boolean
+  protection: string | null
 }> = []
 let sandbox: string
 let server: ReturnType<typeof Bun.serve>
@@ -70,6 +76,9 @@ beforeAll(async () => {
         header, session: user.session_id, device: user.device_id,
         cache: resolvePromptCacheKey(body, header),
         stream: body.stream, maxTokens: body.max_tokens,
+        system: Array.isArray(body.system) ? body.system.map(block => block.text) : [body.system ?? ''],
+        fixtureAuth: request.headers.get('x-api-key') === 'fixture-only',
+        protection: request.headers.get('x-anthropic-additional-protection'),
       })
       const failure = failures.shift()
       if (failure === 'empty') {
@@ -135,12 +144,13 @@ async function conversation(
     'querySource' | 'apiAttemptBudget' | 'fetchOverride' | 'maxOutputTokensOverride' | 'onStreamingFallback'
   >> = {},
   onRetry?: () => void,
+  systemPrompt: string[] = [],
 ) {
   let received = false
   let failed = false
   const fallbacks: string[] = []
   for await (const event of queryModelWithStreaming({
-    messages: [createUserMessage({ content: 'fixture' })], systemPrompt: asSystemPrompt([]),
+    messages: [createUserMessage({ content: 'fixture' })], systemPrompt: asSystemPrompt(systemPrompt),
     thinkingConfig: { type: 'disabled' }, tools: [], signal: new AbortController().signal,
     options: {
       model: requestModel, querySource: agentId ? 'agent:custom' : 'sdk',
@@ -167,6 +177,102 @@ async function conversation(
 function auxiliary() {
   return sideQuery({ model, messages, querySource: 'permission_explainer', maxRetries: 1 })
 }
+
+function identityRoute(id: string, omit: boolean, requestModel = model, presetId = 'custom') {
+  const env = buildProviderManagedEnv({
+    id, name: id, presetId, apiFormat: 'anthropic', runtimeKind: 'anthropic_compatible',
+    baseUrl: `http://127.0.0.1:${server.port}/${id}`, apiKey: 'fixture-only',
+    models: { main: requestModel, haiku: model, sonnet: model, opus: model },
+    requestCompatibility: omit ? { omitClientIdentity: true } : undefined,
+  }, { proxyPath: '/proxy/providers/' + id, serverPort: server.port })
+  return { providerId: id, providerName: id, model: requestModel, env }
+}
+
+function identityCount(request: typeof requests[number]) {
+  return request.system.filter(text => CLI_SYSPROMPT_PREFIXES.has(text)).length
+}
+
+test('client identity choice is isolated across concurrent agents, the session and its auxiliary queries', async () => {
+  await Promise.all(['default', 'custom'].map(id => {
+    const route = identityRoute(id, id === 'custom', 'claude-haiku-4-5')
+    return runWithAgentProviderRoute(route, async () => {
+      await conversation(route.model + '[1m]', id, {}, undefined, ['Keep this role'])
+      await sideQuery({ model: route.model, messages, system: 'Summarize', querySource: 'permission_explainer' })
+      await auxiliary()
+    })
+  }))
+  const direct = requests.filter(entry => entry.path.startsWith('/custom/'))
+  expect(direct.map(identityCount)).toEqual([0, 0])
+  expect(direct[0]?.system).toContain('Keep this role')
+  expect(direct[1]?.system).toContain('Summarize')
+  expect(requests.filter(entry => entry.path.startsWith('/default/')).map(identityCount)).toEqual([1, 1])
+  expect(requests.filter(entry => entry.path === '/v1/messages').map(identityCount)).toEqual([1, 1])
+})
+
+test('client identity is fixed before fallback and preserves user content, authorization and attribution', async () => {
+  const explicit = getCLISyspromptPrefix()
+  process.env[PROVIDER_CLIENT_IDENTITY_ENV_KEY] = 'omit'
+  process.env.CLAUDE_CODE_ADDITIONAL_PROTECTION = '1'
+  try {
+    failures.push(404)
+    const result = await conversation(model, undefined, {
+      onStreamingFallback: () => { delete process.env[PROVIDER_CLIENT_IDENTITY_ENV_KEY] },
+    }, undefined, ['Fixture role', 'User instructions'])
+    expect(result).toEqual({ failed: false, fallbacks: ['404_stream_creation'] })
+    await sideQuery({ model, messages, skipSystemPromptPrefix: true, system: 'Explain', querySource: 'permission_explainer' })
+    process.env[PROVIDER_CLIENT_IDENTITY_ENV_KEY] = 'omit'
+    await sideQuery({ model, messages, system: explicit, querySource: 'permission_explainer' })
+    await auxiliary()
+  } finally {
+    delete process.env[PROVIDER_CLIENT_IDENTITY_ENV_KEY]
+    delete process.env.CLAUDE_CODE_ADDITIONAL_PROTECTION
+  }
+  expect(requests.map(identityCount)).toEqual([0, 0, 0, 1, 0])
+  for (const entry of requests.slice(0, 2)) {
+    expect(entry.system.join('\n')).toContain('Fixture role')
+    expect(entry.system.join('\n')).toContain('User instructions')
+  }
+  for (const entry of requests) {
+    expect(entry.fixtureAuth).toBe(true)
+    expect(entry.protection).toBe('true')
+    expect(entry.header).toBe(entry.session)
+    expect(entry.system.some(text => text.startsWith('x-anthropic-billing-header'))).toBe(true)
+  }
+  expect(requests[2]?.system).toContain('Explain')
+  expect(requests[3]?.system).toContain(explicit)
+})
+
+test('client identity applies per actual model on a mixed-protocol gateway', async () => {
+  const route = identityRoute('gateway', true, 'glm-5.3', 'opencode-go')
+  for (const name of ['glm-5.3', 'qwen-3', 'gpt-5', 'gemini-3-pro']) {
+    await runWithAgentProviderRoute({ ...route, model: name }, () =>
+      sideQuery({ model: name, messages, system: 'Keep the selected role', querySource: 'permission_explainer' }))
+  }
+  expect(requests.map(identityCount)).toEqual([0, 0, 0, 1])
+  expect(requests.every(request => request.path === '/proxy/providers/gateway/v1/messages')).toBe(true)
+})
+
+test('client identity keeps the prefix for malformed policies, official URLs and unsupported model routes', () => {
+  const route = identityRoute('policy', false)
+  const omit = () => runWithAgentProviderRoute(route, () => getAPIRequestIdentity(model).omitClientIdentity)
+  const rule = { apiFormat: 'anthropic', prefixes: ['claude-'] }
+  for (const policy of [
+    'true', '{', '[]', '[null]',
+    JSON.stringify([{ ...rule, prefixes: [' '] }]),
+    JSON.stringify([{ ...rule, baseUrl: 42 }]),
+    JSON.stringify([{ ...rule, baseUrl: 'https://api.anthropic.com' }]),
+    JSON.stringify([{ ...rule, apiFormat: 'gemini' }, rule]),
+  ]) {
+    route.env[PROVIDER_CLIENT_IDENTITY_ENV_KEY] = policy
+    expect(omit()).toBe(false)
+  }
+  route.env[PROVIDER_CLIENT_IDENTITY_ENV_KEY] = 'omit'
+  expect(omit()).toBe(true)
+  for (const baseUrl of ['https://api.anthropic.com.', 'https://claude.ai', 'invalid']) {
+    route.env.ANTHROPIC_BASE_URL = baseUrl
+    expect(omit()).toBe(false)
+  }
+})
 
 function accountFixture(provider: 'OPENAI' | 'GROK' | 'DEEPSEEK') {
   const file = join(getEchoFlowConfigDir(), provider + '.json')

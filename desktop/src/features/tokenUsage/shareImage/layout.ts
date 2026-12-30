@@ -38,8 +38,10 @@ export type ShareModelRow = {
   series: number
   amount: string
   share: string
-  /** Set only when the user opted into showing cost; null for unpriced models. */
+  /** Drawn only when the user opts in. Null when there is no known charge. */
   cost: string | null
+  /** Mixed costs already mark the estimated portion within the formatted value. */
+  estimated?: boolean
 }
 
 export type ShareImageData = {
@@ -294,17 +296,30 @@ function ledger(
     const color = theme.series[(model.series - 1) % theme.series.length]!
     ops.push({ kind: 'line', x1: x, y1: y, x2: x + width, y2: y, stroke: theme.bd, lineWidth: 1 })
     ops.push({ kind: 'circle', cx: x + 7, cy: mid, r: 7, fill: color })
-    const hasCost = options.showCost && model.cost !== null
+    const cost = options.showCost ? model.cost : null
+    const nameY = cost ? mid - 8 : mid
     const amountSpec = { size: amountSize, weight: 500 as const, family: 'display' as const, spacing: -0.02 }
     // The name stops short of the amount, which is right-aligned 74px in from the share column.
-    const nameRoom = width - 74 - measure({ ...amountSpec, text: model.amount }) - 26 - 14
+    const lineWidth = width - 26
+    const nameRoom = lineWidth - 74 - measure({ ...amountSpec, text: model.amount }) - 14
     const nameSpec = { size: nameSize, weight: 500 as const, family: 'body' as const }
-    ops.push({ kind: 'text', x: x + 26, y: hasCost ? mid - 8 : mid, text: fit(measure, model.label, nameSpec, nameRoom), fill: theme.t1, baseline: 'middle', ...nameSpec })
-    if (hasCost) {
-      ops.push({ kind: 'text', x: x + 26, y: mid + 14, text: model.cost!, size: Math.max(nameSize - 4, 12), weight: 400, family: 'mono', fill: theme.t3, baseline: 'middle' })
+    ops.push({ kind: 'text', x: x + 26, y: nameY, text: fit(measure, model.label, nameSpec, nameRoom), fill: theme.t1, baseline: 'middle', ...nameSpec })
+    let amountY = mid
+    if (cost) {
+      // Give long charges the full second line so no currency or estimate marker is clipped.
+      const spec = {
+        text: model.estimated ? `~${cost}` : cost,
+        size: Math.max(nameSize - 4, 12),
+        weight: 400 as const,
+        family: 'mono' as const,
+      }
+      const costWidth = measure(spec)
+      if (costWidth > nameRoom) amountY = nameY
+      if (costWidth > lineWidth) spec.size *= (lineWidth - 1) / costWidth
+      ops.push({ kind: 'text', x: x + 26, y: mid + 14, fill: theme.t3, baseline: 'middle', ...spec })
     }
-    ops.push({ kind: 'text', x: x + width - 74, y: mid, text: model.amount, size: amountSize, weight: 500, family: 'display', fill: theme.t1, align: 'right', baseline: 'middle', spacing: -0.02 })
-    ops.push({ kind: 'text', x: x + width, y: mid, text: model.share, size: Math.max(nameSize - 2, 12), weight: 400, family: 'mono', fill: theme.t3, align: 'right', baseline: 'middle' })
+    ops.push({ kind: 'text', x: x + width - 74, y: amountY, text: model.amount, fill: theme.t1, align: 'right', baseline: 'middle', ...amountSpec })
+    ops.push({ kind: 'text', x: x + width, y: amountY, text: model.share, size: Math.max(nameSize - 2, 12), weight: 400, family: 'mono', fill: theme.t3, align: 'right', baseline: 'middle' })
   })
 }
 

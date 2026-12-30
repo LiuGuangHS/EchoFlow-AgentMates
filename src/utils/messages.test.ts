@@ -15,6 +15,8 @@ import {
   createAssistantMessage,
   createCompactBoundaryMessage,
   createUserMessage,
+  ensureToolResultPairing,
+  filterOrphanedThinkingOnlyMessages,
   getMessagesAfterCompactBoundary,
   mergeUserContentBlocks,
   mergeUserMessages,
@@ -142,6 +144,153 @@ test('normalization keeps tool pairs and the compaction boundary across a transc
 })
 
 describe('normalizeMessagesForAPI assistant fragment indexing', () => {
+  test('keeps restored batches and the final answer in order when a gateway reuses an ID', () => {
+    const first = assistant('shared', [toolUse('a'), toolUse('b')])
+    const second = assistant('shared', [toolUse('c'), toolUse('d')])
+    const answer = assistant('shared', [{ type: 'text', text: 'done', citations: null }])
+    const prompt = createUserMessage({ content: 'read files' })
+    const next = createUserMessage({ content: 'continue' })
+    const history = [
+      prompt, first, toolResult('b'), toolResult('a'),
+      second, toolResult('c'), toolResult('d'), answer, next,
+    ]
+    const restored: Message[] = JSON.parse(JSON.stringify(history))
+    const wire = normalizeMessagesForAPI(restored)
+    expect(wire.map(row => row.message.content)).toEqual([
+      'read files', first.message.content,
+      [expect.objectContaining({ tool_use_id: 'b' }), expect.objectContaining({ tool_use_id: 'a' })],
+      second.message.content,
+      [expect.objectContaining({ tool_use_id: 'c' }), expect.objectContaining({ tool_use_id: 'd' })],
+      answer.message.content, 'continue',
+    ])
+    expect(ensureToolResultPairing(wire)).toEqual(wire)
+    expect(wire.at(-2)?.uuid).toBe(answer.uuid)
+    expect(JSON.stringify(restored)).toBe(JSON.stringify(history))
+  })
+
+  for (const identity of ['legacy', 'reused', 'request-only']) {
+    test(`keeps separate tool rounds in the API (${identity})`, () => {
+      const first = assistant('response', [toolUse('a')])
+      const next = assistant('response', [toolUse('b')])
+      if (identity !== 'reused') {
+        delete first.message.id
+        delete next.message.id
+      }
+      if (identity !== 'legacy') {
+        first.requestId = 'request-1'
+        next.requestId = 'request-2'
+      }
+      const history = [first, toolResult('a'), next, toolResult('b')]
+      expect(normalizeMessagesForAPI(history)).toEqual(history)
+    })
+  }
+
+  test('request-only fragments retain thinking through recovery and tool results', () => {
+    const thinking = assistant('id', [{ type: 'thinking', thinking: 'step', signature: 'valid' }])
+    const first = assistant('id', [toolUse('a')])
+    const second = assistant('id', [toolUse('b')])
+    for (const row of [thinking, first, second]) {
+      delete row.message.id
+      row.requestId = 'request'
+    }
+    const history = [thinking, first, toolResult('a'), second, toolResult('b')]
+    const wire = normalizeMessagesForAPI(filterOrphanedThinkingOnlyMessages(history))
+    expect(wire).toHaveLength(2)
+    expect(wire[0]?.message.content).toEqual([...thinking.message.content, toolUse('a'), toolUse('b')])
+    expect(wire[0]?.message).not.toHaveProperty('id')
+  })
+
+  test('keeps interleaved legacy calls together and their final text after the results', () => {
+    const first = assistant('shared', [toolUse('a'), toolUse('c')])
+    const second = assistant('shared', [toolUse('b')])
+    const answer = assistant('shared', [{ type: 'text', text: 'done', citations: null }])
+    const wire = normalizeMessagesForAPI([
+      first, toolResult('a'), second, toolResult('b'), toolResult('c'), answer,
+    ])
+    expect(wire).toHaveLength(3)
+    expect(wire[0]?.message.content).toEqual([toolUse('a'), toolUse('c'), toolUse('b')])
+    expect(wire[2]).toEqual(answer)
+    expect(ensureToolResultPairing(wire)).toEqual(wire)
+  })
+
+  test('keeps completed single calls separate when a legacy gateway omits both request and stop metadata', () => {
+    const first = assistant('shared', [toolUse('a')])
+    const second = assistant('shared', [toolUse('b')])
+    delete first.message.stop_reason
+    delete second.message.stop_reason
+    const answer = assistant('shared', [{ type: 'text', text: 'done', citations: null }])
+    const history = [first, toolResult('a'), second, toolResult('b'), answer]
+    const wire = normalizeMessagesForAPI(history)
+    expect(wire.map(row => row.uuid)).toEqual(history.map(row => row.uuid))
+    expect(ensureToolResultPairing(wire)).toEqual(history)
+  })
+
+  test('keeps fast results in an open legacy stream until its last tool fragment', () => {
+    const first = assistant('shared', [toolUse('a')])
+    const second = assistant('shared', [toolUse('b')])
+    const third = assistant('shared', [toolUse('c')])
+    first.message.stop_reason = null
+    second.message.stop_reason = null
+    third.message.stop_reason = 'tool_use'
+    const next = assistant('shared', [toolUse('d')])
+    const answer = assistant('shared', [{ type: 'text', text: 'done', citations: null }])
+    const wire = normalizeMessagesForAPI([
+      first, toolResult('a'), second, toolResult('b'), third, toolResult('c'),
+      next, toolResult('d'), answer,
+    ])
+    expect(wire[0]?.message.content).toEqual([toolUse('a'), toolUse('b'), toolUse('c')])
+    expect(wire[2]).toEqual(next)
+    expect(wire[4]).toEqual(answer)
+    expect(ensureToolResultPairing(wire)).toEqual(wire)
+    expect(normalizeMessagesForAPI(wire)).toEqual(wire)
+  })
+
+  test('keeps text inside a pending batch and final text after its last result', () => {
+    const first = assistant('shared', [toolUse('a'), toolUse('c')])
+    const aside = assistant('shared', [{ type: 'text', text: 'more', citations: null }])
+    const second = assistant('shared', [toolUse('b')])
+    const answer = assistant('shared', [{ type: 'text', text: 'done', citations: null }])
+    const wire = normalizeMessagesForAPI([
+      first, toolResult('a'), aside, second, toolResult('b'), toolResult('c'), answer,
+    ])
+    expect(wire[0]?.message.content).toEqual([
+      toolUse('a'), toolUse('c'), toolUse('b'), ...aside.message.content,
+    ])
+    expect(wire[2]).toEqual(answer)
+    expect(ensureToolResultPairing(wire)).toEqual(wire)
+  })
+
+  test('a prompt merged into a tool result separates reused response IDs', () => {
+    const first = assistant('shared', [toolUse('a')])
+    const second = assistant('shared', [toolUse('b')])
+    first.requestId = 'same-request'
+    second.requestId = 'same-request'
+    const prompt = createUserMessage({ content: 'try again' })
+    const wire = normalizeMessagesForAPI([first, toolResult('a'), prompt, second, toolResult('b')])
+    expect(wire.map(row => row.type)).toEqual(['assistant', 'user', 'assistant', 'user'])
+    expect(wire[1]?.message.content).toContainEqual({ type: 'text', text: 'try again' })
+    expect(wire[2]).toEqual(second)
+  })
+
+  test('orphaned thinking cannot borrow another request or a later prompt', () => {
+    const thinking = assistant('shared', [{ type: 'thinking', thinking: 'old', signature: 'old' }])
+    const next = assistant('shared', [{ type: 'text', text: 'done', citations: null }])
+    const prompt = createUserMessage({ content: 'next' })
+    expect(normalizeMessagesForAPI([thinking, prompt, next])).toEqual([prompt, next])
+    thinking.requestId = 'old'
+    next.requestId = 'new'
+    expect(normalizeMessagesForAPI([thinking, next])).toEqual([next])
+  })
+
+  test('a completed legacy tool batch cannot validate a later orphaned thinking block', () => {
+    const first = assistant('shared', [toolUse('a')])
+    const result = toolResult('a')
+    const orphan = assistant('shared', [{ type: 'redacted_thinking', data: 'old' }])
+    const history = [first, result, orphan]
+    expect(filterOrphanedThinkingOnlyMessages(history)).toEqual([first, result])
+    expect(normalizeMessagesForAPI(history)).toEqual([first, result])
+  })
+
   test('preserves a 10,000-step tool-result chain', () => {
     const messages: Message[] = [createUserMessage({ content: 'start' })]
 

@@ -117,6 +117,7 @@ const OutputTokenBudgetSchema = z.number().int().positive().max(Number.MAX_SAFE_
 // These options describe this endpoint's contract, not capabilities inferred
 // from a model name. Missing fields retain automatic behavior.
 export const RequestCompatibilitySchema = z.object({
+  omitClientIdentity: z.boolean().optional(),
   maxOutputTokens: OutputTokenBudgetSchema.optional(),
   outputTokenLimit: OutputTokenBudgetSchema.optional(),
   outputTokenField: z.enum(['auto', 'max_tokens', 'max_completion_tokens', 'omit']).optional(),

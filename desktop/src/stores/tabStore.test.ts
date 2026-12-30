@@ -1,8 +1,10 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { CURRENT_DESKTOP_PERSISTENCE, LEGACY_STORAGE_KEY_MAP } from '../../../src/shared/brandCompatibility'
 import { sessionsApi } from '../api/sessions'
 import { ApiError } from '../api/client'
 import { endConnection } from '../api/connectionLifetime'
+import { goMobileHome } from '../components/mobile/mobileNavigation'
+import * as phone from '../lib/phoneWorkspace'
 import { DESKTOP_PERSISTENCE_VERSION_KEY, runDesktopPersistenceMigrations } from '../lib/persistenceMigrations'
 import { useSessionRuntimeStore } from './sessionRuntimeStore'
 import { useSessionStore } from './sessionStore'
@@ -13,10 +15,28 @@ vi.mock('../api/sessions', () => ({
   sessionsApi: {
     list: vi.fn(async () => ({ sessions: [] })),
     getSummary: vi.fn(),
+    getHistoryPage: vi.fn(),
   },
 }))
 
 const initialSessionState = useSessionStore.getState()
+
+function phoneWorkspace() {
+  const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+  const host = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+  onTestFinished(() => { host.mockRestore() })
+  return workspace
+}
+
+function createDeferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (error: unknown) => void
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
 
 function historicalSummary(id = 'historical-session') {
   return {
@@ -86,6 +106,15 @@ describe('tabStore', () => {
     runDesktopPersistenceMigrations()
     await store.restoreTabs()
     expect(JSON.parse(localStorage.getItem('agentmates-open-tabs')!)).toEqual({ openTabs: [], activeTabId: null })
+  })
+
+  it('keeps a live selection when an empty layout is read', async () => {
+    const store = useTabStore.getState()
+    store.openTab('live', 'Live')
+    localStorage.setItem('agentmates-open-tabs', JSON.stringify({ openTabs: [], activeTabId: null }))
+    await store.restoreTabs()
+    expect(useTabStore.getState().activeTabId).toBe('live')
+    expect(useTabStore.getState().tabs.map(tab => tab.sessionId)).toEqual(['live'])
   })
 
   it.each(['pending', 'unknown', 'future'])('does not shadow a %s legacy layout with a new tab', async state => {
@@ -172,6 +201,257 @@ describe('tabStore', () => {
     useSessionRuntimeStore.setState({ selections: {} })
     vi.mocked(sessionsApi.list).mockReset().mockResolvedValue({ sessions: [] } as never)
     vi.mocked(sessionsApi.getSummary).mockReset().mockRejectedValue(new ApiError(404, 'Session not found'))
+    vi.mocked(sessionsApi.getHistoryPage).mockReset()
+  })
+
+  it('restores a saved first turn by id when only its empty history is available', async () => {
+    const workspace = phoneWorkspace()
+    workspace.saveSessionDraft('first', { input: 'review', attachments: [], pendingFirstSend: true })
+    workspace.saveSessionDraft('other', { input: 'ordinary', attachments: [] })
+    localStorage.setItem('agentmates-open-tabs', JSON.stringify({
+      openTabs: [{ sessionId: 'first', title: 'Saved' }, { sessionId: 'other', title: 'Gone' }],
+      activeTabId: 'first',
+    }))
+    vi.mocked(sessionsApi.getHistoryPage).mockResolvedValue({ messages: [] })
+    await useTabStore.getState().restoreTabs()
+    expect(useTabStore.getState().tabs).toMatchObject([{ sessionId: 'first', title: 'Saved' }])
+    expect(useTabStore.getState().activeTabId).toBe('first')
+    expect(useSessionStore.getState().sessions).toMatchObject([{ id: 'first', messageCount: 0 }])
+    expect(sessionsApi.getHistoryPage).toHaveBeenCalledExactlyOnceWith('first', undefined, { signal: expect.any(AbortSignal) })
+    expect(workspace.recoverableSessionIds()).toEqual(['first'])
+    expect(useUIStore.getState().toasts).toEqual([])
+  })
+
+  it('drops a late first-turn history lookup when the user closes the tab during restore', async () => {
+    const workspace = phoneWorkspace()
+    const id = 'closing-first'
+    workspace.saveSessionDraft(id, { input: 'review', attachments: [], retryFirstSend: true })
+    localStorage.setItem('agentmates-open-tabs', JSON.stringify({
+      openTabs: [{ sessionId: id, title: 'Saved' }], activeTabId: id,
+    }))
+    let finishHistory!: () => void
+    vi.mocked(sessionsApi.getHistoryPage).mockReturnValueOnce(new Promise(resolve => {
+      finishHistory = () => resolve({ messages: [] })
+    }))
+    const store = useTabStore.getState()
+    const restoring = store.restoreTabs()
+    await vi.waitFor(() => expect(sessionsApi.getHistoryPage).toHaveBeenCalledOnce())
+    store.openTab(id, 'Manual')
+    store.closeTab(id)
+    finishHistory()
+    await restoring
+    expect(useTabStore.getState().tabs).toEqual([])
+    expect(useSessionStore.getState().sessions).toEqual([])
+    expect(workspace.recoverableSessionIds()).toEqual([id])
+  })
+
+  it('retires a deleted session while a saved layout lookup is pending', async () => {
+    const id = 'deleted-during-restore'
+    localStorage.setItem('agentmates-open-tabs', JSON.stringify({
+      openTabs: [{ sessionId: id, title: 'Saved' }, { sessionId: SETTINGS_TAB_ID, title: 'Settings' }],
+      activeTabId: id,
+    }))
+    let finishLookup!: () => void
+    vi.mocked(sessionsApi.getSummary).mockReturnValueOnce(new Promise(resolve => {
+      finishLookup = () => resolve(historicalSummary(id))
+    }))
+    const restoring = useTabStore.getState().restoreTabs()
+    await vi.waitFor(() => expect(sessionsApi.getSummary).toHaveBeenCalledOnce())
+    useTabStore.getState().markSessionsDeleted([id])
+    finishLookup()
+    await restoring
+    expect(useTabStore.getState().tabs.map(tab => tab.sessionId)).toEqual([SETTINGS_TAB_ID])
+    expect(useSessionStore.getState().sessions).toEqual([])
+    expect(useUIStore.getState().toasts).toEqual([])
+    const saved = JSON.parse(localStorage.getItem('agentmates-open-tabs')!)
+    expect(saved.openTabs).toEqual([{ sessionId: SETTINGS_TAB_ID, title: 'Settings' }])
+  })
+
+  it('saves only layout fields when a phone draft and tab lookup are pending', async () => {
+    const workspace = phoneWorkspace()
+    const sessionId = 'phone-layout-fields'
+    workspace.saveSessionDraft(sessionId, { input: 'private-session-draft', attachments: [], pendingFirstSend: true })
+    workspace.saveNewDraft({ input: 'private-project-draft', workDir: '/private', team: false, attachments: [] })
+    const saved = { sessionId, title: 'Saved', accent: 'blue' }
+    const key = 'agentmates-open-tabs'
+    localStorage.setItem(key, JSON.stringify({ openTabs: [saved], activeTabId: sessionId, split: 0.7 }))
+    const read = createDeferred<ReturnType<typeof historicalSummary>>()
+    vi.mocked(sessionsApi.getSummary).mockReturnValueOnce(read.promise)
+    const tabs = useTabStore.getState()
+    const restoring = tabs.restoreTabs()
+    await Promise.resolve()
+    tabs.saveTabs()
+    expect(JSON.parse(localStorage.getItem(key)!)).toEqual({ openTabs: [saved], activeTabId: sessionId, split: 0.7 })
+    tabs.openTab('current', 'Current')
+    read.resolve(historicalSummary(sessionId))
+    await restoring
+    expect(JSON.parse(localStorage.getItem(key)!)).toEqual({
+      openTabs: [saved, { sessionId: 'current', title: 'Current', type: 'session' }],
+      activeTabId: 'current', split: 0.7,
+    })
+  })
+
+  it('shares one original-id lookup between the sidebar and saved tabs at launch', async () => {
+    const workspace = phoneWorkspace()
+    const id = '5d0e8348-ce5f-4ff3-8190-ac08963312a8'
+    workspace.saveSessionDraft(id, { input: 'first', attachments: [], pendingFirstSend: true })
+    localStorage.setItem('agentmates-open-tabs', JSON.stringify({
+      openTabs: [{ sessionId: id, title: 'Saved' }], activeTabId: id,
+    }))
+    vi.mocked(sessionsApi.getHistoryPage).mockResolvedValue({ messages: [] })
+    await Promise.all([useSessionStore.getState().fetchSessions(), useTabStore.getState().restoreTabs()])
+    expect(sessionsApi.getSummary).toHaveBeenCalledOnce()
+    expect(sessionsApi.getHistoryPage).toHaveBeenCalledOnce()
+    expect(useTabStore.getState().tabs).toMatchObject([{ sessionId: id, title: 'Saved' }])
+    expect(useSessionStore.getState().sessions).toMatchObject([{ id, title: 'Saved' }])
+  })
+
+  it('shares the queued session probe and restores only a live original id behind home', async () => {
+    const workspace = phoneWorkspace()
+    const id = '9b59674d-5c3a-4d3a-85bc-60e977689d37'
+    const gone = 'ca3fc0a3-3035-4075-b7ef-777434690814'
+    const queue = [{ id: 'second', content: 'next', displayContent: 'next', createdAt: 1 }]
+    workspace.saveQueue(id, queue)
+    workspace.saveQueue(gone, queue)
+    localStorage.setItem('agentmates-open-tabs', JSON.stringify({
+      openTabs: [{ sessionId: id, title: 'Saved' }, { sessionId: gone, title: 'Gone' }],
+      activeTabId: null,
+    }))
+    expect(runDesktopPersistenceMigrations(localStorage, { phoneWorkspace: true }).status).toBe('completed')
+    vi.mocked(sessionsApi.getHistoryPage).mockImplementation(async sessionId => {
+      if (sessionId === gone) throw new ApiError(404, 'Deleted')
+      return { messages: [] }
+    })
+    await Promise.all([useSessionStore.getState().fetchSessions(), useTabStore.getState().restoreTabs()])
+    expect(vi.mocked(sessionsApi.getSummary).mock.calls.map(([key]) => key)).toEqual([id, gone])
+    expect(vi.mocked(sessionsApi.getHistoryPage).mock.calls.map(([key]) => key)).toEqual([id, gone])
+    expect(useTabStore.getState()).toMatchObject({ tabs: [{ sessionId: id, title: 'Saved' }], activeTabId: null })
+    expect(useSessionStore.getState().sessions).toMatchObject([{ id, title: 'Saved', messageCount: 0 }])
+    expect(workspace.getQueue(gone)).toEqual(queue)
+    expect(useUIStore.getState().toasts).toEqual([])
+  })
+
+  it('ignores a late queued history probe when returning to the same device and session', async () => {
+    const workspace = phoneWorkspace()
+    const id = '8c994d13-002d-4565-981b-f0b17e6ce5c7'
+    workspace.saveQueue(id, [{ id: 'second', content: 'next', displayContent: 'next', createdAt: 1 }])
+    localStorage.setItem('agentmates-open-tabs', JSON.stringify({
+      openTabs: [{ sessionId: id, title: 'Old' }], activeTabId: id,
+    }))
+    let finishHistory!: () => void
+    vi.mocked(sessionsApi.getHistoryPage).mockReturnValueOnce(new Promise(resolve => {
+      finishHistory = () => resolve({ messages: [] })
+    }))
+    const restoring = Promise.all([useSessionStore.getState().fetchSessions(), useTabStore.getState().restoreTabs()])
+    await vi.waitFor(() => expect(sessionsApi.getHistoryPage).toHaveBeenCalledOnce())
+    endConnection()
+    endConnection()
+    const current = historicalSummary(id)
+    vi.mocked(sessionsApi.getSummary).mockResolvedValueOnce(current)
+    await useSessionStore.getState().fetchSessions()
+    finishHistory()
+    await restoring
+    expect(sessionsApi.getSummary).toHaveBeenCalledTimes(2)
+    expect(useSessionStore.getState().sessions).toEqual([current])
+    expect(useTabStore.getState()).toMatchObject({ tabs: [], activeTabId: null })
+    expect(useUIStore.getState().toasts).toEqual([])
+  })
+
+  it('keeps a new phone lookup independent of a late response from the previous workspace', async () => {
+    const old = phoneWorkspace()
+    const id = '5990a4fb-8a43-487e-8736-85eb40c9dd6c'
+    const queue = [{ id: 'queued', content: 'next', displayContent: 'next', createdAt: 1 }]
+    old.saveQueue(id, queue)
+    localStorage.setItem('agentmates-open-tabs', JSON.stringify({
+      openTabs: [{ sessionId: id, title: 'Previous' }], activeTabId: id,
+    }))
+    const previous = createDeferred<ReturnType<typeof historicalSummary>>()
+    const next = createDeferred<ReturnType<typeof historicalSummary>>()
+    vi.mocked(sessionsApi.getSummary).mockReturnValueOnce(previous.promise).mockReturnValueOnce(next.promise)
+    const restoring = useTabStore.getState().restoreTabs()
+    await Promise.resolve()
+    const current = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    current.saveQueue(id, queue)
+    vi.mocked(phone.getPhoneWorkspace).mockReturnValue(current)
+    const sidebar = useSessionStore.getState().fetchSessions()
+    await Promise.resolve()
+    previous.resolve({ ...historicalSummary(id), title: 'Previous' })
+    await restoring
+    expect(useSessionStore.getState().sessions).toEqual([])
+    expect(useTabStore.getState()).toMatchObject({ tabs: [], activeTabId: null, pendingRestore: null })
+    const row = { ...historicalSummary(id), title: 'Current' }
+    next.resolve(row)
+    await sidebar
+    expect(sessionsApi.getSummary).toHaveBeenCalledTimes(2)
+    expect(useSessionStore.getState().sessions).toEqual([row])
+    expect(useUIStore.getState().toasts).toEqual([])
+  })
+
+  it('does not start a history fallback after a manual close cancels the only restore', async () => {
+    const workspace = phoneWorkspace()
+    const id = 'closed-before-fallback'
+    workspace.saveSessionDraft(id, { input: 'draft', attachments: [], retryFirstSend: true })
+    localStorage.setItem('agentmates-open-tabs', JSON.stringify({
+      openTabs: [{ sessionId: id, title: 'Saved' }], activeTabId: id,
+    }))
+    const read = createDeferred<ReturnType<typeof historicalSummary>>()
+    vi.mocked(sessionsApi.getSummary).mockReturnValueOnce(read.promise)
+    const tabs = useTabStore.getState()
+    const restoring = tabs.restoreTabs()
+    await Promise.resolve()
+    tabs.openTab(id, 'Manual')
+    tabs.closeTab(id)
+    read.reject(new ApiError(404, 'No disk summary'))
+    await restoring
+    expect(sessionsApi.getHistoryPage).not.toHaveBeenCalled()
+    expect(useTabStore.getState().tabs).toEqual([])
+    expect(useSessionStore.getState().sessions).toEqual([])
+    expect(useUIStore.getState().toasts).toEqual([])
+  })
+
+  it.each(['own', 'other'])('drops a cleared phone queue during its %s history probe without losing other saved tabs', async stage => {
+    const workspace = phoneWorkspace()
+    const first = 'queue-first'
+    const next = 'queue-next'
+    const queue = [{ id: 'queued', content: 'next', displayContent: 'next', createdAt: 1 }]
+    workspace.saveQueue(first, queue)
+    workspace.saveQueue(next, queue)
+    localStorage.setItem('agentmates-open-tabs', JSON.stringify({
+      openTabs: [{ sessionId: first, title: 'First' }, { sessionId: next, title: 'Next' }], activeTabId: next,
+    }))
+    vi.mocked(sessionsApi.getHistoryPage).mockImplementation(async id => {
+      if (id === (stage === 'own' ? first : next)) workspace.saveQueue(first, [])
+      return { messages: [] }
+    })
+    await useTabStore.getState().restoreTabs()
+    expect(useTabStore.getState()).toMatchObject({
+      tabs: [{ sessionId: next, title: 'Next' }], activeTabId: next, pendingRestore: null,
+    })
+    expect(useSessionStore.getState().sessions.map(row => row.id)).toEqual([next])
+    expect(workspace.getQueue(next)).toEqual(queue)
+    expect(useUIStore.getState().toasts).toEqual([])
+  })
+
+  it('retries a transient phone history failure with a fresh summary and the original title', async () => {
+    const workspace = phoneWorkspace()
+    const id = 'retry-first'
+    workspace.saveSessionDraft(id, { input: 'later', attachments: [], pendingFirstSend: true })
+    const saved = JSON.stringify({ openTabs: [{ sessionId: id, title: 'Work' }], activeTabId: id })
+    localStorage.setItem('agentmates-open-tabs', saved)
+    vi.mocked(sessionsApi.getHistoryPage).mockRejectedValueOnce(new ApiError(503, 'Offline'))
+      .mockResolvedValueOnce({ messages: [{ id: 'old', type: 'user', content: 'old', timestamp: '2026-01-01T00:00:00Z' }] })
+    const tabs = useTabStore.getState()
+    await tabs.restoreTabs()
+    expect(localStorage.getItem('agentmates-open-tabs')).toBe(saved)
+    expect(useUIStore.getState().toasts[0]?.action).toBeDefined()
+    await tabs.restoreTabs()
+    expect(sessionsApi.getSummary).toHaveBeenCalledTimes(2)
+    expect(sessionsApi.getHistoryPage).toHaveBeenCalledTimes(2)
+    expect(useTabStore.getState().activeTabId).toBe(id)
+    expect(useSessionStore.getState().sessions).toMatchObject([{
+      id, title: 'Work', messageCount: 1, modifiedAt: '2026-01-01T00:00:00Z',
+    }])
+    expect(workspace.getPendingFirstDraft(id)?.input).toBe('later')
   })
 
   it.each([undefined, 'lean'] as const)('restores legacy tabs with server-owned profile %s before activation', async (agentProfile) => {
@@ -223,6 +503,113 @@ describe('tabStore', () => {
     localStorage.setItem('agentmates-tab-behavior', JSON.stringify({ version: 1, sessionTabLimit: null, restoreOnLaunch: true }))
     await useTabStore.getState().restoreTabs()
     expect(useTabStore.getState().tabs.map((tab) => tab.sessionId)).toEqual([summary.id])
+  })
+
+  describe('phone home focus', () => {
+    const key = 'agentmates-open-tabs'
+    const session = historicalSummary('last-active')
+    const tab = { sessionId: session.id, title: session.title, type: 'session', accent: 'blue' }
+    const saved = { origin: '/repo/A', workDir: '/repo/B', input: 'private draft', attachments: [], team: false }
+    let workspace: phone.PhoneWorkspace
+
+    beforeEach(() => {
+      workspace = phoneWorkspace()
+      const previous = useUIStore.getState().newSessionDraft
+      useUIStore.setState({ newSessionDraft: null })
+      localStorage.setItem(key, JSON.stringify({ openTabs: [tab], activeTabId: session.id, split: 0.7 }))
+      vi.mocked(sessionsApi.list).mockResolvedValue({ sessions: [session], total: 1 })
+      return () => { useUIStore.setState({ newSessionDraft: previous }) }
+    })
+
+    async function relaunch() {
+      useTabStore.setState(useTabStore.getInitialState())
+      useUIStore.setState({ newSessionDraft: null })
+      runDesktopPersistenceMigrations(localStorage, { phoneWorkspace: true })
+      const restoring = useTabStore.getState().restoreTabs()
+      useUIStore.getState().startNewSessionDraft()
+      await restoring
+      return useTabStore.getState()
+    }
+
+    it.each([
+      ['untouched', session.id],
+      ['cleared', session.id],
+      ['typing', null],
+      ['edited', null],
+      ['directory', null],
+      ['retry', null],
+    ] as const)('distinguishes the restored draft from a new edit (%s)', async (action, expected) => {
+      workspace.saveNewDraft(saved, saved.origin)
+      if (action === 'retry') vi.mocked(sessionsApi.list).mockRejectedValueOnce(new Error('Offline'))
+      const store = useTabStore.getState()
+      const restoring = store.restoreTabs()
+      useUIStore.getState().startNewSessionDraft()
+      // EmptySession republishes the same content when the composer mounts.
+      workspace.saveNewDraft({ ...saved, mentions: [] }, saved.origin)
+      const draft = useUIStore.getState().newSessionDraft!
+      if (action === 'typing' || action === 'cleared') {
+        // The receipt can arrive before the editor publishes its new text.
+        store.noteDraftInput()
+        useUIStore.getState().setNewSessionDraftContent(draft.revision, action === 'typing')
+      } else if (action === 'directory') {
+        useUIStore.setState({ newSessionDraft: { ...draft, workDir: '/repo/C' } })
+      } else if (action === 'edited' || action === 'retry') {
+        if (action === 'retry') await restoring
+        workspace.saveNewDraft({ ...saved, input: 'edited' }, saved.origin)
+      }
+      await restoring
+      if (action === 'retry') await store.restoreTabs()
+
+      expect(useTabStore.getState().activeTabId).toBe(expected)
+      expect(useTabStore.getState().tabs.map(item => item.sessionId)).toEqual([session.id])
+      expect(JSON.parse(localStorage.getItem(key)!)).toEqual({ openTabs: [tab], activeTabId: expected, split: 0.7 })
+      expect((await relaunch()).activeTabId).toBe(expected)
+    })
+
+    it.each(['close settings', 'home', 'new draft'])('honors %s while an offline layout retry is outstanding', async action => {
+      vi.mocked(sessionsApi.list).mockRejectedValueOnce(new Error('Offline'))
+      const store = useTabStore.getState()
+      await store.restoreTabs()
+      const retry = store.restoreTabs()
+      if (action === 'new draft') {
+        useUIStore.getState().startNewSessionDraft('/repo/B')
+        store.setActiveTab(null)
+      } else {
+        store.openTab(SETTINGS_TAB_ID, 'Settings', 'settings')
+        if (action === 'home') goMobileHome()
+        else store.closeTab(SETTINGS_TAB_ID)
+      }
+      await retry
+      const open = action === 'home' ? [session.id, SETTINGS_TAB_ID] : [session.id]
+      expect(useTabStore.getState().activeTabId).toBeNull()
+      expect(useTabStore.getState().tabs.map(item => item.sessionId)).toEqual(open)
+      expect((await relaunch()).activeTabId).toBeNull()
+    })
+
+    it('gives a tab selected during retry priority over home and the edited draft', async () => {
+      workspace.saveNewDraft(saved, saved.origin)
+      vi.mocked(sessionsApi.list).mockRejectedValueOnce(new Error('Offline'))
+      const store = await relaunch()
+      store.setActiveTab(null)
+      store.noteDraftInput()
+      const retry = store.restoreTabs()
+      store.openTab(SETTINGS_TAB_ID, 'Settings', 'settings')
+      await retry
+      expect(useTabStore.getState().activeTabId).toBe(SETTINGS_TAB_ID)
+      expect((await relaunch()).activeTabId).toBe(SETTINGS_TAB_ID)
+    })
+
+    it('keeps the selected session when a background tab is deleted during launch', async () => {
+      const other = { sessionId: 'deleted-in-background', title: 'Old' }
+      localStorage.setItem(key, JSON.stringify({ openTabs: [other, tab], activeTabId: session.id }))
+      const store = useTabStore.getState()
+      const restoring = store.restoreTabs()
+      store.markSessionsDeleted([other.sessionId])
+      await restoring
+      expect(useTabStore.getState().activeTabId).toBe(session.id)
+      expect((await relaunch()).activeTabId).toBe(session.id)
+      expect(useTabStore.getState().tabs.map(item => item.sessionId)).toEqual([session.id])
+    })
   })
 
   it('remembers closed chat tabs, newest last, without duplicates or page tabs', () => {
@@ -890,7 +1277,7 @@ describe('tabStore', () => {
     const previous = historicalSummary()
     const saved = JSON.stringify({ openTabs: [{ sessionId: previous.id, title: 'Old' }], activeTabId: previous.id })
     localStorage.setItem('agentmates-open-tabs', saved)
-    const lookup = Promise.withResolvers<typeof previous>()
+    const lookup = createDeferred<typeof previous>()
     vi.mocked(sessionsApi.getSummary).mockReturnValueOnce(lookup.promise)
     const restoring = useTabStore.getState().restoreTabs()
     await vi.waitFor(() => expect(sessionsApi.getSummary).toHaveBeenCalledOnce())

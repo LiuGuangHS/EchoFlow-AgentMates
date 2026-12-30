@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef } from 'react'
 import { getSessionId } from '../../bootstrap/state.js'
 import type { Command } from '../../commands.js'
 import type { Tool } from '../../Tool.js'
+import { clearSkillIndexCache } from '../skillSearch/runtime.js'
 import {
   clearServerCache,
   fetchCommandsForClient,
@@ -21,13 +22,6 @@ import type {
   ScopedMcpServerConfig,
   ServerResource,
 } from './types.js'
-
-/* eslint-disable @typescript-eslint/no-require-imports */
-const clearSkillIndexCache = feature('EXPERIMENTAL_SKILL_SEARCH')
-  ? (
-      require('../skillSearch/localSearch.js') as typeof import('../skillSearch/localSearch.js')
-    ).clearSkillIndexCache
-  : null
 
 import {
   PromptListChangedNotificationSchema,
@@ -58,7 +52,6 @@ import {
   useSetAppState,
 } from '../../state/AppState.js'
 import { errorMessage } from '../../utils/errors.js'
-/* eslint-enable @typescript-eslint/no-require-imports */
 import { logMCPDebug, logMCPError } from '../../utils/log.js'
 import { enqueue } from '../../utils/messageQueueManager.js'
 import {
@@ -664,7 +657,7 @@ export function useManageMCPConnections(
                   })
                   // MCP skills changed — invalidate skill-search index so
                   // next discovery rebuilds with the new set.
-                  clearSkillIndexCache?.()
+                  clearSkillIndexCache()
                 } catch (error) {
                   logMCPError(
                     client.name,
@@ -711,7 +704,7 @@ export function useManageMCPConnections(
                     })
                     // MCP skills changed — invalidate skill-search index so
                     // next discovery rebuilds with the new set.
-                    clearSkillIndexCache?.()
+                    clearSkillIndexCache()
                   } else {
                     const newResources = await fetchResourcesForClient(client)
                     if (isCurrent()) updateServer({ ...client, resources: newResources, isCurrent })

@@ -1,14 +1,13 @@
 import { memo, useEffect, useMemo, useState, type ReactNode } from 'react'
 import { useWorkbenchPreferences } from '@/stores/workbenchPreferences'
-import { getDisclosure, setDisclosure } from '../../lib/disclosureMemory'
-import { toolResultImagesFor, type ToolResultImageExtraction } from '@/lib/toolResultContent'
+import { disclosureKeyFor, getDisclosure, setDisclosure } from '../../lib/disclosureMemory'
 import { Check, ChevronRight, CirclePause, CircleStop, CircleX } from 'lucide-react'
 import { Badge } from '@/components/ui/Badge'
 import { Spinner } from '@/components/ui/Spinner'
 import { MobileBottomSheet } from '@/components/ui/MobileBottomSheet'
 import { ToolCallBlock, formatDuration } from './ToolCallBlock'
 import { ThinkingBlock } from './ThinkingBlock'
-import { ToolResultImages } from './ToolResultImages'
+import { ToolResultMedia } from './ToolResultImages'
 import {
   activityDurationMs,
   activityStepToolCalls,
@@ -26,6 +25,7 @@ type ToolCall = Extract<UIMessage, { type: 'tool_use' }>
 type ToolResult = Extract<UIMessage, { type: 'tool_result' }>
 
 type Props = {
+  sessionId?: string | null
   steps: ActivityStep[]
   resultMap: Map<string, ToolResult>
   childToolCallsByParent: Map<string, ToolCall[]>
@@ -203,6 +203,7 @@ export function ToolTimeline({ children, className = '' }: { children: ReactNode
  * hidden `Read MessageList.tsx` row is strictly less than the row itself.
  */
 export const ActivityGroup = memo(function ActivityGroup({
+  sessionId,
   steps,
   resultMap,
   childToolCallsByParent,
@@ -253,6 +254,7 @@ export const ActivityGroup = memo(function ActivityGroup({
   // for the scroll that follows; the effect above makes it stick.
   const collapsed = revealsHere ? false : (pinnedCollapsed ?? (!isLive && !detailed))
   const rowProps = {
+    sessionId,
     resultMap,
     childToolCallsByParent,
     revealToolUseId,
@@ -313,6 +315,7 @@ export const ActivityGroup = memo(function ActivityGroup({
         {steps.map((step) => step.kind === 'thinking' ? (
           <TimelineThinking
             key={step.message.id}
+            disclosureKey={disclosureKeyFor(sessionId, 'thinking', step.message.id)}
             content={step.message.content}
             isActive={step.message.id === activeThinkingId}
           />
@@ -370,6 +373,7 @@ export const ActivityGroup = memo(function ActivityGroup({
             {steps.map((step) => step.kind === 'thinking' ? (
               <TimelineThinking
                 key={step.message.id}
+                disclosureKey={disclosureKeyFor(sessionId, 'thinking', step.message.id)}
                 content={step.message.content}
                 isActive={step.message.id === activeThinkingId}
               />
@@ -384,36 +388,26 @@ export const ActivityGroup = memo(function ActivityGroup({
 })
 
 /** A thought on the rail: a small hollow stop, its row hung on the text column. */
-const TimelineThinking = memo(function TimelineThinking({ content, isActive }: { content: string; isActive: boolean }) {
+const TimelineThinking = memo(function TimelineThinking({ content, isActive, disclosureKey }: {
+  content: string
+  isActive: boolean
+  disclosureKey?: string
+}) {
   return (
     <div className="relative pl-[30px]">
       <span
         aria-hidden="true"
         className="absolute left-[7px] top-[10px] h-2 w-2 rounded-full border border-[var(--color-outline)] bg-[var(--color-surface)]"
       />
-      <ThinkingBlock content={content} isActive={isActive} />
+      <ThinkingBlock key={disclosureKey} content={content} isActive={isActive} disclosureKey={disclosureKey} />
     </div>
   )
 })
 
-type RunImageStrip = ToolResultImageExtraction & {
-  id: string
-  toolName: string
-  originalPath?: string
-}
-
 /**
- * The pictures a folded run's tools returned, under its summary line.
- *
- * A picture is what the tool was called for, not machinery to skim past, so it
- * does not vanish with the rows. One strip per top-level call, in step order, each
- * named for its own tool and offering its own original; calls the run dispatched
- * are left to their rows.
- *
- * Read from the result map on every render, but each result's content is
- * validated once: the map is rebuilt for every streamed token (and so is this
- * component's input), which is why the memoization sits on the content object in
- * `extractToolResultImages` rather than on the map or the calls.
+ * Keep top-level pictures and MCP links under the folded summary. Pass the
+ * original content to the memoized row renderer even when streaming rebuilds
+ * the result map. Child calls keep their pictures in their own rows.
  */
 function CollapsedRunImages({
   toolCalls,
@@ -422,40 +416,23 @@ function CollapsedRunImages({
   toolCalls: ToolCall[]
   resultMap: Map<string, ToolResult>
 }) {
-  const strips = useMemo(() => {
-    const found: RunImageStrip[] = []
-    for (const toolCall of toolCalls) {
-      const result = resultMap.get(toolCall.toolUseId)
-      if (!result) continue
-      const shown = toolResultImagesFor({
-        toolName: toolCall.toolName,
-        input: toolCall.input,
-        content: result.content,
-      })
-      if (shown.images.length > 0 || shown.dropped > 0) {
-        found.push({ ...shown, id: toolCall.id, toolName: toolCall.toolName })
-      }
-    }
-    return found
-  }, [resultMap, toolCalls])
-
-  return (
-    <>
-      {strips.map((strip) => (
-        <ToolResultImages
-          key={strip.id}
-          images={strip.images}
-          omitted={strip.dropped}
-          originalPath={strip.originalPath}
-          toolName={strip.toolName}
-          className="pb-1 pt-1"
-        />
-      ))}
-    </>
-  )
+  return toolCalls.map(call => {
+    const result = resultMap.get(call.toolUseId)
+    return result ? (
+      <ToolResultMedia
+        key={call.id}
+        toolName={call.toolName}
+        input={call.input}
+        content={result.content}
+        isError={result.isError}
+        className="pb-1 pt-1"
+      />
+    ) : null
+  })
 }
 
 type ActivityToolRowProps = {
+  sessionId?: string | null
   toolCall: ToolCall
   resultMap: Map<string, ToolResult>
   childToolCallsByParent: Map<string, ToolCall[]>
@@ -492,6 +469,7 @@ function sameRowInputs(
 
 /** A tool row plus, indented under it on its own rail, the rows of anything it dispatched. */
 export const ActivityToolRow = memo(function ActivityToolRow({
+  sessionId,
   toolCall,
   resultMap,
   childToolCallsByParent,
@@ -505,6 +483,7 @@ export const ActivityToolRow = memo(function ActivityToolRow({
   return (
     <div data-chat-anchor-id={toolCall.id}>
       <ToolCallBlock
+        disclosureKey={disclosureKeyFor(sessionId, 'tool_use', toolCall.id, toolCall.toolUseId)}
         chrome="row"
         toolName={toolCall.toolName}
         input={toolCall.input}
@@ -525,6 +504,7 @@ export const ActivityToolRow = memo(function ActivityToolRow({
           {childToolCalls.map((childToolCall) => (
             <ActivityToolRow
               key={childToolCall.id}
+              sessionId={sessionId}
               toolCall={childToolCall}
               resultMap={resultMap}
               childToolCallsByParent={childToolCallsByParent}
@@ -537,6 +517,7 @@ export const ActivityToolRow = memo(function ActivityToolRow({
     </div>
   )
 }, (prev, next) => (
+  prev.sessionId === next.sessionId &&
   prev.toolCall === next.toolCall &&
   prev.live === next.live &&
   prev.revealToolUseId === next.revealToolUseId &&

@@ -44,14 +44,30 @@ type Adapter = {
 
 const tick = () => new Promise<void>(resolve => setImmediate(resolve))
 
+type PermissionScenario = (chat: {
+  send(text: string, id: number): Promise<void>
+  receive(message: ServerMessage): Promise<void>
+  queueReplies(replies: [text: string, id: number][], updates: ServerMessage[]): Promise<void>
+  frames: unknown[]
+  notices: string[]
+}) => Promise<void>
+
+export function testQueuedPermission(adapter: Adapter, name: string, check: PermissionScenario) {
+  registerQueuedTests(adapter, name, ['permission'], check)
+}
+
 /** Hold the real inbound queue at the power lease while the active socket or turn changes. */
 export function testQueuedStops(adapter: Adapter) {
-  const { platform, chatId } = adapter
-  test.each([
+  registerQueuedTests(adapter, 'binds queued /stop to the original target (%s)', [
     'same turn', 'new turn', 'reconnected', 'new lead', 'idle', 'legacy',
     'late legacy', 'legacy replacement', 'binding changed', 'revoked', 'cold active', 'legacy revoked on restore',
-  ])(
-    platform + ' binds queued /stop to the original target (%s)',
+  ])
+}
+
+function registerQueuedTests(adapter: Adapter, name: string, modes: string[], permission?: PermissionScenario) {
+  const { platform, chatId } = adapter
+  test.each(modes)(
+    platform + ' ' + name,
     async mode => {
       const legacy = mode.includes('legacy')
       const supportsLeases = mode !== 'idle' && mode !== 'legacy' && mode !== 'legacy replacement'
@@ -134,13 +150,41 @@ export function testQueuedStops(adapter: Adapter) {
         spies.push(Object.assign(transport, { OPEN: 1, CLOSED: 3 }))
 
         const deliver = await adapter.start({ root, spies, lifecycle, notices })
-        const stop = async (id: number) => {
-          await deliver(id === 3 && adapter.stopAlias ? adapter.stopAlias : '/stop', id)
+        const send = async (text: string, id: number) => {
+          await deliver(text, id)
           await tick()
           await enqueue(chatId, async () => {})
           await tick()
         }
+        const stop = (id: number) => send(id === 3 && adapter.stopAlias ? adapter.stopAlias : '/stop', id)
         await stop(1)
+        if (permission) {
+          // The first inbound message restores the saved session and binds its real WS handler.
+          expect(peer.sessionId).toBe('lead')
+          expect(frames).toEqual([])
+          notices.length = 0
+          const receive = async (message: ServerMessage) => {
+            peer.receive(message)
+            await tick()
+          }
+          await permission({
+            send, receive, frames, notices,
+            async queueReplies(replies, updates) {
+              // Hold inbound commands while the independent WS handler updates the visible cards.
+              const blocked = Promise.withResolvers<void>()
+              void enqueue(chatId, () => blocked.promise)
+              const queued = Promise.all(replies.map(([text, id]) => send(text, id)))
+              try {
+                for (const update of updates) await receive(update)
+              } finally {
+                blocked.resolve()
+                await queued
+              }
+            },
+          })
+          expect(transport).toHaveBeenCalledTimes(1)
+          return
+        }
         if (mode === 'legacy revoked on restore') {
           expect(frames).toEqual([])
           expect(peer.listenerCount('message')).toBe(1)

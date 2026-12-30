@@ -37,13 +37,14 @@ import {
 import { useWorkspaceContentStore } from '../stores/workspaceContentStore'
 import { PhoneWorkspaceFiles } from '../components/workbench/PhoneWorkspaceFiles'
 import { useTranslation } from '../i18n'
+import { goalWaitingReason } from '../../../src/shared/goalCommandOutput'
 import { LoadingState } from '@/components/ui/LoadingState'
 import { Tooltip } from '@/components/ui/Tooltip'
 import { NewSessionHeading, NewSessionStarter } from '@/components/layout/NewSessionStarter'
 import { getSessionProjectKey, getSessionWorkspaceLabel } from '@/components/layout/sidebarTaskGroups'
 import { resolveProjectDisplayName } from '../stores/projectDisplayNameStore'
 import { MessageList } from '../components/chat/MessageList'
-import { ChatInput } from '../components/chat/ChatInput'
+import { ChatInput, type StarterExpertise } from '../components/chat/ChatInput'
 import { TrajectoryViewSwitch } from '../components/trajectory/TrajectoryViewSwitch'
 import { TrajectoryLinkContext } from '../components/trajectory/TrajectoryLinkContext'
 import { useTrajectoryViewStore } from '../stores/trajectoryViewStore'
@@ -140,14 +141,17 @@ function ActiveGoalStrip({
   const t = useTranslation()
   if (!goal || goal.action === 'completed') return null
 
-  const objective = goal.objective ?? goal.message
+  const waitingTeam = goal.status === 'waiting_team'
+  const waitingReason = waitingTeam
+    ? t('chat.goalEvent.waitingReason', { value: goalWaitingReason(goal.message) || t('chat.goalEvent.moreWorkRequired') })
+    : undefined
+  const objective = goal.objective ?? waitingReason ?? goal.message
   if (!objective) return null
 
-  const statusLabel = isRunning
-    ? t('chat.activeGoal.running')
-    : goal.status === 'paused'
-      ? t('chat.activeGoal.paused')
-      : t('chat.activeGoal.active')
+  let statusLabel = t('chat.activeGoal.active')
+  if (waitingTeam) statusLabel = t('chat.activeGoal.waitingTeam')
+  else if (isRunning) statusLabel = t('chat.activeGoal.running')
+  else if (goal.status === 'paused') statusLabel = t('chat.activeGoal.paused')
   const meta = [
     goal.budget ? t('chat.activeGoal.budget', { value: goal.budget }) : null,
     goal.elapsed ? t('chat.activeGoal.elapsed', { value: goal.elapsed }) : null,
@@ -159,6 +163,7 @@ function ActiveGoalStrip({
       data-testid="active-goal-strip"
       className={[
         'mt-2 flex max-w-full items-center gap-2 rounded-[var(--radius-sm)] border border-[var(--color-memory-border)] bg-[var(--color-memory-surface)] px-2.5 py-1.5',
+        waitingTeam ? 'flex-wrap' : '',
         compact ? 'text-[11px]' : 'text-[12px]',
       ].join(' ')}
     >
@@ -167,8 +172,18 @@ function ActiveGoalStrip({
         {t('chat.activeGoal.title')}
       </span>
       <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--color-memory-accent)]" aria-hidden="true" />
-      <span className="shrink-0 text-[var(--color-text-tertiary)]">{statusLabel}</span>
-      <span className="min-w-0 flex-1 truncate font-medium text-[var(--color-text-primary)]" title={objective}>
+      <span
+        className={waitingTeam
+          ? 'shrink-0 rounded-[var(--radius-sm)] bg-[var(--color-warning-container)] px-1.5 text-[var(--color-on-warning-container)]'
+          : 'shrink-0 text-[var(--color-text-tertiary)]'}
+        title={waitingReason}
+      >
+        {statusLabel}
+      </span>
+      <span
+        className={`min-w-0 truncate font-medium text-[var(--color-text-primary)] ${waitingTeam ? 'flex-[1_1_12ch]' : 'flex-1'}`}
+        title={objective}
+      >
         {objective}
       </span>
       {meta.length > 0 ? (
@@ -383,6 +398,7 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
     activeTabId ? s.statusBySessionId[activeTabId] : undefined,
   )
   const [hasInstalledCliRuntime, setHasInstalledCliRuntime] = useState(false)
+  const [starterExpertise, setStarterExpertise] = useState<StarterExpertise>()
   const fetchSessionTasks = useCLITaskStore((s) => s.fetchSessionTasks)
   const trackedTaskSessionId = useCLITaskStore((s) => s.sessionId)
   const cliTasks = useCLITaskStore((s) => s.tasks)
@@ -627,7 +643,8 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
   const worktreePath = worktree?.path || worktree?.plannedPath || null
   const worktreeName = getWorktreeDisplayName(worktree?.slug, worktreePath)
 
-  const isActive = isPreparingTurn || chatState !== 'idle' || hasRunningBackgroundTasks
+  const isForegroundActive = isPreparingTurn || chatState !== 'idle'
+  const isActive = isForegroundActive || hasRunningBackgroundTasks
   const totalTokens = getTokenUsageTotal(tokenUsage)
   const cacheReadTokens = tokenUsage.cache_read_tokens ?? 0
   const cacheCreationTokens = tokenUsage.cache_creation_tokens ?? 0
@@ -827,6 +844,7 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
   // Suggestions and recent sessions need the open column under a hero
   // composer; squeezed by a side panel, the terminal or a phone, they go.
   const showNewSessionStarter = isEmpty && !showRightPanel && !compactEmptyHero && !isMobileLayout
+  const starterIds = showNewSessionStarter && starterExpertise?.sessionId === activeTabId ? starterExpertise.ids : undefined
   // Where the session runs, first: the project by the name the sidebar shows,
   // then the branch git reports for it (「素」 su-01: folder · branch · …).
   const headerProjectLabel = session && (session.projectRoot || session.workDir)
@@ -1022,7 +1040,11 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
                 compactEmptyHero ? 'pb-6 pt-6' : 'pb-7 pt-8',
               ].join(' ')}
             >
-              <NewSessionHeading project={emptyHeroProject} compact={compactEmptyHero || isMobileLayout || showRightPanel} />
+              <NewSessionHeading
+                project={emptyHeroProject}
+                compact={compactEmptyHero || isMobileLayout || showRightPanel}
+                hasExpertise={!!starterIds?.length}
+              />
             </div>
           ) : (
             <>
@@ -1062,7 +1084,7 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
                   )}
                   <ActiveGoalStrip
                     goal={activeGoal}
-                    isRunning={isActive}
+                    isRunning={isForegroundActive}
                     compact={showRightPanel}
                   />
                   {agentTeamsSnapshot && !endedBeforeAnyMemberJoined(agentTeamsSnapshot) ? (
@@ -1155,6 +1177,7 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
               visible={active && !showTrajectory && !phoneFile}
               variant={isEmpty && !showRightPanel ? 'hero' : 'default'}
               compact={showRightPanel}
+              onStarterExpertise={showNewSessionStarter ? setStarterExpertise : undefined}
             />
           </div>
 
@@ -1164,7 +1187,10 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
                 projectPath={session ? getSessionProjectKey(session) : null}
                 projectLabel={emptyHeroProject}
                 excludeSessionId={activeTabId}
-                onSuggestion={(text) => useChatStore.getState().queueComposerInsertion(activeTabId, { text })}
+                expertise={starterIds}
+                onSuggestion={(text) => useChatStore.getState().queueComposerInsertion(activeTabId, {
+                  text, ...(starterIds?.length && { appendParagraph: true }),
+                })}
               />
             </div>
           ) : null}

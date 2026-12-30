@@ -41,6 +41,74 @@ export type RankedModel = {
   cached: number
   costUSD: number
   unpriced: boolean
+  /** Models omitted from the cost column entirely, including those folded into Other. */
+  unpricedCount?: number
+  reportedCosts?: Record<string, number>
+  estimatedCostUSD?: number
+}
+
+function validAmount(value: unknown): value is number {
+  return typeof value === 'number' && value >= 0 && value <= Number.MAX_SAFE_INTEGER
+}
+
+function modelCharges(usage: ModelUsage, listed: boolean) {
+  let unpriced = listed || usage.costUnavailable === true
+  const entries = Object.entries(usage.reportedCosts ?? {})
+  const receipts = entries.filter(([currency, amount]) => /^[A-Z]{3}$/.test(currency) && validAmount(amount))
+  if (usage.reportedCosts !== undefined && (!receipts.length || receipts.length !== entries.length)) {
+    unpriced = true
+  }
+  // Only legacy estimates use the numeric budget. It can include the same USD
+  // receipt or a fallback rate for an unrelated currency or an unpriced call.
+  let estimate = usage.estimatedCostUSD
+  if (estimate === undefined && !unpriced && !receipts.length) estimate = usage.costUSD
+  const hasEstimate = validAmount(estimate)
+  const missing = !receipts.length && !hasEstimate
+  return {
+    unpriced: unpriced || missing || (estimate !== undefined && !hasEstimate),
+    unpricedCount: missing ? 1 : 0,
+    reportedCosts: receipts.length ? Object.fromEntries(receipts) : undefined,
+    estimatedCostUSD: hasEstimate ? estimate : undefined,
+  }
+}
+
+function foldCharges(rows: ReturnType<typeof modelCharges>[]) {
+  const receipts: Record<string, number> = {}
+  let estimate: number | undefined
+  let unpricedCount = 0
+  for (const row of rows) {
+    unpricedCount += row.unpricedCount
+    if (row.estimatedCostUSD !== undefined) estimate = (estimate ?? 0) + row.estimatedCostUSD
+    for (const [currency, amount] of Object.entries(row.reportedCosts ?? {})) {
+      receipts[currency] = (receipts[currency] ?? 0) + amount
+    }
+  }
+  // A sum can exceed the safe range even when each individual charge is valid.
+  const charges = modelCharges({
+    reportedCosts: Object.keys(receipts).length ? receipts : undefined,
+    estimatedCostUSD: estimate,
+  }, rows.some((row) => row.unpriced))
+  return { ...charges, unpricedCount }
+}
+
+/** The table and the exported card share the same amounts and currency order. */
+export function formatModelCost(model: RankedModel, locale: Locale) {
+  const { reportedCosts, estimatedCostUSD: estimate } = modelCharges(model, model.unpriced)
+  const amounts = Object.entries(reportedCosts ?? {})
+    .sort(([a], [b]) => a === 'USD' ? -1 : b === 'USD' ? 1 : a.localeCompare(b))
+    .map(([currency, amount]) => `${Number.isInteger(amount) ? amount : Number(amount.toPrecision(15))} ${currency}`)
+  const reported = amounts.length > 0
+  if (estimate !== undefined) {
+    const value = new Intl.NumberFormat(DATE_LOCALES[locale], {
+      style: 'currency',
+      currency: 'USD',
+      maximumFractionDigits: estimate >= 100 ? 0 : estimate < 0.5 ? 10 : 2,
+    }).format(estimate)
+    amounts.push(reported ? `~${value}` : value)
+  }
+  if (!amounts.length) return null
+  const kind = !reported ? 'estimate' : estimate === undefined ? 'reported' : 'mixed'
+  return { kind, value: amounts.join(' + ') }
 }
 
 export function getModelTokenTotal(usage: ModelUsage | undefined) {
@@ -128,9 +196,9 @@ export function rankModels(stats: ActivityStatsResponse | null, otherLabel: stri
       fresh: getFreshTokenTotal(usage),
       cached: usage.cacheReadInputTokens ?? 0,
       costUSD: usage.costUSD ?? 0,
-      unpriced: unpriced.has(id),
+      ...modelCharges(usage, unpriced.has(id)),
     }))
-    .filter((row) => row.total > 0)
+    .filter((row) => row.total > 0 || row.reportedCosts || (row.estimatedCostUSD ?? 0) > 0)
     .sort((a, b) => b.total - a.total || a.id.localeCompare(b.id))
 
   const colored = rows.length <= COLORED_MODEL_SLOTS ? rows : rows.slice(0, COLORED_MODEL_SLOTS)
@@ -152,7 +220,7 @@ export function rankModels(stats: ActivityStatsResponse | null, otherLabel: stri
       fresh: tail.reduce((sum, row) => sum + row.fresh, 0),
       cached: tail.reduce((sum, row) => sum + row.cached, 0),
       costUSD: tail.reduce((sum, row) => sum + row.costUSD, 0),
-      unpriced: tail.some((row) => row.unpriced),
+      ...foldCharges(tail),
     })
   }
   return ranked

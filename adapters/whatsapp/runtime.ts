@@ -25,12 +25,13 @@ import {
 } from '../common/format.js'
 import {
   formatPermissionInstructions,
-  parsePermissionCommand,
   type PermissionDecision,
 } from '../common/permission.js'
 import { SessionStore, SessionStoreError, type SessionEntry } from '../common/session-store.js'
 import { prepareStop, SessionRebuild } from '../common/chat-runtime.js'
-import { formatImPermissionSubmissionNotice, submitImPermissionDecision, syncImPermissionState } from '../common/permission-sync.js'
+import {
+  captureImPermissionCommands, formatImPermissionSubmissionNotice, submitImPermissionDecision, syncImPermissionState,
+} from '../common/permission-sync.js'
 import { SessionSelectionController } from '../common/session-selection.js'
 import { createAdapterClient } from '../common/adapter-client.js'
 import {
@@ -499,6 +500,7 @@ async function routeUserMessage(
 
   const command = text.trim()
   const stop = command === '/stop' ? prepareStop(bridge, sessionStore, chatId) : undefined
+  const parsePermission = captureImPermissionCommands(pendingPermissions.get(chatId))
   return enqueue(chatId, async () => {
     if (accountRetired) return
     if (command === '/start' || command === '/help') {
@@ -542,9 +544,7 @@ async function routeUserMessage(
       return
     }
 
-    const permissionDecision = attachments.length === 0
-      ? parsePermissionCommand(text, pendingPermissions.get(chatId))
-      : null
+    const permissionDecision = attachments.length === 0 ? parsePermission(text) : null
     if (permissionDecision) {
       await handlePermissionDecision(chatId, permissionDecision)
       return

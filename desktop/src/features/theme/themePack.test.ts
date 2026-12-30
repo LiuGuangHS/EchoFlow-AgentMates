@@ -1,10 +1,11 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { strToU8, unzipSync, zipSync } from 'fflate'
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { parseTheme, resolveThemeColors, themeContrast, themeGround, themePalettes } from '@/api/themes'
+import * as phone from '@/lib/phoneWorkspace'
 import { THEME_MODES } from '@/types/settings'
-import { decodeThemePack, encodeThemePack } from './themePack'
+import { decodeThemePack, downloadTheme, encodeThemePack, readThemeFile } from './themePack'
 import { themeFromPrompt } from './themePrompt'
 
 const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a6qQAAAAASUVORK5CYII='
@@ -15,6 +16,47 @@ const manifest = {
 const bytes = (value: unknown) => strToU8(JSON.stringify(value))
 
 describe('custom theme import and export', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+    vi.useRealTimers()
+  })
+
+  it('downloads a browser ZIP without reporting a native save', async () => {
+    vi.useFakeTimers()
+    const create = vi.fn(() => 'blob:theme')
+    const revoke = vi.fn()
+    vi.stubGlobal('URL', class extends URL {
+      static createObjectURL = create
+      static revokeObjectURL = revoke
+    })
+    const downloads: string[] = []
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+      downloads.push(this.download)
+    })
+    await expect(downloadTheme(parseTheme({ ...manifest, name: 'Rain/Sun' }))).resolves.toBe(false)
+    expect(downloads).toEqual(['Rain-Sun.echoflow-skin.zip'])
+    expect(create).toHaveBeenCalledWith(expect.objectContaining({ type: 'application/zip' }))
+    expect(document.querySelector('a[download]')).toBeNull()
+    vi.advanceTimersByTime(1000)
+    expect(revoke).toHaveBeenCalledExactlyOnceWith('blob:theme')
+  })
+
+  it('preserves the manifest and the full skin suffix in phone-safe UTF-8 file names', async () => {
+    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    const saveExport = vi.spyOn(workspace, 'saveExport').mockResolvedValue(true)
+    vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    for (const name of ['雨/夜\\风\u0001雪\u007f', '界'.repeat(98) + '🌱']) {
+      const theme = parseTheme({ ...manifest, name })
+      await expect(downloadTheme(theme)).resolves.toBe(true)
+      const [filename, blob] = saveExport.mock.lastCall!
+      expect(filename).toMatch(/^[^/\\:*?"<>|\x00-\x1f\x7f]{1,100}\.echoflow-skin\.zip$/)
+      expect(new TextEncoder().encode(filename).length).toBeLessThanOrEqual(255)
+      expect(blob.type).toBe('application/zip')
+      await expect(readThemeFile(new File([blob], filename))).resolves.toEqual(theme)
+    }
+  })
+
   it('round trips local wallpaper and mascot images from a wrapped skin with no filesystem references', () => {
     const packed = zipSync({
       'Sakura/theme.json': bytes({ ...manifest, visuals: {

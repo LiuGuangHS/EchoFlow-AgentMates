@@ -1,5 +1,7 @@
 import { readRuntimeModes, type RuntimeModes } from '../../shared/runtimeModes.js'
+import { parseExpertiseSelection, type ExpertiseSelection } from '../../shared/expertise.js'
 import { LEGACY_TASK_NOTIFICATION_ENTRY_TYPES } from '../../shared/brandCompatibility.js'
+import { looksLikeGoalCommandOutput } from '../../shared/goalCommandOutput.js'
 import type { RuntimeSession, RuntimeUsage } from '../runtime/contract.js'
 import { NativeHistoryMismatchError } from '../runtime/contract.js'
 import {
@@ -14,6 +16,7 @@ import { isMobileSidecar } from '../../utils/desktopBundledCli.js'
 import { getSideChat, isSideChatId, sideChatSummary } from './sideChatRegistry.js'
 import { readRuntimeHistory } from './runtimeHistory.js'
 import { splitSessionReferenceContext } from './sessionReferenceContext.js'
+import { isRealUserPrompt } from './trajectoryProjection.js'
 import { parseSessionCollaborationEnvelope } from '../../utils/sessionCollaborationEnvelope.js'
 import { isShutdownTeamPrompt } from '../../utils/swarm/teamShutdownPrompt.js'
 import { isTeamLeadNotice } from '../../utils/swarm/teamLeadNotice.js'
@@ -54,7 +57,13 @@ import { ApiError } from '../middleware/errorHandler.js'
 import { sanitizePath as sanitizePortablePath } from '../../utils/sessionStoragePortable.js'
 import { migrateFileHistorySnapshot, type FileHistorySnapshot } from '../../utils/fileHistory.js'
 import { findCanonicalGitRoot } from '../../utils/git.js'
-import { calculateUSDCost, MODEL_COSTS } from '../../utils/modelCost.js'
+import {
+  addCosts,
+  type CostDisplay,
+  type CostTotals,
+  displayCosts,
+  normalizePricingModelId,
+} from '../../utils/modelCost.js'
 import {
   MODEL_CONTEXT_WINDOW_DEFAULT,
   applyAutoCompactWindowLimit,
@@ -74,7 +83,6 @@ import {
   getProviderUsageTrust,
   hasMediaInput,
 } from '../../utils/contextBudget.js'
-import { getCanonicalName } from '../../utils/model/model.js'
 import { isFirstPartyAnthropicBaseUrl } from '../../utils/model/providers.js'
 import {
   resolveSessionWorkspaceLaunch,
@@ -121,9 +129,11 @@ import {
   claimUsageIncrement,
   isBillableUsageRecord,
   isForkInheritedUsageRecord,
+  requestCosts,
+  resolveModelCosts,
   usageRecordKey,
   usageReports,
-  type PricedTokens,
+  usageUnits,
   type TranscriptUsage,
   type UsageIncrement,
   type UsageLedger,
@@ -254,6 +264,30 @@ export type DeleteSessionsResult = {
 
 type ReserveSessionDeletion = (sessionId: string) => () => void
 
+const sessionCreationRequestId = z.uuidv4()
+
+export type SessionCreationRequest = {
+  requestId?: string
+  recoverOnly: boolean
+  mobileInstanceId: string | null
+  remoteDeviceId?: string
+  remoteBrowser?: boolean
+  lanAuthorization?: AbortSignal
+  assertCurrent: () => void
+  assertUnused: (sessionId: string) => void
+}
+
+type CreationReceipt = {
+  key: string
+  fingerprint: string
+  lanAuthorization?: AbortSignal
+}
+
+type PlaceholderReceipt = {
+  source: { bytes: number; hash: Hash; filePath: string; workDir: string } | SessionLaunchInfo
+  creation?: CreationReceipt & { project: FileIdentity }
+}
+
 export type SessionDetail = SessionListItem & {
   messages: MessageEntry[]
 }
@@ -261,6 +295,8 @@ export type SessionDetail = SessionListItem & {
 export type SessionLaunchInfo = RuntimeModes & {
   [runtimeTranscriptVersion]?: string
   [nativeHistory]?: NativeHistory
+  isTeamWorker?: boolean
+  expertise?: ExpertiseSelection
   runtimeTail?: { uuid: string; inherited: boolean }
   cliRuntimeId?: ClaudeCodeRuntimeId
   executionBinding?: SessionExecutionBinding
@@ -292,6 +328,9 @@ export type SessionInspectionTranscriptSnapshot = {
 type SessionMetadataProjection = {
   summary: SessionListSummary
   launchInfo: SessionLaunchInfo
+  scan: Awaited<ReturnType<typeof streamSessionMetadata>>
+  hasConversation: boolean
+  rawExpertise?: unknown
   rawExecutionBinding?: unknown
   customTitle: string | null
   transcriptMetadata: TranscriptMetadataSnapshot
@@ -342,6 +381,7 @@ export type MessageUsage = {
 }
 
 export type MessageEntry = {
+  expertise?: ExpertiseSelection
   sessionReferences?: { sessionId: string }[]
   /** Present when this user-position message was delivered from another session. */
   collaboration?: { sourceSessionId: string; messageId: string }
@@ -486,10 +526,9 @@ export function sessionTaskNotificationIdentity(
   return JSON.stringify([notification.ownerAgentId ?? null, notification.toolUseId])
 }
 
-export type TranscriptUsageSnapshot = {
+export type TranscriptUsageSnapshot = CostDisplay & {
   source: 'transcript'
   totalCostUSD: number
-  costDisplay: string
   hasUnknownModelCost: boolean
   totalAPIDuration: number
   totalDecodeDuration: number
@@ -502,7 +541,7 @@ export type TranscriptUsageSnapshot = {
   totalCacheReadInputTokens: number
   totalCacheCreationInputTokens: number
   totalWebSearchRequests: number
-  models: Array<{
+  models: Array<CostDisplay & CostTotals & {
     model: string
     displayName: string
     inputTokens: number
@@ -510,8 +549,6 @@ export type TranscriptUsageSnapshot = {
     cacheReadInputTokens: number
     cacheCreationInputTokens: number
     webSearchRequests: number
-    costUSD: number
-    costDisplay: string
     contextWindow: number
     maxOutputTokens: number
   }>
@@ -557,6 +594,7 @@ export type TranscriptContextEstimate = {
 /** Raw entry parsed from a single JSONL line */
 type RawEntry = {
   isSynthetic?: boolean
+  origin?: { kind?: unknown }
   scheduledTask?: unknown
   type?: string
   subtype?: string
@@ -617,8 +655,8 @@ type TranscriptContextAccumulator = {
  * Claude Code writes one JSONL line per content block of an assistant message, each carrying a
  * `usage` object — a reply with thinking, text and 12 tool_use blocks is 14 lines. Summing raw
  * lines overstated real transcripts by 2.2x, while keeping only the first line under-counted
- * replies whose first line was written with zero/partial usage. Each field is therefore counted at
- * the largest value any line reported and only the excess is billed.
+ * replies whose first line was written with zero/partial usage. Keep the largest counters
+ * and the last reported cost, even if a correction did not add any tokens.
  *
  * Rules (and the key shape) come from `usageAccounting.ts` so every reader of a transcript
  * agrees about what one session cost.
@@ -627,7 +665,7 @@ function claimUsageRecord(
   entry: RawEntry,
   ledger: UsageLedger,
   report: ReturnType<typeof usageReports>[number],
-): UsageIncrement | null {
+): { key: string | null; increment: UsageIncrement } | null {
   const record = entry as unknown as Record<string, unknown>
   const identity = {
     version: record.version,
@@ -641,7 +679,7 @@ function claimUsageRecord(
   if (key !== null && !ledger.has(key) && (ledger.size >= 50_000 || key.length > 4096)) {
     throw new ApiError(413, 'Usage inspection exceeds its record budget', 'HISTORY_INSPECTION_LIMIT')
   }
-  return claimUsageIncrement(ledger, key, report.tokens)
+  return { key, increment: claimUsageIncrement(ledger, key, report.tokens, report) }
 }
 
 function createTranscriptContextAccumulator(): TranscriptContextAccumulator {
@@ -780,6 +818,7 @@ const SESSION_LIST_SUMMARY_CONCURRENCY = 2
 const SESSION_LIST_FALLBACK_SLOW_MS = 1_000
 const SESSION_LIST_FALLBACK_SLOW_COOLDOWN_MS = 60_000
 
+const TEAM_WORKER_ENTRYPOINT = 'claude-desktop-team-worker'
 const VALID_SESSION_PERMISSION_MODES = new Set([
   'default',
   'acceptEdits',
@@ -850,6 +889,13 @@ function isSameFileIdentity(left: FileIdentity, right: FileIdentity | null): boo
   return right !== null && left.dev === right.dev && left.ino === right.ino
 }
 
+function assertCreationProject(workDir: string, expected: FileIdentity): void {
+  const current = lstatSync(workDir, { bigint: true, throwIfNoEntry: false })
+  if (!current?.isDirectory() || !isSameFileIdentity(expected, current)) {
+    throw ApiError.conflict('Session project could not be verified')
+  }
+}
+
 // ============================================================================
 // Service
 // ============================================================================
@@ -888,6 +934,9 @@ const stoppedBeforeDispatch = Symbol('stoppedBeforeDispatch')
 export class SessionService {
   // Startup and init may use different instances; cleanup must wait for metadata transfer.
   private static readonly metadataMutations = new Map<string, Promise<void>>()
+  // Only the original writer has the launch proof. A null entry is a spent
+  // request and prevents a delayed retry from creating a second placeholder.
+  private static readonly creationRequests = new Map<string, string | null>()
   // Titles and task notifications can already hold an append descriptor
   // when another service instance starts a rewind on the same file.
   private static readonly pendingAppends = new Map<string, number>()
@@ -917,9 +966,9 @@ export class SessionService {
   // Creation or a valid runtime metadata update establishes a session lifetime
   // independently of its transcript. Cleanup can remove that file before the
   // next runtime update supplies memoryLaunchInfo.
-  // Only the original content and this writer's prewarm defaults qualify
-  // for cleanup. A null receipt keeps history readable after first use.
-  private readonly knownSessions = new Map<string, { bytes: number; hash: Hash; filePath: string } | SessionLaunchInfo | null>()
+  // Prewarm and composer expertise changes keep an empty session replaceable.
+  // A null receipt keeps history readable after first use.
+  private readonly knownSessions = new Map<string, PlaceholderReceipt | null>()
   private readonly privateTitles = new Map<string, Set<string>>()
 
   shouldPersistSession(): boolean {
@@ -1694,6 +1743,7 @@ export class SessionService {
       const makeState = () => ({
         cliRuntimeId: undefined as ClaudeCodeRuntimeId | undefined,
         rawExecutionBinding: undefined as unknown,
+        rawExpertise: undefined as unknown,
         additionalDirectories: undefined as string[] | undefined,
         workDir: undefined as string | undefined, cwd: undefined as string | undefined,
         repository: undefined as PreparedSessionWorkspace['repository'] | undefined,
@@ -1711,6 +1761,7 @@ export class SessionService {
       const launch = makeState()
       const summary = makeState()
       let runtimeTail: SessionLaunchInfo['runtimeTail']
+      let hasConversation = false
       let hasUnboundHistory = false
       let nativeReader: ReturnType<typeof nativeHistoryReader> | undefined
       let invalidHistory = false
@@ -1724,9 +1775,10 @@ export class SessionService {
         state.launchCount += this.countTranscriptMessages([entry])
         if (typeof entry.cwd === 'string' && entry.cwd.trim()) state.cwd = normalizeDriveRootPathForPlatform(entry.cwd)
         const record = entry as Record<string, unknown>
-        if (record.entrypoint === 'claude-desktop-team-worker') state.isTeamWorker = true
+        if (record.entrypoint === TEAM_WORKER_ENTRYPOINT) state.isTeamWorker = true
         if (entry.type === 'session-meta') {
           applyExecutionMetadata(state, record)
+          if (record.expertise !== undefined) state.rawExpertise = record.expertise
           if (record.additionalDirectories !== undefined) state.additionalDirectories = normalizeAdditionalDirectories(record.additionalDirectories)
           if (entry.agentProfile === 'standard' || entry.agentProfile === 'lean') state.agentProfile = entry.agentProfile
           if (typeof record.workDir === 'string') state.workDir = normalizeDriveRootPathForPlatform(record.workDir)
@@ -1754,6 +1806,7 @@ export class SessionService {
       const scan = await streamSessionMetadata(filePath, (entry, completeLine) => {
         if (completeLine) legacyArchived = reduceLegacyArchive(legacyArchived, entry)
         const record = entry as RawEntry
+        hasConversation ||= this.hasConversationTranscript([record])
         apply(launch, record)
         const binding = launch.rawExecutionBinding as Partial<SessionExecutionBinding> | undefined
         if (binding?.driverId === 'dsh-native' && binding.nativeSessionId && !invalidHistory) {
@@ -1810,6 +1863,7 @@ export class SessionService {
             : (recordedWorkDir ?? this.desanitizePath(projectDir)) || process.cwd(),
           customTitle: launch.customTitle,
           transcriptMessageCount: launch.launchCount,
+          ...(launch.isTeamWorker && { isTeamWorker: true }),
           ...(nativeReader && !invalidHistory && !scan.projectedRecords && { [nativeHistory]: nativeReader.finish() }),
           ...(!hasUnboundHistory && !invalidHistory && !(nativeReader && scan.projectedRecords) &&
             scan.omittedRecords === 0 && scan.nextOffset === scan.scannedBytes &&
@@ -1818,6 +1872,9 @@ export class SessionService {
           ...(launch.cliRuntimeId ? { cliRuntimeId: launch.cliRuntimeId } : {}),
           ...shared(launch),
         },
+        scan,
+        hasConversation,
+        rawExpertise: launch.rawExpertise,
         rawExecutionBinding: launch.rawExecutionBinding,
         customTitle: launch.nonemptyCustomTitle,
         transcriptMetadata: { ...transcriptMetadata, cwd: launch.cwd },
@@ -2085,12 +2142,13 @@ export class SessionService {
     signal?: AbortSignal,
     current?: () => boolean,
     expectedVersion?: string,
+    prependNewline = false,
   ): Promise<string | undefined> {
     if (!expectedVersion && !this.shouldPersistSession()) return
     const entries = Array.isArray(input) ? input : [input]
     const entry = entries[0]
     if (!entry) return
-    const line = entries.map(item => JSON.stringify(item)).join('\n') + '\n'
+    const line = (prependNewline ? '\n' : '') + entries.map(item => JSON.stringify(item)).join('\n') + '\n'
     // A delayed title/notification must not recreate a transcript removed by
     // retention cleanup after lookup. Metadata relocation opts into creation.
     const pending = SessionService.pendingAppends
@@ -2445,10 +2503,16 @@ export class SessionService {
         })
       }
     }
+    const expertise = entry.expertise !== undefined && type === 'user' && !entry.isSidechain && !parentToolUseId &&
+      !entry.isVirtual && entry.entrypoint !== TEAM_WORKER_ENTRYPOINT &&
+      (entry.origin === undefined || entry.origin?.kind === 'human') &&
+      !scheduledTask && !collaboration && entry.toolUseResult === undefined && isRealUserPrompt(entry)
+      ? parseExpertiseSelection(entry.expertise) : undefined
     return {
       id: entry.uuid || crypto.randomUUID(),
       type,
       content,
+      ...(expertise ? { expertise } : {}),
       ...(sessionReferences ? { sessionReferences } : {}),
       ...(collaboration ? { collaboration } : {}),
       ...(scheduledTask ? { scheduledTask } : {}),
@@ -2696,38 +2760,35 @@ export class SessionService {
     return !this.shouldHideTranscriptEntry(entry)
   }
 
-  private isGoalLocalCommandOutput(output: string): boolean {
-    const trimmed = output.trim()
-    return (
-      trimmed.startsWith('Goal set:') ||
-      trimmed.startsWith('Goal continuing:') ||
-      trimmed.startsWith('Goal cleared:') ||
-      trimmed === 'Goal cleared.' ||
-      trimmed === 'Goal marked complete.' ||
-      trimmed === 'No active goal.'
-    )
-  }
-
-  private isGoalLocalCommandEntry(entry: RawEntry): boolean {
+  // Unrelated command metadata is hidden from history. Consume its output
+  // here, before it can be mistaken for a standalone Stop hook marker.
+  private matchesGoalLocalCommand(entry: RawEntry, context = { skipOutput: false }): boolean {
     if (
       entry.type !== 'system' ||
       entry.subtype !== 'local_command' ||
       typeof entry.content !== 'string'
     ) {
+      if (entry.type === 'user' || entry.type === 'assistant') context.skipOutput = false
       return false
     }
 
     const commandName = this.readXmlTag(entry.content, 'command-name')?.replace(/^\//, '')
-    if (commandName) return commandName === 'goal'
+    if (commandName) {
+      context.skipOutput = commandName !== 'goal'
+      return !context.skipOutput
+    }
 
     const output =
       this.readXmlTag(entry.content, 'local-command-stdout') ??
       this.readXmlTag(entry.content, 'local-command-stderr')
-    return output ? this.isGoalLocalCommandOutput(output) : false
+    if (!output) return false
+    const skip = context.skipOutput
+    context.skipOutput = false
+    return !skip && looksLikeGoalCommandOutput(output)
   }
 
-  private goalLocalCommandEntryToMessage(entry: RawEntry): MessageEntry | null {
-    if (!this.isGoalLocalCommandEntry(entry)) return null
+  private goalLocalCommandEntryToMessage(entry: RawEntry, context: { skipOutput: boolean }): MessageEntry | null {
+    if (!this.matchesGoalLocalCommand(entry, context)) return null
     return {
       id: entry.uuid || crypto.randomUUID(),
       type: 'system',
@@ -3345,10 +3406,6 @@ export class SessionService {
     return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)
   }
 
-  private formatCost(cost: number): string {
-    return `$${cost > 0.5 ? (Math.round(cost * 100) / 100).toFixed(2) : cost.toFixed(4)}`
-  }
-
   /**
    * `hints.autoCompactWindow` receives the fallback window of the provider the
    * session runs on, so the shown window can honour the same cap compaction does.
@@ -3410,11 +3467,13 @@ export class SessionService {
         const activeId = await getActiveProviderId()
         if (activeId && !providerIds.includes(activeId)) providerIds.push(activeId)
       }
-      const rawContextWindows = env?.[MODEL_CONTEXT_WINDOWS_ENV_KEY] ?? null
-      // Step 1: Try matching the transcript model name directly (current behavior)
+      const rawContextWindows = env?.[MODEL_CONTEXT_WINDOWS_ENV_KEY]
+      // The selected route sets the usable context even if the response
+      // names a backend with different limits. Other models keep direct matches.
       const contextWindow = getModelContextWindowFromEnvValue(
         model,
         rawContextWindows,
+        launchInfo?.runtimeModelId,
       )
       if (contextWindow !== undefined) {
         if (contextWindow > MODEL_CONTEXT_WINDOW_DEFAULT && is1mContextDisabled()) {
@@ -3750,89 +3809,73 @@ export class SessionService {
     const metadata: TranscriptMetadataSnapshot = {}
     let runtimeUsage: z.infer<typeof runtimeUsageRecord> | undefined
 
-    const models = new Map<string, TranscriptUsageSnapshot['models'][number]>()
+    type ModelRow = Omit<TranscriptUsageSnapshot['models'][number], keyof CostDisplay>
+    const models = new Map<string, ModelRow>()
     const modelRuntimeHints = new Map<string, ProviderContextWindowHint>()
-    let totalCostUSD = 0
+    const totals: CostTotals = { costUSD: 0 }
     let totalInputTokens = 0
     let totalOutputTokens = 0
     let totalCacheReadInputTokens = 0
     let totalCacheCreationInputTokens = 0
     let totalWebSearchRequests = 0
-    let hasUnknownModelCost = false
     let firstUsageAt: number | null = null
     let lastUsageAt: number | null = null
 
     const contextState = createTranscriptContextAccumulator()
     const usageLedger: UsageLedger = new Map()
 
-    const addUsage = (entry: RawEntry, report: ReturnType<typeof usageReports>[number]) => {
-      const { model } = report
-      const increment = claimUsageRecord(entry, usageLedger, report)
-      if (!increment || increment.isEmpty) return
-
-      const canonical = getCanonicalName(model)
-      if (!Object.prototype.hasOwnProperty.call(MODEL_COSTS, canonical)) {
-        hasUnknownModelCost = true
-      }
-
-      const priceTokens = (tokens: Required<PricedTokens>) =>
-        calculateUSDCost(model, {
-          input_tokens: tokens.inputTokens,
-          output_tokens: tokens.outputTokens,
-          cache_read_input_tokens: tokens.cacheReadInputTokens,
-          cache_creation_input_tokens: tokens.cacheCreationInputTokens,
-          server_tool_use: { web_search_requests: tokens.webSearchRequests },
-          speed: report.speed,
-        } as Parameters<typeof calculateUSDCost>[1])
-      // Billed as cost(running total) - cost(already counted) so a prompt-length tier is decided by
-      // the whole reply rather than by whichever fragment arrived last.
-      const costUSD =
-        priceTokens(increment.total) -
-        (increment.previous ? priceTokens(increment.previous) : 0)
-      const {
-        inputTokens: addedInput,
-        outputTokens: addedOutput,
-        cacheReadInputTokens: addedCacheRead,
-        cacheCreationInputTokens: addedCacheCreation,
-        webSearchRequests: addedWebSearch,
-      } = increment.delta
-
+    // Price each request after its last block. A receipt can arrive after
+    // the counters, replace an estimate or correct a previous currency.
+    const addRequest = (tokens: UsageIncrement['total']) => {
+      if (!tokens.cost && !usageUnits(tokens)) return
+      const model = tokens.model ?? 'unknown'
       let modelUsage = models.get(model)
       if (!modelUsage) {
-        modelRuntimeHints.set(model, { runtimeProviderId, runtimeModelId })
-        if (models.size >= 64 || model.length > 512) throw new ApiError(413, 'Usage inspection exceeds its model budget', 'HISTORY_INSPECTION_LIMIT')
         modelUsage = {
           model,
-          displayName: canonical,
+          displayName: resolveModelCosts(model) ? normalizePricingModelId(model) : model,
           inputTokens: 0,
           outputTokens: 0,
           cacheReadInputTokens: 0,
           cacheCreationInputTokens: 0,
           webSearchRequests: 0,
           costUSD: 0,
-          costDisplay: '$0.0000',
           contextWindow: 0,
           maxOutputTokens: getModelMaxOutputTokens(model).default,
         }
         models.set(model, modelUsage)
       }
 
-      modelUsage.inputTokens += addedInput
-      modelUsage.outputTokens += addedOutput
-      modelUsage.cacheReadInputTokens += addedCacheRead
-      modelUsage.cacheCreationInputTokens += addedCacheCreation
-      modelUsage.webSearchRequests += addedWebSearch
-      modelUsage.costUSD += costUSD
-      modelUsage.costDisplay = this.formatCost(modelUsage.costUSD)
+      modelUsage.inputTokens += tokens.inputTokens
+      modelUsage.outputTokens += tokens.outputTokens
+      modelUsage.cacheReadInputTokens += tokens.cacheReadInputTokens
+      modelUsage.cacheCreationInputTokens += tokens.cacheCreationInputTokens
+      modelUsage.webSearchRequests += tokens.webSearchRequests
+      addCosts(modelUsage, requestCosts(model, tokens))
+      totalInputTokens += tokens.inputTokens
+      totalOutputTokens += tokens.outputTokens
+      totalCacheReadInputTokens += tokens.cacheReadInputTokens
+      totalCacheCreationInputTokens += tokens.cacheCreationInputTokens
+      totalWebSearchRequests += tokens.webSearchRequests
+    }
 
-      totalCostUSD += costUSD
-      totalInputTokens += addedInput
-      totalOutputTokens += addedOutput
-      totalCacheReadInputTokens += addedCacheRead
-      totalCacheCreationInputTokens += addedCacheCreation
-      totalWebSearchRequests += addedWebSearch
+    const addUsage = (entry: RawEntry, report: ReturnType<typeof usageReports>[number]) => {
+      const claim = claimUsageRecord(entry, usageLedger, report)
+      if (!claim) return
+      const { key, increment } = claim
+      const model = increment.total.model ?? report.model
+      if (increment.isEmpty && !increment.total.cost && !usageUnits(increment.total)) return
+      if (!modelRuntimeHints.has(model)) {
+        if (modelRuntimeHints.size >= 64 || model.length > 512) throw new ApiError(413, 'Usage inspection exceeds its model budget', 'HISTORY_INSPECTION_LIMIT')
+        // An advisor's context window is independent of the primary model.
+        modelRuntimeHints.set(model, {
+          runtimeProviderId,
+          runtimeModelId: report.suffix ? undefined : runtimeModelId,
+        })
+      }
+      if (key === null) addRequest(increment.total)
 
-      if (entry.timestamp) {
+      if (!increment.isEmpty && entry.timestamp) {
         const time = Date.parse(entry.timestamp)
         if (!Number.isNaN(time)) {
           firstUsageAt = firstUsageAt === null ? time : Math.min(firstUsageAt, time)
@@ -3920,11 +3963,11 @@ export class SessionService {
 
       const usage = entry.message?.usage
       const model = entry.message?.model
-      if (!usage || typeof model !== 'string') return
+      if (!usage || entry.type !== 'assistant') return
 
       // Advisor calls contribute to session costs, never to the primary
       // model's context window. Deduplicate their content blocks independently.
-      for (const report of usageReports(model, usage)) addUsage(entry, report)
+      for (const report of usageReports(model ?? 'unknown', usage)) addUsage(entry, report)
     })
 
     const workDir = latestWorkDir || latestCwd || this.desanitizePath(found.projectDir) || process.cwd()
@@ -3946,7 +3989,9 @@ export class SessionService {
       ...readRuntimeModes(modes),
     }
 
+    for (const request of usageLedger.values()) addRequest(request)
     for (const modelUsage of models.values()) {
+      addCosts(totals, modelUsage)
       modelUsage.contextWindow = await this.getSessionModelContextWindow(
         sessionId,
         modelUsage.model,
@@ -3958,9 +4003,9 @@ export class SessionService {
       ? null
       : {
           source: 'transcript' as const,
-          totalCostUSD,
-          costDisplay: this.formatCost(totalCostUSD),
-          hasUnknownModelCost,
+          totalCostUSD: totals.costUSD,
+          ...displayCosts(totals),
+          hasUnknownModelCost: Boolean(totals.costUnavailable),
           totalAPIDuration: 0,
           // Generation timings live only in the CLI process (and the resume snapshot it
           // writes to project config); a transcript has no per-response span to rebuild
@@ -3978,7 +4023,7 @@ export class SessionService {
           totalCacheReadInputTokens,
           totalCacheCreationInputTokens,
           totalWebSearchRequests,
-          models: Array.from(models.values()),
+          models: Array.from(models.values(), row => ({ ...row, ...displayCosts(row) })),
         }
     const latestContextUsage = resolveTranscriptContextUsage(contextState)
     const contextEstimate = latestContextUsage
@@ -4901,12 +4946,13 @@ export class SessionService {
       this.historyRecoveryCache.set(cacheKey, cached)
       return cached
     }
+    const goalContext = { skipOutput: false }
     const recovery = await recoverBoundedSessionHistory({
       filePath: found.filePath,
       signal: options.signal,
       toMessage: (entry, owner) => {
         const raw = entry as RawEntry
-        const goal = this.goalLocalCommandEntryToMessage(raw)
+        const goal = this.goalLocalCommandEntryToMessage(raw, goalContext)
         if (goal) return goal
         if (!this.isVisibleTranscriptMessageEntry(raw)) return null
         return this.entryToMessage(raw, owner)
@@ -4919,7 +4965,7 @@ export class SessionService {
     return recovery
   }
 
-  private async projectHistoryPageEntries(filePath: string, result: Awaited<ReturnType<typeof readBoundedHistoryPage>>, signal?: AbortSignal, includeUnownedSidechains = false): Promise<{ entries: RawEntry[]; contextScanBytes: number }> {
+  private async projectHistoryPageEntries(filePath: string, result: Awaited<ReturnType<typeof readBoundedHistoryPage>>, signal?: AbortSignal, includeUnownedSidechains = false) {
     const context = await readHistoryContexts({
       filePath,
       sourceVersion: result.page.sourceVersion,
@@ -4927,13 +4973,16 @@ export class SessionService {
       signal,
       includeUnownedSidechains,
       agentToolId: raw => this.extractAgentToolUseId(raw as RawEntry),
+      observeLocalCommand: (raw, command) => this.matchesGoalLocalCommand(raw as RawEntry, command),
     })
     const visibleEntries = result.entries.flatMap(item => {
       const state = context.contexts.get(item.byteStart)!
-      if (state.hidden && !this.isGoalLocalCommandEntry(item.entry as RawEntry)) return []
+      if (state.hidden && !this.matchesGoalLocalCommand(item.entry as RawEntry)) return []
       return [{ ...item.entry, ...(state.owner ? { parent_tool_use_id: state.owner } : {}) } as RawEntry]
     })
-    return { entries: visibleEntries, contextScanBytes: context.scannedBytes }
+    const first = result.entries[0]
+    const skipGoalOutput = first && context.contexts.get(first.byteStart)?.skipGoalOutput
+    return { entries: visibleEntries, contextScanBytes: context.scannedBytes, skipGoalOutput }
   }
 
   async getSessionHistoryPage(sessionId: string, options: {
@@ -4967,10 +5016,10 @@ export class SessionService {
     // the ownership index scans the transcript from the start, which is what
     // stalls the shared server while a model pages backward.
     const projection = options.projectContext === false
-      ? { entries: result.entries.map(item => item.entry as RawEntry), contextScanBytes: 0 }
+      ? { entries: result.entries.map(item => item.entry as RawEntry), contextScanBytes: 0, skipGoalOutput: false }
       : await this.projectHistoryPageEntries(found.filePath, result, options.signal)
     const entries = result.entries.map(item => item.entry as RawEntry)
-    const messages = this.entriesToMessages(projection.entries, options.projectContext === false ? undefined : sessionId)
+    const messages = this.entriesToMessages(projection.entries, options.projectContext === false ? undefined : sessionId, projection.skipGoalOutput)
     const response = {
       messages: mediaRefs ? messages.map(message => projectMessageMedia(message, sessionId)) : messages,
       taskNotifications: this.taskNotificationsFromEntries(entries),
@@ -5159,7 +5208,7 @@ export class SessionService {
         const projection = await this.projectHistoryPageEntries(filePath, result, undefined, true)
         const entries = result.entries.map(item => item.entry as RawEntry)
         return {
-          messages: this.entriesToMessages(projection.entries),
+          messages: this.entriesToMessages(projection.entries, undefined, projection.skipGoalOutput),
           taskNotifications: this.taskNotificationsFromEntries(entries),
           historyComplete: result.page.historyComplete,
         }
@@ -5367,8 +5416,88 @@ export class SessionService {
     repositoryOptions?: CreateSessionRepositoryOptions,
     permissionMode?: string,
     agentProfile: 'standard' | 'lean' = 'standard',
+    expertise?: ExpertiseSelection,
+    request?: SessionCreationRequest,
   ): Promise<{ sessionId: string; workDir: string; agentProfile: 'standard' | 'lean' }> {
+    const selection = parseExpertiseSelection(expertise)
+    if (expertise !== undefined && (!selection || agentProfile !== 'standard')) {
+      throw ApiError.badRequest('A valid expertise selection requires a standard session')
+    }
     if (agentProfile === 'lean' && permissionMode === 'plan') throw new Error('Plan mode is unavailable in lean sessions. Choose another permission mode.')
+    // Capture the launch choices before queuing. The authorization callbacks remain live.
+    const repository = repositoryOptions && { ...repositoryOptions }
+    const mobileInstanceId = request?.mobileInstanceId
+    const scope = this.getConfigDir()
+    const assertCurrent = () => {
+      request?.assertCurrent()
+      if (scope !== this.getConfigDir()) throw ApiError.conflict('Session storage changed; retry')
+    }
+    const create = async (creation?: CreationReceipt) => {
+      const directory = mobileInstanceId ? await resolveMobileProject(workDir, { create: true }) : workDir
+      return this.createPlaceholder(directory, repository, permissionMode, agentProfile, selection, assertCurrent, creation)
+    }
+    if (!request || (request.requestId === undefined && !request.recoverOnly)) {
+      assertCurrent()
+      const result = await create()
+      assertCurrent()
+      return result
+    }
+    const id = sessionCreationRequestId.safeParse(request.requestId)
+    if (!id.success) throw ApiError.badRequest('requestId must be a UUID v4')
+    const { recoverOnly, lanAuthorization } = request
+
+    // A request ID names only a lock, never a session or filesystem path.
+    const lock = `create:${id.data.toLowerCase()}`
+    const key = createHash('sha256').update(this.memorySessionKey(lock)).digest('base64url')
+    const fingerprint = createHash('sha256').update(JSON.stringify([
+      mobileInstanceId, request.remoteDeviceId, !!request.remoteBrowser, workDir,
+      repository?.branch, repository?.worktree ?? false, permissionMode, agentProfile, selection,
+    ])).digest('hex')
+    const result = await this.withMetadataMutation(lock, async () => {
+      assertCurrent()
+      const sessionId = SessionService.creationRequests.get(key)
+      if (sessionId === null) throw ApiError.conflict('Session is no longer an unused placeholder')
+      if (sessionId === undefined) {
+        // Recovery must not recreate a project or session when the writer has restarted.
+        if (recoverOnly) throw ApiError.conflict('Session creation could not be confirmed')
+        return create({ key, fingerprint, lanAuthorization })
+      }
+
+      const receipt = this.knownSessions.get(this.memorySessionKey(sessionId))
+      const creation = receipt?.creation
+      if (!receipt || creation?.key !== key) throw ApiError.conflict('Session is no longer an unused placeholder')
+      if (creation.fingerprint !== fingerprint || creation.lanAuthorization !== lanAuthorization) {
+        throw ApiError.conflict('requestId was reused for a different session launch')
+      }
+      // Recheck the original directory without replanning the repository.
+      const currentDirectory = mobileInstanceId
+        ? await resolveMobileProject(workDir).catch(() => null)
+        : await resolveSessionWorkspaceLaunch(workDir || os.homedir(), undefined, sessionId)
+          .then(workspace => workspace.workDir, () => null)
+      if (currentDirectory !== receipt.source.workDir) throw ApiError.conflict('Session project could not be verified')
+      await this.withUnusedPlaceholder(sessionId, () => {
+        assertCurrent()
+        // The selector may have changed while the directory was being resolved.
+        if (receipt.creation !== creation) throw ApiError.conflict('Session creation is no longer recoverable')
+        assertCreationProject(currentDirectory, creation.project)
+        request.assertUnused(sessionId)
+      })
+      return { sessionId, workDir: currentDirectory, agentProfile }
+    })
+    // A disconnect during write must not release the already committed key.
+    assertCurrent()
+    return result
+  }
+
+  private async createPlaceholder(
+    workDir: string | undefined,
+    repositoryOptions: CreateSessionRepositoryOptions | undefined,
+    permissionMode: string | undefined,
+    agentProfile: 'standard' | 'lean',
+    selection: ExpertiseSelection | undefined,
+    assertCurrent: () => void,
+    creation?: CreationReceipt,
+  ) {
     // Default to user home directory when no workDir specified
     const persist = this.shouldPersistSession()
     const resolvedWorkDir = workDir || os.homedir()
@@ -5384,9 +5513,15 @@ export class SessionService {
       sessionId,
     )
     const absWorkDir = preparedWorkspace.workDir
+    let proof: PlaceholderReceipt['creation']
+    if (creation) {
+      const project = await statFileIdentity(absWorkDir)
+      if (!project) throw ApiError.conflict('Session project could not be verified')
+      proof = { ...creation, project }
+    }
     const { additionalDirectories: configuredDirectories } = await new DesktopUiPreferencesService().getProjectDirectories(absWorkDir)
     const additionalDirectories = await validateProjectAdditionalDirectories(absWorkDir, configuredDirectories)
-    registerCanonicalFilesystemAccessRoot(absWorkDir)
+    assertCurrent()
     console.log(
       `[SessionService] createSession: requested workDir=${JSON.stringify(
         workDir,
@@ -5423,6 +5558,7 @@ export class SessionService {
       additionalDirectories,
       workDir: absWorkDir,
       agentProfile,
+      ...(selection && { expertise: selection }),
       repository: preparedWorkspace.repository,
       ...(permissionMode && VALID_SESSION_PERMISSION_MODES.has(permissionMode)
         ? { permissionMode }
@@ -5431,26 +5567,38 @@ export class SessionService {
     }
 
     const key = this.memorySessionKey(sessionId)
+    // Provisioning the directory can outlive the device authorization.
+    assertCurrent()
+    if (proof) assertCreationProject(absWorkDir, proof.project)
+    registerCanonicalFilesystemAccessRoot(absWorkDir)
+    const repoRoot = preparedWorkspace.repository?.repoRoot
+    if (repoRoot && repoRoot !== absWorkDir) registerCanonicalFilesystemAccessRoot(repoRoot)
+    // A failed write may leave bytes behind. Reserve the key before writing.
+    if (proof) SessionService.creationRequests.set(proof.key, null)
+    let source: PlaceholderReceipt['source']
     if (persist && this.shouldPersistSession()) {
       const content = JSON.stringify(initialEntry) + '\n' + JSON.stringify(metaEntry) + '\n'
       await fs.writeFile(filePath, content, 'utf-8')
-      this.knownSessions.set(key, {
+      source = {
         bytes: Buffer.byteLength(content),
         filePath,
+        workDir: absWorkDir,
         hash: createHash('sha256').update(content),
-      })
+      }
     } else {
-      const info: SessionLaunchInfo = {
+      source = {
         filePath, projectDir: sanitized, workDir: absWorkDir, additionalDirectories,
         repository: preparedWorkspace.repository, transcriptMessageCount: 0,
         customTitle: null,
         agentProfile,
+        ...(selection && { expertise: selection }),
         ...(permissionMode && VALID_SESSION_PERMISSION_MODES.has(permissionMode)
           ? { permissionMode } : {}),
       }
-      this.memoryLaunchInfo.set(key, info)
-      this.knownSessions.set(key, info)
+      this.memoryLaunchInfo.set(key, source)
     }
+    this.knownSessions.set(key, { source, creation: proof })
+    if (proof) SessionService.creationRequests.set(proof.key, sessionId)
     this.invalidateSessionListCache()
 
     return { sessionId, workDir: absWorkDir, agentProfile }
@@ -5495,18 +5643,63 @@ export class SessionService {
 
   claimPlaceholder(sessionId: string): void {
     const key = this.memorySessionKey(sessionId)
-    if (this.knownSessions.get(key)) this.knownSessions.set(key, null)
+    const receipt = this.knownSessions.get(key)
+    if (!receipt) return
+    this.spendCreation(receipt)
+    this.knownSessions.set(key, null)
+  }
+
+  private spendCreation(receipt: PlaceholderReceipt | null | undefined): void {
+    if (!receipt?.creation) return
+    SessionService.creationRequests.set(receipt.creation.key, null)
+    delete receipt.creation
+  }
+
+  private setMemoryMetadata(key: string, updated: SessionLaunchInfo): void {
+    const receipt = this.knownSessions.get(key)
+    if (receipt && this.memoryLaunchInfo.get(key) === receipt.source) receipt.source = updated
+    this.memoryLaunchInfo.set(key, updated)
+  }
+
+  private async appendMetadataEntry(
+    key: string,
+    filePath: string,
+    fields: Record<string, unknown>,
+    options: { current?: () => boolean; expectedVersion?: string; prependNewline?: boolean } = {},
+  ): Promise<void> {
+    const source = this.knownSessions.get(key)?.source
+    const line = await this.appendJsonlEntry(filePath, {
+      type: 'session-meta', isMeta: true, ...fields, timestamp: new Date().toISOString(),
+    }, undefined, options.current, options.expectedVersion, options.prependNewline)
+    // Extend only by our own bytes. A title, notification or user turn added
+    // independently must still invalidate the original placeholder receipt.
+    if (line && source && 'hash' in source && source.filePath === filePath &&
+        this.knownSessions.get(key)?.source === source) {
+      source.hash.update(line)
+      source.bytes += Buffer.byteLength(line)
+    }
   }
 
   // A renderer may still see an empty session after another window has written
   // the first turn or bound a runtime. Check the source under the writer lock.
   async discardPlaceholder(sessionId: string, assertUnused: () => void): Promise<void> {
+    await this.withUnusedPlaceholder(sessionId, assertUnused, filePath => {
+      if (filePath) unlinkSync(filePath)
+      this.forgetDeletedSession(this.memorySessionKey(sessionId), filePath)
+    })
+  }
+
+  private async withUnusedPlaceholder(
+    sessionId: string,
+    assertUnused: () => void,
+    commit?: (filePath: string | undefined) => void,
+  ): Promise<void> {
     if (!this.isValidSessionId(sessionId)) throw ApiError.notFound('Session not found')
     const scope = this.getConfigDir()
     const key = this.memorySessionKey(sessionId)
     const claimed = ApiError.conflict('Session is no longer an unused placeholder')
     await this.withMetadataMutation(sessionId, async () => {
-      const initial = this.knownSessions.get(key)
+      const initial = this.knownSessions.get(key)?.source
       if (!initial) throw claimed
       const matches = await this.findSessionFilesFromFiles(sessionId, true)
       const file = matches[0]
@@ -5525,21 +5718,21 @@ export class SessionService {
         if (scope !== this.getConfigDir() || this.pendingTaskNotificationWrites.has(sessionId) ||
             this.isSessionArchived(sessionId, false)) throw claimed
         assertUnused()
-        if (this.knownSessions.get(key) !== initial) throw claimed
+        if (this.knownSessions.get(key)?.source !== initial) throw claimed
         // No async gap between the last activity/version checks and unlink.
         if (file && version) {
           this.assertDeletionDirectory(file.filePath)
           const stat = lstatSync(file.filePath, { bigint: true })
           if (!stat.isFile() || stat.dev !== version.dev || stat.ino !== version.ino ||
               stat.size !== version.size || stat.mtimeNs !== version.mtimeNs || stat.ctimeNs !== version.ctimeNs) throw claimed
-          unlinkSync(file.filePath)
         }
-        this.forgetDeletedSession(key, file?.filePath)
+        commit?.(file?.filePath)
       })
     })
   }
 
   private forgetDeletedSession(key: string, filePath?: string): void {
+    this.spendCreation(this.knownSessions.get(key))
     this.knownSessions.delete(key)
     this.memoryLaunchInfo.delete(key)
     this.privateTitles.delete(key)
@@ -5754,8 +5947,10 @@ export class SessionService {
     // The CLI may have started a worktree transcript before transferring the launch metadata.
     if (cliRuntimeId === undefined && rawBinding === undefined) {
       for (const match of matches.slice(1)) {
-        if (await this.fileHasConversationTranscript(match.filePath)) continue
         const candidate = await this.getMetadataProjection(match.filePath, match.projectDir)
+        // The ranking scan conservatively counts oversized metadata as a turn.
+        // Use the validated projection for both the CLI pin and its expertise.
+        if (candidate.hasConversation) continue
         if (candidate.launchInfo.cliRuntimeId !== undefined || candidate.rawExecutionBinding !== undefined) {
           return readExecutionBinding(sessionId, workDir, candidate.launchInfo.cliRuntimeId, candidate.rawExecutionBinding)
         }
@@ -5769,22 +5964,101 @@ export class SessionService {
    * Placeholder desktop-created sessions have zero transcript messages.
    */
   async getSessionLaunchInfo(sessionId: string): Promise<SessionLaunchInfo | null> {
+    return (await this.readSessionLaunch(sessionId))?.launchInfo ?? null
+  }
+
+  private async placeholderExpertise(matches: SessionFileMatch[], target: string): Promise<unknown> {
+    for (const match of matches) {
+      if (match.filePath === target) continue
+      const candidate = await this.getMetadataProjection(match.filePath, match.projectDir)
+      if (!candidate.hasConversation && candidate.rawExpertise !== undefined) return candidate.rawExpertise
+    }
+  }
+
+  private async readSessionLaunch(sessionId: string): Promise<{
+    launchInfo: SessionLaunchInfo
+    source?: SessionMetadataProjection
+  } | null> {
     if (isSideChatId(sessionId)) {
       const side = getSideChat(sessionId)
-      return side && !side.closed ? structuredClone({ ...side.launchInfo, additionalDirectories: side.launchInfo.additionalDirectories ?? [] }) : null
+      if (!side || side.closed) return null
+      return { launchInfo: structuredClone({ ...side.launchInfo, additionalDirectories: side.launchInfo.additionalDirectories ?? [] }) }
     }
     const memory = this.memoryLaunchInfo.get(this.memorySessionKey(sessionId))
     const matches = await this.findSessionFiles(sessionId)
     const found = matches[0]
-    if (!found) return memory ? structuredClone({ ...memory, additionalDirectories: memory.additionalDirectories ?? [], transcriptMessageCount: 0 }) : null
+    if (!found) {
+      if (!memory) return null
+      return { launchInfo: structuredClone({
+        ...memory, expertise: memory.expertise ?? { version: 1, ids: [] },
+        additionalDirectories: memory.additionalDirectories ?? [], transcriptMessageCount: 0,
+      }) }
+    }
 
-    const projection = await this.getMetadataProjection(found.filePath, found.projectDir)
+    let projection = await this.getMetadataProjection(found.filePath, found.projectDir)
+    if (projection.rawExpertise === undefined && matches.length > 1) {
+      projection = { ...projection, rawExpertise: await this.placeholderExpertise(matches, found.filePath) }
+    }
+    // Only absent fields mean general assistance. Preserve unreadable selections
+    // for metadata transfer and clear while allowing unrelated session operations.
+    const expertise: ExpertiseSelection | undefined = projection.rawExpertise === undefined
+      ? { version: 1, ids: [] }
+      : parseExpertiseSelection(projection.rawExpertise)
     const projected = projection.launchInfo
-    const launchInfo = { ...projected, ...memory, additionalDirectories: [...(memory?.additionalDirectories ?? projected.additionalDirectories ?? [])], transcriptMessageCount: projected.transcriptMessageCount }
+    const launchInfo = {
+      ...projected,
+      ...memory,
+      expertise: expertise && memory?.expertise ? structuredClone(memory.expertise) : expertise,
+      additionalDirectories: [...(memory?.additionalDirectories ?? projected.additionalDirectories ?? [])],
+      transcriptMessageCount: projected.transcriptMessageCount,
+    }
     const selection = await this.resolveExecutionBinding(
       sessionId, matches, launchInfo.workDir, launchInfo.cliRuntimeId, memory?.executionBinding ?? projection.rawExecutionBinding,
     )
-    return { ...launchInfo, ...selection }
+    return { launchInfo: { ...launchInfo, ...selection }, source: projection }
+  }
+
+  async updateSessionExpertise(sessionId: string, input: unknown, previous: unknown): Promise<ExpertiseSelection> {
+    const expertise = parseExpertiseSelection(input)
+    const expected = parseExpertiseSelection(previous)
+    if (!expertise || !expected) throw ApiError.badRequest('Valid expertise and previous selections are required')
+    const key = this.memorySessionKey(sessionId)
+    const persist = this.shouldPersistSession()
+    return this.withMetadataMutation(sessionId, async () => {
+      const state = await this.readSessionLaunch(sessionId)
+      if (!state) throw ApiError.notFound('Session not found')
+      if (key !== this.memorySessionKey(sessionId)) throw ApiError.conflict('Session storage changed; retry')
+      const { launchInfo, source } = state
+      const binding = launchInfo.executionBinding
+      if (isSideChatId(sessionId) || launchInfo.isTeamWorker || launchInfo.agentProfile === 'lean' ||
+          launchInfo.cliRuntimeId === 'installed' || (binding && binding.driverId !== 'legacy-echoflow-runtime')) {
+        throw new ApiError(409, 'Expertise requires the bundled standard CLI.', 'EXPERTISE_UNAVAILABLE')
+      }
+      const current = launchInfo.expertise
+      if (!current) throw ApiError.conflict('Invalid or unsupported session expertise')
+      if (isDeepStrictEqual(current, expertise)) return expertise
+      if (!isDeepStrictEqual(current, expected)) throw ApiError.conflict('Session expertise changed')
+
+      const writeToDisk = source && persist && this.shouldPersistSession()
+      if (writeToDisk) {
+        // Compare and append to the same file, including for legacy unbound transcripts.
+        const stored = source.rawExpertise as Record<string, unknown> | undefined
+        const { sourceVersion, nextOffset, scannedBytes, omittedRecords } = source.scan
+        if (nextOffset < scannedBytes && omittedRecords) throw ApiError.conflict('Incomplete session record')
+        await this.appendMetadataEntry(key, source.launchInfo.filePath, { expertise: { ...stored, ...expertise } }, {
+          current: () => key === this.memorySessionKey(sessionId),
+          expectedVersion: sourceVersion,
+          prependNewline: nextOffset < scannedBytes,
+        })
+      }
+      if (!writeToDisk || this.memoryLaunchInfo.has(key)) {
+        // Once an explicit edit is durable, later writers own the disk selection.
+        this.setMemoryMetadata(key, { ...launchInfo, expertise: writeToDisk ? undefined : structuredClone(expertise) })
+      }
+      // Selector edits keep cleanup eligibility but invalidate the original launch options.
+      this.spendCreation(this.knownSessions.get(key))
+      return expertise
+    })
   }
 
   async deleteSessionFile(sessionId: string): Promise<void> {
@@ -5824,7 +6098,8 @@ export class SessionService {
     try {
       await Promise.allSettled(pendingWrites.map((pending) => pending.promise))
 
-      const storedInfo = await this.getSessionLaunchInfo(sessionId)
+      const stored = await this.readSessionLaunch(sessionId)
+      const storedInfo = stored?.launchInfo
       if (!storedInfo && !this.hasSessionLifetime(sessionId)) throw ApiError.notFound(`Session not found: ${sessionId}`)
       const executionBinding = clearedExecutionBinding(storedInfo?.executionBinding)
       if (!persist || !this.shouldPersistSession()) {
@@ -5940,6 +6215,9 @@ export class SessionService {
 
         const metaEntry = {
           ...preserved.extra,
+          // The CLI stamps the worker entrypoint on turns removed by clear.
+          ...(storedInfo?.isTeamWorker && { entrypoint: TEAM_WORKER_ENTRYPOINT }),
+          ...(stored?.source?.rawExpertise !== undefined && { expertise: stored.source.rawExpertise }),
           ...(hasLegacyArchive ? { archived: legacyArchived } : {}),
           agentProfile: preserved.agentProfile,
           type: 'session-meta',
@@ -6332,8 +6610,11 @@ export class SessionService {
         !metadata.repository && storedInfo?.workDir === workDir && !storedInfo.customTitle &&
         !storedInfo.repository && storedInfo.transcriptMessageCount === 0 &&
         isDeepStrictEqual(additionalDirectories, storedInfo.additionalDirectories ?? [])
-      if (!prewarm) this.claimPlaceholder(sessionId)
-      const receipt = this.knownSessions.get(key)
+      if (!prewarm) {
+        this.claimPlaceholder(sessionId)
+      } else if (metadata.permissionMode && metadata.permissionMode !== (storedInfo.permissionMode ?? 'default')) {
+        this.spendCreation(this.knownSessions.get(key))
+      }
       const projectDir = this.sanitizePath(workDir)
       const previousInfo = storedInfo ?? (!persist && this.hasSessionLifetime(sessionId) ? {
         filePath: path.join(this.getProjectsDir(), projectDir, `${sessionId}.jsonl`),
@@ -6357,8 +6638,7 @@ export class SessionService {
           effortLevel: resolveSessionEffortLevel(metadata, previousInfo.effortLevel),
           ...resolveSessionModes(metadata, previousInfo),
         }
-        if (receipt && this.memoryLaunchInfo.get(key) === receipt) this.knownSessions.set(key, updated)
-        this.memoryLaunchInfo.set(key, updated)
+        this.setMemoryMetadata(key, updated)
       }
       if (!persist || !this.shouldPersistSession()) {
         if (metadata.customTitle) this.rememberPrivateTitle(sessionId, metadata.customTitle)
@@ -6409,6 +6689,8 @@ export class SessionService {
         sessionId, targetLaunchInfo.workDir, targetLaunchInfo.cliRuntimeId, projection?.rawExecutionBinding,
       )
       const runtimeNeedsTransfer = !isDeepStrictEqual(selection.executionBinding, targetSelection?.executionBinding)
+      const expertise = projection?.rawExpertise === undefined
+        ? await this.placeholderExpertise(matches, targetFilePath) : undefined
       const targetDirectories = targetLaunchInfo?.additionalDirectories
       let scopeNeedsTransfer = metadata.additionalDirectories !== undefined && targetDirectories === undefined
       if (metadata.additionalDirectories === undefined) {
@@ -6448,7 +6730,7 @@ export class SessionService {
         }
       }
 
-      if (!scopeNeedsTransfer && !runtimeNeedsTransfer && !customTitle && !this.memoryLaunchInfo.has(this.memorySessionKey(sessionId))) {
+      if (!scopeNeedsTransfer && !runtimeNeedsTransfer && expertise === undefined && !customTitle && !this.memoryLaunchInfo.has(this.memorySessionKey(sessionId))) {
         if (this.metadataMatchesLaunchInfo(previousInfo, {
           ...metadata,
           cliRuntimeId,
@@ -6466,13 +6748,12 @@ export class SessionService {
         throw ApiError.conflict('Runtime changed during configuration')
       }
 
-      const line = await this.appendJsonlEntry(targetFilePath, {
-        type: 'session-meta',
-        isMeta: true,
+      await this.appendMetadataEntry(key, targetFilePath, {
         workDir: normalizedWorkDir,
         additionalDirectories,
         ...selection,
         agentProfile: storedInfo?.agentProfile ?? 'standard',
+        ...(expertise !== undefined && { expertise }),
         repository,
         ...(metadata.permissionMode && VALID_SESSION_PERMISSION_MODES.has(metadata.permissionMode)
           ? { permissionMode: metadata.permissionMode }
@@ -6485,16 +6766,7 @@ export class SessionService {
           ? { effortLevel: metadata.effortLevel }
           : {}),
         ...readRuntimeModes(metadata),
-        timestamp: new Date().toISOString(),
-      }, undefined, native ? expectedRuntime?.openingCurrent : undefined, native ? version : undefined)
-
-      // Extend the expected bytes only. Reading the file back as a new baseline
-      // could silently adopt a concurrent title, notification or foreign write.
-      if (line && receipt && 'hash' in receipt && receipt.filePath === targetFilePath &&
-          this.knownSessions.get(key) === receipt) {
-        receipt.hash.update(line)
-        receipt.bytes += Buffer.byteLength(line)
-      }
+      }, native ? { current: expectedRuntime?.openingCurrent, expectedVersion: version } : undefined)
 
       if (customTitle && this.canPersistTitle(sessionId, customTitle)) {
         await this.appendJsonlEntry(targetFilePath, {
@@ -7017,8 +7289,9 @@ export class SessionService {
   // Private helpers
   // --------------------------------------------------------------------------
 
-  private entriesToMessages(entries: RawEntry[], sessionId?: string): MessageEntry[] {
+  private entriesToMessages(entries: RawEntry[], sessionId?: string, skipGoalOutput = false): MessageEntry[] {
     const messages: MessageEntry[] = []
+    const goalContext = { skipOutput: skipGoalOutput }
     const entriesByUuid = new Map<string, RawEntry>()
     const parentToolUseIdCache = new Map<string, string | undefined>()
 
@@ -7053,7 +7326,7 @@ export class SessionService {
         continue
       }
 
-      const goalLocalCommandMessage = this.goalLocalCommandEntryToMessage(entry)
+      const goalLocalCommandMessage = this.goalLocalCommandEntryToMessage(entry, goalContext)
       if (goalLocalCommandMessage) {
         messages.push(goalLocalCommandMessage)
         continue

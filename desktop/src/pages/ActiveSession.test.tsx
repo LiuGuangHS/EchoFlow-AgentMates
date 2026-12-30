@@ -194,7 +194,9 @@ afterEach(() => {
   viewportMocks.isMobile = false
   useTabStore.setState({ tabs: [], activeTabId: null })
   useSessionStore.setState({ sessions: [], activeSessionId: null, isLoading: false, error: null })
-  useChatStore.setState({ sessions: {} })
+  // Zustand copies spied actions into new state objects. restoreAllMocks only
+  // restores the object on which the spy was installed.
+  useChatStore.setState(useChatStore.getInitialState(), true)
   useSessionCliRuntimeStore.setState(useSessionCliRuntimeStore.getInitialState(), true)
   useSettingsStore.setState({ locale: 'en' })
   useTeamStore.getState().stopMemberPolling()
@@ -1177,7 +1179,7 @@ describe('ActiveSession task polling', () => {
     expect(screen.getByTestId('chat-input')).toHaveAttribute('data-variant', 'default')
   })
 
-  it('renders the current goal as a lightweight header strip without a page-level panel', () => {
+  it('renders the current goal as a lightweight header strip without a page-level panel', async () => {
     const sessionId = 'goal-visible-session'
 
     useSessionStore.setState({
@@ -1240,7 +1242,7 @@ describe('ActiveSession task polling', () => {
       },
     })
 
-    render(<ActiveSession />)
+    await act(async () => { render(<ActiveSession />) })
 
     expect(screen.queryByTestId('active-goal-panel')).not.toBeInTheDocument()
     expect(screen.getByTestId('active-goal-strip')).toBeInTheDocument()
@@ -1248,7 +1250,7 @@ describe('ActiveSession task polling', () => {
     expect(screen.getByTestId('message-list')).toBeInTheDocument()
   })
 
-  it('does not keep a completed goal pinned in the header', () => {
+  it('does not keep a completed goal pinned in the header', async () => {
     const sessionId = 'goal-completed-session'
 
     useSessionStore.setState({
@@ -1307,7 +1309,7 @@ describe('ActiveSession task polling', () => {
       },
     })
 
-    render(<ActiveSession />)
+    await act(async () => { render(<ActiveSession />) })
 
     expect(screen.queryByTestId('active-goal-strip')).not.toBeInTheDocument()
     expect(screen.getByTestId('message-list')).toBeInTheDocument()
@@ -3485,11 +3487,11 @@ describe('ActiveSession header', () => {
     expect(heading.className).not.toMatch(/text-\[22px\]/)
   })
 
-  it('gives the metadata its own line under the title', () => {
+  it('gives the metadata its own line under the title', async () => {
     const sessionId = 'header-meta-session'
     mountSessionWithLongTitle(sessionId)
 
-    render(<ActiveSession />)
+    await act(async () => { render(<ActiveSession />) })
 
     expect(screen.getByTestId('session-chat-surface')).toHaveAttribute(
       'data-session-chat-kind',
@@ -3504,7 +3506,7 @@ describe('ActiveSession header', () => {
     expect(within(titleRow).queryByText('2 messages')).not.toBeInTheDocument()
     expect(within(meta).getByText('2 messages')).toBeInTheDocument()
     expect(within(meta).getByText('15k API tokens')).toBeInTheDocument()
-    expect(header).toHaveClass('py-3.5')
+    expect(header).toHaveClass('session-heading', 'px-6', 'py-3')
   })
 
   it('leads the metadata with where the session runs: project folder, then branch', async () => {
@@ -3614,6 +3616,28 @@ describe('ActiveSession activity panel auto-close grace', () => {
       },
     }) as never)
   }
+
+  it('labels the goal as waiting while teammates work and only shows a loop for foreground work', async () => {
+    useSettingsStore.setState({ locale: 'en' })
+    const goal = { action: 'status', objective: 'ship docs', updatedAt: 1 }
+    seedActivitySession({
+      activeGoal: { ...goal, status: 'waiting_team', message: 'Goal waiting for teammates: review pending' },
+    })
+    await act(async () => { render(<ActiveSession />) })
+    const strip = screen.getByTestId('active-goal-strip')
+    expect(strip).toHaveTextContent('Waiting for teammates')
+    expect(screen.getByText('Waiting for teammates')).toHaveAttribute('title', 'Reason for waiting: review pending')
+    expect(strip).toHaveTextContent('ship docs')
+    expect(strip).not.toHaveTextContent(/Loop running|waiting_team|Goal waiting for teammates:/)
+    act(() => patchSession({ chatState: 'thinking' }))
+    expect(strip).toHaveTextContent('Waiting for teammates')
+    act(() => patchSession({ activeGoal: { ...goal, status: 'continuing' } }))
+    expect(strip).toHaveTextContent('Loop running')
+    act(() => patchSession({ chatState: 'idle' }))
+    expect(strip).not.toHaveTextContent('Loop running')
+    act(() => patchSession({ activeGoal: null }))
+    expect(screen.queryByTestId('active-goal-strip')).toBeNull()
+  })
 
   it('keeps the panel open through transient empty states and only closes after the grace period', () => {
     vi.useFakeTimers()

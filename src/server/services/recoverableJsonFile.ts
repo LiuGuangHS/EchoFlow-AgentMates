@@ -3,7 +3,7 @@ import { randomBytes } from 'node:crypto'
 import { dirname } from 'node:path'
 import { ApiError } from '../middleware/errorHandler.js'
 import { assertHeld, lock, lockDirectoryGuard, withLease } from '../../utils/lockfile.js'
-import { decodeJsonText } from '../../utils/jsonRead.js'
+import { AmbiguousJsonError, decodeJsonText, parseStoredJson, stringifyJsonUpdate, type VersionField } from '../../utils/jsonRead.js'
 
 export type JsonFileSnapshot = { raw?: Buffer }
 export type JsonFileUpdate = { filePath: string; previous: Buffer | undefined; contents: Buffer }
@@ -14,6 +14,7 @@ type RecoverableJsonFileOptions<T> = {
   label: string
   defaultValue: T
   normalize: (value: unknown, raw: string) => T | null
+  isVersionField?: VersionField
   snapshot?: JsonFileSnapshot
 }
 
@@ -80,7 +81,7 @@ export async function publishJsonFile(
   value: unknown,
   commit: CommitJsonUpdate = replaceSnapshot,
 ): Promise<void> {
-  const contents = Buffer.from(JSON.stringify(value, null, 2) + '\n')
+  const contents = Buffer.from(stringifyJsonUpdate(value, previous) + '\n')
   await commit({ filePath, previous, contents })
 }
 
@@ -129,6 +130,7 @@ export async function readRecoverableJsonFile<T>({
   label,
   defaultValue,
   normalize,
+  isVersionField,
   snapshot,
 }: RecoverableJsonFileOptions<T>): Promise<T> {
   let raw: Buffer
@@ -149,8 +151,9 @@ export async function readRecoverableJsonFile<T>({
       if (snapshot) snapshot.raw = raw
       return cloneDefault(defaultValue)
     }
-    parsed = JSON.parse(text)
+    parsed = parseStoredJson(text, { isVersionField })
   } catch (error) {
+    if (error instanceof AmbiguousJsonError) throw ApiError.conflict(error.message)
     await quarantineInvalidJsonFile(
       filePath,
       label,

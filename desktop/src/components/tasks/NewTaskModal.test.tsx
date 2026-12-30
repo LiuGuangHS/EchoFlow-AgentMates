@@ -212,6 +212,121 @@ describe('NewTaskModal', () => {
       return screen.getByRole('button', { name: 'Create task' })
     }
 
+    it('pairs the error colors on both review fields without styling the SHA hint as an error', () => {
+      useSessionStore.setState({ activeSessionId: 'chat' })
+      renderModal()
+      fillCreateForm()
+      fireEvent.click(screen.getByRole('checkbox', { name: 'Incremental Git review' }))
+      fireEvent.change(screen.getByLabelText(/^Local branch/), { target: { value: 'topic..bad' } })
+      fireEvent.change(screen.getByLabelText(/^Start after commit SHA/), { target: { value: 'abc' } })
+
+      const alerts = screen.getAllByRole('alert')
+      expect(alerts).toHaveLength(2)
+      for (const alert of alerts) {
+        expect(alert.parentElement).toHaveClass(
+          '[&>[role=alert]]:bg-[var(--color-error-container)]',
+          '[&>[role=alert]]:text-[var(--color-on-error-container)]',
+        )
+      }
+      expect(screen.getByText(translate('en', 'newTask.reviewHint'))).toHaveClass('text-[var(--color-text-secondary)]')
+    })
+
+    it('creates a Git review through the existing chat and HTTP entry, validating both ends without rewriting instructions', async () => {
+      useSessionStore.setState({ activeSessionId: 'chat' })
+      const post = vi.spyOn(api, 'post').mockResolvedValue({ task: { id: 'review' } })
+      renderModal()
+      const create = fillCreateForm()
+      const toggle = screen.getByRole('checkbox', { name: 'Incremental Git review' })
+      expect(toggle).not.toBeChecked()
+      fireEvent.click(toggle)
+      expect(screen.getByText(translate('en', 'newTask.reviewHint'))).toBeVisible()
+      const branch = screen.getByLabelText(/^Local branch/)
+      const base = screen.getByLabelText(/^Start after commit SHA/)
+      expect(branch).toHaveValue('main')
+      expect(base).toHaveValue('')
+      expect(base).toHaveAccessibleDescription(translate('en', 'newTask.reviewHint'))
+      fireEvent.change(branch, { target: { value: '--all' } })
+      expect(branch).toHaveAccessibleDescription(translate('en', 'newTask.reviewInvalidBranch'))
+      expect(create).toBeDisabled()
+      fireEvent.change(branch, { target: { value: 'release/v2' } })
+      fireEvent.change(base, { target: { value: 'HEAD~1' } })
+      expect(base).toHaveAccessibleDescription([translate('en', 'newTask.reviewHint'), translate('en', 'newTask.reviewInvalidSha')].join(' '))
+      expect(create).toBeDisabled()
+      fireEvent.change(base, { target: { value: 'A'.repeat(40) } })
+      await act(async () => { fireEvent.click(create) })
+      expect(post).toHaveBeenCalledOnce()
+      expect(post.mock.calls[0]?.[1]).toMatchObject({
+        execution: { kind: 'session', targetSessionId: 'chat' }, prompt: 'Check the build',
+        review: { branch: 'release/v2', startAfter: 'a'.repeat(40) },
+      })
+    })
+
+    it('saves a new conversation review with its selected workspace and a localized first-run instruction', async () => {
+      useSessionStore.setState({ activeSessionId: 'chat', sessions: [{
+        id: 'chat', title: 'Chat', createdAt: '', modifiedAt: '', messageCount: 0, projectPath: '/work', workDir: '/work', workDirExists: true,
+      }] })
+      const createTask = vi.fn(async () => {})
+      useTaskStore.setState({ createTask })
+      renderModal('zh')
+      fireEvent.change(screen.getByLabelText(/^名称/), { target: { value: '审查' } })
+      fireEvent.click(screen.getByRole('checkbox', { name: '增量 Git 审查' }))
+      expect(screen.getByLabelText('任务指令')).toHaveValue(translate('zh', 'newTask.reviewPrompt'))
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: translate('zh', 'newTask.create') })) })
+      expect(createTask).toHaveBeenCalledWith(expect.objectContaining({
+        folderPath: '/work', execution: { kind: 'new-session' }, review: { branch: 'main' },
+      }))
+    })
+
+    it.each(['rename', 'change', 'remove', 'reset'])('edits an incremental review via the task editor (%s)', async action => {
+      useSettingsStore.setState({ locale: 'en' })
+      const review = { branch: 'trunk', startAfter: 'b'.repeat(40) }
+      const task = {
+        id: 'review', revision: 7, createdAt: 1, cron: '0 9 * * *', name: 'Review', prompt: 'Read this',
+        execution: { kind: 'session' as const, targetSessionId: 'chat' }, review,
+        reviewState: {
+          cursor: 'c'.repeat(40),
+          ...(action === 'reset' && { blocked: { reason: 'uncertain' as const, runId: 'blocked-run' } }),
+        },
+      }
+      useTaskStore.setState({ tasks: [task], editorTaskId: task.id, fetchTasks: vi.fn(async () => {}) })
+      const put = vi.spyOn(api, 'put').mockResolvedValue({ task })
+      render(<TaskEditorHost />)
+      const save = screen.getByRole('button', { name: 'Save changes' })
+      expect(screen.getByText(/Reviewed through/)).toHaveTextContent(task.reviewState.cursor)
+      const branch = screen.getByLabelText(/^Local branch/)
+      const base = screen.getByLabelText(/^Start after commit SHA/)
+      expect(branch).toHaveValue('trunk')
+      expect(base).toHaveValue(review.startAfter)
+      if (action === 'rename') fireEvent.change(screen.getByLabelText(/^Name/), { target: { value: 'Renamed' } })
+      if (action === 'remove') fireEvent.click(screen.getByRole('checkbox', { name: 'Incremental Git review' }))
+      if (action === 'change') {
+        fireEvent.change(branch, { target: { value: 'topic/new' } })
+        fireEvent.change(base, { target: { value: '' } })
+        expect(screen.getByRole('button', { name: 'Pause' })).toBeDisabled()
+      }
+      if (action === 'reset') {
+        expect(screen.getByRole('alert')).toHaveTextContent(translate('en', 'tasks.reviewUncertain'))
+        expect(screen.getByRole('alert')).toHaveClass(
+          'bg-[var(--color-warning-container)]', 'text-[var(--color-on-warning-container)]',
+        )
+        expect(screen.queryByRole('button', { name: 'Resume' })).toBeNull()
+        fireEvent.change(base, { target: { value: task.reviewState.cursor } })
+        expect(save).toBeDisabled()
+        fireEvent.click(screen.getByRole('checkbox', { name: translate('en', 'newTask.reviewReset') }))
+      }
+      await act(async () => { fireEvent.click(save) })
+      expect(put).toHaveBeenCalledOnce()
+      const body = put.mock.calls[0]?.[1]
+      expect(body).toMatchObject({ expectedRevision: 7 })
+      expect(body).not.toHaveProperty('reviewState')
+      if (action === 'rename') expect(body).not.toHaveProperty('review')
+      if (action === 'remove') expect(body).toMatchObject({ review: null })
+      if (action === 'change') expect(body).toMatchObject({ review: { branch: 'topic/new' } })
+      if (action === 'reset') expect(body).toMatchObject({
+        reviewResetRunId: 'blocked-run', review: { branch: 'trunk', startAfter: task.reviewState.cursor },
+      })
+    })
+
     it('retries an unconfirmed create on HTTP with one UUID until the payload changes or creation succeeds', async () => {
       useSessionStore.setState({ activeSessionId: 'chat' })
       const post = vi.spyOn(api, 'post')

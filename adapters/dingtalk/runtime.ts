@@ -15,13 +15,15 @@ import { MessageDedup } from '../common/message-dedup.js'
 import { MessageBuffer } from '../common/message-buffer.js'
 import { loadConfig } from '../common/config.js'
 import { formatImHelp, formatImStatus, formatPermissionRequest, splitMessage } from '../common/format.js'
-import {
-  formatPermissionInstructions,
-  parsePermissionCommand,
-  type PermissionDecision,
-} from '../common/permission.js'
+import { formatPermissionInstructions, type PermissionDecision } from '../common/permission.js'
 import { SessionStore, type SessionEntry } from '../common/session-store.js'
-import { formatImPermissionSubmissionNotice, submitImPermissionDecision, syncImPermissionState } from '../common/permission-sync.js'
+import {
+  captureImPermissionCommands,
+  formatImPermissionSubmissionNotice,
+  imPermissionInstance,
+  submitImPermissionDecision,
+  syncImPermissionState,
+} from '../common/permission-sync.js'
 import { SessionSelectionController } from '../common/session-selection.js'
 import { type RecentProject } from '../common/http-client.js'
 import { createAdapterClient } from '../common/adapter-client.js'
@@ -517,7 +519,7 @@ async function sendPermissionRequest(chatId: string, msg: ServerMessage): Promis
   if (templateId && target) {
     const card = await aiCards.createForTarget(target, {
       cardTemplateId: templateId,
-      outTrackId: `permission_${msg.requestId}`,
+      outTrackId: `permission_${msg.requestInstanceId ?? msg.requestId}`,
       callbackRouteKey: DINGTALK_PERMISSION_CARD_CALLBACK_ROUTE,
       cardParamMap: buildDingTalkPermissionCardParams(msg.toolName, msg.input, msg.requestId),
     })
@@ -528,14 +530,6 @@ async function sendPermissionRequest(chatId: string, msg: ServerMessage): Promis
   }
 
   await sendText(chatId, `${requestText}\n\n${instructions}`)
-}
-
-async function handlePermissionCommand(chatId: string, text: string): Promise<boolean> {
-  const decision = parsePermissionCommand(text, pendingPermissions.get(chatId))
-  if (!decision) return false
-
-  await handlePermissionDecision(chatId, decision)
-  return true
 }
 
 async function handlePermissionDecision(chatId: string, decision: PermissionDecision): Promise<void> {
@@ -553,13 +547,15 @@ async function routeUserMessage(
 ): Promise<void> {
   const trimmed = text.trim()
   const stop = trimmed === '/stop' || trimmed === '停止' ? prepareStop(bridge, sessionStore, chatId) : undefined
+  const parsePermission = captureImPermissionCommands(pendingPermissions.get(chatId))
   return enqueue(chatId, async () => {
     const target = typeof attachmentsOrLoader === 'function' ? captureSessionBinding(chatId, bridge, sessionStore) : undefined
     const attachments = typeof attachmentsOrLoader === 'function' ? await attachmentsOrLoader() : attachmentsOrLoader
     target?.assertUnchanged()
     const hasAttachments = attachments.length > 0
 
-    if (!hasAttachments && await handlePermissionCommand(chatId, trimmed)) return
+    const decision = !hasAttachments ? parsePermission(trimmed) : null
+    if (decision) return handlePermissionDecision(chatId, decision)
 
     if (!hasAttachments && await sessionSelectionController.handleInput(chatId, trimmed)) return
 
@@ -652,8 +648,9 @@ async function handleCardCallback(raw: unknown): Promise<void> {
 
   const { action, userId, outTrackId } = callback
   const recipient = pendingPermissionRecipients.get(action.requestId)
+  const instance = recipient && imPermissionInstance(pendingPermissions.get(recipient.chatId), action.requestId)
   if (!recipient || recipient.userId !== userId || !isAllowedUser('dingtalk', userId)
-    || outTrackId !== `permission_${action.requestId}`) {
+    || outTrackId !== `permission_${instance ?? action.requestId}`) {
     console.warn('[DingTalk][Card] permission callback rejected')
     return
   }

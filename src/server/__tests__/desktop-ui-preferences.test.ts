@@ -1,13 +1,19 @@
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { handleDesktopUiApi } from '../api/desktop-ui.js'
+import { PET_ACCESS_TOKEN_ENV } from '../localAccessAuth.js'
+import { isPetHttpRequestAllowed } from '../petAccessPolicy.js'
 import { DesktopUiPreferencesService, type DesktopVoiceInputPreferences } from '../services/desktopUiPreferencesService.js'
+import type { ExpertiseId, ExpertisePreferences } from '../../shared/expertise.js'
+import { isPhoneWorkspaceRoute } from '../../shared/phoneWorkspace.js'
 import { PRODUCT_IDENTITY, PRODUCT_NAME, PRODUCT_REPO_URL } from '../../utils/productIdentity.generated.js'
 
 let tmpDir: string
 let originalConfigDir: string | undefined
+
+const EMPTY_EXPERTISE: ExpertisePreferences = { presets: [], projects: {}, defaults: [], revision: 0 }
 
 const DEFAULT_PET_PREFERENCES = {
   enabled: false,
@@ -66,6 +72,11 @@ async function readDesktopUiFile(): Promise<Record<string, unknown>> {
   return JSON.parse(raw) as Record<string, unknown>
 }
 
+async function writeDesktopUiFile(contents: Record<string, unknown>) {
+  await fs.mkdir(path.join(tmpDir, 'echoflow-code'), { recursive: true })
+  await fs.writeFile(path.join(tmpDir, 'echoflow-code', 'desktop-ui.json'), JSON.stringify(contents), 'utf-8')
+}
+
 describe('DesktopUiPreferencesService', () => {
   beforeEach(setup)
   afterEach(teardown)
@@ -88,6 +99,7 @@ describe('DesktopUiPreferencesService', () => {
       },
       pet: DEFAULT_PET_PREFERENCES,
       voiceInput: DEFAULT_VOICE_INPUT_PREFERENCES,
+      expertise: EMPTY_EXPERTISE,
       projectAdditionalDirectories: {},
       projectDisplayNames: {},
       sidebar: {
@@ -299,6 +311,7 @@ describe('DesktopUiPreferencesService', () => {
       },
       pet: DEFAULT_PET_PREFERENCES,
       voiceInput: DEFAULT_VOICE_INPUT_PREFERENCES,
+      expertise: EMPTY_EXPERTISE,
       projectAdditionalDirectories: {},
       projectDisplayNames: {
         '/workspace/alpha': 'Alpha project',
@@ -322,6 +335,7 @@ describe('DesktopUiPreferencesService', () => {
       },
       pet: DEFAULT_PET_PREFERENCES,
       voiceInput: DEFAULT_VOICE_INPUT_PREFERENCES,
+      expertise: EMPTY_EXPERTISE,
       projectAdditionalDirectories: {},
       projectDisplayNames: {
         '/workspace/alpha': 'Alpha project',
@@ -645,6 +659,7 @@ describe('DesktopUiPreferencesService', () => {
       },
       pet: DEFAULT_PET_PREFERENCES,
       voiceInput: DEFAULT_VOICE_INPUT_PREFERENCES,
+      expertise: EMPTY_EXPERTISE,
       projectAdditionalDirectories: {},
       projectDisplayNames: {},
       sidebar: {
@@ -1140,14 +1155,337 @@ describe('desktop UI preferences API', () => {
   })
 })
 
-describe('DesktopUiPreferencesService voiceInput section', () => {
+describe('desktop UI expertise preferences', () => {
   beforeEach(setup)
   afterEach(teardown)
 
-  async function writeDesktopUiFile(contents: Record<string, unknown>) {
-    await fs.mkdir(path.join(tmpDir, 'echoflow-code'), { recursive: true })
-    await fs.writeFile(path.join(tmpDir, 'echoflow-code', 'desktop-ui.json'), JSON.stringify(contents), 'utf-8')
+  const endpoint = '/api/desktop-ui/preferences/expertise'
+  function put(change: unknown, revision: unknown) {
+    const { req, url, segments } = makeRequest('PUT', endpoint, { change, revision })
+    return handleDesktopUiApi(req, url, segments, { localTrustedRequest: true })
   }
+
+  test('normalizes old schema files without expertise on read and merges the first write', async () => {
+    const old = {
+      schemaVersion: 4, futureRoot: true, sidebar: { pinnedProjects: ['/work'], futureSidebar: 2 },
+      projectDisplayNames: { '/work': 'Work' },
+      projectAdditionalDirectories: { 'c:/work': ['c:/extra'] },
+      voiceInput: { enabled: false, language: 'future-locale', futureVoice: 3 },
+    }
+    await writeDesktopUiFile(old)
+    const { req, url, segments } = makeRequest('GET', '/api/desktop-ui/preferences')
+    const read = await handleDesktopUiApi(req, url, segments, { localTrustedRequest: true })
+    expect(await read.json()).toMatchObject({
+      exists: true, preferences: { expertise: EMPTY_EXPERTISE, voiceInput: { language: 'auto' } },
+    })
+    expect(await readDesktopUiFile()).toEqual(old)
+
+    const ids: ExpertiseId[] = ['research', 'coding', 'data-analysis', 'writing']
+    const saved = await put({ type: 'savePreset', preset: { name: '  联合  研究  ', ids } }, 0)
+    const expertise = { ...EMPTY_EXPERTISE, presets: [{ name: '联合  研究', ids }], revision: 1 }
+    expect(saved.status).toBe(200)
+    expect(await saved.json()).toEqual({ ok: true, expertise })
+    expect(await readDesktopUiFile()).toMatchObject({ ...old, schemaVersion: 7, expertise })
+    expect((await new DesktopUiPreferencesService().readPreferences()).preferences.expertise).toEqual(expertise)
+  })
+
+  test('updates a named preset in place, preserving unknown fields, and deletes by trimmed name', async () => {
+    const first = { name: '研究', ids: ['research'], futurePreset: { keep: 1 } }
+    const second = { name: '分析', ids: ['data-analysis'] }
+    const original = { ...EMPTY_EXPERTISE, revision: 5, presets: [first, second], futureExpertise: true }
+    await writeDesktopUiFile({ schemaVersion: 7, expertise: original })
+    const change = { type: 'savePreset', preset: { name: ' 研究 ', ids: ['writing', 'research'] } }
+    const updated = { ...original, presets: [{ ...first, ids: change.preset.ids }, second], revision: 6 }
+    expect(await (await put(change, 5)).json()).toEqual({ ok: true, expertise: updated })
+    await new DesktopUiPreferencesService().updateProfilePreferences({ displayName: 'Operator' })
+    expect((await readDesktopUiFile()).expertise).toEqual(updated)
+    const deleted = await put({ type: 'deletePreset', name: '  研究 ' }, 6)
+    expect(await deleted.json()).toEqual({ ok: true, expertise: { ...updated, presets: [second], revision: 7 } })
+  })
+
+  test('uses the display-name project key and distinguishes general assistance from inheritance', async () => {
+    const service = new DesktopUiPreferencesService()
+    const { projectKey } = await service.updateProjectDisplayName({ projectKey: 'c:/代码 space/repo', displayName: 'Repo' })
+    const defaults: ExpertiseId[] = ['writing']
+    expect((await put({ type: 'defaults', ids: defaults }, 0)).status).toBe(200)
+    const change = { type: 'project', projectKey }
+    expect((await put({ ...change, ids: ['coding'] }, 1)).status).toBe(200)
+    expect((await readDesktopUiFile()).expertise).toMatchObject({ projects: { [projectKey]: ['coding'] }, defaults })
+    expect((await put({ ...change, ids: [] }, 2)).status).toBe(200)
+    expect((await service.readPreferences()).preferences.expertise).toEqual({
+      presets: [], projects: { [projectKey]: [] }, defaults, revision: 3,
+    })
+    expect((await put({ ...change, ids: null }, 3)).status).toBe(200)
+    expect((await readDesktopUiFile()).expertise).toEqual({ ...EMPTY_EXPERTISE, defaults, revision: 4 })
+    expect((await put({ type: 'project', projectKey: '__proto__', ids: ['research'] }, 4)).status).toBe(200)
+    const projects = (await service.readPreferences()).preferences.expertise!.projects
+    expect(Object.entries(projects)).toEqual([['__proto__', ['research']]])
+    expect(Object.getPrototypeOf(projects)).toBe(Object.prototype)
+  })
+
+  test('serializes concurrent revisions with other preference writes and rejects stale retries', async () => {
+    const service = new DesktopUiPreferencesService()
+    const [one, two] = await Promise.all([
+      put({ type: 'defaults', ids: ['research'] }, 0),
+      put({ type: 'defaults', ids: ['coding'] }, 0),
+      service.updateSidebarPreferences({ pinnedProjects: ['/work'] }),
+      service.updatePetPreferences({ enabled: true }),
+    ])
+    expect([one.status, two.status].sort()).toEqual([200, 409])
+    const defaults = one.ok ? ['research'] : ['coding']
+    const persisted = await readDesktopUiFile()
+    expect(persisted).toMatchObject({
+      sidebar: { pinnedProjects: ['/work'] }, pet: { enabled: true },
+      expertise: { ...EMPTY_EXPERTISE, defaults, revision: 1 },
+    })
+    expect((await put({ type: 'defaults', ids: [] }, 0)).status).toBe(409)
+    expect(await readDesktopUiFile()).toEqual(persisted)
+    expect((await put({ type: 'defaults', ids: [] }, 1)).status).toBe(200)
+    expect((await readDesktopUiFile()).expertise).toEqual({ ...EMPTY_EXPERTISE, revision: 2 })
+  })
+
+  test('rejects malformed updates and revisions without replacing saved expertise', async () => {
+    const name = '🧪'.repeat(48)
+    const valid = { type: 'savePreset', preset: { name: ' ' + name + ' ', ids: ['research'] } }
+    expect((await put(valid, 0)).status).toBe(200)
+    const before = await readDesktopUiFile()
+    for (const change of [
+      null, [], {}, { type: 'other' }, { type: 'savePreset' },
+      { type: 'savePreset', preset: { name: ' ', ids: ['coding'] } },
+      { type: 'savePreset', preset: { name: name + 'x', ids: ['coding'] } },
+      { type: 'savePreset', preset: { name, ids: [] } },
+      { type: 'savePreset', preset: { name, ids: ['coding', 'coding'] } },
+      { type: 'deletePreset', name: 42 }, { type: 'deletePreset', name: '  ' },
+      { type: 'project', projectKey: ' ', ids: null },
+      { type: 'project', projectKey: 'x'.repeat(4097), ids: [] },
+      { type: 'project', projectKey: '/work' },
+      { type: 'project', projectKey: '/work', ids: ['unknown'] },
+      { type: 'defaults', ids: null }, { type: 'defaults', ids: ['coding', 'coding'] },
+    ]) {
+      expect((await put(change, 1)).status).toBe(400)
+    }
+    for (const revision of [undefined, null, '1', -1, 0.5, Number.MAX_SAFE_INTEGER + 1]) {
+      expect((await put(valid, revision)).status).toBe(400)
+    }
+    expect(await readDesktopUiFile()).toEqual(before)
+  })
+
+  test.each([
+    '{"schemaVersion":99,"\\u0073chemaVersion":7}',
+    '{"schemaVersion":7.0000000000000001}',
+    '{"schemaVersion":7,"expertise":{"presets":[],"projects":{},"defaults":[],"revision":0,"schemaVersion":1.0000000000000001}}',
+    '{"schemaVersion":7,"expertise":{"presets":[],"projects":{},"defaults":[],"revision":1e-400}}',
+    '{"schemaVersion":7,"expertise":{"schemaVersion":99},"expertise":' + JSON.stringify(EMPTY_EXPERTISE) + '}',
+  ])('rejects ambiguous stored versions before a preference edit (%s)', async raw => {
+    const directory = path.join(tmpDir, 'echoflow-code')
+    await fs.mkdir(directory, { recursive: true })
+    const file = path.join(directory, 'desktop-ui.json')
+    await fs.writeFile(file, raw)
+    expect((await put({ type: 'defaults', ids: ['writing'] }, 0)).status).toBe(409)
+    expect(await fs.readFile(file, 'utf8')).toBe(raw)
+    await expect(new DesktopUiPreferencesService().readPreferences()).rejects.toMatchObject({ statusCode: 409 })
+    await expect(new DesktopUiPreferencesService().updatePetPreferences({ enabled: true }))
+      .rejects.toMatchObject({ statusCode: 409 })
+    expect(await fs.readFile(file, 'utf8')).toBe(raw)
+  })
+
+  test('protects future preferences and malformed stored expertise against overwrites', async () => {
+    const preset = { name: 'A', ids: ['research'] }
+    for (const fixture of [
+      { schemaVersion: 99, expertise: EMPTY_EXPERTISE },
+      { schemaVersion: 'invalid', expertise: EMPTY_EXPERTISE },
+      { expertise: null }, { expertise: {} },
+      { expertise: { ...EMPTY_EXPERTISE, schemaVersion: 99 } },
+      { expertise: { ...EMPTY_EXPERTISE, revision: -1 } },
+      { expertise: { ...EMPTY_EXPERTISE, projects: { ' ': ['writing'] } } },
+      { expertise: { ...EMPTY_EXPERTISE, presets: [{ ...preset, name: ' A ' }] } },
+      { expertise: { ...EMPTY_EXPERTISE, presets: [preset, preset] } },
+      { expertise: { ...EMPTY_EXPERTISE, presets: [{ name: 'A', ids: [] }] } },
+      { expertise: { ...EMPTY_EXPERTISE, defaults: ['unknown'] } },
+      { expertise: { ...EMPTY_EXPERTISE, projects: { '/work': ['coding', 'coding'] } } },
+    ]) {
+      await writeDesktopUiFile(fixture)
+      const response = await put({ type: 'defaults', ids: ['writing'] }, 0)
+      expect(response.status).toBe(409)
+      await expect(new DesktopUiPreferencesService().updatePetPreferences({ enabled: true }))
+        .rejects.toMatchObject({ statusCode: 409 })
+      expect(await readDesktopUiFile()).toEqual(fixture)
+    }
+
+    const exhausted = { expertise: { ...EMPTY_EXPERTISE, revision: Number.MAX_SAFE_INTEGER } }
+    await writeDesktopUiFile(exhausted)
+    expect((await put({ type: 'defaults', ids: [] }, Number.MAX_SAFE_INTEGER)).status).toBe(409)
+    expect(await readDesktopUiFile()).toEqual(exhausted)
+  })
+
+  test('refuses to replace an unreadable preferences file with a first expertise update', async () => {
+    const file = path.join(tmpDir, 'echoflow-code', 'desktop-ui.json')
+    await fs.mkdir(path.dirname(file), { recursive: true })
+    for (const raw of ['{"expertise":', '[]', '  ']) {
+      await fs.writeFile(file, raw)
+      expect((await put({ type: 'defaults', ids: ['coding'] }, 0)).status).toBe(409)
+      expect(await fs.readFile(file, 'utf8')).toBe(raw)
+    }
+  })
+
+  test('keeps unrelated preferences readable without offering an editable fallback for future expertise', async () => {
+    const fixture = {
+      schemaVersion: 7, sidebar: { pinnedProjects: ['/work'] },
+      expertise: { ...EMPTY_EXPERTISE, schemaVersion: 99, futureField: true },
+    }
+    await writeDesktopUiFile(fixture)
+    const { req, url, segments } = makeRequest('GET', '/api/desktop-ui/preferences')
+    const response = await handleDesktopUiApi(req, url, segments, { localTrustedRequest: true })
+    const body = await response.json()
+    expect(body).toMatchObject({ exists: true, preferences: { sidebar: fixture.sidebar } })
+    expect(body).not.toHaveProperty('preferences.expertise')
+    expect(await readDesktopUiFile()).toEqual(fixture)
+  })
+
+  test('normalizes old schema files with a UTF-8 BOM and rejects damaged bytes before a write', async () => {
+    const file = path.join(tmpDir, 'echoflow-code', 'desktop-ui.json')
+    await fs.mkdir(path.dirname(file), { recursive: true })
+    const change = { type: 'defaults', ids: ['writing'] }
+    const broken = Buffer.concat([Buffer.from('{"extra":"'), Buffer.from([0xff]), Buffer.from('"}')])
+    await fs.writeFile(file, broken)
+    expect((await put(change, 0)).status).toBe(409)
+    expect(await fs.readFile(file)).toEqual(broken)
+    await fs.writeFile(file, '\uFEFF{"extra":"旧配置"}')
+    expect((await put(change, 0)).status).toBe(200)
+    expect(await readDesktopUiFile()).toMatchObject({
+      extra: '旧配置', expertise: { ...EMPTY_EXPERTISE, defaults: change.ids, revision: 1 },
+    })
+  })
+
+  test('a failed save keeps the original bytes and releases the same revision for retry', async () => {
+    const file = path.join(tmpDir, 'echoflow-code', 'desktop-ui.json')
+    await writeDesktopUiFile({ expertise: EMPTY_EXPERTISE, futureField: true })
+    const before = await fs.readFile(file)
+    const change = { type: 'defaults', ids: ['research'] }
+    const rename = fs.rename
+    const failure = spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+      if (to === file) throw new Error('fixture: cannot replace desktop-ui.json')
+      return rename(from, to)
+    })
+    try {
+      expect((await put(change, 0)).status).toBe(500)
+    } finally {
+      failure.mockRestore()
+    }
+    expect(await fs.readFile(file)).toEqual(before)
+    const files = await fs.readdir(path.dirname(file))
+    expect(files.filter(name => name.startsWith('desktop-ui.json.'))).toEqual([])
+    expect((await put(change, 0)).status).toBe(200)
+    expect((await readDesktopUiFile()).expertise).toEqual({ ...EMPTY_EXPERTISE, defaults: change.ids, revision: 1 })
+  })
+
+  test('refuses to replace future preferences installed while a save is in progress', async () => {
+    const file = path.join(tmpDir, 'echoflow-code', 'desktop-ui.json')
+    const future = JSON.stringify({ schemaVersion: 99, futureField: true })
+    await writeDesktopUiFile({ expertise: EMPTY_EXPERTISE })
+    const write = fs.writeFile
+    const replace = spyOn(fs, 'writeFile').mockImplementation(async (target, data, options) => {
+      await write(target, data, options)
+      if (String(target).startsWith(file + '.tmp.')) await write(file, future)
+    })
+    try {
+      expect((await put({ type: 'defaults', ids: ['research'] }, 0)).status).toBe(409)
+    } finally {
+      replace.mockRestore()
+    }
+    expect(await fs.readFile(file, 'utf8')).toBe(future)
+  })
+
+  test('keeps personal presets and project defaults local across reads and writes', async () => {
+    const { handleApiRequest } = await import('../router.js')
+    const expertise = { ...EMPTY_EXPERTISE, projects: { '/local': ['writing'] }, revision: 1 }
+    const local = { localTrustedRequest: true }
+    const project = makeRequest('PUT', endpoint, {
+      change: { type: 'project', projectKey: '/local', ids: ['writing'] }, revision: 0,
+    })
+    const saved = await handleApiRequest(project.req, project.url, local)
+    expect(saved.status).toBe(200)
+    expect(saved.headers.get('Cache-Control')).toBe('no-store')
+    const getLocal = makeRequest('GET', '/api/desktop-ui/preferences')
+    const readLocal = await handleApiRequest(getLocal.req, getLocal.url, local)
+    expect(readLocal.headers.get('Cache-Control')).toBe('no-store')
+    expect(await readLocal.json()).toMatchObject({ preferences: { expertise } })
+    for (const context of [
+      {},
+      { ...local, remoteBrowser: true },
+      { ...local, remoteDeviceId: 'fixture' },
+      { ...local, remoteDeviceId: '' },
+      { localTrustedRequest: true, deviceSignal: new AbortController().signal },
+    ]) {
+      const { req, url } = makeRequest('PUT', endpoint, { change: { type: 'defaults', ids: ['coding'] }, revision: 1 })
+      expect((await handleApiRequest(req, url, context)).status).toBe(403)
+      expect(req.bodyUsed).toBe(false)
+      const get = makeRequest('GET', '/api/desktop-ui/preferences')
+      const read = await handleApiRequest(get.req, get.url, context)
+      expect(read.status).toBe(200)
+      expect(await read.json()).not.toHaveProperty('preferences.expertise')
+    }
+    expect((await readDesktopUiFile()).expertise).toEqual(expertise)
+  })
+
+  test('redacts expertise from every full preference response outside the local desktop', async () => {
+    const expertise = { ...EMPTY_EXPERTISE, presets: [{ name: 'Private', ids: ['writing'] }] }
+    await writeDesktopUiFile({ schemaVersion: 7, expertise })
+    const base = '/api/desktop-ui/preferences/'
+    for (const { req, url, segments } of [
+      makeRequest('PUT', base + 'sidebar', { pinnedProjects: ['/work'] }),
+      makeRequest('PUT', base + 'pet', { enabled: true }),
+      makeRequest('PUT', base + 'profile', { displayName: 'Operator' }),
+      makeRequest('PUT', base + 'profile/avatar', new Uint8Array([137, 80]), 'image/png'),
+      makeRequest('DELETE', base + 'profile/avatar'),
+    ]) {
+      const response = await handleDesktopUiApi(req, url, segments, { remoteBrowser: true })
+      expect(response.status).toBe(200)
+      const body = await response.json()
+      expect(body).toHaveProperty('preferences')
+      expect(body).not.toHaveProperty('preferences.expertise')
+    }
+    expect((await readDesktopUiFile()).expertise).toEqual(expertise)
+  })
+
+  test('a pet credential cannot read or save expertise even with local context', async () => {
+    const previous = process.env[PET_ACCESS_TOKEN_ENV]
+    process.env[PET_ACCESS_TOKEN_ENV] = 'fixture-pet'
+    try {
+      const local = { localTrustedRequest: true }
+      const putRequest = makeRequest('PUT', endpoint, { change: { type: 'defaults', ids: [] }, revision: 0 })
+      putRequest.req.headers.set('Authorization', 'Bearer fixture-pet')
+      expect((await handleDesktopUiApi(putRequest.req, putRequest.url, putRequest.segments, local)).status).toBe(403)
+      const get = makeRequest('GET', '/api/desktop-ui/preferences')
+      get.req.headers.set('Authorization', 'Bearer fixture-pet')
+      const response = await handleDesktopUiApi(get.req, get.url, get.segments, local)
+      const body = await response.json()
+      expect(body).toMatchObject({ exists: false })
+      expect(body).not.toHaveProperty('preferences.expertise')
+    } finally {
+      if (previous === undefined) delete process.env[PET_ACCESS_TOKEN_ENV]
+      else process.env[PET_ACCESS_TOKEN_ENV] = previous
+    }
+  })
+
+  test('limits expertise writes to the desktop PUT endpoint', async () => {
+    const { isPublicBusinessPathAllowed } = await import('../publicAccess.js')
+    for (const method of ['GET', 'PUT']) {
+      const { req, url } = makeRequest(method, endpoint)
+      expect(isPhoneWorkspaceRoute(method, url.pathname)).toBe(false)
+      expect(isPetHttpRequestAllowed(req, url)).toBe(false)
+      expect(isPublicBusinessPathAllowed(url, method)).toBe(false)
+    }
+    const get = makeRequest('GET', endpoint)
+    expect((await handleDesktopUiApi(get.req, get.url, get.segments)).status).toBe(405)
+    const extra = makeRequest('PUT', endpoint + '/extra', { revision: 0, change: { type: 'defaults', ids: [] } })
+    expect((await handleDesktopUiApi(extra.req, extra.url, extra.segments)).status).toBe(404)
+  })
+})
+
+describe('DesktopUiPreferencesService voiceInput section', () => {
+  beforeEach(setup)
+  afterEach(teardown)
 
   test('normalizes old schema files without voiceInput and preserves unknown fields', async () => {
     await writeDesktopUiFile({

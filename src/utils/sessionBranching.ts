@@ -15,7 +15,13 @@ import type { SystemCompactBoundaryMessage } from '../types/message.js'
 import type { ContentReplacementRecord } from './toolResultStorage.js'
 import { parseJSONL } from './json.js'
 import { isCompactBoundaryMessage } from './messages.js'
-import { buildConversationChain, isTranscriptMessage, loadTranscriptFile, snippedUuids } from './sessionStorage.js'
+import {
+  applyPreservedSegmentRelinks,
+  buildConversationChain,
+  isTranscriptMessage,
+  loadTranscriptFile,
+  snippedUuids,
+} from './sessionStorage.js'
 import { sanitizePath } from './sessionStoragePortable.js'
 import { jsonStringify } from './slowOperations.js'
 import { escapeRegExp } from './stringUtils.js'
@@ -233,34 +239,14 @@ function restoreBranchSegment(
   // Forks already store the retained rows in chain order. A nested fork
   // inside this segment may legitimately precede its original tail.
   if (segment && boundary.forkedFrom && !messages.has(segment.tailUuid)) return
-  const kept = new Set<UUID>()
   if (segment) {
-    const { headUuid, tailUuid, anchorUuid } = segment
-    let current = messages.get(tailUuid)
-    while (current && !kept.has(current.uuid)) {
-      kept.add(current.uuid)
-      if (current.uuid === headUuid) break
-      current = current.parentUuid ? messages.get(current.parentUuid) : undefined
-    }
-    if (!current || current.uuid !== headUuid || kept.has(anchorUuid) || !messages.has(anchorUuid)) invalidHistory()
-    for (const row of messages.values()) {
-      if (row.uuid === headUuid) row.parentUuid = anchorUuid
-      else if (row.parentUuid === anchorUuid) row.parentUuid = tailUuid
-      if (kept.has(row.uuid) && row.type === 'assistant' && row.message.usage) {
-        // Pre-compact usage is no longer an estimate of the resumed context.
-        row.message.usage = {
-          ...row.message.usage,
-          input_tokens: 0,
-          output_tokens: 0,
-          cache_creation_input_tokens: 0,
-          cache_read_input_tokens: 0,
-        }
-      }
-    }
+    // Recover parallel calls before pruning their pre-compact parents.
+    if (!applyPreservedSegmentRelinks(messages)) invalidHistory()
+    return
   }
   for (const uuid of messages.keys()) {
     if (uuid === boundary.uuid) break
-    if (!kept.has(uuid)) messages.delete(uuid)
+    messages.delete(uuid)
   }
 }
 
@@ -297,30 +283,17 @@ function buildTargetChain(messages: Map<UUID, TranscriptMessage>, target: Transc
   // Resume tolerates a missing parent or a cycle by returning a partial walk.
   // Check the entire selected path before making it a permanent new root.
   const ancestors = new Set<UUID>()
-  const groupParents = new Map<string, Set<UUID>>()
   let current = target
   while (true) {
     if (ancestors.has(current.uuid)) invalidHistory()
     ancestors.add(current.uuid)
-    if (current.type === 'assistant' && current.message.id) {
-      const parents = groupParents.get(current.message.id) ?? new Set<UUID>()
-      parents.add(current.uuid)
-      if (current.parentUuid) parents.add(current.parentUuid)
-      groupParents.set(current.message.id, parents)
-    }
     if (current.parentUuid === null) break
     const parent = messages.get(current.parentUuid)
     if (!parent) invalidHistory()
     current = parent
   }
-  // Provider ids can repeat on independent turns. Permit sibling blocks with
-  // a shared parent or chained from another block of the same response.
-  for (const row of messages.values()) {
-    if (row.type !== 'assistant' || ancestors.has(row.uuid)) continue
-    const parents = groupParents.get(row.message.id)
-    if (row.parentUuid && parents?.has(row.parentUuid)) parents.add(row.uuid)
-    else messages.delete(row.uuid)
-  }
+  // Use resume's response matching. An interleaved assistant block may
+  // descend from a tool result outside the selected parent chain.
   return buildConversationChain(messages, target)
 }
 

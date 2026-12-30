@@ -22,10 +22,10 @@
 
 import { getOpenAIPolicyError } from '../../../services/openaiAuth/policyError.js'
 import { isUpstreamRequestFailure, responsesRecord } from '../transform/openaiResponsesTerminal.js'
-import type { OpenAIChatStreamChunk, OpenAIChatStreamFrame } from '../transform/types.js'
+import type { OpenAIChatStreamFrame } from '../transform/types.js'
 import { stringifyOpenAIToolArguments } from '../transform/toolArguments.js'
 import { getChatResponseError, parseCompleteChatToolArguments } from '../transform/openaiChatToAnthropic.js'
-import { openaiUsageToAnthropic } from '../transform/usage.js'
+import { mergeUsage, usageSnapshotToAnthropic, type UsageSnapshot } from '../transform/usage.js'
 
 // ─── Types ─────────────────────────────────────────────────
 
@@ -58,13 +58,11 @@ type StreamState = {
   // Message lifecycle
   model: string
   messageStartSent: boolean
-  messageDeltaSent: boolean
   messageStopSent: boolean
 
-  // Holding pattern: hold message_delta until usage arrives
-  // (some providers send finish_reason and usage in separate chunks)
-  heldMessageDelta: SseEvent | null
-  finishReason: string | null
+  // Convert cumulative usage once at DONE/EOF, after any sparse tails.
+  stopReason: string | null
+  usage?: UsageSnapshot
 }
 
 // ─── Helpers ───────────────────────────────────────────────
@@ -84,10 +82,8 @@ function createState(model: string): StreamState {
     toolBlocks: new Map(),
     model,
     messageStartSent: false,
-    messageDeltaSent: false,
     messageStopSent: false,
-    heldMessageDelta: null,
-    finishReason: null,
+    stopReason: null,
   }
 }
 
@@ -99,6 +95,7 @@ function createState(model: string): StreamState {
 export function openaiChatStreamToAnthropic(
   upstream: ReadableStream<Uint8Array>,
   model: string,
+  costCurrency?: 'USD',
 ): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder()
   const decoder = new TextDecoder()
@@ -148,6 +145,7 @@ export function openaiChatStreamToAnthropic(
           return
         }
         eventName = ''
+        if ('usage' in chunk) state.usage = mergeUsage(state.usage, chunk.usage, costCurrency)
         processChunk(chunk, state)
       }
       const consumeLine = (line: string) => {
@@ -367,11 +365,7 @@ function extractReasoning(delta: DeltaEx): { thinking: string; signature: string
 // ─── Main chunk processing ─────────────────────────────────
 
 function processChunk(chunk: OpenAIChatStreamFrame, state: StreamState): void {
-  // Usage tails can omit choices or send an empty array.
-  if (!('choices' in chunk) || !chunk.choices?.[0]) {
-    if ('usage' in chunk && chunk.usage) mergeUsageIntoHeldDelta(state, chunk.usage)
-    return
-  }
+  if (!('choices' in chunk) || !chunk.choices?.[0]) return
   const choice = chunk.choices[0]
 
   // Update model from first chunk
@@ -379,8 +373,7 @@ function processChunk(chunk: OpenAIChatStreamFrame, state: StreamState): void {
   ensureMessageStart(state, chunk.id)
 
   const delta = (choice.delta || {}) as DeltaEx
-  if (state.finishReason) {
-    if (chunk.usage) mergeUsageIntoHeldDelta(state, chunk.usage)
+  if (state.stopReason) {
     if (extractReasoning(delta) || delta.content || delta.tool_calls?.length) {
       throw new Error('OpenAI Chat upstream sent content after finish_reason')
     }
@@ -403,7 +396,7 @@ function processChunk(chunk: OpenAIChatStreamFrame, state: StreamState): void {
 
   // Handle finish_reason
   if (choice.finish_reason) {
-    handleFinishReason(choice.finish_reason, chunk, state)
+    handleFinishReason(choice.finish_reason, state)
   }
 }
 
@@ -505,12 +498,7 @@ function handleToolCalls(delta: DeltaEx, state: StreamState): void {
 
 // ─── Finish & usage handling ───────────────────────────────
 
-function handleFinishReason(
-  finishReason: string,
-  chunk: OpenAIChatStreamChunk,
-  state: StreamState,
-): void {
-  if (state.finishReason) return
+function handleFinishReason(finishReason: string, state: StreamState): void {
   const stopReason = mapFinishReason(finishReason)
   if (finishReason === 'content_filter' && state.toolBlocks.size > 0) {
     throw new Error('OpenAI Chat upstream filtered a tool-call turn before it could be committed')
@@ -526,43 +514,16 @@ function handleFinishReason(
       throw new Error('OpenAI Chat upstream finished with tool_calls but supplied no tool calls')
     }
   }
-  state.finishReason = finishReason
+  state.stopReason = stopReason
 
   // CRITICAL: close ALL content blocks BEFORE message_delta
   closeAllOpenBlocks(state)
-
-  const usage = chunk.usage
-    ? openaiUsageToAnthropic(chunk.usage)
-    : { output_tokens: 0 }
-
-  const messageDelta: SseEvent = {
-    event: 'message_delta',
-    data: {
-      type: 'message_delta',
-      delta: { stop_reason: stopReason, stop_sequence: null },
-      usage,
-    },
-  }
-
-  // Keep the terminal event until DONE/EOF so usage tails can update it and
-  // a late upstream failure cannot follow an already advertised success.
-  state.heldMessageDelta = messageDelta
-}
-
-function mergeUsageIntoHeldDelta(
-  state: StreamState,
-  usage: NonNullable<OpenAIChatStreamChunk['usage']>,
-): void {
-  if (!state.heldMessageDelta) return
-
-  const data = state.heldMessageDelta.data as Record<string, unknown>
-  data.usage = openaiUsageToAnthropic(usage)
 }
 
 function finalizeStream(state: StreamState): void {
   if (state.messageStopSent) return
   state.messageStopSent = true
-  if (!state.finishReason) {
+  if (!state.stopReason) {
     enqueue(state, 'error', {
       type: 'error',
       error: { type: 'stream_truncated', message: 'OpenAI Chat upstream stream ended without finish_reason' },
@@ -570,18 +531,12 @@ function finalizeStream(state: StreamState): void {
     return
   }
 
-  ensureMessageStart(state)
-
-  // Close any remaining open blocks
-  closeAllOpenBlocks(state)
-
-  // Flush held message_delta if still waiting for usage
-  if (state.heldMessageDelta && !state.messageDeltaSent) {
-    state.messageDeltaSent = true
-    state.queue.push(state.heldMessageDelta)
-    state.heldMessageDelta = null
-  }
-
+  // A late upstream failure must still win over a pending success.
+  enqueue(state, 'message_delta', {
+    type: 'message_delta',
+    delta: { stop_reason: state.stopReason, stop_sequence: null },
+    usage: state.usage ? usageSnapshotToAnthropic(state.usage) : { output_tokens: 0 },
+  })
   enqueue(state, 'message_stop', { type: 'message_stop' })
 }
 

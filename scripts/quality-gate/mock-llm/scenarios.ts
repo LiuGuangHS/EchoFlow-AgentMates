@@ -14,6 +14,7 @@ import { PROVIDER_PRESETS } from '../../../src/server/config/providerPresets'
 import { createOfflineTestEnvironment } from '../../pr/test-environment'
 import type { LiveScenarioRunner } from '../agent-flow/live'
 import { LIVE_AGENT_FLOW_SCENARIOS } from '../agent-flow/liveScenarios'
+import { EXPERTISE_REWIND_SCENARIO, runExpertiseRewindScenario } from './expertise'
 import { MOCK_IMAGE_PNG_BASE64, type MockLlmServer, type RecordedRequest } from './server'
 import { PROMPT_TOO_LONG_TRIGGER, RELAY_OVERFLOW_TRIGGER, UPSTREAM_ERROR_TRIGGER, UPSTREAM_REFUSAL_TRIGGER } from './scriptedModel'
 import { createScheduleInput, newScheduleDraft } from '../../../mobile/src/core/scheduleDraft'
@@ -21,6 +22,7 @@ import { createScheduleInput, newScheduleDraft } from '../../../mobile/src/core/
 export type MockAgentScenario = { id: string; title: string }
 
 export const MOCK_ONLY_SCENARIOS: readonly MockAgentScenario[] = [
+  { id: EXPERTISE_REWIND_SCENARIO, title: 'An edited prompt keeps its own expertise while the composer keeps the new selection' },
   { id: 'mock-project-additional-directories', title: 'Project directory snapshots grant real CLI file access only to newly created tasks' },
   { id: 'mock-cold-permission-switch', title: 'A cold permission switch reaches the real CLI before its first tool call' },
   { id: 'mock-live-permission-switch', title: 'A permission switch during a running turn applies to the real CLI\'s next tool call' },
@@ -126,6 +128,7 @@ export function createMockOnlyRunners(
   searchRequests: MockLlmServer['searchRequests'] = [],
 ): Record<string, LiveScenarioRunner> {
   return {
+    [EXPERTISE_REWIND_SCENARIO]: ctx => runExpertiseRewindScenario(ctx, requests),
     async 'mock-project-additional-directories'(ctx) {
       const project = createFixtureProject(ctx.workRoot)
       const directory = mkdtempSync(join(ctx.workRoot, 'auxiliary 数据 files-'))

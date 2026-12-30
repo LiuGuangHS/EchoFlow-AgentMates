@@ -1,5 +1,5 @@
 import * as fs from 'fs/promises'
-import { decodeJsonText } from '../../utils/jsonRead.js'
+import { decodeJsonText, parseStoredJson } from '../../utils/jsonRead.js'
 import { recoverProviderSettings } from './providerSettingsCommit.js'
 import { readScheduledTaskSnapshot, withScheduledTaskFileLock, writeScheduledTaskSnapshot } from './scheduledTaskFileLock.js'
 import { assertJsonFileUnchanged, publishJsonFile, withJsonFileLease } from './recoverableJsonFile.js'
@@ -239,7 +239,7 @@ async function migrateJsonEntry(
     if (!original) return
     let current: unknown
     try {
-      current = JSON.parse(decodeJsonText(original))
+      current = parseStoredJson(decodeJsonText(original))
     } catch (error) {
       if (!(error instanceof SyntaxError || error instanceof TypeError)) throw error
     }

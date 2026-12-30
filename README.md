@@ -43,6 +43,7 @@ EchoFlow AgentMates is a **local-first AI coding workspace for macOS, Windows, a
 
 ## Work across agents and devices
 
+- **Combine expertise.** In a local standard session with the bundled engine, mix research, coding, data analysis, and professional writing. The desktop app checks citations, command records, proportions, and length locally according to your selection. You can draft a follow-up from the findings. [Session guide](docs/en/desktop/sessions.md#combine-expertise)
 - **Coordinate a team.** Choose specialists and bundled skills in the [market](docs/en/desktop/skills.md). [Agent Teams](docs/en/desktop/agent-teams.md) shows members, dependencies, and messages. Use [Dynamic Workflows](docs/en/desktop/dynamic-workflow.md) for parallel checks and multi-stage handoffs.
 - **Choose the execution engine.** Start with the bundled runtime or connect Antigravity CLI in [Runtime management](docs/en/desktop/settings.md). The selected engine determines which commands, attachments, and team actions are available.
 - **Review work as it happens.** Search across sessions, inspect tool calls and model timings, review files line by line, and take over a browser tab during an authorized task. [Workspace](docs/en/desktop/workspace.md) · [Settings and diagnostics](docs/en/desktop/settings.md)

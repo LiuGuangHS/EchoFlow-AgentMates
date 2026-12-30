@@ -22,15 +22,15 @@ import type {
 } from '../../types/team'
 import { AgentTeamsCanvas } from './AgentTeamsCanvas'
 import { AgentTeamsCommunicationFeed, type FeedPosition } from './AgentTeamsCommunicationFeed'
+import { AgentTeamsHandoff, useTeamHandoffs, type OpenHandoffTask } from './AgentTeamsHandoff'
 import { AgentTeamsMemberInspector } from './AgentTeamsMemberInspector'
+import { handoffMember, timestampMs as timestamp } from './teamHandoffModel'
 import {
   getMemberWorkState,
   getWorkbenchPhase,
   getWorkbenchRoster,
-  getWorkbenchTaskInfo,
   getWorkbenchTaskState,
   inferTaskOwner,
-  resolveTeamMemberIdentity,
   snapshotWithHistoricalMembers,
   type MemberWorkState,
   type WorkbenchPhase,
@@ -51,13 +51,6 @@ const REPLAY_SPEEDS = (['0.5', '1', '2', '4'] as const).map(value => ({ value, l
 const REPLAY_FALLBACK_FRAME_MS = 720
 const MESSAGE_FLIGHT_MS = 1500
 const SPLIT_WIDTH = 400 + 360 + 2 * 16 // Communication, task details and gutters.
-
-function timestamp(value: string | undefined): number | null {
-  if (!value) return null
-  const numeric = /^\d+$/.test(value) ? Number(value) : Number.NaN
-  const parsed = Number.isFinite(numeric) ? numeric : Date.parse(value)
-  return Number.isFinite(parsed) ? parsed : null
-}
 
 function formatDuration(valueMs: number): string {
   const seconds = Math.max(0, Math.round(valueMs / 1000))
@@ -191,7 +184,8 @@ function WorkbenchRun({ sessionId, timeline, run, tabView }: {
   })
   const feedPosition = useRef<FeedPosition | null>(initialReader?.position.current ?? null)
   const [communicationOpen, setCommunicationOpen] = useState(initialReader?.open ?? false)
-  const [selectedMemberId, setSelectedMemberId] = useState<string | null>(null)
+  const [memberSelection, setMemberSelection] = useState<{ agentId: string; target?: { messageId: string } } | null>(null)
+  const selectedMemberId = memberSelection?.agentId ?? null
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null)
   const [measureWorkbench, width] = useElementWidth<HTMLElement>()
   const singlePanel = communicationOpen && width !== null && width < SPLIT_WIDTH
@@ -400,12 +394,13 @@ function WorkbenchRun({ sessionId, timeline, run, tabView }: {
   }
   const closeCommunication = () => {
     setCommunicationOpen(false)
-    setSelectedMemberId(null)
+    setMemberSelection(null)
     setFeedFocusedTaskId(null)
   }
   const closeTask = () => {
     setSelectedTaskId(null)
-    taskTrigger.current?.focus({ preventScroll: true })
+    const trigger = taskTrigger.current?.isConnected ? taskTrigger.current : rail.current
+    trigger?.focus({ preventScroll: true })
   }
   const selectMember = (member: TeamMember) => {
     if (communicationOpen && selectedMemberId === member.agentId) {
@@ -413,7 +408,20 @@ function WorkbenchRun({ sessionId, timeline, run, tabView }: {
       return
     }
     setFeedFocusedTaskId(null)
-    setSelectedMemberId(member.agentId)
+    setMemberSelection({ agentId: member.agentId })
+    setCommunicationOpen(true)
+  }
+  const openInspectorTask: OpenHandoffTask = (taskId, trigger) => {
+    setPlaying(false)
+    taskTrigger.current = singlePanel ? memberTrigger.current : trigger
+    if (singlePanel) closeCommunication()
+    if (taskId === selectedTaskId) taskClose.current?.focus({ preventScroll: true })
+    setSelectedTaskId(taskId)
+  }
+  const showTaskMessage = (agentId: string, messageId: string) => {
+    setPlaying(false)
+    setFeedFocusedTaskId(null)
+    setMemberSelection({ agentId, target: { messageId } })
     setCommunicationOpen(true)
   }
   const seekTimeline = (value: number) => {
@@ -656,6 +664,13 @@ function WorkbenchRun({ sessionId, timeline, run, tabView }: {
               key={selectedTask.id}
               task={selectedTask}
               snapshot={snapshot}
+              snapshots={snapshots}
+              selectedIndex={selectedIndex}
+              onShowMessage={showTaskMessage}
+              onOpenTask={id => {
+                setPlaying(false)
+                setSelectedTaskId(id)
+              }}
               closeRef={taskClose}
               onClose={closeTask}
               t={t}
@@ -678,9 +693,11 @@ function WorkbenchRun({ sessionId, timeline, run, tabView }: {
                 isLead={selectedMemberIsLead}
                 leadIsStreaming={followingLive && leadIsStreaming}
                 now={followingLive ? now : undefined}
-                onBack={() => setSelectedMemberId(null)}
+                onBack={() => setMemberSelection(null)}
                 onClose={closeCommunication}
                 onOpenExecution={openSelectedExecution}
+                onOpenTask={openInspectorTask}
+                messageTarget={memberSelection?.target}
               />
             )}
             {/* Keep the reader's filter, expanded messages and scroll position while inspecting a member. */}
@@ -742,22 +759,26 @@ function WorkbenchRun({ sessionId, timeline, run, tabView }: {
 function TaskDetailPanel({
   task,
   snapshot,
+  snapshots,
+  selectedIndex,
+  onOpenTask,
+  onShowMessage,
   closeRef,
   onClose,
   t,
 }: {
   task: TeamWorkbenchTask
   snapshot: TeamWorkbenchSnapshot
+  snapshots: TeamWorkbenchSnapshot[]
+  selectedIndex: number
+  onOpenTask: OpenHandoffTask
+  onShowMessage: (agentId: string, messageId: string) => void
   closeRef: Ref<HTMLButtonElement>
   onClose: () => void
   t: TranslationFn
 }) {
-  const owner = inferTaskOwner(task, snapshot)
-  const tasksById = new Map(snapshot.tasks.map(item => [item.id, item]))
-  const { dependencyIds } = getWorkbenchTaskInfo(task, tasksById)
-  const ownerMember = owner
-    ? resolveTeamMemberIdentity(snapshot.team, owner.identity).member
-    : undefined
+  const owner = handoffMember(snapshot.team, inferTaskOwner(task, snapshot)?.identity)
+  const handoff = useTeamHandoffs(snapshot, snapshots, selectedIndex, owner?.agentId).get(task.id)!
   return (
     <aside
       data-testid="agent-teams-task-detail"
@@ -789,10 +810,15 @@ function TaskDetailPanel({
             {task.description}
           </p>
         ) : null}
-        <div className="flex flex-wrap gap-x-4 gap-y-1 border-t border-[var(--color-border)] pt-3 text-[11px] text-[var(--color-text-secondary)]">
-          <span>{t('agentTeams.task.ownerLabel')}: {ownerMember?.name ?? owner?.identity ?? '—'}</span>
-          <span>{t('agentTeams.task.dependsOn')}: {dependencyIds.map((id) => `#${id}`).join(', ') || '—'}</span>
-          <span>{t('agentTeams.task.unblocks')}: {task.blocks.map((id) => `#${id}`).join(', ') || '—'}</span>
+        <div className="border-t border-[var(--color-border)] pt-2">
+          <p className="text-xs font-semibold">{t('agentTeams.handoff.title')}</p>
+          <AgentTeamsHandoff
+            handoff={handoff}
+            onOpenTask={onOpenTask}
+            onShowMessage={messageId => {
+              if (owner) onShowMessage(owner.agentId, messageId)
+            }}
+          />
         </div>
       </div>
     </aside>

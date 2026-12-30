@@ -31,6 +31,7 @@ export type AttachmentPreview = {
   lineEnd?: number
   diffSide?: 'old' | 'new'
   hunkId?: string
+  review?: { snapshot: string; version: number }
   note?: string
   referenceKind?: 'chat-selection'
   quote?: string
@@ -298,7 +299,7 @@ export function AttachmentGallery({ attachments, variant = 'message', onRemove, 
   const isSelectionBatch = !isComposer && attachments.length > 1 && attachments.every((attachment) =>
     attachment.type === 'image' && typeof attachment.selectionNumber === 'number')
 
-  function removeImage(event: ReactMouseEvent<HTMLButtonElement>, id: string, index: number) {
+  function removeAttachment(event: ReactMouseEvent<HTMLButtonElement>, id: string, index: number) {
     const trigger = event.currentTarget
     const tray = composerTrayRef.current
     // Only a keyboard activation should bring up an editor on a phone.
@@ -423,7 +424,7 @@ export function AttachmentGallery({ attachments, variant = 'message', onRemove, 
               tone="secondary"
               hoverTone="danger"
               shape="circle"
-              onClick={event => removeImage(event, imageId, index)}
+              onClick={event => removeAttachment(event, imageId, index)}
             />
           ) : null
           if (image) {
@@ -514,20 +515,32 @@ export function AttachmentGallery({ attachments, variant = 'message', onRemove, 
               .join(' ')
             const note = attachment.note?.trim()
             const quotePreview = attachment.quote?.trim().replace(/\s+/g, ' ')
+            const review = attachment.review
+            const prefix = review?.snapshot.slice(0, 12)
+            const version = review && prefix && t('workspace.review.note.version', {
+              version: review.version,
+              snapshot: attachments.some(other => other.review?.snapshot.startsWith(prefix) && other.review.snapshot !== review.snapshot)
+                ? review.snapshot : prefix,
+            })
 
             return (
               <div
                 key={attachment.id || `${attachment.name}-${index}`}
                 data-testid="diff-comment-card"
-                className="group/diff-comment flex max-w-[min(420px,100%)] min-w-[240px] items-start gap-2 rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] px-2.5 py-2 text-left"
+                className="group/diff-comment flex max-w-[min(420px,100%)] min-w-[min(240px,100%)] items-start gap-2 rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] px-2.5 py-2 text-left"
               >
                 <MessageSquare aria-hidden="true" size={15} className="mt-0.5 shrink-0 text-[var(--color-text-tertiary)]" />
                 <span className="min-w-0 flex-1">
                   <span className="block truncate text-[11px] font-medium text-[var(--color-text-tertiary)]">
                     {location}
                   </span>
+                  {review && version && (
+                    <span className="block text-[11px] text-[var(--color-text-secondary)] [overflow-wrap:anywhere]" title={review.snapshot}>
+                      {version}
+                    </span>
+                  )}
                   {note && (
-                    <span className="mt-0.5 block text-[13px] font-medium leading-5 text-[var(--color-text-primary)]">
+                    <span className="mt-0.5 block text-[13px] font-medium leading-5 text-[var(--color-text-primary)] [overflow-wrap:anywhere]">
                       {note}
                     </span>
                   )}
@@ -540,10 +553,10 @@ export function AttachmentGallery({ attachments, variant = 'message', onRemove, 
                 {onRemove && attachment.id && (
                   <IconButton
                     icon={<X aria-hidden="true" size={14} />}
-                    label={t('attachments.remove', { name: attachment.name })}
+                    label={t('attachments.remove', { name: version ? `${location} · ${version}` : attachment.name })}
                     size="2xs"
                     tone="muted"
-                    onClick={() => onRemove(attachment.id!)}
+                    onClick={event => removeAttachment(event, attachment.id!, index)}
                   />
                 )}
               </div>

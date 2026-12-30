@@ -1,3 +1,4 @@
+import type { ExpertiseSelection } from '../../shared/expertise.js'
 import type { FastModeStatus, RuntimeConfig } from '../../shared/runtimeModes.js'
 import type { TeamStopTarget } from '../../shared/stopTarget.js'
 import type { ScheduledTaskMetadata } from '../../utils/scheduledTaskMessage.js'
@@ -32,7 +33,7 @@ export type StopTarget = {
 export type ClientMessage =
   | { type: 'prewarm_session' }
   | { type: 'sync_state' }
-  | { type: 'user_message'; content: string; clientMessageId?: string; nativeMessageUuid?: string; guideId?: string; attachmentRequestId?: string; ultracode?: boolean; attachments?: AttachmentRef[]; sessionReferences?: { sessionId: string }[]; powerActivityLeaseId?: string; replyAnchor?: string | null }
+  | { type: 'user_message'; content: string; clientMessageId?: string; expertise?: ExpertiseSelection; nativeMessageUuid?: string; guideId?: string; attachmentRequestId?: string; ultracode?: boolean; attachments?: AttachmentRef[]; sessionReferences?: { sessionId: string }[]; powerActivityLeaseId?: string; replyAnchor?: string | null }
   | { type: 'get_native_delivery'; messageUuid: string }
   | {
       type: 'permission_response'
@@ -182,7 +183,7 @@ export type ServerMessage =
   | { type: 'input_turn_start'; messageUuids: string[] }
   | { type: 'input_turn_snapshot'; messageUuids: string[] }
   | { type: 'browser_activity'; sessionId: string; activities: import('../services/browserUseService.js').BrowserSummary[] }
-  | { type: 'user_message_replay'; messageUuid?: string; guideId?: string; attachmentRequestId?: string; content: string; sessionReferences?: { sessionId: string }[]; scheduledTask?: ScheduledTaskMetadata; collaboration?: { sourceSessionId: string; messageId?: string } }
+  | { type: 'user_message_replay'; messageUuid?: string; expertise?: ExpertiseSelection; guideId?: string; attachmentRequestId?: string; content: string; sessionReferences?: { sessionId: string }[]; scheduledTask?: ScheduledTaskMetadata; collaboration?: { sourceSessionId: string; messageId?: string } }
   | { type: 'message_complete'; usage: TokenUsage; usageScope?: 'turn' | 'unavailable'; timing?: TurnTiming; scheduledTask?: ScheduledTaskMetadata; fastModeStatus?: FastModeStatus }
   /**
    * `text` is a fragment when the CLI streams `thinking_delta`, and a whole block when

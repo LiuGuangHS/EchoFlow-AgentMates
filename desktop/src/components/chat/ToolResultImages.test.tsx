@@ -1,7 +1,7 @@
 import '@testing-library/jest-dom'
 import { StrictMode } from 'react'
 import { renderToString } from 'react-dom/server'
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { ToolResultImage } from '@/lib/toolResultContent'
@@ -108,6 +108,37 @@ function readBytes(blob: Blob): Promise<number[]> {
 }
 
 describe('ToolResultImages · thumbnails', () => {
+  it('defers offscreen history decoding until the strip approaches the viewport', ({ onTestFinished }) => {
+    let intersect!: (visible: boolean) => void
+    const disconnect = vi.fn()
+    vi.stubGlobal('IntersectionObserver', class {
+      constructor(callback: (entries: { isIntersecting: boolean }[]) => void) {
+        intersect = visible => callback([{ isIntersecting: visible }])
+      }
+      observe = vi.fn()
+      disconnect = disconnect
+    })
+    onTestFinished(() => { vi.unstubAllGlobals() })
+    const images = [FIRST]
+    const { rerender, unmount } = render(<ToolResultImages images={images} />)
+    expect(createObjectURL).not.toHaveBeenCalled()
+    act(() => intersect(false))
+    expect(screen.queryByRole('img')).toBeNull()
+    act(() => intersect(true))
+    expect(screen.getByRole('img')).toHaveAttribute('src', 'blob:test-1')
+    expect(disconnect).toHaveBeenCalled()
+    rerender(<ToolResultImages images={[SECOND]} />)
+    const stale = intersect
+    rerender(<ToolResultImages images={images} />)
+    act(() => stale(true))
+    expect(screen.queryByRole('img')).toBeNull()
+    expect(revoked()).toEqual(['blob:test-1'])
+    act(() => intersect(true))
+    expect(screen.getByRole('img')).toHaveAttribute('src', 'blob:test-2')
+    unmount()
+    expect(revoked()).toEqual(created())
+  })
+
   it('renders one named thumbnail button per image, showing the object URL', () => {
     const { container } = render(<ToolResultImages images={[FIRST, SECOND]} toolName="Read" />)
 

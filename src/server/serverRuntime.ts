@@ -19,6 +19,7 @@ import { createRemoteHostApi } from './api/remoteHost.js'
 import { recoverInterruptedSkillPublishes } from './services/remoteHostSkillSync.js'
 import type { StandaloneIm } from './services/standaloneIm.js'
 import { isMobileUpdateRoute } from './api/mobileUpdate.js'
+import { WorkspaceHandoffService } from './services/workspaceHandoff.js'
 import { ThemeService } from './services/themeService.js'
 import { BrowserSessions } from './services/browserSessions.js'
 import { AntigravityLocalTools } from './services/antigravityLocalTools.js'
@@ -95,7 +96,7 @@ import {
   isPetSessionInProjection,
   PET_SESSION_LIMIT,
 } from './petAccessPolicy.js'
-import { PublicAccessServer, isPublicAccessControlPath } from './publicAccess.js'
+import { PublicAccessServer, isPublicAccessControlPath, isSessionCreationRequest } from './publicAccess.js'
 import { resolveRemoteAccessProxy, verifyRemoteAccessGateway } from './services/remoteAccessConnectivity.js'
 import { getMobilePushService, stopMobilePushServices } from './services/mobilePushRuntime.js'
 import { settleResponseOnRequestAbort } from './requestLifecycle.js'
@@ -373,9 +374,10 @@ export function startServer(port = PORT, host = HOST, browserDrivers?: BrowserOp
     })
   }
   const remoteHostApi = createRemoteHostApi({ standaloneIm, skillRecovery: () => resources.skillRecovery })
+  const workspaceHandoff = new WorkspaceHandoffService()
   const handleHostApi: typeof handleApiRequest = async (request, url, context) => {
     if (url.pathname.startsWith('/api/skills')) await resources.skillRecovery
-    return handleApiRequest(request, url, context)
+    return handleApiRequest(request, url, { ...context, workspaceHandoff })
   }
   const publicAccess = new PublicAccessServer({
     browserSessions,
@@ -418,6 +420,7 @@ export function startServer(port = PORT, host = HOST, browserDrivers?: BrowserOp
   const h5Revocations = h5AccessService.watchRevocations(revokeH5Connections)
   const disposeH5Connections = () => {
     h5ShutdownHandlers.delete(disposeH5Connections)
+    workspaceHandoff.clear()
     h5Revocations.dispose()
     revokeH5Connections(h5Revocations.identity)
   }
@@ -668,6 +671,8 @@ export function startServer(port = PORT, host = HOST, browserDrivers?: BrowserOp
               ...(h5Authorization ? { h5Authorization } : {}),
               powerActivityLeaseAuthorized,
               localRuntimeControl: powerActivityLeaseAuthorized && !h5Authorization,
+              localTrustedRequest: !mobile && !petAccessAuthorized && !h5Authorization &&
+                classifyH5Request(req, url, h5RequestContext) === 'local-trusted',
               ...(powerActivityLeaseAuthorized && !h5Authorization && clientAddress && isLoopbackHost(clientAddress) &&
                 { nativeAgentNode }),
               ...(replyOwner && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(replyOwner) ? { replyOwner } : {}),
@@ -857,6 +862,9 @@ export function startServer(port = PORT, host = HOST, browserDrivers?: BrowserOp
               }
             }
             const response = await settleResponseOnRequestAbort(req, handleHostApi(req, url, context))
+            if (deviceSignal?.aborted && isSessionCreationRequest(req.method, pathname.split('/').filter(Boolean))) {
+              return withCors(Response.json({ error: 'Unauthorized', message: 'H5 access revoked' }, { status: 401 }), cors)
+            }
             return withCors(response, cors)
           } catch (error) {
             void diagnosticsService.recordEvent({

@@ -5,6 +5,33 @@ export type TaskSchedule =
   | { kind: 'cron'; expression: string; timeZone: string }
 
 export type TaskExecution = { kind: 'session'; targetSessionId: string } | { kind: 'new-session' }
+
+/** A local branch and an optional exclusive starting point, never a revision expression. */
+export type TaskReview = { branch: string; startAfter?: string }
+export type TaskReviewRange = { branch: string; base?: string; head: string; count: number }
+export type TaskReviewRun = {
+  outcome: 'running' | 'reviewed' | 'failed' | 'skipped' | 'diverged' | 'uncertain'
+  range?: TaskReviewRange
+}
+/** Only the server owns these fields. An admitted range fences subsequent occurrences. */
+export type TaskReviewState = {
+  cursor?: string
+  firstCommit?: string
+  pending?: { occurrenceId: string; runId: string; range: TaskReviewRange }
+  blocked?: { runId: string; reason: 'diverged' | 'uncertain' }
+}
+
+export function isReviewBranch(value: string): boolean {
+  return typeof value === 'string' && value.length > 0 && value.length <= 200 &&
+    value !== 'HEAD' && value !== '@' && !value.startsWith('-') && !value.startsWith('refs/') &&
+    !value.endsWith('.') && !value.includes('..') && /^[\p{L}\p{M}\p{N}._+@/-]+$/u.test(value) &&
+    value.split('/').every(part => part && !part.startsWith('.') && !part.endsWith('.lock'))
+}
+
+export function isReviewCommit(value: string): boolean {
+  return typeof value === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(value)
+}
+
 export type TaskNotificationPolicy = 'important' | 'all' | 'failed' | 'none'
 export type TaskNotificationConfig = {
   enabled: boolean

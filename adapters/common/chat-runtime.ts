@@ -33,7 +33,6 @@ import { isAllowedUser, tryPair, type ImPlatform } from './pairing.js'
 import { PAIRING_REQUIRED, PAIRING_SUCCESS } from './pairing-notice.js'
 import {
   formatPermissionInstructions,
-  parsePermissionCommand,
   type PermissionDecision,
 } from './permission.js'
 import {
@@ -42,7 +41,12 @@ import {
   type SessionBinding, type SessionRestoreResult,
 } from './session-recovery.js'
 import { SessionSelectionController } from './session-selection.js'
-import { formatImPermissionSubmissionNotice, submitImPermissionDecision, syncImPermissionState } from './permission-sync.js'
+import {
+  captureImPermissionCommands,
+  formatImPermissionSubmissionNotice,
+  submitImPermissionDecision,
+  syncImPermissionState,
+} from './permission-sync.js'
 import { sameSessionBinding, SessionStoreError, type SessionEntry, type SessionStore } from './session-store.js'
 import { isRuntimeGuideRejection, type AttachmentRef, type ServerMessage, type WsBridge } from './ws-bridge.js'
 import { ImageBlockWatcher } from './attachment/image-block-watcher.js'
@@ -352,10 +356,12 @@ export class ImChatRuntime {
     if (!isAllowedUser(this.port.platform, message.userId)) return this.handlePairing({ ...message, text })
 
     const stop = !hasAttachments && STOP_ALIASES.has(text) ? prepareStop(this.bridge, this.sessionStore, chatId) : undefined
+    // A reply can wait for a power lease while a new prompt reuses the same ID.
+    const decision = hasAttachments ? null : captureImPermissionCommands(this.pendingPermissions.get(chatId))(text)
     return enqueueInboundPowerActivity(
       this.httpClient,
       chatId,
-      lease => this.routeInbound({ ...message, text }, hasAttachments, lease, stop),
+      lease => this.routeInbound({ ...message, text }, hasAttachments, decision, lease, stop),
       async err => {
         if (!stop) this.port.setBusy?.(chatId, false)
         const detail = err instanceof Error ? err.message : String(err)
@@ -374,6 +380,7 @@ export class ImChatRuntime {
   private async routeInbound(
     message: InboundChatMessage,
     hasAttachments: boolean,
+    decision: PermissionDecision | null,
     lease?: InboundPowerLease,
     stop?: ReturnType<typeof prepareStop>,
   ): Promise<void> {
@@ -398,9 +405,6 @@ export class ImChatRuntime {
     }
     if (!hasAttachments && (await this.tryHandleCommand(chatId, text, lease))) return
 
-    const decision = hasAttachments
-      ? null
-      : parsePermissionCommand(text, this.pendingPermissions.get(chatId))
     if (decision) {
       await this.applyPermissionDecision(chatId, decision)
       return

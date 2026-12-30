@@ -2,14 +2,16 @@ import { useId, useState } from 'react'
 import { Button } from '@/components/ui/Button'
 import { Input } from '@/components/ui/Input'
 import { SelectField } from '@/components/ui/SelectField'
+import { Switch } from '@/components/ui/Switch'
 import { useTranslation } from '@/i18n'
 import { compatibilityForm, invalidCompatibilityNumber, type RequestCompatibilityForm } from '@/lib/providerRequestCompatibility'
 import type { ApiFormat, RequestCompatibility } from '@/types/provider'
 
-export function ProviderRequestCompatibilityFields({ value, apiFormat, browserMode, onChange }: {
+export function ProviderRequestCompatibilityFields({ value, apiFormat, browserMode, allowClientIdentity, onChange }: {
   value: RequestCompatibilityForm
   apiFormat: ApiFormat
   browserMode?: boolean
+  allowClientIdentity?: boolean
   onChange: (value: RequestCompatibilityForm) => void
 }) {
   const t = useTranslation()
@@ -28,7 +30,7 @@ export function ProviderRequestCompatibilityFields({ value, apiFormat, browserMo
   ] as const
   const updateOption = <K extends keyof RequestCompatibility>(key: K, next: RequestCompatibility[K]) => {
     const options = { ...value.options }
-    if (next === 'auto') delete options[key]
+    if (next === 'auto' || next === undefined) delete options[key]
     else options[key] = next
     onChange({ ...value, options })
   }
@@ -43,6 +45,14 @@ export function ProviderRequestCompatibilityFields({ value, apiFormat, browserMo
         hint={t('settings.providers.compatibilityBudgetHint')}
         error={invalidCompatibilityNumber(value.maxOutputTokens) ? t('settings.providers.compatibilityNumberError') : undefined}
       />
+      {allowClientIdentity && (
+        <Switch
+          label={t('settings.providers.omitClientIdentity')}
+          description={t('settings.providers.omitClientIdentityHint')}
+          checked={value.options.omitClientIdentity === true}
+          onChange={checked => updateOption('omitClientIdentity', checked || undefined)}
+        />
+      )}
       {apiFormat !== 'anthropic' && <>
       <div className="flex flex-wrap items-center justify-between gap-2">
         <Button variant="ghost" size="sm" aria-expanded={expanded} aria-controls={detailsId} onClick={() => setExpanded(!expanded)}>

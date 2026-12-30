@@ -1,17 +1,25 @@
+import { useLayoutEffect, useRef } from 'react'
 import { SessionScheduleMark } from '@/components/tasks/SessionScheduleMark'
 import { Check, Folder, GitBranch } from 'lucide-react'
 import { SessionRunningMark } from '@/components/layout/SessionRunningMark'
 import type { TranslationKey } from '../../i18n'
 import type { SessionListItem } from '../../types/session'
 import { SessionAttentionMark } from './SessionAttentionMark'
-import { isWorktreeSession, type SidebarTaskGroup, type SidebarTaskGroupId } from './sidebarTaskGroups'
+import { isWorktreeSession } from './sidebarTaskGroups'
+import { TaskInboxPanel, taskInboxLabel, type TaskInboxActions } from '@/features/taskInbox/TaskInboxPanel'
+import { needsDecision, type TaskInboxGroup } from '@/features/taskInbox/taskInboxModel'
 
 /**
  * 显式的 key 表，不用模板字符串拼 —— `desktop/AGENTS.md` 点名过：只扫字面量的
  * i18n 检查看不见 `t(\`a.${id}\`)`，五份文案里漏一个不会有人发现。
  */
-const GROUP_TITLE_KEYS: Record<SidebarTaskGroupId, TranslationKey> = {
+const GROUP_TITLE_KEYS: Record<TaskInboxGroup['id'], TranslationKey> = {
   pinned: 'sidebar.pinnedSessions',
+  attention: 'mobile.group.attention',
+  review: 'inbox.review',
+  failed: 'inbox.failed',
+  completed: 'inbox.completed',
+  later: 'inbox.later',
   running: 'sidebar.taskGroup.running',
   today: 'sidebar.taskGroup.today',
   yesterday: 'sidebar.taskGroup.yesterday',
@@ -23,7 +31,8 @@ const GROUP_TITLE_KEYS: Record<SidebarTaskGroupId, TranslationKey> = {
 type Translate = (key: TranslationKey, params?: Record<string, string | number>) => string
 
 export type SidebarTaskListProps = {
-  groups: SidebarTaskGroup[]
+  groups: TaskInboxGroup[]
+  inbox?: TaskInboxActions
   activeTabId: string | null
   runningSessionIds: ReadonlySet<string>
   /** 停在权限请求上的会话：还没结束，但在等你，不是在干活。 */
@@ -41,6 +50,7 @@ export type SidebarTaskListProps = {
 
 export function SidebarTaskList({
   groups,
+  inbox,
   activeTabId,
   runningSessionIds,
   attentionSessionIds,
@@ -54,8 +64,45 @@ export function SidebarTaskList({
   renderActions,
   t,
 }: SidebarTaskListProps) {
+  const list = useRef<HTMLDivElement>(null)
+  const returnFocus = useRef<string>()
+  const actions: TaskInboxActions | undefined = inbox?.remind ? {
+    ...inbox,
+    remind(item, until) {
+      const saved = inbox.remind?.(item, until) ?? false
+      returnFocus.current = saved ? item.session.id : undefined
+      return saved
+    },
+  } : inbox
+
+  // Moving to a different group replaces the dropdown that just restored focus.
+  useLayoutEffect(() => {
+    const id = returnFocus.current
+    returnFocus.current = undefined
+    if (!id || !list.current) return
+    const triggers = list.current.querySelectorAll<HTMLButtonElement>('[data-task-inbox-menu]')
+    const target = Array.from(triggers).find(button => button.dataset.taskInboxMenu === id)
+    target?.focus({ preventScroll: true })
+    target?.scrollIntoView?.({ block: 'nearest' })
+  })
+
+  function attentionCount(group: TaskInboxGroup) {
+    if (!inbox?.complete || group.id !== 'attention') return null
+    let requests = 0
+    for (const session of group.sessions) {
+      const item = inbox.items.get(session.id)
+      if (!item || item.uncertain) return null
+      requests += item.decisions.length
+    }
+    return (
+      <span className="ml-auto max-w-full text-[11px] font-normal">
+        {t('inbox.attentionCount', { sessions: group.sessions.length, requests })}
+      </span>
+    )
+  }
+
   return (
-    <div data-testid="sidebar-task-list">
+    <div ref={list} data-testid="sidebar-task-list">
       {groups.map((group) => (
         <section
           key={group.id}
@@ -64,32 +111,40 @@ export function SidebarTaskList({
         >
           {/* `--color-text-tertiary` 在四个纸系主题下压到 4.31:1，够不上本项目
               4.5 的线。它在别处标的是相对时间那类装饰，这里却是分段本身。 */}
-          <div className="flex h-7 items-center px-2 text-[12px] font-semibold text-[var(--color-text-secondary)]">
-            {t(GROUP_TITLE_KEYS[group.id])}
+          <div className="flex min-h-7 flex-wrap items-center gap-x-2 px-2 py-1 text-[12px] font-semibold text-[var(--color-text-secondary)]">
+            <span>{t(GROUP_TITLE_KEYS[group.id])}</span>
+            {attentionCount(group)}
           </div>
           <div>
-            {group.sessions.map((session) => (
-              <div
-                key={session.id}
-                data-sidebar-session-id={session.id}
-                className="relative mb-px flex items-center last:mb-0"
-              >
-                <SidebarTaskRow
-                  session={session}
-                  renameField={renamingId === session.id ? renameField : null}
-                  isActive={session.id === activeTabId}
-                  isSelected={selectedSessionIds.has(session.id)}
-                  isRunning={runningSessionIds.has(session.id)}
-                  needsAttention={attentionSessionIds.has(session.id)}
-                  isBatchMode={isBatchMode}
-                  workspaceLabel={workspaceLabelFor(session)}
-                  onClick={onSessionClick}
-                  onContextMenu={onSessionContextMenu}
-                  t={t}
-                />
-                {renamingId !== session.id && renderActions?.(session)}
-              </div>
-            ))}
+            {group.sessions.map((session) => {
+              const item = inbox?.items.get(session.id)
+              return (
+                <div
+                  key={session.id}
+                  data-sidebar-session-id={session.id}
+                  className="relative mb-px flex items-center last:mb-0"
+                >
+                  <SidebarTaskRow
+                    session={session}
+                    renameField={renamingId === session.id ? renameField : null}
+                    isActive={session.id === activeTabId}
+                    isSelected={selectedSessionIds.has(session.id)}
+                    isRunning={item ? item.execution === 'running' && !needsDecision(item) : runningSessionIds.has(session.id)}
+                    needsAttention={attentionSessionIds.has(session.id)}
+                    status={item && inbox ? taskInboxLabel(item, inbox.complete, t) : undefined}
+                    isBatchMode={isBatchMode}
+                    workspaceLabel={workspaceLabelFor(session)}
+                    onClick={onSessionClick}
+                    onContextMenu={onSessionContextMenu}
+                    t={t}
+                  />
+                  {renamingId !== session.id && renderActions?.(session)}
+                  {item && actions && !isBatchMode && renamingId !== session.id && (
+                    <TaskInboxPanel item={item} actions={actions} touch={!!renderActions} />
+                  )}
+                </div>
+              )
+            })}
           </div>
         </section>
       ))}
@@ -104,6 +159,7 @@ function SidebarTaskRow({
   isSelected,
   isRunning,
   needsAttention,
+  status,
   isBatchMode,
   workspaceLabel,
   onClick,
@@ -116,6 +172,7 @@ function SidebarTaskRow({
   isSelected: boolean
   isRunning: boolean
   needsAttention: boolean
+  status?: string
   isBatchMode: boolean
   workspaceLabel: string
   onClick: (event: React.MouseEvent, session: SessionListItem) => void
@@ -132,6 +189,7 @@ function SidebarTaskRow({
         <Folder size={12} strokeWidth={2} className="flex-shrink-0" aria-hidden="true" />
       )}
       <span className="min-w-0 truncate">{workspaceLabel}</span>
+      {status && <span className="ml-auto max-w-[65%] truncate" title={status}>{status}</span>}
       {isWorktree && <span className="sr-only">{t('sidebar.worktree')}</span>}
     </span>
   )

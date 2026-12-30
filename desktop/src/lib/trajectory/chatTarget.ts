@@ -1,12 +1,21 @@
 /** Where a trajectory row lives in the chat transcript. */
 export type ChatNavigationTarget = {
   toolUseId?: string
+  /** Resolve against the rendered approval, even if cold history replaced its temporary row. */
+  permission?: { requestId: string; requestInstanceId?: string }
   /** Transcript entry uuids of the row; any one of them identifies its chat item. */
   uuids?: string[]
 }
 
 type ToolCallLike = { toolUseId?: string; originalToolUseId?: string }
-type MessageLike = ToolCallLike & { id: string; type: string; transcriptMessageId?: string }
+type MessageLike = ToolCallLike & {
+  id: string
+  type: string
+  transcriptMessageId?: string
+  requestId?: string
+  permissionRequestId?: string
+  requestInstanceId?: string
+}
 
 /** Structural view of MessageList's render items, so this stays testable without it. */
 export type ChatRenderItemLike =
@@ -31,7 +40,17 @@ export type ChatRenderTarget = {
 }
 
 export function findChatRenderTarget(items: readonly ChatRenderItemLike[], target: ChatNavigationTarget): ChatRenderTarget {
-  const { toolUseId } = target
+  const { permission, toolUseId } = target
+  if (permission) {
+    const index = items.findIndex(item => {
+      if (item.kind !== 'message' || item.message.requestInstanceId !== permission.requestInstanceId) return false
+      const { message } = item
+      return message.type === 'permission_request'
+        ? message.requestId === permission.requestId
+        : message.type === 'tool_use' && message.permissionRequestId === permission.requestId
+    })
+    return { index }
+  }
   if (toolUseId) {
     for (let index = 0; index < items.length; index += 1) {
       const item = items[index]!

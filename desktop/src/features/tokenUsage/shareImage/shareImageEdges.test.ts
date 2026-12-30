@@ -81,6 +81,23 @@ describe('free-text profile fields on the card', () => {
   })
 })
 
+describe('activity cost provenance', () => {
+  it.each(['portrait', 'square', 'wide'] as const)('keeps a long mixed charge and its units clear of the token figure on %s', (size) => {
+    const cost = '0.000007 USD + 123.45 CAD + 270 JPY + ~$0.0002'
+    const data = { ...DATA, models: [{ ...models[0]!, cost }, models[1]!] }
+    const { width, ops } = buildShareLayout(data, THEME, { ...OPTIONS, size, showCost: true }, measure)
+    const charge = ops.find((op): op is TextOp => op.kind === 'text' && op.text === cost)!
+    const tokens = ops.find((op): op is TextOp => op.kind === 'text' && op.text === models[0]!.amount)!
+    const share = ops.find((op): op is TextOp => op.kind === 'text' && op.text === models[0]!.share)!
+    const next = ops.find((op): op is TextOp => op.kind === 'text' && op.text === models[1]!.label)!
+    const rightEdge = width - (size === 'wide' ? 48 : size === 'square' ? 72 : 76)
+    expect(charge.x + measure(charge)).toBeLessThanOrEqual(rightEdge)
+    expect(charge.y - charge.size / 2).toBeGreaterThanOrEqual(tokens.y + tokens.size / 2)
+    expect(share.y).toBe(tokens.y)
+    expect(charge.y + charge.size / 2).toBeLessThanOrEqual(next.y - next.size / 2)
+  })
+})
+
 describe('a window with no usage', () => {
   const quiet: ShareImageData = { ...DATA, daily: [[0, 0], [0, 0]], peak: null, gridLines: [], chartMax: 1 }
 

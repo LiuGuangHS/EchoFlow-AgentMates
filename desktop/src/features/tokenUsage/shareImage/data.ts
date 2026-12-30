@@ -2,7 +2,7 @@ import type { ActivityStatsResponse } from '../../../api/activityStats'
 import type { Locale, TranslationKey } from '../../../i18n'
 import { DATE_LOCALES, formatMonthName, parseLocalDate } from '../heatmapModel'
 import { describeTokenAmount, formatTokenAmount } from '../formatTokenUnits'
-import { niceStep, type DailyModelSeries, type RankedModel } from '../usageModel'
+import { formatModelCost, niceStep, type DailyModelSeries, type RankedModel } from '../usageModel'
 import type { ShareImageData } from './layout'
 
 type Translate = (key: TranslationKey, params?: Record<string, string | number>) => string
@@ -14,14 +14,6 @@ function percentOf(part: number, whole: number, locale: Locale) {
   const ratio = part / whole
   if (ratio > 0 && ratio < 0.005) return '<1%'
   return new Intl.NumberFormat(DATE_LOCALES[locale], { style: 'percent', maximumFractionDigits: 0 }).format(ratio)
-}
-
-function formatCost(cost: number, locale: Locale) {
-  return new Intl.NumberFormat(DATE_LOCALES[locale], {
-    style: 'currency',
-    currency: 'USD',
-    maximumFractionDigits: cost >= 100 ? 0 : 2,
-  }).format(cost)
 }
 
 function dateStamp(now: Date) {
@@ -94,13 +86,19 @@ export function buildShareImageData(input: BuildShareImageDataInput): ShareImage
     totalUnit: total.unit,
     totalNote,
     summaryLine,
-    models: models.map((model) => ({
-      label: model.label,
-      series: model.series,
-      amount: formatTokenAmount(model.total, locale).text,
-      share: percentOf(model.total, modelsTotal, locale),
-      cost: model.unpriced ? null : formatCost(model.costUSD, locale),
-    })),
+    models: models.map((model) => {
+      const price = formatModelCost(model, locale)
+      return {
+        label: model.label,
+        series: model.series,
+        amount: formatTokenAmount(model.total, locale).text,
+        share: percentOf(model.total, modelsTotal, locale),
+        cost: price && model.unpriced
+          ? `${price.value} · ${t('settings.activity.partialCost')}`
+          : price?.value ?? null,
+        estimated: price?.kind === 'estimate',
+      }
+    }),
     daily: daily.map((day) => day.byModel),
     chartMax,
     gridLines,

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useReducer, useRef, use
 import { X } from 'lucide-react'
 import { subscribeConnection } from '@/api/connectionLifetime'
 import type { RunsPageInfo } from '@/api/tasks'
-import { useTaskStore } from '../../stores/taskStore'
+import { isOneTimeTask, useTaskStore } from '../../stores/taskStore'
 import { TaskRunSessionButton } from '@/components/tasks/ScheduledTaskCard'
 import { useTaskTouchLayout } from './useTaskTouchLayout'
 import { useTranslation } from '../../i18n'
@@ -63,6 +63,7 @@ function RunOutput({ run }: { run: TaskRun }) {
 type Props = {
   id?: string
   taskId: string
+  review?: boolean
   onClose: () => void
   refreshKey?: number
 }
@@ -76,6 +77,7 @@ function withRunDetail(summary: TaskRun, detail?: TaskRun): TaskRun {
   return {
     ...summary,
     sessionId,
+    review: summary.review ?? detail.review,
     output: summary.hasOutput === false ? undefined : detail.output,
     error: summary.hasError === false ? undefined : detail.error,
   }
@@ -87,7 +89,7 @@ export function TaskRunsPanel(props: Props) {
   return <RunHistory key={`${connection}:${props.taskId}`} {...props} />
 }
 
-function RunHistory({ id, taskId, onClose, refreshKey = 0 }: Props) {
+function RunHistory({ id, taskId, review, onClose, refreshKey = 0 }: Props) {
   const t = useTranslation()
   const { fetchTaskRuns, fetchTaskRunDetail } = useTaskStore()
   const phone = useTaskTouchLayout()
@@ -126,8 +128,10 @@ function RunHistory({ id, taskId, onClose, refreshKey = 0 }: Props) {
       if (controller.signal.aborted) return
       setPending(cursor ? 'more' : 'head')
       let page: RunsPageInfo = {}
+      // The v1 summary index has no review ranges. Page the canonical records
+      // for review tasks so an empty range never appears as reviewed.
       const rows = await fetchTaskRuns(taskId, {
-        limit: 100, summaryOnly: true, cursor, signal: controller.signal,
+        limit: review ? 20 : 100, summaryOnly: !review, cursor, signal: controller.signal,
       }, info => { page = info })
       if (controller.signal.aborted) return
       // A reset already contains the replacement head. Only an unchanged
@@ -175,7 +179,7 @@ function RunHistory({ id, taskId, onClose, refreshKey = 0 }: Props) {
         setPending(null)
       }
     }
-  }, [cancelDetailRequest, fetchTaskRuns, taskId])
+  }, [cancelDetailRequest, fetchTaskRuns, taskId, review])
 
   const loadDetail = async (run: TaskRun) => {
     cancelDetailRequest()
@@ -261,6 +265,21 @@ function RunHistory({ id, taskId, onClose, refreshKey = 0 }: Props) {
   // Auto-poll while any run is "running" or shortly after a manual trigger.
   // Uses faster 1s polling for the first 10s after refreshKey changes, then 3s.
   const hasRunning = runs.some((r) => r.status === 'running')
+  const latestId = runs[0]?.id
+  const latestOutcome = runs[0]?.review?.outcome
+  // A manual launch is acknowledged before the host confirms the review.
+  // Reconcile its cursor or block once when the terminal row reaches the panel.
+  useEffect(() => {
+    if (!review || !latestId || !latestOutcome || latestOutcome === 'running') return
+    const state = useTaskStore.getState()
+    const task = state.tasks.find(item => item.id === taskId)
+    if (!task?.review || isOneTimeTask(task)) return
+    const blocked = latestOutcome === 'diverged' || latestOutcome === 'uncertain'
+    if (task.reviewState?.pending?.runId === latestId || (blocked && task.reviewState?.blocked?.runId !== latestId)) {
+      void state.fetchTasks()
+    }
+  }, [latestId, latestOutcome, review, taskId])
+
   useEffect(() => {
     if (!hasRunning && refreshKey === 0) return // no reason to poll initially
     // Start with fast polling (1s) to give snappy feedback after "Run Now"
@@ -324,11 +343,20 @@ function RunHistory({ id, taskId, onClose, refreshKey = 0 }: Props) {
           <div className="divide-y divide-[var(--color-border)]">
             {runs.map((run) => {
               const isExpanded = expandedId === run.id
-              const legacySummary = !run.sessionId?.trim() && run.hasOutput === undefined && run.hasError === undefined
+              const range = run.review?.range
+              const legacySummary = !run.review && !run.sessionId?.trim() && run.hasOutput === undefined && run.hasError === undefined
               return (
                 <div key={run.id} className="py-2">
                   <div className="flex min-h-7 flex-wrap items-center gap-x-2.5 gap-y-1">
-                    <TaskRunStatusBadge status={run.status} />
+                    <TaskRunStatusBadge status={run.status} review={run.review} />
+                    {range && range.count > 0 && (
+                      <span className="min-w-0 text-xs text-[var(--color-text-secondary)] [overflow-wrap:anywhere]">
+                        {t('tasks.reviewRange', {
+                          branch: range.branch, count: range.count,
+                          range: (range.base ? range.base.slice(0, 12) + '..' : '') + range.head.slice(0, 12),
+                        })}
+                      </span>
+                    )}
 
                     {/* Time — mono, so timestamps line up down the column */}
                     <time dateTime={run.startedAt} className="font-mono text-xs tabular-nums text-[var(--color-text-secondary)]">

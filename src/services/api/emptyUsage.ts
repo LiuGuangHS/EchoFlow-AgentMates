@@ -3,6 +3,37 @@ import { EMPTY_USAGE, type NonNullableUsage } from '../../entrypoints/sdk/sdkUti
 
 export { EMPTY_USAGE }
 
+export type ReportedCost = { amount: number; currency: string }
+export const USAGE_COST_CURRENCY_HEADER = 'x-agentmates-usage-cost-currency'
+
+// Only the OpenRouter API defines an unqualified usage.cost in USD credits.
+export function usageCostCurrency(endpoint: string | undefined): 'USD' | undefined {
+  const url = URL.parse(endpoint ?? '')
+  if (!url || url.origin !== 'https://openrouter.ai' || url.username || url.password) return
+  if (/^\/api(?:\/v1(?:\/messages|\/chat\/completions|\/responses)?)?\/?$/.test(url.pathname)) return 'USD'
+}
+
+export function validCostAmount(value: unknown): value is number {
+  return typeof value === 'number' && value >= 0 && value <= Number.MAX_SAFE_INTEGER
+}
+
+// Resolve each receipt on its own. A later currency-only frame cannot supply
+// the unit for an earlier amount.
+export function reportedCost(usage: unknown, defaultCurrency?: 'USD'): ReportedCost | undefined {
+  if (!usage || typeof usage !== 'object' || Array.isArray(usage)) return
+  const { cost, cost_usd, currency } = usage as Record<string, unknown>
+  const nested = cost && typeof cost === 'object' ? cost as Record<string, unknown> : undefined
+  const amount = nested ? nested.amount : cost
+  const unit = nested ? nested.currency : currency ?? defaultCurrency
+  if (cost_usd != null) {
+    if (!validCostAmount(cost_usd) || (cost != null && amount !== cost_usd)) return
+    if (unit != null && (typeof unit !== 'string' || unit.toUpperCase() !== 'USD')) return
+    return { amount: cost_usd, currency: 'USD' }
+  }
+  if (!validCostAmount(amount) || typeof unit !== 'string' || !/^[a-zA-Z]{3}$/.test(unit)) return
+  return { amount, currency: unit.toUpperCase() }
+}
+
 export function validUsageCount(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
 }
@@ -45,9 +76,11 @@ export function contextCacheCreationTokens(usage: CacheUsage & {
  * tracking can stay total-order safe instead of crashing on missing token fields.
  */
 export function normalizeUsage(
-  usage: Partial<BetaUsage> | null | undefined,
+  usage: (Partial<BetaUsage> & { cost?: unknown; cost_usd?: unknown; currency?: unknown }) | null | undefined,
 ): NonNullableUsage {
+  const cost = reportedCost(usage)
   return {
+    ...(cost && { cost }),
     input_tokens: usage?.input_tokens ?? EMPTY_USAGE.input_tokens,
     cache_creation_input_tokens: cacheCreationTokens(usage),
     cache_read_input_tokens:

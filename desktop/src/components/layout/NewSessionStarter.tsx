@@ -1,5 +1,9 @@
 import { useId, useMemo } from 'react'
-import { CircleX, Eye, Folder, Hammer, MessageSquare, SearchCode, type LucideIcon } from 'lucide-react'
+import {
+  BookOpen, Bug, Calculator, ChartNoAxesCombined, CircleX, Eye, FilePenLine, Folder, Hammer,
+  ListChecks, MessageSquare, NotebookPen, ScanSearch, SearchCode, TableProperties, type LucideIcon,
+} from 'lucide-react'
+import { includesPaperReproduction, type ExpertiseId } from '../../../../src/shared/expertise'
 import { Button } from '@/components/ui/Button'
 import { isTouchH5Document } from '@/lib/touchH5'
 import { useTranslation, type TranslationKey } from '../../i18n'
@@ -11,17 +15,56 @@ import { getSessionProjectKey, getSessionWorkspaceLabel, isSameOrChildPath } fro
 
 const RECENT_LIMIT = 3
 
+type Suggestion = { icon: LucideIcon; key: TranslationKey; prompt?: TranslationKey }
+
 /** Explicit keys, so a literal-only i18n scan sees every one of them. */
-const SUGGESTIONS: ReadonlyArray<{ id: string; icon: LucideIcon; key: TranslationKey }> = [
-  { id: 'explain-repo', icon: SearchCode, key: 'empty.suggestion.explainRepo' },
-  { id: 'fix-tests', icon: CircleX, key: 'empty.suggestion.fixTests' },
-  { id: 'review-changes', icon: Eye, key: 'empty.suggestion.reviewChanges' },
-  { id: 'new-feature', icon: Hammer, key: 'empty.suggestion.newFeature' },
+const SUGGESTIONS: readonly Suggestion[] = [
+  { icon: SearchCode, key: 'empty.suggestion.explainRepo' },
+  { icon: CircleX, key: 'empty.suggestion.fixTests' },
+  { icon: Eye, key: 'empty.suggestion.reviewChanges' },
+  { icon: Hammer, key: 'empty.suggestion.newFeature' },
 ]
+
+const tasks: Record<ExpertiseId, [Suggestion, Suggestion]> = {
+  research: [
+    { icon: BookOpen, key: 'expertise.task.compare', prompt: 'expertise.task.comparePrompt' },
+    { icon: ScanSearch, key: 'expertise.task.cite', prompt: 'expertise.task.citePrompt' },
+  ],
+  coding: [
+    { icon: ListChecks, key: 'expertise.task.verify', prompt: 'expertise.task.verifyPrompt' },
+    { icon: Bug, key: 'expertise.task.debug', prompt: 'expertise.task.debugPrompt' },
+  ],
+  'data-analysis': [
+    { icon: Calculator, key: 'expertise.task.ratios', prompt: 'expertise.task.ratiosPrompt' },
+    { icon: TableProperties, key: 'expertise.task.quality', prompt: 'expertise.task.qualityPrompt' },
+  ],
+  writing: [
+    { icon: FilePenLine, key: 'expertise.task.revise', prompt: 'expertise.task.revisePrompt' },
+    { icon: NotebookPen, key: 'expertise.task.abstract', prompt: 'expertise.task.abstractPrompt' },
+  ],
+}
+
+function suggestionsFor(ids?: readonly ExpertiseId[]): readonly Suggestion[] {
+  if (!ids?.length) return SUGGESTIONS
+  // Give every selected method a place before adding secondary tasks.
+  const suggestions = ids.map(id => tasks[id][0])
+  if (includesPaperReproduction(ids)) {
+    suggestions.unshift({ icon: ChartNoAxesCombined, key: 'expertise.task.reproduce', prompt: 'expertise.task.reproducePrompt' })
+  }
+  for (const id of ids) {
+    if (suggestions.length >= SUGGESTIONS.length) break
+    suggestions.push(tasks[id][1])
+  }
+  return suggestions
+}
 
 type Translate = ReturnType<typeof useTranslation>
 
-export function NewSessionHeading({ project, compact }: { project?: string | null; compact: boolean }) {
+export function NewSessionHeading({ project, compact, hasExpertise }: {
+  project?: string | null
+  compact: boolean
+  hasExpertise?: boolean
+}) {
   const t = useTranslation()
   return (
     <div className={`flex w-full items-center ${compact ? 'max-w-[360px] flex-col-reverse gap-3 text-center' : 'max-w-3xl justify-between gap-6 text-left'}`}>
@@ -29,7 +72,9 @@ export function NewSessionHeading({ project, compact }: { project?: string | nul
         <h1 title={project || undefined} className={`line-clamp-2 text-balance font-semibold leading-[1.35] tracking-tight text-[var(--color-text-primary)] [overflow-wrap:anywhere] ${compact ? 'text-[22px]' : 'text-[26px]'}`}>
           {project ? t('empty.heroTitle', { project }) : t('empty.heroTitleNoProject')}
         </h1>
-        <p className="mt-2 text-balance text-[14px] leading-6 text-[var(--color-text-tertiary)]">{t('empty.heroSubtitle')}</p>
+        <p className="mt-2 text-balance text-[14px] leading-6 text-[var(--color-text-tertiary)]">
+          {t(hasExpertise ? 'expertise.task.hint' : 'empty.heroSubtitle')}
+        </p>
       </div>
       <svg aria-hidden="true" viewBox="0 0 164 96" fill="none" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"
         className={`session-sheets shrink-0 ${compact ? 'h-16' : 'session-sheets--wide w-[148px]'}`}>
@@ -63,6 +108,7 @@ export type NewSessionStarterProps = {
   projectLabel?: string | null
   /** The draft session on screen, which must not list itself as "recent". */
   excludeSessionId?: string | null
+  expertise?: readonly ExpertiseId[]
   /** Puts a suggestion's text into the composer; the caller owns the draft. */
   onSuggestion: (text: string) => void
 }
@@ -76,6 +122,7 @@ export function NewSessionStarter({
   projectPath,
   projectLabel,
   excludeSessionId,
+  expertise,
   onSuggestion,
 }: NewSessionStarterProps) {
   const t = useTranslation()
@@ -101,14 +148,14 @@ export function NewSessionStarter({
         aria-label={t('empty.suggestions')}
         className="-mx-2 flex flex-wrap gap-x-1 gap-y-1"
       >
-        {SUGGESTIONS.map(({ id, icon: Icon, key }) => (
+        {suggestionsFor(expertise).map(({ icon: Icon, key, prompt }) => (
           <Button
-            key={id}
+            key={key}
             variant="ghost"
             size="base"
             className={touch ? 'min-h-11' : undefined}
             icon={<Icon size={16} strokeWidth={1.75} className="text-[var(--color-text-tertiary)]" aria-hidden="true" />}
-            onClick={() => onSuggestion(t(key))}
+            onClick={() => onSuggestion(t(prompt ?? key))}
           >
             {t(key)}
           </Button>

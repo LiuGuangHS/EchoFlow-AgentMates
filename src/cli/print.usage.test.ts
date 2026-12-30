@@ -16,7 +16,7 @@ const header = {
 }
 const answer = { type: 'text', text: 'fixture-answer' }
 
-function streamReply(stops: number, splitOnly: boolean) {
+function streamReply(stops: number, splitOnly: boolean, reported: boolean) {
   const events = [
     { type: 'message_start', message: splitOnly
       ? { ...header, usage: { ...initial, cache_creation_input_tokens: undefined } }
@@ -26,6 +26,10 @@ function streamReply(stops: number, splitOnly: boolean) {
     { type: 'content_block_stop', index: 0 },
     { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 2 } },
     { type: 'message_delta', delta: {}, usage: tail },
+    ...(reported ? [
+      { type: 'message_delta', delta: {}, usage: { cost_usd: 0.00321 } },
+      { type: 'message_delta', delta: {}, usage: { cost_usd: 0.00321 } },
+    ] : []),
     ...Array.from({ length: stops }, () => ({ type: 'message_stop' })),
   ]
   return new Response(events.map(event =>
@@ -39,11 +43,14 @@ test.each([
   ['duplicate stop', 2],
   ['terminal EOF', 0],
   ['fallback', null],
+  ['reported cost at EOF', 0],
+  ['reported cost in fallback', null],
   ['truncated fallback tool', null],
 ] as const)(
   'print result counts the request once for %s',
   async (scenario, stops) => {
     const fallback = stops === null
+    const reported = scenario.startsWith('reported cost')
     const truncated = scenario === 'truncated fallback tool'
     const streams: boolean[] = []
     const server = Bun.serve({
@@ -52,12 +59,12 @@ test.each([
         if (!new URL(request.url).pathname.endsWith('/messages')) return new Response(null, { status: 404 })
         const body = await request.json() as { stream?: boolean }
         streams.push(Boolean(body.stream))
-        if (stops !== null) return streamReply(stops, scenario === 'only cache durations')
+        if (stops !== null) return streamReply(stops, scenario === 'only cache durations', reported)
         if (body.stream) {
           return Response.json({ type: 'error', error: { type: 'not_found_error', message: 'No stream' } }, { status: 404 })
         }
         return Response.json({
-          ...header, usage: { ...initial, ...tail },
+          ...header, usage: { ...initial, ...tail, ...(reported && { cost_usd: 0.00321 }) },
           stop_reason: truncated ? 'max_tokens' : 'end_turn',
           content: truncated ? [{ type: 'tool_use', id: 'partial', name: 'FixtureWrite', input: {} }] : [answer],
         })
@@ -101,6 +108,13 @@ test.each([
         inputTokens: 7, outputTokens: 9, cacheReadInputTokens: 11, cacheCreationInputTokens: 8,
       }])
       expect(result.usage).toMatchObject({ ...initial, ...tail })
+      if (reported) {
+        expect(result.usage.cost).toEqual({ amount: 0.00321, currency: 'USD' })
+        expect(result.total_cost_usd).toBe(0.00321)
+        expect(Object.values(result.modelUsage)).toMatchObject([{
+          costUSD: 0.00321, reportedCosts: { USD: 0.00321 },
+        }])
+      }
     } finally {
       server.stop(true)
       if (home) await rm(home, { recursive: true, force: true })

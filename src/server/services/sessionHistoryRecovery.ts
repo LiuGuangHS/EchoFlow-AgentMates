@@ -1,6 +1,7 @@
 import { Database } from 'bun:sqlite'
 import { rm } from 'node:fs/promises'
 import { join } from 'node:path'
+import { parseGoalCommandOutput } from '../../shared/goalCommandOutput.js'
 import { createPrivateStorageTempDirectory } from '../../utils/cachePaths.js'
 import { isMobileSidecar } from '../../utils/desktopBundledCli.js'
 import { HISTORY_SEMANTIC_RECORD_BYTES, streamBoundedHistory, withHistoryReadBudget } from './boundedSessionHistory.js'
@@ -141,9 +142,12 @@ export async function recoverBoundedSessionHistory(options: {
         }
         if (message.type === 'system' && typeof message.content === 'string') {
           const output = message.content.match(/<local-command-(?:stdout|stderr)>([\s\S]*?)<\/local-command-(?:stdout|stderr)>/)?.[1]?.trim()
-          if (output && /^(?:Goal set:|Goal cleared[.:]|No active goal\.|Goal continuing:|Goal marked complete\.)/.test(output)) {
-            const evidence = { ordinal, message: { ...base, content: `<local-command-stdout>${output}</local-command-stdout>` } }
-            if (/^(?:Goal set:|Goal cleared[.:]|No active goal\.)/.test(output)) {
+          const goal = output && parseGoalCommandOutput(output)
+          if (goal) {
+            const evidence = { ordinal, message: { ...base, content: `<local-command-stdout>${goal.message}</local-command-stdout>` } }
+            // A standalone message here is "No active goal.". Only statuses
+            // and completion depend on the preceding objective.
+            if (goal.action !== 'status' && goal.action !== 'completed') {
               goalBase = undefined; goalStatus = undefined; completeness.goal = true
               if (Buffer.byteLength(JSON.stringify(evidence)) <= STATE_RECORD_BYTES) goalBase = evidence
               else { omitted++; completeness.goal = false }

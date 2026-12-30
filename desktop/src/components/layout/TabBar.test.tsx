@@ -1,4 +1,5 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import '@testing-library/jest-dom'
 import type { TeamPlanRecord } from '../../../../src/shared/teamPlan'
@@ -27,6 +28,7 @@ const sessionsApiMock = vi.hoisted(() => ({
   batchDelete: vi.fn(),
   branch: vi.fn(),
   create: vi.fn(),
+  getLiveStatus: vi.fn<typeof import('../../api/sessions').sessionsApi.getLiveStatus>(),
   list: vi.fn(),
   rename: vi.fn(),
   delete: vi.fn(() => Promise.resolve()),
@@ -171,6 +173,8 @@ vi.mock('../../i18n', () => {
       'tabs.closeOthers': 'Close Others',
       'tabs.closeLeft': 'Close Left',
       'tabs.closeRight': 'Close Right',
+      'tabs.closeIdle': 'Close Idle Sessions',
+      'tabs.closeIdleFailed': 'Could not check session activity. Try again.',
       'tabs.closeAll': 'Close All',
       'tabs.reopenClosed': 'Reopen Closed Tab',
       'tabs.closeConfirmTitle': 'Session Running',
@@ -3683,7 +3687,7 @@ describe('TabBar', () => {
     expect(useTabStore.getState().activeTabId).toBe('survivor')
   })
 
-  it.each(['Close', 'Close Others', 'Close Left', 'Close Right', 'Close All'])(
+  it.each(['Close', 'Close Others', 'Close Left', 'Close Right', 'Close Idle Sessions', 'Close All'])(
     'rejects %s when the target vanishes before the menu repaints', async command => {
       const { removeTarget, disconnectSession, closeTab } = await renderTabMenu()
       const item = screen.getByRole('menuitem', { name: command })
@@ -3789,6 +3793,347 @@ describe('TabBar', () => {
     expect(useTabStore.getState().tabs.map(tab => tab.sessionId)).toEqual(['other', 'target'])
     expect(stopGeneration).not.toHaveBeenCalled()
     expect(disconnectSession).not.toHaveBeenCalled()
+  })
+
+  describe('idle session menu', () => {
+    const liveStatus = sessionsApiMock.getLiveStatus
+
+    async function renderSessions(sessions: Record<string, PerSessionState> = { Current: makeChatSession('idle') }) {
+      const { TabBar } = await import('./TabBar')
+      const { useTabStore } = await import('../../stores/tabStore')
+      const { useChatStore } = await import('../../stores/chatStore')
+      const { useSessionStore } = await import('../../stores/sessionStore')
+      const { useUIStore } = await import('../../stores/uiStore')
+      const ids = Object.keys(sessions)
+      const connectToSession = vi.fn()
+      const disconnectSession = vi.fn()
+      const stopGeneration = vi.fn(() => true)
+      const addToast = vi.fn()
+      liveStatus.mockReset().mockResolvedValue({ sessions: [] })
+      useUIStore.setState({ addToast })
+      useChatStore.setState({ sessions, connectToSession, disconnectSession, stopGeneration })
+      useSessionStore.setState({
+        sessions: ids.map(id => ({
+          id, title: id, createdAt: '', modifiedAt: '', messageCount: 2,
+          projectPath: '-repo', workDir: '/repo', workDirExists: true,
+        })),
+      })
+      useTabStore.setState({
+        tabs: ids.map(sessionId => ({ sessionId, title: sessionId, type: 'session' as const, status: 'idle' as const })),
+        activeTabId: ids[0]!,
+        closedSessionTabs: [],
+      })
+      const { unmount } = render(<TabBar />)
+      const openIds = () => useTabStore.getState().tabs.map(tab => tab.sessionId)
+      return { useTabStore, useChatStore, openIds, connectToSession, disconnectSession, stopGeneration, addToast, unmount }
+    }
+
+    function idleItem(title = 'Current') {
+      fireEvent.contextMenu(screen.getByText(title))
+      return screen.getByRole('menuitem', { name: 'Close Idle Sessions' })
+    }
+
+    function holdSnapshot() {
+      let finish!: () => void
+      liveStatus.mockImplementationOnce(() => new Promise(resolve => {
+        finish = () => resolve({ sessions: [] })
+      }))
+      fireEvent.click(idleItem())
+      expect(liveStatus).toHaveBeenCalledOnce()
+      return () => act(async () => finish())
+    }
+
+    it('close idle sessions includes the active and clicked tabs, protects local and remote work and allows reopening', async () => {
+      const { SETTINGS_TAB_ID } = await import('../../stores/tabStore')
+      const { useTabStore, useChatStore, openIds, connectToSession, disconnectSession, stopGeneration } = await renderSessions({
+        Current: makeChatSession('idle'),
+        Target: makeChatSession('idle'),
+        Streaming: makeChatSession('streaming'),
+        Marked: makeChatSession('idle'),
+        Approval: makeChatSession('idle', {
+          pendingPermission: { requestId: 'approval', toolName: 'Bash', toolUseId: 'tool', input: {} },
+        }),
+        Draft: makeChatSession('idle', { composerDraft: { input: 'unsent', attachments: [] } }),
+        Queued: makeChatSession('idle'),
+        Background: makeSessionWithTasks('idle', [makeBackgroundTask('shell')]),
+        Cli: makeChatSession('idle', { cliRunState: 'running' }),
+        Lead: makeChatSession('idle'),
+        Remote: makeChatSession('idle'),
+        Waiting: makeChatSession('idle'),
+      })
+      act(() => {
+        useChatStore.getState().queueUserMessage('Queued', { content: 'later', displayContent: 'later', paused: true })
+        const tabs = useTabStore.getState()
+        tabs.updateTabStatus('Marked', 'running')
+        tabs.openTeamMemberTab('Lead', 'worker', 'Worker')
+        tabs.openTab(SETTINGS_TAB_ID, 'Settings', 'settings')
+        tabs.setActiveTab('Current')
+      })
+      const protectedIds = openIds().filter(id => id !== 'Current' && id !== 'Target')
+      liveStatus.mockResolvedValueOnce({ sessions: [
+        { id: 'Remote', activityState: 'running' }, { id: 'Waiting', activityState: 'waiting' },
+      ] })
+      const item = idleItem('Target')
+      expect(liveStatus).not.toHaveBeenCalled()
+      await act(async () => { fireEvent.click(item) })
+      expect(liveStatus).toHaveBeenCalledExactlyOnceWith(expect.any(AbortSignal), { includeTeamWorkers: true })
+      expect(openIds()).toEqual(protectedIds)
+      expect(disconnectSession).toHaveBeenCalledTimes(2)
+      expect(disconnectSession).toHaveBeenCalledWith('Current')
+      expect(disconnectSession).toHaveBeenCalledWith('Target')
+      expect(stopGeneration).not.toHaveBeenCalled()
+      expect(screen.queryByRole('dialog')).toBeNull()
+
+      const closed = useTabStore.getState().closedSessionTabs.map(tab => tab.sessionId)
+      expect([...closed].sort()).toEqual(['Current', 'Target'])
+      fireEvent.contextMenu(screen.getByText('Draft'))
+      await act(async () => { fireEvent.click(screen.getByRole('menuitem', { name: 'Reopen Closed Tab' })) })
+      expect(useTabStore.getState().activeTabId).toBe(closed.at(-1))
+      expect(connectToSession).toHaveBeenCalledExactlyOnceWith(closed.at(-1))
+    })
+
+    it('close idle sessions is disabled without a local candidate', async () => {
+      await renderSessions({
+        Current: makeChatSession('idle', { composerDraft: { input: 'keep', attachments: [] } }),
+        Busy: makeChatSession('thinking'),
+      })
+      expect(idleItem()).toBeDisabled()
+      expect(liveStatus).not.toHaveBeenCalled()
+    })
+
+    it('retires an open menu on host change before the action can run against matching tab IDs', async () => {
+      const { endConnection } = await import('../../api/connectionLifetime')
+      const { openIds, disconnectSession } = await renderSessions()
+      const item = idleItem()
+      await act(async () => {
+        endConnection()
+        fireEvent.click(item)
+      })
+      expect(screen.queryByRole('menu')).toBeNull()
+      expect(liveStatus).not.toHaveBeenCalled()
+      expect(disconnectSession).not.toHaveBeenCalled()
+      expect(openIds()).toEqual(['Current'])
+    })
+
+    it('cancels an idle check even if the strip unmounts before the pending state renders', async () => {
+      const { unmount, openIds, disconnectSession } = await renderSessions()
+      const item = idleItem()
+      await act(async () => {
+        fireEvent.click(item)
+        unmount()
+      })
+      expect(liveStatus.mock.calls[0]?.[0]?.aborted).toBe(true)
+      expect(openIds()).toEqual(['Current'])
+      expect(disconnectSession).not.toHaveBeenCalled()
+    })
+
+    it('rechecks new queue rows, approvals, pending composer inserts and team work on an idle lead', async ({ onTestFinished }) => {
+      const { useTeamPlanStore } = await import('../../stores/teamPlanStore')
+      onTestFinished(() => useTeamPlanStore.setState({ bySession: {} }))
+      const { useChatStore, openIds, disconnectSession } = await renderSessions({
+        Current: makeChatSession('idle'), Queued: makeChatSession('idle'), Approval: makeChatSession('idle'),
+        Insertion: makeChatSession('idle'), Lead: makeChatSession('idle'),
+      })
+      const finish = holdSnapshot()
+      act(() => {
+        const chat = useChatStore.getState()
+        chat.queueUserMessage('Queued', { content: 'later', displayContent: 'later', paused: true })
+        chat.handleServerMessage('Approval', {
+          type: 'permission_request', requestId: 'approval', toolName: 'Bash', toolUseId: 'tool', input: {},
+        })
+        chat.queueComposerInsertion('Insertion', { text: 'new draft' })
+        useTeamPlanStore.setState({ bySession: { Lead: {
+          plan: {
+            schemaVersion: 1, planId: 'plan', sessionId: 'Lead', teamName: 'demo', incarnationId: 'run',
+            revision: 1, state: 'running', workDir: '/demo', createdAt: 1, updatedAt: 1,
+            leaderRuntime: { providerId: 'fixture', modelId: 'demo' }, members: [], tasks: [],
+          },
+          busy: false, loading: false, error: null, conflict: false,
+        } } })
+      })
+      await finish()
+      expect(openIds()).toEqual(['Queued', 'Approval', 'Insertion', 'Lead'])
+      expect(disconnectSession).toHaveBeenCalledExactlyOnceWith('Current')
+    })
+
+    it('protects an unsaved mounted editor while an idle snapshot is pending', async () => {
+      const { MentionComposer } = await import('../chat/MentionComposer')
+      const { setComposerText } = await import('../chat/composerTestUtils')
+      const { openIds, disconnectSession } = await renderSessions({
+        Current: makeChatSession('idle'), Spare: makeChatSession('idle'),
+      })
+      render(
+        <div data-testid="chat-input-shell" data-session-id="Current">
+          <MentionComposer value="" mentions={[]} onChange={vi.fn()} />
+        </div>,
+      )
+      const finish = holdSnapshot()
+      setComposerText('unfinished')
+      await finish()
+      expect(openIds()).toEqual(['Current'])
+      expect(disconnectSession).toHaveBeenCalledExactlyOnceWith('Spare')
+      expect(idleItem()).toBeDisabled()
+    })
+
+    it('rechecks a sibling draft saved by the first close when invoked from the keyboard', async ({ onTestFinished }) => {
+      const user = userEvent.setup()
+      const { useTabStore, useChatStore, openIds, disconnectSession } = await renderSessions({
+        Current: makeChatSession('idle'), Next: makeChatSession('idle'),
+      })
+      onTestFinished(useTabStore.subscribe((state, previous) => {
+        if (state.tabs.length === 1 && previous.tabs.length === 2) {
+          useChatStore.getState().setComposerDraft('Next', { input: 'just saved', attachments: [] })
+        }
+      }))
+      const item = idleItem()
+      await user.keyboard('{End}')
+      expect(screen.getByRole('menuitem', { name: 'Close All' })).toHaveFocus()
+      await user.keyboard('{ArrowUp}')
+      expect(item).toHaveFocus()
+      await user.keyboard('{Enter}')
+      expect(openIds()).toEqual(['Next'])
+      expect(disconnectSession).toHaveBeenCalledExactlyOnceWith('Current')
+    })
+
+    it('keeps all tabs on a malformed live snapshot and allows retry', async () => {
+      const { openIds, disconnectSession, addToast } = await renderSessions()
+      liveStatus.mockResolvedValueOnce({ sessions: [{ id: '', activityState: 'running' }] })
+      const item = idleItem()
+      await act(async () => { fireEvent.click(item) })
+      expect(openIds()).toEqual(['Current'])
+      expect(disconnectSession).not.toHaveBeenCalled()
+      expect(addToast).toHaveBeenCalledExactlyOnceWith({
+        type: 'error', message: 'Could not check session activity. Try again.',
+      })
+      expect(idleItem()).toBeEnabled()
+    })
+
+    it('asks for background team activity before closing a remote lead whose own turn has finished', async () => {
+      const { openIds, disconnectSession } = await renderSessions({
+        Current: makeChatSession('idle'), RemoteLead: makeChatSession('idle'),
+      })
+      const { sessionsApi } = await vi.importActual<typeof import('../../api/sessions')>('../../api/sessions')
+      liveStatus.mockImplementationOnce(sessionsApi.getLiveStatus)
+      const request = vi.spyOn(globalThis, 'fetch').mockImplementation(async url => {
+        const includeWorkers = new URL(String(url), 'https://fixture.test').searchParams.get('includeTeamWorkers')
+        return Response.json({ sessions: includeWorkers === '1' ? [{ id: 'RemoteLead', activityState: 'running' }] : [] })
+      })
+      try {
+        const item = idleItem()
+        await act(async () => { fireEvent.click(item) })
+        expect(openIds()).toEqual(['RemoteLead'])
+        expect(disconnectSession).toHaveBeenCalledExactlyOnceWith('Current')
+        expect(request).toHaveBeenCalledOnce()
+        await sessionsApi.getLiveStatus()
+        expect(String(request.mock.calls[1]?.[0])).toMatch(/\/api\/sessions\/live-status$/)
+      } finally {
+        request.mockRestore()
+      }
+    })
+
+    it('lets the next connection check idle tabs while a cancelled transport is still settling', async () => {
+      const { endConnection } = await import('../../api/connectionLifetime')
+      const { openIds, disconnectSession } = await renderSessions()
+      const finish = holdSnapshot()
+      const oldSignal = liveStatus.mock.calls[0]![0]!
+      expect(idleItem()).toBeDisabled()
+      act(() => endConnection())
+      expect(oldSignal.aborted).toBe(true)
+      expect(idleItem()).toBeEnabled()
+      let resolve!: () => void
+      liveStatus.mockImplementationOnce(() => new Promise(done => {
+        resolve = () => done({ sessions: [] })
+      }))
+      fireEvent.click(idleItem())
+      await finish()
+      expect(idleItem()).toBeDisabled()
+      expect(openIds()).toEqual(['Current'])
+      await act(async () => resolve())
+      expect(disconnectSession).toHaveBeenCalledExactlyOnceWith('Current')
+    })
+
+    it('cancels the check when the tab strip unmounts', async () => {
+      const { openIds, disconnectSession, unmount } = await renderSessions()
+      const finish = holdSnapshot()
+      unmount()
+      expect(liveStatus.mock.calls[0]![0]!.aborted).toBe(true)
+      await finish()
+      expect(openIds()).toEqual(['Current'])
+      expect(disconnectSession).not.toHaveBeenCalled()
+    })
+
+    it('close idle sessions skips replaced tabs, later arrivals and work started during the snapshot', async () => {
+      const { useTabStore, useChatStore, openIds, disconnectSession } = await renderSessions({
+        Current: makeChatSession('idle'), Reopened: makeChatSession('idle'),
+        Started: makeChatSession('idle'), Writing: makeChatSession('idle'),
+      })
+      const finish = holdSnapshot()
+      expect(disconnectSession).not.toHaveBeenCalled()
+      act(() => {
+        const tabs = useTabStore.getState()
+        tabs.closeTab('Reopened')
+        tabs.openTab('Reopened', 'Reopened')
+        useChatStore.setState(state => ({ sessions: { ...state.sessions, New: makeChatSession('idle') } }))
+        tabs.openTab('New', 'New')
+        useChatStore.getState().setPreparingTurn('Started', true)
+        useChatStore.getState().setComposerDraft('Writing', { input: 'later', attachments: [] })
+      })
+      await finish()
+      expect(openIds()).toEqual(['Started', 'Writing', 'Reopened', 'New'])
+      expect(disconnectSession).toHaveBeenCalledExactlyOnceWith('Current')
+    })
+
+    it('close idle sessions ignores a late snapshot from the previous connection even for the same tab id', async () => {
+      const { connectionSignal, endConnection } = await import('../../api/connectionLifetime')
+      const { openIds, disconnectSession, addToast } = await renderSessions()
+      const finish = holdSnapshot()
+      act(() => endConnection())
+      const next = connectionSignal()
+      await finish()
+      expect(openIds()).toEqual(['Current'])
+      expect(disconnectSession).not.toHaveBeenCalled()
+      expect(addToast).not.toHaveBeenCalled()
+      expect(connectionSignal()).toBe(next)
+    })
+
+    it.each(['error', 'timeout'])('close idle sessions keeps the connection and allows retry after a status %s', async failure => {
+      const { connectionSignal } = await import('../../api/connectionLifetime')
+      const { openIds, disconnectSession, addToast } = await renderSessions()
+      const owner = connectionSignal()
+      const { sessionsApi } = await vi.importActual<typeof import('../../api/sessions')>('../../api/sessions')
+      liveStatus.mockImplementationOnce(sessionsApi.getLiveStatus)
+      const fetch = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('offline'))
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      try {
+        if (failure === 'timeout') {
+          // Let the real client or the menu end a stalled request without sleeping.
+          fetch.mockImplementationOnce((_url, init) => new Promise<Response>((_resolve, reject) => {
+            const signal = init!.signal!
+            signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+          }))
+        }
+        fireEvent.click(idleItem())
+        await act(async () => { await vi.runOnlyPendingTimersAsync() })
+        expect(liveStatus).toHaveBeenCalledOnce()
+        if (failure === 'timeout') expect(fetch.mock.calls[0]?.[1]?.signal?.aborted).toBe(true)
+        expect(openIds()).toEqual(['Current'])
+        expect(disconnectSession).not.toHaveBeenCalled()
+        expect(addToast).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+          message: 'Could not check session activity. Try again.',
+        }))
+        expect(connectionSignal()).toBe(owner)
+        expect(owner.aborted).toBe(false)
+        const retry = idleItem()
+        await act(async () => { fireEvent.click(retry) })
+        expect(liveStatus).toHaveBeenCalledTimes(2)
+        expect(disconnectSession).toHaveBeenCalledExactlyOnceWith('Current')
+        expect(openIds()).toEqual([])
+        expect(connectionSignal()).toBe(owner)
+      } finally {
+        fetch.mockRestore()
+        vi.useRealTimers()
+      }
+    })
   })
 
   it('reopens a closed chat tab from the tab menu, and offers it only after one was closed', async () => {

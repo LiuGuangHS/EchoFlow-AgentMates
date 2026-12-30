@@ -1,6 +1,8 @@
+import { parseExpertiseSelection } from '../../shared/expertise.js'
 import { readRuntimeModes, reportedServiceTier, sameRuntimeModes, supportsClaudeFast, supportsClaudeXHigh, type FastModeStatus, type RuntimeConfig, type RuntimeModes } from '../../shared/runtimeModes.js'
 
 import { getMobileActivityTiming, mobileActivityClock } from './mobileActivityClock.js'
+import { permissionDecision, type SessionAttention } from '../../shared/sessionAttentionSnapshot.js'
 
 import { captureSideChatStartup, getSideChat, isSideChatId, verifySideChatRoots } from '../services/sideChatRegistry.js'
 
@@ -310,6 +312,8 @@ const strictCollaborationRuntimeSessions = new Set<string>()
 
 export type ScheduledTaskDispatch = {
   isCurrent(): boolean
+  /** A detached writer can report an exit diagnostic without a terminal CLI result. */
+  readonly exitedWithoutResult?: boolean
   completed: Promise<Record<string, any> | undefined>
 }
 
@@ -325,6 +329,7 @@ type TurnDelivery = {
 
 type ActiveUserTurnState = {
   cliInput?: { sender: SessionConnection; clientMessageId: string; superseded?: boolean }
+  cliInputReplayed?: boolean
   runtimeHost?: RuntimeHost
   localController?: AbortController
   guideQueue?: Promise<void>
@@ -598,7 +603,10 @@ function projectUserReplay(cliMsg: any): Extract<ServerMessage, { type: 'user_me
     ...identity, content: envelope.text,
     collaboration: { sourceSessionId: envelope.senderSessionId, messageId: envelope.messageId },
   }
-  if (!cliMsg.isMeta) return { ...identity, ...splitSessionReferenceContext(text) }
+  if (!cliMsg.isMeta) {
+    const expertise = parseExpertiseSelection(cliMsg.expertise)
+    return { ...identity, ...splitSessionReferenceContext(text), ...(expertise && { expertise }) }
+  }
 }
 
 function inputTurnUuids(cliMsg: any): string[] | undefined {
@@ -896,12 +904,59 @@ export function listLiveSessionActivity(options: { includeTeamWorkers?: boolean 
   return live
 }
 
-export function listMobileSessionActivity() {
-  const ids = new Set([
+function sessionActivityIds() {
+  return new Set([
     ...conversationService.getActiveSessions(), ...activeUserTurns.keys(),
     ...activeCliRuns, ...legacyQueuedSessionChats, ...terminalSessionChatStates.keys(),
     ...activeAgentTasks.keys(), ...activeNonAgentTasks.keys(),
   ])
+}
+
+/** The desktop only offers decisions with a corresponding chat card. */
+export function listSessionAttention(): SessionAttention[] {
+  const ids = sessionActivityIds()
+  for (const id of engineOutputs.keys()) ids.add(id)
+  for (const id of listTeamPlanRuntimeParentIds()) ids.add(id)
+  const rows: SessionAttention[] = []
+  for (const id of ids) {
+    if (isSideChatId(id) || conversationService.isTeamWorkerSession(id) || isSessionTurnStopped(id)) continue
+    const decisions = new Map<string, ReturnType<typeof permissionDecision>>()
+    const seen = new Set<string>()
+    const add = (decision: ReturnType<typeof permissionDecision>, attributable = true) => {
+      if (attributable && !seen.has(decision.requestId)) decisions.set(decision.requestId, decision)
+      else decisions.delete(decision.requestId)
+      seen.add(decision.requestId)
+    }
+    // Child permissions are already relayed through this lead. An ambiguous
+    // request can stay ambiguous even after the other worker disconnects.
+    for (const request of conversationService.getPendingPermissionRequests(id, true)) {
+      const tool = conversationService.getPendingPermissionToolName(id, request.requestId, request.requestInstanceId)
+      add(permissionDecision(request), tool === request.toolName)
+    }
+    const host = activeUserTurns.get(id)?.runtimeHost ?? engineOutputs.get(id)?.host
+    for (const { event, turnId } of host?.pendingApprovals(id) ?? []) {
+      const message = runtimePermissionMessage(event, turnId)
+      if (message?.type === 'permission_request') add(permissionDecision(message))
+    }
+    const complete = decisions.size === seen.size
+    const waiting = seen.size > 0
+    const running = activeUserTurns.has(id) || hasActiveCliRun(id) || hasActiveBackgroundTasks(id) ||
+      legacyQueuedSessionChats.has(id) || hasActiveTeamWorkForParent(id)
+    if (!waiting && !running && !terminalSessionChatStates.has(id)) continue
+    const timing = getMobileActivityTiming(id)
+    rows.push({
+      id,
+      activityState: waiting ? 'waiting' : running ? 'running' : 'failed',
+      ...(timing && { startedAt: timing.startedAt }),
+      decisions: [...decisions.values()],
+      complete,
+    })
+  }
+  return rows
+}
+
+export function listMobileSessionActivity() {
+  const ids = sessionActivityIds()
   return [...ids].filter(id => !conversationService.isTeamWorkerSession(id)).map(id => {
     const activityState = getSessionChatActivityState(id)
     const request = activityState === 'waiting' ? conversationService.getPendingPermissionRequests(id, true)[0] : undefined
@@ -1050,6 +1105,8 @@ export type WebSocketData = {
   localTools?: AntigravityLocalTools
   runtimeHost?: RuntimeHost
   localRuntimeControl?: boolean
+  /** Uses the same connection classification as the local preferences API. */
+  localTrustedRequest?: boolean
   /** Only authenticated loopback desktop connections may start or control the native worker. */
   nativeAgentNode?: () => Promise<string | undefined>
   nativeSelectionFailed?: boolean
@@ -1247,14 +1304,20 @@ export const handleWebSocket = {
         delete message.replyAnchor
       }
 
-      // A notification or replay can arrive after a process replacement. Do
-      // not cancel a timer or broadcast a rejection for the new holder.
-      if ((message.type === 'permission_response' || message.type === 'ask_user_question_activity') &&
-          message.requestInstanceId !== undefined && !pendingPermissionTool(ws.data.sessionId, message)) {
-        if (ws.data.clientKind !== 'pet' && conversationService.hasPendingPermissionRequest(ws.data.sessionId, message.requestId)) {
-          syncPermissionRequests(ws)
+      if (message.type === 'permission_response' || message.type === 'ask_user_question_activity') {
+        const { sessionId } = ws.data
+        const toolName = pendingPermissionTool(sessionId, message)
+        if (message.requestInstanceId !== undefined && !toolName) {
+          // A stale notification must not cancel or reject the new prompt.
+          if (ws.data.clientKind !== 'pet' && conversationService.hasPendingPermissionRequest(sessionId, message.requestId)) {
+            syncPermissionRequests(ws)
+          }
+          return
         }
-        return
+        if (toolName && message.requestInstanceId === undefined) {
+          // Bind legacy decisions to the unique owner before any async work.
+          message.requestInstanceId = pendingPermissionRequest(sessionId, message.requestId)?.requestInstanceId
+        }
       }
 
       if (migrationMaintenance.isActive && message.type !== 'ping' && message.type !== 'sync_state') {
@@ -1274,10 +1337,15 @@ export const handleWebSocket = {
             permissionType: message.type === 'permission_response' ? 'tool' : 'computer_use',
             approvalOutcome: 'rejected',
           })
-        } else if (message.type === 'user_message' && message.replyAnchor !== undefined) {
-          sendMessage(ws, { type: 'error', code: 'MIGRATION_IN_PROGRESS', message: 'Data migration is in progress', replyAnchor: message.replyAnchor })
+        } else if (message.type === 'user_message') {
+          const clientMessageId = cliInputId(ws, message)
+          sendMessage(ws, {
+            type: 'error', code: 'MIGRATION_IN_PROGRESS', message: 'Data migration is in progress', replyAnchor: message.replyAnchor,
+            ...(clientMessageId && { clientMessageId, retryable: true }),
+          })
           const { sessionId } = ws.data
-          if (!hasLiveUserTurnForClient(sessionId) && !executingInputUuids.has(sessionId)) {
+          if ((clientMessageId || message.replyAnchor !== undefined) &&
+              !hasLiveUserTurnForClient(sessionId) && !executingInputUuids.has(sessionId)) {
             sendMessage(ws, { type: 'status', state: 'idle' })
           }
         } else {
@@ -1303,6 +1371,27 @@ export const handleWebSocket = {
         case 'user_message': {
           const { sessionId, runtimeHost } = ws.data
           const id = message.nativeMessageUuid
+          if (message.expertise !== undefined) {
+            const expertise = parseExpertiseSelection(message.expertise)
+            if (!expertise || (!ws.data.localTrustedRequest && !ws.data.localRuntimeControl) ||
+                ws.data.h5Authorization || ws.data.remoteDeviceId || ws.data.clientKind === 'pet' || isMobileSidecar() ||
+                id !== undefined || message.guideId !== undefined || message.replyAnchor !== undefined ||
+                message.attachmentRequestId !== undefined || isSideChatId(sessionId) || runtimeHost?.hasSession(sessionId) ||
+                conversationService.isTeamWorkerSession(sessionId)) {
+              releaseAcceptedPowerLease(ws, message.powerActivityLeaseId)
+              const clientMessageId = cliInputId(ws, message)
+              const error = new ApiError(400, 'Invalid or unavailable expertise selection.', 'EXPERTISE_INVALID')
+              sendMessage(ws, {
+                type: 'error', message: error.message, code: userTurnErrorCode(error, clientMessageId),
+                ...(clientMessageId && { clientMessageId, retryable: true }),
+              })
+              if (!hasLiveUserTurnForClient(sessionId) && !executingInputUuids.has(sessionId)) {
+                sendMessage(ws, { type: 'status', state: 'idle' })
+              }
+              break
+            }
+            message.expertise = expertise
+          }
           if (id !== undefined && (!validNativeUuid(id) || !ws.data.nativeAgentNode ||
               typeof message.content !== 'string' || message.content.trimStart().startsWith('/') || message.guideId !== undefined ||
               message.sessionReferences?.length || message.attachments?.length || message.ultracode)) {
@@ -1355,12 +1444,16 @@ export const handleWebSocket = {
               emitSessionTurnEvent({ type: 'output', sessionId, message: { type: 'result', is_error: true, result: 'The request could not be started.' } })
               const titleState = sessionTitleState.get(sessionId)
               if (titleState) titleState.activeTurn = undefined
+              const beforeDispatch = !activeTurn.sendStarted && !activeTurn.messageSent && !activeTurn.runtimeHost
+              const clientMessageId = beforeDispatch ? unsentCliInputId(ws, activeTurn) : undefined
               sendMessage(ws, {
                 type: 'error',
-                message: err instanceof ApiError ? err.message : 'The request could not be started. Please retry.',
-                code: err instanceof ApiError ? err.code : 'USER_TURN_FAILED',
+                message: !beforeDispatch ? 'Delivery was not confirmed. Check the session before resending.'
+                  : err instanceof ApiError ? err.message : 'The request could not be started. Please retry.',
+                code: activeTurn.cliInput && !beforeDispatch ? 'USER_TURN_FAILED' : userTurnErrorCode(err, clientMessageId),
                 replyAnchor: message.replyAnchor,
-                retryable: true,
+                retryable: beforeDispatch,
+                clientMessageId,
               })
               sendMessage(ws, { type: 'status', state: 'idle' })
             }
@@ -1378,7 +1471,11 @@ export const handleWebSocket = {
           break
 
         case 'ask_user_question_activity':
-          conversationService.cancelAutoQuestionAnswer(ws.data.sessionId, message.requestId)
+          if (message.requestInstanceId === undefined) {
+            conversationService.cancelAutoQuestionAnswer(ws.data.sessionId, message.requestId)
+          } else {
+            conversationService.cancelAutoQuestionAnswer(ws.data.sessionId, message.requestId, message.requestInstanceId)
+          }
           break
 
         case 'computer_use_permission_response':
@@ -1880,13 +1977,42 @@ async function runBoundRuntimeTurn(
   }
 }
 
-function refuseSupersededCliInput(sessionId: string, turn: ActiveUserTurnState) {
+function cliInputId(ws: SessionConnection, message: RuntimeInputMessage) {
+  const { clientMessageId, content } = message
+  if (typeof clientMessageId !== 'string' || !/^[\w-]{1,128}$/.test(clientMessageId)) return
+  if (message.replyAnchor !== undefined || message.guideId !== undefined || message.nativeMessageUuid !== undefined ||
+      message.attachmentRequestId !== undefined || typeof content !== 'string' || content.trimStart().startsWith('/')) return
+  const { sessionId, clientKind, runtimeHost } = ws.data
+  if (clientKind === 'pet' || runtimeHost?.hasSession(sessionId) || !activeSessions.get(sessionId)?.has(ws)) return
+  return clientMessageId
+}
+
+function unsentCliInputId(ws: SessionConnection, turn: ActiveUserTurnState) {
   const input = turn.cliInput
-  if (!input?.superseded || turn.cancelled || turn.messageSent || turn.runtimeHost) return
+  if (input?.sender !== ws || turn.cliInputReplayed || turn.messageSent || turn.cancelled || turn.runtimeHost ||
+      !activeSessions.get(ws.data.sessionId)?.has(ws)) return
+  return input.clientMessageId
+}
+
+// Desktop validates correlated admission failures before restoring a draft.
+// Preserve other API codes for callers that do not use this protocol.
+const CLI_ADMISSION_ERRORS = new Set([
+  'MIGRATION_IN_PROGRESS', 'SESSION_ADMISSION_CHANGED', 'SESSION_WORKER_CAPACITY', 'CONFLICT', 'USER_TURN_FAILED',
+])
+
+function userTurnErrorCode(error: unknown, clientMessageId?: string): string {
+  if (!(error instanceof ApiError) || !error.code) return 'USER_TURN_FAILED'
+  return clientMessageId && !CLI_ADMISSION_ERRORS.has(error.code) ? 'USER_TURN_FAILED' : error.code
+}
+
+function refuseSupersededCliInput(turn: ActiveUserTurnState) {
+  const input = turn.cliInput
+  if (!input?.superseded) return
+  const clientMessageId = unsentCliInputId(input.sender, turn)
   turn.cliInput = undefined
-  if (activeSessions.get(sessionId)?.has(input.sender)) {
+  if (clientMessageId) {
     sendMessage(input.sender, {
-      type: 'error', code: 'RUNTIME_BUSY', clientMessageId: input.clientMessageId,
+      type: 'error', code: 'RUNTIME_BUSY', clientMessageId,
       message: 'Another input replaced this message before it was sent.',
     })
   }
@@ -1905,6 +2031,7 @@ async function handleUserMessage(
   if (sessionRewinds.has(sessionId)) {
     sendMessage(ws, {
       type: 'error', replyAnchor: message.replyAnchor, code: 'USER_TURN_FAILED', retryable: true,
+      clientMessageId: delivery ? undefined : cliInputId(ws, message),
       message: 'The conversation is being rewound. Please retry when it finishes.',
     })
     sendMessage(ws, { type: 'status', state: 'idle' })
@@ -1936,9 +2063,10 @@ async function handleUserMessage(
   // follow-up replaces the automatic continuation, not that turn's ownership.
   if (!delivery) {
     for (const approval of approvalTransitions.get(sessionId)?.values() ?? []) {
-      if (!approval || approval.started || approval.controller.signal.aborted) continue
+      if (!('controller' in approval) || approval.started || approval.controller.signal.aborted ||
+          !isPendingApproval(sessionId, approval)) continue
       approval.waitingInput = true
-      const transition = await waitForRuntimeTransitionBeforeUserTurn(ws, sessionId, message.replyAnchor)
+      const transition = await waitForRuntimeTransitionBeforeUserTurn(ws, message)
       if (!transition.ok || approval.controller.signal.aborted || migrationMaintenance.isActive) return
       break
     }
@@ -1957,16 +2085,13 @@ async function handleUserMessage(
     sessionStopRequested.has(sessionId) || agentStopRequestedSessions.has(sessionId)
   activeTurn.admissionPending = !collaboration
   const previous = activeUserTurns.get(sessionId)
-  if (!delivery && !desktopSlashCommand && message.replyAnchor === undefined && !message.nativeMessageUuid &&
-      !ws.data.runtimeHost?.hasSession(sessionId) && typeof message.clientMessageId === 'string' &&
-      /^[\w-]{1,128}$/.test(message.clientMessageId)) {
-    activeTurn.cliInput = { sender: ws, clientMessageId: message.clientMessageId }
-  }
+  const clientMessageId = delivery ? undefined : cliInputId(ws, message)
+  if (clientMessageId) activeTurn.cliInput = { sender: ws, clientMessageId }
   activeUserTurns.set(sessionId, activeTurn)
   if (previous?.cliInput && !previous.messageSent && !previous.cancelled) {
     previous.cliInput.superseded = true
-    // Once sendMessage starts, only a pre-write veto proves non-delivery.
-    if (!previous.sendStarted) refuseSupersededCliInput(sessionId, previous)
+    // Once the write starts, wait for an explicit false from the original send.
+    if (!previous.sendStarted) refuseSupersededCliInput(previous)
   }
   sendMessage(ws, {
     type: 'status', state: 'thinking', verb: 'Thinking',
@@ -1983,11 +2108,12 @@ async function handleUserMessage(
   const admissionCurrent = () => admission?.isCurrent?.() ?? true
   const canSendInput = () => activeUserTurns.get(sessionId) === activeTurn && !activeTurn.cancelled && admissionCurrent()
   function rejectChangedAdmission() {
-    if (admissionCurrent() || activeTurn.messageSent) return false
+    if (admissionCurrent() || activeTurn.messageSent || activeTurn.cliInputReplayed) return false
     if (activeUserTurns.get(sessionId) !== activeTurn || activeTurn.cancelled) return true
     releaseUserTurnWithoutResult(sessionId, activeTurn)
     sendMessage(ws, {
       type: 'error', replyAnchor: message.replyAnchor, retryable: true,
+      clientMessageId: unsentCliInputId(ws, activeTurn),
       code: 'SESSION_ADMISSION_CHANGED', message: 'Session admission changed before delivery. Retry the turn.',
     })
     sendMessage(ws, { type: 'status', state: 'idle' })
@@ -2003,10 +2129,12 @@ async function handleUserMessage(
     } catch (error) {
       if (activeUserTurns.get(sessionId) === activeTurn && !activeTurn.cancelled) {
         releaseUserTurnWithoutResult(sessionId, activeTurn)
+        const clientMessageId = unsentCliInputId(ws, activeTurn)
         sendMessage(ws, {
           type: 'error', replyAnchor: message.replyAnchor,
+          clientMessageId,
           message: error instanceof Error ? error.message : 'The request could not be started. Please retry.',
-          code: error instanceof ApiError ? error.code : 'USER_TURN_FAILED',
+          code: userTurnErrorCode(error, clientMessageId),
           retryable: true,
         })
         sendMessage(ws, { type: 'status', state: 'idle' })
@@ -2020,7 +2148,7 @@ async function handleUserMessage(
     activeTurn.admissionPending = false
     if (!delivery) emitSessionTurnEvent({ type: 'user-input', sessionId })
 
-    const initialRuntimeTransition = await waitForRuntimeTransitionBeforeUserTurn(ws, sessionId, message.replyAnchor)
+    const initialRuntimeTransition = await waitForRuntimeTransitionBeforeUserTurn(ws, message, activeTurn)
     if (
       !initialRuntimeTransition.ok ||
       activeUserTurns.get(sessionId) !== activeTurn ||
@@ -2049,13 +2177,21 @@ async function handleUserMessage(
       if (side.runtime && !host?.hasSession(sessionId)) throw ApiError.conflict('Side chat engine unavailable')
       if (side.history && !side.started) sideStartup = captureSideChatStartup(side, side.launchInfo.workDir)
     }
-    const binding = !conversationService.hasSession(sessionId)
-      ? (await sessionService.getSessionLaunchInfo(sessionId))?.executionBinding : undefined
+    const running = conversationService.hasSession(sessionId)
+    const launchInfo = running ? undefined : await sessionService.getSessionLaunchInfo(sessionId)
+    const binding = launchInfo?.executionBinding
+    if (message.expertise && !running) {
+      const cli = resolveClaudeCodeRuntimeId(cliRuntimeOverrides.get(sessionId) ?? launchInfo?.cliRuntimeId)
+      if (cli === 'installed' || (!cli && process.env.CLAUDE_CLI_PATH) || launchInfo?.agentProfile === 'lean' ||
+          launchInfo?.isTeamWorker || (binding && binding.driverId !== 'legacy-echoflow-runtime')) {
+        throw ApiError.conflict('Expertise requires the bundled standard CLI.')
+      }
+    }
     if (message.nativeMessageUuid || binding?.driverId === 'dsh-native' || host?.driverOf(sessionId) === 'dsh-native') {
       if (binding?.driverId !== 'dsh-native' || host?.driverOf(sessionId) !== 'dsh-native' || !ws.data.nativeAgentNode) {
         throw ApiError.conflict(`Resume ${NATIVE_AGENT_NAME} on the desktop before sending a message`)
       }
-      if (delivery || desktopSlashCommand || message.ultracode || message.attachments?.length ||
+      if (delivery || desktopSlashCommand || message.ultracode || message.expertise || message.attachments?.length ||
           message.sessionReferences?.length || !message.content.trim()) {
         throw ApiError.conflict(`${NATIVE_AGENT_NAME} currently accepts plain text only`)
       }
@@ -2081,7 +2217,7 @@ async function handleUserMessage(
         /^\/compact(?:\s+|$)/i.test(message.content.trim())
       const commandAllowed = isAgyCompact || !desktopSlashCommand ||
         host.getSession(sessionId).snapshot?.commands?.some(command => command.name === desktopSlashCommand.commandName)
-      if (delivery || !commandAllowed || message.ultracode) {
+      if (delivery || !commandAllowed || message.ultracode || message.expertise) {
         throw ApiError.conflict('The bound runtime does not support this operation')
       }
       if (!ws.data.localRuntimeControl && (message.sessionReferences?.length || message.attachments?.some(item => item.path))) {
@@ -2156,6 +2292,7 @@ async function handleUserMessage(
         type: 'error', replyAnchor: message.replyAnchor,
         message: diagnosticMessage,
         code,
+        clientMessageId: unsentCliInputId(ws, activeTurn),
         retryable:
           err instanceof ConversationStartupError ? err.retryable : false,
       })
@@ -2171,7 +2308,7 @@ async function handleUserMessage(
       return
     }
 
-    const startupRuntimeTransition = await waitForRuntimeTransitionBeforeUserTurn(ws, sessionId, message.replyAnchor)
+    const startupRuntimeTransition = await waitForRuntimeTransitionBeforeUserTurn(ws, message, activeTurn)
     if (
       startupRuntimeTransition.ok &&
       activeUserTurns.get(sessionId) === activeTurn &&
@@ -2185,6 +2322,10 @@ async function handleUserMessage(
       return
     }
 
+    // A queued runtime change may have replaced the process since admission.
+    if (message.expertise && !conversationService.supportsExpertise(sessionId)) {
+      throw ApiError.conflict('Expertise requires the bundled standard CLI.')
+    }
     const oneTurnUltracode = message.ultracode === true && !delivery && message.replyAnchor === undefined && !desktopSlashCommand
     if (oneTurnUltracode) {
       const runtime = conversationService.getSessionRuntimeSelection(sessionId)
@@ -2274,15 +2415,12 @@ async function handleUserMessage(
       content,
       message.attachments,
       {
-        canSend: () => {
-          const current = canSendInput()
-          if (!current) refuseSupersededCliInput(sessionId, activeTurn)
-          return current
-        },
+        canSend: canSendInput,
         messageUuid: activeTurn.expectedReplayUuid,
         ...(ws.data.browserSessions && !desktopSlashCommand && message.replyAnchor === undefined
           ? { browserSessions: ws.data.browserSessions } : {}),
         ...(oneTurnUltracode ? { ultracode: true } : {}),
+        ...(message.expertise && { expertise: message.expertise }),
         onCommitted: () => {
           userMessageSent = true
           activeTurn.messageSent = true
@@ -2292,6 +2430,7 @@ async function handleUserMessage(
     )
     if (delivery && sent && activeTurn.messageSent && !activeUserTurns.has(sessionId)) return
     if (activeUserTurns.get(sessionId) !== activeTurn || activeTurn.cancelled) {
+      if (sent === false) refuseSupersededCliInput(activeTurn)
       // Once onCommitted has run the SDK owns this turn and will still emit its
       // terminal result. Keep the completion callback long enough to consume
       // that boundary; only an admission revoked before the socket write is safe
@@ -2308,12 +2447,13 @@ async function handleUserMessage(
       removeActiveTurnOutputCallback()
       removeTitleOutputCallback?.()
       discardActiveTitleTurn(sessionId, titleTurnNumber)
-      if (rejectChangedAdmission()) return
+      if (sent === false && rejectChangedAdmission()) return
       releaseUserTurnWithoutResult(sessionId, activeTurn)
       sendMessage(ws, {
         type: 'error', replyAnchor: message.replyAnchor,
         message: 'CLI process is not running. The session may have ended or the process crashed.',
         code: 'CLI_NOT_RUNNING',
+        clientMessageId: sent === false ? unsentCliInputId(ws, activeTurn) : undefined,
       })
       sendMessage(ws, { type: 'status', state: 'idle' })
       failSessionChatActivity(sessionId)
@@ -2369,7 +2509,13 @@ function bindScheduledDelivery(
   onDispatch: TurnDelivery['onDispatch'],
 ): void {
   const { promise, resolve } = Promise.withResolvers<Record<string, any> | undefined>()
+  const dispatch = {
+    isCurrent: () => activeUserTurns.get(sessionId) === turn && owner.isCurrent(),
+    completed: promise,
+    exitedWithoutResult: false,
+  }
   const onExit = () => {
+    dispatch.exitedWithoutResult = true
     finish(turn.scheduledDelivery?.exitFailure)
     if (activeUserTurns.get(sessionId) === turn && !turn.cancelled) failSessionChatActivity(sessionId)
     releaseUserTurnWithoutResult(sessionId, turn)
@@ -2382,10 +2528,7 @@ function bindScheduledDelivery(
   turn.messageSent = true
   turn.scheduledDelivery = { owner, started: false, consumed: false, finish }
   owner.drained.addEventListener('abort', onExit, { once: true })
-  onDispatch?.({
-    isCurrent: () => activeUserTurns.get(sessionId) === turn && owner.isCurrent(),
-    completed: promise,
-  })
+  onDispatch?.(dispatch)
 }
 
 export async function submitScheduledTaskTurn(
@@ -2623,6 +2766,9 @@ function releaseUserTurnWithoutResult(sessionId: string, activeTurn: ActiveUserT
 }
 
 function matchesActiveTurnReplay(activeTurn: ActiveUserTurnState, cliMsg: any): boolean {
+  if (cliMsg?.type === 'system' && cliMsg.subtype === 'input_turn_start') {
+    return !!activeTurn.expectedReplayUuid && inputTurnUuids(cliMsg)?.includes(activeTurn.expectedReplayUuid) === true
+  }
   if (cliMsg?.type === 'system' && cliMsg.subtype === 'session_message_receipt' &&
     cliMsg.status === 'consumed' && cliMsg.source_uuid === activeTurn.expectedReplayUuid) return true
   return cliMsg?.type === 'user' &&
@@ -2701,8 +2847,7 @@ function consumeInterruptedTurnResult(sessionId: string, cliMsg: any): boolean {
 
 function acknowledgeActiveTurnReplay(sessionId: string, cliMsg: any): boolean {
   const activeTurn = activeUserTurns.get(sessionId)
-  const replayMatches = activeTurn && (matchesActiveTurnReplay(activeTurn, cliMsg) ||
-    (activeTurn.expectedReplayUuid && inputTurnUuids(cliMsg)?.includes(activeTurn.expectedReplayUuid)))
+  const replayMatches = activeTurn && matchesActiveTurnReplay(activeTurn, cliMsg)
   const localCommandMatches = activeTurn && !pendingInterruptedTurnResults.has(sessionId)
     ? matchesActiveTurnLocalCommand(activeTurn, cliMsg)
     : false
@@ -2756,6 +2901,9 @@ function bindActiveUserTurnCompletion(
   const callback = (cliMsg: any) => {
     const isResult = cliMsg?.type === 'result'
     const stillOwnsTurn = activeUserTurns.get(sessionId) === activeTurn
+    // A receipt can outlive ownership of the slot and precede the send result.
+    // Keep it on the original input even after idle clears the executing batch.
+    if (!activeTurn.messageSent && matchesActiveTurnReplay(activeTurn, cliMsg)) activeTurn.cliInputReplayed = true
     const scheduled = activeTurn.scheduledDelivery
     if (scheduled) {
       // A detached provider can publish a synthetic error before its CLI exits.
@@ -3055,19 +3203,27 @@ async function handlePrewarmSession(ws: SessionConnection) {
 
 const EXIT_PLAN_MODE_TOOL_NAME = 'ExitPlanMode'
 
-type PlanApproval = {
+type ApprovalTarget = {
+  requestId: string
+  requestInstanceId?: string
+  toolName: string
+  // Legacy pending records share their input object across projections.
+  legacyInput?: object
+}
+
+type PlanApproval = ApprovalTarget & {
   started: boolean
   controller: AbortController
   turn?: ActiveUserTurnState
   waitingInput?: boolean
 }
-// A null entry holds an uncertain ordinary answer. Only plan transitions have
-// a continuation that Stop or a session teardown must revoke.
-const approvalTransitions = new Map<string, Map<string, PlanApproval | null>>()
+// Only a plan transition has a continuation that Stop or teardown can revoke.
+type ApprovalTransition = PlanApproval | (ApprovalTarget & { uncertain: true })
+const approvalTransitions = new Map<string, Map<string, ApprovalTransition>>()
 
 function cancelPlanApprovals(sessionId: string, except?: PlanApproval) {
   for (const approval of approvalTransitions.get(sessionId)?.values() ?? []) {
-    if (approval && approval !== except) approval.controller.abort()
+    if ('controller' in approval && approval !== except) approval.controller.abort()
   }
 }
 
@@ -3076,16 +3232,27 @@ function hasUnsettledApprovalTransition(sessionId: string): boolean {
   if (!transitions) return false
   // A plan restart can outlive the prompt. Once the SDK settles an uncertain
   // answer, its replay guard alone must not keep the session busy for rewind.
-  for (const [requestId, plan] of transitions) {
-    if (plan && runtimeTransitionPromises.has(sessionId)) return true
+  for (const [requestId, approval] of transitions) {
+    if ('controller' in approval && runtimeTransitionPromises.has(sessionId)) return true
     if (conversationService.hasPendingPermissionRequest(sessionId, requestId)) return true
   }
   return false
 }
 
+function pendingPermissionRequest(sessionId: string, requestId: string) {
+  return conversationService.getPendingPermissionRequests(sessionId, true)
+    .find(request => request.requestId === requestId)
+}
+
+function isPendingApproval(sessionId: string, target: ApprovalTarget): boolean {
+  return pendingPermissionTool(sessionId, target) === target.toolName &&
+    (!target.legacyInput || pendingPermissionRequest(sessionId, target.requestId)?.input === target.legacyInput)
+}
+
 function isPermissionSubmitting(sessionId: string, requestId: string): boolean {
-  return approvalTransitions.get(sessionId)?.has(requestId) ||
-    conversationService.isPermissionResponsePending(sessionId, requestId)
+  const transition = approvalTransitions.get(sessionId)?.get(requestId)
+  return conversationService.isPermissionResponsePending(sessionId, requestId) ||
+    (transition !== undefined && isPendingApproval(sessionId, transition))
 }
 
 // Pending projections reuse the original input object. A replacement request
@@ -3275,11 +3442,12 @@ function pendingPermissionTool(sessionId: string, message: { requestId: string; 
 function finalizePermissionResponse(
   ws: SessionConnection,
   message: Extract<ClientMessage, { type: 'permission_response' }>,
-  contentBlocks?: Record<string, unknown>[],
+  target: ApprovalTarget,
+  contentBlocks?: Parameters<typeof conversationService.respondToPermission>[8],
 ): boolean {
   const { sessionId } = ws.data
-  if (!pendingPermissionTool(sessionId, message)) return false
-  const resolved = contentBlocks
+  if (!isPendingApproval(sessionId, target)) return false
+  const resolved = contentBlocks || message.requestInstanceId !== undefined
     ? conversationService.respondToPermission(
         sessionId,
         message.requestId,
@@ -3289,7 +3457,8 @@ function finalizePermissionResponse(
         message.denyMessage,
         message.permissionUpdates,
         false,
-        contentBlocks as Parameters<typeof conversationService.respondToPermission>[8],
+        contentBlocks,
+        message.requestInstanceId,
       )
     : conversationService.respondToPermission(
         sessionId,
@@ -3301,10 +3470,16 @@ function finalizePermissionResponse(
         message.permissionUpdates,
       )
   if (resolved) {
-    // A synchronous SDK callback may have installed a different request.
-    // A receipt carries only the ID and would settle the replacement too.
+    // Both the SDK write and turn observers can synchronously replace the prompt.
     if (conversationService.hasPendingPermissionRequest(sessionId, message.requestId)) return false
-    emitSessionTurnEvent({ type: 'output', sessionId, message: { type: 'control_response', request_id: message.requestId } })
+    emitSessionTurnEvent({
+      type: 'output', sessionId,
+      message: {
+        type: 'control_response', request_id: message.requestId,
+        ...(message.requestInstanceId && { request_instance_id: message.requestInstanceId }),
+      },
+    })
+    if (conversationService.hasPendingPermissionRequest(sessionId, message.requestId)) return false
     sendToSession(sessionId, {
       type: 'permission_resolved',
       requestId: message.requestId,
@@ -3312,9 +3487,9 @@ function finalizePermissionResponse(
       permissionType: 'tool',
       allowed: message.allowed,
     })
-  } else if (pendingPermissionTool(sessionId, message)) {
-    const input = contentBlocks && conversationService.getPendingPermissionRequests(sessionId)
-      .find(request => request.requestId === message.requestId && request.toolName === 'AskUserQuestion')?.input
+  } else if (isPendingApproval(sessionId, target)) {
+    const input = target.toolName === 'AskUserQuestion' && contentBlocks
+      ? pendingPermissionRequest(sessionId, message.requestId)?.input : undefined
     const attemptId = contentBlocks && recordRejectedAttachment(sessionId, message, input)
     sendApprovalError(ws, {
       type: 'error', code: 'PERMISSION_RESPONSE_DROPPED', permissionType: 'tool',
@@ -3412,16 +3587,26 @@ async function handlePermissionResponse(
   }
   const toolName = pendingPermissionTool(sessionId, message)
   if (!toolName || isPermissionSubmitting(sessionId, message.requestId)) return
+  const target: ApprovalTarget = {
+    requestId: message.requestId,
+    requestInstanceId: message.requestInstanceId,
+    toolName,
+    legacyInput: message.requestInstanceId === undefined
+      ? pendingPermissionRequest(sessionId, message.requestId)?.input : undefined,
+  }
   if (message.allowed && message.runtimeOverride && toolName === EXIT_PLAN_MODE_TOOL_NAME) {
-    const transitions = approvalTransitions.get(sessionId) ?? new Map<string, PlanApproval | null>()
-    const submission = { started: false, controller: new AbortController(), turn: activeUserTurns.get(sessionId) }
+    const transitions = approvalTransitions.get(sessionId) ?? new Map<string, ApprovalTransition>()
+    const submission: PlanApproval = {
+      ...target, started: false, controller: new AbortController(), turn: activeUserTurns.get(sessionId),
+    }
     transitions.set(message.requestId, submission)
     approvalTransitions.set(sessionId, transitions)
     return enqueueRuntimeTransition(sessionId, () => handlePlanApprovalWithRuntimeOverride(ws, message, submission)).catch((err) => {
-      if (approvalTransitions.get(sessionId) !== transitions) return
-      if (message.requestInstanceId !== undefined && !pendingPermissionTool(sessionId, message)) return
+      if (approvalTransitions.get(sessionId)?.get(message.requestId) !== submission) return
+      const current = isPendingApproval(sessionId, submission)
+      if ((submission.requestInstanceId !== undefined || submission.legacyInput) && !current) return
       console.error(`[WS] Plan approval with runtime override failed for ${sessionId}:`, err)
-      const pending = !submission.started && pendingPermissionTool(sessionId, message)
+      const pending = !submission.started && current
       sendApprovalError(ws, {
         type: 'error',
         message: pending
@@ -3434,7 +3619,8 @@ async function handlePermissionResponse(
         approvalOutcome: pending ? 'rejected' : 'uncertain',
       })
     }).finally(() => {
-      if (!submission.started || !pendingPermissionTool(sessionId, message)) {
+      if (transitions.get(message.requestId) !== submission) return
+      if (!submission.started || !isPendingApproval(sessionId, submission)) {
         transitions.delete(message.requestId)
         if (transitions.size === 0 && approvalTransitions.get(sessionId) === transitions) approvalTransitions.delete(sessionId)
       }
@@ -3442,17 +3628,15 @@ async function handlePermissionResponse(
   }
   let contentBlocks
   if (Array.isArray(message.attachments) && message.attachments.length > 0) {
-    const questionInput = () => conversationService.getPendingPermissionRequests(sessionId)
-      .find(request => request.requestId === message.requestId && request.toolName === 'AskUserQuestion')?.input
-    const input = toolName === 'AskUserQuestion' ? questionInput() : undefined
-    const superseded = () => isPermissionSubmitting(sessionId, message.requestId) ||
-      (input && questionInput() !== input)
+    const input = toolName === 'AskUserQuestion' ? pendingPermissionRequest(sessionId, message.requestId)?.input : undefined
+    const superseded = () => isPermissionSubmitting(sessionId, message.requestId) || !isPendingApproval(sessionId, target)
     try {
-      conversationService.cancelAutoQuestionAnswer(sessionId, message.requestId)
+      conversationService.cancelAutoQuestionAnswer(sessionId, message.requestId, message.requestInstanceId)
+      if (superseded()) return
       contentBlocks = await conversationService.materializePermissionAttachments(sessionId, message.attachments)
     } catch (err) {
       // Another window may have answered while the images were being prepared.
-      if (superseded() || !pendingPermissionTool(sessionId, message)) return
+      if (superseded()) return
       const attemptId = recordRejectedAttachment(sessionId, message, input)
       console.error(`[WS] Failed to process permission response attachments for ${sessionId}:`, err)
       sendApprovalError(ws, {
@@ -3467,14 +3651,14 @@ async function handlePermissionResponse(
     if (superseded()) return
   }
   try {
-    finalizePermissionResponse(ws, message, contentBlocks)
+    finalizePermissionResponse(ws, message, target, contentBlocks)
   } catch (err) {
-    if (message.requestInstanceId !== undefined && !pendingPermissionTool(sessionId, message)) return
+    if ((target.requestInstanceId !== undefined || target.legacyInput) && !isPendingApproval(sessionId, target)) return
     // The SDK owner's claim survives reconnects. A session-wide lock would
     // also block the same request ID on a replacement process.
     if (!conversationService.isPermissionResponsePending(sessionId, message.requestId)) {
-      const locked = approvalTransitions.get(sessionId) ?? new Map<string, PlanApproval | null>()
-      locked.set(message.requestId, null)
+      const locked = approvalTransitions.get(sessionId) ?? new Map<string, ApprovalTransition>()
+      locked.set(message.requestId, { ...target, uncertain: true })
       approvalTransitions.set(sessionId, locked)
     }
     console.error(`[WS] Permission response outcome uncertain for ${sessionId}:`, err)
@@ -3569,19 +3753,20 @@ async function handlePlanApprovalWithRuntimeOverride(
   const { signal } = submission.controller
   const ownsApproval = () => approvalTransitions.get(sessionId)?.get(message.requestId) === submission
   const cancelled = () => signal.aborted || migrationMaintenance.isActive
+  const canApprove = () => !cancelled() && ownsApproval() && isPendingApproval(sessionId, submission)
   const submitApproval = () => {
-    if (cancelled()) return false
+    if (!canApprove()) return false
     // Keep the transition locked if a write throws, unlock on a known refusal.
     submission.started = true
-    submission.started = finalizePermissionResponse(ws, message)
+    submission.started = finalizePermissionResponse(ws, message, submission)
     return submission.started
   }
-  if (cancelled() || !pendingPermissionTool(sessionId, message)) return
+  if (!canApprove()) return
   if (rejectStartedSideChatProviderChange(ws, message.runtimeOverride!.providerId, message.requestId, message.requestInstanceId)) return
   const launchInfo = await sessionService.getSessionLaunchInfo(sessionId).catch(() => null)
-  if (cancelled() || !pendingPermissionTool(sessionId, message)) return
+  if (!canApprove()) return
   const normalized = await normalizeRuntimeOverrideInput(message.runtimeOverride!, 'plan')
-  if (cancelled() || !pendingPermissionTool(sessionId, message)) return
+  if (!canApprove()) return
   if (normalized.ok === false) {
     sendApprovalError(ws, {
       type: 'error',
@@ -3661,7 +3846,7 @@ async function handlePlanApprovalWithRuntimeOverride(
       if (error instanceof ControlRequestNotSentError) submission.started = false
       throw error
     }
-    if (cancelled() || !pendingPermissionTool(sessionId, message)) return
+    if (!canApprove()) return
     const appliedOverride = nextOverride.effort === undefined && currentEffort
       ? { ...nextOverride, effort: currentEffort, requestedConfig: nextOverride.requestedConfig ?? message.runtimeOverride }
       : nextOverride
@@ -3679,11 +3864,15 @@ async function handlePlanApprovalWithRuntimeOverride(
   // flow. The interrupted turn may bill one partial request to the planning
   // model — same as the manual flow.
   let approvedMode: PermissionMode | undefined
+  // A delivered plan leaves the pending set. A new holder can appear before
+  // interruption or while its result is being observed.
+  const canContinue = () => ownsApproval() &&
+    (!conversationService.hasPendingPermissionRequest(sessionId, message.requestId) || isPendingApproval(sessionId, submission))
   // A local owner can finish synchronously while receiving the decision or interrupt.
   const result = observePlanInterruption(sessionId, signal)
   let interrupted = false
   try {
-    if (!submitApproval()) return
+    if (!submitApproval() || !canContinue()) return
     approvedMode = extractSessionModeUpdate(message.permissionUpdates)
     deferredRuntimeRestarts.delete(sessionId)
     deferredCliRuntimeRestarts.delete(sessionId)
@@ -3692,20 +3881,20 @@ async function handlePlanApprovalWithRuntimeOverride(
     result.dispose()
     // Preserve the selected model on an ambiguous write, but only persist a
     // permission change on confirmed acceptance. A refusal commits neither.
-    if (submission.started && ownsApproval()) await persistSessionRuntimeConfig(sessionId, nextOverride, approvedMode)
+    if (submission.started && canContinue()) await persistSessionRuntimeConfig(sessionId, nextOverride, approvedMode)
   }
-  if (!ownsApproval()) return
+  if (!canContinue()) return
   rejectedRuntimeConfigs.delete(sessionId)
   runtimeOverrides.set(sessionId, nextOverride)
   runtimeOverrideVersions.set(sessionId, (runtimeOverrideVersions.get(sessionId) ?? 0) + 1)
   if (interrupted && !cancelled()) {
     const restarted = await restartSessionWithRuntimeConfig(ws, sessionId, ws, signal)
-    if (!restarted && !cancelled()) return
+    if (!canContinue() || (!restarted && !cancelled())) return
   }
   if (!interrupted || cancelled()) {
     // The approval was delivered. Keep the requested model for the next
     // explicit input, without starting work behind Stop.
-    if (ownsApproval()) deferredRuntimeRestarts.set(sessionId, { ...nextOverride, waitForInput: true })
+    deferredRuntimeRestarts.set(sessionId, { ...nextOverride, waitForInput: true })
     if (!cancelled()) sendToSession(sessionId, {
       type: 'error', code: 'CLI_RESTART_FAILED',
       message: 'The plan was approved, but interruption was not confirmed. Check the session before continuing.',
@@ -6545,6 +6734,7 @@ export function translateCliMessage(cliMsg: any, sessionId: string): ServerMessa
         ? [{
             type: 'permission_resolved',
             requestId: cliMsg.request_id,
+            ...(cliMsg.request_instance_id && { requestInstanceId: cliMsg.request_instance_id }),
             permissionType: 'tool',
           }]
         : []
@@ -6560,6 +6750,7 @@ export function translateCliMessage(cliMsg: any, sessionId: string): ServerMessa
       return [{
         type: 'permission_resolved',
         requestId,
+        ...(cliMsg.request_instance_id && { requestInstanceId: cliMsg.request_instance_id }),
         permissionType: 'tool',
         ...(behavior === 'allow' || behavior === 'deny'
           ? { allowed: behavior === 'allow' }
@@ -8011,9 +8202,14 @@ function enqueueRuntimeTransition(
 
 async function waitForRuntimeTransitionBeforeUserTurn(
   ws: SessionConnection,
-  sessionId: string,
-  replyAnchor?: string | null,
+  input: RuntimeInputMessage,
+  turn?: ActiveUserTurnState,
 ): Promise<{ ok: boolean; waited: boolean }> {
+  const { sessionId } = ws.data
+  const { replyAnchor } = input
+  // An input waiting for plan validation has yet to claim the active turn.
+  const isCurrent = () => !turn || (activeUserTurns.get(sessionId) === turn && !turn.cancelled)
+  const refusalId = () => turn ? unsentCliInputId(ws, turn) : cliInputId(ws, input)
   // Stop may replace the admission token before the old result callback runs,
   // or force-kill the CLI without a result. Settle its selections before input.
   applyDeferredRuntimeRestartAfterActiveTurn(ws, sessionId)
@@ -8024,6 +8220,7 @@ async function waitForRuntimeTransitionBeforeUserTurn(
     try {
       await pendingRuntimeTransition
     } catch (err) {
+      if (!isCurrent()) return { ok: false, waited }
       const errMsg = err instanceof Error ? err.message : String(err)
       void diagnosticsService.recordEvent({
         type: 'runtime_transition_failed',
@@ -8033,16 +8230,19 @@ async function waitForRuntimeTransitionBeforeUserTurn(
         details: err,
       })
       console.error(`[WS] Runtime transition failed before handling user message for ${sessionId}: ${errMsg}`)
+      const clientMessageId = refusalId()
       sendMessage(ws, {
         type: 'error', replyAnchor,
         message: `Failed to switch provider/model: ${errMsg}`,
-        code: 'CLI_RESTART_FAILED',
+        code: clientMessageId ? 'USER_TURN_FAILED' : 'CLI_RESTART_FAILED',
+        ...(clientMessageId && { clientMessageId, retryable: true }),
       })
       sendMessage(ws, { type: 'status', state: 'idle' })
       failSessionChatActivity(sessionId)
       return { ok: false, waited }
     }
 
+    if (!isCurrent()) return { ok: false, waited }
     // A stopped plan may have deferred its restart while this input waited.
     applyDeferredRuntimeRestartAfterActiveTurn(ws, sessionId)
     const nextTransition = runtimeTransitionPromises.get(sessionId)
@@ -8058,7 +8258,7 @@ async function waitForRuntimeTransitionBeforeUserTurn(
     const message = rejectedCliRuntime === NATIVE_OPEN_FAILED ? NATIVE_OPEN_FAILED : rejectedCliRuntime
       ? `The message was not sent. ${rejectedCliRuntime} Select a valid CLI runtime, then retry.`
       : `The message was not sent. ${rejectedConfig} Select a valid model and reasoning effort, then retry.`
-    sendMessage(ws, { type: 'error', replyAnchor, message, code: 'USER_TURN_FAILED', retryable: true })
+    sendMessage(ws, { type: 'error', replyAnchor, message, code: 'USER_TURN_FAILED', retryable: true, clientMessageId: refusalId() })
     sendMessage(ws, { type: 'status', state: 'idle' })
     failSessionChatActivity(sessionId)
     emitSessionTurnEvent({ type: 'output', sessionId, message: { type: 'result', is_error: true, result: message } })

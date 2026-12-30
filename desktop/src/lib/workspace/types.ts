@@ -70,7 +70,13 @@ export function reviewSourceKey(source: WorkspaceReviewSource): string {
  * to it: re-opening an already-open tab at an unchanged line is otherwise a
  * no-op state update and the view stays wherever the user had scrolled to.
  */
-export type WorkspaceReveal = { line: number; column?: number; nonce: number }
+export type WorkspaceReveal = {
+  line: number
+  column?: number
+  nonce: number
+  /** A source coordinate needs numbered rows even for rendered Markdown. */
+  sourceText?: boolean
+}
 
 type WorkspaceTabBase = {
   /** UI identity. Unique within a session. Never sent to a host service. */
@@ -157,7 +163,7 @@ export type WorkspaceTarget =
   | {
       kind: 'file'
       path: string
-      reveal?: { line: number; column?: number }
+      reveal?: Omit<WorkspaceReveal, 'nonce'>
     }
   | {
       kind: 'browser'

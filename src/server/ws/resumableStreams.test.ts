@@ -336,6 +336,26 @@ describe('resumable session streams', () => {
     expect(inner.opened).toHaveLength(1)
   })
 
+  test.each([
+    [{ localTrustedRequest: true }, {}],
+    [{ localRuntimeControl: true }, { localTrustedRequest: true }],
+  ] as const)('requires the same local access for the resumed expertise stream %j', (access, other) => {
+    const { inner, handler } = setup()
+    const owner = socket({ streamId: STREAM, ack: 0 }, access)
+    handler.open(owner)
+    inner.opened[0]!.send('{"type":"user_message_replay","content":"local turn"}')
+    handler.close(owner, 1006, '')
+    const resume = { streamId: STREAM, ack: 0, epoch: 'epoch1' }
+    const changed = socket(resume, other)
+    handler.open(changed)
+    expect(changed.closed?.code).toBe(STREAM_NOT_RESUMABLE_CLOSE_CODE)
+    expect(changed.sent.join('')).not.toContain('local turn')
+    const reconnected = socket(resume, access)
+    handler.open(reconnected)
+    expect(reconnected.sent.join('')).toContain('local turn')
+    expect(inner.opened).toHaveLength(1)
+  })
+
   test('a different server epoch cannot resume', () => {
     const { inner, handler } = setup()
     const first = socket({ streamId: STREAM, ack: 0 })

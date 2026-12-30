@@ -8,6 +8,7 @@ import { WORKSPACE_STORAGE_KEY, WORKSPACE_STORAGE_VERSION } from './storageKey'
 import { readDesktopPreference } from '../legacyPreferenceMigration'
 import {
   WORKSPACE_LAYOUTS,
+  reviewSourceKey,
   type WorkspaceLayout,
   type WorkspaceReviewSource,
   type WorkspaceTab,
@@ -404,9 +405,17 @@ function readWorkspaceRecord(storage: StorageLike | null): WorkspaceStorageRead 
   }
 }
 
+// A successful read during flush cannot restore tabs the bridge missed at startup.
+// Only a new restore or a first save to a confirmed empty key can lift this guard.
+const pendingWorkspaceRestores = new WeakSet<StorageLike>()
+
 export function readWorkspaceStorage(storage: StorageLike | null): unknown {
-  // Keep the existing parsed-state API; only the writer needs the read outcome.
-  return readWorkspaceRecord(storage).value
+  const record = readWorkspaceRecord(storage)
+  if (storage) {
+    if (record.status === 'supported' || record.status === 'missing') pendingWorkspaceRestores.delete(storage)
+    else pendingWorkspaceRestores.add(storage)
+  }
+  return record.value
 }
 
 const WORKSPACE_FIELDS = new Set(['version', 'sideWidth', 'bottomHeight', 'sessions'])
@@ -415,6 +424,7 @@ const TAB_FIELDS = new Set([
   'kind', 'id', 'preview', 'path', 'line', 'storageId', 'restoreUrl', 'title',
   'source', 'selectedPath', 'viewedPaths', 'viewedSnapshot', 'dock', 'cwd', 'ordinal',
 ])
+const REVIEW_SOURCE_FIELDS = new Set(['kind', 'baseRef', 'turnKey', 'userMessageIndex', 'commit'])
 // Extensions must not smuggle old host resources, payloads or transient state back to disk.
 const NON_PERSISTED_FIELDS = new Set([
   'runtimeId', 'browserTabId', 'webContents', 'webContentsId', 'pty', 'ptyId', 'ptyHandle',
@@ -438,6 +448,16 @@ function extensionFields(value: unknown, known: Set<string>): Record<string, unk
     .map(([key, entry]) => [key, sanitizeExtension(entry)]))
 }
 
+function sameReviewSource(previous: unknown, source: WorkspaceReviewSource): boolean {
+  const oldSource = asReviewSource(previous)
+  if (!oldSource) return false
+  // A stored turn key can itself end in ":<index>".
+  if (oldSource.kind === 'turn' && source.kind === 'turn') {
+    return oldSource.turnKey === source.turnKey && oldSource.userMessageIndex === source.userMessageIndex
+  }
+  return reviewSourceKey(oldSource) === reviewSourceKey(source)
+}
+
 function preserveWorkspaceExtensions(value: PersistedWorkspace, previous: Record<string, unknown>): PersistedWorkspace {
   const previousSessions = isRecord(previous.sessions) ? previous.sessions : {}
   const sessions = Object.fromEntries(Object.entries(value.sessions).map(([sessionId, session]) => {
@@ -450,7 +470,14 @@ function preserveWorkspaceExtensions(value: PersistedWorkspace, previous: Record
     }
     const tabs = session.tabs.map(tab => {
       const oldTab = oldTabs.get(tab.id)
-      return { ...extensionFields(oldTab?.kind === tab.kind ? oldTab : null, TAB_FIELDS), ...tab }
+      if (!oldTab || oldTab.kind !== tab.kind) return tab
+      const extensions = extensionFields(oldTab, TAB_FIELDS)
+      // A review tab keeps its id when the user switches comparisons.
+      if (tab.kind === 'review' && sameReviewSource(oldTab.source, tab.source)) {
+        const source = { ...extensionFields(oldTab.source, REVIEW_SOURCE_FIELDS), ...tab.source }
+        return { ...extensions, ...tab, source }
+      }
+      return { ...extensions, ...tab }
     })
     // Iterate the new identities only: closed tabs/sessions must stay deleted.
     return [sessionId, { ...extensionFields(oldSession, SESSION_FIELDS), ...session, tabs }]
@@ -466,8 +493,10 @@ export function writeWorkspaceStorage(storage: StorageLike | null, value: Persis
     // reset a panel the user had resized.
     const current = readWorkspaceRecord(storage)
     if (current.status !== 'missing' && current.status !== 'supported') return
+    if (current.status === 'supported' && pendingWorkspaceRestores.has(storage)) return
     const next = current.status === 'supported' ? preserveWorkspaceExtensions(value, current.value) : value
     storage.setItem(WORKSPACE_STORAGE_KEY, JSON.stringify(next))
+    pendingWorkspaceRestores.delete(storage)
   } catch {
     // Private-mode storage and quota failures are not worth losing a keystroke
     // over; the workspace keeps working for this run.

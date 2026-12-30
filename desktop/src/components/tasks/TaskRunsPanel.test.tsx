@@ -32,6 +32,42 @@ const summary: TaskRun = {
 }
 
 describe('history reads', () => {
+  it('shows the review range, quiet skips and unconfirmed deliveries in the task history', async () => {
+    useSettingsStore.setState({ locale: 'en' })
+    const range = { branch: 'trunk', base: 'a'.repeat(40), head: 'b'.repeat(40), count: 100 }
+    const read = vi.spyOn(tasksApi, 'getTaskRuns').mockResolvedValue({
+      runs: [
+        { ...summary, hasOutput: false, review: { outcome: 'skipped' } },
+        { ...summary, id: 'run-2', status: 'timeout', review: { outcome: 'uncertain', range }, sessionId: 'target' },
+      ],
+    })
+    render(<TaskRunsPanel taskId="task-1" review onClose={vi.fn()} />)
+    expect(await screen.findByText('Skipped · No new commits')).toBeVisible()
+    expect(read).toHaveBeenCalledWith('task-1', expect.objectContaining({ summaryOnly: false }))
+    expect(screen.getByText('Needs attention')).toBeVisible()
+    expect(screen.getByText(/trunk · a{12}\.\.b{12} · 100/)).toBeVisible()
+    expect(screen.queryByText('Completed')).toBeNull()
+  })
+
+  it('refreshes a recurring review row once when polling discovers that delivery became uncertain', async () => {
+    useSettingsStore.setState({ locale: 'en' })
+    const fetchTasks = vi.fn(async () => {})
+    useTaskStore.setState({ fetchTasks, tasks: [{
+      id: summary.taskId, createdAt: 1, name: 'Review', cron: '0 9 * * *', prompt: 'Inspect', recurring: true,
+      execution: { kind: 'new-session' }, review: { branch: 'main' },
+    }] })
+    const read = vi.spyOn(tasksApi, 'getTaskRuns')
+      .mockResolvedValueOnce({ runs: [{ ...summary, status: 'running', review: { outcome: 'running' } }] })
+      .mockResolvedValue({ runs: [{ ...summary, status: 'failed', review: { outcome: 'uncertain' } }] })
+    const view = render(<TaskRunsPanel taskId={summary.taskId} review refreshKey={0} onClose={vi.fn()} />)
+    await waitFor(() => expect(read).toHaveBeenCalledOnce())
+    expect(fetchTasks).not.toHaveBeenCalled()
+    await act(async () => { view.rerender(<TaskRunsPanel taskId={summary.taskId} review refreshKey={1} onClose={vi.fn()} />) })
+    expect(await screen.findByText('Needs attention')).toBeVisible()
+    await act(async () => { view.rerender(<TaskRunsPanel taskId={summary.taskId} review refreshKey={2} onClose={vi.fn()} />) })
+    expect(fetchTasks).toHaveBeenCalledOnce()
+  })
+
   it.each(['unknown', 'deferred', 'constructor'])('shows an unfamiliar run status (%s) without reporting failure', async status => {
     useSettingsStore.setState({ locale: 'en' })
     vi.spyOn(tasksApi, 'getTaskRuns').mockResolvedValue({

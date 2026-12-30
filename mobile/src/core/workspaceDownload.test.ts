@@ -101,3 +101,13 @@ test('export names cannot escape the cache directory', () => {
   expect(exportFileName('../../bad:name.txt')).toBe('bad_name.txt')
   expect(exportFileName('..')).toBe('agentmates-file')
 })
+test('export names fit the UTF-8 cache limit without splitting characters or losing extensions', () => {
+  expect(exportFileName('文'.repeat(84) + '.md')).toBe('文'.repeat(84) + '.md')
+  expect(exportFileName('图'.repeat(130) + '.png')).toBe('图'.repeat(83) + '.png')
+  expect(exportFileName('a'.repeat(159) + '😀.pdf')).toBe('a'.repeat(159) + '😀.pdf')
+  expect(exportFileName('📝'.repeat(100))).toBe('📝'.repeat(63))
+  expect(exportFileName('.env')).toBe('.env')
+  const longExtension = exportFileName('data.' + '文'.repeat(100))
+  expect(new TextEncoder().encode(longExtension).length).toBeLessThanOrEqual(255)
+  expect(longExtension.startsWith('data.')).toBe(true)
+})

@@ -198,6 +198,23 @@ describe('real WebSocket event state transitions', () => {
     expect(run([first, second, refreshed]).permissions).toEqual([refreshed, second])
   })
 
+  test('a replacement approval keeps its submitting state across stale receipts and legacy refreshes', () => {
+    const legacy = { type: 'permission_request', requestId: 'same', toolName: 'Read', input: {} } as const
+    const current = { ...legacy, requestInstanceId: 'current', submitting: true }
+    const pending = run([{ ...legacy, requestInstanceId: 'old' }, current])
+    const rejected = { type: 'error', code: 'PERMISSION_RESPONSE_DROPPED', message: 'retry',
+      requestId: 'same', permissionType: 'tool', approvalOutcome: 'rejected' } as const
+    const resolved = { type: 'permission_resolved', requestId: 'same', permissionType: 'tool' } as const
+    for (const requestInstanceId of ['old', undefined]) {
+      expect(chatReducer(pending, { ...rejected, requestInstanceId })).toBe(pending)
+      expect(chatReducer(pending, { ...resolved, requestInstanceId })).toBe(pending)
+    }
+    expect(chatReducer(pending, legacy).permissions).toEqual([current])
+    const retry = chatReducer(pending, { ...rejected, requestInstanceId: 'current' })
+    expect(retry.permissions[0]?.submitting).toBe(false)
+    expect(chatReducer(retry, { ...resolved, requestInstanceId: 'current' }).permissions).toEqual([])
+  })
+
   test('an updated real question deadline replaces the pending request without fabricating duration', () => {
     const question = {
       type: 'permission_request' as const,

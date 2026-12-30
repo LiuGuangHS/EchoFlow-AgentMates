@@ -16,6 +16,7 @@ import {
 } from '../utils/hooks/hooksConfigSnapshot.js'
 import type { PromptHook } from '../utils/settings/types.js'
 import { CURRENT_GOAL_HOOK_MARKER, LEGACY_GOAL_HOOK_MARKERS } from '../shared/brandCompatibility.js'
+import { looksLikeGoalCommandOutput, parseGoalCommandOutput } from '../shared/goalCommandOutput.js'
 
 export type ThreadGoal = {
   threadId: string
@@ -150,7 +151,7 @@ export function isGoalLocalCommandOutputContent(content: string): boolean {
   const output =
     readXmlTag(content, LOCAL_COMMAND_STDOUT_TAG) ??
     readXmlTag(content, LOCAL_COMMAND_STDERR_TAG)
-  return output ? looksLikeGoalStatusOutput(output) : false
+  return output ? looksLikeGoalCommandOutput(output) : false
 }
 
 function createGoalPromptHook(objective: string): PromptHook {
@@ -175,7 +176,7 @@ function createGoalPromptHook(objective: string): PromptHook {
 }
 
 function findActiveGoalObjective(messages: Message[]): string | null {
-  let pendingGoalCommand = false
+  let pendingCommand: { name: string } | undefined
   let activeObjective: string | null = null
 
   for (const message of messages) {
@@ -184,37 +185,18 @@ function findActiveGoalObjective(messages: Message[]): string | null {
 
     const commandName = readXmlTag(text, COMMAND_NAME_TAG)
     if (commandName) {
-      pendingGoalCommand = commandName.replace(/^\//, '') === 'goal'
+      pendingCommand = { name: commandName.replace(/^\//, '') }
       continue
     }
 
     const output = readXmlTag(text, LOCAL_COMMAND_STDOUT_TAG)
-    if (!output) continue
-    if (!pendingGoalCommand && !looksLikeGoalStatusOutput(output)) continue
-
-    const next = activeGoalFromLocalCommandOutput(output, activeObjective)
-    activeObjective = next
-    pendingGoalCommand = false
+    const event = output ? parseGoalCommandOutput(output, pendingCommand) : null
+    pendingCommand = undefined
+    if (event?.action === 'cleared' || event?.action === 'completed') activeObjective = null
+    if (event?.action === 'created' && event.objective) activeObjective = event.objective
   }
 
   return activeObjective
-}
-
-function activeGoalFromLocalCommandOutput(
-  output: string,
-  current: string | null,
-): string | null {
-  const trimmed = output.trim()
-  if (trimmed === 'Goal cleared.' || trimmed.startsWith('Goal cleared:')) {
-    return null
-  }
-  if (trimmed === 'Goal marked complete.') return null
-  if (trimmed === 'No active goal.') return current
-  if (trimmed.startsWith('Goal set:')) {
-    const objective = trimmed.slice('Goal set:'.length).trim()
-    return objective || current
-  }
-  return current
 }
 
 function messageToText(message: Message): string {
@@ -233,19 +215,6 @@ function messageToText(message: Message): string {
     })
     .filter(Boolean)
     .join('\n')
-}
-
-function looksLikeGoalStatusOutput(output: string): boolean {
-  const trimmed = output.trim()
-  return (
-    trimmed.startsWith('Goal set:') ||
-    trimmed.startsWith('Goal continuing:') ||
-    trimmed.startsWith('Goal waiting for teammates:') ||
-    trimmed.startsWith('Goal cleared:') ||
-    trimmed === 'Goal cleared.' ||
-    trimmed === 'Goal marked complete.' ||
-    trimmed === 'No active goal.'
-  )
 }
 
 function readXmlTag(text: string, tag: string): string | null {

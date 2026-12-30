@@ -5,6 +5,7 @@ import {
   COLORED_MODEL_SLOTS,
   COLUMN_TOP_PAD,
   OTHER_MODELS_ID,
+  formatModelCost,
   formatModelName,
   SERIES_COUNT,
   buildDailyModelSeries,
@@ -134,6 +135,120 @@ describe('rankModels', () => {
 
   it('returns nothing for a profile with no usage', () => {
     expect(rankModels(null, 'Other')).toEqual([])
+  })
+})
+
+describe('model charges', () => {
+  it('preserves a safe integer receipt without a USD budget and explicit zero on partial rows', () => {
+    const models = rankModels(statsWith({
+      modelUsage: {
+        fee: { inputTokens: 3, reportedCosts: { CAD: Number.MAX_SAFE_INTEGER } },
+        partial: { inputTokens: 2, costUSD: 44, reportedCosts: { CNY: 0 }, costUnavailable: true },
+        estimate: { inputTokens: 1, costUSD: 33, estimatedCostUSD: 0 },
+      },
+    }), 'Other')
+    expect(models[1]).toMatchObject({ unpriced: true, unpricedCount: 0 })
+    expect(models.map(model => formatModelCost(model, 'en'))).toEqual([
+      { kind: 'reported', value: '9007199254740991 CAD' },
+      { kind: 'reported', value: '0 CNY' },
+      { kind: 'estimate', value: '$0.00' },
+    ])
+  })
+
+  it('uses a legacy ranked budget only when the receipt field is absent and the price is known', () => {
+    const model = { id: 'old', label: 'Old', series: 1, total: 1, fresh: 1, cached: 0, costUSD: 2.5, unpriced: false }
+    expect(formatModelCost(model, 'en')).toEqual({ kind: 'estimate', value: '$2.50' })
+    expect(formatModelCost({ ...model, unpriced: true }, 'en')).toBeNull()
+    expect(formatModelCost({ ...model, reportedCosts: {} }, 'en')).toBeNull()
+    expect(formatModelCost({ ...model, reportedCosts: { USD: -1 } }, 'en')).toBeNull()
+  })
+
+  it('keeps valid currencies when folded receipts and estimates exceed the safe range', () => {
+    const models = rankModels(statsWith({
+      modelUsage: {
+        a: usage(100), b: usage(90), c: usage(80), d: usage(70),
+        first: { inputTokens: 2, reportedCosts: { CAD: Number.MAX_SAFE_INTEGER, JPY: 5 }, estimatedCostUSD: Number.MAX_SAFE_INTEGER },
+        next: { inputTokens: 1, reportedCosts: { CAD: 1 }, estimatedCostUSD: 1 },
+      },
+    }), 'Other')
+    const other = models.at(-1)!
+    expect(other.unpriced).toBe(true)
+    expect(other.reportedCosts).toEqual({ JPY: 5 })
+    expect(other.estimatedCostUSD).toBeUndefined()
+    expect(formatModelCost(other, 'en')).toEqual({ kind: 'reported', value: '5 JPY' })
+  })
+
+  it('keeps the range receipt once and the missing price visible across two token days', () => {
+    const stats = statsWith({
+      dailyModelTokens: [
+        { date: '2026-10-16', tokensByModel: { partial: 10, missing: 1 } },
+        { date: '2026-10-17', tokensByModel: { partial: 20, missing: 2 } },
+      ],
+      modelUsage: {
+        partial: { inputTokens: 30, costUSD: 99, reportedCosts: { CNY: 1.25 } },
+        missing: { inputTokens: 3, costUSD: 0, costUnavailable: true },
+      },
+      unpricedModels: ['partial'],
+    })
+    const models = rankModels(stats, 'Other')
+    const days = buildDailyModelSeries(stats, models, 2, new Date('2026-10-17T12:00:00'))
+    expect(days.map(day => day.byModel)).toEqual([[10, 1], [20, 2]])
+    expect(models[0]).toMatchObject({ total: 30, unpriced: true, unpricedCount: 0, reportedCosts: { CNY: 1.25 } })
+    expect(models[1]).toMatchObject({ total: 3, unpriced: true, unpricedCount: 1 })
+    expect(formatModelCost(models[0]!, 'en')).toEqual({ kind: 'reported', value: '1.25 CNY' })
+    expect(formatModelCost(models[1]!, 'en')).toBeNull()
+  })
+
+  it('distinguishes mixed estimates, legacy zero, missing cost and a zero receipt without tokens', () => {
+    const models = rankModels(statsWith({
+      modelUsage: {
+        mixed: { inputTokens: 3, costUSD: 88, reportedCosts: { CAD: 0.14 }, estimatedCostUSD: 0.0002 },
+        legacy: { inputTokens: 2, costUSD: 0 },
+        missing: { inputTokens: 1 },
+        free: { reportedCosts: { EUR: 0 } },
+        idle: { costUSD: 0 },
+      },
+    }), 'Other')
+    expect(models.map(model => model.id)).toEqual(['mixed', 'legacy', 'missing', 'free'])
+    expect(models.map(model => formatModelCost(model, 'en'))).toEqual([
+      { kind: 'mixed', value: '0.14 CAD + ~$0.0002' },
+      { kind: 'estimate', value: '$0.00' },
+      null,
+      { kind: 'reported', value: '0 EUR' },
+    ])
+  })
+
+  it('totals Other by currency, adding only known estimates and counting fully unpriced models', () => {
+    const models = rankModels(statsWith({
+      modelUsage: {
+        a: usage(100), b: usage(90), c: usage(80), d: usage(70),
+        old: { inputTokens: 5, costUSD: 1.5 },
+        first: { inputTokens: 4, costUSD: 55, reportedCosts: { JPY: 2, USD: 0.1 }, estimatedCostUSD: 0.25 },
+        second: { inputTokens: 3, costUSD: 0.2, reportedCosts: { USD: 0.2 }, costUnavailable: true },
+        missing: { inputTokens: 2, costUSD: 77, costUnavailable: true },
+        listed: { inputTokens: 1, costUSD: 66 },
+        free: { reportedCosts: { EUR: 0 } },
+      },
+      unpricedModels: ['listed'],
+    }), 'Other')
+    const other = models.at(-1)!
+    expect(other).toMatchObject({ id: OTHER_MODELS_ID, total: 15, unpriced: true, unpricedCount: 2, estimatedCostUSD: 1.75 })
+    expect(formatModelCost(other, 'en')).toEqual({ kind: 'mixed', value: '0.3 USD + 0 EUR + 2 JPY + ~$1.75' })
+  })
+
+  it('rejects broken prices without substituting budgets or dropping valid receipt entries', () => {
+    const models = rankModels(statsWith({
+      modelUsage: {
+        partial: { inputTokens: 4, costUSD: 99, reportedCosts: { USD: -1, CAD: 0.000007 } },
+        invalid: { inputTokens: 3, costUSD: 88, reportedCosts: { '?': 1 } },
+        empty: { inputTokens: 2, costUSD: 77, reportedCosts: {} },
+        broken: { inputTokens: 1, costUSD: 66, estimatedCostUSD: Number.NaN },
+      },
+    }), 'Other')
+    expect(models.every(model => model.unpriced)).toBe(true)
+    expect(models.map(model => formatModelCost(model, 'en'))).toEqual([
+      { kind: 'reported', value: '0.000007 CAD' }, null, null, null,
+    ])
   })
 })
 

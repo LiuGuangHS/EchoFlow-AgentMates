@@ -1,11 +1,11 @@
 import { randomUUID } from 'node:crypto'
 import { writeFile } from 'node:fs/promises'
 import { setTimeout as delay } from 'node:timers/promises'
-import { decodeJsonText } from '../../utils/jsonRead.js'
+import { decodeJsonText, parseStoredJson, stringifyJsonUpdate } from '../../utils/jsonRead.js'
 import { assertHeld } from '../../utils/lockfile.js'
 import { isBlankFileContent } from './blankFileContent.js'
 import { assertJsonFileUnchanged, readOptionalBytes, replaceSnapshot, withJsonFileLease } from './recoverableJsonFile.js'
-import { migrateScheduledTasks } from './scheduledTaskMigrations.js'
+import { isScheduledTaskRevision, migrateScheduledTasks } from './scheduledTaskMigrations.js'
 
 // Local writers queue without consuming the retry budget for another process.
 // Hold the sibling lease only for the canonical file's read/modify/publish cycle.
@@ -29,7 +29,7 @@ export async function readScheduledTaskSnapshot(filePath: string) {
   if (raw === undefined || isBlankFileContent(raw)) {
     return { filePath, previous, data: { schemaVersion: 1, tasks: [] }, needsMigration: false }
   }
-  const source: unknown = JSON.parse(raw)
+  const source = parseStoredJson(raw, { isVersionField: isScheduledTaskRevision })
   const data = migrateScheduledTasks(source)
   const needsMigration = JSON.stringify(data) !== JSON.stringify(source)
   return { filePath, previous, data, needsMigration }
@@ -47,7 +47,7 @@ export async function writeScheduledTaskSnapshot(
     const backup = `${filePath}.bak-before-migration-${Date.now()}-${randomUUID()}`
     await writeFile(backup, previous, { mode: 0o600, flag: 'wx', flush: true })
   }
-  const contents = Buffer.from(JSON.stringify(data, null, 2) + '\n')
+  const contents = Buffer.from(stringifyJsonUpdate(data, previous) + '\n')
   for (let attempt = 1; ; attempt++) {
     try {
       await publishTasks(filePath, previous, contents)

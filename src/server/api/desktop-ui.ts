@@ -1,7 +1,8 @@
 /**
  * Desktop UI Preferences REST API
  *
- * GET  /api/desktop-ui/preferences          — read AgentMates UI preferences
+ * GET  /api/desktop-ui/preferences          — read EchoFlow AgentMates UI preferences
+ * PUT  /api/desktop-ui/preferences/expertise — update one preset or default at a known revision
  * PUT  /api/desktop-ui/preferences/sidebar  — persist sidebar project preferences
  * POST /api/desktop-ui/preferences/sidebar/pin — set one session's pin state
  * PUT  /api/desktop-ui/preferences/project-display-name — set or reset one project display name
@@ -15,17 +16,27 @@
  */
 
 import { ApiError, errorResponse } from '../middleware/errorHandler.js'
-import { DesktopUiPreferencesService } from '../services/desktopUiPreferencesService.js'
-import { isPetAccessAuthorized } from '../localAccessAuth.js'
+import { DesktopUiPreferencesService, type DesktopUiPreferences } from '../services/desktopUiPreferencesService.js'
+import { isLocalExpertiseAuthorized, isPetAccessAuthorized } from '../localAccessAuth.js'
+import type { ApiRequestContext } from '../remoteBrowserPolicy.js'
 
 const desktopUiPreferencesService = new DesktopUiPreferencesService()
+const noStore = { headers: { 'Cache-Control': 'no-store' } }
 
 export async function handleDesktopUiApi(
   req: Request,
   url: URL,
   segments: string[],
+  context: ApiRequestContext = {},
 ): Promise<Response> {
-  void url
+  const localExpertise = isLocalExpertiseAuthorized(req, context)
+  function preferencesResponse(
+    preferences: DesktopUiPreferences,
+    result: { exists: boolean } | { ok: true } = { ok: true },
+  ) {
+    const visible = localExpertise ? preferences : { ...preferences, expertise: undefined }
+    return Response.json({ ...result, preferences: visible }, noStore)
+  }
 
   try {
     const sub = segments[2]
@@ -37,7 +48,16 @@ export async function handleDesktopUiApi(
 
     if (detail === undefined) {
       if (req.method !== 'GET') throw methodNotAllowed(req.method)
-      return Response.json(await desktopUiPreferencesService.readPreferences())
+      const { exists, preferences } = await desktopUiPreferencesService.readPreferences()
+      return preferencesResponse(preferences, { exists })
+    }
+
+    if (detail === 'expertise' && segments.length === 4) {
+      if (req.method !== 'PUT') throw methodNotAllowed(req.method)
+      if (!localExpertise) throw new ApiError(403, 'Expertise preferences require local access', 'FORBIDDEN')
+      const body = await parseJsonBody(req)
+      const expertise = await desktopUiPreferencesService.updateExpertise(body?.change, body?.revision)
+      return Response.json({ ok: true, expertise }, noStore)
     }
 
     if (detail === 'sidebar') {
@@ -49,10 +69,7 @@ export async function handleDesktopUiApi(
       if (segments.length !== 4) throw ApiError.notFound('Unknown sidebar preference')
       if (req.method !== 'PUT') throw methodNotAllowed(req.method)
       const body = await parseJsonBody(req)
-      return Response.json({
-        ok: true,
-        preferences: await desktopUiPreferencesService.updateSidebarPreferences(body),
-      })
+      return preferencesResponse(await desktopUiPreferencesService.updateSidebarPreferences(body))
     }
 
     if (detail === 'project-directories') {
@@ -82,10 +99,7 @@ export async function handleDesktopUiApi(
       if (isPetAccessAuthorized(req)) {
         return Response.json({ ok: true, pet: preferences.pet })
       }
-      return Response.json({
-        ok: true,
-        preferences,
-      })
+      return preferencesResponse(preferences)
     }
 
     if (detail === 'profile') {
@@ -93,16 +107,11 @@ export async function handleDesktopUiApi(
 
       if (action === undefined) {
         if (req.method === 'GET') {
-          return Response.json({ profile: await desktopUiPreferencesService.readProfileSummary() }, {
-            headers: { 'Cache-Control': 'no-store' },
-          })
+          return Response.json({ profile: await desktopUiPreferencesService.readProfileSummary() }, noStore)
         }
         if (req.method !== 'PUT') throw methodNotAllowed(req.method)
         const body = await parseJsonBody(req)
-        return Response.json({
-          ok: true,
-          preferences: await desktopUiPreferencesService.updateProfilePreferences(body),
-        })
+        return preferencesResponse(await desktopUiPreferencesService.updateProfilePreferences(body))
       }
 
       if (action === 'avatar') {
@@ -121,20 +130,14 @@ export async function handleDesktopUiApi(
 
         if (req.method === 'PUT') {
           const bytes = new Uint8Array(await req.arrayBuffer())
-          return Response.json({
-            ok: true,
-            preferences: await desktopUiPreferencesService.updateProfileAvatar(
-              bytes,
-              req.headers.get('Content-Type'),
-            ),
-          })
+          return preferencesResponse(await desktopUiPreferencesService.updateProfileAvatar(
+            bytes,
+            req.headers.get('Content-Type'),
+          ))
         }
 
         if (req.method === 'DELETE') {
-          return Response.json({
-            ok: true,
-            preferences: await desktopUiPreferencesService.clearProfileAvatar(),
-          })
+          return preferencesResponse(await desktopUiPreferencesService.clearProfileAvatar())
         }
 
         throw methodNotAllowed(req.method)

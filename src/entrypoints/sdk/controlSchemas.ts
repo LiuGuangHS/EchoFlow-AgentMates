@@ -231,11 +231,14 @@ export const SDKControlGetSessionUsageRequestSchema = lazySchema(() =>
     .describe('Requests accumulated cost and token usage for the current session.'),
 )
 
+const usageCostKind = lazySchema(() => z.enum(['reported', 'estimate', 'mixed']))
+
 export const SDKControlGetSessionUsageResponseSchema = lazySchema(() =>
   z
     .object({
       totalCostUSD: z.number(),
       costDisplay: z.string(),
+      costKind: usageCostKind().optional(),
       hasUnknownModelCost: z.boolean(),
       totalAPIDuration: z.number(),
       totalDuration: z.number(),
@@ -257,6 +260,7 @@ export const SDKControlGetSessionUsageResponseSchema = lazySchema(() =>
           webSearchRequests: z.number(),
           costUSD: z.number(),
           costDisplay: z.string(),
+          costKind: usageCostKind().optional(),
           contextWindow: z.number(),
           maxOutputTokens: z.number(),
         }),

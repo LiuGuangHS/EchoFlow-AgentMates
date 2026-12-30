@@ -1,27 +1,40 @@
 import { SettingsSection } from '@/components/settings/SettingsSection'
 import { useTranslation, type Locale } from '../../i18n'
-import { DATE_LOCALES } from './heatmapModel'
 import { TokenAmount } from './TokenAmount'
-import { formatShare, seriesColor, type RankedModel } from './usageModel'
+import { formatModelCost, formatShare, seriesColor, type RankedModel } from './usageModel'
 
-function formatCostUSD(cost: number, locale: Locale) {
-  return new Intl.NumberFormat(DATE_LOCALES[locale], {
-    style: 'currency',
-    currency: 'USD',
-    maximumFractionDigits: cost >= 100 ? 0 : 2,
-  }).format(cost)
+function ModelCost({ model, locale, showSource }: { model: RankedModel; locale: Locale; showSource: boolean }) {
+  const t = useTranslation()
+  const price = formatModelCost(model, locale)
+  if (!price) return <span className="text-[var(--color-text-tertiary)]">—</span>
+
+  const label = price.kind === 'mixed'
+    ? t('slash.inspector.usage.mixedCost')
+    : price.kind === 'reported'
+      ? t('slash.inspector.usage.reportedCost')
+      : t('settings.activity.estimatedCost')
+  return (
+    <>
+      {showSource && <span className="block text-[11px] text-[var(--color-text-secondary)]">{label}</span>}
+      <span className="font-mono">{price.value}</span>
+      {model.unpriced && (
+        <span className="block text-[11px] text-[var(--color-text-secondary)]">{t('settings.activity.partialCost')}</span>
+      )}
+    </>
+  )
 }
 
-const ROW = 'grid grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)_72px_84px] items-center gap-5'
+const ROW = 'grid grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)_72px_minmax(84px,1fr)] items-center gap-5'
 
-/** One line per ranked model: share bar, tokens and estimated cost — or a dash where no price exists. */
+/** One line per ranked model, with a dash where no price exists. */
 export function ModelDetails({ models, locale }: { models: RankedModel[]; locale: Locale }) {
   const t = useTranslation()
   if (models.length === 0) return null
 
   const grandTotal = models.reduce((sum, model) => sum + model.total, 0)
   const largest = models[0]?.total ?? 0
-  const unpricedCount = models.filter((model) => model.unpriced).length
+  const unpricedCount = models.reduce((sum, model) => sum + (model.unpricedCount ?? Number(model.unpriced)), 0)
+  const showSource = models.some((model) => model.reportedCosts)
 
   return (
     <SettingsSection title={t('settings.activity.modelDetails')}>
@@ -30,7 +43,7 @@ export function ModelDetails({ models, locale }: { models: RankedModel[]; locale
           <span role="columnheader">{t('settings.agents.model')}</span>
           <span aria-hidden="true" />
           <span role="columnheader" className="text-right">{t('settings.activity.tokens')}</span>
-          <span role="columnheader" className="text-right">{t('settings.activity.estimatedCost')}</span>
+          <span role="columnheader" className="text-right">{t(showSource ? 'settings.activity.cost' : 'settings.activity.estimatedCost')}</span>
         </div>
         {models.map((model) => (
           <div
@@ -58,10 +71,8 @@ export function ModelDetails({ models, locale }: { models: RankedModel[]; locale
             <span role="cell" className="text-right text-[18px] font-medium tracking-[-0.02em] text-[var(--color-text-primary)]">
               <TokenAmount amount={model.total} locale={locale} />
             </span>
-            <span role="cell" className="text-right font-mono text-xs">
-              {model.unpriced
-                ? <span className="text-[var(--color-text-tertiary)]">—</span>
-                : formatCostUSD(model.costUSD, locale)}
+            <span role="cell" className="min-w-0 text-right text-xs [overflow-wrap:anywhere]">
+              <ModelCost model={model} locale={locale} showSource={showSource} />
             </span>
           </div>
         ))}

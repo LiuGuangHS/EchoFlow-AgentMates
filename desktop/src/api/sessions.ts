@@ -1,5 +1,7 @@
-import { api, apiGetBlob, type ApiRequestOptions } from './client'
+import { sessionAttentionResponse } from '../../../src/shared/sessionAttentionSnapshot'
+import { api, ApiError, apiGetBlob, type ApiRequestOptions } from './client'
 import { connectionSignal } from './connectionLifetime'
+import type { ExpertiseSelection } from '../../../src/shared/expertise'
 import type { SlashCommandOption } from '../types/slashCommand'
 import type { AgentTaskNotification } from '../types/chat'
 import type { AgentProfile, LocalIndexStatus, SessionListItem, MessageEntry } from '../types/session'
@@ -93,9 +95,12 @@ export type CreateSessionRepositoryOptions = {
 }
 export type CreateSessionRequest = {
   agentProfile?: AgentProfile
+  expertise?: ExpertiseSelection
   workDir?: string
   repository?: CreateSessionRepositoryOptions
   permissionMode?: PermissionMode
+  requestId?: string
+  recoverOnly?: true
 }
 export type BranchSessionRequest = {
   targetMessageId: string
@@ -200,10 +205,13 @@ export type RecentProject = {
   sessionCount: number
 }
 
+type SessionCostKind = 'reported' | 'estimate' | 'mixed'
+
 export type SessionUsageSnapshot = {
   source?: 'current_process' | 'transcript'
   totalCostUSD: number
   costDisplay: string
+  costKind?: SessionCostKind
   hasUnknownModelCost: boolean
   totalAPIDuration: number
   /**
@@ -232,6 +240,7 @@ export type SessionUsageSnapshot = {
     webSearchRequests: number
     costUSD: number
     costDisplay: string
+    costKind?: SessionCostKind
     contextWindow: number
     maxOutputTokens: number
   }>
@@ -630,8 +639,14 @@ export const sessionsApi = {
     return api.get<SessionListItem>(`/api/sessions/${sessionId}/summary`, options)
   },
 
-  getLiveStatus(signal?: AbortSignal) {
-    return api.get<{ sessions: LiveSessionActivity[] }>('/api/sessions/live-status', { signal })
+  getLiveStatus(signal?: AbortSignal, options?: { includeTeamWorkers?: boolean }) {
+    const query = options?.includeTeamWorkers ? '?includeTeamWorkers=1' : ''
+    return api.get<{ sessions: LiveSessionActivity[] }>(`/api/sessions/live-status${query}`, { signal })
+  },
+
+  async getAttention(signal: AbortSignal) {
+    const result = await api.get<unknown>('/api/sessions/live-status?scope=attention', { signal, timeout: 10_000 })
+    return sessionAttentionResponse.parse(result)
   },
 
   getChatStatus(sessionId: string, signal?: AbortSignal) {
@@ -653,11 +668,38 @@ export const sessionsApi = {
     return api.get<{ call: TraceCallRecord }>(`/api/sessions/${sessionId}/trace/calls/${callId}${suffix}`)
   },
 
-  create(input?: string | CreateSessionRequest) {
-    const body = typeof input === 'string'
+  async create(input?: string | CreateSessionRequest) {
+    const { recoverOnly, ...body }: CreateSessionRequest = typeof input === 'string'
       ? (input ? { workDir: input } : {})
       : (input ?? {})
-    return postForCurrentHost<CreateSessionResponse>('/api/sessions', body)
+    if (recoverOnly && (typeof body.requestId !== 'string' || !body.requestId.trim())) {
+      throw new ApiError(400, { error: 'BAD_REQUEST', message: 'requestId must be a UUID v4' })
+    }
+    // Older hosts may ignore extra body fields. Only the dedicated route can safely recover.
+    const path = recoverOnly ? '/api/sessions/recover-create' : '/api/sessions'
+    const owner = connectionSignal()
+    const pending = postForCurrentHost<CreateSessionResponse>(path, body)
+    if (body.requestId === undefined) return pending
+    try {
+      const result = await pending
+      if (typeof result?.sessionId !== 'string' || !result.sessionId.trim()) {
+        throw new Error('Session creation could not be confirmed')
+      }
+      return result
+    } finally {
+      // A late rejection from the previous identity must not release the new draft.
+      owner.throwIfAborted()
+    }
+  },
+
+  getExpertise(sessionId: string) {
+    return api.get<{ expertise: ExpertiseSelection }>(`/api/sessions/${encodeURIComponent(sessionId)}/expertise`)
+  },
+
+  updateExpertise(sessionId: string, expertise: ExpertiseSelection, previous: ExpertiseSelection) {
+    return api.put<{ expertise: ExpertiseSelection }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/expertise`, { expertise, previous },
+    )
   },
 
   branch(sessionId: string, body: BranchSessionRequest) {

@@ -5,11 +5,12 @@ import { Modal } from '@/components/ui/Modal'
 import { ErrorState } from '@/components/ui/ErrorState'
 import { ZoomableImage, type ZoomableImageProps } from '@/components/ui/ZoomableImage'
 import { useAuthedImageFallback } from '../../lib/useAuthedImageFallback'
+import { getPhoneWorkspace, isPhoneWorkspaceMode } from '@/lib/phoneWorkspace'
 import { getDesktopHost } from '@/lib/desktopHost'
 import { isRootedLocalPath } from '@/lib/handlePreviewLink'
 import { openLocalFileWithSystem, reportOpenFailure } from '@/lib/systemFileOpen'
 import { useTranslation } from '../../i18n'
-import { downloadGalleryImage } from '@/components/chat/downloadGalleryImage'
+import { canDownloadGalleryImage, downloadGalleryImage, isGalleryImageSource } from '@/components/chat/downloadGalleryImage'
 import { useUIStore } from '@/stores/uiStore'
 import { toolResultImageToBlob } from '@/lib/toolResultContent'
 import { ConversationImageGalleryContext, sameGalleryImage, type GalleryImage } from '@/components/chat/conversationImageGallery'
@@ -24,8 +25,9 @@ type Props = {
 
 function useGalleryImageSource(image: GalleryImage) {
   const [decoded, setDecoded] = useState<{ image: GalleryImage; url: string | null } | null>(null)
+  const preview = image.inline && !/^blob:/i.test(image.src) ? '' : image.src
   useEffect(() => {
-    if (image.src || !image.inline) return
+    if (preview || !image.inline) return
     try {
       const url = URL.createObjectURL(toolResultImageToBlob(image.inline))
       setDecoded({ image, url })
@@ -33,9 +35,9 @@ function useGalleryImageSource(image: GalleryImage) {
     } catch {
       setDecoded({ image, url: null })
     }
-  }, [image])
+  }, [image, preview])
   return {
-    src: image.src || (decoded?.image === image ? decoded.url ?? undefined : undefined),
+    src: preview || (decoded?.image === image ? decoded.url ?? undefined : undefined),
     failed: decoded?.image === image && decoded.url === null,
   }
 }
@@ -45,12 +47,14 @@ function AuthedZoomableImage({ image, onError, ...props }: Omit<ZoomableImagePro
   const t = useTranslation()
   const { src, failed: decodeFailed } = useGalleryImageSource(image)
   const [failed, setFailed] = useState(false)
-  const authed = useAuthedImageFallback(src, () => {
+  const blocked = !!src && !isGalleryImageSource(src)
+  const phonePreview = !!src && !blocked && !/^(?:data:|blob:)/i.test(src) && (!!getPhoneWorkspace() || isPhoneWorkspaceMode())
+  const authed = useAuthedImageFallback(blocked ? undefined : src, () => {
     setFailed(true)
     onError?.()
-  })
-  if (decodeFailed || failed) return <ErrorState title={t('chat.imageLoadFailed')} detail={image.name} />
-  return src ? <ZoomableImage {...props} src={authed.src ?? src} onError={authed.onError} /> : null
+  }, phonePreview)
+  if (blocked || decodeFailed || failed) return <ErrorState title={t('chat.imageLoadFailed')} detail={image.name} />
+  return authed.src ? <ZoomableImage {...props} src={authed.src} onError={authed.onError} /> : null
 }
 
 export function ImageGalleryModal(props: Props) {
@@ -133,7 +137,9 @@ function GalleryModal({ open, images, activeIndex, onClose, onSelect }: Props) {
     if (downloading) return
     setDownloading(true)
     try {
-      await downloadGalleryImage(activeImage)
+      if (await downloadGalleryImage(activeImage)) {
+        useUIStore.getState().addToast({ type: 'success', message: t('common.fileSaved') })
+      }
     } catch {
       useUIStore.getState().addToast({ type: 'error', message: t('attachments.downloadFailed') })
     } finally {
@@ -179,15 +185,17 @@ function GalleryModal({ open, images, activeIndex, onClose, onSelect }: Props) {
                 }}
               />
             ) : null}
-            <IconButton
-              icon={<Download size={20} strokeWidth={1.75} />}
-              label={t('attachments.downloadImage')}
-              size="2xl"
-              shape="circle"
-              surface="lightbox"
-              loading={downloading}
-              onClick={() => { void download() }}
-            />
+            {canDownloadGalleryImage(activeImage) ? (
+              <IconButton
+                icon={<Download size={20} strokeWidth={1.75} />}
+                label={t('attachments.downloadImage')}
+                size="2xl"
+                shape="circle"
+                surface="lightbox"
+                loading={downloading}
+                onClick={() => { void download() }}
+              />
+            ) : null}
             <IconButton
               icon={<X size={22} strokeWidth={1.75} />}
               label={t('workbench.close')}

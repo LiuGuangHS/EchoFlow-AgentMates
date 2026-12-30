@@ -3,6 +3,7 @@ import { isLoopbackHost } from './h5AccessPolicy.js'
 import { currentEnvName, readEnvWithLegacy } from '../shared/brandCompatibility.js'
 import { isMobileSidecar, mobileInstanceId } from '../utils/desktopBundledCli.js'
 import { isPhoneWorkspaceRoute } from '../shared/phoneWorkspace.js'
+import type { ApiRequestContext } from './remoteBrowserPolicy.js'
 
 export const LOCAL_ACCESS_TOKEN_ENV = currentEnvName('LOCAL_ACCESS_TOKEN')
 export const PET_ACCESS_TOKEN_ENV = currentEnvName('PET_ACCESS_TOKEN')
@@ -108,6 +109,13 @@ export function createMobileRuntimeAccess(host: string) {
 export function isP2PEndpointAuthorized(token: string | null, address: string): boolean {
   const expected = configuredAccessToken(P2P_ENDPOINT_TOKEN_ENV)
   return !!expected && !!token && isLoopbackHost(address) && tokensEqual(token, expected)
+}
+
+export function isLocalExpertiseAuthorized(request: Request, context: ApiRequestContext): boolean {
+  // Forced authentication can accept an H5 credential even on a trusted loopback request.
+  return !!(context.localTrustedRequest || context.localRuntime) &&
+    !context.remoteBrowser && context.remoteDeviceId === undefined && !context.deviceSignal &&
+    !isMobileSidecar() && !isPetAccessAuthorized(request)
 }
 
 export function isPetAccessAuthorized(

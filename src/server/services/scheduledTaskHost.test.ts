@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, expect, mock, spyOn, test } from 'bun:test'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, realpath, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { sessionService } from './sessionService.js'
+import { conversationService } from './conversationService.js'
 import * as handler from '../ws/handler.js'
 import * as catalog from './sessionModelCatalog.js'
 import { emitSessionTurnEvent } from './sessionTurnEvents.js'
@@ -63,6 +64,75 @@ test('a revoked task is not delivered and an already-consumed task is not replay
   expect(send).not.toHaveBeenCalled()
   expect(await executeScheduledSessionTask(input(), endpoint)).toMatchObject({ status: 'failed', sessionId: 'target', error: expect.stringContaining('already delivered') })
   expect(send).toHaveBeenCalledTimes(1)
+})
+
+test.each(['confirmed', 'wrong range', 'empty', 'already consumed', 'lost acknowledgement', 'known failure'] as const)(
+  'scheduled review requires an attributed result confirming exactly the pinned commit (%s)', async outcome => {
+    const request = input()
+    const head = 'a'.repeat(40)
+    request.task.review = { branch: 'main' }
+    request.review = { workDir: await realpath(dir), range: { branch: 'main', head, count: 1 } }
+    spyOn(handler, 'submitScheduledTaskTurn').mockImplementation(async (_id, _content, options) => {
+      if (outcome === 'already consumed') return { status: 'consumed' }
+      const result = outcome === 'empty' ? '' : 'Checked all files.\nREVIEWED ' + (outcome === 'wrong range' ? 'b'.repeat(40) : head)
+      options.onDispatch?.({
+        isCurrent: () => false,
+        completed: Promise.resolve(outcome === 'lost acknowledgement' ? undefined : {
+          type: 'result', is_error: outcome === 'known failure', result,
+        }),
+      })
+      if (outcome === 'lost acknowledgement') throw new Error('lost control response')
+      return { status: 'queued' }
+    })
+    const result = await executeScheduledSessionTask(request, endpoint)
+    if (outcome === 'confirmed') expect(result).toMatchObject({ status: 'completed', output: 'Checked all files.' })
+    else if (outcome === 'known failure') {
+      expect(result.status).toBe('failed')
+      expect(result.delivery).toBeUndefined()
+    } else expect(result).toMatchObject({ status: 'failed', delivery: 'uncertain' })
+  },
+)
+
+test.each(['detached', 'cli'] as const)('a consumed review distinguishes an exit diagnostic from a CLI failure (%s)', async source => {
+  const request = input()
+  request.task.review = { branch: 'main' }
+  request.review = { workDir: await realpath(dir), range: { branch: 'main', head: 'a'.repeat(40), count: 1 } }
+  const callbacks = new Set<(message: any) => void>()
+  const emit = (message: object) => { for (const callback of [...callbacks]) callback(message) }
+  const drained = new AbortController()
+  let attached = true
+  spyOn(sessionService, 'shouldPersistSession').mockReturnValue(false)
+  spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue(null)
+  spyOn(sessionService, 'getCustomTitle').mockResolvedValue('Review')
+  spyOn(conversationService, 'hasSession').mockImplementation(() => attached)
+  spyOn(conversationService, 'getPendingPermissionRequests').mockReturnValue([])
+  spyOn(conversationService, 'onOutput').mockImplementation((_id, callback) => { callbacks.add(callback) })
+  spyOn(conversationService, 'removeOutputCallback').mockImplementation((_id, callback) => { callbacks.delete(callback) })
+  const send = spyOn(conversationService, 'requestControl').mockImplementation(async (_id, _request, _ms, _signal, _canSend, _before, dispatch) => {
+    dispatch?.({ isCurrent: () => attached, drained: drained.signal })
+    emit({ type: 'system', subtype: 'session_message_receipt', status: 'consumed', message_id: request.occurrenceId })
+    attached = source === 'cli'
+    emit({ type: 'result', is_error: true, result: 'Provider binding expired' })
+    drained.abort()
+    return { status: 'queued' }
+  })
+  try {
+    const result = await executeScheduledSessionTask(request, endpoint)
+    expect(result).toMatchObject({ status: 'failed', error: 'Provider binding expired' })
+    expect(result.delivery).toBe(source === 'detached' ? 'uncertain' : undefined)
+    expect(send).toHaveBeenCalledTimes(1)
+  } finally {
+    handler.__resetWebSocketHandlerStateForTests()
+  }
+})
+
+test('a changed review workspace is refused before sending to an existing session', async () => {
+  const request = input()
+  request.task.review = { branch: 'main' }
+  request.review = { workDir: join(dir, 'other'), range: { branch: 'main', head: 'a'.repeat(40), count: 1 } }
+  const send = spyOn(handler, 'submitScheduledTaskTurn')
+  expect(await executeScheduledSessionTask(request, endpoint)).toMatchObject({ status: 'failed', delivery: 'not-sent' })
+  expect(send).not.toHaveBeenCalled()
 })
 
 test('a stop terminates this run without interpreting the next user result', async () => {

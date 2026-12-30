@@ -1,20 +1,28 @@
 import * as fs from 'fs'
 import * as path from 'path'
 import { getEchoFlowInternalDir } from './echoFlowConfigRoot.js'
-import { MAGPIE_CLIENT_KEY } from './magpieGateway.js'
+import { isMagpieProvider, MAGPIE_CLIENT_KEY } from './magpieGateway.js'
 
 import {
   getClaudeCodeModelCapabilities,
   type ModelReasoningProviderKind,
 } from '../../shared/modelReasoning.js'
-import type { ModelApiFormatRule } from '../../shared/modelApiFormats.js'
-import { decodeJsonText } from '../../utils/jsonRead.js'
+import {
+  supportsClientIdentityOption,
+  withoutClientIdentityOption,
+  type ModelApiFormatRule,
+} from '../../shared/modelApiFormats.js'
+import { decodeJsonText, parseStoredJson } from '../../utils/jsonRead.js'
 import {
   MODEL_CONTEXT_WINDOWS_ENV_KEY,
   MODEL_MAX_OUTPUT_TOKENS_ENV_KEY,
   normalizeModelContextKey,
 } from '../../utils/model/modelContextWindows.js'
-import { PROVIDER_MAX_OUTPUT_TOKENS_ENV_KEY } from '../../utils/managedEnvConstants.js'
+import {
+  PROVIDER_ACCOUNT_ENV_KEYS,
+  PROVIDER_CLIENT_IDENTITY_ENV_KEY,
+  PROVIDER_MAX_OUTPUT_TOKENS_ENV_KEY,
+} from '../../utils/managedEnvConstants.js'
 import {
   IMAGE_GENERATION_API_KEY_ENV_KEY,
   IMAGE_GENERATION_BASE_URL_ENV_KEY,
@@ -23,6 +31,7 @@ import {
   IMAGE_GENERATION_PROVIDER_KIND_ENV_KEY,
   IMAGE_GENERATION_PROTOCOL_ENV_KEY,
 } from '../../services/imageGeneration/config.js'
+import { ApiError } from '../middleware/errorHandler.js'
 import { PROVIDER_PRESETS } from '../config/providerPresets.js'
 import type {
   ApiFormat,
@@ -36,6 +45,7 @@ import type {
 import {
   ApiFormatSchema,
   BUILT_IN_PROVIDER_IDS,
+  isBuiltInProviderId,
   DEEPSEEK_ACCOUNT_PROVIDER_ID,
   ECHOFLOWSIHUB_DISPLAY_NAME,
   EchoFlowSiHubSourceSchema,
@@ -50,22 +60,15 @@ import {
   attributionHeaderEnvForModel,
 } from './attributionHeaderPolicy.js'
 import {
-  OPENAI_CODEX_OAUTH_FILE_ENV_KEY,
-  OPENAI_OAUTH_PROVIDER_ENV_KEY,
   buildOpenAIOfficialRuntimeEnv,
   isOpenAIOfficialProviderId,
 } from './openaiOfficialProvider.js'
 import {
-  GROK_MODEL_CATALOG_ENV_KEY,
-  GROK_OAUTH_FILE_ENV_KEY,
-  GROK_OAUTH_PROVIDER_ENV_KEY,
   buildGrokOfficialRuntimeEnv,
   isGrokOfficialProviderId,
 } from './grokOfficialProvider.js'
 import {
   DEEPSEEK_ACCOUNT_PROVIDER,
-  DEEPSEEK_OAUTH_FILE_ENV_KEY,
-  DEEPSEEK_OAUTH_PROVIDER_ENV_KEY,
   applyDeepSeekAccountRuntimeEnv,
   migrateLegacyDeepSeekAccountModels,
   isDeepSeekAccountProviderId,
@@ -93,19 +96,8 @@ export const MANAGED_PROVIDER_ENV_KEYS = [
   MODEL_CONTEXT_WINDOWS_ENV_KEY,
   MODEL_MAX_OUTPUT_TOKENS_ENV_KEY,
   PROVIDER_MAX_OUTPUT_TOKENS_ENV_KEY,
-  OPENAI_OAUTH_PROVIDER_ENV_KEY,
-  OPENAI_CODEX_OAUTH_FILE_ENV_KEY,
-  GROK_OAUTH_PROVIDER_ENV_KEY,
-  GROK_OAUTH_FILE_ENV_KEY,
-  GROK_MODEL_CATALOG_ENV_KEY,
-  DEEPSEEK_OAUTH_PROVIDER_ENV_KEY,
-  DEEPSEEK_OAUTH_FILE_ENV_KEY,
-  IMAGE_GENERATION_PROVIDER_KIND_ENV_KEY,
-  IMAGE_GENERATION_PROVIDER_ID_ENV_KEY,
-  IMAGE_GENERATION_BASE_URL_ENV_KEY,
-  IMAGE_GENERATION_API_KEY_ENV_KEY,
-  IMAGE_GENERATION_MODEL_ENV_KEY,
-  IMAGE_GENERATION_PROTOCOL_ENV_KEY,
+  PROVIDER_CLIENT_IDENTITY_ENV_KEY,
+  ...PROVIDER_ACCOUNT_ENV_KEYS,
 ] as const
 
 const AUTH_ENV_KEYS = new Set(['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN'])
@@ -391,6 +383,26 @@ function normalizeProviderOrder(value: unknown, providers: SavedProvider[]): str
   return order
 }
 
+// Readers can skip an unsupported record. A writer would erase it when
+// serializing the filtered list, so check the original snapshot before edits.
+export function assertProviderIndexWritable(raw: Buffer | undefined): void {
+  if (!raw) return
+  const text = decodeJsonText(raw)
+  if (!text.trim()) return
+  const index = parseStoredJson(text)
+  if (!isRecord(index) || !Array.isArray(index.providers) || !index.providers.every(isSavedProvider)) {
+    throw ApiError.conflict('The provider index contains unsupported records. Check providers.json before saving.')
+  }
+}
+
+export function providerEnvForWrite(value: unknown): Record<string, unknown> {
+  if (value === undefined) return {}
+  if (!isRecord(value)) {
+    throw ApiError.conflict('Invalid stored environment. Preserve the settings file for inspection.')
+  }
+  return value
+}
+
 export function normalizeProvidersIndex(value: unknown): ProvidersIndex | null {
   if (!isRecord(value) || !Array.isArray(value.providers)) {
     return null
@@ -638,6 +650,19 @@ export function savedProviderNeedsProxy(provider: SavedProvider): boolean {
     || providerNeedsProxy(resolveProviderApiFormat(provider), provider.supportsNestedToolResultMedia)
 }
 
+function clientIdentityPolicy(provider: SavedProvider, format: ApiFormat): string | undefined {
+  if (provider.requestCompatibility?.omitClientIdentity !== true || provider.credentialSource ||
+      provider.runtimeKind !== 'anthropic_compatible' || isBuiltInProviderId(provider.id) ||
+      isBuiltInProviderId(provider.presetId) || provider.presetId === 'official' ||
+      provider.presetId === 'echoflowsihub' || isMagpieProvider(provider) ||
+      !supportsClientIdentityOption(format, provider.baseUrl)) return
+
+  // A helper request can use a different protocol from the main model. The CLI
+  // needs the proxy's ordered rules to decide for each model.
+  const rules = getPresetModelApiFormats(provider.presetId)
+  return rules.length ? JSON.stringify(rules) : 'omit'
+}
+
 export function buildProviderManagedEnv(
   provider: SavedProvider,
   options?: { proxyPath?: string; serverPort?: number },
@@ -653,7 +678,10 @@ export function buildProviderManagedEnv(
     // differs (see applyDeepSeekAccountRuntimeEnv).
     return applyDeepSeekAccountRuntimeEnv(
       buildProviderManagedEnv(
-        { ...provider, runtimeKind: 'anthropic_compatible', apiKey: '' },
+        {
+          ...provider, runtimeKind: 'anthropic_compatible', apiKey: '',
+          requestCompatibility: withoutClientIdentityOption(provider.requestCompatibility),
+        },
         options,
       ),
     )
@@ -684,10 +712,12 @@ export function buildProviderManagedEnv(
   const presetDefaultEnv = getPresetDefaultEnv(provider.presetId)
   const providerCapabilityEnv = getProviderCapabilityEnv(provider, models)
   const maxOutputTokens = provider.requestCompatibility?.maxOutputTokens
+  const clientIdentity = clientIdentityPolicy(provider, apiFormat)
 
   return {
     ...providerCapabilityEnv,
     ...omitAuthEnv(presetDefaultEnv),
+    ...(clientIdentity && { [PROVIDER_CLIENT_IDENTITY_ENV_KEY]: clientIdentity }),
     ...(typeof maxOutputTokens === 'number' && Number.isSafeInteger(maxOutputTokens) && maxOutputTokens > 0 && {
       [PROVIDER_MAX_OUTPUT_TOKENS_ENV_KEY]: String(maxOutputTokens),
     }),
@@ -723,7 +753,7 @@ export function buildProviderManagedEnv(
 function readProvidersIndexSync(configDir: string): ProvidersIndex | null {
   const file = path.join(getEchoFlowInternalDir(configDir), 'providers.json')
   const raw = decodeJsonText(fs.readFileSync(file))
-  return normalizeProvidersIndex(JSON.parse(raw))
+  return normalizeProvidersIndex(parseStoredJson(raw))
 }
 
 export function readActiveProviderManagedEnv(

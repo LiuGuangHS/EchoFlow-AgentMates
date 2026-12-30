@@ -84,10 +84,7 @@ function fixture(
   return { service, storePath, base, control, remote, pair, pairNative, native, messages, advance: (ms: number) => { clock += ms } }
 }
 
-test.each(['paired', 'revoked', 'expired'] as const)('checks a %s device again before discarding a project placeholder', async state => {
-  const { handleApiRequest } = await import('./router.js')
-  const { sessionService } = await import('./services/sessionService.js')
-  const { conversationService } = await import('./services/conversationService.js')
+function placeholderRoot() {
   const root = mkdtempSync(path.join(os.tmpdir(), 'paired-placeholder-'))
   const oldConfig = process.env.CLAUDE_CONFIG_DIR
   process.env.CLAUDE_CONFIG_DIR = root
@@ -96,6 +93,178 @@ test.each(['paired', 'revoked', 'expired'] as const)('checks a %s device again b
     else process.env.CLAUDE_CONFIG_DIR = oldConfig
     rmSync(root, { recursive: true, force: true })
   })
+  return root
+}
+
+test('paired session creation and a concurrent recovery both stop on device revocation', async () => {
+  const { handleApiRequest } = await import('./router.js')
+  const { DesktopUiPreferencesService } = await import('./services/desktopUiPreferencesService.js')
+  const { isWithinRegisteredFilesystemRoot } = await import('./services/filesystemAccessRoots.js')
+  const workDir = placeholderRoot()
+  const body = JSON.stringify({ workDir, requestId: crypto.randomUUID() })
+  const recovering = Promise.withResolvers<void>()
+  const requests: ApiRequestContext[] = []
+  const host = fixture((request, url, context) => {
+    requests.push(context!)
+    if (url.pathname === '/api/sessions/recover-create') recovering.resolve()
+    return handleApiRequest(request, url, context)
+  })
+  const { claim } = await host.pairNative()
+  const post = (path: string) => host.native(path, claim.token, { method: 'POST', body })
+  const preferences = new DesktopUiPreferencesService()
+  const read = preferences.getProjectDirectories.bind(preferences)
+  let recovery: Promise<Response> | undefined
+  // The first POST owns the request key but has not written a transcript.
+  const preparing = spyOn(DesktopUiPreferencesService.prototype, 'getProjectDirectories').mockImplementationOnce(async directory => {
+    const result = await read(directory)
+    recovery = post('/api/sessions/recover-create')
+    await Promise.race([recovering.promise, recovery])
+    await host.control('revoke', { id: claim.deviceId })
+    return result
+  })
+  try {
+    const created = await post('/api/sessions')
+    const recovered = await recovery
+    expect([created.status, recovered?.status]).toEqual([401, 401])
+    expect(requests).toHaveLength(2)
+    expect(requests[0]?.deviceSignal?.aborted).toBe(true)
+    expect(requests[1]?.deviceSignal).toBe(requests[0]?.deviceSignal)
+    expect(isWithinRegisteredFilesystemRoot(workDir)).toBe(false)
+    expect(existsSync(path.join(workDir, 'projects'))).toBe(false)
+  } finally {
+    preparing.mockRestore()
+  }
+}, 20_000)
+
+test('paired session creation without a key stops before registering a root if the device expires during preparation', async () => {
+  const { handleApiRequest } = await import('./router.js')
+  const { DesktopUiPreferencesService } = await import('./services/desktopUiPreferencesService.js')
+  const { isWithinRegisteredFilesystemRoot } = await import('./services/filesystemAccessRoots.js')
+  const workDir = placeholderRoot()
+  const host = fixture(handleApiRequest)
+  const { cookie } = await host.pair()
+  const preferences = new DesktopUiPreferencesService()
+  const read = preferences.getProjectDirectories.bind(preferences)
+  const preparing = spyOn(DesktopUiPreferencesService.prototype, 'getProjectDirectories').mockImplementationOnce(async directory => {
+    const result = await read(directory)
+    host.advance(31 * 24 * 60 * 60_000)
+    return result
+  })
+  try {
+    const response = await host.remote('/api/sessions', { workDir }, cookie)
+    expect(response.status).toBe(401)
+    expect(isWithinRegisteredFilesystemRoot(workDir)).toBe(false)
+    expect(existsSync(path.join(workDir, 'projects'))).toBe(false)
+  } finally {
+    preparing.mockRestore()
+  }
+}, 20_000)
+
+test('paired session creation recovery rechecks expiry under the placeholder lock before pruning', async () => {
+  const { handleApiRequest } = await import('./router.js')
+  const { sessionService } = await import('./services/sessionService.js')
+  const input = { workDir: placeholderRoot(), requestId: crypto.randomUUID() }
+  const host = fixture(handleApiRequest)
+  const { cookie } = await host.pair()
+  const route = '/api/sessions/recover-create'
+  const created = await host.remote('/api/sessions', input, cookie)
+  expect(created.status).toBe(201)
+  const result = await created.json() as { sessionId: string }
+  const archive = sessionService.isSessionArchived.bind(sessionService)
+  const expiring = spyOn(sessionService, 'isSessionArchived').mockImplementationOnce((id, legacy) => {
+    host.advance(31 * 24 * 60 * 60_000)
+    return archive(id, legacy)
+  })
+  try {
+    const recovery = await host.remote(route, input, cookie)
+    expect(expiring).toHaveBeenCalledWith(result.sessionId, false)
+    expect(recovery.status).toBe(401)
+    expect(await recovery.json()).toMatchObject({ error: 'UNAUTHORIZED' })
+    expect(await sessionService.findSessionFile(result.sessionId)).not.toBeNull()
+  } finally {
+    expiring.mockRestore()
+  }
+}, 20_000)
+
+test.each(['unkeyed', 'keyed', 'recovery'] as const)(
+  'paired session creation withholds the %s response if revoked after commit', async mode => {
+    const { handleApiRequest } = await import('./router.js')
+    const { sessionService } = await import('./services/sessionService.js')
+    const input = { workDir: placeholderRoot(), ...(mode !== 'unkeyed' && { requestId: crypto.randomUUID() }) }
+    const route = mode === 'recovery' ? '/api/sessions/recover-create' : '/api/sessions'
+    let committed: string | undefined
+    const host = fixture(async (request, url, context) => {
+      const response = await handleApiRequest(request, url, context)
+      if (url.pathname === route && response.ok) {
+        committed = (await response.clone().json() as { sessionId: string }).sessionId
+        await host.control('revoke', { id: context!.remoteDeviceId })
+      }
+      return response
+    })
+    const { cookie } = await host.pair()
+    if (mode === 'recovery') expect((await host.remote('/api/sessions', input, cookie)).status).toBe(201)
+    const response = await host.remote(route, input, cookie)
+    expect(committed).toBeString()
+    expect(response.status).toBe(401)
+    expect(await response.json()).not.toHaveProperty('sessionId')
+    expect(await sessionService.findSessionFile(committed!)).not.toBeNull()
+  }, 20_000,
+)
+
+test('paired session creation receipts belong to one device and give no other remote grants', async () => {
+  const { handleApiRequest } = await import('./router.js')
+  const contexts: ApiRequestContext[] = []
+  const host = fixture((request, url, context) => {
+    contexts.push(context!)
+    return handleApiRequest(request, url, context)
+  })
+  const owner = (await host.pairNative()).claim
+  const other = (await host.pairNative()).claim
+  const input = { workDir: placeholderRoot(), requestId: crypto.randomUUID() }
+  const post = { method: 'POST', body: JSON.stringify(input) }
+  const recover = '/api/sessions/recover-create'
+  expect((await host.remote('/api/sessions', input)).status).toBe(401)
+  expect((await host.remote(recover, input)).status).toBe(401)
+  expect((await host.native(recover, owner.token)).status).toBe(403)
+  expect((await host.native(recover + '/extra', owner.token, post)).status).toBe(403)
+  expect((await host.native('/api/workflows/save', owner.token, post)).status).toBe(403)
+  expect(contexts).toHaveLength(0)
+  const created = await host.native('/api/sessions', owner.token, post)
+  expect(created.status).toBe(201)
+  const receipt = await created.json()
+  expect((await host.native(recover, other.token, post)).status).toBe(409)
+  await host.control('revoke', { id: other.deviceId })
+  const recovered = await host.native(recover, owner.token, post)
+  expect(recovered.status).toBe(200)
+  expect(await recovered.json()).toEqual(receipt)
+  expect(contexts[1]?.deviceSignal?.aborted).toBe(true)
+  expect(contexts[0]?.deviceSignal?.aborted).toBe(false)
+  expect(contexts[2]?.deviceSignal).toBe(contexts[0]?.deviceSignal)
+  expect(contexts[2]?.remoteHostAccess).toBeUndefined()
+  expect(contexts[2]?.browserAccess).toBeUndefined()
+  expect(contexts[2]?.localRuntime).toBeUndefined()
+  expect(contexts[2]?.localTrustedRequest).toBeUndefined()
+
+  // Restarting the tunnel replaces the in-flight signal but keeps pairing.
+  const port = host.service.status().port!
+  host.service.disable()
+  expect((await host.control('enable', { port, publicUrl: 'https://fixture.trycloudflare.com' })).status).toBe(200)
+  const resumed = await host.native(recover, owner.token, post)
+  expect(resumed.status).toBe(200)
+  expect(await resumed.json()).toEqual(receipt)
+  expect(contexts[0]?.deviceSignal?.aborted).toBe(true)
+  expect(contexts[3]?.deviceSignal?.aborted).toBe(false)
+  const withExpertise = { ...post, body: JSON.stringify({ ...input, expertise: { version: 1, ids: ['writing'] } }) }
+  expect((await host.native(recover, owner.token, withExpertise)).status).toBe(403)
+  expect((await host.native('/api/sessions', owner.token, withExpertise)).status).toBe(403)
+  expect(await (await host.native(recover, owner.token, post)).json()).toEqual(receipt)
+}, 20_000)
+
+test.each(['paired', 'revoked', 'expired'] as const)('checks a %s device again before discarding a project placeholder', async state => {
+  const { handleApiRequest } = await import('./router.js')
+  const { sessionService } = await import('./services/sessionService.js')
+  const { conversationService } = await import('./services/conversationService.js')
+  const root = placeholderRoot()
   const { sessionId } = await sessionService.createSession(root)
   cleanups.push(() => conversationService.unmarkSessionDeleted(sessionId))
   const host = fixture(async (request, url, context) => {

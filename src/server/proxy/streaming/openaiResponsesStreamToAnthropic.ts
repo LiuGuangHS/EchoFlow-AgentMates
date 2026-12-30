@@ -8,12 +8,9 @@ import { isDeepStrictEqual } from 'node:util'
 import { parseResponsesToolArguments, responsesTerminalStop } from '../transform/openaiResponsesTerminal.js'
 import { encodeOpenAIReasoningEnvelope } from '../transform/openaiReasoning.js'
 import { stringifyOpenAIToolArguments } from '../transform/toolArguments.js'
-import { openaiUsageToAnthropic } from '../transform/usage.js'
+import { mergeUsage, usageSnapshotToAnthropic, type UsageSnapshot } from '../transform/usage.js'
 import { reportedServiceTier } from '../../../shared/runtimeModes.js'
-import type {
-  OpenAICompatibleUsage,
-  OpenAIResponsesReasoningItem,
-} from '../transform/types.js'
+import type { OpenAIResponsesReasoningItem } from '../transform/types.js'
 
 export type OpenAIResponsesStreamOptions = {
   /**
@@ -21,6 +18,7 @@ export type OpenAIResponsesStreamOptions = {
    * the same terminal/error and tool completeness contract.
    */
   openAICodexOAuth?: boolean
+  costCurrency?: 'USD'
   /** Internal lifecycle hooks used by the OAuth fetch adapter. */
   onTerminal?: (event: string) => void
   onCancel?: (reason: unknown) => void
@@ -39,6 +37,7 @@ type StreamState = {
   reasoningDone: Set<number>
   model: string
   messageId: string
+  usage?: UsageSnapshot
   messageStarted: boolean
   messageStopped: boolean
   terminalSeen: boolean
@@ -247,6 +246,7 @@ function processEvent(
       const response = asRecord(data.response) ?? data
       state.model = (response.model as string) || state.model
       if (typeof response.id === 'string') state.messageId = response.id
+      state.usage = mergeUsage(state.usage, asRecord(response.usage), options.costCurrency)
       emitMessageStart(state, controller, encoder, state.model)
       break
     }
@@ -449,11 +449,12 @@ function processEvent(
       for (const index of [...state.openIndices].sort((a, b) => a - b)) closeBlock(index, state, controller, encoder)
       const stopReason = terminal === 'max_tokens' ? 'max_tokens' : state.tools.size > 0 ? 'tool_use' : 'end_turn'
       const tier = reportedServiceTier(response.service_tier)
+      const usage = mergeUsage(state.usage, asRecord(response.usage), options.costCurrency)
       controller.enqueue(encoder.encode(formatSse('message_delta', {
         type: 'message_delta',
         delta: { stop_reason: stopReason, stop_sequence: null },
         usage: {
-          ...openaiUsageToAnthropic(response.usage as OpenAICompatibleUsage | undefined),
+          ...usageSnapshotToAnthropic(usage),
           ...(tier ? { service_tier: tier } : {}),
         },
       })))

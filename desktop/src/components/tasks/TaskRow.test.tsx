@@ -77,6 +77,28 @@ afterEach(() => {
 })
 
 describe('TaskRow', () => {
+  it('exposes the full review branch on hover when the caption is truncated', () => {
+    const branch = 'feature/' + 'a'.repeat(192)
+    renderRow({ task: { ...task, review: { branch } } })
+    expect(screen.getByText(branch)).toHaveAttribute('title', branch)
+  })
+
+  it('keeps a diverged review editable while preventing another run or unguarded resume', async () => {
+    renderRow({ task: {
+      ...task, scheduleState: 'paused', review: { branch: 'trunk' },
+      reviewState: { blocked: { reason: 'diverged', runId: 'run' } },
+    } })
+    expect(screen.getByText('trunk')).toBeVisible()
+    expect(screen.getByText(t('tasks.reviewDiverged'))).toBeVisible()
+    expect(screen.getByText(t('tasks.reviewDiverged'))).toHaveClass(
+      'bg-[var(--color-warning-container)]', 'text-[var(--color-on-warning-container)]',
+    )
+    expect(button('Run now')).toBeDisabled()
+    await userEvent.setup().click(button('More actions'))
+    expect(await screen.findByRole('menuitem', { name: 'Edit' })).toBeVisible()
+    expect(screen.queryByRole('menuitem', { name: 'Enable' })).toBeNull()
+  })
+
   it('navigates the menu, cancels a keyboard confirmation and returns focus without writing', async () => {
     const user = userEvent.setup()
     const deleteTask = vi.fn()

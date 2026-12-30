@@ -1,6 +1,8 @@
 import { feature } from 'bun:bundle'
 import mergeWith from 'lodash-es/mergeWith.js'
-import { dirname, join, resolve } from 'path'
+import { randomUUID } from 'node:crypto'
+import { writeFileSync } from 'node:fs'
+import { basename, dirname, join, resolve } from 'path'
 import { z } from 'zod/v4'
 import {
   getFlagSettingsInline,
@@ -12,16 +14,22 @@ import { getRemoteManagedSettingsSyncFromCache } from '../../services/remoteMana
 import { uniq } from '../array.js'
 import { logForDebugging } from '../debug.js'
 import { logForDiagnosticsNoPII } from '../diagLogs.js'
+import { getEchoFlowInternalDir } from '../echoFlowConfigRoot.js'
 import { getClaudeConfigHomeDir, isEnvTruthy } from '../envUtils.js'
 import { getErrnoCode, isENOENT } from '../errors.js'
-import { writeFileSyncAndFlush_DEPRECATED } from '../file.js'
 import { readFileSync } from '../fileRead.js'
 import { getFsImplementation, safeResolvePath } from '../fsOperations.js'
 import { addFileGlobRuleToGitignore } from '../git/gitignore.js'
 import { safeParseJSON, safeParseJSONWithoutCache } from '../json.js'
+import {
+  assertUnambiguousJson,
+  decodeJsonText,
+  stringifyJsonUpdate,
+} from '../jsonRead.js'
+import { lockDirectoryGuard, lockSync } from '../lockfile.js'
 import { logError } from '../log.js'
 import { getPlatform } from '../platform.js'
-import { clone, jsonStringify } from '../slowOperations.js'
+import { clone } from '../slowOperations.js'
 import { profileCheckpoint } from '../startupProfiler.js'
 import {
   type EditableSettingSource,
@@ -181,8 +189,7 @@ export function parseSettingsFile(path: string): {
 } {
   const cached = getCachedParsedFile(path)
   if (cached) {
-    // Clone so callers (e.g. mergeWith in getSettingsForSourceUncached,
-    // updateSettingsForSource) can't mutate the cached entry.
+    // Clone so mergeWith in getSettingsForSourceUncached can't mutate the cache.
     return {
       settings: cached.settings ? clone(cached.settings) : null,
       errors: cached.errors,
@@ -435,6 +442,132 @@ export function getPolicySettingsOrigin():
   return null
 }
 
+function settingsSnapshot(filePath: string) {
+  const fs = getFsImplementation()
+  let target = filePath
+  let stat
+  try {
+    stat = fs.lstatSync(filePath)
+    if (stat.isSymbolicLink()) {
+      target = resolve(dirname(filePath), fs.readlinkSync(filePath))
+      stat = fs.lstatSync(target)
+    }
+  } catch (error) {
+    if (!isENOENT(error)) throw error
+    return { target, mode: undefined, bytes: undefined }
+  }
+
+  // A missing direct target can be created. Resolve further links outside
+  // the ENOENT fallback so a dangling chain never gets renamed over its alias.
+  if (stat.isSymbolicLink()) {
+    target = fs.realpathSync(filePath)
+    stat = fs.statSync(target)
+  }
+  if (!stat.isFile()) throw new Error('Expected a regular settings file')
+  return { target, mode: stat.mode, bytes: fs.readFileBytesSync(target) }
+}
+
+function assertProviderWriteReady(source: EditableSettingSource, filePath: string) {
+  if (source !== 'userSettings' || basename(filePath) !== 'settings.json') return
+  const pending = join(getEchoFlowInternalDir(dirname(filePath)), 'providers.json.pending')
+  try {
+    getFsImplementation().lstatSync(pending)
+  } catch (error) {
+    if (isENOENT(error)) return
+    throw error
+  }
+  throw new Error('A provider update is pending. Reload before retrying.')
+}
+
+function applySettingsValue(
+  _objValue: unknown,
+  srcValue: unknown,
+  key: string | number | symbol,
+  object: Record<string | number | symbol, unknown>,
+) {
+  if (srcValue === undefined && object && typeof key === 'string') {
+    delete object[key]
+  }
+  // Arrays replace the previous value. Other fields use lodash's merge.
+  return Array.isArray(srcValue) ? srcValue : undefined
+}
+
+function writeSettingsPatch(
+  filePath: string,
+  source: EditableSettingSource,
+  settings: SettingsJson,
+): void {
+  const fs = getFsImplementation()
+  fs.mkdirSync(dirname(filePath))
+  // Share the server's file lease. A synchronous caller must fail immediately
+  // on contention so an async owner in this process can continue.
+  const lockfilePath = filePath + '.lock'
+  const guard = lockDirectoryGuard(lockfilePath)
+  const release = lockSync(filePath + '.' + randomUUID(), {
+    realpath: false,
+    lockfilePath,
+    fs: guard.fs,
+  })
+  try {
+    guard.claim()
+    assertProviderWriteReady(source, filePath)
+
+    // The read caches and the validated settings view can both omit disk
+    // fields. Merge only into a private parse of the latest original bytes.
+    const before = settingsSnapshot(filePath)
+    const bytes = before.bytes
+    const content = bytes ? decodeJsonText(bytes) : ''
+    const existingSettings = content.trim()
+      ? safeParseJSONWithoutCache(content, false)
+      : {}
+    if (existingSettings === null) {
+      throw new SyntaxError(`Invalid JSON syntax in settings file at ${filePath}`)
+    }
+    if (typeof existingSettings !== 'object' || Array.isArray(existingSettings)) {
+      throw new Error(`Invalid JSON object in settings file at ${filePath}`)
+    }
+
+    assertUnambiguousJson(content)
+    mergeWith(existingSettings, settings, applySettingsValue)
+
+    const contents = stringifyJsonUpdate(existingSettings, bytes) + '\n'
+    const temporary = before.target + '.tmp.' + randomUUID()
+    let staged = false
+    try {
+      writeFileSync(temporary, contents, { flag: 'wx', mode: 0o600, flush: true })
+      staged = true
+      if (before.mode !== undefined) fs.chmodSync(temporary, before.mode)
+      const latest = settingsSnapshot(filePath)
+      const unchanged = bytes
+        ? latest.bytes?.equals(bytes)
+        : latest.bytes === undefined
+      if (
+        !unchanged ||
+        latest.target !== before.target ||
+        latest.mode !== before.mode
+      ) {
+        throw new Error('Settings changed during the update. Reload before retrying.')
+      }
+      assertProviderWriteReady(source, filePath)
+      guard.inspect()
+      fs.renameSync(temporary, before.target)
+    } catch (error) {
+      if (staged || getErrnoCode(error) !== 'EEXIST') {
+        try {
+          fs.unlinkSync(temporary)
+        } catch {
+          // Preserve the original write failure.
+        }
+      }
+      throw error
+    }
+    markInternalWrite(filePath)
+    resetSettingsCache()
+  } finally {
+    release()
+  }
+}
+
 /**
  * Merges `settings` into the existing settings for `source` using lodash mergeWith.
  *
@@ -454,93 +587,13 @@ export function updateSettingsForSource(
     return { error: null }
   }
 
-  // Create the folder if needed
   const filePath = getSettingsFilePathForSource(source, projectRootOverride)
   if (!filePath) {
     return { error: null }
   }
 
   try {
-    getFsImplementation().mkdirSync(dirname(filePath))
-
-    // Try to get existing settings with validation. Bypass the per-source
-    // cache — mergeWith below mutates its target (including nested refs),
-    // and mutating the cached object would leak unpersisted state if the
-    // write fails before resetSettingsCache().
-    let existingSettings = getSettingsForSourceUncached(
-      source,
-      projectRootOverride,
-    )
-
-    // If validation failed, check if file exists with a JSON syntax error
-    if (!existingSettings) {
-      let content: string | null = null
-      try {
-        content = readFileSync(filePath)
-      } catch (e) {
-        if (!isENOENT(e)) {
-          throw e
-        }
-        // File doesn't exist — fall through to merge with empty settings
-      }
-      if (content !== null) {
-        // Must be an uncached parse: the mergeWith below mutates this object
-        // (including nested refs), and editing a shared safeParseJSON cache
-        // entry would corrupt every later parse of byte-identical settings
-        // content (same bug family as GH #1126).
-        const rawData = safeParseJSONWithoutCache(content)
-        if (rawData === null) {
-          // JSON syntax error - return validation error instead of overwriting
-          // safeParseJSON will already log the error, so we'll just return the error here
-          return {
-            error: new Error(
-              `Invalid JSON syntax in settings file at ${filePath}`,
-            ),
-          }
-        }
-        if (rawData && typeof rawData === 'object') {
-          existingSettings = rawData as SettingsJson
-          logForDebugging(
-            `Using raw settings from ${filePath} due to validation failure`,
-          )
-        }
-      }
-    }
-
-    const updatedSettings = mergeWith(
-      existingSettings || {},
-      settings,
-      (
-        _objValue: unknown,
-        srcValue: unknown,
-        key: string | number | symbol,
-        object: Record<string | number | symbol, unknown>,
-      ) => {
-        // Handle undefined as deletion
-        if (srcValue === undefined && object && typeof key === 'string') {
-          delete object[key]
-          return undefined
-        }
-        // For arrays, always replace with the provided array
-        // This puts the responsibility on the caller to compute the desired final state
-        if (Array.isArray(srcValue)) {
-          return srcValue
-        }
-        // For non-arrays, let lodash handle the default merge behavior
-        return undefined
-      },
-    )
-
-    // Mark this as an internal write before writing the file
-    markInternalWrite(filePath)
-
-    writeFileSyncAndFlush_DEPRECATED(
-      filePath,
-      jsonStringify(updatedSettings, null, 2) + '\n',
-    )
-
-    // Invalidate the session cache since settings have been updated
-    resetSettingsCache()
+    writeSettingsPatch(filePath, source, settings)
 
     if (source === 'localSettings') {
       // Okay to add to gitignore async without awaiting
@@ -550,8 +603,9 @@ export function updateSettingsForSource(
       )
     }
   } catch (e) {
+    if (e instanceof SyntaxError) return { error: e }
     const error = new Error(
-      `Failed to read raw settings from ${filePath}: ${e}`,
+      `Failed to update settings at ${filePath}: ${e}`,
     )
     logError(error)
     return { error }

@@ -1,3 +1,8 @@
+/** Both shell tools expose the same command input and text result. */
+export function isShellTool(name: string): name is 'Bash' | 'PowerShell' {
+  return name === 'Bash' || name === 'PowerShell'
+}
+
 /**
  * Turn raw shell bytes into something a `<pre>` can show honestly.
  *

@@ -9,6 +9,7 @@ import { isLocalAccessAuthorized } from './localAccessAuth.js'
 import { isRemoteHostRoute } from './api/remoteHost.js'
 import { SYNC_APPLY_PATH, SYNC_ATTEMPT_HEADER, SYNC_NOT_EXECUTED_HEADER } from './publicAccessSync.js'
 import { isMobileUpdateRoute } from './api/mobileUpdate.js'
+import { isPhoneHandoffRoute } from '../shared/workspaceHandoff.js'
 import { browserWorkspacePath } from './api/sessionWorkspaceBrowser.js'
 import { setResponseHeaders } from './middleware/responseHeaders.js'
 import { projectRemoteAgents, projectRemoteConnectors, projectRemoteSettings, projectRemoteWorkflows, remoteProviderRouteAllowed, remoteSettingsRouteAllowed, type ApiRequestContext } from './remoteBrowserPolicy.js'
@@ -47,6 +48,11 @@ export function migratePublicAccessStore(value: unknown): Stored {
   return { ...old, version: 1, devices }
 }
 
+export function isSessionCreationRequest(method: string, parts: readonly string[]): boolean {
+  return method === 'POST' && parts[0] === 'api' && parts[1] === 'sessions' &&
+    (parts.length === 2 || (parts.length === 3 && parts[2] === 'recover-create'))
+}
+
 export function isPublicBusinessPathAllowed(url: URL, method: string): boolean {
   // Match the business router's segment normalization, with a deny-by-default surface.
   const parts = url.pathname.split('/').filter(Boolean)
@@ -56,6 +62,7 @@ export function isPublicBusinessPathAllowed(url: URL, method: string): boolean {
     (method === 'GET' || method === 'PUT')
   if (parts[1] === 'remote-host') return isRemoteHostRoute(url, method)
   if (parts[1] === 'mobile-update') return isMobileUpdateRoute(url, method)
+  if (parts[1] === 'workspace-handoff') return !url.search && isPhoneHandoffRoute(method, url.pathname)
   if (parts[1] === 'themes') {
     return !url.search && (method === 'GET' && url.pathname === '/api/themes' ||
       method === 'POST' && /^\/api\/themes\/(save|apply|delete)$/.test(url.pathname))
@@ -108,6 +115,7 @@ export function isPublicBusinessPathAllowed(url: URL, method: string): boolean {
   if (method === 'PUT' && ['/api/models/current', '/api/effort'].includes('/' + parts.join('/'))) return true
   if (method === 'POST' && url.pathname === '/api/search/sessions' && !url.search) return true
   if (method === 'GET' && ['/api/settings/user', '/api/permissions/mode', '/api/providers/auth-status'].includes('/' + parts.join('/'))) return true
+  if (parts[1] === 'sessions' && parts[2] === 'recover-create') return isSessionCreationRequest(method, parts)
   if (['sessions', 'conversations'].includes(parts[1] ?? '')) return true
   // A submitted team waits on a human review of its plan; the phone must be
   // able to finish it. Members, messages and team deletion stay desktop-only.
@@ -620,11 +628,17 @@ export class PublicAccessServer {
           return upgraded ? undefined : json({ error: 'Upgrade failed' }, 400)
         }
         const context: ApiRequestContext = { remoteBrowser: true, remoteDeviceId: device.id, remoteDeviceExpiresAt: device.expiresAt }
+        if (isPhoneHandoffRoute(request.method, url.pathname)) {
+          if (!request.headers.has('Authorization')) return json({ error: 'Native pairing required' }, 403)
+          context.deviceSignal = this.deviceSignal(device.id)
+        }
         if (route.endsWith('/optimize-draft') || route === 'api/sessions/prompt-history') {
           context.deviceSignal = this.deviceSignal(device.id)
         }
-        if (parts[1] === 'sessions' && ['discard-placeholder', 'branch', 'rewind', 'side-chats'].includes(parts[3] ?? '')) {
-          // Revocation aborts in-flight reads. Expiry can precede the next prune tick.
+        const sessionCreation = isSessionCreationRequest(request.method, parts)
+        if (sessionCreation ||
+            (parts[1] === 'sessions' && ['discard-placeholder', 'branch', 'rewind', 'side-chats'].includes(parts[3] ?? ''))) {
+          // A session lock can outlive the device grant, even before the next prune tick.
           const signal = this.deviceSignal(device.id)
           context.deviceSignal = signal
           context.isDeviceCurrent = () => !signal.aborted && this.authorizedDevice(device.id)
@@ -655,6 +669,10 @@ export class PublicAccessServer {
           }
         }
         const response = await this.deps.handleApiRequest(request, url, context)
+        // Authorization can expire between committing the placeholder and delivering its ID.
+        if (sessionCreation && !context.isDeviceCurrent?.()) {
+          return json({ error: 'UNAUTHORIZED', message: 'Remote access revoked' }, 401)
+        }
         if (route === 'api/providers/auth-status' && response.ok) {
           const status = await response.json() as Record<string, unknown>
           const sources = ['agentmates-provider', ...LEGACY_PROVIDER_SOURCE_TAGS, 'claude-oauth', 'openai-oauth', 'grok-oauth', 'deepseek-oauth', 'original-settings', 'env', 'none']

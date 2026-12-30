@@ -178,6 +178,20 @@ test('server tool start followed by error is never replayed', async () => {
 test('message_stop without a reason is incomplete', async () => {
   const messages = await receiveResponse([...fixtureEvents(), { type: 'message_stop' }], true)
   expect(messages.some(message => message.isApiErrorMessage)).toBe(true)
+  expect(messages[0]?.message.usage).toMatchObject({ input_tokens: 0, output_tokens: 0 })
+})
+test('an interrupted stream keeps a complete provider receipt from its opening frame', async () => {
+  const { getTotalInputTokens, getTotalCostUSD } = await import('../../bootstrap/state.js')
+  const before = { input: getTotalInputTokens(), cost: getTotalCostUSD() }
+  const events = fixtureEvents()
+  const start = events[0]!.message!
+  const messages = await receiveResponse([
+    { ...events[0], message: { ...start, usage: { ...start.usage, cost_usd: 0.2 } } },
+    ...events.slice(1), { type: 'message_stop' },
+  ], true)
+  expect(messages[0]?.message.usage).toMatchObject({ input_tokens: 7, cost: { amount: 0.2, currency: 'USD' } })
+  expect(getTotalInputTokens() - before.input).toBe(7)
+  expect(getTotalCostUSD() - before.cost).toBeCloseTo(0.2, 10)
 })
 test('normalizes absent and malformed gateway roles for complete and interrupted assistant blocks', async () => {
   for (const role of [undefined, ' ', ' assistant ', 8]) {
@@ -231,6 +245,7 @@ test('user stop preserves streamed text without a provider error', async () => {
   }
   expect(assistants.map(message => message.message.content)).toEqual([partialContent])
   expect(assistants.some(message => message.isApiErrorMessage)).toBe(false)
+  expect(assistants[0]?.message.usage.input_tokens).toBe(0)
 })
 test('user stop after a clean partial EOF does not become a provider error', async () => {
   responseBody = fixtureEvents().slice(0, 3).map((event: any) =>

@@ -209,6 +209,34 @@ describe('desktop persistence migrations', () => {
     expect(window.localStorage.getItem(DESKTOP_PERSISTENCE_VERSION_KEY)).toBe(String(CURRENT_DESKTOP_PERSISTENCE_SCHEMA_VERSION))
   })
 
+  test.each([
+    ['phone home', true, null, null],
+    ['phone without focus', true, undefined, 'first'],
+    ['phone with a retired tab', true, '__traces__', 'first'],
+    ['phone with a selected tab', true, 'second', 'second'],
+    ['desktop without focus', false, null, 'first'],
+  ] as const)('migrates saved tabs on %s', (_name, phoneWorkspace, activeTabId, expected) => {
+    const key = 'agentmates-open-tabs'
+    const openTabs = [
+      { sessionId: 'first', title: 'First', type: 'session', extra: 'retained' },
+      { sessionId: 'second', title: 'Second', type: 'session' },
+    ]
+    localStorage.setItem(key, JSON.stringify({ openTabs, activeTabId, split: 0.7 }))
+    runDesktopPersistenceMigrations(localStorage, { phoneWorkspace })
+    expect(JSON.parse(localStorage.getItem(key)!)).toEqual({ openTabs, activeTabId: expected, split: 0.7 })
+    expect(runDesktopPersistenceMigrations(localStorage, { phoneWorkspace }).migratedKeys).not.toContain(key)
+  })
+
+  test('selects the first phone tab for an old array with no explicit home selection', () => {
+    const key = 'agentmates-open-tabs'
+    localStorage.setItem(key, JSON.stringify([{ sessionId: 'first', title: 'First' }]))
+    runDesktopPersistenceMigrations(localStorage, { phoneWorkspace: true })
+    expect(JSON.parse(localStorage.getItem(key)!)).toEqual({
+      openTabs: [{ sessionId: 'first', title: 'First', type: 'session' }],
+      activeTabId: 'first',
+    })
+  })
+
   test.each([undefined, 'session', 'connectors'])('preserves connector identities from legacy startup fixtures with type %s', (type) => {
     window.localStorage.setItem('agentmates-open-tabs', JSON.stringify({
       openTabs: [
@@ -708,6 +736,36 @@ describe('desktop persistence migrations', () => {
     const once = window.localStorage.getItem(WORKSPACE_STORAGE_KEY)
     runDesktopPersistenceMigrations()
     expect(window.localStorage.getItem(WORKSPACE_STORAGE_KEY)).toBe(once)
+  })
+
+  test('retries a workspace v1 upgrade after the legacy copy succeeds and respects a later clear', () => {
+    const source = { kind: 'turn', turnKey: 'message:4', extra: { label: 'keep' } }
+    const tab = { kind: 'review', id: 'review', source }
+    const raw = JSON.stringify({ version: 1, sideWidth: 720, sessions: { s1: { tabs: [tab] } } })
+    localStorage.setItem(I.workspace, raw)
+    const first = runDesktopPersistenceMigrations({
+      getItem: key => localStorage.getItem(key),
+      removeItem: key => localStorage.removeItem(key),
+      setItem: (key, value) => {
+        if (key === WORKSPACE_STORAGE_KEY && value !== raw) throw new Error('quota')
+        localStorage.setItem(key, value)
+      },
+    })
+    expect(first.status).toBe('blocked')
+    expect(first.failedKeys).toContain(WORKSPACE_STORAGE_KEY)
+    expect(first.migratedKeys).not.toContain(WORKSPACE_STORAGE_KEY)
+    expect(localStorage.getItem(WORKSPACE_STORAGE_KEY)).toBe(raw)
+    expect(localStorage.getItem(DESKTOP_PERSISTENCE_VERSION_KEY)).toBeNull()
+
+    expect(runDesktopPersistenceMigrations().status).toBe('completed')
+    expect(JSON.parse(localStorage.getItem(WORKSPACE_STORAGE_KEY)!)).toEqual({
+      version: WORKSPACE_STORAGE_VERSION, sideWidth: 720,
+      sessions: { s1: { tabs: [{ ...tab, viewedPaths: [] }] } },
+    })
+    localStorage.removeItem(WORKSPACE_STORAGE_KEY)
+    expect(runDesktopPersistenceMigrations().migratedKeys).not.toContain(WORKSPACE_STORAGE_KEY)
+    expect(localStorage.getItem(WORKSPACE_STORAGE_KEY)).toBeNull()
+    expect(localStorage.getItem(I.workspace)).toBe(raw)
   })
 
   test('strips tab entries that name a host resource the previous run owned', () => {

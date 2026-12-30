@@ -43,6 +43,7 @@ EchoFlow AgentMates 是一款**本地优先的 AI 编程工作台**，支持 mac
 
 ## 从分工到验收
 
+- **组合专长。** 在本机内置引擎的标准会话中，多选科研、编程、数据分析和专业写作。桌面端按所选专长在本地核对引用、命令记录、比例和篇幅，发现疑点可起草复核请求。[会话指南](docs/desktop/sessions.md#组合专长)
 - **组建团队。** 在[市场](docs/desktop/skills.md)选择专家和配套技能，在 [Agent Teams](docs/desktop/agent-teams.md) 里查看成员、依赖和消息。需要并行检查或分阶段交接时，可使用[动态工作流](docs/desktop/dynamic-workflow.md)。
 - **选择执行引擎。** 直接用内置运行时，或在[运行时管理](docs/desktop/settings.md)接入 Antigravity CLI。可用的命令、附件和团队操作取决于所选引擎。
 - **检查执行过程。** 跨会话搜索，查看工具调用和模型请求耗时，逐文件检查差异。开启浏览器操作并授权后，你可以在需要时接管标签页。[工作区](docs/desktop/workspace.md) · [设置与诊断](docs/desktop/settings.md)

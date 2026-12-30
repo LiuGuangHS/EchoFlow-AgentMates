@@ -7,9 +7,12 @@ import * as fs from 'node:fs/promises'
 import { execFileSync } from 'node:child_process'
 import * as path from 'node:path'
 import * as os from 'node:os'
+import type { ExpertiseSelection } from '../../shared/expertise.js'
 import type { SkillSlashCommand } from '../api/skills.js'
 import type { SessionTurnCheckpointPreview } from '../services/sessionRewindService.js'
 import { SessionService, sessionService } from '../services/sessionService.js'
+import { ProviderService } from '../services/providerService.js'
+import { clearFilesystemAccessRootsForTests, isWithinRegisteredFilesystemRoot } from '../services/filesystemAccessRoots.js'
 import { SessionStore } from '../../../adapters/common/session-store.js'
 import { observeSessionTurns } from '../services/sessionTurnEvents.js'
 import {
@@ -3611,6 +3614,389 @@ describe('SessionService', () => {
     )
   })
 
+  describe('session creation receipts', () => {
+    afterEach(clearFilesystemAccessRootsForTests)
+
+    async function post(
+      body: Record<string, unknown>,
+      recover = false,
+      context: import('../remoteBrowserPolicy.js').ApiRequestContext = {},
+    ) {
+      const { handleApiRequest } = await import('../router.js')
+      const url = new URL('http://localhost/api/sessions' + (recover ? '/recover-create' : ''))
+      const request = new Request(url, { method: 'POST', body: JSON.stringify(body) })
+      return handleApiRequest(request, url, context)
+    }
+
+    async function created(body: Record<string, unknown>) {
+      const response = await post(body)
+      expect(response.status).toBe(201)
+      return await response.json() as Awaited<ReturnType<SessionService['createSession']>>
+    }
+
+    it('reserves recover-create for the exact POST route before dispatching other session operations', async () => {
+      const { handleApiRequest } = await import('../router.js')
+      const endpoint = 'http://localhost/api/sessions/recover-create'
+      for (const method of ['GET', 'PUT', 'PATCH', 'DELETE']) {
+        const url = new URL(endpoint)
+        expect((await handleApiRequest(new Request(url, { method }), url)).status).toBe(405)
+      }
+      for (const suffix of ['/extra', '/expertise', '/archive', '/optimize-draft', '/messages/other', '/discard-placeholder']) {
+        const url = new URL(endpoint + suffix)
+        const req = new Request(url, { method: 'POST', body: JSON.stringify({ requestId: crypto.randomUUID() }) })
+        expect((await handleApiRequest(req, url)).status).toBe(404)
+      }
+      for (const suffix of ['/chat/status', '/workspace/browser', '/workspace/tree']) {
+        const url = new URL(endpoint + suffix)
+        expect((await handleApiRequest(new Request(url), url)).status).toBe(404)
+      }
+      expect(await fs.readdir(path.join(tmpDir, 'projects'))).toEqual([])
+    })
+
+    it('binds the ordered expertise selection to the launch and checks local access on recovery', async () => {
+      const local = { localTrustedRequest: true }
+      const expertise: ExpertiseSelection = { version: 1, ids: ['coding', 'writing'] }
+      const input = { requestId: crypto.randomUUID(), workDir: tmpDir, expertise }
+      const first = await post(input, false, local)
+      expect(first.status).toBe(201)
+      const result = await first.json() as { sessionId: string }
+      for (const recover of [false, true]) {
+        for (const selection of [undefined, { version: 1, ids: [] }, { version: 1, ids: ['writing', 'coding'] }]) {
+          expect((await post({ ...input, expertise: selection }, recover, local)).status).toBe(409)
+        }
+        for (const remote of [{ remoteBrowser: true }, { remoteDeviceId: 'paired' }, { deviceSignal: new AbortController().signal }]) {
+          expect((await post(input, recover, { ...local, ...remote })).status).toBe(403)
+        }
+      }
+      const recovered = await post(input, true, local)
+      expect(recovered.status).toBe(200)
+      expect(await recovered.json()).toEqual(result)
+      const info = await sessionService.getSessionLaunchInfo(result.sessionId)
+      expect(info?.expertise).toEqual(expertise)
+      expect(await fs.readdir(path.dirname(info!.filePath))).toEqual([result.sessionId + '.jsonl'])
+    })
+
+    it('binds LAN recovery to the current authorization but keeps pairing across listener restarts', async () => {
+      const input = { requestId: crypto.randomUUID(), workDir: tmpDir }
+      const authorization = new AbortController()
+      const lan = { remoteBrowser: true, deviceSignal: authorization.signal }
+      const first = await post(input, false, lan)
+      expect(first.status).toBe(201)
+      const device = { ...lan, remoteDeviceId: 'phone' }
+      const renewed = { ...lan, deviceSignal: new AbortController().signal }
+      for (const source of [device, renewed, { localTrustedRequest: true }, { ...lan, remoteBrowser: false }]) {
+        expect((await post(input, true, source)).status).toBe(409)
+      }
+      expect(await (await post(input, true, lan)).json()).toEqual(await first.json())
+      const pairedInput = { ...input, requestId: crypto.randomUUID() }
+      const paired = await post(pairedInput, false, device)
+      expect(paired.status).toBe(201)
+      authorization.abort()
+      expect((await post(input, true, lan)).status).toBe(401)
+      expect((await post(input, true, renewed)).status).toBe(409)
+      const restarted = { ...device, deviceSignal: renewed.deviceSignal }
+      const forged = { ...pairedInput, remoteDeviceId: device.remoteDeviceId, remoteBrowser: true }
+      expect((await post(forged, true, renewed)).status).toBe(409)
+      expect(await (await post(pairedInput, true, restarted)).json()).toEqual(await paired.json())
+    })
+
+    it('serializes duplicate creates and recovers the original worktree plan after a lost response', async () => {
+      const workDir = await createCleanGitRepo(tmpDir)
+      const requestId = crypto.randomUUID()
+      const repository = { branch: 'feature/rail', worktree: true }
+      const input = { workDir, requestId, repository }
+      const [first, duplicate] = await Promise.all([
+        created(input),
+        created({ ...input, requestId: requestId.toUpperCase(), repository: { worktree: true, branch: 'feature/rail' } }),
+      ])
+      expect(first.sessionId).not.toBe(requestId)
+      expect(duplicate).toEqual(first)
+      const recovered = await post(input, true)
+      expect(recovered.status).toBe(200)
+      expect(await recovered.json()).toEqual(first)
+      const info = await sessionService.getSessionLaunchInfo(first.sessionId)
+      expect(await fs.readdir(path.dirname(info!.filePath))).toEqual([first.sessionId + '.jsonl'])
+      expect(await fs.readFile(info!.filePath, 'utf8')).not.toContain(requestId)
+      expect(info?.repository).toMatchObject(repository)
+      await expect(fs.access(info!.repository!.worktreePath!)).rejects.toThrow()
+      expect(git(workDir, 'branch', '--show-current')).toBe('main\n')
+      expect(conversationService.hasSession(first.sessionId)).toBe(false)
+    })
+
+    it('keeps unkeyed creates independent and never adopts an old session by its ID', async () => {
+      const first = await created({ workDir: tmpDir })
+      const second = await created({ workDir: tmpDir })
+      expect(second.sessionId).not.toBe(first.sessionId)
+      const input = { workDir: tmpDir, requestId: first.sessionId }
+      expect((await post(input, true)).status).toBe(409)
+      const [keyed, duplicate] = await Promise.all([
+        created(input),
+        created({ ...input, requestId: input.requestId.toUpperCase() }),
+      ])
+      expect(duplicate).toEqual(keyed)
+      const other = await created({ workDir: tmpDir, requestId: crypto.randomUUID() })
+      expect(new Set([first.sessionId, second.sessionId, keyed.sessionId, other.sessionId]).size).toBe(4)
+    })
+
+    it('rejects invalid keys and recovery without a receipt before writing a placeholder', async () => {
+      for (const requestId of [null, 42, '', '../outside', 'aaaaaaaa-aaaa-1aaa-8aaa-aaaaaaaaaaaa', 'aaaaaaaa-aaaa-4aaa-7aaa-aaaaaaaaaaaa']) {
+        expect((await post({ workDir: tmpDir, requestId })).status).toBe(400)
+      }
+      expect((await post({ workDir: tmpDir }, true)).status).toBe(400)
+      expect((await post({ workDir: tmpDir, requestId: crypto.randomUUID() }, true)).status).toBe(409)
+      expect((await post({ workDir: tmpDir, requestId: crypto.randomUUID(), recoverOnly: false }, true)).status).toBe(409)
+      expect(await fs.readdir(path.join(tmpDir, 'projects'))).toEqual([])
+    })
+
+    it('rejects non-string keyed projects without falling back to home and keeps legacy home defaults', async () => {
+      const requestId = crypto.randomUUID()
+      for (const workDir of [false, 0, null, [], {}]) {
+        expect((await post({ requestId, workDir })).status).toBe(400)
+        expect((await post({ requestId, workDir }, true)).status).toBe(400)
+      }
+      expect(await fs.readdir(path.join(tmpDir, 'projects'))).toEqual([])
+      const home = await fs.realpath(os.homedir())
+      for (const workDir of [undefined, '']) {
+        expect((await created({ workDir })).workDir).toBe(home)
+        const input = { workDir, requestId: crypto.randomUUID() }
+        const first = await created(input)
+        expect(first.workDir).toBe(home)
+        expect(await (await post(input, true)).json()).toEqual(first)
+      }
+    })
+
+    it('requires the original writer even if the old transcript is still present', async () => {
+      const requestId = crypto.randomUUID()
+      const first = await service.createSession(tmpDir, undefined, undefined, 'standard', undefined, {
+        requestId, recoverOnly: false, mobileInstanceId: null, assertCurrent() {}, assertUnused() {},
+      })
+      const input = { requestId, workDir: tmpDir }
+      expect((await post(input, true)).status).toBe(409)
+      expect((await post(input)).status).toBe(409)
+      const file = await service.findSessionFile(first.sessionId)
+      expect(await fs.readdir(path.dirname(file!.filePath))).toEqual([first.sessionId + '.jsonl'])
+    })
+
+    for (const keyed of [false, true]) {
+      it(`defers both linked Git roots until session creation is authorized, keyed=${keyed}`, async () => {
+        const main = await createCleanGitRepo(tmpDir)
+        const linked = path.join(tmpDir, 'linked')
+        git(main, 'worktree', 'add', '--quiet', linked, 'feature/rail')
+        const workDir = path.join(linked, 'src')
+        await fs.mkdir(workDir)
+        const input = {
+          workDir, repository: { branch: 'feature/rail', worktree: keyed },
+          ...(keyed && { requestId: crypto.randomUUID() }),
+        }
+        const device = { remoteBrowser: true, remoteDeviceId: 'phone' }
+        const access = new AbortController()
+        clearFilesystemAccessRootsForTests()
+        try {
+          const revoked = await post(input, false, {
+            ...device, deviceSignal: access.signal,
+            isDeviceCurrent: () => {
+              // Revoke during the first asynchronous directory lookup.
+              queueMicrotask(() => access.abort())
+              return !access.signal.aborted
+            },
+          })
+          expect(revoked.status).toBe(401)
+          expect([workDir, main].map(isWithinRegisteredFilesystemRoot)).toEqual([false, false])
+          expect(await fs.readdir(path.join(tmpDir, 'projects'))).toEqual([])
+
+          const created = await post(input, false, device)
+          expect(created.status).toBe(201)
+          expect([workDir, main, linked].map(isWithinRegisteredFilesystemRoot)).toEqual([true, true, false])
+        } finally {
+          clearFilesystemAccessRootsForTests()
+        }
+      })
+
+      it(`checks authorization after creating the transcript directory and before writing, keyed=${keyed}`, async () => {
+        const { existsSync } = await import('node:fs')
+        const workDir = await fs.realpath(tmpDir)
+        const project = path.join(tmpDir, 'projects', sanitizePath(workDir))
+        const input = { workDir, ...(keyed && { requestId: crypto.randomUUID() }) }
+        const response = await post(input, false, { isDeviceCurrent: () => !existsSync(project) })
+        expect(response.status).toBe(401)
+        expect(isWithinRegisteredFilesystemRoot(workDir)).toBe(false)
+        expect(await fs.readdir(project)).toEqual([])
+        if (keyed) {
+          expect((await post(input, true)).status).toBe(409)
+          expect((await post(input)).status).toBe(201)
+        }
+      })
+    }
+
+    it('withholds an unkeyed creation response after authorization expires during the write', async () => {
+      const { existsSync, readdirSync } = await import('node:fs')
+      const workDir = await fs.realpath(tmpDir)
+      const project = path.join(tmpDir, 'projects', sanitizePath(workDir))
+      const response = await post({ workDir }, false, {
+        isDeviceCurrent: () => !existsSync(project) || readdirSync(project).length === 0,
+      })
+      expect(response.status).toBe(401)
+      expect(await fs.readdir(project)).toHaveLength(1)
+    })
+
+    it('keeps the committed receipt if access is revoked before the response', async () => {
+      const { existsSync, readdirSync } = await import('node:fs')
+      const workDir = await fs.realpath(tmpDir)
+      const project = path.join(tmpDir, 'projects', sanitizePath(workDir))
+      const input = { requestId: crypto.randomUUID(), workDir }
+      const response = await post(input, false, {
+        isDeviceCurrent: () => !existsSync(project) || readdirSync(project).length === 0,
+      })
+      expect(response.status).toBe(401)
+      const files = await fs.readdir(project)
+      expect(files).toHaveLength(1)
+      const recovered = await post(input, true)
+      expect(recovered.status).toBe(200)
+      expect(await recovered.json()).toMatchObject({ sessionId: path.basename(files[0]!, '.jsonl') })
+      expect(await fs.readdir(project)).toEqual(files)
+    })
+
+    it('refuses to recover across a project alias that has been redirected', async () => {
+      const workDir = path.join(tmpDir, 'current')
+      const input = { requestId: crypto.randomUUID(), workDir }
+      const first = await fs.mkdtemp(path.join(tmpDir, 'first-'))
+      const second = await fs.mkdtemp(path.join(tmpDir, 'second-'))
+      await fs.symlink(first, workDir, 'junction')
+      const original = await created(input)
+      await fs.unlink(workDir)
+      await fs.symlink(second, workDir, 'junction')
+      expect((await post(input, true)).status).toBe(409)
+      expect(await sessionService.getSessionWorkDir(original.sessionId)).toBe(await fs.realpath(first))
+    })
+
+    it('rejects changed launch options, a different device and revoked recovery without consuming the receipt', async () => {
+      const input = { requestId: crypto.randomUUID(), workDir: tmpDir, permissionMode: 'default' }
+      const context = { remoteBrowser: true, remoteDeviceId: 'phone-a' }
+      const first = await post(input, false, context)
+      expect(first.status).toBe(201)
+      for (const change of [
+        { workDir: path.dirname(tmpDir) }, { permissionMode: 'plan' }, { agentProfile: 'lean' },
+        { repository: { branch: 'main' } }, { repository: { worktree: true } },
+      ]) {
+        expect((await post({ ...input, ...change }, false, context)).status).toBe(409)
+        expect((await post({ ...input, ...change }, true, context)).status).toBe(409)
+      }
+      expect((await post(input, true, { ...context, remoteDeviceId: 'phone-b' })).status).toBe(409)
+      expect((await post(input, true, { ...context, isDeviceCurrent: () => false })).status).toBe(401)
+      const recovered = await post({ ...input, agentProfile: 'standard' }, true, context)
+      expect(await recovered.json()).toEqual(await first.json())
+    })
+
+    for (const memory of [false, true]) {
+      it(`recovers only unclaimed prewarm defaults, memory=${memory}`, async () => {
+        if (memory) {
+          await fs.writeFile(path.join(tmpDir, 'settings.json'), JSON.stringify({ cleanupPeriodDays: 0 }))
+          resetSettingsCache()
+        }
+        const input = { requestId: crypto.randomUUID(), workDir: tmpDir, agentProfile: 'lean' }
+        const first = await created(input)
+        await sessionService.appendSessionMetadata(first.sessionId, { workDir: first.workDir, runtimeModelId: 'mock' }, undefined, 'prewarm')
+        const recovered = await post(input, true)
+        expect(await recovered.json()).toEqual(first)
+        sessionService.claimPlaceholder(first.sessionId)
+        expect((await post(input, true)).status).toBe(409)
+        expect((await post(input)).status).toBe(409)
+        if (memory) expect(await fs.readdir(path.join(tmpDir, 'projects'))).toEqual([])
+      })
+    }
+
+    it('retains just a spent request key after claim, discard or deletion', async () => {
+      const requests = SessionService['creationRequests']
+      for (const action of ['claim', 'discard', 'delete']) {
+        const before = new Set(requests.keys())
+        const input = { requestId: crypto.randomUUID(), workDir: tmpDir }
+        const { sessionId } = await created(input)
+        const key = [...requests.keys()].find(candidate => !before.has(candidate))!
+        if (action === 'claim') sessionService.claimPlaceholder(sessionId)
+        if (action === 'discard') await sessionService.discardPlaceholder(sessionId, () => {})
+        if (action === 'delete') await sessionService.deleteSession(sessionId)
+        expect(requests.get(key)).toBeNull()
+        expect((await post(input, true)).status).toBe(409)
+        expect((await post(input)).status).toBe(409)
+      }
+    })
+
+    it('rejects duplicate creation and recovery while a session has a pending approval', async () => {
+      const input = { requestId: crypto.randomUUID(), workDir: tmpDir }
+      const first = await created(input)
+      const pending = spyOn(conversationService, 'getPendingPermissionRequests').mockImplementation(id =>
+        id === first.sessionId ? [{ requestId: 'approval', toolName: 'Read', input: {} }] : [],
+      )
+      try {
+        for (const recover of [false, true]) {
+          const result = await post(input, recover)
+          expect(result.status).toBe(409)
+          expect(await result.json()).toMatchObject({ error: 'SESSION_ACTIVE' })
+        }
+      } finally {
+        pending.mockRestore()
+      }
+      expect(await (await post(input, true)).json()).toEqual(first)
+    })
+
+    it('rejects occupied, archived, modified and discarded placeholders even on the original POST', async () => {
+      const input = { requestId: crypto.randomUUID(), workDir: tmpDir }
+      const { sessionId } = await created(input)
+      const busy = spyOn(conversationService, 'hasSession').mockReturnValue(true)
+      try {
+        expect((await post(input)).status).toBe(409)
+      } finally {
+        busy.mockRestore()
+      }
+      await sessionService.setSessionArchived(sessionId, true)
+      expect((await post(input, true)).status).toBe(409)
+      await sessionService.setSessionArchived(sessionId, false)
+      const { filePath } = (await sessionService.findSessionFile(sessionId))!
+      await fs.appendFile(filePath, JSON.stringify(makeUserEntry('first turn')) + '\n')
+      expect((await post(input)).status).toBe(409)
+      const unused = { ...input, requestId: crypto.randomUUID() }
+      const other = await created(unused)
+      await sessionService.discardPlaceholder(other.sessionId, () => {})
+      expect((await post(unused)).status).toBe(409)
+      expect(await fs.readdir(path.dirname(filePath))).toEqual([sessionId + '.jsonl'])
+    })
+
+    it('never creates a mobile project on an unknown recovery or on reuse with a changed project', async () => {
+      const previousRoot = process.env.CLAUDE_APP_ROOT
+      const root = await fs.realpath(tmpDir)
+      const projects = path.join(root, 'project')
+      await fs.mkdir(projects)
+      const instance = crypto.randomUUID()
+      const mobile = spyOn(await import('../../utils/desktopBundledCli.js'), 'mobileInstanceId').mockReturnValue(instance)
+      process.env.CLAUDE_APP_ROOT = root
+      try {
+        const input = { requestId: crypto.randomUUID(), workDir: path.join(projects, 'first') }
+        expect((await post(input, true)).status).toBe(409)
+        expect(await fs.readdir(projects)).toEqual([])
+        const first = await created(input)
+        expect(first.workDir).toBe(input.workDir)
+        mobile.mockReturnValue(crypto.randomUUID())
+        expect((await post({ ...input, mobileInstanceId: instance }, true)).status).toBe(409)
+        mobile.mockReturnValue(null)
+        expect((await post(input, true)).status).toBe(409)
+        mobile.mockReturnValue(instance)
+        const recovered = await post(input, true)
+        expect(recovered.status).toBe(200)
+        expect(await recovered.json()).toEqual(first)
+        expect((await post({ ...input, workDir: path.join(projects, 'second') })).status).toBe(409)
+        expect((await post({ ...input, repository: { worktree: true } })).status).toBe(400)
+        expect(await fs.readdir(projects)).toEqual(['first'])
+        await fs.rmdir(input.workDir)
+        expect((await post(input, true)).status).toBe(409)
+        expect(await fs.readdir(projects)).toEqual([])
+      } finally {
+        mobile.mockRestore()
+        if (previousRoot === undefined) delete process.env.CLAUDE_APP_ROOT
+        else process.env.CLAUDE_APP_ROOT = previousRoot
+      }
+    })
+  })
+
   // --------------------------------------------------------------------------
   // deleteSession
   // --------------------------------------------------------------------------
@@ -4735,6 +5121,111 @@ describe('Sessions API', () => {
       totalInputTokens: 1_000_000,
       totalOutputTokens: 1_000_000,
       totalCacheReadInputTokens: 1_000_000,
+    })
+  })
+
+  it.each([
+    { route: 100_000, leaf: 1_000_000 },
+    { route: 1_000_000, leaf: 100_000 },
+    { route: undefined, leaf: 250_000 },
+  ])('gateway route window $route survives cold inspection when the reply names its backend', async ({ route, leaf }) => {
+    const sessionId = crypto.randomUUID()
+    const runtimeModelId = route === 1_000_000 ? 'group/work[1m]' : 'group/work'
+    const backend = 'gateway/selected-backend'
+    const providers = new ProviderService()
+    const provider = await providers.addProvider({
+      presetId: 'magpie', name: 'Offline catalog', apiKey: '', baseUrl, apiFormat: 'anthropic',
+      models: { main: runtimeModelId, haiku: runtimeModelId, sonnet: runtimeModelId, opus: runtimeModelId },
+      modelContextWindows: {
+        ...(route && { 'group/work': route }),
+        work: 32_000,
+        [backend]: leaf,
+        advisor: 64_000,
+      },
+    })
+    const userId = crypto.randomUUID()
+    const file = await writeSessionFile(sanitizePath(tmpDir), sessionId, [
+      { ...makeSessionMetaEntry(tmpDir), sessionId, runtimeProviderId: provider.id, runtimeModelId },
+      { ...makeUserEntry('hello', userId), cwd: tmpDir, sessionId },
+      {
+        type: 'assistant', sessionId, cwd: tmpDir, uuid: crypto.randomUUID(), parentUuid: userId,
+        timestamp: '2026-01-01T00:00:01.000Z',
+        message: {
+          id: 'msg-reply', role: 'assistant', model: backend, content: [{ type: 'text', text: 'hello' }],
+          usage: {
+            input_tokens: 79_990, output_tokens: 10, cost_usd: 0.5,
+            iterations: [{ type: 'advisor_message', model: 'advisor', input_tokens: 40, cost_usd: 0.1 }],
+          },
+        },
+      },
+    ])
+    const endpoint = `${baseUrl}/api/sessions/${sessionId}/inspection`
+    async function checkWindow(expected: number) {
+      const inspection = await fetch(endpoint)
+      expect(inspection.status).toBe(200)
+      expect(await inspection.json()).toMatchObject({
+        active: false,
+        contextEstimate: { rawMaxTokens: expected, totalTokens: 80_000, percentage: Math.round(8_000_000 / expected) },
+        usage: { models: [
+          { model: backend, reportedCosts: { USD: 0.5 } },
+          { model: 'advisor', contextWindow: 64_000, reportedCosts: { USD: 0.1 } },
+        ] },
+      })
+      const status = await fetch(endpoint + '?statusOnly=1')
+      expect(await status.json()).toMatchObject({ status: { contextWindow: expected } })
+    }
+    await checkWindow(route ?? leaf)
+    await providers.updateProvider(provider.id, { autoCompactWindow: 90_000 })
+    await checkWindow(90_000)
+    await providers.updateProvider(provider.id, { autoCompactWindow: null })
+    await fs.appendFile(file, JSON.stringify({
+      ...makeSessionMetaEntry(tmpDir), sessionId, runtimeProviderId: provider.id, runtimeModelId: backend,
+    }) + '\n')
+    await checkWindow(leaf)
+  })
+
+  it('reconciles a late reported cost once per request on cold inspection including zero and forked blocks', async () => {
+    const workDir = await fs.mkdtemp(path.join(tmpDir, 'api-session-receipts-'))
+    const sessionId = crypto.randomUUID()
+    const block = (model: string, requestId: string, usage: object) => ({
+      type: 'assistant', requestId, uuid: crypto.randomUUID(), sessionId, cwd: workDir,
+      message: { model, id: 'reused', role: 'assistant', content: [{ type: 'text', text: 'block' }], usage },
+    })
+    const file = await writeSessionFile('-tmp-api-session-receipts', sessionId, [
+      makeSessionMetaEntry(workDir), makeUserEntry('go', crypto.randomUUID()),
+      block('claude-sonnet-4-6', 'one', { input_tokens: 1_000_000, output_tokens: 5 }),
+      block('claude-sonnet-4-6', 'one', { cost_usd: 0.25 }),
+      block('claude-sonnet-4-6', 'one', { cost_usd: 0.25, output_tokens: 7 }),
+      block('vendor-model', 'two', { input_tokens: 100 }),
+      block('vendor-model', 'two', { cost: { amount: 2, currency: 'JPY' } }),
+      block('free-model', 'three', { cost_usd: 0 }),
+      { ...block('unpriced-model', 'four', { cost_usd: 50, output_tokens: 900 }),
+        forkedFrom: { sessionId: crypto.randomUUID(), messageUuid: crypto.randomUUID() } },
+    ])
+    const read = async () => {
+      const res = await fetch(`${baseUrl}/api/sessions/${sessionId}/inspection?includeContext=0`)
+      expect(res.status).toBe(200)
+      return (await res.json() as { usage: unknown }).usage
+    }
+    expect(await read()).toMatchObject({
+      source: 'transcript', totalInputTokens: 1_000_100, totalOutputTokens: 7,
+      costKind: 'reported', hasUnknownModelCost: false, costDisplay: '0.25 USD + 2 JPY',
+      models: [
+        { model: 'claude-sonnet-4-6', costKind: 'reported', costUSD: 0.25, costDisplay: '0.25 USD' },
+        { model: 'vendor-model', costKind: 'reported', costDisplay: '2 JPY' },
+        { model: 'free-model', costKind: 'reported', costDisplay: '0 USD' },
+      ],
+    })
+    const unknown = block('vendor-model', 'five', { input_tokens: 5, cost: 4 })
+    await fs.appendFile(file, JSON.stringify(unknown) + '\n')
+    expect(await read()).toMatchObject({
+      hasUnknownModelCost: true, costDisplay: 'n/a', totalInputTokens: 1_000_105,
+      models: [{ costDisplay: '0.25 USD' }, { costDisplay: 'n/a' }, { costDisplay: '0 USD' }],
+    })
+    const late = block('vendor-model', 'five', { cost: 0.75, currency: 'USD' })
+    await fs.appendFile(file, JSON.stringify(late) + '\n')
+    expect(await read()).toMatchObject({
+      hasUnknownModelCost: false, costKind: 'reported', costDisplay: '1 USD + 2 JPY',
     })
   })
 

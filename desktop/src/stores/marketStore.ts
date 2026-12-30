@@ -52,6 +52,11 @@ export function classifyInstallError(error: unknown): InstallError {
   return { kind: 'generic', message }
 }
 
+type FileRead = {
+  id: string
+  revision: string | NormalizedSkillDetail | undefined
+}
+
 type MarketStore = {
   items: NormalizedSkill[]
   nextCursor: string | null
@@ -101,7 +106,7 @@ type MarketStore = {
   detailCache: Map<string, NormalizedSkillDetail>
 
   activeFilePath: string | null
-  fileCache: Map<string, MarketFileContent>
+  fileCache: Map<string, FileRead & { file: MarketFileContent }>
 
   installingIds: Set<string>
   installError: (InstallError & { id: string; owner?: string }) | null
@@ -134,6 +139,7 @@ type MarketStore = {
 
 let searchDebounceTimer: ReturnType<typeof setTimeout> | null = null
 let listRequestSeq = 0
+const pendingFileReads = new Map<string, FileRead>()
 
 function listParams(state: MarketStore) {
   const catalog = state.scope === 'catalog'
@@ -183,8 +189,13 @@ export function sameMarketRelease(skill: NormalizedSkill, detail: NormalizedSkil
   )
 }
 
-function withoutSkillFiles(cache: Map<string, MarketFileContent>, id: string) {
-  return new Map([...cache].filter(([key]) => !key.startsWith(id + '@') && !key.startsWith(id + ':')))
+function invalidateSkillFiles(cache: MarketStore['fileCache'], id: string) {
+  // An installation change invalidates every publisher of this skill, even
+  // when the server review stays the same and a file read is still pending.
+  for (const [key, read] of pendingFileReads) {
+    if (read.id === id) pendingFileReads.delete(key)
+  }
+  return new Map([...cache].filter(([, entry]) => entry.id !== id))
 }
 
 function scanStatus(skill: NormalizedSkill): SecurityStatus {
@@ -234,6 +245,51 @@ function currentDetail(state: MarketStore, key: string) {
   return state.detailCache.get(key)
 }
 
+function displayedDetail(state: MarketStore, detail: NormalizedSkillDetail) {
+  // Reviewed releases remount the preview by reviewId. A legacy detail can
+  // change without a version change, including when served from detailCache.
+  return {
+    detail,
+    selectedOwner: marketOwnerOf(detail) ?? null,
+    isDetailLoading: false,
+    detailError: null,
+    fetchFileContent: !detail.reviewId && state.detail !== detail ? createFileReader() : state.fetchFileContent,
+  }
+}
+
+function fileRevision(state: MarketStore, identity: string) {
+  const detail = currentDetail(state, identity)
+  return detail?.reviewId || detail
+}
+
+function createFileReader(): MarketStore['fetchFileContent'] {
+  return async (id, path, owner) => {
+    const state = useMarketStore.getState()
+    const identity = marketSkillKey(id, owner)
+    const revision = fileRevision(state, identity)
+    const key = JSON.stringify([identity, path])
+    const cached = state.fileCache.get(key)
+    if (cached && cached.revision === revision) return cached.file
+
+    const [source, ...slugParts] = id.split(':')
+    const request = { id, revision }
+    pendingFileReads.set(key, request)
+    try {
+      const { file } = await marketApi.fileContent(source as MarketSource, slugParts.join(':'), path, owner || undefined)
+      const current = useMarketStore.getState()
+      if (pendingFileReads.get(key) === request && current.fetchFileContent === state.fetchFileContent &&
+          fileRevision(current, identity) === revision) {
+        const fileCache = new Map(current.fileCache)
+        fileCache.set(key, { ...request, file })
+        useMarketStore.setState({ fileCache })
+      }
+      return file
+    } finally {
+      if (pendingFileReads.get(key) === request) pendingFileReads.delete(key)
+    }
+  }
+}
+
 export function canUninstallMarketSkill(skill: NormalizedSkill): boolean {
   const info = skill.installedInfo
   if (skill.installState !== 'installed' || !info?.dirName || !info.uninstallToken) return false
@@ -269,7 +325,7 @@ function mergeSkillUpdate(
     })
   const patch: Partial<MarketStore> = {
     items,
-    fileCache: withoutSkillFiles(state.fileCache, updated.id),
+    fileCache: invalidateSkillFiles(state.fileCache, updated.id),
     detail: state.detail && patchInstallation(state.detail),
   }
   let cache: Map<string, NormalizedSkillDetail> | null = null
@@ -309,7 +365,7 @@ export function mergeMarketRemoval(
     detail: state.detail && reset(state.detail),
     detailCache: new Map([...state.detailCache].filter(([, cached]) =>
       cached.id !== id || (cached === state.detail && cached.installState === 'installable' && marketOwnerOf(cached) !== owner))),
-    fileCache: withoutSkillFiles(state.fileCache, id),
+    fileCache: invalidateSkillFiles(state.fileCache, id),
   }
 }
 
@@ -471,8 +527,7 @@ export const useMarketStore = create<MarketStore>((set, get) => ({
       (refresh === false && cached?.installState === 'not-installable')
     if (!refresh && reusable && cached.id === id && (!selectedOwner || marketOwnerOf(cached) === selectedOwner) &&
         (!card || sameMarketRelease(card, cached))) {
-      set({ ...selection, detailRequestId: get().detailRequestId + 1, detail: cached,
-        selectedOwner: marketOwnerOf(cached) ?? null, isDetailLoading: false })
+      set({ ...selection, detailRequestId: get().detailRequestId + 1, ...displayedDetail(get(), cached) })
       return
     }
     set({ ...selection, selectedOwner, detail: null, isDetailLoading: true })
@@ -499,10 +554,9 @@ export const useMarketStore = create<MarketStore>((set, get) => ({
         set({ detail: null, isDetailLoading: false })
         return
       }
-      const resolvedOwner = marketOwnerOf(detail)
       const cache = new Map(get().detailCache)
       cache.set(marketSkillKey(id, owner), detail)
-      set({ detail, selectedOwner: resolvedOwner ?? null, detailCache: cache, isDetailLoading: false, detailError: null })
+      set({ ...displayedDetail(get(), detail), detailCache: cache })
     } catch (err) {
       if (!isCurrent()) return
       set({
@@ -512,19 +566,7 @@ export const useMarketStore = create<MarketStore>((set, get) => ({
     }
   },
 
-  fetchFileContent: async (id, path, owner) => {
-    const identity = marketSkillKey(id, owner)
-    const key = `${identity}:${currentDetail(get(), identity)?.reviewId ?? ''}:${path}`
-    const cached = get().fileCache.get(key)
-    if (cached) return cached
-    const [source, ...slugParts] = id.split(':')
-    const slug = slugParts.join(':')
-    const { file } = await marketApi.fileContent(source as MarketSource, slug, path, owner || undefined)
-    const cache = new Map(get().fileCache)
-    cache.set(key, file)
-    set({ fileCache: cache })
-    return file
-  },
+  fetchFileContent: createFileReader(),
 
   install: async (id, owner, review) => {
     const { installingIds } = get()

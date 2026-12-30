@@ -38,7 +38,8 @@ vi.mock('../../api/sessions', async (importOriginal) => {
   }
 })
 
-import { ContextUsageIndicator, type ContextUsageIndicatorHandle } from './ContextUsageIndicator'
+import { ContextUsageIndicator, sessionUsageCost, type ContextUsageIndicatorHandle } from './ContextUsageIndicator'
+import { t } from '@/i18n'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { useContextUsageStore } from '@/stores/contextUsageStore'
 
@@ -1171,6 +1172,70 @@ describe('ContextUsageIndicator session usage', () => {
     expect(screen.getByText('Estimated cost')).toBeVisible()
     expect(screen.getByTestId('session-cost')).toHaveTextContent('$1.23')
     expect(sessionsApiMock.getSessionUsage).toHaveBeenCalledWith('session-1', expect.anything())
+  })
+
+  const noTokens = { totalInputTokens: 0, totalOutputTokens: 0, totalCacheReadInputTokens: 0 }
+
+  it.each([
+    {
+      source: 'current_process', costKind: 'reported', costDisplay: '0.000007 USD', label: '服务商回报费用',
+      counters: noTokens,
+    },
+    {
+      source: 'transcript', costKind: 'mixed', costDisplay: '0.14 CAD + ~$0.0002', label: '费用含估算',
+      counters: {},
+    },
+    {
+      source: 'transcript', costKind: 'reported', costDisplay: '0 CHF', label: '服务商回报费用',
+      counters: { ...noTokens, totalCostUSD: 0 },
+    },
+  ])('session cost provenance: shows $costKind totals from $source verbatim', async ({
+    source, costKind, costDisplay, label, counters,
+  }) => {
+    useSettingsStore.setState({ locale: 'zh' })
+    const active = source === 'current_process'
+    if (!active) sessionsApiMock.getInspection.mockResolvedValue({ active, status: baseInspection.status })
+    const inspection = {
+      active, status: baseInspection.status,
+      usage: { ...baseUsage, ...counters, source, costKind, costDisplay },
+    }
+    sessionsApiMock.getSessionUsage.mockResolvedValue(inspection)
+    render(<ContextUsageIndicator sessionId="session-1" chatState="idle" messageCount={1} />)
+    fireEvent.click(screen.getByTestId('context-usage-indicator'))
+
+    expect(await screen.findByTestId('session-cost')).toHaveTextContent(costDisplay)
+    expect(screen.getByText(label)).toBeVisible()
+    expect(screen.queryByText('估算成本')).not.toBeInTheDocument()
+  })
+
+  it('session cost provenance: treats a missing transcript price as unknown', async () => {
+    sessionsApiMock.getSessionUsage.mockResolvedValue(usageInspection({
+      ...baseUsage, source: 'transcript', costDisplay: ' N/A ',
+    }))
+    render(<ContextUsageIndicator sessionId="session-1" chatState="idle" messageCount={1} />)
+    fireEvent.click(screen.getByTestId('context-usage-indicator'))
+
+    expect(await screen.findByTestId('session-cost')).toHaveTextContent('Unknown')
+    expect(screen.queryByText('Estimated cost')).not.toBeInTheDocument()
+  })
+
+  it.each([
+    { hasUnknownModelCost: true, costDisplay: '$99.00' },
+    { hasUnknownModelCost: false, costDisplay: ' n/a ' },
+  ])('session cost provenance: only shows marked model prices for an unreliable total ($costDisplay)', pricing => {
+    const usage = { ...baseUsage, ...pricing }
+    const model = {
+      model: 'legacy', displayName: 'Legacy', inputTokens: 1, outputTokens: 0,
+      cacheReadInputTokens: 0, cacheCreationInputTokens: 0, webSearchRequests: 0,
+      contextWindow: 0, maxOutputTokens: 0, costUSD: 0.0002, costDisplay: '$0.0002',
+    }
+    expect(sessionUsageCost(usage, t)).toBeUndefined()
+    expect(sessionUsageCost(usage, t, model)).toBeUndefined()
+    expect(sessionUsageCost(usage, t, { ...model, costKind: 'estimate', costDisplay: 'n/a' })).toBeUndefined()
+    expect(sessionUsageCost(usage, t, { ...model, costKind: 'estimate' }))
+      .toMatchObject({ kind: 'estimate', value: '$0.0002' })
+    expect(sessionUsageCost(usage, t, { ...model, costKind: 'reported', costUSD: 0, costDisplay: '0 CHF' }))
+      .toMatchObject({ kind: 'reported', value: '0 CHF' })
   })
 
   it.each([

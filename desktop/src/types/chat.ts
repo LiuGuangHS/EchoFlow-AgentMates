@@ -1,3 +1,4 @@
+import type { ExpertiseSelection } from '../../../src/shared/expertise'
 import type { ClientMessage as WireClientMessage, ServerMessage as WireServerMessage } from '../../../src/server/ws/events'
 import type { ScheduledTaskTrigger } from './task'
 import type { PermissionMode } from './settings'
@@ -12,10 +13,11 @@ export type { StopTarget } from '../../../src/server/ws/events'
 export type ClientMessage =
   | { type: 'prewarm_session' }
   | { type: 'sync_state' }
-  | { type: 'user_message'; content: string; clientMessageId?: string; nativeMessageUuid?: string; guideId?: string; attachmentRequestId?: string; ultracode?: boolean; attachments?: AttachmentRef[]; sessionReferences?: Array<{ sessionId: string }> }
+  | { type: 'user_message'; content: string; clientMessageId?: string; expertise?: ExpertiseSelection; nativeMessageUuid?: string; guideId?: string; attachmentRequestId?: string; ultracode?: boolean; attachments?: AttachmentRef[]; sessionReferences?: Array<{ sessionId: string }> }
   | {
       type: 'permission_response'
       requestId: string
+      requestInstanceId?: string
       allowed: boolean
       rule?: string
       updatedInput?: Record<string, unknown>
@@ -37,7 +39,7 @@ export type ClientMessage =
   | Extract<WireClientMessage, { type: 'open_native_agent' | 'get_native_delivery' }>
   | Extract<WireClientMessage, { type: 'open_antigravity' | 'set_antigravity_config' }>
   | Extract<WireClientMessage, { type: 'stop_generation' }>
-  | { type: 'ask_user_question_activity'; requestId: string }
+  | Extract<WireClientMessage, { type: 'ask_user_question_activity' }>
   | { type: 'stop_background_task'; taskId: string }
   | { type: 'ping' }
 
@@ -115,12 +117,7 @@ export type ServerMessage =
       requestId: string
       request: ComputerUsePermissionRequest
     }
-  | {
-      type: 'permission_resolved'
-      requestId: string
-      permissionType: 'tool' | 'computer_use'
-      allowed?: boolean
-    }
+  | Extract<WireServerMessage, { type: 'permission_resolved' }>
   | {
       type: 'permission_requests_snapshot'
       // Legacy servers can omit one category; absence is not an empty set.
@@ -128,7 +125,7 @@ export type ServerMessage =
       computerUseRequestIds?: string[]
       turnActive: boolean
     }
-  | { type: 'user_message_replay'; messageUuid?: string; guideId?: string; attachmentRequestId?: string; content: string; scheduledTask?: ScheduledTaskTrigger; sessionReferences?: Array<{ sessionId: string }>; collaboration?: { sourceSessionId: string; messageId?: string } }
+  | { type: 'user_message_replay'; messageUuid?: string; expertise?: ExpertiseSelection; guideId?: string; attachmentRequestId?: string; content: string; scheduledTask?: ScheduledTaskTrigger; sessionReferences?: Array<{ sessionId: string }>; collaboration?: { sourceSessionId: string; messageId?: string } }
   | { type: 'message_complete'; usage: TokenUsage; usageScope?: 'turn' | 'unavailable'; timing?: TurnTiming; scheduledTask?: ScheduledTaskTrigger; fastModeStatus?: import('../../../src/shared/runtimeModes').FastModeStatus }
   /** `complete` marks a whole thinking block; without it `text` is a stream fragment. */
   | { type: 'thinking'; text: string; complete?: boolean }
@@ -177,6 +174,39 @@ export type ServerMessage =
   /** Predicted next user prompt for the composer; sent after a turn ends. */
   | { type: 'prompt_suggestion'; suggestion: string }
   | { type: 'theme_preview'; draft: import('@/api/themes').ThemeManifest | null }
+
+type ErrorFrame = Extract<ServerMessage, { type: 'error' }>
+
+// Startup diagnostics describe whether retrying would help. Even a permanent
+// startup error precedes delivery. Admission errors require the pre-dispatch flag.
+const CLI_INPUT_REFUSALS = new Set([
+  'RUNTIME_BUSY', 'CLI_NOT_RUNNING', 'CLI_START_FAILED', 'CLI_SPAWN_FAILED', 'CLI_AUTH_REQUIRED',
+  'CLI_SESSION_CONFLICT', 'WORKDIR_INVALID', 'SESSION_DELETED', 'SESSION_ENGINE_UNAVAILABLE', 'LEAN_CAPABILITY_UNAVAILABLE',
+])
+const CLI_ADMISSION_REFUSALS = new Set([
+  'MIGRATION_IN_PROGRESS', 'SESSION_ADMISSION_CHANGED', 'SESSION_WORKER_CAPACITY', 'CONFLICT', 'USER_TURN_FAILED',
+])
+
+export function isClientMessageId(value: unknown): value is string {
+  return typeof value === 'string' && /^[\w-]{1,128}$/.test(value)
+}
+
+function hasOtherErrorTarget(message: ErrorFrame): boolean {
+  return message.replyAnchor !== undefined || message.guideId !== undefined || message.requestId !== undefined ||
+    message.requestInstanceId !== undefined || message.permissionType !== undefined || message.approvalOutcome !== undefined ||
+    message.attachmentAttemptId !== undefined || 'attachmentRequestId' in message || 'nativeMessageUuid' in message
+}
+
+export function isCliInputRefusal(message: ErrorFrame): boolean {
+  return isClientMessageId(message.clientMessageId) && !hasOtherErrorTarget(message) &&
+    typeof message.message === 'string' && (message.retryable === undefined || typeof message.retryable === 'boolean') &&
+    (CLI_INPUT_REFUSALS.has(message.code) || (message.retryable === true && CLI_ADMISSION_REFUSALS.has(message.code)))
+}
+
+export function isStopError(message: ErrorFrame): boolean {
+  return (message.code === 'STOP_TARGET_CHANGED' || message.code === 'MIGRATION_IN_PROGRESS') &&
+    message.clientMessageId === undefined && !hasOtherErrorTarget(message)
+}
 
 export type CompactProgress = {
   /** Cumulative summary characters for the current compaction attempt; restarts from 0 on a CLI retry. */
@@ -369,7 +399,7 @@ export type UIMessage =
    * the user's own prompt render identically, which is what flattened the
    * member transcript.
    */
-  | { id: string; type: 'user_text'; content: string; scheduledTask?: ScheduledTaskTrigger; sessionReferences?: Array<{ sessionId: string }>; collaboration?: { sourceSessionId: string; messageId?: string }; modelContent?: string; transcriptMessageId?: string; timestamp: number; attachments?: UIAttachment[]; pending?: boolean; optimisticQueued?: boolean; awaitingReplay?: boolean; teammateFrom?: string }
+  | { id: string; type: 'user_text'; content: string; expertise?: ExpertiseSelection; scheduledTask?: ScheduledTaskTrigger; sessionReferences?: Array<{ sessionId: string }>; collaboration?: { sourceSessionId: string; messageId?: string }; modelContent?: string; transcriptMessageId?: string; timestamp: number; attachments?: UIAttachment[]; pending?: boolean; optimisticQueued?: boolean; awaitingReplay?: boolean; teammateFrom?: string }
   | { id: string; type: 'assistant_text'; content: string; transcriptMessageId?: string; timestamp: number; model?: string }
   | { id: string; type: 'thinking'; content: string; timestamp: number }
   | {
@@ -379,6 +409,7 @@ export type UIMessage =
       toolUseId: string
       /** A forwarded question can share a tool id with another worker. */
       permissionRequestId?: string
+      requestInstanceId?: string
       agentId?: string
       displayName?: string
       originalToolUseId?: string
@@ -441,6 +472,7 @@ export type UIMessage =
       id: string
       type: 'permission_request'
       requestId: string
+      requestInstanceId?: string
       agentId?: string
       toolName: string
       toolUseId?: string

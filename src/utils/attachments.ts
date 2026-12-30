@@ -80,21 +80,8 @@ import uniqBy from 'lodash-es/uniqBy.js'
 import { getProjectRoot } from '../bootstrap/state.js'
 import { formatCommandsWithinBudget } from '../tools/SkillTool/prompt.js'
 import { getContextWindowForModel } from './context.js'
-import type { DiscoverySignal } from '../services/skillSearch/signals.js'
-// Conditional require for DCE. All skill-search string literals that would
-// otherwise leak into external builds live inside these modules. The only
-// surfaces in THIS file are: the maybe() call (gated via spread below) and
-// the skill_listing suppression check (uses the same skillSearchModules null
-// check). The type-only DiscoverySignal import above is erased at compile time.
+import { getSkillSearch } from '../services/skillSearch/runtime.js'
 /* eslint-disable @typescript-eslint/no-require-imports */
-const skillSearchModules = feature('EXPERIMENTAL_SKILL_SEARCH')
-  ? {
-      featureCheck:
-        require('../services/skillSearch/featureCheck.js') as typeof import('../services/skillSearch/featureCheck.js'),
-      prefetch:
-        require('../services/skillSearch/prefetch.js') as typeof import('../services/skillSearch/prefetch.js'),
-    }
-  : null
 const autoModeStateModule = feature('TRANSCRIPT_CLASSIFIER')
   ? (require('./permissions/autoModeState.js') as typeof import('./permissions/autoModeState.js'))
   : null
@@ -538,7 +525,8 @@ export type Attachment =
   | {
       type: 'skill_discovery'
       skills: { name: string; description: string; shortId?: string }[]
-      signal: DiscoverySignal
+      // Retain discovery labels from transcripts written by other builds.
+      signal: string
       source: 'native' | 'aki' | 'both'
     }
   | {
@@ -785,6 +773,7 @@ export async function getAttachments(
 
   const isMainThread = !toolUseContext.agentId
 
+  const discovery = input && !options?.skipSkillDiscovery ? getSkillSearch() : null
   // Attachments which are added in response to on user input
   const userInputAttachments = input
     ? [
@@ -814,12 +803,10 @@ export async function getAttachments(
         // but that content is NOT user intent and must not trigger discovery.
         // Without this gate, a 110KB SKILL.md fires ~3.3s of chunked AKI
         // queries on every skill invocation (session 13a9afae).
-        ...(feature('EXPERIMENTAL_SKILL_SEARCH') &&
-        skillSearchModules &&
-        !options?.skipSkillDiscovery
+        ...(feature('EXPERIMENTAL_SKILL_SEARCH') && discovery
           ? [
               maybe('skill_discovery', () =>
-                skillSearchModules.prefetch.getTurnZeroSkillDiscovery(
+                discovery.getTurnZeroSkillDiscovery(
                   input,
                   messages ?? [],
                   context,
@@ -1497,10 +1484,17 @@ export function getDateChangeAttachments(
   // the /dream skill (1–5am local) finds it even if no compaction fires
   // today. Fire-and-forget; writeSessionTranscriptSegment buckets by
   // message timestamp so a multi-day gap flushes each day correctly.
-  if (feature('KAIROS')) {
-    if (getKairosActive() && messages !== undefined) {
-      sessionTranscriptModule?.flushOnDateChange(messages, currentDate)
+  if (feature('KAIROS') && getKairosActive() && messages !== undefined && sessionTranscriptModule) {
+    // Keep the date announcement independent of the optional writer, even
+    // when it throws synchronously after the new date was recorded.
+    type Transcript = { __stubMissing: true } | {
+      flushOnDateChange(messages: Message[], currentDate: string): void | Promise<void>
     }
+    const flush = async (transcript: Transcript) => {
+      if ('__stubMissing' in transcript || typeof transcript.flushOnDateChange !== 'function') return
+      await transcript.flushOnDateChange(messages, currentDate)
+    }
+    void flush(sessionTranscriptModule).catch(logError)
   }
 
   return [{ type: 'date_change', newDate: currentDate }]
@@ -2858,10 +2852,7 @@ async function getSkillListingAttachments(
   // MCP are small and intent-signaled; user/project/plugin skills go through
   // discovery. feature() first for DCE — the property-access string leaks
   // otherwise even with ?. on null.
-  if (
-    feature('EXPERIMENTAL_SKILL_SEARCH') &&
-    skillSearchModules?.featureCheck.isSkillSearchEnabled()
-  ) {
+  if (feature('EXPERIMENTAL_SKILL_SEARCH') && getSkillSearch()) {
     allCommands = filterToBundledAndMcp(allCommands)
   }
 

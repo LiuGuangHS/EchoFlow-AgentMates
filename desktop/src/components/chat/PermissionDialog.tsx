@@ -41,6 +41,7 @@ import {
 type Props = {
   sessionId?: string | null
   requestId: string
+  requestInstanceId?: string
   toolName: string
   input: unknown
   description?: string
@@ -128,13 +129,21 @@ function renderPermissionPreview(toolName: string, input: unknown) {
   return null
 }
 
-export function PermissionDialog({ sessionId, requestId, toolName, input, description, displayName, agentId, markerWhenPending = false }: Props) {
+export function PermissionDialog({
+  sessionId, requestId, requestInstanceId, toolName, input: rowInput, description: rowDescription,
+  displayName, agentId, markerWhenPending = false,
+}: Props) {
   const respondToPermission = useChatStore((s) => s.respondToPermission)
   const activeTabId = useTabStore((s) => s.activeTabId)
   const targetSessionId = sessionId ?? activeTabId
-  const pendingPermission = useChatStore((s) => targetSessionId
-    ? getPendingPermission(s.sessions[targetSessionId], requestId)
-    : undefined)
+  const pendingPermission = useChatStore((s) => {
+    const pending = targetSessionId ? getPendingPermission(s.sessions[targetSessionId], requestId) : undefined
+    if (!pending || pending.toolName !== toolName) return undefined
+    return requestInstanceId && requestInstanceId !== pending.requestInstanceId ? undefined : pending
+  })
+  const approvalKey = JSON.stringify([targetSessionId, requestId, requestInstanceId ?? pendingPermission?.requestInstanceId])
+  const input = pendingPermission?.requestInstanceId ? pendingPermission.input : rowInput
+  const description = pendingPermission?.requestInstanceId ? pendingPermission.description : rowDescription
   const t = useTranslation()
   const isPending = Boolean(pendingPermission)
   const [showRaw, setShowRaw] = useState(false)
@@ -145,7 +154,7 @@ export function PermissionDialog({ sessionId, requestId, toolName, input, descri
   if (isExitPlanModeTool(toolName)) {
     return (
       <ExitPlanModePermissionDialog
-        key={JSON.stringify([targetSessionId, requestId])}
+        key={approvalKey}
         actor={permissionSource(source)}
         canDecide={canDecide}
         sessionId={targetSessionId}
@@ -189,6 +198,7 @@ export function PermissionDialog({ sessionId, requestId, toolName, input, descri
 
   return (
     <PendingApproval
+      key={approvalKey}
       icon={ToolIcon}
       title={title}
       label={`${title}: ${permissionContext}`}

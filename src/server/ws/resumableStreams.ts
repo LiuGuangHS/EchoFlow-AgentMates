@@ -132,9 +132,14 @@ export function createResumableSocketHandler<T extends InnerHandler>(inner: T, o
   const streams = new Map<string, Stream>()
   const byPhysical = new WeakMap<object, Stream>()
 
-  const identityOf = (data: ResumeData) => data.remoteDeviceId ? `device:${data.remoteDeviceId}`
-    : data.h5Authorization ? `h5:${data.h5Authorization}`
-    : data.nativeAgentNode ? 'local-desktop' : 'main'
+  // The virtual socket retains its original permissions between connections.
+  const identityOf = (data: ResumeData) => {
+    if (data.remoteDeviceId) return `device:${data.remoteDeviceId}`
+    if (data.h5Authorization) return `h5:${data.h5Authorization}`
+    if (data.nativeAgentNode) return 'local-desktop'
+    if (data.localRuntimeControl) return 'local-control'
+    return data.localTrustedRequest ? 'local-trusted' : 'main'
+  }
   const write = (physical: Physical | undefined, text: string) => {
     if (!physical) return 0
     try { return physical.send(text) } catch { return 0 }

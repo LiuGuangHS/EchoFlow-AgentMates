@@ -1,5 +1,5 @@
 import { BackgroundTaskOutput } from '@/components/activity/BackgroundTaskOutput'
-import { getDisclosure } from '@/lib/disclosureMemory'
+import { disclosureKeyFor, getDisclosure } from '@/lib/disclosureMemory'
 import { ScheduledTaskCard } from '@/components/tasks/ScheduledTaskCard'
 import { ScheduledTaskTrigger } from '@/components/tasks/ScheduledTaskTrigger'
 import { parseScheduledTaskResult } from '@/lib/scheduledTask'
@@ -9,15 +9,15 @@ import { ConversationImageGalleryContext } from '@/components/chat/conversationI
 import { resolveConversationImages } from '@/components/chat/conversationImages'
 import { getServerBaseUrl } from '@/lib/desktopRuntime'
 import { useWorkspaceContentStore } from '@/stores/workspaceContentStore'
-import { Component, useRef, useEffect, useMemo, memo, useState, useCallback, useDeferredValue, useLayoutEffect, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react'
+import { Component, useRef, useEffect, useId, useMemo, memo, useState, useCallback, useDeferredValue, useLayoutEffect, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react'
 import { createPortal, flushSync } from 'react-dom'
 import { ArrowDown, BookMarked, Bot, CheckCircle2, ChevronDown, ChevronRight, CircleStop, FileStack, Settings, Target, Undo2, XCircle } from 'lucide-react'
 import { ApiError } from '../../api/client'
 import { teamsApi } from '../../api/teams'
 import { sessionsApi, type SessionRewindMode, type SessionRewindResponse, type SessionTurnCheckpoint, type WorkspaceChangedFile } from '../../api/sessions'
 import {
-  approvalConnectionReady, hasPendingPermissionRequests, listPendingPermissions, useChatStore, usesNativeAgent,
-  type PendingPermission,
+  approvalConnectionReady, getPendingPermission, hasPendingPermissionRequests, listPendingPermissions, useChatStore, usesNativeAgent,
+  type PendingPermission, type PerSessionState,
 } from '../../stores/chatStore'
 import { BrowserActivityCard } from '../workspace/BrowserActivityCard'
 import { useSessionStore } from '../../stores/sessionStore'
@@ -31,10 +31,12 @@ import { interruptedTeamNameOf, useTeamPlanStore } from '../../stores/teamPlanSt
 import { useUIStore } from '../../stores/uiStore'
 import { useChatAppearanceStore } from '../../stores/chatAppearanceStore'
 import { t as translateNow, useTranslation } from '../../i18n'
+import { goalWaitingReason } from '../../../../src/shared/goalCommandOutput'
 import { prefersSelectionMenuAbove } from '../../stores/selectionMenuPlacementStore'
 import type { TranslationKey } from '../../i18n/locales/en'
 import { UserMessage } from './UserMessage'
 import { AssistantMessage } from './AssistantMessage'
+import { ExpertiseReview } from '../expertise/ExpertiseReview'
 import { ThinkingBlock } from './ThinkingBlock'
 import { ToolCallBlock } from './ToolCallBlock'
 import {
@@ -80,7 +82,7 @@ import { formatDurationMs, hasRunningBackgroundTasks as hasAnyRunningBackgroundT
 import { buildTurnCompletionByMessageId, type TurnCompletion } from '../../lib/turnCompletion'
 import type { TurnOutputEvidence } from '../../lib/assistantOutputTargets'
 import { isTouchH5Document } from '../../lib/touchH5'
-import { findChatRenderTarget } from '../../lib/trajectory/chatTarget'
+import { findChatRenderTarget, type ChatNavigationTarget } from '../../lib/trajectory/chatTarget'
 import { useTrajectoryViewStore } from '../../stores/trajectoryViewStore'
 import {
   EMPTY_TEAM_LIFECYCLE_CURSOR,
@@ -400,6 +402,7 @@ function CompactStatusDivider({ message, state }: { message?: CompactSummaryEven
 
 function GoalEventCard({ message }: { message: GoalEvent }) {
   const t = useTranslation()
+  const detailsId = useId()
   const [expanded, setExpanded] = useState(true)
   const titleKey = `chat.goalEvent.${message.action === 'status' ? 'statusTitle' : message.action}` as TranslationKey
   const title = t(titleKey) === titleKey ? t('chat.goalEvent.message') : t(titleKey)
@@ -417,8 +420,11 @@ function GoalEventCard({ message }: { message: GoalEvent }) {
       >
         <button
           type="button"
+          data-chat-disclosure="true"
+          aria-expanded={expanded}
+          aria-controls={detailsId}
           onClick={() => setExpanded((value) => !value)}
-          className="flex w-full items-center gap-2 px-3 py-2 text-left transition-colors hover:bg-[var(--color-surface-hover)]"
+          className="flex w-full items-center gap-2 rounded-t-[var(--radius-lg)] px-3 py-2 text-left transition-colors aria-[expanded=false]:rounded-b-[var(--radius-lg)] hover:bg-[var(--color-surface-hover)] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--color-border-focus)]"
         >
           {expanded ? (
             <ChevronDown size={15} className="shrink-0 text-[var(--color-text-tertiary)]" aria-hidden="true" />
@@ -437,8 +443,8 @@ function GoalEventCard({ message }: { message: GoalEvent }) {
           ) : null}
         </button>
 
-        {expanded ? (
-          <div className="border-t border-[var(--color-border)] px-3 py-2.5">
+        <div id={detailsId} hidden={!expanded} className="border-t border-[var(--color-border)] px-3 py-2.5">
+          {expanded && (
             <div className="space-y-1.5">
               {message.objective ? (
                 <div className="line-clamp-2 rounded-[var(--radius-md)] px-2 py-1 text-[12px] leading-5 text-[var(--color-text-secondary)]">
@@ -462,28 +468,37 @@ function GoalEventCard({ message }: { message: GoalEvent }) {
                 </div>
               )}
             </div>
-          </div>
-        ) : null}
+          )}
+        </div>
       </div>
     </div>
   )
 }
 
-function GoalContinuationDivider({ message }: { message: GoalEvent }) {
+function GoalStatusDivider({ message }: { message: GoalEvent }) {
   const t = useTranslation()
-  const reason = message.message?.replace(/^Goal continuing:\s*/i, '').trim()
+  const waitingTeam = message.status === 'waiting_team'
+  const reason = waitingTeam
+    ? t('chat.goalEvent.waitingReason', { value: goalWaitingReason(message.message) || t('chat.goalEvent.moreWorkRequired') })
+    : message.message?.replace(/^Goal continuing:\s*/i, '').trim()
 
   return (
-    <section data-testid="goal-continuation-divider" className="my-4 w-full px-1">
+    <section data-testid={waitingTeam ? 'goal-waiting-divider' : 'goal-continuation-divider'} className="my-4 w-full px-1">
       <div className="flex w-full items-center gap-3">
         <div className="h-px flex-1 bg-[var(--color-border)]" aria-hidden="true" />
-        <div className="inline-flex min-h-8 max-w-[min(78vw,620px)] items-center gap-2 rounded-[var(--radius-md)] px-2.5 py-1 text-[13px] font-medium text-[var(--color-text-secondary)]">
+        <div className={`inline-flex min-h-8 max-w-[min(78vw,620px)] items-center gap-2 rounded-[var(--radius-md)] px-2.5 py-1 text-[13px] font-medium text-[var(--color-text-secondary)] ${waitingTeam ? 'min-w-0 flex-wrap justify-center' : ''}`}>
           <Target size={16} strokeWidth={2.1} className="shrink-0 text-[var(--color-memory-accent)]" aria-hidden="true" />
-          <span className="shrink-0 font-semibold text-[var(--color-text-primary)]">
-            {t('chat.goalEvent.continuing')}
+          <span className={waitingTeam
+            ? 'shrink-0 rounded-[var(--radius-sm)] bg-[var(--color-warning-container)] px-1.5 font-semibold text-[var(--color-on-warning-container)]'
+            : 'shrink-0 font-semibold text-[var(--color-text-primary)]'}
+          >
+            {waitingTeam ? t('chat.activeGoal.waitingTeam') : t('chat.goalEvent.continuing')}
           </span>
           {reason ? (
-            <span className="min-w-0 truncate text-[12px] text-[var(--color-text-tertiary)]" title={reason}>
+            <span
+              className={`min-w-0 text-[12px] text-[var(--color-text-tertiary)] ${waitingTeam ? 'text-center [overflow-wrap:anywhere]' : 'truncate'}`}
+              title={reason}
+            >
               {reason}
             </span>
           ) : null}
@@ -917,13 +932,17 @@ export function buildRenderModel(
   } = {},
 ): RenderModel {
   const items: RenderItem[] = []
-  const unrendered = new Map(options.pendingPermissions?.map(request => [request.requestId, request]))
+  const pendingById = new Map(options.pendingPermissions?.map(request => [request.requestId, request]))
+  const renderedRequests = new Set<string>()
   const liveQuestionTools = new Set(options.pendingPermissions?.flatMap(request =>
     request.toolName === 'AskUserQuestion' ? [request.toolUseId ?? request.requestId] : []))
   const ambiguousQuestionTools = new Set<string>()
   const toolResultMap = new Map<string, ToolResult>()
   const childToolCallsByParent = new Map<string, ToolCall[]>()
   const toolUseIds = new Set<string>()
+  // Only a uniquely identified preceding MCP call can offer external previews.
+  // A null entry prevents the result from inheriting a tool's identity.
+  const mcpCalls = new Map<string, ToolCall | null>()
   const lastUnresolvedAskUserQuestionIndexByToolUseId = new Map<string, number>()
   let lastUnresolvedAskUserQuestionIndex: number | null = null
   let transcriptTeamCursor = EMPTY_TEAM_LIFECYCLE_CURSOR
@@ -1019,11 +1038,25 @@ export function buildRenderModel(
       if (msg.permissionRequestId && (toolUseIds.has(msg.toolUseId) || toolResultMap.has(msg.toolUseId))) {
         ambiguousQuestionTools.add(msg.toolUseId)
       }
+      const id = msg.toolUseId
+      if (mcpCalls.has(id) || (typeof msg.toolName === 'string' && msg.toolName.startsWith('mcp__'))) {
+        const unique = typeof id === 'string' && id.trim() && !toolUseIds.has(id) && !toolResultMap.has(id)
+        mcpCalls.set(id, unique ? msg : null)
+      }
       toolUseIds.add(msg.toolUseId)
     }
     if (msg.type === 'tool_result') {
+      const id = msg.toolUseId
+      const call = mcpCalls.get(id)
+      if (call && (toolResultMap.has(id) || call.parentToolUseId !== msg.parentToolUseId ||
+        call.originalToolUseId !== msg.originalToolUseId)) {
+        mcpCalls.set(id, null)
+      }
       toolResultMap.set(msg.toolUseId, msg)
     }
+  }
+  for (const [id, call] of mcpCalls) {
+    if (!call) toolResultMap.delete(id)
   }
   const hasTeamLifecycleEvidence = Boolean(options.teamTaskWindows?.length) || messages.some((msg) => (
     msg.type === 'tool_use' &&
@@ -1050,15 +1083,20 @@ export function buildRenderModel(
   })
 
   for (const msg of messages) {
-    if (msg.type === 'permission_request') unrendered.delete(msg.requestId)
-    if (msg.type === 'tool_use' && msg.toolName === 'AskUserQuestion') {
-      if (msg.permissionRequestId &&
-          (unrendered.delete(msg.permissionRequestId) || ambiguousQuestionTools.has(msg.toolUseId))) {
+    if (msg.type === 'permission_request' || (msg.type === 'tool_use' && msg.toolName === 'AskUserQuestion')) {
+      const requestId = msg.type === 'permission_request' ? msg.requestId : msg.permissionRequestId
+      const pending = requestId ? pendingById.get(requestId) : undefined
+      // A stale row can precede or follow its replacement in restored history.
+      if (pending) {
+        if (msg.requestInstanceId !== pending.requestInstanceId || renderedRequests.has(pending.requestId)) continue
+        renderedRequests.add(pending.requestId)
+      }
+      if (msg.type === 'tool_use' && requestId && (pending || ambiguousQuestionTools.has(msg.toolUseId))) {
         flushGroup()
         items.push({ kind: 'message', message: msg, skipToolResult: true })
         continue
       }
-      if (liveQuestionTools.has(msg.toolUseId) && !toolResultMap.has(msg.toolUseId)) continue
+      if (msg.type === 'tool_use' && liveQuestionTools.has(msg.toolUseId) && !toolResultMap.has(msg.toolUseId)) continue
     }
     if (msg.type === 'assistant_text' && !msg.content.trim()) {
       continue
@@ -1067,7 +1105,7 @@ export function buildRenderModel(
       continue
     }
 
-    if (msg.type === 'tool_result' && toolUseIds.has(msg.toolUseId)) {
+    if (msg.type === 'tool_result' && toolUseIds.has(msg.toolUseId) && toolResultMap.has(msg.toolUseId)) {
       continue
     }
     if (msg.type === 'tool_result' && msg.parentToolUseId && toolUseIds.has(msg.parentToolUseId)) {
@@ -1227,9 +1265,10 @@ export function buildRenderModel(
 
   flushGroup()
   // A cold transcript can arrive after the live approval snapshot.
-  for (const request of unrendered.values()) {
-    const { requestId, toolName, toolUseId, input, displayName, agentId, description } = request
-    const row = { id: `pending:${requestId}`, toolName, input, displayName, agentId, timestamp: 0 }
+  for (const request of pendingById.values()) {
+    const { requestId, requestInstanceId, toolName, toolUseId, input, displayName, agentId, description } = request
+    if (renderedRequests.has(requestId)) continue
+    const row = { id: `pending:${requestId}`, requestInstanceId, toolName, input, displayName, agentId, timestamp: 0 }
     const message: UIMessage = toolName === 'AskUserQuestion'
       ? { ...row, type: 'tool_use', toolUseId: toolUseId ?? requestId, permissionRequestId: requestId }
       : { ...row, type: 'permission_request', requestId, toolUseId, description }
@@ -1776,7 +1815,8 @@ const VIRTUAL_DEFAULT_VIEWPORT_HEIGHT = 720
  *  and every such row is recorded too tall forever: the clamp is applied to the
  *  ResizeObserver's reading too, so no amount of measuring corrects it. */
 const VIRTUAL_MIN_ITEM_HEIGHT = 24
-const VIRTUAL_MAX_ITEM_HEIGHT = 24_000
+// Cap speculative layout only. A measured reply can span many viewports.
+const VIRTUAL_MAX_ESTIMATED_HEIGHT = 24_000
 // Chromium on Windows can report up to 2px ResizeObserver oscillations at
 // fractional DPI. Keep the last accepted value as the baseline so cumulative
 // real growth still crosses the band; only the back-and-forth noise is dropped.
@@ -1851,6 +1891,30 @@ type SessionScrollSnapshot = {
   scrollTop: number
   wasAtBottom: boolean
   anchor?: SessionScrollAnchor
+}
+
+// A row can be many screens tall. Keep a caret at the reading line locally
+// while it is mounted. Session snapshots only ever hold row ids and pixels.
+function captureReadingPoint(container: HTMLElement) {
+  const rect = container.getBoundingClientRect()
+  const x = rect.left + rect.width / 2
+  const y = rect.top + container.clientHeight * CONVERSATION_NAVIGATION_READING_ANCHOR_RATIO
+  const doc = container.ownerDocument
+  let range = doc.caretRangeFromPoint?.(x, y)
+  if (!range) {
+    const caret = doc.caretPositionFromPoint?.(x, y)
+    if (!caret) return null
+    range = doc.createRange()
+    range.setStart(caret.offsetNode, caret.offset)
+    range.collapse(true)
+  }
+  const node = range.startContainer
+  if (node.nodeType !== Node.TEXT_NODE || !container.contains(node) ||
+    !node.parentElement?.closest('.chat-reading-markdown')) return null
+  const line = range.getBoundingClientRect()
+  const offset = line.top - rect.top
+  if (line.height <= 0 || offset < 0 || offset >= container.clientHeight) return null
+  return { range, offset }
 }
 
 type ScrollSnapshotBoundaryProps = {
@@ -1972,6 +2036,13 @@ function clampNumber(value: number, min: number, max: number) {
 function getRenderItemKey(item: RenderItem) {
   if (item.kind === 'tool_group' || item.kind === 'team_card') return item.id
   return item.message.id
+}
+
+// Both replayed and synthetic rows can keep their key when the decision changes.
+function matchesNavigationPermission(session: PerSessionState | undefined, permission: ChatNavigationTarget['permission']) {
+  if (!permission) return true
+  const pending = getPendingPermission(session, permission.requestId)
+  return !!pending && !pending.sourceConflict && pending.requestInstanceId === permission.requestInstanceId
 }
 
 function findConversationMatches(
@@ -2179,7 +2250,7 @@ function estimateTextHeight(content: string, baseHeight: number) {
     : sampledLineBreaks + 1
   const wrappedLines = Math.ceil(content.length / 76)
   const estimated = baseHeight + Math.max(explicitLines, wrappedLines) * 22
-  return clampNumber(estimated, VIRTUAL_MIN_ITEM_HEIGHT, VIRTUAL_MAX_ITEM_HEIGHT)
+  return clampNumber(estimated, VIRTUAL_MIN_ITEM_HEIGHT, VIRTUAL_MAX_ESTIMATED_HEIGHT)
 }
 
 /* Base heights are the non-text chrome of one item, measured as a border box so
@@ -2191,8 +2262,10 @@ function estimateTextHeight(content: string, baseHeight: number) {
  * collapse on hover, or the transcript shifts under the reader's cursor. */
 function estimateMessageHeight(message: UIMessage): number {
   switch (message.type) {
-    case 'user_text':
-      return estimateTextHeight(message.content, message.attachments?.length ? 160 : 94)
+    case 'user_text': {
+      const baseHeight = message.attachments?.length ? 160 : 94
+      return estimateTextHeight(message.content, baseHeight + (message.expertise ? 20 : 0))
+    }
     case 'assistant_text':
       return estimateTextHeight(message.content, 44)
     case 'thinking':
@@ -2245,7 +2318,7 @@ export function estimateRenderItemHeight(item: RenderItem): number {
 function getMessageMetricSignature(message: UIMessage): string {
   switch (message.type) {
     case 'user_text':
-      return `${message.type}:${message.content.length}:${message.attachments?.length ?? 0}:${message.pending ? 1 : 0}`
+      return `${message.type}:${message.content.length}:${message.attachments?.length ?? 0}:${message.pending ? 1 : 0}:${message.expertise ? 1 : 0}`
     case 'assistant_text':
     case 'thinking':
     case 'system':
@@ -2314,15 +2387,20 @@ export function carryMeasuredHeightsToRenamedItems(
   return carried
 }
 
+function messageDisclosureKey(sessionId: string | null | undefined, message: UIMessage) {
+  if (message.type === 'thinking') return disclosureKeyFor(sessionId, message.type, message.id)
+  if (message.type === 'tool_use' || message.type === 'tool_result') {
+    return disclosureKeyFor(sessionId, message.type, message.id, message.toolUseId)
+  }
+}
+
 // Metric signatures summarize lengths for cheap estimates, not row identity:
 // equal-length Markdown can have different geometry. Include disclosure state
 // because renamed thinking/result rows may remount collapsed after being open.
-function getRenderItemReloadSignature(item: RenderItem): string {
+function getRenderItemReloadSignature(item: RenderItem, sessionId: string | null | undefined): string {
   if (item.kind !== 'message') return JSON.stringify(item)
   const message = item.message
-  const expanded = message.type === 'thinking' || message.type === 'tool_result'
-    ? getDisclosure(message.id) ?? false
-    : false
+  const expanded = getDisclosure(messageDisclosureKey(sessionId, message)) ?? false
   return JSON.stringify([{ ...message, id: undefined, timestamp: undefined }, expanded])
 }
 
@@ -2428,12 +2506,12 @@ function buildVirtualTranscriptWindow(
   metrics: VirtualRenderItemMetric[],
   measuredHeights: Map<string, number>,
   viewport: VirtualViewport,
-  overscanPx: number,
+  virtualized: boolean,
   anchor?: SessionScrollAnchor | null,
 ): VirtualTranscriptWindow {
   const offsets = buildVirtualItemOffsets(itemKeys, metrics, measuredHeights)
   const totalHeight = offsets[renderItems.length] ?? 0
-  if (!shouldVirtualizeRenderItems(metrics)) {
+  if (!virtualized) {
     return {
       enabled: false,
       beforeHeight: 0,
@@ -2453,8 +2531,8 @@ function buildVirtualTranscriptWindow(
     ? offsets[anchorIndex]! + Math.min(-anchor!.offset, offsets[anchorIndex + 1]! - offsets[anchorIndex]! - 1)
     : viewport.scrollTop
   const scrollTop = clampNumber(anchorTop, 0, maxScrollTop)
-  const windowTop = Math.max(0, scrollTop - overscanPx)
-  const windowBottom = Math.min(totalHeight, scrollTop + viewportHeight + overscanPx)
+  const windowTop = Math.max(0, scrollTop - VIRTUAL_OVERSCAN_PX)
+  const windowBottom = Math.min(totalHeight, scrollTop + viewportHeight + VIRTUAL_OVERSCAN_PX)
   const startIndex = findVirtualStartIndex(offsets, windowTop)
   const endIndex = Math.min(renderItems.length, findVirtualEndIndex(offsets, windowBottom))
 
@@ -2521,15 +2599,19 @@ function VirtualSpacer({ height, position }: { height: number; position: 'top' |
   )
 }
 
-const MeasuredRenderItem = memo(function MeasuredRenderItem({
+// Keep one row component across the virtualization threshold. Replacing its
+// subtree would close nested tools and discard the focused control.
+const TranscriptRow = memo(function TranscriptRow({
   itemKey,
   onHeightChange,
+  paintContained,
   highlighted,
   railPosition,
   children,
 }: {
   itemKey: string
-  onHeightChange: (itemKey: string, height: number, initial?: boolean) => void
+  onHeightChange?: (itemKey: string, height: number, initial?: boolean) => void
+  paintContained: boolean
   highlighted: boolean
   railPosition: TurnRailPosition
   children: ReactNode
@@ -2538,10 +2620,10 @@ const MeasuredRenderItem = memo(function MeasuredRenderItem({
 
   useLayoutEffect(() => {
     const node = itemRef.current
-    if (!node) return undefined
+    if (!node || !onHeightChange) return undefined
 
     const initialHeight = node.getBoundingClientRect().height
-    if (initialHeight > 0) onHeightChange(itemKey, initialHeight, true)
+    if (Number.isFinite(initialHeight) && initialHeight > 0) onHeightChange(itemKey, initialHeight, true)
     if (typeof ResizeObserver === 'undefined') return undefined
     const observer = new ResizeObserver((entries) => {
       const entry = entries[0]
@@ -2568,10 +2650,10 @@ const MeasuredRenderItem = memo(function MeasuredRenderItem({
   return (
     <div
       ref={itemRef}
-      data-virtual-message-item={itemKey}
+      data-virtual-message-item={onHeightChange ? itemKey : undefined}
       data-chat-render-item-key={itemKey}
       data-turn-rail={railPosition}
-      className={`${CHAT_RENDER_ITEM_CLASS} ${turnRailClass(railPosition)} ${highlighted ? 'chat-render-item--navigation-target' : ''}`}
+      className={`${CHAT_RENDER_ITEM_CLASS} ${paintContained ? 'chat-render-item--cv ' : ''}${turnRailClass(railPosition)} ${highlighted ? 'chat-render-item--navigation-target' : ''}`}
     >
       {children}
     </div>
@@ -2684,6 +2766,7 @@ export function MessageList({
     `${state.appearance.font}:${state.appearance.fontSize}:${state.appearance.width}`,
   )
   const previousAppearanceSignature = useRef(appearanceSignature)
+  const readingPointRef = useRef<ReturnType<typeof captureReadingPoint>>(null)
   const pendingAppearanceScrollTop = useRef<number | null>(null)
   const messageListRef = useRef<HTMLDivElement>(null)
   const scrollContainerRef = useRef<HTMLDivElement>(null)
@@ -2760,9 +2843,15 @@ export function MessageList({
     viewportHeight: VIRTUAL_DEFAULT_VIEWPORT_HEIGHT,
   })
   const [measuredItemsVersion, setMeasuredItemsVersion] = useState(0)
-  const [highlightedNavigationItemKey, setHighlightedNavigationItemKey] = useState<string | null>(null)
-  /** The tool call inside the highlighted item a jump is about, if any. */
-  const [highlightedNavigationToolUseId, setHighlightedNavigationToolUseId] = useState<string | null>(null)
+  const [navigationHighlight, setNavigationHighlight] = useState<{
+    sessionId: string | null
+    itemKey: string
+    toolUseId?: string
+    permission?: ChatNavigationTarget['permission']
+  } | null>(null)
+  const highlightedNavigationItemKey = navigationHighlight?.sessionId === resolvedSessionId &&
+    matchesNavigationPermission(sessionState, navigationHighlight.permission)
+    ? navigationHighlight.itemKey : null
   const [programmaticNavigationItemId, setProgrammaticNavigationItemId] = useState<string | null>(null)
   const [activeConversationFindMatch, setActiveConversationFindMatch] = useState<ConversationFindMatch | null>(null)
   const conversationFindMatchesRef = useRef<ConversationFindMatch[]>([])
@@ -2914,7 +3003,7 @@ export function MessageList({
   }, [])
 
   const handleVirtualItemHeightChange = useCallback((itemKey: string, height: number, initial = false) => {
-    const measuredHeight = clampNumber(height, VIRTUAL_MIN_ITEM_HEIGHT, VIRTUAL_MAX_ITEM_HEIGHT)
+    const measuredHeight = Math.max(height, VIRTUAL_MIN_ITEM_HEIGHT)
     const previousHeight = virtualItemHeights.get(itemKey)
     if (
       previousHeight !== undefined &&
@@ -2985,9 +3074,7 @@ export function MessageList({
   /**
    * Expanding a collapsed block is the reader rearranging their own view, not
    * the model producing output — so the live-follow must not treat the height
-   * jump as new content and yank the transcript to the bottom (#1177). Browser
-   * scroll anchoring already keeps the clicked row where it is; this only has to
-   * stop `requestLiveFollow` from overriding it for that one frame.
+   * jump as new content and yank the transcript to the bottom (#1177).
    *
    * Deliberately not `userScrollIntentUntilRef`: that one is set by any
    * pointerdown on the scroller, so reusing it would suppress content-resize
@@ -2996,7 +3083,11 @@ export function MessageList({
    */
   const handleDisclosureToggle = useCallback((event: ReactMouseEvent<HTMLDivElement>) => {
     const target = event.target
-    if (!(target instanceof Element) || !target.closest(CHAT_DISCLOSURE_SELECTOR)) return
+    const trigger = target instanceof Element ? target.closest(CHAT_DISCLOSURE_SELECTOR) : null
+    if (!trigger) return
+    const openingOffset = shouldAutoScrollRef.current && trigger.getAttribute('aria-expanded') === 'false'
+      ? trigger.getBoundingClientRect().top - event.currentTarget.getBoundingClientRect().top
+      : null
 
     releaseBottomRestoration()
     restoringScrollAnchorRef.current = null
@@ -3012,6 +3103,12 @@ export function MessageList({
       disclosureLayoutUntilRef.current = 0
       const container = scrollContainerRef.current
       if (!container) return
+      if (openingOffset !== null && shouldAutoScrollRef.current && container.contains(trigger) && trigger.getAttribute('aria-expanded') === 'true') {
+        const shift = trigger.getBoundingClientRect().top - container.getBoundingClientRect().top - openingOffset
+        if (shift < -LIVE_FOLLOW_BOTTOM_GAP_TOLERANCE_PX) {
+          setScrollTopWithoutLayoutRead(container, container.scrollTop + shift)
+        }
+      }
       const atBottom = isNearScrollBottom(container)
       shouldAutoScrollRef.current = atBottom
       setIsAwayFromLatest(!atBottom)
@@ -3323,14 +3420,17 @@ export function MessageList({
     const used = new Set<string>()
     for (const item of renderItems) {
       if (item.kind !== 'tool_group') continue
-      // Prepending a page can rename a group. Preserve its mounted disclosure
-      // and inner rows through surviving tool identities in either direction.
-      const retained = item.toolCalls.map((tool) => previous.get(tool.id)).find((key) => key && !used.has(key))
-      const key = retained ?? `activity:${item.id}`
+      // A prepend can rename a group. Prefer its mounted key, then look for
+      // a surviving execution whose disclosure was saved before a remount.
+      const toolKeys = item.toolCalls.map(tool =>
+        disclosureKeyFor(resolvedSessionId, 'activity', tool.id, tool.toolUseId) ?? tool.id)
+      const retained = toolKeys.map(toolKey => previous.get(toolKey)).find(key => key && !used.has(key))
+      const key = retained ?? toolKeys.find(toolKey => !used.has(toolKey) && getDisclosure(toolKey) !== undefined)
+        ?? toolKeys[0] ?? `activity:${item.id}`
       const uniqueKey = used.has(key) ? `${key}:${keys.size}` : key
       used.add(uniqueKey)
       keys.set(item.id, uniqueKey)
-      for (const tool of item.toolCalls) byTool.set(tool.id, uniqueKey)
+      for (const toolKey of toolKeys) byTool.set(toolKey, uniqueKey)
     }
     return { keys, byTool }
   }, [renderItems, resolvedSessionId])
@@ -3354,27 +3454,29 @@ export function MessageList({
     }),
     [renderItemKeys, renderItems, virtualItemMetricCache],
   )
+  const virtualized = shouldVirtualizeRenderItems(renderItemMetrics)
   // Compare against the last committed list, so an interrupted render cannot
   // become the source of measured geometry for a later history reload.
   const previousRenderItemsRef = useRef<{
     sessionId: string | null | undefined
     keys: string[]
     items: RenderItem[]
-  }>({ sessionId: resolvedSessionId, keys: [], items: [] })
+    virtualized: boolean
+  }>({ sessionId: resolvedSessionId, keys: [], items: [], virtualized })
   useMemo(() => {
     const previous = previousRenderItemsRef.current
     if (previous.sessionId !== resolvedSessionId || haveSameRenderItemKeys(previous.keys, renderItemKeys)) return
     carryMeasuredHeightsToRenamedItems(
       virtualItemHeights,
       previous.keys,
-      previous.items.map(getRenderItemReloadSignature),
+      previous.items.map(item => getRenderItemReloadSignature(item, resolvedSessionId)),
       renderItemKeys,
-      renderItems.map(getRenderItemReloadSignature),
+      renderItems.map(item => getRenderItemReloadSignature(item, resolvedSessionId)),
     )
   }, [renderItemKeys, renderItems, resolvedSessionId, virtualItemHeights])
   useLayoutEffect(() => {
-    previousRenderItemsRef.current = { sessionId: resolvedSessionId, keys: renderItemKeys, items: renderItems }
-  }, [renderItemKeys, renderItems, resolvedSessionId])
+    previousRenderItemsRef.current = { sessionId: resolvedSessionId, keys: renderItemKeys, items: renderItems, virtualized }
+  }, [renderItemKeys, renderItems, resolvedSessionId, virtualized])
   // A history reload or checkpoint refresh after a reply rewrites the rows while
   // the chat is idle, where neither the streaming follow nor the message-count
   // follow runs. A reader who was at the bottom stays there.
@@ -3403,9 +3505,19 @@ export function MessageList({
 
     return buildConversationNavigationItems(sources)
   }, [renderItems])
+  // Introducing virtual spacers can reset native scrollTop even on a tail append.
+  // Use the same visible row as a prepend, before mounting the new window.
+  const previousLayout = previousRenderItemsRef.current
+  const previousKeys = previousLayout.keys
+  const prepended = previousKeys.length > 0 && renderItemKeys.length > previousKeys.length &&
+    previousKeys[0] !== renderItemKeys[0] && renderItemKeys.includes(previousKeys[0]!)
+  const savedRow = resolvedSessionId && !shouldAutoScrollRef.current &&
+    previousLayout.sessionId === resolvedSessionId && (prepended || previousLayout.virtualized !== virtualized)
+    ? sessionScrollSnapshots.get(resolvedSessionId)?.anchor : undefined
+  const layoutAnchor = savedRow && renderItemKeys.includes(savedRow.itemKey) ? savedRow : undefined
   const scrollAnchor = lastSessionIdRef.current !== resolvedSessionId
     ? (resolvedSessionId ? sessionScrollSnapshots.get(resolvedSessionId)?.anchor : null)
-    : restoringScrollAnchorRef.current
+    : restoringScrollAnchorRef.current ?? layoutAnchor
   const virtualTranscriptWindow = useMemo(
     () => buildVirtualTranscriptWindow(
       renderItems,
@@ -3413,20 +3525,21 @@ export function MessageList({
       renderItemMetrics,
       virtualItemHeights,
       virtualViewport,
-      VIRTUAL_OVERSCAN_PX,
+      virtualized,
       scrollAnchor,
     ),
-    [measuredItemsVersion, renderItemKeys, renderItemMetrics, renderItems, scrollAnchor, virtualItemHeights, virtualViewport],
+    [measuredItemsVersion, renderItemKeys, renderItemMetrics, renderItems, scrollAnchor, virtualItemHeights, virtualized, virtualViewport],
   )
 
   useLayoutEffect(() => {
+    if (layoutAnchor) restoringScrollAnchorRef.current ??= layoutAnchor
     const anchor = restoringScrollAnchorRef.current
     const container = scrollContainerRef.current
     if (!container || !resolvedSessionId || container.clientHeight <= 0) return
     if (!anchor) {
-      // A large scrollbar jump mounts a different window after its scroll event.
-      // Capture that committed DOM, not the old rows still mounted in onScroll.
-      if (!shouldAutoScrollRef.current) rememberSessionScroll(resolvedSessionId, container, false)
+      // Capture the committed window after a jump, or after opening details
+      // moves the reader away from the bottom without a scroll event.
+      if (isAwayFromLatest && !shouldAutoScrollRef.current) rememberSessionScroll(resolvedSessionId, container, false)
       return
     }
     const row = [...container.querySelectorAll<HTMLElement>('[data-chat-render-item-key]')]
@@ -3443,27 +3556,69 @@ export function MessageList({
       syncVirtualViewportFromContainer(container)
     }
     sessionScrollSnapshots.set(resolvedSessionId, { scrollTop: container.scrollTop, wasAtBottom: false, anchor })
-  }, [measuredItemsVersion, resolvedSessionId, syncVirtualViewportFromContainer, virtualTranscriptWindow, virtualViewport])
+  }, [isAwayFromLatest, layoutAnchor, measuredItemsVersion, resolvedSessionId, syncVirtualViewportFromContainer, virtualTranscriptWindow, virtualViewport])
+
+  useLayoutEffect(() => {
+    // Sample the committed window on scroll, before any appearance changes
+    // apply their new line breaks.
+    if (previousAppearanceSignature.current !== appearanceSignature) return
+    const container = scrollContainerRef.current
+    readingPointRef.current = container && !shouldAutoScrollRef.current
+      ? captureReadingPoint(container) : null
+  }, [appearanceSignature, resolvedSessionId, virtualViewport])
+
+  useLayoutEffect(() => {
+    // Replacing a live paragraph moves its Range to the parent element. Only
+    // that case needs a new hit test; appended text below a settled line does not.
+    const point = readingPointRef.current
+    if (!point || point.range.startContainer.nodeType === Node.TEXT_NODE ||
+      previousAppearanceSignature.current !== appearanceSignature) return
+    const container = scrollContainerRef.current
+    readingPointRef.current = container && !shouldAutoScrollRef.current
+      ? captureReadingPoint(container) : null
+  }, [appearanceSignature, streamingText])
 
   useLayoutEffect(() => {
     if (previousAppearanceSignature.current === appearanceSignature) return
     previousAppearanceSignature.current = appearanceSignature
     const container = scrollContainerRef.current
     if (resolvedSessionId) getHeightsForSession(resolvedSessionId, appearanceSignature)
-    if (!container || !virtualTranscriptWindow.enabled) return
+    if (!container) return
+
+    // Convert the reflowed line back to the existing row anchor. If Markdown
+    // replaced the text node, keep the usual pixel-based restoration instead.
+    const point = readingPointRef.current
+    const node = point?.range.startContainer
+    const row = node?.parentElement?.closest<HTMLElement>('[data-chat-render-item-key]')
+    if (!shouldAutoScrollRef.current && point && node?.nodeType === Node.TEXT_NODE &&
+      row?.dataset.chatRenderItemKey && container.contains(row)) {
+      const line = point.range.getBoundingClientRect()
+      if (line.height > 0) {
+        restoringScrollAnchorRef.current = {
+          itemKey: row.dataset.chatRenderItemKey,
+          offset: point.offset - (line.top - row.getBoundingClientRect().top),
+        }
+      }
+    }
+    if (!virtualTranscriptWindow.enabled) {
+      if (restoringScrollAnchorRef.current) setMeasuredItemsVersion((version) => version + 1)
+      return
+    }
 
     // Off-screen rows retain no valid measurements after a font/measure change.
     // Re-measure mounted rows before paint and preserve the reader's row plus
     // its intra-row offset while the spacer above it returns to estimates.
+    virtualItemHeights.clear()
+    for (const node of container.querySelectorAll<HTMLElement>('[data-virtual-message-item]')) {
+      const height = node.getBoundingClientRect().height
+      if (Number.isFinite(height) && height > 0) virtualItemHeights.set(node.dataset.virtualMessageItem!, Math.max(height, VIRTUAL_MIN_ITEM_HEIGHT))
+    }
+    setMeasuredItemsVersion((version) => version + 1)
+    if (restoringScrollAnchorRef.current) return
     const oldOffsets = virtualTranscriptWindow.offsets
     const oldScrollTop = virtualViewport.scrollTop
     let anchorIndex = 0
     while (anchorIndex + 1 < renderItemKeys.length && oldOffsets[anchorIndex + 1]! <= oldScrollTop) anchorIndex += 1
-    virtualItemHeights.clear()
-    for (const node of container.querySelectorAll<HTMLElement>('[data-virtual-message-item]')) {
-      const height = node.getBoundingClientRect().height
-      if (height > 0) virtualItemHeights.set(node.dataset.virtualMessageItem!, clampNumber(height, VIRTUAL_MIN_ITEM_HEIGHT, VIRTUAL_MAX_ITEM_HEIGHT))
-    }
     const offsets = buildVirtualItemOffsets(renderItemKeys, renderItemMetrics, virtualItemHeights)
     const intraRowOffset = Math.max(0, oldScrollTop - (oldOffsets[anchorIndex] ?? 0))
     const rowHeight = (offsets[anchorIndex + 1] ?? 0) - (offsets[anchorIndex] ?? 0)
@@ -3474,7 +3629,6 @@ export function MessageList({
     ignoreProgrammaticScrollTopRef.current = nextScrollTop
     pendingAppearanceScrollTop.current = nextScrollTop
     setVirtualViewport((current) => ({ ...current, scrollTop: nextScrollTop }))
-    setMeasuredItemsVersion((version) => version + 1)
   }, [appearanceSignature, renderItemKeys, renderItemMetrics, resolvedSessionId, virtualItemHeights, virtualTranscriptWindow, virtualViewport.scrollTop])
 
   useLayoutEffect(() => {
@@ -3976,26 +4130,27 @@ export function MessageList({
 
   const handleNavigateToConversationItem = useCallback((
     item: ConversationNavigationItem,
-    options: { toolUseId?: string } = {},
+    options: Pick<ChatNavigationTarget, 'toolUseId' | 'permission'> = {},
   ) => {
     const container = scrollContainerRef.current
-    if (!container) return
+    const targetIsCurrent = () => lastSessionIdRef.current === resolvedSessionId && matchesNavigationPermission(
+      resolvedSessionId ? useChatStore.getState().sessions[resolvedSessionId] : undefined, options.permission,
+    )
+    if (!container || !targetIsCurrent()) return
 
     const viewportHeight = container.clientHeight || virtualViewport.viewportHeight || VIRTUAL_DEFAULT_VIEWPORT_HEIGHT
     restoringScrollAnchorRef.current = null
     userScrollIntentUntilRef.current = 0
     setProgrammaticNavigationItemId(item.id)
-    setHighlightedNavigationItemKey(item.renderItemKey)
-    // A tool call inside the item: its group opens onto it and the call itself
-    // takes the highlight, since the item is mostly the rows around it.
-    setHighlightedNavigationToolUseId(options.toolUseId ?? null)
+    const highlight = { sessionId: resolvedSessionId, itemKey: item.renderItemKey, ...options }
+    setNavigationHighlight(highlight)
 
     const scheduleHighlightClear = () => {
       if (navigationHighlightTimerRef.current !== null) {
         window.clearTimeout(navigationHighlightTimerRef.current)
       }
       navigationHighlightTimerRef.current = window.setTimeout(() => {
-        setHighlightedNavigationItemKey((current) => current === item.renderItemKey ? null : current)
+        setNavigationHighlight((current) => current === highlight ? null : current)
         navigationHighlightTimerRef.current = null
       }, 1400)
     }
@@ -4038,7 +4193,7 @@ export function MessageList({
       }
       const targetNode = toolNode ?? itemNode
 
-      if (targetNode) {
+      if (targetNode && targetIsCurrent()) {
         const targetRect = targetNode.getBoundingClientRect()
         const containerRect = container.getBoundingClientRect()
         if (targetRect.height > 0) {
@@ -4054,6 +4209,7 @@ export function MessageList({
     }
     requestAnimationFrame(() => alignTarget(1))
   }, [
+    resolvedSessionId,
     syncVirtualViewportFromContainer,
     virtualTranscriptWindow.offsets,
     virtualTranscriptWindow.totalHeight,
@@ -4109,7 +4265,7 @@ export function MessageList({
         const key = getRenderItemKey(items[index]!)
         handleNavigateToConversationItemRef.current(
           { id: key, renderItemKey: key, renderIndex: index, turnNumber: 0, preview: '', attachmentCount: 0 },
-          { toolUseId },
+          { toolUseId, permission: trajectoryNav.target.permission },
         )
       })
     })
@@ -4267,8 +4423,8 @@ export function MessageList({
 
   /** Only the item a jump landed on hears about it, so other memoized items keep their props. */
   const navigationToolUseIdFor = (item: RenderItem): string | undefined => (
-    highlightedNavigationToolUseId !== null && highlightedNavigationItemKey === getRenderItemKey(item)
-      ? highlightedNavigationToolUseId
+    highlightedNavigationItemKey === getRenderItemKey(item)
+      ? navigationHighlight?.toolUseId
       : undefined
   )
 
@@ -4299,7 +4455,7 @@ export function MessageList({
               // instant — which is why this, and not `isStreaming`, decides
               // whether a run stands open.
               isLive={chatState !== 'idle' && index === renderItems.length - 1 && !hasTrailingStreamingItem}
-              disclosureKey={getRenderItemKey(item)}
+              disclosureKey={resolvedSessionId ? groupMountKeys.keys.get(item.id) : undefined}
               revealToolUseId={navigationToolUseIdFor(item)}
               activityPresentation={mobileLayout ? 'sheet' : 'inline'}
             />
@@ -4429,9 +4585,6 @@ export function MessageList({
       <div
         ref={scrollContainerRef}
         onScroll={updateAutoScrollState}
-        // Native scroll anchoring carries position across content growth; the
-        // chat timeline mounts one array, so no page-boundary compensation is
-        // needed and disabling the browser anchor only adds a frame of jump.
         onClickCapture={handleDisclosureToggle}
         onWheel={handleWheelScrollIntent}
         onPointerDown={markUserScrollIntent}
@@ -4498,25 +4651,17 @@ export function MessageList({
             // row's own box; paint containment would cut them off.
             const paintContained = !(item.kind === 'message' && editActionByMessageId.get(item.message.id)?.editing)
 
-            return virtualTranscriptWindow.enabled ? (
-              <MeasuredRenderItem
+            return (
+              <TranscriptRow
                 key={mountKey}
                 itemKey={itemKey}
-                onHeightChange={handleVirtualItemHeightChange}
+                onHeightChange={virtualized ? handleVirtualItemHeightChange : undefined}
+                paintContained={!virtualized && paintContained}
                 highlighted={highlightedNavigationItemKey === itemKey}
                 railPosition={railPosition}
               >
                 {content}
-              </MeasuredRenderItem>
-            ) : (
-              <div
-                key={mountKey}
-                data-chat-render-item-key={itemKey}
-                data-turn-rail={railPosition}
-                className={`${CHAT_RENDER_ITEM_CLASS} ${paintContained ? 'chat-render-item--cv ' : ''}${turnRailClass(railPosition)} ${highlightedNavigationItemKey === itemKey ? 'chat-render-item--navigation-target' : ''}`}
-              >
-                {content}
-              </div>
+              </TranscriptRow>
             )
           })}
 
@@ -4699,6 +4844,7 @@ export const MessageBlock = memo(function MessageBlock({
         >
           <UserMessage
             content={message.content}
+            expertise={message.expertise}
             modelContent={message.modelContent}
             attachments={message.attachments}
             sessionReferences={message.sessionReferences}
@@ -4732,6 +4878,9 @@ export const MessageBlock = memo(function MessageBlock({
             turnOutputEvidence={turnOutputEvidence}
             isTurnOutputOwner={isTurnOutputOwner}
             turnCompletion={turnCompletion}
+            turnReview={sessionId && turnCompletion?.expertise && (
+              <ExpertiseReview sessionId={sessionId} reply={turnCompletion.expertise.reply} turn={turnCompletion.expertise} />
+            )}
           />
           {apiError && (
             <MagpieConnectionHint sessionId={sessionId} errorText={message.content} />
@@ -4742,7 +4891,7 @@ export const MessageBlock = memo(function MessageBlock({
     case 'thinking':
       // No wrapper padding: the row's own `-mx-2 … px-2` already lands its text
       // on the column's left edge, the same as one inside a run.
-      return <ThinkingBlock content={message.content} isActive={message.id === activeThinkingId} disclosureKey={message.id} />
+      return <ThinkingBlock content={message.content} isActive={message.id === activeThinkingId} disclosureKey={messageDisclosureKey(sessionId, message)} />
     case 'tool_use': {
       const scheduledResult = toolResult && parseScheduledTaskResult(message.toolName, toolResult.content, toolResult.isError)
       if (scheduledResult) return <ScheduledTaskCard result={scheduledResult} />
@@ -4751,6 +4900,7 @@ export const MessageBlock = memo(function MessageBlock({
           <AskUserQuestion
             sessionId={sessionId}
             requestId={message.permissionRequestId}
+            requestInstanceId={message.requestInstanceId}
             agentId={message.agentId}
             displayName={message.displayName}
             toolUseId={message.toolUseId}
@@ -4774,7 +4924,7 @@ export const MessageBlock = memo(function MessageBlock({
           isPending={message.isPending}
           status={message.status}
           partialInput={message.partialInput}
-          disclosureKey={message.toolUseId}
+          disclosureKey={messageDisclosureKey(sessionId, message)}
           toolUseId={message.parentToolUseId ? undefined : message.toolUseId}
           navigationHighlighted={navigationHighlighted}
           agentTaskNotification={
@@ -4791,14 +4941,16 @@ export const MessageBlock = memo(function MessageBlock({
           content={message.content}
           isError={message.isError}
           standalone
-          disclosureKey={message.id}
+          disclosureKey={messageDisclosureKey(sessionId, message)}
         />
       )
     case 'permission_request':
       return (
         <PermissionDialog
+          key={message.requestInstanceId}
           sessionId={sessionId}
           requestId={message.requestId}
+          requestInstanceId={message.requestInstanceId}
           agentId={message.agentId}
           toolName={message.toolName}
           input={message.input}
@@ -4845,8 +4997,8 @@ export const MessageBlock = memo(function MessageBlock({
     case 'compact_summary':
       return <CompactStatusDivider message={message} state={message.phase === 'compacting' ? 'compacting' : 'complete'} />
     case 'goal_event':
-      return message.action === 'status' && message.status === 'continuing'
-        ? <GoalContinuationDivider message={message} />
+      return message.action === 'status' && (message.status === 'continuing' || message.status === 'waiting_team')
+        ? <GoalStatusDivider message={message} />
         : <GoalEventCard message={message} />
     case 'background_task':
       return <BackgroundTaskEventCard message={message} sessionId={sessionId} />

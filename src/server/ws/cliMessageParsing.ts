@@ -252,66 +252,10 @@ export function extractLocalCommand(content: unknown): { name: string; args: str
   }
 }
 
-type GoalEventData = {
-  action: 'created' | 'replaced' | 'status' | 'paused' | 'resumed' | 'completed' | 'cleared' | 'message'
-  status?: string
-  objective?: string
-  budget?: string
-  elapsed?: string
-  continuations?: string
-  message?: string
-}
-
-export function extractGoalEvent(
-  output: string,
-  command?: { name: string; args: string },
-): GoalEventData | null {
-  if (command && command.name !== 'goal') return null
-
-  const trimmed = output.trim()
-  if (!trimmed) return null
-
-  if (trimmed === 'Goal cleared.' || trimmed.startsWith('Goal cleared:')) {
-    return { action: 'cleared', message: trimmed }
-  }
-  if (trimmed === 'Goal marked complete.') {
-    return { action: 'completed', message: trimmed }
-  }
-  if (trimmed === 'No active goal.') {
-    return { action: 'message', message: trimmed }
-  }
-  if (trimmed.startsWith('Goal continuing:')) {
-    return {
-      action: 'status',
-      status: 'continuing',
-      message: trimmed,
-    }
-  }
-
-  if (trimmed.startsWith('Goal set:')) {
-    const objective = trimmed.slice('Goal set:'.length).trim()
-    return {
-      action: 'created',
-      status: 'active',
-      objective: objective || undefined,
-      message: trimmed,
-    }
-  }
-
-  return command?.name === 'goal' ? { action: 'message', message: trimmed } : null
-}
-
-export function looksLikeGoalCommandOutput(output: string): boolean {
-  const trimmed = output.trim()
-  return (
-    trimmed.startsWith('Goal set:') ||
-    trimmed.startsWith('Goal continuing:') ||
-    trimmed.startsWith('Goal cleared:') ||
-    trimmed === 'Goal cleared.' ||
-    trimmed === 'Goal marked complete.' ||
-    trimmed === 'No active goal.'
-  )
-}
+export {
+  looksLikeGoalCommandOutput,
+  parseGoalCommandOutput as extractGoalEvent,
+} from '../../shared/goalCommandOutput.js'
 
 export function getCompactBoundaryMessage(cliMsg: any): string {
   const message = typeof cliMsg?.message === 'string' ? cliMsg.message.trim() : ''

@@ -3,7 +3,11 @@ import type { SessionRewindMode, SessionRewindResponse } from '../../api/session
 import { wsManager } from '../../api/websocket'
 import type { ActionDialogAction } from '@/components/ui/ActionDialog'
 import type { TranslationKey } from '../../i18n/locales/en'
-import { approvalConnectionReady, hasPendingPermissionRequests, isEngineUnresolved, useChatStore, usesNativeAgent } from '../../stores/chatStore'
+import {
+  approvalConnectionReady, hasPendingPermissionRequests, isEngineUnresolved, prepareCliInput,
+  supportsSessionExpertise, useChatStore, usesNativeAgent, type PreparedCliInput,
+} from '../../stores/chatStore'
+import { useExpertiseStore } from '../../stores/expertiseStore'
 import { useSessionStore } from '../../stores/sessionStore'
 import { isPendingRuntime, useSessionRuntimeStore } from '../../stores/sessionRuntimeStore'
 import { useSettingsStore } from '../../stores/settingsStore'
@@ -73,6 +77,7 @@ type EditRequest = {
   card: RewindableTurnCard
   draft: UserMessageEditDraft
   payload: UserMessageResendPayload
+  preparedCliInput: PreparedCliInput | undefined
 }
 
 type PendingConfirm = {
@@ -134,11 +139,13 @@ function editBlocked(
   sessionId: string,
   draft: UserMessageEditDraft,
   guard: EditGuard,
+  payload: UserMessageResendPayload,
   card?: EditableTurnCard,
   laterTurns?: number,
 ): TranslationKey | undefined {
   const session = useChatStore.getState().sessions[sessionId]
   const listed = useSessionStore.getState().sessions.find(row => row.id === sessionId)
+  if (payload.options.expertise?.ids.length && !supportsSessionExpertise(sessionId, session)) return 'expertise.unavailable'
   if (draft.agentTeam && !useSettingsStore.getState().agentTeamsEnabled) return 'chat.capabilities.teamsDisabled'
   if (!session || !approvalConnectionReady(session) || !wsManager.isConnected(sessionId) ||
       !isCurrentRewind(sessionId, guard) ||
@@ -162,8 +169,12 @@ function editBlocked(
   }
 }
 
-function fitsBudget(payload: UserMessageResendPayload) {
-  return checkUserMessageBudget(userMessageFrame(payload.content, payload.attachments, payload.options.sessionReferences))
+function fitsBudget(payload: UserMessageResendPayload, preparedCliInput: PreparedCliInput | undefined) {
+  const frame = userMessageFrame(
+    payload.content, payload.attachments, payload.options.sessionReferences, undefined, payload.options.expertise,
+  )
+  if (preparedCliInput) frame.clientMessageId = preparedCliInput.clientMessageId
+  return checkUserMessageBudget(frame)
 }
 
 // ChatInput saves its draft on tab changes. While mounted, ProseMirror's
@@ -203,7 +214,14 @@ export function restoreUserMessageDraft(
     }
     return false
   }
-  const restored = userMessageComposerPrefill(draft)
+  // Remember a legacy prompt as General even when the local preferences are
+  // still loading. A later retry must not attach the session's current selection.
+  const original = payload?.options.expertise ?? draft.expertise
+  const expertise = original ?? (useExpertiseStore.getState().status !== 'disabled' ? { version: 1 as const, ids: [] } : undefined)
+  const restored = {
+    ...userMessageComposerPrefill(draft),
+    ...(expertise && { expertise }),
+  }
   const prefill = payload || restored.attachments.length ? restored : { ...restored, attachments: undefined }
   if (payload || !store.sessions[sessionId]) {
     store.queueComposerPrefill(sessionId, prefill, { restoreMissingSession: true })
@@ -213,9 +231,18 @@ export function restoreUserMessageDraft(
   return true
 }
 
-function sendEdit(sessionId: string, payload: UserMessageResendPayload, t: Translate, agentTeam?: boolean) {
+function sendEdit(
+  sessionId: string,
+  payload: UserMessageResendPayload,
+  preparedCliInput: PreparedCliInput | undefined,
+  t: Translate,
+  agentTeam?: boolean,
+) {
   try {
-    return useChatStore.getState().sendMessage(sessionId, payload.content, payload.attachments, payload.options) !== false
+    // An explicit undefined means preflight chose the legacy frame without a receipt ID.
+    return useChatStore.getState().sendMessage(sessionId, payload.content, payload.attachments, {
+      ...payload.options, preparedCliInput,
+    }) !== false
   } catch {
     // The transport can fail after writing. Only an explicit refusal is safe to offer again.
     useUIStore.getState().addToast({ type: 'warning', message: t(agentTeam ? 'teams.memberDeliveryUnknown' : 'settings.runtime.native.unknown') })
@@ -303,13 +330,13 @@ export function useUserMessageEditResend({
 
   const runResend = useCallback(async (confirmation: PendingConfirm, mode: SessionRewindMode) => {
     const { request, preview } = confirmation
-    const { context: requestContext, source, messageId, card, draft, payload, guard } = request
+    const { context: requestContext, source, messageId, card, draft, payload, preparedCliInput, guard } = request
     const targetSessionId = requestContext.sessionId
     if (!targetSessionId || !isCurrentContext(requestContext) || pendingRequest.current !== request) return
     pendingRequest.current = null
     const addToast = useUIStore.getState().addToast
-    const reason = editBlocked(targetSessionId, draft, guard, card, request.visibleLaterTurns)
-    if (reason || !fitsBudget(payload)) {
+    const reason = editBlocked(targetSessionId, draft, guard, payload, card, request.visibleLaterTurns)
+    if (reason || !fitsBudget(payload, preparedCliInput)) {
       if (reason) addToast({ type: 'warning', message: t(reason) })
       setConfirm(null)
       return
@@ -361,8 +388,8 @@ export function useUserMessageEditResend({
     const stillPresent = removedId && current?.messages.some(message => message.type === 'user_text' &&
       (message.transcriptMessageId === removedId || message.id === removedId || message.id === messageId))
     const ready = refreshed && !stillPresent && isRewindIdle(source, { historyReplaced: true }) &&
-      !editBlocked(targetSessionId, draft, guard) && fitsBudget(payload)
-    const sent = ready && sendEdit(targetSessionId, payload, t, draft.agentTeam)
+      !editBlocked(targetSessionId, draft, guard, payload) && fitsBudget(payload, preparedCliInput)
+    const sent = ready && sendEdit(targetSessionId, payload, preparedCliInput, t, draft.agentTeam)
     if (sent === false) {
       const prefilled = restoreUserMessageDraft(targetSessionId, draft, t, payload)
       addToast({ type: 'warning', message: t(prefilled ? 'chat.editResendPrefilled' : 'settings.runtime.native.not_sent') })
@@ -378,18 +405,22 @@ export function useUserMessageEditResend({
     if (!isCurrentContext(requestContext) || requestContext.rewinding || pendingRequest.current) return
     const card = editableCards.get(messageId)
     if (!sessionId || !card || disabled || blockedReason || submittingMessageId || rewindingTurnId) return
-    const payload = buildUserMessageResendPayload(draft, { contextReferencesOnly })
+    const expertise = messageById.get(messageId)?.expertise
+    const payload = buildUserMessageResendPayload(draft, { contextReferencesOnly }, expertise)
     if (!payload) return
     draftsRef.current.set(JSON.stringify([sessionId, messageId]), draft)
     const guard = editing?.sessionId === sessionId && editing.messageId === messageId
       ? editing.guard
       : captureEditGuard(sessionId)
-    const reason = editBlocked(sessionId, draft, guard, card)
+    const reason = editBlocked(sessionId, draft, guard, payload, card)
     if (reason) {
       useUIStore.getState().addToast({ type: 'warning', message: t(reason) })
       return
     }
-    if (!fitsBudget(payload)) return
+    // Budget the exact wire ID before discarding a bubble or rewinding history.
+    // It belongs to this attempt only, so recovery can reuse the draft safely.
+    const preparedCliInput = prepareCliInput(sessionId, payload.content)
+    if (!fitsBudget(payload, preparedCliInput)) return
 
     if ('unconfirmed' in card) {
       // A WebView may have handed this frame to the device before the socket gap.
@@ -405,7 +436,7 @@ export function useUserMessageEditResend({
         return
       }
       closeEditor(sessionId, messageId)
-      if (sendEdit(sessionId, payload, t, draft.agentTeam) === false) {
+      if (sendEdit(sessionId, payload, preparedCliInput, t, draft.agentTeam) === false) {
         restoreUserMessageDraft(sessionId, draft, t, payload)
         useUIStore.getState().addToast({ type: 'warning', message: t('settings.runtime.native.not_sent') })
       }
@@ -418,7 +449,7 @@ export function useUserMessageEditResend({
       return
     }
     const request = {
-      context: requestContext, messageId, card, draft, payload, guard, source,
+      context: requestContext, messageId, card, draft, payload, preparedCliInput, guard, source,
       visibleLaterTurns: countLaterUserTurns(messagesRef.current, messageId),
     }
     pendingRequest.current = request
@@ -462,7 +493,7 @@ export function useUserMessageEditResend({
       return
     }
     setConfirm(confirmation)
-  }, [blockedReason, closeEditor, context, contextReferencesOnly, disabled, editableCards, editing, isCurrentContext, rewindingTurnId, runResend, sessionId, submittingMessageId, t])
+  }, [blockedReason, closeEditor, context, contextReferencesOnly, disabled, editableCards, editing, isCurrentContext, messageById, rewindingTurnId, runResend, sessionId, submittingMessageId, t])
 
   const editActionByMessageId = useMemo(() => {
     const result = new Map<string, UserMessageEditAction>()

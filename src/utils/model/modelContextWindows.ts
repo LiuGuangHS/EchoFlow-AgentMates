@@ -150,17 +150,21 @@ function findConfiguredModelLimit(
 export function getModelContextWindowFromEnvValue(
   model: string,
   raw: string | undefined,
+  runtimeModel?: string,
 ): number | undefined {
   if (!raw?.trim()) {
     return undefined
   }
 
   try {
-    const parsed = JSON.parse(raw) as Record<string, unknown>
-    return findConfiguredModelLimit(
-      model,
-      normalizeConfiguredContextWindows(parsed),
-    )
+    const configured = normalizeConfiguredContextWindows(JSON.parse(raw))
+    // A gateway can return the chosen backend instead of the requested group.
+    // Only the group's own entry can override a known backend, never a suffix.
+    if (runtimeModel?.startsWith('group/')) {
+      const routeWindow = configured[normalizeModelContextKey(runtimeModel)]
+      if (routeWindow !== undefined) return routeWindow
+    }
+    return findConfiguredModelLimit(model, configured)
   } catch {
     return undefined
   }

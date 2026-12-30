@@ -236,6 +236,13 @@ function getSessionCollaborationOwner(): CollaborationOwner {
   return current
 }
 
+/** Reading the task list must never initiate collaboration recovery or dispatch. */
+export async function readSessionCompletionStates() {
+  const owner = getSessionCollaborationOwner()
+  await owner.ready
+  return owner.service.listCompletionStates()
+}
+
 export async function getSessionCollaborationService(): Promise<SessionCollaborationService> {
   const owner = getSessionCollaborationOwner()
   await owner.ready

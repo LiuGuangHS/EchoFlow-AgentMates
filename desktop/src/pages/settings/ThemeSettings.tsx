@@ -165,18 +165,35 @@ function ThemeEditor({ draft }: { draft: ThemeManifest }) {
 
 function ThemeLibrary({ openStudio }: { openStudio: () => void }) {
   const t = useTranslation()
+  const workspace = getPhoneWorkspace()
+  const canExport = !workspace || workspace.fileExport
   const { snapshot, start, edit, apply, remove, refresh, error, loading, saving } = useThemeStore()
   const base = useUIStore(state => state.theme)
   const [pending, setPending] = useState<{ entry: SavedTheme; revision: number }>()
   const [exportFailed, setExportFailed] = useState(false)
   const issue = exportFailed ? 'unavailable' : error
+
+  async function exportTheme(manifest: ThemeManifest) {
+    try {
+      if (await downloadTheme(manifest)) {
+        useUIStore.getState().addToast({ type: 'success', message: t('common.fileSaved') })
+      }
+    } catch {
+      if (getPhoneWorkspace()) {
+        useUIStore.getState().addToast({ type: 'error', message: t('common.fileSaveFailed') })
+      } else {
+        setExportFailed(true)
+      }
+    }
+  }
+
   return (
     <SettingsGroup>
       <SettingsBlock className="flex flex-wrap items-center gap-2">
         <Button disabled={!snapshot || saving} onClick={() => start(base, t(themeKey('new')))}>
           {t(themeKey('new'))}
         </Button>
-        {!getPhoneWorkspace() && (
+        {!workspace && (
           <Button variant="secondary" disabled={!snapshot || saving} onClick={openStudio}>
             <Palette size={14} aria-hidden="true" />
             {t(themeKey('studio'))}
@@ -232,9 +249,7 @@ function ThemeLibrary({ openStudio }: { openStudio: () => void }) {
                 {t('settings.plugins.apply')}
               </Button>
               <Button size="sm" variant="ghost" disabled={saving} onClick={() => edit(id)}>{t('settings.memory.edit')}</Button>
-              <Button size="sm" variant="ghost" onClick={() => {
-                try { downloadTheme(manifest) } catch { setExportFailed(true) }
-              }}>
+              <Button size="sm" variant="ghost" disabled={!canExport} onClick={() => void exportTheme(manifest)}>
                 {t(themeKey('export'))}
               </Button>
               <Button size="sm" variant="danger-ghost" disabled={saving} onClick={() => setPending({ entry, revision: snapshot.revision })}>

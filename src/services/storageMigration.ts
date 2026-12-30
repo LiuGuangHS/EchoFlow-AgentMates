@@ -6,10 +6,12 @@ import { DatabaseSync } from 'node:sqlite'
 
 import { LOCAL_INDEX_SCHEMA_VERSION, migrateLocalIndexDatabase } from '../server/services/localIndex/migrations'
 import { captureSourceFingerprint, deserializeSourceFingerprint } from '../server/services/localIndex/sourceFingerprint'
+import { isScheduledTaskRevision } from '../server/services/scheduledTaskMigrations'
 
 import { constants, lstatSync, realpathSync } from 'node:fs'
 
 import { ensureEchoFlowConfigRoot, getDefaultEchoFlowConfigDir, isEchoFlowOwnershipMarker, resolveStorageBinding, upgradeEchoFlowOwnershipMarker, type StorageBinding } from '../utils/echoFlowConfigRoot'
+import { decodeJsonText, isRawJsonValue, parseStoredJson, preserveStoredNumber } from '../utils/jsonRead'
 import { PRODUCT_IDENTITY } from '../utils/productIdentity.generated'
 
 import { relocateManagedData } from '../utils/storageMigrationMetadata'
@@ -1587,11 +1589,34 @@ function assertSourceScope(source: StorageMigrationSource, binding: StorageBindi
   if (source.destination !== undefined && (!safeRelative(source.destination) || isWithin(source.directory, path.join(binding.root, source.destination)))) throw new Error('Invalid or self-overlapping storage destination')
 }
 
+async function readManagedJson(file: string, digest?: string): Promise<unknown> {
+  const bytes = await fs.readFile(file)
+  if (digest !== undefined && createHash('sha256').update(bytes).digest('hex') !== digest) {
+    throw new Error(`Migration file bytes changed: ${file}`)
+  }
+  return parseStoredJson(decodeJsonText(bytes), {
+    reviver: preserveStoredNumber,
+    isVersionField: path.basename(file) === 'scheduled_tasks.json' ? isScheduledTaskRevision : undefined,
+  })
+}
+
+function storedObject(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value) && !isRawJsonValue(value)
+}
+
 async function assertLegacyProviders(directory: string): Promise<void> {
   const file = path.join(directory, 'providers.json')
   const identity = await regularIdentity(file)
-  const providers = JSON.parse(await fs.readFile(file, 'utf8'))
-  if (!providers || !Array.isArray(providers.providers) || !('activeId' in providers || 'activeProviderId' in providers) || !providers.providers.every((provider: Record<string, unknown>) => provider && typeof provider.id === 'string' && typeof provider.presetId === 'string' && typeof provider.apiKey === 'string' && provider.models && typeof provider.models === 'object' && ['main', 'haiku', 'sonnet', 'opus'].every(key => typeof (provider.models as Record<string, unknown>)[key] === 'string'))) throw new Error('Unproven legacy product subtree')
+  const providers = await readManagedJson(file, identity.digest)
+  if (!storedObject(providers) || !Array.isArray(providers.providers) ||
+    !('activeId' in providers || 'activeProviderId' in providers) ||
+    !providers.providers.every(provider => {
+      if (!storedObject(provider)) return false
+      const models = provider.models
+      return typeof provider.id === 'string' && typeof provider.presetId === 'string' &&
+        typeof provider.apiKey === 'string' && storedObject(models) &&
+        ['main', 'haiku', 'sonnet', 'opus'].every(key => typeof models[key] === 'string')
+    })) throw new Error('Unproven legacy product subtree')
   await checkFile(file, identity)
 }
 
@@ -2536,6 +2561,14 @@ async function importWindowsSplitProfile(input: StorageMigrationInput): Promise<
       }
       signal.throwIfAborted()
     }
+    // Validate locked settings before a new intent binds the source digest.
+    const upgrade = hooks.upgradeJson
+    for (const { relative, identity } of files) {
+      const parts = relative.split(path.sep)
+      if (parts.length === 2 && parts[1] === 'settings.json') {
+        upgrade(path.join(INTERNAL_DIR, 'settings.json'), await readManagedJson(path.join(shared, relative), identity.digest))
+      }
+    }
     const providers = path.join(binding.internalDir, 'providers.json')
     await assertLegacyProviders(binding.internalDir)
     await assertLegacyProviders(path.join(shared, LEGACY_INTERNAL_DIR))
@@ -2565,11 +2598,12 @@ async function importWindowsSplitProfile(input: StorageMigrationInput): Promise<
       await copyExclusive(path.join(shared, file.relative), path.join(snapshots, file.relative), file.identity.digest, history, binding.root)
     })
     const providerPath = path.join(INTERNAL_DIR, 'providers.json')
-    const upgrade = hooks.upgradeJson
     const readProviders = async (file: string) => {
-      const value = JSON.parse(await fs.readFile(file, 'utf8'))
+      const value = await readManagedJson(file)
       const upgraded = upgrade(providerPath, value) as { providers: { id: string }[]; providerOrder: string[]; activeId: string | null }
-      if (upgraded.providers.length !== value.providers.length) throw new Error('Unsupported saved provider in Windows snapshot')
+      if (!storedObject(value) || !Array.isArray(value.providers) || upgraded.providers.length !== value.providers.length) {
+        throw new Error('Unsupported saved provider in Windows snapshot')
+      }
       return upgraded
     }
     const current = await readProviders(saved)
@@ -2596,7 +2630,6 @@ async function importWindowsSplitProfile(input: StorageMigrationInput): Promise<
     for (const file of selected) {
       const parts = file.relative.split(path.sep)
       const source = path.join(snapshots, file.relative)
-      if (parts.length === 2 && parts[1] === 'settings.json') upgrade(path.join(INTERNAL_DIR, 'settings.json'), JSON.parse(await fs.readFile(source, 'utf8')))
       if (parts.length === 3 && parts[1] === 'db' && indexes.has(parts[2]!)) {
         await hooks.validateSQLite(source, copy => {
           if (parts[2] === 'index-v1.sqlite') return
@@ -2832,8 +2865,7 @@ function stagedFile(binding: StorageBinding, journal: StorageJournal, entry: Imp
 
 function mergeObject(a: unknown, b: unknown, label: string): unknown {
   if (JSON.stringify(a) === JSON.stringify(b)) return a
-  const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value)
-  if (!record(a) || !record(b)) throw new Error(`Conflicting storage entity (originals retained): ${label}`)
+  if (!storedObject(a) || !storedObject(b)) throw new Error(`Conflicting storage entity (originals retained): ${label}`)
   const output: Record<string, unknown> = { ...a }
   for (const [key, value] of Object.entries(b)) {
     // Define own properties: legacy JSON may legally contain __proto__.
@@ -3049,16 +3081,19 @@ async function prepareMergedFiles(binding: StorageBinding, journal: StorageJourn
     if (first.destination !== path.join('echoflow-code', 'settings.json') && first.destination !== path.join('echoflow-code', 'providers.json') && first.destination !== 'app.json') {
       throw new Error(`Conflicting storage entity (originals retained): ${first.destination}`)
     }
-    const initial: unknown = first.baseline ? JSON.parse(await fs.readFile(target, 'utf8')) : JSON.parse(await fs.readFile(stagedFile(binding, journal, first), 'utf8'))
     const marker = first.destination === 'app.json'
+    const read = marker
+      ? async (file: string): Promise<unknown> => JSON.parse(await fs.readFile(file, 'utf8'))
+      : readManagedJson
+    const initial = await read(first.baseline ? target : stagedFile(binding, journal, first))
     let merged: unknown = marker
       ? upgradeEchoFlowOwnershipMarker(initial, first.baseline ? binding.root : journal.sources[first.source]!.directory)
       : hooks.upgradeJson ? hooks.upgradeJson(first.destination, initial) : initial
     for (const entry of entries) {
-      const staged = JSON.parse(await fs.readFile(stagedFile(binding, journal, entry), 'utf8'))
+      const staged = await read(stagedFile(binding, journal, entry))
       const value = marker ? upgradeEchoFlowOwnershipMarker(staged, journal.sources[entry.source]!.directory) : staged
-      if (first.destination.endsWith('providers.json') && merged && value && typeof merged === 'object' && typeof value === 'object' && Array.isArray((merged as any).providers) && Array.isArray(value.providers)) {
-        merged = mergeProviderIndexes(merged as Record<string, unknown>, value, first.destination)
+      if (first.destination.endsWith('providers.json') && storedObject(merged) && storedObject(value) && Array.isArray(merged.providers) && Array.isArray(value.providers)) {
+        merged = mergeProviderIndexes(merged, value, first.destination)
       } else merged = mergeObject(merged, value, first.destination)
     }
     for (const entry of entries) {
@@ -3300,7 +3335,7 @@ async function advanceTransaction(binding: StorageBinding, journal: StorageJourn
     for (const entry of journal.entries) {
       if ([path.join('echoflow-code', 'providers.json'), path.join('echoflow-code', 'settings.json'), 'scheduled_tasks.json'].includes(entry.destination)) {
         const staged = stagedFile(binding, journal, entry)
-        const value: unknown = JSON.parse(await fs.readFile(staged, 'utf8'))
+        const value = await readManagedJson(staged, entry.stagedDigest)
         if (hooks.upgradeJson) await durableJson(staged, hooks.upgradeJson(entry.destination, value))
         else if (entry.destination.endsWith('providers.json') || entry.destination === 'scheduled_tasks.json' || (value && typeof value === 'object' && 'schemaVersion' in value)) throw new Error(`Schema migration hook required: ${entry.destination}`)
         entry.stagedDigest = (await regularIdentity(staged)).digest

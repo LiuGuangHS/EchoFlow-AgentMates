@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
+import { createHash } from 'node:crypto'
 import * as fs from 'fs/promises'
 import * as os from 'os'
 import * as path from 'path'
@@ -9,6 +10,7 @@ import { readActiveProviderManagedEnv } from '../services/providerRuntimeEnv.js'
 import { getImageGenerationRuntimeConfig } from '../../services/imageGeneration/config.js'
 import { completeStorageMigration, recoverStorageMigration, type StorageMigrationResult } from '../../services/storageMigration'
 import { buildEchoFlowOwnershipMarker, resolveStorageBinding } from '../../utils/echoFlowConfigRoot'
+import { decodeJsonText } from '../../utils/jsonRead.js'
 import {
   CURRENT_PROVIDER_INDEX_SCHEMA_VERSION,
   ensurePersistentStorageUpgraded,
@@ -865,6 +867,175 @@ describe('persistent storage upgrade migrations', () => {
     expect(JSON.parse(await fs.readFile(path.join(dir, 'providers.json'), 'utf8')).custom).toBe('index')
     expect((await service.getManagedSettings()).custom).toBe('managed')
     expect((await new SettingsService().getUserSettings()).custom).toBe('user')
+    expect((await fs.readdir(dir)).some(name => name.includes('.invalid-'))).toBe(false)
+    expect((await fs.readdir(tempDir)).some(name => name.includes('.invalid-'))).toBe(false)
+  })
+
+  test.each(['user', 'managed', 'index'])('PowerShell UTF-16LE survives %s startup and subsequent edits', async scope => {
+    const dir = scope === 'user' ? tempDir : path.join(tempDir, 'echoflow-code')
+    await fs.mkdir(dir, { recursive: true })
+    const file = path.join(dir, scope === 'index' ? 'providers.json' : 'settings.json')
+    const custom = { label: '原始偏好 📂 \uFFFD' }
+    const original = { ...(scope === 'index' && { providers: [] }), custom }
+    const bytes = Buffer.from('\uFEFF' + JSON.stringify(original), 'utf16le')
+    await fs.writeFile(file, bytes)
+
+    const service = new ProviderService()
+    if (scope === 'index') await createFixtureProvider(service)
+    if (scope === 'managed') await service.updateManagedSettings({ model: 'edited' })
+    if (scope === 'user') await new SettingsService().updateUserSettings({ model: 'edited' })
+
+    const saved = JSON.parse(await fs.readFile(file, 'utf8'))
+    expect(saved.custom).toEqual(custom)
+    if (scope === 'index') expect(saved.providers).toHaveLength(1)
+    else expect(saved.model).toBe('edited')
+    expect((await fs.readdir(dir)).some(name => name.includes('.invalid-'))).toBe(false)
+  })
+
+  test('re-reads precise PowerShell UTF-16LE index extensions written after startup', async () => {
+    const service = new ProviderService()
+    await service.listProviders()
+    const dir = path.join(tempDir, 'echoflow-code')
+    await fs.mkdir(dir, { recursive: true })
+    const file = path.join(dir, 'providers.json')
+    const raw = '\uFEFF{"providers":[],"custom":{"id":9007199254740993,"ratio":0.10000000000000001}}'
+    await fs.writeFile(file, raw, 'utf16le')
+    const provider = await createFixtureProvider(service)
+    const saved = await fs.readFile(file, 'utf8')
+    expect(saved).toContain('9007199254740993')
+    expect(saved).toContain('0.10000000000000001')
+    expect((await service.listProviders()).providers.map(row => row.id)).toEqual([provider.id])
+    expect((await fs.readdir(dir)).some(name => name.includes('.invalid-'))).toBe(false)
+  })
+
+  test('retains a PowerShell BOM only when requested by a metadata reader', () => {
+    const text = '\uFEFF{"label":"\uFEFF保留"}'
+    for (const encoding of ['utf8', 'utf16le'] as const) {
+      const bytes = Buffer.from(text, encoding)
+      expect(decodeJsonText(bytes)).toBe(text.slice(1))
+      expect(decodeJsonText(bytes, { preserveBOM: true })).toBe(text)
+    }
+  })
+
+  test.each([
+    ['trailing byte', Buffer.concat([Buffer.from('\uFEFF{"custom":true}', 'utf16le'), Buffer.from([0])])],
+    ['unpaired surrogate', Buffer.from('\uFEFF{"custom":"\uD800"}', 'utf16le')],
+    ['repeated BOM', Buffer.from('\uFEFF\uFEFF{"custom":true}', 'utf16le')],
+    ['reversed BOM', Buffer.from('\uFEFF{"custom":true}', 'utf16le').swap16()],
+    ['missing BOM', Buffer.from('{"custom":true}', 'utf16le')],
+  ] as const)('quarantines invalid UTF-16 settings byte-for-byte (%s)', async (_reason, bytes) => {
+    const file = path.join(tempDir, 'settings.json')
+    await fs.writeFile(file, bytes)
+    await new SettingsService().updateUserSettings({ model: 'edited' })
+    const copies = (await fs.readdir(tempDir)).filter(name => name.startsWith('settings.json.invalid-'))
+    expect(copies).toHaveLength(1)
+    expect(await fs.readFile(path.join(tempDir, copies[0]!))).toEqual(bytes)
+    expect(JSON.parse(await fs.readFile(file, 'utf8'))).toEqual({ model: 'edited' })
+  })
+
+  test.each([
+    ['duplicate key', '{"schemaVersion":999,"\\u0073chemaVersion":1}'],
+    ['rounded version', '{"schemaVersion":1.0000000000000001}'],
+  ])('blocks a UTF-16LE managed edit with a %s without quarantining the original', async (_reason, raw) => {
+    await ensurePersistentStorageUpgraded()
+    const dir = path.join(tempDir, 'echoflow-code')
+    await fs.mkdir(dir, { recursive: true })
+    const file = path.join(dir, 'settings.json')
+    const bytes = Buffer.from('\uFEFF' + raw, 'utf16le')
+    await fs.writeFile(file, bytes)
+    await expect(new ProviderService().updateManagedSettings({ model: 'edited' })).rejects.toThrow()
+    expect(await fs.readFile(file)).toEqual(bytes)
+    expect((await fs.readdir(dir)).filter(name => name.startsWith('settings.json'))).toEqual(['settings.json'])
+  })
+
+  test.each(['user', 'managed', 'index'])('preserves precise JSON extension values during a %s write', async scope => {
+    const internal = path.join(tempDir, 'echoflow-code')
+    await fs.mkdir(internal, { recursive: true })
+    const file = path.join(scope === 'user' ? tempDir : internal, scope === 'index' ? 'providers.json' : 'settings.json')
+    const raw = '{"future":[{"id":9007199254740993,"ratio":0.10000000000000001}],"providers":[]}'
+    await fs.writeFile(file, raw)
+    const service = new ProviderService()
+    if (scope === 'index') await createFixtureProvider(service)
+    if (scope === 'managed') await service.updateManagedSettings({ model: 'edited' })
+    if (scope === 'user') {
+      const user = new SettingsService()
+      expect((await user.getUserSettings()).future).toEqual(JSON.parse(raw).future)
+      await user.updateUserSettings({ model: 'edited' })
+    }
+    const saved = await fs.readFile(file, 'utf8')
+    expect(saved).toContain('9007199254740993')
+    expect(saved).toContain('0.10000000000000001')
+    if (scope === 'index') expect(JSON.parse(saved).providers).toHaveLength(1)
+    else expect(JSON.parse(saved).model).toBe('edited')
+  })
+
+  test('precise provider extensions follow the surviving record after deletion', async () => {
+    const service = new ProviderService()
+    const first = await createFixtureProvider(service)
+    const second = await service.addProvider({
+      presetId: 'custom', name: 'Second', apiKey: 'fake2', baseUrl: 'http://127.0.0.1/fixture',
+      apiFormat: 'anthropic', models: fixtureModels,
+    })
+    const file = path.join(tempDir, 'echoflow-code', 'providers.json')
+    const data = JSON.parse(await fs.readFile(file, 'utf8'))
+    data.activeId = null
+    for (const row of data.providers) row.futureId = row.id === first.id ? 'first-id' : 'second-id'
+    await fs.writeFile(file, JSON.stringify(data).replace('"first-id"', '9007199254740992').replace('"second-id"', '9007199254740993'))
+    await service.deleteProvider(first.id)
+    const saved = await fs.readFile(file, 'utf8')
+    expect(JSON.parse(saved).providers.map((row: { id: string }) => row.id)).toEqual([second.id])
+    expect(saved).toContain('9007199254740993')
+    expect(saved).not.toContain('9007199254740992')
+  })
+
+  test.each(['user', 'managed', 'index'])('a duplicate key cannot hide future %s data from a writer', async scope => {
+    const internal = path.join(tempDir, 'echoflow-code')
+    await fs.mkdir(internal, { recursive: true })
+    const file = path.join(scope === 'user' ? tempDir : internal, scope === 'index' ? 'providers.json' : 'settings.json')
+    const raw = scope === 'user'
+      ? '{"permissions":{"allow":["Read"],"\\u0061llow":["Write"]}}'
+      : '{"schemaVersion":999,"\\u0073chemaVersion":1,"providers":[]}'
+    await fs.writeFile(file, raw)
+    const service = new ProviderService()
+    const change = scope === 'index' ? createFixtureProvider(service)
+      : scope === 'managed' ? service.updateManagedSettings({ model: 'edited' })
+        : new SettingsService().updateUserSettings({ model: 'edited' })
+    await expect(change).rejects.toThrow()
+    expect(await fs.readFile(file, 'utf8')).toBe(raw)
+    expect((await fs.readdir(path.dirname(file))).some(name => name.includes('.invalid-') || name.includes('.bak-'))).toBe(false)
+  })
+
+  test('a rounded schema cannot authorize a managed edit, but equivalent decimal versions remain readable', async () => {
+    const internal = path.join(tempDir, 'echoflow-code')
+    await fs.mkdir(internal, { recursive: true })
+    const file = path.join(internal, 'settings.json')
+    const service = new ProviderService()
+    for (const version of ['1.0000000000000001', '1e-999']) {
+      const raw = '{"schemaVersion":' + version + ',"extra":true}'
+      await fs.writeFile(file, raw)
+      await expect(service.updateManagedSettings({ model: 'edited' })).rejects.toThrow()
+      expect(await fs.readFile(file, 'utf8')).toBe(raw)
+    }
+    await fs.writeFile(file, '{"schemaVersion":0.10e1,"extra":true}')
+    await service.updateManagedSettings({ model: 'edited' })
+    expect(JSON.parse(await fs.readFile(file, 'utf8'))).toEqual({ schemaVersion: 1, extra: true, model: 'edited' })
+  })
+
+  test('a duplicate recovery version cannot authorize a provider rollback', async () => {
+    const internal = path.join(tempDir, 'echoflow-code')
+    await fs.mkdir(internal, { recursive: true })
+    const file = path.join(internal, 'providers.json.pending')
+    const managed = path.join(internal, 'settings.json')
+    const current = '{"model":"keep"}'
+    const raw = JSON.stringify({
+      version: 1, beforeIndex: null, afterIndex: 'a'.repeat(64),
+      managed: { before: null, beforeHash: null, afterHash: createHash('sha256').update(current).digest('hex') },
+    }).replace('{', '{"version":99,')
+    await fs.writeFile(file, raw)
+    await fs.writeFile(managed, current)
+    await expect(ensurePersistentStorageUpgraded()).rejects.toThrow()
+    expect(await fs.readFile(file, 'utf8')).toBe(raw)
+    expect(await fs.readFile(managed, 'utf8')).toBe(current)
   })
 
   test.each(['user', 'managed', 'startup'])('preserves invalid UTF-8 inside a %s JSON string', async kind => {
@@ -941,6 +1112,48 @@ describe('persistent storage upgrade migrations', () => {
     expect(JSON.parse(await fs.readFile(managed, 'utf8')).traceCapture.extension).toBe(true)
     expect(await fs.exists(index + '.pending')).toBe(true)
   })
+
+  test.each(['receipt', 'index'])(
+    'pending provider edit rechecks the %s during recovery staging and retries idempotently', async target => {
+      const service = new ProviderService()
+      const { id } = await createFixtureProvider(service)
+      const dir = path.join(tempDir, 'echoflow-code')
+      const managed = path.join(dir, 'settings.json')
+      const index = path.join(dir, 'providers.json')
+      const pending = index + '.pending'
+      const original = '{"custom":"previous"}'
+      await fs.writeFile(managed, original)
+      const rename = fs.rename
+      let published = false
+      const trap = spyOn(fs, 'rename').mockImplementation(async (source, destination) => {
+        if (destination === index || (destination === managed && published)) throw new Error('fixture interruption')
+        await rename(source, destination)
+        if (destination === managed) published = true
+      })
+      try {
+        await expect(service.activateProvider(id)).rejects.toThrow('fixture interruption')
+      } finally { trap.mockRestore() }
+      const staged = await fs.readFile(managed)
+      const participant = target === 'receipt' ? pending : index
+      const previous = await fs.readFile(participant)
+      const changed = Buffer.concat([previous, Buffer.from('\n')])
+      const write = fs.writeFile
+      const race = spyOn(fs, 'writeFile').mockImplementation(async (...args) => {
+        await write(...args)
+        if (String(args[0]).startsWith(managed + '.tmp.')) await write(participant, changed)
+      })
+      try {
+        await expect(service.listProviders()).rejects.toMatchObject({ statusCode: 409 })
+      } finally { race.mockRestore() }
+      expect(await fs.readFile(participant)).toEqual(changed)
+      expect(await fs.readFile(managed)).toEqual(staged)
+      await fs.writeFile(participant, previous)
+      expect((await service.listProviders()).activeId).toBeNull()
+      expect(await fs.exists(pending)).toBe(false)
+      expect((await new ProviderService().listProviders()).activeId).toBeNull()
+      expect(await fs.readFile(managed, 'utf8')).toBe(original)
+    },
+  )
 
   test('official activation rechecks managed bytes after staging the provider index', async () => {
     const service = new ProviderService()

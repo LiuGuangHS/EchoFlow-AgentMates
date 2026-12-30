@@ -2,11 +2,11 @@ import { describe, expect, test } from 'bun:test'
 import type { OpenAIChatStreamChunk, OpenAIChatStreamFrame } from '../transform/types.js'
 import { openaiChatStreamToAnthropic } from './openaiChatStreamToAnthropic.js'
 
-function chunk(delta: Record<string, unknown>, finish: string | null = null): string {
-  return `data: ${JSON.stringify({ id: 'fixture', choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`
+function chunk(delta: Record<string, unknown>, finish: string | null = null, usage?: OpenAIChatStreamChunk['usage']): string {
+  return `data: ${JSON.stringify({ id: 'fixture', choices: [{ index: 0, delta, finish_reason: finish }], usage })}\n\n`
 }
 
-async function collect(input: string, bytewise = false) {
+async function collect(input: string, bytewise = false, costCurrency?: 'USD') {
   const bytes = new TextEncoder().encode(input)
   const source = new ReadableStream<Uint8Array>({
     start(controller) {
@@ -15,7 +15,7 @@ async function collect(input: string, bytewise = false) {
       controller.close()
     },
   })
-  const output = await new Response(openaiChatStreamToAnthropic(source, 'fixture')).text()
+  const output = await new Response(openaiChatStreamToAnthropic(source, 'fixture', costCurrency)).text()
   return output.split('\n\n').filter(Boolean).map(frame => JSON.parse(frame.split('\ndata: ')[1]))
 }
 
@@ -209,4 +209,103 @@ test('nested prompt cache survives zero direct cache creation in streaming usage
   const events = await collect(chunk({ content: 'Done' }) + chunk({}, 'stop')
     + `data: ${JSON.stringify({ choices: [], usage })}\n\ndata: [DONE]\n\n`)
   expect(events.find(e => e.type === 'message_delta').usage).toMatchObject({ input_tokens: 1453, output_tokens: 551, cache_read_input_tokens: 147840 })
+})
+
+describe('Chat stream usage snapshots', () => {
+  const done = 'data: [DONE]\n\n'
+  const tail = (usage: unknown) => `data: ${JSON.stringify({ usage })}\n\n`
+
+  async function terminalUsage(input: string, costCurrency?: 'USD') {
+    const events = await collect(input, false, costCurrency)
+    const terminal = events.filter(e => ['message_delta', 'message_stop', 'error'].includes(e.type))
+    expect(terminal.map(e => e.type)).toEqual(['message_delta', 'message_stop'])
+    return terminal[0].usage
+  }
+
+  test('retains usage on content and standalone frames preceding finish at EOF', async () => {
+    const input = chunk({ content: 'ok' }, null, { prompt_tokens: 100 })
+      + tail({ completion_tokens: 20 }) + chunk({}, 'stop')
+    expect(await terminalUsage(input)).toEqual({ input_tokens: 100, output_tokens: 20 })
+  })
+
+  test('repeated completion snapshots replace the output alias without losing the prompt', async () => {
+    const finish = chunk({ content: 'ok' }, 'stop', { prompt_tokens: 100, output_tokens: 3 })
+    const update = 'data: {"choices":[],"usage":{"completion_tokens":20}}\n\n'
+    expect(await terminalUsage(finish + update + update + done)).toEqual({ input_tokens: 100, output_tokens: 20 })
+  })
+
+  test('new Chat counters replace older input, output and cache aliases, including explicit zeros', async () => {
+    const finish = chunk({ content: 'ok' }, 'stop', {
+      input_tokens: 90, output_tokens: 3, input_tokens_details: { cached_tokens: 10 },
+    })
+    const update = tail({ prompt_tokens: 100, completion_tokens: 20, prompt_tokens_details: { cached_tokens: 40 } })
+    expect(await terminalUsage(finish + update)).toEqual({
+      input_tokens: 60, output_tokens: 20, cache_read_input_tokens: 40,
+    })
+    const clear = tail({ completion_tokens: 0, prompt_tokens_details: { cached_tokens: 0 } })
+    expect(await terminalUsage(finish + update + clear)).toEqual({ input_tokens: 100, output_tokens: 0 })
+  })
+
+  test('an empty detail or usage tail preserves late cached tokens while resolving the total', async () => {
+    const input = chunk({ content: 'ok' }, 'stop', { total_tokens: 120 })
+      + tail({ prompt_tokens_details: { cached_tokens: 40 } })
+      + chunk({}, null, { completion_tokens: 20, prompt_tokens_details: {} })
+      + tail({}) + tail(null) + tail([]) + done
+    expect(await terminalUsage(input)).toEqual({ input_tokens: 60, output_tokens: 20, cache_read_input_tokens: 40 })
+  })
+
+  test('malformed counters cannot erase valid counts or block valid updates', async () => {
+    const finish = chunk({ content: 'ok' }, 'stop', {
+      input_tokens: 80, output_tokens: 7, cache_read_input_tokens: 10, cache_creation_input_tokens: 4,
+    })
+    const update = tail({ input_tokens: '2', output_tokens: 0, cache_read_input_tokens: -1, cache_creation_input_tokens: null })
+    expect(await terminalUsage(finish + update + done)).toEqual({
+      input_tokens: 80, output_tokens: 0, cache_read_input_tokens: 10, cache_creation_input_tokens: 4,
+    })
+  })
+
+  test('deducts a cache split once across duplicate and malformed usage tails', async () => {
+    const prompt = { prompt_tokens: 800, prompt_cache_hit_tokens: 640 }
+    const finish = chunk({ content: 'ok' }, 'stop', prompt)
+    const update = tail({ prompt_cache_miss_tokens: 160, completion_tokens: 20 })
+    const invalid = tail({ prompt_cache_hit_tokens: -1, prompt_cache_miss_tokens: 'wrong' })
+    expect(await terminalUsage(finish + update + update + invalid + done)).toEqual({
+      input_tokens: 160, output_tokens: 20, cache_read_input_tokens: 640,
+    })
+  })
+
+  test('cost needs one complete receipt, survives sparse updates and can be explicitly zeroed', async () => {
+    const finish = chunk({ content: 'ok' }, 'stop', { prompt_tokens: 6 })
+    const ambiguous = tail({ cost: 5 }) + tail({ currency: 'USD', completion_tokens: 2 })
+    const complete = tail({ cost: 1.5, currency: 'EUR' })
+    const zero = tail({ cost_usd: 0 })
+    const tokens = { input_tokens: 6, output_tokens: 2 }
+    expect(await terminalUsage(finish + ambiguous + done)).toEqual(tokens)
+    expect(await terminalUsage(finish + ambiguous + done, 'USD')).toEqual({
+      ...tokens, cost: { amount: 5, currency: 'USD' },
+    })
+    const invalid = tail({ cost_usd: 4, cost: 3 }) + tail({ cost: -1, currency: 'USD' })
+    expect(await terminalUsage(finish + complete + ambiguous + invalid + done)).toEqual({
+      ...tokens, cost: { amount: 1.5, currency: 'EUR' },
+    })
+    expect(await terminalUsage(finish + ambiguous + complete + zero + zero + done)).toEqual({
+      ...tokens, cost: { amount: 0, currency: 'USD' },
+    })
+  })
+
+  test('a late error discards pending usage and a same-id retry starts with no counters', async () => {
+    const finish = chunk({ content: 'first' }, 'stop', { prompt_tokens: 100, prompt_tokens_details: { cached_tokens: 40 } })
+    const failure = 'data: {"usage":{"completion_tokens":20},"error":{"message":"tail failed"}}\n\n'
+    const events = await collect(finish + tail({ completion_tokens: 3 }) + failure + done, true)
+    expect(events.filter(e => e.type === 'error').map(e => e.error.message)).toEqual(['tail failed'])
+    expect(events.some(e => e.type === 'message_delta' || e.type === 'message_stop')).toBe(false)
+    const retry = chunk({ content: 'retry' }, 'stop') + tail({ completion_tokens: 2 }) + done
+    expect(await terminalUsage(retry)).toEqual({ input_tokens: 0, output_tokens: 2 })
+  })
+
+  test('usage alone cannot complete a stream without a finish reason', async () => {
+    const events = await collect(chunk({ content: 'partial' }) + tail({ prompt_tokens: 100, completion_tokens: 20 }) + done)
+    expect(events.at(-1).error.type).toBe('stream_truncated')
+    expect(events.some(e => e.type === 'message_delta' || e.type === 'message_stop')).toBe(false)
+  })
 })

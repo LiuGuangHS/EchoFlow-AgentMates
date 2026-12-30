@@ -74,8 +74,8 @@ function workspaceForTarget(host: string, target: PhoneWorkspaceTarget, phoneRoo
   return workspace.targets
 }
 
-export function canStartInWorkspace(host: string, workDir?: string) {
-  return !!workspaceForTarget(host, { type: 'new', workDir })
+export function canStartInWorkspace(host: string, workDir?: string, phoneRoot?: string) {
+  return !!workspaceForTarget(host, { type: 'new', workDir }, phoneRoot)
 }
 
 export function canOpenSessionInWorkspace(host: string, sessionId: string) {

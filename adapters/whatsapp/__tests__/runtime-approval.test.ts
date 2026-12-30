@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createSandboxedTestEnvironment } from '../../../scripts/pr/test-environment.js'
 import type { WhatsAppSocket } from '../session.js'
+import { enqueue } from '../../common/chat-queue.js'
 import { SessionStore } from '../../common/session-store.js'
 
 type Runtime = typeof import('../runtime.js')
@@ -123,6 +124,39 @@ test('WhatsApp reports an unreadable binding once per message and never sends th
     ])
   })
 })
+
+test.each(['允许一次', '2', '/always approval', '/deny approval'])(
+  'WhatsApp never applies queued %s to a replacement approval with the same request ID', async text => {
+    await withRuntime(async (runtime, socket) => {
+      const decision = spyOn(runtime.bridge, 'sendPermissionResponse').mockReturnValue(true)
+      const reply = (id: string, conversation: string) => runtime.handleIncomingMessage({
+        key: { id, remoteJid: chat }, message: { conversation },
+      })
+      const request = { type: 'permission_request', requestId: 'approval', toolName: 'Read', input: {} }
+      await runtime.handleServerMessage(chat, { ...request, requestInstanceId: 'original' })
+      const hold = Promise.withResolvers<void>()
+      const previous = enqueue(chat, () => hold.promise)
+      const queued = reply('old', text)
+      const next = { ...request, requestInstanceId: 'replacement', toolName: 'Write' }
+      try {
+        await runtime.handleServerMessage(chat, next)
+        await runtime.handleServerMessage(chat, { type: 'permission_requests_snapshot', turnActive: true, toolRequestIds: ['approval'] })
+        await runtime.handleServerMessage(chat, next)
+      } finally {
+        hold.resolve()
+        await Promise.all([previous, queued])
+      }
+      expect(decision).not.toHaveBeenCalled()
+      expect(socket.sendMessage.mock.calls.map(([, message]) => message.text)).toEqual([
+        expect.stringContaining('Read'), expect.stringContaining('Write'), expect.stringContaining('未找到待确认'),
+      ])
+      expect(runtime.getRuntimeState(chat).pendingPermissionCount).toBe(1)
+      await reply('fresh', '/always approval')
+      await reply('duplicate', '3')
+      expect(decision.mock.calls).toEqual([[chat, 'approval', true, 'always']])
+    })
+  },
+)
 
 test('WhatsApp accepts a retried approval once and reconciles it when the chat reconnects', async () => {
   await withRuntime(async (runtime, socket) => {

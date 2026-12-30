@@ -128,6 +128,21 @@ describe('goalState', () => {
     expect(cleared).toBeNull()
   })
 
+  test('a team wait is forwarded without replacing or recreating the goal hook objective', () => {
+    const { context } = hookContext()
+    const wait = '<local-command-stdout>Goal waiting for teammates: review pending</local-command-stdout>'
+    expect(isGoalLocalCommandOutputContent(wait)).toBe(true)
+    expect(ensureThreadGoalHookFromTranscript(context, 'thread-wait-alone', [createCommandInputMessage(wait)])).toBeNull()
+    const restored = ensureThreadGoalHookFromTranscript(context, 'thread-wait', [
+      createCommandInputMessage('<local-command-stdout>Goal set: ship docs</local-command-stdout>'),
+      createCommandInputMessage(wait),
+      createCommandInputMessage('<command-name>/cost</command-name>'),
+      createCommandInputMessage('<local-command-stdout>Goal cleared.</local-command-stdout>'),
+    ])
+    expect(restored?.objective).toBe('ship docs')
+    clearThreadGoalHook(context, 'thread-wait')
+  })
+
   test('does not resurrect a cleared goal from an in-flight turn transcript (#1339)', () => {
     const { appState, context } = hookContext()
     const transcript = [

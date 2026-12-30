@@ -14,7 +14,9 @@ import { sessionService } from '../../src/server/services/sessionService'
 import { __resetWebSocketHandlerStateForTests, handleWebSocket, type SessionConnection } from '../../src/server/ws/handler'
 import { createResumableSocketHandler, parseResumeRequest } from '../../src/server/ws/resumableStreams'
 
-function loopback(decisions: string[]) {
+type DecisionWrite = { source: 'phone' | 'desktop'; requestInstanceId?: string }
+
+function loopback(decisions: DecisionWrite[]) {
   const server = createResumableSocketHandler(handleWebSocket)
   const frames: Array<() => void> = []
   return class Socket implements SocketLike {
@@ -66,7 +68,10 @@ function loopback(decisions: string[]) {
     }
 
     send(raw: string) {
-      if (JSON.parse(raw).type === 'permission_response') decisions.push(this.peer.data.resume ? 'phone' : 'desktop')
+      const frame = JSON.parse(raw)
+      if (frame.type === 'permission_response') {
+        decisions.push({ source: this.peer.data.resume ? 'phone' : 'desktop', requestInstanceId: frame.requestInstanceId })
+      }
       server.message(this.peer, raw)
     }
 
@@ -83,6 +88,7 @@ function loopback(decisions: string[]) {
 const modeUpdate = { type: 'setMode', mode: 'default', destination: 'session' }
 const approvals = [
   { toolName: 'Read', input: { file_path: 'fixture.txt' } },
+  { toolName: 'Read', input: { file_path: 'fixture.txt' }, requestInstanceId: 'read-instance', scenario: 'instance-bound Read' },
   {
     toolName: 'AskUserQuestion',
     input: { questions: [{ question: 'Which?', options: [{ label: 'blue' }, { label: 'red' }] }] },
@@ -181,18 +187,19 @@ function approvePlan(request: PermissionRequest, execution: (typeof approvals)[n
   }))
 }
 
-for (const { toolName, input, execution, planUpdates } of approvals) {
+for (const { toolName, input, execution, planUpdates, requestInstanceId, scenario } of approvals) {
   const approvingPlan = toolName === 'ExitPlanMode'
   // Without an override the server sends the approval directly, outside the runtime transition.
   const modeOnly = approvingPlan && !execution
-  const scenario = modeOnly ? 'mode-only ExitPlanMode' : toolName
+  const name = modeOnly ? 'mode-only ExitPlanMode' : scenario ?? toolName
   const outcomes = modeOnly ? ['after receipt'] : ['dropped', 'before receipt', 'after receipt']
   test.each(outcomes)(
-    `desktop consumes live and cold ${scenario} approvals after a phone write (%s)`, async outcome => {
+    `desktop consumes live and cold ${name} approvals after a phone write (%s)`, async outcome => {
       const sessionId = crypto.randomUUID()
       const requestId = 'approval'
       const question = toolName === 'AskUserQuestion'
-      const pending = new Map([[requestId, { toolName, input, autoAnswerCancelled: true }]])
+      const instance = requestInstanceId ? { requestInstanceId } : {}
+      const pending = new Map([[requestId, { toolName, input, ...instance, autoAnswerCancelled: true }]])
       const received: unknown[] = []
       const attempts: unknown[] = []
       const sdkSocket = {
@@ -207,7 +214,9 @@ for (const { toolName, input, execution, planUpdates } of approvals) {
         },
       }
       const sessions: Map<string, unknown> = conversationService['sessions']
-      const decisions: string[] = []
+      const decisions: DecisionWrite[] = []
+      const phoneWrite: DecisionWrite = { source: 'phone', requestInstanceId }
+      const desktopWrite: DecisionWrite = { source: 'desktop', requestInstanceId }
       const Socket = loopback(decisions)
       const originalSocket = globalThis.WebSocket
       const desktop = useChatStore.getState()
@@ -243,14 +252,21 @@ for (const { toolName, input, execution, planUpdates } of approvals) {
         phone.start()
         await Socket.flush()
         expect(phone.connection).toBe('ready')
-        expect(card()).toMatchObject({ requestId, toolName, input })
-        expect(phone.state.permissions).toMatchObject([{ requestId, toolName, input }])
+        expect(card()).toMatchObject({ requestId, toolName, input, ...instance })
+        expect(phone.state.permissions).toMatchObject([{ requestId, toolName, input, ...instance }])
         const request = phone.state.permissions[0]!
-        const answer = approvingPlan ? approvePlan(request, execution) : decisionResponse({
+        const decision = approvingPlan ? approvePlan(request, execution) : decisionResponse({
           requestId: request.requestId, toolName: request.toolName,
           input: request.input as Record<string, unknown>, allowed: true,
           answers: question ? { 'Which?': 'blue' } : undefined,
         })
+        const answer = request.requestInstanceId
+          ? notificationPermissionResponse(phone.state, 'allow', requestId, request.requestInstanceId)!
+          : decision
+        if (requestInstanceId) {
+          expect(notificationPermissionResponse(phone.state, 'allow', requestId, 'previous-instance')).toBeNull()
+          expect(answer).toEqual({ ...decision, ...instance })
+        }
         if (approvingPlan) {
           expect(answer).toEqual({
             type: 'permission_response', requestId, allowed: true,
@@ -263,12 +279,12 @@ for (const { toolName, input, execution, planUpdates } of approvals) {
         expect(phone.send(answer)).toBe(false)
         await Socket.flush()
         const retryable = outcome === 'dropped'
-        expect(card()).toMatchObject({ requestId, submitting: !retryable })
+        expect(card()).toMatchObject({ requestId, ...instance, submitting: !retryable })
         expect(phone.state.error).toMatchObject({
-          requestId, permissionType: 'tool', approvalOutcome: retryable ? 'rejected' : 'uncertain',
+          requestId, ...instance, permissionType: 'tool', approvalOutcome: retryable ? 'rejected' : 'uncertain',
         })
         if (!retryable) expect(desktop.respondToPermission(sessionId, requestId, false)).toBe(false)
-        expect(decisions).toEqual(['phone'])
+        expect(decisions).toEqual([phoneWrite])
         if (approvingPlan) {
           if (execution) expect(launch).toHaveBeenCalledWith(sessionId)
           expect(attempts).toEqual([{
@@ -289,9 +305,10 @@ for (const { toolName, input, execution, planUpdates } of approvals) {
         connect()
         expect(desktop.respondToPermission(sessionId, requestId, false)).toBe(false)
         await Socket.flush()
-        expect(card()).toMatchObject({ requestId, toolName, input })
+        expect(card()).toMatchObject({ requestId, toolName, input, ...instance })
         expect(Boolean(card()?.submitting)).toBe(!retryable)
-        expect(notificationPermissionResponse(phone.state, 'allow', requestId)).toEqual(retryable && toolName === 'Read' ? answer : null)
+        expect(notificationPermissionResponse(phone.state, 'allow', requestId, requestInstanceId))
+          .toEqual(retryable && toolName === 'Read' ? answer : null)
         if (!retryable) {
           expect(phone.send(answer)).toBe(false)
           if (question) expect(phone.send({ type: 'ask_user_question_activity', requestId })).toBe(false)
@@ -299,7 +316,7 @@ for (const { toolName, input, execution, planUpdates } of approvals) {
         expect(desktop.respondToPermission(sessionId, requestId, false)).toBe(retryable)
         expect(desktop.respondToPermission(sessionId, requestId, false)).toBe(false)
         await Socket.flush()
-        expect(decisions).toEqual(retryable ? ['phone', 'desktop'] : ['phone'])
+        expect(decisions).toEqual(retryable ? [phoneWrite, desktopWrite] : [phoneWrite])
         expect(attempts).toHaveLength(retryable ? 2 : 1)
         expect(network).not.toHaveBeenCalled()
         if (retryable) {

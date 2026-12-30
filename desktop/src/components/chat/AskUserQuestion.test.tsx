@@ -105,6 +105,98 @@ describe('AskUserQuestion', () => {
     })
   })
 
+  it('keeps the same approval instance draft but starts a replacement with empty text and images', async () => {
+    const input = { question: 'Which scope?' }
+    const prompt = (requestInstanceId: string) => useChatStore.getState().handleServerMessage(ACTIVE_TAB, {
+      type: 'permission_request', toolName: 'AskUserQuestion', toolUseId: 'tool-1', input,
+      requestId: 'perm-1', requestInstanceId,
+    })
+    prompt('first')
+    const card = <AskUserQuestion sessionId={ACTIVE_TAB} requestId="perm-1" toolUseId="tool-1" input={input} />
+    const view = render(card)
+    const text = screen.getByRole('textbox')
+    fireEvent.change(text, { target: { value: 'previous scope' } })
+    fireEvent.paste(text, { clipboardData: { files: [new File(['pixels'], 'previous.png', { type: 'image/png' })] } })
+    expect(await screen.findByAltText('previous.png')).toBeVisible()
+    act(() => prompt('first'))
+    expect(screen.getByRole('textbox')).toHaveValue('previous scope')
+    act(() => prompt('second'))
+    expect(screen.getByRole('textbox')).toHaveValue('')
+    expect(screen.queryByAltText('previous.png')).toBeNull()
+    expect(useChatStore.getState().askUserQuestionDrafts[ACTIVE_TAB]).toEqual({})
+    view.unmount()
+    render(card)
+    expect(screen.getByRole('textbox')).toHaveValue('')
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'new scope' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Submit' }))
+    expect(sendMock.mock.calls.map(([, frame]) => frame)).toEqual([
+      { type: 'ask_user_question_activity', requestId: 'perm-1', requestInstanceId: 'first' },
+      { type: 'ask_user_question_activity', requestId: 'perm-1', requestInstanceId: 'second' },
+      {
+        type: 'permission_response', requestId: 'perm-1', requestInstanceId: 'second', allowed: true,
+        updatedInput: { ...input, answers: { 'Which scope?': 'new scope' } },
+      },
+    ])
+  })
+
+  it('does not revive an early draft when a later instance happens to repeat its question', () => {
+    const input = { question: 'Original scope?' }
+    patchSession({ pendingPermission: null })
+    render(<AskUserQuestion toolUseId="tool-1" input={input} />)
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'unbound text' } })
+    const prompt = (requestInstanceId: string, question: string) => useChatStore.getState().handleServerMessage(ACTIVE_TAB, {
+      type: 'permission_request', toolName: 'AskUserQuestion', toolUseId: 'tool-1', requestId: 'perm-1',
+      requestInstanceId, input: { question },
+    })
+    act(() => prompt('first', 'Different scope?'))
+    expect(screen.getByRole('textbox')).toHaveValue('')
+    act(() => prompt('second', input.question))
+    expect(screen.getByRole('textbox')).toHaveValue('')
+    expect(sendMock).not.toHaveBeenCalled()
+  })
+
+  it('keeps a submitted instance locked through reconnect and ignores stale keyboard and chat actions', () => {
+    const first = {
+      requestId: 'perm-1', requestInstanceId: 'first', toolName: 'AskUserQuestion', toolUseId: 'tool-1',
+      input: { question: 'Which scope?' },
+    }
+    const second = { ...first, requestInstanceId: 'second' }
+    const receive = useChatStore.getState().handleServerMessage
+    receive(ACTIVE_TAB, { type: 'permission_request', ...first })
+    const view = render(<AskUserQuestion {...first} />)
+    const text = screen.getByRole('textbox')
+    const chat = screen.getByRole('button', { name: /chat about this/i })
+    const submit = { key: 'Enter', ctrlKey: true }
+    fireEvent.change(text, { target: { value: 'previous scope' } })
+    fireEvent.keyDown(text, submit)
+    act(() => {
+      patchSession({ connectionSnapshotReady: false, awaitingReconnectSync: true })
+      receive(ACTIVE_TAB, { type: 'permission_request', ...first })
+      receive(ACTIVE_TAB, { type: 'permission_requests_snapshot', toolRequestIds: ['perm-1'], turnActive: true })
+    })
+    expect(text).toBeDisabled()
+    expect(text).toHaveValue('previous scope')
+    expect(chat).toBeDisabled()
+    act(() => receive(ACTIVE_TAB, { type: 'permission_request', ...second }))
+    view.rerender(<AskUserQuestion {...second} />)
+    const next = screen.getByRole('textbox')
+    expect(next).toHaveValue('')
+    fireEvent.change(next, { target: { value: 'new' } })
+    fireEvent.keyDown(next, submit)
+    act(() => patchSession({ awaitingReconnectSync: false }))
+    fireEvent.keyDown(text, submit)
+    fireEvent.click(chat)
+    expect(sendMock).toHaveBeenCalledTimes(2)
+    fireEvent.change(next, { target: { value: 'new scope' } })
+    fireEvent.keyDown(next, submit)
+    fireEvent.keyDown(next, submit)
+    expect(sendMock.mock.calls.map(([, frame]) => [frame.type, frame.requestInstanceId])).toEqual([
+      ['ask_user_question_activity', 'first'], ['permission_response', 'first'],
+      ['ask_user_question_activity', 'second'], ['permission_response', 'second'],
+    ])
+    expect(sendMock.mock.lastCall?.[1].updatedInput.answers).toEqual({ 'Which scope?': 'new scope' })
+  })
+
   it('keeps a choice with its notes and lets the user finish those notes before moving', () => {
     const input = { questions: [{ question: 'How?', options: [{ label: 'A' }] }, { question: 'Why?' }] }
     render(<AskUserQuestion toolUseId="tool-1" input={input} />)
@@ -453,7 +545,7 @@ describe('AskUserQuestion', () => {
       .toHaveLength(0)
   })
 
-  it('protects a draft selected before the permission request arrives', () => {
+  it.each([undefined, 'live'])('protects a draft selected before the permission request arrives (%s)', requestInstanceId => {
     patchSession({ pendingPermission: null })
     render(<AskUserQuestion
       toolUseId="tool-1"
@@ -463,16 +555,19 @@ describe('AskUserQuestion', () => {
     expect(sendMock.mock.calls.filter(([, message]) => message.type === 'ask_user_question_activity'))
       .toHaveLength(0)
     act(() => patchSession({ pendingPermission: {
-      requestId: 'perm-1', toolName: 'AskUserQuestion', toolUseId: 'tool-1',
+      requestId: 'perm-1', requestInstanceId, toolName: 'AskUserQuestion', toolUseId: 'tool-1',
       input: { questions: [{ question: 'Ship it?', options: [{ label: 'Yes' }, { label: 'No' }] }] },
     } }))
+    expect(screen.getByRole('button', { name: 'Yes' })).toHaveAttribute('aria-pressed', 'true')
     expect(sendMock.mock.calls.filter(([, message]) => message.type === 'ask_user_question_activity'))
-      .toEqual([[ACTIVE_TAB, { type: 'ask_user_question_activity', requestId: 'perm-1' }]])
+      .toStrictEqual([[ACTIVE_TAB, {
+        type: 'ask_user_question_activity', requestId: 'perm-1', ...(requestInstanceId && { requestInstanceId }),
+      }]])
   })
 
-  it('does not repeat activity for a restored draft after the owner cancelled its deadline', () => {
+  it.each([undefined, 'alpha'])('does not repeat activity for a restored draft after the owner cancelled its deadline (%s)', requestInstanceId => {
     const request = { ...useChatStore.getState().sessions[ACTIVE_TAB]!.pendingPermission!,
-      agentId: 'alpha@team', autoAnswerDeadline: 300 }
+      agentId: 'alpha@team', requestInstanceId, autoAnswerDeadline: 300 }
     patchSession({ pendingPermission: request })
     const view = <AskUserQuestion {...request} toolUseId="tool-1" />
     const first = render(view)
@@ -481,7 +576,10 @@ describe('AskUserQuestion', () => {
     patchSession({ pendingPermission: { ...request, autoAnswerDeadline: null } })
     render(view)
     expect(screen.getByRole('textbox')).toHaveValue('keep alpha')
-    expect(sendMock.mock.calls).toEqual([[ACTIVE_TAB, { type: 'ask_user_question_activity', requestId: 'perm-1' }]])
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'keep editing alpha' } })
+    expect(sendMock.mock.calls).toStrictEqual([[ACTIVE_TAB, {
+      type: 'ask_user_question_activity', requestId: 'perm-1', ...(requestInstanceId && { requestInstanceId }),
+    }]])
   })
 
   it('removes a forged automatic marker from a manual response', () => {

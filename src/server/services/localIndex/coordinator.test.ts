@@ -740,6 +740,321 @@ describe('local index coordinator', () => {
     }
   })
 
+  it('late activity model survives a cold SQLite open and matches raw transcripts for every range', async () => {
+    const configDir = await createTempDir('late-activity-model')
+    process.env.CLAUDE_CONFIG_DIR = configDir
+    const now = new Date()
+    const project = join(configDir, 'projects', '-repo')
+    await mkdir(project, { recursive: true })
+    const block = (requestId: string, usage: object, model?: string) => JSON.stringify({
+      type: 'assistant', uuid: requestId + (model ? '-tail' : '-first'), timestamp: now.toISOString(), requestId,
+      message: { id: 'reply', role: 'assistant', model, content: [], usage },
+    })
+    const counted = { output_tokens: 11, cost_usd: 0.25 }
+    const fee = { cost: { amount: 1.5, currency: 'EUR' } }
+    const path = join(project, 'late.jsonl')
+    await writeFile(path, [
+      block('counted', counted), block('counted', counted, 'claude-sonnet-4'),
+      block('fee', fee), block('fee', fee, 'receipt-only'),
+    ].join('\n') + '\n')
+    let watcher!: ReconciliationWatcherOptions
+    const openIndex = () => createLocalIndexCoordinator({
+      resolveMode: () => ({ mode: 'on', warningCode: null }),
+      resolveScope: () => configDir,
+      resolveDatabasePath: getLocalIndexDatabasePath,
+      createWatcher: options => {
+        watcher = options
+        return idleWatcher()
+      },
+    })
+    let index = openIndex()
+    try {
+      await index.start()
+      await waitFor(() => index.isActivityScopeReady())
+      await index.stop()
+      index = openIndex()
+      await index.start()
+      await waitFor(() => index.isActivityScopeReady())
+      const results = []
+      for (const range of ['7d', '30d', 'all'] as const) {
+        const files = await aggregateActivityStatsForMode(range, now, { ...index, getMode: () => 'off' })
+        // Read the index directly so an all-time cache fallback cannot mask a stale projection.
+        const indexed = await index.getActivityStats(range, now)
+        results.push({ range, files, indexed })
+      }
+      for (const { range, files, indexed } of results) {
+        expect(indexed?.modelUsage, range).toEqual(files.modelUsage)
+        expect(indexed?.modelUsage, range).toMatchObject({
+          'claude-sonnet-4': { outputTokens: 11, reportedCosts: { USD: 0.25 }, costUSD: 0.25 },
+          'receipt-only': { outputTokens: 0, reportedCosts: { EUR: 1.5 }, costUSD: 0 },
+        })
+        expect(indexed?.modelUsage.unknown, range).toBeUndefined()
+        expect(indexed?.unpricedModels, range).toEqual([])
+        expect(indexed?.dailyModelTokens, range).toEqual(files.dailyModelTokens)
+        expect(files.dailyModelTokens, range).toEqual([
+          { date: now.toISOString().slice(0, 10), tokensByModel: { 'claude-sonnet-4': 11 } },
+        ])
+      }
+      // The model can arrive in a separate append after publishing the
+      // unresolved projection. The previous snapshot must remain usable.
+      await appendFile(path, block('append', counted) + '\n')
+      await watcher.onBatch({ paths: [path], fullSweep: false })
+      const before = await index.getActivityStats('7d', now)
+      await appendFile(path, block('append', counted, 'claude-sonnet-4') + '\n')
+      await watcher.onBatch({ paths: [path], fullSweep: false })
+      const after = await index.getActivityStats('7d', now)
+      expect(before?.modelUsage.unknown).toMatchObject({ outputTokens: 11, reportedCosts: { USD: 0.25 } })
+      expect(after?.modelUsage.unknown).toBeUndefined()
+      expect(after?.modelUsage['claude-sonnet-4']).toMatchObject({ outputTokens: 22, reportedCosts: { USD: 0.5 } })
+    } finally {
+      await index.stop()
+    }
+  })
+
+  it('late family model attributes the parent tokens and one receipt to the model supplied by a worker', async () => {
+    const configDir = await createTempDir('late-family-model')
+    process.env.CLAUDE_CONFIG_DIR = configDir
+    const project = join(configDir, 'projects', '-repo')
+    const worker = join(project, 'parent', 'subagents', 'agent-copy.jsonl')
+    await mkdir(dirname(worker), { recursive: true })
+    const now = new Date()
+    const first = new Date(now.getTime() - 2 * 86_400_000).toISOString()
+    const later = new Date(now.getTime() - 86_400_000).toISOString()
+    const model = 'claude-sonnet-4'
+    const block = (uuid: string, timestamp: string, model?: string) => JSON.stringify({
+      type: 'assistant', uuid, timestamp, requestId: 'shared-request',
+      message: { role: 'assistant', id: 'reply', model, content: [], usage: { output_tokens: 11, cost_usd: 0.25 } },
+    }) + '\n'
+    await writeFile(join(project, 'parent.jsonl'), block('parent-block', first))
+    await writeFile(worker, block('worker-block', later, model))
+    const index = createLocalIndexCoordinator({
+      resolveMode: () => ({ mode: 'on', warningCode: null }),
+      resolveScope: () => configDir,
+      resolveDatabasePath: getLocalIndexDatabasePath,
+      createWatcher: idleWatcher,
+    })
+    try {
+      await index.start()
+      await waitFor(() => index.isActivityScopeReady())
+      const raw = []
+      const indexed = []
+      for (const range of ['7d', 'all'] as const) {
+        const files = await aggregateActivityStatsForMode(range, now, { ...index, getMode: () => 'off' })
+        expect(files.modelUsage[model], range).toMatchObject({
+          outputTokens: 11, reportedCosts: { USD: 0.25 }, costUSD: 0.25,
+        })
+        expect(files.modelUsage.unknown, range).toBeUndefined()
+        expect(files.unpricedModels, range).toEqual([])
+        expect(files.dailyModelTokens, range).toEqual([
+          { date: first.slice(0, 10), tokensByModel: { [model]: 11 } },
+        ])
+        raw.push({ range, models: files.modelUsage, days: files.dailyModelTokens, unpriced: files.unpricedModels })
+        // Bypass the all-time cache fallback to exercise SQLite's family reconciliation.
+        const db = await index.getActivityStats(range, now)
+        indexed.push({ range, models: db?.modelUsage, days: db?.dailyModelTokens, unpriced: db?.unpricedModels })
+      }
+      expect(indexed).toEqual(raw)
+    } finally {
+      await index.stop()
+    }
+  })
+
+  it('keeps the earlier worker baseline when the parent receives a later cumulative receipt', async () => {
+    const configDir = await createTempDir('worker-baseline')
+    process.env.CLAUDE_CONFIG_DIR = configDir
+    const project = join(configDir, 'projects', '-repo')
+    const child = join(project, 'parent', 'subagents', 'agent-child.jsonl')
+    await mkdir(dirname(child), { recursive: true })
+    const model = 'claude-sonnet-4'
+    const now = new Date()
+    const yesterday = new Date(now.getTime() - 86_400_000)
+    const block = (timestamp: Date, output: number, amount: number) => JSON.stringify({
+      type: 'assistant', uuid: 'block-' + output, requestId: 'same-request', timestamp: timestamp.toISOString(),
+      message: { id: 'reply', role: 'assistant', model, content: [], usage: {
+        output_tokens: output, cache_read_input_tokens: 7, cost: amount, currency: 'CAD',
+      } },
+    }) + '\n'
+    await writeFile(child, block(yesterday, 11, 0.125))
+    await utimes(child, yesterday, yesterday)
+    await writeFile(join(project, 'parent.jsonl'), block(now, 15, 0))
+    const index = createLocalIndexCoordinator({
+      resolveMode: () => ({ mode: 'on', warningCode: null }),
+      resolveScope: () => configDir,
+      resolveDatabasePath: getLocalIndexDatabasePath,
+      createWatcher: idleWatcher,
+    })
+    try {
+      await index.start()
+      await waitFor(() => index.isActivityScopeReady())
+      for (const range of ['all', 'all', '7d'] as const) {
+        const files = await aggregateActivityStatsForMode(range, now, { ...index, getMode: () => 'off' })
+        const indexed = await index.getActivityStats(range, now)
+        expect(files.modelUsage[model], range).toMatchObject({
+          outputTokens: 15, cacheReadInputTokens: 7, reportedCosts: { CAD: 0 }, costUSD: 0,
+        })
+        expect(files.dailyModelTokens).toEqual([
+          { date: yesterday.toISOString().slice(0, 10), tokensByModel: { [model]: 18 } },
+          { date: now.toISOString().slice(0, 10), tokensByModel: { [model]: 4 } },
+        ])
+        expect(indexed?.modelUsage).toEqual(files.modelUsage)
+        expect(indexed?.dailyModelTokens).toEqual(files.dailyModelTokens)
+      }
+    } finally {
+      await index.stop()
+    }
+  })
+
+  it('late family model resolves sibling claims by request and preserves local usage and range baselines', async () => {
+    const configDir = await createTempDir('late-sibling-model')
+    process.env.CLAUDE_CONFIG_DIR = configDir
+    const workers = join(configDir, 'projects', '-repo', 'parent', 'subagents')
+    await mkdir(workers, { recursive: true })
+    const now = new Date()
+    const time = (days: number) => new Date(now.getTime() - days * 86_400_000).toISOString()
+    const block = (days: number, requestId: string | undefined, usage: object, model?: string) => JSON.stringify({
+      type: 'assistant', uuid: (requestId ?? 'local') + days, timestamp: time(days), requestId,
+      message: { role: 'assistant', id: 'reply', model, content: [], usage },
+    }) + '\n'
+    const cost = { amount: 1.5, currency: 'EUR' }
+    const old = { output_tokens: 7, cost_usd: 0.125 }
+    await writeFile(join(workers, 'agent-a.jsonl'),
+      block(8, 'prior', old) +
+      block(3, 'shared', { output_tokens: 5, cost }) +
+      block(3, 'unresolved', { input_tokens: 4 }) +
+      block(3, undefined, { output_tokens: 2, cost_usd: 0.375 }))
+    await writeFile(join(workers, 'agent-b.jsonl'),
+      block(1, 'prior', old, 'older') +
+      block(1, 'shared', { output_tokens: 8, cost }, 'claude-sonnet-4') +
+      block(1, undefined, { output_tokens: 3, cost_usd: 0 }, 'local'))
+    const index = createLocalIndexCoordinator({
+      resolveMode: () => ({ mode: 'on', warningCode: null }),
+      resolveScope: () => configDir,
+      resolveDatabasePath: getLocalIndexDatabasePath,
+      createWatcher: idleWatcher,
+    })
+    try {
+      await index.start()
+      await waitFor(() => index.isActivityScopeReady())
+      for (const range of ['7d', '30d', 'all'] as const) {
+        const files = await aggregateActivityStatsForMode(range, now, { ...index, getMode: () => 'off' })
+        const db = await index.getActivityStats(range, now)
+        expect(files.modelUsage, range).toMatchObject({
+          'claude-sonnet-4': { outputTokens: 8, reportedCosts: { EUR: 1.5 }, costUSD: 0 },
+          unknown: { inputTokens: 4, outputTokens: 2, reportedCosts: { USD: 0.375 }, costUSD: 0.375 },
+          local: { outputTokens: 3, reportedCosts: { USD: 0 } },
+        })
+        if (range === '7d') expect(files.modelUsage.older).toBeUndefined()
+        else expect(files.modelUsage.older).toMatchObject({ outputTokens: 7, reportedCosts: { USD: 0.125 } })
+        expect(files.dailyModelTokens.slice(-2)).toEqual([
+          { date: time(3).slice(0, 10), tokensByModel: { 'claude-sonnet-4': 5, unknown: 6 } },
+          { date: time(1).slice(0, 10), tokensByModel: { 'claude-sonnet-4': 3, local: 3 } },
+        ])
+        expect(db?.modelUsage, range).toEqual(files.modelUsage)
+        expect(db?.dailyModelTokens, range).toEqual(files.dailyModelTokens)
+        expect(files.unpricedModels, range).toEqual(['unknown'])
+        expect(db?.unpricedModels, range).toEqual(files.unpricedModels)
+      }
+    } finally {
+      await index.stop()
+    }
+  })
+
+  it('reported cost matches file statistics after a sparse append, worker copy, fork and index restart', async () => {
+    const configDir = await createTempDir('activity-cost')
+    process.env.CLAUDE_CONFIG_DIR = configDir
+    const now = new Date()
+    const project = join(configDir, 'projects', '-repo')
+    const parent = join(project, 'parent.jsonl')
+    const child = join(project, 'parent', 'subagents', 'agent-copy.jsonl')
+    const model = 'claude-sonnet-4'
+    const block = (uuid: string, requestId: string, usage: object, forkedFrom?: object) => JSON.stringify({
+      type: 'assistant', uuid, requestId, forkedFrom, timestamp: now.toISOString(),
+      message: { id: 'same-reply', role: 'assistant', model: uuid.startsWith('tail') ? undefined : model, content: [], usage },
+    }) + '\n'
+    const entries = block('first', 'one', { output_tokens: 1_000 }) +
+      block('second', 'two', { output_tokens: 5, cost_usd: 0.25 })
+    await mkdir(dirname(child), { recursive: true })
+    await writeFile(parent, entries)
+    await writeFile(child, entries)
+    await writeFile(join(project, 'fork.jsonl'), block('copy', 'two', { output_tokens: 5, cost_usd: 0.25 },
+      { sessionId: 'parent', messageUuid: 'second' }))
+    await writeFile(join(project, 'other.jsonl'), block('unrelated', 'two', { cost_usd: 0.125 }))
+    // An assistant id without a request id is only unique inside its file.
+    const local = (uuid: string, usage: object, id?: string) => JSON.stringify({
+      type: 'assistant', uuid, timestamp: now.toISOString(),
+      message: { id, role: 'assistant', model: 'local-only', content: [], usage },
+    }) + '\n'
+    await writeFile(join(project, 'local.jsonl'),
+      local('start', { input_tokens: 10 }, 'local') +
+      local('paid', { cost_usd: 1 }, 'local') +
+      local('free', { cost_usd: 0 }, 'local') +
+      local('only', { cost: 0.25, currency: 'CAD' }) +
+      local('another', { cost: 0.5, currency: 'CAD' }))
+    const older = new Date(now.getTime() - 8 * 86_400_000)
+    const prior = (timestamp: Date, usage: object) => JSON.stringify({
+      type: 'assistant', uuid: timestamp.toISOString(), timestamp: timestamp.toISOString(),
+      message: { id: 'prior', role: 'assistant', model: 'prior', content: [], usage },
+    }) + '\n'
+    await writeFile(join(project, 'prior.jsonl'),
+      prior(older, { input_tokens: 4, cost_usd: 0.5 }) + prior(now, { input_tokens: 9 }))
+
+    let watcher!: ReconciliationWatcherOptions
+    const openIndex = () => createLocalIndexCoordinator({
+      resolveMode: () => ({ mode: 'on', warningCode: null }),
+      resolveScope: () => configDir,
+      resolveDatabasePath: getLocalIndexDatabasePath,
+      createWatcher: options => {
+        watcher = options
+        return idleWatcher()
+      },
+    })
+    let current = openIndex()
+    async function check(corrected: boolean) {
+      const files = await aggregateActivityStatsForMode('7d', now, { ...current, getMode: () => 'off' })
+      const indexed = await current.getActivityStats('7d', now)
+      expect(indexed?.dailyModelTokens).toEqual(files.dailyModelTokens)
+      for (const stats of [files, indexed]) {
+        const usage = stats!.modelUsage[model]!
+        expect(usage.outputTokens).toBe(corrected ? 1_205 : 1_005)
+        expect(stats!.modelUsage.unknown).toBeUndefined()
+        expect(stats!.modelUsage['local-only']).toMatchObject({
+          inputTokens: 10, reportedCosts: { USD: 0, CAD: 0.75 }, costUSD: 0,
+        })
+        expect(stats!.modelUsage.prior).toMatchObject({ inputTokens: 5, costUSD: 0 })
+        expect(stats!.modelUsage.prior?.reportedCosts).toBeUndefined()
+        expect(stats!.unpricedModels).toEqual([])
+        expect(usage.reportedCosts).toEqual(corrected ? { USD: 0.375, EUR: 1.25 } : { USD: 0.375 })
+        expect(usage.costUSD).toBeCloseTo(corrected ? 0.375 : 0.39, 10)
+        if (corrected) expect(usage.estimatedCostUSD).toBeUndefined()
+        else expect(usage.estimatedCostUSD).toBeCloseTo(0.015, 10)
+      }
+    }
+    try {
+      await current.start()
+      await waitFor(() => current.isActivityScopeReady())
+      await check(false)
+      const receipt = { cost: { amount: 1.25, currency: 'EUR' } }
+      await appendFile(parent, block('late', 'one', receipt) + block('repeat', 'one', receipt) +
+        block('tail-tokens', 'one', { output_tokens: 1_200 }) + block('tail-cost', 'one', receipt))
+      await watcher.onBatch({ paths: [parent], fullSweep: false })
+      await check(true)
+      // A delayed copy with the same timestamp cannot undo the parent's
+      // correction, even if the worker is indexed later and omits the model.
+      await appendFile(child, block('tail-copy', 'one', { output_tokens: 1_000, cost_usd: 3 }))
+      await watcher.onBatch({ paths: [child], fullSweep: false })
+      await check(true)
+      await current.stop()
+      current = openIndex()
+      await current.start()
+      await waitFor(() => current.isActivityScopeReady())
+      await check(true)
+      expect((await current.getActivityStats('all', now))?.modelUsage.prior)
+        .toMatchObject({ inputTokens: 9, reportedCosts: { USD: 0.5 }, costUSD: 0.5 })
+    } finally {
+      await current.stop()
+    }
+  })
+
   it('rebuilds v10 family claims before serving usage and repairs only the damaged source', async () => {
     const configDir = await createTempDir('v10-usage')
     process.env.CLAUDE_CONFIG_DIR = configDir
@@ -1007,7 +1322,7 @@ describe('local index coordinator', () => {
     }
   })
 
-  it('replaces persisted per-model dollars with the current rates after a parser upgrade', async () => {
+  it('replaces persisted per-model dollars with the current rates after a parser upgrade and restores reported cost', async () => {
     // Version 9 corrected the Sonnet 5 / Sonnet 5.5 / Opus 5.5 rates. Dollars are persisted per model,
     // so without a parser bump every already-indexed transcript would keep its old price forever.
     expect(SESSION_SUMMARY_PARSER_VERSION).toBeGreaterThanOrEqual(9)
@@ -1034,6 +1349,14 @@ describe('local index coordinator', () => {
           usage: { input_tokens: 1_000_000, output_tokens: 1_000_000 },
         },
         timestamp: '2026-01-01T00:00:01.000Z',
+      },
+      {
+        type: 'assistant',
+        message: {
+          id: 'msg_receipt_upgrade', role: 'assistant', model: 'external', content: [],
+          usage: { input_tokens: 7, cost: { amount: 0, currency: 'CAD' } },
+        },
+        timestamp: '2026-01-01T00:00:02.000Z',
       },
     ].map(entry => JSON.stringify(entry)).join('\n') + '\n')
 
@@ -1067,6 +1390,8 @@ describe('local index coordinator', () => {
     // Leave behind what the previous release persisted: Sonnet 5 at the old $3/$15 rate.
     const staleDatabase = new Database(databasePath)
     try {
+      // Parser 18 stored no receipts for a standalone message-only key.
+      staleDatabase.run("UPDATE activity_sessions SET usage_claims = '[]'")
       staleDatabase.run(
         "UPDATE activity_daily_models SET cost_usd = 18 WHERE model = 'claude-sonnet-5'",
       )
@@ -1096,6 +1421,9 @@ describe('local index coordinator', () => {
       // 1M input at $2 + 1M output at $10.
       expect((await upgradedCoordinator.getActivityStats('all'))?.modelUsage['claude-sonnet-5']?.costUSD)
         .toBeCloseTo(12, 6)
+      const stats = await upgradedCoordinator.getActivityStats('all')
+      expect(stats?.modelUsage.external).toMatchObject({ inputTokens: 7, reportedCosts: { CAD: 0 }, costUSD: 0 })
+      expect(stats?.unpricedModels).toEqual([])
     } finally {
       await upgradedCoordinator.stop()
     }

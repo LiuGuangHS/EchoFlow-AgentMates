@@ -1,4 +1,4 @@
-import { memo, useCallback, useMemo, useState } from 'react'
+import { memo, useMemo, useState } from 'react'
 import {
   BookMarked,
   Bot,
@@ -25,6 +25,8 @@ import {
 import { ImageGenerationGroup, type ImageGenerationItem } from './ImageGenerationBlock'
 import { isImageGenerationToolName } from './imageGenerationTools'
 import { useAgentRunActivity } from './useAgentRunActivity'
+import { useToolDisclosure } from './useToolDisclosure'
+import { disclosureKeyFor, getDisclosure } from '@/lib/disclosureMemory'
 import { toolVerb } from './toolCallPresentation'
 import { MarkdownRenderer } from '../markdown/MarkdownRenderer'
 import { Spinner } from '@/components/ui/Spinner'
@@ -74,14 +76,17 @@ function imageGenerationItems(
   })
 }
 
-function useExpandableCardState() {
-  const [expanded, setExpanded] = useState(false)
-
-  const toggleExpanded = useCallback(() => {
-    setExpanded((value) => !value)
-  }, [])
-
-  return { expanded, toggleExpanded }
+// Older pages can prepend calls to a run. Keep the reader's choice on a
+// surviving execution even when its message is no longer first.
+function groupDisclosureKey(sessionId: string | null | undefined, kind: string, toolCalls: ToolCall[]) {
+  if (!sessionId) return undefined
+  let firstKey: string | undefined
+  for (const tool of toolCalls) {
+    const key = disclosureKeyFor(sessionId, kind, tool.id, tool.toolUseId)
+    firstKey ??= key
+    if (getDisclosure(key) !== undefined) return key
+  }
+  return firstKey
 }
 
 export type AgentActivityTarget = {
@@ -307,13 +312,18 @@ function ToolCallGroupContent({
   if (toolCalls.length === 0) {
     return (
       <>
-        {steps.map((step) => step.kind === 'thinking' ? (
-          <ThinkingBlock
-            key={step.message.id}
-            content={step.message.content}
-            isActive={step.message.id === activeThinkingId}
-          />
-        ) : null)}
+        {steps.map((step) => {
+          if (step.kind !== 'thinking') return null
+          const key = disclosureKeyFor(sessionId, 'thinking', step.message.id)
+          return (
+            <ThinkingBlock
+              key={key ?? step.message.id}
+              disclosureKey={key}
+              content={step.message.content}
+              isActive={step.message.id === activeThinkingId}
+            />
+          )
+        })}
       </>
     )
   }
@@ -321,6 +331,7 @@ function ToolCallGroupContent({
   if (allAgents) {
     return (
       <AgentToolGroup
+        disclosureKey={groupDisclosureKey(sessionId, 'agents', toolCalls) ?? disclosureKey}
         awaitingToolUseIds={awaitingToolUseIds}
         sessionId={sessionId}
         onOpenAgentRun={onOpenAgentRun}
@@ -343,15 +354,18 @@ function ToolCallGroupContent({
     )
   }
 
+  const activityKey = disclosureKey ?? groupDisclosureKey(sessionId, 'activity', toolCalls)
   return (
     <ActivityGroup
+      key={activityKey}
+      sessionId={sessionId}
       steps={steps}
       resultMap={resultMap}
       childToolCallsByParent={childToolCallsByParent}
       activeThinkingId={activeThinkingId}
       isStreaming={isStreaming}
       isLive={isLive}
-      disclosureKey={disclosureKey}
+      disclosureKey={activityKey}
       revealToolUseId={revealToolUseId}
       awaitingToolUseIds={awaitingToolUseIds}
       presentation={activityPresentation}
@@ -396,8 +410,9 @@ function MemoryToolActivityGroup({
 }: Pick<Props, 'sessionId' | 'toolCalls' | 'resultMap' | 'childToolCallsByParent' | 'isStreaming' | 'isLive' | 'activityPresentation'> & {
   activity: MemoryToolActivity
 }) {
-  const { expanded, toggleExpanded } = useExpandableCardState()
-  const [detailsExpanded, setDetailsExpanded] = useState(false)
+  const disclosureKey = groupDisclosureKey(sessionId, 'memory', toolCalls)
+  const { expanded, toggleExpanded } = useToolDisclosure(disclosureKey)
+  const { expanded: detailsExpanded, toggleExpanded: toggleDetails } = useToolDisclosure(disclosureKeyFor(disclosureKey, 'details'))
   const t = useTranslation()
   const awaitingToolUseIds = useAwaitingToolUseIds(sessionId, false)
   const settled = !hasUnresolvedToolCalls(toolCalls, resultMap, childToolCallsByParent)
@@ -480,7 +495,8 @@ function MemoryToolActivityGroup({
             <Button
               variant="secondary"
               size="sm"
-              onClick={() => setDetailsExpanded((value) => !value)}
+              onClick={toggleDetails}
+              data-chat-disclosure="true"
               aria-expanded={detailsExpanded}
               className="mt-2"
               icon={detailsExpanded
@@ -495,6 +511,7 @@ function MemoryToolActivityGroup({
                 {toolCalls.map((toolCall) => (
                   <ActivityToolRow
                     key={toolCall.id}
+                    sessionId={sessionId}
                     toolCall={toolCall}
                     resultMap={resultMap}
                     childToolCallsByParent={childToolCallsByParent}
@@ -512,6 +529,7 @@ function MemoryToolActivityGroup({
 }
 
 function AgentToolGroup({
+  disclosureKey,
   awaitingToolUseIds,
   activityPresentation,
   sessionId,
@@ -524,7 +542,7 @@ function AgentToolGroup({
   agentTaskStatuses,
   showOpenRun = true,
 }: Props & { awaitingToolUseIds: ReadonlySet<string> }) {
-  const { expanded, toggleExpanded } = useExpandableCardState()
+  const { expanded, toggleExpanded } = useToolDisclosure(disclosureKey)
   const t = useTranslation()
   const counts = { waiting: 0, failed: 0, running: 0, stopped: 0, done: 0 }
   const agents = toolCalls.map(toolCall => {
@@ -574,7 +592,7 @@ function AgentToolGroup({
         <div className="mt-1 min-w-0 divide-y divide-[var(--color-border)] rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)]">
           {agents.map(agent => (
             <AgentCallCard
-              key={agent.toolCall.id}
+              key={JSON.stringify([sessionId, agent.toolCall.id, agent.toolCall.toolUseId])}
               {...agent}
               sessionId={sessionId}
               onOpenAgentRun={onOpenAgentRun}
@@ -630,7 +648,8 @@ function AgentCallCard({
   elapsedMs?: number
   showOpenRun?: boolean
 }) {
-  const [expanded, setExpanded] = useState(false)
+  const disclosureKey = disclosureKeyFor(sessionId, 'agent', toolCall.id, toolCall.toolUseId)
+  const { expanded, toggleExpanded } = useToolDisclosure(disclosureKey)
   const [previewOpen, setPreviewOpen] = useState(false)
   const t = useTranslation()
   const input = toolCall.input && typeof toolCall.input === 'object'
@@ -780,7 +799,8 @@ function AgentCallCard({
           <IconButton
             size="sm"
             tone="muted"
-            onClick={() => setExpanded((value) => !value)}
+            onClick={toggleExpanded}
+            data-chat-disclosure="true"
             label={t(expanded ? 'toolGroup.collapseAgent' : 'toolGroup.expandAgent')}
             showTooltip={false}
             aria-expanded={expanded}
@@ -808,6 +828,7 @@ function AgentCallCard({
               {childToolCalls.map((childToolCall) => (
                 <ToolCallTree
                   key={childToolCall.id}
+                  disclosureScope={disclosureKey}
                   toolCall={childToolCall}
                   resultMap={resultMap}
                   childToolCallsByParent={childToolCallsByParent}
@@ -839,6 +860,7 @@ function AgentCallCard({
                 {lazyActivity.toolCalls.map((childToolCall) => (
                   <ToolCallTree
                     key={childToolCall.id}
+                    disclosureScope={disclosureKey}
                     toolCall={childToolCall}
                     resultMap={lazyActivity.resultMap}
                     childToolCallsByParent={lazyActivity.childToolCallsByParent}
@@ -888,12 +910,14 @@ const AGENT_AVATAR_TONE: Record<AgentStatus, string> = {
 }
 
 function ToolCallTree({
+  disclosureScope,
   toolCall,
   resultMap,
   childToolCallsByParent,
   compact = false,
   chrome = 'card',
 }: {
+  disclosureScope?: string
   toolCall: ToolCall
   resultMap: Map<string, ToolResult>
   childToolCallsByParent: Map<string, ToolCall[]>
@@ -907,6 +931,7 @@ function ToolCallTree({
   return (
     <div className={!isRow && compact ? 'space-y-1' : ''}>
       <ToolCallBlock
+        disclosureKey={disclosureKeyFor(disclosureScope, 'tool_use', toolCall.id, toolCall.toolUseId)}
         toolName={toolCall.toolName}
         input={toolCall.input}
         result={result ? { content: result.content, isError: result.isError } : null}
@@ -923,6 +948,7 @@ function ToolCallTree({
           {childToolCalls.map((childToolCall) => (
             <ToolCallTree
               key={childToolCall.id}
+              disclosureScope={disclosureScope}
               toolCall={childToolCall}
               resultMap={resultMap}
               childToolCallsByParent={childToolCallsByParent}
@@ -936,6 +962,7 @@ function ToolCallTree({
           {childToolCalls.map((childToolCall) => (
             <ToolCallTree
               key={childToolCall.id}
+              disclosureScope={disclosureScope}
               toolCall={childToolCall}
               resultMap={resultMap}
               childToolCallsByParent={childToolCallsByParent}

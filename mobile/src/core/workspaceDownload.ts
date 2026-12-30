@@ -73,11 +73,38 @@ export async function downloadWorkspaceFile(
     name: exportFileName(path),
   }
 }
+
+const utf8 = new TextEncoder()
+
+function utf8Prefix(value: string, budget: number) {
+  if (utf8.encode(value).length <= budget) return value
+  let prefix = ''
+  for (const point of value) {
+    budget -= utf8.encode(point).length
+    if (budget < 0) break
+    prefix += point
+  }
+  return prefix
+}
+
+/** Android counts the extension and the copy number in the 255-byte filename limit. */
+export function workspaceFileName(name: string, index = 0) {
+  const suffix = index ? ` (${index})` : ''
+  const budget = 255 - suffix.length
+  const dot = name.lastIndexOf('.')
+  if (dot > 0) {
+    const extension = name.slice(dot)
+    const stem = utf8Prefix(name.slice(0, dot), budget - utf8.encode(extension).length)
+    if (stem) return stem + suffix + extension
+  }
+  // An oversized extension can leave no room for even the first character.
+  return utf8Prefix(name, budget) + suffix
+}
+
 export function exportFileName(path: string) {
   const name = path
     .split(/[\\/]/)
     .pop()
     ?.replace(/[\u0000-\u001f<>:"|?*]/g, '_')
-    .slice(0, 160)
-  return name && name !== '.' && name !== '..' ? name : `${PRODUCT_CLI_COMMAND}-file`
+  return name && name !== '.' && name !== '..' ? workspaceFileName(name) : `${PRODUCT_CLI_COMMAND}-file`
 }

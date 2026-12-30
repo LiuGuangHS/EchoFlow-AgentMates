@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from 'vitest'
-import { useSessionCliRuntimeStore } from './sessionCliRuntimeStore'
+import { useSessionCliRuntimeStore, usesBundledCli } from './sessionCliRuntimeStore'
 
 describe('session CLI runtime store', () => {
   beforeEach(() => {
@@ -10,11 +10,21 @@ describe('session CLI runtime store', () => {
     })
   })
 
+  it('uses the acknowledged runtime before the default when checking expertise support', () => {
+    const state = useSessionCliRuntimeStore.getState()
+    expect(usesBundledCli(state)).toBe(true)
+    const installed = { ...state, defaultRuntime: 'installed' as const }
+    expect(usesBundledCli(installed)).toBe(false)
+    expect(usesBundledCli({ ...installed, effectiveBySessionId: { id: 'bundled' } }, 'id')).toBe(true)
+    expect(usesBundledCli({ ...state, effectiveBySessionId: { id: 'installed' } }, 'id')).toBe(false)
+  })
+
   it('keeps requested and effective runtime separate until applied', () => {
     const store = useSessionCliRuntimeStore.getState()
     store.apply('session-1', 'bundled')
     store.request('session-1', 'installed')
 
+    expect(usesBundledCli(useSessionCliRuntimeStore.getState(), 'session-1')).toBe(true)
     expect(useSessionCliRuntimeStore.getState()).toMatchObject({
       effectiveBySessionId: { 'session-1': 'bundled' },
       requestedBySessionId: { 'session-1': 'installed' },

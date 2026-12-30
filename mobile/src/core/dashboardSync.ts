@@ -152,7 +152,7 @@ const timers: Timers = {
 export class DashboardPoller {
   private alive = false
   private active = false
-  private inFlight = false
+  private waitingForGate = false
   private pending = false
   private hasSnapshot = false
   private last?: DashboardSnapshot
@@ -180,22 +180,21 @@ export class DashboardPoller {
   setActive(active: boolean) {
     if (!this.alive || this.active === active) return
     this.active = active
-    this.epoch++
+    this.cancelPoll()
     this.callbacks.fresh(false)
-    this.clock.clear(this.pollTimer)
-    this.clock.clear(this.freshnessTimer)
     if (active) {
       // 聊天正在和电脑重新对齐时先让它用链路，等它好了（或等够了）再同步首页。
       if (!this.gate?.busy) this.refresh()
       else {
         const epoch = this.epoch
+        this.waitingForGate = true
         void this.gate.whenIdle(RESUME_YIELD_MS).then(() => {
-          if (this.alive && this.active && this.epoch === epoch) this.refresh()
+          if (this.epoch !== epoch) return
+          this.waitingForGate = false
+          this.refresh()
         })
       }
     } else {
-      this.pending = false
-      this.request?.abort()
       this.callbacks.loading(false)
     }
   }
@@ -206,10 +205,10 @@ export class DashboardPoller {
     if (scope === 'full') this.refresh()
   }
   refresh() {
-    if (!this.alive) return
+    if (!this.alive || this.waitingForGate) return
     if (!this.active && (this.client.host.id !== phoneId || this.scope !== 'activity')) return
     this.clock.clear(this.pollTimer)
-    if (this.inFlight) {
+    if (this.request) {
       this.pending = true
       return
     }
@@ -218,13 +217,18 @@ export class DashboardPoller {
   stop() {
     this.alive = false
     this.active = false
+    this.cancelPoll()
+  }
+  private cancelPoll() {
     this.epoch++
+    this.waitingForGate = false
+    this.pending = false
     this.request?.abort()
+    this.request = undefined
     this.clock.clear(this.pollTimer)
     this.clock.clear(this.freshnessTimer)
   }
   private async poll() {
-    this.inFlight = true
     const epoch = this.epoch
     const request = new AbortController()
     this.request = request
@@ -234,13 +238,17 @@ export class DashboardPoller {
       this.epoch === epoch &&
       !request.signal.aborted
     try {
-      const snapshot =
-        this.scope === 'activity' && this.last?.hostId === this.client.host.id
-          ? await this.loadActivity(this.client, request.signal, this.clock.now, this.last)
-          : await this.load(this.client, request.signal, this.clock.now)
+      const hostId = this.client.host.id
+      const activityOnly = this.scope === 'activity' && (!this.active || this.last?.hostId === hostId)
+      const snapshot = activityOnly
+        ? await this.loadActivity(this.client, request.signal, this.clock.now, this.last ?? {
+            hostId, sessions: [], activity: [], total: 0, checkedAt: 0,
+          })
+        : await this.load(this.client, request.signal, this.clock.now)
       if (current()) {
         this.hasSnapshot = true
-        this.last = snapshot
+        // 首次列表读取可能被切后台中断。仅有后台活动时，回到前台仍要补读列表。
+        if (!activityOnly || this.last) this.last = snapshot
         this.offlineStreak = 0
         this.callbacks.snapshot(snapshot)
         const remaining = snapshot.checkedAt + 12000 - this.clock.now()
@@ -269,8 +277,8 @@ export class DashboardPoller {
           )
       }
     } finally {
-      this.inFlight = false
-      if (this.alive) {
+      if (current()) {
+        this.request = undefined
         this.callbacks.loading(false)
         if (this.pending) {
           this.pending = false

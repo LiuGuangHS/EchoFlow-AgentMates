@@ -1,24 +1,28 @@
 import { create } from 'zustand'
+import { isPhoneWorkspaceSession } from '../../../src/shared/phoneWorkspace'
 import {
   sessionsApi,
   type BatchDeleteSessionsResponse,
   type BranchSessionResponse,
-  type CreateSessionRepositoryOptions,
+  type CreateSessionRequest,
   type ProjectSessionHistoryParams,
   type ProjectSessionHistoryResponse,
 } from '../api/sessions'
 import { ApiError } from '../api/client'
 import { connectionSignal, subscribeConnection } from '../api/connectionLifetime'
 import { wsManager } from '../api/websocket'
+import { newSessionExpertise, useExpertiseStore } from './expertiseStore'
+import { useSessionCliRuntimeStore, usesBundledCli } from './sessionCliRuntimeStore'
 import { useSessionRuntimeStore } from './sessionRuntimeStore'
 import { useSettingsStore } from './settingsStore'
-import { useTabStore } from './tabStore'
-import type { AgentProfile, LocalIndexStatus, SessionListItem } from '../types/session'
+import { getRestorableSession, useTabStore } from './tabStore'
+import type { LocalIndexStatus, SessionListItem } from '../types/session'
 import type { PermissionMode } from '../types/settings'
 import type { RuntimeSelection } from '../types/runtime'
 import { isPlaceholderSessionTitle } from '../lib/sessionTitle'
 import { invalidateRecentProjectsCache } from '../lib/recentProjectsCache'
 import { releaseWorkspaceSession } from '../lib/workspace/releaseSession'
+import { useWorkspaceChatContextStore } from './workspaceChatContextStore'
 import { getPhoneWorkspace } from '../lib/phoneWorkspace'
 import { isDesktopRuntime } from '../lib/desktopRuntime'
 import { SIDEBAR_PROJECT_SESSION_PREVIEW_LIMIT } from '../lib/sessionListPagination'
@@ -37,10 +41,9 @@ export type ProjectHistoryState = {
 }
 type RecentProjectBoundary = { beforeModifiedAt: string; beforeId: string }
 
-type CreateSessionOptions = {
-  agentProfile?: AgentProfile
-  repository?: CreateSessionRepositoryOptions
-  permissionMode?: PermissionMode
+export type CreateSessionOptions = Omit<CreateSessionRequest, 'workDir'> & {
+  /** Local preference key when the chosen workDir is a subdirectory or an alias. */
+  projectKey?: string
 }
 
 type BranchSessionResult = Pick<BranchSessionResponse, 'sessionId' | 'title' | 'workDir'>
@@ -130,17 +133,24 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   fetchSessions: async (project?: string) => {
     const owner = connectionSignal()
     const requestId = ++fetchSessionsRequestId
+    const workspace = getPhoneWorkspace()
+    const isCurrent = () => !owner.aborted && requestId === get().sessionListRequestId && workspace === getPhoneWorkspace()
     const runtimeSelections = useSessionRuntimeStore.getState().selections
+    let recoverableIds: Set<string> | undefined
     // A failed refresh must not clear the list or surface a banner. The sidebar
     // polls this endpoint, so painting the failure and clearing it on the next
     // attempt makes the whole pane flicker.
     set({ isLoading: true, sessionListRequestId: requestId })
     try {
       const response = await sessionsApi.list(buildSessionListParams(project))
-      if (owner.aborted || requestId !== get().sessionListRequestId) return
+      if (!isCurrent()) return
       const raw = response.sessions
       const archivedIds = response.archivedSessionIds ? new Set(response.archivedSessionIds) : null
       const indexStatus = response.index ?? null
+      if (workspace) {
+        recoverableIds = new Set(workspace.recoverableSessionIds().filter(id =>
+          isPhoneWorkspaceSession(id) && !archivedIds?.has(id)))
+      }
       useSessionRuntimeStore.getState().syncFromSessions(raw, runtimeSelections)
       let syncedSessions: SessionListItem[] = []
       set((state) => {
@@ -149,8 +159,11 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
         const projectSessionIds = getProjectHistorySessionIds(state.projectHistory)
         const historicalSessionIds = new Set([...state.historicalSessionIds]
           .filter((id) => openSessionIds.has(id)))
-        // Only explicitly opened history needs metadata outside the recent
-        // page. Closing its tab releases it even while the index is building.
+        // A closed phone tab can still own a first turn or queue. Keep the
+        // original row without advancing the recent page's history cursor.
+        if (recoverableIds?.size) {
+          for (const { id } of state.sessions) if (recoverableIds.has(id)) historicalSessionIds.add(id)
+        }
         const retainedSessions = state.sessions.filter((session) => (
           !state.historicalSessionIds.has(session.id) || historicalSessionIds.has(session.id) ||
           projectSessionIds.has(session.id) || pendingCreatedSessionIds.has(session.id)
@@ -189,9 +202,31 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       })
       syncOpenSessionTabTitles(syncedSessions)
     } catch (err) {
-      if (owner.aborted || requestId !== get().sessionListRequestId) return
+      if (!isCurrent()) return
       console.error('[session-list] refresh failed', err)
       set({ isLoading: false })
+    }
+
+    // A saved queue is reachable even without a saved layout or a working index.
+    // Resolve only missing ids, sequentially, without opening a tab or sending.
+    if (!workspace || !isCurrent()) return
+    const missing = recoverableIds ?? new Set(workspace.recoverableSessionIds().filter(isPhoneWorkspaceSession))
+    if (!missing.size) return
+    for (const { id } of get().sessions) missing.delete(id)
+    for (const id of missing) {
+      if (!isCurrent()) return
+      const stillPending = () => isCurrent() && workspace.recoverableSessionIds().includes(id)
+      if (!stillPending()) continue
+      let session: SessionListItem
+      try {
+        session = await getRestorableSession(id, owner, stillPending)
+      } catch {
+        // Retry this id on a later refresh, without hiding the rest of the queue.
+        continue
+      }
+      if (!session.archived && stillPending()) {
+        get().hydrateHistoricalSessions([session], runtimeSelections)
+      }
     }
   },
 
@@ -341,14 +376,37 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
 
   createSession: async (workDir?: string, options?: CreateSessionOptions) => {
     const owner = connectionSignal()
+    const workspace = getPhoneWorkspace()
     const requestedPermissionMode = options?.permissionMode ?? getDefaultSessionPermissionMode()
-    const { sessionId: id, workDir: resolvedWorkDir } = await sessionsApi.create({
+    // Only launches inheriting defaults need the startup preferences and runtime.
+    // An explicit empty selection means General even in a project with defaults.
+    let expertise = options?.expertise
+    if (options?.agentProfile === 'lean') {
+      expertise = undefined
+    } else if (!expertise) {
+      if (useExpertiseStore.getState().status === 'loading') {
+        await waitForExpertise(owner)
+        assertSessionOwner(owner, workspace)
+      }
+      if (usesBundledCli(useSessionCliRuntimeStore.getState())) {
+        expertise = newSessionExpertise(useExpertiseStore.getState().preferences, options?.projectKey ?? workDir)
+      }
+    }
+    const result = await sessionsApi.create({
       ...(workDir ? { workDir } : {}),
       ...(options?.agentProfile ? { agentProfile: options.agentProfile } : {}),
+      ...(expertise?.ids.length ? { expertise } : {}),
       ...(options?.repository ? { repository: options.repository } : {}),
       ...(requestedPermissionMode ? { permissionMode: requestedPermissionMode } : {}),
+      ...(options?.requestId !== undefined ? { requestId: options.requestId } : {}),
+      ...(options?.recoverOnly ? { recoverOnly: true } : {}),
     })
-    owner.throwIfAborted()
+    assertSessionOwner(owner, workspace)
+    // A phone draft can only move to a session the native bridge can actually address.
+    if (workspace && options?.requestId !== undefined && !isPhoneWorkspaceSession(result?.sessionId)) {
+      throw new Error('Session creation could not be confirmed')
+    }
+    const { sessionId: id, workDir: resolvedWorkDir } = result
     invalidateRecentProjectsCache()
     const now = new Date().toISOString()
     const optimisticSession: SessionListItem = {
@@ -420,12 +478,16 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
 
   deleteSession: async (id, mode) => {
     const owner = connectionSignal()
-    if (mode === 'placeholder') await discardUnusedSession(id, owner)
+    const workspace = getPhoneWorkspace()
+    if (mode === 'placeholder') await discardUnusedSession(id, owner, workspace)
     else await sessionsApi.delete(id)
-    owner.throwIfAborted()
+    assertSessionOwner(owner, workspace)
     releaseWorkspaceSession(id)
     // A draft saved after the conditional discard started belongs to a later edit.
-    if (mode !== 'placeholder') getPhoneWorkspace()?.saveSessionDraft(id)
+    if (mode !== 'placeholder') {
+      useWorkspaceChatContextStore.getState().clearSession(id)
+      workspace?.clearSession(id)
+    }
     useTabStore.getState().markSessionsDeleted([id])
     pendingCreatedSessionIds.delete(id)
     pendingSessionTitles.delete(id)
@@ -448,14 +510,16 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   deleteSessions: async (ids: string[]) => {
     const sessionIds = [...new Set(ids)].filter(Boolean)
     const owner = connectionSignal()
+    const workspace = getPhoneWorkspace()
     const result = await sessionsApi.batchDelete(sessionIds)
-    owner.throwIfAborted()
+    assertSessionOwner(owner, workspace)
     if (result.successes.length > 0) {
       invalidateRecentProjectsCache()
     }
     for (const id of result.successes) {
       releaseWorkspaceSession(id)
-      getPhoneWorkspace()?.saveSessionDraft(id)
+      useWorkspaceChatContextStore.getState().clearSession(id)
+      workspace?.clearSession(id)
       pendingCreatedSessionIds.delete(id)
       pendingSessionTitles.delete(id)
       pendingSessionWorkDirs.delete(id)
@@ -741,6 +805,25 @@ function getDefaultSessionPermissionMode(): PermissionMode | undefined {
   return mode === 'default' ? undefined : mode
 }
 
+function assertSessionOwner(owner: AbortSignal, workspace: ReturnType<typeof getPhoneWorkspace>) {
+  owner.throwIfAborted()
+  if (workspace !== getPhoneWorkspace()) throw new DOMException('Phone workspace changed', 'AbortError')
+}
+
+function waitForExpertise(owner: AbortSignal) {
+  return new Promise<void>(resolve => {
+    const unsubscribe = useExpertiseStore.subscribe(state => {
+      if (state.status !== 'loading') finish()
+    })
+    function finish() {
+      unsubscribe()
+      owner.removeEventListener('abort', finish)
+      resolve()
+    }
+    owner.addEventListener('abort', finish, { once: true })
+  })
+}
+
 export function reconcileSessionSnapshots(
   snapshots: SessionListItem[],
   currentSessions: SessionListItem[],
@@ -792,28 +875,28 @@ function applyPendingSessionTitle(session: SessionListItem): SessionListItem {
   return { ...session, title: pendingTitle }
 }
 
-async function discardUnusedSession(id: string, owner: AbortSignal) {
+async function discardUnusedSession(id: string, owner: AbortSignal, workspace: ReturnType<typeof getPhoneWorkspace>) {
   const signal = wsManager.getDisconnectSignal(id)
   const closed = typeof signal === 'boolean' ? signal : await signal
-  owner.throwIfAborted()
+  assertSessionOwner(owner, workspace)
   if (!closed || wsManager.getDisconnectSignal(id) !== true) {
     throw new DOMException('Session disconnect was not confirmed', 'AbortError')
   }
-  if (getPhoneWorkspace()?.hasSessionDraft(id)) {
+  if (workspace?.hasSessionDraft(id)) {
     throw new DOMException('Session has a draft', 'AbortError')
   }
 
   try {
     await sessionsApi.discardPlaceholder(id)
   } catch (error) {
-    owner.throwIfAborted()
+    assertSessionOwner(owner, workspace)
     if (!pendingCreatedSessionIds.has(id) || (error instanceof ApiError && error.status < 500)) throw error
     // Only history can distinguish a memory-only session from a lost delete
     // receipt. A missing on-disk summary is normal with retention disabled.
     try {
       await sessionsApi.getHistoryPage(id, undefined, { signal: owner })
     } catch (readError) {
-      owner.throwIfAborted()
+      assertSessionOwner(owner, workspace)
       if (readError instanceof ApiError && readError.status === 404) pendingCreatedSessionIds.delete(id)
     }
     throw error

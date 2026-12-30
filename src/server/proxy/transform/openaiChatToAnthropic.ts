@@ -15,7 +15,11 @@ import { createUnparsedToolInput } from '../../../utils/unparsedToolInput.js'
 /**
  * Convert OpenAI Chat Completions response to Anthropic Messages response.
  */
-export function openaiChatToAnthropic(response: OpenAIChatResponse, model: string): AnthropicResponse {
+export function openaiChatToAnthropic(
+  response: OpenAIChatResponse,
+  model: string,
+  costCurrency?: 'USD',
+): AnthropicResponse {
   const upstreamError = getChatResponseError(response)
   if (upstreamError) throw new Error(upstreamError)
   const choice = response.choices?.[0]
@@ -86,7 +90,7 @@ export function openaiChatToAnthropic(response: OpenAIChatResponse, model: strin
     model: response.model || model,
     stop_reason: stopReason,
     stop_sequence: null,
-    usage: openaiUsageToAnthropic(response.usage),
+    usage: openaiUsageToAnthropic(response.usage, costCurrency),
   }
 }
 

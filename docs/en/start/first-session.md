@@ -56,6 +56,8 @@ Permission modes are locked while a turn is running — what the UI shows and wh
 
 ## 3. Say what you want
 
+In a local standard session with the bundled engine, you can select [Expertise](../desktop/sessions.md#combine-expertise) next to the composer. To check an algorithm in a paper and run the sample code, select both Research and Coding.
+
 Plain language is fine; you don't need to write a spec. What matters is that the goal is **verifiable** — that you'll know how to check whether it got there.
 
 For example:

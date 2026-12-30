@@ -25,7 +25,7 @@ export function bytesToBase64(bytes: Uint8Array): string {
   return parts.join('')
 }
 
-export function base64ToBytes(text: string): Uint8Array {
+export function base64ToBytes(text: string): Uint8Array<ArrayBuffer> {
   const atob = platform().atob
   if (atob) {
     try {

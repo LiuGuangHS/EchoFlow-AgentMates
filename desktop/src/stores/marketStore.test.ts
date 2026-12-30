@@ -665,6 +665,115 @@ describe('marketStore detail cache', () => {
 })
 
 describe('marketStore file cache', () => {
+  const file = { path: 'SKILL.md', language: 'markdown', truncated: false, size: 3, content: 'new' }
+  const readCurrent = () => useMarketStore.getState().fetchFileContent('clawhub:demo', file.path, 'alice')
+
+  beforeEach(() => {
+    mockedApi.fileContent.mockReset()
+  })
+
+  it.each(['2.0', undefined])('keeps cached legacy files within one detail when the next version is %s', async version => {
+    const detail = makeDetail({ version: version ? '1.0' : undefined })
+    mockedApi.detail
+      .mockResolvedValueOnce({ skill: detail, sourceStatus: { status: 'ok' } })
+      .mockResolvedValueOnce({ skill: { ...detail, version }, sourceStatus: { status: 'ok' } })
+    mockedApi.fileContent
+      .mockResolvedValueOnce({ file: { ...file, content: 'old' } })
+      .mockResolvedValueOnce({ file })
+    const { openDetail, backToList, fetchFileContent } = useMarketStore.getState()
+    const read = () => fetchFileContent(detail.id, file.path, 'alice')
+    await openDetail(detail.id, 'alice')
+    const first = await read()
+    backToList()
+    await openDetail(detail.id, 'alice')
+    expect(await read()).toBe(first)
+    await openDetail(detail.id, 'alice', true)
+    expect((await read()).content).toBe('new')
+    expect(mockedApi.fileContent).toHaveBeenCalledTimes(2)
+  })
+
+  it.each(['legacy upgrade', 'same review', 'captured reader'])('keeps a late read out of the current file cache on %s', async mode => {
+    const detail = makeDetail({ version: '1.0', reviewId: mode === 'same review' ? 'current' : undefined })
+    const pending = deferred<{ file: typeof file }>()
+    mockedApi.fileContent.mockReturnValueOnce(pending.promise).mockResolvedValueOnce({ file })
+    const { openDetail, fetchFileContent } = useMarketStore.getState()
+    if (mode === 'captured reader') {
+      mockedApi.detail.mockResolvedValueOnce({ skill: detail, sourceStatus: { status: 'ok' } })
+      await openDetail(detail.id, 'alice')
+    } else {
+      useMarketStore.setState({ detail })
+    }
+    const earlier = fetchFileContent(detail.id, file.path, 'alice')
+    if (mode === 'legacy upgrade') useMarketStore.setState({ detail: { ...detail, version: '2.0' } })
+    expect(await readCurrent()).toBe(file)
+    pending.resolve({ file: { ...file, content: 'late' } })
+    await earlier
+    expect(await readCurrent()).toBe(file)
+    expect(mockedApi.fileContent).toHaveBeenCalledTimes(2)
+  })
+
+  it('retries after a current failure even if an older read of the path succeeds late', async () => {
+    const detail = makeDetail({ reviewId: 'current' })
+    const pending = deferred<{ file: typeof file }>()
+    mockedApi.fileContent.mockReturnValueOnce(pending.promise)
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce({ file })
+    useMarketStore.setState({ detail })
+    const earlier = readCurrent()
+    await expect(readCurrent()).rejects.toThrow('offline')
+    pending.resolve({ file: { ...file, content: 'late' } })
+    await earlier
+    expect(await readCurrent()).toBe(file)
+    expect(mockedApi.fileContent).toHaveBeenCalledTimes(3)
+  })
+
+  it('reuses the same server review across a detail refresh', async () => {
+    const detail = makeDetail({ reviewId: 'stable' })
+    mockedApi.fileContent.mockResolvedValue({ file })
+    useMarketStore.setState({ detail })
+    await readCurrent()
+    useMarketStore.setState({ detail: { ...detail } })
+    expect(await readCurrent()).toBe(file)
+    expect(mockedApi.fileContent).toHaveBeenCalledOnce()
+  })
+
+  it.each(['install', 'uninstall'])('invalidates cached and pending files only for the affected skill on %s', async action => {
+    const confirmation = { owner: 'alice', uninstallToken: 'a'.repeat(64) }
+    const detail = makeDetail({ reviewId: 'stable', securityStatus: 'benign' })
+    const installed = makeDetail({
+      ...detail, installState: 'installed', installedInfo: { dirName: 'demo', ...confirmation },
+    })
+    useMarketStore.setState({ detail: action === 'install' ? detail : installed })
+    const pending = deferred<{ file: typeof file }>()
+    const other = { ...file, content: 'unrelated' }
+    const second = { ...file, path: 'other.md' }
+    mockedApi.fileContent
+      .mockResolvedValueOnce({ file: other })
+      .mockResolvedValueOnce({ file: { ...file, content: 'old' } })
+      .mockReturnValueOnce(pending.promise)
+      .mockResolvedValueOnce({ file })
+      .mockResolvedValueOnce({ file: second })
+    const { fetchFileContent, install, uninstall } = useMarketStore.getState()
+    const readOther = () => fetchFileContent('clawhub:demo:extra', file.path, 'alice')
+    const readSecond = () => fetchFileContent(detail.id, second.path, 'alice')
+    expect(await readOther()).toBe(other)
+    expect((await readCurrent()).content).toBe('old')
+    const earlier = readSecond()
+    if (action === 'install') {
+      mockedApi.install.mockResolvedValueOnce({ ok: true, installedPath: '/skills/demo', skill: installed })
+      expect(await install(detail.id, 'alice')).toBe(true)
+    } else {
+      mockedApi.uninstall.mockResolvedValueOnce({ ok: true, removedPath: '/skills/demo', skill: null })
+      expect(await uninstall(detail.id, confirmation)).toBe(true)
+    }
+    pending.resolve({ file: { ...second, content: 'late' } })
+    expect((await earlier).content).toBe('late')
+    expect(await readCurrent()).toBe(file)
+    expect(await readSecond()).toBe(second)
+    expect(await readOther()).toBe(other)
+    expect(mockedApi.fileContent).toHaveBeenCalledTimes(5)
+  })
+
   it('does not serve a file from an earlier review of the same release', async () => {
     const detail = makeDetail({ version: '1.0', reviewId: 'first' })
     const file = { path: 'SKILL.md', language: 'markdown', truncated: false, size: 3 }

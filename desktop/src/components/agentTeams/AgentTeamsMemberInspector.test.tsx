@@ -7,6 +7,8 @@ import { formatWorkbenchMessageTime } from '@/components/agentTeams/agentTeamsMo
 import { REVEAL_PAGE_SIZE } from '@/components/agentTeams/useProgressiveReveal'
 import * as phone from '@/lib/phoneWorkspace'
 import { useSettingsStore } from '@/stores/settingsStore'
+import { useTeamStore } from '@/stores/teamStore'
+import { teamMemberSessionId } from '@/types/team'
 import type {
   TeamMember,
   TeamWorkbenchMessage,
@@ -111,6 +113,81 @@ describe('AgentTeamsMemberInspector', () => {
     expect(screen.getByText(/Approved tasks are delivered directly; use the execution button below/)).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: /execution/i }))
     expect(onOpenExecution).toHaveBeenCalledOnce()
+  })
+
+  it('reveals the exact assignment and report outside the mounted page without opening or waking a member', () => {
+    const timestamp = '2026-08-08T07:10:00.000Z'
+    const frame = snapshot(timestamp, 'completed', [
+      message({
+        id: 'assign', taskId: '7', from: 'lead', to: 'builder', recipients: ['builder'],
+        kind: 'system', protocolType: 'task_assignment',
+      }),
+      message({
+        id: 'result', kind: 'system', protocolType: 'idle_notification', to: 'lead', recipients: ['lead'],
+        text: JSON.stringify({ type: 'idle_notification', completedTaskId: '7', result: 'Checked both endpoints' }),
+      }),
+      ...Array.from({ length: REVEAL_PAGE_SIZE }, (_, index) => message({ id: `m${index}` })),
+    ])
+    frame.team.incarnationId = 'run'
+    const session = teamMemberSessionId(builder.agentId, 'run')
+    const { memberTeamBySession, memberTaskAnchorsBySession } = useTeamStore.getState()
+    useTeamStore.setState({
+      memberTeamBySession: { [session]: frame.team },
+      memberTaskAnchorsBySession: { [session]: [{ taskId: '7', messageId: 'update', status: 'completed', timestamp }] },
+    })
+    onTestFinished(() => useTeamStore.setState({ memberTeamBySession, memberTaskAnchorsBySession }))
+    const onOpenExecution = vi.fn()
+    renderInspector({ snapshots: [frame], onOpenExecution })
+    const toggle = screen.getByRole('button', { name: 'Handoff summary for task #7' })
+    expect(toggle.getAttribute('aria-expanded')).toBe('false')
+    fireEvent.click(toggle)
+    expect(toggle.getAttribute('aria-expanded')).toBe('true')
+    expect(screen.getByText('Member update').nextElementSibling?.textContent).toContain(formatWorkbenchMessageTime(timestamp))
+    expect(screen.getByText('Checked both endpoints')).toBeTruthy()
+    expect(screen.queryByTestId('agent-teams-member-message-result')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Go to report' }))
+    const row = screen.getByTestId('agent-teams-member-message-result')
+    expect(document.activeElement).toBe(row)
+    expect(row.textContent).toContain('Checked both endpoints')
+    fireEvent.click(screen.getByRole('button', { name: 'Go to assignment' }))
+    expect(document.activeElement).toBe(screen.getByTestId('agent-teams-member-message-assign'))
+    expect(onOpenExecution).not.toHaveBeenCalled()
+    fireEvent.click(toggle)
+    expect(screen.queryByRole('region', { name: 'Handoff summary' })).toBeNull()
+  })
+
+  it('isolates history and message attribution across team rebuilds and duplicate display names', () => {
+    const earlier = snapshot('2026-08-08T07:00:00Z', 'completed')
+    earlier.team.incarnationId = 'old'
+    earlier.tasks[0]!.id = 'old'
+    const frame = snapshot('2026-08-08T07:10:00Z', 'in_progress', [
+      message({ id: 'ambiguous', from: 'builder', to: 'lead', recipients: ['lead'] }),
+      message({ id: 'other', from: reviewer.agentId, to: 'lead', recipients: ['lead'] }),
+      message({ id: 'own', from: builder.agentId, to: 'lead', recipients: ['lead'] }),
+    ])
+    frame.team.incarnationId = 'current'
+    frame.team.members = [{ ...reviewer, name: 'builder' }, builder]
+    frame.tasks.push({ ...task('pending'), id: '8', owner: builder.agentId })
+    renderInspector({ snapshots: [earlier, frame] })
+    expect(screen.getByRole('button', { name: 'View builder@team-a execution' })).toBeTruthy()
+    expect(screen.queryByTestId('agent-teams-member-task-old')).toBeNull()
+    expect(screen.queryByTestId('agent-teams-member-task-7')).toBeNull()
+    expect(screen.getByTestId('agent-teams-member-task-8')).toBeTruthy()
+    expect(screen.queryByTestId('agent-teams-member-message-ambiguous')).toBeNull()
+    expect(screen.queryByTestId('agent-teams-member-message-other')).toBeNull()
+    expect(screen.getByTestId('agent-teams-member-message-own')).toBeTruthy()
+  })
+
+  it('uses only the selected historical frame when expanding a task', () => {
+    const first = snapshot('2026-08-08T07:00:00Z', 'in_progress')
+    const later = snapshot('2026-08-08T07:12:00Z', 'completed', [
+      message({ id: 'later', taskId: '7', to: 'lead', recipients: ['lead'], text: 'Later report' }),
+    ])
+    renderInspector({ snapshots: [first, later], selectedIndex: 0 })
+    fireEvent.click(screen.getByRole('button', { name: 'Handoff summary for task #7' }))
+    expect(screen.getByText('Task status').nextElementSibling?.textContent).toBe('In progress')
+    expect(screen.getByText('Report evidence').nextElementSibling?.textContent).toBe('Unknown')
+    expect(screen.queryByText('Later report')).toBeNull()
   })
 
   describe('long message histories', () => {

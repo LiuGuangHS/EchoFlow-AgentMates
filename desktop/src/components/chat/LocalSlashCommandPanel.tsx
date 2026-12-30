@@ -27,6 +27,7 @@ import { useSkillStore } from '../../stores/skillStore'
 import type { McpServerRecord } from '../../types/mcp'
 import type { SkillMeta } from '../../types/skill'
 import type { SlashCommandOption } from './composerUtils'
+import { sessionUsageCost } from './ContextUsageIndicator'
 import { SlashCommandPanelShell as PanelShell } from './SlashCommandPanelShell'
 import { WorkflowSavePanel } from './WorkflowSavePanel'
 
@@ -122,10 +123,15 @@ function InspectorSectionTitle({ children, action }: { children: React.ReactNode
 }
 
 /** Sunken tile inside the panel card: no border, so the card does not nest frames. */
-function MetricCard({ label, value, detail }: { label: string; value: React.ReactNode; detail?: React.ReactNode }) {
+function MetricCard({ label, value, detail, wrap }: {
+  label: string
+  value: React.ReactNode
+  detail?: React.ReactNode
+  wrap?: boolean
+}) {
   return (
     <div className="min-h-[72px] rounded-[var(--radius-md)] bg-[var(--color-surface-container)] px-3 py-2.5">
-      <div className="truncate text-xs text-[var(--color-text-tertiary)]">{label}</div>
+      <div className={`${wrap ? 'break-words' : 'truncate'} text-xs text-[var(--color-text-tertiary)]`}>{label}</div>
       <div className="mt-1 whitespace-pre-line text-[15px] font-medium leading-6 tabular-nums text-[var(--color-text-primary)]">{value}</div>
       {detail && <div className="mt-0.5 text-xs leading-5 text-[var(--color-text-tertiary)]">{detail}</div>}
     </div>
@@ -156,6 +162,15 @@ function KeyValueRows({ rows }: { rows: Array<[string, React.ReactNode]> }) {
   )
 }
 
+function ModelCost({ price }: { price: ReturnType<typeof sessionUsageCost> }) {
+  if (!price) return null
+  return (
+    <div className="mt-0.5 break-words text-xs tabular-nums text-[var(--color-text-secondary)]">
+      {price.label} {price.value}
+    </div>
+  )
+}
+
 function UsageTab({
   usage,
   context,
@@ -180,6 +195,8 @@ function UsageTab({
   ) > 0
   const apiUsage = context?.apiUsage
   const useContextUsageFallback = !usageHasTokens && !!apiUsage
+  const price = sessionUsageCost(usage, t)
+  const totalCost = useContextUsageFallback && price?.kind === 'estimate' ? undefined : price
   const totalInputTokens = useContextUsageFallback ? apiUsage.input_tokens : usage.totalInputTokens
   const totalOutputTokens = useContextUsageFallback ? apiUsage.output_tokens : usage.totalOutputTokens
   const totalCacheReadInputTokens = useContextUsageFallback ? apiUsage.cache_read_input_tokens : usage.totalCacheReadInputTokens
@@ -225,7 +242,11 @@ function UsageTab({
         </div>
       )}
       <div className="grid grid-cols-2 gap-2 lg:grid-cols-4">
-        <MetricCard label={t('slash.inspector.usage.totalCost')} value={useContextUsageFallback ? 'n/a' : usage.costDisplay} />
+        <MetricCard
+          label={totalCost?.label ?? t('contextIndicator.sessionCost')}
+          value={<span className="break-words">{totalCost?.value ?? t('slash.inspector.status.unknown')}</span>}
+          wrap
+        />
         <MetricCard label={t('slash.inspector.usage.source')} value={sourceLabel} />
         <MetricCard label={t('slash.inspector.usage.apiDuration')} value={usage.source === 'transcript' || useContextUsageFallback ? '0ms' : formatDurationMs(usage.totalAPIDuration)} />
         <MetricCard label={usage.source === 'transcript' ? t('slash.inspector.usage.usageSpan') : t('slash.inspector.usage.wallDuration')} value={useContextUsageFallback ? '0ms' : formatDurationMs(usage.totalDuration)} />
@@ -249,6 +270,7 @@ function UsageTab({
                 <div className="grid grid-cols-[minmax(0,1fr)_120px] items-center gap-4 border-b border-[var(--color-border)] bg-[var(--color-surface-container)] px-3 py-2">
                   <div className="min-w-0">
                     <div className="truncate font-mono text-[13px] text-[var(--color-text-primary)]">{model.displayName || model.model}</div>
+                    <ModelCost price={sessionUsageCost(usage, t, model)} />
                     {(model.contextWindow > 0 || context?.rawMaxTokens) && (
                       <div className="mt-0.5 truncate text-[11px] tabular-nums text-[var(--color-text-tertiary)]">
                         {t('slash.inspector.status.contextWindow')}: {formatNumber(model.contextWindow || context?.rawMaxTokens)}

@@ -13,12 +13,15 @@ import { useState, useRef, useEffect, useCallback, useMemo, useId } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import { ArrowUp, CircleAlert, CornerDownRight, Cpu, Feather, Gauge, Globe, Paperclip, Pencil, RotateCw, ShieldCheck, Square, Trash2 } from 'lucide-react'
 import { basenameOf } from '@/lib/workspace/types'
+import { isReviewReference } from '@/lib/workspace/reviewNote'
+import { submitWorkspaceReferences } from '@/lib/workspace/reviewNoteDelivery'
 import { useDismissable } from '@/hooks/useDismissable'
 import { Button } from '@/components/ui/Button'
 import { IconButton } from '@/components/ui/IconButton'
 import { useTranslation } from '../../i18n'
 import {
   canSendQueuedUserMessage,
+  commitFirstDraft,
   hasPendingAskUserQuestion,
   isEngineUnresolved,
   listPendingPermissions,
@@ -27,6 +30,8 @@ import {
   usesNativeAgent,
   type ComposerDraftState,
   type PerSessionState,
+  type ComposerReferenceInsertion,
+  type QueuedUserMessage,
   type RepositoryLaunchDraftState,
 } from '../../stores/chatStore'
 import { SETTINGS_TAB_ID, useTabStore } from '../../stores/tabStore'
@@ -53,7 +58,7 @@ import type { RuntimeSelection } from '../../types/runtime'
 import type { SlashCommandOption } from '../../types/slashCommand'
 import { CLAUDE_OFFICIAL_PROVIDER_ID } from '@/constants/openaiOfficialProvider'
 import { memberHitContextLimit } from '@/components/agentTeams/agentTeamsModel'
-import { AttachmentGallery, useAttachmentEditorFocus } from './AttachmentGallery'
+import { AttachmentGallery, useAttachmentEditorFocus, type AttachmentPreview } from './AttachmentGallery'
 import { ComposerDropOverlay } from './ComposerDropOverlay'
 import { ProjectContextChip } from '@/components/chat/ProjectContextChip'
 import { RepositoryLaunchControls, type RepositoryLaunchControlsHandle } from '@/components/chat/RepositoryLaunchControls'
@@ -64,6 +69,8 @@ import type { MobileComposerSetting } from './MobileComposerSheet'
 import { MobileApprovalDock } from './MobileApprovalDock'
 import { useCapabilityMenu, useComposerToolFocus } from './useCapabilityMenu'
 import { AgentProfileChip } from './AgentProfileChip'
+import { useComposerExpertise } from '@/components/expertise/useComposerExpertise'
+import type { ExpertiseId } from '../../../../src/shared/expertise'
 import { AgentTeamChip } from './AgentTeamChip'
 import { ComputerUseEnableDialog } from '@/components/computer-use/ComputerUseEnableDialog'
 import { AgentTeamsCostDialog } from '@/components/agentTeams/AgentTeamsCostDialog'
@@ -101,6 +108,7 @@ import {
   composerReferenceToMention,
   findMentionRanges,
   insertMentionIntoText,
+  mentionsEqual,
   type ComposerMention,
   type NewComposerMention,
 } from '../../lib/composerMentions'
@@ -110,16 +118,20 @@ import { useSessionStopOffer } from '../../hooks/useSessionStopOffer'
 import { useComposerDictation } from '@/features/voiceInput/useComposerDictation'
 import { DraftActionButton } from '@/components/chat/DraftActionButton'
 import { useComposerDraftActions } from '@/components/chat/useComposerDraftActions'
+import { useDraftSessionCreation } from '@/components/chat/useDraftSessionCreation'
 import { VoiceInputButton } from '@/features/voiceInput/VoiceInputButton'
 import { VoiceRecordingBar } from '@/features/voiceInput/VoiceRecordingBar'
 
 type Attachment = ComposerAttachment
+
+export type StarterExpertise = { sessionId: string; ids: readonly ExpertiseId[] }
 
 type ChatInputProps = {
   variant?: 'default' | 'hero'
   compact?: boolean
   sessionId?: string
   visible?: boolean
+  onStarterExpertise?: (value?: StarterExpertise) => void
 }
 
 const EMPTY_COMPOSER_REFERENCES: ComposerReferenceCandidate[] = []
@@ -138,7 +150,8 @@ function hasBoundEngine(session?: PerSessionState) {
 }
 
 function canReplaceEmptySession(sessionId: string, session: PerSessionState | undefined) {
-  return session?.chatState === 'idle' && !session.messages.length && !session.streamingText &&
+  return !getPhoneWorkspace()?.getPendingFirstDraft(sessionId) &&
+    session?.chatState === 'idle' && !session.messages.length && !session.streamingText &&
     !session.queuedUserMessages?.length && !hasBoundEngine(session) &&
     !useSessionStore.getState().sessions.some(row => row.id === sessionId && (row.messageCount > 0 || row.archived))
 }
@@ -163,7 +176,7 @@ function canReplaceEmptySession(sessionId: string, session: PerSessionState | un
  */
 const TOOLBAR_LOCATION_MIN_WIDTH = 530
 
-function workspaceReferenceToAttachment(reference: WorkspaceChatReference): Attachment {
+function workspaceReferenceToAttachment(reference: WorkspaceChatReference): AttachmentPreview {
   return {
     id: reference.id,
     name: reference.name,
@@ -175,12 +188,17 @@ function workspaceReferenceToAttachment(reference: WorkspaceChatReference): Atta
     lineEnd: reference.lineEnd,
     diffSide: reference.diffSide,
     hunkId: reference.hunkId,
+    ...(isReviewReference(reference) && { review: { snapshot: reference.snapshot, version: reference.version } }),
     note: reference.note,
     quote: reference.quote,
   }
 }
 
-function insertComposerTokenAtRange(value: string, start: number, end: number, token: string) {
+function insertComposerText(value: string, start: number, end: number, { text: token, appendParagraph }: ComposerReferenceInsertion) {
+  if (appendParagraph) {
+    const next = value ? `${value}\n\n${token}` : token
+    return { value: next, cursorPos: next.length }
+  }
   const boundedStart = Math.max(0, Math.min(start, value.length))
   const boundedEnd = Math.max(boundedStart, Math.min(end, value.length))
   const before = value.slice(0, boundedStart)
@@ -204,6 +222,16 @@ function composerModelText(editor: MentionComposerHandle | null, text: string, m
   return editor?.getModelContent() ?? text
 }
 
+function queuedEditorDraft(message: QueuedUserMessage) {
+  const { text, mentions } = withSessionMentions({
+    text: message.composer?.text ?? message.displayContent,
+    mentions: message.composer?.mentions,
+    sessionReferences: message.sessionReferences ?? [],
+    attachments: [],
+  })
+  return { text, mentions: mentions ?? [] }
+}
+
 export function ChatInput(props: ChatInputProps) {
   const activeTabId = useTabStore(state => props.sessionId ?? state.activeTabId)
   // Only a returned phone draft needs its own team switch. Decide on entry
@@ -214,7 +242,7 @@ export function ChatInput(props: ChatInputProps) {
   return <SessionComposer key={retryKey} {...props} sessionId={activeTabId ?? undefined} />
 }
 
-function SessionComposer({ variant = 'default', compact = false, sessionId, visible = true }: ChatInputProps) {
+function SessionComposer({ variant = 'default', compact = false, sessionId, visible = true, onStarterExpertise }: ChatInputProps) {
   const t = useTranslation()
   const isMobileComposer = useMobileViewport() && !isDesktopRuntime()
   // The shell, not the panel inside it: the panel's own `max-w` changes with
@@ -308,6 +336,13 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
     dismissPromptSuggestion: s.dismissPromptSuggestion,
   })))
   const activeTabId = sessionId ?? null
+  const { createSession, creationDialog } = useDraftSessionCreation(visible ? activeTabId : null)
+  const workspace = getPhoneWorkspace()
+  // A phone host owns its WebView for its lifetime. Its last render and
+  // unmount can run after another host has already opened the same session ID.
+  const [phoneEditor] = useState(() => workspace && { workspace, signal: connectionSignal() })
+  const ownsEditor = useCallback(() => !phoneEditor ||
+    (!phoneEditor.signal.aborted && getPhoneWorkspace() === phoneEditor.workspace), [phoneEditor])
   currentChatRef.current = activeTabId
   const activeTabType = useTabStore((s) =>
     s.tabs.find((tab) => tab.sessionId === activeTabId)?.type,
@@ -389,25 +424,30 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
   const setLaunchUseWorktree = useCallback((useWorktree: boolean) => {
     updateRepositoryLaunchDraft((current) => ({ ...current, useWorktree }))
   }, [updateRepositoryLaunchDraft])
-  const currentComposerDraft = useCallback((sessionId: string): ComposerDraftState | undefined => {
+  const currentComposerDraft = useCallback((sessionId: string, keepEmpty = false): ComposerDraftState | undefined => {
     const references = useWorkspaceChatContextStore.getState().referencesBySession[sessionId] ?? EMPTY_WORKSPACE_REFERENCES
-    if (!inputRef.current && !attachmentsRef.current.length && !agentTeamRef.current && !references.length) return
+    if (!keepEmpty && !inputRef.current && !attachmentsRef.current.length && !agentTeamRef.current && !references.length) return
     const firstTurn = useChatStore.getState().sessions[sessionId]?.composerDraft?.phoneFirstTurn
     return {
       input: inputRef.current,
       attachments: attachmentsRef.current,
       mentions: mentionsRef.current,
       agentTeam: agentTeamRef.current,
-      workspaceReferences: references,
+      // The phone bridge serializes composer drafts. Keep review identity and
+      // snapshots in the live session, preserving the existing wire format.
+      workspaceReferences: references.some(isReviewReference) && getPhoneWorkspace()
+        ? references.map(({ source, snapshot, oldPath, version, ...ref }) => ref)
+        : references,
       ...(firstTurn && { phoneFirstTurn: { ...firstTurn, team: agentTeamRef.current } }),
     }
   }, [])
   const saveComposerDraft = useCallback((sessionId: string) => {
+    if (!ownsEditor()) return
     const draft = currentComposerDraft(sessionId)
     const chatStore = useChatStore.getState()
     if (draft) chatStore.setComposerDraft(sessionId, draft)
     else chatStore.clearComposerDraft(sessionId)
-  }, [currentComposerDraft])
+  }, [currentComposerDraft, ownsEditor])
 
   const isMemberSession = !!memberInfo || activeTabType === 'subagent'
   // A desktop team member runs in its own CLI. That CLI's session, not this
@@ -469,7 +509,6 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
   const agentTeamDisabledReason = boundEngine || engineState === 'failed'
     ? t(native ? 'settings.runtime.native.textOnly' : 'settings.runtime.antigravity.teamUnavailable')
     : undefined
-  const workspace = getPhoneWorkspace()
   const showLaunchControls = !workspace?.projectRoot && !boundEngine && !isMemberSession && !sideChat && messageCount === 0
   const {
     isDragActive, dragHandlers, fileInputRef, pickerKey, handleFileSelect,
@@ -495,7 +534,8 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
     blocked: !visible || composerDisabled || dictationLive || !activeTabId,
     menuOpen: slashMenuOpen || fileSearchOpen || plusMenuOpen || !!localSlashPanel,
   })
-  const retryingFirstTurn = sessionState?.composerDraft?.phoneFirstTurn
+  const legacyFirstTurn = sessionState?.composerDraft?.phoneFirstTurn
+  const retryingFirstTurn = legacyFirstTurn || (activeTabId && workspace?.getSessionDraft(activeTabId)?.retryFirstSend)
   const sideChatAvailable = !workspace && !native && !isLean && !isMemberSession && (Boolean(sideChat) || messageCount > 0)
   // `useCompactControls` is about room, so it asks the column how wide it is —
   // never "is a side panel open". Until a measurement lands (jsdom, first
@@ -504,6 +544,20 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
   const fitsAtLeast = (minWidth: number) => shellWidth === null ? !compact : shellWidth >= minWidth
   const useCompactControls = isMobileComposer || !fitsAtLeast(TOOLBAR_LOCATION_MIN_WIDTH)
   const activeLaunchWorkDir = showLaunchControls ? (launchWorkDir || resolvedWorkDir || '') : (resolvedWorkDir || '')
+  const expertise = useComposerExpertise({
+    enabled: !!activeTabId && visible && !workspace && !isLean && !isMemberSession && !sideChat && !boundEngine,
+    sessionId: activeTabId ?? undefined,
+    project: listedSession?.projectRoot || activeLaunchWorkDir,
+    disabled: launchTransitioning,
+    compact: useCompactControls,
+  })
+  const { selection, selectionForReplacement } = expertise
+  const turnExpertise = selection?.ids.length ? selection : undefined
+  // The blank session shares this composer’s effective selection, including
+  // a one-message edit, without another session read or preference write.
+  useEffect(() => {
+    onStarterExpertise?.(sessionId && turnExpertise ? { sessionId, ids: turnExpertise.ids } : undefined)
+  }, [onStarterExpertise, sessionId, turnExpertise])
   const referenceCwd = activeLaunchWorkDir || resolvedWorkDir || ''
   const referenceProviderId = mentionProviderId(runtimeSelection)
   const localSkills = engineState === 'active' && sessionState?.antigravity?.localSkills === true
@@ -560,7 +614,7 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
   const hasDraft = input.trim().length > 0 || (!isMemberSession && (attachments.length > 0 || hasWorkspaceReferences))
   const nativeExtras = native && (attachments.length > 0 || hasWorkspaceReferences || mentions.length > 0 || input.trimStart().startsWith('/'))
   const guideLabel = t(hasDraft ? 'chat.pendingMessageGuideDraft' : 'chat.pendingMessageGuideNow')
-  const canSubmit = !composerDisabled && engineState !== 'failed' &&
+  const canSubmit = !composerDisabled && !expertise.blocked && engineState !== 'failed' &&
     !nativeExtras && !(native && isActive) &&
     (!showLaunchControls || launchReady || !!pendingSlashUiAction) &&
     hasDraft
@@ -573,10 +627,16 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
   )
   const slashCommandCount = slashCommands.length
 
+  const restoreReferences = useCallback((id: string, references?: WorkspaceChatReference[]) => {
+    // An empty live list means the user already removed these references.
+    if (!Array.isArray(references) || useWorkspaceChatContextStore.getState().referencesBySession[id]) return
+    for (const reference of references) addWorkspaceReference(id, reference)
+  }, [addWorkspaceReference])
+
   useEffect(() => {
     const previousActiveTabId = previousActiveTabIdRef.current
 
-    if (previousActiveTabId === activeTabId) return
+    if (previousActiveTabId === activeTabId || !ownsEditor()) return
 
     if (previousActiveTabId) {
       saveComposerDraft(previousActiveTabId)
@@ -584,23 +644,23 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
 
     const chat = useChatStore.getState()
     const handedOff = activeTabId && workspace?.draftSessionId === activeTabId ? workspace.newDraft : undefined
-    const nextDraft = activeTabId
-      ? chat.sessions[activeTabId]?.composerDraft ?? handedOff ?? workspace?.getSessionDraft(activeTabId)
-      : undefined
+    const saved = activeTabId ? workspace?.getSessionDraft(activeTabId) : undefined
+    // A late unmount can cache the editor from before a native receipt.
+    // The pending creation or returned first turn owns the latest revision.
+    const recovering = workspace?.durableDrafts && (saved?.pendingCreationId || saved?.retryFirstSend)
+    const cached = activeTabId ? chat.sessions[activeTabId]?.composerDraft : undefined
+    const nextDraft = recovering ? saved : cached ?? handedOff ?? saved
     const team = nextDraft?.agentTeam ?? nextDraft?.phoneFirstTurn?.team ?? handedOff?.team ?? false
     // A newer project draft can take the device slot while this retry editor
     // is still open. Keep the send restriction with its session.
-    if (activeTabId && nextDraft && (handedOff || nextDraft.phoneFirstTurn) && !chat.sessions[activeTabId]?.composerDraft?.phoneFirstTurn) {
+    if (activeTabId && nextDraft && (handedOff || nextDraft.phoneFirstTurn) && !cached?.phoneFirstTurn) {
       chat.setComposerDraft(activeTabId, { ...nextDraft, phoneFirstTurn: { ...nextDraft.phoneFirstTurn, team } })
     }
+    invalidateFiles()
     setComposerInput(nextDraft?.input ?? '', nextDraft?.mentions ?? [])
     setComposerAttachments(nextDraft?.attachments ?? [])
     restoreTeamSelection(team)
-    // An empty live list means the user already removed these references.
-    if (activeTabId && !useWorkspaceChatContextStore.getState().referencesBySession[activeTabId] &&
-        Array.isArray(nextDraft?.workspaceReferences)) {
-      for (const reference of nextDraft.workspaceReferences) addWorkspaceReference(activeTabId, reference)
-    }
+    if (activeTabId) restoreReferences(activeTabId, nextDraft?.workspaceReferences)
     setPlusMenuOpen(false)
     setSlashMenuOpen(false)
     setFileSearchOpen(false)
@@ -609,7 +669,7 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
     setAtFilter('')
     setAtCursorPos(-1)
     previousActiveTabIdRef.current = activeTabId
-  }, [activeTabId, addWorkspaceReference, saveComposerDraft, setComposerAttachments, setComposerInput, workspace])
+  }, [activeTabId, restoreReferences, invalidateFiles, ownsEditor, saveComposerDraft, setComposerAttachments, setComposerInput, workspace])
 
   // A refusal can arrive after the user has already started another draft.
   // The previous send is also available through the composer's Up history.
@@ -758,12 +818,13 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
 
   useEffect(() => {
     if (!composerInsertion || !activeTabId || isMemberSession) return
+    if (useChatStore.getState().sessions[activeTabId]?.composerInsertion !== composerInsertion) return
 
     const currentInput = inputRef.current
     const offsets = composerRef.current?.getSelectionOffsets()
     const start = offsets?.start ?? currentInput.length
     const end = offsets?.end ?? start
-    const next = insertComposerTokenAtRange(currentInput, start, end, composerInsertion.text)
+    const next = insertComposerText(currentInput, start, end, composerInsertion)
 
     if (composerInsertion.reference) {
       addWorkspaceReference(activeTabId, composerInsertion.reference)
@@ -861,13 +922,14 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
     const chatStore = useChatStore.getState()
     const current = chatStore.sessions[activeTabId]?.repositoryLaunchDraft
     if (current?.workDir === nextWorkDir) return
+    const accepted = workspace?.getSessionDraft(activeTabId)?.repository ?? legacyFirstTurn?.repository
     chatStore.setRepositoryLaunchDraft(activeTabId, {
       workDir: nextWorkDir,
-      branch: retryingFirstTurn?.repository?.branch ?? null,
-      useWorktree: Boolean(retryingFirstTurn?.repository?.worktree),
+      branch: accepted?.worktree ? accepted.branch ?? null : null,
+      useWorktree: !!accepted?.worktree,
     })
     setLaunchReady(!nextWorkDir)
-  }, [activeSession?.workDir, activeSession?.projectRoot, activeSession?.workspaceState, activeTabId, gitInfo?.workDir, retryingFirstTurn?.repository, showLaunchControls])
+  }, [activeSession?.workDir, activeSession?.projectRoot, activeSession?.workspaceState, activeTabId, gitInfo?.workDir, legacyFirstTurn?.repository, showLaunchControls, workspace])
 
   useDismissable({
     open: slashMenuOpen,
@@ -1016,10 +1078,17 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
     setFileSearchOpen(true)
   }, [])
 
+  const clearOneTimeExpertise = () => {
+    if (activeTabId && sessionState?.composerExpertise) {
+      useChatStore.getState().setComposerExpertise(activeTabId)
+    }
+  }
+
   const handleComposerChange = (text: string, nextMentions: ComposerMention[]) => {
     draftActions.edited()
     onTextEdit(inputRef.current, text)
     setComposerInput(text, nextMentions)
+    if (!text && !composerAttachments.length) clearOneTimeExpertise()
     if (native) return
     const cursorPos = composerRef.current?.getSelectionOffsets().start ?? text.length
     if (isMemberSession) {
@@ -1060,12 +1129,13 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
   const replaceEmptySession = useCallback(async (
     workDir: string,
     repository?: CreateSessionRepositoryOptions,
+    signal?: AbortSignal,
   ) => {
     if (!activeTabId) return null
     const oldId = activeTabId
     const owner = connectionSignal()
     const sessionStore = useSessionStore.getState()
-    const { createSession, deleteSession } = sessionStore
+    const { deleteSession } = sessionStore
     const { replaceTabSession } = useTabStore.getState()
     const chatStore = useChatStore.getState()
     const {
@@ -1074,10 +1144,20 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
       setComposerDraft,
       setRepositoryLaunchDraft,
     } = chatStore
-    const permissionMode = sessionStore.sessions.find((session) => session.id === oldId)
-      ?.permissionMode as PermissionMode | undefined
-    const createOptions = repository || permissionMode
+    let saved = workspace?.getSessionDraft(oldId)
+    const revision = inputRevision.current
+    const files = attachmentsRef.current
+    const current = () => !owner.aborted && getPhoneWorkspace() === workspace &&
+      (!workspace || (currentChatRef.current === oldId && inputRevision.current === revision &&
+        attachmentsRef.current === files && workspace.getSessionDraft(oldId) === saved)) &&
+      canReplaceEmptySession(oldId, useChatStore.getState().sessions[oldId])
+    const permissionMode = (saved?.retryFirstSend ? chatStore.sessions[oldId]?.permissionMode : undefined) ??
+      sessionStore.sessions.find(session => session.id === oldId)?.permissionMode as PermissionMode | undefined
+    const sessionSelection = selectionForReplacement && await selectionForReplacement()
+    if (signal?.aborted || !current()) return null
+    const createOptions = repository || permissionMode || sessionSelection
       ? {
+          ...(sessionSelection && { expertise: sessionSelection }),
           ...(repository ? { repository } : {}),
           ...(permissionMode ? { permissionMode } : {}),
         }
@@ -1085,17 +1165,30 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
     const newId = await createSession(
       workDir || undefined,
       isLean ? { ...createOptions, agentProfile: 'lean' } : createOptions,
+      workspace ? {
+        pendingId: saved?.pendingCreationId,
+        signal,
+        current,
+        save: pendingCreationId => {
+          // Saving the lookup key replaces the draft object. Only this write
+          // may advance the snapshot owned by the pending creation.
+          const editor = currentComposerDraft(oldId, !!pendingCreationId)
+          saved = workspace.saveSessionDraft(oldId, editor && { ...editor, pendingCreationId })
+        },
+      } : undefined,
     )
-    if (owner.aborted || getPhoneWorkspace() !== workspace) return null
+    if (!newId || owner.aborted || getPhoneWorkspace() !== workspace) return null
     // A list refresh can expose the new id to another tab before createSession returns.
     const { tabs, activeTabId: selectedId } = useTabStore.getState()
     const chats = useChatStore.getState().sessions
     const replacement = useSessionStore.getState().sessions.find(row => row.id === newId)
-    const unused = !chats[newId] && !tabs.some(tab => tab.sessionId === newId) &&
+    const context = useWorkspaceChatContextStore.getState()
+    const unused = !chats[newId] && !workspace?.hasSessionDraft(newId) && !tabs.some(tab => tab.sessionId === newId) &&
+      !context.referencesBySession[newId]?.length && !context.reviewNotesBySession[newId]?.length &&
       replacement?.messageCount === 0 && !replacement.archived && isPlaceholderSessionTitle(replacement.title)
     const origin = chats[oldId]
     const stillPreparing = repository ? origin?.isPreparingTurn : origin?.isSwitchingProject
-    const shouldReplace = unused && stillPreparing && !phoneRetryRef.current?.signal.aborted && canReplaceEmptySession(oldId, origin)
+    const shouldReplace = unused && stillPreparing && !signal?.aborted && current()
     // createSession selected its result even if the user moved to a different chat.
     if ((!shouldReplace || selectedId !== oldId) && useSessionStore.getState().activeSessionId === newId) {
       const selected = tabs.find(tab => tab.sessionId === selectedId)
@@ -1106,51 +1199,73 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
       return null
     }
     // The editor may now belong to a different tab.
-    const draft = currentChatRef.current === oldId ? currentComposerDraft(oldId) : origin?.composerDraft
+    const draft = currentChatRef.current === oldId
+      ? currentComposerDraft(oldId)
+      : useChatStore.getState().sessions[oldId]?.composerDraft
+    // A folder pick starts a different project. Keep its predecessor open
+    // when it owns review comments whose paths only make sense there.
+    const keepReview = !repository && !!context.reviewNotesBySession[oldId]?.length
     if (draft) {
-      const next = draft.phoneFirstTurn
+      let next = draft.phoneFirstTurn
         ? { ...draft, phoneFirstTurn: { team: draft.phoneFirstTurn.team, repository } }
         : draft
+      if (keepReview) next = { ...next, workspaceReferences: context.referencesBySession[oldId]?.filter(ref => !isReviewReference(ref)) }
       setComposerDraft(newId, next)
       // The editor's unmount save must not recreate the old placeholder.
-      if (previousActiveTabIdRef.current === oldId) previousActiveTabIdRef.current = null
+      if (!keepReview && previousActiveTabIdRef.current === oldId) previousActiveTabIdRef.current = null
       if (draft.phoneFirstTurn && workspace?.draftSessionId === oldId && workspace.newDraft) {
         workspace.saveNewDraft({ ...workspace.newDraft, ...next, workDir }, workspace.newDraft.origin, newId)
       } else {
-        workspace?.saveSessionDraft(newId, next)
+        workspace?.moveSessionDraft(oldId, newId, next, repository)
       }
+    } else if (saved?.pendingCreationId) {
+      // A folder-only change can own just the lookup key, with no editor to move.
+      workspace?.saveSessionDraft(oldId)
     }
+    if (origin?.composerExpertise) chatStore.setComposerExpertise(newId, origin.composerExpertise)
     // The server has already applied a requested branch/worktree. A retry
     // must use that checkout, while a folder pick starts a fresh selection.
     if (!repository) {
       setRepositoryLaunchDraft(newId, { workDir, branch: null, useWorktree: false })
     }
+    if (keepReview) {
+      if (selectedId === oldId) useTabStore.getState().openTab(newId, replacement.title)
+      connectToSession(newId)
+      return newId
+    }
+    context.moveReferences(oldId, newId)
     useSessionRuntimeStore.getState().moveSelection(oldId, newId)
     disconnectSession(oldId)
     replaceTabSession(oldId, newId)
     connectToSession(newId)
     deleteSession(oldId, 'placeholder').catch(() => {})
     return newId
-  }, [activeTabId, currentComposerDraft, isLean, workspace])
+  }, [activeTabId, createSession, currentComposerDraft, isLean, selectionForReplacement, workspace])
 
   const handleLaunchWorkDirChange = useCallback(async (newWorkDir: string) => {
-    if (!activeTabId) return
+    if (!activeTabId || expertise.blocked || !ownsEditor()) return
     const chat = useChatStore.getState()
     const current = chat.sessions[activeTabId]
     if (current?.isSwitchingProject || current?.isPreparingTurn || !canReplaceEmptySession(activeTabId, current)) return
 
+    const owner = connectionSignal()
+    const launch = workspace ? watchPhoneFirstSend() : null
+    phoneRetryRef.current = launch
     chat.setSwitchingProject(activeTabId, true)
     try {
-      await replaceEmptySession(newWorkDir)
+      await replaceEmptySession(newWorkDir, undefined, launch?.signal)
     } catch (error) {
+      if (owner.aborted || getPhoneWorkspace() !== workspace || launch?.signal.aborted) return
       useUIStore.getState().addToast({
         type: 'error',
         message: error instanceof Error ? error.message : t('empty.failedToCreate'),
       })
     } finally {
-      chat.setSwitchingProject(activeTabId, false)
+      if (phoneRetryRef.current === launch) phoneRetryRef.current = null
+      launch?.abort()
+      if (!owner.aborted && getPhoneWorkspace() === workspace) chat.setSwitchingProject(activeTabId, false)
     }
-  }, [activeTabId, replaceEmptySession, t])
+  }, [activeTabId, expertise.blocked, ownsEditor, replaceEmptySession, t, workspace])
 
   // A roster update can retire this editor in the same turn as a key press.
   // Check before the chat store adds a pending row and the editor clears its draft.
@@ -1164,13 +1279,20 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
   const handleSubmit = async (guideId?: string) => {
     // Belt and braces: the composer is disabled too, but every send path (Enter,
     // slash-Enter, programmatic) funnels through here.
-    if (composerDisabled || engineState === 'failed' || memberExecutionChanged() || nativeExtras || (native && (isActive || guideId))) return
+    if (composerDisabled || phoneRetryRef.current || !ownsEditor() || expertise.blocked || engineState === 'failed' ||
+        memberExecutionChanged() || nativeExtras || (native && (isActive || guideId))) return
+    if (workspace && (inputRef.current !== input || mentionsRef.current !== mentions || attachmentsRef.current !== attachments)) return
+    if (sessionState?.composerExpertise?.ids.length && !turnExpertise) {
+      useUIStore.getState().addToast({ type: 'info', message: t('expertise.unavailable') })
+      return
+    }
     if (pendingSlashUiAction?.type === 'unavailable') {
       useUIStore.getState().addToast({ type: 'info', message: t(pendingSlashUiAction.message) })
       return
     }
     const phoneDraft = activeTabId && workspace?.draftSessionId === activeTabId ? workspace.newDraft : undefined
     const owner = connectionSignal()
+    const ownsConnection = () => !owner.aborted && getPhoneWorkspace() === workspace
     draftActions.edited()
     const text = input.trim()
     if (boundEngine && mentions.some(mention => (mention.kind === 'skill' || mention.kind === 'plugin') &&
@@ -1339,11 +1461,17 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
     ]
 
     const payload = [...uploadAttachmentPayload, ...workspaceAttachmentPayload]
-    if (!isMemberSession && !checkUserMessageBudget(userMessageFrame(contentForModel, payload, sessionReferences, ultracode))) return
+    if (!isMemberSession && !checkUserMessageBudget(userMessageFrame(contentForModel, payload, sessionReferences, ultracode, turnExpertise))) return
 
     const submittedDraft = workspace?.getSessionDraft(activeTabId!)
+    const retry = submittedDraft?.retryFirstSend || legacyFirstTurn
+    const submittedProject = getSessionSeedWorkDir(activeSession)
+    if (showLaunchControls && workspaceReferences.some(isReviewReference) && submittedProject && activeLaunchWorkDir !== submittedProject) {
+      useUIStore.getState().addToast({ type: 'warning', message: t('workspace.review.note.switchProject') })
+      return
+    }
     let targetSessionId = activeTabId!
-    if (retryingFirstTurn && !wsManager.isSynchronized(targetSessionId)) {
+    if (retry && (isActive || guideId || !wsManager.isSynchronized(targetSessionId))) {
       useUIStore.getState().addToast({ type: 'error', message: t('chat.antigravity.sendFailed') })
       return
     }
@@ -1355,36 +1483,50 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
       const placeholderSessionId = targetSessionId
       const current = useChatStore.getState().sessions[placeholderSessionId]
       if (current?.isSwitchingProject || current?.isPreparingTurn) return
-      const retry = retryingFirstTurn ? watchPhoneFirstSend() : null
-      phoneRetryRef.current = retry
-      const unsubscribe = retry && wsManager.onConnectionState(placeholderSessionId, state => {
-        if (state !== 'connected') retry.abort()
+      const launch = workspace ? watchPhoneFirstSend() : null
+      if (retry) phoneRetryRef.current = launch
+      const unsubscribe = retry && launch && wsManager.onConnectionState(placeholderSessionId, state => {
+        if (state !== 'connected') launch.abort()
       })
       const controls = launchControlsRef.current
       setPreparingTurn(placeholderSessionId, true)
       try {
         const resolvedLaunchBranch = controls ? await controls.resolveLaunchBranch() : launchBranch
         const origin = useChatStore.getState().sessions[placeholderSessionId]
-        if (owner.aborted || getPhoneWorkspace() !== workspace || !origin?.isPreparingTurn ||
-            hasBoundEngine(origin) || isEngineUnresolved(origin)) return
-        if (retry && (retry.signal.aborted || agentTeamRef.current !== sendAsTeam || (phoneDraft && workspace?.newDraft !== phoneDraft))) return
+        if (!ownsConnection() || !origin?.isPreparingTurn ||
+            hasBoundEngine(origin) || isEngineUnresolved(origin) || launch?.signal.aborted) return
+        if (workspace?.getSessionDraft(placeholderSessionId) !== submittedDraft ||
+            (phoneDraft && workspace?.newDraft !== phoneDraft)) return
+        if (retry && (!wsManager.isSynchronized(placeholderSessionId) || agentTeamRef.current !== sendAsTeam)) return
         // Creation already accepted these options. Missing Git info must not
         // cause another session or worktree to be created on every retry.
-        const prepared = retryingFirstTurn?.repository
+        const prepared = submittedDraft?.repository ?? legacyFirstTurn?.repository
         const needsLaunch = prepared
-          ? resolvedLaunchBranch !== prepared.branch || launchUseWorktree !== Boolean(prepared.worktree)
+          ? (!launchBranchAutomatic && resolvedLaunchBranch !== prepared.branch) ||
+            launchUseWorktree !== Boolean(prepared.worktree)
           : launchUseWorktree || resolvedLaunchBranch !== gitInfo?.branch
         if (resolvedLaunchBranch && needsLaunch) {
           if (!canReplaceEmptySession(placeholderSessionId, origin)) return
           const newSessionId = await replaceEmptySession(activeLaunchWorkDir, {
             branch: resolvedLaunchBranch,
             worktree: launchUseWorktree,
-          })
+          }, launch?.signal)
           if (!newSessionId) return
           targetSessionId = newSessionId
-          if (retryingFirstTurn) return
+          // A returned draft needs a new explicit send on its new checkout.
+          if (retry) return
+          if (launch) {
+            setPreparingTurn(newSessionId, true)
+            const opened = await wsManager.waitForInitialOpen(newSessionId, launch.signal)
+            if (!ownsConnection()) return
+            if (!opened || launch.signal.aborted || !wsManager.isSynchronized(newSessionId)) {
+              useUIStore.getState().addToast({ type: 'error', message: t('chat.antigravity.sendFailed') })
+              return
+            }
+          }
         }
       } catch (error) {
+        if (!ownsConnection() || launch?.signal.aborted) return
         useUIStore.getState().addToast({
           type: 'error',
           message: error instanceof Error ? error.message : t('empty.failedToCreate'),
@@ -1392,19 +1534,30 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
         return
       } finally {
         unsubscribe?.()
-        retry?.abort()
-        if (phoneRetryRef.current === retry) phoneRetryRef.current = null
-        if (!owner.aborted && targetSessionId === placeholderSessionId) setPreparingTurn(placeholderSessionId, false)
+        if (phoneRetryRef.current === launch) phoneRetryRef.current = null
+        launch?.abort()
+        if (ownsConnection() && (workspace || targetSessionId === placeholderSessionId)) setPreparingTurn(targetSessionId, false)
       }
     }
 
-    if (owner.aborted || getPhoneWorkspace() !== workspace || (phoneDraft && workspace?.newDraft !== phoneDraft)) return
-    if (retryingFirstTurn && workspace?.getSessionDraft(targetSessionId) !== submittedDraft) return
+    if (!ownsConnection() || (phoneDraft && workspace?.newDraft !== phoneDraft)) return
+    const targetDraft = workspace?.getSessionDraft(targetSessionId)
+    if (targetSessionId === activeTabId && targetDraft !== submittedDraft) return
+    // Mounting the new tab saves a fresh container. Check the editor fields
+    // carried across the move before sending on the newly opened socket.
+    if (workspace && targetSessionId !== activeTabId &&
+        (!targetDraft?.retryFirstSend || targetDraft.input !== input ||
+          targetDraft.attachments !== attachments || targetDraft.mentions !== mentions ||
+          !!targetDraft.agentTeam !== sendAsTeam ||
+          (targetDraft.workspaceReferences?.length ?? 0) !== workspaceReferences.length ||
+          workspaceReferences.some((item, index) => targetDraft.workspaceReferences?.[index]?.id !== item.id))) return
     const targetSession = useChatStore.getState().sessions[targetSessionId]
     if (isEngineUnresolved(targetSession) || native !== usesNativeAgent(targetSession)) return
     if (sendAsTeam && (hasBoundEngine(targetSession) || !useSettingsStore.getState().agentTeamsEnabled ||
         useSessionStore.getState().sessions.some(row => row.id === targetSessionId && row.agentProfile === 'lean'))) return
     const targetChatState = targetSession?.chatState ?? 'idle'
+    let queueId: string | undefined
+    let deliveryUnknown = false
     const draft = {
       composer: {
         text: input,
@@ -1414,6 +1567,7 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
       },
       sessionReferences,
       ...(ultracode ? { ultracode: true } : {}),
+      ...(turnExpertise && { expertise: turnExpertise }),
       displayContent,
       displayAttachments: visibleAttachmentPayload,
     }
@@ -1424,40 +1578,88 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
         ...draft, content: contentForModel, attachments: payload,
       })) return
     } else if (!isMemberSession && targetChatState !== 'idle') {
-      if (retryingFirstTurn) return
-      queueUserMessage(targetSessionId, { ...draft, content: contentForModel, attachments: payload })
+      if (retry || targetDraft?.retryFirstSend) return
+      queueId = queueUserMessage(targetSessionId, { ...draft, content: contentForModel, attachments: payload })
     } else {
+      if (workspace && targetDraft?.retryFirstSend && !phoneDraft) {
+        const pending = workspace.markFirstDraftPending(targetSessionId, targetDraft, contentForModel)
+        if (!pending || !ownsConnection()) return
+        if (workspace.durableDrafts) {
+          const controller = watchPhoneFirstSend()
+          phoneRetryRef.current = controller
+          setPreparingTurn(targetSessionId, true)
+          try {
+            const result = await commitFirstDraft(workspace, targetSessionId, controller)
+            if (!ownsConnection() || workspace.getPendingFirstDraft(targetSessionId) !== pending) return
+            const edit = workspace.getSessionDraft(targetSessionId)
+            if (edit) {
+              // No frame went out. Put the new edit back on the same checkout.
+              workspace.finishFirstDraft(targetSessionId)
+              workspace.saveSessionDraft(targetSessionId, { ...edit, retryFirstSend: true, repository: targetDraft.repository })
+              if (ownsConnection() && currentChatRef.current === targetSessionId && inputRef.current === input &&
+                  mentionsRef.current === mentions && attachmentsRef.current === attachments) {
+                replaceComposerInput(edit.input, edit.mentions ?? [])
+                setComposerAttachments(edit.attachments)
+                restoreTeamSelection(edit.agentTeam)
+              }
+              return
+            }
+            const current = useChatStore.getState().sessions[targetSessionId]
+            if (result !== 'ready' || controller.signal.aborted || !current?.isPreparingTurn ||
+                current.chatState !== 'idle' || hasBoundEngine(current) || isEngineUnresolved(current) ||
+                !wsManager.isSynchronized(targetSessionId)) {
+              workspace.restoreFirstDraft(targetSessionId)
+              useUIStore.getState().addToast({
+                type: 'error', message: t(result === 'storage' ? 'chat.phoneDraftSaveFailed' : 'chat.antigravity.sendFailed'),
+              })
+              return
+            }
+          } finally {
+            if (phoneRetryRef.current === controller) phoneRetryRef.current = null
+            controller.abort()
+            if (ownsConnection()) setPreparingTurn(targetSessionId, false)
+          }
+        }
+      }
+      if (!ownsConnection()) return
       // Only an accepted send clears the replacement's placeholder with its user row.
       const replaced = targetSessionId !== activeTabId
       if (replaced) setPreparingTurn(targetSessionId, true)
       try {
         const send = () => sendMessage(targetSessionId, contentForModel, payload, draft)
-        const sent = retryingFirstTurn && workspace
+        const sent = legacyFirstTurn && workspace && (phoneDraft || !targetDraft?.retryFirstSend)
           ? workspace.transferFirstDraft(
             targetSessionId,
             phoneDraft ?? { ...submittedDraft, input, mentions, attachments, workDir: activeLaunchWorkDir, team: sendAsTeam },
             phoneDraft?.origin ?? phoneDraft?.workDir,
             contentForModel,
             send,
-            { ...retryingFirstTurn, team: sendAsTeam },
+            { ...legacyFirstTurn, team: sendAsTeam },
           )
           : send()
+        if (!ownsConnection()) return
         if (sent === false) {
+          if (targetDraft?.retryFirstSend) workspace?.restoreFirstDraft(targetSessionId)
           if (replaced) setPreparingTurn(targetSessionId, false)
           return
         }
       } catch {
         // A transport exception can follow the optimistic row. Leave delivery
         // reconciliation to that row, including after a WebView restart.
+        if (!ownsConnection()) return
+        deliveryUnknown = true
         if (replaced) setPreparingTurn(targetSessionId, false)
         useUIStore.getState().addToast({ type: 'warning', message: t('teams.memberDeliveryUnknown') })
       }
     }
+    // Both socket writes and queue subscribers can synchronously switch hosts.
+    if (!ownsConnection()) return
     if (phoneDraft && workspace?.newDraft === phoneDraft && workspace.draftSessionId === activeTabId) {
       workspace.saveNewDraft(undefined, phoneDraft.origin)
     }
     draftActions.remember(targetSessionId, text)
     recordRecentSkills(mentions.flatMap(mention => mention.kind === 'skill' && mention.id ? [mention.id] : []))
+    if (!ownsConnection()) return
     // The send can wait for the launch branch to be read again. If the user moved
     // to another chat meanwhile, the editor holds that chat's draft now, not what
     // was just sent: leave it alone. (The sent chat's saved draft is cleared below.)
@@ -1472,17 +1674,14 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
     }
     const chatStore = useChatStore.getState()
     if (workspace && submittedDraft && workspace.getSessionDraft(activeTabId!) === submittedDraft) workspace.saveSessionDraft(activeTabId!)
+    if (!ownsConnection()) return
     chatStore.clearComposerDraft(activeTabId!)
     chatStore.clearRepositoryLaunchDraft(activeTabId!)
     if (targetSessionId !== activeTabId) {
-      workspace?.saveSessionDraft(targetSessionId)
       chatStore.clearComposerDraft(targetSessionId)
       chatStore.clearRepositoryLaunchDraft(targetSessionId)
     }
-    if (!isMemberSession) {
-      clearWorkspaceReferences(activeTabId!)
-      if (targetSessionId !== activeTabId) clearWorkspaceReferences(targetSessionId)
-    }
+    if (!isMemberSession) submitWorkspaceReferences(targetSessionId, workspaceReferences, targetSession, queueId, deliveryUnknown)
   }
 
   const handleComposerKeyDown = (event: KeyboardEvent): boolean => {
@@ -1603,6 +1802,7 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
   const removeAttachment = (id: string) => {
     setComposerAttachments((prev) => prev.filter((attachment) => attachment.id !== id))
     if (activeTabId) removeWorkspaceReference(activeTabId, id)
+    if (!inputRef.current && composerAttachments.length === 1) clearOneTimeExpertise()
   }
 
   const handleMentionClick = (mention: ComposerMention) => {
@@ -1613,8 +1813,19 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
   const saveQueuedMessageEdit = () => {
     if (!activeTabId || !queuedComposerRef.current || queuedComposingRef.current) return
     // Enter can flush a ProseMirror transaction before React renders its projection.
-    const edit = useChatStore.getState().sessions[activeTabId]?.queuedEdit
+    const session = useChatStore.getState().sessions[activeTabId]
+    const edit = session?.queuedEdit
     if (!edit || edit.id !== queuedEdit?.id) return
+    // A late CLI receipt still belongs to the original row. Only replace it
+    // when the prompt or its structured references actually changed.
+    const original = session?.queuedUserMessages?.find(message => message.id === edit.id)
+    if (original && (original.cliRefusal || edit.originalAccepted)) {
+      const previous = queuedEditorDraft(original)
+      if (edit.text.trim() === previous.text.trim() && mentionsEqual(edit.mentions, previous.mentions)) {
+        setQueuedUserMessageEdit(activeTabId, edit.id)
+        return
+      }
+    }
     const modelText = composerModelText(queuedComposerRef.current, edit.text, edit.mentions)
     updateQueuedUserMessage(activeTabId, edit.id, { text: edit.text, mentions: edit.mentions, modelText })
   }
@@ -1805,32 +2016,32 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
   useEffect(() => {
     if (input !== inputRef.current || mentions !== mentionsRef.current || attachments !== attachmentsRef.current) return
     if (capabilityMenu.agentTeamArmed) restoreTeamSelection(true)
-    if (!workspace || !activeTabId) return
-    const draft = currentComposerDraft(activeTabId)
+    if (!workspace || !activeTabId || !ownsEditor()) return
+    const saved = workspace.getSessionDraft(activeTabId)
+    // A folder switch may have reached the server even with an empty editor.
+    // Clearing text or remounting must keep its lookup key until confirmation.
+    const draft = currentComposerDraft(activeTabId, !!saved?.pendingCreationId)
     if (workspace.draftSessionId === activeTabId) {
       const previous = workspace.newDraft
       workspace.saveNewDraft(draft
         ? { ...previous, ...draft, team: agentTeamArmed, workDir: previous?.workDir ?? referenceCwd }
         : undefined, previous?.origin, activeTabId)
-    } else if (activeTabType === 'session' && (draft || workspace.getSessionDraft(activeTabId))) {
+    } else if (activeTabType === 'session' && (draft || saved)) {
       workspace.saveSessionDraft(activeTabId, draft)
     }
   }, [activeTabId, activeTabType, workspace, input, mentions, attachments, agentTeamArmed, workspaceReferences,
-    currentComposerDraft, referenceCwd, retryingFirstTurn])
+    currentComposerDraft, ownsEditor, referenceCwd])
 
   useEffect(() => {
-    if (!workspace || !activeTabId || activeTabType !== 'session' || !sessionState || !visible) return
+    if (!workspace || !activeTabId || activeTabType !== 'session' || !sessionState || !visible || !ownsEditor()) return
     const draft = reconcileFirstDraft(workspace, activeTabId, sessionState)
     if (!draft || currentComposerDraft(activeTabId)) return
-    useChatStore.getState().setComposerDraft(activeTabId, {
-      ...draft,
-      phoneFirstTurn: { ...draft.phoneFirstTurn, team: draft.agentTeam ?? draft.phoneFirstTurn?.team ?? false },
-    })
     setComposerInput(draft.input, draft.mentions ?? [])
     setComposerAttachments(draft.attachments)
     restoreTeamSelection(draft.agentTeam)
+    restoreReferences(activeTabId, draft.workspaceReferences)
     useUIStore.getState().addToast({ type: 'warning', message: t('teams.memberDeliveryUnknown') })
-  }, [workspace, activeTabId, activeTabType, sessionState, visible, currentComposerDraft, setComposerInput, setComposerAttachments, t])
+  }, [workspace, activeTabId, activeTabType, sessionState, visible, currentComposerDraft, ownsEditor, restoreReferences, setComposerInput, setComposerAttachments, t])
 
   const composerPlaceholder =
     native && !isWorkspaceMissing
@@ -2017,8 +2228,9 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
             >
               {queuedUserMessages.map((message) => {
                 const isEditing = queuedEdit?.id === message.id
-                const canGuide = !message.delivery && (!message.paused || isActive)
+                const canGuide = !message.delivery && (!message.paused || (!workspace && isActive))
                 const actionLabel = canGuide ? guideLabel : message.delivery ? t('chat.antigravity.retry') : t('common.send')
+                const expertiseLabel = message.expertise?.ids.map(id => t(`expertise.${id}`)).join(t('toolGroup.separator'))
                 const descriptionId = `${queuedListId}-${message.id}`
                 const stacked = useCompactControls && !isEditing
                 const filenames = (message.displayAttachments ?? message.attachments)?.map(item =>
@@ -2055,6 +2267,9 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
                       className={useCompactControls
                         ? `row-start-1 min-w-0 pt-1 pr-1.5 ${stacked ? 'col-start-1' : 'col-span-full'}` : 'min-w-0 flex-1'}
                     >
+                      {expertiseLabel && !isEditing && (
+                        <div className="truncate text-xs" title={expertiseLabel}>{expertiseLabel}</div>
+                      )}
                       {isEditing ? (
                         <MentionComposer
                           ref={queuedComposerRef}
@@ -2118,7 +2333,8 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
                         <Button
                           variant="ghost"
                           size="sm"
-                          disabled={composerDisabled || !sessionState || !canSendQueuedUserMessage(sessionState, message)}
+                          disabled={composerDisabled || (canGuide && hasDraft && expertise.blocked) ||
+                            !sessionState || !canSendQueuedUserMessage(sessionState, message)}
                           onClick={() => hasDraft && canGuide ? void handleSubmit(message.id) : sendQueuedUserMessage(activeTabId, message.id)}
                           aria-label={actionLabel}
                           aria-describedby={descriptionId}
@@ -2138,10 +2354,7 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
                           size={isMobileComposer ? '2xl' : 'sm'}
                           tone="muted"
                           disabled={!!queuedEdit}
-                          onClick={() => setQueuedUserMessageEdit(activeTabId, message.id, {
-                            text: message.composer?.text ?? message.displayContent,
-                            mentions: message.composer?.mentions ?? [],
-                          })}
+                          onClick={() => setQueuedUserMessageEdit(activeTabId, message.id, queuedEditorDraft(message))}
                         />
                         <IconButton
                           icon={<Trash2 size={14} strokeWidth={1.75} aria-hidden="true" />}
@@ -2295,6 +2508,7 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
                       />
                       <ComputerUseEnableDialog {...capabilityMenu.computerUseConsent} />
                       <AgentTeamsCostDialog allowDismiss {...capabilityMenu.agentTeamsNotice} />
+                      {expertise.control}
                     </>
                   )}
 
@@ -2504,6 +2718,7 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
         )}
       </div>
       <ComposerReferenceDetail mention={referenceDetail} onClose={() => setReferenceDetail(null)} />
+      {creationDialog}
     </div>
   )
 }

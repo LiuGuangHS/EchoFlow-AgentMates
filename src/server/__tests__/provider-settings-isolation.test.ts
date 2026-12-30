@@ -388,6 +388,57 @@ describe('provider settings isolation', () => {
     expect(await fs.readFile(managed)).toEqual(previous)
   })
 
+  test.each(['active selection', 'future schema', 'during rollback', 'malformed', 'duplicate key'])(
+    'keeps the switch fenced when an outside writer changes the index %s',
+    async edit => {
+      const first = await addRelay('first')
+      const second = await addRelay('second')
+      await service.activateProvider(first.id)
+      const dir = path.join(tmpDir, 'echoflow-code')
+      const index = path.join(dir, 'providers.json')
+      const managed = path.join(dir, 'settings.json')
+      const original = await fs.readFile(index)
+      const saved = JSON.parse(original.toString())
+      let external = JSON.stringify({
+        ...saved, external: true,
+        ...(edit === 'future schema' ? { schemaVersion: 999 } : { activeId: null }),
+      })
+      if (edit === 'malformed') external = '{"schemaVersion":'
+      if (edit === 'duplicate key') external = '{"activeId":null,' + original.toString().slice(1)
+      const rename = fs.rename
+      const write = fs.writeFile
+      let published: Buffer<ArrayBuffer> | undefined
+      const publication = spyOn(fs, 'rename').mockImplementation(async (source, target) => {
+        if (target === index) throw new Error('fixture interrupted')
+        await rename(source, target)
+        if (target === managed && !published) {
+          published = await fs.readFile(managed)
+          if (edit !== 'during rollback') await write(index, external)
+        }
+      })
+      const staging = spyOn(fs, 'writeFile').mockImplementation(async (...args) => {
+        await write(...args)
+        if (edit === 'during rollback' && published && String(args[0]).startsWith(managed + '.tmp.')) {
+          await write(index, external)
+        }
+      })
+      try {
+        await expect(service.activateProvider(second.id)).rejects.toMatchObject({ statusCode: 409 })
+      } finally {
+        staging.mockRestore()
+        publication.mockRestore()
+      }
+      expect(await fs.readFile(index, 'utf8')).toBe(external)
+      expect(await fs.readFile(managed)).toEqual(published)
+      await expect(service.listProviders()).rejects.toMatchObject({ statusCode: 409 })
+      expect(await fs.exists(index + '.pending')).toBe(true)
+      await fs.writeFile(index, original)
+      expect((await service.listProviders()).activeId).toBe(first.id)
+      expect((await readEchoFlowSettings()).model).toBe('first')
+      expect(await fs.exists(index + '.pending')).toBe(false)
+    },
+  )
+
   test('orders the picker and a provider switch across service instances', async () => {
     const first = await addRelay('first')
     const second = await addRelay('second')

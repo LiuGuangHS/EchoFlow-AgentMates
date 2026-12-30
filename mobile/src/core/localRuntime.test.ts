@@ -38,6 +38,7 @@ test('a mismatched launch is stopped before reading providers or sessions', asyn
 
 test('configure and switch a real custom model using the provider and model APIs only', async () => {
   const paths: string[] = []
+  let selection: unknown
   const client = new ApiClient(host, launch.credential, {
     fetch: async (url, init) => {
       const path = new URL(url).pathname
@@ -46,13 +47,14 @@ test('configure and switch a real custom model using the provider and model APIs
         expect(JSON.parse(String(init.body))).toMatchObject({ apiFormat: 'openai_chat', models: { main: form.model } })
         return Response.json({ provider: saved })
       }
-      if (path === '/api/models/current') expect(JSON.parse(String(init.body))).toEqual({ modelId: form.model })
+      if (path === '/api/models/current') selection = JSON.parse(String(init.body))
       if (path === '/api/providers') return Response.json({ providers: [saved], activeId: paths.includes('POST /api/providers/saved/activate') ? saved.id : null })
       if (path === '/api/providers/presets') return Response.json({ presets: [] })
       return Response.json({})
     },
   })
   await savePhoneModel(client, form)
+  expect(selection).toEqual({ modelId: form.model, expectedProviderId: saved.id })
   expect(paths).toEqual(['POST /api/providers', 'GET /api/providers', 'POST /api/providers/saved/activate', 'PUT /api/models/current'])
   const models = await loadRuntimeDirectory(client, new AbortController().signal)
   expect(models.sources.map(item => item.id)).toEqual(['saved'])

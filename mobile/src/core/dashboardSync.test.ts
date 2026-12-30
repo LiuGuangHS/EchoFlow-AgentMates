@@ -299,9 +299,11 @@ test('foreground resume waits for a new response; an aborted background request 
   expect(firstSignal?.aborted).toBe(true)
   expect(observed.state.fresh).toBe(false)
   poller.setActive(true)
+  expect(calls).toBe(2)
   old.resolve(snapshot())
   await flush()
   expect(observed.state.snapshots).toHaveLength(0)
+  expect(observed.state.loading).toBe(true)
   expect(calls).toBe(2)
   next.resolve(snapshot())
   await flush()
@@ -498,6 +500,32 @@ test('returning to the foreground lets a reconnecting chat go first, up to a cap
   poller.stop()
 })
 
+test('chat refreshes during foreground recovery share the single read after the gate opens', async () => {
+  const time = clock()
+  const gate = new ForegroundGate(time)
+  const release = gate.hold()
+  const paths: string[] = []
+  const api = client(path => {
+    paths.push(path)
+    return { sessions: [], total: 0 }
+  }, phoneId)
+  const poller = new DashboardPoller(api, observer().callbacks, time, loadDashboardSnapshot, gate)
+  try {
+    poller.setScope('activity')
+    poller.start()
+    poller.refresh()
+    poller.refresh()
+    await flush()
+    expect(paths).toEqual([])
+    release()
+    await flush()
+    expect(paths).toEqual(['/api/sessions?limit=500&offset=0', '/api/sessions/mobile-status'])
+  } finally {
+    release()
+    poller.stop()
+  }
+})
+
 test.each([phoneId, 'paired'])('a background chat event reads local activity once without restarting polling (%s)', async hostId => {
   const time = clock()
   const seen = observer()
@@ -523,6 +551,36 @@ test.each([phoneId, 'paired'])('a background chat event reads local activity onc
   poller.stop()
 })
 
+test('a phone event during the first suspended list read only fetches activity until foreground', async () => {
+  const seen = observer()
+  const first = deferred<DashboardSnapshot>()
+  const paths: string[] = []
+  const api = client(path => {
+    paths.push(path)
+    return { sessions: [{ id: 'task', activityState: 'waiting', requestId: 'write' }] }
+  }, phoneId)
+  let lists = 0
+  const poller = new DashboardPoller(api, seen.callbacks, clock(),
+    async () => ++lists === 1 ? first.promise : snapshot(phoneId))
+  try {
+    poller.setScope('activity')
+    poller.start()
+    poller.setActive(false)
+    poller.refresh()
+    first.resolve(snapshot(phoneId))
+    await flush()
+    expect(lists).toBe(1)
+    expect(paths).toEqual(['/api/sessions/mobile-status'])
+    expect(seen.state.snapshots[0]?.activity[0]?.requestId).toBe('write')
+    poller.setActive(true)
+    await flush()
+    expect(lists).toBe(2)
+    expect(seen.state.snapshots.at(-1)?.sessions).toEqual([session(phoneId)])
+  } finally {
+    poller.stop()
+  }
+})
+
 test('resuming the phone ignores an older background approval and refreshes the active chat', async () => {
   const seen = observer()
   const delayed = deferred<ReturnType<typeof snapshot>>()
@@ -536,6 +594,9 @@ test('resuming the phone ignores an older background approval and refreshes the 
   poller.setActive(false)
   poller.refresh()
   poller.setActive(true)
+  await flush()
+  expect(reads).toBe(2)
+  expect(seen.state.snapshots.map(value => value.activity)).toEqual([[], []])
   delayed.resolve({ ...snapshot(phoneId), activity: [{ id: 'task', activityState: 'waiting' }] })
   await flush()
   expect(reads).toBe(2)

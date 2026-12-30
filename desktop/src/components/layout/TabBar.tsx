@@ -2,6 +2,9 @@ import { WorkspaceMenuItem } from '@/components/workbench/WorkspaceMenuItem'
 import { useMenuKeyboard } from '@/components/workbench/menuKeyboard'
 import { forwardRef, useMemo, useRef, useState, useEffect, useLayoutEffect, useCallback, useId } from 'react'
 import { useShallow } from 'zustand/react/shallow'
+import { connectionSignal } from '../../api/connectionLifetime'
+import { sessionsApi } from '../../api/sessions'
+import { getIdleSessionTabs, isProtectedSessionTab } from '../../stores/sessionTabLimit'
 import {
   useTabStore,
   type Tab,
@@ -33,6 +36,7 @@ import { useTranslation } from '../../i18n'
 import { getDesktopHost } from '../../lib/desktopHost'
 import { getPhoneWorkspace } from '../../lib/phoneWorkspace'
 import { openPhoneWorkspaceFiles } from '../../lib/systemFileOpen'
+import { PhoneHandoff } from '@/components/workbench/PhoneHandoff'
 import { hasRunningBackgroundTasks } from '../../lib/backgroundTasks'
 import { useTeamRunningSessionIds } from '../../hooks/useTeamRunningSessionIds'
 import { collectAttentionIds, nextAttentionSessionId } from '../../lib/sessionAttention'
@@ -121,6 +125,7 @@ type PendingCloseRequest = {
 
 type TabMenu = {
   sessionId: string
+  owner: AbortSignal
   x: number
   y: number
 }
@@ -277,6 +282,12 @@ export function TabBar() {
   const attentionHintId = useId()
   const [tabHitWidth, setTabHitWidth] = useState(0)
   const [contextMenu, setContextMenu] = useState<TabMenu | null>(null)
+  const [checkingIdle, setCheckingIdle] = useState(false)
+  const idleRequest = useRef<AbortController | null>(null)
+  useLayoutEffect(() => () => {
+    idleRequest.current?.abort()
+    idleRequest.current = null
+  }, [])
   const contextIndex = contextMenu ? tabs.findIndex(tab => tab.sessionId === contextMenu.sessionId) : -1
   const liveMenuRef = useRef<TabMenu | null>(null)
   const [pendingCloseRequest, setPendingCloseRequest] = useState<PendingCloseRequest | null>(null)
@@ -433,14 +444,21 @@ export function TabBar() {
 
   useLayoutEffect(() => {
     if (!contextMenu) return
+    const { owner } = contextMenu
+    if (owner.aborted) return closeContextMenu()
     liveMenuRef.current = contextMenu
     const checkTarget = (currentTabs: Tab[]) => {
       if (!currentTabs.some(tab => tab.sessionId === contextMenu.sessionId)) closeContextMenu()
     }
     checkTarget(useTabStore.getState().tabs)
-    return useTabStore.subscribe((state, previous) => {
+    owner.addEventListener('abort', closeContextMenu, { once: true })
+    const unsubscribe = useTabStore.subscribe((state, previous) => {
       if (state.tabs !== previous.tabs) checkTarget(state.tabs)
     })
+    return () => {
+      owner.removeEventListener('abort', closeContextMenu)
+      unsubscribe()
+    }
   }, [closeContextMenu, contextMenu])
 
   useLayoutEffect(() => {
@@ -517,10 +535,54 @@ export function TabBar() {
     if (!contextMenu && document.activeElement instanceof HTMLElement) {
       priorFocusRef.current = document.activeElement
     }
-    setContextMenu({ sessionId, x: e.clientX, y: e.clientY })
+    setContextMenu({ sessionId, owner: connectionSignal(), x: e.clientX, y: e.clientY })
   }
 
-  const handleMenuAction = (action: 'close' | 'others' | 'left' | 'right' | 'all' | 'reopen') => {
+  const canCloseIdle = contextMenu && !checkingIdle && getIdleSessionTabs(tabs).length > 0
+
+  const closeIdleTabs = async (owner: AbortSignal, currentTabs: Tab[]) => {
+    if (owner.aborted || idleRequest.current) return
+    const candidates = new Set(getIdleSessionTabs(currentTabs))
+    if (!candidates.size) return
+    const request = new AbortController()
+    idleRequest.current = request
+    setCheckingIdle(true)
+    const finish = () => {
+      if (idleRequest.current !== request) return
+      idleRequest.current = null
+      setCheckingIdle(false)
+    }
+    const cancel = () => {
+      request.abort()
+      finish()
+    }
+    owner.addEventListener('abort', cancel, { once: true, signal: request.signal })
+    try {
+      // A different window or device can have started work in a restored tab.
+      const { sessions } = await sessionsApi.getLiveStatus(request.signal, { includeTeamWorkers: true })
+      if (request.signal.aborted) return
+      if (!Array.isArray(sessions) || sessions.some(entry => typeof entry?.id !== 'string' || !entry.id.trim())) {
+        throw new Error('Invalid live session list')
+      }
+      const live = new Set(sessions.map(entry => entry.id))
+      for (const tab of getIdleSessionTabs(useTabStore.getState().tabs)) {
+        if (request.signal.aborted) return
+        // An unchanged id can belong to a reopened tab. Only the original
+        // tab, still idle at its own turn to close, is eligible.
+        if (!candidates.has(tab) || live.has(tab.sessionId)) continue
+        const current = useTabStore.getState().tabs
+        if (!current.includes(tab) || isProtectedSessionTab(tab, current)) continue
+        closeTabsWithPolicy([tab], [], false)
+      }
+    } catch {
+      if (!request.signal.aborted) useUIStore.getState().addToast({ type: 'error', message: t('tabs.closeIdleFailed') })
+    } finally {
+      owner.removeEventListener('abort', cancel)
+      finish()
+    }
+  }
+
+  const handleMenuAction = (action: 'close' | 'others' | 'left' | 'right' | 'idle' | 'all' | 'reopen') => {
     if (!contextMenu || contextMenu !== liveMenuRef.current) return
     const currentTabs = useTabStore.getState().tabs
     const index = currentTabs.findIndex(tab => tab.sessionId === contextMenu.sessionId)
@@ -531,6 +593,7 @@ export function TabBar() {
       case 'others': return requestCloseTabs(currentTabs.filter(tab => tab.sessionId !== contextMenu.sessionId))
       case 'left': return requestCloseTabs(currentTabs.slice(0, index))
       case 'right': return requestCloseTabs(currentTabs.slice(index + 1))
+      case 'idle': return void closeIdleTabs(contextMenu.owner, currentTabs)
       case 'all': return requestCloseTabs(currentTabs)
       case 'reopen': void reopenClosedSessionTab()
     }
@@ -850,9 +913,12 @@ export function TabBar() {
         )}
         {workspace ? (
           isSessionTab(activeTab) && activeTabId && (
-            <IconButton size="2xl" tone="secondary" label={t('workspace.launcher.files')}
-              icon={<Folder size={20} strokeWidth={1.75} aria-hidden="true" />}
-              onClick={() => openPhoneWorkspaceFiles(activeTabId)} />
+            <>
+              <PhoneHandoff key={activeTabId} sessionId={activeTabId} phone={workspace} />
+              <IconButton size="2xl" tone="secondary" label={t('workspace.launcher.files')}
+                icon={<Folder size={20} strokeWidth={1.75} aria-hidden="true" />}
+                onClick={() => openPhoneWorkspaceFiles(activeTabId)} />
+            </>
           )
         ) : isActiveSessionTab && activeTabId ? (
           <WorkspaceLayoutControls
@@ -912,6 +978,7 @@ export function TabBar() {
           <WorkspaceMenuItem label={t('tabs.closeLeft')} disabled={contextIndex === 0} onSelect={() => handleMenuAction('left')} />
           <WorkspaceMenuItem label={t('tabs.closeRight')} disabled={contextIndex === tabs.length - 1} onSelect={() => handleMenuAction('right')} />
           <div role="separator" className="mx-1 my-1 border-t border-[var(--color-border)]" />
+          <WorkspaceMenuItem label={t('tabs.closeIdle')} disabled={!canCloseIdle} onSelect={() => handleMenuAction('idle')} />
           <WorkspaceMenuItem label={t('tabs.closeAll')} onSelect={() => handleMenuAction('all')} />
           <div role="separator" className="mx-1 my-1 border-t border-[var(--color-border)]" />
           <WorkspaceMenuItem

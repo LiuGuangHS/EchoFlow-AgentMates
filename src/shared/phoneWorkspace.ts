@@ -1,5 +1,5 @@
 /** Packaged renderer ↔ Expo. Device credentials and server addresses stay in Expo. */
-export const phonePages = ['hosts', 'settings', 'dashboard', 'phone'] as const
+export const phonePages = ['hosts', 'settings', 'dashboard', 'activity', 'phone'] as const
 export type PhonePage = typeof phonePages[number]
 export type PhoneSettingsTab = 'providers' | 'general'
 export type PhoneWorkspaceTarget =
@@ -32,16 +32,24 @@ export function phonePreferenceScope(key: string) {
 export const PHONE_MESSAGE_LIMIT_BYTES = { lan: 8 * 1024 * 1024, remote: 1024 * 1024 } as const
 // Only the string port needs base64. Expo sends the original WAV to the paired computer.
 export const PHONE_VOICE_MAX_BYTES = 4 * 1024 * 1024
+// Decoded ZIPs, raster images and Markdown sent to the native document picker.
+export const PHONE_EXPORT_MAX_BYTES = 9 * 1024 * 1024
 export type PhoneVoiceUpload = { providerId: string; language: string; wavBase64: string }
 export type PhoneMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'
 export type WorkspaceRequest =
   | { type: 'hello' | 'ready' | 'failed' }
   | { type: 'draft'; origin?: string; composer: string | null; attachments?: string }
-  | { type: 'sessionDraft'; sessionId: string; composer: string | null; attachments?: string; fromProject?: string }
+  | {
+    type: 'sessionDraft'; sessionId: string; composer: string | null; attachments?: string
+    fromProject?: string; fromSession?: string; followup?: true
+  }
+  | { type: 'sessionQueue'; sessionId: string; value: string | null; settleFirst?: true }
+  | { type: 'flushDrafts'; id: number }
   | { type: 'preference'; key: string; value: string | null }
   | { type: 'files'; sessionId: string }
   | { type: 'file'; sessionId: string; path: string }
   | { type: 'pickImages'; id: number; source: PhoneImageSource }
+  | { type: 'saveExport'; id: number; name: string; data: string; sessionId?: string }
   // The existing socket id identifies the session. Expo owns the viewer and all controls.
   | { type: 'browser'; id: number; target?: { runId: string; tabId: string } }
   | { type: 'navigate'; page: PhonePage }
@@ -54,11 +62,16 @@ export type WorkspaceRequest =
 
 export type WorkspaceEvent =
   | {
-    type: 'welcome'; name: string; projectRoot?: string; remote?: boolean; voice?: boolean; browserViewer?: boolean; photoPicker?: boolean
+    type: 'welcome'; name: string; projectRoot?: string; remote?: boolean; canStartPhone?: boolean
+    voice?: boolean; browserViewer?: boolean; photoPicker?: boolean; handoff?: boolean
+    fileExport?: boolean; markdownExport?: boolean
     composer?: string; attachments?: string; drafts?: Record<string, PhoneDraft>; activeDraft?: string
-    sessionDrafts?: Record<string, PhoneDraft>; preferences?: PhonePreferences
+    sessionDrafts?: Record<string, PhoneDraft>; followupDrafts?: Record<string, PhoneDraft>
+    queues?: Record<string, string>; preferences?: PhonePreferences; durableDrafts?: boolean
   }
   | { type: 'back' }
+  | { type: 'networkChanged' }
+  | { type: 'visibility'; active: boolean }
   | { type: 'settings'; tab: PhoneSettingsTab }
   | { type: 'target'; target: PhoneWorkspaceTarget }
   | { type: 'workspaceImported'; sessionId: string; path: string }
@@ -68,9 +81,34 @@ export type WorkspaceEvent =
 
 const idPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
+export function isPhoneWorkspaceSession(id: unknown): id is string {
+  return typeof id === 'string' && idPattern.test(id)
+}
+
+/** The picker accepts only the name derived from the transcript's first heading. */
+export function phoneMarkdownFilename(markdown: string) {
+  const end = markdown.indexOf('\n')
+  if (!markdown.startsWith('# ') || end <= 2 || !markdown.endsWith('\n') || markdown.includes('\0')) return
+  const title = markdown.slice(2, end).trim()
+  if (!title || title.includes('\r')) return
+  const name = title.replace(/^\.+|[<>:"/\\|?*\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]|%2f|%5c/gi, '-')
+  // Leave space for .md and a collision suffix without splitting a UTF-8 character.
+  const encoder = new TextEncoder()
+  let size = 0
+  let safe = ''
+  for (const point of name) {
+    size += encoder.encode(point).byteLength
+    if (size > 244) break
+    safe += point
+  }
+  safe = safe.replace(/[. ]+$/, '') || 'session'
+  if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(safe)) safe = 'session-' + safe
+  return safe + '.md'
+}
+
 /** The reader accepts a literal, already decoded path under the session workdir. */
 export function isPhoneWorkspaceFile(sessionId: string, path: string): boolean {
-  return typeof sessionId === 'string' && idPattern.test(sessionId) &&
+  return isPhoneWorkspaceSession(sessionId) &&
     typeof path === 'string' && path.length <= 4096 && !path.startsWith('~') &&
     !/[\\:\x00-\x1f\x7f]/.test(path) &&
     path.split('/').every(part => part !== '' && part !== '.' && part !== '..')
@@ -110,7 +148,7 @@ export function isPhoneWorkspaceRoute(method: string, path: string, local = true
     return method === 'GET' && ['/api/memory/projects', '/api/memory/files', '/api/memory/file'].includes(path)
   }
   const session = /^\/api\/sessions\/([^/]+)(?:\/(.+))?$/.exec(path)
-  if (session && idPattern.test(session[1]!)) {
+  if (session && isPhoneWorkspaceSession(session[1])) {
     const part = session[2]
     if (!part) return ['GET', 'PATCH', 'DELETE'].includes(method)
     if (method === 'POST') return part === 'branch' || part === 'rewind' || part === 'optimize-draft'
@@ -123,8 +161,9 @@ export function isPhoneWorkspaceRoute(method: string, path: string, local = true
   const plan = /^\/api\/teams\/([^/]+)\/plan(?:\/(approve|return|cancel|retry|end|pause|resume|recover))?$/.exec(path)
   if (plan) return method === (plan[2] ? 'POST' : 'PATCH') && isTeamPathSegment(plan[1]!)
   if (method === 'POST') {
-    return path === '/api/providers' || path === '/api/sessions' || path === '/api/sessions/prompt-history' ||
-      path === '/api/sessions/optimize-draft' || path === '/api/search/sessions' || path === '/api/scheduled-tasks' ||
+    return path === '/api/providers' || path === '/api/sessions' || path === '/api/sessions/recover-create' ||
+      path === '/api/sessions/prompt-history' || path === '/api/sessions/optimize-draft' ||
+      path === '/api/search/sessions' || path === '/api/scheduled-tasks' ||
       /^\/api\/scheduled-tasks\/[a-f0-9]{8}\/run$/.test(path) ||
       /^\/api\/providers\/[\w~-]+\/activate$/.test(path) ||
       /^\/api\/themes\/(save|apply|delete)$/.test(path)

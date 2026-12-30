@@ -6,6 +6,7 @@ import {
   TOOL_RESULT_IMAGE_MAX_COUNT,
   TOOL_RESULT_IMAGE_MEDIA_TYPES,
   extractToolResultImages,
+  toolResultBlockText,
   toolResultImageToBlob,
   toolResultImagesFor,
 } from './toolResultContent'
@@ -34,6 +35,25 @@ function none() {
 
 afterEach(() => {
   vi.restoreAllMocks()
+})
+
+describe('toolResultBlockText', () => {
+  it('bounds the complete joined text for review while keeping the full output for display', () => {
+    const source = vi.fn(() => { throw new Error('Image sources belong to the image extractor') })
+    const image = Object.defineProperty({ type: 'image' }, 'source', { enumerable: true, get: source })
+    const result = { status: 'completed', content: ['ok', image, '', { type: 'text', text: 'done' }] }
+    expect(toolResultBlockText(result, 6)).toBeUndefined()
+    expect(toolResultBlockText(result, 7)).toBe('ok\ndone')
+    expect(toolResultBlockText(result)).toBe('ok\ndone')
+    expect(source).not.toHaveBeenCalled()
+  })
+
+  it('rejects partial evidence, extra metadata and excessive block counts', () => {
+    expect(toolResultBlockText(['before', { type: 'text', text: 'after', score: 1 }])).toBeUndefined()
+    expect(toolResultBlockText({ content: ['ok'], status: 'failed' })).toBeUndefined()
+    expect(toolResultBlockText(['', '', ''], 2)).toBeUndefined()
+    expect(toolResultBlockText([imageBlock(PNG_BASE64)])).toBe('')
+  })
 })
 
 describe('extractToolResultImages · block shapes', () => {

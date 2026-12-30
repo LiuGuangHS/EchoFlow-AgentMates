@@ -16,7 +16,10 @@ import * as path from 'path'
 import { getEchoFlowConfigDir } from './echoFlowConfigRoot.js'
 import * as crypto from 'crypto'
 import { ApiError } from '../middleware/errorHandler.js'
+import type { TaskExecution, TaskReview, TaskReviewState } from '../../shared/taskSchedule.js'
 import { parseCronExpression } from '../../utils/cron.js'
+import type { TaskRun } from './cronScheduler.js'
+import { sameReviewTarget, validateScheduledReview } from './scheduledReview.js'
 import { withScheduledTaskExecution } from './scheduledTaskExecution.js'
 import { scheduledTaskReceiptsDir } from './scheduledTaskReceipts.js'
 import { nextScheduledTime, validateTaskSchedule, type TaskSchedule } from './scheduledTaskSchedule.js'
@@ -32,7 +35,9 @@ export type CronTask = {
   completedAt?: string
   scheduleAnchorAt?: number
   sourceSessionId?: string
-  execution?: { kind: 'session'; targetSessionId: string } | { kind: 'new-session' }
+  execution?: TaskExecution
+  review?: TaskReview | null
+  reviewState?: TaskReviewState
   schedule?: TaskSchedule
   notificationPolicy?: 'important' | 'all' | 'failed' | 'none'
   nextRunAt?: number
@@ -61,7 +66,8 @@ type TasksFile = {
   [key: string]: unknown
 }
 
-export type CreateCronTaskInput = Omit<CronTask, 'id' | 'createdAt' | 'cron'> & { cron?: string }
+export type CreateCronTaskInput = Omit<CronTask, 'id' | 'createdAt' | 'cron' | 'reviewState'> & { cron?: string }
+type ReviewAdmission = Pick<TaskRun, 'id' | 'occurrenceId' | 'review'>
 
 const TASKS_FILE_WRITE_ATTEMPTS = 2
 
@@ -79,6 +85,16 @@ function sameCronMirror(saved: string, submitted: string): boolean {
 function onceAlreadyClaimed(task: CronTask): boolean {
   return task.schedule?.kind === 'once' && !!task.lastFiredAt &&
     Date.parse(task.lastFiredAt) >= (task.scheduleAnchorAt ?? task.createdAt)
+}
+
+function resetReviewProgress(state?: TaskReviewState): TaskReviewState | undefined {
+  if (!state) return
+  const remaining = { ...state }
+  delete remaining.cursor
+  delete remaining.firstCommit
+  delete remaining.pending
+  delete remaining.blocked
+  return Object.keys(remaining).length ? remaining : undefined
 }
 
 function canCompleteSchedule(current: CronTask, expected: CronTask): boolean {
@@ -119,6 +135,7 @@ export class CronService {
     }
 
     this.validateTask(task)
+    if ('reviewState' in task) throw ApiError.badRequest('Review progress is server-managed')
     return withScheduledTaskFileLock(this.getTasksFilePath(), async file => {
       const snapshot = await this.readTasksFile(file)
       const { data } = snapshot
@@ -158,7 +175,11 @@ export class CronService {
   }
 
   /** 更新已有任务 */
-  async updateTask(id: string, updates: Partial<CronTask>, options?: { expectedRevision?: number; expectedSchedule?: CronTask }): Promise<CronTask> {
+  async updateTask(id: string, updates: Partial<CronTask>, options?: {
+    expectedRevision?: number
+    expectedSchedule?: CronTask
+    reviewResetRunId?: string
+  }): Promise<CronTask> {
     return withScheduledTaskFileLock(this.getTasksFilePath(), async file => {
       const snapshot = await this.readTasksFile(file)
       const { data } = snapshot
@@ -175,7 +196,11 @@ export class CronService {
         throw ApiError.conflict('Task schedule changed before completion')
       }
       // 不允许修改 id 和 createdAt
-      const { id: _id, createdAt: _ca, revision: _revision, nextRunAt: _next, scheduleState: _state, ...safeUpdates } = updates
+      const { id: _id, createdAt: _ca, revision: _revision, nextRunAt: _next, scheduleState: _state, reviewState: _reviewState, ...safeUpdates } = updates
+      if (safeUpdates.review === undefined) delete safeUpdates.review
+      else if (safeUpdates.review && current.review) {
+        safeUpdates.review = { ...current.review, ...safeUpdates.review, startAfter: safeUpdates.review.startAfter }
+      }
       if (current.schedule && safeUpdates.schedule === undefined) {
         // Older forms echo normalized cron text on rename. Keep the saved
         // mirrors, including historical discrepancies, until an explicit replan.
@@ -188,7 +213,17 @@ export class CronService {
         delete safeUpdates.cron
         delete safeUpdates.recurring
       }
-      this.validateTask({ ...current, ...safeUpdates })
+      const candidate = { ...current, ...safeUpdates }
+      this.validateTask(candidate)
+      const reset = options?.reviewResetRunId
+      const blocked = current.reviewState?.blocked
+      const changeReview = !sameReviewTarget(current, candidate)
+      if (reset !== undefined && (!options?.expectedRevision || !blocked || reset !== blocked.runId)) {
+        throw ApiError.conflict('Review changed before confirmation')
+      }
+      if (changeReview && (current.reviewState?.pending || (blocked && !reset))) {
+        throw ApiError.conflict('Resolve the pending review before changing its range')
+      }
       const schedule = updates.schedule ?? current.schedule
       const newSchedule = !!updates.schedule && !sameOnceInstant(current.schedule, updates.schedule)
       const resume = updates.enabled === true && current.enabled === false
@@ -208,6 +243,7 @@ export class CronService {
       data.tasks[index] = {
         ...data.tasks[index],
         ...safeUpdates,
+        ...(changeReview || reset ? { reviewState: candidate.review ? resetReviewProgress(current.reviewState) : undefined } : {}),
         ...((safeUpdates.execution ?? data.tasks[index].execution) ? {} : { permissionMode: 'bypassPermissions' }),
         ...(safeUpdates.schedule ? { cron: safeUpdates.schedule.kind === 'cron' ? safeUpdates.schedule.expression : '', recurring: safeUpdates.schedule.kind === 'cron' } : {}),
         ...(rearm ? { completedAt: undefined, scheduleAnchorAt: Math.max(Date.now(), current.lastFiredAt ? Date.parse(current.lastFiredAt) + 1 : 0) } : {}),
@@ -246,15 +282,15 @@ export class CronService {
   }
 
   // Unlike recovery, launches need a positive decision from the task-file mutation queue.
-  admitManualRun(task: CronTask, timestamp: string): Promise<boolean> {
-    return this.recordLastFired(task.id, timestamp, task.revision ?? 1)
+  admitManualRun(task: CronTask, timestamp: string, run?: ReviewAdmission): Promise<boolean> {
+    return this.recordLastFired(task.id, timestamp, task.revision ?? 1, undefined, run)
   }
 
-  admitScheduledRun(task: CronTask, timestamp: string): Promise<boolean> {
-    return this.recordLastFired(task.id, timestamp, task.revision ?? 1, task)
+  admitScheduledRun(task: CronTask, timestamp: string, run?: ReviewAdmission): Promise<boolean> {
+    return this.recordLastFired(task.id, timestamp, task.revision ?? 1, task, run)
   }
 
-  private recordLastFired(taskId: string, timestamp: string, expectedRevision?: number, scheduled?: CronTask): Promise<boolean> {
+  private recordLastFired(taskId: string, timestamp: string, expectedRevision?: number, scheduled?: CronTask, run?: ReviewAdmission): Promise<boolean> {
     return withScheduledTaskFileLock(this.getTasksFilePath(), async file => {
       const snapshot = await this.readTasksFile(file)
       const { data } = snapshot
@@ -262,11 +298,49 @@ export class CronService {
       if (!task || (expectedRevision !== undefined && expectedRevision !== (task.revision ?? 1))) return false
       // Another scheduler can advance the same revision during asynchronous preparation.
       if (scheduled && (task.enabled === false || task.lastFiredAt !== scheduled.lastFiredAt)) return false
+      // Persist the exact in-flight range in the same write as admission. A new
+      // occurrence cannot race crash recovery, even if its receipt is damaged.
+      const review = run?.review
+      if (review && run) {
+        if (!task.review || !run.occurrenceId || task.reviewState?.blocked || task.reviewState?.pending) return false
+        if (review.outcome === 'running') {
+          const range = review.range
+          if (!range || range.branch !== task.review.branch) return false
+          const state = task.reviewState ??= {}
+          if (!state.cursor && !task.review.startAfter) state.firstCommit ??= range.head
+          state.pending = { runId: run.id, occurrenceId: run.occurrenceId, range }
+        } else if (review.outcome === 'diverged') {
+          const state = task.reviewState ??= {}
+          state.blocked = { runId: run.id, reason: 'diverged' }
+        }
+      }
       // Recovery may race a later occurrence; an older receipt must not rewind it.
-      if (task.lastFiredAt && Date.parse(task.lastFiredAt) >= Date.parse(timestamp)) return true
-      task.lastFiredAt = timestamp
+      if (!task.lastFiredAt || Date.parse(task.lastFiredAt) < Date.parse(timestamp)) task.lastFiredAt = timestamp
+      else if (!review) return true
       await this.writeTasksFile(snapshot)
       return true
+    })
+  }
+
+  // A rename or pause may change revision after dispatch. Only the matching
+  // pending range can be settled, so an old receipt cannot rewind a newer run.
+  async settleReview(run: Pick<TaskRun, 'taskId' | 'id' | 'occurrenceId' | 'status' | 'review'>): Promise<void> {
+    await withScheduledTaskFileLock(this.getTasksFilePath(), async file => {
+      const snapshot = await this.readTasksFile(file)
+      const task = snapshot.data.tasks.find(item => item.id === run.taskId)
+      const state = task?.reviewState
+      const pending = state?.pending
+      if (!state || !pending || pending.runId !== run.id || pending.occurrenceId !== run.occurrenceId) return
+      const review = run.review
+      const sameRange = isDeepStrictEqual(pending.range, review?.range)
+      if (sameRange && run.status === 'completed' && review?.outcome === 'reviewed') {
+        state.cursor = pending.range.head
+        delete state.firstCommit
+      } else if (!sameRange || review?.outcome !== 'failed' || !['failed', 'timeout'].includes(run.status)) {
+        state.blocked = { runId: run.id, reason: 'uncertain' }
+      }
+      delete state.pending
+      await this.writeTasksFile(snapshot)
     })
   }
 
@@ -293,18 +367,20 @@ export class CronService {
     if (task.schedule) validateTaskSchedule(task.schedule)
     else if (typeof task.cron !== 'string' || !parseCronExpression(task.cron)) throw ApiError.badRequest('Invalid 5-field cron expression')
     if (task.execution && (task.execution.kind !== 'new-session' && (task.execution.kind !== 'session' || typeof task.execution.targetSessionId !== 'string' || !task.execution.targetSessionId.trim()))) throw ApiError.badRequest('Invalid task execution target')
+    validateScheduledReview(task)
     if (task.notificationPolicy !== undefined && !['important', 'all', 'failed', 'none'].includes(task.notificationPolicy)) throw ApiError.badRequest('Invalid notification policy')
   }
 
   private snapshot(task: CronTask): CronTask {
-    const next = task.enabled !== false && task.schedule && !onceAlreadyClaimed(task)
+    const next = task.enabled !== false && !task.reviewState?.blocked && task.schedule && !onceAlreadyClaimed(task)
       ? nextScheduledTime(task.schedule, Math.max(task.scheduleAnchorAt ?? task.createdAt, task.lastFiredAt ? Date.parse(task.lastFiredAt) : 0))
       : null
     return {
       ...task, revision: task.revision ?? 1,
       ...(task.execution ? {} : { permissionMode: 'bypassPermissions' }),
       nextRunAt: next ?? undefined,
-      scheduleState: task.enabled === false ? (task.schedule?.kind === 'once' && task.completedAt ? 'completed' : 'paused') : 'active',
+      scheduleState: task.enabled === false ? (task.schedule?.kind === 'once' && task.completedAt ? 'completed' : 'paused')
+        : task.reviewState?.blocked ? 'paused' : 'active',
     }
   }
 

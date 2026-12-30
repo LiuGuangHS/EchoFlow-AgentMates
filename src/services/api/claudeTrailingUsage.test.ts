@@ -48,7 +48,11 @@ afterAll(async () => {
   await rm(sandbox, { recursive: true, force: true })
 })
 
-async function receiveResponse(deltas: Record<string, unknown>[], tool = false) {
+async function receiveResponse(
+  deltas: Record<string, unknown>[],
+  tool = false,
+  receipt?: { url: string; header?: string },
+) {
   const model = 'claude-sonnet-4-6'
   const events = [
     { type: 'message_start', message: {
@@ -63,7 +67,7 @@ async function receiveResponse(deltas: Record<string, unknown>[], tool = false) 
       : { type: 'text_delta', text: 'fixture' } },
     { type: 'content_block_stop', index: 0 },
     ...deltas.map((delta, index) => ({ type: 'message_delta', delta,
-      usage: { output_tokens: index === 0 ? 2 : 9 } })),
+      usage: { output_tokens: index === 0 ? 2 : 9, ...(receipt && { cost: 0.014 }) } })),
     { type: 'message_stop' },
   ]
   requests = 0
@@ -75,6 +79,14 @@ async function receiveResponse(deltas: Record<string, unknown>[], tool = false) 
     systemPrompt: asSystemPrompt([]), thinkingConfig: { type: 'disabled' }, tools: [],
     signal: new AbortController().signal,
     options: { model, querySource: 'insights', agents: [], isNonInteractiveSession: true,
+      ...(receipt && { fetchOverride: async () => {
+        requests++
+        const headers = new Headers({ 'content-type': 'text/event-stream' })
+        if (receipt.header) headers.set('x-agentmates-usage-cost-currency', receipt.header)
+        const response = new Response(responseBody, { headers })
+        Object.defineProperty(response, 'url', { value: receipt.url })
+        return response
+      } }),
       hasAppendSystemPrompt: false, mcpTools: [], enablePromptCaching: false,
       getToolPermissionContext: async () => getEmptyToolPermissionContext() },
   })) {
@@ -88,6 +100,19 @@ async function receiveResponse(deltas: Record<string, unknown>[], tool = false) 
   expect(requests).toBe(1)
   return assistants
 }
+
+test('an unqualified reported cost follows the response endpoint or local proxy contract', async () => {
+  for (const [url, header, priced] of [
+    ['https://openrouter.ai/api/v1/messages', undefined, true],
+    ['https://openrouter.ai.invalid/api/v1/messages', 'USD', false],
+    ['http://127.0.0.1:3456/proxy/providers/fixture/v1/messages', 'USD', true],
+    ['http://127.0.0.1:3456/proxy/v1/messages', undefined, false],
+  ] as const) {
+    const [reply] = await receiveResponse([{ stop_reason: 'end_turn' }], false, { url, header })
+    if (priced) expect(reply?.message.usage).toMatchObject({ cost: { amount: 0.014, currency: 'USD' } })
+    else expect(reply?.message.usage).not.toHaveProperty('cost')
+  }
+})
 
 for (const reason of ['end_turn', 'tool_use', 'max_tokens', 'model_context_window_exceeded', 'refusal'] as const) {
   for (const tail of [{ stop_reason: null, stop_sequence: null }, {}]) {

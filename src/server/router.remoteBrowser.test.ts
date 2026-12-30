@@ -137,6 +137,28 @@ describe('remote browser API routing', () => {
     expect(Object.keys(catalog).sort()).toEqual(['hasAuth', 'models'])
   })
 
+  test('preserves cancellation when rewriting a remote provider request', async () => {
+    const controller = new AbortController()
+    const url = new URL(`https://fixture.invalid/api/providers/${provider.id}`)
+    const req = new Request(url, {
+      method: 'PUT',
+      signal: controller.signal,
+      body: JSON.stringify({ name: 'Renamed', requestCompatibility: { omitClientIdentity: true } }),
+    })
+    let abortedBeforeWrite: boolean | undefined
+    const update = spyOn(ProviderService.prototype, 'updateProvider').mockImplementation(async (_id, input, signal) => {
+      abortedBeforeWrite = signal?.aborted
+      controller.abort()
+      return { ...provider, ...input }
+    })
+    const response = await handleApiRequest(req, url, { remoteBrowser: true })
+    expect(response.status).toBe(200)
+    expect(update).toHaveBeenCalledTimes(1)
+    expect(abortedBeforeWrite).toBe(false)
+    expect(update.mock.calls[0]?.[2]?.aborted).toBe(true)
+    expect(update.mock.calls[0]?.[1].requestCompatibility).toEqual({ privateFutureField: 'fake-hidden-value' })
+  })
+
   test('projects provider list, get, and create responses while local desktop retains full records', async () => {
     for (const pathname of ['/api/providers', `/api/providers/${provider.id}`]) {
       const response = await request(pathname)
@@ -154,7 +176,9 @@ describe('remote browser API routing', () => {
     const created = await request('/api/providers', 'POST', { ...provider, apiKey: 'fake-new-key' })
     expect(created.status).toBe(201)
     expect((await created.json()).provider.apiKey).toBe('')
-    expect(ProviderService.prototype.addProvider).toHaveBeenCalledWith(expect.objectContaining({ apiKey: 'fake-new-key' }))
+    expect(ProviderService.prototype.addProvider).toHaveBeenCalledWith(
+      expect.objectContaining({ apiKey: 'fake-new-key' }), expect.any(AbortSignal),
+    )
     expect((await (await request(`/api/providers/${provider.id}`, 'GET', undefined, false)).json()).provider.apiKey).toBe(provider.apiKey)
   })
 
@@ -166,7 +190,7 @@ describe('remote browser API routing', () => {
     expect(ProviderService.prototype.updateProvider).toHaveBeenCalledWith(provider.id, {
       name: 'Renamed', imageGeneration: { model: 'updated-image', apiKey: 'fake-image-key' },
       requestCompatibility: { maxOutputTokens: 4096, privateFutureField: 'fake-hidden-value' },
-    })
+    }, expect.any(AbortSignal))
     const data = await response.json()
     expect(data.provider.hasApiKey).toBe(true)
     expect(data.provider.apiKey).toBe('')
@@ -177,16 +201,22 @@ describe('remote browser API routing', () => {
     await request(`/api/providers/${provider.id}`, 'PUT', { requestCompatibility: { maxOutputTokens: 4096, privateFutureField: 'overwrite', env: { NODE_OPTIONS: 'forbidden' } } })
     expect(ProviderService.prototype.updateProvider).toHaveBeenLastCalledWith(provider.id, {
       requestCompatibility: { maxOutputTokens: 4096, privateFutureField: 'fake-hidden-value' },
-    })
+    }, expect.any(AbortSignal))
     await request('/api/providers', 'POST', { ...provider, requestCompatibility: { maxOutputTokens: 4096, env: { NODE_OPTIONS: 'forbidden' } } })
-    expect(ProviderService.prototype.addProvider).toHaveBeenLastCalledWith(expect.objectContaining({ requestCompatibility: { maxOutputTokens: 4096 } }))
+    expect(ProviderService.prototype.addProvider).toHaveBeenLastCalledWith(
+      expect.objectContaining({ requestCompatibility: { maxOutputTokens: 4096 } }), expect.any(AbortSignal),
+    )
   })
 
   test('omitted image key is preserved; explicit replacement reaches service but never response', async () => {
     await request(`/api/providers/${provider.id}`, 'PUT', { imageGeneration: { model: 'updated-image' } })
-    expect(ProviderService.prototype.updateProvider).toHaveBeenLastCalledWith(provider.id, { imageGeneration: { model: 'updated-image', apiKey: 'fake-image-key' } })
+    expect(ProviderService.prototype.updateProvider).toHaveBeenLastCalledWith(provider.id, {
+      imageGeneration: { model: 'updated-image', apiKey: 'fake-image-key' },
+    }, expect.any(AbortSignal))
     const replaced = await request(`/api/providers/${provider.id}`, 'PUT', { apiKey: 'fake-replacement', imageGeneration: { model: 'new', apiKey: 'fake-new-image-key' } })
-    expect(ProviderService.prototype.updateProvider).toHaveBeenLastCalledWith(provider.id, { apiKey: 'fake-replacement', imageGeneration: { model: 'new', apiKey: 'fake-new-image-key' } })
+    expect(ProviderService.prototype.updateProvider).toHaveBeenLastCalledWith(provider.id, {
+      apiKey: 'fake-replacement', imageGeneration: { model: 'new', apiKey: 'fake-new-image-key' },
+    }, expect.any(AbortSignal))
     expect(await replaced.text()).not.toContain('fake-replacement')
   })
 
@@ -196,12 +226,12 @@ describe('remote browser API routing', () => {
       expect(response.status).toBe(200)
       expect(ProviderService.prototype.updateProvider).toHaveBeenLastCalledWith(provider.id, {
         requestCompatibility: { privateFutureField: 'fake-hidden-value', ...patch },
-      })
+      }, expect.any(AbortSignal))
       expect((await response.json()).provider.requestCompatibility).toEqual(patch ?? {})
     }
     // A desktop editor owns the complete object and retains its existing reset semantics.
     await request(`/api/providers/${provider.id}`, 'PUT', { requestCompatibility: null }, false)
-    expect(ProviderService.prototype.updateProvider).toHaveBeenLastCalledWith(provider.id, { requestCompatibility: null })
+    expect(ProviderService.prototype.updateProvider).toHaveBeenLastCalledWith(provider.id, { requestCompatibility: null }, expect.any(AbortSignal))
   })
 
   test('general reads exclude secrets and valid edits including language reset keep exact requested fields', async () => {
@@ -275,9 +305,9 @@ describe('remote browser API routing', () => {
 
   test('forwards safe mutation results and preserves downstream validation errors', async () => {
     expect((await request(`/api/providers/${provider.id}/activate`, 'POST', {})).status).toBe(200)
-    expect(ProviderService.prototype.activateProvider).toHaveBeenCalledWith(provider.id)
+    expect(ProviderService.prototype.activateProvider).toHaveBeenCalledWith(provider.id, expect.any(AbortSignal))
     expect((await request(`/api/providers/${provider.id}`, 'DELETE')).status).toBe(200)
-    expect(ProviderService.prototype.deleteProvider).toHaveBeenCalledWith(provider.id)
+    expect(ProviderService.prototype.deleteProvider).toHaveBeenCalledWith(provider.id, expect.any(AbortSignal))
     expect((await request('/api/providers', 'POST', { name: 'missing-required-fields' })).status).toBe(400)
     expect(ProviderService.prototype.addProvider).not.toHaveBeenCalled()
     // Non-settings APIs retain the existing router behavior under remote context.

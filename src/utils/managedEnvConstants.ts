@@ -13,6 +13,31 @@ import { envNamesWithLegacy } from '../shared/brandCompatibility.js'
  * config vars (endpoint, project, region, auth) do.
  */
 export const PROVIDER_MAX_OUTPUT_TOKENS_ENV_KEY = 'CLAUDE_CODE_PROVIDER_MAX_OUTPUT_TOKENS'
+export const PROVIDER_CLIENT_IDENTITY_ENV_KEY = 'CLAUDE_CODE_PROVIDER_CLIENT_IDENTITY'
+
+export const PROVIDER_ACCOUNT_ENV_KEYS = [
+  ...envNamesWithLegacy('OPENAI_OAUTH_PROVIDER'),
+  'OPENAI_CODEX_OAUTH_FILE',
+  ...envNamesWithLegacy('GROK_OAUTH_PROVIDER'),
+  'GROK_OAUTH_FILE',
+  ...envNamesWithLegacy('GROK_MODEL_CATALOG'),
+  ...envNamesWithLegacy('DEEPSEEK_OAUTH_PROVIDER'),
+  'DEEPSEEK_OAUTH_FILE',
+  ...envNamesWithLegacy('IMAGE_PROVIDER_KIND'),
+  ...envNamesWithLegacy('IMAGE_PROVIDER_ID'),
+  ...envNamesWithLegacy('IMAGE_BASE_URL'),
+  ...envNamesWithLegacy('IMAGE_API_KEY'),
+  ...envNamesWithLegacy('IMAGE_MODEL'),
+  ...envNamesWithLegacy('IMAGE_PROTOCOL'),
+] as const
+
+// These are generated from the provider, outside the editable settings preview.
+export const PROVIDER_DERIVED_ENV_KEYS = [
+  ...PROVIDER_ACCOUNT_ENV_KEYS,
+  'CLAUDE_CODE_ATTRIBUTION_HEADER',
+  'CLAUDE_CODE_MODEL_MAX_OUTPUT_TOKENS',
+  PROVIDER_CLIENT_IDENTITY_ENV_KEY,
+] as const
 
 const PROVIDER_MANAGED_ENV_VARS = new Set([
   // The flag itself — settings can't unset it once the host set it
@@ -44,19 +69,7 @@ const PROVIDER_MANAGED_ENV_VARS = new Set([
   'CLAUDE_CODE_SKIP_VERTEX_AUTH',
   'CLAUDE_CODE_SKIP_FOUNDRY_AUTH',
   'CLAUDE_CODE_SKIP_AZURE_OPENAI_AUTH',
-  ...envNamesWithLegacy('OPENAI_OAUTH_PROVIDER'),
-  'OPENAI_CODEX_OAUTH_FILE',
-  ...envNamesWithLegacy('GROK_OAUTH_PROVIDER'),
-  'GROK_OAUTH_FILE',
-  ...envNamesWithLegacy('GROK_MODEL_CATALOG'),
-  ...envNamesWithLegacy('DEEPSEEK_OAUTH_PROVIDER'),
-  'DEEPSEEK_OAUTH_FILE',
-  ...envNamesWithLegacy('IMAGE_PROVIDER_KIND'),
-  ...envNamesWithLegacy('IMAGE_PROVIDER_ID'),
-  ...envNamesWithLegacy('IMAGE_BASE_URL'),
-  ...envNamesWithLegacy('IMAGE_API_KEY'),
-  ...envNamesWithLegacy('IMAGE_MODEL'),
-  ...envNamesWithLegacy('IMAGE_PROTOCOL'),
+  ...PROVIDER_DERIVED_ENV_KEYS,
   // Model defaults — often set to provider-specific ID formats
   'ANTHROPIC_MODEL',
   'ANTHROPIC_DEFAULT_FABLE_MODEL',
@@ -81,9 +94,7 @@ const PROVIDER_MANAGED_ENV_VARS = new Set([
   'CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS',
   'CLAUDE_CODE_SUBAGENT_MODEL',
   'CLAUDE_CODE_AUTO_COMPACT_WINDOW',
-  'CLAUDE_CODE_ATTRIBUTION_HEADER',
   'CLAUDE_CODE_MODEL_CONTEXT_WINDOWS',
-  'CLAUDE_CODE_MODEL_MAX_OUTPUT_TOKENS',
   PROVIDER_MAX_OUTPUT_TOKENS_ENV_KEY,
 ])
 

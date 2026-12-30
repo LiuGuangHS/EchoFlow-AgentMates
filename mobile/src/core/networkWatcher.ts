@@ -4,6 +4,11 @@
  */
 export type NetworkSnapshot = { type?: string; isConnected?: boolean }
 export type NetworkSubscribe = (listener: (state: NetworkSnapshot) => void) => { remove(): void }
+type NetworkWatch = {
+  (): void
+  baselineReady: Promise<void> | undefined
+  resume(): NetworkWatch
+}
 type Timers = {
   set(callback: () => void, delay: number): unknown
   clear(handle: unknown): void
@@ -14,6 +19,10 @@ const defaultTimers: Timers = {
 }
 /** 切网时系统往往连着报好几次状态，等它稳定下来再探。 */
 export const NETWORK_SETTLE_MS = 1000
+
+function snapshot({ type, isConnected }: NetworkSnapshot): NetworkSnapshot {
+  return { type, isConnected: type === 'NONE' ? false : isConnected }
+}
 
 const differs = (a: NetworkSnapshot, b: NetworkSnapshot) =>
   a.type !== b.type || a.isConnected !== b.isConnected
@@ -28,8 +37,9 @@ export function watchNetwork(
   onSettled: () => void,
   timers: Timers = defaultTimers,
   readCurrent?: () => Promise<NetworkSnapshot>,
-  onImmediateChange?: () => void
-) {
+  onImmediateChange?: () => void,
+  lastKnown?: NetworkSnapshot
+): NetworkWatch {
   let previous: NetworkSnapshot | undefined
   /** 基线读到之前收到的第一次报告：可能只是重报当前状态，也可能已经是一次变化。 */
   let early: NetworkSnapshot | undefined
@@ -49,8 +59,8 @@ export function watchNetwork(
   }
   const subscription = subscribe((state) => {
     if (stopped) return
-    const next = { type: state.type, isConnected: state.isConnected }
-    const before = previous
+    const next = snapshot(state)
+    const before = previous ?? lastKnown
     previous = next
     if (before) {
       if (differs(before, next)) {
@@ -63,19 +73,34 @@ export function watchNetwork(
   const baselineReady = readCurrent?.()
     .then((state) => {
       if (stopped) return
-      const baseline = { type: state.type, isConnected: state.isConnected }
-      if (!early) previous ??= baseline
-      // 基线是在那次报告之前读的：两者不同，那次报告就是一次真实的变化。
-      else if (differs(baseline, early)) changed(previous!)
+      const baseline = snapshot(state)
+      if (!previous) {
+        previous = baseline
+        // 同一文档恢复订阅时，后台的变化可能只体现在当前快照里。
+        if (lastKnown && differs(lastKnown, baseline)) changed(baseline)
+      } else if (early && differs(baseline, early)) changed(early)
+      early = undefined
     })
     .catch(() => {
+      if (stopped) return
       // 读不到基线时，首个报告无论先到还是后到都可能是切网。
       baselineFailed = true
-      if (!stopped && early) changed(early)
+      if (early) changed(early)
+      early = undefined
     })
-  return Object.assign(() => {
+  const stop: NetworkWatch = Object.assign(() => {
+    if (stopped) return
     stopped = true
     timers.clear(pending)
     subscription.remove()
-  }, { baselineReady })
+  }, {
+    baselineReady,
+    resume(): NetworkWatch {
+      if (!stopped) return stop
+      // 旧订阅尚未核对过的首报不能带入新订阅。
+      const confirmed = early ? undefined : previous ?? lastKnown
+      return watchNetwork(subscribe, onSettled, timers, readCurrent, onImmediateChange, confirmed)
+    },
+  })
+  return stop
 }

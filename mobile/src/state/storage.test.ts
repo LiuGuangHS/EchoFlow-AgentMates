@@ -226,6 +226,30 @@ describe('host registry migration', () => {
     expect(secrets.values.get(credentialKey(hostA.id))).toBe(tokenA)
   })
 
+  test('validates legacy metadata before writing the current key and retries a failed migration', async () => {
+    const { repository, metadata, secrets } = setup()
+    const legacyKey = LEGACY_MOBILE_STORAGE_KEYS.hosts
+    const future = JSON.stringify({ version: 2, hosts: [hostA], selectedId: hostA.id, future: true })
+    metadata.values.set(legacyKey, future)
+    await expect(repository.load()).rejects.toThrow('更新的 App 版本')
+    expect(metadata.values.get(legacyKey)).toBe(future)
+    expect(metadata.values.has(registryKey)).toBe(false)
+    expect(metadata.calls.filter(call => call.operation !== 'getItem')).toEqual([])
+
+    const legacy = JSON.stringify({ version: 0, hosts: [hostA], selectedId: hostA.id, token: 'fake-legacy' })
+    metadata.values.set(legacyKey, legacy)
+    metadata.failNext('setItem', 'unavailable')
+    await expect(repository.load()).rejects.toThrow('unavailable')
+    expect(metadata.values.has(registryKey)).toBe(false)
+    const migrated: Registry = { version: 1, hosts: [hostA], selectedId: hostA.id }
+    expect(await repository.load()).toEqual(migrated)
+    expect(persisted(metadata)).toEqual(migrated)
+    expect(metadata.values.get(legacyKey)).toBe(legacy)
+    const writes = metadata.calls.filter(call => call.operation === 'setItem')
+    expect(writes.map(call => call.value)).toEqual([JSON.stringify(migrated), JSON.stringify(migrated)])
+    expect(secrets.calls).toEqual([])
+  })
+
   test('rejects duplicate or malformed hosts without overwriting their source', async () => {
     for (const hosts of [
       [hostA, hostA],
@@ -399,6 +423,19 @@ describe('host repository isolation and transactions', () => {
     expect(secrets.values.get(credentialKey(hostA.id))).toBe(tokenA)
     expect(secrets.values.get(credentialKey(hostB.id))).toBe(tokenB)
     expect((await repository.select(hostA.id)).selectedId).toBe(hostA.id)
+  })
+
+  test('a failed legacy credential lookup can recover after unlock without rewriting either key', async () => {
+    const { repository, secrets } = setup()
+    secrets.values.set(LEGACY_MOBILE_STORAGE_KEYS.hostCredential(hostA.id), tokenA)
+    const pause = secrets.pauseAfterNext('getItem')
+    const first = repository.credential(hostA.id)
+    await pause.reached
+    secrets.failNext('getItem', 'locked')
+    pause.release()
+    await expect(first).rejects.toThrow('locked')
+    expect(await repository.credential(hostA.id)).toBe(tokenA)
+    expect(secrets.values.has(credentialKey(hostA.id))).toBe(false)
   })
 
   test('removal deletes only its target and preserves the other selected host', async () => {

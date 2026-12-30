@@ -1,13 +1,9 @@
-import type { Host } from '../core/types'
+import type { Host, Storage } from '../core/types'
 import { normalizeHostUrl } from '../core/connection'
 import { LEGACY_MOBILE_STORAGE_KEYS } from '../../../src/shared/brandCompatibility'
 import { WorkspaceStorage, type WorkspaceStorageIssue } from './workspaceStorage'
 
-export type Storage = {
-  getItem(key: string): Promise<string | null>
-  setItem(key: string, value: string): Promise<void>
-  removeItem(key: string): Promise<void>
-}
+export type { Storage } from '../core/types'
 export type Registry = { version: 1; hosts: Host[]; selectedId: string | null }
 const key = 'agentmates.hosts'
 const legacyKey = LEGACY_MOBILE_STORAGE_KEYS.hosts
@@ -106,25 +102,18 @@ export class HostRepository {
     this.queue = result.catch(() => {})
     return result
   }
-  private async readRegistryRaw(persistMigration = false): Promise<string | null> {
-    let raw = await this.metadata.getItem(key)
-    if (raw === null) {
-      const legacyRaw = await this.metadata.getItem(legacyKey)
-      if (legacyRaw !== null) {
-        if (persistMigration) await this.metadata.setItem(key, legacyRaw)
-        raw = legacyRaw
-      }
+  private async readRegistry(persistMigration = false) {
+    const current = await this.metadata.getItem(key)
+    const raw = current ?? await this.metadata.getItem(legacyKey)
+    const registry = migrateRegistry(raw)
+    if (persistMigration && raw) {
+      const migrated = JSON.stringify(registry)
+      if (current !== migrated) await this.metadata.setItem(key, migrated)
     }
-    return raw
+    return registry
   }
   load() {
-    return this.transaction(async () => {
-      const raw = await this.readRegistryRaw(true)
-      const registry = migrateRegistry(raw)
-      if (raw && raw !== JSON.stringify(registry))
-        await this.metadata.setItem(key, JSON.stringify(registry))
-      return registry
-    })
+    return this.transaction(() => this.readRegistry(true))
   }
   private legacySecretReads = new Map<string, Promise<string | null>>()
   async credential(id: string) {
@@ -132,7 +121,10 @@ export class HostRepository {
     if (current !== null) return current
     let pending = this.legacySecretReads.get(id)
     if (!pending) {
-      pending = this.secrets.getItem(legacyCredentialKey(id))
+      pending = this.secrets.getItem(legacyCredentialKey(id)).catch(error => {
+        if (this.legacySecretReads.get(id) === pending) this.legacySecretReads.delete(id)
+        throw error
+      })
       this.legacySecretReads.set(id, pending)
     }
     return pending
@@ -143,7 +135,7 @@ export class HostRepository {
         if (signal?.aborted) throw new Error('连接已取消')
       }
       checkCancelled()
-      const registry = migrateRegistry(await this.readRegistryRaw())
+      const registry = await this.readRegistry()
       if (registry.hosts.some((item) => item.id === host.id))
         throw new Error('主机标识已存在')
       const next = migrateRegistry(
@@ -174,7 +166,7 @@ export class HostRepository {
     const pairing = this.pairingSignal(id)
     return this.transaction(async () => {
       if (pairing.aborted) return
-      const next = migrateRegistry(await this.readRegistryRaw())
+      const next = await this.readRegistry()
       const index = next.hosts.findIndex(host => host.id === id)
       const host = next.hosts[index]
       if (host?.auth !== 'remote' || !Number.isSafeInteger(address.issuedAt) ||
@@ -189,7 +181,7 @@ export class HostRepository {
   }
   select(id: string) {
     return this.transaction(async () => {
-      const next = migrateRegistry(await this.readRegistryRaw())
+      const next = await this.readRegistry()
       if (!next.hosts.some((host) => host.id === id))
         throw new Error('主机不存在')
       next.selectedId = id
@@ -199,7 +191,7 @@ export class HostRepository {
   }
   remove(id: string) {
     return this.transaction(async () => {
-      const current = migrateRegistry(await this.readRegistryRaw())
+      const current = await this.readRegistry()
       const hosts = current.hosts.filter((host) => host.id !== id)
       const next: Registry = {
         ...current,

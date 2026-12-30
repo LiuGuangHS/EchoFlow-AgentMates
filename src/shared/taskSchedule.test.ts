@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { parseCronExpression } from './cron.js'
-import { buildCron, dateTimeInZone, isValidCron, parseCron, phoneTaskBinding, taskIsActive, upcomingTaskRun, zonedDateTimeToIso } from './taskSchedule.js'
+import { buildCron, dateTimeInZone, isReviewBranch, isReviewCommit, isValidCron, parseCron, phoneTaskBinding, taskIsActive, upcomingTaskRun, zonedDateTimeToIso } from './taskSchedule.js'
 
 test('desktop and mobile only project future, eligible occurrences from the same snapshot', () => {
   const schedule = { kind: 'once' as const, runAt: '2030-12-31T10:00:00Z', timeZone: 'UTC' }
@@ -20,6 +20,15 @@ test('desktop and mobile only project future, eligible occurrences from the same
 })
 
 describe('schedule editor contract', () => {
+  test('review input uses local branch names and full commit IDs only', () => {
+    for (const branch of ['main', 'release/2.0', '修复/导出', 'feat/a+b']) expect(isReviewBranch(branch)).toBe(true)
+    for (const branch of ['', 'HEAD', '@{-1}', '--all', 'main^2', 'a..b', 'main.lock', 'trunk/', 'a//b', '/topic', 'a b']) {
+      expect(isReviewBranch(branch)).toBe(false)
+    }
+    for (const size of [40, 64]) expect(isReviewCommit('a'.repeat(size))).toBe(true)
+    for (const ref of ['trunk', '0123456', 'g'.repeat(40), '0'.repeat(41)]) expect(isReviewCommit(ref)).toBe(false)
+  })
+
   test('phone tasks inherit the target chat or bind an explicit model in a private project', () => {
     const runtime = { providerId: 'saved', modelId: 'fast' }
     const existing = { kind: 'session' as const, targetSessionId: 'existing' }

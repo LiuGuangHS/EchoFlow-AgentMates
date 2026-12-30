@@ -1,15 +1,12 @@
 import { Directory, type File } from 'expo-file-system'
 import type { FocusedRequest } from './focusedRequests'
-import type { downloadWorkspaceFile } from './workspaceDownload'
+import { workspaceFileName, type downloadWorkspaceFile } from './workspaceDownload'
 
 export function copyName(name: string, entries: { name: string }[]) {
   const taken = new Set(entries.map((entry) => entry.name.toLowerCase()))
-  const dot = name.lastIndexOf('.')
-  const stem = dot > 0 ? name.slice(0, dot) : name
-  const extension = dot > 0 ? name.slice(dot) : ''
-  let candidate = name
+  let candidate = workspaceFileName(name)
   for (let index = 1; taken.has(candidate.toLowerCase()); index++) {
-    candidate = `${stem} (${index})${extension}`
+    candidate = workspaceFileName(name, index)
   }
   return candidate
 }

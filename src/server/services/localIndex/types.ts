@@ -107,7 +107,12 @@ export type ActivityUsageClaim = {
   date: string
   model: string
   speed?: string
-  total: Required<import('../../../utils/usageAccounting.js').PricedTokens>
+  // Only request + message pairs can match a different transcript.
+  local?: true
+  costTime?: number
+  total: Required<import('../../../utils/usageAccounting.js').PricedTokens> & {
+    cost?: import('../../../services/api/emptyUsage.js').ReportedCost
+  }
 }
 
 export type TranscriptActivityProjection = {

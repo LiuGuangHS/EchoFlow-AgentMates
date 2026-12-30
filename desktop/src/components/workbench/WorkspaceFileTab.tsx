@@ -1,5 +1,5 @@
 import { FileRefreshStatus } from '@/components/workspace/FileRefreshStatus'
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Binary, ChevronDown, ChevronRight, CircleAlert, Database, ExternalLink, FolderClosed, FolderOpen, PanelLeftClose, PanelLeftOpen, SearchX } from 'lucide-react'
 import { MediaPlayer } from '@/components/media/MediaPlayer'
 import { workspaceMediaKind } from '@/lib/fileCapabilities'
@@ -45,7 +45,7 @@ function isMarkdown(path: string) {
   return MARKDOWN_EXTENSIONS.some((extension) => lower.endsWith(extension))
 }
 
-function TruncatedPreviewNotice({ text }: { text: string }) {
+function TruncatedPreviewNotice({ text, phone }: { text: string; phone: boolean }) {
   const t = useTranslation()
   const noticeId = useId()
   const copyPreview = async () => {
@@ -59,9 +59,9 @@ function TruncatedPreviewNotice({ text }: { text: string }) {
   return (
     <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--color-border)] px-3 py-1.5">
       <p id={noticeId} role="status" className="min-w-0 break-words text-xs text-[var(--color-text-secondary)]">
-        {t('trajectory.detail.truncated')}
+        {t(phone ? 'market.file.truncated' : 'trajectory.detail.truncated')}
       </p>
-      <Button variant="ghost" size="sm" className="shrink-0" aria-describedby={noticeId} onClick={copyPreview}>
+      <Button variant="ghost" size="sm" className={phone ? 'shrink-0 min-h-11' : 'shrink-0'} aria-describedby={noticeId} onClick={copyPreview}>
         {t('common.copy')} ({t('workspace.preview')})
       </Button>
     </div>
@@ -231,6 +231,13 @@ export function WorkspaceFileTab({ sessionId, tab, phone = false }: WorkspaceFil
   // one would have the OS open nothing.
   const canOpenInSystem = !phone && !!path && isRootedLocalPath(absolutePath)
   const media = phone ? undefined : workspaceMediaKind(path)
+  const truncated = useMemo(() => {
+    if (entry?.state !== 'ok' || media) return false
+    if (entry.truncated !== undefined) return entry.truncated
+    // Older phone responses report the original file size in bytes without a truncation flag.
+    return phone && entry.previewType === 'text' && typeof entry.size === 'number' &&
+      typeof entry.content === 'string' && new TextEncoder().encode(entry.content).byteLength < entry.size
+  }, [entry, media, phone])
   const systemAction = canOpenInSystem ? <OpenInSystemButton absolutePath={absolutePath} /> : undefined
 
   return (
@@ -347,9 +354,9 @@ export function WorkspaceFileTab({ sessionId, tab, phone = false }: WorkspaceFil
             revealNonce: tab.reveal?.nonce,
           })
         }}>
-          {entry?.state === 'ok' && entry.truncated && !media && typeof entry.content === 'string' ? (
-            <TruncatedPreviewNotice text={entry.content} />
-          ) : entry?.state === 'ok' && entry.truncated && !media ? (
+          {truncated && typeof entry?.content === 'string' ? (
+            <TruncatedPreviewNotice text={entry.content} phone={phone} />
+          ) : truncated ? (
             <PanelMessage compact message={t('market.file.truncated')} />
           ) : null}
           {!entry || entry.state === 'loading' ? (
@@ -404,7 +411,7 @@ export function WorkspaceFileTab({ sessionId, tab, phone = false }: WorkspaceFil
                 onAddSelection: addSelectionToChat,
               }}
             />
-          ) : isMarkdown(path) ? (
+          ) : isMarkdown(path) && !tab.reveal?.sourceText ? (
             <MarkdownSurface
               value={entry.content ?? ''}
               path={path}

@@ -14,6 +14,7 @@ import { cloudResponseToAnthropic, openaiTarget, prepareCloudRequest, type Cloud
 import { cloudErrorRedactor, cloudErrorType, cloudFailure, redactCloudStreamErrors } from './cloudErrors.js'
 import { isAzureOpenAIEndpoint } from './openaiEndpoint.js'
 import { normalizeAnthropicBaseUrl } from '../../services/api/anthropicBaseUrl.js'
+import { usageCostCurrency, USAGE_COST_CURRENCY_HEADER } from '../../services/api/emptyUsage.js'
 import { buildProviderMediaFetch } from '../../services/api/providerMedia/fetch.js'
 import { createGunzip, createInflate } from 'node:zlib'
 
@@ -659,6 +660,7 @@ const HOP_BY_HOP_HEADERS = new Set([
 
 const INTERNAL_CLIENT_HEADERS = new Set([
   OUTPUT_BUDGET_SOURCE_HEADER,
+  USAGE_COST_CURRENCY_HEADER,
   'x-claude-code-session-id',
   'x-claude-remote-container-id',
   'x-claude-remote-session-id',
@@ -890,6 +892,10 @@ async function handleAnthropicCompatible(
   }
 
   try {
+    // The local client sees a loopback URL. Only this proxy can assert the
+    // original endpoint's unit, including when upstream redirects the request.
+    const responseHeaders = stripHopByHopHeaders(upstream.headers)
+    responseHeaders.delete(USAGE_COST_CURRENCY_HEADER)
     if (!upstream.ok) {
       // Pass the upstream error body and headers through unchanged so the SDK
       // keeps error classification (authentication_error, rate_limit_error, …),
@@ -914,10 +920,12 @@ async function handleAnthropicCompatible(
       }
       return new Response(errBody, {
         status: upstream.status,
-        headers: stripHopByHopHeaders(upstream.headers),
+        headers: responseHeaders,
       })
     }
 
+    const costCurrency = usageCostCurrency(upstream.url || url)
+    if (costCurrency) responseHeaders.set(USAGE_COST_CURRENCY_HEADER, costCurrency)
     if (isStream) {
       if (!upstream.body) {
         if (traceContext) {
@@ -940,7 +948,6 @@ async function handleAnthropicCompatible(
       }
       // Keep SSE framing headers while passing through request/rate-limit
       // metadata from the upstream (request_id, ratelimit-*, custom headers).
-      const responseHeaders = stripHopByHopHeaders(upstream.headers)
       responseHeaders.set('Content-Type', 'text/event-stream')
       responseHeaders.set('Cache-Control', 'no-cache')
       responseHeaders.set('Connection', 'keep-alive')
@@ -990,7 +997,7 @@ async function handleAnthropicCompatible(
     }
     return new Response(responseBody, {
       status: upstream.status,
-      headers: stripHopByHopHeaders(upstream.headers),
+      headers: responseHeaders,
     })
   } catch (err) {
     // A body read failure closes the pending trace with the original call id
@@ -1192,6 +1199,7 @@ async function handleOpenaiChat(
     )
   }
 
+  const costCurrency = usageCostCurrency(upstream.url || url)
   if (isStream) {
     if (!upstream.body) {
       if (traceContext) {
@@ -1215,7 +1223,7 @@ async function handleOpenaiChat(
     const upstreamBody = withStreamIdleTimeout(upstream.body, networkSettings.aiRequestTimeoutMs)
     const observedBody = traceContext?.protocolTrace
       ? observeProtocolStream(upstreamBody, traceContext.protocolTrace) : upstreamBody
-    const converted = openaiChatStreamToAnthropic(observedBody, body.model)
+    const converted = openaiChatStreamToAnthropic(observedBody, body.model, costCurrency)
     const anthropicStream = azure ? redactCloudStreamErrors(converted, cloudErrorRedactor(apiKey, auth)) : converted
     const tracedStream = traceContext
       ? captureTraceStream(anthropicStream, async (bodySnapshot, error, protocolTraceEnd) => {
@@ -1251,7 +1259,7 @@ async function handleOpenaiChat(
   const policyError = getOpenAIPolicyError(responseBody)
   const anthropicResponse = policyError
     ? { type: 'error', error: { type: 'permission_error', ...policyError } }
-    : openaiChatToAnthropic(responseBody, body.model)
+    : openaiChatToAnthropic(responseBody, body.model, costCurrency)
   if (traceContext) {
     recordProxyTraceInBackground({
       callId: traceCallId,
@@ -1531,6 +1539,7 @@ async function handleOpenaiResponses(
     )
   }
 
+  const costCurrency = usageCostCurrency(upstream.url || url)
   if (isStream) {
     if (!upstream.body) {
       if (traceContext) {
@@ -1554,7 +1563,7 @@ async function handleOpenaiResponses(
     const upstreamBody = withStreamIdleTimeout(upstream.body, networkSettings.aiRequestTimeoutMs)
     const observedBody = traceContext?.protocolTrace
       ? observeProtocolStream(upstreamBody, traceContext.protocolTrace) : upstreamBody
-    const converted = openaiResponsesStreamToAnthropic(observedBody, body.model)
+    const converted = openaiResponsesStreamToAnthropic(observedBody, body.model, { costCurrency })
     const anthropicStream = azure ? redactCloudStreamErrors(converted, cloudErrorRedactor(apiKey, auth)) : converted
     const tracedStream = traceContext
       ? captureTraceStream(anthropicStream, async (bodySnapshot, error, protocolTraceEnd) => {
@@ -1590,7 +1599,7 @@ async function handleOpenaiResponses(
   const policyError = getOpenAIPolicyError(responseBody)
   const anthropicResponse = policyError
     ? { type: 'error', error: { type: 'permission_error', ...policyError } }
-    : openaiResponsesToAnthropic(responseBody, body.model)
+    : openaiResponsesToAnthropic(responseBody, body.model, { costCurrency })
   if (traceContext) {
     recordProxyTraceInBackground({
       callId: traceCallId,

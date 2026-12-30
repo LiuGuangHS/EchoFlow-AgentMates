@@ -357,7 +357,10 @@ async function getDefaultBranch(repoRoot: string): Promise<string | null> {
   return currentBranch || null
 }
 
-export async function getRepositoryContext(workDir: string): Promise<RepositoryContextResult> {
+export async function getRepositoryContext(
+  workDir: string,
+  { registerAccess = true }: { registerAccess?: boolean } = {},
+): Promise<RepositoryContextResult> {
   let absWorkDir: string
   let gitRoot: string | null | undefined
   let canonicalRoot: string | undefined
@@ -366,7 +369,7 @@ export async function getRepositoryContext(workDir: string): Promise<RepositoryC
     const project = await readProjectDirectory({ kind: 'project', path: absWorkDir })
     gitRoot = project.gitRoot
     canonicalRoot = project.root
-    registerCanonicalFilesystemAccessRoot(absWorkDir)
+    if (registerAccess) registerCanonicalFilesystemAccessRoot(absWorkDir)
   } catch (error) {
     return {
       state: 'missing_workdir',
@@ -400,7 +403,7 @@ export async function getRepositoryContext(workDir: string): Promise<RepositoryC
 
   try {
     const repoRoot = canonicalRoot ?? gitRoot
-    registerCanonicalFilesystemAccessRoot(repoRoot)
+    if (registerAccess) registerCanonicalFilesystemAccessRoot(repoRoot)
     const [branchResult, defaultBranch, statusResult, worktreeResult, headResult] = await Promise.all([
       runGit(gitRoot, ['branch', '--show-current']),
       getDefaultBranch(gitRoot),
@@ -944,7 +947,8 @@ export async function resolveSessionWorkspaceLaunch(
     return { workDir: absWorkDir }
   }
 
-  const context = await getRepositoryContext(absWorkDir)
+  // SessionService registers both roots after rechecking access at the write boundary.
+  const context = await getRepositoryContext(absWorkDir, { registerAccess: false })
   assertUsableContext(context)
 
   const branch = resolveBranch(context, options.branch)

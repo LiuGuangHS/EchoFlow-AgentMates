@@ -798,6 +798,9 @@ export function appendPendingUserMessage(
 
 /** 子 Agent 的实时轨迹另存一份（state.subagents），供运行中底单使用。 */
 export function chatReducer(state: ChatState, event: ServerEvent): ChatState {
+  if ((event.type === 'permission_resolved' || event.type === 'error') && event.permissionType === 'tool' &&
+      state.permissions.some(item => item.requestId === event.requestId && item.requestInstanceId !== event.requestInstanceId))
+    return state
   if (event.type === 'system_notification' && event.subtype.startsWith('task_')) {
     const data = record(event.data)
     const source = data?.session_id ?? data?.sessionId
@@ -1042,8 +1045,9 @@ function reduceChat(state: ChatState, event: ServerEvent): ChatState {
     }
     case 'permission_request': {
       // A later card refresh is not a rejection of the outstanding decision.
-      const waiting = state.permissions.some(item => item.requestId === event.requestId &&
-        item.requestInstanceId === event.requestInstanceId && item.submitting)
+      const previous = state.permissions.find(item => item.requestId === event.requestId)
+      if (previous?.requestInstanceId && !event.requestInstanceId) return state
+      const waiting = previous?.submitting && previous.requestInstanceId === event.requestInstanceId
       return {
         ...state,
         error: state.error?.permissionType === 'tool' && state.error.requestId === event.requestId &&

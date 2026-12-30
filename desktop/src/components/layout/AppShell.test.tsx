@@ -2,8 +2,12 @@ import { useEffect } from 'react'
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import '@testing-library/jest-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import * as apiClient from '@/api/client'
 import { providersApi } from '@/api/providers'
+import { endConnection } from '@/api/connectionLifetime'
 import { useUIStore } from '../../stores/uiStore'
+import { useExpertiseStore } from '../../stores/expertiseStore'
+import { useSessionCliRuntimeStore } from '../../stores/sessionCliRuntimeStore'
 import { useSessionStore } from '../../stores/sessionStore'
 import {
   hydrateProjectDisplayNames,
@@ -22,12 +26,14 @@ const mocks = vi.hoisted(() => ({
   },
   initializeDesktopServerUrl: vi.fn(),
   isTauriRuntime: false,
+  loopback: true,
   layout: 'desktop' as 'desktop' | 'phone' | 'tablet',
   mobileHandoff: 'unavailable' as 'checking' | 'leaving' | 'unavailable',
   mobileHandoffReady: [] as boolean[],
   mobileHandoffEligible: [] as boolean[],
   fetchAll: vi.fn(),
   restoreTabs: vi.fn(),
+  noteDraftInput: vi.fn(),
   connectToSession: vi.fn(),
   setActiveTab: vi.fn(),
   openTab: vi.fn(),
@@ -55,14 +61,17 @@ vi.mock('../../lib/desktopRuntime', () => ({
   initializeDesktopServerUrl: mocks.initializeDesktopServerUrl,
   isTauriRuntime: () => mocks.isTauriRuntime,
   isDesktopRuntime: () => mocks.isTauriRuntime,
+  isLoopbackServerUrl: () => mocks.loopback,
   isH5ConnectionRequiredError: (error: unknown) =>
     error instanceof Error && error.name === 'H5ConnectionRequiredError',
   readStoredH5Connection: () => ({ serverUrl: null, token: null }),
 }))
 
 vi.mock('../../stores/settingsStore', () => ({
-  useSettingsStore: (selector: (state: { fetchAll: typeof mocks.fetchAll }) => unknown) =>
-    selector({ fetchAll: mocks.fetchAll }),
+  useSettingsStore: Object.assign(
+    (selector: (state: { fetchAll: typeof mocks.fetchAll }) => unknown) => selector({ fetchAll: mocks.fetchAll }),
+    { setState: vi.fn() },
+  ),
 }))
 
 vi.mock('../mobile/mobileShellLayout', () => ({
@@ -102,6 +111,7 @@ vi.mock('../../stores/tabStore', () => {
   useTabStore.subscribe = vi.fn(() => vi.fn())
   useTabStore.getState = () => ({
     restoreTabs: mocks.restoreTabs,
+    noteDraftInput: mocks.noteDraftInput,
     activeTabId: mocks.tabState.activeTabId,
     tabs: mocks.tabState.tabs,
     openTab: mocks.openTab,
@@ -193,6 +203,7 @@ describe('AppShell boot flow', () => {
       hydrateProjectDisplayNames({}, Number.MAX_SAFE_INTEGER)
     })
     mocks.isTauriRuntime = false
+    mocks.loopback = true
     mocks.workspace = null
     mocks.layout = 'desktop'
     mocks.mobileHandoff = 'unavailable'
@@ -247,6 +258,53 @@ describe('AppShell boot flow', () => {
     window.history.pushState({}, '', '/')
   })
 
+  it('hydrates expertise from the shared preferences request and respects the default runtime', async () => {
+    mocks.isTauriRuntime = true
+    const expertise = { revision: 2, defaults: ['coding'], projects: {}, presets: [] }
+    mocks.getDesktopUiPreferences.mockResolvedValueOnce({ preferences: { expertise, pet: { enabled: false } } })
+    window.desktopHost = {
+      isDesktop: true,
+      runtime: { getClaudeCode: async () => ({ defaultRuntimeId: 'installed' }) },
+      window: { onNativeMenuNavigate: async () => vi.fn() },
+    } as any
+    const { unmount } = render(<AppShell />)
+    await screen.findByText('sidebar loaded')
+    expect(mocks.getDesktopUiPreferences).toHaveBeenCalledOnce()
+    expect(useExpertiseStore.getState().preferences).toEqual(expertise)
+    expect(useSessionCliRuntimeStore.getState().defaultRuntime).toBe('installed')
+    unmount()
+    expect(useExpertiseStore.getState().status).toBe('disabled')
+    expect(useSessionCliRuntimeStore.getState().defaultRuntime).toBeUndefined()
+  })
+
+  it('drops local expertise on disconnect and reloads defaults only on a local reconnect', async () => {
+    const expertise = { revision: 2, defaults: ['research'], projects: {}, presets: [] }
+    mocks.getDesktopUiPreferences.mockResolvedValueOnce({ preferences: { expertise, pet: { enabled: false } } })
+    render(<AppShell />)
+    await screen.findByText('sidebar loaded')
+    expect(useExpertiseStore.getState().preferences).toEqual(expertise)
+    mocks.loopback = false
+    act(() => endConnection())
+    expect(useExpertiseStore.getState().status).toBe('disabled')
+    expect(useExpertiseStore.getState().preferences).toBeUndefined()
+    expect(mocks.getDesktopUiPreferences).toHaveBeenCalledOnce()
+    mocks.loopback = true
+    const next = { ...expertise, defaults: ['writing'] }
+    mocks.getDesktopUiPreferences.mockResolvedValueOnce({ preferences: { expertise: next, pet: { enabled: false } } })
+    await act(async () => endConnection())
+    expect(useExpertiseStore.getState().preferences).toEqual(next)
+  })
+
+  it('excludes expertise on a remote connection even in a desktop window', async () => {
+    mocks.isTauriRuntime = true
+    mocks.loopback = false
+    const expertise = { revision: 2, defaults: ['coding'], projects: {}, presets: [] }
+    mocks.getDesktopUiPreferences.mockResolvedValueOnce({ preferences: { expertise, pet: { enabled: false } } })
+    render(<AppShell />)
+    await screen.findByText('sidebar loaded')
+    expect(useExpertiseStore.getState().status).toBe('disabled')
+  })
+
   it('renders the desktop chrome after server and settings bootstrap', async () => {
     render(<AppShell />)
 
@@ -256,6 +314,41 @@ describe('AppShell boot flow', () => {
     expect(screen.getByText('tabs loaded')).toBeInTheDocument()
     expect(screen.getByText('content loaded')).toBeInTheDocument()
     expect(screen.getByText('updates loaded')).toBeInTheDocument()
+
+    const content = screen.getByText('content loaded')
+    content.setAttribute('data-composer-editor', 'true')
+    fireEvent.input(content)
+    expect(mocks.noteDraftInput).not.toHaveBeenCalled()
+  })
+
+  it('shows a paired phone handoff only after restoring desktop tabs and waits for a click', async ({ onTestFinished }) => {
+    mocks.isTauriRuntime = true
+    let restored!: () => void
+    mocks.restoreTabs.mockImplementationOnce(() => new Promise<void>(resolve => { restored = resolve }))
+    const auth = vi.spyOn(apiClient, 'getAuthToken').mockReturnValue('fixture-desktop')
+    const pending = {
+      id: crypto.randomUUID(), hostId: crypto.randomUUID(), sessionId: crypto.randomUUID(),
+      target: { kind: 'session' }, expiresAt: Date.now() + 60_000,
+    }
+    const handoffRequests: string[] = []
+    vi.stubGlobal('fetch', async (url: string, options: RequestInit) => {
+      const path = new URL(url).pathname
+      if (path === '/api/scheduled-tasks') return Response.json({ tasks: [] })
+      handoffRequests.push(options.method + ' ' + path)
+      return Response.json({ pending })
+    })
+    onTestFinished(() => {
+      auth.mockRestore()
+      vi.unstubAllGlobals()
+    })
+    render(<AppShell />)
+    await waitFor(() => expect(mocks.restoreTabs).toHaveBeenCalled())
+    expect(handoffRequests).toEqual([])
+    await act(async () => restored())
+    expect(await screen.findByRole('button', { name: 'workspace.handoff.open' })).toBeVisible()
+    expect(handoffRequests).toEqual(['GET /api/workspace-handoff/inbox'])
+    expect(mocks.openTab).not.toHaveBeenCalled()
+    expect(mocks.connectToSession).not.toHaveBeenCalled()
   })
 
   it.each(['此手机', 'Studio'])('uses the desktop sidebar, tabs and draft router inside the Android workspace on %s', async name => {
@@ -286,6 +379,28 @@ describe('AppShell boot flow', () => {
     expect(mocks.workspace.navigate).toHaveBeenCalledWith('hosts')
     fireEvent.click(screen.getByRole('button', { name: 'sidebar.settings' }))
     expect(mocks.openTab).toHaveBeenCalledWith('__settings__', 'sidebar.settings', 'settings')
+  })
+
+  it('distinguishes input in the phone draft from other fields while restoring tabs', async () => {
+    mocks.layout = 'phone'
+    mocks.workspace = {
+      name: '此手机', navigate: vi.fn(), startup: vi.fn(), setBackEnabled: vi.fn(),
+      onNativeTarget: vi.fn(() => vi.fn()),
+      onNativeMenuNavigate: vi.fn(() => vi.fn()),
+    }
+    const { rerender } = render(<AppShell />)
+    const content = await screen.findByText('content loaded')
+    fireEvent.input(content)
+    expect(mocks.noteDraftInput).not.toHaveBeenCalled()
+
+    content.setAttribute('data-composer-editor', 'true')
+    const paragraph = content.appendChild(document.createElement('p'))
+    fireEvent.input(paragraph)
+    expect(mocks.noteDraftInput).toHaveBeenCalledOnce()
+    mocks.tabState.activeTabId = 'chat'
+    rerender(<AppShell />)
+    fireEvent.input(paragraph)
+    expect(mocks.noteDraftInput).toHaveBeenCalledOnce()
   })
 
   it('opens the original settings tab for native model and reasoning shortcuts', async () => {

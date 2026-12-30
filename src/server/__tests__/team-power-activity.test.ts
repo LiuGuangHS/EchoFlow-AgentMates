@@ -6,6 +6,7 @@ import type { ServerWebSocket } from 'bun'
 import { createQualityGateSandbox, type QualityGateSandbox } from '../../../scripts/quality-gate/sandbox.js'
 import { createOfflineTestEnvironment } from '../../../scripts/pr/test-environment.js'
 import type { TeamPlanRecord } from '../../shared/teamPlan.js'
+import type { ServerMessage } from '../ws/events.js'
 import type { WebSocketData } from '../ws/handler.js'
 
 let sandbox: QualityGateSandbox
@@ -51,10 +52,10 @@ async function waitFor(condition: () => boolean | Promise<boolean>, label: strin
   if (!(await condition())) throw new Error(`Timed out waiting for ${label}`)
 }
 
-async function getLiveStatus(includeTeamWorkers = false) {
+async function getLiveStatus(includeTeamWorkers?: boolean) {
   const { handleSessionsApi } = await import('../api/sessions.js')
   const url = new URL('http://127.0.0.1/api/sessions/live-status')
-  if (includeTeamWorkers) url.searchParams.set('includeTeamWorkers', '1')
+  if (includeTeamWorkers !== undefined) url.searchParams.set('includeTeamWorkers', includeTeamWorkers ? '1' : '0')
   const response = await handleSessionsApi(new Request(url), url, ['api', 'sessions', 'live-status'])
   expect(response.status).toBe(200)
   return (await response.json() as { sessions: Array<{ id: string; activityState: string }> }).sessions
@@ -74,18 +75,25 @@ async function startHarness(teamName = `Power.${crypto.randomUUID()}`) {
   resetTerminalShellEnvironmentCacheForTests()
   const { conversationService } = await import('../services/conversationService.js')
   const { ProviderService } = await import('../services/providerService.js')
+  const { sessionService } = await import('../services/sessionService.js')
+  const { teamService } = await import('../services/teamService.js')
   const runtime = await import('../services/teamPlanRuntime.js')
   const { handleWebSocket, getSessionChatActivityState, listMobileSessionActivity } = await import('../ws/handler.js')
-  const { writeTeamFileAsync, readTeamFile, getTeamDir } = await import('../../utils/swarm/teamHelpers.js')
+  const { writeTeamFileAsync, readTeamFile, getTeamDir, sanitizeName } = await import('../../utils/swarm/teamHelpers.js')
   const { beginTaskListLifecycle, withTaskListLifecycleLock, getCanonicalTeamTaskListId } = await import('../../utils/tasks.js')
 
   const requests: Array<{ prompt: string; reply: (text: string) => void }> = []
+  const leadPrompts: string[] = []
+  const leadReplies: (Response | Promise<Response>)[] = []
   const upstream = Bun.serve({
     hostname: '127.0.0.1',
     port: 0,
     async fetch(request) {
       const body = await request.json() as { agent: string; prompt: unknown }
-      if (body.agent !== 'reader') return new Response('Lead finished coordinating')
+      if (body.agent === 'lead') {
+        leadPrompts.push(JSON.stringify(body.prompt))
+        return leadReplies.shift() ?? new Response('Lead finished coordinating')
+      }
       const text = await new Promise<string>(reply => {
         requests.push({ prompt: JSON.stringify(body.prompt), reply })
       })
@@ -127,12 +135,15 @@ async function startHarness(teamName = `Power.${crypto.randomUUID()}`) {
   const planId = crypto.randomUUID()
   cleanupHarness = async () => {
     for (const request of requests) request.reply('fixture cleanup')
-    await runtime.stopTeamPlanRuntime(planId)
-    await conversationService.stopAllSessionsAndWait(1_000)
-    ProviderService.setServerPort(oldPort)
-    bridge.stop(true)
-    upstream.stop(true)
-    resetTerminalShellEnvironmentCacheForTests()
+    try {
+      await runtime.stopTeamPlanRuntime(planId)
+        .finally(() => conversationService.stopAllSessionsAndWait(1_000))
+      expect(conversationService.getProcessIds()).toEqual([])
+    } finally {
+      ProviderService.setServerPort(oldPort)
+      resetTerminalShellEnvironmentCacheForTests()
+      await Promise.all([bridge.stop(true), upstream.stop(true)])
+    }
   }
 
   const provider = await new ProviderService().addProvider({
@@ -150,14 +161,23 @@ async function startHarness(teamName = `Power.${crypto.randomUUID()}`) {
     providerId: provider.id, model: 'cheap',
   })
   const parentPid = conversationService.getProcessIds()[0]!
-  handleWebSocket.open({
+  // Foreground turns must not issue an unrelated title-generation request.
+  spyOn(sessionService, 'getCustomTitle').mockResolvedValue('Fixture team')
+  const leadFrames: ServerMessage[] = []
+  const client = {
     data: {
       sessionId: parentId, channel: 'client', clientKind: 'full', sdkToken: null,
       connectedAt: Date.now(), serverHost: '127.0.0.1', serverPort: bridge.port!,
     },
-    send() {},
+    send(payload: string) {
+      const frame: ServerMessage = JSON.parse(payload)
+      if (frame.type === 'api_retry' || frame.type === 'error' || frame.type === 'message_complete') {
+        leadFrames.push(frame)
+      }
+    },
     close() {},
-  } as unknown as ServerWebSocket<WebSocketData>)
+  } as unknown as ServerWebSocket<WebSocketData>
+  handleWebSocket.open(client)
 
   const member = {
     id: 'reader', name: 'reader', agentType: 'research', prompt: 'Inspect the fixture',
@@ -184,14 +204,37 @@ async function startHarness(teamName = `Power.${crypto.randomUUID()}`) {
   await waitFor(() => requests.length === 1 && states.get(workerId) === 'running' && states.get(parentId) === 'idle', 'running worker after lead idle')
   return {
     conversationService, runtime, parentId, parentPid, planId, workerId, requests, states, teamName,
+    leadPrompts, leadFrames,
+    sendLeadTurn(content: string, ...replies: (Response | Promise<Response>)[]) {
+      leadFrames.length = 0
+      leadReplies.push(...replies)
+      handleWebSocket.message(client, JSON.stringify({ type: 'user_message', content }))
+    },
+    async waitForLeadResult() {
+      await waitFor(() => leadFrames.some(frame => frame.type === 'message_complete')
+        && states.get(parentId) === 'idle', 'lead result and subsequent SDK idle')
+    },
+    async stop() {
+      handleWebSocket.message(client, JSON.stringify({ type: 'stop_generation' }))
+      await conversationService.waitForTeamWorkersStopped(parentId)
+    },
     member: () => readTeamFile(teamName)?.members.find(entry => entry.sessionId === workerId),
-    async expectWorkingTeam() {
+    async workerDetail() {
+      const team = await teamService.getTeam(sanitizeName(teamName))
+      return team.members.find(entry => entry.sessionId === workerId)
+    },
+    async expectWorkingTeam(leadState: 'idle' | 'failed' | 'running' = 'idle') {
       expect((await getPowerSnapshot()).busy).toBe(true)
       expect(runtime.hasActiveTeamWorkForParent(parentId)).toBe(true)
-      expect(getSessionChatActivityState(parentId)).toBe('idle')
-      expect(await getLiveStatus()).toEqual([])
-      expect(listMobileSessionActivity()).toContainEqual(expect.objectContaining({ id: parentId, activityState: 'idle' }))
-      expect(await getLiveStatus(true)).toEqual([{ id: parentId, activityState: 'running' }])
+      expect(getSessionChatActivityState(parentId)).toBe(leadState)
+      const runningLead = [{ id: parentId, activityState: 'running' }]
+      const visible = leadState === 'running' ? runningLead : []
+      expect(await getLiveStatus()).toEqual(visible)
+      expect(await getLiveStatus(false)).toEqual(visible)
+      expect(await getLiveStatus(true)).toEqual(runningLead)
+      const mobile = listMobileSessionActivity()
+      expect(mobile).toContainEqual(expect.objectContaining({ id: parentId, activityState: leadState }))
+      expect(mobile.some(row => row.id === workerId)).toBe(false)
     },
   }
 }
@@ -408,6 +451,7 @@ test('real worker permissions retain waiting priority in both power and default 
   await waitFor(() => h.conversationService.getPendingPermissionRequests(h.parentId).length === 1, 'worker permission to reach the lead')
   expect(h.runtime.hasActiveTeamWorkForParent(h.parentId)).toBe(true)
   expect(await getLiveStatus()).toEqual([{ id: h.parentId, activityState: 'waiting' }])
+  expect(await getLiveStatus(false)).toEqual([{ id: h.parentId, activityState: 'waiting' }])
   expect(await getLiveStatus(true)).toEqual([
     { id: h.parentId, activityState: 'waiting' },
     { id: h.workerId, activityState: 'waiting' },
@@ -415,6 +459,7 @@ test('real worker permissions retain waiting priority in both power and default 
 
   expect(h.conversationService.respondToPermission(h.parentId, 'fixture-permission', true)).toBe(true)
   await waitFor(() => !h.runtime.hasActiveTeamWorkForParent(h.parentId) && h.states.get(h.workerId) === 'idle', 'permission turn to finish')
+  expect(await getLiveStatus()).toEqual([])
   expect(await getLiveStatus(true)).toEqual([])
 }, 20_000)
 
@@ -441,6 +486,95 @@ test('power keeps ownership while a removed team launch is still stopping its wo
   const stopped = await getPowerSnapshot()
   expect(stopped.busy).toBe(false)
   expect(stopped.completionSequence).toBe(initial.completionSequence)
+}, 20_000)
+
+test('a successful lead retry completes once while the original member keeps working', async () => {
+  const h = await startHarness()
+  const initial = await getPowerSnapshot()
+  const launchPrompts = h.leadPrompts.length
+  h.sendLeadTurn('Check progress', new Response('FIXTURE_RETRY', { status: 429 }), new Response('Still working'))
+  await h.waitForLeadResult()
+  expect(h.leadFrames.map(frame => frame.type)).toEqual(['api_retry', 'message_complete'])
+  expect(h.leadPrompts.slice(launchPrompts)).toEqual([
+    expect.stringContaining('Check progress'), expect.stringContaining('Check progress'),
+  ])
+  await h.expectWorkingTeam()
+  expect(h.requests).toHaveLength(1)
+  expect(await h.workerDetail()).toMatchObject({ status: 'running', activity: 'active' })
+  expect((await getPowerSnapshot()).completionSequence).toBe(initial.completionSequence + 1)
+}, 20_000)
+
+test.each([
+  ['429', 'API Error: Request rejected (429) · Too many requests', 429],
+  ['timeout', 'Request timed out', null],
+  ['network', 'API Error: Connection error: ECONNRESET', null],
+] as const)('lead API failure (%s) keeps the original worker active through retry and recovery', async (_kind, message, status) => {
+  const h = await startHarness()
+  const { readMailbox, isIdleNotification } = await import('../../utils/teammateMailbox.js')
+  const { TEAM_LEAD_NAME } = await import('../../utils/swarm/constants.js')
+  const processes = h.conversationService.getProcessIds()
+  expect(processes).toHaveLength(2)
+  expect(processes).toContain(h.parentPid)
+  const member = { agentId: h.member()!.agentId, sessionId: h.workerId }
+  const launchPrompts = h.leadPrompts.length
+  const initial = await getPowerSnapshot()
+
+  // Hold the retry at the local upstream until both activity projections have been read.
+  const retry = Promise.withResolvers<Response>()
+  const responseInit = { status: status ?? 200 }
+  h.sendLeadTurn('Check review progress', new Response('FIXTURE_RETRY', responseInit), retry.promise)
+  try {
+    await waitFor(() => h.leadFrames.length > 0, 'lead retry frame')
+    expect(h.leadFrames).toMatchObject([{
+      type: 'api_retry', attempt: 1, maxRetries: 1,
+      errorStatus: status, errorType: status === 429 ? 'rate_limit' : 'connection_error',
+    }])
+    await h.expectWorkingTeam('running')
+    expect(h.member()).toMatchObject({ ...member, isActive: true })
+  } finally {
+    retry.resolve(new Response(`FIXTURE_ERROR:${message}`, responseInit))
+  }
+  await h.waitForLeadResult()
+  expect(h.leadFrames.map(frame => frame.type)).toEqual(['api_retry', 'error', 'message_complete'])
+  expect(h.leadFrames[1]).toMatchObject({ code: status === 429 ? 'rate_limit' : 'unknown', message })
+  await h.expectWorkingTeam('failed')
+  expect((await getPowerSnapshot()).completionSequence).toBe(initial.completionSequence)
+  expect(h.conversationService.getProcessIds()).toEqual(processes)
+  expect(h.conversationService.hasSession(h.workerId)).toBe(true)
+  expect(h.states.get(h.workerId)).toBe('running')
+  expect(h.member()).toMatchObject({ ...member, isActive: true })
+  expect(await h.workerDetail()).toMatchObject({ ...member, status: 'running', activity: 'active' })
+  expect(h.member()?.autoRetry).toBeUndefined()
+
+  h.sendLeadTurn('Continue coordinating')
+  await h.waitForLeadResult()
+  expect(h.leadFrames.map(frame => frame.type)).toEqual(['message_complete'])
+  await h.expectWorkingTeam()
+  expect(h.conversationService.getProcessIds()).toEqual(processes)
+  expect(h.member()).toMatchObject({ ...member, isActive: true })
+  const recovered = await getPowerSnapshot()
+  expect(recovered.completionSequence).toBe(initial.completionSequence + 1)
+
+  h.requests[0]!.reply('Original review complete')
+  await waitFor(() => h.states.get(h.workerId) === 'idle' && !h.runtime.hasActiveTeamWorkForParent(h.parentId),
+    'original worker to finish and publish its result')
+  expect(h.leadPrompts.slice(launchPrompts)).toEqual([
+    expect.stringContaining('Check review progress'),
+    expect.stringContaining('Check review progress'),
+    expect.stringContaining('Continue coordinating'),
+  ])
+  expect(h.requests).toHaveLength(1)
+  expect(h.conversationService.getProcessIds()).toEqual(processes)
+  expect(h.member()).toMatchObject({ ...member, isActive: false })
+  expect(await h.workerDetail()).toMatchObject({ ...member, status: 'idle', activity: 'idle' })
+  const reports = (await readMailbox(TEAM_LEAD_NAME, h.teamName))
+    .filter(item => item.from === 'reader')
+    .map(item => isIdleNotification(item.text))
+  expect(reports).toHaveLength(1)
+  expect(reports[0]).toMatchObject({ idleReason: 'available', result: 'Original review complete' })
+  expect(await getLiveStatus()).toEqual([])
+  expect(await getLiveStatus(true)).toEqual([])
+  expect(await getPowerSnapshot()).toMatchObject({ busy: false, completionSequence: recovered.completionSequence + 1 })
 }, 20_000)
 
 test.each(['completes', 'is stopped'] as const)('power retains real team work after the lead exits until its worker %s', async ending => {
@@ -470,25 +604,33 @@ test.each(['completes', 'is stopped'] as const)('power retains real team work af
   expect(await getLiveStatus()).toEqual([])
 }, 20_000)
 
-test.each(['running', 'retry backoff'] as const)('Stop clears prevent-sleep activity during real worker %s', async phase => {
+test.each(['running', 'retry backoff', 'running after lead failure'] as const)('Stop clears prevent-sleep activity during real worker %s', async phase => {
   const { setTeamRuntimeTimingForTests } = await import('../services/teamPlanRuntime.js')
   setTeamRuntimeTimingForTests({ autoContinueDelaysMs: [500] })
   const h = await startHarness()
   if (phase === 'retry backoff') {
     h.requests[0]!.reply('FIXTURE_ERROR:API Error: 502 Bad Gateway')
     await waitFor(() => h.member()?.autoRetry !== undefined && h.member()?.isActive === false && h.states.get(h.workerId) === 'idle', 'retry backoff before Stop')
+  } else if (phase === 'running after lead failure') {
+    h.sendLeadTurn('Check review progress', new Response('FIXTURE_ERROR:Request timed out'))
+    await h.waitForLeadResult()
   }
-  await h.expectWorkingTeam()
+  await h.expectWorkingTeam(phase === 'running after lead failure' ? 'failed' : 'idle')
+  const beforeStop = await getPowerSnapshot()
 
-  h.conversationService.sendInterrupt(h.parentId)
-  await h.conversationService.waitForTeamWorkersStopped(h.parentId)
+  await h.stop()
   expect(h.runtime.hasActiveTeamWorkForParent(h.parentId)).toBe(false)
   expect(h.conversationService.hasSession(h.workerId)).toBe(false)
+  expect(h.conversationService.getProcessIds()).toEqual([h.parentPid])
+  expect(h.member()).toMatchObject({ isActive: false, terminated: true })
+  expect(await h.workerDetail()).toMatchObject({ status: 'idle', activity: 'stopped' })
+  expect(await getPowerSnapshot()).toMatchObject({ busy: false, completionSequence: beforeStop.completionSequence })
   expect(await getLiveStatus(true)).toEqual([])
   expect(await getLiveStatus()).toEqual([])
   if (phase === 'retry backoff') {
     await new Promise(resolve => setTimeout(resolve, 600))
     expect(h.requests).toHaveLength(1)
     expect(await getLiveStatus(true)).toEqual([])
+    expect((await getPowerSnapshot()).busy).toBe(false)
   }
 }, 20_000)

@@ -14,6 +14,7 @@ const originalRangeGetBoundingClientRect = Object.getOwnPropertyDescriptor(Range
 
 const mocks = vi.hoisted(() => ({
   createSession: vi.fn(),
+  discardPlaceholder: vi.fn(async (_id: string) => undefined),
   appendPrompt: vi.fn(async () => ({ ok: true })),
   optimizeDraft: vi.fn(),
   listSessions: vi.fn(),
@@ -41,7 +42,7 @@ const mocks = vi.hoisted(() => ({
   webviewDragHandlers: [] as Array<(event: { payload: unknown }) => void>,
   webviewUnlisten: vi.fn(),
   isMobile: false,
-  workspace: null as { projectRoot?: string } | null,
+  workspace: null as PhoneWorkspace | null,
   usePhoneSocket: false,
   isTauriRuntime: false,
   voiceSupported: vi.fn(() => false),
@@ -73,6 +74,7 @@ vi.mock('../api/client', async (importOriginal) => ({
 vi.mock('../api/sessions', () => ({
   sessionsApi: {
     create: mocks.createSession,
+    discardPlaceholder: mocks.discardPlaceholder,
     appendPrompt: mocks.appendPrompt,
     optimizeDraft: mocks.optimizeDraft,
     list: mocks.listSessions,
@@ -147,8 +149,9 @@ vi.mock('../api/websocket', async importOriginal => {
     isConnected: () => true,
     waitForInitialOpen: mocks.firstOpen,
     isSynchronized: mocks.synchronized,
+    getDisconnectSignal: () => true,
     onConnectionState: vi.fn((_sessionId: string, handler: (state: string) => void) => {
-      handler('connecting')
+      handler(mocks.workspace ? 'connected' : 'connecting')
       return () => {}
     }),
     onMessage: mocks.wsOnMessage,
@@ -489,6 +492,37 @@ describe('EmptySession', () => {
     expect(mocks.createSession).not.toHaveBeenCalled()
   })
 
+  it('marks a restored Android draft as edited on Run while tab restoration is pending', async () => {
+    const workspace = phoneDrafts('/projects')
+    const a = '/projects/A'
+    workspace.saveNewDraft({ input: 'check this', workDir: a, attachments: [], mentions: [], team: false }, a)
+    const noteDraftInput = vi.fn(useTabStore.getState().noteDraftInput)
+    useTabStore.setState({
+      noteDraftInput,
+      pendingRestore: {
+        workspace, initialDraft: workspace.newDraft,
+        openTabs: [{ sessionId: 'other', title: 'Other' }], activeTabId: 'other',
+      },
+    })
+    render(<ContentRouter />)
+    expect(getComposerText()).toBe('check this')
+    expect(noteDraftInput).not.toHaveBeenCalled()
+    expect(useTabStore.getState().pendingRestore?.draftEdited).not.toBe(true)
+
+    let finish!: () => void
+    mocks.createSession.mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve({ sessionId: 'draft-session' })
+    }))
+    fireEvent.click(screen.getByRole('button', { name: 'Run' }))
+    await waitFor(() => expect(finish).toBeTypeOf('function'))
+    const pending = useTabStore.getState().pendingRestore
+    await act(async () => finish())
+    expect(noteDraftInput).toHaveBeenCalledOnce()
+    expect(noteDraftInput).toHaveBeenCalledBefore(mocks.createSession)
+    expect(pending?.draftEdited).toBe(true)
+    expect(mocks.wsSend).toHaveBeenCalledWith('draft-session', expect.objectContaining({ content: 'check this' }))
+  })
+
   it('keeps Android origin A when changing its send target to B, including on cold restore and send', async () => {
     const workspace = phoneDrafts('/projects')
     mocks.createSession.mockResolvedValueOnce({ sessionId: 'redirected-project' })
@@ -662,7 +696,7 @@ describe('EmptySession', () => {
   })
 
   it('filters phone command results without replacing a blocked command with a similar project command on Enter', async () => {
-    mocks.workspace = { projectRoot: '/app/project' }
+    mocks.workspace = Object.assign(new PhoneWorkspace({ postMessage: vi.fn() }), { projectRoot: '/app/project' })
     mocks.draftCommands.mockResolvedValue({ commands: [
       { name: 'doctor', description: 'Desktop diagnostics', kind: 'command' },
       { name: 'doctor-notes', description: 'Check notes', kind: 'command', source: 'project' },
@@ -686,7 +720,7 @@ describe('EmptySession', () => {
   })
 
   it('lists only reachable phone commands in draft help and keeps the model picker usable', async () => {
-    mocks.workspace = {}
+    mocks.workspace = new PhoneWorkspace({ postMessage: vi.fn() })
     render(<EmptySession />)
     const run = screen.getByRole('button', { name: 'Run' })
     setComposerText('/help')
@@ -710,7 +744,7 @@ describe('EmptySession', () => {
     { local: false, deleted: true, explicit: true },
   ])('keeps a stale Android draft until the user chooses its provider again (%j)', async ({ local, deleted, explicit }) => {
     mocks.isMobile = true
-    mocks.workspace = local ? { projectRoot: '/app/project' } : {}
+    phoneDrafts(local ? '/app/project' : undefined)
     const sessionId = `reselected-${local}-${deleted}-${explicit}`
     mocks.createSession.mockResolvedValue({ sessionId })
     const old = { ...phoneProvider, id: 'old', name: 'Old', hasApiKey: false, apiFormat: 'openai_chat' as const }
@@ -783,6 +817,317 @@ describe('EmptySession', () => {
     expect(workspace.getSessionDraft('restored-draft')).toBeUndefined()
     expect(workspace.getPendingFirstDraft('restored-draft')?.attachments[0]?.name).toBe('guide.md')
     expect(post.mock.invocationCallOrder.at(-1)).toBeLessThan(mocks.wsSend.mock.invocationCallOrder.at(-1)!)
+  })
+
+  describe('durable Android creation', () => {
+    const origin = '/projects/A'
+    const sessionId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
+    const run = () => act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Run' })) })
+    const sent = () => mocks.wsSend.mock.calls.filter(([, frame]) => frame.type === 'user_message')
+
+    function deferred<T>() {
+      let resolve!: (value: T) => void
+      const promise = new Promise<T>(done => { resolve = done })
+      return { promise, resolve }
+    }
+
+    async function start() {
+      const workspace = phoneDrafts('/projects')
+      workspace.connected = true
+      workspace.durableDrafts = true
+      const flush = vi.spyOn(workspace, 'flushDrafts').mockResolvedValue(true)
+      mocks.createSession.mockResolvedValue({ sessionId })
+      await openDraft(origin)
+      let view!: ReturnType<typeof render>
+      await act(async () => { view = render(<ContentRouter />) })
+      setComposerText('create once')
+      return { workspace, flush, view }
+    }
+
+    afterEach(() => {
+      mocks.createSession.mockReset()
+    })
+
+    it('gates create and the first frame on their own native acknowledgements', async () => {
+      const messages: WorkspaceRequest[] = []
+      const workspace = new PhoneWorkspace({ postMessage: data => messages.push(JSON.parse(data)) })
+      const receive = (event: WorkspaceEvent) => window.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(event) }))
+      const ready = workspace.start()
+      onTestFinished(() => { window.dispatchEvent(new Event('pagehide')) })
+      receive({
+        type: 'welcome', name: 'Fixture', durableDrafts: true, projectRoot: '/projects', activeDraft: origin,
+        drafts: { [origin]: {
+          composer: JSON.stringify({ input: 'first frame', workDir: origin, team: false }),
+          attachments: JSON.stringify([{ id: 'note', type: 'file', name: 'a.md', data: 'data:text/plain;base64,YQ==' }]),
+        } },
+      })
+      await ready
+      mocks.workspace = workspace
+      mocks.createSession.mockResolvedValue({ sessionId })
+      useProviderStore.setState({ providers: [phoneProvider], activeId: phoneProvider.id, hasLoadedProviders: true })
+      await act(async () => { render(<ContentRouter />) })
+      await run()
+      await run()
+      const requests = () => messages.filter(message => message.type === 'flushDrafts')
+      expect(requests()).toHaveLength(1)
+      const requestId = workspace.getProjectDraft(origin)?.pendingCreationId
+      expect(requestId).toBeTruthy()
+      expect(mocks.createSession).not.toHaveBeenCalled()
+      const ack = (id: number) => act(async () => { receive({ type: 'response', id, status: 204 }) })
+      await ack(requests()[0]!.id)
+      expect(mocks.createSession).toHaveBeenCalledExactlyOnceWith({ requestId, permissionMode: 'default', workDir: origin })
+      expect(requests()).toHaveLength(2)
+      expect(messages).toContainEqual(expect.objectContaining({ type: 'sessionDraft', sessionId, fromProject: origin }))
+      await ack(requests()[0]!.id)
+      expect(sent()).toEqual([])
+      await ack(requests()[1]!.id)
+      expect(sent()).toEqual([[sessionId, expect.objectContaining({
+        content: 'first frame', attachments: [expect.objectContaining({ name: 'a.md' })],
+      })]])
+      expect(workspace.getPendingFirstDraft(sessionId)?.input).toBe('first frame')
+    })
+
+    it('saves a receipt key before creating and recovers only on a fresh click after remount', async () => {
+      const { workspace, flush, view } = await start()
+      const writing = deferred<boolean>()
+      flush.mockReturnValueOnce(writing.promise)
+      mocks.createSession.mockRejectedValueOnce(new Error('reply lost'))
+      await run()
+      expect(flush).toHaveBeenCalledOnce()
+      expect(mocks.createSession).not.toHaveBeenCalled()
+      const requestId = workspace.getProjectDraft(origin)?.pendingCreationId
+      expect(requestId).toMatch(/^[0-9a-f-]{36}$/i)
+      expect(screen.getByRole('button', { name: 'Run' })).toBeDisabled()
+      await act(async () => writing.resolve(true))
+      const body = { workDir: origin, permissionMode: 'default', requestId }
+      expect(mocks.createSession).toHaveBeenCalledExactlyOnceWith(body)
+      expect(sent()).toEqual([])
+      expect(getComposerText()).toBe('create once')
+      view.unmount()
+      await act(async () => { render(<ContentRouter />) })
+      setComposerText('revised after reconnect')
+      expect(mocks.createSession).toHaveBeenCalledOnce()
+      await run()
+      expect(mocks.createSession).toHaveBeenLastCalledWith({ ...body, recoverOnly: true })
+      expect(sent()).toEqual([[sessionId, expect.objectContaining({ content: 'revised after reconnect' })]])
+      expect(workspace.getProjectDraft(origin)).toBeUndefined()
+      expect(workspace.getPendingFirstDraft(sessionId)).not.toHaveProperty('pendingCreationId')
+    })
+
+    it('keeps an uncommitted draft editable without creating or recovering a request never sent', async () => {
+      const { flush, workspace } = await start()
+      flush.mockResolvedValueOnce(false)
+      await run()
+      expect(mocks.createSession).not.toHaveBeenCalled()
+      expect(useUIStore.getState().toasts.at(-1)?.message).toContain('storage')
+      expect(workspace.getProjectDraft(origin)?.pendingCreationId).toBeUndefined()
+      await run()
+      expect(mocks.createSession).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ requestId: expect.any(String) }))
+      expect(mocks.createSession.mock.calls[0]![0]).not.toHaveProperty('recoverOnly')
+      expect(sent()).toHaveLength(1)
+    })
+
+    it.each([404, 405, 409])('asks before a new creation when the original receipt cannot be recovered (%s)', async status => {
+      const { workspace } = await start()
+      mocks.createSession.mockRejectedValueOnce(new Error('connection lost'))
+        .mockRejectedValueOnce(new ApiError(status, null))
+        .mockRejectedValueOnce(new ApiError(status, null))
+      await run()
+      const original = mocks.createSession.mock.calls[0]![0]
+      await run()
+      expect(mocks.createSession).toHaveBeenLastCalledWith({ ...original, recoverOnly: true })
+      expect(sent()).toEqual([])
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Keep editing' })) })
+      expect(workspace.getProjectDraft(origin)?.pendingCreationId).toBe(original.requestId)
+      expect(getComposerText()).toBe('create once')
+      await run()
+      expect(mocks.createSession).toHaveBeenCalledTimes(3)
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Create a new session' })) })
+      expect(mocks.createSession).toHaveBeenCalledTimes(4)
+      expect(mocks.createSession.mock.calls[3]![0]).toEqual({
+        workDir: origin, permissionMode: 'default', requestId: expect.any(String),
+      })
+      expect(mocks.createSession.mock.calls[3]![0].requestId).not.toBe(original.requestId)
+      expect(sent()).toHaveLength(1)
+    })
+
+    it('leaves a recovery with its original project when the editor changes during confirmation', async () => {
+      const { workspace } = await start()
+      mocks.createSession.mockRejectedValueOnce(new Error('connection lost'))
+        .mockRejectedValueOnce(new ApiError(409, null))
+      await run()
+      await run()
+      expect(screen.getByRole('button', { name: 'Keep editing' })).toBeVisible()
+      await openDraft('/projects/B')
+      setComposerText('other project')
+      expect(screen.queryByRole('button', { name: 'Keep editing' })).toBeNull()
+      expect(mocks.createSession).toHaveBeenCalledTimes(2)
+      expect(sent()).toEqual([])
+      expect(workspace.getProjectDraft(origin)?.input).toBe('create once')
+      expect(workspace.newDraft?.input).toBe('other project')
+    })
+
+    it.each(['host', 'connection', 'editor'] as const)('ignores a delayed storage acknowledgement after changing the %s', async change => {
+      const { flush, workspace } = await start()
+      const otherHost = new PhoneWorkspace({ postMessage: vi.fn() })
+      const writing = deferred<boolean>()
+      flush.mockReturnValueOnce(writing.promise)
+      await run()
+      expect(mocks.createSession).not.toHaveBeenCalled()
+      if (change === 'host') mocks.workspace = otherHost
+      if (change === 'connection') await act(async () => endConnection())
+      if (change === 'editor') setComposerText('newer draft')
+      await act(async () => writing.resolve(true))
+      expect(mocks.createSession).not.toHaveBeenCalled()
+      expect(sent()).toEqual([])
+      expect(workspace.getProjectDraft(origin)?.input).toBe(change === 'editor' ? 'newer draft' : 'create once')
+      if (change === 'editor') expect(workspace.getProjectDraft(origin)?.pendingCreationId).toBeUndefined()
+      expect(otherHost.getProjectDraft(origin)).toBeUndefined()
+    })
+
+    it('keeps the original lookup key if an edit cancels the replacement before its POST', async () => {
+      const { workspace, flush } = await start()
+      mocks.createSession.mockRejectedValueOnce(new Error('reply lost'))
+        .mockRejectedValueOnce(new ApiError(409, null))
+      await run()
+      const previous = workspace.getProjectDraft(origin)?.pendingCreationId
+      await run()
+      const writing = deferred<boolean>()
+      flush.mockReturnValueOnce(writing.promise)
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Create a new session' })) })
+      setComposerText('another edit')
+      await act(async () => writing.resolve(true))
+      expect(mocks.createSession).toHaveBeenCalledTimes(2)
+      expect(workspace.getProjectDraft(origin)).toMatchObject({ input: 'another edit', pendingCreationId: previous })
+      expect(sent()).toEqual([])
+    })
+
+    it('does not replay a recovered creation over an unconfirmed first turn in the same session', async () => {
+      const { workspace } = await start()
+      mocks.createSession.mockRejectedValueOnce(new Error('connection lost'))
+      await run()
+      const original = mocks.createSession.mock.calls[0]![0]
+      const pending = workspace.markFirstDraftPending(sessionId, { input: 'earlier', attachments: [] }, 'earlier')
+      await run()
+      expect(mocks.createSession).toHaveBeenCalledTimes(2)
+      expect(mocks.createSession).toHaveBeenLastCalledWith({ ...original, recoverOnly: true })
+      expect(sent()).toEqual([])
+      expect(workspace.getPendingFirstDraft(sessionId)).toBe(pending)
+      expect(workspace.getProjectDraft(origin)?.input).toBe('create once')
+      expect(mocks.discardPlaceholder).not.toHaveBeenCalled()
+    })
+
+    it.each(['saved', 'quota', 'offline', 'host'] as const)('awaits the session handoff before sending (%s)', async outcome => {
+      const { flush, workspace } = await start()
+      const handedOff = deferred<boolean>()
+      flush.mockResolvedValueOnce(true).mockReturnValueOnce(handedOff.promise)
+      await run()
+      expect(flush).toHaveBeenCalledTimes(2)
+      expect(workspace.getPendingFirstDraft(sessionId)?.input).toBe('create once')
+      expect(workspace.getProjectDraft(origin)).toBeUndefined()
+      expect(sent()).toEqual([])
+      if (outcome === 'offline') window.dispatchEvent(new Event('offline'))
+      const newHost = new PhoneWorkspace({ postMessage: vi.fn() })
+      if (outcome === 'host') mocks.workspace = newHost
+      await act(async () => handedOff.resolve(outcome !== 'quota'))
+      expect(mocks.createSession).toHaveBeenCalledOnce()
+      expect(sent()).toHaveLength(outcome === 'saved' ? 1 : 0)
+      if (outcome === 'host') {
+        expect(useTabStore.getState().activeTabId).toBeNull()
+        expect(newHost.hasSessionDraft(sessionId)).toBe(false)
+        expect(newHost.newDraft).toBeUndefined()
+        return
+      }
+      expect(useTabStore.getState().activeTabId).toBe(sessionId)
+      expect(useChatStore.getState().sessions[sessionId]?.isPreparingTurn).toBe(false)
+      if (outcome !== 'saved') {
+        expect(workspace.getSessionDraft(sessionId)).toMatchObject({ input: 'create once', retryFirstSend: true })
+        if (outcome === 'quota') expect(useUIStore.getState().toasts.at(-1)?.message).toContain('storage')
+      }
+    })
+
+    it.each(['permission', 'tab', 'typing'] as const)('retains the editor on a %s change during the first handshake', async change => {
+      const { workspace } = await start()
+      const opened = deferred<boolean>()
+      mocks.firstOpen.mockReturnValueOnce(opened.promise)
+      await run()
+      expect(workspace.getPendingFirstDraft(sessionId)?.input).toBe('create once')
+      if (change === 'permission') act(() => useSettingsStore.setState({ permissionMode: 'bypassPermissions' }))
+      if (change === 'tab') act(() => useTabStore.getState().openTab('other', 'Other'))
+      if (change === 'typing') setComposerText('revised')
+      await act(async () => opened.resolve(true))
+      expect(sent()).toEqual([])
+      expect(useTabStore.getState().activeTabId).toBe(change === 'tab' ? 'other' : null)
+      expect(workspace.hasSessionDraft(sessionId)).toBe(false)
+      expect(workspace.getProjectDraft(origin)?.input).toBe(change === 'typing' ? 'revised' : 'create once')
+      expect(workspace.getProjectDraft(origin)?.pendingCreationId).toBeUndefined()
+      expect(mocks.discardPlaceholder).toHaveBeenCalledExactlyOnceWith(sessionId)
+    })
+
+    it('retains both projects when the original socket opens after switching drafts', async () => {
+      const { workspace } = await start()
+      const opened = deferred<boolean>()
+      mocks.firstOpen.mockReturnValueOnce(opened.promise)
+      await run()
+      await openDraft('/projects/B')
+      setComposerText('other project')
+      await act(async () => opened.resolve(true))
+      expect(sent()).toEqual([])
+      expect(useTabStore.getState().activeTabId).toBeNull()
+      expect(workspace.newDraft?.input).toBe('other project')
+      expect(workspace.getSessionDraft(sessionId)).toMatchObject({ input: 'create once', retryFirstSend: true })
+      expect(mocks.discardPlaceholder).not.toHaveBeenCalled()
+    })
+
+    it('does not dispatch into a different host selected while the session tab opens', async () => {
+      const { workspace } = await start()
+      const replacement = new PhoneWorkspace({ postMessage: vi.fn() })
+      const unsubscribe = useTabStore.subscribe(state => {
+        if (state.activeTabId === sessionId) mocks.workspace = replacement
+      })
+      onTestFinished(unsubscribe)
+      await run()
+      expect(mocks.workspace).toBe(replacement)
+      expect(sent()).toEqual([])
+      expect(workspace.getPendingFirstDraft(sessionId)?.input).toBe('create once')
+      expect(replacement.hasSessionDraft(sessionId)).toBe(false)
+    })
+
+    it('ignores an acknowledgement for a first-turn snapshot that has already been replaced', async () => {
+      const { workspace, flush } = await start()
+      const writing = deferred<boolean>()
+      flush.mockResolvedValueOnce(true).mockReturnValueOnce(writing.promise)
+      await run()
+      const replacement = workspace.markFirstDraftPending(sessionId, { input: 'newer', attachments: [] }, 'newer')
+      await act(async () => writing.resolve(true))
+      expect(sent()).toEqual([])
+      expect(workspace.getPendingFirstDraft(sessionId)).toBe(replacement)
+      expect(mocks.appendPrompt).not.toHaveBeenCalled()
+    })
+
+    it.each(['accepted', 'refused'] as const)('ends work on the original host when send switches hosts synchronously (%s)', async outcome => {
+      const replacement = new PhoneWorkspace({ postMessage: vi.fn() })
+      const newer = { input: 'other host', attachments: [] }
+      const send = vi.fn(() => {
+        mocks.workspace = replacement
+        useChatStore.getState().setComposerDraft(sessionId, newer)
+        if (outcome === 'refused') return false as const
+      })
+      useChatStore.setState({ sendMessage: send })
+      const { workspace } = await start()
+      const opening = deferred<boolean>()
+      mocks.firstOpen.mockReturnValueOnce(opening.promise)
+      await run()
+      if (outcome === 'refused') await act(async () => useUIStore.getState().requestDraftWorkspace('toggle-side'))
+      await act(async () => opening.resolve(true))
+      expect(send).toHaveBeenCalledOnce()
+      expect(mocks.appendPrompt).not.toHaveBeenCalled()
+      expect(useChatStore.getState().sessions[sessionId]?.composerDraft).toEqual(newer)
+      expect(workspace.getPendingFirstDraft(sessionId)?.input).toBe('create once')
+      expect(replacement.hasSessionDraft(sessionId)).toBe(false)
+      expect(useWorkspaceStore.getState().getSession(sessionId).layout).toBe('hidden')
+      expect(useUIStore.getState().toasts).toEqual([])
+    })
   })
 
   describe('Android first send', () => {
@@ -1314,7 +1659,7 @@ describe('EmptySession', () => {
 
   it.each([true, false])('keeps desktop starters and the actual composer in the Android workspace (local=%s)', async local => {
     mocks.isMobile = true
-    mocks.workspace = local ? { projectRoot: '/app/project' } : {}
+    phoneDrafts(local ? '/app/project' : undefined)
     mocks.createSession.mockResolvedValue({ sessionId: 'android-' + local })
     useProviderStore.setState({ providers: [phoneProvider], activeId: phoneProvider.id, hasLoadedProviders: true })
     render(<EmptySession initialWorkDir={local ? '/app/project/Notes' : ''} />)
@@ -2869,6 +3214,7 @@ describe('EmptySession', () => {
       render(<EmptySession />)
       await selectSession(id)
       await pickProject()
+      await waitFor(() => expect(screen.getByRole('button', { name: 'Run' })).toBeEnabled())
       await run()
       expect(mocks.createSession).toHaveBeenCalledOnce()
       expect(frames()).toHaveLength(0)

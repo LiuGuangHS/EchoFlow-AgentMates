@@ -7,6 +7,7 @@ import { getSessionCollaborationService } from './services/sessionCollaborationH
 import { handleSessionsApi } from './api/sessions.js'
 import { handleMobilePushApi } from './api/mobilePush.js'
 import { handleMobileUpdateApi } from './api/mobileUpdate.js'
+import { handleWorkspaceHandoffApi } from './api/workspaceHandoff.js'
 import { handleThemesApi } from './api/themes.js'
 import { browserWorkspacePath, handleBrowserAccess } from './api/sessionWorkspaceBrowser.js'
 import { handleSettingsApi } from './api/settings.js'
@@ -64,6 +65,10 @@ export async function handleApiRequest(req: Request, url: URL, context: ApiReque
 
 async function handleApiRequestWithoutPerformance(req: Request, url: URL, context: ApiRequestContext = {}): Promise<Response> {
   const mobileParts = url.pathname.split('/').filter(Boolean)
+  // Reserve the collection action before chat and workspace routes interpret it as a session ID.
+  if (mobileParts[1] === 'sessions' && mobileParts[2] === 'recover-create') {
+    return handleSessionsApi(req, url, mobileParts, context)
+  }
   if (url.pathname === '/api/browser-use' || browserWorkspacePath.test(url.pathname)) {
     return handleBrowserAccess(req, url, context.browserAccess)
   }
@@ -72,6 +77,7 @@ async function handleApiRequestWithoutPerformance(req: Request, url: URL, contex
     return context.remoteHostApi(req, url, context)
   }
   if (mobileParts[1] === 'mobile-update') return handleMobileUpdateApi(req, url, context)
+  if (mobileParts[1] === 'workspace-handoff') return handleWorkspaceHandoffApi(req, url, context)
   if (mobileParts[1] === 'sessions' && mobileParts[2] === 'mobile-push') return handleMobilePushApi(req, mobileParts, context)
   if (!context.remoteBrowser) return routeApiRequest(req, url, context)
   const parts = url.pathname.split('/').filter(Boolean)
@@ -107,7 +113,7 @@ async function handleApiRequestWithoutPerformance(req: Request, url: URL, contex
           input.imageGeneration = image
         }
       }
-      req = new Request(req.url, { method: req.method, headers: req.headers, body: JSON.stringify(input) })
+      req = new Request(req.url, { method: req.method, headers: req.headers, body: JSON.stringify(input), signal: req.signal })
     }
     const response = await routeApiRequest(req, url, context)
     if (!response.ok) return response
@@ -259,7 +265,7 @@ async function routeApiRequest(req: Request, url: URL, context: ApiRequestContex
       return handleMemoryApi(req, url, segments)
 
     case 'desktop-ui':
-      return handleDesktopUiApi(req, url, segments)
+      return handleDesktopUiApi(req, url, segments, context)
 
     case 'themes':
       return handleThemesApi(req, url, segments)

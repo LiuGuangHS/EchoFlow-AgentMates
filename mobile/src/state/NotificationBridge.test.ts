@@ -126,7 +126,7 @@ function runBridge(body: string, platform = 'android') {
     assert.equal(events.size, 0)
     assert.equal(responses.size, 0)
   `
-  execFileSync(process.execPath, ['--no-env-file', '-e', script], {
+  execFileSync(process.execPath, ['--no-env-file', '--no-install', '-e', script], {
     cwd: new URL('../../', import.meta.url),
     stdio: ['ignore', 'pipe', 'inherit'],
   })
@@ -138,6 +138,7 @@ const sessionSetup = `
   const { CURRENT_PUSH_CATEGORIES, LEGACY_PERSISTED_TAGS } = await import('../src/shared/brandCompatibility')
   const hosts = [{ id: '@phone', auth: 'lan' }, { id: 'lan', auth: 'lan' }, { id: 'desk', auth: 'remote' }]
   app.registry = { hosts, selectedId: '@phone' }
+  app.workspaceAvailable = true
   navigationReady = true
   delete pending.laptop
   const targets = [], drafts = new Map()
@@ -152,6 +153,209 @@ const sessionSetup = `
   })
   const chat = (params = {}) => ({ pathname: '/chat/[id]', params: { host: '@phone', id: 'task', ...params } })
 `
+
+const dutySetup = sessionSetup + `
+  const intent = require('./src/app/+native-intent')
+  const sessionId = '4cb3504e-3a4b-4f0c-a544-9560267f91f0'
+  let delivery = 0
+  const resultLink = (host, event = 'completed', session = sessionId) =>
+    'agentmates-standalone:///chat/' + session + '?host=' + host +
+    '&dutyResult=' + event + '&dutyId=65aeaafb-9782-4aba-896e-' + String(++delivery).padStart(12, '0')
+  const route = (path, initial = false) => intent.redirectSystemPath({ path, initial })
+  const nativeChat = (path, host = 'lan', session = sessionId, initial = false) => {
+    const result = new URL(route(path, initial), 'https://fixture.invalid')
+    assert.equal(result.pathname, '/chat/' + session)
+    assert.deepEqual([...result.searchParams], [['host', host]])
+  }
+  const stack = [{ name: 'index' }, { name: 'dashboard' }]
+  routes[0] = { name: '__root', state: { routes: stack } }
+  app.startPhone = async () => true
+  app.registry.selectedId = 'lan'
+`
+
+test('paired Android opens an exact duty result only in its own ready workspace', () => {
+  runBridge(dutySetup + `
+    delete app.startPhone
+    const release = bind('lan')
+    const paired = () => resultLink('lan').replace('agentmates-standalone', 'codemobile')
+    render(NotificationBridge)
+    nativeChat(resultLink('lan'))
+    nativeChat(paired(), 'lan', sessionId, true)
+    for (const link of [paired().replace(':///', ':/'), paired() + '#', paired().replace('/chat/', '/other/../chat/')]) {
+      assert.equal(route(link), link)
+    }
+    assert.deepEqual(targets, [])
+    const result = paired()
+    assert.equal(route(result), '')
+    assert.equal(route(result), '')
+    assert.deepEqual(targets.splice(0), [{ type: 'session', sessionId }])
+    app.workspaceAvailable = false
+    render(NotificationBridge)
+    nativeChat(paired())
+    assert.deepEqual(targets, [])
+    release()
+  `)
+})
+
+test('Android duty result bodies go through Expo Router once, even before the activity resumes', () => {
+  runBridge(dutySetup + `
+    mock.module('expo-linking', () => ({ addEventListener: listen }))
+    const { subscribe } = require('expo-router/build/link/linking')
+    const native = []
+    const unsubscribe = subscribe(intent)(href => native.push(href))
+    for (const host of ['lan', 'desk']) {
+      app.registry.selectedId = host
+      render(NotificationBridge)
+      const release = bind(host)
+      appState.currentState = 'background'
+      events.get('change')('background')
+      const url = resultLink(host)
+      await events.get('url')({ url })
+      appState.currentState = 'active'
+      resume()
+      await events.get('url')({ url })
+      await events.get('url')({ url: resultLink(host, 'error') })
+      assert.deepEqual(native, [])
+      assert.deepEqual(targets.splice(0), [{ type: 'session', sessionId }, { type: 'session', sessionId }])
+      assert.deepEqual(opened.splice(0), ['/', '/'])
+      release()
+    }
+    unsubscribe()
+  `)
+})
+
+test('Android duty keeps cold starts, legacy links and explicit approval buttons on their native route', () => {
+  runBridge(dutySetup + `
+    const release = bind('lan')
+    render(NotificationBridge)
+    const cold = resultLink('lan')
+    nativeChat(cold, 'lan', sessionId, true)
+    assert.equal(route(cold), '')
+    assert.equal(intent.redirectSystemPath({ path: resultLink('lan') }), '/chat/' + sessionId + '?host=lan')
+    const chatUri = 'agentmates-standalone:///chat/' + sessionId + '?host=lan'
+    for (const path of [chatUri, chatUri.replace('agentmates-standalone', 'codemobile')]) {
+      assert.equal(route(path), path)
+      const request = path + '&requestId=read&requestInstanceId=one'
+      for (const action of ['allow', 'deny']) {
+        const target = new URL(route(request + '&notificationAction=' + action), 'https://fixture.invalid')
+        const token = target.searchParams.get('notificationTap')
+        const tap = takeNotificationApproval(token)
+        assert.deepEqual([tap.hostId, tap.sessionId, tap.requestId, tap.requestInstanceId, tap.action],
+          ['lan', sessionId, 'read', 'one', action])
+        assert.equal(takeNotificationApproval(token), undefined)
+      }
+    }
+    for (const session of ['old-task', 'legacy%2Fsession']) {
+      nativeChat(resultLink('lan', 'error', session), 'lan', session)
+    }
+    for (const path of [
+      resultLink('lan', 'decision'), resultLink('lan', 'test'), resultLink('lan').split('&dutyId=')[0],
+      resultLink('lan') + '&requestInstanceId=one', resultLink('lan') + '&notificationTap=fake',
+      resultLink('lan') + '&requestId=read&notificationAction=allow', resultLink('lan') + '&host=desk',
+      resultLink('lan') + '&dutyResult=completed', resultLink('lan') + '#fragment',
+      resultLink('lan').replace('agentmates-standalone', 'codemobile'),
+    ]) {
+      const target = new URL(route(path), 'https://fixture.invalid')
+      assert.equal(target.pathname, '/chat/' + sessionId)
+      assert.equal(target.searchParams.get('host'), 'lan')
+      assert.equal(target.searchParams.has('notificationTap'), false)
+    }
+    assert.deepEqual(targets, [])
+    assert.deepEqual(opened, [])
+    release()
+  `)
+})
+
+test('Android duty resolves device and workspace ownership at the tap, never after a switch or remount', () => {
+  runBridge(dutySetup + `
+    render(NotificationBridge)
+    const loading = resultLink('lan')
+    nativeChat(loading)
+    const release = bind('lan')
+    assert.equal(route(loading), '')
+    const other = resultLink('desk')
+    nativeChat(other, 'desk')
+    app.registry.selectedId = 'desk'
+    render(NotificationBridge)
+    nativeChat(resultLink('desk'), 'desk')
+    nativeChat(resultLink('lan'))
+    release()
+    const unbind = bind('desk')
+    assert.equal(route(other), '')
+    for (const overrides of [
+      { ready: false }, { workspaceAvailable: false }, { error: 'device list unavailable' },
+      { phoneBusy: true }, { phoneError: 'switch failed' },
+      { registry: { hosts: [], selectedId: 'desk' } },
+      { registry: { hosts: [{ id: 'desk', auth: 'lan', page: true }], selectedId: 'desk' } },
+    ]) {
+      const previous = { ...app }
+      Object.assign(app, overrides)
+      render(NotificationBridge)
+      nativeChat(resultLink('desk'), 'desk')
+      for (const key of Object.keys(overrides)) app[key] = previous[key]
+    }
+    navigationReady = false
+    render(NotificationBridge)
+    nativeChat(resultLink('desk'), 'desk')
+    navigationReady = true
+    render(NotificationBridge)
+    for (const cleanup of cleanups.splice(0)) cleanup?.()
+    nativeChat(resultLink('desk'), 'desk')
+    assert.deepEqual(targets, [])
+    assert.deepEqual(opened, [])
+    unbind()
+  `)
+})
+
+test('Android duty preserves a covered native editor, a pending approval and every native draft owner', () => {
+  runBridge(dutySetup + `
+    const { putPendingTask, peekPendingTask, takePendingTask } = require('./src/core/pendingTask')
+    const { parkComposer, parkedComposer, clearParkedComposer } = require('./src/ui/chat/queue')
+    const release = bind('lan')
+    for (const panel of [
+      { name: 'new' }, { name: 'chat/[id]' }, { name: 'hosts' }, { name: 'connect' }, { name: 'index' },
+      { name: 'files', params: { host: 'desk' } },
+    ]) {
+      stack.splice(1, 0, panel)
+      render(NotificationBridge)
+      nativeChat(resultLink('lan'))
+      stack.splice(1, 1)
+    }
+    routes[0].state.stale = true
+    render(NotificationBridge)
+    nativeChat(resultLink('lan'))
+    routes[0] = { name: '__root' }
+    render(NotificationBridge)
+    nativeChat(resultLink('lan'))
+    routes[0] = { name: 'index' }
+    render(NotificationBridge)
+    const action = 'agentmates-standalone:///chat/' + sessionId + '?host=lan&requestId=read&notificationAction=deny'
+    const token = new URL(route(action), 'https://fixture.invalid').searchParams.get('notificationTap')
+    nativeChat(resultLink('lan'))
+    assert.equal(takeNotificationApproval(token).action, 'deny')
+    putPendingTask('lan', sessionId, { content: '待首发', attachments: [] })
+    const task = peekPendingTask('lan', sessionId)
+    nativeChat(resultLink('lan'))
+    assert.equal(takePendingTask('lan', sessionId, task), true)
+    const key = 'lan:' + sessionId
+    drafts.set(key, '草稿')
+    nativeChat(resultLink('lan'))
+    assert.equal(drafts.get(key), '草稿')
+    drafts.clear()
+    parkComposer(key, { team: false, attachments: [{ name: '附件' }] })
+    nativeChat(resultLink('lan'))
+    assert.equal(parkedComposer(key).attachments[0].name, '附件')
+    clearParkedComposer(key)
+    assert.deepEqual(targets, [])
+    assert.deepEqual(opened, [])
+    assert.equal(route(resultLink('lan')), '')
+    assert.deepEqual(targets, [{ type: 'session', sessionId }])
+    release()
+    const failed = bindWorkspaceSettings('lan', assert.fail, { drafts, open() { throw Error('closed') } })
+    nativeChat(resultLink('lan'))
+    failed()
+  `)
+})
 
 test.each(['@phone', 'lan', 'desk'])('a live default result tap returns once to its ready workspace (%s)', host => {
   runBridge(sessionSetup + `
@@ -171,6 +375,72 @@ test.each(['@phone', 'lan', 'desk'])('a live default result tap returns once to 
     deliver(error)
     assert.deepEqual(targets, [{ type: 'session', sessionId: 'task' }, { type: 'session', sessionId: 'task' }])
     assert.deepEqual(opened, ['/', '/'])
+    release()
+  `)
+})
+
+test('live Expo results preserve the same device and navigation stacks as Android duty', () => {
+  runBridge(dutySetup + `
+    const release = bind('lan')
+    const { taskDraftStore } = require('./src/ui/newtask/taskDraft')
+    const store = taskDraftStore(drafts, 'lan')
+    const draft = store.load('/project')
+    store.setRequestId(draft.key, 'unconfirmed')
+    const nativeResult = () => {
+      render(NotificationBridge)
+      const result = response = notice('result-' + ++delivery, { eventType: 'error' })
+      deliver(result)
+      deliver(result)
+      assert.equal(response, null)
+      assert.deepEqual(opened.splice(0), [chat({ host: 'lan' })])
+      assert.deepEqual(targets, [])
+    }
+    for (const panel of [
+      { name: 'new' }, { name: 'chat/[id]' }, { name: 'hosts' }, { name: 'connect' }, { name: 'index' },
+      { name: 'files', params: { host: 'desk' } },
+    ]) {
+      stack.splice(1, 0, panel)
+      nativeResult()
+      stack.splice(1, 1)
+    }
+    routes[0].state.stale = true
+    nativeResult()
+    routes[0] = { name: '__root' }
+    nativeResult()
+    assert.equal(store.current(draft), true)
+    assert.equal(store.requestId(draft.key), 'unconfirmed')
+    routes[0] = { name: '__root', state: { routes: stack } }
+    render(NotificationBridge)
+    deliver(notice('ready'))
+    assert.deepEqual(opened, ['/'])
+    assert.deepEqual(targets, [{ type: 'session', sessionId: 'task' }])
+    release()
+  `)
+})
+
+test('a live Expo result cannot reuse a covered workspace during device recovery or a pending decision', () => {
+  runBridge(dutySetup + `
+    delete app.startPhone
+    const release = bind('lan')
+    for (const changes of [
+      { phoneBusy: true }, { phoneError: 'failed' }, { workspaceAvailable: false },
+      { registry: { selectedId: 'lan', hosts: [{ id: 'lan', page: true }] } },
+    ]) {
+      const previous = { ...app }
+      Object.assign(app, changes)
+      render(NotificationBridge)
+      deliver(notice('recover-' + ++delivery))
+      assert.deepEqual(opened.splice(0), [chat({ host: 'lan' })])
+      for (const key of Object.keys(changes)) app[key] = previous[key]
+    }
+    render(NotificationBridge)
+    deliver(tool('lan', 'deny'))
+    const tap = opened.shift().params.notificationTap
+    assert.ok(tap)
+    deliver(notice('newer'))
+    assert.deepEqual(opened, [chat({ host: 'lan' })])
+    assert.equal(takeNotificationApproval(tap), undefined, 'only the latest Expo tap may authorize a decision')
+    assert.deepEqual(targets, [])
     release()
   `)
 })
@@ -233,6 +503,7 @@ test('approval taps and explicit notification buttons preserve only the original
     request.content.data = {}
     for (const value of [
       apns, notice('decision', { eventType: 'decision', requestId: '' }),
+      notice('instance', { requestInstanceId: 'old' }),
       notice('tool', {}, defaultAction, CURRENT_PUSH_CATEGORIES.tool),
       notice('legacy', {}, defaultAction, LEGACY_PERSISTED_TAGS.pushCategoryTool),
       notice('invalid', { requestId: 'r'.repeat(201) }), notice('older', { eventType: undefined }),
@@ -241,6 +512,39 @@ test('approval taps and explicit notification buttons preserve only the original
       deliver(value)
       assert.deepEqual(opened.splice(0), [chat()])
     }
+    assert.deepEqual(targets, [])
+    release()
+  `)
+})
+
+test('Expo buttons bind the original request instance once even when its identifier is reused', () => {
+  runBridge(sessionSetup + `
+    const { notificationPermissionResponse } = require('./src/core/chatActions')
+    const release = bind('@phone')
+    NotificationBridge()
+    const decision = { eventType: 'decision', requestId: 'same' }
+    for (const requestInstanceId of ['first', 'second']) {
+      const value = notice('same', { ...decision, requestInstanceId }, 'allow', CURRENT_PUSH_CATEGORIES.tool)
+      deliver(value)
+      deliver(value)
+      const tap = opened[0].params.notificationTap
+      assert.ok(tap)
+      assert.deepEqual(opened.splice(0), [chat({ requestId: 'same', notificationTap: tap })])
+      const claimed = takeNotificationApproval(tap)
+      assert.equal(claimed.requestInstanceId, requestInstanceId)
+      const respond = instance => notificationPermissionResponse(
+        { permissions: [{ requestId: 'same', requestInstanceId: instance, toolName: 'Read' }] },
+        claimed.action, claimed.requestId, claimed.requestInstanceId
+      )
+      assert.equal(respond('replacement'), null)
+      assert.equal(respond(undefined), null)
+      assert.deepEqual(respond(requestInstanceId), {
+        type: 'permission_response', requestId: 'same', requestInstanceId, allowed: true,
+      })
+      assert.equal(takeNotificationApproval(tap), undefined)
+    }
+    deliver(notice('malformed', { ...decision, requestInstanceId: ' ' }, 'allow', CURRENT_PUSH_CATEGORIES.tool))
+    assert.deepEqual(opened, [chat({ requestId: 'same' })])
     assert.deepEqual(targets, [])
     release()
   `)

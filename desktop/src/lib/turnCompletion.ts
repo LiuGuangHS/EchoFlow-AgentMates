@@ -1,4 +1,43 @@
 import type { UIMessage } from '../types/chat'
+import { parseExpertiseSelection } from '../../../src/shared/expertise'
+
+// Reviews run in the renderer when completed messages enter the viewport.
+export const MAX_REVIEW_REPLY_CHARS = 96 * 1024
+export const TRUNCATED_REVIEW_LINE = /(?:^|\n)(?:… )?\[truncated(?: preview)?\]/
+
+export type ExpertiseTurn = {
+  prompt: Extract<UIMessage, { type: 'user_text' }>
+  tools: Extract<UIMessage, { type: 'tool_use' | 'tool_result' }>[]
+}
+
+type Tool = ExpertiseTurn['tools'][number]
+type ToolPair = {
+  call: Extract<Tool, { type: 'tool_use' }>
+  result?: Extract<Tool, { type: 'tool_result' }>
+  end: number
+}
+
+// Replayed transcripts can contain duplicate, missing or out-of-order IDs.
+// Use the order in the transcript, never a timestamp supplied by a tool.
+export function pairedTurnTools(tools: Tool[]) {
+  const pairs = new Map<string, ToolPair | null>()
+  for (const [index, tool] of tools.entries()) {
+    const id = tool.toolUseId
+    if (!id || tool.parentToolUseId) continue
+    if (tool.type === 'tool_use') {
+      pairs.set(id, pairs.has(id) ? null : { call: tool, end: -1 })
+      continue
+    }
+    const pair = pairs.get(id)
+    if (!pair || pair.result || pair.call.originalToolUseId !== tool.originalToolUseId) {
+      pairs.set(id, null)
+    } else {
+      pair.result = tool
+      pair.end = index
+    }
+  }
+  return pairs
+}
 
 export type TurnCompletion = {
   /** 这一轮最后一条消息的时间，也就是「这轮到此结束」的时刻。 */
@@ -7,6 +46,8 @@ export type TurnCompletion = {
   durationMs?: number
   /** Only needed when the closing reply is one of multiple text blocks. */
   replyText?: string
+  /** Check only the final response against this turn's prompt and tool results. */
+  expertise?: ExpertiseTurn & { reply: string }
 }
 
 /**
@@ -16,6 +57,7 @@ export type TurnCompletion = {
 const MAX_PLAUSIBLE_TURN_MS = 24 * 60 * 60 * 1000
 
 type OpenTurn = {
+  expertise?: ExpertiseTurn & { firstReplyIndex: number }
   startedAt: number
   completedAt: number
   lastAssistantTextId: string | null
@@ -24,7 +66,7 @@ type OpenTurn = {
   hasWorkAfterLastReply: boolean
 }
 
-function isTurnStart(message: UIMessage): boolean {
+function isTurnStart(message: UIMessage): message is Extract<UIMessage, { type: 'user_text' }> {
   // pending 是队友会话的占位、optimisticQueued 是还没轮到发送的排队消息：
   // 两者都还没开始跑，把它们当轮次起点会让上一轮被提前判定成「已完成」。
   return (
@@ -46,11 +88,11 @@ function isTrailingCard(message: UIMessage): boolean {
 /**
  * 算出每一轮的结束时刻，挂到该轮收尾的那条助手回复上。
  *
- * 一轮 = 一条用户提示词到下一条用户提示词之间的全部消息。只有以助手回复收尾
+ * 用户轮次从提示词开始，到下条提示词或后台任务唤醒模型为止。只有以助手回复收尾
  * 的轮次才算完成 —— 如果最后那条回复后面还跟着工具调用，说明助手说完话又接着
  * 干活了，「完成」两个字挂在半路上的一句过渡语下面既不对也很怪。
  *
- * `turnActive` 为真时最后一轮不产出：它还在跑，此刻的「完成时间」是假的。
+ * `turnActive` 为真时跳过仍在运行的轮次。
  */
 export function buildTurnCompletionByMessageId(
   messages: UIMessage[],
@@ -63,7 +105,10 @@ export function buildTurnCompletionByMessageId(
   for (const message of messages) {
     if (isTurnStart(message)) {
       const startedAt = Number.isFinite(message.timestamp) ? message.timestamp : Number.NaN
+      const review = !message.scheduledTask && !message.collaboration && !message.teammateFrom &&
+        parseExpertiseSelection(message.expertise)?.ids.length
       current = {
+        expertise: review ? { prompt: message, tools: [], firstReplyIndex: 0 } : undefined,
         startedAt,
         completedAt: startedAt,
         lastAssistantTextId: null,
@@ -77,6 +122,17 @@ export function buildTurnCompletionByMessageId(
     // 首条用户提示词之前的消息不属于任何一轮，没有起点也就没有耗时。
     if (!current) continue
     if (isTrailingCard(message)) continue
+    // A background wake-up starts its own model turn without a human prompt.
+    if (message.type === 'system' && message.backgroundContinueTaskIds) {
+      current = null
+      continue
+    }
+    if (current.expertise && (message.type === 'tool_use' || message.type === 'tool_result') && !message.parentToolUseId) {
+      current.expertise.tools.push(message)
+      // The final answer can span multiple text blocks. Earlier progress
+      // reports belong in the copied transcript, not the final review.
+      current.expertise.firstReplyIndex = current.replies.length
+    }
 
     if (Number.isFinite(message.timestamp)) {
       current.completedAt = Number.isFinite(current.completedAt)
@@ -93,17 +149,25 @@ export function buildTurnCompletionByMessageId(
     }
   }
 
-  const lastTurnIndex = turns.length - 1
-  turns.forEach((turn, index) => {
-    if (options.turnActive === true && index === lastTurnIndex) return
+  turns.forEach(turn => {
+    if (options.turnActive && turn === current) return
     if (!turn.lastAssistantTextId || turn.hasWorkAfterLastReply) return
     if (!Number.isFinite(turn.completedAt)) return
 
     const durationMs = turn.completedAt - turn.startedAt
     const plausible = Number.isFinite(durationMs) && durationMs >= 0 && durationMs <= MAX_PLAUSIBLE_TURN_MS
+    const { expertise } = turn
+    const replyText = turn.replies.join('\n\n')
     completions.set(turn.lastAssistantTextId, {
       completedAt: turn.completedAt,
-      ...(turn.replies.length > 1 ? { replyText: turn.replies.join('\n\n') } : {}),
+      ...(expertise && {
+        expertise: {
+          prompt: expertise.prompt,
+          tools: expertise.tools,
+          reply: expertise.firstReplyIndex ? turn.replies.slice(expertise.firstReplyIndex).join('\n\n') : replyText,
+        },
+      }),
+      ...(turn.replies.length > 1 ? { replyText } : {}),
       ...(plausible ? { durationMs } : {}),
     })
   })

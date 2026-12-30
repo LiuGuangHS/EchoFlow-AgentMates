@@ -9,6 +9,8 @@ import { SegmentedControl } from '@/components/ui/SegmentedControl'
 import { SelectField } from '@/components/ui/SelectField'
 import { useTranslation, type Locale } from '../../i18n'
 import { paletteOptions } from '@/theme/paletteOptions'
+import { downloadBlob } from '../../lib/downloadBlob'
+import { getPhoneWorkspace } from '../../lib/phoneWorkspace'
 import { PRODUCT_SLUG } from '../../lib/productIdentity.generated'
 import { buildShareImageData } from './shareImage/data'
 import { SHARE_SIZES, type ShareOptions, type ShareSize } from './shareImage/layout'
@@ -47,6 +49,8 @@ function downloadName(now: Date) {
 
 export function ShareImageDialog({ open, onClose, stats, models, daily, totalTokens, locale, profile, avatarUrl }: Props) {
   const t = useTranslation()
+  const workspace = getPhoneWorkspace()
+  const canExport = !workspace || workspace.fileExport
   const [options, setOptions] = useState<ShareOptions>(DEFAULT_OPTIONS)
   const [themeChoice, setThemeChoice] = useState<ShareThemeChoice>('current')
   const [assets, setAssets] = useState<ShareAssets | null>(null)
@@ -55,6 +59,7 @@ export function ShareImageDialog({ open, onClose, stats, models, daily, totalTok
   // True from the moment the inputs change until the matching image exists: the old preview may stay on
   // screen meanwhile, but it must not be what Save or Copy hands out.
   const [pending, setPending] = useState(true)
+  const [saving, setSaving] = useState(false)
   const [notice, setNotice] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null)
   const blobRef = useRef<Blob | null>(null)
 
@@ -87,6 +92,7 @@ export function ShareImageDialog({ open, onClose, stats, models, daily, totalTok
     if (open) return
     blobRef.current = null
     setPreviewUrl(null)
+    setNotice(null)
     setRenderError(false)
     setPending(true)
   }, [open])
@@ -141,18 +147,18 @@ export function ShareImageDialog({ open, onClose, stats, models, daily, totalTok
     }
   }
 
-  const save = () => {
+  const save = async () => {
     const blob = blobRef.current
-    if (!blob) return
+    if (!blob || saving) return
+    setNotice(null)
+    setSaving(true)
     try {
-      const url = URL.createObjectURL(blob)
-      const link = document.createElement('a')
-      link.href = url
-      link.download = downloadName(new Date())
-      link.click()
-      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+      const saved = await downloadBlob(downloadName(new Date()), blob)
+      if (saved && blobRef.current === blob) setNotice({ kind: 'ok', text: t('common.fileSaved') })
     } catch {
-      setNotice({ kind: 'error', text: t('settings.activity.share.saveFailed') })
+      if (blobRef.current === blob) setNotice({ kind: 'error', text: t('settings.activity.share.saveFailed') })
+    } finally {
+      setSaving(false)
     }
   }
 
@@ -188,7 +194,7 @@ export function ShareImageDialog({ open, onClose, stats, models, daily, totalTok
           <Button variant="secondary" size="base" onClick={copy} disabled={!ready} icon={<Copy size={14} strokeWidth={1.75} aria-hidden="true" />}>
             {t('settings.activity.share.copy')}
           </Button>
-          <Button variant="primary" size="base" onClick={save} disabled={!ready} icon={<Download size={14} strokeWidth={1.75} aria-hidden="true" />}>
+          <Button variant="primary" size="base" onClick={save} disabled={!ready || saving || !canExport} icon={<Download size={14} strokeWidth={1.75} aria-hidden="true" />}>
             {t('settings.activity.share.save')}
           </Button>
         </>

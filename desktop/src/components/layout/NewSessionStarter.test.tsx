@@ -135,6 +135,33 @@ describe('NewSessionStarter', () => {
     expect(onSuggestion).toHaveBeenCalledWith('Review my uncommitted changes')
   })
 
+  it('keeps a task for every selected expertise and restores the regular starters when cleared', () => {
+    const onSuggestion = vi.fn()
+    const { rerender } = render(<NewSessionStarter
+      projectPath={null}
+      onSuggestion={onSuggestion}
+      expertise={['writing', 'data-analysis']}
+    />)
+    const group = within(screen.getByRole('group', { name: 'Suggestions' }))
+    fireEvent.click(group.getByRole('button', { name: 'Write an abstract' }))
+    expect(onSuggestion).toHaveBeenCalledWith(expect.stringContaining('at most 100 words'))
+    fireEvent.click(group.getByRole('button', { name: 'Recalculate proportions' }))
+    expect(onSuggestion).toHaveBeenCalledWith(expect.stringContaining('n/N (percentage)'))
+    expect(group.queryByRole('button', { name: 'Compare papers' })).not.toBeInTheDocument()
+    rerender(<NewSessionStarter
+      projectPath={null}
+      onSuggestion={onSuggestion}
+      expertise={['writing', 'data-analysis', 'coding', 'research']}
+    />)
+    expect(group.getAllByRole('button').map(button => button.textContent)).toEqual([
+      'Reproduce a figure or table', 'Revise a draft', 'Recalculate proportions', 'Verify code changes', 'Compare papers',
+    ])
+    rerender(<NewSessionStarter projectPath={null} onSuggestion={onSuggestion} expertise={[]} />)
+    expect(group.getByRole('button', { name: 'Fix the failing tests' })).toBeInTheDocument()
+    expect(group.queryByRole('button', { name: 'Reproduce a figure or table' })).not.toBeInTheDocument()
+    expect(onSuggestion).toHaveBeenCalledTimes(2)
+  })
+
   it('reopens a recent thread the way the sidebar does', () => {
     render(<NewSessionStarter projectPath="/workspace/alpha" projectLabel="alpha" onSuggestion={vi.fn()} />)
 

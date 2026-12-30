@@ -8,7 +8,7 @@ import { errorMessage, isENOENT } from './errors.js'
 import { getFsImplementation } from './fsOperations.js'
 import { logError } from './log.js'
 import { jsonParse, jsonStringify } from './slowOperations.js'
-import { validUsageCount, type ModelUsage } from './usageAccounting.js'
+import { validUsageCount, type ModelUsage, type ReceiptCoverage } from './usageAccounting.js'
 import type {
   DailyActivity,
   DailyModelTokens,
@@ -56,7 +56,7 @@ export async function withStatsCacheLock<T>(fn: () => Promise<T>): Promise<T> {
 /**
  * Persisted stats cache stored on disk.
  * Contains aggregated historical stats that won't change.
- * All fields are bounded to prevent unbounded file growth.
+ * Receipt corrections keep one summary per affected family, never its request ledger.
  */
 export type PersistedStatsCache = {
   version: number
@@ -68,6 +68,9 @@ export type PersistedStatsCache = {
   dailyModelTokens: DailyModelTokens[]
   // Model usage aggregated (bounded by number of models)
   modelUsage: { [modelName: string]: ModelUsage }
+  // v11 modelUsage remains the estimate baseline. Missing means receipts in
+  // existing sources have not been discovered yet. An empty object is warm.
+  receiptCoverage?: Record<string, ReceiptCoverage>
   // Tool and skill usage aggregated from assistant tool_use blocks
   toolUsage: ToolUsageMap
   skillUsage: SkillUsageMap
@@ -144,6 +147,19 @@ function validModelUsage(usage: ModelUsage): boolean {
     validUsageCount(usage.maxOutputTokens) && Number.isFinite(usage.costUSD) && usage.costUSD >= 0
 }
 
+function validReceiptCoverage(families: Record<string, ReceiptCoverage>): boolean {
+  return !!families && typeof families === 'object' && !Array.isArray(families) &&
+    Object.values(families).every(family =>
+      !!family && typeof family === 'object' && !Array.isArray(family) &&
+      Object.values(family).every(summary =>
+        !!summary && validUsageCount(summary.units) &&
+        Number.isFinite(summary.estimateUSD) && summary.estimateUSD >= 0 &&
+        !!summary.reportedCosts && typeof summary.reportedCosts === 'object' &&
+        !Array.isArray(summary.reportedCosts) && Object.keys(summary.reportedCosts).length > 0 &&
+        Object.entries(summary.reportedCosts).every(([currency, amount]) =>
+          /^[A-Z]{3}$/.test(currency) && Number.isFinite(amount) && amount >= 0)))
+}
+
 /**
  * Load the stats cache from disk.
  * Returns an empty cache if the file doesn't exist or is invalid.
@@ -193,6 +209,11 @@ export async function loadStatsCache(): Promise<PersistedStatsCache> {
       return getEmptyCache()
     }
 
+    // A damaged optional projection must not discard history whose source
+    // has since been removed. Rediscover only the receipt summaries.
+    if (parsed.receiptCoverage !== undefined && !validReceiptCoverage(parsed.receiptCoverage)) {
+      delete parsed.receiptCoverage
+    }
     return parsed
   } catch (error) {
     logForDebugging(`Failed to load stats cache: ${errorMessage(error)}`)
@@ -387,6 +408,7 @@ export function mergeCacheWithNewStats(
 
   const result: PersistedStatsCache = {
     version: STATS_CACHE_VERSION,
+    receiptCoverage: existingCache.receiptCoverage,
     lastComputedDate: newLastComputedDate,
     dailyActivity: Array.from(dailyActivityMap.values()).sort((a, b) =>
       a.date.localeCompare(b.date),

@@ -1278,6 +1278,35 @@ describe('ImChatRuntime server stream', () => {
     expect(notices.filter(notice => notice.includes('ask-1'))).toHaveLength(1)
   })
 
+  it.each(['1', '/always reused'])('pins queued %s to the approval instance visible at admission', async reply => {
+    const { runtime, bridge, notices, httpClient } = createRuntime()
+    await inbound(runtime, 'start')
+    const request = { type: 'permission_request', requestId: 'reused', toolName: 'Read', input: {}, requestInstanceId: 'a' }
+    await runtime.handleServerMessage(CHAT_ID, request)
+    const lease = Promise.withResolvers<void>()
+    httpClient.acquireLeaseHook = () => lease.promise
+    const queued = inbound(runtime, reply)
+    const next = { ...request, requestInstanceId: 'b', toolName: 'Bash', input: { command: 'pwd' } }
+    try {
+      await runtime.handleServerMessage(CHAT_ID, next)
+      await runtime.handleServerMessage(CHAT_ID, { ...next, autoAnswerDeadline: null })
+    } finally {
+      lease.resolve()
+      await queued
+    }
+    expect(bridge.permissionResponses).toEqual([])
+    expect(bridge.sent.map(item => item.content)).toEqual(['start'])
+    expect(notices.filter(text => text.includes('[reused]'))).toEqual([
+      expect.stringContaining('Read'), expect.stringContaining('Bash'),
+    ])
+    await runtime.handleServerMessage(CHAT_ID, {
+      type: 'permission_resolved', permissionType: 'tool', requestId: 'reused', requestInstanceId: 'a',
+    })
+    expect(runtime.getRuntimeState(CHAT_ID).pendingPermissionCount).toBe(1)
+    await inbound(runtime, '3')
+    expect(bridge.permissionResponses).toEqual([{ requestId: 'reused', allowed: false, rule: undefined }])
+  })
+
   it('routes a numeric reply to the single pending permission request', async () => {
     const { runtime, bridge } = createRuntime()
 

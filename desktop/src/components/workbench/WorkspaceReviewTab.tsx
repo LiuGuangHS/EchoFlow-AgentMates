@@ -30,6 +30,7 @@ import { CopyButton } from '@/components/ui/CopyButton'
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
 import { ActionDialog } from '@/components/ui/ActionDialog'
 import { Input } from '@/components/ui/Input'
+import { TextArea } from '@/components/ui/TextArea'
 import { SearchField } from '@/components/ui/SearchField'
 import { Spinner } from '@/components/ui/Spinner'
 import { useDismissable } from '@/hooks/useDismissable'
@@ -38,13 +39,14 @@ import { formatBytes } from '../../lib/formatBytes'
 import { useWorkspaceChatContextStore } from '@/stores/workspaceChatContextStore'
 import type { WorkspaceDiffCommentSelection, WorkspaceDiffDraft } from '@/components/workspace/WorkspaceDiffSurface'
 import type { WorkspaceDiffMode } from '@/components/workspace/workspaceDiffLayout'
-import { WorkspaceDiffSurface } from '../workspace/WorkspaceDiffSurface'
+import { WorkspaceDiffSurface, WORKSPACE_PREVIEW_LINE_LIMIT } from '../workspace/WorkspaceDiffSurface'
 import { PanelMessage } from '../workspace/surfaces/PanelMessage'
 import { WorkspaceTreeSidebar } from '@/components/workbench/WorkspaceTreeSidebar'
 import { GitReviewStatus } from '@/components/workbench/GitReviewStatus'
 import { parseWorkspaceDiff } from '@/components/workspace/workspaceDiffModel'
 import { splitReviewHunks } from '@/lib/workspace/reviewHunks'
 import { workspaceOpen } from '@/lib/workspace/openTarget'
+import { needsReview, reviewLocation, type WorkspaceReviewNote } from '@/lib/workspace/reviewNote'
 import { useMenuKeyboard } from './menuKeyboard'
 import { useRovingTree } from './treeKeyboard'
 import { useWorkspaceReviewRefresh } from '@/lib/workspace/useWorkspaceReviewRefresh'
@@ -235,6 +237,11 @@ export function WorkspaceReviewTab({
   const source = tab.source
   useWorkspaceReviewRefresh(sessionId, source, active)
   const reviewScope = JSON.stringify([sessionId, tab.id, reviewSourceKey(source)])
+  const sessionNotes = useWorkspaceChatContextStore(state => state.reviewNotesBySession[sessionId])
+  const notes = useMemo(() => sessionNotes?.filter(note => reviewSourceKey(note.source) === reviewSourceKey(source)) ?? [], [sessionNotes, source])
+  const focus = useWorkspaceChatContextStore(state => state.reviewFocus?.sessionId === sessionId ? state.reviewFocus : null)
+  const [reveal, setReveal] = useState<{ id: string; version: number; scope: string } | null>(null)
+  const revealed = reveal?.scope === reviewScope ? notes.find(note => note.id === reveal.id && note.version === reveal.version) : undefined
   // A status refresh can unmount every file. Drafts live only in this comparison.
   const drafts = useMemo(() => new Map<string, WorkspaceDiffDraft>(), [reviewScope])
   const setFileOpen = useCallback((path: string, open: boolean | undefined) => {
@@ -438,6 +445,21 @@ export function WorkspaceReviewTab({
     locate(path)
   }, [locate, sessionId, tab.id])
 
+  const locateNote = useCallback((note: WorkspaceReviewNote) => {
+    setFilter('')
+    setReveal({ id: note.id, version: note.version, scope: reviewScope })
+    selectFile(note.path)
+  }, [reviewScope, selectFile])
+
+  const handledFocus = useRef<typeof focus>(null)
+  useEffect(() => {
+    if (!active || !focus || handledFocus.current === focus) return
+    const target = notes.find(note => note.id === focus.id && note.version === focus.version)
+    if (!target) return
+    handledFocus.current = focus
+    locateNote(target)
+  }, [active, focus, locateNote, notes])
+
   const {
     activePath,
     handleKeyDown: handleTreeKeyDown,
@@ -604,6 +626,15 @@ export function WorkspaceReviewTab({
       )}
       <div className="relative flex min-h-0 flex-1">
         <div className="relative flex min-w-0 flex-1 flex-col">
+          {notes.length > 0 && (
+            <ReviewNotes
+              key={reviewScope}
+              sessionId={sessionId}
+              notes={notes}
+              focus={focus}
+              onLocate={locateNote}
+            />
+          )}
           {entry.stale ? (
             <p
               role="alert"
@@ -667,6 +698,7 @@ export function WorkspaceReviewTab({
                   onOpenFile={line => workspaceOpen.file(sessionId, file.path, { line, preview: false })}
                   onAddComment={(selection, note) => useWorkspaceChatContextStore.getState().addReference(sessionId, {
                     kind: 'code-comment', path: file.path, name: file.path.split('/').pop() ?? file.path,
+                    source, snapshot: entry.status?.snapshot, oldPath: file.oldPath,
                     diffSide: selection.side, lineStart: selection.lineStart, lineEnd: selection.lineEnd,
                     hunkId: `${reviewSourceKey(source)}:${selection.hunkId}`, quote: selection.quote, note,
                     ...(source.kind === 'turn' ? { messageId: source.turnKey } : {}),
@@ -681,6 +713,7 @@ export function WorkspaceReviewTab({
                   viewed={entry.viewedPaths.includes(file.path)}
                   diff={entry.diffsByPath[file.path]?.diff}
                   snapshot={entry.status?.snapshot}
+                  reveal={revealed?.path === file.path && reveal ? { note: revealed, request: reveal } : undefined}
                   drafts={drafts}
                   diffUnavailable={entry.diffsByPath[file.path]?.state === 'missing' || entry.diffsByPath[file.path]?.state === 'error'}
                   diffTruncated={entry.diffsByPath[file.path]?.truncated}
@@ -860,6 +893,144 @@ export function WorkspaceReviewTab({
   )
 }
 
+function ReviewNotes({ sessionId, notes, focus, onLocate }: {
+  sessionId: string
+  notes: WorkspaceReviewNote[]
+  focus: { id: string; version: number } | null
+  onLocate: (note: WorkspaceReviewNote) => void
+}) {
+  const t = useTranslation()
+  const panel = useRef<HTMLDetailsElement>(null)
+  const target = useRef<HTMLLIElement>(null)
+  const list = useRef<HTMLUListElement>(null)
+  const restoreRow = useRef<number | null>(null)
+  const snapshotLabel = useMemo(() => {
+    const counts = new Map<string, number>()
+    for (const snapshot of new Set(notes.map(note => note.snapshot))) {
+      const prefix = snapshot.slice(0, 12)
+      counts.set(prefix, (counts.get(prefix) ?? 0) + 1)
+    }
+    return (snapshot: string) => {
+      const prefix = snapshot.slice(0, 12)
+      return counts.get(prefix) === 1 ? prefix : snapshot
+    }
+  }, [notes])
+  useLayoutEffect(() => {
+    // Resolving removes the action buttons. A follow-up replaces the row
+    // at the same position with a new version, including a new React key.
+    if (restoreRow.current === null) return
+    const row = list.current?.children[restoreRow.current]
+    restoreRow.current = null
+    const control = row?.querySelector<HTMLElement>('button:enabled, summary')
+    control?.focus({ preventScroll: true })
+    control?.scrollIntoView?.({ block: 'nearest' })
+  }, [notes])
+  useLayoutEffect(() => {
+    if (!focus || !target.current || !panel.current) return
+    panel.current.open = true
+    target.current.scrollIntoView?.({ block: 'nearest' })
+  }, [focus])
+  return (
+    <details ref={panel} open className="max-h-[35%] shrink-0 scroll-pt-9 overflow-y-auto border-b border-[var(--color-border)] bg-[var(--color-surface)]">
+      <summary className="sticky top-0 z-[var(--z-sticky)] cursor-pointer bg-[var(--color-surface-container)] px-3 py-1.5 text-[13px] font-medium text-[var(--color-text-primary)] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)]">
+        {t('workspace.review.notes', { count: notes.length })}
+      </summary>
+      <ul ref={list} className="divide-y divide-[var(--color-border)]">
+        {notes.map((note, index) => (
+          <li
+            key={`${note.id}-${note.version}`}
+            ref={focus?.id === note.id && focus.version === note.version ? target : undefined}
+            className="px-3 py-2"
+          >
+            <ReviewNoteRow
+              note={note}
+              snapshotLabel={snapshotLabel(note.snapshot)}
+              onLocate={onLocate}
+              onFinish={question => {
+                restoreRow.current = index
+                const context = useWorkspaceChatContextStore.getState()
+                if (question === undefined) context.resolveReviewNote(sessionId, note)
+                else context.followUpReviewNote(sessionId, note, question)
+              }}
+            />
+          </li>
+        ))}
+      </ul>
+    </details>
+  )
+}
+
+function ReviewNoteRow({ note, snapshotLabel, onLocate, onFinish }: {
+  note: WorkspaceReviewNote
+  snapshotLabel: string
+  onLocate: (note: WorkspaceReviewNote) => void
+  onFinish: (question?: string) => void
+}) {
+  const t = useTranslation()
+  const [question, setQuestion] = useState<string | null>(null)
+  const followUp = useRef<HTMLButtonElement>(null)
+  const form = useRef<HTMLDivElement>(null)
+  const editing = question !== null
+  const wasEditing = useRef(false)
+  useLayoutEffect(() => {
+    // Textarea autofocus alone can leave the rest of the form below the fold.
+    if (editing) form.current?.scrollIntoView?.({ block: 'nearest' })
+    else if (wasEditing.current) followUp.current?.focus()
+    wasEditing.current = editing
+  }, [editing])
+  const location = reviewLocation(note)
+  const label = ({ lineStart, lineEnd }: { lineStart: number; lineEnd: number }) =>
+    `${note.path} · ${t(`workspace.diffReview.side.${note.diffSide}`)} L${lineStart}${lineEnd === lineStart ? '' : `–L${lineEnd}`}`
+  const tone = {
+    draft: 'neutral', queued: 'info', sending: 'info', delivered: 'info', unknown: 'warning',
+    pending: 'warning', resolved: 'success', stale: 'warning', failed: 'danger',
+  } as const
+  return (
+    <>
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+        <Badge tone={tone[note.status]} size="sm">
+          {t(note.status === 'failed' && note.turnOutcome === 'failed' ? 'chat.retry.interrupted' : `workspace.review.note.${note.status}`)}
+        </Badge>
+        {!location && note.status !== 'stale' && note.status !== 'resolved' && (
+          <Badge tone="warning" size="sm">{t('workspace.review.note.stale')}</Badge>
+        )}
+        <Button size="sm" variant="link" disabled={!location} onClick={() => onLocate(note)} className="min-w-0 max-w-full">
+          <span className="truncate font-mono text-[12px]">{label(location ?? note)}</span>
+        </Button>
+        {needsReview(note) && (
+          <div className="ml-auto flex flex-wrap gap-1">
+            <Button ref={followUp} size="sm" variant="ghost" onClick={() => setQuestion('')} disabled={editing}>
+              {t('workspace.review.note.followUp')}
+            </Button>
+            <Button size="sm" variant="secondary" onClick={() => onFinish()}>
+              {t('workspace.review.note.resolve')}
+            </Button>
+          </div>
+        )}
+      </div>
+      <p className="whitespace-pre-wrap text-[13px] text-[var(--color-text-primary)] [overflow-wrap:anywhere]">{note.note}</p>
+      <details className="mt-1 text-[12px] text-[var(--color-text-secondary)]">
+        <summary className="cursor-pointer [overflow-wrap:anywhere] focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]">
+          {t('workspace.review.note.original', { location: label(note) })}
+          {' · '}{t('workspace.review.note.version', { version: note.version, snapshot: snapshotLabel })}
+        </summary>
+        <pre className="mt-1 overflow-x-auto bg-[var(--color-surface-container)] p-2 font-mono text-[var(--color-code-fg)]">{note.quote}</pre>
+      </details>
+      {needsReview(note) && question !== null && (
+        <div ref={form} className="mt-2 scroll-mb-2 space-y-1">
+          <TextArea label={t('workspace.review.note.question')} rows={2} autoFocus value={question} onChange={event => setQuestion(event.target.value)} />
+          <div className="flex flex-wrap justify-end gap-1">
+            <Button size="sm" variant="ghost" onClick={() => setQuestion(null)}>{t('common.cancel')}</Button>
+            <Button size="sm" disabled={!question.trim()} onClick={() => onFinish(question)}>
+              {t('workspace.review.note.addDraft')}
+            </Button>
+          </div>
+        </div>
+      )}
+    </>
+  )
+}
+
 function ReviewFileSection({
   file,
   registerSection,
@@ -869,6 +1040,7 @@ function ReviewFileSection({
   viewed,
   diff,
   snapshot,
+  reveal,
   drafts,
   diffTruncated,
   diffPartial,
@@ -896,6 +1068,7 @@ function ReviewFileSection({
   viewed: boolean
   diff?: string
   snapshot?: string
+  reveal?: { note: WorkspaceReviewNote; request: { id: string; version: number } }
   drafts: Map<string, WorkspaceDiffDraft>
   /** The file was past the diff cap; `diff` is a header with no hunk. */
   diffTruncated?: boolean
@@ -924,12 +1097,26 @@ function ReviewFileSection({
   const { head, tail } = splitForStartTruncation(display)
   const sectionRef = useRef<HTMLElement | null>(null)
   const contentId = useId()
+  const rows = useMemo(() => parseWorkspaceDiff(diff ?? '').flatMap(item => item.rows), [diff])
   const firstChangeLine = useMemo(() => {
-    const rows = parseWorkspaceDiff(diff ?? '').flatMap(item => item.rows)
     return rows.find(row => row.kind === 'addition')?.newLine
       ?? rows.find(row => row.kind === 'deletion')?.oldLine
       ?? 1
-  }, [diff])
+  }, [rows])
+
+  const location = reveal && reviewLocation(reveal.note)
+  const oldSide = reveal?.note.diffSide === 'old'
+  const rowIndex = location && location.snapshot === snapshot
+    ? rows.findIndex(row => row.hunkId && `${reviewSourceKey(source)}:${row.hunkId}` === location.hunkId &&
+      (oldSide ? row.oldLine : row.newLine) === location.lineStart)
+    : -1
+  const row = rows[rowIndex]
+  const revealId = row && diffMode === 'split' && oldSide && row.kind === 'context' ? `${row.id}-old` : row?.id
+  useEffect(() => {
+    if (open && revealId) {
+      sectionRef.current?.querySelector(`[data-diff-row-id="${revealId}"]`)?.scrollIntoView?.({ block: 'center' })
+    }
+  }, [open, revealId, reveal?.request])
 
   // Ask for this file's diff when its section reaches the screen. Fetching every
   // file on mount meant a 200-file review issued 200 requests at once, each
@@ -1000,8 +1187,12 @@ function ReviewFileSection({
               <span dir="ltr">{head}</span>
             </span>
           ) : null}
-          <span data-testid={`workspace-review-path-tail-${file.path}`} className="shrink-0 font-medium">
-            {head ? `/${tail}` : tail}
+          <span
+            data-testid={`workspace-review-path-tail-${file.path}`}
+            dir="rtl"
+            className="max-w-full shrink-0 truncate text-left font-medium"
+          >
+            <span dir="ltr">{head ? `/${tail}` : tail}</span>
           </span>
         </span>
         {file.sessionOnly ? (
@@ -1097,6 +1288,7 @@ function ReviewFileSection({
       ) : diff ? (
         <WorkspaceDiffSurface
           mode={diffMode}
+          lineLimit={row ? Math.max(WORKSPACE_PREVIEW_LINE_LIMIT, (rowIndex + 1) * (diffMode === 'split' ? 2 : 1)) : undefined}
           wrapLines={wrapLines}
           compactHunks
           hunkAction={writable && hunks.length > 0 ? {

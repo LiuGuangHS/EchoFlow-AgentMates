@@ -98,6 +98,14 @@ const activityResponse = {
   totalSpeculationTimeSavedMs: 0,
 }
 
+const activityWithoutSessions = {
+  ...activityResponse,
+  totalSessions: 0, totalMessages: 0, activeDays: 0, totalDays: 0,
+  dailyActivity: [], dailyModelTokens: [], longestSession: null, toolUsage: {}, skillUsage: {},
+  firstSessionDate: null, lastSessionDate: null, peakActivityDay: null, peakActivityHour: null,
+  streaks: { currentStreak: 0, longestStreak: 0, currentStreakStart: null, longestStreakStart: null, longestStreakEnd: null },
+}
+
 async function flushActivityLoad() {
   await act(async () => {
     await Promise.resolve()
@@ -700,6 +708,66 @@ describe('ActivitySettings', () => {
 
     expect(screen.getByText('1 小时 30 分钟')).toBeInTheDocument()
     expect(screen.getByText('12 消息')).toBeInTheDocument()
+  })
+
+  it.each([
+    { reportedCosts: { JPY: 0 }, costUSD: 0 },
+    { reportedCosts: { JPY: 0 } },
+  ])('activity cost provenance: opens details and sharing for a receipt without sessions or tokens (%j)', async (receipt) => {
+    getStatsMock.mockResolvedValueOnce({
+      ...activityWithoutSessions,
+      modelUsage: { 'receipt-only': receipt },
+    })
+    render(<ActivitySettings />)
+    await flushActivityLoad()
+
+    expect(screen.getByTestId('token-total-value')).toHaveTextContent('0')
+    const table = within(screen.getByRole('table', { name: 'Usage by model' }))
+    expect(table.getByRole('row', { name: /Receipt Only/ })).toHaveTextContent('0 JPY')
+    fireEvent.click(screen.getByRole('button', { name: 'Share image' }))
+    expect(screen.getByText('Share usage image')).toBeVisible()
+  })
+
+  it('activity cost provenance: shows a positive legacy estimate without sessions or tokens', async () => {
+    getStatsMock.mockResolvedValueOnce({
+      ...activityWithoutSessions,
+      modelUsage: { legacy: { costUSD: 2.5 } },
+    })
+    render(<ActivitySettings />)
+    await flushActivityLoad()
+
+    expect(screen.getByRole('row', { name: /Legacy/ })).toHaveTextContent('$2.50')
+    expect(screen.getByRole('button', { name: 'Share image' })).toBeEnabled()
+  })
+
+  it('activity cost provenance: keeps daily usage and sharing for a legacy report without any cost fields', async () => {
+    getStatsMock.mockResolvedValueOnce({
+      ...activityWithoutSessions,
+      dailyModelTokens: [{ date: '2026-05-09', tokensByModel: { legacy: 12 } }],
+      modelUsage: { legacy: { inputTokens: 12 } },
+    })
+    render(<ActivitySettings />)
+    await flushActivityLoad()
+
+    expect(screen.getByTestId('token-total-value')).toHaveTextContent('12')
+    const table = within(screen.getByRole('table', { name: 'Usage by model' }))
+    expect(table.getByRole('columnheader', { name: 'Estimated cost' })).toBeVisible()
+    expect(table.getByRole('row', { name: /Legacy/ })).toHaveTextContent('100%')
+    expect(table.queryByText(/Provider-reported cost|Cost including estimates|Partial cost/)).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Share image' })).toBeEnabled()
+  })
+
+  it.each([
+    { legacy: { inputTokens: 1 } },
+    { unknown: { inputTokens: 1, costUSD: 77, costUnavailable: true }, idle: { costUSD: 0 } },
+  ])('activity cost provenance: keeps the empty state without a charge or daily usage (%j)', async (modelUsage) => {
+    getStatsMock.mockResolvedValueOnce({ ...activityWithoutSessions, modelUsage })
+    render(<ActivitySettings />)
+    await flushActivityLoad()
+
+    expect(screen.getByText('No local usage yet')).toBeInTheDocument()
+    expect(screen.queryByRole('table', { name: 'Usage by model' })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Share image' })).toBeDisabled()
   })
 
   it('shows the empty usage state with the identity but no charts', async () => {

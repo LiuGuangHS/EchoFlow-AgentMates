@@ -3,6 +3,7 @@ import * as path from 'node:path'
 import { getEchoFlowConfigDir } from '../../utils/echoFlowConfigRoot.js'
 import { createHash, randomUUID } from 'node:crypto'
 import type { TaskRun } from './cronScheduler.js'
+import { assertHeld } from '../../utils/lockfile.js'
 
 export type ScheduledTaskReceipt = {
   version: 1
@@ -16,6 +17,7 @@ export type ScheduledTaskReceipt = {
   state: 'claimed' | 'finished'
   // Manual claims start unadmitted. Unmarked v1 receipts retain conservative recovery.
   admitted?: boolean
+  review?: TaskRun['review']
   run?: TaskRun
   historyWritten?: boolean
 }
@@ -41,6 +43,7 @@ export async function finishScheduledTaskReceipt(receipt: ScheduledTaskReceipt, 
   const temporary = `${target}.${process.pid}.${randomUUID()}.tmp`
   try {
     await fs.writeFile(temporary, JSON.stringify({ ...receipt, state: 'finished', run, historyWritten }), { mode: 0o600 })
+    assertHeld()
     await fs.rename(temporary, target)
   } finally { await fs.unlink(temporary).catch(() => {}) }
 }

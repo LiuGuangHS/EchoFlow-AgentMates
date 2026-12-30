@@ -10,6 +10,8 @@ import * as fs from 'fs/promises'
 import * as path from 'path'
 import { createHash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
+import { stringifyJsonUpdate } from '../../utils/jsonRead.js'
+import { PROVIDER_DERIVED_ENV_KEYS } from '../../utils/managedEnvConstants.js'
 import { isLoopbackHost } from '../h5AccessPolicy.js'
 import { isVertexEndpointUrl } from '../proxy/geminiEndpoint.js'
 import { getEchoFlowConfigDir, getEchoFlowInternalDir } from './echoFlowConfigRoot.js'
@@ -18,7 +20,7 @@ import { buildOpenaiEndpoint } from '../proxy/openaiEndpoint.js'
 import { normalizeAnthropicBaseUrl } from '../../services/api/anthropicBaseUrl.js'
 import { redactDiagnosticText } from './diagnosticRedaction.js'
 import {
-  assertJsonFileUnchanged, readRecoverableJsonFile, replaceSnapshot, withJsonFileLease,
+  assertJsonFileUnchanged, normalizeJsonObject, readRecoverableJsonFile, replaceSnapshot, withJsonFileLease,
   type CommitJsonUpdate, type JsonFileSnapshot, type JsonFileUpdate,
 } from './recoverableJsonFile.js'
 import { assertProviderSettingsReady, commitProviderSettings, recoverProviderSettings } from './providerSettingsCommit.js'
@@ -29,7 +31,8 @@ import { anthropicToOpenaiResponses } from '../proxy/transform/anthropicToOpenai
 import { isCloudProbeTarget, probeCloudProvider } from './providerRequestCompatibility.js'
 import { resolveRequestCompatibility } from '../proxy/transform/requestCompatibility.js'
 import { hoistToolResultMediaForCompatibility, shouldHoistNestedToolResultMedia } from '../proxy/transform/anthropicMediaHoist.js'
-import { openaiChatToAnthropic } from '../proxy/transform/openaiChatToAnthropic.js'
+import { getChatResponseError, openaiChatToAnthropic } from '../proxy/transform/openaiChatToAnthropic.js'
+import { responsesTerminalStop } from '../proxy/transform/openaiResponsesTerminal.js'
 import { openaiResponsesToAnthropic } from '../proxy/transform/openaiResponsesToAnthropic.js'
 import type { AnthropicRequest } from '../proxy/transform/types.js'
 import {
@@ -76,6 +79,7 @@ import {
   ensureSettingsFileUpgraded,
 } from './persistentStorageMigrations.js'
 import {
+  assertProviderIndexWritable,
   buildProviderAuthEnv,
   buildProviderManagedEnv,
   getManagedEnvKeys,
@@ -88,14 +92,22 @@ import {
   normalizeModelMapping,
   normalizeProviderProxyConfig,
   normalizeProvidersIndex,
+  providerEnvForWrite,
   runtimeModelMapping,
   runtimeProviderProxy,
   providerNeedsProxy,
   resolveProviderApiFormat,
   resolveProviderApiKey,
 } from './providerRuntimeEnv.js'
-import { resolveEchoFlowSiHubFormat, resolveModelApiBaseUrl, resolveModelApiRule, type ModelApiFormatRule } from '../../shared/modelApiFormats.js'
+import {
+  resolveEchoFlowSiHubFormat,
+  resolveModelApiBaseUrl,
+  resolveModelApiRule,
+  withoutClientIdentityOption,
+  type ModelApiFormatRule,
+} from '../../shared/modelApiFormats.js'
 import { resolveModelReasoningProfile } from '../../shared/modelReasoning.js'
+import { isFullProviderSettingsEnv } from '../../shared/providerModelSlots.js'
 import { applyUpstreamHeaders, resolveUpstreamHeaders } from '../proxy/upstreamHeaders.js'
 import {
   getNetworkProxyFetchOptions,
@@ -324,6 +336,16 @@ function appendNewProviderToOrder(providerOrder: string[], providerId: string, e
 const queueProviderWrite = sequential(<T>(write: () => Promise<T>) => write())
 let clearingProviderAt: string | undefined
 
+// Pasted objects edit individual fields. Arrays, scalars and null replace the previous value.
+function mergeSettingsFragment(stored: Record<string, unknown>, fragment: Record<string, unknown>): Record<string, unknown> {
+  const edits = Object.entries(fragment).map(([key, value]) => {
+    const previous = Object.hasOwn(stored, key) ? normalizeJsonObject(stored[key]) : null
+    const patch = normalizeJsonObject(value)
+    return [key, previous && patch ? mergeSettingsFragment(previous, patch) : value]
+  })
+  return { ...stored, ...Object.fromEntries(edits) }
+}
+
 type ProviderCommit = {
   // Omitted leaves managed settings alone. Null removes the current overrides.
   provider?: SavedProvider | null
@@ -402,10 +424,11 @@ export class ProviderService {
         await assertProviderSettingsReady(root)
         const snapshot: JsonFileSnapshot = {}
         const index = await this.readIndexSnapshot(filePath, snapshot)
+        assertProviderIndexWritable(snapshot.raw)
         let published = false
         const commit = async (options: ProviderCommit = {}) => {
           assertSupportedSchema(index, CURRENT_PROVIDER_INDEX_SCHEMA_VERSION)
-          const contents = Buffer.from(JSON.stringify(index, null, 2) + '\n')
+          const contents = Buffer.from(stringifyJsonUpdate(index, snapshot.raw) + '\n')
           await this.commitSelection(root, { filePath, previous: snapshot.raw, contents }, options, signal)
           published = true
           options.onCommitted?.()
@@ -473,6 +496,30 @@ export class ProviderService {
     return this.managedSettingsService.readSettings()
   }
 
+  async applyManagedSettingsEdit(settings: Record<string, unknown>): Promise<void> {
+    if (!normalizeJsonObject(settings)) throw ApiError.badRequest('Expected a settings object')
+    const env = normalizeJsonObject(settings.env)
+    if (settings.env !== undefined && (!env || Object.values(env).some(value => typeof value !== 'string'))) {
+      throw ApiError.badRequest('Expected an environment object with string values')
+    }
+    // A failed switch may restore provider keys while the editor waits for the lease.
+    const switchingToOfficial = clearingProviderAt === this.getIndexPath()
+    await this.managedSettingsService.updateSettings(current => {
+      const next = mergeSettingsFragment(current, settings)
+      if (env) {
+        const previous = providerEnvForWrite(current.env)
+        if (!switchingToOfficial && isFullProviderSettingsEnv(env)) {
+          // Only the provider commit owns hidden routing fields. A disconnect
+          // after this preview write must leave the active provider usable.
+          const derived = new Set<string>(PROVIDER_DERIVED_ENV_KEYS)
+          const hidden = Object.entries(previous).filter(([key]) => derived.has(key.toUpperCase()))
+          next.env = { ...Object.fromEntries(hidden), ...env }
+        }
+      }
+      return { settings: next, result: undefined }
+    })
+  }
+
   async updateManagedSettings(
     settings: Record<string, unknown>,
     envPatch?: Record<string, string>,
@@ -484,7 +531,7 @@ export class ProviderService {
     await this.managedSettingsService.updateSettings(current => {
       const next = { ...current, ...settings }
       if (envPatch) {
-        next.env = { ...current.env as Record<string, string>, ...envPatch }
+        next.env = { ...providerEnvForWrite(current.env), ...envPatch }
       } else if (settings.env && switchingToOfficial) {
         const env = { ...settings.env as Record<string, string> }
         const previous = current.env as Record<string, string> | undefined
@@ -1233,8 +1280,7 @@ export class ProviderService {
 
   private async syncToSettings(provider: SavedProvider | null, commit: CommitJsonUpdate, selectMain = false): Promise<void> {
     await this.managedSettingsService.updateSettings((settings) => {
-      const existingEnv = (settings.env as Record<string, string>) || {}
-      const cleanedEnv = { ...existingEnv }
+      const cleanedEnv = { ...providerEnvForWrite(settings.env) }
 
       for (const key of getManagedEnvKeys()) {
         delete cleanedEnv[key]
@@ -1411,6 +1457,7 @@ export class ProviderService {
       }
     }
     const presetDefaultEnv = getPresetDefaultEnv(provider.presetId)
+    const requestCompatibility = withoutClientIdentityOption(provider.requestCompatibility)
     return {
       id: provider.id,
       name: provider.name,
@@ -1421,7 +1468,7 @@ export class ProviderService {
       authStrategy: provider.authStrategy ?? getPresetAuthStrategy(provider.presetId),
       modelApiFormats: getPresetModelApiFormats(provider.presetId),
       upstreamHeaders: getPresetUpstreamHeaders(provider.presetId),
-      ...(provider.requestCompatibility !== undefined && { requestCompatibility: provider.requestCompatibility }),
+      ...(requestCompatibility !== undefined && { requestCompatibility }),
       ...(provider.proxy !== undefined && { proxy: provider.proxy }),
     }
   }
@@ -1547,7 +1594,7 @@ export class ProviderService {
       format,
       authStrategy,
       networkSettings,
-      requestCompatibility: input.requestCompatibility,
+      requestCompatibility: withoutClientIdentityOption(input.requestCompatibility),
       upstreamHeaders,
     }
     const reasoning = resolveProbeReasoning(modelId, format, presetId)
@@ -1807,12 +1854,17 @@ function validateResponseBody(
   if (!body) return { ok: false, error: 'Empty response — not a valid API endpoint' }
 
   if (format === 'openai_chat') {
+    const error = getChatResponseError(body)
+    if (error) throw new Error(error)
     if (!Array.isArray(body.choices) || body.choices.length === 0) {
       return { ok: false, error: 'Response missing choices — not a valid Chat Completions endpoint' }
     }
     return { ok: true, model: (body.model as string) || undefined }
   }
   if (format === 'openai_responses') {
+    // Some gateways omit status in the connectivity reply. Honor any explicit
+    // terminal result before attempting the second, transformed request.
+    if (body.status !== undefined || body.error) responsesTerminalStop(body)
     if (!Array.isArray(body.output)) {
       return { ok: false, error: 'Response missing output — not a valid Responses API endpoint' }
     }

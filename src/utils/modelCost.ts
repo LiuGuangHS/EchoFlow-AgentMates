@@ -2,7 +2,7 @@ import type { BetaUsage as Usage } from '@anthropic-ai/sdk/resources/beta/messag
 import type { AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS } from 'src/services/analytics/index.js'
 import { logEvent } from 'src/services/analytics/index.js'
 import { setHasUnknownModelCost } from '../bootstrap/state.js'
-import { cacheCreationTokens } from '../services/api/emptyUsage.js'
+import { cacheCreationTokens, reportedCost, validCostAmount } from '../services/api/emptyUsage.js'
 import { isFastModeEnabled } from './fastMode.js'
 import {
   CLAUDE_3_5_HAIKU_CONFIG,
@@ -299,11 +299,11 @@ function tokensToUSDCost(modelCosts: ModelCosts, usage: Usage): number {
   )
 }
 
-export function getModelCosts(model: string, usage: Usage): ModelCosts {
+export function getModelCosts(model: string, usage: Usage, hasReceipt = !!reportedCost(usage)): ModelCosts {
   const shortName = getPricingModelName(model)
   const costs = knownModelCosts(shortName, usage.speed ?? undefined)
   if (!costs) {
-    trackUnknownModelCost(model, shortName)
+    if (!hasReceipt) trackUnknownModelCost(model, shortName)
     return (
       knownModelCosts(getPricingModelName(getDefaultMainLoopModelSetting())) ??
       DEFAULT_UNKNOWN_MODEL_COST
@@ -326,10 +326,75 @@ function trackUnknownModelCost(model: string, shortName: ModelShortName): void {
   setHasUnknownModelCost()
 }
 
+// Keep the numeric USD budget compatible with existing consumers. When a
+// request reports a receipt, only its original currency belongs in the UI.
+export type CostTotals = {
+  costUSD: number
+  reportedCosts?: Record<string, number>
+  estimatedCostUSD?: number
+  costUnavailable?: boolean
+}
+
+export type CostDisplay = {
+  costKind?: 'reported' | 'estimate' | 'mixed'
+  costDisplay: string
+}
+
+export function validReportedCosts(value: unknown): value is Record<string, number> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const entries = Object.entries(value)
+  return entries.length > 0 && entries.every(([unit, amount]) =>
+    /^[A-Z]{3}$/.test(unit) && validCostAmount(amount))
+}
+
+export function addCosts(total: CostTotals, addition: CostTotals): void {
+  if (total.reportedCosts || addition.reportedCosts) {
+    // Legacy all-estimate rows stored just costUSD. Once a receipt arrives,
+    // keep the estimate portion independent of the budget for non-USD calls.
+    const before = total.estimatedCostUSD ?? (total.reportedCosts || total.costUnavailable ? 0 : total.costUSD)
+    const extra = addition.estimatedCostUSD ?? (addition.reportedCosts || addition.costUnavailable ? 0 : addition.costUSD)
+    if (before + extra > 0) total.estimatedCostUSD = before + extra
+    if (addition.reportedCosts) {
+      const amounts = total.reportedCosts ??= {}
+      for (const [unit, amount] of Object.entries(addition.reportedCosts)) {
+        amounts[unit] = (amounts[unit] ?? 0) + amount
+        if (!validCostAmount(amounts[unit])) total.costUnavailable = true
+      }
+    }
+  }
+  if (addition.costUnavailable) total.costUnavailable = true
+  total.costUSD += addition.costUSD
+}
+
+export function formatCost(cost: number, maxDecimalPlaces: number = 4): string {
+  return `$${cost > 0.5 ? (Math.round(cost * 100) / 100).toFixed(2) : cost.toFixed(maxDecimalPlaces)}`
+}
+
+export function displayCosts({ costUSD, reportedCosts, estimatedCostUSD, costUnavailable }: CostTotals): CostDisplay {
+  if (costUnavailable || !validCostAmount(costUSD) ||
+      (estimatedCostUSD !== undefined && !validCostAmount(estimatedCostUSD))) return { costDisplay: 'n/a' }
+  if (reportedCosts === undefined) return { costKind: 'estimate', costDisplay: formatCost(costUSD) }
+  if (!validReportedCosts(reportedCosts)) return { costDisplay: 'n/a' }
+  const units = Object.keys(reportedCosts).sort((a, b) =>
+    a === 'USD' ? -1 : b === 'USD' ? 1 : a.localeCompare(b),
+  )
+  const parts = units.map(unit => {
+    const amount = reportedCosts[unit]!
+    return `${Number.isInteger(amount) ? amount : Number(amount.toPrecision(15))} ${unit}`
+  })
+  const mixed = estimatedCostUSD !== undefined
+  if (mixed) parts.push('~' + formatCost(estimatedCostUSD))
+  return { costKind: mixed ? 'mixed' : 'reported', costDisplay: parts.join(' + ') }
+}
+
 // Calculate the cost of a query in US dollars.
 // If the model's costs are not found, use the default model's costs.
 export function calculateUSDCost(resolvedModel: string, usage: Usage): number {
-  const modelCosts = getModelCosts(resolvedModel, usage)
+  const cost = reportedCost(usage)
+  if (cost?.currency === 'USD') return cost.amount
+  // A non-USD receipt stays in its own currency. Existing USD-only budget
+  // limits continue to use the token estimate without implying an FX rate.
+  const modelCosts = getModelCosts(resolvedModel, usage, !!cost)
   return tokensToUSDCost(modelCosts, usage)
 }
 

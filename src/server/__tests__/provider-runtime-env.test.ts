@@ -57,19 +57,22 @@ describe('providerRuntimeEnv', () => {
     await fs.rm(tmpDir, { recursive: true, force: true })
   })
 
-  test.each(['PowerShell BOM', 'invalid UTF-8'])('synchronous provider readers handle %s consistently', async encoding => {
+  test.each(['PowerShell BOM', 'PowerShell UTF-16LE', 'invalid UTF-8', 'duplicate key'])('synchronous provider readers handle %s consistently', async encoding => {
     const { id, models, file, index } = await savedRoute()
     index.activeId = id
     index.providers[0].apiFormat = 'openai_chat'
-    const prefix = encoding === 'PowerShell BOM' ? '\uFEFF' : ''
-    const bytes = Buffer.from(prefix + JSON.stringify(index))
+    const prefix = encoding.startsWith('PowerShell') ? '\uFEFF' : ''
+    const raw = encoding === 'duplicate key'
+      ? JSON.stringify(index).replace('{', '{"activeId":null,')
+      : JSON.stringify(index)
+    const bytes = Buffer.from(prefix + raw, encoding === 'PowerShell UTF-16LE' ? 'utf16le' : 'utf8')
     if (encoding === 'invalid UTF-8') bytes[bytes.indexOf(models.main)] = 0xff
     await fs.writeFile(file, bytes)
 
     const active = readActiveProviderManagedEnv(tmpDir)
     const saved = readSavedProviderRuntime(tmpDir, id)
     const needsProxy = activeProviderNeedsProxy(tmpDir)
-    if (encoding === 'PowerShell BOM') {
+    if (encoding.startsWith('PowerShell')) {
       expect(active?.ANTHROPIC_MODEL).toBe(models.main)
       expect(saved).toMatchObject({ provider: { id, models }, needsProxy: true })
       expect(needsProxy).toBe(true)
@@ -352,6 +355,26 @@ describe('providerRuntimeEnv', () => {
     expect(readEnvWithLegacy(env, 'IMAGE_API_KEY')).toBeUndefined()
     expect(readEnvWithLegacy(env, 'IMAGE_MODEL')).toBeUndefined()
     expect(readEnvWithLegacy(env, 'IMAGE_PROTOCOL')).toBeUndefined()
+  })
+
+  test('clears prior account aliases from managed settings and the next runtime while preserving custom environment', async () => {
+    const service = new ProviderService()
+    const { id } = await savedRoute()
+    const previous = {
+      AGENTMATES_IMAGE_API_KEY: 'other-key', CC_HAHA_IMAGE_PROVIDER_ID: 'old-provider',
+      AGENTMATES_GROK_OAUTH_PROVIDER: '1', CC_HAHA_DEEPSEEK_OAUTH_PROVIDER: '1',
+      CUSTOM_ENV: 'keep',
+    }
+    await service.updateManagedSettings({ env: previous })
+    await service.activateProvider(id)
+    const stored = await service.getManagedSettings()
+    for (const env of [stored.env, mergeActiveProviderManagedEnv(previous, tmpDir)]) {
+      expect(env).toMatchObject({ CUSTOM_ENV: 'keep' })
+      expect(env).not.toHaveProperty('AGENTMATES_IMAGE_API_KEY')
+      expect(env).not.toHaveProperty('CC_HAHA_IMAGE_PROVIDER_ID')
+      expect(env).not.toHaveProperty('AGENTMATES_GROK_OAUTH_PROVIDER')
+      expect(env).not.toHaveProperty('CC_HAHA_DEEPSEEK_OAUTH_PROVIDER')
+    }
   })
 
   test('keeps Claude Code effort capabilities for an unlisted custom model', async () => {

@@ -1,4 +1,4 @@
-import { stat } from 'node:fs/promises'
+import { realpath, stat } from 'node:fs/promises'
 import { isMobileSidecar } from '../../utils/desktopBundledCli.js'
 import { resolveMobileProject } from './mobileProject.js'
 import { sessionService } from './sessionService.js'
@@ -10,6 +10,7 @@ import { resolveSessionRuntime, validateSessionRuntime } from './sessionModelCat
 import { setScheduledSessionTaskExecutor, type ScheduledSessionTaskInput, type ScheduledSessionTaskResult } from './scheduledTaskExecution.js'
 import { formatScheduledTaskPrompt } from '../../utils/scheduledTaskMessage.js'
 import { registerScheduledTaskNotificationRun } from './scheduledTaskNotificationDecision.js'
+import { reviewConfirmation } from './scheduledReview.js'
 
 export function configureScheduledTaskHost(serverHost: string, serverPort: number): () => void {
   return setScheduledSessionTaskExecutor({
@@ -24,11 +25,18 @@ export function configureScheduledTaskHost(serverHost: string, serverPort: numbe
 
 async function resolveTarget(input: ScheduledSessionTaskInput): Promise<string> {
   const { task } = input
+  if (task.review && !input.review) throw new Error('Missing scheduled review range')
+  async function checkWorkspace(workDir: string | null | undefined): Promise<string> {
+    if (!workDir || !(await stat(workDir)).isDirectory()) throw new Error('Scheduled task workspace is unavailable')
+    if (input.review && await realpath(workDir) !== input.review.workDir) {
+      throw new Error('Scheduled review workspace changed before delivery')
+    }
+    return workDir
+  }
   if (task.execution?.kind === 'session') {
     const id = task.execution.targetSessionId
     if (!await sessionService.getSessionSummary(id)) throw new Error('Scheduled task target session no longer exists')
-    const workDir = await sessionService.getSessionWorkDir(id)
-    if (!workDir || !(await stat(workDir)).isDirectory()) throw new Error('Scheduled task workspace is unavailable')
+    const workDir = await checkWorkspace(await sessionService.getSessionWorkDir(id))
     if (isMobileSidecar() && !await sessionService.matchesMobileSessionProject(
       await sessionService.getSessionLaunchInfo(id), workDir,
     )) throw new Error('Scheduled task workspace is unavailable')
@@ -39,8 +47,7 @@ async function resolveTarget(input: ScheduledSessionTaskInput): Promise<string> 
   const source = task.sourceSessionId
   const sourceInfo = source ? await sessionService.getSessionLaunchInfo(source) : undefined
   if (source && !sourceInfo) throw new Error('Scheduled task source session no longer exists')
-  const workDir = task.folderPath || sourceInfo?.workDir
-  if (!workDir || !(await stat(workDir)).isDirectory()) throw new Error('Scheduled task workspace is unavailable')
+  const workDir = await checkWorkspace(task.folderPath || sourceInfo?.workDir)
   if (isMobileSidecar()) await resolveMobileProject(workDir)
   // An omitted provider follows the desktop default; explicit null means Claude
   // official. Keep those distinct, including when multiple providers share a model.
@@ -98,7 +105,8 @@ export async function executeScheduledSessionTask(
       if (!await input.canSend()) throw new Error('Scheduled task changed while waiting for the conversation')
     }
   } catch (error) {
-    return { status: input.signal.aborted ? 'timeout' : 'failed', sessionId, error: error instanceof Error ? error.message : String(error) }
+    return { status: input.signal.aborted ? 'timeout' : 'failed', sessionId, error: error instanceof Error ? error.message : String(error),
+      ...(input.review && { delivery: 'not-sent' as const }) }
   }
   const target = sessionId
   const notification = registerScheduledTaskNotificationRun(input.runId, target)
@@ -119,6 +127,21 @@ export async function executeScheduledSessionTask(
   const finishResult = (message: Record<string, any>) => {
     const output = String(message.result ?? message.errors?.join('\n') ?? '')
     const failed = message.is_error || (message.subtype && message.subtype !== 'success')
+    if (input.review && dispatch?.exitedWithoutResult) {
+      finish({ status: 'failed', delivery: 'uncertain', output, error: output || 'Scheduled review ended without a confirmed result' })
+      return
+    }
+    if (input.review && !failed) {
+      const lines = output.trimEnd().split(/\r?\n/)
+      const confirmed = lines.pop() === reviewConfirmation(input.review.range.head)
+      const findings = lines.join('\n').trimEnd()
+      if (message.is_error !== false || !confirmed || !findings.trim()) {
+        finish({ status: 'failed', delivery: 'uncertain', output, error: 'The session did not confirm the complete Git review range.' })
+      } else {
+        finish({ status: 'completed', output: findings })
+      }
+      return
+    }
     finish({ status: failed ? 'failed' : 'completed', output, ...(failed ? { error: output || 'Scheduled task failed' } : {}) })
   }
   const abort = () => {
@@ -129,13 +152,13 @@ export async function executeScheduledSessionTask(
   dispose = observeSessionTurns(event => {
     if (event.sessionId !== target) return
     if (event.type === 'stopped' && (!dispatch || dispatch.isCurrent())) {
-      finish({ status: 'failed', error: 'Scheduled task was stopped by the user' })
+      finish({ status: 'failed', error: 'Scheduled task was stopped by the user', ...(input.review && { delivery: 'uncertain' as const }) })
       return
     }
     // Once bound, only the original CLI's turn callback can attribute a result.
     if (dispatch || event.type !== 'output') return
     const message = event.message
-    if (message.type === 'system' && message.subtype === 'session_message_receipt' && message.message_id === input.occurrenceId && message.status === 'consumed') {
+    if (message.type === 'system' && message.subtype === 'session_message_receipt' && message.message_id === input.occurrenceId && message.status === 'consumed' && !message.duplicate) {
       consumed = true
     }
     if (consumed && message.type === 'result' && !message.parent_tool_use_id && typeof message.is_error === 'boolean') {
@@ -160,14 +183,17 @@ export async function executeScheduledSessionTask(
     } else if (ack.status === 'consumed' && (dispatch || !consumed)) {
       // A previous process already accepted this occurrence. Never replay an
       // uncertain external action merely because its final result is missing.
-      finish({ status: 'failed', error: 'This task was already delivered; inspect the linked session for its result' })
+      finish({ status: 'failed', error: 'This task was already delivered; inspect the linked session for its result', ...(input.review && { delivery: 'uncertain' as const }) })
     } else if (dispatch) {
-      finish({ status: 'failed', error: 'Scheduled task ended without a confirmed result' })
+      finish({ status: 'failed', error: 'Scheduled task ended without a confirmed result', ...(input.review && { delivery: 'uncertain' as const }) })
     }
     return await completion
   } catch (error) {
     const stop = !settled && dispatch?.isCurrent()
-    finish({ status: 'failed', error: error instanceof Error ? error.message : String(error) })
+    finish({
+      status: 'failed', error: error instanceof Error ? error.message : String(error),
+      ...(input.review && { delivery: dispatch || consumed ? 'uncertain' as const : 'not-sent' as const }),
+    })
     if (stop) stopScheduledTaskTurn(target, input.occurrenceId)
     await dispatch?.completed
     return await completion

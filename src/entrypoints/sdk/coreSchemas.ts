@@ -5,6 +5,7 @@
  * Core SDK types infer their wire fields from these schemas.
  */
 
+import { EXPERTISE_IDS, parseExpertiseIds } from '../../shared/expertise.js'
 import { scheduledTaskMetadataSchema } from '../../utils/scheduledTaskMessage.js'
 import { z } from 'zod/v4'
 import { HooksSchema } from '../../schemas/hooks.js'
@@ -34,6 +35,9 @@ export const ModelUsageSchema = lazySchema(() =>
     cacheCreationInputTokens: z.number(),
     webSearchRequests: z.number(),
     costUSD: z.number(),
+    reportedCosts: z.record(z.string().regex(/^[A-Z]{3}$/), z.number().nonnegative()).optional(),
+    estimatedCostUSD: z.number().nonnegative().optional(),
+    costUnavailable: z.boolean().optional(),
     contextWindow: z.number(),
     maxOutputTokens: z.number(),
   }),
@@ -1306,6 +1310,11 @@ const SDKUserMessageContentSchema = lazySchema(() =>
     parent_tool_use_id: z.string().nullable(),
     isSynthetic: z.boolean().optional(),
     ultracode: z.boolean().optional(),
+    expertise: z.object({
+      version: z.literal(1),
+      ids: z.array(z.enum(EXPERTISE_IDS)).max(EXPERTISE_IDS.length)
+        .refine(ids => parseExpertiseIds(ids) !== undefined),
+    }).optional(),
     tool_use_result: z.unknown().optional(),
     priority: z.enum(['now', 'next', 'later']).optional(),
     timestamp: z

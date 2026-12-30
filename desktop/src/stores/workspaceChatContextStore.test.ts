@@ -1,4 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { endConnection } from '@/api/connectionLifetime'
+import { useWorkspaceStore } from './workspaceStore'
 import {
   formatWorkspaceReferenceLocation,
   formatWorkspaceReferencePrompt,
@@ -46,6 +48,105 @@ describe('workspaceChatContextStore', () => {
     const references = (session = 'main') =>
       useWorkspaceChatContextStore.getState().referencesBySession[session] ?? []
     const prefix = 'x'.repeat(48)
+    const review = { ...comment, source: { kind: 'commit', commit: 'abc' } as const, snapshot: 's1' }
+    const notes = (session = 'main') => useWorkspaceChatContextStore.getState().reviewNotesBySession[session] ?? []
+
+    it('keeps identical review comments on different displayed snapshots', () => {
+      const store = useWorkspaceChatContextStore.getState()
+      const anchor = { ...comment, source: { kind: 'commit', commit: 'abc' } as const }
+      store.addReference('main', { ...anchor, snapshot: 'a' })
+      store.addReference('main', { ...anchor, snapshot: 'b' })
+      expect(references().map(card => card.snapshot)).toEqual(['a', 'b'])
+    })
+
+    it('retires review state on browser host changes without consuming ordinary references', () => {
+      const store = useWorkspaceChatContextStore.getState()
+      store.addReference('main', review)
+      store.addReference('main', { kind: 'file', name: 'doc', path: 'doc' })
+      store.addReference('side', { kind: 'chat-selection', name: 'text', quote: 'text', path: '' })
+      endConnection()
+      expect(notes()).toHaveLength(0)
+      expect(references()).toMatchObject([{ kind: 'file', path: 'doc' }])
+      expect(references('side')).toMatchObject([{ kind: 'chat-selection', quote: 'text' }])
+    })
+
+    it('consumes only submitted versions, including when a card is reattached with its old ID', () => {
+      const store = useWorkspaceChatContextStore.getState()
+      const file = { kind: 'file' as const, path: 'doc', name: 'doc' }
+      store.addReference('main', review)
+      store.addReference('main', file)
+      const submitted = references()
+      store.addReference('main', review)
+      store.addReference('main', file)
+      store.addReference('main', { ...review, snapshot: 's2' })
+      const newer = references()
+      store.submitReferences('main', submitted, { deliveryId: 'msg1' })
+      expect(references()).toEqual(newer)
+      expect(newer[0]).toMatchObject({ id: submitted[0]!.id, version: 2 })
+      expect(notes()).toEqual(expect.arrayContaining([
+        expect.objectContaining({ snapshot: 's1', version: 1, status: 'sending' }),
+        expect.objectContaining({ snapshot: 's1', version: 2, status: 'draft' }),
+        expect.objectContaining({ snapshot: 's2', version: 1, status: 'draft' }),
+      ]))
+      store.confirmReviewDelivery('main', 'msg1')
+      store.completeReviewTurn('main')
+      expect(notes().filter(note => note.status === 'draft')).toHaveLength(2)
+      expect(store.getPendingReviewCount('main')).toBe(1)
+    })
+
+    it('isolates receipts and opens the exact review, with cancellable follow-ups and explicit acceptance', () => {
+      const store = useWorkspaceChatContextStore.getState()
+      store.addReference('main', review)
+      store.addReference('side', review)
+      store.submitReferences('main', references(), { deliveryId: 'msg1' })
+      store.confirmReviewDelivery('main', 'another')
+      store.confirmReviewDelivery('side', 'msg1')
+      store.completeReviewTurn('main')
+      expect(store.openPendingReview('main')).toBeNull()
+      expect(notes('side')[0]?.status).toBe('draft')
+      store.confirmReviewDelivery('main', 'msg1')
+      expect(notes()[0]?.status).toBe('delivered')
+      store.completeReviewTurn('main')
+      store.completeReviewTurn('main')
+      const pending = notes()[0]!
+      const tabId = store.openPendingReview('main', pending.id)
+      expect(useWorkspaceStore.getState().getTab('main', tabId!)).toMatchObject({
+        kind: 'review', source: review.source, selectedPath: review.path,
+      })
+      expect(store.getPendingReviewCount('main')).toBe(1)
+      store.followUpReviewNote('main', pending, '   ')
+      expect(references()).toHaveLength(0)
+      store.followUpReviewNote('main', pending, 'What changed?')
+      store.resolveReviewNote('main', pending)
+      expect(references()).toMatchObject([{ note: 'What changed?', id: pending.id, version: 2 }])
+      expect(notes()[0]?.status).toBe('draft')
+      store.removeReference('main', pending.id)
+      expect(notes()).toEqual([pending])
+      store.resolveReviewNote('main', pending)
+      store.confirmReviewDelivery('main', 'msg1')
+      store.completeReviewTurn('main')
+      expect(notes()[0]?.status).toBe('resolved')
+      expect(store.getPendingReviewCount('main')).toBe(0)
+      store.clearSession('main')
+      expect(notes()).toEqual([])
+      expect(notes('side')).toHaveLength(1)
+    })
+
+    it('does not repopulate a deleted session on late delivery or transfer another chat’s references', () => {
+      const store = useWorkspaceChatContextStore.getState()
+      store.addReference('old', review)
+      const submitted = references('old')
+      store.addReference('other', { kind: 'chat-selection', name: 'quote', quote: 'keep', path: '' })
+      store.moveReferences('old', 'new')
+      store.submitReferences('new', submitted, { unknown: true })
+      store.completeReviewTurn('new')
+      expect(notes('new')[0]?.status).toBe('unknown')
+      expect(notes('old')).toHaveLength(0)
+      store.clearSession('new')
+      store.submitReferences('new', submitted, { deliveryId: 'late' })
+      expect(notes('new')).toEqual([])
+      expect(references('other')).toHaveLength(1)
+    })
 
     it.each([
       ['notes with the same prefix', { note: prefix + 'A' }, { note: prefix + 'B' }],

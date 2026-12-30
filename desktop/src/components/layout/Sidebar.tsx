@@ -25,18 +25,21 @@ import { GlobalSearchModal } from '../search/GlobalSearchModal'
 import { FindInPageModal } from '../search/FindInPageModal'
 import { ProjectEditorModal, type ProjectEditorSubmission } from './ProjectEditorModal'
 import { SidebarTaskList } from './SidebarTaskList'
+import { groupTaskInbox, needsDecision } from '@/features/taskInbox/taskInboxModel'
+import { useTaskInbox } from '@/features/taskInbox/useTaskInbox'
+import { useOpenInboxTask } from '@/features/taskInbox/useOpenInboxTask'
 import { SidebarGitStatus } from '@/components/workbench/GitReviewStatus'
 import { SIDEBAR_PROJECT_SESSION_PREVIEW_LIMIT } from '../../lib/sessionListPagination'
 import { ProjectSessionList, notifyProjectHistoryAtSidebarBottom } from '@/components/layout/ProjectSessionList'
 import { ArchivedSessionsPanel } from '@/components/layout/ArchivedSessionsPanel'
 import { SidebarMenu, SidebarMenuItem } from '@/components/layout/SidebarMenuItem'
 import { getPhoneWorkspace } from '@/lib/phoneWorkspace'
+import { isPhoneWorkspaceSession } from '../../../../src/shared/phoneWorkspace'
 import { isTouchH5Document } from '@/lib/touchH5'
 import { ApiError } from '@/api/client'
 import { connectionSignal, subscribeConnection } from '@/api/connectionLifetime'
 import { isSessionDeleteAbort } from '@/stores/tabClose'
 import {
-  buildSidebarTaskGroups,
   getSessionProjectKey,
   getSessionProjectCompareKey,
   getSessionWorkspaceLabel,
@@ -378,14 +381,6 @@ export function Sidebar({
   // identical — so it stays silent in both the visible sidebar and the live
   // region instead of taking a row to explain itself.
   const selectedCount = selectedSessionIds.size
-  const sessionsById = useMemo(
-    () => new Map(sessions.map((session) => [session.id, session])),
-    [sessions],
-  )
-  const pinnedRows = useMemo(() => pinnedIds.flatMap(id => {
-    const row = sessionsById.get(id)
-    return row && !row.archived && !hiddenProjectKeys.has(currentProjectKey(getSessionProjectKey(row))) ? [row] : []
-  }), [pinnedIds, sessionsById, hiddenProjectKeys, currentProjectKey])
   const runningSessionIds = useMemo(() => {
     const ids = new Set<string>()
     for (const tab of tabs) {
@@ -400,6 +395,26 @@ export function Sidebar({
   // 卡片还开着的时候把 chatState 改掉，按它判定会在有卡的会话上熄灯。tab 栏与
   // 这里共用同一个 `sessionNeedsAttention`，不要各写各的。
   const attentionSessionIds = useMemo(() => new Set(attentionSessionIdList), [attentionSessionIdList])
+  const inboxVisible = (sidebarOpen && isTaskView && !archiveView) || activeModal === 'globalSearch'
+  const inbox = useTaskInbox(inboxVisible, sessions, runningSessionIds)
+  const forgetInboxRows = inbox.forget
+  const openInboxTask = useOpenInboxTask(onNavigate)
+  const sessionsById = useMemo(() => {
+    const rows = new Map(sessions.map(session => [session.id, session]))
+    if (isTaskView) {
+      for (const [id, item] of inbox.items) rows.set(id, item.session)
+    }
+    return rows
+  }, [inbox.items, isTaskView, sessions])
+  const pinnedRows = useMemo(() => pinnedIds.flatMap(id => {
+    const row = sessionsById.get(id)
+    return row && !row.archived && !hiddenProjectKeys.has(currentProjectKey(getSessionProjectKey(row))) ? [row] : []
+  }), [pinnedIds, sessionsById, hiddenProjectKeys, currentProjectKey])
+  const archiveBusy = useCallback((id: string) => {
+    if (runningSessionIds.has(id) || attentionSessionIds.has(id)) return true
+    const item = inbox.items.get(id)
+    return !!item && (needsDecision(item) || item.execution === 'running' || item.execution === 'waiting_team')
+  }, [attentionSessionIds, inbox.items, runningSessionIds])
   // Row times ("10m ago") and the task view's day buckets read the clock. They
   // used to refresh as a side effect of re-rendering on every streamed token;
   // a minute tick keeps them current without that.
@@ -411,13 +426,12 @@ export function Sidebar({
   const taskGroups = useMemo(() => {
     if (!isTaskView) return []
     // 隐藏的项目在任务视图里也要隐藏，否则两个视图对「有哪些会话」说法不一致。
-    const visibleSessions = hiddenProjectKeys.size === 0
-      ? filteredSessions
-      : filteredSessions.filter((session) => !hiddenProjectKeys.has(currentProjectKey(getSessionProjectKey(session))))
+    const visible = [...inbox.items.values()].filter(({ session }) =>
+      !pinned.has(session.id) && !hiddenProjectKeys.has(currentProjectKey(getSessionProjectKey(session))))
     // `clockMinute` only schedules the regrouping; the buckets read the clock now.
     void clockMinute
-    return buildSidebarTaskGroups(visibleSessions.filter(row => !pinned.has(row.id)), runningSessionIds, Date.now())
-  }, [clockMinute, currentProjectKey, filteredSessions, hiddenProjectKeys, isTaskView, pinned, runningSessionIds])
+    return groupTaskInbox(visible, Date.now())
+  }, [clockMinute, currentProjectKey, hiddenProjectKeys, inbox.items, isTaskView, pinned])
   const displayedGroups = useMemo(() => pinnedRows.length
     ? [{ id: 'pinned' as const, sessions: pinnedRows }, ...taskGroups] : taskGroups, [pinnedRows, taskGroups])
   const filteredSessionIds = useMemo(() => [
@@ -816,8 +830,11 @@ export function Sidebar({
         ? cachedLookup.request
         : sessionsApi.getRepositoryContext(sourceFolder))
         .catch(() => null)
-      await desktopUiPreferencesApi.updateProjectDirectories(sourceFolder, additionalDirectories)
-      const sessionId = await useSessionStore.getState().createSession(sourceFolder)
+      const { projectKey } = await desktopUiPreferencesApi.updateProjectDirectories(sourceFolder, additionalDirectories)
+      const { createSession } = useSessionStore.getState()
+      const sessionId = projectKey === sourceFolder
+        ? await createSession(sourceFolder)
+        : await createSession(sourceFolder, { projectKey })
       restoreHiddenProjectForWorkDir(sourceFolder)
 
       useTabStore.getState().openTab(sessionId, t('sidebar.newSession'))
@@ -996,7 +1013,7 @@ export function Sidebar({
   const handleArchive = useCallback(async (id: string) => {
     const owner = connectionSignal()
     setContextMenu(null)
-    const title = sessions.find((session) => session.id === id)?.title || t('tabs.untitled')
+    const title = sessionsById.get(id)?.title || t('tabs.untitled')
     try {
       await setSessionArchived(id, true)
     } catch (error) {
@@ -1007,8 +1024,10 @@ export function Sidebar({
       })
       return
     }
-    if (!owner.aborted) showArchiveUndo(owner, [id], t('sidebar.archivedToast', { title }))
-  }, [addToast, sessions, setSessionArchived, showArchiveUndo, t])
+    if (owner.aborted) return
+    forgetInboxRows([id])
+    showArchiveUndo(owner, [id], t('sidebar.archivedToast', { title }))
+  }, [addToast, forgetInboxRows, sessionsById, setSessionArchived, showArchiveUndo, t])
 
   const confirmDelete = useCallback(async () => {
     if (!pendingDeleteSessionId || isDeleting) return
@@ -1026,11 +1045,12 @@ export function Sidebar({
     }
     if (owner.aborted) return
     forgetPins([pendingDeleteSessionId])
+    forgetInboxRows([pendingDeleteSessionId])
     disconnectSession(pendingDeleteSessionId)
     releaseWorkspaceSession(pendingDeleteSessionId)
     closeTab(pendingDeleteSessionId)
     setPendingDeleteSessionId(null)
-  }, [addToast, closeTab, deleteSession, disconnectSession, forgetPins, isDeleting, pendingDeleteSessionId, t])
+  }, [addToast, closeTab, deleteSession, disconnectSession, forgetInboxRows, forgetPins, isDeleting, pendingDeleteSessionId, t])
 
   const handleBatchSessionClick = useCallback((event: React.MouseEvent, id: string) => {
     if (event.shiftKey && lastSelectedSessionId) {
@@ -1054,10 +1074,15 @@ export function Sidebar({
       handleBatchSessionClick(event, session.id)
       return
     }
+    const item = isTaskView && inbox.items.get(session.id)
+    if (item) {
+      void openInboxTask(item, item.decisions[0] ?? (item.reviewCount ? 'review' : undefined))
+      return
+    }
     useSessionStore.getState().openHistoricalSession(session)
     useChatStore.getState().connectToSession(session.id)
     onNavigate?.()
-  }, [handleBatchSessionClick, isBatchMode, onNavigate])
+  }, [handleBatchSessionClick, inbox.items, isBatchMode, isTaskView, onNavigate, openInboxTask])
 
   const handleExitBatchMode = useCallback(() => {
     exitBatchMode()
@@ -1075,7 +1100,7 @@ export function Sidebar({
     const owner = connectionSignal()
     // Running or waiting sessions would be refused one by one; skip them up
     // front and count them with the server's refusals.
-    const busyIds = ids.filter((id) => runningSessionIds.has(id) || attentionSessionIds.has(id))
+    const busyIds = ids.filter(archiveBusy)
     const eligibleIds = ids.filter((id) => !busyIds.includes(id))
     setIsBatchArchiving(true)
     try {
@@ -1084,6 +1109,7 @@ export function Sidebar({
         : { successes: [], failures: [] }
       if (owner.aborted) return
       if (successes.length > 0) {
+        forgetInboxRows(successes)
         showArchiveUndo(owner, successes, t('sidebar.batchArchiveSucceeded', { count: successes.length }))
       }
       const failedCount = busyIds.length + failures.length
@@ -1095,7 +1121,7 @@ export function Sidebar({
     } finally {
       if (!owner.aborted) setIsBatchArchiving(false)
     }
-  }, [addToast, attentionSessionIds, handleExitBatchMode, runningSessionIds, setSessionsArchived, showArchiveUndo, t])
+  }, [addToast, archiveBusy, forgetInboxRows, handleExitBatchMode, setSessionsArchived, showArchiveUndo, t])
 
   const requestBatchDelete = useCallback((ids: string[]) => {
     if (ids.length === 0) return
@@ -1112,6 +1138,7 @@ export function Sidebar({
       const result = await deleteSessions(ids)
       if (owner.aborted) return
       forgetPins(result.successes)
+      forgetInboxRows(result.successes)
       for (const sessionId of result.successes) {
         disconnectSession(sessionId)
         releaseWorkspaceSession(sessionId)
@@ -1144,7 +1171,7 @@ export function Sidebar({
     } finally {
       if (!owner.aborted) setIsDeleting(false)
     }
-  }, [addToast, closeTab, deleteSessions, disconnectSession, forgetPins, handleExitBatchMode, isDeleting, pendingBatchDeleteSessionIds, t])
+  }, [addToast, closeTab, deleteSessions, disconnectSession, forgetInboxRows, forgetPins, handleExitBatchMode, isDeleting, pendingBatchDeleteSessionIds, t])
 
   const toggleGroupSelection = useCallback((ids: string[]) => {
     const allSelected = ids.every((id) => selectedSessionIds.has(id))
@@ -1456,11 +1483,12 @@ export function Sidebar({
                 </div>
               </div>
             )}
+            {/* Keep the focus ring inside the list and above the desktop settings dock. */}
             <div
               ref={sessionScrollAreaRef}
               onScroll={(event) => notifyProjectHistoryAtSidebarBottom(event.currentTarget)}
               data-testid="sidebar-session-scroll-area"
-              className={`sidebar-scroll-area group/sidebar-list overflow-y-auto px-2.5 pt-3 ${touch ? 'h-40 grow shrink-0' : 'min-h-0 flex-1 pb-20'}`}
+              className={`sidebar-scroll-area group/sidebar-list overflow-y-auto px-2.5 pt-3 ${touch ? 'h-40 grow shrink-0' : 'min-h-0 flex-1 pb-20 scroll-pt-3 scroll-pb-[60px]'}`}
               style={touch ? { paddingBottom: 12 } : undefined}
             >
               {/* Refresh and batch-manage used to sit beside the search box as
@@ -1478,7 +1506,10 @@ export function Sidebar({
                   createLabel={t('sidebar.newProject')}
                   refreshLabel={t('sidebar.refreshSessions')}
                   refreshing={showRefreshLoading}
-                  onRefresh={() => void refreshSessionsNow()}
+                  onRefresh={() => {
+                    void refreshSessionsNow()
+                    if (isTaskView) inbox.refresh()
+                  }}
                   batchLabel={isBatchMode ? t('sidebar.batchExit') : t('sidebar.batchManage')}
                   batchActive={isBatchMode}
                   onToggleBatch={isBatchMode ? handleExitBatchMode : enterBatchMode}
@@ -1490,9 +1521,12 @@ export function Sidebar({
                   actionsRef={projectHeaderActionsRef}
                 />
               )}
+              {isTaskView && !archiveView && inbox.stale && (
+                <p role="status" className="px-2 py-1 text-xs text-[var(--color-text-secondary)]">{t('inbox.stale')}</p>
+              )}
               {archiveView ? null : showInitialLoading ? (
                 <LoadingState variant="inline" size="sm" className="w-full justify-center px-2 py-4" label={t('common.loading')} />
-              ) : filteredSessions.length === 0 && (isTaskView || visibleProjectGroups.length === 0) && (
+              ) : (isTaskView ? displayedGroups.length === 0 : filteredSessions.length === 0 && visibleProjectGroups.length === 0) && (
                 <div className="px-2 py-2">
                   <EmptyState variant="inline" title={t('sidebar.noSessions')} />
                 </div>
@@ -1502,9 +1536,10 @@ export function Sidebar({
               ) : (isTaskView || pinnedRows.length > 0) && (
                 <SidebarTaskList
                   groups={displayedGroups}
+                  inbox={isTaskView ? { ...inbox, open: openInboxTask } : undefined}
                   activeTabId={activeTabId}
                   runningSessionIds={runningSessionIds}
-                  attentionSessionIds={attentionSessionIds}
+                  attentionSessionIds={isTaskView ? inbox.attention.ids : attentionSessionIds}
                   selectedSessionIds={selectedSessionIds}
                   isBatchMode={isBatchMode}
                   renamingId={rename?.id}
@@ -1824,11 +1859,14 @@ export function Sidebar({
             <SidebarMenuItem
               key={action}
               icon={action === 'copy' ? <Copy size={16} strokeWidth={ICON_STROKE} /> : <Download size={16} strokeWidth={ICON_STROKE} />}
+              disabled={action === 'export' && !!workspace && (!workspace.markdownExport || !isPhoneWorkspaceSession(contextMenu.id))}
               onClick={async () => {
                 setContextMenu(null)
                 const title = sessionsById.get(contextMenu.id)?.title || t('tabs.untitled')
                 const message = await runSessionMarkdown(contextMenu.id, title, action)
-                if (message) addToast({ type: message === 'common.copied' ? 'success' : 'error', message: t(message) })
+                if (!message) return
+                const success = message === 'common.copied' || message === 'common.fileSaved'
+                addToast({ type: success ? 'success' : 'error', message: t(message) })
               }}
             >
               {t(action === 'copy' ? 'sidebar.copyMarkdown' : 'sidebar.exportMarkdown')}
@@ -1846,8 +1884,8 @@ export function Sidebar({
           </SidebarMenuItem>
           <SidebarMenuItem
             icon={<Archive size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />}
-            disabled={runningSessionIds.has(contextMenu.id) || attentionSessionIds.has(contextMenu.id)}
-            title={runningSessionIds.has(contextMenu.id) || attentionSessionIds.has(contextMenu.id) ? t('sidebar.archiveBusy') : undefined}
+            disabled={archiveBusy(contextMenu.id)}
+            title={archiveBusy(contextMenu.id) ? t('sidebar.archiveBusy') : undefined}
             onClick={() => void handleArchive(contextMenu.id)}
           >
             {t('sidebar.archiveSession')}
@@ -2067,7 +2105,14 @@ export function Sidebar({
         loading={isDeleting}
       />
 
-      <GlobalSearchModal open={activeModal === 'globalSearch'} onClose={closeModal} projects={searchableProjects} onProject={showProject} />
+      <GlobalSearchModal
+        open={activeModal === 'globalSearch'}
+        onClose={closeModal}
+        projects={searchableProjects}
+        onProject={showProject}
+        attentionSessionIds={inbox.attention.ids}
+        attentionSessions={inbox.attention.rows}
+      />
       <FindInPageModal open={activeModal === 'findInPage'} onClose={closeModal} />
     </aside>
   )

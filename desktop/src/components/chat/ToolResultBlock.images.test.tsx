@@ -1,8 +1,9 @@
 import '@testing-library/jest-dom'
-import { cleanup, render, screen } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { useSettingsStore } from '@/stores/settingsStore'
+import { quadrantPng } from '@/test/fixtures/png'
 import { ToolResultBlock } from './ToolResultBlock'
 
 const MARKER = Buffer.from('UNIQUE_IMAGE_PAYLOAD_MARKER').toString('base64')
@@ -34,8 +35,43 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
+  vi.unstubAllGlobals()
   restoreUrlMember('createObjectURL', savedUrlMembers.create)
   restoreUrlMember('revokeObjectURL', savedUrlMembers.revoke)
+})
+
+it('previews only successful, identified standalone MCP results and keeps the original text through a retry', async () => {
+  const request = vi.fn<typeof fetch>()
+    .mockResolvedValueOnce(new Response(null, { status: 503 }))
+    .mockResolvedValueOnce(new Response(new Uint8Array(quadrantPng()), { headers: { 'Content-Type': 'image/png' } }))
+  vi.stubGlobal('fetch', request)
+  const url = 'https://images.example.test/history.png?version=2'
+  const text = 'Saved chart: ' + url
+  const result = (toolName?: string, isError = false, standalone = true) => (
+    <ToolResultBlock standalone={standalone} toolName={toolName} content={text} isError={isError} />
+  )
+  const mcp = 'mcp__shots__take'
+  const action = () => screen.queryByRole('button', { name: 'View external image 1 of 1 from images.example.test' })
+  const { container, rerender } = render(result())
+  expect(action()).toBeNull()
+  rerender(result('Bash'))
+  expect(action()).toBeNull()
+  rerender(result(mcp, true))
+  expect(action()).toBeNull()
+  rerender(result(mcp, false, false))
+  expect(container).toBeEmptyDOMElement()
+  rerender(result(mcp))
+  expect(action()).toBeVisible()
+  fireEvent.click(action()!)
+  expect(request).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole('button', { name: 'Load image' }))
+  const retry = await screen.findByRole('button', { name: 'Retry' })
+  expect(request).toHaveBeenCalledExactlyOnceWith(url, expect.any(Object))
+  expect(container).toHaveTextContent(text)
+  expect(createObjectURL).not.toHaveBeenCalled()
+  fireEvent.click(retry)
+  expect(await screen.findByRole('img')).toHaveAttribute('src', 'blob:standalone-1')
+  expect(request).toHaveBeenCalledTimes(2)
 })
 
 describe('ToolResultBlock · images returned by a tool (#1397)', () => {

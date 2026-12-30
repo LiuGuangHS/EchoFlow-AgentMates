@@ -14,11 +14,90 @@ function assistant(id: string, offsetMs: number): UIMessage {
   return { id, type: 'assistant_text', content: `reply ${id}`, timestamp: T0 + offsetMs }
 }
 
-function toolResult(id: string, offsetMs: number): UIMessage {
+function toolResult(id: string, offsetMs: number): Extract<UIMessage, { type: 'tool_result' }> {
   return { id, type: 'tool_result', toolUseId: `${id}-use`, content: 'ok', isError: false, timestamp: T0 + offsetMs }
 }
 
 describe('buildTurnCompletionByMessageId', () => {
+  it('attaches only top-level evidence to the closing research reply and keeps it out of later turns', () => {
+    const prompt = user('u', 0, { expertise: { version: 1, ids: ['research', 'coding'] } })
+    const result = toolResult('read', SECOND)
+    const messages: UIMessage[] = [
+      prompt,
+      assistant('progress', 10),
+      { ...toolResult('nested', 200), parentToolUseId: 'parent' },
+      result,
+      assistant('answer', 2 * SECOND),
+      user('queued', 3 * SECOND, { optimisticQueued: true }),
+    ]
+    expect(buildTurnCompletionByMessageId(messages, { turnActive: true }).size).toBe(0)
+    messages.splice(-1, 1, user('normal', 3 * SECOND), assistant('later', 4 * SECOND))
+    const completions = buildTurnCompletionByMessageId(messages)
+    expect(completions.has('progress')).toBe(false)
+    expect(completions.get('answer')?.expertise).toEqual({ prompt, tools: [result], reply: 'reply answer' })
+    expect(completions.get('later')?.expertise).toBeUndefined()
+  })
+
+  it('keeps all closing text blocks for citation review, excluding comments before the final tool', () => {
+    const completions = buildTurnCompletionByMessageId([
+      user('u', 0, { expertise: { version: 1, ids: ['research'] } }),
+      assistant('progress', 10),
+      toolResult('r', 20),
+      assistant('references', 30),
+      assistant('summary', 40),
+    ])
+    expect(completions.get('summary')?.expertise?.reply).toBe('reply references\n\nreply summary')
+    expect(completions.get('summary')?.replyText).toBe('reply progress\n\nreply references\n\nreply summary')
+  })
+
+  it('skips non-human prompts even when they carry a saved selection', () => {
+    for (const source of [
+      { teammateFrom: 'a' },
+      { collaboration: { sourceSessionId: 'b' } },
+      { scheduledTask: { taskId: 't', runId: 'r', taskName: 'job', scheduledFor: '2026-07-30T15:08:22Z' } },
+    ]) {
+      const completions = buildTurnCompletionByMessageId([
+        user('u', 0, { ...source, expertise: { version: 1, ids: ['research'] } }),
+        assistant('a', SECOND),
+      ])
+      expect(completions.get('a')?.expertise).toBeUndefined()
+    }
+  })
+
+  it('rebuilds reviews from surviving prompt identities across rewind and repeated opens with identical text', () => {
+    const legacy = user('legacy', 0, { content: 'again' })
+    const selected = user('kept', 2, { content: 'again', expertise: { version: 1, ids: ['coding'] } })
+    const history = [legacy, assistant('old', 1), selected, assistant('kept-reply', 3)]
+    const removed = user('removed', 4, { content: 'again', expertise: { version: 1, ids: ['research'] } })
+    const before = buildTurnCompletionByMessageId([...history, removed, toolResult('cut', 5), assistant('cut-reply', 6)])
+    expect(before.get('cut-reply')?.expertise?.prompt.id).toBe('removed')
+
+    for (const expertise of [undefined, { version: 1, ids: [] }, { version: 2, ids: ['writing'] }, { version: 1 }]) {
+      const reopened = JSON.parse(JSON.stringify([
+        ...history, { ...user('replacement', 4), content: 'again', expertise }, assistant('replacement-reply', 5),
+      ]))
+      const completions = buildTurnCompletionByMessageId(reopened)
+      expect(completions.has('cut-reply')).toBe(false)
+      expect(completions.get('kept-reply')?.expertise).toMatchObject({ prompt: selected, tools: [] })
+      expect(completions.get('old')?.expertise).toBeUndefined()
+      expect(completions.get('replacement-reply')?.expertise).toBeUndefined()
+    }
+  })
+
+  it('keeps background continuations out of the completed human reply even while the session is active again', () => {
+    const prompt = user('u', 0, { expertise: { version: 1, ids: ['research'] } })
+    const messages: UIMessage[] = [
+      prompt, assistant('answer', SECOND),
+      { type: 'system', id: 'notice', content: 'ready', backgroundContinueTaskIds: ['task'], timestamp: T0 + 2 * SECOND },
+      toolResult('background', 3 * SECOND), assistant('followup', 4 * SECOND),
+    ]
+    for (const turnActive of [true, false]) {
+      const completions = buildTurnCompletionByMessageId(messages, { turnActive })
+      expect(completions.get('answer')?.expertise).toEqual({ prompt, tools: [], reply: 'reply answer' })
+      expect(completions.get('followup')?.expertise).toBeUndefined()
+    }
+  })
+
   it('marks the last assistant reply of a finished turn with its end time and duration', () => {
     const completions = buildTurnCompletionByMessageId([
       user('u1', 0),

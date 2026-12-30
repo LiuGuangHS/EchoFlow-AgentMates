@@ -23,6 +23,14 @@ export function findTaskDraft(drafts: Pick<Drafts, 'get'>, host: string, dir?: s
 export function taskDraftStore(drafts: Drafts, hostId: string) {
   const owner = composerLifetime(hostId)
 
+  // 与原生稿共用内存和设备清理周期。换页保留请求号，替换草稿时一并失效。
+  const requestKey = (key: string) => `${hostId}:creating:${key}`
+  const requestId = (key: string) => drafts.get(requestKey(key))
+  function setRequestId(key: string, id?: string) {
+    if (id) drafts.set(requestKey(key), id)
+    else drafts.delete(requestKey(key))
+  }
+
   function read(key: string) {
     const parked = parkedComposer(key)
     return {
@@ -42,6 +50,7 @@ export function taskDraftStore(drafts: Drafts, hostId: string) {
   }
 
   function clear(key: string) {
+    setRequestId(key)
     drafts.delete(key)
     clearParkedComposer(key)
     if (hostId === phoneId) selectPhone(key, false)
@@ -77,5 +86,5 @@ export function taskDraftStore(drafts: Drafts, hostId: string) {
     return value
   }
 
-  return { owner, current, clear, save, load, read, openPhone }
+  return { owner, current, clear, save, load, read, openPhone, requestId, setRequestId }
 }

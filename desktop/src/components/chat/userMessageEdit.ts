@@ -34,6 +34,7 @@ export type EditableAttachment = UIAttachment & {
 }
 
 export type UserMessageEditDraft = {
+  expertise?: UserTextMessage['expertise']
   text: string
   attachments: EditableAttachment[]
   sessionReferences: Array<{ sessionId: string }>
@@ -47,6 +48,7 @@ export type UserMessageResendPayload = {
   content: string
   attachments: AttachmentRef[]
   options: {
+    expertise?: UserTextMessage['expertise']
     sessionReferences?: Array<{ sessionId: string }>
     displayContent: string
     displayAttachments: AttachmentRef[]
@@ -146,7 +148,7 @@ function reconstructAttachments(
  * text is the prompt body.
  */
 export function createUserMessageEditDraft(
-  message: Pick<UserTextMessage, 'content' | 'modelContent' | 'attachments' | 'sessionReferences'>,
+  message: Pick<UserTextMessage, 'content' | 'modelContent' | 'attachments' | 'sessionReferences' | 'expertise'>,
 ): UserMessageEditDraft {
   const messageAttachments = message.attachments ?? []
   const hasImage = messageAttachments.some((attachment) => attachment.type === 'image')
@@ -171,6 +173,7 @@ export function createUserMessageEditDraft(
   return {
     text,
     attachments,
+    ...(message.expertise && { expertise: message.expertise }),
     sessionReferences: message.sessionReferences ?? referenceContext.sessionReferences,
     ...(stripAgentTeamRequest(source).requested ? { agentTeam: true } : {}),
     ...(capabilities.mentions.length > 0 ? { mentions: capabilities.mentions } : {}),
@@ -325,6 +328,7 @@ function toWorkspaceReference(attachment: EditableAttachment): WorkspaceChatRefe
 export function buildUserMessageResendPayload(
   draft: UserMessageEditDraft,
   labels: { contextReferencesOnly: (count: number) => string },
+  expertise = draft.expertise,
 ): UserMessageResendPayload | null {
   const text = draft.text.trim()
   const sendable = draft.attachments.filter((attachment) => attachment.sendable)
@@ -364,6 +368,7 @@ export function buildUserMessageResendPayload(
     content,
     attachments,
     options: {
+      ...(expertise ? { expertise } : {}),
       ...(sessionReferences.length > 0 ? { sessionReferences } : {}),
       displayContent: text || labels.contextReferencesOnly(sendable.length),
       displayAttachments,

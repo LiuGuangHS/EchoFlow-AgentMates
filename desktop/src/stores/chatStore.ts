@@ -25,14 +25,17 @@ import { ASK_USER_QUESTION_CLARIFY_WITH_QUESTIONS_PREFIX, ASK_USER_QUESTION_EXPI
 import { sessionsApi, type CreateSessionRepositoryOptions, type SessionHistoryPage } from '../api/sessions'
 import { ApiError, ApiResponseParseError } from '../api/client'
 import { subagentsApi } from '../api/subagents'
+import { parseExpertiseSelection, type ExpertiseSelection } from '../../../src/shared/expertise'
 import { teamStopTarget } from '../../../src/shared/stopTarget'
+import { parseGoalCommandOutput } from '../../../src/shared/goalCommandOutput'
 import { useTeamPlanStore } from './teamPlanStore'
 import { reconcileMemberReplies, useTeamStore } from './teamStore'
 import { useSessionStore } from './sessionStore'
 import { useCLITaskStore, type CLITaskSnapshot } from './cliTaskStore'
 import { rootWorkflowTaskFilter, useWorkflowStore } from './workflowStore'
 import { isPendingRuntime, useSessionRuntimeStore } from './sessionRuntimeStore'
-import { useSessionCliRuntimeStore } from './sessionCliRuntimeStore'
+import { useSessionCliRuntimeStore, usesBundledCli } from './sessionCliRuntimeStore'
+import { useExpertiseStore } from './expertiseStore'
 import type { ClaudeCodeRuntimeId } from '../lib/desktopHost'
 import { useProviderStore } from './providerStore'
 import { reconcileRuntimeSelection, resolveActiveProviderRuntimeSelection, resolveProviderSlotModelId } from '../lib/runtimeSelection'
@@ -42,6 +45,8 @@ import { readRuntimeModes, sameRuntimeModes, type FastModeStatus, type RuntimeCo
 import { useTabStore } from './tabStore'
 import { randomSpinnerVerb } from '../config/spinnerVerbs'
 import { notifyDesktop } from '../lib/desktopNotifications'
+import { quietInboxNotification } from '../features/taskInbox/inboxReminders'
+import { permissionDecision } from '../../../src/shared/sessionAttentionSnapshot'
 import { createAsyncRefreshCoalescer } from '../lib/asyncRefreshCoalescer'
 import { deriveSessionTitle, isPlaceholderSessionTitle } from '../lib/sessionTitle'
 import { t } from '../i18n'
@@ -54,11 +59,13 @@ import { hasRunningBackgroundTasks, hasRunningSubagentTasks } from '../lib/backg
 import { AGENT_LIFECYCLE_TYPES } from '../types/team'
 import type { ComposerAttachment } from '../lib/composerAttachments'
 import { getSessionReferences, type ComposerMention } from '../lib/composerMentions'
-import type { WorkspaceChatReference } from './workspaceChatContextStore'
+import { deliveredReviewNote } from '../lib/workspace/reviewNote'
+import { useWorkspaceChatContextStore, type WorkspaceChatReference } from './workspaceChatContextStore'
 import type { MessageEntry, SessionListItem } from '../types/session'
 import { stripAgentTeamRequest, withAgentTeamRequest } from '../lib/agentTeamRequest'
 import type { PermissionMode } from '../types/settings'
 import type { RuntimeSelection } from '../types/runtime'
+import { isCliInputRefusal, isStopError } from '../types/chat'
 import type {
   ActiveGoalState,
   AgentTaskNotification,
@@ -103,6 +110,13 @@ function reconcileProviderRuntimeSelection(sessionId: string, selection: Runtime
     availableModels: matchingCatalog ? settings.availableModels : undefined,
     defaultEffortLevel: settings.effortLevel,
   })
+}
+
+function sendCliRuntimeConfig(sessionId: string, selection: RuntimeSelection, onlyIfChanged = false) {
+  const reconciled = reconcileProviderRuntimeSelection(sessionId, selection)
+  if (onlyIfChanged && reconciled === selection) return
+  if (reconciled !== selection) useSessionRuntimeStore.getState().setSelection(sessionId, reconciled)
+  wsManager.send(sessionId, { type: 'set_runtime_config', ...reconciled })
 }
 
 // A timeout can arrive after the mailbox write. Only a definite refusal
@@ -212,6 +226,44 @@ export function isEngineUnresolved(session?: PerSessionState) {
   return state === 'failed' || state === 'pending' || state === 'resume'
 }
 
+export function supportsSessionExpertise(sessionId: string, session?: PerSessionState): boolean {
+  // Only a local server that advertised expertise can accept this turn.
+  // Check before an edit rewinds history as well as when a queued turn leaves.
+  if (useExpertiseStore.getState().status !== 'ready') return false
+  const cli = useSessionCliRuntimeStore.getState()
+  return !usesNativeAgent(session) && !isEngineUnresolved(session) && session?.antigravity?.state !== 'active' &&
+    !isSideChatSession(sessionId) && usesBundledCli(cli, sessionId) &&
+    cli.statusBySessionId[sessionId] !== 'pending' &&
+    useSessionStore.getState().sessions.find(item => item.id === sessionId)?.agentProfile !== 'lean'
+}
+
+// Drafts and replay frames can outlive the selection they were created from.
+// An explicit General override has an empty list and must survive a recovered edit.
+function expertiseSnapshot(selection?: ExpertiseSelection) {
+  const expertise = parseExpertiseSelection(selection)
+  return expertise ? { expertise } : {}
+}
+
+export type PreparedCliInput = { readonly clientMessageId: string }
+
+// An edit can wait for confirmation and a history refresh. Bind its budgeted
+// ID to one write on the original connection, without retaining cancelled edits.
+const preparedCliInputs = new WeakMap<PreparedCliInput, {
+  sessionId: string
+  content: string
+  owner: AbortSignal
+  lifecycle: number
+}>()
+
+export function prepareCliInput(sessionId: string, content: string): PreparedCliInput | undefined {
+  if (content.trimStart().startsWith('/')) return
+  const clientMessageId = wsManager.createClientMessageId?.(sessionId)
+  if (!clientMessageId) return
+  const input = Object.freeze({ clientMessageId })
+  preparedCliInputs.set(input, { sessionId, content, owner: connectionSignal(), lifecycle: currentHistoryLifecycle(sessionId) })
+  return input
+}
+
 type QueuedMessageEdit = {
   text: string
   mentions: ComposerMention[]
@@ -219,9 +271,10 @@ type QueuedMessageEdit = {
 }
 
 export type QueuedUserMessage = {
-  /** Its turn finished during editing. Only an explicit send can release it. */
+  expertise?: ExpertiseSelection
+  /** Never hand off a recovered or interrupted draft automatically. */
   paused?: boolean
-  /** In-memory source for editing. Only the final content and references go on the wire. */
+  /** Editable source. Only the final content and references go on the wire. */
   composer?: {
     text: string
     mentions: ComposerMention[]
@@ -230,6 +283,10 @@ export type QueuedUserMessage = {
   }
   delivery?: 'uncertain' | 'rejected'
   cliRefusal?: true
+  /** A retry can still be the first turn of an empty phone session. */
+  firstSend?: true
+  /** After disconnect only a matching SDK UUID can confirm the original prompt. */
+  interruptedCli?: true | string
   ultracode?: boolean
   sessionReferences?: Array<{ sessionId: string }>
   id: string
@@ -243,6 +300,8 @@ export type QueuedUserMessage = {
 
 export type ComposerReferenceInsertion = {
   text: string
+  /** Follow-up drafts append a paragraph without replacing the current selection. */
+  appendParagraph?: boolean
   reference?: {
     kind: 'file'
     path: string
@@ -256,6 +315,7 @@ export type ComposerReferenceInsertion = {
 export type ComposerPrefillMode = 'replace' | 'append'
 
 type ComposerPrefill = {
+  expertise?: ExpertiseSelection
   text: string
   attachments?: UIAttachment[]
   mentions?: ComposerMention[]
@@ -268,6 +328,7 @@ type ApprovalError = 'permission.notSent' | 'permission.outcomeUnknown' | 'permi
 
 export type PendingPermission = {
   requestId: string
+  requestInstanceId?: string
   allowAlwaysLabel?: string | null
   parentToolUseId?: string
   toolName: string
@@ -428,15 +489,24 @@ export type PerSessionState = {
   composerPrefill?: (ComposerPrefill & { nonce: number }) | null
   composerInsertion?: ComposerReferenceInsertion | null
   composerDraft?: ComposerDraftState | null
+  /** A recovered edit keeps its original expertise for this draft only. */
+  composerExpertise?: ExpertiseSelection
   repositoryLaunchDraft?: RepositoryLaunchDraftState | null
   /** The empty session is being replaced after a folder pick, before any turn. */
   isSwitchingProject?: boolean
   queuedUserMessages?: QueuedUserMessage[]
   /** Keep unconfirmed text separate from the sendable row across tab changes. */
-  queuedEdit?: Pick<QueuedMessageEdit, 'text' | 'mentions'> & { id: string }
+  queuedEdit?: Pick<QueuedMessageEdit, 'text' | 'mentions'> & {
+    id: string
+    originalAccepted?: true
+    /** SDK receipt for the original, never the replacement being composed. */
+    originalMessageUuid?: string
+  }
   /** Optimistic row awaiting a replay or model activity before the next handoff. */
   pendingQueuedMessageId?: string
   pendingCliInputs?: Array<QueuedUserMessage & { messageUuid?: string }>
+  /** The next idle belongs to a refused input, ahead of another prompt's first status. */
+  cliRefusalPendingIdle?: boolean
   pendingRuntimeGuides?: QueuedUserMessage[]
   pendingRuntimeAttachment?: QueuedUserMessage
   /**
@@ -452,9 +522,66 @@ function firstOutputSample(session: PerSessionState) {
   return { ...sample, firstAt: Date.now() }
 }
 
-// The SDK can consume a batch before its text replays arrive. Associate the
-// expected UUID with just its optimistic row, without retaining draft data.
-const expectedReplayIds = new WeakMap<UIMessage, string>()
+// A delayed receipt can confirm an optimistic row or retire its manual retry.
+// Editing or resending creates a different draft and leaves the old UUID behind.
+const expectedReplayIds = new WeakMap<UIMessage | QueuedUserMessage, string>()
+
+// A retry can have the same text and files as its refused predecessor. Its
+// first status may arrive after the original replay or a history refresh.
+const previousCliReplayIds = new WeakMap<UIMessage | QueuedUserMessage, ReadonlySet<string>>()
+
+function rememberCliRetry(row: UIMessage, queued: QueuedUserMessage | undefined) {
+  if (!queued) return
+  const previous = previousCliReplayIds.get(queued)
+  const uuid = queuedReplayId(queued)
+  if (uuid) previousCliReplayIds.set(row, new Set(previous).add(uuid))
+  else if (previous) previousCliReplayIds.set(row, previous)
+}
+
+// A client ID belongs to one editor snapshot. Never claim a later edit or a
+// different phone host that happens to reuse this session ID.
+const phoneInputIds = new WeakMap<ComposerDraftState | QueuedUserMessage, string>()
+
+function ownsFirstDraft(sessionId: string, inputId: string) {
+  const draft = getPhoneWorkspace()?.getPendingFirstDraft(sessionId)
+  return !!draft && phoneInputIds.get(draft) === inputId
+}
+
+function rememberFirstTurn(sessionId: string, inputId: string, uuid: string) {
+  const workspace = getPhoneWorkspace()
+  const draft = workspace?.getPendingFirstDraft(sessionId)
+  if (!draft || draft.pendingFirstUuid || phoneInputIds.get(draft) !== inputId) return
+  const updated = workspace?.saveSessionDraft(sessionId, { ...draft, pendingFirstUuid: uuid })
+  if (updated) phoneInputIds.set(updated, inputId)
+}
+
+function identifyInterruptedInput(sessionId: string, session: PerSessionState, inputId: string, uuid: string) {
+  const pending = session.queuedUserMessages?.find(item => item.interruptedCli === true && phoneInputIds.get(item) === inputId)
+  if (!pending) return
+  const identified = { ...pending, interruptedCli: uuid }
+  phoneInputIds.set(identified, inputId)
+  // A failed bridge call kept the queue ID instead of publishing a user row.
+  // The directed status binds this exact attempt without confirming delivery.
+  useWorkspaceChatContextStore.getState().updateReviewNotes(sessionId, note =>
+    note.queueId === pending.id && note.status === 'unknown'
+      ? { ...note, deliveryId: inputId, messageUuid: uuid }
+      : note)
+  return { pending, identified }
+}
+
+function settleFirstDraft(sessionId: string, receipt: string | Set<string>) {
+  const workspace = getPhoneWorkspace()
+  const uuid = workspace?.getPendingFirstDraft(sessionId)?.pendingFirstUuid
+  if (!workspace || !uuid || !(typeof receipt === 'string' ? receipt === uuid : receipt.has(uuid))) return true
+  // The native write can synchronously rebind the same session ID.
+  const owner = connectionSignal()
+  workspace.finishFirstDraft(sessionId)
+  return isCurrentPromptHost(owner, workspace)
+}
+
+function queuedReplayId(item: QueuedUserMessage) {
+  return typeof item.interruptedCli === 'string' ? item.interruptedCli : expectedReplayIds.get(item)
+}
 
 function preparingCliHead(session: PerSessionState) {
   return session.pendingCliInputs?.find(input => input.messageUuid && input.id === session.pendingQueuedMessageId)
@@ -468,7 +595,8 @@ function confirmsQueuedTurn(
 ) {
   if (!session.pendingQueuedMessageId || replay.guideId) return false
   if (replay.attachmentRequestId || session.pendingRuntimeAttachment) {
-    return replay.attachmentRequestId === session.pendingQueuedMessageId
+    return replay.attachmentRequestId === session.pendingQueuedMessageId &&
+      session.pendingRuntimeAttachment?.id === replay.attachmentRequestId
   }
   // Text-only legacy replays can omit images and belong to another window.
   // Keep the tail pending until a matching ID or actual output arrives.
@@ -483,20 +611,99 @@ function confirmsQueuedTurn(
     row.type === 'user_text' && row.id === session.pendingQueuedMessageId && row.transcriptMessageId === replay.messageUuid)
 }
 
-function pendingCliInputsAfterHistory(session: PerSessionState, rows: UIMessage[]) {
-  // An applied history page can prove acceptance before the replay arrives.
-  // A same-text row from a different window cannot settle our input.
-  return session.pendingCliInputs?.filter(input => !input.messageUuid || !rows.some(row =>
-    row.type === 'user_text' && row.transcriptMessageId === input.messageUuid))
+function confirmCliInputs(session: PerSessionState, accepted: (uuid: string) => boolean, legacyInputId?: string) {
+  const changes = confirmQueuedInputs(session, item => {
+    const uuid = queuedReplayId(item)
+    return !!uuid && accepted(uuid)
+  })
+  const pending = session.pendingCliInputs
+  const remaining = pending?.filter(input => input.messageUuid ? !accepted(input.messageUuid) : input.id !== legacyInputId)
+  if (remaining?.length !== pending?.length) {
+    changes.pendingCliInputs = remaining
+    const head = pending?.find(input => input.id === session.pendingQueuedMessageId)
+    if (head && !remaining?.includes(head)) changes.pendingQueuedMessageId = undefined
+  }
+  return changes
+}
+
+function confirmQueuedInputs(session: PerSessionState, accepted: (item: QueuedUserMessage) => boolean, replayUuid?: string) {
+  const changes: Partial<PerSessionState> = {}
+  const queue = session.queuedUserMessages
+  const retained = queue?.flatMap(item => {
+    if (!accepted(item)) return [item]
+    if (session.queuedEdit?.id !== item.id) return []
+    // Keep the editor open. Cancelling must not resurrect the accepted text.
+    changes.queuedEdit = { ...session.queuedEdit, originalAccepted: true, originalMessageUuid: replayUuid ?? queuedReplayId(item) }
+    return [{ ...item, paused: true, cliRefusal: undefined, delivery: undefined, interruptedCli: undefined }]
+  })
+  if (changes.queuedEdit || retained?.length !== queue?.length) changes.queuedUserMessages = retained
+  return changes
+}
+
+function cliInputsAfterHistory(session: PerSessionState, rows: UIMessage[]) {
+  return confirmCliInputs(session, uuid => rows.some(row =>
+    row.type === 'user_text' && row.transcriptMessageId === uuid))
+}
+
+function confirmCliReviews(sessionId: string, session: PerSessionState, consumed: ReadonlySet<string>) {
+  const context = useWorkspaceChatContextStore.getState()
+  for (const input of session.pendingCliInputs ?? []) {
+    if (input.messageUuid && consumed.has(input.messageUuid)) {
+      context.confirmReviewDelivery(sessionId, input.id)
+    }
+  }
+  context.updateReviewNotes(sessionId, note => {
+    if (!note.deliveryId || !note.messageUuid || !consumed.has(note.messageUuid)) return note
+    // On a socket gap only the comment retains the assigned SDK identity.
+    if (note.status === 'unknown' && note.turnOutcome && !note.queueId) return deliveredReviewNote(note)
+    // The queue observer treats removal as cancellation. Settle the original
+    // comment first, without crediting a later turn for this late receipt.
+    if ((note.status !== 'failed' && note.status !== 'unknown') || !note.queueId) return note
+    const retry = session.queuedUserMessages?.find(item => item.id === note.queueId)
+    if (!retry || queuedReplayId(retry) !== note.messageUuid) return note
+    if (retry.id !== note.deliveryId && phoneInputIds.get(retry) !== note.deliveryId) return note
+    return deliveredReviewNote({ ...note, turnOutcome: note.turnOutcome ?? 'unknown' })
+  })
+}
+
+// Posting to the Android bridge does not prove that its socket wrote the frame.
+// The first draft already owns its bytes. Everything else needs one paused copy.
+function phoneRecoveryQueue(id: string, session: PerSessionState) {
+  const queue = session.queuedUserMessages ?? []
+  const pending = session.pendingCliInputs?.filter(input => !ownsFirstDraft(id, input.id))
+  const recovered = runtimeRecoveryEntries(session)
+  for (const { messageUuid, ...input } of pending ?? []) {
+    recovered.push({ ...input, paused: true, delivery: 'uncertain', interruptedCli: messageUuid || true })
+  }
+  if (!recovered.length) return queue
+  return [...recovered, ...queue].sort((a, b) => a.createdAt - b.createdAt)
+}
+
+function interruptedPhoneInputs(id: string, session: PerSessionState) {
+  if (!getPhoneWorkspace() || !session.pendingCliInputs?.length) return {}
+  const pending = new Set(session.pendingCliInputs.map(input => input.id))
+  for (const guide of session.pendingRuntimeGuides ?? []) pending.add(guide.id)
+  if (session.pendingRuntimeAttachment) pending.add(session.pendingRuntimeAttachment.id)
+  return {
+    pendingCliInputs: undefined,
+    pendingQueuedMessageId: undefined,
+    messages: session.messages.filter(row => row.type !== 'user_text' || !pending.has(row.id) || !!row.transcriptMessageId),
+    queuedUserMessages: phoneRecoveryQueue(id, session),
+  }
 }
 
 const EMPTY_GENERATION = { liveGeneration: undefined, pendingRuntimeOutput: undefined, runtimeStartChars: undefined }
 const EMPTY_TEXT_STREAM = { streamingText: '', streamingMessageUuid: undefined }
 const EMPTY_TOOL_STREAM = { streamingToolInput: '', activeToolUseId: null, activeToolName: null }
 
-function recoverRuntimeInputs(session: PerSessionState, messages = session.messages) {
+function runtimeRecoveryEntries(session: PerSessionState): QueuedUserMessage[] {
   const pending = [...(session.pendingRuntimeGuides ?? [])]
   if (session.pendingRuntimeAttachment) pending.push(session.pendingRuntimeAttachment)
+  return pending.map(item => ({ ...item, delivery: 'uncertain', ...(getPhoneWorkspace() && { paused: true }) }))
+}
+
+function recoverRuntimeInputs(session: PerSessionState, messages = session.messages) {
+  const pending = runtimeRecoveryEntries(session)
   if (!pending.length) return {}
   const ids = new Set(pending.map(item => item.id))
   return {
@@ -504,13 +711,13 @@ function recoverRuntimeInputs(session: PerSessionState, messages = session.messa
     pendingRuntimeGuides: undefined,
     pendingRuntimeAttachment: undefined,
     queuedUserMessages: [
-      ...pending.map(item => ({ ...item, delivery: 'uncertain' as const })),
+      ...pending,
       ...(session.queuedUserMessages ?? []),
     ].sort((left, right) => left.createdAt - right.createdAt),
   }
 }
 
-function sendRuntimeFrame(sessionId: string, frame: Parameters<typeof wsManager.send>[1]) {
+function sendRuntimeFrame(sessionId: string, frame: Parameters<typeof wsManager.send>[1], onUnknown?: () => false) {
   if (frame.type === 'user_message') {
     const session = useChatStore.getState().sessions[sessionId]
     if (frame.attachments?.some(item => !item.path && !item.data)) {
@@ -523,18 +730,40 @@ function sendRuntimeFrame(sessionId: string, frame: Parameters<typeof wsManager.
       return false
     }
   }
-  return sendConnectedFrame(sessionId, frame)
+  return sendConnectedFrame(sessionId, frame, onUnknown)
 }
 
-function sendConnectedFrame(sessionId: string, frame: ClientMessage, prepare?: () => void) {
+function promptConnectionReady(sessionId: string) {
+  const session = useChatStore.getState().sessions[sessionId]
+  if (session?.connectionState !== 'connected' || session.awaitingReconnectSync) return false
+  const owner = connectionSignal()
+  const workspace = getPhoneWorkspace()
+  try {
+    return wsManager.isSynchronized(sessionId) && isCurrentPromptHost(owner, workspace) &&
+      useChatStore.getState().sessions[sessionId] === session
+  } catch {
+    return false
+  }
+}
+
+function isCurrentPromptHost(owner: AbortSignal, workspace: PhoneWorkspace | null) {
+  return workspace === getPhoneWorkspace() && (!owner.aborted || (!workspace && isDesktopRuntime()))
+}
+
+function reportSendFailure(): false {
+  useUIStore.getState().addToast({ type: 'error', message: t('chat.antigravity.sendFailed') })
+  return false
+}
+
+function sendConnectedFrame(sessionId: string, frame: ClientMessage, onUnknown?: () => false) {
+  let attempted = false
   try {
     if (!wsManager.isConnected(sessionId)) throw new Error('Session disconnected')
-    prepare?.()
+    attempted = true
     wsManager.send(sessionId, frame)
     return true
   } catch {
-    useUIStore.getState().addToast({ type: 'error', message: t('chat.antigravity.sendFailed') })
-    return false
+    return attempted && onUnknown ? onUnknown() : reportSendFailure()
   }
 }
 
@@ -587,12 +816,13 @@ const DEFAULT_SESSION_STATE: PerSessionState = {
   promptSuggestion: null,
 }
 
-export function createDefaultSessionState(): PerSessionState {
+export function createDefaultSessionState(sessionId?: string): PerSessionState {
   return {
     ...DEFAULT_SESSION_STATE,
     messages: [],
     tokenUsage: { input_tokens: 0, output_tokens: 0 },
-    queuedUserMessages: [],
+    // A composer or prefill may materialize the session before connectToSession.
+    queuedUserMessages: (sessionId && getPhoneWorkspace()?.getQueue(sessionId)) || [],
   }
 }
 
@@ -637,8 +867,10 @@ export function hasPendingPermissionRequests(session: PerSessionState): boolean 
 export function canSendQueuedUserMessage(session: PerSessionState, message: QueuedUserMessage): boolean {
   if (session.queuedEdit?.id === message.id || session.connectionState !== 'connected' || session.awaitingReconnectSync) return false
   if (usesNativeAgent(session) || isEngineUnresolved(session) || hasPendingAskUserQuestion(session)) return false
+  if (message.paused && getPhoneWorkspace() &&
+      (session.chatState !== 'idle' || !session.connectionSnapshotReady || session.historyStatus !== 'ready')) return false
   const runtime = session.antigravity?.state === 'active'
-  if (message.cliRefusal) return !runtime && !hasPendingPermissionRequests(session)
+  if (message.cliRefusal || message.firstSend || message.interruptedCli) return !runtime && !hasPendingPermissionRequests(session)
   if (message.delivery && !runtime) return false
   return !runtime || session.chatState === 'idle' || !hasPendingPermissionRequests(session)
 }
@@ -762,12 +994,15 @@ type ChatStore = {
     options?: {
       nativeDraft?: string
       ultracode?: boolean
+      expertise?: ExpertiseSelection
+      /** An explicit undefined means the edit was budgeted without directed receipts. */
+      preparedCliInput?: PreparedCliInput
       sessionReferences?: Array<{ sessionId: string }>
       displayContent?: string
       displayAttachments?: AttachmentRef[]
       hideDisplayContent?: boolean
       composer?: QueuedUserMessage['composer']
-      queuedMessage?: Pick<QueuedUserMessage, 'id' | 'createdAt'>
+      queuedMessage?: Pick<QueuedUserMessage, 'id' | 'createdAt' | 'firstSend'>
     },
   ) => void | false
   /** True only when this call sent a response; server acceptance is still pending. */
@@ -839,6 +1074,7 @@ type ChatStore = {
   ) => void
   clearComposerInsertion: (sessionId: string, nonce?: number) => void
   setComposerDraft: (sessionId: string, draft: ComposerDraftState) => void
+  setComposerExpertise: (sessionId: string, expertise?: ExpertiseSelection) => void
   clearComposerDraft: (sessionId: string) => void
   setRepositoryLaunchDraft: (sessionId: string, draft: RepositoryLaunchDraftState) => void
   clearRepositoryLaunchDraft: (sessionId: string) => void
@@ -1095,7 +1331,7 @@ function advanceAgentStreamRevision(sessionId: string): void {
     sessions: {
       ...state.sessions,
       [sessionId]: {
-        ...(state.sessions[sessionId] ?? createDefaultSessionState()),
+        ...(state.sessions[sessionId] ?? createDefaultSessionState(sessionId)),
         agentStreamRevision: (state.sessions[sessionId]?.agentStreamRevision ?? 0) + 1,
       },
     },
@@ -1337,6 +1573,17 @@ let msgCounter = 0
 let composerPrefillNonce = 0
 const nextId = () => `msg-${++msgCounter}-${Date.now()}`
 
+function errorRow(msg: Extract<ServerMessage, { type: 'error' }>): Extract<UIMessage, { type: 'error' }> {
+  return {
+    id: nextId(),
+    type: 'error',
+    message: msg.message,
+    code: msg.code,
+    ...(msg.businessErrorCode ? { businessErrorCode: msg.businessErrorCode } : {}),
+    timestamp: Date.now(),
+  }
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
 }
@@ -1365,7 +1612,7 @@ function upsertToolUseMessage(
 }
 
 function projectPermission(messages: UIMessage[], request: PendingPermission, replay: boolean): UIMessage[] {
-  const { requestId, toolName, toolUseId, input, agentId, displayName, description } = request
+  const { requestId, requestInstanceId, toolName, toolUseId, input, agentId, displayName, description } = request
   const question = toolName === 'AskUserQuestion'
   let index = messages.findIndex(message => message.type === 'permission_request'
     ? message.requestId === requestId
@@ -1380,6 +1627,7 @@ function projectPermission(messages: UIMessage[], request: PendingPermission, re
   const previous = messages[index]
   const source = {
     id: previous?.id ?? nextId(), timestamp: previous?.timestamp ?? Date.now(), toolName, input,
+    ...(requestInstanceId && { requestInstanceId }),
     ...(agentId && { agentId }), ...(displayName && { displayName }),
   }
   const row: UIMessage = question
@@ -1873,6 +2121,12 @@ function mergeRestoredTranscriptMessageIds(
       if (anchorIndex >= 0) restoredCursor = anchorIndex + 1
       if (message.type === 'assistant_text') {
         currentTurnAssistantTranscriptIds.add(message.transcriptMessageId)
+      } else if (!message.expertise) {
+        const restored = restoredCandidates[anchorIndex]
+        if (restored?.type === 'user_text' && restored.expertise) {
+          changed = true
+          return { ...message, expertise: restored.expertise }
+        }
       }
       return message
     }
@@ -1882,10 +2136,12 @@ function mergeRestoredTranscriptMessageIds(
     const expectedUuid = message.type === 'user_text'
       ? pendingCliInputs?.find(input => input.id === message.id)?.messageUuid ?? expectedReplayIds.get(message)
       : undefined
+    const previousUuids = previousCliReplayIds.get(message)
     let matchIndex = restoredCandidates.findIndex((candidate, index) =>
       index >= restoredCursor &&
       !claimedTranscriptMessageIds.has(candidate.transcriptMessageId!) &&
       candidate.type === message.type &&
+      !previousUuids?.has(candidate.transcriptMessageId!) &&
       (!expectedUuid || candidate.transcriptMessageId === expectedUuid) &&
       candidate.content.trim() === message.content.trim())
 
@@ -1901,7 +2157,8 @@ function mergeRestoredTranscriptMessageIds(
 
     if (matchIndex === -1) return message
 
-    const transcriptMessageId = restoredCandidates[matchIndex]!.transcriptMessageId!
+    const restored = restoredCandidates[matchIndex]!
+    const transcriptMessageId = restored.transcriptMessageId!
     if (!claimedTranscriptMessageIds.has(transcriptMessageId)) {
       restoredCursor = matchIndex + 1
       claimedTranscriptMessageIds.add(transcriptMessageId)
@@ -1909,10 +2166,14 @@ function mergeRestoredTranscriptMessageIds(
     if (message.type === 'assistant_text') {
       currentTurnAssistantTranscriptIds.add(transcriptMessageId)
     }
+    const expertise = expectedUuid && message.type === 'user_text' && !message.expertise && restored.type === 'user_text'
+      ? restored.expertise
+      : undefined
     changed = true
     return {
       ...message,
       transcriptMessageId,
+      ...(expertise && { expertise }),
       ...(expectedUuid && { awaitingReplay: false, optimisticQueued: false }),
     }
   })
@@ -2377,6 +2638,7 @@ function overlayLiveHistoryMessage(
       ...restoredMessage,
       ...(liveMessage.permissionRequestId && {
         permissionRequestId: liveMessage.permissionRequestId,
+        requestInstanceId: liveMessage.requestInstanceId,
         agentId: liveMessage.agentId,
         displayName: liveMessage.displayName,
       }),
@@ -3006,7 +3268,11 @@ function recoveryMatchesHistorySource(pageVersion: string, recoveryVersion: stri
     && Number.isFinite(Number(page[2])) && Number(recovery[2]) > Number(page[2])
 }
 
-async function recoverSessionHistory(sessionId: string, sourceVersion: string): Promise<void> {
+async function recoverSessionHistory(
+  sessionId: string,
+  sourceVersion: string,
+  requestedActiveGoalRevision: number,
+): Promise<void> {
   const baseline = useChatStore.getState().sessions[sessionId]
   if (!baseline) return
   historyRecoveryControllers.get(sessionId)?.abort()
@@ -3029,7 +3295,9 @@ async function recoverSessionHistory(sessionId: string, sourceVersion: string): 
     const activity = reconstructRunActivityFromTranscript(rootMessages, rootNotifications)
     useChatStore.getState().applyBoundedUpdate((state) => ({ sessions: updateSessionIn(state.sessions, sessionId, (current) => ({
       historyRecoveryStatus: recovery.status,
-      activeGoal: complete.goal && current.activeGoalRevision === baseline.activeGoalRevision ? goal.activeGoal : current.activeGoal,
+      // A live goal can arrive while the initial page is in flight, before this recovery starts.
+      activeGoal: complete.goal && (current.activeGoalRevision ?? 0) === requestedActiveGoalRevision
+        ? goal.activeGoal : current.activeGoal,
       tokenUsage: complete.usage && current.tokenUsage === baseline.tokenUsage ? recovery.tokenUsage ?? current.tokenUsage : current.tokenUsage,
       backgroundAgentTasks: complete.activity && current.backgroundAgentTasks === baseline.backgroundAgentTasks
         ? mergeBackgroundAgentTaskRecords(current.backgroundAgentTasks ?? {}, activity.backgroundAgentTasks)
@@ -3521,7 +3789,7 @@ async function loadOlderHistoryPage(
       return {
         messages,
         historyPage: page,
-        pendingCliInputs: pendingCliInputsAfterHistory(current, result.messages),
+        ...cliInputsAfterHistory(current, result.messages),
         historyWindowed: page ? !page.historyComplete : false,
         ...(older.length && current.streamAttemptStartIndex !== undefined
           ? { streamAttemptStartIndex: current.streamAttemptStartIndex + older.length } : {}),
@@ -3586,7 +3854,13 @@ export const useChatStore = create<ChatStore>((setState, get) => {
     const previousTab = previousTabState.tabs.find(tab => tab.sessionId === previousTabState.activeTabId)
     if (previousTab?.type === 'session') lastViewedSessionId = previousTab.sessionId
   })
+  function sameQueue(session: PerSessionState, prior?: PerSessionState) {
+    return session.queuedUserMessages === prior?.queuedUserMessages && session.pendingCliInputs === prior?.pendingCliInputs &&
+      session.pendingRuntimeAttachment === prior?.pendingRuntimeAttachment && session.pendingRuntimeGuides === prior?.pendingRuntimeGuides
+  }
   const set = (update: Partial<ChatStore> | ((state: ChatStore) => Partial<ChatStore>)) => {
+    const workspace = getPhoneWorkspace()
+    const queueChanges: [string, PerSessionState][] | undefined = workspace ? [] : undefined
     setState((previous) => {
       const patch = typeof update === 'function' ? update(previous) : update
       if (patch === previous || !patch.sessions) return patch
@@ -3595,6 +3869,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       const budget = Math.min(2 * 1024 * 1024, Math.floor(16 * 1024 * 1024 / sessionCount))
       const terminalLimit = Math.min(CHAT_TERMINAL_ACTIVITY_MAX_PER_SESSION, Math.floor(CHAT_TERMINAL_ACTIVITY_MAX_TOTAL / (2 * sessionCount)))
       for (const [id, session] of Object.entries(sessions)) {
+        if (queueChanges && !sameQueue(session, previous.sessions[id])) queueChanges.push([id, session])
         // Only activity projections are trimmed here. The transcript is one
         // array the timeline mounts whole; rows are never evicted from under a
         // visible tab — that eviction is what produced the scroll jumps.
@@ -3650,7 +3925,58 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       }
       return sessions === patch.sessions ? patch : { ...patch, sessions }
     })
+    if (workspace && queueChanges?.length && workspace === getPhoneWorkspace()) {
+      // A synchronous subscriber can already have published a newer queue.
+      for (const [id, session] of queueChanges) {
+        const current = get().sessions[id]
+        if (current && sameQueue(current, session)) {
+          const queue = phoneRecoveryQueue(id, current)
+          // An editor can stay open after its original text was accepted.
+          const accepted = current.queuedEdit?.originalAccepted && current.queuedEdit.id
+          workspace.saveQueue(id, accepted ? queue.filter(item => item.id !== accepted) : queue)
+        }
+      }
+    }
   }
+  // A synchronous bridge exception can follow a successful native write.
+  // Keep the exact queue entry for review instead of releasing it next idle.
+  function uncertainQueueWrite(
+    sessionId: string,
+    id: string,
+    workspace: PhoneWorkspace,
+    owner: AbortSignal,
+    frame: Extract<ClientMessage, { type: 'user_message' }>,
+  ): false {
+    if (!isCurrentPromptHost(owner, workspace)) return false
+    const session = get().sessions[sessionId]
+    const entry = session?.queuedUserMessages?.find(item => item.id === id)
+    if (!session || !entry) return false
+    const sameInput = entry.content === frame.content && entry.attachments === frame.attachments
+    const runtimeId = sameInput && (frame.guideId ?? frame.attachmentRequestId)
+    const paused: QueuedUserMessage = {
+      ...entry, paused: true, delivery: sameInput ? 'uncertain' : undefined, cliRefusal: undefined,
+      id: runtimeId || entry.id,
+      interruptedCli: session.antigravity?.state === 'active' ? undefined : true,
+    }
+    if (frame.clientMessageId && sameInput) phoneInputIds.set(paused, frame.clientMessageId)
+    if (runtimeId) {
+      // ACP acknowledges its wire request, which may differ from the local
+      // queue key. Move the associated note before publishing the new key.
+      useWorkspaceChatContextStore.getState().updateReviewNotes(sessionId, note => note.queueId === entry.id
+        ? { ...note, queueId: runtimeId, deliveryId: runtimeId, messageUuid: undefined,
+            status: 'unknown', turnOutcome: 'unknown', updatedAt: Date.now() }
+        : note)
+      if (!isCurrentPromptHost(owner, workspace)) return false
+    }
+    set(state => ({
+      sessions: updateSessionIn(state.sessions, sessionId, current => ({
+        queuedUserMessages: current.queuedUserMessages?.map(item => item === entry ? paused : item),
+      })),
+    }))
+    useUIStore.getState().addToast({ type: 'warning', message: t('teams.memberDeliveryUnknown') })
+    return false
+  }
+
   const deliveryTimers = new Map<string, ReturnType<typeof setTimeout>>()
   function stopDeliveryCheck(sessionId: string) {
     clearTimeout(deliveryTimers.get(sessionId))
@@ -3764,7 +4090,8 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             ...session,
             messages: markPendingToolUseMessagesStopped(stoppedMessages),
             pendingQueuedMessageId: undefined,
-            pendingCliInputs: undefined,
+            pendingCliInputs: getPhoneWorkspace() ? session.pendingCliInputs : undefined,
+            cliRefusalPendingIdle: undefined,
             ...EMPTY_GENERATION,
             chatState: 'idle',
             promptSuggestion: null,
@@ -3832,7 +4159,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
     })
   },
 
-  getSession: (sessionId) => get().sessions[sessionId] ?? createDefaultSessionState(),
+  getSession: (sessionId) => get().sessions[sessionId] ?? createDefaultSessionState(sessionId),
 
   connectToSession: (sessionId, options) => {
     if (isSideChatSession(sessionId)) options = { ...options, minimalBootstrap: true }
@@ -3899,11 +4226,16 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           activeGoal: existing?.activeGoal ?? null,
           nativeDelivery: existing?.nativeDelivery,
           composerDraft: existing?.composerDraft ?? null,
+          composerExpertise: existing?.composerExpertise,
           composerPrefill: existing?.composerPrefill ?? null,
           repositoryLaunchDraft: existing?.repositoryLaunchDraft ?? null,
           isSwitchingProject: existing?.isSwitchingProject,
           isPreparingTurn: existing?.isPreparingTurn ?? false,
-          queuedUserMessages: existing?.queuedUserMessages ?? [],
+          // The phone persists only the tail after an edited original is
+          // accepted. The retained editor still needs its in-memory source.
+          queuedUserMessages: existing?.queuedEdit?.originalAccepted
+            ? existing.queuedUserMessages
+            : getPhoneWorkspace()?.getQueue(sessionId) ?? existing?.queuedUserMessages ?? [],
           queuedEdit: existing?.queuedEdit,
           backgroundAgentTasks: existing?.backgroundAgentTasks ?? {},
           agentTaskNotifications: existing?.agentTaskNotifications ?? {},
@@ -4028,9 +4360,11 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           connectionSnapshotReady: false,
           ...(connectionState !== 'connected' && {
             browserActivities: undefined, ...recoverRuntimeInputs(session),
-            // A new connection cannot receive the previous socket's refusal.
-            // First prompts waiting for the connection can still be buffered.
-            pendingCliInputs: session.pendingCliInputs?.filter(input => !input.messageUuid),
+            // Only buffered prompts transfer to the next socket. A lost
+            // connection before the thinking status leaves a write uncertain.
+            pendingCliInputs: session.pendingCliInputs?.filter(input => wsManager.isQueuedInput(sessionId, input.id)),
+            ...interruptedPhoneInputs(sessionId, session),
+            cliRefusalPendingIdle: undefined,
             ...EMPTY_GENERATION,
             pendingStop: undefined, stopTurnId: undefined,
           }),
@@ -4133,6 +4467,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           stopTurnId: undefined,
           connectionSnapshotReady: false,
           ...recoverRuntimeInputs(current),
+          ...interruptedPhoneInputs(sessionId, current),
           ...EMPTY_GENERATION,
           elapsedTimer: null,
         })),
@@ -4150,10 +4485,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
     const current = get().sessions[sessionId]
     if (isEngineUnresolved(current)) return false
     // A manual retry of a phone's first turn must not enter the offline queue.
-    if (current?.composerDraft?.phoneFirstTurn && !wsManager.isSynchronized(sessionId)) {
-      useUIStore.getState().addToast({ type: 'error', message: t('chat.antigravity.sendFailed') })
-      return false
-    }
+    if (current?.composerDraft?.phoneFirstTurn && !promptConnectionReady(sessionId)) return reportSendFailure()
     const native = current?.nativeAgent?.state === 'active'
     const member = useTeamStore.getState().getMemberBySessionId(sessionId)
     const isMemberSession = !!member
@@ -4164,11 +4496,24 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       subagentTab?.sourceSessionId && subagentTab.subagentToolUseId,
     )
     const isDirectAgentSession = isMemberSession || isSubagentSession
+    if (options?.expertise?.ids.length && (isDirectAgentSession || !supportsSessionExpertise(sessionId, current))) {
+      useUIStore.getState().addToast({ type: 'error', message: t('expertise.unavailable') })
+      return false
+    }
     const frame = native
       ? { ...userMessageFrame(content), nativeMessageUuid: randomRequestId() }
-      : userMessageFrame(content, attachments, options?.sessionReferences, options?.ultracode)
+      : userMessageFrame(content, attachments, options?.sessionReferences, options?.ultracode, options?.expertise)
     const runtime = !native && !isDirectAgentSession && current?.antigravity?.state === 'active'
-    if (!native && !runtime && !isDirectAgentSession && !content.trimStart().startsWith('/')) {
+    const cliPrompt = !native && !runtime && !isDirectAgentSession && !content.trimStart().startsWith('/')
+    const prepared = options?.preparedCliInput
+    if (prepared) {
+      const origin = preparedCliInputs.get(prepared)
+      preparedCliInputs.delete(prepared)
+      if (!cliPrompt || !origin || origin.sessionId !== sessionId || origin.content !== content ||
+          origin.owner.aborted || !isCurrentHistoryLifecycle(sessionId, origin.lifecycle) ||
+          !approvalConnectionReady(current) || !wsManager.isConnected(sessionId)) return false
+      frame.clientMessageId = prepared.clientMessageId
+    } else if (cliPrompt && !(options && 'preparedCliInput' in options)) {
       frame.clientMessageId = wsManager.createClientMessageId?.(sessionId)
     }
     if (runtime && attachments?.length) frame.attachmentRequestId = randomRequestId()
@@ -4187,12 +4532,42 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         return false
       }
     }
-    if (runtime && !sendRuntimeFrame(sessionId, frame)) return false
-    // A queued CLI prompt must not fall into the socket's offline backlog.
-    // Commit removal and the optimistic row together only after the write.
+    const sendOwner = connectionSignal()
+    const workspace = getPhoneWorkspace()
+    // A phone draft or queued prompt must never enter the reconnect backlog.
     const queued = options?.queuedMessage
-    if (queued && !isDirectAgentSession && !runtime && !native) {
-      if (!sendConnectedFrame(sessionId, frame, prepareCliRuntime)) return false
+    const onUnknown = queued && workspace
+      ? () => uncertainQueueWrite(sessionId, queued.id, workspace, sendOwner, frame)
+      : undefined
+    if (runtime && !sendRuntimeFrame(sessionId, frame, onUnknown)) return false
+    const writeBeforeCommit = !isDirectAgentSession && !runtime && !native && Boolean(queued || workspace)
+    const firstDraft = !queued && frame.clientMessageId ? workspace?.getPendingFirstDraft(sessionId) : undefined
+    const firstSend = firstDraft && !firstDraft.pendingFirstUuid && !phoneInputIds.has(firstDraft) &&
+      (typeof firstDraft.pendingFirstSend === 'string' ? firstDraft.pendingFirstSend : firstDraft.input.trim()) === content
+    let unconfirmed: { error: unknown } | undefined
+    if (writeBeforeCommit) {
+      try {
+        if (!wsManager.isConnected(sessionId) || !promptConnectionReady(sessionId)) return reportSendFailure()
+        prepareCliRuntime()
+        // Runtime selection publishes synchronously and can retire this socket.
+        if (sendOwner.aborted || workspace !== getPhoneWorkspace() || !promptConnectionReady(sessionId)) {
+          return reportSendFailure()
+        }
+      } catch {
+        return reportSendFailure()
+      }
+      try {
+        wsManager.send(sessionId, frame)
+      } catch (error) {
+        if (queued) return onUnknown ? onUnknown() : reportSendFailure()
+        // The phone bridge may already have forwarded the prompt. Publish its
+        // pending row before telling the composer to wait for confirmation.
+        unconfirmed = { error }
+      }
+    }
+    if ((writeBeforeCommit || runtime) && !isCurrentPromptHost(sendOwner, workspace)) {
+      if (unconfirmed) throw unconfirmed.error
+      return
     }
     const hideDisplayContent = !isDirectAgentSession && options?.hideDisplayContent === true
     const userFacingContent =
@@ -4239,8 +4614,9 @@ export const useChatStore = create<ChatStore>((setState, get) => {
     historyPageControllers.get(sessionId)?.abort()
     historyPageControllers.delete(sessionId)
     const userMessageId = frame.nativeMessageUuid ?? frame.attachmentRequestId ?? frame.clientMessageId ?? nextId()
+    if (firstSend) phoneInputIds.set(firstDraft, userMessageId)
     set((s) => {
-      const session = s.sessions[sessionId] ?? createDefaultSessionState()
+      const session = s.sessions[sessionId] ?? createDefaultSessionState(sessionId)
       const bufferedDelta = consumePendingDelta(sessionId)
       const pendingAssistantText = `${session.streamingText}${bufferedDelta}`
       const now = Date.now()
@@ -4260,12 +4636,16 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         id: userMessageId,
         type: 'user_text',
         ...(options?.sessionReferences?.length ? { sessionReferences: options.sessionReferences } : {}),
+        ...(frame.expertise && { expertise: frame.expertise }),
         content: userFacingContent,
         ...(userFacingContent !== modelFacingContent ? { modelContent: modelFacingContent } : {}),
         attachments: isDirectAgentSession ? undefined : uiAttachments,
         timestamp: now,
         ...(isDirectAgentSession ? { pending: true } : { awaitingReplay: true }),
       })
+      if (queued && frame.clientMessageId) {
+        rememberCliRetry(newMessages.at(-1)!, session.queuedUserMessages?.find(item => item.id === queued.id))
+      }
 
       if (!isDirectAgentSession && session.elapsedTimer) clearInterval(session.elapsedTimer)
 
@@ -4281,13 +4661,15 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           [sessionId]: {
             ...session,
             messages: newMessages,
-            pendingQueuedMessageId: queued && !isDirectAgentSession ? userMessageId : undefined,
+            pendingQueuedMessageId: firstSend || (queued && !isDirectAgentSession) ? userMessageId : undefined,
             ...(queued && { queuedUserMessages: session.queuedUserMessages?.filter(row => row.id !== queued.id) }),
             ...(frame.clientMessageId && {
               pendingCliInputs: [...(session.pendingCliInputs ?? []), {
                 id: userMessageId, content, attachments, createdAt: queued?.createdAt ?? now,
+                ...(queued?.firstSend && { firstSend: true as const }),
                 displayContent: userFacingContent, displayAttachments: options?.displayAttachments, hideDisplayContent,
                 sessionReferences: options?.sessionReferences, composer: options?.composer, ultracode: options?.ultracode,
+                ...(frame.expertise && { expertise: frame.expertise }),
               }],
             }),
             ...(frame.nativeMessageUuid && {
@@ -4329,6 +4711,8 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         },
       }
     })
+
+    if (unconfirmed) throw unconfirmed.error
 
     if (isMemberSession) {
       const owner = connectionSignal()
@@ -4410,15 +4794,15 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       scheduleDeliveryCheck(sessionId, frame.nativeMessageUuid, 5000)
       return
     }
-    if (runtime || queued) return
+    if (runtime || writeBeforeCommit) return
     prepareCliRuntime()
     wsManager.send(sessionId, frame)
 
     function prepareCliRuntime() {
       const selection = useSessionRuntimeStore.getState().selections[sessionId]
       if (selection) {
-        const reconciled = reconcileProviderRuntimeSelection(sessionId, selection)
-        if (current?.deferRuntimeConfig || reconciled !== selection) get().setSessionRuntime(sessionId, selection)
+        // A queued first prompt prepares its CLI before there is an optimistic row.
+        sendCliRuntimeConfig(sessionId, selection, !current?.deferRuntimeConfig)
       } else {
         const providers = useProviderStore.getState()
         const settings = useSettingsStore.getState()
@@ -4430,7 +4814,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             ...configuredDefault, effortLevel: settings.effortLevel,
           }, true)
           useSessionRuntimeStore.getState().setSelection(sessionId, defaultSelection)
-          get().setSessionRuntime(sessionId, defaultSelection)
+          sendCliRuntimeConfig(sessionId, defaultSelection)
         }
       }
     }
@@ -4444,6 +4828,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
     const response = {
       type: 'permission_response' as const,
       requestId,
+      ...(pending.requestInstanceId && { requestInstanceId: pending.requestInstanceId }),
       allowed,
       ...(options?.rule ? { rule: options.rule } : {}),
       ...(options?.updatedInput ? { updatedInput: options.updatedInput } : {}),
@@ -4463,38 +4848,48 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         return false
       }
     }
+    const replacePending = (expected: PendingPermission, next: PendingPermission) => set((s) => ({
+      sessions: updateSessionIn(s.sessions, sessionId, (session) => {
+        const pendingPermissions = getPendingPermissionRecord(session)
+        if (pendingPermissions[requestId] !== expected) return {}
+        pendingPermissions[requestId] = next
+        return {
+          pendingPermissions,
+          pendingPermission: session.pendingPermission?.requestId === requestId ? next : session.pendingPermission,
+        }
+      }),
+    }))
+    // The transport can synchronously refresh this prompt, resolve it or
+    // replace its owner. Only the same prompt inherits the in-flight lock.
+    const submitting = {
+      ...pending, submitting: true, runtimeEcho: undefined, approvalError: undefined,
+      ...(attachmentAttemptId && { attachmentAttemptId }),
+    }
+    replacePending(pending, submitting)
+    if (getPendingPermission(get().sessions[sessionId], requestId) !== submitting) return false
     const sent = requestId.startsWith('runtime:')
       ? approvalConnectionReady(get().sessions[sessionId]) && sendRuntimeFrame(sessionId, response)
       : sendApproval(sessionId, response)
-    let runtimeEcho: PendingPermission['runtimeEcho']
-    if (sent && options?.runtimeOverride) {
+    if (getPendingPermission(get().sessions[sessionId], requestId) !== submitting) return sent
+    if (!sent) {
+      replacePending(submitting, { ...pending, submitting: false, runtimeEcho: undefined, approvalError: 'permission.notSent' })
+    } else if (options?.runtimeOverride) {
       const runtime = useSessionRuntimeStore.getState()
       const previous = runtime.selections[sessionId]
       runtime.setSelection(sessionId, options.runtimeOverride)
       const selection = useSessionRuntimeStore.getState().selections[sessionId]
-      if (selection) runtimeEcho = { previous, selection }
+      if (selection) replacePending(submitting, { ...submitting, runtimeEcho: { previous, selection } })
     }
-    set((s) => ({
-      sessions: updateSessionIn(s.sessions, sessionId, (session) => {
-        const pendingPermissions = getPendingPermissionRecord(session)
-        pendingPermissions[requestId] = {
-          ...pending, submitting: sent, runtimeEcho, approvalError: sent ? undefined : 'permission.notSent',
-          ...(sent && attachmentAttemptId && { attachmentAttemptId }),
-        }
-        return {
-          pendingPermissions,
-          pendingPermission: session.pendingPermission?.requestId === requestId
-            ? pendingPermissions[requestId] : session.pendingPermission,
-        }
-      }),
-    }))
     return sent
   },
 
   recordAskUserQuestionActivity: (sessionId, requestId) => {
     const pending = getPendingPermission(get().sessions[sessionId], requestId)
     if (pending?.toolName !== 'AskUserQuestion' || pending.submitting) return false
-    return sendApproval(sessionId, { type: 'ask_user_question_activity', requestId })
+    return sendApproval(sessionId, {
+      type: 'ask_user_question_activity', requestId,
+      ...(pending.requestInstanceId && { requestInstanceId: pending.requestInstanceId }),
+    })
   },
 
   respondToComputerUsePermission: (sessionId, requestId, response) => {
@@ -4529,14 +4924,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
     if (session?.nativeAgent || (session?.deferRuntimeConfig && !session.messages.length)) return
     const engine = session?.antigravity?.state
     if (engine === 'active' || engine === 'pending' || engine === 'resume') return
-    const reconciled = reconcileProviderRuntimeSelection(sessionId, selection)
-    if (reconciled !== selection) {
-      useSessionRuntimeStore.getState().setSelection(sessionId, reconciled)
-    }
-    wsManager.send(sessionId, {
-      type: 'set_runtime_config',
-      ...reconciled,
-    })
+    sendCliRuntimeConfig(sessionId, selection)
   },
 
   openNativeAgent: (sessionId) => {
@@ -4860,7 +5248,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           const restoredTokenUsage = discardBaselineMessages && tokenUsage === null
             ? { input_tokens: 0, output_tokens: 0 }
             : tokenUsage
-          const pendingCliInputs = pendingCliInputsAfterHistory(session, uiMessages)
+          const cliInputs = cliInputsAfterHistory(session, uiMessages)
           durableHistoryRows.set(sessionId, new WeakSet(uiMessages))
           historyApplied = true
           if (session.messages.length > 0) {
@@ -4961,7 +5349,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
               return {
                 historyStatus: 'ready',
                 historyPage: page,
-                pendingCliInputs,
+                ...cliInputs,
                 historyWindowed: !historyComplete,
                 historyRecoveryStatus: historyComplete ? 'ready' : 'loading',
                 historyHydrated: true,
@@ -5050,7 +5438,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             return {
               historyStatus: 'ready',
               historyPage: page,
-              pendingCliInputs,
+              ...cliInputs,
               historyWindowed: !historyComplete,
               historyRecoveryStatus: historyComplete ? 'ready' : 'loading',
               historyHydrated: true,
@@ -5081,7 +5469,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           }) }
         })
         if (!historyApplied || controller.signal.aborted) return
-        if (!historyComplete && page) void recoverSessionHistory(sessionId, page.sourceVersion)
+        if (!historyComplete && page) void recoverSessionHistory(sessionId, page.sourceVersion, requestedActiveGoalRevision)
         if (
           terminalReconnectBoundary &&
           !terminalReconnectBoundary.preHydrationGap &&
@@ -5326,7 +5714,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           sessions: updateSessionIn(state.sessions, sessionId, () => ({
             historyStatus: 'ready',
             historyPage: page,
-            pendingCliInputs: pendingCliInputsAfterHistory(session, uiMessages),
+            ...cliInputsAfterHistory(session, uiMessages),
             historyWindowed: !historyComplete,
             historyRecoveryStatus: historyComplete ? 'ready' : 'loading',
             historyHydrated: true,
@@ -5361,7 +5749,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       })
 
       if (!historyApplied || controller.signal.aborted) return skipReload()
-      if (!historyComplete && page) void recoverSessionHistory(sessionId, page.sourceVersion)
+      if (!historyComplete && page) void recoverSessionHistory(sessionId, page.sourceVersion, requestedActiveGoalRevision)
       const terminalReconnectBoundary = terminalReconnectHistoryBoundaries.get(sessionId)
       if (
         terminalReconnectBoundary?.lifecycleGeneration === lifecycleGeneration &&
@@ -5452,10 +5840,10 @@ export const useChatStore = create<ChatStore>((setState, get) => {
     }
   },
 
-  queueComposerPrefill: (sessionId, prefill, options) => {
+  queueComposerPrefill: (sessionId, { expertise, ...prefill }, options) => {
     set((state) => {
       const session = state.sessions[sessionId] ?? (
-        options?.restoreMissingSession ? createDefaultSessionState() : undefined
+        options?.restoreMissingSession ? createDefaultSessionState(sessionId) : undefined
       )
       if (!session) return state
       return {
@@ -5463,7 +5851,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           ...state.sessions,
           [sessionId]: {
             ...session,
-            composerPrefill: { ...prefill, nonce: ++composerPrefillNonce },
+            composerPrefill: { ...prefill, ...expertiseSnapshot(expertise), nonce: ++composerPrefillNonce },
           },
         },
       }
@@ -5486,6 +5874,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
     set((state) => ({
       sessions: updateSessionIn(state.sessions, sessionId, (current) => ({
         messages: current.messages.slice(0, index),
+        pendingCliInputs: current.pendingCliInputs?.filter(input => input.id !== messageId),
         historyMutationEpoch: (current.historyMutationEpoch ?? 0) + 1,
       })),
     }))
@@ -5496,7 +5885,12 @@ export const useChatStore = create<ChatStore>((setState, get) => {
     set((state) => ({
       sessions: updateSessionIn(state.sessions, sessionId, (session) => {
         if (nonce !== undefined && session.composerPrefill?.nonce !== nonce) return {}
-        return { composerPrefill: null }
+        // A delayed recovery stays attached to its own text until the editor accepts it.
+        const prefill = session.composerPrefill
+        return {
+          composerPrefill: null,
+          ...(prefill && prefill.mode !== 'append' && { composerExpertise: prefill.expertise }),
+        }
       }),
     }))
   },
@@ -5523,7 +5917,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
 
   setComposerDraft: (sessionId, draft) => {
     set((state) => {
-      const session = state.sessions[sessionId] ?? createDefaultSessionState()
+      const session = state.sessions[sessionId] ?? createDefaultSessionState(sessionId)
       return {
         sessions: {
           ...state.sessions,
@@ -5536,17 +5930,23 @@ export const useChatStore = create<ChatStore>((setState, get) => {
     })
   },
 
+  setComposerExpertise: (sessionId, selection) => {
+    const composerExpertise = parseExpertiseSelection(selection)
+    set(s => ({ sessions: updateSessionIn(s.sessions, sessionId, () => ({ composerExpertise })) }))
+  },
+
   clearComposerDraft: (sessionId) => {
     set((state) => ({
       sessions: updateSessionIn(state.sessions, sessionId, () => ({
         composerDraft: null,
+        composerExpertise: undefined,
       })),
     }))
   },
 
   setRepositoryLaunchDraft: (sessionId, draft) => {
     set((state) => {
-      const session = state.sessions[sessionId] ?? createDefaultSessionState()
+      const session = state.sessions[sessionId] ?? createDefaultSessionState(sessionId)
       return {
         sessions: {
           ...state.sessions,
@@ -5581,23 +5981,18 @@ export const useChatStore = create<ChatStore>((setState, get) => {
     }))
   },
 
-  queueUserMessage: (sessionId, message) => {
+  queueUserMessage: (sessionId, { expertise, ...message }) => {
     const id = `queued-user-${Date.now()}-${Math.random().toString(36).slice(2)}`
     set((state) => {
-      const session = state.sessions[sessionId] ?? createDefaultSessionState()
+      const session = state.sessions[sessionId] ?? createDefaultSessionState(sessionId)
+      const item = { ...message, ...expertiseSnapshot(expertise), id, createdAt: Date.now() }
+      const queue = session.queuedUserMessages ?? []
       return {
         sessions: {
           ...state.sessions,
           [sessionId]: {
             ...session,
-            queuedUserMessages: [
-              ...(session.queuedUserMessages ?? []),
-              {
-                ...message,
-                id,
-                createdAt: Date.now(),
-              },
-            ],
+            queuedUserMessages: message.firstSend ? [item, ...queue] : [...queue, item],
           },
         },
       }
@@ -5606,28 +6001,39 @@ export const useChatStore = create<ChatStore>((setState, get) => {
   },
 
   setQueuedUserMessageEdit: (sessionId, messageId, edit) => {
+    const current = get().sessions[sessionId]?.queuedEdit
+    if (!edit && current?.id === messageId && current.originalAccepted) {
+      return get().removeQueuedUserMessage(sessionId, messageId)
+    }
     set((state) => ({
       sessions: updateSessionIn(state.sessions, sessionId, (session) => {
         if (session.queuedEdit && session.queuedEdit.id !== messageId) return {}
         if (!session.queuedUserMessages?.some(message => message.id === messageId)) return {}
-        return { queuedEdit: edit && { id: messageId, ...edit } }
+        return { queuedEdit: edit && { ...session.queuedEdit, id: messageId, ...edit } }
       }),
     }))
   },
 
   updateQueuedUserMessage: (sessionId, messageId, edit) => {
-    const queued = get().sessions[sessionId]?.queuedUserMessages?.find(message => message.id === messageId)
+    const session = get().sessions[sessionId]
+    const queued = session?.queuedUserMessages?.find(message => message.id === messageId)
     const { text, mentions, modelText } = typeof edit === 'string' ? { text: edit, mentions: [], modelText: edit } : edit
     const displayContent = text.trim()
-    if (!queued || !displayContent) return false
+    if (!session || !queued || !displayContent) return false
     const prefix = queued.composer?.prefix ?? legacyQueuedPrefix(queued)
     const originalSkill = queued.composer?.slashSkill
     const body = modelText.trim()
     const slashSkill = originalSkill && body.split(/\s/, 1)[0] === '/' + originalSkill.name ? originalSkill : undefined
     const content = prefix + (slashSkill ? slashSkill.modelText + body.slice(slashSkill.name.length + 1) : body)
     const sessionReferences = getSessionReferences(text, mentions)
+    if (session.queuedEdit?.id === messageId && session.queuedEdit.originalAccepted && content === queued.content &&
+        sessionReferences.length === (queued.sessionReferences?.length ?? 0) &&
+        sessionReferences.every((ref, index) => ref.sessionId === queued.sessionReferences?.[index]?.sessionId)) {
+      get().removeQueuedUserMessage(sessionId, messageId)
+      return true
+    }
     const ultracode = queued.ultracode && useSettingsStore.getState().workflowKeywordTriggerEnabled && hasWorkflowKeyword(displayContent)
-    if (!checkUserMessageBudget(userMessageFrame(content, queued.attachments, sessionReferences, ultracode))) return false
+    if (!checkUserMessageBudget(userMessageFrame(content, queued.attachments, sessionReferences, ultracode, queued.expertise))) return false
     set((state) => ({
       sessions: updateSessionIn(state.sessions, sessionId, (session) => ({
         ...(session.queuedEdit?.id === messageId && { queuedEdit: undefined }),
@@ -5635,6 +6041,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           message.id === messageId
             ? {
                 ...message,
+                ...(message.interruptedCli && { interruptedCli: true as const }),
                 composer: { text, mentions, prefix, slashSkill },
                 content,
                 sessionReferences,
@@ -5661,10 +6068,20 @@ export const useChatStore = create<ChatStore>((setState, get) => {
     const session = get().sessions[sessionId]
     const queued = session?.queuedUserMessages?.find(message => message.id === messageId)
     if (!session || !queued || !canSendQueuedUserMessage(session, queued)) return false
+    const workspace = getPhoneWorkspace()
+    if (draft && queued.paused && workspace) return false
+    if (!promptConnectionReady(sessionId)) return false
     const runtime = session.antigravity?.state === 'active'
     const queuedMessage = queued.delivery && runtime ? { ...queued, id: randomRequestId(), delivery: undefined }
-      : draft ? { ...draft, id: queued.id, createdAt: queued.createdAt } : queued
-    const frame = userMessageFrame(queuedMessage.content, queuedMessage.attachments, queuedMessage.sessionReferences, queuedMessage.ultracode)
+      : draft ? { ...draft, ...expertiseSnapshot(draft.expertise), id: queued.id, createdAt: queued.createdAt } : queued
+    if (queuedMessage.expertise?.ids.length && !supportsSessionExpertise(sessionId, session)) {
+      useUIStore.getState().addToast({ type: 'error', message: t('expertise.unavailable') })
+      return false
+    }
+    const frame = userMessageFrame(
+      queuedMessage.content, queuedMessage.attachments, queuedMessage.sessionReferences,
+      queuedMessage.ultracode, queuedMessage.expertise,
+    )
     if (runtime && session.chatState !== 'idle') {
       frame.guideId = queuedMessage.id
     } else if (!runtime && session.chatState !== 'idle' && !frame.content.trimStart().startsWith('/')) {
@@ -5678,10 +6095,11 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         queuedMessage.content,
         queuedMessage.attachments,
         {
-          queuedMessage: { id: queued.id, createdAt: queued.createdAt },
+          queuedMessage: { id: queued.id, createdAt: queued.createdAt, firstSend: queued.firstSend },
           sessionReferences: queuedMessage.sessionReferences,
           composer: queuedMessage.composer,
           ...(queuedMessage.ultracode ? { ultracode: true } : {}),
+          ...(queuedMessage.expertise && { expertise: queuedMessage.expertise }),
           displayContent: queuedMessage.displayContent,
           displayAttachments: queuedMessage.displayAttachments,
           hideDisplayContent: queuedMessage.hideDisplayContent,
@@ -5690,8 +6108,11 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       return sent !== false
     }
 
+    const owner = connectionSignal()
     const sendGuide = frame.guideId ? sendRuntimeFrame : sendConnectedFrame
-    if (!sendGuide(sessionId, frame)) return false
+    const onUnknown = workspace ? () => uncertainQueueWrite(sessionId, messageId, workspace, owner, frame) : undefined
+    if (!sendGuide(sessionId, frame, onUnknown)) return false
+    if (!isCurrentPromptHost(owner, workspace)) return true
     const now = Date.now()
     set((state) => ({
       sessions: updateSessionIn(state.sessions, sessionId, (currentSession) => {
@@ -5699,10 +6120,16 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         const baseMessages = pendingText.trim()
           ? appendAssistantTextMessage(currentSession.messages, pendingText, now, undefined, currentSession.streamingMessageUuid)
           : currentSession.messages
+        const messages = appendOptimisticQueuedUserMessage(baseMessages, queuedMessage, now, frame.guideId ?? frame.clientMessageId)
+        if (frame.clientMessageId && messages !== baseMessages) rememberCliRetry(messages.at(-1)!, queued)
         return {
-          messages: appendOptimisticQueuedUserMessage(baseMessages, queuedMessage, now, frame.guideId ?? frame.clientMessageId),
+          messages,
           ...(frame.clientMessageId && {
-            pendingCliInputs: [...(currentSession.pendingCliInputs ?? []), { ...queuedMessage, id: frame.clientMessageId }],
+            // A manual Guide retry has a fresh identity, even if it is refused
+            // before the server assigns its own UUID.
+            pendingCliInputs: [...(currentSession.pendingCliInputs ?? []), {
+              ...queuedMessage, id: frame.clientMessageId, interruptedCli: undefined,
+            }],
           }),
           ...(frame.guideId && { pendingRuntimeGuides: [...(currentSession.pendingRuntimeGuides ?? []), queuedMessage] }),
           queuedUserMessages: (currentSession.queuedUserMessages ?? [])
@@ -5745,6 +6172,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       queuedEdit: undefined,
       pendingQueuedMessageId: undefined,
       pendingCliInputs: undefined,
+      cliRefusalPendingIdle: undefined,
       pendingRuntimeGuides: undefined,
       pendingRuntimeAttachment: undefined,
       pendingBackgroundContinue: [],
@@ -6075,15 +6503,23 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       case 'input_turn_start':
       case 'input_turn_snapshot': {
         const session = get().sessions[sessionId]
-        if (!session?.pendingCliInputs?.length || !msg.messageUuids.length) break
+        if (!session || !msg.messageUuids.length) break
         const consumed = new Set(msg.messageUuids)
-        const remaining = session.pendingCliInputs.filter(input => !input.messageUuid || !consumed.has(input.messageUuid))
-        if (remaining.length === session.pendingCliInputs.length) break
-        const head = preparingCliHead(session)
-        update(() => ({
-          pendingCliInputs: remaining,
-          ...(head?.messageUuid && consumed.has(head.messageUuid) && { pendingQueuedMessageId: undefined }),
-        }))
+        if (!settleFirstDraft(sessionId, consumed)) break
+        const owner = connectionSignal()
+        const workspace = getPhoneWorkspace()
+        confirmCliReviews(sessionId, session, consumed)
+        const current = get().sessions[sessionId]
+        if (!current || !isCurrentPromptHost(owner, workspace)) break
+        const changes = confirmCliInputs(current, uuid => consumed.has(uuid))
+        for (const item of current.queuedUserMessages ?? []) {
+          const inputId = phoneInputIds.get(item)
+          const uuid = queuedReplayId(item)
+          if (inputId && uuid && consumed.has(uuid)) {
+            changes.messages = appendReceivedQueueRow(changes.messages ?? current.messages, item, inputId, uuid)
+          }
+        }
+        if (Object.keys(changes).length) update(() => changes)
         break
       }
 
@@ -6093,7 +6529,19 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         // may already have written the next prompt, before its first replay.
         if (msg.state === 'idle' && current?.pendingQueuedMessageId && current.antigravity?.state === 'active') break
         if (msg.state === 'idle') clearPendingToolInputDelta(sessionId)
-        const replayId = msg.clientMessageId ?? current?.pendingQueuedMessageId
+        const head = current?.pendingQueuedMessageId
+        // An untagged status may be a peer's stop target. Only use the head
+        // as a fallback when the socket sent it without a client ID.
+        const replayId = msg.clientMessageId ?? (current?.pendingCliInputs?.some(input => input.id === head) ? undefined : head)
+        let interrupted: ReturnType<typeof identifyInterruptedInput>
+        if (current && msg.state === 'thinking' && msg.clientMessageId && msg.stopTurnId) {
+          const owner = connectionSignal()
+          const workspace = getPhoneWorkspace()
+          rememberFirstTurn(sessionId, msg.clientMessageId, msg.stopTurnId)
+          if (!isCurrentPromptHost(owner, workspace)) break
+          interrupted = identifyInterruptedInput(sessionId, current, msg.clientMessageId, msg.stopTurnId)
+          if (interrupted && !isCurrentPromptHost(owner, workspace)) break
+        }
         if (msg.stopTurnId && replayId && current && !current.pendingRuntimeAttachment) {
           const row = current.messages.find(item => item.id === replayId)
           if (row && !expectedReplayIds.has(row)) expectedReplayIds.set(row, msg.stopTurnId)
@@ -6146,8 +6594,15 @@ export const useChatStore = create<ChatStore>((setState, get) => {
               runtimeStartChars: session.streamingResponseChars,
             }),
             stopTurnId: msg.state === 'idle' ? null : msg.stopTurnId ?? session.stopTurnId,
-            ...(msg.state === 'idle' && { pendingCliInputs: session.pendingCliInputs?.filter(input => input.messageUuid) }),
+            ...(session.cliRefusalPendingIdle && { cliRefusalPendingIdle: undefined }),
+            ...(msg.state === 'idle' && !session.cliRefusalPendingIdle && !getPhoneWorkspace() && {
+              pendingCliInputs: session.pendingCliInputs?.filter(input => input.messageUuid),
+            }),
             ...(msg.state === 'thinking' && msg.clientMessageId && msg.stopTurnId && {
+              ...(interrupted && {
+                queuedUserMessages: session.queuedUserMessages?.map(item =>
+                  item === interrupted.pending ? interrupted.identified : item),
+              }),
               pendingCliInputs: session.pendingCliInputs?.map(input => input.id === msg.clientMessageId && !input.messageUuid
                 ? { ...input, messageUuid: msg.stopTurnId! } : input),
             }),
@@ -6823,7 +7278,11 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       }
 
       case 'permission_request': {
-        const previous = getPendingPermission(get().sessions[sessionId], msg.requestId)
+        const current = getPendingPermission(get().sessions[sessionId], msg.requestId)
+        // A legacy refresh can add or omit the instance. Only two different
+        // owner-issued IDs prove replacement and release a pending decision.
+        const replaced = current?.requestInstanceId && msg.requestInstanceId && current.requestInstanceId !== msg.requestInstanceId
+        const previous = replaced ? undefined : current
         const invalidAgent = msg.agentId !== undefined &&
           (typeof msg.agentId !== 'string' || !msg.agentId.trim() || msg.agentId !== msg.agentId.trim())
         const sourceConflict = previous?.sourceConflict || invalidAgent ||
@@ -6834,18 +7293,22 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         const displayName = typeof msg.displayName === 'string' ? msg.displayName.trim() : previous?.displayName
         const actor = permissionSource({ requestId: msg.requestId, agentId, displayName })
         if (msg.toolName === 'AskUserQuestion' && msg.toolUseId) clearPendingToolInputDelta(sessionId, msg.toolUseId)
-        notifyDesktop({
-          dedupeKey: `permission:${msg.requestId}`,
-          cooldownScope: 'permission-prompt',
-          requestAttention: true,
-          title: t('notification.approvalRequired'),
-          body: actor && msg.toolName
-            ? t('notification.agentTool', { actor, tool: msg.toolName })
-            : msg.toolName
-            ? t('notification.tool', { tool: msg.toolName })
-            : t('notification.toolPending'),
-          target: { type: 'session', sessionId },
-        })
+        if (!quietInboxNotification(sessionId, permissionDecision(msg))) {
+          void notifyDesktop({
+            dedupeKey: msg.requestInstanceId
+              ? JSON.stringify(['permission', sessionId, msg.requestId, msg.requestInstanceId])
+              : `permission:${msg.requestId}`,
+            cooldownScope: 'permission-prompt',
+            requestAttention: true,
+            title: t('notification.approvalRequired'),
+            body: actor && msg.toolName
+              ? t('notification.agentTool', { actor, tool: msg.toolName })
+              : msg.toolName
+              ? t('notification.tool', { tool: msg.toolName })
+              : t('notification.toolPending'),
+            target: { type: 'session', sessionId },
+          })
+        }
         update((s) => {
           const sameQuestion = msg.toolName === 'AskUserQuestion' && previous?.toolName === msg.toolName &&
             (!msg.toolUseId || previous.toolUseId === msg.toolUseId)
@@ -6862,6 +7325,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
               approvalError: rejected ? 'permission.attachmentFailed' : 'permission.outcomeUnknown',
             }),
             requestId: msg.requestId,
+            ...(msg.requestInstanceId !== undefined && { requestInstanceId: msg.requestInstanceId }),
             ...(msg.allowAlwaysLabel !== undefined && { allowAlwaysLabel: msg.allowAlwaysLabel }),
             ...(msg.parentToolUseId && { parentToolUseId: msg.parentToolUseId }),
             toolName: msg.toolName,
@@ -6954,7 +7418,10 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           }
 
           const pendingPermissions = getPendingPermissionRecord(session)
-          if (!pendingPermissions[msg.requestId]) return {}
+          const pending = pendingPermissions[msg.requestId]
+          // Legacy owner cancellations have neither a decision nor an instance.
+          if (!pending || ((msg.allowed !== undefined || msg.requestInstanceId !== undefined) &&
+              msg.requestInstanceId !== pending.requestInstanceId)) return {}
           delete pendingPermissions[msg.requestId]
           const remainingPermissions = Object.values(pendingPermissions)
           return {
@@ -7071,7 +7538,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           ...EMPTY_TOOL_STREAM,
           // A different window can finish while our attachments are still
           // being prepared. Its completion cannot settle our tagged input.
-          pendingCliInputs: current.pendingCliInputs?.filter(input => input.messageUuid),
+          pendingCliInputs: getPhoneWorkspace() ? current.pendingCliInputs : current.pendingCliInputs?.filter(input => input.messageUuid),
           scheduledTaskTurn: false,
           ...recoverRuntimeInputs(current, finalMessages),
           pendingQueuedMessageId: preparingCliHead(current)?.id,
@@ -7097,11 +7564,16 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           backgroundContinueNoticeId: undefined,
           historyMutationEpoch: (current.historyMutationEpoch ?? 0) + 1,
         }))
+        if (session.pendingStop) {
+          useWorkspaceChatContextStore.getState().failReviewTurn(sessionId)
+        } else if (wasAgentRunning && finalMessages[finalMessages.length - 1]?.type !== 'error') {
+          useWorkspaceChatContextStore.getState().completeReviewTurn(sessionId)
+        }
         useTabStore.getState().updateTabStatus(sessionId, hasRunningBackgroundAgents ? 'running' : 'idle')
         const notification = wasAgentRunning && appendedCompletionMessage && !wasScheduledTaskTurn
           ? buildAgentCompletionNotification(sessionId, finalMessages, text)
           : null
-        if (notification) {
+        if (notification && !quietInboxNotification(sessionId)) {
           void notifyDesktop({
             dedupeKey: notification.dedupeKey,
             cooldownScope: 'agent-completion',
@@ -7117,7 +7589,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         )
         const current = get().sessions[sessionId]
         const head = current?.queuedUserMessages?.[0]
-        if (preparingCliHead(session)) break
+        if (preparingCliHead(session) || (getPhoneWorkspace() && session.pendingCliInputs?.length)) break
         if (!head || head.id !== session.queuedUserMessages?.[0]?.id || head.delivery || head.paused) break
         if (current.queuedEdit?.id === head.id || session.queuedEdit?.id === head.id) {
           // Saving or cancelling later must not send into a different turn.
@@ -7136,6 +7608,8 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       case 'user_message_replay': {
         const session = get().sessions[sessionId]
         const delivery = session?.nativeDelivery
+        const receipt = msg.guideId ?? msg.attachmentRequestId
+        if (!receipt && msg.messageUuid && !settleFirstDraft(sessionId, msg.messageUuid)) break
         // A duplicate CLI acknowledgement must not flush a later reply.
         if (session && msg.messageUuid && !msg.guideId && !msg.attachmentRequestId &&
             session.messages.some(row => row.type === 'user_text' && row.transcriptMessageId === msg.messageUuid)) break
@@ -7151,15 +7625,21 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           }
         }
         update((session) => {
-          const receipt = msg.guideId ?? msg.attachmentRequestId
           const ownInput = !receipt && msg.messageUuid
             ? session.pendingCliInputs?.find(input => input.messageUuid === msg.messageUuid) : undefined
           const replayRow = !receipt && !ownInput && msg.messageUuid
             ? session.messages.find(row => row.type === 'user_text' && (row.awaitingReplay || row.optimisticQueued) &&
                 expectedReplayIds.get(row) === msg.messageUuid)
             : undefined
-          const inputId = ownInput?.id ?? replayRow?.id
-          const recovered = receipt && session.queuedUserMessages?.find(item => item.id === receipt && item.delivery === 'uncertain')
+          // Even after the refused bubble was removed, its exact SDK receipt
+          // must not claim a newer same-text prompt or its expertise.
+          const rejected = !receipt && !ownInput && !replayRow && msg.messageUuid
+            ? session.queuedUserMessages?.find(item => queuedReplayId(item) === msg.messageUuid)
+            : undefined
+          const interruptedId = rejected && phoneInputIds.get(rejected)
+          const inputId = ownInput?.id ?? replayRow?.id ?? interruptedId ?? rejected?.id
+          const recovered = receipt && session.queuedUserMessages?.find(item =>
+            item.id === receipt && item.delivery === 'uncertain' && !item.interruptedCli && !item.firstSend)
           const pendingText = inputId ? '' : `${session.streamingText}${consumePendingDelta(sessionId)}`
           // Another client's prompt reaches this one only as the CLI's attempt
           // and then this replay, so a notice shown for that attempt was wrong.
@@ -7169,23 +7649,36 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           const flushed = pendingText.trim()
             ? appendAssistantTextMessage(withoutNotice, pendingText, Date.now(), undefined, session.streamingMessageUuid)
             : withoutNotice
-          const baseMessages = recovered && !flushed.some(item => item.type === 'user_text' &&
-            (item.id === receipt || (msg.messageUuid && item.transcriptMessageId === msg.messageUuid)))
-            ? appendOptimisticQueuedUserMessage(flushed, recovered, recovered.createdAt, recovered.id) : flushed
+          const restored = recovered || (interruptedId && rejected)
+          const baseMessages = restored
+            ? appendReceivedQueueRow(flushed, restored, interruptedId ?? restored.id, msg.messageUuid) : flushed
+          // A peer's text cannot identify an upload awaiting its own receipt.
+          const otherTurn = session.pendingQueuedMessageId && (session.pendingRuntimeAttachment ||
+            (msg.messageUuid && session.stopTurnId && msg.messageUuid !== session.stopTurnId))
+          const awaitingImageId = msg.messageUuid && msg.messageUuid !== session.stopTurnId &&
+            session.pendingCliInputs?.some(input => !input.messageUuid && input.attachments?.some(isInlineImageAttachment))
+          const runtimeId = receipt && (recovered || session.pendingRuntimeAttachment?.id === receipt ||
+            session.pendingRuntimeGuides?.some(item => item.id === receipt)) ? receipt : undefined
+          const matchId = runtimeId ?? inputId ?? (receipt || otherTurn || awaitingImageId ? null : undefined)
           const messages = appendReplayedUserMessage(
             baseMessages, msg.content, Date.now(), msg.sessionReferences, msg.collaboration,
-            msg.scheduledTask, msg.messageUuid, receipt ?? inputId,
+            msg.scheduledTask, msg.messageUuid, matchId, msg.expertise ?? rejected?.expertise,
           )
+          // Older servers can replay a phone prompt without a tagged status.
+          // Retire only the local bubble that actually acquired this SDK ID.
+          const legacyRow = matchId === undefined && msg.messageUuid && session.pendingCliInputs?.length && getPhoneWorkspace()
+            ? messages.find(row => row.type === 'user_text' && !row.awaitingReplay && !row.optimisticQueued &&
+                row.transcriptMessageId === msg.messageUuid)
+            : undefined
           return {
             pendingBackgroundContinue: [],
             backgroundContinueNoticeId: undefined,
             messages,
             ...(confirmsQueuedTurn(session, msg, messages, inputId) && { pendingQueuedMessageId: undefined }),
-            ...(ownInput && { pendingCliInputs: session.pendingCliInputs?.filter(input => input !== ownInput) }),
+            ...(!receipt && msg.messageUuid && confirmCliInputs(session, uuid => uuid === msg.messageUuid, legacyRow?.id)),
             ...(receipt && {
               pendingRuntimeGuides: session.pendingRuntimeGuides?.filter(item => item.id !== receipt),
-              ...(recovered && session.queuedEdit?.id === receipt && { queuedEdit: undefined }),
-              queuedUserMessages: session.queuedUserMessages?.filter(item => item.id !== receipt || item.delivery !== 'uncertain'),
+              ...(recovered && confirmQueuedInputs(session, item => item === recovered, msg.messageUuid)),
               ...(session.pendingRuntimeAttachment?.id === receipt && { pendingRuntimeAttachment: undefined }),
             }),
             // A consumed human guide belongs to the existing scheduled turn;
@@ -7207,25 +7700,48 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       }
 
       case 'error': {
-        if (msg.code === 'RUNTIME_BUSY' && msg.clientMessageId) {
+        if (msg.permissionType === 'tool' && msg.requestId &&
+            getPendingPermission(get().sessions[sessionId], msg.requestId)?.requestInstanceId !== msg.requestInstanceId) break
+        if (msg.clientMessageId !== undefined) {
+          const current = get().sessions[sessionId]
+          if (current?.connectionState !== 'connected' || !isCliInputRefusal(msg)) break
+          const interrupted = current.queuedUserMessages?.find(item => item.delivery === 'uncertain' && phoneInputIds.get(item) === msg.clientMessageId)
+          const refused = current.pendingCliInputs?.find(input => input.id === msg.clientMessageId) ??
+            (interrupted && { ...interrupted, messageUuid: queuedReplayId(interrupted), interruptedCli: undefined })
+          if (!refused) break
+          // A legacy replay can confirm the optimistic row without a tagged status.
+          const row = current.messages.find(item => item.id === refused.id)
+          if (row?.type === 'user_text' && (row.transcriptMessageId || !(row.awaitingReplay || row.optimisticQueued))) break
+          const { messageUuid, ...draft } = refused
+          const retry: QueuedUserMessage = {
+            ...draft, delivery: 'rejected', cliRefusal: true,
+            ...(ownsFirstDraft(sessionId, draft.id) && { firstSend: true }),
+            ...(messageUuid && getPhoneWorkspace() && { interruptedCli: messageUuid }),
+          }
+          if (interrupted && messageUuid) phoneInputIds.set(retry, msg.clientMessageId)
+          if (messageUuid) expectedReplayIds.set(retry, messageUuid)
+          const previous = row && previousCliReplayIds.get(row)
+          if (messageUuid) previousCliReplayIds.set(retry, new Set(previous).add(messageUuid))
+          else if (previous) previousCliReplayIds.set(retry, previous)
           update(session => {
-            const refused = session.pendingCliInputs?.find(input => input.id === msg.clientMessageId)
-            if (!refused) return {}
-            const { messageUuid: _uuid, ...draft } = refused
+            const messages = session.messages.filter(item => item.type !== 'user_text' || item.id !== draft.id)
+            if (msg.code !== 'RUNTIME_BUSY') messages.push(errorRow(msg))
+            const pendingCliInputs = session.pendingCliInputs?.filter(input => input !== refused)
             return {
-              messages: session.messages.filter(row => row.type !== 'user_text' || row.id !== draft.id || !!row.transcriptMessageId),
+              messages,
               ...(session.pendingQueuedMessageId === draft.id && { pendingQueuedMessageId: undefined }),
-              pendingCliInputs: session.pendingCliInputs?.filter(input => input !== refused),
-              queuedUserMessages: [
-                { ...draft, delivery: 'rejected' as const, cliRefusal: true as const },
-                ...(session.queuedUserMessages ?? []),
-              ].sort((a, b) => a.createdAt - b.createdAt),
+              pendingCliInputs,
+              cliRefusalPendingIdle: msg.code !== 'RUNTIME_BUSY',
+              queuedUserMessages: interrupted
+                ? session.queuedUserMessages?.map(item => item === interrupted ? retry : item)
+                : [retry, ...(session.queuedUserMessages ?? [])].sort((a, b) => a.createdAt - b.createdAt),
             }
           })
+          // The server sends idle separately when this input owned the turn.
           break
         }
         const pending = get().sessions[sessionId]?.pendingStop
-        if (pending && (msg.code === 'STOP_TARGET_CHANGED' || msg.code === 'MIGRATION_IN_PROGRESS')) {
+        if (pending && isStopError(msg)) {
           const message = msg.code === 'STOP_TARGET_CHANGED' ? t('chat.stopTargetChanged') : msg.message
           update(() => ({ pendingStop: undefined }))
           pending.finish(message)
@@ -7273,14 +7789,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         } else if (!msg.requestId && (msg.code === 'RUNTIME_CONFIG_INVALID' || msg.code === 'CLI_RESTART_FAILED')) {
           useSessionRuntimeStore.getState().settleSelection(sessionId)
         }
-        const errorMessage: Extract<UIMessage, { type: 'error' }> = {
-          id: nextId(),
-          type: 'error',
-          message: msg.message,
-          code: msg.code,
-          ...(msg.businessErrorCode ? { businessErrorCode: msg.businessErrorCode } : {}),
-          timestamp: Date.now(),
-        }
+        const errorMessage = errorRow(msg)
         if (msg.requestId && (msg.permissionType === 'tool' || msg.permissionType === 'computer_use')) {
           update((session) => {
             const pendingPermissions = getPendingPermissionRecord(session)
@@ -7330,12 +7839,17 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           newMessages = dropTailCompactingCompactSummary(newMessages)
           if (s.activeToolUseId) newMessages = stopToolInput(newMessages)
           newMessages = [...newMessages, errorMessage]
+          // An untagged send failure can follow a commit or a lost receipt.
+          // Retire only the current write, preserving other windows' slow inputs.
+          const uncertain = msg.code === 'CLI_NOT_RUNNING' || (msg.code === 'USER_TURN_FAILED' && msg.retryable === false)
+          const pendingCliInputs = getPhoneWorkspace() ? s.pendingCliInputs : s.pendingCliInputs?.filter(input =>
+            input.messageUuid && !(uncertain && input.messageUuid === s.stopTurnId))
           return {
             messages: newMessages,
             ...EMPTY_TOOL_STREAM,
             ...recoverRuntimeInputs(s, newMessages),
-            pendingCliInputs: s.pendingCliInputs?.filter(input => input.messageUuid),
-            pendingQueuedMessageId: preparingCliHead(s)?.id,
+            pendingCliInputs,
+            pendingQueuedMessageId: pendingCliInputs?.find(input => input.id === s.pendingQueuedMessageId)?.id,
             chatState: reconcilePermissions ? 'permission_pending' : 'idle',
             // Older sessions can carry just the current request. Keep it locked
             // until its owner confirms the result, including across an API error.
@@ -7537,6 +8051,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             pendingQueuedMessageId: undefined,
             pendingRuntimeGuides: undefined,
             pendingCliInputs: undefined,
+            cliRefusalPendingIdle: undefined,
             pendingRuntimeAttachment: undefined,
             historyMutationEpoch: (session?.historyMutationEpoch ?? 0) + 1,
             historyStatus: 'ready',
@@ -7914,13 +8429,11 @@ function isGeneratedImageMetadataText(text: string): boolean {
  * absolute upload path (`[Image source: C:\Users\…\uploads\…png]`) made the
  * mismatch obvious, but it affects any message that carries an image.
  */
-export function stripGeneratedImageMetadataLines(text: string): string {
-  return text
-    .replace(/\r\n?/g, '\n')
-    .split('\n')
-    .filter((line) => !isGeneratedImageMetadataText(line))
-    .join('\n')
-    .trim()
+export function stripGeneratedImageMetadataLines(text: string, imageCount = Infinity): string {
+  const lines = text.replace(/\r\n?/g, '\n').trim().split('\n')
+  const minimum = Math.max(0, lines.length - imageCount)
+  while (lines.length > minimum && isGeneratedImageMetadataText(lines[lines.length - 1]!)) lines.pop()
+  return lines.join('\n').trim()
 }
 
 function parseVisualSelectionHistoryPrompt(text: string): VisualSelectionHistoryDisplay | null {
@@ -8569,37 +9082,6 @@ function extractLocalCommandOutputText(content: unknown): string | null {
 
 function isCompactLocalCommandOutput(output: string): boolean {
   return output.trim() === 'Compacted'
-}
-
-function parseGoalEventFromLocalCommandOutput(
-  output: string,
-  command: { name: string; args: string } | null,
-): Omit<Extract<UIMessage, { type: 'goal_event' }>, 'id' | 'type' | 'timestamp'> | null {
-  if (command && command.name !== 'goal') return null
-  const trimmed = output.trim()
-  if (!trimmed) return null
-
-  if (trimmed === 'Goal cleared.' || trimmed.startsWith('Goal cleared:')) return { action: 'cleared', message: trimmed }
-  if (trimmed === 'Goal marked complete.') return { action: 'completed', message: trimmed }
-  if (trimmed === 'No active goal.') return { action: 'message', message: trimmed }
-  if (trimmed.startsWith('Goal continuing:')) {
-    return {
-      action: 'status',
-      status: 'continuing',
-      message: trimmed,
-    }
-  }
-  if (trimmed.startsWith('Goal set:')) {
-    const objective = trimmed.slice('Goal set:'.length).trim()
-    return {
-      action: 'created',
-      status: 'active',
-      objective: objective || undefined,
-      message: trimmed,
-    }
-  }
-
-  return command?.name === 'goal' ? { action: 'message', message: trimmed } : null
 }
 
 function extractTaskNotification(content: unknown): AgentTaskNotification | null {
@@ -9438,6 +9920,47 @@ function matchesFirstDraftAttachment(file: UIAttachment, original: UIAttachment,
     replayAttachmentMatchesCurrent(file, original)
 }
 
+/** Keep the original connection through the last native write before sending. */
+export async function commitFirstDraft(
+  workspace: PhoneWorkspace,
+  sessionId: string,
+  controller: AbortController,
+): Promise<'ready' | 'storage' | 'canceled'> {
+  const owner = connectionSignal()
+  const unsubscribe = wsManager.onConnectionState(sessionId, state => {
+    if (state !== 'connected') controller.abort()
+  })
+  try {
+    const saved = await workspace.flushDrafts(controller.signal)
+    if (controller.signal.aborted || owner.aborted || workspace !== getPhoneWorkspace()) return 'canceled'
+    return saved ? 'ready' : 'storage'
+  } catch {
+    return 'canceled'
+  } finally {
+    unsubscribe()
+  }
+}
+
+// Match ChatInput's wire and display projections. A chat selection is display
+// context only, and previews must not duplicate base64 data in the queue.
+function firstDraftAttachments(draft: ComposerDraftState) {
+  const uploads: AttachmentRef[] = draft.attachments.map(({ type, name, path, data, mimeType, lineStart, lineEnd, note, quote }) =>
+    ({ type, name, path, data, mimeType, lineStart, lineEnd, note, quote }))
+  const attachments = [...uploads]
+  const displayAttachments = [...uploads]
+  for (const reference of draft.workspaceReferences ?? []) {
+    const { name, path, isDirectory, lineStart, lineEnd, note, quote, diffSide, hunkId } = reference
+    const file = { type: 'file' as const, name, isDirectory, lineStart, lineEnd, note, quote }
+    const selection = reference.kind === 'chat-selection'
+    if (!selection) attachments.push({ ...file, path: reference.absolutePath ?? path })
+    displayAttachments.push({
+      ...file, diffSide, hunkId, path: selection ? undefined : path,
+      referenceKind: selection ? 'chat-selection' : undefined,
+    })
+  }
+  return { attachments, displayAttachments }
+}
+
 /** A recovered first turn may be edited again, but is never submitted by recovery. */
 export function reconcileFirstDraft(
   workspace: PhoneWorkspace,
@@ -9450,13 +9973,20 @@ export function reconcileFirstDraft(
   // History projects leading @paths and annotated workspace context as files.
   const references = extractRestoredUserDisplay(submitted).attachments ?? []
   const attachments = [...draft.attachments, ...references]
+  const imageCount = draft.attachments.filter(isInlineImageAttachment).length
   const message = { content: draft.input, modelContent: buildModelContent(submitted, draft.attachments), attachments }
   for (const row of session.messages) {
     if (row.type !== 'user_text' || row.scheduledTask || row.collaboration || row.teammateFrom) continue
     if (row.pending || row.optimisticQueued || row.awaitingReplay) return
+    if (draft.pendingFirstUuid) {
+      if (row.transcriptMessageId === draft.pendingFirstUuid) return workspace.finishFirstDraft(sessionId)
+      continue
+    }
     // Live receipts keep the optimistic bubble. Only history turns mentions into attachments.
-    const originalDisplay = row.content.trim() === draft.input.trim() && row.modelContent === message.modelContent &&
-      (row.attachments?.length ?? 0) === draft.attachments.length
+    const originalDisplay = row.content.trim() === draft.input.trim() &&
+      (row.attachments?.length ?? 0) === draft.attachments.length &&
+      (row.modelContent === message.modelContent || (imageCount > 0 && row.modelContent &&
+        stripGeneratedImageMetadataLines(row.modelContent, imageCount) === message.modelContent))
     const expected = originalDisplay ? draft.attachments : attachments
     if (row.attachments === undefined) {
       // Older text-only echoes omit inlined images, but never disk references.
@@ -9468,13 +9998,24 @@ export function reconcileFirstDraft(
     }
     const uploadOnly = !draft.input.trim() && row.attachments?.length && attachmentOnlyPlaceholder(row.content.trim())
     if (uploadOnly || row.content.trim() === draft.input.trim() || replayMatchesCurrentUserMessage(message, row, row.modelContent ?? row.content)) {
-      workspace.saveSessionDraft(sessionId)
+      workspace.finishFirstDraft(sessionId)
       return
     }
   }
   if (session.historyStatus !== 'ready' || session.historyPage?.historyComplete === false ||
       !session.connectionSnapshotReady || session.chatState !== 'idle') return
-  return workspace.restoreFirstDraft(sessionId)
+  if (!draft.pendingFirstUuid && !workspace.getSessionDraft(sessionId)) return workspace.restoreFirstDraft(sessionId)
+  if (workspace !== getPhoneWorkspace()) return
+  // Preserve the newer editor and retain the UUID for a late receipt.
+  const mentions = draft.mentions ?? []
+  const item: Omit<QueuedUserMessage, 'id' | 'createdAt'> = {
+    paused: true, firstSend: true, delivery: 'uncertain', interruptedCli: draft.pendingFirstUuid,
+    content: submitted, displayContent: draft.input, ...firstDraftAttachments(draft),
+    sessionReferences: getSessionReferences(draft.input, mentions),
+  }
+  useChatStore.getState().queueUserMessage(sessionId, {
+    ...item, composer: { text: draft.input, mentions, prefix: legacyQueuedPrefix(item) },
+  })
 }
 
 export function appendReplayedUserMessage(
@@ -9485,7 +10026,9 @@ export function appendReplayedUserMessage(
   collaboration?: { sourceSessionId: string; messageId?: string },
   scheduledTask?: ScheduledTaskTrigger,
   transcriptMessageId?: string,
-  receiptId?: string,
+  /** An explicit null records a known mismatch and disables text fallback. */
+  receiptId?: string | null,
+  expertise?: ExpertiseSelection,
 ): UIMessage[] {
   if (transcriptMessageId && messages.some(message =>
     message.type === 'user_text' && message.transcriptMessageId === transcriptMessageId)) return messages
@@ -9502,9 +10045,9 @@ export function appendReplayedUserMessage(
   const references = normalizeSessionReferences(sessionReferences ?? parsed.sessionReferences)
   const displayContent = parsed.content.trim()
   const modelContent = parsed.modelContent ?? sanitized
-  const currentTurnUserIndex = receiptId
-    ? messages.findIndex(message => message.id === receiptId && message.type === 'user_text' && (message.optimisticQueued || message.awaitingReplay))
-    : findCurrentTurnUserMessageIndex(messages, modelContent, parsed, transcriptMessageId)
+  const currentTurnUserIndex = receiptId === undefined
+    ? findCurrentTurnUserMessageIndex(messages, modelContent, parsed, transcriptMessageId)
+    : messages.findIndex(message => message.id === receiptId && message.type === 'user_text' && (message.optimisticQueued || message.awaitingReplay))
   if (currentTurnUserIndex < 0 && !displayContent && !parsed.attachments?.length) return messages
   if (currentTurnUserIndex >= 0) {
     const optimisticMessage = messages[currentTurnUserIndex]
@@ -9515,9 +10058,18 @@ export function appendReplayedUserMessage(
         (optimisticMessage.optimisticQueued || optimisticMessage.awaitingReplay ||
           (transcriptMessageId && !optimisticMessage.transcriptMessageId))) {
       const { optimisticQueued: _optimisticQueued, awaitingReplay: _awaitingReplay, ...confirmedMessage } = optimisticMessage
+      const imageCount = confirmedMessage.attachments?.filter(isInlineImageAttachment).length
+      if (transcriptMessageId && imageCount && !collaboration) {
+        const replay = content.replace(/\r\n?/g, '\n').trim()
+        const body = stripGeneratedImageMetadataLines(replay, imageCount)
+        if (body !== replay || body === IMAGE_ONLY_REPLAY_FALLBACK) {
+          const context = splitSessionReferenceContext(body)
+          confirmedMessage.modelContent = context.sessionReferences.length ? context.content + replay.slice(body.length) : replay
+        }
+      }
       return [
         ...messages.slice(0, currentTurnUserIndex),
-        transcriptMessageId ? { ...confirmedMessage, transcriptMessageId } : confirmedMessage,
+        { ...confirmedMessage, ...(transcriptMessageId && { transcriptMessageId }), ...expertiseSnapshot(expertise) },
         ...messages.slice(currentTurnUserIndex + 1),
       ]
     }
@@ -9533,11 +10085,22 @@ export function appendReplayedUserMessage(
       ...(transcriptMessageId && { transcriptMessageId }),
       ...(references.length ? { sessionReferences: references } : {}),
       ...(collaboration ? { collaboration } : {}),
+      ...expertiseSnapshot(expertise),
       ...(parsed.modelContent ? { modelContent: parsed.modelContent } : {}),
       ...(parsed.attachments ? { attachments: parsed.attachments } : {}),
       timestamp,
     },
   ]
+}
+
+// An ambiguous write keeps the draft paused until a receipt proves that
+// the original frame was consumed. Preserve its display, files and wire ID.
+function appendReceivedQueueRow(messages: UIMessage[], item: QueuedUserMessage, inputId: string, uuid?: string) {
+  if (messages.some(row => row.type === 'user_text' &&
+    (row.id === inputId || (uuid && row.transcriptMessageId === uuid)))) return messages
+  const next = appendOptimisticQueuedUserMessage(messages, item, item.createdAt, inputId)
+  if (uuid && next !== messages) expectedReplayIds.set(next[next.length - 1]!, uuid)
+  return next
 }
 
 function appendOptimisticQueuedUserMessage(
@@ -9558,6 +10121,7 @@ function appendOptimisticQueuedUserMessage(
       type: 'user_text',
       content: displayContent,
       ...(message.sessionReferences?.length ? { sessionReferences: message.sessionReferences } : {}),
+      ...(message.expertise && { expertise: message.expertise }),
       ...(modelContent && modelContent !== displayContent ? { modelContent } : {}),
       ...(attachments ? { attachments } : {}),
       timestamp,
@@ -9592,6 +10156,8 @@ function findCurrentTurnUserMessageIndex(
   replayDisplay: RestoredUserDisplay,
   transcriptMessageId?: string,
 ): number {
+  const canMatchByText = (message: UIMessage) => !transcriptMessageId ||
+    (!expectedReplayIds.has(message) && !previousCliReplayIds.get(message)?.has(transcriptMessageId))
   // Guides are rendered before the CLI consumes them. The initial prompt's
   // ACK can arrive after several guides, so match outstanding input in send
   // order (including identical prompts), bounded by the current user turn.
@@ -9608,22 +10174,22 @@ function findCurrentTurnUserMessageIndex(
     if (
       message?.type === 'user_text' &&
       (message.awaitingReplay || message.optimisticQueued) &&
-      (!transcriptMessageId || !expectedReplayIds.has(message)) &&
+      canMatchByText(message) &&
       replayMatchesCurrentUserMessage(message, replayDisplay, modelContent)
     ) return index
   }
   const current = messages[turnStart]
   if (
     current?.type === 'user_text' &&
-    (!transcriptMessageId || !expectedReplayIds.has(current)) &&
+    canMatchByText(current) &&
     replayMatchesCurrentUserMessage(current, replayDisplay, modelContent)
   ) return turnStart
   return -1
 }
 
-// Older in-memory items and question replies lack a composer document. Keep
+// Older queue items and question replies lack a composer document. Keep
 // only recognized protocol context. A display label cannot identify a pill.
-function legacyQueuedPrefix({ content, displayContent }: QueuedUserMessage): string {
+function legacyQueuedPrefix({ content, displayContent }: Pick<QueuedUserMessage, 'content' | 'displayContent'>): string {
   if (content === displayContent) return ''
   if (content === ASK_USER_QUESTION_CLARIFY_WITH_QUESTIONS_PREFIX + displayContent) {
     return ASK_USER_QUESTION_CLARIFY_WITH_QUESTIONS_PREFIX
@@ -9819,7 +10385,7 @@ export function mapHistoryMessagesToUiMessages(
 
       const localCommandOutput = extractLocalCommandOutputText(msg.content)
       if (localCommandOutput) {
-        const goalEvent = parseGoalEventFromLocalCommandOutput(localCommandOutput, pendingGoalCommand)
+        const goalEvent = parseGoalCommandOutput(localCommandOutput, pendingGoalCommand)
         pendingGoalCommand = null
         if (goalEvent) {
           uiMessages.push({
@@ -9879,6 +10445,7 @@ export function mapHistoryMessagesToUiMessages(
         content: parsed.content,
         ...(references.length ? { sessionReferences: references } : {}),
         ...(msg.collaboration ? { collaboration: msg.collaboration } : {}),
+        ...expertiseSnapshot(msg.expertise),
         ...(validScheduledTaskTrigger(msg.scheduledTask) ? { scheduledTask: msg.scheduledTask } : {}),
         ...(msg.id ? { transcriptMessageId: msg.id } : {}),
         ...(parsed.modelContent ? { modelContent: parsed.modelContent } : {}),
@@ -9987,6 +10554,7 @@ export function mapHistoryMessagesToUiMessages(
           id: msg.id || nextId(),
           type: 'user_text',
           content: userContent,
+          ...expertiseSnapshot(msg.expertise),
           ...(validScheduledTaskTrigger(msg.scheduledTask) ? { scheduledTask: msg.scheduledTask } : {}),
           ...(references.length ? { sessionReferences: references } : {}),
           ...(msg.id ? { transcriptMessageId: msg.id } : {}),

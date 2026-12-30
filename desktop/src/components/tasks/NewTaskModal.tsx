@@ -5,7 +5,7 @@ import { newTaskRequestId, tasksApi } from '@/api/tasks'
 import { phoneProjectWorkDir } from '@/components/chat/PhoneProjectPicker'
 import { getPhoneWorkspace } from '@/lib/phoneWorkspace'
 import { hasPhoneProviderKey } from '@/lib/providerModels'
-import { phoneTaskBinding, type TaskExecution, type TaskNotificationConfig } from '../../../../src/shared/taskSchedule'
+import { isReviewBranch, isReviewCommit, phoneTaskBinding, type TaskExecution, type TaskNotificationConfig } from '../../../../src/shared/taskSchedule'
 import { dateTimeInZone, zonedDateTimeToIso, formatTaskDate, taskIsActive } from '@/lib/scheduledTask'
 import { reconcileRuntimeSelection, resolveDefaultRuntimeSelection } from '@/lib/runtimeSelection'
 import { useProviderStore } from '@/stores/providerStore'
@@ -44,6 +44,10 @@ const MINUTE_INTERVALS = [5, 10, 15, 20, 30]
 const HOUR_INTERVALS = [1, 2, 3, 4, 6, 8, 12]
 const MINUTE_OFFSETS = [0, 15, 30, 45]
 const DEFAULT_TIME = '09:00'
+const REVIEW_FIELD_CLASS = cx(
+  '[&>[role=alert]]:rounded-[var(--radius-sm)] [&>[role=alert]]:px-2 [&>[role=alert]]:py-1',
+  '[&>[role=alert]]:bg-[var(--color-error-container)] [&>[role=alert]]:text-[var(--color-on-error-container)]',
+)
 
 function includeSavedValue(options: number[], value?: number) {
   return value === undefined || options.includes(value) ? options : [...options, value].sort((a, b) => a - b)
@@ -165,6 +169,7 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
     (latestTask.execution?.kind === 'session' && editTask.execution?.kind === 'session' &&
       latestTask.execution.targetSessionId !== editTask.execution.targetSessionId) ||
     latestTask.sourceSessionId !== editTask.sourceSessionId || latestTask.folderPath !== editTask.folderPath ||
+    latestTask.reviewState?.blocked?.runId !== editTask.reviewState?.blocked?.runId ||
     latestTask.model !== editTask.model || latestTask.providerId !== editTask.providerId ||
     latestTask.permissionMode !== editTask.permissionMode
   )
@@ -246,6 +251,21 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
   const [runAt, setRunAt] = useState(() => editTask?.schedule?.kind === 'once' ? dateTimeInZone(editTask.schedule.runAt, editTask.schedule.timeZone) : '')
   const [executionMode, setExecutionMode] = useState<'legacy' | 'session' | 'new-session'>(editTask ? editTask.execution?.kind ?? 'legacy' : 'new-session')
   const [targetSessionId, setTargetSessionId] = useState(editTask?.execution?.kind === 'session' ? editTask.execution.targetSessionId : activeSessionId ?? '')
+  const [reviewEnabled, setReviewEnabled] = useState(!!editTask?.review)
+  const [branch, setBranch] = useState(editTask?.review?.branch ?? 'main')
+  const [startAfter, setStartAfter] = useState(editTask?.review?.startAfter ?? '')
+  const [resetReview, setResetReview] = useState(false)
+  const reviewHintId = useId()
+  const blocked = editTask?.reviewState?.blocked
+  const canReview = !projectRoot && executionMode !== 'legacy'
+  const review = canReview && reviewEnabled ? {
+    branch: branch.trim(),
+    ...(startAfter.trim() && { startAfter: startAfter.trim().toLowerCase() }),
+  } : null
+  const reviewChanged = !!review !== !!editTask?.review || review?.branch !== editTask?.review?.branch ||
+    review?.startAfter !== editTask?.review?.startAfter
+  const invalidBranch = review && !isReviewBranch(review.branch)
+  const invalidStart = review?.startAfter && !isReviewCommit(review.startAfter)
   const [notificationPolicy, setNotificationPolicy] = useState<TaskNotificationPolicy>(editTask?.notificationPolicy ?? 'all')
   const [channelStatus, setChannelStatus] = useState<Record<NotificationChannel, boolean> | 'loading' | 'failed'>('loading')
   const channels = typeof channelStatus === 'object' ? channelStatus : undefined
@@ -317,6 +337,8 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
   const canSubmit =
     name.trim() &&
     prompt.trim() &&
+    !invalidBranch && !invalidStart &&
+    (!blocked || resetReview || !!projectRoot) &&
     !missingTime &&
     (legacyClock || zoneValid) &&
     !needsWorkspace &&
@@ -339,13 +361,14 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
       notifyChannels.some(channel => !previousChannels.includes(channel))))
   const modelChanged = model !== initialRuntime.model || providerId !== initialRuntime.providerId
   const folderChanged = folderPath !== initialRuntime.folderPath
-  const showToggle = !!editTask && !completed && !latestCompleted
+  const showToggle = !!editTask && !completed && !latestCompleted && !blocked
   const dirty = !!editTask && (
     name !== initialName || description !== (editTask.description ?? '') || prompt !== editTask.prompt ||
     frequency !== originalFrequency || missingTime || (legacyClock ? cronValue !== originalCron : scheduleChanged) ||
     executionMode !== (editTask.execution?.kind ?? 'legacy') ||
     (editTask.execution?.kind === 'session' && targetSessionId !== editTask.execution.targetSessionId) ||
-    modelChanged || folderChanged || useWorktree !== !!editTask.useWorktree || notificationChanged
+    modelChanged || folderChanged || useWorktree !== !!editTask.useWorktree || notificationChanged ||
+    reviewChanged || resetReview
   )
   const showToggleHint = showToggle && dirty && !conflict
 
@@ -378,6 +401,8 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
       // Phone edits keep the original execution binding, even if its model is no longer listed.
       const binding = projectRoot ? phoneBinding : {
         ...(executionMode === 'legacy' ? {} : { execution }),
+        ...(reviewChanged ? { review } : {}),
+        ...(blocked && resetReview ? { reviewResetRunId: blocked.runId } : {}),
         ...(executionMode !== 'session' ? {
           ...(!editTask || needsStandaloneRuntime || modelChanged
             ? { model: model || defaultRuntime?.modelId || undefined, providerId: providerId === undefined ? defaultRuntime?.providerId : providerId }
@@ -582,6 +607,69 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
           <div className="flex flex-wrap gap-2 break-all text-sm text-[var(--color-text-secondary)]">
             <span>{folderPath === projectRoot ? t('mobile.workspace.defaultProject') : folderPath.split('/').pop()}</span>
             <span>{model}</span>
+          </div>
+        )}
+        {canReview && (
+          <div className="min-w-0 space-y-2">
+            <Checkbox
+              label={t('newTask.review')}
+              checked={reviewEnabled}
+              containerClassName={touch ? 'min-h-11 py-2' : undefined}
+              onChange={event => {
+                const enabled = event.target.checked
+                setReviewEnabled(enabled)
+                if (enabled && !prompt.trim()) setPrompt(t('newTask.reviewPrompt'))
+                if (!enabled && !editTask?.review && prompt === t('newTask.reviewPrompt')) setPrompt('')
+              }}
+            />
+            {reviewEnabled && (
+              <>
+                <div className={touch ? 'flex flex-col gap-3' : 'grid min-w-0 grid-cols-1 gap-3 md:grid-cols-2'}>
+                  <Input
+                    size={fieldSize}
+                    label={t('newTask.reviewBranch')}
+                    containerClassName={REVIEW_FIELD_CLASS}
+                    value={branch}
+                    onChange={event => setBranch(event.target.value)}
+                    required
+                    spellCheck={false}
+                    error={invalidBranch ? t('newTask.reviewInvalidBranch') : undefined}
+                  />
+                  <Input
+                    size={fieldSize}
+                    label={t('newTask.reviewStart')}
+                    containerClassName={REVIEW_FIELD_CLASS}
+                    aria-describedby={reviewHintId}
+                    value={startAfter}
+                    onChange={event => setStartAfter(event.target.value)}
+                    spellCheck={false}
+                    error={invalidStart ? t('newTask.reviewInvalidSha') : undefined}
+                  />
+                </div>
+                <p id={reviewHintId} className="text-[13px] text-[var(--color-text-secondary)]">{t('newTask.reviewHint')}</p>
+                {editTask?.reviewState?.cursor && (
+                  <p className="text-[13px] text-[var(--color-text-secondary)] [overflow-wrap:anywhere]">
+                    {t('newTask.reviewCursor', { sha: editTask.reviewState.cursor })}
+                  </p>
+                )}
+                {editTask?.review && !blocked && (
+                  <p className="text-[13px] text-[var(--color-text-secondary)]">{t('newTask.reviewChanged')}</p>
+                )}
+              </>
+            )}
+            {blocked && (
+              <>
+                <p role="alert" className="rounded-[var(--radius-sm)] bg-[var(--color-warning-container)] px-2 py-1 text-[13px] leading-5 text-[var(--color-on-warning-container)]">
+                  {t(blocked.reason === 'diverged' ? 'tasks.reviewDiverged' : 'tasks.reviewUncertain')}
+                </p>
+                <Checkbox
+                  label={t('newTask.reviewReset')}
+                  checked={resetReview}
+                  onChange={event => setResetReview(event.target.checked)}
+                  containerClassName={touch ? 'min-h-11 py-2' : undefined}
+                />
+              </>
+            )}
           </div>
         )}
         {touch && promptFields}

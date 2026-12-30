@@ -51,8 +51,7 @@ export function isMobileRoutableTab(tab: Tab | undefined): boolean {
 }
 
 export function goMobileHome(): void {
-  useTabStore.setState({ activeTabId: null })
-  useTabStore.getState().saveTabs()
+  useTabStore.getState().setActiveTab(null)
 }
 
 export function openMobileSession(sessionId: string): void {

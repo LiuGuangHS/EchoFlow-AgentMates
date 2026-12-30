@@ -14,12 +14,15 @@ import {
 } from 'react-native'
 import { SafeAreaView } from 'react-native-safe-area-context'
 import { router, useFocusEffect } from 'expo-router'
+import { getRandomValues, randomUUID } from 'expo-crypto'
+import { ConfirmSheet } from '../activity/ConfirmSheet'
 import { Text } from '../Text'
 import { openDeviceSettings } from '../navigation'
 import { type } from '../palette'
 import { useApp, useConnection } from '../../state/AppContext'
 import type { PermissionMode, RuntimeConfig } from '../../core/types'
-import { FocusedRequests } from '../../core/focusedRequests'
+import { FocusedRequests, type FocusedRequest } from '../../core/focusedRequests'
+import { randomRequestId } from '../../core/requestId'
 import { ApiError, type ApiClient } from '../../core/client'
 import {
   newTaskRepository,
@@ -60,6 +63,11 @@ async function checkRepository(client: ApiClient, path: string, signal: AbortSig
 }
 
 const unconfirmed = '任务创建结果尚未确认，请先核对当前设备的最近会话。'
+
+// 重选已有引用时，输入框会返回包含相同条目的新数组。
+function sameItems(previous: readonly unknown[], next: readonly unknown[]) {
+  return previous === next || (previous.length === next.length && previous.every((item, i) => item === next[i]))
+}
 
 function phoneTarget(root: string | undefined, name: string) {
   try {
@@ -114,6 +122,7 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
   const [runOpen, setRunOpen] = useState(false)
   const computer = useComputerUse(local ? null : client)
   const [creation] = useState(() => new FocusedRequests())
+  const [review, setReview] = useState<{ request: FocusedRequest; requestId: string }>()
   const owner = useRef<typeof destination | null>(null)
   const creating = useRef<'checking' | 'posting' | 'unknown' | undefined>(undefined)
   const submitted = useRef(false)
@@ -154,6 +163,7 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
     useCallback(() => {
       owner.current = destination
       creation.focus()
+      setReview(undefined)
       ensureCurrent()
       if (creating.current === 'unknown') setError(unconfirmed)
       creating.current = undefined
@@ -255,7 +265,13 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
   function changeDraft(changes: Partial<Pick<typeof composer, 'draft' | 'project' | 'attachments' | 'references' | 'team'>>) {
     if (!ownsEditor() || creating.current || !ensureCurrent()) return
     if (changes.project !== undefined) openingPhoneProject.current = false
-    replaceDraft(store.save({ ...currentDraft.current, ...changes }))
+    const previous = currentDraft.current
+    const next = { ...previous, ...changes }
+    // 只在首问内容变化时换号。项目名和运行选项由服务端按原请求核对。
+    if (next.draft !== previous.draft || next.team !== previous.team ||
+        !sameItems(previous.attachments, next.attachments) || !sameItems(previous.references, next.references))
+      store.setRequestId(previous.key)
+    replaceDraft(store.save(next))
   }
   function changeMode(value: PermissionMode) {
     if (!ownsEditor() || creating.current) return
@@ -275,7 +291,14 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
   }
   const configureModel = () => openDeviceSettings(hostId, 'providers')
 
-  async function create() {
+  function closeReview(replace: boolean) {
+    if (!review?.request.isCurrent()) return
+    creation.invalidate()
+    setReview(undefined)
+    if (replace) void create(review.requestId)
+  }
+
+  async function create(replaceId?: string) {
     if (
       !client ||
       (local && !workDir) ||
@@ -289,10 +312,15 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
       (!content.trim() && !attachments.length && !references.length)
     )
       return
+    let requestId = store.requestId(composer.key)
+    if (replaceId && requestId !== replaceId) return
+    const recovering = !!requestId && !replaceId
     const request = creation.begin()
     if (!request) return
-    const isCurrent = () => request.isCurrent() && ownsEditor() && currentDraft.current === composer && ensureCurrent()
+    const isCurrent = () => request.isCurrent() && ownsEditor() && currentDraft.current === composer &&
+      ensureCurrent() && store.requestId(composer.key) === requestId
     creating.current = 'checking'
+    setReview(undefined)
     setBusy(true)
     onPosting?.(true)
     setError('')
@@ -316,8 +344,15 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
       if (!isCurrent()) return
       if (!context && (branch || worktree)) throw new Error('电脑端暂不支持选择分支和工作树，请更新电脑端。')
       const repository = newTaskRepository(context, branch, worktree)
+      // POST 发出后即使失焦或丢失回执，同稿也只能找回。由服务端核对原目录、分支和权限。
+      if (!recovering) {
+        requestId = randomRequestId(Platform.OS === 'web' ? globalThis.crypto : { randomUUID, getRandomValues })
+        store.setRequestId(composer.key, requestId)
+      }
       creating.current = 'posting'
       const result = await client.createSession({
+        requestId,
+        recoverOnly: recovering || undefined,
         workDir,
         ...(lean ? { agentProfile: profile } : {}),
         permissionMode: mode,
@@ -345,10 +380,19 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
       if (onPosting) router.push(chat)
       else router.replace(chat)
     } catch (e) {
-      if (!request.isCurrent() || store.owner.aborted) return
-      ensureCurrent()
-      const unknown = creating.current === 'posting' && (!(e instanceof ApiError) || !e.status || e.status >= 500)
-      setError(unknown ? unconfirmed : errorText(e))
+      if (!isCurrent()) return
+      if (creating.current !== 'posting') {
+        setError(errorText(e))
+        return
+      }
+      // 写入后仍可能收到 401、499 或损坏的成功响应。只有明确拒绝的首次创建可直接重提。
+      if (!recovering && e instanceof ApiError && e.status === 400 &&
+          (e.code === 'BAD_REQUEST' || e.code === undefined)) {
+        store.setRequestId(composer.key)
+        setError(errorText(e))
+        return
+      }
+      if (recovering && requestId) setReview({ request, requestId })
     } finally {
       onPosting?.(false)
       if (request.isCurrent()) {
@@ -370,7 +414,8 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
     connectionError ||
     projectError ||
     error ||
-    (repo?.state === 'missing_workdir' ? '这个目录不存在，请重新选择。' : '')
+    (repo?.state === 'missing_workdir' ? '这个目录不存在，请重新选择。' : '') ||
+    (!busy && store.requestId(composer.key) ? unconfirmed + '再次发送会先尝试找回原会话。' : '')
   const run = runCapsule({
     mode,
     model: runtime?.name ?? (local ? '默认' : undefined),
@@ -479,6 +524,15 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
         />
       </KeyboardViewport>
 
+      <ConfirmSheet
+        visible={!!review}
+        title="未能找回原会话，另建会话？"
+        subject={host?.name}
+        detail="原会话可能已创建。请先核对当前设备的最近会话，确认需要另建后再发送这份草稿。"
+        confirmTitle="已核对，另建并发送"
+        onClose={() => closeReview(false)}
+        onConfirm={() => closeReview(true)}
+      />
       <RunSheet
         key={directory}
         visible={runOpen}

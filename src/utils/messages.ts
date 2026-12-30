@@ -102,6 +102,12 @@ import {
 } from './attachments.js'
 import { quote } from './bash/shellQuote.js'
 import { formatNumber, formatTokens } from './format.js'
+import {
+  assistantResponseKey,
+  hasToolResultContent,
+  isHumanTurn,
+  isToolResultBlock,
+} from './messagePredicates.js'
 import { getPewterLedgerVariant } from './planModeV2.js'
 import { jsonStringify } from './slowOperations.js'
 
@@ -2220,8 +2226,7 @@ export function normalizeMessagesForAPI(
   }
 
   const result: (UserMessage | AssistantMessage)[] = []
-  const assistantIndexByMessageId = new Map<string, number>()
-  let indexedResultLength = 0
+  const fragments = createAssistantFragmentIndex()
   reorderedMessages
     .filter(
       (
@@ -2251,6 +2256,7 @@ export function normalizeMessagesForAPI(
             uuid: message.uuid,
             timestamp: message.timestamp,
           })
+          fragments.clear()
           const lastMessage = last(result)
           if (lastMessage?.type === 'user') {
             result[result.length - 1] = mergeUserMessages(lastMessage, userMsg)
@@ -2359,8 +2365,10 @@ export function normalizeMessagesForAPI(
             }
           }
 
-          // If the last message is also a user message, merge them
+          // A prompt can be merged into a preceding tool result. Keep the
+          // boundary before the original user rows become indistinguishable.
           const lastMessage = last(result)
+          fragments.observeUser(normalizedMessage)
           if (lastMessage?.type === 'user') {
             result[result.length - 1] = mergeUserMessages(
               lastMessage,
@@ -2418,35 +2426,10 @@ export function normalizeMessagesForAPI(
             },
           }
 
-          // Index each result message once so interleaved assistant fragments
-          // can be merged without repeatedly scanning the full tool-result chain.
-          // A normal user message is a hard turn boundary, matching the previous
-          // backward scan's stopping condition.
-          for (; indexedResultLength < result.length; indexedResultLength++) {
-            const indexedMessage = result[indexedResultLength]!
-            if (indexedMessage.type === 'assistant') {
-              assistantIndexByMessageId.set(
-                indexedMessage.message.id,
-                indexedResultLength,
-              )
-            } else if (!isToolResultMessage(indexedMessage)) {
-              assistantIndexByMessageId.clear()
-            }
-          }
-
-          const existingIndex = assistantIndexByMessageId.get(
-            normalizedMessage.message.id,
-          )
-          const existingMessage =
-            existingIndex === undefined ? undefined : result[existingIndex]
-          if (
-            existingIndex !== undefined &&
-            existingMessage?.type === 'assistant'
-          ) {
-            result[existingIndex] = mergeAssistantMessages(
-              existingMessage,
-              normalizedMessage,
-            )
+          const index = fragments.indexFor(normalizedMessage, result.length)
+          const existing = result[index]
+          if (existing?.type === 'assistant') {
+            result[index] = mergeAssistantMessages(existing, normalizedMessage)
             return
           }
 
@@ -2491,6 +2474,7 @@ export function normalizeMessagesForAPI(
             return
           }
 
+          for (const row of attachmentMessage) fragments.observeUser(row)
           result.push(...attachmentMessage)
           return
         }
@@ -2513,7 +2497,9 @@ export function normalizeMessagesForAPI(
   // compaction slicing away intervening messages between a failed streaming
   // response and its retry). Without this, consecutive assistant messages with
   // mismatched thinking block signatures cause API 400 errors.
-  const withFilteredOrphans = filterOrphanedThinkingOnlyMessages(relocated)
+  // Each response's fragments are already merged. Any remaining standalone
+  // thinking block has no sibling, even if a later turn reused its ID.
+  const withFilteredOrphans = filterThinkingOnlyMessages(relocated)
 
   // Reorder assistant content so any tool_use blocks form a contiguous run.
   // mergeAssistantMessages also reorders, but this pass additionally protects
@@ -2544,7 +2530,7 @@ export function normalizeMessagesForAPI(
     filterWhitespaceOnlyAssistantMessages(withFilteredThinking)
   const withNonEmpty = ensureNonEmptyAssistantContent(withFilteredWhitespace)
 
-  // filterOrphanedThinkingOnlyMessages doesn't merge adjacent users (whitespace
+  // filterThinkingOnlyMessages doesn't merge adjacent users (whitespace
   // filter does, but only when IT fires). Merge here so smoosh can fold the
   // SR-text sibling that hoistToolResults produces. The smoosh itself folds
   // <system-reminder>-prefixed text siblings into the adjacent tool_result.
@@ -2692,13 +2678,64 @@ export function reorderAssistantToolUseBlocks<T extends { type: string }>(
   return [...head, ...tools, ...displaced, ...tail]
 }
 
-function isToolResultMessage(msg: Message): boolean {
-  if (msg.type !== 'user') {
-    return false
+// Recovery and API projection must agree on which fragments can be merged.
+// Keep earlier response slots for interleaved streams (A, B, A, B), but
+// distinguish consecutive batches when a legacy gateway reuses one ID.
+function createAssistantFragmentIndex() {
+  const indices = new Map<string, number>()
+  const pendingCalls = new Set<string>()
+  let lastKey: string | undefined
+  let streaming = false
+  let afterResults = false
+
+  function clear() {
+    indices.clear()
+    pendingCalls.clear()
+    lastKey = undefined
+    streaming = false
+    afterResults = false
   }
-  const content = msg.message.content
-  if (typeof content === 'string') return false
-  return content.some(block => block.type === 'tool_result')
+
+  function observeUser(row: UserMessage) {
+    const content = row.message?.content
+    if (!Array.isArray(content) || !hasToolResultContent(content)) {
+      // Tool supplements (e.g. a Read document) follow the result.
+      if (!afterResults || isHumanTurn(row)) clear()
+      return
+    }
+    afterResults = true
+    for (const block of content) {
+      if (isToolResultBlock(block)) pendingCalls.delete(block.tool_use_id)
+    }
+  }
+
+  function indexFor(row: AssistantMessage, nextIndex: number): number {
+    const key = assistantResponseKey(row)
+    if (key !== lastKey) {
+      pendingCalls.clear()
+    } else if (!row.requestId && afterResults && pendingCalls.size === 0) {
+      // A fast result can precede the next streamed call. Text after all
+      // results starts a new response, even with the same provider ID.
+      if (!streaming || row.message.content.length !== 1 || !isToolUseRequestMessage(row)) {
+        indices.delete(key)
+      }
+    }
+    lastKey = key
+    // Each content_block_stop emits one row. A previously merged batch can
+    // still carry its first block's null stop_reason on replay.
+    streaming = row.message.content.length === 1 && row.message.stop_reason === null
+    afterResults = false
+    if (!row.requestId) {
+      for (const block of row.message.content) {
+        if (block.type === 'tool_use') pendingCalls.add(block.id)
+      }
+    }
+    const index = indices.get(key) ?? nextIndex
+    indices.set(key, index)
+    return index
+  }
+
+  return { clear, observeUser, indexFor }
 }
 
 export function mergeUserMessages(a: UserMessage, b: UserMessage): UserMessage {
@@ -5354,9 +5391,8 @@ function ensureNonEmptyAssistantContent(
  * can prevent proper merging by message.id, leaving orphaned assistant messages that contain
  * only thinking blocks. These cause "thinking blocks cannot be modified" API errors.
  *
- * A thinking-only message is "orphaned" if there is NO other assistant message with the
- * same message.id that contains non-thinking content (text, tool_use, etc). If such a
- * message exists, the thinking block will be merged with it in normalizeMessagesForAPI().
+ * Only a sibling in the same request and user turn can supply the missing
+ * non-thinking content when normalizeMessagesForAPI merges the fragments.
  */
 export function filterOrphanedThinkingOnlyMessages(
   messages: (UserMessage | AssistantMessage)[],
@@ -5367,53 +5403,38 @@ export function filterOrphanedThinkingOnlyMessages(
 export function filterOrphanedThinkingOnlyMessages(
   messages: Message[],
 ): Message[] {
-  // First pass: collect message.ids that have non-thinking content
-  // These will be merged later in normalizeMessagesForAPI()
-  const messageIdsWithNonThinkingContent = new Set<string>()
-  for (const msg of messages) {
-    if (msg.type !== 'assistant') continue
+  const fragments = createAssistantFragmentIndex()
+  const responsesWithContent = new Set<number>()
+  const responseIndices = messages.map((msg, index) => {
+    if (msg.type === 'user') fragments.observeUser(msg)
+    if (isSystemLocalCommandMessage(msg)) fragments.clear()
+    if (msg.type !== 'assistant' || !Array.isArray(msg.message.content)) return
+    const response = fragments.indexFor(msg, index)
+    if (msg.message.content.some(block => !isThinkingBlock(block))) {
+      responsesWithContent.add(response)
+    }
+    return response
+  })
 
+  return filterThinkingOnlyMessages(messages, index =>
+    responsesWithContent.has(responseIndices[index]!),
+  )
+}
+
+function filterThinkingOnlyMessages<T extends Message>(
+  messages: T[],
+  hasSibling?: (index: number) => boolean,
+): T[] {
+  return messages.filter((msg, index) => {
+    if (msg.type !== 'assistant') return true
     const content = msg.message.content
-    if (!Array.isArray(content)) continue
-
-    const hasNonThinking = content.some(
-      block => block.type !== 'thinking' && block.type !== 'redacted_thinking',
-    )
-    if (hasNonThinking && msg.message.id) {
-      messageIdsWithNonThinkingContent.add(msg.message.id)
-    }
-  }
-
-  // Second pass: filter out thinking-only messages that are truly orphaned
-  const filtered = messages.filter(msg => {
-    if (msg.type !== 'assistant') {
-      return true
-    }
-
-    const content = msg.message.content
-    if (!Array.isArray(content) || content.length === 0) {
-      return true
-    }
-
-    // Check if ALL content blocks are thinking blocks
-    const allThinking = content.every(
-      block => block.type === 'thinking' || block.type === 'redacted_thinking',
-    )
-
-    if (!allThinking) {
-      return true // Has non-thinking content, keep it
-    }
-
-    // It's thinking-only. Keep it if there's another message with same id
-    // that has non-thinking content (they'll be merged later)
     if (
-      msg.message.id &&
-      messageIdsWithNonThinkingContent.has(msg.message.id)
+      !Array.isArray(content) || content.length === 0 ||
+      !content.every(isThinkingBlock) || hasSibling?.(index)
     ) {
       return true
     }
 
-    // Truly orphaned - no other message with same id has content to merge with
     logEvent('tengu_filtered_orphaned_thinking_message', {
       messageUUID:
         msg.uuid as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
@@ -5423,8 +5444,6 @@ export function filterOrphanedThinkingOnlyMessages(
     })
     return false
   })
-
-  return filtered
 }
 
 /**

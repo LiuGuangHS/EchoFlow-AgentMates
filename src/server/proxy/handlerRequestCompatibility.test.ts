@@ -26,15 +26,20 @@ describe('saved provider request compatibility reaches the upstream wire', () =>
 
   for (const apiFormat of ['openai_chat', 'openai_responses'] as const) {
     test(`${apiFormat} applies provider default, preserves an explicit small budget, and consumes its local header`, async () => {
+      const endpoint = apiFormat === 'openai_chat' ? 'chat/completions' : 'responses'
+      const baseUrl = `https://fixture.invalid/gateway/v4/${endpoint}?route=west`
       const provider = await new ProviderService().addProvider({
-        presetId: 'custom', name: 'Fixture', baseUrl: 'https://fixture.invalid', apiKey: 'fake-key', apiFormat,
+        presetId: 'custom', name: 'Fixture', baseUrl, apiKey: 'fake-key', apiFormat,
         models: { main: 'fixture', haiku: 'fixture', sonnet: 'fixture', opus: 'fixture' },
-        requestCompatibility: { maxOutputTokens: 96_000, outputTokenLimit: 64_000, outputTokenField: 'max_completion_tokens' },
+        requestCompatibility: {
+          maxOutputTokens: 96_000, outputTokenLimit: 64_000, outputTokenField: 'max_completion_tokens',
+          serviceTier: 'flex', sampling: 'supported', reasoning: 'unsupported', omitClientIdentity: true,
+        },
       })
-      const calls: Array<{ body: Record<string, unknown>; headers: Headers }> = []
+      const calls: Array<{ url: string; body: Record<string, unknown>; headers: Headers }> = []
       const originalFetch = globalThis.fetch
-      globalThis.fetch = offlineFetch(async (_input, init) => {
-        calls.push({ body: JSON.parse(String(init?.body)), headers: new Headers(init?.headers) })
+      globalThis.fetch = offlineFetch(async (input, init) => {
+        calls.push({ url: String(input), body: JSON.parse(String(init?.body)), headers: new Headers(init?.headers) })
         return apiFormat === 'openai_chat'
           ? Response.json({ id: 'fixture', choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }] })
           : Response.json({ id: 'fixture', status: 'completed', output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'ok' }] }] })
@@ -44,13 +49,28 @@ describe('saved provider request compatibility reaches the upstream wire', () =>
           const headers = new Headers({ 'Content-Type': 'application/json' })
           if (source) headers.set(OUTPUT_BUDGET_SOURCE_HEADER, source)
           const req = new Request(`http://localhost/proxy/providers/${provider.id}/v1/messages`, {
-            method: 'POST', headers, body: JSON.stringify({ model: 'fixture', max_tokens: 64, messages: [{ role: 'user', content: 'fixture' }] }),
+            method: 'POST', headers, body: JSON.stringify({
+              model: 'fixture', max_tokens: 64, system: 'Keep this role', messages: [{ role: 'user', content: 'fixture' }],
+              temperature: 0.2, output_config: { effort: 'high' },
+            }),
           })
           expect((await handleProxyRequest(req, new URL(req.url))).status).toBe(200)
         }
         const field = apiFormat === 'openai_chat' ? 'max_completion_tokens' : 'max_output_tokens'
         expect(calls.map(call => call.body[field])).toEqual([64_000, 64, 64])
-        expect(calls.every(call => !call.headers.has(OUTPUT_BUDGET_SOURCE_HEADER))).toBe(true)
+        for (const { url, body, headers } of calls) {
+          expect(url).toBe(baseUrl)
+          expect(headers.has(OUTPUT_BUDGET_SOURCE_HEADER)).toBe(false)
+          expect(body).toMatchObject({ model: 'fixture', service_tier: 'flex', temperature: 0.2 })
+          expect(body).not.toHaveProperty('omitClientIdentity')
+          expect(body).not.toHaveProperty('requestCompatibility')
+          expect(body).not.toHaveProperty(apiFormat === 'openai_chat' ? 'reasoning_effort' : 'reasoning')
+          if (apiFormat === 'openai_chat') {
+            expect(body.messages).toContainEqual({ role: 'system', content: 'Keep this role' })
+          } else {
+            expect(body.instructions).toBe('Keep this role')
+          }
+        }
       } finally {
         globalThis.fetch = originalFetch
       }

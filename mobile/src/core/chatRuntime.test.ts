@@ -104,6 +104,28 @@ test('projected runtime tools use one-shot responses and only the exact unambigu
   expect(notificationPermissionResponse(wrongTool, 'allow', requestId)).toBeNull()
 })
 
+test('a runtime option ID shared across effects cannot authorize an action, while an independent denial remains valid', () => {
+  const requestId = 'runtime:' + runtime.turnId + ':check'
+  const card = { type: 'permission_request', requestId, toolName: 'RuntimeTool', input: {} }
+  const once = { id: 'yes', label: 'Allow', effect: 'allow-once' }
+  const deny = { id: 'no', label: 'Deny', effect: 'deny' }
+  const state = receive(turn({ kind: 'approval.requested', requestId: 'check',
+    approval: { kind: 'tool', title: 'Read', options: [once, { ...once, effect: 'other' }, deny] } }), card)
+  expect(notificationPermissionResponse(state, 'allow', requestId)).toBeNull()
+  expect(notificationPermissionResponse(state, 'deny', requestId)).toEqual({ type: 'permission_response', requestId, allowed: false })
+})
+
+test('replayed approvals can predate the active snapshot but a retired run cannot replace them', () => {
+  const requestId = 'runtime:' + runtime.turnId + ':pending'
+  const card = { type: 'permission_request', requestId, toolName: 'RuntimeTool', input: {} }
+  const snapshot = (runId: string) => ({ type: 'antigravity_session', state: 'active', snapshot: { runId, seq: 8 } })
+  const offer = (runId: string, effect: string) => turn({ kind: 'approval.requested', runId, requestId: 'pending',
+    approval: { kind: 'tool', title: 'Read', options: [{ id: 'choice', label: 'Choice', effect }] } })
+  const state = receive(snapshot('old'), snapshot('new'), offer('new', 'deny'), card, offer('old', 'allow-once'))
+  expect(notificationPermissionResponse(state, 'allow', requestId)).toBeNull()
+  expect(notificationPermissionResponse(state, 'deny', requestId)).toEqual({ type: 'permission_response', requestId, allowed: false })
+})
+
 test('the last completed turn keeps actual timing and clears it on an untimed completion', () => {
   const timing = { duration_ms: 6000, duration_api_ms: 3000, ttft_ms: 800, decode_ms: 2200 }
   const first = { type: 'message_complete', usage: { input_tokens: 20, output_tokens: 44 }, timing }

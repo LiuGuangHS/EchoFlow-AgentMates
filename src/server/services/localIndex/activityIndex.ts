@@ -1,5 +1,17 @@
 import { feature } from 'bun:bundle'
-import { claimUsageIncrement, usageIncrementCost, validUsageCount, type ModelUsage, type UsageLedger } from '../../../utils/usageAccounting.js'
+import { reportedCost } from '../../../services/api/emptyUsage.js'
+import {
+  applyReceiptCoverage,
+  claimUsageIncrement,
+  createReceiptCoverage,
+  usageIncrementEstimate,
+  usageUnits,
+  validUsageCount,
+  type ModelUsage,
+  type ReceiptCoverage,
+  type UsageIncrement,
+  type UsageLedger,
+} from '../../../utils/usageAccounting.js'
 import {
   countUtcCalendarDaysInclusive,
   processedStatsToClaudeCodeStats,
@@ -176,6 +188,18 @@ function emptyModelUsage(): ModelUsage {
   }
 }
 
+// Local-only counters already live in daily models. Keep their earlier
+// blocks only when a receipt needs a cross-day baseline. Do this once at
+// commit, not on every chunk of a streamed projection.
+function serializeUsageClaims(claims: ActivityUsageClaim[] = []): string {
+  if (!claims.some(claim => claim.local)) return JSON.stringify(claims)
+  const paid = new Set<string>()
+  for (const claim of claims) {
+    if (claim.local && claim.total.cost) paid.add(claim.key)
+  }
+  return JSON.stringify(claims.filter(claim => !claim.local || paid.has(claim.key)))
+}
+
 export function writeActivityProjection(
   operation: LocalIndexWriteOperation,
   source: ActivitySourceDescriptor,
@@ -249,7 +273,7 @@ export function writeActivityProjection(
   activity.startHour,
   activity.speculationTimeSavedMs,
   activity.shotCount,
-  JSON.stringify(activity.claims ?? []))
+  serializeUsageClaims(activity.claims))
 
   for (const day of activity.daily) {
     operation.run(`
@@ -372,12 +396,18 @@ function parseUsageClaims(row: UsageClaimsRow): ActivityUsageClaim[] | null {
       typeof claim.date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(claim.date) ||
       typeof claim.model !== 'string' || !claim.model ||
       (claim.speed !== undefined && typeof claim.speed !== 'string') ||
+      (claim.local !== undefined && claim.local !== true) ||
+      (claim.costTime !== undefined && !Number.isSafeInteger(claim.costTime)) ||
       !validUsageCount(claim.total?.inputTokens) ||
       !validUsageCount(claim.total.outputTokens) ||
       !validUsageCount(claim.total.cacheReadInputTokens) ||
       !validUsageCount(claim.total.cacheCreationInputTokens) ||
       !validUsageCount(claim.total.webSearchRequests)
     ) return null
+    if (claim.total.cost !== undefined) {
+      const cost = reportedCost({ cost: claim.total.cost })
+      if (!cost || cost.currency !== claim.total.cost.currency) return null
+    }
   }
   return claims
 }
@@ -391,15 +421,27 @@ export function needsActivityClaimsRepair(operation: LocalIndexReadOperation, pa
   return row !== null && parseUsageClaims(row) === null
 }
 
-// Ordinary sessions keep the daily aggregate fast path. Reconcile related files
-// in parent-first order, replacing their standalone increments with shared ones.
+function adjustUsage(row: ModelRow, increment: UsageIncrement, sign: 1 | -1) {
+  const { delta } = increment
+  row.input_tokens += sign * delta.inputTokens
+  row.output_tokens += sign * delta.outputTokens
+  row.cache_read_input_tokens += sign * delta.cacheReadInputTokens
+  row.cache_creation_input_tokens += sign * delta.cacheCreationInputTokens
+  row.web_search_requests += sign * delta.webSearchRequests
+  row.cost_usd += sign * usageIncrementEstimate(row.model, increment)
+}
+
+// Standalone sources without receipts stay on the daily aggregate fast path.
+// Reconcile copies parent-first and price each request's final receipt once.
 function reconcileCopiedUsage(
   operation: LocalIndexReadOperation,
   rows: ModelRow[],
   range: StatsDateRange,
   now: Date,
-): void {
-  if (!rows.length) return
+): { coverage: ReceiptCoverage[]; replacedModels: Set<string> } {
+  const coverage: ReceiptCoverage[] = []
+  const replacedModels = new Set<string>()
+  if (!rows.length) return { coverage, replacedModels }
   const { fromDate } = resolveStatsDateRange(range, now)
   const minimumMtime = fromDate ? Date.parse(fromDate) : null
   const sources = operation.all<UsageClaimsRow & {
@@ -420,45 +462,97 @@ function reconcileCopiedUsage(
           sibling.mtime_ms >= ?1
           AND (sibling.is_subagent, sibling.path) > (source.is_subagent, source.path)
         ))
-    )
+    ) OR ((?1 IS NULL OR source.mtime_ms >= ?1) AND (
+      instr(usage_claims, '"cost"') > 0 OR usage_claims IS NULL OR substr(usage_claims, 1, 1) <> '['
+    ))
     ORDER BY project_path, parent_session_id, is_subagent, source.path
   `, minimumMtime)
   const { today, todayStartMs } = freshAllTimeBounds(now)
   const byDate = new Map(rows.map(row => [row.date + ':' + row.model, row]))
   const family: UsageLedger = new Map()
+  const receipts = createReceiptCoverage()
+  const sharedClaims: {
+    claim: ActivityUsageClaim
+    source: string
+    original: UsageIncrement
+  }[] = []
+
+  function projectClaim(claim: ActivityUsageClaim, shared: UsageIncrement, original: UsageIncrement) {
+    const model = family.get(claim.key)?.model ?? claim.model
+    if (!shared.previous && !original.previous && model === claim.model) return
+    const row = byDate.get(claim.date + ':' + claim.model)
+    if (!row) return
+    adjustUsage(row, original, -1)
+    replacedModels.add(claim.model)
+    if (shared.isEmpty && shared.previous) return
+
+    // Model attribution can change, but the increment belongs to the day
+    // of the original report, even when a later sibling identified it.
+    const key = claim.date + ':' + model
+    let target = byDate.get(key)
+    if (!target) {
+      target = {
+        date: claim.date, model, input_tokens: 0, output_tokens: 0,
+        cache_read_input_tokens: 0, cache_creation_input_tokens: 0,
+        web_search_requests: 0, cost_usd: 0, context_window: 0, max_output_tokens: 0,
+      }
+      byDate.set(key, target)
+      rows.push(target)
+    }
+    adjustUsage(target, shared, 1)
+  }
+
+  function finishFamily() {
+    // Standalone SQL rows follow file order. Reconcile shared increments
+    // by day, keeping the parent first on ties just like the file scan.
+    sharedClaims.sort((a, b) => a.claim.date.localeCompare(b.claim.date))
+    const pendingModels: { claim: ActivityUsageClaim; shared: UsageIncrement; original: UsageIncrement }[] = []
+    for (const { claim, source, original } of sharedClaims) {
+      const shared = claimUsageIncrement(
+        family, claim.key, claim.total, claim,
+        claim.total.cost && { source, time: claim.costTime ?? Date.parse(claim.date) },
+      )
+      const inRange = !fromDate || claim.date >= fromDate
+      receipts.observe(shared, inRange)
+      if (!inRange) continue
+      if (shared.total.model === 'unknown') pendingModels.push({ claim, shared, original })
+      else projectClaim(claim, shared, original)
+    }
+    for (const { claim, shared, original } of pendingModels) projectClaim(claim, shared, original)
+    sharedClaims.length = 0
+    const summary = receipts.finish()
+    if (summary) coverage.push(summary)
+  }
   const damaged: string[] = []
-  let previous: typeof sources[number] | undefined
-  for (const source of sources) {
+  const sameFamily = (a: typeof sources[number], b: typeof sources[number] | undefined) =>
+    a.project_path === b?.project_path && a.parent_session_id === b.parent_session_id
+  for (const [index, source] of sources.entries()) {
+    const hasPredecessor = sameFamily(source, sources[index - 1])
+    if (!hasPredecessor) {
+      finishFamily()
+      family.clear()
+    }
     const claims = parseUsageClaims(source)
     if (!claims) {
       damaged.push(source.path)
       continue
     }
     if (!claims.length) continue
-    if (previous?.project_path !== source.project_path || previous.parent_session_id !== source.parent_session_id) {
-      family.clear()
-    }
-    previous = source
+    const hasSiblings = hasPredecessor || sameFamily(source, sources[index + 1])
     // Older siblings establish pre-range usage. Their later timestamps were
     // excluded by rangePredicate and must not offset another source's totals.
     const stale = source.mtime_ms < (minimumMtime ?? todayStartMs)
     const local: UsageLedger = new Map()
     for (const claim of claims) {
-      if (stale && claim.date >= (fromDate ?? today)) continue
-      const original = claimUsageIncrement(local, claim.key, claim.total)
-      const shared = claimUsageIncrement(family, claim.key, claim.total)
-      if (!shared.previous) continue
-      const row = byDate.get(claim.date + ':' + claim.model)
-      if (!row) continue
-      row.input_tokens += shared.delta.inputTokens - original.delta.inputTokens
-      row.output_tokens += shared.delta.outputTokens - original.delta.outputTokens
-      row.cache_read_input_tokens += shared.delta.cacheReadInputTokens - original.delta.cacheReadInputTokens
-      row.cache_creation_input_tokens += shared.delta.cacheCreationInputTokens - original.delta.cacheCreationInputTokens
-      row.web_search_requests += shared.delta.webSearchRequests - original.delta.webSearchRequests
-      row.cost_usd += usageIncrementCost(claim.model, shared, claim.speed) - usageIncrementCost(claim.model, original, claim.speed)
+      if (claim.date > today || (stale && claim.date >= (fromDate ?? today))) continue
+      const original = claimUsageIncrement(local, claim.key, claim.total, claim)
+      if (claim.local || !hasSiblings) receipts.observe(original, !fromDate || claim.date >= fromDate)
+      else sharedClaims.push({ claim, source: source.path, original })
     }
   }
   if (damaged.length) throw new InvalidActivityClaimsError(damaged)
+  finishFamily()
+  return { coverage, replacedModels }
 }
 
 export function createActivityIndex(
@@ -595,7 +689,7 @@ export function createActivityIndex(
           GROUP BY activity_daily_models.date, activity_daily_models.model
           ORDER BY activity_daily_models.date ASC, activity_daily_models.model ASC
         `, ...modelRange.bindings)
-        reconcileCopiedUsage(operation, modelRows, range, now)
+        const { coverage, replacedModels } = reconcileCopiedUsage(operation, modelRows, range, now)
         const dailyTokensMap = new Map<string, Record<string, number>>()
         const modelUsage: Record<string, ModelUsage> = {}
         for (const row of modelRows) {
@@ -616,6 +710,13 @@ export function createActivityIndex(
           aggregate.contextWindow = Math.max(aggregate.contextWindow, row.context_window)
           aggregate.maxOutputTokens = Math.max(aggregate.maxOutputTokens, row.max_output_tokens)
           modelUsage[row.model] = aggregate
+        }
+        applyReceiptCoverage(modelUsage, coverage)
+        // A copy whose entire contribution predates this window must not
+        // leave an empty model. Independent usage and zero receipts count.
+        for (const model of replacedModels) {
+          const usage = modelUsage[model]
+          if (usage && !usage.reportedCosts && !usageUnits(usage)) delete modelUsage[model]
         }
         const dailyModelTokens: DailyModelTokens[] = [...dailyTokensMap]
           .map(([date, tokensByModel]) => ({ date, tokensByModel }))

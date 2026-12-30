@@ -9,8 +9,8 @@
  *
  * The text extractors in ToolCallBlock, ToolResultBlock and ToolCallGroup only read
  * `text`, so that block used to vanish from the transcript. This module is the image
- * counterpart. It does not replace them: their small differences are pinned by
- * tests, and an image is not text.
+ * counterpart. The shared text reader below keeps image bytes out of both
+ * displayed text and bounded checks on tool evidence.
  *
  * The payload is whatever the tool (and, for MCP, a third-party server) wrote, so
  * nothing is rendered on trust: only base64 sources, only the four raster types the
@@ -165,6 +165,50 @@ function contentBlocks(content: unknown): readonly unknown[] {
     if (Array.isArray(inner)) return inner
   }
   return []
+}
+
+/**
+ * Unwrap only fully understood block envelopes. Reviewers skip unknown or
+ * oversized results, while the transcript can fall back to the original JSON.
+ */
+export function toolResultBlockText(content: object, maxChars = Infinity): string | undefined {
+  let blocks: unknown[]
+  if (Array.isArray(content)) {
+    blocks = content
+  } else {
+    if (!('content' in content) || !Array.isArray(content.content)) return
+    const completed = 'status' in content && content.status === 'completed'
+    if (Object.keys(content).some(key => key !== 'content' && !(completed && key === 'status'))) return
+    blocks = content.content
+  }
+
+  // Bound the work even for empty text or picture-only results.
+  if (blocks.length > maxChars) return
+  const lines: string[] = []
+  let size = 0
+  for (const block of blocks) {
+    let text: string
+    if (typeof block === 'string') {
+      text = block
+    } else {
+      if (!block || typeof block !== 'object') return
+      const type = 'type' in block ? block.type : undefined
+      // Only inspect keys. The image extractor may have skipped the source at its count limit.
+      if (type === 'image') {
+        if (Object.keys(block).some(key => !['type', 'source', 'mimeType', 'data'].includes(key))) return
+        continue
+      }
+      if (type !== undefined && type !== 'text') return
+      if (!('text' in block) || typeof block.text !== 'string') return
+      if (Object.keys(block).some(key => key !== 'text' && key !== 'type')) return
+      text = block.text
+    }
+    if (!text) continue
+    size += text.length + (lines.length ? 1 : 0)
+    if (size > maxChars) return
+    lines.push(text)
+  }
+  return lines.join('\n')
 }
 
 function isImageBlock(block: unknown): block is Record<string, unknown> {

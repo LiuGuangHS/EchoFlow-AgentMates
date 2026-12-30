@@ -147,6 +147,73 @@ describe('LocalSlashCommandPanel', () => {
     expect(sessionsApiMock.getInspection).toHaveBeenCalledTimes(3)
   })
 
+  describe('session cost provenance', () => {
+    const model = {
+      model: 'legacy', displayName: 'Legacy', inputTokens: 1, outputTokens: 0,
+      cacheReadInputTokens: 0, cacheCreationInputTokens: 0, webSearchRequests: 0,
+      contextWindow: 0, maxOutputTokens: 0, costUSD: 0.0002, costDisplay: '$0.0002',
+    }
+    const usage = {
+      source: 'transcript', totalCostUSD: model.costUSD, costDisplay: model.costDisplay,
+      hasUnknownModelCost: false, totalAPIDuration: 0, totalDuration: 0,
+      totalLinesAdded: 0, totalLinesRemoved: 0, totalInputTokens: 1, totalOutputTokens: 0,
+      totalCacheReadInputTokens: 0, totalCacheCreationInputTokens: 0, totalWebSearchRequests: 0,
+      models: [model],
+    }
+
+    it('keeps known legacy session and model prices labelled as estimates', async () => {
+      sessionsApiMock.getInspection.mockResolvedValueOnce({ ...baseInspection, usage })
+      render(<LocalSlashCommandPanel command="cost" sessionId="session-1" onClose={vi.fn()} />)
+
+      expect(await screen.findByText('Legacy')).toBeVisible()
+      expect(screen.getAllByText(/Estimated cost/)).toHaveLength(2)
+      expect(screen.getAllByText(/\$0\.0002/)).toHaveLength(2)
+    })
+
+    it('hides ambiguous totals and legacy model charges but keeps identified prices', async () => {
+      useSettingsStore.setState({ locale: 'zh' })
+      sessionsApiMock.getInspection.mockResolvedValueOnce({
+        ...baseInspection,
+        usage: {
+          ...usage, hasUnknownModelCost: true, totalInputTokens: 4, totalCostUSD: 99.99, costDisplay: '$99.99',
+          models: [
+            { ...model, costUSD: 88.88, costDisplay: '$88.88' },
+            { ...model, model: 'unpriced', displayName: 'Unpriced', costUSD: 11.1098, costDisplay: 'n/a' },
+            { ...model, model: 'free', displayName: 'Free', costUSD: 0, costDisplay: '0 USD', costKind: 'reported' },
+            { ...model, model: 'priced', displayName: 'Priced', costKind: 'estimate' },
+          ],
+        },
+      })
+      const { container } = render(<LocalSlashCommandPanel command="cost" sessionId="session-1" onClose={vi.fn()} />)
+
+      expect(await screen.findByText('Legacy')).toBeVisible()
+      expect(container).not.toHaveTextContent(/99\.99|88\.88|11\.1098/)
+      expect(container).toHaveTextContent(/价格未知|报价未知/)
+      expect(container).toHaveTextContent(/Free.*服务商回报费用.*0 USD/)
+      expect(container).toHaveTextContent(/Priced.*估算成本.*\$0\.0002/)
+    })
+
+    it('keeps zero-token reported currencies when the context tab supplies token counts', async () => {
+      const apiUsage = { input_tokens: 321, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
+      sessionsApiMock.getInspection
+        .mockResolvedValueOnce(inspectionWithContext({ ...baseContext, apiUsage }))
+        .mockResolvedValueOnce({
+          ...baseInspection,
+          usage: {
+            ...usage, totalInputTokens: 0, totalCostUSD: 0.2, costDisplay: '0.2 USD + 2 JPY', costKind: 'reported',
+            models: [],
+          },
+        })
+      render(<LocalSlashCommandPanel command="context" sessionId="session-1" onClose={vi.fn()} />)
+      await screen.findByText('Memory files')
+      fireEvent.click(screen.getByRole('tab', { name: 'Usage' }))
+
+      expect(await screen.findByText('0.2 USD + 2 JPY')).toBeVisible()
+      expect(screen.getAllByText('321')[0]).toBeVisible()
+      expect(screen.queryByText('Estimated cost')).not.toBeInTheDocument()
+    })
+  })
+
   it('discards in-flight inspection results when switching tabs or sessions', async () => {
     let resolveOldUsage!: (value: SessionInspectionResponse) => void
     let resolveOldContext!: (value: SessionInspectionResponse) => void

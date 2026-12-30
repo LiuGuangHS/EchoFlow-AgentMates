@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, within } from '@testing-library/rea
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { useSettingsStore } from '@/stores/settingsStore'
+import { clearDisclosureMemory } from '@/lib/disclosureMemory'
 import type { UIMessage } from '@/types/chat'
 import type { GalleryImage } from '@/components/chat/conversationImageGallery'
 import { ActivityGroup } from './ActivityGroup'
@@ -126,6 +127,39 @@ describe('ActivityGroup · pictures in a folded run (#1397)', () => {
     toolResult('read-a', [picture('first picture')]),
     toolResult('read-b', [picture('second picture')]),
   ])
+
+  it('moves one MCP image action with its row and restores the expanded output after folding', ({ onTestFinished }) => {
+    const request = vi.fn()
+    vi.stubGlobal('fetch', request)
+    onTestFinished(() => {
+      vi.unstubAllGlobals()
+      clearDisclosureMemory()
+    })
+    const url = 'https://images.example.test/chart.png'
+    const content = [{ type: 'text', text: '[Resource link: Chart] ' + url }]
+    renderGroup(stepsOf(shot, bash), resultsOf([
+      toolResult(shot.toolUseId, content),
+      toolResult(bash.toolUseId, [url, picture('thumbnail')]),
+    ]), { sessionId: 'shots' })
+    const group = groupOf()
+    const action = () => within(group).getByRole('button', { name: 'View external image 1 of 1 from images.example.test' })
+    expect(group).toHaveAttribute('data-expanded', 'false')
+    expect(action()).toBeVisible()
+    expect(within(group).getAllByRole('img')).toHaveLength(1)
+
+    fireEvent.click(summaryOf(group))
+    const row = group.querySelector<HTMLElement>('[data-chat-anchor-id="use-shot"]')!
+    expect(row).toContainElement(action())
+    fireEvent.click(summaryOf(row))
+    expect(row.querySelector('[data-tool-call-details]')).toHaveTextContent(url)
+    fireEvent.click(summaryOf(group))
+    expect(action()).toBeVisible()
+    fireEvent.click(summaryOf(group))
+    expect(action().closest('[data-chat-anchor-id]')?.getAttribute('data-chat-anchor-id')).toBe('use-shot')
+    expect(group.querySelector('[data-tool-call-details]')).toHaveTextContent(url)
+    expect(within(group).getAllByRole('img')).toHaveLength(1)
+    expect(request).not.toHaveBeenCalled()
+  })
 
   it('shows each tool\'s pictures directly under the folded summary', () => {
     renderGroup(steps, results)

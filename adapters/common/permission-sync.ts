@@ -1,4 +1,5 @@
-import type { PermissionDecision } from './permission.js'
+import { AsyncLocalStorage } from 'node:async_hooks'
+import { parsePermissionCommand, type PermissionDecision } from './permission.js'
 import type { ServerMessage } from './ws-bridge.js'
 
 type PermissionRuntimeState = {
@@ -13,6 +14,118 @@ type PermissionTransport = {
 
 export type ImPermissionSubmissionResult = 'sent' | 'submitting' | 'not_pending' | 'send_failed' | 'uncertain'
 
+// The bridge and the queued adapter each own a pending set. Keep their instance
+// histories separate so a frame on the socket cannot retarget a visible prompt.
+type LocalSubmission = {
+  chatId: string
+  requestId: string
+  requestInstanceId?: string
+  uncertain?: boolean
+}
+type PermissionInstance = {
+  id: string
+  local?: LocalSubmission
+}
+const instances = new WeakMap<Set<string>, Map<string, PermissionInstance>>()
+const sending = new AsyncLocalStorage<LocalSubmission>()
+const refusals = new WeakMap<ServerMessage, LocalSubmission | undefined>()
+
+export function imPermissionInstance(pending: Set<string> | undefined, requestId: string): string | undefined {
+  return pending && instances.get(pending)?.get(requestId)?.id
+}
+
+// The adapter drops its empty pending set between prompts. Keep recent owner
+// UUIDs on the chat runtime (or the socket's stable set) across that gap.
+type PermissionScope = PermissionRuntimeState | Set<string>
+const retired = new WeakMap<PermissionScope, Set<string>>()
+const MAX_RETIRED_INSTANCES = 256
+
+function retireInstance(scope: PermissionScope, id: string): void {
+  let ids = retired.get(scope)
+  if (!ids) retired.set(scope, ids = new Set())
+  if (ids.size >= MAX_RETIRED_INSTANCES) ids.delete(ids.values().next().value!)
+  ids.add(id)
+}
+
+/** Existing button callbacks forward exactly four arguments to the bridge. */
+export function imPermissionResponseInstance(chatId: string, requestId: string, pending: Set<string>): string | undefined | false {
+  const current = instances.get(pending)?.get(requestId)
+  const target = sending.getStore()
+  if (target?.chatId === chatId && target.requestId === requestId) {
+    if (target.requestInstanceId !== current?.id) return false
+    if (current) current.local = target
+  }
+  return current?.id
+}
+
+export function trackImPermissionInstance(
+  pending: Set<string>,
+  message: ServerMessage,
+  scope: PermissionScope = pending,
+): 'current' | 'replaced' | 'stale' {
+  if (message.type !== 'permission_request' && message.permissionType !== 'tool') return 'current'
+  const { requestId, requestInstanceId } = message
+  let requests = instances.get(pending)
+  const current = requests?.get(requestId)
+  if (message.type === 'permission_request') {
+    if (message.permissionType !== undefined && message.permissionType !== 'tool') return 'stale'
+    if (requestInstanceId === current?.id) return 'current'
+    if (typeof requestInstanceId !== 'string' || !/^[\w-]{1,128}$/.test(requestInstanceId) ||
+        retired.get(scope)?.has(requestInstanceId)) return 'stale'
+    if (current) retireInstance(scope, current.id)
+    if (!requests) instances.set(pending, requests = new Map())
+    requests.set(requestId, { id: requestInstanceId })
+    return pending.has(requestId) ? 'replaced' : 'current'
+  }
+  if (message.type === 'permission_resolved' || message.type === 'error') {
+    if (requestInstanceId !== current?.id) return 'stale'
+    if (current && message.type === 'permission_resolved') {
+      retireInstance(scope, current.id)
+      requests?.delete(requestId)
+    }
+    if (current && message.type === 'error' && message.approvalOutcome === 'rejected') {
+      // Compare the submission at socket receipt with the one at FIFO delivery.
+      if (!refusals.has(message)) refusals.set(message, current.local)
+      if (current.local && refusals.get(message) !== current.local) return 'stale'
+    }
+  }
+  return 'current'
+}
+
+/** Owner snapshots enumerate IDs only. Retain the identity of each surviving request. */
+export function replaceImPermissionIds(pending: Set<string>, ids: ReadonlySet<string>, scope: PermissionScope = pending): void {
+  const requests = instances.get(pending)
+  if (requests) {
+    for (const [id, instance] of requests) {
+      if (ids.has(id)) continue
+      retireInstance(scope, instance.id)
+      requests.delete(id)
+    }
+  }
+  pending.clear()
+  for (const id of ids) pending.add(id)
+}
+
+type ImPermissionDecision = PermissionDecision & {
+  target?: { pending?: Set<string>; requestInstanceId?: string }
+}
+
+/** Capture the visible prompts before the inbound FIFO or power lease can yield. */
+export function captureImPermissionCommands(pending: Set<string> | undefined) {
+  const visible = pending && new Map(Array.from(pending, id => [id, imPermissionInstance(pending, id)] as const))
+  return (text: string): ImPermissionDecision | null => {
+    const decision = parsePermissionCommand(text, visible?.keys())
+    if (!decision) return null
+    return {
+      ...decision,
+      target: {
+        pending: visible?.has(decision.requestId) ? pending : undefined,
+        requestInstanceId: visible?.get(decision.requestId),
+      },
+    }
+  }
+}
+
 function requestOwnerSync(chatId: string, transport: Pick<PermissionTransport, 'requestSyncState'>): void {
   try { transport.requestSyncState?.(chatId) } catch { /* Keep the lock until an authoritative owner update. */ }
 }
@@ -20,23 +133,32 @@ function requestOwnerSync(chatId: string, transport: Pick<PermissionTransport, '
 /** Transport acceptance is not owner resolution; text and callbacks share this lock. */
 export function submitImPermissionDecision(
   chatId: string,
-  decision: PermissionDecision,
+  decision: ImPermissionDecision,
   pendingRequestIds: Set<string> | undefined,
   submittingPermissions: Map<string, Set<string>>,
   transport: PermissionTransport,
 ): ImPermissionSubmissionResult {
   if (!pendingRequestIds?.has(decision.requestId)) return 'not_pending'
+  const instance = instances.get(pendingRequestIds)?.get(decision.requestId)
+  if (decision.target && (decision.target.pending !== pendingRequestIds ||
+      decision.target.requestInstanceId !== instance?.id)) return 'not_pending'
   if (submittingPermissions.get(chatId)?.has(decision.requestId)) return 'submitting'
   const submitting = submittingPermissions.get(chatId) ?? new Set<string>()
   submitting.add(decision.requestId)
   submittingPermissions.set(chatId, submitting)
+  const target: LocalSubmission = { chatId, requestId: decision.requestId, requestInstanceId: instance?.id }
+  if (instance) instance.local = target
   try {
-    if (transport.sendPermissionResponse(chatId, decision.requestId, decision.allowed, decision.rule)) return 'sent'
+    const sent = sending.run(target, () =>
+      transport.sendPermissionResponse(chatId, decision.requestId, decision.allowed, decision.rule))
+    if (sent) return 'sent'
+    if (instance) delete instance.local
     submitting.delete(decision.requestId)
     if (!submitting.size) submittingPermissions.delete(chatId)
     return 'send_failed'
   } catch {
     // A throwing transport may already have delivered the decision. Never replay it.
+    target.uncertain = true
     requestOwnerSync(chatId, transport)
     return 'uncertain'
   }
@@ -65,35 +187,54 @@ export function syncImPermissionState(
   pendingPermissions: Map<string, Set<string>>,
   options?: PermissionSyncOptions,
 ): boolean {
+  const requests = pendingPermissions.get(chatId)
   const submitting = options?.submittingPermissions.get(chatId)
   const settle = (requestId: string) => {
-    const wasPending = pendingPermissions.get(chatId)?.delete(requestId)
+    const wasPending = requests?.delete(requestId)
     const wasSubmitting = submitting?.delete(requestId)
     if (wasPending || wasSubmitting) options?.onSettled?.(requestId)
     if (!submitting?.size) options?.submittingPermissions.delete(chatId)
   }
 
-  if (options && message.type === 'permission_request' && message.submitting === true) {
-    // A different client already submitted this decision before we connected.
-    const pending = pendingPermissions.get(chatId) ?? new Set<string>()
-    const locked = submitting ?? new Set<string>()
-    pending.add(message.requestId)
-    locked.add(message.requestId)
-    pendingPermissions.set(chatId, pending)
-    options.submittingPermissions.set(chatId, locked)
-    runtime.pendingPermissionCount = pending.size
-    runtime.state = 'permission_pending'
-    return true
+  if (message.type === 'permission_request' || message.type === 'permission_resolved' ||
+      (message.type === 'error' && message.permissionType === 'tool')) {
+    const pending = requests ?? new Set<string>()
+    const change = trackImPermissionInstance(pending, message, runtime)
+    if (change === 'stale') {
+      if (options && message.type === 'permission_resolved' && message.requestInstanceId === undefined) {
+        requestOwnerSync(chatId, options)
+      }
+      return true
+    }
+    if (change === 'replaced') settle(message.requestId)
+    if (message.type === 'permission_request') {
+      if (message.requestInstanceId !== undefined || (options && message.submitting === true)) {
+        pending.add(message.requestId)
+        pendingPermissions.set(chatId, pending)
+        runtime.pendingPermissionCount = pending.size
+        runtime.state = 'permission_pending'
+      }
+      if (!options || message.submitting !== true) return false
+      // A different client already submitted this decision before we connected.
+      const locked = submitting ?? new Set<string>()
+      locked.add(message.requestId)
+      options.submittingPermissions.set(chatId, locked)
+      return true
+    }
   }
 
   if (options && message.type === 'error' && typeof message.requestId === 'string' &&
     (message.permissionType === 'tool' || message.permissionType === 'computer_use')) {
     if (message.permissionType === 'tool' &&
-      (pendingPermissions.get(chatId)?.has(message.requestId) || submitting?.has(message.requestId))) {
+      (requests?.has(message.requestId) || submitting?.has(message.requestId))) {
+      const instance = requests && instances.get(requests)?.get(message.requestId)
       if (message.approvalOutcome === 'rejected') {
+        if (instance?.local?.uncertain) return true
+        if (instance) delete instance.local
         submitting?.delete(message.requestId)
         if (!submitting?.size) options.submittingPermissions.delete(chatId)
       } else if (message.approvalOutcome === 'uncertain') {
+        if (instance?.local) instance.local.uncertain = true
         const locked = submitting ?? new Set<string>()
         locked.add(message.requestId)
         options.submittingPermissions.set(chatId, locked)
@@ -122,10 +263,11 @@ export function syncImPermissionState(
   )) return true
   const pending = Array.isArray(message.toolRequestIds) ? new Set<string>(message.toolRequestIds) : undefined
   if (pending) {
-    for (const id of new Set([...(pendingPermissions.get(chatId) ?? []), ...(submitting ?? [])])) {
+    for (const id of new Set([...(requests ?? []), ...(submitting ?? [])])) {
       if (!pending.has(id)) settle(id)
     }
-    if (pending.size) pendingPermissions.set(chatId, pending)
+    if (requests) replaceImPermissionIds(requests, pending, runtime)
+    if (pending.size) pendingPermissions.set(chatId, requests ?? pending)
     else pendingPermissions.delete(chatId)
   }
   runtime.pendingPermissionCount = pendingPermissions.get(chatId)?.size ?? 0

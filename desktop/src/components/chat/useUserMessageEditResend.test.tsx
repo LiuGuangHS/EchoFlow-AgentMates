@@ -1,17 +1,23 @@
 import { act, renderHook, waitFor } from '@testing-library/react'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { sessionsApi, type SessionRewindResponse } from '@/api/sessions'
 import { endConnection } from '@/api/connectionLifetime'
 import { wsManager } from '@/api/websocket'
 import * as phone from '@/lib/phoneWorkspace'
+import * as publicAccess from '@/lib/publicAccessRuntime'
+import * as budget from '@/lib/userMessageBudget'
+import { useExpertiseStore } from '@/stores/expertiseStore'
 import { useChatStore, type PerSessionState } from '@/stores/chatStore'
 import { useSessionRuntimeStore } from '@/stores/sessionRuntimeStore'
 import { useSettingsStore } from '@/stores/settingsStore'
+import { useSessionCliRuntimeStore } from '@/stores/sessionCliRuntimeStore'
+import { useSessionStore } from '@/stores/sessionStore'
 import { useUIStore } from '@/stores/uiStore'
 import type { UIMessage } from '@/types/chat'
 import type { TranslationKey } from '@/i18n/locales/en'
-import { useUserMessageEditResend, type EditableTurnCard } from './useUserMessageEditResend'
+import { restoreUserMessageDraft, useUserMessageEditResend, type EditableTurnCard } from './useUserMessageEditResend'
 import type { UserMessageEditDraft } from './userMessageEdit'
+import type { ExpertiseSelection } from '../../../../src/shared/expertise'
 
 const messages: UIMessage[] = [
   { id: 'shared-user', type: 'user_text', content: 'continue', timestamp: 1 },
@@ -50,6 +56,7 @@ const card: EditableTurnCard = { target: { messageId: 'shared-user', expectedCon
 const completed = new Set(['shared-user'])
 
 type Availability = {
+  messages: UIMessage[]
   turnCards: EditableTurnCard[]
   blockedReason: string | null
   pendingReason: string | null
@@ -59,7 +66,7 @@ function setup(availability: Partial<Availability> = {}) {
   const setRewindingTurnId = vi.fn()
   return renderHook((props: { sessionId: string } & Partial<Availability>) => useUserMessageEditResend({
     sessionId: props.sessionId,
-    messages,
+    messages: props.messages ?? messages,
     turnCards: props.turnCards ?? [card],
     completedMessageIds: completed,
     blockedReason: props.blockedReason ?? null,
@@ -67,6 +74,297 @@ function setup(availability: Partial<Availability> = {}) {
     disabled: false, rewindingTurnId: null, setRewindingTurnId, t: translate,
   }), { initialProps: { sessionId: 'session-a', ...availability } })
 }
+
+describe('useUserMessageEditResend expertise', () => {
+  const expertise: ExpertiseSelection = { version: 1, ids: ['coding', 'data-analysis'] }
+  const prompt = { id: 'shared-user', type: 'user_text', content: 'continue', timestamp: 1, expertise } as const
+  const unconfirmed: EditableTurnCard = { target: card.target, unconfirmed: true }
+  const sessionId = 'session-a'
+  const originalRuntime = useSessionCliRuntimeStore.getState()
+  const originalExpertise = useExpertiseStore.getState()
+  const originalSessions = useSessionStore.getState().sessions
+  const originalChat = useChatStore.getState()
+  const originalToasts = useUIStore.getState().toasts
+
+  beforeEach(() => {
+    vi.spyOn(wsManager, 'isConnected').mockReturnValue(true)
+    useSessionCliRuntimeStore.getState().apply(sessionId, 'bundled')
+    useExpertiseStore.setState({ status: 'ready' })
+    useChatStore.setState({
+      ...useChatStore.getInitialState(),
+      sessions: { [sessionId]: { ...makeSession(), messages: [prompt, messages[1]!] } },
+    }, true)
+    useUIStore.setState({ toasts: [] })
+    vi.spyOn(sessionsApi, 'rewind').mockResolvedValue(preview)
+    vi.spyOn(useChatStore.getState(), 'sendMessage').mockImplementation(() => {})
+    vi.spyOn(useChatStore.getState(), 'reloadHistory').mockResolvedValue(undefined)
+  })
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+    useSessionCliRuntimeStore.setState(originalRuntime, true)
+    useExpertiseStore.setState(originalExpertise, true)
+    useSessionStore.setState({ sessions: originalSessions })
+    useChatStore.setState(originalChat, true)
+    useUIStore.setState({ toasts: originalToasts })
+  })
+
+  function editUnconfirmed(selection: ExpertiseSelection = expertise) {
+    const pending = { ...prompt, expertise: selection, awaitingReplay: true }
+    useChatStore.setState({ sessions: { [sessionId]: { ...makeSession(), messages: [pending] } } })
+    return setup({ messages: [pending], turnCards: [unconfirmed] })
+  }
+
+  describe('CLI input identity', () => {
+    const clientMessageId = '4294967295-4294967295-4294967295-4294967295'
+
+    beforeEach(() => {
+      const { sendMessage, reloadHistory } = useChatStore.getInitialState()
+      useChatStore.setState({ sendMessage, reloadHistory })
+      vi.spyOn(sessionsApi, 'getFullHistory').mockResolvedValue({ messages: [] })
+      vi.spyOn(wsManager, 'send').mockImplementation(() => {})
+      vi.spyOn(wsManager, 'createClientMessageId').mockReturnValue(clientMessageId)
+      vi.spyOn(publicAccess, 'isPublicAccessRuntime').mockReturnValue(true)
+    })
+
+    afterEach(() => {
+      const timer = useChatStore.getState().sessions[sessionId]?.elapsedTimer
+      if (timer) clearInterval(timer)
+    })
+
+    function atLimit() {
+      const text = '复核 "🌏"'
+      const sessionReferences = [{ sessionId: 'session-b' }]
+      const frame = { type: 'user_message', content: text, attachments: [], sessionReferences, expertise, clientMessageId }
+      const remaining = 1024 * 1024 - new TextEncoder().encode(JSON.stringify(frame)).byteLength
+      return { ...draft, text: text + 'x'.repeat(remaining), sessionReferences }
+    }
+
+    it.each(['rewind', 'unconfirmed'])('keeps the original %s history when the client ID puts the frame one byte over budget', async path => {
+      const { result } = path === 'unconfirmed' ? editUnconfirmed() : setup({ messages: [prompt, messages[1]!] })
+      const original = useChatStore.getState().getSession(sessionId).messages
+      const edited = atLimit()
+      edited.text += 'x'
+      act(() => result.current.editActionByMessageId.get(prompt.id)!.onStart())
+      await act(async () => result.current.editActionByMessageId.get(prompt.id)!.onSubmit(edited))
+      expect(wsManager.createClientMessageId).toHaveBeenCalledExactlyOnceWith(sessionId)
+      expect(sessionsApi.rewind).not.toHaveBeenCalled()
+      expect(sessionsApi.getFullHistory).not.toHaveBeenCalled()
+      expect(wsManager.send).not.toHaveBeenCalled()
+      const session = useChatStore.getState().getSession(sessionId)
+      expect(session.messages).toBe(original)
+      expect(session.composerPrefill).toBeFalsy()
+      expect(result.current.editActionByMessageId.get(prompt.id)!.editing).toBe(true)
+      expect(result.current.editActionByMessageId.get(prompt.id)!.getDraft()).toBe(edited)
+      expect(useUIStore.getState().toasts.at(-1)?.type).toBe('error')
+    })
+
+    it('uses one ID through confirmation, rewind, history reload and the exact-limit wire write', async () => {
+      vi.mocked(sessionsApi.rewind).mockResolvedValue(codePreview)
+      const check = vi.spyOn(budget, 'checkUserMessageBudget')
+      const { result } = setup({ messages: [prompt, messages[1]!] })
+      const edited = atLimit()
+      await act(async () => result.current.editActionByMessageId.get(prompt.id)!.onSubmit(edited))
+      expect(check.mock.calls.map(([frame]) => frame.clientMessageId)).toEqual([clientMessageId])
+      await act(async () => result.current.dialog.actions[1]!.onClick())
+      expect(sessionsApi.rewind).toHaveBeenCalledTimes(2)
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledOnce()
+      expect(wsManager.createClientMessageId).toHaveBeenCalledExactlyOnceWith(sessionId)
+      expect(check.mock.calls.map(([frame]) => frame.clientMessageId)).toEqual(Array(4).fill(clientMessageId))
+      expect(wsManager.send).toHaveBeenCalledExactlyOnceWith(sessionId, {
+        type: 'user_message', content: edited.text, attachments: [], sessionReferences: edited.sessionReferences, expertise, clientMessageId,
+      })
+      const session = useChatStore.getState().getSession(sessionId)
+      expect(session.messages.map(message => message.id)).toEqual([clientMessageId])
+      expect(session.pendingCliInputs?.map(input => input.id)).toEqual([clientMessageId])
+    })
+
+    it('drops a cancelled ID and ignores the old confirmation when the same edit is submitted again', async () => {
+      vi.mocked(sessionsApi.rewind).mockResolvedValue(codePreview)
+      vi.mocked(wsManager.createClientMessageId).mockReturnValueOnce('cancelled').mockReturnValueOnce('retry')
+      const { result } = setup({ messages: [prompt, messages[1]!] })
+      await act(async () => result.current.editActionByMessageId.get(prompt.id)!.onSubmit(draft))
+      const stale = result.current.dialog.actions[1]!.onClick
+      act(() => result.current.dialog.onClose())
+      expect(result.current.editActionByMessageId.get(prompt.id)!.getDraft()).not.toHaveProperty('preparedCliInput')
+      await act(async () => result.current.editActionByMessageId.get(prompt.id)!.onSubmit(draft))
+      await act(async () => stale())
+      expect(wsManager.send).not.toHaveBeenCalled()
+      await act(async () => result.current.dialog.actions[1]!.onClick())
+      expect(wsManager.createClientMessageId).toHaveBeenCalledTimes(2)
+      expect(wsManager.send).toHaveBeenCalledExactlyOnceWith(sessionId, expect.objectContaining({ clientMessageId: 'retry' }))
+    })
+
+    it('reuses the preflight ID when replacing an unconfirmed prompt without a rewind', async () => {
+      const { result } = editUnconfirmed()
+      await act(async () => result.current.editActionByMessageId.get(prompt.id)!.onSubmit(draft))
+      expect(sessionsApi.rewind).not.toHaveBeenCalled()
+      expect(wsManager.createClientMessageId).toHaveBeenCalledExactlyOnceWith(sessionId)
+      expect(wsManager.send).toHaveBeenCalledExactlyOnceWith(sessionId, {
+        type: 'user_message', content: draft.text, attachments: [], expertise, clientMessageId,
+      })
+      expect(useChatStore.getState().getSession(sessionId).messages.map(message => message.id)).toEqual([clientMessageId])
+    })
+
+    it('sends a slash edit without generating a client ID', async () => {
+      const { result } = editUnconfirmed({ version: 1, ids: [] })
+      await act(async () => result.current.editActionByMessageId.get(prompt.id)!.onSubmit({ ...draft, text: '  /help' }))
+      expect(wsManager.createClientMessageId).not.toHaveBeenCalled()
+      expect(wsManager.send).toHaveBeenCalledExactlyOnceWith(sessionId, { type: 'user_message', content: '/help', attachments: [] })
+    })
+
+    it('preserves the legacy wire frame on a connection without directed receipts', async () => {
+      vi.mocked(wsManager.createClientMessageId).mockReturnValueOnce(undefined).mockReturnValue('unexpected-second-id')
+      const { result } = editUnconfirmed({ version: 1, ids: [] })
+      await act(async () => result.current.editActionByMessageId.get(prompt.id)!.onSubmit(draft))
+      expect.soft(wsManager.createClientMessageId).toHaveBeenCalledExactlyOnceWith(sessionId)
+      expect(wsManager.send).toHaveBeenCalledExactlyOnceWith(sessionId, { type: 'user_message', content: draft.text, attachments: [] })
+      expect(vi.mocked(wsManager.send).mock.calls[0]![1]).not.toHaveProperty('clientMessageId')
+      expect(useChatStore.getState().getSession(sessionId).pendingCliInputs).toBeUndefined()
+    })
+  })
+
+  it.each([expertise, { version: 1, ids: [] }] satisfies ExpertiseSelection[])('resends the original selection $ids without a rewind', async (selection) => {
+    const { result } = editUnconfirmed(selection)
+    await act(async () => result.current.editActionByMessageId.get(prompt.id)!.onSubmit(draft))
+    expect(sessionsApi.rewind).not.toHaveBeenCalled()
+    expect(useChatStore.getState().sendMessage).toHaveBeenCalledWith(sessionId, draft.text, [], {
+      displayContent: draft.text, displayAttachments: [], expertise: selection,
+    })
+  })
+
+  it('retains the historical selection through confirmation and code restore', async () => {
+    vi.mocked(sessionsApi.rewind).mockResolvedValue(codePreview)
+    const { result } = setup({ messages: [prompt, messages[1]!] })
+    await act(async () => result.current.editActionByMessageId.get(prompt.id)!.onSubmit(draft))
+    await act(async () => result.current.dialog.actions[2]!.onClick())
+    expect(sessionsApi.rewind).toHaveBeenLastCalledWith(sessionId, expect.objectContaining({ mode: 'both' }))
+    expect(useChatStore.getState().sendMessage).toHaveBeenCalledWith(sessionId, draft.text, [], expect.objectContaining({ expertise }))
+  })
+
+  it('budgets the complete edited frame before discarding an unacknowledged prompt', async () => {
+    const check = vi.spyOn(budget, 'checkUserMessageBudget').mockReturnValue(false)
+    const { result } = editUnconfirmed()
+    const sessionReferences = [{ sessionId: 'session-b' }]
+    await act(async () => result.current.editActionByMessageId.get(prompt.id)!.onSubmit({ ...draft, sessionReferences }))
+    expect(check).toHaveBeenCalledWith({ type: 'user_message', content: draft.text, attachments: [], sessionReferences, expertise })
+    expect(useChatStore.getState().sessions[sessionId]!.messages).toHaveLength(1)
+    expect(useChatStore.getState().sendMessage).not.toHaveBeenCalled()
+    expect(sessionsApi.rewind).not.toHaveBeenCalled()
+  })
+
+  it('keeps the original bubble when the effective CLI cannot send expertise', async () => {
+    const createId = vi.spyOn(wsManager, 'createClientMessageId')
+    const { result } = editUnconfirmed()
+    const submit = result.current.editActionByMessageId.get(prompt.id)!.onSubmit
+    act(() => useSessionCliRuntimeStore.getState().apply(sessionId, 'installed'))
+    await act(async () => submit(draft))
+    expect(useChatStore.getState().sessions[sessionId]!.messages).toHaveLength(1)
+    expect(useChatStore.getState().sendMessage).not.toHaveBeenCalled()
+    expect(createId).not.toHaveBeenCalled()
+    expect(useUIStore.getState().toasts.at(-1)?.message).toBe('expertise.unavailable')
+  })
+
+  it('keeps an expert turn intact on a client without local expertise support', async () => {
+    useExpertiseStore.setState({ status: 'disabled' })
+    const { result } = setup({ messages: [prompt, messages[1]!] })
+    await act(async () => result.current.editActionByMessageId.get(prompt.id)!.onSubmit(draft))
+    expect(sessionsApi.rewind).not.toHaveBeenCalled()
+    expect(useChatStore.getState().sendMessage).not.toHaveBeenCalled()
+    expect(result.current.editActionByMessageId.get(prompt.id)!.getDraft().text).toBe(draft.text)
+    expect(useUIStore.getState().toasts.at(-1)?.message).toBe('expertise.unavailable')
+  })
+
+  it('refuses a lean session before preview or rewind', async () => {
+    useSessionStore.setState({ sessions: [{
+      id: sessionId, agentProfile: 'lean', title: 'Lean', createdAt: '', modifiedAt: '', messageCount: 2,
+      projectPath: '/tmp/project', workDir: '/tmp/project', workDirExists: true,
+    }] })
+    const { result } = setup({ messages: [prompt, messages[1]!] })
+    await act(async () => result.current.editActionByMessageId.get(prompt.id)!.onSubmit(draft))
+    expect(sessionsApi.rewind).not.toHaveBeenCalled()
+    expect(useChatStore.getState().sendMessage).not.toHaveBeenCalled()
+  })
+
+  it('rechecks the runtime when confirming a rewind and keeps the editor draft on refusal', async () => {
+    vi.mocked(sessionsApi.rewind).mockResolvedValueOnce(codePreview)
+    const { result } = setup({ messages: [prompt, messages[1]!] })
+    act(() => result.current.editActionByMessageId.get(prompt.id)!.onStart())
+    await act(async () => result.current.editActionByMessageId.get(prompt.id)!.onSubmit(draft))
+    const confirm = result.current.dialog.actions[2]!.onClick
+    act(() => useSessionCliRuntimeStore.getState().request(sessionId, 'installed'))
+    await act(async () => confirm())
+    expect(sessionsApi.rewind).toHaveBeenCalledTimes(1)
+    expect(sessionsApi.rewind).toHaveBeenCalledWith(sessionId, expect.objectContaining({ dryRun: true }))
+    expect(useChatStore.getState().sendMessage).not.toHaveBeenCalled()
+    expect(result.current.dialog.open).toBe(false)
+    expect(result.current.editActionByMessageId.get(prompt.id)!.getDraft().text).toBe(draft.text)
+  })
+
+  it('checks again before an automatic rewind if an engine took over during the preview', async () => {
+    const pending = deferred<SessionRewindResponse>()
+    vi.mocked(sessionsApi.rewind).mockReturnValueOnce(pending.promise)
+    const { result } = setup({ messages: [prompt, messages[1]!] })
+    act(() => result.current.editActionByMessageId.get(prompt.id)!.onSubmit(draft))
+    act(() => useChatStore.setState(state => ({
+      sessions: { [sessionId]: { ...state.sessions[sessionId]!, antigravity: { state: 'active' } } },
+    })))
+    await act(async () => { pending.resolve(preview) })
+    expect(sessionsApi.rewind).toHaveBeenCalledTimes(1)
+    expect(useChatStore.getState().sendMessage).not.toHaveBeenCalled()
+    expect(useUIStore.getState().toasts.at(-1)?.message).toBe('expertise.unavailable')
+  })
+
+  it.each(['rewound', 'unconfirmed'])('returns expertise and text to the composer on a refused %s send', async source => {
+    vi.spyOn(wsManager, 'createClientMessageId').mockReturnValueOnce('refused')
+    vi.mocked(useChatStore.getState().sendMessage).mockReturnValueOnce(false)
+    const prefill = vi.spyOn(useChatStore.getState(), 'queueComposerPrefill')
+    const { result } = source === 'unconfirmed' ? editUnconfirmed() : setup({ messages: [prompt, messages[1]!] })
+    await act(async () => result.current.editActionByMessageId.get(prompt.id)!.onSubmit(draft))
+    expect(prefill).toHaveBeenCalledWith(sessionId, { text: draft.text, attachments: [], expertise }, { restoreMissingSession: true })
+    expect(useChatStore.getState().sessions[sessionId]?.composerPrefill?.expertise).toEqual(expertise)
+    expect(useChatStore.getState().sessions[sessionId]?.composerPrefill).not.toHaveProperty('preparedCliInput')
+  })
+
+  it('keeps a refused edit and its expertise in a paused row if another draft has arrived', async () => {
+    const store = useChatStore.getState()
+    vi.spyOn(wsManager, 'createClientMessageId').mockReturnValueOnce('refused')
+    const newer = { input: 'A separate draft', attachments: [] }
+    const writing: ExpertiseSelection = { version: 1, ids: ['writing'] }
+    vi.mocked(store.sendMessage).mockImplementationOnce(() => {
+      store.setComposerDraft(sessionId, newer)
+      store.setComposerExpertise(sessionId, writing)
+      return false
+    })
+    const { result } = editUnconfirmed()
+    await act(async () => result.current.editActionByMessageId.get(prompt.id)!.onSubmit(draft))
+    const session = store.getSession(sessionId)
+    expect(session.composerDraft).toEqual(newer)
+    expect(session.composerExpertise).toEqual(writing)
+    expect(session.composerPrefill).toBeFalsy()
+    expect(session.queuedUserMessages).toMatchObject([{ paused: true, content: draft.text, expertise }])
+    expect(session.queuedUserMessages![0]).not.toHaveProperty('preparedCliInput')
+    expect(session.queuedUserMessages![0]).not.toHaveProperty('clientMessageId')
+    const synchronized = vi.spyOn(wsManager, 'isSynchronized').mockReturnValue(false)
+    expect(store.sendQueuedUserMessage(sessionId, session.queuedUserMessages![0]!.id)).toBe(false)
+    expect(store.getSession(sessionId).queuedUserMessages).toEqual(session.queuedUserMessages)
+    expect(store.sendMessage).toHaveBeenCalledOnce()
+    synchronized.mockReturnValue(true)
+    expect(store.sendQueuedUserMessage(sessionId, session.queuedUserMessages![0]!.id)).toBe(true)
+    expect(store.sendMessage).toHaveBeenCalledTimes(2)
+    expect(store.sendMessage).toHaveBeenLastCalledWith(sessionId, draft.text, [], expect.objectContaining({ expertise }))
+  })
+
+  it.each(['loading', 'failed'] as const)('keeps an undone legacy turn general while preferences are %s', status => {
+    useExpertiseStore.setState({ status, preferences: undefined })
+    expect(restoreUserMessageDraft(sessionId, draft, translate)).toBe(true)
+    const store = useChatStore.getState()
+    const restored = store.getSession(sessionId).composerPrefill!
+    useExpertiseStore.setState({ status: 'ready' })
+    store.clearComposerPrefill(sessionId, restored.nonce)
+    expect(store.getSession(sessionId).composerExpertise).toEqual({ version: 1, ids: [] })
+  })
+})
 
 describe('useUserMessageEditResend session and recovery boundaries', () => {
   beforeEach(() => {
@@ -680,6 +978,10 @@ describe('useUserMessageEditResend session and recovery boundaries', () => {
 
   it('hands the complete draft to the composer when the real history reload fails', async () => {
     vi.spyOn(sessionsApi, 'getFullHistory').mockRejectedValue(new Error('history offline'))
+    const original = useExpertiseStore.getState()
+    onTestFinished(() => useExpertiseStore.setState(original, true))
+    useExpertiseStore.setState({ status: 'ready' })
+    useChatStore.getState().setComposerExpertise('session-a', { version: 1, ids: ['coding'] })
     const withContext: UserMessageEditDraft = {
       ...draft,
       attachments: [{ id: 'file', type: 'file', name: 'app.ts', path: '/repo/app.ts', lineStart: 3, lineEnd: 5, quote: 'for (;;) {}', sendable: true }],
@@ -690,7 +992,12 @@ describe('useUserMessageEditResend session and recovery boundaries', () => {
     expect(useChatStore.getState().sendMessage).not.toHaveBeenCalled()
     expect(useChatStore.getState().sessions['session-a']!.composerPrefill).toMatchObject({
       text: draft.text, attachments: withContext.attachments, sessionReferences: withContext.sessionReferences,
+      expertise: { version: 1, ids: [] },
     })
+    const pending = useChatStore.getState().sessions['session-a']!
+    expect(pending.composerExpertise).toEqual({ version: 1, ids: ['coding'] })
+    act(() => useChatStore.getState().clearComposerPrefill('session-a', pending.composerPrefill!.nonce))
+    expect(useChatStore.getState().sessions['session-a']!.composerExpertise).toEqual({ version: 1, ids: [] })
     expect(useUIStore.getState().toasts).toContainEqual(expect.objectContaining({ type: 'warning' }))
   })
 
@@ -845,6 +1152,19 @@ describe('useUserMessageEditResend unconfirmed prompt', () => {
     expect(store.sendMessage).not.toHaveBeenCalled()
     expect(store.getSession('session-a').messages[0]).toMatchObject({ id: 'lost' })
     expect(store.getSession('session-a').pendingPermission?.requestId).toBe('B')
+  })
+
+  it('prefills explicit general expertise when resending a legacy unconfirmed prompt fails', async () => {
+    const { result } = setupUnconfirmed()
+    vi.mocked(useChatStore.getState().sendMessage).mockReturnValueOnce(false)
+    const original = useExpertiseStore.getState()
+    onTestFinished(() => useExpertiseStore.setState(original, true))
+    useExpertiseStore.setState({ status: 'ready' })
+    await act(async () => result.current.editActionByMessageId.get('lost')!.onSubmit(draft))
+    expect(sessionsApi.rewind).not.toHaveBeenCalled()
+    expect(useChatStore.getState().sessions['session-a']).toMatchObject({
+      composerPrefill: { text: draft.text, attachments: [], expertise: { version: 1, ids: [] } },
+    })
   })
 
   it('keeps the editor and the bubble when the prompt was acknowledged in the meantime', async () => {

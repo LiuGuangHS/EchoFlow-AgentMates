@@ -1,6 +1,7 @@
 import { createHighlighterCore } from 'shiki/core'
 import { createOnigurumaEngine } from 'shiki/engine/oniguruma'
 import type { HighlighterCore, LanguageRegistration, ThemeRegistration } from 'shiki'
+import type { WorkspaceDiffDisplayFile } from './workspaceDiffLayout'
 import type { WorkspaceDiffFile, WorkspaceDiffRow } from './workspaceDiffModel'
 
 export const WORKSPACE_DIFF_TOKENIZE_MAX_LINE_LENGTH = 1_000
@@ -528,14 +529,15 @@ export function buildWorkspaceDiffWordRanges(files: WorkspaceDiffFile[]) {
   return rangesByRowId
 }
 
-function getHighlightDocuments(file: WorkspaceDiffFile) {
+function getHighlightDocuments(file: WorkspaceDiffDisplayFile) {
   const documents: Array<{ rows: WorkspaceDiffRow[]; path: string }> = []
   const hunkIds = [...new Set(file.rows.flatMap((row) => row.hunkId ? [row.hunkId] : []))]
   const path = file.newPath ?? file.oldPath ?? ''
   for (const hunkId of hunkIds) {
     const hunkRows = file.rows.filter((row) => row.hunkId === hunkId && row.selectable)
-    const oldRows = hunkRows.filter((row) => row.kind === 'context' || row.kind === 'deletion')
-    const newRows = hunkRows.filter((row) => row.kind === 'context' || row.kind === 'addition')
+    // Unified context belongs to both documents. Split context has a distinct row per side.
+    const oldRows = hunkRows.filter(row => row.kind === 'deletion' || (row.kind === 'context' && row.displayColumn !== 2))
+    const newRows = hunkRows.filter(row => row.kind === 'addition' || (row.kind === 'context' && row.displayColumn !== 1))
     if (oldRows.length > 0) documents.push({ rows: oldRows, path: file.oldPath ?? path })
     if (newRows.length > 0) documents.push({ rows: newRows, path: file.newPath ?? path })
   }
@@ -556,14 +558,25 @@ export async function highlightWorkspaceDiff({
     const highlighter = await getWorkspaceDiffHighlighter()
     for (const file of files) {
       for (const document of getHighlightDocuments(file)) {
+        // Shiki skips lines at the limit without advancing the TextMate stack.
+        // Only this side of this hunk loses context. Keep its text and word marks.
+        const skipped = document.rows.findIndex(row => row.text.length >= WORKSPACE_DIFF_TOKENIZE_MAX_LINE_LENGTH)
+        const rows = skipped < 0 ? document.rows : document.rows.slice(0, skipped)
+        if (skipped >= 0) {
+          for (const row of document.rows.slice(skipped)) {
+            tokensByRowId[row.id] = [{ content: row.text }]
+          }
+        }
+        if (!rows.length) continue
+
         const language = getWorkspaceDiffShikiLanguage(document.path || path)
         await ensureWorkspaceDiffLanguage(highlighter, language)
-        const result = highlighter.codeToTokens(document.rows.map((row) => row.text).join('\n'), {
+        const result = highlighter.codeToTokens(rows.map((row) => row.text).join('\n'), {
           lang: workspaceDiffLanguageLoaders[language] ? language : 'text',
           theme: workspaceDiffShikiTheme,
           tokenizeMaxLineLength: WORKSPACE_DIFF_TOKENIZE_MAX_LINE_LENGTH,
         })
-        document.rows.forEach((row, index) => {
+        rows.forEach((row, index) => {
           tokensByRowId[row.id] = (result.tokens[index] ?? []).map((token) => ({
             content: token.content,
             color: token.color,
@@ -585,6 +598,11 @@ export async function highlightWorkspaceCode({
   value: string
   language: string
 }): Promise<WorkspaceCodeHighlightResult> {
+  // Keep the preview's existing Prism pass if Shiki would skip a line and
+  // misclassify the following lines with stale grammar state.
+  if (value.split(/\r?\n/).some(line => line.length >= WORKSPACE_DIFF_TOKENIZE_MAX_LINE_LENGTH)) {
+    return { engine: 'plain', tokensByLine: [] }
+  }
   try {
     const highlighter = await getWorkspaceDiffHighlighter()
     const normalizedLanguage = getWorkspaceCodeShikiLanguage(language)

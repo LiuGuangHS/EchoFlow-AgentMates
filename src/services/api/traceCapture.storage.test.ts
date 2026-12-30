@@ -116,6 +116,35 @@ test('preserves legacy settings fields at canonical JSONL and SQLite locations',
   expect((await fs.stat(join(config, 'echoflow-code', 'db', 'trace-index-v1.sqlite'))).isFile()).toBe(true)
 })
 
+test.each(['utf8', 'utf16le'] as const)('honors disabled capture in legacy settings fields with a %s BOM', async encoding => {
+  const dir = join(config, 'echoflow-code')
+  const file = join(dir, 'settings.json')
+  const bytes = Buffer.from('\uFEFF{"future":"保留","traceCapture":{"enabled":false,"extra":7}}', encoding)
+  await fs.mkdir(dir, { recursive: true })
+  await fs.writeFile(file, bytes)
+
+  const disabled = { enabled: false, storageDir: join(dir, 'traces') }
+  expect([readTraceCaptureSettingsSync(), await readTraceCaptureSettings()]).toEqual([disabled, disabled])
+  expect(await record('disabled')).toBeNull()
+  expect(await fs.readdir(dir)).toEqual(['settings.json'])
+  expect(await fs.readFile(file)).toEqual(bytes)
+})
+
+test.each([
+  ['invalid UTF-8', Buffer.from('{"future":"\xff","traceCapture":{"enabled":false}}', 'latin1')],
+  ['invalid UTF-16LE', Buffer.from('\uFEFF{"future":"\uD800","traceCapture":{"enabled":false}}', 'utf16le')],
+  ['duplicate key', Buffer.from('{"traceCapture":{"enabled":true,"\\u0065nabled":false}}')],
+] as const)('uses trace defaults without rewriting invalid legacy settings fields (%s)', async (_reason, bytes) => {
+  const dir = join(config, 'echoflow-code')
+  const file = join(dir, 'settings.json')
+  await fs.mkdir(dir, { recursive: true })
+  await fs.writeFile(file, bytes)
+
+  const defaults = { enabled: true, storageDir: join(dir, 'traces') }
+  expect([readTraceCaptureSettingsSync(), await readTraceCaptureSettings()]).toEqual([defaults, defaults])
+  expect(await fs.readFile(file)).toEqual(bytes)
+})
+
 test('legacy trace completion agrees across the overview, near window and cached index', async () => {
   const sessionId = 'legacy-status'
   const startedAt = '2026-07-15T00:00:00.000Z'

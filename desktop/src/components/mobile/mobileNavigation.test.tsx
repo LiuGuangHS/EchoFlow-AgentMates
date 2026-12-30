@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import '@testing-library/jest-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { sessionsApi, type SessionsResponse } from '../../api/sessions'
 import * as desktopRuntime from '../../lib/desktopRuntime'
 import * as phone from '../../lib/phoneWorkspace'
 import { useChatStore } from '../../stores/chatStore'
@@ -17,7 +18,10 @@ import { MobileBottomSheet } from '../ui/MobileBottomSheet'
 import { Modal } from '../ui/Modal'
 
 vi.mock('./mobileShellLayout', () => ({ useMobileShellLayout: () => 'phone' }))
-vi.mock('../../i18n', () => ({ useTranslation: () => (key: string) => key }))
+vi.mock('../../i18n', () => {
+  const t = (key: string) => key
+  return { t, useTranslation: () => t }
+})
 vi.mock('../layout/TabBar', () => ({ TabBar: () => null }))
 vi.mock('../../pages/ActiveSession', () => ({ ActiveSession: () => <div>Conversation</div> }))
 vi.mock('../../pages/Settings', () => ({ Settings: () => <div>Settings</div> }))
@@ -215,6 +219,46 @@ describe('Android workspace back navigation', () => {
     expect(useTabStore.getState().tabs.map(tab => tab.sessionId)).toEqual(['one', SETTINGS_TAB_ID])
     expect(backEnabled).toBe(false)
     await waitFor(() => expect(window.history.state).toBeNull())
+  })
+
+  it('keeps home selected when an offline tab retry finishes after Android back', async () => {
+    const key = 'agentmates-open-tabs'
+    localStorage.setItem(key, JSON.stringify({
+      openTabs: [{ sessionId: 'one', title: 'First session' }], activeTabId: 'one',
+    }))
+    const { sessions } = useSessionStore.getState()
+    let finishRetry!: () => void
+    const retry = new Promise<SessionsResponse>(resolve => {
+      finishRetry = () => resolve({ sessions, total: sessions.length })
+    })
+    const list = vi.spyOn(sessionsApi, 'list')
+      .mockRejectedValueOnce(new Error('Offline'))
+      .mockReturnValue(retry)
+    await act(async () => {
+      const { addToast } = useUIStore.getState()
+      // A draft in a different directory would already keep focus on its own.
+      useUIStore.setState({ newSessionDraft: null, addToast: toast => addToast({ ...toast, duration: 0 }) })
+      useUIStore.getState().startNewSessionDraft()
+      useTabStore.setState({ restoreTabs: useTabStore.getInitialState().restoreTabs })
+      await useTabStore.getState().restoreTabs()
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'common.retry' }))
+    expect(list).toHaveBeenCalledTimes(2)
+    fireEvent.click(screen.getByRole('button', { name: 'sidebar.settings' }))
+    expect(screen.getByText('Settings')).toBeVisible()
+    await back()
+    expect(screen.getByLabelText('Draft')).toBeVisible()
+    const savedWhilePending = JSON.parse(localStorage.getItem(key)!)
+
+    await act(async () => { finishRetry() })
+    await waitFor(() => {
+      expect(useTabStore.getState().tabs.map(tab => tab.sessionId)).toEqual(['one', SETTINGS_TAB_ID])
+    })
+    expect(useTabStore.getState().activeTabId).toBeNull()
+    expect(savedWhilePending.activeTabId).toBeNull()
+    expect(JSON.parse(localStorage.getItem(key)!).activeTabId).toBeNull()
+    expect(screen.getByLabelText('Draft')).toBeVisible()
+    expect(useChatStore.getState().connectToSession).not.toHaveBeenCalled()
   })
 
   it('goes from a detail to its session and then to the draft on successive back messages', async () => {

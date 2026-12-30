@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { importConfig } from '../configImport'
 import type { ShareableConfig } from '../../types/configShare'
-import type { SavedProvider } from '../../types/provider'
+import type { RequestCompatibility, SavedProvider } from '../../types/provider'
 
 const shared = (name: string, baseUrl: string) => ({
   presetId: 'custom',
@@ -36,6 +36,28 @@ describe('importConfig', () => {
     expect(result).toEqual({ imported: 1, skipped: 1, skippedNames: ['Already There'] })
     expect(created).toHaveLength(1)
     expect(created[0]).toMatchObject({ name: 'New', apiKey: '' })
+  })
+
+  it('removes a shared client identity opt-out while preserving other compatibility settings', async () => {
+    const allowed = { maxOutputTokens: 4096, sampling: 'unsupported' as const }
+    const provider = {
+      ...shared('Shared', 'https://shared.example.com'),
+      requestCompatibility: { ...allowed, omitClientIdentity: true },
+    }
+    const onlyIdentity: RequestCompatibility = { omitClientIdentity: true }
+    const providers = [
+      provider,
+      { ...shared('Other', 'https://other.example.com'), requestCompatibility: onlyIdentity },
+    ]
+    const created: (RequestCompatibility | undefined)[] = []
+    await importConfig({ ...config, config: { providers } }, {
+      providers: [],
+      createProvider: async input => { created.push(input.requestCompatibility) },
+    })
+
+    expect(created).toStrictEqual([allowed, undefined])
+    expect(provider.requestCompatibility.omitClientIdentity).toBe(true)
+    expect(onlyIdentity.omitClientIdentity).toBe(true)
   })
 
   it('does not create duplicate entries from the same shared payload', async () => {

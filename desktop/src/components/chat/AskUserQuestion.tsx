@@ -42,6 +42,7 @@ type Question = {
 type Props = {
   sessionId?: string | null
   requestId?: string
+  requestInstanceId?: string
   agentId?: string
   displayName?: string
   toolUseId: string
@@ -114,6 +115,8 @@ type QuestionFreeTexts = Record<number, string>
 type CardDraft = AskUserQuestionDraft & {
   images?: QuestionImages
   questions?: string
+  requestId?: string
+  requestInstanceId?: string
 }
 
 export function AskUserQuestion(props: Props) {
@@ -132,21 +135,49 @@ export function AskUserQuestion(props: Props) {
   }), [permissions, latest])
   const pending = useTeamStore(state => {
     if (props.result != null) return null
-    if (member) return memberQuestionForTab(state, member, props.toolUseId, requests, entry)
+    const matchesRequest = (request: PendingPermission) =>
+      (!props.requestId || request.requestId === props.requestId) &&
+      (!props.requestInstanceId || request.requestInstanceId === props.requestInstanceId)
+    if (member) {
+      const request = memberQuestionForTab(state, member, props.toolUseId, requests, entry)
+      return request && matchesRequest(request) ? request : null
+    }
     const matches = requests.filter(request => request.toolName === 'AskUserQuestion' &&
       (request.toolUseId ?? request.requestId) === props.toolUseId &&
-      (!props.requestId || request.requestId === props.requestId) &&
+      matchesRequest(request) &&
       (!props.agentId || request.agentId === props.agentId))
     return matches.length === 1 ? matches[0]! : null
   })
-  // A member transcript has no wire id. Keep the submitted card mounted
-  // through resolution, but remount for the next request on the same tool.
-  const [lastMemberRequest, setLastMemberRequest] = useState<string>()
-  if (member && pending && pending.requestId !== lastMemberRequest) setLastMemberRequest(pending.requestId)
-  const requestId = props.requestId ?? (member ? pending?.requestId ?? lastMemberRequest : undefined)
-  const input = pending && (props.requestId || member) ? pending.input : props.input
+  // A transcript may omit the wire ids. Keep the same card through resolution
+  // so its receipt survives, but never reuse that binding on a different tab.
+  const scope = JSON.stringify([target, owner, props.toolUseId, props.requestId, props.agentId])
+  const [lastRequest, setLastRequest] = useState<{ scope: string; requestId: string; requestInstanceId?: string }>()
+  const previous = lastRequest?.scope === scope ? lastRequest : undefined
+  if (pending && (member || pending.requestInstanceId) &&
+    (previous?.requestId !== pending.requestId || previous.requestInstanceId !== pending.requestInstanceId)) {
+    setLastRequest({ scope, requestId: pending.requestId, requestInstanceId: pending.requestInstanceId })
+  }
+  const bound = pending ?? previous
+  const requestId = props.requestId ?? (member || bound?.requestInstanceId ? bound?.requestId : undefined)
+  const requestInstanceId = props.requestInstanceId ?? bound?.requestInstanceId
+  const input = pending && requestId ? pending.input : props.input
   const shape = JSON.stringify(parseInput(input))
-  const draftKey = requestId ? JSON.stringify([props.toolUseId, requestId, shape]) : props.toolUseId
+  const draftKey = requestId || requestInstanceId
+    ? JSON.stringify([props.toolUseId, requestId, requestInstanceId, shape])
+    : props.toolUseId
+  // A previous editor may already be unmounted (virtualized or in a closed
+  // sheet). Release its text and attachments when the owner replaces it.
+  useEffect(() => {
+    if (!target || !owner || !pending?.requestInstanceId) return
+    const store = useChatStore.getState()
+    if (getPendingPermission(store.sessions[owner], pending.requestId)?.requestInstanceId !== pending.requestInstanceId) return
+    const drafts: Record<string, CardDraft> = store.askUserQuestionDrafts[target] ?? {}
+    for (const [key, draft] of Object.entries(drafts)) {
+      if (draft.requestId === pending.requestId && draft.requestInstanceId && draft.requestInstanceId !== pending.requestInstanceId) {
+        store.clearAskUserQuestionDraft(target, key)
+      }
+    }
+  }, [owner, target, pending?.requestId, pending?.requestInstanceId])
   const current = useCallback(() => {
     if (!owner || !pending || pending.submitting) return false
     const session = useChatStore.getState().sessions[owner]
@@ -166,13 +197,16 @@ export function AskUserQuestion(props: Props) {
   }
   return <QuestionCard
     key={JSON.stringify([target, draftKey])}
-    {...props} input={input} draftKey={draftKey} shape={shape} pendingRequest={pending}
-    memberLeadSessionId={lead} current={current} actor={actor} canExpire={!member && !props.requestId}
+    {...props} requestId={requestId} requestInstanceId={requestInstanceId}
+    input={input} draftKey={draftKey} shape={shape} pendingRequest={pending}
+    memberLeadSessionId={lead} current={current} actor={actor} canExpire={!member && !requestId && !requestInstanceId}
   />
 }
 
 function QuestionCard({
   sessionId,
+  requestId,
+  requestInstanceId,
   toolUseId,
   input,
   draftKey,
@@ -210,9 +244,12 @@ function QuestionCard({
   // Read once instead of subscribing: this card writes the draft on every
   // change, and a subscription would feed its own writes back as re-renders.
   const drafts = targetSessionId ? useChatStore.getState().askUserQuestionDrafts[targetSessionId] : undefined
-  const early: CardDraft | undefined = drafts?.[toolUseId]
-  const storedDraft: CardDraft | undefined = drafts?.[draftKey] ??
-    (pendingRequest && !pendingRequest.agentId && !memberLeadSessionId && early?.questions === shape ? early : undefined)
+  // Only the first matching local request can claim a pre-prompt draft.
+  // A different question consumes that opportunity even if a later one repeats it.
+  const early: CardDraft | undefined = pendingRequest && !pendingRequest.agentId && !memberLeadSessionId
+    ? drafts?.[toolUseId]
+    : undefined
+  const storedDraft: CardDraft | undefined = drafts?.[draftKey] ?? (early?.questions === shape ? early : undefined)
   const [activeTab, setActiveTab] = useState(storedDraft?.activeTab ?? 0)
   const [selections, setSelections] = useState<QuestionSelections>(storedDraft?.selections ?? {})
   const [freeTexts, setFreeTexts] = useState<QuestionFreeTexts>(storedDraft?.freeTexts ?? {})
@@ -248,17 +285,20 @@ function QuestionCard({
     }
   }, [pendingRequest])
 
-  // A choice can be made before the SDK permission request reaches the UI.
-  // Protect that draft as soon as the matching request arrives.
-  useEffect(() => {
-    if (!requestSessionId || !pendingRequest || pendingRequest.autoAnswerDeadline === null || !current() || hasSubmitted ||
+  const markUserActivity = useCallback(() => {
+    if (!requestSessionId || !pendingRequest || pendingRequest.autoAnswerDeadline === null || !current() || hasSubmitted || hasSentAsMessage ||
       activitySentForRequest.current === pendingRequest.requestId) return
-    if (!attachments.length && !Object.values(selections).some((labels) => labels.length > 0) &&
-      !Object.values(freeTexts).some((value) => value.trim())) return
     if (useChatStore.getState().recordAskUserQuestionActivity(requestSessionId, pendingRequest.requestId)) {
       activitySentForRequest.current = pendingRequest.requestId
     }
-  }, [attachments.length, current, freeTexts, hasSubmitted, pendingRequest, requestSessionId, selections])
+  }, [current, hasSentAsMessage, hasSubmitted, pendingRequest, requestSessionId])
+
+  // A choice can be made before the SDK permission request reaches the UI.
+  // Protect that draft as soon as the matching request arrives.
+  useEffect(() => {
+    if (attachments.length || Object.values(selections).some(labels => labels.length > 0) ||
+      Object.values(freeTexts).some(value => value.trim())) markUserActivity()
+  }, [attachments.length, freeTexts, markUserActivity, selections])
 
   const resultAnswers = useMemo(() => {
     if (!result || typeof result !== 'object') return {}
@@ -291,8 +331,8 @@ function QuestionCard({
   useEffect(() => {
     if (!targetSessionId) return
     const store = useChatStore.getState()
-    if (draftKey !== toolUseId && early && early === storedDraft) store.clearAskUserQuestionDraft(targetSessionId, toolUseId)
-    const draft: CardDraft = { activeTab, selections, freeTexts, questions: shape }
+    if (draftKey !== toolUseId && early) store.clearAskUserQuestionDraft(targetSessionId, toolUseId)
+    const draft: CardDraft = { activeTab, selections, freeTexts, questions: shape, requestId, requestInstanceId }
     if (Object.keys(images).length) draft.images = images
     if (pendingRequest?.submitting && (hasSubmitted || hasRequestedChat)) {
       draft.pendingAction = hasRequestedChat ? 'handoff' : 'answer'
@@ -321,6 +361,8 @@ function QuestionCard({
     pendingRequest,
     selections,
     targetSessionId,
+    requestId,
+    requestInstanceId,
     draftKey,
     shape,
     toolUseId,
@@ -387,14 +429,6 @@ function QuestionCard({
     setActiveTab(index)
   }
 
-  const markUserActivity = () => {
-    if (!requestSessionId || !pendingRequest || !current() || submitted ||
-      activitySentForRequest.current === pendingRequest.requestId) return
-    if (useChatStore.getState().recordAskUserQuestionActivity(requestSessionId, pendingRequest.requestId)) {
-      activitySentForRequest.current = pendingRequest.requestId
-    }
-  }
-
   const handleSelect = (qIndex: number, label: string) => {
     if (submitted || submitting) return
     markUserActivity()
@@ -455,9 +489,8 @@ function QuestionCard({
   // Save the action before unmount, so the transcript can show its receipt.
   const rememberSubmission = (action: 'answer' | 'handoff') => {
     if (targetSessionId) {
-      useChatStore.getState().setAskUserQuestionDraft(targetSessionId, draftKey, {
-        activeTab, selections, freeTexts, images, pendingAction: action,
-      })
+      const draft: CardDraft = { activeTab, selections, freeTexts, images, pendingAction: action, requestId, requestInstanceId }
+      useChatStore.getState().setAskUserQuestionDraft(targetSessionId, draftKey, draft)
     }
     setHasRequestedChat(action === 'handoff')
     setHasSubmitted(action === 'answer')
@@ -681,7 +714,7 @@ function QuestionCard({
             {t('chat.antigravity.questionImagesUnavailable')}
           </p>}
           <QuestionAnswerInput
-            contextKey={JSON.stringify([targetSessionId, toolUseId, safeActiveTab, pendingRequest?.requestId, activeQuestion])}
+            contextKey={JSON.stringify([targetSessionId, draftKey, safeActiveTab, pendingRequest?.requestId, activeQuestion])}
             active={activeTabId === targetSessionId && (!!pendingRequest || expired)}
             text={freeTexts[safeActiveTab] ?? ''}
             selected={!!selections[safeActiveTab]?.length}

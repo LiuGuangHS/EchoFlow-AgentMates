@@ -1,9 +1,10 @@
-import { beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { fireEvent, render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import '@testing-library/jest-dom'
 import { ActivityGroup } from './ActivityGroup'
 import { buildActivitySegments, formatActivitySummary, type ActivityStep } from './activityGroupModel'
+import { clearDisclosureMemory } from '../../lib/disclosureMemory'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { translate } from '../../i18n'
 import type { UIMessage } from '../../types/chat'
@@ -45,6 +46,7 @@ describe('ActivityGroup', () => {
   beforeEach(() => {
     useSettingsStore.setState({ locale: 'en' })
   })
+  afterEach(clearDisclosureMemory)
 
   const readCall = toolCall({
     id: 'use-read',
@@ -126,6 +128,71 @@ describe('ActivityGroup', () => {
     expect(view.container.querySelector('[data-chat-anchor-id="use-bash"]')).not.toBeNull()
     view.rerender(<ActivityGroup {...props} steps={[{ kind: 'tool', toolCall: readCall }, ...steps]} />)
     expect(view.container.querySelector('[data-chat-anchor-id="use-bash"]')).not.toBeNull()
+  })
+
+  it.each(['inline', 'sheet'] as const)('restores thoughts and nested tool rows by session in the %s timeline', (presentation) => {
+    const steps: ActivityStep[] = [
+      thinkingStep('thought', 'Check the call sites.'),
+      { kind: 'tool', toolCall: readCall },
+    ]
+    const props = {
+      presentation,
+      steps,
+      isLive: true,
+      childToolCallsByParent: new Map([[readCall.toolUseId, [{ ...bashCall, parentToolUseId: readCall.toolUseId }]]]),
+      resultMap: resultsOf([
+        toolResult({ id: 'read-result', toolUseId: readCall.toolUseId }),
+        toolResult({ id: 'bash-result', toolUseId: bashCall.toolUseId }),
+      ]),
+    }
+    const timeline = (sessionId: string) => <ActivityGroup {...props} sessionId={sessionId} />
+    const openTimeline = () => {
+      if (presentation === 'sheet') {
+        expect(screen.queryByTestId('activity-timeline-sheet')).toBeNull()
+        fireEvent.click(within(screen.getByTestId('activity-group')).getByRole('button'))
+      }
+    }
+    const view = render(timeline('local'))
+    openTimeline()
+    fireEvent.click(screen.getByText('Check the call sites.'))
+    fireEvent.click(screen.getByText('MessageList.tsx'))
+    fireEvent.click(screen.getByText('bun run lint'))
+    expect(document.querySelectorAll('[data-tool-call-details]')).toHaveLength(2)
+    expect(document.querySelector('[data-thinking-content]')).toBeVisible()
+    view.rerender(timeline('branch'))
+    expect(document.querySelector('[data-tool-call-details]')).toBeNull()
+    expect(document.querySelector('[data-thinking-content]')).toBeNull()
+    view.unmount()
+
+    render(timeline('local'))
+    openTimeline()
+    expect(document.querySelectorAll('[data-tool-call-details]')).toHaveLength(2)
+    expect(document.querySelector('[data-thinking-content]')).toHaveTextContent('Check the call sites.')
+  })
+
+  it('remembers a collapsed plan only for that execution and opens a new plan by default', () => {
+    const plan = (toolUseId: string) => (
+      <ActivityGroup
+        sessionId="local"
+        steps={[{ kind: 'tool', toolCall: toolCall({
+          id: 'plan', toolUseId, toolName: 'ExitPlanMode', input: { plan: 'Review the patch.' },
+        }) }]}
+        resultMap={new Map()}
+        childToolCallsByParent={new Map()}
+        awaitingToolUseIds={new Set([toolUseId])}
+      />
+    )
+    const header = () => screen.getByRole('button', { name: t('permission.planReadyTitle') })
+    const view = render(plan('first'))
+    expect(screen.getByText('Review the patch.')).toBeVisible()
+    fireEvent.click(header())
+    expect(header()).toHaveAttribute('aria-expanded', 'false')
+    view.unmount()
+
+    const restored = render(plan('first'))
+    expect(header()).toHaveAttribute('aria-expanded', 'false')
+    restored.rerender(plan('second'))
+    expect(screen.getByText('Review the patch.')).toBeVisible()
   })
 
   it('plays open while live, then folds itself into a counted summary', () => {

@@ -10,11 +10,12 @@ export type RequestCompatibilityForm = {
 }
 
 export function compatibilityForm(value?: RequestCompatibility | null): RequestCompatibilityForm {
-  const { maxOutputTokens, outputTokenLimit, ...options } = value ?? {}
+  const { maxOutputTokens, outputTokenLimit } = value ?? {}
   return {
     maxOutputTokens: maxOutputTokens === undefined ? '' : String(maxOutputTokens),
     outputTokenLimit: outputTokenLimit === undefined ? '' : String(outputTokenLimit),
-    options,
+    // Keep the saved key order for ProviderSettings' serialized probe comparison.
+    options: { ...value },
   }
 }
 
@@ -28,36 +29,39 @@ export function parseCompatibilityForm(form: RequestCompatibilityForm): RequestC
   }
   const result = { ...form.options }
   if (form.maxOutputTokens.trim()) result.maxOutputTokens = Number(form.maxOutputTokens)
+  else delete result.maxOutputTokens
   if (form.outputTokenLimit.trim()) result.outputTokenLimit = Number(form.outputTokenLimit)
+  else delete result.outputTokenLimit
   return Object.keys(result).length > 0 ? result : undefined
 }
 
-/**
- * An Anthropic-format provider honours only the reply output budget: the
- * OpenAI-compatibility knobs (capabilities, outputTokenField, the endpoint
- * output cap) are neither shown in the editor nor applied by the native
- * Messages request path. Reduce the form to just `maxOutputTokens` so the
- * budget survives a save while stale advanced values — left behind when the
- * user switches api format mid-edit, since the format handler does not reset
- * the form state — cannot leak into an Anthropic provider.
- */
+/** Keep the local prompt choice and budget when switching away from an OpenAI format. */
 export function parseAnthropicBudgetForm(form: RequestCompatibilityForm): RequestCompatibility | undefined {
   if (invalidCompatibilityNumber(form.maxOutputTokens)) {
     throw new Error('settings.providers.compatibilityNumberError')
   }
-  return form.maxOutputTokens.trim() ? { maxOutputTokens: Number(form.maxOutputTokens) } : undefined
+  return pickOutputBudget({
+    ...form.options,
+    maxOutputTokens: form.maxOutputTokens.trim() ? Number(form.maxOutputTokens) : undefined,
+  })
 }
 
 /** Same reduction as parseAnthropicBudgetForm, for an already-parsed object
  *  coming from the raw Settings JSON editor rather than the form controls. */
 export function pickOutputBudget(value: RequestCompatibility | undefined): RequestCompatibility | undefined {
-  return value?.maxOutputTokens !== undefined ? { maxOutputTokens: value.maxOutputTokens } : undefined
+  const picked = Object.entries(value ?? {}).filter(([key, option]) =>
+    (key === 'maxOutputTokens' && option !== undefined) || (key === 'omitClientIdentity' && option === true),
+  )
+  return picked.length ? Object.fromEntries(picked) : undefined
 }
 
 export function readCompatibilityJson(value: unknown): RequestCompatibility | undefined {
   if (value === undefined || value === null) return undefined
   if (typeof value !== 'object' || Array.isArray(value)) throw new Error('settings.providers.compatibilityJsonError')
   const result = value as RequestCompatibility
+  if (result.omitClientIdentity !== undefined && typeof result.omitClientIdentity !== 'boolean') {
+    throw new Error('settings.providers.compatibilityJsonError')
+  }
   for (const key of ['maxOutputTokens', 'outputTokenLimit'] as const) {
     const number = result[key]
     if (number !== undefined && (typeof number !== 'number' || !Number.isSafeInteger(number) || number <= 0)) {
@@ -84,6 +88,8 @@ export function writeCompatibilityJson(
   const result = { ...settings }
   const env = settings.env && typeof settings.env === 'object' && !Array.isArray(settings.env)
     ? { ...settings.env as Record<string, unknown> } : {}
+  // The server derives the policy from the saved provider and its model routes.
+  delete env.CLAUDE_CODE_PROVIDER_CLIENT_IDENTITY
   if (value) result.requestCompatibility = value
   else delete result.requestCompatibility
   if (value?.maxOutputTokens !== undefined) env[PROVIDER_OUTPUT_BUDGET_ENV_KEY] = String(value.maxOutputTokens)
@@ -107,7 +113,7 @@ export function readCompatibilityEditorJson(
   const budget = env?.[PROVIDER_OUTPUT_BUDGET_ENV_KEY]
   if (budget === previousEnv?.[PROVIDER_OUTPUT_BUDGET_ENV_KEY]) return value
   const next = { ...value }
-  if (budget === undefined || budget === '') delete next.maxOutputTokens
+  if (budget === undefined || (typeof budget === 'string' && !budget.trim())) delete next.maxOutputTokens
   else {
     if (typeof budget !== 'string' || invalidCompatibilityNumber(budget)) throw new Error('settings.providers.compatibilityNumberError')
     next.maxOutputTokens = Number(budget)

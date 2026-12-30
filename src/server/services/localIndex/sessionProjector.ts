@@ -7,6 +7,7 @@ import { createBoundedJsonProjection } from '../boundedJsonProjection.js'
 import { normalizeTranscriptRole } from '../sessionMetadataReader.js'
 import type { LocalIndexDatabase, LocalIndexWriteOperation } from './database.js'
 import { writeActivityProjection } from './activityIndex.js'
+import { UnsupportedLocalIndexSchemaError } from './migrations.js'
 import {
   SourceReadRetryError,
   type FileReaderIo,
@@ -56,7 +57,8 @@ export const LEGACY_ARCHIVE_PARSER_VERSION = 14
 // 16: preserve Claude Fast and Ultracode in cold and incremental summaries.
 // 17: infer missing roles before computing titles, timestamps, counts and locators.
 // 18: recover provider cache-write totals masked by incomplete duration buckets.
-export const SESSION_SUMMARY_PARSER_VERSION = 18
+// 19: recover explicit provider receipts from the source through normal activity backfill.
+export const SESSION_SUMMARY_PARSER_VERSION = 19
 
 export type SessionSourceCandidate = {
   path: string
@@ -373,7 +375,7 @@ function initialProjection(candidate: SessionSourceCandidate): TranscriptProject
 }
 
 function retryFrom(error: unknown): Extract<SourceChange, { kind: 'retry' }> {
-  if (error instanceof ProjectionLimitError) throw error
+  if (error instanceof ProjectionLimitError || error instanceof UnsupportedLocalIndexSchemaError) throw error
   if (error instanceof SourceReadRetryError) return error.change
   return { kind: 'retry', reason: 'transient-io' }
 }
@@ -755,6 +757,18 @@ export function createSessionProjector(options: SessionProjectorOptions): Sessio
     Math.max(1, options.recordStreamingThresholdBytes ?? MAX_PROJECTION_RECORD_BYTES),
   )
   const projectionCache = new Map<string, TranscriptProjection>()
+  // A newer client may store a different receipt layout in the same SQLite
+  // schema. Check both projections inside the transaction before replacing rows.
+  const assertWritableProjection = (writer: LocalIndexWriteOperation, path: string): void => {
+    const newer = writer.get(`
+      SELECT 1 FROM source_files WHERE path = ?1 AND parser_version > ?2
+      UNION ALL
+      SELECT 1 FROM activity_sources WHERE path = ?1 AND parser_version > ?2
+      LIMIT 1
+    `, path, parserVersion)
+    if (newer) throw new UnsupportedLocalIndexSchemaError()
+  }
+
   const assertActive = (): void => {
     if (options.signal?.aborted || options.canCommit?.() === false) {
       throw new ProjectionGenerationCancelledError()
@@ -784,6 +798,7 @@ export function createSessionProjector(options: SessionProjectorOptions): Sessio
     try {
       options.database.transaction(writer => {
         assertActive()
+        assertWritableProjection(writer, path)
         writer.run(`
           UPDATE source_files
           SET state = 'degraded', last_error_code = ?, updated_at_ms = ?
@@ -823,6 +838,7 @@ export function createSessionProjector(options: SessionProjectorOptions): Sessio
     options.database.transaction(writer => {
       assertActive()
       assertCommitSnapshot()
+      assertWritableProjection(writer, bundle.candidate.path)
       writer.run(`
         INSERT INTO source_files (
           path, kind, size_bytes, mtime_ms, file_identity, prefix_hash,
@@ -1281,6 +1297,7 @@ export function createSessionProjector(options: SessionProjectorOptions): Sessio
           if (!snapshotMatchesFingerprint(snapshot, built.fingerprint)) {
             throw new SourceChangedDuringCommitError()
           }
+          assertWritableProjection(writer, candidate.path)
           writeActivityProjection(writer, {
             path: candidate.path,
             parentSessionId: candidate.sessionId,
@@ -1350,6 +1367,7 @@ export function createSessionProjector(options: SessionProjectorOptions): Sessio
         options.database.transaction(writer => {
           assertActive()
           assertCommitMissing()
+          assertWritableProjection(writer, path)
           writer.run('DELETE FROM activity_sources WHERE path = ?', path)
           assertCommitMissing()
           assertActive()
@@ -1396,6 +1414,7 @@ export function createSessionProjector(options: SessionProjectorOptions): Sessio
         options.database.transaction(writer => {
           assertActive()
           assertCommitMissing()
+          assertWritableProjection(writer, path)
           writer.run('DELETE FROM source_files WHERE path = ?', path)
           writer.run('DELETE FROM activity_sources WHERE path = ?', path)
           writeBackfillState(writer, options.scope, path, resolved, now())

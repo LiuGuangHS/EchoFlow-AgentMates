@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test'
+import { isUserStartedCommand as isQueuedUserPrompt } from '../../types/textInputTypes.js'
 import {
   cleanSuggestionCandidate,
   countSuggestionWords,
@@ -71,6 +72,12 @@ describe('shouldFilterSuggestion', () => {
 })
 
 describe('isUserStartedCommand', () => {
+  test('uses the same human-input gate as the SDK queue', () => {
+    expect(isUserStartedCommand).toBe(isQueuedUserPrompt)
+    expect(isUserStartedCommand({ mode: 'prompt', origin: { kind: 'coordinator' } })).toBe(false)
+    expect(isUserStartedCommand({ mode: 'prompt', origin: { kind: 'task-notification' } })).toBe(false)
+  })
+
   test('only typed prompts count as user-started', () => {
     expect(isUserStartedCommand({ mode: 'prompt' })).toBe(true)
     expect(isUserStartedCommand({ mode: 'prompt', origin: { kind: 'human' } } as never)).toBe(true)

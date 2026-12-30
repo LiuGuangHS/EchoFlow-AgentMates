@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { setBaseUrl } from './client'
-import { sessionsApi } from './sessions'
+import { setApiConnection, setBaseUrl } from './client'
+import { sessionsApi, type CreateSessionRequest } from './sessions'
 
 describe('sessionsApi', () => {
+  const requestId = '11111111-1111-4111-8111-111111111111'
+
   afterEach(() => {
     setBaseUrl('http://127.0.0.1:3456')
     vi.restoreAllMocks()
@@ -30,6 +32,84 @@ describe('sessionsApi', () => {
     ])
   })
 
+  it('keeps legacy create bodies and sends the same launch to recover-create without a recovery flag', async () => {
+    const request = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json({ sessionId: 'existing' }))
+    const launch: CreateSessionRequest = {
+      workDir: '/work',
+      repository: { branch: 'feature/one', worktree: true },
+      agentProfile: 'standard',
+      expertise: { version: 1, ids: ['research'] },
+      permissionMode: 'acceptEdits',
+      requestId,
+    }
+    await sessionsApi.create()
+    await sessionsApi.create('/work')
+    await sessionsApi.create(launch)
+    await expect(sessionsApi.create({ ...launch, recoverOnly: true })).resolves.toEqual({ sessionId: 'existing' })
+    const createUrl = 'http://127.0.0.1:3456/api/sessions'
+    expect(request.mock.calls.map(([url, init]) => [init?.method, url, JSON.parse(String(init?.body))])).toEqual([
+      ['POST', createUrl, {}],
+      ['POST', createUrl, { workDir: '/work' }],
+      ['POST', createUrl, launch],
+      ['POST', createUrl + '/recover-create', launch],
+    ])
+  })
+
+  it.each([undefined, '', '  '])('rejects recover-create with requestId %j before sending a request', async id => {
+    const request = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json({}))
+    await expect(sessionsApi.create({ requestId: id, recoverOnly: true })).rejects.toMatchObject({
+      name: 'ApiError', status: 400, body: { error: 'BAD_REQUEST' },
+    })
+    expect(request).not.toHaveBeenCalled()
+  })
+
+  it.each([401, 403, 404, 405, 409])('preserves recover-create status %i without retrying or creating', async status => {
+    const body = { message: 'Recovery refused' }
+    const request = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json(body, { status }))
+    await expect(sessionsApi.create({ requestId, recoverOnly: true })).rejects.toMatchObject({ status, body })
+    const sessions = request.mock.calls.filter(([url]) => String(url).includes('/api/sessions'))
+    expect(sessions.map(([url, init]) => [init?.method, url])).toEqual([
+      ['POST', 'http://127.0.0.1:3456/api/sessions/recover-create'],
+    ])
+  })
+
+  it.each([{}, { sessionId: '  ' }, { sessionId: 1 }])('rejects an unconfirmed creation receipt %j without replay', async body => {
+    const request = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json(body))
+    await expect(sessionsApi.create({ requestId })).rejects.toThrow()
+    await expect(sessionsApi.create({ requestId, recoverOnly: true })).rejects.toThrow()
+    expect(request.mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual([
+      '/api/sessions', '/api/sessions/recover-create',
+    ])
+  })
+
+  it.each([200, 204])('rejects an empty %i response for a first create and a subsequent recovery', async status => {
+    const request = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(null, { status }))
+    await expect(sessionsApi.create({ requestId })).rejects.toThrow()
+    await expect(sessionsApi.create({ requestId, recoverOnly: true })).rejects.toThrow()
+    const writes = request.mock.calls.filter(([url]) => String(url).includes('/api/sessions'))
+    expect(writes.map(([url]) => new URL(String(url)).pathname)).toEqual([
+      '/api/sessions', '/api/sessions/recover-create',
+    ])
+  })
+
+  it.each([200, 409])('aborts a late %i recovery receipt after reauthorization at the same address', async status => {
+    let complete!: (response: Response) => void
+    const delayed = new Promise<Response>(resolve => { complete = resolve })
+    const request = vi.spyOn(globalThis, 'fetch').mockReturnValueOnce(delayed)
+    const url = 'http://127.0.0.1:3456'
+    try {
+      setApiConnection(url, 'fixture-a')
+      const pending = sessionsApi.create({ requestId, recoverOnly: true })
+      setApiConnection(url, 'fixture-b')
+      complete(Response.json({ sessionId: 'previous' }, { status }))
+      await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+      expect(request).toHaveBeenCalledOnce()
+      expect(request.mock.calls[0]![1]?.signal?.aborted).toBe(true)
+    } finally {
+      setApiConnection(url, null)
+    }
+  })
+
   it.each([401, 403, 404, 405, 409])('never falls back to an explicit delete on a %i placeholder response', async status => {
     const request = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json({}, { status }))
     await expect(sessionsApi.discardPlaceholder('placeholder')).rejects.toMatchObject({ status })
@@ -37,6 +117,20 @@ describe('sessionsApi', () => {
     expect(sessions.map(([url, init]) => [init?.method, url])).toEqual([
       ['POST', 'http://127.0.0.1:3456/api/sessions/placeholder/discard-placeholder'],
     ])
+  })
+
+  it('requests the attention scope and treats old hosts as coarse live activity', async () => {
+    const signal = new AbortController().signal
+    const legacy = { sessions: [{ id: 's', activityState: 'waiting' }] }
+    const fetchMock = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(Response.json(legacy))
+      .mockResolvedValueOnce(Response.json({ ...legacy, scope: 'attention', version: 2 }))
+    expect(await sessionsApi.getAttention(signal)).toEqual({
+      version: 1, scope: 'attention', complete: false,
+      sessions: [{ ...legacy.sessions[0], complete: false, decisions: [] }],
+    })
+    expect(fetchMock.mock.calls[0]?.[0]).toBe('http://127.0.0.1:3456/api/sessions/live-status?scope=attention')
+    await expect(sessionsApi.getAttention(signal)).rejects.toThrow()
   })
 
   it('queries archived sessions separately and changes archive state without deleting history', async () => {
@@ -175,12 +269,13 @@ describe('sessionsApi', () => {
     }
   })
 
-  it.each(['create', 'branch', 'preview', 'rewind'])('drops a late %s result after switching hosts and back', async operation => {
+  it.each(['create', 'recover-create', 'branch', 'preview', 'rewind'])('drops a late %s result after switching hosts and back', async operation => {
     let complete!: (response: Response) => void
     const delayed = new Promise<Response>(resolve => { complete = resolve })
     const request = vi.spyOn(globalThis, 'fetch').mockReturnValueOnce(delayed)
     const run = () => {
       if (operation === 'create') return sessionsApi.create('/work')
+      if (operation === 'recover-create') return sessionsApi.create({ requestId, recoverOnly: true })
       if (operation === 'branch') return sessionsApi.branch('same-session', { targetMessageId: 'question' })
       return sessionsApi.rewind('same-session', { targetUserMessageId: 'question', dryRun: operation === 'preview' })
     }

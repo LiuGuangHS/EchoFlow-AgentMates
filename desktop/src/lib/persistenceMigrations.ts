@@ -159,7 +159,7 @@ export function readTabLayoutPreference(storage: Pick<Storage, 'getItem'>) {
   }
 }
 
-function migrateTabs(storage: StorageLike, report: DesktopMigrationReport): void {
+function migrateTabs(storage: StorageLike, report: DesktopMigrationReport, phoneWorkspace: boolean): void {
   const raw = storage.getItem(TAB_STORAGE_KEY)
   if (raw === null) return
   const parsed = parseSessionPreference(raw, TAB_STORAGE_KEY, () => readFirstLegacy(storage, TAB_STORAGE_KEY) !== null)
@@ -196,12 +196,15 @@ function migrateTabs(storage: StorageLike, report: DesktopMigrationReport): void
   const normalizedActive = activeType
     ? PERSISTED_SPECIAL_TAB_IDS[activeType]
     : activeTracedSessionId ?? (isRecord(parsed) ? parsed.activeTabId : null)
+  // A phone can keep tabs open behind Home. Legacy arrays never recorded that choice.
+  const explicitHome = phoneWorkspace && isRecord(parsed) && parsed.activeTabId === null
+  const fallback = explicitHome ? null : openTabs[0]?.sessionId ?? null
   const activeTabId =
     isRecord(parsed) &&
     typeof normalizedActive === 'string' &&
     openTabs.some((tab) => tab.sessionId === normalizedActive)
       ? normalizedActive
-      : (openTabs[0]?.sessionId ?? null)
+      : fallback
 
   const layout = isRecord(parsed) ? parsed : {}
   const hasExtensions = Object.keys(layout).some(key => key !== 'openTabs' && key !== 'activeTabId')
@@ -426,7 +429,10 @@ export function migrateLegacySidebarWidth(storage: Pick<Storage, 'getItem' | 'se
   })
 }
 
-export function runDesktopPersistenceMigrations(storage: StorageLike | null = getDefaultStorage()): DesktopMigrationReport {
+export function runDesktopPersistenceMigrations(
+  storage: StorageLike | null = getDefaultStorage(),
+  { phoneWorkspace = false } = {},
+): DesktopMigrationReport {
   const report: DesktopMigrationReport = {
     status: 'blocked', migratedKeys: [], unchangedKeys: [], unsupportedKeys: [], failedKeys: [], blockedKeys: [],
   }
@@ -453,7 +459,7 @@ export function runDesktopPersistenceMigrations(storage: StorageLike | null = ge
       if (copyLegacyPreference(storage, targetKey, () => readLegacySessionPreference(storage, targetKey))) {
         report.migratedKeys.push(targetKey)
       }
-      if (targetKey === TAB_STORAGE_KEY) migrateTabs(storage, report)
+      if (targetKey === TAB_STORAGE_KEY) migrateTabs(storage, report, phoneWorkspace)
       else migrateSessionRuntime(storage, report)
     })
   }

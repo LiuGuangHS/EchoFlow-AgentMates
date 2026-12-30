@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import '@testing-library/jest-dom'
 import { api } from '@/api/client'
@@ -8,6 +8,7 @@ import { useThemeStore } from '@/stores/themeStore'
 import { useSideChatStore } from '@/stores/sideChatStore'
 import { createElectronHost } from '@/lib/desktopHost/electronHost'
 import * as phone from '@/lib/phoneWorkspace'
+import type { WorkspaceEvent, WorkspaceRequest } from '../../../../src/shared/phoneWorkspace'
 import { ELECTRON_IPC_CHANNELS } from '../../../electron/ipc/channels'
 import { useUIStore } from '@/stores/uiStore'
 import { THEME_PREFERENCES_STORAGE_KEY } from '@/theme/systemAppearance'
@@ -36,6 +37,25 @@ function page(hostId = 'local') {
 const button = (name: string) => screen.getByRole('button', { name })
 const click = (name: string) => fireEvent.click(button(name))
 
+async function startPhone(fileExport?: boolean) {
+  const requests: WorkspaceRequest[] = []
+  const workspace = new phone.PhoneWorkspace({ postMessage: data => requests.push(JSON.parse(data)) })
+  const receive = (event: WorkspaceEvent) => window.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(event) }))
+  const ready = workspace.start()
+  onTestFinished(() => { window.dispatchEvent(new Event('pagehide')) })
+  expect(requests.shift()).toEqual({ type: 'hello' })
+  receive({ type: 'welcome', name: 'Desk', remote: true, fileExport })
+  await ready
+  const current = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+  const saveExport = vi.spyOn(workspace, 'saveExport')
+  const reply = async (id: number, status: number) => {
+    await waitFor(() => expect(requests).toHaveLength(id))
+    expect(requests[id - 1]).toMatchObject({ type: 'saveExport', id, name: 'Quiet ocean.echoflow-skin.zip' })
+    await act(async () => { receive({ type: 'response', id, status }) })
+  }
+  return { requests, current, saveExport, reply }
+}
+
 beforeEach(() => {
   vi.spyOn(api, 'get').mockResolvedValue(initial)
   vi.spyOn(api, 'post').mockResolvedValue(saved)
@@ -56,6 +76,87 @@ afterEach(() => {
 })
 
 describe('theme settings with the desktop runtime', () => {
+  it.each(['browser', 'desktop'])('downloads the theme ZIP in the %s', async platform => {
+    if (platform === 'desktop') vi.stubGlobal('desktopHost', createElectronHost({ invoke: vi.fn(), subscribe: vi.fn() }))
+    vi.mocked(api.get).mockResolvedValueOnce(saved)
+    const downloads: string[] = []
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+      downloads.push(this.download)
+    })
+    vi.stubGlobal('URL', class extends URL {
+      static createObjectURL = () => 'blob:theme'
+      static revokeObjectURL = vi.fn()
+    })
+    render(page())
+    await screen.findByText('Quiet ocean')
+    vi.useFakeTimers()
+    try {
+      await act(async () => { click('settings.themes.export') })
+      expect(downloads).toEqual(['Quiet ocean.echoflow-skin.zip'])
+      vi.advanceTimersByTime(1000)
+      expect(URL.revokeObjectURL).toHaveBeenCalledExactlyOnceWith('blob:theme')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps the browser export error and retry action in the theme library', async () => {
+    vi.mocked(api.get).mockResolvedValue(saved)
+    vi.stubGlobal('URL', class extends URL {
+      static createObjectURL(): string { throw new Error('Download unavailable') }
+    })
+    const toast = vi.spyOn(useUIStore.getState(), 'addToast').mockImplementation(() => {})
+    render(page())
+    await screen.findByText('Quiet ocean')
+    click('settings.themes.export')
+    expect(await screen.findByRole('alert')).toHaveTextContent('settings.themes.unavailable')
+    click('common.retry')
+    await waitFor(() => expect(screen.queryByRole('alert')).toBeNull())
+    expect(api.get).toHaveBeenCalledTimes(2)
+    expect(toast).not.toHaveBeenCalled()
+  })
+
+  it('disables only theme export when the paired phone omits fileExport', async () => {
+    const { requests, saveExport } = await startPhone()
+    const clickLink = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+    vi.mocked(api.get).mockResolvedValueOnce(saved)
+    render(page())
+    await screen.findByText('Quiet ocean')
+    expect(button('settings.memory.edit')).toBeEnabled()
+    expect(button('settings.themes.export')).toBeDisabled()
+    click('settings.themes.export')
+    expect(saveExport).not.toHaveBeenCalled()
+    expect(requests).toEqual([])
+    expect(clickLink).not.toHaveBeenCalled()
+  })
+
+  it('reports phone theme export receipts, keeps cancellation quiet and discards a replaced host', async () => {
+    const { current, saveExport, reply } = await startPhone(true)
+    const toast = vi.spyOn(useUIStore.getState(), 'addToast').mockImplementation(() => {})
+    const clickLink = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+    vi.mocked(api.get).mockResolvedValueOnce(saved)
+    render(page())
+    await screen.findByText('Quiet ocean')
+    expect(button('settings.themes.export')).toBeEnabled()
+    click('settings.themes.export')
+    await reply(1, 204)
+    expect(saveExport).toHaveBeenCalledExactlyOnceWith(
+      'Quiet ocean.echoflow-skin.zip', expect.objectContaining({ type: 'application/zip' }),
+    )
+    expect(toast).not.toHaveBeenCalled()
+    click('settings.themes.export')
+    await reply(2, 500)
+    expect(toast).toHaveBeenCalledExactlyOnceWith({ type: 'error', message: 'common.fileSaveFailed' })
+    click('settings.themes.export')
+    await reply(3, 200)
+    expect(toast).toHaveBeenNthCalledWith(2, { type: 'success', message: 'common.fileSaved' })
+    click('settings.themes.export')
+    current.mockReturnValue(new phone.PhoneWorkspace({ postMessage: vi.fn() }))
+    await reply(4, 200)
+    expect(toast).toHaveBeenCalledTimes(2)
+    expect(clickLink).not.toHaveBeenCalled()
+  })
+
   it.each([true, false])('keeps manual theme editing and hides the studio on a phone (local=%s)', async local => {
     const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
     if (local) workspace.projectRoot = '/app/project'

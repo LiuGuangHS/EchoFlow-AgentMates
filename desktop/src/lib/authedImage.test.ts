@@ -7,15 +7,79 @@ vi.mock('../api/client', () => ({
   getBaseUrl: () => 'http://127.0.0.1:3456',
 }))
 
-import { attachAuthedImageFallback, fetchServerImageBlobUrl } from './authedImage'
+import { attachAuthedImageFallback, canFetchOriginalImage, fetchServerImageBlob, fetchServerImageBlobUrl } from './authedImage'
+import * as phone from './phoneWorkspace'
 
 beforeEach(() => {
   apiGetBlob.mockReset().mockResolvedValue(new Blob(['png'], { type: 'image/png' }))
-  Object.defineProperty(URL, 'createObjectURL', { value: vi.fn(() => 'blob:http://localhost/x'), configurable: true, writable: true })
+  vi.stubGlobal('URL', class extends URL {
+    static createObjectURL = vi.fn(() => 'blob:http://localhost/x')
+    static revokeObjectURL = vi.fn()
+  })
 })
 
 afterEach(() => {
-  Reflect.deleteProperty(URL, 'createObjectURL')
+  vi.restoreAllMocks()
+  vi.unstubAllGlobals()
+})
+
+describe('phone workspace image bytes', () => {
+  const session = '159eed03-87d3-444a-9c26-2c5672b0bb12'
+  const root = '/api/sessions/' + session
+
+  beforeEach(() => {
+    vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(new phone.PhoneWorkspace({ postMessage: vi.fn() }))
+  })
+
+  it('loads session previews through the image bridge and requests the original only for export', async () => {
+    const src = 'http://127.0.0.1:3456/preview-fs/' + session + '//tmp/50%25%20a%2Bb.png'
+    const image = new Blob(['original'], { type: 'image/png' })
+    const path = root + '/media-image?path=%2Ftmp%2F50%25+a%2Bb.png'
+    await fetchServerImageBlobUrl(src)
+    expect(apiGetBlob).toHaveBeenLastCalledWith(path)
+    apiGetBlob.mockResolvedValueOnce(image)
+    await expect(fetchServerImageBlob(src, { original: true })).resolves.toBe(image)
+    expect(apiGetBlob).toHaveBeenLastCalledWith(path + '&variant=full')
+    expect(URL.createObjectURL).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([
+    ['/preview-fs/' + session + '/out/plot.png', '/media-image?path=out%2Fplot.png&variant=full'],
+    [root + '/media-image?path=out%2Fplot.png&variant=thumb', '/media-image?path=out%2Fplot.png&variant=full'],
+    [root + '/tool-images/tool_1/0?variant=thumb', '/tool-images/tool_1/0?variant=full'],
+  ])('requests full pixels for %s', async (src, expected) => {
+    await fetchServerImageBlob(src, { original: true })
+    expect(apiGetBlob).toHaveBeenCalledWith(root + expected)
+  })
+
+  it.each([
+    'blob:http://127.0.0.1:3456/example',
+    'https://example.com/preview-fs/' + session + '/out.png',
+    '/api/filesystem/file?path=unscoped.png',
+    '/preview-fs/not-a-session/out.png',
+    '/preview-fs/' + session + '/other.png%23shot.png',
+    root + '/media-image?path=other.png%3Fshot.png',
+    '/preview-fs/' + session + '/out.svg',
+    root + '/media-image?path=good.png&path=other.png',
+    root + '/media-image?path=https%3A%2F%2Fimages.example.test%2Fimage.png',
+    root + '/media-image?path=..%2Fimage.png',
+    root + '/tool-images/tool_1/0?token=fixture',
+    'http://user@127.0.0.1:3456' + root + '/tool-images/tool_1/0',
+    '/preview-fs/' + session + '/%ZZ.png',
+    '/preview-fs/not-a-session/%2e%2e/' + session + '/other.png',
+    root + '/media-image?path=missing%ZZ.png',
+  ])('keeps unsupported originals off the bridge (%s)', async (src) => {
+    expect(canFetchOriginalImage(src)).toBe(false)
+    await expect(fetchServerImageBlob(src, { original: true })).rejects.toThrow()
+    expect(apiGetBlob).not.toHaveBeenCalled()
+  })
+
+  it.each([root + '/messages', '/api/filesystem/file?path=a.png', root + '/media-image?path=one.png&url=other.png'])(
+    'rejects non-image transport requests even on a preview retry (%s)', async src => {
+      await expect(fetchServerImageBlobUrl(src, true)).rejects.toThrow()
+      expect(apiGetBlob).not.toHaveBeenCalled()
+    },
+  )
 })
 
 describe('fetchServerImageBlobUrl', () => {
@@ -65,10 +129,6 @@ describe('attachAuthedImageFallback', () => {
     const detach = attachAuthedImageFallback(container)
     return { container, image: container.querySelector('img')!, detach }
   }
-
-  beforeEach(() => {
-    Object.defineProperty(URL, 'revokeObjectURL', { value: vi.fn(), configurable: true, writable: true })
-  })
 
   it('swaps a refused local image for an authenticated copy', async () => {
     const { image, detach } = mount(localSrc)

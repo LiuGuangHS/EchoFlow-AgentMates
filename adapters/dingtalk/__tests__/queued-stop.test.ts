@@ -3,13 +3,14 @@ import { EventEmitter } from 'node:events'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { DWClient, TOPIC_ROBOT } from 'dingtalk-stream'
+import { DWClient, TOPIC_CARD, TOPIC_ROBOT } from 'dingtalk-stream'
 import * as sockets from 'ws'
 import { createSandboxedTestEnvironment } from '../../../scripts/pr/test-environment.js'
-import { testQueuedStops, user } from '../../common/__tests__/queued-stop-fixture.js'
+import { testQueuedPermission, testQueuedStops, user } from '../../common/__tests__/queued-stop-fixture.js'
 import * as migration from '../../common/migration-lifecycle.js'
 import { SessionStore } from '../../common/session-store.js'
 
+type StreamListener = Parameters<DWClient['registerCallbackListener']>[1]
 const webhook = 'https://webhook.fixture.invalid/send'
 const dingTalk = {
   platform: 'dingtalk', chatId: 'dingtalk:dm:' + user, stopAlias: '停止',
@@ -22,29 +23,103 @@ const dingTalk = {
       return Response.json({ errcode: 0 })
     }
   },
-  async start({ root, spies }) {
-    let robot!: Parameters<DWClient['registerCallbackListener']>[1]
+  async start({ root, spies }, listeners: Record<string, StreamListener> = {}) {
     spies.push(
       spyOn(DWClient.prototype, 'connect').mockResolvedValue(undefined),
       spyOn(DWClient.prototype, 'disconnect').mockImplementation(() => {}),
       spyOn(DWClient.prototype, 'socketCallBackResponse').mockImplementation(() => {}),
       spyOn(DWClient.prototype, 'registerCallbackListener').mockImplementation(function (this: DWClient, topic, cb) {
-        if (topic === TOPIC_ROBOT) robot = cb
+        listeners[topic] = cb
         return this
       }),
     )
     const runtime: typeof import('../runtime.js') = await import(`../runtime.ts?stop=${encodeURIComponent(root)}`)
     runtime.startDingTalkAdapter()
-    return (text, id) => robot({
+    return (text, id) => listeners[TOPIC_ROBOT]!({
       headers: { messageId: String(id) },
       data: JSON.stringify({
         conversationType: '1', msgId: String(id), senderStaffId: user, sessionWebhook: webhook, text: { content: text },
       }),
-    } as Parameters<typeof robot>[0])
+    } as Parameters<StreamListener>[0])
   },
 } satisfies Parameters<typeof testQueuedStops>[0]
 
 testQueuedStops(dingTalk)
+
+const request = { type: 'permission_request', toolName: 'Bash', input: { command: 'ls' } }
+
+testQueuedPermission(dingTalk, 'ignores a premature /always and its redelivery, then denies the new request once', async ({
+  queueReplies, send, frames, notices,
+}) => {
+  await queueReplies([['/always req-late', 2]], [
+    { ...request, requestId: 'req-late', requestInstanceId: 'late' },
+  ])
+
+  expect(frames).toEqual([])
+  expect(notices.at(-1)).toBe('未找到待确认的权限请求：req-late')
+  await send('/always req-late', 2)
+  expect(frames).toEqual([])
+  await send('拒绝', 3)
+  await send('1', 4)
+  expect(notices.at(-1)).toContain('请勿重复提交')
+  expect(frames).toEqual([
+    { type: 'permission_response', requestId: 'req-late', requestInstanceId: 'late', allowed: false },
+  ])
+})
+
+const cardListeners: Record<string, StreamListener> = {}
+const cards: Array<{ outTrackId: string; alwaysValue: string; denyValue: string }> = []
+testQueuedPermission({
+  ...dingTalk,
+  env: { ...dingTalk.env, DINGTALK_PERMISSION_CARD_TEMPLATE_ID: 'fixture.schema' },
+  start(fixture) {
+    cards.length = 0
+    return dingTalk.start(fixture, cardListeners)
+  },
+  fetch(url, init, notices) {
+    if (url.pathname === '/v1.0/card/instances' && init?.method === 'POST') {
+      const { outTrackId, cardData } = JSON.parse(String(init.body))
+      const { alwaysValue, denyValue } = cardData.cardParamMap
+      cards.push({ outTrackId, alwaysValue, denyValue })
+      return Response.json({})
+    }
+    if (url.pathname === '/v1.0/card/instances/deliver') return Response.json({})
+    return dingTalk.fetch(url, init, notices)
+  },
+}, 'rejects queued replies and expired card actions after a snapshot leaves only the new request', async ({
+  receive, queueReplies, send, frames, notices,
+}) => {
+  await receive({ ...request, requestId: 'req-old', requestInstanceId: 'expired' })
+  await queueReplies([['1', 2], ['/always req-new', 3]], [
+    { ...request, requestId: 'req-new', requestInstanceId: 'current' },
+    { type: 'permission_requests_snapshot', toolRequestIds: ['req-new'], turnActive: true },
+  ])
+
+  expect(frames).toEqual([])
+  expect(notices.slice(-2)).toEqual(['未找到待确认的权限请求：req-old', '未找到待确认的权限请求：req-new'])
+  expect(cards.map(card => [card.outTrackId, JSON.parse(card.alwaysValue).requestId])).toEqual([
+    ['permission_expired', 'req-old'], ['permission_current', 'req-new'],
+  ])
+  const [old, current] = cards
+  const press = (id: number, outTrackId: string, value: string, userId = user) => cardListeners[TOPIC_CARD]!({
+    headers: { messageId: String(id) },
+    data: JSON.stringify({
+      type: 'actionCallback', userId, outTrackId,
+      content: JSON.stringify({ cardPrivateData: { params: { value } } }),
+    }),
+  } as Parameters<StreamListener>[0])
+  await press(4, old.outTrackId, old.alwaysValue)
+  await press(5, old.outTrackId, current.alwaysValue)
+  await press(6, current.outTrackId, current.alwaysValue, 'other-user')
+  expect(frames).toEqual([])
+  await press(7, current.outTrackId, current.denyValue)
+  expect(notices.at(-1)).toContain('权限响应已发送')
+  await send('1', 8)
+  expect(notices.at(-1)).toContain('请勿重复提交')
+  expect(frames).toEqual([
+    { type: 'permission_response', requestId: 'req-new', requestInstanceId: 'current', allowed: false },
+  ])
+})
 
 test.each(['during connect', 'before /clear'])(
   'DingTalk blocks delivery when the same session ID switches projects %s',

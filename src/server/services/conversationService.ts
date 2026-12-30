@@ -1,4 +1,5 @@
 import { imageUpload, isInlineImageAttachment, uploadName } from '../../shared/attachmentReferences.js'
+import { parseExpertiseSelection, type ExpertiseSelection } from '../../shared/expertise.js'
 import { readRuntimeModes, supportsClaudeFast, type RuntimeModes } from '../../shared/runtimeModes.js'
 import { sanitizeRetryDiagnosticText } from '../../services/api/errorUtils.js'
 import {
@@ -83,7 +84,7 @@ import { getEchoFlowConfigDir, getEchoFlowInternalDir } from './echoFlowConfigRo
 import { resolveRelocatedAttachmentPath } from '../../utils/storageRelocations.js'
 import { findCanonicalGitRoot } from '../../utils/git.js'
 import { sanitizePath } from '../../utils/path.js'
-import { isProviderManagedEnvVar } from '../../utils/managedEnvConstants.js'
+import { isProviderManagedEnvVar, PROVIDER_CLIENT_IDENTITY_ENV_KEY } from '../../utils/managedEnvConstants.js'
 import { getProcessEnvWithTerminalShellEnvironment } from '../../utils/terminalShellEnvironment.js'
 import { attributionHeaderEnvForModel } from './attributionHeaderPolicy.js'
 import {
@@ -209,6 +210,7 @@ export type ScheduledTaskProcess = {
 type SendMessageOptions = {
   browserSessions?: BrowserSessions
   ultracode?: boolean
+  expertise?: ExpertiseSelection
   canSend?: () => boolean
   /** The caller retains durable mail until the SDK accepts the frame. */
   requireConnected?: boolean
@@ -555,19 +557,19 @@ export class ConversationService {
     }
   }
 
-  private retirePermissionRequest(session: SessionProcess, requestId: string): boolean {
+  private retirePermissionRequest(session: SessionProcess, requestId: string): TrackedPermissionRequest | undefined {
     const pending = session.pendingPermissionRequests.get(requestId)
-    if (!pending) return false
+    if (!pending) return
     session.pendingPermissionRequests.delete(requestId)
     session.permissionResponseRequestIds ??= new Set()
     session.permissionResponseRequestIds.add(requestId)
     this.clearAutoAnswerWait(pending)
     powerActivityClock.changed()
-    return true
+    return pending
   }
 
-  cancelAutoQuestionAnswer(sessionId: string, requestId: string): void {
-    const owner = this.pendingPermissionOwner(sessionId, requestId)
+  cancelAutoQuestionAnswer(sessionId: string, requestId: string, requestInstanceId?: string): void {
+    const owner = this.pendingPermissionOwner(sessionId, requestId, requestInstanceId)
     if (!owner) return
     const request = owner.session.pendingPermissionRequests.get(requestId)
     if (request?.toolName !== 'AskUserQuestion' || request.autoAnswerCancelled) return
@@ -585,7 +587,11 @@ export class ConversationService {
     request.autoAnswerAbortController = undefined
   }
 
-  private publishAutoQuestionDeadline(sessionId: string, session: SessionProcess, requestId: string, request: TrackedPermissionRequest): void {
+  private publishAutoQuestionDeadline(sessionId: string, session: SessionProcess, requestId: string, request: TrackedPermissionRequest): boolean {
+    const generation = request.autoAnswerGeneration
+    const isCurrent = () => this.sessions.get(sessionId) === session &&
+      session.pendingPermissionRequests.get(requestId) === request && request.autoAnswerGeneration === generation
+    if (!isCurrent()) return false
     const message = {
       type: 'control_request', request_id: requestId,
       request: {
@@ -596,8 +602,11 @@ export class ConversationService {
         auto_answer_deadline: request.autoAnswerDeadline ?? null,
       },
     }
+    // Either listener can synchronously cancel or replace this countdown.
     this.notifyOutputCallbacks(sessionId, session.outputCallbacks, message)
+    if (!isCurrent()) return false
     this.notifyWorkerLead(session, message)
+    return isCurrent()
   }
 
   private notifyWorkerLead(session: SessionProcess, message: unknown): void {
@@ -640,8 +649,7 @@ export class ConversationService {
       request.autoAnswerDeadline = settings.enabled
         ? request.autoAnswerCreatedAt + settings.timeoutMinutes * 60_000
         : null
-      this.publishAutoQuestionDeadline(sessionId, session, requestId, request)
-      if (request.autoAnswerDeadline === null) return
+      if (!this.publishAutoQuestionDeadline(sessionId, session, requestId, request) || request.autoAnswerDeadline === null) return
       const remainingMs = Math.max(0, request.autoAnswerDeadline - Date.now())
       console.info(`[ConversationService] Automatic answer scheduled: session=${sessionId} request=${requestId} remainingMs=${remainingMs}`)
       request.autoAnswerTimer = setTimeout(() => {
@@ -717,7 +725,7 @@ export class ConversationService {
         session.pendingPermissionRequests.get(requestId) !== request) return
 
       const metadata = request.input.metadata
-      const resolved = this.sendOwnedPermissionResponse(sessionId, requestId, true, undefined, {
+      const resolved = this.sendOwnedPermissionResponse({ sessionId, session }, requestId, true, undefined, {
         ...request.input,
         answers,
         metadata: {
@@ -730,6 +738,7 @@ export class ConversationService {
       session.autoResolvedRequestIds.add(requestId)
       const receipt = {
         type: 'control_response',
+        ...(request.requestInstanceId && { request_instance_id: request.requestInstanceId }),
         response: { request_id: requestId, response: { behavior: 'allow' } },
       }
       this.notifyOutputCallbacks(sessionId, session.outputCallbacks, receipt)
@@ -1390,6 +1399,11 @@ export class ConversationService {
     return this.sessions.get(sessionId)?.initMessage ?? null
   }
 
+  supportsExpertise(sessionId: string): boolean {
+    const session = this.sessions.get(sessionId)
+    return session?.cliRuntime?.cliRuntimeId === 'bundled' && !session.lean && !session.teamWorker && !isMobileSidecar()
+  }
+
   async sendMessage(
     sessionId: string,
     content: string,
@@ -1398,6 +1412,10 @@ export class ConversationService {
   ): Promise<boolean> {
     const session = this.sessions.get(sessionId)
     if (!session || migrationMaintenance.isActive) return false
+    const expertise = parseExpertiseSelection(options?.expertise)
+    if (options?.expertise !== undefined && (!expertise || options.synthetic || !this.supportsExpertise(sessionId))) {
+      throw new ApiError(409, 'Expertise requires the bundled standard CLI.', 'EXPERTISE_UNAVAILABLE')
+    }
     sessionService.claimPlaceholder(sessionId)
     const userContent = await this.buildUserContent(content, sessionId, attachments)
     // A migration or process replacement can start while attachments are written.
@@ -1453,6 +1471,7 @@ export class ConversationService {
       session_id: '',
       ...(options?.synthetic ? { isSynthetic: true } : {}),
       ...(options?.ultracode === true && !options.synthetic ? { ultracode: true } : {}),
+      ...(expertise && { expertise }),
     })
     if (sent && !options?.synthetic && this.sessions.get(sessionId) === session) {
       if (session.browser && options?.messageUuid && options.browserSessions === session.browser.sessions) {
@@ -1561,18 +1580,19 @@ export class ConversationService {
     permissionUpdates?: unknown[],
     automaticQuestionAnswer = false,
     contentBlocks?: UserContentBlock[],
+    requestInstanceId?: string,
   ): boolean {
     // Legacy direct responses may carry explicit permission updates without a
     // tracked prompt. A retired or ambiguous worker ID must never fall through.
-    const owner = this.pendingPermissionOwner(sessionId, requestId, true)
+    const owner = this.pendingPermissionOwner(sessionId, requestId, requestInstanceId, true)
     if (!owner) return false
-    return this.sendOwnedPermissionResponse(owner.sessionId, requestId, allowed, rule, updatedInput,
+    return this.sendOwnedPermissionResponse(owner, requestId, allowed, rule, updatedInput,
       denyMessage, permissionUpdates, automaticQuestionAnswer, contentBlocks)
   }
 
   // Stop and the automatic timer already run on the exact SDK owner.
   private sendOwnedPermissionResponse(
-    sessionId: string,
+    { sessionId, session }: { sessionId: string; session: SessionProcess },
     requestId: string,
     allowed: boolean,
     rule?: string,
@@ -1582,8 +1602,7 @@ export class ConversationService {
     automaticQuestionAnswer = false,
     contentBlocks?: UserContentBlock[],
   ): boolean {
-    const session = this.sessions.get(sessionId)
-    if (!session || session.autoResolvedRequestIds?.has(requestId)) return false
+    if (this.sessions.get(sessionId) !== session || session.autoResolvedRequestIds?.has(requestId)) return false
     const pendingRequest = session.pendingPermissionRequests.get(requestId)
     if (session.permissionResponseRequestIds?.has(requestId)) {
       if (pendingRequest) throw new Error('Permission response outcome is uncertain; automatic resubmission is blocked')
@@ -1771,7 +1790,7 @@ export class ConversationService {
   }
 
   // undefined means absent, null means the ID cannot safely identify a holder.
-  private pendingPermissionOwner(sessionId: string, requestId: string, allowUnregistered = false) {
+  private pendingPermissionOwner(sessionId: string, requestId: string, requestInstanceId?: string, allowUnregistered = false) {
     const lead = this.sessions.get(sessionId)
     const local = lead?.pendingPermissionRequests.get(requestId)
     if (local?.ambiguousOnLead && !lead?.teamWorker) return null
@@ -1787,16 +1806,17 @@ export class ConversationService {
         retired = true
       }
     }
-    if (!owner && allowUnregistered && lead) owner = { sessionId, session: lead }
+    if (!owner && allowUnregistered && lead && requestInstanceId === undefined) owner = { sessionId, session: lead }
     if (!owner) return undefined
     if (retired || (owner.session === lead && lead.relayedPermissionIds?.has(requestId))) return null
+    if (requestInstanceId !== undefined &&
+        owner.session.pendingPermissionRequests.get(requestId)?.requestInstanceId !== requestInstanceId) return undefined
     return owner
   }
 
   getPendingPermissionToolName(sessionId: string, requestId: string, requestInstanceId?: string): string | undefined {
-    const pending = this.pendingPermissionOwner(sessionId, requestId)?.session.pendingPermissionRequests.get(requestId)
-    if (requestInstanceId !== undefined && pending?.requestInstanceId !== requestInstanceId) return
-    return pending?.toolName
+    const owner = this.pendingPermissionOwner(sessionId, requestId, requestInstanceId)
+    return owner?.session.pendingPermissionRequests.get(requestId)?.toolName
   }
 
   hasPendingPermissionRequest(sessionId: string, requestId: string): boolean {
@@ -2280,9 +2300,12 @@ export class ConversationService {
 
   getPendingPermissionRequests(sessionId: string, includeInstanceId = false): PendingPermissionRequest[] {
     const session = this.sessions.get(sessionId)
-    if (!session) return []
-
-    return [...session.pendingPermissionRequests.entries(), ...[...this.sessions.values()].filter(child => child.teamWorker?.parentSessionId === sessionId).flatMap(child => [...child.pendingPermissionRequests.entries()])].map(([requestId, request]) => ({
+    const pending = session ? [...session.pendingPermissionRequests] : []
+    // A worker can still own an approval between lead processes.
+    for (const child of this.sessions.values()) {
+      if (child.teamWorker?.parentSessionId === sessionId) pending.push(...child.pendingPermissionRequests)
+    }
+    return pending.map(([requestId, request]) => ({
       requestId,
       ...(includeInstanceId && request.requestInstanceId && { requestInstanceId: request.requestInstanceId }),
       ...(request.agentId ? { agentId: request.agentId } : {}),
@@ -2438,23 +2461,19 @@ export class ConversationService {
         ) {
           this.recoverOfficialOAuthAfter401(sessionId, session)
         }
-        if (
-          msg?.type === 'control_request' &&
-          msg.request?.subtype === 'can_use_tool' &&
-          typeof msg.request_id === 'string' &&
-          session.permissionResponseRequestIds?.has(msg.request_id)
-        ) continue
-        if (
-          msg?.type === 'control_request' &&
-          msg.request?.subtype === 'can_use_tool' &&
-          typeof msg.request_id === 'string' &&
-          options?.canAcceptPermissionRequest?.(msg) === false
-        ) {
-          // Stop may win while a permission request is already queued on the
-          // SDK transport. Reject it at the service boundary so it is neither
-          // persisted as pending nor replayed to a reconnecting renderer.
-          this.sendOwnedPermissionResponse(sessionId, msg.request_id, false)
-          continue
+        const permissionRequest = msg?.type === 'control_request' &&
+          msg.request?.subtype === 'can_use_tool' && typeof msg.request_id === 'string'
+        if (permissionRequest) {
+          if (session.permissionResponseRequestIds?.has(msg.request_id)) continue
+          // The SDK correlation ID can recur. Assign one server instance before
+          // admission, retention and projection to the worker's lead.
+          msg.request.request_instance_id = crypto.randomUUID()
+          if (options?.canAcceptPermissionRequest?.(msg) === false) {
+            // Only the SDK that presented the request can receive this refusal.
+            this.sendOwnedPermissionResponse({ sessionId, session }, msg.request_id, false)
+            continue
+          }
+          if (this.sessions.get(sessionId) !== session) continue
         }
         if (msg?.type === 'control_response') {
           const id = msg.response?.request_id
@@ -2492,15 +2511,9 @@ export class ConversationService {
           session.releaseSideChatInput = undefined
           session.initMessage = msg
         }
-        if (
-          msg?.type === 'control_request' &&
-          msg.request?.subtype === 'can_use_tool' &&
-          typeof msg.request_id === 'string'
-        ) {
+        if (permissionRequest) {
           const request: TrackedPermissionRequest = {
-            // SDK IDs may recur on another process. Only this pending object
-            // and its countdown / reconnect projections share an instance.
-            requestInstanceId: crypto.randomUUID(),
+            requestInstanceId: msg.request.request_instance_id,
             toolName:
               typeof msg.request.tool_name === 'string'
                 ? msg.request.tool_name
@@ -2531,7 +2544,6 @@ export class ConversationService {
             autoAnswerCreatedAt: Date.now(),
           }
           const previous = session.pendingPermissionRequests.get(msg.request_id)
-          this.clearAutoAnswerWait(previous)
           if (previous) request.ambiguousOnLead = previous.ambiguousOnLead
           else this.recordPermissionOwner(sessionId, session, msg.request_id, request)
           // Refresh the input (invalidating old attachments), but a replay of
@@ -2545,8 +2557,10 @@ export class ConversationService {
             msg.request.agent_id = request.agentId
             msg.request.display_name = request.displayName
           }
-          msg.request.request_instance_id = request.requestInstanceId
+          // Abort listeners can synchronously submit the previous decision.
           session.pendingPermissionRequests.set(msg.request_id, request)
+          this.clearAutoAnswerWait(previous)
+          if (this.sessions.get(sessionId) !== session || session.pendingPermissionRequests.get(msg.request_id) !== request) continue
           powerActivityClock.changed()
           void this.scheduleAutoQuestionAnswer(sessionId, session, msg.request_id, request)
           this.notifyWorkerLead(session, msg)
@@ -2554,13 +2568,22 @@ export class ConversationService {
         if (msg?.type === 'control_cancel_request' || msg?.type === 'control_response') {
           const id = msg.type === 'control_response' && typeof msg.response?.request_id === 'string'
             ? msg.response.request_id : msg.request_id
+          // Only the server's pending record can identify the prompt that ended.
+          delete msg.request_instance_id
           if (typeof id === 'string') {
-            if (this.retirePermissionRequest(session, id)) {
+            const retired = this.retirePermissionRequest(session, id)
+            if (retired) {
+              const instance = retired.requestInstanceId
+              if (instance) msg.request_instance_id = instance
               // Only the decision belongs to the lead, never answer text or images.
               const behavior = msg.response?.response?.behavior
-              this.notifyWorkerLead(session, msg.type === 'control_response' && (behavior === 'allow' || behavior === 'deny')
-                ? { type: msg.type, response: { subtype: 'success', request_id: id, response: { behavior } } }
-                : { type: msg.type, request_id: id })
+              this.notifyWorkerLead(session, {
+                type: msg.type,
+                ...(instance && { request_instance_id: instance }),
+                ...(msg.type === 'control_response' && (behavior === 'allow' || behavior === 'deny')
+                  ? { response: { subtype: 'success', request_id: id, response: { behavior } } }
+                  : { request_id: id }),
+              })
             } else if (!session.teamWorker && session.permissionResponseRequestIds?.has(id)) {
               // The lead already announced the decision. Workers still need
               // their own callback to update the team's approval snapshot.
@@ -2717,8 +2740,11 @@ export class ConversationService {
   ): void {
     if (session.teamWorker) {
       for (const requestId of session.pendingPermissionRequests.keys()) {
-        this.retirePermissionRequest(session, requestId)
-        this.notifyWorkerLead(session, { type: 'control_cancel_request', request_id: requestId })
+        const instance = this.retirePermissionRequest(session, requestId)?.requestInstanceId
+        this.notifyWorkerLead(session, {
+          type: 'control_cancel_request', request_id: requestId,
+          ...(instance && { request_instance_id: instance }),
+        })
       }
     }
     const pending = session.pendingControlRequests
@@ -3275,6 +3301,7 @@ export class ConversationService {
       'CLAUDE_CODE_AUTO_COMPACT_WINDOW',
       'CLAUDE_CODE_ATTRIBUTION_HEADER',
       'CLAUDE_CODE_MODEL_CONTEXT_WINDOWS',
+      PROVIDER_CLIENT_IDENTITY_ENV_KEY,
       OPENAI_OAUTH_PROVIDER_ENV_KEY,
       OPENAI_CODEX_OAUTH_FILE_ENV_KEY,
       OPENAI_CODEX_REASONING_EFFORT_ENV_KEY,

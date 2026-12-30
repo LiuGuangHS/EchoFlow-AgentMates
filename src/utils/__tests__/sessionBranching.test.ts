@@ -200,6 +200,48 @@ describe('sessionBranching', () => {
     })
   })
 
+  it.each([false, true])('keeps interleaved tool blocks across an explicit fork (compacted=%p)', async compacted => {
+    const call = (id: string) => ({ type: 'tool_use', id, name: 'Read', input: { file_path: id } })
+    const result = (id: string, parentUuid: string) => ({
+      type: 'user', uuid: 'result-' + id, parentUuid,
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: id }] },
+    })
+    const first = {
+      type: 'assistant', uuid: 'first', parentUuid: 'root',
+      message: { role: 'assistant', id: 'stream', content: [call('a'), call('c')] },
+    }
+    const second = {
+      type: 'assistant', uuid: 'second', parentUuid: 'result-a',
+      message: { role: 'assistant', id: 'stream', content: [call('b')], usage: { input_tokens: 180000 } },
+    }
+    const boundary = {
+      type: 'system', subtype: 'compact_boundary', uuid: 'boundary', parentUuid: null,
+      compactMetadata: { preservedSegment: { headUuid: 'first', tailUuid: 'result-c', anchorUuid: 'summary' } },
+    }
+    await withTranscript([
+      message('root', null), first,
+      { type: 'progress', uuid: 'progress', parentUuid: 'first' },
+      result('a', 'progress'),
+      { ...second, uuid: 'retry', requestId: 'unrelated' },
+      second, result('b', 'second'), result('c', 'first'),
+      ...(compacted ? [boundary, message('summary', 'boundary')] : []),
+      message('target', compacted ? 'summary' : 'result-c', 'assistant'),
+      message('future', 'target'),
+    ], async source => {
+      const child = await createSessionBranch({ ...source, targetMessageId: 'target' })
+      const expected = [
+        ...(compacted ? ['boundary', 'summary'] : ['root']),
+        'first', 'second', 'result-a', 'result-b', 'result-c', 'target',
+      ]
+      expect(child.serializedMessages.map(messageId)).toEqual(expected)
+      const reopened = await loadTranscriptFromFile(child.forkPath)
+      expect(reopened.messages.map(messageId)).toEqual(expected)
+      expect(reopened.messages.find(row => messageId(row) === 'second')).toMatchObject({
+        message: { usage: { input_tokens: compacted ? 0 : 180000 } },
+      })
+    })
+  })
+
   it('keeps an unrelated root with a reused provider message id out of parallel recovery', async () => {
     const reply = (uuid: string, parentUuid: string) => ({
       ...message(uuid, parentUuid, 'assistant'),

@@ -94,6 +94,11 @@ test('explicit desktop requests do not batch with general prompts', () => {
   expect(canBatchWith(ultra, normal)).toBe(false)
   expect(canBatchWith(normal, ultra)).toBe(false)
   expect(canBatchWith(ultra, ultra)).toBe(false)
+  const research = { ...normal, expertise: { version: 1 as const, ids: ['research' as const] } }
+  const writing = { ...normal, expertise: { version: 1 as const, ids: ['writing' as const] } }
+  expect(canBatchWith(research, normal)).toBe(false)
+  expect(canBatchWith(normal, research)).toBe(false)
+  expect(canBatchWith(research, writing)).toBe(false)
   expect(canBatchWith(normal, explicit)).toBe(false)
   expect(canBatchWith(explicit, normal)).toBe(false)
 })

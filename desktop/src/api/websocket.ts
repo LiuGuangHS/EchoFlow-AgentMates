@@ -1,4 +1,4 @@
-import type { ClientMessage, ServerMessage } from '../types/chat'
+import { isClientMessageId, isCliInputRefusal, isStopError, type ClientMessage, type ServerMessage } from '../types/chat'
 import { getPhoneTransport, type SessionSocket } from '../lib/phoneWorkspace'
 import { getAuthToken, getBaseUrl } from './client'
 import { isTouchH5Document } from '../lib/touchH5'
@@ -26,6 +26,7 @@ type Connection = {
   reconnectTimer: ReturnType<typeof setTimeout> | null
   reconnectAttempt: number
   awaitingReconnectSync: boolean
+  checkingReachability: boolean
   supportsTargetedStop: boolean
   supportsTeamStopApproval: boolean
   stopTimeout?: ReturnType<typeof setTimeout>
@@ -37,13 +38,17 @@ type Connection = {
 
 function isValidControlMessage(message: ServerMessage): boolean {
   const ids = (value: unknown) => value === undefined || (Array.isArray(value) && value.every(id => typeof id === 'string' && id.length > 0))
+  if ('requestInstanceId' in message && message.requestInstanceId !== undefined) {
+    if (typeof message.requestInstanceId !== 'string' || !message.requestInstanceId.trim()) return false
+    if (message.type !== 'permission_request' && (message.permissionType !== 'tool' || !message.requestId)) return false
+  }
   switch (message.type) {
     case 'input_turn_start':
     case 'input_turn_snapshot':
       return Array.isArray(message.messageUuids) && ids(message.messageUuids)
     case 'status':
       return message.clientMessageId === undefined || (message.state === 'thinking' &&
-        typeof message.clientMessageId === 'string' && /^[\w-]{1,128}$/.test(message.clientMessageId) &&
+        isClientMessageId(message.clientMessageId) &&
         typeof message.stopTurnId === 'string' && message.stopTurnId.length > 0)
     case 'session_state':
       return (message.turnState === 'running' || message.turnState === 'idle') && ids(message.activeBackgroundTaskIds)
@@ -60,11 +65,8 @@ function isValidControlMessage(message: ServerMessage): boolean {
         (message.permissionType === 'tool' || message.permissionType === 'computer_use') &&
         (message.allowed === undefined || typeof message.allowed === 'boolean')
     case 'error':
+      if (message.clientMessageId !== undefined) return isCliInputRefusal(message)
       return typeof message.message === 'string' && typeof message.code === 'string' &&
-        (message.clientMessageId === undefined || (message.code === 'RUNTIME_BUSY' &&
-          typeof message.clientMessageId === 'string' && /^[\w-]{1,128}$/.test(message.clientMessageId) &&
-          message.guideId === undefined && message.requestId === undefined && message.permissionType === undefined &&
-          message.attachmentAttemptId === undefined)) &&
         (message.requestId === undefined || (typeof message.requestId === 'string' && message.requestId.length > 0 &&
           (message.permissionType === 'tool' || message.permissionType === 'computer_use'))) &&
         (message.approvalOutcome === undefined || (message.requestId !== undefined &&
@@ -102,7 +104,8 @@ class WebSocketManager {
 
   isSynchronized(sessionId: string): boolean {
     const conn = this.connections.get(sessionId)
-    return conn?.state === 'connected' && !conn.awaitingReconnectSync && conn.ws.readyState === WebSocket.OPEN
+    return conn?.state === 'connected' && !conn.awaitingReconnectSync && !conn.checkingReachability &&
+      conn.ws.readyState === WebSocket.OPEN
   }
 
   // Only the socket opened for this click may accept the first turn.
@@ -137,6 +140,11 @@ class WebSocketManager {
     }
   }
 
+  isQueuedInput(sessionId: string, clientMessageId: string): boolean {
+    return this.connections.get(sessionId)?.pendingMessages.some(message =>
+      message.type === 'user_message' && message.clientMessageId === clientMessageId) ?? false
+  }
+
   getConnectedSessionIds(): string[] {
     return [...this.connections.keys()]
   }
@@ -165,6 +173,7 @@ class WebSocketManager {
       reconnectTimer: null,
       reconnectAttempt: existing?.reconnectAttempt ?? 0,
       awaitingReconnectSync: false,
+      checkingReachability: false,
       supportsTargetedStop: false,
       supportsTeamStopApproval: false,
       pingInterval: null,
@@ -213,10 +222,10 @@ class WebSocketManager {
           conn.awaitingReconnectSync = false
         }
         if (msg.type === 'pong') {
+          conn.checkingReachability = false
           this.clearPongTimeout(conn)
         }
-        if (msg.type === 'stop_accepted' ||
-            (msg.type === 'error' && (msg.code === 'STOP_TARGET_CHANGED' || msg.code === 'MIGRATION_IN_PROGRESS'))) {
+        if (msg.type === 'stop_accepted' || (msg.type === 'error' && isStopError(msg))) {
           this.clearStopTimeout(conn)
         }
         for (const handler of conn.handlers) {
@@ -354,35 +363,33 @@ class WebSocketManager {
     for (const handler of conn.stateHandlers) handler(state)
   }
 
+  // After a phone resumes or changes networks, OPEN alone cannot confirm reachability.
+  checkConnections() {
+    for (const [sessionId, conn] of this.connections) {
+      if (conn.ws.readyState !== WebSocket.OPEN) continue
+      conn.checkingReachability = true
+      this.ping(sessionId, conn)
+    }
+  }
+
+  private ping(sessionId: string, conn: Connection) {
+    if (this.connections.get(sessionId) !== conn || conn.ws.readyState !== WebSocket.OPEN || conn.pongTimeout !== null) return
+    try {
+      conn.ws.send(JSON.stringify({ type: 'ping' } satisfies ClientMessage))
+    } catch {
+      conn.ws.close()
+      return
+    }
+    conn.pongTimeout = setTimeout(() => {
+      conn.pongTimeout = null
+      if (this.connections.get(sessionId) === conn && conn.ws.readyState === WebSocket.OPEN) conn.ws.close()
+    }, HEARTBEAT_TIMEOUT_MS)
+  }
+
   private startPingLoop(sessionId: string, conn: Connection) {
     this.stopPingLoopForConnection(conn)
     if (this.connections.get(sessionId) !== conn) return
-    conn.pingInterval = setInterval(() => {
-      if (
-        this.connections.get(sessionId) !== conn ||
-        conn.ws.readyState !== WebSocket.OPEN
-      ) {
-        return
-      }
-
-      try {
-        conn.ws.send(JSON.stringify({ type: 'ping' } satisfies ClientMessage))
-      } catch {
-        conn.ws.close()
-        return
-      }
-
-      this.clearPongTimeout(conn)
-      conn.pongTimeout = setTimeout(() => {
-        conn.pongTimeout = null
-        if (
-          this.connections.get(sessionId) === conn &&
-          conn.ws.readyState === WebSocket.OPEN
-        ) {
-          conn.ws.close()
-        }
-      }, HEARTBEAT_TIMEOUT_MS)
-    }, HEARTBEAT_INTERVAL_MS)
+    conn.pingInterval = setInterval(() => this.ping(sessionId, conn), HEARTBEAT_INTERVAL_MS)
   }
 
   private stopPingLoopForConnection(conn: Connection) {
@@ -450,5 +457,12 @@ export function buildSessionWebSocketUrl(sessionId: string) {
 export const wsManager = new WebSocketManager()
 
 if (import.meta.env?.MODE === 'phone-workspace') {
-  window.addEventListener('pagehide', () => wsManager.disconnectAll(), { once: true, capture: true })
+  const check = () => wsManager.checkConnections()
+  window.addEventListener('phone-foreground', check)
+  window.addEventListener('phone-network-changed', check)
+  window.addEventListener('pagehide', () => {
+    window.removeEventListener('phone-foreground', check)
+    window.removeEventListener('phone-network-changed', check)
+    wsManager.disconnectAll()
+  }, { once: true, capture: true })
 }

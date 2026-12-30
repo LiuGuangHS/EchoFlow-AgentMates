@@ -30,15 +30,38 @@ import { NotificationFallback } from '../core/notificationFallback'
 import { openWorkspaceTarget } from '../ui/navigation'
 import { CURRENT_PUSH_CATEGORIES, LEGACY_PERSISTED_TAGS } from '../../../src/shared/brandCompatibility'
 
+type DutyResultHandler = (hostId: string, sessionId: string, protocol: string) => boolean
+export let openDutyResult: DutyResultHandler | undefined
+
+// Only the mounted Android bridge can take a live URL. An older cleanup must not detach its replacement.
+function bindDutyResult(open: DutyResultHandler) {
+  openDutyResult = open
+  return () => {
+    if (openDutyResult === open) openDutyResult = undefined
+  }
+}
+
 /** System buttons always open the app and revalidate the exact pending request. */
 export function NotificationBridge() {
-  const { registry, ready: loaded, error, recoverAddress, phoneBusy } = useApp()
+  const { registry, ready: loaded, error, recoverAddress, phoneBusy, phoneError, workspaceAvailable, startPhone } = useApp()
   const ready = loaded && !error
   // A registry retry can finish before the saved phone has its verified runtime receipt.
   const restoringPhone = registry.selectedId === phoneId && phoneBusy
   const navigation = useRootNavigationState()
+  // Expo Router 58 wraps the app stack in its __root route.
+  const root = navigation?.routes?.[0]
+  const stack = root?.name === '__root' ? root.state : navigation
+  const routes = stack?.routes
   // A mounted editor can still own the create or first-send receipt after its draft was cleared.
-  const nativeEditor = navigation?.routes?.some(route => route.name === 'new' || route.name === 'chat/[id]')
+  const nativeEditor = routes?.some(route => route.name === 'new' || route.name === 'chat/[id]')
+  const workspaceStack = !stack?.stale && routes?.[0]?.name === 'index' && !nativeEditor &&
+    !routes.some(({ name, params }, index) => (index > 0 && name === 'index') ||
+      name === 'connect' || name === 'hosts' ||
+      (params && 'host' in params && params.host !== registry.selectedId))
+  // Both result sources dismiss to the existing home. Only its current owner can take a tap.
+  const resultHostId = ready && workspaceAvailable && !phoneBusy && !phoneError && navigation?.key && workspaceStack
+    ? registry.hosts.find(host => host.id === registry.selectedId && !host.page)?.id
+    : undefined
   const {
     preferences,
     ready: preferencesReady,
@@ -52,6 +75,16 @@ export function NotificationBridge() {
   const pendingLocation = useRef<Omit<NotificationTarget, 'action'> | null>(null)
   const recovery = useRef(recoverAddress)
   useEffect(() => { recovery.current = recoverAddress }, [recoverAddress])
+  useEffect(() => {
+    if (Platform.OS !== 'android' || !resultHostId || resultHostId === phoneId) return
+    // Android can deliver ACTION_VIEW before AppState resumes. Never queue it across a device change.
+    const appProtocol = startPhone ? 'agentmates-standalone:' : 'codemobile:'
+    return bindDutyResult((hostId, sessionId, protocol) => {
+      if (protocol !== appProtocol) return false
+      if (hostId !== resultHostId || pendingNotificationHost() || pendingLocation.current) return false
+      return openWorkspaceTarget(hostId, { type: 'session', sessionId })
+    })
+  }, [resultHostId, startPhone])
   useEffect(() => {
     if (Platform.OS === 'web' || !ready) return
     let lifetime = new AbortController()
@@ -196,7 +229,7 @@ export function NotificationBridge() {
       if (!navigation?.key) return false
       const notificationTap = queueNotificationApproval(target)
       try {
-        if (preferWorkspace && target.hostId === registry.selectedId &&
+        if (preferWorkspace && target.hostId === resultHostId &&
             openWorkspaceTarget(target.hostId, { type: 'session', sessionId: target.sessionId })) {
           pendingLocation.current = null
           return true
@@ -226,7 +259,8 @@ export function NotificationBridge() {
       const unavailablePhone = data?.hostId === phoneId && !hostIds.has(phoneId)
       if (data?.eventType !== 'host_address') {
         // Only a live body tap may return to the workspace. Explicit buttons stay native.
-        const resultTap = live && !nativeEditor && response.actionIdentifier === Notifications.DEFAULT_ACTION_IDENTIFIER &&
+        const resultTap = live && !pendingNotificationHost() && !pendingLocation.current &&
+          response.actionIdentifier === Notifications.DEFAULT_ACTION_IDENTIFIER && data?.requestInstanceId === undefined &&
           isResultNotification(data, response.notification.request.content.categoryIdentifier)
         routeNotificationResponse(response, {
           ready,
@@ -256,7 +290,7 @@ export function NotificationBridge() {
       active = false
       subscription.remove()
     }
-  }, [registry.hosts, registry.selectedId, ready, restoringPhone, navigation?.key, nativeEditor])
+  }, [registry.hosts, registry.selectedId, ready, restoringPhone, navigation?.key, resultHostId])
   useEffect(() => {
     const currentFallback = fallback.current
     const host = registry.hosts.find((item) => item.id === snapshot?.hostId)

@@ -1,12 +1,14 @@
 import { useTabStore } from '@/stores/tabStore'
-import { fireEvent, render, screen } from '@testing-library/react'
+import { act, fireEvent, render, screen } from '@testing-library/react'
 import '@testing-library/jest-dom'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { ExpertiseSelection } from '../../../../src/shared/expertise'
 
 const openPreviewLink = vi.hoisted(() => vi.fn(() => true))
 vi.mock('../../lib/openPreviewLink', () => ({ openPreviewLink }))
 
 import { UserMessage, type UserMessageEditAction } from './UserMessage'
+import * as clipboard from '../../lib/clipboard'
 import { withAgentTeamRequest } from '../../lib/agentTeamRequest'
 import { useCapabilityCatalogStore } from '../../stores/capabilityCatalogStore'
 import { useSettingsStore } from '../../stores/settingsStore'
@@ -40,8 +42,40 @@ describe('UserMessage', () => {
   })
 
   afterEach(() => {
-    useSettingsStore.setState({ locale: 'en' })
+    act(() => useSettingsStore.setState({ locale: 'en' }))
     openPreviewLink.mockClear().mockReturnValue(true)
+  })
+
+  it('keeps localized expertise outside the selectable prompt, copy action and editor', async () => {
+    useSettingsStore.setState({ locale: 'zh' })
+    const copy = vi.spyOn(clipboard, 'copyTextToClipboard').mockResolvedValue(true)
+    const content = '请检查结果'
+    const expertise: ExpertiseSelection = { version: 1, ids: ['writing', 'data-analysis', 'coding', 'research'] }
+    try {
+      const { container, rerender } = render(<UserMessage content={content} expertise={expertise} />)
+      const label = screen.getByRole('note', { name: '专长' })
+      expect(label.textContent).toBe('专业写作、数据分析、编程、科研')
+      expect(label.title).toBe('专长：专业写作、数据分析、编程、科研')
+      expect(label.className).toContain('select-none')
+      expect(label.className).toContain('max-w-full')
+      expect(label.closest('[data-message-actions]')).toBeNull()
+      expect(bubbleOf(container).textContent).toBe(content)
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: '复制提示词' })) })
+      expect(copy).toHaveBeenCalledWith(content)
+
+      rerender(<UserMessage content={content} expertise={expertise} editAction={makeEditAction({ editing: true })} />)
+      expect(screen.getByRole('textbox').textContent).toBe('A prompt')
+    } finally {
+      copy.mockRestore()
+    }
+  })
+
+  it('distinguishes explicit general expertise from legacy prompts without message metadata', () => {
+    useSettingsStore.setState({ locale: 'en' })
+    const { rerender } = render(<UserMessage content="Review" />)
+    expect(screen.queryByRole('note')).toBeNull()
+    rerender(<UserMessage content="Review" expertise={{ version: 1, ids: [] }} />)
+    expect(screen.getByRole('note', { name: 'Expertise' }).textContent).toBe('General')
   })
 
   it('places edit beside copy and fork in the existing hover and keyboard-focus action row', () => {
@@ -301,8 +335,10 @@ describe('UserMessage capability pills', () => {
   const TEAM_MODEL_CONTENT = withAgentTeamRequest(`${SKILL} 做个落地页`)
 
   afterEach(() => {
-    useSettingsStore.setState({ locale: 'en' })
-    useCapabilityCatalogStore.setState({ entries: {} })
+    act(() => {
+      useSettingsStore.setState({ locale: 'en' })
+      useCapabilityCatalogStore.setState({ entries: {} })
+    })
   })
 
   function pills(container: HTMLElement) {

@@ -897,6 +897,58 @@ describe('Telegram entrypoint session routing', () => {
     }
   })
 
+  it.each(['1', '/allow same', '/always@fixture_bot same'])('keeps queued approval %s bound to the original instance', async input => {
+    const chatId = nextId++
+    const sessionId = await startStream(chatId)
+    const request = { type: 'permission_request', requestId: 'same', requestInstanceId: 'a', toolName: 'Read', input: {} }
+    broadcast(sessionId, request)
+    await eventually(() => expect(texts(chatId).at(-1)).toContain('[same]'))
+
+    const gate = Promise.withResolvers<boolean>()
+    const acquire = spyOn(AdapterHttpClient.prototype, 'acquirePowerActivityLease').mockImplementationOnce(() => gate.promise)
+    const queued = text(chatId, input)
+    try {
+      await eventually(() => expect(acquire).toHaveBeenCalled())
+      broadcast(sessionId, { ...request, requestInstanceId: 'b', toolName: 'Bash' })
+      await eventually(() => expect(texts(chatId).at(-1)).toContain('Bash'))
+    } finally {
+      gate.resolve(false)
+      acquire.mockRestore()
+      await queued
+    }
+    expect(texts(chatId).at(-1)).toContain('未找到待确认的权限请求')
+    await text(chatId, '3')
+    await eventually(() => expect(messages.filter(item => item.sessionId === sessionId && item.message.type === 'permission_response')
+      .map(item => item.message)).toEqual([
+      { type: 'permission_response', requestId: 'same', requestInstanceId: 'b', allowed: false },
+    ]))
+  })
+
+  it('rejects old Telegram buttons when a new approval reuses the request ID', async () => {
+    const chatId = nextId++
+    const sessionId = await startStream(chatId)
+    const requestId = '同'.repeat(16) + 'id'
+    const request = { type: 'permission_request', requestId, toolName: 'Read', input: {}, requestInstanceId: 'a' }
+    broadcast(sessionId, request)
+    await eventually(() => expect(texts(chatId).at(-1)).toContain(`[${requestId}]`))
+    const previous = menuButton(chatId, `permit:${requestId}:always`)
+    expect(Buffer.byteLength(previous)).toBe(64)
+    const oldMessage = menuIds.get(chatId)!
+
+    broadcast(sessionId, { type: 'permission_resolved', permissionType: 'tool', requestId, requestInstanceId: 'a' })
+    broadcast(sessionId, { ...request, requestInstanceId: 'b', toolName: 'Bash' })
+    await eventually(() => expect(texts(chatId).at(-1)).toContain('Bash'))
+    expect(menuButton(chatId, `permit:${requestId}:always`)).toBe(previous)
+    await callback(chatId, previous, 'stale-approval', oldMessage)
+    expect(apiCalls.find(call => call.payload.callback_query_id === 'stale-approval')?.payload.text).toContain('已失效')
+
+    await callback(chatId, menuButton(chatId, `permit:${requestId}:no`))
+    await eventually(() => expect(messages.filter(item => item.sessionId === sessionId && item.message.type === 'permission_response')
+      .map(item => item.message)).toEqual([
+      { type: 'permission_response', requestId, requestInstanceId: 'b', allowed: false },
+    ]))
+  })
+
   it('offers text decisions for scoped runtime approvals that exceed Telegram callback limits', async () => {
     const chatId = nextId++
     const sessionId = `runtime-${chatId}`

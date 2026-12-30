@@ -199,6 +199,282 @@ describe('GlobalSearchModal', () => {
     expect(mockSearch).not.toHaveBeenCalled()
   })
 
+  describe('live choices', () => {
+    const first = makeSession('a', 'First')
+    const second = makeSession('b', 'Second')
+    const last = makeSession('c', 'Last')
+    const newer = '2026-06-02T00:00:00.000Z'
+    const options = () => screen.getAllByRole('option')
+    const input = () => screen.getByRole('searchbox')
+    const key = (key: string) => fireEvent.keyDown(input(), { key })
+    const update = (sessions: SessionListItem[]) => act(() => useSessionStore.setState({ sessions }))
+
+    // 6 activity orders × 3 choices × 4 waiting states × 3 visibility changes.
+    it.each(['abc', 'acb', 'bac', 'bca', 'cab', 'cba'])('keeps Enter on the selected chat after refresh %s', order => {
+      const items = [first, second, last]
+      const refreshed = [...items]
+        .sort((a, b) => order.indexOf(a.id) - order.indexOf(b.id))
+        .map((item, index) => ({ ...item, modifiedAt: `2026-06-0${6 - index}T00:00:00Z` }))
+      const open = vi.mocked(useTabStore.getState().openTab)
+      for (const [index, selected] of items.entries()) {
+        const other = selected === first ? second : first
+        const changes = [
+          { sessions: refreshed, expected: [selected.id] },
+          { sessions: refreshed.filter(item => item.id !== other.id), expected: [selected.id] },
+          { sessions: refreshed.map(item => ({ ...item, archived: item.id === selected.id })), expected: [] },
+        ]
+        for (const waiting of [undefined, ...items]) {
+          const attentionSessionIds = new Set(waiting ? [waiting.id] : [])
+          for (const { sessions, expected } of changes) {
+            update(items)
+            open.mockClear()
+            const close = vi.fn()
+            const view = render(<GlobalSearchModal open onClose={close} />)
+            const field = document.querySelector('input[type="search"]')!
+            for (let n = 0; n < index; n++) fireEvent.keyDown(field, { key: 'ArrowDown' })
+            update(sessions)
+            view.rerender(<GlobalSearchModal open onClose={close} attentionSessionIds={attentionSessionIds} />)
+            fireEvent.keyDown(field, { key: 'Enter' })
+            const context = `selected=${selected.id}, waiting=${waiting?.id}, visible=${sessions.filter(s => !s.archived).map(s => s.id)}`
+            expect(open.mock.calls.map(([id]) => id), context).toEqual(expected)
+            view.unmount()
+          }
+        }
+      }
+    })
+
+    it('opens the chosen session after live activity changes the order and title', () => {
+      update([first, second, last])
+      render(<GlobalSearchModal open onClose={vi.fn()} />)
+      key('ArrowDown')
+      update([{ ...second, title: 'Renamed', modifiedAt: newer }, last, first])
+      key('Enter')
+      expect(useTabStore.getState().openTab).toHaveBeenCalledExactlyOnceWith('b', 'Renamed')
+    })
+
+    it('defaults once when rows arrive and requires a new choice after an archive and restore', () => {
+      const close = vi.fn()
+      render(<GlobalSearchModal open onClose={close} />)
+      update([first, second])
+      expect(input()).toHaveAttribute('aria-activedescendant', options()[0]!.id)
+      update([{ ...first, archived: true }, second])
+      key('Enter')
+      update([first, second])
+      key('Enter')
+      expect(input()).not.toHaveAttribute('aria-activedescendant')
+      expect(screen.queryByRole('option', { selected: true })).toBeNull()
+      expect(close).not.toHaveBeenCalled()
+      expect(useTabStore.getState().openTab).not.toHaveBeenCalled()
+      key('ArrowUp')
+      key('Enter')
+      expect(useTabStore.getState().openTab).toHaveBeenCalledExactlyOnceWith('b', 'Second')
+    })
+
+    it('invalidates an archived choice even if undo runs before the next render', () => {
+      update([first, second])
+      render(<GlobalSearchModal open onClose={vi.fn()} />)
+      act(() => options()[0]!.focus())
+      act(() => {
+        useSessionStore.setState({ sessions: [{ ...first, archived: true }, second] })
+        useSessionStore.setState({ sessions: [first, second] })
+      })
+      key('Enter')
+      expect(useTabStore.getState().openTab).not.toHaveBeenCalled()
+      expect(input()).not.toHaveAttribute('aria-activedescendant')
+      expect(input()).toHaveFocus()
+      key('ArrowDown')
+      key('Enter')
+      expect(useTabStore.getState().openTab).toHaveBeenCalledExactlyOnceWith('a', 'First')
+    })
+
+    it('deduplicates waiting rows and fills eight recent slots from the store alone', () => {
+      const recent = Array.from({ length: 9 }, (_, i) => makeSession(String(i), 'Recent ' + i))
+      update([first, first, { ...second, archived: true }, ...recent])
+      const extras = [
+        { ...first, title: 'Stale' }, second, last, last, { ...makeSession('d', 'Archived'), archived: true },
+        { ...makeSession('e', 'Resolved'), modifiedAt: newer },
+      ]
+      const view = render(
+        <GlobalSearchModal open onClose={vi.fn()} attentionSessionIds={new Set(['a', 'b', 'c', 'd'])} attentionSessions={extras} />,
+      )
+      expect(screen.getByText('Waiting for you')).toBeVisible()
+      expect(screen.getByText('Recent chats')).toBeVisible()
+      expect(options().map(option => option.title)).toEqual([
+        'First', 'Last', 'Recent 0', 'Recent 1', 'Recent 2', 'Recent 3',
+        'Recent 4', 'Recent 5', 'Recent 6', 'Recent 7',
+      ])
+      view.rerender(<GlobalSearchModal open onClose={vi.fn()} attentionSessions={extras} />)
+      expect(screen.queryByText('Waiting for you')).toBeNull()
+      expect(options().map(option => option.title)).toEqual([
+        'First', 'Recent 0', 'Recent 1', 'Recent 2', 'Recent 3', 'Recent 4', 'Recent 5', 'Recent 6',
+      ])
+    })
+
+    it('keeps the same focused option across groups, then resets the ordering on a fresh empty query', () => {
+      update([first, second, last])
+      const view = render(<GlobalSearchModal open onClose={vi.fn()} />)
+      const choice = options()[1]!
+      const choiceId = choice.id
+      act(() => choice.focus())
+      update([{ ...last, modifiedAt: newer }, second, first])
+      view.rerender(<GlobalSearchModal open onClose={vi.fn()} attentionSessionIds={new Set(['b'])} />)
+      expect(options().map(option => option.title)).toEqual(['Second', 'First', 'Last'])
+      expect(options()[0]).toBe(choice)
+      expect(choice).toHaveFocus()
+      expect(choice).toHaveAttribute('aria-selected', 'true')
+      expect(input()).toHaveAttribute('aria-activedescendant', choiceId)
+      view.rerender(<GlobalSearchModal open onClose={vi.fn()} />)
+      expect(options()[1]).toBe(choice)
+      expect(choice).toHaveFocus()
+      expect(input()).toHaveAttribute('aria-activedescendant', choiceId)
+      act(() => input().focus())
+      fireEvent.change(input(), { target: { value: 'work' } })
+      fireEvent.change(input(), { target: { value: '' } })
+      expect(options().map(option => option.title)).toEqual(['Last', 'Second', 'First'])
+      key('Enter')
+      expect(useTabStore.getState().openTab).toHaveBeenCalledExactlyOnceWith('c', 'Last')
+    })
+
+    it('keeps keyboard focus and pointer selection on the same option', () => {
+      update([first, second, last])
+      render(<GlobalSearchModal open onClose={vi.fn()} />)
+      const [a, b, c] = options()
+      act(() => a!.focus())
+      fireEvent.keyDown(a!, { key: 'ArrowDown' })
+      expect(b).toHaveFocus()
+      fireEvent.mouseMove(c!)
+      expect(c).toHaveFocus()
+      expect(input()).toHaveAttribute('aria-activedescendant', c!.id)
+      fireEvent.keyDown(document.activeElement!, { key: 'Enter' })
+      expect(useTabStore.getState().openTab).toHaveBeenCalledExactlyOnceWith('c', 'Last')
+    })
+
+    it('uses a fresh summary for a waiting chat outside the store', async () => {
+      const close = vi.fn()
+      vi.mocked(sessionsApi.getSummary).mockResolvedValueOnce({ ...second, title: 'Verified' })
+      render(<GlobalSearchModal open onClose={close} attentionSessionIds={new Set(['b'])} attentionSessions={[second]} />)
+      expect(screen.queryByText('Recent chats')).toBeNull()
+      await act(async () => { key('Enter') })
+      expect(sessionsApi.getSummary).toHaveBeenCalledExactlyOnceWith('b', expect.objectContaining({ timeout: 5000 }))
+      expect(useTabStore.getState().openTab).toHaveBeenCalledExactlyOnceWith('b', 'Verified')
+      expect(close).toHaveBeenCalledOnce()
+    })
+
+    it('cancels a waiting summary when the visible query is edited, including whitespace', async () => {
+      let finish!: (session: SessionListItem) => void
+      vi.mocked(sessionsApi.getSummary).mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+      render(<GlobalSearchModal open onClose={vi.fn()} attentionSessionIds={new Set(['b'])} attentionSessions={[second]} />)
+      key('Enter')
+      fireEvent.change(input(), { target: { value: ' ' } })
+      await act(async () => finish(second))
+      expect(useTabStore.getState().openTab).not.toHaveBeenCalled()
+      expect(useSessionStore.getState().sessions).toEqual([])
+    })
+
+    it('shows a restored host summary without reviving its archived selection', async () => {
+      const props = { open: true, onClose: vi.fn(), attentionSessionIds: new Set(['b']) }
+      vi.mocked(sessionsApi.getSummary).mockResolvedValueOnce({ ...second, archived: true })
+      const view = render(<GlobalSearchModal {...props} attentionSessions={[second]} />)
+      await act(async () => { key('Enter') })
+      expect(screen.queryByRole('option')).toBeNull()
+      view.rerender(<GlobalSearchModal {...props} attentionSessions={[{ ...second, title: 'Restored' }]} />)
+      expect(screen.getByText('Restored')).toBeVisible()
+      key('Enter')
+      expect(sessionsApi.getSummary).toHaveBeenCalledOnce()
+      expect(input()).not.toHaveAttribute('aria-activedescendant')
+    })
+
+    it.each(['archived', 'wrong id', 'offline', 'resolved'])('rejects a stale waiting summary (%s)', async reason => {
+      update([first])
+      const close = vi.fn()
+      let finish!: () => void
+      vi.mocked(sessionsApi.getSummary).mockReturnValueOnce(new Promise((resolve, reject) => {
+        finish = () => {
+          if (reason === 'offline') reject(new Error('Offline'))
+          else resolve(reason === 'wrong id' ? last : { ...second, archived: reason === 'archived' })
+        }
+      }))
+      const view = render(<GlobalSearchModal open onClose={close} attentionSessionIds={new Set(['b'])} attentionSessions={[second]} />)
+      fireEvent.click(screen.getByText('Second'))
+      if (reason === 'resolved') {
+        view.rerender(<GlobalSearchModal open onClose={close} attentionSessions={[second]} />)
+        expect(vi.mocked(sessionsApi.getSummary).mock.calls[0]?.[1]?.signal?.aborted).toBe(true)
+      }
+      await act(async () => finish())
+      if (reason === 'offline') expect(screen.getByRole('alert')).toBeVisible()
+      else {
+        expect(screen.queryByText('Second')).toBeNull()
+        key('Enter')
+      }
+      expect(useTabStore.getState().openTab).not.toHaveBeenCalled()
+      expect(useSessionStore.getState().sessions).toEqual([first])
+      expect(close).not.toHaveBeenCalled()
+    })
+
+    it('retains the local project identity across a reorder and clears it if the project vanishes', () => {
+      const projects = [{ key: 'a', title: 'Local A' }, { key: 'b', title: 'Local B' }]
+      const onProject = vi.fn()
+      const close = vi.fn()
+      const view = render(<GlobalSearchModal open onClose={close} projects={projects} onProject={onProject} />)
+      fireEvent.change(input(), { target: { value: 'local' } })
+      key('ArrowDown')
+      const project = options()[1]!
+      const id = project.id
+      view.rerender(<GlobalSearchModal open onClose={close} projects={[...projects].reverse()} onProject={onProject} />)
+      expect(project).toHaveAttribute('aria-selected', 'true')
+      expect(input()).toHaveAttribute('aria-activedescendant', id)
+      view.rerender(<GlobalSearchModal open onClose={close} projects={projects.slice(0, 1)} onProject={onProject} />)
+      key('Enter')
+      expect(onProject).not.toHaveBeenCalled()
+      expect(close).not.toHaveBeenCalled()
+      key('ArrowDown')
+      key('Enter')
+      expect(onProject).toHaveBeenCalledExactlyOnceWith('a')
+    })
+
+    it('drops the previous host’s empty selection and IME state, even for the same IDs', () => {
+      update([first, second])
+      render(<GlobalSearchModal open onClose={vi.fn()} />)
+      key('ArrowDown')
+      fireEvent.compositionStart(input())
+      key('ArrowUp')
+      key('Enter')
+      expect(useTabStore.getState().openTab).not.toHaveBeenCalled()
+      act(() => {
+        endConnection()
+        useSessionStore.setState({ sessions: [{ ...first, title: 'New host' }, second] })
+      })
+      key('Enter')
+      expect(useTabStore.getState().openTab).toHaveBeenCalledExactlyOnceWith('a', 'New host')
+    })
+
+    it('keeps a title hit distinct from a project with a colliding key and ignores an archived hit on restore', async () => {
+      const project = { key: 'a', title: 'Local A' }
+      const session = makeSession('project:a', 'Chat')
+      const close = vi.fn()
+      const onProject = vi.fn()
+      update([session])
+      mockSearch.mockResolvedValueOnce({
+        results: [makeResult(session.id, 'Chat', { matches: [] })], total: 1, truncated: false,
+      })
+      const view = render(<GlobalSearchModal open onClose={close} onProject={onProject} />)
+      fireEvent.change(input(), { target: { value: 'local' } })
+      await screen.findByText('Chat')
+      const chat = screen.getByRole('option', { selected: true })
+      const id = chat.id
+      view.rerender(<GlobalSearchModal open onClose={close} projects={[project]} onProject={onProject} />)
+      expect(options()[1]).toBe(chat)
+      expect(input()).toHaveAttribute('aria-activedescendant', id)
+      expect(chat).toHaveAttribute('aria-selected', 'true')
+      update([{ ...session, archived: true }])
+      update([session])
+      key('Enter')
+      expect(close).not.toHaveBeenCalled()
+      expect(onProject).not.toHaveBeenCalled()
+      expect(useTabStore.getState().openTab).not.toHaveBeenCalled()
+    })
+  })
+
   it('filters archived sessions before the recent limit and keeps an open archive intact', () => {
     const archived = { ...makeSession('archive', 'Open archive'), archived: true }
     const ordinary = Array.from({ length: 8 }, (_, index) => makeSession(String(index), 'Recent ' + index))
@@ -664,6 +940,57 @@ describe('GlobalSearchModal', () => {
       fireEvent.click(screen.getAllByText('Repeated text')[1]!)
       const { nav } = useTrajectoryViewStore.getState()
       expect(nav?.to === 'chat' && findChatRenderIndex(messages.map(message => ({ kind: 'message', message })), nav.target)).toBe(2)
+    })
+
+    it.each([second.id, null])('tracks the exact segment across project insertion and removal of an earlier hit (%s)', async messageId => {
+      const messages = mapHistoryMessagesToUiMessages([{ ...second, content: [
+        { type: 'text', text: 'Repeated intro' },
+        { type: 'tool_use', id: 'read', name: 'Read', input: {} },
+        { type: 'text', text: 'Repeated ending' },
+      ] }])
+      useChatStore.setState({ sessions: { chat: { ...ready(), messages } } })
+      const other = makeSession('other', 'Another chat')
+      const matches = ['Repeated intro', 'Repeated ending'].map(snippet => ({ ...hit.matches[1]!, messageId, snippet }))
+      mockSearch.mockResolvedValueOnce({
+        results: [makeResult(other.id, other.title), { ...hit, matches }], total: 2, truncated: false,
+      })
+      const { input, rerender, close } = await search()
+      const ending = screen.getByRole('option', { name: /Matching chat.*Repeated ending/ })
+      const id = ending.id
+      fireEvent.keyDown(input, { key: 'ArrowDown' })
+      fireEvent.keyDown(input, { key: 'ArrowDown' })
+      act(() => useSessionStore.setState({ sessions: [session, { ...other, archived: true }] }))
+      expect(ending).toHaveAttribute('aria-selected', 'true')
+      expect(input).toHaveAttribute('aria-activedescendant', id)
+      rerender(<GlobalSearchModal open onClose={close} projects={[{ key: 'path', title: 'Repeated project' }]} />)
+      expect(screen.getByRole('option', { selected: true })).toBe(ending)
+      expect(ending).toHaveAccessibleName(/Matching chat.*Repeated ending/)
+      fireEvent.keyDown(input, { key: 'Enter' })
+      expect(useTabStore.getState().openTab).toHaveBeenCalledExactlyOnceWith(session.id, session.title)
+      const { nav } = useTrajectoryViewStore.getState()
+      if (messageId) {
+        expect(nav?.to === 'chat' && findChatRenderIndex(messages.map(message => ({ kind: 'message', message })), nav.target)).toBe(2)
+      } else {
+        expect(nav).toBeNull()
+        expect(sessionsApi.getHistoryPage).not.toHaveBeenCalled()
+      }
+    })
+
+    it('keeps the exact same-line hit when an IME refresh returns the segments in reverse order', async () => {
+      const matches = ['Repeated intro', 'Repeated ending'].map(snippet => ({ ...hit.matches[1]!, snippet }))
+      mockSearch
+        .mockResolvedValueOnce({ results: [{ ...hit, matches }], total: 1, truncated: false })
+        .mockResolvedValueOnce({ results: [{ ...hit, matches: [...matches].reverse() }], total: 1, truncated: false })
+      const { input } = await search()
+      fireEvent.keyDown(input, { key: 'ArrowDown' })
+      const selected = screen.getByRole('option', { selected: true })
+      const id = selected.id
+      fireEvent.compositionStart(input)
+      fireEvent.compositionEnd(input)
+      await waitFor(() => expect(screen.getAllByRole('option')[0]).toHaveTextContent('Repeated ending'))
+      expect(screen.getByRole('option', { selected: true })).toBe(selected)
+      expect(selected).toHaveTextContent('Repeated ending')
+      expect(input).toHaveAttribute('aria-activedescendant', id)
     })
 
     it.each(['archive', 'tab', 'device', 'new search', 'unmount'])('drops pending navigation after %s changes during pagination', async change => {

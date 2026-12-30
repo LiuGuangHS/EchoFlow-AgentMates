@@ -13,7 +13,8 @@
  * Usage: bun run check:agent-e2e [-- --only <scenario-id>[,<id>]] [--list]
  */
 
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempDisposableSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
 import { executeAgentFlowAgainstProvider, LIVE_SCENARIO_RUNNERS } from '../agent-flow/live'
@@ -25,6 +26,7 @@ import { runAgentProviderRoutingScenario } from './agentProviderRouting'
 import { runProviderMediaScenario } from './providerMedia'
 import { runComputerUseRefreshScenario } from './computerUseRefresh'
 import { runComputerUseAgentDesktopScenario } from './computerUseAgentDesktop'
+import { EXPERTISE_REWIND_SCENARIO, runExpertiseScenario } from './expertise'
 import { createMockOnlyRunners, describeRequests, MOCK_AGENT_SCENARIOS } from './scenarios'
 
 const MOCK_MODEL = 'mock-model'
@@ -35,6 +37,7 @@ const PROVIDER_ROUTING_SCENARIO = 'mock-agent-provider-routing'
 const PROVIDER_MEDIA_SCENARIO = 'mock-provider-media'
 const COMPUTER_USE_SCENARIO = 'mock-computer-use-hot-enable'
 const AGENT_DESKTOP_SCENARIO = 'mock-computer-use-agent-desktop'
+const EXPERTISE_SCENARIO = 'mock-expertise'
 
 function listArg(argv: string[], name: string) {
   const index = argv.indexOf(name)
@@ -52,6 +55,7 @@ async function main() {
     console.log(`  ${PROVIDER_MEDIA_SCENARIO.padEnd(32)} DeepSeek request size, image upload, tool pairing and cached file reuse`)
     console.log(`  ${COMPUTER_USE_SCENARIO.padEnd(32)} Existing CLI refreshes authorized Computer Use tools at the next turn`)
     console.log(`  ${AGENT_DESKTOP_SCENARIO.padEnd(32)} Native desktop ref actions, errors, interruption and cursor cleanup through the real CLI`)
+    console.log(`  ${EXPERTISE_SCENARIO.padEnd(32)} Per-turn expertise across real CLI tool calls, switches and resets`)
     for (const scenario of MOCK_AGENT_SCENARIOS) console.log(`  ${scenario.id.padEnd(32)} ${scenario.title}`)
     return
   }
@@ -66,12 +70,23 @@ async function main() {
   const runProviderMedia = only.length === 0 || only.includes(PROVIDER_MEDIA_SCENARIO)
   const runComputerUse = only.length === 0 || only.includes(COMPUTER_USE_SCENARIO)
   const runAgentDesktop = only.length === 0 || only.includes(AGENT_DESKTOP_SCENARIO)
-  if (scenarios.length === 0 && !runLean && !runModelRouting && !runProviderRouting && !runProviderMedia && !runComputerUse && !runAgentDesktop) {
+  const runExpertise = only.length === 0 || only.includes(EXPERTISE_SCENARIO) || only.includes('expertise')
+  const rootDir = resolve(import.meta.dir, '../../..')
+  if (runExpertise) {
+    await runExpertiseScenario(rootDir)
+    console.log(`[agent-e2e] PASS ${EXPERTISE_SCENARIO}`)
+  }
+  const otherStandalone = runLean || runModelRouting || runProviderRouting || runProviderMedia || runComputerUse || runAgentDesktop
+  if (!otherStandalone && scenarios.length === 0) {
+    if (runExpertise) return
     throw new Error(`--only ${only.join(',')} matches no scenario. Use --list.`)
   }
 
-  const rootDir = resolve(import.meta.dir, '../../..')
-  const artifactDir = join(rootDir, 'artifacts', 'agent-e2e')
+  // The server runner truncates its log and clears prior evidence on startup.
+  using rewindScratch = !otherStandalone && scenarios.length === 1 && scenarios[0]?.id === EXPERTISE_REWIND_SCENARIO
+    ? mkdtempDisposableSync(join(tmpdir(), 'agentmates-expertise-rewind-'))
+    : undefined
+  const artifactDir = rewindScratch?.path ?? join(rootDir, 'artifacts', 'agent-e2e')
   mkdirSync(artifactDir, { recursive: true })
   if (runAgentDesktop) {
     await runComputerUseAgentDesktopScenario(rootDir, join(artifactDir, 'computer-use-agent-desktop'))
@@ -109,6 +124,7 @@ async function main() {
 
   let results
   try {
+    const transport = searchTransportBunOptions(join(rootDir, 'scripts/quality-gate/mock-llm/searchTransport.ts'))
     results = await executeAgentFlowAgainstProvider({
       rootDir,
       artifactDir,
@@ -117,7 +133,8 @@ async function main() {
       stepTimeoutMs: STEP_TIMEOUT_MS,
       scenarios,
       envOverrides: {
-        BUN_OPTIONS: searchTransportBunOptions(join(rootDir, 'scripts/quality-gate/mock-llm/searchTransport.ts')),
+        BUN_OPTIONS: rewindScratch ? `--no-install ${transport}` : transport,
+        ...(rewindScratch && { ECHOFLOW_SKIP_DOTENV: '1', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', DISABLE_AUTOUPDATER: '1' }),
         MOCK_SEARCH_ORIGIN: upstream.url,
       },
       runners: { ...LIVE_SCENARIO_RUNNERS, ...createMockOnlyRunners(upstream.requests, upstream.imageRequests, upstream.searchRequests) },
@@ -150,7 +167,7 @@ async function main() {
       },
     })
   } finally {
-    writeFileSync(join(artifactDir, 'upstream-requests.json'), `${JSON.stringify(describeRequests(upstream.requests), null, 2)}\n`)
+    if (!rewindScratch) writeFileSync(join(artifactDir, 'upstream-requests.json'), `${JSON.stringify(describeRequests(upstream.requests), null, 2)}\n`)
     await upstream.stop()
   }
 
@@ -158,10 +175,11 @@ async function main() {
     const suffix = result.detail ? ` — ${result.detail}` : ''
     console.log(`[agent-e2e] ${result.status === 'passed' ? 'PASS' : 'FAIL'} ${result.id} (${result.durationMs}ms)${suffix}`)
   }
-  writeFileSync(join(artifactDir, 'results.json'), `${JSON.stringify(results, null, 2)}\n`)
+  if (!rewindScratch) writeFileSync(join(artifactDir, 'results.json'), `${JSON.stringify(results, null, 2)}\n`)
 
   const failed = results.filter((result) => result.status === 'failed')
-  console.log(`[agent-e2e] summary: passed=${results.length - failed.length} failed=${failed.length} upstream_requests=${upstream.requests.length} artifacts=${artifactDir}`)
+  const artifacts = rewindScratch ? '' : ` artifacts=${artifactDir}`
+  console.log(`[agent-e2e] summary: passed=${results.length - failed.length} failed=${failed.length} upstream_requests=${upstream.requests.length}${artifacts}`)
   if (failed.length > 0) process.exitCode = 1
 }
 

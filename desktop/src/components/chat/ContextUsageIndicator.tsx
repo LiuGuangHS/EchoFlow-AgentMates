@@ -101,6 +101,32 @@ function firstNonEmpty(...values: Array<string | undefined | null>) {
   return values.find((value) => typeof value === 'string' && value.trim().length > 0)?.trim()
 }
 
+function knownCostDisplay(costDisplay: string) {
+  const value = firstNonEmpty(costDisplay)
+  return value?.toLowerCase() === 'n/a' ? undefined : value
+}
+
+export function sessionUsageCost(
+  usage: SessionUsageSnapshot,
+  t: ReturnType<typeof useTranslation>,
+  model?: SessionUsageSnapshot['models'][number],
+) {
+  // Older hosts include fallback rates in both the total and unmarked model rows.
+  const total = usage.hasUnknownModelCost ? undefined : knownCostDisplay(usage.costDisplay)
+  if (!total && !model?.costKind) return
+  const value = model ? knownCostDisplay(model.costDisplay) : total
+  if (!value) return
+  const { costKind = 'estimate' } = model ?? usage
+  switch (costKind) {
+    case 'reported':
+      return { label: t('slash.inspector.usage.reportedCost'), value, kind: costKind }
+    case 'mixed':
+      return { label: t('slash.inspector.usage.mixedCost'), value, kind: costKind }
+    case 'estimate':
+      return { label: t('settings.activity.estimatedCost'), value, kind: costKind }
+  }
+}
+
 function isCliNotRunningError(error: string | null) {
   return error?.toLowerCase().includes('cli session is not running') ?? false
 }
@@ -450,17 +476,15 @@ export const ContextUsageIndicator = forwardRef<ContextUsageIndicatorHandle, Pro
     }
     if (!displayUsage) return null
     const metrics = deriveSessionUsageMetrics(displayUsage)
-    // A streaming request can emit its first token before its usage is finalized.
-    if (metrics.totalTokens === 0 && !metrics.ttftCount) return null
-    // CLI totals include fallback rates for unpriced models. The snapshot
-    // identifies neither those models nor a subtotal we could show instead.
-    const estimate = displayUsage.hasUnknownModelCost ? undefined : firstNonEmpty(displayUsage.costDisplay)
+    const price = sessionUsageCost(displayUsage, t)
+    // A receipt can arrive without token counters. Empty CLI snapshots also carry a zero estimate.
+    if (metrics.totalTokens === 0 && !metrics.ttftCount && (!price || price.kind === 'estimate')) return null
     return {
       latency: metrics,
       cacheHitRate: metrics.cacheHitRate,
       tokensPerSecond: metrics.tokensPerSecond,
-      costLabel: estimate ? t('settings.activity.estimatedCost') : t('contextIndicator.sessionCost'),
-      costDisplay: estimate || t('slash.inspector.status.unknown'),
+      costLabel: price?.label ?? t('contextIndicator.sessionCost'),
+      costDisplay: price?.value ?? t('slash.inspector.status.unknown'),
       costNotice: displayUsage.hasUnknownModelCost && displayUsage.models?.length > 1
         ? t('slash.inspector.usage.unknownCost') : undefined,
     }

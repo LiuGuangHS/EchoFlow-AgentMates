@@ -72,3 +72,26 @@ export function resolveModelApiBaseUrl(
   if (!rule?.baseUrl) return base
   return new URL(rule.baseUrl, `${base}/`).toString().replace(/\/+$/, '')
 }
+
+/** Check the upstream endpoint before routing a provider through the local proxy. */
+export function supportsClientIdentityOption(format: string, baseUrl: string): boolean {
+  if (format !== 'anthropic' && format !== 'openai_chat' && format !== 'openai_responses') return false
+  try {
+    const url = new URL(baseUrl)
+    const host = url.hostname.replace(/\.+$/, '')
+    return (url.protocol === 'https:' || url.protocol === 'http:') && !url.username && !url.password &&
+      host.length > 0 && !/(^|\.)(?:anthropic\.com|claude\.ai)$/.test(host)
+  } catch {
+    return false
+  }
+}
+
+/** Keep the user's local prompt preference out of proxy options and imported settings. */
+export function withoutClientIdentityOption<T extends object>(
+  options: (T & { omitClientIdentity?: boolean }) | undefined,
+): T | undefined {
+  if (!options || typeof options !== 'object' || !('omitClientIdentity' in options)) return options
+  const kept = { ...options }
+  delete kept.omitClientIdentity
+  return Object.keys(kept).length ? kept : undefined
+}

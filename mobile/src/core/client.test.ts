@@ -349,10 +349,35 @@ describe('host-scoped API transport', () => {
     }
     await client.createSession(input)
     await client.history('session-id', 'opaque/+==')
+    expect(calls[0].url).toBe(`${lan.url}/api/sessions`)
     expect(JSON.parse(calls[0].body!)).toEqual(input)
     expect(calls[1].url).toBe(
       `${lan.url}/api/sessions/session-id/messages?media=ref&cursor=opaque%2F%2B%3D%3D`
     )
+  })
+
+  test('creation recovery posts the same launch only to recover-create, including on older hosts', async () => {
+    const calls: unknown[] = []
+    const connect = (credential: string) => new ApiClient(remote, credential, {
+      fetch: async (url, init) => {
+        calls.push([init.method, url, init.headers.Authorization, JSON.parse(String(init.body))])
+        return calls.length === 1 ? response({}, 201) : response({ error: 'NOT_FOUND' }, 404)
+      },
+    })
+    const launch = {
+      requestId: '11111111-1111-4111-8111-111111111111',
+      workDir: '/working %2F', permissionMode: 'acceptEdits' as const,
+      repository: { branch: 'feature/a', worktree: true },
+    }
+    await connect('first').createSession(launch)
+    const client = connect('current')
+    await expect(client.createSession({ ...launch, recoverOnly: true })).rejects.toMatchObject({ status: 404 })
+    await expect(client.createSession({ recoverOnly: true })).rejects.toMatchObject({ status: 400 })
+    await expect(client.createSession({ requestId: '  ', recoverOnly: true })).rejects.toMatchObject({ status: 400 })
+    expect(calls).toEqual([
+      ['POST', remote.url + '/api/sessions', 'Bearer first', launch],
+      ['POST', remote.url + '/api/sessions/recover-create', 'Bearer current', launch],
+    ])
   })
 
   test('raw binary uploads preserve only the selected bytes and retain host-scoped transport controls', async () => {

@@ -1,8 +1,35 @@
 import { expect, test } from 'bun:test'
-import { isPhoneWorkspaceRoute, phoneProjectDirectory } from './phoneWorkspace'
+import { isPhoneWorkspaceRoute, isPhoneWorkspaceSession, phoneMarkdownFilename, phoneProjectDirectory } from './phoneWorkspace'
 
 const id = 'f13556e3-7d3c-4c34-a36b-bc8f92c32af4'
 const session = '/api/sessions/' + id
+
+test('native links and file exports identify a single workspace session', () => {
+  expect(isPhoneWorkspaceSession(id)).toBe(true)
+  expect(isPhoneWorkspaceSession(id.toUpperCase())).toBe(true)
+  for (const value of [null, [id], '', 'other', id + '/messages', id + '?host=other', ' ' + id])
+    expect(isPhoneWorkspaceSession(value)).toBe(false)
+})
+
+test('Markdown export names come from one complete heading and fit the document picker', () => {
+  expect(phoneMarkdownFilename('# 旅行/计划\n\n内容\n')).toBe('旅行-计划.md')
+  expect(phoneMarkdownFilename('# ..\\上级%2F目录%5C文件\u202e.\n')).toBe('--上级-目录-文件-.md')
+  expect(phoneMarkdownFilename('# CON.\n')).toBe('session-CON.md')
+  expect(phoneMarkdownFilename('# ' + '😀'.repeat(70) + '\n')).toBe('😀'.repeat(61) + '.md')
+  for (const text of ['# ', '## 二级标题\n', '#   \n', '# 标题', '# 标题\n未完成', '# a\rb\n', '# 标题\n\0\n'])
+    expect(phoneMarkdownFilename(text)).toBeUndefined()
+})
+
+test('session creation recovery is an exact collection POST on local and paired workspaces', () => {
+  const path = '/api/sessions/recover-create'
+  for (const local of [true, false]) {
+    expect(isPhoneWorkspaceRoute('POST', path, local)).toBe(true)
+    for (const method of ['GET', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'])
+      expect(isPhoneWorkspaceRoute(method, path, local), method).toBe(false)
+    for (const other of [path + '/', path + '/extra', path + '?id=1', session + '/recover-create', '/api/sessions/recover'])
+      expect(isPhoneWorkspaceRoute('POST', other, local), other).toBe(false)
+  }
+})
 
 test('the renderer can edit an API provider and operate on one session', () => {
   for (const [method, paths] of Object.entries({

@@ -161,8 +161,8 @@ export async function sideQuery(opts: SideQueryOptions): Promise<BetaMessage> {
   // (prevents server-side parsing from including system content in cc_entrypoint)
   const systemBlocks: TextBlockParam[] = [
     attributionHeader ? { type: 'text', text: attributionHeader } : null,
-    // Skip CLI system prompt prefix for internal classifiers that provide their own prompt
-    ...(skipSystemPromptPrefix
+    // Both classifiers and opted-in providers can skip the automatically injected role.
+    ...(skipSystemPromptPrefix || identity.omitClientIdentity
       ? []
       : [
           {

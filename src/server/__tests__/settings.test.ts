@@ -341,6 +341,32 @@ describe('SettingsService', () => {
       .toMatchObject({ fontFamily: 'MesloLGS NF', fontSize: 18, startupShell: 'pwsh', legacyEncoding: 'utf-8' })
   })
 
+  it('merges queued preference edits against the latest settings while preserving unknown fields', async () => {
+    const user = new SettingsService()
+    await user.updateUserSettings({
+      network: { futureOption: 'keep' },
+      localRedaction: { futureOption: true },
+      autoQuestion: { futureOption: { mode: 'keep' } },
+    })
+    await Promise.all([
+      user.updateUserSettings({
+        network: { proxy: { mode: 'direct' } },
+        localRedaction: { customWords: ['fixture'] },
+        autoQuestion: { timeoutMinutes: 10 },
+      }),
+      new SettingsService().updateUserSettings({
+        network: { aiRequestTimeoutMs: 30_000 },
+        localRedaction: { enabled: true },
+        autoQuestion: { enabled: true },
+      }),
+    ])
+    expect(await user.getUserSettings()).toEqual({
+      network: { futureOption: 'keep', proxy: { mode: 'direct' }, aiRequestTimeoutMs: 30_000 },
+      localRedaction: { futureOption: true, customWords: ['fixture'], enabled: true },
+      autoQuestion: { futureOption: { mode: 'keep' }, timeoutMinutes: 10, enabled: true },
+    })
+  })
+
   it('should not let cached CLI settings overwrite desktop settings updates', async () => {
     const svc = new SettingsService()
     await svc.updateUserSettings({
@@ -1638,6 +1664,104 @@ describe('Models API', () => {
 
     const globalSettings = await settingsSvc.getUserSettings()
     expect(globalSettings.model).toBeUndefined()
+  })
+
+  it.each(['saved', 'to-claude', 'from-claude'])('rejects a bound default that switched before the PUT arrived (%s)', async target => {
+    const service = new ProviderService()
+    const user = new SettingsService()
+    const create = (name: string) => service.addProvider({
+      presetId: 'custom', name, apiKey: 'fake', baseUrl: 'http://127.0.0.1',
+      apiFormat: 'anthropic', models: { main: name, haiku: 'shared', sonnet: '', opus: '' },
+    })
+    const a = await create('first')
+    const b = await create('second')
+    if (target !== 'from-claude') await service.activateProvider(a.id)
+    const { activeId } = await service.listProviders()
+    const put = makeRequest('PUT', '/api/models/current', { modelId: 'shared', expectedProviderId: activeId })
+    if (target === 'to-claude') await service.activateOfficial()
+    else await service.activateProvider(b.id)
+    const before = [await user.getUserSettings(), await service.getManagedSettings()]
+    const result = await handleModelsApi(put.req, put.url, put.segments, { remoteBrowser: true })
+    expect(result.status).toBe(409)
+    expect(await result.json()).toMatchObject({ error: 'CONFLICT' })
+    expect([await user.getUserSettings(), await service.getManagedSettings()]).toEqual(before)
+  })
+
+  it.each([null, 'openai-official'])('saves a bound default and user effort on the matching target (%s)', async expectedProviderId => {
+    const service = new ProviderService()
+    if (expectedProviderId) await service.activateProvider(expectedProviderId)
+    const put = makeRequest('PUT', '/api/models/current', { expectedProviderId, modelId: 'vendor:small[1m]' })
+    expect((await handleModelsApi(put.req, put.url, put.segments)).status).toBe(200)
+    const effort = makeRequest('PUT', '/api/effort', { expectedProviderId, level: 'high' })
+    expect((await handleModelsApi(effort.req, effort.url, effort.segments)).status).toBe(200)
+    const user = await new SettingsService().getUserSettings()
+    const managed = await service.getManagedSettings()
+    expect((expectedProviderId ? managed : user).model).toBe('vendor:small[1m]')
+    expect((expectedProviderId ? user : managed).model).toBeUndefined()
+    expect(user.effort).toBe('high')
+    expect(managed.effort).toBeUndefined()
+  })
+
+  it('rejects a bound effort when another client switches after saving the model', async () => {
+    const service = new ProviderService()
+    const user = new SettingsService()
+    await user.updateUserSettings({ effort: 'medium' })
+    const put = makeRequest('PUT', '/api/models/current', { modelId: 'claude-haiku-5-5', expectedProviderId: null })
+    expect((await handleModelsApi(put.req, put.url, put.segments)).status).toBe(200)
+    await service.activateProvider('openai-official')
+    const effort = makeRequest('PUT', '/api/effort', { level: 'high', expectedProviderId: null })
+    expect((await handleModelsApi(effort.req, effort.url, effort.segments)).status).toBe(409)
+    expect(await user.getUserSettings()).toMatchObject({ model: 'claude-haiku-5-5', effort: 'medium' })
+  })
+
+  it('rechecks a bound effort at publication if an older writer replaces the provider index', async () => {
+    const service = new ProviderService()
+    await service.activateProvider('openai-official')
+    const index = path.join(getEchoFlowInternalDir(tmpDir), 'providers.json')
+    const original = JSON.parse(await fs.readFile(index, 'utf8'))
+    const user = new SettingsService()
+    await user.updateUserSettings({ effort: 'medium' })
+    const write = fs.writeFile
+    const trap = spyOn(fs, 'writeFile').mockImplementation(async (...args) => {
+      await write(...args)
+      if (String(args[0]).startsWith(path.join(tmpDir, 'settings.json.tmp.'))) {
+        await write(index, JSON.stringify({ ...original, activeId: null }))
+      }
+    })
+    try {
+      const put = makeRequest('PUT', '/api/effort', { level: 'high', expectedProviderId: 'openai-official' })
+      expect((await handleModelsApi(put.req, put.url, put.segments)).status).toBe(409)
+    } finally { trap.mockRestore() }
+    expect((await service.listProviders()).activeId).toBeNull()
+    expect((await user.getUserSettings()).effort).toBe('medium')
+  })
+
+  it.each(['/api/models/current', '/api/effort'])('rejects invalid expectedProviderId on %s without falling back', async endpoint => {
+    const user = new SettingsService()
+    const before = await user.getUserSettings()
+    for (const expectedProviderId of ['', '  ', false, 42, {}, ['a']]) {
+      const put = makeRequest('PUT', endpoint, { modelId: 'unexpected', level: 'high', expectedProviderId })
+      expect((await handleModelsApi(put.req, put.url, put.segments)).status).toBe(400)
+    }
+    expect(await user.getUserSettings()).toEqual(before)
+  })
+
+  it('confirms a bound effort already published before a failed activation lease release', async () => {
+    const service = new ProviderService()
+    await service.activateProvider('openai-official')
+    const lease = path.join(getEchoFlowInternalDir(tmpDir), 'providers.json.active.lock')
+    const rename = fs.rename
+    const trap = spyOn(fs, 'rename').mockImplementation(async (source, destination) => {
+      await rename(source, destination)
+      if (destination === path.join(tmpDir, 'settings.json')) await fs.writeFile(path.join(lease, 'unexpected'), 'preserved')
+    })
+    try {
+      const put = makeRequest('PUT', '/api/effort', { level: 'high', expectedProviderId: 'openai-official' })
+      const result = await handleModelsApi(put.req, put.url, put.segments)
+      expect((await new SettingsService().getUserSettings()).effort).toBe('high')
+      expect(await fs.readFile(path.join(lease, 'unexpected'), 'utf8')).toBe('preserved')
+      expect(result.status).toBe(200)
+    } finally { trap.mockRestore() }
   })
 
   it.each([true, false])('PUT /api/models/current rejects a stale selection after switching providers (custom=%s)', async custom => {

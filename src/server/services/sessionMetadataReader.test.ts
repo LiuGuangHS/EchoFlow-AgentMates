@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { spawnSync } from 'node:child_process'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
+import { createSandboxedTestEnvironment } from '../../../scripts/pr/test-environment.js'
 import { HISTORY_SEMANTIC_RECORD_BYTES } from './boundedSessionHistory.js'
 import { isSessionMetadataTextTruncated, streamSessionMetadata } from './sessionMetadataReader.js'
 
@@ -18,13 +20,17 @@ afterEach(async () => {
 
 async function read(content: string) {
   await writeFile(file, content)
+  return scanFile(file)
+}
+
+async function scanFile(path: string) {
   const entries: {
     entry: Record<string, unknown>
     complete: boolean
     offset: number
   }[] = []
   let skipped = 0
-  const scan = await streamSessionMetadata(file, (entry, complete, offset) => entries.push({ entry, complete, offset }), undefined, { onSkipped: () => skipped++ })
+  const scan = await streamSessionMetadata(path, (entry, complete, offset) => entries.push({ entry, complete, offset }), undefined, { onSkipped: () => skipped++ })
   return { entries, scan, skipped }
 }
 
@@ -39,13 +45,64 @@ test.each(['session-meta', 'session-archive'] as const)('retains boolean archive
 })
 
 test('large image bodies retain launch and context fields, including metadata after the body', async () => {
-  const entry = { type: 'user', message: { content: [{ type: 'image', source: { data: large } }, { type: 'text', text: '你好 🌎' }], role: 'user' }, cwd: '/tmp/正确', uuid: 'turn', parentUuid: 'previous', parent_tool_use_id: 'agent', isSidechain: true, isMeta: false }
+  const entry = {
+    type: 'user',
+    message: { content: [{ type: 'image', source: { data: large } }, { type: 'text', text: '你好 🌎' }], role: 'user' },
+    cwd: '/tmp/正确', uuid: 'turn', parentUuid: 'previous', parent_tool_use_id: 'agent', isSidechain: true, isMeta: false,
+    expertise: { version: 1, ids: ['writing'] },
+  }
   const content = JSON.stringify(entry) + '\n'
   const result = await read(content)
   expect(result.scan).toMatchObject({ omittedRecords: 0, projectedRecords: 1 })
   expect(result.entries[0]).toMatchObject({ complete: true, offset: 0, entry: { ...entry, message: { content: [{ type: 'image' }, { type: 'text', text: '你好 🌎' }], role: 'user' } } })
   expect(isSessionMetadataTextTruncated(result.entries[0]!.entry)).toBe(false)
   expect(await readFile(file, 'utf8')).toBe(content)
+})
+
+test('a rewind and repeated opens keep expertise on its own prompt and preserve the independent session selection', async () => {
+  const env = createSandboxedTestEnvironment(directory, {
+    ECHOFLOW_LOCAL_INDEX: 'off', ANTHROPIC_API_KEY: 'sk-test-offline', DISABLE_TELEMETRY: '1',
+  })
+  const project = join(env.CLAUDE_CONFIG_DIR, 'projects', 'fixture')
+  await mkdir(project, { recursive: true })
+  const sessionId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+  const transcript = join(project, sessionId + '.jsonl')
+  const prompt = { type: 'user', message: { role: 'user', content: 'Again' } }
+  const answer = { type: 'assistant', message: { role: 'assistant', content: 'Reply' } }
+  const retained = [
+    { type: 'session-meta', workDir: directory, expertise: { version: 1, ids: ['writing'] } },
+    { ...prompt, uuid: 'legacy' },
+    { ...answer, uuid: 'first', parentUuid: 'legacy' },
+    { ...prompt, uuid: 'selected', parentUuid: 'first', expertise: { version: 1, ids: ['coding'] } },
+    { ...answer, uuid: 'second', parentUuid: 'selected' },
+  ]
+  const removed = { ...prompt, uuid: 'undo', parentUuid: 'second', expertise: { version: 1, ids: ['research'] } }
+  const current = { type: 'session-meta', expertise: { version: 1, ids: [], extra: { keep: true } } }
+  const rows = [...retained, removed, { ...answer, uuid: 'gone', parentUuid: 'undo' }, { padding: large, ...current }]
+  await writeFile(transcript, rows.map(row => JSON.stringify(row)).join('\n') + '\n')
+
+  const rewind = spawnSync(process.execPath, ['--no-env-file', '-e', `
+    import assert from 'node:assert/strict'
+    import { SessionService } from './src/server/services/sessionService.ts'
+    const id = '${sessionId}'
+    const result = await new SessionService().trimSessionMessagesFrom(id, 'undo')
+    assert.deepEqual(result.removedMessageIds, ['undo', 'gone'])
+    const launch = await new SessionService().getSessionLaunchInfo(id)
+    assert.deepEqual(launch.expertise, { version: 1, ids: [] })
+  `], { cwd: join(import.meta.dir, '../../..'), env, encoding: 'utf8', timeout: 15_000 })
+  expect(rewind.status, rewind.error?.message ?? rewind.stderr).toBe(0)
+
+  for (let reopen = 0; reopen < 2; reopen++) {
+    const { entries, scan } = await scanFile(transcript)
+    expect(scan).toMatchObject({ omittedRecords: 0, projectedRecords: 1 })
+    expect(entries.map(row => row.entry)).toEqual([...retained, current])
+  }
+})
+
+test('oversized session metadata preserves unsupported expertise verbatim for the session owner', async () => {
+  const expertise = { version: 2, ids: ['unknown'], future: { option: true } }
+  const { entries } = await read(JSON.stringify({ type: 'session-meta', padding: large, expertise }))
+  expect(entries[0]?.entry).toEqual({ type: 'session-meta', expertise })
 })
 
 test('ordinary records remain byte-semantically complete, including long notification text', async () => {

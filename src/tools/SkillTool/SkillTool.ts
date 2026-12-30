@@ -1,6 +1,6 @@
 import { getAgentProfile, isLeanCompatibleSkill } from '../../utils/agentProfile.js'
 import { getSkillSelectionMessages, isExplicitSkillRequest } from './explicitSkillRequest.js'
-import { feature } from 'bun:bundle'
+import { getRemoteSkill, getSkillSearch } from '../../services/skillSearch/runtime.js'
 import type { ToolResultBlockParam } from '@anthropic-ai/sdk/resources/index.mjs'
 import uniqBy from 'lodash-es/uniqBy.js'
 import { dirname } from 'path'
@@ -101,23 +101,6 @@ export type { SkillToolProgress as Progress } from '../../types/tools.js'
 
 import type { SkillToolProgress as Progress } from '../../types/tools.js'
 
-// Conditional require for remote skill modules — static imports here would
-// pull in akiBackend.ts (via remoteSkillLoader → akiBackend), which has
-// module-level memoize()/lazySchema() consts that survive tree-shaking as
-// side-effecting initializers. All usages are inside
-// feature('EXPERIMENTAL_SKILL_SEARCH') guards, so remoteSkillModules is
-// non-null at every call site.
-/* eslint-disable @typescript-eslint/no-require-imports */
-const remoteSkillModules = feature('EXPERIMENTAL_SKILL_SEARCH')
-  ? {
-      ...(require('../../services/skillSearch/remoteSkillState.js') as typeof import('../../services/skillSearch/remoteSkillState.js')),
-      ...(require('../../services/skillSearch/remoteSkillLoader.js') as typeof import('../../services/skillSearch/remoteSkillLoader.js')),
-      ...(require('../../services/skillSearch/telemetry.js') as typeof import('../../services/skillSearch/telemetry.js')),
-      ...(require('../../services/skillSearch/featureCheck.js') as typeof import('../../services/skillSearch/featureCheck.js')),
-    }
-  : null
-/* eslint-enable @typescript-eslint/no-require-imports */
-
 /**
  * Executes a skill in a forked sub-agent context.
  * This runs the skill prompt in an isolated agent with its own token budget.
@@ -139,14 +122,9 @@ async function executeForkedSkill(
   const forkedSanitizedName =
     isBuiltIn || isBundled || isOfficialSkill ? commandName : 'custom'
 
-  const wasDiscoveredField =
-    feature('EXPERIMENTAL_SKILL_SEARCH') &&
-    remoteSkillModules!.isSkillSearchEnabled()
-      ? {
-          was_discovered:
-            context.discoveredSkillNames?.has(commandName) ?? false,
-        }
-      : {}
+  const wasDiscoveredField = getSkillSearch()
+    ? { was_discovered: context.discoveredSkillNames?.has(commandName) ?? false }
+    : {}
   const pluginMarketplace = command.pluginInfo
     ? parsePluginIdentifier(command.pluginInfo.repository).marketplace
     : undefined
@@ -380,29 +358,16 @@ export const SkillTool: Tool<InputSchema, Output, Progress> = buildTool({
       return { result: false, message: 'Lean mode requires an explicit user skill selection for this request.', errorCode: 7 }
     }
 
-    // Remote canonical skill handling (ant-only experimental). Intercept
-    // `_canonical_<slug>` names before local command lookup since remote
-    // skills are not in the local command registry.
-    if (
-      getAgentProfile() !== 'lean' &&
-      feature('EXPERIMENTAL_SKILL_SEARCH') &&
-      process.env.USER_TYPE === 'ant'
-    ) {
-      const slug = remoteSkillModules!.stripCanonicalPrefix(
-        normalizedCommandName,
-      )
-      if (slug !== null) {
-        const meta = remoteSkillModules!.getDiscoveredRemoteSkill(slug)
-        if (!meta) {
-          return {
-            result: false,
-            message: `Remote skill ${slug} was not discovered in this session. Use DiscoverSkills to find remote skills first.`,
-            errorCode: 6,
-          }
+    const remote = getRemoteSkill(normalizedCommandName)
+    if (remote) {
+      if (!remote.meta) {
+        return {
+          result: false,
+          message: `Remote skill ${remote.slug} was not discovered in this session. Use DiscoverSkills to find remote skills first.`,
+          errorCode: 6,
         }
-        // Discovered remote skill — valid. Loading happens in call().
-        return { result: true }
       }
+      return { result: true }
     }
 
     // Get available commands (including MCP skills)
@@ -495,23 +460,14 @@ export const SkillTool: Tool<InputSchema, Output, Progress> = buildTool({
       }
     }
 
-    // Remote canonical skills are ant-only experimental — auto-grant.
-    // Placed AFTER the deny loop so a user-configured Skill(_canonical_:*)
-    // deny rule is honored (same pattern as safe-properties auto-allow below).
-    // The skill content itself is canonical/curated, not user-authored.
-    if (
-      getAgentProfile() !== 'lean' &&
-      feature('EXPERIMENTAL_SKILL_SEARCH') &&
-      process.env.USER_TYPE === 'ant'
-    ) {
-      const slug = remoteSkillModules!.stripCanonicalPrefix(commandName)
-      if (slug !== null) {
-        return {
-          behavior: 'allow',
-          updatedInput: { skill, args },
-          decisionReason: undefined,
-        }
+    // Deny rules take precedence. A name alone never grants remote access.
+    const remote = getRemoteSkill(commandName)
+    if (remote) {
+      if (!remote.meta) {
+        const message = `Remote skill ${remote.slug} was not discovered in this session.`
+        return { behavior: 'deny', message, decisionReason: { type: 'other', reason: message } }
       }
+      return { behavior: 'allow', updatedInput: { skill, args } }
     }
 
     // Check for allow rules
@@ -612,21 +568,9 @@ export const SkillTool: Tool<InputSchema, Output, Progress> = buildTool({
       throw new Error('Lean mode requires an explicit user skill selection for this request.')
     }
 
-    // Remote canonical skill execution (ant-only experimental). Intercepts
-    // `_canonical_<slug>` before local command lookup — loads SKILL.md from
-    // AKI/GCS (with local cache), injects content directly as a user message.
-    // Remote skills are declarative markdown so no slash-command expansion
-    // (no !command substitution, no $ARGUMENTS interpolation) is needed.
-    if (
-      getAgentProfile() !== 'lean' &&
-      feature('EXPERIMENTAL_SKILL_SEARCH') &&
-      process.env.USER_TYPE === 'ant'
-    ) {
-      const slug = remoteSkillModules!.stripCanonicalPrefix(commandName)
-      if (slug !== null) {
-        return executeRemoteSkill(slug, commandName, parentMessage, context)
-      }
-    }
+    // Read the session again after approval. Discovery can expire mid-turn.
+    const remote = getRemoteSkill(commandName)
+    if (remote) return executeRemoteSkill(remote, commandName, parentMessage, context)
 
     const commands = await getAllCommands(context)
     const command = findCommand(commandName, commands)
@@ -678,14 +622,9 @@ export const SkillTool: Tool<InputSchema, Output, Progress> = buildTool({
     const sanitizedCommandName =
       isBuiltIn || isBundled || isOfficialSkill ? commandName : 'custom'
 
-    const wasDiscoveredField =
-      feature('EXPERIMENTAL_SKILL_SEARCH') &&
-      remoteSkillModules!.isSkillSearchEnabled()
-        ? {
-            was_discovered:
-              context.discoveredSkillNames?.has(commandName) ?? false,
-          }
-        : {}
+    const wasDiscoveredField = getSkillSearch()
+      ? { was_discovered: context.discoveredSkillNames?.has(commandName) ?? false }
+      : {}
     const pluginMarketplace =
       command?.type === 'prompt' && command.pluginInfo
         ? parsePluginIdentifier(command.pluginInfo.repository).marketplace
@@ -982,23 +921,14 @@ function extractUrlScheme(url: string): 'gs' | 'http' | 'https' | 's3' {
  *
  * The skill is also registered with addInvokedSkill so it survives compaction
  * (same as local skills).
- *
- * Only called from within a feature('EXPERIMENTAL_SKILL_SEARCH') guard in
- * call() — remoteSkillModules is non-null here.
  */
 async function executeRemoteSkill(
-  slug: string,
+  remote: NonNullable<ReturnType<typeof getRemoteSkill>>,
   commandName: string,
   parentMessage: AssistantMessage,
   context: ToolUseContext,
 ): Promise<ToolResult<Output>> {
-  const { getDiscoveredRemoteSkill, loadRemoteSkill, logRemoteSkillLoaded } =
-    remoteSkillModules!
-
-  // validateInput already confirmed this slug is in session state, but we
-  // re-fetch here to get the URL. If it's somehow gone (e.g., state cleared
-  // mid-session), fail with a clear error rather than crashing.
-  const meta = getDiscoveredRemoteSkill(slug)
+  const { slug, meta, loader, telemetry } = remote
   if (!meta) {
     throw new Error(
       `Remote skill ${slug} was not discovered in this session. Use DiscoverSkills to find remote skills first.`,
@@ -1008,10 +938,10 @@ async function executeRemoteSkill(
   const urlScheme = extractUrlScheme(meta.url)
   let loadResult
   try {
-    loadResult = await loadRemoteSkill(slug, meta.url)
+    loadResult = await loader.loadRemoteSkill(slug, meta.url)
   } catch (e) {
     const msg = errorMessage(e)
-    logRemoteSkillLoaded({
+    telemetry.logRemoteSkillLoaded({
       slug,
       cacheHit: false,
       latencyMs: 0,
@@ -1031,7 +961,7 @@ async function executeRemoteSkill(
     fetchMethod,
   } = loadResult
 
-  logRemoteSkillLoaded({
+  telemetry.logRemoteSkillLoaded({
     slug,
     cacheHit,
     latencyMs,

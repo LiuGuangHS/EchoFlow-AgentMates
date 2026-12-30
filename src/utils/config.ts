@@ -28,6 +28,7 @@ import { stripBOM } from './jsonRead.js'
 import * as lockfile from './lockfile.js'
 import { logError } from './log.js'
 import type { MemoryType } from './memory/types.js'
+import type { CostTotals } from './modelCost.js'
 import { normalizePathForConfigKey } from './path.js'
 import { getEssentialTrafficOnlyReason } from './privacyLevel.js'
 import { getManagedFilePath } from './settings/managedPath.js'
@@ -100,13 +101,12 @@ export type ProjectConfig = {
   lastSessionId?: string
   lastModelUsage?: Record<
     string,
-    {
+    CostTotals & {
       inputTokens: number
       outputTokens: number
       cacheReadInputTokens: number
       cacheCreationInputTokens: number
       webSearchRequests: number
-      costUSD: number
     }
   >
   lastSessionMetrics?: Record<string, number>

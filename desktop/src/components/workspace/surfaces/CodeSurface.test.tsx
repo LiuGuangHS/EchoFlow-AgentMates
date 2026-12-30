@@ -1,5 +1,6 @@
 import '@testing-library/jest-dom/vitest'
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { Highlight } from 'prism-react-renderer'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { useSettingsStore } from '@/stores/settingsStore'
@@ -103,6 +104,25 @@ describe('CodeSurface', () => {
     expect(screen.getByTestId('workspace-code').textContent).toContain('const c = 3')
   })
 
+  it('keeps a keyboard focus ring around the gutter digits before and after selection', async () => {
+    const user = userEvent.setup()
+    renderSurface()
+    const line = screen.getByRole('button', { name: 'Comment line 1' })
+    const ring = ['focus-visible:outline-2', 'focus-visible:-outline-offset-2', 'focus-visible:outline-[var(--color-border-focus)]']
+
+    await user.tab()
+    expect(line).toHaveFocus()
+    expect(line).toHaveAttribute('aria-pressed', 'false')
+    expect(line).toHaveClass(...ring)
+
+    await user.keyboard('{Enter}')
+    expect(screen.getByRole('textbox')).toHaveFocus()
+    await user.tab({ shift: true })
+    expect(line).toHaveFocus()
+    expect(line).toHaveAttribute('aria-pressed', 'true')
+    expect(line).toHaveClass(...ring)
+  })
+
   it('keeps the 13/22 code rhythm and centers revealed lines using its measured 22px rows', () => {
     const restore = stubSurfaceLayout(22)
     try {
@@ -158,6 +178,7 @@ describe('CodeSurface', () => {
   })
 
   it.each([
+    ['one character over the line budget', '//'.padEnd(8_193, 'x')],
     ['a long line', '//'.padEnd(8_196, 'x')],
     ['a 20k line', '//'.padEnd(20_000, 'x')],
     ['a 100k line', '//'.padEnd(100_000, 'x')],
@@ -170,6 +191,35 @@ describe('CodeSurface', () => {
     expect(highlightWorkspaceCodeMock).toHaveBeenCalledTimes(0)
     const rows = screen.getByTestId('workspace-code').querySelectorAll('[data-workspace-line-number] > span')
     expect(Array.from(rows, row => row.textContent).join('\n')).toBe(value)
+  })
+
+  describe.each([999, 1_000, 1_001])('file comment boundaries at %i characters', (length) => {
+    it.each([
+      ['open', 'const head = 0', 'const a = 1;'.padEnd(length - 2) + '/*', 'comment'],
+      ['close', '/*', 'x'.repeat(length - 2) + '*/', 'keyword'],
+    ])('keeps the next line correct after a long %s delimiter', async (_, first, boundary, tone) => {
+      const real = await vi.importActual<typeof import('../workspaceDiffHighlighter')>('../workspaceDiffHighlighter')
+      highlightWorkspaceCodeMock.mockImplementationOnce(real.highlightWorkspaceCode)
+      const value = [first, boundary, 'const next = 42', tone === 'comment' ? '*/' : 'const end = 3'].join('\n')
+      renderSurface({ value })
+
+      const checkRows = () => {
+        const code = screen.getByTestId('workspace-code')
+        const rows = code.querySelectorAll('[data-workspace-line-number] > span')
+        expect(Array.from(rows, row => row.textContent).join('\n')).toBe(value)
+        const next = rows[2]?.querySelector<HTMLElement>('span:not(:empty)')
+        expect(next?.textContent).toMatch(/^const/)
+        expect(next?.style.color).toBe(`var(--color-code-${tone})`)
+      }
+      expect(screen.getByTestId('workspace-code')).toHaveAttribute('data-highlight-engine', 'prism')
+      checkRows()
+      await act(async () => {
+        await vi.dynamicImportSettled()
+        await highlightWorkspaceCodeMock.mock.results[0]?.value
+      })
+      if (length === 999) expect(screen.getByTestId('workspace-code')).toHaveAttribute('data-highlight-engine', 'shiki')
+      checkRows()
+    })
   })
 
   it('highlights the visible budget boundary even with a long line below the fold', async () => {
@@ -358,6 +408,35 @@ describe('CodeSurface', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
     expect(anchor).toHaveFocus()
     expect(onAddLineComment).not.toHaveBeenCalled()
+  })
+
+  it('keeps keyboard focus on the selected gutter when highlighting finishes during a draft', async () => {
+    const user = userEvent.setup()
+    let finishHighlight!: () => void
+    highlightWorkspaceCodeMock.mockReturnValueOnce(new Promise(resolve => {
+      finishHighlight = () => resolve({ engine: 'shiki', tokensByLine: [[{ content: 'const a = 1' }]] })
+    }))
+    const { container } = renderSurface({ value: 'const a = 1', reveal: { line: 1, nonce: 1 } })
+    await user.tab()
+    await user.keyboard('{Enter}')
+    await user.keyboard('draft')
+    await user.tab({ shift: true })
+    const line = screen.getByRole('button', { name: 'Comment line 1' })
+    expect(line).toHaveFocus()
+
+    const surface = container.firstElementChild as HTMLElement
+    Object.defineProperty(surface, 'clientHeight', { value: 100 })
+    surface.scrollTop = 40
+    await act(async () => finishHighlight())
+    expect(screen.getByTestId('workspace-code')).toHaveAttribute('data-highlight-engine', 'shiki')
+    expect(surface.scrollTop).toBe(40)
+    expect(line).toHaveFocus()
+    expect(line).toHaveAttribute('aria-pressed', 'true')
+    await user.tab()
+    expect(screen.getByRole('textbox')).toHaveFocus()
+    expect(screen.getByRole('textbox')).toHaveValue('draft')
+    await user.keyboard('{Escape}')
+    expect(line).toHaveFocus()
   })
 
   it('renders shiki tokens with their colour and weight, never a synthetic italic', async () => {

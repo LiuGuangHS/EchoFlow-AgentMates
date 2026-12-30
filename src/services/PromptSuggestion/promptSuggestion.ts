@@ -1,7 +1,6 @@
 import { getIsNonInteractiveSession } from '../../bootstrap/state.js'
 import type { AppState } from '../../state/AppState.js'
 import type { Message } from '../../types/message.js'
-import type { QueuedCommand } from '../../types/textInputTypes.js'
 import { isAgentSwarmsEnabled } from '../../utils/agentSwarmsEnabled.js'
 import { count } from '../../utils/array.js'
 import { isEnvDefinedFalsy, isEnvTruthy } from '../../utils/envUtils.js'
@@ -26,6 +25,8 @@ import {
 } from '../analytics/index.js'
 import { currentLimits } from '../claudeAiLimits.js'
 import { isSpeculationEnabled, startSpeculation } from './speculation.js'
+
+export { isUserStartedCommand } from '../../types/textInputTypes.js'
 
 let currentAbortController: AbortController | null = null
 
@@ -92,20 +93,6 @@ export function shouldEnablePromptSuggestion(): boolean {
       'setting' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   })
   return enabled
-}
-
-/**
- * True when a queued command came from the user typing a prompt, as opposed
- * to task notifications, teammate/channel deliveries, scheduled tasks, host
- * notices or other system-injected turns.
- */
-export function isUserStartedCommand(
-  command: Pick<QueuedCommand, 'mode' | 'isMeta' | 'isSynthetic' | 'origin'>,
-): boolean {
-  if (command.mode !== 'prompt' || command.isMeta || command.isSynthetic) {
-    return false
-  }
-  return command.origin === undefined || command.origin.kind === 'human'
 }
 
 export function abortPromptSuggestion(): void {

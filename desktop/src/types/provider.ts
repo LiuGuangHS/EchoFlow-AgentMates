@@ -53,6 +53,7 @@ export type ImageGenerationConfig = {
 }
 
 export type RequestCompatibility = {
+  omitClientIdentity?: boolean
   maxOutputTokens?: number
   outputTokenLimit?: number
   outputTokenField?: 'auto' | 'max_tokens' | 'max_completion_tokens' | 'omit'

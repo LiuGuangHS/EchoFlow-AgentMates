@@ -5,13 +5,13 @@ import { SessionChatHeader, SessionChatSurface } from './SessionChatSurface'
 
 describe('SessionChatSurface', () => {
   it.each([
-    { compact: false, mobileLayout: false, gutter: 'px-6' },
-    { compact: true, mobileLayout: false, gutter: 'px-4' },
-    { compact: false, mobileLayout: true, gutter: 'px-3' },
-    { compact: true, mobileLayout: true, gutter: 'px-3' },
-  ])('aligns the header with the composer at $gutter', ({ compact, mobileLayout, gutter }) => {
+    { compact: false, mobileLayout: false, gutter: 'px-6', paddingY: 'py-3' },
+    { compact: true, mobileLayout: false, gutter: 'px-4', paddingY: 'py-2.5' },
+    { compact: false, mobileLayout: true, gutter: 'px-3', paddingY: 'py-2.5' },
+    { compact: true, mobileLayout: true, gutter: 'px-3', paddingY: 'py-2.5' },
+  ])('aligns the header with the composer at $gutter', ({ compact, mobileLayout, gutter, paddingY }) => {
     render(<SessionChatHeader title="Conversation" compact={compact} mobileLayout={mobileLayout} />)
-    expect(screen.getByTestId('session-header')).toHaveClass(gutter)
+    expect(screen.getByTestId('session-header')).toHaveClass(gutter, paddingY)
   })
 
   it('keeps every conversation on the main session column measure', () => {

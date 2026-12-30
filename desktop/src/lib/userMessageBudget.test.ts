@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import type { ExpertiseSelection } from '../../../src/shared/expertise'
 import { checkUserMessageBudget, userMessageFrame } from './userMessageBudget'
 import { isPublicAccessRuntime } from './publicAccessRuntime'
 
@@ -9,6 +10,33 @@ vi.mock('./phoneWorkspace', () => ({ getPhoneWorkspace: () => phone.current }))
 beforeEach(() => { phone.current = null })
 
 describe('user message transport limits', () => {
+  it('charges the original expertise snapshot together with attachments, references and delivery identity', () => {
+    vi.mocked(isPublicAccessRuntime).mockReturnValue(false)
+    const draft: ExpertiseSelection = { version: 1, ids: ['research', 'coding'] }
+    const frame = userMessageFrame('复核 "🌏"', [{ type: 'image', data: 'AA==' }], [{ sessionId: 'ref' }], true, draft)
+    const clientMessageId = '4294967295-4294967295-4294967295-4294967295'
+    const expected = {
+      type: 'user_message', content: '复核 "🌏"', attachments: [{ type: 'image', data: 'AA==' }],
+      sessionReferences: [{ sessionId: 'ref' }], ultracode: true, clientMessageId,
+      expertise: { version: 1, ids: ['research', 'coding'] },
+    }
+    draft.ids.splice(0, 2, 'writing')
+    const bytes = new TextEncoder().encode(JSON.stringify(expected)).byteLength
+    const preflightBytes = new TextEncoder().encode(JSON.stringify(frame)).byteLength
+    expect(checkUserMessageBudget(frame, preflightBytes / (1024 * 1024))).toBe(true)
+    frame.clientMessageId = clientMessageId
+    expect(checkUserMessageBudget(frame, preflightBytes / (1024 * 1024))).toBe(false)
+    expect(checkUserMessageBudget(frame, (bytes - 1) / (1024 * 1024))).toBe(false)
+    expect(checkUserMessageBudget(frame, bytes / (1024 * 1024))).toBe(true)
+    expect(frame).toEqual(expected)
+  })
+
+  it('keeps general and legacy prompts on the original wire format', () => {
+    const legacy = userMessageFrame('again')
+    expect(userMessageFrame('again', undefined, [], false, { version: 1, ids: [] })).toEqual(legacy)
+    expect(JSON.stringify(legacy)).toBe('{"type":"user_message","content":"again"}')
+  })
+
   it.each([true, false])('checks the native transport before consuming a draft (remote=%s)', remote => {
     vi.mocked(isPublicAccessRuntime).mockReturnValue(false)
     phone.current = { remote }

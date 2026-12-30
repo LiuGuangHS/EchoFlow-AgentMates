@@ -76,6 +76,7 @@ beforeAll(async () => {
     },
     websocket: {
       open(socket) {
+        socket.subscribe(socket.data.sessionId)
         socket.send(JSON.stringify({ type: 'connected' }))
       },
       message(socket, raw) {
@@ -368,6 +369,13 @@ describe('permission approvals', () => {
   const press = (value: Record<string, unknown>, operator: string | null = user, chatId: string | null = chat) =>
     feishu.handleCardAction({ operator: { open_id: operator ?? undefined }, action: { value }, context: { open_chat_id: chatId ?? undefined } })
 
+  async function sendInstance(sessionId: string, requestInstanceId: string) {
+    const count = permissionCards().length
+    server.publish(sessionId, JSON.stringify({ ...request('req-reused'), requestInstanceId }))
+    await waitFor(() => permissionCards().length > count, 'permission card ' + requestInstanceId)
+    return permissionCards()[count].body.elements.at(-1).columns.map((column: any) => column.elements[0].value)
+  }
+
   test('renders one card per request with allow, always and deny buttons, and flags paths outside the work dir', async () => {
     await openSession()
     await feishu.handleServerMessage(chat, request('req-1'))
@@ -416,6 +424,52 @@ describe('permission approvals', () => {
       { type: 'permission_response', requestId: 'req-c', allowed: false },
     ])
     expect(received.every(item => item.sessionId === sessionId)).toBe(true)
+  })
+
+  test('a reused request ID rejects old Feishu actions and submits only the current instance once', async () => {
+    const sessionId = await openSession()
+    const old = await sendInstance(sessionId, 'first')
+    const current = await sendInstance(sessionId, 'second')
+
+    expect((await press(old[0])).toast.type).toBe('warning')
+    expect((await press({ action: 'permit', requestId: 'req-reused', allowed: true })).toast.type).toBe('warning')
+    expect(clientMessages('permission_response')).toEqual([])
+    const permit = { action: 'permit', requestId: 'req-reused', requestInstanceId: 'second' }
+    expect(old[0].requestInstanceId).toBe('first')
+    expect(current).toEqual([
+      { ...permit, allowed: true },
+      { ...permit, allowed: true, rule: 'always' },
+      { ...permit, allowed: false },
+    ])
+
+    expect((await press(current[1])).toast.content).toContain('权限响应已发送')
+    expect((await press(current[1])).toast.content).toContain('请勿重复提交')
+    await waitFor(() => clientMessages('permission_response').length > 0, 'permission response')
+    expect(clientMessages('permission_response')).toEqual([
+      { type: 'permission_response', requestId: 'req-reused', requestInstanceId: 'second', allowed: true, rule: 'always' },
+    ])
+  })
+
+  test.each(['1', '/always req-reused'])('queued Feishu reply %s cannot approve a reused request ID', async reply => {
+    const sessionId = await openSession()
+    await sendInstance(sessionId, 'first')
+    const gate = Promise.withResolvers<void>()
+    void enqueue(chat, () => gate.promise)
+    const queued = say(reply)
+    try {
+      await sendInstance(sessionId, 'second')
+    } finally {
+      gate.resolve()
+      await queued
+    }
+
+    expect(notices().at(-1)).toContain('未找到待确认的权限请求')
+    expect(clientMessages('permission_response')).toEqual([])
+    await say('3')
+    await waitFor(() => clientMessages('permission_response').length > 0, 'permission response')
+    expect(clientMessages('permission_response')).toEqual([
+      { type: 'permission_response', requestId: 'req-reused', requestInstanceId: 'second', allowed: false },
+    ])
   })
 
   test('card buttons warn when the session socket is gone and ignore unauthorized or malformed callbacks', async () => {

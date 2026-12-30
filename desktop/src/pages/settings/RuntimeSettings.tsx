@@ -4,6 +4,7 @@ import { SettingsPageHeader, SettingsSection } from '@/components/settings/Setti
 import { getDesktopHost } from '@/lib/desktopHost'
 import type { DeepSeekHarnessStatus, RuntimeDiscoveryResult, RuntimeInstallation } from '@/lib/desktopHost/types'
 import { useTranslation } from '@/i18n'
+import { useSessionCliRuntimeStore } from '@/stores/sessionCliRuntimeStore'
 import { isDesktopRuntime } from '@/lib/desktopRuntime'
 import { getPhoneWorkspace } from '@/lib/phoneWorkspace'
 import { AgentPreferences, RuntimeBehaviorSettings } from './RuntimeBehaviorSettings'
@@ -178,6 +179,7 @@ function ClaudeCodeRuntimeCard() {
 
   const applyStatus = (status: { defaultRuntimeId: ClaudeCodeRuntimeId, hasInstalledRuntime: boolean, installedPath?: string | null }) => {
     setRuntime(status.defaultRuntimeId)
+    useSessionCliRuntimeStore.setState({ defaultRuntime: status.defaultRuntimeId })
     setHasInstalledRuntime(status.hasInstalledRuntime)
     setInstalledPath(status.installedPath ?? null)
   }

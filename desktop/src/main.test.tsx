@@ -1,4 +1,5 @@
 import React from 'react'
+import ReactDOM from 'react-dom/client'
 import '@testing-library/jest-dom'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, screen } from '@testing-library/react'
@@ -45,6 +46,59 @@ describe('desktop bootstrap', () => {
     vi.clearAllMocks()
   })
 
+  it('runs startup migrations on the phone workspace snapshot after the native welcome', async () => {
+    vi.resetModules()
+    vi.stubEnv('MODE', 'phone-workspace')
+    const postMessage = vi.fn()
+    vi.stubGlobal('AgentMates', { postMessage })
+    const memory = new Map<string, string>()
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => memory.get(key) ?? null,
+      setItem: (key: string, value: string) => memory.set(key, value),
+      removeItem: (key: string) => memory.delete(key),
+    })
+    // These listeners normally live for the lifetime of the renderer.
+    vi.doMock('./stores/chatAppearanceStore', () => ({ initializeChatAppearance: vi.fn() }))
+    vi.doMock('./lib/workspace/persistenceBridge', () => ({ initWorkspacePersistence: vi.fn() }))
+    const createRoot = vi.spyOn(ReactDOM, 'createRoot')
+    const tabs = JSON.stringify({
+      openTabs: [{ sessionId: 'first', title: 'First', type: 'session' }],
+      activeTabId: null,
+    })
+    const welcome = { type: 'welcome', name: 'Fixture phone', preferences: { 'agentmates-open-tabs': tabs } }
+    let tabsAtMigration: string | null = null
+    mocks.runDesktopPersistenceMigrations.mockImplementationOnce(() => {
+      tabsAtMigration = window.localStorage.getItem('agentmates-open-tabs')
+    })
+    document.body.innerHTML = '<div id="root"></div>'
+
+    try {
+      vi.spyOn(await import('./lib/appZoom'), 'initializeAppZoom').mockResolvedValue(1)
+      vi.spyOn(await import('./i18n/locale'), 'initializeLocale').mockResolvedValue('en')
+      await act(async () => {
+        await import('./main')
+        expect(postMessage).toHaveBeenCalledWith(JSON.stringify({ type: 'hello' }))
+        expect(mocks.runDesktopPersistenceMigrations).not.toHaveBeenCalled()
+        window.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(welcome) }))
+        await vi.dynamicImportSettled()
+      })
+
+      expect(await screen.findByText('Auto boot app')).toBeInTheDocument()
+      expect(mocks.runDesktopPersistenceMigrations).toHaveBeenCalledExactlyOnceWith(undefined, { phoneWorkspace: true })
+      expect(tabsAtMigration).toBe(tabs)
+    } finally {
+      window.dispatchEvent(new Event('pagehide'))
+      const root = createRoot.mock.results[0]
+      if (root?.type === 'return') act(() => root.value.unmount())
+      mocks.runDesktopPersistenceMigrations.mockReset()
+      vi.doUnmock('./lib/workspace/persistenceBridge')
+      vi.doUnmock('./stores/chatAppearanceStore')
+      vi.unstubAllGlobals()
+      vi.unstubAllEnvs()
+      vi.resetModules()
+    }
+  })
+
   it('runs startup migrations and renders the app without top-level await', async () => {
     document.body.innerHTML = '<div id="root"></div>'
 
@@ -55,6 +109,7 @@ describe('desktop bootstrap', () => {
 
     expect(await screen.findByText('Auto boot app')).toBeInTheDocument()
     expect(mocks.runDesktopPersistenceMigrations).toHaveBeenCalledTimes(1)
+    expect(mocks.runDesktopPersistenceMigrations).toHaveBeenCalledWith(undefined, { phoneWorkspace: false })
     expect(window.__AGENTMATES_BOOTSTRAPPED__).toBe(true)
   })
 

@@ -4,6 +4,7 @@ import { encodeWav } from '../features/voiceInput/wav'
 import { appendReplayedUserMessage, extractRestoredUserDisplay, mapHistoryMessagesToUiMessages, reconcileFirstDraft } from '../stores/chatStore'
 
 const sessionId = '073b8670-9249-4ea5-8241-93295d30d2e6'
+const pendingCreationId = 'f7aceac1-734a-4658-8ea7-5ab064108203'
 const localDevice = { name: 'Fixture phone', projectRoot: '/private/project' }
 const outbound: WorkspaceRequest[] = []
 const port = {
@@ -74,6 +75,206 @@ afterEach(() => {
 })
 
 describe('phone workspace bootstrap', () => {
+  it('sends generated files only to the local native picker and reports success, cancellation and failure', async () => {
+    vi.useRealTimers()
+    const phone = await start({ name: 'Computer', remote: true, fileExport: true })
+    const png = new Blob([Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10, 1)], { type: 'image/png' })
+    const name = 'agentmates-token-usage-20261229.png'
+    for (const [index, status] of [200, 204, 500].entries()) {
+      const id = index + 1
+      const saved = phone.saveExport(name, png)
+      await vi.waitFor(() => expect(outbound).toHaveLength(1))
+      expect(outbound.shift()).toEqual({ type: 'saveExport', id, name, data: 'iVBORw0KGgoB' })
+      receive({ type: 'response', id, status })
+      if (status === 500) await expect(saved).rejects.toThrow()
+      else await expect(saved).resolves.toBe(status === 200)
+    }
+    await expect(phone.saveExport(name, new Blob([new Uint8Array(9 * 1024 * 1024 + 1)]))).rejects.toThrow()
+    const late = phone.saveExport(name, png)
+    await vi.waitFor(() => expect(outbound).toHaveLength(1))
+    window.dispatchEvent(new Event('pagehide'))
+    await expect(late).rejects.toThrow()
+    expect(outbound.at(-1)).toEqual({ type: 'cancel', id: 4 })
+  })
+
+  it('exports the same full session via the local picker and distinguishes cancellation from failure', async () => {
+    vi.useRealTimers()
+    await start({ ...localDevice, fileExport: true, markdownExport: true })
+    const { runSessionMarkdown } = await import('./sessionMarkdown')
+    for (const status of [204, 500, 200, 'cancel'] as const) {
+      const controller = new AbortController()
+      const save = runSessionMarkdown(sessionId, '计划', 'export', controller.signal)
+      const read = outbound.shift()
+      expect(read).toMatchObject({ type: 'request', method: 'GET', path: '/api/sessions/' + sessionId + '/messages?mode=full' })
+      if (read?.type !== 'request') throw Error('Missing history read')
+      receive({ type: 'response', id: read.id, status: 200, body: { messages: [] } })
+      await vi.waitFor(() => expect(outbound).toHaveLength(1))
+      const id = read.id + 1
+      expect(outbound.shift()).toMatchObject({ type: 'saveExport', id, sessionId, name: '计划.md' })
+      if (status === 'cancel') {
+        controller.abort()
+        expect(outbound.shift()).toEqual({ type: 'cancel', id })
+        receive({ type: 'response', id, status: 200 })
+      } else receive({ type: 'response', id, status })
+      const expected = status === 200 ? 'common.fileSaved' : status === 500 ? 'sidebar.exportFailed' : undefined
+      await expect(save).resolves.toBe(expected)
+    }
+  })
+
+  it('fails explicitly on a package without the local save picker', async () => {
+    const phone = await start()
+    await expect(phone.saveExport('A.echoflow-skin.zip', new Blob(['zip']))).rejects.toThrow()
+    expect(outbound).toEqual([])
+  })
+
+  it('requires both export flags for Markdown and ignores malformed or late capabilities', async () => {
+    const phone = await start({ name: 'Earlier host', markdownExport: true, fileExport: 'true' as unknown as boolean })
+    receive({ type: 'welcome', ...localDevice, fileExport: true, durableDrafts: true })
+    expect(phone).toMatchObject({ fileExport: false, markdownExport: false, durableDrafts: false })
+    await expect(phone.saveExport('draft.md', new Blob(['# draft\n']), {
+      sessionId, signal: new AbortController().signal,
+    })).rejects.toThrow()
+    expect(outbound).toEqual([])
+  })
+
+  it('binds Markdown export to a session and cancels encoding and the pending picker', async () => {
+    vi.useRealTimers()
+    const phone = await start({ ...localDevice, fileExport: true, markdownExport: true })
+    const markdown = new Blob(['# draft\n'], { type: 'text/markdown' })
+    const invalid = { sessionId: '../other', signal: new AbortController().signal }
+    await expect(phone.saveExport('draft.md', markdown, invalid)).rejects.toThrow('Session export unavailable')
+    await expect(phone.saveExport('empty.md', new Blob())).rejects.toThrow()
+    const encoding = new AbortController()
+    const skipped = phone.saveExport('draft.md', markdown, { sessionId, signal: encoding.signal })
+    encoding.abort()
+    await expect(skipped).rejects.toMatchObject({ name: 'AbortError' })
+    expect(outbound).toEqual([])
+    const picker = new AbortController()
+    const result = phone.saveExport('draft.md', markdown, { sessionId, signal: picker.signal })
+    await vi.waitFor(() => expect(outbound).toHaveLength(1))
+    expect(outbound.shift()).toEqual({ type: 'saveExport', id: 1, name: 'draft.md', data: btoa('# draft\n'), sessionId })
+    picker.abort()
+    receive({ type: 'response', id: 1, status: 200 })
+    await expect(result).rejects.toMatchObject({ name: 'AbortError' })
+    expect(outbound).toEqual([{ type: 'cancel', id: 1 }])
+  })
+
+  it('aborts an export when the connection changes during encoding, even if its address is restored', async () => {
+    vi.useRealTimers()
+    const phone = await start({ ...localDevice, fileExport: true, markdownExport: true })
+    const abort = vi.spyOn(FileReader.prototype, 'abort')
+    const saving = phone.saveExport('A.echoflow-skin.zip', new Blob(['zip']))
+    const session = { sessionId, signal: new AbortController().signal }
+    const markdown = phone.saveExport('draft.md', new Blob(['# draft\n']), session)
+    const original = renderer.getBaseUrl()
+    renderer.setBaseUrl('https://replacement.example')
+    renderer.setBaseUrl(original)
+    await Promise.all([saving, markdown].map(result => expect(result).rejects.toMatchObject({ name: 'AbortError' })))
+    expect(abort).toHaveBeenCalledTimes(2)
+    expect(outbound).toEqual([])
+  })
+
+  it('retires a failed document before a late storage receipt can release its first send', async () => {
+    const phone = await start({ ...localDevice, durableDrafts: true })
+    const launch = renderer.watchPhoneFirstSend()
+    phone.creating.add('pending')
+    const committed = phone.flushDrafts(launch.signal)
+    phone.startup('failed')
+    receive({ type: 'response', id: 1, status: 204 })
+    await expect(committed).rejects.toThrow()
+    expect(launch.signal.aborted).toBe(true)
+    expect(phone.connected).toBe(false)
+    expect(phone.creating.size).toBe(0)
+    window.dispatchEvent(new Event('pagehide'))
+    expect(outbound.filter(item => item.type === 'cancel')).toEqual([{ type: 'cancel', id: 1 }])
+  })
+
+  it('cancels a paired first handshake on the native network change and removes the listener on page replacement', async () => {
+    await start({ name: 'Paired laptop', remote: true })
+    const first = renderer.watchPhoneFirstSend()
+    receive({ type: 'networkChanged' })
+    expect(first.signal.aborted).toBe(true)
+    window.dispatchEvent(new Event('pagehide'))
+    const next = renderer.watchPhoneFirstSend()
+    receive({ type: 'networkChanged' })
+    expect(next.signal.aborted).toBe(false)
+    next.abort()
+  })
+
+  it.each([localDevice, { name: 'Computer', remote: true }])('cancels a waiting launch and checks the existing session once on return to $name', async host => {
+    await start(host)
+    const { wsManager } = renderer
+    wsManager.connect(sessionId)
+    const id = takeId('connect')
+    receive({ type: 'open', id })
+    const ready = renderer.watchPhoneFirstSend()
+    receive({ type: 'visibility', active: true })
+    expect(ready.signal.aborted).toBe(false)
+    receive({ type: 'visibility', active: false })
+    expect(ready.signal.aborted).toBe(true)
+    expect(outbound).toEqual([])
+    receive({ type: 'visibility', active: true })
+    receive({ type: 'visibility', active: true })
+    expect(outbound.splice(0)).toEqual([{ type: 'send', id, data: JSON.stringify({ type: 'ping' }) }])
+    receive({ type: 'message', id, data: JSON.stringify({ type: 'pong' }) })
+    vi.advanceTimersByTime(10_001)
+    expect(wsManager.isSynchronized(sessionId)).toBe(true)
+    expect(outbound).toEqual([])
+    receive({ type: 'visibility', active: false })
+    receive({ type: 'visibility', active: true })
+    vi.advanceTimersByTime(10_001)
+    expect(outbound.splice(0)).toEqual([
+      { type: 'send', id, data: JSON.stringify({ type: 'ping' }) }, { type: 'close', id },
+    ])
+    receive({ type: 'closed', id })
+    vi.advanceTimersByTime(1_000)
+    const next = takeId('connect')
+    receive({ type: 'open', id: next })
+    expect(outbound).toEqual([{ type: 'send', id: next, data: JSON.stringify({ type: 'sync_state' }) }])
+  })
+
+  it('delivers only visibility transitions, ignoring network changes on the local device', async () => {
+    await start()
+    const first = renderer.watchPhoneFirstSend()
+    const visibility = vi.fn()
+    window.addEventListener('phone-foreground', visibility)
+    window.addEventListener('phone-background', visibility)
+    try {
+      receive({ type: 'networkChanged' })
+      receive({ type: 'visibility', active: true })
+      receive({ type: 'visibility', active: 0 as unknown as boolean })
+      expect(first.signal.aborted).toBe(false)
+      for (const active of [false, false, true, true]) receive({ type: 'visibility', active })
+      expect(first.signal.aborted).toBe(true)
+      window.dispatchEvent(new Event('pagehide'))
+      receive({ type: 'visibility', active: false })
+      expect(visibility.mock.calls.map(([event]) => event.type)).toEqual(['phone-background', 'phone-foreground'])
+    } finally {
+      first.abort()
+      window.removeEventListener('phone-foreground', visibility)
+      window.removeEventListener('phone-background', visibility)
+    }
+  })
+
+  it.each([true, false, undefined])('reads the phone launcher flag from a paired bridge (%s)', async canStartPhone => {
+    const workspace = await start({ name: 'Desk', canStartPhone })
+    expect(workspace.canStartPhone).toBe(canStartPhone ?? true)
+  })
+
+  it('keeps a handoff request pending through unnumbered native broadcasts', async () => {
+    const phone = await start({ name: 'Desk', remote: true, handoff: true })
+    expect(phone.handoff).toBe(true)
+    const prepared = renderer.api.post('/api/workspace-handoff/prepare', { sessionId, review: false })
+    const id = takeId('request')
+    for (const notice of [{ type: 'visibility', active: true }, { type: 'networkChanged' }]) {
+      window.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(notice) }))
+    }
+    const body = { id: crypto.randomUUID(), sessionId, hostId: crypto.randomUUID(), expiresAt: Date.now() + 60_000 }
+    receive({ type: 'response', id, status: 200, body })
+    await expect(prepared).resolves.toEqual(body)
+    expect(outbound).toEqual([])
+  })
+
   it('uses the native photo picker and cancels on scope changes or document replacement', async () => {
     const phone = await start({ ...localDevice, photoPicker: true })
     expect(phone.photoPicker).toBe(true)
@@ -268,6 +469,30 @@ describe('phone workspace bootstrap', () => {
     expect(phone.newDraft).toBeUndefined()
   })
 
+  it('keeps a redirected first turn and its retry separate from both project editors', async () => {
+    const phone = await start()
+    const origin = '/private/project/A'
+    const target = '/private/project/B'
+    const draft = { input: 'from A', origin, workDir: target, team: true, attachments: [] }
+    phone.saveNewDraft({ ...draft, input: 'from B', origin: target }, target)
+    phone.saveNewDraft(draft, origin)
+    phone.transferFirstDraft(sessionId, draft, origin)
+    expect(phone.getProjectDraft(sessionId)).toBeUndefined()
+    expect(phone.getProjectDraft(origin)).toBeUndefined()
+    expect(phone.getProjectDraft(target)?.input).toBe('from B')
+    const retry = phone.restoreFirstDraft(sessionId)!
+    expect(retry).toMatchObject({ input: 'from A', agentTeam: true, retryFirstSend: true })
+    phone.saveNewDraft({ ...draft, input: 'new A' }, origin)
+    phone.saveSessionDraft(sessionId, { ...retry, input: 'retry' })
+    phone.saveNewDraft(undefined, target)
+    expect(phone.getSessionDraft(sessionId)?.input).toBe('retry')
+    expect(phone.getProjectDraft(origin)?.input).toBe('new A')
+    phone.saveNewDraft(undefined, origin)
+    expect(phone.newDraft).toBeUndefined()
+    expect(outbound.at(-1)).toEqual({ type: 'draft', origin, composer: null })
+    expect(phone.getSessionDraft(sessionId)?.input).toBe('retry')
+  })
+
   it('keeps the original project and the retry session separate through a redirected first turn', async () => {
     const phone = await start()
     const origin = '/private/project/A'
@@ -393,6 +618,116 @@ describe('phone workspace bootstrap', () => {
     expect(outbound).toEqual([{ type: 'hello' }])
   })
 
+  it('keeps first send compatible with a bridge without durable drafts', async () => {
+    const phone = await start()
+    expect(await phone.flushDrafts(new AbortController().signal)).toBe(true)
+    expect(outbound).toEqual([])
+    await expect(phone.flushDrafts(AbortSignal.abort())).rejects.toMatchObject({ name: 'AbortError' })
+    window.dispatchEvent(new Event('pagehide'))
+    await expect(phone.flushDrafts(new AbortController().signal)).rejects.toThrow()
+  })
+
+  it('settles each draft write only from its own first receipt and invalidates stale connections', async () => {
+    const phone = await start({ name: 'Computer', durableDrafts: true })
+    const signal = new AbortController().signal
+    const first = phone.flushDrafts(signal)
+    const second = phone.flushDrafts(signal)
+    expect(outbound.splice(0)).toEqual([{ type: 'flushDrafts', id: 1 }, { type: 'flushDrafts', id: 2 }])
+    receive({ type: 'response', id: 2, status: 507 })
+    receive({ type: 'response', id: 2, status: 204 })
+    receive({ type: 'response', id: 1, status: 204 })
+    await expect(Promise.all([first, second])).resolves.toEqual([true, false])
+    const { endConnection } = await import('../api/connectionLifetime')
+    const acknowledged = phone.flushDrafts(signal)
+    const pending = phone.flushDrafts(signal)
+    receive({ type: 'response', id: 3, status: 204 })
+    endConnection()
+    receive({ type: 'response', id: 4, status: 204 })
+    await expect(acknowledged).rejects.toThrow()
+    await expect(pending).rejects.toThrow()
+    expect(outbound).toEqual([{ type: 'flushDrafts', id: 3 }, { type: 'flushDrafts', id: 4 }, { type: 'cancel', id: 4 }])
+  })
+
+  it('waits for the native draft commit and cancels a pending receipt on disconnect', async () => {
+    const phone = await start({ ...localDevice, durableDrafts: true })
+    for (const status of [507, 204]) {
+      const result = phone.flushDrafts(new AbortController().signal)
+      const request = outbound.shift()
+      if (request?.type !== 'flushDrafts') throw Error('Expected draft commit')
+      receive({ type: 'response', id: request.id, status })
+      expect(await result).toBe(status === 204)
+    }
+    const controller = new AbortController()
+    const pending = phone.flushDrafts(controller.signal)
+    controller.abort()
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+    expect(outbound.splice(0)).toEqual([{ type: 'flushDrafts', id: 3 }, { type: 'cancel', id: 3 }])
+    const closing = phone.flushDrafts(new AbortController().signal)
+    window.dispatchEvent(new Event('pagehide'))
+    await expect(closing).rejects.toThrow('Host unavailable')
+    expect(outbound).toEqual([{ type: 'flushDrafts', id: 4 }, { type: 'cancel', id: 4 }])
+  })
+
+  it.each([true, false])('opens the earlier team and repository draft without replay (pending=%s)', async pending => {
+    const started = renderer.initializePhoneWorkspace()
+    const repository = { branch: 'review', worktree: true }
+    const composer = JSON.stringify({
+      input: 'inspect', phoneFirstTurn: { team: true, repository },
+      pendingFirstSend: pending ? '/agent reviewer inspect' : undefined, future: 'retained',
+    })
+    const attachments = '[{"id":"file","type":"file","name":"guide.md","data":"data:text/plain;base64,YQ=="}]'
+    receive({ type: 'welcome', name: 'Computer', sessionDrafts: { [sessionId]: { composer, attachments } } })
+    await started
+    const phone = renderer.getPhoneWorkspace()!
+    expect(phone.recoverableSessionIds()).toEqual([sessionId])
+    expect(outbound).toEqual([{ type: 'hello' }])
+    if (pending) {
+      expect(phone.getSessionDraft(sessionId)).toBeUndefined()
+      expect(phone.getPendingFirstDraft(sessionId)).toMatchObject({ pendingFirstSend: '/agent reviewer inspect', repository, agentTeam: true })
+      expect(phone.getPendingFirstDraft(sessionId)?.retryFirstSend).toBeUndefined()
+      phone.restoreFirstDraft(sessionId)
+    }
+    const retry = phone.getSessionDraft(sessionId)!
+    expect(retry).toMatchObject({ input: 'inspect', agentTeam: true, repository, retryFirstSend: true, attachments: JSON.parse(attachments) })
+    phone.saveSessionDraft(sessionId, { ...retry, input: 'more' })
+    const last = outbound.at(-1)
+    if (last?.type !== 'sessionDraft' || !last.composer) throw Error('Expected an updated draft')
+    expect(JSON.parse(last.composer)).toEqual({ input: 'more', agentTeam: true, repository, retryFirstSend: true, future: 'retained' })
+    expect(last.attachments).toBeUndefined()
+    expect(outbound.some(message => message.type === 'send')).toBe(false)
+  })
+
+  it('keeps one copy of inline pixels in drafts and queued messages without dropping independent previews', async () => {
+    const phone = await start()
+    const data = 'data:image/png;base64,AQID'
+    const image = { type: 'image' as const, name: 'demo.png', data }
+    const attachments = [{ id: 'a', ...image, previewUrl: data },
+      { id: 'b', ...image, data: 'data:image/png;base64,BBBB', previewUrl: 'data:image/jpeg;base64,QQ==' }]
+    const draft = { input: 'inspect', attachments, team: false, workDir: '' }
+    phone.saveNewDraft(draft, '')
+    phone.saveSessionDraft(sessionId, draft)
+    for (const item of outbound.splice(0)) {
+      if (item.type !== 'draft' && item.type !== 'sessionDraft') throw Error('Expected draft')
+      expect(JSON.parse(item.attachments!)).toEqual([{ id: 'a', ...image }, attachments[1]])
+    }
+    const queued = { id: 'q', createdAt: 5, content: 'wait', displayContent: 'wait', attachments: [image], displayAttachments: [image] }
+    phone.saveQueue(sessionId, [queued])
+    const frame = outbound.shift()
+    if (frame?.type !== 'sessionQueue' || !frame.value) throw Error('Expected queue')
+    expect(frame.value.split(data)).toHaveLength(2)
+    const restarted = new renderer.PhoneWorkspace(port)
+    const pending = restarted.start()
+    receive({ type: 'welcome', ...localDevice, queues: { [sessionId]: frame.value } })
+    await pending
+    expect(restarted.getQueue(sessionId)).toEqual([{ ...queued, paused: true }])
+    expect(restarted.hasSessionDraft(sessionId)).toBe(true)
+    expect(restarted.recoverableSessionIds()).toEqual([sessionId])
+    restarted.clearSession(sessionId)
+    expect(restarted.hasSessionDraft(sessionId)).toBe(false)
+    expect(restarted.recoverableSessionIds()).toEqual([])
+    expect(outbound.at(-1)).toEqual({ type: 'sessionQueue', sessionId, value: null })
+  })
+
   it('restores an unsent session editor without sending it or resending its attachments', async () => {
     const started = renderer.initializePhoneWorkspace()
     const composer = JSON.stringify({ input: 'follow up', mentions: [], extra: 'keep' })
@@ -414,6 +749,180 @@ describe('phone workspace bootstrap', () => {
       { type: 'sessionDraft', sessionId, composer: JSON.stringify({ input: 'revised', mentions: [], extra: 'keep' }) },
       { type: 'sessionDraft', sessionId, composer: null },
     ])
+  })
+
+  it('keeps an empty folder switch recoverable only while its original session owns the lookup key', async () => {
+    const phone = await start({ ...localDevice, durableDrafts: true })
+    const editor = { input: '', attachments: [] }
+    phone.saveSessionDraft(sessionId, { ...editor, pendingCreationId })
+    phone.saveSessionDraft(sessionId, editor)
+    expect(phone.firstDraftSessionIds()).toEqual([])
+    expect(phone.recoverableSessionIds()).toEqual([sessionId])
+    expect(phone.getSessionDraft(sessionId)?.pendingCreationId).toBe(pendingCreationId)
+    phone.saveSessionDraft(sessionId, { ...editor, input: 'keep', pendingCreationId: undefined })
+    expect(phone.recoverableSessionIds()).toEqual([])
+    expect(phone.getSessionDraft(sessionId)?.input).toBe('keep')
+    phone.saveSessionDraft(sessionId, { ...editor, pendingCreationId })
+    phone.saveSessionDraft(sessionId)
+    expect(phone.recoverableSessionIds()).toEqual([])
+    phone.saveSessionDraft(sessionId, { ...editor, pendingCreationId })
+    phone.clearSession(sessionId)
+    expect(phone.recoverableSessionIds()).toEqual([])
+    expect(outbound.every(frame => frame.type === 'sessionDraft')).toBe(true)
+  })
+
+  it.each(['available', 'expired', 'cleared', 'replaced'])('probes only the original folder switch placeholder after restart (%s)', async outcome => {
+    const composer = JSON.stringify({ input: '', pendingCreationId })
+    const phone = await start({ ...localDevice, durableDrafts: true, sessionDrafts: { [sessionId]: { composer } } })
+    const { useSessionStore } = await import('../stores/sessionStore')
+    const loading = useSessionStore.getState().fetchSessions()
+    expect(outbound.shift()).toMatchObject({ type: 'request', method: 'GET', id: 1, path: expect.stringContaining('/api/sessions?') })
+    receive({ type: 'response', id: 1, status: 200, body: { sessions: [] } })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(outbound.shift()).toMatchObject({ type: 'request', method: 'GET', id: 2, path: '/api/sessions/' + sessionId + '/summary' })
+    receive({ type: 'response', id: 2, status: 404, body: { message: 'No transcript' } })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(outbound.shift()).toMatchObject({ type: 'request', method: 'GET', id: 3, path: '/api/sessions/' + sessionId + '/messages' })
+    if (outcome === 'cleared') {
+      phone.saveSessionDraft(sessionId)
+      expect(outbound.shift()).toEqual({ type: 'sessionDraft', sessionId, composer: null })
+    }
+    if (outcome === 'replaced') {
+      window.dispatchEvent(new Event('pagehide'))
+      expect(outbound.shift()).toEqual({ type: 'cancel', id: 3 })
+      expect(phone.recoverableSessionIds()).toEqual([])
+    }
+    receive(outcome === 'expired'
+      ? { type: 'response', id: 3, status: 404, body: { message: 'Gone' } }
+      : { type: 'response', id: 3, status: 200, body: { messages: [] } })
+    await loading
+    expect(useSessionStore.getState().sessions.map(row => row.id)).toEqual(outcome === 'available' ? [sessionId] : [])
+    expect(useSessionStore.getState().activeSessionId).toBeNull()
+    expect(outbound).toEqual([])
+    if (outcome === 'replaced') {
+      renderer = await loadRenderer()
+      const next = await start({ name: 'Other host', remote: true })
+      expect(next.recoverableSessionIds()).toEqual([])
+    }
+  })
+
+  it('ignores malformed folder switch keys and project drafts without hiding valid legacy session data', async () => {
+    const draft = (id: unknown) => ({ composer: JSON.stringify({ input: '', pendingCreationId: id }) })
+    const invalid = ['', ' ', null, true, [pendingCreationId], 'invalid', pendingCreationId.replace('-4', '-5'), pendingCreationId.replace('-8', '-0')]
+    const phone = await start({
+      ...localDevice, drafts: { '/project': draft(pendingCreationId) },
+      sessionDrafts: {
+        ...Object.fromEntries(invalid.map((value, i) => [pendingCreationId.slice(0, -1) + i, draft(value)])),
+        'invalid-id': draft(pendingCreationId),
+        [sessionId]: draft(pendingCreationId.toUpperCase()),
+      },
+    })
+    expect(phone.recoverableSessionIds()).toEqual([sessionId])
+    expect(phone.firstDraftSessionIds()).toEqual([])
+    expect(outbound).toEqual([])
+  })
+
+  it('rejects an incomplete queue snapshot before activating any recovered editor', async () => {
+    const started = renderer.initializePhoneWorkspace()
+    receive({
+      type: 'welcome', ...localDevice, durableDrafts: true,
+      sessionDrafts: { [sessionId]: { composer: '{"input":"draft"}' } },
+      queues: { [sessionId]: '[{"id":"q","content":"one","displayContent":"one","createdAt":2,"displayAttachments":[null]}]' },
+    })
+    await expect(started).rejects.toThrow('Invalid Android workspace draft')
+    const phone = renderer.getPhoneWorkspace()!
+    expect(phone.connected).toBe(false)
+    expect(phone.hasSessionDraft(sessionId)).toBe(false)
+    expect(outbound).toEqual([{ type: 'hello' }])
+  })
+
+  it('settles an uncertain first send in a single queue write and promotes the newer editor', async () => {
+    const phone = await start({
+      ...localDevice, durableDrafts: true,
+      sessionDrafts: { [sessionId]: { composer: JSON.stringify({ input: 'first', pendingFirstSend: true, pendingFirstUuid: 'mine' }) } },
+      followupDrafts: { [sessionId]: { composer: JSON.stringify({ input: 'second' }), attachments: '[{"name":"new.png"}]' } },
+    })
+    expect(phone.restoreFirstDraft(sessionId)).toBeUndefined()
+    expect(phone.getPendingFirstDraft(sessionId)?.pendingFirstUuid).toBe('mine')
+    const followup = phone.getSessionDraft(sessionId)
+    expect(followup).toMatchObject({ input: 'second', attachments: [{ name: 'new.png' }] })
+    const queue = [{
+      id: 'q', createdAt: 1, content: 'first', displayContent: 'first', firstSend: true as const,
+      paused: true, delivery: 'uncertain' as const, interruptedCli: 'mine',
+    }]
+    phone.saveQueue(sessionId, queue)
+    phone.saveQueue(sessionId, queue)
+    expect(outbound.splice(0)).toEqual([{ type: 'sessionQueue', sessionId, value: JSON.stringify(queue), settleFirst: true }])
+    expect(phone.getSessionDraft(sessionId)).toBe(followup)
+    expect(phone.getPendingFirstDraft(sessionId)).toBeUndefined()
+    phone.saveQueue(sessionId, [])
+    expect(phone.hasSessionDraft(sessionId)).toBe(true)
+    expect(phone.recoverableSessionIds()).toEqual([])
+    expect(outbound).toEqual([{ type: 'sessionQueue', sessionId, value: null }])
+  })
+
+  it('keeps the submitted creation separate from a newer project edit and retires only its lookup key', async () => {
+    const phone = await start({ ...localDevice, durableDrafts: true })
+    const origin = '/project'
+    const submitted = { input: 'first', attachments: [], workDir: origin, team: false, pendingCreationId: 'original' }
+    const edited = { ...submitted, input: 'second', pendingCreationId: 'other' }
+    phone.saveNewDraft(submitted, origin)
+    phone.saveNewDraft(edited, origin)
+    phone.transferFirstDraft(sessionId, submitted, origin, 'first', { branch: 'review' })
+    expect(phone.getProjectDraft(origin)).toBe(edited)
+    expect(phone.projectDraftPaths).toEqual([origin])
+    const frame = outbound.at(-1)
+    if (frame?.type !== 'sessionDraft' || !frame.composer) throw Error('Missing submitted draft')
+    expect(frame).not.toHaveProperty('fromProject')
+    expect(JSON.parse(frame.composer)).toEqual({
+      input: 'first', agentTeam: false, repository: { branch: 'review' }, pendingFirstSend: true,
+    })
+    const retry = phone.restoreFirstDraft(sessionId)
+    expect(retry).toMatchObject({ retryFirstSend: true, repository: { branch: 'review' } })
+    expect(retry?.phoneFirstTurn).toBeUndefined()
+    expect(outbound.some(message => message.type === 'send')).toBe(false)
+  })
+
+  it('keeps legacy launch options when an earlier editor writes a returned first turn', async () => {
+    const phone = await start()
+    const repository = { branch: 'work', worktree: true }
+    phone.saveSessionDraft(sessionId, { input: 'try', attachments: [], phoneFirstTurn: { team: true, repository } })
+    const frame = outbound.at(-1)
+    if (frame?.type !== 'sessionDraft' || !frame.composer) throw Error('Missing legacy draft')
+    expect(JSON.parse(frame.composer)).toEqual({ input: 'try', agentTeam: true, repository, retryFirstSend: true })
+    expect(phone.getSessionDraft(sessionId)?.phoneFirstTurn).toEqual({ team: true, repository })
+    expect(phone.recoverableSessionIds()).toEqual([sessionId])
+  })
+
+  it('releases a removed session’s legacy draft association without deleting the project editor', async () => {
+    const phone = await start()
+    const draft = { input: 'keep', team: false, attachments: [], workDir: '/work' }
+    phone.saveNewDraft(draft, draft.workDir, sessionId)
+    const release = phone.holdFirstDraft(sessionId)
+    phone.clearSession(sessionId)
+    expect(phone.getProjectDraft(draft.workDir)).toBe(draft)
+    expect(phone.hasSessionDraft(sessionId)).toBe(false)
+    expect(phone.recoverableSessionIds()).toEqual([])
+    expect(outbound).toHaveLength(1)
+    release()
+  })
+
+  it('moves an unsent retry with its attachments to an empty session, preserving an occupied destination', async () => {
+    const phone = await start({ ...localDevice, sessionDrafts: {
+      [sessionId]: { composer: '{"input":"earlier","pendingCreationId":"old","retryFirstSend":true}', attachments: '[{"name":"old.md"}]' },
+      occupied: { composer: '{"input":"keep"}' },
+    } })
+    const draft = phone.getSessionDraft(sessionId)!
+    phone.moveSessionDraft(sessionId, 'occupied', draft)
+    expect(phone.getSessionDraft('occupied')?.input).toBe('keep')
+    const repository = { branch: 'main' }
+    phone.moveSessionDraft(sessionId, 'empty', draft, repository)
+    expect(phone.hasSessionDraft(sessionId)).toBe(false)
+    expect(phone.getSessionDraft('empty')).toMatchObject({ input: 'earlier', retryFirstSend: true, repository })
+    expect(phone.getSessionDraft('empty')?.pendingCreationId).toBeUndefined()
+    expect(outbound).toEqual([{
+      type: 'sessionDraft', sessionId: 'empty', fromSession: sessionId, composer: expect.any(String),
+    }])
   })
 
   it('transfers legacy attachment bytes before clearing the unkeyed native draft', async () => {
@@ -703,6 +1212,29 @@ describe('phone workspace bootstrap', () => {
     expect(outbound.some(message => message.type === 'send')).toBe(false)
   })
 
+  it('restores a refused first send on the same session with its project files and no pending receipt', async () => {
+    const phone = await start()
+    const origin = '/private/project'
+    const draft = {
+      input: 'review', workDir: origin + '/notes', team: true, origin,
+      attachments: [{ type: 'file' as const, id: 'file1', name: 'guide.md', data: 'data:text/plain;base64,YQ==' }],
+    }
+    phone.saveNewDraft(draft, origin)
+    const repository = { branch: 'review', worktree: true }
+    phone.transferFirstDraft(sessionId, draft, origin, '/agent reviewer review', repository)
+    expect(outbound.at(-1)).toMatchObject({ type: 'sessionDraft', sessionId, fromProject: origin })
+    expect(phone.getPendingFirstDraft(sessionId)?.pendingFirstSend).toBe('/agent reviewer review')
+    const retry = phone.restoreFirstDraft(sessionId)
+    expect(phone.getProjectDraft(origin)).toBeUndefined()
+    expect(phone.newDraft).toBeUndefined()
+    expect(phone.getPendingFirstDraft(sessionId)).toBeUndefined()
+    expect(phone.getSessionDraft(sessionId)).toBe(retry)
+    expect(retry).toMatchObject({ input: 'review', attachments: draft.attachments, repository, retryFirstSend: true })
+    expect(outbound.at(-1)).toMatchObject({ type: 'sessionDraft', sessionId })
+    expect(outbound.at(-1)).not.toHaveProperty('attachments')
+    expect(outbound.some(event => event.type === 'send')).toBe(false)
+  })
+
   it('restores a refused first send with its project files and leaves no pending receipt', async () => {
     const phone = await start()
     const origin = '/private/project'
@@ -764,15 +1296,42 @@ describe('phone workspace bootstrap', () => {
     expect(outbound).toEqual([{ type: 'hello' }, { type: 'sessionDraft', sessionId, composer: null }])
   })
 
+  it('only accepts the recorded UUID for a pending first turn after reopening the view', async () => {
+    const composer = JSON.stringify({ input: 'run', pendingFirstSend: true, pendingFirstUuid: 'mine' })
+    const phone = await start({ ...localDevice, sessionDrafts: { [sessionId]: { composer } } })
+    const row = { id: 'msg', timestamp: 1, type: 'user_text' as const, content: 'run' }
+    const state = { historyStatus: 'ready' as const, connectionSnapshotReady: true, chatState: 'thinking' as const }
+    for (const transcriptMessageId of ['other', undefined]) {
+      reconcileFirstDraft(phone, sessionId, { ...state, messages: [{ ...row, transcriptMessageId }] })
+      expect(phone.getPendingFirstDraft(sessionId)?.input).toBe('run')
+    }
+    reconcileFirstDraft(phone, sessionId, {
+      ...state, messages: [{ ...row, transcriptMessageId: 'mine', content: 'normalized by the host' }],
+    })
+    expect(phone.hasSessionDraft(sessionId)).toBe(false)
+  })
+
+  it('drops the prior turn UUID when a first send returns to its editor', async () => {
+    const composer = JSON.stringify({ input: 'run', pendingFirstSend: true, pendingFirstUuid: 'mine' })
+    const phone = await start({ ...localDevice, sessionDrafts: { [sessionId]: { composer } } })
+    const retry = phone.restoreFirstDraft(sessionId)!
+    expect(retry.pendingFirstUuid).toBeUndefined()
+    phone.markFirstDraftPending(sessionId, retry, 'run')
+    expect(phone.getPendingFirstDraft(sessionId)?.pendingFirstUuid).toBeUndefined()
+  })
+
   it('keeps a newer session draft ahead of a delayed first turn receipt', async () => {
     const phone = await start()
     phone.transferFirstDraft(sessionId, { input: 'first', attachments: [], workDir: '', team: false }, '')
     phone.saveSessionDraft(sessionId, { input: 'second', attachments: [] })
+    expect(phone.getPendingFirstDraft(sessionId)?.input).toBe('first')
+    expect(phone.getSessionDraft(sessionId)?.input).toBe('second')
     const messages = [{ id: 'user', timestamp: 1, type: 'user_text' as const, content: 'first' }]
     expect(reconcileFirstDraft(phone, sessionId, {
       historyStatus: 'ready', connectionSnapshotReady: true, chatState: 'idle', messages,
     })).toBeUndefined()
     expect(phone.getSessionDraft(sessionId)?.input).toBe('second')
+    expect(phone.getPendingFirstDraft(sessionId)).toBeUndefined()
     expect(JSON.stringify(outbound.at(-1))).not.toContain('pendingFirstSend')
   })
 
@@ -1104,6 +1663,8 @@ describe('desktop API over the native port', () => {
 
   it('retires pending calls, subscriptions and reconnect timers when the device changes', async () => {
     const { wsManager, api } = renderer
+    const { connectionSignal } = await import('../api/connectionLifetime')
+    const original = connectionSignal()
     const pending = api.post('/api/sessions')
     const id = takeId('request')
     wsManager.connect(sessionId)
@@ -1120,6 +1681,7 @@ describe('desktop API over the native port', () => {
     await expect(api.get('/api/sessions')).rejects.toThrow()
     expect(listener).not.toHaveBeenCalled()
     expect(wsManager.getConnectedSessionIds()).toEqual([])
+    expect(original.aborted).toBe(true)
     expect(vi.getTimerCount()).toBe(0)
     expect(outbound).toEqual([{ type: 'close', id: socket }, { type: 'cancel', id }])
   })

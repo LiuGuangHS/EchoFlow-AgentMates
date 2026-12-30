@@ -17,6 +17,7 @@ import { encodeOpenAIReasoningEnvelope } from './openaiReasoning.js'
 
 export type OpenAIResponsesToAnthropicOptions = {
   preserveOpenAIReasoning?: boolean
+  costCurrency?: 'USD'
 }
 
 /**
@@ -52,7 +53,10 @@ export function openaiResponsesToAnthropic(
     model: response.model || model,
     stop_reason: terminal === 'max_tokens' ? 'max_tokens' : hasToolUse ? 'tool_use' : 'end_turn',
     stop_sequence: null,
-    usage: { ...openaiUsageToAnthropic(response.usage), ...(tier ? { service_tier: tier } : {}) },
+    usage: {
+      ...openaiUsageToAnthropic(response.usage, options.costCurrency),
+      ...(tier ? { service_tier: tier } : {}),
+    },
   }
 }
 

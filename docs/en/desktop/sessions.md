@@ -23,6 +23,46 @@ If you see **Could not save tab settings**, the change did not take effect. If y
 
 The small line under the session title is metadata: project path, branch, model. A session is bound to one directory — to work on a different project, start a new session.
 
+## Combine expertise
+
+In a standard session using the bundled engine on your local desktop, click **Expertise** (the layers icon) in the composer. Select any combination of Research, Coding, Data analysis, and Professional writing. One assistant applies the relevant methods together. In the compact composer, a count appears beside the icon only when at least one area is selected.
+
+:::steps
+1. Choose **Presets → Reproduce a paper** to select Research, Coding, and Data analysis together.
+2. Suggestions below the new session composer follow your selection. Type “Table 2, second row” and click **Reproduce a figure or table**. The draft now asks for the data split, code revision, metrics, and a comparison of published and measured values. Attach your paper and project files, review the draft, and click **Run**.
+3. To draft the methods section, keep Research, add Professional writing, and uncheck the other two. Click **Reset to general** to clear all selections.
+:::
+
+**Reuse a combination.** Choose **Presets → Save as preset** and give it a name. Under **My presets**, click a name to apply it or the pencil to edit the selection or delete it. Edits apply the next time you choose the preset.
+
+**Set defaults.** Open **New session defaults** to save the current selection for the project or globally. A manual choice takes precedence, followed by the project default, the global default, and finally General. A manual choice stays with the same draft when you switch projects. To start a project in General, click **Reset to general**, then **Set as project default**. **Remove project default** restores inheritance from the global setting.
+
+Reopening a session restores its last selection. Changes apply to your next new message. Queued messages and edited resends use the original message’s selection. Older messages use General.
+
+Expertise guides the assistant’s choice of evidence and verification steps. You manage plugins, skills, and tool permissions separately. For additional roles, choose an [expert or team](./skills.md). The selector is available in local standard main sessions. Lean mode, external engines, side chats, team member sessions, and remote clients are currently outside its scope.
+
+### Check a reply
+
+When the reply finishes, the desktop app checks it locally using the expertise selected for that message. Expand **Checked** or **Review needed** below the reply to see the details. Proportions, length, and commands can appear together alongside a separate citation check.
+
+- **Data analysis** recalculates counts paired with a percentage. For example, the panel shows `12/40 = 30%` for a reply reporting `12/40 (35%)`. It compares at the precision reported. Check the underlying data and choice of denominator against the source.
+- **Professional writing** compares the prose with a single explicit upper bound in your request, such as “at most 100 words” or “up to 200 characters.” Character counts exclude whitespace. The app skips the length check for replies containing code blocks, tables, or block quotes.
+- **Coding** matches commands in inline code against exact Bash and PowerShell calls in the current turn. It shows whether the most recent call reported an error and whether files were edited after it started. It can also flag a missing command record after an edit. Inspect the output to assess test coverage.
+
+If a check flags an issue, click **Draft a revision request** to append the findings to the composer. Review the draft before clicking **Run**.
+
+### Check research citations
+
+With **Research** selected, **Check citations** below a finished reply compares common DOIs and web links locally. It looks in your message, numbered file text, text returned by the web fetch tool, and search result links from that turn. References found only in your message stay on the review list. A partial-results notice indicates that some text was unavailable or exceeded the scan limit.
+
+If the reply omits all DOIs and web links but the tools returned identifiable DOIs, expand **DOIs in this turn’s sources** to inspect candidate papers and their sources. Click **Draft a source request** to ask for supporting references.
+
+:::steps
+1. Expand **Check citations**. Click a file and line number to open the source. For an unmatched DOI, the panel suggests a comparison when exactly one DOI in the material differs by a single character in the suffix. It also flags links whose displayed DOI differs from the target.
+2. Click **Look up in Crossref** beside the cited DOI or a suggested match to compare registered titles and years when available. Each lookup sends only the selected DOI to Crossref. Check the original paper to establish whether it supports the claim.
+3. If any citations need review, choose **Copy citations for review** to get the list, or **Draft follow-up** to append the discrepancies and any retrieved metadata to your current draft. Review it and click **Run** to send it with the currently selected expertise.
+:::
+
 ## Reading the conversation
 
 ![An example conversation in the welcome project, with project history](../../images/app/en/session-main.webp)

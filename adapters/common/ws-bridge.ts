@@ -8,6 +8,7 @@ import { adapterMigrationLifecycle } from './migration-lifecycle.js'
 
 import WebSocket from 'ws'
 import { currentInboundPowerLease } from './inbound-power-activity.js'
+import { imPermissionResponseInstance, replaceImPermissionIds, trackImPermissionInstance } from './permission-sync.js'
 import { readLegacyProductEnv } from '../../src/shared/brandCompatibility'
 
 /** Attachment reference — mirrors src/server/ws/events.ts AttachmentRef.
@@ -220,6 +221,12 @@ export class WsBridge {
       allowed,
     }
     if (rule) message.rule = rule
+    const session = this.sessions.get(chatId)
+    if (session) {
+      const instance = imPermissionResponseInstance(chatId, requestId, session.pendingRequests)
+      if (instance === false) return false
+      if (instance) message.requestInstanceId = instance
+    }
     return this.send(chatId, message)
   }
 
@@ -375,6 +382,12 @@ export class WsBridge {
           msg.sessionId !== undefined && msg.sessionId !== sessionId) return
       session.lastInboundAt = this.now()
       if (msg.type === 'pong') return
+      if (trackImPermissionInstance(session.pendingRequests, msg) === 'stale') {
+        if (msg.type === 'permission_resolved' && msg.requestInstanceId === undefined) {
+          try { this.requestSyncState(chatId) } catch { /* Reconnect will refresh pending requests. */ }
+        }
+        return
+      }
       this.trackInbound(session, msg)
       if (!this.handlers.has(chatId)) return
 
@@ -526,7 +539,7 @@ export class WsBridge {
         if (session.openingSnapshot === 'sent' && session.turnActive) msg.turnActive = true
         session.openingSnapshot = 'done'
         session.turnActive = msg.turnActive
-        if (msg.toolRequestIds !== undefined) session.pendingRequests = new Set(msg.toolRequestIds)
+        if (msg.toolRequestIds !== undefined) replaceImPermissionIds(session.pendingRequests, new Set(msg.toolRequestIds))
         if (msg.computerUseRequestIds !== undefined) session.pendingComputerUseRequests = new Set(msg.computerUseRequestIds)
         break
       case 'system_notification':

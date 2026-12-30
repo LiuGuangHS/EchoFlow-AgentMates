@@ -20,14 +20,17 @@ import {
   formatImStatus,
   formatPermissionRequest,
 } from '../common/format.js'
-import {
-  formatPermissionInstructions,
-  parsePermissionCommand,
-  type PermissionDecision,
-} from '../common/permission.js'
+import { formatPermissionInstructions, type PermissionDecision } from '../common/permission.js'
 import { SessionStore, type SessionEntry } from '../common/session-store.js'
 import { prepareStop, SessionRebuild } from '../common/chat-runtime.js'
-import { formatImPermissionSubmissionNotice, submitImPermissionDecision, syncImPermissionState, type ImPermissionSubmissionResult } from '../common/permission-sync.js'
+import {
+  captureImPermissionCommands,
+  formatImPermissionSubmissionNotice,
+  imPermissionInstance,
+  submitImPermissionDecision,
+  syncImPermissionState,
+  type ImPermissionSubmissionResult,
+} from '../common/permission-sync.js'
 import { SessionSelectionController } from '../common/session-selection.js'
 import { type RecentProject } from '../common/http-client.js'
 import { createAdapterClient } from '../common/adapter-client.js'
@@ -555,7 +558,9 @@ function buildPermissionCard(
   input: unknown,
   requestId: string,
   workDir?: string,
+  requestInstanceId?: string,
 ): Record<string, unknown> {
+  const permit = { action: 'permit', requestId, requestInstanceId }
   const summary = summarizeToolCall(toolName, input)
   const crossDir = Boolean(
     workDir && summary.filePath && isOutsideWorkDir(summary.filePath, workDir),
@@ -612,7 +617,7 @@ function buildPermissionCard(
             text: { tag: 'plain_text', content: '✅ 允许' },
             type: 'primary',
             size: 'medium',
-            value: { action: 'permit', requestId, allowed: true },
+            value: { ...permit, allowed: true },
           },
         ],
       },
@@ -627,7 +632,7 @@ function buildPermissionCard(
             text: { tag: 'plain_text', content: '♾️ 永久允许' },
             type: 'default',
             size: 'medium',
-            value: { action: 'permit', requestId, allowed: true, rule: 'always' },
+            value: { ...permit, allowed: true, rule: 'always' },
           },
         ],
       },
@@ -642,7 +647,7 @@ function buildPermissionCard(
             text: { tag: 'plain_text', content: '❌ 拒绝' },
             type: 'danger',
             size: 'medium',
-            value: { action: 'permit', requestId, allowed: false },
+            value: { ...permit, allowed: false },
           },
         ],
       },
@@ -896,6 +901,7 @@ async function handleServerMessage(chatId: string, msg: ServerMessage): Promise<
         msg.input,
         msg.requestId,
         stored?.workDir,
+        msg.requestInstanceId,
       )
       const cardId = await sendCard(chatId, card)
       if (!cardId) {
@@ -1033,6 +1039,7 @@ async function handleMessage(data: any): Promise<void> {
   const safeMessageId = messageId
   const stop = !hasAttachments && (msgText === '/stop' || msgText === '停止')
     ? prepareStop(bridge, sessionStore, chatId) : undefined
+  const parsePermission = captureImPermissionCommands(pendingPermissions.get(chatId))
 
   // All user input (commands + normal chat) goes through a single per-chat
   // serial queue. Without this, rapidly-fired commands could have their
@@ -1042,7 +1049,7 @@ async function handleMessage(data: any): Promise<void> {
     // ----- Commands (only when there are no attachments — `command + image`
     //       isn't a meaningful combo, so attachments always take precedence) -----
 
-    const permissionDecision = !hasAttachments ? parsePermissionCommand(msgText, pendingPermissions.get(chatId)) : null
+    const permissionDecision = !hasAttachments ? parsePermission(msgText) : null
     if (permissionDecision) {
       await handlePermissionDecision(chatId, permissionDecision)
       return
@@ -1203,6 +1210,7 @@ async function handleCardAction(data: any): Promise<any> {
       value?: {
         action?: string
         requestId?: string
+        requestInstanceId?: string
         allowed?: boolean
         rule?: string
         realPath?: string
@@ -1224,6 +1232,9 @@ async function handleCardAction(data: any): Promise<any> {
     const allowed = event.action?.value?.allowed ?? false
     const rule = event.action?.value?.rule
     if (!requestId) return
+    if (event.action?.value?.requestInstanceId !== imPermissionInstance(pendingPermissions.get(chatId), requestId)) {
+      return { toast: { type: 'warning', content: '权限请求已失效' } }
+    }
 
     const result = await handlePermissionDecision(chatId, {
       requestId,

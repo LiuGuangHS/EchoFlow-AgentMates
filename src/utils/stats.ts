@@ -1,6 +1,7 @@
 import { feature } from 'bun:bundle'
+import { createHash } from 'crypto'
 import { open } from 'fs/promises'
-import { basename, join } from 'path'
+import { basename, dirname, join } from 'path'
 import type { Entry, TranscriptMessage } from '../types/logs.js'
 import { logForDebugging } from './debug.js'
 import { errorMessage, isENOENT } from './errors.js'
@@ -11,16 +12,21 @@ import { getProjectsDir, isTranscriptMessage } from './sessionStorage.js'
 import { extractShotCountFromAssistantContent } from './shotStats.js'
 import {
   activeGapMs,
+  applyReceiptCoverage,
   claimUsageIncrement,
+  createReceiptCoverage,
   isAntigravityWrapper,
   sharedUsageKey,
-  usageIncrementCost,
+  usageIncrementEstimate,
+  usageUnits,
   usageReports,
   isBillableUsageRecord,
   resolveModelCosts,
   usageRecordKey,
   type ModelUsage,
+  type ReceiptCoverage,
   type TranscriptUsage,
+  type UsageIncrement,
   type UsageLedger,
 } from './usageAccounting.js'
 import { jsonParse } from './slowOperations.js'
@@ -137,6 +143,10 @@ type ProcessOptions = {
   fromDate?: string
   // Only include data from dates <= this date (YYYY-MM-DD format)
   toDate?: string
+  // All-time scans replace receipts for active families, including the
+  // cached prefix. Bounded reads only price increments within the range.
+  cache?: PersistedStatsCache
+  discoverReceipts?: boolean
 }
 
 /**
@@ -166,12 +176,8 @@ function collectUnpricedModels(modelUsage: {
 }): string[] {
   return Object.entries(modelUsage)
     .filter(([model, usage]) => {
-      const tokens =
-        usage.inputTokens +
-        usage.outputTokens +
-        usage.cacheReadInputTokens +
-        usage.cacheCreationInputTokens
-      return tokens > 0 && resolveModelCosts(model) === null
+      if (usage.costUnavailable !== undefined) return usage.costUnavailable
+      return !usage.reportedCosts && usageUnits(usage) > 0 && resolveModelCosts(model) === null
     })
     .map(([model]) => model)
     .sort()
@@ -235,20 +241,26 @@ type SessionFile = {
 
 const BATCH_SIZE = 20
 
+function familyCacheKey(parentPath: string): string {
+  return createHash('sha256')
+    .update(basename(dirname(parentPath)) + '/' + basename(parentPath))
+    .digest('hex')
+}
+
 // A worker can repeat cumulative usage from its parent or an earlier worker.
-// Walk the grouped paths backwards to keep only the predecessors of active
-// files, then restore the same claim order as an unfiltered scan.
+// Bounded reads need only the predecessors of active files. An all-time
+// replacement also needs any earlier receipts or tokens held by later workers.
 async function selectSessionFiles(
   files: SessionFile[],
-  fromDate?: string,
+  { fromDate, cache, discoverReceipts }: ProcessOptions,
 ): Promise<SessionFile[]> {
   if (!fromDate) return files
   const fs = getFsImplementation()
   const start = Date.parse(fromDate)
-  const selected: SessionFile[] = []
-  let activeParent: string | undefined
-  for (let end = files.length; end > 0; end -= BATCH_SIZE) {
-    const batch = files.slice(Math.max(0, end - BATCH_SIZE), end)
+  const active = new Set<SessionFile>()
+  const lastActive = new Map<string, number>()
+  for (let startIndex = 0; startIndex < files.length; startIndex += BATCH_SIZE) {
+    const batch = files.slice(startIndex, startIndex + BATCH_SIZE)
     const eligible = await Promise.all(batch.map(async file => {
       try {
         return (await fs.stat(file.path)).mtimeMs >= start
@@ -257,17 +269,22 @@ async function selectSessionFiles(
         return true
       }
     }))
-    for (let i = batch.length - 1; i >= 0; i--) {
+    for (let i = 0; i < batch.length; i++) {
+      if (!eligible[i]) continue
       const file = batch[i]!
-      if (eligible[i]) {
-        activeParent = file.parentPath
-        selected.push(file)
-      } else if (file.parentPath === activeParent) {
-        selected.push({ ...file, baselineOnly: true })
-      }
+      active.add(file)
+      lastActive.set(file.parentPath, startIndex + i)
     }
   }
-  return selected.reverse()
+  const selected: SessionFile[] = []
+  for (const [index, file] of files.entries()) {
+    const last = lastActive.get(file.parentPath)
+    if (active.has(file)) selected.push(file)
+    else if (discoverReceipts || (last !== undefined && (cache || index < last))) {
+      selected.push({ ...file, baselineOnly: true })
+    }
+  }
+  return selected
 }
 
 /**
@@ -278,8 +295,9 @@ async function processSessionFiles(
   files: SessionFile[],
   options: ProcessOptions = {},
 ): Promise<ProcessedStats> {
-  const { fromDate, toDate } = options
-  const sessionFiles = await selectSessionFiles(files, fromDate)
+  const { fromDate, toDate, cache } = options
+  const receiptCoverage = cache?.receiptCoverage
+  const sessionFiles = await selectSessionFiles(files, options)
 
   const dailyActivityMap = new Map<string, DailyActivity>()
   const dailySessionIdsMap = new Map<string, Set<string>>()
@@ -321,10 +339,110 @@ async function processSessionFiles(
     getDailyActivity(date)
   }
 
+  const counters = [
+    'inputTokens', 'outputTokens', 'cacheReadInputTokens', 'cacheCreationInputTokens', 'webSearchRequests',
+  ] as const
+  function addUsage(date: string, model: string, increment: UsageIncrement, prefix?: PersistedStatsCache) {
+    const { delta } = increment
+    const tokens = delta.inputTokens + delta.outputTokens +
+      delta.cacheReadInputTokens + delta.cacheCreationInputTokens
+    const day: Record<string, number> | undefined = prefix
+      ? prefix.dailyModelTokens.find(row => row.date === date)?.tokensByModel
+      : dailyModelTokensMap.get(date) ?? {}
+    if (prefix) {
+      // This exact request was counted before the cache boundary. Move
+      // just its original increments, never the whole unknown bucket.
+      const unknown = prefix.modelUsage.unknown
+      if (!unknown || counters.some(field => unknown[field] < delta[field])) return
+      if (tokens) {
+        if (!day || (day.unknown ?? 0) < tokens) return
+        day.unknown = (day.unknown ?? 0) - tokens
+        if (!day.unknown) delete day.unknown
+      }
+      for (const field of counters) unknown[field] -= delta[field]
+    }
+    const models = prefix?.modelUsage ?? modelUsageAgg
+    const usage = models[model] ??= {
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheReadInputTokens: 0,
+      cacheCreationInputTokens: 0,
+      webSearchRequests: 0,
+      costUSD: 0,
+      contextWindow: 0,
+      maxOutputTokens: 0,
+    }
+    for (const field of counters) usage[field] += delta[field]
+    usage.costUSD += usageIncrementEstimate(model, increment)
+
+    if (tokens && day) {
+      day[model] = (day[model] ?? 0) + tokens
+      if (!prefix) dailyModelTokensMap.set(date, day)
+    }
+  }
+
   // Discovery keeps each parent's files together, including across batch boundaries.
   // Drop its ledger immediately when we reach the next family.
   let currentFamily: string | undefined
+  const hasCachedUnknown = !!(fromDate && cache?.modelUsage.unknown)
   const familyUsage: UsageLedger = new Map()
+  const receipts = createReceiptCoverage()
+  const bounded: ReceiptCoverage[] = []
+  type FileReport = {
+    date: string
+    key: string | null
+    report: ReturnType<typeof usageReports>[number]
+    receipt?: { source: string; time: number }
+    inRange: boolean
+  }
+  const sharedReports: FileReport[] = []
+  const pendingModels: {
+    date: string
+    ledger: UsageLedger
+    key: string
+    increment: UsageIncrement
+    inRange: boolean
+  }[] = []
+  function recordUsage(ledger: UsageLedger, { date, key, report, receipt, inRange }: FileReport) {
+    const increment = claimUsageIncrement(ledger, key, report.tokens, report, receipt)
+    receipts.observe(increment, !!receiptCoverage || inRange)
+    const model = increment.total.model ?? report.model
+    // Older v11 caches ignored a model-only tail with no token delta.
+    // Reconcile that prefix once during receipt discovery.
+    const resolvePrefix = inRange || (options.discoverReceipts && increment.total.cost)
+    if (hasCachedUnknown && cache && resolvePrefix && model !== 'unknown' &&
+        increment.previous?.model === 'unknown') {
+      for (const pending of pendingModels) {
+        if (!pending.inRange && pending.ledger === ledger && pending.key === key) {
+          addUsage(pending.date, model, pending.increment, cache)
+        }
+      }
+    }
+    if (increment.isEmpty && increment.previous) return
+    if (key && model === 'unknown' && (inRange || hasCachedUnknown)) {
+      pendingModels.push({ date, ledger, key, increment, inRange })
+    } else if (inRange) {
+      addUsage(date, model, increment)
+    }
+  }
+
+  function finishFamily() {
+    // A worker may have reported yesterday's baseline before the parent
+    // received today's cumulative reply. Stable sorting keeps same-day precedence.
+    sharedReports.sort((a, b) => a.date.localeCompare(b.date))
+    for (const entry of sharedReports) recordUsage(familyUsage, entry)
+    sharedReports.length = 0
+    // Look up the same request in its original file or family ledger. Its
+    // final model may have arrived on an otherwise identical usage block.
+    for (const { date, ledger, key, increment, inRange } of pendingModels) {
+      if (inRange) addUsage(date, ledger.get(key)?.model ?? 'unknown', increment)
+    }
+    pendingModels.length = 0
+    const coverage = receipts.finish()
+    if (!coverage || !currentFamily) return
+    if (receiptCoverage) receiptCoverage[familyCacheKey(currentFamily)] = coverage
+    else bounded.push(coverage)
+  }
   // Process session files in parallel batches for better performance
   for (let i = 0; i < sessionFiles.length; i += BATCH_SIZE) {
     const batch = sessionFiles.slice(i, i + BATCH_SIZE)
@@ -339,7 +457,7 @@ async function processSessionFiles(
       }),
     )
 
-    for (const { file, entries, error } of results) {
+    for (const [offset, { file, entries, error }] of results.entries()) {
       const { path: sessionFile, parentPath, baselineOnly } = file
       if (error || !entries) {
         logForDebugging(
@@ -350,6 +468,7 @@ async function processSessionFiles(
 
       if (isAntigravityWrapper(entries)) continue
       const isSubagentFile = sessionFile !== parentPath
+      const hasWorkers = isSubagentFile || sessionFiles[i + offset + 1]?.parentPath === parentPath
       const parentSessionId = basename(parentPath, '.jsonl')
       const messages: TranscriptMessage[] = []
 
@@ -365,6 +484,7 @@ async function processSessionFiles(
       if (messages.length === 0) continue
 
       if (currentFamily !== parentPath) {
+        finishFamily()
         familyUsage.clear()
         currentFamily = parentPath
       }
@@ -447,6 +567,7 @@ async function processSessionFiles(
         if (baselineOnly && (message.type !== 'assistant' || !message.message?.usage)) continue
         const messageDateKey = getMessageDateKey(message)
         if (messageDateKey === null) continue
+        if (toDate && messageDateKey > toDate) continue
         // A stale source's in-window messages were excluded by the mtime
         // filter, so their usage cannot offset an eligible worker's report.
         if (baselineOnly && fromDate && !isDateBefore(messageDateKey, fromDate)) continue
@@ -500,51 +621,16 @@ async function processSessionFiles(
             if (!isBillableUsageRecord(identity)) continue
             for (const report of usageReports(model, usage as TranscriptUsage)) {
               const sharedKey = sharedUsageKey(identity, report.suffix)
-              if (baselineOnly && !sharedKey) continue
-              const increment = claimUsageIncrement(
-                sharedKey ? familyUsage : localUsage,
-                sharedKey ?? usageRecordKey(identity, report.suffix),
-                report.tokens,
-              )
-              // Earlier blocks establish the baseline for cumulative usage crossing a date boundary.
-              if (!includeMessageInRange || (increment.isEmpty && increment.previous)) continue
-              const { model, speed } = report
-              if (!modelUsageAgg[model]) {
-                modelUsageAgg[model] = {
-                  inputTokens: 0,
-                  outputTokens: 0,
-                  cacheReadInputTokens: 0,
-                  cacheCreationInputTokens: 0,
-                  webSearchRequests: 0,
-                  costUSD: 0,
-                  contextWindow: 0,
-                  maxOutputTokens: 0,
-                }
+              if (baselineOnly && !sharedKey && !receiptCoverage) continue
+              const entry = {
+                date: messageDateKey,
+                key: sharedKey ?? usageRecordKey(identity, report.suffix),
+                report,
+                receipt: report.tokens.cost && { source: sessionFile, time: Date.parse(message.timestamp) },
+                inRange: includeMessageInRange,
               }
-
-              const { delta } = increment
-              modelUsageAgg[model]!.inputTokens += delta.inputTokens
-              modelUsageAgg[model]!.outputTokens += delta.outputTokens
-              modelUsageAgg[model]!.cacheReadInputTokens +=
-                delta.cacheReadInputTokens
-              modelUsageAgg[model]!.cacheCreationInputTokens +=
-                delta.cacheCreationInputTokens
-              modelUsageAgg[model]!.webSearchRequests += delta.webSearchRequests
-
-              modelUsageAgg[model]!.costUSD += usageIncrementCost(model, increment, speed)
-
-              // Track daily tokens per model
-              const totalTokens =
-                delta.inputTokens +
-                delta.outputTokens +
-                delta.cacheReadInputTokens +
-                delta.cacheCreationInputTokens
-              if (totalTokens > 0) {
-                const tokenDateKey = messageDateKey
-                const dayTokens = dailyModelTokensMap.get(tokenDateKey) || {}
-                dayTokens[model] = (dayTokens[model] || 0) + totalTokens
-                dailyModelTokensMap.set(tokenDateKey, dayTokens)
-              }
+              if (sharedKey && hasWorkers) sharedReports.push(entry)
+              else recordUsage(localUsage, entry)
             }
           }
         }
@@ -552,6 +638,8 @@ async function processSessionFiles(
     }
   }
 
+  finishFamily()
+  if (bounded.length) applyReceiptCoverage(modelUsageAgg, bounded)
   for (const [date, sessionIds] of dailySessionIdsMap) {
     getDailyActivity(date).sessionCount = sessionIds.size
   }
@@ -729,7 +817,9 @@ function cacheToStats(
   }
 
   // Merge model usage
-  const modelUsage = { ...cache.modelUsage }
+  const modelUsage = Object.fromEntries(
+    Object.entries(cache.modelUsage).map(([model, usage]) => [model, { ...usage }]),
+  )
   if (todayStats) {
     for (const [model, usage] of Object.entries(todayStats.modelUsage)) {
       if (modelUsage[model]) {
@@ -760,6 +850,7 @@ function cacheToStats(
     }
   }
 
+  if (cache.receiptCoverage) applyReceiptCoverage(modelUsage, Object.values(cache.receiptCoverage))
   const toolUsage = mergeUsageCounts(cache.toolUsage, todayStats?.toolUsage)
   const skillUsage = mergeUsageCounts(cache.skillUsage, todayStats?.skillUsage)
 
@@ -888,7 +979,8 @@ export async function aggregateClaudeCodeStats(): Promise<ClaudeCodeStats> {
   const allSessionFiles = await getAllSessionFiles()
 
   if (allSessionFiles.length === 0) {
-    return getEmptyStats()
+    const cache = await loadStatsCache()
+    return cache.lastComputedDate ? cacheToStats(cache, null) : getEmptyStats()
   }
 
   // Use lock to prevent race conditions with background cache updates
@@ -896,6 +988,8 @@ export async function aggregateClaudeCodeStats(): Promise<ClaudeCodeStats> {
     // Load the cache
     const cache = await loadStatsCache()
     const yesterday = getYesterdayDateString()
+    const discoverReceipts = cache.receiptCoverage === undefined
+    cache.receiptCoverage ??= {}
 
     // Determine what needs to be processed
     // - If no cache: process everything up to yesterday, then today separately
@@ -907,6 +1001,7 @@ export async function aggregateClaudeCodeStats(): Promise<ClaudeCodeStats> {
       logForDebugging('Stats cache empty, processing all historical data')
       const historicalStats = await processSessionFiles(allSessionFiles, {
         toDate: yesterday,
+        cache,
       })
 
       if (
@@ -916,16 +1011,15 @@ export async function aggregateClaudeCodeStats(): Promise<ClaudeCodeStats> {
         result = mergeCacheWithNewStats(cache, historicalStats, yesterday)
         await saveStatsCache(result)
       }
-    } else if (isDateBefore(cache.lastComputedDate, yesterday)) {
-      // Cache is stale - process new days
-      // Process from day after lastComputedDate to yesterday
+    } else if (discoverReceipts || isDateBefore(cache.lastComputedDate, yesterday)) {
+      // Existing v11 caches need one receipt-only pass over older sources.
+      // Preserve their counters and estimates, even if some files are gone.
       const nextDay = getNextDay(cache.lastComputedDate)
-      logForDebugging(
-        `Stats cache stale (${cache.lastComputedDate}), processing ${nextDay} to ${yesterday}`,
-      )
       const newStats = await processSessionFiles(allSessionFiles, {
         fromDate: nextDay,
         toDate: yesterday,
+        cache,
+        discoverReceipts,
       })
 
       if (
@@ -936,7 +1030,7 @@ export async function aggregateClaudeCodeStats(): Promise<ClaudeCodeStats> {
         await saveStatsCache(result)
       } else {
         // No new data, but update lastComputedDate
-        result = { ...cache, lastComputedDate: yesterday }
+        result = { ...cache, lastComputedDate: isDateBefore(cache.lastComputedDate, yesterday) ? yesterday : cache.lastComputedDate }
         await saveStatsCache(result)
       }
     }
@@ -944,16 +1038,26 @@ export async function aggregateClaudeCodeStats(): Promise<ClaudeCodeStats> {
     return result
   })
 
-  // Always process today's data live (it's incomplete)
-  // This doesn't need to be in the lock since it doesn't modify the cache
+  // Today's model corrections are provisional. Isolate the historical
+  // rows they can touch from the completed cache snapshot.
   const today = getTodayDateString()
+  const liveCache = { ...updatedCache, receiptCoverage: { ...updatedCache.receiptCoverage } }
+  if (updatedCache.modelUsage.unknown) {
+    liveCache.modelUsage = Object.fromEntries(
+      Object.entries(updatedCache.modelUsage).map(([model, usage]) => [model, { ...usage }]),
+    )
+    liveCache.dailyModelTokens = updatedCache.dailyModelTokens.map(day =>
+      day.tokensByModel.unknown ? { ...day, tokensByModel: { ...day.tokensByModel } } : day,
+    )
+  }
   const todayStats = await processSessionFiles(allSessionFiles, {
     fromDate: today,
     toDate: today,
+    cache: liveCache,
   })
 
   // Combine cache with today's stats
-  return cacheToStats(updatedCache, todayStats)
+  return cacheToStats(liveCache, todayStats)
 }
 
 export type StatsDateRange = '7d' | '30d' | 'all'

@@ -11,6 +11,10 @@ A skill is a procedure someone else already worked out. Install it and Claude fo
 
 **How it differs from an agent**: an agent is a worker with its own context and tool scope; a skill is knowledge and procedure that an agent loads. Delegating to an agent is hiring someone; installing a skill is handing them a manual.
 
+## Combine expertise in one assistant
+
+For one assistant to check the literature, run code, and analyze data, open **Expertise → Presets → Reproduce a paper** in a local standard session with the bundled engine. You can then add or remove individual areas. Keep Research selected to [check citations](./sessions.md#check-research-citations) below a reply. See [Combine expertise](./sessions.md#combine-expertise) for presets and project defaults.
+
 ## Choose an expert, connect a tool, or reuse an example
 
 Open **Skills · Connectors** in the sidebar. To browse experts, connectors, and examples from the main site, first bind a main site API key in [account settings](../start/account.md).

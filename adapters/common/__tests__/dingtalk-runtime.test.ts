@@ -5,6 +5,7 @@ import { basename, join } from 'node:path'
 import { DWClient, TOPIC_CARD, TOPIC_ROBOT } from 'dingtalk-stream'
 import { createSandboxedTestEnvironment } from '../../../scripts/pr/test-environment.js'
 import { getEchoFlowInternalDir } from '../../../src/utils/echoFlowConfigRoot.js'
+import { enqueue } from '../chat-queue.js'
 import { AdapterMigrationLifecycle, adapterMigrationLifecycle } from '../migration-lifecycle.js'
 import { deleteEnvWithLegacy, readLegacyProductEnv } from '../../../src/shared/brandCompatibility'
 
@@ -147,8 +148,10 @@ async function openChat() {
   calls = []
 }
 
-async function requestPermission(requestId: string) {
-  await runtime.handleServerMessage(chatId, { type: 'permission_request', requestId, toolName: 'Bash', input: { command: 'ls' } })
+async function requestPermission(requestId: string, requestInstanceId?: string) {
+  await runtime.handleServerMessage(chatId, {
+    type: 'permission_request', requestId, requestInstanceId, toolName: 'Bash', input: { command: 'ls' },
+  })
 }
 
 function failCardCreation() {
@@ -714,6 +717,48 @@ test('a permission card button press from the requesting user submits the decisi
   expect(ack).toHaveBeenCalledTimes(2)
   expect(permissionResponse).toHaveBeenCalledTimes(1)
   expect(webhookTexts()).toHaveLength(1)
+})
+
+test('a reused request ID rejects old DingTalk cards and accepts the current outTrackId only once', async () => {
+  startAdapter()
+  await openChat()
+  await requestPermission('req-reused', 'first')
+  await requestPermission('req-reused', 'second')
+  const cards = cardCalls().filter(call => call.path === '/v1.0/card/instances' && call.method === 'POST')
+  const [old, current] = cards.map(({ body }) =>
+    cardEnvelope('req-reused', JSON.parse(body.cardData.cardParamMap.alwaysValue), { outTrackId: body.outTrackId }))
+
+  await listeners[TOPIC_CARD]!(old)
+  await listeners[TOPIC_CARD]!(cardEnvelope('req-reused', { allowed: true }))
+  expect(permissionResponse).not.toHaveBeenCalled()
+  expect(cards.map(call => call.body.outTrackId)).toEqual(['permission_first', 'permission_second'])
+
+  await listeners[TOPIC_CARD]!(current)
+  await listeners[TOPIC_CARD]!(current)
+  expect(permissionResponse).toHaveBeenCalledTimes(1)
+  expect(permissionResponse).toHaveBeenCalledWith(chatId, 'req-reused', true, 'always')
+  expect(webhookTexts().at(-1)).toContain('请勿重复提交')
+})
+
+test.each(['1', '/always req-reused'])('queued DingTalk reply %s cannot approve a reused request ID', async reply => {
+  startAdapter()
+  await openChat()
+  await requestPermission('req-reused', 'first')
+  const gate = Promise.withResolvers<void>()
+  void enqueue(chatId, () => gate.promise)
+  const queued = listeners[TOPIC_ROBOT]!({ data: JSON.stringify(dmMessage(reply)) })
+  try {
+    await requestPermission('req-reused', 'second')
+  } finally {
+    gate.resolve()
+    await queued
+  }
+
+  expect(permissionResponse).not.toHaveBeenCalled()
+  expect(webhookTexts().at(-1)).toContain('未找到待确认的权限请求')
+  await listeners[TOPIC_ROBOT]!({ data: JSON.stringify(dmMessage('3')) })
+  expect(permissionResponse).toHaveBeenCalledTimes(1)
+  expect(permissionResponse).toHaveBeenCalledWith(chatId, 'req-reused', false, undefined)
 })
 
 test('a denying card press is sent as a one-shot rejection and an envelope without headers is read directly', async () => {

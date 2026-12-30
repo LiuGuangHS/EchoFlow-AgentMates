@@ -3,6 +3,7 @@ import type { UUID } from 'crypto'
 import type React from 'react'
 import type { PermissionResult } from '../entrypoints/agentSdkTypes.js'
 import type { Key } from '../ink.js'
+import type { ExpertiseSelection } from '../shared/expertise.js'
 import type { PastedContent } from '../utils/config.js'
 import type { ImageDimensions } from '../utils/imageResizer.js'
 import type { TextHighlight } from '../utils/textHighlighting.js'
@@ -341,6 +342,8 @@ export type QueuedCommand = {
   isSynthetic?: boolean
   /** Explicit desktop opt-in scoped to this prompt and its tool continuations. */
   ultracode?: boolean
+  /** The originating prompt's selection. An empty list explicitly requests general assistance. */
+  expertise?: ExpertiseSelection
   /**
    * Provenance of this command. Stamped onto the resulting UserMessage so the
    * transcript records origin structurally (not just via XML tags in content).
@@ -363,6 +366,16 @@ export type QueuedCommand = {
    * unified the queue but lost the isolation the dual-queue accidentally had).
    */
   agentId?: AgentId
+}
+
+/** Only a human prompt can start a turn with its own expertise selection. */
+export function isUserStartedCommand(
+  command: Pick<QueuedCommand, 'mode' | 'isMeta' | 'isSynthetic' | 'origin'>,
+): boolean {
+  if (command.mode !== 'prompt' || command.isMeta || command.isSynthetic) {
+    return false
+  }
+  return command.origin === undefined || command.origin.kind === 'human'
 }
 
 /** One contiguous run of prompts from the same source within an SDK turn. */

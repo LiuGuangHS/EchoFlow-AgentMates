@@ -1,18 +1,24 @@
-import type { ServerMessage } from '../../types/chat'
+import type { ClientMessage, ServerMessage } from '../../types/chat'
 import { t } from '@/i18n'
+import { ApiError } from '@/api/client'
 import { endConnection } from '@/api/connectionLifetime'
 import { sideChatsApi } from '@/api/sideChats'
 import { wsManager } from '@/api/websocket'
 import { workspaceOpen } from '@/lib/workspace/openTarget'
 import { useUIStore } from '@/stores/uiStore'
+import { useExpertiseStore } from '@/stores/expertiseStore'
+import { ExpertiseReview } from '@/components/expertise/ExpertiseReview'
+import { useSessionCliRuntimeStore } from '@/stores/sessionCliRuntimeStore'
 import { getComposerViewForTesting } from './MentionComposer'
 import { useTeamPlanStore } from '@/stores/teamPlanStore'
 import { useTeamStore } from '@/stores/teamStore'
 import type { TeamDetail, TeamMember } from '@/types/team'
+import type { ExpertiseSelection } from '../../../../src/shared/expertise'
 import type { TeamPlanRecord } from '../../../../src/shared/teamPlan'
 import { useSideChatStore } from '@/stores/sideChatStore'
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import userEvent from '@testing-library/user-event'
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import '@testing-library/jest-dom'
 import { withAgentTeamRequest } from '@/lib/agentTeamRequest'
 import { COMPUTER_USE_ENABLE_REQUEST } from '@/lib/computerUseEnable'
@@ -34,6 +40,8 @@ const mocks = vi.hoisted(() => ({
   optimizeDraft: vi.fn(),
   sideOpen: vi.fn(),
   create: vi.fn(),
+  getExpertise: vi.fn(),
+  updateExpertise: vi.fn(),
   delete: vi.fn(),
   discardPlaceholder: vi.fn(),
   list: vi.fn(),
@@ -74,10 +82,13 @@ vi.mock('../../api/sessions', () => ({
     appendPrompt: mocks.appendPrompt,
     optimizeDraft: mocks.optimizeDraft,
     create: mocks.create,
+    getExpertise: mocks.getExpertise,
+    updateExpertise: mocks.updateExpertise,
     delete: mocks.delete,
     discardPlaceholder: mocks.discardPlaceholder,
     list: mocks.list,
     getMessages: mocks.getMessages,
+    getFullHistory: mocks.getMessages,
     getHistoryPage: mocks.getHistoryPage,
     getGitInfo: mocks.getGitInfo,
     getSlashCommands: mocks.getSlashCommands,
@@ -130,6 +141,7 @@ vi.mock('../../api/websocket', () => ({
     createClientMessageId: vi.fn(),
     isConnected: vi.fn(() => true),
     isSynchronized: mocks.synchronized,
+    waitForInitialOpen: vi.fn(async () => true),
     getDisconnectSignal: vi.fn(() => true),
     connect: vi.fn(),
     disconnect: vi.fn(),
@@ -185,7 +197,7 @@ import { ChatInput } from './ChatInput'
 import { AskUserQuestion } from './AskUserQuestion'
 import { getComposerElement, getComposerText, getComposerView, setComposerSelection, setComposerText } from './composerTestUtils'
 import { useVoiceInputStore } from '../../stores/voiceInputStore'
-import { useChatStore, type RepositoryLaunchDraftState } from '../../stores/chatStore'
+import { extractRestoredUserDisplay, useChatStore, type RepositoryLaunchDraftState } from '../../stores/chatStore'
 import { useSessionStore } from '../../stores/sessionStore'
 import { useSessionRuntimeStore } from '../../stores/sessionRuntimeStore'
 import { useSettingsStore } from '../../stores/settingsStore'
@@ -197,7 +209,7 @@ import * as sessions from '../../api/sessions'
 import { computerUseApi } from '../../api/computerUse'
 import { browserHost } from '../../lib/desktopHost/browserHost'
 import * as phone from '../../lib/phoneWorkspace'
-import type { PhoneDraft, WorkspaceRequest } from '../../../../src/shared/phoneWorkspace'
+import type { PhoneDraft, WorkspaceEvent, WorkspaceRequest } from '../../../../src/shared/phoneWorkspace'
 import { settingsApi } from '../../api/settings'
 import { useCapabilityCatalogStore } from '../../stores/capabilityCatalogStore'
 import type { SlashCommandOption } from '../../types/slashCommand'
@@ -262,6 +274,12 @@ describe('ChatInput file mentions', () => {
   const initialSessionState = useSessionStore.getInitialState()
   const initialTabState = useTabStore.getInitialState()
   const initialWorkspaceContextState = useWorkspaceChatContextStore.getInitialState()
+  const reviewComment = {
+    kind: 'code-comment', path: 'src/a.ts', name: 'a.ts', lineStart: 2, lineEnd: 2,
+    source: { kind: 'unstaged' }, snapshot: 'v1', diffSide: 'new', hunkId: 'unstaged:file-0-hunk-0',
+    note: 'Check scope', quote: '  let x',
+  } as const
+  const reviewNotes = (id = sessionId) => useWorkspaceChatContextStore.getState().reviewNotesBySession[id] ?? []
 
   const installElectronFileHost = () => {
     window.desktopHost = {
@@ -519,6 +537,169 @@ describe('ChatInput file mentions', () => {
       expect(useWorkspaceChatContextStore.getState().referencesBySession[sessionId]).toEqual([])
     })
     expect(screen.queryByTestId('diff-comment-card')).not.toBeInTheDocument()
+  })
+
+  it('distinguishes identical review drafts even when snapshot prefixes collide, and removes only the selected one', async () => {
+    const user = userEvent.setup()
+    const context = useWorkspaceChatContextStore.getState()
+    const first = 'same-prefix-aaa'
+    const second = 'same-prefix-bbb'
+    context.addReference(sessionId, { ...reviewComment, snapshot: first })
+    context.addReference(sessionId, { ...reviewComment, snapshot: second })
+    await act(async () => { render(<ChatInput compact />) })
+    const cards = screen.getAllByTestId('diff-comment-card')
+    expect(cards).toHaveLength(2)
+    expect(cards[0]).toHaveTextContent(`Version 1 · Snapshot ${first}`)
+    expect(cards[1]).toHaveTextContent(`Version 1 · Snapshot ${second}`)
+    const remove = screen.getByRole('button', { name: /Remove .*same-prefix-bbb/ })
+    const retained = screen.getByRole('button', { name: /Remove .*same-prefix-aaa/ })
+    remove.focus()
+    await user.keyboard('{Enter}')
+    expect(retained).toHaveFocus()
+    expect(reviewNotes()).toMatchObject([{ snapshot: first }])
+    expect(screen.getByTestId('diff-comment-card')).toHaveTextContent(first.slice(0, 12))
+  })
+
+  it('tracks the matching review receipt across unmount, ignoring another client and duplicate completion', () => {
+    const context = useWorkspaceChatContextStore.getState()
+    context.addReference(sessionId, reviewComment)
+    vi.mocked(wsManager.createClientMessageId).mockReturnValueOnce('input-id')
+    const view = render(<ChatInput compact />)
+    fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+    expect(reviewNotes()).toMatchObject([{ status: 'sending', deliveryId: 'input-id' }])
+    const request = mocks.wsSend.mock.calls.find(([, frame]) => frame.type === 'user_message')![1]
+    expect(request.content).toContain('  let x')
+    view.unmount()
+    const receive = (message: ServerMessage) => useChatStore.getState().handleServerMessage(sessionId, message)
+    receive({ type: 'status', state: 'thinking', clientMessageId: 'input-id', stopTurnId: 'mine' })
+    receive({ type: 'user_message_replay', content: request.content, messageUuid: 'other' })
+    expect(reviewNotes()[0]?.status).toBe('sending')
+    receive({ type: 'user_message_replay', content: request.content, messageUuid: 'mine' })
+    expect(reviewNotes()[0]?.status).toBe('delivered')
+    receive({ type: 'message_complete', usage: { input_tokens: 1, output_tokens: 2 } })
+    expect(context.getPendingReviewCount(sessionId)).toBe(1)
+    context.resolveReviewNote(sessionId, reviewNotes()[0]!)
+    receive({ type: 'message_complete', usage: { input_tokens: 1, output_tokens: 2 } })
+    expect(reviewNotes()[0]?.status).toBe('resolved')
+    expect(mocks.wsSend.mock.calls.filter(([, frame]) => frame.type === 'user_message')).toHaveLength(1)
+  })
+
+  it.each(['error', 'error with approval', 'stop', 'stop pending', 'lost completion'] as const)(
+    'never verifies an earlier review on a later successful turn after %s', outcome => {
+      const context = useWorkspaceChatContextStore.getState()
+      context.addReference(sessionId, reviewComment)
+      vi.mocked(wsManager.createClientMessageId).mockReturnValueOnce('input-id')
+      const view = render(<ChatInput compact />)
+      fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+      view.unmount()
+      const chat = useChatStore.getState()
+      const receive = (message: ServerMessage) => chat.handleServerMessage(sessionId, message)
+      const complete = () => receive({
+        type: 'message_complete', usage: { input_tokens: 5, output_tokens: 4 },
+        timing: { ttft_ms: 20, decode_ms: 10, duration_ms: 35, duration_api_ms: 30 },
+      })
+      receive({ type: 'status', state: 'thinking', clientMessageId: 'input-id', stopTurnId: 'mine' })
+      receive({ type: 'input_turn_snapshot', messageUuids: ['another'] })
+      expect(reviewNotes()[0]?.status).toBe('sending')
+      receive({ type: 'input_turn_start', messageUuids: ['mine'] })
+      expect(reviewNotes()[0]?.status).toBe('delivered')
+      if (outcome === 'error with approval') {
+        receive({ type: 'permission_request', requestId: 'tool', toolName: 'Read', input: {} })
+        receive({ type: 'error', code: 'RUNTIME_CONFIG_INVALID', message: 'Invalid config' })
+        receive({ type: 'error', requestId: 'tool', permissionType: 'tool', message: 'Approval refused', code: 'INVALID_REQUEST' })
+        expect(reviewNotes()[0]?.status).toBe('delivered')
+        receive({ type: 'error', code: 'USER_TURN_FAILED', message: 'Interrupted' })
+        expect(reviewNotes()[0]?.status).toBe('failed')
+      } else if (outcome === 'error') {
+        receive({ type: 'error', code: 'USER_TURN_FAILED', message: 'Interrupted' })
+      } else if (outcome === 'lost completion') {
+        receive({ type: 'status', state: 'idle' })
+      } else {
+        expect(chat.stopGeneration(sessionId, { notifyOnFailure: false })).toBe(true)
+        expect(reviewNotes()[0]?.status).toBe('delivered')
+        if (outcome === 'stop') receive({ type: 'stop_accepted' })
+        else complete()
+      }
+      expect(context.getPendingReviewCount(sessionId)).toBe(0)
+      receive({ type: 'status', state: 'thinking', stopTurnId: 'unrelated' })
+      receive({ type: 'user_message_replay', content: 'Another prompt', messageUuid: 'unrelated' })
+      complete()
+      expect(context.getPendingReviewCount(sessionId)).toBe(0)
+      expect(reviewNotes()[0]?.status).toBe(outcome === 'lost completion' ? 'delivered' : 'failed')
+    },
+  )
+
+  it('keeps a local optimistic review unverified after a completion with usage and timings', () => {
+    const context = useWorkspaceChatContextStore.getState()
+    context.addReference(sessionId, reviewComment)
+    vi.mocked(wsManager.createClientMessageId).mockReturnValueOnce('optimistic')
+    const view = render(<ChatInput compact />)
+    fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+    view.unmount()
+    expect(useChatStore.getState().sessions[sessionId]?.messages.at(-1)).toMatchObject({ id: 'optimistic', awaitingReplay: true })
+    useChatStore.getState().handleServerMessage(sessionId, {
+      type: 'message_complete', usage: { input_tokens: 3, output_tokens: 5 },
+      timing: { ttft_ms: 12, decode_ms: 12, duration_ms: 30, duration_api_ms: 24 },
+    })
+    expect(reviewNotes()[0]?.status).toBe('unknown')
+    expect(context.getPendingReviewCount(sessionId)).toBe(0)
+  })
+
+  it('keeps an untagged review unknown even if a later replay coalesces with the optimistic row', () => {
+    const context = useWorkspaceChatContextStore.getState()
+    context.addReference(sessionId, reviewComment)
+    vi.mocked(wsManager.createClientMessageId).mockReturnValueOnce('local')
+    const view = render(<ChatInput compact />)
+    fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+    view.unmount()
+    const chat = useChatStore.getState()
+    const row = chat.sessions[sessionId]!.messages.at(-1)!
+    if (row.type !== 'user_text') throw new Error('Expected a local user row')
+    chat.handleServerMessage(sessionId, { type: 'status', state: 'idle' })
+    chat.handleServerMessage(sessionId, { type: 'status', state: 'thinking', stopTurnId: 'foreign' })
+    chat.handleServerMessage(sessionId, {
+      type: 'user_message_replay', content: row.modelContent ?? row.content, messageUuid: 'foreign',
+    })
+    chat.handleServerMessage(sessionId, { type: 'message_complete', usage: { input_tokens: 2, output_tokens: 3 } })
+    expect(reviewNotes()[0]?.status).toBe('unknown')
+    expect(context.getPendingReviewCount(sessionId)).toBe(0)
+  })
+
+  it('does not verify a late review receipt from an interrupted turn', () => {
+    const context = useWorkspaceChatContextStore.getState()
+    context.addReference(sessionId, reviewComment)
+    vi.mocked(wsManager.createClientMessageId).mockReturnValueOnce('local')
+    const view = render(<ChatInput compact />)
+    fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+    view.unmount()
+    const receive = (message: ServerMessage) => useChatStore.getState().handleServerMessage(sessionId, message)
+    receive({ type: 'status', state: 'thinking', clientMessageId: 'local', stopTurnId: 'mine' })
+    receive({ type: 'error', code: 'USER_TURN_FAILED', message: 'Interrupted' })
+    expect(reviewNotes()[0]?.status).toBe('unknown')
+    receive({ type: 'status', state: 'thinking', stopTurnId: 'foreign' })
+    receive({ type: 'input_turn_snapshot', messageUuids: ['mine'] })
+    expect(reviewNotes()[0]).toMatchObject({ status: 'failed', turnOutcome: 'failed' })
+    receive({ type: 'message_complete', usage: { input_tokens: 2, output_tokens: 3 } })
+    expect(context.getPendingReviewCount(sessionId)).toBe(0)
+  })
+
+  it('keeps a refused review draft and records an uncertain transport write without resending', async () => {
+    const context = useWorkspaceChatContextStore.getState()
+    context.addReference(sessionId, reviewComment)
+    vi.spyOn(useChatStore.getState(), 'sendMessage').mockReturnValueOnce(false)
+    await act(async () => { render(<ChatInput compact />) })
+    fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+    expect(reviewNotes()[0]?.status).toBe('draft')
+    expect(screen.getByTestId('diff-comment-card')).toBeVisible()
+    mocks.wsSend.mockImplementationOnce(() => { throw new Error('connection lost after write') })
+    fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+    expect(reviewNotes()[0]?.status).toBe('unknown')
+    expect(screen.queryByTestId('diff-comment-card')).toBeNull()
+    await act(async () => useChatStore.getState().handleServerMessage(sessionId, {
+      type: 'message_complete', usage: { input_tokens: 0, output_tokens: 0 },
+    }))
+    expect(context.getPendingReviewCount(sessionId)).toBe(0)
+    expect(mocks.wsSend.mock.calls.filter(([, frame]) => frame.type === 'user_message')).toHaveLength(1)
   })
 
   it('holds a long run of selected-text references in a capped tray above the editor (#1838)', () => {
@@ -936,6 +1117,31 @@ describe('ChatInput file mentions', () => {
     expect(mocks.create).not.toHaveBeenCalled()
   })
 
+  it.each(['send', 'queue'] as const)('keeps the next host editor when phone %s changes the connection synchronously', async operation => {
+    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    const next = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    const host = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    const changeHost = vi.fn(() => {
+      endConnection()
+      host.mockReturnValue(next)
+      next.saveSessionDraft(sessionId, { input: 'other host', attachments: [] })
+      useChatStore.getState().setComposerDraft(sessionId, { input: 'other host', attachments: [] })
+      return 'queued'
+    })
+    useChatStore.setState(state => ({
+      sessions: { [sessionId]: { ...state.sessions[sessionId]!, chatState: operation === 'queue' ? 'streaming' : 'idle' } },
+      ...(operation === 'queue' ? { queueUserMessage: changeHost } : { sendMessage: () => { changeHost() } }),
+    }))
+    const view = render(<ChatInput compact />)
+    setComposerText('first host')
+    fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+    expect(changeHost).toHaveBeenCalledOnce()
+    expect(useChatStore.getState().sessions[sessionId]?.composerDraft?.input).toBe('other host')
+    view.unmount()
+    expect(next.getSessionDraft(sessionId)?.input).toBe('other host')
+    expect(useChatStore.getState().sessions[sessionId]?.composerDraft?.input).toBe('other host')
+  })
+
   it('only retries a returned first turn on a synchronized connection and retains its unconfirmed handoff', async () => {
     const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
     workspace.projectRoot = '/project'
@@ -956,35 +1162,46 @@ describe('ChatInput file mentions', () => {
     expect(workspace.getPendingFirstDraft(sessionId)?.input).toBe('edited retry')
   })
 
-  it.each(['unconfirmed', 'received', 'newer input', 'image only', 'mention'] as const)(
+  it.each(['unconfirmed', 'received', 'absolute upload', 'newer input', 'image only', 'mention', 'missing file', 'mention missing file'] as const)(
     'checks the first send against the original session before restoring a phone draft (%s)', async outcome => {
       const frames: WorkspaceRequest[] = []
       const workspace = new phone.PhoneWorkspace({ postMessage: data => frames.push(JSON.parse(data)) })
       workspace.projectRoot = '/project'
       vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
       const image = outcome === 'image only'
-      const input = image ? '' : outcome === 'mention' ? 'read @notes.md' : 'first turn'
-      const content = image ? 'Please analyze the attached image.' : outcome === 'mention' ? 'read @"/project/notes.md"' : input
+      const mention = outcome === 'mention' || outcome === 'mention missing file'
+      const input = image ? '' : mention ? 'read @notes.md' : 'first turn'
+      const content = image ? 'Please analyze the attached image.' : mention ? 'read @"/project/notes.md"' : input
+      // The CLI materializes disk uploads as leading references. Text alone
+      // confirms inline images only, even when a file's caption also matches.
+      const uploaded = '05e54b73-79e2-4959-9c8c-ef69b81d61ba-notes.md'
+      const upload = '/uploads/' + sessionId + '/' + uploaded
+      const receipt = outcome === 'received' || outcome === 'mention'
+        ? extractRestoredUserDisplay('@"' + upload + '" ' + content)
+        : { content }
       workspace.transferFirstDraft(sessionId, {
         input, team: true, workDir: '/project',
         attachments: image
           ? [{ id: 'photo', type: 'image', name: 'photo.png', data: 'data:image/png;base64,YQ==' }]
           : [{ id: 'notes', type: 'file', name: 'notes.md', data: 'data:text/plain;base64,YQ==' }],
-      }, '/project', outcome === 'mention' ? content : input)
+      }, '/project', mention ? content : input)
       const view = render(<ChatInput compact sessionId={sessionId} />)
       expect(getComposerText()).toBe('')
       expect(frames).toHaveLength(1)
       if (outcome === 'newer input') setComposerText('second turn')
+      const echo = outcome === 'absolute upload'
+        ? { content, attachments: [{ type: 'file' as const, name: uploaded, path: '/host' + upload }] }
+        : receipt
       act(() => useChatStore.setState(state => ({
         sessions: { [sessionId]: {
           ...state.sessions[sessionId]!,
           historyStatus: 'ready', connectionSnapshotReady: true,
-          messages: ['received', 'image only', 'mention'].includes(outcome)
-            ? [{ type: 'user_text', id: 'received', timestamp: 1, content }]
-            : [],
+          messages: outcome === 'unconfirmed' || outcome === 'newer input'
+            ? []
+            : [{ type: 'user_text', id: 'received', timestamp: 1, ...echo }],
         } },
       })))
-      if (outcome === 'unconfirmed') {
+      if (outcome === 'unconfirmed' || outcome === 'missing file' || outcome === 'mention missing file') {
         expect(getComposerText()).toBe(input)
         expect(screen.getByTestId('agent-team-chip')).toBeVisible()
         expect(screen.getByText('notes.md')).toBeVisible()
@@ -993,6 +1210,13 @@ describe('ChatInput file mentions', () => {
       } else if (outcome === 'newer input') {
         expect(getComposerText()).toBe('second turn')
         expect(workspace.getSessionDraft(sessionId)?.input).toBe('second turn')
+        expect(workspace.getPendingFirstDraft(sessionId)).toBeUndefined()
+        expect(frames.at(-1)).toMatchObject({ type: 'sessionQueue', settleFirst: true })
+        expect(workspace.getQueue(sessionId)).toMatchObject([{
+          paused: true, firstSend: true, delivery: 'uncertain', content: 'first turn',
+          attachments: [{ name: 'notes.md', data: 'data:text/plain;base64,YQ==' }],
+        }])
+        expect(workspace.recoverableSessionIds()).toContain(sessionId)
       } else {
         expect(getComposerText()).toBe('')
         expect(screen.queryByTestId('agent-team-chip')).toBeNull()
@@ -1002,6 +1226,29 @@ describe('ChatInput file mentions', () => {
       view.unmount()
     },
   )
+
+  it.each(['first turn', 'read @"/project/notes.md"'])('keeps a phone upload editable when the echo lacks its file (%s)', async content => {
+    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    workspace.projectRoot = '/project'
+    vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    const input = content === 'first turn' ? content : 'read @notes.md'
+    workspace.transferFirstDraft(sessionId, {
+      input, team: true, workDir: '/project',
+      attachments: [{ id: 'notes', type: 'file', name: 'notes.md', data: 'data:text/plain;base64,YQ==' }],
+    }, '/project', content)
+    await act(async () => { render(<ChatInput compact sessionId={sessionId} />) })
+    act(() => useChatStore.setState(state => ({
+      sessions: { [sessionId]: {
+        ...state.sessions[sessionId]!, historyStatus: 'ready', connectionSnapshotReady: true,
+        messages: [{ type: 'user_text', id: 'received', timestamp: 1, content }],
+      } },
+    })))
+    expect(getComposerText()).toBe(input)
+    expect(workspace.getSessionDraft(sessionId)).toMatchObject({
+      input, retryFirstSend: true, attachments: [{ name: 'notes.md', data: 'data:text/plain;base64,YQ==' }],
+    })
+    expect(mocks.wsSend).not.toHaveBeenCalled()
+  })
 
   it('restores independent phone drafts from a new WebView and sends only the selected team and references', async () => {
     const sessionDrafts: Record<string, PhoneDraft> = {}
@@ -2496,6 +2743,385 @@ describe('ChatInput file mentions', () => {
     })
   })
 
+  describe('composer expertise', () => {
+    const general: ExpertiseSelection = { version: 1, ids: [] }
+    const research: ExpertiseSelection = { version: 1, ids: ['research'] }
+    const combined: ExpertiseSelection = { version: 1, ids: ['research', 'coding'] }
+    beforeEach(() => {
+      useExpertiseStore.setState({
+        status: 'ready',
+        preferences: { defaults: ['writing'], projects: {}, presets: [], revision: 0 },
+      })
+      mocks.getExpertise.mockReset().mockResolvedValue({ expertise: research })
+      mocks.updateExpertise.mockReset().mockImplementation(async (_, expertise) => ({ expertise }))
+    })
+    afterEach(() => {
+      localStorage.removeItem(AGENT_TEAMS_NOTICE_STORAGE_KEY)
+      act(() => {
+        useExpertiseStore.setState(useExpertiseStore.getInitialState(), true)
+        useSessionCliRuntimeStore.setState(useSessionCliRuntimeStore.getInitialState(), true)
+      })
+    })
+
+    it('uses the restored session instead of new-chat defaults and snapshots a queued message across a change', async () => {
+      const session = useChatStore.getState().sessions[sessionId]!
+      useChatStore.setState({ sessions: { [sessionId]: { ...session, chatState: 'streaming' } } })
+      render(<ChatInput compact />)
+      const trigger = await screen.findByRole('button', { name: 'Expertise: Research' })
+      expect(mocks.getExpertise).toHaveBeenCalledWith(sessionId)
+      fireEvent.click(trigger)
+      fireEvent.click(await screen.findByRole('checkbox', { name: 'Coding' }))
+      await waitFor(() => expect(mocks.updateExpertise).toHaveBeenCalledWith(sessionId, combined, research))
+      fireEvent.keyDown(document.activeElement!, { key: 'Escape' })
+      setComposerText('replicate figure 4')
+      fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+      expect(screen.getByTestId('pending-user-message')).toHaveTextContent('Coding')
+      expect(useChatStore.getState().sessions[sessionId]?.queuedUserMessages).toMatchObject([{ expertise: combined }])
+      fireEvent.click(trigger)
+      fireEvent.click(await screen.findByRole('button', { name: 'Reset to general' }))
+      await waitFor(() => expect(mocks.updateExpertise).toHaveBeenCalledWith(sessionId, general, combined))
+      act(() => useChatStore.getState().handleServerMessage(sessionId, {
+        type: 'message_complete', usage: { input_tokens: 1, output_tokens: 1 },
+      }))
+      expect(mocks.wsSend).toHaveBeenCalledWith(sessionId, expect.objectContaining({
+        type: 'user_message', content: 'replicate figure 4', expertise: combined,
+      }))
+      fireEvent.keyDown(document.activeElement!, { key: 'Escape' })
+      await waitFor(() => expect(trigger).toHaveAccessibleName('Expertise: General'))
+    })
+
+    it('shares the effective selection with blank-session starters without a second read', async () => {
+      const update = vi.fn()
+      render(<ChatInput sessionId={sessionId} onStarterExpertise={update} />)
+      await waitFor(() => expect(update).toHaveBeenLastCalledWith({ sessionId, ids: research.ids }))
+      act(() => useChatStore.getState().setComposerExpertise(sessionId, combined))
+      expect(update).toHaveBeenLastCalledWith({ sessionId, ids: combined.ids })
+      act(() => useChatStore.getState().setComposerExpertise(sessionId, general))
+      expect(update).toHaveBeenLastCalledWith(undefined)
+      act(() => useChatStore.getState().setComposerExpertise(sessionId))
+      expect(update).toHaveBeenLastCalledWith({ sessionId, ids: research.ids })
+      expect(mocks.getExpertise).toHaveBeenCalledTimes(1)
+      expect(mocks.updateExpertise).not.toHaveBeenCalled()
+    })
+
+    it('appends an editable citation review to a draft without replacing its text, changing expertise or auto-sending', async () => {
+      render(<>
+        <ExpertiseReview
+          sessionId={sessionId}
+          turn={{
+            prompt: { id: 'review', type: 'user_text', timestamp: 1, content: 'Review the papers', expertise: research },
+            tools: [],
+          }}
+          reply="See 10.5555/absent."
+        />
+        <ChatInput compact />
+      </>)
+      const trigger = await screen.findByRole('button', { name: 'Expertise: Research' })
+      setComposerText('Keep my draft.', 4)
+      fireEvent.click(screen.getByRole('button', { name: /Check citations/ }))
+      fireEvent.click(screen.getByRole('button', { name: 'Draft follow-up' }))
+      await waitFor(() => expect(getComposerText()).toContain('10.5555/absent'))
+      expect(getComposerText()).toMatch(/^Keep my draft\.\n\n/)
+      expect(trigger).toHaveAccessibleName('Expertise: Research')
+      expect(mocks.wsSend.mock.calls.some(([, message]) => message.type === 'user_message')).toBe(false)
+      const content = getComposerText()
+      fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+      expect(mocks.wsSend).toHaveBeenCalledWith(sessionId, expect.objectContaining({
+        type: 'user_message', content, expertise: research,
+      }))
+    })
+
+    it('keeps session expertise across a one-message Agent Teams request', async () => {
+      dismissAgentTeamsNotice()
+      render(<ChatInput compact />)
+      await screen.findByRole('button', { name: 'Expertise: Research' })
+      setComposerText('Check these sources')
+      fireEvent.click(screen.getByLabelText('Open composer tools'))
+      fireEvent.click((await screen.findByRole('option', { name: /Agent Teams/ })).querySelector('input[type="checkbox"]')!)
+      await screen.findByTestId('agent-team-chip')
+      await act(async () => { fireEvent.keyDown(getComposerElement(), { key: 'Enter' }) })
+      expect(mocks.wsSend).toHaveBeenCalledWith(sessionId, expect.objectContaining({
+        type: 'user_message', content: withAgentTeamRequest('Check these sources'), expertise: research,
+      }))
+      expect(screen.queryByTestId('agent-team-chip')).not.toBeInTheDocument()
+      expect(screen.getByRole('button', { name: 'Expertise: Research' })).toBeEnabled()
+    })
+
+    it('serializes rapid changes and never sends the new turn before a failed write is resolved', async () => {
+      let release!: () => void
+      mocks.getExpertise.mockResolvedValueOnce({ expertise: general })
+      mocks.updateExpertise.mockImplementationOnce(() => new Promise(resolve => {
+        release = () => resolve({ expertise: research })
+      })).mockRejectedValueOnce({ status: 409 })
+      render(<ChatInput />)
+      const trigger = () => screen.getByRole('button', { name: 'Expertise: General' })
+      await waitFor(() => expect(trigger()).toBeEnabled())
+      fireEvent.click(trigger())
+      fireEvent.click(await screen.findByRole('checkbox', { name: 'Research' }))
+      fireEvent.click(screen.getByRole('checkbox', { name: 'Coding' }))
+      expect(mocks.updateExpertise).toHaveBeenCalledTimes(1)
+      expect(mocks.updateExpertise).toHaveBeenCalledWith(sessionId, research, general)
+      fireEvent.keyDown(document.activeElement!, { key: 'Escape' })
+      setComposerText('draft preserved')
+      fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+      expect(mocks.wsSend).not.toHaveBeenCalledWith(sessionId, expect.objectContaining({ type: 'user_message' }))
+      await act(async () => release())
+      expect(mocks.updateExpertise).toHaveBeenLastCalledWith(sessionId, combined, research)
+      await screen.findByRole('button', { name: 'Expertise: Research' })
+      expect(mocks.getExpertise).toHaveBeenCalledTimes(2)
+      expect(useUIStore.getState().toasts.at(-1)?.message).toBe(t('expertise.conflict'))
+      expect(getComposerText()).toBe('draft preserved')
+      fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+      expect(mocks.wsSend).toHaveBeenCalledWith(sessionId, expect.objectContaining({
+        type: 'user_message', content: 'draft preserved', expertise: research,
+      }))
+    })
+
+    it('rejects stale loads after switching tabs and offers retry without consuming text', async () => {
+      let release!: () => void
+      mocks.getExpertise.mockImplementationOnce(() => new Promise(resolve => {
+        release = () => resolve({ expertise: combined })
+      })).mockRejectedValueOnce(new Error('temporarily offline'))
+      const { rerender } = render(<ChatInput sessionId={sessionId} />)
+      await waitFor(() => expect(mocks.getExpertise).toHaveBeenCalledWith(sessionId))
+      const next = 'next-session'
+      act(() => {
+        useSessionStore.setState(state => ({ sessions: [...state.sessions, { ...state.sessions[0]!, id: next }] }))
+        useChatStore.setState(state => ({ sessions: { ...state.sessions, [next]: { ...state.sessions[sessionId]! } } }))
+      })
+      rerender(<ChatInput sessionId={next} />)
+      const retry = await screen.findByRole('button', { name: /expertise.*retry/i })
+      setComposerText('retry with selection')
+      fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+      expect(getComposerText()).toBe('retry with selection')
+      await act(async () => release())
+      expect(retry).toBeEnabled()
+      fireEvent.click(retry)
+      await screen.findByRole('button', { name: 'Expertise: Research' })
+      fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+      expect(mocks.wsSend).toHaveBeenCalledWith(next, expect.objectContaining({
+        type: 'user_message', content: 'retry with selection', expertise: research,
+      }))
+    })
+
+    it('requires a one-message choice if desktop preferences fail before reading the session', async () => {
+      useExpertiseStore.setState({ status: 'failed', preferences: undefined })
+      render(<ChatInput />)
+      await screen.findByRole('button', { name: /expertise.*retry/i })
+      setComposerText('keep my draft')
+      fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+      expect(getComposerText()).toBe('keep my draft')
+      expect(mocks.wsSend).not.toHaveBeenCalledWith(sessionId, expect.objectContaining({ type: 'user_message' }))
+
+      const generalOnce = () => screen.getByRole('button', { name: 'This message only: General' })
+      fireEvent.click(generalOnce())
+      await act(async () => { fireEvent.keyDown(getComposerElement(), { key: 'Enter' }) })
+      const messages = mocks.wsSend.mock.calls.filter(([, frame]) => frame.type === 'user_message')
+      expect(messages).toHaveLength(1)
+      expect(messages[0]?.[1]).toMatchObject({ content: 'keep my draft' })
+      expect(messages[0]?.[1]).not.toHaveProperty('expertise')
+      expect(generalOnce()).toBeEnabled()
+      expect(mocks.updateExpertise).not.toHaveBeenCalled()
+    })
+
+    it('can retry desktop preferences while preserving a recovered edit and its original selection', async () => {
+      const expertise = useExpertiseStore.getState().preferences
+      useExpertiseStore.setState({ status: 'failed', preferences: undefined })
+      render(<ChatInput />)
+      act(() => useChatStore.getState().queueComposerPrefill(sessionId, { text: 'retry original', expertise: combined }))
+      expect(getComposerText()).toBe('retry original')
+      const retry = screen.getByRole('button', { name: /expertise.*retry/i })
+      const request = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(Response.json({ preferences: { expertise } }))
+      fireEvent.click(retry)
+      await waitFor(() => expect(screen.getByRole('button', { name: /^This message only: Research.*Coding/ })).toBeEnabled())
+      expect(String(request.mock.calls[0]?.[0])).toContain('/api/desktop-ui/preferences')
+      await act(async () => { fireEvent.keyDown(getComposerElement(), { key: 'Enter' }) })
+      expect(mocks.wsSend).toHaveBeenCalledWith(sessionId, expect.objectContaining({
+        type: 'user_message', content: 'retry original', expertise: combined,
+      }))
+      expect(await screen.findByRole('button', { name: 'Expertise: Research' })).toBeEnabled()
+      expect(mocks.updateExpertise).not.toHaveBeenCalled()
+    })
+
+    it('can send one general message after an unsupported selection without overwriting the session', async () => {
+      mocks.getExpertise.mockRejectedValueOnce({ status: 409 })
+      render(<ChatInput />)
+      const generalOnce = await screen.findByRole('button', { name: 'This message only: General' })
+      setComposerText('one plain message')
+      fireEvent.click(generalOnce)
+      fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+      const frame = mocks.wsSend.mock.calls.find(([, frame]) => frame.type === 'user_message')?.[1]
+      expect(frame).toMatchObject({ content: 'one plain message' })
+      expect(frame).not.toHaveProperty('expertise')
+      expect(await screen.findByRole('button', { name: /expertise.*retry/i })).toBeEnabled()
+      expect(mocks.updateExpertise).not.toHaveBeenCalled()
+    })
+
+    it('never dispatches an old queued selection to a new desktop connection', async () => {
+      let release!: () => void
+      mocks.updateExpertise.mockImplementationOnce(() => new Promise(resolve => {
+        release = () => resolve({ expertise: combined })
+      }))
+      render(<ChatInput />)
+      fireEvent.click(await screen.findByRole('button', { name: 'Expertise: Research' }))
+      fireEvent.click(await screen.findByRole('checkbox', { name: 'Coding' }))
+      fireEvent.click(screen.getByRole('checkbox', { name: 'Data analysis' }))
+      expect(mocks.updateExpertise).toHaveBeenCalledOnce()
+      mocks.getExpertise.mockResolvedValueOnce({ expertise: general })
+      act(() => useExpertiseStore.setState(state => ({ scope: state.scope + 1 })))
+      await screen.findByRole('button', { name: 'Expertise: General' })
+      await act(async () => release())
+      expect(mocks.updateExpertise).toHaveBeenCalledOnce()
+      expect(screen.getByRole('button', { name: 'Expertise: General' })).toBeEnabled()
+    })
+
+    it('carries the saved session selection across a branch change when only this message uses general', async () => {
+      const replacement = 'replacement-general-once'
+      mocks.create.mockResolvedValueOnce({ sessionId: replacement, workDir: '/repo' })
+      useExpertiseStore.setState({ status: 'failed', preferences: undefined })
+      useSessionStore.setState(state => ({ sessions: [{ ...state.sessions[0]!, messageCount: 0 }] }))
+      useChatStore.setState(state => ({ sessions: { [sessionId]: { ...state.sessions[sessionId]!, messages: [] } } }))
+      render(<ChatInput variant="hero" />)
+      setComposerText('one general turn')
+      fireEvent.click(await screen.findByRole('button', { name: 'This message only: General' }))
+      await openBranchList()
+      fireEvent.click(await screen.findByRole('option', { name: /feature\/a/ }))
+
+      mocks.getExpertise.mockRejectedValueOnce(new Error('session unavailable'))
+      fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+      await waitFor(() => expect(useUIStore.getState().toasts.at(-1)?.message).toBe(t('expertise.loadFailed')))
+      expect(mocks.create).not.toHaveBeenCalled()
+      expect(mocks.discardPlaceholder).not.toHaveBeenCalled()
+      expect(getComposerText()).toBe('one general turn')
+
+      fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+      await waitFor(() => expect(mocks.create).toHaveBeenCalledWith(expect.objectContaining({
+        repository: { branch: 'feature/a', worktree: false }, expertise: research,
+      })))
+      const sent = mocks.wsSend.mock.calls.filter(([, frame]) => frame.type === 'user_message')
+      expect(sent).toHaveLength(1)
+      expect(sent[0]?.[0]).toBe(replacement)
+      expect(sent[0]?.[1]).toMatchObject({ content: 'one general turn' })
+      expect(sent[0]?.[1]).not.toHaveProperty('expertise')
+    })
+
+    it('preserves session expertise separately from a one-time edit when launching on another branch', async () => {
+      const replacement = 'replacement-recovered-edit'
+      mocks.create.mockResolvedValueOnce({ sessionId: replacement, workDir: '/repo' })
+      useSessionStore.setState(state => ({ sessions: [{ ...state.sessions[0]!, messageCount: 0 }] }))
+      useChatStore.setState(state => ({ sessions: { [sessionId]: { ...state.sessions[sessionId]!, messages: [] } } }))
+      render(<ChatInput variant="hero" />)
+      await screen.findByRole('button', { name: 'Expertise: Research' })
+      act(() => useChatStore.getState().queueComposerPrefill(sessionId, { text: 'redo', expertise: combined }))
+      await screen.findByRole('button', { name: /^This message only:/ })
+      await openBranchList()
+      fireEvent.click(await screen.findByRole('option', { name: /feature\/a/ }))
+      fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+      await waitFor(() => expect(mocks.create).toHaveBeenCalledWith(expect.objectContaining({
+        repository: { branch: 'feature/a', worktree: false }, expertise: research,
+      })))
+      expect(mocks.wsSend).toHaveBeenCalledWith(replacement, expect.objectContaining({
+        type: 'user_message', content: 'redo', expertise: combined,
+      }))
+      expect(useChatStore.getState().sessions[replacement]?.composerExpertise).toBeUndefined()
+    })
+
+    it('does not reload a different tab when an earlier session write fails', async () => {
+      let rejectWrite!: () => void
+      mocks.updateExpertise.mockImplementationOnce(() => new Promise((_, reject) => {
+        rejectWrite = () => reject({ status: 409 })
+      }))
+      const { rerender } = render(<ChatInput sessionId={sessionId} />)
+      fireEvent.click(await screen.findByRole('button', { name: 'Expertise: Research' }))
+      fireEvent.click(await screen.findByRole('checkbox', { name: 'Coding' }))
+      expect(mocks.updateExpertise).toHaveBeenCalledOnce()
+      fireEvent.keyDown(document.activeElement!, { key: 'Escape' })
+      const next = 'other-session'
+      act(() => {
+        useSessionStore.setState(state => ({ sessions: [...state.sessions, { ...state.sessions[0]!, id: next }] }))
+        useChatStore.setState(state => ({ sessions: { ...state.sessions, [next]: { ...state.sessions[sessionId]! } } }))
+      })
+      mocks.getExpertise.mockResolvedValueOnce({ expertise: general })
+      rerender(<ChatInput sessionId={next} />)
+      await waitFor(() => expect(screen.getByRole('button', { name: 'Expertise: General' })).toBeEnabled())
+      await act(async () => rejectWrite())
+      expect(mocks.getExpertise).toHaveBeenCalledTimes(2)
+      expect(screen.getByRole('button', { name: 'Expertise: General' })).toBeEnabled()
+    })
+
+    it('keeps a late recovery and its expertise together behind an active draft', async () => {
+      render(<ChatInput />)
+      await screen.findByRole('button', { name: 'Expertise: Research' })
+      setComposerText('Current draft')
+      act(() => useChatStore.getState().queueComposerPrefill(sessionId, { text: 'Recovered', expertise: combined }))
+      expect(getComposerText()).toBe('Current draft')
+      expect(screen.getByRole('button', { name: 'Expertise: Research' })).toBeEnabled()
+      expect(useChatStore.getState().sessions[sessionId]?.composerExpertise).toBeUndefined()
+      setComposerText('')
+      expect(getComposerText()).toBe('Recovered')
+      expect(screen.getByRole('button', { name: /^This message only: Research.*Coding/ })).toBeEnabled()
+      expect(mocks.updateExpertise).not.toHaveBeenCalled()
+    })
+
+    it.each(['upload', 'workspace reference'])('keeps recovered expertise until the last %s is removed', async kind => {
+      render(<ChatInput compact />)
+      await screen.findByRole('button', { name: 'Expertise: Research' })
+      act(() => useChatStore.getState().queueComposerPrefill(sessionId, {
+        text: 'Review this',
+        expertise: combined,
+        attachments: [{
+          type: 'file', name: 'notes.md', path: '/repo/notes.md',
+          ...(kind === 'workspace reference' && { lineStart: 3, quote: 'Check this fact' }),
+        }],
+      }))
+      setComposerText('')
+      expect(useChatStore.getState().sessions[sessionId]?.composerExpertise).toEqual(combined)
+      fireEvent.click(screen.getByRole('button', { name: /Remove notes.md/ }))
+      expect(useChatStore.getState().sessions[sessionId]?.composerExpertise).toBeUndefined()
+      setComposerText('New question')
+      fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+      expect(mocks.wsSend).toHaveBeenCalledWith(sessionId, expect.objectContaining({
+        type: 'user_message', content: 'New question', expertise: research,
+      }))
+      expect(mocks.updateExpertise).not.toHaveBeenCalled()
+    })
+
+    it('sends a recovered edit with its original expertise only once, including an original general turn', async () => {
+      render(<ChatInput />)
+      await screen.findByRole('button', { name: 'Expertise: Research' })
+      for (const restored of [combined, general]) {
+        const text = 'retry ' + restored.ids.join(' + ')
+        act(() => useChatStore.getState().queueComposerPrefill(sessionId, {
+          text, expertise: restored,
+        }))
+        expect(await screen.findByRole('button', { name: /^This message only:/ })).toBeEnabled()
+        expect(getComposerText()).toBe(text)
+        await act(async () => { fireEvent.keyDown(getComposerElement(), { key: 'Enter' }) })
+        const frame = mocks.wsSend.mock.calls.find(([, frame]) => frame.content === text.trim())?.[1]
+        expect(frame).toBeDefined()
+        expect(frame.expertise).toEqual(restored.ids.length ? restored : undefined)
+        expect(await screen.findByRole('button', { name: 'Expertise: Research' })).toBeEnabled()
+        await act(async () => useChatStore.getState().handleServerMessage(sessionId, {
+          type: 'message_complete', usage: { input_tokens: 1, output_tokens: 1 },
+        }))
+      }
+      expect(mocks.updateExpertise).not.toHaveBeenCalled()
+    })
+
+    it('hides unsupported runtimes and does not read preferences for a lean conversation', async () => {
+      useSessionCliRuntimeStore.setState({ defaultRuntime: 'installed' })
+      render(<ChatInput />)
+      expect(screen.queryByRole('button', { name: /^Expertise:/ })).toBeNull()
+      act(() => {
+        useSessionStore.setState(state => ({ sessions: state.sessions.map(s => ({ ...s, agentProfile: 'lean' })) }))
+        useSessionCliRuntimeStore.getState().apply(sessionId, 'bundled')
+      })
+      expect(screen.queryByRole('button', { name: /^Expertise:/ })).toBeNull()
+      await waitFor(() => expect(screen.getByText('Lean')).toBeVisible())
+      expect(mocks.getExpertise).not.toHaveBeenCalled()
+    })
+  })
+
   it('guides with the current draft and keeps the other queued messages in order', () => {
     const store = useChatStore.getState()
     store.queueUserMessage(sessionId, { content: 'outdated', displayContent: 'outdated' })
@@ -2539,6 +3165,260 @@ describe('ChatInput file mentions', () => {
       setComposerText(text, text.length)
       fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
     }
+
+    it('binds a queued review to its new message ID and keeps later drafts through a rejection and manual resend', async () => {
+      const context = useWorkspaceChatContextStore.getState()
+      context.addReference(sessionId, reviewComment)
+      vi.mocked(wsManager.createClientMessageId).mockReturnValueOnce('send-1').mockReturnValueOnce('send-2')
+      render(<ChatInput compact />)
+      enqueue('inspect')
+      expect(reviewNotes()).toMatchObject([{ status: 'queued', queueId: session().queuedUserMessages![0]!.id }])
+      act(() => context.addReference(sessionId, { ...reviewComment, snapshot: 'v2' }))
+      await complete()
+      expect(reviewNotes()).toMatchObject([{ status: 'sending', deliveryId: 'send-1' }, { status: 'draft' }])
+      act(() => useChatStore.getState().handleServerMessage(sessionId, {
+        type: 'error', code: 'RUNTIME_BUSY', clientMessageId: 'send-1', message: 'Not sent',
+      }))
+      expect(reviewNotes()[0]?.status).toBe('failed')
+      await complete()
+      expect(frames()).toHaveLength(1)
+      fireEvent.click(screen.getByRole('button', { name: 'Resend' }))
+      expect(reviewNotes()).toMatchObject([{ status: 'sending', deliveryId: 'send-2' }, { status: 'draft', snapshot: 'v2' }])
+      act(() => context.confirmReviewDelivery(sessionId, 'send-1'))
+      expect(reviewNotes()[0]?.status).toBe('sending')
+      expect(frames()).toHaveLength(2)
+    })
+
+    async function refuseQueuedReview() {
+      const context = useWorkspaceChatContextStore.getState()
+      const chat = useChatStore.getState()
+      context.addReference(sessionId, reviewComment)
+      vi.mocked(wsManager.createClientMessageId).mockReturnValueOnce('original')
+      render(<ChatInput compact />)
+      enqueue('inspect')
+      await complete()
+      expect(frames()).toMatchObject([{ clientMessageId: 'original', attachments: [{ note: reviewComment.note }] }])
+      act(() => {
+        chat.handleServerMessage(sessionId, { type: 'status', state: 'thinking', clientMessageId: 'original', stopTurnId: 'mine' })
+        chat.handleServerMessage(sessionId, { type: 'error', code: 'CLI_NOT_RUNNING', clientMessageId: 'original', message: 'Not sent' })
+        chat.handleServerMessage(sessionId, { type: 'status', state: 'idle' })
+        context.addReference(sessionId, { ...reviewComment, snapshot: 'v2' })
+      })
+      setComposerText('next draft')
+      expect(reviewNotes()).toMatchObject([
+        { status: 'failed', queueId: 'original', messageUuid: 'mine' },
+        { status: 'draft', snapshot: 'v2' },
+      ])
+      return frames()[0].content
+    }
+
+    it.each([['replay', 'Cancel'], ['history', 'Save']] as const)(
+      'keeps a refused review confirmed by late %s before an unchanged queued edit ends with %s', async (receipt, action) => {
+        const content = await refuseQueuedReview()
+        const chat = useChatStore.getState()
+        fireEvent.click(screen.getByRole('button', { name: 'Edit queued message' }))
+        if (receipt === 'history') {
+          mocks.getMessages.mockResolvedValueOnce({ messages: [
+            { type: 'user', id: 'mine', content, timestamp: '2026-04-06T00:00:00Z' },
+          ] })
+          await act(async () => chat.reloadHistory(sessionId))
+        } else {
+          act(() => chat.handleServerMessage(sessionId, { type: 'user_message_replay', content, messageUuid: 'mine' }))
+        }
+        expect(session().queuedEdit).toMatchObject({ id: 'original', originalAccepted: true, originalMessageUuid: 'mine' })
+        expect(reviewNotes()[0]).toMatchObject({ status: 'delivered', turnOutcome: 'unknown' })
+        fireEvent.click(screen.getByRole('button', { name: action }))
+        expect(session().queuedUserMessages).toEqual([])
+        expect(reviewNotes()).toMatchObject([
+          { status: 'delivered', snapshot: 'v1', deliveryId: 'original', messageUuid: 'mine', turnOutcome: 'unknown' },
+          { status: 'draft', snapshot: 'v2' },
+        ])
+        expect(reviewNotes()[0]?.queueId).toBeUndefined()
+        expect(getComposerText()).toBe('next draft')
+        expect(frames()).toHaveLength(1)
+      },
+    )
+
+    it('does not verify a refused review replayed during another successful turn', async () => {
+      const content = await refuseQueuedReview()
+      const chat = useChatStore.getState()
+      act(() => {
+        chat.handleServerMessage(sessionId, { type: 'status', state: 'thinking', stopTurnId: 'peer' })
+        chat.handleServerMessage(sessionId, { type: 'user_message_replay', content, messageUuid: 'mine' })
+      })
+      await complete()
+      expect(session().queuedUserMessages).toEqual([])
+      expect(reviewNotes()).toMatchObject([
+        { status: 'delivered', deliveryId: 'original', messageUuid: 'mine', turnOutcome: 'unknown' },
+        { status: 'draft', snapshot: 'v2' },
+      ])
+      expect(useWorkspaceChatContextStore.getState().getPendingReviewCount(sessionId)).toBe(0)
+      expect(getComposerText()).toBe('next draft')
+      expect(frames()).toHaveLength(1)
+    })
+
+    it('keeps a revised refused review queued when only the original is replayed', async () => {
+      const content = await refuseQueuedReview()
+      fireEvent.click(screen.getByRole('button', { name: 'Edit queued message' }))
+      setQueuedPromptText('inspect again')
+      fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+      act(() => useChatStore.getState().handleServerMessage(sessionId, {
+        type: 'user_message_replay', content, messageUuid: 'mine',
+      }))
+      expect(session().queuedUserMessages).toMatchObject([{ displayContent: 'inspect again' }])
+      expect(reviewNotes()[0]).toMatchObject({ status: 'failed', queueId: 'original' })
+      expect(frames()).toHaveLength(1)
+    })
+
+    async function connectPhoneWithUncertainWrite() {
+      const { wsManager: connection } = await vi.importActual<typeof import('@/api/websocket')>('@/api/websocket')
+      const writes: Extract<ClientMessage, { type: 'user_message' }>[] = []
+      let socketId = 0
+      const workspace = new phone.PhoneWorkspace({
+        postMessage(data) {
+          const request = JSON.parse(data) as WorkspaceRequest
+          if (request.type === 'connect') socketId = request.id
+          if (request.type !== 'send') return
+          const frame = JSON.parse(request.data) as ClientMessage
+          if (frame.type !== 'user_message') return
+          writes.push(frame)
+          throw new Error('Bridge failed after forwarding the prompt')
+        },
+      })
+      vi.spyOn(phone, 'getPhoneTransport').mockReturnValue(workspace)
+      vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+      const emit = (event: WorkspaceEvent) => {
+        window.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(event) }))
+      }
+      onTestFinished(() => {
+        connection.disconnect(sessionId)
+        emit({ type: 'closed', id: socketId })
+        window.dispatchEvent(new Event('pagehide'))
+      })
+      const ready = workspace.start()
+      emit({ type: 'welcome', name: 'phone', projectRoot: '/repo' })
+      await ready
+      connection.connect(sessionId)
+      connection.onMessage(sessionId, message => useChatStore.getState().handleServerMessage(sessionId, message))
+      emit({ type: 'open', id: socketId })
+      expect(connection.isSynchronized(sessionId)).toBe(true)
+      vi.mocked(wsManager.createClientMessageId).mockImplementationOnce(id => connection.createClientMessageId(id))
+      vi.mocked(wsManager.send).mockImplementationOnce((id, message) => connection.send(id, message))
+      const receive = (message: ServerMessage) => act(() => {
+        emit({ type: 'message', id: socketId, data: JSON.stringify(message) })
+      })
+      return { workspace, writes, receive }
+    }
+
+    it.each([
+      ['replay', 'Cancel'], ['replay', 'Save'], ['history', 'Cancel'], ['history', 'Save'],
+    ] as const)('settles the original phone review after a bridge write throws and %s arrives before %s', async (receipt, action) => {
+      const { workspace, writes, receive } = await connectPhoneWithUncertainWrite()
+      const context = useWorkspaceChatContextStore.getState()
+      context.addReference(sessionId, reviewComment)
+      render(<ChatInput compact />)
+      enqueue('inspect')
+      const queueId = session().queuedUserMessages![0]!.id
+      await complete()
+      expect(writes).toMatchObject([{ attachments: [{ note: reviewComment.note }] }])
+      const { clientMessageId, content } = writes[0]!
+      expect(clientMessageId).toBeTruthy()
+      expect(clientMessageId).not.toBe(queueId)
+      expect(workspace.getQueue(sessionId)).toMatchObject([{ id: queueId, delivery: 'uncertain', paused: true }])
+      receive({ type: 'status', state: 'thinking', clientMessageId, stopTurnId: 'mine' })
+      setComposerText('next draft')
+      fireEvent.click(screen.getByRole('button', { name: 'Edit queued message' }))
+      setQueuedPromptText('revised')
+      receive({ type: 'user_message_replay', content, messageUuid: 'peer' })
+      expect(reviewNotes()).toMatchObject([{ status: 'unknown', queueId, deliveryId: clientMessageId, messageUuid: 'mine' }])
+      expect(session().queuedEdit?.originalAccepted).toBeUndefined()
+
+      if (receipt === 'history') {
+        receive({ type: 'status', state: 'idle' })
+        mocks.getMessages.mockResolvedValueOnce({ messages: [
+          { type: 'user', id: 'mine', content, timestamp: '2026-04-06T00:00:00Z' },
+        ] })
+        await act(async () => useChatStore.getState().reloadHistory(sessionId))
+      } else {
+        receive({ type: 'user_message_replay', content, messageUuid: 'mine' })
+      }
+      expect(session().queuedEdit).toMatchObject({ id: queueId, text: 'revised', originalAccepted: true, originalMessageUuid: 'mine' })
+      expect(reviewNotes()[0]).toMatchObject({ status: 'delivered', queueId: undefined, turnOutcome: 'unknown' })
+      expect(workspace.getQueue(sessionId)).toBeUndefined()
+      fireEvent.click(screen.getByRole('button', { name: action }))
+      receive({ type: 'status', state: 'thinking', stopTurnId: 'another' })
+      await complete()
+      const expected = action === 'Save' ? [{ id: queueId, displayContent: 'revised', paused: true }] : []
+      expect(session().queuedUserMessages).toMatchObject(expected)
+      expect(workspace.getQueue(sessionId) ?? []).toMatchObject(expected)
+      expect(reviewNotes()).toMatchObject([{
+        status: 'delivered', queueId: undefined, deliveryId: clientMessageId, messageUuid: 'mine', turnOutcome: 'unknown',
+      }])
+      expect(context.getPendingReviewCount(sessionId)).toBe(0)
+      expect(getComposerText()).toBe('next draft')
+      expect(frames()).toHaveLength(1)
+      expect(writes).toHaveLength(1)
+    })
+
+    it('does not attribute the replacement guide to a deleted or superseded review', async () => {
+      const context = useWorkspaceChatContextStore.getState()
+      context.addReference(sessionId, reviewComment)
+      await act(async () => { render(<ChatInput compact />) })
+      enqueue('review')
+      fireEvent.click(screen.getByRole('button', { name: 'Delete queued message' }))
+      expect(reviewNotes()).toHaveLength(0)
+      act(() => context.addReference(sessionId, reviewComment))
+      enqueue('review again')
+      setComposerText('replacement')
+      fireEvent.click(screen.getByRole('button', { name: 'Guide with current draft' }))
+      expect(frames()[0].content).toBe('replacement')
+      expect(reviewNotes()).toHaveLength(0)
+    })
+
+    it('requires the runtime attachment receipt even when another replay has replaced the optimistic review', async () => {
+      useChatStore.setState({ sessions: { [sessionId]: { ...session(), antigravity: { state: 'active' } } } })
+      useWorkspaceChatContextStore.getState().addReference(sessionId, reviewComment)
+      render(<ChatInput compact />)
+      enqueue('inspect')
+      await complete()
+      const { attachmentRequestId } = frames()[0]
+      const row = session().messages.at(-1)!
+      if (row.type !== 'user_text') throw new Error('Expected a local user row')
+      const content = row.modelContent ?? row.content
+      const receive = (message: ServerMessage) => act(() => useChatStore.getState().handleServerMessage(sessionId, message))
+      receive({ type: 'user_message_replay', content, messageUuid: 'foreign' })
+      expect(reviewNotes()[0]?.status).toBe('sending')
+      receive({ type: 'user_message_replay', content, attachmentRequestId, messageUuid: 'mine' })
+      expect(reviewNotes()[0]?.status).toBe('delivered')
+      await complete()
+      expect(reviewNotes()[0]?.status).toBe('pending')
+    })
+
+    it.each(['error', 'unconfirmed completion'] as const)('keeps an uncertain runtime review for its exact late receipt after %s', async outcome => {
+      useChatStore.setState({ sessions: { [sessionId]: { ...session(), antigravity: { state: 'active' } } } })
+      useWorkspaceChatContextStore.getState().addReference(sessionId, reviewComment)
+      render(<ChatInput compact />)
+      enqueue('runtime review')
+      await complete()
+      const { content, attachmentRequestId } = frames()[0]
+      expect(attachmentRequestId).toBeTruthy()
+      const receive = (message: ServerMessage) => act(() => useChatStore.getState().handleServerMessage(sessionId, message))
+      if (outcome === 'error') {
+        receive({ type: 'error', code: 'USER_TURN_FAILED', message: 'unknown' })
+      } else {
+        receive({ type: 'status', state: 'streaming' })
+        await complete()
+      }
+      expect(reviewNotes()[0]?.status).toBe('unknown')
+      receive({ type: 'status', state: 'thinking', stopTurnId: 'unrelated' })
+      receive({ type: 'user_message_replay', content, attachmentRequestId, messageUuid: 'received' })
+      await complete()
+      expect(reviewNotes()[0]).toMatchObject(outcome === 'error'
+        ? { status: 'failed', turnOutcome: 'failed' }
+        : { status: 'delivered', turnOutcome: 'unknown' })
+      expect(useWorkspaceChatContextStore.getState().getPendingReviewCount(sessionId)).toBe(0)
+      expect(frames()).toHaveLength(1)
+    })
 
     it('distinguishes queued attachments and describes each action without exposing model-only paths', () => {
       const store = useChatStore.getState()
@@ -2601,6 +3481,54 @@ describe('ChatInput file mentions', () => {
       expect(screen.queryByTestId('pending-user-message')).toBeNull()
     })
 
+    async function editRefusedCliPrompt() {
+      const store = useChatStore.getState()
+      store.handleServerMessage(sessionId, { type: 'status', state: 'idle' })
+      store.setComposerDraft(sessionId, {
+        input: 'check @one.ts', attachments: [],
+        mentions: [{ label: 'one.ts', path: '/repo/one.ts', isDirectory: false, tokenOrdinal: 0 }],
+      })
+      vi.mocked(wsManager.createClientMessageId).mockReturnValueOnce('original')
+      await act(async () => { render(<ChatInput compact />) })
+      fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+      expect(frames()).toMatchObject([{ clientMessageId: 'original', content: 'check @"/repo/one.ts"' }])
+      setComposerText('next draft')
+      act(() => {
+        store.handleServerMessage(sessionId, { type: 'status', state: 'thinking', clientMessageId: 'original', stopTurnId: 'turn' })
+        store.handleServerMessage(sessionId, { type: 'error', code: 'CLI_NOT_RUNNING', message: 'Not written', clientMessageId: 'original' })
+        store.handleServerMessage(sessionId, { type: 'status', state: 'idle' })
+      })
+      fireEvent.click(screen.getByRole('button', { name: 'Edit queued message' }))
+      expect(screen.getByLabelText('Queued message text').querySelector('[data-mention-label]')).toBeInTheDocument()
+      return () => act(() => store.handleServerMessage(sessionId, {
+        type: 'user_message_replay', content: 'check @"/repo/one.ts"', messageUuid: 'turn',
+      }))
+    }
+
+    it.each(['before', 'after'])('retires a refused CLI retry on a late receipt %s saving an unchanged edit', async timing => {
+      const confirm = await editRefusedCliPrompt()
+      if (timing === 'before') confirm()
+      fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+      if (timing === 'after') {
+        expect(screen.getByRole('button', { name: 'Resend' })).toBeEnabled()
+        confirm()
+      }
+      expect(screen.queryByTestId('pending-user-message')).toBeNull()
+      expect(getComposerText()).toBe('next draft')
+      expect(frames()).toHaveLength(1)
+    })
+
+    it('keeps a refused CLI edit that replaced a file pill with identical plain text despite a late receipt', async () => {
+      const confirm = await editRefusedCliPrompt()
+      setQueuedPromptText('check @one.ts')
+      fireEvent.keyDown(screen.getByLabelText('Queued message text'), { key: 'Enter' })
+      confirm()
+      expect(frames()).toHaveLength(1)
+      fireEvent.click(screen.getByRole('button', { name: 'Resend' }))
+      expect(frames().map(frame => frame.content)).toEqual(['check @"/repo/one.ts"', 'check @one.ts'])
+      expect(getComposerText()).toBe('next draft')
+    })
+
     it('locks a refused CLI retry after binding an ACP runtime', () => {
       const store = useChatStore.getState()
       const clientMessageId = crypto.randomUUID()
@@ -2612,6 +3540,29 @@ describe('ChatInput file mentions', () => {
       expect(screen.getByRole('button', { name: 'Resend' })).toBeDisabled()
       expect(screen.getByRole('button', { name: 'Delete queued message' })).toBeEnabled()
       expect(frames()).toHaveLength(1)
+    })
+
+    it('edits an older paused phone queue item without injecting the stored session label into the request', async () => {
+      const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+      vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+      useChatStore.setState({ sessions: { [sessionId]: { ...session(), connectionSnapshotReady: true, historyStatus: 'ready' } } })
+      useChatStore.getState().queueUserMessage(sessionId, {
+        content: 'Review', displayContent: 'Review', paused: true, sessionReferences: [{ sessionId: 'previous' }],
+      })
+      render(<ChatInput compact />)
+      const row = within(screen.getByTestId('pending-user-message'))
+      expect(row.getByRole('button', { name: 'Send' })).toBeDisabled()
+      fireEvent.click(row.getByRole('button', { name: 'Edit queued message' }))
+      const editor = screen.getByRole('textbox', { name: 'Queued message text' })
+      expect(editor.querySelector('[data-mention-kind="session"]')).toHaveAttribute('data-mention-id', 'previous')
+      const view = getComposerViewForTesting(editor)!
+      act(() => view.dispatch(view.state.tr.insertText('Please ', 1)))
+      fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+      expect(row.getByRole('button', { name: 'Send' })).toBeDisabled()
+      await complete()
+      expect(frames()).toEqual([])
+      fireEvent.click(row.getByRole('button', { name: 'Send' }))
+      expect(frames()[0]).toMatchObject({ content: 'Please Review', sessionReferences: [{ sessionId: 'previous' }] })
     })
 
     it.each(['Save', 'Cancel'] as const)('holds the whole queue across a tab switch and a new turn until explicit send after %s', async action => {
@@ -2992,6 +3943,57 @@ describe('ChatInput file mentions', () => {
     })))
     const frame = mocks.wsSend.mock.calls.find(([, value]) => value.type === 'user_message')?.[1]
     expect(frame?.ultracode).toBe(expected ? true : undefined)
+  })
+
+  it('recovers a phone queue into the existing chat cards without draining it on restart or replacing new input', async () => {
+    const frames: WorkspaceRequest[] = []
+    const original = new phone.PhoneWorkspace({ postMessage: data => frames.push(JSON.parse(data)) })
+    const bound = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(original)
+    const store = useChatStore.getState()
+    const attachments = [{ type: 'file' as const, name: 'note.md', data: 'data:text/plain;base64,YQ==' }]
+    const id = store.queueUserMessage(sessionId, { content: 'first', displayContent: 'first', attachments, displayAttachments: attachments })
+    store.queueUserMessage(sessionId, { content: 'second', displayContent: 'second' })
+    expect(store.updateQueuedUserMessage(sessionId, id, 'edited')).toBe(true)
+    const frame = frames.at(-1)
+    if (frame?.type !== 'sessionQueue' || !frame.value) throw Error('message queue not saved')
+    const host = new phone.PhoneWorkspace({ postMessage: data => frames.push(JSON.parse(data)) })
+    bound.mockReturnValue(host)
+    const starting = host.start()
+    window.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({
+      type: 'welcome', name: 'phone', projectRoot: '/project', queues: { [sessionId]: frame.value },
+    }) }))
+    await starting
+    try {
+      useChatStore.setState({ sessions: {} })
+      await act(async () => store.connectToSession(sessionId))
+      useChatStore.setState(state => ({ sessions: { [sessionId]: {
+        ...state.sessions[sessionId]!, connectionState: 'connected', connectionSnapshotReady: true,
+        chatState: 'streaming', historyStatus: 'ready',
+      } } }))
+      render(<ChatInput compact sessionId={sessionId} />)
+      const first = () => within(screen.getAllByTestId('pending-user-message')[0]!)
+      expect(first().getByText('edited')).toBeVisible()
+      expect(first().getByRole('button', { name: 'Send' })).toBeDisabled()
+      act(() => store.handleServerMessage(sessionId, { type: 'message_complete', usage: { input_tokens: 1, output_tokens: 1 } }))
+      const sent = () => mocks.wsSend.mock.calls.filter(([, message]) => message.type === 'user_message')
+      expect(sent()).toEqual([])
+      await waitFor(() => expect(first().getByRole('button', { name: 'Send' })).toBeEnabled())
+      setComposerText('keep this new input')
+      const send = () => fireEvent.click(first().getByRole('button', { name: 'Send' }))
+      vi.mocked(wsManager.isSynchronized).mockReturnValueOnce(false)
+      send()
+      expect(sent()).toEqual([])
+      send()
+      expect(sent()).toEqual([[sessionId, expect.objectContaining({ content: 'edited', attachments })]])
+      expect(getComposerText()).toBe('keep this new input')
+      expect(host.getQueue(sessionId)?.map(item => item.content)).toEqual(['second'])
+      fireEvent.click(first().getByRole('button', { name: 'Delete queued message' }))
+      expect(host.getQueue(sessionId)).toBeUndefined()
+      expect(frames).toContainEqual({ type: 'sessionQueue', sessionId, value: null })
+      expect(host.getSessionDraft(sessionId)?.input).toBe('keep this new input')
+    } finally {
+      window.dispatchEvent(new Event('pagehide'))
+    }
   })
 
   it('sends a queued prompt as the next tail message when the running turn completes', async () => {
@@ -3857,6 +4859,294 @@ describe('ChatInput file mentions', () => {
       }
     }
 
+    function deferred<T>() {
+      let resolve!: (value: T) => void
+      const promise = new Promise<T>(finish => { resolve = finish })
+      return { promise, resolve }
+    }
+
+    function returnedPhoneDraft(team = false) {
+      const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+      workspace.connected = true
+      vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+      const { agentTeamsEnabled } = useSettingsStore.getState()
+      onTestFinished(() => {
+        vi.mocked(wsManager.onConnectionState).mockReset()
+        useSettingsStore.setState({ agentTeamsEnabled })
+      })
+      useSettingsStore.setState({ agentTeamsEnabled: true })
+      seedEmptySession()
+      vi.mocked(wsManager.onConnectionState).mockImplementation((_id, handler) => {
+        handler('connected')
+        return () => {}
+      })
+      workspace.transferFirstDraft(sessionId, {
+        input: 'review the change', attachments: [{ name: 'notes.md', type: 'file', id: 'notes', data: 'data:text/plain;base64,YQ==' }],
+        workDir: '/repo', team,
+      }, '/repo', 'review the change', { branch: 'main', worktree: false })
+      workspace.restoreFirstDraft(sessionId)
+      return workspace
+    }
+
+    it.each(['saved', 'quota', 'network', 'edit', 'other target'] as const)(
+      'waits for a durable Android retry on the same session (%s)', async outcome => {
+        const workspace = returnedPhoneDraft()
+        workspace.projectRoot = '/repo'
+        workspace.durableDrafts = true
+        const commit = deferred<boolean>()
+        const flush = vi.spyOn(workspace, 'flushDrafts').mockImplementation(() => commit.promise)
+        const view = render(<ChatInput variant="hero" />)
+        const run = await screen.findByRole('button', { name: 'Run' })
+        fireEvent.click(run)
+        fireEvent.click(run)
+        await waitFor(() => expect(flush).toHaveBeenCalledOnce())
+        const sent = () => mocks.wsSend.mock.calls.filter(([, frame]) => frame.type === 'user_message')
+        expect(sent()).toEqual([])
+        expect(workspace.getPendingFirstDraft(sessionId)?.input).toBe('review the change')
+        if (outcome === 'network') window.dispatchEvent(new Event('offline'))
+        if (outcome === 'edit') workspace.saveSessionDraft(sessionId, { input: 'revised', attachments: [] })
+        if (outcome === 'other target') vi.mocked(phone.getPhoneWorkspace).mockReturnValue(null)
+        await act(async () => commit.resolve(outcome !== 'quota'))
+        expect(mocks.create).not.toHaveBeenCalled()
+        if (outcome === 'saved') {
+          expect(sent()).toEqual([[sessionId, expect.objectContaining({ content: 'review the change' })]])
+          expect(getComposerText()).toBe('')
+        } else {
+          expect(sent()).toEqual([])
+          if (outcome === 'other target') return
+          if (outcome === 'quota') expect(useUIStore.getState().toasts.at(-1)?.message).toBe(t('chat.phoneDraftSaveFailed'))
+          expect(workspace.getPendingFirstDraft(sessionId)).toBeUndefined()
+          expect(workspace.getSessionDraft(sessionId)).toMatchObject({
+            input: outcome === 'edit' ? 'revised' : 'review the change', retryFirstSend: true,
+          })
+          expect(useChatStore.getState().sessions[sessionId]?.isPreparingTurn).toBe(false)
+          if (outcome === 'edit') {
+            view.unmount()
+            await act(async () => { render(<ChatInput variant="hero" />) })
+            expect(getComposerText()).toBe('revised')
+            expect(screen.queryByText('notes.md')).toBeNull()
+            expect(sent()).toEqual([])
+          }
+        }
+      },
+    )
+
+    async function pickOtherFolder() {
+      mocks.dialogOpen.mockResolvedValueOnce('/other')
+      await openLocationMenu()
+      fireEvent.click(await screen.findByRole('menuitem', { name: /Directory/ }))
+      const chooseFolder = await screen.findByRole('button', { name: /Choose a different folder/ })
+      await act(async () => { fireEvent.click(chooseFolder) })
+    }
+
+    it.each(['empty', 'cleared'])('keeps the same folder request after remounting the phone editor (%s)', async initial => {
+      installElectronFileHost()
+      seedEmptySession()
+      const frames: WorkspaceRequest[] = []
+      const workspace = new phone.PhoneWorkspace({
+        postMessage(data) {
+          const frame: WorkspaceRequest = JSON.parse(data)
+          frames.push(frame)
+          if (frame.type === 'flushDrafts') {
+            window.dispatchEvent(new MessageEvent('message', {
+              data: JSON.stringify({ type: 'response', id: frame.id, status: 204 }),
+            }))
+          }
+        },
+      })
+      vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+      const ready = workspace.start()
+      onTestFinished(() => { window.dispatchEvent(new Event('pagehide')) })
+      window.dispatchEvent(new MessageEvent('message', {
+        data: JSON.stringify({ type: 'welcome', name: 'phone', durableDrafts: true }),
+      }))
+      await ready
+      const recovered = '0d43f2a4-c08b-45ed-82b7-380f1062afc2'
+      mocks.create.mockRejectedValueOnce(new Error('reply lost')).mockResolvedValue({ sessionId: recovered, workDir: '/other' })
+      const first = render(<ChatInput variant="hero" />)
+      if (initial === 'cleared') setComposerText('remove me')
+      await pickOtherFolder()
+      await waitFor(() => expect(mocks.create).toHaveBeenCalledOnce())
+      const requestId = workspace.getSessionDraft(sessionId)?.pendingCreationId
+      expect(requestId).toEqual(expect.any(String))
+      expect(mocks.create).toHaveBeenCalledWith({ workDir: '/other', requestId })
+      if (initial === 'cleared') setComposerText('')
+      first.unmount()
+      await act(async () => { render(<ChatInput variant="hero" />) })
+      expect(getComposerText()).toBe('')
+      expect(workspace.getSessionDraft(sessionId)).toMatchObject({ input: '', attachments: [], pendingCreationId: requestId })
+      await pickOtherFolder()
+      await waitFor(() => expect(useTabStore.getState().activeTabId).toBe(recovered))
+      expect(mocks.create).toHaveBeenCalledTimes(2)
+      expect(mocks.create).toHaveBeenLastCalledWith({ workDir: '/other', requestId, recoverOnly: true })
+      expect(frames.filter(frame => frame.type === 'flushDrafts')).toHaveLength(1)
+      expect(workspace.hasSessionDraft(sessionId)).toBe(false)
+      expect(workspace.hasSessionDraft(recovered)).toBe(false)
+      expect(mocks.discardPlaceholder).toHaveBeenCalledExactlyOnceWith(sessionId)
+      expect(mocks.wsSend).not.toHaveBeenCalled()
+    })
+
+    it.each([false, true])('keeps the original folder receipt after a missing lookup (durable %s)', async durable => {
+      installElectronFileHost()
+      seedEmptySession()
+      const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+      workspace.connected = true
+      workspace.durableDrafts = durable
+      vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+      const requestId = '6bbb1244-0a51-4db3-b8ab-12d952f351a8'
+      workspace.saveSessionDraft(sessionId, { input: 'keep my work', attachments: [], pendingCreationId: requestId })
+      mocks.create.mockRejectedValueOnce(new ApiError(404, { message: 'Missing receipt' }))
+      render(<ChatInput variant="hero" />)
+      await pickOtherFolder()
+      if (durable) {
+        fireEvent.click(await screen.findByRole('button', { name: t('empty.keepEditing') }))
+      }
+      await waitFor(() => expect(useChatStore.getState().sessions[sessionId]?.isSwitchingProject).toBe(false))
+      expect(screen.queryByRole('button', { name: t('empty.createAnother') })).toBeNull()
+      expect(mocks.create).toHaveBeenCalledExactlyOnceWith({ workDir: '/other', requestId, recoverOnly: true })
+      expect(workspace.getSessionDraft(sessionId)?.pendingCreationId).toBe(requestId)
+      expect(getComposerText()).toBe('keep my work')
+      expect(mocks.discardPlaceholder).not.toHaveBeenCalled()
+      expect(mocks.wsSend).not.toHaveBeenCalled()
+    })
+
+    it('keeps an uncertain phone retry bound to its client ID after a synchronous transport error', async () => {
+      const workspace = returnedPhoneDraft()
+      workspace.projectRoot = '/repo'
+      workspace.durableDrafts = true
+      vi.spyOn(workspace, 'flushDrafts').mockResolvedValue(true)
+      const clientMessageId = 'b17aede5-d6b4-4846-923b-ff72595ac940'
+      vi.mocked(wsManager.createClientMessageId).mockReturnValueOnce(clientMessageId)
+      mocks.wsSend.mockImplementationOnce(() => { throw new Error('receipt lost') })
+      const view = render(<ChatInput compact />)
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Run' })) })
+      expect(mocks.wsSend).toHaveBeenCalledExactlyOnceWith(sessionId, expect.objectContaining({
+        type: 'user_message', clientMessageId, content: 'review the change',
+      }))
+      expect(workspace.getPendingFirstDraft(sessionId)?.input).toBe('review the change')
+      expect(workspace.getSessionDraft(sessionId)).toBeUndefined()
+      expect(getComposerText()).toBe('')
+      setComposerText('new input')
+      view.unmount()
+      await act(async () => { render(<ChatInput compact />) })
+      expect(getComposerText()).toBe('new input')
+      expect(workspace.getPendingFirstDraft(sessionId)?.input).toBe('review the change')
+      expect(mocks.wsSend).toHaveBeenCalledOnce()
+      expect(mocks.create).not.toHaveBeenCalled()
+    })
+
+    it('recovers a missing folder-switch response without moving the Android draft twice', async () => {
+      installElectronFileHost()
+      const workspace = returnedPhoneDraft(true)
+      const recovered = '76c0373b-fa46-45df-b9a1-337b33615cdd'
+      workspace.durableDrafts = true
+      vi.spyOn(workspace, 'flushDrafts').mockResolvedValue(true)
+      mocks.create.mockRejectedValueOnce(new Error('reply lost'))
+        .mockResolvedValueOnce({ sessionId: recovered, workDir: '/other' })
+      mocks.getRepositoryContext.mockImplementation(async (workDir: string) => ({
+        ...okRepositoryContext(), workDir, repoRoot: workDir, repoName: workDir.slice(1),
+      }))
+      render(<ChatInput variant="hero" />)
+      await pickOtherFolder()
+      await waitFor(() => expect(mocks.create).toHaveBeenCalledOnce())
+      const requestId = workspace.getSessionDraft(sessionId)?.pendingCreationId
+      expect(requestId).toEqual(expect.any(String))
+      expect(mocks.create).toHaveBeenCalledWith({ workDir: '/other', requestId })
+      expect(mocks.discardPlaceholder).not.toHaveBeenCalled()
+      await pickOtherFolder()
+      await waitFor(() => expect(useTabStore.getState().activeTabId).toBe(recovered))
+      expect(mocks.create).toHaveBeenLastCalledWith({ workDir: '/other', requestId, recoverOnly: true })
+      expect(mocks.discardPlaceholder).toHaveBeenCalledExactlyOnceWith(sessionId)
+      expect(workspace.getSessionDraft(recovered)).toMatchObject({
+        input: 'review the change', attachments: [{ name: 'notes.md' }], agentTeam: true,
+      })
+      expect(workspace.getSessionDraft(recovered)?.pendingCreationId).toBeUndefined()
+      expect(mocks.wsSend).not.toHaveBeenCalled()
+    })
+
+    it('moves a returned Android draft and its file to the selected folder once, without its former branch', async () => {
+      installElectronFileHost()
+      const workspace = returnedPhoneDraft(true)
+      const newId = 'switched-project'
+      mocks.create.mockResolvedValueOnce({ sessionId: newId, workDir: '/other' })
+      mocks.dialogOpen.mockResolvedValueOnce('/other')
+      mocks.getRepositoryContext.mockImplementation(async (workDir: string) => ({
+        ...okRepositoryContext(), workDir, repoRoot: workDir, repoName: workDir.slice(1),
+      }))
+      render(<ChatInput variant="hero" />)
+      await openLocationMenu()
+      fireEvent.click(await screen.findByRole('menuitem', { name: /Directory/ }))
+      fireEvent.click(await screen.findByRole('button', { name: /Choose a different folder/ }))
+      await waitFor(() => expect(useTabStore.getState().activeTabId).toBe(newId))
+      expect(mocks.create).toHaveBeenCalledExactlyOnceWith({ workDir: '/other' })
+      expect(mocks.discardPlaceholder).toHaveBeenCalledExactlyOnceWith(sessionId)
+      expect(workspace.hasSessionDraft(sessionId)).toBe(false)
+      expect(workspace.getSessionDraft(newId)).toMatchObject({
+        agentTeam: true, input: 'review the change', attachments: [{ name: 'notes.md' }], retryFirstSend: true,
+      })
+      expect(workspace.getSessionDraft(newId)?.repository).toBeUndefined()
+      expect(useChatStore.getState().sessions[sessionId]?.composerDraft).toBeFalsy()
+      expect(screen.getByTestId('agent-team-chip')).toBeVisible()
+      expect(mocks.wsSend).not.toHaveBeenCalled()
+    })
+
+    it.each([false, true])('keeps a returned turn for an explicit send after changing branch (ready %s)', async ready => {
+      const workspace = returnedPhoneDraft()
+      const newId = ready ? 'updated-branch' : 'interrupted-branch'
+      mocks.create.mockResolvedValueOnce({ sessionId: newId, workDir: '/repo' })
+      render(<ChatInput variant="hero" />)
+      await openBranchList()
+      fireEvent.click(await screen.findByRole('option', { name: /feature\/a/ }))
+      fireEvent.click(await screen.findByRole('menuitemradio', { name: /Isolated worktree/ }))
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Run' })) })
+      expect(mocks.create).toHaveBeenCalledExactlyOnceWith({
+        workDir: '/repo', repository: { branch: 'feature/a', worktree: true },
+      })
+      expect(wsManager.waitForInitialOpen).not.toHaveBeenCalled()
+      expect(mocks.discardPlaceholder).toHaveBeenCalledExactlyOnceWith(sessionId)
+      expect(workspace.hasSessionDraft(sessionId)).toBe(false)
+      expect(useTabStore.getState().activeTabId).toBe(newId)
+      expect(useChatStore.getState().sessions[newId]?.isPreparingTurn).toBe(false)
+      const sent = () => mocks.wsSend.mock.calls.filter(([, frame]) => frame.type === 'user_message')
+      expect(sent()).toEqual([])
+      vi.mocked(wsManager.isSynchronized).mockReturnValueOnce(ready)
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Run' })) })
+      if (!ready) {
+        expect(sent()).toEqual([])
+        expect(getComposerText()).toBe('review the change')
+        expect(workspace.getSessionDraft(newId)).toMatchObject({
+          repository: { branch: 'feature/a', worktree: true }, retryFirstSend: true, attachments: [{ name: 'notes.md' }],
+        })
+        await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Run' })) })
+      }
+      expect(mocks.create).toHaveBeenCalledOnce()
+      expect(sent()).toEqual([[newId, expect.objectContaining({ content: 'review the change' })]])
+      expect(workspace.getPendingFirstDraft(newId)?.input).toBe('review the change')
+    })
+
+    it.each(['permission', 'team', 'network'])('halts a returned Android draft when %s changes while reading the branch', async change => {
+      const workspace = returnedPhoneDraft(change === 'team')
+      useSessionStore.getState().updateSessionPermissionMode(sessionId, 'bypassPermissions')
+      render(<ChatInput variant="hero" />)
+      expect(await screen.findByRole('button', { name: 'Location: repo / main' })).toBeEnabled()
+      await waitFor(() => expect(screen.getByRole('button', { name: 'Run' })).toBeEnabled())
+      expect(useChatStore.getState().sessions[sessionId]?.repositoryLaunchDraft).toMatchObject({
+        branch: 'main', branchAutomatic: true,
+      })
+      let finish!: () => void
+      mocks.getRepositoryContext.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve(okRepositoryContext()) }))
+      fireEvent.click(screen.getByRole('button', { name: 'Run' }))
+      await waitFor(() => expect(finish).toBeTypeOf('function'))
+      if (change === 'permission') act(() => useSessionStore.getState().updateSessionPermissionMode(sessionId, 'default'))
+      if (change === 'team') fireEvent.click(screen.getByRole('button', { name: 'Remove Agent Teams' }))
+      if (change === 'network') window.dispatchEvent(new Event('offline'))
+      await act(async () => finish())
+      expect(mocks.wsSend.mock.calls.filter(([, frame]) => frame.type === 'user_message')).toEqual([])
+      expect(mocks.create).not.toHaveBeenCalled()
+      expect(getComposerText()).toBe('review the change')
+      expect(workspace.getSessionDraft(sessionId)).toMatchObject({ agentTeam: false, retryFirstSend: true })
+    })
+
     it('launches on the checkout as it is at send time', async () => {
       mocks.create.mockResolvedValueOnce({ sessionId: 'created-fresh-branch', workDir: '/repo' })
       seedEmptySession()
@@ -3942,6 +5232,139 @@ describe('ChatInput file mentions', () => {
       fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
       return () => act(async () => { finish(okRepositoryContext()) })
     }
+
+    it.each(['save', 'create'] as const)('does not replace or send over a newer phone draft during worktree %s', async stage => {
+      const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+      vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+      workspace.connected = true
+      workspace.durableDrafts = true
+      const saved = deferred<boolean>()
+      const created = deferred<{ sessionId: string; workDir: string }>()
+      const flush = vi.spyOn(workspace, 'flushDrafts').mockReturnValueOnce(saved.promise)
+      mocks.create.mockReturnValue(created.promise)
+      const finish = await startWorktreeSend()
+      await finish()
+      expect(mocks.create).not.toHaveBeenCalled()
+      expect(flush).toHaveBeenCalledOnce()
+      const draft = workspace.getSessionDraft(sessionId)!
+      expect(draft.pendingCreationId).toEqual(expect.any(String))
+      if (stage === 'create') {
+        await act(async () => saved.resolve(true))
+        expect(mocks.create).toHaveBeenCalledExactlyOnceWith({
+          workDir: '/repo', repository: { branch: 'main', worktree: true }, requestId: draft.pendingCreationId,
+        })
+      }
+      workspace.saveSessionDraft(sessionId, { ...draft, input: 'keep this revision' })
+      await act(async () => {
+        saved.resolve(true)
+        created.resolve({ sessionId: 'c1549d33-cdc6-4b5b-a4ba-82569260ee73', workDir: '/repo' })
+      })
+      expect(mocks.create).toHaveBeenCalledTimes(stage === 'save' ? 0 : 1)
+      expect(workspace.getSessionDraft(sessionId)?.input).toBe('keep this revision')
+      expect(useTabStore.getState().activeTabId).toBe(sessionId)
+      expect(mocks.discardPlaceholder).not.toHaveBeenCalledWith(sessionId)
+      expect(mocks.wsSend).not.toHaveBeenCalled()
+    })
+
+    it('keeps references added while the submitted branch is being checked', async () => {
+      seedEmptySession()
+      const store = useWorkspaceChatContextStore.getState()
+      store.addReference(sessionId, { kind: 'file', name: 'sent.ts', path: 'sent.ts' })
+      render(<ChatInput variant="hero" />)
+      await screen.findByRole('button', { name: 'Location: repo / main' })
+      // The branch label can render before the launch controls report readiness.
+      await waitFor(() => expect(screen.getByRole('button', { name: 'Run' })).toBeEnabled())
+      let finish!: (context: ReturnType<typeof okRepositoryContext>) => void
+      mocks.getRepositoryContext.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+      fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+      expect(useChatStore.getState().sessions[sessionId]?.isPreparingTurn).toBe(true)
+      act(() => store.addReference(sessionId, { kind: 'file', name: 'later.ts', path: 'later.ts' }))
+      await act(async () => finish(okRepositoryContext()))
+      expect(mocks.wsSend).toHaveBeenCalledWith(sessionId, expect.objectContaining({
+        attachments: [expect.objectContaining({ path: 'sent.ts' })],
+      }))
+      expect(useWorkspaceChatContextStore.getState().referencesBySession[sessionId]?.map(ref => ref.path)).toEqual(['later.ts'])
+    })
+
+    it('moves the captured review and a later draft separately when the launch replaces its empty chat', async () => {
+      const context = useWorkspaceChatContextStore.getState()
+      context.addReference(sessionId, reviewComment)
+      const finish = await startWorktreeSend()
+      act(() => {
+        context.addReference(sessionId, { ...reviewComment, snapshot: 'v2' })
+        context.addReference(sessionId, { kind: 'file', name: 'other.ts', path: 'other.ts' })
+      })
+      await finish()
+      expect(reviewNotes()).toEqual([])
+      expect(reviewNotes('created-session')).toMatchObject([
+        { snapshot: 'v1', status: 'sending' }, { snapshot: 'v2', status: 'draft' },
+      ])
+      expect(useWorkspaceChatContextStore.getState().referencesBySession['created-session']).toMatchObject([
+        { snapshot: 'v2' }, { kind: 'file', path: 'other.ts' },
+      ])
+      expect(mocks.wsSend).toHaveBeenCalledWith('created-session', expect.objectContaining({
+        attachments: [expect.objectContaining({ path: 'src/a.ts' })],
+      }))
+    })
+
+    it('keeps project-specific review drafts in their original chat on a folder switch', async () => {
+      installElectronFileHost()
+      seedEmptySession()
+      useWorkspaceChatContextStore.getState().addReference(sessionId, reviewComment)
+      mocks.dialogOpen.mockResolvedValueOnce('/other')
+      mocks.create.mockResolvedValueOnce({ sessionId: 'other-project', workDir: '/other' })
+      render(<ChatInput variant="hero" />)
+      setComposerText('take my text')
+      await openLocationMenu()
+      fireEvent.click(screen.getAllByTitle('/repo')[0]!)
+      fireEvent.click(await screen.findByRole('button', { name: /Choose a different folder/ }))
+      await waitFor(() => expect(useTabStore.getState().activeTabId).toBe('other-project'))
+      expect(getComposerText()).toBe('take my text')
+      expect(screen.queryByTestId('diff-comment-card')).toBeNull()
+      expect(reviewNotes('other-project')).toEqual([])
+      expect(mocks.discardPlaceholder).not.toHaveBeenCalled()
+      await act(async () => useTabStore.getState().setActiveTab(sessionId))
+      expect(screen.getByTestId('diff-comment-card')).toHaveTextContent('Check scope')
+      expect(reviewNotes()[0]?.status).toBe('draft')
+    })
+
+    it.each(['opened', 'edited', 'offline'] as const)('checks the moved phone draft again after the new socket opens (%s)', async outcome => {
+      const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+      workspace.connected = true
+      workspace.durableDrafts = true
+      vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+      vi.spyOn(workspace, 'flushDrafts').mockResolvedValue(true)
+      const open = deferred<boolean>()
+      vi.mocked(wsManager.waitForInitialOpen).mockReturnValueOnce(open.promise)
+      vi.mocked(wsManager.onConnectionState).mockImplementation((_id, handler) => {
+        handler('connected')
+        return () => {}
+      })
+      onTestFinished(() => { vi.mocked(wsManager.onConnectionState).mockReset() })
+      // Optimistic titles are keyed by session ID across store resets.
+      const id = {
+        opened: '9e878150-4a1e-4d24-bc72-f6bd356d9bf3',
+        edited: '5967cfad-6c76-4b47-8516-f148227ecaca',
+        offline: 'd37ef086-a618-40b1-b1a3-5d5fe5b00030',
+      }[outcome]
+      mocks.create.mockResolvedValueOnce({ sessionId: id, workDir: '/repo' })
+      const finish = await startWorktreeSend()
+      await finish()
+      expect(wsManager.waitForInitialOpen).toHaveBeenCalledWith(id, expect.any(AbortSignal))
+      expect(mocks.wsSend).not.toHaveBeenCalled()
+      const moved = workspace.getSessionDraft(id)!
+      expect(moved).toMatchObject({ input: 'send once', retryFirstSend: true })
+      if (outcome === 'edited') workspace.saveSessionDraft(id, { ...moved, input: 'revised while opening' })
+      if (outcome === 'offline') window.dispatchEvent(new Event('offline'))
+      await act(async () => open.resolve(true))
+      if (outcome === 'opened') {
+        expect(mocks.wsSend).toHaveBeenCalledExactlyOnceWith(id, expect.objectContaining({ content: 'send once' }))
+        expect(workspace.getPendingFirstDraft(id)?.input).toBe('send once')
+      } else {
+        expect(mocks.wsSend).not.toHaveBeenCalled()
+        expect(workspace.getSessionDraft(id)?.input).toBe(outcome === 'edited' ? 'revised while opening' : 'send once')
+      }
+    })
 
     it('holds runtime selection from the first branch read through replacement and releases it for retry', async () => {
       const finish = await startWorktreeSend()
@@ -5005,6 +6428,21 @@ describe('ChatInput file mentions', () => {
       modelContent: '@"/repo/backend/src/conditions.py" 记一下这个文件讲了什么东西。',
     })
     expect(getComposerText()).toBe('')
+  })
+
+  it('appends a queued expertise follow-up once when reopening a draft with a file mention', async () => {
+    const chat = useChatStore.getState()
+    chat.setComposerDraft(sessionId, {
+      input: 'check @one.ts',
+      attachments: [],
+      mentions: [{ label: 'one.ts', path: '/repo/one.ts', isDirectory: false, tokenOrdinal: 0 }],
+    })
+    chat.queueComposerInsertion(sessionId, { text: 'Check the citations.', appendParagraph: true })
+    await act(async () => { render(<StrictMode><ChatInput compact /></StrictMode>) })
+    expect(getComposerText()).toBe('check @one.ts\n\nCheck the citations.')
+    expect(getComposerElement().querySelector('[data-mention-label]')).toBeInTheDocument()
+    expect(useChatStore.getState().sessions[sessionId]?.composerInsertion).toBeNull()
+    expect(mocks.wsSend).not.toHaveBeenCalledWith(sessionId, expect.objectContaining({ type: 'user_message' }))
   })
 
   it('inserts queued inline workspace citations at the current cursor and keeps file context attached', async () => {
@@ -6530,6 +7968,93 @@ describe('ChatInput file mentions', () => {
 
       expect(getComposerText()).toBe('a你好b')
       expect(mocks.wsSend).not.toHaveBeenCalled()
+    })
+
+    it('resends a refused dictated prompt only on a manual retry after reconnect, preserving the next draft', async ({ onTestFinished }) => {
+      const store = useChatStore.getState()
+      store.disconnectSession(sessionId)
+      store.connectToSession(sessionId, { minimalBootstrap: true })
+      onTestFinished(() => store.disconnectSession(sessionId))
+      const change = vi.mocked(wsManager.onConnectionState).mock.lastCall![1]
+      const receive = vi.mocked(wsManager.onMessage).mock.lastCall![1]
+      change('connected')
+      receive({ type: 'session_state', turnState: 'idle' })
+      store.setComposerDraft(sessionId, {
+        input: '', attachments: [{ id: 'file', type: 'file', name: 'first.ts', path: '/repo/first.ts' }],
+      })
+      const frames = () => mocks.wsSend.mock.calls.filter(([, frame]) => frame.type === 'user_message').map(([, frame]) => frame)
+      await act(async () => { render(<ChatInput />) })
+      await dictate()
+      await act(async () => finishTranscription('check this file'))
+      vi.mocked(wsManager.createClientMessageId).mockReturnValueOnce('original')
+      fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+      expect(frames()).toMatchObject([{
+        clientMessageId: 'original', content: 'check this file', attachments: [{ path: '/repo/first.ts' }],
+      }])
+      const [original] = frames()
+      const refusal = { type: 'error' as const, code: 'CLI_NOT_RUNNING', message: 'Not written', clientMessageId: 'original' }
+      act(() => {
+        receive({ type: 'status', state: 'thinking', clientMessageId: 'original', stopTurnId: 'turn' })
+        receive(refusal)
+        receive({ type: 'status', state: 'idle' })
+      })
+      const resend = screen.getByRole('button', { name: 'Resend' })
+      expect(resend).toHaveAccessibleDescription(/first\.ts/)
+      act(() => change('reconnecting'))
+      expect(resend).toBeDisabled()
+      setComposerText('next draft')
+      act(() => change('connected'))
+      expect(resend).toBeDisabled()
+      act(() => {
+        receive({ type: 'session_state', turnState: 'idle' })
+        receive({ type: 'permission_requests_snapshot', turnActive: false, toolRequestIds: [], computerUseRequestIds: [] })
+        receive({ type: 'user_message_replay', content: 'check this file', messageUuid: 'another-turn' })
+      })
+      expect(resend).toBeEnabled()
+      expect(getComposerText()).toBe('next draft')
+      expect(frames()).toHaveLength(1)
+      vi.mocked(wsManager.createClientMessageId).mockReturnValueOnce('retry')
+      fireEvent.click(resend)
+      act(() => receive(refusal))
+      expect(frames()).toEqual([original, { ...original, clientMessageId: 'retry' }])
+      expect(screen.queryByTestId('pending-user-message')).toBeNull()
+      expect(getComposerText()).toBe('next draft')
+    })
+
+    it('matches the late receipt after saving an unchanged refused dictation with one-time expertise', async ({ onTestFinished }) => {
+      const chat = useChatStore.getState()
+      const expertise: ExpertiseSelection = { version: 1, ids: ['coding'] }
+      useExpertiseStore.setState({
+        status: 'ready', preferences: { defaults: [], projects: {}, presets: [], revision: 0 },
+      })
+      onTestFinished(() => useExpertiseStore.setState(useExpertiseStore.getInitialState(), true))
+      mocks.getExpertise.mockResolvedValueOnce({ expertise: { version: 1, ids: ['research'] } })
+      render(<ChatInput compact />)
+      await screen.findByRole('button', { name: 'Expertise: Research' })
+      act(() => chat.setComposerExpertise(sessionId, expertise))
+      await dictate()
+      await act(async () => finishTranscription('check this file'))
+      vi.mocked(wsManager.createClientMessageId).mockReturnValueOnce('original')
+      fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
+      expect(mocks.wsSend).toHaveBeenCalledWith(sessionId, expect.objectContaining({
+        type: 'user_message', content: 'check this file', clientMessageId: 'original', expertise,
+      }))
+      setComposerText('next draft')
+      act(() => {
+        chat.handleServerMessage(sessionId, { type: 'status', state: 'thinking', clientMessageId: 'original', stopTurnId: 'turn' })
+        chat.handleServerMessage(sessionId, { type: 'error', code: 'CLI_NOT_RUNNING', message: 'Not written', clientMessageId: 'original' })
+        chat.handleServerMessage(sessionId, { type: 'status', state: 'idle' })
+      })
+      fireEvent.click(screen.getByRole('button', { name: 'Edit queued message' }))
+      fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+      expect(screen.getByRole('button', { name: 'Resend' })).toHaveAccessibleDescription(/Coding/)
+      act(() => chat.handleServerMessage(sessionId, {
+        type: 'user_message_replay', messageUuid: 'turn', content: 'check this file', expertise,
+      }))
+      expect(screen.queryByTestId('pending-user-message')).toBeNull()
+      expect(screen.getByRole('button', { name: 'Expertise: Research' })).toBeEnabled()
+      expect(getComposerText()).toBe('next draft')
+      expect(mocks.wsSend.mock.calls.filter(([, frame]) => frame.type === 'user_message')).toHaveLength(1)
     })
 
     it('hands the toolbar row to the recording bar and gives it back', async () => {

@@ -1,4 +1,7 @@
-import { useState, useEffect, useId, useRef, useMemo, type ReactNode } from 'react'
+import {
+  Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useState,
+  type MutableRefObject, type ReactNode,
+} from 'react'
 import { createPortal } from 'react-dom'
 import { Folder, MessageSquare, X } from 'lucide-react'
 import { useTranslation, type TranslationKey } from '../../i18n'
@@ -12,6 +15,7 @@ import { getPhoneWorkspace } from '@/lib/phoneWorkspace'
 import { isDesktopRuntime } from '@/lib/desktopRuntime'
 import { useMobileShellLayout } from '../mobile/mobileShellLayout'
 import type { UIMessage } from '../../types/chat'
+import type { SessionListItem } from '@/types/session'
 import { useSessionRuntimeStore } from '@/stores/sessionRuntimeStore'
 import { sessionsApi } from '@/api/sessions'
 import { searchApi, type SessionSearchResult, type SessionMatch, type SessionMatchRole } from '../../api/search'
@@ -23,31 +27,21 @@ import { isTouchH5Document } from '@/lib/touchH5'
 import { SearchField } from '@/components/ui/SearchField'
 import { LoadingState } from '@/components/ui/LoadingState'
 import { Spinner } from '@/components/ui/Spinner'
+import { SessionAttentionMark } from '@/components/layout/SessionAttentionMark'
+import { isImeComposing } from '@/lib/ime'
+import { MATCH_PREVIEW_PER_SESSION, recentRows, searchRows, type SearchProject, type SearchRow as Row } from './globalSearchRows'
 
 const DEBOUNCE_MS = 250
-const RECENT_LIMIT = 8
 const SEARCH_LIMIT = 50
-const MATCH_PREVIEW_PER_SESSION = 3
 const OPEN_SUMMARY_TIMEOUT_MS = 5_000
 
 type Props = {
   open: boolean
   onClose: () => void
-  projects?: { key: string; title: string; workDir?: string }[]
+  projects?: SearchProject[]
   onProject?: (key: string) => void
-}
-
-/** Sessions share one title across their individually selectable excerpts. */
-type Row = {
-  projectKey?: string
-  sessionId: string
-  title: string
-  projectPath: string
-  workDir: string | null
-  modifiedAt: string
-  matchCount: number
-  match?: SessionMatch
-  matchIndex?: number
+  attentionSessionIds?: ReadonlySet<string>
+  attentionSessions?: readonly SessionListItem[]
 }
 
 // Only an absent UUID warrants fetching older history. A conflicting or
@@ -151,12 +145,29 @@ function revealSearchMatch(sessionId: string, match: SessionMatch, owner: AbortS
   return stop
 }
 
-export function GlobalSearchModal({ open, onClose, projects, onProject }: Props) {
+export function GlobalSearchModal(props: Props) {
+  // Only navigation outlives the dialog. Each host gets a new input (including
+  // its native IME state), query, selection and first-seen ordering.
+  const stopNavigation = useRef<(() => void) | undefined>(undefined)
+  const [connection, setConnection] = useState(0)
+  useEffect(() => () => stopNavigation.current?.(), [])
+  useLayoutEffect(() => {
+    if (!props.open) return
+    stopNavigation.current?.()
+    return subscribeConnection(() => setConnection(value => value + 1))
+  }, [props.open])
+
+  return props.open ? <SearchDialog key={connection} {...props} stopNavigation={stopNavigation} /> : null
+}
+
+function SearchDialog({
+  open, onClose, projects, onProject, attentionSessionIds, attentionSessions, stopNavigation,
+}: Props & { stopNavigation: MutableRefObject<(() => void) | undefined> }) {
   const t = useTranslation()
   const touch = isTouchH5Document()
   const workspace = getPhoneWorkspace()
   const layout = useMobileShellLayout(isDesktopRuntime())
-  const owner = connectionSignal()
+  const [owner] = useState(connectionSignal)
   const sessions = useSessionStore((s) => s.sessions)
 
   const [query, setQuery] = useState('')
@@ -164,39 +175,36 @@ export function GlobalSearchModal({ open, onClose, projects, onProject }: Props)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState(false)
   const [truncated, setTruncated] = useState(false)
-  const [activeIndex, setActiveIndex] = useState(0)
+  // undefined waits for the first result. null requires an explicit new choice.
+  const [activeKey, setActiveKey] = useState<string | null>()
+  const [activeId, setActiveId] = useState<string>()
+  const [rejected, setRejected] = useState<ReadonlyMap<string, SessionListItem>>(() => new Map())
+  const firstSeen = useRef<ReadonlyMap<string, number>>(new Map())
 
   const dialogRef = useModalFocus(open, onClose)
+  const inputRef = useRef<HTMLInputElement>(null)
   const listId = useId()
   const listRef = useRef<HTMLDivElement>(null)
   const requestRef = useRef<{ controller: AbortController; row?: Row } | null>(null)
-  const stopNavigation = useRef<(() => void) | undefined>(undefined)
   const [isComposing, setIsComposing] = useState(false)
+  const trimmedQuery = query.trim()
+  const isSearching = trimmedQuery.length > 0
 
-  // A selected hit outlives the search dialog while ActiveSession loads its chat.
-  useEffect(() => () => stopNavigation.current?.(), [])
-
-  useEffect(() => {
-    if (!open) return
-    stopNavigation.current?.()
-    const reset = () => {
-      requestRef.current?.controller.abort()
-      setQuery('')
-      setIsComposing(false)
+  function changeQuery(value: string) {
+    if (value.trim() !== trimmedQuery) {
+      setResults([])
+      setActiveKey(undefined)
+      if (rejected.size) setRejected(new Map())
     }
-    reset()
-    return subscribeConnection(reset)
-  }, [open])
+    setQuery(value)
+  }
 
   // Each visible query owns its debounce, search and any pending summary.
-  useEffect(() => {
-    const q = open ? query.trim() : ''
-    setResults([])
+  useLayoutEffect(() => {
+    const q = query.trim()
     setError(false)
     setTruncated(false)
-    setActiveIndex(0)
     setLoading(Boolean(q))
-    if (!open) return
 
     const controller = new AbortController()
     requestRef.current = { controller }
@@ -228,65 +236,65 @@ export function GlobalSearchModal({ open, onClose, projects, onProject }: Props)
       requestRef.current?.controller.abort()
       requestRef.current = null
     }
-  }, [isComposing, open, query])
+  }, [isComposing, query])
 
-  const isSearching = query.trim().length > 0
+  const { rows, order } = useMemo(() => {
+    if (trimmedQuery) return { rows: searchRows(trimmedQuery, projects, results, sessions), order: new Map<string, number>() }
+    return recentRows(sessions, attentionSessionIds, attentionSessions, rejected, firstSeen.current)
+  }, [trimmedQuery, projects, results, sessions, attentionSessionIds, attentionSessions, rejected])
+  const activeIndex = activeKey === undefined ? 0 : rows.findIndex(row => row.key === activeKey)
+  const activeRow = rows[activeIndex]
+  const activeSessionId = activeRow?.projectKey === undefined ? activeRow?.sessionId : undefined
 
-  const rows: Row[] = useMemo(() => {
-    if (!open) return []
-    if (!isSearching) {
-      const recentSessions = sessions.filter(session => !session.archived)
-        .sort((a, b) => (a.modifiedAt < b.modifiedAt ? 1 : a.modifiedAt > b.modifiedAt ? -1 : 0))
-        .slice(0, RECENT_LIMIT)
-      return recentSessions.map((s) => ({
-        sessionId: s.id,
-        title: s.title,
-        projectPath: s.projectPath,
-        workDir: s.workDir,
-        modifiedAt: s.modifiedAt,
-        matchCount: 0,
-      }))
+  function cancelRequest() {
+    requestRef.current?.controller.abort()
+    requestRef.current = null
+    setLoading(false)
+  }
+
+  useLayoutEffect(() => {
+    firstSeen.current = order
+    if (activeKey === undefined && activeRow) setActiveKey(activeRow.key)
+    if (activeKey && !activeRow) setActiveKey(null)
+    const opening = requestRef.current?.row
+    if (opening && !rows.some(row => row.key === opening.key)) cancelRequest()
+  }, [activeKey, activeRow, order, rows])
+
+  // Undo can restore the session before React commits the archive render.
+  useLayoutEffect(() => useSessionStore.subscribe((state, previous) => {
+    if (state.sessions === previous.sessions) return
+    for (const session of state.sessions) {
+      if (!session.archived) continue
+      if (session.id === activeSessionId) setActiveKey(null)
+      if (session.id === requestRef.current?.row?.sessionId) cancelRequest()
     }
-    const terms = query.trim().toLocaleLowerCase().split(/\s+/)
-    const matches = (projects ?? []).filter(project => {
-      const text = [project.title, project.key, project.workDir].join(' ').toLocaleLowerCase().replaceAll('\\', '/')
-      return terms.every(term => text.includes(term.replaceAll('\\', '/')))
-    }).map(project => ({
-      projectKey: project.key, sessionId: 'project:' + project.key, title: project.title,
-      projectPath: project.key, workDir: project.workDir ?? null, modifiedAt: '', matchCount: 0,
-    }))
-    const archived = new Set(sessions.filter(session => session.archived).map(session => session.id))
-    const hits = results.flatMap(({ matches, ...row }): Row[] => {
-      if (archived.has(row.sessionId)) return []
-      if (!matches.length) return [row]
-      return matches.slice(0, MATCH_PREVIEW_PER_SESSION).map((match, matchIndex) => ({ ...row, match, matchIndex }))
-    })
-    return [...matches, ...hits]
-  }, [open, isSearching, sessions, results, projects, query])
+  }), [activeSessionId])
 
-  // Keep the active row in view.
-  useEffect(() => {
-    setActiveIndex((index) => rows.length === 0 ? 0 : Math.min(index, rows.length - 1))
-  }, [rows.length])
-
-  useEffect(() => {
-    listRef.current
-      ?.querySelector(`[data-index="${activeIndex}"]`)
-      ?.scrollIntoView?.({ block: 'nearest' })
-  }, [activeIndex])
+  // Each keyed option owns its DOM id, so a move keeps both keyboard focus
+  // and aria-activedescendant without exposing the excerpt in the id.
+  useLayoutEffect(() => {
+    const list = listRef.current
+    const active = list?.querySelector<HTMLElement>('[aria-selected="true"]')
+    setActiveId(active?.id)
+    if (list?.contains(document.activeElement)) {
+      const target = active ?? inputRef.current
+      target?.focus({ preventScroll: true })
+    }
+    active?.scrollIntoView?.({ block: 'nearest' })
+  }, [activeRow?.key, activeIndex])
 
   async function openRow(row: Row) {
     if (owner.aborted) return
+    setActiveKey(row.key)
+    setError(false)
     const pending = requestRef.current
-    if (pending?.row && !row.projectKey && pending.row.sessionId === row.sessionId && !pending.controller.signal.aborted) {
+    if (pending?.row && row.projectKey === undefined && pending.row.sessionId === row.sessionId && !pending.controller.signal.aborted) {
       pending.row = row
       return
     }
     stopNavigation.current?.()
-    pending?.controller.abort()
-    requestRef.current = null
-    setLoading(false)
-    if (row.projectKey) {
+    cancelRequest()
+    if (row.projectKey !== undefined) {
       onProject?.(row.projectKey)
       onClose()
       return
@@ -305,6 +313,7 @@ export function GlobalSearchModal({ open, onClose, projects, onProject }: Props)
       const unsubscribe = useTabStore.subscribe((state, previous) => {
         if (state.activeTabId !== previous.activeTabId) controller.abort()
       })
+      controller.signal.addEventListener('abort', unsubscribe, { once: true })
       setLoading(true)
       try {
         session = await sessionsApi.getSummary(row.sessionId, { signal: controller.signal, timeout: OPEN_SUMMARY_TIMEOUT_MS })
@@ -312,6 +321,7 @@ export function GlobalSearchModal({ open, onClose, projects, onProject }: Props)
         // Older hosts may only provide a title in the search result.
         session = currentSession()
       } finally {
+        controller.signal.removeEventListener('abort', unsubscribe)
         unsubscribe()
       }
       if (requestRef.current !== opening) return
@@ -319,7 +329,16 @@ export function GlobalSearchModal({ open, onClose, projects, onProject }: Props)
       setLoading(false)
       if (controller.signal.aborted || owner.aborted || currentSession()?.archived) return
       if (session && (session.id !== row.sessionId || session.archived)) {
-        setResults(hits => hits.filter(hit => hit.sessionId !== row.sessionId))
+        // Reject just this snapshot. A later host refresh may report a restore.
+        const snapshot = row.attention && attentionSessions?.find(item => item.id === row.sessionId)
+        if (snapshot) setRejected(previous => new Map(previous).set(row.sessionId, snapshot))
+        else setResults(hits => hits.filter(hit => hit.sessionId !== row.sessionId))
+        setActiveKey(key => key === opening.row.key ? null : key)
+        return
+      }
+      // Supplemental waiting rows require verification before opening.
+      if (!session && row.attention) {
+        setError(true)
         return
       }
       match = opening.row.match
@@ -333,24 +352,19 @@ export function GlobalSearchModal({ open, onClose, projects, onProject }: Props)
     onClose()
   }
 
-  function handleKeyDown(e: React.KeyboardEvent<HTMLInputElement>) {
-    if (isComposing || e.nativeEvent.isComposing) return
-    if (e.key === 'ArrowDown') {
+  function handleKeyDown(e: React.KeyboardEvent<HTMLElement>) {
+    if (isComposing || isImeComposing(e.nativeEvent)) return
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       e.preventDefault()
       if (rows.length === 0) return
-      setActiveIndex((i) => Math.min(i + 1, rows.length - 1))
-    } else if (e.key === 'ArrowUp') {
+      const previousIndex = activeIndex < 0 ? rows.length - 1 : Math.max(activeIndex - 1, 0)
+      const next = e.key === 'ArrowDown' ? Math.min(activeIndex + 1, rows.length - 1) : previousIndex
+      setActiveKey(rows[next]!.key)
+    } else if (e.key === 'Enter' || (e.key === ' ' && e.currentTarget === listRef.current)) {
       e.preventDefault()
-      if (rows.length === 0) return
-      setActiveIndex((i) => Math.max(i - 1, 0))
-    } else if (e.key === 'Enter') {
-      e.preventDefault()
-      const row = rows[activeIndex]
-      if (row) openRow(row)
+      if (activeRow) void openRow(activeRow)
     }
   }
-
-  if (!open) return null
 
   return createPortal(
     <div className="fixed inset-0 z-[var(--z-dialog)] flex items-start justify-center pt-[12vh]">
@@ -372,18 +386,20 @@ export function GlobalSearchModal({ open, onClose, projects, onProject }: Props)
         {/* Search input */}
         <div className="flex h-[52px] shrink-0 items-center gap-2.5 border-b border-[var(--color-border)] px-3.5">
           <SearchField
+            ref={inputRef}
             aria-controls={listId}
-            activeDescendantId={rows[activeIndex] ? `${listId}-${activeIndex}` : undefined}
+            activeDescendantId={activeId}
             size={touch ? 'xl' : 'lg'}
             containerClassName="min-w-0 flex-1"
             value={query}
-            onChange={setQuery}
+            onChange={changeQuery}
             clearable={false}
             clearLabel={t('common.clearSearch')}
             placeholder={t('search.global.placeholder')}
             label={t('search.global.placeholder')}
             onCompositionStart={() => setIsComposing(true)}
             onCompositionEnd={() => setIsComposing(false)}
+            onBlur={() => setIsComposing(false)}
             onKeyDown={handleKeyDown}
           />
           {loading && rows.length > 0 && (
@@ -411,51 +427,37 @@ export function GlobalSearchModal({ open, onClose, projects, onProject }: Props)
         </div>
 
         {/* Results */}
-        <div id={listId} ref={listRef} className="min-h-0 flex-1 overflow-y-auto pb-1.5" role="listbox">
-          {!isSearching ? (
-            <>
-              {rows.length > 0 && <SectionTitle>{t('search.global.recentTitle')}</SectionTitle>}
-              {rows.map((row, i) => (
-                <ResultRow
-                  key={row.sessionId}
-                  listId={listId}
-                  row={row}
-                  touch={touch}
-                  index={i}
-                  active={i === activeIndex}
-                  onActivate={setActiveIndex}
-                  onOpen={openRow}
-                  t={t}
-                />
-              ))}
-            </>
-          ) : loading && rows.length === 0 ? (
+        <div id={listId} ref={listRef} className="min-h-0 flex-1 overflow-y-auto pb-1.5" role="listbox" onKeyDown={handleKeyDown}>
+          {isSearching && loading && rows.length === 0 ? (
             <LoadingState size="sm" variant="inline" className="w-full justify-center px-4 py-8" label={t('search.global.loading')} />
-          ) : error && !rows.length ? (
-            <div role="alert" className="px-4 py-8 text-center text-[13px] text-[var(--color-error)]">
-              {t('search.global.error')}
-            </div>
-          ) : rows.length === 0 ? (
+          ) : isSearching && !error && rows.length === 0 ? (
             <div className="px-4 py-8 text-center text-[13px] text-[var(--color-text-tertiary)]">
               {t('search.global.noResults')}
             </div>
           ) : (
             <>
-              <div className="h-1.5" aria-hidden="true" />
+              {isSearching && rows.length > 0 && <div className="h-1.5" aria-hidden="true" />}
               {rows.map((row, i) => (
-                <ResultRow
-                  key={`${row.sessionId}:${row.matchIndex ?? 0}`}
-                  listId={listId}
-                  row={row}
-                  touch={touch}
-                  index={i}
-                  active={i === activeIndex}
-                  onActivate={setActiveIndex}
-                  onOpen={openRow}
-                  t={t}
-                />
+                <Fragment key={row.key}>
+                  {!isSearching && row.attention !== rows[i - 1]?.attention && (
+                    <SectionTitle>{t(row.attention ? 'mobile.group.attention' : 'search.global.recentTitle')}</SectionTitle>
+                  )}
+                  <ResultRow
+                    listId={listId}
+                    row={row}
+                    touch={touch}
+                    active={row === activeRow}
+                    onActivate={setActiveKey}
+                    onOpen={openRow}
+                    t={t}
+                  />
+                </Fragment>
               ))}
-              {error && <div role="alert" className="p-3 text-sm text-[var(--color-error)]">{t('search.global.error')}</div>}
+              {error && (
+                <div role="alert" className="p-3 text-sm text-[var(--color-error)]">
+                  {t(isSearching ? 'search.global.error' : 'session.historyLoadFailed')}
+                </div>
+              )}
               {truncated && (
                 <div className="px-4 py-2 text-center text-[12px] text-[var(--color-text-tertiary)]">
                   {t('search.global.truncated', { count: SEARCH_LIMIT })}
@@ -500,16 +502,15 @@ type RowProps = {
   row: Row
   listId: string
   touch: boolean
-  index: number
   active: boolean
-  onActivate: (index: number) => void
+  onActivate: (key: string) => void
   onOpen: (row: Row) => void
   t: (key: TranslationKey, params?: Record<string, string | number>) => string
 }
 
-function ResultRow({ row, listId, touch, index, active, onActivate, onOpen, t }: RowProps) {
-  const id = `${listId}-${index}`
-  const titleId = `${listId}-${index - (row.matchIndex ?? 0)}-title`
+function ResultRow({ row, listId, touch, active, onActivate, onOpen, t }: RowProps) {
+  const id = useId()
+  const titleId = row.match ? `${listId}-title-${encodeURIComponent(row.sessionId)}` : `${id}-title`
   const project = projectLabel(row)
   const time = formatRelativeTime(row.modifiedAt, t)
   const meta = row.projectKey ? row.workDir || row.projectKey : [project, time].filter(Boolean).join(' · ')
@@ -517,20 +518,14 @@ function ResultRow({ row, listId, touch, index, active, onActivate, onOpen, t }:
   return (
     <div
       id={id}
-      data-index={index}
       role="option"
       tabIndex={0}
       aria-selected={active}
       aria-labelledby={row.match ? `${titleId} ${id}-snippet` : undefined}
       title={row.projectKey ? meta : row.title}
-      onFocus={() => onActivate(index)}
-      onMouseEnter={() => onActivate(index)}
+      onFocus={() => onActivate(row.key)}
+      onMouseMove={() => { if (!active) onActivate(row.key) }}
       onClick={() => onOpen(row)}
-      onKeyDown={(event) => {
-        if (event.key !== 'Enter' && event.key !== ' ') return
-        event.preventDefault()
-        onOpen(row)
-      }}
       className={`mx-1.5 flex w-[calc(100%-12px)] cursor-pointer flex-col rounded-[var(--radius-md)] px-2.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] ${
         touch ? 'min-h-11 justify-center' : ''
       } ${
@@ -538,7 +533,9 @@ function ResultRow({ row, listId, touch, index, active, onActivate, onOpen, t }:
       }`}
     >
       {!row.matchIndex && <div className="flex h-9 w-full min-w-0 items-center gap-2.5">
-        <RowIcon size={14} strokeWidth={1.75} className="shrink-0 text-[var(--color-text-tertiary)]" aria-hidden="true" />
+        {row.attention ? <SessionAttentionMark label={t('sidebar.sessionStatus.attention')} /> : (
+          <RowIcon size={14} strokeWidth={1.75} className="shrink-0 text-[var(--color-text-tertiary)]" aria-hidden="true" />
+        )}
         <span id={titleId} className="min-w-0 flex-1 truncate text-[13px] text-[var(--color-text-primary)]">
           {row.title}
         </span>

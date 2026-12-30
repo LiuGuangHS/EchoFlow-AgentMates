@@ -1,9 +1,10 @@
 import '@testing-library/jest-dom/vitest'
-import { setDisclosure, getDisclosure, clearDisclosureMemory } from '@/lib/disclosureMemory'
+import { setDisclosure, getDisclosure, clearDisclosureMemory, disclosureKeyFor } from '@/lib/disclosureMemory'
 import { openSideChat } from '@/lib/workspace/openSideChat'
 import * as phone from '@/lib/phoneWorkspace'
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { act, createEvent, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import {
   MessageList,
   buildRenderModel,
@@ -29,12 +30,13 @@ import { relativizeWorkspacePath } from './CurrentTurnChangeCard'
 import { sessionsApi } from '../../api/sessions'
 import { wsManager } from '../../api/websocket'
 import { withAgentTeamRequest } from '@/lib/agentTeamRequest'
+import * as clipboard from '@/lib/clipboard'
 import { ApiError } from '../../api/client'
 import { subagentsApi, type SubagentRunResponse } from '../../api/subagents'
 import { teamsApi } from '../../api/teams'
 import { resetAgentRunActivityCache } from './useAgentRunActivity'
 import { resetWorkspaceFileStatsForTests } from '../../lib/workspaceFileStats'
-import { useChatStore } from '../../stores/chatStore'
+import { mapHistoryMessagesToUiMessages, useChatStore } from '../../stores/chatStore'
 import { useWorkspaceChatContextStore } from '../../stores/workspaceChatContextStore'
 import { useWorkspaceStore } from '../../stores/workspaceStore'
 import { useSettingsStore } from '../../stores/settingsStore'
@@ -45,6 +47,8 @@ import {
   useSelectionMenuPlacementStore,
 } from '../../stores/selectionMenuPlacementStore'
 import { useSessionStore } from '../../stores/sessionStore'
+import { useSessionCliRuntimeStore } from '../../stores/sessionCliRuntimeStore'
+import { useExpertiseStore } from '../../stores/expertiseStore'
 import { useSideChatStore } from '../../stores/sideChatStore'
 import { useTabStore } from '../../stores/tabStore'
 import { useTrajectoryViewStore } from '../../stores/trajectoryViewStore'
@@ -52,6 +56,7 @@ import { useUIStore } from '../../stores/uiStore'
 import { useTeamStore } from '../../stores/teamStore'
 import { useTeamPlanStore } from '../../stores/teamPlanStore'
 import type { TeamPlanRecord } from '../../../../src/shared/teamPlan'
+import type { ExpertiseSelection } from '../../../../src/shared/expertise'
 import { formatExactMessageTimestamp, formatMessageHoverTime } from '../../lib/formatMessageTimestamp'
 import type { UIMessage } from '../../types/chat'
 import type { MessageEntry } from '../../types/session'
@@ -346,6 +351,7 @@ describe('MessageList nested tool calls', () => {
   beforeEach(() => {
     vi.restoreAllMocks()
     vi.unstubAllGlobals()
+    clearDisclosureMemory()
     resetSessionScrollSnapshotsForTests()
     useSettingsStore.setState({ locale: 'en' })
     useUIStore.setState({ pendingSettingsTab: null })
@@ -1451,6 +1457,77 @@ describe('MessageList nested tool calls', () => {
     expect(useTrajectoryViewStore.getState().nav).toBeNull()
   })
 
+  it.each([false, true])('reveals the exact inbox decision after live approval replay, cold history %s', async cold => {
+    useChatStore.setState({ sessions: { [ACTIVE_TAB]: makeSessionState() } })
+    useTrajectoryViewStore.setState({ nav: null, modes: {}, opened: {} })
+    const receive = useChatStore.getState().handleServerMessage
+    for (const id of ['one', 'two']) {
+      receive(ACTIVE_TAB, {
+        type: 'permission_request', requestId: id, requestInstanceId: 'instance-' + id, toolName: 'Read',
+        toolUseId: 'same-tool', input: { file_path: '/' + id }, agentId: id + '@team',
+      })
+    }
+    const state = useChatStore.getState().sessions[ACTIVE_TAB]!
+    if (cold) useChatStore.setState({ sessions: { [ACTIVE_TAB]: { ...state, messages: [] } } })
+    const { container } = render(<MessageList sessionId={ACTIVE_TAB} />)
+    const reveal = (instance: string) => act(() => {
+      useTrajectoryViewStore.getState().revealInChat(ACTIVE_TAB, { permission: { requestId: 'two', requestInstanceId: instance } })
+    })
+    reveal('retired')
+    await waitFor(() => expect(useTrajectoryViewStore.getState().nav).toBeNull())
+    expect(container.querySelector('.chat-render-item--navigation-target')).toBeNull()
+    reveal('instance-two')
+    const expected = cold ? 'pending:two' : state.messages[1]!.id
+    await waitFor(() => expect(container.querySelector('.chat-render-item--navigation-target'))
+      .toHaveAttribute('data-chat-render-item-key', expected))
+  })
+
+  it('keeps an inbox jump on one live member question and off its replacement in the same row', async () => {
+    useTrajectoryViewStore.setState({ nav: null, modes: {}, opened: {} })
+    const receive = useChatStore.getState().handleServerMessage
+    const question = {
+      type: 'permission_request', requestId: 'member', requestInstanceId: 'first', toolName: 'AskUserQuestion',
+      toolUseId: 'ask', agentId: 'alice@team', input: { question: 'First scope?' },
+    } as const
+    receive(ACTIVE_TAB, question)
+    const first = useChatStore.getState().sessions[ACTIVE_TAB]!
+    const row = first.messages[0]!
+    useChatStore.setState({ sessions: { [ACTIVE_TAB]: {
+      ...first, messages: [row, { ...row, id: 'replayed' }],
+    } } })
+    const { container } = render(<MessageList sessionId={ACTIVE_TAB} />)
+    const field = screen.getByRole('textbox')
+    field.focus()
+    act(() => useTrajectoryViewStore.getState().revealInChat(ACTIVE_TAB, {
+      permission: { requestId: 'member', requestInstanceId: 'first' },
+    }))
+    await waitFor(() => expect(container.querySelector('.chat-render-item--navigation-target')).toContainElement(field))
+    expect(field).toHaveFocus()
+
+    act(() => receive(ACTIVE_TAB, { ...question, requestInstanceId: 'next', input: { question: 'New scope?' } }))
+    expect(screen.getByRole('textbox').closest('[data-chat-render-item-key]')).toHaveAttribute('data-chat-render-item-key', row.id)
+    expect(screen.getByText('New scope?')).toBeVisible()
+    expect(screen.queryByText('First scope?')).toBeNull()
+    expect(container.querySelector('.chat-render-item--navigation-target')).toBeNull()
+  })
+
+  it('skips an inbox jump when the permission resolves before the transcript is measured', async () => {
+    useTrajectoryViewStore.setState({ nav: null, modes: {}, opened: {} })
+    const receive = useChatStore.getState().handleServerMessage
+    const permission = { requestId: 'read', requestInstanceId: 'one' }
+    receive(ACTIVE_TAB, {
+      type: 'permission_request', ...permission, toolName: 'Read', toolUseId: 'tool', input: { file_path: '/file' },
+    })
+    const { container } = render(<MessageList sessionId={ACTIVE_TAB} />)
+    act(() => useTrajectoryViewStore.getState().revealInChat(ACTIVE_TAB, { permission }))
+    act(() => receive(ACTIVE_TAB, { type: 'permission_resolved', permissionType: 'tool', ...permission, allowed: true }))
+    const scroller = container.querySelector<HTMLElement>('.chat-scroll-area')!
+    scroller.scrollTop = 320
+    await waitFor(() => expect(useTrajectoryViewStore.getState().nav).toBeNull())
+    expect(scroller.scrollTop).toBe(320)
+    expect(container.querySelector('.chat-render-item--navigation-target')).toBeNull()
+  })
+
   it('opens a folded run onto the tool call a trajectory row locates, and marks that row', async () => {
     // Regression: the jump only scrolled to the run and tinted it, but a settled
     // run is folded to its summary line, so the call it was about stayed hidden.
@@ -1671,6 +1748,34 @@ describe('MessageList nested tool calls', () => {
     expect(send.mock.calls.filter(([, frame]) => frame.type === 'user_message')).toHaveLength(0)
   })
 
+  it.each(['replaces', 'follows'])('keeps the current approval instance actionable when stale history %s the visible request', order => {
+    const send = vi.spyOn(wsManager, 'send').mockImplementation(() => {})
+    const receive = useChatStore.getState().handleServerMessage
+    const request = {
+      type: 'permission_request', toolName: 'Bash', toolUseId: 'same', requestId: 'same',
+      requestInstanceId: 'a', input: { command: 'echo old' },
+    } as const
+    useChatStore.setState({ sessions: { [ACTIVE_TAB]: makeSessionState() } })
+    receive(ACTIVE_TAB, request)
+    const oldRows = useChatStore.getState().sessions[ACTIVE_TAB]!.messages
+    receive(ACTIVE_TAB, { ...request, requestInstanceId: 'b', input: { command: 'echo current' } })
+    const current = useChatStore.getState().sessions[ACTIVE_TAB]!
+    const messages = order === 'replaces' ? oldRows : [
+      ...current.messages,
+      ...oldRows.map(row => ({ ...row, id: 'history:' + row.id })),
+    ]
+    useChatStore.setState({ sessions: { [ACTIVE_TAB]: { ...current, messages } } })
+    render(<MessageList sessionId={ACTIVE_TAB} />)
+    const allow = screen.getAllByRole('button', { name: /^allow:/i })
+    expect(allow).toHaveLength(1)
+    expect(allow[0]!.closest('[role="group"]')).toHaveTextContent('echo current')
+    expect(screen.queryByText('echo old')).toBeNull()
+    fireEvent.click(allow[0]!)
+    expect(send.mock.calls.filter(([, frame]) => frame.type === 'permission_response')).toEqual([[ACTIVE_TAB, {
+      type: 'permission_response', requestId: 'same', requestInstanceId: 'b', allowed: true,
+    }]])
+  })
+
   it('restores live member approval cards even if the cold transcript has no matching tool rows', () => {
     const receive = useChatStore.getState().handleServerMessage
     const frame = (toolName: string) => ({
@@ -1692,6 +1797,30 @@ describe('MessageList nested tool calls', () => {
     expect(screen.getByText(/Read@team/)).toBe(read)
     expect(screen.getByRole('textbox')).toBe(editor)
     expect(useChatStore.getState().sessions[ACTIVE_TAB]?.messages).toEqual([])
+  })
+
+  it('does not bind an old question or its answer to a successor approval instance', () => {
+    const send = vi.spyOn(wsManager, 'send').mockImplementation(() => {})
+    const receive = useChatStore.getState().handleServerMessage
+    const prompt = {
+      type: 'permission_request', toolName: 'AskUserQuestion', toolUseId: 'ask', requestId: 'same',
+      requestInstanceId: 'first', input: { question: 'Prior scope?' },
+    } as const
+    useChatStore.setState({ askUserQuestionDrafts: {}, sessions: { [ACTIVE_TAB]: makeSessionState() } })
+    receive(ACTIVE_TAB, prompt)
+    const earlier = useChatStore.getState().sessions[ACTIVE_TAB]!.messages
+    render(<MessageList sessionId={ACTIVE_TAB} />)
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'private' } })
+    act(() => {
+      receive(ACTIVE_TAB, { ...prompt, requestInstanceId: 'second', input: { question: 'New scope?' } })
+      const current = useChatStore.getState().sessions[ACTIVE_TAB]!
+      useChatStore.setState({ sessions: { [ACTIVE_TAB]: { ...current, messages: earlier } } })
+    })
+    expect(screen.getByText('New scope?')).toBeVisible()
+    expect(screen.getByRole('textbox')).toHaveValue('')
+    expect(send.mock.calls.map(([, frame]) => frame)).toEqual([
+      { type: 'ask_user_question_activity', requestId: 'same', requestInstanceId: 'first' },
+    ])
   })
 
   it('leaves cold member questions in place when only the second deadline is cancelled', () => {
@@ -1912,6 +2041,89 @@ describe('MessageList nested tool calls', () => {
     expect(screen.getByText('Budget: 0 / 2,000 tokens')).toBeTruthy()
   })
 
+  it('keeps goal event details independently linked and focused across keyboard toggles', async () => {
+    const state = makeSessionState({
+      messages: [
+        { id: 'goal-1', type: 'goal_event', action: 'created', objective: 'first target', budget: '200 tokens', timestamp: 1 },
+        { id: 'goal-2', type: 'goal_event', action: 'replaced', objective: 'second target', timestamp: 2 },
+      ],
+    })
+    useChatStore.setState({ sessions: { [ACTIVE_TAB]: state } })
+    render(<MessageList />)
+
+    const [first, second] = screen.getAllByRole('button', { name: 'Goal set' })
+    expect(first).toHaveAttribute('aria-expanded', 'true')
+    expect(second).toHaveAttribute('aria-expanded', 'true')
+    const firstId = first!.getAttribute('aria-controls')!
+    const secondId = second!.getAttribute('aria-controls')!
+    expect(firstId).not.toBe(secondId)
+    const firstDetails = document.getElementById(firstId)
+    const secondDetails = document.getElementById(secondId)
+    expect(firstDetails).toHaveTextContent('Objective: first target')
+    expect(secondDetails).toHaveTextContent('Objective: second target')
+
+    await userEvent.tab()
+    expect(first).toHaveFocus()
+    expect(first).toHaveClass('focus-visible:outline-2', 'focus-visible:-outline-offset-2', 'focus-visible:outline-[var(--color-border-focus)]')
+    await userEvent.keyboard('{Enter}')
+    expect(first).toHaveFocus()
+    expect(first).toHaveAttribute('aria-expanded', 'false')
+    expect(first).toHaveAttribute('aria-controls', firstId)
+    expect(firstDetails).toBeInTheDocument()
+    expect(firstDetails).not.toBeVisible()
+    expect(screen.queryByText(/first target|200 tokens/)).toBeNull()
+    expect(second).toHaveAttribute('aria-expanded', 'true')
+    expect(secondDetails).toBeVisible()
+
+    await userEvent.keyboard(' ')
+    expect(first).toHaveFocus()
+    expect(first).toHaveAttribute('aria-expanded', 'true')
+    expect(first).toHaveAttribute('aria-controls', firstId)
+    expect(firstDetails).toBeVisible()
+    expect(firstDetails).toHaveTextContent('Objective: first target')
+    expect(secondDetails).toBeInTheDocument()
+    await userEvent.tab()
+    expect(second).toHaveFocus()
+  })
+
+  it.each([0, 79])('keeps the reading position when a goal expands during streaming with a %ipx native scroll adjustment', async (nativeShift) => {
+    const observers = new Map<Element, ResizeObserverCallback>()
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(private callback: ResizeObserverCallback) {}
+      observe(target: Element) { observers.set(target, this.callback) }
+      unobserve(target: Element) { observers.delete(target) }
+      disconnect = vi.fn()
+    })
+    onTestFinished(() => { vi.unstubAllGlobals() })
+    const state = makeSessionState({
+      chatState: 'streaming',
+      streamingText: 'Working',
+      messages: [{ id: 'goal', type: 'goal_event', action: 'created', objective: 'finish review', timestamp: 1 }],
+    })
+    useChatStore.setState({ sessions: { [ACTIVE_TAB]: state } })
+    const { container } = render(<MessageList />)
+    const scroller = container.querySelector<HTMLElement>('.chat-scroll-area')!
+    const content = scroller.firstElementChild!
+    const toggle = screen.getByRole('button', { name: 'Goal set' })
+    vi.spyOn(toggle, 'getBoundingClientRect').mockImplementation(() => new DOMRect(0, 900 - scroller.scrollTop, 560, 36))
+    let scrollHeight = 1000
+    Object.defineProperty(scroller, 'clientHeight', { value: 400 })
+    Object.defineProperty(scroller, 'scrollHeight', { get: () => scrollHeight })
+    scroller.scrollTop = 600
+    fireEvent.click(toggle)
+    await waitForProgrammaticScrollReset()
+
+    fireEvent.click(toggle)
+    expect(screen.getByText('Objective: finish review')).toBeVisible()
+    scrollHeight += 79
+    scroller.scrollTop += nativeShift
+    const resizeContent = observers.get(content)!
+    const entry = { target: content, contentRect: { height: scrollHeight } } as ResizeObserverEntry
+    act(() => resizeContent([entry], {} as ResizeObserver))
+    await waitForProgrammaticScrollReset()
+    expect(scroller.scrollTop).toBe(600)
+  })
+
   it('renders replacement goal events distinctly', () => {
     useChatStore.setState({
       sessions: {
@@ -1972,6 +2184,27 @@ describe('MessageList nested tool calls', () => {
     expect(screen.getByText('Goal continuing')).toBeTruthy()
     expect(screen.getByText('还需要补充验证')).toBeTruthy()
     expect(screen.queryByText('Goal status')).toBeNull()
+  })
+
+  it('localizes the goal team wait and its reason without showing the wire marker or a continuation', () => {
+    useSettingsStore.setState({ locale: 'zh' })
+    const wait = { type: 'goal_event', action: 'status', status: 'waiting_team' } as const
+    useChatStore.setState({
+      sessions: {
+        [ACTIVE_TAB]: makeSessionState({
+          messages: [
+            { ...wait, id: 'review', message: 'Goal waiting for teammates: 评审尚未结束', timestamp: 1 },
+            { ...wait, id: 'fallback', message: 'Goal waiting for teammates: more work is required', timestamp: 2 },
+          ],
+        }),
+      },
+    })
+    render(<MessageList />)
+    expect(screen.getAllByText('等待队友')).toHaveLength(2)
+    expect(screen.getByText('等待原因：评审尚未结束')).toBeInTheDocument()
+    expect(screen.getByText('等待原因：还需要继续处理')).toBeInTheDocument()
+    expect(screen.queryByText(/waiting_team|Goal waiting for teammates:|目标继续执行/)).toBeNull()
+    expect(screen.queryByTestId('goal-continuation-divider')).toBeNull()
   })
 
   it('renders non-agent background progress inline in the transcript', () => {
@@ -3698,6 +3931,57 @@ describe('MessageList nested tool calls', () => {
     ).toEqual(['read-1', 'write-1'])
   })
 
+  it.each(['missing', 'later'] as const)('keeps an orphan result verbatim with a %s MCP call and offers no external preview', async order => {
+    const text = '  [Resource link: Chart] https://images.example.test/plot.png?sig=fixture%2Bvalue\r\n  原文  '
+    const history: MessageEntry[] = [{
+      id: 'output', type: 'user', timestamp: '2026-12-01T00:00:00Z',
+      content: [{ type: 'tool_result', tool_use_id: 'mcp__shots__take', content: text }],
+    }]
+    if (order === 'later') history.push({
+      id: 'call', type: 'assistant', timestamp: '2026-12-01T00:00:01Z',
+      content: [{ type: 'tool_use', id: 'mcp__shots__take', name: 'mcp__shots__take', input: {} }],
+    })
+    const messages = mapHistoryMessagesToUiMessages(history)
+    const request = vi.fn<typeof fetch>().mockRejectedValue(new Error('Unexpected request'))
+    vi.stubGlobal('fetch', request)
+    onTestFinished(() => { vi.unstubAllGlobals() })
+    const copy = vi.spyOn(clipboard, 'copyTextToClipboard').mockResolvedValue(true)
+    onTestFinished(() => copy.mockRestore())
+    useChatStore.setState({ sessions: { [ACTIVE_TAB]: makeSessionState({ messages }) } })
+    const { container } = render(<MessageList />)
+    expect(screen.queryByRole('button', { name: /images\.example\.test/i })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: /^Tool result/ }))
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Copy' })) })
+    expect(copy).toHaveBeenCalledExactlyOnceWith(text)
+    expect(screen.queryByRole('button', { name: /images\.example\.test/i })).toBeNull()
+    expect(container.querySelector('img[src^="https:"]')).toBeNull()
+    expect(request).not.toHaveBeenCalled()
+  })
+
+  it('only associates MCP output with a unique call from the same execution', () => {
+    const call = { id: 'call', type: 'tool_use', toolName: 'mcp__shots__take', toolUseId: 'shot', input: {}, timestamp: 1 } as const
+    const result = { id: 'output', type: 'tool_result', toolUseId: 'shot', content: 'raw output', isError: false, timestamp: 2 } as const
+    const other = { ...call, id: 'other', toolName: 'Bash' }
+    const valid = buildRenderModel([call, result])
+    expect(valid.toolResultMap.get('shot')).toBe(result)
+    expect(valid.renderItems).toHaveLength(1)
+
+    const ambiguous: UIMessage[][] = [
+      [{ ...call, toolUseId: '' }, { ...result, toolUseId: '' }],
+      [{ ...call, parentToolUseId: 'member' }, result],
+      [call, { ...result, originalToolUseId: 'different' }],
+      [call, other, result],
+      [other, call, result],
+      [call, result, { ...result, id: 'replayed' }],
+    ]
+    for (const messages of ambiguous) {
+      const { renderItems, toolResultMap } = buildRenderModel(messages)
+      expect(toolResultMap.size).toBe(0)
+      expect(renderItems.flatMap(item => item.kind === 'message' ? [item.message] : []))
+        .toEqual(messages.filter(message => message.type === 'tool_result'))
+    }
+  })
+
   it('does not render parented orphan tool results as root session messages', () => {
     const messages: UIMessage[] = [
       {
@@ -4816,7 +5100,10 @@ describe('MessageList nested tool calls', () => {
         ? { ...common, type: 'tool_result', toolUseId: `orphan-${index}`, isError: false }
         : { ...common, type: 'thinking' }
     })
-    setDisclosure('thinking-old-0', true)
+    const keyFor = (id: string) => messageType === 'tool_result'
+      ? disclosureKeyFor(sessionId, messageType, id, 'orphan-0')
+      : disclosureKeyFor(sessionId, messageType, id)
+    setDisclosure(keyFor('thinking-old-0')!, true)
     const heights = getHeightsForSession(sessionId)
     for (const message of messages) heights.set(message.id, message.id === 'thinking-old-0' ? 300 : 40)
     vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
@@ -4836,7 +5123,7 @@ describe('MessageList nested tool calls', () => {
       messages: messages.map((message, index) => ({ ...message, id: `thinking-new-${index}` })),
     }) } }))
     await waitForProgrammaticScrollReset()
-    expect(getDisclosure('thinking-new-0')).toBeUndefined()
+    expect(getDisclosure(keyFor('thinking-new-0'))).toBeUndefined()
     expect(container.querySelector('[data-virtual-message-item="thinking-new-0"]')).toBeNull()
     // Its disclosure state reset under the new key, so the old 300px open
     // geometry cannot be used for this 40px collapsed offscreen row.
@@ -6893,6 +7180,96 @@ describe('MessageList nested tool calls', () => {
       expect(screen.getByText('刚发送的问题')).toBeTruthy()
     })
     expect(scrollTop).toBe(600)
+  })
+
+  it('checks references against the research turn itself even if the next answer cites the same papers', () => {
+    const original = useExpertiseStore.getState()
+    onTestFinished(() => useExpertiseStore.setState(original, true))
+    useExpertiseStore.setState({ status: 'ready' })
+    const request = vi.fn<typeof fetch>().mockRejectedValue(new Error('Unexpected request'))
+    vi.stubGlobal('fetch', request)
+    onTestFinished(() => { vi.unstubAllGlobals() })
+    const answer = 'Compare [the study](https://doi.org/10.1038/nature14539) with DOI 10.5555/absent.'
+    useChatStore.setState({
+      sessions: {
+        [ACTIVE_TAB]: makeSessionState({
+          messages: [
+            { id: 'old', type: 'user_text', content: 'Look at 10.5555/absent', timestamp: 1 },
+            { id: 'previous', type: 'assistant_text', content: 'Earlier reply', timestamp: 2 },
+            { id: 'u', type: 'user_text', content: 'Check these citations', timestamp: 3,
+              expertise: { version: 1, ids: ['writing', 'research'] } },
+            { id: 'progress', type: 'assistant_text', content: 'Looking up 10.5555/progress', timestamp: 3 },
+            { id: 'call', type: 'tool_use', toolName: 'Read', toolUseId: 'read',
+              input: { file_path: '/project/papers.md' }, timestamp: 4 },
+            { id: 'result', type: 'tool_result', toolUseId: 'read', isError: false,
+              content: '17\tDeep learning, 10.1038/NATURE14539', timestamp: 5 },
+            { id: 'references', type: 'assistant_text', content: answer, timestamp: 6 },
+            { id: 'a', type: 'assistant_text', content: 'End of the literature review.', timestamp: 6 },
+            { id: 'next', type: 'user_text', content: 'Another request', timestamp: 7 },
+            { id: 'other', type: 'assistant_text', content: answer, timestamp: 8 },
+          ],
+        }),
+      },
+    })
+    render(<MessageList />)
+    const check = screen.getByRole('button', { name: 'Check citations · 1 of 2 not found in this turn' })
+    expect(check.closest('[data-chat-render-item-key]')).toHaveAttribute('data-chat-render-item-key', 'a')
+    fireEvent.click(check)
+    expect(screen.getByText('papers.md:17')).toBeVisible()
+    expect(screen.getByText('Not found in this turn')).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Look up 10.5555/absent in Crossref' })).toBeEnabled()
+    expect(request).not.toHaveBeenCalled()
+  })
+
+  it('checks an identical reply only for the expertise selected on that message', () => {
+    const original = useExpertiseStore.getState()
+    onTestFinished(() => useExpertiseStore.setState(original, true))
+    useExpertiseStore.setState({ status: 'ready' })
+    const prompt = 'Summarize in at most 3 words.'
+    const content = 'The response rate was 12/40 (35%).'
+    useChatStore.setState({
+      sessions: {
+        [ACTIVE_TAB]: makeSessionState({
+          messages: [
+            { id: 'general', type: 'user_text', content: prompt, timestamp: 1 },
+            { id: 'first', type: 'assistant_text', content, timestamp: 2 },
+            { id: 'selected', type: 'user_text', content: prompt, timestamp: 3,
+              expertise: { version: 1, ids: ['data-analysis', 'writing'] } },
+            { id: 'second', type: 'assistant_text', content, timestamp: 4 },
+          ],
+        }),
+      },
+    })
+    render(<MessageList />)
+    const summary = screen.getByRole('button', { name: 'Review needed · Proportions, Length' })
+    expect(summary.closest('[data-chat-render-item-key]')).toHaveAttribute('data-chat-render-item-key', 'second')
+    fireEvent.click(summary)
+    expect(screen.getByText('12/40 = 30%, reported as 35%')).toBeVisible()
+    expect(screen.getByText(/words, requested maximum 3/)).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Draft a revision request' })).toBeEnabled()
+  })
+
+  it('withholds expertise checks from a failed reply and a turn still in progress', () => {
+    const original = useExpertiseStore.getState()
+    onTestFinished(() => useExpertiseStore.setState(original, true))
+    useExpertiseStore.setState({ status: 'ready' })
+    const expertise: ExpertiseSelection = { version: 1, ids: ['data-analysis'] }
+    const content = 'The response rate was 12/40 (35%).'
+    const state = makeSessionState({
+      chatState: 'streaming',
+      messages: [
+        { id: 'first', type: 'user_text', content: 'Check this', timestamp: 1, expertise },
+        { id: 'failure', type: 'assistant_text', content: 'API Error: ' + content, timestamp: 2 },
+        { id: 'next', type: 'user_text', content: 'Try again', timestamp: 3, expertise },
+        { id: 'answer', type: 'assistant_text', content, timestamp: 4 },
+      ],
+    })
+    useChatStore.setState({ sessions: { [ACTIVE_TAB]: state } })
+    render(<MessageList />)
+    const review = () => screen.queryByRole('button', { name: /Review needed/ })
+    expect(review()).toBeNull()
+    act(() => useChatStore.setState({ sessions: { [ACTIVE_TAB]: { ...state, chatState: 'idle' } } }))
+    expect(review()?.closest('[data-chat-render-item-key]')).toHaveAttribute('data-chat-render-item-key', 'answer')
   })
 
   it('distinguishes replayed CLI failures from a reply discussing API errors without losing copy', () => {
@@ -11227,6 +11604,7 @@ describe('MessageList agent card activity', () => {
     vi.restoreAllMocks()
     vi.unstubAllGlobals()
     resetAgentRunActivityCache()
+    clearDisclosureMemory()
     resetSessionScrollSnapshotsForTests()
     useSettingsStore.setState({ locale: 'en' })
     useUIStore.setState({ pendingSettingsTab: null })
@@ -12213,6 +12591,44 @@ describe('MessageList edit and resend', () => {
     expect(within(lost).queryByRole('button', { name: 'Edit and resend' })).toBeNull()
   })
 
+  it('shows the original expertise and sends it as metadata after replacing the transcript', async () => {
+    const expertise: ExpertiseSelection = { version: 1, ids: ['research', 'coding'] }
+    const { sendMessage, reloadHistory } = setup([
+      {
+        id: 'user-1', type: 'user_text', content: 'Reproduce this paper', transcriptMessageId: 'user-1',
+        timestamp: 1, expertise,
+      },
+      { id: 'assistant-1', type: 'assistant_text', content: 'Done', timestamp: 2 },
+    ], [checkpoint('user-1', 0, 1)])
+    const runtime = useSessionCliRuntimeStore.getState()
+    const originalExpertise = useExpertiseStore.getState()
+    useExpertiseStore.setState({ status: 'ready' })
+    runtime.apply(ACTIVE_TAB, 'bundled')
+    const rewind = vi.spyOn(sessionsApi, 'rewind').mockResolvedValue(rewindResult())
+    reloadHistory.mockImplementation(async () => {
+      useChatStore.setState({ sessions: { [ACTIVE_TAB]: makeSessionState() } })
+    })
+    try {
+      render(<MessageList />)
+      expect((await screen.findByRole('note', { name: 'Expertise' })).textContent).toBe('Research, Coding')
+      const textbox = await openEditorFor('Reproduce this paper')
+      expect(textbox.textContent).toBe('Reproduce this paper')
+      typeAndSend(textbox, 'Reproduce the experiment')
+      await waitFor(() => expect(sendMessage).toHaveBeenCalledOnce())
+      expect(rewind).toHaveBeenLastCalledWith(ACTIVE_TAB, expect.objectContaining({
+        expectedContent: 'Reproduce this paper', mode: 'conversation',
+      }))
+      expect(sendMessage).toHaveBeenCalledWith(ACTIVE_TAB, 'Reproduce the experiment', [], {
+        displayContent: 'Reproduce the experiment', displayAttachments: [], expertise,
+      })
+    } finally {
+      act(() => {
+        useSessionCliRuntimeStore.setState(runtime, true)
+        useExpertiseStore.setState(originalExpertise, true)
+      })
+    }
+  })
+
   it('resends the latest text-only turn straight away: dry run, conversation rewind, reload, send', async () => {
     const { reloadHistory, sendMessage, queueComposerPrefill } = setup(oneTurn, [checkpoint('user-1', 0, 1)])
     const rewind = vi.spyOn(sessionsApi, 'rewind').mockResolvedValue(rewindResult())
@@ -12387,7 +12803,10 @@ describe('MessageList edit and resend', () => {
       .toBe('Build a landing page')
   })
 
-  it('hands the edit to the composer when it cannot be sent after the rewind', async () => {
+  it.each(['disabled', 'ready'] as const)('hands the edit to the composer when it cannot be sent after the rewind (expertise %s)', async status => {
+    const original = useExpertiseStore.getState()
+    onTestFinished(() => useExpertiseStore.setState(original, true))
+    useExpertiseStore.setState({ status })
     const { reloadHistory, sendMessage, queueComposerPrefill } = setup(oneTurn, [checkpoint('user-1', 0, 1)])
     reloadHistory.mockRejectedValue(new Error('offline'))
     vi.spyOn(sessionsApi, 'rewind').mockResolvedValue(rewindResult())
@@ -12398,6 +12817,7 @@ describe('MessageList edit and resend', () => {
     await waitFor(() => expect(queueComposerPrefill).toHaveBeenCalledWith(ACTIVE_TAB, {
       text: 'Build a landing page',
       attachments: [],
+      ...(status === 'ready' && { expertise: { version: 1, ids: [] } }),
     }, { restoreMissingSession: true }))
     expect(sendMessage).not.toHaveBeenCalled()
     expect(useUIStore.getState().toasts).toEqual([

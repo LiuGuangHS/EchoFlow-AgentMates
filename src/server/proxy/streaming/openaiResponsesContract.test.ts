@@ -14,8 +14,10 @@ const stream = (input: string) => new ReadableStream<Uint8Array>({
     controller.close()
   },
 })
-const collect = async (input: string, oauth = false) => {
-  const text = await new Response(openaiResponsesStreamToAnthropic(stream(input), 'fixture', { openAICodexOAuth: oauth })).text()
+const collect = async (input: string, oauth = false, costCurrency?: 'USD') => {
+  const text = await new Response(openaiResponsesStreamToAnthropic(stream(input), 'fixture', {
+    openAICodexOAuth: oauth, costCurrency,
+  })).text()
   return text.split('\n').filter(line => line.startsWith('data: ')).map(line => JSON.parse(line.slice(6)))
 }
 const tool = { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'Write', arguments: '{"path":"fixture","text":"你好"}' }
@@ -178,6 +180,56 @@ describe('Responses non-streaming terminal validation', () => {
 })
 
 describe('Responses collection and lifecycle', () => {
+  test('preserves a reported cost in streamed, collected and plain responses', async () => {
+    const usage = { input_tokens: 6, output_tokens: 3, cost: { amount: 0.14, currency: 'CAD' } }
+    const final = response({ usage })
+    const input = event('response.completed', { response: final })
+    const events = await collect(input)
+    const collected = await openaiResponsesStreamToAnthropicResponse(stream(input), 'fixture')
+    expect(events.find(item => item.type === 'message_delta').usage).toEqual(usage)
+    expect(collected.usage).toEqual(usage)
+    expect(openaiResponsesToAnthropic(final, 'fixture').usage).toEqual(usage)
+  })
+
+  test('only applies a default currency supplied by the caller', async () => {
+    const final = response({ usage: { input_tokens: 6, output_tokens: 3, cost: 0.14 } })
+    const input = event('response.completed', { response: final })
+    const expected = { input_tokens: 6, output_tokens: 3, cost: { amount: 0.14, currency: 'USD' } }
+    const events = await collect(input, false, 'USD')
+    expect(events.find(item => item.type === 'message_delta').usage).toEqual(expected)
+    expect(openaiResponsesToAnthropic(final, 'fixture', { costCurrency: 'USD' }).usage).toEqual(expected)
+    expect(openaiResponsesToAnthropic(final, 'fixture').usage).toEqual({ input_tokens: 6, output_tokens: 3 })
+  })
+
+  test('merges sparse usage before splitting cached input once in streamed, collected and plain responses', async () => {
+    const prompt = { input_tokens: 100, input_tokens_details: { cached_tokens: 80 } }
+    const final = response({ usage: { output_tokens: 5 }, service_tier: 'flex' })
+    const input = event('response.created', { response: { id: 'fixture', usage: prompt } })
+      + event('response.completed', { response: final })
+    const expected = { input_tokens: 20, cache_read_input_tokens: 80, output_tokens: 5, service_tier: 'flex' }
+    const events = await collect(input)
+    expect(events.filter(e => e.type === 'message_delta').map(e => e.usage)).toEqual([expected])
+    const collected = await openaiResponsesStreamToAnthropicResponse(stream(input), 'fixture')
+    expect(collected.usage).toEqual(expected)
+    const plain = { ...final, usage: { ...prompt, output_tokens: 5 } }
+    expect(openaiResponsesToAnthropic(plain, 'fixture').usage).toEqual(expected)
+  })
+
+  test('failed usage is discarded and empty same-id retries have no prompt or cache', async () => {
+    const created = event('response.created', { response: { id: 'fixture', usage: { input_tokens: 100 } } })
+    const failure = event('response.failed', { response: { error: { message: 'retry' }, usage: { output_tokens: 5 } } })
+    const failed = await collect(created + failure)
+    expect(failed.at(-1).error.message).toBe('retry')
+    expect(failed.some(e => e.type === 'message_delta' || e.type === 'message_stop')).toBe(false)
+    for (const usage of [undefined, null, {}]) {
+      const final = response({ usage })
+      const input = event('response.completed', { response: final })
+      const collected = await openaiResponsesStreamToAnthropicResponse(stream(input), 'fixture')
+      expect(collected.usage).toEqual({ input_tokens: 0, output_tokens: 0 })
+      expect(openaiResponsesToAnthropic(final, 'fixture').usage).toEqual({ input_tokens: 0, output_tokens: 0 })
+    }
+  })
+
   test('snapshot metadata, reasoning envelope and usage survive collection', async () => {
     const input = event('response.completed', { response: { id: 'upstream-id', model: 'upstream-model', status: 'completed', output: [{ type: 'reasoning', id: 'rs_1', encrypted_content: 'opaque', summary: [] }], usage: { input_tokens: 10, output_tokens: 4 } } })
     const result = await openaiResponsesStreamToAnthropicResponse(stream(input), 'fixture', { openAICodexOAuth: true })

@@ -3,13 +3,15 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import type { ComponentProps } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { useChatStore } from '@/stores/chatStore'
+import { endConnection } from '@/api/connectionLifetime'
+import { createDefaultSessionState, mapHistoryMessagesToUiMessages, useChatStore } from '@/stores/chatStore'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { useTabStore } from '@/stores/tabStore'
 import type { UIMessage } from '@/types/chat'
 import type { GalleryImage } from '@/components/chat/conversationImageGallery'
 import * as clipboard from '@/lib/clipboard'
 import { TOOL_RESULT_IMAGE_MAX_BYTES } from '@/lib/toolResultContent'
+import { quadrantPng } from '@/test/fixtures/png'
 import { ToolCallBlock } from './ToolCallBlock'
 import { ToolCallGroup } from './ToolCallGroup'
 import { ToolResultBlock } from './ToolResultBlock'
@@ -73,7 +75,106 @@ function disclosureOf(container: HTMLElement): HTMLElement {
   return container.querySelector<HTMLElement>('[data-chat-disclosure="true"]')!
 }
 
+describe('MCP image links', () => {
+  const signed = 'https://images.example.test/render?id=7&sig=fixture%2Bvalue'
+  const request = vi.fn<typeof fetch>()
+  const png = () => new Response(new Uint8Array(quadrantPng()), { headers: { 'Content-Type': 'image/png' } })
+
+  beforeEach(() => {
+    vi.stubGlobal('fetch', request.mockReset().mockRejectedValue(new Error('Unexpected request')))
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    vi.useRealTimers()
+  })
+
+  it('renders one action per link in cold history and previews only the confirmed image', async () => {
+    const { MessageList } = await import('./MessageList')
+    const chart = 'https://charts.example.test/plot.webp'
+    const structured = JSON.stringify({ images: [chart + '#figure', signed] })
+    const content = [
+      { type: 'text', text: '[Resource link: Chart] ' + chart + ' (Overview)' },
+      IMAGE_BLOCK,
+      { type: 'text', text: 'Structured content:\n' + structured },
+    ]
+    const messages = mapHistoryMessagesToUiMessages([
+      { id: 'call', type: 'assistant', timestamp: '2026-12-01T00:00:00Z',
+        content: [{ type: 'tool_use', id: 'shot', name: 'mcp__shots__take', input: {} }] },
+      { id: 'result', type: 'user', timestamp: '2026-12-01T00:00:01Z',
+        content: [{ type: 'tool_result', tool_use_id: 'shot', content }] },
+    ])
+    useChatStore.setState({ sessions: { cold: { ...createDefaultSessionState(), messages, historyStatus: 'ready' } } })
+    const { container } = render(<MessageList sessionId="cold" />)
+    expect(screen.getByRole('button', { name: 'View external image 1 of 2 from charts.example.test' })).toBeVisible()
+    fireEvent.click(disclosureOf(container))
+    expect(container.textContent).toContain(structured)
+    expect(container.innerHTML).not.toContain(MARKER)
+    expect(screen.getByRole('img')).toHaveAttribute('src', 'blob:tool-image-1')
+    const view = screen.getByRole('button', { name: 'View external image 2 of 2 from images.example.test' })
+    fireEvent.click(view)
+    const confirmation = screen.getByRole('dialog', { name: 'Load external image?' })
+    expect(confirmation).toHaveTextContent('images.example.test')
+    expect(confirmation).toHaveTextContent('IP address')
+    expect(confirmation).not.toHaveTextContent('sig=')
+    expect(document.querySelector('img[src^="https:"]')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    fireEvent.click(view)
+    expect(request).not.toHaveBeenCalled()
+    request.mockResolvedValueOnce(png())
+    fireEvent.click(screen.getByRole('button', { name: 'Load image' }))
+    expect(await screen.findByRole('img', { name: 'images.example.test' })).toHaveAttribute('src', 'blob:tool-image-2')
+    expect(request).toHaveBeenCalledExactlyOnceWith(signed, expect.any(Object))
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }))
+    expect(revokeObjectURL).toHaveBeenCalledExactlyOnceWith('blob:tool-image-2')
+    expect(screen.getByRole('img')).toHaveAttribute('src', 'blob:tool-image-1')
+  })
+
+  it.each(['close', 'replacement', 'connection change', 'unmount', 'timeout'])('discards a late image after %s', async change => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    let finish!: (response: Response) => void
+    request.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    const row = () => (
+      <ToolCallBlock toolName="mcp__shots__take" toolUseId="shot" input={{}}
+        result={{ content: { image_url: signed }, isError: false }} />
+    )
+    const { rerender, unmount } = render(row())
+    fireEvent.click(screen.getByRole('button', { name: 'View external image 1 of 1 from images.example.test' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Load image' }))
+    const signal = request.mock.calls[0]?.[1]?.signal
+    expect(signal?.aborted).toBe(false)
+    if (change === 'close') fireEvent.click(screen.getByRole('button', { name: 'Close' }))
+    if (change === 'replacement') rerender(row())
+    if (change === 'connection change') act(() => endConnection())
+    if (change === 'unmount') unmount()
+    if (change === 'timeout') {
+      await act(async () => { await vi.advanceTimersByTimeAsync(15_000) })
+      expect(screen.getByRole('button', { name: 'Retry' })).toBeVisible()
+    } else {
+      expect(screen.queryByRole('dialog')).toBeNull()
+    }
+    expect(signal?.aborted).toBe(true)
+    await act(async () => { finish(png()) })
+    expect(request).toHaveBeenCalledOnce()
+    expect(createObjectURL).not.toHaveBeenCalled()
+  })
+})
+
 describe('ToolCallBlock · images returned by a tool (#1397)', () => {
+  it.each(['Bash', 'PowerShell'])('keeps one terminal output beside an inline image from %s', toolName => {
+    const content = { status: 'completed', content: [
+      { type: 'text', text: 'pending\r\x1b[32mdone\x1b[0m' }, IMAGE_BLOCK, 'https://images.example.test/output.png',
+    ] }
+    const { container } = render(
+      <ToolCallBlock toolName={toolName} input={{ command: 'plot' }} result={{ content, isError: false }} defaultExpanded />,
+    )
+    expect(container.querySelector('[data-shell-output]')?.textContent).toBe('done\nhttps://images.example.test/output.png')
+    expect(screen.getAllByRole('img')).toHaveLength(1)
+    expect(screen.queryByRole('button', { name: /View external image/ })).toBeNull()
+    expect(container.innerHTML).not.toContain(MARKER)
+    expect(screen.queryByText('Tool Output')).toBeNull()
+  })
+
   it('shows an image-only shell result as a thumbnail, never as "No output"', () => {
     const { container } = render(
       <ToolCallBlock

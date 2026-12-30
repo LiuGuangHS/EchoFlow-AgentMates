@@ -8,6 +8,8 @@ import { ConversationService } from './conversationService.js'
 import { ProviderService, type ProviderProcessBinding } from './providerService.js'
 import { ECHOFLOWSIHUB_OAUTH, echoFlowSiHubOAuthService } from './echoFlowSiHubOAuthService.js'
 import { getEchoFlowConfigDir, getEchoFlowInternalDir } from './echoFlowConfigRoot.js'
+import { clearTraceCaptureStateForTests, drainTraceCaptureForTests } from './traceCaptureService.js'
+import { diagnosticsService } from './diagnosticsService.js'
 import { StructuredIO } from '../../cli/structuredIO.js'
 import { getAnthropicClient } from '../../services/api/client.js'
 import { withTimeout } from '../../utils/sleep.js'
@@ -23,6 +25,10 @@ beforeEach(async () => {
 })
 
 afterEach(async () => {
+  // Proxy calls can finish before their trace and diagnostic writes.
+  await drainTraceCaptureForTests()
+  clearTraceCaptureStateForTests()
+  await diagnosticsService.drainForMigration()
   for (const key of Object.keys(process.env)) delete process.env[key]
   Object.assign(process.env, originalEnv)
   await rm(sandbox, { recursive: true, force: true })

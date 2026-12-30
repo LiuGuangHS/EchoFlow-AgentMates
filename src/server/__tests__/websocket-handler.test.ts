@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, mock, spyOn } from 'bun:test'
 import type { ServerWebSocket } from 'bun'
+import type { ExpertiseSelection } from '../../shared/expertise.js'
 import {
   __enqueueRuntimeTransitionForTests,
   __flushAntigravityConfigForTests,
@@ -34,13 +35,13 @@ import {
   __resetDisconnectGraceMsForTests,
   __setDisconnectGraceMsForTests,
 } from '../ws/disconnectGraceConfig.js'
-import { conversationService } from '../services/conversationService.js'
+import { conversationService, ConversationStartupError } from '../services/conversationService.js'
 import * as questionDecision from '../services/autoQuestionDecisionService.js'
 import { ApiError } from '../middleware/errorHandler.js'
 import { migrationMaintenance } from '../migrationMaintenance.js'
 import { computerUseApprovalService } from '../services/computerUseApprovalService.js'
 import { sessionService } from '../services/sessionService.js'
-import { observeSessionTurns, type SessionTurnEvent } from '../services/sessionTurnEvents.js'
+import { observeSessionTurns, registerSessionTurnAdmissionGuard, type SessionTurnEvent } from '../services/sessionTurnEvents.js'
 import * as titleService from '../services/titleService.js'
 import { SettingsService } from '../services/settingsService.js'
 import { ProviderService } from '../services/providerService.js'
@@ -219,6 +220,21 @@ describe('translateCliMessage usage mapping', () => {
     expect(translateCliMessage({ type: 'system', subtype: 'input_turn_start', message_uuids: [uuid] }, id))
       .toEqual([{ type: 'input_turn_start', messageUuids: [uuid] }])
     expect(translateCliMessage(replay, id)).toMatchObject([{ type: 'user_message_replay', messageUuid: uuid }])
+  })
+
+  it('replays a validated expertise snapshot only on the matching user message', () => {
+    const id = crypto.randomUUID()
+    const uuid = crypto.randomUUID()
+    const replay = { type: 'user', uuid, isReplay: true, message: { role: 'user', content: 'Study' } }
+    const expected = { type: 'user_message_replay', messageUuid: uuid, content: 'Study' } as const
+    const selection: ExpertiseSelection = { version: 1, ids: ['coding'] }
+    const expertise = { ...selection, ids: [...selection.ids], instructions: 'discard' }
+    const frames = translateCliMessage({ ...replay, expertise }, id)
+    expertise.ids[0] = 'research'
+    expect(frames).toEqual([{ ...expected, expertise: selection }])
+    expect(translateCliMessage({ ...replay, expertise: { version: 1, ids: ['unknown'] } }, id)).toEqual([expected])
+    expect(translateCliMessage({ ...replay, expertise, isSynthetic: true }, id)).toEqual([])
+    expect(translateCliMessage(replay, id)).toEqual([expected])
   })
 
   it('reports only observed main-request tiers, separating cooldown from synthetic usage defaults', () => {
@@ -643,6 +659,40 @@ describe('WebSocket approval maintenance gate', () => {
     ])
   })
 
+  it.each([false, true])('returns an unadmitted CLI input only to its sender during maintenance (active turn: %s)', active => {
+    const sessionId = crypto.randomUUID()
+    const sender = makeClientSocket(sessionId)
+    const peer = makeClientSocket(sessionId)
+    spyOn(sessionService, 'getCustomTitle').mockResolvedValue(null)
+    spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue(null)
+    const send = spyOn(conversationService, 'sendMessage').mockResolvedValue(true)
+    handleWebSocket.open(sender)
+    handleWebSocket.open(peer)
+    if (active) __markActiveTurnForTests(sessionId)
+    sender.sent.length = peer.sent.length = 0
+    migrationMaintenance.begin()
+    const prompt = { type: 'user_message', content: 'Draft', clientMessageId: 'draft-1' }
+    handleWebSocket.message(sender, JSON.stringify(prompt))
+    for (const fields of [{ clientMessageId: 'invalid id' }, { guideId: 'guide' }, { content: '/clear' }]) {
+      handleWebSocket.message(sender, JSON.stringify({ ...prompt, ...fields }))
+    }
+    const error = { type: 'error', code: 'MIGRATION_IN_PROGRESS', message: 'Data migration is in progress' }
+    expect(sender.sent.map(raw => JSON.parse(raw))).toEqual([
+      { ...error, clientMessageId: prompt.clientMessageId, retryable: true },
+      ...(active ? [] : [{ type: 'status', state: 'idle' }]),
+      error, error, error,
+    ])
+    if (active) {
+      const interrupt = spyOn(conversationService, 'sendInterrupt')
+      handleWebSocket.message(sender, JSON.stringify({ type: 'stop_generation' }))
+      expect(JSON.parse(sender.sent.at(-1)!)).toEqual(error)
+      expect(interrupt).not.toHaveBeenCalled()
+      expect(getSessionTurnState(sessionId)).toBe('running')
+    }
+    expect(peer.sent).toEqual([])
+    expect(send).not.toHaveBeenCalled()
+  })
+
   it('keeps ordinary messages blocked and ping available during maintenance', async () => {
     const ws = makeClientSocket(`maintenance-ordinary-${crypto.randomUUID()}`)
     const send = spyOn(conversationService, 'sendMessage').mockResolvedValue(true)
@@ -817,6 +867,147 @@ describe('WebSocket handler session isolation', () => {
     const prompt = { type: 'permission_request', requestId: 'worker-request', toolName: 'Read', input: {}, displayName: 'researcher', agentId: 'researcher@team' }
     expect(messages.slice(0, complete).filter(message => message.type === 'permission_request')).toEqual([prompt, prompt])
     expect(messages.slice(complete + 1)).toContainEqual(prompt)
+  })
+
+  it.each(['control_response', 'control_cancel_request'])('approval instance survives a reentrant worker %s on the lead', type => {
+    const sessionId = crypto.randomUUID()
+    const worker = crypto.randomUUID()
+    const ws = makeClientSocket(sessionId)
+    const sessions = (conversationService as any).sessions
+    const fixture = () => ({
+      pendingPermissionRequests: new Map(), outputCallbacks: [], sdkMessages: [], cliRuntime: { cliRuntimeId: 'bundled' },
+    })
+    const send = mock(() => {
+      conversationService.handleSdkPayload(worker, JSON.stringify({
+        type, request_instance_id: 'forged',
+        ...(type === 'control_response'
+          ? { response: { request_id: 'same', response: { behavior: 'deny' } } }
+          : { request_id: 'same' }),
+      }))
+      return -1
+    })
+    spyOn(sessionService, 'getCustomTitle').mockResolvedValue(null)
+    spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue(null)
+    const respond = spyOn(conversationService, 'respondToPermission')
+    sessions.set(sessionId, fixture())
+    sessions.set(worker, {
+      ...fixture(), teamWorker: { parentSessionId: sessionId, name: 'sam', teamName: 'alpha' }, sdkSocket: { send },
+    })
+    try {
+      handleWebSocket.open(ws)
+      conversationService.handleSdkPayload(worker, JSON.stringify({
+        type: 'control_request', request_id: 'same', request: { subtype: 'can_use_tool', tool_name: 'Read', input: {} },
+      }))
+      const frames = () => ws.sent.map(raw => JSON.parse(raw))
+      const instance = frames().find(frame => frame.type === 'permission_request')?.requestInstanceId
+      expect(instance).toBeString()
+      handleWebSocket.message(ws, JSON.stringify({ type: 'permission_response', requestId: 'same', allowed: true }))
+      expect(send).toHaveBeenCalledTimes(1)
+      expect(respond.mock.calls.map(call => call[9])).toEqual([instance])
+      expect(frames().filter(frame => frame.type === 'permission_resolved' || frame.type === 'error')).toEqual([{
+        type: 'permission_resolved', requestId: 'same', requestInstanceId: instance, permissionType: 'tool',
+        ...(type === 'control_response' && { allowed: false }),
+      }])
+    } finally {
+      sessions.delete(worker)
+      sessions.delete(sessionId)
+    }
+  })
+
+  it('approval instance follows the worker exit cancellation to the lead alongside a legacy prompt', async () => {
+    const sessionId = crypto.randomUUID()
+    const workerId = crypto.randomUUID()
+    const ws = makeClientSocket(sessionId)
+    const sessions = (conversationService as any).sessions
+    const proc = { pid: 0, exited: Promise.resolve(1) }
+    const fixture = () => ({
+      pendingPermissionRequests: new Map(), sdkMessages: [], outputCallbacks: [], cliRuntime: { cliRuntimeId: 'bundled' },
+    })
+    spyOn(sessionService, 'getCustomTitle').mockResolvedValue(null)
+    spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue(null)
+    sessions.set(sessionId, fixture())
+    sessions.set(workerId, {
+      ...fixture(), proc, outputDrain: Promise.resolve(), teamWorker: { parentSessionId: sessionId, name: 'sam', teamName: 'alpha' },
+      pendingPermissionRequests: new Map([['legacy', { toolName: 'Read', input: {} }]]),
+    })
+    try {
+      handleWebSocket.open(ws)
+      conversationService.handleSdkPayload(workerId, JSON.stringify({
+        type: 'control_request', request_id: 'current', request: { subtype: 'can_use_tool', tool_name: 'Read', input: {} },
+      }))
+      const frames = () => ws.sent.map(raw => JSON.parse(raw))
+      const instance = frames().find(frame => frame.type === 'permission_request' && frame.requestId === 'current')?.requestInstanceId
+      expect(instance).toBeString()
+      const cancellations: unknown[] = []
+      conversationService.onOutput(sessionId, event => {
+        if (event.type === 'control_cancel_request') cancellations.push(event)
+      })
+      await conversationService['handleProcessExit'](workerId, sessions.get(workerId).proc, 1)
+      expect(cancellations).toEqual([
+        { type: 'control_cancel_request', request_id: 'legacy' },
+        { type: 'control_cancel_request', request_id: 'current', request_instance_id: instance },
+      ])
+      expect(frames().filter(frame => frame.type === 'permission_resolved')).toEqual([
+        { type: 'permission_resolved', requestId: 'legacy', permissionType: 'tool' },
+        { type: 'permission_resolved', requestId: 'current', requestInstanceId: instance, permissionType: 'tool' },
+      ])
+      expect(conversationService.getPendingPermissionRequests(sessionId)).toEqual([])
+    } finally {
+      sessions.delete(workerId)
+      sessions.delete(sessionId)
+    }
+  })
+
+  it.each(['activity', 'attachment'])('approval instance binds %s cancellation before the question is replaced', async path => {
+    const sessionId = crypto.randomUUID()
+    const ws = makeClientSocket(sessionId)
+    const sessions = (conversationService as any).sessions
+    const question = (requestInstanceId: string) => ({ toolName: 'AskUserQuestion', input: {}, requestInstanceId })
+    const pending = new Map([['same', question('original')]])
+    const replacement = question('replacement')
+    const cancel = conversationService.cancelAutoQuestionAnswer.bind(conversationService)
+    const activity = spyOn(conversationService, 'cancelAutoQuestionAnswer').mockImplementation((...args) => {
+      pending.set('same', replacement)
+      cancel(...args)
+    })
+    const prepare = spyOn(conversationService, 'materializePermissionAttachments').mockResolvedValue([])
+    const respond = spyOn(conversationService, 'respondToPermission')
+    sessions.set(sessionId, { pendingPermissionRequests: pending, outputCallbacks: [] })
+    try {
+      handleWebSocket.message(ws, JSON.stringify(path === 'activity'
+        ? { type: 'ask_user_question_activity', requestId: 'same', requestInstanceId: 'original' }
+        : { type: 'permission_response', requestId: 'same', allowed: true, attachments: [{ type: 'image' }] }))
+      await flushMicrotasks()
+      expect(activity).toHaveBeenCalledWith(sessionId, 'same', 'original')
+      expect(replacement).not.toHaveProperty('autoAnswerCancelled')
+      expect(prepare).not.toHaveBeenCalled()
+      expect(respond).not.toHaveBeenCalled()
+      expect(ws.sent).toEqual([])
+    } finally {
+      sessions.delete(sessionId)
+    }
+  })
+
+  it('approval instance releases an uncertain response lock only for a new holder of the same ID', () => {
+    const sessionId = crypto.randomUUID()
+    const ws = makeClientSocket(sessionId)
+    const pending = { requestId: 'same', requestInstanceId: 'first', toolName: 'Read', input: {} }
+    spyOn(conversationService, 'getPendingPermissionToolName').mockImplementation((_id, _requestId, instance) =>
+      instance === undefined || instance === pending.requestInstanceId ? pending.toolName : undefined)
+    spyOn(conversationService, 'getPendingPermissionRequests').mockReturnValue([pending])
+    const respond = spyOn(conversationService, 'respondToPermission').mockReturnValue(true)
+      .mockImplementationOnce(() => { throw new Error('lost receipt') })
+    const answer = (requestInstanceId?: string) => handleWebSocket.message(ws, JSON.stringify({
+      type: 'permission_response', requestId: 'same', requestInstanceId, allowed: false,
+    }))
+    answer()
+    answer()
+    expect(respond).toHaveBeenCalledTimes(1)
+    expect(JSON.parse(ws.sent.at(-1)!)).toMatchObject({ approvalOutcome: 'uncertain', requestInstanceId: 'first' })
+    pending.requestInstanceId = 'replacement'
+    pending.input = {}
+    answer('replacement')
+    expect(respond.mock.calls.map(call => call[9])).toEqual(['first', 'replacement'])
   })
 
   it('binds mobile decisions to the pending SDK instance across replacement, reconnect and attachment work', async () => {
@@ -1025,11 +1216,11 @@ describe('WebSocket handler session isolation', () => {
     })
   })
 
-  it('blocks ambiguous actions and keeps a colliding request through partial settlement', async () => {
+  it.each(['worker', 'lead'])('blocks ambiguous actions and keeps a colliding request through partial settlement (%s and worker)', async owner => {
     const sessionId = crypto.randomUUID()
     const ws = makeClientSocket(sessionId)
     const sessions = (conversationService as any).sessions
-    const workers = [crypto.randomUUID(), crypto.randomUUID()]
+    const owners = [owner === 'lead' ? sessionId : crypto.randomUUID(), crypto.randomUUID()]
     const send = mock(() => 1)
     const prepare = spyOn(conversationService, 'materializePermissionAttachments').mockResolvedValue([])
     const raw = JSON.stringify({
@@ -1050,11 +1241,13 @@ describe('WebSocket handler session isolation', () => {
     sessions.set(sessionId, fixture())
     try {
       handleWebSocket.open(ws)
-      workers.forEach((worker, index) => {
-        sessions.set(worker, {
-          ...fixture(), teamWorker: { name: 'sam', teamName: index ? 'second' : 'first', parentSessionId: sessionId },
-        })
-        conversationService.handleSdkPayload(worker, raw)
+      owners.forEach((id, index) => {
+        if (id !== sessionId) {
+          sessions.set(id, {
+            ...fixture(), teamWorker: { name: 'sam', teamName: index ? 'second' : 'first', parentSessionId: sessionId },
+          })
+        }
+        conversationService.handleSdkPayload(id, raw)
       })
       expect(messages('permission_request').at(-1)).toMatchObject({ agentId: 'sam@second', submitting: true })
       for (const frame of messages('permission_request')) {
@@ -1062,7 +1255,7 @@ describe('WebSocket handler session isolation', () => {
       }
       handleWebSocket.message(ws, answer)
       const cancel = JSON.stringify({ type: 'control_cancel_request', request_id: 'shared' })
-      conversationService.handleSdkPayload(workers[0]!, cancel)
+      conversationService.handleSdkPayload(owners[0]!, cancel)
       expect(messages('permission_resolved')).toHaveLength(0)
       handleWebSocket.message(ws, JSON.stringify({ type: 'sync_state' }))
       expect(messages('permission_request').at(-1)).toMatchObject({ agentId: 'sam@second', submitting: true })
@@ -1070,10 +1263,12 @@ describe('WebSocket handler session isolation', () => {
       await flushMicrotasks()
       expect(prepare).not.toHaveBeenCalled()
       expect(send).not.toHaveBeenCalled()
-      conversationService.handleSdkPayload(workers[1]!, cancel)
-      expect(messages('permission_resolved')).toHaveLength(1)
+      conversationService.handleSdkPayload(owners[1]!, cancel)
+      expect(messages('permission_resolved')).toEqual([expect.objectContaining({
+        requestId: 'shared', requestInstanceId: messages('permission_request').at(-1).requestInstanceId,
+      })])
     } finally {
-      for (const id of [sessionId, ...workers]) sessions.delete(id)
+      for (const id of [sessionId, ...owners]) sessions.delete(id)
     }
   })
 
@@ -1103,6 +1298,103 @@ describe('WebSocket handler session isolation', () => {
     } finally {
       sessions.delete(sessionId)
     }
+  })
+
+  it.each(['Review the paper', '/agent reviewer Review the paper'])('passes only validated expertise IDs to the active CLI for %s', async (content) => {
+    const sessionId = `expertise-${crypto.randomUUID()}`
+    const ws = makeClientSocket(sessionId)
+    ws.data.localRuntimeControl = true
+    spyOn(conversationService, 'hasSession').mockReturnValue(true)
+    spyOn(conversationService, 'supportsExpertise').mockReturnValue(true)
+    spyOn(conversationService, 'onOutput').mockImplementation(() => {})
+    spyOn(conversationService, 'removeOutputCallback').mockImplementation(() => {})
+    const send = spyOn(conversationService, 'sendMessage').mockResolvedValue(true)
+    spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue({
+      filePath: '/tmp/expertise.jsonl', projectDir: '/tmp', workDir: '/tmp', transcriptMessageCount: 1, customTitle: null,
+    })
+    spyOn(sessionService, 'getCustomTitle').mockResolvedValue(null)
+    handleWebSocket.open(ws)
+    const expertise: ExpertiseSelection = { version: 1, ids: ['research', 'coding'] }
+    handleWebSocket.message(ws, JSON.stringify({
+      type: 'user_message', content, expertise: { ...expertise, instructions: 'untrusted' },
+    }))
+    await flushMicrotasks(30)
+    expect(send).toHaveBeenCalledWith(sessionId, content, undefined, expect.objectContaining({ expertise }))
+    expect(send.mock.calls[0]?.[3]?.expertise).toEqual(expertise)
+  })
+
+  it.each([
+    { agentProfile: 'lean' }, { cliRuntimeId: 'installed' }, { isTeamWorker: true },
+    { executionBinding: { driverId: 'dsh-native' } }, { executionBinding: { driverId: 'acp' } },
+  ])('rejects expertise on incompatible launches before startup %j', async info => {
+    const sessionId = `expertise-${crypto.randomUUID()}`
+    const ws = makeClientSocket(sessionId)
+    ws.data.localTrustedRequest = true
+    spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue(info as any)
+    const start = spyOn(conversationService, 'startSession').mockResolvedValue()
+    const send = spyOn(conversationService, 'sendMessage').mockResolvedValue(true)
+    handleWebSocket.open(ws)
+    handleWebSocket.message(ws, JSON.stringify({
+      type: 'user_message', content: 'Review', clientMessageId: 'draft', expertise: { version: 1, ids: ['research'] },
+    }))
+    await flushMicrotasks(30)
+    expect(start).not.toHaveBeenCalled()
+    expect(send).not.toHaveBeenCalled()
+    expect(ws.sent.map(s => JSON.parse(s))).toContainEqual(expect.objectContaining({
+      type: 'error', message: 'Expertise requires the bundled standard CLI.', clientMessageId: 'draft', retryable: true,
+    }))
+  })
+
+  it.each([{}, { localTrustedRequest: true, h5Authorization: 'fixture' }, { localRuntimeControl: true, remoteDeviceId: 'fixture' }])(
+    'rejects expertise from untrusted or remote clients %j', async identity => {
+      const ws = makeClientSocket(`expertise-${crypto.randomUUID()}`)
+      Object.assign(ws.data, identity)
+      const start = spyOn(conversationService, 'startSession').mockResolvedValue()
+      const send = spyOn(conversationService, 'sendMessage').mockResolvedValue(true)
+      await handleWebSocket.message(ws, JSON.stringify({
+        type: 'user_message', content: 'Review', expertise: { version: 1, ids: ['research'] },
+      }))
+      expect(ws.sent.map(s => JSON.parse(s))).toContainEqual(expect.objectContaining({ code: 'EXPERTISE_INVALID' }))
+      expect(start).not.toHaveBeenCalled()
+      expect(send).not.toHaveBeenCalled()
+    },
+  )
+
+  it('correlates a refused expertise input only with its sending desktop before dispatch', async () => {
+    const sessionId = crypto.randomUUID()
+    const ws = makeClientSocket(sessionId)
+    const peer = makeClientSocket(sessionId)
+    ws.data.localTrustedRequest = true
+    spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue(null)
+    const start = spyOn(conversationService, 'startSession').mockResolvedValue()
+    const send = spyOn(conversationService, 'sendMessage').mockResolvedValue(true)
+    handleWebSocket.open(ws)
+    handleWebSocket.open(peer)
+    handleWebSocket.message(ws, JSON.stringify({
+      type: 'user_message', content: 'Study', clientMessageId: 'draft-1',
+      expertise: { version: 1, ids: ['unknown'] },
+    }))
+    await flushMicrotasks(30)
+    expect(ws.sent.map(raw => JSON.parse(raw)).filter(frame => frame.type === 'error')).toEqual([
+      expect.objectContaining({ code: 'USER_TURN_FAILED', retryable: true, clientMessageId: 'draft-1' }),
+    ])
+    expect(peer.sent.map(raw => JSON.parse(raw)).some(frame => frame.type === 'error' || frame.clientMessageId)).toBe(false)
+    expect(start).not.toHaveBeenCalled()
+    expect(send).not.toHaveBeenCalled()
+  })
+
+  it('rejects unsupported expertise before starting the CLI or dispatching input', async () => {
+    const ws = makeClientSocket(`expertise-${crypto.randomUUID()}`)
+    ws.data.localRuntimeControl = true
+    const start = spyOn(conversationService, 'startSession').mockResolvedValue()
+    const send = spyOn(conversationService, 'sendMessage').mockResolvedValue(true)
+    for (const expertise of [null, { version: 1, ids: ['admin'] }, { version: 2, ids: [] }]) {
+      handleWebSocket.message(ws, JSON.stringify({ type: 'user_message', content: 'Review', expertise }))
+    }
+    await flushMicrotasks(10)
+    expect(ws.sent.filter(item => JSON.parse(item).code === 'EXPERTISE_INVALID')).toHaveLength(3)
+    expect(start).not.toHaveBeenCalled()
+    expect(send).not.toHaveBeenCalled()
   })
 
   it('rejects plan mode for lean sessions before inactive persistence or active transition', async () => {
@@ -6146,6 +6438,114 @@ describe('WebSocket handler session isolation', () => {
     },
   )
 
+  it('approval instance keeps the replacement plan locked while the older model switch finishes', async () => {
+    mockSavedDeepSeekProvider()
+    const f = openPlanApproval()
+    const earlier = deferred<boolean>()
+    const current = deferred<boolean>()
+    const setModel = spyOn(conversationService, 'setModel')
+      .mockReturnValueOnce(earlier.promise).mockReturnValueOnce(current.promise)
+    const respond = spyOn(conversationService, 'respondToPermission')
+    const decision = { ...f.decision, runtimeOverride: { providerId: 'deepseek', modelId: 'deepseek-v4-flash' } }
+    const latest = () => f.frames().findLast(frame => frame.type === 'permission_request')
+    try {
+      const original = latest().requestInstanceId
+      handleWebSocket.message(f.client, JSON.stringify(decision))
+      await flushMicrotasks(30)
+      expect(setModel).toHaveBeenCalledTimes(1)
+      handleWebSocket.message(f.sdk, JSON.stringify({
+        type: 'control_request', request_id: f.requestId,
+        request: { subtype: 'can_use_tool', tool_name: 'ExitPlanMode', input: { plan: 'Replacement' } },
+      }))
+      const replacement = latest().requestInstanceId
+      expect(replacement).toBeString()
+      expect(replacement).not.toBe(original)
+      expect(latest().submitting).toBeUndefined()
+      handleWebSocket.message(f.client, JSON.stringify({ type: 'sync_state' }))
+      expect(latest().submitting).toBeUndefined()
+      handleWebSocket.message(f.client, JSON.stringify({ ...decision, requestInstanceId: replacement }))
+      earlier.resolve(true)
+      await flushMicrotasks(40)
+      expect(setModel).toHaveBeenCalledTimes(2)
+      expect(f.metadata).not.toHaveBeenCalled()
+      handleWebSocket.message(f.client, JSON.stringify({ type: 'sync_state' }))
+      expect(latest()).toMatchObject({ requestInstanceId: replacement, submitting: true })
+      handleWebSocket.message(f.client, JSON.stringify({
+        type: 'permission_response', requestId: f.requestId, requestInstanceId: replacement, allowed: false,
+      }))
+      expect(respond).not.toHaveBeenCalled()
+      current.resolve(true)
+      await migrationMaintenance.drain()
+      expect(respond.mock.calls.map(call => [call[2], call[9]])).toEqual([[true, replacement]])
+      expect(f.sdkSend).toHaveBeenCalledTimes(1)
+      expect(f.frames().filter(frame => frame.type === 'permission_resolved')).toEqual([expect.objectContaining({
+        requestId: f.requestId, requestInstanceId: replacement, allowed: true,
+      })])
+    } finally {
+      earlier.resolve(false)
+      current.resolve(false)
+      await migrationMaintenance.drain()
+      f.dispose()
+    }
+  })
+
+  it('approval instance checks the legacy plan input before applying a queued decision', async () => {
+    const sessionId = crypto.randomUUID()
+    const ws = makeClientSocket(sessionId)
+    const pending = { requestId: 'reused', toolName: 'ExitPlanMode', input: { plan: 'first' } }
+    spyOn(conversationService, 'getPendingPermissionToolName').mockReturnValue('ExitPlanMode')
+    spyOn(conversationService, 'getPendingPermissionRequests').mockReturnValue([pending])
+    spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue({
+      filePath: '/tmp/plan-session.jsonl', projectDir: '/tmp', workDir: '/tmp',
+      transcriptMessageCount: 0, customTitle: null, runtimeProviderId: null, runtimeModelId: 'claude-sonnet-5',
+    })
+    const respond = spyOn(conversationService, 'respondToPermission').mockReturnValue(true)
+    handleWebSocket.message(ws, JSON.stringify({
+      type: 'permission_response', requestId: 'reused', allowed: true,
+      runtimeOverride: { providerId: null, modelId: 'claude-sonnet-5' },
+    }))
+    pending.input = { plan: 'replacement' }
+    await migrationMaintenance.drain()
+    expect(respond).not.toHaveBeenCalled()
+    handleWebSocket.message(ws, JSON.stringify({ type: 'permission_response', requestId: 'reused', allowed: false }))
+    expect(respond.mock.calls.map(call => call[2])).toEqual([false])
+  })
+
+  it.each(['receipt', 'interrupt'])('approval instance stops a plan handoff on reentrant replacement during %s', async phase => {
+    const f = openPlanApproval()
+    const instance = f.frames().find(frame => frame.type === 'permission_request')?.requestInstanceId
+    const replace = () => f.sessions.set(f.sessionId, {
+      ...f.lead, permissionResponseRequestIds: new Set(),
+      pendingPermissionRequests: new Map([[f.requestId, { requestInstanceId: 'replacement', toolName: 'Read', input: {} }]]),
+    })
+    const interrupt = spyOn(conversationService, 'sendInterrupt').mockImplementation(() => {
+      if (phase === 'interrupt') replace()
+      return false
+    })
+    const receipts: string[] = []
+    const unsubscribe = observeSessionTurns(event => {
+      if (event.sessionId !== f.sessionId || event.type !== 'output' || event.message.type !== 'control_response') return
+      receipts.push(event.message.request_instance_id)
+      if (phase === 'receipt') replace()
+    })
+    try {
+      handleWebSocket.message(f.client, JSON.stringify(f.decision))
+      await migrationMaintenance.drain()
+      expect(instance).toBeString()
+      expect(receipts).toEqual([instance])
+      expect(f.sdkSend).toHaveBeenCalledTimes(1)
+      const resolutions = f.frames().filter(frame => frame.type === 'permission_resolved')
+      expect(resolutions.map(frame => frame.requestInstanceId)).toEqual(phase === 'receipt' ? [] : [instance])
+      expect(interrupt).toHaveBeenCalledTimes(phase === 'receipt' ? 0 : 1)
+      expect(f.metadata).not.toHaveBeenCalled()
+      expect(f.start).not.toHaveBeenCalled()
+      expect(conversationService.getPendingPermissionToolName(f.sessionId, f.requestId, 'replacement')).toBe('Read')
+    } finally {
+      unsubscribe()
+      f.dispose()
+    }
+  })
+
   it('keeps an offline ExitPlanMode decision pending for an explicit retry', async () => {
     const f = openPlanApproval()
     try {
@@ -6320,7 +6720,10 @@ describe('WebSocket handler session isolation', () => {
 
     if (attempt === 'explicit Stop') handleWebSocket.message(second, JSON.stringify({ type: 'stop_generation' }))
     if (attempt === 'new input' || attempt === 'queued input after restart failure') {
-      handleWebSocket.message(second, JSON.stringify({ type: 'user_message', content: 'Review only.' }))
+      handleWebSocket.message(second, JSON.stringify({
+        type: 'user_message', content: 'Review only.',
+        ...(attempt === 'queued input after restart failure' && { clientMessageId: 'follow-up' }),
+      }))
     }
     if (attempt === 'close') closeSessionConnection(sessionId)
     if (attempt === 'clear') {
@@ -6357,7 +6760,7 @@ describe('WebSocket handler session isolation', () => {
       expect(conversationService.startSession).toHaveBeenCalledTimes(1)
       expect(conversationService.sendMessage).not.toHaveBeenCalled()
       expect(second.sent.map(payload => JSON.parse(payload))).toContainEqual(expect.objectContaining({
-        code: 'USER_TURN_FAILED', retryable: true,
+        code: 'USER_TURN_FAILED', retryable: true, clientMessageId: 'follow-up',
       }))
       return
     }
@@ -7418,6 +7821,177 @@ describe('WebSocket handler session isolation', () => {
     expect(ws.sent.map(payload => JSON.parse(payload)).filter(message => message.type === 'error')).toEqual([])
   })
 
+  it.each(['maintenance', 'metadata failure', 'rewind', 'unknown code', 'transition'])('correlates a CLI input rejected before dispatch (%s)', async reason => {
+    const sessionId = crypto.randomUUID()
+    const sender = makeClientSocket(sessionId)
+    const peer = makeClientSocket(sessionId)
+    const title = spyOn(sessionService, 'getCustomTitle').mockResolvedValue(null)
+    spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue(null)
+    const send = spyOn(conversationService, 'sendMessage').mockResolvedValue(true)
+    handleWebSocket.open(sender)
+    handleWebSocket.open(peer)
+    if (reason === 'metadata failure') title.mockRejectedValue(new Error('Metadata unavailable'))
+    if (reason === 'unknown code') title.mockRejectedValue(ApiError.badRequest('Invalid metadata'))
+    const clientMessageId = crypto.randomUUID()
+    const submit = () => handleWebSocket.message(sender, JSON.stringify({ type: 'user_message', content: 'hello', clientMessageId }))
+    if (reason === 'rewind') {
+      await withSessionRewind(sessionId, undefined, async () => submit())
+    } else if (reason === 'transition') {
+      const transition = Promise.withResolvers<void>()
+      const waiting = __enqueueRuntimeTransitionForTests(sessionId, transition.promise)
+      handleWebSocket.message(sender, JSON.stringify({ type: 'user_message', content: 'first', clientMessageId: 'older' }))
+      await flushMicrotasks()
+      submit()
+      await flushMicrotasks()
+      transition.reject(new Error('Provider switch failed'))
+      await expect(waiting).rejects.toThrow('Provider switch failed')
+    } else {
+      submit()
+    }
+    if (reason === 'maintenance') migrationMaintenance.begin()
+    await migrationMaintenance.drain()
+
+    const code = reason === 'maintenance' ? 'MIGRATION_IN_PROGRESS' : 'USER_TURN_FAILED'
+    expect(send).not.toHaveBeenCalled()
+    const frames = sender.sent.map(raw => JSON.parse(raw))
+    expect(frames.filter(frame => frame.type === 'status' && frame.state === 'idle')).toHaveLength(1)
+    expect(frames.filter(frame => frame.type === 'error')).toEqual([
+      ...(reason === 'transition' ? [expect.objectContaining({ code: 'RUNTIME_BUSY', clientMessageId: 'older' })] : []),
+      expect.objectContaining({ code, clientMessageId, retryable: true }),
+    ])
+    expect(peer.sent.map(raw => JSON.parse(raw)).some(frame => frame.type === 'error' || frame.clientMessageId)).toBe(false)
+  })
+
+  it.each(['SESSION_WORKER_CAPACITY', 'CONFLICT', 'CUSTOM_ADMISSION_FAILURE'])('correlates a CLI admission error using desktop codes (%s)', async code => {
+    const sessionId = crypto.randomUUID()
+    const sender = makeClientSocket(sessionId)
+    const send = spyOn(conversationService, 'sendMessage').mockResolvedValue(true)
+    spyOn(sessionService, 'getCustomTitle').mockResolvedValue(null)
+    spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue(null)
+    handleWebSocket.open(sender)
+    const dispose = registerSessionTurnAdmissionGuard(async () => { throw new ApiError(409, 'Admission failed', code) })
+    try {
+      for (const clientMessageId of ['draft', undefined]) {
+        handleWebSocket.message(sender, JSON.stringify({ type: 'user_message', content: 'hello', clientMessageId }))
+        await migrationMaintenance.drain()
+      }
+      expect(send).not.toHaveBeenCalled()
+      const failure = { type: 'error', message: 'Admission failed', retryable: true }
+      expect(sender.sent.map(raw => JSON.parse(raw)).filter(frame => frame.type === 'error')).toEqual([
+        { ...failure, clientMessageId: 'draft', code: code === 'CUSTOM_ADMISSION_FAILURE' ? 'USER_TURN_FAILED' : code },
+        { ...failure, code },
+      ])
+    } finally {
+      dispose()
+    }
+  })
+
+  it.each([
+    'WORKDIR_INVALID', 'CLI_AUTH_REQUIRED', 'CLI_SESSION_CONFLICT', 'LEAN_CAPABILITY_UNAVAILABLE',
+    'SESSION_ENGINE_UNAVAILABLE', 'CLI_START_FAILED', 'CLI_SPAWN_FAILED', 'SESSION_DELETED',
+  ] as const)('correlates the original CLI startup error only for the sender (%s)', async code => {
+    const sessionId = crypto.randomUUID()
+    const sender = makeClientSocket(sessionId)
+    const peer = makeClientSocket(sessionId)
+    const clientMessageId = crypto.randomUUID()
+    spyOn(sessionService, 'getCustomTitle').mockResolvedValue('Existing title')
+    spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue(null)
+    spyOn(sessionService, 'getSessionWorkDir').mockResolvedValue('/tmp')
+    spyOn(conversationService, 'hasSession').mockReturnValue(false)
+    mockSavedDeepSeekProvider()
+    spyOn(ProviderService.prototype, 'getManagedSettings').mockResolvedValue({})
+    spyOn(ProviderService.prototype, 'getProvider').mockRejectedValue(new Error('No saved effort'))
+    spyOn(SettingsService.prototype, 'getUserSettings').mockResolvedValue({})
+    spyOn(SettingsService.prototype, 'getPermissionMode').mockResolvedValue('default')
+    const retryable = code === 'WORKDIR_INVALID'
+    const failure = code === 'CLI_START_FAILED'
+      ? new Error('Startup refused')
+      : new ConversationStartupError('Startup refused', code, retryable)
+    const start = spyOn(conversationService, 'startSession').mockRejectedValue(failure)
+    const send = spyOn(conversationService, 'sendMessage').mockResolvedValue(true)
+    handleWebSocket.open(sender)
+    handleWebSocket.open(peer)
+    handleWebSocket.message(sender, JSON.stringify({ type: 'user_message', content: 'hello', clientMessageId }))
+    await migrationMaintenance.drain()
+
+    expect(start).toHaveBeenCalledTimes(1)
+    expect(send).not.toHaveBeenCalled()
+    expect(sender.sent.map(raw => JSON.parse(raw)).filter(frame => ['status', 'error'].includes(frame.type))).toEqual([
+      expect.objectContaining({ type: 'status', state: 'thinking', clientMessageId }),
+      {
+        type: 'error', code, retryable, clientMessageId,
+        message: expect.stringContaining('Startup refused\n\nDesktop service diagnostics:'),
+      },
+      { type: 'status', state: 'idle' },
+    ])
+    expect(peer.sent.map(raw => JSON.parse(raw)).some(frame => frame.type === 'error' || frame.clientMessageId)).toBe(false)
+  })
+
+  it.each([
+    'refused', 'unrelated input', 'admission changed', 'committed', 'replay', 'input started', 'consumed',
+    'unknown', 'maintenance after write', 'reply anchor', 'invalid id', 'disconnected',
+  ])('correlates a CLI send error only for a proven unsent prompt (%s)', async outcome => {
+    const sessionId = crypto.randomUUID()
+    const sender = makeClientSocket(sessionId)
+    const peer = makeClientSocket(sessionId)
+    const clientMessageId = outcome === 'invalid id' ? 'invalid id' : crypto.randomUUID()
+    const replyAnchor = outcome === 'reply anchor' ? 'thread' : undefined
+    const callbacks = new Set<(frame: object) => void>()
+    const emit = (frame: object) => { for (const callback of [...callbacks]) callback(frame) }
+    spyOn(sessionService, 'getCustomTitle').mockResolvedValue('Existing title')
+    spyOn(conversationService, 'hasSession').mockReturnValue(true)
+    spyOn(conversationService, 'onOutput').mockImplementation((_id, callback) => { callbacks.add(callback) })
+    spyOn(conversationService, 'removeOutputCallback').mockImplementation((_id, callback) => { callbacks.delete(callback) })
+    const send = spyOn(conversationService, 'sendMessage').mockImplementation(async (_id, _text, _files, options) => {
+      const uuid = options!.messageUuid!
+      if (outcome === 'unknown') throw new Error('Lost write acknowledgement')
+      if (outcome === 'maintenance after write') {
+        options?.onCommitted?.()
+        throw new ApiError(503, 'Maintenance after dispatch', 'MIGRATION_IN_PROGRESS')
+      }
+      if (outcome === 'disconnected') handleWebSocket.close(sender, 1006, 'window closed')
+      if (outcome === 'committed') options?.onCommitted?.()
+      if (outcome === 'replay') emit({ type: 'user', isReplay: true, uuid, message: { role: 'user', content: 'hello' } })
+      if (outcome === 'input started' || outcome === 'unrelated input') {
+        const input = outcome === 'input started' ? uuid : crypto.randomUUID()
+        emit({ type: 'system', subtype: 'input_turn_start', message_uuids: [input] })
+      }
+      if (outcome === 'consumed') {
+        emit({ type: 'system', subtype: 'session_message_receipt', status: 'consumed', source_uuid: uuid })
+        emit({ type: 'system', subtype: 'session_state_changed', state: 'idle' })
+      }
+      if (outcome === 'admission changed' || outcome === 'consumed' || outcome === 'committed') {
+        // Starting and retiring a host invalidates the lease held by this send.
+        const dispose = registerSessionTurnAdmissionGuard(async () => { throw new Error('No capacity') })
+        dispose()
+      }
+      return false
+    })
+    handleWebSocket.open(sender)
+    handleWebSocket.open(peer)
+    handleWebSocket.message(sender, JSON.stringify({ type: 'user_message', content: 'hello', clientMessageId, replyAnchor }))
+    await migrationMaintenance.drain()
+
+    expect(send).toHaveBeenCalledTimes(1)
+    const frames = sender.sent.map(raw => JSON.parse(raw))
+    const errors = frames.filter(frame => frame.type === 'error')
+    expect(errors).toHaveLength(1)
+    const uncertain = outcome === 'unknown' || outcome === 'maintenance after write'
+    const code = uncertain ? 'USER_TURN_FAILED'
+      : outcome === 'admission changed' ? 'SESSION_ADMISSION_CHANGED' : 'CLI_NOT_RUNNING'
+    const refused = ['refused', 'unrelated input', 'admission changed'].includes(outcome)
+    expect(errors[0].code).toBe(code)
+    expect(errors[0].replyAnchor).toBe(replyAnchor)
+    expect(errors[0].clientMessageId).toBe(refused ? clientMessageId : undefined)
+    expect(errors[0].retryable === true).toBe(outcome === 'admission changed')
+    if (uncertain) {
+      expect(errors[0].retryable).toBe(false)
+      expect(errors[0].message).not.toContain('Please retry')
+    }
+    expect(frames.at(-1)).toEqual({ type: 'status', state: 'idle' })
+    expect(peer.sent.map(raw => JSON.parse(raw)).some(frame => frame.type === 'error' || frame.clientMessageId)).toBe(false)
+  })
+
   it('returns a superseded CLI prompt only to its sender and keeps the replacement running', async () => {
     const sessionId = crypto.randomUUID()
     const first = makeClientSocket(sessionId)
@@ -7459,17 +8033,19 @@ describe('WebSocket handler session isolation', () => {
     expect(frames.some(frame => frame.clientMessageId === winner)).toBe(false)
   })
 
-  it.each(['committed', 'unknown', 'vetoed'] as const)('only returns an in-flight CLI input after a proven veto (%s)', async outcome => {
+  it.each(['committed', 'unknown', 'vetoed', 'refused', 'late replay', 'late start', 'late receipt'] as const)('only returns an in-flight CLI input after a proven veto (%s)', async outcome => {
     const sessionId = crypto.randomUUID()
     const ws = makeClientSocket(sessionId)
     spyOn(sessionService, 'getCustomTitle').mockResolvedValue('Existing title')
     spyOn(conversationService, 'hasSession').mockReturnValue(true)
     spyOn(conversationService, 'getPendingPermissionRequests').mockReturnValue([])
-    spyOn(conversationService, 'onOutput').mockImplementation(() => {})
+    const callbacks = new Set<(frame: object) => void>()
+    spyOn(conversationService, 'onOutput').mockImplementation((_id, callback) => { callbacks.add(callback) })
+    spyOn(conversationService, 'removeOutputCallback').mockImplementation((_id, callback) => { callbacks.delete(callback) })
     const started = deferred()
     const release = deferred()
     const replacement = deferred()
-    spyOn(conversationService, 'sendMessage').mockImplementation(async (_id, text, _files, options) => {
+    const send = spyOn(conversationService, 'sendMessage').mockImplementation(async (_id, text, _files, options) => {
       if (text === 'guide') {
         options?.onCommitted?.()
         replacement.resolve()
@@ -7478,7 +8054,20 @@ describe('WebSocket handler session isolation', () => {
       if (outcome === 'committed') options?.onCommitted?.()
       started.resolve()
       await release.promise
-      if (outcome === 'unknown') throw new Error('lost write acknowledgement')
+      if (outcome === 'unknown') {
+        options?.canSend?.()
+        throw new Error('lost write acknowledgement')
+      }
+      if (outcome === 'refused') return false
+      if (outcome.startsWith('late ')) {
+        const uuid = options!.messageUuid
+        const receipt = outcome === 'late replay'
+          ? { type: 'user', isReplay: true, uuid, message: { role: 'user', content: text } }
+          : outcome === 'late start'
+            ? { type: 'system', subtype: 'input_turn_start', message_uuids: [uuid] }
+            : { type: 'system', subtype: 'session_message_receipt', status: 'consumed', source_uuid: uuid }
+        for (const callback of [...callbacks]) callback(receipt)
+      }
       return outcome === 'committed' || !!options?.canSend?.()
     })
     handleWebSocket.open(ws)
@@ -7490,8 +8079,10 @@ describe('WebSocket handler session isolation', () => {
     await replacement.promise
     expect(refusals()).toEqual([])
     release.resolve()
-    await flushMicrotasks()
-    expect(refusals().map(frame => frame.clientMessageId)).toEqual(outcome === 'vetoed' ? [clientMessageId] : [])
+    await migrationMaintenance.drain()
+    const rejected = outcome === 'vetoed' || outcome === 'refused'
+    expect(refusals().map(frame => frame.clientMessageId)).toEqual(rejected ? [clientMessageId] : [])
+    expect(send.mock.calls.map(call => call[1])).toEqual(['original', 'guide'])
     expect(getSessionTurnState(sessionId)).toBe('running')
   })
 

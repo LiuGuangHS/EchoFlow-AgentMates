@@ -35,6 +35,7 @@ import type {
 } from '../api/review'
 
 import type { WorkspaceReviewSource } from '../lib/workspace/types'
+import { useWorkspaceChatContextStore } from './workspaceChatContextStore'
 
 import { translate } from '../i18n'
 
@@ -120,12 +121,33 @@ function deferred<T>() {
 }
 
 beforeEach(() => {
+  useWorkspaceChatContextStore.setState(useWorkspaceChatContextStore.getInitialState(), true)
   useWorkspaceReviewStore.setState({ byKey: {} })
   for (const mock of Object.values(reviewApi)) mock.mockReset()
   for (const mock of Object.values(sessionsApi)) mock.mockReset()
 })
 
 describe('source routing', () => {
+  it('invalidates only review comments from rewound turns, preserving their submitted quotes', () => {
+    const context = useWorkspaceChatContextStore.getState()
+    for (const userMessageIndex of [0, 1]) {
+      context.addReference(SESSION, {
+        kind: 'code-comment', path: 'a.ts', name: 'a.ts',
+        source: { kind: 'turn', turnKey: 'turn', userMessageIndex },
+        snapshot: 'recorded', diffSide: 'new', hunkId: 'h0',
+        lineStart: 4, lineEnd: 4, note: 'review', quote: 'return value',
+      })
+    }
+    context.submitReferences(SESSION, useWorkspaceChatContextStore.getState().referencesBySession[SESSION]!, { deliveryId: 'r1' })
+    context.confirmReviewDelivery(SESSION, 'r1')
+    store().clearTurnReviews(SESSION, 1)
+    context.completeReviewTurn(SESSION)
+    expect(useWorkspaceChatContextStore.getState().reviewNotesBySession[SESSION]).toMatchObject([
+      { status: 'pending' }, { status: 'stale', quote: 'return value', location: null },
+    ])
+    expect(context.getPendingReviewCount(SESSION)).toBe(2)
+  })
+
   it('never sends the session-changes source to the Git service', () => {
     // `turn` is answered by the workspace status/diff endpoints, which the Git
     // review service refuses outright.

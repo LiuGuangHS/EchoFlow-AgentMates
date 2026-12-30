@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   Braces,
   CircleAlert,
@@ -16,6 +16,7 @@ import { useTranslation } from '../../i18n'
 import { Button } from '@/components/ui/Button'
 import { EmptyState } from '@/components/ui/EmptyState'
 import { Spinner } from '@/components/ui/Spinner'
+import { fileExtension } from '@/lib/fileCapabilities'
 import { CodeViewer } from '../chat/CodeViewer'
 import { MarkdownRenderer } from '../markdown/MarkdownRenderer'
 import { splitFrontmatter } from '../../lib/skillFrontmatter'
@@ -40,11 +41,22 @@ const LANG_ICONS: Record<string, LucideIcon> = {
   markdown: FileText,
   python: Code,
   javascript: FileCode2,
+  jsx: FileCode2,
   typescript: FileCode2,
+  tsx: FileCode2,
   bash: Terminal,
   json: Braces,
   yaml: Braces,
   text: FileText,
+}
+
+function previewLanguage({ path, language }: PreviewFile): string {
+  // Skill paths are literal filenames. fileExtension also accepts trailing line references.
+  if (!/x$/i.test(path)) return language
+  const extension = fileExtension(path)
+  if (extension === 'tsx' && language === 'typescript') return 'tsx'
+  if (extension === 'jsx' && language === 'javascript') return 'jsx'
+  return language
 }
 
 function formatSize(bytes: number): string {
@@ -58,6 +70,8 @@ type LoadState =
   | { kind: 'loading' }
   | { kind: 'error'; message: string }
   | { kind: 'loaded'; file: PreviewFileContent }
+
+type FileCacheEntry = { file?: PreviewFileContent }
 
 /**
  * Markdown body plus its structured frontmatter. SKILL.md leads with a YAML
@@ -77,7 +91,7 @@ function MarkdownFilePreview({ content }: { content: string }) {
 /**
  * Two-pane file preview: file list on the left, rendered content on the
  * right. Content is fetched lazily via `loadFile` and cached per path for
- * the lifetime of the component. Serves both market (async fetch) and
+ * the lifetime of the loader. Serves both market (async fetch) and
  * locally installed skills (loadFile resolves from memory).
  */
 export function FilePreview({
@@ -93,22 +107,26 @@ export function FilePreview({
   const defaultPath = initialPath ?? files.find((f) => f.path === 'SKILL.md')?.path ?? files[0]?.path ?? null
   const [activePath, setActivePath] = useState<string | null>(defaultPath)
   const [state, setState] = useState<LoadState>({ kind: 'idle' })
-  const cacheRef = useRef(new Map<string, PreviewFileContent>())
+  const cacheRef = useRef(new Map<string, FileCacheEntry>())
   const requestSeq = useRef(0)
 
   const open = useCallback(
     async (path: string) => {
+      const seq = ++requestSeq.current
       setActivePath(path)
-      const cached = cacheRef.current.get(path)
+      const cached = cacheRef.current.get(path)?.file
       if (cached) {
         setState({ kind: 'loaded', file: cached })
         return
       }
-      const seq = ++requestSeq.current
+      // A background read may populate its own entry, even after navigating
+      // away. Reopening the same path or switching loaders detaches that entry.
+      const entry: FileCacheEntry = {}
+      cacheRef.current.set(path, entry)
       setState({ kind: 'loading' })
       try {
         const file = await loadFile(path)
-        cacheRef.current.set(path, file)
+        entry.file = file
         if (requestSeq.current !== seq) return
         setState({ kind: 'loaded', file })
       } catch (err) {
@@ -119,10 +137,13 @@ export function FilePreview({
     [loadFile],
   )
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    cacheRef.current.clear()
     if (defaultPath) void open(defaultPath)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+    return () => {
+      requestSeq.current++
+    }
+  }, [defaultPath, open])
 
   if (files.length === 0) {
     // `min-h-0 flex-1` is carried over from the layout fix this file already
@@ -138,6 +159,8 @@ export function FilePreview({
   }
 
   const activeFile = files.find((f) => f.path === activePath)
+  const preview = state.kind === 'loaded' ? state.file : activeFile
+  const activeLanguage = preview ? previewLanguage(preview) : ''
 
   return (
     <div
@@ -147,11 +170,13 @@ export function FilePreview({
       <div className="flex max-h-[40vh] min-h-0 flex-col gap-px overflow-y-auto rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] p-1 @3xl:max-h-none">
         {files.map((file) => {
           const active = file.path === activePath
-          const Icon = LANG_ICONS[file.language] ?? File
+          const language = active ? activeLanguage : previewLanguage(file)
+          const Icon = LANG_ICONS[language] ?? File
           return (
             <button
               key={file.path}
               type="button"
+              aria-current={active || undefined}
               data-testid={`market-file-item-${file.path}`}
               onClick={() => void open(file.path)}
               className={`flex items-center gap-2.5 rounded-[var(--radius-sm)] px-2.5 py-1.5 text-left transition-colors focus-visible:outline-none focus-visible:shadow-[var(--shadow-focus-ring)] ${
@@ -171,7 +196,7 @@ export function FilePreview({
               <span className="min-w-0 flex-1">
                 <span className="block truncate text-[13px] font-medium">{file.path}</span>
                 <span className="block font-mono text-[11px] text-[var(--color-text-tertiary)]">
-                  {file.language} · {formatSize(file.size)}
+                  {language} · {formatSize(file.size)}
                 </span>
               </span>
             </button>
@@ -183,7 +208,7 @@ export function FilePreview({
         {activeFile && (
           <div className="flex min-h-10 flex-shrink-0 flex-wrap items-center gap-x-2 gap-y-1 border-b border-[var(--color-border)] px-4 py-2 text-xs text-[var(--color-text-tertiary)]">
             <span className="font-mono text-xs text-[var(--color-text-primary)]">{activeFile.path}</span>
-            <span>{activeFile.language}</span>
+            <span>{activeLanguage}</span>
             <span>·</span>
             <span>{formatSize(activeFile.size)}</span>
             {state.kind === 'loaded' && state.file.truncated && (
@@ -221,12 +246,12 @@ export function FilePreview({
             <p className="py-10 text-center text-[13px] text-[var(--color-text-tertiary)]">{t('market.file.empty')}</p>
           )}
           {state.kind === 'loaded' &&
-            (state.file.language === 'markdown' ? (
+            (activeLanguage === 'markdown' ? (
               <MarkdownFilePreview content={state.file.content} />
             ) : (
               <CodeViewer
                 code={state.file.content}
-                language={state.file.language}
+                language={activeLanguage}
                 showLineNumbers
                 wrapLongLines
                 maxLines={500}

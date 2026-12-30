@@ -48,6 +48,96 @@ function recordUsage(model: string) {
   return cost
 }
 
+function recordReceipt(model: string, amount: number, currency: string) {
+  const usage = normalizeUsage({ input_tokens: 35, output_tokens: 7, cost: { amount, currency } })
+  const cost = calculateUSDCost(model, usage)
+  return addToTotalSessionCost(cost, usage, model)
+}
+
+test('/cost preserves reported costs over local estimates, zero and separate currencies on resume', async () => {
+  expect(recordReceipt('claude-sonnet-4-6', 0.000007, 'USD')).toBe(0.000007)
+  expect(recordReceipt('custom-model', 0, 'USD')).toBe(0)
+  recordReceipt('custom-model', 0.1, 'CNY')
+  recordReceipt('custom-model', 0.2, 'CNY')
+  for (const stage of ['live', 'resumed']) {
+    if (stage === 'resumed') {
+      saveCurrentSessionCosts()
+      resetCostState()
+      expect(restoreCostStateForSession(getSessionId())).toBe(true)
+    }
+    const output = await runCost()
+    expect(output.split('\n')[0]).toContain('0.000007 USD + 0.3 CNY')
+    expect(output).toContain('0 USD + 0.3 CNY')
+    expect(output).not.toMatch(/estimated|price unavailable|\$/i)
+    expect(getSessionUsageSnapshot()).toMatchObject({
+      costKind: 'reported', hasUnknownModelCost: false, costDisplay: '0.000007 USD + 0.3 CNY',
+      models: [
+        { model: 'claude-sonnet-4-6', costKind: 'reported', costDisplay: '0.000007 USD' },
+        { model: 'custom-model', costKind: 'reported', costDisplay: '0 USD + 0.3 CNY' },
+      ],
+    })
+  }
+})
+
+test('/cost keeps an unsafe currency subtotal unavailable across resume even with a valid USD budget', async () => {
+  const model = 'claude-sonnet-4-6'
+  recordReceipt(model, Number.MAX_SAFE_INTEGER, 'CAD')
+  recordReceipt(model, 1, 'CAD')
+  for (const stage of ['live', 'resumed']) {
+    if (stage === 'resumed') {
+      saveCurrentSessionCosts()
+      resetCostState()
+      expect(restoreCostStateForSession(getSessionId())).toBe(true)
+      recordReceipt(model, 0, 'CAD')
+    }
+    expect(getSessionUsageSnapshot()).toMatchObject({
+      costDisplay: 'n/a', hasUnknownModelCost: true, models: [{ costDisplay: 'n/a' }],
+    })
+    expect(await runCost()).not.toContain('CAD')
+  }
+})
+
+test('/cost separates reported costs and estimates of the same model and preserves old settings', async () => {
+  const model = 'claude-sonnet-4-6'
+  recordUsage(model)
+  saveCurrentSessionCosts()
+  Object.assign(getCurrentProjectConfig().lastModelUsage![model]!, { fixture: { keep: true } })
+  resetCostState()
+  expect(restoreCostStateForSession(getSessionId())).toBe(true)
+  recordReceipt(model, 1.2, 'CAD')
+  recordUsage(model)
+  saveCurrentSessionCosts()
+  expect(getCurrentProjectConfig().lastModelUsage![model]).toMatchObject({ fixture: { keep: true } })
+  resetCostState()
+  expect(restoreCostStateForSession(getSessionId())).toBe(true)
+  expect(getSessionUsageSnapshot()).toMatchObject({
+    hasUnknownModelCost: false, costKind: 'mixed', costDisplay: '1.2 CAD + ~$0.0004',
+    models: [{ costKind: 'mixed', inputTokens: 105, outputTokens: 21, costDisplay: '1.2 CAD + ~$0.0004' }],
+  })
+  expect((await runCost()).split('\n')[0]).toContain('1.2 CAD + ~$0.0004')
+})
+
+test('reported costs cannot turn unknown earlier or later calls into a free session', async () => {
+  for (const order of ['before', 'after']) {
+    resetCostState()
+    if (order === 'before') recordUsage('vendor-x')
+    recordReceipt('vendor-x', 0, 'USD')
+    if (order === 'after') recordUsage('vendor-x')
+    saveCurrentSessionCosts()
+    resetCostState()
+    expect(restoreCostStateForSession(getSessionId())).toBe(true)
+    expect(getSessionUsageSnapshot()).toMatchObject({
+      hasUnknownModelCost: true, costDisplay: 'n/a', models: [{ costDisplay: 'n/a' }],
+    })
+    expect((await runCost()).split('\n')[0]).not.toMatch(/USD|\$/)
+    recordReceipt('vendor-x', 0.3, 'CHF')
+    saveCurrentSessionCosts()
+    expect(getCurrentProjectConfig().lastModelUsage?.['vendor-x']).toMatchObject({
+      costUnavailable: true, reportedCosts: { USD: 0, CHF: 0.3 },
+    })
+  }
+})
+
 test('/cost keeps unknown model tokens but never quotes the fallback used for budgeting', async () => {
   const budget = recordUsage('custom-provider-model')
   expect(budget).toBeGreaterThan(0)

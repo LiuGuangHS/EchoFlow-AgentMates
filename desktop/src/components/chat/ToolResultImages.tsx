@@ -1,8 +1,32 @@
-import { useEffect, useState } from 'react'
+import { memo, useEffect, useRef, useState } from 'react'
 import { useTranslation } from '@/i18n'
 import { isRootedLocalPath } from '@/lib/handlePreviewLink'
-import { toolResultImageToBlob, type ToolResultImage } from '@/lib/toolResultContent'
+import { toolResultImagesFor, toolResultImageToBlob, type ToolResultImage } from '@/lib/toolResultContent'
 import { ImageGalleryModal } from './ImageGalleryModal'
+import { McpImageLinks } from './McpImageLinks'
+
+type MediaProps = {
+  toolName?: string
+  input?: unknown
+  content: unknown
+  isError: boolean
+  className: string
+}
+
+/** Keep the tool's inline pictures separate from opt-in external previews. */
+export const ToolResultMedia = memo(function ToolResultMedia({ toolName, input, content, isError, className }: MediaProps) {
+  const { images, dropped, originalPath } = toolResultImagesFor({ toolName: toolName ?? '', input, content })
+  const linked = isError === false && toolName?.startsWith('mcp__')
+  if (!linked && !images.length && !dropped) return null
+  return (
+    <>
+      {images.length || dropped ? (
+        <ToolResultImages images={images} omitted={dropped} originalPath={originalPath} toolName={toolName} className={className} />
+      ) : null}
+      {linked && <McpImageLinks key={toolName} content={content} className={className} />}
+    </>
+  )
+})
 
 type Props = {
   images: ToolResultImage[]
@@ -34,6 +58,7 @@ type ObjectUrls = { sources: ToolResultImage[]; urls: Array<string | null> }
  */
 export function ToolResultImages({ images, omitted = 0, originalPath, toolName, className = '' }: Props) {
   const t = useTranslation()
+  const stripRef = useRef<HTMLDivElement>(null)
   const sources = useStableImages(images)
   const [objectUrls, setObjectUrls] = useState<ObjectUrls | null>(null)
   const [brokenUrls, setBrokenUrls] = useState<ReadonlySet<string>>(() => new Set())
@@ -42,18 +67,39 @@ export function ToolResultImages({ images, omitted = 0, originalPath, toolName, 
   useEffect(() => {
     if (sources.length === 0) return
     const created: string[] = []
-    const urls = sources.map((image) => {
-      try {
-        const url = URL.createObjectURL(toolResultImageToBlob(image))
-        created.push(url)
-        return url
-      } catch {
-        return null
-      }
-    })
-    setObjectUrls({ sources, urls })
+    function decode() {
+      const urls = sources.map((image) => {
+        try {
+          const url = URL.createObjectURL(toolResultImageToBlob(image))
+          created.push(url)
+          return url
+        } catch {
+          return null
+        }
+      })
+      setObjectUrls({ sources, urls })
+    }
+
+    // History rows mount beyond the visible area. Keep their placeholders until
+    // scrolling brings them close enough to need the decoded bytes.
+    let observer: IntersectionObserver | undefined
+    if (stripRef.current && typeof IntersectionObserver !== 'undefined') {
+      observer = new IntersectionObserver(entries => {
+        if (!observer || !entries.some(entry => entry.isIntersecting)) return
+        observer.disconnect()
+        observer = undefined
+        decode()
+      }, { rootMargin: '400px 0px' })
+      observer.observe(stripRef.current)
+    } else {
+      decode()
+    }
     return () => {
+      observer?.disconnect()
+      observer = undefined
       for (const url of created) URL.revokeObjectURL(url)
+      // The same history array can return before its replacement has decoded.
+      setObjectUrls(null)
     }
   }, [sources])
 
@@ -82,6 +128,7 @@ export function ToolResultImages({ images, omitted = 0, originalPath, toolName, 
   return (
     <>
       <div
+        ref={stripRef}
         role="group"
         aria-label={toolName ? t('tool.result', { toolName }) : t('tool.resultGeneric')}
         data-tool-result-images=""
@@ -103,6 +150,8 @@ export function ToolResultImages({ images, omitted = 0, originalPath, toolName, 
           >
             <img
               src={url}
+              loading="lazy"
+              decoding="async"
               alt={t('chat.toolResultImage.alt', { index: index + 1, count })}
               onError={() => setBrokenUrls((previous) => new Set(previous).add(url))}
               className="block h-full w-auto min-w-[64px] max-w-[240px] object-cover"

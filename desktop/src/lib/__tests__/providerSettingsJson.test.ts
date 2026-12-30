@@ -1,13 +1,44 @@
 import { describe, expect, it } from 'vitest'
+import { legacyEnvName } from '../../../../src/shared/brandCompatibility'
 
 import {
   API_KEY_JSON_PLACEHOLDER,
   maskSettingsJsonSecrets,
+  providerSettingsEnvChanges,
   restoreSettingsJsonSecrets,
   stripProviderSettingsJsonEnv,
 } from '../providerSettingsJson'
 
 describe('provider settings JSON helpers', () => {
+  it('excludes derived account and image fields across brand prefixes while keeping custom settings', () => {
+    const env = {
+      CUSTOM_ENV: 'keep', CLAUDE_CODE_ATTRIBUTION_HEADER: '1', CLAUDE_CODE_MODEL_MAX_OUTPUT_TOKENS: '{}',
+      GROK_OAUTH_FILE: 'fixture-grok', DEEPSEEK_OAUTH_FILE: 'fixture-deepseek', OPENAI_CODEX_OAUTH_FILE: 'fixture-openai',
+      ECHOFLOW_IMAGE_API_KEY: 'fixture-image', AGENTMATES_IMAGE_PROVIDER_ID: 'old-id',
+      AGENTMATES_IMAGE_PROTOCOL: 'old-protocol', ECHOFLOW_IMAGE_PROVIDER_KIND: 'other',
+      ECHOFLOW_GROK_MODEL_CATALOG: 'other-catalog',
+      [legacyEnvName('IMAGE_MODEL')]: 'old-model',
+      [legacyEnvName('IMAGE_BASE_URL').toLowerCase()]: 'old-url',
+      [legacyEnvName('DEEPSEEK_OAUTH_PROVIDER')]: '1',
+      AGENTMATES_GROK_OAUTH_PROVIDER: '1', ECHOFLOW_OPENAI_OAUTH_PROVIDER: '1', PRESET_ONLY: 'old',
+    }
+    expect(stripProviderSettingsJsonEnv(env, ['preset_only'])).toEqual({ CUSTOM_ENV: 'keep' })
+  })
+
+  it('counts only visible shared edits and distinguishes an empty value from a removed key', () => {
+    const original = { KEEP: 'same', REMOVE: 'old' }
+    const managed = {
+      [legacyEnvName('IMAGE_API_KEY')]: 'fixture', CLAUDE_CODE_PROVIDER_MAX_OUTPUT_TOKENS: '16000',
+      CLAUDE_CODE_MODEL_CONTEXT_WINDOWS: '{}', ECHOFLOW_SEND_DISABLED_THINKING: '1', PRESET: 'new',
+    }
+    expect(providerSettingsEnvChanges(original, { ...original, ...managed }, ['PRESET'], true)).toBeUndefined()
+    expect(providerSettingsEnvChanges(original, { KEEP: 'same' }, [], false)).toBeUndefined()
+    expect(providerSettingsEnvChanges(original, { KEEP: 'same' }, [], true)).toEqual({ updates: {}, removed: ['REMOVE'] })
+    expect(providerSettingsEnvChanges(original, { REMOVE: '', EXTRA: 'added' }, [], false)).toEqual({
+      updates: { REMOVE: '', EXTRA: 'added' }, removed: [],
+    })
+  })
+
   it('masks both Anthropic API key env vars even when the values differ', () => {
     const raw = JSON.stringify({
       env: {
@@ -70,6 +101,7 @@ describe('provider settings JSON helpers', () => {
         ANTHROPIC_DEFAULT_FABLE_MODEL: 'old-fable',
         ANTHROPIC_DEFAULT_FABLE_MODEL_NAME: 'Old Fable',
         CLAUDE_CODE_MODEL_CONTEXT_WINDOWS: '{"old":100000}',
+        CLAUDE_CODE_PROVIDER_CLIENT_IDENTITY: 'omit',
         CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS: '1',
         ECHOFLOW_OPENAI_OAUTH_PROVIDER: '1',
         OPENAI_CODEX_OAUTH_FILE: '/tmp/openai-oauth.json',

@@ -261,6 +261,35 @@ describe('MobileApprovalDock', () => {
     expect(respondToPermission).toHaveBeenLastCalledWith(SESSION, 'perm-bash', true, { rule: 'always' })
   })
 
+  it('retires the denial draft and old decision buttons when an approval instance is replaced', () => {
+    seed([], sendPermission)
+    const prompt = (requestInstanceId: string) => useChatStore.getState().handleServerMessage(SESSION, {
+      type: 'permission_request', ...bash, requestInstanceId,
+    })
+    prompt('first')
+    render(<MobileApprovalDock sessionId={SESSION} />)
+    const allow = screen.getByRole('button', { name: 'Allow' })
+    const deny = screen.getByRole('button', { name: 'Deny' })
+    fireEvent.click(screen.getByRole('button', { name: 'Deny and explain why' }))
+    fireEvent.change(screen.getByLabelText('Reason for denying'), { target: { value: 'Old feedback' } })
+    act(() => prompt('first'))
+    expect(screen.getByLabelText('Reason for denying')).toHaveValue('Old feedback')
+    fireEvent.click(screen.getByRole('button', { name: 'View details' }))
+    expect(screen.getByRole('dialog')).toBeVisible()
+    act(() => prompt('second'))
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(screen.queryByLabelText('Reason for denying')).toBeNull()
+    fireEvent.click(allow)
+    fireEvent.click(deny)
+    expect(wsManager.send).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: 'Deny and explain why' }))
+    expect(screen.getByLabelText('Reason for denying')).toHaveValue('')
+    fireEvent.click(screen.getByRole('button', { name: 'Deny' }))
+    expect(wsManager.send).toHaveBeenCalledExactlyOnceWith(SESSION, {
+      type: 'permission_response', requestId: bash.requestId, requestInstanceId: 'second', allowed: false,
+    })
+  })
+
   it('denies with the reason the person types, which reaches the model', () => {
     seed([bash])
     render(<MobileApprovalDock sessionId={SESSION} />)

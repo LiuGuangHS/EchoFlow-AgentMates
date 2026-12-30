@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { WorkspaceEvent, WorkspaceRequest } from '../../../src/shared/phoneWorkspace'
 
 const clientMocks = vi.hoisted(() => ({
   baseUrl: 'http://127.0.0.1:3456',
@@ -282,6 +283,10 @@ describe('wsManager reconnect buffering', () => {
     wsManager.send(sessionId, message)
     expect(() => wsManager.send(sessionId, message)).toThrow()
     expect(first.sent).toHaveLength(1)
+    first.receive({
+      type: 'error', code: 'MIGRATION_IN_PROGRESS', message: 'approval declined',
+      requestId: 'stale', requestInstanceId: 'previous', permissionType: 'tool', approvalOutcome: 'rejected',
+    })
     first.receive({ type: 'pong' })
     await vi.advanceTimersByTimeAsync(16_000)
     expect(first.readyState).toBe(FakeWebSocket.CLOSED)
@@ -334,6 +339,90 @@ describe('wsManager reconnect buffering', () => {
     socket.receive({ type: 'status', state: 'thinking', clientMessageId, stopTurnId: 42 })
     socket.receive(busy)
     expect(receive.mock.calls.map(([msg]) => msg)).toEqual([{ type: 'connected', sessionId: 'cli' }, busy])
+  })
+
+  it('accepts only definite CLI refusal frames and preserves untagged diagnostics', () => {
+    const id = 'refused'
+    wsManager.connect(id)
+    const receive = vi.fn()
+    wsManager.onMessage(id, receive)
+    const socket = FakeWebSocket.instances[0]!
+    socket.open()
+    const error = { type: 'error', code: 'CLI_NOT_RUNNING', message: 'Not sent' }
+    const input = { ...error, clientMessageId: 'draft-1' }
+    for (const fields of [
+      { code: 'UNKNOWN_DELIVERY', retryable: true }, { code: 'USER_TURN_FAILED', retryable: false },
+      { code: 'CONFLICT' }, { code: 'STOP_TARGET_CHANGED' }, { code: 'CLI_RESTART_FAILED' },
+      { code: 'MIGRATION_IN_PROGRESS', retryable: 'true' }, { clientMessageId: 'invalid id' },
+      { clientMessageId: 'a'.repeat(129) }, { replyAnchor: null }, { guideId: 'guide' },
+      { attachmentRequestId: 'upload' }, { nativeMessageUuid: 'native' }, { requestInstanceId: 'other' },
+      { requestId: 'request', permissionType: 'tool' }, { approvalOutcome: 'uncertain' },
+    ]) socket.receive({ ...input, ...fields })
+    expect(receive).not.toHaveBeenCalled()
+    const accepted = [
+      error, input,
+      ...['MIGRATION_IN_PROGRESS', 'SESSION_ADMISSION_CHANGED', 'SESSION_WORKER_CAPACITY', 'CONFLICT', 'USER_TURN_FAILED']
+        .map(code => ({ ...input, code, retryable: true })),
+      ...['WORKDIR_INVALID', 'CLI_AUTH_REQUIRED', 'CLI_SESSION_CONFLICT', 'LEAN_CAPABILITY_UNAVAILABLE',
+        'SESSION_ENGINE_UNAVAILABLE', 'CLI_START_FAILED', 'CLI_SPAWN_FAILED', 'SESSION_DELETED']
+        .map(code => ({ ...input, code, retryable: false })),
+    ]
+    for (const frame of accepted) socket.receive(frame)
+    expect(receive.mock.calls.map(([msg]) => msg)).toEqual(accepted)
+  })
+
+  it('keeps the Stop timeout armed across a maintenance CLI refusal', async () => {
+    const sessionId = 'stop-during-maintenance'
+    wsManager.connect(sessionId)
+    const socket = FakeWebSocket.instances[0]!
+    socket.open()
+    socket.receive({ type: 'connected', sessionId, stopTurnId: 'other' })
+    const stop = { type: 'stop_generation', target: { sessionId, turnId: 'other' } } as const
+    wsManager.send(sessionId, stop)
+    socket.receive({
+      type: 'error', code: 'MIGRATION_IN_PROGRESS', clientMessageId: 'input', message: 'Wait', retryable: true,
+    })
+    expect(() => wsManager.send(sessionId, stop)).toThrow()
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect(socket.readyState).toBe(FakeWebSocket.CLOSED)
+  })
+
+  it('keeps Stop pending until maintenance rejects the Stop itself', async () => {
+    const sessionId = 'stop-and-approval'
+    wsManager.connect(sessionId)
+    const socket = FakeWebSocket.instances[0]!
+    socket.open()
+    socket.receive({ type: 'connected', sessionId, stopTurnId: 'turn' })
+    const stop = { type: 'stop_generation', target: { sessionId, turnId: 'turn' } } as const
+    const error = { type: 'error', code: 'MIGRATION_IN_PROGRESS', message: 'Wait' }
+    wsManager.send(sessionId, stop)
+    socket.receive({ ...error, requestId: 'r', permissionType: 'tool', approvalOutcome: 'rejected' })
+    expect(() => wsManager.send(sessionId, stop)).toThrow()
+    socket.receive({ ...error, replyAnchor: 'thread' })
+    expect(() => wsManager.send(sessionId, stop)).toThrow()
+    socket.receive(error)
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect(socket.readyState).toBe(FakeWebSocket.OPEN)
+  })
+
+  it('transfers only unwritten inputs to the socket eligible for a CLI refusal', async () => {
+    const id = 'queued-ids'
+    const input = { type: 'user_message', content: 'Draft', clientMessageId: 'draft' } as const
+    wsManager.connect(id)
+    const first = FakeWebSocket.instances[0]!
+    first.open()
+    wsManager.send(id, { ...input, clientMessageId: 'written' })
+    first.fail()
+    wsManager.send(id, input)
+    expect(wsManager.isQueuedInput(id, 'written')).toBe(false)
+    expect(wsManager.isQueuedInput(id, 'draft')).toBe(true)
+    expect(wsManager.isQueuedInput('other', 'draft')).toBe(false)
+    await vi.advanceTimersByTimeAsync(1000)
+    const second = FakeWebSocket.instances[1]!
+    expect(wsManager.isQueuedInput(id, 'draft')).toBe(true)
+    second.open()
+    expect(wsManager.isQueuedInput(id, 'draft')).toBe(false)
+    expect(second.sent.map(frame => JSON.parse(frame))).toEqual([input, { type: 'sync_state' }])
   })
 
   it('replays queued messages after an unexpected reconnect', async () => {
@@ -471,6 +560,129 @@ describe('wsManager reconnect buffering', () => {
     expect(handler).not.toHaveBeenCalled()
     socket.receive({ type: 'permission_requests_snapshot', toolRequestIds: [], turnActive: true })
     expect(handler).toHaveBeenCalledTimes(1)
+  })
+
+  it('validates the optional approval instance on prompts, resolutions and refusals', () => {
+    wsManager.connect('approval-instance')
+    const receive = vi.fn()
+    wsManager.onMessage('approval-instance', receive)
+    const socket = FakeWebSocket.instances[0]!
+    const frames = [
+      { type: 'permission_request', requestId: 'r', toolName: 'Read', input: {} },
+      { type: 'permission_resolved', requestId: 'r', permissionType: 'tool' },
+      { type: 'error', code: 'REJECTED', message: 'retry', requestId: 'r', permissionType: 'tool', approvalOutcome: 'rejected' },
+    ]
+    for (const frame of frames) {
+      for (const requestInstanceId of ['', ' ', 1, null, []]) socket.receive({ ...frame, requestInstanceId })
+    }
+    socket.receive({ type: 'error', code: 'REJECTED', message: 'missing owner', requestInstanceId: 'old' })
+    socket.receive({ ...frames[1], permissionType: 'computer_use', requestInstanceId: 'old' })
+    socket.receive({ ...frames[2], permissionType: 'computer_use', requestInstanceId: 'old' })
+    expect(receive).not.toHaveBeenCalled()
+    for (const frame of frames) {
+      socket.receive(frame)
+      socket.receive({ ...frame, requestInstanceId: 'instance-1' })
+    }
+    expect(receive).toHaveBeenCalledTimes(6)
+  })
+
+  it('checks open sockets on foreground without extending an outstanding heartbeat', async () => {
+    wsManager.connect('sleeping')
+    wsManager.connect('healthy')
+    wsManager.connect('opening')
+    const [sleeping, healthy, opening] = FakeWebSocket.instances
+    sleeping!.open()
+    healthy!.open()
+
+    // A routine heartbeat does not block a first turn until the phone resumes.
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(wsManager.isSynchronized('healthy')).toBe(true)
+    wsManager.checkConnections()
+    expect(wsManager.isConnected('healthy')).toBe(true)
+    expect(wsManager.isSynchronized('healthy')).toBe(false)
+    expect(await wsManager.waitForInitialOpen('sleeping')).toBe(false)
+    await vi.advanceTimersByTimeAsync(5000)
+    healthy!.receive({ type: 'pong' })
+    expect(wsManager.isSynchronized('healthy')).toBe(true)
+    wsManager.checkConnections()
+    const ping = JSON.stringify({ type: 'ping' })
+    expect(sleeping!.sent).toEqual([ping])
+    expect(healthy!.sent).toEqual([ping, ping])
+    expect(opening!.sent).toEqual([])
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(sleeping!.readyState).toBe(FakeWebSocket.CLOSED)
+    expect(healthy!.readyState).toBe(FakeWebSocket.OPEN)
+  })
+
+  it('requires the replacement socket’s own pong and session state without replaying a written prompt', async () => {
+    const id = 'network-switch'
+    wsManager.connect(id)
+    const first = FakeWebSocket.instances[0]!
+    first.open()
+    wsManager.send(id, { type: 'user_message', content: 'first', clientMessageId: 'written' })
+    wsManager.checkConnections()
+    first.fail()
+    await vi.advanceTimersByTimeAsync(1000)
+    const replacement = FakeWebSocket.instances[1]!
+    replacement.open()
+    wsManager.checkConnections()
+    replacement.receive({ type: 'pong' })
+    expect(wsManager.isSynchronized(id)).toBe(false)
+    wsManager.checkConnections()
+    replacement.receive({ type: 'session_state', turnState: 'idle' })
+    first.receive({ type: 'pong' })
+    expect(wsManager.isSynchronized(id)).toBe(false)
+    replacement.receive({ type: 'pong' })
+    expect(wsManager.isSynchronized(id)).toBe(true)
+    expect(replacement.sent.map(frame => JSON.parse(frame))).toEqual([
+      { type: 'sync_state' }, { type: 'ping' }, { type: 'ping' },
+    ])
+  })
+
+  it('checks only the phone transport on foreground and network changes and retires it on pagehide', async () => {
+    const outbound: WorkspaceRequest[] = []
+    const receive = (event: WorkspaceEvent) => {
+      window.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(event) }))
+    }
+    wsManager.connect('browser')
+    const browser = FakeWebSocket.instances[0]!
+    browser.open()
+    vi.resetModules()
+    vi.stubEnv('MODE', 'phone-workspace')
+    vi.stubGlobal('AgentMates', { postMessage: (data: string) => outbound.push(JSON.parse(data)) })
+    try {
+      const { initializePhoneWorkspace } = await import('../lib/phoneWorkspace')
+      const { wsManager: phone } = await import('./websocket')
+      const started = initializePhoneWorkspace()
+      expect(outbound.shift()).toEqual({ type: 'hello' })
+      receive({ type: 'welcome', name: 'Paired device', remote: true })
+      await started
+      phone.connect('paired')
+      const connect = outbound.shift()
+      if (connect?.type !== 'connect') throw new Error('Expected a native connection')
+      const { id } = connect
+      receive({ type: 'open', id })
+      receive({ type: 'visibility', active: false })
+      expect(outbound).toEqual([])
+      for (const event of [{ type: 'visibility', active: true }, { type: 'networkChanged' }] as const) {
+        receive(event)
+        expect(phone.isSynchronized('paired')).toBe(false)
+        expect(outbound.shift()).toEqual({ type: 'send', id, data: JSON.stringify({ type: 'ping' }) })
+        receive({ type: 'message', id, data: JSON.stringify({ type: 'pong' }) })
+        expect(phone.isSynchronized('paired')).toBe(true)
+      }
+      window.dispatchEvent(new Event('pagehide'))
+      receive({ type: 'networkChanged' })
+      expect(outbound).toEqual([{ type: 'close', id }])
+      expect(phone.getConnectedSessionIds()).toEqual([])
+      expect(browser.sent).toEqual([])
+      expect(wsManager.isSynchronized('browser')).toBe(true)
+    } finally {
+      window.dispatchEvent(new Event('pagehide'))
+      vi.unstubAllGlobals()
+      vi.unstubAllEnvs()
+      vi.resetModules()
+    }
   })
 
   it('closes and reconnects a half-open socket when a pong never arrives', async () => {

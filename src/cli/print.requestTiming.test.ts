@@ -5,6 +5,8 @@ import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { Readable } from 'node:stream'
 import { createSandboxedTestEnvironment } from '../../scripts/pr/test-environment.js'
+import { SDKControlGetSessionUsageResponseSchema } from '../entrypoints/sdk/controlSchemas.js'
+import { SessionService } from '../server/services/sessionService.js'
 import { projectTrajectoryRows } from '../server/services/trajectoryProjection.js'
 import { createTranscriptTimingAccumulator } from '../utils/usageAccounting.js'
 
@@ -43,6 +45,9 @@ function streamResponse(request: number, path: string) {
       send('content_block_stop', { index: tool ? 1 : 0 })
       if (!interrupted) {
         send('message_delta', { delta: { stop_reason: tool ? 'tool_use' : 'end_turn', stop_sequence: null }, usage: { output_tokens: 12 } })
+        if (tool) await Bun.sleep(150)
+        const receipt = tool ? { cost: 0.3, currency: 'CNY' } : { cost_usd: request === 2 ? 0 : 0.01 }
+        send('message_delta', { delta: {}, usage: receipt })
       }
       send('message_stop')
       controller.close()
@@ -130,6 +135,29 @@ test('CLI measures actual content, tool continuations and repeated turns once in
         expect(sample.otps).toBeCloseTo(12_000 / sample.decodeMs, 5)
       }
       const [tool, continuation, next] = samples
+      expect(tool.message.usage.cost).toEqual({ amount: 0.3, currency: 'CNY' })
+      expect(continuation.message.usage.cost).toEqual({ amount: 0, currency: 'USD' })
+      expect(next.message.usage.cost).toEqual({ amount: 0.01, currency: 'USD' })
+      expect(afterTool.costDisplay).toBe('0 USD + 0.3 CNY')
+      expect(afterReply.costDisplay).toBe('0.01 USD + 0.3 CNY')
+      expect(SDKControlGetSessionUsageResponseSchema().parse(afterReply)).toMatchObject({
+        costKind: 'reported',
+        models: [{ costKind: 'reported', costDisplay: afterReply.costDisplay }],
+      })
+      // print creates a new query engine per prompt. Results cover that
+      // prompt's requests, while get_session_usage covers both turns.
+      expect(first.usage.cost).toBeUndefined()
+      expect(second.usage.cost).toEqual({ amount: 0.01, currency: 'USD' })
+      const originalConfig = process.env.CLAUDE_CONFIG_DIR
+      try {
+        process.env.CLAUDE_CONFIG_DIR = root
+        const reader = new SessionService({ getMode: () => 'off' } as never)
+        const cold = await reader.getInspectionTranscriptSnapshot(first.session_id)
+        expect(cold?.usage).toMatchObject({ costKind: 'reported', costDisplay: afterReply.costDisplay })
+      } finally {
+        if (originalConfig === undefined) delete process.env.CLAUDE_CONFIG_DIR
+        else process.env.CLAUDE_CONFIG_DIR = originalConfig
+      }
       expect(first).toMatchObject({
         ttft_ms: tool.ttftMs + continuation.ttftMs, last_ttft_ms: continuation.ttftMs,
         decode_ms: tool.decodeMs + continuation.decodeMs,

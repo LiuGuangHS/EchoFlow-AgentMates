@@ -1,8 +1,8 @@
 import { describe, it, expect, beforeEach, afterEach, spyOn } from 'bun:test'
 import { EventEmitter } from 'node:events'
 import * as sockets from 'ws'
-import { WsBridge } from '../ws-bridge.js'
-import { syncImPermissionState } from '../permission-sync.js'
+import { WsBridge, type ServerMessage } from '../ws-bridge.js'
+import { submitImPermissionDecision, syncImPermissionState } from '../permission-sync.js'
 import { restoreSelectedSession } from '../session-selection.js'
 import { restoreStoredSessionBinding } from '../session-recovery.js'
 import { enqueueInboundPowerActivity } from '../inbound-power-activity.js'
@@ -21,7 +21,7 @@ async function waitFor(
   return predicate()
 }
 
-describe('WsBridge stop targets', () => {
+describe('WsBridge stop targets and approval instances', () => {
   let transport: { mockRestore(): void }
   let bridge: WsBridge
   let now: number
@@ -68,6 +68,89 @@ describe('WsBridge stop targets', () => {
     bridge.connectSession('chat', 'session')
     return peers[0]!
   }
+
+  it('binds a four-argument callback to the visible approval instance while the next prompt is queued', async () => {
+    const peer = open('tg')
+    const pending = new Map<string, Set<string>>()
+    const submittingPermissions = new Map<string, Set<string>>()
+    const runtime = { state: 'idle' as const, pendingPermissionCount: 0 }
+    const request = { type: 'permission_request', toolName: 'Read', requestId: 'r', requestInstanceId: 'a' }
+    const snapshot = { type: 'permission_requests_snapshot', toolRequestIds: ['r'], turnActive: false }
+    const submit = () => submitImPermissionDecision(
+      'chat', { requestId: 'r', allowed: true, rule: 'always' }, pending.get('chat'), submittingPermissions, {
+        sendPermissionResponse: (id, requestId, allowed, rule) => bridge.sendPermissionResponse(id, requestId, allowed, rule),
+      },
+    )
+    const received: ServerMessage[] = []
+    const deliver = (...events: ServerMessage[]) => new Promise<void>(resolve => {
+      bridge.onServerMessage('chat', message => {
+        if (message.type === 'status') return resolve()
+        received.push(message)
+        syncImPermissionState('chat', message, runtime, pending, {
+          submittingPermissions, requestSyncState: id => bridge.requestSyncState(id),
+        })
+      })
+      for (const event of events) peer.receive(event)
+      peer.receive({ type: 'status', state: 'idle' })
+    })
+    await deliver(request, snapshot)
+    const queued = deliver({ ...request, requestInstanceId: 'b' }, snapshot)
+    expect(submit()).toBe('send_failed')
+    await queued
+    const rejected = {
+      type: 'error', permissionType: 'tool', requestId: 'r', code: 'DROPPED', message: 'late', approvalOutcome: 'rejected',
+    }
+    // A broadcast received before this local submission cannot be its refusal.
+    const buffered = deliver({ ...rejected, requestInstanceId: 'b' })
+    expect(submit()).toBe('sent')
+    await buffered
+    expect(submit()).toBe('submitting')
+    const response = { type: 'permission_response', requestId: 'r', requestInstanceId: 'b', allowed: true, rule: 'always' }
+    expect(peer.sent).toEqual([response])
+
+    const resolved = { type: 'permission_resolved', permissionType: 'tool', requestId: 'r' }
+    received.length = 0
+    await deliver(
+      { ...request, submitting: true },
+      { ...request, requestInstanceId: 'bad id' },
+      { ...request, requestInstanceId: 'other', permissionType: 'computer_use' },
+      { ...resolved, requestInstanceId: 'a' },
+      { ...resolved, requestInstanceId: 'a', allowed: false },
+      { ...rejected, requestInstanceId: 'a' },
+      resolved,
+    )
+    expect(received).toEqual([])
+    expect(peer.sent).toEqual([response, { type: 'sync_state' }])
+    expect(submit()).toBe('submitting')
+    now += 100
+    expect(bridge.releaseIdleSessions()).toEqual([])
+    await deliver({ ...rejected, requestInstanceId: 'b' })
+    expect(submittingPermissions.has('chat')).toBe(false)
+    expect(peer.sent).toEqual([response, { type: 'sync_state' }])
+    await deliver({ ...resolved, requestInstanceId: 'b', allowed: true })
+    expect(submit()).toBe('not_pending')
+    now += 100
+    expect(bridge.releaseIdleSessions()).toEqual(['chat'])
+  })
+
+  it('retains the approval instance across reconnect and preserves untagged legacy responses', () => {
+    const first = open('wechat')
+    first.receive({ type: 'permission_request', toolName: 'Read', requestId: 'r', requestInstanceId: 'original' })
+    first.close(1006)
+    bridge.connectSession('chat', 'session')
+    const peer = peers[1]!
+    peer.receive({ type: 'permission_requests_snapshot', toolRequestIds: ['r'], turnActive: false })
+    expect(bridge.sendPermissionResponse('chat', 'r', false)).toBe(true)
+    peer.receive({ type: 'permission_requests_snapshot', toolRequestIds: [], turnActive: false })
+    peer.receive({ type: 'permission_request', toolName: 'Read', requestId: 'r' })
+    peer.receive({ type: 'permission_request', toolName: 'Read', requestId: 'r', requestInstanceId: 'original' })
+    expect(bridge.sendPermissionResponse('chat', 'r', true)).toBe(true)
+    expect(first.sent).toEqual([])
+    expect(peer.sent).toEqual([
+      { type: 'permission_response', requestId: 'r', requestInstanceId: 'original', allowed: false },
+      { type: 'permission_response', requestId: 'r', allowed: true },
+    ])
+  })
 
   it.each(['feishu', 'dingtalk', 'qq', 'slack', 'tg', 'wechat', 'wecom', 'whatsapp'])(
     '%s binds stops to the live turn and keeps its replacement busy after a delayed refusal',

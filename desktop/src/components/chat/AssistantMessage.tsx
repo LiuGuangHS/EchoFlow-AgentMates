@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { KeyboardEvent, MouseEvent as ReactMouseEvent } from 'react'
+import type { KeyboardEvent, MouseEvent as ReactMouseEvent, ReactNode } from 'react'
 import { CircleAlert } from 'lucide-react'
 import { MarkdownRenderer } from '../markdown/MarkdownRenderer'
 import { OpenWithMenu } from '@/components/composite/OpenWithMenu'
@@ -48,6 +48,7 @@ type Props = {
   isTurnOutputOwner?: boolean
   /** Set only on the last reply of a finished turn: when it ended and how long it took. */
   turnCompletion?: TurnCompletion
+  turnReview?: ReactNode
 }
 
 const MAX_CARDS = 3
@@ -62,6 +63,7 @@ export const AssistantMessage = memo(function AssistantMessage({
   turnOutputEvidence,
   isTurnOutputOwner = true,
   turnCompletion,
+  turnReview,
 }: Props) {
   const t = useTranslation()
   const workDir = useWorkspaceContentStore((s) => (sessionId ? s.statusBySession[sessionId]?.workDir : undefined))
@@ -330,6 +332,8 @@ export const AssistantMessage = memo(function AssistantMessage({
             onSelect={(index) => setViewer((current) => (current ? { ...current, index } : current))}
           />
         )}
+
+        {showTurnCompletion && !apiError && turnReview}
 
         {/*
           Only the reply that closes a turn gets this footer. A turn emits many

@@ -1,7 +1,10 @@
 import { sessionsApi, type SessionHistoryPage } from '@/api/sessions'
 import { connectionSignal } from '@/api/connectionLifetime'
 import { copyTextToClipboard } from '@/lib/clipboard'
+import { downloadBlob } from '@/lib/downloadBlob'
+import { getPhoneWorkspace } from '@/lib/phoneWorkspace'
 import type { MessageEntry } from '@/types/session'
+import { phoneMarkdownFilename } from '../../../src/shared/phoneWorkspace'
 
 function object(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -89,33 +92,30 @@ function complete(page: SessionHistoryPage['page']) {
     !page.hasMore && !page.nextCursor && !page.previousCursor)
 }
 
-function download(title: string, content: string) {
-  const a = document.createElement('a')
-  a.download = sessionFilename(title)
-  a.href = URL.createObjectURL(new Blob([content], { type: 'text/markdown;charset=utf-8' }))
-  try {
-    document.body.append(a)
-    a.click()
-  } finally {
-    a.remove()
-    window.setTimeout(() => URL.revokeObjectURL(a.href), 1000)
-  }
-}
-
 const exporting = new Map<string, AbortSignal>()
 
 export async function runSessionMarkdown(id: string, title: string, action: 'copy' | 'export', signal = connectionSignal()) {
   if (signal.aborted || exporting.get(id) === signal) return
+  const workspace = getPhoneWorkspace()
+  const current = () => !signal.aborted && workspace === getPhoneWorkspace()
   exporting.set(id, signal)
   try {
     const { page, messages } = await sessionsApi.getFullHistory(id, { signal })
-    if (signal.aborted) return
+    if (!current()) return
     if (!complete(page)) return 'sidebar.incompleteHistory'
     const markdown = sessionMarkdown(title, messages)
-    if (action === 'copy') return await copyTextToClipboard(markdown) ? 'common.copied' : 'common.copyFailed'
-    download(title, markdown)
+    if (action === 'copy') {
+      const copied = await copyTextToClipboard(markdown)
+      if (!current()) return
+      return copied ? 'common.copied' : 'common.copyFailed'
+    }
+    const name = workspace ? phoneMarkdownFilename(markdown) : sessionFilename(title)
+    if (!name) return 'sidebar.exportFailed'
+    const blob = new Blob([markdown], { type: 'text/markdown;charset=utf-8' })
+    const saved = await downloadBlob(name, blob, { sessionId: id, signal })
+    if (saved && current()) return 'common.fileSaved'
   } catch {
-    if (!signal.aborted) return 'sidebar.exportFailed'
+    if (current()) return 'sidebar.exportFailed'
   } finally {
     if (exporting.get(id) === signal) exporting.delete(id)
   }

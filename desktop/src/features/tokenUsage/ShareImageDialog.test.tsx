@@ -1,8 +1,11 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { act, fireEvent, render, screen, within } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import '@testing-library/jest-dom'
 
 import type { ActivityStatsResponse } from '../../api/activityStats'
+import type { WorkspaceEvent, WorkspaceRequest } from '../../../../src/shared/phoneWorkspace'
+import { createElectronHost } from '../../lib/desktopHost/electronHost'
+import * as phone from '../../lib/phoneWorkspace'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { ShareImageDialog } from './ShareImageDialog'
 import type { ShareOptions } from './shareImage/layout'
@@ -73,6 +76,27 @@ function renderDialog(overrides: Partial<Parameters<typeof ShareImageDialog>[0]>
   return { onClose, setOpen: (open: boolean) => act(() => { view.rerender(dialogElement(open, onClose, overrides)) }) }
 }
 
+async function startPhone(fileExport?: boolean) {
+  const requests: WorkspaceRequest[] = []
+  const workspace = new phone.PhoneWorkspace({ postMessage: data => requests.push(JSON.parse(data)) })
+  const receive = (event: WorkspaceEvent) => window.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(event) }))
+  const ready = workspace.start()
+  onTestFinished(() => { window.dispatchEvent(new Event('pagehide')) })
+  expect(requests.shift()).toEqual({ type: 'hello' })
+  receive({ type: 'welcome', name: 'Desk', remote: true, fileExport })
+  await ready
+  vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+  const saveExport = vi.spyOn(workspace, 'saveExport')
+  const reply = async (id: number, status: number) => {
+    await waitFor(() => expect(requests).toHaveLength(id))
+    expect(requests[id - 1]).toMatchObject({
+      type: 'saveExport', id, name: expect.stringMatching(/^agentmates-token-usage-\d{8}\.png$/),
+    })
+    await act(async () => { receive({ type: 'response', id, status }) })
+  }
+  return { requests, saveExport, reply }
+}
+
 describe('ShareImageDialog', () => {
   beforeEach(() => {
     useSettingsStore.setState({ locale: 'en' })
@@ -87,6 +111,7 @@ describe('ShareImageDialog', () => {
 
   afterEach(() => {
     vi.restoreAllMocks()
+    vi.unstubAllGlobals()
   })
 
   it('draws a portrait preview in the current theme with the project link on and cost off', async () => {
@@ -139,7 +164,8 @@ describe('ShareImageDialog', () => {
     expect(select.value).toBe('current')
   })
 
-  it('saves the rendered PNG under a dated name', async () => {
+  it.each(['browser', 'desktop'])('saves the rendered PNG under a dated name in the %s', async platform => {
+    if (platform === 'desktop') vi.stubGlobal('desktopHost', createElectronHost({ invoke: vi.fn(), subscribe: vi.fn() }))
     renderDialog()
     await settle()
     const clicks: Array<{ href: string; download: string }> = []
@@ -148,9 +174,63 @@ describe('ShareImageDialog', () => {
     })
 
     fireEvent.click(screen.getByRole('button', { name: 'Save PNG' }))
+    await settle()
 
     expect(clicks).toHaveLength(1)
     expect(clicks[0]!.download).toMatch(/^agentmates-token-usage-\d{8}\.png$/)
+  })
+
+  it('disables only PNG saving when the paired phone omits fileExport', async () => {
+    const { requests, saveExport } = await startPhone()
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+    renderDialog()
+    await settle()
+    expect(screen.getByRole('button', { name: 'Copy image' })).toBeEnabled()
+    const save = screen.getByRole('button', { name: 'Save PNG' })
+    expect(save).toBeDisabled()
+    fireEvent.click(save)
+    expect(saveExport).not.toHaveBeenCalled()
+    expect(requests).toEqual([])
+    expect(click).not.toHaveBeenCalled()
+  })
+
+  it('sends the current PNG to the phone picker and distinguishes failure, cancellation and success', async () => {
+    const { saveExport, reply } = await startPhone(true)
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+    renderDialog()
+    await settle()
+    const save = screen.getByRole('button', { name: 'Save PNG' })
+    expect(save).toBeEnabled()
+    fireEvent.click(save)
+    await reply(1, 500)
+    expect(saveExport).toHaveBeenCalledExactlyOnceWith(
+      expect.stringMatching(/^agentmates-token-usage-\d{8}\.png$/),
+      expect.objectContaining({ type: 'image/png' }),
+    )
+    expect(saveExport.mock.calls[0]![1]).toBe(vi.mocked(URL.createObjectURL).mock.calls[0]![0])
+    expect(screen.getByRole('status')).toHaveTextContent('Could not save the image')
+    fireEvent.click(save)
+    await reply(2, 204)
+    expect(screen.queryByRole('status')).toBeNull()
+    fireEvent.click(save)
+    await reply(3, 200)
+    expect(screen.getByRole('status')).toHaveTextContent('Saved to the selected folder')
+    expect(click).not.toHaveBeenCalled()
+    expect(URL.createObjectURL).toHaveBeenCalledOnce()
+  })
+
+  it('does not show a late save confirmation on a new preview', async () => {
+    const { reply } = await startPhone(true)
+    renderDialog()
+    await settle()
+    const save = screen.getByRole('button', { name: 'Save PNG' })
+    fireEvent.click(save)
+    expect(save).toBeDisabled()
+    fireEvent.click(screen.getByRole('radio', { name: 'Wide' }))
+    await settle()
+    await reply(1, 200)
+    expect(screen.queryByRole('status')).toBeNull()
+    expect(save).toBeEnabled()
   })
 
   it('copies the image to the clipboard and says so, or says it could not', async () => {

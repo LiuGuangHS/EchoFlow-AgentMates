@@ -67,8 +67,25 @@ const setup = `
     sockets.push(socket)
     return socket
   }
-  mock.module('./src/state/api', () => ({ nativeSocketFactory: factory('native') }))
+  const wifi = { type: 'WIFI', isConnected: true }
+  const cellular = { type: 'CELLULAR', isConnected: true }
+  const networks = new Set()
+  let readNetwork = async () => wifi
+  mock.module('expo-network', () => ({
+    getNetworkStateAsync: () => readNetwork(),
+    addNetworkStateListener(listener) {
+      networks.add(listener)
+      return { remove: () => networks.delete(listener) }
+    },
+  }))
+  mock.module('expo/fetch', () => ({ fetch: () => assert.fail('unexpected network request') }))
+  const Directory = {}
+  mock.module('expo-file-system', () => ({ Directory, File: 'File', Paths: {} }))
+  globalThis.WebSocket = class {
+    constructor(url, protocols, options) { return factory('native')({ url, ...options }) }
+  }
   mock.module('./src/core/hostLink', () => ({
+    HostLink: class {},
     hostLinks: { get: host => host.auth === 'remote' ? { socketFactory: factory(host.url) } : undefined },
   }))
   const entry = screen(require('./src/app/index').default)
@@ -98,7 +115,670 @@ const setup = `
     page.send({ type: 'external', url: 'https://example.org/project' })
     return [navigation.length, starts, links.length]
   }
+  function appState(state) {
+    AppState.currentState = state
+    listeners.get('change')?.(state)
+  }
 `
+
+test.each(['lan', 'remote'])('the focused paired document reports each network change immediately, without reconnecting (%s)', auth => {
+  phoneScreen(setup + `
+    const host = '${auth}' === 'remote' ? desk : { ...desk, url: 'http://192.168.1.2:3456', auth: 'lan' }
+    select(host, 'fixture-desk')
+    const page = open(home.render())
+    assert.equal(networks.size, 0)
+    page.send({ type: 'ready' })
+    page.send({ type: 'ready' })
+    page.send({ type: 'connect', id: 1, sessionId })
+    const [socket] = sockets
+    socket.onopen()
+    await tick()
+    assert.equal(networks.size, 1)
+    const [report] = networks
+    const timers = new Set()
+    globalThis.setTimeout = fn => { timers.add(fn); return fn }
+    globalThis.clearTimeout = fn => timers.delete(fn)
+    const changed = { type: 'networkChanged' }
+    report(wifi)
+    assert.deepEqual(page.posts.slice(1), [{ type: 'open', id: 1 }])
+    report(cellular)
+    assert.deepEqual(page.posts.slice(2), [changed])
+    report({ ...cellular, isInternetReachable: false })
+    report({ ...cellular, isConnected: false })
+    report({ ...cellular, isConnected: false })
+    report(wifi)
+    assert.deepEqual(page.posts.slice(2), [changed, changed, changed])
+    for (const settle of timers) settle()
+    assert.equal(page.posts.length, 5)
+    assert.equal(sockets.length, 1)
+    assert.equal(socket.closes, 0)
+    assert.deepEqual(socket.sent, [])
+    page.send({ type: 'failed' })
+    assert.equal(networks.size, 0)
+    report(cellular)
+    assert.equal(page.posts.length, 5)
+    page.dispose()
+    home.dispose()
+    entry.dispose()
+  `)
+})
+
+test('only real background transitions reach the live document, including under a native route', () => {
+  phoneScreen(setup + `
+    for (const host of [phone, desk, { ...desk, auth: 'lan', url: 'http://192.168.1.2:3456' }]) {
+      select(host, 'fixture')
+      const page = open(home.render())
+      page.send({ type: 'ready' })
+      const change = listeners.get('change')
+      appState('active')
+      appState('inactive')
+      appState('active')
+      listeners.get('blur')()
+      listeners.get('focus')()
+      focused = false
+      page.render()
+      assert.deepEqual(page.posts.slice(1), [])
+      appState('background')
+      appState('background')
+      appState('inactive')
+      const hidden = { type: 'visibility', active: false }
+      assert.deepEqual(page.posts.slice(1), [hidden])
+      appState('active')
+      appState('active')
+      focused = true
+      page.render()
+      const visible = { type: 'visibility', active: true }
+      assert.deepEqual(page.posts.slice(1), [hidden, visible])
+      page.view.props.onFailure()
+      appState('background')
+      appState('active')
+      page.dispose()
+      change('background')
+      assert.deepEqual(page.posts.slice(1), [hidden, visible])
+      assert.equal(listeners.size, 0)
+    }
+    home.dispose()
+    entry.dispose()
+  `)
+})
+
+test('a background phone workspace refreshes native notifications from dashboard activity without answering', () => {
+  phoneScreen(setup + `
+    const { DashboardPoller } = require('./src/core/dashboardSync')
+    const { NotificationFallback } = require('./src/core/notificationFallback')
+    const preferences = require('./src/state/preferences').migratePreferences(null)
+    const fallback = new NotificationFallback()
+    const notices = [], reads = []
+    const delivery = {
+      permitted: async () => true, presented: async () => [], dismiss: async () => {},
+      schedule: async event => notices.push([event.kind, event.requestId]),
+    }
+    let activity = { id: sessionId, activityState: 'running' }
+    connection.client.get = async path => {
+      reads.push(path)
+      return { sessions: [activity] }
+    }
+    const poller = new DashboardPoller(connection.client, {
+      snapshot: snapshot => fallback.observe(snapshot, undefined, preferences, delivery),
+      loading() {}, fresh() {}, error(message) { assert.equal(message, '') },
+    }, undefined, async () => ({
+      hostId: phone.id, sessions: [], total: 0, activity: [activity], checkedAt: Date.now(),
+    }))
+    dashboard.refresh = () => poller.refresh()
+    const page = open(home.render())
+    try {
+      page.send({ type: 'ready' })
+      page.send({ type: 'connect', id: 1, sessionId })
+      const [socket] = sockets
+      socket.onopen()
+      const publish = message => socket.onmessage({ data: JSON.stringify(message) })
+      poller.setScope('activity')
+      poller.start()
+      await tick()
+      publish({ type: 'status', state: 'thinking' })
+      listeners.get('blur')()
+      publish({ type: 'status', state: 'idle' })
+      appState('inactive')
+      publish({ type: 'session_state', turnState: 'running' })
+      assert.deepEqual(reads, [])
+      appState('background')
+      poller.setActive(false)
+      socket.onmessage({ data: 'bad frame' })
+      publish({ type: 'content_delta', text: 'permission_request' })
+      publish({ type: 'pong' })
+      assert.deepEqual(reads, [])
+      activity = { id: sessionId, activityState: 'waiting', requestId: 'write', toolName: 'Write' }
+      const request = { type: 'permission_request', requestId: 'write', toolName: 'Write', input: {} }
+      publish(request)
+      publish(request)
+      await tick()
+      assert.deepEqual(notices, [['decision', 'write']])
+      activity = { id: sessionId, activityState: 'running' }
+      publish({ type: 'permission_resolved', requestId: 'write', permissionType: 'tool' })
+      await tick()
+      activity = { id: sessionId, activityState: 'idle', terminalOutcome: 'completed', completedAt: 100 }
+      publish({ type: 'message_complete', usage: { input_tokens: 1, output_tokens: 1 } })
+      publish({ type: 'status', state: 'idle' })
+      await tick()
+      assert.deepEqual(reads, Array(3).fill('/api/sessions/mobile-status'))
+      assert.deepEqual(notices, [['decision', 'write'], ['completed', undefined]])
+      assert.deepEqual(socket.sent, [])
+      page.view.props.onFailure()
+      publish(request)
+      assert.equal(reads.length, 3)
+    } finally {
+      poller.stop()
+      fallback.cancel()
+      page.dispose()
+      home.dispose()
+      entry.dispose()
+    }
+  `)
+})
+
+test('only a background phone turn ending on the live document needs an extra activity read', () => {
+  phoneScreen(setup + `
+    let reads = 0
+    dashboard.refresh = () => reads++
+    for (const host of [phone, desk, { ...desk, auth: 'lan', url: 'http://192.168.1.2:3456' }]) {
+      select(host, 'fixture')
+      const page = open(home.render())
+      try {
+        page.send({ type: 'connect', id: 1, sessionId })
+        const socket = sockets.at(-1)
+        socket.onopen()
+        const status = state => socket.onmessage({ data: JSON.stringify({ type: 'status', state }) })
+        status('thinking')
+        page.send({ type: 'ready' })
+        appState('background')
+        status('idle')
+        appState('inactive')
+        status('thinking')
+        status('idle')
+        focused = false
+        page.render()
+        appState('background')
+        status('thinking')
+        status('idle')
+        focused = true
+        page.render()
+        appState('active')
+        status('thinking')
+        status('idle')
+        assert.equal(reads, 1)
+        assert.equal(page.posts.filter(event => event.type === 'message').length, 8)
+        assert.deepEqual(socket.sent, [])
+      } finally {
+        page.dispose()
+      }
+    }
+    assert.equal(listeners.size, 0)
+    checkFocus(0)
+    home.dispose()
+    entry.dispose()
+  `)
+})
+
+test('a document created in the background restores its tabs as hidden until the first foreground', () => {
+  phoneScreen(setup + `
+    appState('background')
+    const page = open(home.render())
+    assert.equal(page.posts[0].type, 'welcome')
+    assert.deepEqual(page.posts.slice(1), [{ type: 'visibility', active: false }])
+    page.send({ type: 'ready' })
+    appState('active')
+    assert.deepEqual(page.posts.slice(2), [{ type: 'visibility', active: true }])
+    page.dispose()
+    home.dispose()
+    entry.dispose()
+  `)
+})
+
+test('tab restoration receives background changes between welcome and navigation readiness', () => {
+  phoneScreen(setup + `
+    const page = open(home.render())
+    assert.equal(page.posts[0].type, 'welcome')
+    appState('background')
+    assert.deepEqual(page.posts.slice(1), [{ type: 'visibility', active: false }])
+    page.send({ type: 'ready' })
+    page.send({ type: 'ready' })
+    appState('active')
+    assert.deepEqual(page.posts.slice(1), [
+      { type: 'visibility', active: false }, { type: 'visibility', active: true },
+    ])
+    page.dispose()
+    home.dispose()
+    entry.dispose()
+  `)
+})
+
+test('a background transition during draft restoration is delivered after welcome only if still away', () => {
+  phoneScreen(setup + `
+    for (const returned of [false, true]) {
+      const restore = Promise.withResolvers()
+      app.drafts = new (require('./src/state/storage').Drafts)({ getItem: () => restore.promise })
+      const page = open(home.render())
+      appState('background')
+      if (returned) appState('active')
+      assert.deepEqual(page.posts, [])
+      restore.resolve(null)
+      await tick()
+      assert.equal(page.posts[0].type, 'welcome')
+      const hidden = { type: 'visibility', active: false }
+      assert.deepEqual(page.posts.slice(1), returned ? [] : [hidden])
+      appState('active')
+      assert.deepEqual(page.posts.slice(1), returned ? [] : [hidden, { type: 'visibility', active: true }])
+      page.dispose()
+    }
+    home.dispose()
+    entry.dispose()
+  `)
+})
+
+test('a paired document returning from the background notices a missed loss once, without replaying a turn', () => {
+  phoneScreen(setup + `
+    select(desk, 'fixture-desk')
+    const page = open(home.render())
+    page.send({ type: 'ready' })
+    page.send({ type: 'connect', id: 1, sessionId })
+    const [socket] = sockets
+    socket.onopen()
+    await tick()
+    const changed = { type: 'networkChanged' }
+    const hidden = { type: 'visibility', active: false }
+    const visible = { type: 'visibility', active: true }
+    const [stale] = networks
+    appState('background')
+    listeners.get('blur')()
+    const offline = { type: 'NONE', isConnected: false }
+    readNetwork = async () => offline
+    appState('active')
+    assert.equal(networks.size, 0)
+    listeners.get('focus')()
+    listeners.get('focus')()
+    appState('active')
+    await tick()
+    assert.equal(networks.size, 1)
+    assert.deepEqual(page.posts.slice(2), [hidden, visible, changed])
+    stale(cellular)
+    const [report] = networks
+    report(offline)
+    report(cellular)
+    assert.deepEqual(page.posts.slice(2), [hidden, visible, changed, changed])
+    appState('background')
+    readNetwork = async () => cellular
+    appState('active')
+    await tick()
+    assert.deepEqual(page.posts.slice(2), [hidden, visible, changed, changed, hidden, visible])
+    assert.equal(sockets.length, 1)
+    assert.equal(socket.closes, 0)
+    assert.deepEqual(socket.sent, [])
+    page.dispose()
+    home.dispose()
+    entry.dispose()
+  `)
+})
+
+test('a refocused document reports an early network switch before the new baseline and never forwards it to a new address', () => {
+  phoneScreen(setup + `
+    select({ ...desk, auth: 'lan', url: 'http://192.168.1.2:3456' }, 'fixture-lan')
+    const page = open(home.render())
+    page.send({ type: 'ready' })
+    await tick()
+    focused = false
+    page.render()
+    const baseline = Promise.withResolvers()
+    readNetwork = () => baseline.promise
+    focused = true
+    page.render()
+    const [report] = networks
+    report(cellular)
+    assert.deepEqual(page.posts.slice(1), [{ type: 'networkChanged' }])
+    baseline.resolve(wifi)
+    await tick()
+    report(cellular)
+    assert.equal(page.posts.length, 2)
+    listeners.get('blur')()
+    readNetwork = async () => { throw Error('unavailable') }
+    listeners.get('focus')()
+    await tick()
+    const [retry] = networks
+    retry(cellular)
+    assert.equal(page.posts.length, 2)
+    select({ ...connection.host, url: 'http://192.168.1.3:3456' }, 'fixture-lan')
+    page.dispose()
+    readNetwork = async () => wifi
+    const moved = open(home.render())
+    moved.send({ type: 'ready' })
+    await tick()
+    retry(wifi)
+    assert.equal(moved.posts.length, 1)
+    assert.equal(page.posts.length, 2)
+    moved.dispose()
+    home.dispose()
+    entry.dispose()
+  `)
+})
+
+test('Android window refocus reports a type-only loss once without replaying an unacknowledged turn', () => {
+  phoneScreen(setup + `
+    select(desk, 'fixture-desk')
+    const page = open(home.render())
+    page.send({ type: 'ready' })
+    page.send({ type: 'connect', id: 1, sessionId })
+    const [socket] = sockets
+    socket.onopen()
+    await tick()
+    const data = JSON.stringify({ type: 'user_message', content: 'first', clientMessageId: 'f01e2031-beaa-4ae6-8ec9-4cd984fa17bf' })
+    page.send({ type: 'send', id: 1, data })
+    assert.deepEqual(socket.sent, [data])
+    listeners.get('blur')()
+    assert.equal(networks.size, 0)
+    readNetwork = async () => ({ type: 'NONE' })
+    listeners.get('focus')()
+    await tick()
+    const [report] = networks
+    assert.deepEqual(page.posts.slice(2), [{ type: 'networkChanged' }])
+    report({ type: 'NONE', isConnected: false })
+    report(wifi)
+    await tick()
+    assert.deepEqual(page.posts.slice(2), [{ type: 'networkChanged' }, { type: 'networkChanged' }])
+    assert.equal(sockets.length, 1)
+    assert.equal(socket.closes, 0)
+    assert.deepEqual(socket.sent, [data])
+    page.dispose()
+    home.dispose()
+    entry.dispose()
+  `)
+})
+
+test('focus and connection changes discard stale Expo callbacks and pending baselines', () => {
+  phoneScreen(setup + `
+    for (const host of [phone, { ...desk, page: true }]) {
+      select(host, 'fixture')
+      const local = open(home.render())
+      local.send({ type: 'ready' })
+      assert.equal(networks.size, 0)
+      local.dispose()
+    }
+    select(desk, 'fixture-desk')
+    const page = open(home.render())
+    const baseline = Promise.withResolvers()
+    readNetwork = () => baseline.promise
+    page.send({ type: 'ready' })
+    assert.equal(networks.size, 1)
+    const [covered] = networks
+    covered(cellular)
+    focused = false
+    page.render()
+    assert.equal(networks.size, 0)
+    readNetwork = async () => wifi
+    focused = true
+    page.render()
+    baseline.resolve(wifi)
+    await tick()
+    covered(wifi)
+    assert.equal(networks.size, 1)
+    assert.equal(page.posts.length, 1)
+    const [beforeMove] = networks
+    select({ ...desk, url: 'https://moved.example.org' }, 'fixture-rotated')
+    const next = home.render()
+    page.dispose()
+    assert.equal(networks.size, 0)
+    const moved = open(next)
+    moved.send({ type: 'ready' })
+    await tick()
+    beforeMove(cellular)
+    assert.equal(page.posts.length, 1)
+    assert.equal(moved.posts.length, 1)
+    const [report] = networks
+    report(cellular)
+    assert.deepEqual(moved.posts.slice(1), [{ type: 'networkChanged' }])
+    moved.dispose()
+    assert.equal(networks.size, 0)
+    home.dispose()
+    entry.dispose()
+  `)
+})
+
+const exportSetup = setup + `
+  const save = (page, id) => page.send({ type: 'saveExport', id, name: '夜色.echoflow-skin.zip', data: 'UEsDBAE=' })
+  const pickers = [], created = [], written = []
+  Directory.pickDirectoryAsync = () => {
+    const selection = Promise.withResolvers()
+    pickers.push(selection)
+    return selection.promise
+  }
+  const folder = {
+    list: () => [{ name: '夜色.echoflow-skin.zip', uri: 'content://fixture/old' }],
+    createFile(name, mime) {
+      created.push([name, mime])
+      return { name, uri: 'content://fixture/new', size: 0, async write(bytes) { written.push(bytes) } }
+    },
+  }
+`
+
+test('a superseded document releases network, navigation and the native picker before React unmounts it', () => {
+  phoneScreen(exportSetup + `
+    const { hasWorkspace } = require('./src/ui/navigation')
+    select(desk, 'fixture-desk')
+    const page = open(home.render())
+    page.send({ type: 'ready' })
+    page.send({ type: 'backEnabled', enabled: true })
+    page.send({ type: 'connect', id: 1, sessionId })
+    const [socket] = sockets
+    const [stale] = networks
+    assert.equal(hasWorkspace(desk.id), true)
+    assert.equal(networks.size, 1)
+    save(page, 2)
+    app.drafts.workspace.bind(phone.id)
+    assert.equal(hasWorkspace(desk.id), false)
+    assert.equal(networks.size, 0)
+    assert.equal(socket.closes, 1)
+    assert.equal([...back][0](), false)
+    stale(cellular)
+    appState('background')
+    appState('active')
+    listeners.get('focus')()
+    assert.equal(networks.size, 0)
+    pickers.shift().resolve(folder)
+    socket.onmessage({ data: 'stale' })
+    socket.onclose({ code: 1000 })
+    await tick()
+    assert.deepEqual(created, [])
+    assert.deepEqual(written, [])
+    assert.deepEqual(page.posts.slice(1), [])
+    page.dispose()
+    assert.equal(socket.closes, 1)
+    home.dispose()
+    entry.dispose()
+  `)
+})
+
+test('session Markdown reaches the native directory picker for the same phone or paired document', () => {
+  phoneScreen(exportSetup + String.raw`
+    const bytes = new TextEncoder().encode('# 旅行/计划\n\n## User\n\n出发 🌱\n')
+    const data = require('./src/core/base64').bytesToBase64(bytes)
+    for (const host of [phone, desk]) {
+      select(host, 'fixture')
+      connection.client.request = async path => {
+        assert.equal(path, '/api/sessions/' + sessionId + '/messages?mode=full')
+        return { messages: [{ type: 'user', content: '出发 🌱' }] }
+      }
+      const page = open(home.render())
+      assert.equal(page.posts[0].markdownExport, true)
+      page.send({ type: 'ready' })
+      page.send({ type: 'request', id: 1, method: 'GET', path: '/api/sessions/' + sessionId + '/messages?mode=full' })
+      await tick()
+      assert.equal(page.posts.at(-1).status, 200)
+      page.send({ type: 'saveExport', id: 2, sessionId, name: '旅行-计划.md', data })
+      assert.equal(pickers.length, 1)
+      listeners.get('blur')()
+      pickers.shift().resolve({ ...folder, list: () => [{ name: '旅行-计划.md', uri: 'content://fixture/old' }] })
+      await tick()
+      assert.deepEqual(created.splice(0), [['旅行-计划 (1).md', 'text/markdown']])
+      assert.deepEqual(written.splice(0), [bytes])
+      assert.deepEqual(page.posts.at(-1), { type: 'response', id: 2, status: 200 })
+      listeners.get('focus')()
+      page.dispose()
+    }
+    home.dispose()
+    entry.dispose()
+  `)
+})
+
+test('the native directory picker saves the exported bytes before Android restores window focus', () => {
+  phoneScreen(exportSetup + `
+    for (const host of [phone, desk]) {
+      select(host, 'fixture')
+      const page = open(home.render())
+      assert.equal(page.posts[0].fileExport, true)
+      page.send({ type: 'ready' })
+      save(page, 1)
+      assert.equal(pickers.length, 1)
+      listeners.get('blur')()
+      appState('background')
+      pickers.shift().resolve(folder)
+      await tick()
+      assert.deepEqual(created.splice(0), [['夜色.echoflow-skin (1).zip', 'application/zip']])
+      assert.deepEqual(written.splice(0), [new Uint8Array([80, 75, 3, 4, 1])])
+      assert.deepEqual(page.posts.at(-1), { type: 'response', id: 1, status: 200 })
+      appState('active')
+      save(page, 2)
+      await tick()
+      assert.equal(pickers.length, 0)
+      assert.deepEqual(page.posts.at(-1), { type: 'response', id: 2, status: 204 })
+      listeners.get('focus')()
+      save(page, 3)
+      pickers.shift().reject({ code: 'ERR_PICKER_CANCELLED' })
+      await tick()
+      assert.deepEqual(page.posts.at(-1), { type: 'response', id: 3, status: 204 })
+      save(page, 4)
+      pickers.shift().reject(Error('content://fixture/private'))
+      await tick()
+      assert.deepEqual(page.posts.at(-1), { type: 'response', id: 4, status: 500 })
+      assert.deepEqual(created, [])
+      assert.deepEqual(alerts, [])
+      page.dispose()
+    }
+    home.dispose()
+    entry.dispose()
+  `)
+})
+
+test('a late directory choice cannot create a file for a cancelled, covered or replaced workspace', () => {
+  phoneScreen(exportSetup + `
+    select(desk, 'fixture-desk')
+    for (const action of ['route', 'cancel', 'replace', 'remove', 'dispose', 'failed']) {
+      const page = open(home.render())
+      page.send({ type: 'ready' })
+      save(page, 1)
+      assert.equal(pickers.length, 1)
+      if (action === 'route') {
+        focused = false
+        page.render()
+        focused = true
+        page.render()
+      } else if (action === 'replace') app.drafts.workspace.bind(phone.id)
+      else if (action === 'remove') await app.drafts.removeHost(desk.id)
+      else if (action === 'dispose') page.dispose()
+      else page.send({ type: action, id: 1 })
+      pickers.shift().resolve(folder)
+      await tick()
+      assert.deepEqual(created, [], action)
+      assert.deepEqual(written, [], action)
+      const expected = action === 'route' ? [{ type: 'response', id: 1, status: 204 }] : []
+      assert.deepEqual(page.posts.slice(1), expected, action)
+      if (action !== 'dispose') page.dispose()
+    }
+    home.dispose()
+    entry.dispose()
+  `)
+})
+
+test('camera permission granted after a route round trip cannot launch the old request', () => {
+  phoneScreen(setup + `
+    select(desk, 'fixture-desk')
+    const launches = []
+    const permission = Promise.withResolvers()
+    let requested = false
+    mock.module('expo-image-picker', () => ({
+      requestCameraPermissionsAsync() {
+        requested = true
+        return permission.promise
+      },
+      launchCameraAsync() { launches.push('camera'); return { canceled: true } },
+    }))
+    mock.module('expo-document-picker', () => ({}))
+    stub('expo-image-manipulator', 'ImageManipulator', 'SaveFormat')
+    await import('./src/ui/chatMaterials')
+    const page = open(home.render())
+    page.send({ type: 'ready' })
+    page.send({ type: 'pickImages', id: 1, source: 'camera' })
+    await tick()
+    assert.equal(requested, true)
+    focused = false
+    page.render()
+    focused = true
+    page.render()
+    permission.resolve({ granted: true })
+    await tick()
+    assert.deepEqual(launches, [])
+    assert.deepEqual(page.posts.at(-1), { type: 'response', id: 1, status: 200, body: [] })
+    page.dispose()
+    home.dispose()
+    entry.dispose()
+  `)
+})
+
+test('an active camera or album can return before Android window focus, while new launches stay blocked', () => {
+  phoneScreen(setup + `
+    const picked = []
+    const photo = { name: 'photo.jpg', data: 'YQ==' }
+    mock.module('./src/ui/chatMaterials', () => ({
+      async pickChatMaterial(source) {
+        picked.push(source)
+        listeners.get('blur')()
+        appState('background')
+        return [photo]
+      },
+    }))
+    let id = 0
+    for (const host of [phone, desk]) {
+      select(host, 'fixture')
+      const page = open(home.render())
+      page.send({ type: 'ready' })
+      for (const source of ['camera', 'photos']) {
+        const pick = async body => {
+          page.send({ type: 'pickImages', id: ++id, source })
+          await tick()
+          assert.deepEqual(page.posts.at(-1), { type: 'response', id, status: 200, body })
+        }
+        const [previous] = networks
+        await pick([photo])
+        assert.equal(networks.size, 0)
+        await pick([])
+        appState('active')
+        assert.equal(networks.size, 0)
+        await pick([])
+        listeners.get('focus')()
+        listeners.get('focus')()
+        await tick()
+        assert.equal(networks.size, host === phone ? 0 : 1)
+        previous?.(cellular)
+        assert.equal(page.posts.at(-1).type, 'response')
+      }
+      appState('background')
+      assert.equal(networks.size, 0)
+      appState('active')
+      assert.equal(networks.size, host === phone ? 0 : 1)
+      page.dispose()
+    }
+    assert.deepEqual(picked, ['camera', 'photos', 'camera', 'photos'])
+    home.dispose()
+    entry.dispose()
+  `)
+})
 
 test('the native photo picker is shared across devices and ignores a hidden document', () => {
   phoneScreen(setup + `
@@ -131,6 +811,41 @@ test('the native photo picker is shared across devices and ignores a hidden docu
       page.dispose()
     }
     assert.deepEqual(picked, ['camera', 'camera'])
+    home.dispose()
+    entry.dispose()
+  `)
+})
+
+test('the focused workspace opens activity for its bound device and respects a native project draft', () => {
+  phoneScreen(setup + `
+    const { canStartInWorkspace, openWorkspaceTarget } = require('./src/ui/navigation')
+    const activity = { type: 'navigate', page: 'activity', host: 'other' }
+    let previous
+    for (const host of [phone, { ...desk, id: 'lan', auth: 'lan', url: 'http://192.168.1.2:3456' }, desk]) {
+      select(host, 'fixture')
+      const page = open(home.render())
+      page.send({ type: 'ready' })
+      previous?.send(activity)
+      page.send(activity)
+      assert.deepEqual(navigation.splice(0), [{ pathname: '/activity', params: { host: host.id } }])
+      page.send({ type: 'navigate', page: 'activity?host=other' })
+      focused = false
+      page.render()
+      page.send(activity)
+      assert.deepEqual(navigation, [])
+      if (host === phone) {
+        const root = app.phoneProject
+        app.drafts.set(host.id + ':new', 'native draft')
+        assert.equal(canStartInWorkspace(host.id, root, root), false)
+        assert.equal(canStartInWorkspace(host.id, root + '/other', root), true)
+        assert.equal(openWorkspaceTarget(host.id, { type: 'new', workDir: root + '/other' }, root), true)
+        assert.deepEqual(navigation.splice(0), ['/'])
+        app.drafts.delete(host.id + ':new')
+      }
+      page.dispose()
+      previous = page
+      focused = true
+    }
     home.dispose()
     entry.dispose()
   `)
@@ -214,6 +929,11 @@ test.each(['lan', 'remote'])('the paired document opens the native viewer on its
       const request = { type: 'browser', id: 1, target }
       publish(tab)
       assert.equal(browser(), undefined)
+      assert.equal(page.posts[0].browserViewer, true)
+      listeners.get('blur')()
+      page.send(request)
+      assert.equal(browser(), undefined)
+      listeners.get('focus')()
       page.send(request)
       const viewer = browser()
       assert.ok(viewer, 'a paired card should present the existing native viewer')
@@ -231,7 +951,10 @@ test.each(['lan', 'remote'])('the paired document opens the native viewer on its
       takeover.props.onPress()
       await tick()
       assert.deepEqual(JSON.parse(calls[1].body), { action: 'takeover', viewerId, revision: 1 })
+      listeners.get('blur')()
       publish(closed)
+      listeners.get('focus')()
+      assert.ok(browser())
       const recording = sheet.render(browser().props).props.children
       assert.notEqual(recording.key, live.key)
       child.dispose()
@@ -456,7 +1179,7 @@ test('workspace interaction requires an active app and both route and Android wi
   `)
 })
 
-test('a delayed browser failure cannot show an alert over a different screen', () => {
+test.each([false, true])('a delayed browser failure cannot show an alert after leaving the route (refocused %s)', refocused => {
   phoneScreen(setup + `
     const page = open(home.render())
     let fail
@@ -464,6 +1187,10 @@ test('a delayed browser failure cannot show an alert over a different screen', (
     page.send({ type: 'external', url: 'https://example.org/project' })
     focused = false
     page.render()
+    if (${refocused}) {
+      focused = true
+      page.render()
+    }
     fail(Error('missing browser'))
     await tick()
     assert.deepEqual(alerts, [])
@@ -630,6 +1357,24 @@ test('dashboard model configuration returns to the live settings tab only for it
   `)
 })
 
+test('a paired-only Android build opens the saved computer without offering a local runtime', () => {
+  phoneScreen(setup + `
+    delete app.startPhone
+    delete app.phoneProject
+    select(desk, 'fixture-desk')
+    const page = open(home.render())
+    assert.equal(page.posts[0].canStartPhone, false)
+    assert.equal(page.posts[0].remote, true)
+    assert.equal(page.posts[0].projectRoot, undefined)
+    page.send({ type: 'ready' })
+    page.send({ type: 'navigate', page: 'phone' })
+    assert.equal(starts, 0)
+    page.send({ type: 'navigate', page: 'hosts' })
+    assert.deepEqual(navigation, ['/hosts'])
+    page.dispose()
+  `)
+})
+
 test('each device, address and credential owns its renderer, requests, socket and native targets', () => {
   phoneScreen(setup + `
     const local = entry.render()
@@ -651,6 +1396,7 @@ test('each device, address and credential owns its renderer, requests, socket an
     old.send({ type: 'connect', id: 2, sessionId })
     assert.equal(sockets[0].via, desk.url)
     assert.equal(old.posts[0].projectRoot, undefined)
+    assert.equal(old.posts[0].canStartPhone, true)
     assert.equal(old.posts[0].remote, true)
     select({ ...desk, url: 'https://moved.example.org' }, 'fixture-desk')
     const moved = remote.render()

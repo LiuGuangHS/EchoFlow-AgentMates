@@ -16,6 +16,7 @@ import { useWorkspaceStore } from '@/stores/workspaceStore'
 import { WorkspaceChangedFiles } from './WorkspaceChangedFiles'
 import { WorkspaceFileTab } from './WorkspaceFileTab'
 import { WorkspaceFileTreePane } from './WorkspaceFileTreePane'
+import { PhoneHandoff } from './PhoneHandoff'
 
 function PhoneProjectChanges({ sessionId, phone }: { sessionId: string; phone: PhoneWorkspace }) {
   const t = useTranslation()
@@ -67,6 +68,11 @@ export function PhoneWorkspaceFiles({ sessionId, sessionRoot, tab, phone }: {
   const showChanges = !tab.path && changes
   const workDir = useWorkspaceContentStore(state => state.statusBySession[sessionId]?.workDir) ?? sessionRoot
   const target = tab.path ? phoneFileTarget(sessionId, tab.path, workDir) : null
+  const textFile = useWorkspaceContentStore(state => {
+    const file = state.getFile(sessionId, tab.path)
+    return file?.state === 'ok' && !file.refreshError && typeof file.content === 'string' &&
+      (!file.previewType || file.previewType === 'text')
+  })
   // Restored tabs have not passed through the current host's path checks.
   const valid = tab.path ? target?.relPath === tab.path : canReadPhoneWorkspace(phone, sessionId, workDir)
   // All connected hosts support session reads. Only a local project can receive an import.
@@ -126,6 +132,10 @@ export function PhoneWorkspaceFiles({ sessionId, sessionRoot, tab, phone }: {
               icon={showChanges ? <FolderOpen size={16} strokeWidth={1.75} /> : <FileDiff size={16} strokeWidth={1.75} />}>
               {t(showChanges ? 'workspace.files.tree' : 'workspace.changedFiles')}
             </Button>
+          )}
+          {((target && textFile) || showChanges) && (
+            <PhoneHandoff key={tab.path} sessionId={sessionId} phone={phone} review={showChanges}
+              file={target ? { path: tab.path, line: tab.reveal?.line ?? 1 } : undefined} />
           )}
           {target ? (
             <Button className="min-h-11" variant="secondary" icon={<Share2 size={16} />} onClick={target.openNative}>

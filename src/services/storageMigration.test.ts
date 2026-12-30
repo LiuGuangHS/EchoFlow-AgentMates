@@ -15,7 +15,7 @@ async function fixture() {
   const home = await fs.mkdtemp(path.join(os.tmpdir(), 'storage-transaction-'))
   directories.push(home)
   const binding = resolveStorageBinding({ env: {}, roots: [path.join(home, 'current')] })
-  async function owned(name: string, files: Record<string, string>) {
+  async function owned(name: string, files: Record<string, string | Buffer>) {
     const directory = path.join(home, name)
     await fs.mkdir(directory, { recursive: true })
     await fs.writeFile(path.join(directory, 'app.json'), JSON.stringify(buildEchoFlowOwnershipMarker(), null, 2) + '\n')
@@ -479,6 +479,108 @@ describe('single-root storage transaction', () => {
     const result = await executeStorageMigration({ binding: f.binding, sources: [a], hooks: f.hooks })
     expect(result.state).toBe('blocked')
     expect(await fs.exists(path.join(f.binding.root, 'Local Storage/leveldb/000002.ldb'))).toBe(false)
+  })
+
+  const legacyTasks = '{"tasks":[{"id":"fixture","extensionId":9007199254740997}],"extension":true,"ratio":0.10000000000000001}'
+  test.each([
+    ['UTF-8', Buffer.from(legacyTasks)],
+    ['UTF-8 BOM', Buffer.from('\uFEFF' + legacyTasks)],
+    ['UTF-16LE BOM', Buffer.from('\uFEFF' + legacyTasks, 'utf16le')],
+  ] as const)('cold scheduled task import upgrades %s and preserves precise extensions', async (_encoding, bytes) => {
+    const f = await fixture()
+    f.hooks.upgradeJson = upgradePersistentStorageValue
+    const source = await f.owned('old', { 'scheduled_tasks.json': bytes })
+    const result = await executeStorageMigration({ binding: f.binding, sources: [source], hooks: f.hooks })
+    expect(result.state, result.issues.join('\n')).toBe('validation-required')
+    expect(await fs.readFile(path.join(source.directory, 'scheduled_tasks.json'))).toEqual(bytes)
+    const saved = await fs.readFile(path.join(f.binding.root, 'scheduled_tasks.json'), 'utf8')
+    expect(JSON.parse(saved)).toMatchObject({
+      schemaVersion: 1, tasks: [{ id: 'fixture', revision: 1 }], extension: true,
+    })
+    expect(saved).toContain('"extensionId": 9007199254740997')
+    expect(saved).toContain('"ratio": 0.10000000000000001')
+    expect((await completeStorageMigration(f.binding, result.id!, f.hooks)).state).toBe('ready')
+  })
+
+  test.each([
+    ['a duplicate schema version', '{"schemaVersion":2,"schemaVersion":1,"tasks":[]}'],
+    ['a rounded schema version', '{"schemaVersion":1.0000000000000001,"tasks":[]}'],
+    ['a rounded task revision', '{"schemaVersion":1,"tasks":[{"id":"fixture","revision":1.0000000000000001}]}'],
+    ['a large number in place of a task', '{"tasks":[9007199254740997]}'],
+  ])('cold scheduled task import rejects %s before publication', async (_kind, original) => {
+    const f = await fixture()
+    f.hooks.upgradeJson = upgradePersistentStorageValue
+    const source = await f.owned('old', { 'scheduled_tasks.json': original })
+    const result = await executeStorageMigration({ binding: f.binding, sources: [source], hooks: f.hooks })
+    expect(result.state).toBe('blocked')
+    expect(await fs.readFile(path.join(source.directory, 'scheduled_tasks.json'), 'utf8')).toBe(original)
+    expect(await fs.exists(path.join(f.binding.root, 'scheduled_tasks.json'))).toBe(false)
+  })
+
+  test.each(['utf8', 'utf16le'] as const)('cold provider import accepts %s BOM on both sides of a managed merge', async encoding => {
+    const f = await fixture()
+    f.hooks.upgradeJson = upgradePersistentStorageValue
+    const encoded = (json: string) => Buffer.from('\uFEFF' + json, encoding)
+    const settings = encoded('{"env":{"SOURCE":"1"},"futureSource":"文献 📂 \uFFFD"}')
+    const index = encoded('{"providers":[],"activeId":null,"sourceId":9007199254740995}')
+    await f.owned('current', {
+      'echoflow-code/settings.json': encoded('{"env":{"TARGET":"2"},"futureTarget":true}'),
+      'echoflow-code/providers.json': encoded('{"providers":[],"activeId":null,"targetId":9007199254740993}'),
+    })
+    const source = await f.owned('old', { 'cc-haha/settings.json': settings, 'cc-haha/providers.json': index })
+    const result = await executeStorageMigration({ binding: f.binding, sources: [source], hooks: f.hooks })
+    expect(result.state, result.issues.join('\n')).toBe('validation-required')
+    expect(await fs.readFile(path.join(source.directory, 'cc-haha/settings.json'))).toEqual(settings)
+    expect(await fs.readFile(path.join(source.directory, 'cc-haha/providers.json'))).toEqual(index)
+    expect(JSON.parse(await fs.readFile(path.join(f.binding.internalDir, 'settings.json'), 'utf8'))).toEqual({
+      env: { TARGET: '2', SOURCE: '1' }, futureSource: '文献 📂 \uFFFD', futureTarget: true,
+    })
+    const saved = await fs.readFile(path.join(f.binding.internalDir, 'providers.json'), 'utf8')
+    expect(saved).toContain('"targetId": 9007199254740993')
+    expect(saved).toContain('"sourceId": 9007199254740995')
+    expect((await completeStorageMigration(f.binding, result.id!, f.hooks)).state).toBe('ready')
+  })
+
+  test('cold provider import preserves precise extensions through settings upgrade and merge', async () => {
+    const f = await fixture()
+    f.hooks.upgradeJson = upgradePersistentStorageValue
+    await f.owned('current', { 'echoflow-code/settings.json': '{"targetId":9007199254740993,"ratio":1.0000000000000001}' })
+    const source = await f.owned('old', { 'cc-haha/settings.json': '{"sourceId":9007199254740995}' })
+    const result = await executeStorageMigration({ binding: f.binding, sources: [source], hooks: f.hooks })
+    expect(result.state, result.issues.join('\n')).toBe('validation-required')
+    const settings = await fs.readFile(path.join(f.binding.internalDir, 'settings.json'), 'utf8')
+    expect(settings).toContain('"targetId": 9007199254740993')
+    expect(settings).toContain('"ratio": 1.0000000000000001')
+    expect(settings).toContain('"sourceId": 9007199254740995')
+    expect((await completeStorageMigration(f.binding, result.id!, f.hooks)).state).toBe('ready')
+  })
+
+  test.each([
+    ['rounded collision', '{"externalId":9007199254740993}'],
+    ['number versus object', '{"extension":9007199254740993}'],
+    ['duplicate schema', '{"schemaVersion":2,"schemaVersion":1}'],
+    ['fractional schema', '{"schemaVersion":1.0000000000000001}'],
+  ])('cold provider import refuses a hidden %s without replacing either settings file', async (_kind, original) => {
+    const f = await fixture()
+    f.hooks.upgradeJson = upgradePersistentStorageValue
+    const current = '{"externalId":9007199254740992,"extension":{}}'
+    await f.owned('current', { 'echoflow-code/settings.json': current })
+    const source = await f.owned('old', { 'cc-haha/settings.json': original })
+    const result = await executeStorageMigration({ binding: f.binding, sources: [source], hooks: f.hooks })
+    expect(result.state).toBe('blocked')
+    expect(await fs.readFile(path.join(f.binding.internalDir, 'settings.json'), 'utf8')).toBe(current)
+    expect(await fs.readFile(path.join(source.directory, 'cc-haha/settings.json'), 'utf8')).toBe(original)
+  })
+
+  test('cold provider import rejects damaged UTF-8 in staged settings without replacing originals', async () => {
+    const f = await fixture()
+    f.hooks.upgradeJson = upgradePersistentStorageValue
+    const bytes = Buffer.from('{"extension":"\xff"}', 'latin1')
+    const source = await f.owned('old', { 'cc-haha/settings.json': bytes })
+    const result = await executeStorageMigration({ binding: f.binding, sources: [source], hooks: f.hooks })
+    expect(result.state).toBe('blocked')
+    expect(await fs.readFile(path.join(source.directory, 'cc-haha/settings.json'))).toEqual(bytes)
+    expect(await fs.exists(path.join(f.binding.internalDir, 'settings.json'))).toBe(false)
   })
 
   test('merges nonconflicting structured settings and preserves unknown fields in target preimages', async () => {

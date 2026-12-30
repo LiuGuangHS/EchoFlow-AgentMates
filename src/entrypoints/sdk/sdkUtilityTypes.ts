@@ -1,4 +1,7 @@
 import type { BetaUsage } from '@anthropic-ai/sdk/resources/beta/messages/messages.mjs'
+import type { ReportedCost } from '../../services/api/emptyUsage.js'
+
+export type { ReportedCost }
 
 // normalizeUsage fills in counters and defaults. A missing credit decision or
 // output breakdown has no equivalent zero value.
@@ -6,7 +9,7 @@ export type NonNullableUsage = {
   [K in keyof BetaUsage]: K extends 'fallback_credit' | 'output_tokens_details'
     ? BetaUsage[K]
     : NonNullable<BetaUsage[K]>
-}
+} & { cost?: ReportedCost }
 
 export const EMPTY_USAGE: Readonly<NonNullableUsage> = {
   input_tokens: 0,

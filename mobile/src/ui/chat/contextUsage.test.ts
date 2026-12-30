@@ -99,6 +99,86 @@ describe('parseSessionUsage', () => {
     `)
   })
 
+  test('session cost provenance: the sheet keeps zero-token reports and mixed amounts verbatim', () => {
+    phoneScreen(`
+      const { ContextSheet } = require('./src/ui/chat/ContextSheet')
+      const { parseSessionUsage } = require('./src/ui/chat/contextUsage')
+      const show = usage => JSON.stringify(ContextSheet({
+        visible: true, onClose() {}, summary: { source: null }, stats: parseSessionUsage({ usage }),
+      }))
+      const reported = show({ totalInputTokens: 0, totalOutputTokens: 0, costKind: 'reported', costDisplay: '0.000007 USD' })
+      assert.match(reported, /会话费用（服务商回报）.*0[.]000007 USD/)
+      assert.doesNotMatch(reported, /估算/)
+      const mixed = show({ totalInputTokens: 1, costKind: 'mixed', costDisplay: '0.14 CAD + ~$0.0002' })
+      assert.match(mixed, /费用含估算.*0[.]14 CAD [+] ~[$]0[.]0002/)
+    `)
+  })
+
+  test('session cost provenance: the sheet withholds unpriced and ambiguous amounts but keeps known models', () => {
+    phoneScreen(`
+      const { ContextSheet } = require('./src/ui/chat/ContextSheet')
+      const { parseSessionUsage } = require('./src/ui/chat/contextUsage')
+      const stats = parseSessionUsage({ usage: {
+        totalInputTokens: 4, hasUnknownModelCost: true, totalCostUSD: 99.99, costDisplay: '$99.99',
+        models: [
+          { model: 'legacy', costDisplay: '$88.88' },
+          { model: 'unknown', costDisplay: 'n/a', costUSD: 11.1098 },
+          { model: 'free', costKind: 'reported', costDisplay: '0 USD' },
+          { model: 'priced', costKind: 'estimate', costDisplay: '$0.0002' },
+        ],
+      } })
+      const sheet = JSON.stringify(ContextSheet({ visible: true, onClose() {}, summary: { source: null }, stats }))
+      assert.match(sheet, /含未知报价/)
+      assert.doesNotMatch(sheet, /99[.]99|88[.]88|11[.]1098|n[/]a/)
+      assert.match(sheet, /free.*服务商回报费用.*0 USD/)
+      assert.match(sheet, /priced.*估算.*[$]0[.]0002/)
+    `)
+  })
+
+  test('session cost provenance: missing prices and empty estimates never become receipts', () => {
+    for (const costDisplay of [undefined, ' ', ' N/A ']) {
+      const usage = { totalInputTokens: 1, totalCostUSD: 7, costDisplay }
+      expect(parseSessionUsage({ usage })).toEqual({ tokensPerSecond: null, cacheHitRate: 0 })
+    }
+    expect(parseSessionUsage({ usage: { costKind: 'estimate', costDisplay: '$0.0000' } })).toBeNull()
+  })
+
+  test.each([undefined, '  ', ' n/a ', ' N/A '])(
+    'session cost provenance: hides unmarked model prices when the total is %p despite a clear flag',
+    (costDisplay) => {
+      const stats = parseSessionUsage({ usage: {
+        source: 'transcript', totalInputTokens: 1, hasUnknownModelCost: false, costDisplay,
+        models: [
+          { model: 'legacy', costDisplay: '$88.88' },
+          { model: 'unpriced', costKind: 'estimate', costDisplay: ' n/A ' },
+          { model: 'free', costKind: 'reported', costDisplay: '0 CHF' },
+          { model: 'priced', costKind: 'estimate', costDisplay: '$0.0002' },
+          { model: 'mixed', costKind: 'mixed', costDisplay: '2 JPY + ~$0.0004' },
+        ],
+      } })
+      expect(stats?.cost).toBeUndefined()
+      expect(stats?.modelCosts).toEqual([
+        { model: 'free', costKind: 'reported', cost: '0 CHF' },
+        { model: 'priced', costKind: 'estimate', cost: '$0.0002' },
+        { model: 'mixed', costKind: 'mixed', cost: '2 JPY + ~$0.0004' },
+      ])
+    }
+  )
+
+  test('session cost provenance: keeps unmarked historical estimates when the total is available', () => {
+    const stats = parseSessionUsage({ usage: {
+      source: 'transcript', totalInputTokens: 1, hasUnknownModelCost: false, costDisplay: '$0.0006',
+      models: [{ model: 'one', costDisplay: '$0.0002' }, { model: 'two', costDisplay: '$0.0004' }],
+    } })
+    expect(stats).toMatchObject({
+      costKind: 'estimate', cost: '$0.0006',
+      modelCosts: [
+        { model: 'one', costKind: 'estimate', cost: '$0.0002' },
+        { model: 'two', costKind: 'estimate', cost: '$0.0004' },
+      ],
+    })
+  })
+
   test('AGY inspections carry session counters and the original currency without invented cache or speed', () => {
     const runtimeUsage = {
       sessionUsage: { inputTokens: 19, outputTokens: 7 },
@@ -171,6 +251,58 @@ describe('fetchContextInspection', () => {
     expect(result.snapshot).toMatchObject({ used: 9, window: 90 })
     expect(result.stats).not.toBeNull()
     expect(result.failed).toBe(false)
+  })
+  test('session cost provenance: the API client distinguishes cold receipts from an empty CLI estimate', () => {
+    phoneScreen(`
+      const { ApiClient } = require('./src/core/client')
+      const { ContextSheet, useContextInspection } = require('./src/ui/chat/ContextSheet')
+      const host = { id: 'fixture', name: 'host', url: 'https://fixture.invalid', auth: 'remote' }
+      const sessionId = 'cold'
+      const page = screen(useContextInspection)
+      let usage
+      const client = new ApiClient(host, 'fixture', {
+        fetch: async url => {
+          const active = usage.source === 'current_process'
+          const context = active ? { context: { totalTokens: 0 } } : { contextEstimate: { totalTokens: 20 } }
+          const body = url.endsWith('usageOnly=1') ? { usage } : context
+          return Response.json({ active, status: { sessionId }, ...body })
+        },
+      })
+      const read = async fields => {
+        usage = { source: 'transcript', totalInputTokens: 0, totalOutputTokens: 0, ...fields }
+        const input = { client, sessionId, active: true, refreshKey: usage }
+        page.render(input)
+        await tick()
+        const result = page.render(input)
+        assert.equal(result.loading, false)
+        assert.equal(result.failed, false)
+        assert.equal(result.snapshot.estimate, usage.source === 'transcript')
+        return result.stats
+      }
+      assert.deepEqual(await read({
+        totalInputTokens: 1, hasUnknownModelCost: false, costDisplay: ' n/A ', totalCostUSD: 9,
+        models: [{ model: 'legacy', costDisplay: '$9.00' }],
+      }), { tokensPerSecond: null, cacheHitRate: 0 })
+      const price = { costKind: 'reported', costDisplay: '0 JPY' }
+      assert.deepEqual(await read({ ...price, models: [{ model: 'free', ...price }] }), {
+        costKind: 'reported', cost: '0 JPY', tokensPerSecond: null, cacheHitRate: null,
+      })
+      const empty = { source: 'current_process', totalCostUSD: 0, costDisplay: '$0.0000', models: [] }
+      assert.equal(await read(empty), null)
+      assert.equal(await read({ ...empty, costKind: 'estimate' }), null)
+      const stats = await read({
+        hasUnknownModelCost: true, totalCostUSD: 3.14, costDisplay: 'n/a',
+        models: [
+          { model: 'legacy', costDisplay: '$3.14' },
+          { model: 'free', ...price },
+          { model: 'priced', costKind: 'estimate', costDisplay: '$0.0006' },
+        ],
+      })
+      const sheet = JSON.stringify(ContextSheet({ visible: true, onClose() {}, summary: { source: null }, stats }))
+      assert.match(sheet, /含未知报价.*free.*服务商回报费用.*0 JPY.*priced.*估算费用.*[$]0[.]0006/)
+      assert.doesNotMatch(sheet, /legacy|3[.]14|n[/]a/)
+      page.dispose()
+    `)
   })
   test('one successful AGY inspection can recover both parts and drops a mismatched session', async () => {
     const runtimeUsage = { sessionUsage: { inputTokens: 11, outputTokens: 13 }, contextUsed: 0, contextSize: 100 }

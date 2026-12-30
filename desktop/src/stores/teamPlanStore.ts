@@ -6,7 +6,7 @@ import { getPhoneWorkspace } from '../lib/phoneWorkspace'
 import { isTeamPlanActive } from '@/lib/teamRunning'
 import { teamPlansApi, type TeamMemberChoice, type TeamPlanAction, type TeamPlanEdits, type TeamRuntimeControl } from '@/api/teamPlans'
 import { isPhoneWorkspaceRoute } from '../../../src/shared/phoneWorkspace'
-import type { TeamPlanRecord } from '../../../src/shared/teamPlan'
+import type { TeamPlanIdentity, TeamPlanRecord } from '../../../src/shared/teamPlan'
 
 export type TeamPlanDraft = TeamPlanEdits & { planId: string; revision: number; dirty: boolean; baseline: TeamPlanEdits }
 export type TeamPlanEntry = {
@@ -62,6 +62,7 @@ function reconcile(entry: TeamPlanEntry, plan: TeamPlanRecord | null, control?: 
 
 type TeamPlanState = {
   bySession: Record<string, TeamPlanEntry>
+  reviewTarget?: TeamPlanIdentity
   refresh: (sessionId: string) => Promise<void>
   beginEdit: (sessionId: string) => void
   edit: (sessionId: string, edits: Partial<TeamPlanEdits>) => void
@@ -251,5 +252,5 @@ subscribeConnection(() => {
   reads.clear()
   epochs.clear()
   actionRequests.clear()
-  useTeamPlanStore.setState({ bySession: {} })
+  useTeamPlanStore.setState({ bySession: {}, reviewTarget: undefined })
 })

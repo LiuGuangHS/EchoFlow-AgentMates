@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite'
 import { afterEach, beforeEach, expect, it } from 'bun:test'
-import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { handleActivityStatsApi } from '../api/activityStats.js'
@@ -77,6 +77,52 @@ async function stats(source = '', range = 'all') {
   return await response.json() as { source: string; stats: ClaudeCodeStats }
 }
 
+const emptyUsage = {
+  inputTokens: 0, outputTokens: 0, cacheReadInputTokens: 0, cacheCreationInputTokens: 0,
+  costUSD: 0, webSearchRequests: 0, contextWindow: 0, maxOutputTokens: 0,
+}
+
+it.each(['base', 'native'])('preserves a sessionless zero receipt on the %s side of a merge', async side => {
+  const { stats: empty } = await stats('?source=antigravity')
+  const model = 'claude-opus-5-5'
+  const receipt = { ...empty, modelUsage: { [model]: { ...emptyUsage, reportedCosts: { CAD: 0 } } } }
+  const active = {
+    ...empty, totalSessions: 1,
+    modelUsage: { [model]: { ...emptyUsage, inputTokens: 1_000, costUSD: 0.004 } },
+  }
+  const combined = side === 'base'
+    ? mergeActivityStats(receipt, active, new Date())
+    : mergeActivityStats(active, receipt, new Date())
+  expect(combined.modelUsage[model]).toMatchObject({
+    reportedCosts: { CAD: 0 }, inputTokens: 1_000, estimatedCostUSD: 0.004, costUSD: 0.004,
+  })
+  expect(combined.totalSessions).toBe(1)
+  expect(combined.unpricedModels).toEqual([])
+})
+
+it.each(['base', 'native'])('excludes the %s legacy unpriced budget from the merged estimate', async side => {
+  const { stats: empty } = await stats('?source=antigravity')
+  const legacy = {
+    ...empty, totalSessions: 1, unpricedModels: ['partner', 'partial'],
+    modelUsage: {
+      partner: { ...emptyUsage, inputTokens: 5, costUSD: 99 },
+      partial: { ...emptyUsage, outputTokens: 2, reportedCosts: { USD: 0 } },
+    },
+  }
+  const billed = {
+    ...empty, totalSessions: 1,
+    modelUsage: { partner: { ...emptyUsage, reportedCosts: { EUR: 1.5 }, estimatedCostUSD: 0.004, costUSD: 0.004 } },
+  }
+  const combined = side === 'base'
+    ? mergeActivityStats(legacy, billed, new Date())
+    : mergeActivityStats(billed, legacy, new Date())
+  expect(combined.modelUsage.partner).toMatchObject({
+    reportedCosts: { EUR: 1.5 }, estimatedCostUSD: 0.004, costUSD: 99.004, costUnavailable: true,
+  })
+  expect(combined.unpricedModels).toEqual(['partial', 'partner'])
+  expect(legacy.modelUsage.partner).not.toHaveProperty('costUnavailable')
+})
+
 it('routes all, Claude and Antigravity independently and counts only completed, owned planner steps', async () => {
   const path = dbFile('native')
   const db = await fixture(path, 'gemini-pro-orchestrator')
@@ -113,6 +159,127 @@ it('routes all, Claude and Antigravity independently and counts only completed, 
   expect((await request('?source=other')).status).toBe(400)
   expect(await readFile(path)).toEqual(before)
   expect(await readdir(dirname(path))).toEqual(['native.db'])
+})
+
+it('late activity model moves the original receipt and tokens while keeping unrelated unknown usage', async () => {
+  const project = join(sandbox, 'local', 'projects', 'test')
+  await mkdir(project, { recursive: true })
+  const timestamp = new Date(Date.now() - 86_400_000).toISOString()
+  const block = (requestId: string, usage: object, model?: string) => JSON.stringify({
+    type: 'assistant', uuid: requestId + (model ? '-tail' : '-first'), timestamp, requestId,
+    message: { id: 'reply', role: 'assistant', model, content: [], usage },
+  })
+  const counted = { output_tokens: 11, cost_usd: 0.25 }
+  const fee = { cost: { amount: 1.5, currency: 'EUR' } }
+  await writeFile(join(project, 'late.jsonl'), [
+    block('counted', counted), block('counted', counted, 'claude-sonnet-4'),
+    block('fee', fee), block('fee', fee, 'receipt-only'),
+    block('unresolved', { input_tokens: 3 }),
+  ].join('\n') + '\n')
+
+  for (const range of ['7d', '30d', 'all']) {
+    const result = (await stats('?source=claude', range)).stats
+    expect(result.modelUsage, range).toMatchObject({
+      'claude-sonnet-4': { outputTokens: 11, reportedCosts: { USD: 0.25 }, costUSD: 0.25 },
+      'receipt-only': { outputTokens: 0, reportedCosts: { EUR: 1.5 }, costUSD: 0 },
+      unknown: { inputTokens: 3, outputTokens: 0, costUSD: 0 },
+    })
+    expect(result.modelUsage.unknown?.reportedCosts).toBeUndefined()
+    expect(result.unpricedModels).toEqual(['unknown'])
+    expect(result.dailyModelTokens).toEqual([
+      { date: timestamp.slice(0, 10), tokensByModel: { 'claude-sonnet-4': 11, unknown: 3 } },
+    ])
+  }
+})
+
+it('late activity model corrects a cached prefix once across midnight and preserves same-name model leaves', async () => {
+  const project = join(sandbox, 'local', 'projects', 'test')
+  const file = join(project, 'cached.jsonl')
+  await mkdir(project, { recursive: true })
+  const today = new Date()
+  const yesterday = new Date(today.getTime() - 86_400_000)
+  const block = (requestId: string, usage: object, model?: string, time = yesterday) => JSON.stringify({
+    type: 'assistant', requestId, timestamp: time.toISOString(), uuid: requestId + time.toISOString(),
+    message: { id: 'reply', model, role: 'assistant', content: [], usage },
+  }) + '\n'
+  const paid = { output_tokens: 11, cost_usd: 0.25 }
+  await writeFile(file, block('first', paid) + block('other', { output_tokens: 2, cost_usd: 1 }, 'b/sonnet') +
+    block('unresolved', { output_tokens: 3 }))
+  const before = (await stats('?source=claude')).stats
+  expect(before.modelUsage.unknown).toMatchObject({ outputTokens: 14, reportedCosts: { USD: 0.25 } })
+  await appendFile(file, block('first', paid, 'a/sonnet', today))
+  for (const range of ['all', '7d', '30d', 'all']) {
+    const result = (await stats('?source=claude', range)).stats
+    expect(result.modelUsage, range).toMatchObject({
+      'a/sonnet': { outputTokens: 11, reportedCosts: { USD: 0.25 } },
+      'b/sonnet': { outputTokens: 2, reportedCosts: { USD: 1 } },
+      unknown: { outputTokens: 3, costUSD: 0 },
+    })
+    expect(result.modelUsage.unknown?.reportedCosts, range).toBeUndefined()
+    expect(result.dailyModelTokens, range).toEqual([{
+      date: yesterday.toISOString().slice(0, 10), tokensByModel: { 'a/sonnet': 11, 'b/sonnet': 2, unknown: 3 },
+    }])
+  }
+})
+
+it('reported cost in the activity API keeps zero and original currencies alongside native estimates and unknown requests', async () => {
+  const db = await fixture(dbFile('native'), 'Claude Opus 5.5 (High)')
+  try {
+    step(db, field(2, 1_000))
+  } finally { db.close() }
+  const project = join(sandbox, 'local', 'projects', 'test')
+  await mkdir(project, { recursive: true })
+  const model = 'claude-opus-5-5'
+  const row = (id: string, model: string, usage: object) => JSON.stringify({
+    type: 'assistant', uuid: id, timestamp: new Date().toISOString(),
+    message: { id, role: 'assistant', model, content: [], usage },
+  })
+  await writeFile(join(project, 'local.jsonl'), [
+    row('paid', model, { output_tokens: 8, cost: 0.125, currency: 'USD' }),
+    row('free', 'third-party', { input_tokens: 50, cost_usd: 0 }),
+    row('receipt-only', 'fee-only', { cost: { amount: 0, currency: 'CAD' } }),
+    row('foreign', 'partial', { output_tokens: 2, cost: { amount: 1.5, currency: 'EUR' } }),
+    row('unknown', 'partial', { output_tokens: 3, cost: 2 }),
+  ].join('\n') + '\n')
+  const combined = (await stats('', '7d')).stats
+  const usage = combined.modelUsage[model]!
+  expect(usage.reportedCosts).toEqual({ USD: 0.125 })
+  expect(usage.estimatedCostUSD).toBeCloseTo(0.004, 10)
+  expect(usage.costUSD).toBeCloseTo(0.129, 10)
+  expect(combined.modelUsage['third-party']?.reportedCosts).toEqual({ USD: 0 })
+  expect(combined.modelUsage['fee-only']?.reportedCosts).toEqual({ CAD: 0 })
+  expect(combined.modelUsage.partial).toMatchObject({ reportedCosts: { EUR: 1.5 }, costUSD: 0, outputTokens: 5 })
+  expect(combined.unpricedModels).toEqual(['partial'])
+})
+
+it.each(['all', '7d'])('keeps unpriced native usage visible beside an older receipt and its covered tail (%s)', async range => {
+  const db = await fixture(dbFile('native'), 'partner')
+  try {
+    step(db, field(2, 3))
+  } finally { db.close() }
+  const project = join(sandbox, 'local', 'projects', 'test')
+  const file = join(project, 'archived.jsonl')
+  await mkdir(project, { recursive: true })
+  const block = (daysAgo: number, usage: object) => JSON.stringify({
+    type: 'assistant', requestId: 'paid', uuid: 'block-' + daysAgo,
+    timestamp: new Date(fixtureTime * 1000 - daysAgo * 86_400_000).toISOString(),
+    message: { id: 'reply', role: 'assistant', model: 'partner', content: [], usage },
+  }) + '\n'
+  await writeFile(file, block(8, { output_tokens: 5, cost: { amount: 1.5, currency: 'EUR' } }) +
+    block(1, { output_tokens: 7 }))
+
+  const local = (await stats('?source=claude', range)).stats
+  expect(local.unpricedModels).toEqual([])
+  // Force the all-time read to use only the persisted bill. The bounded
+  // read counts the extra tokens without charging the old receipt again.
+  if (range === 'all') await rm(file)
+  const combined = (await stats('', range)).stats
+  const usage = combined.modelUsage.partner!
+  expect(usage).toMatchObject({ inputTokens: 3, outputTokens: range === 'all' ? 7 : 2, costUSD: 0 })
+  expect(usage.reportedCosts).toEqual(range === 'all' ? { EUR: 1.5 } : undefined)
+  expect(usage.estimatedCostUSD).toBeUndefined()
+  expect(combined.unpricedModels).toEqual(['partner'])
+  expect(usage.costUnavailable).toBe(true)
 })
 
 it('reads active WAL through a symlink, deduplicates roots, and invalidates same-session totals on a new step', async () => {

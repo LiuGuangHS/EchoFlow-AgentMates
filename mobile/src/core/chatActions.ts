@@ -23,7 +23,7 @@ export function acceptsRuntimeResponse(
   message: Extract<ClientMessage, { type: 'permission_response' }>,
 ) {
   const choices = runtimeChoices(state, request)
-  if (!choices || request.requestId !== message.requestId ||
+  if (!choices || request.requestId !== message.requestId || request.requestInstanceId !== message.requestInstanceId ||
       message.permissionUpdates?.length || message.runtimeOverride) return false
   if (message.rule !== undefined) return message.rule === 'always' && message.allowed === true &&
     choices.kind === 'tool' && !!choices.alwaysLabel && !message.updatedInput

@@ -24,7 +24,7 @@ beforeEach(() => {
   vi.spyOn(reviewApi, 'getRevision').mockRejectedValue(new Error('Offline revision probe'))
   useWorkspaceStore.setState({ bySession: {} })
   useWorkspaceReviewStore.setState({ byKey: {} })
-  useWorkspaceChatContextStore.setState({ referencesBySession: {} })
+  useWorkspaceChatContextStore.setState(useWorkspaceChatContextStore.getInitialState(), true)
 })
 
 afterEach(() => {
@@ -46,6 +46,141 @@ async function startComment(kind: 'git' | 'turn') {
   fireEvent.change(editor()!, { target: { value: 'pending note' } })
   await act(async () => { fireEvent.click(screen.getByTestId('workspace-review-refresh')) })
 }
+
+async function submitReviewNote() {
+  render(review(sessionId, 'git'))
+  fireEvent.click(await screen.findByRole('button', { name: `Comment on ${path} old line 4` }))
+  fireEvent.change(editor()!, { target: { value: 'Please explain this removal' } })
+  fireEvent.keyDown(editor()!, { key: 'Enter', ctrlKey: true })
+  expect(screen.getByText('Draft')).toBeVisible()
+  const context = useWorkspaceChatContextStore.getState()
+  const submitted = context.referencesBySession[sessionId]!
+  expect(submitted[0]).toMatchObject({ version: 1, snapshot: 'v1', source, quote: 'before' })
+  act(() => {
+    context.submitReferences(sessionId, submitted, { deliveryId: 'send-1' })
+    context.confirmReviewDelivery(sessionId, 'send-1')
+  })
+  expect(screen.getByText('Delivered')).toBeVisible()
+  act(() => context.completeReviewTurn(sessionId))
+  expect(screen.getByText('Ready to verify')).toBeVisible()
+  return context
+}
+
+it('reopens the matching collapsed review from the inbox and reveals the original row', async () => {
+  vi.spyOn(reviewApi, 'getStatus').mockResolvedValue(status)
+  vi.spyOn(reviewApi, 'getDiff').mockResolvedValue(original)
+  const context = await submitReviewNote()
+  const summary = screen.getByText('Review comments (1)')
+  fireEvent.click(summary)
+  const row = screen.getByRole('button', { name: `Comment on ${path} old line 4` }).closest('[data-diff-row-id]')!
+  const scroll = vi.fn()
+  Object.defineProperty(row, 'scrollIntoView', { value: scroll })
+  act(() => { context.openPendingReview(sessionId) })
+  expect(summary.closest('details')).toHaveAttribute('open')
+  expect(scroll).toHaveBeenCalledWith({ block: 'center' })
+})
+
+it('keeps matching review comments distinguishable and restores focus within the resolved row', async () => {
+  vi.spyOn(reviewApi, 'getStatus').mockResolvedValue(status)
+  vi.spyOn(reviewApi, 'getDiff').mockResolvedValue(original)
+  const context = useWorkspaceChatContextStore.getState()
+  for (const snapshot of ['same-prefix-aaa', 'same-prefix-bbb']) {
+    context.addReference(sessionId, {
+      kind: 'code-comment', path, name: 'feature.ts', source, snapshot, hunkId: 'hunk-1',
+      diffSide: 'old', lineStart: 4, lineEnd: 4, note: 'Please explain this removal', quote: 'before',
+    })
+  }
+  context.submitReferences(sessionId, useWorkspaceChatContextStore.getState().referencesBySession[sessionId]!, { deliveryId: 'send-1' })
+  context.confirmReviewDelivery(sessionId, 'send-1')
+  context.completeReviewTurn(sessionId)
+  render(review(sessionId, 'git'))
+  await screen.findByRole('button', { name: `Comment on ${path} old line 4` })
+  expect(screen.getByText(/Snapshot same-prefix-aaa/)).toBeVisible()
+  expect(screen.getByText(/Snapshot same-prefix-bbb/)).toBeVisible()
+  const resolve = screen.getAllByRole('button', { name: 'Mark resolved' })[1]!
+  resolve.focus()
+  fireEvent.click(resolve)
+  expect(screen.getAllByRole('button', { name: `${path} · old L4` })[1]).toHaveFocus()
+  expect(context.getPendingReviewCount(sessionId)).toBe(1)
+})
+
+it('reveals the whole follow-up form and returns focus to its trigger when cancelled', async () => {
+  vi.spyOn(reviewApi, 'getStatus').mockResolvedValue(status)
+  vi.spyOn(reviewApi, 'getDiff').mockResolvedValue(original)
+  await submitReviewNote()
+  const followUp = screen.getByRole('button', { name: 'Follow up' })
+  const scroll = vi.fn()
+  const previous = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollIntoView')
+  Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', { configurable: true, value: scroll })
+  try {
+    fireEvent.click(followUp)
+    const question = screen.getByRole('textbox', { name: 'Follow-up question' })
+    const submit = screen.getByRole('button', { name: 'Add to chat draft' })
+    expect(question).toHaveFocus()
+    expect(scroll.mock.contexts.some(element =>
+      element instanceof HTMLElement && element.contains(question) && element.contains(submit),
+    )).toBe(true)
+    scroll.mockClear()
+    fireEvent.change(question, { target: { value: 'Check again' } })
+    expect(scroll).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    expect(followUp).toHaveFocus()
+    fireEvent.click(followUp)
+    expect(screen.getByRole('textbox', { name: 'Follow-up question' })).toHaveValue('')
+  } finally {
+    if (previous) Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', previous)
+    else Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView')
+  }
+})
+
+it('relocates a unique old-side quote and adds the follow-up to the chat as a new version', async () => {
+  vi.spyOn(reviewApi, 'getStatus').mockResolvedValueOnce(status).mockResolvedValue({ ...status, snapshot: 'v2' })
+  vi.spyOn(reviewApi, 'getDiff').mockResolvedValueOnce(original).mockResolvedValue({
+    ...original, snapshot: 'v2', diff: diff.replace('-4', '-12'),
+  })
+  const context = await submitReviewNote()
+  fireEvent.click(screen.getByTestId('workspace-review-refresh'))
+  const link = await screen.findByRole('button', { name: `${path} · old L12` })
+  const expectedRow = screen.getByRole('button', { name: `Comment on ${path} old line 12` }).closest('[data-diff-row-id]')!
+  const scroll = vi.fn()
+  Object.defineProperty(expectedRow, 'scrollIntoView', { value: scroll })
+  fireEvent.click(link)
+  expect(scroll).toHaveBeenCalledWith({ block: 'center' })
+  expect(screen.getByText(/Original quote/)).toHaveTextContent('old L4')
+  fireEvent.click(screen.getByRole('button', { name: 'Follow up' }))
+  const add = screen.getByRole('button', { name: 'Add to chat draft' })
+  expect(add).toBeDisabled()
+  fireEvent.change(screen.getByRole('textbox', { name: 'Follow-up question' }), { target: { value: 'What about the caller?' } })
+  add.focus()
+  fireEvent.click(add)
+  expect(screen.getByRole('button', { name: `${path} · old L12` })).toHaveFocus()
+  expect(context.getPendingReviewCount(sessionId)).toBe(0)
+  expect(useWorkspaceChatContextStore.getState().referencesBySession[sessionId]).toMatchObject([{
+    note: 'What about the caller?', source, snapshot: 'v2', version: 2, lineStart: 12, quote: 'before',
+  }])
+  expect(screen.getByText('Draft')).toBeVisible()
+})
+
+it.each(['ambiguous', 'absent', 'partial'] as const)('keeps the original quote for manual acceptance when the new diff is %s', async kind => {
+  vi.spyOn(reviewApi, 'getStatus').mockResolvedValueOnce(status).mockResolvedValue({
+    ...status, snapshot: 'v2', files: kind === 'absent' ? [] : status.files,
+  })
+  vi.spyOn(reviewApi, 'getDiff').mockResolvedValueOnce(original).mockResolvedValue({
+    ...original, snapshot: 'v2', partial: kind === 'partial',
+    diff: kind === 'ambiguous' ? diff + '@@ -9 +10 @@\n-before\n+other\n' : diff,
+  })
+  const context = await submitReviewNote()
+  fireEvent.click(screen.getByTestId('workspace-review-refresh'))
+  expect(await screen.findByText('Outdated location')).toBeVisible()
+  expect(screen.getByRole('button', { name: `${path} · old L4` })).toBeDisabled()
+  expect(context.getPendingReviewCount(sessionId)).toBe(1)
+  fireEvent.click(screen.getByText(/Original quote/))
+  expect(screen.getByText('before', { selector: 'pre' })).toBeVisible()
+  fireEvent.click(screen.getByRole('button', { name: 'Mark resolved' }))
+  expect(screen.getByText('Resolved')).toBeVisible()
+  expect(screen.getByText(/Original quote/)).toHaveFocus()
+  expect(context.getPendingReviewCount(sessionId)).toBe(0)
+})
 
 it.each(['same text', 'new lines'])('retains only the text of an old-side draft across snapshots with %s', async change => {
   vi.spyOn(reviewApi, 'getStatus').mockResolvedValueOnce(status).mockResolvedValue({ ...status, snapshot: 'v2' })

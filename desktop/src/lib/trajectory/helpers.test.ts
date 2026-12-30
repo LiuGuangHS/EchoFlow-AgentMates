@@ -72,6 +72,20 @@ describe('findChatRenderIndex', () => {
     expect(findChatRenderIndex(items, { toolUseId: 'missing', uuids: ['missing'] })).toBe(-1)
   })
 
+  it('follows the current approval instance from a cold placeholder to a loaded question without falling back to a retired UI id', () => {
+    const permission = { requestId: 'r', requestInstanceId: 'new' }
+    const old = { kind: 'message' as const, message: {
+      id: 'pending:r', type: 'permission_request', requestId: 'r', requestInstanceId: 'previous',
+    } }
+    const question = { kind: 'message' as const, message: {
+      id: 'replacement', type: 'tool_use', permissionRequestId: 'r', requestInstanceId: 'new',
+    } }
+    const target = { permission, uuids: ['pending:r'] }
+    expect(findChatRenderIndex([old], target)).toBe(-1)
+    expect(findChatRenderIndex([old, question], target)).toBe(1)
+    expect(findChatRenderIndex([{ ...old, message: { ...old.message, ...permission } }], target)).toBe(0)
+  })
+
   it('names the call a group renders, so the caller can open the group onto that row', () => {
     expect(findChatRenderTarget(items, { toolUseId: 'toolu_1' })).toEqual({ index: 1, toolUseId: 'toolu_1' })
     // Matched by its original id, the row is still found under the id it renders with.

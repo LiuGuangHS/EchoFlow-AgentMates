@@ -53,9 +53,9 @@ import { SegmentedControl } from '@/components/ui/SegmentedControl'
 import { Tooltip } from '@/components/ui/Tooltip'
 import type { SavedProvider, UpdateProviderInput, ProviderTestResult, ModelMapping, Model1mSupport, ApiFormat, ModelApiFormat, ProviderAuthStrategy, ProviderModelInfo, ProviderModelsErrorCode, ProviderProxyConfig, ProviderProxyMode } from '../../types/provider'
 import { groupProviderModels, hasPhoneProviderKey, needsSiHubLogin, providerModelsErrorKey, usesPairedProviderApi } from '../../lib/providerModels'
-import { resolveModelApiFormat } from '../../../../src/shared/modelApiFormats'
+import { resolveModelApiFormat, supportsClientIdentityOption, withoutClientIdentityOption } from '../../../../src/shared/modelApiFormats'
 import { hasProjectedCatalog, isAccountCatalog } from '../../../../src/shared/pairedProviderCatalog'
-import { baseProviderModelId as stripModel1mMarker } from '../../../../src/shared/providerModelSlots'
+import { baseProviderModelId as stripModel1mMarker, isFullProviderSettingsEnv } from '../../../../src/shared/providerModelSlots'
 import {
   getAutoCompactWindowErrorKey,
   getModelContextWindowErrorKey,
@@ -97,7 +97,11 @@ import { MagpieConnectBanner, MagpieLogo, MagpieModelChips, MagpieStatusLine } f
 import { MAGPIE_PRESET_ID, isMagpieProvider, magpieProviderDisplayName, useMagpieStore } from '../../stores/magpieStore'
 import { ModelIdCombobox } from '../../components/settings/ModelIdCombobox'
 import { ProviderRequestCompatibilityFields } from '@/components/settings/ProviderRequestCompatibilityFields'
-import { compatibilityForm, invalidCompatibilityNumber, parseCompatibilityForm, parseAnthropicBudgetForm, pickOutputBudget, readCompatibilityEditorJson, writeCompatibilityJson, type RequestCompatibilityForm } from '../../lib/providerRequestCompatibility'
+import {
+  compatibilityForm, invalidCompatibilityNumber, parseCompatibilityForm, parseAnthropicBudgetForm,
+  pickOutputBudget, PROVIDER_OUTPUT_BUDGET_ENV_KEY, readCompatibilityEditorJson,
+  writeCompatibilityJson, type RequestCompatibilityForm,
+} from '../../lib/providerRequestCompatibility'
 import { ProviderImageGenerationFields, type ImageGenerationFormValue } from '../../components/settings/ProviderImageGenerationFields'
 import { BUILT_IN_PROVIDER_IDS, CLAUDE_OFFICIAL_PROVIDER_ID, OPENAI_OFFICIAL_PROVIDER_ID } from '../../constants/openaiOfficialProvider'
 import { GROK_OFFICIAL_PROVIDER_ID } from '../../constants/grokOfficialProvider'
@@ -106,7 +110,10 @@ import { ApiError, getBaseUrl } from '../../api/client'
 import { connectionSignal, subscribeConnection } from '../../api/connectionLifetime'
 import { queueModelWrite } from '../../api/models'
 import { getDesktopHost } from '../../lib/desktopHost'
-import { API_KEY_JSON_PLACEHOLDER, maskSettingsJsonSecrets, restoreSettingsJsonSecrets, stripProviderSettingsJsonEnv } from '../../lib/providerSettingsJson'
+import {
+  API_KEY_JSON_PLACEHOLDER, maskSettingsJsonSecrets, providerSettingsEnvChanges, readCompatibilityFragment,
+  restoreSettingsJsonSecrets, stripProviderSettingsJsonEnv,
+} from '../../lib/providerSettingsJson'
 import { cx } from '@/lib/cx'
 
 /** Section label inside the provider dialog — the same 13px label as a settings section. */
@@ -1259,11 +1266,11 @@ function getInitialModel1mSupport(
   provider?: SavedProvider,
 ): Model1mSupport {
   return {
-    main: provider?.model1mSupport?.main === true || hasModel1mMarker(models.main),
-    fable: !!models.fable?.trim() && (provider?.model1mSupport?.fable === true || hasModel1mMarker(models.fable)),
-    haiku: provider?.model1mSupport?.haiku === true || hasModel1mMarker(models.haiku),
-    sonnet: provider?.model1mSupport?.sonnet === true || hasModel1mMarker(models.sonnet),
-    opus: provider?.model1mSupport?.opus === true || hasModel1mMarker(models.opus),
+    main: provider?.model1mSupport?.main ?? hasModel1mMarker(models.main),
+    fable: !!models.fable?.trim() && (provider?.model1mSupport?.fable ?? hasModel1mMarker(models.fable)),
+    haiku: provider?.model1mSupport?.haiku ?? hasModel1mMarker(models.haiku),
+    sonnet: provider?.model1mSupport?.sonnet ?? hasModel1mMarker(models.sonnet),
+    opus: provider?.model1mSupport?.opus ?? hasModel1mMarker(models.opus),
   }
 }
 
@@ -1307,23 +1314,20 @@ function readSettingsEnvString(env: Record<string, unknown>, key: string): strin
   return trimmed || undefined
 }
 
-function readModelMappingFromSettingsEnv(env: Record<string, unknown>): Partial<ModelMapping> {
-  const hasModelEnv = [
-    'ANTHROPIC_MODEL',
-    'ANTHROPIC_DEFAULT_FABLE_MODEL',
-    'ANTHROPIC_DEFAULT_HAIKU_MODEL',
-    'ANTHROPIC_DEFAULT_SONNET_MODEL',
-    'ANTHROPIC_DEFAULT_OPUS_MODEL',
-  ].some((key) => Object.prototype.hasOwnProperty.call(env, key))
+function readModelMappingFromSettingsEnv(
+  env: Record<string, unknown>,
+  fullPreview: boolean,
+  inferMain: boolean,
+): Partial<ModelMapping> {
   const fable = readSettingsEnvString(env, 'ANTHROPIC_DEFAULT_FABLE_MODEL')
   const haiku = readSettingsEnvString(env, 'ANTHROPIC_DEFAULT_HAIKU_MODEL')
   const sonnet = readSettingsEnvString(env, 'ANTHROPIC_DEFAULT_SONNET_MODEL')
   const opus = readSettingsEnvString(env, 'ANTHROPIC_DEFAULT_OPUS_MODEL')
-  const main = readSettingsEnvString(env, 'ANTHROPIC_MODEL') ?? sonnet ?? haiku ?? opus
+  const main = readSettingsEnvString(env, 'ANTHROPIC_MODEL') ?? (inferMain ? sonnet ?? haiku ?? opus : undefined)
 
   return {
     ...(main ? { main } : {}),
-    ...(hasModelEnv ? { fable } : {}),
+    ...(fullPreview || 'ANTHROPIC_DEFAULT_FABLE_MODEL' in env ? { fable } : {}),
     ...(haiku ? { haiku } : {}),
     ...(sonnet ? { sonnet } : {}),
     ...(opus ? { opus } : {}),
@@ -1458,6 +1462,30 @@ function applyModelContextWindowsEnv(env: Record<string, unknown>, windows: Reco
   else delete env[MODEL_CONTEXT_WINDOWS_ENV_KEY]
 }
 
+// A preview includes inferred preset and 1M windows. Persist only changes to
+// that preview, keeping the original spelling of saved catalog keys.
+function editedModelContextWindows(
+  saved: SavedProvider['modelContextWindows'],
+  initial: Record<string, number>,
+  current: Record<string, number>,
+): UpdateProviderInput['modelContextWindows'] {
+  const models = new Set([...Object.keys(initial), ...Object.keys(current)])
+  if (!saved && !models.size) return null
+  const updated = new Map(Object.entries(saved ?? {}))
+  const names = new Map([...updated.keys()].map(name => [modelContextKey(name), name]))
+  let changed = false
+  for (const model of models) {
+    const value = current[model]
+    const name = names.get(modelContextKey(model)) ?? model
+    if (initial[model] === value || updated.get(name) === value) continue
+    changed = true
+    if (value === undefined) updated.delete(name)
+    else updated.set(name, value)
+  }
+  if (!changed) return undefined
+  return updated.size ? Object.fromEntries(updated) : null
+}
+
 function updateSettingsJsonModelContextWindows(
   raw: string,
   modelContextWindows: Record<string, number>,
@@ -1561,7 +1589,6 @@ function buildFallbackPreset(provider?: SavedProvider): ProviderPreset {
     apiFormat: provider?.apiFormat ?? 'anthropic',
     authStrategy: provider?.authStrategy,
     defaultModels: provider?.models ?? { main: '', haiku: '', sonnet: '', opus: '' },
-    modelContextWindows: provider?.modelContextWindows,
     defaultEnv: provider?.autoCompactWindow !== undefined
       ? { [AUTO_COMPACT_WINDOW_ENV_KEY]: String(provider.autoCompactWindow) }
       : undefined,
@@ -1680,15 +1707,21 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
   const [selectedFormat, setApiFormat] = useState<ApiFormat>(provider?.apiFormat ?? initialPreset.apiFormat ?? 'anthropic')
   const apiFormat = presetDrivesApiFormat ? selectedPreset.apiFormat : selectedFormat
   const environmentAuth = apiFormat === 'google_vertex' || apiFormat === 'bedrock_converse'
+  const allowClientIdentity = !browserMode && !echoFlowDraft && !provider?.credentialSource &&
+    (!provider?.runtimeKind || provider.runtimeKind === 'anthropic_compatible') &&
+    selectedPreset.id !== MAGPIE_PRESET_ID && selectedPreset.id !== 'echoflowsihub' &&
+    supportsClientIdentityOption(apiFormat, baseUrl)
   const [authStrategy, setAuthStrategy] = useState<ProviderAuthStrategy>(provider?.authStrategy ?? getPresetAuthStrategy(initialPreset))
   const [apiKey, setApiKey] = useState(browserMode ? '' : provider?.apiKey ?? '')
   const [showApiKey, setShowApiKey] = useState(false)
   const [keyEdited, setKeyEdited] = useState(false)
   const [proxyMode, setProxyMode] = useState<ProviderProxyMode>(provider?.proxy?.mode ?? 'follow_global')
-  const [proxyUrl, setProxyUrl] = useState(browserMode ? '' : provider?.proxy?.url ?? '')
   // Older LAN responses may still include credentials. Leave untouched fields on the host.
-  const keepRemoteProxy = browserMode && mode === 'edit' &&
-    proxyMode === (provider?.proxy?.mode ?? 'follow_global') && proxyUrl === ''
+  const initialProxyUrl = browserMode ? '' : provider?.proxy?.url ?? ''
+  const [proxyUrl, setProxyUrl] = useState(initialProxyUrl)
+  const keepSavedProxy = mode === 'edit' && (browserMode || !!provider?.proxy) &&
+    proxyMode === (provider?.proxy?.mode ?? 'follow_global') && proxyUrl === initialProxyUrl
+  const keepRemoteProxy = browserMode && keepSavedProxy
   const proxyUrlInvalid = !keepRemoteProxy && proxyMode === 'manual' && !isValidHttpProxyUrl(proxyUrl)
   const proxyFormValue: ProviderProxyConfig | null = proxyMode === 'manual'
     ? { mode: proxyMode, url: proxyUrl.trim() }
@@ -1705,6 +1738,7 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
     selectedPreset.modelContextWindows,
     contextDraft,
   )
+  const [initialWindows] = useState(configuredContextWindows)
   const [autoCompactWindow, setAutoCompactWindow] = useState(
     provider?.autoCompactWindow !== undefined
       ? String(provider.autoCompactWindow)
@@ -1743,11 +1777,15 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
   const modelsRequestRef = useRef(0)
   const [settingsJson, setSettingsJson] = useState('')
   const [settingsJsonError, setSettingsJsonError] = useState<string | null>(null)
-  const jsonPastedRef = useRef(false)
-  const settingsJsonUserEditedRef = useRef(false)
-  const originalEnv = useRef<Record<string, string>>({})
+  const [settingsLoadVersion, setSettingsLoadVersion] = useState(0)
+  // Form controls can fill in model slots after a paste. Only the user's own
+  // complete preview can express a deletion by omission.
+  const [settingsJsonEdit, setSettingsJsonEdit] = useState<'full' | 'fragment'>()
+  const settingsJsonUserEdited = settingsJsonEdit !== undefined
+  const [originalEnv, setOriginalEnv] = useState<Record<string, string> | null>()
   const providerProxyBaseUrl = useMemo(() => getProviderProxyBaseUrl(), [])
   const currentProviderSettings = {
+    settingsJsonUserEdited,
     compatibility,
     selectedPreset,
     baseUrl,
@@ -1765,19 +1803,18 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
   const providerSettingsRef = useRef(currentProviderSettings)
   providerSettingsRef.current = currentProviderSettings
 
-  // Load current settings.json and merge provider env vars
+  // A pasted endpoint can select another preset while the shared settings read
+  // is pending. Only an explicit preset reset starts a new read.
   useEffect(() => {
     if (browserMode) return
-    // Skip if JSON was just populated by user paste
-    if (jsonPastedRef.current) {
-      jsonPastedRef.current = false
-      return
-    }
     let cancelled = false
     import('../../api/providers').then(({ providersApi }) => {
       if (cancelled || owner.aborted) return
       providersApi.getSettings().then((settings) => {
-        if (cancelled || owner.aborted || settingsJsonUserEditedRef.current) return
+        if (cancelled || owner.aborted) return
+        const cleanedEnv = stripProviderSettingsJsonEnv((settings.env as Record<string, string>) || {}, presetDefaultEnvKeys)
+        setOriginalEnv(cleanedEnv)
+        if (providerSettingsRef.current.settingsJsonUserEdited) return
         const {
           compatibility,
           selectedPreset,
@@ -1797,9 +1834,6 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
         const autoCompactWindowEnv = autoCompactWindow.trim()
         const normalizedModels = normalizeModelMapping(models)
         const runtimeModels = applyModel1mSupportMapping(normalizedModels, model1mSupport)
-        const existingEnv = (settings.env as Record<string, string>) || {}
-        const cleanedEnv = stripProviderSettingsJsonEnv(existingEnv, presetDefaultEnvKeys)
-        originalEnv.current = cleanedEnv
         const mergedEnv: Record<string, unknown> = {
           ...cleanedEnv,
           ...omitAuthEnv(selectedPreset.defaultEnv),
@@ -1830,7 +1864,9 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
         delete merged.modelContext
         setSettingsJson(JSON.stringify(writeCompatibilityJson(merged, apiFormat === 'anthropic' ? parseAnthropicBudgetForm(compatibility) : parseCompatibilityForm(compatibility)), null, 2))
       }).catch(() => {
-        if (!cancelled && !settingsJsonUserEditedRef.current) {
+        if (cancelled || owner.aborted) return
+        setOriginalEnv(null)
+        if (!providerSettingsRef.current.settingsJsonUserEdited) {
           setSettingsJson((current) => current.trim() ? current : JSON.stringify({}, null, 2))
         }
       })
@@ -1839,7 +1875,7 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
       cancelled = true
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedPreset.id, providerProxyBaseUrl, browserMode])
+  }, [settingsLoadVersion, providerProxyBaseUrl, browserMode])
 
   // A fetched list only describes the endpoint and key it came from. cc-switch
   // shipped this without a guard and kept offering the previous provider's
@@ -1867,7 +1903,9 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
       onPickMagpie()
       return
     }
-    settingsJsonUserEditedRef.current = false
+    setSettingsJsonEdit(undefined)
+    setOriginalEnv(undefined)
+    setSettingsLoadVersion(version => version + 1)
     setSelectedPreset(preset)
     setCompatibility(compatibilityForm())
     setName(presetLabel(preset))
@@ -1905,7 +1943,8 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
     || (apiFormat !== 'anthropic' && invalidCompatibilityNumber(compatibility.outputTokenLimit))
   const canTestConnection = !proxyUrlInvalid && !compatibilityInvalid && !!baseUrl.trim()
     && !!models.main.trim() && (keepSavedKey || hasCredential)
-  const canSubmit = canTestConnection && !!name.trim() && (!imageGeneration.enabled || !!imageGeneration.model.trim())
+  const waitingForSettings = settingsJsonUserEdited && !echoFlowDraft && originalEnv === undefined
+  const canSubmit = !waitingForSettings && canTestConnection && !!name.trim() && (!imageGeneration.enabled || !!imageGeneration.model.trim())
     && !settingsJsonError && !autoCompactWindowErrorKey && modelContextWindowErrorSlots.length === 0
   const normalizedBaseUrl = normalizeProviderBaseUrl(baseUrl)
   const isPresetDefaultEndpoint = normalizedBaseUrl === normalizeProviderBaseUrl(echoFlowDraft ? echoFlowBaseUrl : selectedPreset.baseUrl)
@@ -2233,11 +2272,13 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
 
   const handleSubmit = async () => {
     if (!canSubmit || isSubmitting || owner.aborted) return
-    const storedCompatibility = apiFormat === 'anthropic' ? parseAnthropicBudgetForm(compatibility) : parseCompatibilityForm(compatibility)
+    const selectedCompatibility = apiFormat === 'anthropic' ? parseAnthropicBudgetForm(compatibility) : parseCompatibilityForm(compatibility)
+    const storedCompatibility = allowClientIdentity ? selectedCompatibility : withoutClientIdentityOption(selectedCompatibility)
     const parsedAutoCompactWindow = parseAutoCompactWindowInput(autoCompactWindow)
     const parsedModelContextWindows = configuredContextWindows
-    const storedModel1mSupport = hasAnyModel1mSupport(model1mSupport)
-      ? model1mSupport
+    const hasExtraSlots = Object.keys(provider?.model1mSupport ?? {}).some(key => !(key in DEFAULT_MODEL_1M_SUPPORT))
+    const storedModel1mSupport = hasAnyModel1mSupport(model1mSupport) || hasExtraSlots
+      ? { ...provider?.model1mSupport, ...model1mSupport }
       : undefined
     const storedImageGeneration = imageGeneration.enabled
       ? {
@@ -2253,6 +2294,7 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
     try {
       const saveSettings = async () => {
         if (echoFlowDraft || browserMode || !settingsJson.trim()) return
+        if (settingsJsonUserEdited && originalEnv === null) throw new Error('Unable to load shared provider settings')
         const parsed = restoreSettingsJsonSecrets(JSON.parse(settingsJson), settingsJson, apiKey)
         const { providersApi } = await import('../../api/providers')
         owner.throwIfAborted()
@@ -2260,22 +2302,28 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
         delete settings.requestCompatibility
         delete settings.model
         delete settings.modelContext
-        // The managed settings endpoint replaces the whole env. For an
-        // inactive card merge only explicit changes to non-provider keys.
+        // The provider write owns the generated fields. Older hosts replace
+        // the entire env, so apply shared edits to a fresh copy just before PUT.
         const { activeId } = useProviderStore.getState()
-        if (activeId && activeId !== provider?.id) {
-          if (settingsJsonUserEditedRef.current && settings.env) {
+        if (activeId) {
+          const changes = settingsJsonUserEdited && originalEnv && providerSettingsEnvChanges(
+            originalEnv, settings.env as Record<string, string>, presetDefaultEnvKeys,
+            activeId === provider?.id && settingsJsonEdit === 'full',
+          )
+          if (changes) {
             const current = await providersApi.getSettings()
             owner.throwIfAborted()
-            const env = { ...current.env as Record<string, string> }
-            const extras = stripProviderSettingsJsonEnv(settings.env as Record<string, string>, presetDefaultEnvKeys)
-            for (const [key, value] of Object.entries(extras)) {
-              if (value !== originalEnv.current[key]) env[key] = value
+            if (current.env !== undefined && (!current.env || typeof current.env !== 'object' || Array.isArray(current.env))) {
+              throw new Error('Unable to load shared provider settings')
             }
+            const env = { ...current.env, ...changes.updates }
+            for (const key of changes.removed) delete env[key]
             settings.env = env
           } else {
             delete settings.env
           }
+        } else if (!isFullProviderSettingsEnv(parsed.env)) {
+          settings.env = { ...originalEnv, ...settings.env as Record<string, string> }
         }
         await providersApi.updateSettings(settings)
       }
@@ -2328,23 +2376,40 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
           notes: notes.trim() || undefined,
         })
       } else if (provider) {
+        // A removed legacy suffix only changes its model ID. Leave the other
+        // suffixes intact unless this edit needs to write an explicit flag map.
+        const updateSupport = MODEL_SLOTS.some(slot =>
+          model1mSupport[slot] !== initialModel1mSupport[slot] &&
+          (provider.model1mSupport !== undefined || model1mSupport[slot]),
+        )
+        const editedModels = { ...normalizedModels }
+        if (!updateSupport) {
+          for (const slot of MODEL_SLOTS) {
+            const previous = provider.models[slot]
+            if (!previous || !hasModel1mMarker(previous) || model1mSupport[slot] !== initialModel1mSupport[slot]) continue
+            const current = editedModels[slot]
+            if (models[slot] === initialModels[slot]) editedModels[slot] = previous
+            else if (provider.model1mSupport?.[slot] === undefined && current) {
+              editedModels[slot] = applyModel1mSupport(current, model1mSupport[slot])
+            }
+          }
+        }
+        const modelContextWindows = editedModelContextWindows(provider.modelContextWindows, initialWindows, parsedModelContextWindows)
         const input: UpdateProviderInput = {
           name: name.trim(),
           baseUrl: baseUrl.trim(),
           authStrategy,
           apiFormat,
           requestCompatibility: storedCompatibility ?? null,
-          models: normalizedModels,
-          model1mSupport: storedModel1mSupport ?? null,
+          models: editedModels,
+          ...(updateSupport && { model1mSupport: storedModel1mSupport ?? null }),
           autoCompactWindow: parsedAutoCompactWindow ?? null,
-          modelContextWindows: Object.keys(parsedModelContextWindows).length > 0
-            ? parsedModelContextWindows
-            : null,
+          ...(modelContextWindows !== undefined && { modelContextWindows }),
           toolSearchEnabled,
           disableExperimentalBetas,
           supportsNestedToolResultMedia,
           imageGeneration: storedImageGeneration ?? null,
-          ...(!keepRemoteProxy && { proxy: proxyFormValue }),
+          ...(!keepSavedProxy && { proxy: proxyFormValue }),
           notes: notes.trim() || undefined,
         }
         if (apiKey.trim() || (environmentAuth && keyEdited && !browserMode)) input.apiKey = apiKey.trim()
@@ -2724,7 +2789,13 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
           </div>
         )}
 
-        <ProviderRequestCompatibilityFields value={compatibility} apiFormat={apiFormat} browserMode={browserMode} onChange={handleCompatibilityChange} />
+        <ProviderRequestCompatibilityFields
+          value={compatibility}
+          apiFormat={apiFormat}
+          browserMode={browserMode}
+          allowClientIdentity={allowClientIdentity}
+          onChange={handleCompatibilityChange}
+        />
 
         {apiFormat === 'anthropic' && (
           <div className="flex flex-col gap-1">
@@ -2869,17 +2940,27 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
             error={settingsJsonError ? t('settings.providers.jsonError', { error: settingsJsonError }) : undefined}
             value={displayedSettingsJson}
             onChange={(e) => {
-              settingsJsonUserEditedRef.current = true
               const raw = e.target.value
               try {
                 const parsed = restoreSettingsJsonSecrets(JSON.parse(raw), settingsJson, apiKey)
-                const nextCompatibility = readCompatibilityEditorJson(parsed, settingsJson)
-                const parsedContextWindows = readModelContextWindowsEnv(parsed.env?.[MODEL_CONTEXT_WINDOWS_ENV_KEY], t)
-                setCompatibility(compatibilityForm(nextCompatibility))
-                const synchronized = writeCompatibilityJson(parsed, apiFormat === 'anthropic' ? pickOutputBudget(nextCompatibility) : nextCompatibility)
+                if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) ||
+                    (parsed.env !== undefined && (!parsed.env || typeof parsed.env !== 'object' || Array.isArray(parsed.env)))) {
+                  throw new Error('settings.providers.compatibilityJsonError')
+                }
+                const env = parsed.env as Record<string, string> | undefined
+                const fullPreview = isFullProviderSettingsEnv(env)
+                setSettingsJsonEdit(fullPreview ? 'full' : 'fragment')
+                const parsedContextWindows = readModelContextWindowsEnv(env?.[MODEL_CONTEXT_WINDOWS_ENV_KEY], t)
+                let synchronized = parsed
+                if (fullPreview || parsed.requestCompatibility !== undefined || env?.[PROVIDER_OUTPUT_BUDGET_ENV_KEY] !== undefined) {
+                  const nextCompatibility = fullPreview
+                    ? readCompatibilityEditorJson(parsed, settingsJson)
+                    : readCompatibilityFragment(parsed, settingsJson, compatibility)
+                  setCompatibility(compatibilityForm(nextCompatibility))
+                  synchronized = writeCompatibilityJson(parsed, apiFormat === 'anthropic' ? pickOutputBudget(nextCompatibility) : nextCompatibility)
+                }
                 setSettingsJsonError(null)
                 // Auto-fill form fields from parsed JSON env
-                const env = parsed.env as Record<string, string> | undefined
                 if (env) {
                   let contextPreset = selectedPreset
                   const baseUrl = env.ANTHROPIC_BASE_URL?.trim()
@@ -2895,7 +2976,6 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
                         matchedPreset ?? selectablePresets.find((p) => p.id === 'custom'),
                       )
                       if (targetPreset.id !== selectedPreset.id) {
-                        jsonPastedRef.current = true
                         contextPreset = targetPreset
                         setSelectedPreset(targetPreset)
                         if (targetPreset.id !== 'custom') setApiFormat(targetPreset.apiFormat)
@@ -2914,20 +2994,34 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
                   if (nextAuthStrategy) {
                     setAuthStrategy(nextAuthStrategy)
                   }
-                  setToolSearchEnabled(readToolSearchEnabledFromEnv(env))
-                  setDisableExperimentalBetas(readDisableExperimentalBetasFromEnv(env))
-                  if (env[AUTO_COMPACT_WINDOW_ENV_KEY] !== undefined) {
-                    setAutoCompactWindow(String(env[AUTO_COMPACT_WINDOW_ENV_KEY]))
-                  } else {
-                    setAutoCompactWindow('')
+                  if (env.ENABLE_TOOL_SEARCH !== undefined || (fullPreview && apiFormat === 'anthropic')) {
+                    setToolSearchEnabled(readToolSearchEnabledFromEnv(env))
                   }
-                  const newModels = readModelMappingFromSettingsEnv(env)
-                  if (Object.keys(newModels).length || MODEL_CONTEXT_WINDOWS_ENV_KEY in env) {
-                    const merged = { ...applyModel1mSupportMapping(models, model1mSupport), ...newModels }
-                    const nextModels = stripModel1mMarkers(merged)
-                    const nextSupport = getInitialModel1mSupport(merged)
+                  if (fullPreview || env[DISABLE_EXPERIMENTAL_BETAS_ENV_KEY] !== undefined) {
+                    setDisableExperimentalBetas(readDisableExperimentalBetasFromEnv(env))
+                  }
+                  if (fullPreview || env[AUTO_COMPACT_WINDOW_ENV_KEY] !== undefined) {
+                    setAutoCompactWindow(String(env[AUTO_COMPACT_WINDOW_ENV_KEY] ?? ''))
+                  }
+                  // A cc-switch import can infer main from a role. A role-only
+                  // edit on the current connection must keep its main model.
+                  const newModels = readModelMappingFromSettingsEnv(env, fullPreview, mode === 'create' || !!importedEndpoint)
+                  const hasWindows = MODEL_CONTEXT_WINDOWS_ENV_KEY in env
+                  if (Object.keys(newModels).length || hasWindows) {
+                    const nextModels = stripModel1mMarkers({ ...models, ...newModels })
+                    const nextSupport = { ...model1mSupport }
+                    for (const slot of MODEL_SLOTS) {
+                      if (slot in newModels) nextSupport[slot] = hasModel1mMarker(newModels[slot] ?? '')
+                    }
                     const mapped = normalizeModelMapping(nextModels)
-                    const nextDraft = modelContextDraft(mapped, parsedContextWindows)
+                    let nextDraft = contextDraft
+                    if (fullPreview || hasWindows) {
+                      const supplied = modelContextDraft(mapped, parsedContextWindows)
+                      nextDraft = fullPreview || !supplied.values.size ? supplied : {
+                        values: new Map([...contextDraft.values, ...supplied.values]),
+                        extraModels: [...new Set([...contextDraft.extraModels, ...supplied.extraModels])],
+                      }
+                    }
                     const { windows } = resolveModelContext(
                       mapped,
                       nextSupport,
@@ -2942,6 +3036,7 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
                 }
                 setSettingsJson(JSON.stringify(synchronized, null, 2))
               } catch (err) {
+                setSettingsJsonEdit('fragment')
                 setSettingsJson(raw)
                 setSettingsJsonError(err instanceof Error && err.message === 'settings.providers.compatibilityNumberError' ? t('settings.providers.compatibilityNumberError') : err instanceof Error && err.message === 'settings.providers.compatibilityJsonError' ? t('settings.providers.compatibilityJsonError') : err instanceof Error ? err.message : 'Invalid JSON')
               }

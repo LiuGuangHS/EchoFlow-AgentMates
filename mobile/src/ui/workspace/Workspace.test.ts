@@ -593,6 +593,42 @@ test('Android saves the full phone file without a share target and waits for the
   `)
 })
 
+test('Android fits numbered Markdown exports after the reserved-name prefix, including the tenth copy', () => {
+  phoneScreen(saveSetup + `
+    const { phoneMarkdownFilename } = require('../src/shared/phoneWorkspace')
+    const { saveFocusedWorkspaceFile } = require('./src/core/workspaceSave')
+    const markdown = '# CON.' + 'a'.repeat(240) + '\\n'
+    const name = phoneMarkdownFilename(markdown)
+    const bytes = new TextEncoder().encode(markdown)
+    const entries = []
+    folder.list = () => entries
+    const request = { signal: new AbortController().signal, isCurrent: () => true }
+    for (let index = 0; index <= 10; index++) {
+      const suffix = index ? ' (' + index + ')' : ''
+      const expected = 'session-CON.' + 'a'.repeat(240 - suffix.length) + suffix + '.md'
+      const result = await saveFocusedWorkspaceFile(request, async () => ({ name, bytes, mimeType: 'text/markdown' }))
+      assert.deepEqual(created[index], [expected, 'text/markdown'])
+      assert.equal(written[index], bytes)
+      assert.ok(result.includes(expected))
+      entries.push({ name: expected.toUpperCase(), uri: 'content://docs/' + index })
+    }
+    assert.deepEqual(deleted, [])
+    file.dispose()
+  `)
+})
+
+test('Android checks collisions after shortening a Unicode download and preserves its original request path', () => {
+  phoneScreen("route.path = '文件/' + '📝'.repeat(100) + '.pdf'\n" + saveSetup + `
+    folder.list = () => [{ name: '📝'.repeat(62) + '.PDF', uri: 'content://docs/old' }]
+    saveButton().onPress()
+    await tick()
+    assert.equal(downloads[0].url.searchParams.get('path'), route.path)
+    assert.deepEqual(created, [['📝'.repeat(61) + ' (1).pdf', 'application/pdf']])
+    assert.deepEqual(written, [original])
+    file.dispose()
+  `)
+})
+
 test('a new copy uses the original filename and keeps opaque provider IDs out of feedback', () => {
   phoneScreen(saveSetup + `
     folder.list = () => []

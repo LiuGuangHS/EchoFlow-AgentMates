@@ -22,6 +22,11 @@ import { installSessionTabLimit } from './sessionTabLimit'
 import { useTabBehaviorStore } from './tabBehaviorStore'
 import { SETTINGS_TAB_ID, useTabStore } from './tabStore'
 import { useTeamStore } from './teamStore'
+import { useTeamPlanStore, type TeamPlanEntry } from './teamPlanStore'
+import { useWorkspaceStore } from './workspaceStore'
+import { useSideChatStore } from './sideChatStore'
+import * as browserHost from '../lib/workspace/browserHost'
+import * as terminalRuntime from '../lib/terminalRuntime'
 import { DEFAULT_TAB_BEHAVIOR } from '../lib/tabBehavior'
 import * as phone from '../lib/phoneWorkspace'
 
@@ -41,6 +46,17 @@ function placeholder(id: string) {
   return {
     id, title: 'New Session', messageCount: 0, projectPath: '/repo', workDir: '/repo', workDirExists: true,
     createdAt: '2026-10-01T00:00:00.000Z', modifiedAt: '2026-10-01T00:00:00.000Z',
+  }
+}
+
+function teamEntry(sessionId: string, state: 'draft' | 'review_pending' | 'running'): TeamPlanEntry {
+  return {
+    plan: {
+      schemaVersion: 1, planId: 'plan', sessionId, teamName: 'demo', incarnationId: 'run',
+      revision: 1, state, workDir: '/demo', createdAt: 1, updatedAt: 1,
+      leaderRuntime: { providerId: 'fixture', modelId: 'demo' }, members: [], tasks: [],
+    },
+    busy: false, loading: false, error: null, conflict: false,
   }
 }
 
@@ -67,6 +83,8 @@ beforeEach(() => {
 afterEach(() => {
   uninstall?.()
   uninstall = undefined
+  useWorkspaceStore.setState({ bySession: {} })
+  useTeamPlanStore.setState({ bySession: {} })
   useSessionRuntimeStore.setState({ selections: {} })
   useProviderStore.setState(useProviderStore.getInitialState())
   useSettingsStore.setState(useSettingsStore.getInitialState())
@@ -255,6 +273,14 @@ describe('session tab limit', () => {
     ['a CLI still running background work', { cliRunState: 'running' }],
     ['a project switch', { isSwitchingProject: true }],
     ['a pending first turn', { isPreparingTurn: true }],
+    ['a disconnected CLI input awaiting its receipt', {
+      pendingCliInputs: [{ id: 'input', content: 'later', displayContent: 'later', createdAt: 1 }],
+    }],
+    ['a queue handoff awaiting replay', { pendingQueuedMessageId: 'input' }],
+    ['an unfinished queue edit', { queuedEdit: { id: 'input', text: 'keep', mentions: [] } }],
+    ['a pending insertion into the draft', { composerInsertion: { text: 'keep', nonce: 1 } }],
+    ['a pending native stop', { nativeStopPending: true }],
+    ['a reconnect still waiting for its snapshot', { awaitingReconnectSync: true }],
     ['an explicit worktree', { repositoryLaunchDraft: { workDir: '/repo', branch: null, useWorktree: true } }],
     ['an unsent attachment', { composerDraft: { input: '', attachments: [{ id: 'file', type: 'file', name: 'draft' }] } }],
     ['an unsent message in the composer', { composerDraft: { input: 'half a thought', attachments: [] } }],
@@ -280,6 +306,112 @@ describe('session tab limit', () => {
     useTabStore.getState().openSubagentTab('parent', 'tool-1', 'SubAgent')
     await openSessions('f')
     expect(tabIds()).toEqual(['lead', 'parent', 'd', 'e', '__subagent__parent__tool-1', 'f'])
+  })
+
+  it('keeps live workspace resources when lowering the limit and reclaims an exited terminal', async ({ onTestFinished }) => {
+    const closeSide = vi.spyOn(useSideChatStore.getState(), 'close').mockResolvedValue()
+    const closeBrowser = vi.spyOn(browserHost, 'releaseWorkspaceBrowserTab').mockImplementation(() => {})
+    const destroyTerminal = vi.spyOn(terminalRuntime, 'destroyTerminalRuntime').mockImplementation(() => {})
+    onTestFinished(() => {
+      closeSide.mockRestore()
+      closeBrowser.mockRestore()
+      destroyTerminal.mockRestore()
+    })
+    uninstall = installSessionTabLimit()
+    await openSessions('terminal', 'page', 'parent', 'ended', 'free', 'next', 'active')
+    const workspace = useWorkspaceStore.getState()
+    workspace.openTarget('terminal', { kind: 'terminal', cwd: '/demo' })
+    workspace.openTarget('page', { kind: 'browser', url: 'https://example.test/form' })
+    workspace.openTarget('parent', { kind: 'side-chat', sideChatId: 'child' })
+    workspace.openTarget('ended', { kind: 'terminal', cwd: '/demo' })
+    const ended = workspace.getSession('ended').tabs[0]
+    if (ended?.kind !== 'terminal') throw new Error('Missing workspace terminal')
+    workspace.setTerminalStatus('ended', ended.runtimeId, 'exited')
+    useTabBehaviorStore.getState().setBehavior({ sessionTabLimit: 5 })
+    await flush()
+    expect(tabIds()).toEqual(['terminal', 'page', 'parent', 'next', 'active'])
+    expect(closeSide).not.toHaveBeenCalled()
+    expect(closeBrowser).not.toHaveBeenCalled()
+    expect(destroyTerminal).toHaveBeenCalledExactlyOnceWith(ended.runtimeId)
+    expect(workspace.getSession('parent').tabs[0]?.kind).toBe('side-chat')
+  })
+
+  it('keeps a running tab, a pending team review and a stop in progress over the limit', async () => {
+    uninstall = installSessionTabLimit()
+    await openSessions('status', 'review', 'stopping', 'free', 'next', 'last', 'active')
+    useTabStore.getState().updateTabStatus('status', 'running')
+    useTeamPlanStore.setState({ bySession: { review: teamEntry('review', 'review_pending') } })
+    setSession('stopping', { stopTurnId: 'stop-in-progress' })
+    useTabBehaviorStore.getState().setBehavior({ sessionTabLimit: 5 })
+    await flush()
+    expect(tabIds()).toEqual(['status', 'review', 'stopping', 'last', 'active'])
+  })
+
+  it('keeps a partial team awaiting approval, a plan edit and a save but can evict a stopped team', async () => {
+    uninstall = installSessionTabLimit()
+    await openSessions('waiting', 'editing', 'saving', 'stopped', 'free', 'active')
+    const member = {
+      id: 'worker', sessionId: 'worker-id', name: 'Worker', selectable: false,
+      runtime: { providerId: 'fixture', modelId: 'demo' },
+    }
+    useTeamPlanStore.setState({ bySession: {
+      waiting: {
+        ...teamEntry('waiting', 'running'),
+        control: { revision: 2, state: 'partial', members: [{ ...member, state: 'waiting_approval', requestIds: ['approval'] }] },
+      },
+      editing: teamEntry('editing', 'draft'),
+      saving: { ...teamEntry('saving', 'draft'), busy: true },
+      stopped: {
+        ...teamEntry('stopped', 'running'),
+        control: { revision: 2, state: 'partial', members: [{ ...member, state: 'stopped', requestIds: [] }] },
+      },
+    } })
+    useTeamPlanStore.getState().beginEdit('editing')
+    useTeamPlanStore.getState().edit('editing', { tasks: [] })
+    useTabBehaviorStore.getState().setBehavior({ sessionTabLimit: 5 })
+    await flush()
+    expect(tabIds()).toEqual(['waiting', 'editing', 'saving', 'free', 'active'])
+    expect(disconnectSession).toHaveBeenCalledExactlyOnceWith('stopped')
+  })
+
+  it('rechecks the next tab when an earlier eviction starts work in it', async ({ onTestFinished }) => {
+    uninstall = installSessionTabLimit()
+    await openSessions('first', 'second', 'third', 'fourth', 'fifth', 'sixth', 'active')
+    const unsubscribe = useTabStore.subscribe((state, previous) => {
+      if (state.tabs.length === previous.tabs.length - 1 && previous.tabs.length === 7) {
+        setSession('second', { chatState: 'streaming' })
+      }
+    })
+    onTestFinished(unsubscribe)
+    useTabBehaviorStore.getState().setBehavior({ sessionTabLimit: 5 })
+    await flush()
+    expect(tabIds()).toEqual(['second', 'fourth', 'fifth', 'sixth', 'active'])
+    expect(disconnectSession).not.toHaveBeenCalledWith('second')
+  })
+
+  it('retires the rest of an eviction batch when the host changes during the first close', async ({ onTestFinished }) => {
+    uninstall = installSessionTabLimit()
+    await openSessions('first', 'second', 'third', 'fourth', 'fifth', 'sixth', 'active')
+    onTestFinished(useTabStore.subscribe((state, previous) => {
+      if (state.tabs.length === 6 && previous.tabs.length === 7) endConnection()
+    }))
+    useTabBehaviorStore.getState().setBehavior({ sessionTabLimit: 5 })
+    await flush()
+    expect(disconnectSession.mock.calls).toEqual([['first']])
+    expect(tabIds()).toEqual(['second', 'third', 'fourth', 'fifth', 'sixth', 'active'])
+  })
+
+  it('keeps a tab that was running when the limit changed even if the first close finishes its work', async ({ onTestFinished }) => {
+    uninstall = installSessionTabLimit()
+    await openSessions('first', 'second', 'third', 'fourth', 'fifth', 'sixth', 'active')
+    setSession('second', { chatState: 'streaming' })
+    onTestFinished(useTabStore.subscribe((state, previous) => {
+      if (state.tabs.length === 6 && previous.tabs.length === 7) setSession('second')
+    }))
+    useTabBehaviorStore.getState().setBehavior({ sessionTabLimit: 5 })
+    await flush()
+    expect(tabIds()).toEqual(['second', 'fourth', 'fifth', 'sixth', 'active'])
+    expect(disconnectSession).not.toHaveBeenCalledWith('second')
   })
 
   it('keeps the viewing order when the limit is installed again, as after a phone-width round trip', async () => {

@@ -38,6 +38,14 @@ describe('model context windows', () => {
     )).toBe(1_000_000)
   })
 
+  test('only an explicit gateway route window supersedes the response model', () => {
+    const raw = JSON.stringify({ 'group/work': 100_000, work: 500_000, fallback: 32_000, backend: 250_000 })
+    expect(getModelContextWindowFromEnvValue('backend', raw, 'group/work[1m]')).toBe(100_000)
+    expect(getModelContextWindowFromEnvValue('backend', raw, 'group/fallback')).toBe(250_000)
+    expect(getModelContextWindowFromEnvValue('vendor/backend', raw, 'work')).toBe(250_000)
+    expect(getModelContextWindowFromEnvValue('backend', '{', 'group/work')).toBeUndefined()
+  })
+
   test('finds the reply limit saved on a provider the way configured windows are matched', () => {
     const limits = { 'MiniMax-M3': 8_192, 'glm-5.3-flash': 16_384, tiny: 100 }
 

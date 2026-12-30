@@ -2,6 +2,7 @@ import { useId, useLayoutEffect, useMemo, useState } from 'react'
 import { ArrowLeft, ArrowRight, ChevronLeft, ChevronRight } from 'lucide-react'
 
 import { MarkdownRenderer } from '@/components/markdown/MarkdownRenderer'
+import { AgentTeamsHandoff, useTeamHandoffs, type OpenHandoffTask } from '@/components/agentTeams/AgentTeamsHandoff'
 import { AgentTeamsRevealMore } from '@/components/agentTeams/AgentTeamsRevealMore'
 import { MEMBER_AVATARS, memberAccentColor } from '@/components/agentTeams/agentTeamsAvatars'
 import {
@@ -10,19 +11,19 @@ import {
   getMemberAvatarKey,
   getMemberWorkState,
   getWorkbenchTaskInfo,
+  inferTaskOwner,
   memberHitContextLimit,
   memberWaitingDependency,
-  parseWorkbenchMessageBody,
+  parseCommunicationMessage,
   resolveMemberModel,
-  resolveTeamMemberIdentity,
+  sameWorkbenchRun,
   stalledTaskOwnerState,
-  taskOwnedByMember,
   type MemberWorkState,
   type StalledTaskOwnerState,
-  type WorkbenchMessageBody,
   type WorkbenchTaskInfo,
   type WorkbenchTaskState,
 } from '@/components/agentTeams/agentTeamsModel'
+import { handoffMember, timestampMs, type TeamTaskHandoff } from '@/components/agentTeams/teamHandoffModel'
 import { useProgressiveReveal } from '@/components/agentTeams/useProgressiveReveal'
 import { useTranscriptFind, useTranscriptScroll, type TranscriptPosition } from '@/components/agentTeams/useTranscriptFind'
 import { Badge, StatusDot, type Tone } from '@/components/ui/Badge'
@@ -54,6 +55,8 @@ export type AgentTeamsMemberInspectorProps = {
   onBack: () => void
   onClose: () => void
   onOpenExecution: () => void
+  onOpenTask?: OpenHandoffTask
+  messageTarget?: { messageId: string }
 }
 
 type TranslationFn = ReturnType<typeof useTranslation>
@@ -65,47 +68,14 @@ type TaskHistoryEntry = WorkbenchTaskInfo & {
 
 type MemberMessage = {
   message: TeamWorkbenchMessage
-  body: WorkbenchMessageBody
+  body: ReturnType<typeof parseCommunicationMessage>['body']
   direction: 'sent' | 'received'
   peerName: string
 }
 
-function timestampMs(value: string | undefined): number | null {
-  if (!value) return null
-  const numeric = /^\d+$/.test(value) ? Number(value) : Number.NaN
-  const parsed = Number.isFinite(numeric) ? numeric : Date.parse(value)
-  return Number.isFinite(parsed) ? parsed : null
-}
-
-function identityAliases(value: string | undefined): string[] {
-  const normalized = value?.trim().toLowerCase()
-  if (!normalized) return []
-  const short = normalized.split('@')[0] ?? normalized
-  return normalized === short ? [normalized] : [normalized, short]
-}
-
-function memberAliases(member: TeamMember): string[] {
-  return [
-    ...identityAliases(member.agentId),
-    ...identityAliases(member.name),
-  ]
-}
-
-function memberMatchesIdentity(member: TeamMember, identity: string | undefined): boolean {
-  const aliases = identityAliases(identity)
-  return aliases.some(alias => memberAliases(member).includes(alias))
-}
-
-function memberName(member: TeamMember): string {
+function memberName(member: TeamMember, snapshot: TeamWorkbenchSnapshot): string {
+  if (member.name && handoffMember(snapshot.team, member.name)?.agentId !== member.agentId) return member.agentId
   return member.name || member.role || member.agentId.split('@')[0] || member.agentId
-}
-
-function taskBelongsToMember(
-  task: TeamWorkbenchTask,
-  member: TeamMember,
-  snapshot: TeamWorkbenchSnapshot,
-): boolean {
-  return taskOwnedByMember(task, member, snapshot)
 }
 
 function visibleSnapshots(
@@ -115,7 +85,9 @@ function visibleSnapshots(
 ): TeamWorkbenchSnapshot[] {
   if (snapshots.length === 0) return [snapshot]
   const clampedIndex = Math.max(0, Math.min(selectedIndex, snapshots.length - 1))
-  const visible = snapshots.slice(0, clampedIndex + 1)
+  let first = clampedIndex
+  while (first > 0 && sameWorkbenchRun(snapshots[first - 1]!.team, snapshot.team)) first--
+  const visible = snapshots.slice(first, clampedIndex + 1)
   // `snapshotWithHistoricalMembers` returns a reconstructed object. Keep that
   // roster while retaining the original earlier frames used for timing.
   visible[visible.length - 1] = snapshot
@@ -127,6 +99,7 @@ function deriveTaskHistory(
   selectedIndex: number,
   snapshot: TeamWorkbenchSnapshot,
   member: TeamMember,
+  handoffs: Map<string, TeamTaskHandoff>,
 ) {
   type MutableTaskHistory = {
     task: TeamWorkbenchTask
@@ -140,7 +113,16 @@ function deriveTaskHistory(
   frames.forEach((frame) => {
     const frameTime = timestampMs(frame.generatedAt)
     frame.tasks.forEach((task) => {
-      if (!taskBelongsToMember(task, member, frame)) return
+      const owner = frame === snapshot
+        ? handoffs.get(task.id)?.owner?.member
+        : handoffMember(frame.team, inferTaskOwner(task, frame)?.identity)
+      if (owner?.agentId !== member.agentId || owner.sessionId !== member.sessionId) {
+        history.delete(task.id)
+        return
+      }
+      const previous = history.get(task.id)
+      if (previous && (previous.task.taskListId !== task.taskListId ||
+          (previous.task.status === 'completed' && task.status !== 'completed'))) history.delete(task.id)
       const entry = history.get(task.id) ?? {
         task,
         startedAt: null,
@@ -160,21 +142,14 @@ function deriveTaskHistory(
     // A reassignment must not leave the former owner's last frame in the
     // upcoming/running queue. Replay still shows it before the hand-off, and
     // the communication history retains the assignment messages.
-    .filter(entry => {
-      const currentTask = tasksById.get(entry.task.id)
-      return currentTask ? taskBelongsToMember(currentTask, member, snapshot) : entry.task.status === 'completed'
-    })
+    .filter(entry => tasksById.has(entry.task.id) || entry.task.status === 'completed')
     .map((entry): TaskHistoryEntry => {
-      const currentTask = tasksById.get(entry.task.id)
-      const task = currentTask && taskBelongsToMember(currentTask, member, snapshot)
-        ? currentTask
-        : entry.task
       const durationEnd = entry.completedAt ?? selectedTime
       const durationMs = entry.startedAt !== null && durationEnd !== null
         ? Math.max(0, durationEnd - entry.startedAt)
         : null
       return {
-        ...getWorkbenchTaskInfo(task, tasksById),
+        ...(handoffs.get(entry.task.id) ?? getWorkbenchTaskInfo(entry.task, tasksById)),
         startedAt: entry.startedAt,
         durationMs,
       }
@@ -186,7 +161,11 @@ function deriveTaskHistory(
       const rightTime = right.startedAt ?? Number.MAX_SAFE_INTEGER
       return leftTime - rightTime || left.task.id.localeCompare(right.task.id, undefined, { numeric: true })
     })
-  return { taskHistory, runningTask: currentTaskForMember(frames, frames.length - 1, member) }
+  const current = currentTaskForMember(frames, frames.length - 1, member)
+  const runningTask = current && history.has(current.id)
+    ? current
+    : taskHistory.find(entry => entry.state === 'running')?.task
+  return { taskHistory, runningTask }
 }
 
 function formatDuration(durationMs: number): string {
@@ -270,20 +249,14 @@ function leadStatusLabel(snapshot: TeamWorkbenchSnapshot, t: TranslationFn): str
   return t('agentTeams.lead.coordinating')
 }
 
-function relatedToMember(message: TeamWorkbenchMessage, member: TeamMember): boolean {
-  return memberMatchesIdentity(member, message.from)
-    || memberMatchesIdentity(member, message.to)
-    || message.recipients.some(recipient => memberMatchesIdentity(member, recipient))
-    || message.to === '*'
-}
-
 function displayIdentity(
   identity: string,
   snapshot: TeamWorkbenchSnapshot,
   t: TranslationFn,
 ): string {
   if (identity === '*') return t('agentTeams.communication.everyone')
-  return memberName(resolveTeamMemberIdentity(snapshot.team, identity).member)
+  const member = handoffMember(snapshot.team, identity)
+  return member ? memberName(member, snapshot) : identity
 }
 
 function deriveMemberMessages(
@@ -291,16 +264,17 @@ function deriveMemberMessages(
   member: TeamMember,
   t: TranslationFn,
 ): MemberMessage[] {
+  const matches = (identity: string) => handoffMember(snapshot.team, identity)?.agentId === member.agentId
   return snapshot.messages
-    .filter(message => relatedToMember(message, member))
+    .filter(message => matches(message.from) || matches(message.to) || message.recipients.some(matches) || message.to === '*')
     .map((message): MemberMessage => {
-      const direction = memberMatchesIdentity(member, message.from) ? 'sent' : 'received'
+      const direction = matches(message.from) ? 'sent' : 'received'
       const recipient = message.to === '*'
         ? '*'
         : message.recipients[0] ?? message.to
       return {
         message,
-        body: parseWorkbenchMessageBody(message),
+        body: parseCommunicationMessage(message).body,
         direction,
         peerName: direction === 'sent'
           ? displayIdentity(recipient, snapshot, t)
@@ -317,7 +291,8 @@ function protocolNarration(
 ): string {
   if (row.body.kind === 'lifecycle') {
     const label = t(`agentTeams.communication.lifecycle.${row.body.type}` as TranslationKey)
-    return row.body.detail ? `${label} · ${row.body.detail}` : label
+    const { idleReason, detail, failureReason, result, summary } = row.body
+    return [...new Set([label, idleReason, detail, failureReason, result, summary].filter(Boolean))].join(' · ')
   }
   if (row.body.kind === 'assignment') {
     const taskId = row.body.taskId ?? row.message.taskId
@@ -369,6 +344,8 @@ function MemberReader({
   onBack,
   onClose,
   onOpenExecution,
+  onOpenTask,
+  messageTarget,
 }: AgentTeamsMemberInspectorProps & {
   readerKey: string
   positions: Map<string, TranscriptPosition>
@@ -376,9 +353,9 @@ function MemberReader({
   const t = useTranslation()
   const headingId = useId()
   const touchH5 = isTouchH5Document()
-  const name = memberName(member)
+  const name = memberName(member, snapshot)
   const memberIndex = Math.max(0, snapshot.team.members.findIndex(candidate => (
-    memberMatchesIdentity(candidate, member.agentId)
+    candidate.agentId === member.agentId
   )))
   const avatarKey = getMemberAvatarKey(member, isLead)
   const accent = memberAccentColor(member.color, memberIndex)
@@ -387,9 +364,11 @@ function MemberReader({
     : getMemberWorkState(member, { isLead, leadIsStreaming })
   const leadMember = snapshot.team.members.find(candidate => candidate.agentId === snapshot.team.leadAgentId)
   const model = resolveMemberModel(member, isLead ? undefined : leadMember?.model)
+  const handoffs = useTeamHandoffs(snapshot, snapshots, selectedIndex, member.agentId)
+  const [expandedTask, setExpandedTask] = useState<string | null>(null)
   const { taskHistory, runningTask } = useMemo(
-    () => deriveTaskHistory(snapshots, selectedIndex, snapshot, member),
-    [member, selectedIndex, snapshot, snapshots],
+    () => deriveTaskHistory(snapshots, selectedIndex, snapshot, member, handoffs),
+    [handoffs, member, selectedIndex, snapshot, snapshots],
   )
   const messages = useMemo(
     () => deriveMemberMessages(snapshot, member, t),
@@ -397,8 +376,26 @@ function MemberReader({
   )
   const [initial] = useState(() => positions.get(readerKey))
   const reveal = useProgressiveReveal(messages.length, readerKey, true, initial?.limit)
-  const { limit, scrollRootRef } = reveal
+  const { limit, revealThrough, scrollRootRef } = reveal
   const { anchor, rememberScroll } = useTranscriptScroll(messages, reveal, initial)
+  const [target, setTarget] = useState<{ messageId: string }>()
+  useLayoutEffect(() => {
+    if (messageTarget) setTarget(messageTarget)
+  }, [messageTarget])
+  useLayoutEffect(() => {
+    if (!target) return
+    const index = messages.findIndex(row => row.message.id === target.messageId)
+    if (index >= limit) {
+      revealThrough(index)
+      return
+    }
+    const row = scrollRootRef.current?.querySelector<HTMLElement>('[data-find-transcript]')?.children.item(index)
+    if (row instanceof HTMLElement && row.dataset.findRow === target.messageId) {
+      row.focus({ preventScroll: true })
+      row.scrollIntoView?.({ block: 'center' })
+    }
+    setTarget(undefined)
+  }, [limit, messages, revealThrough, scrollRootRef, target])
   const find = useTranscriptFind({
     initialPosition: initial?.find,
     rows: messages,
@@ -616,6 +613,8 @@ function MemberReader({
                     </h4>
                     <ol className="mt-0.5">
                       {entries.map(entry => {
+                        const handoff = handoffs.get(entry.task.id)
+                        const expanded = expandedTask === entry.task.id
                         const stalled = stalledTaskOwnerState(entry.task, snapshot)
                         const aside = entry.state === 'blocked'
                           ? `${t('agentTeams.task.dependsOn')} ${entry.dependencyIds.map(id => `#${id}`).join(' ')}`
@@ -626,31 +625,51 @@ function MemberReader({
                             data-testid={`agent-teams-member-task-${entry.task.id}`}
                             data-task-state={entry.state}
                             data-task-stalled={stalled}
-                            className="flex min-w-0 items-center gap-2 border-b border-[var(--color-border)] py-1.5 last:border-b-0"
+                            className="@container min-w-0 border-b border-[var(--color-border)] py-1.5 last:border-b-0"
                           >
-                            <span className="w-[26px] shrink-0 font-mono text-[11px] font-medium text-[var(--color-text-tertiary)]">
-                              #{entry.task.id}
-                            </span>
-                            <span className="min-w-0 flex-1 truncate text-xs leading-[1.3]" title={entry.task.subject}>
-                              {entry.task.subject}
-                            </span>
-                            <Badge
-                              data-testid={`agent-teams-member-task-${entry.task.id}-state`}
-                              tone={stalled ? stalledTone(stalled) : taskTone(entry.state)}
-                              size="xs"
-                              bordered
-                            >
-                              {stalled
-                                ? memberStateLabel(stalled, member, t)
-                                : t(`agentTeams.task.${entry.state}` as TranslationKey)}
-                            </Badge>
-                            <time
-                              dateTime={entry.startedAt === null ? undefined : new Date(entry.startedAt).toISOString()}
-                              className="w-[82px] shrink-0 truncate text-right font-mono text-[11px] tabular-nums text-[var(--color-text-tertiary)]"
-                              title={aside}
-                            >
-                              {aside}
-                            </time>
+                            <div className="grid min-w-0 grid-cols-[26px_minmax(0,1fr)_auto_82px_auto] items-center gap-x-2 @max-[330px]:grid-cols-[26px_minmax(0,1fr)_auto_auto]">
+                              <span className="truncate font-mono text-[11px] font-medium text-[var(--color-text-tertiary)]" title={`#${entry.task.id}`}>
+                                #{entry.task.id}
+                              </span>
+                              <span className={`min-w-0 text-xs leading-[1.3] ${expanded ? '[overflow-wrap:anywhere]' : 'truncate'}`} title={entry.task.subject}>
+                                {entry.task.subject}
+                              </span>
+                              <Badge
+                                data-testid={`agent-teams-member-task-${entry.task.id}-state`}
+                                tone={stalled ? stalledTone(stalled) : taskTone(entry.state)}
+                                size="xs"
+                                bordered
+                              >
+                                {stalled
+                                  ? memberStateLabel(stalled, member, t)
+                                  : t(`agentTeams.task.${entry.state}` as TranslationKey)}
+                              </Badge>
+                              <time
+                                dateTime={entry.startedAt === null ? undefined : new Date(entry.startedAt).toISOString()}
+                                className="truncate text-right font-mono text-[11px] tabular-nums text-[var(--color-text-tertiary)] @max-[330px]:col-span-2 @max-[330px]:col-start-2 @max-[330px]:row-start-2 @max-[330px]:text-left"
+                                title={aside}
+                              >
+                                {aside}
+                              </time>
+                              {handoff && (
+                                <IconButton
+                                  icon={<ChevronRight aria-hidden="true" strokeWidth={1.75} className={expanded ? 'rotate-90' : undefined} />}
+                                  label={t('agentTeams.handoff.expand', { task: entry.task.id })}
+                                  size={touchH5 ? '2xl' : 'xs'}
+                                  tone="secondary"
+                                  aria-expanded={expanded}
+                                  onClick={() => setExpandedTask(expanded ? null : entry.task.id)}
+                                />
+                              )}
+                            </div>
+                            {expanded && handoff && (
+                              <AgentTeamsHandoff
+                                handoff={handoff}
+                                onOpenTask={onOpenTask}
+                                onShowMessage={messageId => setTarget({ messageId })}
+                                showTaskLink
+                              />
+                            )}
                           </li>
                         )
                       })}
@@ -684,7 +703,8 @@ function MemberReader({
                     data-find-row={row.message.id}
                     data-message-direction={row.direction}
                     data-message-body={row.body.kind}
-                    className={`mb-2 border-l-2 pb-2 pl-2.5 last:mb-0 ${sent ? 'border-l-[var(--color-info)]' : 'border-l-[var(--color-tertiary)]'}`}
+                    tabIndex={-1}
+                    className={`mb-2 border-l-2 pb-2 pl-2.5 last:mb-0 focus:ring-2 focus:ring-[var(--color-border-focus)] ${sent ? 'border-l-[var(--color-info)]' : 'border-l-[var(--color-tertiary)]'}`}
                   >
                     <div className="flex min-w-0 items-center gap-1.5">
                       <span className={`shrink-0 text-[11px] font-semibold ${sent ? 'text-[var(--color-info)]' : 'text-[var(--color-tertiary)]'}`}>
@@ -710,7 +730,7 @@ function MemberReader({
                         className="mt-1 text-[13px] leading-[1.55] text-[var(--color-text-primary)]"
                       />
                     ) : (
-                      <p className="mt-1 text-xs leading-[1.5] text-[var(--color-text-secondary)]">
+                      <p className="mt-1 whitespace-pre-wrap text-xs leading-[1.5] text-[var(--color-text-secondary)] [overflow-wrap:anywhere]">
                         {protocolNarration(row, snapshot, t)}
                       </p>
                     )}

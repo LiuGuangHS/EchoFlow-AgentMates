@@ -1,3 +1,4 @@
+import type { ExpertisePreferences, ExpertiseUpdate } from '../../../src/shared/expertise'
 import { ApiError, api, getApiUrl, getAuthToken } from './client'
 import type { VoicePreferences } from './voice'
 
@@ -40,6 +41,7 @@ export type DesktopUiPreferences = {
   pet: DesktopPetPreferences
   /** Absent when talking to a server older than the voice input feature. */
   voiceInput?: VoicePreferences
+  expertise?: ExpertisePreferences
   projectDisplayNames: Record<string, string>
   projectAdditionalDirectories?: Record<string, string[]>
 }
@@ -85,6 +87,13 @@ export const desktopUiPreferencesApi = {
 
   getPreferences() {
     return api.get<DesktopUiPreferencesResponse>('/api/desktop-ui/preferences')
+  },
+
+  updateExpertise(change: ExpertiseUpdate, revision: number) {
+    return api.put<{ ok: true; expertise: ExpertisePreferences }>(
+      '/api/desktop-ui/preferences/expertise',
+      { change, revision },
+    )
   },
 
   getPetPreferences() {

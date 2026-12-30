@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { ApiError, type ApiClient } from './client'
-import { notificationPermissionResponse } from './chatActions'
+import { queueNotificationApproval, takeNotificationApproval } from './approvalHandoff'
+import { acceptsRuntimeResponse, notificationPermissionResponse } from './chatActions'
 import { routeNotificationResponse } from './notifications'
 import {
   SessionTransport,
@@ -414,6 +415,39 @@ describe('approval handoff', () => {
     }
   })
 
+  test.each([
+    { type: 'permission_resolved', requestId: 'same', permissionType: 'tool' },
+    { type: 'permission_resolved', requestId: 'same', permissionType: 'tool', allowed: true },
+    rejected,
+    { ...rejected, approvalOutcome: 'uncertain' },
+  ] as const)('an unversioned receipt checks the replacement SDK instance against the owner snapshot: %o', async receipt => {
+    const h = harness()
+    try {
+      const socket = await h.ready()
+      const current = { ...toolRequest, requestInstanceId: 'current' }
+      const answer = { ...allow, requestInstanceId: 'current' }
+      socket.receive(toolRequest)
+      socket.receive(current)
+      expect(h.transport.send(answer)).toBe(true)
+      socket.receive(receipt)
+      expect(h.transport.state.permissions).toEqual([current])
+      expect(h.transport.state.error).toBeUndefined()
+      expect(socket.sent.slice(1)).toEqual([answer, { type: 'sync_state' }])
+      socket.receive(current)
+      socket.receive({ ...emptyApprovals, toolRequestIds: ['same'], turnActive: true })
+      expect(h.transport.send(answer)).toBe(false)
+      socket.receive({ ...rejected, requestInstanceId: 'current' })
+      expect(h.transport.send(answer)).toBe(true)
+      socket.receive(receipt)
+      socket.receive(emptyApprovals)
+      expect(h.transport.state.permissions).toEqual([])
+      expect(h.transport.send(answer)).toBe(false)
+    } finally {
+      h.sockets.at(-1)?.receive(emptyApprovals)
+      h.transport.dispose()
+    }
+  })
+
   test('a pending question restored on another page blocks activity and answers until the owner rejects it', async () => {
     const first = harness()
     const second = harness()
@@ -615,6 +649,65 @@ describe('approval handoff', () => {
     }
   })
 
+  test.each([undefined, 'old'])('a fresh page seeing a replacement blocks a delayed notification on the old page (%s)', async requestInstanceId => {
+    const page = harness()
+    const socket = await page.ready()
+    socket.receive({ ...toolRequest, requestInstanceId })
+    const data = { hostId: 'a', sessionId: 'session', requestId: 'same', requestInstanceId }
+    const fresh = harness()
+    try {
+      let token: string | undefined
+      routeNotificationResponse({
+        notification: { request: { identifier: 'old', content: { data } } }, actionIdentifier: 'deny',
+      }, {
+        ready: true, hostIds: new Set(['a']), handled: new Set(),
+        open: target => { token = queueNotificationApproval(target) },
+      })
+      const tap = takeNotificationApproval(token!)!
+      expect(tap.requestInstanceId).toBe(requestInstanceId)
+      await flush()
+      const other = fresh.sockets[0]!
+      other.open()
+      other.receive({ type: 'connected', sessionId: 'session' })
+      other.receive({ ...toolRequest, requestInstanceId: 'current' })
+      other.receive({ ...emptyApprovals, toolRequestIds: ['same'], turnActive: true })
+      other.receive({ type: 'session_state', turnState: 'running' })
+      await flush()
+      const response = notificationPermissionResponse(page.transport.state, tap.action, tap.requestId, tap.requestInstanceId)
+      if (response) expect(page.transport.send(response)).toBe(false)
+      expect(page.transport.send({ ...allow, requestInstanceId })).toBe(false)
+      expect(socket.sent.slice(1)).toEqual([])
+      expect(notificationPermissionResponse(fresh.transport.state, tap.action, tap.requestId, tap.requestInstanceId)).toBeNull()
+      const current = notificationPermissionResponse(fresh.transport.state, 'allow', 'same', 'current')
+      expect(fresh.transport.send(current!)).toBe(true)
+      expect(other.sent.slice(1)).toEqual([{ ...allow, requestInstanceId: 'current' }])
+    } finally {
+      socket.receive(emptyApprovals)
+      fresh.sockets.at(-1)?.receive(emptyApprovals)
+      page.transport.dispose()
+      fresh.transport.dispose()
+    }
+  })
+
+  test.each(['legacy', 'current'])('a legacy card on a concurrent page cannot answer a known SDK instance (%s first)', async order => {
+    const page = harness()
+    const peer = harness()
+    try {
+      const [first, second] = await Promise.all([page.ready(), peer.ready()])
+      if (order === 'legacy') first.receive(toolRequest)
+      second.receive({ ...toolRequest, requestInstanceId: 'current' })
+      if (order === 'current') first.receive(toolRequest)
+      expect(page.transport.send(allow)).toBe(false)
+      expect(peer.transport.send({ ...allow, requestInstanceId: 'current' })).toBe(true)
+      expect(first.sent.slice(1)).toEqual([])
+    } finally {
+      for (const h of [page, peer]) {
+        h.sockets.at(-1)?.receive(emptyApprovals)
+        h.transport.dispose()
+      }
+    }
+  })
+
   test('a notification and an open page share one decision per host, session and approval type', async () => {
     const page = harness()
     const notification = harness()
@@ -704,18 +797,21 @@ describe('approval handoff', () => {
     } finally { h.transport.dispose() }
   })
 
-  test('a cancellation before the card also suppresses late question activity and errors', async () => {
+  test.each([undefined, 'cancelled'])('a cancellation before the card also suppresses late question activity and errors (%s)', async requestInstanceId => {
     const h = harness()
     try {
       const socket = await h.ready()
-      socket.receive({ type: 'permission_resolved', requestId: 'same', permissionType: 'tool' })
+      socket.receive({ type: 'permission_resolved', requestId: 'same', permissionType: 'tool', requestInstanceId })
       expect(h.transport.send({ type: 'set_permission_mode', mode: 'plan' })).toBe(true)
-      socket.receive({ ...toolRequest, toolName: 'AskUserQuestion' })
-      socket.receive({ type: 'error', code: 'OLD', message: 'old', requestId: 'same', permissionType: 'tool', approvalOutcome: 'rejected' })
-      expect(h.transport.send({ type: 'ask_user_question_activity', requestId: 'same' })).toBe(false)
+      socket.receive({ ...toolRequest, toolName: 'AskUserQuestion', requestInstanceId })
+      socket.receive({ ...rejected, code: 'OLD', message: 'old', requestInstanceId })
+      expect(h.transport.send({ type: 'ask_user_question_activity', requestId: 'same', requestInstanceId })).toBe(false)
       expect(h.transport.state).toMatchObject({ permissions: [], configPending: true, turnActive: false })
       expect(h.transport.state.error).toBeUndefined()
       expect(socket.sent.map(message => message.type)).toEqual(['sync_state', 'set_permission_mode'])
+      socket.receive({ ...toolRequest, requestInstanceId: 'replacement' })
+      expect(h.transport.send({ ...allow, requestInstanceId: 'replacement' })).toBe(true)
+      socket.receive(emptyApprovals)
     } finally { h.transport.dispose() }
   })
 })
@@ -736,6 +832,11 @@ describe('session synchronization', () => {
       socket.receive({ ...request, allowAlwaysLabel: null })
       expect(h.transport.send(response)).toBe(false)
       socket.receive({ ...request, allowAlwaysLabel: 'Always' })
+      const stale = { ...response, requestInstanceId: 'old' }
+      expect(h.transport.send(stale)).toBe(false)
+      const { state } = h.transport
+      expect(acceptsRuntimeResponse(state, state.permissions[0]!, stale)).toBe(false)
+      expect(acceptsRuntimeResponse(state, state.permissions[0]!, response)).toBe(true)
       expect(h.transport.send({ ...response, rule: undefined })).toBe(false)
       expect(h.transport.send(response)).toBe(true)
       expect(h.transport.send(response)).toBe(false)

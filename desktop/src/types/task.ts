@@ -1,6 +1,6 @@
 // Source: src/server/services/cronService.ts
 
-import type { TaskSchedule, TaskExecution, TaskNotificationPolicy, TaskNotificationConfig } from '../../../src/shared/taskSchedule'
+import type { TaskSchedule, TaskExecution, TaskNotificationPolicy, TaskNotificationConfig, TaskReview, TaskReviewRun, TaskReviewState } from '../../../src/shared/taskSchedule'
 export type { TaskSchedule, TaskExecution, TaskNotificationPolicy, TaskNotificationConfig } from '../../../src/shared/taskSchedule'
 
 export type ScheduledTaskTrigger = { taskId: string; runId: string; scheduledFor: string; taskName: string }
@@ -8,6 +8,7 @@ export type ScheduledTaskTrigger = { taskId: string; runId: string; scheduledFor
 type TaskOptions = {
   schedule?: TaskSchedule
   execution?: TaskExecution
+  review?: TaskReview | null
   sourceSessionId?: string
   revision?: number
   notificationPolicy?: TaskNotificationPolicy
@@ -16,6 +17,7 @@ type TaskOptions = {
 
 export type CronTask = TaskOptions & {
   id: string
+  reviewState?: TaskReviewState
   name: string
   description?: string
   cron: string
@@ -54,6 +56,7 @@ export type CreateTaskInput = TaskOptions & {
 
 export type TaskRun = {
   id: string
+  review?: TaskReviewRun
   taskId: string
   taskName: string
   startedAt: string

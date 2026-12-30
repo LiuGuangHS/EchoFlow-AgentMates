@@ -9,12 +9,16 @@ import { t } from '../i18n'
 import { teamMemberSessionId } from '../types/team'
 import { readTabBehavior, tabExtensions, unsupportedTabLayout } from '../lib/tabBehavior'
 import { readTabLayoutPreference } from '../lib/persistenceMigrations'
+import { getPhoneWorkspace, type PhoneWorkspace } from '../lib/phoneWorkspace'
+import { mentionsEqual } from '../lib/composerMentions'
+import type { SessionListItem } from '../types/session'
 import { useUIStore } from './uiStore'
 
 const TAB_STORAGE_KEY = 'agentmates-open-tabs'
 const MAX_CLOSED_SESSION_TABS = 10
 // Delete flows close the tab after deleting. A different host can reuse the ID.
 const deletedSessionIds = new Set<string>()
+let restoreRequestId = 0
 
 export const SETTINGS_TAB_ID = '__settings__'
 export const SCHEDULED_TAB_ID = '__scheduled__'
@@ -70,7 +74,41 @@ export type ClosedSessionTab = {
 
 type TabPersistence = {
   openTabs: PersistedTab[]
-  activeTabId: string | null
+  activeTabId?: string | null
+}
+
+// Keep the original composer snapshot in memory across retries only.
+type PendingRestore = TabPersistence & {
+  workspace: PhoneWorkspace | null
+  initialDraft?: PhoneWorkspace['newDraft']
+  draftEdited?: boolean
+}
+
+function tabSelection(activeTabId: string | null, pending: PendingRestore | null) {
+  // Closing the last live tab and navigating Home both supersede a pending
+  // phone selection, even if the subsequent storage write fails.
+  if (activeTabId === null && pending?.workspace && pending.workspace === getPhoneWorkspace()) {
+    return { activeTabId, pendingRestore: { ...pending, activeTabId } }
+  }
+  return { activeTabId }
+}
+
+function draftKeepsFocus({ workspace, initialDraft, draftEdited }: PendingRestore): boolean {
+  const draft = useUIStore.getState().newSessionDraft
+  if (!draft) return false
+  if (!workspace) return draft.hasContent
+
+  // The directory picker updates the UI before the phone receives the draft.
+  const initialDir = initialDraft?.workDir ?? (initialDraft?.origin || workspace.projectRoot || '')
+  if (draft.workDir !== initialDir) return true
+  if (!draft.hasContent) return false
+  if (!initialDraft || draftEdited) return true
+
+  // Mounting the composer republishes a fresh wrapper around the saved content.
+  const current = workspace.newDraft
+  return !current || current.input !== initialDraft.input || current.attachments !== initialDraft.attachments ||
+    Boolean(current.team) !== Boolean(initialDraft.team) ||
+    !mentionsEqual(current.mentions ?? [], initialDraft.mentions ?? [])
 }
 
 function readSavedTabs(): TabPersistence | null | undefined {
@@ -81,15 +119,84 @@ function readSavedTabs(): TabPersistence | null | undefined {
   if (raw === null) return null
   const parsed = JSON.parse(raw)
   if (unsupportedTabLayout(parsed)) return undefined
-  if (Array.isArray(parsed)) return { openTabs: parsed, activeTabId: null }
+  // Legacy arrays had no selection. A phone layout can explicitly select home.
+  if (Array.isArray(parsed)) return { openTabs: parsed }
   if (!parsed || !Array.isArray(parsed.openTabs)) throw new Error('Invalid saved tabs')
   return parsed
+}
+
+async function readSessionSummary(sessionId: string, signal: AbortSignal) {
+  signal.throwIfAborted()
+  const session = await sessionsApi.getSummary(sessionId, { signal })
+  signal.throwIfAborted()
+  if (session?.id !== sessionId) throw new Error('Mismatched session summary')
+  return session
+}
+
+// Only share in-flight phone reads. A cancelled sidebar refresh must not
+// cancel a saved tab that still needs the same history probe, or vice versa.
+const recoveryReads = new Map<string, {
+  workspace: PhoneWorkspace
+  signal: AbortSignal
+  readers: Array<() => boolean>
+  result: Promise<SessionListItem>
+}>()
+
+export function getRestorableSession(
+  sessionId: string, signal: AbortSignal, stillWanted: () => boolean = () => true,
+): Promise<SessionListItem> {
+  const workspace = getPhoneWorkspace()
+  if (!workspace?.recoverableSessionIds().includes(sessionId)) return readSessionSummary(sessionId, signal)
+  const pending = recoveryReads.get(sessionId)
+  if (pending?.workspace === workspace && pending.signal === signal && pending.readers.some(current => current())) {
+    pending.readers.push(stillWanted)
+    return pending.result
+  }
+
+  const readers = [stillWanted]
+  const assertPending = () => {
+    signal.throwIfAborted()
+    if (workspace !== getPhoneWorkspace() || !readers.some(current => current()) ||
+        !workspace.recoverableSessionIds().includes(sessionId)) {
+      throw new DOMException('Session recovery cancelled', 'AbortError')
+    }
+  }
+  const result = readSessionSummary(sessionId, signal).catch(async error => {
+    if (!(error instanceof ApiError) || error.status !== 404) throw error
+    assertPending()
+    // Memory-only sessions have no disk summary. Empty history confirms
+    // the original session exists, but says nothing about delivery.
+    const page = await sessionsApi.getHistoryPage(sessionId, undefined, { signal })
+    assertPending()
+    if (!Array.isArray(page?.messages)) throw new Error('Invalid session history')
+    const { messages } = page
+    const { pendingRestore, closedSessionTabs } = useTabStore.getState()
+    const savedTitle = pendingRestore?.workspace === workspace &&
+      pendingRestore.openTabs.find(tab => tab.sessionId === sessionId)?.title
+    const title = savedTitle || closedSessionTabs.find(tab => tab.sessionId === sessionId)?.title
+    const createdAt = messages[0]?.timestamp ?? new Date(0).toISOString()
+    return {
+      id: sessionId,
+      title: title || t('tabs.untitled'),
+      createdAt,
+      modifiedAt: messages[messages.length - 1]?.timestamp ?? createdAt,
+      messageCount: messages.length,
+      projectPath: '',
+      workDir: null,
+      workDirExists: true,
+    }
+  }).finally(() => {
+    if (recoveryReads.get(sessionId)?.result === result) recoveryReads.delete(sessionId)
+    assertPending()
+  })
+  recoveryReads.set(sessionId, { workspace, signal, readers, result })
+  return result
 }
 
 type TabStore = {
   tabs: Tab[]
   activeTabId: string | null
-  pendingRestore: TabPersistence | null
+  pendingRestore: PendingRestore | null
   /** Chat tabs closed in this run, newest last. Kept in memory only. */
   closedSessionTabs: ClosedSessionTab[]
 
@@ -116,6 +223,7 @@ type TabStore = {
   returnFromTeamMember: (tabId: string) => void
   closeTab: (sessionId: string) => void
   setActiveTab: (sessionId: string | null) => void
+  noteDraftInput: () => void
   updateTabTitle: (sessionId: string, title: string) => void
   updateTabStatus: (sessionId: string, status: Tab['status']) => void
   replaceTabSession: (oldSessionId: string, newSessionId: string) => void
@@ -388,24 +496,17 @@ export const useTabStore = create<TabStore>((set, get) => ({
   },
 
   closeTab: (sessionId) => {
-    const { tabs, activeTabId } = get()
+    const { tabs, activeTabId, pendingRestore } = get()
     const index = tabs.findIndex((t) => t.sessionId === sessionId)
     if (index < 0) return
 
     const newTabs = tabs.filter((t) => t.sessionId !== sessionId)
-    let newActiveId = activeTabId
-
     if (activeTabId === sessionId) {
-      if (newTabs.length === 0) {
-        newActiveId = null
-      } else if (index >= newTabs.length) {
-        newActiveId = newTabs[newTabs.length - 1]!.sessionId
-      } else {
-        newActiveId = newTabs[index]!.sessionId
-      }
+      const next = newTabs[index] ?? newTabs[newTabs.length - 1]
+      set({ tabs: newTabs, ...tabSelection(next?.sessionId ?? null, pendingRestore) })
+    } else {
+      set({ tabs: newTabs })
     }
-
-    set({ tabs: newTabs, activeTabId: newActiveId })
     get().saveTabs()
     const closedTab = tabs[index]
     if (closedTab?.type === 'session') {
@@ -417,12 +518,20 @@ export const useTabStore = create<TabStore>((set, get) => ({
     dropVirtualHeightSession(sessionId)
   },
 
+  noteDraftInput: () => {
+    const pending = get().pendingRestore
+    if (pending?.initialDraft && !pending.draftEdited && pending.workspace === getPhoneWorkspace()) {
+      set({ pendingRestore: { ...pending, draftEdited: true } })
+    }
+  },
+
   setActiveTab: (sessionId) => {
-    set({ activeTabId: sessionId })
+    set(tabSelection(sessionId, get().pendingRestore))
     get().saveTabs()
   },
 
   updateTabTitle: (sessionId, title) => {
+    if (!get().tabs.some(tab => tab.sessionId === sessionId && tab.title !== title)) return
     set((s) => ({
       tabs: s.tabs.map((t) => (t.sessionId === sessionId ? { ...t, title } : t)),
     }))
@@ -430,6 +539,7 @@ export const useTabStore = create<TabStore>((set, get) => ({
   },
 
   updateTabStatus: (sessionId, status) => {
+    if (!get().tabs.some(tab => tab.sessionId === sessionId && tab.status !== status)) return
     set((s) => ({
       tabs: s.tabs.map((t) => (t.sessionId === sessionId ? { ...t, status } : t)),
     }))
@@ -477,13 +587,29 @@ export const useTabStore = create<TabStore>((set, get) => ({
 
   markSessionsDeleted: (sessionIds) => {
     for (const sessionId of sessionIds) deletedSessionIds.add(sessionId)
-    const { closedSessionTabs } = get()
-    if (!closedSessionTabs.some((tab) => deletedSessionIds.has(tab.sessionId))) return
-    set({ closedSessionTabs: closedSessionTabs.filter((tab) => !deletedSessionIds.has(tab.sessionId)) })
+    const { closedSessionTabs, pendingRestore } = get()
+    if (closedSessionTabs.some(tab => deletedSessionIds.has(tab.sessionId))) {
+      set({ closedSessionTabs: closedSessionTabs.filter(tab => !deletedSessionIds.has(tab.sessionId)) })
+    }
+    if (pendingRestore && pendingRestore.workspace === getPhoneWorkspace()) {
+      const openTabs = pendingRestore.openTabs.filter(tab => !deletedSessionIds.has(tab.sessionId))
+      if (openTabs.length === pendingRestore.openTabs.length) return
+      set({ pendingRestore: { ...pendingRestore, openTabs } })
+      get().saveTabs()
+    }
   },
 
   saveTabs: () => {
-    const { tabs, activeTabId } = get()
+    const { tabs, activeTabId, pendingRestore } = get()
+    const workspace = getPhoneWorkspace()
+    const pending = pendingRestore?.workspace === workspace ? pendingRestore : null
+    // Manual opens own subsequent closes, even if reading or writing storage fails.
+    const liveIds = pending && new Set(tabs.map(tab => tab.sessionId))
+    const retained = pending?.openTabs.filter(tab => !liveIds?.has(tab.sessionId)) ?? []
+    const retainedActive = retained.find(tab => tab.sessionId === pending?.activeTabId) ?? retained[0]
+    if (pending && retained.length !== pending.openTabs.length) {
+      set({ pendingRestore: { ...pending, openTabs: retained } })
+    }
     const persistableTabs = tabs.filter((tab) => (
       tab.type !== 'terminal' &&
       tab.type !== 'workbench' &&
@@ -518,14 +644,8 @@ export const useTabStore = create<TabStore>((set, get) => ({
         const id = special ? PERSISTENT_SPECIAL_TAB_IDS[special] : normalized.sessionId
         if (!previous.has(id)) previous.set(id, tab)
       }
-      // Once a saved tab is opened manually, its live state owns subsequent closes.
-      const pending = get().pendingRestore
-      const liveIds = pending && new Set(tabs.map(tab => tab.sessionId))
-      const retained = pending?.openTabs.filter(tab => !liveIds?.has(tab.sessionId)) ?? []
-      const retainedActive = retained.find(tab => tab.sessionId === pending?.activeTabId) ?? retained[0]
-      if (pending && retained.length !== pending.openTabs.length) {
-        set({ pendingRestore: { ...pending, openTabs: retained } })
-      }
+      // Only project tab records into storage. The pending workspace stays in memory.
+      const keepHome = workspace && activeTabId === null && (!pending || pending.activeTabId === null)
       const data: TabPersistence = {
         ...saved,
         openTabs: [
@@ -534,7 +654,7 @@ export const useTabStore = create<TabStore>((set, get) => ({
             ...tabExtensions(previous.get(sessionId) ?? {}), sessionId, title, type,
           })),
         ],
-        activeTabId: persistedActiveTabId ?? retainedActive?.sessionId ?? null,
+        activeTabId: keepHome ? null : persistedActiveTabId ?? retainedActive?.sessionId ?? null,
       }
       localStorage.setItem(TAB_STORAGE_KEY, JSON.stringify(data))
     } catch (error) {
@@ -551,43 +671,47 @@ export const useTabStore = create<TabStore>((set, get) => ({
 
   restoreTabs: async () => {
     const signal = connectionSignal()
+    const workspace = getPhoneWorkspace()
+    const requestId = ++restoreRequestId
+    const isCurrent = () => !signal.aborted && getPhoneWorkspace() === workspace && requestId === restoreRequestId
     try {
       const restoreStartedWith = get()
+      const retry = restoreStartedWith.pendingRestore?.workspace === workspace ? restoreStartedWith.pendingRestore : null
       const runtimeSelections = useSessionRuntimeStore.getState().selections
       const restoreStillCurrent = () => {
-        if (signal.aborted) return false
+        if (!isCurrent()) return false
         const current = get()
         // An explicit retry merges with live edits. Initial launch still yields to navigation.
-        if (restoreStartedWith.pendingRestore) return current.pendingRestore !== null
+        if (retry) return current.pendingRestore !== null
         return current.tabs === restoreStartedWith.tabs &&
           current.activeTabId === restoreStartedWith.activeTabId
       }
       // Opting out of restore leaves the saved tabs in place, so turning it
       // back on brings back the tabs of the last run rather than nothing.
       if (!readTabBehavior().restoreOnLaunch) return
-      const parsed = restoreStartedWith.pendingRestore ?? readSavedTabs()
+      const parsed = retry ?? readSavedTabs()
       if (!parsed) return
       if (parsed.openTabs.some((tab) => (
         !tab || typeof tab.sessionId !== 'string' || typeof tab.title !== 'string'
       ))) throw new Error('Invalid saved tabs')
-      const data: TabPersistence = {
+      const data: PendingRestore = {
+        ...(retry ?? { workspace, initialDraft: workspace?.draftSessionId ? undefined : workspace?.newDraft }),
         openTabs: parsed.openTabs.flatMap((tab) => {
           const normalized = normalizeLegacyPersistedTab(tab)
           if (!normalized) return []
           const special = getPersistentSpecialTabType(normalized)
           return special ? [{ ...normalized, sessionId: PERSISTENT_SPECIAL_TAB_IDS[special], type: special }] : [normalized]
         }),
-        activeTabId: normalizeLegacyActiveTabId(parsed.activeTabId),
+        activeTabId: parsed.activeTabId === null ? null : normalizeLegacyActiveTabId(parsed.activeTabId) ?? undefined,
       }
       const activeTab = parsed.openTabs.find(tab => tab.sessionId === parsed.activeTabId)
       const special = activeTab && getPersistentSpecialTabType(activeTab)
       if (special) data.activeTabId = PERSISTENT_SPECIAL_TAB_IDS[special]
       if (data.openTabs.length === 0) {
-        if (restoreStartedWith.pendingRestore) {
+        if (retry) {
           set({ pendingRestore: null })
           return
         }
-        set({ tabs: [], activeTabId: null })
         if (parsed.openTabs.length && Object.keys(parsed).every(key => key === 'openTabs' || key === 'activeTabId')) {
           localStorage.removeItem(TAB_STORAGE_KEY)
         }
@@ -599,9 +723,12 @@ export const useTabStore = create<TabStore>((set, get) => ({
       if (!restoreStillCurrent()) return
       const sessionsById = new Map(sessions.map((session) => [session.id, session]))
       const missingIds = new Set<string>()
+      const phoneLookups = new Set(workspace?.recoverableSessionIds().filter(id => !sessionsById.has(id)))
+      const stillRecoverable = (id: string) => !phoneLookups.has(id) || !!workspace?.recoverableSessionIds().includes(id)
       const stillPending = (sessionId: string) => {
         const pending = get().pendingRestore
-        return pending === data || pending?.openTabs.some(tab => getPersistedSessionId(tab) === sessionId)
+        return stillRecoverable(sessionId) &&
+          (pending === data || !!pending?.openTabs.some(tab => getPersistedSessionId(tab) === sessionId))
       }
       // The recent page cannot prove an old saved tab was deleted. Resolve
       // only missing saved ids, sequentially so large tab sets stay bounded.
@@ -610,10 +737,9 @@ export const useTabStore = create<TabStore>((set, get) => ({
         if (!sessionId || sessionsById.has(sessionId) || missingIds.has(sessionId)) continue
         if (!stillPending(sessionId)) continue
         try {
-          const session = await sessionsApi.getSummary(sessionId, { signal })
+          const session = await getRestorableSession(sessionId, signal, () => restoreStillCurrent() && stillPending(sessionId))
           if (!restoreStillCurrent()) return
           if (!stillPending(sessionId)) continue
-          if (session.id !== sessionId) throw new Error('Mismatched session summary')
           sessionsById.set(sessionId, session)
         } catch (error) {
           if (!restoreStillCurrent()) return
@@ -635,7 +761,9 @@ export const useTabStore = create<TabStore>((set, get) => ({
       if (!pending) return
       const recentSessions = reconcileSessionSnapshots(sessions, useSessionStore.getState().sessions)
       for (const session of recentSessions) sessionsById.set(session.id, session)
-      const restoredSessionIds = new Set(pending.openTabs.flatMap((tab) => {
+      // A queue can drain while a different saved tab is still being read.
+      const openTabs = pending.openTabs.filter(tab => stillRecoverable(tab.sessionId))
+      const restoredSessionIds = new Set(openTabs.flatMap((tab) => {
         const id = getPersistedSessionId(tab)
         return id ? [id] : []
       }))
@@ -650,7 +778,7 @@ export const useTabStore = create<TabStore>((set, get) => ({
       for (const session of hydrated) sessionsById.set(session.id, session)
       useSessionRuntimeStore.getState().syncFromSessions(recentSessions, runtimeSelections)
 
-      const validTabs: Tab[] = pending.openTabs
+      const validTabs: Tab[] = openTabs
         .filter((t) => {
           // Special tabs are always valid
           if (getPersistentSpecialTabType(t)) return true
@@ -684,25 +812,29 @@ export const useTabStore = create<TabStore>((set, get) => ({
       const activeId = uniqueTabs.find(tab => tab.sessionId === data.activeTabId)?.sessionId ?? uniqueTabs[0]!.sessionId
       const { tabs: live, activeTabId } = get()
       const liveIds = new Set(live.map(tab => tab.sessionId))
-      // A new-session draft has no tab id. Restore tabs behind it if the user
-      // started typing while we were loading them.
-      const keepDraft = useUIStore.getState().newSessionDraft?.hasContent
+      const keepHome = activeTabId === null && ((workspace && pending.activeTabId === null) || draftKeepsFocus(pending))
       set({
         tabs: [...uniqueTabs.filter(tab => !liveIds.has(tab.sessionId)), ...live],
-        activeTabId: activeTabId ?? (keepDraft ? null : activeId),
+        activeTabId: activeTabId ?? (keepHome ? null : activeId),
         pendingRestore: null,
       })
+      // Editing the composer can select Home without a tab navigation.
+      if (workspace && keepHome && pending.activeTabId !== null && isCurrent()) get().saveTabs()
     } catch (error) {
-      if (signal.aborted) return
+      if (!isCurrent() || (error instanceof DOMException && error.name === 'AbortError')) return
       console.error('[tabs] Restoring tabs failed:', error)
       useUIStore.getState().addToast({
         type: 'error',
         message: t('tabs.restoreFailed'),
         action: {
           label: t('common.retry'),
-          onClick: () => { if (!signal.aborted) void get().restoreTabs() },
+          onClick: () => { if (isCurrent()) void get().restoreTabs() },
         },
       })
+    } finally {
+      if (requestId === restoreRequestId && workspace !== getPhoneWorkspace() && get().pendingRestore?.workspace === workspace) {
+        set({ pendingRestore: null })
+      }
     }
   },
 }))
@@ -711,6 +843,7 @@ export const useTabStore = create<TabStore>((set, get) => ({
 // connection that supplied its session metadata can complete that merge.
 subscribeConnection(() => {
   deletedSessionIds.clear()
+  recoveryReads.clear()
   if (useTabStore.getState().pendingRestore) useTabStore.setState({ pendingRestore: null })
 })
 
@@ -727,11 +860,11 @@ let viewClock = 0
 const tabViews = new Map<string, TabView>()
 useTabStore.subscribe((state, previous) => {
   if (state.activeTabId !== previous.activeTabId) {
+    const now = ++viewClock
     const previousView = previous.activeTabId && tabViews.get(previous.activeTabId)
     if (previousView) delete previousView.returningMember
     if (state.activeTabId) {
       const view = tabViews.get(state.activeTabId)
-      const now = ++viewClock
       if (view) view.lastViewedAt = now
       else tabViews.set(state.activeTabId, { openedAt: now, lastViewedAt: now })
     }
@@ -742,6 +875,11 @@ useTabStore.subscribe((state, previous) => {
     if (!openIds.has(tabId)) tabViews.delete(tabId)
   }
 })
+
+/** Includes navigation to and from home, where there is no tab lifetime. */
+export function getTabNavigationVersion(): number {
+  return viewClock
+}
 
 /** Larger is more recent; 0 for a tab not shown since the page loaded. */
 export function getTabLastViewed(tabId: string): number {

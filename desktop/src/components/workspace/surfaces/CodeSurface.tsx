@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type MouseEvent } from 'react'
-import { Highlight } from 'prism-react-renderer'
+import { Highlight, type RenderProps, type Token } from 'prism-react-renderer'
 import { MessageSquare } from 'lucide-react'
 import { Button } from '@/components/ui/Button'
 import { useTranslation } from '@/i18n'
@@ -34,6 +34,19 @@ export function workspaceCodeTokenStyle(token: WorkspaceDiffHighlightToken): CSS
     color: token.color,
     fontWeight: fontStyle & 2 ? 500 : undefined,
   }
+}
+
+function renderLineTokens(line: Token[], getTokenProps: RenderProps['getTokenProps'], shikiLine?: WorkspaceDiffHighlightToken[]) {
+  if (shikiLine) {
+    if (shikiLine.length === 0) return ' '
+    return shikiLine.map((token, index) => (
+      <span key={index} data-workspace-token="" style={workspaceCodeTokenStyle(token)}>
+        {token.content}
+      </span>
+    ))
+  }
+  if (line.length === 1 && line[0]?.empty) return ' '
+  return line.map((token, index) => <span key={index} {...getTokenProps({ token })} />)
 }
 
 export function CodeSurface({
@@ -90,9 +103,8 @@ export function CodeSurface({
     if (revealLine && revealLine > WORKSPACE_PREVIEW_LINE_LIMIT) setShowAllLines(true)
   }, [revealLine, revealNonce, value])
 
-  // Scroll the marked line into view. `shikiTokensByLine` and `showAllLines` are
-  // dependencies because both rebuild the line rows underneath us — highlighting
-  // resolves asynchronously, so the row may not exist on the first pass.
+  // Expanding can mount the target. Late syntax colours only update the text
+  // spans and must leave a reader who has since scrolled alone.
   useEffect(() => {
     if (!revealLine || !revealScroll) return
     const surface = surfaceRef.current
@@ -105,7 +117,7 @@ export function CodeSurface({
     const surfaceRect = surface.getBoundingClientRect()
     const delta = rowRect.top - surfaceRect.top - surface.clientHeight / 2 + rowRect.height / 2
     surface.scrollTop = Math.max(0, surface.scrollTop + delta)
-  }, [revealLine, revealNonce, revealScroll, value, shikiTokensByLine, showAllLines])
+  }, [revealLine, revealNonce, revealScroll, value, showAllLines])
 
   useEffect(() => {
     if (usePlainLargePreview) {
@@ -261,7 +273,7 @@ export function CodeSurface({
             : { anchorLine: lineNumber, focusLine: lineNumber })
           if (!extendRange) setCommentDraft('')
         }}
-        className={`select-none text-right text-[13px] tabular-nums transition-colors focus-visible:outline-none ${
+        className={`-mx-1 select-none rounded-[var(--radius-sm)] px-1 text-right text-[13px] tabular-nums transition-colors focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--color-border-focus)] ${
           selected
             ? 'font-medium text-[var(--color-info)]'
             : 'text-[var(--color-text-tertiary)] hover:text-[var(--color-text-primary)] focus-visible:text-[var(--color-text-primary)]'
@@ -308,41 +320,9 @@ export function CodeSurface({
               )
             })}
           </pre>
-        ) : shikiTokensByLine ? (
-          <pre
-            data-workspace-code=""
-            data-testid="workspace-code"
-            data-highlight-engine="shiki"
-            className="m-0 font-mono text-[13px] leading-[22px]"
-            style={{ color: 'var(--color-code-fg)', background: 'transparent' }}
-          >
-            {shikiTokensByLine.map((line, index) => {
-              const lineNumber = index + 1
-              return (
-                <div key={lineNumber}>
-                  <div
-                    data-workspace-line-number={lineNumber}
-                    className={lineRowClassName(lineNumber)}
-                  >
-                    {renderLineNumberButton(lineNumber)}
-                    <span className="whitespace-pre pr-6">
-                      {line.length === 0 ? ' ' : line.map((token, tokenIndex) => (
-                        <span
-                          key={`${tokenIndex}:${token.content}`}
-                          data-workspace-token=""
-                          style={workspaceCodeTokenStyle(token)}
-                        >
-                          {token.content}
-                        </span>
-                      ))}
-                    </span>
-                  </div>
-                  {renderLineCommentEditor(lineNumber)}
-                </div>
-              )
-            })}
-          </pre>
         ) : (
+          // Keep the gutter and editor mounted when the async highlighter
+          // finishes so that autoFocus cannot steal focus from the reader.
           <Highlight
             theme={workspacePrismTheme}
             code={visibleCode}
@@ -352,12 +332,13 @@ export function CodeSurface({
               <pre
                 data-workspace-code=""
                 data-testid="workspace-code"
-                data-highlight-engine="prism"
+                data-highlight-engine={shikiTokensByLine ? 'shiki' : 'prism'}
                 className="m-0 font-mono text-[13px] leading-[22px]"
                 style={{ color: 'var(--color-code-fg)', background: 'transparent' }}
               >
                 {tokens.map((line, index) => {
                   const { key: lineKey, ...lineProps } = getLineProps({ line, key: index })
+                  const shikiLine = shikiTokensByLine?.[index]
                   const lineNumber = index + 1
                   return (
                     <div key={String(lineKey)}>
@@ -368,10 +349,7 @@ export function CodeSurface({
                       >
                         {renderLineNumberButton(lineNumber)}
                         <span className="whitespace-pre pr-6">
-                          {line.length === 1 && line[0]?.empty ? ' ' : line.map((token, tokenIndex) => {
-                            const { key: tokenKey, ...tokenProps } = getTokenProps({ token, key: tokenIndex })
-                            return <span key={String(tokenKey)} {...tokenProps} />
-                          })}
+                          {renderLineTokens(line, getTokenProps, shikiLine)}
                         </span>
                       </div>
                       {renderLineCommentEditor(lineNumber)}

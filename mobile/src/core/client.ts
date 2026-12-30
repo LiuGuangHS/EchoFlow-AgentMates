@@ -136,7 +136,10 @@ export class ApiClient {
           'INVALID_RESPONSE'
         )
       }
-      if (!response.ok) throw failure(response.status, value)
+      if (!response.ok) {
+        const creating = options.method === 'POST' && path === '/api/sessions'
+        throw failure(response.status, value, creating)
+      }
       return value as T
     })
   }
@@ -326,9 +329,12 @@ export class ApiClient {
   listSessions() {
     return this.get<{ sessions: Session[]; total: number }>('/api/sessions')
   }
-  createSession(input: CreateSessionInput) {
+  async createSession({ recoverOnly, ...input }: CreateSessionInput) {
+    if (recoverOnly && !input.requestId?.trim())
+      throw new ApiError('缺少任务创建请求号', 400, 'BAD_REQUEST')
+    // 旧服务可能忽略新增字段，找回时只能走专用路径。
     return this.post<{ sessionId: string; workDir?: string }>(
-      '/api/sessions',
+      recoverOnly ? '/api/sessions/recover-create' : '/api/sessions',
       input
     )
   }
@@ -359,9 +365,13 @@ export class ApiClient {
   }
 }
 
-function failure(status: number, value: unknown): ApiError {
+function failure(status: number, value: unknown, creating = false): ApiError {
   const data =
     value && typeof value === 'object' ? (value as Record<string, unknown>) : {}
+  // 旧端可能只返回 message。空回执或无错误信息的 JSON 无法证明首发被拒绝。
+  if (creating && status === 400 && ![data.code, data.error, data.message].some(
+    field => typeof field === 'string' && field.trim()
+  )) return new ApiError('服务器返回了无效数据', status, 'INVALID_RESPONSE')
   return new ApiError(
     typeof data.message === 'string'
       ? data.message

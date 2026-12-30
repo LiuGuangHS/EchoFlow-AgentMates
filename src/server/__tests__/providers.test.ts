@@ -4323,6 +4323,100 @@ describe('Providers API', () => {
   beforeEach(setup)
   afterEach(teardown)
 
+  test('PUT /settings preserves omitted provider environment and nested fields in a pasted fragment', async () => {
+    const service = new ProviderService()
+    await service.updateManagedSettings({
+      env: { KEEP: 'original', EDIT: 'old' },
+      custom: { nested: { value: 1, extra: true }, list: ['a', 'b'] },
+      future: true,
+    })
+    const { req, url, segments } = makeRequest('PUT', '/api/providers/settings', {
+      env: { EDIT: 'new', ADD: 'added' },
+      custom: { nested: { value: null }, list: ['c'] },
+    })
+    expect((await handleProvidersApi(req, url, segments)).status).toBe(200)
+    const stored = await readSettings()
+    expect(stored.env).toEqual({ KEEP: 'original', EDIT: 'new', ADD: 'added' })
+    expect(stored.custom).toEqual({ nested: { value: null, extra: true }, list: ['c'] })
+    expect(stored.future).toBe(true)
+  })
+
+  test('PUT /settings applies simultaneous fragments to the current settings inside the write lease', async () => {
+    const replies = await Promise.all(['FIRST', 'SECOND'].map(key => {
+      const { req, url, segments } = makeRequest('PUT', '/api/providers/settings', {
+        env: { [key]: 'updated' }, custom: { nested: { [key]: true } },
+      })
+      return handleProvidersApi(req, url, segments)
+    }))
+    expect(replies.map(reply => reply.status)).toEqual([200, 200])
+    expect(await readSettings()).toMatchObject({
+      env: { FIRST: 'updated', SECOND: 'updated' },
+      custom: { nested: { FIRST: true, SECOND: true } },
+    })
+  })
+
+  test('PUT /settings can remove a custom environment key from a complete editor preview', async () => {
+    const env = {
+      ANTHROPIC_BASE_URL: 'https://api.example.com',
+      ANTHROPIC_MODEL: 'main',
+      ANTHROPIC_DEFAULT_HAIKU_MODEL: 'haiku',
+      ANTHROPIC_DEFAULT_SONNET_MODEL: 'sonnet',
+      ANTHROPIC_DEFAULT_OPUS_MODEL: 'opus',
+      KEEP: 'unchanged',
+    }
+    await new ProviderService().updateManagedSettings({ env: { ...env, REMOVE: 'old' }, custom: { extra: true } })
+    const { req, url, segments } = makeRequest('PUT', '/api/providers/settings', { env, custom: { edit: true } })
+    expect((await handleProvidersApi(req, url, segments)).status).toBe(200)
+    const stored = await readSettings()
+    expect(stored.env).toEqual(env)
+    expect(stored.custom).toEqual({ extra: true, edit: true })
+  })
+
+  test('PUT /settings rejects malformed provider environment fragments without changing stored bytes', async () => {
+    await new ProviderService().updateManagedSettings({ env: { KEEP: 'original' } })
+    const file = path.join(getEchoFlowInternalDir(tmpDir), 'settings.json')
+    const original = await fs.readFile(file)
+    const badEnv = [['oops'], 'oops', null, { KEY: 1 }].map(env => ({ env, theme: 'changed' }))
+    const { url, segments } = makeRequest('PUT', '/api/providers/settings')
+    for (const body of [[], 'oops', null, ...badEnv]) {
+      const req = new Request(url, { method: 'PUT', body: JSON.stringify(body) })
+      expect((await handleProvidersApi(req, url, segments)).status).toBe(400)
+      expect(await fs.readFile(file)).toEqual(original)
+    }
+  })
+
+  test('PUT /settings keeps hidden routing data if a full preview is saved before the provider update fails', async () => {
+    const service = new ProviderService()
+    const provider = await service.addProvider(sampleInput({
+      imageGeneration: { model: 'image-model', apiKey: 'fixture-image-key' },
+    }))
+    await service.activateProvider(provider.id)
+    const before = (await readSettings()).env as Record<string, string>
+    const hidden = {
+      ECHOFLOW_IMAGE_MODEL: 'image-model', ECHOFLOW_IMAGE_API_KEY: 'fixture-image-key',
+      ECHOFLOW_IMAGE_PROVIDER_ID: provider.id, CLAUDE_CODE_ATTRIBUTION_HEADER: '0',
+    }
+    expect(before).toMatchObject(hidden)
+    const env = Object.fromEntries(Object.entries(before).filter(([key]) => !Object.hasOwn(hidden, key)))
+    const { req, url, segments } = makeRequest('PUT', '/api/providers/settings', { env: { ...env, CUSTOM: 'added' } })
+    expect((await handleProvidersApi(req, url, segments)).status).toBe(200)
+    await expect(service.updateProvider('missing', { name: 'Renamed' })).rejects.toThrow()
+    expect((await readSettings()).env).toEqual({ ...before, CUSTOM: 'added' })
+
+    await service.updateProvider(provider.id, { imageGeneration: null })
+    expect((await readSettings()).env).not.toHaveProperty('ECHOFLOW_IMAGE_API_KEY')
+  })
+
+  test('PUT /settings refuses to overwrite an invalid environment stored after startup', async () => {
+    await new ProviderService().updateManagedSettings({ env: {} })
+    const file = path.join(getEchoFlowInternalDir(tmpDir), 'settings.json')
+    const original = '{"env":"unknown format","future":true}'
+    await fs.writeFile(file, original)
+    const { req, url, segments } = makeRequest('PUT', '/api/providers/settings', { env: { KEY: 'new' } })
+    expect((await handleProvidersApi(req, url, segments)).status).toBe(409)
+    expect(await fs.readFile(file, 'utf8')).toBe(original)
+  })
+
   // ─── GET /api/providers ──────────────────────────────────────────────────
 
   test('GET /api/providers should return empty list initially', async () => {
