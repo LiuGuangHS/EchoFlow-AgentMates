@@ -6,13 +6,12 @@ import { LEGACY_PERSISTED_TAGS } from '../../shared/brandCompatibility.js'
 
 const MAX_PROJECTION_BYTES = 3 * 1024 * 1024
 const MAX_PROJECTION_ENTRIES = 10_000
-const WINDOW_BYTES = 4096
 const CHUNK_BYTES = 128 * 1024
-type RecordCheck = { start: number; end: number; hash: string | null }
 type Projection = {
   messages: Record<string, unknown>[]
   complete: boolean
   sourceVersion: string
+  /** Bytes scanned for records, excluding the consistency check of cached bytes. */
   readBytes: number
 }
 type CachedProjection = Projection & {
@@ -20,9 +19,7 @@ type CachedProjection = Projection & {
   identity: string
   size: number
   indexedBytes: number
-  firstHash: string
-  boundaryHash: string
-  checks: RecordCheck[]
+  contentHash: string
   bytes: number
 }
 const cache = new Map<string, CachedProjection>()
@@ -33,54 +30,27 @@ function historyChanged() {
   return new ApiError(503, 'Workflow history changed during the read', 'WORKFLOW_HISTORY_INCOMPLETE')
 }
 
-// Growth can accompany a rewrite between the two cached windows. Recheck
-// adjacent evidence records in batches without retaining conversation bodies.
-async function recordsUnchanged(handle: FileHandle, checks: RecordCheck[], signal: AbortSignal) {
-  let index = 0
-  while (index < checks.length) {
+// Same-inode growth does not prove a pure append. A rewrite can introduce
+// workflow evidence (or malformed JSON) anywhere in a previously ordinary row.
+// Verify the prefix sequentially, without parsing or retaining its bodies.
+async function verifiedPrefix(handle: FileHandle, previous: CachedProjection, chunk: Buffer, signal: AbortSignal) {
+  const hash = createHash('sha256')
+  let position = 0
+  while (position < previous.size) {
     signal.throwIfAborted()
-    const { start } = checks[index]!
-    let end = checks[index]!.end
-    let next = index + 1
-    while (next < checks.length) {
-      const record = checks[next]!
-      if (record.start !== end - 1 || record.end - start > CHUNK_BYTES) break
-      end = record.end
-      next++
-    }
-    const bytes = Buffer.allocUnsafe(end - start)
-    const { bytesRead } = await handle.read(bytes, 0, bytes.length, start)
-    if (bytesRead !== bytes.length) throw historyChanged()
-    for (; index < next; index++) {
-      const check = checks[index]!
-      const line = bytes.subarray(check.start - start, check.end - start)
-      if (check.hash === null) {
-        // Oversized records remain invalid until their first excess byte is split off.
-        if (line.includes(10)) return false
-      } else if (createHash('sha256').update(line).digest('hex') !== check.hash) {
-        return false
-      }
-    }
+    const length = Math.min(chunk.length, previous.size - position)
+    const { bytesRead } = await handle.read(chunk, 0, length, position)
+    if (!bytesRead) throw historyChanged()
+    hash.update(chunk.subarray(0, bytesRead))
+    position += bytesRead
   }
-  return true
+  return hash.copy().digest('hex') === previous.contentHash ? hash : undefined
 }
 
 function indexRecord(line: Buffer, state: CachedProjection) {
-  const wasComplete = state.complete
-  const count = state.messages.length
   let entry: unknown
   try { entry = JSON.parse(line.toString('utf8')) } catch { state.complete = false }
   if (entry && typeof entry === 'object') collectWorkflowEvidence(entry as Record<string, unknown>, state)
-  // Only evidence and the first rejected record affect the projection. Include
-  // both delimiters so joining the record to a neighbor invalidates the cache.
-  if (state.messages.length === count && (!wasComplete || state.complete)) return
-  const hash = createHash('sha256')
-  if (state.indexedBytes) hash.update('\n')
-  state.checks.push({
-    start: Math.max(0, state.indexedBytes - 1),
-    end: state.indexedBytes + line.length + 1,
-    hash: hash.update(line).update('\n').digest('hex'),
-  })
 }
 
 /** A bounded, incremental source for workflow lifecycle reconstruction. */
@@ -125,49 +95,44 @@ async function readProjection(filePath: string, signal: AbortSignal): Promise<Pr
       cache.set(filePath, previous)
       return { ...previous, readBytes: 0 }
     }
-    async function windowHash(end: number) {
-      const length = Math.min(WINDOW_BYTES, end)
-      const bytes = Buffer.alloc(length)
-      const result = await handle.read(bytes, 0, length, end - length)
-      if (result.bytesRead !== length) throw historyChanged()
-      return createHash('sha256').update(bytes).digest('hex')
-    }
-    const canAppend = previous?.identity === identity && size > previous.size &&
-      await windowHash(Math.min(WINDOW_BYTES, previous.size)) === previous.firstHash &&
-      await windowHash(previous.indexedBytes) === previous.boundaryHash &&
-      await recordsUnchanged(handle, previous.checks, signal)
+    const chunk = Buffer.allocUnsafe(CHUNK_BYTES)
+    const prefix = previous?.identity === identity && size > previous.size
+      ? await verifiedPrefix(handle, previous, chunk, signal)
+      : undefined
+    const canAppend = previous !== undefined && prefix !== undefined
+    const hash = prefix ?? createHash('sha256')
+    const hashedBytes = canAppend ? previous.size : 0
     const state: CachedProjection = {
       messages: canAppend ? [...previous.messages] : [],
       complete: canAppend ? previous.completeRecords : true,
       completeRecords: canAppend ? previous.completeRecords : true,
       bytes: canAppend ? previous.bytes : 0,
       indexedBytes: canAppend ? previous.indexedBytes : 0,
-      checks: canAppend ? [...previous.checks] : [],
-      sourceVersion, identity, size, firstHash: '', boundaryHash: '', readBytes: 0,
+      sourceVersion, identity, size, contentHash: '', readBytes: 0,
     }
     let position = state.indexedBytes
     let parts: Buffer[] = []
     let lineBytes = 0
     let skipping = false
-    const chunk = Buffer.allocUnsafe(CHUNK_BYTES)
     while (position < size) {
       signal.throwIfAborted()
       const { bytesRead } = await handle.read(chunk, 0, Math.min(chunk.length, size - position), position)
       if (!bytesRead) throw historyChanged()
+      const bytes = chunk.subarray(0, bytesRead)
+      // An unfinished tail is parsed again, but is already in the prefix hash.
+      if (position + bytesRead > hashedBytes) {
+        hash.update(bytes.subarray(Math.max(0, hashedBytes - position)))
+      }
       state.readBytes += bytesRead
       let start = 0
       while (start < bytesRead) {
-        const newline = chunk.indexOf(10, start)
-        const end = newline >= 0 && newline < bytesRead ? newline : bytesRead
+        const newline = bytes.indexOf(10, start)
+        const end = newline < 0 ? bytesRead : newline
         lineBytes += end - start
         if (lineBytes > MAX_RECORD_BYTES) { skipping = true; parts = [] }
-        if (!skipping) parts.push(Buffer.from(chunk.subarray(start, end)))
+        if (!skipping) parts.push(Buffer.from(bytes.subarray(start, end)))
         if (end < bytesRead) {
           if (skipping) {
-            if (state.complete) {
-              const offset = state.indexedBytes
-              state.checks.push({ start: offset, end: offset + MAX_RECORD_BYTES + 1, hash: null })
-            }
             state.complete = false
           } else if (lineBytes) {
             indexRecord(Buffer.concat(parts, lineBytes), state)
@@ -183,8 +148,7 @@ async function readProjection(filePath: string, signal: AbortSignal): Promise<Pr
     // A partial tail is retried from its start on the next append.
     state.completeRecords = state.complete
     if (lineBytes) state.complete = false
-    state.firstHash = await windowHash(Math.min(WINDOW_BYTES, size))
-    state.boundaryHash = await windowHash(state.indexedBytes)
+    state.contentHash = hash.digest('hex')
     const after = await handle.stat({ bigint: true })
     const current = await stat(filePath, { bigint: true })
     if (after.dev !== before.dev || after.ino !== before.ino || current.dev !== before.dev || current.ino !== before.ino ||
@@ -192,6 +156,13 @@ async function readProjection(filePath: string, signal: AbortSignal): Promise<Pr
       (after.size === before.size && (after.mtimeNs !== before.mtimeNs || after.ctimeNs !== before.ctimeNs)) ||
       (current.size === before.size && (current.mtimeNs !== before.mtimeNs || current.ctimeNs !== before.ctimeNs))) {
       throw historyChanged()
+    }
+    // Accept a concurrent append only if the bytes in this snapshot still match.
+    if (current.size > before.size) {
+      if (!await verifiedPrefix(handle, state, chunk, signal)) throw historyChanged()
+      const verified = await stat(filePath, { bigint: true })
+      if (verified.dev !== current.dev || verified.ino !== current.ino || verified.size !== current.size ||
+        verified.mtimeNs !== current.mtimeNs || verified.ctimeNs !== current.ctimeNs) throw historyChanged()
     }
     signal.throwIfAborted()
     cache.delete(filePath)
