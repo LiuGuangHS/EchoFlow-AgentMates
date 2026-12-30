@@ -10,25 +10,39 @@
  */
 
 import { randomUUID } from 'crypto'
+import type { ChildProcess } from 'node:child_process'
 import { useCallback, useEffect, useMemo, useRef } from 'react'
 import type { ToolUseConfirm } from '../components/permissions/PermissionRequest.js'
-import {
-  createSyntheticAssistantMessage,
-  createToolStub,
-} from '../remote/remotePermissionBridge.js'
+import { createRemotePermissionQueue, type RemoteConnection } from '../remote/remotePermissionBridge.js'
 import {
   convertSDKMessage,
   isSessionEndMessage,
 } from '../remote/sdkMessageAdapter.js'
-import type { SSHSession } from '../ssh/createSSHSession.js'
-import type { SSHSessionManager } from '../ssh/SSHSessionManager.js'
+import type { RemoteSessionCallbacks } from '../remote/RemoteSessionManager.js'
+import type { DirectConnectSessionManager } from '../server/directConnectManager.js'
 import type { Tool } from '../Tool.js'
-import { findToolByName } from '../Tool.js'
 import type { Message as MessageType } from '../types/message.js'
-import type { PermissionAskDecision } from '../types/permissions.js'
 import { logForDebugging } from '../utils/debug.js'
 import { gracefulShutdown } from '../utils/gracefulShutdown.js'
 import type { RemoteMessageContent } from '../utils/teleport/api.js'
+
+type SSHCallbacks = Pick<RemoteSessionCallbacks,
+  'onMessage' | 'onPermissionRequest' | 'onPermissionCancelled' | 'onConnected' | 'onDisconnected' | 'onError'
+> & {
+  onReconnecting(attempt: number, max: number): void
+}
+
+export type SSHSessionHandle = {
+  remoteCwd: string
+  proc: Pick<ChildProcess, 'exitCode' | 'signalCode'>
+  proxy: { stop(): void }
+  getStderrTail(): string
+  createManager(callbacks: SSHCallbacks): Pick<DirectConnectSessionManager,
+    'connect' | 'disconnect' | 'respondToPermissionRequest' | 'sendInterrupt'
+  > & {
+    sendMessage(content: RemoteMessageContent): boolean | Promise<boolean>
+  }
+}
 
 type UseSSHSessionResult = {
   isRemoteMode: boolean
@@ -38,7 +52,7 @@ type UseSSHSessionResult = {
 }
 
 type UseSSHSessionProps = {
-  session: SSHSession | undefined
+  session: SSHSessionHandle | undefined
   setMessages: React.Dispatch<React.SetStateAction<MessageType[]>>
   setIsLoading: (loading: boolean) => void
   setToolUseConfirmQueue: React.Dispatch<React.SetStateAction<ToolUseConfirm[]>>
@@ -54,14 +68,23 @@ export function useSSHSession({
 }: UseSSHSessionProps): UseSSHSessionResult {
   const isRemoteMode = !!session
 
-  const managerRef = useRef<SSHSessionManager | null>(null)
+  const connectionRef = useRef<RemoteConnection<ReturnType<SSHSessionHandle['createManager']>> | null>(null)
   const hasReceivedInitRef = useRef(false)
   const isConnectedRef = useRef(false)
+  const latestSend = useRef(0)
 
   const toolsRef = useRef(tools)
   useEffect(() => {
     toolsRef.current = tools
   }, [tools])
+
+  const disconnect = useCallback(() => {
+    const connection = connectionRef.current
+    connectionRef.current = null
+    connection?.permissions.close()
+    connection?.manager.disconnect()
+    isConnectedRef.current = false
+  }, [])
 
   useEffect(() => {
     if (!session) return
@@ -69,6 +92,10 @@ export function useSSHSession({
     hasReceivedInitRef.current = false
     logForDebugging('[useSSHSession] wiring SSH session manager')
 
+    const permissions = createRemotePermissionQueue(
+      toolsRef, setToolUseConfirmQueue, setIsLoading,
+      (requestId, decision) => manager.respondToPermissionRequest(requestId, decision),
+    )
     const manager = session.createManager({
       onMessage: sdkMessage => {
         if (isSessionEndMessage(sdkMessage)) {
@@ -88,78 +115,14 @@ export function useSSHSession({
           setMessages(prev => [...prev, converted.message])
         }
       },
-      onPermissionRequest: (request, requestId) => {
-        logForDebugging(
-          `[useSSHSession] permission request: ${request.tool_name}`,
-        )
-
-        const tool =
-          findToolByName(toolsRef.current, request.tool_name) ??
-          createToolStub(request.tool_name)
-
-        const syntheticMessage = createSyntheticAssistantMessage(
-          request,
-          requestId,
-        )
-
-        const permissionResult: PermissionAskDecision = {
-          behavior: 'ask',
-          message:
-            request.description ?? `${request.tool_name} requires permission`,
-          suggestions: request.permission_suggestions,
-          blockedPath: request.blocked_path,
-        }
-
-        const toolUseConfirm: ToolUseConfirm = {
-          assistantMessage: syntheticMessage,
-          tool,
-          description:
-            request.description ?? `${request.tool_name} requires permission`,
-          input: request.input,
-          toolUseContext: {} as ToolUseConfirm['toolUseContext'],
-          toolUseID: request.tool_use_id,
-          permissionResult,
-          permissionPromptStartTimeMs: Date.now(),
-          onUserInteraction() {},
-          onAbort() {
-            manager.respondToPermissionRequest(requestId, {
-              behavior: 'deny',
-              message: 'User aborted',
-            })
-            setToolUseConfirmQueue(q =>
-              q.filter(i => i.toolUseID !== request.tool_use_id),
-            )
-          },
-          onAllow(updatedInput) {
-            manager.respondToPermissionRequest(requestId, {
-              behavior: 'allow',
-              updatedInput,
-            })
-            setToolUseConfirmQueue(q =>
-              q.filter(i => i.toolUseID !== request.tool_use_id),
-            )
-            setIsLoading(true)
-          },
-          onReject(feedback) {
-            manager.respondToPermissionRequest(requestId, {
-              behavior: 'deny',
-              message: feedback ?? 'User denied permission',
-            })
-            setToolUseConfirmQueue(q =>
-              q.filter(i => i.toolUseID !== request.tool_use_id),
-            )
-          },
-          async recheckPermission() {},
-        }
-
-        setToolUseConfirmQueue(q => [...q, toolUseConfirm])
-        setIsLoading(false)
-      },
+      onPermissionRequest: permissions.request,
+      onPermissionCancelled: permissions.cancel,
       onConnected: () => {
         logForDebugging('[useSSHSession] connected')
         isConnectedRef.current = true
       },
       onReconnecting: (attempt, max) => {
+        permissions.clear()
         logForDebugging(
           `[useSSHSession] ssh dropped, reconnecting (${attempt}/${max})`,
         )
@@ -180,6 +143,8 @@ export function useSSHSession({
         setMessages(prev => [...prev, msg])
       },
       onDisconnected: () => {
+        if (connectionRef.current?.manager !== manager) return
+        permissions.close()
         logForDebugging('[useSSHSession] ssh process exited (giving up)')
         const stderr = session.getStderrTail().trim()
         const connected = isConnectedRef.current
@@ -202,37 +167,38 @@ export function useSSHSession({
       },
     })
 
-    managerRef.current = manager
+    connectionRef.current = { manager, permissions }
     manager.connect()
 
     return () => {
-      logForDebugging('[useSSHSession] cleanup')
-      manager.disconnect()
+      disconnect()
       session.proxy.stop()
-      managerRef.current = null
     }
-  }, [session, setMessages, setIsLoading, setToolUseConfirmQueue])
+  }, [session, disconnect, setMessages, setIsLoading, setToolUseConfirmQueue])
 
   const sendMessage = useCallback(
     async (content: RemoteMessageContent): Promise<boolean> => {
-      const m = managerRef.current
-      if (!m) return false
+      const manager = connectionRef.current?.manager
+      if (!manager) return false
+      const attempt = ++latestSend.current
       setIsLoading(true)
-      return m.sendMessage(content)
+      let sent = false
+      try {
+        sent = await manager.sendMessage(content)
+        return sent
+      } finally {
+        if (!sent && latestSend.current === attempt && connectionRef.current?.manager === manager) {
+          setIsLoading(false)
+        }
+      }
     },
     [setIsLoading],
   )
 
   const cancelRequest = useCallback(() => {
-    managerRef.current?.sendInterrupt()
+    connectionRef.current?.manager.sendInterrupt()
     setIsLoading(false)
   }, [setIsLoading])
-
-  const disconnect = useCallback(() => {
-    managerRef.current?.disconnect()
-    managerRef.current = null
-    isConnectedRef.current = false
-  }, [])
 
   return useMemo(
     () => ({ isRemoteMode, sendMessage, cancelRequest, disconnect }),

@@ -146,14 +146,7 @@ export function FallbackPermissionRequest(t0) {
     t5 = $[13];
   }
   const originalCwd = t5;
-  let t6;
-  if ($[14] === Symbol.for("react.memo_cache_sentinel")) {
-    t6 = shouldShowAlwaysAllowOptions();
-    $[14] = t6;
-  } else {
-    t6 = $[14];
-  }
-  const showAlwaysAllowOptions = t6;
+  const showAlwaysAllowOptions = toolUseConfirm.origin !== 'remote' && shouldShowAlwaysAllowOptions()
   let t7;
   if ($[15] === Symbol.for("react.memo_cache_sentinel")) {
     t7 = {
@@ -168,7 +161,7 @@ export function FallbackPermissionRequest(t0) {
     t7 = $[15];
   }
   let result;
-  if ($[16] !== userFacingName) {
+  if ($[14] !== showAlwaysAllowOptions || $[16] !== userFacingName) {
     result = [t7];
     if (showAlwaysAllowOptions) {
       const t8 = <Text bold={true}>{userFacingName}</Text>;
@@ -206,6 +199,7 @@ export function FallbackPermissionRequest(t0) {
       t8 = $[21];
     }
     result.push(t8);
+    $[14] = showAlwaysAllowOptions
     $[16] = userFacingName;
     $[17] = result;
   } else {

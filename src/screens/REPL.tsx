@@ -61,9 +61,8 @@ import { PromptInputQueuedCommands } from '../components/PromptInput/PromptInput
 import { useRemoteSession } from '../hooks/useRemoteSession.js';
 import { useDirectConnect } from '../hooks/useDirectConnect.js';
 import type { DirectConnectConfig } from '../server/directConnectManager.js';
-import { useSSHSession } from '../hooks/useSSHSession.js';
+import { type SSHSessionHandle, useSSHSession } from '../hooks/useSSHSession.js'
 import { useAssistantHistory } from '../hooks/useAssistantHistory.js';
-import type { SSHSession } from '../ssh/createSSHSession.js';
 import { launchUltraplan } from '../commands/ultraplan.js';
 import { SpinnerWithVerb, BriefIdleStatus, type SpinnerMode } from '../components/Spinner.js';
 import { getSystemPrompt } from '../constants/prompts.js';
@@ -535,7 +534,7 @@ export type Props = {
   // Direct connect config for `claude connect` mode (connects to a claude server)
   directConnectConfig?: DirectConnectConfig;
   // SSH session for `claude ssh` mode (local REPL, remote tools over ssh)
-  sshSession?: SSHSession;
+  sshSession?: SSHSessionHandle
   // Thinking configuration to use when thinking is enabled
   thinkingConfig: ThinkingConfig;
   // When true, an explicit CLI --effort is authoritative over session env.
@@ -2264,7 +2263,7 @@ export function REPL({
       // instead of capturing it in the closure, to avoid stale closure issues
       setToolUseConfirmQueue(currentQueue => {
         currentQueue.forEach(item => {
-          void item.recheckPermission();
+          void item.recheckPermission?.();
         });
         return currentQueue;
       });
@@ -4282,7 +4281,7 @@ export function REPL({
   // agent — displayedMessages is a different array there, and onAgentSubmit
   // doesn't use the placeholder anyway.
   const placeholderText = userInputOnProcessing && !viewedAgentTask && displayedMessages.length <= userInputBaselineRef.current ? userInputOnProcessing : undefined;
-  const toolPermissionOverlay = focusedInputDialog === 'tool-permission' ? <PermissionRequest key={toolUseConfirmQueue[0]?.toolUseID} onDone={() => setToolUseConfirmQueue(queue => {
+  const toolPermissionOverlay = focusedInputDialog === 'tool-permission' ? <PermissionRequest key={`${toolUseConfirmQueue[0]?.assistantMessage.uuid}:${toolUseConfirmQueue[0]?.toolUseID}`} onDone={() => setToolUseConfirmQueue(queue => {
     // Remote decisions can remove this prompt first. Classifier updates can
     // replace a local queue item while preserving its message and tool use.
     const shown = toolUseConfirmQueue[0]

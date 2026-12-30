@@ -3,7 +3,7 @@ import { isEnvTruthy } from '../../utils/envUtils.js'
 import { HybridTransport } from './HybridTransport.js'
 import { SSETransport } from './SSETransport.js'
 import { workerEventsUrl, type Transport } from './Transport.js'
-import { WebSocketTransport } from './WebSocketTransport.js'
+import { WebSocketTransport, type WebSocketTransportOptions } from './WebSocketTransport.js'
 
 /**
  * Helper function to get the appropriate transport for a URL.
@@ -18,6 +18,7 @@ export function getTransportForUrl(
   headers: Record<string, string> = {},
   sessionId?: string,
   refreshHeaders?: () => Record<string, string>,
+  options?: Pick<WebSocketTransportOptions, 'direct'>,
 ): Transport {
   if (isEnvTruthy(process.env.CLAUDE_CODE_USE_CCR_V2)) {
     const sseUrl = workerEventsUrl(url.href)
@@ -33,7 +34,7 @@ export function getTransportForUrl(
     if (isEnvTruthy(process.env.CLAUDE_CODE_POST_FOR_SESSION_INGRESS_V2)) {
       return new HybridTransport(url, headers, sessionId, refreshHeaders)
     }
-    return new WebSocketTransport(url, headers, sessionId, refreshHeaders)
+    return new WebSocketTransport(url, headers, sessionId, refreshHeaders, options)
   } else {
     throw new Error(`Unsupported protocol: ${url.protocol}`)
   }

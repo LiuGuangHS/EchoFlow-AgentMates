@@ -128,6 +128,7 @@ export class SessionsWebSocket {
       this.ws = ws
 
       ws.addEventListener('open', () => {
+        if (ws !== this.ws) return
         logForDebugging(
           '[SessionsWebSocket] Connection opened, authenticated via headers',
         )
@@ -139,12 +140,14 @@ export class SessionsWebSocket {
       })
 
       ws.addEventListener('message', (event: MessageEvent) => {
+        if (ws !== this.ws) return
         const data =
           typeof event.data === 'string' ? event.data : String(event.data)
         this.handleMessage(data)
       })
 
       ws.addEventListener('error', () => {
+        if (ws !== this.ws) return
         const err = new Error('[SessionsWebSocket] WebSocket error')
         logError(err)
         this.callbacks.onError?.(err)
@@ -152,6 +155,7 @@ export class SessionsWebSocket {
 
       // eslint-disable-next-line eslint-plugin-n/no-unsupported-features/node-builtins
       ws.addEventListener('close', (event: CloseEvent) => {
+        if (ws !== this.ws) return
         logForDebugging(
           `[SessionsWebSocket] Closed: code=${event.code} reason=${event.reason}`,
         )
@@ -163,6 +167,7 @@ export class SessionsWebSocket {
       })
     } else {
       const { default: WS } = await import('ws')
+      if (this.state !== 'connecting' || this.ws) return
       const ws = new WS(url, {
         headers,
         agent: getWebSocketProxyAgent(url),
@@ -171,6 +176,7 @@ export class SessionsWebSocket {
       this.ws = ws
 
       ws.on('open', () => {
+        if (ws !== this.ws) return
         logForDebugging(
           '[SessionsWebSocket] Connection opened, authenticated via headers',
         )
@@ -183,15 +189,18 @@ export class SessionsWebSocket {
       })
 
       ws.on('message', (data: Buffer) => {
+        if (ws !== this.ws) return
         this.handleMessage(data.toString())
       })
 
       ws.on('error', (err: Error) => {
+        if (ws !== this.ws) return
         logError(new Error(`[SessionsWebSocket] Error: ${err.message}`))
         this.callbacks.onError?.(err)
       })
 
       ws.on('close', (code: number, reason: Buffer) => {
+        if (ws !== this.ws) return
         logForDebugging(
           `[SessionsWebSocket] Closed: code=${code} reason=${reason.toString()}`,
         )
@@ -376,14 +385,10 @@ export class SessionsWebSocket {
       this.reconnectTimer = null
     }
 
-    if (this.ws) {
-      // Null out event handlers to prevent race conditions during reconnect.
-      // Under Bun (native WebSocket), onX handlers are the clean way to detach.
-      // Under Node (ws package), the listeners were attached with .on() in connect(),
-      // but since we're about to close and null out this.ws, no cleanup is needed.
-      this.ws.close()
-      this.ws = null
-    }
+    // Invalidate callbacks before close, which may dispatch synchronously.
+    const ws = this.ws
+    this.ws = null
+    ws?.close()
   }
 
   /**

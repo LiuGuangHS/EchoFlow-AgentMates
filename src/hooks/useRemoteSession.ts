@@ -3,14 +3,10 @@ import { BoundedUUIDSet } from '../bridge/bridgeMessaging.js'
 import type { ToolUseConfirm } from '../components/permissions/PermissionRequest.js'
 import type { SpinnerMode } from '../components/Spinner/types.js'
 import {
-  type RemotePermissionResponse,
   type RemoteSessionConfig,
   RemoteSessionManager,
 } from '../remote/RemoteSessionManager.js'
-import {
-  createSyntheticAssistantMessage,
-  createToolStub,
-} from '../remote/remotePermissionBridge.js'
+import { createRemotePermissionQueue, type RemoteConnection } from '../remote/remotePermissionBridge.js'
 import {
   convertSDKMessage,
   isSessionEndMessage,
@@ -18,9 +14,7 @@ import {
 import { useSetAppState } from '../state/AppState.js'
 import type { AppState } from '../state/AppStateStore.js'
 import type { Tool } from '../Tool.js'
-import { findToolByName } from '../Tool.js'
 import type { Message as MessageType } from '../types/message.js'
-import type { PermissionAskDecision } from '../types/permissions.js'
 import { logForDebugging } from '../utils/debug.js'
 import { truncateToWidth } from '../utils/format.js'
 import {
@@ -110,15 +104,20 @@ export function useRemoteSession({
     )
   }, [setAppState])
 
-  // Timer for detecting stuck sessions
-  const responseTimeoutRef = useRef<NodeJS.Timeout | null>(null)
+  // A socket reply, interrupt or teardown can win the race with the POST.
+  // Only its still-current turn may arm a timeout or reconnect the session.
+  const pendingResponse = useRef<{ timer?: NodeJS.Timeout } | null>(null)
+  const clearResponse = useCallback(() => {
+    if (pendingResponse.current?.timer) clearTimeout(pendingResponse.current.timer)
+    pendingResponse.current = null
+  }, [])
 
   // Track whether the remote session is compacting. During compaction the
   // CLI worker is busy with an API call and won't emit messages for a while;
   // use a longer timeout and suppress spurious "unresponsive" warnings.
   const isCompactingRef = useRef(false)
 
-  const managerRef = useRef<RemoteSessionManager | null>(null)
+  const connectionRef = useRef<RemoteConnection<RemoteSessionManager> | null>(null)
 
   // Track whether we've already updated the session title (for no-initial-prompt sessions)
   const hasUpdatedTitleRef = useRef(false)
@@ -142,6 +141,15 @@ export function useRemoteSession({
     toolsRef.current = tools
   }, [tools])
 
+  // Disconnect from the session
+  const disconnect = useCallback(() => {
+    clearResponse()
+    const connection = connectionRef.current
+    connectionRef.current = null
+    connection?.permissions.close()
+    connection?.manager.disconnect()
+  }, [clearResponse])
+
   // Initialize and connect to remote session
   useEffect(() => {
     // Skip if not in remote mode
@@ -153,28 +161,10 @@ export function useRemoteSession({
       `[useRemoteSession] Initializing for session ${config.sessionId}`,
     )
 
-    // A tool use can be prompted again. Each control request owns its own
-    // synthetic message, even when the tool_use_id is reused.
-    const permissionMessages = new Map<string, ToolUseConfirm['assistantMessage']>()
-    function removePermission(requestId: string) {
-      const message = permissionMessages.get(requestId)
-      if (!message) return false
-      permissionMessages.delete(requestId)
-      setToolUseConfirmQueue(queue =>
-        queue.filter(item => item.assistantMessage !== message),
-      )
-      return true
-    }
-
-    function expireSessionPermissions() {
-      if (!permissionMessages.size) return
-      const expired = new Set(permissionMessages.values())
-      permissionMessages.clear()
-      setToolUseConfirmQueue(queue =>
-        queue.filter(item => !expired.has(item.assistantMessage)),
-      )
-    }
-
+    const permissions = createRemotePermissionQueue(
+      toolsRef, setToolUseConfirmQueue, setIsLoading,
+      (requestId, decision) => manager.respondToPermissionRequest(requestId, decision),
+    )
     const manager = new RemoteSessionManager(config, {
       onMessage: sdkMessage => {
         const parts = [`type=${sdkMessage.type}`]
@@ -191,10 +181,7 @@ export function useRemoteSession({
         // echo of our own POST, which acts as a heartbeat. This must run
         // BEFORE the echo filter, or slow-to-stream agents (compaction, cold
         // start) spuriously trip the 60s unresponsive warning + reconnect.
-        if (responseTimeoutRef.current) {
-          clearTimeout(responseTimeoutRef.current)
-          responseTimeoutRef.current = null
-        }
+        clearResponse()
 
         // Echo filter: drop user messages we already added locally before POST.
         // The server and/or worker round-trip our own send back on the WS with
@@ -351,89 +338,18 @@ export function useRemoteSession({
         }
         // 'ignored' messages are silently dropped
       },
-      onPermissionRequest: (request, requestId) => {
-        logForDebugging(
-          `[useRemoteSession] Permission request for tool: ${request.tool_name}`,
-        )
-
-        // Look up the Tool object by name, or create a stub for unknown tools
-        const tool =
-          findToolByName(toolsRef.current, request.tool_name) ??
-          createToolStub(request.tool_name)
-
-        const syntheticMessage = createSyntheticAssistantMessage(
-          request,
-          requestId,
-        )
-
-        function respond(response: RemotePermissionResponse) {
-          if (permissionMessages.get(requestId) !== syntheticMessage) return
-          manager.respondToPermissionRequest(requestId, response)
-          removePermission(requestId)
-          if (response.behavior === 'allow') setIsLoading(true)
-        }
-
-        const permissionResult: PermissionAskDecision = {
-          behavior: 'ask',
-          message:
-            request.description ?? `${request.tool_name} requires permission`,
-          suggestions: request.permission_suggestions,
-          blockedPath: request.blocked_path,
-        }
-
-        const toolUseConfirm: ToolUseConfirm = {
-          assistantMessage: syntheticMessage,
-          tool,
-          description:
-            request.description ?? `${request.tool_name} requires permission`,
-          input: request.input,
-          toolUseContext: {} as ToolUseConfirm['toolUseContext'],
-          toolUseID: request.tool_use_id,
-          permissionResult,
-          permissionPromptStartTimeMs: Date.now(),
-          onUserInteraction() {
-            // No-op for remote — classifier runs on the container
-          },
-          onAbort() {
-            respond({ behavior: 'deny', message: 'User aborted' })
-          },
-          onAllow(updatedInput, _permissionUpdates, _feedback) {
-            respond({ behavior: 'allow', updatedInput })
-          },
-          onReject(feedback?: string) {
-            respond({
-              behavior: 'deny',
-              message: feedback ?? 'User denied permission',
-            })
-          },
-          async recheckPermission() {
-            // No-op for remote — permission state is on the container
-          },
-        }
-
-        // Redelivery replaces the pending request without moving it behind
-        // another prompt while the user is making a decision.
-        const previous = permissionMessages.get(requestId)
-        permissionMessages.set(requestId, syntheticMessage)
-        setToolUseConfirmQueue(queue => {
-          const index = previous ? queue.findIndex(item => item.assistantMessage === previous) : -1
-          return index < 0 ? [...queue, toolUseConfirm] : queue.with(index, toolUseConfirm)
-        })
-        // Pause loading indicator while waiting for permission
-        setIsLoading(false)
+      onPermissionRequest(request, requestId) {
+        clearResponse()
+        permissions.request(request, requestId)
       },
-      onPermissionCancelled: requestId => {
-        logForDebugging(
-          `[useRemoteSession] Permission request cancelled: ${requestId}`,
-        )
-        if (removePermission(requestId)) setIsLoading(true)
-      },
+      onPermissionCancelled: permissions.cancel,
       onConnected: () => {
         logForDebugging('[useRemoteSession] Connected')
         setConnStatus('connected')
       },
       onReconnecting: () => {
         logForDebugging('[useRemoteSession] Reconnecting')
+        permissions.clear()
         setConnStatus('reconnecting')
         // WS gap = we may miss task_notification events. Clear rather than
         // drift high forever. Undercounts tasks that span the gap; accepted.
@@ -444,8 +360,9 @@ export function useRemoteSession({
         setInProgressToolUseIDs?.(prev => (prev.size > 0 ? new Set() : prev))
       },
       onDisconnected: () => {
+        clearResponse()
+        permissions.close()
         logForDebugging('[useRemoteSession] Disconnected')
-        expireSessionPermissions()
         setConnStatus('disconnected')
         setIsLoading(false)
         runningTaskIdsRef.current.clear()
@@ -457,22 +374,14 @@ export function useRemoteSession({
       },
     })
 
-    managerRef.current = manager
+    connectionRef.current = { manager, permissions }
     manager.connect()
 
-    return () => {
-      logForDebugging('[useRemoteSession] Cleanup - disconnecting')
-      // Clear any pending timeout
-      if (responseTimeoutRef.current) {
-        clearTimeout(responseTimeoutRef.current)
-        responseTimeoutRef.current = null
-      }
-      expireSessionPermissions()
-      manager.disconnect()
-      managerRef.current = null
-    }
+    return disconnect
   }, [
     config,
+    clearResponse,
+    disconnect,
     setMessages,
     setIsLoading,
     onInit,
@@ -490,17 +399,15 @@ export function useRemoteSession({
       content: RemoteMessageContent,
       opts?: { uuid?: string },
     ): Promise<boolean> => {
-      const manager = managerRef.current
+      const manager = connectionRef.current?.manager
       if (!manager) {
         logForDebugging('[useRemoteSession] Cannot send - no manager')
         return false
       }
 
-      // Clear any existing timeout
-      if (responseTimeoutRef.current) {
-        clearTimeout(responseTimeoutRef.current)
-      }
-
+      clearResponse()
+      const response: { timer?: NodeJS.Timeout } = {}
+      pendingResponse.current = response
       setIsLoading(true)
 
       // Track locally-added message UUIDs so the WS echo can be filtered.
@@ -509,10 +416,13 @@ export function useRemoteSession({
       if (opts?.uuid) sentUUIDsRef.current.add(opts.uuid)
 
       const success = await manager.sendMessage(content, opts)
-
+      if (connectionRef.current?.manager !== manager) return success
       if (!success) {
         // No need to undo the pre-POST add — BoundedUUIDSet's ring evicts it.
-        setIsLoading(false)
+        if (pendingResponse.current === response) {
+          clearResponse()
+          setIsLoading(false)
+        }
         return false
       }
 
@@ -551,12 +461,14 @@ export function useRemoteSession({
       // the remote agent may be idle-shut and take >60s to respawn.
       // Use a longer timeout when the remote session is compacting, since
       // the CLI worker is busy with an API call and won't emit messages.
-      if (!config?.viewerOnly) {
+      if (!config?.viewerOnly && pendingResponse.current === response) {
         const timeoutMs = isCompactingRef.current
           ? COMPACTION_TIMEOUT_MS
           : RESPONSE_TIMEOUT_MS
-        responseTimeoutRef.current = setTimeout(
-          (setMessages, manager) => {
+        response.timer = setTimeout(
+          () => {
+            if (pendingResponse.current !== response) return
+            pendingResponse.current = null
             logForDebugging(
               '[useRemoteSession] Response timeout - attempting reconnect',
             )
@@ -571,43 +483,26 @@ export function useRemoteSession({
             manager.reconnect()
           },
           timeoutMs,
-          setMessages,
-          manager,
         )
       }
 
       return success
     },
-    [config, setIsLoading, setMessages],
+    [clearResponse, config, setIsLoading, setMessages],
   )
 
   // Cancel the current request on the remote session
   const cancelRequest = useCallback(() => {
-    // Clear any pending timeout
-    if (responseTimeoutRef.current) {
-      clearTimeout(responseTimeoutRef.current)
-      responseTimeoutRef.current = null
-    }
+    clearResponse()
 
     // Send interrupt signal to CCR. Skip in viewerOnly mode — Ctrl+C
     // should never interrupt the remote agent.
     if (!config?.viewerOnly) {
-      managerRef.current?.cancelSession()
+      connectionRef.current?.manager.cancelSession()
     }
 
     setIsLoading(false)
-  }, [config, setIsLoading])
-
-  // Disconnect from the session
-  const disconnect = useCallback(() => {
-    // Clear any pending timeout
-    if (responseTimeoutRef.current) {
-      clearTimeout(responseTimeoutRef.current)
-      responseTimeoutRef.current = null
-    }
-    managerRef.current?.disconnect()
-    managerRef.current = null
-  }, [])
+  }, [clearResponse, config, setIsLoading])
 
   // All four fields are already stable (boolean derived from a prop that
   // doesn't change mid-session, three useCallbacks with stable deps). The

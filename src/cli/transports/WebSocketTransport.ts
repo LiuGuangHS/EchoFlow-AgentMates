@@ -49,6 +49,8 @@ export function isPermanentCloseCode(closeCode: number | undefined): boolean {
 }
 
 export type WebSocketTransportOptions = {
+  /** A process-authenticated loopback connection must stay direct across proxy changes. */
+  direct?: boolean
   /** When false, the transport does not attempt automatic reconnection on
    *  disconnect. Use this when the caller has its own recovery mechanism
    *  (e.g. the REPL bridge poll loop). Defaults to true. */
@@ -86,6 +88,7 @@ export class WebSocketTransport implements Transport {
   private headers: Record<string, string>
   private sessionId?: string
   private autoReconnect: boolean
+  private readonly direct: boolean
   private isBridge: boolean
 
   // Reconnection state
@@ -137,6 +140,7 @@ export class WebSocketTransport implements Transport {
     this.sessionId = sessionId
     this.refreshHeaders = refreshHeaders
     this.autoReconnect = options?.autoReconnect ?? true
+    this.direct = options?.direct ?? false
     this.isBridge = options?.isBridge ?? false
     this.messageBuffer = new CircularBuffer(DEFAULT_MAX_BUFFER_SIZE)
   }
@@ -170,7 +174,7 @@ export class WebSocketTransport implements Transport {
       // eslint-disable-next-line eslint-plugin-n/no-unsupported-features/node-builtins
       const ws = new globalThis.WebSocket(this.url.href, {
         headers,
-        proxy: getWebSocketProxyUrl(this.url.href),
+        proxy: this.direct ? undefined : getWebSocketProxyUrl(this.url.href),
         tls: getWebSocketTLSOptions() || undefined,
       } as unknown as string[])
       this.ws = ws
@@ -187,7 +191,7 @@ export class WebSocketTransport implements Transport {
       const { default: WS } = await import('ws')
       const ws = new WS(this.url.href, {
         headers,
-        agent: getWebSocketProxyAgent(this.url.href),
+        agent: this.direct ? undefined : getWebSocketProxyAgent(this.url.href),
         ...getWebSocketTLSOptions(),
       })
       this.ws = ws

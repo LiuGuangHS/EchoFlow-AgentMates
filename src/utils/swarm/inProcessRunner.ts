@@ -12,6 +12,7 @@
 import { feature } from 'bun:bundle'
 import type { ContentBlockParam } from '@anthropic-ai/sdk/resources/messages.mjs'
 import type { UUID } from 'crypto'
+import { addAbortListener } from 'node:events'
 import { getSystemPrompt } from '../../constants/prompts.js'
 import type { CanUseToolFn } from '../../hooks/useCanUseTool.js'
 import {
@@ -265,14 +266,16 @@ function createInProcessCanUseTool(
           onPermissionWaitMs?.(Date.now() - permissionStartMs)
         }
 
+        const removePrompt = () => setToolUseConfirmQueue(queue =>
+          queue.filter(item => item.assistantMessage !== assistantMessage || item.toolUseID !== toolUseID),
+        )
+
         const onAbortListener = () => {
           if (decisionMade) return
           decisionMade = true
           reportPermissionWait()
           resolve({ behavior: 'ask', message: SUBAGENT_REJECT_MESSAGE })
-          setToolUseConfirmQueue(queue =>
-            queue.filter(item => item.toolUseID !== toolUseID),
-          )
+          removePrompt()
         }
 
         abortController.signal.addEventListener('abort', onAbortListener, {
@@ -370,16 +373,14 @@ function createInProcessCanUseTool(
                 assistantMessage,
                 toolUseID,
               )
-              if (freshResult.behavior === 'allow') {
+              if (!decisionMade && freshResult.behavior === 'allow') {
                 decisionMade = true
                 abortController.signal.removeEventListener(
                   'abort',
                   onAbortListener,
                 )
                 reportPermissionWait()
-                setToolUseConfirmQueue(queue =>
-                  queue.filter(item => item.toolUseID !== toolUseID),
-                )
+                removePrompt()
                 resolve({
                   ...freshResult,
                   updatedInput: input,
@@ -1716,6 +1717,12 @@ export async function runInProcessTeammate(
         })
       })
       try {
+        if (abortController.signal.aborted) break
+        // The generator may be awaiting an approval and never yield again.
+        // Propagate shutdown only while this turn owns the work controller.
+        using stopWork = addAbortListener(abortController.signal, () =>
+          currentWorkAbortController.abort(abortController.signal.reason),
+        )
         await withInProcessTeammateActivity(identity, runActiveTurn)
       } catch (error) {
         // runAgent ends a run whose controller was aborted by throwing

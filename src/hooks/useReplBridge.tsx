@@ -457,7 +457,7 @@ export function useReplBridge(messages: Message[], setMessages: (action: React.S
               setImmediate(() => {
                 getLeaderToolUseConfirmQueue()?.(currentQueue => {
                   currentQueue.forEach(item => {
-                    void item.recheckPermission();
+                    void item.recheckPermission?.();
                   });
                   return currentQueue;
                 });

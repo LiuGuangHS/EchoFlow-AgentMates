@@ -53,7 +53,7 @@ export function WorkflowPermissionRequest(
   const description = meta?.description
   const phases = meta?.phases ?? []
   const originalCwd = getOriginalCwd()
-  const showAlwaysAllow = shouldShowAlwaysAllowOptions() && Boolean(input.name)
+  const showAlwaysAllow = toolUseConfirm.origin !== 'remote' && shouldShowAlwaysAllowOptions() && Boolean(input.name)
   const [showScript, setShowScript] = useState(false)
 
   const options = useMemo<PermissionPromptOption<WorkflowOptionValue>[]>(() => {
@@ -87,7 +87,7 @@ export function WorkflowPermissionRequest(
   )
 
   const isAutoMode =
-    toolUseConfirm.toolUseContext.getAppState().toolPermissionContext.mode ===
+    toolUseConfirm.toolUseContext?.getAppState().toolPermissionContext.mode ===
     'auto'
 
   const handleSelect = useCallback(

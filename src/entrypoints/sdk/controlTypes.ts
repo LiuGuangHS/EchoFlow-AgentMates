@@ -54,7 +54,7 @@ const assistantInput = lazySchema(() => z.looseObject({
 // Provider traces and file_attachments must pass through untouched.
 export function normalizeSDKInput(frame: unknown) {
   if (!frame || typeof frame !== 'object' || !('type' in frame)) return undefined
-  if (frame.type === 'control_request' || frame.type === 'control_response') {
+  if (frame.type === 'control_request' || frame.type === 'control_response' || frame.type === 'control_cancel_request') {
     normalizeControlMessageKeys(frame)
   }
   if (frame.type !== 'user' && frame.type !== 'assistant') return frame
@@ -115,4 +115,33 @@ export function isSDKControlRequest(value: unknown): value is ControlRequestEnve
 export function isSDKControlResponse(value: unknown): value is SDKControlResponse {
   return typeof value === 'object' && value !== null && 'type' in value &&
     value.type === 'control_response' && schemas.SDKControlResponseSchema().safeParse(value).success
+}
+
+// Viewers handle permission requests and cancellations. A peer waiting for a
+// reply must also get an error if its identified command cannot be handled.
+export function readPermissionControl(value: unknown):
+  | { type: 'request'; requestId: string; request: SDKControlPermissionRequest }
+  | { type: 'cancel'; requestId: string }
+  | { type: 'error'; reply: SDKControlResponse }
+  | undefined {
+  const frame = normalizeSDKInput(value)
+  if (frame?.type === 'control_cancel_request') {
+    const cancel = schemas.SDKControlCancelRequestSchema().safeParse(frame)
+    if (cancel.success) return { type: 'cancel', requestId: cancel.data.request_id }
+    return
+  }
+  if (frame?.type !== 'control_request' || !('request_id' in frame) ||
+      typeof frame.request_id !== 'string' || !frame.request_id.trim()) return
+  const requestId = frame.request_id
+  let error = 'Invalid control request'
+  if (isSDKControlRequest(frame)) {
+    if (!isFutureControlRequest(frame) && frame.request.subtype === 'can_use_tool') {
+      return { type: 'request', requestId, request: frame.request }
+    }
+    error = `Unsupported control request subtype: ${frame.request.subtype}`
+  }
+  return {
+    type: 'error',
+    reply: { type: 'control_response', response: { subtype: 'error', request_id: requestId, error } },
+  }
 }

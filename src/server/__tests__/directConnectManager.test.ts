@@ -2,18 +2,21 @@ import '../../../preload.ts'
 import { feature } from 'bun:bundle'
 import { expect, spyOn, test } from 'bun:test'
 import { setImmediate } from 'node:timers/promises'
-import { createElement } from 'react'
+import { createElement, type Dispatch, type SetStateAction } from 'react'
 import { renderTestTerminal } from '../../../tests/fixtures/terminal.js'
 import { makeResultMessage } from '../../bridge/bridgeMessaging.js'
+import type { ToolUseConfirm } from '../../components/permissions/PermissionRequest.js'
 import { StdoutMessageSchema } from '../../entrypoints/sdk/controlSchemas.js'
 import {
   SDKAssistantMessageSchema,
   SDKMessageSchema,
   SDKResultMessageSchema,
 } from '../../entrypoints/sdk/coreSchemas.js'
+import { createPermissionQueueOps } from '../../hooks/toolPermission/PermissionContext.js'
 import { useDirectConnect } from '../../hooks/useDirectConnect.js'
 import type { Message } from '../../types/message.js'
 import * as shutdown from '../../utils/gracefulShutdown.js'
+import { createAssistantMessage } from '../../utils/messages.js'
 import { buildSystemInitMessage } from '../../utils/messages/systemInit.js'
 import { DirectConnectSessionManager } from '../directConnectManager.js'
 
@@ -146,6 +149,78 @@ test.each(displayModes)('DirectConnect shows init once and finishes the %s turn 
   expect(loading).toEqual([true])
   socket.receive([{ type: 'result', subtype: 'success', result: 'done', usage: {} }])
   expect(loading).toEqual([true, false])
+})
+
+test('DirectConnect binds approval, cancellation and disconnect to the owning request', async () => {
+  using socket = installSocket()
+  using exit = spyOn(shutdown, 'gracefulShutdown').mockResolvedValue(undefined)
+  let pending: ToolUseConfirm[] = []
+  let session: ReturnType<typeof useDirectConnect> | undefined
+  const loading: boolean[] = []
+  const setQueue: Dispatch<SetStateAction<ToolUseConfirm[]>> = update => {
+    pending = typeof update === 'function' ? update(pending) : update
+  }
+  function Session() {
+    session = useDirectConnect({
+      config,
+      tools: [],
+      setIsLoading: value => loading.push(value),
+      setMessages: () => { throw new Error('Unexpected message') },
+      setToolUseConfirmQueue: setQueue,
+    })
+    return null
+  }
+  function request(id: string, version: number) {
+    return {
+      type: 'control_request', request_id: id,
+      request: { subtype: 'can_use_tool', tool_name: 'RemoteTool', tool_use_id: 'shared', input: { version } },
+    }
+  }
+  await using app = renderTestTerminal(createElement(Session))
+  await setImmediate()
+  if (!session) throw new Error('DirectConnect did not mount')
+  expect(await session.sendMessage('before opening')).toBe(false)
+  expect(loading).toEqual([])
+  expect(socket.sent).toEqual([])
+  socket.open()
+  socket.receive([request('first', 1), request('second', 2)])
+  const [outdated, second] = pending
+  const local = createPermissionQueueOps(setQueue)
+  const owner = createAssistantMessage({ content: 'Local tool use' })
+  local.update('shared', owner, { classifierAutoApproved: true })
+  expect(pending[0].classifierAutoApproved).toBeUndefined()
+  local.remove('shared', owner)
+  expect(pending).toEqual([outdated, second])
+  socket.receive([request('first', 3)])
+  expect(pending.map(item => item.input)).toEqual([{ version: 3 }, { version: 2 }])
+  outdated.onAllow(outdated.input, [])
+  expect(socket.sent).toEqual([])
+  socket.receive([{ type: 'control_cancel_request', request_id: 'second', uuid: false }])
+  expect(pending).toHaveLength(2)
+  socket.receive([{ type: 'control_cancel_request', requestId: 'second' }])
+  expect(pending).toHaveLength(1)
+  expect(loading.at(-1)).toBe(false)
+  second.onReject()
+  const [current] = pending
+  current.onAllow(current.input, [])
+  current.onAbort()
+  expect(pending).toEqual([])
+  expect(loading.at(-1)).toBe(true)
+  expect(socket.sent.map(message => JSON.parse(message))).toEqual([{
+    type: 'control_response',
+    response: {
+      subtype: 'success', request_id: 'first',
+      response: { behavior: 'allow', updatedInput: { version: 3 } },
+    },
+  }])
+  socket.receive([request('third', 4)])
+  const [last] = pending
+  session.disconnect()
+  last.onAbort()
+  socket.receive([request('late', 5)])
+  expect(socket.sent).toHaveLength(1)
+  expect(pending).toEqual([])
+  expect(exit).not.toHaveBeenCalled()
 })
 
 test('DirectConnect keeps older assistant blocks and extensions while discarding broken text', () => {

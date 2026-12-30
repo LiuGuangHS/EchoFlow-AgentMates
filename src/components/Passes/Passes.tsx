@@ -44,7 +44,7 @@ export function Passes({
     context: 'Confirmation'
   });
   useInput((_input, key) => {
-    if (key.return && referralLink) {
+    if (key.return && !loading && isAvailable && referralLink) {
       void setClipboard(referralLink).then(raw => {
         if (raw) process.stdout.write(raw);
         logEvent('tengu_guest_passes_link_copied', {});
@@ -173,7 +173,7 @@ export function Passes({
         </Box>
 
         <Box>
-          <DialogShortcutHints exitState={exitState} enterAction="copy link" escapeAction="cancel" italic />
+          <DialogShortcutHints exitState={exitState} enterAction={referralLink ? 'copy link' : undefined} escapeAction="cancel" italic />
         </Box>
       </Box>
     </Pane>;

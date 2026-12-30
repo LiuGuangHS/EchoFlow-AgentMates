@@ -49,6 +49,7 @@ import * as tips from '../services/tips/tipScheduler.js'
 import { AppStoreContext, getDefaultAppState } from '../state/AppState.js'
 import { createStore } from '../state/store.js'
 import * as tools from '../tools.js'
+import { WorkflowTool } from '../tools/WorkflowTool/WorkflowTool.js'
 import * as auth from '../utils/auth.js'
 import * as housekeeping from '../utils/backgroundHousekeeping.js'
 import * as memory from '../utils/claudemd.js'
@@ -60,7 +61,8 @@ import * as checks from '../utils/plugins/performStartupChecks.js'
 import * as sessions from '../utils/sessionStorage.js'
 import { withTimeout } from '../utils/sleep.js'
 import * as detection from '../utils/swarm/backends/detection.js'
-import { getLeaderToolUseConfirmQueue } from '../utils/swarm/leaderPermissionBridge.js'
+import { getLeaderSetToolPermissionContext, getLeaderToolUseConfirmQueue } from '../utils/swarm/leaderPermissionBridge.js'
+import * as workflowConsent from '../utils/workflows/autoModeConsent.js'
 import { REPL } from './REPL.js'
 
 type Action = 'suspend' | 'dismiss survey' | 'wait after /cost' | 'type after /cost'
@@ -283,6 +285,7 @@ function watchChoices() {
   }
   return {
     get visible() { return !!menu },
+    get values() { return menu?.options.map(item => item.value) },
     get approve() { return choice('yes') },
     get deny() { return choice('no') },
     cancel() {
@@ -313,15 +316,21 @@ class PermissionSocket extends EventTarget {
   }
 }
 
-async function remoteApprovals(run: (socket: PermissionSocket) => Promise<void>) {
+async function remoteApprovals(
+  run: (socket: PermissionSocket, reconnected: Promise<PermissionSocket>) => Promise<void>,
+) {
   const original = Object.getOwnPropertyDescriptor(globalThis, 'WebSocket')
   if (!original) throw new Error('Missing WebSocket')
   using tls = spyOn(mtls, 'getWebSocketTLSOptions').mockReturnValue(undefined)
   const connected = Promise.withResolvers<PermissionSocket>()
+  const reconnected = Promise.withResolvers<PermissionSocket>()
+  const sockets: PermissionSocket[] = []
   class OfflineSocket extends PermissionSocket {
     constructor() {
       super()
-      connected.resolve(this)
+      if (sockets.length) reconnected.resolve(this)
+      else connected.resolve(this)
+      sockets.push(this)
     }
   }
   try {
@@ -331,10 +340,10 @@ async function remoteApprovals(run: (socket: PermissionSocket) => Promise<void>)
       async run() {
         const socket = await withTimeout(connected.promise, 1500, 'Remote session did not connect')
         socket.dispatchEvent(new Event('open'))
-        await run(socket)
+        await run(socket, reconnected.promise)
       },
     })
-    expect((await connected.promise).closed).toBe(true)
+    for (const socket of sockets) expect(socket.closed).toBe(true)
   } finally {
     Object.defineProperty(globalThis, 'WebSocket', original)
   }
@@ -358,6 +367,7 @@ test.each(['approval', 'cancellation'])('remote Monitor %s keeps ReviewArtifact 
     socket.ask('second', 'ReviewArtifact', 'tool-b')
     await setImmediate()
     expect(socket.sent).toEqual([])
+    expect(dialog.values).toEqual(['yes', 'no'])
     expect(panel.mock.calls.at(-1)?.[0]).toMatchObject({ toolUseConfirm: { tool: { name: 'Monitor' } } })
     if (action === 'approval') dialog.approve()
     else dialog.cancel()
@@ -439,6 +449,93 @@ test('redelivery replaces the pending prompt in place and invalidates the earlie
   })
 })
 
+test('remote control frames validate permission inputs before display and honor older request IDs', async () => {
+  using dialog = watchChoices()
+  await remoteApprovals(async socket => {
+    const request = { subtype: 'can_use_tool', tool_name: 'Monitor', tool_use_id: 'tool', input: {} }
+    function receive(frame: unknown) {
+      socket.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(frame) }))
+    }
+    receive({ type: 'control_request', request_id: 'bad', request: { ...request, input: false } })
+    receive({ type: 'control_request', requestId: 'missing', request: { subtype: 'new_command' } })
+    receive({ type: 'control_request', request_id: '  ', request })
+    await setImmediate()
+    expect(dialog.visible).toBe(false)
+    expect(socket.sent).toMatchObject([
+      { type: 'control_response', response: { subtype: 'error', request_id: 'bad' } },
+      { type: 'control_response', response: { subtype: 'error', request_id: 'missing' } },
+    ])
+    receive({ type: 'control_request', requestId: 'legacy', request })
+    await setImmediate()
+    expect(dialog.visible).toBe(true)
+    receive({ type: 'control_cancel_request', request_id: 'other', requestId: 'legacy' })
+    await setImmediate()
+    expect(dialog.visible).toBe(true)
+    receive({ type: 'control_cancel_request', requestId: 'legacy' })
+    await setImmediate()
+    expect(dialog.visible).toBe(false)
+    expect(socket.sent).toHaveLength(2)
+  })
+})
+
+test('remote workflow approval is a one-time response independent of local workflow consent', async () => {
+  using available = spyOn(tools, 'getTools').mockReturnValue([WorkflowTool])
+  using consent = spyOn(workflowConsent, 'recordWorkflowAutoModeConsent').mockReturnValue(undefined)
+  using dialog = watchChoices()
+  await remoteApprovals(async socket => {
+    const input = { name: 'review' }
+    socket.receive({
+      type: 'control_request', request_id: 'workflow',
+      request: { subtype: 'can_use_tool', tool_name: 'Workflow', tool_use_id: 'wf', input },
+    })
+    await setImmediate()
+    expect(dialog.values).toEqual(['yes', 'no'])
+    const updatePermissions = getLeaderSetToolPermissionContext()
+    if (!updatePermissions) throw new Error('Missing REPL permission context setter')
+    updatePermissions({ ...getDefaultAppState().toolPermissionContext, mode: 'acceptEdits' })
+    await setImmediate()
+    await setImmediate()
+    expect(dialog.visible).toBe(true)
+    expect(socket.sent).toEqual([])
+    dialog.approve()
+    await setImmediate()
+    expect(socket.sent).toEqual([{
+      type: 'control_response',
+      response: { subtype: 'success', request_id: 'workflow', response: { behavior: 'allow', updatedInput: input } },
+    }])
+    expect(consent).not.toHaveBeenCalled()
+    expect(dialog.visible).toBe(false)
+  })
+})
+
+test('a socket awaiting reconnect cannot publish late permission requests', async () => {
+  using dialog = watchChoices()
+  await remoteApprovals(async (socket, reconnected) => {
+    socket.ask('pending', 'Monitor', 'tool')
+    await setImmediate()
+    const staleApproval = dialog.approve
+    socket.closed = true
+    socket.dispatchEvent(new CloseEvent('close', { code: 1006 }))
+    socket.ask('late', 'Monitor', 'tool')
+    await setImmediate()
+    expect(dialog.visible).toBe(false)
+    staleApproval()
+    expect(socket.sent).toEqual([])
+
+    const replacement = await withTimeout(reconnected, 3500, 'Remote session did not reconnect')
+    replacement.dispatchEvent(new Event('open'))
+    await setImmediate()
+    staleApproval()
+    await setImmediate()
+    expect(replacement.sent).toEqual([])
+    expect(dialog.visible).toBe(true)
+    dialog.deny()
+    await setImmediate()
+    expect(replacement.sent).toEqual([denial('pending')])
+    expect(dialog.visible).toBe(false)
+  })
+})
+
 test('a permanently closed remote session invalidates its pending approvals', async () => {
   using dialog = watchChoices()
   await remoteApprovals(async socket => {
@@ -450,6 +547,7 @@ test('a permanently closed remote session invalidates its pending approvals', as
     await setImmediate()
     expect(dialog.visible).toBe(false)
     lateApproval()
+    socket.ask('late', 'ReviewArtifact', 'tool-c')
     await setImmediate()
     expect(socket.sent).toEqual([])
     expect(dialog.visible).toBe(false)

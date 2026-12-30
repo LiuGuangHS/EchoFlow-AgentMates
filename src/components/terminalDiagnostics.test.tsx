@@ -15,12 +15,14 @@ import { call as openMcp } from '../commands/mcp/mcp.js'
 import type { SDKSystemMessage } from '../entrypoints/sdk/coreTypes.js'
 import * as settingsErrors from '../hooks/notifs/useSettingsErrors.js'
 import { useRemoteSession } from '../hooks/useRemoteSession.js'
+import { type SSHSessionHandle, useSSHSession } from '../hooks/useSSHSession.js'
 import { Text } from '../ink.js'
 import { renderSync } from '../ink/root.js'
 import { DEFAULT_BINDINGS } from '../keybindings/defaultBindings.js'
 import { KeybindingSetup } from '../keybindings/KeybindingProviderSetup.js'
 import * as bindings from '../keybindings/loadUserBindings.js'
 import { parseBindings } from '../keybindings/parser.js'
+import { RemoteSessionManager } from '../remote/RemoteSessionManager.js'
 import { Doctor } from '../screens/Doctor.js'
 import { getEffectiveContextWindowSize } from '../services/compact/autoCompact.js'
 import {
@@ -52,6 +54,7 @@ import { withTimeout } from '../utils/sleep.js'
 import * as status from '../utils/status.js'
 import * as diskOutput from '../utils/task/diskOutput.js'
 import { MCPSettings } from './mcp/MCPSettings.js'
+import type { ToolUseConfirm } from './permissions/PermissionRequest.js'
 import { Status } from './Settings/Status.js'
 import { ShellDetailDialog } from './tasks/ShellDetailDialog.js'
 import { TokenWarning } from './TokenWarning.js'
@@ -394,7 +397,137 @@ test('MCP settings open an agent-only server and show its owner and transport', 
   expect(onComplete).not.toHaveBeenCalled()
 })
 
-test('remote init delivers command names in wire order for legacy and described commands', async () => {
+test('SSH reconnect releases old prompts before a worker reuses a tool and request ID', async () => {
+  type Callbacks = Parameters<SSHSessionHandle['createManager']>[0]
+  const ready = Promise.withResolvers<Callbacks>()
+  const respond = mock()
+  const disconnect = mock()
+  const stop = mock()
+  const delivered = Promise.withResolvers<boolean>()
+  const send = mock(() => delivered.promise)
+  const session: SSHSessionHandle = {
+    remoteCwd: '/project',
+    proc: { exitCode: null, signalCode: null },
+    proxy: { stop },
+    getStderrTail: () => '',
+    createManager(callbacks) {
+      return {
+        connect() {
+          callbacks.onConnected?.()
+          ready.resolve(callbacks)
+        },
+        disconnect,
+        sendMessage: send,
+        sendInterrupt: mock(),
+        respondToPermissionRequest: respond,
+      }
+    },
+  }
+  let pending: ToolUseConfirm[] = []
+  let messages: Message[] = []
+  const loading: boolean[] = []
+  let remote: ReturnType<typeof useSSHSession> | undefined
+  function SSH() {
+    remote = useSSHSession({
+      session,
+      tools: [],
+      setIsLoading: value => loading.push(value),
+      setMessages: update => {
+        messages = typeof update === 'function' ? update(messages) : update
+      },
+      setToolUseConfirmQueue: update => {
+        pending = typeof update === 'function' ? update(pending) : update
+      },
+    })
+    return null
+  }
+  {
+    await using view = renderTestTerminal(<SSH />)
+    const peer = await withTimeout(ready.promise, 1500, 'SSH did not attach')
+    if (!remote) throw new Error('SSH did not mount')
+    const failed = remote.sendMessage('failed submission')
+    delivered.resolve(false)
+    expect(await failed).toBe(false)
+    expect(loading.at(-1)).toBe(false)
+    expect(send).toHaveBeenCalledTimes(1)
+    const delayed = Promise.withResolvers<boolean>()
+    send.mockReturnValueOnce(delayed.promise).mockResolvedValueOnce(true)
+    const older = remote.sendMessage('older')
+    expect(await remote.sendMessage('newer')).toBe(true)
+    delayed.resolve(false)
+    expect(await older).toBe(false)
+    expect(loading.at(-1)).toBe(true)
+    const request = { subtype: 'can_use_tool', tool_name: 'RemoteTool', tool_use_id: 'shared', input: {} } as const
+    peer.onPermissionRequest(request, 'one')
+    const [old] = pending
+    peer.onReconnecting(1, 3)
+    expect(pending).toEqual([])
+    expect(messages).toMatchObject([{ type: 'system', level: 'warning' }])
+    peer.onConnected?.()
+    peer.onPermissionRequest(request, 'one')
+    peer.onPermissionRequest(request, 'two')
+    old.onAllow({}, [])
+    expect(respond).not.toHaveBeenCalled()
+    const [first, second] = pending
+    first.onAbort()
+    expect(pending).toEqual([second])
+    second.onReject('Try again')
+    expect(respond.mock.calls).toEqual([
+      ['one', { behavior: 'deny', message: 'User aborted' }],
+      ['two', { behavior: 'deny', message: 'Try again' }],
+    ])
+    peer.onPermissionRequest(request, 'three')
+  }
+  expect(pending).toEqual([])
+  expect(disconnect).toHaveBeenCalledTimes(1)
+  expect(stop).toHaveBeenCalledTimes(1)
+})
+
+test.each(['cancel', 'disconnect', 'unmount'])('a late remote POST cannot restart the response timer after %s', async action => {
+  const posted = Promise.withResolvers<boolean>()
+  using open = spyOn(RemoteSessionManager.prototype, 'connect').mockReturnValue(undefined)
+  using post = spyOn(RemoteSessionManager.prototype, 'sendMessage').mockReturnValue(posted.promise)
+  using interrupt = spyOn(RemoteSessionManager.prototype, 'cancelSession').mockReturnValue(undefined)
+  const config = { sessionId: 'demo', orgUuid: 'fixture', getAccessToken: () => 'fixture', hasInitialPrompt: true }
+  let remote: ReturnType<typeof useRemoteSession> | undefined
+  function Session() {
+    remote = useRemoteSession({
+      config, tools: [], setIsLoading: mock(), setMessages: mock(), setToolUseConfirmQueue: mock(),
+    })
+    return null
+  }
+  using timers = spyOn(globalThis, 'setTimeout')
+  let delivery: Promise<boolean> | undefined
+  try {
+    {
+      await using view = renderTestTerminal(
+        <AppStoreContext.Provider value={createStore(getDefaultAppState())}>
+          <Session />
+        </AppStoreContext.Provider>,
+      )
+      await setImmediate()
+      if (!remote) throw new Error('Remote session did not mount')
+      delivery = remote.sendMessage('hello')
+      expect(post).toHaveBeenCalledTimes(1)
+      if (action === 'cancel') remote.cancelRequest()
+      if (action === 'disconnect') remote.disconnect()
+      if (action !== 'unmount') {
+        posted.resolve(true)
+        expect(await delivery).toBe(true)
+      }
+    }
+    if (action === 'unmount') {
+      posted.resolve(true)
+      expect(await delivery).toBe(true)
+    }
+    expect(interrupt).toHaveBeenCalledTimes(action === 'cancel' ? 1 : 0)
+    expect(timers.mock.calls.filter(([, ms]) => ms === 60_000)).toHaveLength(0)
+  } finally {
+    remote?.disconnect()
+  }
+})
+
+test.each([false, true])('remote init, echo and response timeout honor viewerOnly=%s', async viewerOnly => {
   const original = Object.getOwnPropertyDescriptor(globalThis, 'WebSocket')
   if (!original) throw new Error('Missing WebSocket')
   using tls = spyOn(mtls, 'getWebSocketTLSOptions').mockReturnValue(undefined)
@@ -408,13 +541,20 @@ test('remote init delivers command names in wire order for legacy and described 
     close = onClose
   }
   const onInit = mock<(commands: string[]) => void>()
+  const posted = Promise.withResolvers<boolean>()
+  using post = spyOn(RemoteSessionManager.prototype, 'sendMessage')
+    .mockReturnValueOnce(posted.promise).mockResolvedValue(true)
+  using reconnect = spyOn(RemoteSessionManager.prototype, 'reconnect').mockReturnValue(undefined)
+  using interrupt = spyOn(RemoteSessionManager.prototype, 'cancelSession').mockReturnValue(undefined)
+  const loading: boolean[] = []
   let messages: Message[] = []
+  let remote: ReturnType<typeof useRemoteSession> | undefined
   function Remote() {
-    useRemoteSession({
-      config: { sessionId: 'demo', orgUuid: 'fixture', getAccessToken: () => 'fixture' },
+    remote = useRemoteSession({
+      config: { sessionId: 'demo', orgUuid: 'fixture', getAccessToken: () => 'fixture', hasInitialPrompt: true, viewerOnly },
       onInit,
       tools: [],
-      setIsLoading: mock(),
+      setIsLoading: value => loading.push(value),
       setToolUseConfirmQueue: mock(),
       setMessages: update => {
         messages = typeof update === 'function' ? update(messages) : update
@@ -445,6 +585,33 @@ test('remote init delivers command names in wire order for legacy and described 
       type: 'system',
       content: 'Remote session initialized (model: offline-model)',
     })
+    if (!remote) throw new Error('Remote session did not mount')
+    using timers = spyOn(globalThis, 'setTimeout')
+    const timeouts = () => timers.mock.calls.filter(([, ms]) => ms === 60_000)
+    const uuid = crypto.randomUUID()
+    const first = remote.sendMessage('hello', { uuid })
+    const echo = { type: 'user', uuid, session_id: 'demo', message: { role: 'user', content: 'hello' } }
+    socket.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(echo) }))
+    posted.resolve(true)
+    expect(await first).toBe(true)
+    expect(messages).toHaveLength(1)
+    expect(timeouts()).toHaveLength(0)
+
+    const delayed = Promise.withResolvers<boolean>()
+    post.mockReturnValueOnce(delayed.promise)
+    const older = remote.sendMessage('older')
+    expect(await remote.sendMessage('newer')).toBe(true)
+    delayed.resolve(false)
+    expect(await older).toBe(false)
+    expect(loading.at(-1)).toBe(true)
+    expect(timeouts()).toHaveLength(viewerOnly ? 0 : 1)
+    remote.cancelRequest()
+    expect(loading.at(-1)).toBe(false)
+    expect(interrupt).toHaveBeenCalledTimes(viewerOnly ? 0 : 1)
+    const expired = timeouts()[0]?.[0]
+    if (typeof expired === 'function') expired()
+    expect(reconnect).not.toHaveBeenCalled()
+    expect(messages).toHaveLength(1)
   } finally {
     Object.defineProperty(globalThis, 'WebSocket', original)
   }

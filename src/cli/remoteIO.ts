@@ -1,4 +1,5 @@
 import type { StdoutMessage } from '../entrypoints/sdk/controlTypes.js'
+import { isIPv4 } from 'node:net'
 import { PassThrough } from 'stream'
 import { URL } from 'url'
 import { getSessionId } from '../bootstrap/state.js'
@@ -6,7 +7,7 @@ import { getPollIntervalConfig } from '../bridge/pollConfig.js'
 import { registerCleanup } from '../utils/cleanupRegistry.js'
 import { setCommandLifecycleListener } from '../utils/commandLifecycle.js'
 import { isDebugMode, logForDebugging } from '../utils/debug.js'
-import { mobileInstanceId } from '../utils/desktopBundledCli.js'
+import { isMobileSidecar, mobileInstanceId } from '../utils/desktopBundledCli.js'
 import { logForDiagnosticsNoPII } from '../utils/diagLogs.js'
 import { isEnvTruthy } from '../utils/envUtils.js'
 import { errorMessage } from '../utils/errors.js'
@@ -31,26 +32,31 @@ import type { Transport } from './transports/Transport.js'
 import { getTransportForUrl } from './transports/transportUtils.js'
 import { isPermanentCloseCode } from './transports/WebSocketTransport.js'
 
-function mobileSdkCredential(streamUrl: string): string | undefined {
-  if (!mobileInstanceId()) return undefined
+function localSdkCredential(streamUrl: string): string | undefined {
+  const mobile = mobileInstanceId()
+  if (!mobile && (process.env.SERVER_AUTH_REQUIRED !== '1' || isMobileSidecar())) return undefined
 
   // Compare the original argument, before URL normalization can hide aliases,
   // dot segments or extra credentials. Only the server's WS transport is local.
-  const port = /^http:\/\/127\.0\.0\.1:([1-9]\d{0,4})$/.exec(process.env.ECHOFLOW_DESKTOP_SERVER_URL ?? '')?.[1]
+  const address = /^http:\/\/(127\.[\d.]+):([1-9]\d{0,4})$/.exec(process.env.ECHOFLOW_DESKTOP_SERVER_URL ?? '')
+  const host = address?.[1]
+  const port = address?.[2]
   const id = process.env.ECHOFLOW_SESSION_ID
   const token = process.env.ECHOFLOW_SESSION_COLLABORATION_TOKEN
   const credential = process.env.ECHOFLOW_LOCAL_ACCESS_TOKEN
   if (
+    !host || !isIPv4(host) || (mobile && host !== '127.0.0.1') ||
     !port || Number(port) > 65535 ||
     !id || !/^[\w-]{1,64}$/.test(id) ||
     !token || !/^[\w-]+$/.test(token) ||
     !credential || /[\s,]/.test(credential) ||
-    streamUrl !== `ws://127.0.0.1:${port}/sdk/${id}?token=${token}` ||
+    streamUrl !== `ws://${host}:${port}/sdk/${id}?token=${token}` ||
     getWebSocketProxyUrl(streamUrl) ||
     isEnvTruthy(process.env.CLAUDE_CODE_USE_CCR_V2) ||
     isEnvTruthy(process.env.CLAUDE_CODE_POST_FOR_SESSION_INGRESS_V2)
   ) {
-    throw new Error('Invalid mobile SDK connection')
+    if (mobile) throw new Error('Invalid mobile SDK connection')
+    return undefined
   }
   return credential
 }
@@ -73,7 +79,7 @@ export class RemoteIO extends StructuredIO {
     initialPrompt?: AsyncIterable<string>,
     replayUserMessages?: boolean,
   ) {
-    const mobileCredential = mobileSdkCredential(streamUrl)
+    const localCredential = localSdkCredential(streamUrl)
     const inputStream = new PassThrough({ encoding: 'utf8' })
     super(inputStream, replayUserMessages)
     this.inputStream = inputStream
@@ -81,7 +87,7 @@ export class RemoteIO extends StructuredIO {
 
     // Prepare headers with session token if available
     const headers: Record<string, string> = {}
-    const sessionToken = mobileCredential ?? getSessionIngressAuthToken()
+    const sessionToken = localCredential ?? getSessionIngressAuthToken()
     if (sessionToken) {
       headers['Authorization'] = `Bearer ${sessionToken}`
     } else {
@@ -101,7 +107,7 @@ export class RemoteIO extends StructuredIO {
     // the transport can pick it up on reconnection.
     const refreshHeaders = (): Record<string, string> => {
       const h: Record<string, string> = {}
-      const freshToken = mobileCredential ?? getSessionIngressAuthToken()
+      const freshToken = localCredential ?? getSessionIngressAuthToken()
       if (freshToken) {
         h['Authorization'] = `Bearer ${freshToken}`
       }
@@ -118,6 +124,7 @@ export class RemoteIO extends StructuredIO {
       headers,
       getSessionId(),
       refreshHeaders,
+      { direct: Boolean(localCredential) },
     )
 
     // Set up data callback

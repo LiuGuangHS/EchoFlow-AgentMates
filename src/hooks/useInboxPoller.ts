@@ -296,7 +296,10 @@ export function useInboxPoller({
             tool,
             description: parsed.description,
             input: parsed.input,
-            toolUseContext: {} as ToolUseConfirm['toolUseContext'],
+            origin: 'mailbox',
+            requestId: parsed.request_id,
+            teamName,
+            toolUseContext: null,
             toolUseID: parsed.tool_use_id,
             permissionResult: {
               behavior: 'ask',
@@ -306,9 +309,6 @@ export function useInboxPoller({
             workerBadge: {
               name: parsed.agent_id,
               color: 'cyan',
-            },
-            onUserInteraction() {
-              // No-op for tmux workers (no classifier auto-approval)
             },
             onAbort() {
               void sendPermissionResponseViaMailbox(
@@ -346,15 +346,15 @@ export function useInboxPoller({
                 teamName,
               )
             },
-            async recheckPermission() {
-              // No-op for tmux workers — permission state is on the worker side
-            },
           }
 
           // Deduplicate: if acknowledging failed on a prior poll,
           // the same message will be re-read — skip if already queued.
           setToolUseConfirmQueue(queue => {
-            if (queue.some(q => q.toolUseID === parsed.tool_use_id)) {
+            if (queue.some(q =>
+              q.origin === 'mailbox' && q.requestId === parsed.request_id &&
+              q.teamName === teamName && q.workerBadge?.name === parsed.agent_id
+            )) {
               return queue
             }
             return [...queue, entry]

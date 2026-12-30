@@ -52,12 +52,16 @@ type PermissionRejectionSource =
   | { type: 'user_abort' }
   | { type: 'user_reject'; hasFeedback: boolean }
 
+type ClassifierUpdate = Pick<ToolUseConfirm,
+  'classifierCheckInProgress' | 'classifierAutoApproved' | 'classifierMatchedRule'
+>
+
 // Generic interface for permission queue operations, decoupled from React.
 // In the REPL, these are backed by React state.
 type PermissionQueueOps = {
   push(item: ToolUseConfirm): void
-  remove(toolUseID: string): void
-  update(toolUseID: string, patch: Partial<ToolUseConfirm>): void
+  remove(toolUseID: string, owner: AssistantMessage): void
+  update(toolUseID: string, owner: AssistantMessage, patch: ClassifierUpdate): void
 }
 
 type ResolveOnce<T> = {
@@ -338,10 +342,10 @@ function createPermissionContext(
       queueOps?.push(item)
     },
     removeFromQueue() {
-      queueOps?.remove(toolUseID)
+      queueOps?.remove(toolUseID, assistantMessage)
     },
-    updateQueueItem(patch: Partial<ToolUseConfirm>) {
-      queueOps?.update(toolUseID, patch)
+    updateQueueItem(patch: ClassifierUpdate) {
+      queueOps?.update(toolUseID, assistantMessage, patch)
     },
   }
   return Object.freeze(ctx)
@@ -363,15 +367,15 @@ function createPermissionQueueOps(
     push(item: ToolUseConfirm) {
       setToolUseConfirmQueue(queue => [...queue, item])
     },
-    remove(toolUseID: string) {
+    remove(toolUseID, owner) {
       setToolUseConfirmQueue(queue =>
-        queue.filter(item => item.toolUseID !== toolUseID),
+        queue.filter(item => item.toolUseID !== toolUseID || item.assistantMessage !== owner),
       )
     },
-    update(toolUseID: string, patch: Partial<ToolUseConfirm>) {
+    update(toolUseID, owner, patch) {
       setToolUseConfirmQueue(queue =>
         queue.map(item =>
-          item.toolUseID === toolUseID ? { ...item, ...patch } : item,
+          item.toolUseID === toolUseID && item.assistantMessage === owner ? { ...item, ...patch } : item,
         ),
       )
     },

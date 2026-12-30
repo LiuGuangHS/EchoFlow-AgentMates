@@ -2,16 +2,20 @@ import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from 'bun:
 import { mkdtemp, rm } from 'fs/promises'
 import { tmpdir } from 'os'
 import { join } from 'path'
+import { createToolUseContext, permissionTool } from '../../../tests/fixtures/toolUseContext.js'
 import { resetStateForTests, setIsInteractive } from '../../bootstrap/state.js'
+import type { ToolUseConfirm } from '../../components/permissions/PermissionRequest.js'
 import * as promptsModule from '../../constants/prompts.js'
+import { createRemotePermissionQueue } from '../../remote/remotePermissionBridge.js'
 import * as autoCompactModule from '../../services/compact/autoCompact.js'
 import * as compactModule from '../../services/compact/compact.js'
 import * as microCompactModule from '../../services/compact/microCompact.js'
-import type { AppState } from '../../state/AppState.js'
+import { type AppState, getDefaultAppState } from '../../state/AppState.js'
 import type { ToolUseContext } from '../../Tool.js'
-import type {
-  InProcessTeammateTaskState,
-  TeammateIdentity,
+import {
+  isInProcessTeammateTask,
+  type InProcessTeammateTaskState,
+  type TeammateIdentity,
 } from '../../tasks/InProcessTeammateTask/types.js'
 import * as runAgentModule from '../../tools/AgentTool/runAgent.js'
 import { toAgentId } from '../../types/ids.js'
@@ -34,6 +38,11 @@ import {
   writeToMailbox,
 } from '../teammateMailbox.js'
 import { runInProcessTeammate } from './inProcessRunner.js'
+import {
+  getLeaderToolUseConfirmQueue,
+  registerLeaderToolUseConfirmQueue,
+  unregisterLeaderToolUseConfirmQueue,
+} from './leaderPermissionBridge.js'
 import { writeTeamFileAsync } from './teamHelpers.js'
 
 const TEAM = 'runtime-team'
@@ -153,21 +162,25 @@ function createFixture(turns: Turn[], options: { leaderAbort?: AbortController }
     pendingUserMessages: [],
     messages: [],
   }
-  let state = { tasks: { [TASK_ID]: task } } as unknown as AppState
+  let state: AppState = { ...getDefaultAppState(), tasks: { [TASK_ID]: task } }
   const idleTransitions: boolean[] = []
+  function isIdle() {
+    const current = state.tasks[TASK_ID]
+    return isInProcessTeammateTask(current) ? current.isIdle : undefined
+  }
   const setAppState = (updater: (prev: AppState) => AppState) => {
-    const before = (state.tasks[TASK_ID] as InProcessTeammateTaskState | undefined)?.isIdle
+    const before = isIdle()
     state = updater(state)
-    const after = (state.tasks[TASK_ID] as InProcessTeammateTaskState | undefined)?.isIdle
+    const after = isIdle()
     if (after !== undefined && after !== before) idleTransitions.push(after)
   }
-  const toolUseContext = {
-    options: { tools: [], mainLoopModel: 'test-model', mcpClients: [] },
+  const toolUseContext: ToolUseContext = {
+    ...createToolUseContext(state, { mainLoopModel: 'test-model' }),
     abortController: options.leaderAbort ?? new AbortController(),
     readFileState: createFileStateCacheWithSizeLimit(10),
     getAppState: () => state,
     setAppState,
-  } as unknown as ToolUseContext
+  }
 
   const calls: RunAgentInput[] = []
   spyOn(runAgentModule, 'runAgent').mockImplementation(async function* (
@@ -191,7 +204,8 @@ function createFixture(turns: Turn[], options: { leaderAbort?: AbortController }
     /** Input typed into the teammate's view: picked up at its next idle poll */
     queueInput(value: string) {
       setAppState(prev => {
-        const current = prev.tasks[TASK_ID] as InProcessTeammateTaskState
+        const current = prev.tasks[TASK_ID]
+        if (!isInProcessTeammateTask(current)) throw new Error('Expected an in-process teammate')
         return {
           ...prev,
           tasks: {
@@ -225,6 +239,39 @@ function createFixture(turns: Turn[], options: { leaderAbort?: AbortController }
     },
   }
 }
+
+test('stopping an in-process teammate leaves another executor’s approval with the same tool ID intact', async () => {
+  const previous = getLeaderToolUseConfirmQueue()
+  let pending: ToolUseConfirm[] = []
+  const remote = createRemotePermissionQueue({ current: [] }, update => { pending = update(pending) }, mock(), mock())
+  remote.request({ subtype: 'can_use_tool', tool_name: 'RemoteTool', input: {}, tool_use_id: 'shared' }, 'remote')
+  const [kept] = pending
+  const ask = { behavior: 'ask', message: 'Confirm' } as const
+  const tool = permissionTool({ permissionDecision: ask })
+  const fixture = createFixture([
+    async input => {
+      await input.canUseTool(tool, {}, input.toolUseContext, createAssistantMessage({ content: 'Check' }), 'shared', ask)
+      return []
+    },
+  ])
+  let displayed = 0
+  registerLeaderToolUseConfirmQueue(update => {
+    pending = update(pending)
+    if (pending.length === 2) {
+      displayed++
+      fixture.abortController.abort()
+    }
+  })
+  try {
+    await fixture.run()
+    expect(displayed).toBe(1)
+    expect(pending).toEqual([kept])
+  } finally {
+    remote.close()
+    if (previous) registerLeaderToolUseConfirmQueue(previous)
+    else unregisterLeaderToolUseConfirmQueue()
+  }
+})
 
 describe('in-process teammate compaction', () => {
   function fakeCompaction() {

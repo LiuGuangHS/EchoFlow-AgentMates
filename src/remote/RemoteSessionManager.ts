@@ -1,4 +1,5 @@
 import type { SDKMessage } from '../entrypoints/agentSdkTypes.js'
+import { readPermissionControl } from '../entrypoints/sdk/controlTypes.js'
 import type {
   SDKControlCancelRequest,
   SDKControlPermissionRequest,
@@ -15,23 +16,6 @@ import {
   SessionsWebSocket,
   type SessionsWebSocketCallbacks,
 } from './SessionsWebSocket.js'
-
-/**
- * Type guard to check if a message is an SDKMessage (not a control message)
- */
-function isSDKMessage(
-  message:
-    | SDKMessage
-    | SDKControlRequest
-    | SDKControlResponse
-    | SDKControlCancelRequest,
-): message is SDKMessage {
-  return (
-    message.type !== 'control_request' &&
-    message.type !== 'control_response' &&
-    message.type !== 'control_cancel_request'
-  )
-}
 
 /**
  * Simple permission response for remote sessions.
@@ -115,9 +99,15 @@ export class RemoteSessionManager {
       onConnected: () => {
         logForDebugging('[RemoteSessionManager] Connected')
         this.callbacks.onConnected?.()
+        // A subscription drop leaves the remote turn alive. Present pending
+        // requests again with fresh callbacks once replies can be delivered.
+        for (const [requestId, request] of this.pendingPermissionRequests) {
+          this.callbacks.onPermissionRequest(request, requestId)
+        }
       },
       onClose: () => {
         logForDebugging('[RemoteSessionManager] Disconnected')
+        this.pendingPermissionRequests.clear()
         this.callbacks.onDisconnected?.()
       },
       onReconnecting: () => {
@@ -150,24 +140,18 @@ export class RemoteSessionManager {
       | SDKControlResponse
       | SDKControlCancelRequest,
   ): void {
-    // Handle control requests (permission prompts from CCR)
-    if (message.type === 'control_request') {
-      this.handleControlRequest(message)
-      return
-    }
-
-    // Handle control cancel requests (server cancelling a pending permission prompt)
-    if (message.type === 'control_cancel_request') {
-      const { request_id } = message
-      const pendingRequest = this.pendingPermissionRequests.get(request_id)
-      logForDebugging(
-        `[RemoteSessionManager] Permission request cancelled: ${request_id}`,
-      )
-      this.pendingPermissionRequests.delete(request_id)
-      this.callbacks.onPermissionCancelled?.(
-        request_id,
-        pendingRequest?.tool_use_id,
-      )
+    if (message.type === 'control_request' || message.type === 'control_cancel_request') {
+      const control = readPermissionControl(message)
+      if (control?.type === 'request') {
+        this.pendingPermissionRequests.set(control.requestId, control.request)
+        this.callbacks.onPermissionRequest(control.request, control.requestId)
+      } else if (control?.type === 'cancel') {
+        const pending = this.pendingPermissionRequests.get(control.requestId)
+        this.pendingPermissionRequests.delete(control.requestId)
+        this.callbacks.onPermissionCancelled?.(control.requestId, pending?.tool_use_id)
+      } else if (control?.type === 'error') {
+        this.websocket?.sendControlResponse(control.reply)
+      }
       return
     }
 
@@ -177,40 +161,7 @@ export class RemoteSessionManager {
       return
     }
 
-    // Forward SDK messages to callback (type guard ensures proper narrowing)
-    if (isSDKMessage(message)) {
-      this.callbacks.onMessage(message)
-    }
-  }
-
-  /**
-   * Handle control requests from CCR (e.g., permission requests)
-   */
-  private handleControlRequest(request: SDKControlRequest): void {
-    const { request_id, request: inner } = request
-
-    if (inner.subtype === 'can_use_tool') {
-      logForDebugging(
-        `[RemoteSessionManager] Permission request for tool: ${inner.tool_name}`,
-      )
-      this.pendingPermissionRequests.set(request_id, inner)
-      this.callbacks.onPermissionRequest(inner, request_id)
-    } else {
-      // Send an error response for unrecognized subtypes so the server
-      // doesn't hang waiting for a reply that never comes.
-      logForDebugging(
-        `[RemoteSessionManager] Unsupported control request subtype: ${inner.subtype}`,
-      )
-      const response: SDKControlResponse = {
-        type: 'control_response',
-        response: {
-          subtype: 'error',
-          request_id,
-          error: `Unsupported control request subtype: ${inner.subtype}`,
-        },
-      }
-      this.websocket?.sendControlResponse(response)
-    }
+    this.callbacks.onMessage(message)
   }
 
   /**

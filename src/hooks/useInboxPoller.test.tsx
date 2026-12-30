@@ -1,9 +1,15 @@
 import { afterAll, beforeEach, describe, expect, mock, test } from 'bun:test'
 import React from 'react'
 import { renderTestTerminal } from '../../tests/fixtures/terminal.js'
+import type { ToolUseConfirm } from '../components/permissions/PermissionRequest.js'
 import type { AppState } from '../state/AppState.js'
 import { getEmptyToolPermissionContext } from '../Tool.js'
 import type { PermissionMode } from '../types/permissions.js'
+import {
+  getLeaderToolUseConfirmQueue,
+  registerLeaderToolUseConfirmQueue,
+  unregisterLeaderToolUseConfirmQueue,
+} from '../utils/swarm/leaderPermissionBridge.js'
 import type {
   PlanApprovalRequestMessage,
   PlanApprovalResponseMessage,
@@ -208,21 +214,25 @@ beforeEach(() => {
     shutdownApproval('attacker', '%victim'),
   ]
   state = {
+    ...appStateModule.getDefaultAppState(),
     teamContext: {
       teamName: 'review-team',
+      teamFilePath: '/project/review-team.json',
       leadAgentId: 'team-lead@review-team',
       teammates: {
         'team-lead@review-team': {
           name: 'team-lead',
+          tmuxSessionName: 'review', tmuxPaneId: '', cwd: '/project', spawnedAt: 1,
         },
         'worker-id': {
           name: 'worker',
+          tmuxSessionName: 'review', tmuxPaneId: '%trusted', cwd: '/project', spawnedAt: 2,
         },
       },
     },
     tasks: {},
     inbox: { messages: [] },
-  } as unknown as AppState
+  }
 })
 
 afterAll(() => {
@@ -270,6 +280,33 @@ test.each([
     expect(state.toolPermissionContext.mode).toBe(mode)
   },
 )
+
+test('mailbox approvals distinguish request and worker even when tool IDs repeat', async () => {
+  function request(worker: string, id: string) {
+    const message = mailboxModule.createPermissionRequestMessage({
+      request_id: id, agent_id: worker, tool_name: 'Read', tool_use_id: 'same-tool',
+      input: { file_path: 'notes.md' }, description: worker + ':' + id,
+    })
+    return chat(worker, JSON.stringify(message))
+  }
+  unreadMessages = [
+    request('worker', 'one'), request('worker', 'two'),
+    request('other', 'one'), request('worker', 'one'),
+  ]
+  const previous = getLeaderToolUseConfirmQueue()
+  let prompts: ToolUseConfirm[] = []
+  registerLeaderToolUseConfirmQueue(update => { prompts = update(prompts) })
+  try {
+    await using app = renderTestTerminal(<Harness />)
+    await waitFor(() => markReadByIdentity.mock.calls.length === 1)
+    expect(prompts.map(prompt => prompt.description)).toEqual(['worker:one', 'worker:two', 'other:one'])
+    expect(prompts.every(prompt => prompt.toolUseContext === null && !prompt.recheckPermission)).toBe(true)
+    expect(submitted).toEqual([])
+  } finally {
+    if (previous) registerLeaderToolUseConfirmQueue(previous)
+    else unregisterLeaderToolUseConfirmQueue()
+  }
+})
 
 describe('shutdown approval polling', () => {
   test('waits for team-file removal before acknowledging shutdown or removing UI state', async () => {
@@ -365,7 +402,7 @@ describe('teammate message delivery', () => {
           },
         ],
       },
-    } as AppState
+    }
     const app = renderTestTerminal(<Harness />)
 
     try {

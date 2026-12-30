@@ -535,6 +535,43 @@ test('passes stay cancellable while loading and when unavailable', async () => {
   expect(done.mock.calls).toEqual([['Guest passes dialog dismissed', { display: 'system' }]])
 })
 
+test('unavailable guest passes cannot copy a link received before the ticket count failed', async () => {
+  using eligibility = spyOn(referral, 'getCachedOrFetchPassesEligibility').mockResolvedValue({
+    eligible: true,
+    referral_code_details: { referral_link: 'https://example.invalid/invitation', campaign: 'demo' },
+  })
+  const tickets = Promise.withResolvers<never>()
+  using redeemed = spyOn(referral, 'fetchReferralRedemptions').mockReturnValue(tickets.promise)
+  using copy = spyOn(clipboard, 'setClipboard').mockResolvedValue(undefined)
+  const done = mock()
+  using view = terminal(<Passes onDone={done} />)
+  await Bun.sleep(0)
+  expect(redeemed).toHaveBeenCalledTimes(1)
+  expect(view.text()).toContain('Loading guest pass information…')
+  await view.press('\r')
+  expect(copy).not.toHaveBeenCalled()
+  tickets.reject(new Error('offline'))
+  await view.waitFor('Guest passes are not currently available.')
+  await view.press('\r')
+  expect(copy).not.toHaveBeenCalled()
+  expect(done).not.toHaveBeenCalled()
+  await view.press('\x1b')
+  expect(done).toHaveBeenCalledTimes(1)
+})
+
+test('guest passes without a link only offer cancellation', async () => {
+  using eligibility = spyOn(referral, 'getCachedOrFetchPassesEligibility').mockResolvedValue({ eligible: true })
+  using redeemed = spyOn(referral, 'fetchReferralRedemptions').mockResolvedValue({ limit: 3, redemptions: [] })
+  using copy = spyOn(clipboard, 'setClipboard').mockResolvedValue(undefined)
+  const done = mock()
+  using view = terminal(<Passes onDone={done} />)
+  await view.waitFor('Guest passes · 3 left')
+  expect(view.text()).not.toContain('Enter to copy link')
+  await view.press('\r')
+  expect(copy).not.toHaveBeenCalled()
+  expect(done).not.toHaveBeenCalled()
+})
+
 test.each(['standard', 'reward'])('%s guest passes show remaining tickets and copy their link', async campaign => {
   const reward = campaign === 'reward'
   const url = 'https://example.invalid/invitation'

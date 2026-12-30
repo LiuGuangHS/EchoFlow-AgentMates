@@ -5,18 +5,16 @@ import { z } from 'zod/v4'
 import { makeResultMessage } from '../bridge/bridgeMessaging.js'
 import type { SDKMessage } from '../entrypoints/agentSdkTypes.js'
 import {
-  isFutureControlRequest,
-  isSDKControlRequest,
   isSDKMessage,
   isStdoutMessage,
   normalizeSDKInput,
+  readPermissionControl,
   type SDKControlPermissionRequest,
   type StdoutMessage,
 } from '../entrypoints/sdk/controlTypes.js'
 import { SDKInputUsageSchema } from '../entrypoints/sdk/coreSchemas.js'
 import type { RemotePermissionResponse } from '../remote/RemoteSessionManager.js'
 import { normalizeUsage } from '../services/api/emptyUsage.js'
-import { logForDebugging } from '../utils/debug.js'
 import { lazySchema } from '../utils/lazySchema.js'
 import { jsonParse, jsonStringify } from '../utils/slowOperations.js'
 import type { RemoteMessageContent } from '../utils/teleport/api.js'
@@ -45,6 +43,7 @@ export type DirectConnectCallbacks = {
     request: SDKControlPermissionRequest,
     requestId: string,
   ) => void
+  onPermissionCancelled?: (requestId: string) => void
   onConnected?: () => void
   onDisconnected?: () => void
   onError?: (error: Error) => void
@@ -122,24 +121,27 @@ export class DirectConnectSessionManager {
   }
 
   connect(): void {
+    if (this.ws) return
     const headers: Record<string, string> = {}
     if (this.config.authToken) {
       headers['authorization'] = `Bearer ${this.config.authToken}`
     }
     // Bun's WebSocket supports headers option but the DOM typings don't
-    this.ws = new WebSocket(this.config.wsUrl, {
+    const socket = new WebSocket(this.config.wsUrl, {
       headers,
     } as unknown as string[])
+    this.ws = socket
 
-    this.ws.addEventListener('open', () => {
-      this.callbacks.onConnected?.()
+    socket.addEventListener('open', () => {
+      if (this.ws === socket) this.callbacks.onConnected?.()
     })
 
-    this.ws.addEventListener('message', event => {
+    socket.addEventListener('message', event => {
       const data = typeof event.data === 'string' ? event.data : ''
       const lines = data.split('\n').filter((l: string) => l.trim())
 
       for (const line of lines) {
+        if (this.ws !== socket) return
         let raw: unknown
         try {
           raw = jsonParse(line)
@@ -147,35 +149,18 @@ export class DirectConnectSessionManager {
           continue
         }
 
-        const parsed = normalizeSDKInput(raw)
-        if (!parsed) continue
-
-        // Handle control requests (permission requests)
-        if (parsed.type === 'control_request') {
-          if (!isSDKControlRequest(parsed)) {
-            if ('request_id' in parsed && typeof parsed.request_id === 'string' && parsed.request_id.trim()) {
-              this.sendErrorResponse(parsed.request_id, 'Invalid control request')
-            }
-          } else if (!isFutureControlRequest(parsed) && parsed.request.subtype === 'can_use_tool') {
-            this.callbacks.onPermissionRequest(
-              parsed.request,
-              parsed.request_id,
-            )
-          } else {
-            // Send an error response for unrecognized subtypes so the
-            // server doesn't hang waiting for a reply that never comes.
-            logForDebugging(
-              `[DirectConnect] Unsupported control request subtype: ${parsed.request.subtype}`,
-            )
-            this.sendErrorResponse(
-              parsed.request_id,
-              `Unsupported control request subtype: ${parsed.request.subtype}`,
-            )
-          }
+        if (!raw || typeof raw !== 'object' || !('type' in raw)) continue
+        if (raw.type === 'control_request' || raw.type === 'control_cancel_request') {
+          const control = readPermissionControl(raw)
+          if (control?.type === 'request') this.callbacks.onPermissionRequest(control.request, control.requestId)
+          if (control?.type === 'cancel') this.callbacks.onPermissionCancelled?.(control.requestId)
+          if (control?.type === 'error' && socket.readyState === WebSocket.OPEN) socket.send(jsonStringify(control.reply))
           continue
         }
 
         // Forward SDK messages (assistant, result, system, etc.)
+        const parsed = normalizeSDKInput(raw)
+        if (!parsed) continue
         let message: unknown = parsed
         if (parsed.type === 'result') {
           message = normalizeRemoteResult(parsed, this.config.sessionId)
@@ -191,11 +176,14 @@ export class DirectConnectSessionManager {
       }
     })
 
-    this.ws.addEventListener('close', () => {
+    socket.addEventListener('close', () => {
+      if (this.ws !== socket) return
+      this.ws = null
       this.callbacks.onDisconnected?.()
     })
 
-    this.ws.addEventListener('error', () => {
+    socket.addEventListener('error', () => {
+      if (this.ws !== socket) return
       this.callbacks.onError?.(new Error('WebSocket connection error'))
     })
   }
@@ -263,26 +251,10 @@ export class DirectConnectSessionManager {
     this.ws.send(request)
   }
 
-  private sendErrorResponse(requestId: string, error: string): void {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-      return
-    }
-    const response = jsonStringify({
-      type: 'control_response',
-      response: {
-        subtype: 'error',
-        request_id: requestId,
-        error,
-      },
-    })
-    this.ws.send(response)
-  }
-
   disconnect(): void {
-    if (this.ws) {
-      this.ws.close()
-      this.ws = null
-    }
+    const socket = this.ws
+    this.ws = null
+    socket?.close()
   }
 
   isConnected(): boolean {
