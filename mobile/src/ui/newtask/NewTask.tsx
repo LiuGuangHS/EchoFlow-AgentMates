@@ -15,6 +15,7 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context'
 import { router, useFocusEffect } from 'expo-router'
 import { getRandomValues, randomUUID } from 'expo-crypto'
+import { hasPhoneProviderKey } from '../../../../src/shared/pairedProviderCatalog'
 import { ConfirmSheet } from '../activity/ConfirmSheet'
 import { Text } from '../Text'
 import { openDeviceSettings } from '../navigation'
@@ -37,8 +38,8 @@ import { saveComposerDraft } from '../chat/queue'
 import { buildComposerMessage } from '../../core/chatComposer'
 import { validateCliInputSize } from '../../core/chat'
 import {
+  checkRuntimeProvider,
   readDefaultModel,
-  runtimeProviderIdentity,
   type ProviderList,
   runtimeSelection,
   type Model,
@@ -65,6 +66,34 @@ async function checkRepository(client: ApiClient, path: string, signal: AbortSig
 }
 
 const unconfirmed = '任务创建结果尚未确认，请先核对当前设备的最近会话。'
+
+type TaskModel = {
+  client: ApiClient
+  signal: AbortSignal
+  source: 'loading' | 'default' | 'selected' | 'failed'
+  runtime?: { config: RuntimeConfig; name: string }
+  error?: string
+}
+
+async function defaultTaskRuntime(client: ApiClient, signal: AbortSignal) {
+  const [provider, defaults, catalog] = await Promise.all([
+    client.get<ProviderList>('/api/providers', { signal }),
+    readDefaultModel(client, signal),
+    client.get<{ models: Model[]; provider?: { id: string } | null }>('/api/models', { signal }),
+  ])
+  if (client.host.id === phoneId &&
+      !provider.providers.some(item => item.id === provider.activeId && hasPhoneProviderKey(item)))
+    return
+  const catalogOwner = catalog.provider === null ? null : catalog.provider?.id
+  const providerId = checkRuntimeProvider(provider.activeId, defaults.providerId, catalogOwner)
+  if (!defaults.modelId?.trim()) throw new Error('请重新读取或选择模型。')
+  const current = catalog.models.find(value => value.id === defaults.modelId)
+    ?? { id: defaults.modelId, name: defaults.modelId }
+  return {
+    config: runtimeSelection(providerId, current, defaults.effortLevel, true),
+    name: current.name,
+  }
+}
 
 // 重选已有引用时，输入框会返回包含相同条目的新数组。
 function sameItems(previous: readonly unknown[], next: readonly unknown[]) {
@@ -114,7 +143,25 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
   const mode = selection?.confirmed?.destination === destination ? selection.confirmed.mode : baseMode
   const currentMode = useRef(mode)
   useLayoutEffect(() => { currentMode.current = mode }, [mode])
-  const [runtime, setRuntime] = useState<{ config: RuntimeConfig; name: string }>()
+  const [model, setModel] = useState<TaskModel>()
+  const currentModel = useRef<TaskModel | undefined>(undefined)
+  const publishModel = useCallback((next?: TaskModel) => {
+    currentModel.current = next
+    setModel(next)
+  }, [])
+  const readModel = useCallback((client: ApiClient, signal: AbortSignal) => {
+    const read: TaskModel = { client, signal, source: 'loading' }
+    publishModel(read)
+    defaultTaskRuntime(client, signal).then(runtime => {
+      if (!signal.aborted && currentModel.current === read)
+        publishModel({ client, signal, source: 'default', runtime })
+    }).catch(e => {
+      if (!signal.aborted && currentModel.current === read)
+        publishModel({ client, signal, source: 'failed', error: errorText(e) })
+    })
+  }, [publishModel])
+  const binding = model?.client === client ? model : undefined
+  const runtime = binding?.runtime
   const [worktree, setWorktree] = useState(false)
   const [repo, setRepo] = useState<RepositoryContext | null>(null)
   const [branch, setBranch] = useState<string | null>(null)
@@ -131,7 +178,6 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
   const submitted = useRef<false | 'created' | 'opened'>(false)
   const touchedPath = useRef(Boolean(initialDir || content || composer.parked))
   const openingPhoneProject = useRef(local && !!initialDir)
-  const touchedRuntime = useRef(false)
   const replaceDraft = useCallback((next: typeof composer) => {
     currentDraft.current = next
     touchedPath.current = true
@@ -179,9 +225,16 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
     }, [creation, destination, ensureCurrent])
   )
   useFocusEffect(useCallback(() => {
-    if (!client) return
+    if (!client) {
+      publishModel()
+      return
+    }
     const controller = new AbortController()
     const signal = controller.signal
+    const previous = currentModel.current
+    if (previous?.client === client && previous.source === 'selected') {
+      publishModel({ ...previous, signal })
+    } else readModel(client, signal)
     client
       .get<{ projects: RecentProject[] }>(
         '/api/sessions/recent-projects?limit=10',
@@ -196,33 +249,6 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
       .catch((e) => {
         if (!signal.aborted) setError(errorText(e))
       })
-    Promise.all([
-      client.get<ProviderList>('/api/providers', { signal }),
-      readDefaultModel(client, signal),
-      client.get<{ models: Model[] }>('/api/models', { signal }),
-    ])
-      .then(([provider, defaults, catalog]) => {
-        if (signal.aborted || touchedRuntime.current) return
-        if (local && !provider.providers.some(item => item.id === provider.activeId && item.hasApiKey)) {
-          setRuntime(undefined)
-          return
-        }
-        const current = catalog.models.find(
-          (value) => value.id === defaults.modelId
-        ) ?? { id: defaults.modelId, name: defaults.modelId }
-        setRuntime({
-          config: runtimeSelection(
-            runtimeProviderIdentity(provider.activeId),
-            current,
-            defaults.effortLevel,
-            true
-          ),
-          name: current.name,
-        })
-      })
-      .catch((e) => {
-        if (!signal.aborted) setError(errorText(e))
-      })
     client
       .get<{ mode: PermissionMode }>('/api/permissions/mode', { signal })
       .then((value) => {
@@ -232,7 +258,7 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
         if (!signal.aborted) setError(errorText(e))
       })
     return () => controller.abort()
-  }, [client, local, changePath, ensureCurrent]))
+  }, [client, local, changePath, ensureCurrent, publishModel, readModel]))
   useEffect(() => {
     if (local) return
     const controller = new AbortController()
@@ -299,6 +325,11 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
   }
   const configureModel = () => openDeviceSettings(hostId, 'providers')
 
+  function retryModel() {
+    if (binding?.source === 'failed' && binding === currentModel.current && !binding.signal.aborted)
+      readModel(binding.client, binding.signal)
+  }
+
   function openCreatedSession(id: string, creator: ApiClient) {
     if (submitted.current !== 'created' || owner.current !== destination || creator !== client || store.owner.aborted) return false
     const chat = { pathname: '/chat/[id]' as const, params: { id, host: hostId } }
@@ -337,6 +368,11 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
       (!content.trim() && !attachments.length && !references.length)
     )
       return
+    if (!binding || binding !== currentModel.current || binding.signal.aborted || binding.source === 'loading') return
+    if (binding.source === 'failed') {
+      setRunOpen(true)
+      return
+    }
     let requestId = store.requestId(composer.key)
     if (replaceId && requestId !== replaceId) return
     const recovering = !!requestId && !replaceId
@@ -344,6 +380,7 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
     if (!request) return
     let opened = false
     const isCurrent = () => request.isCurrent() && ownsEditor() && currentDraft.current === composer &&
+      binding === currentModel.current && !binding.signal.aborted &&
       ensureCurrent() && store.requestId(composer.key) === requestId
     creating.current = 'checking'
     setReview(undefined)
@@ -360,14 +397,14 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
           '/api/providers/auth-status' + query, { signal: request.signal }
         )
         if (!isCurrent()) return
-        if (!hasAuth) {
+        if (!hasAuth || !runtime) {
           configureModel()
           return
         }
       }
       // Refresh at submission: a checkout may have changed while this draft was open.
       const context = local ? null : await checkRepository(client, path.trim(), request.signal)
-      if (!isCurrent()) return
+      if (!isCurrent() || !runtime) return
       if (!context && (branch || worktree)) throw new Error('电脑端暂不支持选择分支和工作树，请更新电脑端。')
       const repository = newTaskRepository(context, branch, worktree)
       // POST 发出后即使失焦或丢失回执，同稿也只能找回。由服务端核对原目录、分支和权限。
@@ -397,7 +434,7 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
         displayText: content,
         references,
         attachments,
-        runtime: runtime?.config,
+        runtime: runtime.config,
       })
       submitted.current = 'created'
       store.clear(composer.key)
@@ -441,6 +478,7 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
   const failure =
     connectionError ||
     projectError ||
+    binding?.error ||
     error ||
     (repo?.state === 'missing_workdir' ? '这个目录不存在，请重新选择。' : '') ||
     (!busy && store.requestId(composer.key) ? unconfirmed + '再次发送会先尝试找回原会话。' : '')
@@ -506,6 +544,8 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
             onPress={() => setWhereOpen(true)}
           />}
           <InlineError text={failure} />
+          {binding?.source === 'loading' && <Footnote>正在读取默认模型，读取完成后请再发送。</Footnote>}
+          {binding?.source === 'failed' && <TextButton title="重新读取默认模型" onPress={retryModel} />}
           {unopened && unopened.client === client && (
             <TextButton title="打开已创建的会话" onPress={() => openCreatedSession(unopened.id, unopened.client)} />
           )}
@@ -572,12 +612,15 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
         mode={mode}
         onMode={changeMode}
         runtime={runtime?.config}
-        onRuntime={(value, model) => {
-          touchedRuntime.current = true
-          setRuntime((previous) => ({
-            config: value,
-            name: model?.name ?? (previous?.config.modelId === value.modelId ? previous.name : value.modelId),
-          }))
+        onRuntime={(value, selected) => {
+          if (!binding || binding.signal.aborted || !ownsEditor() || creating.current) return
+          publishModel({
+            client: binding.client, signal: binding.signal, source: 'selected',
+            runtime: {
+              config: value,
+              name: selected?.name ?? (runtime?.config.modelId === value.modelId ? runtime.name : value.modelId),
+            },
+          })
         }}
         lean={lean}
         disabled={busy ? { mode: '正在创建任务。', runtime: '正在创建任务。' } : undefined}

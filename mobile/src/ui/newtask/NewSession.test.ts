@@ -20,6 +20,8 @@ const fixture = `
   const connection = () => ({
     host, get(path, options) {
       requests.push(path)
+      if (path === '/api/models/current' && route.readModel) return route.readModel(options.signal)
+      if (path === '/api/models' && route.catalog) return Promise.resolve(route.catalog)
       if (path.startsWith('/api/sessions/recent-projects')) return Promise.resolve({ projects: route.projects ?? [] })
       if (path.startsWith('/api/skills/')) return Promise.resolve({ skills: [], plugins: [], commands: [] })
       if (path.startsWith('/api/providers/auth-status')) {
@@ -31,6 +33,7 @@ const fixture = `
       })
       return Promise.resolve({
         model: { id: 'model' }, level: 'high', presets: [], mode: route.mode ?? 'default',
+        providerId: route.currentProvider,
         models: [{ id: 'model', name: '测试模型', supportedReasoningEfforts: ['low', 'high'] }],
         activeId: configured ? 'mine' : null, provider: configured ? { id: 'mine' } : null,
         providers: configured ? [{ id: 'mine', name: '本机服务', hasApiKey: true }] : [],
@@ -263,6 +266,9 @@ const twoPages = `
     useFocusEffect: fn => effect(focused ? fn : () => {}, [fn, focused]),
   }))
 ` + mounted + materials + `
+  // Mount the first page and settle its default model before capturing send callbacks.
+  page.render()
+  await tick()
   const otherPage = (edit, blur = false) => {
     const first = page
     if (blur) {
@@ -314,6 +320,7 @@ test('refocusing a first draft restores the complete edit and revokes earlier ca
       item.onTeam(false)
     }, true)
     check('draft-A', [replacement], nextRefs)
+    await tick()
     old.onAttachments([file])
     old.onDraft('late edit')
     old.onSend()
@@ -458,6 +465,7 @@ test('a refocused phone draft follows its edited project instead of reapplying t
     }, true)
     check('draft-A', [replacement], refs, true)
     assert.equal(box().workDir, '/private/project/笔记')
+    await tick()
     old.onSend()
     assert.equal(authChecks.length, 0)
     box().onSend()
@@ -504,6 +512,7 @@ test('removal clears all projects on one device and its late edits and receipt c
     fill(box())
     where().onPath('/other')
     fill(box())
+    await tick()
     const old = box()
     old.onSend()
     reads[0].resolve(repo)
@@ -568,6 +577,7 @@ test('paired project changes restore the whole draft and hand off only the selec
     assert.equal(reads.length, 0)
     reopen('/Project')
     check('B')
+    await tick()
     box().onSend()
     reads[0].resolve(repo)
     await tick()
@@ -662,6 +672,7 @@ test('an invalid phone project name survives opening another project without blo
     assert.equal(box().draft, '')
     assert.equal(box().workDir, '/private/project/笔记')
     box().onDraft('新稿')
+    await tick()
     box().onSend()
     await tick()
     creates[0].resolve({ sessionId: 'notes' })
@@ -731,6 +742,7 @@ test('removing the paired device invalidates every project and all earlier callb
     fill(box())
     where().onPath('/other')
     fill(box())
+    await tick()
     const late = box()
     late.onSend()
     reads[0].resolve(repo)
@@ -962,10 +974,57 @@ test('a lost create receipt recovers the original checkout and hands off the ful
     reopen()
     check('')
     box().onDraft('draft-A')
+    await tick()
     box().onSend()
     reads[2].resolve(repo)
     await tick()
     assert.notEqual(creates[1].requestId, creates[0].requestId)
+    page.dispose()
+  `)
+})
+
+test('a lost create receipt survives a conflicting catalog and recovery on a host that omits model owners', () => {
+  phoneScreen(mounted + `
+    configured = true
+    box().onDraft('recover')
+    box().onAttachments([file])
+    await tick()
+    box().onSend()
+    reads[0].resolve(repo)
+    await tick()
+    creates[0].reject(new ApiError('timeout', 0, 'TIMEOUT'))
+    await tick()
+
+    route.catalog = { models: [], provider: null }
+    client = connection()
+    box()
+    await tick()
+    assert.match(view('InlineError').text, /服务商已切换/)
+    box().onSend()
+    await tick()
+    assert.equal(reads.length, 1)
+    assert.deepEqual(recoveries, [])
+    assert.equal(box().draft, 'recover')
+    assert.deepEqual(box().attachments, [file])
+    view(RunSheet).onClose()
+
+    route.catalog = { models: [] }
+    find(page.render(), 'TextButton', '重新读取默认模型').props.onPress()
+    await tick()
+    assert.equal(reads.length, 1)
+    assert.match(view('InlineError').text, /找回原会话/)
+    box().onSend()
+    reads[1].resolve(repo)
+    await tick()
+    assert.equal(creates.length, 1)
+    assert.equal(recoveries[0].requestId, creates[0].requestId)
+    recoveries[0].resolve({ sessionId: 'original' })
+    await tick()
+    const task = peekPendingTask(host.id, 'original')
+    assert.equal(task.target.client, client)
+    assert.deepEqual(task.runtime, { providerId: 'mine', modelId: 'model' })
+    assert.deepEqual(task.attachments, [file])
+    assert.equal(navigation.length, 1)
     page.dispose()
   `)
 })
@@ -1020,6 +1079,7 @@ test('a late rejection after refocus cannot clear the receipt or authorize a rep
     page.render()
     focused = true
     page.render()
+    await tick()
     const retry = box().onSend
     retry()
     retry()
@@ -1138,6 +1198,7 @@ test.each([404, 405, 409, 0])('failed recovery (%i) requires a fresh explicit de
     box()
     stale.onConfirm()
     assert.equal(reads.length, 3)
+    await tick()
     const current = await fail()
     cancelled.onConfirm()
     const confirm = find(ConfirmSheet(current), 'Button', current.confirmTitle).props.onPress
@@ -1434,6 +1495,222 @@ test('returning to the phone restores the draft project until the task is create
     assert.equal(find(next.render(), 'FieldRow').props.value, '')
     assert.equal(find(next.render(), ChatComposer).props.draft, '')
     next.dispose()
+  `)
+})
+
+test.each(['@phone', 'desk'])('new task waits for model ownership before creating on %s', host => {
+  phoneScreen('route.host = ' + JSON.stringify(host) + '\n' + `
+    let finish
+    route.readModel = () => new Promise(resolve => { finish = resolve })
+  ` + setup + `
+    const send = box().onSend
+    send()
+    send()
+    reads[0]?.resolve(repo)
+    await tick()
+    assert.equal(creates.length, 0)
+    assert.deepEqual(authChecks, [])
+    assert.equal(reads.length, 0)
+    finish({ providerId: 'elsewhere', model: { id: 'other' } })
+    await tick()
+    assert.match(view('InlineError').text, /服务商已切换/)
+    assert.equal(box().draft, 'start')
+    assert.equal(box().disabled, false)
+    send()
+    await tick()
+    assert.equal(reads.length, 0)
+    assert.equal(creates.length, 0)
+    assert.deepEqual(navigation, [])
+    page.dispose()
+  `)
+})
+
+test('new task waits for model ownership without queuing a first send or trusting generic auth', () => {
+  phoneScreen(`
+    route.host = '@phone'
+    route.missing = true
+    let finish
+    route.readModel = () => new Promise(resolve => { finish = resolve })
+  ` + setup + `
+    box().onSend()
+    await tick()
+    assert.deepEqual(navigation, [])
+    assert.equal(box().disabled, false)
+    box().onDraft('updated')
+    finish({ model: { id: 'fallback' } })
+    await tick()
+    configured = true
+    box().onSend()
+    await tick()
+    assert.equal(creates.length, 0)
+    assert.equal(box().draft, 'updated')
+    client = connection()
+    box()
+    box().onSend()
+    finish({ model: { id: 'confirmed' }, providerId: 'mine' })
+    await tick()
+    assert.equal(creates.length, 0)
+    box().onSend()
+    await tick()
+    assert.equal(creates.length, 1)
+    creates[0].resolve({ sessionId: 'ready' })
+    await tick()
+    assert.equal(peekPendingTask('@phone', 'ready').runtime.modelId, 'confirmed')
+    page.dispose()
+  `)
+})
+
+test.each([
+  { reply: { providerId: 'mine', model: { id: 'local:7b', context: '1m' }, selectedModelId: 'local:7b:1m' }, expected: 'local:7b:1m' },
+  { reply: { model: { id: 'model', context: '1m' } }, expected: 'model' },
+])('new task hands off the exact default model without inferring a suffix from capacity %j', ({ reply, expected }) => {
+  phoneScreen(`
+    route.host = '@phone'
+    route.readModel = async () => (${JSON.stringify(reply)})
+  ` + setup + `
+    box().onSend()
+    await tick()
+    assert.equal(creates.length, 1)
+    creates[0].resolve({ sessionId: 'fresh' })
+    await tick()
+    assert.equal(peekPendingTask('@phone', 'fresh').runtime.modelId, ${JSON.stringify(expected)})
+    page.dispose()
+  `)
+})
+
+test('new task scopes an explicit model and delayed defaults to the current connection', () => {
+  phoneScreen(`
+    route.host = '@phone'
+    const models = []
+    route.readModel = signal => new Promise((resolve, reject) => models.push({ signal, resolve, reject }))
+  ` + setup + `
+    const oldSheet = view(RunSheet)
+    oldSheet.onRuntime({ providerId: 'old', modelId: 'explicit' })
+    models[0].reject(new ApiError('服务商已切换', 409))
+    await tick()
+    assert.equal(box().runtime.modelId, 'explicit')
+    assert.equal(view('InlineError').text, '')
+    client = connection()
+    box()
+    assert.equal(models[0].signal.aborted, true)
+    oldSheet.onRuntime({ providerId: 'old', modelId: 'late' })
+    assert.equal(box().runtime, undefined)
+    models[1].resolve({ providerId: 'mine', model: { id: 'current' } })
+    await tick()
+    box().onSend()
+    await tick()
+    assert.deepEqual(authChecks, ['/api/providers/auth-status?providerId=mine'])
+    assert.equal(creates.length, 1)
+    creates[0].resolve({ sessionId: 'fresh' })
+    await tick()
+    assert.deepEqual(peekPendingTask('@phone', 'fresh').runtime, { providerId: 'mine', modelId: 'current' })
+    page.dispose()
+  `)
+})
+
+test('refocusing the same connection keeps the chosen model and revokes earlier model and send callbacks', () => {
+  phoneScreen(twoPages + `
+    box().onDraft('start')
+    const oldSend = box().onSend
+    const oldSheet = view(RunSheet)
+    oldSheet.onRuntime({ providerId: 'mine', modelId: 'chosen' })
+    oldSend()
+    assert.equal(reads.length, 0)
+    focused = false
+    page.render()
+    focused = true
+    page.render()
+    oldSheet.onRuntime({ providerId: 'mine', modelId: 'late' })
+    await tick()
+    assert.equal(box().runtime.modelId, 'chosen')
+    box().onSend()
+    reads[0].resolve(repo)
+    await tick()
+    creates[0].resolve({ sessionId: 'fresh' })
+    await tick()
+    assert.deepEqual(peekPendingTask(host.id, 'fresh').runtime, { providerId: 'mine', modelId: 'chosen' })
+    page.dispose()
+  `)
+})
+
+test('a model retry belongs to its failed read and cannot replace a newer connection or selection', () => {
+  phoneScreen(`
+    route.host = '@phone'
+    const models = []
+    route.readModel = signal => new Promise((resolve, reject) => models.push({ signal, resolve, reject }))
+  ` + setup + `
+    models[0].reject(new Error('offline'))
+    await tick()
+    const stale = find(page.render(), 'TextButton', '重新读取默认模型').props.onPress
+    client = connection()
+    box()
+    stale()
+    box()
+    assert.equal(models.length, 2)
+    assert.equal(models[1].signal.aborted, false)
+    models[1].reject(new Error('offline again'))
+    await tick()
+    const retry = find(page.render(), 'TextButton', '重新读取默认模型').props.onPress
+    retry()
+    retry()
+    box()
+    assert.equal(models.length, 3)
+    box().onSend()
+    assert.equal(creates.length, 0)
+    view(RunSheet).onRuntime({ providerId: 'mine', modelId: 'manual' })
+    models[2].resolve({ providerId: 'mine', model: { id: 'late' } })
+    await tick()
+    retry()
+    assert.equal(box().runtime.modelId, 'manual')
+    assert.equal(models.length, 3)
+    assert.equal(view('InlineError').text, '')
+    assert.equal(box().draft, 'start')
+    page.dispose()
+  `)
+})
+
+test('new task keeps an offline model read editable and accepts a subsequent explicit selection', () => {
+  phoneScreen(`
+    route.host = '@phone'
+    route.readModel = () => Promise.reject(new Error('offline'))
+  ` + setup + `
+    box().onSend()
+    await tick()
+    assert.equal(creates.length, 0)
+    assert.equal(box().disabled, false)
+    assert.match(view('InlineError').text, /offline/)
+    box().onDraft('edited')
+    view(RunSheet).onRuntime({ providerId: 'mine', modelId: 'manual' })
+    box().onSend()
+    await tick()
+    assert.equal(creates.length, 1)
+    creates[0].resolve({ sessionId: 'fresh' })
+    await tick()
+    const task = peekPendingTask('@phone', 'fresh')
+    assert.equal(task.runtime.modelId, 'manual')
+    assert.equal(task.content, 'edited')
+    page.dispose()
+  `)
+})
+
+test('a new task keeps the draft until a conflicting model provider has been resolved', () => {
+  phoneScreen("route.host = '@phone'; route.currentProvider = 'elsewhere'\n" + setup + `
+    assert.match(view('InlineError').text, /服务商已切换/)
+    assert.equal(box().runtime, undefined)
+    assert.equal(box().disabled, false)
+    box().onSend()
+    await tick()
+    assert.equal(view(RunSheet).visible, true)
+    assert.equal(creates.length, 0)
+    assert.equal(box().draft, 'start')
+    view(RunSheet).onRuntime({ providerId: 'mine', modelId: 'explicit' })
+    box().onSend()
+    await tick()
+    assert.equal(creates.length, 1)
+    creates[0].resolve({ sessionId: 'mine' })
+    await tick()
+    assert.equal(peekPendingTask('@phone', 'mine').runtime.modelId, 'explicit')
+    page.dispose()
   `)
 })
 
