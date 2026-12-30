@@ -779,6 +779,57 @@ describe('remote H5 auth and CORS integration', () => {
     }
   })
 
+  test('session creation receipts are confined to the H5 authorization that created them', async () => {
+    const token = await enableH5Access({ allowedOrigins: [PHONE_ORIGIN] })
+    const requestId = crypto.randomUUID()
+    const post = (id: string, recover = false) => fetch(baseUrl + '/api/sessions' + (recover ? '/recover-create' : ''), {
+      method: 'POST', headers: { Origin: PHONE_ORIGIN, Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ requestId: id, workDir: tmpDir }),
+    })
+    const first = await post(requestId)
+    expect(first.status).toBe(201)
+    const recovered = await post(requestId, true)
+    expect(recovered.status).toBe(200)
+    expect(await recovered.json()).toEqual(await first.json())
+
+    const access = new H5AccessService()
+    await access.disable()
+    expect((await access.enable()).token).toBe(token)
+    expect((await post(requestId, true)).status).toBe(409)
+    expect((await post(requestId)).status).toBe(409)
+    expect((await post(crypto.randomUUID())).status).toBe(201)
+  })
+
+  test('withholds a committed H5 session creation when access changes before delivery', async () => {
+    const token = await enableH5Access({ allowedOrigins: [PHONE_ORIGIN] })
+    const input = { requestId: crypto.randomUUID(), workDir: tmpDir }
+    const post = (route: string) => fetch(baseUrl + route, {
+      method: 'POST', headers: { Origin: PHONE_ORIGIN, Authorization: `Bearer ${token}` },
+      body: JSON.stringify(input),
+    })
+    const router = await import('../router.js')
+    const handle = router.handleApiRequest
+    let committed: string | undefined
+    const delivery = spyOn(router, 'handleApiRequest').mockImplementationOnce(async (request, url, context) => {
+      const response = await handle(request, url, context)
+      committed = (await response.clone().json() as { sessionId: string }).sessionId
+      const access = new H5AccessService()
+      await access.disable()
+      await access.enable()
+      return response
+    })
+    try {
+      const response = await post('/api//sessions/')
+      expect(committed).toBeString()
+      expect(response.status).toBe(401)
+      expect(await response.json()).not.toHaveProperty('sessionId')
+      expect(await sessionService.findSessionFile(committed!)).not.toBeNull()
+      expect((await post('/api/sessions/recover-create')).status).toBe(409)
+    } finally {
+      delivery.mockRestore()
+    }
+  })
+
   test('keeps a project placeholder when its H5 authorization changes during cleanup', async () => {
     await restartRemoteServer()
     const token = await enableH5Access({ allowedOrigins: [PHONE_ORIGIN] })
