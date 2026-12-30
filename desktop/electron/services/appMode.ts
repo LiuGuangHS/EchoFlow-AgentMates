@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import process from 'node:process'
@@ -6,6 +5,8 @@ import type { AppModeConfig, AppModeSetInput } from '../../src/lib/desktopHost/t
 import { getDefaultEchoFlowConfigDir, resolveStorageBinding } from '../../../src/utils/echoFlowConfigRoot'
 import { hasExternalDesktopStorageControls } from './desktopStorageProvenance'
 import { deleteEnvWithLegacy } from '../../../src/shared/brandCompatibility'
+import { decodeJsonText, parseStoredJson, stringifyJsonUpdate, stripBOM } from '../../../src/utils/jsonRead'
+import { readPreferenceFile, replacePreferenceFile } from './localePreference'
 
 const APP_MODE_FILE = 'app-mode.json'
 
@@ -13,48 +14,35 @@ export type AppModeAppLike = {
   getPath(name: 'exe' | 'home' | 'userData'): string
 }
 
-type PersistedAppModeConfig = {
-  mode?: string
-  portable_dir?: string | null
-}
-
 export function systemClaudeConfigDir(app: AppModeAppLike, env: NodeJS.ProcessEnv = process.env): string {
   return getDefaultEchoFlowConfigDir({ env, homeDir: app.getPath('home') })
 }
 
-export function parseLegacyPortableSelection(app: AppModeAppLike, bytes: string): string | null {
-  const parsed: unknown = JSON.parse(bytes)
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !('mode' in parsed) || typeof parsed.mode !== 'string') {
+function parseAppMode(bytes: string | Uint8Array) {
+  const parsed = parseStoredJson(typeof bytes === 'string' ? stripBOM(bytes) : decodeJsonText(bytes))
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || 'version' in parsed || 'schemaVersion' in parsed ||
+    !('mode' in parsed) || typeof parsed.mode !== 'string') {
     throw new Error('Invalid legacy portable storage selection')
   }
   const mode = parsed.mode.toLowerCase()
-  if (mode === 'default') return null
   const directory = 'portable_dir' in parsed && typeof parsed.portable_dir === 'string' ? parsed.portable_dir.trim() : ''
-  if (mode !== 'portable' || !path.isAbsolute(directory)) throw new Error('Invalid legacy portable storage selection')
-  return normalizedCustomDir(app, directory)
+  if (mode !== 'default' && (mode !== 'portable' || !path.isAbsolute(directory) || directory.includes('\0'))) {
+    throw new Error('Invalid legacy portable storage selection')
+  }
+  return { parsed, directory: mode === 'default' ? null : directory }
 }
 
-function writeAppModeConfig(configDir: string, config: PersistedAppModeConfig): void {
-  fs.mkdirSync(configDir, { recursive: true })
+export function parseLegacyPortableSelection(app: AppModeAppLike, bytes: string | Uint8Array): string | null {
+  const { directory } = parseAppMode(bytes)
+  return directory === null ? null : normalizedCustomDir(app, directory)
+}
+
+function writeAppModeConfig(configDir: string, config: { mode: string; portable_dir: string | null }): void {
   const target = path.join(configDir, APP_MODE_FILE)
-  const temporary = path.join(configDir, `.${APP_MODE_FILE}.${randomUUID()}.tmp`)
-  let previous: Record<string, unknown> = {}
-  try {
-    const parsed: unknown = JSON.parse(fs.readFileSync(target, 'utf8'))
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) previous = parsed as Record<string, unknown>
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-  }
-  try {
-    const descriptor = fs.openSync(temporary, 'wx', 0o600)
-    try {
-      fs.writeFileSync(descriptor, JSON.stringify({ ...previous, ...config }, null, 2))
-      fs.fsyncSync(descriptor)
-    } finally { fs.closeSync(descriptor) }
-    fs.renameSync(temporary, target)
-  } finally {
-    fs.rmSync(temporary, { force: true })
-  }
+  const original = readPreferenceFile(target)
+  const previous = original && parseAppMode(original.bytes).parsed
+  const updated = stringifyJsonUpdate({ ...previous, ...config }, original?.bytes)
+  replacePreferenceFile(target, original, updated, { flush: true })
 }
 
 function resolveWithExistingAncestor(inputPath: string): string {
@@ -108,13 +96,8 @@ export function determineStartupPortableDir(
 ): string | null {
   if (env.CLAUDE_CONFIG_DIR) return null
 
-  let bytes: string
-  try { bytes = fs.readFileSync(path.join(app.getPath('userData'), APP_MODE_FILE), 'utf8') }
-  catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
-    throw error
-  }
-  return parseLegacyPortableSelection(app, bytes)
+  const file = readPreferenceFile(path.join(app.getPath('userData'), APP_MODE_FILE))
+  return file ? parseLegacyPortableSelection(app, file.bytes) : null
 }
 
 export function applyStartupPortableMode(

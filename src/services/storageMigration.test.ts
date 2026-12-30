@@ -1,11 +1,12 @@
 import { afterEach, describe, expect, test } from 'bun:test'
+import type { NonSharedBuffer } from 'node:buffer'
 import * as fs from 'node:fs/promises'
 import path from 'node:path'
 import os from 'node:os'
 import { createHash } from 'node:crypto'
 import { buildEchoFlowOwnershipMarker, resolveStorageBinding } from '../utils/echoFlowConfigRoot'
 import { PRODUCT_IDENTITY } from '../utils/productIdentity.generated'
-import { executeStorageMigration, recoverStorageMigration, completeStorageMigration, acquireStorageWriter, prepareStorageMigration, readStorageMigrationStatus, selectStartupStorage, storageLocationFile, type StorageMigrationHooks } from './storageMigration'
+import { executeStorageMigration, recoverStorageMigration, completeStorageMigration, acquireStorageWriter, prepareStorageMigration, readStorageMigrationStatus, regularIdentity, selectStartupStorage, storageLocationFile, type StorageMigrationHooks } from './storageMigration'
 import { upgradePersistentStorageValue } from '../server/services/persistentStorageMigrations'
 import { createSandboxedTestEnvironment } from '../../scripts/pr/test-environment'
 
@@ -194,7 +195,309 @@ test('ready recovery can reap a stopped barrier while ordinary writer admission 
   } finally { await writer.release() }
 })
 
+describe('cold JSON migration', () => {
+  const relocations = 'storage-relocations.json'
+  const archive = 'session-archives.json'
+  const marker = 'session-archives.legacy-jsonl-migration.json'
+  const devices = 'public-access-devices.json'
+  const oldMapping = '{"version":1,"previousRoots":[],"mappings":{"vendor":true}}'
+
+  test.each(['source', 'target', 'damaged target'])('blocks relocation loss before publishing other files: %s', async side => {
+    const f = await fixture()
+    const source = await f.owned('old', { 'sentinel': 'unpublished' })
+    await f.owned('current', {})
+    const directory = side === 'source' ? path.join(source.directory, 'cc-haha') : f.binding.internalDir
+    const raw = Buffer.from(side === 'damaged target' ? '{"version":1,"previousRoots":[],"extra":"\xff"}' : oldMapping, 'latin1')
+    await fs.mkdir(directory, { recursive: true })
+    await fs.writeFile(path.join(directory, relocations), raw)
+    const result = await executeStorageMigration({ binding: f.binding, sources: [source], hooks: f.hooks })
+    expect(result.state).toBe('blocked')
+    expect(await fs.readFile(path.join(directory, relocations))).toEqual(raw)
+    expect(await fs.exists(path.join(f.binding.root, 'sentinel'))).toBe(false)
+    expect(await fs.readFile(path.join(source.directory, 'sentinel'), 'utf8')).toBe('unpublished')
+  })
+
+  test.each([archive, marker])('refuses a lossy archive merge of %s', async name => {
+    const f = await fixture()
+    const from = '{"schemaVersion":0,"sessions":{"old":{"archived":true}},"source":"\xff"}'
+    const into = '{"schemaVersion":1,"archiveStateRequired":true,"target":"\xff"}'
+    const source = await f.owned('old', {
+      [path.join('cc-haha', archive)]: from,
+      [path.join('cc-haha', marker)]: '{"schemaVersion":1,"archiveStateRequired":true}',
+    })
+    await f.owned('current', {
+      [path.join('echoflow-code', archive)]: '{"schemaVersion":1,"sessions":{"current":{"archived":false}}}',
+      [path.join('echoflow-code', marker)]: into,
+    })
+    const file = name === archive ? path.join(source.directory, 'cc-haha', name) : path.join(f.binding.internalDir, name)
+    const bytes = Buffer.from(name === archive ? from : into, 'latin1')
+    await fs.writeFile(file, bytes)
+    const result = await executeStorageMigration({ binding: f.binding, sources: [source], hooks: f.hooks })
+    expect(result.state).toBe('blocked')
+    expect(await fs.readFile(file)).toEqual(bytes)
+    expect(await fs.exists(path.join(source.directory, 'app.json'))).toBe(true)
+  })
+
+  test.each([archive, marker, relocations, devices])('rechecks old pending originals for %s before acceptance', async name => {
+    const f = await fixture()
+    const relative = path.join('cc-haha', name)
+    const inputs: Record<string, string> = {
+      [archive]: '{"sessions":{"old":{"archived":true}},"ext":"\uFFFD"}',
+      [marker]: '{"schemaVersion":1,"archiveStateRequired":false,"ext":"\uFFFD"}',
+      [relocations]: '{"version":1,"previousRoots":[]}',
+      [devices]: '{"version":1,"devices":[]}',
+    }
+    const source = await f.owned('old', { [relative]: inputs[name]! })
+    await f.owned('current', {
+      'echoflow-code/session-archives.json': '{"sessions":{"current":{"archived":false}}}',
+      'echoflow-code/session-archives.legacy-jsonl-migration.json': '{"schemaVersion":1,"archiveStateRequired":true,"ext":"\uFFFD"}',
+      'echoflow-code/storage-relocations.json': inputs[relocations]!,
+    })
+    const result = await executeStorageMigration({ binding: f.binding, sources: [source], hooks: f.hooks })
+    expect(result.state, result.issues.join()).toBe('validation-required')
+    const transaction = path.join(f.binding.internalDir, 'migrations', result.id!)
+    const receipt = path.join(transaction, 'journal.json')
+    const journal = JSON.parse(await fs.readFile(receipt, 'utf8'))
+    const entry = journal.entries.find((item: { relative: string }) => item.relative === relative)
+    // Recreate an older writer's matching receipt and the exact bytes it accepted.
+    const previous = name === relocations || name === marker
+    const retained = previous ? path.join(transaction, 'target-before', entry.destination) : path.join(transaction, 'sources/0', relative)
+    let raw: NonSharedBuffer
+    if (name === relocations) raw = Buffer.from(oldMapping)
+    else if (name === devices) raw = Buffer.from('{"version":1,"devices":[{}]}')
+    else raw = Buffer.from((await fs.readFile(retained, 'utf8')).replace('\uFFFD', '\xff'), 'latin1')
+    await fs.writeFile(retained, raw)
+    if (previous) {
+      const baseline = name === relocations ? journal.relocation.baseline : entry.baseline
+      baseline.digest = createHash('sha256').update(raw).digest('hex')
+      baseline.size = raw.length
+      if (name === relocations) entry.baseline = baseline
+    } else {
+      const original = path.join(source.directory, relative)
+      await fs.writeFile(original, raw)
+      entry.original = await regularIdentity(original)
+      if (name === devices) {
+        const published = path.join(f.binding.root, entry.destination)
+        await fs.writeFile(published, raw)
+        entry.published = await regularIdentity(published)
+        entry.publicationIntent = entry.published
+        entry.stagedDigest = entry.published.digest
+      }
+    }
+    await fs.writeFile(receipt, JSON.stringify(journal))
+    expect((await recoverStorageMigration(f.binding, f.hooks)).state).toBe('blocked')
+    expect((await completeStorageMigration(f.binding, result.id!, f.hooks)).state).toBe('blocked')
+    journal.phase = 'publishing'
+    journal.state = 'blocked'
+    await fs.writeFile(receipt, JSON.stringify(journal))
+    expect((await recoverStorageMigration(f.binding, f.hooks)).state).toBe('blocked')
+    expect(await fs.readFile(retained)).toEqual(raw)
+    expect(await fs.exists(path.join(source.directory, relative))).toBe(true)
+  })
+
+  test.each(['damaged', 'replaced', 'cleanup'])('preserves a %s active journal and the unretired source', async kind => {
+    const f = await fixture()
+    const source = await f.owned('old', { sentinel: 'original' })
+    const result = await executeStorageMigration({ binding: f.binding, sources: [source], hooks: f.hooks })
+    expect(result.state).toBe('validation-required')
+    const receipt = path.join(f.binding.internalDir, 'migrations', result.id!, 'journal.json')
+    const journal = JSON.parse(await fs.readFile(receipt, 'utf8'))
+    const bytes = kind === 'damaged'
+      ? Buffer.from(JSON.stringify({ ...journal, extension: '\xff' }), 'latin1')
+      : Buffer.from(JSON.stringify({ ...journal, version: 99, extension: 'another writer' }))
+    if (kind === 'damaged') await fs.writeFile(receipt, bytes)
+    const hooks = { ...f.hooks, assertQuiescent: async () => {
+      const current = JSON.parse(await fs.readFile(receipt, 'utf8'))
+      if (kind === 'replaced' || (kind === 'cleanup' && current.phase === 'accepted')) await fs.writeFile(receipt, bytes)
+    } }
+    const completed = await completeStorageMigration(f.binding, result.id!, hooks)
+    expect(completed.state).toBe('blocked')
+    expect(await fs.readFile(receipt)).toEqual(bytes)
+    expect(await fs.readFile(path.join(source.directory, 'sentinel'), 'utf8')).toBe('original')
+  })
+
+  test.each(['new contents', 'same bytes'])('does not transfer startup validation to a replaced pending journal with %s', async kind => {
+    const f = await fixture()
+    const source = await f.owned('old', { sentinel: 'original' })
+    const result = await executeStorageMigration({ binding: f.binding, sources: [source], hooks: f.hooks })
+    expect(result.state).toBe('validation-required')
+    const receipt = path.join(f.binding.internalDir, 'migrations', result.id!, 'journal.json')
+    const current = await fs.readFile(receipt, 'utf8')
+    const newer = kind === 'same bytes' ? current : JSON.stringify({ ...JSON.parse(current), extension: 'newer' })
+    const completed = await completeStorageMigration(f.binding, result.id!, f.hooks, async () => {
+      if (kind === 'same bytes') {
+        await fs.writeFile(receipt + '.other', newer, { mode: 0o600 })
+        await fs.rename(receipt + '.other', receipt)
+      } else await fs.writeFile(receipt, newer)
+    })
+    expect(completed.state).toBe('blocked')
+    expect(await fs.readFile(receipt, 'utf8')).toBe(newer)
+    expect(await fs.readFile(path.join(source.directory, 'sentinel'), 'utf8')).toBe('original')
+  })
+
+  test('a failed copy cannot rewrite a newer journal when recording the error', async () => {
+    const f = await fixture()
+    const source = await f.owned('old', { sentinel: 'original' })
+    const replacement = '{"version":99,"future":true}'
+    const hooks = { ...f.hooks, prepareResources: async (transaction: string) => {
+      await fs.writeFile(path.join(transaction, 'journal.json'), replacement)
+      throw new Error('interrupted')
+    } }
+    const result = await executeStorageMigration({ binding: f.binding, sources: [source], hooks })
+    expect(result.state).toBe('blocked')
+    expect(await fs.readFile(path.join(f.binding.internalDir, 'migrations', result.id!, 'journal.json'), 'utf8')).toBe(replacement)
+    expect(await fs.exists(path.join(f.binding.root, 'sentinel'))).toBe(false)
+  })
+
+  test('imports a BOM-marked legacy relocation record using its original bytes', async () => {
+    const f = await fixture()
+    const raw = '\uFEFF{"version":1,"previousRoots":[],"legacy":"旧\uFFFD"}\r\n'
+    const source = await f.owned('old', { 'cc-haha/storage-relocations.json': raw })
+    const result = await executeStorageMigration({ binding: f.binding, sources: [source], hooks: f.hooks })
+    expect(result.state, result.issues.join()).toBe('validation-required')
+    expect((await completeStorageMigration(f.binding, result.id!, f.hooks)).state).toBe('ready')
+    const transaction = path.join(f.binding.internalDir, 'migrations', result.id!)
+    expect(await fs.readFile(path.join(transaction, 'sources/0/cc-haha', relocations))).toEqual(Buffer.from(raw))
+    expect(JSON.parse(await fs.readFile(path.join(f.binding.internalDir, relocations), 'utf8'))).toMatchObject({
+      version: 2, legacy: '旧\uFFFD', previousRoots: [source.directory],
+    })
+  })
+
+  test('rechecks a BOM-only source edit before accepting pending archive, device and relocation data', async () => {
+    const f = await fixture()
+    const records = {
+      'cc-haha/session-archives.json': '{"sessions":{}}',
+      'cc-haha/public-access-devices.json': '{"version":1,"devices":[]}',
+      'cc-haha/storage-relocations.json': '{"version":1,"previousRoots":[]}',
+    }
+    const source = await f.owned('old', records)
+    const result = await executeStorageMigration({ binding: f.binding, sources: [source], hooks: f.hooks })
+    expect(result.state, result.issues.join()).toBe('validation-required')
+    for (const [relative, raw] of Object.entries(records)) {
+      const file = path.join(source.directory, relative)
+      await fs.writeFile(file, '\uFEFF' + raw)
+      expect((await completeStorageMigration(f.binding, result.id!, f.hooks)).state).toBe('blocked')
+      expect(await fs.readFile(file)).toEqual(Buffer.from('\uFEFF' + raw))
+      expect(await fs.exists(path.join(source.directory, 'app.json'))).toBe(true)
+      await fs.writeFile(file, raw)
+    }
+    expect((await completeStorageMigration(f.binding, result.id!, f.hooks)).state).toBe('ready')
+  })
+
+  test('accepts BOM and literal replacement characters in archives, mappings and an active journal', async () => {
+    const f = await fixture()
+    const original = '\uFEFF{"sessions":{"old":{"archived":true}},"extension":"旧\uFFFD"}\r\n'
+    const from = '\uFEFF{"version":1,"previousRoots":[],"extension":"旧\uFFFD"}'
+    const source = await f.owned('old', { 'cc-haha/session-archives.json': original })
+    await f.owned('current', { 'echoflow-code/storage-relocations.json': from })
+    const result = await executeStorageMigration({ binding: f.binding, sources: [source], hooks: f.hooks })
+    expect(result.state, result.issues.join()).toBe('validation-required')
+    const transaction = path.join(f.binding.internalDir, 'migrations', result.id!)
+    const receipt = path.join(transaction, 'journal.json')
+    const journal = JSON.parse(await fs.readFile(receipt, 'utf8'))
+    await fs.writeFile(receipt, '\uFEFF' + JSON.stringify({ ...journal, extension: '旧\uFFFD' }))
+    expect((await completeStorageMigration(f.binding, result.id!, f.hooks)).state).toBe('ready')
+    expect(JSON.parse(await fs.readFile(receipt, 'utf8')).extension).toBe('旧\uFFFD')
+    expect(await fs.readFile(path.join(f.binding.internalDir, archive))).toEqual(Buffer.from(original))
+    expect(await fs.readFile(path.join(transaction, 'target-before/echoflow-code', relocations))).toEqual(Buffer.from(from))
+    expect(JSON.parse(await fs.readFile(path.join(f.binding.internalDir, relocations), 'utf8')).extension).toBe('旧\uFFFD')
+    expect((await recoverStorageMigration(f.binding, f.hooks)).state).toBe('ready')
+  })
+})
+
 describe('single-root storage transaction', () => {
+  test.each(['source', 'target'])('cold app.json refuses damaged UTF-8 at the %s before claiming either marker', async side => {
+    const f = await fixture()
+    const source = await f.owned('old', {})
+    await f.owned('current', {})
+    const file = path.join(side === 'source' ? source.directory : f.binding.root, 'app.json')
+    const bytes = Buffer.from(JSON.stringify({ ...buildEchoFlowOwnershipMarker(), extra: '\xff' }), 'latin1')
+    await fs.writeFile(file, bytes)
+    const result = await executeStorageMigration({ binding: f.binding, sources: [source], hooks: f.hooks })
+    expect(result.state).toBe('blocked')
+    expect(result.id).toBeUndefined()
+    expect(await fs.readFile(file)).toEqual(bytes)
+    expect(await fs.readdir(source.directory)).toEqual(['app.json'])
+  })
+
+  test('cold app.json resumes a BOM-marked Local upgrade with both original byte sequences intact', async () => {
+    const f = await fixture()
+    const previous = '\uFEFF' + JSON.stringify({
+      owner: PRODUCT_IDENTITY.storageName, appId: 'com.echoflow.code.desktop', schemaVersion: 1, previous: '旧\uFFFD',
+    }) + '\r\n'
+    const current = '\uFEFF' + JSON.stringify({ ...buildEchoFlowOwnershipMarker(), current: true }) + '\n'
+    const source = await f.owned(path.join('Local', PRODUCT_IDENTITY.storageName), { 'app.json': previous })
+    await f.owned('current', { 'app.json': current })
+    const saved = process.env.LOCALAPPDATA
+    process.env.LOCALAPPDATA = path.dirname(source.directory)
+    try {
+      const hooks = { ...f.hooks, prepareResources: async () => { throw new Error('stop before publication') } }
+      const pending = await executeStorageMigration({ binding: f.binding, sources: [source], hooks })
+      expect(pending.issues).toEqual(['stop before publication'])
+      const target = path.join(f.binding.root, 'app.json')
+      expect(await fs.readFile(target)).toEqual(Buffer.from(current))
+      const resumed = await recoverStorageMigration(f.binding, f.hooks)
+      expect(resumed.state, resumed.issues.join()).toBe('validation-required')
+      expect(await fs.readFile(path.join(source.directory, 'app.json'))).toEqual(Buffer.from(previous))
+      expect((await completeStorageMigration(f.binding, pending.id!, f.hooks)).state).toBe('ready')
+      const transaction = path.join(f.binding.internalDir, 'migrations', pending.id!)
+      expect(await fs.readFile(path.join(transaction, 'sources/0/app.json'))).toEqual(Buffer.from(previous))
+      expect(await fs.readFile(path.join(transaction, 'target-before/app.json'))).toEqual(Buffer.from(current))
+      expect(JSON.parse(await fs.readFile(target, 'utf8'))).toEqual({ ...buildEchoFlowOwnershipMarker(), current: true, previous: '旧\uFFFD' })
+    } finally {
+      if (saved === undefined) delete process.env.LOCALAPPDATA
+      else process.env.LOCALAPPDATA = saved
+    }
+  })
+
+  test('cold app.json keeps current bytes when the incoming marker adds no fields', async () => {
+    const f = await fixture()
+    const source = await f.owned('old', {})
+    const original = '\uFEFF' + JSON.stringify({ ...buildEchoFlowOwnershipMarker(), current: true }) + '\r\n'
+    await f.owned('current', { 'app.json': original })
+    const result = await executeStorageMigration({ binding: f.binding, sources: [source], hooks: f.hooks })
+    expect(result.state, result.issues.join()).toBe('validation-required')
+    expect((await completeStorageMigration(f.binding, result.id!, f.hooks)).state).toBe('ready')
+    expect(await fs.readFile(path.join(f.binding.root, 'app.json'))).toEqual(Buffer.from(original))
+  })
+
+  test('old app.json pending merge cannot retire a damaged target preimage as a genuine replacement character', async () => {
+    const f = await fixture()
+    const marker = buildEchoFlowOwnershipMarker()
+    const source = await f.owned('old', { 'app.json': JSON.stringify({ ...marker, fromSource: true }) })
+    const current = JSON.stringify({ ...marker, fromTarget: '\uFFFD' })
+    await f.owned('current', { 'app.json': current })
+    const result = await executeStorageMigration({ binding: f.binding, sources: [source], hooks: f.hooks })
+    expect(result.state).toBe('validation-required')
+    const transaction = path.join(f.binding.internalDir, 'migrations', result.id!)
+    const receipt = path.join(transaction, 'journal.json')
+    const journal = JSON.parse(await fs.readFile(receipt, 'utf8'))
+    const baseline = journal.entries.find((entry: { destination: string }) => entry.destination === 'app.json').baseline
+    // An older reader merged these bytes into exactly the same published JSON.
+    const raw = Buffer.from(JSON.stringify({ ...marker, fromTarget: '\xff' }), 'latin1')
+    expect(raw.toString('utf8')).toBe(current)
+    const retained = path.join(transaction, 'target-before/app.json')
+    await fs.writeFile(retained, raw)
+    baseline.size = raw.length
+    baseline.digest = createHash('sha256').update(raw).digest('hex')
+    await fs.writeFile(receipt, JSON.stringify(journal))
+    expect((await recoverStorageMigration(f.binding, f.hooks)).state).toBe('blocked')
+    expect((await completeStorageMigration(f.binding, result.id!, f.hooks)).state).toBe('blocked')
+    expect(await fs.readFile(retained)).toEqual(raw)
+    expect(await fs.exists(path.join(source.directory, 'app.json'))).toBe(true)
+  })
+
+  test('owned desktop preferences reject an unsupported active format before copying the profile', async () => {
+    const f = await fixture()
+    const raw = '{"version":2,"bash_path":null,"extension":"retained"}'
+    const source = await f.owned('old', { 'terminal-config.json': raw })
+    const result = await executeStorageMigration({ binding: f.binding, sources: [source], hooks: f.hooks })
+    expect(result.state).toBe('blocked')
+    expect(result.id).toBeUndefined()
+    expect(await fs.readFile(path.join(source.directory, 'terminal-config.json'), 'utf8')).toBe(raw)
+    expect(await fs.exists(path.join(f.binding.root, 'terminal-config.json'))).toBe(false)
+  })
+
   test.each([false, true])('merges the previous Local identity while protecting unknown fields (conflict: %s)', async conflict => {
     const f = await fixture()
     const previous = JSON.stringify({ owner: PRODUCT_IDENTITY.storageName, appId: 'com.echoflow.code.desktop', schemaVersion: 1, extra: { fromSource: 1 } })
@@ -481,6 +784,61 @@ describe('single-root storage transaction', () => {
     expect(await fs.exists(path.join(f.binding.root, 'Local Storage/leveldb/000002.ldb'))).toBe(false)
   })
 
+  test('precise storage metadata survives both sides of a cold merge and legacy task conversion', async () => {
+    const f = await fixture()
+    f.hooks.upgradeJson = upgradePersistentStorageValue
+    await f.owned('current', { 'echoflow-code/settings.json': '{"targetId":9007199254740993,"ratio":1.0000000000000001}' })
+    const source = await f.owned('old', {
+      'cc-haha/settings.json': '{"sourceId":9007199254740995}',
+      'scheduled_tasks.json': '{"tasks":[{"id":"fixture","extensionId":9007199254740997}]}',
+    })
+    const result = await executeStorageMigration({ binding: f.binding, sources: [source], hooks: f.hooks })
+    expect(result.state, result.issues.join('\n')).toBe('validation-required')
+    const settings = await fs.readFile(path.join(f.binding.internalDir, 'settings.json'), 'utf8')
+    expect(settings).toContain('9007199254740993')
+    expect(settings).toContain('1.0000000000000001')
+    expect(settings).toContain('9007199254740995')
+    expect(await fs.readFile(path.join(f.binding.root, 'scheduled_tasks.json'), 'utf8')).toContain('9007199254740997')
+    expect((await completeStorageMigration(f.binding, result.id!, f.hooks)).state).toBe('ready')
+  })
+
+  test.each([
+    ['collision', '{"externalId":9007199254740993}'],
+    ['future schema', '{"schemaVersion":2,"schemaVersion":1}'],
+    ['fractional schema', '{"schemaVersion":1.0000000000000001}'],
+  ])('precise storage metadata refuses a hidden %s in a cold merge', async (_kind, original) => {
+    const f = await fixture()
+    f.hooks.upgradeJson = upgradePersistentStorageValue
+    const current = '{"externalId":9007199254740992}'
+    await f.owned('current', { 'echoflow-code/settings.json': current })
+    const source = await f.owned('old', { 'cc-haha/settings.json': original })
+    const result = await executeStorageMigration({ binding: f.binding, sources: [source], hooks: f.hooks })
+    expect(result.state).toBe('blocked')
+    expect(await fs.readFile(path.join(f.binding.internalDir, 'settings.json'), 'utf8')).toBe(current)
+    expect(await fs.readFile(path.join(source.directory, 'cc-haha/settings.json'), 'utf8')).toBe(original)
+  })
+
+  test('cold migration accepts UTF-8 BOM on both sides of a settings merge and on legacy tasks', async () => {
+    const f = await fixture()
+    f.hooks.upgradeJson = upgradePersistentStorageValue
+    const sourceSettings = '\uFEFF{"env":{"SOURCE":"1"},"futureSource":true}'
+    await f.owned('current', { 'echoflow-code/settings.json': '\uFEFF{"env":{"TARGET":"2"},"futureTarget":true}' })
+    const source = await f.owned('old', {
+      'cc-haha/settings.json': sourceSettings,
+      'scheduled_tasks.json': '\uFEFF{"tasks":[{"id":"fixture"}],"extension":true}',
+    })
+    const result = await executeStorageMigration({ binding: f.binding, sources: [source], hooks: f.hooks })
+    expect(result.state, result.issues.join('\n')).toBe('validation-required')
+    expect(await fs.readFile(path.join(source.directory, 'cc-haha/settings.json'), 'utf8')).toBe(sourceSettings)
+    expect(JSON.parse(await fs.readFile(path.join(f.binding.internalDir, 'settings.json'), 'utf8'))).toEqual({
+      env: { TARGET: '2', SOURCE: '1' }, futureSource: true, futureTarget: true,
+    })
+    expect(JSON.parse(await fs.readFile(path.join(f.binding.root, 'scheduled_tasks.json'), 'utf8'))).toEqual({
+      schemaVersion: 1, tasks: [{ id: 'fixture', revision: 1 }], extension: true,
+    })
+    expect((await completeStorageMigration(f.binding, result.id!, f.hooks)).state).toBe('ready')
+  })
+
   const legacyTasks = '{"tasks":[{"id":"fixture","extensionId":9007199254740997}],"extension":true,"ratio":0.10000000000000001}'
   test.each([
     ['UTF-8', Buffer.from(legacyTasks)],
@@ -581,6 +939,26 @@ describe('single-root storage transaction', () => {
     expect(result.state).toBe('blocked')
     expect(await fs.readFile(path.join(source.directory, 'cc-haha/settings.json'))).toEqual(bytes)
     expect(await fs.exists(path.join(f.binding.internalDir, 'settings.json'))).toBe(false)
+  })
+
+  test.each(['.config.json', 'cc-haha/public-access-devices.json', 'terminal-config.json'])('cold migration rejects a numeric scalar in place of %s', async relative => {
+    const f = await fixture()
+    const raw = '9007199254740993'
+    const source = await f.owned('old', { [relative]: raw })
+    const result = await executeStorageMigration({ binding: f.binding, sources: [source], hooks: f.hooks })
+    expect(result.state).toBe('blocked')
+    expect(await fs.readFile(path.join(source.directory, relative), 'utf8')).toBe(raw)
+  })
+
+  test('cold migration preserves the original UTF-8 BOM bytes of legacy global config', async () => {
+    const f = await fixture()
+    const bytes = Buffer.from('\uFEFF{"extension":{"keep":true}}\n')
+    const source = await f.owned('old', { '.config.json': bytes.toString() })
+    const result = await executeStorageMigration({ binding: f.binding, sources: [source], hooks: f.hooks })
+    expect(result.state, result.issues.join('\n')).toBe('validation-required')
+    expect(await fs.readFile(path.join(source.directory, '.config.json'))).toEqual(bytes)
+    expect(await fs.readFile(path.join(f.binding.root, '.claude.json'))).toEqual(bytes)
+    expect((await completeStorageMigration(f.binding, result.id!, f.hooks)).state).toBe('ready')
   })
 
   test('merges nonconflicting structured settings and preserves unknown fields in target preimages', async () => {

@@ -619,6 +619,41 @@ describe('device store writes', () => {
     expect(readFileSync(f.file)).toEqual(raw)
   })
 
+  test('a hard-linked device store cannot prove a device is absent or be rewritten', async () => {
+    const f = storeFixture()
+    const alias = path.join(f.directory, 'linked.json')
+    fs.linkSync(f.file, alias)
+    expect(f.service.isDevicePaired('unknown')).toBe(true)
+    expect((await f.control('status')).status).toBe(400)
+    expect(readFileSync(f.file, 'utf8')).toBe(JSON.stringify(saved))
+    expect(fs.statSync(f.file).nlink).toBe(2)
+  })
+
+  test.each([
+    '{"version":8,"version":1,"devices":[]}',
+    '{"version":1.0000000000000001,"devices":[]}',
+    '{"version":1,"devices":[],"extension":{"id":1,"id":2}}',
+  ])('keeps ambiguous device-store JSON untouched on cold status: %s', async raw => {
+    const f = storeFixture(raw)
+    expect(f.service.isDevicePaired('unknown')).toBe(true)
+    expect((await f.control('status')).status).toBe(400)
+    expect(readFileSync(f.file, 'utf8')).toBe(raw)
+  })
+
+  test('preserves exact extension numbers across initial load and removal of the first device', async () => {
+    const left = JSON.stringify(phone).replace('{', '{"externalId":9007199254740992,')
+    const right = JSON.stringify(other).replace('{', '{"externalId":9007199254740993,')
+    const f = storeFixture(`{"version":1,"devices":[${left},${right}],"ratio":1.0000000000000001}`)
+    expect((await f.control('status')).ok).toBe(true)
+    expect(readFileSync(f.file, 'utf8')).toContain('9007199254740993')
+    expect((await f.control('revoke')).ok).toBe(true)
+    const raw = readFileSync(f.file, 'utf8')
+    expect(raw).toContain('1.0000000000000001')
+    expect(raw).toContain('9007199254740993')
+    expect(raw).not.toContain('9007199254740992')
+    expect(JSON.parse(raw).devices).toEqual([expect.objectContaining(other)])
+  })
+
   test.each([8, '8', null, false, -1, 0.5])('refuse an unsupported version %j before migration', async version => {
     const raw = JSON.stringify({ version, devices: [], future: true }, null, 2)
     const f = storeFixture(raw)
@@ -709,6 +744,35 @@ describe('device store writes', () => {
     } finally { staged.mockRestore() }
     expect(readFileSync(f.file, 'utf8')).toBe(future)
     expect(readdirSync(f.directory)).toEqual(['devices.json'])
+  })
+
+  test.each(['encoding', 'file', 'lock'])('does not publish after a device-store %s replacement', async change => {
+    const f = storeFixture()
+    expect((await f.control('status')).ok).toBe(true)
+    const original = readFileSync(f.file)
+    const replacement = change === 'encoding' ? Buffer.concat([Buffer.from('\uFEFF'), original]) : original
+    const lock = f.file + '.lock'
+    const write = fs.writeFileSync
+    const staged = spyOn(fs, 'writeFileSync').mockImplementationOnce((target, data, options) => {
+      write(target, data, options)
+      if (change === 'lock') {
+        renameSync(lock, lock + '.previous')
+        mkdirSync(lock)
+      } else if (change === 'file') {
+        write(f.file + '.next', replacement)
+        renameSync(f.file + '.next', f.file)
+      } else write(f.file, replacement)
+    })
+    try {
+      expect((await f.control('revoke')).status).toBe(503)
+    } finally { staged.mockRestore() }
+    expect(readFileSync(f.file)).toEqual(replacement)
+    expect(existsSync(lock)).toBe(change === 'lock')
+    expect(f.service.isDevicePaired(phone.id)).toBe(false)
+    expect(f.service.status().devices).toContainEqual(expect.objectContaining({ id: phone.id, revocationPending: true }))
+    if (change === 'lock') rmdirSync(lock)
+    expect((await f.control('revoke')).ok).toBe(true)
+    expect(JSON.parse(readFileSync(f.file, 'utf8')).devices).toEqual([other])
   })
 
   async function approvePairing(f: ReturnType<typeof storeFixture>) {

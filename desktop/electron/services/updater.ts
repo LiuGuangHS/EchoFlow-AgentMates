@@ -1,6 +1,6 @@
 import type { DesktopUpdateDownloadEvent } from '../../src/lib/desktopHost/types'
 import { AsyncLocalStorage } from 'node:async_hooks'
-import type { StdioOptions } from 'node:child_process'
+import childProcess, { type StdioOptions } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { createReadStream, existsSync, lstatSync, type Stats } from 'node:fs'
 import { readFile, rm } from 'node:fs/promises'
@@ -10,6 +10,7 @@ import { CancellationError } from 'builder-util-runtime'
 import type { DownloadExecutorResult, DownloadExecutorTask } from 'electron-updater/out/AppUpdater'
 import type { InstallOptions } from 'electron-updater/out/BaseUpdater'
 import type { DownloadedUpdateHelper } from 'electron-updater/out/DownloadedUpdateHelper'
+import { PRODUCT_IDENTITY } from '../../src/lib/productIdentity.generated'
 import { runningAppImage, stageAppImage } from './appImageUpdate'
 import { clearAppManagedPortableEnv } from './appMode'
 import { enableFullUpdateResume } from './fullUpdateDownload'
@@ -24,6 +25,29 @@ function matchesAppImage(name: string, version: string): boolean {
   const arch = process.arch === 'x64' ? 'x86_64' : process.arch
   return name === `EchoFlow-AgentMates-${version}-linux-${arch}.AppImage` ||
     name === `EchoFlow-Code-${version}-linux-${arch}.AppImage`
+}
+
+function linuxPackageFormat(updater: ElectronUpdaterLike) {
+  if (updater instanceof DebUpdater) return 'deb'
+  if (updater instanceof RpmUpdater) return 'rpm'
+}
+
+function matchesLinuxPackage(name: string, version: string, format: 'deb' | 'rpm'): boolean {
+  if (process.arch !== 'x64' && process.arch !== 'arm64') return false
+  if (!name.toLowerCase().endsWith('.' + format)) return false
+  const publishedArch = format === 'deb'
+    ? (process.arch === 'x64' ? 'amd64' : process.arch)
+    : (process.arch === 'arm64' ? 'aarch64' : 'x86_64')
+  const label = name.slice(0, -4)
+  const product = /^EchoFlow-(?:AgentMates|Code)-/i
+  const architectures = [publishedArch, process.arch]
+  if (product.test(label)) {
+    const suffix = label.replace(product, '')
+    return architectures.some(arch => suffix === `${version}-linux-${arch}`)
+  }
+  // Custom feeds also use unversioned, architecture-neutral package names.
+  const stated = label.match(/(?:^|[-_.])(x64|amd64|x86_64|arm64|aarch64|ia32|i[3-6]86|armv7l?)$/i)
+  return stated ? architectures.includes(stated[1]!.toLowerCase()) : !/-linux-/i.test(label)
 }
 
 async function verifyUpdateFile(file: string | null, info: ElectronUpdateFileInfo | undefined, signal: AbortSignal, label: string) {
@@ -56,6 +80,31 @@ async function checkCacheReceipt(updater: AppUpdater, files: ElectronUpdateFileI
   const matching = files.filter(file => file.sha512 === receipt?.sha512)
   if (!receipt || (matching.length && !matching.some(file => updateFileName(file) === receipt.fileName))) {
     await rm(receiptPath, { force: true })
+  }
+}
+
+export class DesktopDebUpdater extends DebUpdater {
+  protected override doInstall(options: InstallOptions): boolean {
+    const expected = this.updateInfoAndProvider?.info.version
+    if (!expected) throw new Error('Missing Debian package version')
+    // The dependency may repair broken dependencies after dpkg fails. A
+    // successful repair can leave the previous version installed.
+    if (!super.doInstall({ ...options, isForceRunAfter: false })) return false
+    let installed: string
+    try {
+      installed = childProcess.execFileSync('/usr/bin/dpkg-query', [
+        '--show', '--showformat=${Status}\\t${Version}\\t${Architecture}', PRODUCT_IDENTITY.configDir,
+      ], { encoding: 'utf8', timeout: 10_000 })
+    } catch (cause) {
+      throw new Error(`Unable to confirm Debian package ${expected}. Check the system package manager before retrying.`, { cause })
+    }
+    const [status, version, arch] = installed.trim().split('\t')
+    if (!/^(install|hold) ok installed$/.test(status ?? '') ||
+      version?.replace(/-\d+$/, '') !== expected || arch !== (process.arch === 'x64' ? 'amd64' : process.arch)) {
+      throw new Error(`The system package manager did not confirm Debian package ${expected} for ${process.arch}`)
+    }
+    if (options.isForceRunAfter) this.app.relaunch()
+    return true
   }
 }
 
@@ -230,6 +279,11 @@ export type UpdaterSessionProxyConfig = {
   mode?: 'system'
   proxyRules?: string
   proxyBypassRules?: string
+}
+
+function updateProxy(options?: ElectronUpdateCheckOptions) {
+  const proxy = options?.proxy?.trim() || null
+  return { proxy, key: proxy ? `manual:${proxy}` : 'system' }
 }
 
 // electron-updater performs all update traffic (metadata + downloads) on its
@@ -489,9 +543,8 @@ export class ElectronUpdaterService {
   }
 
   private async applyProxy(options?: ElectronUpdateCheckOptions) {
-    const proxy = options?.proxy?.trim() || null
+    const { proxy, key: nextProxyKey } = updateProxy(options)
     if (proxy) this.rememberProxySecrets(proxy)
-    const nextProxyKey = proxy ? `manual:${proxy}` : 'system'
     if (!this.proxyController) {
       this.proxyKey = nextProxyKey
       return
@@ -548,10 +601,11 @@ export class ElectronUpdaterService {
     }
     // The Linux channels require AppImage only. electron-updater otherwise
     // offers the release and fails inside downloadUpdate on an absent package.
-    if (update && (this.updater instanceof DebUpdater || this.updater instanceof RpmUpdater)) {
-      const extension = this.updater instanceof DebUpdater ? '.deb' : '.rpm'
-      if (!updateFiles(update).some(file => updateFileName(file).toLowerCase().endsWith(extension))) {
-        throw new Error(`No ${extension} update in this feed. Use the system package manager to upgrade.`)
+    const format = linuxPackageFormat(this.updater)
+    if (update && format) {
+      const compatible = updateFiles(update).filter(file => matchesLinuxPackage(updateFileName(file), update.version, format))
+      if (compatible.length !== 1) {
+        throw new Error(`No unique compatible .${format} update for ${process.arch}. Use the system package manager to upgrade.`)
       }
     }
     // Bind each renderer wrapper to the files it offered, even on a same-version reissue.
@@ -575,15 +629,25 @@ export class ElectronUpdaterService {
     }
   }
 
-  checkForUpdates(options?: ElectronUpdateCheckOptions): Promise<ElectronUpdateMetadata | null> {
+  async checkForUpdates(options?: ElectronUpdateCheckOptions): Promise<ElectronUpdateMetadata | null> {
     // Squirrel owns a single native ZIP, even after a renderer timeout.
     if (this.installState === 'handed-off' || this.macDownloadPending ||
       (this.updater instanceof MacUpdater && this.updater['squirrelDownloadedUpdate'])) {
-      return Promise.resolve(this.pendingUpdate)
+      return this.pendingUpdate
     }
-    if (this.activeDownload && this.pendingUpdate && this.activeDownload.proxyKey === this.proxyKey) {
-      this.writeLog(`check_reused_active_download version=${this.pendingUpdate.version}`)
-      return Promise.resolve(this.pendingUpdate)
+    const active = this.activeDownload
+    if (active && this.pendingUpdate) {
+      if (active.proxyKey === updateProxy(options).key) {
+        this.writeLog(`check_reused_active_download version=${this.pendingUpdate.version}`)
+        return this.pendingUpdate
+      }
+      // A reloaded window can request another proxy during an existing transfer.
+      // Wait for the network session to be released, even if that transfer failed.
+      const selected = this.pendingUpdate
+      await active.promise.catch(() => undefined)
+      if (this.pendingUpdate !== selected || this.installState !== 'idle' || this.macDownloadPending) {
+        throw new Error('[UPDATE_SELECTION_CHANGED] Electron update selection changed. Check for updates again.')
+      }
     }
     return this.exclusive(() => this.selectUpdate(options))
   }
@@ -678,6 +742,14 @@ export class ElectronUpdaterService {
     }
   }
 
+  // A renderer can withdraw consent to quit, but cannot cancel Squirrel's
+  // native fetch. Only a terminal event makes the ZIP actionable again.
+  assertMacDownloadSettled(selectionId?: string) {
+    if (!this.macDownloadPending) return
+    this.assertSelection(selectionId)
+    throw new Error('[UPDATE_MAC_PENDING] Squirrel has not confirmed the update yet.')
+  }
+
   async downloadUpdate(
     emit: (event: DesktopUpdateDownloadEvent) => void,
     options?: ElectronUpdateDownloadOptions,
@@ -744,12 +816,12 @@ export class ElectronUpdaterService {
         if (active.subscribers.get(subscriberKey) === notify) active.subscribers.delete(subscriberKey)
       }
     } else {
-      await this.exclusive(() => this.runDownload(notify, subscriberKey, version, proxyKey))
+      await this.runDownload(notify, subscriberKey, version, proxyKey)
     }
     if (progressError) throw progressError
   }
 
-  private async runDownload(
+  private runDownload(
     emit: (event: DesktopUpdateDownloadEvent) => void,
     subscriberKey: unknown,
     version: string,
@@ -764,11 +836,12 @@ export class ElectronUpdaterService {
       transferred: 0,
       subscribers: new Map([[subscriberKey, emit]]),
     }
-    this.activeDownload = activeState
-    // Defer so the state carries its real promise before any listener fires.
-    const downloadPromise = Promise.resolve().then(() => this.transferSelectedUpdate(activeState))
-    activeState.promise = downloadPromise
-    return downloadPromise
+    activeState.promise = this.exclusive(() => {
+      this.activeDownload = activeState
+      // Publish the promise for the whole operation before any listener fires.
+      return Promise.resolve().then(() => this.transferSelectedUpdate(activeState))
+    })
+    return activeState.promise
   }
 
   private async transferSelectedUpdate(activeState: ActiveDownloadState): Promise<void> {
@@ -859,6 +932,11 @@ export class ElectronUpdaterService {
         if (this.updater instanceof AppImageUpdater && (!file || !matchesAppImage(basename(file), version))) {
           throw new Error(`Downloaded file is not a compatible AppImage for ${process.arch}`)
         }
+        const format = linuxPackageFormat(this.updater)
+        if (format && (!file || !matchesLinuxPackage(basename(file), version, format) ||
+          !selectedUpdate || !updateFiles(selectedUpdate).some(entry => updateFileName(entry) === basename(file)))) {
+          throw new Error(`Downloaded file is not a compatible .${format} update for ${process.arch}`)
+        }
         this.downloaded = {
           identity: selectedUpdate && cacheIdentity(selectedUpdate),
           file,
@@ -939,7 +1017,7 @@ export class ElectronUpdaterService {
             if (updater instanceof AppImageUpdater) {
               // Disk space or permissions beside the running image do not invalidate the cache.
               preparingDestination = true
-              this.stagedAppImage = await stageAppImage(file, this.runningImage)
+              this.stagedAppImage = await stageAppImage(file, this.runningImage, updater['downloadedUpdateHelper']?.cacheDir)
               preparingDestination = false
               verification.signal.throwIfAborted()
             }

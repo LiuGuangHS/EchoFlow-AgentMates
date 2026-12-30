@@ -1,12 +1,14 @@
 import { lstat, mkdir, readFile, realpath, rename, writeFile } from 'node:fs/promises'
 import { dirname, isAbsolute, join, relative, resolve, sep, basename } from 'node:path'
 import { randomUUID } from 'node:crypto'
+import { applyEdits, visit, type Edit } from 'jsonc-parser/lib/esm/main.js'
 import { CONNECTORS } from '../services/connectors/catalog.js'
 import type { ConnectorInstallation } from '../services/connectors/types.js'
 import { renderNativeConnectorSkill } from '../services/connectors/nativeConnectorSkill.js'
 import { LEGACY_CONNECTOR_MARKETPLACE, connectorPluginName } from '../services/connectors/pluginIdentity.js'
 import { parseStorageRelocations } from './storageRelocations.js'
 import { LEGACY_INTERNAL_DIRNAMES } from '../shared/brandCompatibility.js'
+import { decodeJsonText, parseStoredJson, preserveStoredNumber, stripBOM } from './jsonRead.js'
 
 type JsonObject = Record<string, unknown>
 
@@ -39,17 +41,46 @@ async function assertStagedPath(stage: string, file: string): Promise<void> {
   }
 }
 
-async function optionalJson(stage: string, file: string): Promise<JsonObject | null> {
+async function optionalBytes(stage: string, file: string): Promise<Buffer | null> {
   await assertStagedPath(stage, file)
   try {
-    return object(JSON.parse(await readFile(file, 'utf8')), 'storage metadata')
+    return await readFile(file)
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
     throw error
   }
 }
 
-async function saveFile(stage: string, file: string, content: string): Promise<void> {
+type Registry = { text: string; bom: boolean; encoding: 'utf8' | 'utf16le'; value: JsonObject }
+
+async function readRegistry(stage: string, file: string): Promise<Registry | null> {
+  const bytes = await optionalBytes(stage, file)
+  if (bytes === null) return null
+  const encoding = bytes[0] === 0xff && bytes[1] === 0xfe ? 'utf16le' : 'utf8'
+  const original = decodeJsonText(bytes, { preserveBOM: true })
+  const text = stripBOM(original)
+  return { text, bom: text !== original, encoding, value: object(parseStoredJson(text), 'storage metadata') }
+}
+
+/** Only path strings change. Re-serializing the registry would round unknown numeric IDs. */
+async function saveRegistry(stage: string, file: string, { text, bom, encoding, value }: Registry): Promise<void> {
+  const edits: Edit[] = []
+  visit(text, {
+    onLiteralValue(original, offset, length, _line, _column, path) {
+      if (typeof original !== 'string') return
+      let current: unknown = value
+      for (const key of path()) current = (current as JsonObject)[key]
+      if (current !== original) edits.push({ offset, length, content: JSON.stringify(current) })
+    },
+    onError() { throw new Error('Invalid storage metadata') },
+  })
+  if (edits.length) {
+    const updated = (bom ? '\uFEFF' : '') + applyEdits(text, edits)
+    await saveFile(stage, file, Buffer.from(updated, encoding))
+  }
+}
+
+async function saveFile(stage: string, file: string, content: string | Buffer): Promise<void> {
   await assertStagedPath(stage, file)
   await mkdir(dirname(file), { recursive: true, mode: 0o700 })
   const temporary = `${file}.${randomUUID()}.tmp`
@@ -92,8 +123,11 @@ export async function relocateManagedData(sourceDir: string, targetDir: string, 
     return join(stage, relative(target, resolve(finalPath)))
   }
   const mappingPath = join(stage, options?.internalDirectory ?? LEGACY_INTERNAL_DIRNAMES[0], 'storage-relocations.json')
-  const mapping = parseStorageRelocations(await optionalJson(stage, mappingPath) ?? { version: 1, previousRoots: [] })
-  const roots = [...mapping.previousRoots as string[], ...sourceRoots]
+  const mappingBytes = await optionalBytes(stage, mappingPath)
+  const mapping = parseStorageRelocations(mappingBytes === null
+    ? { version: 1, previousRoots: [] }
+    : parseStoredJson(decodeJsonText(mappingBytes), { reviver: preserveStoredNumber }))
+  const roots = [...mapping.previousRoots, ...sourceRoots]
   const previousRoots: string[] = []
   for (const root of roots) {
     const normalized = resolve(root)
@@ -106,8 +140,9 @@ export async function relocateManagedData(sourceDir: string, targetDir: string, 
 
   const installations = new Map<string, { installation: ConnectorInstallation, version?: string }>()
   const connectorPath = join(stage, 'connectors', 'state.json')
-  const connectorState = await optionalJson(stage, connectorPath)
-  if (connectorState) {
+  const connectorRegistry = await readRegistry(stage, connectorPath)
+  if (connectorRegistry) {
+    const connectorState = connectorRegistry.value
     if (connectorState.schemaVersion !== undefined && connectorState.schemaVersion !== 0 && connectorState.schemaVersion !== 1) {
       throw new Error('Unsupported connector state version')
     }
@@ -133,16 +168,16 @@ export async function relocateManagedData(sourceDir: string, targetDir: string, 
         version: typeof record.installedVersion === 'string' ? record.installedVersion : undefined,
       })
     }
-    await saveFile(stage, connectorPath, JSON.stringify(connectorState, null, 2) + '\n')
+    await saveRegistry(stage, connectorPath, connectorRegistry)
   }
 
   const ownedSkills = new Map<string, string>()
   for (const folder of ['plugins', 'cowork_plugins']) {
     const marketplacesPath = join(stage, folder, 'known_marketplaces.json')
-    const marketplaces = await optionalJson(stage, marketplacesPath)
+    const marketplaces = await readRegistry(stage, marketplacesPath)
     let legacyMarketplaceOwned = false
     if (marketplaces) {
-      for (const [name, value] of Object.entries(marketplaces)) {
+      for (const [name, value] of Object.entries(marketplaces.value)) {
         const entry = object(value, 'marketplace')
         if (typeof entry.installLocation !== 'string') throw new Error('Invalid marketplace install location')
         entry.installLocation = rebase(entry.installLocation)
@@ -156,12 +191,13 @@ export async function relocateManagedData(sourceDir: string, targetDir: string, 
           legacyMarketplaceOwned = resolve(entry.installLocation as string) === managedMarketplace && resolve(location.path as string) === managedMarketplace
         }
       }
-      await saveFile(stage, marketplacesPath, JSON.stringify(marketplaces, null, 2) + '\n')
+      await saveRegistry(stage, marketplacesPath, marketplaces)
     }
     for (const filename of ['installed_plugins.json', 'installed_plugins_v2.json']) {
       const pluginsPath = join(stage, folder, filename)
-      const plugins = await optionalJson(stage, pluginsPath)
-      if (!plugins) continue
+      const registry = await readRegistry(stage, pluginsPath)
+      if (!registry) continue
+      const plugins = registry.value
       if (plugins.version !== undefined && plugins.version !== 1 && plugins.version !== 2) throw new Error('Unsupported installed plugins version')
       for (const [id, value] of Object.entries(object(plugins.plugins, 'installed plugins'))) {
         for (const item of Array.isArray(value) ? value : [value]) {
@@ -177,7 +213,7 @@ export async function relocateManagedData(sourceDir: string, targetDir: string, 
           }
         }
       }
-      await saveFile(stage, pluginsPath, JSON.stringify(plugins, null, 2) + '\n')
+      await saveRegistry(stage, pluginsPath, registry)
     }
   }
   for (const definition of CONNECTORS) {

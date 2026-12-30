@@ -8,6 +8,7 @@ import { LOGIN_SWITCH, withoutLoginSwitch } from './launchAtLogin'
 import { clearDesktopStorageInjections, recordDesktopStorageLaunch, restoreDesktopLaunchEnvironment } from './desktopStorageProvenance'
 import { resolveStorageBinding } from '../../../src/utils/echoFlowConfigRoot'
 import type { DataMigrationHooks } from './dataMigration'
+import { ElectronServerRuntime } from './serverRuntime'
 
 describe('app mode restart lifecycle', () => {
   it('synchronously stops Windows sidecars when preparing a restart', () => {
@@ -87,24 +88,26 @@ function prepareInstallFixture() {
   const runtimeExited = new Promise<void>((resolve, reject) => {
     finishRuntime = error => error ? reject(error) : resolve()
   })
+  const runtime = new ElectronServerRuntime({ desktopRoot: desktopDir, env: {} })
+  vi.spyOn(runtime, 'stopAllAndWait').mockImplementation(() => {
+    calls.push('runtime')
+    return runtimeExited
+  })
+  vi.spyOn(runtime, 'stopAll').mockImplementation(() => { calls.push('stopAll') })
   type Prepare = (event?: unknown, selectionId?: string) => Promise<void>
   let handler: Prepare | null = null
   runInNewContext(source.slice(start, end), {
     ELECTRON_IPC_CHANNELS: { updatePrepareInstall: 'update-prepare-install' },
+    isQuitting: false,
     registerHandler: (_channel: string, fn: Prepare) => { handler = fn },
     getUpdaterService: () => ({
+      assertMacDownloadSettled: vi.fn(),
       assertSelection(selectionId: string) {
         if (selectionId !== 'a'.repeat(64)) throw new Error('selection changed')
       },
     }),
-    publicAccessManager: { stop: async () => { calls.push('publicAccess') } },
-    getServerRuntime: () => ({
-      stopAllAndWait: () => {
-        calls.push('runtime')
-        return runtimeExited
-      },
-      stopAll: () => { calls.push('stopAll') },
-    }),
+    publicAccessManager: { serverUnavailable: async () => { calls.push('publicAccess') } },
+    getServerRuntime: () => runtime,
     Error,
     String,
   })

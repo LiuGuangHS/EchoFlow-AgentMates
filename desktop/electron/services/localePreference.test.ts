@@ -50,7 +50,48 @@ describe('locale preference persistence', () => {
     expect(localePreferencePath(app)).toBe(path.join(root, LOCALE_PREFERENCE_FILE))
   })
 
+  it.each(['utf8', 'utf16le'] as const)('reads a %s BOM and saves a private locale file', encoding => {
+    const file = localePreferencePath(app)
+    fs.writeFileSync(file, '\uFEFF{"locale":"jp"}', encoding)
+    expect(readLocalePreference(app)).toBe('jp')
+    writeLocalePreference(app, 'en')
+    expect(readLocalePreference(app)).toBe('en')
+    if (process.platform !== 'win32') expect(fs.statSync(file).mode & 0o777).toBe(0o600)
+  })
+
+  it.each(['created', 'upgraded', 'cleared', 'replaced', 'BOM added'])(
+    'protects a locale file %s while staging a sync',
+    change => {
+      const file = localePreferencePath(app)
+      const original = '{"locale":"jp"}'
+      const future = '{"schemaVersion":9,"locale":"zh","extra":true}'
+      if (change !== 'created') fs.writeFileSync(file, original)
+      const write = fs.writeFileSync
+      const staging = vi.spyOn(fs, 'writeFileSync').mockImplementationOnce((target, data, options) => {
+        write(target, data, options)
+        if (change === 'cleared') fs.unlinkSync(file)
+        else if (change === 'replaced') {
+          const other = path.join(root, 'other.json')
+          write(other, original)
+          fs.renameSync(other, file)
+        } else if (change === 'BOM added') write(file, '\uFEFF' + original)
+        else write(file, future)
+      })
+      try {
+        expect(() => writeLocalePreference(app, 'en')).toThrow()
+      } finally {
+        staging.mockRestore()
+      }
+      expect(fs.readdirSync(root)).toEqual(change === 'cleared' ? [] : [LOCALE_PREFERENCE_FILE])
+      if (change === 'cleared') return
+      if (change === 'replaced') expect(fs.readFileSync(file, 'utf8')).toBe(original)
+      else if (change === 'BOM added') expect(fs.readFileSync(file, 'utf8')).toBe('\uFEFF' + original)
+      else expect(fs.readFileSync(file, 'utf8')).toBe(future)
+    },
+  )
+
   it.each([
+    '{"locale":"zh","loc\\u0061le":"en"}',
     '{"locale":"en","extension":{"keep":true}}',
     '{"locale":"zh","schemaVersion":999}',
     '{"locale":"jp","version":999}',

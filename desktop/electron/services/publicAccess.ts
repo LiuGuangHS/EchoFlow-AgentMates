@@ -1,9 +1,9 @@
-import { randomUUID } from 'node:crypto'
-import fs from 'node:fs'
 import path from 'node:path'
+import { decodeJsonText, isRawJsonValue, parseStoredJson, preserveStoredNumber } from '../../../src/utils/jsonRead'
 import { PUBLIC_ACCESS_CONSENT_VERSION, type DesktopPublicAccessConfiguration, type DesktopPublicAccessStatus } from '../../src/lib/desktopHost/types'
 import { DEFAULT_PUBLIC_ACCESS_PORT, isPublicAccessConfiguration, normalizePublicAccessOrigin, readCloudflareTunnelToken } from '../../src/lib/desktopHost/publicAccessConfiguration'
 import { CloudflareTunnelError, publishedGatewayOrigin, startCloudflareTunnel, type CloudflareTunnel } from './cloudflareTunnel'
+import { readPreferenceFile, replacePreferenceFile, samePreferenceFile, type PreferenceFile } from './localePreference'
 export { PUBLIC_ACCESS_CONSENT_VERSION } from '../../src/lib/desktopHost/types'
 
 export type PublicAccessStatus = DesktopPublicAccessStatus
@@ -34,10 +34,13 @@ type ControlledError = typeof CONTROLLED_ERRORS[number]
 const ROUTE_WAIT_MS = 5_000
 const GATEWAY_CHECK_INTERVAL_MS = 30_000
 
+function isSettingsRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value) && !isRawJsonValue(value)
+}
+
 /** Retired private-network consent never silently becomes permission to publish a public tunnel. */
-export function migratePublicAccessSettings(raw: unknown): Settings {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Invalid public access configuration')
-  const value = raw as Record<string, unknown>
+export function migratePublicAccessSettings(value: unknown): Settings {
+  if (!isSettingsRecord(value)) throw new Error('Invalid public access configuration')
   if (value.mode === 'quick' || value.mode === 'named') {
     const config = { mode: value.mode, customUrl: value.customUrl, localPort: value.localPort, tunnelToken: value.tunnelToken,
       ...(value.requireCustomUrl !== undefined ? { requireCustomUrl: value.requireCustomUrl } : {}) }
@@ -68,10 +71,19 @@ export function migratePublicAccessSettings(raw: unknown): Settings {
 // Migration can project fields from newer releases. Only supported versions
 // may be written or supply consent for a connection. A malformed older file
 // can still be replaced by an explicit configure of that same file.
-function parseSavedSettings(contents: string) {
+function parseSavedSettings(file: PreferenceFile) {
+  // Damaged bytes cannot establish the version or authorize explicit repair.
+  const contents = decodeJsonText(file.bytes)
   let value: unknown
-  try { value = JSON.parse(contents) } catch { value = null }
-  const record = value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
+  try {
+    // This private snapshot also carries legacy fields into nested records.
+    // A rounded number must never supply consent to restore a connection.
+    value = parseStoredJson(contents, { reviver: preserveStoredNumber })
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error
+    value = null
+  }
+  const record = isSettingsRecord(value) ? value : {}
   const version = record.version
   if ('schemaVersion' in record || (version !== undefined &&
     (typeof version !== 'number' || !Number.isInteger(version) || version < 0 || version > SETTINGS_VERSION))) {
@@ -113,7 +125,7 @@ export async function readPublicAccessControlResponse<T>(response: Response): Pr
 
 export class PublicAccessManager {
   private settings = migratePublicAccessSettings({})
-  private previous?: string
+  private previous?: PreferenceFile
   private invalid = false
   private readonly file: string
   private status: Pick<PublicAccessStatus, 'state' | 'publicUrl' | 'error' | 'phase' | 'diagnostic'>
@@ -138,7 +150,7 @@ export class PublicAccessManager {
   constructor(private options: Options) {
     this.file = path.join(options.directory, 'public-access-private.json')
     try {
-      const contents = this.read()
+      const contents = readPreferenceFile(this.file)
       if (contents !== undefined) {
         const { settings, invalid } = parseSavedSettings(contents)
         this.previous = invalid ? contents : this.write(settings, contents)
@@ -167,17 +179,10 @@ export class PublicAccessManager {
     if (this.status.state !== before) this.options.onState?.(this.getStatus())
   }
 
-  private read() {
-    const stats = fs.lstatSync(this.file, { throwIfNoEntry: false })
-    if (!stats) return undefined
-    if (!stats.isFile() || stats.nlink !== 1) throw new Error('Invalid public access configuration file')
-    return fs.readFileSync(this.file, 'utf8')
-  }
-
   private currentSettings(repair = false) {
     if (this.invalid && (!repair || this.previous === undefined)) throw new Error('Invalid public access configuration')
-    const contents = this.read()
-    if (contents === this.previous) return { contents, settings: this.settings }
+    const contents = readPreferenceFile(this.file)
+    if (samePreferenceFile(this.previous, contents)) return { contents, settings: this.settings }
     // Merge independent edits, but never carry credentials or consent across
     // a deleted file, changed tunnel or a different repair target.
     if (this.invalid || contents === undefined) throw new Error('Public access configuration changed')
@@ -221,27 +226,15 @@ export class PublicAccessManager {
     return this.getStatus()
   }
 
-  private write(next: Settings, expected: string | undefined) {
-    const contents = JSON.stringify(next)
-    fs.mkdirSync(this.options.directory, { recursive: true, mode: 0o700 })
-    const temporary = `${this.file}.${randomUUID()}.tmp`
-    try {
-      fs.writeFileSync(temporary, contents, { mode: 0o600, flag: 'wx' })
-      fs.chmodSync(temporary, 0o600)
-      if (this.read() !== expected) throw new Error('Public access configuration changed')
-      fs.renameSync(temporary, this.file)
-    } catch (error) {
-      fs.rmSync(temporary, { force: true })
-      throw error
-    }
-    return contents
+  private write(next: Settings, expected: PreferenceFile | undefined) {
+    return replacePreferenceFile(this.file, expected, JSON.stringify(next))
   }
 
-  private persist(next: Settings, expected: string | undefined) {
+  private persist(next: Settings, expected: PreferenceFile | undefined) {
     this.applySettings(next, this.write(next, expected))
   }
 
-  private applySettings(next: Settings, contents: string | undefined) {
+  private applySettings(next: Settings, contents: PreferenceFile | undefined) {
     const notify = this.settings.p2pEnabled !== next.p2pEnabled
     this.settings = next
     this.previous = contents

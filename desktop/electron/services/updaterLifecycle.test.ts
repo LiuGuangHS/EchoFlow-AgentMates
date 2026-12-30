@@ -11,7 +11,7 @@ import { BaseUpdater } from 'electron-updater/out/BaseUpdater'
 import { AppUpdater, DebUpdater, RpmUpdater } from 'electron-updater'
 import { MacUpdater } from 'electron-updater/out/MacUpdater'
 import type { AppAdapter } from 'electron-updater/out/AppAdapter'
-import { DesktopNsisUpdater, ElectronUpdaterService, type ElectronUpdaterLike } from './updater'
+import { DesktopDebUpdater, DesktopNsisUpdater, ElectronUpdaterService, type ElectronUpdaterLike } from './updater'
 
 function fixtureApp(root: string, events: EventEmitter): AppAdapter {
   return {
@@ -178,6 +178,38 @@ describe('AppImage cache identity', () => {
     if (process.platform !== 'win32') expect(statSync(destination).mode & 0o100).toBeTruthy()
     if (versioned) expect(existsSync(current)).toBe(false)
     expect(readdirSync(root).sort()).toEqual(initial.map(name => name === basename(current) ? basename(destination) : name).sort())
+  })
+
+  it.each([
+    { versioned: false, occupied: false },
+    { versioned: true, occupied: false },
+    { versioned: false, occupied: true },
+    { versioned: true, occupied: true },
+  ])('keeps the previous AppImage recoverable when the scheduled relaunch never starts %j', async ({ versioned, occupied }) => {
+    const current = join(root, versioned ? 'Client-1.0.0.AppImage' : 'my desktop.AppImage')
+    renameSync(process.env.APPIMAGE!, current)
+    process.env.APPIMAGE = current
+    const original = statSync(current)
+    const { service, relaunchAppImage, pending } = appImage()
+    await service.checkForUpdates()
+    await service.downloadUpdate(() => {})
+    const recovery = join(root, 'fixture-cache', 'previous.AppImage')
+    if (occupied) writeFileSync(recovery, 'older backup')
+    await service.stageDownloadedUpdate()
+    const staging = readdirSync(root).find(name => name.startsWith('.agentmates-update-'))!
+    const destination = versioned ? join(root, basename(pending)) : current
+    // Electron schedules the relaunch for after exit. No new process acknowledges it.
+    expect(service.quitAndInstallDownloadedUpdate({})).toBe('appimage')
+    expect(service.cancelInstall()).toBe(false)
+    service.quitAndInstallDownloadedUpdate({})
+    expect(relaunchAppImage).toHaveBeenCalledTimes(1)
+    expect(relaunchAppImage).toHaveBeenCalledWith(destination)
+    expect(readFileSync(destination, 'utf8')).toBe('package A')
+    if (occupied) expect(readFileSync(recovery, 'utf8')).toBe('older backup')
+    const fallback = versioned ? current : join(root, staging, 'previous.AppImage')
+    const saved = occupied ? fallback : recovery
+    expect(readFileSync(saved, 'utf8')).toBe('installed')
+    expect(statSync(saved)).toMatchObject({ dev: original.dev, ino: original.ino })
   })
 
   it.each(['destination', 'running image'])('preserves a concurrent AppImage replacement at the %s', async conflict => {
@@ -356,6 +388,135 @@ describe('AppImage cache identity', () => {
 })
 
 describe('locked electron-updater lifecycle', () => {
+  it.each([
+    ['deb', 'x64', 'amd64', 'arm64'],
+    ['deb', 'arm64', 'arm64', 'amd64'],
+    ['rpm', 'x64', 'x86_64', 'aarch64'],
+    ['rpm', 'arm64', 'aarch64', 'x86_64'],
+  ] as const)('checks the native %s architecture on %s before offering or accepting a download', async (format, cpu, arch, other) => {
+    const root = mkdtempSync(join(tmpdir(), 'updater-linux-platform-'))
+    const originalArch = Object.getOwnPropertyDescriptor(process, 'arch')!
+    try {
+      Object.defineProperty(process, 'arch', { ...originalArch, value: cpu })
+      const app = fixtureApp(root, new EventEmitter())
+      writeFileSync(app.appUpdateConfigPath, 'updaterCacheDirName: fixture-cache\n')
+      const updater = format === 'deb' ? new DebUpdater(null, app) : new RpmUpdater(null, app)
+      const bytes = Buffer.from('package')
+      const file = (packageArch: string, version = '1.2.4') => ({
+        url: `EchoFlow-AgentMates-${version}-linux-${packageArch}.${format}`,
+        sha512: createHash('sha512').update(bytes).digest('base64'), size: bytes.length,
+      })
+      const files = [file(other)]
+      const download = vi.fn(async (_url: URL, destination: string) => {
+        writeFileSync(destination, bytes)
+        return destination
+      })
+      Object.defineProperty(updater, 'netSession', { value: {} })
+      Object.assign(updater, {
+        getUpdateInfoAndProvider: async () => ({
+          info: { version: '1.2.4', files: [...files] },
+          provider: { resolveFiles: () => [{ url: new URL(files[0]!.url, 'https://fixture.invalid/'), info: files[0] }] },
+        }),
+        httpExecutor: { download },
+      })
+      const service = new ElectronUpdaterService(updater)
+      for (const invalid of [file(other), file(arch, '1.2.3'), file('ia32')]) {
+        files[0] = invalid
+        await expect(service.checkForUpdates()).rejects.toThrow('system package manager')
+      }
+      expect(download).not.toHaveBeenCalled()
+      files[0] = file(cpu)
+      await expect(service.checkForUpdates()).resolves.toMatchObject({ version: '1.2.4' })
+      files[0] = file(arch)
+      files.push(file(arch))
+      await expect(service.checkForUpdates()).rejects.toThrow('system package manager')
+      files[0] = file(other)
+      await service.checkForUpdates()
+      const events: string[] = []
+      await expect(service.downloadUpdate(event => events.push(event.event))).rejects.toThrow('compatible')
+      expect(events).not.toContain('Finished')
+      expect(service.hasDownloadedUpdate()).toBe(false)
+      expect(() => service.stageDownloadedUpdate()).toThrow('not finished')
+      files.shift()
+      await service.checkForUpdates()
+      await service.downloadUpdate(() => {})
+      await service.stageDownloadedUpdate()
+      expect(service.hasStagedUpdate()).toBe(true)
+      service.cancelInstall()
+      expect(app.quit).not.toHaveBeenCalled()
+    } finally {
+      Object.defineProperty(process, 'arch', originalArch)
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('requires the target Debian package after a failed dpkg and a successful dependency repair', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'updater-deb-repair-'))
+    const architecture = process.arch === 'arm64' ? 'arm64' : 'amd64'
+    const query = vi.spyOn(childProcess, 'execFileSync').mockReturnValue('install ok installed\t1.2.3\t' + architecture)
+    try {
+      const app = fixtureApp(root, new EventEmitter())
+      writeFileSync(app.appUpdateConfigPath, 'updaterCacheDirName: fixture-cache\n')
+      const updater = new DesktopDebUpdater(null, app)
+      const bytes = Buffer.from('fixture-package')
+      const url = 'EchoFlow-AgentMates-1.2.4-linux-' + architecture + '.deb'
+      const file = { url, size: bytes.length, sha512: createHash('sha512').update(bytes).digest('base64') }
+      const install = vi.fn((args: string[]) => {
+        if (args[0] === 'dpkg') throw new Error('Package installation refused')
+        if (args[0] !== 'apt-get') throw new Error('Unexpected command')
+        return ''
+      })
+      Object.defineProperty(updater, 'netSession', { value: {} })
+      Object.assign(updater, {
+        getUpdateInfoAndProvider: async () => ({
+          info: { version: '1.2.4', files: [file] },
+          provider: { resolveFiles: () => [{ url: new URL(url, 'https://fixture.invalid/'), info: file }] },
+        }),
+        httpExecutor: { download: async (_url: URL, path: string) => writeFileSync(path, bytes) },
+        hasCommand: () => true,
+        detectPackageManager: () => 'dpkg',
+        runCommandWithSudoIfNeeded: install,
+      })
+      const service = new ElectronUpdaterService(updater)
+      await service.checkForUpdates()
+      await service.downloadUpdate(() => {})
+      await service.stageDownloadedUpdate()
+      const handoff = vi.spyOn(updater, 'quitAndInstall')
+      query.mockImplementationOnce(() => { throw new Error('dpkg-query unavailable') })
+      expect(() => service.quitAndInstallDownloadedUpdate()).toThrow('confirm Debian package')
+      expect(() => service.quitAndInstallDownloadedUpdate()).toThrow('has not been requested')
+      expect(handoff).toHaveBeenCalledTimes(1)
+      expect(updater['quitAndInstallCalled']).toBe(false)
+      for (const installed of ['install ok installed\t1.2.3\t' + architecture,
+        'install ok unpacked\t1.2.4\t' + architecture, 'install ok installed\t1.2.4\ti386']) {
+        query.mockReturnValue(installed)
+        await service.stageDownloadedUpdate()
+        expect(() => service.quitAndInstallDownloadedUpdate()).toThrow('Debian package')
+        expect(service.hasStagedUpdate()).toBe(false)
+        expect(service.hasDownloadedUpdate()).toBe(true)
+        expect(updater['quitAndInstallCalled']).toBe(false)
+        expect(app.relaunch).not.toHaveBeenCalled()
+      }
+      expect(app.quit).not.toHaveBeenCalled()
+      // Run the successful install without scheduling Electron's process exit.
+      handoff.mockImplementation(() => { updater.install(false, true) })
+      query.mockReturnValue('install ok installed\t1.2.4-1\t' + architecture)
+      await service.stageDownloadedUpdate()
+      service.quitAndInstallDownloadedUpdate()
+      service.quitAndInstallDownloadedUpdate()
+      expect(install.mock.calls.map(([args]) => args[0])).toEqual(Array(5).fill(['dpkg', 'apt-get']).flat())
+      expect(handoff).toHaveBeenCalledTimes(5)
+      expect(query).toHaveBeenCalledTimes(5)
+      expect(query).toHaveBeenCalledWith('/usr/bin/dpkg-query', [
+        '--show', '--showformat=${Status}\\t${Version}\\t${Architecture}', 'echoflow-code',
+      ], { encoding: 'utf8', timeout: 10_000 })
+      expect(app.relaunch).toHaveBeenCalledOnce()
+    } finally {
+      query.mockRestore()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it.each(['direct', 'elevated'])('waits for the %s Windows process and retries only a failed launch', async mode => {
     const root = mkdtempSync(join(tmpdir(), 'updater-nsis-launch-'))
     const app = fixtureApp(root, new EventEmitter())
@@ -548,7 +709,7 @@ describe('locked electron-updater lifecycle', () => {
       const getUpdateInfoAndProvider = vi.fn(async () => ({
         info: { version: '1.2.4', files: [...files] }, provider: {},
       }))
-      Object.assign(updater, { getUpdateInfoAndProvider, downloadUpdate: vi.fn() })
+      Object.assign(updater, { getUpdateInfoAndProvider, downloadUpdate: vi.fn(async () => [join(root, 'fixture.' + format)]) })
       const service = new ElectronUpdaterService(updater, undefined, { downloadFeedUrls: ['https://fixture.invalid/'] })
       await expect(service.checkForUpdates()).rejects.toThrow('system package manager')
       await expect(service.downloadUpdate(() => {})).rejects.toThrow('No Electron update')

@@ -72,6 +72,20 @@ describe('managed attachment relocation', () => {
     expect(resolveRelocatedAttachmentPath('/old/projects/a.txt', root)).toBe('/old/projects/a.txt')
   })
 
+  test('relocation readers accept a PowerShell marker and refuse ambiguous or damaged paths', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'storage-relocation-encoding-'))
+    directories.push(root)
+    await mkdir(join(root, 'echoflow-code'))
+    const file = join(root, 'echoflow-code', 'storage-relocations.json')
+    await writeFile(file, '\uFEFF{"version":1,"previousRoots":[]}', 'utf16le')
+    expect(readStorageRelocations(root)).toEqual({ version: 1, previousRoots: [] })
+    for (const raw of ['{"version":3,"version":1,"previousRoots":[]}', '{"version":1,"previousRoots":[],"extra":"\xff"}']) {
+      await writeFile(file, raw, 'latin1')
+      expect(() => readStorageRelocations(root)).toThrow()
+      expect(await readFile(file)).toEqual(Buffer.from(raw, 'latin1'))
+    }
+  })
+
   test('does not interpret malformed or future metadata as permission to fall back to old storage', async () => {
     const root = await mkdtemp(join(tmpdir(), 'storage-relocation-invalid-'))
     directories.push(root)

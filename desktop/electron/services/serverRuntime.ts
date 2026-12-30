@@ -176,6 +176,8 @@ export class ElectronServerRuntime {
   private startPromise: Promise<string> | null = null
   private lifecycleGeneration = 0
   private startingServer: ServerStartState | null = null
+  private updateShutdown: { selectionId?: string } | null = null
+  private readonly stoppingChildren = new Set<SidecarChild>()
   private adapterRestartPromise: Promise<void> | null = null
   private migrationActive = false
   private migrationQuiescence: Promise<void> | null = null
@@ -198,6 +200,7 @@ export class ElectronServerRuntime {
 
   async startServer(): Promise<string> {
     if (this.migrationActive) throw new Error('Data migration is in progress')
+    if (this.shuttingDown) throw new Error('Runtime is shutting down')
     if (this.server) return this.server.url
     if (this.startPromise) return this.startPromise
     this.assertRestartCircuitAllowsStart()
@@ -205,16 +208,18 @@ export class ElectronServerRuntime {
     this.restartAfterExit = false
     const generation = this.lifecycleGeneration
     const restartDelayMs = Math.max(0, this.restartNotBefore - this.deps.now())
-    this.startPromise = this.startServerAfterDelay(generation, restartDelayMs)
+    const starting = this.startServerAfterDelay(generation, restartDelayMs)
+    this.startPromise = starting
     try {
-      return await this.startPromise
+      return await starting
     } finally {
-      this.startPromise = null
+      if (this.startPromise === starting) this.startPromise = null
     }
   }
 
   async getServerUrl(): Promise<string> {
     if (this.migrationActive) throw new Error('Data migration is in progress')
+    if (this.shuttingDown) throw new Error('Runtime is shutting down')
     if (this.server) return this.server.url
     if (this.startPromise) return await this.startServer()
     this.assertRestartCircuitAllowsStart()
@@ -253,8 +258,15 @@ export class ElectronServerRuntime {
   }
 
   getOwnedProcessIds(): number[] {
-    return [this.server?.child, this.startingServer?.child, ...this.adapterChildren()]
+    return [...this.ownedChildren()]
       .map(child => child?.pid).filter((pid): pid is number => typeof pid === 'number' && pid > 0)
+  }
+
+  private ownedChildren() {
+    const children = new Set([...this.stoppingChildren, ...this.adapterChildren()])
+    if (this.startingServer) children.add(this.startingServer.child)
+    if (this.server) children.add(this.server.child)
+    return children
   }
 
   private adapterChildren() {
@@ -338,6 +350,7 @@ export class ElectronServerRuntime {
   }
 
   reconnectAdapterSidecar(platform: AdapterPlatform): Promise<void> {
+    if (this.shuttingDown) return Promise.reject(new Error('Runtime is shutting down'))
     if (this.migrationActive || readEnvWithLegacy(this.baseEnv, 'MIGRATION_VALIDATION') === '1') return Promise.reject(new Error('Data migration is in progress'))
     const server = this.server
     if (!server || this.startingServer) return Promise.reject(new Error('Server is unavailable'))
@@ -354,6 +367,7 @@ export class ElectronServerRuntime {
   }
 
   restartAdaptersSidecars(): Promise<void> {
+    if (this.shuttingDown) return Promise.reject(new Error('Runtime is shutting down'))
     if (this.migrationActive || readEnvWithLegacy(this.baseEnv, 'MIGRATION_VALIDATION') === '1') return Promise.reject(new Error('Data migration is in progress'))
     if (this.adapterRestartPromise) return this.adapterRestartPromise
     if (this.server?.reconnects.size) return Promise.reject(new Error('IM reconnect in progress'))
@@ -378,9 +392,40 @@ export class ElectronServerRuntime {
     await this.startAdaptersSidecars(this.server)
   }
 
+  private get shuttingDown() {
+    return this.updateShutdown !== null || this.stoppingChildren.size > 0
+  }
+
+  // Keep the runtime paused across the separate prepare, stage and relaunch IPCs.
+  async prepareForUpdate(selectionId: string | undefined, beforeStop: () => Promise<void> | undefined) {
+    if (this.updateShutdown) throw new Error('Runtime is already shutting down for an update')
+    const preparation = { selectionId }
+    this.updateShutdown = preparation
+    try {
+      await beforeStop()
+      if (this.updateShutdown !== preparation) throw new Error('Update preparation cancelled')
+      await this.stopAllAndWait()
+      if (this.updateShutdown !== preparation) throw new Error('Update preparation cancelled')
+    } catch (error) {
+      if (this.updateShutdown === preparation) this.updateShutdown = null
+      throw error
+    }
+  }
+
+  // Capture the attempt before waiting for native cancellation. A late reply
+  // must not release a newer attempt, even for the same selection.
+  getUpdateCancellation(selectionId?: string) {
+    const preparation = this.updateShutdown
+    if (!preparation || preparation.selectionId !== selectionId) return
+    return () => {
+      if (this.updateShutdown === preparation) this.updateShutdown = null
+    }
+  }
+
   stopAll(sync = false) {
     this.onServerUnavailable?.()
     ++this.lifecycleGeneration
+    this.startPromise = null
     this.restartNotBefore = 0
     const starting = this.startingServer
     if (starting) {
@@ -394,17 +439,22 @@ export class ElectronServerRuntime {
     }
     this.stopAdaptersSidecars(sync)
     if (this.server) {
-      this.deps.killSidecar(this.server.child, sync)
+      const { child } = this.server
       this.server = null
+      this.deps.killSidecar(child, sync)
     }
     this.stopSystemProxyBridge()
   }
 
   async stopAllAndWait(timeoutMs = SERVER_SHUTDOWN_TIMEOUT_MS): Promise<void> {
-    const serverChildren = new Set<SidecarChild>()
-    for (const child of this.adapterChildren()) serverChildren.add(child)
-    if (this.startingServer) serverChildren.add(this.startingServer.child)
-    if (this.server) serverChildren.add(this.server.child)
+    const serverChildren = this.ownedChildren()
+    // stopAll detaches the server immediately. Keep unfinished shutdowns owned
+    // across timeouts and subsequent installation or before-quit attempts.
+    for (const child of serverChildren) {
+      if (child.exitCode != null || child.signalCode != null || this.stoppingChildren.has(child)) continue
+      this.stoppingChildren.add(child)
+      child.once('exit', () => this.stoppingChildren.delete(child))
+    }
     const exitWaits = new Map(
       [...serverChildren].map(child => [child, waitForSidecarExit(child, timeoutMs)]),
     )
@@ -414,7 +464,7 @@ export class ElectronServerRuntime {
     const results = await Promise.all(
       [...exitWaits].map(async ([child, exited]) => ({ child, exited: await exited })),
     )
-    const stillRunning = results.filter(result => !result.exited).map(result => result.child)
+    const stillRunning = results.filter(result => !result.exited && this.stoppingChildren.has(result.child)).map(result => result.child)
     if (stillRunning.length === 0) return
 
     for (const child of stillRunning) {
@@ -447,6 +497,7 @@ export class ElectronServerRuntime {
       SERVER_BIND_HOST,
       this.deps.preferredServerPorts(this.baseEnv),
     )
+    this.assertCurrentGeneration(generation)
     const url = `http://${SERVER_CONTROL_HOST}:${port}`
     const logs: string[] = []
     const env = this.withServerAccessTokens({
@@ -547,7 +598,7 @@ export class ElectronServerRuntime {
   }
 
   private assertCurrentGeneration(generation: number): void {
-    if (generation !== this.lifecycleGeneration) throw new Error('server startup stopped')
+    if (generation !== this.lifecycleGeneration || this.shuttingDown) throw new Error('server startup stopped')
   }
 
   private configuredAdapters(env: NodeJS.ProcessEnv, startup: boolean, only?: AdapterFlag): Set<string> {
@@ -574,7 +625,7 @@ export class ElectronServerRuntime {
     const bridgeUrl = readEnvWithLegacy(baseEnv, 'SYSTEM_PROXY_URL')
     const env = bridgeUrl ? withAdapterProxyBridgeEnv(baseEnv, bridgeUrl) : baseEnv
     const isCurrent = () => {
-      const current = this.server === server && !startState?.failure && !this.migrationActive
+      const current = this.server === server && !startState?.failure && !this.migrationActive && !this.shuttingDown
       if (!current && only) throw new Error('Server is unavailable')
       return current
     }

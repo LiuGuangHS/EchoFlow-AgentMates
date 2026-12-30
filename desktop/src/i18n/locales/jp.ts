@@ -155,6 +155,7 @@ export const jp: Record<TranslationKey, string> = {
   'update.error.proxy': '更新プロキシを利用できません。設定を確認して再試行してください。',
   'update.error.download': '更新のダウンロードに失敗しました。再試行してください。',
   'update.error.install': '更新はダウンロードされましたが、インストールに失敗しました。再試行してください。',
+  'update.waitingForMac': 'macOS がアップデートを確認するのを待っています。しばらくしてからもう一度アップデートを確認してください。',
   'update.error.restart': '更新の準備は完了しましたが、アプリを自動的に再起動できませんでした。',
   'update.error.unknown': '更新を完了できませんでした。後でもう一度お試しください。',
   'trace.open': 'Trace',

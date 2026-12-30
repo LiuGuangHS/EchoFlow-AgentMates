@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from 'bun:test'
+import type { NonSharedBuffer } from 'node:buffer'
 import { createHash } from 'node:crypto'
 import fs from 'node:fs/promises'
 import os from 'node:os'
@@ -62,6 +63,77 @@ test('selective state validates every recognized file and preserves unrelated pa
   expect(await fs.readdir(f.shared)).toEqual(['settings.json'])
   await f.put(f.shared, 'terminal-config.json', bytes)
   expect((await recoverStorageMigration(f.binding, f.hooks)).issues.join()).toContain('Retired legacy file')
+})
+
+const preferences = {
+  'window-state.json': { x: 0, y: 0, width: 1280, height: 820, maximized: false },
+  'terminal-config.json': { bash_path: null },
+  'appearance-state.json': { isDark: true, followSystem: false, background: '#201D17', lightBackground: '#FFFFFF' },
+}
+
+test('legacy preferences keep BOM, CRLF and genuine replacement characters through retirement', async () => {
+  const f = await fixture()
+  const originals = new Map<string, NonSharedBuffer>()
+  for (const [name, state] of Object.entries(preferences)) {
+    const text = '\uFEFF' + JSON.stringify({ ...state, extra: '保留\uFFFD' }) + '\r\n'
+    await f.put(f.shared, name, text)
+    originals.set(name, Buffer.from(text))
+  }
+  const source: StorageMigrationSource = { directory: f.shared, markerRoot: f.shared, layout: 'desktop-state' }
+  const result = await executeStorageMigration({ binding: f.binding, sources: [source], hooks: f.hooks })
+  expect(result.state, result.issues.join()).toBe('validation-required')
+  for (const [name, bytes] of originals) expect(await fs.readFile(path.join(f.shared, name))).toEqual(bytes)
+  expect((await completeStorageMigration(f.binding, result.id!, f.hooks)).state).toBe('ready')
+  for (const [name, bytes] of originals) {
+    expect(await fs.readFile(path.join(f.binding.root, name))).toEqual(bytes)
+    expect(await fs.readFile(path.join(f.binding.internalDir, 'migrations', result.id!, 'sources', '0', name))).toEqual(bytes)
+  }
+})
+
+test('legacy preferences retain finite coordinates with noncanonical number spelling', async () => {
+  const f = await fixture()
+  const name = 'window-state.json'
+  const raw = '{"x":-0,"y":12.50,"width":640,"height":480,"maximized":false}'
+  await f.put(f.shared, name, raw)
+  const source: StorageMigrationSource = { directory: f.shared, markerRoot: f.shared, layout: 'desktop-state' }
+  const result = await executeStorageMigration({ binding: f.binding, sources: [source], hooks: f.hooks })
+  expect(result.state, result.issues.join()).toBe('validation-required')
+  expect((await completeStorageMigration(f.binding, result.id!, f.hooks)).state).toBe('ready')
+  expect(await fs.readFile(path.join(f.binding.root, name), 'utf8')).toBe(raw)
+})
+
+test.each<[keyof typeof preferences, Record<string, unknown>]>([
+  ['window-state.json', { version: 2 }],
+  ['appearance-state.json', { schemaVersion: 1 }],
+  ['terminal-config.json', { extension: '\xff' }],
+])('legacy preferences refuse unsupported bytes or versions before claiming %s', async (name, extra) => {
+  const f = await fixture()
+  const raw = Buffer.from(JSON.stringify({ ...preferences[name], ...extra }), 'latin1')
+  await fs.mkdir(f.shared)
+  await fs.writeFile(path.join(f.shared, name), raw)
+  const source: StorageMigrationSource = { directory: f.shared, markerRoot: f.shared, layout: 'desktop-state' }
+  const result = await executeStorageMigration({ binding: f.binding, sources: [source], hooks: f.hooks })
+  expect(result.state).toBe('blocked')
+  expect(result.id).toBeUndefined()
+  expect(await fs.readFile(path.join(f.shared, name))).toEqual(raw)
+  expect(await fs.exists(path.join(f.binding.root, name))).toBe(false)
+})
+
+test('legacy preferences recheck original bytes when resuming validation after a BOM-only edit', async () => {
+  const f = await fixture()
+  const name = 'terminal-config.json'
+  const original = JSON.stringify(preferences[name])
+  await f.put(f.shared, name, original)
+  const source: StorageMigrationSource = { directory: f.shared, markerRoot: f.shared, layout: 'desktop-state' }
+  const result = await executeStorageMigration({ binding: f.binding, sources: [source], hooks: f.hooks })
+  expect(result.state).toBe('validation-required')
+  await f.put(f.shared, name, '\uFEFF' + original)
+  expect((await recoverStorageMigration(f.binding, f.hooks)).state).toBe('blocked')
+  expect((await completeStorageMigration(f.binding, result.id!, f.hooks)).state).toBe('blocked')
+  expect(await fs.readFile(path.join(f.shared, name))).toEqual(Buffer.from('\uFEFF' + original))
+  expect(await fs.readFile(path.join(f.binding.root, name))).toEqual(Buffer.from(original))
+  await f.put(f.shared, name, original)
+  expect((await completeStorageMigration(f.binding, result.id!, f.hooks)).state).toBe('ready')
 })
 
 test.each(['{"foreign":true}', '{"x":0,"y":0,"width":"1280","height":820,"maximized":false}'])('malformed or unproven shared state blocks without deleting it: %s', async raw => {

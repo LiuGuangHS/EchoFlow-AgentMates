@@ -1,9 +1,10 @@
 import { EventEmitter } from 'node:events'
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import path from 'node:path'
 import { PassThrough } from 'node:stream'
+import { runInNewContext } from 'node:vm'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { SidecarChild, SidecarPlan } from './sidecarManager'
 import { ADAPTER_FLAGS, SYSTEM_PROXY_ERROR_ENV } from './sidecarManager'
@@ -91,6 +92,7 @@ function createRuntime(options: {
   diagnosticsFile?: string
   env?: NodeJS.ProcessEnv
   now?: () => number
+  reserveServerPort?: () => Promise<number>
   resolveSystemProxy?: (url: string) => Promise<string>
   sleep?: (delayMs: number) => Promise<void>
   proxyBridge?: SystemProxyBridgeLike
@@ -109,7 +111,7 @@ function createRuntime(options: {
       appendHostDiagnostic: sidecarMocks.appendHostDiagnostic,
       ...(options.now ? { now: options.now } : {}),
       preferredServerPorts: () => [],
-      reserveServerPort: async () => sidecarMocks.nextPort++,
+      reserveServerPort: options.reserveServerPort ?? (async () => sidecarMocks.nextPort++),
       ...(options.sleep ? { sleep: options.sleep } : {}),
       spawnSidecar: sidecarMocks.spawnSidecar,
       waitForServer: async () => await sidecarMocks.waitForServerImpl(),
@@ -119,6 +121,33 @@ function createRuntime(options: {
         : {}),
     },
   })
+}
+
+// Use the registered IPC handlers and the real runtime. Only the native installer
+// and child processes are fixtures.
+function updateShutdownFixture(runtime: ElectronServerRuntime) {
+  const source = readFileSync(path.join(import.meta.dirname, '../main.ts'), 'utf8')
+  const start = source.indexOf('registerHandler(ELECTRON_IPC_CHANNELS.updatePrepareInstall,')
+  const end = source.indexOf('registerHandler(ELECTRON_IPC_CHANNELS.updateRelaunch,', start)
+  type Handler = (event: unknown, selectionId: string) => Promise<void | false>
+  const handlers = new Map<string, Handler>()
+  const id = 'a'.repeat(64)
+  const cancelInstall = vi.fn<() => false | void | Promise<false | void>>()
+  const context = {
+    ELECTRON_IPC_CHANNELS: { updatePrepareInstall: 'prepare', updateCancelInstall: 'cancel' },
+    registerHandler: (channel: string, handler: Handler) => handlers.set(channel, handler),
+    getServerRuntime: () => runtime,
+    getUpdaterService: () => ({ assertSelection: vi.fn(), assertMacDownloadSettled: vi.fn(), cancelInstall }),
+    publicAccessManager: { serverUnavailable: vi.fn(async () => {}) },
+    isQuitting: false,
+  }
+  runInNewContext(source.slice(start, end), context)
+  return {
+    prepare: () => handlers.get('prepare')!({}, id),
+    cancel: (selectionId = id) => handlers.get('cancel')!({}, selectionId),
+    cancelInstall,
+    context,
+  }
 }
 
 async function waitForServerChildren(count: number): Promise<void> {
@@ -592,6 +621,133 @@ describe('ElectronServerRuntime', () => {
     await expect(starting).rejects.toThrow('server startup stopped')
     expect(sidecarMocks.spawnSidecar).not.toHaveBeenCalled()
     expect(bridge.stop).toHaveBeenCalledTimes(1)
+  })
+
+  it('holds update shutdown through verification until a matching cancellation', async () => {
+    const runtime = createRuntime()
+    const { prepare, cancel, cancelInstall } = updateShutdownFixture(runtime)
+    await runtime.startServer()
+    const server = sidecarMocks.serverChildren[0]!
+    const preparing = prepare()
+    await waitForMockCalls(server.kill, 1)
+    const recovery = runtime.getServerUrl()
+    server.exit()
+    await preparing
+    await expect(recovery).rejects.toThrow(/shutting down/)
+    await expect(runtime.restartAdaptersSidecars()).rejects.toThrow(/shutting down/)
+    await cancel('b'.repeat(64))
+    await expect(runtime.getServerUrl()).rejects.toThrow(/shutting down/)
+    cancelInstall.mockRejectedValueOnce(new Error('cancellation unconfirmed'))
+    await expect(cancel()).rejects.toThrow('cancellation unconfirmed')
+    await expect(runtime.getServerUrl()).rejects.toThrow(/shutting down/)
+    cancelInstall.mockResolvedValueOnce(false)
+    await expect(cancel()).resolves.toBe(false)
+    await expect(runtime.startServer()).rejects.toThrow(/shutting down/)
+    expect(sidecarMocks.serverChildren).toHaveLength(1)
+    expect(sidecarMocks.adapterChildren).toHaveLength(ADAPTER_COUNT)
+    cancelInstall.mockResolvedValueOnce(undefined)
+    await cancel()
+    await expect(runtime.getServerUrl()).resolves.toBe('http://127.0.0.1:49322')
+    expect(sidecarMocks.serverChildren).toHaveLength(2)
+    expect(sidecarMocks.adapterChildren).toHaveLength(2 * ADAPTER_COUNT)
+  })
+
+  it('ignores a late cancellation reply after a new preparation for the same selection', async () => {
+    const runtime = createRuntime()
+    const { prepare, cancel, cancelInstall, context } = updateShutdownFixture(runtime)
+    await prepare()
+    let finish!: () => void
+    cancelInstall.mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve }))
+    const first = cancel()
+    await cancel()
+    await prepare()
+    finish()
+    await first
+    await expect(runtime.getServerUrl()).rejects.toThrow(/shutting down/)
+    expect(context.publicAccessManager.serverUnavailable).toHaveBeenCalledTimes(2)
+    await cancel()
+    await expect(runtime.getServerUrl()).resolves.toBe('http://127.0.0.1:49321')
+    runtime.stopAll()
+  })
+
+  it('retains the live server after an update shutdown timeout for recovery and the next stop', async () => {
+    const runtime = createRuntime()
+    const { prepare, cancel } = updateShutdownFixture(runtime)
+    await runtime.startServer()
+    const server = sidecarMocks.serverChildren[0]!
+    vi.useFakeTimers()
+    try {
+      const failed = expect(prepare()).rejects.toThrow('Runtime processes did not exit')
+      await vi.advanceTimersByTimeAsync(16_000)
+      await failed
+      server.emit('error', new Error('stop unconfirmed'))
+      await expect(runtime.getServerUrl()).rejects.toThrow(/shutting down/)
+      let stopped = false
+      const retry = prepare().then(() => { stopped = true })
+      await vi.advanceTimersByTimeAsync(1)
+      expect(stopped).toBe(false)
+      server.exit()
+      await retry
+      expect(sidecarMocks.serverChildren).toHaveLength(1)
+      await cancel()
+      await expect(runtime.getServerUrl()).resolves.toBe('http://127.0.0.1:49322')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('blocks a delayed port reservation from creating a proxy bridge after update shutdown', async () => {
+    let releasePort!: (port: number) => void
+    const port = new Promise<number>(resolve => { releasePort = resolve })
+    const bridge = { start: vi.fn(async () => 'http://127.0.0.1:49123'), stop: vi.fn(async () => {}) }
+    const runtime = createRuntime({
+      reserveServerPort: () => port,
+      resolveSystemProxy: async () => 'DIRECT',
+      proxyBridge: bridge,
+    })
+    const { prepare, cancel } = updateShutdownFixture(runtime)
+    const starting = runtime.startServer()
+    await prepare()
+    releasePort(49321)
+    await expect(starting).rejects.toThrow('server startup stopped')
+    expect(bridge.start).not.toHaveBeenCalled()
+    expect(sidecarMocks.spawnSidecar).not.toHaveBeenCalled()
+    await cancel()
+    await runtime.getServerUrl()
+    expect(bridge.start).toHaveBeenCalledOnce()
+    runtime.stopAll()
+  })
+
+  it('refuses installation when before-quit overtakes a pending update shutdown', async () => {
+    const runtime = createRuntime()
+    const { prepare, cancel, context } = updateShutdownFixture(runtime)
+    await runtime.startServer()
+    const server = sidecarMocks.serverChildren[0]!
+    const preparing = prepare()
+    await waitForMockCalls(server.kill, 1)
+    context.isQuitting = true
+    const quitting = runtime.stopAllAndWait()
+    server.exit()
+    await quitting
+    await expect(preparing).rejects.toThrow('quitting')
+    await cancel()
+    await expect(runtime.getServerUrl()).rejects.toThrow(/shutting down/)
+    expect(sidecarMocks.serverChildren).toHaveLength(1)
+  })
+
+  it('keeps update shutdown in force if a cancellation settles during before-quit', async () => {
+    const runtime = createRuntime()
+    const { prepare, cancel, cancelInstall, context } = updateShutdownFixture(runtime)
+    await prepare()
+    let finish!: () => void
+    cancelInstall.mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve }))
+    const cancelling = cancel()
+    context.isQuitting = true
+    await runtime.stopAllAndWait()
+    finish()
+    await cancelling
+    await expect(runtime.getServerUrl()).rejects.toThrow(/shutting down/)
+    expect(sidecarMocks.spawnSidecar).not.toHaveBeenCalled()
   })
 
   it('waits for real server shutdown cleanup before the first restart attempt', async () => {

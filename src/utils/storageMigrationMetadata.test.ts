@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, test } from 'bun:test'
-import { cp, link, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
+import { cp, link, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { relocateManagedData } from './storageMigrationMetadata.js'
+import { loadInstalledPluginsFromDisk } from './plugins/installedPluginsManager.js'
+import { loadKnownMarketplacesConfig } from './plugins/marketplaceManager.js'
 
 const roots: string[] = []
 afterEach(async () => {
@@ -21,12 +23,121 @@ async function fixture() {
   const put = async (relativePath: string, value: unknown) => {
     const file = join(source, relativePath)
     await mkdir(join(file, '..'), { recursive: true })
-    await writeFile(file, typeof value === 'string' ? value : JSON.stringify(value))
+    await writeFile(file, typeof value === 'string' || Buffer.isBuffer(value) ? value : JSON.stringify(value))
   }
   return { root, source, target, stage, put }
 }
 
 describe('copied storage metadata migration', () => {
+  const wholeRoot = {
+    internalDirectory: 'echoflow-code', sourceInternalDirectory: 'cc-haha', writeRelocations: false,
+  } as const
+
+  test.each([
+    ['connectors/state.json', '{"schemaVersion":1,"connectors":{},"extra":"\xff"}'],
+    ['plugins/known_marketplaces.json', '{"local":{"installLocation":"external","source":{"source":"url"},"extra":"\xff"}}'],
+    ['cowork_plugins/installed_plugins_v2.json', '{"version":2,"plugins":{},"extra":"\xff"}'],
+  ])('whole-root migration rejects malformed UTF-8 in %s before rewriting it', async (file, text) => {
+    const { source, target, stage, put } = await fixture()
+    const bytes = Buffer.from(text, 'latin1')
+    await put(file, bytes)
+    await cp(source, stage, { recursive: true })
+    await expect(relocateManagedData(source, target, stage, wholeRoot)).rejects.toThrow()
+    expect(await readFile(join(stage, file))).toEqual(bytes)
+    expect(await readFile(join(source, file))).toEqual(bytes)
+  })
+
+  test('whole-root migration preserves BOM and genuine replacement characters in legacy connector and plugin paths', async () => {
+    const { source, target, stage, put } = await fixture()
+    const files = (root: string) => {
+      const directory = join(root, 'connectors/runtime/工具\uFFFD')
+      const installation = { directory, command: join(directory, 'bin'), args: ['--dir', directory], env: { DWS_CONFIG_DIR: directory, extra: source } }
+      const market = { installLocation: directory, lastUpdated: '2026-01-01', source: { source: 'directory', path: directory, extra: source } }
+      return {
+        'connectors/state.json': { schemaVersion: 0, connectors: { dingtalk: { installation } } },
+        'plugins/known_marketplaces.json': { version: market },
+        'plugins/installed_plugins.json': { version: 1, plugins: { 'tool@version': { installPath: directory, installedAt: '2026-01-01', version: '1', extra: source } } },
+      }
+    }
+    const encode = (value: unknown) => '\uFEFF' + JSON.stringify(value) + '\r\n'
+    for (const [file, value] of Object.entries(files(source))) await put(file, encode(value))
+    const receipt = '{"version":2,"previousRoots":[],"mappings":[],"extra":true}\n'
+    await put('echoflow-code/storage-relocations.json', receipt)
+    await cp(source, stage, { recursive: true })
+    await relocateManagedData(source, target, stage, wholeRoot)
+    for (const [file, value] of Object.entries(files(target))) {
+      expect(await readFile(join(stage, file))).toEqual(Buffer.from(encode(value)))
+    }
+    expect(await readFile(join(stage, 'echoflow-code/storage-relocations.json'), 'utf8')).toBe(receipt)
+    await rename(stage, target)
+    const previous = process.env.CLAUDE_CONFIG_DIR
+    const previousCache = process.env.CLAUDE_CODE_PLUGIN_CACHE_DIR
+    try {
+      process.env.CLAUDE_CONFIG_DIR = target
+      delete process.env.CLAUDE_CODE_PLUGIN_CACHE_DIR
+      const expected = files(target)
+      expect(loadInstalledPluginsFromDisk().plugins['tool@version']?.[0]).toMatchObject(
+        expected['plugins/installed_plugins.json'].plugins['tool@version'],
+      )
+      expect((await loadKnownMarketplacesConfig()).version?.installLocation).toBe(
+        expected['plugins/known_marketplaces.json'].version.installLocation,
+      )
+    } finally {
+      if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR
+      else process.env.CLAUDE_CONFIG_DIR = previous
+      if (previousCache === undefined) delete process.env.CLAUDE_CODE_PLUGIN_CACHE_DIR
+      else process.env.CLAUDE_CODE_PLUGIN_CACHE_DIR = previousCache
+    }
+  })
+
+  test.each(['utf8', 'utf16le'] as const)('whole-root migration preserves %s numeric fields while rebasing only installed plugin paths', async encoding => {
+    const { source, target, stage, put } = await fixture()
+    const file = 'cowork_plugins/installed_plugins_v2.json'
+    const contents = (root: string) => `{"version":2,"plugins":{"p@m":[{"installPath":${JSON.stringify(join(root, 'plugins/cache'))},"extra":{"id":9007199254740993,"path":${JSON.stringify(source)}}}]}}\n`
+    const bytes = (root: string) => Buffer.from((encoding === 'utf16le' ? '\uFEFF' : '') + contents(root), encoding)
+    await put(file, bytes(source))
+    await cp(source, stage, { recursive: true })
+    await relocateManagedData(source, target, stage, wholeRoot)
+    expect(await readFile(join(stage, file))).toEqual(bytes(target))
+    expect(await readFile(join(source, file))).toEqual(bytes(source))
+  })
+
+  test.each([
+    ['connectors/state.json', '{"schemaVersion":2,"connectors":{}}'],
+    ['plugins/installed_plugins.json', '{"version":3,"plugins":{}}'],
+    ['connectors/state.json', '{"schemaVersion":2,"schemaVersion":1,"connectors":{}}'],
+    ['plugins/installed_plugins.json', '{"version":3,"version":2,"plugins":{}}'],
+  ])('whole-root migration leaves future or ambiguous versions untouched in %s', async (file, text) => {
+    const { source, target, stage, put } = await fixture()
+    await put(file, text)
+    await cp(source, stage, { recursive: true })
+    await expect(relocateManagedData(source, target, stage, wholeRoot)).rejects.toThrow()
+    expect(await readFile(join(stage, file), 'utf8')).toBe(text)
+  })
+
+  test('relocation records retain precise extensions when another root is added', async () => {
+    const { source, target, stage, put } = await fixture()
+    const file = 'cc-haha/storage-relocations.json'
+    const raw = '\uFEFF{"version":1,"previousRoots":[],"externalId":9007199254740993}'
+    await put(file, raw)
+    await cp(source, stage, { recursive: true })
+    await relocateManagedData(source, target, stage)
+    const saved = await readFile(join(stage, file), 'utf8')
+    expect(saved).toContain('9007199254740993')
+    expect(JSON.parse(saved).previousRoots).toEqual([source])
+    expect(await readFile(join(source, file), 'utf8')).toBe(raw)
+  })
+
+  test('relocation records reject a shadowed version before any path rewrite', async () => {
+    const { source, target, stage, put } = await fixture()
+    const file = 'cc-haha/storage-relocations.json'
+    const raw = '{"version":3,"version":1,"previousRoots":[]}'
+    await put(file, raw)
+    await cp(source, stage, { recursive: true })
+    await expect(relocateManagedData(source, target, stage)).rejects.toThrow()
+    expect(await readFile(join(stage, file), 'utf8')).toBe(raw)
+  })
+
   test('preserves both runtime and canonical roots and relocates canonical connector paths from an alias', async () => {
     const { root, source, target, stage, put } = await fixture()
     const alias = join(root, 'runtime-alias')

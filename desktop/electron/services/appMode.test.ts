@@ -133,6 +133,48 @@ describe('Electron complete-root mode service', () => {
   })
 
   it.each([
+    '{"version":2,"mode":"default"}',
+    '{"mode":"default","schemaVersion":1}',
+    '{"mode":"portable","mo\\u0064e":"default"}',
+    '{"mode":"unknown"}',
+    '[]',
+  ])('protects the native preference on selection and save of an unsupported mode %s', original => {
+    const fakeApp = app()
+    const file = path.join(fakeApp.getPath('userData'), 'app-mode.json')
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    fs.writeFileSync(file, original)
+    expect(() => setAppMode(fakeApp, { mode: 'default', portableDir: null }, {})).toThrow()
+    expect(() => determineStartupPortableDir(fakeApp, {})).toThrow()
+    expect(fs.readFileSync(file, 'utf8')).toBe(original)
+  })
+
+  it('preserves precise mode extensions through a BOM-prefixed selection and save', () => {
+    const fakeApp = app()
+    const file = path.join(fakeApp.getPath('userData'), 'app-mode.json')
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    fs.writeFileSync(file, '\uFEFF{"mode":"DEFAULT","extra":{"id":9007199254740993}}', 'utf16le')
+    expect(determineStartupPortableDir(fakeApp, {})).toBeNull()
+    setAppMode(fakeApp, { mode: 'default', portableDir: null }, {})
+    expect(fs.readFileSync(file, 'utf8')).toContain('9007199254740993')
+  })
+
+  it('protects a mode replacement made while flushing a staged selection', () => {
+    const fakeApp = app()
+    const file = path.join(fakeApp.getPath('userData'), 'app-mode.json')
+    const original = { mode: 'default', extra: 'keep' }
+    writeMode(fakeApp, original)
+    const flush = fs.fsyncSync
+    vi.spyOn(fs, 'fsyncSync').mockImplementationOnce(fd => {
+      flush(fd)
+      fs.writeFileSync(file + '.next', JSON.stringify(original))
+      fs.renameSync(file + '.next', file)
+    })
+    expect(() => setAppMode(fakeApp, { mode: 'default', portableDir: null }, {})).toThrow(/changed/)
+    expect(fs.readFileSync(file, 'utf8')).toBe(JSON.stringify(original))
+    expect(fs.readdirSync(path.dirname(file))).toEqual(['app-mode.json'])
+  })
+
+  it.each([
     null, [], {}, { mode: 'portable', portable_dir: null }, { mode: 'portable', portable_dir: '' },
     { mode: 'portable', portable_dir: 'relative-data' }, { mode: 'unknown', portable_dir: '/tmp/custom' },
   ].map(value => [value] as const))('rejects malformed historical selections without silently choosing the default: %j', value => {

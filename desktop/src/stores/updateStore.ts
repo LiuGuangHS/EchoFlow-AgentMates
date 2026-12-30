@@ -15,6 +15,7 @@ export type UpdateStatus =
   | 'downloaded'
   | 'installing'
   | 'restarting'
+  | 'waiting-for-mac'
   | 'error'
 
 type CheckOptions = {
@@ -51,6 +52,7 @@ let pendingUpdate: DesktopUpdate | null = null
 let pendingUpdateProxyKey: string | null = null
 let pendingUpdateDownloaded = false
 let downloadPromise: Promise<void> | null = null
+let latestCheck = 0
 let startupCheckPromise: Promise<void> | null = null
 let relaunchWatchdog: ReturnType<typeof setTimeout> | null = null
 let periodicCheckTimer: ReturnType<typeof setInterval> | null = null
@@ -62,15 +64,39 @@ function clearRelaunchWatchdog() {
   relaunchWatchdog = null
 }
 
+function macDownloadPending(error: unknown) {
+  return getErrorMessage(error).includes('[UPDATE_MAC_PENDING]')
+}
+
+function showPendingMacDownload() {
+  // Closing the wrapper would issue another cancel IPC. The native request
+  // stays with the main process until a later check can offer it again.
+  replacePendingUpdate(null, null)
+  useUpdateStore.setState({ ...initialUpdateState, status: 'waiting-for-mac', checkedAt: Date.now() })
+}
+
+async function recoverForRetry(host: DesktopHost, update: DesktopUpdate) {
+  let waitingForMac = false
+  try {
+    if (await host.updates.cancelInstall(update.selectionId) === false) return false
+  } catch (error) {
+    waitingForMac = macDownloadPending(error)
+    // A lost cancellation reply after relaunch leaves native acceptance unknown.
+    if (!waitingForMac && useUpdateStore.getState().status === 'restarting') return false
+  }
+  if (pendingUpdate !== update || !isInstalling(useUpdateStore.getState().status)) return false
+  void host.runtime.getServerUrl().catch(() => undefined)
+  if (waitingForMac) showPendingMacDownload()
+  return !waitingForMac
+}
+
 function scheduleRelaunchWatchdog(host: DesktopHost, update: DesktopUpdate) {
   clearRelaunchWatchdog()
   relaunchWatchdog = setTimeout(async () => {
     relaunchWatchdog = null
     if (pendingUpdate !== update || useUpdateStore.getState().status !== 'restarting') return
 
-    const cancelled = await host.updates.cancelInstall(update.selectionId).catch(() => false)
-    if (cancelled === false || pendingUpdate !== update || useUpdateStore.getState().status !== 'restarting') return
-    void host.runtime.getServerUrl().catch(() => undefined)
+    if (!await recoverForRetry(host, update)) return
     useUpdateStore.setState((state) => ({
       ...state,
       status: 'downloaded',
@@ -127,10 +153,6 @@ function getUpdateHost(): DesktopHost | null {
   return host.capabilities.updates ? host : null
 }
 
-function isDownloadInFlight() {
-  return !!downloadPromise && !!pendingUpdate && !pendingUpdateDownloaded
-}
-
 function hasAcceptedUpdate(status: UpdateStatus) {
   return status === 'downloading' || status === 'downloaded' || status === 'installing' || status === 'restarting'
 }
@@ -139,12 +161,16 @@ function isInstalling(status: UpdateStatus) {
   return status === 'installing' || status === 'restarting'
 }
 
-async function setPendingUpdate(next: DesktopUpdate | null, proxyKey: string | null) {
+function replacePendingUpdate(next: DesktopUpdate | null, proxyKey: string | null) {
   const previous = pendingUpdate
   pendingUpdate = next
   pendingUpdateProxyKey = next ? proxyKey : null
   pendingUpdateDownloaded = false
+  return previous
+}
 
+async function setPendingUpdate(next: DesktopUpdate | null, proxyKey: string | null) {
+  const previous = replacePendingUpdate(next, proxyKey)
   if (previous && !next) {
     try {
       await previous.close()
@@ -152,6 +178,15 @@ async function setPendingUpdate(next: DesktopUpdate | null, proxyKey: string | n
       // Ignore stale resource cleanup failures.
     }
   }
+}
+
+async function discardDownloadAfterProxyChange() {
+  const checkId = latestCheck
+  await setPendingUpdate(null, null)
+  if (checkId !== latestCheck || pendingUpdate) return
+  useUpdateStore.setState({
+    status: 'available', progressPercent: 0, downloadedBytes: 0, totalBytes: null, shouldPrompt: false,
+  })
 }
 
 async function refreshUpdateForAction(store: UpdateStore, automatic = false) {
@@ -288,27 +323,19 @@ export const useUpdateStore = create<UpdateStore>((set, get) => ({
   checkForUpdates: async ({ silent = false, autoDownload = true, background = false } = {}) => {
     const host = getUpdateHost()
     if (!host) return null
-    if (isInstalling(get().status)) return pendingUpdate
+    const status = get().status
+    if (isInstalling(status)) return pendingUpdate
     const owner = connectionSignal()
     const enabled = useSettingsStore.getState().autoUpdateEnabled
     if ((silent || background) && !enabled) return null
+    // A new proxy applies to the next transfer. The accepted download still
+    // owns the shared native selection and its progress while settings change.
+    if (status === 'checking' || status === 'downloading') return pendingUpdate
+    if (background && (status === 'downloaded' || !canRunBackgroundCheck(get().checkedAt))) return pendingUpdate
+
     const updateProxyKey = getUpdateProxyKey()
-    // A running download owns the pending update. Foreground and background
-    // checks alike must not reset the selection or the progress UI.
-    if (isDownloadInFlight()) {
-      if (get().status !== 'downloading') {
-        set((state) => ({ ...state, status: 'downloading', error: null }))
-      }
-      return pendingUpdate
-    }
-    // Background checks are best-effort: never interrupt an active download,
-    // install, or relaunch, and never run more often than every five minutes.
-    if (background) {
-      if (!canRunBackgroundCheck(get().checkedAt)) return pendingUpdate
-      if (downloadPromise && pendingUpdate) return pendingUpdate
-      const currentStatus = get().status
-      if (currentStatus === 'checking' || hasAcceptedUpdate(currentStatus)) return pendingUpdate
-    }
+    const checkId = ++latestCheck
+    const ownsCheck = () => checkId === latestCheck && get().status === 'checking'
     clearRelaunchWatchdog()
 
     set((state) => ({
@@ -320,27 +347,23 @@ export const useUpdateStore = create<UpdateStore>((set, get) => ({
     try {
       if (owner.aborted) return null
       let update = await host.updates.check(getUpdateCheckOptions())
-      // Electron wrappers share one native selection. Closing a late wrapper
-      // can cancel the new connection's install, so discard it untouched.
+      // Closing a late wrapper would send a cancellation to the same updater.
       if (owner.aborted) return null
-      if (isInstalling(get().status) || isDownloadInFlight()) return pendingUpdate
+      if (!ownsCheck()) return pendingUpdate
       const currentVersion = update ? await getCurrentAppVersion(host) : null
       if (owner.aborted) return null
-
-      // A download that started while this check was in flight keeps its wrapper
-      // and progress. Closing it would abort the transfer and reset the bar.
-      if (isInstalling(get().status) || isDownloadInFlight()) return pendingUpdate
-
+      if (!ownsCheck()) return pendingUpdate
       if (update && !isUpdateNewerThanCurrent(update.version, currentVersion)) {
         await closeIgnoredUpdate(update)
         if (owner.aborted) return null
-        if (isInstalling(get().status) || isDownloadInFlight()) return pendingUpdate
+        if (!ownsCheck()) return pendingUpdate
         update = null
       }
 
       await setPendingUpdate(update, updateProxyKey)
       if (owner.aborted) return null
-      if (isInstalling(get().status) || isDownloadInFlight()) return pendingUpdate
+      if (!ownsCheck()) return pendingUpdate
+
       const checkedAt = Date.now()
 
       if (!update) {
@@ -386,18 +409,15 @@ export const useUpdateStore = create<UpdateStore>((set, get) => ({
       return update
     } catch (error) {
       if (owner.aborted) return null
-      if (isInstalling(get().status)) return pendingUpdate
-      // A download that started while this check was in flight keeps its state.
-      if (isDownloadInFlight()) {
-        if (get().status !== 'downloading') {
-          set((state) => ({ ...state, status: 'downloading' }))
-        }
-        return pendingUpdate
+      if (!ownsCheck()) return pendingUpdate
+      if (macDownloadPending(error)) {
+        showPendingMacDownload()
+        return null
       }
       // Electron clears its selection before checking, including on failure.
       await setPendingUpdate(null, null)
       if (owner.aborted) return null
-      if (isInstalling(get().status) || isDownloadInFlight()) return pendingUpdate
+      if (!ownsCheck()) return pendingUpdate
       set({ shouldPrompt: false, progressPercent: 0, downloadedBytes: 0, totalBytes: null })
       if (!silent) {
         set((state) => ({
@@ -490,14 +510,7 @@ export const useUpdateStore = create<UpdateStore>((set, get) => ({
       if (pendingUpdate !== downloadingUpdate) return
       // The system proxy shown while a new host loads is only a placeholder.
       if (!useSettingsStore.getState().updateProxyPending && getUpdateProxyKey() !== downloadingProxyKey) {
-        await setPendingUpdate(null, null)
-        set((state) => ({
-          ...state,
-          status: 'available',
-          progressPercent: 0,
-          shouldPrompt: false,
-        }))
-        return
+        return discardDownloadAfterProxyChange()
       }
 
       pendingUpdateDownloaded = true
@@ -534,6 +547,7 @@ export const useUpdateStore = create<UpdateStore>((set, get) => ({
   installUpdate: async () => {
     const host = getUpdateHost()
     if (!host || isInstalling(get().status) || get().status === 'checking') return
+    if (downloadPromise && pendingUpdateProxyKey !== getUpdateProxyKey()) return
 
     let update = pendingUpdate
     if (!update || pendingUpdateProxyKey !== getUpdateProxyKey()) {
@@ -548,7 +562,10 @@ export const useUpdateStore = create<UpdateStore>((set, get) => ({
       if (!pendingUpdateDownloaded) {
         await get().downloadUpdate()
       }
-      if (!pendingUpdateDownloaded || update !== pendingUpdate || isInstalling(get().status)) return
+      if (!pendingUpdateDownloaded || update !== pendingUpdate || get().status !== 'downloaded') return
+      if (!useSettingsStore.getState().updateProxyPending && pendingUpdateProxyKey !== getUpdateProxyKey()) {
+        return discardDownloadAfterProxyChange()
+      }
 
       set((state) => ({
         ...state,
@@ -574,18 +591,12 @@ export const useUpdateStore = create<UpdateStore>((set, get) => ({
       // A timeout owns recovery once it fires, including any later manual retry.
       if (watchdog && watchdog !== relaunchWatchdog) return
       clearRelaunchWatchdog()
-      if (prepareInstallAttempted) {
-        try {
-          if (await host.updates.cancelInstall(update.selectionId) === false) return
-        } catch {
-          // A lost relaunch reply plus a lost cancellation reply leaves native
-          // acceptance unknown. Only failures before relaunch are safe to retry.
-          if (get().status === 'restarting') return
-        }
-        // prepareInstall stopped the local runtime; the app stays open, so
-        // bring it back the same way the relaunch watchdog does.
-        void host.runtime.getServerUrl().catch(() => undefined)
+      if (!watchdog && macDownloadPending(error)) {
+        // The prepare IPC refused before stopping services or acquiring consent.
+        showPendingMacDownload()
+        return
       }
+      if (prepareInstallAttempted && !await recoverForRetry(host, update)) return
       const message = getErrorMessage(error)
       // Electron can prepend its remote method name to the install error.
       const cacheError = message.match(/\[UPDATE_CACHE_INVALID\] (.*)/s)?.[1]

@@ -155,6 +155,7 @@ export const kr: Record<TranslationKey, string> = {
   'update.error.proxy': '업데이트 프록시를 사용할 수 없습니다. 프록시 설정을 확인하고 다시 시도하세요.',
   'update.error.download': '업데이트 다운로드에 실패했습니다. 다시 시도하세요.',
   'update.error.install': '업데이트를 다운로드했지만 설치에 실패했습니다. 다시 시도하세요.',
+  'update.waitingForMac': 'macOS에서 업데이트를 확인하고 있습니다. 잠시 후 업데이트를 다시 확인하세요.',
   'update.error.restart': '업데이트가 준비되었지만 앱을 자동으로 다시 시작하지 못했습니다.',
   'update.error.unknown': '업데이트를 완료하지 못했습니다. 나중에 다시 시도하세요.',
   'trace.open': 'Trace',

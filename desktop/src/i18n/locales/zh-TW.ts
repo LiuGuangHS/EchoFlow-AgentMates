@@ -155,6 +155,7 @@ export const zh: Record<TranslationKey, string> = {
   'update.error.proxy': '更新代理無法使用，請檢查代理設定後重試。',
   'update.error.download': '更新下載失敗，請重試。',
   'update.error.install': '更新已下載，但安裝失敗，請重試。',
+  'update.waitingForMac': '正在等候 macOS 確認更新。請稍後再按「檢查更新」。',
   'update.error.restart': '更新已準備好，但應用程式未能自動重新啟動。',
   'update.error.unknown': '更新未能完成，請稍後重試。',
   'trace.open': 'Trace',

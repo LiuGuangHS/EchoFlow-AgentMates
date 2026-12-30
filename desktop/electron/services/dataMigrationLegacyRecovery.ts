@@ -10,6 +10,8 @@ import type { AppModeAppLike } from './appMode'
 
 import { isEchoFlowOwnershipMarker, resolveStorageBinding } from '../../../src/utils/echoFlowConfigRoot'
 
+import { decodeJsonText, parseStoredJson } from '../../../src/utils/jsonRead'
+
 import { macOsKeychainRootSuffix } from '../../../src/utils/secureStorage/macOsKeychainRootSuffix'
 
 import { assertMigrationDirectory, assertMigrationManifest, assertUnlinkedDirectoryPath, canonicalPath, isWithin, migrationDirectoryIdentity, validateMigrationManifest, type MigrationDirectoryIdentity, type VerifiedMigrationFile } from './dataMigrationFiles'
@@ -132,7 +134,7 @@ async function productOwnedRoot(directory: string, shared: string): Promise<bool
   await assertUnlinkedDirectoryPath(directory)
   const stat = await fs.lstat(file)
   if (!stat.isFile() || stat.nlink !== 1) throw new Error('Invalid legacy product ownership marker')
-  const marker = JSON.parse(await fs.readFile(file, 'utf8'))
+  const marker = parseStoredJson(decodeJsonText(await fs.readFile(file)))
   if (!isEchoFlowOwnershipMarker(marker, directory)) throw new Error('Invalid or future legacy product ownership marker')
   return !isWithin(real, shared) && !isWithin(shared, real)
 }

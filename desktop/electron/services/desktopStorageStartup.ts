@@ -13,8 +13,8 @@ import { desktopStorageAdoptionLaunch, desktopStorageAdoptionSwitches, executeDe
 import { LEGACY_INTERNAL_DIRNAMES } from '../../../src/shared/brandCompatibility'
 
 const flatIndexFile = /^(?:index-v1|trace-index-v1|search-index-v1|scheduled-runs-v1)\.sqlite(?:-(?:wal|shm|journal))?$/
-const digest = (bytes: string): string => createHash('sha256').update(bytes).digest('hex')
-type ControlSnapshot = { directory: string; values: NonNullable<StorageMigrationSource['controls']>; appModeBytes?: string }
+const digest = (bytes: string | Uint8Array): string => createHash('sha256').update(bytes).digest('hex')
+type ControlSnapshot = { directory: string; values: NonNullable<StorageMigrationSource['controls']>; appModeBytes?: Uint8Array }
 export type DesktopStorageControls = {
   /** Only controls present before bootstrap writes any environment or Chromium paths. */
   roots: string[]
@@ -59,13 +59,13 @@ function retainedSelection(directory: string, executable: string, homeDir: strin
 }
 function controlSnapshot(directory: string): ControlSnapshot | null {
   const values: ControlSnapshot['values'] = {}
-  let appModeBytes: string | undefined
+  let appModeBytes: Uint8Array | undefined
   for (const name of legacyControlNames) {
     const file = path.join(directory, name)
     const stat = lstatSync(file, { bigint: true, throwIfNoEntry: false })
     if (!stat) continue
     if (!stat.isFile() || stat.nlink !== 1n) throw new Error(`Invalid legacy control file: ${file}`)
-    const bytes = readFileSync(file, 'utf8')
+    const bytes = readFileSync(file)
     values[name] = { digest: digest(bytes), dev: String(stat.dev), ino: String(stat.ino) }
     if (name === 'app-mode.json') appModeBytes = bytes
   }

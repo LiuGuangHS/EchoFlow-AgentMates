@@ -167,6 +167,7 @@ export function AboutSettings() {
   const downloadedText = formatBytes(downloadedBytes)
   const updateDescription = (() => {
     if (updateStatus === 'checking') return t('update.checking')
+    if (updateStatus === 'waiting-for-mac') return t('update.waitingForMac')
     if (error) return t('update.failed', { error })
     if (updateStatus === 'downloading') {
       return hasKnownProgress
@@ -276,7 +277,8 @@ export function AboutSettings() {
             )}
             description={(
               <>
-                <span className={`block ${error ? 'text-[var(--color-error)]' : ''}`}>{updateDescription}</span>
+                <span role={updateStatus === 'waiting-for-mac' ? 'status' : undefined}
+                  className={`block ${error ? 'text-[var(--color-error)]' : ''}`}>{updateDescription}</span>
                 {checkedAtText && (
                   <span className="mt-0.5 block">{t('update.checkedAt', { time: checkedAtText })}</span>
                 )}

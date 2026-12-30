@@ -79,6 +79,32 @@ test.each(['absent', 'present'])('0.7.7 nested indexes prove the published subtr
   expect(await fs.readFile(join(f.shared, 'settings.json'), 'utf8')).toBe(settings)
 })
 
+test.each([
+  '{"version":1,"devices":[{}]}',
+  '{"version":1,"devices":[],"schemaVersion":99}',
+  '{"version":1,"devices":[],"extension":"\xff"}',
+  '{"version":0,"devices":[]}',
+])('cold JSON migration rejects an unusable or unproven 0.7.7 device store: %s', async value => {
+  const f = await fixture()
+  const file = join(f.directory, 'public-access-devices.json')
+  const raw = Buffer.from(value, 'latin1')
+  await fs.writeFile(file, raw)
+  await expect(prepareStorageMigration(f)).rejects.toThrow()
+  expect((await executeStorageMigration(f)).state).toBe('blocked')
+  expect(await fs.readFile(file)).toEqual(raw)
+  expect(await fs.exists(join(f.binding.internalDir, 'public-access-devices.json'))).toBe(false)
+})
+
+test('cold JSON migration preserves BOM and extensions in a published 0.7.7 device store', async () => {
+  const f = await fixture()
+  const raw = Buffer.from('\uFEFF{"version":1,"devices":[],"extension":"旧\uFFFD"}\r\n')
+  await fs.writeFile(join(f.directory, 'public-access-devices.json'), raw)
+  const result = await executeStorageMigration(f)
+  expect(result.state, result.issues.join()).toBe('validation-required')
+  expect((await completeStorageMigration(f.binding, result.id!, hooks)).state).toBe('ready')
+  expect(await fs.readFile(join(f.binding.internalDir, 'public-access-devices.json'))).toEqual(raw)
+})
+
 async function checkpointedPair(file: string) {
   const db = new Database(file)
   let wal: Buffer

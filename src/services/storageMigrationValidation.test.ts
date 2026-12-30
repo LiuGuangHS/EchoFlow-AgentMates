@@ -99,6 +99,25 @@ test('a Windows source lock stays live through publication and releases on stdin
   await expect(lease.check()).rejects.toThrow(/snapshot/i)
 })
 
+test.each(['ready', 'lost'])('Windows snapshot waits for the destination handles in the original reader (%s)', async phase => {
+  const { operation, child, request, file } = snapshotFixture()
+  child.stdout.write('ready\n')
+  const lease = await operation
+  const target = join(tmpdir(), 'published.json')
+  try {
+    const pending = lease.check([target])
+    if (phase === 'lost') {
+      child.emit('close', 1)
+      await expect(pending).rejects.toThrow(/snapshot/i)
+    } else {
+      child.stdout.write('ready\r\n')
+      await pending
+      lease.assertHeld()
+    }
+    expect(request().trim().split('\n').map(line => JSON.parse(line))).toEqual([[file], [target]])
+  } finally { await lease.release() }
+})
+
 test.each(['refused', 'garbage', 'aborted', 'lost'])('Windows snapshot %s cannot authorize publication', async reason => {
   const { operation, child, controller } = snapshotFixture()
   if (reason === 'lost') {
@@ -120,15 +139,20 @@ test.skipIf(process.platform !== 'win32')('Windows snapshot holds only the selec
   const directory = await fixtureDirectory()
   const file = join(directory, '会话 original.jsonl')
   const unrelated = join(directory, 'unrelated.jsonl')
+  const target = join(directory, 'published.jsonl')
   await writeFile(file, 'original')
   const lease = await lockWindowsSnapshot([file], new AbortController().signal)
   try {
     await lease.check()
+    await writeFile(target, 'published')
+    await lease.check([target])
+    await expect(writeFile(target, 'changed')).rejects.toThrow()
     await expect(writeFile(file, 'changed')).rejects.toThrow()
     await writeFile(unrelated, 'unrelated')
     expect(await readFile(file, 'utf8')).toBe('original')
   } finally { await lease.release() }
   await writeFile(file, 'after')
+  await writeFile(target, 'after')
   expect(await readFile(file, 'utf8')).toBe('after')
 }, 20_000)
 

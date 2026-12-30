@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { assertUnlinkedDirectoryPath, type StorageMigrationHooks } from './storageMigration.js'
 import { assertMigrationQuiescent } from '../server/migrationInventory.js'
 import { upgradePersistentStorageValue } from '../server/services/persistentStorageMigrations.js'
+import { recoverProviderSettings } from '../server/services/providerSettingsCommit.js'
 import { createStorageMigrationCredentialHooks, systemMigrationCredentialStore } from './storageMigrationCredentials.js'
 import { preflightWindowsMigrationPermissions, preserveWindowsMigrationPermissions, restrictWindowsMigrationStaging } from './storageMigrationPermissions.js'
 import type { StorageBinding } from '../utils/echoFlowConfigRoot.js'
@@ -86,15 +87,16 @@ $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $handles = [Collections.Generic.List[IO.FileStream]]::new()
 try {
-  $paths = ConvertFrom-Json -InputObject ([Console]::In.ReadLine())
-  foreach ($path in $paths) {
-    if ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) { throw 'Unsupported snapshot entry' }
-    $handles.Add([IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read))
+  while ($null -ne ($line = [Console]::In.ReadLine())) {
+    $paths = ConvertFrom-Json -InputObject $line
+    if (!$paths) { throw 'No snapshot entries' }
+    foreach ($path in $paths) {
+      if ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) { throw 'Unsupported snapshot entry' }
+      $handles.Add([IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read))
+    }
+    [Console]::Out.WriteLine('ready')
+    [Console]::Out.Flush()
   }
-  if (!$handles.Count) { throw 'No snapshot entries' }
-  [Console]::Out.WriteLine('ready')
-  [Console]::Out.Flush()
-  $null = [Console]::In.ReadLine()
 } finally {
   foreach ($handle in $handles) { $handle.Dispose() }
 }
@@ -103,7 +105,10 @@ try {
 export async function lockWindowsSnapshot(files: readonly string[], signal: AbortSignal, start: typeof spawn = spawn) {
   signal.throwIfAborted()
   const failure = new Error('Windows snapshot unavailable; close applications writing historical data and retry')
-  if (!files.length || files.some(file => !path.isAbsolute(file) || file.includes('\0'))) throw failure
+  const validate = (paths: readonly string[]) => {
+    if (!paths.length || paths.some(file => !path.isAbsolute(file) || file.includes('\0'))) throw failure
+  }
+  validate(files)
   const executable = path.win32.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
   const child = start(executable, [
     '-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(snapshotReader, 'utf16le').toString('base64'),
@@ -129,31 +134,51 @@ export async function lockWindowsSnapshot(files: readonly string[], signal: Abor
     const timeout = setTimeout(stop, 5000)
     try { await stopped } finally { clearTimeout(timeout) }
   }
-  const timeout = setTimeout(stop, 60_000)
-  try {
-    const ready = new Promise<void>(resolve => {
-      let output = ''
-      child.stdout.on('data', (chunk: Buffer) => {
-        output += chunk.toString('utf8')
-        if (output === 'ready\n' || output === 'ready\r\n') resolve()
-        else if (!'ready\r\n'.startsWith(output)) stop()
-      })
-    })
-    child.stdin.write(JSON.stringify(files) + '\n')
-    await Promise.race([ready, stopped])
+  // One reader retains both batches. Each acknowledgement covers all handles
+  // requested so far, including the new Local files after publication.
+  let acknowledge: (() => void) | undefined
+  let output = ''
+  child.stdout.on('data', (chunk: Buffer) => {
+    if (!acknowledge) return stop()
+    output += chunk.toString('utf8')
+    if (output === 'ready\n' || output === 'ready\r\n') {
+      acknowledge()
+      acknowledge = undefined
+      output = ''
+    } else if (!'ready\r\n'.startsWith(output)) stop()
+  })
+  const hold = async (paths: readonly string[]) => {
+    if (acknowledge) throw failure
+    const ready = new Promise<void>(resolve => { acknowledge = resolve })
+    const timeout = setTimeout(stop, 60_000)
+    try {
+      child.stdin.write(JSON.stringify(paths) + '\n')
+      await Promise.race([ready, stopped])
+      assertHeld()
+    } finally { clearTimeout(timeout) }
+  }
+  const check = async (additional?: readonly string[]) => {
     assertHeld()
-    return { check: async () => assertHeld(), assertHeld, release }
+    if (additional) {
+      validate(additional)
+      await hold(additional)
+    }
+  }
+  try {
+    await hold(files)
+    return { check, assertHeld, release }
   } catch (error) {
     stop()
     await release()
     throw error
-  } finally { clearTimeout(timeout) }
+  }
 }
 
 export function createStorageMigrationHooks(binding: StorageBinding): StorageMigrationHooks {
   return {
     ...(process.platform === 'win32' ? { hasIndependentWindowsInstall, lockWindowsSnapshot } : {}),
     assertQuiescent: roots => assertMigrationQuiescent(roots, [process.pid]),
+    recoverProviderSettings,
     validateSQLite: validateStorageSQLite,
     upgradeJson: upgradePersistentStorageValue,
     permissions: { restrictStaging: restrictWindowsMigrationStaging, preflight: preflightWindowsMigrationPermissions, preserve: preserveWindowsMigrationPermissions },

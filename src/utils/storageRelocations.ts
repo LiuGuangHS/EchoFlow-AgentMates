@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { join, posix, win32 } from 'node:path'
 import { getEchoFlowConfigDir, getEchoFlowInternalDir } from './echoFlowConfigRoot'
+import { decodeJsonText, parseStoredJson } from './jsonRead.js'
 import { LEGACY_INTERNAL_PATHS } from '../shared/brandCompatibility.js'
 
 export type StorageRelocations = {
@@ -25,7 +26,8 @@ export function activeStorageRoot(): string {
 export function readStorageRelocations(configDir = activeStorageRoot()): StorageRelocations {
   let value: unknown
   try {
-    value = JSON.parse(readFileSync(join(getEchoFlowInternalDir(configDir), 'storage-relocations.json'), 'utf8'))
+    const bytes = readFileSync(join(getEchoFlowInternalDir(configDir), 'storage-relocations.json'))
+    value = parseStoredJson(decodeJsonText(bytes))
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { version: 1, previousRoots: [] }
     throw new Error('Cannot read storage relocation metadata', { cause: error })

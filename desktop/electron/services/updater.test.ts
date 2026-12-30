@@ -554,6 +554,36 @@ describe('Electron updater service', () => {
     expect(service.hasDownloadedUpdate()).toBe(true)
   })
 
+  it.each(['finished', 'failed'])('checks a new proxy only after the previous transfer has %s', async outcome => {
+    const local = fakeUpdater()
+    const apply = vi.fn().mockResolvedValue(undefined)
+    const service = new ElectronUpdaterService(local, { apply })
+    const proxy = 'http://127.0.0.1:7890'
+    local.checkForUpdates
+      .mockResolvedValueOnce({ updateInfo: { version: '1.2.4' } })
+      .mockResolvedValueOnce({ updateInfo: { version: '1.3.0' } })
+    let finish!: () => void
+    const barrier = new Promise<void>(resolve => { finish = resolve })
+    local.downloadUpdate.mockImplementation(async () => {
+      await barrier
+      if (outcome === 'failed') throw new Error('transfer failed')
+    })
+    await service.checkForUpdates({ proxy })
+    const downloading = service.downloadUpdate(() => {})
+    const observed = Promise.allSettled([downloading])
+    await expect(service.checkForUpdates({ proxy: ' ' + proxy + ' ' })).resolves.toMatchObject({ version: '1.2.4' })
+    // A reloaded window has no renderer-side record of the first transfer.
+    const recheck = service.checkForUpdates()
+    expect(apply).toHaveBeenCalledTimes(1)
+    expect(local.checkForUpdates).toHaveBeenCalledTimes(1)
+    finish()
+    expect((await observed)[0].status).toBe(outcome === 'failed' ? 'rejected' : 'fulfilled')
+    await expect(recheck).resolves.toMatchObject({ version: '1.3.0' })
+    expect(apply.mock.calls).toEqual([[proxy], [null]])
+    expect(local.downloadUpdate).toHaveBeenCalledTimes(1)
+    expect(service.hasDownloadedUpdate()).toBe(false)
+  })
+
   it.each(['Started', 'Progress', 'Finished'])('isolates a closing window on %s from the other download subscriber', async phase => {
     const local = fakeUpdater()
     local.checkForUpdates.mockResolvedValue({ updateInfo: { version: '1.2.4' } })

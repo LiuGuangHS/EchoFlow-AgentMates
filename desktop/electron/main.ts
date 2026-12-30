@@ -30,7 +30,7 @@ import { configureP2PSessionPermissions, P2P_PARTITION, p2pEndpointUrl, p2pHostW
 import type { BrowserWindowTarget } from '../src/lib/desktopHost/types'
 import type { AntigravityRequest, DesktopLaunchAtLogin, DesktopPublicAccessConfiguration, DesktopPublicAccessStatus } from '../src/lib/desktopHost/types'
 import { app, autoUpdater as nativeAutoUpdater, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, nativeTheme, Notification, powerMonitor, powerSaveBlocker, safeStorage, screen, session, systemPreferences, WebContentsView, webContents } from 'electron'
-import { autoUpdater } from 'electron-updater'
+import { autoUpdater, DebUpdater } from 'electron-updater'
 import path from 'node:path'
 import { randomBytes } from 'node:crypto'
 import { readFileSync } from 'node:fs'
@@ -78,7 +78,7 @@ import type { WorkspaceBrowserMenuOptions } from '../src/lib/desktopHost/types'
 import { DeepLinkHandler, extractDeepLinkFromArgs } from './services/deepLinkHandler'
 import { acquireSingleInstanceLock } from './services/singleInstance'
 import { installTray, shouldInstallTray, type TrayController } from './services/tray'
-import { DesktopNsisUpdater, ElectronUpdaterService, updaterSessionProxyConfig } from './services/updater'
+import { DesktopDebUpdater, DesktopNsisUpdater, ElectronUpdaterService, updaterSessionProxyConfig } from './services/updater'
 import { wrapDifferentialHttpExecutor } from './services/differentialHttpExecutor'
 import { resolveDifferentialDownloadRequest, resolveDownloadFeedUrls, resolveUpdateFeedConfig } from './services/updateFeed'
 import { createUpdateSmokeUpdaterFromEnv } from './services/updateSmoke'
@@ -949,10 +949,15 @@ function resolveMainRendererServerAccess(): PreviewLocalAccess | null {
     : null
 }
 
+function createPlatformUpdater() {
+  if (process.platform === 'win32') return new DesktopNsisUpdater()
+  return autoUpdater instanceof DebUpdater ? new DesktopDebUpdater() : autoUpdater
+}
+
 function getUpdaterService() {
   if (updaterService) return updaterService
   const smokeUpdater = createUpdateSmokeUpdaterFromEnv(process.env)
-  const updater = smokeUpdater ?? (process.platform === 'win32' ? new DesktopNsisUpdater() : autoUpdater)
+  const updater = smokeUpdater ?? createPlatformUpdater()
   const diagnosticsFile = electronHostDiagnosticsFile(process.env)
   updaterService = new ElectronUpdaterService(updater, {
     async apply(proxy) {
@@ -1583,8 +1588,11 @@ function registerIpcHandlers() {
     openDialog(currentWindow(event), payload as Parameters<typeof openDialog>[1]))
   registerHandler(ELECTRON_IPC_CHANNELS.dialogSave, (event, payload) =>
     saveDialog(currentWindow(event), payload as Parameters<typeof saveDialog>[1]))
-  registerHandler(ELECTRON_IPC_CHANNELS.updateCheck, (_event, payload) =>
-    getUpdaterService().checkForUpdates(payload as Parameters<ElectronUpdaterService['checkForUpdates']>[0]))
+  registerHandler(ELECTRON_IPC_CHANNELS.updateCheck, (_event, payload) => {
+    const updater = getUpdaterService()
+    updater.assertMacDownloadSettled()
+    return updater.checkForUpdates(payload as Parameters<ElectronUpdaterService['checkForUpdates']>[0])
+  })
   registerHandler(ELECTRON_IPC_CHANNELS.updateDownload, (event, selectionId) => {
     const sender = event.sender
     return getUpdaterService().downloadUpdate(payload => {
@@ -1594,25 +1602,36 @@ function registerIpcHandlers() {
   registerHandler(ELECTRON_IPC_CHANNELS.updateInstall, (_event, selectionId) =>
     getUpdaterService().stageDownloadedUpdate(selectionId as string | undefined))
   registerHandler(ELECTRON_IPC_CHANNELS.updatePrepareInstall, async (_event, selectionId) => {
-    if (typeof selectionId === 'string') getUpdaterService().assertSelection(selectionId)
-    await publicAccessManager?.stop()
-    // stopAll() hands the runtime's children off without tracking them, so the
-    // before-quit stopAllAndWait() finds nothing left to wait for and the app
-    // can quit, and quitAndInstall start the installer, while the sidecar and
-    // its CLI children are still shutting down. Wait here, before the renderer
-    // asks for the relaunch. If they do not exit, fail the install so the
-    // renderer keeps the update retryable and brings the runtime back.
+    if (isQuitting) throw new Error('Application is quitting')
+    const updater = getUpdaterService()
+    const id = typeof selectionId === 'string' ? selectionId : undefined
+    if (id !== undefined) updater.assertSelection(id)
+    updater.assertMacDownloadSettled()
     try {
-      await getServerRuntime().stopAllAndWait()
+      // Pause recovery before draining the tunnel. A later onServerReady
+      // respects the user's current start/stop intent.
+      await getServerRuntime().prepareForUpdate(id, () => publicAccessManager?.serverUnavailable())
     } catch (error) {
       throw new Error(
         'The local runtime is still shutting down, so the update was not installed. Wait a moment and try again. ' +
           `(${error instanceof Error ? error.message : String(error)})`,
       )
     }
+    // Ordinary quit may have revoked the install while the sidecars drained.
+    if (isQuitting) throw new Error('Application is quitting')
   })
-  registerHandler(ELECTRON_IPC_CHANNELS.updateCancelInstall, (_event, selectionId) =>
-    getUpdaterService().cancelInstall(selectionId as string | undefined))
+  registerHandler(ELECTRON_IPC_CHANNELS.updateCancelInstall, async (_event, selectionId) => {
+    const updater = getUpdaterService()
+    const id = typeof selectionId === 'string' ? selectionId : undefined
+    const release = getServerRuntime().getUpdateCancellation(id)
+    const result = await updater.cancelInstall(id)
+    if (result === undefined) {
+      if (!isQuitting) release?.()
+      // Cancellation revokes quit consent even if Squirrel is still fetching.
+      updater.assertMacDownloadSettled(id)
+    }
+    return result
+  })
   registerHandler(ELECTRON_IPC_CHANNELS.updateRelaunch, (_event, selectionId) => {
     const updater = getUpdaterService()
     if (typeof selectionId === 'string' || updater.hasStagedUpdate()) {

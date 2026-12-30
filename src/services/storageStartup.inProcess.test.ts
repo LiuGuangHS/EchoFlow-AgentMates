@@ -103,6 +103,8 @@ describe.skipIf(process.platform !== 'linux')('in-process headless storage start
     const binding = config.resolveStorageBinding()
     const pending = await readStorageMigrationStatus(binding)
     expect(pending?.state).toBe('validation-required')
+    const migrationId = pending?.id
+    if (!migrationId) throw new Error('Missing pending storage migration ID')
 
     // Exercise the real binding without permanently pinning other suites to this fixture.
     const isolated: typeof config = await import(`../utils/echoFlowConfigRoot.js?startup=${encodeURIComponent(home)}`)
@@ -116,9 +118,9 @@ describe.skipIf(process.platform !== 'linux')('in-process headless storage start
       } })
       try {
         expect(validated).toBe(true)
-        expect(await readStorageMigrationStatus(binding)).toMatchObject({ id: pending!.id, state: 'ready' })
+        expect(await readStorageMigrationStatus(binding)).toMatchObject({ id: migrationId, state: 'ready' })
         const entries = await readdir(join(binding.internalDir, 'migrations'))
-        expect(entries.filter(name => /^[a-f0-9-]{36}$/.test(name))).toEqual([pending!.id])
+        expect(entries.filter(name => /^[a-f0-9-]{36}$/.test(name))).toEqual([migrationId])
         expect(isolated.getEchoFlowConfigDir()).toBe(root)
         expect(await readdir(writers)).toHaveLength(1)
         expect((await readdir(shared)).sort()).toEqual(['app.json', 'settings.json'])

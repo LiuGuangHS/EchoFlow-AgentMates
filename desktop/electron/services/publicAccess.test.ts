@@ -3,8 +3,10 @@ import { EventEmitter } from 'node:events'
 import fs, { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
+import { runInNewContext } from 'node:vm'
 import { PublicAccessManager, PUBLIC_ACCESS_CONSENT_VERSION, classifyPublicAccessError, migratePublicAccessSettings, readPublicAccessControlResponse } from './publicAccess'
 import { CloudflareTunnelError, type CloudflareTunnelExit, type CloudflareTunnelOptions, type CloudflareTunnelRoute, type CloudflareTunnelRouteWait } from './cloudflareTunnel'
+import { ElectronServerRuntime } from './serverRuntime'
 
 const directories: string[] = []
 const managers: PublicAccessManager[] = []
@@ -31,7 +33,7 @@ function fixture(saved?: unknown) {
   const directory = mkdtempSync(path.join(tmpdir(), 'cloudflare-host-test-'))
   directories.push(directory)
   const file = path.join(directory, 'public-access-private.json')
-  if (saved !== undefined) writeFileSync(file, typeof saved === 'string' ? saved : JSON.stringify(saved))
+  if (saved !== undefined) writeFileSync(file, typeof saved === 'string' || Buffer.isBuffer(saved) ? saved : JSON.stringify(saved))
   let reachable = true
   let proxyUrl: string | null = null
   const request = vi.fn(async (route: string, _method?: string, body?: unknown): Promise<unknown> => {
@@ -165,6 +167,74 @@ describe('Cloudflare settings migration', () => {
 describe('public access settings write protection', () => {
   const saved = { ...quick, version: 6, autoStart: true, consentVersion: PUBLIC_ACCESS_CONSENT_VERSION }
   const future = JSON.stringify({ ...saved, version: 8, extra: { keep: true } }, null, 2)
+
+  it.each([
+    '"version":9,"ver\\u0073ion":6',
+    '"version":6.0000000000000001',
+    '"version":6,"autoStart":false,"autoStart":true',
+  ])('denies restoration and explicit replacement of ambiguous settings %s', async fields => {
+    const original = JSON.stringify(saved).replace('"version":6,"autoStart":true', fields.includes('autoStart') ? fields : fields + ',"autoStart":true')
+    const f = fixture(original)
+    expect(await f.manager.restore()).toMatchObject({ state: 'unconfigured', error: 'configuration', autoStart: false })
+    await expect(f.manager.configure(quick)).rejects.toThrow(/configuration/i)
+    expect(f.startTunnel).not.toHaveBeenCalled()
+    expect(f.request).not.toHaveBeenCalled()
+    expect(readFileSync(f.file, 'utf8')).toBe(original)
+  })
+
+  it('never restores a rounded consent version and preserves precise private extensions', async () => {
+    const original = JSON.stringify(saved).replace(/"consentVersion":\d+/, '"consentVersion":' + PUBLIC_ACCESS_CONSENT_VERSION + '.0000000000000001,"extension":9007199254740993')
+    const f = fixture(original)
+    await f.manager.restore()
+    expect(f.request).not.toHaveBeenCalled()
+    expect(f.startTunnel).not.toHaveBeenCalled()
+    f.manager.setAutoStart(false)
+    expect(readFileSync(f.file, 'utf8')).toContain('9007199254740993')
+  })
+
+  it('keeps precise private fields during explicit repair and accepts malformed JSON reset', async () => {
+    const f = fixture('{"mode":"quick","localPort":null,"extension":9007199254740993}')
+    await f.manager.configure(quick)
+    expect(readFileSync(f.file, 'utf8')).toContain('9007199254740993')
+    const malformed = fixture('{"id":9007199254740993,')
+    await malformed.manager.configure(quick)
+    expect(malformed.manager.getStatus()).toMatchObject({ state: 'disabled', autoStart: false })
+  })
+
+  it('keeps an invalid numeric document intact until explicit repair', async () => {
+    const original = '9007199254740993'
+    const f = fixture(original)
+    expect(f.manager.getStatus()).toMatchObject({ state: 'unconfigured', error: 'configuration' })
+    expect(readFileSync(f.file, 'utf8')).toBe(original)
+    await f.manager.configure(quick)
+    expect(JSON.parse(readFileSync(f.file, 'utf8'))).toEqual(migratePublicAccessSettings({}))
+  })
+
+  it('protects damaged UTF-8 through startup, switches and explicit configuration', async () => {
+    const bytes = Buffer.from(JSON.stringify({ ...saved, extra: '~' }))
+    bytes[bytes.indexOf('~')] = 0xff
+    const f = fixture(bytes)
+    expect(readFileSync(f.file)).toEqual(bytes)
+    expect(await f.manager.restore()).toMatchObject({ error: 'configuration', autoStart: false })
+    expect(f.request).not.toHaveBeenCalled()
+    expect(() => f.manager.setAutoStart(false)).toThrow()
+    await expect(f.manager.configure(quick)).rejects.toThrow()
+    expect(readFileSync(f.file)).toEqual(bytes)
+  })
+
+  it('checks the version after a UTF-8 BOM before allowing explicit repair', async () => {
+    const original = '\uFEFF' + future
+    const f = fixture(original)
+    await expect(f.manager.configure(quick)).rejects.toThrow(/configuration/i)
+    expect(readFileSync(f.file, 'utf8')).toBe(original)
+  })
+
+  it('migrates supported UTF-8 BOM settings without losing extensions or an opt-out', () => {
+    const original = { ...quick, version: 5, p2pEnabled: false, extra: '保留' }
+    const f = fixture('\uFEFF' + JSON.stringify(original))
+    expect(f.manager.getStatus()).toMatchObject({ error: null, p2pEnabled: false })
+    expect(JSON.parse(readFileSync(f.file, 'utf8'))).toMatchObject({ ...original, version: 6 })
+  })
 
   it.each([{ version: 8 }, { version: '6' }, { version: null }, { version: -1 }, { version: 5.5 }, { schemaVersion: 8 }])(
     'leaves unsupported settings untouched through launch, restore and reconfiguration: %j',
@@ -311,6 +381,16 @@ describe('public access settings write protection', () => {
     writeFileSync(f.file, future)
     await expect(f.manager.configure(quick)).rejects.toThrow(/configuration/i)
     expect(readFileSync(f.file, 'utf8')).toBe(future)
+  })
+
+  it('refuses explicit repair after an identical damaged file replaces the original', async () => {
+    const f = fixture('{broken')
+    const pending = f.manager.configure(quick)
+    writeFileSync(f.file + '.next', '{broken')
+    fs.renameSync(f.file + '.next', f.file)
+    await expect(pending).rejects.toThrow(/changed/)
+    expect(readFileSync(f.file, 'utf8')).toBe('{broken')
+    expect(f.manager.getStatus()).toMatchObject({ state: 'unconfigured', error: 'configuration' })
   })
 
   it('keeps a replacement made while staging the new settings', () => {
@@ -964,6 +1044,44 @@ describe('Cloudflare gateway lifecycle', () => {
     await f.manager.stop()
     expect(retryStop).toHaveBeenCalledOnce()
     expect(f.manager.getStatus().state).toBe('disabled')
+  })
+
+  it.each(['active', 'stopped', 'consent withdrawn'])('resumes only a wanted gateway after an update fails (%s)', async state => {
+    const f = fixture()
+    await f.manager.start(PUBLIC_ACCESS_CONSENT_VERSION)
+    expect(f.manager.getStatus()).toMatchObject({ state: 'online', autoStart: false })
+    const source = readFileSync(path.join(import.meta.dirname, '../main.ts'), 'utf8')
+    const start = source.indexOf('registerHandler(ELECTRON_IPC_CHANNELS.updatePrepareInstall,')
+    const end = source.indexOf('registerHandler(ELECTRON_IPC_CHANNELS.updateCancelInstall,', start)
+    let prepare!: () => Promise<void>
+    const runtime = new ElectronServerRuntime({ desktopRoot: '/isolated/desktop', env: {} })
+    vi.spyOn(runtime, 'stopAllAndWait').mockImplementation(async () => {
+      // stopAll reports the sidecar loss again, after the first /disable.
+      await f.manager.serverUnavailable()
+      throw new Error('Runtime processes did not exit')
+    })
+    runInNewContext(source.slice(start, end), {
+      ELECTRON_IPC_CHANNELS: { updatePrepareInstall: 'prepare' },
+      isQuitting: false,
+      registerHandler: (_channel: string, handler: typeof prepare) => { prepare = handler },
+      publicAccessManager: f.manager,
+      getUpdaterService: () => ({ assertMacDownloadSettled: vi.fn() }),
+      getServerRuntime: () => runtime,
+    })
+    await expect(prepare()).rejects.toThrow('still shutting down')
+    expect(f.stop).toHaveBeenCalledOnce()
+    if (state === 'stopped') await f.manager.stop()
+    if (state === 'consent withdrawn') {
+      const saved = JSON.parse(readFileSync(f.file, 'utf8'))
+      writeFileSync(f.file, JSON.stringify({ ...saved, consentVersion: 0 }))
+    }
+    const beforeRecovery = readFileSync(f.file, 'utf8')
+    await f.manager.serverChanged()
+    expect(f.startTunnel).toHaveBeenCalledTimes(state === 'active' ? 2 : 1)
+    expect(f.manager.getStatus().state === 'online').toBe(state === 'active')
+    expect(readFileSync(f.file, 'utf8')).toBe(beforeRecovery)
+    expect(f.request).toHaveBeenNthCalledWith(1, '/enable', 'POST', { port: quick.localPort })
+    expect(f.request.mock.calls.find(([route]) => route === '/disable')).toEqual(['/disable', 'POST', { reason: 'restart' }])
   })
 
   it('restores the tunnel after a sidecar restart without reviving an explicitly stopped connection', async () => {

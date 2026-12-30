@@ -351,6 +351,19 @@ describe('desktop cold storage discovery', () => {
     expect(readdirSync(f.launch.binding.root)).toEqual([])
   })
 
+  it('retains the legacy custom root after consuming a UTF-16LE app-mode pointer', async () => {
+    const f = fixture()
+    const selected = path.join(f.home, 'portable-目录')
+    const pointer = Buffer.from('\uFEFF' + JSON.stringify({ mode: 'portable', portable_dir: selected }), 'utf16le')
+    mkdirSync(f.userData, { recursive: true })
+    writeFileSync(path.join(f.userData, 'app-mode.json'), pointer)
+    const startup = await initializeDesktopStorage(f.discover(), f.hooks, async () => {})
+    try {
+      expect(startup.binding.root).toBe(selected)
+      expect(readFileSync(path.join(selected, legacyStorageArchive(f.userData), 'app-mode.json'))).toEqual(pointer)
+    } finally { await startup.release() }
+  })
+
   it('retains the legacy custom root after consuming the app-mode pointer', async () => {
     const f = fixture()
     const selected = path.join(f.home, 'portable-root')

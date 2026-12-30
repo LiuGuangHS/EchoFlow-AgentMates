@@ -27,7 +27,7 @@ export function runningAppImage() {
 
 // The upstream AppImage installer unlinks the original before moving the cache
 // across filesystems. Stage on the destination volume and keep the cache for retry.
-export async function stageAppImage(pending: string, running: ReturnType<typeof runningAppImage>) {
+export async function stageAppImage(pending: string, running: ReturnType<typeof runningAppImage>, cacheDir?: string) {
   if (!running || running.current === pending) throw new Error('Invalid running AppImage path')
   const { current, original } = running
   if (!isSameFile(current, original)) throw new Error('Running AppImage changed since the update check')
@@ -77,7 +77,18 @@ export async function stageAppImage(pending: string, running: ReturnType<typeof 
         else if (isSameFile(current, staged)) renameSync(backup, current)
         throw error
       }
-      removeIfUnchanged(destination === current ? backup : current, original)
+      // relaunch() only schedules a start after exit. Keep the original outside
+      // pending, which electron-updater clears on a subsequent download.
+      const previous = destination === current ? backup : current
+      try {
+        if (!cacheDir || !isSameFile(previous, original)) return
+        const recovery = join(cacheDir, 'previous.AppImage')
+        linkSync(previous, recovery)
+        if (isSameFile(recovery, original)) removeIfUnchanged(previous, original)
+      } catch {
+        // Cross-device, unwritable or occupied cache: retain the local original.
+        // Never retry an already scheduled relaunch.
+      }
     }
     return { file, install, dispose: () => dispose(staged) }
   } catch (error) {

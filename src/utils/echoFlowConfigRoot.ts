@@ -6,6 +6,7 @@ import * as path from 'node:path'
 
 import { PRODUCT_IDENTITY, PRODUCT_NAME, PRODUCT_APP_ID, PRODUCT_CONFIG_DIR } from './productIdentity.generated'
 import { LEGACY_INTERNAL_DIRNAMES } from '../shared/brandCompatibility'
+import { decodeJsonText, parseStoredJson, stringifyJsonUpdate } from './jsonRead'
 
 export const ECHOFLOW_APP_NAME = PRODUCT_NAME
 export const ECHOFLOW_APP_ID = PRODUCT_APP_ID
@@ -71,7 +72,7 @@ function namedDefaultRoot(local: string, platform: 'win32' | 'darwin'): string {
   const file = lstatSync(marker, { throwIfNoEntry: false })
   if (!file) return current
   if (!file.isFile() || file.nlink !== 1) throw new Error('Linked or invalid previous desktop marker')
-  const value: unknown = JSON.parse(readFileSync(marker, 'utf8'))
+  const value = parseStoredJson(decodeJsonText(readFileSync(marker)))
   return isPreviousMarker(value) || isEchoFlowOwnershipMarker(value) ? previous : current
 }
 
@@ -118,7 +119,7 @@ function readWindowsProfileMarker(root: string): unknown {
   const file = lstatSync(marker, { throwIfNoEntry: false })
   if (!file) return
   if (!file.isFile() || file.nlink !== 1) throw new Error('Linked or invalid previous Windows marker')
-  return JSON.parse(readFileSync(marker, 'utf8'))
+  return parseStoredJson(decodeJsonText(readFileSync(marker)))
 }
 
 /** v0.7.7 used Local for storage. Its separate Roaming profile is never proof of ownership elsewhere. */
@@ -234,25 +235,30 @@ export function upgradeEchoFlowOwnershipMarker(value: unknown, directory: string
 export async function ensureEchoFlowConfigRoot(configDir = getEchoFlowConfigDir()): Promise<void> {
   await fs.mkdir(configDir, { recursive: true })
   const markerPath = getEchoFlowMarkerPath(configDir)
-  const file = await fs.lstat(markerPath).catch(error => {
+  const file = await fs.lstat(markerPath, { bigint: true }).catch(error => {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
   })
   if (!file) {
     await fs.writeFile(markerPath, JSON.stringify(buildEchoFlowOwnershipMarker(), null, 2) + '\n', { flag: 'wx', mode: 0o600 })
     return
   }
-  if (!file.isFile() || file.nlink !== 1) throw new Error('Linked or invalid storage ownership marker')
-  const raw = await fs.readFile(markerPath, 'utf8')
-  const existing: unknown = JSON.parse(raw)
+  if (!file.isFile() || file.nlink !== 1n) throw new Error('Linked or invalid storage ownership marker')
+  const raw = await fs.readFile(markerPath)
+  const existing = parseStoredJson(decodeJsonText(raw))
   const next = upgradeEchoFlowOwnershipMarker(existing, configDir)
   if (JSON.stringify(existing) === JSON.stringify(next)) return
-  const bytes = JSON.stringify(next, null, 2) + '\n'
+  const bytes = Buffer.from(stringifyJsonUpdate(next, raw) + '\n')
   const temporary = `${markerPath}.${randomUUID()}.tmp`
   try {
     await fs.writeFile(temporary, bytes, { flag: 'wx', mode: 0o600, flush: true })
-    const current = await fs.readFile(markerPath, 'utf8')
-    if (current === bytes) return
-    if (current !== raw) throw new Error('Storage ownership marker changed during upgrade')
+    // A replacement can contain the same bytes. Only upgrade the observed file.
+    const active = await fs.lstat(markerPath, { bigint: true })
+    if (!active.isFile() || active.nlink !== 1n) throw new Error('Linked or invalid storage ownership marker')
+    const current = await fs.readFile(markerPath)
+    if (current.equals(bytes)) return
+    if (active.dev !== file.dev || active.ino !== file.ino || !current.equals(raw)) {
+      throw new Error('Storage ownership marker changed during upgrade')
+    }
     await fs.rename(temporary, markerPath)
   } finally { await fs.rm(temporary, { force: true }) }
 }

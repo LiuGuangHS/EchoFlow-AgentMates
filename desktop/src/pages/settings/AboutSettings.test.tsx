@@ -100,6 +100,26 @@ it('keeps manual checking and installing available while automatic updates are o
   await screen.findByText((_, node) => node?.tagName === 'SPAN' && node.textContent === '版本 0.1.0')
 })
 
+it('offers another check while macOS is confirming the update', async () => {
+  await renderAboutSettings()
+  act(() => useUpdateStore.setState({ status: 'waiting-for-mac', availableVersion: null }))
+  expect(screen.getByRole('status')).toHaveTextContent('正在等待 macOS 确认更新')
+  const check = screen.getByRole('button', { name: '检查更新' })
+  expect(check).toBeEnabled()
+  fireEvent.click(check)
+  expect(useUpdateStore.getState().checkForUpdates).toHaveBeenCalledOnce()
+  expect(screen.queryByRole('button', { name: '安装并重启' })).not.toBeInTheDocument()
+  for (const [locale, confirmation] of [
+    ['en', 'Waiting for macOS to confirm the update'],
+    ['zh-TW', '正在等候 macOS 確認更新'],
+    ['jp', 'macOS がアップデートを確認するのを待っています'],
+    ['kr', 'macOS에서 업데이트를 확인하고 있습니다'],
+  ] as const) {
+    act(() => useSettingsStore.setState({ locale }))
+    expect(screen.getByRole('status')).toHaveTextContent(confirmation)
+  }
+})
+
 it('announces update progress only when the download size is known', async () => {
   useUpdateStore.setState({ status: 'downloading', downloadedBytes: 1024, totalBytes: 0 })
   await renderAboutSettings()

@@ -154,6 +154,7 @@ export const en = {
   'update.error.proxy': 'The update proxy is unavailable. Check your proxy settings and try again.',
   'update.error.download': 'The update download failed. Try again.',
   'update.error.install': 'The update is downloaded, but installation failed. Try again.',
+  'update.waitingForMac': 'Waiting for macOS to confirm the update. Check for updates again in a few minutes.',
   'update.error.restart': 'The update is ready, but the app did not restart automatically.',
   'update.error.unknown': 'The update could not be completed. Try again later.',
   'trace.open': 'Trace',

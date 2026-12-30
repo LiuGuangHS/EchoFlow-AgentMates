@@ -1,4 +1,9 @@
 import { act, fireEvent, render } from '@testing-library/react'
+import { EventEmitter } from 'node:events'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { runInNewContext } from 'node:vm'
+import { MacUpdater } from 'electron-updater/out/MacUpdater'
 import { createElement } from 'react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { browserHost } from '../lib/desktopHost/browserHost'
@@ -6,6 +11,7 @@ import { createElectronHost } from '../lib/desktopHost/electronHost'
 import type { DesktopUpdateDownloadEvent } from '../lib/desktopHost/types'
 import { ELECTRON_IPC_CHANNELS, type ElectronIpcChannel } from '../../electron/ipc/channels'
 import { ElectronUpdaterService, type ElectronUpdaterLike } from '../../electron/services/updater'
+import { ElectronServerRuntime } from '../../electron/services/serverRuntime'
 
 const check = vi.fn()
 const relaunch = vi.fn()
@@ -1175,6 +1181,93 @@ describe('updateStore', () => {
     }
   })
 
+  it.each(['watchdog', 'lost relaunch reply'])('does not stop services again while Squirrel lacks a receipt after %s', async outcome => {
+    const native = Object.assign(new EventEmitter(), { checkForUpdates: vi.fn(), quitAndInstall: vi.fn() })
+    const updater = Object.assign(Object.create(MacUpdater.prototype), {
+      autoRunAppAfterInstall: true,
+      nativeUpdater: native,
+      checkForUpdates: vi.fn(async () => ({ updateInfo: { version: '1.2.4' } })),
+      downloadUpdate: vi.fn(async () => []),
+    })
+    native.on('update-downloaded', () => { updater.squirrelDownloadedUpdate = true })
+    const service = new ElectronUpdaterService(updater)
+    const runtime = new ElectronServerRuntime({ desktopRoot: '/isolated/desktop', env: {} })
+    const stopAllAndWait = vi.spyOn(runtime, 'stopAllAndWait').mockResolvedValue(undefined)
+    const getServerUrl = vi.fn(async () => 'http://127.0.0.1:3456')
+    const source = readFileSync(join(import.meta.dirname, '../../electron/main.ts'), 'utf8')
+    const start = source.indexOf('registerHandler(ELECTRON_IPC_CHANNELS.updateCheck,')
+    const end = source.indexOf('registerHandler(ELECTRON_IPC_CHANNELS.updateRelaunch,', start)
+    type Handler = (event: unknown, payload?: unknown) => unknown
+    const handlers = new Map<ElectronIpcChannel, Handler>()
+    // Run the main-process handlers with only the TypeScript casts removed.
+    const registrations = source.slice(start, end)
+      .replace(" as Parameters<ElectronUpdaterService['checkForUpdates']>[0]", '')
+      .replaceAll(' as string | undefined', '')
+    runInNewContext(registrations, {
+      ELECTRON_IPC_CHANNELS,
+      registerHandler: (channel: ElectronIpcChannel, handler: Handler) => handlers.set(channel, handler),
+      getUpdaterService: () => service,
+      publicAccessManager: null,
+      getServerRuntime: () => runtime,
+      isQuitting: false,
+    })
+    let relaunchCalls = 0
+    window.desktopHost = createElectronHost({
+      async invoke<T>(channel: ElectronIpcChannel, payload?: unknown) {
+        if (channel === ELECTRON_IPC_CHANNELS.appGetVersion) return '1.0.0' as T
+        if (channel === ELECTRON_IPC_CHANNELS.runtimeGetServerUrl) return await getServerUrl() as T
+        if (channel === ELECTRON_IPC_CHANNELS.updateRelaunch) {
+          service.quitAndInstallDownloadedUpdate({}, payload as string | undefined)
+          if (++relaunchCalls === 1 && outcome === 'lost relaunch reply') throw new Error('IPC reply lost')
+          return undefined as T
+        }
+        const handler = handlers.get(channel)
+        if (!handler) throw new Error('Unexpected fixture IPC: ' + channel)
+        return await handler({ sender: { id: 1, isDestroyed: () => true } }, payload) as T
+      },
+      async subscribe() { return () => {} },
+    })
+    vi.resetModules()
+    const { useUpdateStore } = await import('./updateStore')
+    vi.useFakeTimers()
+    try {
+      const store = useUpdateStore.getState()
+      const selection = await store.checkForUpdates({ autoDownload: false })
+      await store.installUpdate()
+      await vi.advanceTimersByTimeAsync(15_000)
+      const timedOut = useUpdateStore.getState()
+      await store.installUpdate()
+      expect(stopAllAndWait).toHaveBeenCalledOnce()
+      expect(getServerUrl).toHaveBeenCalledOnce()
+      expect(timedOut).toMatchObject({
+        status: 'waiting-for-mac', shouldPrompt: false, availableVersion: null, availableSelectionId: undefined,
+        error: null,
+      })
+      await expect(store.checkForUpdates()).resolves.toBeNull()
+      await expect(window.desktopHost.updates.prepareInstall(selection?.selectionId)).rejects.toThrow('UPDATE_MAC_PENDING')
+      expect(stopAllAndWait).toHaveBeenCalledOnce()
+      expect(native.checkForUpdates).toHaveBeenCalledOnce()
+      expect(updater.checkForUpdates).toHaveBeenCalledOnce()
+      expect(service.hasStagedUpdate()).toBe(false)
+
+      const downloaded = outcome === 'watchdog'
+      native.emit(downloaded ? 'update-downloaded' : 'update-not-available')
+      expect(native.quitAndInstall).not.toHaveBeenCalled()
+      await store.checkForUpdates({ autoDownload: false })
+      await store.installUpdate()
+      if (!downloaded) native.emit('update-downloaded')
+      expect(native.checkForUpdates).toHaveBeenCalledTimes(downloaded ? 1 : 2)
+      expect(native.quitAndInstall).toHaveBeenCalledOnce()
+      expect(stopAllAndWait).toHaveBeenCalledTimes(2)
+      await vi.advanceTimersByTimeAsync(15_000)
+      expect(getServerUrl).toHaveBeenCalledOnce()
+      expect(useUpdateStore.getState().status).toBe('restarting')
+    } finally {
+      vi.clearAllTimers()
+      vi.useRealTimers()
+    }
+  })
+
   it('ignores a late relaunch rejection after a watchdog recovery and manual retry', async () => {
     let rejectFirst!: (error: Error) => void
     const firstReply = new Promise<void>((_, reject) => { rejectFirst = reject })
@@ -1404,6 +1497,113 @@ describe('updateStore', () => {
     expect(check).toHaveBeenNthCalledWith(2, { proxy: 'http://127.0.0.1:7890' })
     expect(freshDownload).toHaveBeenCalledTimes(1)
     expect(freshInstall).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([false, true])('keeps download ownership across proxy edits and a foreground check (restored=%s)', async restored => {
+    vi.resetModules()
+    const { useSettingsStore } = await import('./settingsStore')
+    const { useUpdateStore } = await import('./updateStore')
+    let finish!: () => void
+    const download = vi.fn((emit: (event: DesktopUpdateDownloadEvent) => void) => {
+      emit({ event: 'Started', data: { contentLength: 100 } })
+      emit({ event: 'Progress', data: { chunkLength: 40 } })
+      return new Promise<void>(resolve => { finish = resolve })
+    })
+    const selected = { version: '0.2.0', selectionId: 'first', download, close: vi.fn() }
+    check.mockResolvedValueOnce(selected).mockResolvedValue({ ...selected, download: vi.fn() })
+    const store = useUpdateStore.getState()
+    const originalProxy = useSettingsStore.getState().updateProxy
+    await store.checkForUpdates({ autoDownload: false })
+    const running = store.downloadUpdate()
+    useSettingsStore.setState({ updateProxy: { mode: 'manual', url: 'http://127.0.0.1:7890' } })
+    const foreground = await store.checkForUpdates()
+    const second = store.downloadUpdate()
+    const snapshot = useUpdateStore.getState()
+    if (restored) useSettingsStore.setState({ updateProxy: originalProxy })
+    finish()
+    await Promise.all([running, second])
+
+    expect(foreground).toBe(selected)
+    expect(snapshot).toMatchObject({ status: 'downloading', progressPercent: 40, downloadedBytes: 40 })
+    expect(check).toHaveBeenCalledOnce()
+    expect(download).toHaveBeenCalledOnce()
+    expect(selected.close).toHaveBeenCalledTimes(restored ? 0 : 1)
+    expect(useUpdateStore.getState()).toMatchObject({
+      status: restored ? 'downloaded' : 'available',
+      shouldPrompt: restored,
+      progressPercent: restored ? 100 : 0,
+    })
+  })
+
+  it.each([false, true])('keeps a download that finished while an earlier check was awaiting the application version (recheck=%s)', async recheck => {
+    vi.resetModules()
+    const { useUpdateStore } = await import('./updateStore')
+    const update = { version: '0.2.0', download: vi.fn().mockResolvedValue(undefined), close: vi.fn() }
+    const late = { ...update, download: vi.fn(), close: vi.fn() }
+    check.mockResolvedValueOnce(update).mockResolvedValueOnce(late)
+    const store = useUpdateStore.getState()
+    await store.checkForUpdates({ autoDownload: false })
+    let reply!: (version: string) => void
+    const version = new Promise<string>(resolve => { reply = resolve })
+    const getVersion = vi.fn().mockReturnValueOnce(version).mockResolvedValue('0.1.0')
+    window.desktopHost = {
+      ...window.desktopHost!,
+      app: { ...browserHost.app, getVersion },
+    }
+    const earlier = store.checkForUpdates()
+    await Promise.resolve()
+    expect(getVersion).toHaveBeenCalledOnce()
+    await store.downloadUpdate()
+    let finish!: () => void
+    const pending = new Promise<void>(resolve => { finish = resolve })
+    check.mockImplementationOnce(async () => {
+      await pending
+      return null
+    })
+    const next = recheck ? store.checkForUpdates({ autoDownload: false }) : null
+    reply('0.1.0')
+    const result = await earlier
+    const snapshot = useUpdateStore.getState()
+    finish()
+    await next
+    expect(result).toBe(update)
+    expect(late.download).not.toHaveBeenCalled()
+    expect(late.close).not.toHaveBeenCalled()
+    expect(snapshot.status).toBe(recheck ? 'checking' : 'downloaded')
+    expect(useUpdateStore.getState().status).toBe(recheck ? 'up-to-date' : 'downloaded')
+  })
+
+  it.each(['proxy', 'recheck'])('revalidates the selected download before shutdown when a %s intervenes', async change => {
+    vi.resetModules()
+    const { useSettingsStore } = await import('./settingsStore')
+    const { useUpdateStore } = await import('./updateStore')
+    const update = { version: '0.2.0', selectionId: 'first', download: vi.fn(), install: vi.fn(), close: vi.fn() }
+    let finish!: () => void
+    const barrier = new Promise<void>(resolve => { finish = resolve })
+    check.mockResolvedValueOnce(update).mockImplementationOnce(async () => {
+      await barrier
+      return null
+    })
+    const store = useUpdateStore.getState()
+    await store.checkForUpdates({ autoDownload: false })
+    let recheck: Promise<unknown> | undefined
+    const unsubscribe = useUpdateStore.subscribe(state => {
+      if (state.status !== 'downloaded') return
+      if (change === 'proxy') useSettingsStore.setState({ updateProxy: { mode: 'manual', url: 'http://127.0.0.1:7890' } })
+      else recheck = state.checkForUpdates({ autoDownload: false })
+    })
+    try {
+      await store.installUpdate()
+      expect(update.download).toHaveBeenCalledOnce()
+      expect(invoke).not.toHaveBeenCalled()
+      expect(update.install).not.toHaveBeenCalled()
+      expect(relaunch).not.toHaveBeenCalled()
+    } finally {
+      unsubscribe()
+      finish()
+      await recheck
+    }
+    expect(useUpdateStore.getState().status).toBe(change === 'proxy' ? 'available' : 'up-to-date')
   })
 
   it('does not publish update-ready when the proxy changes during download', async () => {

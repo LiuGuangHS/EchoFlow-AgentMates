@@ -1,3 +1,4 @@
+// @vitest-environment node
 import * as fs from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import { syncBuiltinESMExports } from 'node:module'
@@ -43,10 +44,11 @@ afterEach(async () => {
   for (const root of roots.splice(0)) await fs.rm(root, { recursive: true, force: true })
 })
 
-async function restartingFixture() {
+async function restartingFixture(targetMarker?: Buffer) {
   const f = await fixture()
   await f.put('app.json', JSON.stringify(buildEchoFlowOwnershipMarker()))
   await fs.cp(f.source, f.target, { recursive: true })
+  if (targetMarker) await fs.writeFile(path.join(f.target, 'app.json'), targetMarker)
   await fs.mkdir(f.userData)
   const id = 'released-restarting'
   const receipt = JSON.stringify({ version: 1, status: { id, sourceDir: f.source, targetDir: f.target, stage: 'restarting', cancellable: false }, stagingDir: path.join(f.target, `.cc-haha-migration-${id}`), oldMode: '{"mode":"default","unknown":42}', manifest: await migrationManifest(f.target), createdCredentials: [], credentials: [], unknown: { preserve: true } })
@@ -54,6 +56,12 @@ async function restartingFixture() {
   await fs.writeFile(path.join(f.userData, MIGRATION_JOURNAL_FILE), receipt)
   await fs.writeFile(path.join(f.userData, 'app-mode.json'), pointer)
   return { ...f, receipt, pointer }
+}
+
+function damagedMarker() {
+  const bytes = Buffer.from(JSON.stringify({ ...buildEchoFlowOwnershipMarker(), extra: '!' }))
+  bytes[bytes.lastIndexOf('!')] = 0xff
+  return bytes
 }
 
 describe('released v1 migration recovery fixtures', () => {
@@ -259,6 +267,45 @@ describe('released v1 migration recovery fixtures', () => {
     await expect(f.migration.recover()).rejects.toThrow('ownership-scoped cold import')
     expect(await fs.readFile(path.join(f.userData, MIGRATION_JOURNAL_FILE), 'utf8')).toBe(raw)
     expect(f.hooks.restart).not.toHaveBeenCalled()
+  })
+
+  it('blocks invalid UTF-8 in target app.json even when the restart manifest matches', async () => {
+    const bytes = damagedMarker()
+    const f = await restartingFixture(bytes)
+    await expect(f.migration.recover()).rejects.toThrow()
+    expect(f.hooks.restart).not.toHaveBeenCalled()
+    expect(await fs.readFile(path.join(f.target, 'app.json'))).toEqual(bytes)
+    expect(await fs.readFile(path.join(f.userData, MIGRATION_JOURNAL_FILE), 'utf8')).toBe(f.receipt)
+  })
+
+  it('blocks invalid UTF-8 in source app.json before rollback changes the pointer or staging', async () => {
+    const f = await restartingFixture()
+    const journal = JSON.parse(f.receipt)
+    journal.status.stage = 'copying'
+    const raw = JSON.stringify(journal)
+    const file = path.join(f.userData, MIGRATION_JOURNAL_FILE)
+    await fs.writeFile(file, raw)
+    await fs.mkdir(journal.stagingDir)
+    const partial = path.join(journal.stagingDir, 'partial')
+    await fs.writeFile(partial, 'pending')
+    const bytes = damagedMarker()
+    await fs.writeFile(path.join(f.source, 'app.json'), bytes)
+    f.hooks.assertQuiescent = vi.fn(async () => {})
+    await expect(f.migration.recover()).rejects.toThrow()
+    expect(f.hooks.assertQuiescent).not.toHaveBeenCalled()
+    expect(await fs.readFile(path.join(f.source, 'app.json'))).toEqual(bytes)
+    expect(await fs.readFile(path.join(f.userData, 'app-mode.json'), 'utf8')).toBe(f.pointer)
+    expect(await fs.readFile(file, 'utf8')).toBe(raw)
+    expect(await fs.readFile(partial, 'utf8')).toBe('pending')
+  })
+
+  it('restarts with a BOM-prefixed app.json and preserves its manifest-covered bytes', async () => {
+    const bytes = Buffer.from('\uFEFF' + JSON.stringify({ ...buildEchoFlowOwnershipMarker(), extra: '保留' }))
+    const f = await restartingFixture(bytes)
+    expect(await f.migration.recover()).toBe('restart')
+    expect(f.hooks.restart).toHaveBeenCalledWith(f.target)
+    expect(await fs.readFile(path.join(f.target, 'app.json'))).toEqual(bytes)
+    expect(await fs.readFile(path.join(f.userData, MIGRATION_JOURNAL_FILE), 'utf8')).toBe(f.receipt)
   })
 
   it('blocks future receipts and future ownership markers without mutating user state', async () => {

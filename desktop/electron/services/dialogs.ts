@@ -1,12 +1,18 @@
 import type { BrowserWindow, OpenDialogOptions, SaveDialogOptions } from 'electron'
 import type { DialogOpenOptions, DialogSaveOptions } from '../../src/lib/desktopHost/types'
 
-export function toElectronOpenDialogOptions(options: DialogOpenOptions = {}): OpenDialogOptions {
+export function toElectronOpenDialogOptions(
+  options: DialogOpenOptions = {},
+  platform: NodeJS.Platform = process.platform,
+): OpenDialogOptions {
+  const properties: NonNullable<OpenDialogOptions['properties']> = [
+    options.directory ? 'openDirectory' : 'openFile',
+  ]
+  if (options.multiple) properties.push('multiSelections')
+  else if (options.directory && platform === 'darwin') properties.push('createDirectory')
+
   return {
-    properties: [
-      options.directory ? 'openDirectory' : 'openFile',
-      options.multiple ? 'multiSelections' : undefined,
-    ].filter(Boolean) as OpenDialogOptions['properties'],
+    properties,
     title: options.title,
     defaultPath: options.defaultPath,
     filters: options.filters,

@@ -5,6 +5,7 @@ import { homedir, hostname } from 'node:os'
 import { DatabaseSync } from 'node:sqlite'
 
 import { LOCAL_INDEX_SCHEMA_VERSION, migrateLocalIndexDatabase } from '../server/services/localIndex/migrations'
+import { migratePublicAccessStore } from '../server/publicAccessStore'
 import { captureSourceFingerprint, deserializeSourceFingerprint } from '../server/services/localIndex/sourceFingerprint'
 import { isScheduledTaskRevision } from '../server/services/scheduledTaskMigrations'
 
@@ -18,7 +19,7 @@ import { relocateManagedData } from '../utils/storageMigrationMetadata'
 
 import { relocateManagedStoragePath } from '../utils/managedStoragePath'
 
-import { readStorageRelocations } from '../utils/storageRelocations'
+import { parseStorageRelocations, readStorageRelocations } from '../utils/storageRelocations'
 
 import { resolveWhatsAppAuthPath, validateStoredAdapterConfig } from '../../adapters/common/config'
 import { validateStoredSessionMap } from '../../adapters/common/session-store'
@@ -287,13 +288,19 @@ export type StorageMigrationSource = {
   archive?: true
 }
 
-type WindowsSnapshotLock = { check(): Promise<void>; assertHeld?(): void; release(): Promise<void> }
+type WindowsSnapshotLock = {
+  /** Additional destinations must remain read-locked with the sources until release. */
+  check(additional?: readonly string[]): Promise<void>
+  assertHeld?(): void
+  release(): Promise<void>
+}
 
 export type StorageMigrationHooks = {
   /** Must drain/stop ALL known writers, including processes not using leases.
    * Throw if an external writer cannot be ruled out. Rechecked at boundaries. */
   assertQuiescent(roots: readonly string[]): Promise<void>
   lockWindowsSnapshot?(files: readonly string[], signal: AbortSignal): Promise<WindowsSnapshotLock>
+  recoverProviderSettings?(root: string): Promise<void>
   /** Positive NSIS evidence applies only when selecting new startup sources. */
   hasIndependentWindowsInstall?(): Promise<boolean>
   /** Must validate a stopped SQLite snapshot including its WAL, without mutating it. */
@@ -393,14 +400,31 @@ function selectedLegacyFile(source: StorageMigrationSource, name: string): boole
     source.layout === 'desktop-state' && legacyDesktopStateNames.includes(name as typeof legacyDesktopStateNames[number])
 }
 
-function assertLegacyDesktopState(name: string, value: unknown): void {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(`Unproven legacy desktop state: ${name}`)
-  const state = value as Record<string, unknown>
+async function selectedLegacyFiles(source: StorageMigrationSource) {
+  const files: { relative: string; identity: FileIdentity }[] = []
+  for (const relative of (await fs.readdir(source.directory)).sort()) {
+    if (selectedLegacyFile(source, relative)) files.push({ relative, identity: await regularIdentity(path.join(source.directory, relative)) })
+  }
+  return files
+}
+
+async function assertLegacyDesktopState(file: string, digest: string, shared: boolean): Promise<void> {
+  const name = path.basename(file)
+  // Preferences are copied byte-for-byte. Validate their ordinary numeric values.
+  const state = parseStoredJson(await readVerifiedJsonText(file, digest))
+  if (!storedObject(state) || 'version' in state || 'schemaVersion' in state) {
+    throw new Error(`Unproven legacy desktop state: ${name}`)
+  }
+  // A shared directory needs positive evidence of ownership. The desktop
+  // also accepts an absent bash_path inside an already owned profile.
+  const validTerminal = Object.hasOwn(state, 'bash_path')
+    ? state.bash_path === null || typeof state.bash_path === 'string'
+    : !shared
   const valid = name === 'window-state.json'
     ? ['x', 'y', 'width', 'height'].every(key => typeof state[key] === 'number' && Number.isFinite(state[key])) && Number(state.width) > 0 && Number(state.height) > 0 && typeof state.maximized === 'boolean'
     : name === 'appearance-state.json'
       ? typeof state.isDark === 'boolean' && typeof state.followSystem === 'boolean' && [state.background, state.lightBackground].every(color => typeof color === 'string' && /^#[0-9a-fA-F]{6}$/.test(color))
-      : name === 'terminal-config.json' && Object.hasOwn(state, 'bash_path') && (state.bash_path === null || typeof state.bash_path === 'string')
+      : name === 'terminal-config.json' && validTerminal
   if (!valid) throw new Error(`Unproven legacy desktop state: ${name}`)
 }
 
@@ -409,11 +433,17 @@ const isGlobalConfigName = (name: unknown): name is string => typeof name === 's
 const safeRelative = (value: unknown): value is string => typeof value === 'string' && !!value && !value.includes('\0') &&
   !path.isAbsolute(value) && !path.win32.isAbsolute(value) && value.split(/[\\/]/).every(part => !!part && part !== '.' && part !== '..')
 
-const archiveStateDestination = path.join('echoflow-code', sessionArchiveStateName)
+const INTERNAL_DIR = 'echoflow-code'
 
-const archiveMarkerDestination = path.join('echoflow-code', sessionArchiveMarkerName)
+const archiveStateDestination = path.join(INTERNAL_DIR, sessionArchiveStateName)
+
+const archiveMarkerDestination = path.join(INTERNAL_DIR, sessionArchiveMarkerName)
 
 const archiveDestinations = [archiveStateDestination, archiveMarkerDestination]
+
+const relocationDestination = path.join(INTERNAL_DIR, 'storage-relocations.json')
+const deviceStoreDestination = path.join(INTERNAL_DIR, 'public-access-devices.json')
+const mergedDestinations = new Set([relocationDestination, ...archiveDestinations])
 
 const transactionHome = (binding: StorageBinding): string => path.join(binding.internalDir, 'migrations')
 
@@ -443,12 +473,13 @@ async function syncDirectory(directory: string): Promise<void> {
   try { await handle.sync() } finally { await handle.close() }
 }
 
-async function durableJson(file: string, value: unknown): Promise<void> {
+async function durableJson(file: string, value: unknown, beforeRename?: (temporary: string) => Promise<void>): Promise<void> {
   await assertUnlinkedDirectoryPath(path.dirname(file))
   const temporary = `${file}.${randomUUID()}.tmp`
   try {
     const handle = await fs.open(temporary, 'wx', 0o600)
     try { await handle.writeFile(JSON.stringify(value, null, 2) + '\n'); await handle.sync() } finally { await handle.close() }
+    await beforeRename?.(temporary)
     await fs.rename(temporary, file)
     await syncDirectory(path.dirname(file))
   } finally { await fs.rm(temporary, { force: true }) }
@@ -700,8 +731,8 @@ async function ownership(markerRoot: string): Promise<void> {
   const file = path.join(markerRoot, 'app.json')
   let value: unknown
   try {
-    await regularIdentity(file)
-    value = JSON.parse(await fs.readFile(file, 'utf8'))
+    const identity = await regularIdentity(file)
+    value = await readManagedJson(file, identity.digest)
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new Error(`Unproven or future storage ownership: ${markerRoot}`)
     throw error
@@ -865,7 +896,7 @@ async function recordApprovedFileSource(binding: StorageBinding, id: string, opt
   if (isWithin(directory, binding.root)) throw new Error('The approved source cannot contain the selected root')
   const source: StorageMigrationSource = { directory, markerRoot: directory, layout: 'approved-external', approval: id, approvedFiles: files, destination: options.destination, approvalCategory: options.approvalCategory }
   assertSourceScope(source, binding)
-  const receipts = []
+  const receipts: ApprovedStorageFile[] = []
   for (const [index, file] of files.entries()) {
     const identity = options.approvalCategory === 'im-adapters'
       ? await inspectImFile(binding, file, path.basename(file), directory)
@@ -1452,6 +1483,16 @@ function parseStorageJournal(value: unknown, binding: StorageBinding, id: string
   return journal
 }
 
+// Keep the observed file identity out of the persisted protocol. A writer may
+// only replace the exact journal it read or last published under the lock.
+const journalFiles = new WeakMap<StorageJournal, FileIdentity>()
+
+function journalIdentity(journal: StorageJournal): FileIdentity {
+  const identity = journalFiles.get(journal)
+  if (!identity) throw new Error('Missing storage journal identity')
+  return identity
+}
+
 async function readJournals(binding: StorageBinding, onlyId?: string): Promise<StorageJournal[]> {
   const directory = transactionHome(binding)
   if (!await present(directory)) return []
@@ -1469,8 +1510,9 @@ async function readJournals(binding: StorageBinding, onlyId?: string): Promise<S
     await assertUnlinkedDirectoryPath(transaction)
     const file = path.join(transaction, journalName)
     if (!await present(file)) throw new Error(`Incomplete migration transaction requires inspection: ${id}`)
-    await regularIdentity(file)
-    const journal = parseStorageJournal(JSON.parse(await fs.readFile(file, 'utf8')), binding, id)
+    const identity = await regularIdentity(file)
+    const journal = parseStorageJournal(await readManagedJson(file, identity.digest), binding, id)
+    journalFiles.set(journal, identity)
     await assertMigrationDirectory(binding.root, journal.rootIdentity)
     await assertMigrationDirectory(transaction, journal.transactionIdentity)
     for (const [index, source] of journal.sources.entries()) {
@@ -1490,11 +1532,31 @@ async function readJournals(binding: StorageBinding, onlyId?: string): Promise<S
   return journals
 }
 
+async function writeTrackedJson(file: string, value: unknown, previous: FileIdentity | null): Promise<FileIdentity> {
+  let next: FileIdentity
+  await durableJson(file, value, async temporary => {
+    next = await regularIdentity(temporary)
+    if (previous) await checkFile(file, previous)
+    else if (await present(file)) throw new Error('Storage receipt changed before publication')
+  })
+  return next!
+}
+
 async function saveJournal(binding: StorageBinding, journal: StorageJournal): Promise<void> {
   await assertMigrationDirectory(binding.root, journal.rootIdentity)
   const transaction = transactionPath(binding, journal.id)
   await assertMigrationDirectory(transaction, journal.transactionIdentity)
-  await durableJson(path.join(transaction, journalName), journal)
+  const identity = await writeTrackedJson(path.join(transaction, journalName), journal, journalIdentity(journal))
+  journalFiles.set(journal, identity)
+}
+
+async function blockTransaction(binding: StorageBinding, journal: StorageJournal, error: unknown): Promise<StorageMigrationResult> {
+  journal.state = 'blocked'
+  journal.issues = [issue(error)]
+  try { await saveJournal(binding, journal) } catch (saveError) {
+    if (issue(saveError) !== journal.issues[0]) journal.issues.push(issue(saveError))
+  }
+  return resultOf(journal)
 }
 
 function resultOf(journal: StorageJournal): StorageMigrationResult { return { state: journal.state, id: journal.id, issues: [...journal.issues] } }
@@ -1589,12 +1651,16 @@ function assertSourceScope(source: StorageMigrationSource, binding: StorageBindi
   if (source.destination !== undefined && (!safeRelative(source.destination) || isWithin(source.directory, path.join(binding.root, source.destination)))) throw new Error('Invalid or self-overlapping storage destination')
 }
 
-async function readManagedJson(file: string, digest?: string): Promise<unknown> {
+async function readVerifiedJsonText(file: string, digest?: string): Promise<string> {
   const bytes = await fs.readFile(file)
   if (digest !== undefined && createHash('sha256').update(bytes).digest('hex') !== digest) {
     throw new Error(`Migration file bytes changed: ${file}`)
   }
-  return parseStoredJson(decodeJsonText(bytes), {
+  return decodeJsonText(bytes)
+}
+
+async function readManagedJson(file: string, digest?: string): Promise<unknown> {
+  return parseStoredJson(await readVerifiedJsonText(file, digest), {
     reviver: preserveStoredNumber,
     isVersionField: path.basename(file) === 'scheduled_tasks.json' ? isScheduledTaskRevision : undefined,
   })
@@ -1604,7 +1670,23 @@ function storedObject(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value) && !isRawJsonValue(value)
 }
 
-async function assertLegacyProviders(directory: string): Promise<void> {
+async function readRelocationRecord(file: string, digest: string) {
+  const record = parseStorageRelocations(await readManagedJson(file, digest))
+  if (record.version === 1 && Object.hasOwn(record, 'mappings')) {
+    throw new Error('Conflicting storage relocation metadata: v1 already owns mappings')
+  }
+  return record
+}
+
+async function assertDeviceStore(file: string, digest: string, publishedLegacy = false) {
+  const saved = parseStoredJson(await readVerifiedJsonText(file, digest))
+  // Only v1 proves ownership of the unmarked 0.7.7 subtree. A marked
+  // profile can also contain earlier formats supported by the device owner.
+  if (publishedLegacy && (!storedObject(saved) || saved.version !== 1)) throw new Error('Unsupported legacy remote device store')
+  migratePublicAccessStore(saved)
+}
+
+async function assertLegacyProviders(directory: string): Promise<FileIdentity> {
   const file = path.join(directory, 'providers.json')
   const identity = await regularIdentity(file)
   const providers = await readManagedJson(file, identity.digest)
@@ -1618,6 +1700,7 @@ async function assertLegacyProviders(directory: string): Promise<void> {
         ['main', 'haiku', 'sonnet', 'opus'].every(key => typeof models[key] === 'string')
     })) throw new Error('Unproven legacy product subtree')
   await checkFile(file, identity)
+  return identity
 }
 
 const inspectionDirectory = (binding: StorageBinding): string => path.join(binding.root, '.echoflow-index-inspection')
@@ -1974,9 +2057,7 @@ async function collectSource(source: StorageMigrationSource, binding: StorageBin
       if (!indexes.has(file.relative) && !files.some(base => base.relative === file.relative.replace(/-(wal|shm|journal)$/, ''))) throw new Error(`Incomplete flat index snapshot: ${file.relative}`)
     }
   } else if (source.layout === 'desktop-state' || source.layout === 'legacy-controls') {
-    for (const name of (await fs.readdir(source.directory)).sort()) {
-      if (selectedLegacyFile(source, name)) files.push({ relative: name, identity: await regularIdentity(path.join(source.directory, name)) })
-    }
+    files.push(...await selectedLegacyFiles(source))
   } else await walk(source.directory)
   if (published) {
     const databases = [publishedIndex(files, 'index-v1.sqlite'), publishedIndex(files, 'search-index-v1.sqlite')]
@@ -2002,9 +2083,8 @@ async function collectSource(source: StorageMigrationSource, binding: StorageBin
     }
     if (devices) {
       const file = path.join(source.directory, devices.relative)
-      const saved = JSON.parse(await fs.readFile(file, 'utf8'))
+      await assertDeviceStore(file, devices.identity.digest, true)
       await checkFile(file, devices.identity)
-      if (saved?.version !== 1 || !Array.isArray(saved.devices)) throw new Error('Unsupported legacy remote device store')
     }
     const db = path.join(source.directory, 'db')
     for (const database of databases) await assertLegacyIndex(db, binding, database)
@@ -2016,7 +2096,9 @@ async function collectSource(source: StorageMigrationSource, binding: StorageBin
     }
   }
   for (const file of files) {
-    if (source.layout === 'desktop-state') assertLegacyDesktopState(file.relative, JSON.parse(await fs.readFile(path.join(source.directory, file.relative), 'utf8')))
+    if (source.layout === 'desktop-state' || (!source.archive && isCompleteSource(source) && legacyDesktopStateNames.some(name => name === file.relative))) {
+      await assertLegacyDesktopState(path.join(source.directory, file.relative), file.identity.digest, source.layout === 'desktop-state')
+    }
     if (!source.destination && legacyControlNames.includes(file.relative as typeof legacyControlNames[number]) && !source.controls?.[file.relative as typeof legacyControlNames[number]]) throw new Error(`Legacy control requires cold inspection: ${file.relative}`)
     const base = sqliteSidecarBase(file.relative)
     if (base !== file.relative && !historicalMaterial(destinationFor(source, file.relative)) && !files.some(other => other.relative === base)) {
@@ -2063,6 +2145,7 @@ async function assertBoundary(binding: StorageBinding, journal: StorageJournal, 
   await runMigrationBatches(journal.directories, directory =>
     assertMigrationDirectory(path.join(binding.root, directory.relative), directory.identity))
   await hooks.assertQuiescent([binding.root, ...journal.sources.map(source => source.directory)])
+  await checkFile(path.join(transactionPath(binding, journal.id), journalName), journalIdentity(journal))
   for (const source of journal.sources) {
     if (source.handoff && !['accepted', 'completed'].includes(journal.phase)) await checkFile(path.join(source.directory, source.handoff.relative), source.handoff.identity)
   }
@@ -2089,7 +2172,7 @@ async function reconcileCopyLink(transaction: string, target: string, digest: st
   return temporary
 }
 
-async function copyExclusive(source: string, target: string, digest: string, transaction: string, root: string, preserveTimes = false): Promise<void> {
+async function copyExclusive(source: string, target: string, digest: string, transaction: string, root: string, preserveTimes = false): Promise<FileIdentity> {
   const directory = path.dirname(target)
   if (!isWithin(root, directory)) throw new Error('Unsafe backup directory')
   await fs.mkdir(directory, { recursive: true, mode: 0o700 })
@@ -2128,10 +2211,12 @@ async function copyExclusive(source: string, target: string, digest: string, tra
       await fs.link(temporary, target)
     } finally { await fs.rm(temporary, { force: true }) }
   }
-  if ((await regularIdentity(target)).digest !== digest) throw new Error(`Copy verification failed: ${target}`)
+  const identity = await regularIdentity(target)
+  if (identity.digest !== digest) throw new Error(`Copy verification failed: ${target}`)
   // A recovered single-link backup may still lack a durable link or scratch unlink.
   await syncDirectory(directory)
   await syncDirectory(scratch)
+  return identity
 }
 
 export type StorageMigrationPlan = {
@@ -2320,8 +2405,12 @@ function orderSplitFiles(files: SplitFile[]) {
 async function splitInventory(input: StorageMigrationInput): Promise<SplitFile[]> {
   const files: SplitFile[] = []
   for (const source of input.sources) {
-    if (source.layout) {
-      files.push(...(await collectSource(source, input.binding, input.sources)).files)
+    if (source.layout === 'desktop-state') {
+      // Accepted snapshots are read-only. Verify their exact inventory even
+      // when a newer desktop would refuse to import those preferences today.
+      assertSourceScope(source, input.binding)
+      await assertUnlinkedDirectoryPath(source.directory)
+      files.push(...await selectedLegacyFiles(source))
       continue
     }
     const entries = await scanMigrationFiles(source.directory)
@@ -2362,6 +2451,7 @@ function assertSplitTranscripts(paths: unknown): void {
   }
 }
 
+// Each historical row binds its fingerprints to its own size_bytes.
 type SplitTranscriptIndex = Map<number, Set<string>>
 
 async function indexedSessionPaths(binding: StorageBinding, shared: string): Promise<Map<string, SplitTranscriptIndex>> {
@@ -2450,9 +2540,9 @@ async function retainedSessionFiles(snapshots: string): Promise<SplitFile[]> {
 
 async function readSplitReceipt(file: string, digest?: string): Promise<{ receipt: SplitReceipt; identity: FileIdentity }> {
   const identity = await regularIdentity(file)
-  const receipt = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(await fs.readFile(file)))
+  const receipt = await readManagedJson(file, identity.digest)
   await checkFile(file, identity)
-  if (!receipt || ![1, 2].includes(receipt.version) ||
+  if (!storedObject(receipt) || (receipt.version !== 1 && receipt.version !== 2) ||
       typeof receipt.digest !== 'string' || !/^[a-f0-9]{64}$/.test(receipt.digest) ||
       typeof receipt.provider !== 'string' || !/^[a-f0-9]{64}$/.test(receipt.provider)) throw new Error('Invalid Windows snapshot receipt')
   if (digest !== undefined && receipt.digest !== digest) throw new Error('Windows legacy storage changed after snapshot')
@@ -2466,26 +2556,32 @@ async function readSplitReceipt(file: string, digest?: string): Promise<{ receip
       throw new Error('Invalid Windows desktop state receipt')
     }
   }
-  return { receipt, identity }
+  return { receipt: receipt as SplitReceipt, identity }
 }
 
+// Only destinations known to predate the intent may differ from the source.
+// Old pending receipts cannot prove ownership of a conflicting local file.
 async function preservedSplitDesktopState(root: string, history: string, files: SplitFile[], previous?: SplitReceipt) {
   const recorded = previous?.version === 2 ? previous.preservedDesktopState : undefined
   const preserved: Record<string, string> = {}
+  const destinations = new Map<string, FileIdentity>()
   for (const file of files) {
     if (file.relative.includes(path.sep)) continue
     const target = path.join(root, file.relative)
     const expected = recorded?.[file.relative]
     if (!await present(target)) continue
     if (previous && !expected && (await inspectStorageCopyLink(history, target, file.identity.digest)).linked) continue
-    const { digest } = await regularIdentity(target)
-    if (previous && digest !== (expected ?? file.identity.digest)) throw new Error('Windows desktop state destination changed')
-    if (!previous || expected) preserved[file.relative] = digest
+    const identity = await regularIdentity(target)
+    if (previous && identity.digest !== (expected ?? file.identity.digest)) throw new Error('Windows desktop state destination changed')
+    if (!previous || expected) {
+      preserved[file.relative] = identity.digest
+      destinations.set(target, identity)
+    }
   }
   if (recorded && Object.keys(recorded).length !== Object.keys(preserved).length) {
     throw new Error('Windows desktop state destination changed')
   }
-  return preserved
+  return { preserved, destinations }
 }
 
 async function importWindowsSplitProfile(input: StorageMigrationInput): Promise<StorageMigrationResult> {
@@ -2552,6 +2648,7 @@ async function importWindowsSplitProfile(input: StorageMigrationInput): Promise<
     }
     await held.check()
     await verifySource()
+    // Once an intent exists, its retained bytes or v2 digest govern recovery.
     if (!previous) {
       for (const { relative, identity } of sessions) {
         const fingerprints = indexed.get(relative)?.get(identity.size)
@@ -2565,19 +2662,33 @@ async function importWindowsSplitProfile(input: StorageMigrationInput): Promise<
     const upgrade = hooks.upgradeJson
     for (const { relative, identity } of files) {
       const parts = relative.split(path.sep)
-      if (parts.length === 2 && parts[1] === 'settings.json') {
+      if (parts.length === 1) {
+        await assertLegacyDesktopState(path.join(shared, relative), identity.digest, true)
+      } else if (parts.length === 2 && parts[1] === 'settings.json') {
         upgrade(path.join(INTERNAL_DIR, 'settings.json'), await readManagedJson(path.join(shared, relative), identity.digest))
       }
     }
     const providers = path.join(binding.internalDir, 'providers.json')
     await assertLegacyProviders(binding.internalDir)
-    await assertLegacyProviders(path.join(shared, LEGACY_INTERNAL_DIR))
+    const legacyProviders = await assertLegacyProviders(path.join(shared, LEGACY_INTERNAL_DIR))
+    // Recovery owns the index → managed → user leases. Resolve it under the
+    // migration barrier before freezing Local, never over an existing intent.
+    const providerIntent = providers + '.pending'
+    if (!previous && hooks.recoverProviderSettings && await present(providerIntent)) {
+      await regularIdentity(providerIntent)
+      await hooks.recoverProviderSettings(binding.root)
+    }
+    const assertProviderReady = async () => {
+      if (await present(providerIntent)) throw new Error('Pending provider update conflicts with Windows snapshot')
+    }
+    await assertProviderReady()
     const before = await regularIdentity(providers)
     if (await present(path.dirname(history))) await assertUnlinkedDirectoryPath(path.dirname(history))
     await fs.mkdir(history, { recursive: true, mode: 0o700 })
     await assertUnlinkedDirectoryPath(history)
     await hooks.permissions.restrictStaging(history, signal)
-    const preserved = await preservedSplitDesktopState(binding.root, history, files, previous)
+    const { preserved, destinations } = await preservedSplitDesktopState(binding.root, history, files, previous)
+    await assertProviderReady()
     if (pending) await checkFile(intent, pending.identity)
     else if (await splitReceiptState(history)) throw new Error('Windows snapshot receipt changed during import')
     if (await present(accepted)) throw new Error('Conflicting Windows snapshot receipts')
@@ -2585,29 +2696,32 @@ async function importWindowsSplitProfile(input: StorageMigrationInput): Promise<
       ...previous, version: 2, digest, provider: previous?.provider ?? before.digest, transcripts, sessions: sessionDigest,
       ...(Object.keys(preserved).length ? { preservedDesktopState: preserved } : {}),
     }
-    if (!previous || previous.version === 1) await durableJson(intent, receipt)
-    const intentIdentity = pending?.receipt.version === 2 ? pending.identity : await regularIdentity(intent)
+    const intentIdentity = pending?.receipt.version === 2
+      ? pending.identity
+      : await writeTrackedJson(intent, receipt, pending?.identity ?? null)
     const verifyIntent = async () => {
+      await assertProviderReady()
       await checkFile(intent, intentIdentity)
       if (await present(accepted)) throw new Error('Conflicting Windows snapshot receipts')
       signal.throwIfAborted()
     }
+    await verifyIntent()
     const saved = path.join(history, 'local-providers.json')
     await copyExclusive(providers, saved, receipt.provider, history, binding.root)
     await runMigrationBatches(files, async file => {
       await copyExclusive(path.join(shared, file.relative), path.join(snapshots, file.relative), file.identity.digest, history, binding.root)
     })
     const providerPath = path.join(INTERNAL_DIR, 'providers.json')
-    const readProviders = async (file: string) => {
-      const value = await readManagedJson(file)
+    const readProviders = async (file: string, digest: string) => {
+      const value = await readManagedJson(file, digest)
       const upgraded = upgrade(providerPath, value) as { providers: { id: string }[]; providerOrder: string[]; activeId: string | null }
       if (!storedObject(value) || !Array.isArray(value.providers) || upgraded.providers.length !== value.providers.length) {
         throw new Error('Unsupported saved provider in Windows snapshot')
       }
       return upgraded
     }
-    const current = await readProviders(saved)
-    const older = await readProviders(path.join(snapshots, LEGACY_INTERNAL_DIR, 'providers.json'))
+    const current = await readProviders(saved, receipt.provider)
+    const older = await readProviders(path.join(snapshots, LEGACY_INTERNAL_DIR, 'providers.json'), legacyProviders.digest)
     const merged = mergeProviderIndexes(current, { ...older, activeId: current.activeId }, providerPath)
     const staged = path.join(history, 'providers-next.json')
     await durableJson(staged, merged)
@@ -2674,24 +2788,24 @@ async function importWindowsSplitProfile(input: StorageMigrationInput): Promise<
     await runMigrationBatches(publications, async ([target, file]) => {
       signal.throwIfAborted()
       await checkFile(path.join(shared, file.relative), file.identity)
-      await copyExclusive(path.join(snapshots, file.relative), target, file.identity.digest, history, binding.root, true)
+      const identity = await copyExclusive(path.join(snapshots, file.relative), target, file.identity.digest, history, binding.root, true)
+      destinations.set(target, identity)
     })
     await held.check()
-    await checkFile(providers, before)
     await checkFile(staged, next)
     await verifyIntent()
+    await checkFile(providers, before)
+    held.assertHeld?.()
+    signal.throwIfAborted()
     if (before.digest !== next.digest) await fs.rename(staged, providers)
     else await fs.unlink(staged)
-    await held.check()
-    await runMigrationBatches(publications, async ([target, file]) => {
-      if ((await regularIdentity(target)).digest !== file.identity.digest) throw new Error('Windows snapshot destination changed')
-    })
-    for (const [name, digest] of Object.entries(preserved)) {
-      if ((await regularIdentity(path.join(binding.root, name))).digest !== digest) throw new Error('Windows desktop state destination changed')
-    }
-    if ((await regularIdentity(providers)).digest !== next.digest) throw new Error('Provider publication changed')
+    // Pin published files before checking them. The final source enumeration
+    // can take long enough for an older writer to replace a verified target.
+    await held.check([providers, ...destinations.keys()])
+    await runMigrationBatches([...destinations], ([target, identity]) => checkFile(target, identity))
     await verifySource()
     await checkTaskSidecars()
+    await checkFile(providers, before.digest === next.digest ? before : next)
     await verifyIntent()
     held.assertHeld?.()
     signal.throwIfAborted()
@@ -2839,7 +2953,7 @@ export async function executeStorageMigration(input: StorageMigrationInput): Pro
       transactionIdentity: { ...identity, canonical: path.join(path.dirname(identity.canonical), id) }, globalConfigDestination,
       ...(input.legacySelection ? { legacySelection: input.legacySelection } : {}),
       state: 'blocked', phase: 'copying', sources, entries, directories: [], issues: [] }
-    await durableJson(path.join(pending, journalName), initial)
+    journalFiles.set(initial, await writeTrackedJson(path.join(pending, journalName), initial, null))
     await assertMigrationDirectory(pending, identity)
     await assertMigrationDirectory(binding.root, initial.rootIdentity)
     if (await present(transaction)) throw new Error('Storage transaction already exists')
@@ -2850,8 +2964,8 @@ export async function executeStorageMigration(input: StorageMigrationInput): Pro
     journal = initial
     return await advanceTransaction(binding, journal, hooks)
   } catch (error) {
-    if (journal) { journal.state = 'blocked'; journal.issues = [issue(error)]; await saveJournal(binding, journal) }
-    return { state: 'blocked', id: journal?.id, issues: [issue(error)] }
+    if (journal) return await blockTransaction(binding, journal, error)
+    return { state: 'blocked', issues: [issue(error)] }
   } finally { await release?.() }
 }
 
@@ -2874,13 +2988,60 @@ function mergeObject(a: unknown, b: unknown, label: string): unknown {
   return output
 }
 
-async function assertSQLiteCohorts(binding: StorageBinding, journal: StorageJournal): Promise<void> {
+async function assertPendingPreimages(binding: StorageBinding, journal: StorageJournal): Promise<void> {
+  const before = path.join(transactionPath(binding, journal.id), 'target-before')
+  if (journal.relocation?.baseline) {
+    const file = path.join(before, relocationDestination)
+    await regularIdentity(file)
+    await readRelocationRecord(file, journal.relocation.baseline.digest)
+  }
+  // Multiple source namespaces can share one publication and one preimage.
+  for (const destination of archiveDestinations) {
+    const entries = journal.entries.filter(entry => entry.destination === destination)
+    const entry = entries.find(item => item.publicationIntent) ?? entries[0] ??
+      journal.archiveFiles?.find(item => item.destination === destination)
+    if (!entry?.baseline) continue
+    const file = path.join(entry.publicationIntent ? before : binding.root, destination)
+    await regularIdentity(file)
+    const value = await readManagedJson(file, entry.baseline.digest)
+    if (destination === archiveStateDestination) migrateArchiveState(value)
+    else parseSessionArchiveMarker(value)
+  }
+}
+
+async function assertMigrationInputs(binding: StorageBinding, journal: StorageJournal): Promise<void> {
   const cohorts = new Map<string, string>()
   const transaction = transactionPath(binding, journal.id)
+  if (journal.phase !== 'copying') await assertPendingPreimages(binding, journal)
   for (const entry of journal.entries) {
     if (historicalMaterial(entry.destination)) continue
     const backup = path.join(transaction, 'sources', String(entry.source), entry.relative)
     if ((await regularIdentity(backup)).digest !== entry.original.digest) throw new Error(`Source backup changed: ${entry.relative}`)
+    // Older pending transactions may have accepted lossy JSON reads. Check
+    // their originals before publishing or accepting, including BOM-only edits.
+    if (entry.destination === deviceStoreDestination || mergedDestinations.has(entry.destination)) {
+      await checkFile(path.join(journal.sources[entry.source]!.directory, entry.relative), entry.original)
+    }
+    if (entry.destination === deviceStoreDestination) {
+      await assertDeviceStore(backup, entry.original.digest)
+    } else if (entry.destination === relocationDestination && journal.relocation) {
+      await readRelocationRecord(backup, entry.original.digest)
+    } else if (archiveDestinations.includes(entry.destination) && journal.phase !== 'copying') {
+      const value = await readManagedJson(backup, entry.original.digest)
+      if (entry.destination === archiveStateDestination) migrateArchiveState(value)
+      else parseSessionArchiveMarker(value)
+    } else if (entry.destination === 'app.json' || legacyDesktopStateNames.some(name => name === entry.destination)) {
+      const source = journal.sources[entry.source]!
+      await checkFile(path.join(source.directory, entry.relative), entry.original)
+      if (entry.destination === 'app.json') {
+        upgradeEchoFlowOwnershipMarker(await readManagedJson(backup, entry.original.digest), source.directory)
+        if (entry.baseline && entry.publicationIntent) {
+          const previous = path.join(transaction, 'target-before', entry.destination)
+          await regularIdentity(previous)
+          upgradeEchoFlowOwnershipMarker(await readManagedJson(previous, entry.baseline.digest), binding.root)
+        }
+      } else await assertLegacyDesktopState(backup, entry.original.digest, source.layout === 'desktop-state')
+    }
     if (!await isSQLiteFile(backup) && !(journal.sources[entry.source]!.layout && indexes.has(entry.relative))) continue
     const members = sqliteSuffixes.map(suffix => journal.entries.find(other => other.source === entry.source && other.relative === entry.relative + suffix))
     const shape = JSON.stringify(members.map(member => member?.original.digest ?? null))
@@ -2942,11 +3103,10 @@ async function prepareMergedArchives(binding: StorageBinding, journal: StorageJo
       return undefined
     }
     await checkFile(file, baseline)
-    const bytes = await fs.readFile(file)
-    if (createHash('sha256').update(bytes).digest('hex') !== baseline.digest) throw new Error(`Archive file changed during staging: ${destination}`)
-    return JSON.parse(bytes.toString('utf8'))
+    return readManagedJson(file, baseline.digest)
   }
-  const readStaged = async (entry?: ImportEntry): Promise<unknown> => entry && JSON.parse(await fs.readFile(stagedFile(binding, journal, entry), 'utf8'))
+  const readStaged = async (entry?: ImportEntry): Promise<unknown> =>
+    entry && readManagedJson(stagedFile(binding, journal, entry), entry.original.digest)
   const stateInput = await readTarget(archiveStateDestination)
   const markerInput = await readTarget(archiveMarkerDestination)
   let state = stateInput === undefined ? undefined : migrateArchiveState(stateInput)
@@ -3066,7 +3226,7 @@ function mergeProviderIndexes(left: Record<string, unknown>, value: Record<strin
 
 async function prepareMergedFiles(binding: StorageBinding, journal: StorageJournal, hooks: StorageMigrationHooks, signal: AbortSignal): Promise<void> {
   await prepareMergedArchives(binding, journal, signal)
-  await assertSQLiteCohorts(binding, journal)
+  await assertMigrationInputs(binding, journal)
   const groups = new Map<string, ImportEntry[]>()
   for (const entry of journal.entries) {
     const key = process.platform === 'win32' ? entry.destination.toLowerCase() : entry.destination
@@ -3074,7 +3234,7 @@ async function prepareMergedFiles(binding: StorageBinding, journal: StorageJourn
   }
   for (const entries of groups.values()) {
     const first = entries[0]!
-    if ([path.join('echoflow-code', 'storage-relocations.json'), archiveStateDestination, archiveMarkerDestination].includes(first.destination)) continue
+    if (mergedDestinations.has(first.destination)) continue
     const target = path.join(binding.root, first.destination)
     const digests = new Set([...(first.baseline ? [first.baseline.digest] : []), ...entries.map(entry => entry.stagedDigest!)])
     if (digests.size <= 1) continue
@@ -3082,19 +3242,24 @@ async function prepareMergedFiles(binding: StorageBinding, journal: StorageJourn
       throw new Error(`Conflicting storage entity (originals retained): ${first.destination}`)
     }
     const marker = first.destination === 'app.json'
-    const read = marker
-      ? async (file: string): Promise<unknown> => JSON.parse(await fs.readFile(file, 'utf8'))
-      : readManagedJson
-    const initial = await read(first.baseline ? target : stagedFile(binding, journal, first))
+    const initial: unknown = first.baseline
+      ? await readManagedJson(target, first.baseline.digest)
+      : await readManagedJson(stagedFile(binding, journal, first), first.stagedDigest)
     let merged: unknown = marker
       ? upgradeEchoFlowOwnershipMarker(initial, first.baseline ? binding.root : journal.sources[first.source]!.directory)
       : hooks.upgradeJson ? hooks.upgradeJson(first.destination, initial) : initial
     for (const entry of entries) {
-      const staged = await read(stagedFile(binding, journal, entry))
+      const staged = await readManagedJson(stagedFile(binding, journal, entry), entry.stagedDigest)
       const value = marker ? upgradeEchoFlowOwnershipMarker(staged, journal.sources[entry.source]!.directory) : staged
       if (first.destination.endsWith('providers.json') && storedObject(merged) && storedObject(value) && Array.isArray(merged.providers) && Array.isArray(value.providers)) {
         merged = mergeProviderIndexes(merged, value, first.destination)
       } else merged = mergeObject(merged, value, first.destination)
+    }
+    if (marker && first.baseline && JSON.stringify(initial) === JSON.stringify(merged)) {
+      // The active marker already represents the merge. Keep its exact bytes.
+      await checkFile(target, first.baseline)
+      for (const entry of entries) entry.published = first.baseline
+      continue
     }
     for (const entry of entries) {
       await durableJson(stagedFile(binding, journal, entry), merged)
@@ -3300,14 +3465,17 @@ async function advanceTransaction(binding: StorageBinding, journal: StorageJourn
       await copyExclusive(original, backup, entry.original.digest, transaction, binding.root, preserveTimes)
       await copyExclusive(backup, stagedFile(binding, journal, entry), entry.original.digest, transaction, binding.root, preserveTimes)
     }
+    // The transaction merges relocation inputs itself. Keep them out of the
+    // connector/plugin transform, which only handles a single root's mappings.
+    const dataEntries = journal.entries.filter(entry => entry.destination !== relocationDestination)
     // A second move includes the previous transaction history. Only overlap
     // private copies for a single handoff with distinct staging destinations.
     const handoff = journal.sources.length === 1 ? journal.sources[0]!.handoff : undefined
     if (handoff && !handoff.import &&
       new Set(journal.entries.map(entry => entry.destination.toLowerCase())).size === journal.entries.length) {
-      await runMigrationBatches(journal.entries, stageEntry)
+      await runMigrationBatches(dataEntries, stageEntry)
     } else {
-      for (const entry of journal.entries) await stageEntry(entry)
+      for (const entry of dataEntries) await stageEntry(entry)
     }
     for (let index = 0; index < journal.sources.length; index++) {
       const source = journal.sources[index]!
@@ -3317,13 +3485,14 @@ async function advanceTransaction(binding: StorageBinding, journal: StorageJourn
       await relocateManagedData(source.directory, binding.root, stage, { internalDirectory: INTERNAL_DIR, sourceInternalDirectory: source.destination ? undefined : LEGACY_INTERNAL_DIR, internalOnly: !!source.destination, writeRelocations: false })
     }
     for (const entry of journal.entries) {
+      if (entry.destination === relocationDestination) await stageEntry(entry)
       const staged = stagedFile(binding, journal, entry)
       if (im && (await inspectImFile(binding, staged, entry.relative, journal.sources[0]!.directory)).digest !== entry.original.digest) {
         throw new Error('Staged IM file changed')
       }
       if (entry.relative === '.config.json' && entry.destination === journal.globalConfigDestination) {
-        const value: unknown = JSON.parse(await fs.readFile(staged, 'utf8'))
-        if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid legacy global configuration')
+        const value = await readManagedJson(staged, entry.original.digest)
+        if (!storedObject(value)) throw new Error('Invalid legacy global configuration')
       }
       if (!historicalMaterial(entry.destination) && await isSQLiteFile(staged)) {
         if (!hooks.validateSQLite) throw new Error(`SQLite consistency validator required: ${entry.destination}`)
@@ -3385,12 +3554,13 @@ async function advanceTransaction(binding: StorageBinding, journal: StorageJourn
         else if (current) throw new Error(`IM target appeared during publication: ${entry.destination}`)
       }
     }
-    await assertSQLiteCohorts(binding, journal)
+    await assertMigrationInputs(binding, journal)
+    await prepareRelocations(binding, journal)
     for (const source of journal.sources) {
       for (const directory of source.directories) await ensurePublishedDirectory(binding, journal, destinationFor(source, directory.relative), path.join(source.directory, directory.relative), directory.mode)
     }
     for (const entry of journal.entries) {
-      if ([path.join('echoflow-code', 'storage-relocations.json'), archiveStateDestination, archiveMarkerDestination].includes(entry.destination)) continue
+      if (mergedDestinations.has(entry.destination)) continue
       await assertBoundary(binding, journal, hooks)
       await ensurePublishedDirectory(binding, journal, path.dirname(entry.destination), path.dirname(path.join(journal.sources[entry.source]!.directory, entry.relative)), 0o700)
       await publishFile(binding, journal, entry, stagedFile(binding, journal, entry))
@@ -3420,28 +3590,29 @@ async function advanceTransaction(binding: StorageBinding, journal: StorageJourn
   return resultOf(journal)
 }
 
-async function publishRelocations(binding: StorageBinding, journal: StorageJournal): Promise<void> {
-  const file = path.join(binding.internalDir, 'storage-relocations.json')
+async function prepareRelocations(binding: StorageBinding, journal: StorageJournal): Promise<void> {
+  const file = path.join(binding.root, relocationDestination)
   const transaction = transactionPath(binding, journal.id)
   const staged = path.join(transaction, 'relocations-next.json')
-  const imported = journal.entries.filter(entry => entry.destination === path.join('echoflow-code', 'storage-relocations.json'))
+  const imported = journal.entries.filter(entry => entry.destination === relocationDestination)
   if (!journal.relocation) {
     const baseline = await present(file) ? await regularIdentity(file) : null
-    const records: Record<string, unknown>[] = baseline ? [JSON.parse(await fs.readFile(file, 'utf8'))] : []
-    for (const entry of imported) records.push(JSON.parse(await fs.readFile(path.join(transaction, 'sources', String(entry.source), entry.relative), 'utf8')))
+    const records = baseline ? [await readRelocationRecord(file, baseline.digest)] : []
+    for (const entry of imported) {
+      const backup = path.join(transaction, 'sources', String(entry.source), entry.relative)
+      records.push(await readRelocationRecord(backup, entry.original.digest))
+    }
     let unknown: unknown = {}
     const roots: string[] = []
     const mappings: { from: string; to: string }[] = []
     for (const record of records) {
-      if (!record || (record.version !== 1 && record.version !== 2) || !Array.isArray(record.previousRoots) || !record.previousRoots.every(root => typeof root === 'string' && path.isAbsolute(root) && !root.includes('\0')) ||
-        (record.version === 2 && (!Array.isArray(record.mappings) || !record.mappings.every(item => item && typeof item.from === 'string' && path.isAbsolute(item.from) && !item.from.includes('\0') && (item.to === '.' || safeRelative(item.to)))))) throw new Error('Unsupported storage relocation metadata')
       const { version: _version, previousRoots, mappings: previousMappings, ...rest } = record
       unknown = mergeObject(unknown, rest, 'storage relocation metadata')
-      roots.push(...previousRoots as string[])
-      if (record.version === 2) mappings.push(...previousMappings as { from: string; to: string }[])
+      roots.push(...previousRoots)
+      if (previousMappings) mappings.push(...previousMappings)
       // V1 roots implied the old internal namespace; retain that interpretation
       // when upgrading, rather than mapping older images back into AgentMates.
-      for (const root of previousRoots as string[]) mappings.push({ from: path.join(root, LEGACY_INTERNAL_DIR), to: INTERNAL_DIR }, { from: root, to: '.' })
+      for (const root of previousRoots) mappings.push({ from: path.join(root, LEGACY_INTERNAL_DIR), to: INTERNAL_DIR }, { from: root, to: '.' })
     }
     for (let index = 0; index < journal.sources.length; index++) {
       const source = journal.sources[index]!
@@ -3466,12 +3637,18 @@ async function publishRelocations(binding: StorageBinding, journal: StorageJourn
       if (same && same.to !== mapping.to) throw new Error(`Conflicting storage relocation mapping: ${mapping.from}`)
       unique.set(mapping.from, same ? mergeObject(same, mapping, 'storage relocation mapping') as typeof mapping : mapping)
     }
-    if (baseline) await copyExclusive(file, path.join(transaction, 'target-before', 'echoflow-code', 'storage-relocations.json'), baseline.digest, transaction, binding.root)
+    if (baseline) await copyExclusive(file, path.join(transaction, 'target-before', relocationDestination), baseline.digest, transaction, binding.root)
     await durableJson(staged, { ...unknown as Record<string, unknown>, version: 2, previousRoots: [...new Set(roots)], mappings: [...unique.values()] })
     journal.relocation = { baseline, intent: await regularIdentity(staged) }
     await saveJournal(binding, journal)
   }
+}
+
+async function publishRelocations(binding: StorageBinding, journal: StorageJournal): Promise<void> {
+  const file = path.join(binding.root, relocationDestination)
+  const staged = path.join(transactionPath(binding, journal.id), 'relocations-next.json')
   const receipt = journal.relocation
+  if (!receipt) throw new Error('Missing storage relocation intent')
   if (!receipt.published) {
     const current = await present(file) ? await regularIdentity(file) : null
     if (!current || !sameFile(current, receipt.intent)) {
@@ -3486,7 +3663,9 @@ async function publishRelocations(binding: StorageBinding, journal: StorageJourn
     await saveJournal(binding, journal)
   }
   await checkFile(file, receipt.published)
-  for (const entry of imported) entry.published = receipt.published
+  for (const entry of journal.entries) {
+    if (entry.destination === relocationDestination) entry.published = receipt.published
+  }
   await saveJournal(binding, journal)
 }
 
@@ -3501,7 +3680,7 @@ async function assertPublishedFiles(binding: StorageBinding, journal: StorageJou
 
 async function validatePublished(binding: StorageBinding, journal: StorageJournal, hooks: StorageMigrationHooks): Promise<void> {
   await assertBoundary(binding, journal, hooks)
-  await assertSQLiteCohorts(binding, journal)
+  await assertMigrationInputs(binding, journal)
   await assertPublishedFiles(binding, journal)
   const whatsapp = await whatsappTransaction(binding, journal.sources, journal)
   if (whatsapp) {
@@ -3554,7 +3733,7 @@ export async function recoverStorageMigration(binding: StorageBinding, hooks: St
         return resultOf(journal)
       }
       try { return await advanceTransaction(binding, journal, hooks) } catch (error) {
-        journal.state = 'blocked'; journal.issues = [issue(error)]; await saveJournal(binding, journal); return resultOf(journal)
+        return await blockTransaction(binding, journal, error)
       }
     }
     return { state: 'ready', issues: [] }
@@ -3566,13 +3745,13 @@ export async function completeStorageMigration(
   validateStartup?: (binding: StorageBinding) => Promise<void>,
 ): Promise<StorageMigrationResult> {
   // Restricted full-profile startup may check writer admission itself.
-  let startupValidated = false
+  let startupValidated: FileIdentity | undefined
   if (validateStartup) {
     const journal = (await readJournals(binding)).find(entry => entry.id === id)
     if (journal?.phase === 'validating' && !assertImTransactionScope(journal.sources, journal) &&
       !journal.sources.some(source => source.approvalCategory === 'whatsapp-auth')) {
       await validateStartup(binding)
-      startupValidated = true
+      startupValidated = journalIdentity(journal)
     }
   }
   let release: (() => Promise<void>) | undefined
@@ -3580,6 +3759,9 @@ export async function completeStorageMigration(
     release = await lockStorageMigration(binding)
     const journal = (await readJournals(binding)).find(entry => entry.id === id)
     if (!journal) throw new Error('Storage transaction not found')
+    if (startupValidated && !sameFile(startupValidated, journalIdentity(journal))) {
+      throw new Error('Storage transaction changed during restricted startup validation')
+    }
     if (journal.phase === 'completed') { await assertNoFork(journal); return resultOf(journal) }
     if (journal.phase !== 'validating' && journal.phase !== 'accepted') throw new Error('Storage transaction is not ready for validation')
     await assertBoundary(binding, journal, hooks)
@@ -3722,5 +3904,3 @@ async function cleanupTransaction(binding: StorageBinding, journal: StorageJourn
 const LEGACY_INTERNAL_DIR = LEGACY_INTERNAL_DIRNAMES[0]
 
 const LEGACY_INTERNAL_DIR_PREFIX = `${LEGACY_INTERNAL_DIR}/`
-
-const INTERNAL_DIR = 'echoflow-code'

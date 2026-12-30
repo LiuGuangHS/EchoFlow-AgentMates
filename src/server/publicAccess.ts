@@ -1,7 +1,8 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { lstatSync, mkdirSync, readFileSync, writeFileSync, renameSync, unlinkSync } from 'node:fs'
-import { lockSync } from '../utils/lockfile.js'
-import { decodeJsonText } from '../utils/jsonRead.js'
+import { lockDirectoryGuard, lockSync } from '../utils/lockfile.js'
+import { decodeJsonText, parseStoredJson, stringifyJsonUpdate } from '../utils/jsonRead.js'
+import { migratePublicAccessStore, type PublicAccessDevice as Device, type PublicAccessStore } from './publicAccessStore.js'
 import { getEchoFlowInternalDir } from '../utils/echoFlowConfigRoot.js'
 import path from 'node:path'
 import type { Server, ServerWebSocket, WebSocketHandler } from 'bun'
@@ -26,26 +27,13 @@ const PAIR_TTL = 5 * 60_000
 const SESSION_TTL = 30 * 24 * 60 * 60_000
 const hash = (value: string) => createHash('sha256').update(value).digest('hex')
 const secret = () => randomBytes(32).toString('base64url')
-type Device = { id: string, name: string, createdAt: number, expiresAt: number, tokenHash: string }
 type Pending = { id: string, name: string, expiresAt: number, claimHash: string, status: 'pending' | 'approved' | 'rejected', clientType: 'browser' | 'native' }
-type Stored = Record<string, unknown> & { version: number, devices: Device[] }
 type RemoteData = WebSocketData & { remoteDeviceId: string }
 
-/** v0 did not store devices. Never adopt legacy LAN bearer tokens as remote sessions. */
-export function migratePublicAccessStore(value: unknown): Stored {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid remote device store')
-  const old = value as Record<string, unknown>
-  if ('schemaVersion' in old || (old.version !== undefined && old.version !== 0 && old.version !== 1)) {
-    throw new Error('Unsupported remote device store version')
-  }
-  const devices = old.version !== 1 && old.devices === undefined ? [] : old.devices
-  if (!Array.isArray(devices) || !devices.every((item): item is Device => {
-    if (!item || typeof item !== 'object') return false
-    const d = item as Device
-    return typeof d.id === 'string' && typeof d.name === 'string' &&
-      Number.isFinite(d.createdAt) && Number.isFinite(d.expiresAt) && typeof d.tokenHash === 'string' && /^[a-f0-9]{64}$/.test(d.tokenHash)
-  })) throw new Error('Invalid remote device records')
-  return { ...old, version: 1, devices }
+export { migratePublicAccessStore }
+
+function parseDeviceStore(bytes: Buffer) {
+  return migratePublicAccessStore(parseStoredJson(decodeJsonText(bytes)))
 }
 
 export function isSessionCreationRequest(method: string, parts: readonly string[]): boolean {
@@ -173,7 +161,7 @@ export class PublicAccessServer {
   private publicUrl: string | null = null
   private gatewayId: string | null = null
   private originGeneration = 0
-  private stored: Stored = { version: 1, devices: [] }
+  private stored: PublicAccessStore = { version: 1, devices: [] }
   private pendingRevocations: Array<Omit<Device, 'tokenHash'> & { revocationPending: true }> = []
   private loaded = false
   private pairing: { hash: string, expiresAt: number } | null = null
@@ -197,20 +185,24 @@ export class PublicAccessServer {
   }
 
   private readStore() {
-    const stats = lstatSync(this.storePath, { throwIfNoEntry: false })
+    const stats = lstatSync(this.storePath, { bigint: true, throwIfNoEntry: false })
     if (!stats) return undefined
-    if (!stats.isFile() || stats.nlink !== 1) throw new Error('Invalid remote device store file')
-    return decodeJsonText(readFileSync(this.storePath))
+    if (!stats.isFile() || stats.nlink !== 1n) throw new Error('Invalid remote device store file')
+    return { stats, bytes: readFileSync(this.storePath) }
   }
 
   private persist({ added, revokedId }: { added?: Device, revokedId?: string } = {}) {
     mkdirSync(path.dirname(this.storePath), { recursive: true, mode: 0o700 })
     const temporary = `${this.storePath}.${secret()}.tmp`
-    const release = lockSync(this.storePath, { realpath: false })
+    const lockfilePath = this.storePath + '.lock'
+    const guard = lockDirectoryGuard(lockfilePath)
+    // Each attempt gets its own renewal key while all writers share the store lock.
+    const release = lockSync(temporary, { realpath: false, lockfilePath, fs: guard.fs })
     try {
+      guard.claim()
       const raw = this.readStore()
       if (raw === undefined && this.loaded) throw new Error('Remote device store was removed')
-      const next = migratePublicAccessStore(raw === undefined ? {} : JSON.parse(raw))
+      const next = raw ? parseDeviceStore(raw.bytes) : migratePublicAccessStore({})
       // Apply only pending changes to the latest store. Never republish the
       // cached list after another host removed a device or added an extension.
       if (this.loaded) {
@@ -225,8 +217,14 @@ export class PublicAccessServer {
         }
         next.devices.push(added)
       }
-      writeFileSync(temporary, JSON.stringify(next), { mode: 0o600, flag: 'wx' })
-      if (raw !== this.readStore()) throw new Error('Remote device store changed')
+      writeFileSync(temporary, stringifyJsonUpdate(next, raw?.bytes), { mode: 0o600, flag: 'wx', flush: true })
+      const latest = this.readStore()
+      if (raw?.stats.dev !== latest?.stats.dev || raw?.stats.ino !== latest?.stats.ino ||
+          raw?.stats.birthtimeNs !== latest?.stats.birthtimeNs || raw?.stats.ctimeNs !== latest?.stats.ctimeNs ||
+          (raw && !latest?.bytes.equals(raw.bytes))) {
+        throw new Error('Remote device store changed')
+      }
+      guard.inspect()
       renameSync(temporary, this.storePath)
       // Publication consumes approval even if closing old streams later fails.
       if (added) this.pending.delete(added.id)
@@ -314,7 +312,11 @@ export class PublicAccessServer {
   isDevicePaired(id: string) {
     let devices = this.stored.devices
     if (!this.loaded) {
-      try { devices = migratePublicAccessStore(JSON.parse(decodeJsonText(readFileSync(this.storePath)))).devices } catch (error) {
+      try {
+        const saved = this.readStore()
+        if (!saved) return false
+        devices = parseDeviceStore(saved.bytes).devices
+      } catch (error) {
         return (error as NodeJS.ErrnoException).code !== 'ENOENT'
       }
     }
