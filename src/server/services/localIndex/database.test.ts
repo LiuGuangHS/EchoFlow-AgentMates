@@ -386,6 +386,9 @@ describe('local index database', () => {
         operation.get<{ journal_size_limit: number }>('PRAGMA journal_size_limit')
           ?.journal_size_limit,
       )).toBe(16 * 1024 * 1024)
+      if (!localIndexDatabase.getStorageStats || !localIndexDatabase.checkpointPassive) {
+        throw new Error('Expected storage stats and passive checkpoint support on the local index database')
+      }
       expect(localIndexDatabase.getStorageStats()).toMatchObject({
         databaseBytes: expect.any(Number),
         walBytes: expect.any(Number),

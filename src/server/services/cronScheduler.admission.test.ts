@@ -1170,11 +1170,17 @@ test('a late legacy cron tick after a manual run does not claim a past minute', 
   })
   const deliveries = await recordSessionDeliveries()
   const manual = await scheduler.executeTask(task)
+  if (manual.occurrenceId === undefined) throw new Error('Expected a manual session occurrence ID')
+  expect(manual.taskName).toBe(task.prompt)
   expect(manual.output).toBe('fixture result')
   await scheduler.tick(new Date(Date.parse(manual.startedAt) - 60_000))
   await migrationMaintenance.drain()
   expect(deliveries).toEqual([manual.occurrenceId])
-  expect(await readScheduledTaskReceipts()).toHaveLength(1)
+  const receipts = await readScheduledTaskReceipts()
+  expect(receipts).toHaveLength(1)
+  expect(receipts[0]).toMatchObject({
+    admitted: true, occurrenceId: manual.occurrenceId, run: { taskName: task.prompt },
+  })
   expect(await scheduler.getTaskRuns(task.id)).toHaveLength(1)
   await scheduler.tick(new Date(Date.parse(manual.startedAt) + 60_000))
   await migrationMaintenance.drain()

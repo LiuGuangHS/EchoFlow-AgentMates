@@ -349,10 +349,15 @@ describe('downloadAsset', () => {
       expect(server.gets()[index]?.range).toBe(`bytes=${offset}-`)
       expect(attempt.progress[0]).toBe(offset)
       // Unthrottled progress includes the starting offset and every completed write.
-      expect(attempt.kept.length).toBe(attempt.progress.at(-2))
+      const lastCompletedWrite = attempt.progress.at(-2)
+      const interruptedWrite = attempt.progress.at(-1)
+      if (lastCompletedWrite === undefined || interruptedWrite === undefined) {
+        throw new Error('Expected progress before the interrupted write')
+      }
+      expect(attempt.kept.length).toBe(lastCompletedWrite)
       expect(attempt.kept.length).toBeGreaterThanOrEqual(offset)
       expect(attempt.kept.length).toBeLessThanOrEqual(offset + breakAfter)
-      expect(attempt.kept.length).toBeLessThan(attempt.progress.at(-1)!)
+      expect(attempt.kept.length).toBeLessThan(interruptedWrite)
       expect(Buffer.compare(attempt.kept, content.subarray(0, attempt.kept.length))).toBe(0)
       offset = attempt.kept.length
     }

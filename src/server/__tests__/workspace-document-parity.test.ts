@@ -47,7 +47,12 @@ describe('workspace document preview parity', () => {
 
   it('has a viewer for exactly the formats it routes', () => {
     const viewerTypes = Object.keys(documentViewers).sort()
-    const routedTypes = [...new Set([...routed].map((extension) => documentFormatForPath(`file.${extension}`)?.previewType))].sort()
+    const previewTypes = [...routed].map((extension) => {
+      const format = documentFormatForPath(`file.${extension}`)
+      if (!format) throw new Error(`Missing document format for .${extension}`)
+      return format.previewType
+    })
+    const routedTypes = [...new Set(previewTypes)].sort()
 
     expect(viewerTypes).toEqual(routedTypes)
   })

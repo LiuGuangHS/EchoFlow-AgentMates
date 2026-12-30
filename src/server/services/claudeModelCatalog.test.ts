@@ -135,7 +135,9 @@ describe('desktop Claude model catalog', () => {
       { id: 'claude-opus-5-5' },
       { id: 'claude-sonnet-5-5', capabilities: { effort: { supported: false } } },
     ] })))
-    expect(result[0]).toEqual(CLAUDE_MODEL_CATALOG.find(model => model.id === 'claude-opus-5-5'))
+    const bundled = CLAUDE_MODEL_CATALOG.find(model => model.id === 'claude-opus-5-5')
+    if (!bundled) throw new Error('Missing bundled claude-opus-5-5 metadata')
+    expect(result[0]).toEqual(bundled)
     expect(result[1]?.supportedReasoningEfforts).toEqual([])
     expect(result[1]?.defaultReasoningEffort).toBeUndefined()
   })
