@@ -246,6 +246,54 @@ test('result queries preserve status and session links and page bounded output w
   expect((await invoke({ action: 'run', runId: 'missing' }, runs)).status).toBe(404)
 })
 
+test.each(['off', 'on'])('chat pages preserve review outcomes from task history with the index %s', async mode => {
+  const { cronScheduler } = await import('../services/cronScheduler.js')
+  const { resetScheduledRunReadModelForTests } = await import('../services/localIndex/scheduledRunReadModel.js')
+  const { handleScheduledTasksApi } = await import('./scheduled-tasks.js')
+  const range = { branch: 'private-branch', base: 'a'.repeat(40), head: 'b'.repeat(40), count: 1 }
+  const runs = [
+    { status: 'completed', review: { outcome: 'skipped', range: { ...range, base: range.head, count: 0 } } },
+    { status: 'completed', review: { outcome: 'reviewed', range }, output: 'private output' },
+    { status: 'failed', review: { outcome: 'diverged' }, error: 'private error' },
+    { status: 'timeout', review: { outcome: 'uncertain', range }, sessionId: 'fixture' },
+  ].map((run, i) => ({
+    id: 'run-' + i, taskId: 'review', startedAt: '2026-01-01T00:00:00Z',
+    taskName: 'private name', prompt: 'private prompt', ...run,
+  }))
+  await writeFile(join(dir, 'scheduled_tasks_log.json'), JSON.stringify({ runs }))
+  const originalMode = process.env.ECHOFLOW_LOCAL_INDEX
+  process.env.ECHOFLOW_LOCAL_INDEX = mode
+  try {
+    const list = async (cursor?: string) => {
+      const response = await invoke({ action: 'runs', taskId: 'review', limit: 2, cursor }, cronScheduler)
+      expect(response.status).toBe(200)
+      return response.json()
+    }
+    const first = await list()
+    expect(first.revisionToken).toStartWith(mode === 'on' ? 'sqlite:' : 'file:')
+    expect(first.runs).toHaveLength(2)
+    expect(first.nextCursor).toBeString()
+    const second = await list(first.nextCursor)
+    expect(second.runs).toHaveLength(2)
+    expect(second.nextCursor).toBeUndefined()
+    const summaries = [...first.runs, ...second.runs]
+    expect(JSON.stringify(summaries)).not.toContain('private')
+    const url = new URL('http://localhost/api/scheduled-tasks/review/runs?limit=20')
+    const history = await handleScheduledTasksApi(new Request(url), url, url.pathname.slice(1).split('/'))
+    expect((await history.json()).runs).toEqual(runs)
+    for (const [index, run] of runs.entries()) {
+      const detail = await invoke({ action: 'run', runId: run.id }, cronScheduler)
+      expect((await detail.json()).runs[0]).toMatchObject(run)
+      expect(summaries[index]).toMatchObject({ id: run.id, status: run.status })
+      expect(summaries[index].review).toEqual({ outcome: run.review.outcome })
+    }
+  } finally {
+    await resetScheduledRunReadModelForTests()
+    if (originalMode === undefined) delete process.env.ECHOFLOW_LOCAL_INDEX
+    else process.env.ECHOFLOW_LOCAL_INDEX = originalMode
+  }
+})
+
 test('the tool endpoint authentication rejects browser requests and mismatched session tokens', () => {
   const req = (headers: Record<string, string>) => new Request('http://127.0.0.1/api/scheduled-task-tools', { method: 'POST', headers })
   const auth = (id: string, token: string) => id === 's' && token === 'fixture-token'

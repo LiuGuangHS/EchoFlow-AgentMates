@@ -6261,7 +6261,7 @@ export const zh: Record<TranslationKey, string> = {
   'newTask.reviewInvalidSha': '請輸入完整的 40 或 64 位提交 SHA。',
   'newTask.reviewPrompt': '審查指定提交中的缺陷和迴歸，依嚴重程度列出檔案、行號和修正建議。',
   'newTask.reviewCursor': '已審查至 {sha}',
-  'newTask.reviewChanged': '變更分支、起始提交或執行目錄後，將從新範圍重新開始審查。',
+  'newTask.reviewChanged': '變更儲存庫、分支或起始提交會重設審查進度。只切換同一儲存庫的目錄或連結工作樹會保留進度。',
   'newTask.reviewReset': '我已核對執行記錄，同意依目前填寫的範圍重設審查進度。',
   'tasks.reviewDiverged': '起始提交或審查進度已偏離分支的第一父鏈。請編輯任務並核對起始提交。',
   'tasks.reviewUncertain': '無法確認審查結果，已暫停自動傳送。請核對關聯對話，再編輯任務重設審查進度。',

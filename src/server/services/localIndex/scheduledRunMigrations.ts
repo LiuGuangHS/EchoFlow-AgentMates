@@ -1,6 +1,6 @@
 import type { Database } from 'bun:sqlite'
 
-export const SCHEDULED_RUN_INDEX_SCHEMA_VERSION = 2
+export const SCHEDULED_RUN_INDEX_SCHEMA_VERSION = 3
 export const SCHEDULED_RUN_INDEX_SCHEMA_UNSUPPORTED =
   'SCHEDULED_RUN_INDEX_SCHEMA_UNSUPPORTED' as const
 
@@ -40,6 +40,7 @@ CREATE INDEX scheduled_runs_task_order_idx
   ON scheduled_runs(task_id, started_at_ms DESC, source_ordinal ASC, run_id ASC);
 CREATE INDEX scheduled_runs_terminal_completion_idx
   ON scheduled_runs(status, completed_at_ms, started_at_ms DESC, source_ordinal ASC, run_id ASC);
+PRAGMA user_version = 2;
 `
 
 export class UnsupportedScheduledRunIndexSchemaError extends Error {
@@ -73,12 +74,11 @@ export function migrateScheduledRunIndexDatabase(database: Database): void {
   if (currentVersion > SCHEDULED_RUN_INDEX_SCHEMA_VERSION) {
     throw new UnsupportedScheduledRunIndexSchemaError()
   }
-  if (currentVersion === SCHEDULED_RUN_INDEX_SCHEMA_VERSION) return
+  if (currentVersion >= 2) return
 
   if (currentVersion === 0) {
     database.transaction(() => {
       database.exec(SCHEMA_V2)
-      database.exec(`PRAGMA user_version = ${SCHEDULED_RUN_INDEX_SCHEMA_VERSION}`)
     })()
     return
   }
@@ -91,9 +91,19 @@ export function migrateScheduledRunIndexDatabase(database: Database): void {
     database.exec('DROP TABLE scheduled_runs')
     database.exec('DROP TABLE scheduled_run_source')
     database.exec(SCHEMA_V2)
-    database.exec(`PRAGMA user_version = ${SCHEDULED_RUN_INDEX_SCHEMA_VERSION}`)
   })()
   database.exec('PRAGMA wal_checkpoint(TRUNCATE)')
   database.exec('VACUUM')
   database.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+}
+
+// The v2 metadata schema also identifies legacy storage snapshots. Promote it
+// only in the transaction that replaces the rows from a verified source, so a
+// failed rebuild cannot publish a new schema with missing review outcomes.
+export function migrateScheduledRunProjection(database: Database): void {
+  const version = getUserVersion(database)
+  if (version === SCHEDULED_RUN_INDEX_SCHEMA_VERSION) return
+  if (version !== 2) throw new UnsupportedScheduledRunIndexSchemaError()
+  database.exec('ALTER TABLE scheduled_runs ADD COLUMN review_outcome TEXT')
+  database.exec(`PRAGMA user_version = ${SCHEDULED_RUN_INDEX_SCHEMA_VERSION}`)
 }

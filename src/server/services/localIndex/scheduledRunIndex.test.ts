@@ -104,6 +104,37 @@ describe('scheduled run read index', () => {
     })
   })
 
+  test('keeps only known review outcomes across projection replacement and reopen', async () => {
+    const target = await createIndex()
+    const databasePath = path.join(tmpDir!, 'scheduled-runs-v1.sqlite')
+    const source = { path: '/tmp/scheduled_tasks_log.json', size: 100, mtimeMs: 100, fingerprint: 'first' }
+    const startedAt = '2026-07-15T02:00:00.000Z'
+    const runs = [
+      run('active', startedAt, { status: 'running', review: { outcome: 'running', range: { branch: 'private-branch' } } }),
+      run('failure', startedAt, { status: 'failed', review: { outcome: 'failed', extra: 'private-extension' } }),
+      run('future', startedAt, { review: { outcome: 'private-future-outcome' } }),
+      run('plain', startedAt),
+    ]
+    target.replaceAll({ source, runs })
+    expect(() => target.replaceAll({
+      source: { ...source, fingerprint: 'second' }, runs: [runs[3]!], failAfterRows: 1,
+    })).toThrow('injected scheduled-run projection failure')
+    target.close()
+    index = openScheduledRunIndex({ path: databasePath })
+    const summaries = index.list({ summaryOnly: true }).runs
+    expect(paginateScheduledRunRecords(runs, { summaryOnly: true }).runs).toEqual(summaries)
+    expect(summaries[0]?.review).toEqual({ outcome: 'running' })
+    expect(summaries[1]?.review).toEqual({ outcome: 'failed' })
+    expect(summaries[2]).not.toHaveProperty('review')
+    expect(summaries[3]).not.toHaveProperty('review')
+    index.close()
+    index = undefined
+    for (const member of [databasePath, `${databasePath}-wal`]) {
+      const bytes = await fs.readFile(member).catch(() => Buffer.alloc(0))
+      expect(bytes.includes(Buffer.from('private-'))).toBe(false)
+    }
+  })
+
   test('rebuilds a sensitive v1 database and physically scrubs discarded bodies', async () => {
     tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'scheduled-run-index-v1-'))
     const databasePath = path.join(tmpDir, 'scheduled-runs-v1.sqlite')

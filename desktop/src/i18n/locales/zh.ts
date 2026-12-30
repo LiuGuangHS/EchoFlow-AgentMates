@@ -6259,7 +6259,7 @@ export const zh: Record<TranslationKey, string> = {
   'newTask.reviewInvalidSha': '请输入完整的 40 或 64 位提交 SHA。',
   'newTask.reviewPrompt': '审查指定提交中的缺陷和回归，按严重程度列出文件、行号和修复建议。',
   'newTask.reviewCursor': '已审查至 {sha}',
-  'newTask.reviewChanged': '更改分支、起始提交或执行目录后，将从新范围重新开始审查。',
+  'newTask.reviewChanged': '更改仓库、分支或起始提交会重置审查进度。只切换同一仓库的目录或链接工作树会保留进度。',
   'newTask.reviewReset': '我已核对运行记录，同意按当前填写的范围重置审查进度。',
   'tasks.reviewDiverged': '起始提交或审查进度已偏离分支的第一父链。请编辑任务并核对起始提交。',
   'tasks.reviewUncertain': '无法确认审查结果，已暂停自动投递。请核对关联会话，再编辑任务重置审查进度。',

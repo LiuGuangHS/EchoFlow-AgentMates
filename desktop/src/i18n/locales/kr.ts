@@ -6264,7 +6264,7 @@ export const kr: Record<TranslationKey, string> = {
   'newTask.reviewInvalidSha': '40자 또는 64자 전체 커밋 SHA를 입력하세요.',
   'newTask.reviewPrompt': '지정된 커밋의 버그와 회귀를 검토하고 심각도 순으로 파일 이름, 줄 번호와 수정 제안을 보고하세요.',
   'newTask.reviewCursor': '{sha}까지 검토 완료',
-  'newTask.reviewChanged': '브랜치, 시작 커밋 또는 작업 디렉터리를 변경하면 새 범위에서 검토를 다시 시작합니다.',
+  'newTask.reviewChanged': '저장소, 브랜치 또는 시작 커밋을 변경하면 검토 진행 상황이 초기화됩니다. 같은 저장소에서 디렉터리나 연결된 워크트리만 변경하면 진행 상황이 유지됩니다.',
   'newTask.reviewReset': '실행 기록을 확인했으며 입력한 범위로 검토 진행 상황을 재설정합니다.',
   'tasks.reviewDiverged': '시작 커밋 또는 마지막 검토 커밋이 브랜치의 첫 번째 부모 이력에 없습니다. 작업을 편집하여 시작 커밋을 확인하세요.',
   'tasks.reviewUncertain': '검토 결과를 확인할 수 없어 자동 전송을 일시 중지했습니다. 연결된 대화를 확인한 후 작업을 편집하여 진행 상황을 재설정하세요.',

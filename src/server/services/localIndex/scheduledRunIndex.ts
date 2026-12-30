@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { join } from 'node:path'
 import { Database } from 'bun:sqlite'
+import type { TaskReviewRun } from '../../../shared/taskSchedule.js'
 import { closeIndexConnection } from './database.js'
 import { getInternalStorageDir, getClaudeConfigHomeDir } from '../../../utils/envUtils.js'
 import {
@@ -10,6 +11,8 @@ import {
 import {
   assertScheduledRunIndexSchemaSupported,
   migrateScheduledRunIndexDatabase,
+  migrateScheduledRunProjection,
+  SCHEDULED_RUN_INDEX_SCHEMA_VERSION,
 } from './scheduledRunMigrations.js'
 
 export type ScheduledRunRecord = {
@@ -19,6 +22,7 @@ export type ScheduledRunRecord = {
   startedAt: string
   completedAt?: string
   status: string
+  review?: { outcome?: unknown; [key: string]: unknown } | null
   prompt: string
   output?: string
   error?: string
@@ -34,6 +38,7 @@ export type ScheduledRunSummary = {
   startedAt: string
   completedAt?: string
   status: string
+  review?: Pick<TaskReviewRun, 'outcome'>
   hasOutput: boolean
   hasError: boolean
   exitCode?: number
@@ -82,6 +87,7 @@ export interface ScheduledRunIndex {
 }
 
 type SourceRow = {
+  user_version: number
   source_path: string
   source_size: number
   source_mtime_ms: number
@@ -97,6 +103,7 @@ type RunRow = {
   started_at: string
   completed_at: string | null
   status: string
+  review_outcome: string | null
   has_output: number
   has_error: number
   exit_code: number | null
@@ -186,24 +193,35 @@ function statusFromRow(row: SourceRow | null): ScheduledRunIndexStatus {
       lastErrorCode: 'SCHEDULED_RUN_INDEX_NOT_BUILT',
     }
   }
+  // A matching log fingerprint alone cannot make a v2 projection complete.
+  const current = row.user_version === SCHEDULED_RUN_INDEX_SCHEMA_VERSION
   return {
     sourcePath: row.source_path,
     sourceSize: row.source_size,
     sourceMtimeMs: row.source_mtime_ms,
     sourceFingerprint: row.source_fingerprint,
     revision: row.revision,
-    state: row.state,
-    lastErrorCode: row.last_error_code,
+    state: current ? row.state : 'degraded',
+    lastErrorCode: current ? row.last_error_code : 'SCHEDULED_RUN_INDEX_NEEDS_REBUILD',
   }
 }
 
+// A summary carries only the badge state. Keep branch names, commits and
+// unknown extensions in the canonical record.
+function reviewOutcome(value: unknown): TaskReviewRun['outcome'] | null {
+  return value === 'running' || value === 'reviewed' || value === 'failed' ||
+    value === 'skipped' || value === 'diverged' || value === 'uncertain' ? value : null
+}
+
 function summaryFromRow(row: RunRow): ScheduledRunSummary {
+  const outcome = reviewOutcome(row.review_outcome)
   return {
     id: row.run_id,
     taskId: row.task_id,
     startedAt: row.started_at,
     ...(row.completed_at === null ? {} : { completedAt: row.completed_at }),
     status: row.status,
+    ...(outcome && { review: { outcome } }),
     hasOutput: row.has_output === 1,
     hasError: row.has_error === 1,
     ...(row.exit_code === null ? {} : { exitCode: row.exit_code }),
@@ -213,12 +231,14 @@ function summaryFromRow(row: RunRow): ScheduledRunSummary {
 }
 
 function summaryFromRecord(run: ScheduledRunRecord): ScheduledRunSummary {
+  const outcome = reviewOutcome(run.review?.outcome)
   return {
     id: run.id,
     taskId: run.taskId,
     startedAt: run.startedAt,
     ...(run.completedAt === undefined ? {} : { completedAt: run.completedAt }),
     status: run.status,
+    ...(outcome && { review: { outcome } }),
     hasOutput: typeof run.output === 'string',
     hasError: typeof run.error === 'string',
     ...(run.exitCode === undefined ? {} : { exitCode: run.exitCode }),
@@ -325,9 +345,9 @@ export function openScheduledRunIndex(options?: {
   }
 
   const statusStatement = database.query<SourceRow, []>(`
-    SELECT source_path, source_size, source_mtime_ms, source_fingerprint,
+    SELECT user_version, source_path, source_size, source_mtime_ms, source_fingerprint,
       revision, state, last_error_code
-    FROM scheduled_run_source WHERE singleton = 1
+    FROM scheduled_run_source, pragma_user_version WHERE singleton = 1
   `)
   let closed = false
 
@@ -339,13 +359,14 @@ export function openScheduledRunIndex(options?: {
       const revision = getStatus().revision + 1
       database.exec('BEGIN IMMEDIATE')
       try {
+        migrateScheduledRunProjection(database)
         database.exec('DELETE FROM scheduled_runs')
         const insert = database.query(`
           INSERT INTO scheduled_runs (
             run_id, task_id, started_at, started_at_ms, completed_at, completed_at_ms,
             status, has_output, has_error, exit_code, duration_ms, session_id,
-            source_ordinal, revision
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            source_ordinal, revision, review_outcome
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `)
         input.runs.forEach((run, ordinal) => {
           const startedAtMs = Date.parse(run.startedAt)
@@ -365,6 +386,7 @@ export function openScheduledRunIndex(options?: {
             run.sessionId ?? null,
             ordinal,
             revision,
+            reviewOutcome(run.review?.outcome),
           )
           if (input.failAfterRows === ordinal + 1) {
             throw new Error('injected scheduled-run projection failure')
@@ -402,7 +424,9 @@ export function openScheduledRunIndex(options?: {
     list(options = {}) {
       if (closed) throw new Error('Scheduled-run index database is closed')
       const limit = Math.max(Math.trunc(options.limit ?? 100), 0)
-      const status = getStatus()
+      const source = statusStatement.get()
+      const status = statusFromRow(source)
+      const reviewColumn = source?.user_version === SCHEDULED_RUN_INDEX_SCHEMA_VERSION ? 'review_outcome' : 'NULL'
       const revisionToken = `sqlite:${stableToken(status.sourceFingerprint)}`
       const cursorRevision = cursorRevisionFor(revisionToken, options)
       const decodedCursor = decodeCursor(options.cursor, cursorRevision)
@@ -434,7 +458,7 @@ export function openScheduledRunIndex(options?: {
       const rows = database.query<RunRow, Array<number | string>>(`
         SELECT run_id, task_id, started_at, completed_at, status,
           has_output, has_error, exit_code, duration_ms, session_id,
-          source_ordinal, started_at_ms
+          source_ordinal, started_at_ms, ${reviewColumn} AS review_outcome
         FROM scheduled_runs
         ${where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''}
         ORDER BY started_at_ms DESC, source_ordinal ASC, run_id ASC

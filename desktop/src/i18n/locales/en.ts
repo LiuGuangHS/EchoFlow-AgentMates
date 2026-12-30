@@ -6262,7 +6262,7 @@ Row 9, all 8 cells: continuing from straight down, turning left through lower-le
   'newTask.reviewInvalidSha': 'Enter the full 40- or 64-character commit SHA.',
   'newTask.reviewPrompt': 'Review the specified commits for bugs and regressions. List findings by severity with file names, line numbers and suggested fixes.',
   'newTask.reviewCursor': 'Reviewed through {sha}',
-  'newTask.reviewChanged': 'Changing the branch, starting commit or workspace restarts the review from the new range.',
+  'newTask.reviewChanged': 'Changing the repository, branch, or starting commit resets review progress. You keep your progress if you only switch directories or linked worktrees in the same repository.',
   'newTask.reviewReset': 'I checked the run history and want to reset review progress to the range entered here.',
   'tasks.reviewDiverged': 'The starting or last reviewed commit is outside the branch’s first-parent history. Edit the task to check the starting commit.',
   'tasks.reviewUncertain': 'The review result is unconfirmed. Automatic delivery is paused. Check the linked chat, then edit the task to reset progress.',
