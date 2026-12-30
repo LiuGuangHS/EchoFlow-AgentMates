@@ -42,6 +42,24 @@ Legacy cron uses the local clock of the device running the task. It skips matchi
 
 The working directory is the starting location, not a file-access sandbox. An isolated worktree separates the Git working copy; it is not a permission boundary.
 
+## Continue from the last reviewed commit
+
+To pick up weekend commits in a [daily code review](../cases/daily-review.md#pick-up-on-monday-where-fridays-review-ended), enable **Incremental Git review**.
+
+:::steps
+1. Check the project and local branch on the computer running the task. In the task editor, choose **Continue a chat** or **Start a new chat on each run**. Check the workspace and select **Incremental Git review**. This option is available for chat tasks running on a computer.
+2. Set **Local branch** to an existing branch on that computer, such as `main`. Leave **Start after commit SHA** blank to review just the branch tip on the first run. To continue after a commit you’ve already reviewed, enter its full 40- or 64-character SHA. The review starts with the next commit.
+3. Describe what to check in **Task instructions**. The scheduler adds the range. Save the task, choose **Run now**, and confirm. In **Logs**, check the branch, range, and commit count. Choose **View conversation** when a chat is linked.
+:::
+
+Each run takes up to 100 commits in first-parent order, oldest first. Merge commits are compared with their first parent. The next run picks up the remaining commits.
+
+**Reviewed through** in the editor advances only after the host receives a review report and checks that the full SHA on the last line of the reply matches the last commit in the batch. For both manual and scheduled runs, **Skipped · No new commits** produces a log entry without sending a chat message or notification.
+
+**Changing chats or projects.** After a confirmed run, switching chats, subdirectories, or linked worktrees in the same repository preserves progress for the same branch and starting commit. Changing the branch, starting commit, or repository (including a separate clone) starts a new range.
+
+**Needs attention.** Automatic delivery pauses if the starting or last reviewed commit falls outside the first-parent history or the host cannot confirm the result. Check the logs and any linked chat. Find the last commit on the current branch you can verify was fully reviewed. Edit the task, check the branch, enter that commit’s full SHA as the starting point, confirm the progress reset, and choose **Save changes**. A blank starting point resets the first run to the latest commit only.
+
 ## Edit a legacy cron schedule
 
 An older cron task can run just once at the next match. When a schedule uses device time, editing its run time or linking a chat preserves the device clock and the original one-time or repeating behavior. Leave the schedule in place if you only need to change the name or description.

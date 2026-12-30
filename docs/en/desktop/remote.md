@@ -9,7 +9,7 @@ order: 9
 
 A task is running on your computer and you want to check on it, or add one more instruction, from your phone. Open **Phone connection** in the desktop's left sidebar, or go to **Settings → Phone connection**. Once you enable the connection, scan the QR code on Android or iPhone to open the session in your browser.
 
-The public Android app pairs with a computer by QR code. On [GitHub Releases](https://github.com/LiuGuangHS/EchoFlow-AgentMates/releases), check whether **Assets** lists an APK for your chosen release. If the iPhone or iPad TestFlight invitation under **Phone connection** says **Not open yet**, use your browser for now. See [Mobile overview](../mobile/index.md) for installation options and feature differences. The mobile interface is currently Chinese only.
+The public Android app pairs with a computer by QR code. On [GitHub Releases](https://github.com/LiuGuangHS/EchoFlow-AgentMates/releases), check whether **Assets** lists an APK for your chosen release. If the iPhone or iPad TestFlight invitation under **Phone connection** says **Not open yet**, use your browser for now. See [Mobile overview](../mobile/index.md) for installation options and feature differences.
 
 **Use phone browser** selects **Same Wi-Fi**. You still need to read the notice and enable the connection yourself. Connect directly when your phone and computer share a trusted Wi-Fi network. Use **Cloudflare remote connection** below over cellular data or another Wi-Fi network. Neither method needs another VPN app on the phone.
 
@@ -20,6 +20,21 @@ To receive approval, completion, and error alerts from your computer after leavi
 To chat from an IM app, go to **Settings → IM Adapters**; setup for all eight platforms lives in the [messaging guide](../im/index.md).
 
 To connect from another computer, see [Remote hosts](./remote-hosts.md). Use **Share this computer** in the desktop app or [deploy a standalone server](./standalone.md) on Linux.
+
+## Send a location from Android to your desktop
+
+These steps apply to Android candidate builds with the shared workspace. Select a paired computer in the top bar and open a session on that computer. Both LAN and remote connections require a desktop version that supports handoff. Your phone sends only the location. When you open the send panel, the computer prepares that location. It stays valid for up to 5 minutes from that point.
+
+:::steps
+1. Choose a location on your phone.
+   - **Session or message**. Tap **Send to desktop** beside the folder in the session tab bar. Keep **Current session** selected or pick a question or reply under **Recent messages**.
+   - **File line**. Open **Files** in the tab bar. Preview a project text file, tap **Send to desktop** at the bottom, and enter a **Line number**.
+   - **Uncommitted changes**. Tap **Changed files → Send to desktop** below the file tree and check **Review of uncommitted changes**.
+2. Check the computer name and destination, then tap **Send**.
+3. Bring the desktop app to the foreground. Check the session or path in the **From phone** banner below the tabs. Click **Open** to go there or × to dismiss the request.
+:::
+
+If the phone says **No confirmation received**, check the banner and current session on the selected computer before deciding whether to resend. If the location expired or the content changed, select the session or message again on the phone. For code, refresh the file or changes list before selecting the location again. If handoff is unavailable, check the connection and desktop version.
 
 ## Keep this computer awake
 
@@ -38,7 +53,7 @@ If an older configuration has no saved token, click **Generate token** to show a
 
 The scanned link carries the server address and token. Scan with your phone camera and open it in your usual Safari, Chrome, or system browser. After successful verification, when the browser allows local storage, the connection is stored in that browser's localStorage and the token is removed from the address bar. Scanning again or opening a bookmark reconnects automatically, and the token is used only for the same server. Temporary network failures do not forget pairing; choose **Retry** to use the saved credential. When the browser restricts storage or a write fails, the verified current connection still works, but a refresh or reopening may require reconnecting. A revoked or regenerated token requires a fresh QR code.
 
-![A sample H5 phone-browser conversation showing completed release notes (Chinese-only interface)](../../images/app/en/h5-session.webp)
+![A sample H5 phone-browser conversation showing completed release notes in Chinese](../../images/app/en/h5-session.webp)
 
 The screenshot uses sample conversations and local test data, not a live model run or a native phone app capture.
 
@@ -72,7 +87,7 @@ Only when a task is idle *and* nothing is connected does the CLI process stop, a
 
 ### What works on a phone
 
-A phone or tablet browser opens the same interface as the EchoFlow AgentMates phone app: home lists tasks under Recent and by project, and new tasks, conversations, tool approvals, questions, plan review, Agent Teams (plan review, member progress and run logs), context usage, changes and file preview, scheduled tasks, background activity and this computer's defaults for new tasks all work as in the app. The interface is currently Chinese only.
+A phone or tablet browser opens the EchoFlow AgentMates mobile task panel. Home lists tasks under Recent and by project. You can start tasks, continue conversations, handle tool approvals, answer questions, and review plans. You can also check Agent Teams (plan review, member progress and run logs), context usage, changes and file previews, scheduled tasks, background activity, and this computer’s defaults for new tasks.
 
 Compared with the app, a browser has no push notifications, lock-screen live activities or system permission settings, and cannot add or switch to another computer: the page only connects to the computer that served it. **Download file** in the file preview saves the file to the phone instead of the app's share sheet. Voice input needs HTTPS, so it is unavailable on a LAN `http://` address but works over the remote connection. A computer driven by a mouse or trackpad, including a laptop with a touch screen, still gets the desktop interface in a wide window.
 

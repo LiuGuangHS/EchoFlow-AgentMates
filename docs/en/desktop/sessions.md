@@ -15,13 +15,22 @@ Click **New session** in the sidebar, or press `⌘N` (`Ctrl+N` on Windows and L
 
 Each session opens as a tab, and you can run many side by side. A dot on the tab means that session is still running; closing a running tab asks whether you want to **Keep running** or **Stop and close**, and **Stop and close** also stops the background tasks that session still has running.
 
-When a session is stopped on a permission request, a question or a plan review and needs you, the dot on its tab becomes an amber warning triangle, and so does its row in the sidebar. It stays until you have dealt with it, whether or not system notifications are on. When so many tabs are open that some scroll out of view, the scroll arrow on that side gets an amber dot, and the number button on the right of the tab bar shows how many other sessions are waiting; press it to jump to the next one. On a phone there is no tab bar: a dot on the menu button means another session is waiting, and its row in the sidebar carries the triangle.
+When a session is stopped on a permission request, a question or a plan review and needs you, the dot on its tab becomes an amber warning triangle, and so does its row in the sidebar. It stays until you have dealt with it, whether or not system notifications are on. When so many tabs are open that some scroll out of view, the scroll arrow on that side gets an amber dot, and the number button on the right of the tab bar shows how many other sessions are waiting; press it to jump to the next one. In the [phone workspace](../mobile/index.md), a dot on the sidebar button means another session is waiting, and its row in the sidebar carries the triangle.
 
 Closing a tab never deletes the session; it stays in the sidebar. Right-click any tab and choose **Reopen Closed Tab** to bring back the session tabs closed since the app started, most recent first. If tabs keep piling up, set **Session tabs to keep** (5, 8, 12 or 20) under **Settings → General → Tabs**: whenever you open another session, and right when you lower the limit, the tabs over it close on their own, starting with the one you looked at least recently, while tabs that are running, waiting for you, or hold an unsent message are kept. The same section can turn off **Restore tabs on launch** so the app always starts with an empty tab bar. Both keep the old behavior by default.
 
 If you see **Could not save tab settings**, the change did not take effect. If you just downgraded, reopen the newer version that saved the settings. Older versions will not overwrite a format they do not recognize.
 
 The small line under the session title is metadata: project path, branch, model. A session is bound to one directory — to work on a different project, start a new session.
+
+## Handle requests in Task view
+
+:::steps
+1. Expand the desktop sidebar and click the bell at the top for **Task view**. Click a session under **Waiting for you** to open its first request. Look for **Pinned sessions** at the top of the list.
+2. For multiple requests in one session, click the task actions button on the right of the row. Pick a numbered item such as **Answer question**, **Review permission**, **Review execution plan**, or **Review team plan**. Read the card before responding.
+3. To come back later, choose **Remind in 15 minutes** or **Remind in an hour** from the same menu. To cancel early, find the row under **Snoozed** or **Pinned sessions**, click its alarm clock, and choose **Cancel reminder**. A new request can alert you sooner.
+4. Click a session under **Ready to review** to see its [workspace comments](./workspace.md#return-to-the-diff-to-verify-a-change). If the session also has pending requests, choose **Review comments** from its task actions menu. To check work finished in the past 48 hours, click a session under **Recently completed**.
+:::
 
 ## Combine expertise
 

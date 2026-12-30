@@ -9,7 +9,7 @@ order: 0
 
 EchoFlow AgentMates has one mobile app for iOS and Android, built with Expo and React Native. Connect to a computer to resume sessions, handle approvals, answer questions, and submit tasks from your phone. The selected computer stores the projects and runs the tasks. The Android ARM64 standalone development build also offers **此手机** (This phone) to create projects and run tasks on the phone.
 
-The H5 browser entry shares the same UI and session protocol and is useful for temporary access. Remote browser access still requires a restricted entry configured on the computer and browser pairing. H5 is not a second app: it has no native scanner, push notifications, SecureStore, or OS-level background activities, but it can display and control tasks running on the computer.
+The H5 browser entry uses the mobile task panel and the same session protocol for temporary access. Remote browser access still requires a restricted entry configured on the computer and browser pairing. H5 is not a second app: it has no native scanner, push notifications, SecureStore, or OS-level background activities, but it can display and control tasks running on the computer.
 
 ## Choose an access method
 
@@ -34,7 +34,7 @@ If the latest desktop release lacks the Android APK or its update record, the ph
 
 If the Android release package changes while downloading through a computer, check for updates again and confirm the new package. The old download will not resume.
 
-Use the corresponding release notes to determine mobile and desktop compatibility. The upstream desktop v0.7.6 requirement does not set the minimum version for this app and does not establish whether v0.7.4 is compatible. The native phone panels currently use Chinese.
+Use the corresponding release notes to determine mobile and desktop compatibility. The upstream desktop v0.7.6 requirement does not set the minimum version for this app and does not establish whether v0.7.4 is compatible. The shared Android workspace supports Simplified Chinese, Traditional Chinese, English, Japanese, and Korean. Some native panels and alerts still use Chinese.
 
 ## Work on this phone
 
@@ -52,25 +52,68 @@ The standalone development build uses a test signature. Verification on a physic
 3. Extract the archive and open the APK. Follow the Android prompts to install or update the standalone build.
 :::
 
-### Configure a model and start a conversation
+## Use the shared Android workspace (candidate builds)
 
-If you see a sidebar button at the top left, follow these steps.
+If you see a sidebar button at the top left, follow these steps. When the top bar shows a computer name, check the device and open its project from the sidebar. To continue at a message, file line, or uncommitted change on that computer, see [Send to desktop](../desktop/remote.md#send-a-location-from-android-to-your-desktop).
+
+### Configure a model and start a conversation on this phone
 
 :::steps
 1. Check that **此手机** is selected. Open **Settings** at the top right and choose **Model Settings → Add Model**. Choose a preset or a custom API, enter the service URL, model, and API key, then save and select the default configuration.
-2. Return to the new session. Tap the default project at the top to choose or name a project. Leave the name blank to use the default. Type a task or tap a suggestion, review the draft, and tap Send. If you need credentials, configure them in the same Settings tab and return to send the draft yourself.
+2. Return to the new session. Tap **Default project** at the top to choose or name a project. Leave the name blank to use the default. Type a task or tap a suggestion, review the draft, and tap **Run** (up arrow). If you need credentials, configure them in the same Settings tab and return to send the draft yourself.
 3. Use the sidebar to start, search for, or resume sessions. Switch tabs at the top. Open a session and tap the folder in the tab strip to view project files. Open **Settings → Phone settings** for notifications, permissions, and updates.
 :::
 
-While the app is running, it keeps one new session draft per device. When you switch back, review the project, text, attachments, and references before tapping Send. Unsent drafts are lost if Android ends the app process.
+### Switch projects or send a draft to another project
 
-Settings uses the same search field as the desktop app. Search for **Response Language** to jump to the control, or open **General** to adjust the default reasoning effort, thinking mode, and the wait time for automatic answers. The selected device saves your model configuration. In the candidate build, the interface language, color theme, and chat appearance apply only while the current workspace is open.
+The workspace saves drafts on your phone, separately for each device. New chats have a draft per project and existing chats have a draft per session. After restarting the app, select the original device and project or session to resume a saved draft.
+
+:::steps
+1. Start a draft in project A. To work on B’s own draft, tap the new session button beside B in the sidebar. Do the same for A to return to your first draft.
+2. On **This phone**, you can also tap the project name above A’s draft, enter B, and tap **Open project** to switch to B’s draft. Look here for **Draft without a project** if an older draft has no project assigned.
+3. To send A’s draft to B, enter B in the project picker while editing A and choose **Use current draft here**. Until you send it, reopen A to find this draft. B keeps its own draft. When paired, select a different computer directory above the current draft to change its destination.
+4. Before sending, check the device in the top bar, destination, model, attachments, and references. If attachments are missing, review the saved text and add the files again. If saving fails, keep a copy of the draft, check free space on the phone, and retry.
+:::
+
+**No reply when creating a session.** Check the original device’s history first. Retrying the same draft looks for the previous empty session. If you see **Create another session?**, choose **Keep editing** or, once you’ve confirmed you need another chat, **Create a new session**.
+
+**First message unconfirmed in an existing chat.** Wait for the connection and history to sync. Check the original chat, composer, and queued messages. The workspace saves your first message and the draft you typed next separately. Resend manually only after confirming the first message never arrived.
+
+### Restore tabs and archived sessions
+
+Settings uses the same search field as the desktop app. Search for **Response Language** to jump to the control, or open **General** to adjust the default reasoning effort, thinking mode, and the wait time for automatic answers. The selected device saves your model configuration. The phone remembers your workspace language, theme, and chat appearance.
+
+- Turn on **Restore tabs on launch** under **Settings → General → Tabs**. **This phone** and each computer restore their own tabs. If restoration fails, reconnect to the original device and tap **Retry**. Reopen closed sessions from the sidebar.
+- When a session has finished and you’ve handled pending requests, tap **… → Archive** beside it in the sidebar. To bring it back, tap **… → Archived sessions** beside the project, check the title, and tap the restore button on the right of the row.
+
+### Choose permissions and handle approvals
+
+:::steps
+1. Check **Settings → General → Default Session Permissions** for new chats. On **This phone** and over a LAN connection, you can change the default. Wait for the device to confirm it. This setting is read-only over a remote connection.
+2. Where available, tap **+ → Execution Permissions** in the composer to choose a mode for the current draft or session. **Auto accept edits** allows direct file writes. Check the scope before confirming **Auto mode** or **Bypass permissions**. See [The five permission modes](../desktop/sessions.md#the-five-permission-modes).
+3. Check the device, session, and source of the request. For a tool, tap **View details** to review the target and changes, then allow or deny using the options on the card. To stop the task, tap the stop button on the card.
+4. Tap **Answer** for a question or **Review the plan** for a plan. **Automatic question answers** applies only to questions. If the approval outcome is unknown, let the original session sync and check which requests still need attention.
+:::
 
 On a supported paired computer, open **Settings → Computer Use** to check its status and confirm access when enabling it. Scheduled tasks in the sidebar run on the selected device. Keep the app in the foreground when using **This phone**.
 
+### Edit a sent message
+
+:::steps
+1. Wait for the current turn, team tasks, and background tasks to finish. In a chat that supports rewind, press and hold one of your confirmed messages and choose **Edit and resend**. To keep the original chat, choose **Fork a new conversation** if available.
+2. Edit the text and check attachments and references. The app skips unreadable attachments. Tapping **Send** replaces the reply and removes later turns. If you’re editing the latest turn and there’s no file decision to make, the message may go out immediately. If a confirmation appears, review the affected turns.
+3. **This phone** rolls back the conversation only and keeps your files. When a paired computer offers file recovery, choose **Roll back conversation only and send** to keep your files or **Roll back code and conversation and send** to restore them. If you disconnect after confirming, check the history, files, and composer before deciding whether to resend.
+:::
+
+## Use the mobile task panel
+
 Tap the grid in the top bar to open the phone task panel. The gear and **本机设置 → 模型** (Phone settings → Model) open the current device’s workspace settings. If a task needs a model, configure it, tap the grid again to return to the panel, review your draft, and tap Send.
 
-The panel includes **最近** (Recent), **本机设置** (Phone settings), and the camera. Older builds that start on this panel use the setup steps below.
+The panel includes **最近** (Recent), **本机设置** (Phone settings), and the camera. To resume a draft started in the native composer, tap the magnifying glass and select the original project. Tap **继续原生草稿** (Resume native draft) if it appears. The native panel keeps drafts, attachments, and references only while the app process is running. Save the originals before exiting.
+
+### Set up a local model in the older task panel
+
+These steps apply to Android standalone development builds that open directly on the task panel.
 
 :::steps
 1. A fresh install defaults to **此手机** (This phone). The app remembers your last device. Check that the top left of the home screen shows **此手机**.
@@ -131,7 +174,7 @@ The table covers computer connections and H5 at tag v0.7.7. The section above de
 
 When connected to a computer, that computer runs its tasks and manages its credentials, project files, MCP, plugins, and system permissions. The standalone Android build uses the phone's own projects and model settings for local work. Approvals are checked against the execution device, session, and request ID.
 
-### Choose a computer's model and recover a draft
+### Choose a computer’s model and recover a draft in the native panel
 
 Open **模型配置** (Model configuration) to see the computer's providers. Compatible computers list authorized SiHub and free models even when the provider is not the default. Viewing the list does not change the computer's defaults. If access expires, sign in again on the computer, then tap **重新读取** (Reload). Older computers may only show configured models.
 
@@ -139,15 +182,17 @@ If the selected provider's catalog fails to load, **Reload** retries that provid
 
 If the server temporarily cannot read history before the first message goes out, the app waits for one automatic reconnect. Editing the draft, leaving the page, or changing networks cancels automatic sending.
 
-If the first message fails, open the session on the original device and check the composer. Reopening the chat or reconnecting does not automatically send the old draft. If you are unsure whether the computer received it, check the session history before editing and sending it manually. Attachments and references are kept only while the app is running. Keep the original files.
+If the first message fails, open the session on the original device and check the composer. Reopening the chat or reconnecting does not automatically send the old draft. If you are unsure whether the computer received it, check the session history before editing and sending it manually. If session creation is unconfirmed, check **最近** (Recent). Choose **已核对，另建并发送** (Create another and send) only if you need another session.
 
 If pairing was saved but switching failed, tap the device name on the home screen and select the computer again under **切换设备** (Switch device). No new scan is needed.
 
-### Check usage and rewind a turn
+### Edit messages, check usage, and rewind in a native chat
 
 Tap **…** in a session, then tap the model and context usage at the top to view the latest turn and session totals. Reported costs retain their currency. Rate-based calculations appear as **估算费用** (Estimated cost). If some or all prices are unknown, check your model provider's bill.
 
-When connected to a computer, open **改动与回退** (Changes and rewind), select a turn and tap **回退到这一轮之前…** (Rewind to before this turn). Check the messages and files in the preview before choosing a rewind mode. Reopen an expired preview. If the connection drops after confirmation, reconnect and check the history and files before continuing. Standalone Android mode offers read-only checkpoints in **改动记录** (Changes).
+Press and hold a text message you sent and tap **编辑后重新发送** (Edit and resend). Check how many messages will be removed, then tap **回退并重新发送** (Rewind and resend). This rewinds the conversation only and keeps the files. If editing is unavailable for a message with images or files, copy the text and add the attachments again.
+
+When connected to a computer, open **改动与回退** (Changes and rewind), select a turn and tap **回退到这一轮之前…** (Rewind to before this turn). Check the messages and files in the preview. Choose an available option from **只回退对话** (Conversation only), **只回退代码** (Code only), or **代码和对话一起** (Code and conversation). Reopen an expired preview. If the connection drops after confirmation, reconnect and check the history and files before continuing. The native panel on **This phone** offers read-only checkpoints in **改动记录** (Changes).
 
 ### Check a manual run
 
@@ -165,7 +210,7 @@ On this phone, a resumed team member may show **已停止** (Stopped) with a pro
 
 ## Inspect Git and failed checks on your phone
 
-First switch to the computer running the project. The 此手机 (This phone) workspace shows the local project directory but does not support Git, PR, or CI queries. On development builds with check details and log actions, tap a project's branch or worktree on the home screen. From a chat, open the session menu and tap the directory and branch row at the top. The phone interface uses Chinese labels.
+First switch to the computer running the project. The 此手机 (This phone) workspace shows the local project directory but does not support Git, PR, or CI queries. On development builds with check details and log actions, tap a project's branch or worktree on the home screen. From a chat, open the session menu and tap the directory and branch row at the top. The native Git panel uses Chinese labels.
 
 :::steps
 1. In **Git**, verify the repository, branch, commit and PR. Opening details requests PR and CI results. Tap **刷新** (Refresh) to check again. If GitHub CLI is missing or signed out, check the computer running the task.
@@ -180,7 +225,7 @@ Copying writes only to the clipboard. It sends no message, runs no command and m
 :::steps
 1. Start the EchoFlow AgentMates desktop app or the local service on your computer. Follow [desktop remote access](../desktop/remote.md) to enable LAN H5 or remote access and generate a QR code or pairing link.
 2. Tap **扫码连接** (Scan to connect) on the app’s welcome screen, or tap the device name in the standalone app’s top bar and choose **添加电脑** (Add computer). Scan the code or paste the pairing link, then check the host.
-3. For a LAN connection, tap **连接** (Connect). For remote pairing, tap **请求电脑授权** (Request approval) and approve the device on the computer. After verification, the app takes you straight to the native workspace for that computer.
+3. For a LAN connection, tap **连接** (Connect). For remote pairing, tap **请求电脑授权** (Request approval) and approve the device on the computer. After verification, check the computer name in the top bar. Open a session from the shared workspace sidebar or **最近** (Recent) in the native panel.
 :::
 
 `127.0.0.1` and `localhost` in a QR code refer to the phone itself and usually cannot reach your computer from a physical phone. Use the computer's LAN address, VPN address, or HTTPS domain. Do not expose the desktop's primary service port directly to the Internet.

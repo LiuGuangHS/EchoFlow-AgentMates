@@ -62,14 +62,27 @@ When the agent rewrites a file you are previewing, the preview refreshes in plac
 
 The diff keeps old and new lines with syntax highlighting. The toolbar lets you switch between **Unified diff** and **Split diff** and enable word wrap. When you finish a file, use **Mark as viewed**. To leave feedback, use line-level comments:
 
-1. Click a line — a comment box opens beside it.
+:::steps
+1. On desktop, hover over the line and click the **+** that appears over the line number to open the comment box.
 2. To comment on a range, hold `Shift` and click the first and last line. The selection must stay on one side of the diff and inside one hunk.
 3. Describe what you want changed there and click **Submit**.
-4. The comment goes back into the composer along with the file path, line numbers, and the code itself, ready to send.
+4. The comment goes back into the composer along with the file path, line numbers, and the code itself. Add comments on other lines, check each card’s old or new side, snapshot, quote, and question, then remove any extras and send the rest together.
+:::
 
 This is far more precise than describing "the null check in that one function" in prose.
 
 If the agent changes the file while you're writing a comment, the panel tells you the diff has updated and asks you to reselect — that's there to stop a comment from landing on the wrong lines.
+
+### Return to the diff to verify a change
+
+:::steps
+1. Expand **Review → Review comments** to check delivery. **Delivered** means the message arrived. Look for **Ready to verify** after that turn finishes. If you see **Awaiting receipt** or **Delivery unknown**, let the chat reconnect and check the original message and reply before deciding whether to resend.
+2. In the sidebar’s [Task view](./sessions.md#handle-requests-in-task-view), click the session under **Ready to review**. If it’s still under **Waiting for you**, choose **Review comments** from its task actions menu. In **Review comments**, click the file path and line number to return to the diff. Expand **Original quote** to compare the code you sent.
+3. After you click **Refresh**, the comment follows the quoted lines only if they match exactly once on the same side of the same file. For **Outdated location**, compare the original quote manually. Select the lines again to point to a new location.
+4. To ask another question, click **Follow up**, enter your question, and click **Add to chat draft**. Check the new version and send it. Once you’ve verified the change, click **Mark resolved**.
+:::
+
+You can send selections and comments from **Files** as chat context. Only diff comments added in **Review** on desktop track verification status. The window keeps that status in memory for each session. After reloading the window or restarting the app, check the chat history for what you sent.
 
 :::tip
 Denied tool calls never reach disk, so they do not create file changes to review. Even so, give `git diff` one last read before you ship.

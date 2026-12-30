@@ -38,9 +38,22 @@ The first run leaves a status and result in the logs, and a **Sent by scheduled 
 
 You can also create the task directly in that chat: “Review using the instructions above every weekday at 9 am, continuing here.” Successful creation produces an editable card and a sidebar clock. Later, ask “Read the latest result for daily-code-review” to retrieve the actual execution record without finding the log yourself.
 
+## Pick up on Monday where Friday’s review ended
+
+To cover the whole weekend, switch the task above to tracking commits. Suppose the local `main` branch has a first-parent history of `A → B → C`. You reviewed A on Friday, then B and C landed over the weekend.
+
+:::steps
+1. Edit `daily-code-review` and select **Incremental Git review**. Set **Local branch** to `main` and **Start after commit SHA** to A’s full SHA. The first run reviews B and C. Leaving the field blank reviews just C on that run.
+2. Change the description to “Continue reviewing main on workdays.” Replace **Task instructions** with “Review only the specified batch of commits. Keep the review read-only. For each finding, give the file, line, trigger, impact, and a way to verify it. Say explicitly if you find no issues.” Choose **Save changes**.
+3. Choose **Run now** and confirm. Check **Logs** for `A..C` (shown with abbreviated SHAs) and a count of two commits. After confirmation, reopen the task and look for C under **Reviewed through**.
+4. Run it again with no further commits to see **Skipped · No new commits**. For a backlog over 100 commits, each run takes up to 100, oldest first.
+:::
+
+Switching chats, subdirectories, or linked worktrees in the same repository keeps confirmed progress for the same branch and starting point. Changing repositories, branches, or starting points restarts the review. If you see **Needs attention**, check the logs and linked chat to verify the result and range. Then follow the [scheduled task guide](../desktop/schedule.md#continue-from-the-last-reviewed-commit) to choose a starting point and confirm the reset.
+
 ## Acceptance and common snags
 
-- Check that cited commits belong to the intended repo and time range. Open one cited file to verify the location and finding.
+- Check that cited commits belong to the intended repo and time or commit range. Open one cited file to verify the location and finding.
 - If nothing runs, check that the app is open, the computer awake, and the task enabled. Verify the scheduled time and time zone and check whether the chat is busy. If you disconnect during a trial, check the logs before retrying.
 - This example repeats on weekdays. If you choose **Once** instead, starting the task early cancels the run at the original time.
 - “Review only” is a prompt instruction, not a permission boundary. Continuing a chat preserves its permissions; older independent tasks retain their previous full-permissions mode. A working directory is not a security sandbox. Inspect the actual tool calls on the first run.
