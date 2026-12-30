@@ -7,6 +7,9 @@ import { Readable } from 'node:stream'
 import { createSandboxedTestEnvironment } from '../../scripts/pr/test-environment.js'
 import type { MockReply } from '../../scripts/quality-gate/mock-llm/scriptedModel.js'
 import { startMockLlmServer, type MockLlmServer } from '../../scripts/quality-gate/mock-llm/server.js'
+import { makeResultMessage } from '../bridge/bridgeMessaging.js'
+import type { SDKUserMessage } from '../entrypoints/agentSdkTypes.js'
+import { isStdoutMessage, type StdoutMessage } from '../entrypoints/sdk/controlTypes.js'
 
 type Content = string | { type: 'text'; text: string }[]
 
@@ -15,7 +18,7 @@ function input(content: Content, isSynthetic = false) {
     type: 'user', uuid: crypto.randomUUID(), parent_tool_use_id: null, session_id: '',
     message: { role: 'user', content },
     ...(isSynthetic ? { isSynthetic: true } : {}),
-  }
+  } satisfies SDKUserMessage
 }
 
 type Entry = {
@@ -25,6 +28,44 @@ type Entry = {
   message: { content: string | { type: string; text?: string }[]; stop_reason?: string }
   isSynthetic?: boolean
 }
+
+async function* readCliEvents(source: Readable): AsyncGenerator<StdoutMessage> {
+  const output = createInterface({ input: source })
+  try {
+    for await (const line of output) {
+      if (!line.trim()) continue
+      const event: unknown = JSON.parse(line)
+      if (!isStdoutMessage(event)) throw new Error('Invalid CLI stdout message')
+      yield event
+    }
+  } finally {
+    output.close()
+    source.destroy()
+  }
+}
+
+test('CLI stdout preserves the input header, synthetic replay and terminal result', async () => {
+  const notice = input([{ type: 'text', text: '/cost' }], true)
+  const session_id = crypto.randomUUID()
+  const frames = [
+    { type: 'system', subtype: 'input_turn_start', session_id, uuid: crypto.randomUUID(), message_uuids: [notice.uuid] },
+    { ...notice, session_id, isReplay: true },
+    makeResultMessage(session_id),
+  ] satisfies StdoutMessage[]
+  const source = Readable.from(frames.map(frame => JSON.stringify(frame) + '\n'))
+  expect(await Array.fromAsync(readCliEvents(source))).toEqual(frames)
+  expect(source.listenerCount('data')).toBe(0)
+})
+
+test.each([
+  { type: 'system', subtype: 'input_turn_start', session_id: 'fixture', uuid: crypto.randomUUID() },
+  { ...input('notice', true), isReplay: true, message: { role: 'user' } },
+  { type: 'result', subtype: 'success' },
+])('CLI stdout rejects an incomplete $type frame', async frame => {
+  const source = Readable.from([JSON.stringify(frame) + '\n'])
+  await expect(Array.fromAsync(readCliEvents(source))).rejects.toThrow('Invalid CLI stdout message')
+  expect(source.listenerCount('data')).toBe(0)
+})
 
 async function runCli(batch: ReturnType<typeof input>[], duringTool = false) {
   const home = await mkdtemp(join(tmpdir(), 'print-synthetic-'))
@@ -56,6 +97,10 @@ async function runCli(batch: ReturnType<typeof input>[], duringTool = false) {
   let server: MockLlmServer | undefined
   try {
     server = startMockLlmServer(reply)
+    const endpoint = URL.parse(server.url)
+    if (endpoint?.protocol !== 'http:' || endpoint.hostname !== '127.0.0.1' || !endpoint.port || endpoint.port === '0') {
+      throw new Error('Expected a loopback mock server with a bound TCP port')
+    }
     if (duringTool) await Bun.write(fixture, 'fixture read by the mock turn')
     const env = createSandboxedTestEnvironment(home, {
       NODE_ENV: 'production', CI: '1', ECHOFLOW_SKIP_DOTENV: '1',
@@ -65,11 +110,14 @@ async function runCli(batch: ReturnType<typeof input>[], duringTool = false) {
       ANTHROPIC_API_KEY: 'fixture-key', ANTHROPIC_BASE_URL: server.url,
       ANTHROPIC_MODEL: 'claude-sonnet-4-5',
     })
+    const root = env.CLAUDE_CONFIG_DIR
+    if (!root) throw new Error('Missing sandbox config directory')
     const child = Bun.spawn([
       resolve('bin/agentmates'), '--bare', '-p', '--input-format', 'stream-json',
       '--output-format', 'stream-json', '--verbose', '--replay-user-messages',
     ], { cwd: home, env, stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' })
     const timer = setTimeout(() => child.kill(), 20_000)
+    const errors = new Response(child.stderr).text()
     try {
       const writeBatch = () => {
         child.stdin.write(batch.map(item => JSON.stringify(item)).join('\n') + '\n')
@@ -82,15 +130,10 @@ async function runCli(batch: ReturnType<typeof input>[], duringTool = false) {
       } else {
         writeBatch()
       }
-      const errors = new Response(child.stderr).text()
-      const root = env.CLAUDE_CONFIG_DIR!
-      const events = []
-      const results = []
+      const events: StdoutMessage[] = []
+      const results: Extract<StdoutMessage, { type: 'result' }>[] = []
       let rows: Entry[] = []
-      const output = createInterface({ input: Readable.from(child.stdout) })
-      for await (const line of output) {
-        if (!line.trim()) continue
-        const event = JSON.parse(line)
+      for await (const event of readCliEvents(Readable.from(child.stdout))) {
         events.push(event)
         if (event.type !== 'result') continue
         results.push(event)
@@ -99,21 +142,28 @@ async function runCli(batch: ReturnType<typeof input>[], duringTool = false) {
         // not make a prematurely emitted result appear durable.
         const paths = [...new Bun.Glob(`projects/*/${event.session_id}.jsonl`).scanSync({ cwd: root })]
         expect(paths).toHaveLength(1)
-        const raw = await Bun.file(join(root, paths[0]!)).text()
+        const [path] = paths
+        if (!path) throw new Error('Missing session transcript at result time')
+        const raw = await Bun.file(join(root, path)).text()
         rows = raw.trim().split('\n').map(line => JSON.parse(line))
         child.stdin.end()
       }
       const [stderr, code] = await Promise.all([errors, child.exited])
       expect({ code, stderr }).toMatchObject({ code: 0 })
+      const result = results.at(-1)
+      if (!result) throw new Error('Missing CLI result')
       expect(results.map(event => event.subtype)).toEqual(Array(turnCount).fill('success'))
-      expect(events.filter(event => event.subtype === 'local_command')).toHaveLength(0)
-      expect(events.filter(event => event.subtype === 'input_turn_start').at(-1)?.message_uuids)
+      const withSubtype = events.filter(event => 'subtype' in event)
+      expect(withSubtype.filter(event => event.subtype === 'local_command')).toHaveLength(0)
+      expect(withSubtype.filter(event => event.subtype === 'input_turn_start').at(-1)?.message_uuids)
         .toEqual(duringTool ? [seed.uuid] : batch.map(item => item.uuid))
       expect(server.requests).toHaveLength(queued ? 2 : 1)
-      const finalRequest = server.requests.at(-1)!.body.messages!
+      const finalRequest = server.requests.at(-1)?.body.messages
+      if (!finalRequest) throw new Error('Missing mock request messages')
       const wire = finalRequest.slice(finalRequest.findLastIndex(m => m.role === 'assistant') + 1)
       expect(wire.map(m => m.role)).toEqual(['user'])
-      const content = JSON.stringify(wire[0]!.content)
+      if (wire[0]?.content === undefined) throw new Error('Missing user input on the wire')
+      const content = JSON.stringify(wire[0].content)
       if (duringTool) expect(content).toContain('fixture read by the mock turn')
       let position = -1
       for (const item of batch) {
@@ -125,15 +175,21 @@ async function runCli(batch: ReturnType<typeof input>[], duringTool = false) {
         }
       }
 
-      const session = results.at(-1)!.session_id
+      const session = result.session_id
       const users = rows.filter(row => row.type === 'user' && row.uuid !== seed.uuid)
       expect(users.some(row => row.isSynthetic === true)).toBe(true)
       const assistants = rows.filter(row => row.type === 'assistant')
       expect(assistants).toHaveLength(server.requests.length * 2)
       expect(assistants.at(-1)?.message.stop_reason).toBe('end_turn')
-      const replays = events.filter(event => event.isReplay && event.uuid !== seed.uuid)
-      expect(replays.map(event => [event.uuid, event.isSynthetic, event.message.content]))
-        .toEqual(batch.map(item => [item.uuid, item.isSynthetic, item.message.content]))
+      const replays = events
+        .filter(event => event.type === 'user' && event.isReplay === true)
+        .filter(event => event.uuid !== seed.uuid)
+      expect(replays.map(({ uuid, isSynthetic, message }) => {
+        if (!message || typeof message !== 'object' || !('content' in message)) {
+          throw new Error('Missing replayed user content')
+        }
+        return [uuid, isSynthetic, message.content]
+      })).toEqual(batch.map(item => [item.uuid, item.isSynthetic, item.message.content]))
 
       process.env.CLAUDE_CONFIG_DIR = root
       const { SessionService } = await import('../server/services/sessionService.js')
@@ -147,8 +203,9 @@ async function runCli(batch: ReturnType<typeof input>[], duringTool = false) {
       return { users, visible }
     } finally {
       clearTimeout(timer)
+      sendBatch = undefined
       if (child.exitCode === null) child.kill()
-      await child.exited
+      await Promise.all([child.exited, errors])
     }
   } finally {
     if (originalConfig === undefined) delete process.env.CLAUDE_CONFIG_DIR

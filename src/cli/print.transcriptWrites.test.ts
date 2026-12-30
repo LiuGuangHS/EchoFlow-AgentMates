@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createSandboxedTestEnvironment } from '../../scripts/pr/test-environment.js'
+import type { SDKAssistantMessage, SDKCompactBoundaryMessage, SDKResultMessage } from '../entrypoints/agentSdkTypes.js'
 import type { QueryParams } from '../query.js'
 import type { QueryUsage } from '../query/requestUsage.js'
 import type { StreamEvent } from '../types/message.js'
@@ -27,6 +28,7 @@ const { asAgentId } = await import('../types/ids.js')
 const { createAttachmentMessage } = await import('../utils/attachments.js')
 const {
   createAssistantMessage,
+  createCompactBoundaryMessage,
   createProgressMessage,
   createSystemStreamingFallbackMessage,
 } = await import('../utils/messages.js')
@@ -116,6 +118,52 @@ test('streaming continues while an assistant write is pending, flush and result 
   }
 })
 
+test('compaction checkpoints the preserved tail before writing the boundary and the next reply', async () => {
+  const tail = createAssistantMessage({ content: 'preserved' })
+  const boundary = createCompactBoundaryMessage('auto', 120, tail.uuid)
+  boundary.compactMetadata.preservedSegment = {
+    headUuid: tail.uuid, tailUuid: tail.uuid, anchorUuid: boundary.uuid,
+  }
+  const reply = createAssistantMessage({ content: 'after compaction' })
+  const model = spyOn(query, 'query').mockImplementation(async function* () {
+    yield tail
+    yield boundary
+    yield reply
+    return { reason: 'completed' } as const
+  })
+  const writes: string[][] = []
+  const record = spyOn(storage, 'recordTranscript').mockImplementation(async messages => {
+    writes.push(messages.map(message => message.uuid))
+    return null
+  })
+  const flush = spyOn(storage, 'flushSessionStorage').mockResolvedValue(undefined)
+  try {
+    const boundaries: SDKCompactBoundaryMessage[] = []
+    const results: SDKResultMessage[] = []
+    for await (const event of createEngine().submitMessage('notice', { isMeta: true })) {
+      if (event.type === 'system' && event.subtype === 'compact_boundary') boundaries.push(event)
+      if (event.type === 'result') results.push(event)
+    }
+    expect(boundaries).toMatchObject([{
+      uuid: boundary.uuid,
+      compact_metadata: {
+        trigger: 'auto', pre_tokens: 120,
+        preserved_segment: { head_uuid: tail.uuid, tail_uuid: tail.uuid, anchor_uuid: boundary.uuid },
+      },
+    }])
+    expect(writes.map(write => write.at(-1))).toEqual([
+      expect.any(String), tail.uuid, tail.uuid, boundary.uuid, reply.uuid,
+    ])
+    expect(writes.at(-1)).toEqual([boundary.uuid, reply.uuid])
+    expect(flush).toHaveBeenCalledTimes(1)
+    expect(results).toMatchObject([{ subtype: 'success', result: 'after compaction' }])
+  } finally {
+    flush.mockRestore()
+    record.mockRestore()
+    model.mockRestore()
+  }
+})
+
 test('a failed background transcript write is logged and releases the result', async () => {
   const failure = new Error('fixture write failed')
   const model = spyOn(query, 'query').mockImplementation(async function* () {
@@ -197,7 +245,7 @@ test('print counts each request across retries, fallbacks and subsequent submiss
   })
   try {
     const engine = createEngine()
-    const results = []
+    const results: SDKResultMessage[] = []
     for (const prompt of ['first', 'second']) {
       for await (const event of engine.submitMessage(prompt, { isMeta: true })) {
         if (event.type === 'result') results.push(event)
@@ -233,8 +281,8 @@ test('print excludes child progress, history and other model totals from parent 
   })
   const totals = spyOn(await import('../cost-tracker.js'), 'getModelUsage').mockReturnValue({ helper: otherUsage })
   try {
-    const results = []
-    const parents = []
+    const results: SDKResultMessage[] = []
+    const parents: SDKAssistantMessage['parent_tool_use_id'][] = []
     for await (const event of createEngine().submitMessage('notice', { isMeta: true })) {
       if (event.type === 'assistant') parents.push(event.parent_tool_use_id)
       if (event.type === 'result') results.push(event)
@@ -265,7 +313,7 @@ test('a turn limit reports the non-streaming reply once even without a separate 
     return { reason: 'completed' } as const
   })
   try {
-    const results = []
+    const results: SDKResultMessage[] = []
     for await (const event of createEngine().submitMessage('limit', { isMeta: true })) {
       if (event.type === 'result') results.push(event)
     }

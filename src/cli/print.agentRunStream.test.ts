@@ -1,10 +1,11 @@
-import { afterEach, beforeEach, describe, expect, expectTypeOf, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, expectTypeOf, spyOn, test } from 'bun:test'
 import { getIsInteractive, getSessionId, setIsInteractive } from '../bootstrap/state.js'
 import { StdinMessageSchema, StdoutMessageSchema } from '../entrypoints/sdk/controlSchemas.js'
 import type { StdoutMessage } from '../entrypoints/sdk/controlTypes.js'
 import { streamJsonOptions, unexpectedToolCall } from './__tests__/headlessFixtures.js'
 import { getDefaultAppState } from '../state/AppStateStore.js'
 import { emitAgentToolActivitiesForMessage } from '../tools/AgentTool/agentToolUtils.js'
+import * as cleanupRegistry from '../utils/cleanupRegistry.js'
 import { createAssistantMessage, createUserMessage } from '../utils/messages.js'
 import {
   type AgentRunMessageEvent,
@@ -25,6 +26,16 @@ import { StructuredIO } from './structuredIO.js'
 
 async function* emptyInput(): AsyncGenerator<string> {}
 
+async function readBeforeSentinel(iterator: AsyncIterator<StdoutMessage>, sentinel: StdoutMessage) {
+  const frames: StdoutMessage[] = []
+  for (;;) {
+    const next = await iterator.next()
+    if (next.done) throw new Error('Headless output closed before the sentinel')
+    if (next.value === sentinel) return frames
+    frames.push(next.value)
+  }
+}
+
 describe('headless Agent stream outbound binding', () => {
   let wasInteractive = true
 
@@ -44,28 +55,38 @@ describe('headless Agent stream outbound binding', () => {
   test('sends the private child stream directly through RemoteIO only', async () => {
     const regular = new StructuredIO(emptyInput())
     const removeRegular = bindAgentRunMessageSink(regular)
-    emitAgentRunMessage({
-      runAgentId: 'regular-agent',
-      streamId: 'regular-stream',
-      targetAgentId: 'regular-agent',
-    }, { kind: 'complete' })
-    removeRegular()
-    regular.outbound.done()
+    try {
+      emitAgentRunMessage({
+        runAgentId: 'regular-agent',
+        streamId: 'regular-stream',
+        targetAgentId: 'regular-agent',
+      }, { kind: 'complete' })
+    } finally {
+      removeRegular()
+      regular.outbound.done()
+    }
     expect(await regular.outbound.next()).toEqual({ done: true, value: undefined })
 
     const remote = new StructuredIO(emptyInput())
     Object.setPrototypeOf(remote, RemoteIO.prototype)
     const removeRemote = bindAgentRunMessageSink(remote)
-    emitAgentRunMessage({
-      runAgentId: 'desktop-agent',
-      streamId: 'desktop-stream',
-      targetAgentId: 'desktop-agent',
-    }, {
-      kind: 'message',
-      message: { type: 'stream_event', event: { type: 'content_block_delta' } },
-    })
+    try {
+      emitAgentRunMessage({
+        runAgentId: 'desktop-agent',
+        streamId: 'desktop-stream',
+        targetAgentId: 'desktop-agent',
+      }, {
+        kind: 'message',
+        message: { type: 'stream_event', event: { type: 'content_block_delta' } },
+      })
+    } finally {
+      removeRemote()
+      remote.outbound.done()
+    }
 
-    expect((await remote.outbound.next()).value).toMatchObject({
+    const frame = await remote.outbound.next()
+    if (frame.done) throw new Error('Missing directed Agent frame')
+    expect(frame.value).toMatchObject({
       type: 'system',
       subtype: 'agent_run_message',
       run_agent_id: 'desktop-agent',
@@ -73,7 +94,7 @@ describe('headless Agent stream outbound binding', () => {
       target_agent_id: 'desktop-agent',
       event_kind: 'message',
     })
-    removeRemote()
+    expect((await remote.outbound.next()).done).toBe(true)
   })
 
   test('flushes owned child tool calls and errors before the task notification', async () => {
@@ -166,6 +187,13 @@ describe('headless Agent stream outbound binding', () => {
     }
   })
 
+  test('rejects headless output that closes before the sentinel', async () => {
+    const output = new Stream<StdoutMessage>()
+    output.done()
+    await expect(readBeforeSentinel(output, { type: 'keep_alive', uuid: crypto.randomUUID() }))
+      .rejects.toThrow('Headless output closed before the sentinel')
+  })
+
   test('binds the real headless RemoteIO stream to the same outbound FIFO', async () => {
     const input = new Stream<string>()
     const remote = new StructuredIO(input)
@@ -173,52 +201,46 @@ describe('headless Agent stream outbound binding', () => {
 
     let appState = getDefaultAppState()
     const sigintListenersBefore = new Set(process.listeners('SIGINT'))
-    const output = __runHeadlessStreamingForTests(
-      remote,
-      [],
-      [],
-      [],
-      [],
-      unexpectedToolCall,
-      {},
-      () => appState,
-      update => {
-        appState = update(appState)
-      },
-      [],
-      streamJsonOptions,
-    )
-    const iterator = output[Symbol.asyncIterator]()
-
-    emitAgentRunMessage({
-      runAgentId: 'joined-agent',
-      streamId: 'joined-stream',
-      targetAgentId: 'joined-agent',
-    }, { kind: 'complete' })
-    const sentinel: StdoutMessage = { type: 'keep_alive', uuid: crypto.randomUUID() }
-    remote.outbound.enqueue(sentinel)
-
-    const beforeSentinel = []
-    for (;;) {
-      const next = await iterator.next()
-      if (next.value === sentinel) break
-      beforeSentinel.push(next.value)
-    }
-    expect(beforeSentinel).toContainEqual(
-      expect.objectContaining({
-        type: 'system',
-        subtype: 'agent_run_message',
-        run_agent_id: 'joined-agent',
-        stream_id: 'joined-stream',
-      }),
-    )
-
-    input.done()
-    while (!(await iterator.next()).done) {
-      // Drain until the real headless input loop removes its sink and closes.
-    }
-    for (const listener of process.listeners('SIGINT')) {
-      if (!sigintListenersBefore.has(listener)) process.off('SIGINT', listener)
+    const registrations = spyOn(cleanupRegistry, 'registerCleanup')
+    try {
+      const output = __runHeadlessStreamingForTests(
+        remote, [], [], [], [], unexpectedToolCall, {},
+        () => appState,
+        update => { appState = update(appState) },
+        [], streamJsonOptions,
+      )
+      const iterator = output[Symbol.asyncIterator]()
+      try {
+        emitAgentRunMessage({
+          runAgentId: 'joined-agent',
+          streamId: 'joined-stream',
+          targetAgentId: 'joined-agent',
+        }, { kind: 'complete' })
+        const sentinel: StdoutMessage = { type: 'keep_alive', uuid: crypto.randomUUID() }
+        remote.outbound.enqueue(sentinel)
+        const beforeSentinel = await readBeforeSentinel(iterator, sentinel)
+        expect(beforeSentinel).toContainEqual(expect.objectContaining({
+          type: 'system',
+          subtype: 'agent_run_message',
+          event_kind: 'complete',
+          run_agent_id: 'joined-agent',
+          stream_id: 'joined-stream',
+          target_agent_id: 'joined-agent',
+        }))
+      } finally {
+        input.done()
+        while (!(await iterator.next()).done) {
+          // Drain until the real headless input loop removes its sink and closes.
+        }
+      }
+    } finally {
+      for (const listener of process.listeners('SIGINT')) {
+        if (!sigintListenersBefore.has(listener)) process.off('SIGINT', listener)
+      }
+      for (const registration of registrations.mock.results) {
+        if (registration.type === 'return') registration.value()
+      }
+      registrations.mockRestore()
     }
   })
 })

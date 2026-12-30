@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test'
 import { asAgentId } from '../types/ids.js'
 import { getIsInteractive, setIsInteractive } from '../bootstrap/state.js'
+import type { StdoutMessage } from '../entrypoints/sdk/controlTypes.js'
 import { clearCommandQueue, dequeue, enqueuePendingNotification, getCommandQueue, recheckCommandQueue } from '../utils/messageQueueManager.js'
 import { drainSdkEvents, enqueueSdkEvent } from '../utils/sdkEventQueue.js'
 import { bindBackgroundTaskNotifications } from './print.js'
@@ -32,19 +33,21 @@ test('streams already queued and new terminals in lifecycle order while preservi
     recheckCommandQueue()
     expect(getCommandQueue()).toHaveLength(2)
     for (const id of ['existing', 'new']) {
-      const command = dequeue()!
+      const command = dequeue()
+      if (!command) throw new Error(`Missing queued task notification for ${id}`)
       expect(command.value).toBe(terminal(id))
       binding.publish(command)
     }
+  } finally {
     binding.unsubscribe()
     io.outbound.done()
-    const events = []
-    for await (const event of io.outbound) events.push(event)
-    expect(events.map(event => [event.type === 'system' ? event.subtype : event.type, 'task_id' in event ? event.task_id : undefined])).toEqual([
-      ['task_started', 'existing'], ['task_notification', 'existing'],
-      ['task_started', 'new'], ['task_notification', 'new'],
-    ])
-  } finally { binding.unsubscribe() }
+  }
+  const events: StdoutMessage[] = []
+  for await (const event of io.outbound) events.push(event)
+  expect(events.map(event => [event.type === 'system' ? event.subtype : event.type, 'task_id' in event ? event.task_id : undefined])).toEqual([
+    ['task_started', 'existing'], ['task_notification', 'existing'],
+    ['task_started', 'new'], ['task_notification', 'new'],
+  ])
 })
 
 test('ignores progress and child-owned commands, and stops observing after disposal', async () => {
@@ -54,12 +57,13 @@ test('ignores progress and child-owned commands, and stops observing after dispo
     enqueuePendingNotification({ mode: 'task-notification', value: terminal('child'), agentId: asAgentId('child-agent') })
     enqueuePendingNotification({ mode: 'task-notification', value: '<task-notification><task-id>progress</task-id><summary>Still working</summary></task-notification>' })
     enqueuePendingNotification({ mode: 'prompt', value: terminal('user-text') })
+  } finally {
     binding.unsubscribe()
-    enqueuePendingNotification({ mode: 'task-notification', value: terminal('after-disposal') })
-    io.outbound.done()
-    const events = []
-    for await (const event of io.outbound) events.push(event)
-    expect(events).toEqual([])
-    expect(getCommandQueue()).toHaveLength(4)
-  } finally { binding.unsubscribe() }
+  }
+  enqueuePendingNotification({ mode: 'task-notification', value: terminal('after-disposal') })
+  io.outbound.done()
+  const events: StdoutMessage[] = []
+  for await (const event of io.outbound) events.push(event)
+  expect(events).toEqual([])
+  expect(getCommandQueue()).toHaveLength(4)
 })
