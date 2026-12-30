@@ -284,6 +284,22 @@ function watchChoices() {
     return () => change(option.value)
   }
   return {
+    // A turn of the event loop can finish before Ink commits the next Select.
+    async waitForPrompt(previous?: select.SelectProps<unknown>['onChange']) {
+      const deadline = performance.now() + 1_500
+      while (!menu?.onChange || menu.onChange === previous || menu.isDisabled || menu.disableSelection) {
+        if (performance.now() >= deadline) throw new Error('Permission prompt did not become actionable')
+        await Bun.sleep(5)
+      }
+      return menu.onChange
+    },
+    async waitForDismissal() {
+      const deadline = performance.now() + 1_500
+      while (menu) {
+        if (performance.now() >= deadline) throw new Error('Permission prompt stayed open')
+        await Bun.sleep(5)
+      }
+    },
     get visible() { return !!menu },
     get values() { return menu?.options.map(item => item.value) },
     get approve() { return choice('yes') },
@@ -365,13 +381,13 @@ test.each(['approval', 'cancellation'])('remote Monitor %s keeps ReviewArtifact 
   await remoteApprovals(async socket => {
     socket.ask('first', 'Monitor', 'tool-a')
     socket.ask('second', 'ReviewArtifact', 'tool-b')
-    await setImmediate()
+    const monitor = await dialog.waitForPrompt()
     expect(socket.sent).toEqual([])
     expect(dialog.values).toEqual(['yes', 'no'])
     expect(panel.mock.calls.at(-1)?.[0]).toMatchObject({ toolUseConfirm: { tool: { name: 'Monitor' } } })
     if (action === 'approval') dialog.approve()
     else dialog.cancel()
-    await setImmediate()
+    await dialog.waitForPrompt(monitor)
     const first = action === 'cancellation' ? denial('first') : {
       type: 'control_response',
       response: {
@@ -382,7 +398,7 @@ test.each(['approval', 'cancellation'])('remote Monitor %s keeps ReviewArtifact 
     expect(dialog.visible).toBe(true)
     expect(panel.mock.calls.at(-1)?.[0]).toMatchObject({ toolUseConfirm: { tool: { name: 'ReviewArtifact' } } })
     dialog.deny()
-    await setImmediate()
+    await dialog.waitForDismissal()
     expect(socket.sent).toEqual([first, denial('second')])
     expect(dialog.visible).toBe(false)
   })
@@ -392,19 +408,19 @@ test.each(['new', 'old'])('cancellation and a stale choice cannot dismiss a repl
   using dialog = watchChoices()
   await remoteApprovals(async socket => {
     socket.ask('old', 'Monitor', 'same-tool')
-    await setImmediate()
+    await dialog.waitForPrompt()
     const lateApproval = dialog.approve
     socket.receive({ type: 'control_cancel_request', request_id: 'old' })
-    await setImmediate()
+    await dialog.waitForDismissal()
     expect(dialog.visible).toBe(false)
     socket.ask(requestId, 'ReviewArtifact', 'same-tool')
-    await setImmediate()
+    await dialog.waitForPrompt()
     lateApproval()
     await setImmediate()
     expect(socket.sent).toEqual([])
     expect(dialog.visible).toBe(true)
     dialog.deny()
-    await setImmediate()
+    await dialog.waitForDismissal()
     expect(socket.sent).toEqual([denial(requestId)])
     expect(dialog.visible).toBe(false)
   })
@@ -417,11 +433,11 @@ test('a remote cancellation only removes its own request even when tool IDs coin
     socket.ask('cancel', 'ReviewArtifact', 'shared')
     socket.receive({ type: 'control_cancel_request', request_id: 'cancel' })
     socket.receive({ type: 'control_cancel_request', request_id: 'shared' })
-    await setImmediate()
+    await dialog.waitForPrompt()
     expect(dialog.visible).toBe(true)
     expect(socket.sent).toEqual([])
     dialog.deny()
-    await setImmediate()
+    await dialog.waitForDismissal()
     expect(socket.sent).toEqual([denial('keep')])
     expect(dialog.visible).toBe(false)
   })
@@ -432,18 +448,18 @@ test('redelivery replaces the pending prompt in place and invalidates the earlie
   await remoteApprovals(async socket => {
     socket.ask('first', 'Monitor', 'tool-a')
     socket.ask('second', 'ReviewArtifact', 'tool-b')
-    await setImmediate()
+    const original = await dialog.waitForPrompt()
     const lateApproval = dialog.approve
     socket.ask('first', 'Monitor', 'tool-a')
-    await setImmediate()
+    const replacement = await dialog.waitForPrompt(original)
     lateApproval()
     await setImmediate()
     expect(socket.sent).toEqual([])
     dialog.deny()
-    await setImmediate()
+    await dialog.waitForPrompt(replacement)
     expect(socket.sent).toEqual([denial('first')])
     dialog.deny()
-    await setImmediate()
+    await dialog.waitForDismissal()
     expect(socket.sent).toEqual([denial('first'), denial('second')])
     expect(dialog.visible).toBe(false)
   })
@@ -466,13 +482,13 @@ test('remote control frames validate permission inputs before display and honor 
       { type: 'control_response', response: { subtype: 'error', request_id: 'missing' } },
     ])
     receive({ type: 'control_request', requestId: 'legacy', request })
-    await setImmediate()
+    await dialog.waitForPrompt()
     expect(dialog.visible).toBe(true)
     receive({ type: 'control_cancel_request', request_id: 'other', requestId: 'legacy' })
     await setImmediate()
     expect(dialog.visible).toBe(true)
     receive({ type: 'control_cancel_request', requestId: 'legacy' })
-    await setImmediate()
+    await dialog.waitForDismissal()
     expect(dialog.visible).toBe(false)
     expect(socket.sent).toHaveLength(2)
   })
@@ -488,7 +504,7 @@ test('remote workflow approval is a one-time response independent of local workf
       type: 'control_request', request_id: 'workflow',
       request: { subtype: 'can_use_tool', tool_name: 'Workflow', tool_use_id: 'wf', input },
     })
-    await setImmediate()
+    await dialog.waitForPrompt()
     expect(dialog.values).toEqual(['yes', 'no'])
     const updatePermissions = getLeaderSetToolPermissionContext()
     if (!updatePermissions) throw new Error('Missing REPL permission context setter')
@@ -498,7 +514,7 @@ test('remote workflow approval is a one-time response independent of local workf
     expect(dialog.visible).toBe(true)
     expect(socket.sent).toEqual([])
     dialog.approve()
-    await setImmediate()
+    await dialog.waitForDismissal()
     expect(socket.sent).toEqual([{
       type: 'control_response',
       response: { subtype: 'success', request_id: 'workflow', response: { behavior: 'allow', updatedInput: input } },
@@ -512,25 +528,25 @@ test('a socket awaiting reconnect cannot publish late permission requests', asyn
   using dialog = watchChoices()
   await remoteApprovals(async (socket, reconnected) => {
     socket.ask('pending', 'Monitor', 'tool')
-    await setImmediate()
+    await dialog.waitForPrompt()
     const staleApproval = dialog.approve
     socket.closed = true
     socket.dispatchEvent(new CloseEvent('close', { code: 1006 }))
     socket.ask('late', 'Monitor', 'tool')
-    await setImmediate()
+    await dialog.waitForDismissal()
     expect(dialog.visible).toBe(false)
     staleApproval()
     expect(socket.sent).toEqual([])
 
     const replacement = await withTimeout(reconnected, 3500, 'Remote session did not reconnect')
     replacement.dispatchEvent(new Event('open'))
-    await setImmediate()
+    await dialog.waitForPrompt()
     staleApproval()
     await setImmediate()
     expect(replacement.sent).toEqual([])
     expect(dialog.visible).toBe(true)
     dialog.deny()
-    await setImmediate()
+    await dialog.waitForDismissal()
     expect(replacement.sent).toEqual([denial('pending')])
     expect(dialog.visible).toBe(false)
   })
@@ -541,10 +557,10 @@ test('a permanently closed remote session invalidates its pending approvals', as
   await remoteApprovals(async socket => {
     socket.ask('first', 'Monitor', 'tool-a')
     socket.ask('second', 'ReviewArtifact', 'tool-b')
-    await setImmediate()
+    await dialog.waitForPrompt()
     const lateApproval = dialog.approve
     socket.endSession()
-    await setImmediate()
+    await dialog.waitForDismissal()
     expect(dialog.visible).toBe(false)
     lateApproval()
     socket.ask('late', 'ReviewArtifact', 'tool-c')
@@ -577,11 +593,11 @@ test('local approval still closes the displayed request after a classifier updat
         ctx, description: 'Local request', result: { behavior: 'ask', message: 'Confirm' },
         awaitAutomatedChecksBeforeDialog: true,
       }, decide)
-      await setImmediate()
+      await dialog.waitForPrompt()
       const accept = dialog.approve
       ctx.updateQueueItem({ classifierCheckInProgress: false })
       accept()
-      await setImmediate()
+      await dialog.waitForDismissal()
       expect(decide).toHaveBeenCalledTimes(1)
       expect(decide).toHaveBeenCalledWith({ behavior: 'allow', updatedInput: {}, userModified: false })
       expect(setPermissions).not.toHaveBeenCalled()
