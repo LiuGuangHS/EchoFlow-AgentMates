@@ -6897,6 +6897,9 @@ export function translateCliMessage(cliMsg: any, sessionId: string): ServerMessa
           : null
       if (!requestId || conversationService.hasPendingPermissionRequest(sessionId, requestId)) return []
       const behavior = cliMsg.response?.response?.behavior
+      // Interrupts and model changes use the same response envelope. An
+      // approval has a server-owned instance or a legacy permission decision.
+      if (!cliMsg.request_instance_id && behavior !== 'allow' && behavior !== 'deny') return []
       return [{
         type: 'permission_resolved',
         requestId,

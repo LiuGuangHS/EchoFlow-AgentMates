@@ -356,6 +356,15 @@ describe('translateCliMessage usage mapping', () => {
 
   it('maps SDK permission cancellation and response events to resolution messages', () => {
     expect(translateCliMessage({
+      type: 'control_response', response: { request_id: 'set-model', subtype: 'success' },
+    }, 'session-1')).toEqual([])
+    expect(translateCliMessage({
+      type: 'control_response', request_instance_id: 'instance-1',
+      response: { request_id: 'permission-0', subtype: 'success' },
+    }, 'session-1')).toEqual([{
+      type: 'permission_resolved', requestId: 'permission-0', requestInstanceId: 'instance-1', permissionType: 'tool',
+    }])
+    expect(translateCliMessage({
       type: 'control_cancel_request',
       request_id: 'permission-1',
     }, 'session-1')).toEqual([{

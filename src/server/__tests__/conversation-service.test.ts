@@ -1454,6 +1454,7 @@ describe('ConversationService', () => {
       const requestId = frames.at(-1).request_id
       expect(requestId).toBeString()
       emit({ type: 'control_response', response: { subtype: 'success', request_id: requestId } })
+      expect(messages.filter(message => message.type === 'permission_resolved')).toEqual([])
       expect(terminals()).toEqual([])
       expect(getSessionTurnState(id)).toBe(committed ? 'running' : 'idle')
       if (committed) emit(interrupted)
