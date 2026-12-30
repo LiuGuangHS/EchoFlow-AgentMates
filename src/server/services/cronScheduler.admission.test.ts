@@ -1815,3 +1815,154 @@ test.each(['stop', 'migration'] as const)('%s after a running log is persisted f
     scheduler.stop()
   }
 })
+
+async function phoneSessionOneShot() {
+  const mobile = spyOn(launcher, 'isMobileSidecar').mockReturnValue(true)
+  restores.push(() => mobile.mockRestore(), () => setSystemTime())
+  process.env.CLAUDE_APP_ROOT = root
+  const project = join(root, 'project')
+  await mkdir(project)
+  const { deliveries, directory, source, state } = installSessionHost()
+  directory.mockResolvedValue(project)
+  source.mockResolvedValue({
+    workDir: project, projectDir: sanitizePath(project), filePath: join(project, 'fixture.jsonl'),
+    transcriptMessageCount: 0, customTitle: null,
+  })
+  const cron = new CronService()
+  const sessionId = crypto.randomUUID()
+  const task = await cron.createTask({
+    prompt: 'phone one-shot', enabled: true,
+    schedule: { kind: 'once', runAt: '2099-01-01T20:00:00+08:00', timeZone: 'Asia/Shanghai' },
+    execution: { kind: 'session', targetSessionId: sessionId },
+  })
+  const due = new Date('2099-01-01T12:00:00Z')
+  expect(task.nextRunAt).toBe(due.getTime())
+  const run = (expectedRevision = task.revision) => taskRequest(task.id, 'POST', { expectedRevision })
+  // A duplicate turn would wait indefinitely for another fixture result.
+  const checkDue = async (expectedDeliveries: number, scheduler = cronScheduler) => {
+    await scheduler.tick(due)
+    await until(() => !scheduler.hasActiveWork() || deliveries.length > expectedDeliveries)
+    expect(deliveries).toHaveLength(expectedDeliveries)
+    await migrationMaintenance.drain()
+  }
+  return { cron, task, sessionId, due, run, checkDue, deliveries, state }
+}
+
+async function expectSinglePhoneDelivery(taskId: string, sessionId: string, status: 'completed' | 'failed') {
+  const receipts = await readScheduledTaskReceipts()
+  expect(receipts).toHaveLength(1)
+  const receipt = receipts[0]!
+  const { runId, occurrenceId, scheduledFor } = receipt
+  expect(receipt).toMatchObject({
+    taskId, admitted: true, state: 'finished', historyWritten: true,
+    run: { id: runId, occurrenceId, scheduledFor, taskId, sessionId, status },
+  })
+  expect(handler.submitScheduledTaskTurn).toHaveBeenCalledTimes(1)
+  expect(handler.submitScheduledTaskTurn).toHaveBeenCalledWith(sessionId, expect.any(String), expect.objectContaining({
+    messageId: occurrenceId, scheduledTask: expect.objectContaining({ taskId, runId, scheduledFor }),
+  }))
+  expect(await cronScheduler.getTaskRuns(taskId)).toEqual([receipt.run])
+  return receipt
+}
+
+test.each(['manual', 'automatic'] as const)('phone one-shot admits only the %s winner when Run Now overlaps the due tick', async first => {
+  const { cron, task, sessionId, due, run, checkDue, deliveries, state } = await phoneSessionOneShot()
+  setSystemTime(due)
+  // Hold the first capacity check before either path can write lastFiredAt.
+  const capacity = deferred<boolean>()
+  restores.push(registerSessionTurnAdmissionGuard(async () => { throw new Error('Unexpected admission') }, () => capacity.promise))
+  const manual = first === 'manual' ? run() : undefined
+  try {
+    if (!manual) await cronScheduler.tick(due)
+    await until(() => state.mock.calls.length > 0)
+    if (manual) {
+      await cronScheduler.tick(due)
+    } else {
+      const busy = await run()
+      expect(busy.status).toBe(409)
+      expect(await busy.json()).toMatchObject({ error: 'SCHEDULED_TASK_RUNNING' })
+    }
+    expect(state).toHaveBeenCalledTimes(1)
+    expect(await readScheduledTaskReceipts()).toHaveLength(0)
+    expect(deliveries).toHaveLength(0)
+    capacity.resolve(true)
+    if (manual) expect((await manual).status).toBe(200)
+    await until(() => deliveries.length === 1)
+    deliveries[0]!()
+    await migrationMaintenance.drain()
+    await checkDue(1)
+    const receipt = await expectSinglePhoneDelivery(task.id, sessionId, 'completed')
+    if (manual) expect(receipt.occurrenceId).toStartWith(`manual:${task.id}:`)
+    else expect(receipt.occurrenceId).toBe(`${task.id}:${task.revision}:${due.toISOString()}`)
+    expect(await cron.getTask(task.id)).toMatchObject({ enabled: false, scheduleState: 'completed' })
+  } finally {
+    capacity.resolve(false)
+    await manual
+    await cronScheduler.stopAndWait()
+  }
+})
+
+test('phone one-shot recovers an unknown manual result under its original run ID without another delivery', async () => {
+  const { cron, task, sessionId, due, run, checkDue, deliveries } = await phoneSessionOneShot()
+  setSystemTime(new Date(due.getTime() - 1000))
+  const receipts = await import('./scheduledTaskReceipts.js')
+  const finish = spyOn(receipts, 'finishScheduledTaskReceipt').mockRejectedValueOnce(new Error('fixture: lost terminal receipt'))
+  const owner = spyOn(receipts, 'isReceiptOwnerAlive').mockReturnValue(false)
+  restores.push(() => finish.mockRestore(), () => owner.mockRestore())
+  const restarted = new CronScheduler(new CronService())
+  try {
+    expect((await run()).status).toBe(200)
+    await until(() => deliveries.length === 1)
+    const [running] = await cronScheduler.getTaskRuns(task.id)
+    expect(running).toMatchObject({ status: 'running', sessionId })
+    deliveries[0]!()
+    await cronScheduler.stopAndWait()
+    expect(await readScheduledTaskReceipts()).toMatchObject([{ state: 'claimed', runId: running!.id }])
+    setSystemTime(due)
+    await restarted.resumeMobileTasks()
+    await checkDue(1, restarted)
+    // The original owner's queued repair must also respect the recovered history.
+    await checkDue(1)
+    const stale = await run()
+    expect(stale.status).toBe(409)
+    expect(await stale.json()).toMatchObject({ error: 'CONFLICT' })
+    const receipt = await expectSinglePhoneDelivery(task.id, sessionId, 'failed')
+    expect(receipt.runId).toBe(running!.id)
+    expect(receipt.run?.error).toContain('replay was suppressed')
+    expect(await cron.getTask(task.id)).toMatchObject({ enabled: false, scheduleState: 'completed' })
+  } finally {
+    await restarted.stopAndWait()
+    await cronScheduler.stopAndWait()
+  }
+})
+
+test('phone one-shot stays paused after a 503 and a confirmed manual retry', async () => {
+  const { cron, task, sessionId, due, run, checkDue, deliveries, state } = await phoneSessionOneShot()
+  const pause = await taskRequest(task.id, 'PUT', { enabled: false, expectedRevision: task.revision })
+  expect(pause.status).toBe(200)
+  const { task: paused } = await pause.json() as { task: CronTask }
+  expect(paused.scheduleState).toBe('paused')
+  try {
+    setSystemTime(due)
+    await checkDue(0)
+    state.mockImplementationOnce(() => { throw new Error('fixture host unavailable') })
+    const unavailable = await run(paused.revision)
+    expect(unavailable.status).toBe(503)
+    expect(await unavailable.json()).toMatchObject({ error: 'SCHEDULED_TASK_UNAVAILABLE' })
+    expect(await readScheduledTaskReceipts()).toHaveLength(0)
+    expect(await cronScheduler.getTaskRuns(task.id)).toHaveLength(0)
+    expect((await cron.getTask(task.id))?.lastFiredAt).toBeUndefined()
+    expect(deliveries).toHaveLength(0)
+    expect((await run(paused.revision)).status).toBe(200)
+    await until(() => deliveries.length === 1)
+    deliveries[0]!()
+    await migrationMaintenance.drain()
+    await checkDue(1)
+    const receipt = await expectSinglePhoneDelivery(task.id, sessionId, 'completed')
+    expect(await cron.getTask(task.id)).toMatchObject({
+      enabled: false, scheduleState: 'paused', revision: paused.revision, lastFiredAt: receipt.claimedAt,
+    })
+  } finally {
+    await cronScheduler.stopAndWait()
+  }
+})
