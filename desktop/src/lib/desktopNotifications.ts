@@ -22,6 +22,7 @@ export type DesktopNotificationOptions = {
   cooldownScope?: string
   cooldownMs?: number
   requestAttention?: boolean
+  scheduledOwner?: AbortSignal
   approval?: Approval
   target?: DesktopNotificationTarget
 }
@@ -180,12 +181,11 @@ function isNotificationTarget(value: unknown): value is DesktopNotificationTarge
   return false
 }
 
-// Run IDs and session IDs can coincide on two hosts. Keep the connection
+// Runs and inbox reminders can share session IDs across hosts. Keep the connection
 // identity on every native payload (including macOS JSON and ID fallback)
 // without sending server addresses or credentials to the notification bridge.
-function nativeTarget(target: DesktopNotificationTarget, dedupeKey?: string): NativeTarget {
-  if (!dedupeKey?.startsWith('scheduled-task:')) return target
-  const signal = connectionSignal()
+function nativeTarget(target: DesktopNotificationTarget, signal?: AbortSignal): NativeTarget {
+  if (!signal) return target
   if (scheduledClickOwner?.signal !== signal) scheduledClickOwner = { signal, id: randomRequestId() }
   return { ...target, scheduledConnection: scheduledClickOwner.id }
 }
@@ -444,6 +444,10 @@ export function notificationServer(): string | null {
 }
 
 export async function notifyDesktop(options: DesktopNotificationOptions): Promise<boolean> {
+  const scheduledOwner = options.scheduledOwner ??
+    (options.dedupeKey?.startsWith('scheduled-task:') ? connectionSignal() : undefined)
+  if (scheduledOwner && scheduledOwner !== connectionSignal()) return false
+
   // A local chime and unread state are independent of OS notification permission.
   if (options.cooldownScope === 'agent-completion' && options.target?.type === 'session' && options.dedupeKey) {
     for (const listener of completionListeners) listener(options.target.sessionId, options.dedupeKey)
@@ -495,7 +499,7 @@ export async function notifyDesktop(options: DesktopNotificationOptions): Promis
     const destination = approval && target?.type === 'session' && server
       ? { ...target, approval: { ...approval, server } }
       : target
-    const clickTarget = destination && nativeTarget(destination, dedupeKey)
+    const clickTarget = destination && nativeTarget(destination, scheduledOwner)
     const payload = {
       title: options.title,
       body: options.body,

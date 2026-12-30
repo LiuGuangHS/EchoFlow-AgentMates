@@ -5,9 +5,14 @@ import { endConnection } from '@/api/connectionLifetime'
 import { sessionsApi } from '@/api/sessions'
 import { ToastContainer } from '@/components/layout/Toast'
 import { t } from '@/i18n'
+import type { DesktopNotificationOptions } from '@/lib/desktopHost'
+import { browserHost } from '@/lib/desktopHost/browserHost'
+import { installDesktopNotificationNavigation } from '@/lib/desktopNotificationNavigation'
 import * as notifications from '@/lib/desktopNotifications'
 import { createDefaultSessionState, useChatStore } from '@/stores/chatStore'
 import { useSessionStore } from '@/stores/sessionStore'
+import { useSettingsStore } from '@/stores/settingsStore'
+import { useTabStore } from '@/stores/tabStore'
 import { useUIStore } from '@/stores/uiStore'
 import type { SessionListItem } from '@/types/session'
 import {
@@ -201,6 +206,66 @@ describe('task inbox refresh and reminders', () => {
     await flush()
     expect(result.current.stale).toBe(false)
     expect(result.current.complete).toBe(true)
+  })
+
+  it.each(['host', 'another'])('routes only current reminder clicks after reconnecting to %s with the same session ID', async host => {
+    vi.mocked(notifications.notifyDesktop).mockRestore()
+    const previous = window.desktopHost
+    const enabled = useSettingsStore.getState().desktopNotificationsEnabled
+    const focus = vi.fn().mockResolvedValue(undefined)
+    const ackAction = vi.fn().mockResolvedValue(true)
+    const sent: DesktopNotificationOptions[] = []
+    let click!: (payload: unknown) => void
+    window.desktopHost = {
+      ...browserHost,
+      window: { ...browserHost.window, focus },
+      notifications: {
+        ...browserHost.notifications,
+        permissionState: async () => 'granted',
+        async send(options) { sent.push(options) },
+        async onAction(handler) {
+          click = handler
+          return () => {}
+        },
+        ackAction,
+      },
+    }
+    const uninstall = await installDesktopNotificationNavigation()
+    try {
+      useSettingsStore.setState({ desktopNotificationsEnabled: true })
+      snooze(1_000)
+      const { result } = renderHook(() => useTaskInbox(true, sessions, running))
+      await flush()
+      await flush(1_000)
+      expect(sent).toHaveLength(1)
+      const old = sent[0]!
+      vi.mocked(sessionsApi.getAttention).mockResolvedValue(snapshot([waiting], host))
+      act(() => endConnection())
+      await flush()
+      useSettingsStore.setState({ desktopNotificationsEnabled: true })
+      act(() => expect(result.current.remind?.(result.current.items.get(row.id)!, Date.now() + 2_000)).toBe(true))
+      await flush(2_000)
+      expect(sent).toHaveLength(2)
+      const open = vi.spyOn(useTabStore.getState(), 'openTab').mockImplementation(() => {})
+      const connect = vi.spyOn(useChatStore.getState(), 'connectToSession').mockImplementation(() => {})
+      click({ id: old.id })
+      click({ extra: old.extra })
+      click({ target: JSON.stringify(old.target) })
+      expect(open).not.toHaveBeenCalled()
+      expect(connect).not.toHaveBeenCalled()
+      expect(focus).not.toHaveBeenCalled()
+      expect(ackAction).not.toHaveBeenCalled()
+      expect(old.extra).toMatchObject({ agentMatesScheduled: true })
+      click(sent[1])
+      expect(open).toHaveBeenCalledExactlyOnceWith(row.id, row.title, 'session')
+      expect(connect).toHaveBeenCalledExactlyOnceWith(row.id)
+      expect(focus).toHaveBeenCalledOnce()
+      expect(ackAction).toHaveBeenCalledOnce()
+    } finally {
+      uninstall()
+      window.desktopHost = previous
+      useSettingsStore.setState({ desktopNotificationsEnabled: enabled })
+    }
   })
 
   it('shows an idle reminder once in the app when native notifications are off and the inbox is closed', async () => {

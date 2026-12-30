@@ -57,6 +57,7 @@ import {
 import { browserHost } from './desktopHost/browserHost'
 
 import { getBaseUrl, setAuthToken, setBaseUrl } from '../api/client'
+import { connectionSignal } from '../api/connectionLifetime'
 import { tasksApi } from '../api/tasks'
 import { useScheduledTaskDesktopNotifications } from '../hooks/useScheduledTaskDesktopNotifications'
 import * as desktopRuntime from './desktopRuntime'
@@ -700,6 +701,20 @@ describe('desktopNotifications', () => {
     click(first)
     expect(onTarget).toHaveBeenCalledTimes(2)
     cleanup()
+  })
+
+  it('rejects a retired reminder before sending or consuming the new connection’s dedupe key', async () => {
+    const options = {
+      title: 'Reminder', dedupeKey: 'same-reminder', target: { type: 'session' as const, sessionId: 'work' },
+    }
+    const send = vi.fn(() => true)
+    setNativeNotificationSenderForTests(send)
+    const retired = connectionSignal()
+    reconnectSameHost()
+    useSettingsStore.setState({ desktopNotificationsEnabled: true })
+    await expect(notifyDesktop({ ...options, scheduledOwner: retired })).resolves.toBe(false)
+    await expect(notifyDesktop({ ...options, scheduledOwner: connectionSignal() })).resolves.toBe(true)
+    expect(send).toHaveBeenCalledOnce()
   })
 
   it('keeps scheduled notification clicks with the sending host when both hosts reuse the same run and session IDs', async () => {

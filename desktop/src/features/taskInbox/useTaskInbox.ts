@@ -289,6 +289,7 @@ export function useTaskInbox(
         if (due) useUIStore.getState().addToast({ type: 'info', message: `${title} · ${body}`, duration: 0 })
         void notifyDesktop({
           title, body,
+          scheduledOwner: owner,
           dedupeKey: JSON.stringify(['reminder', hostId, reminder.sessionId, reminder.until]),
           target: { type: 'session', sessionId: reminder.sessionId },
         })
