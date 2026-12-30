@@ -258,7 +258,7 @@ test('the registered callback sanitizes before resolving attachments and queues 
     gate.release()
     await pending
   }
-  const policy = { mode: 'prompt', priority: 'next', skipSlashCommands: true, bridgeOrigin: true }
+  const policy = { mode: 'prompt', priority: 'next', skipSlashCommands: true, bridgeOrigin: true } as const
   expect(getCommandQueue()).toEqual([
     { ...policy, uuid: prompt.uuid, value: '/help' },
     { ...policy, uuid: blocks.uuid, value: [image, { type: 'text', text: '@"a.txt" @"b.txt" clean caption' }] },

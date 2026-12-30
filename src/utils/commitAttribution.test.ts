@@ -49,7 +49,7 @@ if (!mode) {
   const failure = new Error('attribution fixture failed')
   const fails = mode === 'throw' || mode === 'reject'
   const available = mode === 'implemented' || fails
-  const hookErrors = fails || mode === 'load-error' ? [[failure]] : []
+  const hookErrors: [Error][] = fails || mode === 'load-error' ? [[failure]] : []
   function invoke() {
     if (mode === 'throw') throw failure
     if (mode === 'reject') return Promise.reject(failure)

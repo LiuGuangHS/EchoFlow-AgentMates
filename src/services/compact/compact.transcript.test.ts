@@ -148,7 +148,7 @@ if (!mode) {
         if (kind === 'up_to') expect(segment).toHaveBeenCalledWith(original.slice(0, 1))
       } else expect(segment).not.toHaveBeenCalled()
       // Bun may cache the failed module after the first midnight flush.
-      const loadErrors = failLoad.mock.calls.slice(priorLoads).map(() => [loadError])
+      const loadErrors = failLoad.mock.calls.slice(priorLoads).map((): [Error] => [loadError])
       expect(errors.mock.calls).toEqual(outcome === 'throw' || outcome === 'reject' ? [[failure]] : loadErrors)
     })
   }
