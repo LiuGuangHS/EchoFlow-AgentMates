@@ -129,20 +129,18 @@ class ShellCommandImpl implements ShellCommand {
   #backgroundTaskId: string | undefined
   #stdoutWrapper: StreamWrapper | null
   #stderrWrapper: StreamWrapper | null
-  #childProcess: ChildProcess
+  #childProcess: ChildProcess | undefined
   #timeoutId: NodeJS.Timeout | null = null
   #sizeWatchdog: NodeJS.Timeout | null = null
   #killedForSize = false
   #maxOutputBytes: number
-  #abortSignal: AbortSignal
+  #removeAbortListener?: () => void
   #onTimeoutCallback:
     | ((backgroundFn: (taskId: string) => boolean) => void)
     | undefined
   #timeout: number
   #shouldAutoBackground: boolean
-  #resultResolver: ((result: ExecResult) => void) | null = null
   #exitCodeResolver: ((code: number) => void) | null = null
-  #boundAbortHandler: (() => void) | null = null
   readonly taskOutput: TaskOutput
 
   static #handleTimeout(self: ShellCommandImpl): void {
@@ -167,7 +165,6 @@ class ShellCommandImpl implements ShellCommand {
     maxOutputBytes = MAX_TASK_OUTPUT_BYTES,
   ) {
     this.#childProcess = childProcess
-    this.#abortSignal = abortSignal
     this.#timeout = timeout
     this.#shouldAutoBackground = shouldAutoBackground
     this.#maxOutputBytes = maxOutputBytes
@@ -189,20 +186,11 @@ class ShellCommandImpl implements ShellCommand {
       }
     }
 
-    this.result = this.#createResultPromise()
+    this.result = this.#createResultPromise(childProcess, abortSignal)
   }
 
   get status(): 'running' | 'backgrounded' | 'completed' | 'killed' {
     return this.#status
-  }
-
-  #abortHandler(): void {
-    // On 'interrupt' (user submitted a new message), don't kill — let the
-    // caller background the process so the model can see partial output.
-    if (this.#abortSignal.reason === 'interrupt') {
-      return
-    }
-    this.kill()
   }
 
   #exitHandler(code: number | null, signal: NodeJS.Signals | null): void {
@@ -219,11 +207,19 @@ class ShellCommandImpl implements ShellCommand {
     this.#resolveExitCode(1)
   }
 
-  #resolveExitCode(code: number): void {
-    if (this.#exitCodeResolver) {
-      this.#exitCodeResolver(code)
-      this.#exitCodeResolver = null
-    }
+  #resolveExitCode(
+    code: number,
+    status: 'completed' | 'killed' = 'completed',
+  ): boolean {
+    // Claim the exit synchronously. A cancel in the same turn must not signal
+    // an exited PID or change the outcome while stdout is being collected.
+    const resolve = this.#exitCodeResolver
+    if (!resolve) return false
+    this.#exitCodeResolver = null
+    this.#status = status
+    this.#cleanupListeners()
+    resolve(code)
+    return true
   }
 
   // Note: exit/error listeners are NOT removed here — they're needed for
@@ -235,11 +231,8 @@ class ShellCommandImpl implements ShellCommand {
       clearTimeout(timeoutId)
       this.#timeoutId = null
     }
-    const boundAbortHandler = this.#boundAbortHandler
-    if (boundAbortHandler) {
-      this.#abortSignal.removeEventListener('abort', boundAbortHandler)
-      this.#boundAbortHandler = null
-    }
+    this.#removeAbortListener?.()
+    this.#removeAbortListener = undefined
   }
 
   #clearSizeWatchdog(): void {
@@ -273,17 +266,22 @@ class ShellCommandImpl implements ShellCommand {
     this.#sizeWatchdog.unref()
   }
 
-  #createResultPromise(): Promise<ExecResult> {
-    this.#boundAbortHandler = this.#abortHandler.bind(this)
-    this.#abortSignal.addEventListener('abort', this.#boundAbortHandler, {
-      once: true,
-    })
+  #createResultPromise(
+    child: ChildProcess,
+    signal: AbortSignal,
+  ): Promise<ExecResult> {
+    const onAbort = () => {
+      // A new user message lets the caller background the running command.
+      if (signal.reason !== 'interrupt') this.kill()
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    this.#removeAbortListener = () => signal.removeEventListener('abort', onAbort)
 
     // Use 'exit' not 'close': 'close' waits for stdio to close, which includes
     // grandchild processes that inherit file descriptors (e.g. `sleep 30 &`).
     // 'exit' fires when the shell itself exits, returning control immediately.
-    this.#childProcess.once('exit', this.#exitHandler.bind(this))
-    this.#childProcess.once('error', this.#errorHandler.bind(this))
+    child.once('exit', this.#exitHandler.bind(this))
+    child.once('error', this.#errorHandler.bind(this))
 
     this.#timeoutId = setTimeout(
       ShellCommandImpl.#handleTimeout,
@@ -295,18 +293,10 @@ class ShellCommandImpl implements ShellCommand {
       this.#exitCodeResolver = resolve
     })
 
-    return new Promise<ExecResult>(resolve => {
-      this.#resultResolver = resolve
-      void exitPromise.then(this.#handleExit.bind(this))
-    })
+    return exitPromise.then(code => this.#handleExit(code))
   }
 
-  async #handleExit(code: number): Promise<void> {
-    this.#cleanupListeners()
-    if (this.#status === 'running' || this.#status === 'backgrounded') {
-      this.#status = 'completed'
-    }
-
+  async #handleExit(code: number): Promise<ExecResult> {
     const stdout = await this.taskOutput.getStdout()
     const result: ExecResult = {
       code,
@@ -340,22 +330,19 @@ class ShellCommandImpl implements ShellCommand {
       )
     }
 
-    const resultResolver = this.#resultResolver
-    if (resultResolver) {
-      this.#resultResolver = null
-      resultResolver(result)
-    }
+    return result
   }
 
-  #doKill(code?: number): void {
-    this.#status = 'killed'
-    if (this.#childProcess.pid) {
+  #doKill(code = SIGKILL): void {
+    const child = this.#childProcess
+    if (!child || !this.#resolveExitCode(code, 'killed')) return
+    const pid = child.pid
+    if (pid) {
       // Bash commands are spawned detached on POSIX, so npm/vite descendants
       // share the shell's process group even if the CLI is exiting.
-      killDetachedProcessGroup(this.#childProcess.pid)
-      treeKill(this.#childProcess.pid, 'SIGKILL')
+      killDetachedProcessGroup(pid)
+      treeKill(pid, 'SIGKILL')
     }
-    this.#resolveExitCode(code ?? SIGKILL)
   }
 
   kill(): void {
@@ -385,14 +372,8 @@ class ShellCommandImpl implements ShellCommand {
     this.#stdoutWrapper?.cleanup()
     this.#stderrWrapper?.cleanup()
     this.taskOutput.clear()
-    // Must run before nulling #abortSignal — #cleanupListeners() calls
-    // removeEventListener on it. Without this, a kill()+cleanup() sequence
-    // crashes: kill() queues #handleExit as a microtask, cleanup() nulls
-    // #abortSignal, then #handleExit runs #cleanupListeners() on the null ref.
     this.#cleanupListeners()
-    // Release references to allow GC of ChildProcess internals and AbortController chain
-    this.#childProcess = null!
-    this.#abortSignal = null!
+    this.#childProcess = undefined
     this.#onTimeoutCallback = undefined
   }
 }
