@@ -1,10 +1,12 @@
-import { expect, test } from 'bun:test'
+import { expect, spyOn, test } from 'bun:test'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createSandboxedTestEnvironment } from '../../scripts/pr/test-environment.js'
+import type { NonNullableUsage, SDKMessage } from '../entrypoints/agentSdkTypes.js'
 import type { QueryParams } from '../query.js'
+import type { StreamEvent } from '../types/message.js'
 import type { ForkedAgentResult } from '../utils/forkedAgent.js'
 import { readLegacyProductEnv } from '../shared/brandCompatibility.js'
 
@@ -32,15 +34,60 @@ const fallbackCases = {
   'fallback-eof-server-tool': [8000, 8000],
   'fallback-404-tool-complete': [8000, 8000, 8000, 8000],
 }
-const scenarios = [...Object.keys(outputCases) as (keyof typeof outputCases)[], ...Object.keys(fallbackCases) as (keyof typeof fallbackCases)[], 'chat-eof', 'chat-length', 'chat-error', 'chat-completed', 'responses-incomplete', 'responses-failed', 'responses-done-only', 'anthropic-duplicate', 'anthropic-eof', 'anthropic-terminal-without-stop', 'anthropic-truncated', 'chat-malformed-corrected', 'chat-malformed-repeated', 'chat-mixed-corrected'] as const
+const usageCases = ['usage-retry-tool-only', 'usage-fallback-tool-only'] as const
+const scenarios = [...usageCases, ...Object.keys(outputCases) as (keyof typeof outputCases)[], ...Object.keys(fallbackCases) as (keyof typeof fallbackCases)[], 'chat-eof', 'chat-length', 'chat-error', 'chat-completed', 'responses-incomplete', 'responses-failed', 'responses-done-only', 'anthropic-duplicate', 'anthropic-eof', 'anthropic-terminal-without-stop', 'anthropic-truncated', 'chat-malformed-corrected', 'chat-malformed-repeated', 'chat-mixed-corrected'] as const
 type Scenario = typeof scenarios[number]
 const resultPrefix = 'PROXY_TOOL_COMMIT_RESULT:'
 const childScenario = readLegacyProductEnv('PROXY_TOOL_COMMIT_SCENARIO')
 
+function usageResponse(
+  scenario: typeof usageCases[number],
+  request: number,
+  stream: boolean,
+  input: { file_path: string; content: string },
+) {
+  const message = { id: 'msg_reused', type: 'message', role: 'assistant', model: 'fixture-model', stop_sequence: null }
+  const tool = { type: 'tool_use', id: 'call_fixture', name: 'FixtureWrite', input }
+  if (!stream) {
+    return Response.json({
+      ...message, content: [tool], stop_reason: 'max_tokens',
+      usage: {
+        input_tokens: 11, output_tokens: 5, output_tokens_details: { thinking_tokens: 2 },
+        cache_read_input_tokens: 13, cache_creation_input_tokens: 3,
+        cache_creation: { ephemeral_1h_input_tokens: 1, ephemeral_5m_input_tokens: 2 },
+        cost_usd: 0.25,
+      },
+    })
+  }
+  const retry = scenario === 'usage-retry-tool-only'
+  const provisional = retry && request === 1
+  const usage = provisional ? { input_tokens: 31, output_tokens: 0 } : {
+    input_tokens: 7, output_tokens: 0, cache_read_input_tokens: 11, cache_creation_input_tokens: 8,
+    cache_creation: { ephemeral_1h_input_tokens: 3, ephemeral_5m_input_tokens: 5 },
+  }
+  let wire = event('message_start', { message: { ...message, content: [], stop_reason: null, usage } })
+  // A start-only EOF is retried. A stream with usage but no content falls
+  // back to a separate non-streaming request with its own receipt.
+  if (!provisional) {
+    if (retry) {
+      wire += event('content_block_start', { index: 0, content_block: { ...tool, input: {} } })
+        + event('content_block_delta', { index: 0, delta: { type: 'input_json_delta', partial_json: JSON.stringify(input) } })
+        + event('content_block_stop', { index: 0 })
+    }
+    const final = event('message_delta', {
+      delta: { stop_reason: retry ? 'max_tokens' : null, stop_sequence: null },
+      usage: { output_tokens: 9, output_tokens_details: { thinking_tokens: 4 }, cost_usd: 0.125 },
+    })
+    wire += event('message_delta', { delta: {}, usage: { output_tokens: 2 } }) + final + final
+    if (retry) wire += event('message_stop', {}) + event('message_stop', {})
+  }
+  return new Response(wire, { headers: { 'content-type': 'text/event-stream' } })
+}
+
 // Loading the real query graph in a shared Bun test process can cache runtime
 // modules before later mock.module tests install their fixtures. Keep every
 // production import and process-global bootstrap mutation in a fresh child.
-async function runScenario(root: string, scenario: Scenario) {
+async function runScenario(root: string, scenario: Scenario, usageEntry?: 'sdk' | 'fork') {
   ;(globalThis as typeof globalThis & { MACRO?: { BUILD_TIME: string } }).MACRO = { BUILD_TIME: '' }
   const { randomUUID } = await import('node:crypto')
   const { mkdir, writeFile } = await import('node:fs/promises')
@@ -50,7 +97,7 @@ async function runScenario(root: string, scenario: Scenario) {
   const errors: string[] = []
   let tombstones = 0
   let resumed = false
-  if (scenario in outputCases || scenario in fallbackCases || scenario === 'anthropic-truncated') {
+  if (usageEntry || scenario in outputCases || scenario in fallbackCases || scenario === 'anthropic-truncated') {
     const config = process.env.CLAUDE_CONFIG_DIR!
     await mkdir(config, { recursive: true })
     await writeFile(join(config, 'settings.json'), JSON.stringify({
@@ -65,6 +112,10 @@ async function runScenario(root: string, scenario: Scenario) {
   bootstrap.setCwdState(root)
   bootstrap.setOriginalCwd(root)
   bootstrap.setProjectRoot(root)
+  if (usageEntry) {
+    bootstrap.setSessionPersistenceDisabled(true)
+    bootstrap.resetCostState()
+  }
   process.chdir(root)
   const { createToolUseContext } = await import('../../tests/fixtures/toolUseContext.js')
   const { buildTool } = await import('../Tool.js')
@@ -112,6 +163,10 @@ async function runScenario(root: string, scenario: Scenario) {
     const body = await request.json() as { stream?: boolean; max_tokens: number; messages?: Array<{ content?: unknown }> }
     budgets.push(body.max_tokens)
     requests++
+    if (scenario === 'usage-retry-tool-only' || scenario === 'usage-fallback-tool-only') {
+      streams.push(Boolean(body.stream))
+      return usageResponse(scenario, requests, Boolean(body.stream), input)
+    }
     if (scenario in fallbackCases) {
       streams.push(Boolean(body.stream))
       if (body.stream) return scenario.startsWith('fallback-404')
@@ -184,17 +239,40 @@ async function runScenario(root: string, scenario: Scenario) {
     mapToolResultToToolResultBlockParam: (data: string, id: string) => ({ type: 'tool_result', tool_use_id: id, content: data }),
   })
   const toolUseContext = createToolUseContext(getDefaultAppState(), { tools: [tool] })
+  const prompt = 'Run the fixture write once'
   const params: QueryParams = {
-    messages: [createUserMessage({ content: 'Run the fixture write once' })],
+    messages: [createUserMessage({ content: prompt })],
     systemPrompt: asSystemPrompt([]), userContext: {}, systemContext: {},
     canUseTool: async (_tool, value) => ({ behavior: 'allow', updatedInput: value }),
     toolUseContext, querySource: 'sdk', maxTurns: malformedScenario ? 3 : 2,
     deps: { callModel, microcompact: async messages => ({ messages }), autocompact: async () => ({ wasCompacted: false }), uuid: randomUUID },
   }
   try {
+    // Observe the actual per-request charges while both entry points keep
+    // their own usage totals, including replies with no visible tool block.
+    using ledger = usageEntry ? spyOn(await import('../cost-tracker.js'), 'addToTotalSessionCost') : undefined
+    const causes: string[] = []
+    const assistantErrors: Array<string | undefined> = []
+    const outputDeltas: number[] = []
+    function observeStream(event: StreamEvent['event']) {
+      if (event.type === 'message_delta') outputDeltas.push(event.usage.output_tokens)
+    }
+    let sdk: AsyncIterable<SDKMessage> | undefined
+    let sdkUsage: NonNullableUsage | undefined
+    if (usageEntry === 'sdk') {
+      const { QueryEngine } = await import('../QueryEngine.js')
+      const engine = new QueryEngine({
+        cwd: root, tools: [tool], commands: [], mcpClients: [], agents: [], includePartialMessages: true,
+        readFileCache: toolUseContext.readFileState, abortController: toolUseContext.abortController,
+        getAppState: toolUseContext.getAppState, setAppState: toolUseContext.setAppState,
+        canUseTool: params.canUseTool, maxTurns: params.maxTurns, customSystemPrompt: 'fixture',
+        userSpecifiedModel: toolUseContext.options.mainLoopModel, thinkingConfig: toolUseContext.options.thinkingConfig,
+      })
+      sdk = engine.submitMessage(prompt)
+    }
     let fork: ForkedAgentResult | undefined
     const forkEvents: string[] = []
-    if (scenario.includes('-fork-')) {
+    if (usageEntry === 'fork' || scenario.includes('-fork-')) {
       const { runForkedAgent } = await import('../utils/forkedAgent.js')
       const { createFileStateCacheWithSizeLimit } = await import('../utils/fileStateCache.js')
       fork = await runForkedAgent({
@@ -208,7 +286,10 @@ async function runScenario(root: string, scenario: Scenario) {
         forkLabel: 'fallback-usage',
         skipTranscript: true,
         maxTurns: params.maxTurns,
-        onStreamEvent: event => forkEvents.push(event.type),
+        onStreamEvent: event => {
+          forkEvents.push(event.type)
+          observeStream(event)
+        },
         onMessage: message => {
           if (message.type === 'system') forkEvents.push(message.subtype)
           else if (message.type === 'assistant') forkEvents.push(message.error ?? 'assistant')
@@ -216,19 +297,36 @@ async function runScenario(root: string, scenario: Scenario) {
         },
       })
     }
-    for await (const message of fork?.messages ?? query(params)) {
+    for await (const message of sdk ?? fork?.messages ?? query(params)) {
+      if (message.type === 'result') sdkUsage = message.usage
+      if (usageEntry && message.type === 'stream_event') observeStream(message.event)
+      if (message.type === 'system' && message.subtype === 'streaming_fallback') causes.push(message.cause)
       if (message.type === 'tombstone') tombstones++
       if (message.type === 'attachment' && message.attachment.type === 'max_turns_reached') maxTurnsReached = true
       if (message.type === 'assistant') {
+        assistantErrors.push(message.error)
         if (scenario.endsWith('-abort')) toolUseContext.abortController.abort()
         if (scenario in fallbackCases) {
           const text = message.message.content.map(block => block.type === 'text' ? block.text : '').join('')
-          if (message.isApiErrorMessage) errors.push(text)
+          if ('isApiErrorMessage' in message && message.isApiErrorMessage) errors.push(text)
           else replies.push(text)
         }
         for (const block of message.message.content) {
           if (block.type === 'tool_use') committedToolIds.push(block.id)
         }
+      }
+    }
+    if (ledger) {
+      return {
+        streams, causes, outputDeltas, assistantErrors, committedToolIds, executions,
+        usage: sdkUsage ?? fork?.totalUsage,
+        receipts: ledger.mock.calls.map(([, usage]) => usage),
+        session: {
+          input_tokens: bootstrap.getTotalInputTokens(), output_tokens: bootstrap.getTotalOutputTokens(),
+          cache_read_input_tokens: bootstrap.getTotalCacheReadInputTokens(),
+          cache_creation_input_tokens: bootstrap.getTotalCacheCreationInputTokens(),
+          costUSD: bootstrap.getTotalCostUSD(),
+        },
       }
     }
     return {
@@ -288,7 +386,11 @@ for (const scenario of scenarios) {
   if (childScenario && childScenario !== scenario) continue
   test(`real API and query executor commit boundary: ${scenario}`, async () => {
     if (childScenario) {
-      const result = await runScenario(process.env.HOME!, scenario)
+      const root = process.env.HOME!
+      const result = scenario.startsWith('usage-') ? {
+        sdk: await runScenario(root, scenario, 'sdk'),
+        fork: await runScenario(root, scenario, 'fork'),
+      } : await runScenario(root, scenario)
       console.log(resultPrefix + JSON.stringify(result))
       return
     }
@@ -301,9 +403,9 @@ for (const scenario of scenarios) {
         CLAUDE_CODE_SIMPLE: '1',
         CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1',
         CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION: '0',
-        CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK: scenario in fallbackCases ? '0' : '1',
-        CLAUDE_CODE_MAX_RETRIES: '0',
-        CLAUDE_STREAM_TRANSIENT_RETRY_MAX: '0',
+        CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK: scenario in fallbackCases || scenario === 'usage-fallback-tool-only' ? '0' : '1',
+        CLAUDE_CODE_MAX_RETRIES: scenario === 'usage-retry-tool-only' ? '1' : '0',
+        CLAUDE_STREAM_TRANSIENT_RETRY_MAX: scenario === 'usage-retry-tool-only' ? '1' : '0',
         CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
         ANTHROPIC_API_KEY: 'loopback-fixture-key',
         ANTHROPIC_MODEL: 'fixture-model',
@@ -319,6 +421,45 @@ for (const scenario of scenarios) {
       const resultLine = stdout.split('\n').find(line => line.startsWith(resultPrefix))
       expect(resultLine, stdout + stderr).toBeDefined()
       const result = JSON.parse(resultLine!.slice(resultPrefix.length))
+      if (scenario.startsWith('usage-')) {
+        const retry = scenario === 'usage-retry-tool-only'
+        const stream = {
+          input_tokens: 7, output_tokens: 9, output_tokens_details: { thinking_tokens: 4 },
+          cache_read_input_tokens: 11, cache_creation_input_tokens: 8,
+          cache_creation: { ephemeral_1h_input_tokens: 3, ephemeral_5m_input_tokens: 5 },
+          cost: { amount: 0.125, currency: 'USD' },
+        }
+        const fallback = {
+          input_tokens: 11, output_tokens: 5, output_tokens_details: { thinking_tokens: 2 },
+          cache_read_input_tokens: 13, cache_creation_input_tokens: 3,
+          cache_creation: { ephemeral_1h_input_tokens: 1, ephemeral_5m_input_tokens: 2 },
+          cost: { amount: 0.25, currency: 'USD' },
+        }
+        const total = retry ? stream : {
+          input_tokens: 18, output_tokens: 14, output_tokens_details: { thinking_tokens: 6 },
+          cache_read_input_tokens: 24, cache_creation_input_tokens: 11,
+          cache_creation: { ephemeral_1h_input_tokens: 4, ephemeral_5m_input_tokens: 7 },
+          cost: { amount: 0.375, currency: 'USD' },
+        }
+        expect(result.sdk).toEqual(result.fork)
+        expect(result.sdk.streams).toEqual(retry ? [true, true] : [true, false])
+        expect(result.sdk.causes).toEqual([retry ? 'stream_retry' : 'stream_error'])
+        expect(result.sdk.outputDeltas).toEqual([2, 9, 9])
+        expect(result.sdk.assistantErrors).toEqual(['max_output_tokens'])
+        expect(result.sdk.committedToolIds).toEqual([])
+        expect(result.sdk.executions).toBe(0)
+        expect(result.sdk.usage).toMatchObject(total)
+        expect(result.sdk.session).toEqual({
+          input_tokens: total.input_tokens, output_tokens: total.output_tokens,
+          cache_read_input_tokens: total.cache_read_input_tokens,
+          cache_creation_input_tokens: total.cache_creation_input_tokens, costUSD: total.cost.amount,
+        })
+        expect(result.sdk.receipts).toHaveLength(retry ? 1 : 2)
+        expect(result.sdk.receipts[0]).toMatchObject(stream)
+        if (!retry) expect(result.sdk.receipts[1]).toMatchObject(fallback)
+        expect(await Bun.file(join(root, `${scenario}.txt`)).exists()).toBe(false)
+        return
+      }
       if (scenario in fallbackCases) {
         const budgets = fallbackCases[scenario as keyof typeof fallbackCases]
         const complete = scenario === 'fallback-404-tool-complete'
