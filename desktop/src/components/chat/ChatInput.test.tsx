@@ -213,6 +213,7 @@ import { computerUseApi } from '../../api/computerUse'
 import { browserHost } from '../../lib/desktopHost/browserHost'
 import * as phone from '../../lib/phoneWorkspace'
 import type { PhoneDraft, WorkspaceEvent, WorkspaceRequest } from '../../../../src/shared/phoneWorkspace'
+import { parseSlashCommand } from '../../../../src/utils/slashCommandParsing'
 import { settingsApi } from '../../api/settings'
 import { useCapabilityCatalogStore } from '../../stores/capabilityCatalogStore'
 import type { SlashCommandOption } from '../../types/slashCommand'
@@ -2058,6 +2059,62 @@ describe('ChatInput file mentions', () => {
       fireEvent.click(screen.getByRole('button', { name: 'Run' }))
       expect(await screen.findByText(t('slash.saveWorkflow.noCompletedRun'))).toBeVisible()
       expect(mocks.wsSend).not.toHaveBeenCalled()
+    })
+
+    function renderPhoneCommands() {
+      const workspace = connectStandardSession()
+      workspace.remote = true
+      viewportMocks.isMobile = true
+      vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('offline')))
+      mocks.listAgents.mockResolvedValue({ activeAgents: [{ agentType: 'debugger', isActive: true }], allAgents: [] })
+      vi.spyOn(workflowsApi, 'list').mockResolvedValue({
+        workflows: [{ name: 'audit', description: 'Review changes', source: 'projectSettings' }],
+      })
+      render(<ChatInput sessionId={phoneId} />)
+    }
+
+    async function pickPhoneCommand(menu: string, item: string) {
+      fireEvent.click(screen.getByLabelText('Open composer tools'))
+      const sheet = within(screen.getByTestId('mobile-composer-sheet'))
+      fireEvent.click(await sheet.findByText(menu))
+      const option = await sheet.findByText(item)
+      await act(async () => { fireEvent.click(option) })
+    }
+
+    it.each([
+      { menu: 'Agents', item: 'debugger', commandName: 'agent', args: 'debugger 检查代码' },
+      { menu: 'Workflows', item: 'audit', commandName: 'audit', args: '检查代码' },
+    ])('sends the selected $item once with the phone follow-up, attachment and session reference', async ({ menu, item, commandName, args }) => {
+      renderPhoneCommands()
+      act(() => useChatStore.getState().queueComposerPrefill(phoneId, {
+        text: '检查代码', sessionReferences: [{ sessionId: 'source' }],
+        attachments: [{ type: 'file', name: 'notes.md', path: '/repo/notes.md' }],
+      }))
+      await pickPhoneCommand(menu, item)
+      expect(document.querySelector('[data-mention-kind="session"]')).toHaveTextContent('@source')
+      expect(mocks.wsSend).not.toHaveBeenCalled()
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Run' })) })
+      const sent = mocks.wsSend.mock.calls.filter(([, frame]) => frame.type === 'user_message')
+      expect(sent).toHaveLength(1)
+      expect(parseSlashCommand(sent[0]![1].content)).toEqual({ commandName, args, isMcp: false })
+      expect(sent[0]).toEqual([phoneId, expect.objectContaining({
+        content: `/${commandName} ${args}`,
+        attachments: [expect.objectContaining({ name: 'notes.md', path: '/repo/notes.md' })],
+        sessionReferences: [{ sessionId: 'source' }],
+      })])
+      expect(mocks.create).not.toHaveBeenCalled()
+    })
+
+    it('keeps phone slash completion in place and a second tool behind the existing command', async () => {
+      renderPhoneCommands()
+      setComposerText('检查 /au后续', '检查 /au'.length)
+      await pickPhoneCommand('Workflows', 'audit')
+      expect(getComposerText()).toBe('检查 /audit 后续')
+      setComposerText('/agent debugger 检查代码')
+      await pickPhoneCommand('Workflows', 'audit')
+      expect(getComposerText()).toBe('/agent debugger 检查代码 /audit ')
+      expect(mocks.wsSend).not.toHaveBeenCalled()
+      expect(mocks.create).not.toHaveBeenCalled()
     })
 
     it('opens workflow saving for the current phone project from composer tools', async () => {

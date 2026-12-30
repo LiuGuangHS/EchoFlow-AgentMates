@@ -68,6 +68,7 @@ import { ComposerReferenceDetail } from './ComposerReferenceDetail'
 import { ComposerTools } from './ComposerTools'
 import type { MobileComposerSetting } from './MobileComposerSheet'
 import { MobileApprovalDock } from './MobileApprovalDock'
+import { insertCapabilityCommand } from './capabilityMenuModel'
 import { useCapabilityMenu, useComposerToolFocus } from './useCapabilityMenu'
 import { AgentProfileChip } from './AgentProfileChip'
 import { useComposerExpertise } from '@/components/expertise/useComposerExpertise'
@@ -1966,7 +1967,7 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
       onInsertMention: reference => insertToolMention(composerReferenceToMention(reference)),
       onInsertSlashText: (command) => {
         const cursorPos = composerRef.current?.getSelectionOffsets().start ?? inputRef.current.length
-        const replacement = replaceSlashToken(inputRef.current, cursorPos, command)
+        const replacement = insertCapabilityCommand(inputRef.current, cursorPos, command)
         setComposerInput(replacement.value)
         focusAfterTool(replacement.cursorPos)
       },

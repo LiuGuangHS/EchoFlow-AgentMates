@@ -5,8 +5,10 @@ import '@testing-library/jest-dom'
 import { rawRecordDiagnosticEvent } from '../api/client'
 import { endConnection } from '../api/connectionLifetime'
 import { sessionCollaborationApi } from '../api/sessionCollaboration'
+import { workflowsApi } from '../api/workflows'
 import { PhoneWorkspace } from '../lib/phoneWorkspace'
 import type { WorkspaceEvent, WorkspaceRequest } from '../../../src/shared/phoneWorkspace'
+import { parseSlashCommand } from '../../../src/utils/slashCommandParsing'
 import { ContentRouter } from '../components/layout/ContentRouter'
 
 const originalRangeGetClientRects = Object.getOwnPropertyDescriptor(Range.prototype, 'getClientRects')
@@ -356,6 +358,9 @@ describe('EmptySession', () => {
     mocks.isMobile = false
     mocks.workspace = null
     mocks.isTauriRuntime = false
+    // Fixtures reuse draft-session. End its previous connection so pending
+    // titles and directory changes cannot override the next fixture's list.
+    endConnection()
     mocks.voiceSupported.mockReturnValue(false)
     useVoiceInputStore.setState({ catalog: null, loading: false, error: null })
     useSettingsStore.setState({ locale: 'en', activeProviderName: null, permissionMode: 'default', leanModeEnabled: false })
@@ -1245,7 +1250,7 @@ describe('EmptySession', () => {
       }
     })
 
-    async function run(remote: boolean, team = false, repository?: RepositoryContextResult) {
+    async function run(remote: boolean, team = false, repository?: RepositoryContextResult, editDraft?: () => Promise<void>) {
       vi.useFakeTimers()
       mocks.usePhoneSocket = true
       release = installHiddenSessionRelease(useChatStore)
@@ -1276,6 +1281,7 @@ describe('EmptySession', () => {
       useUIStore.getState().startNewSessionDraft()
       let view!: ReturnType<typeof render>
       await act(async () => { view = render(<EmptySession draftRevision={useUIStore.getState().newSessionDraft!.revision} />) })
+      if (editDraft) await editDraft()
       await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Run' })) })
       const connects = () => outbound.filter(message => message.type === 'connect')
       const frames = () => outbound.filter(message => message.type === 'send').map(message => JSON.parse(message.data))
@@ -1309,6 +1315,40 @@ describe('EmptySession', () => {
       window.dispatchEvent(new Event('pagehide'))
       mocks.usePhoneSocket = false
       vi.useRealTimers()
+    })
+
+    it.each([
+      { menu: 'Agents', item: 'debugger', commandName: 'agent', args: 'debugger 检查代码' },
+      { menu: 'Workflows', item: 'audit', commandName: 'audit', args: '检查代码' },
+    ])('sends the selected $item once with the typed first prompt after the phone handshake', async ({ menu, item, commandName, args }) => {
+      mocks.listAgents.mockResolvedValue({ activeAgents: [{ agentType: 'debugger', isActive: true }], allAgents: [] })
+      const list = vi.spyOn(workflowsApi, 'list').mockResolvedValue({
+        workflows: [{ name: 'audit', description: 'Review changes', source: 'projectSettings' }],
+      })
+      onTestFinished(() => list.mockRestore())
+      const { receive, frames, id, connects } = await run(false, false, undefined, async () => {
+        setComposerText('检查代码')
+        await act(async () => { fireEvent.click(screen.getByLabelText('Open composer tools')) })
+        const sheet = within(screen.getByTestId('mobile-composer-sheet'))
+        fireEvent.click(sheet.getByText(menu))
+        await act(async () => { fireEvent.click(sheet.getByText(item)) })
+        expect(mocks.createSession).not.toHaveBeenCalled()
+        expect(getComposerElement()).toHaveFocus()
+      })
+      const sent = () => frames().filter(frame => frame.type === 'user_message')
+      expect(sent()).toHaveLength(0)
+      await act(async () => { receive({ type: 'open', id }) })
+      expect(sent()).toHaveLength(1)
+      expect(sent()[0].content).toBe(`/${commandName} ${args}`)
+      expect(parseSlashCommand(sent()[0].content)).toEqual({ commandName, args, isMcp: false })
+      expect(sent()[0].attachments).toEqual([expect.objectContaining({ name: 'notes.md' })])
+      await act(async () => {
+        receive({ type: 'closed', id })
+        await vi.advanceTimersByTimeAsync(1000)
+        receive({ type: 'open', id: connects()[1]!.id })
+      })
+      expect(mocks.createSession).toHaveBeenCalledOnce()
+      expect(sent()).toHaveLength(1)
     })
 
     it('cancels the pending team request when its chip is removed before open', async () => {

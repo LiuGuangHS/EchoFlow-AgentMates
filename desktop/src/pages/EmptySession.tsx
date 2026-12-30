@@ -83,11 +83,11 @@ import {
   insertSlashTrigger,
   mergeSlashCommands,
   replaceSlashCommand,
-  replaceSlashToken,
   resolveSlashUiAction,
 } from '../components/chat/composerUtils'
 import { ComposerTools } from '@/components/chat/ComposerTools'
 import type { MobileComposerSetting } from '@/components/chat/MobileComposerSheet'
+import { insertCapabilityCommand } from '@/components/chat/capabilityMenuModel'
 import { useCapabilityMenu, useComposerToolFocus } from '@/components/chat/useCapabilityMenu'
 import { useComposerExpertise } from '@/components/expertise/useComposerExpertise'
 import { AgentProfileChip } from '@/components/chat/AgentProfileChip'
@@ -1467,7 +1467,7 @@ export function EmptySession({ initialWorkDir: requestedWorkDir, visible = true,
       onInsertMention: reference => insertToolMention(composerReferenceToMention(reference)),
       onInsertSlashText: (command) => {
         const cursorPos = composerRef.current?.getSelectionOffsets().start ?? input.length
-        const replacement = replaceSlashToken(input, cursorPos, command)
+        const replacement = insertCapabilityCommand(input, cursorPos, command)
         setInput(replacement.value)
         focusAfterTool(replacement.cursorPos)
       },

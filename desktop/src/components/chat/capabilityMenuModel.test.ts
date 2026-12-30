@@ -7,6 +7,7 @@ import type { NormalizedSkill } from '@/types/market'
 import type { WorkflowDefinition } from '@/types/workflow'
 import {
   buildCapabilitySections,
+  insertCapabilityCommand,
   type CapabilityMenuInput,
   type CapabilityMenuItem,
 } from './capabilityMenuModel'
@@ -113,6 +114,27 @@ function rootItem(input: CapabilityMenuInput, key: string): CapabilityMenuItem {
 }
 
 const keys = (items: CapabilityMenuItem[]) => items.map(item => item.key)
+
+describe('insertCapabilityCommand', () => {
+  it('keeps the full multiline draft and its inline mention as command arguments', () => {
+    const input = '  检查 @notes.md\n保留缩进'
+    const value = '/agent debugger ' + input
+    expect(insertCapabilityCommand(input, 3, 'agent debugger')).toEqual({ value, cursorPos: value.length })
+  })
+
+  it('completes only the slash at the caret and keeps the text after it', () => {
+    const before = '检查 /au'
+    expect(insertCapabilityCommand(before + '后续', before.length, 'audit')).toEqual({
+      value: '检查 /audit 后续', cursorPos: '检查 /audit '.length,
+    })
+  })
+
+  it('keeps an existing command first when picking another capability', () => {
+    const input = '  /audit 检查代码'
+    const value = input + ' /agent debugger '
+    expect(insertCapabilityCommand(input, input.length, 'agent debugger')).toEqual({ value, cursorPos: value.length })
+  })
+})
 
 describe('buildCapabilitySections', () => {
   it('splits the root into things for this task, how it runs, and the other tools', () => {

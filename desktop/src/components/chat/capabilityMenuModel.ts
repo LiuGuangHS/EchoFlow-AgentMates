@@ -25,6 +25,17 @@ import type { ComposerReferenceCandidate } from '@/types/composerReference'
 import type { NormalizedSkill } from '@/types/market'
 import type { WorkflowDefinition } from '@/types/workflow'
 import type { AgentProfile } from '@/types/session'
+import { findSlashTrigger, replaceSlashToken } from './composerUtils'
+
+// Only the single Agent and workflow picks use this action. A slash at the
+// caret still completes in place, and an existing command keeps its arguments.
+export function insertCapabilityCommand(input: string, cursorPos: number, command: string) {
+  if (input.trimStart().startsWith('/') || findSlashTrigger(input, cursorPos)) {
+    return replaceSlashToken(input, cursorPos, command)
+  }
+  const value = `/${command} ${input}`
+  return { value, cursorPos: value.length }
+}
 
 /**
  * Data model behind the composer's capability ("+") menu.
