@@ -147,6 +147,7 @@ function extractJsonStringFieldPrefix(
 
 type SessionHeader = {
   isSidechain: boolean
+  timestamp?: string
   teamName?: string
   agentSetting?: string
   cwd?: string
@@ -183,6 +184,11 @@ export function extractSessionHeader(head: string): SessionHeader {
       header.agentSetting = row.agentSetting
     }
     if (foundMain) continue
+    // A session-meta record can carry creation time before the first main
+    // message. Never substitute a worker timestamp or one from a later turn.
+    if (header.timestamp === undefined && row.isSidechain !== true && typeof row.timestamp === 'string') {
+      header.timestamp = row.timestamp
+    }
     if (row.type !== 'user' && row.type !== 'assistant') continue
     if (row.isSidechain === true) {
       header.isSidechain = true

@@ -16,7 +16,6 @@ import {
   isPromptTooLongMessage,
   parsePromptTooLongTokenCounts,
 } from '../api/errors.js'
-import { setLastSummarizedMessageId } from '../SessionMemory/sessionMemoryUtils.js'
 import {
   estimateFallbackFixedContextTokens,
   getAutoCompactThreshold,
@@ -160,10 +159,7 @@ export async function compactAfterPromptTooLong({
         querySource,
       },
     )
-    // Same bookkeeping as a proactive auto-compact: the summarized message
-    // ids are gone and the module caches describe the old conversation.
-    setLastSummarizedMessageId(undefined)
-    runPostCompactCleanup(querySource)
+    runPostCompactCleanup(querySource, toolUseContext.agentId)
     logForDebugging('prompt-too-long: compacted the rejected request; retrying once')
     return result
   } catch (error) {

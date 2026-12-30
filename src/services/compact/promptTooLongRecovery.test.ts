@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, expectTypeOf, spyOn, test } from 'bun:test'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, sep } from 'node:path'
 import { createSandboxedTestEnvironment } from '../../../scripts/pr/test-environment.js'
 import { createToolUseContext } from '../../../tests/fixtures/toolUseContext.js'
 import { startMockLlmServer, type MockLlmServer } from '../../../scripts/quality-gate/mock-llm/server.js'
@@ -11,6 +11,7 @@ import type { ToolUseContext } from '../../Tool.js'
 import { createAgentId } from '../../utils/uuid.js'
 
 let recovery: typeof import('./promptTooLongRecovery.js')
+let memory: typeof import('../SessionMemory/sessionMemoryUtils.js')
 let getDefaultAppState: typeof import('../../state/AppStateStore.js')['getDefaultAppState']
 let messagesModule: typeof import('../../utils/messages.js')
 let asSystemPrompt: typeof import('../../utils/systemPromptType.js')['asSystemPrompt']
@@ -50,6 +51,7 @@ beforeAll(async () => {
     // Under test, model calls go through recorded fixtures (src/services/vcr.ts) and
     // in CI a missing one fails before any request is sent. These calls are meant to
     // reach the loopback provider above; what VCR records lands in this temp root.
+    CLAUDE_CODE_TEST_FIXTURES_ROOT: root,
     VCR_RECORD: '1',
   })
   for (const key of Object.keys(process.env)) delete process.env[key]
@@ -65,6 +67,7 @@ beforeAll(async () => {
   bootstrap.setProjectRoot(root)
   process.chdir(root)
   recovery = await import('./promptTooLongRecovery.js')
+  memory = await import('../SessionMemory/sessionMemoryUtils.js')
   getDefaultAppState = (await import('../../state/AppStateStore.js')).getDefaultAppState
   messagesModule = await import('../../utils/messages.js')
   asSystemPrompt = (await import('../../utils/systemPromptType.js')).asSystemPrompt
@@ -87,9 +90,9 @@ function context(): ToolUseContext {
 }
 
 /** A history long enough that dropping its oldest rounds still leaves something to summarize. */
-function history() {
+function history(label = '') {
   return Array.from({ length: 6 }, (_, round) => [
-    messagesModule.createUserMessage({ content: `Read part ${round} and note its marker.` }),
+    messagesModule.createUserMessage({ content: `${label} Read part ${round} and note its marker.`.trim() }),
     messagesModule.createAssistantMessage({ content: `Part ${round} marker is CODE-${round}.` }),
   ]).flat()
 }
@@ -135,43 +138,166 @@ describe('compacting a history the provider rejected as too long', () => {
     expect(sent[1]!).toBeLessThan(sent[0]!)
   })
 
-  for (const source of ['agent:custom', 'repl_main_thread:outputStyle:Learning'] as const) {
+  for (const source of ['agent:custom', 'sdk', 'repl_main_thread:outputStyle:Learning'] as const) {
     test(`recovering a background ${source} history preserves foreground prompt and microcompact state`, async () => {
       const { runWithAgentContext } = await import('../../utils/agentContext.js')
       const microCompact = await import('./microCompact.js')
       using reset = spyOn(microCompact, 'resetMicrocompactState')
       const agentId = createAgentId()
       const child = context()
-      if (source === 'agent:custom') child.agentId = agentId
-      const compact = () => recover(history(), child, source)
+      if (source === 'agent:custom' || source === 'sdk') child.agentId = agentId
+      const compact = () => recover(history(`background ${source}`), child, source)
+      const previous = memory.getLastSummarizedMessageId()
+      const foregroundHistory = history(`foreground ${source}`)
+      const boundary = foregroundHistory.at(-1)!.uuid
+      const before = upstream.requests.length
       replies = [summary, summary]
+      memory.setLastSummarizedMessageId(boundary)
       bootstrap.setThinkingClearLatched(true)
       bootstrap.setSystemPromptSectionCacheEntry('foreground', 'original prompt')
       try {
         // Ctrl+B keeps the REPL source and identifies the task via async context.
-        const result = source === 'agent:custom'
+        const result = child.agentId
           ? await compact()
           : await runWithAgentContext(
               { agentType: 'subagent', agentId, subagentName: 'main-session' },
               compact,
             )
         expect(result?.boundaryMarker.subtype).toBe('compact_boundary')
+        expect(upstream.requests.length - before).toBe(1)
         expect(bootstrap.getThinkingClearLatched()).toBe(true)
         expect(bootstrap.getSystemPromptSectionCache().get('foreground')).toBe('original prompt')
         expect(reset).not.toHaveBeenCalled()
+        expect(memory.getLastSummarizedMessageId()).toBe(boundary)
 
         const foreground = source === 'agent:custom' ? 'sdk' : source
-        const next = await recover(history(), context(), foreground)
+        const next = await recover(foregroundHistory, context(), foreground)
         expect(next?.boundaryMarker.subtype).toBe('compact_boundary')
+        expect(upstream.requests.length - before).toBe(2)
         expect(bootstrap.getThinkingClearLatched()).toBeNull()
         expect(bootstrap.getSystemPromptSectionCache().has('foreground')).toBe(false)
         expect(reset).toHaveBeenCalledTimes(1)
+        expect(memory.getLastSummarizedMessageId()).toBeUndefined()
       } finally {
+        memory.setLastSummarizedMessageId(previous)
         bootstrap.getSystemPromptSectionCache().delete('foreground')
         bootstrap.clearBetaHeaderLatches()
       }
     })
   }
+
+  test.each(['model', 'session memory'])('automatic %s compaction preserves foreground state for SDK agents', async strategy => {
+    const { autoCompactIfNeeded, getAutoCompactThreshold } = await import('./autoCompact.js')
+    const { runWithAgentContext } = await import('../../utils/agentContext.js')
+    const { getSessionMemoryPath } = await import('../../utils/permissions/filesystem.js')
+    const { resetSessionMemoryCompactConfig } = await import('./sessionMemoryCompact.js')
+    const microCompact = await import('./microCompact.js')
+    using reset = spyOn(microCompact, 'resetMicrocompactState')
+    const messages = history(`automatic ${strategy}`)
+    const last = messages.at(-1)
+    if (last?.type !== 'assistant' || !last.message.usage) throw new Error('Expected an assistant usage record')
+    const foreground = context()
+    const child = context()
+    child.agentId = createAgentId()
+    last.message.model = foreground.options.mainLoopModel
+    last.message.usage.input_tokens = getAutoCompactThreshold(last.message.model)
+    const compact = (toolUseContext: ToolUseContext) => autoCompactIfNeeded(messages, toolUseContext, {
+      systemPrompt: asSystemPrompt([]), userContext: {}, systemContext: {},
+      toolUseContext, forkContextMessages: messages,
+    }, 'sdk')
+    const previous = memory.getLastSummarizedMessageId()
+    const enabled = process.env.ENABLE_CLAUDE_CODE_SM_COMPACT
+    const file = strategy === 'session memory' ? getSessionMemoryPath() : undefined
+    if (file && !file.startsWith(root + sep)) throw new Error('Session memory outside test sandbox')
+    const before = upstream.requests.length
+    replies = file ? [] : [summary]
+    try {
+      if (file) {
+        await Bun.write(file, 'Summary from session memory')
+        process.env.ENABLE_CLAUDE_CODE_SM_COMPACT = '1'
+      }
+      // A background task can inherit the entire foreground history, including its boundary.
+      memory.setLastSummarizedMessageId(last.uuid)
+      bootstrap.setThinkingClearLatched(true)
+      bootstrap.setSystemPromptSectionCacheEntry('foreground', 'original prompt')
+      for (const background of [
+        () => compact(child),
+        () => runWithAgentContext({ agentType: 'subagent', agentId: createAgentId() }, () => compact(context())),
+      ]) {
+        const result = await background()
+        expect(result.wasCompacted).toBe(true)
+        expect(JSON.stringify(result.compactionResult?.summaryMessages)).toContain(file ? 'Summary from session memory' : 'CODE-5')
+        expect(memory.getLastSummarizedMessageId()).toBe(last.uuid)
+        expect(bootstrap.getThinkingClearLatched()).toBe(true)
+        expect(bootstrap.getSystemPromptSectionCache().get('foreground')).toBe('original prompt')
+        expect(reset).not.toHaveBeenCalled()
+      }
+      expect((await compact(foreground)).wasCompacted).toBe(true)
+      expect(memory.getLastSummarizedMessageId()).toBeUndefined()
+      expect(bootstrap.getThinkingClearLatched()).toBeNull()
+      expect(bootstrap.getSystemPromptSectionCache().has('foreground')).toBe(false)
+      expect(reset).toHaveBeenCalledTimes(1)
+      // Identical inputs replay the first temporary recording for model compaction.
+      expect(upstream.requests.length - before).toBe(file ? 0 : 1)
+      expect(replies).toHaveLength(0)
+    } finally {
+      memory.setLastSummarizedMessageId(previous)
+      bootstrap.getSystemPromptSectionCache().delete('foreground')
+      bootstrap.clearBetaHeaderLatches()
+      if (enabled === undefined) delete process.env.ENABLE_CLAUDE_CODE_SM_COMPACT
+      else process.env.ENABLE_CLAUDE_CODE_SM_COMPACT = enabled
+      if (file) {
+        resetSessionMemoryCompactConfig()
+        await rm(file, { force: true })
+      }
+    }
+  })
+
+  test('a background SDK query retries a text-only 413 once without resetting foreground state', async () => {
+    const { query } = await import('../../query.js')
+    const microCompact = await import('./microCompact.js')
+    using reset = spyOn(microCompact, 'resetMicrocompactState')
+    const child = context()
+    child.agentId = createAgentId()
+    const previous = memory.getLastSummarizedMessageId()
+    const boundary = history('foreground').at(-1)!.uuid
+    const before = upstream.requests.length
+    replies = [
+      () => ({ kind: 'error', status: 413, errorType: 'request_too_large', message: 'Request body too large' }),
+      summary,
+      () => ({ kind: 'message', content: [{ type: 'text', text: 'finished' }], stopReason: 'end_turn' }),
+    ]
+    try {
+      memory.setLastSummarizedMessageId(boundary)
+      bootstrap.setThinkingClearLatched(true)
+      bootstrap.setSystemPromptSectionCacheEntry('foreground', 'original prompt')
+      const answers: string[] = []
+      let boundaries = 0
+      for await (const message of query({
+        messages: history('SDK text rejection'), toolUseContext: child, querySource: 'sdk',
+        systemPrompt: asSystemPrompt([]), systemContext: {}, userContext: {},
+        canUseTool: async () => { throw new Error('Unexpected tool request') },
+      })) {
+        if (message.type === 'assistant') {
+          for (const block of message.message.content) {
+            if (block.type === 'text') answers.push(block.text)
+          }
+        }
+        if (message.type === 'system' && message.subtype === 'compact_boundary') boundaries++
+      }
+      expect(boundaries).toBe(1)
+      expect(answers).toEqual(['finished'])
+      expect(upstream.requests.length - before).toBe(3)
+      expect(memory.getLastSummarizedMessageId()).toBe(boundary)
+      expect(bootstrap.getThinkingClearLatched()).toBe(true)
+      expect(bootstrap.getSystemPromptSectionCache().get('foreground')).toBe('original prompt')
+      expect(reset).not.toHaveBeenCalled()
+    } finally {
+      memory.setLastSummarizedMessageId(previous)
+      bootstrap.getSystemPromptSectionCache().delete('foreground')
+      bootstrap.clearBetaHeaderLatches()
+    }
+  })
 
   test('reading context after /compact keeps the warning suppressed without another model call', async () => {
     const { call } = await import('../../commands/compact/compact.js')
@@ -212,14 +338,18 @@ describe('compacting a history the provider rejected as too long', () => {
     const { clearSessionCaches } = await import('../../commands/clear/caches.js')
     const microCompact = await import('./microCompact.js')
     using reset = spyOn(microCompact, 'resetMicrocompactState')
+    const previous = memory.getLastSummarizedMessageId()
+    memory.setLastSummarizedMessageId(history().at(-1)!.uuid)
     bootstrap.setThinkingClearLatched(true)
     bootstrap.setSystemPromptSectionCacheEntry('foreground', 'original prompt')
     try {
       clearSessionCaches(new Set(['background']))
+      expect(memory.getLastSummarizedMessageId()).toBeUndefined()
       expect(bootstrap.getThinkingClearLatched()).toBeNull()
       expect(bootstrap.getSystemPromptSectionCache().has('foreground')).toBe(false)
       expect(reset).toHaveBeenCalledTimes(1)
     } finally {
+      memory.setLastSummarizedMessageId(previous)
       bootstrap.getSystemPromptSectionCache().delete('foreground')
       bootstrap.clearBetaHeaderLatches()
     }

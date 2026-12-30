@@ -4,11 +4,13 @@ import { isMainConversation, type QuerySource } from '../../constants/querySourc
 import { clearSystemPromptSections } from '../../constants/systemPromptSections.js'
 import { getUserContext } from '../../context.js'
 import { clearSpeculativeChecks } from '../../tools/BashTool/bashPermissions.js'
+import type { AgentId } from '../../types/ids.js'
 import { getAgentContext } from '../../utils/agentContext.js'
 import { clearClassifierApprovals } from '../../utils/classifierApprovals.js'
 import { resetGetMemoryFilesCache } from '../../utils/claudemd.js'
 import { clearSessionMessagesCache } from '../../utils/sessionStorage.js'
 import { clearBetaTracingState } from '../../utils/telemetry/betaSessionTracing.js'
+import { setLastSummarizedMessageId } from '../SessionMemory/sessionMemoryUtils.js'
 import { resetMicrocompactState } from './microCompact.js'
 
 /**
@@ -21,23 +23,28 @@ import { resetMicrocompactState } from './microCompact.js'
  * createSkillAttachmentIfNeeded() can include the full skill text
  * in subsequent compaction attachments.
  *
- * querySource: pass the compacting query's source so we can skip
+ * Pass the compacting query's source and agent ID so we can skip
  * resets that would clobber main-thread module-level state. Subagents
  * (agent:*) run in the same process and share module-level state
  * (context-collapse store, getMemoryFiles one-shot hook flag,
  * getUserContext cache); resetting those when a SUBAGENT compacts
  * would corrupt the MAIN thread's state. All compaction callers should
- * pass querySource — undefined is only safe for callers that are
- * genuinely main-thread-only (/compact, /clear).
+ * pass both when available. Explicit /compact and /clear omit both.
  */
-export function runPostCompactCleanup(querySource?: QuerySource): void {
-  // Explicit /compact and /clear omit the source. A Ctrl+B task keeps the
-  // REPL source but runs in its own async agent context.
+export function runPostCompactCleanup(
+  querySource?: QuerySource,
+  agentId?: AgentId,
+): void {
+  // SDK agents can inherit the main source without an async context.
+  // Ctrl+B tasks carry their identity in the async context instead.
   const isMainThreadCompact =
-    querySource === undefined ||
-    (isMainConversation(querySource) && !getAgentContext())
+    agentId === undefined &&
+    (querySource === undefined ||
+      (isMainConversation(querySource) && !getAgentContext()))
 
   if (isMainThreadCompact) {
+    // Only replacing the foreground history invalidates its summary boundary.
+    setLastSummarizedMessageId(undefined)
     resetMicrocompactState()
     getContextCollapse()?.resetContextCollapse()
     // getUserContext is a memoized outer layer wrapping getClaudeMds() →

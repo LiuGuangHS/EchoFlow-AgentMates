@@ -17,6 +17,7 @@ import {
   extractFirstPromptFromHead,
   extractJsonStringField,
   extractLastJsonStringField,
+  extractSessionHeader,
   findProjectDir,
   getProjectsDir,
   MAX_SANITIZED_LENGTH,
@@ -84,15 +85,9 @@ export function parseSessionInfoFromLite(
 ): SessionInfo | null {
   const { head, tail, mtime, size } = lite
 
-  // Check first line for sidechain sessions
-  const firstNewline = head.indexOf('\n')
-  const firstLine = firstNewline >= 0 ? head.slice(0, firstNewline) : head
-  if (
-    firstLine.includes('"isSidechain":true') ||
-    firstLine.includes('"isSidechain": true')
-  ) {
-    return null
-  }
+  const header = extractSessionHeader(head)
+  if (header.isSidechain) return null
+  const createdAt = header.timestamp ? Date.parse(header.timestamp) : NaN
   // User title (customTitle) wins over AI title (aiTitle); distinct
   // field names mean extractLastJsonStringField naturally disambiguates.
   const customTitle =
@@ -101,15 +96,8 @@ export function parseSessionInfoFromLite(
     extractLastJsonStringField(tail, 'aiTitle') ||
     extractLastJsonStringField(head, 'aiTitle') ||
     undefined
-  const firstPrompt = extractFirstPromptFromHead(head) || undefined
-  // First entry's ISO timestamp → epoch ms. More reliable than
-  // stat().birthtime which is unsupported on some filesystems.
-  const firstTimestamp = extractJsonStringField(head, 'timestamp')
-  let createdAt: number | undefined
-  if (firstTimestamp) {
-    const parsed = Date.parse(firstTimestamp)
-    if (!Number.isNaN(parsed)) createdAt = parsed
-  }
+  const firstPrompt =
+    extractFirstPromptFromHead(head) || header.promptPreview || undefined
   // last-prompt tail entry (captured by extractFirstPrompt at write
   // time, filtered) shows what the user was most recently doing.
   // Head scan is fallback for sessions without a last-prompt entry.
@@ -125,8 +113,7 @@ export function parseSessionInfoFromLite(
     extractLastJsonStringField(tail, 'gitBranch') ||
     extractJsonStringField(head, 'gitBranch') ||
     undefined
-  const sessionCwd =
-    extractJsonStringField(head, 'cwd') || projectPath || undefined
+  const sessionCwd = header.cwd || projectPath || undefined
   // Type-scope tag extraction to the {"type":"tag"} JSONL line to avoid
   // collision with tool_use inputs containing a `tag` parameter (git tag,
   // Docker tags, cloud resource tags). Mirrors sessionStorage.ts:608.
@@ -145,7 +132,7 @@ export function parseSessionInfoFromLite(
     gitBranch,
     cwd: sessionCwd,
     tag,
-    createdAt,
+    createdAt: Number.isNaN(createdAt) ? undefined : createdAt,
   }
 }
 
