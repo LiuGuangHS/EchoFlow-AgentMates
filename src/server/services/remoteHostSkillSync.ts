@@ -397,10 +397,9 @@ function checkDestination(root: string, signal: AbortSignal, isCurrent?: () => b
 }
 
 async function publish(
-  root: string, name: string, bytes: Buffer, previous: string | undefined, signal: AbortSignal, isCurrent?: () => boolean,
+  root: string, name: string, files: Files, bytes: Buffer, previous: string | undefined,
+  signal: AbortSignal, isCurrent?: () => boolean,
 ) {
-  const files = manifest.parse(JSON.parse(bytes.toString()))
-  check(encode(files).equals(bytes))
   const { clearSkillCaches } = await import('../../skills/loadSkillsDir.js')
   checkDestination(root, signal, isCurrent)
   const storage = join(dirname(root), '.skill-sync')
@@ -553,13 +552,13 @@ export async function syncSkillBundle(
     if (!backup) return { status: 'conflict' }
     bytes = backup
   }
-  if (!apply) {
-    check(encode(manifest.parse(JSON.parse(bytes.toString()))).equals(bytes))
-    return { status: 'ready', next: matches ? transfer.chunks.length : 0 }
-  }
+  // Taking the installation lock creates its store, even on a fresh host.
+  const files = manifest.parse(JSON.parse(bytes.toString()))
+  check(encode(files).equals(bytes))
+  if (!apply) return { status: 'ready', next: matches ? transfer.chunks.length : 0 }
   // New names also belong to the market installer. Existing replacements
   // have their own recoverable marker across the two renames.
-  const write = () => publish(root, name, bytes, previous, signal, isCurrent)
+  const write = () => publish(root, name, files, bytes, previous, signal, isCurrent)
   const published = previous ? await write() : await withInstallationLock(name.toLowerCase(), write, 'sync', signal)
   if (!published) return { status: 'conflict' }
   if (matches) transfers.delete(grant)
