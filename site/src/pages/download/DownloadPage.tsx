@@ -54,6 +54,8 @@ const copy = {
     androidHint: '正式版需要扫码连接电脑，任务在电脑上运行。',
     androidUpdating: '更新正式版时，在手机上打开「设置 → 关于 → 检查应用更新」。ARM64 本机开发版可在「此手机」运行任务，需从 GitHub Actions 手动下载安装。',
     androidGuide: 'Android 安装与更新指南',
+    androidMissing: '当前版本缺少可验证的 Android 安装包或更新记录。手机检查更新时可能提示网络中断。已安装的配对版可继续使用。',
+    androidPrevious: '在 v0.8.0 的附件中查看 Android 0.1.7 配对版',
     guide: '查看安装指南',
     loading: '正在加载安装包…',
     downloading: '正在准备下载…',
@@ -77,6 +79,8 @@ const copy = {
     androidHint: 'Scan the QR code to pair the public release with a computer. Tasks run on that computer.',
     androidUpdating: 'Update the public release in Settings → About → Check for app updates. The ARM64 standalone development build runs tasks on your phone. Install and update it manually from GitHub Actions.',
     androidGuide: 'Android installation and updates',
+    androidMissing: 'This release lacks a verified Android package or update record. Update checks may report a network error. You can keep using your installed companion app.',
+    androidPrevious: 'Find the Android 0.1.7 companion app in the v0.8.0 assets',
     guide: 'Installation guide',
     loading: 'Loading installers…',
     downloading: 'Preparing download…',
@@ -202,8 +206,10 @@ export default function DownloadPage({ locale = 'en' }: { locale?: Locale }) {
                 </Button>
                 {!loading && !hasTarget && (
                   <p className="dl-field__hint" role="status">
-                    {c.missing}{' '}
-                    <a href={GITHUB_RELEASES_URL} target="_blank" rel="noreferrer">{c.releases}</a>
+                    {android ? c.androidMissing : c.missing}{' '}
+                    <a href={android ? `${GITHUB_RELEASES_URL}/tag/v0.8.0` : GITHUB_RELEASES_URL} target="_blank" rel="noreferrer">
+                      {android ? c.androidPrevious : c.releases}
+                    </a>
                   </p>
                 )}
               </div>

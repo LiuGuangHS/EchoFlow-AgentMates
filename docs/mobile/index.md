@@ -30,6 +30,8 @@ EchoFlow AgentMates 的 iOS 和 Android 版共用一个基于 Expo 和 React Nat
 | iPhone / iPad App | 分发渠道尚未核验 | 本页不提供上游 TestFlight 群组入口，可先用手机浏览器连接 |
 | 手机浏览器（H5） | 现在可用 | 在桌面端点击「先用浏览器连接」，按[桌面端远程访问](../desktop/remote.md)开启连接并扫码 |
 
+当最新桌面版本的附件缺少 Android APK 或更新记录时，手机检查更新可能提示「网络连接中断」。已安装 Android 0.1.7 配对版的用户可以继续使用。首次安装可在 [v0.8.0 的附件](https://github.com/LiuGuangHS/EchoFlow-AgentMates/releases/tag/v0.8.0)中选择以 `agentmates-mobile-0.1.7-` 开头的 APK。也可以扫码使用电脑提供的手机网页版。
+
 Android 正式版通过电脑下载更新时，如果安装包发生变化，请重新检查更新并确认新版安装包。旧包会停止续传。
 
 手机 App 与桌面端的兼容范围以对应版本的发布说明为准。上游文档中的桌面端 v0.7.6 要求不能直接作为本应用的最低版本承诺，也不能据此判断 v0.7.4 是否兼容。手机原生面板目前使用中文。
