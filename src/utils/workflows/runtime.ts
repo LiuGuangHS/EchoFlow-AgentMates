@@ -5,7 +5,9 @@ import { createAbortController, createChildAbortController } from '../abortContr
 import { logForDebugging } from '../debug.js'
 import { compileWorkflowScript, installDeterminismGuards } from './compile.js'
 import {
+  WORKFLOW_LABEL_MAX_CHARS,
   WORKFLOW_MAX_COLLECTED_LOGS,
+  WORKFLOW_PREVIEW_MAX_CHARS,
   WORKFLOW_SYNC_TIMEOUT_MS,
 } from './constants.js'
 import { describeThrown } from './errors.js'
@@ -25,6 +27,13 @@ import type {
   WorkflowTokenBudget,
 } from './types.js'
 
+export type NestedWorkflowRunner = (
+  nameOrRef: unknown,
+  args: unknown,
+  parent?: AbortController,
+  reportFailures?: (name: string, failures: readonly string[]) => void,
+) => Promise<unknown>
+
 export type WorkflowExecutionParams = {
   vmScript: vm.Script
   toolUseContext: ToolUseContext
@@ -43,7 +52,7 @@ export type WorkflowExecutionParams = {
     controller: AbortController | undefined,
   ) => void
   /** Runs a saved workflow inline; `undefined` disables the `workflow()` global. */
-  runNestedWorkflow?: (nameOrRef: unknown, args: unknown, parent?: AbortController) => Promise<unknown>
+  runNestedWorkflow?: NestedWorkflowRunner
   syncTimeoutMs?: number
   /** Overridable so tests can drive a whole run without a live model. */
   runAgentImpl?: WorkflowHarnessParams['runAgentImpl']
@@ -107,6 +116,34 @@ export async function executeWorkflowScript(
     shared,
   })
 
+  // Children share one preview. Preserve the root's failures and the full progress logs.
+  let previewLeft = WORKFLOW_PREVIEW_MAX_CHARS
+  let omittedFailures = 0
+  function reportNestedFailures(name: string, failures: readonly string[]): void {
+    if (abortSignal.aborted) return
+    const label = name.length > WORKFLOW_LABEL_MAX_CHARS
+      ? `${name.slice(0, WORKFLOW_LABEL_MAX_CHARS)}…`
+      : name
+    omittedFailures += failures.length
+    for (const failure of failures) {
+      if (previewLeft <= 0) break
+      const line = `workflow(${label}): ${failure}`
+      if (line.length > previewLeft) {
+        // Even a single long failure gets an excerpt, without splitting a surrogate pair.
+        if (previewLeft === WORKFLOW_PREVIEW_MAX_CHARS) {
+          const excerpt = line.slice(0, previewLeft - 1).replace(/[\uD800-\uDBFF]$/, '')
+          harness.recordFailure(excerpt + '…')
+          omittedFailures--
+        }
+        previewLeft = 0
+        break
+      }
+      harness.recordFailure(line)
+      previewLeft -= line.length + 1
+      omittedFailures--
+    }
+  }
+
   const sandbox = createWorkflowSandbox({
     harness,
     tokenBudget: params.tokenBudget,
@@ -114,12 +151,24 @@ export async function executeWorkflowScript(
     emit,
     abortSignal,
     runNestedWorkflow: params.runNestedWorkflow
-      ? (ref, args) => params.runNestedWorkflow!(ref, args, lifetime)
+      ? (ref, args) => params.runNestedWorkflow!(ref, args, lifetime, reportNestedFailures)
       : undefined,
   })
 
   const cancelled = Promise.withResolvers<never>()
   const onAbort = () => cancelled.reject(new Error('Workflow aborted'))
+  function finish(): string[] {
+    abortSignal.removeEventListener('abort', onAbort)
+    lifetime.abort()
+    // Unawaited batches may settle while the journal is flushing.
+    const failures = harness.getFailures().slice()
+    if (omittedFailures > 0) {
+      failures.push(`… ${omittedFailures} omitted (${WORKFLOW_PREVIEW_MAX_CHARS}-character nested failure preview limit)`)
+    }
+    return failures
+  }
+
+  let failures: string[] | undefined
   try {
     if (abortSignal.aborted) throw new Error('Workflow aborted')
     const pending = params.vmScript.runInContext(sandbox.context, {
@@ -131,20 +180,18 @@ export async function executeWorkflowScript(
     const raced = await Promise.race([settled, cancelled.promise])
     if (abortSignal.aborted) throw new Error('Workflow aborted')
     const result = sandbox.exportValue(raced.v)
-    abortSignal.removeEventListener('abort', onAbort)
-    lifetime.abort()
+    failures = finish()
     await params.journal?.flush()
     if (parent?.signal.aborted) throw new Error('Workflow aborted')
     return {
       result,
       agentCount: harness.getAgentCount(),
       logs,
-      failures: harness.getFailures(),
+      failures,
       durationMs: Date.now() - startedAt,
     }
   } catch (error) {
-    abortSignal.removeEventListener('abort', onAbort)
-    lifetime.abort()
+    failures ??= finish()
     const message = describeError(shared.resumeError ?? error)
     logForDebugging(`Workflow ${params.runId} script error: ${message}`)
     await params.journal?.flush().catch(() => {})
@@ -152,7 +199,7 @@ export async function executeWorkflowScript(
       result: null,
       agentCount: harness.getAgentCount(),
       logs,
-      failures: harness.getFailures(),
+      failures,
       durationMs: Date.now() - startedAt,
       error: message,
     }
@@ -168,7 +215,7 @@ type SandboxParams = {
   args?: unknown
   emit: (event: WorkflowProgressEvent) => void
   abortSignal?: AbortSignal
-  runNestedWorkflow?: (nameOrRef: unknown, args: unknown, parent?: AbortController) => Promise<unknown>
+  runNestedWorkflow?: (nameOrRef: unknown, args: unknown) => Promise<unknown>
 }
 
 type WorkflowSandbox = {

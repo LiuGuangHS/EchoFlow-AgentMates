@@ -61,6 +61,43 @@ test('large histories without workflows retain no bodies and subsequent polls re
   expect(appended.messages).toHaveLength(1)
 })
 
+test.each(['repair', 'damage', 'replace', 'join'])(
+  'a same-inode middle %s plus growth matches a cold read',
+  async change => {
+    const file = join(dir, 'session.jsonl')
+    const padding = (JSON.stringify({ message: { content: '文'.repeat(2048) } }) + '\n').repeat(24)
+    const terminal = JSON.stringify({
+      type: 'agentmates-task-notification',
+      taskNotification: { taskId: 'task', status: 'completed' },
+    }) + '\n'
+    const broken = '!' + terminal.slice(1)
+    await writeFile(file, padding + (change === 'repair' ? broken : terminal) + padding)
+    const original = await fs.stat(file)
+    const initial = await readWorkflowTranscriptProjection(file)
+    expect(initial.complete).toBe(change !== 'repair')
+    await appendFile(file, launch)
+    const appended = await readWorkflowTranscriptProjection(file)
+    expect(appended.readBytes).toBe(Buffer.byteLength(launch))
+    expect(appended.complete).toBe(initial.complete)
+
+    let middle = terminal
+    if (change === 'damage') middle = broken
+    if (change === 'replace') middle = terminal.replace('completed', 'failed').replace('\n', '   \n')
+    const prefix = change === 'join' ? padding.slice(0, -1) + ' ' : padding
+    const changed = prefix + middle + padding + launch + '{}\n'
+    await writeFile(file, changed)
+    expect((await fs.stat(file)).ino).toBe(original.ino)
+    const warm = await readWorkflowTranscriptProjection(file)
+    const copy = join(dir, 'copy.jsonl')
+    await writeFile(copy, changed)
+    const cold = await readWorkflowTranscriptProjection(copy)
+    expect(cold.complete).toBe(change !== 'damage' && change !== 'join')
+    expect(warm.complete).toBe(cold.complete)
+    expect(warm.messages).toEqual(cold.messages)
+    expect((await readWorkflowTranscriptProjection(file)).readBytes).toBe(0)
+  },
+)
+
 test('retains structured launch, persisted terminal and XML terminal evidence', async () => {
   const file = join(dir, 'session.jsonl')
   const terminal = { type: 'agentmates-task-notification', taskNotification: { taskId: 'task', status: 'completed' } }
@@ -83,6 +120,17 @@ test('oversized records and excessive lifecycle evidence explicitly report incom
   expect(projection.messages).toHaveLength(10_000)
 })
 
+test('recovers when an oversized middle record is split into valid records before an append', async () => {
+  const file = join(dir, 'oversized.jsonl')
+  const padding = JSON.stringify({ content: 'x'.repeat(8192) }) + '\n'
+  const lines = padding.repeat(130)
+  await writeFile(file, padding + lines.replaceAll('\n', ' ') + '\n' + padding)
+  expect((await readWorkflowTranscriptProjection(file)).complete).toBe(false)
+  await writeFile(file, padding + lines + '\n' + padding + launch)
+  const current = await readWorkflowTranscriptProjection(file)
+  expect(current.complete).toBe(true)
+  expect(current.messages).toEqual([JSON.parse(launch)])
+})
 
 test('workflow reconstruction consumes projected evidence without a whole-file read fallback', async () => {
   const file = join(dir, 'session.jsonl')

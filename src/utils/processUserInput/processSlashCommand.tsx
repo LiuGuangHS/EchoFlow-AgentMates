@@ -4,7 +4,7 @@ import { feature } from 'bun:bundle';
 import type { ContentBlockParam, TextBlockParam } from '@anthropic-ai/sdk/resources';
 import { randomUUID } from 'crypto';
 import { setPromptId } from 'src/bootstrap/state.js';
-import { builtInCommandNames, type Command, type CommandBase, findCommand, getCommand, getCommandName, getCommands, hasCommand, type PromptCommand } from 'src/commands.js';
+import { builtInCommandNames, type Command, type CommandBase, findCommand, getCommandName, getCommands, isCommandEnabled, type PromptCommand } from 'src/commands.js'
 import { isHeadlessCommandHiddenByAgentProfile } from 'src/commands/headless.js';
 import { NO_CONTENT_MESSAGE } from 'src/constants/messages.js';
 import type { SetToolJSXFn, ToolUseContext } from 'src/Tool.js';
@@ -15,9 +15,12 @@ import type { CanUseToolFn } from '../../hooks/useCanUseTool.js';
 import { type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS, type AnalyticsMetadata_I_VERIFIED_THIS_IS_PII_TAGGED, logEvent } from '../../services/analytics/index.js';
 import { buildPostCompactMessages } from '../../services/compact/compact.js';
 import { resetMicrocompactState } from '../../services/compact/microCompact.js';
+import { readLegacyProductEnv } from '../../shared/brandCompatibility.js'
 import type { Progress as AgentProgress } from '../../tools/AgentTool/AgentTool.js';
 import { runAgent } from '../../tools/AgentTool/runAgent.js';
 import { renderToolUseProgressMessage } from '../../tools/AgentTool/UI.js';
+import { WORKFLOW_TOOL_NAME } from '../../tools/WorkflowTool/constants.js'
+import { findSavedWorkflowCommand } from '../../tools/WorkflowTool/createWorkflowCommand.js'
 import type { CommandResultDisplay } from '../../types/command.js';
 import { createAbortController } from '../abortController.js';
 import { getAgentContext } from '../agentContext.js';
@@ -38,9 +41,10 @@ import { parseToolListFromCLI } from '../permissions/permissionSetup.js';
 import { hasPermissionsToUseTool } from '../permissions/permissions.js';
 import { isOfficialMarketplaceName, parsePluginIdentifier } from '../plugins/pluginIdentifier.js';
 import { isRestrictedToPluginOnly, isSourceAdminTrusted } from '../settings/pluginOnlyPolicy.js';
-import { parseSlashCommand } from '../slashCommandParsing.js';
+import { parseSlashCommand, type ParsedSlashCommand } from '../slashCommandParsing.js'
 import { sleep } from '../sleep.js';
 import { recordSkillUsage } from '../suggestions/skillUsageTracking.js';
+import { isTeammate } from '../teammate.js'
 import { logOTelEvent, redactIfDisabled } from '../telemetry/events.js';
 import { buildPluginCommandTelemetryFields } from '../telemetry/pluginTelemetry.js';
 import { getAssistantMessageContentLength } from '../tokens.js';
@@ -305,6 +309,21 @@ export function looksLikeCommand(commandName: string): boolean {
   return !/[^a-zA-Z0-9:\-_]/.test(commandName);
 }
 
+// An explicit slash in the main session can refer to a workflow saved after
+// the command list was built. Skill calls and agent preload use their own list.
+function findNewWorkflow(name: string, context: ProcessUserInputContext) {
+  if (builtInCommandNames().has(name) || context.agentId || getAgentContext()) return
+  if (isTeammate() || readLegacyProductEnv('TEAM_WORKER') === '1') return
+  const { commands, tools } = context.options
+  // Print mode can still append MCP commands with --disable-slash-commands.
+  const hasLocalCommands = commands.some(command =>
+    !command.isMcp && command.loadedFrom !== 'mcp' &&
+    (command.type !== 'prompt' || command.source !== 'mcp'),
+  )
+  if (!hasLocalCommands || !tools.some(tool => tool.name === WORKFLOW_TOOL_NAME && !tool.isMcp)) return
+  return findSavedWorkflowCommand(name)
+}
+
 export async function processSlashCommand(inputString: string, precedingInputBlocks: ContentBlockParam[], imageContentBlocks: ContentBlockParam[], attachmentMessages: AttachmentMessage[], context: ProcessUserInputContext, setToolJSX: SetToolJSXFn, uuid?: string, isAlreadyProcessing?: boolean, canUseTool?: CanUseToolFn): Promise<ProcessUserInputBaseResult> {
   const parsed = parseSlashCommand(inputString);
   if (!parsed) {
@@ -328,8 +347,9 @@ export async function processSlashCommand(inputString: string, precedingInputBlo
   } = parsed;
   const sanitizedCommandName = isMcp ? 'mcp' : !builtInCommandNames().has(commandName) ? 'custom' : commandName;
 
-  // Check if it's a real command before processing
-  if (!hasCommand(commandName, context.options.commands)) {
+  const command = findCommand(commandName, context.options.commands) ??
+    await findNewWorkflow(commandName, context)
+  if (!command || (command.kind === 'workflow' && !isCommandEnabled(command))) {
     const profileRejection = await getProfileHiddenCommandRejection(commandName)
     if (profileRejection) return profileRejection
     // Check if this looks like a command name vs a file path or other input
@@ -393,7 +413,7 @@ export async function processSlashCommand(inputString: string, precedingInputBlo
     resultText,
     nextInput,
     submitNextInput
-  } = await getMessagesForSlashCommand(commandName, parsedArgs, setToolJSX, context, precedingInputBlocks, imageContentBlocks, isAlreadyProcessing, canUseTool, uuid);
+  } = await getMessagesForSlashCommand(command, parsed, setToolJSX, context, precedingInputBlocks, imageContentBlocks, isAlreadyProcessing, canUseTool, uuid)
 
   // Local slash commands that skip messages
   if (newMessages.length === 0) {
@@ -519,8 +539,17 @@ async function getProfileHiddenCommandRejection(commandName: string): Promise<Sl
   return command && isHeadlessCommandHiddenByAgentProfile(command) ? getLeanCommandRejection(command) : undefined
 }
 
-async function getMessagesForSlashCommand(commandName: string, args: string, setToolJSX: SetToolJSXFn, context: ProcessUserInputContext, precedingInputBlocks: ContentBlockParam[], imageContentBlocks: ContentBlockParam[], _isAlreadyProcessing?: boolean, canUseTool?: CanUseToolFn, uuid?: string): Promise<SlashCommandResult> {
-  const command = getCommand(commandName, context.options.commands);
+async function getMessagesForSlashCommand(
+  command: Command,
+  { commandName, args }: ParsedSlashCommand,
+  setToolJSX: SetToolJSXFn,
+  context: ProcessUserInputContext,
+  precedingInputBlocks: ContentBlockParam[],
+  imageContentBlocks: ContentBlockParam[],
+  _isAlreadyProcessing?: boolean,
+  canUseTool?: CanUseToolFn,
+  uuid?: string,
+): Promise<SlashCommandResult> {
   const profileRejection = getLeanCommandRejection(command)
   if (profileRejection) return profileRejection
 

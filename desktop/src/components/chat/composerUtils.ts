@@ -1,7 +1,14 @@
 import type { SettingsTab } from '../../stores/uiStore'
 import type { TranslationKey } from '../../i18n'
+import { isPhoneWorkspaceSession } from '../../../../src/shared/phoneWorkspace'
+import { isAbsoluteLocalPath } from '../../lib/handlePreviewLink'
+import { mcpProjectPathKey } from '../../lib/mcpIdentity'
 import { canOpenPhoneSettingsTab, type PhoneWorkspace } from '../../lib/phoneWorkspace'
+import { getSessionWorkspaceState } from '../../lib/sessionWorkspace'
+import { useSessionStore } from '../../stores/sessionStore'
+import { useTabStore } from '../../stores/tabStore'
 import type { SlashCommandOption } from '../../types/slashCommand'
+import { phoneProjectWorkDir } from './PhoneProjectPicker'
 
 export type {
   SlashCommandKind,
@@ -44,9 +51,9 @@ const SLASH_CMD_DESCRIPTION_KEYS: Record<string, TranslationKey> = {
 const BUILT_IN_COMMAND_NAMES = new Set(Object.keys(SLASH_CMD_DESCRIPTION_KEYS))
 
 export const PANEL_SLASH_COMMANDS = [
-  { name: 'mcp', phone: 'none' },
+  { name: 'mcp', phone: 'standard-session' },
   { name: 'skills', phone: 'settings' },
-  { name: 'save-workflow', phone: 'none' },
+  { name: 'save-workflow', phone: 'standard-session' },
   { name: 'help', phone: 'all' },
   { name: 'status', phone: 'session' },
   { name: 'cost', phone: 'session' },
@@ -166,9 +173,9 @@ export const FALLBACK_SLASH_COMMANDS: SlashCommandOption[] = [
  * in the UI even if a command is missing from SLASH_CMD_DESCRIPTION_KEYS or
  * its translation entry is absent.
  */
-export function getLocalizedFallbackCommands(t: (key: TranslationKey) => string): SlashCommandOption[] {
+export function getLocalizedFallbackCommands(t: (key: TranslationKey) => string, phone = false): SlashCommandOption[] {
   return FALLBACK_SLASH_COMMANDS.map((cmd) => {
-    const key = SLASH_CMD_DESCRIPTION_KEYS[cmd.name]
+    const key = phone && cmd.name === 'mcp' ? 'slashCmd.mcp.sessionDescription' : SLASH_CMD_DESCRIPTION_KEYS[cmd.name]
     let description = cmd.description
     if (key) {
       const translated = t(key)
@@ -282,25 +289,75 @@ export type SlashUiAction =
       message: TranslationKey
     }
 
+type SlashWorkspace = Pick<PhoneWorkspace, 'projectRoot'> & Partial<Pick<PhoneWorkspace, 'remote' | 'connected'>>
+
+// A typed command can bypass the filtered menu. A retained panel must also
+// belong to the current session before it reads a run or saves its script.
+export function phoneSessionCommandError(
+  command: 'mcp' | 'save-workflow',
+  workspace: SlashWorkspace,
+  target?: { sessionId?: string; cwd?: string },
+): TranslationKey | undefined {
+  if (command === 'save-workflow' && workspace.remote !== false) {
+    return 'settings.runtime.antigravity.unsupported'
+  }
+  if (!workspace.connected) return 'settings.runtime.antigravity.unavailable'
+  const { activeTabId, tabs } = useTabStore.getState()
+  const { activeSessionId, sessions } = useSessionStore.getState()
+  if (
+    !isPhoneWorkspaceSession(activeTabId) ||
+    activeSessionId !== activeTabId ||
+    (target && target.sessionId !== activeTabId) ||
+    !tabs.some(tab => tab.sessionId === activeTabId && tab.type === 'session')
+  ) {
+    return 'slash.inspector.error.noActiveSession'
+  }
+  const session = sessions.find(item => item.id === activeTabId)
+  if (!session) return 'slash.inspector.error.noActiveSession'
+  if (session.agentProfile === 'lean') return 'agentProfile.commandUnavailable'
+  if (command === 'save-workflow') {
+    const dir = mcpProjectPathKey(session.workDir ?? undefined)
+    if (
+      session.workDirExists === false ||
+      getSessionWorkspaceState(session) !== 'available' ||
+      !isAbsoluteLocalPath(dir) ||
+      (workspace.projectRoot && phoneProjectWorkDir(workspace.projectRoot, dir) !== dir) ||
+      (target && dir !== mcpProjectPathKey(target.cwd))
+    ) {
+      return 'workspace.review.missingWorkdir'
+    }
+  }
+}
+
 export function resolveSlashUiAction(
   value: string,
-  workspace?: Pick<PhoneWorkspace, 'projectRoot'> | null,
+  workspace?: SlashWorkspace | null,
   source: 'draft' | 'session' = 'session',
 ): SlashUiAction | null {
   const normalizedValue = SLASH_COMMAND_ALIASES.find((alias) => alias.name === value)?.target ?? value
-  const panelCommand = PANEL_SLASH_COMMANDS.find((command) => command.name === normalizedValue)
+  const phoneName = workspace ? value.split(/\s/, 1)[0]?.toLowerCase() : undefined
+  const panelCommand = PANEL_SLASH_COMMANDS.find(command =>
+    command.name === normalizedValue || (command.phone === 'standard-session' && command.name === phoneName),
+  )
   // A missing action falls through to the model. Keep unsupported local commands
   // distinct so a typed command stays in the draft even when the menu omits it.
-  if (workspace && (panelCommand?.phone === 'none' || parseSideQuestionCommand(`/${value}`) !== null)) {
+  if (workspace && (parseSideQuestionCommand(`/${value}`) !== null ||
+      (panelCommand?.phone === 'standard-session' && /\s/.test(value)))) {
     return { type: 'unavailable', message: 'settings.runtime.antigravity.unsupported' }
   }
 
   if (panelCommand) {
     if (workspace && panelCommand.phone === 'settings') {
-      return { type: 'settings', tab: panelCommand.name }
+      return canOpenPhoneSettingsTab(panelCommand.name, workspace)
+        ? { type: 'settings', tab: panelCommand.name }
+        : { type: 'unavailable', message: 'settings.runtime.antigravity.unsupported' }
     }
-    if (workspace && source === 'draft' && panelCommand.phone === 'session') {
+    if (workspace && source === 'draft' && panelCommand.phone !== 'all') {
       return { type: 'unavailable', message: 'slash.inspector.error.noActiveSession' }
+    }
+    if (workspace && panelCommand.phone === 'standard-session') {
+      const message = phoneSessionCommandError(panelCommand.name, workspace)
+      if (message) return { type: 'unavailable', message }
     }
     return { type: 'panel', command: panelCommand.name }
   }

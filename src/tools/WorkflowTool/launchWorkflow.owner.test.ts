@@ -30,6 +30,8 @@ import {
   cleanupTaskOutput,
 } from '../../utils/task/diskOutput.js'
 import { createAgentId } from '../../utils/uuid.js'
+import { WORKFLOW_PREVIEW_MAX_CHARS, WORKFLOW_PROGRESS_BATCH_MS } from '../../utils/workflows/constants.js'
+import { WorkflowBudgetExceededError } from '../../utils/workflows/harness.js'
 import {
   createRunJournal,
   WorkflowJournal,
@@ -52,7 +54,6 @@ import {
 } from '../../tasks/LocalWorkflowTask/LocalWorkflowTask.js'
 import { launchWorkflow } from './launchWorkflow.js'
 import { WorkflowTool } from './WorkflowTool.js'
-import { WORKFLOW_PROGRESS_BATCH_MS } from '../../utils/workflows/constants.js'
 
 const originalConfigDir = process.env.CLAUDE_CONFIG_DIR
 
@@ -176,13 +177,183 @@ describe('launchWorkflow lifecycle ownership', () => {
     ])
   })
 
-  async function saveChild(prompt: string) {
+  async function saveChildScript(body: string) {
     await fs.mkdir(getUserWorkflowsDir(), { recursive: true })
     await fs.writeFile(path.join(getUserWorkflowsDir(), 'child.js'), [
       "export const meta = { name: 'child', description: 'Saved child' }",
-      `return await agent(${JSON.stringify(prompt)})`,
+      body,
     ].join('\n'))
   }
+
+  function saveChild(prompt: string) {
+    return saveChildScript(`return await agent(${JSON.stringify(prompt)})`)
+  }
+
+  test('reports nested slot failures once in the root notification and keeps partial results', async () => {
+    await saveChildScript(`
+      log('parallel[9] failed: log only')
+      return pipeline(['ok', 'bad'], item => {
+        if (item === 'bad') throw new Error('stage failed')
+        return parallel([() => item, () => null, () => { throw new Error('A & B </failures>') }])
+      })
+    `)
+    const task = await launch({
+      taskId: 'w-nested-slots',
+      scriptBody: "return parallel([() => workflow('child'), () => { throw new Error('parent failed') }])",
+    }).published
+    expect(task.status).toBe('completed')
+    expect(task.result).toEqual([[['ok', null, null], null], null])
+    expect(task.agentCount).toBe(0)
+    const queue = getCommandQueue()
+    expect(queue).toHaveLength(1)
+    expect(queue[0]?.mode).toBe('task-notification')
+    expect(queue[0]?.agentId).toBeUndefined()
+    const xml = String(queue[0]?.value)
+    expect(xml).toContain('<status>completed</status>')
+    expect(xml.match(/<\/?failures>/g)).toEqual(['<failures>', '</failures>'])
+    const failures = xml.match(/<failures>\n([\s\S]*?)\n<\/failures>/)?.[1]
+    expect(failures?.split('\n').sort()).toEqual([
+      'parallel[1] failed: parent failed',
+      'workflow(child): parallel[2] failed: A &amp; B &lt;/failures&gt;',
+      'workflow(child): pipeline[1] failed: stage failed',
+    ])
+  })
+
+  test('nested slot failures keep identical siblings and a child exception distinct', async () => {
+    await saveChildScript(`
+      const values = await parallel([() => { throw new Error('same') }])
+      if (args) throw new Error('child stopped')
+      return values
+    `)
+    const task = await launch({
+      taskId: 'w-siblings',
+      scriptBody: "return parallel([() => workflow('child', false), () => workflow('child', true)])",
+    }).published
+    expect(task).toMatchObject({ status: 'completed', result: [[null], null] })
+    const xml = String(getCommandQueue()[0]?.value)
+    expect(xml.match(/workflow\(child\): parallel\[0\] failed: same/g)).toHaveLength(2)
+    expect(xml.match(/parallel\[1\] failed: workflow\(child\): child stopped/g)).toHaveLength(1)
+  })
+
+  test.each(['parent', 'child'])('nested slot failures survive a terminal %s exception', async origin => {
+    await saveChildScript(`
+      await parallel([() => { throw new Error('partial') }])
+      if (args) return workflow('grandchild')
+    `)
+    const task = await launch({
+      taskId: `w-terminal-${origin}`,
+      scriptBody: `await workflow('child', ${origin === 'child'})\nthrow new Error('parent stopped')`,
+    }).published
+    expect(task.status).toBe('failed')
+    expect(task.error).toBe(origin === 'child'
+      ? 'workflow(child): workflow() is not available in this run'
+      : 'parent stopped')
+    expect(getCommandQueue()).toHaveLength(1)
+    expect(getCommandQueue()[0]?.value).toContain(
+      '<failures>\nworkflow(child): parallel[0] failed: partial\n</failures>',
+    )
+  })
+
+  test('nested slot failures count budget drops but exclude a user skip and a fulfilled null', async () => {
+    await saveChildScript("return parallel([() => agent('skip'), () => agent('budget'), () => null])")
+    const started = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    using agent = spyOn(workflowAgents, 'runWorkflowAgent').mockImplementation(async params => {
+      if (params.prompt === 'budget') throw new WorkflowBudgetExceededError(1, 1)
+      started.resolve()
+      await release.promise
+      return { agentId: 'skipped', value: 'late', tokens: 0, toolCalls: 0 }
+    })
+    const taskId = 'w-slot-skip'
+    const run = launch({ taskId, scriptBody: "return workflow('child')" })
+    await started.promise
+    try {
+      expect(skipWorkflowAgent(taskId, `wf_${taskId}-owner-1`, run.setAppState)).toBe(true)
+    } finally {
+      release.resolve()
+    }
+    const task = await run.published
+    expect(task.result).toEqual([null, null, null])
+    expect(task.workflowProgress).toContainEqual(expect.objectContaining({ skipped: true }))
+    expect(agent).toHaveBeenCalledTimes(2)
+    expect(getCommandQueue()[0]?.value).toContain(
+      '<failures>\nworkflow(child): parallel: 1 slot dropped — token budget exceeded\n</failures>',
+    )
+  })
+
+  test('nested slot failures share one preview while root failures and progress details stay complete', async () => {
+    const detail = '😃'.repeat(WORKFLOW_PREVIEW_MAX_CHARS) + 'detail end'
+    const root = 'r'.repeat(8193)
+    await saveChildScript(`
+      return parallel([() => { throw new Error('${detail}') }, () => { throw new Error('extra') }])
+    `)
+    const task = await launch({
+      taskId: 'w-slot-preview',
+      scriptBody: `
+        await workflow('child')
+        await workflow('child')
+        return parallel([() => { throw new Error('${root} & </failures>') }])
+      `,
+    }).published
+    expect(task.result).toEqual([null])
+    expect(task.workflowProgress).toContainEqual({
+      type: 'workflow_log', message: `parallel[0] failed: ${detail}`,
+    })
+    const xml = String(getCommandQueue()[0]?.value)
+    const lines = xml.match(/<failures>\n([\s\S]*?)\n<\/failures>/)?.[1]?.split('\n') ?? []
+    expect(lines).toHaveLength(3)
+    expect(lines).toContain(`parallel[0] failed: ${root} &amp; &lt;/failures&gt;`)
+    expect(lines).toContain(`… 3 omitted (${WORKFLOW_PREVIEW_MAX_CHARS}-character nested failure preview limit)`)
+    const preview = lines.find(line => line.startsWith('workflow(child)'))
+    expect(preview).toMatch(/^workflow\(child\): parallel\[0\] failed: (😃)+…$/u)
+    expect(preview?.length).toBeLessThanOrEqual(WORKFLOW_PREVIEW_MAX_CHARS)
+  })
+
+  test.each(['return', 'kill'])('nested slot failures cannot arrive after parent %s', async stop => {
+    await saveChildScript(`
+      await parallel([() => { throw new Error('unfinished child') }])
+      return agent('pending')
+    `)
+    const ready = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    using agent = spyOn(workflowAgents, 'runWorkflowAgent').mockImplementation(async params => {
+      if (params.prompt === 'pending') {
+        ready.resolve()
+        await release.promise
+        params.onAgentId('late')
+        params.onProgress({ tokens: 99, toolCalls: 3 })
+      } else {
+        await ready.promise
+      }
+      return { agentId: params.prompt, value: params.prompt, tokens: 0, toolCalls: 0 }
+    })
+    const taskId = `w-unfinished-${stop}`
+    const run = launch({
+      taskId,
+      scriptBody: [
+        "void parallel([() => workflow('child')])",
+        stop === 'return' ? "return agent('parent')" : 'return new Promise(() => {})',
+      ].join('\n'),
+    })
+    try {
+      await ready.promise
+      if (stop === 'kill') expect(killWorkflowTask(taskId, run.setAppState)).toBe(true)
+      const task = await run.published
+      expect(task.status).toBe(stop === 'kill' ? 'killed' : 'completed')
+      const queue = getCommandQueue()
+      expect(queue).toHaveLength(1)
+      expect(queue[0]?.value).not.toContain('<failures>')
+      release.resolve()
+      await Bun.sleep(0)
+      expect(getCommandQueue()).toEqual(queue)
+      expect(run.context.getAppState().tasks[taskId]).toBe(task)
+      expect(task.totalTokens).toBe(0)
+      expect(task.agentControllers).toBeUndefined()
+      expect(agent).toHaveBeenCalledTimes(stop === 'kill' ? 1 : 2)
+    } finally {
+      release.resolve()
+    }
+  })
 
   const nestedScript = "return [await agent('same'), await workflow('child'), await agent('last')]"
 

@@ -23,6 +23,7 @@ import {
 import { PANEL_GRACE_MS, updateTaskState } from '../../utils/task/framework.js'
 import { WORKFLOW_MAX_PROGRESS_ROWS } from '../../utils/workflows/constants.js'
 import { getWorkflowTranscriptDir } from '../../utils/workflows/paths.js'
+import { escapeXml } from '../../utils/xml.js'
 import { asAgentId } from '../../types/ids.js'
 import {
   isDurableWorkflowEvent,
@@ -511,7 +512,7 @@ export function buildWorkflowNotification(params: {
     sections.push(`\n<transcripts>\n${notes.join('\n')}\n</transcripts>`)
   }
   if (failures && failures.length > 0) {
-    sections.push(`\n<failures>\n${failures.join('\n')}\n</failures>`)
+    sections.push(`\n<failures>\n${escapeXml(failures.join('\n'))}\n</failures>`)
   }
 
   const resultSection =

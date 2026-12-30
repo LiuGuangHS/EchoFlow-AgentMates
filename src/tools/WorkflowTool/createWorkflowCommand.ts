@@ -1,9 +1,15 @@
 import type { ContentBlockParam } from '@anthropic-ai/sdk/resources/index.mjs'
 import type { Command } from '../../types/command.js'
-import { loadWorkflows } from '../../utils/workflows/discovery.js'
+import { getAgentProfile } from '../../utils/agentProfile.js'
+import { findWorkflowByName, loadWorkflows } from '../../utils/workflows/discovery.js'
 import { areWorkflowsEnabled } from '../../utils/workflows/enabled.js'
+import { validateWorkflowName } from '../../utils/workflows/meta.js'
 import type { WorkflowDefinition } from '../../utils/workflows/types.js'
 import { WORKFLOW_TOOL_NAME } from './constants.js'
+
+function workflowCommandsEnabled(): boolean {
+  return getAgentProfile() === 'standard' && areWorkflowsEnabled()
+}
 
 /**
  * Turn every discovered workflow into a `/<name>` command.
@@ -14,21 +20,32 @@ import { WORKFLOW_TOOL_NAME } from './constants.js'
  * pins everything else so the model's only job is that conversion.
  */
 export async function getWorkflowCommands(cwd?: string): Promise<Command[]> {
-  if (!areWorkflowsEnabled()) return []
+  if (!workflowCommandsEnabled()) return []
   const workflows = await loadWorkflows(cwd)
-  return workflows.map(workflow => createWorkflowCommand(workflow))
+  return workflows.map(createWorkflowCommand)
+}
+
+/** A different process may have saved a workflow after the CLI built its command list. */
+export async function findSavedWorkflowCommand(name: string): Promise<Command | undefined> {
+  if (validateWorkflowName(name) || !workflowCommandsEnabled()) return
+  // Match Workflow({ name }) even when the active phone project is unavailable.
+  const workflow = await findWorkflowByName(name).catch(() => undefined)
+  if (workflow?.source === 'projectSettings' || workflow?.source === 'userSettings') {
+    return createWorkflowCommand(workflow)
+  }
 }
 
 export function createWorkflowCommand(workflow: WorkflowDefinition): Command {
   return {
     type: 'prompt',
+    kind: 'workflow',
     name: workflow.name,
     description: workflow.description,
     progressMessage: `running the ${workflow.name} workflow`,
     contentLength: workflow.description.length + 200,
     argNames: ['args'],
     source: workflowCommandSource(workflow),
-    isEnabled: () => areWorkflowsEnabled(),
+    isEnabled: workflowCommandsEnabled,
     userFacingName: () => workflow.name,
     async getPromptForCommand(args: string): Promise<ContentBlockParam[]> {
       const argsLine =
@@ -48,7 +65,7 @@ export function createWorkflowCommand(workflow: WorkflowDefinition): Command {
         },
       ]
     },
-  } as Command
+  }
 }
 
 function workflowCommandSource(

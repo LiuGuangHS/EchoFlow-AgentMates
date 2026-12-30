@@ -14,9 +14,19 @@ import { constants as fsConstants, createReadStream } from 'fs'
 import { createInterface } from 'node:readline'
 import * as fs from 'fs/promises'
 import * as path from 'path'
-import { getClaudeConfigHomeDir } from '../../utils/envUtils.js'
+import type { PhoneWorkflowSave } from '../../shared/phoneWorkspace.js'
+import { WORKFLOW_TOOL_NAME } from '../../tools/WorkflowTool/constants.js'
+import { isMobileSidecar } from '../../utils/desktopBundledCli.js'
+import { getClaudeConfigHomeDir, isEnvTruthy } from '../../utils/envUtils.js'
 import { getClaudeTempDir } from '../../utils/permissions/filesystem.js'
-import { loadWorkflows } from '../../utils/workflows/discovery.js'
+import { getEnabledSettingSources } from '../../utils/settings/constants.js'
+import { getSettingsFilePathForSource, getSettingsForSource } from '../../utils/settings/settings.js'
+import {
+  canReadWorkflowFile,
+  loadWorkflowFromFile,
+  loadWorkflows,
+  workflowFileVersion,
+} from '../../utils/workflows/discovery.js'
 import { areWorkflowsEnabled } from '../../utils/workflows/enabled.js'
 import { WORKFLOW_MAX_PROGRESS_ROWS } from '../../utils/workflows/constants.js'
 import { WorkflowJournalReducer } from '../../utils/workflows/journal.js'
@@ -38,7 +48,10 @@ import type {
   WorkflowProgressEvent,
 } from '../../utils/workflows/types.js'
 import { readWorkflowTranscriptProjection } from './workflowTranscriptProjection.js'
-import { HISTORY_RECORD_BYTES } from './boundedSessionHistory.js'
+import { canonicalizeExistingFilesystemPath } from './filesystemPathSecurity.js'
+import { resolveMobileProject } from './mobileProject.js'
+import { sessionService } from './sessionService.js'
+import { HISTORY_RECORD_BYTES, streamBoundedHistory, withHistoryReadBudget } from './boundedSessionHistory.js'
 import { ApiError } from '../middleware/errorHandler.js'
 import { LEGACY_PERSISTED_TAGS } from '../../shared/brandCompatibility.js'
 export type WorkflowDefinitionSummary = {
@@ -116,6 +129,13 @@ export type ReconstructedRun = {
 
 export type WorkflowSaveScope = 'user' | 'project'
 
+type SaveDefinitionParams = {
+  script: string
+  scope: WorkflowSaveScope
+  cwd?: string
+  name?: string
+}
+
 const RUN_SCRIPT_PATTERN = /^(.+)\.(wf_[a-z0-9-]{6,})\.js$/
 
 type PersistedWorkflowLaunch = {
@@ -146,6 +166,7 @@ type PersistedWorkflowLifecycle = {
 }
 
 type SessionDir = { sessionId: string; dir: string }
+type MobileWorkflowSession = SessionDir & { filePath: string; cwd: string; lean: boolean }
 
 type WorkflowJournalState = {
   results: Map<string, WorkflowRunDetail['agents'][number]>
@@ -191,6 +212,14 @@ function normalizePersistedStatus(
   if (value === 'completed' || value === 'failed') return value
   if (value === 'killed' || value === 'stopped') return 'stopped'
   return undefined
+}
+
+function persistedNotification(entry: Record<string, unknown>) {
+  const notification =
+    entry.type === 'agentmates-task-notification' ||
+    entry.type === LEGACY_PERSISTED_TAGS.taskNotificationEntryPrevious ||
+    entry.type === LEGACY_PERSISTED_TAGS.taskNotificationEntry
+  return notification && isObjectRecord(entry.taskNotification) ? entry.taskNotification : undefined
 }
 
 function workflowLaunchFromValue(
@@ -277,6 +306,113 @@ const DESKTOP_RESERVED_WORKFLOW_NAMES = new Set([
   'model',
 ])
 
+async function workflowEntries(dir: string): Promise<string[]> {
+  if (isMobileSidecar() && await canonicalizeExistingFilesystemPath(dir) !== dir) return []
+  return fs.readdir(dir).catch(() => [])
+}
+
+async function runScriptPath(dir: string, runId: string) {
+  const scripts = path.join(dir, 'workflows')
+  const matches = (await workflowEntries(scripts)).filter(name => name.endsWith('.' + runId + '.js'))
+  return matches.length === 1 ? path.join(scripts, matches[0]!) : null
+}
+
+function matchesWorkflowInput(
+  input: Record<string, unknown>,
+  copy: WorkflowDefinition,
+  runId: string,
+  rootLaunched: boolean,
+): boolean {
+  const resume = input.resumeFromRunId !== undefined
+  if (resume && (!rootLaunched || input.resumeFromRunId !== runId)) return false
+  // Follow WorkflowTool's precedence. Only a verified resume can refer to
+  // the session's executed copy by path.
+  if (input.scriptPath) return resume && input.scriptPath === copy.filePath
+  if (input.name) return typeof input.name === 'string' && input.name.split(':').at(-1) === copy.name
+  return input.script === copy.script
+}
+
+// History can display legacy XML and orphaned receipts. Saving a command
+// requires the root invocation, its matching launch and a completed SDK receipt.
+async function verifyRootAttempt(
+  session: MobileWorkflowSession,
+  launch: PersistedWorkflowLaunch,
+  copy: WorkflowDefinition,
+  signal: AbortSignal,
+) {
+  const { runId, taskId, toolUseId, workflowName } = launch
+  const transcriptDir = path.join(session.dir, 'subagents', 'workflows', runId)
+  const calls = new Map<string, string>()
+  let rootLaunched = false
+  let matched = false
+  let completed = false
+  const scan = await withHistoryReadBudget(signal, () => streamBoundedHistory(session.filePath, entry => {
+    if (entry.isSidechain || entry.agentId !== undefined || entry.ownerAgentId !== undefined) return
+    const receipt = persistedNotification(entry)
+    if (
+      receipt && entry.isMeta === true && receipt.taskId === taskId &&
+      receipt.workflowRunId === runId && receipt.toolUseId === toolUseId &&
+      receipt.ownerAgentId === undefined && (entry.sessionId === undefined || entry.sessionId === session.sessionId)
+    ) {
+      if (receipt.status !== 'completed') throw ApiError.conflict('Workflow did not complete')
+      completed = true
+      return
+    }
+    const message = entry.message
+    if (entry.sessionId !== session.sessionId || entry.cwd !== session.cwd ||
+        !isObjectRecord(message) || !Array.isArray(message.content)) return
+    const uuid = nonEmptyString(entry.uuid)
+    if (entry.type === 'assistant' && message.role === 'assistant' && uuid) {
+      for (const block of message.content) {
+        if (block?.type !== 'tool_use' || block.name !== WORKFLOW_TOOL_NAME ||
+            !nonEmptyString(block.id) || !isObjectRecord(block.input)) continue
+        if (matchesWorkflowInput(block.input, copy, runId, rootLaunched)) calls.set(block.id, uuid)
+      }
+      return
+    }
+    const output = entry.toolUseResult
+    if (
+      entry.type !== 'user' || message.role !== 'user' || !isObjectRecord(output) ||
+      output.status !== 'async_launched' || output.taskType !== 'local_workflow' ||
+      output.runId !== runId || output.workflowName !== workflowName || !nonEmptyString(output.taskId) ||
+      (output.summary !== undefined && output.summary !== copy.description) ||
+      output.scriptPath !== copy.filePath || output.transcriptDir !== transcriptDir ||
+      output.ownerAgentId !== undefined || !nonEmptyString(entry.sourceToolAssistantUUID)
+    ) return
+    for (const block of message.content) {
+      if (block?.type !== 'tool_result' || block.is_error ||
+          calls.get(block.tool_use_id) !== entry.sourceToolAssistantUUID) continue
+      calls.delete(block.tool_use_id)
+      rootLaunched = true
+      matched = output.taskId === taskId && block.tool_use_id === toolUseId
+    }
+  }, signal), 'metadata')
+  if (!matched || !completed || scan.omittedRecords || scan.nextOffset !== scan.scannedBytes) {
+    throw ApiError.conflict('Missing or incomplete root workflow evidence')
+  }
+  return scan.sourceVersion
+}
+
+// The sidecar serves multiple projects. Read the selected CLI's settings
+// without changing the original cwd or the process-wide settings cache.
+async function mobileWorkflowsEnabled(cwd: string): Promise<boolean> {
+  if (isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_WORKFLOWS)) return false
+  let disabled = false
+  let enabled = true
+  for (const source of getEnabledSettingSources()) {
+    if (source !== 'flagSettings' && source !== 'policySettings') {
+      const file = getSettingsFilePathForSource(source, cwd)
+      if (!file || !(await fs.lstat(file).catch(() => null))) continue
+      if (!(await canReadWorkflowFile(file))) return false
+    }
+    const settings = getSettingsForSource(source, cwd)
+    if (source === 'policySettings' && settings?.disableWorkflows) return false
+    disabled = settings?.disableWorkflows ?? disabled
+    enabled = settings?.enableWorkflows ?? enabled
+  }
+  return enabled && !disabled
+}
+
 class WorkflowService {
   private configDir(): string {
     return path.resolve(getClaudeConfigHomeDir())
@@ -286,9 +422,18 @@ class WorkflowService {
     return path.join(this.configDir(), 'projects')
   }
 
-  async listDefinitions(cwd?: string): Promise<WorkflowDefinitionSummary[]> {
+  private async definitions(cwd?: string): Promise<WorkflowDefinition[]> {
+    if (isMobileSidecar()) {
+      const project = await resolveMobileProject(cwd || undefined)
+      this.assertEnabled(await mobileWorkflowsEnabled(project))
+      return loadWorkflows(project)
+    }
     this.assertEnabled()
-    const workflows = await loadWorkflows(cwd)
+    return loadWorkflows(cwd)
+  }
+
+  async listDefinitions(cwd?: string): Promise<WorkflowDefinitionSummary[]> {
+    const workflows = await this.definitions(cwd)
     return workflows.map(workflow => ({
       name: workflow.name,
       description: workflow.description,
@@ -303,8 +448,7 @@ class WorkflowService {
     name: string,
     cwd?: string,
   ): Promise<WorkflowDefinitionSummary> {
-    this.assertEnabled()
-    const workflows = await loadWorkflows(cwd)
+    const workflows = await this.definitions(cwd)
     const workflow = workflows.find(entry => entry.name === name)
     if (!workflow) throw ApiError.notFound(`Unknown workflow: ${name}`)
     return {
@@ -355,13 +499,60 @@ class WorkflowService {
   }
 
   /** Save a script with the same path and symlink rules as CLI `/workflows`. */
-  async saveDefinition(params: {
-    script: string
-    scope: WorkflowSaveScope
-    cwd?: string
-    name?: string
-  }): Promise<{ name: string; filePath: string }> {
+  async saveDefinition(params: SaveDefinitionParams): Promise<{ name: string; filePath: string }> {
     this.assertEnabled()
+    return this.writeDefinition(params)
+  }
+
+  async saveMobileRun(
+    request: PhoneWorkflowSave,
+    listCommands: (cwd: string) => Promise<{ name: string }[]>,
+    signal: AbortSignal,
+  ): Promise<{ name: string }> {
+    signal.throwIfAborted()
+    if (!isMobileSidecar()) throw ApiError.notFound('Workflow session unavailable')
+    const { sessionId, runId, taskId, name, scope } = request
+    const session = await this.mobileSession(sessionId)
+    if (!session || session.lean) throw ApiError.notFound('Workflow session unavailable')
+    const { cwd, dir, filePath } = session
+    const version = await workflowFileVersion(filePath)
+    const lifecycle = await this.readSessionWorkflowLifecycle(sessionId, [session], signal)
+    const launch = lifecycle.launchesByRunId.get(runId)
+    const terminal = resolveWorkflowTerminals(lifecycle).get(runId)
+    if (
+      !version || !launch?.toolUseId || launch.ownerAgentId || launch.taskId !== taskId ||
+      terminal?.status !== 'completed' || terminal.ownerAgentId || terminal.taskId !== taskId
+    ) {
+      throw ApiError.conflict('Expected a completed root workflow')
+    }
+    const scriptPath = await runScriptPath(dir, runId)
+    const scriptVersion = scriptPath && await workflowFileVersion(scriptPath)
+    if (!scriptPath || !scriptVersion) throw ApiError.conflict('Missing or ambiguous workflow script')
+    const copy = await loadWorkflowFromFile(scriptPath, 'inline')
+    if (
+      !copy || copy.name !== launch.workflowName ||
+      path.basename(scriptPath) !== copy.name.slice(0, 64) + '.' + runId + '.js' ||
+      await verifyRootAttempt(session, launch, copy, signal) !== version
+    ) {
+      throw ApiError.conflict('Workflow script or session changed')
+    }
+    const commands = await listCommands(cwd)
+    signal.throwIfAborted()
+    if (commands.some(command => command.name.toLowerCase() === name.toLowerCase())) {
+      throw ApiError.conflict('Command name already exists')
+    }
+    await this.writeDefinition({ script: copy.script, name, scope, cwd }, async () => {
+      const current = await this.mobileSession(sessionId)
+      return current?.filePath === filePath && current.cwd === cwd && !current.lean &&
+        await runScriptPath(dir, runId) === scriptPath &&
+        await workflowFileVersion(scriptPath) === scriptVersion &&
+        await workflowFileVersion(filePath) === version && !signal.aborted
+    })
+    return { name }
+  }
+
+  private async writeDefinition(params: SaveDefinitionParams, beforePublish?: () => Promise<boolean>) {
+    const invalid = (message: string) => ApiError.badRequest(beforePublish ? 'Invalid workflow definition' : message)
     let script = params.script
     if (params.name !== undefined) {
       if (DESKTOP_RESERVED_WORKFLOW_NAMES.has(params.name.trim().toLowerCase())) {
@@ -370,21 +561,25 @@ class WorkflowService {
         )
       }
       const renamed = renameWorkflowScript(script, params.name)
-      if ('error' in renamed) throw ApiError.badRequest(renamed.error)
+      if ('error' in renamed) throw invalid(renamed.error)
       script = renamed.script
     }
 
     const parsed = parseWorkflowScript(script)
-    if ('error' in parsed) throw ApiError.badRequest(parsed.error)
+    if ('error' in parsed) throw invalid(parsed.error)
     const compiled = compileWorkflowScript(parsed.scriptBody)
-    if (compiled.ok === false) throw ApiError.badRequest(compiled.error)
+    if (compiled.ok === false) throw invalid(compiled.error)
 
     const saved = await saveWorkflowScript({
       script,
       scope: params.scope,
       cwd: params.cwd,
+      beforePublish,
     })
-    if ('error' in saved) throw ApiError.badRequest(saved.error)
+    if ('error' in saved) {
+      if (saved.conflict) throw ApiError.conflict(saved.error)
+      throw invalid(saved.error)
+    }
     return saved
   }
 
@@ -433,8 +628,10 @@ class WorkflowService {
   }
 
   private async reconstructRuns(sessionId: string): Promise<ReconstructedRun[]> {
-    this.assertEnabled()
+    if (!isMobileSidecar()) this.assertEnabled()
     const sessionDirs = await this.findSessionDirs(sessionId)
+    const session = sessionDirs[0]
+    if (!session) return []
     const [runs, lifecycle] = await Promise.all([
       this.listRunScripts(sessionDirs),
       this.readSessionWorkflowLifecycle(sessionId, sessionDirs),
@@ -491,13 +688,7 @@ class WorkflowService {
       // the only provenance they have, so those agents are recovered without
       // grouping rather than being dropped entirely.
       const legacyRoot = path.join(subagentsDir, 'workflows')
-      let legacyRunIds: string[]
-      try {
-        legacyRunIds = await fs.readdir(legacyRoot)
-      } catch {
-        continue
-      }
-      for (const legacyRunId of legacyRunIds) {
+      for (const legacyRunId of await workflowEntries(legacyRoot)) {
         if (!byRunId.has(legacyRunId)) continue
         await this.collectRunAgents(
           path.join(legacyRoot, legacyRunId),
@@ -551,7 +742,7 @@ class WorkflowService {
         }
         if (terminal.result) run.result = terminal.result
         if (terminal.outputFile) {
-          const progress = await this.readTaskOutputProgress(sessionId, run, terminal)
+          const progress = await this.readTaskOutputProgress(session, run, terminal)
           if (progress.some(row => row.type === 'workflow_agent')) {
             // Only the member's own receipt can override a journal fallback.
             // Settling unfinished rows below records the run outcome instead.
@@ -635,20 +826,27 @@ class WorkflowService {
    * this exact session/task are accepted; transcript paths are user-owned.
    */
   private async readTaskOutputProgress(
-    sessionId: string,
+    session: SessionDir,
     run: ReconstructedRun,
     notification: PersistedWorkflowTerminal,
   ): Promise<WorkflowProgressEvent[]> {
     if (!notification.outputFile) return []
+    const { sessionId } = session
     const root = path.resolve(getClaudeTempDir())
     const candidate = path.resolve(notification.outputFile)
     if (!isExpectedTaskOutputPath(candidate, root, sessionId, notification.taskId)) {
       return []
     }
+    const mobile = isMobileSidecar()
+    if (mobile) {
+      const project = path.basename(path.dirname(session.dir))
+      if (candidate !== path.join(root, project, sessionId, 'tasks', notification.taskId + '.output')) return []
+    }
 
     let handle: Awaited<ReturnType<typeof fs.open>> | undefined
     try {
       const realPath = await fs.realpath(candidate)
+      if (mobile && realPath !== candidate) return []
       if (!isExpectedTaskOutputPath(realPath, root, sessionId, notification.taskId)) {
         return []
       }
@@ -659,6 +857,7 @@ class WorkflowService {
         fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0),
       )
       const openedStats = await handle.stat()
+      if (mobile && openedStats.nlink !== 1) return []
       if (!openedStats.isFile() || openedStats.size > 8 * 1024 * 1024) return []
       const parsed = JSON.parse(await handle.readFile('utf8')) as unknown
       if (!isRecord(parsed) || parsed.workflowRunId !== run.runId) return []
@@ -684,14 +883,8 @@ class WorkflowService {
     sidecarModifiedAtByAgent: Map<string, number>,
     fallbackRunId?: string,
   ): Promise<void> {
-    let entries: string[]
-    try {
-      entries = await fs.readdir(dir)
-    } catch {
-      return
-    }
     let fallbackIndex = 0
-    for (const entry of entries) {
+    for (const entry of await workflowEntries(dir)) {
       if (!entry.endsWith('.meta.json')) continue
       let meta: {
         agentType?: string
@@ -708,6 +901,7 @@ class WorkflowService {
       let modifiedAt: number
       try {
         const filePath = path.join(dir, entry)
+        if (!(await canReadWorkflowFile(filePath))) continue
         const [raw, stats] = await Promise.all([
           fs.readFile(filePath, 'utf8'),
           fs.stat(filePath),
@@ -767,13 +961,7 @@ class WorkflowService {
       signal?.throwIfAborted()
       const sessionId = session.sessionId
       const dir = path.join(session.dir, 'workflows')
-      let entries: string[]
-      try {
-        entries = await fs.readdir(dir)
-      } catch {
-        continue
-      }
-      for (const entry of entries) {
+      for (const entry of await workflowEntries(dir)) {
         signal?.throwIfAborted()
         const match = RUN_SCRIPT_PATTERN.exec(entry)
         if (!match) continue
@@ -782,7 +970,7 @@ class WorkflowService {
         let startedAt = 0
         try {
           const stats = await fs.lstat(scriptPath)
-          if (!stats.isFile()) continue
+          if (!stats.isFile() || (isMobileSidecar() && stats.nlink !== 1)) continue
           startedAt = stats.mtimeMs
         } catch {
           continue
@@ -859,11 +1047,30 @@ class WorkflowService {
     }
   }
 
+  // Follow the same transcript as resume, including legacy sessions that
+  // record the working directory on a user message.
+  private async mobileSession(sessionId: string): Promise<MobileWorkflowSession | null> {
+    const found = await sessionService.findSessionFile(sessionId)
+    if (!found || !(await canReadWorkflowFile(found.filePath))) return null
+    const info = await sessionService.getSessionLaunchInfo(sessionId)
+    if (!info || info.filePath !== found.filePath ||
+        !(await sessionService.matchesMobileSessionProject(info, info.workDir))) return null
+    this.assertEnabled(await mobileWorkflowsEnabled(info.workDir))
+    return {
+      sessionId, dir: path.join(path.dirname(info.filePath), sessionId),
+      filePath: info.filePath, cwd: info.workDir, lean: info.agentProfile === 'lean',
+    }
+  }
+
   /** Session artifact directories, including transcript-only workflow runs. */
   private async findSessionDirs(
     sessionId?: string,
     signal?: AbortSignal,
   ): Promise<Array<{ sessionId: string; dir: string }>> {
+    if (isMobileSidecar()) {
+      const session = sessionId && await this.mobileSession(sessionId)
+      return session ? [session] : []
+    }
     const projectsDir = this.projectsDir()
     let projects: string[]
     try {
@@ -921,12 +1128,7 @@ class WorkflowService {
         modifiedAt: 0,
       })
       const subagentsDir = path.join(session.dir, 'subagents')
-      let entries: string[]
-      try {
-        entries = await fs.readdir(subagentsDir)
-      } catch {
-        continue
-      }
+      const entries = await workflowEntries(subagentsDir)
       for (const entry of entries.filter(name => /^agent-.+\.jsonl$/.test(name))) {
         signal?.throwIfAborted()
         const filePath = path.join(subagentsDir, entry)
@@ -943,7 +1145,7 @@ class WorkflowService {
     let evidenceBytes = 0
     let evidenceRecords = 0
     for (const file of files.sort((left, right) => left.modifiedAt - right.modifiedAt)) {
-      if (seenPaths.has(file.filePath)) continue
+      if (seenPaths.has(file.filePath) || !(await canReadWorkflowFile(file.filePath))) continue
       seenPaths.add(file.filePath)
       let projection
       try {
@@ -978,23 +1180,24 @@ class WorkflowService {
     const message = isObjectRecord(entry.message) ? entry.message : undefined
     const blocks = Array.isArray(message?.content) ? message.content : []
     const results = blocks.filter(block => isObjectRecord(block) && block.type === 'tool_result')
-    const launchCandidates = results.map(block => ({
-      content: block.content,
-      toolUseId: nonEmptyString(block.tool_use_id),
-    }))
-    if (entry.toolUseResult) {
-      launchCandidates.unshift({
-        content: entry.toolUseResult,
-        toolUseId: results.length === 1 ? nonEmptyString(results[0]?.tool_use_id) : undefined,
-      })
+    const context = { ownerAgentId: transcriptOwnerAgentId, timestamp }
+    const structured = workflowLaunchFromValue(entry.toolUseResult, {
+      ...context,
+      toolUseId: results.length === 1 ? nonEmptyString(results[0]?.tool_use_id) : undefined,
+    })
+    const launches = structured ? [structured] : []
+    // A single tool_result echoes the structured launch and can carry stale
+    // text. Legacy records and batches still need their individual tool ids.
+    if (!structured || results.length > 1) {
+      for (const block of results) {
+        const launch = workflowLaunchFromValue(block.content, {
+          ...context,
+          toolUseId: nonEmptyString(block.tool_use_id),
+        })
+        if (launch) launches.push(launch)
+      }
     }
-    for (const candidate of launchCandidates) {
-      const launch = workflowLaunchFromValue(candidate.content, {
-        ownerAgentId: transcriptOwnerAgentId,
-        timestamp,
-        toolUseId: candidate.toolUseId,
-      })
-      if (!launch) continue
+    for (const launch of launches) {
       const existing = lifecycle.launchesByRunId.get(launch.runId)
       const existingAt = parseTimestamp(existing?.timestamp) ?? Number.NEGATIVE_INFINITY
       const launchAt = parseTimestamp(launch.timestamp) ?? Number.NEGATIVE_INFINITY
@@ -1006,13 +1209,7 @@ class WorkflowService {
       }
     }
 
-    const persisted = (
-      entry.type === 'agentmates-task-notification' ||
-      entry.type === LEGACY_PERSISTED_TAGS.taskNotificationEntryPrevious ||
-      entry.type === LEGACY_PERSISTED_TAGS.taskNotificationEntry
-    ) && isObjectRecord(entry.taskNotification)
-      ? entry.taskNotification
-      : undefined
+    const persisted = persistedNotification(entry)
     if (persisted) {
       const status = normalizePersistedStatus(persisted.status)
       const taskId = nonEmptyString(persisted.taskId)
@@ -1079,7 +1276,11 @@ class WorkflowService {
     }
     // Fold the stream with the execution reader's attempt and suffix rules.
     // Only digests, agent ids and explicitly requested values reach the caller.
-    const reducer = new WorkflowJournalReducer(key => createHash('sha256').update(key).digest('hex'))
+    const digestKey = (key: string) => createHash('sha256').update(key).digest('hex')
+    // Legacy markers count toward history, but must not consume a pending
+    // start or displace a confirmed value for the same attempt.
+    const recorded = new WorkflowJournalReducer(digestKey)
+    const confirmed = new WorkflowJournalReducer(digestKey)
     // Append order is local to one file. Prefer the selected script's
     // directory and look for a relocated journal only if the file is absent.
     const scriptDir = scriptPath && path.dirname(path.dirname(scriptPath))
@@ -1090,6 +1291,7 @@ class WorkflowService {
     for (const session of candidates) {
       const journalPath = path.join(session.dir, 'subagents', 'workflows', runId, 'journal.jsonl')
       signal?.throwIfAborted()
+      if (!(await canReadWorkflowFile(journalPath))) continue
       const stream = createReadStream(journalPath, { encoding: 'utf8', signal })
       const lines = createInterface({ input: stream, crlfDelay: Infinity })
       try {
@@ -1102,20 +1304,29 @@ class WorkflowService {
             // A partially written tail does not invalidate earlier transitions.
             continue
           }
-          if (!isObjectRecord(entry) || typeof entry.agentId !== 'string') continue
+          if (!isObjectRecord(entry)) continue
           if (entry.type !== 'started' && entry.type !== 'result') continue
-          const { type, key, agentId } = entry
-          if (typeof key !== 'string') {
+          const agentId = nonEmptyString(entry.agentId)
+          if (!agentId) continue
+          const { type, key } = entry
+          if (key == null) {
             // Early sidecars can have an id-only receipt and no cache key.
             if (state.agents.get(agentId) === 'retired') continue
             if (type === 'result') state.agents.set(agentId, 'done')
             else if (!state.agents.has(agentId)) state.agents.set(agentId, 'progress')
             continue
           }
+          if (typeof key !== 'string' || !key.trim()) continue
           state.agents.set(agentId, 'retired')
-          reducer.add(type === 'started'
-            ? { type, key, agentId }
-            : { type, key, agentId, result: includeValues ? entry.result : undefined })
+          if (type === 'started') {
+            recorded.add({ type, key, agentId })
+            confirmed.add({ type, key, agentId })
+          } else {
+            recorded.add({ type, key, agentId, result: undefined })
+            if (Object.hasOwn(entry, 'result')) {
+              confirmed.add({ type, key, agentId, result: includeValues ? entry.result : undefined })
+            }
+          }
         }
         break
       } catch (error) {
@@ -1127,14 +1338,19 @@ class WorkflowService {
       }
     }
     signal?.throwIfAborted()
-    const { chain, results, started, invalidated } = reducer.snapshot()
+    const { chain, results, started, invalidated } = confirmed.snapshot()
+    const legacy = recorded.snapshot()
     for (const [key, ids] of started) {
       if (invalidated?.has(key)) continue
       for (const id of ids) state.agents.set(id, 'progress')
     }
     // Opaque legacy keys have no chain and keep their original display order.
-    for (const digest of new Set([...(chain ?? []), ...results.keys()])) {
-      const current = results.get(digest)
+    const ordered = new Set([
+      ...(legacy.chain ?? []), ...(chain ?? []), ...legacy.results.keys(), ...results.keys(),
+    ])
+    for (const digest of ordered) {
+      if (invalidated?.has(digest)) continue
+      const current = results.get(digest) ?? legacy.results.get(digest)
       if (!current) continue
       state.agents.set(current.agentId, 'done')
       state.results.set(digest, { key: digest.slice(0, 12), ...current })
@@ -1156,8 +1372,8 @@ class WorkflowService {
     }
   }
 
-  private assertEnabled(): void {
-    if (!areWorkflowsEnabled()) {
+  private assertEnabled(enabled = areWorkflowsEnabled()): void {
+    if (!enabled) {
       throw new ApiError(
         403,
         'Dynamic workflows are disabled (`disableWorkflows`).',

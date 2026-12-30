@@ -1,8 +1,10 @@
-import type { Dirent } from 'fs'
-import { readdir, readFile, stat } from 'fs/promises'
+import { constants, type BigIntStats, type Dirent } from 'fs'
+import { lstat, open, readdir, readFile, realpath, stat } from 'fs/promises'
 import { join } from 'path'
 import { getOriginalCwd } from '../../bootstrap/state.js'
+import { mobileExtensionScope } from '../../server/services/mobileExtensions.js'
 import { logForDebugging } from '../debug.js'
+import { isMobileSidecar } from '../desktopBundledCli.js'
 import { getProjectDirsUpToHome } from '../markdownConfigLoader.js'
 import { getBundledWorkflows } from './bundled/index.js'
 import { loadPluginWorkflows } from './pluginWorkflows.js'
@@ -10,6 +12,47 @@ import { WORKFLOW_SCRIPT_MAX_BYTES } from './constants.js'
 import { parseWorkflowScript } from './meta.js'
 import { getUserWorkflowsDir } from './paths.js'
 import type { WorkflowDefinition, WorkflowSource } from './types.js'
+
+// Match the transcript version returned by streamBoundedHistory.
+function fileVersion(info: BigIntStats): string | null {
+  if (!info.isFile() || info.nlink !== 1n) return null
+  return `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}`
+}
+
+/** A phone artifact must belong to a single path, including its ancestors. */
+export async function workflowFileVersion(file: string): Promise<string | null> {
+  if (await realpath(file).catch(() => null) !== file) return null
+  const info = await lstat(file, { bigint: true }).catch(() => null)
+  return info && fileVersion(info)
+}
+
+export async function canReadWorkflowFile(file: string): Promise<boolean> {
+  return !isMobileSidecar() || await workflowFileVersion(file) !== null
+}
+
+async function readWorkflowScript(file: string): Promise<string | null> {
+  if (!isMobileSidecar()) {
+    const info = await stat(file)
+    if (!info.isFile()) return null
+    if (info.size > WORKFLOW_SCRIPT_MAX_BYTES) {
+      logForDebugging(`Workflow ${file} exceeds ${WORKFLOW_SCRIPT_MAX_BYTES} bytes — skipping`)
+      return null
+    }
+    return readFile(file, 'utf8')
+  }
+
+  const version = await workflowFileVersion(file)
+  if (!version) return null
+  const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+  try {
+    const info = await handle.stat({ bigint: true })
+    if (fileVersion(info) !== version || info.size > WORKFLOW_SCRIPT_MAX_BYTES) return null
+    const script = await handle.readFile('utf8')
+    return await workflowFileVersion(file) === version ? script : null
+  } finally {
+    await handle.close()
+  }
+}
 
 /**
  * Every workflow runnable as a `/` command, most specific definition winning.
@@ -23,10 +66,12 @@ import type { WorkflowDefinition, WorkflowSource } from './types.js'
 export async function loadWorkflows(
   cwd: string = getOriginalCwd(),
 ): Promise<WorkflowDefinition[]> {
-  const projectDirs = safeProjectDirs(cwd)
+  const mobile = isMobileSidecar() ? await mobileExtensionScope(cwd) : undefined
+  // Named phone projects live inside a separate default project.
+  const projectDirs = mobile ? [join(mobile.cwd, '.claude', 'workflows')] : safeProjectDirs(cwd)
 
   const [plugins, personal, ...projectResults] = await Promise.all([
-    loadPluginWorkflows(),
+    loadPluginWorkflows(mobile),
     loadWorkflowsFromDir(getUserWorkflowsDir(), 'userSettings'),
     ...projectDirs.map(dir => loadWorkflowsFromDir(dir, 'projectSettings')),
   ])
@@ -69,6 +114,7 @@ export async function loadWorkflowsFromDir(
 ): Promise<WorkflowDefinition[]> {
   let entries: Dirent[]
   try {
+    if (isMobileSidecar() && await realpath(dir) !== dir) return []
     entries = await readdir(dir, { withFileTypes: true })
   } catch {
     return []
@@ -89,15 +135,8 @@ export async function loadWorkflowFromFile(
 ): Promise<WorkflowDefinition | null> {
   if (!filePath.endsWith('.js')) return null
   try {
-    const stats = await stat(filePath)
-    if (!stats.isFile()) return null
-    if (stats.size > WORKFLOW_SCRIPT_MAX_BYTES) {
-      logForDebugging(
-        `Workflow ${filePath} exceeds ${WORKFLOW_SCRIPT_MAX_BYTES} bytes — skipping`,
-      )
-      return null
-    }
-    const script = await readFile(filePath, 'utf8')
+    const script = await readWorkflowScript(filePath)
+    if (script === null) return null
     const parsed = parseWorkflowScript(script)
     if ('error' in parsed) {
       logForDebugging(

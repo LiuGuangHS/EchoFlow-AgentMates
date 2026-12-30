@@ -1,5 +1,7 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { canOpenPhoneSettingsTab } from '../../lib/phoneWorkspace'
+import { useSessionStore } from '../../stores/sessionStore'
+import { useTabStore } from '../../stores/tabStore'
 import {
   FALLBACK_SLASH_COMMANDS,
   appendAgentSlashCommands,
@@ -12,6 +14,7 @@ import {
   insertSlashTrigger,
   isTeamMemberSlashCommand,
   mergeSlashCommands,
+  phoneSessionCommandError,
   replaceSlashCommand,
   resolveSlashUiAction,
 } from './composerUtils'
@@ -308,6 +311,86 @@ describe('composerUtils', () => {
     expect(resolveSlashUiAction('memory/file.md', workspace)).toBeNull()
   })
 
+  describe('phone session commands', () => {
+    const sessionId = 'aaaaaaaa-1111-2222-3333-444444444444'
+    const session = {
+      id: sessionId, title: 'Project', createdAt: '', modifiedAt: '', messageCount: 1,
+      projectPath: '/repo', workDir: '/repo', workDirExists: true,
+    }
+    const lan = { connected: true, remote: false }
+    const local = { ...lan, projectRoot: '/phone/projects' }
+    const remote = { connected: true, remote: true }
+
+    beforeEach(() => {
+      useTabStore.setState({
+        activeTabId: sessionId,
+        tabs: [{ sessionId, title: 'Project', type: 'session', status: 'idle' }],
+      })
+      useSessionStore.setState({ activeSessionId: sessionId, sessions: [session] })
+    })
+
+    afterEach(() => {
+      useTabStore.setState(useTabStore.getInitialState(), true)
+      useSessionStore.setState(useSessionStore.getInitialState(), true)
+    })
+
+    it.each([
+      { workspace: local, save: 'unavailable' },
+      { workspace: lan, save: 'panel' },
+      { workspace: remote, save: 'unavailable' },
+      { workspace: { ...local, projectRoot: '/repo' }, save: 'panel' },
+    ])('opens MCP status and checks the session project and connection before saving ($workspace)', ({ workspace, save }) => {
+      expect(resolveSlashUiAction('mcp', workspace)).toEqual({ type: 'panel', command: 'mcp' })
+      expect(resolveSlashUiAction('save-workflow', workspace)?.type).toBe(save)
+      for (const command of ['mcp', 'save-workflow']) {
+        expect(resolveSlashUiAction(command, workspace, 'draft')?.type).toBe('unavailable')
+      }
+    })
+
+    it('keeps unsupported arguments in the draft without swallowing namespaced skills or paths', () => {
+      for (const input of ['mcp enable docs', 'MCP disable docs', 'save-workflow report']) {
+        expect(resolveSlashUiAction(input, lan)?.type).toBe('unavailable')
+        expect(resolveSlashUiAction(input, remote, 'draft')?.type).toBe('unavailable')
+        expect(resolveSlashUiAction(input)).toBeNull()
+      }
+      expect(resolveSlashUiAction('MCP', lan)).toEqual({ type: 'panel', command: 'mcp' })
+      expect(resolveSlashUiAction('SAVE-WORKFLOW', remote)?.type).toBe('unavailable')
+      expect(resolveSlashUiAction('mcp:check', lan)).toBeNull()
+      expect(resolveSlashUiAction('mcp/config.json', lan)).toBeNull()
+    })
+
+    it.each(['mcp', 'save-workflow'])('keeps a typed /%s out of the model when the session is ineligible', command => {
+      expect(resolveSlashUiAction(command, { ...lan, connected: false })?.type).toBe('unavailable')
+      useSessionStore.setState({ sessions: [{ ...session, agentProfile: 'lean' }] })
+      expect(resolveSlashUiAction(command, lan)).toEqual({ type: 'unavailable', message: 'agentProfile.commandUnavailable' })
+      expect(resolveSlashUiAction('status', lan)).toEqual({ type: 'panel', command: 'status' })
+      useSessionStore.setState({ sessions: [], activeSessionId: null })
+      expect(resolveSlashUiAction(command, lan)?.type).toBe('unavailable')
+      useSessionStore.setState({ sessions: [session], activeSessionId: sessionId })
+      useTabStore.setState({ activeTabId: '__settings__' })
+      expect(resolveSlashUiAction(command, lan)?.type).toBe('unavailable')
+    })
+
+    it('does not infer LAN from an unspecified transport or save without a project', () => {
+      expect(resolveSlashUiAction('save-workflow', { connected: true })?.type).toBe('unavailable')
+      useSessionStore.setState({ sessions: [{ ...session, workDir: null }] })
+      expect(resolveSlashUiAction('save-workflow', lan)?.type).toBe('unavailable')
+      expect(resolveSlashUiAction('mcp', lan)?.type).toBe('panel')
+    })
+
+    it('requires the same available project from the composer and the capability menu', () => {
+      const target = { sessionId, cwd: '/repo/' }
+      expect(phoneSessionCommandError('save-workflow', lan, target)).toBeUndefined()
+      expect(phoneSessionCommandError('save-workflow', lan, { ...target, cwd: '/elsewhere' }))
+        .toBe('workspace.review.missingWorkdir')
+      useSessionStore.setState({
+        sessions: [{ ...session, workDirExists: false, workspaceState: 'available' }],
+      })
+      expect(phoneSessionCommandError('save-workflow', lan, target)).toBe('workspace.review.missingWorkdir')
+      expect(resolveSlashUiAction('save-workflow', lan)?.type).toBe('unavailable')
+    })
+  })
+
   it('routes session inspection commands to the desktop panel', () => {
     expect(resolveSlashUiAction('cost')).toEqual({ type: 'panel', command: 'cost' })
     expect(resolveSlashUiAction('context')).toEqual({ type: 'panel', command: 'context' })
@@ -340,6 +423,13 @@ describe('composerUtils', () => {
 
   it('routes /model to the local model selector action', () => {
     expect(resolveSlashUiAction('model')).toEqual({ type: 'model' })
+  })
+
+  it('describes the session MCP status action on a phone and keeps the desktop tools action', () => {
+    const t = (key: string) => key === 'slashCmd.mcp.sessionDescription' ? 'View connection status' : 'Browse tools'
+    const mcp = (phone: boolean) => getLocalizedFallbackCommands(t, phone).find(command => command.name === 'mcp')
+    expect(mcp(false)?.description).toBe('Browse tools')
+    expect(mcp(true)?.description).toBe('View connection status')
   })
 
   it('falls back to the static English description when a translation key is missing', () => {

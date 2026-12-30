@@ -613,6 +613,90 @@ describe('Workflows API', () => {
     expect(detail.agents.map((agent: { agentId: string }) => agent.agentId).sort()).toEqual(['first', 'second'])
   })
 
+  it('keeps a confirmed receipt after an empty marker without accepting a superseded attempt', async () => {
+    const run = 'wf_marker'
+    const { session, transcript, journal, bytes } = await writeHistory(run, [
+      start(firstKey, 'old'), { type: 'result', key: firstKey, agentId: 'old' },
+      start(firstKey, 'current'), { type: 'result', key: firstKey, agentId: 'current' },
+      finish(firstKey, 'old'), { ...finish(firstKey, 'current'), result: null },
+      finish(firstKey, 'current'),
+    ])
+    await fs.writeFile(transcript, '{"type":')
+    const detail = await call(`/api/workflows/runs/${session}/${run}`)
+    expect(detail.status).toBe(200)
+    expect(await detail.json()).toMatchObject({
+      status: 'unknown', completedAgents: 1, agents: [{ agentId: 'current', result: null }],
+    })
+    expect((await call(`/api/workflows/session-runs/${session}`)).status).toBe(503)
+    expect(await fs.readFile(journal, 'utf8')).toBe(bytes)
+  })
+
+  it('does not let an unpaired empty marker retire a later matching start', async () => {
+    const run = 'wf_early-marker'
+    const { session } = await writeHistory(run, [
+      { type: 'result', key: firstKey, agentId: 'A' },
+      start(firstKey, 'A'), finish(firstKey, 'A'),
+      start(secondKey, 'B'), finish(secondKey, 'B'),
+    ])
+    const detail = await (await call(`/api/workflows/runs/${session}/${run}`)).json()
+    expect(detail.agents).toMatchObject([{ agentId: 'A', result: 'A' }, { agentId: 'B', result: 'B' }])
+  })
+
+  it('ignores blank identities and weaker receipts without losing explicit falsy values', async () => {
+    const run = 'wf_legacy-values'
+    const { session, transcript } = await writeHistory(run, [
+      { ...finish('one', 'A'), result: false }, finish('one', ''),
+      { ...finish('two', 'B'), result: 0 }, { type: 'result', key: 'two', agentId: 'other' },
+      { ...finish('three', 'C'), result: '' }, start('three', '  '),
+      finish('', 'no-key'), finish('  ', 'blank-key'),
+    ])
+    await fs.writeFile(transcript, '{"type":')
+    const detail = await (await call(`/api/workflows/runs/${session}/${run}`)).json()
+    expect(detail).toMatchObject({
+      status: 'unknown', completedAgents: 3,
+      agents: [{ agentId: 'A', result: false }, { agentId: 'B', result: 0 }, { agentId: 'C', result: '' }],
+    })
+    expect(await (await call('/api/workflows/runs')).json()).toMatchObject({
+      runs: [{ status: 'unknown', completedAgents: 3 }],
+    })
+  })
+
+  it('keeps legacy marker counts and id-only member state without claiming a value', async () => {
+    const run = 'wf_legacy-markers'
+    const { session, transcript, workers } = await writeHistory(run, [
+      { type: 'result', agentId: 'id-only' },
+      start(firstKey, 'A'), { type: 'result', key: firstKey, agentId: 'A' },
+      start(secondKey, 'B'), { type: 'result', key: secondKey, agentId: 'stale' },
+      { type: 'result', key: 42, agentId: 'malformed' },
+    ])
+    for (const [agentIndex, id] of ['id-only', 'A', 'B', 'malformed'].entries()) {
+      await fs.writeFile(path.join(workers, `agent-${id}.meta.json`), JSON.stringify({
+        workflow: { runId: run, agentIndex: agentIndex + 1, phaseIndex: 0 },
+      }))
+    }
+    const history = await (await call(`/api/workflows/session-runs/${session}`)).json()
+    expect(history.runs[0].agents).toMatchObject([
+      { agentId: 'id-only', state: 'done' }, { agentId: 'A', state: 'done' },
+      { agentId: 'B', state: 'progress' }, { agentId: 'malformed', state: 'start' },
+    ])
+    await fs.writeFile(transcript, '{"type":')
+    expect(await (await call('/api/workflows/runs')).json()).toMatchObject({
+      runs: [{ status: 'unknown', completedAgents: 1 }],
+    })
+    expect((await call(`/api/workflows/runs/${session}/${run}`)).status).toBe(503)
+  })
+
+  it('preserves the display order of mixed old receipts when the last one has no value', async () => {
+    const run = 'wf_legacy-order'
+    const { session } = await writeHistory(run, [
+      { type: 'result', key: 'first', agentId: 'A' },
+      finish('second', 'B'), { type: 'result', key: 'second', agentId: 'stale' },
+    ])
+    const detail = await (await call(`/api/workflows/runs/${session}/${run}`)).json()
+    expect(detail.agents).toMatchObject([{ agentId: 'A' }, { agentId: 'B', result: 'B' }])
+    expect(detail.agents[0]).not.toHaveProperty('result')
+  })
+
   it('uses the matching attempt when the superseded sidecar was touched later', async () => {
     const run = 'wf_sidecar-order'
     const { workers, session } = await writeHistory(run, currentRound)

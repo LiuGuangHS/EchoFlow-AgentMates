@@ -283,7 +283,7 @@ function validateMeta(
   return { meta }
 }
 
-function validateWorkflowName(value: unknown): string | undefined {
+export function validateWorkflowName(value: unknown): string | undefined {
   if (typeof value !== 'string' || value.trim() === '') {
     return 'meta.name must be a non-empty string'
   }

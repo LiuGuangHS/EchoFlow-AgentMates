@@ -24,7 +24,7 @@ type Props = {
   onKill?: () => void
   onPause?: () => void
   onSkipAgent?: (agentKey: string) => void
-  onRetryAgent?: (agentKey: string) => void
+  onRetryAgent?: (agentKey: string) => boolean
   onSave?: () => void
   /** `null` until the user presses Tab; then the destination they picked. */
   saveScope?: 'user' | 'project' | null
@@ -100,9 +100,8 @@ function activeAgentKey(
  * Live progress view for one dynamic workflow run.
  *
  * Three levels: the run (phases with totals), a phase (its agents), and one
- * agent (its prompt, model, and result). The whole thing is derived from the
- * task's `workflowProgress` rows — the runtime is the single source of truth
- * and this component holds no state beyond where the cursor is.
+ * agent (its prompt, model, and result). The runtime owns progress and results.
+ * The panel can acknowledge an interrupt request before progress changes.
  */
 export function WorkflowDetailDialog({
   workflow,
@@ -130,6 +129,8 @@ export function WorkflowDetailDialog({
   const [selectedPhase, setSelectedPhase] = useState<number | null>(null)
   // Only an explicit back or open changes the scope of a destructive shortcut.
   const [selection, setSelection] = useState<AgentSelection | 'unavailable' | null>(null)
+  // The member may leave the running filter before the acknowledgement renders.
+  const [interrupt, setInterrupt] = useState<{ label: string; sent: boolean } | null>(null)
   const [cursor, setCursor] = useState(0)
   const [filter, setFilter] = useState<AgentFilter>('all')
 
@@ -177,6 +178,7 @@ export function WorkflowDetailDialog({
     }
   }
   const canControlAgent = member && activeAgentKey(workflow, member) !== undefined
+  const canRequestInterrupt = canControlAgent && onRetryAgent !== undefined
   const stopRun = selection === null && workflow.status === 'running' ? onKill : undefined
 
   const rowCount =
@@ -207,6 +209,7 @@ export function WorkflowDetailDialog({
               : phases
           const target = rows[cursor]
           if (target) {
+            setInterrupt(null)
             setSelection(null)
             setSelectedPhase(target.index)
             setCursor(0)
@@ -215,6 +218,7 @@ export function WorkflowDetailDialog({
         }
         const target = visibleAgents[cursor]
         if (target) {
+          setInterrupt(null)
           setSelection({
             agent: target,
             controller: workflow.agentControllers?.get(agentKey(workflow.workflowRunId, target.index)),
@@ -224,6 +228,7 @@ export function WorkflowDetailDialog({
       }
       if (key === 'escape' || key === 'left') {
         event.preventDefault()
+        setInterrupt(null)
         setSelection(null)
         if (selectedAgent) {
           setCursor(visibleAgents.indexOf(selectedAgent))
@@ -240,6 +245,7 @@ export function WorkflowDetailDialog({
       }
       if (key === 'f' && activePhase !== null) {
         event.preventDefault()
+        setInterrupt(null)
         setFilter(prev => {
           const next = AGENT_FILTERS[(AGENT_FILTERS.indexOf(prev) + 1) % AGENT_FILTERS.length]
           return next ?? 'all'
@@ -256,12 +262,14 @@ export function WorkflowDetailDialog({
         } else if (member) {
           // The harness mutates the controller map between progress renders.
           const target = activeAgentKey(current, member)
-          if (!target) {
-            setSelection('unavailable')
-            return
+          if (key === 'r' && onRetryAgent) {
+            const sent = target !== undefined && onRetryAgent(target)
+            setInterrupt(previous => previous?.sent ? previous : { label: member.agent.label, sent })
+          } else if (key === 'x' && target) {
+            setInterrupt(null)
+            onSkipAgent?.(target)
           }
-          const action = key === 'x' ? onSkipAgent : onRetryAgent
-          action?.(target)
+          if (!target) setSelection('unavailable')
         } else if (key === 'x') {
           stopRun?.()
         }
@@ -368,6 +376,17 @@ export function WorkflowDetailDialog({
           )}
         </Box>
 
+        {interrupt ? (
+          <Text color={interrupt.sent ? undefined : 'warning'}>
+            {interrupt.sent
+              ? `Interrupt requested for ${interrupt.label}.`
+              : `Interrupt request not sent for ${interrupt.label}.`}
+          </Text>
+        ) : null}
+        {canRequestInterrupt || interrupt?.sent ? (
+          <Text dimColor>The script decides what happens next. A rerun is not guaranteed.</Text>
+        ) : null}
+
         {!activePhase && logs.length > 0 ? (
           <Box flexDirection="column" marginTop={1}>
             <Text dimColor>Log</Text>
@@ -393,8 +412,8 @@ export function WorkflowDetailDialog({
         ) : stopRun ? (
           <KeyboardShortcutHint shortcut="x" action="stop" />
         ) : null}
-        {canControlAgent && onRetryAgent ? (
-          <KeyboardShortcutHint shortcut="r" action="restart" />
+        {canRequestInterrupt ? (
+          <KeyboardShortcutHint shortcut="r" action="request an interrupt" />
         ) : null}
         {onSave ? (
           <KeyboardShortcutHint
@@ -438,6 +457,7 @@ function PhaseList({
             </Text>
             <Text dimColor>
               {`  ${totals.done}/${phase.agents.length} done`}
+              {totals.skipped > 0 ? `  ${totals.skipped} skipped` : ''}
               {totals.errors > 0 ? `  ${totals.errors} failed` : ''}
               {`  ·  ${formatTokens(totals.tokens)} tok`}
             </Text>
@@ -519,7 +539,7 @@ function AgentDetail({ agent }: { agent: WorkflowAgentEvent }): React.ReactNode 
       ) : null}
       {agent.error ? (
         <Box marginTop={1}>
-          <Text color="error">{agent.error}</Text>
+          <Text color={agentDisplayState(agent) === 'skipped' ? undefined : 'error'}>{agent.error}</Text>
         </Box>
       ) : null}
     </Box>
@@ -577,6 +597,17 @@ function groupProgress(events: readonly WorkflowProgressEvent[]): {
   }
 }
 
+function agentDisplayState(agent: WorkflowAgentEvent): WorkflowAgentEvent['state'] | 'skipped' {
+  // Run settlement also marks unfinished rows as skipped, without a member reason.
+  if (
+    agent.state === 'error' &&
+    agent.skipped === true &&
+    agent.error === 'skipped by user' &&
+    !agent.blocked
+  ) return 'skipped'
+  return agent.state
+}
+
 function applyFilter(
   agents: WorkflowAgentEvent[],
   filter: AgentFilter,
@@ -587,9 +618,8 @@ function applyFilter(
         agent => agent.state === 'start' || agent.state === 'progress',
       )
     case 'done':
-      return agents.filter(agent => agent.state === 'done')
     case 'error':
-      return agents.filter(agent => agent.state === 'error')
+      return agents.filter(agent => agentDisplayState(agent) === filter)
     default:
       return agents
   }
@@ -597,24 +627,30 @@ function applyFilter(
 
 function summarize(agents: WorkflowAgentEvent[]): {
   done: number
+  skipped: number
   errors: number
   tokens: number
 } {
   let done = 0
+  let skipped = 0
   let errors = 0
   let tokens = 0
   for (const agent of agents) {
-    if (agent.state === 'done') done++
-    if (agent.state === 'error') errors++
+    const state = agentDisplayState(agent)
+    if (state === 'done') done++
+    if (state === 'skipped') skipped++
+    if (state === 'error') errors++
     tokens += agent.tokens ?? 0
   }
-  return { done, errors, tokens }
+  return { done, skipped, errors, tokens }
 }
 
 function agentIcon(agent: WorkflowAgentEvent): string {
-  switch (agent.state) {
+  switch (agentDisplayState(agent)) {
     case 'done':
       return figures.tick
+    case 'skipped':
+      return figures.line
     case 'error':
       return figures.cross
     case 'progress':

@@ -1,3 +1,4 @@
+import type { PhoneWorkflowSave } from '../../../src/shared/phoneWorkspace'
 import { api } from './client'
 import type {
   ReconstructedWorkflowRun,
@@ -52,6 +53,10 @@ export const workflowsApi = {
 
   validate(script: string) {
     return api.post<WorkflowValidateResult>('/api/workflows/validate', { script })
+  },
+
+  saveRun(request: PhoneWorkflowSave) {
+    return api.post<{ ok: true; name: string }>('/api/workflows/save', request)
   },
 
   save(

@@ -6,6 +6,7 @@ import type { WorkflowSharedCounters } from '../../utils/workflows/harness.js'
 import type { WorkflowJournal, WorkflowJournalSnapshot } from '../../utils/workflows/journal.js'
 import {
   executeWorkflowScript,
+  type NestedWorkflowRunner,
   prepareWorkflowScript,
 } from '../../utils/workflows/runtime.js'
 import type {
@@ -39,8 +40,8 @@ export type NestedWorkflowDeps = {
  */
 export function createNestedWorkflowRunner(
   deps: NestedWorkflowDeps,
-): (nameOrRef: unknown, args: unknown, parent?: AbortController) => Promise<unknown> {
-  return async (nameOrRef, args, parent = deps.toolUseContext.abortController) => {
+): NestedWorkflowRunner {
+  return async (nameOrRef, args, parent = deps.toolUseContext.abortController, reportFailures) => {
     parent?.signal.throwIfAborted()
     const script = await resolveNestedScript(nameOrRef)
     parent?.signal.throwIfAborted()
@@ -72,6 +73,9 @@ export function createNestedWorkflowRunner(
       runNestedWorkflow: undefined,
     })
 
+    if (outcome.failures.length && !parent?.signal.aborted) {
+      reportFailures?.(prepared.meta.name, outcome.failures)
+    }
     if (outcome.error !== undefined) {
       throw new Error(`workflow(${prepared.meta.name}): ${outcome.error}`)
     }

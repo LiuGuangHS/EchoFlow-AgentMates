@@ -1,4 +1,6 @@
-import { stat } from 'fs/promises'
+import { lstat, stat } from 'fs/promises'
+import { type MobileExtensionScope, readMobilePlugins } from '../../server/services/mobileExtensions.js'
+import { isSameOrInsidePathForPlatform } from '../../server/services/windowsDrivePath.js'
 import type { LoadedPlugin } from '../../types/plugin.js'
 import { logForDebugging } from '../debug.js'
 import { loadAllPluginsCacheOnly } from '../plugins/pluginLoader.js'
@@ -9,13 +11,14 @@ import type { WorkflowDefinition } from './types.js'
  * Dynamic workflows shipped by enabled plugins.
  *
  * Names are namespaced `plugin:workflow` — two plugins can both ship a
- * `release-audit` and neither has to lose. Reads the plugin cache rather than
- * re-scanning: this runs on every `/` autocomplete.
+ * `release-audit` and neither has to lose. Phone sessions need the selected
+ * project's installed plugins, while desktop autocomplete uses its shared cache.
  */
-export async function loadPluginWorkflows(): Promise<WorkflowDefinition[]> {
+export async function loadPluginWorkflows(mobile?: MobileExtensionScope): Promise<WorkflowDefinition[]> {
   let plugins: LoadedPlugin[]
   try {
-    plugins = (await loadAllPluginsCacheOnly()).enabled
+    const state = mobile ? await readMobilePlugins(mobile) : await loadAllPluginsCacheOnly()
+    plugins = state?.enabled ?? []
   } catch (error) {
     logForDebugging(
       `loadPluginWorkflows: plugin cache unavailable: ${error instanceof Error ? error.message : String(error)}`,
@@ -31,7 +34,8 @@ export async function loadPluginWorkflows(): Promise<WorkflowDefinition[]> {
       ...(plugin.workflowsPaths ?? []),
     ]
     for (const path of paths) {
-      const info = await stat(path).catch(() => undefined)
+      if (mobile && !isSameOrInsidePathForPlatform(path, plugin.path)) continue
+      const info = await (mobile ? lstat(path) : stat(path)).catch(() => undefined)
       if (info?.isDirectory()) {
         found.push(...(await loadWorkflowsFromDir(path, 'plugin', plugin.manifest.name)))
       } else if (info?.isFile()) {

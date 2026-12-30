@@ -6,7 +6,7 @@
  * GET    /api/workflows/runs/:sessionId/:runId — one run: script, phases, agent results
  * GET    /api/workflows/session-runs/:sessionId — finished runs rebuilt from disk
  * POST   /api/workflows/validate               — parse + compile a script without running it
- * POST   /api/workflows/save                   — save a script as a /name command
+ * POST   /api/workflows/save                   — save a script or a verified phone run as a /name command
  * GET    /api/workflows/:name                  — one definition, including its script
  * DELETE /api/workflows/:name                  — delete a saved workflow (?scope=user|project)
  *
@@ -15,11 +15,14 @@
  * WebSocket and watches `task_progress` events for live phase/agent state.
  */
 
+import { isPhoneWorkflowSave, isPhoneWorkspaceRoute } from '../../shared/phoneWorkspace.js'
+import { isMobileSidecar } from '../../utils/desktopBundledCli.js'
 import { ApiError, errorResponse } from '../middleware/errorHandler.js'
 import {
   workflowService,
   type WorkflowSaveScope,
 } from '../services/workflowService.js'
+import { listSkillSlashCommands } from './skills.js'
 
 export async function handleWorkflowsApi(
   req: Request,
@@ -28,9 +31,16 @@ export async function handleWorkflowsApi(
 ): Promise<Response> {
   try {
     const method = req.method
+    const mobile = isMobileSidecar()
+    if (mobile && !isPhoneWorkspaceRoute(method, url.pathname)) {
+      throw ApiError.notFound('Unknown mobile workflows endpoint')
+    }
     const first = segments[2] ? decodeURIComponent(segments[2]) : undefined
 
     if (method === 'GET' && !first) {
+      if (mobile && url.searchParams.getAll('cwd').length > 1) {
+        throw ApiError.badRequest('Expected one mobile project cwd')
+      }
       const cwd = url.searchParams.get('cwd') ?? undefined
       const workflows = await workflowService.listDefinitions(cwd)
       return Response.json({ workflows })
@@ -73,6 +83,19 @@ export async function handleWorkflowsApi(
     }
 
     if (method === 'POST' && first === 'save') {
+      if (mobile) {
+        const body = await readJson<unknown>(req)
+        if (body && typeof body === 'object' && 'script' in body && !('sessionId' in body)) {
+          throw ApiError.notFound('Unknown mobile workflows endpoint')
+        }
+        if (url.search || !isPhoneWorkflowSave(body)) throw ApiError.badRequest('Invalid phone workflow save')
+        const { name } = await workflowService.saveMobileRun(
+          body,
+          listSkillSlashCommands,
+          AbortSignal.any([req.signal, AbortSignal.timeout(30_000)]),
+        )
+        return Response.json({ ok: true, name })
+      }
       const body = await readJson<{
         script?: string
         name?: unknown

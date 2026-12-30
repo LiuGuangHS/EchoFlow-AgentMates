@@ -498,15 +498,16 @@ const loadAllCommands = memoize(async (cwd: string): Promise<Command[]> => {
     getWorkflowCommands ? getWorkflowCommands(cwd) : Promise.resolve([]),
   ])
 
-  return [
+  const commands = [
     ...bundledSkills,
     ...builtinPluginSkills,
     ...skillDirCommands,
-    ...workflowCommands,
     ...pluginCommands,
     ...pluginSkills,
     ...COMMANDS(),
   ]
+  // Reserve command names and aliases before availability and headless filters run.
+  return [...commands, ...workflowCommands.filter(workflow => !findCommand(workflow.name, commands))]
 })
 
 /**
@@ -521,8 +522,9 @@ export async function getCommands(cwd: string): Promise<Command[]> {
   const dynamicSkills = getDynamicSkills()
 
   // Build base commands without dynamic skills
-  const baseCommands = allCommands.filter(
-    _ => meetsAvailabilityRequirement(_) && isCommandEnabled(_),
+  const baseCommands = allCommands.filter(command =>
+    meetsAvailabilityRequirement(command) && isCommandEnabled(command) &&
+    (command.kind !== 'workflow' || !findCommand(command.name, dynamicSkills)),
   )
 
   if (dynamicSkills.length === 0) {
