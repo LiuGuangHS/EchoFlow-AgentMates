@@ -5,6 +5,7 @@ import { extractAssistantOutputTargets, type AssistantOutputTarget } from '@/lib
 import { createAssistantMarkdownImageResolver, localPathFromMarkdownImageUrl } from '@/lib/markdownImages'
 import { isRootedLocalPath } from '@/lib/handlePreviewLink'
 import { toolResultImagesFor } from '@/lib/toolResultContent'
+import { indexActivityToolResults } from './activityGroupModel'
 import { extractImagePaths } from '@/components/chat/InlineImageGallery'
 import { parseImageGenerationResult } from '@/components/chat/ImageGenerationBlock'
 import { isImageGenerationToolName } from '@/components/chat/imageGenerationTools'
@@ -42,7 +43,7 @@ export function resolveConversationImages(messages: readonly UIMessage[], contex
 /** Uses the same parsers and file boundaries as the individual transcript renderers. */
 export function collectConversationImages(messages: readonly UIMessage[], context: Context, targets = assistantTargets(messages, context)): GalleryImage[] {
   const images: GalleryImage[] = []
-  const calls = new Map(messages.flatMap((message) => message.type === 'tool_use' ? [[message.toolUseId, message] as const] : []))
+  const { callsByResult } = indexActivityToolResults(messages)
   const resolveMarkdownImage = createAssistantMarkdownImageResolver(context)
   const resolveProseImage = (src: string) => isManagedGeneratedImagePath(src) ? null : resolveMarkdownImage(src)
   const add = (image: GalleryImage) => {
@@ -72,7 +73,7 @@ export function collectConversationImages(messages: readonly UIMessage[], contex
         add({ src, name: target.title, ...(path ? { path } : {}) })
       }
     } else if (message.type === 'tool_result') {
-      const call = calls.get(message.toolUseId)
+      const call = callsByResult.get(message)
       const toolImages = toolResultImagesFor({ toolName: call?.toolName ?? '', input: call?.input, content: message.content })
       for (const inline of toolImages.images) {
         const path = toolImages.originalPath && isRootedLocalPath(toolImages.originalPath) ? toolImages.originalPath : undefined

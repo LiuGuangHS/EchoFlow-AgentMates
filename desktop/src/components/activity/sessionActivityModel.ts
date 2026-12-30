@@ -12,8 +12,10 @@ import {
   isVisibleSessionBackgroundTask,
 } from '../../lib/backgroundTasks'
 import { toAgentIdRef } from '../../api/subagents'
+import { toolIssuerUuid } from '../../lib/trajectory/chatTarget'
 import { workflowMemberStatus, type WorkflowMemberStatus } from '../../stores/workflowStore'
 import type { WorkflowAgentEvent, WorkflowRun } from '../../types/workflow'
+import { indexActivityToolResults, toolResultForCall, type ToolResultMap } from '../chat/activityGroupModel'
 import type { DelegatedSessionRow } from '../sessionDelegation/sessionDelegationModel'
 
 export type ActivityStatus = TaskStatus | BackgroundAgentTask['status'] | TeamMember['status']
@@ -188,12 +190,26 @@ function isBadgeStatus(status: ActivityStatus): boolean {
   return BADGE_STATUSES.has(status)
 }
 
-function activityKey(task: Pick<BackgroundAgentTask, 'taskId' | 'toolUseId'>): string {
-  return task.toolUseId ?? task.taskId
-}
-
-function notificationKey(notification: Pick<AgentTaskNotification, 'taskId' | 'toolUseId'>): string {
-  return notification.toolUseId ?? notification.taskId
+// Runtime events have a task id but no issuing message UUID. Only use a
+// tool id to bridge them to the transcript when both sides are unambiguous.
+function createTaskActivityKey(
+  tasks: BackgroundAgentTask[],
+  notifications: AgentTaskNotification[],
+  reusedToolUseIds: ReadonlySet<string>,
+) {
+  const taskByTool = new Map<string, string | null>()
+  for (const { toolUseId, taskId } of [...tasks, ...notifications]) {
+    if (!toolUseId) continue
+    const existing = taskByTool.get(toolUseId)
+    taskByTool.set(toolUseId, existing === undefined || existing === taskId ? taskId : null)
+  }
+  return ({ taskId, toolUseId }: Pick<BackgroundAgentTask, 'taskId' | 'toolUseId'>): string => {
+    if (!toolUseId) return taskId
+    if (reusedToolUseIds.has(toolUseId) || taskByTool.get(toolUseId) === null) {
+      return JSON.stringify(['task', toolUseId, taskId])
+    }
+    return toolUseId
+  }
 }
 
 function isAgentLikeBackgroundTask(task: BackgroundAgentTask): boolean {
@@ -202,10 +218,6 @@ function isAgentLikeBackgroundTask(task: BackgroundAgentTask): boolean {
 
 function backgroundLabel(task: BackgroundAgentTask): string {
   return task.description || task.workflowName || task.taskId
-}
-
-function notificationLabel(notification: AgentTaskNotification): string {
-  return notification.taskId
 }
 
 function buildTaskRow(task: CLITask): ActivityRow {
@@ -353,17 +365,7 @@ function isDeletedStatus(input: Record<string, unknown>): boolean {
   return stringField(input, 'status') === 'deleted'
 }
 
-function collectToolResults(
-  messages: UIMessage[],
-): Map<string, Extract<UIMessage, { type: 'tool_result' }>> {
-  const resultsByToolUseId = new Map<string, Extract<UIMessage, { type: 'tool_result' }>>()
-  for (const message of messages) {
-    if (message.type === 'tool_result') {
-      resultsByToolUseId.set(message.toolUseId, message)
-    }
-  }
-  return resultsByToolUseId
-}
+type ToolCall = Extract<UIMessage, { type: 'tool_use' }>
 
 function keepSessionRunMessage(message: UIMessage): boolean {
   return !(
@@ -409,19 +411,17 @@ function teamLifecycleSucceeded(
 
 function projectMessagesToTaskScope(
   messages: UIMessage[],
+  resultMap: ToolResultMap,
   taskScope: 'run' | 'team' | 'team-session',
   teamTaskWindows: Array<{ startedAt: number; endedAt?: number }>,
 ): UIMessage[] {
   if (taskScope === 'run') return messages
 
-  const sharedTaskToolUseIds = new Set<string>()
-  const resultsByToolUseId = collectToolResults(messages)
+  const sharedTasks = new Set<ToolCall>()
   let transcriptTeamCursor = EMPTY_TEAM_LIFECYCLE_CURSOR
   for (const message of messages) {
     if (taskScope === 'team-session' && message.type === 'tool_use') {
-      const lifecycleSucceeded = teamLifecycleSucceeded(
-        resultsByToolUseId.get(message.toolUseId),
-      )
+      const lifecycleSucceeded = teamLifecycleSucceeded(toolResultForCall(message, resultMap))
       if (message.toolName === 'TeamCreate' && lifecycleSucceeded) {
         transcriptTeamCursor = updateTeamLifecycleCursor(
           true,
@@ -449,35 +449,26 @@ function projectMessagesToTaskScope(
         )
       )
     ) {
-      sharedTaskToolUseIds.add(message.toolUseId)
+      sharedTasks.add(message)
     }
   }
 
-  return messages.filter((message) => {
-    if (
-      message.type === 'tool_use' &&
-      (message.toolName === 'TaskCreate' || message.toolName === 'TaskUpdate')
-    ) {
-      return !sharedTaskToolUseIds.has(message.toolUseId)
-    }
-    return message.type !== 'tool_result' || !sharedTaskToolUseIds.has(message.toolUseId)
-  })
+  return messages.filter(message => message.type !== 'tool_use' || !sharedTasks.has(message))
 }
 
 /**
  * TaskUpdate 的 deleted 是删除动作而非状态，删除可能发生在创建它的那一轮之后，
  * 所以要跨轮次收集，避免已删任务留在历史统计里。
  */
-function collectDeletedTaskIds(messages: UIMessage[]): Set<string> {
+function collectDeletedTaskIds(messages: UIMessage[], resultMap: ToolResultMap): Set<string> {
   const deletedTaskIds = new Set<string>()
-  const resultsByToolUseId = collectToolResults(messages)
 
   for (const message of messages) {
     if (message.type !== 'tool_use' || message.toolName !== 'TaskUpdate') continue
 
     const input = isRecordValue(message.input) ? message.input : {}
     if (!isDeletedStatus(input)) continue
-    if (!isSuccessfulTaskUpdate(input, resultsByToolUseId.get(message.toolUseId))) continue
+    if (!isSuccessfulTaskUpdate(input, toolResultForCall(message, resultMap))) continue
 
     const taskId = taskIdFromInput(input)
     if (taskId) deletedTaskIds.add(taskId)
@@ -543,9 +534,9 @@ function buildTeamRow(member: TeamMember): ActivityRow {
   }
 }
 
-function buildBackgroundRow(task: BackgroundAgentTask, section: ActivitySectionId): ActivityRow {
+function buildBackgroundRow(task: BackgroundAgentTask, section: ActivitySectionId, id: string): ActivityRow {
   return {
-    id: activityKey(task),
+    id,
     section,
     label: backgroundLabel(task),
     status: task.status,
@@ -560,22 +551,6 @@ function buildBackgroundRow(task: BackgroundAgentTask, section: ActivitySectionI
     usage: task.usage,
     updatedAt: task.updatedAt,
     openable: Boolean(task.toolUseId),
-  }
-}
-
-function buildNotificationRow(notification: AgentTaskNotification): ActivityRow {
-  return {
-    id: notificationKey(notification),
-    section: 'subagents',
-    label: notificationLabel(notification),
-    status: notification.status,
-    summary: notification.summary,
-    toolUseId: notification.toolUseId,
-    taskId: notification.taskId,
-    outputFile: notification.outputFile,
-    usage: notification.usage,
-    updatedAt: notification.timestamp,
-    openable: Boolean(notification.toolUseId),
   }
 }
 
@@ -716,24 +691,15 @@ function teamSpawnIdentity(
 
 function buildAgentRowsFromMessages(
   messages: UIMessage[],
+  { resultMap, callsByResult, reusedToolUseIds }: ReturnType<typeof indexActivityToolResults>,
   teamTaskWindows: Array<{ startedAt: number; endedAt?: number }>,
 ): ActivityRow[] {
-  const resultsByToolUseId = new Map<string, Extract<UIMessage, { type: 'tool_result' }>>()
-  const toolCallsByToolUseId = new Map<string, Extract<UIMessage, { type: 'tool_use' }>>()
-  for (const message of messages) {
-    if (message.type === 'tool_result') {
-      resultsByToolUseId.set(message.toolUseId, message)
-    } else if (message.type === 'tool_use') {
-      toolCallsByToolUseId.set(message.toolUseId, message)
-    }
-  }
-
   const rows: ActivityRow[] = []
   let activeTeamName: string | undefined
   let transcriptTeamCursor = EMPTY_TEAM_LIFECYCLE_CURSOR
   for (const message of messages) {
     if (message.type === 'tool_result') {
-      const toolCall = toolCallsByToolUseId.get(message.toolUseId)
+      const toolCall = callsByResult.get(message)
       if (toolCall) {
         const updatedTeamName = updatedActiveTeamName(toolCall, message)
         if (updatedTeamName !== undefined) activeTeamName = updatedTeamName ?? undefined
@@ -742,7 +708,7 @@ function buildAgentRowsFromMessages(
     }
     if (message.type !== 'tool_use') continue
 
-    const result = resultsByToolUseId.get(message.toolUseId)
+    const result = toolResultForCall(message, resultMap)
     const lifecycleSucceeded = teamLifecycleSucceeded(result)
     if (message.toolName === 'TeamCreate' && lifecycleSucceeded) {
       transcriptTeamCursor = updateTeamLifecycleCursor(true, message.timestamp)
@@ -766,9 +732,13 @@ function buildAgentRowsFromMessages(
     // complete, treating an unknown owner as direct makes Team members flash
     // through the main session's SubAgents section.
     if (message.isPending && !teamIdentity) continue
+    const reused = reusedToolUseIds.has(message.toolUseId)
+    const id = reused
+      ? JSON.stringify(['call', message.toolUseId, message.parentToolUseId, toolIssuerUuid(message), message.id])
+      : message.toolUseId
     if (teamIdentity) {
       rows.push({
-        id: message.toolUseId,
+        id,
         section: 'team',
         label: teamIdentity.memberName,
         status: message.status === 'stopped'
@@ -789,7 +759,7 @@ function buildAgentRowsFromMessages(
       continue
     }
     rows.push({
-      id: message.toolUseId,
+      id,
       section: 'subagents',
       label: agentToolLabel(message),
       status: message.status === 'stopped'
@@ -803,7 +773,8 @@ function buildAgentRowsFromMessages(
       toolUseId: message.toolUseId,
       taskType: 'local_agent',
       updatedAt: result?.timestamp ?? message.timestamp,
-      openable: true,
+      // The by-tool endpoint cannot address a particular issuing message.
+      openable: !reused,
     })
   }
 
@@ -812,7 +783,7 @@ function buildAgentRowsFromMessages(
 
 function buildTaskRowsFromTaskTools(
   messages: UIMessage[],
-  resultsByToolUseId = collectToolResults(messages),
+  resultMap: ToolResultMap,
 ): BuiltTaskRows {
 
   const rowsByTaskId = new Map<string, ActivityRow>()
@@ -823,7 +794,7 @@ function buildTaskRowsFromTaskTools(
     if (message.type !== 'tool_use') continue
 
     if (message.toolName === 'TaskCreate') {
-      const toolResult = resultsByToolUseId.get(message.toolUseId)
+      const toolResult = toolResultForCall(message, resultMap)
       // 被中断取消或被 TaskCreated hook 拦下的 TaskCreate 没有建出任务，不能按调用序号补一行
       if (toolResult?.isError) continue
       const input = isRecordValue(message.input) ? message.input : {}
@@ -841,7 +812,7 @@ function buildTaskRowsFromTaskTools(
       if (!taskId) continue
       // TaskUpdate reports benign failures such as "Task not found" with
       // isError=false, so only its positive result is authoritative.
-      if (!isSuccessfulTaskUpdate(input, resultsByToolUseId.get(message.toolUseId))) continue
+      if (!isSuccessfulTaskUpdate(input, toolResultForCall(message, resultMap))) continue
 
       // deleted 不是一种任务状态：CLI 侧 TaskUpdateTool 会真的删掉任务文件
       if (isDeletedStatus(input)) {
@@ -878,7 +849,7 @@ function buildTaskRowsFromTaskTools(
 
 function buildTaskRowsFromTurnMessages(
   messages: UIMessage[],
-  resultsByToolUseId = collectToolResults(messages),
+  resultMap: ToolResultMap,
 ): BuiltTaskRows {
   let latestSummary: Extract<UIMessage, { type: 'task_summary' }> | undefined
   let latestTodoWrite: Extract<UIMessage, { type: 'tool_use' }> | undefined
@@ -895,7 +866,7 @@ function buildTaskRowsFromTurnMessages(
       latestTaskToolIndex = index
     } else if (message.type === 'tool_use' && message.toolName === 'TaskUpdate') {
       const input = isRecordValue(message.input) ? message.input : {}
-      if (isSuccessfulTaskUpdate(input, resultsByToolUseId.get(message.toolUseId))) {
+      if (isSuccessfulTaskUpdate(input, toolResultForCall(message, resultMap))) {
         latestTaskToolIndex = index
       }
     }
@@ -916,7 +887,7 @@ function buildTaskRowsFromTurnMessages(
     }
   }
 
-  return buildTaskRowsFromTaskTools(messages, resultsByToolUseId)
+  return buildTaskRowsFromTaskTools(messages, resultMap)
 }
 
 function mergeTaskRowsById(
@@ -974,13 +945,13 @@ function buildHistoricalTasksRow(groups: TaskTurnRows[]): ActivityRow | null {
 
 function buildTaskRowsFromMessages(
   runMessages: UIMessage[],
+  resultMap: ToolResultMap,
   liveTasks: CLITask[],
   taskScope: 'run' | 'team' | 'team-session',
   teamTaskWindows: Array<{ startedAt: number; endedAt?: number }>,
 ): ActivityRow[] {
-  const taskMessages = projectMessagesToTaskScope(runMessages, taskScope, teamTaskWindows)
-  const deletedTaskIds = collectDeletedTaskIds(taskMessages)
-  const resultsByToolUseId = collectToolResults(taskMessages)
+  const taskMessages = projectMessagesToTaskScope(runMessages, resultMap, taskScope, teamTaskWindows)
+  const deletedTaskIds = collectDeletedTaskIds(taskMessages, resultMap)
   const isSessionTaskRow = (row: ActivityRow) => row.taskId
     ? !deletedTaskIds.has(row.taskId)
     : true
@@ -988,7 +959,7 @@ function buildTaskRowsFromMessages(
   const liveRows = liveTasks.map(buildTaskRow).filter(isSessionTaskRow)
   const taskTurnRows = splitMessagesIntoTurns(taskMessages)
     .map((turn) => {
-      const builtRows = buildTaskRowsFromTurnMessages(turn.messages, resultsByToolUseId)
+      const builtRows = buildTaskRowsFromTurnMessages(turn.messages, resultMap)
       return {
         turn,
         rows: builtRows.rows.filter(isSessionTaskRow),
@@ -1043,13 +1014,11 @@ function mergeSubagentRow(existing: ActivityRow | undefined, row: ActivityRow): 
   }
 }
 
-function mergeNotificationRow(existing: ActivityRow | undefined, notification: AgentTaskNotification): ActivityRow {
-  const notificationRow = buildNotificationRow(notification)
-
+function mergeNotificationRow(existing: ActivityRow | undefined, notification: AgentTaskNotification, id: string): ActivityRow {
   return {
     ...existing,
-    id: notificationRow.id,
-    section: notificationRow.section,
+    id,
+    section: 'subagents',
     label: existing?.label || notification.taskId,
     status: notification.status,
     description: existing?.description,
@@ -1217,8 +1186,10 @@ export function buildSessionActivityModel(input: BuildSessionActivityModelInput)
   let badgeCount = 0
   const includeTeamActivity = input.includeTeamActivity !== false
   const runMessages = projectMessagesToRun(input.messages ?? [], input.runScope ?? 'session')
+  const toolResults = indexActivityToolResults(runMessages)
   const runTaskRows = buildTaskRowsFromMessages(
     runMessages,
+    toolResults.resultMap,
     input.tasks,
     input.taskScope ?? 'run',
     input.teamTaskWindows ?? [],
@@ -1252,6 +1223,10 @@ export function buildSessionActivityModel(input: BuildSessionActivityModelInput)
   }
 
   const subagentRowsByKey = new Map<string, ActivityRow>()
+  const notifications = input.runScope === 'agent'
+    ? input.agentNotifications
+    : input.agentNotifications.filter(notification => !notification.ownerAgentId)
+  const activityKey = createTaskActivityKey(input.backgroundTasks, notifications, toolResults.reusedToolUseIds)
   const subagentKeyByTaskId = new Map<string, string>()
   const outputRowsByKey = new Map<string, ActivityRow>()
   const dismissedBackgroundTaskKeys = input.dismissedBackgroundTaskKeys ?? new Set<string>()
@@ -1266,7 +1241,7 @@ export function buildSessionActivityModel(input: BuildSessionActivityModelInput)
     ]).filter((name): name is string => Boolean(name)),
   )
   const teamLaunchRowsByMember = new Map<string, ActivityRow>()
-  for (const row of buildAgentRowsFromMessages(runMessages, input.teamTaskWindows ?? [])) {
+  for (const row of buildAgentRowsFromMessages(runMessages, toolResults, input.teamTaskWindows ?? [])) {
     if (row.section === 'team') {
       if (!includeTeamActivity) continue
       if (row.teamMemberName && knownTeamMemberNames.has(row.teamMemberName)) continue
@@ -1303,7 +1278,7 @@ export function buildSessionActivityModel(input: BuildSessionActivityModelInput)
 
     const key = activityKey(task)
     const sectionId: ActivitySectionId = isAgentLikeBackgroundTask(task) ? 'subagents' : 'backgroundTasks'
-    const row = buildBackgroundRow(task, sectionId)
+    const row = buildBackgroundRow(task, sectionId, key)
     visibleBackgroundTaskIds.add(task.taskId)
 
     if (sectionId === 'subagents') {
@@ -1318,10 +1293,10 @@ export function buildSessionActivityModel(input: BuildSessionActivityModelInput)
     }
   }
 
-  for (const notification of input.agentNotifications) {
+  for (const notification of notifications) {
     if (hiddenChildTaskIds.has(notification.taskId)) continue
 
-    const key = notificationKey(notification)
+    const key = activityKey(notification)
     if (
       dismissedNotificationKeys.has(key) ||
       (!visibleBackgroundTaskIds.has(notification.taskId) && dismissedNotificationTaskIds.has(notification.taskId))
@@ -1339,6 +1314,7 @@ export function buildSessionActivityModel(input: BuildSessionActivityModelInput)
     const mergedRow = mergeNotificationRow(
       subagentRowsByKey.get(existingKey),
       notification,
+      key,
     )
 
     if (existingKey && existingKey !== key) {

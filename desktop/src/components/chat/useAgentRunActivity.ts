@@ -3,13 +3,15 @@ import { subagentsApi } from '../../api/subagents'
 import { mapHistoryMessagesToUiMessages } from '../../stores/chatStore'
 import type { MessageEntry } from '../../types/session'
 import type { UIMessage } from '../../types/chat'
+import { indexActivityToolResults, type ToolResultMap } from './activityGroupModel'
 
 type ToolCall = Extract<UIMessage, { type: 'tool_use' }>
 type ToolResult = Extract<UIMessage, { type: 'tool_result' }>
 
 export type AgentRunActivity = {
   toolCalls: ToolCall[]
-  resultMap: Map<string, ToolResult>
+  resultMap: ToolResultMap
+  unmatchedResults: ToolResult[]
   childToolCallsByParent: Map<string, ToolCall[]>
   /** The inline stream was cut down to head + tail; the full run lives on its own page. */
   truncated: boolean
@@ -110,29 +112,35 @@ function truncateActivityMessages(messages: MessageEntry[]): {
 }
 
 function buildActivity(messages: MessageEntry[], truncated: boolean): AgentRunActivity {
-  const uiMessages = mapHistoryMessagesToUiMessages(messages, {
-    includeTeammateMessages: true,
-  })
+  const options = { includeTeammateMessages: true }
+  const head = truncated && messages.length === TRUNCATE_THRESHOLD
+    ? mapHistoryMessagesToUiMessages(messages.slice(0, TRUNCATE_HEAD), options)
+    : undefined
+  const tail = mapHistoryMessagesToUiMessages(head ? messages.slice(TRUNCATE_HEAD) : messages, options)
+  const uiMessages = head ? head.concat(tail) : tail
   const toolCalls: ToolCall[] = []
-  const resultMap = new Map<string, ToolResult>()
+  const beforeGap = head && new Set(head)
+  const { resultMap, callsByResult, uniqueCalls } = indexActivityToolResults(uiMessages, beforeGap)
+  const unmatchedResults: ToolResult[] = []
   const childToolCallsByParent = new Map<string, ToolCall[]>()
 
   for (const message of uiMessages) {
     if (message.type === 'tool_result') {
-      resultMap.set(message.toolUseId, message)
+      if (!callsByResult.has(message)) unmatchedResults.push(message)
       continue
     }
     if (message.type !== 'tool_use') continue
-    if (message.parentToolUseId) {
-      const siblings = childToolCallsByParent.get(message.parentToolUseId)
+    const parent = message.parentToolUseId && uniqueCalls.get(message.parentToolUseId)
+    if (parent && parent !== message && beforeGap?.has(parent) === beforeGap?.has(message)) {
+      const siblings = childToolCallsByParent.get(parent.toolUseId)
       if (siblings) siblings.push(message)
-      else childToolCallsByParent.set(message.parentToolUseId, [message])
+      else childToolCallsByParent.set(parent.toolUseId, [message])
       continue
     }
     toolCalls.push(message)
   }
 
-  return { toolCalls, resultMap, childToolCallsByParent, truncated }
+  return { toolCalls, resultMap, unmatchedResults, childToolCallsByParent, truncated }
 }
 
 async function loadActivity(

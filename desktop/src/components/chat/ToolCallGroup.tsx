@@ -11,7 +11,7 @@ import {
   Settings,
 } from 'lucide-react'
 import { ToolCallBlock, formatDuration, type ToolCallChrome } from './ToolCallBlock'
-import { extractTextContent as toolResultText } from './ToolResultBlock'
+import { ToolResultBlock, extractTextContent as toolResultText } from './ToolResultBlock'
 import { ActivityGroup, ActivityToolRow, revealedToolCall, ToolActivityStatus, ToolSummaryButton, ToolTimeline } from './ActivityGroup'
 import { ThinkingBlock } from './ThinkingBlock'
 import {
@@ -728,7 +728,7 @@ function AgentCallCard({
   const recentToolCalls = status === 'running' || status === 'done' ? childToolCalls.slice(-2) : []
   const description = typeof input.description === 'string' ? input.description : ''
   const openRunTitle = description.trim() || 'Agent'
-  const canOpenRun = showOpenRun && !!sessionId && !!toolCall.toolUseId
+  const canOpenRun = showOpenRun && activityTarget !== null && !!sessionId && !!toolCall.toolUseId
 
   const subagentType = typeof input.subagent_type === 'string' && input.subagent_type.trim()
     ? input.subagent_type.trim()
@@ -894,7 +894,7 @@ function AgentCallCard({
                 {t('agentActivity.retry')}
               </Button>
             </div>
-          ) : lazyActivity && lazyActivity.toolCalls.length > 0 ? (
+          ) : lazyActivity && (lazyActivity.toolCalls.length > 0 || lazyActivity.unmatchedResults.length > 0) ? (
             <div data-testid="agent-call-activity">
               <ToolTimeline>
                 {lazyActivity.toolCalls.map((childToolCall) => (
@@ -909,6 +909,14 @@ function AgentCallCard({
                   />
                 ))}
               </ToolTimeline>
+              {lazyActivity.unmatchedResults.map(receipt => (
+                <ToolResultBlock
+                  key={receipt.id}
+                  content={receipt.content}
+                  isError={receipt.isError}
+                  disclosureKey={disclosureKeyFor(disclosureKey, 'tool_result', receipt.id, receipt.toolUseId)}
+                />
+              ))}
               {lazyActivity.truncated && (
                 <div className="py-1 pl-[30px] text-[12px] text-[var(--color-text-tertiary)]">
                   {t('agentActivity.truncated')}

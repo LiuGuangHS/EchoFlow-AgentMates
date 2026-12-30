@@ -98,6 +98,136 @@ const agentMessages: UIMessage[] = [
 ]
 
 describe('buildSessionActivityModel', () => {
+  const emptyActivity = {
+    sessionId: 'session-1', tasks: [], completedAndDismissed: false, backgroundTasks: [], agentNotifications: [],
+  }
+
+  it('keeps Agent rows, timestamps and errors on their issuing messages across turns', () => {
+    const call = { type: 'tool_use', toolName: 'Agent', toolUseId: 'shared', timestamp: 1 } as const
+    const result = { type: 'tool_result', toolUseId: 'shared' } as const
+    const model = buildSessionActivityModel({
+      ...emptyActivity,
+      messages: [
+        { ...call, id: 'a-block-1', input: { description: 'First' } },
+        { id: 'next', type: 'user_text', content: 'Next', timestamp: 2 },
+        { ...call, id: 'local', transcriptMessageId: 'b', input: { description: 'Second' }, timestamp: 3 },
+        { ...result, id: 'rb', sourceToolAssistantUUID: 'b', content: 'Error B', isError: true, timestamp: 4 },
+        { ...result, id: 'ra', sourceToolAssistantUUID: 'a', content: 'Done A', isError: false, timestamp: 5 },
+      ],
+    })
+
+    const rows = model.sections.subagents.rows
+    expect(rows.map(row => [row.label, row.status, row.summary, row.updatedAt])).toEqual([
+      ['First', 'completed', 'Done A', 5],
+      ['Second', 'failed', 'Error B', 4],
+    ])
+    expect(new Set(rows.map(row => row.id)).size).toBe(2)
+    expect(model.badgeCount).toBe(1)
+  })
+
+  it('does not apply an ambiguous result or notification to either Agent launch', () => {
+    const call = { type: 'tool_use', toolName: 'Agent', toolUseId: 'shared', timestamp: 1 } as const
+    const model = buildSessionActivityModel({
+      ...emptyActivity,
+      messages: [
+        { ...call, id: 'a', input: { description: 'First' } },
+        { ...call, id: 'b', input: { description: 'Second' } },
+        { id: 'result', type: 'tool_result', toolUseId: 'shared', content: 'Unsourced', isError: true, timestamp: 2 },
+      ],
+      agentNotifications: [notification({ toolUseId: 'shared', usage: { totalTokens: 71 }, outputFile: '/tmp/other' })],
+    })
+
+    expect(model.sections.subagents.rows.map(row => [row.label, row.status, row.summary, row.usage])).toEqual([
+      ['First', 'running', undefined, undefined],
+      ['Second', 'running', undefined, undefined],
+    ])
+    expect(model.sections.output.rows.map(row => row.label)).toEqual(['/tmp/other'])
+  })
+
+  it('keeps distinct issuers even when a restored launch and a live row share their display id', () => {
+    const call = { id: 'shared', type: 'tool_use', toolName: 'Agent', toolUseId: 'shared', timestamp: 1 } as const
+    const model = buildSessionActivityModel({
+      ...emptyActivity,
+      messages: [
+        { ...call, transcriptMessageId: 'a', input: { description: 'First' } },
+        { ...call, transcriptMessageId: 'b', input: { description: 'Second' } },
+      ],
+    })
+    expect(model.sections.subagents.rows.map(row => row.label)).toEqual(['First', 'Second'])
+    expect(model.sections.subagents.rows.every(row => !row.openable)).toBe(true)
+  })
+
+  it('does not use a child-owned notification to settle a root Agent with the same tool id', () => {
+    const model = buildMainSessionActivityModel({
+      ...emptyActivity,
+      messages: [agentMessages[0]!],
+      agentNotifications: [notification({
+        toolUseId: 'agent-tool-1', ownerAgentId: 'child', usage: { totalTokens: 17 }, outputFile: '/tmp/child',
+      })],
+    })
+    const [agent] = model.sections.subagents.rows
+    expect(agent?.status).toBe('running')
+    expect(agent?.usage).toBeUndefined()
+    expect(model.sections.output.rows).toEqual([])
+  })
+
+  it('keeps background usage and terminal notifications with the matching task when a tool id repeats', () => {
+    const model = buildSessionActivityModel({
+      ...emptyActivity,
+      backgroundTasks: [
+        background({ taskId: 'first', description: 'First', usage: { totalTokens: 11 }, outputFile: '/tmp/a' }),
+        background({ taskId: 'second', description: 'Second', usage: { totalTokens: 22 }, outputFile: '/tmp/b' }),
+      ],
+      agentNotifications: [
+        notification({ taskId: 'second', status: 'failed', usage: { totalTokens: 23 } }),
+        notification({ taskId: 'first' }),
+      ],
+    })
+
+    expect(model.sections.subagents.rows.map(row => [row.taskId, row.label, row.status, row.usage?.totalTokens])).toEqual([
+      ['first', 'First', 'completed', 11],
+      ['second', 'Second', 'failed', 23],
+    ])
+    expect(model.sections.output.rows.map(row => row.label)).toEqual(['/tmp/a', '/tmp/b'])
+    expect(model.badgeCount).toBe(1)
+  })
+
+  it('applies TaskUpdate only to its own outstanding call within each parent', () => {
+    const update = { type: 'tool_use', toolUseId: 'update', toolName: 'TaskUpdate', timestamp: 1 } as const
+    const model = buildSessionActivityModel({
+      ...emptyActivity,
+      runScope: 'agent',
+      tasks: [task({ id: '1', subject: 'Keep' }), task({ id: '2', subject: 'Finish' })],
+      messages: [
+        { ...update, id: 'a', parentToolUseId: 'p1', input: { taskId: '1', status: 'deleted' } },
+        { ...update, id: 'b', parentToolUseId: 'p2', input: { taskId: '2', status: 'completed' } },
+        { ...successfulTaskUpdateResult('update', '2', 3), id: 'rb', parentToolUseId: 'p2' },
+        { ...successfulTaskUpdateResult('update', '1', 4), id: 'ra', parentToolUseId: 'p3' },
+      ],
+    })
+
+    expect(model.sections.tasks.rows.map(row => [row.taskId, row.status])).toEqual([
+      ['2', 'completed'], ['1', 'pending'],
+    ])
+  })
+
+  it('excludes only the shared Team task when a later run-local TaskCreate reuses its tool id', () => {
+    const create = { type: 'tool_use', toolName: 'TaskCreate', toolUseId: 'create' } as const
+    const result = { type: 'tool_result', toolUseId: 'create', isError: false } as const
+    const model = buildMainSessionActivityModel({
+      ...emptyActivity,
+      teamTaskWindows: [{ startedAt: 1, endedAt: 3 }],
+      messages: [
+        { ...create, id: 'team', input: { subject: 'Shared' }, timestamp: 1 },
+        { ...result, id: 'rt', content: 'Task #3 created successfully: Shared', timestamp: 2 },
+        { ...create, id: 'lead', input: { subject: 'Private' }, timestamp: 4 },
+        { ...result, id: 'rl', content: 'Task #9 created successfully: Private', timestamp: 5 },
+      ],
+    })
+
+    expect(model.sections.tasks.rows.map(row => [row.taskId, row.label])).toEqual([['9', 'Private']])
+  })
+
   it('reports no visible activity for an empty model', () => {
     const model = buildSessionActivityModel({
       sessionId: 'session-1',

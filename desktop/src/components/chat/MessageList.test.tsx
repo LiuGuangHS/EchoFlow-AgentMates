@@ -4150,6 +4150,28 @@ describe('MessageList nested tool calls', () => {
     }
   })
 
+  it('keeps children and unmatched results visible once when the parent id is reused', () => {
+    const parent = {
+      id: 'worker-a', type: 'tool_use', toolName: 'Agent', toolUseId: 'agent-1',
+      input: {}, timestamp: 1,
+    } as const
+    const child = {
+      id: 'child', type: 'tool_use', toolName: 'Read', toolUseId: 'read',
+      input: { file_path: 'visible.txt' }, parentToolUseId: 'agent-1', timestamp: 3,
+    } as const
+    const receipt = {
+      id: 'output', type: 'tool_result', toolUseId: 'read', content: 'child receipt',
+      parentToolUseId: 'agent-1', isError: false, timestamp: 4,
+    } as const
+    const orphan = { ...receipt, id: 'missing', toolUseId: 'unmatched' }
+    const model = buildRenderModel([parent, { ...parent, id: 'worker-b', timestamp: 2 }, child, receipt, orphan])
+    expect(model.childToolCallsByParent.has('agent-1')).toBe(false)
+    const tools = model.renderItems.flatMap(item => item.kind === 'tool_group' ? item.toolCalls : [])
+    expect(tools.filter(tool => tool.id === 'child')).toEqual([child])
+    expect(model.toolResultMap.get('read')).toBe(receipt)
+    expect(model.renderItems.flatMap(item => item.kind === 'message' ? [item.message] : [])).toEqual([orphan])
+  })
+
   it('does not render parented orphan tool results as root session messages', () => {
     const messages: UIMessage[] = [
       {
@@ -12025,6 +12047,30 @@ describe('MessageList agent card activity', () => {
     })
     expect(await screen.findByTestId('agent-call-activity')).toBeTruthy()
     expect(screen.getByText('alpha.txt')).toBeTruthy()
+  })
+
+  it('shows an unmatched receipt even when a fetched activity has no tool calls', async () => {
+    vi.spyOn(subagentsApi, 'getRunByTool').mockResolvedValue(runWithActivity([CHILD_ACTIVITY[1]!]))
+    renderDispatchedAgent()
+    openAgentCard()
+    expect(await screen.findByText('alpha body')).toBeTruthy()
+    expect(screen.getAllByText('alpha body')).toHaveLength(1)
+  })
+
+  it('does not fetch or open a run by a reused Agent id', async () => {
+    const getRun = vi.spyOn(subagentsApi, 'getRunByTool').mockResolvedValue(runWithActivity(CHILD_ACTIVITY))
+    const messages: UIMessage[] = ['alpha', 'beta'].map((description, index) => ({
+      id: description, type: 'tool_use', toolName: 'Agent', toolUseId: AGENT_TOOL_USE_ID,
+      input: { description }, timestamp: index + 1,
+    }))
+    useChatStore.setState({ sessions: { [ACTIVE_TAB]: makeSessionState({ messages }) } })
+    render(<MessageList sessionId={ACTIVE_TAB} />)
+    fireEvent.click(screen.getByRole('button', { name: /dispatched 2 agents/i }))
+    for (const expand of screen.getAllByRole('button', { name: /Expand agent/ })) {
+      fireEvent.click(expand)
+    }
+    expect(getRun).not.toHaveBeenCalled()
+    expect(screen.queryByRole('button', { name: /Open run/ })).toBeNull()
   })
 
   it('renders the live child stream instead of fetching when the card already has one', async () => {

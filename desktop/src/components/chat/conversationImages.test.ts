@@ -8,16 +8,58 @@ const user = (attachments: Extract<UIMessage, { type: 'user_text' }>['attachment
   id: 'user', type: 'user_text', content: 'Look at these', timestamp: 1, attachments,
 })
 const assistant = (content: string): UIMessage => ({ id: 'assistant', type: 'assistant_text', content, timestamp: 2 })
-const call = (toolUseId: string, toolName: string, input: unknown = {}): UIMessage => ({
+const call = (toolUseId: string, toolName: string, input: unknown = {}): Extract<UIMessage, { type: 'tool_use' }> => ({
   id: `${toolUseId}-call`, type: 'tool_use', toolUseId, toolName, input, timestamp: 3,
 })
-const result = (toolUseId: string, content: unknown, isError = false): UIMessage => ({
+const result = (toolUseId: string, content: unknown, isError = false): Extract<UIMessage, { type: 'tool_result' }> => ({
   id: `${toolUseId}-result`, type: 'tool_result', toolUseId, content, isError, timestamp: 4,
 })
 const inline = { mediaType: 'image/png' as const, data: btoa('tool screenshot') }
 const block = { type: 'image', source: { type: 'base64', media_type: inline.mediaType, data: inline.data } }
 
 describe('collectConversationImages', () => {
+  it('resolves reversed Read snapshots against the issuing block or live message', () => {
+    const second = { ...block, source: { ...block.source, data: btoa('second snapshot') } }
+    const images = collectConversationImages([
+      { ...call('read', 'Read', { file_path: '/tmp/first.png' }), id: 'first-block-2' },
+      { ...call('read', 'Read', { file_path: '/tmp/second.png' }), id: 'local', transcriptMessageId: 'second' },
+      { ...result('read', [second]), id: 'receipt-b', sourceToolAssistantUUID: 'second' },
+      { ...result('read', [block]), id: 'receipt-a', sourceToolAssistantUUID: 'first' },
+    ], context)
+
+    expect(images.map(image => [image.path, image.inline?.data])).toEqual([
+      ['/tmp/second.png', second.source.data],
+      ['/tmp/first.png', inline.data],
+    ])
+  })
+
+  it('keeps unowned pixels visible without borrowing a Read path from another execution', () => {
+    const read = { ...call('read', 'Read', { file_path: '/tmp/a.png' }), id: 'a-block-0' }
+    const receipt = result('read', [block])
+    const cases: UIMessage[][] = [
+      [read, { ...read, id: 'b-block-0' }, receipt],
+      [read, { ...read, id: 'a-block-1' }, { ...receipt, sourceToolAssistantUUID: 'a' }],
+      [read, { ...receipt, sourceToolAssistantUUID: 'unloaded' }],
+      [read, { ...receipt, parentToolUseId: 'other' }],
+      [read, { ...receipt, originalToolUseId: 'other' }],
+      [receipt, read],
+    ]
+    for (const messages of cases) {
+      expect(collectConversationImages(messages, context)).toEqual([{ name: 'Image', src: '', inline }])
+    }
+  })
+
+  it('keeps a failed image generation out of a later call with the same tool id', () => {
+    const images = collectConversationImages([
+      call('shared', 'ImageGen'),
+      result('shared', { type: 'image_generation_result', images: [{ path: '/tmp/failed.png' }] }, true),
+      call('shared', 'Read', { file_path: '/tmp/good.png' }),
+      result('shared', [block]),
+    ], context)
+
+    expect(images).toEqual([{ name: 'good.png', path: '/tmp/good.png', src: '', inline }])
+  })
+
   it('collects user attachments, assistant pictures and tool screenshots in transcript order', () => {
     const images = collectConversationImages([
       user([{ type: 'image', name: 'upload.png', path: '/tmp/upload.png' }]),

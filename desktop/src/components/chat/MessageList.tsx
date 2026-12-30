@@ -44,7 +44,7 @@ import {
   type OpenAgentRunPayload,
   type ResolveAgentActivityTarget,
 } from './ToolCallGroup'
-import { toolResultForCall, type ActivityStep, type ToolResultMap } from './activityGroupModel'
+import { indexActivityToolResults, toolResultForCall, type ActivityStep, type ToolResultMap } from './activityGroupModel'
 import { ToolResultBlock } from './ToolResultBlock'
 import { PermissionDialog } from './PermissionDialog'
 import { MagpieConnectionHint, isCliApiErrorText } from './MagpieConnectionHint'
@@ -921,73 +921,6 @@ function isExplicitTeamAgent(
   return /^\s*team_name:\s*\S+/m.test(result.content) && /^\s*name:\s*\S+/m.test(result.content)
 }
 
-function indexToolResults(messages: UIMessage[]) {
-  const framesById = new Map<string, (ToolCall | ToolResult)[]>()
-  const toolUseIds = new Set<string>()
-  const reusedToolUseIds = new Set<string>()
-  const ambiguousQuestionTools = new Set<string>()
-  for (const row of messages) {
-    if (row.type !== 'tool_use' && row.type !== 'tool_result') continue
-    const id = row.toolUseId
-    const frames = framesById.get(id)
-    if (row.type === 'tool_use') {
-      if (toolUseIds.has(id)) reusedToolUseIds.add(id)
-      toolUseIds.add(id)
-      // An earlier request or receipt cannot identify a member's answer.
-      if (row.permissionRequestId && frames) ambiguousQuestionTools.add(id)
-    }
-    if (frames) frames.push(row)
-    else framesById.set(id, [row])
-  }
-
-  const toolResultMap = new Map<string | ToolCall, ToolResult>()
-  const matchedResults = new Set<ToolResult>()
-  const bind = (call: ToolCall, receipt: ToolResult, open?: Set<ToolCall>) => {
-    if (call.parentToolUseId !== receipt.parentToolUseId || call.originalToolUseId !== receipt.originalToolUseId) return
-    open?.delete(call)
-    toolResultMap.set(reusedToolUseIds.has(call.toolUseId) ? call : call.toolUseId, receipt)
-    matchedResults.add(receipt)
-  }
-  for (const [id, frames] of framesById) {
-    if (frames.length < 2 || !toolUseIds.has(id) || typeof id !== 'string' || !id.trim()) continue
-    // Most ids are one ordered pair. This is also the only shape eligible
-    // for MCP external previews, even when a receipt names its issuer.
-    const [first, second] = frames
-    if (frames.length === 2 && first?.type === 'tool_use' && second?.type === 'tool_result') {
-      if (second.sourceToolAssistantUUID === undefined || second.sourceToolAssistantUUID === toolIssuerUuid(first)) {
-        bind(first, second)
-      }
-      continue
-    }
-    if (frames.some(row => row.type === 'tool_use' &&
-      typeof row.toolName === 'string' && row.toolName.startsWith('mcp__'))) continue
-
-    const byIssuer = new Map<string, ToolCall | null>()
-    for (const call of frames) {
-      if (call.type !== 'tool_use') continue
-      const issuer = toolIssuerUuid(call)
-      if (issuer) byIssuer.set(issuer, byIssuer.has(issuer) ? null : call)
-    }
-    const pending = new Map<string | undefined, Set<ToolCall>>()
-    for (const row of frames) {
-      const open = pending.get(row.parentToolUseId)
-      if (row.type === 'tool_use') {
-        if (toolResultForCall(row, toolResultMap)) continue
-        if (open) open.add(row)
-        else pending.set(row.parentToolUseId, new Set([row]))
-        continue
-      }
-      // Legacy receipts can consume only a single outstanding call in
-      // this parent. A specified issuer must never fall back to that guess.
-      const issuer = row.sourceToolAssistantUUID
-      if (issuer === undefined && open?.size !== 1) continue
-      const call = issuer === undefined ? open?.values().next().value : byIssuer.get(issuer)
-      if (call) bind(call, row, open)
-    }
-  }
-  return { toolResultMap, matchedResults, toolUseIds, reusedToolUseIds, ambiguousQuestionTools }
-}
-
 export function buildRenderModel(
   messages: UIMessage[],
   activeAskUserQuestionToolUseId?: string | null,
@@ -1005,7 +938,9 @@ export function buildRenderModel(
   const renderedRequests = new Set<string>()
   const liveQuestionTools = new Set(options.pendingPermissions?.flatMap(request =>
     request.toolName === 'AskUserQuestion' ? [request.toolUseId ?? request.requestId] : []))
-  const { toolResultMap, matchedResults, toolUseIds, reusedToolUseIds, ambiguousQuestionTools } = indexToolResults(messages)
+  const {
+    resultMap: toolResultMap, callsByResult, uniqueCalls, reusedToolUseIds, ambiguousQuestionTools,
+  } = indexActivityToolResults(messages)
   const childToolCallsByParent = new Map<string, ToolCall[]>()
   const lastUnresolvedAskUserQuestionIndexByToolUseId = new Map<string, number>()
   let lastUnresolvedAskUserQuestionIndex: number | null = null
@@ -1144,15 +1079,15 @@ export function buildRenderModel(
 
     // An old answer sharing a forwarded question id must also stay out of
     // the standalone result cards, even if no request can claim it.
-    if (msg.type === 'tool_result' && (matchedResults.has(msg) || ambiguousQuestionTools.has(msg.toolUseId))) {
+    if (msg.type === 'tool_result' && (callsByResult.has(msg) || ambiguousQuestionTools.has(msg.toolUseId))) {
       continue
     }
-    if (msg.type === 'tool_result' && msg.parentToolUseId && toolUseIds.has(msg.parentToolUseId)) {
+    if (msg.type === 'tool_result' && msg.parentToolUseId && uniqueCalls.has(msg.parentToolUseId)) {
       continue
     }
 
     if (msg.type === 'tool_use') {
-      if (msg.parentToolUseId && toolUseIds.has(msg.parentToolUseId)) {
+      if (msg.parentToolUseId && msg.parentToolUseId !== msg.toolUseId && uniqueCalls.has(msg.parentToolUseId)) {
         flushGroup()
         appendChildToolCall(childToolCallsByParent, msg.parentToolUseId, msg)
         continue
@@ -3419,6 +3354,13 @@ export function MessageList({
         : notifications,
     }
   }, [backgroundAgentTasks, reusedToolUseIds, sessionState?.agentTaskNotifications])
+  const resolveUniqueAgentTarget = useMemo<ResolveAgentActivityTarget | undefined>(() => {
+    if (!reusedToolUseIds.size) return resolveAgentActivityTarget
+    return target => {
+      if (reusedToolUseIds.has(target.toolUseId)) return null
+      return resolveAgentActivityTarget ? resolveAgentActivityTarget(target) : target
+    }
+  }, [resolveAgentActivityTarget, reusedToolUseIds])
   const teamMatch = useMemo(
     () => teamCardForSnapshot(teamSnapshot, renderItems),
     [teamSnapshot, renderItems],
@@ -4564,7 +4506,7 @@ export function MessageList({
             <ToolCallGroup
               sessionId={resolvedSessionId}
               onOpenAgentRun={onOpenAgentRun}
-              resolveAgentActivityTarget={resolveAgentActivityTarget}
+              resolveAgentActivityTarget={resolveUniqueAgentTarget}
               toolCalls={item.toolCalls}
               steps={item.steps}
               resultMap={toolResultMap}

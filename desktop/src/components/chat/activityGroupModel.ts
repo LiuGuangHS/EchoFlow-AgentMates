@@ -14,6 +14,7 @@ import {
   type LucideIcon,
 } from 'lucide-react'
 import type { TranslationKey } from '../../i18n'
+import { toolIssuerUuid } from '../../lib/trajectory/chatTarget'
 import type { UIMessage } from '../../types/chat'
 
 type ToolCall = Extract<UIMessage, { type: 'tool_use' }>
@@ -26,6 +27,86 @@ export type ToolResultMap = ReadonlyMap<string | ToolCall, ToolResult>
 
 export function toolResultForCall(call: ToolCall, results: ToolResultMap): ToolResult | undefined {
   return results.get(call.toolUseId) ?? results.get(call)
+}
+
+/** Pair once before splitting the transcript into turns or filtering tasks.
+ * A child names only the parent tool id, so it needs a unique visible parent.
+ * The inverse map also lets galleries follow the order of the receipts.
+ */
+export function indexActivityToolResults(messages: readonly UIMessage[], beforeGap?: ReadonlySet<UIMessage>) {
+  const framesById = new Map<string, (ToolCall | ToolResult)[]>()
+  const uniqueCalls = new Map<string, ToolCall>()
+  const reusedToolUseIds = new Set<string>()
+  const ambiguousQuestionTools = new Set<string>()
+  for (const row of messages) {
+    if (row.type !== 'tool_use' && row.type !== 'tool_result') continue
+    const id = row.toolUseId
+    const frames = framesById.get(id)
+    if (row.type === 'tool_use') {
+      if (uniqueCalls.delete(id)) reusedToolUseIds.add(id)
+      if (!reusedToolUseIds.has(id)) uniqueCalls.set(id, row)
+      // An earlier request or receipt cannot identify a member's answer.
+      if (row.permissionRequestId && frames) ambiguousQuestionTools.add(id)
+    }
+    if (frames) frames.push(row)
+    else framesById.set(id, [row])
+  }
+
+  const resultMap = new Map<string | ToolCall, ToolResult>()
+  const callsByResult = new Map<ToolResult, ToolCall>()
+  const bind = (call: ToolCall, receipt: ToolResult, open?: Set<ToolCall>) => {
+    if (call.parentToolUseId !== receipt.parentToolUseId || call.originalToolUseId !== receipt.originalToolUseId) return
+    open?.delete(call)
+    resultMap.set(reusedToolUseIds.has(call.toolUseId) ? call : call.toolUseId, receipt)
+    callsByResult.set(receipt, call)
+  }
+  for (const [id, frames] of framesById) {
+    if (frames.length < 2 || typeof id !== 'string' || !id.trim()) continue
+    if (!uniqueCalls.has(id) && !reusedToolUseIds.has(id)) continue
+    // Most ids are one ordered pair. This is also the only shape eligible
+    // for MCP external previews, even when a receipt names its issuer.
+    const [first, second] = frames
+    if (frames.length === 2 && first?.type === 'tool_use' && second?.type === 'tool_result') {
+      const explicit = second.sourceToolAssistantUUID
+      const matches = explicit === undefined
+        ? beforeGap?.has(first) === beforeGap?.has(second)
+        : explicit === toolIssuerUuid(first)
+      if (matches) bind(first, second)
+      continue
+    }
+    if (frames.some(row => row.type === 'tool_use' &&
+      typeof row.toolName === 'string' && row.toolName.startsWith('mcp__'))) continue
+
+    const byIssuer = new Map<string, ToolCall | null>()
+    for (const call of frames) {
+      if (call.type !== 'tool_use') continue
+      const issuer = toolIssuerUuid(call)
+      if (issuer) byIssuer.set(issuer, byIssuer.has(issuer) ? null : call)
+    }
+    const pending = new Map<string | undefined, Set<ToolCall>>()
+    let inHead = Boolean(beforeGap)
+    for (const row of frames) {
+      // Only explicit issuers can match across an omitted part of a run.
+      if (inHead && !beforeGap?.has(row)) {
+        pending.clear()
+        inHead = false
+      }
+      const open = pending.get(row.parentToolUseId)
+      if (row.type === 'tool_use') {
+        if (toolResultForCall(row, resultMap)) continue
+        if (open) open.add(row)
+        else pending.set(row.parentToolUseId, new Set([row]))
+        continue
+      }
+      // Legacy receipts can consume only a single outstanding call in
+      // this parent. A specified issuer must never fall back to that guess.
+      const issuer = row.sourceToolAssistantUUID
+      if (issuer === undefined && open?.size !== 1) continue
+      const call = issuer === undefined ? open?.values().next().value : byIssuer.get(issuer)
+      if (call) bind(call, row, open)
+    }
+  }
+  return { resultMap, callsByResult, uniqueCalls, reusedToolUseIds, ambiguousQuestionTools }
 }
 
 type Translate = (key: TranslationKey, params?: Record<string, string | number>) => string
