@@ -216,6 +216,31 @@ test('a queued Computer Use request keeps its own SDK turn', async () => {
   expect(events).toEqual([[normal.uuid, 'started'], [normal.uuid, 'completed']])
 })
 
+test('a tool continuation drains literal slash text and leaves the SDK command queued', async () => {
+  const command = {
+    mode: 'prompt' as const,
+    value: [{ type: 'text' as const, text: 'context' }, { type: 'text' as const, text: '/audit 检查代码' }],
+    uuid: randomUUID(),
+  }
+  const bridge = { ...command, uuid: randomUUID(), skipSlashCommands: true, bridgeOrigin: true }
+  const notice = { ...command, uuid: randomUUID(), isSynthetic: true }
+  const delivered: Array<string | undefined> = []
+  const turn = startTurn(() => {
+    queue.enqueue(command)
+    queue.enqueue(bridge)
+    queue.enqueue(notice)
+  }, modelMessages => {
+    for (const message of modelMessages) {
+      if (message.type === 'attachment' && message.attachment.type === 'queued_command') {
+        delivered.push(message.attachment.source_uuid)
+      }
+    }
+  })
+  for await (const _message of turn) { /* drain the user turn */ }
+  expect(delivered).toEqual([bridge.uuid, notice.uuid])
+  expect(queue.getCommandQueueSnapshot()).toMatchObject([command])
+})
+
 test('closing the SDK iterator releases its active Computer Use lock', async () => {
   let owner = Symbol()
   let sawResult = false

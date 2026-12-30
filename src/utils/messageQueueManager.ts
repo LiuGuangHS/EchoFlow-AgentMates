@@ -534,13 +534,15 @@ export function getCommandsByMaxPriority(
  * Returns true if the command is a slash command that should be routed through
  * processSlashCommand rather than sent to the model as text.
  *
- * Commands with `skipSlashCommands` (e.g. bridge/CCR messages) are NOT treated
- * as slash commands — their text is meant for the model.
+ * Bridge/CCR messages with `skipSlashCommands` and synthetic SDK notices
+ * carry literal model input.
  */
 export function isSlashCommand(cmd: QueuedCommand): boolean {
-  return (
-    typeof cmd.value === 'string' &&
-    cmd.value.trim().startsWith('/') &&
-    !cmd.skipSlashCommands
-  )
+  if (cmd.skipSlashCommands || cmd.isSynthetic) return false
+  if (typeof cmd.value === 'string') return cmd.value.trim().startsWith('/')
+
+  // processUserInput reads a command only from a final text block. Earlier
+  // blocks are context, even when the last block is an image.
+  const lastBlock = cmd.value.at(-1)
+  return lastBlock?.type === 'text' && lastBlock.text.startsWith('/')
 }

@@ -3,10 +3,11 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { createSandboxedTestEnvironment } from '../../scripts/pr/test-environment.js'
-import { streamJsonOptions } from './__tests__/headlessFixtures.js'
+import { streamJsonOptions, unexpectedToolCall } from './__tests__/headlessFixtures.js'
 import type { Tool, ToolPermissionContext } from '../Tool.js'
 import type { ConnectedMCPServer, ScopedMcpServerConfig } from '../services/mcp/types.js'
 import type { QueryParams } from '../query.js'
+import type { QueuedCommand } from '../types/textInputTypes.js'
 
 const previousPlatform = Object.getOwnPropertyDescriptor(process, 'platform')
 if (!previousPlatform) throw new Error('Missing process.platform descriptor')
@@ -45,7 +46,7 @@ const { SETTING_SOURCES } = await import('../utils/settings/constants.js')
 const settingsCache = await import('../utils/settings/settingsCache.js')
 const { getBundledSkills, clearBundledSkills, registerBundledSkill } = await import('../skills/bundledSkills.js')
 const { registerComputerUseSkill } = await import('../skills/bundled/computerUse.js')
-const { setIsInteractive, getIsInteractive } = await import('../bootstrap/state.js')
+const { setIsInteractive, getIsInteractive, getInvokedSkills } = await import('../bootstrap/state.js')
 const wasInteractive = getIsInteractive()
 const previousProfile = getAgentProfile()
 const previousGlobalFileCache = getGlobalClaudeFile.cache
@@ -101,6 +102,95 @@ test('explicit desktop requests do not batch with general prompts', () => {
   expect(canBatchWith(research, writing)).toBe(false)
   expect(canBatchWith(normal, explicit)).toBe(false)
   expect(canBatchWith(explicit, normal)).toBe(false)
+})
+
+test('slash commands own their SDK turn on either side of a batch boundary', () => {
+  const normal = { mode: 'prompt', value: 'Read a file' } as const
+  const slash = { type: 'text', text: '/audit 检查代码' } as const
+  const image = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AA==' } } as const
+  const commands: QueuedCommand[] = [
+    { ...normal, value: slash.text },
+    { ...normal, value: [slash] },
+    { ...normal, value: [image, slash] },
+    { ...normal, value: [{ type: 'text', text: 'context' }, slash] },
+  ]
+  for (const command of commands) {
+    expect(canBatchWith(command, normal)).toBe(false)
+    expect(canBatchWith(normal, command)).toBe(false)
+    expect(canBatchWith(command, command)).toBe(false)
+    expect(canBatchWith(command, { ...command, skipSlashCommands: true })).toBe(false)
+  }
+
+  const literals: QueuedCommand[] = [
+    { ...normal, value: '检查代码 /audit' },
+    { ...normal, value: [slash, image] },
+    { ...normal, value: [slash, { type: 'text', text: 'ordinary text' }] },
+    { ...normal, value: slash.text, skipSlashCommands: true },
+    { ...normal, value: [slash], skipSlashCommands: true, bridgeOrigin: true },
+    { ...normal, value: slash.text, isSynthetic: true },
+    { ...normal, value: [slash], isSynthetic: true },
+  ]
+  for (const literal of literals) {
+    expect(canBatchWith(literal, normal)).toBe(true)
+    expect(canBatchWith(normal, literal)).toBe(true)
+  }
+  expect(canBatchWith(normal, { ...normal, workload: 'cron' })).toBe(false)
+  expect(canBatchWith({ ...normal, isMeta: true }, normal)).toBe(false)
+})
+
+test('queued SDK blocks prepare one workflow with its context between ordinary turns', async () => {
+  const { createWorkflowCommand } = await import('../tools/WorkflowTool/createWorkflowCommand.js')
+  const audit = createWorkflowCommand({ name: 'audit', description: 'Check code', source: 'projectSettings', script: '' })
+  if (audit.type !== 'prompt') throw new Error('Expected a workflow prompt')
+  const prepare = spyOn(audit, 'getPromptForCommand')
+  const context = { type: 'text', text: 'attached context' }
+  const before = [{ type: 'text', text: '检查代码 /audit' }]
+  const command = [context, { type: 'text', text: '/audit 检查代码' }]
+  const after = [{ type: 'text', text: 'after' }]
+  const queued = Promise.withResolvers<void>()
+  async function* frames() {
+    for (const content of [before, command, after]) {
+      yield JSON.stringify({ type: 'user', message: { role: 'user', content } }) + '\n'
+    }
+    queued.resolve()
+  }
+
+  const inputs: unknown[] = []
+  const query = spyOn(queryModule, 'query').mockImplementation(async function* ({ messages }: QueryParams) {
+    // Hold the first turn until both following SDK frames have entered the queue.
+    await queued.promise
+    inputs.push(messages.findLast(message => message.type === 'user')?.message.content)
+    yield createAssistantMessage({ content: 'fixture completed' })
+    return { reason: 'completed' }
+  })
+  let state = getDefaultAppState()
+  const skills = getInvokedSkills()
+  const previous = skills.get(':audit')
+  try {
+    const output = __runHeadlessStreamingForTests(
+      new StructuredIO(frames()), [], [audit], [], [], unexpectedToolCall,
+      {}, () => state, update => { state = update(state) }, [],
+      { ...streamJsonOptions, systemPrompt: 'fixture', userSpecifiedModel: 'claude-sonnet-4-5' },
+    )
+    const events = await Array.fromAsync(output)
+    expect(prepare.mock.calls.map(([args]) => args)).toEqual(['检查代码'])
+    expect(inputs).toEqual([
+      before,
+      [context, {
+        type: 'text',
+        text: expect.stringContaining('Run the saved workflow "audit" by calling Workflow exactly once'),
+      }],
+      after,
+    ])
+    expect(events.filter(event => event.type === 'result').map(event => event.subtype))
+      .toEqual(['success', 'success', 'success'])
+  } finally {
+    prepare.mockRestore()
+    query.mockRestore()
+    clearCommandQueue()
+    if (previous) skills.set(':audit', previous)
+    else skills.delete(':audit')
+  }
 })
 
 test('headless refresh honors explicit Computer Use and keeps ordinary turns independent', async () => {

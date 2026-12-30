@@ -50,6 +50,7 @@ import {
   dequeueAllMatching,
   enqueue,
   hasCommandsInQueue,
+  isSlashCommand,
   peek,
   subscribeToCommandQueue,
   getCommandsByMaxPriority,
@@ -760,6 +761,9 @@ export function canBatchWith(
     !head.expertise && !next.expertise &&
     next.workload === head.workload &&
     next.isMeta === head.isMeta &&
+    // Joining prompts can hide a command or add another prompt to its arguments.
+    !isSlashCommand(head) &&
+    !isSlashCommand(next) &&
     !requiresComputerUse(head) &&
     !requiresComputerUse(next)
   )
