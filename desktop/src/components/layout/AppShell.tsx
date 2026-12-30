@@ -1,7 +1,7 @@
 import { TaskEditorHost } from '@/components/tasks/TaskEditorHost'
 import { QuotaPanel } from '@/components/settings/QuotaPanel'
 import { useScheduledTasksSync } from '@/hooks/useScheduledTasksSync'
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import { installCompletionFeedback } from '@/lib/completionSound'
 import { useWorkbenchPreferences, watchWorkbenchPreferences } from '@/stores/workbenchPreferences'
@@ -257,6 +257,28 @@ export function AppShell() {
     }
   }, [bootstrapNonce, fetchSettings, desktopRuntime, workspace])
 
+  // Restoring tabs can already have live sockets while navigation is blocked.
+  const opening = useRef<{ sessionId: string; request: AbortController }>()
+  useEffect(() => {
+    if (!workspace || !ready) return
+    const owner = connectionSignal()
+    const isCurrent = () => !owner.aborted && workspace.connected && getPhoneWorkspace() === workspace
+    return workspace.onSessionInvalidated((id, state) => {
+      if (!isCurrent()) return
+      if (opening.current?.sessionId === id) opening.current.request.abort()
+      const chat = useChatStore.getState()
+      if (state !== 'deleted') {
+        void chat.invalidatePhoneSession(id, state)
+        return
+      }
+      // Disconnect can publish interrupted inputs. Clear the native queue last.
+      chat.disconnectSession(id)
+      if (!isCurrent()) return
+      useSessionStore.getState().applySessionDeletion(id)
+      if (isCurrent()) useTabStore.getState().closeTab(id)
+    })
+  }, [ready, workspace])
+
   // Wait for tab restoration before consuming queued native navigation.
   useEffect(() => {
     const host = getDesktopHost()
@@ -265,8 +287,7 @@ export function AppShell() {
     let unlisten: (() => void) | undefined
     const owner = connectionSignal()
     const isCurrent = () => !disposed && (!workspace || (!owner.aborted && getPhoneWorkspace() === workspace))
-    let opening: AbortController | undefined
-    const cancelOpening = () => opening?.abort()
+    const cancelOpening = () => opening.current?.request.abort()
     const openTarget = (target: PhoneWorkspaceTarget) => {
       if (drawer) closeDrawer()
       if (target.type === 'new') {
@@ -278,7 +299,7 @@ export function AppShell() {
       if (target.type === 'session') showMobileSessionChat(target.sessionId)
       if (!openDesktopNotificationTarget(target) || target.type !== 'session' || !target.match || !workspace) return
       const request = new AbortController()
-      opening = request
+      opening.current = { sessionId: target.sessionId, request }
       const { messageId, role } = target.match
       revealSearchMatch(target.sessionId, { messageId, role }, request.signal, () => isCurrent() && workspace.connected)
     }
@@ -294,12 +315,12 @@ export function AppShell() {
       if (known || !isPhoneWorkspaceSession(id)) return openTarget(target)
 
       const request = new AbortController()
-      opening = request
+      opening.current = { sessionId: id, request }
       const visit = getTabNavigationVersion()
       const draft = useUIStore.getState().newSessionDraft
       const selections = useSessionRuntimeStore.getState().selections
       void readMobileSessionSummary(id, request.signal).then(summary => {
-        if (opening === request) opening = undefined
+        if (opening.current?.request === request) opening.current = undefined
         if (request.signal.aborted || !isCurrent() || !workspace.connected ||
             visit !== getTabNavigationVersion() || draft !== useUIStore.getState().newSessionDraft) return
         if (!summary) {

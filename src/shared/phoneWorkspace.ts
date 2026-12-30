@@ -66,6 +66,12 @@ export type WorkspaceRequest =
   | { type: 'connect'; id: number; sessionId: string }
   | { type: 'send'; id: number; data: string }
 
+export type PhoneSessionInvalidation = {
+  type: 'sessionInvalidated'
+  sessionId: string
+  state: 'pending' | 'changed' | 'deleted'
+}
+
 export type WorkspaceEvent =
   | {
     type: 'welcome'; name: string; projectRoot?: string; remote?: boolean; canStartPhone?: boolean
@@ -81,6 +87,7 @@ export type WorkspaceEvent =
   | { type: 'settings'; tab: PhoneSettingsTab; control?: PhoneSettingsControl }
   | { type: 'target'; target: PhoneWorkspaceTarget }
   | { type: 'workspaceImported'; sessionId: string; path: string }
+  | PhoneSessionInvalidation
   | { type: 'response'; id: number; status: number; body?: unknown }
   | { type: 'open' | 'closed'; id: number }
   | { type: 'message'; id: number; data: string }
@@ -89,6 +96,13 @@ const idPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}
 
 export function isPhoneWorkspaceSession(id: unknown): id is string {
   return typeof id === 'string' && idPattern.test(id)
+}
+
+export function isPhoneSessionInvalidation(value: unknown): value is PhoneSessionInvalidation {
+  if (!value || typeof value !== 'object' || Object.keys(value).length !== 3) return false
+  const { type, sessionId, state } = value as Partial<PhoneSessionInvalidation>
+  return type === 'sessionInvalidated' && isPhoneWorkspaceSession(sessionId) &&
+    (state === 'pending' || state === 'changed' || state === 'deleted')
 }
 
 /** Only the transcript address crosses the bridge. Excerpts and JSONL offsets stay in search. */

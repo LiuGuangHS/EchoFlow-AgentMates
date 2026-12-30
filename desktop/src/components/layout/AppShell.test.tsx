@@ -25,6 +25,7 @@ const mocks = vi.hoisted(() => ({
     setBackEnabled: ReturnType<typeof vi.fn>
     onNativeMenuNavigate: ReturnType<typeof vi.fn>
     onNativeTarget: ReturnType<typeof vi.fn>
+    onSessionInvalidated: ReturnType<typeof vi.fn>
     getProjectDraft?: ReturnType<typeof vi.fn>
   },
   initializeDesktopServerUrl: vi.fn(),
@@ -374,6 +375,7 @@ describe('AppShell boot flow', () => {
     mocks.workspace = {
       name: 'Studio', navigate: vi.fn(), startup: vi.fn(), setBackEnabled: vi.fn(),
       onNativeTarget: vi.fn(() => vi.fn()), onNativeMenuNavigate: vi.fn(() => vi.fn()),
+      onSessionInvalidated: vi.fn(() => vi.fn()),
     }
     return mocks.workspace
   }
@@ -484,6 +486,7 @@ describe('AppShell boot flow', () => {
     mocks.workspace = {
       name, navigate: vi.fn(), startup: vi.fn(), setBackEnabled: vi.fn(),
       onNativeTarget: vi.fn(() => vi.fn()),
+      onSessionInvalidated: vi.fn(() => vi.fn()),
       onNativeMenuNavigate: vi.fn(() => vi.fn()),
     }
     mocks.tabState.tabs = [{ type: 'session', sessionId: 'one', title: 'First', status: 'idle' }]
@@ -533,6 +536,7 @@ describe('AppShell boot flow', () => {
     mocks.workspace = {
       name: '此手机', navigate: vi.fn(), startup: vi.fn(), setBackEnabled: vi.fn(),
       onNativeTarget: vi.fn(() => vi.fn()),
+      onSessionInvalidated: vi.fn(() => vi.fn()),
       onNativeMenuNavigate: vi.fn(handler => {
         navigate = handler
         return unlisten
@@ -555,9 +559,11 @@ describe('AppShell boot flow', () => {
     mocks.layout = 'phone'
     const stop = vi.fn()
     const onNativeTarget = vi.fn(() => stop)
+    const stopInvalidation = vi.fn()
     mocks.workspace = {
       name: 'Studio', navigate: vi.fn(), startup: vi.fn(), setBackEnabled: vi.fn(),
       onNativeTarget, getProjectDraft: vi.fn(), onNativeMenuNavigate: vi.fn(() => vi.fn()),
+      onSessionInvalidated: vi.fn(() => stopInvalidation),
     }
     const { unmount } = render(<AppShell />)
     await waitFor(() => expect(mocks.workspace!.startup).toHaveBeenCalledWith('ready'))
@@ -575,6 +581,7 @@ describe('AppShell boot flow', () => {
     expect(useUIStore.getState().sidebarOpen).toBe(false)
     unmount()
     expect(stop).toHaveBeenCalledOnce()
+    expect(stopInvalidation).toHaveBeenCalledOnce()
   })
 
   it('reveals chat once for a native target even when the same tab is already active', async () => {
@@ -655,6 +662,7 @@ describe('AppShell boot flow', () => {
     mocks.workspace = {
       name: 'Studio', navigate: vi.fn(), startup: vi.fn(), setBackEnabled: vi.fn(),
       onNativeTarget: vi.fn(() => vi.fn()), onNativeMenuNavigate: vi.fn(() => vi.fn()),
+      onSessionInvalidated: vi.fn(() => vi.fn()),
     }
     render(<AppShell />)
     await waitFor(() => expect(mocks.restoreTabs).toHaveBeenCalledOnce())

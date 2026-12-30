@@ -90,6 +90,7 @@ type SessionStore = {
     options?: { title?: string },
   ) => Promise<BranchSessionResult>
   deleteSession: (id: string, mode?: 'placeholder') => Promise<void>
+  applySessionDeletion: (id: string, mode?: 'placeholder') => void
   deleteSessions: (ids: string[]) => Promise<BatchDeleteSessionsResponse>
   enterBatchMode: () => void
   exitBatchMode: () => void
@@ -517,12 +518,20 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     if (mode === 'placeholder') await discardUnusedSession(id, owner, workspace)
     else await sessionsApi.delete(id)
     assertSessionOwner(owner, workspace)
+    get().applySessionDeletion(id, mode)
+  },
+
+  // The native phone route can already own the successful DELETE.
+  applySessionDeletion: (id, mode) => {
+    const owner = connectionSignal()
+    const workspace = getPhoneWorkspace()
     releaseWorkspaceSession(id)
     // A draft saved after the conditional discard started belongs to a later edit.
     if (mode !== 'placeholder') {
       useWorkspaceChatContextStore.getState().clearSession(id)
       workspace?.clearSession(id)
     }
+    if (owner.aborted || workspace !== getPhoneWorkspace()) return
     useTabStore.getState().markSessionsDeleted([id])
     pendingCreatedSessionIds.delete(id)
     pendingSessionTitles.delete(id)

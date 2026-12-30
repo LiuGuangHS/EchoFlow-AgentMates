@@ -578,6 +578,73 @@ describe('phone workspace bootstrap', () => {
     ])
   })
 
+  it('holds native session events after welcome until the renderer subscribes and retires them with the view', async () => {
+    const started = renderer.initializePhoneWorkspace()
+    const event = { type: 'sessionInvalidated', sessionId, state: 'pending' } as const
+    receive({ ...event, state: 'deleted' })
+    receive({ type: 'welcome', name: 'Desk', remote: true })
+    receive(event)
+    await started
+    const phone = renderer.getPhoneWorkspace()!
+    const first = vi.fn()
+    const stop = phone.onSessionInvalidated(first)
+    expect(first.mock.calls).toEqual([[sessionId, 'pending']])
+    receive({ ...event, state: 'changed' })
+    stop()
+    receive({ ...event, state: 'deleted' })
+    const next = vi.fn()
+    phone.onSessionInvalidated(next)
+    window.dispatchEvent(new Event('pagehide'))
+    receive(event)
+    expect(first.mock.calls).toEqual([[sessionId, 'pending'], [sessionId, 'changed']])
+    expect(next.mock.calls).toEqual([[sessionId, 'deleted']])
+    expect(outbound).toEqual([{ type: 'hello' }])
+  })
+
+  it('accepts only the native port and leaves submitted identities, follow-up drafts and queue bytes with their owner', async () => {
+    const phone = await start({
+      ...localDevice, durableDrafts: true,
+      sessionDrafts: { [sessionId]: { composer: JSON.stringify({ input: 'submitted', pendingFirstSend: true, pendingFirstUuid: 'receipt' }) } },
+      followupDrafts: { [sessionId]: { composer: JSON.stringify({ input: 'new text' }), attachments: '[{"name":"edit.png"}]' } },
+      queues: { [sessionId]: JSON.stringify([
+        { id: 'q', content: 'sent', displayContent: 'sent', createdAt: 1, delivery: 'uncertain', interruptedCli: 'mine' },
+      ]) },
+    })
+    const first = phone.getPendingFirstDraft(sessionId)
+    const followup = phone.getSessionDraft(sessionId)
+    const queue = phone.getQueue(sessionId)
+    const listener = vi.fn()
+    const stop = phone.onSessionInvalidated(listener)
+    const event = { type: 'sessionInvalidated', sessionId, state: 'deleted' } as const
+    const data = JSON.stringify(event)
+    window.dispatchEvent(new MessageEvent('message', { data, source: window }))
+    window.dispatchEvent(new MessageEvent('message', { data, origin: 'https://other.example' }))
+    receive({ ...event, sessionId: 'other' })
+    receive({ ...event, state: 'delete' } as unknown as WorkspaceEvent)
+    receive({ ...event, host: 'other' } as unknown as WorkspaceEvent)
+    expect(listener).not.toHaveBeenCalled()
+    receive({ ...event, state: 'pending' })
+    receive({ ...event, state: 'changed' })
+    stop()
+    expect(listener.mock.calls).toEqual([[sessionId, 'pending'], [sessionId, 'changed']])
+    expect(phone.getPendingFirstDraft(sessionId)).toBe(first)
+    expect(first?.pendingFirstUuid).toBe('receipt')
+    expect(phone.getSessionDraft(sessionId)).toBe(followup)
+    expect(followup).toMatchObject({ input: 'new text', attachments: [{ name: 'edit.png' }] })
+    expect(phone.getQueue(sessionId)).toBe(queue)
+    expect(queue).toMatchObject([{ id: 'q', delivery: 'uncertain', paused: true, interruptedCli: 'mine' }])
+    expect(outbound).toEqual([])
+  })
+
+  it('stops draining startup invalidations if the first callback retires the document', async () => {
+    const phone = await start({ name: 'Desk' })
+    receive({ type: 'sessionInvalidated', sessionId, state: 'pending' })
+    receive({ type: 'sessionInvalidated', sessionId, state: 'deleted' })
+    const listener = vi.fn(() => window.dispatchEvent(new Event('pagehide')))
+    phone.onSessionInvalidated(listener)
+    expect(listener.mock.calls).toEqual([[sessionId, 'pending']])
+  })
+
   it('delivers a completed local import only to current file subscribers', async () => {
     const phone = await start()
     const refresh = vi.fn()

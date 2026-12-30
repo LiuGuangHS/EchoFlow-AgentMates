@@ -1,5 +1,6 @@
 import {
-  isPhoneSearchMatch, isPhoneWorkspaceFile, isPhoneWorkspaceSession, phonePreferenceScope, PHONE_EXPORT_MAX_BYTES,
+  isPhoneSearchMatch, isPhoneSessionInvalidation, isPhoneWorkspaceFile, isPhoneWorkspaceSession,
+  phonePreferenceScope, PHONE_EXPORT_MAX_BYTES, type PhoneSessionInvalidation,
   type PhoneDraft, type PhoneImage, type PhoneImageSource, type PhoneMethod, type PhonePage, type PhonePreferences,
   type PhoneSettingsControl, type PhoneSettingsSection, type PhoneWorkspaceTarget, type WorkspaceEvent, type WorkspaceRequest,
 } from '../../../src/shared/phoneWorkspace'
@@ -17,6 +18,7 @@ type NativePort = { postMessage(data: string): void }
 export type SessionExport = { sessionId: string; signal: AbortSignal }
 type Request = Extract<WorkspaceRequest, { type: 'request' | 'pickImages' | 'saveExport' | 'flushDrafts' }>
 type HostResponse = Extract<WorkspaceEvent, { type: 'response' }>
+type SessionInvalidationListener = (id: string, state: PhoneSessionInvalidation['state']) => void
 type CreationDraft = ComposerDraftState & { pendingCreationId?: string }
 type SessionDraft = CreationDraft & {
   pendingFirstSend?: true | string
@@ -190,6 +192,8 @@ export class PhoneWorkspace {
   private pendingSettingsControl?: { control: PhoneSettingsControl; owner: AbortSignal }
   private targetHandler?: (target: PhoneWorkspaceTarget) => void
   private readonly importListeners = new Set<(sessionId: string, path: string) => void>()
+  private readonly invalidationListeners = new Set<SessionInvalidationListener>()
+  private readonly earlyInvalidations: PhoneSessionInvalidation[] = []
   private projectDrafts = new Map<string, NewDraft>()
   private legacyDraftKey?: string
   private sessionDrafts = new Map<string, SessionDraft>()
@@ -320,6 +324,12 @@ export class PhoneWorkspace {
           }
           return
         }
+        if (event.type === 'sessionInvalidated') {
+          if (message.origin || !isPhoneSessionInvalidation(event)) return
+          if (!this.invalidationListeners.size) this.earlyInvalidations.push(event)
+          for (const listener of this.invalidationListeners) listener(event.sessionId, event.state)
+          return
+        }
         // Newer native bridges can broadcast lifecycle events without a request id.
         if (!('id' in event)) return
         const { id } = event
@@ -348,6 +358,8 @@ export class PhoneWorkspace {
         for (const socket of this.sockets.values()) socket.close()
         this.sockets.clear()
         this.importListeners.clear()
+        this.invalidationListeners.clear()
+        this.earlyInvalidations.length = 0
         this.creating.clear()
         this.preparingFirstDrafts.clear()
         this.disposed = true
@@ -398,6 +410,17 @@ export class PhoneWorkspace {
   onWorkspaceImported(listener: (sessionId: string, path: string) => void) {
     this.importListeners.add(listener)
     return () => { this.importListeners.delete(listener) }
+  }
+
+  onSessionInvalidated(listener: SessionInvalidationListener): () => void {
+    if (this.disposed) return () => {}
+    this.invalidationListeners.add(listener)
+    // Native routes may change history while the renderer is restoring its tabs.
+    for (const event of this.earlyInvalidations.splice(0)) {
+      if (this.disposed) break
+      listener(event.sessionId, event.state)
+    }
+    return () => { this.invalidationListeners.delete(listener) }
   }
 
   /** Preserve desktop codecs and migrations on the document's private, in-memory Storage. */

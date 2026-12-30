@@ -927,6 +927,33 @@ describe('sessionStore', () => {
     expect(historyMock).not.toHaveBeenCalled()
   })
 
+  it('applies a native deletion once and rejects an earlier sidebar snapshot without deleting again', async () => {
+    const workspace = phoneWorkspace()
+    const removed = makeSession('removed', '2026-01-01')
+    const other = makeSession('other', '2026-01-01')
+    const ids = new Set([removed.id, other.id])
+    useSessionStore.setState({
+      sessions: [removed, other], activeSessionId: other.id, selectedSessionIds: ids, recentSessionIds: ids,
+    })
+    workspace.saveSessionDraft(removed.id, { input: 'removed draft', attachments: [] })
+    workspace.saveSessionDraft(other.id, { input: 'other draft', attachments: [] })
+    const response = createDeferred<{ sessions: typeof removed[]; total: number }>()
+    listMock.mockReturnValueOnce(response.promise)
+    const refresh = useSessionStore.getState().fetchSessions()
+    useSessionStore.getState().applySessionDeletion(removed.id)
+    response.resolve({ sessions: [removed, other], total: 2 })
+    await refresh
+    expect(useSessionStore.getState()).toMatchObject({
+      sessions: [other], activeSessionId: other.id, selectedSessionIds: new Set([other.id]),
+      recentSessionIds: new Set([other.id]), isLoading: false,
+    })
+    expect(workspace.hasSessionDraft(removed.id)).toBe(false)
+    expect(workspace.getSessionDraft(other.id)?.input).toBe('other draft')
+    expect(deleteMock).not.toHaveBeenCalled()
+    expect(batchDeleteMock).not.toHaveBeenCalled()
+    expect(discardMock).not.toHaveBeenCalled()
+  })
+
   it('clears phone drafts and queues only for confirmed single and batch deletions', async () => {
     const workspace = phoneWorkspace()
     const clearSession = vi.spyOn(workspace, 'clearSession')

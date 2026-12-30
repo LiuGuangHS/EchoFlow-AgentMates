@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { ApiError } from '../../api/client'
 import { endConnection } from '../../api/connectionLifetime'
 import { sessionsApi, type SessionHistoryPage } from '../../api/sessions'
+import { wsManager } from '../../api/websocket'
 import * as desktopRuntime from '../../lib/desktopRuntime'
 import * as phone from '../../lib/phoneWorkspace'
 import { findChatRenderIndex } from '../../lib/trajectory/chatTarget'
@@ -11,6 +12,7 @@ import { useSessionStore } from '../../stores/sessionStore'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { useTabStore } from '../../stores/tabStore'
 import { useTrajectoryViewStore } from '../../stores/trajectoryViewStore'
+import { useWorkflowStore } from '../../stores/workflowStore'
 import { AppShell } from './AppShell'
 
 vi.mock('../mobile/mobileShellLayout', () => ({ useMobileShellLayout: () => 'phone' }))
@@ -48,10 +50,21 @@ function open(messageId?: string, role = 'assistant') {
   receive({ type: 'target', target: { type: 'session', sessionId: session.id, match } })
 }
 
+function invalidate(state: 'pending' | 'changed' | 'deleted') {
+  receive({ type: 'sessionInvalidated', sessionId: session.id, state })
+}
+
+let socketId: number | undefined
+
 beforeEach(async () => {
   vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('Unexpected request')))
   const posted: string[] = []
-  const workspace = new phone.PhoneWorkspace({ postMessage: data => posted.push(JSON.parse(data).type) })
+  socketId = undefined
+  const workspace = new phone.PhoneWorkspace({ postMessage: data => {
+    const frame = JSON.parse(data)
+    posted.push(frame.type)
+    if (frame.type === 'connect') socketId = frame.id
+  } })
   const started = workspace.start()
   receive({ type: 'welcome', name: 'Paired computer', remote: true })
   await started
@@ -67,6 +80,7 @@ beforeEach(async () => {
 
 afterEach(() => {
   cleanup()
+  if (socketId && wsManager.isConnected(session.id)) useChatStore.getState().disconnectSession(session.id)
   window.dispatchEvent(new Event('pagehide'))
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
@@ -76,6 +90,132 @@ afterEach(() => {
   useTrajectoryViewStore.setState(useTrajectoryViewStore.getInitialState())
   useSettingsStore.setState(useSettingsStore.getInitialState())
   localStorage.clear()
+})
+
+it('pauses a pending queue while restored tabs are still waiting for their summaries', async () => {
+  cleanup()
+  let finish!: () => void
+  const restoreTabs = vi.fn(() => new Promise<void>(resolve => { finish = resolve }))
+  useTabStore.setState({ restoreTabs })
+  const store = useChatStore.getState()
+  store.queueUserMessage(session.id, { content: 'waiting', displayContent: 'waiting' })
+  render(<AppShell />)
+  await waitFor(() => expect(restoreTabs).toHaveBeenCalledOnce())
+  act(() => invalidate('pending'))
+  expect(store.getSession(session.id).queuedUserMessages).toMatchObject([{ paused: true }])
+  await act(async () => finish())
+})
+
+it('pauses the covered workspace before completion and reads the changed transcript without reopening a tab', async () => {
+  const history = vi.spyOn(sessionsApi, 'getFullHistory').mockResolvedValue({ messages: [first] })
+  vi.spyOn(useWorkflowStore.getState(), 'hydrateSession').mockResolvedValue(undefined)
+  vi.spyOn(wsManager, 'isConnected').mockReturnValue(true)
+  vi.spyOn(wsManager, 'isSynchronized').mockReturnValue(true)
+  const send = vi.spyOn(wsManager, 'send').mockImplementation(() => {})
+  const store = useChatStore.getState()
+  const workspace = phone.getPhoneWorkspace()!
+  act(() => {
+    useChatStore.setState({ sessions: { [session.id]: { ...chat(), chatState: 'thinking' } } })
+    store.queueUserMessage(session.id, { content: 'old input', displayContent: 'old input' })
+    receive({ type: 'visibility', active: false })
+    invalidate('pending')
+    store.handleServerMessage(session.id, { type: 'message_complete', usage: { input_tokens: 1, output_tokens: 1 } })
+  })
+  expect(send).not.toHaveBeenCalled()
+  expect(workspace.getQueue(session.id)).toMatchObject([{ content: 'old input', paused: true }])
+  await act(async () => invalidate('changed'))
+  act(() => receive({ type: 'visibility', active: true }))
+  expect(history).toHaveBeenCalledOnce()
+  expect(store.getSession(session.id).messages).toMatchObject([{ transcriptMessageId: first.id }])
+  expect(useTabStore.getState().activeTabId).toBeNull()
+  expect(send).not.toHaveBeenCalled()
+})
+
+it('forgets a confirmed native deletion including the open tab, draft and socket without a second delete', () => {
+  const remove = vi.spyOn(sessionsApi, 'delete').mockResolvedValue({ ok: true })
+  const disconnect = vi.spyOn(wsManager, 'disconnect')
+  const workspace = phone.getPhoneWorkspace()!
+  vi.spyOn(phone, 'getPhoneTransport').mockReturnValue(workspace)
+  vi.spyOn(wsManager, 'createClientMessageId').mockReturnValue('submitted')
+  const send = vi.spyOn(wsManager, 'send')
+  act(() => {
+    open()
+    useChatStore.setState({ sessions: {} })
+    useChatStore.getInitialState().connectToSession(session.id, { minimalBootstrap: true, prewarm: false })
+    receive({ type: 'open', id: socketId })
+    useChatStore.getState().sendMessage(session.id, 'waiting for receipt')
+    workspace.saveSessionDraft(session.id, { input: 'session only', attachments: [] })
+    workspace.saveNewDraft({ workDir: '/repo', team: false, input: 'separate draft', attachments: [] })
+    useChatStore.getState().queueUserMessage(session.id, { content: 'queued', displayContent: 'queued' })
+    receive({ type: 'visibility', active: false })
+    invalidate('pending')
+  })
+  expect(useTabStore.getState().activeTabId).toBe(session.id)
+  expect(wsManager.isConnected(session.id)).toBe(true)
+  expect(workspace.getQueue(session.id)).toMatchObject([
+    { id: 'submitted', delivery: 'uncertain' }, { content: 'queued', paused: true },
+  ])
+  expect(workspace.hasSessionDraft(session.id)).toBe(true)
+  act(() => {
+    invalidate('deleted')
+    receive({ type: 'message', id: socketId, data: JSON.stringify({ type: 'user_message_replay', content: 'late' }) })
+    receive({ type: 'closed', id: socketId })
+  })
+  expect(remove).not.toHaveBeenCalled()
+  expect(disconnect).toHaveBeenCalledWith(session.id)
+  expect(wsManager.isConnected(session.id)).toBe(false)
+  expect(send).toHaveBeenCalledOnce()
+  expect(useChatStore.getState().sessions[session.id]).toBeUndefined()
+  expect(useSessionStore.getState().sessions).toEqual([])
+  expect(useTabStore.getState().tabs).toEqual([])
+  expect(useTabStore.getState().takeClosedSessionTab()).toBeNull()
+  expect(workspace.hasSessionDraft(session.id)).toBe(false)
+  expect(workspace.getProjectDraft('/repo')?.input).toBe('separate draft')
+})
+
+it('cancels a native jump whose summary arrives after deletion', async () => {
+  act(() => useSessionStore.setState({ sessions: [] }))
+  let finish!: (row: typeof session) => void
+  const summary = vi.spyOn(sessionsApi, 'getSummary').mockReturnValue(new Promise(resolve => { finish = resolve }))
+  act(() => open())
+  expect(summary).toHaveBeenCalledOnce()
+  act(() => invalidate('deleted'))
+  await act(async () => finish(session))
+  expect(useSessionStore.getState().sessions).toEqual([])
+  expect(useTabStore.getState().tabs).toEqual([])
+  expect(useChatStore.getState().connectToSession).not.toHaveBeenCalled()
+})
+
+it('stops cleaning up if disconnect synchronously replaces the connection with the same ID', async () => {
+  const replacement = chat()
+  vi.spyOn(wsManager, 'disconnect').mockImplementationOnce(() => {
+    endConnection()
+    useChatStore.setState({ sessions: { [session.id]: replacement } })
+    useSessionStore.setState({ sessions: [{ ...session, title: 'New host' }] })
+  })
+  await act(async () => invalidate('deleted'))
+  expect(useChatStore.getState().sessions[session.id]).toBe(replacement)
+  expect(useSessionStore.getState().sessions).toMatchObject([{ title: 'New host' }])
+})
+
+it.each(['connection', 'workspace'])('ignores late invalidations for a reused ID after a %s change', async change => {
+  const history = vi.spyOn(sessionsApi, 'getFullHistory')
+  const disconnect = vi.spyOn(wsManager, 'disconnect')
+  await act(async () => {
+    if (change === 'connection') endConnection()
+    else vi.mocked(phone.getPhoneWorkspace).mockReturnValue(new phone.PhoneWorkspace({ postMessage: vi.fn() }))
+    useSessionStore.setState({ sessions: [session] })
+    useChatStore.setState({ sessions: { [session.id]: chat() } })
+    useChatStore.getState().queueUserMessage(session.id, { content: 'other host', displayContent: 'other host' })
+    disconnect.mockClear()
+    invalidate('pending')
+    invalidate('changed')
+    invalidate('deleted')
+  })
+  expect(history).not.toHaveBeenCalled()
+  expect(disconnect).not.toHaveBeenCalled()
+  expect(useChatStore.getState().sessions[session.id]!.queuedUserMessages?.[0]?.paused).toBeFalsy()
+  expect(useSessionStore.getState().sessions).toEqual([session])
 })
 
 it('addresses duplicate text by UUID, including repeated selections in the active chat', () => {

@@ -435,6 +435,8 @@ export type PerSessionState = {
   historyStatus?: 'idle' | 'loading' | 'ready' | 'error'
   /** True once durable transcript history has been applied for this lifecycle. */
   historyHydrated?: boolean
+  /** Awaiting a native rewind or delete result on the same phone connection. */
+  phoneMutationPending?: boolean
   historyError?: string | null
   /** A committed rewind can only retry its read, never the destructive request. */
   rewindHistoryRetry?: { messageId: string; host: ReturnType<typeof captureRewindHost> }
@@ -1195,6 +1197,7 @@ type ChatStore = {
    * off screen, so coming back to it redraws at once and only backfills.
    */
   disconnectSession: (sessionId: string, options?: { keepTranscript?: boolean }) => void
+  invalidatePhoneSession: (sessionId: string, state: 'pending' | 'changed') => Promise<void>
   sendMessage: (
     sessionId: string,
     content: string,
@@ -4568,6 +4571,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           // were persisted while this renderer was offline. Keep the visible
           // cache, but require one lossless durable backfill for this lifecycle.
           historyHydrated: isSideChatSession(sessionId),
+          phoneMutationPending: existing?.phoneMutationPending,
           ...(isSideChatSession(sessionId) ? { historyStatus: 'ready' as const } : {}),
           awaitingReconnectSync: false,
           preHydrationSocketGapPending: false,
@@ -4808,13 +4812,18 @@ export const useChatStore = create<ChatStore>((setState, get) => {
   },
 
   disconnectSession: (sessionId, options) => {
+    const workspace = getPhoneWorkspace()
+    const owner = connectionSignal()
     stopDeliveryCheck(sessionId)
     if (pendingDeltaBySession.has(sessionId)) {
       const text = consumePendingDelta(sessionId)
       set((s) => ({ sessions: updateSessionIn(s.sessions, sessionId, (sess) => ({ streamingText: sess.streamingText + text })) }))
+      if (workspace && !isCurrentPromptHost(owner, workspace)) return
     }
     advanceHistoryLifecycle(sessionId)
+    if (workspace && !isCurrentPromptHost(owner, workspace)) return
     releaseSessionConnection(sessionId)
+    if (workspace && !isCurrentPromptHost(owner, workspace)) return
     if (options?.keepTranscript) {
       // connectToSession reopens a disconnected session on top of this cache.
       const session = get().sessions[sessionId]
@@ -4858,6 +4867,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
     )
     const isDirectAgentSession = isMemberSession || isSubagentSession
     const queued = options?.queuedMessage
+    const queuedLifecycle = queued && currentHistoryLifecycle(sessionId)
     const recovered = queued?.recoveredFromRewind
       ? current?.queuedUserMessages?.find(row => row.id === queued.id && row.recoveredFromRewind)
       : undefined
@@ -4918,7 +4928,13 @@ export const useChatStore = create<ChatStore>((setState, get) => {
     const onUnknown = queued && (workspace || recovered)
       ? () => uncertainQueueWrite(sessionId, queued.id, workspace, sendOwner, frame)
       : undefined
-    if (runtime && !sendRuntimeFrame(sessionId, frame, onUnknown, claimRecovery)) return false
+    // A synchronous connection check can receive a native invalidation after
+    // completion selected this row but before the bridge writes the frame.
+    const beforeWrite = claimRecovery ?? (workspace && queuedLifecycle !== undefined
+      ? () => promptConnectionReady(sessionId) && isCurrentPromptHost(sendOwner, workspace) &&
+          isCurrentHistoryLifecycle(sessionId, queuedLifecycle)
+      : undefined)
+    if (runtime && !sendRuntimeFrame(sessionId, frame, onUnknown, beforeWrite)) return false
     const writeBeforeCommit = !isDirectAgentSession && !runtime && !native && Boolean(queued || workspace)
     const firstDraft = !queued && frame.clientMessageId ? workspace?.getPendingFirstDraft(sessionId) : undefined
     const firstSend = firstDraft && !firstDraft.pendingFirstUuid && !phoneInputIds.has(firstDraft) &&
@@ -4930,7 +4946,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         prepareCliRuntime()
         // Runtime selection publishes synchronously and can retire this socket.
         if (sendOwner.aborted || workspace !== getPhoneWorkspace() ||
-            !(claimRecovery ? claimRecovery() : promptConnectionReady(sessionId))) {
+            !(beforeWrite ? beforeWrite() : promptConnectionReady(sessionId))) {
           return reportSendFailure()
         }
       } catch {
@@ -5461,7 +5477,59 @@ export const useChatStore = create<ChatStore>((setState, get) => {
     return true
   },
 
+  invalidatePhoneSession: async (sessionId, state) => {
+    const workspace = getPhoneWorkspace()
+    if (!workspace?.connected) return
+    const owner = connectionSignal()
+    const lifecycle = get().sessions[sessionId] ? advanceHistoryLifecycle(sessionId) : currentHistoryLifecycle(sessionId)
+    const isCurrent = () => workspace.connected && isCurrentPromptHost(owner, workspace) &&
+      isCurrentHistoryLifecycle(sessionId, lifecycle)
+    // Aborting an older read can synchronously retire its connection.
+    if (!isCurrent()) return
+    const session = get().sessions[sessionId]
+    const queue = session ? session.queuedUserMessages : workspace.getQueue(sessionId)
+    // Receipt tracking uses the exact submitted object. Only ordinary waiting
+    // rows can auto-send on completion and need a new, paused snapshot.
+    const canAutoSend = (row: QueuedUserMessage) => !row.paused && !row.delivery && !row.recoveredFromRewind
+    const paused = queue?.some(canAutoSend)
+      ? queue.map(row => canAutoSend(row) ? { ...row, paused: true } : row)
+      : queue
+    if (!session) {
+      if (paused && paused !== queue) workspace.saveQueue(sessionId, paused)
+      return
+    }
+
+    const pending = state === 'pending'
+    set(current => ({
+      sessions: updateSessionIn(current.sessions, sessionId, chat => ({
+        phoneMutationPending: pending,
+        queuedUserMessages: paused,
+        historyStatus: 'loading',
+        historyError: null,
+        historyPageLoading: false,
+        historyRecoveryStatus: undefined,
+        historyPage: undefined,
+        historyWindowed: false,
+        promptSuggestion: null,
+        // Cold hydration merges live arrivals. Drop the old transcript first
+        // so a removed turn cannot survive a partial read or a failed retry.
+        ...(!pending && {
+          historyHydrated: false,
+          messages: chat.messages.filter(row =>
+            row.type === 'user_text' && (row.pending || row.optimisticQueued || row.awaitingReplay)),
+        }),
+      })),
+    }))
+    if (pending || !isCurrent()) return
+    await get().loadHistory(sessionId)
+    const loaded = get().sessions[sessionId]
+    if (isCurrent() && loaded?.historyStatus === 'ready' && !loaded.historyWindowed && !loaded.messages.length) {
+      useSessionStore.getState().updateSessionMessageCount(sessionId, 0)
+    }
+  },
+
   loadHistory: async (sessionId, options) => {
+    if (get().sessions[sessionId]?.phoneMutationPending) return
     if (isSideChatSession(sessionId)) {
       set((state) => ({ sessions: updateSessionIn(state.sessions, sessionId, () => ({ historyStatus: 'ready', historyHydrated: true })) }))
       return
@@ -5472,6 +5540,8 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       set((state) => ({ sessions: updateSessionIn(state.sessions, sessionId, () => ({ historyPageLoading: false })) }))
     }
     const lifecycleGeneration = currentHistoryLifecycle(sessionId)
+    const workspace = getPhoneWorkspace()
+    const isCurrentRead = () => isCurrentHistoryLifecycle(sessionId, lifecycleGeneration) && workspace === getPhoneWorkspace()
     const existingLoad = historyLoadsInFlight.get(sessionId)
     if (existingLoad?.lifecycleGeneration === lifecycleGeneration) {
       return existingLoad.promise
@@ -5488,7 +5558,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
     // this, reopening a session that ran a workflow showed no trace of it —
     // the progress stream that populates the panel is live-only.
     void useWorkflowStore.getState().hydrateSession(sessionId).then(() => {
-      if (!isCurrentHistoryLifecycle(sessionId, lifecycleGeneration)) return
+      if (!isCurrentRead()) return
       const session = get().sessions[sessionId]
       const activity = session && pruneWorkflowActivity(sessionId, session)
       if (activity) set(state => ({ sessions: updateSessionIn(state.sessions, sessionId, () => activity) }))
@@ -5561,7 +5631,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
     load = (async () => {
       try {
         set((state) => {
-          if (!isCurrentHistoryLifecycle(sessionId, lifecycleGeneration)) return state
+          if (!isCurrentRead()) return state
           const session = state.sessions[sessionId]
           if (!session) return state
           return {
@@ -5589,7 +5659,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         )
         let historyApplied = false
         set((state) => {
-          if (!isCurrentHistoryLifecycle(sessionId, lifecycleGeneration)) return state
+          if (!isCurrentRead()) return state
           const session = state.sessions[sessionId]
           if (!session) return state
           const currentPreHydrationBoundary =
@@ -5896,7 +5966,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       } catch (error) {
         // Session may not have messages yet
         set((state) => {
-          if (!isCurrentHistoryLifecycle(sessionId, lifecycleGeneration)) return state
+          if (!isCurrentRead()) return state
           const session = state.sessions[sessionId]
           if (!session) return state
           const reloadCompletionGenerationChanged =
@@ -5965,7 +6035,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
     const skipReload = () => {
       if (requireApplied) throw new Error('History reload was not applied')
     }
-    if (isSideChatSession(sessionId)) return skipReload()
+    if (isSideChatSession(sessionId) || get().sessions[sessionId]?.phoneMutationPending) return skipReload()
     if (historyPageControllers.has(sessionId)) {
       historyPageControllers.get(sessionId)?.abort()
       historyPageControllers.delete(sessionId)
@@ -6385,6 +6455,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       const session = state.sessions[sessionId] ?? createDefaultSessionState(sessionId)
       const item = {
         ...message, ...expertiseSnapshot(expertise), id, createdAt: Date.now(),
+        ...(session.phoneMutationPending && { paused: true }),
         ...(message.recoveredFromRewind && { paused: true, [rewindHost]: message[rewindHost] ?? captureRewindHost() }),
       }
       const queue = session.queuedUserMessages ?? []

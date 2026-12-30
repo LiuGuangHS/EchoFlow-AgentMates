@@ -1,10 +1,23 @@
 import { expect, test } from 'bun:test'
 import {
-  isPhoneWorkflowSave, isPhoneWorkspaceRoute, isPhoneWorkspaceSession, phoneMarkdownFilename, phoneProjectDirectory,
+  isPhoneSessionInvalidation, isPhoneWorkflowSave, isPhoneWorkspaceRoute, isPhoneWorkspaceSession,
+  phoneMarkdownFilename, phoneProjectDirectory,
 } from './phoneWorkspace'
 
 const id = 'f13556e3-7d3c-4c34-a36b-bc8f92c32af4'
 const session = '/api/sessions/' + id
+
+test('native session invalidations carry only one transcript id and its mutation state', () => {
+  const event = { type: 'sessionInvalidated', sessionId: id, state: 'pending' }
+  for (const state of ['pending', 'changed', 'deleted'])
+    expect(isPhoneSessionInvalidation({ ...event, state })).toBe(true)
+  for (const patch of [
+    { type: 'send' }, { sessionId: 'other' }, { sessionId: id + '/messages' }, { sessionId: [id] },
+    { state: 'delete' }, { state: ['changed'] }, { state: null }, { host: 'other' }, { id: 1 }, { data: 'send' },
+  ]) expect(isPhoneSessionInvalidation({ ...event, ...patch })).toBe(false)
+  for (const value of [null, false, {}, [event], 'deleted'])
+    expect(isPhoneSessionInvalidation(value)).toBe(false)
+})
 
 test('native links and file exports identify a single workspace session', () => {
   expect(isPhoneWorkspaceSession(id)).toBe(true)
