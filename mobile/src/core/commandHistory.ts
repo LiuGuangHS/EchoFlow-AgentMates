@@ -1,6 +1,8 @@
+import { attachmentName } from '../../../src/shared/attachmentReferences'
+import { matchPromptCommand } from '../../../src/shared/promptCommand'
 import { parseUserMessageSegments } from '../../../src/shared/userMessageCapabilities'
 import { validSessionTarget } from './composerReferences'
-import type { ChatItem } from './types'
+import type { ChatItem, HistoryEntry } from './types'
 
 export function displayedSessionReferences(item: ChatItem) {
   return item.sessionReferences ?? item.commandHistory?.sessionReferences
@@ -50,4 +52,57 @@ export function readCommandHistory(texts: string[]): ChatItem['commandHistory'] 
     commands.push(body ? `${name} ${body}` : name)
   }
   if (commands.length) return { displayText: commands.join('\n'), sessionReferences }
+}
+
+type Attachments = NonNullable<ChatItem['attachments']>
+
+function selectedMaterials(entry: HistoryEntry, texts: string[], displayText: string) {
+  const { commandMaterials, selectedCommand } = entry
+  if (!commandMaterials || !selectedCommand || texts.filter(text => text.trim()).length !== 1) return
+  // The native bubble has no selection renderer. Use the exact prefix only to verify
+  // the command boundary, never as display text or an editable draft.
+  const { context = '' } = commandMaterials
+  if (typeof context !== 'string' || (selectedCommand.contextLength ?? 0) !== context.length) return
+  if (matchPromptCommand(context + displayText, selectedCommand)) return commandMaterials
+}
+
+function commandAttachments(materials: HistoryEntry['commandMaterials'], images: Attachments) {
+  if (!Array.isArray(materials?.attachments)) return images
+  const attachments: Attachments = []
+  let imageIndex = 0
+  for (const value of materials.attachments) {
+    if (!value || (value.type !== 'file' && value.type !== 'image')) continue
+    const { type, path, name, mimeType, isDirectory } = value
+    if (typeof path !== 'string' || !path.trim() || /[\0\r\n]/.test(path) || /^(?:data:|\w+:\/\/)/i.test(path)) continue
+    // Path-only uploads are labels. Only an existing transcript image block can supply preview bytes.
+    if (type === 'image') {
+      const normalized = path.replaceAll('\\', '/')
+      if (isDirectory || !/^(?:[a-z]:)?\//i.test(normalized) ||
+          !/\/uploads\/[^/]+\/[^/]+$/.test(normalized) || /\/\.{1,2}(?:\/|$)/.test(normalized)) continue
+    }
+    const inline = type === 'image' ? images[imageIndex] : undefined
+    const sameImage = inline && (!inline.path || inline.path === path)
+    if (sameImage) imageIndex++
+    attachments.push({
+      type, path,
+      name: typeof name === 'string' && name.trim() ? name : attachmentName(path),
+      ...(type === 'file' && isDirectory === true && { isDirectory: true }),
+      ...(typeof mimeType === 'string' && mimeType && { mimeType }),
+      ...(sameImage && inline),
+    })
+  }
+  return attachments.concat(images.slice(imageIndex))
+}
+
+export function commandHistoryFields(entry: HistoryEntry, texts: string[], images: Attachments = []) {
+  const commandHistory = readCommandHistory(texts)
+  if (!commandHistory) return
+  const text = commandHistory.displayText
+  const materials = selectedMaterials(entry, texts, text)
+  const attachments = commandAttachments(materials, images)
+  return {
+    commandHistory, text,
+    ...(attachments.length ? { attachments } : {}),
+    ...(!attachments.length && !materials?.context && { editableText: texts.join('\n') }),
+  }
 }

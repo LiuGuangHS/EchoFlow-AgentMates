@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { ApiError, type ApiClient } from './client'
+import { buildComposerMessage } from './chatComposer'
 import { queueNotificationApproval, takeNotificationApproval } from './approvalHandoff'
 import { acceptsRuntimeResponse, notificationPermissionResponse } from './chatActions'
 import { routeNotificationResponse } from './notifications'
@@ -1315,6 +1316,48 @@ describe('session synchronization', () => {
     }
   })
 
+  test.each(['buffered', 'user-only', 'late'])('a %s replay on reconnect keeps the identified command and its materials once', async timing => {
+    const xml = '<command-name>/agent</command-name><command-args>debugger 检查 @prior\n\n' +
+      '<session_references>\nRead the referenced history.\n[{"sessionId":"prior"}]\n</session_references></command-args>'
+    const attachments = [
+      { type: 'file' as const, isDirectory: true, path: '/work/src' },
+      { type: 'image' as const, path: '/tmp/fixture/uploads/session/photo.png' },
+    ]
+    const command = {
+      ...entry('turn', 'user', xml), selectedCommand: { kind: 'agent' as const, name: 'debugger' },
+      commandMaterials: { attachments },
+    }
+    const saved = history([command, entry('answer', 'assistant', 'Done')])
+    const h = harness(async () => saved, saved)
+    try {
+      const first = await h.ready()
+      first.drop()
+      h.timers.advance(500)
+      await flush()
+      const socket = h.sockets.at(-1)!
+      socket.open()
+      socket.snapshots()
+      if (timing === 'late') await flush()
+      const replay = {
+        type: 'user_message_replay' as const, messageUuid: 'turn', content: '/agent debugger 检查 @prior',
+        sessionReferences: [{ sessionId: 'prior' }],
+      }
+      socket.receive(replay)
+      if (timing === 'buffered') {
+        socket.receive({ type: 'content_delta', text: 'Done' })
+        socket.receive({ type: 'message_complete', usage: { input_tokens: 1, output_tokens: 1 } })
+      }
+      await flush()
+      expect(h.transport.state.items.map(item => item.text)).toEqual([replay.content, 'Done'])
+      expect(h.transport.state.items[0]).toMatchObject({ id: 'turn:0', attachments })
+      expect(h.transport.state.items[0].sessionReferences).toBeUndefined()
+      expect(h.transport.state.turnActive).toBe(false)
+      socket.receive({ ...replay, messageUuid: 'other-turn' })
+      expect(h.transport.state.items.map(item => item.sourceMessageId)).toEqual(['turn', 'answer', 'other-turn'])
+      expect(h.sockets.flatMap(s => s.sent).filter(frame => frame.type === 'user_message')).toEqual([])
+    } finally { h.transport.dispose() }
+  })
+
   test('partial persisted answer overlaps only the matching user-bounded live turn', async () => {
     const pending = deferred<HistoryPage>()
     const h = harness(async () => pending.promise)
@@ -2488,6 +2531,27 @@ describe('resumable streams', () => {
     expect(h.transport.connection).toBe('ready')
     return { socket, next }
   }
+
+  test.each(['first', 'steer', 'legacy'])('a picked command sends one complete %s frame without changing slash receipts', async kind => {
+    const streams = kind !== 'legacy'
+    const h = harness(undefined, undefined, undefined, { streams })
+    try {
+      const { socket, next } = streams ? await readyStream(h) : { socket: await h.ready(), next: 0 }
+      if (kind === 'steer') socket.frame(next, { type: 'status', state: 'streaming' })
+      const selectedCommand = { kind: 'workflow', name: 'audit' } as const
+      const message = buildComposerMessage('/audit 检查代码', [
+        { id: 'note', type: 'file', bytes: 1, name: 'note.txt', data: 'YQ==', mimeType: 'text/plain' },
+      ], false, [{ sessionId: 'prior' }], selectedCommand)
+      const onRejected = () => { throw new Error('Unexpected replay') }
+      const send = () => kind === 'steer' ? h.transport.steer(message, undefined, onRejected)
+        : h.transport.send(message, { firstTask: kind === 'first', onRejected })
+      expect(send()).toBe(true)
+      expect(send()).toBe(false)
+      expect(socket.sent.filter(frame => frame.type === 'user_message')).toEqual([
+        { ...message, selectedCommand, ...(streams && { cseq: 1 }) },
+      ])
+    } finally { h.transport.dispose() }
+  })
 
   test.each(['first', 'direct', 'steer'])('a correlated CLI refusal after resume returns the %s input exactly once', async kind => {
     const h = harness(undefined, undefined, undefined, { streams: true })

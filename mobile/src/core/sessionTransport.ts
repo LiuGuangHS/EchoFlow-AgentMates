@@ -26,6 +26,7 @@ import {
   sameReferences,
   normalizeHistory,
   parseServerEvent,
+  replaysStoredCommand,
   stitchLatestPage,
   type ChatState,
 } from './chat'
@@ -165,7 +166,7 @@ export class SessionTransport {
   #preSubscribeJoined = false
   #hydrating = false
   #priorLiveIds = new Set<string>()
-  #initialOverlapItems?: ChatItem[]
+  #initialOverlap?: { suffix: ChatItem[]; commandReplay: boolean }
   #awaitingPong = false
   #paginationPending = false
   #attemptStartedAt?: number
@@ -397,7 +398,7 @@ export class SessionTransport {
       }
       if (message.type === 'user_message') {
         this.#captureTurnBaseline()
-        this.#initialOverlapItems = undefined
+        this.#initialOverlap = undefined
         this.#pendingBaseIds = new Set(this.state.items.map((item) => item.id))
         this.#turnEpoch++
         let next = appendPendingUserMessage(this.state, message.content, message.attachments, message.sessionReferences)
@@ -821,11 +822,14 @@ export class SessionTransport {
       this.#historyReady = true
       const buffer = this.#buffer
       this.#buffer = []
-      this.#initialOverlapItems = buffer.some(
-        (event) => event.type === 'user_message_replay'
-      )
-        ? items
-        : undefined
+      const replay = buffer.find(event => event.type === 'user_message_replay')
+      const start = replay ? items.findLastIndex(item => item.type === 'user') : -1
+      // An identified command is already in history. Its replay supplies the turn boundary
+      // without inserting a second user row, so only the following output can overlap.
+      const commandReplay = !!replay && start >= 0 && replaysStoredCommand(items[start], replay)
+      this.#initialOverlap = start < 0 ? undefined : {
+        suffix: items.slice(commandReplay ? start + 1 : start), commandReplay,
+      }
       for (const event of buffer) this.#applyEvent(event)
       this.#hydrating = false
       this.#collapseInitialOverlap()
@@ -1081,7 +1085,7 @@ export class SessionTransport {
       }
       this.#setHistory(history)
       this.#historyEpoch++
-      this.#initialOverlapItems = undefined
+      this.#initialOverlap = undefined
       const uncertain = this.state.items.filter(
         (item) =>
           item.delivery === 'uncertain' &&
@@ -1297,36 +1301,35 @@ export class SessionTransport {
     )
   }
   #collapseInitialOverlap() {
-    const history = this.#initialOverlapItems
-    if (!history) return
+    if (!this.#initialOverlap) return
+    const { suffix, commandReplay } = this.#initialOverlap
+    if (commandReplay && this.#hydrating) return
     const live = this.state.items.filter((item) => item.id.startsWith('live:'))
     // Without the turn's user boundary there is no safe text-only overlap decision.
-    if (live[0]?.type !== 'user') return
-    const start = history.findLastIndex((item) => item.type === 'user')
-    if (start < 0) return
-    const suffix = history.slice(start)
+    if (!commandReplay && live[0]?.type !== 'user') return
     if (
       !suffix.length ||
       suffix.length > live.length ||
       !suffix.every((item, index) => compatiblePrefix(item, live[index]))
     )
       return
-    const beforeSubscription = new Map(
-      normalizeHistory(this.#preSubscribeHistory?.messages ?? []).map(
-        (item) => [item.id, item]
+    if (!commandReplay) {
+      const beforeSubscription = new Map(
+        normalizeHistory(this.#preSubscribeHistory?.messages ?? []).map(
+          (item) => [item.id, item]
+        )
       )
-    )
-    // Equal text from a completed pre-subscription turn is never evidence of overlap.
-    if (
-      suffix.some((item) => {
+      // Equal text from a completed pre-subscription turn is never evidence of overlap.
+      if (suffix.some((item) => {
         const prior = beforeSubscription.get(item.id)
         return prior && equivalent(prior, item)
-      })
-    )
-      return
-    const ids = new Set(suffix.map((item, index) =>
-      historySuppliesCommandImage(item, live[index]) ? live[index].id : item.id
-    ))
+      })) return
+    }
+    const ids = new Set(suffix.map((item, index) => {
+      const replay = live[index]
+      return commandReplay && !replay.pending && equivalent(item, replay) ? replay.id : item.id
+    }))
+    this.#initialOverlap = undefined
     if (this.state.items.some((item) => ids.has(item.id)))
       this.#publish({
         ...this.state,
@@ -1830,15 +1833,14 @@ function equivalent(a: ChatItem, b: ChatItem) {
     ((!a.attachments?.length && !b.attachments?.length) || sameMaterials(a, b))
   )
 }
-// An identified replay from another device carries only command text and references.
-// Keep the history bubble when it is the only copy of the image.
-function historySuppliesCommandImage(saved: ChatItem, live: ChatItem) {
-  return !!saved.commandHistory && !!saved.attachments?.length && !live.attachments?.length &&
+// The WS projection carries the command text and references, while history owns its materials.
+function identifiedCommandReplay(saved: ChatItem, live: ChatItem) {
+  return !!saved.commandHistory && !live.guideId &&
     live.delivery === 'confirmed' && !live.pending && !live.awaitingReplay && !!live.sourceMessageId &&
     saved.sourceMessageId === live.sourceMessageId
 }
 function sameMaterials(a: ChatItem, b: ChatItem) {
-  if (historySuppliesCommandImage(a, b)) return true
+  if (a.attachments?.length && !b.attachments?.length && identifiedCommandReplay(a, b)) return true
   return (
     !!a.attachments?.length &&
     a.attachments.length === b.attachments?.length &&
@@ -1846,6 +1848,7 @@ function sameMaterials(a: ChatItem, b: ChatItem) {
       const other = b.attachments![index]
       return (
         value.type === other.type &&
+        !!value.isDirectory === !!other.isDirectory &&
         value.data === other.data &&
         value.mimeType === other.mimeType &&
         value.path === other.path

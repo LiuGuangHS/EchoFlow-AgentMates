@@ -6,6 +6,18 @@ export type PromptCommandSelection = {
   contextLength?: number
 }
 
+/** User-supplied context and attachment references kept beside the original command XML. */
+export type PromptCommandMaterials = {
+  context?: string
+  attachments?: {
+    type: 'file' | 'image'
+    path: string
+    isDirectory?: boolean
+    name?: string
+    mimeType?: string
+  }[]
+}
+
 /** Only retain a supplied selection while its exact command is still at the original boundary. */
 export function matchPromptCommand(content: string, selection: unknown): PromptCommandSelection | undefined {
   if (!selection || typeof selection !== 'object' || !('kind' in selection) || !('name' in selection)) return

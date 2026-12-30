@@ -17,7 +17,7 @@ import {
   restoreImageReplay,
   validateMessageSize,
 } from './chatComposer'
-import { readCommandHistory } from './commandHistory'
+import { commandHistoryFields, displayedSessionReferences } from './commandHistory'
 import { reduceSubagents } from './subagentLive'
 import { isTeammateEnvelope, teammateMessages } from './teammateEnvelope'
 import { antigravityView, applyRuntimeFrame, runtimeApproval, runtimeFrame, type RuntimeView } from './chatRuntime'
@@ -382,19 +382,17 @@ export function normalizeHistory(
       blocks.every((block) => string(block) || (record(block)?.type === 'text' && string(record(block)?.text)))
         ? blocks.map((block) => string(block) ? block : block.text)
         : undefined
-    const editableText = userText?.join('\n')
-    const commandHistory = userText && readCommandHistory(userText)
-    if (commandHistory) {
+    const command = userText && commandHistoryFields(entry, userText)
+    if (command) {
       items.push({
         ...entryFields,
         id: `${entry.id}:0`,
         type: 'user',
-        commandHistory,
-        text: commandHistory.displayText,
-        editableText,
+        ...command,
       })
       continue
     }
+    const editableText = userText?.join('\n')
     const envelope = editableText && !draftSkill(editableText) && teammateMessages(editableText)
     if (envelope) {
       if (options.teammates === 'show')
@@ -453,19 +451,23 @@ export function normalizeHistory(
           else text.push(value)
         }
       }
-      const command = readCommandHistory(text)
-      const restored = restoreFileReferences(command?.displayText ?? text.join('\n'))
+      const inlineImages = applyImageMetadata(images, metadata)
+      const imageCommand = commandHistoryFields(entry, text, inlineImages)
+      if (imageCommand) {
+        items.push({ ...entryFields, id: `${entry.id}:0`, type: 'user', ...imageCommand })
+        continue
+      }
+      const restored = restoreFileReferences(text.join('\n'))
       items.push({
         ...entryFields,
         id: `${entry.id}:0`,
         type: 'user',
-        ...(command && { commandHistory: command }),
         text: attachmentOnlyPlaceholder(restored.text.trim())
           ? ''
           : restored.text,
         attachments: [
           ...restored.attachments,
-          ...applyImageMetadata(images, metadata),
+          ...inlineImages,
         ],
       })
       continue
@@ -827,6 +829,12 @@ export function matchesInputReplay(item: ChatItem, uuid?: string) {
   return item.expectedReplayUuid === undefined || item.expectedReplayUuid === uuid
 }
 
+export function replaysStoredCommand(item: ChatItem, replay: Extract<ServerEvent, { type: 'user_message_replay' }>) {
+  return !!item.commandHistory && !replay.guideId && requestId(replay.messageUuid) &&
+    item.sourceMessageId === replay.messageUuid && item.text === replay.content &&
+    sameReferences(displayedSessionReferences(item), replay.sessionReferences)
+}
+
 /** Local user intent, separate from server events. Call only after socket.send succeeds. */
 export function appendPendingUserMessage(
   state: ChatState,
@@ -1156,6 +1164,8 @@ function reduceChat(state: ChatState, event: ServerEvent): ChatState {
       return { ...next, status: permissionStatus(next) }
     }
     case 'user_message_replay': {
+      // The identified XML record already owns this bubble. A late frame cannot confirm another draft.
+      if (event.messageUuid && state.items.some(item => replaysStoredCommand(item, event))) return state
       if (event.guideId && state.items.some(item => item.type === 'user' && !item.awaitingReplay &&
           (item.guideId === event.guideId || (!!event.messageUuid && item.sourceMessageId === event.messageUuid)))) return state
       // 成员发给队长的消息开启了队长的新一轮，但不是用户发言（和桌面端一致）。

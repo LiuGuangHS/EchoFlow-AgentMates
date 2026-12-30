@@ -3,6 +3,7 @@ import type {
   ServerMessage,
   TokenUsage,
 } from '../../../src/server/ws/events'
+import type { PromptCommandMaterials, PromptCommandSelection } from '../../../src/shared/promptCommand'
 /** Wire types are imported as types only: no desktop/server runtime is bundled. */
 export type {
   ClientMessage,
@@ -75,6 +76,8 @@ export type CreateSessionInput = {
 export type HistoryEntry = {
   id: string
   sessionReferences?: { sessionId: string }[]
+  selectedCommand?: PromptCommandSelection
+  commandMaterials?: PromptCommandMaterials
   type: 'user' | 'assistant' | 'system' | 'tool_use' | 'tool_result'
   content: unknown
   timestamp: string
