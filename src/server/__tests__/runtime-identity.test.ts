@@ -1,5 +1,6 @@
 import { expect, test } from 'bun:test'
 import { EventEmitter } from 'node:events'
+import { appendFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { startAcpWorkspace } from './acpWorkspace.js'
 import { listenAntigravityRuntime } from '../services/antigravityLifecycle.js'
@@ -23,6 +24,24 @@ const installation = {
   executablePath: join(import.meta.dir, '../runtime/__fixtures__/fixtureAcpAgent.ts'),
   accountState: 'unknown', epoch: 0, acpFlag: '--stdio',
 }
+
+test('ACP polling observes only complete call records and surfaces a malformed committed record', async () => {
+  const lab = await startAcpWorkspace()
+  try {
+    const marker = join(lab.home, 'acp.calls')
+    const calls = () => lab.calls('session/new')
+    writeFileSync(marker, '')
+    expect(calls()).toEqual([])
+    appendFileSync(marker, '{"method":"session/new","params":{"id":1}}\n{"method":"session/new"')
+    expect(calls()).toEqual([{ id: 1 }])
+    appendFileSync(marker, ',"params":{"id":2}}\n')
+    expect(calls()).toEqual([{ id: 1 }, { id: 2 }])
+    appendFileSync(marker, '{bad}\n')
+    expect(calls).toThrow(SyntaxError)
+  } finally {
+    await lab.close()
+  }
+})
 
 test('desktop logout retires approvals and rejects delayed snapshots and stale accounts without changing session ownership', async () => {
   const lab = await startAcpWorkspace()

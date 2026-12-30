@@ -38,8 +38,14 @@ export async function startAcpWorkspace(env: Record<string, string> = {}) {
     },
   }))
   host.registerDriver(createAntigravityDriver({ resolveCommand: () => [process.execPath, fixture, 'acp', '--stdio'] }))
-  const calls = (method: string) => !existsSync(marker) ? [] : readFileSync(marker, 'utf8').trim().split('\n')
-    .map((line): Call => JSON.parse(line)).filter(call => call.method === method).map(call => call.params)
+  function calls(method: string) {
+    if (!existsSync(marker)) return []
+    // The child may still be appending its last record. A newline commits it.
+    const records = readFileSync(marker, 'utf8').split('\n').slice(0, -1)
+    return records.map((line): Call => JSON.parse(line))
+      .filter(call => call.method === method)
+      .map(call => call.params)
+  }
 
   async function api(route: string, body?: object, method = 'POST', local = true, signal?: AbortSignal) {
     return fetch('http://127.0.0.1:' + server.port + '/api/sessions/' + route, {
