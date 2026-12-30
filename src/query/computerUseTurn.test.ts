@@ -241,6 +241,31 @@ test('a tool continuation drains literal slash text and leaves the SDK command q
   expect(queue.getCommandQueueSnapshot()).toMatchObject([command])
 })
 
+test('a REPL tool continuation leaves bridge command checks to the next prompt turn', async () => {
+  const bridge = {
+    mode: 'prompt' as const,
+    value: [{ type: 'text' as const, text: 'context' }, { type: 'text' as const, text: '/review patch' }],
+    uuid: randomUUID(), bridgeOrigin: true, skipSlashCommands: true,
+  }
+  const plain = { ...bridge, uuid: randomUUID(), value: 'follow-up' }
+  const notice = { ...bridge, uuid: randomUUID(), isSynthetic: true }
+  const delivered: unknown[] = []
+  const turn = startTurn(() => {
+    queue.enqueue(bridge)
+    queue.enqueue(plain)
+    queue.enqueue(notice)
+  }, messages => {
+    for (const message of messages) {
+      if (message.type === 'attachment' && message.attachment.type === 'queued_command') {
+        delivered.push(message.attachment.source_uuid)
+      }
+    }
+  }, { querySource: 'repl_main_thread' })
+  for await (const _message of turn) { /* finish tool processing */ }
+  expect(delivered).toEqual([plain.uuid, notice.uuid])
+  expect(queue.getCommandQueueSnapshot()).toMatchObject([bridge])
+})
+
 test('closing the SDK iterator releases its active Computer Use lock', async () => {
   let owner = Symbol()
   let sawResult = false

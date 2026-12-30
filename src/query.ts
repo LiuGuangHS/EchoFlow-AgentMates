@@ -1697,13 +1697,13 @@ async function* queryLoop(
     // only; subagents never see the prompt stream.
     // eslint-disable-next-line custom-rules/require-tool-match-name -- ToolUseBlock.name has no aliases
     const sleepRan = toolUseBlocks.some(b => b.name === SLEEP_TOOL_NAME)
-    const isMainThread =
-      querySource.startsWith('repl_main_thread') || querySource === 'sdk'
+    const isRepl = querySource.startsWith('repl_main_thread')
+    const isMainThread = isRepl || querySource === 'sdk'
     const currentAgentId = toolUseContext.agentId
     const queuedCommandsSnapshot = getCommandsByMaxPriority(
       sleepRan ? 'later' : 'next',
     ).filter(cmd => {
-      if (isSlashCommand(cmd)) return false
+      if (isSlashCommand(cmd, isRepl ? 'repl' : 'sdk')) return false
       // Explicit desktop requests need their own SDK turn and its refreshed
       // Computer Use inventory. Do not merge them into a general-tool turn.
       if (querySource === 'sdk' && requiresComputerUse(cmd)) return false

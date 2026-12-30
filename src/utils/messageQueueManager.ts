@@ -534,11 +534,12 @@ export function getCommandsByMaxPriority(
  * Returns true if the command is a slash command that should be routed through
  * processSlashCommand rather than sent to the model as text.
  *
- * Bridge/CCR messages with `skipSlashCommands` and synthetic SDK notices
- * carry literal model input.
+ * The REPL checks bridge-safe commands when it processes a new prompt.
+ * Keep the skip flag on that input until the dispatcher has checked it.
  */
-export function isSlashCommand(cmd: QueuedCommand): boolean {
-  if (cmd.skipSlashCommands || cmd.isSynthetic) return false
+export function isSlashCommand(cmd: QueuedCommand, source: 'sdk' | 'repl' = 'sdk'): boolean {
+  if (cmd.isSynthetic || cmd.mode === 'task-notification') return false
+  if (cmd.skipSlashCommands && !(source === 'repl' && cmd.bridgeOrigin)) return false
   if (typeof cmd.value === 'string') return cmd.value.trim().startsWith('/')
 
   // processUserInput reads a command only from a final text block. Earlier

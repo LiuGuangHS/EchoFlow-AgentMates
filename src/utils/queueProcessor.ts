@@ -20,15 +20,7 @@ function isLiteralNotice(cmd: QueuedCommand): boolean {
 }
 
 function needsOwnTurn(cmd: QueuedCommand): boolean {
-  if (cmd.mode === 'bash') return true
-  if (isLiteralNotice(cmd)) return false
-
-  // The REPL resolves bridge commands through isBridgeSafeCommand even with
-  // skipSlashCommands set. Reserve a turn for that decision, passing the
-  // original flags through to processUserInput.
-  return isSlashCommand(
-    cmd.bridgeOrigin ? { mode: cmd.mode, value: cmd.value } : cmd,
-  )
+  return cmd.mode === 'bash' || isSlashCommand(cmd, 'repl')
 }
 
 /**
