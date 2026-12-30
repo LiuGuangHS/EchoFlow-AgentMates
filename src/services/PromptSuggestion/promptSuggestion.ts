@@ -23,6 +23,7 @@ import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   logEvent,
 } from '../analytics/index.js'
+import { contextCacheCreationTokens, usageCount } from '../api/emptyUsage.js'
 import { currentLimits } from '../claudeAiLimits.js'
 import { isSpeculationEnabled, startSpeculation } from './speculation.js'
 
@@ -243,13 +244,13 @@ const MAX_PARENT_UNCACHED_TOKENS = 10_000
 export function getParentCacheSuppressReason(
   lastAssistantMessage: ReturnType<typeof getLastAssistantMessage>,
 ): string | null {
-  if (!lastAssistantMessage) return null
+  const usage = lastAssistantMessage?.message.usage
+  if (!usage) return null
 
-  const usage = lastAssistantMessage.message.usage
-  const inputTokens = usage.input_tokens ?? 0
-  const cacheWriteTokens = usage.cache_creation_input_tokens ?? 0
+  const inputTokens = usageCount(usage.input_tokens)
+  const cacheWriteTokens = contextCacheCreationTokens(usage)
   // The fork re-processes the parent's output (never cached) plus its own prompt.
-  const outputTokens = usage.output_tokens ?? 0
+  const outputTokens = usageCount(usage.output_tokens)
 
   return inputTokens + cacheWriteTokens + outputTokens >
     MAX_PARENT_UNCACHED_TOKENS

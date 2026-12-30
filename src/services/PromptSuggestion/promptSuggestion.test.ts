@@ -1,14 +1,44 @@
 import { describe, expect, test } from 'bun:test'
 import { isUserStartedCommand as isQueuedUserPrompt } from '../../types/textInputTypes.js'
+import { createAssistantMessage } from '../../utils/messages.js'
+import { EMPTY_USAGE } from '../api/emptyUsage.js'
 import {
   cleanSuggestionCandidate,
   countSuggestionWords,
+  getParentCacheSuppressReason,
   isUserStartedCommand,
   shouldFilterSuggestion,
 } from './promptSuggestion.js'
 
 const filtered = (suggestion: string) =>
   shouldFilterSuggestion(suggestion, 'user_intent', 'sdk')
+
+test('suggestions only suppress parents above 10,000 uncached tokens', () => {
+  const usage = {
+    ...EMPTY_USAGE, input_tokens: 9_990, cache_creation_input_tokens: 5,
+    cache_read_input_tokens: 20_000, output_tokens: 5,
+  }
+  const parent = createAssistantMessage({ content: 'Review', usage })
+  expect(getParentCacheSuppressReason(parent)).toBeNull()
+  usage.output_tokens++
+  expect(getParentCacheSuppressReason(parent)).toBe('cache_cold')
+  delete parent.message.usage
+  expect(getParentCacheSuppressReason(parent)).toBeNull()
+  expect(getParentCacheSuppressReason(undefined)).toBeNull()
+})
+
+test('parent usage ignores invalid counts and includes split cache writes once', () => {
+  const usage = {
+    ...EMPTY_USAGE, input_tokens: 9_996, output_tokens: -10,
+    cache_creation: { ephemeral_5m_input_tokens: 3, ephemeral_1h_input_tokens: 2 },
+  }
+  const parent = createAssistantMessage({ content: 'Review', usage })
+  expect(getParentCacheSuppressReason(parent)).toBe('cache_cold')
+  usage.input_tokens--
+  usage.cache_creation_input_tokens = 5
+  usage.output_tokens = Infinity
+  expect(getParentCacheSuppressReason(parent)).toBeNull()
+})
 
 describe('countSuggestionWords', () => {
   test('counts Han characters as half a word and keeps whitespace words whole', () => {

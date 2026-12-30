@@ -20,6 +20,7 @@ import {
   logEvent,
 } from '../analytics/index.js'
 import type { CachedMCEditsBlock, CachedMCPinnedEdits } from '../api/claude.js'
+import { getCacheDeletedInputTokens } from '../api/emptyUsage.js'
 import { notifyCacheDeletion } from '../api/promptCacheBreakDetection.js'
 import { roughTokenCountEstimation } from '../tokenEstimation.js'
 import {
@@ -412,15 +413,7 @@ function cachedMicrocompactPath(
     // Capture the baseline cumulative cache_deleted_input_tokens from the last
     // assistant message so we can compute a per-operation delta after the API call
     const lastAsst = messages.findLast(m => m.type === 'assistant')
-    const baseline =
-      lastAsst?.type === 'assistant'
-        ? ((
-            lastAsst.message.usage as unknown as Record<
-              string,
-              number | undefined
-            >
-          )?.cache_deleted_input_tokens ?? 0)
-        : 0
+    const baseline = getCacheDeletedInputTokens(lastAsst?.message.usage) ?? 0
 
     return {
       messages,

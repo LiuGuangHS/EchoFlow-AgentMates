@@ -11,6 +11,7 @@ import type {
   Message,
   UserMessage,
 } from '../types/message.js'
+import { normalizeUsage, reportedCost, validUsageCount } from './api/emptyUsage.js'
 import type { StreamQueryMessage } from './api/streamRetry.js'
 import { getCwd } from '../utils/cwd.js'
 import { env } from '../utils/env.js'
@@ -165,8 +166,21 @@ function addCachedCostToTotalSessionCost(
   if (message.type !== 'assistant') {
     return
   }
-  const model = message.message.model
-  const usage = message.message.usage
+  const { model, usage: recorded } = message.message
+  if (typeof model !== 'string' || !model.trim() || !recorded) return
+  // A provider can report an amount (including zero) without token counts.
+  const usage = (recorded.input_tokens == null || recorded.output_tokens == null) && reportedCost(recorded)
+    ? normalizeUsage(recorded)
+    : recorded
+  // Old fixtures can still be replayed even when their counters are unusable.
+  if (usage.iterations != null && (!Array.isArray(usage.iterations) || usage.iterations.some(item => !item))) return
+  if (!validUsageCount(usage.input_tokens) || !validUsageCount(usage.output_tokens)) return
+  const optionalCounts = [
+    usage.cache_read_input_tokens,
+    usage.cache_creation_input_tokens,
+    usage.server_tool_use?.web_search_requests,
+  ]
+  if (optionalCounts.some(count => count != null && !validUsageCount(count))) return
   const costUSD = calculateUSDCost(model, usage)
   addToTotalSessionCost(costUSD, usage, model)
 }

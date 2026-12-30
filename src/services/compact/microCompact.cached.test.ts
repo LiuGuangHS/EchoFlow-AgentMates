@@ -26,11 +26,12 @@ if (!mode) {
     try {
       const child = Bun.spawnSync([
         process.execPath, '--no-env-file', '--no-install', '--feature=TRANSCRIPT_CLASSIFIER',
-        '--feature=CACHED_MICROCOMPACT', 'test', '--isolate',
+        '--feature=CACHED_MICROCOMPACT', 'test', '--isolate', '--max-concurrency=1', '--timeout=20000',
         '--preload', join(import.meta.dir, '../../../preload.ts'), import.meta.path,
       ], {
         cwd: home,
         env: createSandboxedTestEnvironment(home, {
+          PATH: process.env.PATH ?? '',
           CACHED_MC_FIXTURE: scenario,
           ANTHROPIC_API_KEY: 'offline-cache-fixture',
           CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
@@ -157,4 +158,27 @@ if (!mode) {
     expect(mc.consumePendingCacheEdits()).toBeNull()
     expect(mc.getPinnedCacheEdits()).toEqual([])
   })
+
+  if (mode === 'available') {
+    test('cache edits take a safe numeric baseline from the last assistant', async () => {
+      const ctx = createToolUseContext(getDefaultAppState())
+      const call = createAssistantMessage({ content: [{
+        type: 'tool_use', id: 'read-1', name: 'Read', input: { file_path: 'a' }, caller: { type: 'direct' },
+      }] })
+      const result = createUserMessage({ content: [
+        { type: 'tool_result', tool_use_id: 'read-1', content: 'file' },
+      ] })
+      const baselines = []
+      for (const count of [10, 0, undefined, '22', -1, Infinity, 2.5, Number.MAX_SAFE_INTEGER + 1]) {
+        const latest = createAssistantMessage({ content: 'Read complete' })
+        if (count === undefined) delete latest.message.usage
+        else Object.assign(latest.message.usage, { cache_deleted_input_tokens: count })
+        deletions.mockReturnValueOnce(['read-1'])
+        const edit = await mc.microcompactMessages([call, result, latest], ctx, 'repl_main_thread')
+        baselines.push(edit.compactionInfo?.pendingCacheEdits?.baselineCacheDeletedTokens)
+        mc.resetMicrocompactState()
+      }
+      expect(baselines).toEqual([10, 0, 0, 0, 0, 0, 0, 0])
+    })
+  }
 }

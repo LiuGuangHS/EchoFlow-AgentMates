@@ -24,9 +24,11 @@ import { buildSubagentLookups, createAssistantMessage, EMPTY_LOOKUPS } from '../
 import type { ModelAlias } from '../../utils/model/aliases.js';
 import { getMainLoopModel, parseUserSpecifiedModel, renderModelName } from '../../utils/model/model.js';
 import type { Theme, ThemeName } from '../../utils/theme.js';
+import { getTokenCountFromUsage } from '../../utils/tokens.js'
 import type { outputSchema, Progress, RemoteLaunchedOutput } from './AgentTool.js';
 import { inputSchema } from './AgentTool.js';
 import { getAgentColor } from './agentColorManager.js';
+import { agentResultUsage } from './agentToolUtils.js'
 import { GENERAL_PURPOSE_AGENT } from './built-in/generalPurposeAgent.js';
 const MAX_PROGRESS_MESSAGES_TO_SHOW = 3;
 
@@ -275,20 +277,7 @@ export function renderToolResultMessage(data: Output, progressMessagesForMessage
   const completionMessage = `Done (${result.join(' · ')})`;
   const finalAssistantMessage = createAssistantMessage({
     content: completionMessage,
-    // Replayed tool results can predate these nullable SDK fields.
-    usage: {
-      cache_creation_input_tokens: null,
-      cache_read_input_tokens: null,
-      server_tool_use: null,
-      service_tier: null,
-      cache_creation: null,
-      fallback_credit: null,
-      output_tokens_details: null,
-      inference_geo: null,
-      iterations: null,
-      speed: null,
-      ...usage
-    }
+    usage: agentResultUsage(usage)
   });
   return <Box flexDirection="column">
       {isTranscriptMode && prompt && <MessageResponse>
@@ -343,6 +332,14 @@ export function renderToolUseTag(input: Partial<{
   return <>{tags}</>;
 }
 const INITIALIZING_TEXT = 'Initializing…';
+function latestAgentTokens(progressMessages: ProgressMessage<Progress>[]): number | null {
+  const latest = progressMessages.findLast((msg): msg is ProgressMessage<AgentToolProgress> =>
+    hasProgressMessage(msg.data) && msg.data.message.type === 'assistant'
+  )?.data.message
+  const usage = latest?.type === 'assistant' ? latest.message.usage : undefined
+  return usage ? getTokenCountFromUsage(agentResultUsage(usage)) : null
+}
+
 export function renderToolUseProgressMessage(progressMessages: ProgressMessage<Progress>[], {
   tools,
   verbose,
@@ -369,7 +366,7 @@ export function renderToolUseProgressMessage(progressMessages: ProgressMessage<P
   // This prevents flickers when the terminal size is too small to render all the dynamic content
   const toolToolRenderLinesEstimate = (inProgressToolCallCount ?? 1) * ESTIMATED_LINES_PER_TOOL + TERMINAL_BUFFER_LINES;
   const shouldUseCondensedMode = !isTranscriptMode && terminalSize && terminalSize.rows && terminalSize.rows < toolToolRenderLinesEstimate;
-  const getProgressStats = () => {
+  if (shouldUseCondensedMode) {
     const toolUseCount = count(progressMessages, msg => {
       if (!hasProgressMessage(msg.data)) {
         return false;
@@ -377,27 +374,12 @@ export function renderToolUseProgressMessage(progressMessages: ProgressMessage<P
       const message = msg.data.message;
       return message.message.content.some(content => content.type === 'tool_use');
     });
-    const latestAssistant = progressMessages.findLast((msg): msg is ProgressMessage<AgentToolProgress> => hasProgressMessage(msg.data) && msg.data.message.type === 'assistant');
-    let tokens = null;
-    if (latestAssistant?.data.message.type === 'assistant') {
-      const usage = latestAssistant.data.message.message.usage;
-      tokens = (usage.cache_creation_input_tokens ?? 0) + (usage.cache_read_input_tokens ?? 0) + usage.input_tokens + usage.output_tokens;
-    }
-    return {
-      toolUseCount,
-      tokens
-    };
-  };
-  if (shouldUseCondensedMode) {
-    const {
-      toolUseCount,
-      tokens
-    } = getProgressStats();
+    const tokens = latestAgentTokens(progressMessages)
     return <MessageResponse height={1}>
         <Text dimColor>
           In progress… · <Text bold>{toolUseCount}</Text> tool{' '}
           {toolUseCount === 1 ? 'use' : 'uses'}
-          {tokens && ` · ${formatNumber(tokens)} tokens`} ·{' '}
+          {tokens !== null && ` · ${formatNumber(tokens)} tokens`} ·{' '}
           <ConfigurableShortcutHint action="app:toggleTranscript" context="Global" fallback="ctrl+o" description="expand" parens />
         </Text>
       </MessageResponse>;
@@ -505,15 +487,9 @@ function calculateAgentStats(progressMessages: ProgressMessage<Progress>[]): {
     const message = msg.data.message;
     return message.type === 'user' && message.message.content.some(content => content.type === 'tool_result');
   });
-  const latestAssistant = progressMessages.findLast((msg): msg is ProgressMessage<AgentToolProgress> => hasProgressMessage(msg.data) && msg.data.message.type === 'assistant');
-  let tokens = null;
-  if (latestAssistant?.data.message.type === 'assistant') {
-    const usage = latestAssistant.data.message.message.usage;
-    tokens = (usage.cache_creation_input_tokens ?? 0) + (usage.cache_read_input_tokens ?? 0) + usage.input_tokens + usage.output_tokens;
-  }
   return {
     toolUseCount,
-    tokens
+    tokens: latestAgentTokens(progressMessages)
   };
 }
 export function renderGroupedAgentToolUse(toolUses: Array<{

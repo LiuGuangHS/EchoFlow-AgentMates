@@ -6,6 +6,7 @@ import {
   switchSession,
 } from '../../bootstrap/state.js'
 import * as sdkEventQueue from '../../utils/sdkEventQueue.js'
+import { EMPTY_USAGE } from '../../services/api/emptyUsage.js'
 import { getDefaultAppState } from '../../state/AppStateStore.js'
 import { createTaskStateBase } from '../../Task.js'
 import type { LocalAgentTaskState } from '../../tasks/LocalAgentTask/LocalAgentTask.js'
@@ -51,6 +52,54 @@ describe('runAsyncAgentLifecycle', () => {
 
   afterEach(() => {
     resetCommandQueue()
+  })
+
+  test('unmetered tool calls retain activity and the last measured progress in the notification', async () => {
+    const taskId = 'agent-unmetered'
+    const abortController = new AbortController()
+    const task = runningTask(taskId, 'Review', 'toolu_agent', abortController)
+    const context = createToolUseContext({ ...getDefaultAppState(), tasks: { [taskId]: task } })
+    const call = createAssistantMessage({
+      content: [{ type: 'tool_use', id: 'read', name: 'Read', input: {}, caller: { type: 'direct' } }],
+    })
+    const reply = createAssistantMessage({ content: 'Review complete' })
+    delete call.message.usage
+    delete reply.message.usage
+    await runAsyncAgentLifecycle({
+      taskId,
+      abortController,
+      async *makeStream() {
+        yield createAssistantMessage({
+          content: 'Reading',
+          usage: { ...EMPTY_USAGE, input_tokens: 40, cache_read_input_tokens: 7, output_tokens: 3 },
+        })
+        yield call
+        yield createUserMessage({ content: [{ type: 'tool_result', tool_use_id: 'read', content: 'file' }] })
+        yield reply
+      },
+      metadata: {
+        prompt: 'Review', resolvedAgentModel: 'fixture', agentType: 'general-purpose',
+        startTime: Date.now(), isBuiltInAgent: true, isAsync: true,
+      },
+      description: 'Review',
+      parentToolUseId: 'toolu_agent',
+      toolUseContext: { ...context, toolUseId: 'toolu_agent' },
+      rootSetAppState: context.setAppState,
+      agentIdForCleanup: taskId,
+      enableSummarization: false,
+      getWorktreeResult: async () => ({}),
+    })
+    expect(context.getAppState().tasks[taskId]).toMatchObject({
+      status: 'completed',
+      progress: { tokenCount: 50, toolUseCount: 1, lastActivity: { toolName: 'Read' } },
+      result: { totalTokens: 0, totalToolUseCount: 1 },
+    })
+    expect(call.message).not.toHaveProperty('usage')
+    expect(reply.message).not.toHaveProperty('usage')
+    expect(getCommandQueue()).toHaveLength(1)
+    const notification = String(getCommandQueue()[0]?.value)
+    expect(notification).toContain('Review complete')
+    expect(notification).toContain('<total_tokens>50</total_tokens>')
   })
 
   test('notifies the parent before post-completion cleanup finishes', async () => {

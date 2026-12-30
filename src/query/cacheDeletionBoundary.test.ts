@@ -1,0 +1,82 @@
+import { feature } from 'bun:bundle'
+import { expect, test } from 'bun:test'
+import { randomUUID } from 'node:crypto'
+import { mkdtempSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { createSandboxedTestEnvironment, removeTestSandbox } from '../../scripts/pr/test-environment.js'
+import type { MicrocompactResult } from '../services/compact/microCompact.js'
+
+const mode = process.env.QUERY_CACHE_DELETION_FIXTURE
+if (!mode) {
+  test.each(['enabled', 'disabled'])('query cache deletion boundaries (%s)', scenario => {
+    const home = mkdtempSync(join(tmpdir(), 'query-cache-deletion-'))
+    try {
+      const child = Bun.spawnSync([
+        process.execPath, '--no-install', '--feature=TRANSCRIPT_CLASSIFIER',
+        ...(scenario === 'enabled' ? ['--feature=CACHED_MICROCOMPACT'] : []),
+        '--no-env-file', 'test', '--max-concurrency=1', '--timeout=20000',
+        '--preload', join(import.meta.dir, '../../preload.ts'), import.meta.path,
+      ], {
+        cwd: home,
+        env: createSandboxedTestEnvironment(home, {
+          PATH: process.env.PATH ?? '', QUERY_CACHE_DELETION_FIXTURE: scenario,
+          ANTHROPIC_API_KEY: 'offline-query-fixture', CLAUDE_CODE_SIMPLE: '1',
+          CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+          DISABLE_TELEMETRY: '1',
+        }),
+        timeout: 15_000,
+      })
+      expect(child.exitCode, child.stderr.toString() + child.stdout.toString()).toBe(0)
+    } finally {
+      removeTestSandbox(home, 'query-cache-deletion')
+    }
+  }, 20_000)
+} else {
+  const { createToolUseContext } = await import('../../tests/fixtures/toolUseContext.js')
+  const { getDefaultAppState } = await import('../state/AppStateStore.js')
+  const { createAssistantMessage, createUserMessage } = await import('../utils/messages.js')
+  const { asSystemPrompt } = await import('../utils/systemPromptType.js')
+  const { query } = await import('../query.js')
+
+  test('only positive numeric increases produce a boundary for the edited tool', async () => {
+    expect(feature('CACHED_MICROCOMPACT') ? 'enabled' : 'disabled').toBe(mode)
+    const boundaries = []
+    for (const count of [22, 10, 7, 0, undefined, '22', Infinity, 15.5, Number.MAX_SAFE_INTEGER + 1]) {
+      const reply = createAssistantMessage({ content: 'Done' })
+      if (count === undefined) delete reply.message.usage
+      else Object.assign(reply.message.usage, { cache_deleted_input_tokens: count })
+      const turn = query({
+        messages: [createUserMessage({ content: 'Read the fixture' })],
+        systemPrompt: asSystemPrompt([]), userContext: {}, systemContext: {},
+        toolUseContext: createToolUseContext(getDefaultAppState()), querySource: 'sdk',
+        canUseTool: async () => { throw new Error('Unexpected tool call') },
+        deps: {
+          uuid: randomUUID,
+          microcompact: async (messages): Promise<MicrocompactResult> => ({
+            messages,
+            compactionInfo: {
+              pendingCacheEdits: {
+                trigger: 'auto', deletedToolIds: ['read-1'], baselineCacheDeletedTokens: 10,
+              },
+            },
+          }),
+          autocompact: async () => ({ wasCompacted: false }),
+          callModel: async function* () { yield reply },
+        },
+      })
+      const replies = []
+      for await (const message of turn) {
+        if (message.type === 'assistant') replies.push(message.uuid)
+        if (message.type === 'system' && message.subtype === 'microcompact_boundary') {
+          const { tokensSaved, compactedToolIds } = message.microcompactMetadata
+          boundaries.push({ count, tokensSaved, compactedToolIds })
+        }
+      }
+      expect(replies).toEqual([reply.uuid])
+    }
+    expect(boundaries).toEqual(mode === 'enabled'
+      ? [{ count: 22, tokensSaved: 12, compactedToolIds: ['read-1'] }]
+      : [])
+  })
+}

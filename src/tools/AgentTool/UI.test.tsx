@@ -9,7 +9,7 @@ import { asAgentId } from '../../types/ids.js'
 import type { AgentToolProgress } from '../../types/tools.js'
 import * as messages from '../../utils/messages.js'
 import type { AgentToolResult } from './agentToolResult.js'
-import { renderToolResultMessage, renderToolUseProgressMessage } from './UI.js'
+import { renderGroupedAgentToolUse, renderToolResultMessage, renderToolUseProgressMessage } from './UI.js'
 
 const legacyUsage = {
   input_tokens: 21,
@@ -87,6 +87,40 @@ function agentProgress(message: AgentToolProgress['message']) {
       prompt: 'Review',
       message,
     },
+  })
+}
+
+function renderProgress(mode: 'compact' | 'grouped', progressMessages: ReturnType<typeof agentProgress>[]) {
+  if (mode === 'compact') {
+    return render(renderToolUseProgressMessage(progressMessages, {
+      tools: [], verbose: false, terminalSize: { columns: 120, rows: 8 },
+    }))
+  }
+  return render(renderGroupedAgentToolUse([{
+    param: { type: 'tool_use', name: 'Agent', id: 'agent', input: { description: 'Review', prompt: 'Review' } },
+    isResolved: false, isError: false, isInProgress: true, progressMessages,
+  }], { tools: [], shouldAnimate: false }))
+}
+
+for (const mode of ['compact', 'grouped'] as const) {
+  test(`${mode} progress hides the prior token count when the last tool call has no usage`, () => {
+    const first = messages.createAssistantMessage({ content: 'Reading' })
+    if (!first.message.usage) throw new Error('Missing fixture usage')
+    Object.assign(first.message.usage, { input_tokens: 37, cache_read_input_tokens: 4, output_tokens: 2 })
+    const progress = [agentProgress(first)]
+    expect(scanPositions(renderProgress(mode, progress), '43 tokens')).toHaveLength(1)
+    const call = messages.createAssistantMessage({
+      content: [{ type: 'tool_use', id: 'read', name: 'Read', input: {}, caller: { type: 'direct' } }],
+    })
+    delete call.message.usage
+    const screen = renderProgress(mode, [...progress, agentProgress(call)])
+    expect(scanPositions(screen, mode === 'compact' ? '1 tool use' : '0 tool uses')).toHaveLength(1)
+    expect(scanPositions(screen, 'tokens')).toHaveLength(0)
+  })
+
+  test(`${mode} progress shows the unit for measured zero`, () => {
+    const zero = agentProgress(messages.createAssistantMessage({ content: 'Reading' }))
+    expect(scanPositions(renderProgress(mode, [zero]), '0 tool uses · 0 tokens')).toHaveLength(1)
   })
 }
 

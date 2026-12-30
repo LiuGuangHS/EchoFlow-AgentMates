@@ -1,4 +1,5 @@
 import type { BetaUsage } from '@anthropic-ai/sdk/resources/beta/messages/messages.mjs'
+import { feature } from 'bun:bundle'
 import { EMPTY_USAGE, type NonNullableUsage } from '../../entrypoints/sdk/sdkUtilityTypes.js'
 
 export { EMPTY_USAGE }
@@ -42,6 +43,18 @@ export function usageCount(value: unknown): number {
   return validUsageCount(value) ? value : 0
 }
 
+// This extension is absent from the SDK. Preserve the difference between a
+// missing field and a reported zero without including it in external builds.
+export function getCacheDeletedInputTokens(usage: unknown): number | undefined {
+  if (
+    feature('CACHED_MICROCOMPACT') &&
+    usage !== null && typeof usage === 'object' &&
+    'cache_deleted_input_tokens' in usage
+  ) {
+    return usageCount(usage.cache_deleted_input_tokens)
+  }
+}
+
 type CacheUsage = {
   cache_creation_input_tokens?: number | null
   cache_creation?: Partial<NonNullableUsage['cache_creation']> | null
@@ -76,11 +89,20 @@ export function contextCacheCreationTokens(usage: CacheUsage & {
  * tracking can stay total-order safe instead of crashing on missing token fields.
  */
 export function normalizeUsage(
-  usage: (Partial<BetaUsage> & { cost?: unknown; cost_usd?: unknown; currency?: unknown }) | null | undefined,
+  usage: (Partial<BetaUsage> & {
+    cost?: unknown
+    cost_usd?: unknown
+    currency?: unknown
+    cache_deleted_input_tokens?: unknown
+  }) | null | undefined,
 ): NonNullableUsage {
   const cost = reportedCost(usage)
+  const deleted = getCacheDeletedInputTokens(usage)
   return {
     ...(cost && { cost }),
+    ...(feature('CACHED_MICROCOMPACT') && deleted !== undefined
+      ? { cache_deleted_input_tokens: deleted }
+      : {}),
     input_tokens: usage?.input_tokens ?? EMPTY_USAGE.input_tokens,
     cache_creation_input_tokens: cacheCreationTokens(usage),
     cache_read_input_tokens:

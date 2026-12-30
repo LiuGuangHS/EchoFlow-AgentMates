@@ -8,6 +8,7 @@ import type {
 } from '@anthropic-ai/sdk/resources/index.mjs'
 import type { CanUseToolFn } from './hooks/useCanUseTool.js'
 import type { Options as ModelOptions } from './services/api/claude.js'
+import { getCacheDeletedInputTokens } from './services/api/emptyUsage.js'
 import { FallbackTriggeredError } from './services/api/withRetry.js'
 import {
   AUTOCOMPACT_THRASHING_MESSAGE,
@@ -950,11 +951,8 @@ async function* queryLoop(
             const lastAssistant = assistantMessages.at(-1)
             // The API field is cumulative/sticky across requests, so we
             // subtract the baseline captured before this request to get the delta.
-            const usage = lastAssistant?.message.usage
-            const cumulativeDeleted = usage
-              ? ((usage as unknown as Record<string, number>)
-                  .cache_deleted_input_tokens ?? 0)
-              : 0
+            const cumulativeDeleted =
+              getCacheDeletedInputTokens(lastAssistant?.message.usage) ?? 0
             const deletedTokens = Math.max(
               0,
               cumulativeDeleted - pendingCacheEdits.baselineCacheDeletedTokens,

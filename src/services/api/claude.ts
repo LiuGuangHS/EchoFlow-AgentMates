@@ -1,7 +1,13 @@
 import { getConfiguredProviderOutputBudget, getOutputBudgetHeaders, isLocalProtocolProxy, markOutputBudgetSource, markOutputRetry, usesDefaultOutputBudget } from './outputBudget.js'
 import { getSettingsForSource } from '../../utils/settings/settings.js'
 import { resolveOpenAIRequestIdentity } from '../openaiAuth/requestIdentity.js'
-import { reportedCost, usageCostCurrency, USAGE_COST_CURRENCY_HEADER } from './emptyUsage.js'
+import {
+  getCacheDeletedInputTokens,
+  reportedCost,
+  USAGE_COST_CURRENCY_HEADER,
+  usageCostCurrency,
+  usageCount,
+} from './emptyUsage.js'
 
 import { OpenAICodexTurnState } from '../openaiAuth/turnState.js';
 
@@ -811,6 +817,14 @@ export async function verifyApiKey(
   }
 }
 
+// A stored cache marker belongs to the old request. Keep the original block
+// for replay and choose the current request's marker only after normalization.
+function withoutPreviousBreakpoint(block: BetaContentBlockParam): BetaContentBlockParam {
+  if (!block || !('cache_control' in block)) return block
+  const { cache_control: _previous, ...content } = block
+  return content
+}
+
 export function userMessageToMessageParam(
   message: UserMessage,
   addCache = false,
@@ -835,7 +849,7 @@ export function userMessageToMessageParam(
       return {
         role: "user",
         content: message.message.content.map((_, i) => ({
-          ..._,
+          ...withoutPreviousBreakpoint(_),
           ...(i === message.message.content.length - 1
             ? enablePromptCaching
               ? { cache_control: getCacheControl({ querySource }) }
@@ -851,7 +865,7 @@ export function userMessageToMessageParam(
   return {
     role: "user",
     content: Array.isArray(message.message.content)
-      ? [...message.message.content]
+      ? message.message.content.map(withoutPreviousBreakpoint)
       : message.message.content,
   };
 }
@@ -880,7 +894,7 @@ export function assistantMessageToMessageParam(
       return {
         role: "assistant",
         content: message.message.content.map((_, i) => ({
-          ..._,
+          ...withoutPreviousBreakpoint(_),
           ...(i === message.message.content.length - 1 &&
           _.type !== "thinking" &&
           _.type !== "redacted_thinking" &&
@@ -895,7 +909,9 @@ export function assistantMessageToMessageParam(
   }
   return {
     role: "assistant",
-    content: message.message.content,
+    content: Array.isArray(message.message.content)
+      ? message.message.content.map(withoutPreviousBreakpoint)
+      : message.message.content,
   };
 }
 
@@ -2254,8 +2270,11 @@ async function* queryModel(
   // to a tool block that the interrupted stream is about to discard.
   const interruptedMessages = () => {
     const partial = assistantCommitBuffer.flushWithoutToolUse()
+    const emptyUsage = feature('CACHED_MICROCOMPACT') && getCacheDeletedInputTokens(usage) !== undefined
+      ? { cache_deleted_input_tokens: 0 }
+      : undefined
     for (const message of partial) {
-      message.message.usage = hasStreamingUsage ? usage : normalizeUsage(undefined)
+      message.message.usage = hasStreamingUsage ? usage : normalizeUsage(emptyUsage)
     }
     return partial
   }
@@ -2672,7 +2691,17 @@ async function* queryModel(
         switch (part.type) {
           case "message_start": {
             if (part.message) part.message.usage = withUsageCurrency(part.message.usage, costCurrency)
-            partialMessage = { ...part.message, role: "assistant" };
+            // Earlier content blocks keep the opening usage after the final
+            // delta updates the last block.
+            const deleted = getCacheDeletedInputTokens(part.message?.usage)
+            const openingUsage = feature('CACHED_MICROCOMPACT') && deleted !== undefined
+              ? { ...part.message.usage, cache_deleted_input_tokens: deleted }
+              : part.message?.usage
+            partialMessage = {
+              ...part.message,
+              role: "assistant",
+              usage: openingUsage,
+            }
             usage = updateUsage(usage, part.message?.usage);
             if (usage.cost) hasStreamingUsage = true
             // Capture research from message_start if available (internal only).
@@ -3819,9 +3848,10 @@ export function updateUsage(
   usage: Readonly<NonNullableUsage>,
   partUsage: BetaMessageDeltaUsage | undefined,
 ): NonNullableUsage {
-  if (!partUsage) {
-    return { ...usage };
-  }
+  // Also project retained snapshots through the feature and counter checks.
+  partUsage ??= usage
+  const previousDeleted = getCacheDeletedInputTokens(usage)
+  const deleted = getCacheDeletedInputTokens(partUsage)
   const outputTokens = partUsage.output_tokens ?? usage.output_tokens;
   const cost = reportedCost(partUsage) ?? usage.cost
   return {
@@ -3863,23 +3893,9 @@ export function updateUsage(
         (partUsage as BetaUsage).cache_creation?.ephemeral_5m_input_tokens ??
         usage.cache_creation.ephemeral_5m_input_tokens,
     },
-    // cache_deleted_input_tokens: returned by the API when cache editing
-    // deletes KV cache content, but not in SDK types. Kept off NonNullableUsage
-    // so the string is eliminated from external builds by dead code elimination.
-    // Uses the same > 0 guard as other token fields to prevent message_delta
-    // from overwriting the real value with 0.
-    ...(feature("CACHED_MICROCOMPACT")
-      ? {
-          cache_deleted_input_tokens:
-            (partUsage as unknown as { cache_deleted_input_tokens?: number })
-              .cache_deleted_input_tokens != null &&
-            (partUsage as unknown as { cache_deleted_input_tokens: number })
-              .cache_deleted_input_tokens > 0
-              ? (partUsage as unknown as { cache_deleted_input_tokens: number })
-                  .cache_deleted_input_tokens
-              : ((usage as unknown as { cache_deleted_input_tokens?: number })
-                  .cache_deleted_input_tokens ?? 0),
-        }
+    // Deltas are cumulative. A zero-filled tail cannot erase a positive count.
+    ...(feature('CACHED_MICROCOMPACT') && (deleted !== undefined || previousDeleted !== undefined)
+      ? { cache_deleted_input_tokens: deleted || (previousDeleted ?? 0) }
       : {}),
     inference_geo: usage.inference_geo,
     iterations: partUsage.iterations ?? usage.iterations,
@@ -3902,6 +3918,8 @@ export function accumulateUsage(
 ): NonNullableUsage {
   // A missing breakdown for a non-empty message makes the total unknown.
   const cost = accumulatedCost(totalUsage, messageUsage)
+  const previousDeleted = getCacheDeletedInputTokens(totalUsage)
+  const deleted = getCacheDeletedInputTokens(messageUsage)
   const previous = totalUsage.output_tokens_details;
   const current = messageUsage.output_tokens_details;
   let outputDetails: BetaUsage["output_tokens_details"] = null;
@@ -3943,17 +3961,8 @@ export function accumulateUsage(
         totalUsage.cache_creation.ephemeral_5m_input_tokens +
         messageUsage.cache_creation.ephemeral_5m_input_tokens,
     },
-    // See comment in updateUsage — field is not on NonNullableUsage to keep
-    // the string out of external builds.
-    ...(feature("CACHED_MICROCOMPACT")
-      ? {
-          cache_deleted_input_tokens:
-            ((totalUsage as unknown as { cache_deleted_input_tokens?: number })
-              .cache_deleted_input_tokens ?? 0) +
-            ((
-              messageUsage as unknown as { cache_deleted_input_tokens?: number }
-            ).cache_deleted_input_tokens ?? 0),
-        }
+    ...(feature('CACHED_MICROCOMPACT') && (deleted !== undefined || previousDeleted !== undefined)
+      ? { cache_deleted_input_tokens: usageCount((previousDeleted ?? 0) + (deleted ?? 0)) }
       : {}),
     inference_geo: messageUsage.inference_geo, // Use the most recent
     iterations: messageUsage.iterations, // Use the most recent

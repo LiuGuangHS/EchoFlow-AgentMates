@@ -15,6 +15,35 @@ function deletions(...references: string[]): CachedMCEditsBlock {
   }
 }
 
+test.each([
+  { enabled: true, skip: false, expected: [3] },
+  { enabled: false, skip: false, expected: [] },
+  { enabled: true, skip: true, expected: [2] },
+])('cache breakpoints replace old tool and result markers on the outgoing request ($enabled, $skip)', ({
+  enabled, skip, expected,
+}) => {
+  using eligibility = spyOn(state, 'getPromptCache1hEligible').mockReturnValue(false)
+  const stored = { cache_control: { type: 'ephemeral' as const, ttl: '1h' as const } }
+  const messages = [
+    createUserMessage({ content: 'inspect' }),
+    createAssistantMessage({ content: [
+      { type: 'tool_use', id: 'read', name: 'Read', input: {}, ...stored },
+    ] }),
+    createUserMessage({ content: [
+      { type: 'tool_result', tool_use_id: 'read', content: 'ok', ...stored },
+      { type: 'text', text: 'follow up' },
+    ] }),
+    createAssistantMessage({ content: 'answer' }),
+  ]
+  const original = structuredClone(messages)
+  const request = addCacheBreakpoints(messages, enabled, 'repl_main_thread', false, null, undefined, skip)
+  const locations = request.flatMap(({ content }, index) =>
+    Array.isArray(content) ? content.flatMap(block => 'cache_control' in block ? [index] : []) : [])
+  expect(locations).toEqual([...expected])
+  expect(request[1]?.content).toEqual([{ type: 'tool_use', id: 'read', name: 'Read', input: {} }])
+  expect(messages).toEqual(original)
+})
+
 test('cache edits deduplicate by reference and replay at the original user positions', () => {
   using eligibility = spyOn(state, 'getPromptCache1hEligible').mockReturnValue(false)
   using pin = spyOn(microCompact, 'pinCacheEdits')

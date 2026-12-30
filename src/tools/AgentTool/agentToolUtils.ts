@@ -1,3 +1,4 @@
+import type { BetaUsage } from '@anthropic-ai/sdk/resources/beta/messages/messages.mjs'
 import { feature } from 'bun:bundle'
 import { clearInvokedSkillsForAgent } from '../../bootstrap/state.js'
 import {
@@ -12,6 +13,7 @@ import {
   logEvent,
 } from '../../services/analytics/index.js'
 import { clearDumpState } from '../../services/api/dumpPrompts.js'
+import { usageCount, validUsageCount } from '../../services/api/emptyUsage.js'
 import type { AppState } from '../../state/AppState.js'
 import type {
   Tool,
@@ -242,6 +244,28 @@ export function countToolUses(messages: MessageType[]): number {
   return count
 }
 
+// A legacy result may only have the two required counts. Keep unknown SDK
+// details nullable and leave the original transcript untouched.
+export function agentResultUsage(usage?: Partial<BetaUsage>): BetaUsage {
+  return {
+    server_tool_use: null,
+    service_tier: null,
+    cache_creation: null,
+    fallback_credit: null,
+    output_tokens_details: null,
+    inference_geo: null,
+    iterations: null,
+    speed: null,
+    ...usage,
+    input_tokens: usageCount(usage?.input_tokens),
+    output_tokens: usageCount(usage?.output_tokens),
+    cache_creation_input_tokens: validUsageCount(usage?.cache_creation_input_tokens)
+      ? usage.cache_creation_input_tokens : null,
+    cache_read_input_tokens: validUsageCount(usage?.cache_read_input_tokens)
+      ? usage.cache_read_input_tokens : null,
+  }
+}
+
 export function finalizeAgentTool(
   agentMessages: MessageType[],
   agentId: string,
@@ -285,7 +309,8 @@ export function finalizeAgentTool(
     }
   }
 
-  const totalTokens = getTokenCountFromUsage(lastAssistantMessage.message.usage)
+  const usage = agentResultUsage(lastAssistantMessage.message.usage)
+  const totalTokens = getTokenCountFromUsage(usage)
   const totalToolUseCount = countToolUses(agentMessages)
 
   logEvent('tengu_agent_tool_completed', {
@@ -321,7 +346,7 @@ export function finalizeAgentTool(
     totalDurationMs: Date.now() - startTime,
     totalTokens,
     totalToolUseCount,
-    usage: lastAssistantMessage.message.usage,
+    usage,
   }
 }
 

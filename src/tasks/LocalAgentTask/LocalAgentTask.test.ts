@@ -6,6 +6,7 @@ import {
   switchSession,
 } from '../../bootstrap/state.js'
 import { createToolUseContext } from '../../../tests/fixtures/toolUseContext.js'
+import { EMPTY_USAGE } from '../../services/api/emptyUsage.js'
 import { type AppState, getDefaultAppState } from '../../state/AppStateStore.js'
 import { createTaskStateBase } from '../../Task.js'
 import type { CustomAgentDefinition } from '../../tools/AgentTool/loadAgentsDir.js'
@@ -15,17 +16,21 @@ import {
   getCommandQueue,
   resetCommandQueue,
 } from '../../utils/messageQueueManager.js'
+import { createAssistantMessage } from '../../utils/messages.js'
 import { drainSdkEvents } from '../../utils/sdkEventQueue.js'
 import { _clearOutputsForTest } from '../../utils/task/diskOutput.js'
 import { createAgentId } from '../../utils/uuid.js'
 import {
   backgroundAgentTask,
+  createProgressTracker,
   enqueueAgentNotification,
+  getProgressUpdate,
   isLocalAgentTask,
   type LocalAgentTaskState,
   registerAgentForeground,
   registerAsyncAgent,
   updateAgentSummary,
+  updateProgressFromMessage,
 } from './LocalAgentTask.js'
 
 const selectedAgent = {
@@ -81,6 +86,46 @@ afterEach(async () => {
   drainSdkEvents()
   resetCommandQueue()
   resetStateForTests()
+})
+
+test('unmetered tool calls retain progress until the next reported input, including zero', () => {
+  const tracker = createProgressTracker()
+  updateProgressFromMessage(tracker, createAssistantMessage({
+    content: 'Reading',
+    usage: {
+      ...EMPTY_USAGE, input_tokens: 40, cache_creation_input_tokens: 3,
+      cache_read_input_tokens: 7, output_tokens: 2,
+    },
+  }))
+  const call = createAssistantMessage({ content: [{
+    type: 'tool_use', name: 'Read', id: 'read-1', caller: { type: 'direct' },
+    input: { file_path: 'a.txt' },
+  }] })
+  delete call.message.usage
+  updateProgressFromMessage(tracker, call, () => 'Reading a.txt')
+  expect(getProgressUpdate(tracker)).toMatchObject({
+    tokenCount: 52,
+    toolUseCount: 1,
+    lastActivity: { toolName: 'Read', activityDescription: 'Reading a.txt' },
+  })
+  expect(call.message).not.toHaveProperty('usage')
+
+  updateProgressFromMessage(tracker, createAssistantMessage({
+    content: 'Done', usage: { ...EMPTY_USAGE, input_tokens: 0, output_tokens: 4 },
+  }))
+  expect(getProgressUpdate(tracker)).toMatchObject({ tokenCount: 6, toolUseCount: 1 })
+})
+
+test('invalid cache counters cannot corrupt the measured input and output', () => {
+  const tracker = createProgressTracker()
+  const reply = createAssistantMessage({
+    content: 'Done', usage: { ...EMPTY_USAGE, input_tokens: 8, output_tokens: 3 },
+  })
+  Object.assign(reply.message.usage, {
+    cache_creation_input_tokens: '20', cache_read_input_tokens: Infinity,
+  })
+  updateProgressFromMessage(tracker, reply)
+  expect(getProgressUpdate(tracker).tokenCount).toBe(11)
 })
 
 describe('enqueueAgentNotification ownership', () => {
