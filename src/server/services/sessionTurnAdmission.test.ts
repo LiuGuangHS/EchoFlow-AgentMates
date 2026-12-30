@@ -6,6 +6,8 @@ import { ControlRequestOutcomeUnknownError, conversationService } from './conver
 import { sessionService } from './sessionService.js'
 import { observeSessionTurns } from './sessionTurnEvents.js'
 import * as turnEvents from './sessionTurnEvents.js'
+import { configureScheduledTaskHost } from './scheduledTaskHost.js'
+import { getScheduledSessionTaskExecutor } from './scheduledTaskExecution.js'
 import { configureSessionCollaborationHost, getSessionCollaborationService } from './sessionCollaborationHost.js'
 import { ApiError } from '../middleware/errorHandler.js'
 import { migrationMaintenance } from '../migrationMaintenance.js'
@@ -780,6 +782,65 @@ describe('background session turn admission', () => {
     } else {
       await expect(attempt).rejects.toMatchObject({ code: source === 'missing' ? 'SESSION_DELETED' : 'WORKDIR_INVALID' })
       expect(start).not.toHaveBeenCalled()
+    }
+  })
+
+  it.each(deliverySources)('blocks %s delivery while a stopped manual startup is still in flight', async source => {
+    const f = scheduledFixture()
+    const client = userSocket(f.sessionId)
+    const launching = Promise.withResolvers<void>()
+    const spawned = Promise.withResolvers<void>()
+    const reaped = Promise.withResolvers<void>()
+    let running = false
+    spyOn(sessionService, 'getSessionWorkDir').mockResolvedValue(tmpdir())
+    spyOn(conversationService, 'hasSession').mockImplementation(() => running)
+    const start = spyOn(conversationService, 'startSession').mockImplementation(async () => {
+      launching.resolve()
+      await spawned.promise
+      running = true
+    })
+    let stateAtStop: string | undefined
+    f.kill.mockImplementation(() => {
+      if (running) {
+        stateAtStop = getSessionTurnState(f.sessionId)
+        reaped.resolve()
+      }
+      running = false
+    })
+    const send = spyOn(conversationService, 'sendMessage').mockResolvedValue(true)
+    const dispose = configureScheduledTaskHost('127.0.0.1', 1234)
+    const ready = () => getScheduledSessionTaskExecutor()!.canStart({
+      id: 'task', prompt: 'Check', createdAt: 1, cron: '* * * * *',
+      execution: { kind: 'session', targetSessionId: f.sessionId },
+    })
+    const deliver = () => source === 'scheduled' ? f.submit() : submitSessionTurn(f.sessionId, 'Check', {
+      serverHost: '127.0.0.1', serverPort: 1234, messageId: 'assignment', sourceSessionId: 'root',
+    })
+    try {
+      handleWebSocket.message(client, JSON.stringify({ type: 'user_message', content: 'Human' }))
+      await launching.promise
+      handleWebSocket.message(client, JSON.stringify({ type: 'stop_generation' }))
+      const state = getSessionTurnState(f.sessionId)
+      const canStart = await ready()
+      const attempted = deliver().catch(error => error)
+      spawned.resolve()
+      const result = await attempted
+      expect({ state, canStart, writes: f.control.mock.calls.length }).toEqual({
+        state: 'blocked', canStart: false, writes: 0,
+      })
+      expect(result).toBeInstanceOf(Error)
+      await reaped.promise
+      expect(stateAtStop).toBe('blocked')
+      expect(send).not.toHaveBeenCalled()
+      expect(await ready()).toBe(true)
+      expect(await deliver()).toEqual({ status: 'queued' })
+      expect(start).toHaveBeenCalledTimes(2)
+      expect(start.mock.calls[1]?.[3]?.resumeInterruptedTurn).toBe(false)
+      expect(f.control).toHaveBeenCalledTimes(1)
+    } finally {
+      spawned.resolve()
+      dispose()
+      f.drained.abort()
     }
   })
 

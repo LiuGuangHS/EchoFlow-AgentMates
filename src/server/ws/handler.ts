@@ -2530,7 +2530,9 @@ export async function submitSessionTurn(
   options: { serverHost: string; serverPort: number; messageId: string; sourceSessionId: string; canSend?: () => boolean; beforeSend?: () => Promise<boolean> },
 ): Promise<{ status: 'queued' | 'consumed' }> {
   if (options.canSend && !options.canSend()) throw new Error('Session delivery was cancelled')
-  if (hasPendingOrActiveUserTurn(sessionId)) throw new Error('Session already has an active turn')
+  if (hasPendingOrActiveUserTurn(sessionId) || hasInterruptedStartup(sessionId)) {
+    throw new Error('Session already has an active turn')
+  }
   let failure: string | undefined
   const connection = sessionTurnConnection(sessionId, options, message => {
     if (message.type === 'error') failure = message.message
@@ -2728,10 +2730,16 @@ export function isSessionTurnStopped(sessionId: string): boolean {
   return interruptedSessionChats.has(sessionId) || activeUserTurns.get(sessionId)?.cancelled === true
 }
 
+// Stop releases the input reservation before a pending spawn has returned.
+// A background delivery must not inherit a manual startup's resume policy.
+function hasInterruptedStartup(sessionId: string): boolean {
+  return sessionStartupPromises.has(sessionId) && interruptedSessionChats.has(sessionId)
+}
+
 export function getSessionTurnState(sessionId: string): 'running' | 'blocked' | 'idle' {
   // A manual turn awaiting capacity owns its token, but must not make the
   // collaboration dispatcher treat an unadmitted worker as already running.
-  if (sessionRewinds.has(sessionId) || activeUserTurns.get(sessionId)?.admissionPending) return 'blocked'
+  if (sessionRewinds.has(sessionId) || activeUserTurns.get(sessionId)?.admissionPending || hasInterruptedStartup(sessionId)) return 'blocked'
   if (conversationService.getPendingPermissionRequests(sessionId).length > 0 ||
     computerUseApprovalService.getPendingRequests(sessionId).length > 0) return 'blocked'
   return hasPendingOrActiveUserTurn(sessionId) || activeCliRuns.has(sessionId) ? 'running' : 'idle'
@@ -6419,6 +6427,10 @@ async function ensureCliSessionStarted(
   try {
     const skipped = await startup
     if (skipped && 'error' in skipped) throw skipped.error
+    // Retire this instance before exposing an idle slot to any other waiter.
+    if (reason === 'user_message' && turn?.cancelled && sessionStartupPromises.get(sessionId) === startup) {
+      stopRuntimeStartedByCancelledAdmission(sessionId, turn)
+    }
   } finally {
     if (sessionStartupPromises.get(sessionId) === startup) {
       sessionStartupPromises.delete(sessionId)
