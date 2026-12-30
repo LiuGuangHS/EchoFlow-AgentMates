@@ -63,6 +63,8 @@ export type MessageEntry = {
   type: 'user' | 'assistant' | 'system' | 'tool_use' | 'tool_result'
   content: unknown
   toolUseResult?: unknown
+  /** The issuing assistant record, independent of the sequential parentUuid. */
+  sourceToolAssistantUUID?: string
   timestamp: string
   model?: string
   usage?: MessageUsage

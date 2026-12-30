@@ -19,18 +19,19 @@ import {
   hasUnresolvedToolCalls,
   isToolCallStopped,
   toolCallDurationMs,
+  toolResultForCall,
   type ActivityStep,
+  type ToolResultMap,
 } from './activityGroupModel'
 import { useTranslation } from '../../i18n'
 import type { UIMessage } from '../../types/chat'
 
 type ToolCall = Extract<UIMessage, { type: 'tool_use' }>
-type ToolResult = Extract<UIMessage, { type: 'tool_result' }>
 
 type Props = {
   sessionId?: string | null
   steps: ActivityStep[]
-  resultMap: Map<string, ToolResult>
+  resultMap: ToolResultMap
   childToolCallsByParent: Map<string, ToolCall[]>
   activeThinkingId?: string | null
   /** When true, the last step is still executing. */
@@ -62,6 +63,14 @@ type Props = {
 }
 
 const MAX_HEADER_ICONS = 3
+
+export function revealedToolCall(calls: ToolCall[], toolUseId?: string, messageId?: string) {
+  if (toolUseId === undefined) return undefined
+  const matches = calls.filter(call =>
+    call.toolUseId === toolUseId && (messageId === undefined || call.id === messageId),
+  )
+  return matches.length === 1 ? matches[0] : undefined
+}
 
 function isAwaiting(toolCall: ToolCall, awaiting?: ReadonlySet<string>): boolean {
   if (!awaiting || awaiting.size === 0) return false
@@ -133,7 +142,7 @@ export function ToolActivityStatus({
   const translate = useTranslation()
   const failedCount = countFailedToolCalls(toolCalls, resultMap, childToolCallsByParent)
   function hasApproval(toolCall: ToolCall): boolean {
-    if (!resultMap.has(toolCall.toolUseId) && toolCall.status !== 'stopped' && isAwaiting(toolCall, awaitingToolUseIds)) return true
+    if (!toolResultForCall(toolCall, resultMap) && toolCall.status !== 'stopped' && isAwaiting(toolCall, awaitingToolUseIds)) return true
     return childToolCallsByParent.get(toolCall.toolUseId)?.some(hasApproval) ?? false
   }
   const waiting = Boolean(awaitingToolUseIds?.size) && toolCalls.some(hasApproval)
@@ -162,7 +171,7 @@ export function ToolActivityStatus({
   }
   if (!settled) return null
   function hasStopped(call: ToolCall): boolean {
-    return isToolCallStopped(call, resultMap.get(call.toolUseId)) ||
+    return isToolCallStopped(call, toolResultForCall(call, resultMap)) ||
       (childToolCallsByParent.get(call.toolUseId)?.some(hasStopped) ?? false)
   }
   const stopped = toolCalls.some(hasStopped)
@@ -238,9 +247,7 @@ export const ActivityGroup = memo(function ActivityGroup({
   }
 
   const toolCalls = useMemo(() => activityStepToolCalls(steps), [steps])
-  const reveal = revealToolUseId === undefined ? undefined : toolCalls.find(call =>
-    call.toolUseId === revealToolUseId && (!revealToolMessageId || call.id === revealToolMessageId),
-  )
+  const reveal = revealedToolCall(toolCalls, revealToolUseId, revealToolMessageId)
   const revealsHere = reveal !== undefined
   useEffect(() => {
     if (revealsHere) setPinnedCollapsed(false)
@@ -292,7 +299,7 @@ export const ActivityGroup = memo(function ActivityGroup({
 
   const segments = buildActivitySegments(steps, t)
   const stoppedWrite = soleToolCall?.toolName === 'Write' &&
-    isToolCallStopped(soleToolCall, resultMap.get(soleToolCall.toolUseId))
+    isToolCallStopped(soleToolCall, toolResultForCall(soleToolCall, resultMap))
   const summaryText = stoppedWrite ? t('tool.createFile') : formatActivitySummary(segments, t)
   // One glyph per kind of work: searching the web and reading a page share the
   // globe, and two globes side by side read as a rendering glitch.
@@ -428,10 +435,10 @@ function CollapsedRunImages({
   resultMap,
 }: {
   toolCalls: ToolCall[]
-  resultMap: Map<string, ToolResult>
+  resultMap: ToolResultMap
 }) {
   return toolCalls.map(call => {
-    const result = resultMap.get(call.toolUseId)
+    const result = toolResultForCall(call, resultMap)
     return result ? (
       <ToolResultMedia
         key={call.id}
@@ -448,7 +455,7 @@ function CollapsedRunImages({
 type ActivityToolRowProps = {
   sessionId?: string | null
   toolCall: ToolCall
-  resultMap: Map<string, ToolResult>
+  resultMap: ToolResultMap
   childToolCallsByParent: Map<string, ToolCall[]>
   revealToolMessageId?: string
   awaitingToolUseIds?: ReadonlySet<string>
@@ -471,7 +478,7 @@ function sameRowInputs(
   prev: ActivityToolRowProps,
   next: ActivityToolRowProps,
 ): boolean {
-  if (prev.resultMap.get(toolCall.toolUseId) !== next.resultMap.get(toolCall.toolUseId)) return false
+  if (toolResultForCall(toolCall, prev.resultMap) !== toolResultForCall(toolCall, next.resultMap)) return false
   if (isAwaiting(toolCall, prev.awaitingToolUseIds) !== isAwaiting(toolCall, next.awaitingToolUseIds)) return false
   const prevChildren = prev.childToolCallsByParent.get(toolCall.toolUseId) ?? NO_CHILD_TOOL_CALLS
   const nextChildren = next.childToolCallsByParent.get(toolCall.toolUseId) ?? NO_CHILD_TOOL_CALLS
@@ -491,7 +498,7 @@ export const ActivityToolRow = memo(function ActivityToolRow({
   awaitingToolUseIds,
   live = false,
 }: ActivityToolRowProps) {
-  const result = resultMap.get(toolCall.toolUseId)
+  const result = toolResultForCall(toolCall, resultMap)
   const childToolCalls = childToolCallsByParent.get(toolCall.toolUseId) ?? NO_CHILD_TOOL_CALLS
   // Plan cards use the original result to display the decision.
   const stopped = isToolCallStopped(toolCall, result) &&

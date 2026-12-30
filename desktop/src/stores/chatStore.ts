@@ -1,5 +1,6 @@
 import { useTaskStore } from '@/stores/taskStore'
 import { buildPartialToolInputPreview } from '@/lib/toolInputPreview'
+import { toolIssuerUuid } from '@/lib/trajectory/chatTarget'
 import { parseScheduledTaskResult, validScheduledTaskTrigger } from '@/lib/scheduledTask'
 import type { ScheduledTaskTrigger } from '@/types/task'
 import {
@@ -445,6 +446,7 @@ export type PerSessionState = {
   streamingMessageUuid?: string
   streamingToolInput: string
   activeToolUseId: string | null
+  activeToolMessageUuid?: string
   activeToolName: string | null
   activeThinkingId: string | null
   /** Most recently received request, retained as a compatibility mirror. */
@@ -775,7 +777,7 @@ function interruptedPhoneInputs(id: string, session: PerSessionState) {
 
 const EMPTY_GENERATION = { liveGeneration: undefined, pendingRuntimeOutput: undefined, runtimeStartChars: undefined }
 const EMPTY_TEXT_STREAM = { streamingText: '', streamingMessageUuid: undefined }
-const EMPTY_TOOL_STREAM = { streamingToolInput: '', activeToolUseId: null, activeToolName: null }
+const EMPTY_TOOL_STREAM = { streamingToolInput: '', activeToolUseId: null, activeToolMessageUuid: undefined, activeToolName: null }
 
 function runtimeRecoveryEntries(session: PerSessionState): QueuedUserMessage[] {
   const pending = [...(session.pendingRuntimeGuides ?? [])]
@@ -863,9 +865,7 @@ const DEFAULT_SESSION_STATE: PerSessionState = {
   historyHydrated: false,
   historyError: null,
   ...EMPTY_TEXT_STREAM,
-  streamingToolInput: '',
-  activeToolUseId: null,
-  activeToolName: null,
+  ...EMPTY_TOOL_STREAM,
   activeThinkingId: null,
   pendingPermission: null,
   pendingPermissions: {},
@@ -1752,10 +1752,6 @@ function rememberPendingToolParentUseId(
   pendingToolParentUseIdsBySession.set(sessionId, parentUseIds)
 }
 
-function getPendingToolParentUseId(sessionId: string, toolUseId: string): string | undefined {
-  return pendingToolParentUseIdsBySession.get(sessionId)?.get(toolUseId)
-}
-
 function consumePendingToolParentUseId(sessionId: string, toolUseId: string): string | undefined {
   const parentUseIds = pendingToolParentUseIdsBySession.get(sessionId)
   if (!parentUseIds) return undefined
@@ -1796,30 +1792,53 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
 }
 
-function upsertToolUseMessage(
-  messages: UIMessage[],
-  toolUseId: string,
-  build: (existing?: ToolCall) => ToolCall,
-): UIMessage[] {
-  const existingIndex = messages.findIndex(
-    (message): message is ToolCall =>
-      message.type === 'tool_use' && message.toolUseId === toolUseId && !message.permissionRequestId,
-  )
-  if (existingIndex < 0) {
-    const next = build()
+// Missing and ambiguous calls differ: a start or whole block can create the
+// former, but must never pick a winner among several possible issuers.
+function findToolUseMessage(
+  session: PerSessionState, toolUseId: string, messageUuid?: string, purpose: 'input' | 'result' = 'input',
+): ToolCall | undefined | null {
+  const { messages, streamAttemptStartIndex = 0 } = session
+  let found: ToolCall | undefined
+  const settled = new Set<string>()
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const row = messages[index]!
+    if ((row.type !== 'tool_use' && row.type !== 'tool_result') || row.toolUseId !== toolUseId) continue
+    // A new raw stream has no issuer until the buffered assistant arrives.
+    // Only retire a previous attempt's call once its own receipt is known.
+    if (row.type === 'tool_result') {
+      if (!messageUuid && index < streamAttemptStartIndex && row.sourceToolAssistantUUID) {
+        settled.add(row.sourceToolAssistantUUID)
+      }
+      continue
+    }
+    if (row.permissionRequestId && purpose === 'input') continue
+    if (messageUuid && toolIssuerUuid(row) !== messageUuid) continue
+    if (row.transcriptMessageId && settled.has(row.transcriptMessageId)) continue
+    if (found) return null
+    found = row
+  }
+  return found
+}
+
+function upsertToolUseMessage(messages: UIMessage[], existing: ToolCall | undefined, call: ToolCall): UIMessage[] {
+  if (!existing) {
     // The SDK can finish streaming after a member's question has arrived.
     // A stream carries no request id and cannot overwrite its approved input.
-    if (next.toolName === 'AskUserQuestion' && messages.some(message =>
-      message.type === 'tool_use' && message.toolUseId === toolUseId && message.permissionRequestId)) return messages
-    return [...messages, next]
+    if (call.toolName === 'AskUserQuestion' && messages.some(message =>
+      message.type === 'tool_use' && message.toolUseId === call.toolUseId && message.permissionRequestId)) return messages
+    return [...messages, call]
   }
 
+  const index = messages.indexOf(existing)
+  if (index < 0) return messages
   const next = [...messages]
-  next[existingIndex] = build(messages[existingIndex] as ToolCall)
+  next[index] = call
   return next
 }
 
-function projectPermission(messages: UIMessage[], request: PendingPermission, replay: boolean): UIMessage[] {
+function projectPermission(
+  messages: UIMessage[], request: PendingPermission, replay: boolean, questionCall?: ToolCall,
+): UIMessage[] {
   const { requestId, requestInstanceId, toolName, toolUseId, input, agentId, displayName, description } = request
   const question = toolName === 'AskUserQuestion'
   let index = messages.findIndex(message => message.type === 'permission_request'
@@ -1828,10 +1847,7 @@ function projectPermission(messages: UIMessage[], request: PendingPermission, re
   // When cold history omits a card, MessageList renders it from pendingPermissions.
   // Re-appending it on replay would reorder the cards and remount the editor.
   if (replay && index < 0) return messages
-  if (index < 0 && question && toolUseId && !messages.some(row => row.type === 'tool_result' && row.toolUseId === toolUseId)) {
-    index = messages.findIndex(message => message.type === 'tool_use' && message.toolName === toolName &&
-      message.toolUseId === toolUseId && !message.permissionRequestId)
-  }
+  if (index < 0 && question && questionCall) index = messages.indexOf(questionCall)
   const previous = messages[index]
   const source = {
     id: previous?.id ?? nextId(), timestamp: previous?.timestamp ?? Date.now(), toolName, input,
@@ -1841,6 +1857,7 @@ function projectPermission(messages: UIMessage[], request: PendingPermission, re
   const row: UIMessage = question
     ? {
         ...source, type: 'tool_use', toolUseId: toolUseId ?? requestId, permissionRequestId: requestId,
+        transcriptMessageId: previous?.type === 'tool_use' ? previous.transcriptMessageId : undefined,
         originalToolUseId: previous?.type === 'tool_use' ? previous.originalToolUseId : undefined,
         isPending: false,
       }
@@ -1851,17 +1868,22 @@ function projectPermission(messages: UIMessage[], request: PendingPermission, re
   return next
 }
 
+function toolStreamKey(toolUseId: string, messageUuid?: string): string {
+  return toolUseId ? JSON.stringify([toolUseId, messageUuid]) : ''
+}
+
+function resolvedToolKeys(messages: UIMessage[]) {
+  return new Set(messages.flatMap(row => row.type === 'tool_result'
+    ? [toolStreamKey(row.toolUseId, row.sourceToolAssistantUUID)] : []))
+}
+
 function markPendingToolUseMessagesStopped(messages: UIMessage[]): UIMessage[] {
-  const resolvedToolUseIds = new Set(
-    messages
-      .filter((message) => message.type === 'tool_result')
-      .map((message) => message.toolUseId),
-  )
+  const resolved = resolvedToolKeys(messages)
   let changed = false
   const stoppedMessages = messages.map((message) => {
     if (
       message.type !== 'tool_use' ||
-      (!message.isPending && resolvedToolUseIds.has(message.toolUseId))
+      (!message.isPending && resolved.has(toolStreamKey(message.toolUseId, message.transcriptMessageId)))
     ) {
       return message
     }
@@ -1909,10 +1931,10 @@ function clearPendingDelta(sessionId: string): void {
   pendingDeltaBySession.delete(sessionId)
 }
 
-function clearPendingToolInputDelta(sessionId: string, toolUseId?: string): void {
+function clearPendingToolInputDelta(sessionId: string, key?: string): void {
   const pending = pendingToolInputDeltaBySession.get(sessionId)
-  if (toolUseId !== undefined && pending) {
-    pending.delete(toolUseId)
+  if (key !== undefined && pending) {
+    pending.delete(key)
     if (pending.size) return
   }
   clearTimeout(toolInputFlushTimerBySession.get(sessionId))
@@ -1937,18 +1959,19 @@ function legacyToolTarget(sessionId: string, session?: PerSessionState): string 
   // A replayed start over saved history carries no live input yet. A new
   // start (even before its first byte) or a buffered fragment does.
   const ambiguous = session.messages.some(row =>
-    isStreamingTool(row) && row.toolUseId !== active &&
-    (row.partialInput !== undefined || deltas?.has(row.toolUseId)))
+    isStreamingTool(row) && (row.toolUseId !== active || row.transcriptMessageId !== session.activeToolMessageUuid) &&
+    (row.partialInput !== undefined || deltas?.has(toolStreamKey(row.toolUseId, row.transcriptMessageId))))
   return ambiguous ? undefined : active
 }
 
-function activeToolAfter(session: PerSessionState, toolUseId: string) {
-  if (toolUseId !== session.activeToolUseId) return {}
+function activeToolAfter(session: PerSessionState, toolUseId: string, messageUuid?: string) {
+  if (toolUseId !== session.activeToolUseId || messageUuid !== session.activeToolMessageUuid) return {}
   const remaining = session.messages.find((row): row is ToolCall =>
-    isStreamingTool(row) && row.toolUseId !== toolUseId)
+    isStreamingTool(row) && (row.toolUseId !== toolUseId || row.transcriptMessageId !== messageUuid))
   return remaining
     ? {
         activeToolUseId: remaining.toolUseId,
+        activeToolMessageUuid: remaining.transcriptMessageId,
         activeToolName: remaining.toolName,
         streamingToolInput: remaining.partialInput ?? '',
       }
@@ -1962,10 +1985,12 @@ function flushToolInput(session: PerSessionState, deltas: Map<string, string>): 
   let streamingToolInput = session.streamingToolInput
   const messages = session.messages.map((row) => {
     if (!isStreamingTool(row)) return row
-    const text = deltas.get(row.toolUseId)
+    const text = deltas.get(toolStreamKey(row.toolUseId, row.transcriptMessageId))
     if (!text) return row
     const partialInput = (row.partialInput ?? '') + text
-    if (row.toolUseId === session.activeToolUseId) streamingToolInput = partialInput
+    if (row.toolUseId === session.activeToolUseId && row.transcriptMessageId === session.activeToolMessageUuid) {
+      streamingToolInput = partialInput
+    }
     chars += text.length
     return { ...row, input: buildPartialToolInputPreview(partialInput, row.inputBeforeStream), partialInput }
   })
@@ -2644,6 +2669,11 @@ function nonEmptyHistoryIdentityPart(value: string | undefined): string | undefi
   return trimmed ? trimmed : undefined
 }
 
+function historyToolKey(message: ParentLinkedToolMessage, type: ParentLinkedToolMessage['type'], issuer?: string) {
+  const id = nonEmptyHistoryIdentityPart(message.originalToolUseId) ?? nonEmptyHistoryIdentityPart(message.toolUseId)
+  return id && JSON.stringify(['tool', type, nonEmptyHistoryIdentityPart(message.parentToolUseId), id, issuer])
+}
+
 function strongHistoryMessageIdentities(message: UIMessage): string[] {
   const identities: string[] = []
   const messageId = nonEmptyHistoryIdentityPart(message.id)
@@ -2664,15 +2694,13 @@ function strongHistoryMessageIdentities(message: UIMessage): string[] {
   if (message.type === 'tool_use' && message.permissionRequestId) {
     identities.push(`permission-request:${message.permissionRequestId}`)
   } else if (message.type === 'tool_use' || message.type === 'tool_result') {
-    const toolUseId = nonEmptyHistoryIdentityPart(message.originalToolUseId) ??
-      nonEmptyHistoryIdentityPart(message.toolUseId)
-    if (toolUseId) {
-      identities.push(JSON.stringify([
-        'tool',
-        message.type,
-        nonEmptyHistoryIdentityPart(message.parentToolUseId) ?? null,
-        toolUseId,
-      ]))
+    const issuer = message.type === 'tool_use' ? toolIssuerUuid(message) : message.sourceToolAssistantUUID
+    const key = historyToolKey(message, message.type, issuer)
+    if (key) identities.push(key)
+    // Restored blocks also accept a unique legacy live row. A tagged
+    // live row must never fall back to a different issuer by tool id.
+    if (key && issuer && message.type === 'tool_use' && !message.transcriptMessageId) {
+      identities.push(historyToolKey(message, message.type)!)
     }
   }
 
@@ -2879,6 +2907,7 @@ function overlayLiveHistoryMessage(
     )
     return {
       ...restoredMessage,
+      ...(liveMessage.transcriptMessageId && { transcriptMessageId: liveMessage.transcriptMessageId }),
       ...(liveMessage.permissionRequestId && {
         permissionRequestId: liveMessage.permissionRequestId,
         requestInstanceId: liveMessage.requestInstanceId,
@@ -2913,6 +2942,7 @@ function overlayLiveHistoryMessage(
   if (restoredMessage.type === 'tool_result' && liveMessage.type === 'tool_result') {
     return {
       ...restoredMessage,
+      sourceToolAssistantUUID: liveMessage.sourceToolAssistantUUID ?? restoredMessage.sourceToolAssistantUUID,
       toolUseId: nonEmptyHistoryIdentityPart(liveMessage.toolUseId)
         ? liveMessage.toolUseId
         : restoredMessage.toolUseId,
@@ -3043,6 +3073,16 @@ function mergeColdRestoredHistoryIntoLiveMessages(
   for (const liveMessage of liveMessages) {
     const previousRestoredMessage = previousRestoredMessagesById?.get(liveMessage.id)
     const identities = strongHistoryMessageIdentities(liveMessage)
+    // Older history omits the receipt source. A unique restored call must
+    // confirm this issuer before its bare receipt can be overlaid.
+    if (liveMessage.type === 'tool_result' && liveMessage.sourceToolAssistantUUID) {
+      const callKey = historyToolKey(liveMessage, 'tool_use')
+      const index = callKey ? messageIndexesByIdentity.get(callKey) : undefined
+      const call = index == null ? undefined : merged[index]
+      if (call?.type === 'tool_use' && toolIssuerUuid(call) === liveMessage.sourceToolAssistantUUID) {
+        identities.push(historyToolKey(liveMessage, 'tool_result')!)
+      }
+    }
     // A permission can bind an existing L1 tool row before L2 replaces its UI id.
     // Only that row can supply the original identity. Workers may share tool ids.
     if (liveMessage.type === 'tool_use' && liveMessage.permissionRequestId &&
@@ -4369,11 +4409,9 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             ...EMPTY_GENERATION,
             chatState: 'idle',
             promptSuggestion: null,
-            activeToolUseId: null,
-            activeToolName: null,
+            ...EMPTY_TOOL_STREAM,
             activeThinkingId: null,
             ...EMPTY_TEXT_STREAM,
-            streamingToolInput: '',
             statusVerb: '',
             pendingPermission: null,
             pendingPermissions: {},
@@ -6064,10 +6102,8 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             tokenUsage: nextTokenUsage,
             chatState: 'idle',
             activeThinkingId: null,
-            activeToolUseId: null,
-            activeToolName: null,
+            ...EMPTY_TOOL_STREAM,
             ...EMPTY_TEXT_STREAM,
-            streamingToolInput: '',
             pendingPermission: null,
             pendingPermissions: {},
             runtimeApprovals: undefined,
@@ -6745,10 +6781,8 @@ export const useChatStore = create<ChatStore>((setState, get) => {
               chatState: hasPendingPermissionRequests(current) ? 'permission_pending' : 'thinking',
               ...EMPTY_GENERATION,
               ...EMPTY_TEXT_STREAM,
-              streamingToolInput: '',
+              ...EMPTY_TOOL_STREAM,
               activeThinkingId: null,
-              activeToolUseId: null,
-              activeToolName: null,
               streamingResponseChars:
                 current.streamAttemptStartResponseChars ?? current.streamingResponseChars,
               streamAttemptStartIndex: undefined,
@@ -6824,14 +6858,12 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           ...EMPTY_GENERATION,
           chatState: hasPendingPermissionRequests(session) ? 'permission_pending' : 'idle',
           activeThinkingId: null,
-          activeToolUseId: null,
-          activeToolName: null,
+          ...EMPTY_TOOL_STREAM,
           elapsedTimer: null,
           statusVerb: '',
           apiRetry: null,
           streamingFallback: null,
           ...EMPTY_TEXT_STREAM,
-          streamingToolInput: '',
         }))
         const reconciledSession = get().sessions[sessionId]
         const hasRunningBackgroundAgents = hasRunningBackgroundTasks(
@@ -7277,9 +7309,16 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       case 'content_start': {
         const session = get().sessions[sessionId]
         if (!session) break
-        if (msg.blockType === 'tool_use' && msg.toolUseId && session.messages.some(row =>
-          (row.type === 'tool_result' || (row.type === 'tool_use' && row.isPending === false)) &&
-          row.toolUseId === msg.toolUseId)) break
+        const existing = msg.blockType === 'tool_use' && msg.toolUseId
+          ? findToolUseMessage(session, msg.toolUseId, msg.messageUuid)
+          : undefined
+        if (existing === null || existing?.isPending === false) break
+        if (msg.blockType === 'tool_use' && msg.toolUseId && session.messages.some((row, index) => {
+          if (row.type === 'tool_use') return row.toolUseId === msg.toolUseId && !!row.permissionRequestId
+          if (row.type !== 'tool_result' || row.toolUseId !== msg.toolUseId) return false
+          if (!msg.messageUuid) return !row.sourceToolAssistantUUID || index >= (session.streamAttemptStartIndex ?? 0)
+          return row.sourceToolAssistantUUID === msg.messageUuid || (!!existing && !row.sourceToolAssistantUUID)
+        })) break
         // The server keeps a stopped-turn fence until it attributes a replay
         // (or a pure local command's first output) to the replacement turn.
         // Mirror that boundary instead of clearing the SubAgent stop latch on
@@ -7305,32 +7344,34 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             streamingFallback: null,
           }))
         } else if (msg.blockType === 'tool_use') {
-          clearPendingToolInputDelta(sessionId, msg.toolUseId ?? '')
-          rememberPendingToolParentUseId(sessionId, msg.toolUseId, msg.parentToolUseId)
           const toolUseId = msg.toolUseId ?? null
           const toolName = msg.toolName ?? 'unknown'
+          const transcriptMessageId = msg.messageUuid ?? existing?.transcriptMessageId
+          const key = toolStreamKey(toolUseId ?? '', transcriptMessageId)
+          clearPendingToolInputDelta(sessionId, key)
+          rememberPendingToolParentUseId(sessionId, key, msg.parentToolUseId)
+          const inputBeforeStream = existing?.isPending ? existing.inputBeforeStream : existing?.input
           update((s) => ({
             ...(toolUseId
               ? {
-                  messages: upsertToolUseMessage(s.messages, toolUseId, (existing) => {
-                    const inputBeforeStream = existing?.isPending ? existing.inputBeforeStream : existing?.input
-                    return {
-                      id: existing?.id ?? nextId(),
-                      type: 'tool_use',
-                      toolName,
-                      toolUseId,
-                      originalToolUseId: msg.originalToolUseId ?? existing?.originalToolUseId,
-                      input: inputBeforeStream ?? {},
-                      inputBeforeStream,
-                      timestamp: existing?.timestamp ?? Date.now(),
-                      parentToolUseId: msg.parentToolUseId ?? existing?.parentToolUseId,
-                      isPending: true,
-                      partialInput: existing && existing.isPending === undefined ? undefined : '',
-                    }
+                  messages: upsertToolUseMessage(s.messages, existing, {
+                    id: existing?.id ?? nextId(),
+                    type: 'tool_use',
+                    toolName,
+                    toolUseId,
+                    transcriptMessageId,
+                    originalToolUseId: msg.originalToolUseId ?? existing?.originalToolUseId,
+                    input: inputBeforeStream ?? {},
+                    inputBeforeStream,
+                    timestamp: existing?.timestamp ?? Date.now(),
+                    parentToolUseId: msg.parentToolUseId ?? existing?.parentToolUseId,
+                    isPending: true,
+                    partialInput: existing && existing.isPending === undefined ? undefined : '',
                   }),
                 }
               : {}),
             activeToolUseId: toolUseId,
+            activeToolMessageUuid: transcriptMessageId,
             activeToolName: toolName,
             liveGeneration: undefined,
             streamingToolInput: '',
@@ -7384,9 +7425,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
                 session.messages.length,
               ),
             )
-            const resolvedToolUseIds = new Set(session.messages.flatMap((message) => (
-              message.type === 'tool_result' ? [message.toolUseId] : []
-            )))
+            const resolved = resolvedToolKeys(session.messages)
             const messages = [
               ...session.messages.slice(0, startIndex),
               ...session.messages.slice(startIndex).filter((message) =>
@@ -7398,15 +7437,13 @@ export const useChatStore = create<ChatStore>((setState, get) => {
                   // attempt's own calls ran, even one the server already
                   // completed at its block stop. Only the root request is
                   // retried here; a sub-agent's call may still be running.
-                  (!message.parentToolUseId && !resolvedToolUseIds.has(message.toolUseId))
+                  (!message.parentToolUseId && !resolved.has(toolStreamKey(message.toolUseId, message.transcriptMessageId)))
                 ))),
             ]
             return {
               messages,
               ...EMPTY_TEXT_STREAM,
-              streamingToolInput: '',
-              activeToolUseId: null,
-              activeToolName: null,
+              ...EMPTY_TOOL_STREAM,
               activeThinkingId: null,
               streamingResponseChars:
                 session.streamAttemptStartResponseChars ?? session.streamingResponseChars,
@@ -7445,6 +7482,19 @@ export const useChatStore = create<ChatStore>((setState, get) => {
 
       case 'content_delta':
         let receivedLiveDelta = false
+        if (msg.toolUseId && msg.messageUuid && msg.toolInput === undefined && msg.text === undefined) {
+          const session = get().sessions[sessionId]
+          if (!session || usesNativeAgent(session)) break
+          const call = findToolUseMessage(session, msg.toolUseId)
+          if (call?.isPending === false && !call.status && !toolIssuerUuid(call)) {
+            consumePendingToolParentUseId(sessionId, toolStreamKey(msg.toolUseId))
+            rememberPendingToolParentUseId(sessionId, toolStreamKey(msg.toolUseId, msg.messageUuid), call.parentToolUseId)
+            update(s => ({
+              messages: upsertToolUseMessage(s.messages, call, { ...call, transcriptMessageId: msg.messageUuid }),
+            }))
+          }
+          break
+        }
         if (msg.text !== undefined) {
           const session = get().sessions[sessionId]
           if (!session) break
@@ -7473,6 +7523,9 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           const legacy = msg.toolUseId === undefined
           const toolUseId = legacy ? legacyToolTarget(sessionId, session) : msg.toolUseId
           if (toolUseId === undefined || (!legacy && (!toolUseId || !session.activeToolUseId))) break
+          const call = toolUseId ? findToolUseMessage(session, toolUseId, msg.messageUuid) : undefined
+          if (toolUseId && !call?.isPending) break
+          const key = toolStreamKey(toolUseId, call?.transcriptMessageId)
           receivedLiveDelta = true
           let deltas = pendingToolInputDeltaBySession.get(sessionId)
           if (!deltas) {
@@ -7485,7 +7538,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             }, 50)
             toolInputFlushTimerBySession.set(sessionId, timer)
           }
-          deltas.set(toolUseId, (deltas.get(toolUseId) ?? '') + msg.toolInput)
+          deltas.set(key, (deltas.get(key) ?? '') + msg.toolInput)
         }
         if (receivedLiveDelta && get().sessions[sessionId]?.chatState !== 'idle') ensureElapsedTimer()
         break
@@ -7548,11 +7601,23 @@ export const useChatStore = create<ChatStore>((setState, get) => {
 
       case 'tool_use_complete': {
         const session = get().sessions[sessionId]
+        if (!session) break
         const toolUseId = msg.toolUseId || legacyToolTarget(sessionId, session) || ''
-        const toolName = msg.toolName || findToolUseMessage(session?.messages ?? [], toolUseId)?.toolName || 'unknown'
-        clearPendingToolInputDelta(sessionId, toolUseId)
-        const parentToolUseId = msg.parentToolUseId ?? getPendingToolParentUseId(sessionId, toolUseId)
-        rememberPendingToolParentUseId(sessionId, toolUseId, parentToolUseId)
+        let existing = toolUseId ? findToolUseMessage(session, toolUseId, msg.messageUuid) : undefined
+        if (existing === null) break
+        if (!existing && toolUseId && msg.messageUuid) {
+          // A deferred input can be the first frame with a transcript UUID.
+          const preview = findToolUseMessage(session, toolUseId)
+          if (preview?.isPending && !toolIssuerUuid(preview)) existing = preview
+        }
+        const toolName = msg.toolName || existing?.toolName || 'unknown'
+        const transcriptMessageId = msg.messageUuid ?? existing?.transcriptMessageId
+        const previewUuid = existing ? existing.transcriptMessageId : msg.messageUuid
+        const key = toolStreamKey(toolUseId, previewUuid)
+        clearPendingToolInputDelta(sessionId, key)
+        const pendingParent = consumePendingToolParentUseId(sessionId, key)
+        const parentToolUseId = msg.parentToolUseId ?? existing?.parentToolUseId ?? pendingParent
+        rememberPendingToolParentUseId(sessionId, toolStreamKey(toolUseId, transcriptMessageId), parentToolUseId)
         update((s) => {
           // 流式路径上，工具块的 content_start 已经把待定正文冲刷成一条消息了
           // （见 case 'content_start' 里 blockType !== 'text' 的分支）。但整块兜底
@@ -7563,27 +7628,20 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             ? appendAssistantTextMessage(s.messages, pendingText, Date.now(), undefined, s.streamingMessageUuid)
             : s.messages
           return {
-            messages: toolUseId
-              ? upsertToolUseMessage(base, toolUseId, (existing) => ({
-                  id: existing?.id ?? nextId(),
-                  type: 'tool_use',
-                  toolName,
-                  toolUseId,
-                  originalToolUseId: msg.originalToolUseId ?? existing?.originalToolUseId,
-                  input: msg.input,
-                  timestamp: existing?.timestamp ?? Date.now(),
-                  parentToolUseId,
-                  isPending: false,
-                }))
-              : [...base, {
-                  id: nextId(), type: 'tool_use', toolName,
-                  toolUseId,
-                  originalToolUseId: msg.originalToolUseId,
-                  input: msg.input, timestamp: Date.now(), parentToolUseId,
-                  isPending: false,
-                }],
+            messages: upsertToolUseMessage(base, existing, {
+              id: existing?.id ?? nextId(),
+              type: 'tool_use',
+              toolName,
+              toolUseId,
+              transcriptMessageId,
+              originalToolUseId: msg.originalToolUseId ?? existing?.originalToolUseId,
+              input: msg.input,
+              timestamp: existing?.timestamp ?? Date.now(),
+              parentToolUseId,
+              isPending: false,
+            }),
             ...EMPTY_TEXT_STREAM,
-            ...activeToolAfter(s, toolUseId),
+            ...activeToolAfter(s, toolUseId, previewUuid),
             activeThinkingId: null,
             liveGeneration: undefined,
           }
@@ -7598,8 +7656,13 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       }
 
       case 'tool_result': {
-        clearPendingToolInputDelta(sessionId, msg.toolUseId)
-        const call = findToolUseMessage(get().sessions[sessionId]?.messages ?? [], msg.toolUseId)
+        const session = get().sessions[sessionId]
+        if (!session) break
+        const call = findToolUseMessage(session, msg.toolUseId, msg.sourceToolAssistantUUID, 'result')
+        if (call === null || (!call && msg.sourceToolAssistantUUID &&
+            session.messages.some(row => row.type === 'tool_use' && row.toolUseId === msg.toolUseId))) break
+        const key = toolStreamKey(msg.toolUseId, call?.transcriptMessageId)
+        clearPendingToolInputDelta(sessionId, key)
         const scheduledResult = parseScheduledTaskResult(call?.toolName ?? '', msg.content, msg.isError)
         if (scheduledResult?.kind === 'scheduled_task') {
           // Tool results belong to the transcript. Even a matching revision
@@ -7607,27 +7670,28 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           void useTaskStore.getState().fetchTasks()
         }
         const now = Date.now()
-        const pendingParentToolUseId = consumePendingToolParentUseId(sessionId, msg.toolUseId)
-        const parentToolUseId = msg.parentToolUseId ?? pendingParentToolUseId
+        const pendingParentToolUseId = consumePendingToolParentUseId(sessionId, key)
+        const parentToolUseId = msg.parentToolUseId ?? call?.parentToolUseId ?? pendingParentToolUseId
         update((s) => {
           const settled = call && (call.isPending || call.partialInput !== undefined)
-            ? upsertToolUseMessage(s.messages, msg.toolUseId, () => ({
+            ? upsertToolUseMessage(s.messages, call, {
                 ...call,
                 input: call.inputBeforeStream ?? {},
                 isPending: false,
                 partialInput: undefined,
                 inputBeforeStream: undefined,
-              }))
+              })
             : s.messages
           let messages: UIMessage[] = [...settled, {
             id: nextId(), type: 'tool_result', toolUseId: msg.toolUseId,
+            sourceToolAssistantUUID: msg.sourceToolAssistantUUID ?? call?.transcriptMessageId,
             originalToolUseId: msg.originalToolUseId,
             content: msg.content, isError: msg.isError, timestamp: now, parentToolUseId,
           }]
           let backgroundAgentTasks = s.backgroundAgentTasks ?? {}
           const stoppedTask = msg.isError
             ? null
-            : getStoppedBackgroundTaskFromToolResult(s.messages, msg.toolUseId, msg.content)
+            : getStoppedBackgroundTaskFromToolResult(call, msg.content)
           if (stoppedTask) {
             backgroundAgentTasks = upsertBackgroundAgentTask(backgroundAgentTasks, stoppedTask, now)
             const task = backgroundAgentTasks[stoppedTask.taskId]
@@ -7637,7 +7701,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           }
           return {
             messages,
-            ...activeToolAfter(s, msg.toolUseId),
+            ...activeToolAfter(s, msg.toolUseId, call?.transcriptMessageId),
             ...(stoppedTask
               ? {
                   backgroundAgentTasks,
@@ -7710,7 +7774,13 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             ? !!msg.rejectedInputAttemptIds?.length
             : previous.inputAttemptId && msg.rejectedInputAttemptIds?.includes(previous.inputAttemptId))
         if (rejectedPlan) restoreRejectedRuntimeSelection(sessionId, previous?.runtimeEcho)
-        if (msg.toolName === 'AskUserQuestion' && msg.toolUseId) clearPendingToolInputDelta(sessionId, msg.toolUseId)
+        const candidate = !previous && msg.toolName === 'AskUserQuestion' && msg.toolUseId && session
+          ? findToolUseMessage(session, msg.toolUseId)
+          : undefined
+        const questionCall = candidate && candidate.toolName === msg.toolName &&
+          !session?.messages.some(row => row.type === 'tool_result' && row.toolUseId === msg.toolUseId)
+          ? candidate : undefined
+        if (questionCall) clearPendingToolInputDelta(sessionId, toolStreamKey(questionCall.toolUseId, questionCall.transcriptMessageId))
         update((s) => {
           const sameQuestion = msg.toolName === 'AskUserQuestion' && previous?.toolName === msg.toolName &&
             (!msg.toolUseId || previous.toolUseId === msg.toolUseId)
@@ -7754,21 +7824,19 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             ...getPendingPermissionRecord(s),
             [msg.requestId]: pendingPermission,
           }
-          const isAskUserQuestion = msg.toolName === 'AskUserQuestion'
-
           return {
             pendingPermission,
             pendingPermissions,
             // Each runtime offer belongs to one card, even if its ID is reused.
             ...(offer && offer === current?.runtimeApproval && filterRuntimeApprovals(s, item => item !== offer)),
             ...(replaced && current && retirePermissionInstances(s, [current])),
-            ...(isAskUserQuestion && msg.toolUseId && activeToolAfter(s, msg.toolUseId)),
+            ...(questionCall && activeToolAfter(s, questionCall.toolUseId, questionCall.transcriptMessageId)),
             chatState: 'permission_pending',
             liveGeneration: undefined,
             activeThinkingId: null,
             apiRetry: null,
             streamingFallback: null,
-            messages: projectPermission(s.messages, pendingPermission, !!previous),
+            messages: projectPermission(s.messages, pendingPermission, !!previous, questionCall),
           }
         })
         break
@@ -8461,9 +8529,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           update(current => ({
             messages: [],
             ...EMPTY_TEXT_STREAM,
-            streamingToolInput: '',
-            activeToolUseId: null,
-            activeToolName: null,
+            ...EMPTY_TOOL_STREAM,
             activeThinkingId: null,
             pendingPermission: null,
             pendingPermissions: {},
@@ -9097,8 +9163,12 @@ function indexHistoryToolCalls(messages: MessageEntry[]) {
     if ((message.type !== 'assistant' && message.type !== 'tool_use') || !Array.isArray(message.content)) continue
     for (const block of message.content as AssistantHistoryBlock[]) {
       if (block.type !== 'tool_use' || typeof block.id !== 'string' || !block.id.trim()) continue
-      // The timeline pairs by the projected ID. A repeated ID could send metadata to either call.
-      calls.set(block.id, calls.has(block.id) ? null : { block, parentToolUseId: message.parentToolUseId, index })
+      // Old receipts only have a tool ID. Allow that fallback only when unique.
+      const call = { block, parentToolUseId: message.parentToolUseId, index }
+      const legacy = toolStreamKey(block.id)
+      const exact = toolStreamKey(block.id, message.id)
+      calls.set(legacy, calls.has(legacy) ? null : call)
+      calls.set(exact, calls.has(exact) ? null : call)
     }
   }
   return calls
@@ -9136,20 +9206,10 @@ function parseJsonRecord(value: unknown): Record<string, unknown> | null {
   }
 }
 
-function findToolUseMessage(messages: UIMessage[], toolUseId: string): ToolCall | null {
-  return messages.find((
-    message,
-  ): message is ToolCall =>
-    message.type === 'tool_use' &&
-    message.toolUseId === toolUseId) ?? null
-}
-
 function getStoppedBackgroundTaskFromToolResult(
-  messages: UIMessage[],
-  toolUseId: string,
+  toolUse: ToolCall | undefined,
   content: unknown,
 ): (Partial<BackgroundAgentTask> & Pick<BackgroundAgentTask, 'taskId' | 'status'>) | null {
-  const toolUse = findToolUseMessage(messages, toolUseId)
   if (!toolUse || !TASK_STOP_TOOL_NAMES.has(toolUse.toolName)) return null
 
   const input = readRecord(toolUse.input) ?? {}
@@ -10873,11 +10933,12 @@ export function mapHistoryMessagesToUiMessages(
       // toolUseResult belongs to the entire message, not to each result in a batch.
       const results = blocks.filter(block => block.type === 'tool_result')
       const result = results.length === 1 ? results[0] : undefined
-      const call = result?.tool_use_id && calls.get(result.tool_use_id)
+      const issuer = msg.sourceToolAssistantUUID
+      const call = result?.tool_use_id && calls.get(toolStreamKey(result.tool_use_id, issuer))
       const toolName = call && call.index < messageIndex && call.parentToolUseId === msg.parentToolUseId &&
         call.block.original_tool_use_id === result?.original_tool_use_id &&
         // A nested call is shown as ordinary tool output when its parent is present.
-        !(call.block.name === 'ScheduledTask' && msg.parentToolUseId && calls.has(msg.parentToolUseId))
+        !(call.block.name === 'ScheduledTask' && msg.parentToolUseId && calls.has(toolStreamKey(msg.parentToolUseId)))
         ? call.block.name : undefined
       for (const [blockIndex, block] of blocks.entries()) {
         if (block.type === 'text' && block.text && isTeammateMessage(block.text)) {
@@ -10902,6 +10963,7 @@ export function mapHistoryMessagesToUiMessages(
           id: `${msg.id}-block-${blockIndex}`,
           type: 'tool_result',
           toolUseId: block.tool_use_id ?? '',
+          ...(issuer && { sourceToolAssistantUUID: issuer }),
           originalToolUseId: block.original_tool_use_id,
           content: normalizeHistoryToolResultContent(block, msg.toolUseResult, toolName),
           isError: !!block.is_error,

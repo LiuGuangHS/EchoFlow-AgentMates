@@ -20,6 +20,14 @@ type ToolCall = Extract<UIMessage, { type: 'tool_use' }>
 type ToolResult = Extract<UIMessage, { type: 'tool_result' }>
 type ThinkingMessage = Extract<UIMessage, { type: 'thinking' }>
 
+// A unique tool id still works for callers with a plain result map. Reused
+// ids have no string entry: each receipt belongs to one transcript row.
+export type ToolResultMap = ReadonlyMap<string | ToolCall, ToolResult>
+
+export function toolResultForCall(call: ToolCall, results: ToolResultMap): ToolResult | undefined {
+  return results.get(call.toolUseId) ?? results.get(call)
+}
+
 type Translate = (key: TranslationKey, params?: Record<string, string | number>) => string
 
 /**
@@ -205,10 +213,10 @@ export function isToolCallStopped(call: ToolCall, result: ToolResult | undefined
 
 export function toolCallHasError(
   toolCall: ToolCall,
-  resultMap: Map<string, ToolResult>,
+  resultMap: ToolResultMap,
   childToolCallsByParent: Map<string, ToolCall[]>,
 ): boolean {
-  const result = resultMap.get(toolCall.toolUseId)
+  const result = toolResultForCall(toolCall, resultMap)
   if (result?.isError && !isToolCallStopped(toolCall, result)) return true
 
   return (childToolCallsByParent.get(toolCall.toolUseId) ?? []).some((childToolCall) =>
@@ -218,7 +226,7 @@ export function toolCallHasError(
 
 export function groupHasErrors(
   toolCalls: ToolCall[],
-  resultMap: Map<string, ToolResult>,
+  resultMap: ToolResultMap,
   childToolCallsByParent: Map<string, ToolCall[]>,
 ): boolean {
   return toolCalls.some((toolCall) => toolCallHasError(toolCall, resultMap, childToolCallsByParent))
@@ -227,7 +235,7 @@ export function groupHasErrors(
 /** How many root steps in the run failed — drives the `2 failed` header chip. */
 export function countFailedToolCalls(
   toolCalls: ToolCall[],
-  resultMap: Map<string, ToolResult>,
+  resultMap: ToolResultMap,
   childToolCallsByParent: Map<string, ToolCall[]>,
 ): number {
   return toolCalls.filter((toolCall) =>
@@ -237,11 +245,11 @@ export function countFailedToolCalls(
 
 export function isToolCallResolved(
   toolCall: ToolCall,
-  resultMap: Map<string, ToolResult>,
+  resultMap: ToolResultMap,
   childToolCallsByParent: Map<string, ToolCall[]>,
 ): boolean {
   if (toolCall.status === 'stopped') return true
-  if (!resultMap.has(toolCall.toolUseId)) return false
+  if (!toolResultForCall(toolCall, resultMap)) return false
 
   return (childToolCallsByParent.get(toolCall.toolUseId) ?? []).every((childToolCall) =>
     isToolCallResolved(childToolCall, resultMap, childToolCallsByParent),
@@ -250,7 +258,7 @@ export function isToolCallResolved(
 
 export function hasUnresolvedToolCalls(
   toolCalls: ToolCall[],
-  resultMap: Map<string, ToolResult>,
+  resultMap: ToolResultMap,
   childToolCallsByParent: Map<string, ToolCall[]>,
 ): boolean {
   return toolCalls.some((toolCall) =>
@@ -265,7 +273,7 @@ export function hasUnresolvedToolCalls(
  */
 export function activityDurationMs(
   steps: ActivityStep[],
-  resultMap: Map<string, ToolResult>,
+  resultMap: ToolResultMap,
 ): number | undefined {
   let start = Number.POSITIVE_INFINITY
   let end = Number.NEGATIVE_INFINITY
@@ -274,7 +282,7 @@ export function activityDurationMs(
     const startedAt = step.kind === 'thinking' ? step.message.timestamp : step.toolCall.timestamp
     if (Number.isFinite(startedAt)) start = Math.min(start, startedAt)
     if (step.kind === 'tool') {
-      const result = resultMap.get(step.toolCall.toolUseId)
+      const result = toolResultForCall(step.toolCall, resultMap)
       if (result && Number.isFinite(result.timestamp)) end = Math.max(end, result.timestamp)
     }
   }

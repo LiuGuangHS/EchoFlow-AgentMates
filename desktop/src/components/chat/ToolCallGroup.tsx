@@ -1,4 +1,4 @@
-import { memo, useMemo, useState } from 'react'
+import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import {
   BookMarked,
   Bot,
@@ -12,7 +12,7 @@ import {
 } from 'lucide-react'
 import { ToolCallBlock, formatDuration, type ToolCallChrome } from './ToolCallBlock'
 import { extractTextContent as toolResultText } from './ToolResultBlock'
-import { ActivityGroup, ActivityToolRow, ToolActivityStatus, ToolSummaryButton, ToolTimeline } from './ActivityGroup'
+import { ActivityGroup, ActivityToolRow, revealedToolCall, ToolActivityStatus, ToolSummaryButton, ToolTimeline } from './ActivityGroup'
 import { ThinkingBlock } from './ThinkingBlock'
 import {
   activityDurationMs,
@@ -20,7 +20,9 @@ import {
   hasUnresolvedToolCalls,
   toActivitySteps,
   toolCallDurationMs,
+  toolResultForCall,
   type ActivityStep,
+  type ToolResultMap,
 } from './activityGroupModel'
 import { ImageGenerationGroup, type ImageGenerationItem } from './ImageGenerationBlock'
 import { isImageGenerationToolName } from './imageGenerationTools'
@@ -64,10 +66,10 @@ export { toolCallDurationMs } from './activityGroupModel'
 
 function imageGenerationItems(
   toolCalls: ToolCall[],
-  resultMap: Map<string, ToolResult>,
+  resultMap: ToolResultMap,
 ): ImageGenerationItem[] {
   return toolCalls.map((toolCall) => {
-    const result = resultMap.get(toolCall.toolUseId)
+    const result = toolResultForCall(toolCall, resultMap)
     return {
       id: toolCall.id,
       input: toolCall.input,
@@ -88,6 +90,17 @@ function groupDisclosureKey(sessionId: string | null | undefined, kind: string, 
     if (getDisclosure(key) !== undefined) return key
   }
   return firstKey
+}
+
+function useGroupDisclosure(key: string | undefined, revealId?: string) {
+  const { expanded, toggleExpanded } = useToolDisclosure(key)
+  const previousReveal = useRef<string>()
+  useEffect(() => {
+    if (revealId && revealId !== previousReveal.current && !expanded) toggleExpanded()
+    previousReveal.current = revealId
+  }, [expanded, revealId, toggleExpanded])
+  // Mount the row for scroll alignment now, then remember the reader's choice.
+  return { expanded: expanded || Boolean(revealId), toggleExpanded }
 }
 
 export type AgentActivityTarget = {
@@ -118,7 +131,7 @@ type Props = {
    * tools-only run derived from `toolCalls`.
    */
   steps?: ActivityStep[]
-  resultMap: Map<string, ToolResult>
+  resultMap: ToolResultMap
   childToolCallsByParent: Map<string, ToolCall[]>
   agentTaskNotifications: Record<string, AgentTaskNotification>
   agentTaskStatuses?: Record<string, BackgroundAgentTask['status']>
@@ -173,6 +186,7 @@ export const ToolCallGroup = memo(function ToolCallGroup({
           activity={activity}
           sessionId={sessionId}
           toolCalls={calls}
+          revealToolMessageId={revealedToolCall(calls, revealToolUseId, revealToolMessageId)?.id}
           resultMap={resultMap}
           childToolCallsByParent={childToolCallsByParent}
           isStreaming={isStreaming}
@@ -191,7 +205,7 @@ export const ToolCallGroup = memo(function ToolCallGroup({
             agentTaskStatuses={agentTaskStatuses}
             activeThinkingId={activeThinkingId}
             showOpenRun={showOpenRun}
-            isStreaming={isStreaming && regularSteps.some(step => step.kind === 'tool' && !resultMap.has(step.toolCall.toolUseId))}
+            isStreaming={isStreaming && regularSteps.some(step => step.kind === 'tool' && !toolResultForCall(step.toolCall, resultMap))}
             isLive={isLive}
             disclosureKey={disclosureKey}
             revealToolUseId={revealToolUseId}
@@ -335,6 +349,7 @@ function ToolCallGroupContent({
     return (
       <AgentToolGroup
         disclosureKey={groupDisclosureKey(sessionId, 'agents', toolCalls) ?? disclosureKey}
+        revealToolMessageId={revealedToolCall(toolCalls, revealToolUseId, revealToolMessageId)?.id}
         awaitingToolUseIds={awaitingToolUseIds}
         sessionId={sessionId}
         onOpenAgentRun={onOpenAgentRun}
@@ -406,17 +421,20 @@ function MemoryToolActivityGroup({
   activity,
   sessionId,
   toolCalls,
+  revealToolMessageId,
   resultMap,
   childToolCallsByParent,
   isStreaming,
   isLive,
   activityPresentation,
-}: Pick<Props, 'sessionId' | 'toolCalls' | 'resultMap' | 'childToolCallsByParent' | 'isStreaming' | 'isLive' | 'activityPresentation'> & {
+}: Pick<Props, 'sessionId' | 'toolCalls' | 'revealToolMessageId' | 'resultMap' | 'childToolCallsByParent' | 'isStreaming' | 'isLive' | 'activityPresentation'> & {
   activity: MemoryToolActivity
 }) {
   const disclosureKey = groupDisclosureKey(sessionId, 'memory', toolCalls)
-  const { expanded, toggleExpanded } = useToolDisclosure(disclosureKey)
-  const { expanded: detailsExpanded, toggleExpanded: toggleDetails } = useToolDisclosure(disclosureKeyFor(disclosureKey, 'details'))
+  const { expanded, toggleExpanded } = useGroupDisclosure(disclosureKey, revealToolMessageId)
+  const { expanded: detailsExpanded, toggleExpanded: toggleDetails } = useGroupDisclosure(
+    disclosureKeyFor(disclosureKey, 'details'), revealToolMessageId,
+  )
   const t = useTranslation()
   const awaitingToolUseIds = useAwaitingToolUseIds(sessionId, false)
   const settled = !hasUnresolvedToolCalls(toolCalls, resultMap, childToolCallsByParent)
@@ -523,6 +541,7 @@ function MemoryToolActivityGroup({
                     key={toolCall.id}
                     sessionId={sessionId}
                     toolCall={toolCall}
+                    revealToolMessageId={revealToolMessageId}
                     resultMap={resultMap}
                     childToolCallsByParent={childToolCallsByParent}
                     awaitingToolUseIds={awaitingToolUseIds}
@@ -540,6 +559,7 @@ function MemoryToolActivityGroup({
 
 function AgentToolGroup({
   disclosureKey,
+  revealToolMessageId,
   awaitingToolUseIds,
   activityPresentation,
   sessionId,
@@ -552,12 +572,12 @@ function AgentToolGroup({
   agentTaskStatuses,
   showOpenRun = true,
 }: Props & { awaitingToolUseIds: ReadonlySet<string> }) {
-  const { expanded, toggleExpanded } = useToolDisclosure(disclosureKey)
+  const { expanded, toggleExpanded } = useGroupDisclosure(disclosureKey, revealToolMessageId)
   const t = useTranslation()
   const counts = { waiting: 0, failed: 0, running: 0, stopped: 0, done: 0 }
   const agents = toolCalls.map(toolCall => {
     const id = toolCall.toolUseId
-    const result = resultMap.get(id)
+    const result = toolResultForCall(toolCall, resultMap)
     const isLaunchResult = isAgentLaunchResult(result?.content)
     const agentTaskNotification = agentTaskNotifications[id]
     const status = getAgentStatus({
@@ -580,7 +600,7 @@ function AgentToolGroup({
   let durationMs: number | undefined
   if (!counts.waiting && !counts.running) {
     if (agents.length === 1) durationMs = agents[0]?.elapsedMs
-    else if (agents.every(agent => !agent.isLaunchResult && resultMap.has(agent.toolCall.toolUseId))) {
+    else if (agents.every(agent => !agent.isLaunchResult && toolResultForCall(agent.toolCall, resultMap))) {
       durationMs = activityDurationMs(toActivitySteps(toolCalls), resultMap)
     }
   }
@@ -604,6 +624,7 @@ function AgentToolGroup({
             <AgentCallCard
               key={JSON.stringify([sessionId, agent.toolCall.id, agent.toolCall.toolUseId])}
               {...agent}
+              navigationHighlighted={agent.toolCall.id === revealToolMessageId}
               sessionId={sessionId}
               onOpenAgentRun={onOpenAgentRun}
               resolveAgentActivityTarget={resolveAgentActivityTarget}
@@ -638,6 +659,7 @@ function AgentCallCard({
   onOpenAgentRun,
   resolveAgentActivityTarget,
   toolCall,
+  navigationHighlighted,
   resultMap,
   childToolCallsByParent,
   agentTaskNotification,
@@ -650,7 +672,8 @@ function AgentCallCard({
   onOpenAgentRun?: (payload: OpenAgentRunPayload) => void
   resolveAgentActivityTarget?: ResolveAgentActivityTarget
   toolCall: ToolCall
-  resultMap: Map<string, ToolResult>
+  navigationHighlighted: boolean
+  resultMap: ToolResultMap
   childToolCallsByParent: Map<string, ToolCall[]>
   agentTaskNotification?: AgentTaskNotification
   status: AgentStatus
@@ -665,7 +688,7 @@ function AgentCallCard({
   const input = toolCall.input && typeof toolCall.input === 'object'
     ? toolCall.input as Record<string, unknown>
     : {}
-  const result = resultMap.get(toolCall.toolUseId)
+  const result = toolResultForCall(toolCall, resultMap)
   const childToolCalls = childToolCallsByParent.get(toolCall.toolUseId) ?? []
   // The timeline no longer carries child tool messages, so a card that has none
   // reads the run from its own endpoint the moment it is expanded. Live cards
@@ -718,7 +741,14 @@ function AgentCallCard({
   ].filter(Boolean).join(' · ')
 
   return (
-    <div data-agent-call-layout="row" data-agent-status={status}>
+    <div
+      data-agent-call-layout="row"
+      data-agent-status={status}
+      data-chat-anchor-id={toolCall.id}
+      data-tool-use-id={toolCall.parentToolUseId ? undefined : toolCall.toolUseId}
+      data-tool-call-chrome="card"
+      className={navigationHighlighted ? 'chat-tool-navigation-target' : undefined}
+    >
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2 px-3 py-2.5">
         {/* The avatar carries the row's state — blue while it works, green when
             done, red on failure — so a group of five does not stack five pills
@@ -929,12 +959,12 @@ function ToolCallTree({
 }: {
   disclosureScope?: string
   toolCall: ToolCall
-  resultMap: Map<string, ToolResult>
+  resultMap: ToolResultMap
   childToolCallsByParent: Map<string, ToolCall[]>
   compact?: boolean
   chrome?: ToolCallChrome
 }) {
-  const result = resultMap.get(toolCall.toolUseId)
+  const result = toolResultForCall(toolCall, resultMap)
   const childToolCalls = childToolCallsByParent.get(toolCall.toolUseId) ?? []
   const isRow = chrome === 'row'
 
@@ -988,7 +1018,7 @@ function ToolCallTree({
 
 function groupMemorySteps(
   steps: ActivityStep[],
-  resultMap: Map<string, ToolResult>,
+  resultMap: ToolResultMap,
   projects: MemoryProject[],
 ) {
   const filesByPath = new Map<string, MemoryToolFile>()
@@ -1016,7 +1046,7 @@ function groupMemorySteps(
 
     // Keep every call in the timeline. Only a matching success can update
     // the preview, and a later read cannot replace a confirmed write.
-    const result = resultMap.get(toolCall.toolUseId)
+    const result = toolResultForCall(toolCall, resultMap)
     if (!toolCall.toolUseId?.trim() || result?.isError !== false || result.toolUseId !== toolCall.toolUseId) continue
     if (file.saved && !write) continue
     const preview = extractMemoryPreview(result.content)
@@ -1180,13 +1210,13 @@ function getAgentStatusTone(status: AgentStatus): Tone {
  */
 function formatRecentToolUseSummary(
   toolCall: ToolCall,
-  resultMap: Map<string, ToolResult>,
+  resultMap: ToolResultMap,
   t: (key: TranslationKey, params?: Record<string, string | number>) => string,
 ): string {
   const input = toolCall.input && typeof toolCall.input === 'object'
     ? toolCall.input as Record<string, unknown>
     : {}
-  const result = resultMap.get(toolCall.toolUseId)
+  const result = toolResultForCall(toolCall, resultMap)
   const state = result
     ? t(result.isError ? 'agentStatus.failed' : 'agentStatus.done')
     : t(toolCall.status === 'stopped' ? 'agentStatus.stopped' : 'agentStatus.running')

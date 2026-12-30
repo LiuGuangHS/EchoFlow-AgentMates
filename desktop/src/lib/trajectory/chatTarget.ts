@@ -29,7 +29,7 @@ export function toolIssuerUuid(call: ToolCallLike): string | undefined {
 }
 
 function issuedBy(call: ToolCallLike, uuids: ReadonlySet<string>): boolean {
-  const issuer = toolIssuerUuid(call) ?? call.id
+  const issuer = toolIssuerUuid(call)
   return !!issuer && uuids.has(issuer)
 }
 
@@ -87,7 +87,7 @@ export function findChatRenderTarget(items: readonly ChatRenderItemLike[], targe
   }
   if (!uuids.size) return { index: -1 }
   return {
-    index: items.findIndex((item) => item.kind === 'message' && (
+    index: items.findIndex((item) => item.kind === 'message' && !(toolUseId && item.message.type === 'tool_use') && (
       uuids.has(item.message.id) || (item.message.transcriptMessageId !== undefined && uuids.has(item.message.transcriptMessageId))
     )),
   }

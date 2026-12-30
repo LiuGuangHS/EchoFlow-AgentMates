@@ -7296,6 +7296,81 @@ describe('chatStore history mapping', () => {
     ])
   })
 
+  it('maps cold receipts to the exact issuing message before projecting answer metadata', () => {
+    const timestamp = '2026-08-31T00:00:00.000Z'
+    const call = (id: string, name: string): MessageEntry => ({
+      id, type: 'assistant', timestamp,
+      content: [{ type: 'tool_use', id: 'shared', name, input: {} }],
+    })
+    const answers = { questions: [{ question: 'Pick one?' }], answers: { 'Pick one?': 'A' } }
+    const receipt = (id: string, sourceToolAssistantUUID?: string) => ({
+      id, type: 'tool_result' as const, timestamp, sourceToolAssistantUUID, toolUseResult: answers,
+      content: [{ type: 'tool_result', tool_use_id: 'shared', content: id }],
+    })
+    const mapped = mapHistoryMessagesToUiMessages([
+      call('first', 'AskUserQuestion'), call('second', 'Read'),
+      receipt('contents', 'second'), receipt('answer', 'first'),
+      receipt('missing', 'elsewhere'), receipt('ambiguous'),
+    ])
+    expect(mapped.filter(row => row.type === 'tool_result')).toMatchObject([
+      { content: 'contents', sourceToolAssistantUUID: 'second' },
+      { content: answers, sourceToolAssistantUUID: 'first' },
+      { content: 'missing', sourceToolAssistantUUID: 'elsewhere' },
+      { content: 'ambiguous' },
+    ])
+    const withoutIssuer = mapHistoryMessagesToUiMessages([
+      call('first', 'AskUserQuestion'), receipt('unrelated', 'elsewhere'),
+    ])
+    expect(withoutIssuer[1]).toMatchObject({ sourceToolAssistantUUID: 'elsewhere', content: 'unrelated' })
+  })
+
+  it('matches a live tool to its own issuer during cold hydration even when another call shares its id', async () => {
+    const id = 'cold-live-issuer'
+    const store = useChatStore.getState()
+    let resolve!: (page: { messages: MessageEntry[] }) => void
+    vi.mocked(sessionsApi.getFullHistory).mockReturnValueOnce(new Promise(done => { resolve = done }))
+    store.connectToSession(id, { minimalBootstrap: true, prewarm: false })
+    const history = store.loadHistory(id)
+    for (const messageUuid of ['second', 'third']) {
+      store.handleServerMessage(id, {
+        type: 'tool_use_complete', toolName: 'Read', toolUseId: 'shared', messageUuid, input: { live: messageUuid },
+      })
+    }
+    resolve({ messages: ['first', 'second'].map(uuid => ({
+      id: uuid, type: 'assistant', timestamp: '2026-08-31T00:00:00.000Z',
+      content: [{ type: 'tool_use', id: 'shared', name: 'Read', input: { saved: uuid } }],
+    })) })
+    await history
+    expect(store.getSession(id).messages).toMatchObject([
+      { id: 'first-block-0', input: { saved: 'first' } },
+      { id: 'second-block-0', transcriptMessageId: 'second', input: { live: 'second' } },
+      { transcriptMessageId: 'third', input: { live: 'third' } },
+    ])
+  })
+
+  it('merges a unique legacy receipt with its live copy while preserving the known issuer', async () => {
+    const id = 'cold-live-receipt'
+    const store = useChatStore.getState()
+    let resolve!: (page: { messages: MessageEntry[] }) => void
+    vi.mocked(sessionsApi.getFullHistory).mockReturnValueOnce(new Promise(done => { resolve = done }))
+    store.connectToSession(id, { minimalBootstrap: true, prewarm: false })
+    const history = store.loadHistory(id)
+    store.handleServerMessage(id, {
+      type: 'tool_use_complete', toolName: 'Read', toolUseId: 'read', messageUuid: 'issued', input: {},
+    })
+    store.handleServerMessage(id, { type: 'tool_result', toolUseId: 'read', content: 'live', isError: false })
+    const timestamp = '2026-08-31T00:00:00.000Z'
+    resolve({ messages: [
+      { id: 'issued', type: 'assistant', timestamp, content: [{ type: 'tool_use', id: 'read', name: 'Read', input: {} }] },
+      { id: 'receipt', type: 'user', timestamp, content: [{ type: 'tool_result', tool_use_id: 'read', content: 'saved' }] },
+    ] })
+    await history
+    expect(store.getSession(id).messages).toMatchObject([
+      { type: 'tool_use', transcriptMessageId: 'issued' },
+      { id: 'receipt-block-0', type: 'tool_result', sourceToolAssistantUUID: 'issued', content: 'live' },
+    ])
+  })
+
   it('does not overlay a live tool row onto an ambiguous restored identity', async () => {
     const sessionId = 'cold-ambiguous-tool-identities'
     let resolveHistory!: (value: { messages: MessageEntry[] }) => void
@@ -9951,6 +10026,114 @@ describe('chatStore history mapping', () => {
     afterEach(() => {
       vi.clearAllTimers()
       vi.useRealTimers()
+    })
+
+    it('isolates interleaved previews, completions and receipts by issuing message', () => {
+      const toolUseId = 'Write:0'
+      const begin = (messageUuid: string) =>
+        send({ type: 'content_start', blockType: 'tool_use', toolName: 'Write', toolUseId, messageUuid })
+      const fragment = (messageUuid: string, toolInput: string) =>
+        send({ type: 'content_delta', toolUseId, messageUuid, toolInput })
+      const complete = (messageUuid: string, content: string) =>
+        send({ type: 'tool_use_complete', toolName: 'Write', toolUseId, messageUuid, input: { content } })
+      begin('first')
+      fragment('first', '{"content":"A')
+      begin('second')
+      fragment('second', '{"content":"B')
+      fragment('first', '1')
+      append(toolUseId, 'ambiguous')
+      append(undefined, 'ambiguous')
+      finish(toolUseId)
+      send({ type: 'tool_result', toolUseId, content: 'ambiguous', isError: false })
+      vi.advanceTimersByTime(55)
+      expect(session().messages).toMatchObject([
+        { transcriptMessageId: 'first', isPending: true, input: { content: 'A1' } },
+        { transcriptMessageId: 'second', isPending: true, input: { content: 'B' } },
+      ])
+      expect(session().streamingToolInput).toBe('{"content":"B')
+      fragment('first', '2')
+      send({ type: 'tool_result', toolUseId, sourceToolAssistantUUID: 'second', content: 'B done', isError: false })
+      vi.advanceTimersByTime(55)
+      expect(session().streamingToolInput).toBe('{"content":"A12')
+      expect(session().messages).toMatchObject([
+        { isPending: true, input: { content: 'A12' } },
+        { isPending: false, input: {} },
+        { type: 'tool_result', sourceToolAssistantUUID: 'second', content: 'B done' },
+      ])
+      complete('second', 'final B')
+      complete('first', 'final A')
+      begin('second')
+      expect(session().messages).toMatchObject([
+        { transcriptMessageId: 'first', input: { content: 'final A' }, isPending: false },
+        { transcriptMessageId: 'second', input: { content: 'final B' }, isPending: false },
+        { type: 'tool_result', content: 'B done' },
+      ])
+      expect(session().activeToolUseId).toBeNull()
+    })
+
+    it('keeps the issuer on a unique legacy completion and accepts a later start reusing its id', () => {
+      const toolUseId = 'reused'
+      const begin = (messageUuid: string) =>
+        send({ type: 'content_start', blockType: 'tool_use', toolUseId, toolName: 'Write', messageUuid })
+      begin('first')
+      append(toolUseId, '{"content":"A')
+      vi.advanceTimersByTime(55)
+      expect(session().messages[0]).toMatchObject({ input: { content: 'A' } })
+      finish(toolUseId)
+      send({ type: 'tool_result', toolUseId, isError: false, content: 'ok' })
+      begin('second')
+      expect(session().messages).toMatchObject([
+        { transcriptMessageId: 'first', input: { content: 'final' } },
+        { type: 'tool_result' },
+        { transcriptMessageId: 'second', isPending: true, input: {} },
+      ])
+    })
+
+    it('keeps the issuer and releases the preview when an approval takes over a tagged question', () => {
+      const toolName = 'AskUserQuestion'
+      const toolUseId = 'question'
+      send({ type: 'content_start', blockType: 'tool_use', toolUseId, toolName, messageUuid: 'asked' })
+      append(toolUseId, '{"questions":[')
+      send({ type: 'permission_request', requestId: 'request', toolUseId, toolName, input: { questions: [] } })
+      send({ type: 'tool_use_complete', toolUseId, toolName, messageUuid: 'asked', input: { stale: true } })
+      vi.advanceTimersByTime(55)
+      expect(session().activeToolUseId).toBeNull()
+      expect(session().messages).toMatchObject([
+        { permissionRequestId: 'request', transcriptMessageId: 'asked', input: { questions: [] } },
+      ])
+      send({ type: 'tool_result', toolUseId, sourceToolAssistantUUID: 'asked', isError: false, content: 'ok' })
+      expect(session().messages.at(-1)).toMatchObject({ type: 'tool_result', sourceToolAssistantUUID: 'asked' })
+    })
+
+    it('binds the buffered issuer to a streamed completion without replaying the tool', () => {
+      start('write')
+      finish('write')
+      const id = session().messages[0]!.id
+      send({ type: 'content_delta', toolUseId: 'write', messageUuid: 'issued' })
+      send({ type: 'content_delta', toolUseId: 'write', messageUuid: 'other' })
+      expect(session().messages).toMatchObject([
+        { id, transcriptMessageId: 'issued', input: { content: 'final' }, isPending: false },
+      ])
+    })
+
+    it('keeps consecutive raw streams separate until each buffered assistant supplies its issuer', () => {
+      const toolUseId = 'write'
+      for (const messageUuid of ['first', 'second']) {
+        send({ type: 'status', state: 'thinking', attemptStart: true })
+        start(toolUseId)
+        append(toolUseId, '{"content":"' + messageUuid)
+        vi.advanceTimersByTime(55)
+        expect(session().messages.at(-1)).toMatchObject({ isPending: true, input: { content: messageUuid } })
+        send({ type: 'tool_use_complete', toolUseId, toolName: 'Write', input: { content: messageUuid } })
+        send({ type: 'content_delta', toolUseId, messageUuid })
+        send({ type: 'tool_result', toolUseId, content: messageUuid, isError: false })
+      }
+      expect(session().messages).toMatchObject([
+        { transcriptMessageId: 'first', input: { content: 'first' } },
+        { type: 'tool_result', content: 'first' },
+        { transcriptMessageId: 'second', input: { content: 'second' } },
+        { type: 'tool_result', content: 'second' },
+      ])
     })
 
     it('batches by call, ignores ambiguous legacy and unknown fragments, and settles just one owner', () => {

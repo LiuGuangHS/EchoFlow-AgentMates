@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { buildRenderModel } from '../../components/chat/MessageList'
-import { mapHistoryMessagesToUiMessages } from '../../stores/chatStore'
-import { findChatRenderTarget } from './chatTarget'
+import { createDefaultSessionState, mapHistoryMessagesToUiMessages, useChatStore } from '../../stores/chatStore'
+import { findChatRenderTarget, toolIssuerUuid } from './chatTarget'
 
 describe('trajectory chat targets with reused tool ids', () => {
   const timestamp = '2026-10-04T00:00:01.000Z'
@@ -10,6 +10,42 @@ describe('trajectory chat targets with reused tool ids', () => {
     id, type: 'tool_use' as const, timestamp, content: [
       { type: 'tool_use', id: toolUseId, name: 'Agent', input: { description: id } },
     ],
+  })
+
+  it('round-trips each live call through its issuer and its own folded chat anchor', () => {
+    const sessionId = 'live-tool-trajectory'
+    const { sessions, handleServerMessage } = useChatStore.getState()
+    useChatStore.setState({ sessions: { ...sessions, [sessionId]: createDefaultSessionState() } })
+    try {
+      for (const messageUuid of ['first', 'second', 'first']) {
+        handleServerMessage(sessionId, {
+          type: 'tool_use_complete', toolName: 'Read', toolUseId, messageUuid, input: { file_path: messageUuid },
+        })
+      }
+      const { messages } = useChatStore.getState().sessions[sessionId]!
+      const { renderItems } = buildRenderModel(messages)
+      const calls = messages.filter(row => row.type === 'tool_use')
+      expect(calls.map(toolIssuerUuid)).toEqual(['first', 'second'])
+      expect(calls[0]!.id).not.toBe(calls[1]!.id)
+      for (const [index, issuer] of ['first', 'second'].entries()) {
+        expect(findChatRenderTarget(renderItems, { toolUseId, uuids: [issuer] })).toEqual({
+          index: 0, toolUseId, toolMessageId: calls[index]!.id,
+        })
+      }
+      expect(findChatRenderTarget(renderItems, { toolUseId })).toEqual({ index: -1 })
+      expect(findChatRenderTarget(renderItems, { toolUseId, uuids: ['missing'] })).toEqual({ index: -1 })
+    } finally {
+      useChatStore.setState({ sessions })
+    }
+  })
+
+  it('never treats a local card id or another tool in the same message as the issuer', () => {
+    const card = { id: 'msg-17-12345', type: 'tool_use', toolUseId }
+    const group = [{ kind: 'tool_group' as const, id: 'group', toolCalls: [card] }]
+    expect(findChatRenderTarget(group, { toolUseId })).toEqual({ index: 0, toolUseId })
+    expect(findChatRenderTarget(group, { toolUseId, uuids: [card.id] })).toEqual({ index: -1 })
+    const other = [{ kind: 'message' as const, message: { ...card, toolUseId: 'other', transcriptMessageId: 'first' } }]
+    expect(findChatRenderTarget(other, { toolUseId, uuids: ['first'] })).toEqual({ index: -1 })
   })
 
   it('selects the issuing block in restored chat history and declines ambiguous bare ids', () => {

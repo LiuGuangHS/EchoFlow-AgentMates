@@ -1563,6 +1563,139 @@ describe('MessageList nested tool calls', () => {
     expect(marks[0]!.closest('[data-chat-anchor-id]')).toHaveAttribute('data-chat-anchor-id', 'two-block-1')
   })
 
+  it('keeps reversed receipts on their issuing rows when locating a reused tool in a folded run', async () => {
+    const toolUseId = 'Bash:0'
+    const messages: UIMessage[] = [
+      { id: 'first-block-0', type: 'tool_use', toolUseId, toolName: 'Bash', input: { command: 'first' }, timestamp: 1_000 },
+      { id: 'local-second', type: 'tool_use', toolUseId, transcriptMessageId: 'second', toolName: 'Bash', input: { command: 'second' }, timestamp: 2_000 },
+      { id: 'result-b', type: 'tool_result', toolUseId, sourceToolAssistantUUID: 'second', content: 'failure B', isError: true, timestamp: 3_000 },
+      { id: 'result-a', type: 'tool_result', toolUseId, sourceToolAssistantUUID: 'first', content: 'success A', isError: false, timestamp: 5_000 },
+    ]
+    useChatStore.setState({ sessions: { [ACTIVE_TAB]: makeSessionState({ messages }) } })
+    useTrajectoryViewStore.setState({ nav: null, modes: {}, opened: {} })
+    const { container } = render(<MessageList />)
+    const group = screen.getByTestId('activity-group')
+    expect(group).toHaveAttribute('data-expanded', 'false')
+    expect(group).toHaveTextContent('1 failed')
+    act(() => useTrajectoryViewStore.getState().revealInChat(ACTIVE_TAB, { toolUseId, uuids: ['second'] }))
+    await waitFor(() => expect(group).toHaveAttribute('data-expanded', 'true'))
+    const rows = container.querySelectorAll<HTMLElement>('[data-tool-use-id="Bash:0"]')
+    expect(rows).toHaveLength(2)
+    expect(rows[0]).toHaveAttribute('data-tool-status', 'done')
+    expect(rows[1]).toHaveAttribute('data-tool-status', 'error')
+    expect(rows[1]).toHaveClass('chat-tool-navigation-target')
+    for (const row of rows) fireEvent.click(row.querySelector('[data-chat-disclosure]')!)
+    expect(rows[0]).toHaveTextContent('success A')
+    expect(rows[0]).not.toHaveTextContent('failure B')
+    expect(rows[1]).toHaveTextContent('failure B')
+    expect(rows[1]).not.toHaveTextContent('success A')
+  })
+
+  it('opens only the targeted agent group and highlights the right issuer when several groups reuse a tool id', async () => {
+    const toolUseId = 'Agent:0'
+    const send = useChatStore.getState().handleServerMessage
+    for (const messageUuid of ['first', 'second', 'third']) {
+      send(ACTIVE_TAB, {
+        type: 'tool_use_complete', toolName: 'Agent', toolUseId, messageUuid, input: { description: messageUuid },
+      })
+    }
+    for (const sourceToolAssistantUUID of ['third', 'second', 'first']) {
+      send(ACTIVE_TAB, {
+        type: 'tool_result', toolUseId, sourceToolAssistantUUID, content: `report ${sourceToolAssistantUUID}`, isError: false,
+      })
+    }
+    const messages = [...useChatStore.getState().sessions[ACTIVE_TAB]!.messages]
+    messages.splice(1, 0, { id: 'break', type: 'assistant_text', content: 'Next group', timestamp: 1 })
+    const agentTaskNotifications = {
+      [toolUseId]: { taskId: 'old-task', toolUseId, status: 'completed' as const, result: 'unscoped report' },
+    }
+    useChatStore.setState({ sessions: { [ACTIVE_TAB]: makeSessionState({ messages, agentTaskNotifications }) } })
+    useTrajectoryViewStore.setState({ nav: null, modes: {}, opened: {} })
+    const { container } = render(<MessageList />)
+    const reveal = (uuids?: string[]) => act(() => useTrajectoryViewStore.getState().revealInChat(ACTIVE_TAB, { toolUseId, uuids }))
+    reveal()
+    await waitFor(() => expect(useTrajectoryViewStore.getState().nav).toBeNull())
+    expect(container.querySelector('[data-agent-call-layout]')).toBeNull()
+    reveal(['third'])
+    await waitFor(() => expect(useTrajectoryViewStore.getState().nav).toBeNull())
+    const rows = container.querySelectorAll('[data-agent-call-layout]')
+    expect(rows).toHaveLength(2)
+    expect(rows[0]).toHaveTextContent('report second')
+    expect(rows[0]).not.toHaveClass('chat-tool-navigation-target')
+    expect(rows[1]).toHaveTextContent('report third')
+    expect(rows[1]).toHaveClass('chat-tool-navigation-target')
+    expect(rows[1]).toHaveAttribute('data-chat-anchor-id', messages[3]!.id)
+    expect(screen.queryByText('report first')).toBeNull()
+    expect(screen.queryByText('unscoped report')).toBeNull()
+  })
+
+  it('reveals the memory row when a folded run splits two reads with the same id into different cards', async () => {
+    const toolUseId = 'Read:0'
+    const messages: UIMessage[] = [
+      { id: 'regular-block-0', type: 'tool_use', toolUseId, toolName: 'Read', input: { file_path: '/repo/help.md' }, timestamp: 1 },
+      { id: 'memory-block-0', type: 'tool_use', toolUseId, toolName: 'Read', input: { file_path: '/repo/memory/note.md' }, timestamp: 2 },
+      { id: 'note', type: 'tool_result', toolUseId, sourceToolAssistantUUID: 'memory', content: 'note preview', isError: false, timestamp: 3 },
+      { id: 'help', type: 'tool_result', toolUseId, sourceToolAssistantUUID: 'regular', content: 'help preview', isError: false, timestamp: 4 },
+    ]
+    useChatStore.setState({ sessions: { [ACTIVE_TAB]: makeSessionState({ messages }) } })
+    useTrajectoryViewStore.setState({ nav: null, modes: {}, opened: {} })
+    const { container } = render(<MessageList />)
+    act(() => useTrajectoryViewStore.getState().revealInChat(ACTIVE_TAB, { toolUseId, uuids: ['memory'] }))
+    await waitFor(() => expect(useTrajectoryViewStore.getState().nav).toBeNull())
+    const card = screen.getByTestId('memory-tool-activity-card')
+    expect(card).toHaveTextContent('note preview')
+    expect(card).not.toHaveTextContent('help preview')
+    expect(container.querySelectorAll('.chat-tool-navigation-target')).toHaveLength(1)
+    expect(card.querySelector('.chat-tool-navigation-target')?.closest('[data-chat-anchor-id]'))
+      .toHaveAttribute('data-chat-anchor-id', 'memory-block-0')
+  })
+
+  it('rechecks a legacy receipt when older calls arrive and keeps sequential UUID-less pairs separate', () => {
+    const toolUseId = 'read'
+    const a = { id: 'local-a', type: 'tool_use', toolUseId, toolName: 'Read', input: { file_path: '/a' }, timestamp: 1 } as const
+    const b = { ...a, id: 'local-b', input: { file_path: '/b' }, timestamp: 3 }
+    const first = { id: 'ra', type: 'tool_result', toolUseId, content: 'failed A', isError: true, timestamp: 2 } as const
+    const second = { ...first, id: 'rb', content: 'success B', isError: false, timestamp: 4 }
+    const show = (messages: UIMessage[]) => act(() => {
+      useChatStore.setState({ sessions: { [ACTIVE_TAB]: makeSessionState({ messages }) } })
+    })
+    show([b, second])
+    const { container } = render(<MessageList />)
+    const status = (id: string) => container.querySelector(`[data-chat-anchor-id="${id}"] [data-tool-status]`)
+    expect(status(b.id)).toHaveAttribute('data-tool-status', 'done')
+
+    show([a, b, second])
+    const group = screen.getByTestId('activity-group')
+    fireEvent.click(group.querySelector('[data-chat-disclosure]')!)
+    expect(status(a.id)).toHaveAttribute('data-tool-status', 'idle')
+    expect(status(b.id)).toHaveAttribute('data-tool-status', 'idle')
+    expect(group).not.toHaveTextContent('success B')
+    expect(screen.getByRole('button', { name: /^Tool result/ })).toBeVisible()
+
+    show([a, first, b, second])
+    expect(status(a.id)).toHaveAttribute('data-tool-status', 'error')
+    expect(status(b.id)).toHaveAttribute('data-tool-status', 'done')
+    expect(screen.queryByRole('button', { name: /^Tool result/ })).toBeNull()
+  })
+
+  it('keeps an explicit receipt separate when the issuer is missing, ambiguous or under a different parent', () => {
+    const call = { id: 'a-block-0', type: 'tool_use', toolUseId: 'same', toolName: 'Read', input: {}, timestamp: 1 } as const
+    const receipt = {
+      id: 'receipt', type: 'tool_result', toolUseId: 'same', sourceToolAssistantUUID: 'a',
+      content: 'only for a', isError: false, timestamp: 2,
+    } as const
+    for (const calls of [
+      [{ ...call, id: 'b-block-0' }],
+      [{ ...call, id: 'a' }],
+      [call, { ...call, id: 'a-block-1' }],
+      [{ ...call, parentToolUseId: 'worker' }],
+    ]) {
+      const model = buildRenderModel([...calls, receipt])
+      expect(model.toolResultMap.size).toBe(0)
+      expect(model.renderItems.at(-1)).toEqual({ kind: 'message', message: receipt })
+    }
+  })
+
   it('opens a folded run onto the tool call a trajectory row locates, and marks that row', async () => {
     // Regression: the jump only scrolled to the run and tinted it, but a settled
     // run is folded to its summary line, so the call it was about stayed hidden.
