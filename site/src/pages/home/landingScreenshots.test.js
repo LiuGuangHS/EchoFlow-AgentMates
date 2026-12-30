@@ -21,6 +21,19 @@ test('shared landing screenshots are the full Chinese desktop frames from the gu
   }
 })
 
+test('each skills guide shows the localized paper reproduction menu and its selected areas', async () => {
+  for (const locale of ['zh-CN', 'en']) {
+    const en = locale === 'en'
+    const doc = new URL(`../../../../docs/${en ? 'en/' : ''}desktop/skills.md`, import.meta.url)
+    const screenshot = readFileSync(doc, 'utf8').match(/!\[([^\]]+)\]\(([^)]+\/expertise\.webp)\)/)
+    assert.ok(screenshot, locale)
+    assert.match(screenshot[1], en ? /Research.*Coding.*Data analysis/ : /科研.*编程.*数据分析/)
+    const source = new URL(screenshot[2], doc)
+    assert.ok(source.pathname.endsWith(`/docs/images/app/${locale}/expertise.webp`), locale)
+    assert.deepEqual(await readImageSize(source), { width: 2000, height: 1250 }, locale)
+  }
+})
+
 test('phone screenshots describe synthetic Chinese H5 sessions, not a native app or desktop continuation', () => {
   for (const [locale, c] of Object.entries(landingContent)) {
     const phone = [c.hero.phoneAlt, ...c.mobile.screens.map(screen => screen.alt)].join(' ')

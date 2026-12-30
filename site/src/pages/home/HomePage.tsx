@@ -275,6 +275,7 @@ function Journey({ locale }: LocaleProps) {
               <summary>{step.title}<ChevronRight size={20} /></summary>
               <p>{step.body}</p>
               <GuideLink href={step.route}>{en ? 'View instructions' : '查看步骤'}</GuideLink>
+              {step.relatedGuide && <GuideLink href={step.relatedGuide.route}>{step.relatedGuide.label}</GuideLink>}
             </details>
           </li>
         ))}

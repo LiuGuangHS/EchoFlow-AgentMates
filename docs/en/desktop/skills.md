@@ -13,7 +13,11 @@ A skill is a procedure someone else already worked out. Install it and Claude fo
 
 ## Combine expertise in one assistant
 
-For one assistant to check the literature, run code, and analyze data, open **Expertise → Presets → Reproduce a paper** in a local standard session with the bundled engine. You can then add or remove individual areas. Keep Research selected to [check citations](./sessions.md#check-research-citations) below a reply. See [Combine expertise](./sessions.md#combine-expertise) for presets and project defaults.
+Start a local standard session with the bundled engine. Choose **Expertise → Presets → Reproduce a paper** to select Research, Coding, and Data analysis for one assistant. Close the menu and click **Reproduce a figure or table** below the composer to add the reproduction requirements to your draft.
+
+![Expertise menu with Research, Coding, and Data analysis selected for Reproduce a paper](../../images/app/en/expertise.webp)
+
+You can add or remove individual areas. Keep Research selected to [check citations](./sessions.md#check-research-citations) below a reply. See [Combine expertise](./sessions.md#combine-expertise) for presets and project defaults.
 
 ## Choose an expert, connect a tool, or reuse an example
 

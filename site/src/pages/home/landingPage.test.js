@@ -76,6 +76,26 @@ test('the landing page renders independent task and feature tabs and localized d
   }
 })
 
+test('the first task links to the session guide and shows how to check a reply with combined expertise', async t => {
+  const vite = await loadSite(t)
+  const { default: HomePage } = await vite.ssrLoadModule('/src/pages/home/HomePage.tsx')
+
+  for (const locale of ['zh', 'en']) {
+    const en = locale === 'en'
+    const base = en ? '/preview/en' : '/preview'
+    const anchor = en ? 'combine-expertise' : '组合专长'
+    const html = renderToStaticMarkup(createElement(HomePage, { locale }))
+    const step = html.match(/<details name="workflow"[^>]*>.*?<\/details>/gs)
+      ?.find(item => item.includes(`href="${base}/start/first-session"`))
+    assert.ok(step, locale)
+    assert.ok(step.includes(`href="${base}/desktop/sessions#${anchor}"`), locale)
+    assert.match(step, en ? /local standard session.*bundled engine/i : /本机.*内置引擎.*标准会话/)
+    assert.match(step, en ? /Research.*Data analysis/ : /科研.*数据分析/)
+    assert.match(step, en ? /citations/i : /核对引用/)
+    assert.match(step, /12\/40.*35%.*12\/40 = 30%/)
+  }
+})
+
 test('an Android visitor gets the APK link from the home page in either language', async t => {
   const vite = await loadSite(t)
   const { default: HomePage } = await vite.ssrLoadModule('/src/pages/home/HomePage.tsx')

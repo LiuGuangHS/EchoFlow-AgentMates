@@ -54,7 +54,12 @@ export interface LandingContent {
   }
   taskSuggestions: TaskSuggestion[]
   features: LandingFeature[]
-  workflowSteps: { title: string; body: string; route: string }[]
+  workflowSteps: {
+    title: string
+    body: string
+    route: string
+    relatedGuide?: { label: string; route: string }
+  }[]
   faqs: { question: string; answer: string }[]
 }
 
@@ -150,7 +155,12 @@ export const landingContent: Record<LandingLocale, LandingContent> = {
       { title: '安装桌面端', body: '选择适合你电脑的 macOS、Windows 或 Linux 版本，下载并安装。', route: '/start/install' },
       { title: '连接模型', body: '登录账号、配置 API 或连接本地模型，测试后设为默认。', route: '/start/models' },
       { title: '选择运行时', body: '安装包已带内置引擎。要用 Antigravity CLI，可在运行时管理中检测安装、登录并检查更新，随后在新会话里选择它。', route: '/desktop/settings' },
-      { title: '发起任务', body: '打开项目，说明目标并选好权限。在本机内置引擎的标准会话中，还能组合科研、编程等专长。', route: '/start/first-session' },
+      {
+        title: '发起任务',
+        body: '打开项目，说明目标并选好权限。在本机内置引擎的标准会话里，勾选「科研」和「数据分析」来核对引用和比例。若回答写成 12/40（35%），展开「待复核」就能看到 12/40 = 30%。',
+        route: '/start/first-session',
+        relatedGuide: { label: '组合专长', route: '/desktop/sessions#组合专长' }
+      },
       { title: '审阅改动', body: '逐个文件检查差异，预览页面，在需要调整的地方留下行级反馈。', route: '/desktop/workspace' }
     ],
     faqs: [
@@ -253,7 +263,12 @@ export const landingContent: Record<LandingLocale, LandingContent> = {
       { title: 'Install the desktop app', body: 'Download and install the build for macOS, Windows, or Linux.', route: '/en/start/install' },
       { title: 'Connect a model', body: 'Choose an account, an API, or a local model. Test the connection and set a default.', route: '/en/start/models' },
       { title: 'Pick a runtime', body: 'Use the bundled engine or open Runtime management to find, sign in to, and update Antigravity CLI. Select it when starting a new session.', route: '/en/desktop/settings' },
-      { title: 'Start a task', body: 'Open a project, describe your goal, and set permissions. In a local standard session with the bundled engine, you can combine research and coding expertise.', route: '/en/start/first-session' },
+      {
+        title: 'Start a task',
+        body: 'Open a project, describe your goal, and set permissions. In a local standard session with the bundled engine, select Research and Data analysis to check citations and proportions. If a reply reports 12/40 (35%), expand “Review needed” to see 12/40 = 30%.',
+        route: '/en/start/first-session',
+        relatedGuide: { label: 'Combine expertise', route: '/en/desktop/sessions#combine-expertise' }
+      },
       { title: 'Review changes', body: 'Check the diff file by file, preview the page, and leave feedback on individual lines.', route: '/en/desktop/workspace' }
     ],
     faqs: [
