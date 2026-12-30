@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { voiceApi, type VoiceTranscript } from '@/api/voice'
 import * as recorder from '@/features/voiceInput/recorder'
+import * as composerAttachments from '@/lib/composerAttachments'
 import * as runtime from '@/lib/desktopRuntime'
 import { useVoiceInputStore } from '@/stores/voiceInputStore'
 
@@ -49,6 +50,17 @@ function patchSession(patch: Partial<PerSessionState>) {
       [ACTIVE_TAB]: { ...state.sessions[ACTIVE_TAB]!, ...patch },
     },
   }))
+}
+
+function startImagePaste() {
+  let finish!: (images: composerAttachments.ComposerAttachment[]) => void
+  const reading = new Promise<composerAttachments.ComposerAttachment[]>(resolve => { finish = resolve })
+  vi.spyOn(composerAttachments, 'filesToComposerAttachments').mockReturnValueOnce(reading)
+  const file = new File(['pixels'], 'draft.png', { type: 'image/png' })
+  fireEvent.paste(screen.getByRole('textbox'), { clipboardData: { files: [file] } })
+  return () => act(async () => finish([{
+    id: 'image', name: file.name, type: 'image', mimeType: file.type, data: 'data:image/png;base64,YQ==',
+  }]))
 }
 
 describe('AskUserQuestion', () => {
@@ -137,6 +149,82 @@ describe('AskUserQuestion', () => {
         updatedInput: { ...input, answers: { 'Which scope?': 'new scope' } },
       },
     ])
+  })
+
+  it('finishes an in-flight paste on the first matching SDK request and submits it only there', async () => {
+    patchSession({ pendingPermission: null })
+    const question = { toolUseId: 'tool-1', input: { question: 'Image?' } }
+    const request = { ...question, toolName: 'AskUserQuestion', requestId: 'same', requestInstanceId: 'first' }
+    const view = render(<AskUserQuestion {...question} />)
+    const finish = startImagePaste()
+    const receive = useChatStore.getState().handleServerMessage
+    act(() => receive(ACTIVE_TAB, { type: 'permission_request', ...request }))
+    view.rerender(<AskUserQuestion {...request} />)
+    expect(screen.getByRole('button', { name: /chat about this/i })).toBeDisabled()
+    expect(sendMock).toHaveBeenCalledExactlyOnceWith(ACTIVE_TAB, {
+      type: 'ask_user_question_activity', requestId: 'same', requestInstanceId: 'first',
+    })
+    await finish()
+    expect(screen.getByAltText('draft.png')).toBeVisible()
+    act(() => receive(ACTIVE_TAB, { type: 'permission_request', ...request }))
+    expect(sendMock).toHaveBeenCalledTimes(1)
+    fireEvent.click(screen.getByRole('button', { name: 'Submit' }))
+    expect(sendMock).toHaveBeenLastCalledWith(ACTIVE_TAB, expect.objectContaining({
+      type: 'permission_response', requestId: 'same', requestInstanceId: 'first', allowed: true,
+      attachments: [expect.objectContaining({ name: 'draft.png', type: 'image' })],
+    }))
+  })
+
+  it.each(['replacement', 'different question', 'agent', 'legacy agent', 'text-only runtime'] as const)(
+    'discards an in-flight paste on a change of ownership or scope (%s)', async change => {
+      patchSession({ pendingPermission: null })
+      const question = { toolUseId: 'tool-1', input: { question: 'Image?' } }
+      const request = { ...question, toolName: 'AskUserQuestion', requestId: 'same', requestInstanceId: 'first' }
+      const receive = useChatStore.getState().handleServerMessage
+      render(<AskUserQuestion {...question} />)
+      if (change === 'replacement') {
+        const first = startImagePaste()
+        act(() => receive(ACTIVE_TAB, { type: 'permission_request', ...request }))
+        await first()
+        expect(screen.getByAltText('draft.png')).toBeVisible()
+      }
+      const finish = startImagePaste()
+      sendMock.mockClear()
+      act(() => receive(ACTIVE_TAB, {
+        type: 'permission_request', ...request,
+        ...(change === 'replacement' && { requestInstanceId: 'second' }),
+        ...(change === 'different question' && { input: { question: 'Another scope?' } }),
+        ...(change === 'agent' && { agentId: 'worker@team' }),
+        ...(change === 'legacy agent' && { agentId: 'worker@team', requestInstanceId: undefined }),
+        ...(change === 'text-only runtime' && { requestId: 'runtime:form', requestInstanceId: undefined }),
+      }))
+      await finish()
+      expect(screen.queryByAltText('draft.png')).toBeNull()
+      expect(screen.getByRole('button', { name: 'Submit' })).toBeDisabled()
+      expect(sendMock).not.toHaveBeenCalled()
+    },
+  )
+
+  it.each(['pre-prompt', 'image-enabled form'])('drops earlier images when switching from %s to text-only input', async source => {
+    patchSession({ pendingPermission: null })
+    const question = { toolUseId: 'tool-1', input: { question: 'Image?' } }
+    const form = { type: 'permission_request', ...question, requestId: 'runtime:form', toolName: 'AskUserQuestion' } as const
+    const receive = useChatStore.getState().handleServerMessage
+    if (source === 'image-enabled form') receive(ACTIVE_TAB, {
+      ...form, input: { ...question.input, questionImages: true },
+    })
+    render(<AskUserQuestion {...question} />)
+    const finish = startImagePaste()
+    await finish()
+    expect(screen.getByAltText('draft.png')).toBeVisible()
+    act(() => receive(ACTIVE_TAB, form))
+    expect(screen.queryByAltText('draft.png')).toBeNull()
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Text only' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Submit' }))
+    expect(sendMock).toHaveBeenLastCalledWith(ACTIVE_TAB, {
+      type: 'permission_response', requestId: 'runtime:form', allowed: true,
+      updatedInput: { question: 'Image?', answers: { 'Image?': 'Text only' } },
+    })
   })
 
   it('does not revive an early draft when a later instance happens to repeat its question', () => {

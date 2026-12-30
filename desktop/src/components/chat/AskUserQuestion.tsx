@@ -152,7 +152,14 @@ export function AskUserQuestion(props: Props) {
   })
   const offer = useChatStore(state => owner && pending ? getRuntimeApproval(state.sessions[owner], pending.requestId) : undefined)
   const choices = pending && permissionChoices(pending, offer)
-  const runtimeKey = offer && choices?.runtime && choices.question ? JSON.stringify([offer.runId, offer.seq]) : undefined
+  const runtimeForm = choices?.runtime || pending?.requestId.startsWith('runtime:')
+    ? isRecord(pending?.input) && pending.input.questionImages === true ? 'images' : 'text'
+    : undefined
+  const runtimeKey = runtimeForm && choices?.question ? JSON.stringify([offer?.runId, offer?.seq, runtimeForm]) : undefined
+  // Older agent and runtime frames can lack an instance id. They still own
+  // their drafts separately from the local question awaiting its request.
+  const scoped = pending && (member || pending.requestInstanceId || pending.agentId || runtimeKey || pending.sourceConflict)
+    ? pending : undefined
   // A transcript may omit the wire ids. Keep the same card through resolution
   // so its receipt survives, but never reuse that binding on a different tab.
   const scope = JSON.stringify([target, owner, props.toolUseId, props.requestId, props.agentId])
@@ -163,20 +170,32 @@ export function AskUserQuestion(props: Props) {
     runtimeKey?: string
   }>()
   const previous = lastRequest?.scope === scope ? lastRequest : undefined
-  if (pending && (member || pending.requestInstanceId || runtimeKey) &&
-    (previous?.requestId !== pending.requestId || previous.requestInstanceId !== pending.requestInstanceId ||
+  if (scoped &&
+    (previous?.requestId !== scoped.requestId || previous.requestInstanceId !== scoped.requestInstanceId ||
       previous.runtimeKey !== runtimeKey)) {
-    setLastRequest({ scope, requestId: pending.requestId, requestInstanceId: pending.requestInstanceId, runtimeKey })
+    setLastRequest({ scope, requestId: scoped.requestId, requestInstanceId: scoped.requestInstanceId, runtimeKey })
   }
-  const bound = pending ?? previous
+  const bound = pending ? scoped : previous
   const boundRuntime = pending ? runtimeKey : previous?.runtimeKey
-  const requestId = props.requestId ?? (member || bound?.requestInstanceId || boundRuntime ? bound?.requestId : undefined)
+  const requestId = props.requestId ?? bound?.requestId
   const requestInstanceId = props.requestInstanceId ?? bound?.requestInstanceId
   const input = pending && requestId ? pending.input : props.input
   const shape = JSON.stringify(parseInput(input))
   const draftKey = requestId || requestInstanceId
     ? JSON.stringify([props.toolUseId, requestId, requestInstanceId, shape, ...(boundRuntime ? [boundRuntime] : [])])
     : props.toolUseId
+  // A paste can start before the first SDK request. Keep its reader mounted
+  // for that one transition while persisting under the exact instance key.
+  const cardId = JSON.stringify([target, owner, props.toolUseId, shape, props.agentId])
+  const unbound = !pending && !member && !props.agentId && !requestId && !requestInstanceId && props.result == null
+  const [editor, setEditor] = useState({ cardId, draftKey, unbound, revision: 0 })
+  if (editor.cardId !== cardId || editor.draftKey !== draftKey || editor.unbound !== unbound) {
+    const adopt = editor.unbound && pending?.requestInstanceId && !member && !pending.agentId &&
+      !pending.submitting && !pending.sourceConflict && !runtimeForm && choices?.question &&
+      target && !useChatStore.getState().askUserQuestionDrafts[target]?.[draftKey]
+    const reset = editor.cardId !== cardId || (editor.draftKey !== draftKey && !adopt)
+    setEditor({ cardId, draftKey, unbound, revision: reset ? editor.revision + 1 : editor.revision })
+  }
   // A previous editor may already be unmounted (virtualized or in a closed
   // sheet). Release its text and attachments when the owner replaces it.
   useEffect(() => {
@@ -211,9 +230,9 @@ export function AskUserQuestion(props: Props) {
     return <PendingDecisionMarker title={[actor, t('mobile.approval.questionTitle')].filter(Boolean).join(' · ')} />
   }
   return <QuestionCard
-    key={JSON.stringify([target, draftKey])}
+    key={editor.revision}
     {...props} requestId={requestId} requestInstanceId={requestInstanceId}
-    input={input} draftKey={draftKey} shape={shape} pendingRequest={pending}
+    input={input} draftKey={draftKey} shape={shape} pendingRequest={pending} runtimeForm={runtimeForm}
     memberLeadSessionId={lead} current={current} actor={actor} canExpire={!member && !requestId && !requestInstanceId}
   />
 }
@@ -227,6 +246,7 @@ function QuestionCard({
   draftKey,
   shape,
   pendingRequest,
+  runtimeForm,
   memberLeadSessionId,
   current,
   actor,
@@ -237,6 +257,7 @@ function QuestionCard({
   draftKey: string
   shape: string
   pendingRequest: PendingPermission | null
+  runtimeForm?: 'images' | 'text'
   memberLeadSessionId?: string
   current: () => boolean
   actor?: string
@@ -264,7 +285,9 @@ function QuestionCard({
   const early: CardDraft | undefined = pendingRequest && !pendingRequest.agentId && !memberLeadSessionId
     ? drafts?.[toolUseId]
     : undefined
-  const storedDraft: CardDraft | undefined = drafts?.[draftKey] ?? (early?.questions === shape ? early : undefined)
+  const storedDraft: CardDraft | undefined = drafts?.[draftKey] ?? (
+    !runtimeForm && !pendingRequest?.submitting && !pendingRequest?.sourceConflict && early?.questions === shape ? early : undefined
+  )
   const [activeTab, setActiveTab] = useState(storedDraft?.activeTab ?? 0)
   const [selections, setSelections] = useState<QuestionSelections>(storedDraft?.selections ?? {})
   const [freeTexts, setFreeTexts] = useState<QuestionFreeTexts>(storedDraft?.freeTexts ?? {})
@@ -311,9 +334,9 @@ function QuestionCard({
   // A choice can be made before the SDK permission request reaches the UI.
   // Protect that draft as soon as the matching request arrives.
   useEffect(() => {
-    if (attachments.length || Object.values(selections).some(labels => labels.length > 0) ||
+    if (reading > 0 || attachments.length || Object.values(selections).some(labels => labels.length > 0) ||
       Object.values(freeTexts).some(value => value.trim())) markUserActivity()
-  }, [attachments.length, freeTexts, markUserActivity, selections])
+  }, [attachments.length, freeTexts, markUserActivity, reading, selections])
 
   const resultAnswers = useMemo(() => {
     if (!result || typeof result !== 'object') return {}
@@ -393,8 +416,7 @@ function QuestionCard({
   const activeQuestion = questions[safeActiveTab]
 
   const submitting = pendingRequest?.submitting === true
-  const runtimeForm = pendingRequest?.requestId.startsWith('runtime:') === true
-  const supportsImages = !runtimeForm || (isRecord(pendingRequest?.input) && pendingRequest.input.questionImages === true)
+  const supportsImages = runtimeForm !== 'text'
   const busy = submitting || reading > 0
   const submitted = hasTerminalResult || (!pendingRequest && (hasSubmitted || hasRequestedChat)) || hasSentAsMessage
   const terminalWithoutAnswers = submitted && !hasStructuredAnswers && resultText.length > 0
@@ -737,7 +759,7 @@ function QuestionCard({
             composing={composingRef}
             disabled={submitting}
             allowImages={supportsImages && (!memberLeadSessionId || !expired)}
-            inlineImages={runtimeForm}
+            inlineImages={!!runtimeForm}
             onChange={value => handleFreeTextChange(safeActiveTab, value)}
             onActivity={markUserActivity}
             onSubmit={handleSubmit}

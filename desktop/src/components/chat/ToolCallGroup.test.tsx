@@ -6,6 +6,7 @@ import { subagentsApi } from '@/api/subagents'
 import * as clipboard from '@/lib/clipboard'
 import { clearDisclosureMemory } from '@/lib/disclosureMemory'
 import { createDefaultSessionState, useChatStore } from '@/stores/chatStore'
+import { useMemoryStore } from '@/stores/memoryStore'
 import { useSettingsStore } from '@/stores/settingsStore'
 import type { UIMessage } from '@/types/chat'
 import { ToolCallGroup } from './ToolCallGroup'
@@ -490,5 +491,107 @@ describe('Memory tool summaries', () => {
     expect(summary).not.toHaveTextContent('Saved')
     rerender(group([write], [result(write.id, 'Written')]))
     expect(summary).toHaveAccessibleName(/Saved 1 memory item.*Done/)
+  })
+
+  it('counts only confirmed files alongside a failed edit, a read and a pending approval', () => {
+    const save = { ...agent('save'), toolName: 'Write', input: { file_path: '/data/projects/app/memory/one.md' } }
+    const edit = { ...agent('edit'), toolName: 'Edit', input: { file_path: '/data/projects/app/memory/two.md' } }
+    const calls = [save, edit, memory, pending]
+    const results = [result(save.id, 'Preferences'), result(edit.id, 'Access denied', true), result(memory.id, 'Notes')]
+    useChatStore.setState({ sessions: { local: {
+      ...createDefaultSessionState(),
+      pendingPermission: { requestId: 'request', toolUseId: pending.id, toolName: 'Read', input: {} },
+    } } })
+    const { rerender } = render(group(calls, results, { sessionId: 'local', isLive: true }))
+    const summary = screen.getByRole('button', { name: /Awaiting approval.*1 failed/ })
+    expect(summary).toHaveTextContent('Saved 1 memory item')
+    fireEvent.click(summary)
+    expect(screen.getByTitle(save.input.file_path)).toHaveTextContent('Saved')
+    expect(screen.getByTitle(edit.input.file_path)).not.toHaveTextContent('Saved')
+    expect(screen.getByText('Notes')).toBeVisible()
+    expect(screen.queryByText('Access denied')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Tool details' }))
+    expect(document.querySelector('[data-tool-use-id="edit"]')).toHaveAttribute('data-tool-status', 'error')
+    expect(document.querySelector('[data-tool-use-id="next-memory"]')).toHaveAttribute('data-tool-status', 'waiting')
+    rerender(group(calls, [...results, result(pending.id, 'Read successfully')], { sessionId: 'local' }))
+    expect(summary).toHaveAccessibleName(/Saved 1 memory item.*1 failed/)
+    expect(summary).not.toHaveTextContent('Awaiting approval')
+  })
+
+  it('keeps the confirmed preview through a read and failed retry, then replaces it on success', () => {
+    const file_path = 'C:\\Work\\.claude\\projects\\project\\memory\\team\\topic.md'
+    const write = { ...agent('save'), toolName: 'Write', input: { file_path } }
+    const read = { ...agent('read'), toolName: 'Read', input: { file_path } }
+    const retry = { ...agent('edit'), toolName: 'MultiEdit', input: { path: file_path.replaceAll('\\', '/').toLowerCase() } }
+    const calls = [write, read, retry]
+    const confirmed = [result(write.id, 'First confirmed'), result(read.id, 'Read contents')]
+    const { rerender } = render(group(calls, [...confirmed, result(retry.id, 'Retry failed', true)]))
+    const summary = screen.getByRole('button', { name: /1 failed/ })
+    expect(summary).toHaveTextContent('Saved 1 memory item')
+    fireEvent.click(summary)
+    expect(screen.getAllByText('topic.md')).toHaveLength(1)
+    expect(screen.getByTitle(file_path)).toHaveTextContent('First confirmed')
+    expect(screen.queryByText('Retry failed')).toBeNull()
+    rerender(group(calls, [...confirmed, result(retry.id, 'Final confirmed')]))
+    expect(summary).toHaveAccessibleName(/Saved 1 memory item.*Done/)
+    expect(screen.getByText('Final confirmed')).toBeVisible()
+    expect(screen.queryByText('First confirmed')).toBeNull()
+  })
+
+  it('requires the successful result of the exact nonempty tool id to confirm a memory write', () => {
+    const write = { ...memory, toolName: 'Write', toolUseId: 'run:write', originalToolUseId: 'write' }
+    const { rerender } = render(group([write], [result('write', 'Different run')]))
+    const summary = screen.getByRole('button', { name: /memory/i })
+    expect(summary).not.toHaveTextContent('Saved')
+    rerender(group([write], [[write.toolUseId, result('other', 'Unrelated')[1]]]))
+    expect(summary).not.toHaveTextContent('Saved')
+    rerender(group([{ ...write, toolUseId: '' }], [result('', 'Unidentified')]))
+    expect(summary).not.toHaveTextContent('Saved')
+    rerender(group([write], [result(write.toolUseId, 'Confirmed')]))
+    expect(summary).toHaveAccessibleName(/Saved 1 memory item.*Done/)
+  })
+
+  it('keeps ordinary documents and paths leaving a memory directory in the file timeline', () => {
+    for (const file_path of [
+      '/repo/docs/memory/design.md', 'docs/memory/architecture.md', 'C:\\src\\wiki\\memory\\allocation.md',
+      '/data/projects/app/memory/../unrelated.md', '/data/projects/app/docs/memory/topic.md',
+      'repo/projects/app/memory/untrusted.md', '/data/projects/app/memory/topic.txt',
+    ]) {
+      const call = { ...agent('ordinary'), toolName: 'Write', input: { file_path } }
+      const view = render(group([call], [result(call.id, 'Saved document')]))
+      expect(view.queryByTestId('memory-tool-activity-card')).toBeNull()
+      expect(view.container.querySelector('[data-tool-status="done"]')).toBeVisible()
+      view.unmount()
+    }
+  })
+
+  it('recognizes configured memory at the directory boundary only while its connection lists it', () => {
+    const projects = useMemoryStore.getState().projects
+    const call = { ...memory, input: { path: '/data/current/notes/team/rules.md' } }
+    const other = { ...pending, input: { path: '/data/current/notes-archive/team/rules.md' } }
+    const view = render(group([call, other], [result(call.id, 'Access'), result(other.id, 'Old')]))
+    try {
+      expect(screen.queryByTestId('memory-tool-activity-card')).toBeNull()
+      act(() => useMemoryStore.setState({ projects: [{
+        id: 'notes', label: 'Notes', memoryDir: '/data/current/notes/', exists: true, isCurrent: true, fileCount: 1,
+      }] }))
+      const summary = screen.getByTestId('memory-tool-activity-card')
+      fireEvent.click(within(summary).getByRole('button', { name: /1 memory reference/ }))
+      expect(within(summary).getByTitle(call.input.path)).toBeVisible()
+      expect(summary).not.toHaveTextContent('Old')
+      act(() => useMemoryStore.setState({ projects: [] }))
+      expect(screen.queryByTestId('memory-tool-activity-card')).toBeNull()
+    } finally {
+      view.unmount()
+      useMemoryStore.setState({ projects })
+    }
+  })
+
+  it('recognizes legacy filePath inputs and keeps distinct files sharing a basename', () => {
+    const paths = ['/repo/.codex/memory/topic.md', '/repo/.claude/memory/topic.md', '/data/projects/app/memory/team/topic.md']
+    const calls = paths.map((filePath, i) => ({ ...agent(String(i)), toolName: 'Edit', input: { filePath } }))
+    render(group(calls, calls.map(call => result(call.id, 'Updated'))))
+    fireEvent.click(screen.getByRole('button', { name: /Saved 3 memory item/ }))
+    for (const path of paths) expect(screen.getByTitle(path)).toHaveTextContent('topic.md')
   })
 })

@@ -37,25 +37,26 @@ import { Modal } from '@/components/ui/Modal'
 import { useTranslation } from '../../i18n'
 import type { TranslationKey } from '../../i18n'
 import { useTabStore } from '../../stores/tabStore'
+import { isRootedLocalPath } from '@/lib/handlePreviewLink'
 import { memorySettingsLink } from '@/lib/memoryNavigation'
+import { useMemoryStore } from '@/stores/memoryStore'
+import type { MemoryProject } from '@/types/memory'
 import { listPendingPermissions, useChatStore } from '../../stores/chatStore'
 import type { AgentTaskNotification, BackgroundAgentTask, UIMessage } from '../../types/chat'
 import { AGENT_LIFECYCLE_TYPES } from '../../types/team'
 
 type ToolCall = Extract<UIMessage, { type: 'tool_use' }>
 type ToolResult = Extract<UIMessage, { type: 'tool_result' }>
-type MemoryToolAction = 'saved' | 'referenced'
-
 type MemoryToolFile = {
   path: string
   label: string
-  action: MemoryToolAction
+  saved: boolean
   lineHint?: string
   preview?: string
 }
 
 type MemoryToolActivity = {
-  action: MemoryToolAction
+  hasWrite: boolean
   files: MemoryToolFile[]
 }
 
@@ -160,20 +161,16 @@ export const ToolCallGroup = memo(function ToolCallGroup({
   activityPresentation = 'inline',
 }: Props) {
   const resolvedSteps = useMemo(() => steps ?? toActivitySteps(toolCalls), [steps, toolCalls])
-  const memoryActivity = getMemoryToolActivity(toolCalls, resultMap)
-  if (memoryActivity) {
-    const memoryToolCalls = toolCalls.filter(isMemoryToolCall)
-    // Thinking stays with the remainder: the memory card is a summary of files
-    // touched, not a place reasoning belongs.
-    const regularSteps = resolvedSteps.filter(
-      (step) => step.kind === 'thinking' || !isMemoryToolCall(step.toolCall),
-    )
+  const projects = useMemoryStore(state => state.projects)
+  const memory = groupMemorySteps(resolvedSteps, resultMap, projects)
+  if (memory) {
+    const { activity, calls, regularSteps } = memory
     return (
       <div className={regularSteps.length > 0 ? 'space-y-2' : ''}>
         <MemoryToolActivityGroup
-          activity={memoryActivity}
+          activity={activity}
           sessionId={sessionId}
-          toolCalls={memoryToolCalls}
+          toolCalls={calls}
           resultMap={resultMap}
           childToolCallsByParent={childToolCallsByParent}
           isStreaming={isStreaming}
@@ -418,11 +415,12 @@ function MemoryToolActivityGroup({
   const settled = !hasUnresolvedToolCalls(toolCalls, resultMap, childToolCallsByParent)
   const showsProgress = !settled && Boolean(isLive || isStreaming)
   const count = activity.files.length
-  const label = activity.action === 'referenced'
-    ? t('chat.memoryReferencedTitle', { count })
-    : toolCalls.every(call => resultMap.get(call.toolUseId)?.isError === false) && activity.files.every(file => file.action === 'saved')
-      ? t('chat.memorySavedFromToolsTitle', { count })
-      : `${t('settings.memory.files')} (${count})`
+  const saved = activity.files.filter(file => file.saved).length
+  const label = saved > 0
+    ? t('chat.memorySavedFromToolsTitle', { count: saved })
+    : activity.hasWrite
+      ? `${t('settings.memory.files')} (${count})`
+      : t('chat.memoryReferencedTitle', { count })
   const visibleFiles = activity.files.slice(0, 4)
   const openMemorySettings = memorySettingsLink()
   const FileRow = openMemorySettings ? 'button' : 'div'
@@ -471,6 +469,11 @@ function MemoryToolActivityGroup({
                       <span className="truncate text-[13px] font-medium text-[var(--color-text-primary)]">
                         {file.label}
                       </span>
+                      {file.saved && saved < count && (
+                        <span className="text-[12px] text-[var(--color-memory-accent)]">
+                          {t('settings.memory.saved')}
+                        </span>
+                      )}
                       {file.lineHint ? (
                         <span className="shrink-0 text-[12px] text-[var(--color-text-tertiary)]">
                           {file.lineHint}
@@ -976,47 +979,51 @@ function ToolCallTree({
   )
 }
 
-function getMemoryToolActivity(
-  toolCalls: ToolCall[],
+function groupMemorySteps(
+  steps: ActivityStep[],
   resultMap: Map<string, ToolResult>,
-): MemoryToolActivity | null {
+  projects: MemoryProject[],
+) {
   const filesByPath = new Map<string, MemoryToolFile>()
-  let sawSave = false
+  const calls = new Set<ToolCall>()
+  let hasWrite = false
 
-  for (const toolCall of toolCalls) {
+  for (const step of steps) {
+    if (step.kind !== 'tool') continue
+    const { toolCall } = step
     if (toolCall.isPending) continue
+    const write = isMemoryWriteTool(toolCall.toolName)
+    if (!write && toolCall.toolName !== 'Read') continue
     const path = getToolFilePath(toolCall.input)
-    if (!path || !isMemoryMarkdownPath(path)) continue
+    if (!path) continue
+    const key = normalizedMemoryPath(path)
+    if (!isMemoryMarkdownPath(key, projects)) continue
+    calls.add(toolCall)
+    hasWrite ||= write
 
-    const isSave = isMemoryWriteTool(toolCall.toolName)
-    const isReference = toolCall.toolName === 'Read'
-    if (!isSave && !isReference) continue
-    sawSave ||= isSave
+    let file = filesByPath.get(key)
+    if (!file) {
+      file = { path, label: memoryFileLabel(path), saved: false }
+      filesByPath.set(key, file)
+    }
 
+    // Keep every call in the timeline. Only a matching success can update
+    // the preview, and a later read cannot replace a confirmed write.
     const result = resultMap.get(toolCall.toolUseId)
-    const preview = extractMemoryPreview(result?.content)
-    const current = filesByPath.get(path)
-    filesByPath.set(path, {
-      path,
-      label: memoryFileLabel(path),
-      action: isSave ? 'saved' : (current?.action ?? 'referenced'),
-      lineHint: preview.lineHint || current?.lineHint,
-      preview: preview.text || current?.preview,
-    })
+    if (!toolCall.toolUseId?.trim() || result?.isError !== false || result.toolUseId !== toolCall.toolUseId) continue
+    if (file.saved && !write) continue
+    const preview = extractMemoryPreview(result.content)
+    file.saved = write
+    file.lineHint = preview.lineHint
+    file.preview = preview.text
   }
 
   if (filesByPath.size === 0) return null
   return {
-    action: sawSave ? 'saved' : 'referenced',
-    files: [...filesByPath.values()],
+    activity: { hasWrite, files: [...filesByPath.values()] },
+    calls: [...calls],
+    regularSteps: steps.filter(step => step.kind === 'thinking' || !calls.has(step.toolCall)),
   }
-}
-
-function isMemoryToolCall(toolCall: ToolCall): boolean {
-  if (toolCall.isPending) return false
-  const path = getToolFilePath(toolCall.input)
-  if (!path || !isMemoryMarkdownPath(path)) return false
-  return toolCall.toolName === 'Read' || isMemoryWriteTool(toolCall.toolName)
 }
 
 function isMemoryWriteTool(toolName: string): boolean {
@@ -1026,13 +1033,24 @@ function isMemoryWriteTool(toolName: string): boolean {
 function getToolFilePath(input: unknown): string | null {
   if (!input || typeof input !== 'object') return null
   const record = input as Record<string, unknown>
-  const filePath = record.file_path ?? record.path
+  const filePath = record.file_path ?? record.filePath ?? record.path
   return typeof filePath === 'string' ? filePath : null
 }
 
-function isMemoryMarkdownPath(path: string): boolean {
+function normalizedMemoryPath(path: string): string {
   const normalized = path.replace(/\\/g, '/')
-  return normalized.endsWith('.md') && normalized.includes('/memory/')
+  return /^[a-z]:\//i.test(normalized) ? normalized.toLowerCase() : normalized
+}
+
+function isMemoryMarkdownPath(path: string, projects: MemoryProject[]): boolean {
+  if (!path.endsWith('.md') || !isRootedLocalPath(path) || /(?:^|\/)\.\.?(?:\/|$)/.test(path)) return false
+  // History can load before Settings lists the managed and legacy directories.
+  if (/\/(?:projects\/[^/]+|\.codex|\.claude)\/memory\//.test(path)) return true
+  if (/^(?:[a-z]:)?\/[^/]+\/memory\//.test(path)) return true
+  return projects.some(project => {
+    const root = normalizedMemoryPath(project.memoryDir).replace(/\/+$/, '')
+    return root.length > 0 && path.startsWith(root + '/')
+  })
 }
 
 function memoryFileLabel(path: string): string {
