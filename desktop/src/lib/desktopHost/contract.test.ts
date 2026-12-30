@@ -7,6 +7,8 @@ describe('desktop host contract', () => {
   it('keeps browser fallback explicit for non-desktop runtimes', () => {
     expect(browserHost.kind).toBe('browser')
     expect(browserHost.isDesktop).toBe(false)
+    expect(browserHost).not.toHaveProperty('commands')
+    expect(browserHost).not.toHaveProperty('events')
     expect(browserHost.capabilities).toEqual({
       appMode: false,
       echoFlowAccount: false,
@@ -21,6 +23,17 @@ describe('desktop host contract', () => {
       windowControls: false,
       zoom: false,
     })
+  })
+
+  it('reads a browser permission without prompting when the request API is unavailable', async () => {
+    vi.stubGlobal('Notification', { permission: 'denied' })
+    try {
+      await expect(browserHost.notifications.permissionState()).resolves.toBe('denied')
+      await expect(browserHost.notifications.requestPermission()).resolves.toBe('denied')
+      await expect(browserHost.notifications.openSettings()).resolves.toBe(false)
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 
   it('rejects desktop-only browser calls with actionable errors', async () => {

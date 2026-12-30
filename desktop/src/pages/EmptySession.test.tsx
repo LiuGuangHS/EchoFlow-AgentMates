@@ -38,12 +38,11 @@ const mocks = vi.hoisted(() => ({
   wsSend: vi.fn(),
   wsDisconnect: vi.fn(),
   dialogOpen: vi.fn(),
-  webviewDragHandlers: [] as Array<(event: { payload: unknown }) => void>,
   webviewUnlisten: vi.fn(),
   isMobile: false,
   workspace: null as { projectRoot?: string } | null,
   usePhoneSocket: false,
-  isTauriRuntime: false,
+  isDesktopRuntime: false,
   voiceSupported: vi.fn(() => false),
   voiceStartRecording: vi.fn(),
   voiceTranscribe: vi.fn(),
@@ -163,21 +162,7 @@ vi.mock('../hooks/useMobileViewport', () => ({
 }))
 
 vi.mock('../lib/desktopRuntime', () => ({
-  isTauriRuntime: () => mocks.isTauriRuntime,
-  isDesktopRuntime: () => mocks.isTauriRuntime,
-}))
-
-vi.mock('@tauri-apps/plugin-dialog', () => ({
-  open: mocks.dialogOpen,
-}))
-
-vi.mock('@tauri-apps/api/webview', () => ({
-  getCurrentWebview: () => ({
-    onDragDropEvent: vi.fn(async (handler: (event: { payload: unknown }) => void) => {
-      mocks.webviewDragHandlers.push(handler)
-      return mocks.webviewUnlisten
-    }),
-  }),
+  isDesktopRuntime: () => mocks.isDesktopRuntime,
 }))
 
 vi.mock('@/components/composite/DirectoryPicker', () => ({
@@ -347,10 +332,9 @@ describe('EmptySession', () => {
         toJSON: () => ({}),
       }) },
     })
-    mocks.webviewDragHandlers.length = 0
     mocks.isMobile = false
     mocks.workspace = null
-    mocks.isTauriRuntime = false
+    mocks.isDesktopRuntime = false
     mocks.voiceSupported.mockReturnValue(false)
     useVoiceInputStore.setState({ catalog: null, loading: false, error: null })
     useSettingsStore.setState({ locale: 'en', activeProviderName: null, permissionMode: 'default', leanModeEnabled: false })
@@ -1925,7 +1909,7 @@ describe('EmptySession', () => {
   })
 
   it('opens the desktop runtime chooser with the latest unsent draft and model before credentials or prewarm', async () => {
-    mocks.isTauriRuntime = true
+    mocks.isDesktopRuntime = true
     const selected = { providerId: 'custom', modelId: 'loopback' }
     useSessionRuntimeStore.getState().setSelection('__draft__', selected)
     render(<EmptySession initialWorkDir="/workspace/project" />)
@@ -2457,7 +2441,7 @@ describe('EmptySession', () => {
   })
 
   it('uses native desktop file paths for draft attachments', async () => {
-    mocks.isTauriRuntime = true
+    mocks.isDesktopRuntime = true
     window.desktopHost = {
       kind: 'electron',
       isDesktop: true,
@@ -2519,7 +2503,7 @@ describe('EmptySession', () => {
   })
 
   it('shows a drop affordance and sends dropped desktop files as path attachments', async () => {
-    mocks.isTauriRuntime = true
+    mocks.isDesktopRuntime = true
     const droppedFile = new File(['large file'], 'ignored-name.log', { type: 'text/plain' })
     Object.defineProperty(droppedFile, 'path', {
       configurable: true,
@@ -2563,7 +2547,7 @@ describe('EmptySession', () => {
   })
 
   it('pastes copied desktop files into a new-session draft as path attachments', async () => {
-    mocks.isTauriRuntime = true
+    mocks.isDesktopRuntime = true
     const copiedFile = new File(['{\"name\":\"cc-haha\"}'], 'ignored-name.json', {
       type: 'application/json',
     })
@@ -2932,7 +2916,7 @@ describe('EmptySession', () => {
     })
 
     it('transfers the unsent pill to the runtime chooser', async () => {
-      mocks.isTauriRuntime = true
+      mocks.isDesktopRuntime = true
       render(<EmptySession />)
       await selectSession('id-b')
       await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Choose agent' })) })
@@ -3676,7 +3660,7 @@ describe('EmptySession', () => {
     })
 
     it('counts an attachment as unsent content', async () => {
-      mocks.isTauriRuntime = true
+      mocks.isDesktopRuntime = true
       const file = new File(['notes'], 'ignored-name.md', { type: 'text/markdown' })
       Object.defineProperty(file, 'path', { configurable: true, value: '/Users/nanmi/drop/notes.md' })
       useUIStore.getState().startNewSessionDraft('')
@@ -3733,7 +3717,7 @@ describe('EmptySession', () => {
     })
 
     it('assigns a session and carries text, attachments and file pills when a workspace control is used', async () => {
-      mocks.isTauriRuntime = true
+      mocks.isDesktopRuntime = true
       mocks.createSession.mockResolvedValue({ sessionId: 'materialized-session' })
       mocks.search.mockResolvedValue({
         currentPath: '/workspace/project',
@@ -4188,7 +4172,7 @@ describe('EmptySession', () => {
         finishTranscription = (text) => resolve({ text, audioSeconds: 2, inferenceSeconds: 0.1 })
       }))
       // Voice input exists only in the desktop app (the outer beforeEach resets this).
-      mocks.isTauriRuntime = true
+      mocks.isDesktopRuntime = true
       // jsdom has no canvas; the recording bar's trace draws nothing without one.
       vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null)
     })
@@ -4231,7 +4215,7 @@ describe('EmptySession', () => {
     })
 
     it('does not render the microphone in the browser (H5)', () => {
-      mocks.isTauriRuntime = false
+      mocks.isDesktopRuntime = false
       render(<EmptySession />)
       expect(screen.queryByTestId('voice-input')).toBeNull()
     })

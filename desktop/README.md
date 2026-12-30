@@ -26,9 +26,17 @@ bun install --frozen-lockfile
 bun run dev
 ```
 
-`bun run dev` 启动 renderer 开发服务器；需要真实 Electron 窗口时使用仓库提供的隔离预览脚本或：
+首次使用真实 Electron 窗口、切换架构或从旧检出升级时，先准备本机 Electron 发行包和原生依赖。Windows 和 Linux 还需在仓库根目录执行 `cargo +stable fetch --locked --manifest-path native/agent-desktop/Cargo.toml`，供后续离线编译使用。在 `desktop/` 准备两个工具，已有匹配缓存时可复用。
 
 ```bash
+bun run prepare:cloudflared
+bun run prepare:ripgrep
+```
+
+使用仓库隔离预览环境，在 `desktop/` 编译 sidecar 后启动窗口。本机离线开发也可用 `PATH` 中可运行的 `rg`，发布构建使用固定版本。
+
+```bash
+bun run build:sidecars
 bun run electron:dev
 ```
 
@@ -38,11 +46,13 @@ bun run electron:dev
 bun run dev:browser
 ```
 
-该命令会先启动 `127.0.0.1:3456` 本地服务并等待 `/health` 成功，再启动 `127.0.0.1:1420` 的 renderer；退出时会同时关闭两个进程。
+该命令会先启动 `127.0.0.1:3456` 本地服务并等待 `/health` 成功，再启动 `127.0.0.1:1420` 的 renderer。退出时会同时关闭两个进程。浏览器可通过 `ECHOFLOW_BROWSER_RENDERER_HOST` 指定 renderer 主机，HMR 端口为 `1421`。Electron 开发入口只使用回环地址。
 
 真实 Electron 预览必须使用临时 HOME、配置目录和 provider fixture；不能读取或写入开发者真实用户状态，也不能通过关闭 Chromium sandbox 绕过问题。
 
 ## 构建与打包
+
+构建会导出手机 H5，需预先准备 `mobile/` 的锁定依赖。安装移动依赖须先获授权。目录包还需 Node ≥ 24.9.0 和独立的 harness 依赖。联网准备阶段在仓库根目录运行 `npm --prefix harness ci` 和 `node desktop/node_modules/electron/install.js`，再使用下方离线目录打包入口。[依赖准备](../docs/internals/contributing.md)
 
 ```bash
 # renderer、TypeScript 和 H5

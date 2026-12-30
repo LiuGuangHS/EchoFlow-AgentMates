@@ -205,8 +205,6 @@ describe('Settings > General tab', () => {
     desktopNotificationsMock.openDesktopNotificationSettings.mockResolvedValue(true)
     clipboardMock.copyTextToClipboard.mockReset()
     clipboardMock.copyTextToClipboard.mockResolvedValue(true)
-    delete (window as unknown as { __TAURI_INTERNALS__?: object }).__TAURI_INTERNALS__
-    delete (window as unknown as { __TAURI__?: object }).__TAURI__
     installElectronDesktopHost()
     const { fetchSessions } = useSessionStore.getState()
     useSessionStore.setState({ fetchSessions: vi.fn(async () => {}) })

@@ -1,9 +1,9 @@
 import { connectionSignal } from '../api/connectionLifetime'
 import { useSettingsStore } from '../stores/settingsStore'
-import { getDesktopHost } from './desktopHost'
+import { getDesktopHost, type DesktopHostUnlisten, type NotificationPermissionState } from './desktopHost'
 
 const DEFAULT_COOLDOWN_MS = 750
-// Keep recent deduplication and ID-only plugin click fallbacks without retaining
+// Keep recent deduplication and ID-only click fallbacks without retaining
 // every turn for the lifetime of the desktop. Payloads also embed their target.
 const NOTIFICATION_HISTORY_LIMIT = 1024
 
@@ -30,8 +30,7 @@ type NativeNotificationPayload = {
 }
 
 type NativeNotificationSender = (options: NativeNotificationPayload) => Promise<boolean> | boolean
-export type DesktopNotificationPermission = NotificationPermission | 'unsupported'
-type PluginPermissionState = DesktopNotificationPermission | 'prompt' | 'prompt-with-rationale'
+export type DesktopNotificationPermission = NotificationPermissionState
 
 const TARGET_EXTRA_KEY = 'agentMatesTarget'
 const notifiedKeys = new Set<string>()
@@ -50,14 +49,7 @@ function trimNotificationHistory<T>(history: Set<T> | Map<T, unknown>): void {
   }
 }
 
-function readBrowserNotificationPermission(): DesktopNotificationPermission {
-  if (typeof window === 'undefined' || !('Notification' in window)) {
-    return 'unsupported'
-  }
-  return window.Notification.permission
-}
-
-function detectPlatform(): 'darwin' | 'win32' | 'linux' | 'unknown' {
+export function getDesktopNotificationPlatform(): 'darwin' | 'win32' | 'linux' | 'unknown' {
   const platform = typeof navigator !== 'undefined' ? navigator.platform.toLowerCase() : ''
   const userAgent = typeof navigator !== 'undefined' ? navigator.userAgent.toLowerCase() : ''
   if (platform.includes('mac')) return 'darwin'
@@ -67,87 +59,6 @@ function detectPlatform(): 'darwin' | 'win32' | 'linux' | 'unknown' {
   if (userAgent.includes('win')) return 'win32'
   if (userAgent.includes('linux')) return 'linux'
   return 'unknown'
-}
-
-export function getDesktopNotificationPlatform(): 'darwin' | 'win32' | 'linux' | 'unknown' {
-  return detectPlatform()
-}
-
-function getNotificationSettingsUrl(): string | null {
-  switch (detectPlatform()) {
-    case 'darwin':
-      return 'x-apple.systempreferences:com.apple.preference.notifications'
-    case 'win32':
-      return 'ms-settings:notifications'
-    default:
-      return null
-  }
-}
-
-function normalizePermission(value: unknown): DesktopNotificationPermission {
-  if (value === true) return 'granted'
-  if (value === false) return 'denied'
-  if (value === null) return 'default'
-  if (value === 'prompt' || value === 'prompt-with-rationale') return 'default'
-  return ['default', 'denied', 'granted', 'unsupported'].includes(value as string)
-    ? value as DesktopNotificationPermission
-    : 'unsupported'
-}
-
-async function invokeWindowsNotificationPermissionState(): Promise<DesktopNotificationPermission | null> {
-  if (detectPlatform() !== 'win32') return null
-
-  try {
-    const granted = await getDesktopHost().commands.invoke<boolean | null>('plugin:notification|is_permission_granted')
-    return normalizePermission(granted)
-  } catch (err) {
-    if (typeof console !== 'undefined') {
-      console.warn('[desktopNotifications] failed to read Windows notification permission:', err)
-    }
-    return 'unsupported'
-  }
-}
-
-async function invokeWindowsNotificationPermissionRequest(): Promise<DesktopNotificationPermission | null> {
-  if (detectPlatform() !== 'win32') return null
-
-  try {
-    const permission = await getDesktopHost().commands.invoke<PluginPermissionState>('plugin:notification|request_permission')
-    return normalizePermission(permission)
-  } catch (err) {
-    if (typeof console !== 'undefined') {
-      console.warn('[desktopNotifications] failed to request Windows notification permission:', err)
-    }
-    return 'unsupported'
-  }
-}
-
-async function invokeMacNotificationPermissionState(): Promise<DesktopNotificationPermission | null> {
-  if (detectPlatform() !== 'darwin') return null
-
-  try {
-    const permission = await getDesktopHost().commands.invoke<DesktopNotificationPermission>('macos_notification_permission_state')
-    return ['default', 'denied', 'granted', 'unsupported'].includes(permission) ? permission : 'unsupported'
-  } catch (err) {
-    if (typeof console !== 'undefined') {
-      console.warn('[desktopNotifications] failed to read macOS notification permission:', err)
-    }
-    return 'unsupported'
-  }
-}
-
-async function invokeMacNotificationPermissionRequest(): Promise<DesktopNotificationPermission | null> {
-  if (detectPlatform() !== 'darwin') return null
-
-  try {
-    const permission = await getDesktopHost().commands.invoke<DesktopNotificationPermission>('macos_request_notification_permission')
-    return ['default', 'denied', 'granted', 'unsupported'].includes(permission) ? permission : 'unsupported'
-  } catch (err) {
-    if (typeof console !== 'undefined') {
-      console.warn('[desktopNotifications] failed to request macOS notification permission:', err)
-    }
-    return 'unsupported'
-  }
 }
 
 function isNotificationTarget(value: unknown): value is DesktopNotificationTarget {
@@ -225,93 +136,32 @@ function buildNativeNotificationPayload(options: {
   return payload
 }
 
-async function sendMacNotification(options: NativeNotificationPayload): Promise<boolean> {
-  try {
-    const target = options.target ? JSON.stringify(options.target) : undefined
-    const sent = await getDesktopHost().commands.invoke<boolean>('macos_send_notification', {
-      title: options.title,
-      body: options.body,
-      ...(target ? { target } : {}),
-    })
-    return typeof sent === 'boolean' ? sent : false
-  } catch (err) {
-    if (typeof console !== 'undefined') {
-      console.warn('[desktopNotifications] failed to send macOS native notification:', err)
-    }
-    return false
-  }
-}
-
 export async function getDesktopNotificationPermission(): Promise<DesktopNotificationPermission> {
-  const macPermission = await invokeMacNotificationPermissionState()
-  if (macPermission) return macPermission
-
-  const windowsPermission = await invokeWindowsNotificationPermissionState()
-  if (windowsPermission) return windowsPermission
-
   try {
-    const permission = await getDesktopHost().notifications.permissionState()
-    if (permission === 'granted') return 'granted'
+    return await getDesktopHost().notifications.permissionState()
   } catch {
-    // Fall back to the Web Notification permission state below.
+    return 'unsupported'
   }
-  return readBrowserNotificationPermission()
 }
 
 export async function requestDesktopNotificationPermission(): Promise<DesktopNotificationPermission> {
-  const macPermission = await invokeMacNotificationPermissionRequest()
-  if (macPermission) return macPermission
-
-  const windowsPermission = await invokeWindowsNotificationPermissionRequest()
-  if (windowsPermission) return windowsPermission
-
   try {
     return await getDesktopHost().notifications.requestPermission()
   } catch {
-    return readBrowserNotificationPermission()
+    return 'unsupported'
   }
 }
 
 export async function openDesktopNotificationSettings(): Promise<boolean> {
-  const url = getNotificationSettingsUrl()
-  if (!url) return false
-
-  const platform = detectPlatform()
-  if (platform === 'darwin') {
-    try {
-      const opened = await getDesktopHost().commands.invoke<boolean>('macos_open_notification_settings')
-      if (opened) return true
-    } catch {
-      // Fall back to shell.open/window.open below.
-    }
-  }
-
-  if (platform === 'win32') {
-    try {
-      const opened = await getDesktopHost().commands.invoke<boolean>('open_windows_notification_settings')
-      if (opened) return true
-    } catch {
-      // Fall back to shell.open/window.open below.
-    }
-  }
-
   try {
-    await getDesktopHost().shell.open(url)
-    return true
+    return await getDesktopHost().notifications.openSettings()
   } catch {
-    try {
-      window.open(url, '_blank', 'noopener,noreferrer')
-      return true
-    } catch {
-      return false
-    }
+    return false
   }
 }
 
 async function sendNativeNotification(options: NativeNotificationPayload, releasePending: () => void): Promise<boolean> {
-  const platform = detectPlatform()
-  if (platform === 'darwin') return sendMacNotification(options)
-
+  const { notifications } = getDesktopHost()
   // An off/on cycle or a replacement connection retires this permission check,
   // even if the host never replies. Once submitted, the native result owns dedupe.
   const owner = connectionSignal()
@@ -329,10 +179,7 @@ async function sendNativeNotification(options: NativeNotificationPayload, releas
   })
   owner.addEventListener('abort', cancel)
   try {
-    const permission = platform === 'win32'
-      ? invokeWindowsNotificationPermissionState()
-      : getDesktopHost().notifications.permissionState()
-    const result = await Promise.race([permission, cancellation])
+    const result = await Promise.race([notifications.permissionState(), cancellation])
     if (revoked || result !== 'granted') return false
   } finally {
     owner.removeEventListener('abort', cancel)
@@ -340,13 +187,13 @@ async function sendNativeNotification(options: NativeNotificationPayload, releas
   }
 
   const payload = buildNativeNotificationPayload(options)
+  let sent = false
   try {
-    await getDesktopHost().notifications.send(payload)
-  } catch (err) {
-    if (payload.id !== undefined) notificationTargetById.delete(payload.id)
-    throw err
+    sent = (await notifications.send(payload)) !== false
+    return sent
+  } finally {
+    if (!sent && payload.id !== undefined) notificationTargetById.delete(payload.id)
   }
-  return true
 }
 
 async function requestWindowAttention(): Promise<boolean> {
@@ -358,42 +205,34 @@ async function requestWindowAttention(): Promise<boolean> {
   }
 }
 
-async function focusCurrentWindow(): Promise<void> {
-  try {
-    await getDesktopHost().window.focus()
-  } catch {
-    // Best effort only: the notification target can still be opened in the UI.
-  }
-}
-
 export async function installDesktopNotificationClickListener(
   onTarget: (target: DesktopNotificationTarget) => void,
 ): Promise<() => void> {
-  const cleanups: Array<() => void> = []
-  const handlePayload = (payload: unknown) => {
-    const target = notificationTargetFromPayload(payload)
-    if (!target) return
-    void focusCurrentWindow()
-    onTarget(target)
-    void getDesktopHost().notifications.ackAction({ target, payload }).catch(() => {})
+  const host = getDesktopHost()
+  async function focusCurrentWindow() {
+    try {
+      await host.window.focus()
+    } catch {
+      // Focus is best effort. A click can still navigate to its target.
+    }
   }
 
+  let unlisten: DesktopHostUnlisten | undefined
   try {
-    const unlisten = await getDesktopHost().events.listen<unknown>('desktop-notification-clicked', handlePayload)
-    cleanups.push(unlisten)
+    unlisten = await host.notifications.onAction(payload => {
+      const target = notificationTargetFromPayload(payload)
+      if (!target) return
+      void focusCurrentWindow()
+      onTarget(target)
+      void host.notifications.ackAction({ target, payload }).catch(() => {})
+    })
   } catch {
-    // Non-Tauri browser tests and unsupported runtimes do not expose native events.
-  }
-
-  try {
-    const unlisten = await getDesktopHost().notifications.onAction(handlePayload)
-    cleanups.push(unlisten)
-  } catch {
-    // The desktop plugin does not expose click actions on every platform.
+    // A host without action support can still send notifications.
   }
 
   return () => {
-    for (const cleanup of cleanups.splice(0)) cleanup()
+    unlisten?.()
+    unlisten = undefined
   }
 }
 

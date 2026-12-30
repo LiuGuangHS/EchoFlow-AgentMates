@@ -1110,7 +1110,7 @@ describe('MessageList nested tool calls', () => {
 
     expect(renderItems).toHaveLength(2)
     // Non-virtualized rows carry content-visibility (via the --cv class) so WebKit
-    // (Tauri WKWebView) can skip off-screen paint. Safe here because full-mount
+    // can skip off-screen paint. Safe here because full-mount
     // rows have no ResizeObserver — unlike the earlier virtualized-item rollout
     // that zeroed measured heights. content-visibility:auto still paints visible
     // rows immediately, so small transcripts are not deferred.

@@ -3,7 +3,6 @@ import type {
   DesktopHost,
   DesktopHostCapabilities,
   DesktopHostUnlisten,
-  NotificationPermissionState,
 } from './types'
 import { ECHOFLOW_SIHUB_NAME } from '../../constants/brand'
 import { readBrowserLanguages } from '../../i18n/locale'
@@ -37,8 +36,6 @@ const defaultAppMode: AppModeConfig = {
   mode: 'default',
   portableDir: null,
 }
-
-const defaultPermissionState: NotificationPermissionState = 'default'
 
 export const browserHost: DesktopHost = {
   configImport: {
@@ -119,11 +116,6 @@ export const browserHost: DesktopHost = {
       return noopUnlisten
     },
   },
-  commands: {
-    async invoke() {
-      unsupported('Native commands')
-    },
-  },
   power: {
     async getIdleActionState() { return unsupported('Power actions') },
     async configureIdleAction() { return unsupported('Power actions') },
@@ -152,11 +144,6 @@ export const browserHost: DesktopHost = {
     getPathForFile(file) {
       const legacyPath = (file as File & { path?: unknown }).path
       return typeof legacyPath === 'string' ? legacyPath : ''
-    },
-  },
-  events: {
-    async listen() {
-      return noopUnlisten
     },
   },
   webview: {
@@ -287,12 +274,20 @@ export const browserHost: DesktopHost = {
   },
   notifications: {
     async permissionState() {
-      if (typeof Notification === 'undefined') return defaultPermissionState
+      if (typeof Notification === 'undefined') return 'unsupported'
       return Notification.permission
     },
     async requestPermission() {
-      if (typeof Notification === 'undefined') return defaultPermissionState
-      return Notification.requestPermission()
+      if (typeof Notification === 'undefined') return 'unsupported'
+      if (typeof Notification.requestPermission !== 'function') return Notification.permission
+      try {
+        return await Notification.requestPermission()
+      } catch {
+        return Notification.permission
+      }
+    },
+    async openSettings() {
+      return false
     },
     async send(options) {
       if (typeof Notification === 'undefined') {

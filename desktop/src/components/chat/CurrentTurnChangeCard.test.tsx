@@ -60,11 +60,6 @@ vi.mock('../../lib/workspace/openTarget', () => ({
   openWorkspaceTarget: vi.fn(),
 }))
 
-// Mock @tauri-apps/plugin-shell
-vi.mock('@tauri-apps/plugin-shell', () => ({
-  open: vi.fn().mockResolvedValue(undefined),
-}))
-
 // Mock desktopRuntime.getServerBaseUrl
 vi.mock('../../lib/desktopRuntime', () => ({
   getServerBaseUrl: vi.fn(() => 'http://127.0.0.1:4321'),

@@ -1,6 +1,12 @@
+import { readFileSync } from 'node:fs'
+import { URL } from 'node:url'
+import { runInNewContext } from 'node:vm'
+import { ScriptTarget, transpile } from 'typescript'
 import { describe, expect, it, vi } from 'vitest'
+import { ELECTRON_IPC_CHANNELS } from '../ipc/channels'
 import {
   notificationPermissionState,
+  notificationSettingsUrl,
   requestNotificationPermission,
   sendDesktopNotification,
   validateNotificationOptions,
@@ -27,6 +33,45 @@ describe('Electron notification service', () => {
   it('reports Electron notification support as host permission state', () => {
     expect(notificationPermissionState(fakeNotificationClass(true).NotificationClass)).toBe('granted')
     expect(requestNotificationPermission(fakeNotificationClass(false).NotificationClass)).toBe('denied')
+  })
+
+  it('opens only the main process platform settings from the live main frame, including development runs', async () => {
+    const main = readFileSync(new URL('../main.ts', import.meta.url), 'utf8')
+    const guard = main.slice(main.indexOf('function desktopSettingsWindow('), main.indexOf('function registerHandler'))
+    const registration = main.slice(
+      main.indexOf('registerHandler(ELECTRON_IPC_CHANNELS.notificationOpenSettings,'),
+      main.indexOf('registerHandler(ELECTRON_IPC_CHANNELS.notificationSend,'),
+    )
+    const handlers = new Map<string, (event: unknown) => boolean | Promise<boolean>>()
+    const mainFrame = {}
+    const sender = { mainFrame }
+    const event = { sender, senderFrame: mainFrame }
+    const openSystemSettingsUrl = vi.fn().mockResolvedValue(true)
+    const context = {
+      ELECTRON_IPC_CHANNELS, notificationSettingsUrl, openSystemSettingsUrl,
+      registerHandler: handlers.set.bind(handlers),
+      mainWindow: { webContents: sender, isDestroyed: () => false },
+      app: { isPackaged: false }, process: { platform: 'win32' }, isQuitting: false,
+    }
+    runInNewContext(transpile(guard + registration, { target: ScriptTarget.ES2022 }), context)
+    const open = handlers.get(ELECTRON_IPC_CHANNELS.notificationOpenSettings)!
+    expect(() => open({ ...event, sender: { mainFrame } })).toThrow('Main desktop frame')
+    expect(() => open({ ...event, senderFrame: {} })).toThrow('Main desktop frame')
+    context.isQuitting = true
+    expect(() => open(event)).toThrow('Main desktop frame')
+    context.isQuitting = false
+    expect(openSystemSettingsUrl).not.toHaveBeenCalled()
+
+    expect(await open(event)).toBe(true)
+    context.process.platform = 'darwin'
+    context.app.isPackaged = true
+    expect(await open(event)).toBe(true)
+    context.process.platform = 'linux'
+    expect(await open(event)).toBe(false)
+    expect(openSystemSettingsUrl.mock.calls).toEqual([
+      ['ms-settings:notifications'],
+      ['x-apple.systempreferences:com.apple.preference.notifications'],
+    ])
   })
 
   it('validates notification payloads before constructing OS notifications', () => {
@@ -71,6 +116,18 @@ describe('Electron notification service', () => {
       action: 'click',
     })
     expect(onLifecycle).not.toHaveBeenCalled()
+  })
+
+  it('propagates a failed show without submitting another notification', () => {
+    const { NotificationClass, show } = fakeNotificationClass()
+    show.mockImplementationOnce(() => { throw new Error('show failed') })
+    expect(() => sendDesktopNotification({
+      NotificationClass,
+      options: { title: 'Done' },
+      onAction: vi.fn(),
+    })).toThrow('show failed')
+    expect(show).toHaveBeenCalledTimes(1)
+    expect(NotificationClass).toHaveBeenCalledTimes(1)
   })
 
   it('reports close and failed lifecycle events for smoke diagnostics', () => {

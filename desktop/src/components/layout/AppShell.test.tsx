@@ -21,7 +21,7 @@ const mocks = vi.hoisted(() => ({
     getProjectDraft?: ReturnType<typeof vi.fn>
   },
   initializeDesktopServerUrl: vi.fn(),
-  isTauriRuntime: false,
+  isDesktopRuntime: false,
   layout: 'desktop' as 'desktop' | 'phone' | 'tablet',
   mobileHandoff: 'unavailable' as 'checking' | 'leaving' | 'unavailable',
   mobileHandoffReady: [] as boolean[],
@@ -53,8 +53,7 @@ vi.mock('../../api/desktopUiPreferences', () => ({
 
 vi.mock('../../lib/desktopRuntime', () => ({
   initializeDesktopServerUrl: mocks.initializeDesktopServerUrl,
-  isTauriRuntime: () => mocks.isTauriRuntime,
-  isDesktopRuntime: () => mocks.isTauriRuntime,
+  isDesktopRuntime: () => mocks.isDesktopRuntime,
   isH5ConnectionRequiredError: (error: unknown) =>
     error instanceof Error && error.name === 'H5ConnectionRequiredError',
   readStoredH5Connection: () => ({ serverUrl: null, token: null }),
@@ -192,7 +191,7 @@ describe('AppShell boot flow', () => {
     act(() => {
       hydrateProjectDisplayNames({}, Number.MAX_SAFE_INTEGER)
     })
-    mocks.isTauriRuntime = false
+    mocks.isDesktopRuntime = false
     mocks.workspace = null
     mocks.layout = 'desktop'
     mocks.mobileHandoff = 'unavailable'
@@ -477,7 +476,7 @@ describe('AppShell boot flow', () => {
   })
 
   it('keeps the pet selection synchronized with the main window current task', async () => {
-    mocks.isTauriRuntime = true
+    mocks.isDesktopRuntime = true
     mocks.tabState.activeTabId = 'session-current'
     mocks.tabState.tabs = [{
       sessionId: 'session-current',
@@ -544,7 +543,7 @@ describe('AppShell boot flow', () => {
   })
 
   it('opens a queued quota panel after tab restore fails and cancels its read on Escape', async ({ onTestFinished }) => {
-    mocks.isTauriRuntime = true
+    mocks.isDesktopRuntime = true
     mocks.restoreTabs.mockRejectedValueOnce(new Error('offline'))
     const quota = vi.spyOn(providersApi, 'quota').mockResolvedValue({
       providerId: 'grok-official', signedIn: true, status: 'ok', planLabel: 'Fixture plan', windows: [],
@@ -583,7 +582,7 @@ describe('AppShell boot flow', () => {
   })
 
   it('restores an enabled pet window and routes pet session navigation', async () => {
-    mocks.isTauriRuntime = true
+    mocks.isDesktopRuntime = true
     mocks.getDesktopUiPreferences.mockResolvedValueOnce({
       exists: true,
       preferences: {
@@ -676,8 +675,8 @@ describe('AppShell boot flow', () => {
     expect(mocks.fetchAll).toHaveBeenCalledTimes(1)
   })
 
-  it('keeps the Tauri startup error path unchanged', async () => {
-    mocks.isTauriRuntime = true
+  it('shows desktop startup errors inside Electron', async () => {
+    mocks.isDesktopRuntime = true
     mocks.initializeDesktopServerUrl.mockRejectedValueOnce(
       Object.assign(new Error('desktop server startup failed'), {
         name: 'H5ConnectionRequiredError',

@@ -302,7 +302,6 @@ describe('ChatInput file mentions', () => {
     })
     mocks.webviewDragHandlers.length = 0
     Reflect.deleteProperty(window, 'desktopHost')
-    delete (window as Window & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__
     mocks.listSessionReferences.mockResolvedValue({ sessions: [] })
     viewportMocks.isMobile = false
     useSettingsStore.setState({ locale: 'en' })

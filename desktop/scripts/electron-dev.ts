@@ -1,9 +1,10 @@
 import { spawn } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, statSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createServer, type ViteDevServer } from 'vite'
 import { resolveRendererEntry } from '../electron/services/rendererEntry'
+import { resolveSidecarExecutable } from '../electron/services/sidecarManager'
 
 export const DEFAULT_RENDERER_URL = 'http://localhost:1420'
 export const LOCAL_NO_PROXY_ENTRIES = ['localhost', '127.0.0.1', '::1']
@@ -26,8 +27,9 @@ export function createElectronDevEnv(env: NodeJS.ProcessEnv = process.env) {
     env: { ELECTRON_RENDERER_URL: env.ELECTRON_RENDERER_URL?.trim() || DEFAULT_RENDERER_URL },
   })
   const noProxy = mergeNoProxy(env.NO_PROXY ?? env.no_proxy)
+  const { ECHOFLOW_BROWSER_RENDERER_HOST: _browserHost, ...electronEnv } = env
   return {
-    ...env,
+    ...electronEnv,
     ELECTRON_RENDERER_URL: rendererUrl,
     ECHOFLOW_TRUSTED_RENDERER_ORIGIN: new URL(rendererUrl).origin,
     NO_PROXY: noProxy,
@@ -49,6 +51,34 @@ export function resolveElectronExecutable(desktopRoot: string, platform = proces
   return electronPath
 }
 
+export function createElectronDevLaunch(desktopRoot: string, env: NodeJS.ProcessEnv = process.env) {
+  const childEnv = createElectronDevEnv(env)
+  const sidecar = resolveSidecarExecutable(desktopRoot)
+  const binary = statSync(sidecar, { throwIfNoEntry: false })
+  if (!binary?.isFile() || !binary.size) {
+    throw new Error(
+      `Electron sidecar binary not found: ${sidecar}. In desktop/, prepare missing tools with "bun run prepare:cloudflared" and "bun run prepare:ripgrep", then run "bun run build:sidecars" before retrying "bun run electron:dev".`,
+    )
+  }
+
+  // A custom URL may point at a separately served renderer. Only bind Vite
+  // and its HMR socket on the launcher's own port, overriding browser settings.
+  const local = new URL(DEFAULT_RENDERER_URL)
+  const renderer = new URL(childEnv.ELECTRON_RENDERER_URL)
+  const hostname = renderer.port === local.port ? renderer.hostname : local.hostname
+  const port = Number(local.port)
+  const viteConfig = {
+    root: desktopRoot,
+    configFile: path.join(desktopRoot, 'vite.config.ts'),
+    server: {
+      host: hostname === '[::1]' ? '::1' : hostname,
+      port,
+      ws: { protocol: 'ws', host: hostname, port },
+    },
+  }
+  return { childEnv, viteConfig, executable: resolveElectronExecutable(desktopRoot) }
+}
+
 async function waitForRenderer(rendererUrl: string) {
   const deadline = Date.now() + 30_000
   while (Date.now() < deadline) {
@@ -62,28 +92,20 @@ async function waitForRenderer(rendererUrl: string) {
   throw new Error(`Timed out waiting for Vite renderer at ${rendererUrl}`)
 }
 
-async function startVite(desktopRoot: string) {
-  const server = await createServer({
-    root: desktopRoot,
-    configFile: path.join(desktopRoot, 'vite.config.ts'),
-  })
-  await server.listen()
-  server.printUrls()
-  return server
-}
-
 async function closeVite(server: ViteDevServer) {
   await server.close().catch(() => undefined)
 }
 
 async function main() {
   const desktopRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-  const childEnv = createElectronDevEnv()
+  const { childEnv, viteConfig, executable } = createElectronDevLaunch(desktopRoot)
   const rendererUrl = childEnv.ELECTRON_RENDERER_URL
   process.env.NO_PROXY = childEnv.NO_PROXY
   process.env.no_proxy = childEnv.no_proxy
 
-  const vite = await startVite(desktopRoot)
+  const vite = await createServer(viteConfig)
+  await vite.listen()
+  vite.printUrls()
 
   async function stopVite() {
     await closeVite(vite)
@@ -98,7 +120,7 @@ async function main() {
 
   await waitForRenderer(rendererUrl)
 
-  const electron = spawn(resolveElectronExecutable(desktopRoot), ['./electron-dist/main.cjs'], {
+  const electron = spawn(executable, ['./electron-dist/main.cjs'], {
     cwd: desktopRoot,
     env: childEnv,
     stdio: 'inherit',

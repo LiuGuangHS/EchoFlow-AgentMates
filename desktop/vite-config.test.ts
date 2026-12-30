@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createFilter } from 'vite'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { configDefaults } from 'vitest/config'
 import vitestConfig from './vitest.config'
 
@@ -23,7 +23,7 @@ describe('desktop build compatibility', () => {
       'electron/services/updaterLifecycle.test.ts',
       'scripts/feature.spec.mjs',
       'sidecars/launcherRouting.test.ts',
-      'src-tauri/tauri-config.test.ts',
+      'src/preview-agent/index.test.ts',
       'src/components/chat/ToolCallGroup.test.tsx',
     ]
     const ignored = [
@@ -35,6 +35,7 @@ describe('desktop build compatibility', () => {
       'src-tauri/binaries/harness/copy.test.js',
       'src-tauri/gen/copy.test.ts',
       'src-tauri/target/debug/copy.test.ts',
+      'resources/binaries/harness/copy.test.js',
       'resources/deepseek-harness/copy.test.js',
       'src/cypress/example.spec.ts',
       'src/.cache/copy.test.tsx',
@@ -64,7 +65,22 @@ describe('desktop build compatibility', () => {
     expect(viteConfig.resolve?.alias).toMatchObject(alias)
   })
 
-  it('keeps production bundles loadable in the macOS 12 Safari 15 WebView', () => {
+  it('uses the browser development host for Vite and HMR', async () => {
+    vi.stubEnv('ECHOFLOW_BROWSER_RENDERER_HOST', '127.0.0.1')
+    vi.resetModules()
+    try {
+      const { default: config } = await import('./vite.config')
+      expect(config.server).toMatchObject({
+        host: '127.0.0.1', port: 1420, strictPort: true,
+        hmr: { host: '127.0.0.1', port: 1421, protocol: 'ws' },
+      })
+    } finally {
+      vi.unstubAllEnvs()
+      vi.resetModules()
+    }
+  })
+
+  it('keeps production bundles loadable in Safari 15', () => {
     const config = readFileSync(join(desktopRoot, 'vite.config.ts'), 'utf8')
 
     expect(config).toContain("target: ['es2021', 'safari15']")

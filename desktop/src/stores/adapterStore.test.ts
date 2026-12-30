@@ -44,10 +44,7 @@ describe('adapterStore IM pairing behavior', () => {
     vi.clearAllMocks()
     adaptersApi.updateConfig.mockImplementation(async (patch) => patch)
     vi.doMock('../api/adapters', () => ({ adaptersApi }))
-    vi.doMock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
     Reflect.deleteProperty(window, 'desktopHost')
-    Reflect.deleteProperty(window, '__TAURI_INTERNALS__')
-    Reflect.deleteProperty(window, '__TAURI__')
   })
 
   it('restarts adapter sidecar through an injected desktop host after config changes', async () => {
@@ -243,10 +240,7 @@ describe('adapterStore scan-to-bind flows', () => {
     vi.resetModules()
     for (const method of Object.values(adaptersApi)) method.mockReset()
     vi.doMock('../api/adapters', () => ({ adaptersApi }))
-    vi.doMock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
     Reflect.deleteProperty(window, 'desktopHost')
-    Reflect.deleteProperty(window, '__TAURI_INTERNALS__')
-    Reflect.deleteProperty(window, '__TAURI__')
   })
 
   function installDesktop() {

@@ -4,14 +4,13 @@ import tailwindcss from '@tailwindcss/vite'
 import path from 'path'
 import { pdfjsAssets } from './scripts/vite-pdfjs-assets.ts'
 
-const host = process.env.TAURI_DEV_HOST
+const host = process.env.ECHOFLOW_BROWSER_RENDERER_HOST?.trim()
 
 export default defineConfig({
   base: './',
   plugins: [react(), tailwindcss(), pdfjsAssets()],
   build: {
-    // Vite 8 defaults to baseline-widely-available (safari16.4+), which
-    // requires macOS 13+. Tauri on macOS 12 uses Safari 15 WebView.
+    // The H5 entry also serves Safari 15 and older embedded WebKit clients.
     target: ['es2021', 'safari15'],
     chunkSizeWarningLimit: 2200,
     rollupOptions: {
@@ -29,7 +28,6 @@ export default defineConfig({
       '@': path.resolve(import.meta.dirname, 'src'),
     },
   },
-  // Vite options tailored for Tauri development
   clearScreen: false,
   server: {
     port: 1420,
@@ -37,7 +35,7 @@ export default defineConfig({
     host: host || false,
     hmr: host ? { protocol: 'ws', host, port: 1421 } : undefined,
     watch: {
-      ignored: ['**/src-tauri/**'],
+      ignored: ['**/resources/binaries/**', '**/resources/preview-agent.js*', '**/src-tauri/**'],
     },
   },
 })

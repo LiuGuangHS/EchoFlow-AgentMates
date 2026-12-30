@@ -58,8 +58,6 @@ describe('desktopRuntime browser H5 bootstrap', () => {
     window.localStorage.clear()
     window.history.pushState({}, '', '/')
     Reflect.deleteProperty(window, 'desktopHost')
-    Reflect.deleteProperty(window, '__TAURI_INTERNALS__')
-    Reflect.deleteProperty(window, '__TAURI__')
     globalThis.fetch = originalFetch
   })
 

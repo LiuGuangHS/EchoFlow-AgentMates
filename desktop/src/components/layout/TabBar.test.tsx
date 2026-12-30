@@ -13,9 +13,6 @@ import { tabChipClass } from '@/components/ui/tabChip'
 type ToolUseMessage = Extract<UIMessage, { type: 'tool_use' }>
 
 const startDraggingMock = vi.hoisted(() => vi.fn(() => Promise.resolve()))
-const getCurrentWindowMock = vi.hoisted(() => vi.fn(() => ({
-  startDragging: startDraggingMock,
-})))
 const windowControlsMock = vi.hoisted(() => ({
   show: true,
 }))
@@ -157,10 +154,6 @@ function teamWorkbenchTimeline(
   }
 }
 
-vi.mock('@tauri-apps/api/window', () => ({
-  getCurrentWindow: getCurrentWindowMock,
-}))
-
 vi.mock('../../i18n', () => {
   const t = (key: string, params?: Record<string, string | number>) => {
     const translations: Record<string, string> = {
@@ -276,7 +269,6 @@ describe('TabBar', () => {
       value: ResizeObserverMock,
     })
 
-    Reflect.deleteProperty(window, '__TAURI__')
     installElectronDesktopHost()
 
     Object.defineProperty(window.HTMLElement.prototype, 'scrollIntoView', {
@@ -285,7 +277,6 @@ describe('TabBar', () => {
     })
 
     startDraggingMock.mockClear()
-    getCurrentWindowMock.mockClear()
     scrollIntoViewMock.mockClear()
     openProjectMenuMock.paths = []
     sessionsApiMock.delete.mockClear()
@@ -329,7 +320,6 @@ describe('TabBar', () => {
     useUIStore.setState({ newSessionDraft: null, draftWorkspaceRequest: null })
 
     Reflect.deleteProperty(window, 'desktopHost')
-    Reflect.deleteProperty(window, '__TAURI__')
   })
 
   it('keeps long titles, horizontal scrolling and background close independently reachable on touch', async () => {

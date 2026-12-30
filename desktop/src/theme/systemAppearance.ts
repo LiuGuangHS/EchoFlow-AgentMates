@@ -12,9 +12,8 @@
  *   darkTheme         — which ink palette the dark half resolves to
  *
  * Detection goes through `prefers-color-scheme` rather than an Electron IPC
- * round-trip on purpose: the same renderer runs under Electron, the legacy
- * Tauri shell and the browser/H5 entry, and the media query is the only
- * signal all three share. Under Electron it is authoritative because the main
+ * round-trip on purpose: the Electron and browser/H5 renderers share
+ * the same media query. Under Electron it is authoritative because the main
  * process never pins `nativeTheme.themeSource` — see
  * `desktop/electron/services/nativeAppearance.ts` for why.
  */
@@ -106,7 +105,7 @@ export function subscribeSystemAppearance(
     onChange(event.matches ? 'dark' : 'light')
   }
 
-  // Safari < 14 (and the older WebKit the Tauri shell runs on) only has the
+  // Older WebKit versions only provide the
   // deprecated addListener/removeListener pair.
   if (typeof query.addEventListener === 'function') {
     query.addEventListener('change', listener)

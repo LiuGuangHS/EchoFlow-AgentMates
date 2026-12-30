@@ -65,6 +65,7 @@ import { openDialog, saveDialog } from './services/dialogs'
 import { openExternalUrl, openSystemPath, openSystemSettingsUrl, showItemInFolder } from './services/shell'
 import {
   notificationPermissionState,
+  notificationSettingsUrl,
   requestNotificationPermission,
   sendDesktopNotification,
 } from './services/notifications'
@@ -1212,10 +1213,6 @@ function registerHandler<T>(
   })
 }
 
-function unsupported(name: string): never {
-  throw new Error(`${name} is not implemented in the Electron host yet`)
-}
-
 function emitNotificationAction(payload: unknown) {
   requestMainWindow()
   mainWindow?.webContents.send(ELECTRON_EVENT_CHANNELS.notificationAction, payload)
@@ -1228,32 +1225,6 @@ function broadcastLocaleChanged(locale: Locale) {
   for (const window of BrowserWindow.getAllWindows()) {
     if (window.isDestroyed()) continue
     window.webContents.send(ELECTRON_EVENT_CHANNELS.appLocaleChanged, locale)
-  }
-}
-
-async function handleCommandInvoke(payload: unknown): Promise<unknown> {
-  const { command, args } = payload as { command: string, args?: Record<string, unknown> }
-
-  switch (command) {
-    case 'plugin:notification|is_permission_granted':
-      return notificationPermissionState(Notification) === 'granted'
-    case 'plugin:notification|request_permission':
-    case 'macos_request_notification_permission':
-      return requestNotificationPermission(Notification)
-    case 'macos_notification_permission_state':
-      return notificationPermissionState(Notification)
-    case 'macos_send_notification':
-      return sendDesktopNotification({
-        NotificationClass: Notification,
-        options: args,
-        onAction: emitNotificationAction,
-      })
-    case 'macos_open_notification_settings':
-      return openSystemSettingsUrl('x-apple.systempreferences:com.apple.preference.notifications')
-    case 'open_windows_notification_settings':
-      return openSystemSettingsUrl('ms-settings:notifications')
-    default:
-      return unsupported(`Electron command ${command}`)
   }
 }
 
@@ -1426,7 +1397,6 @@ function registerIpcHandlers() {
     requireMainWindow(event)
     return setClaudeCodeRuntime(payload as ClaudeCodeRuntimeConfig['defaultRuntimeId'])
   })
-  registerHandler(ELECTRON_IPC_CHANNELS.commandInvoke, (_event, payload) => handleCommandInvoke(payload))
   registerHandler(ELECTRON_IPC_CHANNELS.clipboardReadText, () => clipboard.readText())
   registerHandler(ELECTRON_IPC_CHANNELS.clipboardWriteText, (_event, payload) => clipboard.writeText(String(payload)))
   registerHandler(ELECTRON_IPC_CHANNELS.shellOpen, (_event, payload) => openExternalUrl(String(payload)))
@@ -1636,6 +1606,11 @@ function registerIpcHandlers() {
   })
   registerHandler(ELECTRON_IPC_CHANNELS.notificationPermissionState, () => notificationPermissionState(Notification))
   registerHandler(ELECTRON_IPC_CHANNELS.notificationRequestPermission, () => requestNotificationPermission(Notification))
+  registerHandler(ELECTRON_IPC_CHANNELS.notificationOpenSettings, event => {
+    desktopSettingsWindow(event)
+    const url = notificationSettingsUrl(process.platform)
+    return url ? openSystemSettingsUrl(url) : false
+  })
   registerHandler(ELECTRON_IPC_CHANNELS.notificationSend, (_event, payload) => sendDesktopNotification({
     NotificationClass: Notification,
     options: payload,

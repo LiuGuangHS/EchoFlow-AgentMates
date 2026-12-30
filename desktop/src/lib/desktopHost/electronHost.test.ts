@@ -603,6 +603,29 @@ describe('electron desktop host', () => {
     expect(subscribe).toHaveBeenCalledWith(ELECTRON_EVENT_CHANNELS.petVisibilityChanged, handler)
   })
 
+  it('routes notification operations through dedicated channels and preserves a declined send', async () => {
+    const invoke = vi.fn()
+      .mockResolvedValueOnce('default')
+      .mockResolvedValueOnce('granted')
+      .mockResolvedValueOnce(false)
+      .mockResolvedValueOnce(true)
+    const host = createElectronHost({ invoke, subscribe: vi.fn() })
+    expect(host).not.toHaveProperty('commands')
+    expect(host).not.toHaveProperty('events')
+    const options = { title: 'Done', target: { type: 'scheduled' } }
+    await expect(host.notifications.permissionState()).resolves.toBe('default')
+    await expect(host.notifications.requestPermission()).resolves.toBe('granted')
+    await expect(host.notifications.send(options)).resolves.toBe(false)
+    await expect(host.notifications.send({ title: ' ' })).rejects.toThrow('Invalid Electron IPC payload')
+    await expect(host.notifications.openSettings()).resolves.toBe(true)
+    expect(invoke.mock.calls).toEqual([
+      [ELECTRON_IPC_CHANNELS.notificationPermissionState, undefined],
+      [ELECTRON_IPC_CHANNELS.notificationRequestPermission, undefined],
+      [ELECTRON_IPC_CHANNELS.notificationSend, options],
+      [ELECTRON_IPC_CHANNELS.notificationOpenSettings, undefined],
+    ])
+  })
+
   it('acknowledges handled notification actions through a diagnostics IPC channel', async () => {
     const invoke = vi.fn().mockResolvedValue(true)
     const payload = { target: { type: 'session', sessionId: 'session-1' } }

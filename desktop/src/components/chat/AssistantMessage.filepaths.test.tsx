@@ -69,8 +69,6 @@ vi.mock('../../api/sessions', () => ({
 const copyTextToClipboard = vi.hoisted(() => vi.fn().mockResolvedValue(true))
 vi.mock('../../lib/clipboard', () => ({ copyTextToClipboard }))
 
-vi.mock('@tauri-apps/plugin-shell', () => ({ open: vi.fn().mockResolvedValue(undefined) }))
-
 const openPath = vi.hoisted(() => vi.fn().mockResolvedValue(undefined))
 const showItemInFolder = vi.hoisted(() => vi.fn().mockResolvedValue(undefined))
 const hostStatus = vi.hoisted(() => vi.fn())

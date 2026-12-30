@@ -650,7 +650,7 @@ export function TerminalSettings({
               </SettingsBlock>
             </SettingsGroup>
           </SettingsSection>
-          <BashPathSettings isTauri={terminalApi.isAvailable()} />
+          <BashPathSettings terminalAvailable={terminalApi.isAvailable()} />
         </>
       )}
 
@@ -912,7 +912,7 @@ const STATUS_TONE: Record<TerminalStatus, Tone> = {
   unavailable: 'neutral',
 }
 
-function BashPathSettings({ isTauri }: { isTauri: boolean }) {
+function BashPathSettings({ terminalAvailable }: { terminalAvailable: boolean }) {
   const t = useTranslation()
   const [bashPath, setBashPath] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
@@ -920,9 +920,9 @@ function BashPathSettings({ isTauri }: { isTauri: boolean }) {
   const [invalid, setInvalid] = useState(false)
 
   useEffect(() => {
-    if (!isTauri) return
+    if (!terminalAvailable) return
     void terminalApi.getBashPath().then((path) => setBashPath(path)).catch(() => {})
-  }, [isTauri])
+  }, [terminalAvailable])
 
   const handleSave = async () => {
     const trimmed = bashPath?.trim() || null
@@ -958,7 +958,7 @@ function BashPathSettings({ isTauri }: { isTauri: boolean }) {
   }
 
   const handleBrowse = async () => {
-    if (!isTauri) return
+    if (!terminalAvailable) return
     const host = getDesktopHost()
     if (!host.capabilities.dialogs) return
     try {
@@ -979,7 +979,7 @@ function BashPathSettings({ isTauri }: { isTauri: boolean }) {
     }
   }
 
-  if (!isTauri) return null
+  if (!terminalAvailable) return null
 
   return (
     <SettingsSection

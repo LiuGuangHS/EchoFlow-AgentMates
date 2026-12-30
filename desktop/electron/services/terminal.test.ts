@@ -238,7 +238,7 @@ describe('Electron terminal service', () => {
     expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual({ bash_path: null, extension: { keep: [1, 2] } })
   })
 
-  it('resolves platform-specific shells from the same settings shape as Tauri', () => {
+  it('resolves platform-specific shells from the saved terminal settings', () => {
     expect(resolveDesktopTerminalShell('win32', { startupShell: 'pwsh' })).toBe('pwsh.exe')
     expect(resolveDesktopTerminalShell('win32', { startupShell: 'powershell' })).toBe('powershell.exe')
     expect(resolveDesktopTerminalShell('win32', { startupShell: 'cmd' })).toBe('cmd.exe')
