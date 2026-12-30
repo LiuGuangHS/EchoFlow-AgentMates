@@ -182,7 +182,7 @@ export type ThemePersistenceResult =
 
 type ThemeSnapshot = {
   writable: boolean
-  recordStatus: 'missing' | 'supported' | 'unsupported' | 'malformed' | 'unreadable'
+  recordStatus: 'missing' | 'legacy' | 'supported' | 'unsupported' | 'malformed' | 'unreadable'
   rawRecord: string | null
   record: ThemeRecord | null
   mirrors: MirrorTuple
@@ -225,12 +225,15 @@ function reachablePrefix(actual: MirrorTuple, baseline: MirrorTuple, target: Mir
 export function readThemeSnapshot(storage: StorageLike | null = getStorage()): ThemeSnapshot {
   let rawRecord: string | null = null
   let recordReadable = false
+  let legacyRecord = false
   let writable = false
   try {
     if (storage) {
       const record = readDesktopPreference(storage, THEME_PREFERENCES_STORAGE_KEY)
       rawRecord = record.current ?? record.legacy
-      writable = record.writable
+      // Only startup migration can publish an old record after copying its mirrors.
+      legacyRecord = record.legacy !== null
+      writable = record.writable && !legacyRecord
       recordReadable = true
     }
   } catch { /* A failed read is not a missing record. */ }
@@ -243,9 +246,10 @@ export function readThemeSnapshot(storage: StorageLike | null = getStorage()): T
       return source
     } catch { mirrorsReadable = false; return null }
   })
-  // Only current mirrors participate in sync. Eligible old values are display fallbacks.
-  const mirrors = sources.map(source => source?.current ?? null) as MirrorTuple
+  // Compare an old record with its eligible mirrors. A missing mirror of a
+  // current record is a clear, even if a pre-rename value still exists.
   const displayMirrors = sources.map(source => source?.current ?? source?.legacy ?? null) as MirrorTuple
+  const mirrors = legacyRecord ? displayMirrors : sources.map(source => source?.current ?? null) as MirrorTuple
   const snapshot: ThemeSnapshot = {
     writable, rawRecord, recordStatus: 'missing', record: null, mirrors,
     preferences: scalarPreferences(displayMirrors), persistence: null,
@@ -263,7 +267,7 @@ export function readThemeSnapshot(storage: StorageLike | null = getStorage()): T
     return blocked('malformed-record')
   }
   if (parsed.version !== 1) { snapshot.recordStatus = 'unsupported'; return blocked('unsupported-record') }
-  snapshot.recordStatus = 'supported'
+  snapshot.recordStatus = legacyRecord ? 'legacy' : 'supported'
   const preferences = normalizePreferences(parsed)
   snapshot.preferences = preferences
   const sync = parsed.mirrorSync

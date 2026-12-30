@@ -175,10 +175,6 @@
       */
       (function () {
         try {
-          var mirrorsReadable = true
-          var read = function (key) {
-            try { return window.localStorage.getItem(key) } catch (_) { mirrorsReadable = false; return null }
-          }
           // The six palettes, split by ground. Keep in step with
           // LIGHT_THEME_MODES / DARK_THEME_MODES in src/types/settings.ts.
           var LIGHT = ['white', 'paper', 'warm-classic', 'celadon']
@@ -201,10 +197,38 @@
             if (meta && BACKGROUND[value]) meta.setAttribute('content', BACKGROUND[value])
           }
 
-          // legacy-compatibility: read-only fallback to echoflow-code-* / cc-haha-* keys before bundle migration runs
+          // legacy-compatibility: mirror readDesktopPreference before the bundle can migrate.
+          var allowLegacy = false
+          try {
+            var schema = window.localStorage.getItem('agentmates.persistence.schemaVersion')
+            if (schema === null) schema = window.localStorage.getItem('cc-haha.persistence.schemaVersion')
+            allowLegacy = schema === null || (/^\d+$/.test(schema.trim()) && Number(schema) <= 9)
+          } catch (_) { /* Only current preferences can be previewed. */ }
+          var readPreference = function (currentKey, intermediateKey, legacyKey) {
+            var current = window.localStorage.getItem(currentKey)
+            var marker = window.localStorage.getItem('agentmates.persistence.legacyCopied.' + currentKey)
+            if (current !== null || !allowLegacy || (marker !== null && marker !== 'retry')) {
+              return { current: current, legacy: null }
+            }
+            var intermediate = window.localStorage.getItem(intermediateKey)
+            return { current: null, legacy: intermediate !== null ? intermediate : window.localStorage.getItem(legacyKey) }
+          }
+          var record
+          var currentRecord = false
+          try {
+            var source = readPreference('agentmates-theme-preferences', 'echoflow-code-theme-preferences', 'cc-haha-theme-preferences')
+            currentRecord = source.current !== null
+            record = JSON.parse(currentRecord ? source.current : source.legacy)
+          } catch (_) { /* display-only scalar fallback */ }
+          var supportedRecord = record && typeof record === 'object' && !Array.isArray(record) && record.version === 1
+          var mirrorsReadable = true
           var readThemeKey = function (currentKey, intermediateKey, legacyKey) {
-            var value = read(currentKey)
-            return value !== null ? value : (read(intermediateKey) !== null ? read(intermediateKey) : read(legacyKey))
+            try {
+              var mirror = readPreference(currentKey, intermediateKey, legacyKey)
+              // A missing current mirror is a clear once the record has been copied.
+              if (currentRecord && supportedRecord) return mirror.current
+              return mirror.current !== null ? mirror.current : mirror.legacy
+            } catch (_) { mirrorsReadable = false; return null }
           }
           var mirrors = [
             readThemeKey('agentmates-theme', 'echoflow-code-theme', 'cc-haha-theme'),
@@ -223,15 +247,7 @@
           }
           // Legacy dirty-value behavior also interprets sequential downgrade edits.
           var preferences = normalize({ theme: mirrors[0], lightTheme: mirrors[1], darkTheme: mirrors[2], followSystem: mirrors[3] === '1' || (mirrors[3] !== '0' && mirrors[0] === null) })
-          var record
-          try {
-            var rawRecord = window.localStorage.getItem('agentmates-theme-preferences')
-            // legacy-compatibility: pre-AgentMates theme authority record fallback
-            if (rawRecord === null) rawRecord = window.localStorage.getItem('echoflow-code-theme-preferences')
-            if (rawRecord === null) rawRecord = window.localStorage.getItem('cc-haha-theme-preferences')
-            record = JSON.parse(rawRecord)
-          } catch (_) { /* display-only scalar fallback */ }
-          if (record && typeof record === 'object' && !Array.isArray(record) && record.version === 1) {
+          if (supportedRecord) {
             var sync = record.mirrorSync
             var validSync = sync && typeof sync === 'object' && !Array.isArray(sync) && typeof sync.pending === 'boolean' && Array.isArray(sync.baseline) && sync.baseline.length === 4 && sync.baseline.every(function (value) { return value === null || typeof value === 'string' })
             // Pending/invalid evidence and incomplete reads never import partial mirrors.

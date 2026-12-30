@@ -8,7 +8,12 @@ import {
 import { WORKSPACE_STORAGE_KEY, WORKSPACE_STORAGE_VERSION } from './workspace/storageKey'
 import { CHAT_APPEARANCE_STORAGE_KEY, DEFAULT_CHAT_APPEARANCE } from './chatAppearance'
 import { PREVENT_SLEEP_STORAGE_KEY } from './preventSleepPreference'
-import { THEME_PREFERENCES_STORAGE_KEY } from '../theme/systemAppearance'
+import {
+  readThemeSnapshot,
+  THEME_MIRROR_KEYS,
+  THEME_PREFERENCES_STORAGE_KEY,
+  updateThemePreferences,
+} from '../theme/systemAppearance'
 
 const I = INTERMEDIATE_DESKTOP_STORAGE_KEYS
 
@@ -49,6 +54,158 @@ describe('desktop persistence migrations', () => {
     expect(localStorage.getItem(LEGACY_STORAGE_KEY_MAP.theme)).toBe('dark')
     runDesktopPersistenceMigrations()
     expect(localStorage.getItem('agentmates-theme')).toBeNull()
+  })
+
+  describe('legacy theme authority', () => {
+    const preferences = { theme: 'celadon', lightTheme: 'celadon', darkTheme: 'ink-blue', followSystem: false }
+    const target = ['celadon', 'celadon', 'ink-blue', '0']
+    const oldKeys = [I.theme, I.lightTheme, I.darkTheme, I.followSystemTheme]
+    const key = THEME_PREFERENCES_STORAGE_KEY
+
+    function seed(pending = false) {
+      const baseline = pending ? ['paper', 'paper', 'dark', '1'] : target
+      const raw = JSON.stringify({ version: 1, ...preferences, extra: 42, mirrorSync: { baseline, pending, note: 'keep' } })
+      localStorage.setItem(I.themePreferences, raw)
+      oldKeys.forEach((name, index) => localStorage.setItem(name, index === 0 ? target[0]! : baseline[index]!))
+      return raw
+    }
+
+    test.each([false, true])('preserves the manual palette through startup and restart (pending %s)', pending => {
+      const raw = seed(pending)
+      const before = oldKeys.map(name => localStorage.getItem(name))
+      const preview = readThemeSnapshot()
+      expect(preview).toMatchObject({ recordStatus: 'legacy', writable: false, mirrors: before })
+      expect(updateThemePreferences(current => current).status).toBe('blocked')
+      expect(localStorage.getItem(key)).toBeNull()
+      const report = runDesktopPersistenceMigrations()
+      expect(report.status).toBe('completed')
+      expect(report.migratedKeys).toEqual(expect.arrayContaining([...THEME_MIRROR_KEYS, key]))
+      expect(localStorage.getItem(key)).toBe(raw)
+      expect(readThemeSnapshot().preferences).toEqual(preferences)
+      expect(updateThemePreferences(current => current)).toEqual({ status: 'saved' })
+      expect(preview.preferences).toEqual(preferences)
+      expect(JSON.parse(localStorage.getItem(key)!)).toEqual({
+        version: 1, ...preferences, extra: 42, mirrorSync: { baseline: target, pending: false, note: 'keep' },
+      })
+      expect(THEME_MIRROR_KEYS.map(name => localStorage.getItem(name))).toEqual(target)
+      expect(localStorage.getItem(I.themePreferences)).toBe(raw)
+      expect(oldKeys.map(name => localStorage.getItem(name))).toEqual(before)
+      expect(runDesktopPersistenceMigrations().migratedKeys).not.toContain(key)
+      expect(readThemeSnapshot().preferences).toEqual(preferences)
+    })
+
+    test('honours newer scalar edits and completed clears while copying a legacy record', () => {
+      seed()
+      localStorage.setItem(THEME_MIRROR_KEYS[0], 'paper')
+      localStorage.setItem(CURRENT_DESKTOP_PERSISTENCE.legacyCopiedPrefix + THEME_MIRROR_KEYS[2], '1')
+      runDesktopPersistenceMigrations()
+      expect(readThemeSnapshot().preferences).toEqual({ ...preferences, theme: 'paper', darkTheme: 'dark' })
+      expect(localStorage.getItem(THEME_MIRROR_KEYS[2])).toBeNull()
+    })
+
+    test.each([...THEME_MIRROR_KEYS, key])('retries a failed copy of %s before publishing the record', failedKey => {
+      const raw = seed()
+      const report = runDesktopPersistenceMigrations({
+        getItem: name => localStorage.getItem(name),
+        removeItem: name => localStorage.removeItem(name),
+        setItem: (name, value) => {
+          if (name === failedKey) throw new Error('quota')
+          localStorage.setItem(name, value)
+        },
+      })
+      expect(report.status).toBe('blocked')
+      expect(localStorage.getItem(CURRENT_DESKTOP_PERSISTENCE.legacyCopiedPrefix + failedKey)).toBe('retry')
+      expect(readThemeSnapshot().preferences).toEqual(preferences)
+      expect(updateThemePreferences(current => current).status).toBe('blocked')
+      expect(localStorage.getItem(key)).toBeNull()
+      expect(localStorage.getItem(I.themePreferences)).toBe(raw)
+      expect(runDesktopPersistenceMigrations().status).toBe('completed')
+      expect(localStorage.getItem(key)).toBe(raw)
+      expect(THEME_MIRROR_KEYS.map(name => localStorage.getItem(name))).toEqual(target)
+    })
+
+    test('normalizes a missing light preference on a clean record and retains its extensions', () => {
+      const record = JSON.parse(seed())
+      delete record.lightTheme
+      localStorage.setItem(I.themePreferences, JSON.stringify(record))
+      expect(runDesktopPersistenceMigrations().status).toBe('completed')
+      expect(readThemeSnapshot().preferences).toEqual(preferences)
+      expect(updateThemePreferences(current => current)).toEqual({ status: 'saved' })
+      expect(JSON.parse(localStorage.getItem(key)!)).toEqual({ ...record, lightTheme: 'celadon' })
+    })
+
+    test.each(['lightTheme', 'mirrorSync'])('does not invent missing %s for a pending legacy record', field => {
+      const record = JSON.parse(seed(true))
+      delete record[field]
+      const raw = JSON.stringify(record)
+      localStorage.setItem(I.themePreferences, raw)
+      expect(runDesktopPersistenceMigrations().blockedKeys).toContain(key)
+      expect(updateThemePreferences(current => current).status).toBe('blocked')
+      expect(localStorage.getItem(I.themePreferences)).toBe(raw)
+      expect([key, ...THEME_MIRROR_KEYS].map(name => localStorage.getItem(name))).toEqual([null, null, null, null, null])
+    })
+
+    test.each([I.themePreferences, key, DESKTOP_PERSISTENCE_VERSION_KEY])('stops publishing when %s advances during the mirror copies', changedKey => {
+      seed()
+      const future = changedKey === DESKTOP_PERSISTENCE_VERSION_KEY
+        ? String(CURRENT_DESKTOP_PERSISTENCE_SCHEMA_VERSION + 1)
+        : '{"version":2,"newField":true}'
+      const writesAfterUpgrade: string[] = []
+      const report = runDesktopPersistenceMigrations({
+        getItem: name => localStorage.getItem(name),
+        removeItem: name => localStorage.removeItem(name),
+        setItem: (name, value) => {
+          if (localStorage.getItem(DESKTOP_PERSISTENCE_VERSION_KEY) === future) writesAfterUpgrade.push(name)
+          localStorage.setItem(name, value)
+          if (name === CURRENT_DESKTOP_PERSISTENCE.legacyCopiedPrefix + THEME_MIRROR_KEYS[0] && value === '1') {
+            localStorage.setItem(changedKey, future)
+          }
+        },
+      })
+      expect(report.blockedKeys).toContain(key)
+      expect(THEME_MIRROR_KEYS.map(name => localStorage.getItem(name))).toEqual(['celadon', null, null, null])
+      expect(localStorage.getItem(key)).toBe(changedKey === key ? future : null)
+      expect(localStorage.getItem(CURRENT_DESKTOP_PERSISTENCE.legacyCopiedPrefix + key)).toBeNull()
+      expect(updateThemePreferences(current => current).status).toBe('blocked')
+      expect(localStorage.getItem(changedKey)).toBe(future)
+      expect(writesAfterUpgrade).toEqual([])
+    })
+
+    test.each([...THEME_MIRROR_KEYS, key])('confirms an interrupted copy of %s without replaying a later clear', copiedKey => {
+      const raw = seed()
+      const marker = CURRENT_DESKTOP_PERSISTENCE.legacyCopiedPrefix + copiedKey
+      THEME_MIRROR_KEYS.forEach((name, index) => localStorage.setItem(name, target[index]!))
+      localStorage.setItem(marker, 'pending')
+      localStorage.setItem(key, raw)
+      expect(readThemeSnapshot().writable).toBe(false)
+      expect(runDesktopPersistenceMigrations().status).toBe('completed')
+      expect(localStorage.getItem(marker)).toBe('1')
+      expect(readThemeSnapshot().writable).toBe(true)
+      localStorage.removeItem(copiedKey)
+      runDesktopPersistenceMigrations()
+      expect(localStorage.getItem(copiedKey)).toBeNull()
+    })
+
+    test.each([...THEME_MIRROR_KEYS, key])('keeps a missing %s with an uncertain copy marker read-only', missingKey => {
+      seed()
+      const marker = CURRENT_DESKTOP_PERSISTENCE.legacyCopiedPrefix + missingKey
+      localStorage.setItem(marker, 'pending')
+      expect(runDesktopPersistenceMigrations().status).toBe('blocked')
+      expect(updateThemePreferences(current => current).status).toBe('blocked')
+      expect(localStorage.getItem(marker)).toBe('pending')
+      expect(localStorage.getItem(missingKey)).toBeNull()
+      expect(localStorage.getItem(key)).toBeNull()
+    })
+
+    test('keeps an unsupported legacy authority and its mirrors read-only', () => {
+      seed()
+      const future = '{"version":2,"extra":42}'
+      localStorage.setItem(I.themePreferences, future)
+      expect(runDesktopPersistenceMigrations().unsupportedKeys).toContain(key)
+      expect(updateThemePreferences(current => current).status).toBe('blocked')
+      expect(localStorage.getItem(I.themePreferences)).toBe(future)
+      expect([key, ...THEME_MIRROR_KEYS].map(name => localStorage.getItem(name))).toEqual([null, null, null, null, null])
+    })
   })
 
   test.each(['supported', 'future', 'corrupt', 'unreadable'])('reserves the theme domain before any legacy copy or scalar normalization for %s records', (kind) => {

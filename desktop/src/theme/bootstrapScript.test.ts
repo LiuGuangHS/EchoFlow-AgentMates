@@ -12,6 +12,12 @@ import { join } from 'node:path'
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
+  CURRENT_DESKTOP_PERSISTENCE,
+  INTERMEDIATE_DESKTOP_STORAGE_KEYS as old,
+  LEGACY_STORAGE_KEY_MAP,
+} from '../../../src/shared/brandCompatibility'
+import { CURRENT_DESKTOP_PERSISTENCE_SCHEMA_VERSION } from '../lib/legacyPreferenceMigration'
+import {
   DARK_THEME_MODES,
   LIGHT_THEME_MODES,
   THEME_MODES,
@@ -27,6 +33,8 @@ import {
   readStoredTheme,
   resolveAppliedTheme,
   THEME_BACKGROUNDS,
+  THEME_MIRROR_KEYS,
+  THEME_PREFERENCES_STORAGE_KEY,
   type SystemAppearance,
 } from './systemAppearance'
 
@@ -217,6 +225,86 @@ describe('index.html pre-hydration theme script', () => {
 
     expect(runBootstrapScript().theme).toBe('white')
   })
+
+  it.each(['scalar', 'record', 'pending'])('keeps legacy %s celadon through paint, refresh and two cold starts', async kind => {
+    stubMatchMedia(true)
+    localStorage.setItem(old.theme, 'celadon')
+    localStorage.setItem(LEGACY_STORAGE_KEY_MAP.theme, 'paper')
+    const darkTheme = kind === 'scalar' ? 'dark' : 'ink-blue'
+    if (kind !== 'scalar') {
+      const pending = kind === 'pending'
+      const baseline = pending ? ['paper', 'paper', 'dark', '1'] : ['celadon', 'celadon', darkTheme, '0']
+      localStorage.setItem(old.themePreferences, JSON.stringify({
+        version: 1, theme: 'celadon', lightTheme: 'celadon', darkTheme, followSystem: false,
+        mirrorSync: { baseline, pending },
+      }))
+      localStorage.setItem(old.lightTheme, baseline[1]!)
+      localStorage.setItem(old.darkTheme, baseline[2]!)
+      localStorage.setItem(old.followSystemTheme, baseline[3]!)
+    }
+    for (const launch of ['upgrade', 'restart 1', 'restart 2']) {
+      vi.resetModules()
+      document.documentElement.removeAttribute('data-theme')
+      const before = { ...localStorage }
+      expect(runBootstrapScript(), launch).toEqual({
+        theme: 'celadon', colorScheme: 'light', themeColor: THEME_BACKGROUNDS.celadon,
+      })
+      expect({ ...localStorage }).toEqual(before)
+      expect(resolveViaAppBundle('dark'), launch).toBe('celadon')
+      const { runDesktopPersistenceMigrations } = await import('../lib/persistenceMigrations')
+      expect(runDesktopPersistenceMigrations().status, launch).toBe('completed')
+      const ui = await import('../stores/uiStore')
+      try {
+        ui.initializeTheme()
+        expect(document.documentElement.dataset.theme, launch).toBe('celadon')
+        window.dispatchEvent(new StorageEvent('storage', { key: THEME_PREFERENCES_STORAGE_KEY }))
+        expect(ui.useUIStore.getState(), launch).toMatchObject({
+          theme: 'celadon', lightTheme: 'celadon', darkTheme, followSystemTheme: false,
+          themePersistence: { status: 'saved' },
+        })
+        expect(THEME_MIRROR_KEYS.map(key => localStorage.getItem(key))).toEqual(['celadon', 'celadon', darkTheme, '0'])
+        await vi.dynamicImportSettled()
+      } finally {
+        ui.teardownTheme()
+      }
+    }
+  })
+
+  it.each(['1', 'pending', 'unknown', 'retry'])('honours a %s copy marker before painting old preferences', marker => {
+    stubMatchMedia(true)
+    localStorage.setItem(old.theme, 'celadon')
+    localStorage.setItem(old.themePreferences, JSON.stringify({
+      version: 1, theme: 'celadon', followSystem: false, mirrorSync: { baseline: [null, null, null, null], pending: false },
+    }))
+    for (const key of [THEME_PREFERENCES_STORAGE_KEY, THEME_MIRROR_KEYS[0]]) {
+      localStorage.setItem(CURRENT_DESKTOP_PERSISTENCE.legacyCopiedPrefix + key, marker)
+    }
+    const expected = marker === 'retry' ? 'celadon' : 'dark'
+    expect(runBootstrapScript().theme).toBe(expected)
+    expect(resolveViaAppBundle('dark')).toBe(expected)
+  })
+
+  it('treats a missing current mirror as a clear even when the old palette matches the baseline', () => {
+    stubMatchMedia(true)
+    localStorage.setItem(old.theme, 'celadon')
+    localStorage.setItem(THEME_PREFERENCES_STORAGE_KEY, JSON.stringify({
+      version: 1, theme: 'celadon', followSystem: false, mirrorSync: { baseline: ['celadon', null, null, null], pending: false },
+    }))
+    expect(runBootstrapScript().theme).toBe('dark')
+    expect(resolveViaAppBundle('dark')).toBe('dark')
+  })
+
+  it.each([CURRENT_DESKTOP_PERSISTENCE.versionKey, LEGACY_STORAGE_KEY_MAP.persistenceVersion])(
+    'checks %s before previewing a legacy scalar', key => {
+      stubMatchMedia(true)
+      localStorage.setItem(LEGACY_STORAGE_KEY_MAP.theme, 'celadon')
+      localStorage.setItem(key, String(CURRENT_DESKTOP_PERSISTENCE_SCHEMA_VERSION))
+      expect(runBootstrapScript().theme).toBe('celadon')
+      localStorage.setItem(key, String(CURRENT_DESKTOP_PERSISTENCE_SCHEMA_VERSION + 1))
+      expect(runBootstrapScript().theme).toBe('dark')
+      expect(resolveViaAppBundle('dark')).toBe('dark')
+    },
+  )
 
   it.each([
     ['clean authority', false, ['paper', 'paper', 'dark', '0'], 'celadon'],

@@ -1,4 +1,8 @@
-import { getLegacyDesktopStorageKeys, LEGACY_DESKTOP_STORAGE_SOURCE_MAP } from '../../../src/shared/brandCompatibility'
+import {
+  CURRENT_DESKTOP_PERSISTENCE,
+  getLegacyDesktopStorageKeys,
+  LEGACY_DESKTOP_STORAGE_SOURCE_MAP,
+} from '../../../src/shared/brandCompatibility'
 import { DARK_THEME_MODES, LIGHT_THEME_MODES, THEME_MODES } from '../types/settings'
 import { migrateLegacyLocalePreference } from '../i18n/locale'
 import {
@@ -20,6 +24,7 @@ import {
   FOLLOW_SYSTEM_THEME_STORAGE_KEY as CURRENT_FOLLOW_SYSTEM_THEME_STORAGE_KEY,
   LIGHT_THEME_STORAGE_KEY as CURRENT_LIGHT_THEME_STORAGE_KEY,
   DARK_THEME_STORAGE_KEY as CURRENT_DARK_THEME_STORAGE_KEY,
+  THEME_MIRROR_KEYS,
   THEME_PREFERENCES_STORAGE_KEY,
   readThemeSnapshot,
 } from '../theme/systemAppearance'
@@ -27,6 +32,7 @@ import {
 import {
   CURRENT_DESKTOP_PERSISTENCE_SCHEMA_VERSION,
   DESKTOP_PERSISTENCE_VERSION_KEY,
+  canWriteDesktopPreferences,
   copyLegacyPreference,
   isSupportedDesktopSchema,
   LegacyCopyBlockedError,
@@ -479,20 +485,37 @@ export function runDesktopPersistenceMigrations(
     migrateWorkspaceState(storage, report)
   })
 
-  // Theme domain: copy legacy record + scalar mirrors first (unless a current
-  // theme record already exists, which owns authority), then run normal theme
-  // normalization and record/mirror sync.
   const themeSnapshot = readThemeSnapshot(storage)
-  if (themeSnapshot.recordStatus === 'missing' && themeSnapshot.persistence?.status !== 'blocked') {
-    const legacyRecordKeys = getLegacyDesktopStorageKeys(THEME_PREFERENCES_STORAGE_KEY)
+  if (themeSnapshot.persistence?.status === 'blocked') {
+    const keys = themeSnapshot.recordStatus === 'unsupported' ? report.unsupportedKeys
+      : themeSnapshot.recordStatus === 'unreadable' ? report.failedKeys : report.blockedKeys
+    keys.push(THEME_PREFERENCES_STORAGE_KEY)
+  } else if (themeSnapshot.recordStatus === 'legacy') {
+    // Publish the record last so interrupted copies still read the old
+    // baseline and can resume without interpreting missing mirrors as edits.
     runMigrationStep(report, THEME_PREFERENCES_STORAGE_KEY, () => {
-      if (copyLegacyPreference(storage, THEME_PREFERENCES_STORAGE_KEY, () => {
-        for (const key of legacyRecordKeys) {
-          const raw = storage.getItem(key)
-          if (raw !== null) return raw
+      for (const key of THEME_MIRROR_KEYS) {
+        if (copyLegacyPreference(storage, key, () => readFirstLegacy(storage, key))) {
+          report.migratedKeys.push(key)
         }
-        return null
-      })) report.migratedKeys.push(THEME_PREFERENCES_STORAGE_KEY)
+        // Another window may have published a newer record or schema.
+        const latest = readThemeSnapshot(storage)
+        if (latest.recordStatus !== 'legacy' || latest.rawRecord !== themeSnapshot.rawRecord || latest.persistence?.status === 'blocked') {
+          throw new LegacyCopyBlockedError('Theme changed during migration')
+        }
+      }
+      if (copyLegacyPreference(storage, THEME_PREFERENCES_STORAGE_KEY, () => themeSnapshot.rawRecord)) {
+        report.migratedKeys.push(THEME_PREFERENCES_STORAGE_KEY)
+      }
+    })
+    // A profile upgrade during the copy also invalidates subsequent migrations.
+    if (!canWriteDesktopPreferences(storage)) {
+      report.blockedKeys.push(DESKTOP_PERSISTENCE_VERSION_KEY)
+      return report
+    }
+  } else if (themeSnapshot.recordStatus === 'missing') {
+    runMigrationStep(report, THEME_PREFERENCES_STORAGE_KEY, () => {
+      copyLegacyPreference(storage, THEME_PREFERENCES_STORAGE_KEY, () => null)
     })
     for (const [currentKey, allowed] of [
       [CURRENT_THEME_STORAGE_KEY, THEME_MODES],
@@ -508,11 +531,16 @@ export function runDesktopPersistenceMigrations(
       })
     }
   } else {
-    const keys = themeSnapshot.recordStatus === 'unsupported' ? report.unsupportedKeys
-      : themeSnapshot.recordStatus === 'unreadable' ? report.failedKeys
-      : themeSnapshot.persistence?.status === 'blocked' ? report.blockedKeys
-      : report.unchangedKeys
-    keys.push(THEME_PREFERENCES_STORAGE_KEY)
+    runMigrationStep(report, THEME_PREFERENCES_STORAGE_KEY, () => {
+      if (themeSnapshot.writable) return
+      // Confirm only surviving copies. A missing pending target may have
+      // been cleared after the write and must stay blocked.
+      for (const key of [...THEME_MIRROR_KEYS, THEME_PREFERENCES_STORAGE_KEY]) {
+        if (storage.getItem(CURRENT_DESKTOP_PERSISTENCE.legacyCopiedPrefix + key) === 'pending') {
+          copyLegacyPreference(storage, key, () => null)
+        }
+      }
+    })
   }
 
   runMigrationStep(report, LOCALE_STORAGE_KEY, () => {
