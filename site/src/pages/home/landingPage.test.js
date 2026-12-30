@@ -97,6 +97,21 @@ test('an Android visitor gets the APK link from the home page in either language
   }
 })
 
+test('the device FAQ covers releases with and without an Android APK', async t => {
+  const vite = await loadSite(t)
+  const { default: HomePage } = await vite.ssrLoadModule('/src/pages/home/HomePage.tsx')
+  for (const locale of ['zh', 'en']) {
+    await t.test(locale, () => {
+      const html = renderToStaticMarkup(createElement(HomePage, { locale }))
+      const faq = html.match(/<details name="faqs">.*?<\/details>/gs)?.find(item => item.includes('Android'))
+      assert.ok(faq, 'missing Android availability in the FAQ')
+      assert.match(faq, locale === 'en' ? /\bif .*Android APK/i : /如果.*Android.*APK/)
+      assert.ok(faq.includes('GitHub Releases') && faq.includes('Assets'))
+      assert.match(faq, locale === 'en' ? /iPhone.*browser/i : /iPhone.*浏览器/)
+    })
+  }
+})
+
 test('Android downloads distinguish the public APK from the standalone build in both languages', async t => {
   const vite = await loadSite(t)
   const { default: DownloadPage } = await vite.ssrLoadModule('/src/pages/download/DownloadPage.tsx')

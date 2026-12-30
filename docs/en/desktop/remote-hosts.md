@@ -78,6 +78,8 @@ On the client, open **Manage hosts → Sync selected items → Select**. Verify 
 | MCP servers | Preflight restricted user-level STDIO commands or HTTP/SSE servers on public HTTPS endpoints | Tokens, authentication headers, `headersHelper`, private endpoints or unsupported arguments and environment variables |
 | General settings | Interface language, output style, message send behavior, thinking toggle, workflow keyword trigger, and auto-question | Default permission mode, effort level, and default working directory are not synced |
 
+The preview loads the catalog in pages. Select up to **100 items** per batch. For ordinary skills, only selected skill contents are sent to the host. Select a skill again if you edit it after previewing. For market skills, the host checks the source, publisher, and version. If the source is incomplete or the version has changed, review the installation in the market.
+
 After an interruption, check the result for each item. Click **Select** to check the same host again and retry only items that failed or did not run. If a request was submitted but the result is unknown, check the destination first. A matching name does not prove the contents match. Do not resend the whole batch.
 
 After rate limiting, you can reselect an item only if the host confirms it did not execute the request. A proxy error or a missing response still requires checking the destination. The client does not retry automatically.

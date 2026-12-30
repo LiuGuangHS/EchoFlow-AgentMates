@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { fileURLToPath } from 'node:url'
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
 import searchIndex from '../generated/search-index.js'
 import { highlightParts, queryTerms, searchEntries, shouldOpenSearchResult } from './searchResults.js'
 
@@ -50,6 +53,72 @@ test('typing a space or confirming an IME composition keeps the search open', ()
   assert.equal(shouldOpenSearchResult('Enter', input, true), false)
 })
 
+test('search yields focus only after navigating to a different document', async t => {
+  const { createServer } = await import('vite')
+  const vite = await createServer({
+    root: fileURLToPath(new URL('../../', import.meta.url)),
+    base: '/preview/',
+    configFile: false,
+    server: { middlewareMode: true, ws: false, hmr: false, watch: null },
+    optimizeDeps: { noDiscovery: true },
+    plugins: [{
+      name: 'capture-search-modal',
+      enforce: 'pre',
+      load(id) {
+        if (id.endsWith('/ui/Modal.tsx')) return `
+          export let dialog
+          export function Modal(props) {
+            dialog = props
+            return null
+          }
+        `
+      }
+    }]
+  })
+  t.after(() => vite.close())
+  const { default: SearchDialog } = await vite.ssrLoadModule('/src/components/SearchDialog.jsx')
+  const modal = await vite.ssrLoadModule('/src/components/ui/Modal.tsx')
+  const location = new URL('https://docs.invalid/')
+  const history = { pushState(_, title, href) { location.href = new URL(href, location).href } }
+  const browser = Object.assign(new EventTarget(), { location, history })
+  for (const [name, value] of Object.entries({ window: browser, PopStateEvent: Event })) {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, name)
+    Object.defineProperty(globalThis, name, { configurable: true, value })
+    t.after(() => {
+      if (previous) Object.defineProperty(globalThis, name, previous)
+      else delete globalThis[name]
+    })
+  }
+
+  function restoresFocus(from, target) {
+    location.href = new URL(from, location).href
+    const onClose = t.mock.fn()
+    renderToStaticMarkup(createElement(SearchDialog, { onClose }))
+    const { children, finalFocus = true } = modal.dialog
+    if (target) {
+      const list = children.props.children.find(child => typeof child.props.children === 'function')
+      list.props.children({ path: target, title: 'Result' }, 0).props.onClick()
+    } else {
+      modal.dialog.onClose()
+    }
+    assert.equal(onClose.mock.callCount(), 1)
+    return typeof finalFocus === 'function' ? finalFocus('keyboard') : finalFocus
+  }
+
+  assert.equal(restoresFocus('/preview/im'), true, 'dismissal')
+  assert.equal(restoresFocus('/preview/im', '/im'), true, 'same result')
+  assert.equal(restoresFocus('/preview/im/?q=old#start', '/im#other'), true, 'same document')
+  assert.equal(restoresFocus('/preview/im', '#section'), true, 'anchor only')
+  assert.equal(restoresFocus('/preview/', '/im'), true, 'outside the docs')
+  assert.equal(restoresFocus('/preview/im', '/missing'), true, 'unknown result')
+  for (const redirect of ['/preview/im', '/preview/start']) {
+    browser.addEventListener('popstate', () => { location.pathname = redirect }, { once: true })
+    assert.equal(restoresFocus('/preview/im', '/desktop/schedule'), true, 'selected result was not reached')
+  }
+  assert.equal(restoresFocus('/preview/im', '/desktop/schedule'), false)
+  assert.equal(restoresFocus('/preview/en/desktop/schedule', '/en/im'), false)
+})
+
 test('Chinese tutorial aliases rank the intended guide first', () => {
   const queries = [
     ['账号', '/start/account'],
@@ -65,6 +134,12 @@ test('Chinese tutorial aliases rank the intended guide first', () => {
     ['手机连接', '/mobile'],
     ['扫码', '/mobile'],
     ['H5', '/desktop/remote'],
+    ['Lark', '/im/feishu'],
+    ['Feishu', '/im/feishu'],
+    ['飞书', '/im/feishu'],
+    ['/stop', '/im'],
+    ['独立部署', '/desktop/standalone'],
+    ['独立服务', '/desktop/standalone'],
     ['技能', '/desktop/skills'],
     ['记忆', '/internals/memory']
   ]
@@ -89,6 +164,11 @@ test('English tutorial aliases mirror the Chinese ranking', () => {
     ['phone connection', '/en/mobile'],
     ['scan QR', '/en/mobile'],
     ['H5', '/en/desktop/remote'],
+    ['lArK', '/en/im/feishu'],
+    ['Feishu', '/en/im/feishu'],
+    ['飞书', '/en/im/feishu'],
+    ['/stop', '/en/im'],
+    ['standalone server', '/en/desktop/standalone'],
     ['skills', '/en/desktop/skills'],
     ['memory', '/en/internals/memory']
   ]

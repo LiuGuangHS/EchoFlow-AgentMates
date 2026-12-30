@@ -153,6 +153,8 @@ To import from a file, click **Import**, check the scope and target project, the
 
 The three numbers at the top are total servers, currently connected, and needs attention. STDIO commands run directly on your machine, so runtimes like Node, Python, and Bun must be installed and on your `PATH`.
 
+Servers that send tool change notifications can update tools during a session. After a successful refresh, the next turn uses the new tools and parameters. A temporary refresh error keeps the last successful list. Reconnect manually if the server does not send notifications.
+
 ## Agents
 
 Browse installed agents and create your own. See [Subagents](./agents.md).

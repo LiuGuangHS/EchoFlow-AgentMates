@@ -93,6 +93,8 @@ Requires [Bun](https://bun.sh) and Git. This runs the CLI only; for building the
 
 **In-app updates.** On Windows or Linux AppImage, open Settings → About → App Updates and select “Check now”. If an update is available for your platform, download it and select “Install and restart”. Unsigned macOS builds require manual updates and cannot use Computer Use. Update deb and rpm packages with your system package manager.
 
+On macOS builds that support automatic updates, you may see a message that the app is waiting for macOS to confirm the update. Select **Check now** again later to see the status. Submit the installation request only once.
+
 Before updating, stop any running sessions and save uncommitted work.
 
 If the download stalls, you probably can't reach GitHub. The same panel has an "Advanced update proxy" setting where you can switch to the system proxy or enter a local HTTP proxy address (`http://127.0.0.1:7890`, for instance). This proxy only affects the app's own update downloads — it has no effect on model requests.

@@ -527,6 +527,7 @@
   .docs-site .doc-load-error { align-items: flex-start; flex-direction: column; }
   .docs-site .doc-steps > ol > li,
   .prose .doc-steps > ol > li { padding-left: 42px; }
+  .docs-site .doc-steps > ol > li > p { overflow-wrap: anywhere; }
 }
 @media (prefers-reduced-motion: reduce) {
   .docs-site .doc-pager__link,

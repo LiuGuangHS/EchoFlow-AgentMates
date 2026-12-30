@@ -7,15 +7,15 @@ order: 9
 
 # Mobile App, H5, and IM
 
-A task is running on your computer and you want to check on it, or add one more instruction, from your phone. Open **Phone connection** in the desktop's left sidebar, or go to **Settings → Phone connection**. You can install the EchoFlow AgentMates mobile app, or connect with your phone's browser.
+A task is running on your computer and you want to check on it, or add one more instruction, from your phone. Open **Phone connection** in the desktop's left sidebar, or go to **Settings → Phone connection**. Once you enable the connection, scan the QR code on Android or iPhone to open the session in your browser.
 
-See [Mobile overview](../mobile/index.md) for access choices, distribution status, and the mobile and H5 capability boundaries. This page maintains the computer-side steps for enabling connections, browser pairing, and the remote entry. The interface is currently Chinese only.
+The public Android app pairs with a computer by QR code. On [GitHub Releases](https://github.com/LiuGuangHS/EchoFlow-AgentMates/releases), check whether **Assets** lists an APK for your chosen release. If the iPhone or iPad TestFlight invitation under **Phone connection** says **Not open yet**, use your browser for now. See [Mobile overview](../mobile/index.md) for installation options and feature differences. The mobile interface is currently Chinese only.
 
 **Use phone browser** selects **Same Wi-Fi**. You still need to read the notice and enable the connection yourself. Connect directly when your phone and computer share a trusted Wi-Fi network. Use **Cloudflare remote connection** below over cellular data or another Wi-Fi network. Neither method needs another VPN app on the phone.
 
 Keep the computer on, awake, and running EchoFlow AgentMates. Tasks always execute on the computer. Cloudflare Tunnel provides connectivity while away; the mobile app and browser let you check tasks and respond to approvals.
 
-Approval, completion and error alerts after you leave the app need no setup on the computer. On iPhone, the Expo push service relays system notifications, so the computer must be able to reach `exp.host`. On Android, the persistent 「正在值守」 (on duty) notification keeps a direct connection to the computer without Google services; on Xiaomi, Huawei, OPPO, vivo and similar phones, also tap 「允许后台运行」 (allow background running) under the app's 设置 → 通知, and allow EchoFlow AgentMates to auto-start and stay locked in recent apps in the system settings.
+To receive approval, completion, and error alerts from your computer after leaving the app, grant notification permission and wait for the app to register with the computer. Open 设置 → 通知 (Settings → Notifications) and check that 「电脑推送」 (push from your computer) is enabled. If your iPhone uses the Expo relay, the computer needs access to `exp.host`. On Android, 「正在值守」 (on duty) requires a background connection to the computer and works without Google services. On Xiaomi, Huawei, OPPO, vivo, and similar phones, you may also need to tap 「允许后台运行」 (allow background running), allow EchoFlow AgentMates to auto-start in system settings, and lock it in recent apps.
 
 To chat from an IM app, go to **Settings → IM Adapters**; setup for all eight platforms lives in the [messaging guide](../im/index.md).
 
@@ -130,7 +130,7 @@ The computer's proxy handles its connection to Cloudflare; it does not enable a 
 | Fixed domain fails | Whether DNS for the HTTPS hostname has taken effect, and whether the computer's network and proxy work |
 | Computer says ready but phone cannot open the entry | Test the hostname on cellular data, and confirm the computer is running, online, and awake |
 | Old quick address stops working after restart | Check address verification on the native app's computer card. Scan the new code in a browser or if recovery fails. Use a fixed domain for a stable address |
-| No system notification while backgrounded | Check that the app's 设置 → 通知 shows 「通知已就绪」 (ready). On iPhone, the computer must reach `exp.host`; on Android, the 「正在值守」 notification must be present and background running and auto-start allowed. Reopening the app registers and reconnects again |
+| No system notification while backgrounded | In 设置 (Settings), check 「提醒我」 (Reminders) and 「勿扰时段」 (Quiet hours). Expand 「通知」 (Notifications), look for 「通知已就绪」 (ready), follow any prompts, then tap 「测试通知」 (Test notification). If the test covers only phone notifications, delivery from the computer is still unverified. |
 
 The official connector's data connection uses outbound port `7844`. Restricted networks or proxies may block it. Choosing HTTP/2 does not change that data connection to port `443`. See [Cloudflare connection troubleshooting](https://developers.cloudflare.com/tunnel/troubleshooting/).
 

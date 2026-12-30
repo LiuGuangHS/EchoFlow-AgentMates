@@ -12,14 +12,14 @@ If you want a quick look at yesterday's changes when you open your computer, sav
 ## Before you start
 
 - Connect a model and choose a project whose Git history you can inspect.
-- The desktop app must be open and the computer awake. [Scheduled tasks](../desktop/schedule.md) run locally. New tasks catch up once after resuming, rather than replaying every missed interval. Older independent cron tasks retain their no-catch-up behavior.
+- This [scheduled task](../desktop/schedule.md) runs on your computer. Keep the desktop app open and the computer awake. If you miss several weekdays, the review catches up at most once when the computer is back and the chat is free. Legacy cron uses the local time of the device running the task and skips missed minutes.
 - Open a chat in the target project and check its model, workspace, and permission settings. This example uses **Continue a chat**, inheriting those settings without granting additional permissions.
 
 ## Steps
 
-1. Open **Scheduled → ＋ New task** in the sidebar. Name it `daily-code-review` and describe it as “Review commits from the last 24 hours on workdays.”
-2. Choose **Continue a chat** and select that project chat under **Run in**. Set the repeat frequency to **workdays**, and check the time and time zone. Leave notifications off for the first run; afterwards, choose **Important updates** and desktop or messaging channels.
-3. Paste the prompt. For the first trial, you can change “last 24 hours” to a range you know contains a commit.
+1. Open **Scheduled → + New task** in the sidebar. Name it `daily-code-review` and describe it as “Review commits from the last 24 hours on workdays.”
+2. Choose **Continue a chat** and select that project chat under **Run in**. Set **Frequency** to **Weekdays (Mon–Fri)**. Check **Run time** and **Time zone**, for example `09:00` and `Asia/Shanghai`. Leave notifications off for the first run. Afterwards, choose **Important updates** and desktop or messaging channels.
+3. Paste the prompt into **Task instructions**. For the first trial, you can change “last 24 hours” to a range you know contains a commit.
 
 ```text
 Review only commits in this repository from the last 24 hours. Do not edit files, commit code, or install dependencies.
@@ -29,8 +29,8 @@ End with three lines: scope reviewed, number of findings, and the one thing I sh
 If you cannot read Git history or run a check, state why. Never call a check “passed” if you did not run it.
 ```
 
-4. Save and click **Run now** on the task card. Open **Logs**, read the status and summary, then use **View full conversation** to verify the actual commands and findings.
-5. If the report is vague, edit the prompt to name the directories or risks that matter, and run it again. Leave the task enabled once the result is useful.
+4. Choose **Create task**. Find `daily-code-review` in the task list, choose **Run now**, and confirm. Check the status and summary in **Logs**. Once the run ends, select **View conversation** to verify the commands and findings.
+5. If the report is vague, edit the instructions to name the directories or risks that matter. Select **Save changes** before trying again. Leave the task enabled once the result is useful.
 
 ## Expected result
 
@@ -41,6 +41,7 @@ You can also create the task directly in that chat: “Review using the instruct
 ## Acceptance and common snags
 
 - Check that cited commits belong to the intended repo and time range. Open one cited file to verify the location and finding.
-- If nothing runs, check that the app is open, the computer awake, the task enabled, and the scheduled time correct.
+- If nothing runs, check that the app is open, the computer awake, and the task enabled. Verify the scheduled time and time zone and check whether the chat is busy. If you disconnect during a trial, check the logs before retrying.
+- This example repeats on weekdays. If you choose **Once** instead, starting the task early cancels the run at the original time.
 - “Review only” is a prompt instruction, not a permission boundary. Continuing a chat preserves its permissions; older independent tasks retain their previous full-permissions mode. A working directory is not a security sandbox. Inspect the actual tool calls on the first run.
 - Frequent runs increase model use; start with once a day. The [scheduled task reference](../desktop/schedule.md) explains every field and log action.

@@ -34,7 +34,7 @@ EchoFlow AgentMates 自带一个名为 `agentmates` 的 CLI runtime，桌面端�
 
 **定时跑。** 每天早上整理一次日志、每周跑一遍依赖检查——把任务设成定时的，到点它自己开工，跑完留一份记录。
 
-**手机上继续。** 装上 Android 或 iPhone 版的 EchoFlow AgentMates App，在桌面端「手机连接」里扫码配对，离开电脑也能审批命令、回答提问、派新任务；不想装 App 就用手机浏览器扫码连接。也可以把飞书、Telegram、微信这些聊天软件接上，在对话框里指挥它干活。详见 [手机 App 与远程连接](../desktop/remote.md)。
+**手机上继续。** 在桌面端开启[手机连接](../desktop/remote.md)，用 Android 手机或 iPhone 扫码，在浏览器里审批命令、回答提问或派新任务。也可以接入飞书、Telegram 或微信。想安装 App，先看[移动端分发说明](../mobile/index.md)。Android 正式版需连接电脑，安装包以 GitHub Releases 列出的 APK 附件为准。iPhone 的 TestFlight 邀请若显示「待开放」，请先用浏览器连接。
 
 ## 三条底线
 

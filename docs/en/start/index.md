@@ -34,7 +34,7 @@ If you'd rather stay in the terminal, the CLI is still there: see [Command line]
 
 **Runs on a schedule.** Tidy up logs every morning, audit dependencies every week — set a job on a schedule and it clocks in on its own, leaving a record of each run.
 
-**Follows you to your phone.** Install the EchoFlow AgentMates app on Android or iPhone and pair it by scanning the QR code under **Phone connection** in the desktop app. Away from your computer, you can approve commands, answer questions, and start new tasks; without the app, scan the code with your phone's browser instead. Or connect Telegram, Feishu, or WeChat and drive it from a chat window. See [Mobile app and remote connection](../desktop/remote.md).
+**Continue on your phone.** Enable [Phone connection](../desktop/remote.md) in the desktop app. Scan the QR code on Android or iPhone to approve commands, answer questions, or start tasks in your browser. You can also connect Telegram, Feishu, or WeChat. For native apps, check [mobile availability](../mobile/index.md). The public Android app requires a computer. Check GitHub Releases for a published APK. If the iPhone TestFlight invitation says **Not open yet**, use your browser for now.
 
 ## Three commitments
 

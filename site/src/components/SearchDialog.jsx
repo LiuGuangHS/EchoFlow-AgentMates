@@ -60,6 +60,7 @@ export default function SearchDialog({ locale = 'zh', onClose }) {
   const [index, setIndex] = useState(null)
   const [loadFailed, setLoadFailed] = useState(false)
   const inputRef = useRef(null)
+  const changedDocument = useRef(false)
   const c = copy[locale] || copy.zh
 
   useEffect(() => {
@@ -87,13 +88,24 @@ export default function SearchDialog({ locale = 'zh', onClose }) {
   const results = searching ? matches.results : suggestions
 
   function open(path) {
+    const previous = findDoc(window.location.pathname)
     window.history.pushState({}, '', toSiteHref(path))
     window.dispatchEvent(new PopStateEvent('popstate'))
+    // DocPage focuses the new document. Let the dialog restore focus on other closes.
+    const current = findDoc(window.location.pathname)
+    changedDocument.current = Boolean(previous && current && current !== previous && current === findDoc(path))
     onClose()
   }
 
   return (
-    <Modal title={c.label} closeLabel={c.close} onClose={onClose} initialFocus={inputRef} className="search-dialog">
+    <Modal
+      title={c.label}
+      closeLabel={c.close}
+      onClose={onClose}
+      initialFocus={inputRef}
+      finalFocus={() => !changedDocument.current}
+      className="search-dialog"
+    >
       <Autocomplete.Root
         inline
         open

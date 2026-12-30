@@ -1,7 +1,7 @@
 ---
 title: 部署独立服务
 nav_title: 部署独立服务
-description: 在无图形桌面的 Linux 上运行 EchoFlow AgentMates 独立服务，通过 HTTPS 网关配对桌面端，并为每台设备设置模型登录、扩展同步和消息管理权限。
+description: 在无图形桌面的 Linux 上独立部署 EchoFlow AgentMates 服务，通过 HTTPS 网关配对桌面端，并为每台设备设置模型登录、扩展同步和消息管理权限。
 order: 11
 ---
 
@@ -59,7 +59,19 @@ ef pair
 
 ## 从源码直接运行
 
-按 [CLI 安装与启动](../cli/index.md) 准备依赖。在仓库根目录用独立的绝对路径启动前台服务，另开终端管理时沿用同一账户、目录和两个环境变量。HTTPS 代理另行配置。
+:::steps
+1. 按 [CLI 安装与启动](../cli/index.md) 获取源码，在仓库根目录用 Bun 1.4.3 执行 `bun install --frozen-lockfile`。
+2. 准备 Node.js（例如 22.12 或更新的 22.x 版本），运行下方命令，将远程工作区构建到 `desktop/dist`。已有同版本产物时可跳过构建。若放在其他位置，启动前将环境变量 `CLAUDE_H5_DIST_DIR` 设为同时包含 `index.html` 和 `assets/` 的目录绝对路径。
+:::
+
+```sh
+cd desktop
+bun install --frozen-lockfile --ignore-scripts
+node ./node_modules/vite/bin/vite.js build
+cd ..
+```
+
+在仓库根目录用独立的数据目录启动前台服务。将示例地址换成已配置 HTTPS 代理的域名。
 
 ```sh
 export CLAUDE_CONFIG_DIR="$HOME/echoflow-server-data"
@@ -67,7 +79,15 @@ export ECHOFLOW_SKIP_DOTENV=1
 ./bin/agentmates standalone start --public-url https://agent.example.com
 ```
 
-用 `./bin/agentmates standalone status` 查状态，`./bin/agentmates standalone pair` 生成新链接。也可给每条命令指定相同的 `--data-dir` 绝对路径。用 `standalone --help` 核对本版本提供的命令。`health` 由部署脚本提供。
+另开终端，用同一账户进入仓库根目录，重复上面的两条 `export` 命令。若启动时指定了 `--data-dir` 或 `--gateway-port`，检查前将 `CLAUDE_CONFIG_DIR` 或 `GATEWAY_PORT` 设为对应值。
+
+```sh
+sh deploy/standalone/run.sh health
+```
+
+本机网关的 `/` 应重定向到 `/remote`。`/health` 返回 200 时，工作区仍可能缺少文件。脚本会核对网关身份、`/remote` 页面和 `/assets/` 下的入口脚本，全部通过时退出码为 0。若页面空白或返回 404，先核对产物目录和文件，再从客户端验证 HTTPS 和 WebSocket 连接。
+
+用 `./bin/agentmates standalone status` 查状态，`./bin/agentmates standalone pair` 生成新链接。管理命令也可指定相同的 `--data-dir` 绝对路径。用 `standalone --help` 核对本版本提供的命令。
 
 ## 配对和授权
 

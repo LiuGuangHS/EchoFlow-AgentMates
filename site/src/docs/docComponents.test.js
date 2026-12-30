@@ -15,6 +15,17 @@ test('long English shortcuts can use the full desktop sidebar without squeezing 
   assert.equal(columns.get('.doc-layout > .doc-nav:lang(en) .doc-nav__shortcuts'), 'minmax(0, 1fr)')
 })
 
+test('narrow step paragraphs wrap long model names inside the text column', async () => {
+  const styles = parse(await readFile(new URL('./doc-wandor.css', import.meta.url), 'utf8'))
+  const wrapping = []
+  styles.walkRules('.docs-site .doc-steps > ol > li > p', rule => {
+    rule.walkDecls('overflow-wrap', declaration => {
+      wrapping.push([rule.parent.name, rule.parent.params, declaration.value])
+    })
+  })
+  assert.deepEqual(wrapping, [['media', '(max-width: 620px)', 'anywhere']])
+})
+
 test('document cards use SPA navigation only for internal routes', async t => {
   const vite = await createServer({
     root: fileURLToPath(new URL('../../', import.meta.url)),

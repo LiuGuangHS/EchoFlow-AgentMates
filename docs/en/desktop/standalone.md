@@ -59,7 +59,19 @@ Keep the source directory in place. The installer links to it. To keep the servi
 
 ## Run directly from source
 
-Prepare dependencies using the [CLI setup guide](../cli/index.md). From the repository root, run the service in the foreground with a dedicated absolute data path. Use the same account, directory and both environment variables in a second terminal for management commands. Configure HTTPS separately.
+:::steps
+1. Get the source using the [CLI setup guide](../cli/index.md). From the repository root, run `bun install --frozen-lockfile` with Bun 1.4.3.
+2. With Node.js installed (for example, 22.12 or a later 22.x release), run the commands below to build the remote workspace in `desktop/dist`. Skip the build if you already have the output for this version. If it is elsewhere, set the `CLAUDE_H5_DIST_DIR` environment variable to the absolute path of the directory containing both `index.html` and `assets/` before starting the server.
+:::
+
+```sh
+cd desktop
+bun install --frozen-lockfile --ignore-scripts
+node ./node_modules/vite/bin/vite.js build
+cd ..
+```
+
+From the repository root, start the service in the foreground with a dedicated data directory. Replace the example URL with the HTTPS origin you configured on the proxy.
 
 ```sh
 export CLAUDE_CONFIG_DIR="$HOME/echoflow-server-data"
@@ -67,7 +79,15 @@ export ECHOFLOW_SKIP_DOTENV=1
 ./bin/agentmates standalone start --public-url https://agent.example.com
 ```
 
-Check the service with `./bin/agentmates standalone status` and get a fresh link with `./bin/agentmates standalone pair`. You can also supply the same absolute `--data-dir` on every invocation. Check `standalone --help` for commands in your version. The deployment wrapper provides `health`.
+In a second terminal, use the same account, return to the repository root and repeat both `export` commands above. If you started with `--data-dir` or `--gateway-port`, set `CLAUDE_CONFIG_DIR` or `GATEWAY_PORT` to the corresponding value before running the check.
+
+```sh
+sh deploy/standalone/run.sh health
+```
+
+The local gateway should redirect `/` to `/remote`. A 200 response from `/health` is possible even when workspace files are missing. The script exits with code 0 after verifying the gateway identity, the `/remote` page and its entry script under `/assets/`. For a blank page or a 404, check the output directory and files first, then verify HTTPS and WebSocket access from the client.
+
+Check the service with `./bin/agentmates standalone status` and get a fresh link with `./bin/agentmates standalone pair`. Management commands also accept the same absolute `--data-dir`. Check `standalone --help` for commands in your version.
 
 ## Pair and grant access
 

@@ -180,6 +180,10 @@ You can click **Test Connection** before **Add**.
 
 ## After saving
 
+On desktop versions that save settings together, edits to custom JSON are saved with the existing provider's form. The environment variables and budgets generated from the model configuration in the preview take effect when that provider is active. If you see a conflict, keep a copy of your edits, refresh the list, and reopen the provider to compare your changes with the latest values before saving.
+
+If the save succeeded but the refresh failed, reload the page to see the saved configuration. If you added Magpie and the default model could not be confirmed, close the dialog, refresh, and check the existing entry before adding it again.
+
 Back in the model configuration list, on the entry you just created:
 
 :::steps

@@ -14,7 +14,7 @@ export const guideContent = {
     primary: '从 0 到 1 开始', secondary: '先看真实案例', note: '从下载到第一条会话 · 约 20 分钟',
     showcaseLabel: '查看产品界面',
     showcase: [
-      { label: '写代码', window: '新建会话', kicker: '01 / 开始', title: '一句话，交代清楚任务。', body: '选好项目、模型与权限，从新建会话开始。', alt: 'EchoFlow AgentMates 新建会话界面示例', href: '/start/first-session', action: '查看首次会话教程' },
+      { label: '写代码', window: '新建会话', kicker: '01 / 开始', title: '一句话，交代清楚任务。', body: '选好项目、模型与权限。在内置引擎的标准会话中，还能组合科研与编程等专长。', alt: 'EchoFlow AgentMates 新建会话界面示例', href: '/start/first-session', action: '查看首次会话教程' },
       { label: '操作应用', window: 'Computer Use', kicker: '02 / 特色能力', title: '让 Agent 走出代码编辑器。', body: 'macOS 原生操控其他应用，真实鼠标和键盘仍归你使用。图中为 Linux 禁用状态，运行组件不可用。', alt: 'EchoFlow AgentMates 的 Linux Computer Use 设置界面：已禁用，运行组件不可用', href: '/desktop/computer-use', action: '查看 Computer Use 指南' },
       { label: '审阅改动', window: '工作区', kicker: '03 / 交付', title: '看清每一处修改。', body: '从调用记录到文件差异，检查结果后再决定下一步。图中为合成会话与录制结果，非在线执行验收证据。', alt: 'EchoFlow AgentMates 工作区：合成会话与录制的差异审阅示例', href: '/desktop/workspace', action: '查看工作区指南' }
     ],
@@ -52,7 +52,7 @@ export const guideContent = {
     primary: 'Start from zero', secondary: 'Explore real examples', note: 'Download to first session · about 20 minutes',
     showcaseLabel: 'Explore the product UI',
     showcase: [
-      { label: 'Code', window: 'New session', kicker: '01 / BEGIN', title: 'Give it a real task.', body: 'Pick a project, model, and permission mode, then start a session.', alt: 'EchoFlow AgentMates new session screen example', href: '/en/start/first-session', action: 'Read the first session guide' },
+      { label: 'Code', window: 'New session', kicker: '01 / BEGIN', title: 'Give it a real task.', body: 'Pick a project, model, and permission mode. In a standard session with the bundled engine, you can also combine research and coding expertise.', alt: 'EchoFlow AgentMates new session screen example', href: '/en/start/first-session', action: 'Read the first session guide' },
       { label: 'Use apps', window: 'Computer Use', kicker: '02 / DISTINCTIVE', title: 'Move beyond the editor.', body: 'On macOS, native app control leaves your physical mouse and keyboard free. The screenshot shows Linux with the feature disabled and runtime unavailable.', alt: 'EchoFlow AgentMates Computer Use settings on Linux: disabled, runtime unavailable', href: '/en/desktop/computer-use', action: 'Read the Computer Use guide' },
       { label: 'Review', window: 'Workspace', kicker: '03 / DELIVER', title: 'Inspect every change.', body: 'Follow tool calls and file diffs before deciding what to do next. The synthetic conversation and recorded results are not evidence of live execution acceptance testing.', alt: 'EchoFlow AgentMates workspace: a synthetic conversation and recorded diff review example', href: '/en/desktop/workspace', action: 'Read the workspace guide' }
     ],

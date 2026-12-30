@@ -56,6 +56,8 @@ bun --env-file=.env ./src/entrypoints/cli.tsx
 
 Once you see streaming output and tool calls, the provider, the project directory, and the CLI are connected.
 
+Enter `/cost` in an interactive session to see usage and estimated costs by model. If pricing is unavailable for any request, the total shows `n/a`. You can still check input, output, cache reads and writes, and estimates for models with known prices. Check your model provider’s bill for actual charges.
+
 ## Run from any directory
 
 `./bin/agentmates` only works inside the checkout. Put it on your `PATH` and you can type `agentmates` in any project directory — the CLI treats the current working directory as the project root.

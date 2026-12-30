@@ -42,6 +42,63 @@ async function guide(locale, page) {
 }
 
 for (const locale of ['zh', 'en']) {
+  test(`${locale} scheduled timing distinguishes the host clock from saved time zones`, async () => {
+    const en = locale === 'en'
+    const schedule = await guide(locale, 'desktop/schedule')
+    const warning = schedule.match(/<aside class="doc-callout doc-callout--warning">([\s\S]*?)<\/aside>/)?.[1]
+    assert.ok(warning, 'show missed-run behavior before the editing steps')
+    assert.match(warning, en ? /busy.*catch up once/i : /忙碌.*只补执行一次/)
+    assert.match(warning, en ? /legacy cron.*local clock.*skips.*sleeps.*offline/i : /旧 Cron.*本地时间.*休眠.*停止.*跳过/)
+    assert.match(warning, en ? /chat busy.*first due time.*one run.*restart/i : /匹配的分钟.*会话正忙.*第一次到期.*合并执行一次.*重启/)
+    const text = schedule.replace(/<[^>]+>/g, '')
+    assert.match(text, en ? /invalid time zone.*correct/i : /时区无效.*修正/)
+    assert.match(text, en ? /older host.*next run/i : /旧主机.*下次执行时间/)
+    assert.match(text, en ? /Set time zone.*Review schedule.*one-time.*repeating.*Confirm/i : /指定时区.*核对执行计划.*单次 Cron.*循环.*确认转换/)
+  })
+
+  test(`${locale} scheduled manual runs explain one-time consumption and uncertain starts`, async () => {
+    const en = locale === 'en'
+    const text = (await guide(locale, 'desktop/schedule')).replace(/<[^>]+>/g, '')
+    assert.match(text, en ? /Run now.*one-time task.*starts.*will not run.*scheduled time/i : /立即执行.*一次性任务.*启动.*原定时间.*不会再执行/)
+    assert.match(text, en ? /busy.*already running.*no new run/i : /会话忙.*任务正在执行.*不会启动/)
+    assert.match(text, en ? /disconnect.*logs.*retry/i : /连接中断.*日志.*重试/)
+  })
+
+  test(`${locale} daily review uses the weekday editor and the task list to run a trial`, async () => {
+    const en = locale === 'en'
+    const review = await guide(locale, 'cases/daily-review')
+    assert.ok(review.includes(`data-doc-route="${en ? '/en' : ''}/desktop/schedule"`))
+    const text = review.replace(/<[^>]+>/g, '')
+    assert.match(text, en ? /Frequency.*Weekdays \(Mon–Fri\).*Time zone/ : /频率.*工作日（周一至周五）.*时区/)
+    assert.match(text, en ? /task list.*Run now.*confirm.*Logs.*View conversation/i : /任务列表.*立即执行.*确认.*日志.*查看完整对话/)
+    assert.match(text, en ? /legacy cron.*local time/i : /旧 Cron.*本地时间/)
+  })
+
+  test(`${locale} scheduled notifications identify recipients and delivery limits`, async () => {
+    const en = locale === 'en'
+    const anchor = en ? 'notification-preferences' : '通知偏好'
+    const schedule = await guide(locale, 'desktop/schedule')
+    const preferences = schedule.split('<h2 ').find(section => section.startsWith(`id="${anchor}"`))
+    assert.ok(preferences, 'missing notification preferences')
+    const lists = en ? ['Paired Users', 'Allowed Users'] : ['已配对用户', '允许的用户']
+    for (const term of [...lists, 'Telegram', 'Lark', 'open.feishu.cn', 'open.larksuite.com']) {
+      assert.ok(preferences.includes(term), `missing notification detail: ${term}`)
+    }
+    assert.match(preferences, en ? /once per channel/i : /同一渠道.*一次/)
+    assert.match(preferences, en ? /unknown.*automatically/i : /未知.*自动重发/)
+    const im = await guide(locale, 'im/index')
+    assert.ok(im.includes(`data-doc-route="${en ? '/en' : ''}/desktop/schedule#${anchor}"`))
+  })
+
+  test(`${locale} IM stop distinguishes sending, acceptance and the end of the turn`, async () => {
+    const im = await guide(locale, 'im/index')
+    const commands = im.split('<h2 ').find(section => section.includes('<li><code>/stop</code>'))
+    assert.ok(commands, 'missing stop command')
+    const stop = commands.slice(commands.indexOf('<li><code>/stop</code>'))
+    assert.match(stop, locale === 'en' ? /sent.*accepted.*turn ends/is : /已发送.*已接受.*回合结束/s)
+    assert.match(stop, locale === 'en' ? /target.*changed.*<code>\/status<\/code>/is : /目标.*变化.*<code>\/status<\/code>/s)
+  })
+
   test(`${locale} remote hosts lead to local deployment and per-device controls`, async () => {
     const route = locale === 'en' ? '/en/desktop/standalone' : '/desktop/standalone'
     assert.ok(docPageForRoute(route)?.[locale], `missing navigation for ${route}`)
@@ -58,6 +115,20 @@ for (const locale of ['zh', 'en']) {
       assert.ok(standalone.includes(`<code>${command}</code>`), `missing local command ${command}`)
     }
     assert.ok(standalone.includes('127.0.0.1:17463') && standalone.includes('--im'))
+  })
+
+  test(`${locale} standalone source instructions build and check the remote workspace`, async () => {
+    const standalone = await guide(locale, 'desktop/standalone')
+    const sourceSteps = standalone.split('<h2 ').find(section => section.includes('./bin/agentmates standalone start'))
+    assert.ok(sourceSteps, 'missing direct launch from source')
+    for (const step of [
+      'bun install --frozen-lockfile --ignore-scripts',
+      'node ./node_modules/vite/bin/vite.js build',
+      'desktop/dist', 'CLAUDE_H5_DIST_DIR',
+      'sh deploy/standalone/run.sh health', '/remote', '/assets/',
+    ]) {
+      assert.ok(sourceSteps.includes(step), `missing source deployment step ${step}`)
+    }
   })
 
   test(`${locale} phone Git help offers logs and a repair note for failed checks`, async () => {
@@ -83,6 +154,34 @@ for (const locale of ['zh', 'en']) {
       '/delivery pending', '/delivery mark', 'received', 'missing', '/retry', 'FFmpeg', 'FFprobe', 'eSpeak NG', 'unknown']) {
       assert.ok(wechat.includes(term), `missing WeChat help for ${term}`)
     }
+  })
+
+  test(`${locale} phone entry points explain browser access and conditional app availability`, async () => {
+    const en = locale === 'en'
+    const base = en ? '/en' : ''
+    const start = await guide(locale, 'start/index')
+    const remote = (await guide(locale, 'desktop/remote')).split('<h2 ')[0]
+    assert.ok(start.includes(`data-doc-route="${base}/desktop/remote"`))
+    assert.ok(remote.includes('href="https://github.com/LiuGuangHS/EchoFlow-AgentMates/releases"'))
+    for (const page of [start, remote]) {
+      // Without the generated index the renderer keeps the source's /index suffix.
+      assert.ok(['/mobile', '/mobile/index'].some(route => page.includes(`data-doc-route="${base}${route}"`)))
+      const text = page.replace(/<[^>]+>/g, '')
+      assert.match(text, /Android.*GitHub Releases.*APK/)
+      assert.match(text, en ? /TestFlight.*Not open yet.*browser/i : /TestFlight.*待开放.*浏览器/)
+    }
+  })
+
+  test(`${locale} remote notification guidance separates phone tests from computer delivery`, async () => {
+    const en = locale === 'en'
+    const remote = await guide(locale, 'desktop/remote')
+    const intro = remote.split('<h2 ')[0]
+    assert.match(intro, en ? /notification permission.*register/i : /系统通知.*推送登记/)
+    assert.match(intro, en ? /if .*Expo.*exp\.host/i : /使用 Expo.*时.*exp\.host/)
+    assert.ok(intro.includes('正在值守'))
+    const testRow = remote.split('<tr>').find(row => row.includes('测试通知'))
+    assert.ok(testRow, 'explain the notification test result')
+    assert.match(testRow, en ? /only.*phone.*unverified/i : /只测试手机通知.*未验证电脑推送/)
   })
 
   test(`${locale} phone guide links the public APK and standalone updates to their own channels`, async () => {
