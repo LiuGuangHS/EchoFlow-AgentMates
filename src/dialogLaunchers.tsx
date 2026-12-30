@@ -1,13 +1,13 @@
 /**
  * Thin launchers for one-off dialog JSX sites in main.tsx.
- * Each launcher dynamically imports its component and wires the `done` callback
- * identically to the original inline call site. Zero behavior change.
+ * Keep optional components behind their launchers so disabled features can be
+ * removed with their call sites.
  *
  * Part of the main.tsx React/JSX extraction effort. See sibling PRs
  * perf/extract-interactive-helpers and perf/launch-repl.
  */
 import React from 'react';
-import type { AssistantSession } from './assistant/sessionDiscovery.js';
+import type { AssistantSession } from './assistant/viewer.js'
 import type { StatsStore } from './context/stats.js';
 import type { Root } from './ink.js';
 import { renderAndRun, showSetupDialog } from './interactiveHelpers.js';
@@ -22,19 +22,46 @@ import type { ValidationError } from './utils/settings/validation.js';
 // No runtime cost - erased at compile time.
 type ResumeConversationProps = React.ComponentProps<typeof import('./screens/ResumeConversation.js').ResumeConversation>;
 
-/**
- * Site ~3173: SnapshotUpdateDialog (agent memory snapshot update prompt).
- * Original callback wiring: onComplete={done}, onCancel={() => done('keep')}.
- */
-export async function launchSnapshotUpdateDialog(root: Root, props: {
-  agentType: string;
-  scope: AgentMemoryScope;
-  snapshotTimestamp: string;
-}): Promise<'merge' | 'keep' | 'replace'> {
-  const {
-    SnapshotUpdateDialog
-  } = await import('./components/agents/SnapshotUpdateDialog.js');
-  return showSetupDialog<'merge' | 'keep' | 'replace'>(root, done => <SnapshotUpdateDialog agentType={props.agentType} scope={props.scope} snapshotTimestamp={props.snapshotTimestamp} onComplete={done} onCancel={() => done('keep')} />);
+type MissingDialog = { __stubMissing: true }
+type SnapshotChoice = 'merge' | 'keep' | 'replace'
+type SnapshotUpdateProps = {
+  agentType: string
+  scope: AgentMemoryScope
+  snapshotTimestamp: string
+}
+
+function requireSnapshotDialog(source: MissingDialog | {
+  SnapshotUpdateDialog: React.ComponentType<SnapshotUpdateProps & {
+    onComplete(choice: SnapshotChoice): void
+    onCancel(): void
+  }>
+  buildMergePrompt(agentType: string, scope: AgentMemoryScope): string
+}) {
+  if (
+    '__stubMissing' in source ||
+    typeof source.SnapshotUpdateDialog !== 'function' ||
+    typeof source.buildMergePrompt !== 'function'
+  ) {
+    throw new Error('Snapshot update dialog is unavailable in this build.')
+  }
+  return source
+}
+
+// Only cancelling a rendered dialog means keep. A failed launch leaves the update pending.
+export async function launchSnapshotUpdateDialog(
+  root: Root,
+  props: SnapshotUpdateProps,
+  onMergePrompt?: (prompt: string) => void,
+): Promise<SnapshotChoice> {
+  const { SnapshotUpdateDialog, buildMergePrompt } = requireSnapshotDialog(
+    await import('./components/agents/SnapshotUpdateDialog.js'),
+  )
+  const choice = await showSetupDialog<SnapshotChoice>(root, done =>
+    <SnapshotUpdateDialog {...props} onComplete={done} onCancel={() => done('keep')} />
+  )
+  // Two-argument callers build their own prompt after receiving the choice.
+  if (choice === 'merge') onMergePrompt?.(buildMergePrompt(props.agentType, props.scope))
+  return choice
 }
 
 /**
@@ -51,17 +78,48 @@ export async function launchInvalidSettingsDialog(root: Root, props: {
   return showSetupDialog(root, done => <InvalidSettingsDialog settingsErrors={props.settingsErrors} onContinue={done} onExit={props.onExit} />);
 }
 
-/**
- * Site ~4229: AssistantSessionChooser (pick a bridge session to attach to).
- * Original callback wiring: onSelect={id => done(id)}, onCancel={() => done(null)}.
- */
-export async function launchAssistantSessionChooser(root: Root, props: {
-  sessions: AssistantSession[];
-}): Promise<string | null> {
-  const {
-    AssistantSessionChooser
-  } = await import('./assistant/AssistantSessionChooser.js');
-  return showSetupDialog<string | null>(root, done => <AssistantSessionChooser sessions={props.sessions} onSelect={id => done(id)} onCancel={() => done(null)} />);
+function requireAssistantChooser(source: MissingDialog | {
+  AssistantSessionChooser: React.ComponentType<{
+    sessions: AssistantSession[]
+    onSelect(id: string): void
+    onCancel(): void
+  }>
+}) {
+  if ('__stubMissing' in source || typeof source.AssistantSessionChooser !== 'function') {
+    throw new Error('Assistant session chooser is unavailable in this build.')
+  }
+  return source.AssistantSessionChooser
+}
+
+export async function launchAssistantSessionChooser(
+  root: Root,
+  props: { sessions: AssistantSession[] },
+): Promise<string | null> {
+  const AssistantSessionChooser = requireAssistantChooser(
+    await import('./assistant/AssistantSessionChooser.js'),
+  )
+  return showSetupDialog<string | null>(root, done =>
+    <AssistantSessionChooser sessions={props.sessions} onSelect={done} onCancel={() => done(null)} />
+  )
+}
+
+function requireAssistantInstallWizard(source: MissingDialog | {
+  computeDefaultInstallDir(): string | Promise<string>
+  NewInstallWizard: React.ComponentType<{
+    defaultDir: string
+    onInstalled(dir: string): void
+    onCancel(): void
+    onError(message: string): void
+  }>
+}) {
+  if (
+    '__stubMissing' in source ||
+    typeof source.NewInstallWizard !== 'function' ||
+    typeof source.computeDefaultInstallDir !== 'function'
+  ) {
+    throw new Error('Assistant installation wizard is unavailable in this build.')
+  }
+  return source
 }
 
 /**
@@ -71,17 +129,20 @@ export async function launchAssistantSessionChooser(root: Root, props: {
  * distinguish errors from user cancellation.
  */
 export async function launchAssistantInstallWizard(root: Root): Promise<string | null> {
-  const {
-    NewInstallWizard,
-    computeDefaultInstallDir
-  } = await import('./commands/assistant/assistant.js');
-  const defaultDir = await computeDefaultInstallDir();
-  let rejectWithError: (reason: Error) => void;
-  const errorPromise = new Promise<never>((_, reject) => {
-    rejectWithError = reject;
-  });
-  const resultPromise = showSetupDialog<string | null>(root, done => <NewInstallWizard defaultDir={defaultDir} onInstalled={dir => done(dir)} onCancel={() => done(null)} onError={message => rejectWithError(new Error(`Installation failed: ${message}`))} />);
-  return Promise.race([resultPromise, errorPromise]);
+  const { NewInstallWizard, computeDefaultInstallDir } = requireAssistantInstallWizard(
+    await import('./commands/assistant/assistant.js'),
+  )
+  const defaultDir = await computeDefaultInstallDir()
+  const result = await showSetupDialog<string | null | Error>(root, done =>
+    <NewInstallWizard
+      defaultDir={defaultDir}
+      onInstalled={done}
+      onCancel={() => done(null)}
+      onError={message => done(new Error(`Installation failed: ${message}`))}
+    />
+  )
+  if (result instanceof Error) throw result
+  return result
 }
 
 /**

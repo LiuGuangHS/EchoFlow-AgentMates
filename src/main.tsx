@@ -660,47 +660,37 @@ function initializeEntrypoint(isNonInteractive: boolean): void {
   process.env.CLAUDE_CODE_ENTRYPOINT = isNonInteractive ? 'sdk-cli' : 'cli';
 }
 
-type PendingConnect = {
-  url: string | undefined;
-  authToken: string | undefined;
-  dangerouslySkipPermissions: boolean;
-};
+type ConnectRequest = ReturnType<typeof import('./server/directConnectRuntime.js').rewriteDirectConnect>
+type PendingConnect = Awaited<ReturnType<ConnectRequest['prepare']>>
 
-const _pendingConnect: PendingConnect | undefined = feature('DIRECT_CONNECT') ? {
-  url: undefined,
-  authToken: undefined,
-  dangerouslySkipPermissions: false
-} : undefined;
+async function openDirectSession({ target }: PendingConnect) {
+  const session = await createDirectConnectSession({ ...target, cwd: getOriginalCwd() })
+  if (session.workDir) {
+    setOriginalCwd(session.workDir)
+    setCwdState(session.workDir)
+  }
+  setDirectConnectServerUrl(target.serverUrl)
+  return session.config
+}
 
-type PendingAssistantChat = {
-  sessionId?: string;
-  discover: boolean;
-};
+type PendingAssistantChat =
+  | { sessionId: string }
+  | { discover: import('./assistant/viewer.js').DiscoverAssistantSessions }
 
-const _pendingAssistantChat: PendingAssistantChat | undefined = feature('KAIROS') ? {
-  sessionId: undefined,
-  discover: false
-} : undefined;
-
-type PendingSSH = {
-  host: string | undefined;
-  cwd: string | undefined;
-  permissionMode: string | undefined;
-  dangerouslySkipPermissions: boolean;
+type SSHArguments = import('./ssh/runtime.js').SSHOptions & {
+  host?: string
   /** --local: spawn the child CLI directly, skip ssh/probe/deploy. e2e test mode. */
-  local: boolean;
+  local: boolean
   /** Extra CLI args to forward to the remote CLI on initial spawn (--resume, -c). */
-  extraCliArgs: string[];
-};
+  extraCliArgs: string[]
+}
 
-const _pendingSSH: PendingSSH | undefined = feature('SSH_REMOTE') ? {
-  host: undefined,
-  cwd: undefined,
-  permissionMode: undefined,
-  dangerouslySkipPermissions: false,
-  local: false,
-  extraCliArgs: []
-} : undefined;
+type PendingSSH = SSHArguments & {
+  host: string
+  runtime: NonNullable<typeof import('./ssh/runtime.js').sshRuntime>
+}
+
+let servingDirectConnect = false
 
 export async function main() {
   if (process.argv[2] === 'standalone') return (await import('./server/standalone.js')).runStandalone(process.argv.slice(3))
@@ -717,6 +707,8 @@ export async function main() {
     resetCursor();
   });
   process.on('SIGINT', () => {
+    // The server relies on init() to drain the registered listener and lock cleanup.
+    if (feature('DIRECT_CONNECT') && servingDirectConnect) return
     // In print mode, print.ts registers its own SIGINT handler that aborts
     // the in-flight query and calls gracefulShutdown; skip here to avoid
     // preempting it with a synchronous process.exit().
@@ -730,35 +722,19 @@ export async function main() {
   // Check for cc:// or cc+unix:// URL in argv — rewrite so the main command
   // handles it, giving the full interactive TUI instead of a stripped-down subcommand.
   // For headless (-p), we rewrite to the internal `open` subcommand.
+  let connectRequest: ConnectRequest | undefined
   if (feature('DIRECT_CONNECT')) {
-    const rawCliArgs = process.argv.slice(2);
-    const ccIdx = rawCliArgs.findIndex(a => a.startsWith('cc://') || a.startsWith('cc+unix://'));
-    if (ccIdx !== -1 && _pendingConnect) {
-      const ccUrl = rawCliArgs[ccIdx]!;
-      const {
-        parseConnectUrl
-      } = await import('./server/parseConnectUrl.js');
-      const parsed = parseConnectUrl(ccUrl);
-      _pendingConnect.dangerouslySkipPermissions = rawCliArgs.includes('--dangerously-skip-permissions');
-      if (rawCliArgs.includes('-p') || rawCliArgs.includes('--print')) {
-        // Headless: rewrite to internal `open` subcommand
-        const stripped = rawCliArgs.filter((_, i) => i !== ccIdx);
-        const dspIdx = stripped.indexOf('--dangerously-skip-permissions');
-        if (dspIdx !== -1) {
-          stripped.splice(dspIdx, 1);
-        }
-        process.argv = [process.argv[0]!, process.argv[1]!, 'open', ccUrl, ...stripped];
-      } else {
-        // Interactive: strip cc:// URL and flags, run main command
-        _pendingConnect.url = parsed.serverUrl;
-        _pendingConnect.authToken = parsed.authToken;
-        const stripped = rawCliArgs.filter((_, i) => i !== ccIdx);
-        const dspIdx = stripped.indexOf('--dangerously-skip-permissions');
-        if (dspIdx !== -1) {
-          stripped.splice(dspIdx, 1);
-        }
-        process.argv = [process.argv[0]!, process.argv[1]!, ...stripped];
+    const args = process.argv.slice(2)
+    const index = args.findIndex(arg => arg.startsWith('cc://') || arg.startsWith('cc+unix://'))
+    if (index !== -1) {
+      const { rewriteDirectConnect } = await import('./server/directConnectRuntime.js')
+      try {
+        connectRequest = rewriteDirectConnect(args, index)
+      } catch (error) {
+        if (!(error instanceof DirectConnectError)) throw error
+        return gracefulShutdown(1, 'other', { finalMessage: `Error: ${error.message}` })
       }
+      process.argv = [...process.argv.slice(0, 2), ...connectRequest.args]
     }
   }
 
@@ -797,26 +773,32 @@ export async function main() {
     }
   }
 
+  // Let Commander render subcommand help even when a host or ID precedes --help.
+  const sessionHelp = feature('KAIROS') || feature('SSH_REMOTE')
+    ? process.argv.includes('--help') || process.argv.includes('-h')
+    : false
+
   // `claude assistant [sessionId]` — stash and strip so the main
   // command handles it, giving the full interactive TUI. Position-0 only
   // (matching the ssh pattern below) — indexOf would false-positive on
   // `claude -p "explain assistant"`. Root-flag-before-subcommand
   // (e.g. `--debug assistant`) falls through to the stub, which
   // prints usage.
-  if (feature('KAIROS') && _pendingAssistantChat) {
-    const rawArgs = process.argv.slice(2);
-    if (rawArgs[0] === 'assistant') {
-      const nextArg = rawArgs[1];
-      if (nextArg && !nextArg.startsWith('-')) {
-        _pendingAssistantChat.sessionId = nextArg;
-        rawArgs.splice(0, 2); // drop 'assistant' and sessionId
-        process.argv = [process.argv[0]!, process.argv[1]!, ...rawArgs];
-      } else if (!nextArg) {
-        _pendingAssistantChat.discover = true;
-        rawArgs.splice(0, 1); // drop 'assistant'
-        process.argv = [process.argv[0]!, process.argv[1]!, ...rawArgs];
+  let pendingAssistantChat: PendingAssistantChat | undefined
+  if (feature('KAIROS') && process.argv[2] === 'assistant' && !sessionHelp) {
+    const nextArg = process.argv[3]
+    if (nextArg && !nextArg.startsWith('-')) {
+      pendingAssistantChat = { sessionId: nextArg }
+      process.argv.splice(2, 2)
+    } else if (!nextArg) {
+      const viewer = await import('./assistant/viewer.js').catch(() => null)
+      if (!viewer?.discoverAssistantSessions) {
+        return gracefulShutdown(1, 'other', {
+          finalMessage: 'Error: Assistant session discovery is unavailable in this build.',
+        })
       }
-      // else: `claude assistant --help` → fall through to stub
+      pendingAssistantChat = { discover: viewer.discoverAssistantSessions }
+      process.argv.splice(2, 1)
     }
   }
 
@@ -824,7 +806,14 @@ export async function main() {
   // runs (full interactive TUI), stash the host/dir for the REPL branch at
   // ~line 3720 to pick up. Headless (-p) mode not supported in v1: SSH
   // sessions need the local REPL to drive them (interrupt, permissions).
-  if (feature('SSH_REMOTE') && _pendingSSH) {
+  const sshArgs: SSHArguments | undefined = feature('SSH_REMOTE') && !pendingAssistantChat ? {
+    cwd: undefined,
+    permissionMode: undefined,
+    dangerouslySkipPermissions: false,
+    local: false,
+    extraCliArgs: [],
+  } : undefined
+  if (feature('SSH_REMOTE') && sshArgs) {
     const rawCliArgs = process.argv.slice(2);
     // SSH-specific flags can appear before the host positional (e.g.
     // `ssh --permission-mode auto host /tmp` — standard POSIX flags-before-
@@ -833,24 +822,29 @@ export async function main() {
     // --permission-mode auto` are equivalent. The host check below only needs
     // to guard against `-h`/`--help` (which commander should handle).
     if (rawCliArgs[0] === 'ssh') {
+      if (rawCliArgs.includes('-p') || rawCliArgs.includes('--print')) {
+        return gracefulShutdown(1, 'other', {
+          finalMessage: 'Error: headless (-p/--print) mode is not supported with claude ssh',
+        })
+      }
       const localIdx = rawCliArgs.indexOf('--local');
       if (localIdx !== -1) {
-        _pendingSSH.local = true;
+        sshArgs.local = true
         rawCliArgs.splice(localIdx, 1);
       }
       const dspIdx = rawCliArgs.indexOf('--dangerously-skip-permissions');
       if (dspIdx !== -1) {
-        _pendingSSH.dangerouslySkipPermissions = true;
+        sshArgs.dangerouslySkipPermissions = true
         rawCliArgs.splice(dspIdx, 1);
       }
       const pmIdx = rawCliArgs.indexOf('--permission-mode');
       if (pmIdx !== -1 && rawCliArgs[pmIdx + 1] && !rawCliArgs[pmIdx + 1]!.startsWith('-')) {
-        _pendingSSH.permissionMode = rawCliArgs[pmIdx + 1];
+        sshArgs.permissionMode = rawCliArgs[pmIdx + 1]
         rawCliArgs.splice(pmIdx, 2);
       }
       const pmEqIdx = rawCliArgs.findIndex(a => a.startsWith('--permission-mode='));
       if (pmEqIdx !== -1) {
-        _pendingSSH.permissionMode = rawCliArgs[pmEqIdx]!.split('=')[1];
+        sshArgs.permissionMode = rawCliArgs[pmEqIdx]!.split('=')[1]
         rawCliArgs.splice(pmEqIdx, 1);
       }
       // Forward session-resume + model flags to the remote CLI's initial spawn.
@@ -863,10 +857,10 @@ export async function main() {
       } = {}) => {
         const i = rawCliArgs.indexOf(flag);
         if (i !== -1) {
-          _pendingSSH.extraCliArgs.push(opts.as ?? flag);
+          sshArgs.extraCliArgs.push(opts.as ?? flag)
           const val = rawCliArgs[i + 1];
           if (opts.hasValue && val && !val.startsWith('-')) {
-            _pendingSSH.extraCliArgs.push(val);
+            sshArgs.extraCliArgs.push(val)
             rawCliArgs.splice(i, 2);
           } else {
             rawCliArgs.splice(i, 1);
@@ -874,7 +868,7 @@ export async function main() {
         }
         const eqI = rawCliArgs.findIndex(a => a.startsWith(`${flag}=`));
         if (eqI !== -1) {
-          _pendingSSH.extraCliArgs.push(opts.as ?? flag, rawCliArgs[eqI]!.slice(flag.length + 1));
+          sshArgs.extraCliArgs.push(opts.as ?? flag, rawCliArgs[eqI]!.slice(flag.length + 1))
           rawCliArgs.splice(eqI, 1);
         }
       };
@@ -892,23 +886,15 @@ export async function main() {
     // After pre-extraction, any remaining dash-arg at [1] is either -h/--help
     // (commander handles) or an unknown-to-ssh flag (fall through to commander
     // so it surfaces a proper error). Only a non-dash arg is the host.
-    if (rawCliArgs[0] === 'ssh' && rawCliArgs[1] && !rawCliArgs[1].startsWith('-')) {
-      _pendingSSH.host = rawCliArgs[1];
+    if (rawCliArgs[0] === 'ssh' && !sessionHelp && rawCliArgs[1] && !rawCliArgs[1].startsWith('-')) {
+      sshArgs.host = rawCliArgs[1]
       // Optional positional cwd.
       let consumed = 2;
       if (rawCliArgs[2] && !rawCliArgs[2].startsWith('-')) {
-        _pendingSSH.cwd = rawCliArgs[2];
+        sshArgs.cwd = rawCliArgs[2]
         consumed = 3;
       }
       const rest = rawCliArgs.slice(consumed);
-
-      // Headless (-p) mode is not supported with SSH in v1 — reject early
-      // so the flag doesn't silently cause local execution.
-      if (rest.includes('-p') || rest.includes('--print')) {
-        process.stderr.write('Error: headless (-p/--print) mode is not supported with claude ssh\n');
-        gracefulShutdownSync(1);
-        return;
-      }
 
       // Rewrite argv so the main command sees remaining flags but not `ssh`.
       process.argv = [process.argv[0]!, process.argv[1]!, ...rest];
@@ -921,7 +907,26 @@ export async function main() {
   const hasPrintFlag = cliArgs.includes('-p') || cliArgs.includes('--print');
   const hasInitOnlyFlag = cliArgs.includes('--init-only');
   const hasSdkUrl = cliArgs.some(arg => arg.startsWith('--sdk-url'));
-  const isNonInteractive = hasPrintFlag || hasInitOnlyFlag || hasSdkUrl || !process.stdout.isTTY;
+  const isNonInteractive = !!connectRequest?.print || hasPrintFlag || hasInitOnlyFlag || hasSdkUrl || !process.stdout.isTTY
+
+  // The print fast path skips command registration. Reject explicit viewer
+  // requests before the stripped argv can become an ordinary local prompt.
+  if (feature('KAIROS') && isNonInteractive && (pendingAssistantChat || (cliArgs[0] === 'assistant' && hasPrintFlag))) {
+    return gracefulShutdown(1, 'other', { finalMessage: 'Error: Assistant viewer requires an interactive terminal.' })
+  }
+
+  let pendingSSH: PendingSSH | undefined
+  if (feature('SSH_REMOTE') && sshArgs?.host) {
+    if (isNonInteractive) {
+      return gracefulShutdown(1, 'other', { finalMessage: 'Error: SSH requires an interactive terminal.' })
+    }
+    const runtime = await import('./ssh/runtime.js').catch(() => null)
+    const factory = sshArgs.local ? 'createLocalSSHSession' : 'createSSHSession'
+    if (typeof runtime?.sshRuntime?.[factory] !== 'function') {
+      return gracefulShutdown(1, 'other', { finalMessage: 'Error: SSH is unavailable in this build.' })
+    }
+    pendingSSH = { ...sshArgs, host: sshArgs.host, runtime: runtime.sshRuntime }
+  }
 
   // Stop capturing early input for non-interactive modes
   if (isNonInteractive) {
@@ -972,7 +977,7 @@ export async function main() {
   // Parse and load settings flags early, before init()
   eagerLoadSettings();
   profileCheckpoint('main_before_run');
-  await run();
+  await run(connectRequest, pendingSSH, pendingAssistantChat)
   profileCheckpoint('main_after_run');
 }
 
@@ -1004,7 +1009,11 @@ async function getInputPrompt(prompt: string, inputFormat: 'text' | 'stream-json
   return prompt;
 }
 
-async function run(): Promise<CommanderCommand> {
+async function run(
+  connectRequest: ConnectRequest | undefined,
+  pendingSSH: PendingSSH | undefined,
+  pendingAssistantChat: PendingAssistantChat | undefined,
+): Promise<CommanderCommand> {
   profileCheckpoint('run_function_start');
 
   // Create help config that sorts options by long option name.
@@ -1025,10 +1034,31 @@ async function run(): Promise<CommanderCommand> {
   const program = new CommanderCommand().configureHelp(createSortedHelpConfig()).enablePositionalOptions();
   profileCheckpoint('run_commander_initialized');
 
+  let pendingConnect: PendingConnect | undefined
   // Use preAction hook to run initialization only when executing a command,
   // not when displaying help. This avoids the need for env variable signaling.
-  program.hook('preAction', async thisCommand => {
+  program.hook('preAction', async (thisCommand, actionCommand) => {
     profileCheckpoint('preAction_start');
+    if (feature('DIRECT_CONNECT') && connectRequest) {
+      const expected = connectRequest.print ? actionCommand.name() === 'open' : actionCommand === thisCommand
+      const otherModes = [
+        'init', 'initOnly', 'maintenance', 'sdkUrl', 'continue', 'resume', 'fromPr',
+        'teleport', 'remote', 'remoteControl', 'rc', 'print', 'assistant',
+      ]
+      if (!expected || otherModes.some(key => thisCommand.getOptionValue(key) !== undefined)) {
+        return gracefulShutdown(1, 'other', { finalMessage: 'Error: Direct Connect cannot be combined with another session or startup mode.' })
+      }
+      // Permission bypass belongs to the remote session alone.
+      const bypass = actionCommand.getOptionValue('dangerouslySkipPermissions') === true ||
+        thisCommand.getOptionValue('dangerouslySkipPermissions') === true
+      if (bypass) thisCommand.setOptionValue('dangerouslySkipPermissions', false)
+      try {
+        pendingConnect = await connectRequest.prepare(bypass, getIsNonInteractiveSession())
+      } catch (error) {
+        const message = error instanceof DirectConnectError ? error.message : 'Direct Connect is unavailable in this build.'
+        return gracefulShutdown(1, 'other', { finalMessage: `Error: ${message}` })
+      }
+    }
     // Await async subprocess loads started at module evaluation (lines 12-20).
     // Nearly free — subprocesses complete during the ~135ms of imports above.
     // Must resolve before init() which triggers the first settings read
@@ -1176,7 +1206,7 @@ async function run(): Promise<CommanderCommand> {
     // until the directory has been explicitly trusted.
     let kairosEnabled = false;
     let assistantTeamContext: AppState['teamContext'];
-    if (feature('KAIROS') && (options as {
+    if (feature('KAIROS') && !pendingAssistantChat && (options as {
       assistant?: boolean;
     }).assistant && assistantModule) {
       // --assistant (Agent SDK daemon mode): force the latch before
@@ -1184,7 +1214,7 @@ async function run(): Promise<CommanderCommand> {
       // entitlement — don't make the child re-check tengu_kairos.
       assistantModule.markAssistantForced();
     }
-    if (feature('KAIROS') && assistantModule?.isAssistantMode() &&
+    if (feature('KAIROS') && !pendingAssistantChat && assistantModule?.isAssistantMode() &&
     // Spawned teammates share the leader's cwd + settings.json, so
     // isAssistantMode() is true for them too. --agent-id being set
     // means we ARE a spawned teammate (extractTeammateOptions runs
@@ -2394,20 +2424,21 @@ async function run(): Promise<CommanderCommand> {
 
       // Check for pending agent memory snapshot updates (only for --agent mode, ant-only)
       if (feature('AGENT_MEMORY_SNAPSHOT') && mainThreadAgentDefinition && isCustomAgent(mainThreadAgentDefinition) && mainThreadAgentDefinition.memory && mainThreadAgentDefinition.pendingSnapshotUpdate) {
-        const agentDef = mainThreadAgentDefinition;
-        const choice = await launchSnapshotUpdateDialog(root, {
-          agentType: agentDef.agentType,
-          scope: agentDef.memory!,
-          snapshotTimestamp: agentDef.pendingSnapshotUpdate!.snapshotTimestamp
-        });
-        if (choice === 'merge') {
-          const {
-            buildMergePrompt
-          } = await import('./components/agents/SnapshotUpdateDialog.js');
-          const mergePrompt = buildMergePrompt(agentDef.agentType, agentDef.memory!);
-          inputPrompt = inputPrompt ? `${mergePrompt}\n\n${inputPrompt}` : mergePrompt;
+        const pending = mainThreadAgentDefinition.pendingSnapshotUpdate
+        try {
+          await launchSnapshotUpdateDialog(root, {
+            agentType: mainThreadAgentDefinition.agentType,
+            scope: mainThreadAgentDefinition.memory,
+            snapshotTimestamp: pending.snapshotTimestamp,
+          }, mergePrompt => {
+            inputPrompt = inputPrompt ? `${mergePrompt}\n\n${inputPrompt}` : mergePrompt
+          })
+          if (mainThreadAgentDefinition.pendingSnapshotUpdate === pending) {
+            mainThreadAgentDefinition.pendingSnapshotUpdate = undefined
+          }
+        } catch (error) {
+          logForDebugging(`[STARTUP] Agent memory snapshot update failed: ${errorMessage(error)}`, { level: 'warn' })
         }
-        agentDef.pendingSnapshotUpdate = undefined;
       }
 
       // Skip executing /login if we just completed onboarding for it
@@ -3283,26 +3314,14 @@ async function run(): Promise<CommanderCommand> {
         logError(error);
         process.exit(1);
       }
-    } else if (feature('DIRECT_CONNECT') && _pendingConnect?.url) {
-      // `claude connect <url>` — full interactive TUI connected to a remote server
-      let directConnectConfig;
+    } else if (feature('DIRECT_CONNECT') && pendingConnect) {
+      let directConnectConfig
       try {
-        const session = await createDirectConnectSession({
-          serverUrl: _pendingConnect.url,
-          authToken: _pendingConnect.authToken,
-          cwd: getOriginalCwd(),
-          dangerouslySkipPermissions: _pendingConnect.dangerouslySkipPermissions
-        });
-        if (session.workDir) {
-          setOriginalCwd(session.workDir);
-          setCwdState(session.workDir);
-        }
-        setDirectConnectServerUrl(_pendingConnect.url);
-        directConnectConfig = session.config;
+        directConnectConfig = await openDirectSession(pendingConnect)
       } catch (err) {
-        return await exitWithError(root, err instanceof DirectConnectError ? err.message : String(err), () => gracefulShutdown(1));
+        return exitWithError(root, errorMessage(err), () => gracefulShutdown(1))
       }
-      const connectInfoMessage = createSystemMessage(`Connected to server at ${_pendingConnect.url}\nSession: ${directConnectConfig.sessionId}`, 'info');
+      const connectInfoMessage = createSystemMessage(`Connected to server at ${directConnectConfig.serverUrl}\nSession: ${directConnectConfig.sessionId}`, 'info')
       await launchRepl(root, {
         getFpsMetrics,
         stats,
@@ -3320,40 +3339,35 @@ async function run(): Promise<CommanderCommand> {
         thinkingConfig
       }, renderAndRun);
       return;
-    } else if (feature('SSH_REMOTE') && _pendingSSH?.host) {
+    } else if (feature('SSH_REMOTE') && pendingSSH) {
       // `claude ssh <host> [dir]` — probe remote, deploy binary if needed,
       // spawn ssh with unix-socket -R forward to a local auth proxy, hand
       // the REPL an SSHSession. Tools run remotely, UI renders locally.
       // `--local` skips probe/deploy/ssh and spawns the current binary
       // directly with the same env — e2e test of the proxy/auth plumbing.
-      const {
-        createSSHSession,
-        createLocalSSHSession,
-        SSHSessionError
-      } = await import('./ssh/createSSHSession.js');
-      let sshSession;
+      const { createSSHSession, createLocalSSHSession } = pendingSSH.runtime
+      const sshOptions = {
+        cwd: pendingSSH.cwd,
+        permissionMode: pendingSSH.permissionMode,
+        dangerouslySkipPermissions: pendingSSH.dangerouslySkipPermissions,
+      }
+      let sshSession: import('./hooks/useSSHSession.js').SSHSessionHandle
       try {
-        if (_pendingSSH.local) {
+        if (pendingSSH.local) {
           process.stderr.write('Starting local ssh-proxy test session...\n');
-          sshSession = createLocalSSHSession({
-            cwd: _pendingSSH.cwd,
-            permissionMode: _pendingSSH.permissionMode,
-            dangerouslySkipPermissions: _pendingSSH.dangerouslySkipPermissions
-          });
+          sshSession = createLocalSSHSession(sshOptions)
         } else {
-          process.stderr.write(`Connecting to ${_pendingSSH.host}…\n`);
+          process.stderr.write(`Connecting to ${pendingSSH.host}…\n`)
           // In-place progress: \r + EL0 (erase to end of line). Final \n on
           // success so the next message lands on a fresh line. No-op when
           // stderr isn't a TTY (piped/redirected) — \r would just emit noise.
           const isTTY = process.stderr.isTTY;
           let hadProgress = false;
           sshSession = await createSSHSession({
-            host: _pendingSSH.host,
-            cwd: _pendingSSH.cwd,
+            ...sshOptions,
+            host: pendingSSH.host,
             localVersion: MACRO.VERSION,
-            permissionMode: _pendingSSH.permissionMode,
-            dangerouslySkipPermissions: _pendingSSH.dangerouslySkipPermissions,
-            extraCliArgs: _pendingSSH.extraCliArgs
+            extraCliArgs: pendingSSH.extraCliArgs,
           }, isTTY ? {
             onProgress: msg => {
               hadProgress = true;
@@ -3364,11 +3378,11 @@ async function run(): Promise<CommanderCommand> {
         }
         setOriginalCwd(sshSession.remoteCwd);
         setCwdState(sshSession.remoteCwd);
-        setDirectConnectServerUrl(_pendingSSH.local ? 'local' : _pendingSSH.host);
+        setDirectConnectServerUrl(pendingSSH.local ? 'local' : pendingSSH.host)
       } catch (err) {
-        return await exitWithError(root, err instanceof SSHSessionError ? err.message : String(err), () => gracefulShutdown(1));
+        return exitWithError(root, errorMessage(err), () => gracefulShutdown(1))
       }
-      const sshInfoMessage = createSystemMessage(_pendingSSH.local ? `Local ssh-proxy test session\ncwd: ${sshSession.remoteCwd}\nAuth: unix socket → local proxy` : `SSH session to ${_pendingSSH.host}\nRemote cwd: ${sshSession.remoteCwd}\nAuth: unix socket -R → local proxy`, 'info');
+      const sshInfoMessage = createSystemMessage(pendingSSH.local ? `Local ssh-proxy test session\ncwd: ${sshSession.remoteCwd}\nAuth: unix socket → local proxy` : `SSH session to ${pendingSSH.host}\nRemote cwd: ${sshSession.remoteCwd}\nAuth: unix socket -R → local proxy`, 'info')
       await launchRepl(root, {
         getFpsMetrics,
         stats,
@@ -3386,35 +3400,29 @@ async function run(): Promise<CommanderCommand> {
         thinkingConfig
       }, renderAndRun);
       return;
-    } else if (feature('KAIROS') && _pendingAssistantChat && (_pendingAssistantChat.sessionId || _pendingAssistantChat.discover)) {
+    } else if (feature('KAIROS') && pendingAssistantChat) {
       // `claude assistant [sessionId]` — REPL as a pure viewer client
       // of a remote assistant session. The agentic loop runs remotely; this
       // process streams live events and POSTs messages. History is lazy-
       // loaded by useAssistantHistory on scroll-up (no blocking fetch here).
-      const {
-        discoverAssistantSessions
-      } = await import('./assistant/sessionDiscovery.js');
-      let targetSessionId = _pendingAssistantChat.sessionId;
-
-      // Discovery flow — list bridge environments, filter sessions
-      if (!targetSessionId) {
-        let sessions;
+      let targetSessionId: string
+      if ('sessionId' in pendingAssistantChat) {
+        targetSessionId = pendingAssistantChat.sessionId
+      } else {
+        let sessions: import('./assistant/viewer.js').AssistantSession[]
         try {
-          sessions = await discoverAssistantSessions();
+          sessions = await pendingAssistantChat.discover()
         } catch (e) {
-          return await exitWithError(root, `Failed to discover sessions: ${e instanceof Error ? e.message : e}`, () => gracefulShutdown(1));
+          return exitWithError(root, `Failed to discover sessions: ${errorMessage(e)}`, () => gracefulShutdown(1))
         }
         if (sessions.length === 0) {
           let installedDir: string | null;
           try {
             installedDir = await launchAssistantInstallWizard(root);
           } catch (e) {
-            return await exitWithError(root, `Assistant installation failed: ${e instanceof Error ? e.message : e}`, () => gracefulShutdown(1));
+            return exitWithError(root, `Assistant installation failed: ${errorMessage(e)}`, () => gracefulShutdown(1))
           }
-          if (installedDir === null) {
-            await gracefulShutdown(0);
-            process.exit(0);
-          }
+          if (installedDir === null) return gracefulShutdown(0)
           // The daemon needs a few seconds to spin up its worker and
           // establish a bridge session before discovery will find it.
           return await exitWithMessage(root, `Assistant installed in ${installedDir}. The daemon is starting up — run \`claude assistant\` again in a few seconds to connect.`, {
@@ -3425,14 +3433,14 @@ async function run(): Promise<CommanderCommand> {
         if (sessions.length === 1) {
           targetSessionId = sessions[0]!.id;
         } else {
-          const picked = await launchAssistantSessionChooser(root, {
-            sessions
-          });
-          if (!picked) {
-            await gracefulShutdown(0);
-            process.exit(0);
+          let picked: string | null
+          try {
+            picked = await launchAssistantSessionChooser(root, { sessions })
+          } catch (error) {
+            return exitWithError(root, errorMessage(error), () => gracefulShutdown(1))
           }
-          targetSessionId = picked;
+          if (!picked) return gracefulShutdown(0)
+          targetSessionId = picked
         }
       }
 
@@ -3442,9 +3450,9 @@ async function run(): Promise<CommanderCommand> {
         checkAndRefreshOAuthTokenIfNeeded,
         getClaudeAIOAuthTokens
       } = await import('./utils/auth.js');
-      await checkAndRefreshOAuthTokenIfNeeded();
       let apiCreds;
       try {
+        await checkAndRefreshOAuthTokenIfNeeded()
         apiCreds = await prepareApiRequest();
       } catch (e) {
         return await exitWithError(root, `Error: ${e instanceof Error ? e.message : 'Failed to authenticate'}`, () => gracefulShutdown(1));
@@ -3909,11 +3917,10 @@ async function run(): Promise<CommanderCommand> {
   // default action. The subcommand registration path was measured at ~65ms
   // on baseline — mostly the isBridgeEnabled() call (25ms settings Zod parse
   // + 40ms sync keychain subprocess), both hidden by the try/catch that
-  // always returns false before enableConfigs(). cc:// URLs are rewritten to
-  // `open` at main() line ~851 BEFORE this runs, so argv check is safe here.
+  // always returns false before enableConfigs(). A Direct Connect print
+  // request still needs the internal open command registered below.
   const isPrintMode = process.argv.includes('-p') || process.argv.includes('--print');
-  const isCcUrl = process.argv.some(a => a.startsWith('cc://') || a.startsWith('cc+unix://'));
-  if (isPrintMode && !isCcUrl) {
+  if (isPrintMode && !connectRequest) {
     profileCheckpoint('run_before_parse');
     await program.parseAsync(process.argv);
     profileCheckpoint('run_after_parse');
@@ -3999,72 +4006,13 @@ async function run(): Promise<CommanderCommand> {
       idleTimeout: string;
       maxSessions: string;
     }) => {
-      const {
-        randomBytes
-      } = await import('crypto');
-      const {
-        startServer
-      } = await import('./server/server.js');
-      const {
-        SessionManager
-      } = await import('./server/sessionManager.js');
-      const {
-        DangerousBackend
-      } = await import('./server/backends/dangerousBackend.js');
-      const {
-        printBanner
-      } = await import('./server/serverBanner.js');
-      const {
-        createServerLogger
-      } = await import('./server/serverLog.js');
-      const {
-        writeServerLock,
-        removeServerLock,
-        probeRunningServer
-      } = await import('./server/lockfile.js');
-      const existing = await probeRunningServer();
-      if (existing) {
-        process.stderr.write(`A claude server is already running (pid ${existing.pid}) at ${existing.httpUrl}\n`);
-        process.exit(1);
+      servingDirectConnect = true
+      try {
+        const { startDirectConnectServer } = await import('./server/directConnectServer.js')
+        await startDirectConnectServer(opts)
+      } catch (error) {
+        await gracefulShutdown(1, 'other', { finalMessage: `Error: ${errorMessage(error)}` })
       }
-      const authToken = opts.authToken ?? `sk-ant-cc-${randomBytes(16).toString('base64url')}`;
-      const config = {
-        port: parseInt(opts.port, 10),
-        host: opts.host,
-        authToken,
-        unix: opts.unix,
-        workspace: opts.workspace,
-        idleTimeoutMs: parseInt(opts.idleTimeout, 10),
-        maxSessions: parseInt(opts.maxSessions, 10)
-      };
-      const backend = new DangerousBackend();
-      const sessionManager = new SessionManager(backend, {
-        idleTimeoutMs: config.idleTimeoutMs,
-        maxSessions: config.maxSessions
-      });
-      const logger = createServerLogger();
-      const server = startServer(config, sessionManager, logger);
-      const actualPort = server.port ?? config.port;
-      printBanner(config, authToken, actualPort);
-      await writeServerLock({
-        pid: process.pid,
-        port: actualPort,
-        host: config.host,
-        httpUrl: config.unix ? `unix:${config.unix}` : `http://${config.host}:${actualPort}`,
-        startedAt: Date.now()
-      });
-      let shuttingDown = false;
-      const shutdown = async () => {
-        if (shuttingDown) return;
-        shuttingDown = true;
-        // Stop accepting new connections before tearing down sessions.
-        server.stop(true);
-        await sessionManager.destroyAll();
-        await removeServerLock();
-        process.exit(0);
-      };
-      process.once('SIGINT', () => void shutdown());
-      process.once('SIGTERM', () => void shutdown());
     });
   }
 
@@ -4083,44 +4031,29 @@ async function run(): Promise<CommanderCommand> {
     });
   }
 
-  // agentmates connect — subcommand only handles -p (headless) mode.
+  // agentmates open — subcommand only handles -p (headless) mode.
   // Interactive mode (without -p) is handled by early argv rewriting in main()
   // which redirects to the main command with full TUI support.
   if (feature('DIRECT_CONNECT')) {
-    program.command('open <cc-url>').description('Connect to a session server (internal — use cc:// URLs)').option('-p, --print [prompt]', 'Print mode (headless)').option('--output-format <format>', 'Output format: text, json, stream-json', 'text').action(async (ccUrl, opts) => {
-      const {
-        parseConnectUrl
-      } = await import('./server/parseConnectUrl.js');
-      const {
-        serverUrl,
-        authToken
-      } = parseConnectUrl(ccUrl);
-      let connectConfig;
-      try {
-        const session = await createDirectConnectSession({
-          serverUrl,
-          authToken,
-          cwd: getOriginalCwd(),
-          dangerouslySkipPermissions: _pendingConnect?.dangerouslySkipPermissions
-        });
-        if (session.workDir) {
-          setOriginalCwd(session.workDir);
-          setCwdState(session.workDir);
+    program.command('open <cc-url>')
+      .description('Connect to a session server (internal — use cc:// URLs)')
+      .option('-p, --print [prompt]', 'Print mode (headless)')
+      .option('--dangerously-skip-permissions', 'Bypass permission checks on the remote session')
+      .option('--output-format <format>', 'Output format: text, json, stream-json')
+      .action(async (_url, opts) => {
+        if (!pendingConnect?.runHeadless) {
+          return gracefulShutdown(1, 'other', { finalMessage: 'Error: Invalid Direct Connect URL.' })
         }
-        setDirectConnectServerUrl(serverUrl);
-        connectConfig = session.config;
-      } catch (err) {
-        // biome-ignore lint/suspicious/noConsole: intentional error output
-        console.error(err instanceof DirectConnectError ? err.message : String(err));
-        process.exit(1);
-      }
-      const {
-        runConnectHeadless
-      } = await import('./server/connectHeadless.js');
-      const prompt = typeof opts.print === 'string' ? opts.print : '';
-      const interactive = opts.print === true;
-      await runConnectHeadless(connectConfig, prompt, opts.outputFormat, interactive);
-    });
+        const { runHeadless } = pendingConnect
+        const prompt = typeof opts.print === 'string' ? opts.print : ''
+        const format = opts.outputFormat ?? program.getOptionValue('outputFormat')
+        try {
+          const config = await openDirectSession(pendingConnect)
+          await runHeadless(config, prompt, typeof format === 'string' ? format : 'text', opts.print === true)
+        } catch (error) {
+          return gracefulShutdown(1, 'other', { finalMessage: `Error: ${errorMessage(error)}` })
+        }
+      })
   }
 
   // claude auth
