@@ -107,6 +107,26 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # Keep the tag checkout intact for its original mobile fingerprint.
+          if [[ "$MOBILE_RELEASE_PLATFORM" == android ]]; then
+            [[ "$POLICY_SHA" =~ ^[0-9a-f]{40}$ ]]
+            policy_files=(
+              scripts/mobile-release.ts scripts/pr/module-graph.ts src/utils/productIdentity.generated.ts
+              mobile/src/core/androidUpdateManifest.ts mobile/src/config/productIdentity.generated.ts
+            )
+            if ! git diff --quiet "$POLICY_SHA" HEAD -- "${policy_files[@]}"; then
+              (
+                policy=$(mktemp -d "$RUNNER_TEMP/mobile-policy.XXXXXXXX")
+                trap 'rm -rf -- "$policy"' EXIT
+                git archive "$POLICY_SHA" -- "${policy_files[@]}" | tar -xf - -C "$policy"
+                cd "$policy"
+                bun --no-env-file --no-install -e '
+                  import { verifyPublishedAndroid } from "./scripts/mobile-release"
+                  await verifyPublishedAndroid()
+                '
+              )
+            fi
+          fi
           if [[ "$FREE_ONLY" == true && "$DRY_RUN" != true ]]; then
             git show "$POLICY_SHA:scripts/mobile-release-free.mjs" > "$RUNNER_TEMP/mobile-release-free.mjs"
             node "$RUNNER_TEMP/mobile-release-free.mjs"

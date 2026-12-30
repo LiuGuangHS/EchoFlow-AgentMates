@@ -8,7 +8,18 @@ import { createSandboxedTestEnvironment, removeTestSandbox } from './test-enviro
 const providerTests: Record<string, string[]> = {
   'src/server/__tests__/provider-settings-isolation.test.ts': [],
   'src/server/__tests__/provider-presets.test.ts': [],
-  'src/server/__tests__/provider-runtime-env.test.ts': [],
+  'src/server/__tests__/provider-runtime-env.test.ts': [
+    ...['PowerShell BOM', 'PowerShell UTF-16LE', 'invalid UTF-8', 'duplicate key']
+      .map(encoding => `synchronous provider readers handle ${encoding} consistently`),
+    'native model selection only accepts known model slots',
+    'native model fingerprints ignore proxy extensions and track effective overrides',
+    'clears prior account aliases from managed settings and the next runtime while preserving custom environment',
+  ].map(name => 'providerRuntimeEnv > ' + name),
+  'src/server/__tests__/provider-write-guard.test.ts': [
+    'provider write guard accepts legacy snapshots and distinguishes missing from malformed env',
+    'provider write guard preserves a post-startup unknown proxy mode',
+    'provider write guard preserves a post-startup string env',
+  ],
   'src/server/__tests__/provider-echoflow-browser-auth.test.ts': [],
   'src/server/__tests__/echoflowsihub-app-oauth.test.ts': [
     'the URL opened by Electron satisfies the dedicated app registration before token exchange',
@@ -47,7 +58,10 @@ const providerTests: Record<string, string[]> = {
   'src/services/openaiAuth/models.test.ts': [],
   'src/services/openaiAuth/storage.test.ts': [],
   'src/utils/__tests__/providerManagedEnvCompat.test.ts': [],
-  'src/utils/managedEnv.test.ts': [],
+  'src/utils/managedEnv.test.ts': ['applySafeConfigEnvironmentVariables', 'applyConfigEnvironmentVariables'].flatMap(apply => [
+    `managedEnv > loads a PowerShell managed file and rejects damaged UTF-8 in [Function: ${apply}]`,
+    `managedEnv > blocks an uncommitted provider route before applying process settings in [Function: ${apply}]`,
+  ]),
   'src/utils/model/modelContextWindows.test.ts': [],
   'src/server/__tests__/providers.test.ts': [],
   'src/server/services/providerRequestCompatibility.test.ts': [],
@@ -70,9 +84,12 @@ const providerTests: Record<string, string[]> = {
 }
 
 const chatTests: Record<string, string[]> = {
-  'scripts/pr/approval-handoff.test.ts': ['Read', 'AskUserQuestion', 'ExitPlanMode'].flatMap(tool =>
-    ['dropped', 'before receipt', 'after receipt'].map(outcome =>
-      `desktop consumes live and cold ${tool} approvals after a phone write (${outcome})`)),
+  'scripts/pr/approval-handoff.test.ts': [
+    ...['Read', 'instance-bound Read', 'AskUserQuestion', 'ExitPlanMode'].flatMap(tool =>
+      ['dropped', 'before receipt', 'after receipt'].map(outcome =>
+        `desktop consumes live and cold ${tool} approvals after a phone write (${outcome})`)),
+    'desktop consumes live and cold mode-only ExitPlanMode approvals after a phone write (after receipt)',
+  ],
   'src/server/__tests__/websocket-handler.test.ts': [],
   'src/server/__tests__/conversations.test.ts': [
     'WebSocket Chat Integration > should wait for a runtime restart queued during first-turn startup before sending that turn',
@@ -150,7 +167,9 @@ function testCases(suite: Bun.XML.Node, startedAt: number, prefix = ''): Contrac
   return cases
 }
 
-function verifyReport(path: string, files: string[], startedAt: number, required: Record<string, string[]>) {
+export type RequiredTests = Record<string, (string | { name: string; count: number })[]>
+
+function verifyReport(path: string, files: string[], startedAt: number, required: RequiredTests) {
   if (!existsSync(path)) throw new Error(`Missing contract report for ${files.join(', ')}`)
   if (statSync(path).mtimeMs < startedAt) throw new Error(`Stale contract report for ${files.join(', ')}`)
   const report = Bun.XML.parse(readFileSync(path), { compact: false })
@@ -163,10 +182,11 @@ function verifyReport(path: string, files: string[], startedAt: number, required
     if (!suite) throw new Error(`Missing contract results for ${file}`)
     const cases = testCases(suite, startedAt)
     if (!cases.some(test => !test.skipped)) throw new Error(`No passing tests for ${file}`)
-    for (const name of required[file] ?? []) {
+    for (const entry of required[file] ?? []) {
+      const { name, count } = typeof entry === 'string' ? { name: entry, count: 1 } : entry
       const matches = cases.filter(test => test.name === name)
-      if (matches.length !== 1 || matches[0].skipped) {
-        throw new Error(`Expected one passing contract test in ${file}: ${name}`)
+      if (count < 1 || matches.length !== count || matches.some(test => test.skipped)) {
+        throw new Error(`Expected ${count} passing result(s) in ${file}: ${name}`)
       }
     }
     return cases
@@ -188,7 +208,7 @@ export async function runReportedTests(
   command: string[],
   files: string[],
   runner: 'bun' | 'vitest',
-  required: Record<string, string[]> = {},
+  required: RequiredTests = {},
   environment: Record<string, string> = {},
 ) {
   for (const file of Object.keys(required)) {

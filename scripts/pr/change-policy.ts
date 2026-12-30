@@ -132,6 +132,11 @@ const mobileRuntimeInputs = new Set([
   'bun.lock',
   'desktop/sidecars/launcherRouting.ts',
   'mobile/plugins/localRuntimeArtifact.js',
+  'mobile/src/core/localRuntime.ts',
+  'bunfig.toml',
+  'tsconfig.json',
+  'stubs/ant-claude-for-chrome-mcp.ts',
+  'stubs/color-diff-napi.ts',
   mobileLauncher,
   'scripts/build-mobile-runtime.ts',
   'scripts/quality-gate/mock-llm/mobileRuntime.ts',
@@ -264,9 +269,24 @@ const persistencePrefixes = [
   'src/shared/brandCompatibility',
   'src/utils/sessionArchiveData',
   'src/utils/sessionArchiveStore',
-  'src/utils/sessionMessageInbox.ts',
+  'src/utils/cleanup.ts',
+  'src/utils/cleanup.sessionArchive.test.ts',
+  'src/utils/settings/settings.ts',
+  'src/utils/settings/__tests__/updateSettingsRawFallback.test.ts',
+  'src/utils/sessionMessageInbox.',
+  'src/utils/__tests__/sessionStorageRetention.test.ts',
   'src/utils/sessionStorage.ts',
-  'src/utils/lockfile.ts',
+  'src/utils/lockfile.',
+  'src/utils/managedEnv.',
+  'src/utils/managedEnvConstants.ts',
+  'src/utils/plugins/pluginInstallationHelpers.',
+  'src/utils/plugins/pluginLoader.',
+  'src/utils/plugins/pluginStartupCheck.',
+  'src/utils/plugins/pluginRegistry.',
+  'src/utils/plugins/cacheUtils.',
+  'src/utils/plugins/installedPluginsManager.',
+  'src/utils/plugins/marketplaceManager.',
+  'src/utils/plugins/schemas.',
   'src/utils/jsonRead.ts',
   'src/utils/statsCache',
   'src/utils/swarm/teamPlanStore',
@@ -288,13 +308,23 @@ const persistencePrefixes = [
   'src/server/index',
   'src/server/migrationRuntimeApi',
   'src/services/api/traceCapture',
+  'src/services/connectors/pluginBridge.ts',
+  'src/services/connectors/pluginBridge.compatibility.test.ts',
+  'src/services/connectors/toolPolicy.',
+  'src/services/connectors/businessApi.test.ts',
   'src/services/openaiAuth/storage',
+  'src/services/plugins/pluginOperations.',
   'src/server/api/models.ts',
   'src/server/api/sessions.ts',
   'src/server/api/remoteHost.ts',
+  'src/server/__tests__/settings.test.ts',
+  'src/server/__tests__/provider-runtime-env.test.ts',
+  'src/server/__tests__/provider-write-guard.test.ts',
+  'src/server/__tests__/remote-host-runtime.test.ts',
+  'src/server/__tests__/sessions.test.ts',
   'src/server/services/storageConsumers',
   'src/server/services/cronService.ts',
-  'src/server/services/connectorService.ts',
+  'src/server/services/connectorService.',
   'src/server/services/connectorsPersistence',
   'src/server/services/echoflowApiService',
   'src/server/services/managedSettingsService',
@@ -302,16 +332,19 @@ const persistencePrefixes = [
   'src/server/services/providerSettingsCommit.ts',
   'src/server/services/providerRuntimeEnv.ts',
   'src/server/services/recoverableJsonFile.ts',
-  'src/server/services/remoteHostSkillSync.ts',
+  'src/server/services/remoteHostSkillSync.',
+  'src/server/services/remoteHostSync.ts',
+  'src/server/services/sessionRewindService.ts',
   'src/server/services/sessionService.ts',
   'src/server/services/settingsService.ts',
-  'src/server/services/scheduledTaskFileLock.ts',
+  'src/server/services/scheduledTaskFileLock.',
   'src/server/services/scheduledTaskMigrations',
-  'src/server/services/scheduledTaskRuntime.ts',
+  'src/server/services/scheduledTaskRuntime.',
   'src/server/services/localIndex/',
   'src/server/services/teamService',
   'src/server/services/teamPlanService.ts',
   'src/server/services/teamPlanRuntime.ts',
+  'src/server/services/teamPlanRuntime.supervisor.test.ts',
   'src/server/__tests__/teams',
   'src/server/services/sessionCollaboration',
   'src/server/services/doctorService',
@@ -333,6 +366,7 @@ const persistencePrefixes = [
   'desktop/electron/services/dataMigration',
   'desktop/electron/services/echoFlowDataRoot',
   'desktop/electron/services/migrationCredentials',
+  'desktop/electron/services/appMode',
   'desktop/electron/services/idlePowerPersistence',
   'desktop/electron/services/localePreference',
   'desktop/electron/services/nativeAppearance',
@@ -368,6 +402,14 @@ const persistencePrefixes = [
   'scripts/pr/contract-tests.ts',
   'scripts/quality-gate/persistence-upgrade',
 ]
+
+// The bootstrap owns the single-writer decision. Its tests import the whole
+// renderer, including styles, so these files select on a direct change only.
+const workspacePersistenceInputs = new Set([
+  'desktop/src/main.tsx',
+  'desktop/src/lib/workspace/persistence.test.ts',
+  'desktop/src/lib/workspace/persistenceBridge.test.ts',
+])
 
 const rootTestInputs = new Set(['package.json', 'bun.lock', 'bunfig.toml', 'preload.ts', 'test-preload.ts', 'tsconfig.json'])
 const rootSupportPrefixes = ['runtime/', 'tests/', 'stubs/', 'fixtures/', 'patches/']
@@ -652,7 +694,7 @@ export function evaluateChangePolicy(
   ))
   // Installer hooks run before the app can open a legacy profile. The TS graph
   // cannot follow NSIS includes or PowerShell invocations.
-  const touchesPersistence = selectionFiles.some((file) => (
+  const touchesPersistence = files.some(file => workspacePersistenceInputs.has(file)) || selectionFiles.some((file) => (
     startsWithAny(file, persistencePrefixes) ||
     windowsInstallerInputs.has(file) ||
     (file.startsWith('desktop/build/') && /\.(?:nsh|nsi|ps1)$/i.test(file))

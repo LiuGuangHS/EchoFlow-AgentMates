@@ -2,7 +2,18 @@ import { expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { lanesForMode } from '../quality-gate/modes'
 import { evaluateChangePolicy } from './change-policy'
-import { localCheckCommands } from './local-checks'
+import { localChangePlan, localCheckCommands } from './local-checks'
+
+test('explicit local paths route a deleted test without accepting it as a regression', async () => {
+  const service = 'src/server/services/sessionService.ts'
+  const deleted = 'src/server/__tests__/provider-retired.test.ts'
+  const actual = 'src/server/services/sessionService.archivePagination.test.ts'
+  const missing = await localChangePlan([service, deleted], [], false)
+  expect(missing.selectedBy.providerContract).toBe('path')
+  expect(missing.result.requiredApprovalLabels).toContain('allow-missing-tests')
+  const present = await localChangePlan([service, deleted, actual], [], false)
+  expect(present.result.requiredApprovalLabels).not.toContain('allow-missing-tests')
+})
 
 test('local argv mapping covers every impact-required PR command, without unconditional governance lanes', () => {
   const { checks } = evaluateChangePolicy([

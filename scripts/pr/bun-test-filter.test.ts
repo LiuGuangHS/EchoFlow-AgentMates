@@ -127,6 +127,171 @@ test.each([
   })).toBe(true)
 })
 
+test.each([
+  ['src/utils/managedEnv.test.ts', 'blocks an uncommitted provider route', 2],
+  ['src/utils/managedEnv.test.ts', 'rejects damaged UTF-8', 2],
+  ['src/utils/settings/__tests__/updateSettingsRawFallback.test.ts', 'CLI settings writeback', 10],
+  ['src/utils/settings/__tests__/updateSettingsRawFallback.test.ts', 'never poisons parses', 1],
+  ['src/services/storageMigration.test.ts', 'precise storage metadata', 4],
+  ['src/utils/storageMigrationMetadata.test.ts', 'relocation records', 2],
+  ['src/utils/storageRelocations.test.ts', 'relocation readers', 1],
+  ['src/utils/sessionArchiveStore.test.ts', 'archive protection', 7],
+  ['src/utils/cleanup.sessionArchive.test.ts', 'retention rechecks the', 8],
+  ['src/utils/lockfile.test.ts', 'delayed mkdir acknowledgement', 1],
+  ['src/utils/lockfile.test.ts', 'exit before claim', 2],
+  ['src/utils/__tests__/sessionStorageRetention.test.ts', 'refuses a delivery receipt', 2],
+  ['src/utils/sessionMessageInbox.test.ts', 'outside the resumed context window', 1],
+  ['src/server/services/teamPlanRuntime.supervisor.test.ts', 'detached workers keep unread mail', 1],
+  ['src/server/services/connectorsPersistence.test.ts', 'connector ownership is rechecked', 1],
+  ['src/server/services/voice/vocabulary/store.test.ts', 'future version installed', 1],
+  ['src/server/services/localIndex/database.test.ts', 'frozen real v', 3],
+  ['src/server/__tests__/settings.test.ts', 'provider selected by the caller', 4],
+  ['src/server/__tests__/settings.test.ts', 'provider change between catalog', 2],
+  ['src/server/__tests__/settings.test.ts', 'obsolete automatic fallback', 1],
+  ['src/server/__tests__/settings.test.ts', 'rechecks the index before publishing', 2],
+  ['src/server/__tests__/settings.test.ts', 'confirms publication despite', 3],
+  ['src/server/services/scheduledTaskFileLock.test.ts', 'lease replaced before the first renewal', 1],
+  ['src/server/services/scheduledTaskFileLock.test.ts', 'rename retry rechecks', 3],
+  ['src/server/services/scheduledTaskFileLock.test.ts', 'precise task extensions', 2],
+  ['src/server/__tests__/persistence-upgrade.test.ts', 'PowerShell UTF-16LE', 3],
+  ['src/server/__tests__/persistence-upgrade.test.ts', 'precise JSON', 3],
+  ['src/server/__tests__/persistence-upgrade.test.ts', 'precise provider', 1],
+  ['src/server/__tests__/persistence-upgrade.test.ts', 'duplicate key cannot', 3],
+  ['src/server/__tests__/persistence-upgrade.test.ts', 'rounded schema', 1],
+  ['src/server/__tests__/persistence-upgrade.test.ts', 'duplicate recovery', 1],
+  ['src/server/__tests__/persistence-upgrade.test.ts', 'rename recovers a coherent provider choice', 3],
+  ['src/server/__tests__/provider-runtime-env.test.ts', 'synchronous provider readers', 4],
+  ['src/server/__tests__/provider-runtime-env.test.ts', 'clears prior account aliases', 1],
+  ['src/server/__tests__/provider-write-guard.test.ts', 'provider write guard', 3],
+  ['src/services/connectors/pluginBridge.compatibility.test.ts', 'preserves concurrent plugin choices and defaults', 4],
+  ['src/services/plugins/pluginOperations.test.ts', 'preserves concurrent plugin choices', 4],
+  ['src/utils/plugins/pluginInstallationHelpers.compatibility.test.ts', 'install preserves concurrent choices', 2],
+  ['src/utils/plugins/pluginInstallationHelpers.compatibility.test.ts', 'cache publication', 8],
+  ['src/utils/plugins/pluginInstallationHelpers.compatibility.test.ts', 'selected install', 4],
+  ['src/services/plugins/pluginOperations.test.ts', 'plugin update', 5],
+  ['src/services/connectors/pluginBridge.compatibility.test.ts', 'startup sync', 10],
+  ['src/services/connectors/pluginBridge.compatibility.test.ts', 'connector replacement', 4],
+  ['src/services/connectors/pluginBridge.compatibility.test.ts', 'ZIP replacement', 3],
+  ['src/services/connectors/pluginBridge.compatibility.test.ts', 'cache-only startup', 2],
+  ['src/utils/plugins/installedPluginsManager.test.ts', 'only legacy registry has', 4],
+  ['src/utils/plugins/installedPluginsManager.test.ts', 'preserves flat V1 contents', 2],
+  ['src/utils/plugins/installedPluginsManager.test.ts', 'promotes a BOM legacy V2', 1],
+  ['src/utils/plugins/marketplaceManager.test.ts', 'a newer marketplace choice', 1],
+  ['src/utils/plugins/marketplaceManager.test.ts', 'toggling marketplace updates', 1],
+  ['src/utils/plugins/marketplaceManager.test.ts', 'marketplace intent', 6],
+  ['src/utils/plugins/marketplaceManager.test.ts', 'marketplace removal', 8],
+  ['src/utils/plugins/marketplaceManager.test.ts', 'inline marketplace publication', 3],
+  ['src/utils/plugins/marketplaceManager.test.ts', 'standalone marketplace', 4],
+  ['src/services/connectors/businessApi.test.ts', 'connector permissions honor a BOM', 1],
+  ['src/server/services/connectorService.custom.test.ts', 'persists tool policy across restart', 1],
+  ['src/utils/echoFlowConfigRoot.binding.test.ts', 'app.json', 9],
+  ['src/server/services/sessionCollaborationService.test.ts', 'restart pauses unknown admissions', 1],
+  ['src/server/services/sessionCollaborationService.test.ts', 'unknown delivery stays accepted', 1],
+  ['src/server/__tests__/sessions.test.ts', 'blocks a stale clear', 2],
+  ['src/server/__tests__/sessions.test.ts', 'lifetime when another service deletes the session', 2],
+  ['src/server/__tests__/sessions.test.ts', 'between clear admission and the archive lock', 1],
+  ['src/server/__tests__/sessions.test.ts', 'rejects a clear when delayed metadata reads', 1],
+  ['src/server/__tests__/sessions.test.ts', 'rejects a staged rewind', 3],
+  ['src/server/__tests__/sessions.test.ts', 'rewind keeps a committed trim', 1],
+  ['src/server/__tests__/sessions.test.ts', 'when the transcript changes during file restore', 2],
+  ['src/services/api/traceCapture.storage.test.ts', 'share the managed settings lease', 1],
+  ['src/services/storageStartup.inProcess.test.ts', 'retries provider recovery', process.platform === 'linux' ? 1 : 0],
+] as const)('requires the selected JUnit cases for %s: %s', (file, fragment, expected) => {
+  const selected = checks.filter(check => check.command.includes('./' + file))
+  expect(selected).toHaveLength(expected ? 1 : 0)
+  if (!expected) return
+  const { command, required } = selected[0]!
+  const index = command.indexOf('--test-name-pattern')
+  const filter = index < 0 ? null : new RegExp(command[index + 1]!)
+  let count = 0
+  for (const entry of required?.[file] ?? []) {
+    const name = typeof entry === 'string' ? entry : entry.name
+    if (filter) expect(name).toMatch(filter)
+    if (name.includes(fragment)) count += typeof entry === 'string' ? 1 : entry.count
+  }
+  expect(count).toBe(expected)
+})
+
+test.each([
+  ['src/lib/workspace/persistence.test.ts', 'bridge > isolates review source extensions by tab and exact turn when storage changes before flush'],
+  ['src/lib/workspace/persistenceBridge.test.ts', 'workspace writer lifecycle > leaves an uncertain workspace copy untouched on pagehide'],
+  ['src/lib/workspace/persistenceBridge.test.ts', 'workspace writer lifecycle > checks the global schema again when another window upgrades before flush'],
+])('requires the desktop workspace JUnit result for %s: %s', (file, name) => {
+  const selected = checks.filter(check => check.cwd === 'desktop' && check.command.includes(file))
+  expect(selected).toHaveLength(1)
+  expect(selected[0]!.required?.[file]).toContain(name)
+})
+
+test('plugin toggles and stale clears match Bun parameterized JUnit names', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'persistence-matrix-'))
+  const plugins = 'src/services/plugins/pluginOperations.test.ts'
+  const sessions = 'src/server/__tests__/sessions.test.ts'
+  try {
+    mkdirSync(join(root, 'src/services/plugins'), { recursive: true })
+    mkdirSync(join(root, 'src/server/__tests__'), { recursive: true })
+    writeFileSync(join(root, sessions), `
+      import { describe, test } from 'bun:test'
+      describe('SessionService', () => {
+        test.each([0, 365])('blocks a stale clear after explicit deletion, retention=%i', () => {})
+      })
+    `)
+    const clears = checks.flatMap(check => check.required?.[sessions] ?? [])
+      .filter(entry => typeof entry === 'string' && entry.includes('blocks a stale clear'))
+    const check = {
+      title: 'plugin and session parameterized regressions',
+      command: ['bun', 'test', '--isolate', './' + plugins, './' + sessions],
+      required: { [sessions]: clears, [plugins]: checks.flatMap(item => item.required?.[plugins] ?? []) },
+    }
+    for (const includeProject of [false, true]) {
+      writeFileSync(join(root, plugins), `
+        import { describe, test } from 'bun:test'
+        describe('shared plugin operations', () => {
+          test('uninstall preserves concurrent plugin choices while loading the disabled connector', () => {})
+          test.each(['removed', 'replaced'])('plugin update rejects a %s installation after staging', () => {})
+          test('plugin update repairs a missing versioned cache before claiming success', () => {})
+          test.each(['empty', 'marker'])('plugin update retains commit metadata after repairing an incomplete cache (%s)', () => {})
+          const id = 'office-feishu@echoflow-connectors'
+          const rows = [{ id, scope: 'user' }, { id: 'fixture@builtin', scope: 'user' }]
+          if (${includeProject}) rows.push({ id, scope: 'project' })
+          test.each(rows)('$scope toggle of $id preserves concurrent plugin choices', () => {})
+        })
+      `)
+      if (includeProject) expect(await runCheck(check, root)).toBe(0)
+      else await expect(runCheck(check, root)).rejects.toThrow('toggle of')
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('a boolean model matrix requires both same-name Bun JUnit results and rejects extra or skipped rows', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'model-gate-'))
+  const file = 'settings.test.ts'
+  const name = 'publishes after checking (custom=%s)'
+  const check = {
+    title: 'model selection',
+    command: ['bun', 'test', './' + file],
+    required: { [file]: [{ name: 'Models API > ' + name, count: 2 }] },
+  }
+  try {
+    for (const rows of [[false], [true, false, true], [false, null], [false, true]]) {
+      writeFileSync(join(root, file), `
+        import { describe, test } from 'bun:test'
+        describe('Models API', () => {
+          test('neighbor', () => {})
+          for (const value of ${JSON.stringify(rows)}) {
+            test.skipIf(value === null)(${JSON.stringify(name)}, () => {})
+          }
+        })
+      `)
+      if (rows.length === 2 && rows[1] === true) expect(await runCheck(check, root)).toBe(0)
+      else await expect(runCheck(check, root)).rejects.toThrow(name)
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('the persistence gate runs the frozen real v1 through v3 databases alongside later fixtures', async () => {
   const root = mkdtempSync(join(tmpdir(), 'index-gate-'))
   const check = checks.find(item => item.title.startsWith('Local index schema'))!
@@ -134,15 +299,24 @@ test('the persistence gate runs the frozen real v1 through v3 databases alongsid
   try {
     mkdirSync(dir, { recursive: true })
     writeFileSync(join(dir, 'coordinator.test.ts'), "import { test } from 'bun:test'\ntest('rebuilds v10 family claims', () => {})")
-    writeFileSync(join(dir, 'database.test.ts'), `
-      import { test } from 'bun:test'
-      import { appendFileSync } from 'node:fs'
-      for (const name of ['frozen real v1', 'frozen real v2', 'frozen real v3', 'frozen v4']) {
-        test(name, () => appendFileSync('executed', name + '\\n'))
-      }
-    `)
-    expect(await runCheck(check, root)).toBe(0)
-    expect(await Bun.file(join(root, 'executed')).text()).toBe('frozen real v1\nfrozen real v2\nfrozen real v3\nfrozen v4\n')
+    for (const state of ['missing', 'skipped', 'passing']) {
+      writeFileSync(join(dir, 'database.test.ts'), `
+        import { describe, test } from 'bun:test'
+        import { appendFileSync } from 'node:fs'
+        describe('local index database', () => {
+          const record = version => appendFileSync('${state}', version + '\\n')
+          if ('${state}' !== 'missing') {
+            test.skipIf('${state}' === 'skipped')('upgrades a frozen real v1 database to current without replaying v1 or losing rows', () => record(1))
+          }
+          test('upgrades a frozen real v2 database to current without losing session or locator rows', () => record(2))
+          test('upgrades a frozen real v3 database to current, keeping activity rows', () => record(3))
+          test('upgrades a frozen v4 cache additively and preserves its existing rows', () => record(4))
+        })
+      `)
+      if (state === 'passing') expect(await runCheck(check, root)).toBe(0)
+      else await expect(runCheck(check, root)).rejects.toThrow('frozen real v1')
+      expect(await Bun.file(join(root, state)).text()).toBe(state === 'passing' ? '1\n2\n3\n4\n' : '2\n3\n4\n')
+    }
   } finally {
     rmSync(root, { recursive: true, force: true })
   }

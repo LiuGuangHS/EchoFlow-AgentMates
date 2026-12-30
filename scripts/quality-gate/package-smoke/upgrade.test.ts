@@ -121,8 +121,10 @@ test('0.8.1 freezes the current 0.8.0 installers, not the pre-repair backups or 
   expect(frozen.assets).toEqual(repaired.assets)
   for (const [platform, arch, suffix] of installers) {
     const previous = 'EchoFlow-AgentMates-0.8.0-' + suffix
+    const sha256 = expected.get(previous)
+    if (sha256 === undefined) throw new Error(`Missing expected digest for ${previous}`)
     expect(selectUpgradePackages([frozen], '0.8.1', platform, arch)).toEqual({
-      previous, previousVersion: '0.8.0', candidate: 'EchoFlow-AgentMates-0.8.1-' + suffix, sha256: expected.get(previous),
+      previous, previousVersion: '0.8.0', candidate: 'EchoFlow-AgentMates-0.8.1-' + suffix, sha256,
     })
   }
   expect(() => freeze(repaired.assets.filter(file => !file.name.endsWith('win-arm64.exe')))).toThrow('win-arm64.exe')

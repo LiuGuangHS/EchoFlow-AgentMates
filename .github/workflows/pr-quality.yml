@@ -685,6 +685,7 @@ jobs:
           COVERAGE_CHECKS: ${{ needs.scope-plan.outputs.coverage_checks }}
           DESKTOP_CHECKS: ${{ needs.scope-plan.outputs.desktop_checks }}
           MOBILE_CHECKS: ${{ needs.scope-plan.outputs.mobile_checks }}
+          MOBILE_RUNTIME_SMOKE: ${{ needs.scope-plan.outputs.mobile_runtime_smoke }}
           SERVER_CHECKS: ${{ needs.scope-plan.outputs.server_checks }}
           SKILL_TESTS: ${{ needs.scope-plan.outputs.skill_tests }}
           PROVIDER_CONTRACT_CHECKS: ${{ needs.scope-plan.outputs.provider_contract_checks }}
@@ -740,6 +741,11 @@ jobs:
           require_flag "POLICY_CHECKS" "$POLICY_CHECKS" || failures=$((failures + 1))
           require_flag "LOCAL_INDEX_CHECKS" "$LOCAL_INDEX_CHECKS" || failures=$((failures + 1))
           require_flag "COVERAGE_CHECKS" "$COVERAGE_CHECKS" || failures=$((failures + 1))
+          require_flag "MOBILE_RUNTIME_SMOKE" "$MOBILE_RUNTIME_SMOKE" || failures=$((failures + 1))
+          if [ "$MOBILE_RUNTIME_SMOKE" = "true" ] && [ "$MOBILE_CHECKS" != "true" ]; then
+            echo "::error::Mobile runtime smoke requires mobile-checks"
+            failures=$((failures + 1))
+          fi
           require_selected "desktop-checks" "$DESKTOP_CHECKS" "${{ needs.desktop-checks.result }}"
           require_selected "mobile-checks" "$MOBILE_CHECKS" "${{ needs.mobile-checks.result }}"
           require_selected "server-checks" "$SERVER_CHECKS" "${{ needs.server-checks.result }}"

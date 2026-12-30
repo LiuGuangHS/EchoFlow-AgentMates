@@ -350,7 +350,7 @@ function androidStageFixture() {
     if (args.join(' ') === 'api --paginate --slurp repos/fixture/repo/releases?per_page=100') console.log(process.env.HISTORY)
     else if (args.join(' ') === 'api repos/fixture/repo/git/ref/tags/v0.8.0') console.log(process.env.PREVIOUS_REF)
     else if (args.join(' ') === 'api -H Accept: application/octet-stream repos/fixture/repo/releases/assets/41') writeSync(1, process.env.MANIFEST)
-    else if (args.join(' ') === 'api repos/fixture/repo/releases/tags/v0.8.1' && process.env.TARGET) console.log(process.env.TARGET)
+    else if (args.join(' ') === 'api repos/fixture/repo/releases/tags/' + process.env.MOBILE_RELEASE_TAG && process.env.TARGET) console.log(process.env.TARGET)
     else if (process.env.TARGET && args.join(' ') === 'release upload v0.8.1 ' + process.env.RUNNER_TEMP + '/mobile-release-android/mobile-release-android.json --repo fixture/repo') process.exit(0)
     else throw new Error('Unexpected GitHub operation')
   `)
@@ -428,7 +428,7 @@ function androidStageFixture() {
     if (url !== '${finished.artifacts.buildUrl}') throw new Error('Unexpected URL')
     return new Response(process.env.APK_BYTES)
   }`)
-  const run = (overrides: Record<string, string> = {}, args = ['--stage-android']) => {
+  const run = (overrides: NodeJS.ProcessEnv = {}, args = ['--stage-android']) => {
     writeFileSync(join(root, 'calls'), '')
     const result = Bun.spawnSync([process.execPath, '--no-env-file', '--no-install', '--preload', './mock-fetch.ts', 'scripts/mobile-release.ts', ...args], {
       cwd: root, env: {
@@ -444,7 +444,7 @@ function androidStageFixture() {
     })
     return { code: result.exitCode, error: result.stderr.toString(), calls: readFileSync(join(root, 'calls'), 'utf8').trim().split('\n').filter(Boolean) }
   }
-  return { root, run, runner, output, tag, version, head, releaseFingerprint, previous, frozen, release, finished, easConfig, easPath }
+  return { root, env, run, runner, output, tag, version, head, releaseFingerprint, previous, frozen, release, finished, easConfig, easPath }
 }
 
 test('stage-android prepares exactly the paired APK, delivery and run receipt from public history', () => {
@@ -717,6 +717,78 @@ test('stage-android later attempts only reuse an exact finished build and bind t
   expect(readFileSync(easPath, 'utf8')).toBe(easConfig)
 })
 
+function oldTagWorkflowFixture() {
+  const { root, env, runner, release, previous } = androidStageFixture()
+  const workflow = parse(readFileSync('.github/workflows/release-mobile.yml', 'utf8'))
+  const step = workflow.jobs.deliver.steps.at(-1)
+  expect(step.env.POLICY_SHA).toBe('${{ github.workflow_sha }}')
+  // The tag checkout and the workflow revision deliberately have different planners.
+  writeFileSync(join(root, 'bin/git'), `#!/usr/bin/env bash
+    set -euo pipefail
+    if [[ "$1" == diff && "$2" == --quiet && "$3" == "$POLICY_SHA" && "$4" == HEAD ]]; then exit 1; fi
+    [[ "$1" == archive && "$2" == "$POLICY_SHA" && "$3" == -- ]]
+    shift 3
+    exec tar -C "$POLICY_ROOT" -cf - -- "$@"
+  `, { mode: 0o755 })
+  // v0.8.0 checks the recorded inputs and APK name, but not the APK digest.
+  writeFileSync(join(root, 'scripts/mobile-release.ts'), `
+    const [release] = JSON.parse(process.env.HISTORY).flat()
+    if (release.assets.some(asset => asset.name === 'mobile-release-android.json')) {
+      const record = JSON.parse(process.env.MANIFEST)
+      if (record.commit !== '${previous.commit}' || record.fingerprint !== '${previous.fingerprint}' ||
+        !release.assets.some(asset => asset.name === record.asset)) throw new Error('Unexpected tag inputs')
+    }
+    console.log('tag planner', JSON.stringify(process.argv.slice(2)))
+  `)
+  const run = (assets: object[], listed = assets, overrides: Record<string, string> = {}) => {
+    const result = Bun.spawnSync(['bash', '-euo', 'pipefail', '-c', step.run], {
+      cwd: root, env: {
+        ...env, RUNNER_TEMP: runner, POLICY_ROOT: process.cwd(), POLICY_SHA: 'e'.repeat(40),
+        MOBILE_RELEASE_TAG: release.tag_name, MOBILE_RELEASE_PLATFORM: 'android', FREE_ONLY: 'false', DRY_RUN: 'false',
+        TARGET: JSON.stringify({ ...release, assets }), HISTORY: JSON.stringify([[{ ...release, assets: listed }]]),
+        MANIFEST: JSON.stringify(previous) + '\n', ...overrides,
+      },
+    })
+    expect(readdirSync(runner)).toEqual([])
+    return { code: result.exitCode, output: result.stdout.toString().trim(), error: result.stderr.toString() }
+  }
+  return { run, assets: release.assets }
+}
+
+test('old tag workflow blocks a same-name replacement before the Android tag planner', () => {
+  const { run, assets } = oldTagWorkflowFixture()
+  const replaced = assets.map(asset => asset.id === 42 ? { ...asset, digest: 'sha256:' + hash('replacement') } : asset)
+  for (const result of [run(replaced), run(assets, replaced, { DRY_RUN: 'true' })]) {
+    expect(result.code, result.output).toBe(1)
+    expect(result.error).toContain('does not match the expected digest or size')
+    expect(result.output).not.toContain('tag planner')
+  }
+})
+
+test('old tag workflow keeps the original planner for verified Android, first delivery and iOS', () => {
+  const { run, assets } = oldTagWorkflowFixture()
+  const verified = run(assets, assets, { DRY_RUN: 'true' })
+  expect(verified.code, verified.error).toBe(0)
+  expect(verified.output).toBe('tag planner ["--dry-run"]')
+  for (const result of [run([]), run([], [], { MOBILE_RELEASE_PLATFORM: 'ios', POLICY_SHA: '' })]) {
+    expect(result.code, result.error).toBe(0)
+    expect(result.output).toBe('tag planner []')
+  }
+})
+
+test('old tag workflow cannot start the tag planner with an incomplete or conflicting APK upload', () => {
+  const { run, assets } = oldTagWorkflowFixture()
+  const apk = assets.find(item => item.id === 42)!
+  const partial = run([apk])
+  expect(partial.code, partial.error).toBe(0)
+  expect(partial.output).toBe('tag planner []')
+  for (const listed of [[], [{ ...apk, id: 99 }], [{ ...apk, state: 'starter' }], [apk, apk]]) {
+    const result = run([apk], listed)
+    expect(result.code, result.output).toBe(1)
+    expect(result.output).not.toContain('tag planner')
+  }
+})
+
 function androidRetryFixture(legacy = false) {
   const { run, tag, version, head, releaseFingerprint, finished, previous, release } = androidStageFixture()
   const asset = legacy ? `echoflow-code-mobile-${version}-${buildId}.apk` : `${PRODUCT_IDENTITY.mobileArtifactPrefix}-${version}-${buildId}.apk`
@@ -765,7 +837,7 @@ test.each(['apk', 'manifest'])('ordinary Android retry rejects an invalid publis
 test('ordinary Android retry fails closed when the tag and history disagree about the APK', () => {
   const { retry, manifest, apk } = androidRetryFixture()
   const changed = { ...apk, digest: 'sha256:' + hash('replaced') }
-  for (const [target, listed] of [[apk, changed], [changed, apk]] as const) {
+  for (const [target, listed] of [[apk, changed], [changed, apk], [apk, { ...apk, id: 57 }]] as const) {
     const result = retry([manifest, target], [manifest, listed])
     expect(result.calls.every(call => call.startsWith('gh api '))).toBe(true)
     expect(result.code).toBe(1)

@@ -113,6 +113,27 @@ describe('quality CI dependency preparation', () => {
     requirePreparation(steps, 'bun run check:adapters', ['.', 'adapters'])
   })
 
+  test('the mobile runtime smoke reuses frozen dependencies and only adds adapters on selected PRs', () => {
+    const command = 'bun --no-env-file --no-install scripts/quality-gate/mock-llm/mobileRuntimeSmoke.ts'
+    const pr = workflow('pr-quality').jobs['mobile-checks'].steps
+    const mobile = pr.findIndex(step => step.run === 'bun run check:mobile')
+    expect(mobile).toBeGreaterThanOrEqual(0)
+    expect(pr[mobile].if).toBeUndefined()
+    expect(pr[mobile]['continue-on-error']).toBeUndefined()
+    const smoke = requirePreparation(pr, command, ['.', 'mobile'])
+    const adapters = pr.filter(step => frozenInstall(step) && step['working-directory'] === 'adapters')
+    expect(adapters).toHaveLength(1)
+    expect(pr.indexOf(adapters[0])).toBeGreaterThan(mobile)
+    expect(pr.indexOf(adapters[0])).toBeLessThan(smoke)
+    expect(adapters[0].if).toBe("needs.scope-plan.outputs.mobile_runtime_smoke != 'false'")
+    expect(adapters[0]['continue-on-error']).toBeUndefined()
+    expect(pr[smoke].if).toBe(adapters[0].if)
+
+    const full = workflow('nightly-quality').jobs['full-deterministic'].steps
+    requirePreparation(full, command, ['.', 'mobile', 'adapters'])
+    expect(full.filter(step => frozenInstall(step) && step['working-directory'] === 'adapters')).toHaveLength(1)
+  })
+
   test('nightly npm downloads cover both installed npm lockfiles', () => {
     const steps = workflow('nightly-quality').jobs['full-deterministic'].steps
     const node = steps.findIndex(step => step.uses === 'actions/setup-node@v5')

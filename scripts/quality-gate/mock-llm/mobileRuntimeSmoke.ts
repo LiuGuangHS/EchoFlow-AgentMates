@@ -146,6 +146,19 @@ async function continueConversation(client: ApiClient, credential: string, sessi
     const afterReply = await loadDashboardSnapshot(client, new AbortController().signal)
     assert.equal(afterReply.activity.find(item => item.id === sessionId)?.terminalOutcome, 'completed')
     console.log('PASS resumed chat: user text, provider switch and streamed response')
+    // The edit action previews and rewinds while the CLI that answered is still alive.
+    const before = await client.history(sessionId)
+    const target = before.messages.findLast(item => item.type === 'user')
+    assert.ok(target)
+    const path = '/api/sessions/' + sessionId + '/rewind'
+    const selector = { targetUserMessageId: target.id, expectedContent: prompt, mode: 'conversation' }
+    const { previewToken } = await client.post<{ previewToken: string }>(path, { ...selector, dryRun: true })
+    assert.ok(previewToken)
+    await client.post(path, { ...selector, previewToken })
+    const after = await client.history(sessionId)
+    assert.deepEqual(after.messages.map(item => item.id), before.messages.slice(0, before.messages.indexOf(target)).map(item => item.id))
+    assert.equal(received, 1)
+    console.log('PASS phone edit: rewind a live CLI using its original preview and preserve earlier messages')
     const created = await runPhoneSchedule(client, providerId)
     assert.notEqual(created, sessionId)
     await runPhoneSchedule(client, providerId, created)

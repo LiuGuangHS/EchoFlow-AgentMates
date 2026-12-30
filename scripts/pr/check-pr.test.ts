@@ -157,6 +157,18 @@ process.exit(process.env.FIXTURE_FAIL === command ? Number(process.env.FIXTURE_E
     expect(overridden.stdout).toContain('Agent/model runtime path changed')
   })
 
+  test('impact reports the hosted mobile runtime smoke only for selected inputs', async () => {
+    for (const file of ['mobile/plugins/localRuntimeArtifact.js', 'mobile/src/app/index.tsx']) {
+      const report = await run(impactReport, ['--files', file, '--no-dependency-graph'])
+      expect(report.code, report.stderr).toBe(0)
+      const [local, notes] = report.stdout.split('## Risk notes')
+      expect(local).toContain('- `bun run check:mobile`')
+      expect(local).not.toContain('mobileRuntimeSmoke.ts')
+      expect(notes.includes('Linux x64 runtime smoke')).toBe(file === 'mobile/plugins/localRuntimeArtifact.js')
+    }
+    expect(calls()).toEqual([])
+  })
+
   test('expands importer surfaces without treating importers as changed files or approvals', async () => {
     write('desktop/src/shared.ts', 'export const value = 1\n')
     write('desktop/src/shared.test.ts', '// diff test signal\n')

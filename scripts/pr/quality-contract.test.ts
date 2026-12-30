@@ -31,7 +31,7 @@ test('ExitPlanMode changes select the cross-device approval contract with all th
     expect(selectedBy.chatContract, file).toBe('path')
     expect(localCheckCommands(result.checks), file).toContainEqual(['bun', 'run', 'check:chat-contract'])
   }
-  for (const tool of ['Read', 'AskUserQuestion', 'ExitPlanMode']) {
+  for (const tool of ['Read', 'instance-bound Read', 'AskUserQuestion', 'ExitPlanMode']) {
     for (const outcome of ['dropped', 'before receipt', 'after receipt']) {
       expect(contractSuites.chat[approvalFile]).toContain(
         `desktop consumes live and cold ${tool} approvals after a phone write (${outcome})`,
@@ -49,13 +49,17 @@ test('the ExitPlanMode approval screens select the handoff through their importe
   }
 })
 
-test.each(['dropped', 'before receipt', 'after receipt'])(
-  'passing neighbors cannot cover an unexecuted ExitPlanMode handoff (%s)', async outcome => {
+test.each([
+  ...['dropped', 'before receipt', 'after receipt'].map(outcome => ['ExitPlanMode', outcome]),
+  ['mode-only ExitPlanMode', 'after receipt'],
+  ['instance-bound Read', 'after receipt'],
+])(
+  'passing neighbors cannot cover an unexecuted %s handoff (%s)', async (tool, outcome) => {
     const root = mkdtempSync(join(tmpdir(), 'plan-handoff-'))
     try {
       const path = join(root, approvalFile)
       mkdirSync(dirname(path), { recursive: true })
-      const required = `desktop consumes live and cold ExitPlanMode approvals after a phone write (${outcome})`
+      const required = `desktop consumes live and cold ${tool} approvals after a phone write (${outcome})`
       const neighbors = contractSuites.chat[approvalFile].filter(name => name !== required)
       for (const missing of ['', `test.skip(${JSON.stringify(required)}, () => {})`]) {
         writeFileSync(path, `
@@ -113,6 +117,27 @@ test('specialist contracts reject missing or duplicate suites before running nei
   }
 })
 
+test.each([
+  ['src/server/__tests__/provider-write-guard.test.ts', 'provider write guard preserves a post-startup string env'],
+  ['src/server/__tests__/provider-runtime-env.test.ts', 'providerRuntimeEnv > clears prior account aliases from managed settings and the next runtime while preserving custom environment'],
+])('provider settings require the named write protection in %s', async (file, required) => {
+  const root = mkdtempSync(join(tmpdir(), 'provider-write-contract-'))
+  try {
+    const path = join(root, file)
+    mkdirSync(dirname(path), { recursive: true })
+    const neighbors = (contractSuites.provider[file] ?? []).filter(name => name !== required)
+    writeFileSync(path, `
+      import { test } from 'bun:test'
+      test('ordinary', () => {})
+      for (const name of ${JSON.stringify(neighbors)}) test(name, () => {})
+      test.skip(${JSON.stringify(required)}, () => {})
+    `)
+    await expect(runContractTests(root, [file], 'bun')).rejects.toThrow(`${file}: ${required}`)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('a passing neighbor cannot cover missing or skipped SiHub behaviors', async () => {
   const root = mkdtempSync(join(tmpdir(), 'provider-contract-'))
   try {
@@ -160,12 +185,14 @@ test('chat contracts require fresh results for every file and the first turn', (
     const handoff = `
       import { expect, test } from 'bun:test'
       import { resolve } from 'node:path'
-      for (const tool of ['Read', 'AskUserQuestion', 'ExitPlanMode']) {
+      for (const tool of ['Read', 'instance-bound Read', 'AskUserQuestion', 'ExitPlanMode']) {
         test.each(['dropped', 'before receipt', 'after receipt'])(
           'desktop consumes live and cold ' + tool + ' approvals after a phone write (%s)',
           () => expect(import.meta.path).toBe(resolve('${approvalFile}')),
         )
       }
+      test('desktop consumes live and cold mode-only ExitPlanMode approvals after a phone write (after receipt)',
+        () => expect(import.meta.path).toBe(resolve('${approvalFile}')))
     `
     writeFileSync(approval, handoff)
     const conversation = `

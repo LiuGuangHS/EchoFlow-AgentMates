@@ -55,6 +55,8 @@ test.each([
     ['policy', 'provider-contract', 'chat-contract'],
   ],
   ['scripts/pr/run-provider-contract-tests.ts', { policy: 'path', providerContract: 'path' }, ['policy', 'provider-contract']],
+  ['src/server/__tests__/provider-write-guard.test.ts', { providerContract: 'path', persistence: 'path' }, ['provider-contract', 'persistence-upgrade']],
+  ['src/utils/managedEnvConstants.ts', { providerContract: 'path', persistence: 'path' }, ['provider-contract', 'persistence-upgrade']],
   ['scripts/pr/run-chat-contract-tests.ts', { policy: 'path', chatContract: 'path' }, ['policy', 'chat-contract']],
   ['mobile/src/core/sessionTransport.test.ts', { mobile: 'path', chatContract: 'path' }, ['mobile', 'chat-contract']],
 ] as const)('routes %s alone to the required commands', (file, reasons, commands) => {
@@ -174,6 +176,7 @@ const tabRegression = 'desktop/src/stores/tabStore.test.ts'
 
 // An importer must not be the only path from a persisted format to its upgrade checks.
 test.each([
+  'desktop/electron/services/appMode.ts',
   'desktop/electron/services/idlePowerPersistence.ts',
   'desktop/electron/services/localePreference.ts',
   'desktop/electron/services/nativeAppearance.ts',
@@ -185,7 +188,9 @@ test.each([
   'desktop/src/lib/chatAppearance.ts',
   'desktop/src/lib/desktopRuntime.ts',
   'desktop/src/lib/preventSleepPreference.ts',
+  'desktop/src/lib/workspace/persistence.ts',
   'desktop/src/lib/workspace/persistenceBridge.ts',
+  'desktop/src/main.tsx',
   'desktop/src/stores/settingsStore.ts',
   'desktop/src/stores/uiStore.ts',
   'desktop/src/theme/systemAppearance.ts',
@@ -195,7 +200,11 @@ test.each([
   'src/server/api/remoteHost.ts',
   'src/server/services/cronService.ts',
   'src/server/services/providerSettingsCommit.ts',
+  'src/server/services/remoteHostSync.ts',
+  'src/utils/managedEnv.ts',
   'src/utils/jsonRead.ts',
+  'src/utils/settings/settings.ts',
+  'src/utils/cleanup.ts',
   'src/server/services/connectorService.ts',
   'src/server/services/providerRuntimeEnv.ts',
   'src/server/services/recoverableJsonFile.ts',
@@ -213,6 +222,18 @@ test.each([
   'src/server/services/providerService.ts',
   'src/server/services/scheduledTaskMigrations.ts',
   'src/server/services/sessionService.ts',
+  'src/server/services/sessionRewindService.ts',
+  'src/services/connectors/pluginBridge.ts',
+  'src/services/plugins/pluginOperations.ts',
+  'src/utils/plugins/pluginInstallationHelpers.ts',
+  'src/utils/plugins/pluginLoader.ts',
+  'src/utils/plugins/pluginStartupCheck.ts',
+  'src/utils/plugins/cacheUtils.ts',
+  'src/utils/plugins/installedPluginsManager.ts',
+  'src/utils/plugins/marketplaceManager.ts',
+  'src/utils/plugins/pluginRegistry.ts',
+  'src/utils/plugins/schemas.ts',
+  'src/services/connectors/toolPolicy.ts',
   'src/shared/brandCompatibility.ts',
   'src/utils/sessionArchiveData.ts',
   'src/utils/sessionArchiveStore.ts',
@@ -224,6 +245,44 @@ test.each([
   const plan = buildChangePlan([file], [], direct)
   expect(plan.selectedBy.persistence).toBe('path')
   expect(localCheckCommands(plan.result.checks)).toContainEqual(['bun', 'run', 'check:persistence-upgrade'])
+})
+
+test.each([
+  'desktop/src/lib/workspace/persistence.test.ts',
+  'desktop/src/lib/workspace/persistenceBridge.test.ts',
+  'src/services/connectors/pluginBridge.compatibility.test.ts',
+  'src/services/plugins/pluginOperations.test.ts',
+  'src/utils/plugins/pluginInstallationHelpers.test.ts',
+  'src/utils/plugins/pluginInstallationHelpers.compatibility.test.ts',
+  'src/utils/plugins/installedPluginsManager.test.ts',
+  'src/utils/plugins/marketplaceManager.test.ts',
+  'src/services/connectors/businessApi.test.ts',
+  'src/utils/echoFlowConfigRoot.binding.test.ts',
+  'src/server/services/sessionCollaborationService.test.ts',
+  'src/utils/managedEnv.test.ts',
+  'src/utils/settings/__tests__/updateSettingsRawFallback.test.ts',
+  'src/utils/sessionArchiveStore.test.ts',
+  'src/utils/cleanup.sessionArchive.test.ts',
+  'src/utils/storageMigrationMetadata.test.ts',
+  'src/utils/storageRelocations.test.ts',
+  'src/services/storageMigration.test.ts',
+  'src/utils/lockfile.test.ts',
+  'src/utils/sessionMessageInbox.test.ts',
+  'src/utils/__tests__/sessionStorageRetention.test.ts',
+  'src/services/storageStartup.inProcess.test.ts',
+  'src/server/__tests__/settings.test.ts',
+  'src/server/__tests__/provider-runtime-env.test.ts',
+  'src/server/__tests__/persistence-upgrade.test.ts',
+  'src/server/__tests__/sessions.test.ts',
+  'src/server/__tests__/remote-host-runtime.test.ts',
+  'src/server/services/remoteHostSkillSync.test.ts',
+  'src/server/services/connectorService.test.ts',
+  'src/server/services/teamPlanRuntime.supervisor.test.ts',
+  'src/server/services/scheduledTaskFileLock.test.ts',
+  'src/server/services/scheduledTaskRuntime.test.ts',
+  'src/server/services/localIndex/database.test.ts',
+])('routes a single persistence regression without importers: %s', file => {
+  expect(buildChangePlan([file], [], direct).selectedBy.persistence).toBe('path')
 })
 
 test.each([

@@ -7,7 +7,7 @@ export async function localChangePlan(explicitFiles: string[], labels: string[] 
   if (process.env.ALLOW_CLI_CORE_CHANGE === '1') approvals.push('allow-cli-core-change')
   if (process.env.ALLOW_MISSING_TESTS === '1') approvals.push('allow-missing-tests')
   if (process.env.ALLOW_COVERAGE_BASELINE_CHANGE === '1') approvals.push('allow-coverage-baseline-change')
-  return buildChangePlan(files, approvals, { dependencyGraph, verifyTestFiles: explicitFiles.length === 0 })
+  return buildChangePlan(files, approvals, { dependencyGraph, verifyTestFiles: true })
 }
 
 export const localChecks = [

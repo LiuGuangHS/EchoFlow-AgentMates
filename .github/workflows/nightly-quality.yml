@@ -154,6 +154,11 @@ jobs:
         id: mobile
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         run: bun run check:mobile
+      # Recovered releases can predate the standalone runtime. Either entry point requires the smoke.
+      - name: Smoke test the compiled mobile runtime on Linux x64
+        id: mobile-runtime
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && (inputs.release_sha == '' || hashFiles('scripts/mobile-runtime.ts', 'scripts/build-mobile-runtime.ts', 'scripts/quality-gate/mock-llm/mobileRuntimeSmoke.ts') != '') }}
+        run: bun --no-env-file --no-install scripts/quality-gate/mock-llm/mobileRuntimeSmoke.ts
       - name: Setup native Computer Use Rust toolchain
         id: rust-toolchain
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}

@@ -570,6 +570,62 @@ describe('PR quality workflow', () => {
     expect(result.status, result.stdout + result.stderr).toBe(scenario.exit)
   })
 
+  test('the mobile runtime smoke fails the selected PR job and its required gate', () => {
+    const jobs = workflowJobs(readFileSync('.github/workflows/pr-quality.yml', 'utf8'))
+    expect(jobs['scope-plan'].outputs?.mobile_runtime_smoke).toBe('${{ steps.policy.outputs.mobile_runtime_smoke }}')
+    const job = jobs['mobile-checks']
+    expect(job['runs-on']).toBe('ubuntu-latest')
+    const script = 'scripts/quality-gate/mock-llm/mobileRuntimeSmoke.ts'
+    const steps = job.steps!.filter(step => step.run?.includes(script))
+    expect(steps).toHaveLength(1)
+    const step = steps[0]
+    expect(step.if).toBe("needs.scope-plan.outputs.mobile_runtime_smoke != 'false'")
+    expect(step['continue-on-error']).toBeUndefined()
+    expect(step['working-directory']).toBeUndefined()
+    expect(step.run).toBe(`bun --no-env-file --no-install ${script}`)
+
+    // Run the workflow command against a failing stand-in, never the compiler.
+    const root = mkdtempSync(join(tmpdir(), 'mobile-runtime-command-'))
+    try {
+      mkdirSync(join(root, 'scripts/quality-gate/mock-llm'), { recursive: true })
+      writeFileSync(join(root, script), 'process.exit(17)\n')
+      const smoke = spawnSync('bash', ['-e', '-c', step.run!], {
+        cwd: root, env: createSandboxedTestEnvironment(join(root, 'home')), encoding: 'utf8',
+      })
+      expect(smoke.status, smoke.stderr).toBe(17)
+      const gate = runTechnicalGate({ mobile_checks: 'true', mobile_runtime_smoke: 'true' }, {
+        'mobile-checks': smoke.status === 0 ? 'success' : 'failure',
+      })
+      expect(gate.status, gate.stdout + gate.stderr).toBe(1)
+      expect(gate.stdout).toContain('mobile-checks ended with result: failure')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  test('the mobile runtime scope flag is mandatory and cannot select a skipped parent job', () => {
+    for (const [mobile, runtime, exit] of [['true', '', 1], ['false', 'true', 1], ['true', 'true', 0]] as const) {
+      const result = runTechnicalGate({ mobile_checks: mobile, mobile_runtime_smoke: runtime }, {
+        'mobile-checks': mobile === 'true' ? 'success' : 'skipped',
+      })
+      expect(result.status, result.stdout + result.stderr).toBe(exit)
+    }
+  })
+
+  test('Full Quality runs the mobile runtime smoke once for manual and runtime-bearing release candidates', () => {
+    const full = workflowJobs(readFileSync('.github/workflows/nightly-quality.yml', 'utf8'))['full-deterministic']
+    const steps = full.steps!
+    const smoke = steps.filter(step => step.run?.includes('mobileRuntimeSmoke.ts'))
+    expect(smoke).toHaveLength(1)
+    expect(steps.indexOf(smoke[0])).toBeGreaterThan(steps.findIndex(step => step.id === 'dependencies'))
+    expect(smoke[0].id).toBe('mobile-runtime')
+    expect(smoke[0]['continue-on-error']).toBeUndefined()
+    expect(smoke[0].run).toBe('bun --no-env-file --no-install scripts/quality-gate/mock-llm/mobileRuntimeSmoke.ts')
+    // v0.8.0 predates both entry points. A missing smoke alone must still fail a release.
+    expect(smoke[0].if).toBe("${{ !cancelled() && steps.dependencies.outcome == 'success' && (inputs.release_sha == '' || hashFiles('scripts/mobile-runtime.ts', 'scripts/build-mobile-runtime.ts', 'scripts/quality-gate/mock-llm/mobileRuntimeSmoke.ts') != '') }}")
+    expect(readFileSync('.github/workflows/release-desktop.yml', 'utf8')).not.toContain('mobileRuntimeSmoke.ts')
+  })
+
   test('runs the independent harness suite and required repository audit in a selected blocking job', () => {
     const jobs = workflowJobs(readFileSync('.github/workflows/pr-quality.yml', 'utf8'))
     const job = jobs['harness-checks']

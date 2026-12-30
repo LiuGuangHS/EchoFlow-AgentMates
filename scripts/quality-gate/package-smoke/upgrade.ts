@@ -139,7 +139,7 @@ function validationGroups(root: string) {
   const rows = execFileSync('/bin/ps', ['-axww', '-o', 'pid=,pgid=,command='], {
     encoding: 'utf8', timeout: 5000, maxBuffer: 8 * 1024 * 1024,
   })
-  const groups = []
+  const groups: number[] = []
   for (const row of rows.split('\n')) {
     const match = row.match(/^\s*(\d+)\s+(\d+)\s+/)
     if (!match || match[1] !== match[2]) continue
