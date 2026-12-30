@@ -2076,9 +2076,11 @@ async function run(
     profileCheckpoint('action_before_setup');
     logForDebugging('[STARTUP] Running setup()...');
     const setupStart = Date.now();
-    const messagingSocketPath = feature('UDS_INBOX') ? (options as {
-      messagingSocketPath?: string;
-    }).messagingSocketPath : undefined;
+    const socketOption = feature('UDS_INBOX') ? program.getOptionValue('messagingSocketPath') : undefined
+    const messagingSocketPath = typeof socketOption === 'string' ? socketOption : undefined
+    const explicitInbox = feature('UDS_INBOX') && messagingSocketPath !== undefined
+      ? await import('./utils/peerInbox.js')
+      : undefined
     // Parallelize setup() with commands+agents loading. setup()'s ~28ms is
     // mostly startUdsMessaging (socket bind, ~20ms) — not disk-bound, so it
     // doesn't contend with getCommands' file reads. Gated on !worktreeEnabled
@@ -2094,6 +2096,8 @@ async function run(
       initBundledSkills();
     }
     const setupPromise = process.env.CLAUDE_CODE_LOCAL_RECOVERY === '1' ? (async () => {
+      // Recovery skips setup(), but an explicit inbox still belongs to this process.
+      if (explicitInbox) await explicitInbox.startPeerInbox(messagingSocketPath)
       setOriginalCwd(preSetupCwd);
       setProjectRoot(preSetupCwd);
       logForDebugging('[STARTUP] setup() skipped in local recovery mode');
@@ -2109,7 +2113,14 @@ async function run(
     // ~28ms setupPromise await before Promise.all joins them below.
     commandsPromise?.catch(() => {});
     agentDefsPromise?.catch(() => {});
-    await setupPromise;
+    let explicitSocket: string | undefined
+    try {
+      await setupPromise
+      explicitSocket = explicitInbox?.getPeerInboxPath(messagingSocketPath)
+    } catch (error) {
+      if (!explicitInbox || !(error instanceof explicitInbox.PeerInboxError)) throw error
+      return gracefulShutdown(1, 'other', { finalMessage: `Error: ${error.message}` })
+    }
     logForDebugging(`[STARTUP] setup() completed in ${Date.now() - setupStart}ms`);
     profileCheckpoint('action_after_setup');
 
@@ -2119,14 +2130,8 @@ async function run(
     // shouldn't reshape stream-json for SDK consumers who never touch it.
     // Callers who inject and also want those injections visible in the
     // stream pass --messaging-socket-path explicitly (or --replay-user-messages).
-    let effectiveReplayUserMessages = !!options.replayUserMessages;
-    if (feature('UDS_INBOX')) {
-      if (!effectiveReplayUserMessages && outputFormat === 'stream-json') {
-        effectiveReplayUserMessages = !!(options as {
-          messagingSocketPath?: string;
-        }).messagingSocketPath;
-      }
-    }
+    const effectiveReplayUserMessages = !!options.replayUserMessages ||
+      (outputFormat === 'stream-json' && explicitSocket !== undefined)
     if (getIsNonInteractiveSession()) {
       // Apply full merged settings env now (including project-scoped
       // .claude/settings.json PATH/GIT_DIR/GIT_WORK_TREE) so gitExe() and

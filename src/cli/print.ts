@@ -3076,13 +3076,17 @@ function runHeadlessStreaming(
   // when a message arrives via the UDS socket in headless mode.
   if (feature('UDS_INBOX')) {
     /* eslint-disable @typescript-eslint/no-require-imports */
-    const { setOnEnqueue } = require('../utils/udsMessaging.js')
+    const { onPeerEnqueue } = require('../utils/peerInbox.js') as typeof import('../utils/peerInbox.js')
     /* eslint-enable @typescript-eslint/no-require-imports */
-    setOnEnqueue(() => {
-      if (!inputClosed) {
-        void run()
-      }
-    })
+    try {
+      onPeerEnqueue(() => {
+        if (!inputClosed && !outputClosing) void run()
+      })
+    } catch (error) {
+      writeToStderr(`Error: ${errorMessage(error)}\n`)
+      finishPrint(1)
+      return output
+    }
   }
 
   // Cron scheduler: runs scheduled_tasks.json tasks in SDK/-p mode.
