@@ -3,6 +3,7 @@ import {
   dequeue,
   dequeueAllMatching,
   hasCommandsInQueue,
+  isSlashCommand,
   peek,
 } from './messageQueueManager.js'
 
@@ -14,20 +15,20 @@ type ProcessQueueResult = {
   processed: boolean
 }
 
-/**
- * Check if a queued command is a slash command (value starts with '/').
- */
-function isSlashCommand(cmd: QueuedCommand): boolean {
-  if (typeof cmd.value === 'string') {
-    return cmd.value.trim().startsWith('/')
-  }
-  // For ContentBlockParam[], check the first text block
-  for (const block of cmd.value) {
-    if (block.type === 'text') {
-      return block.text.trim().startsWith('/')
-    }
-  }
-  return false
+function isLiteralNotice(cmd: QueuedCommand): boolean {
+  return cmd.mode === 'task-notification' || cmd.isSynthetic === true
+}
+
+function needsOwnTurn(cmd: QueuedCommand): boolean {
+  if (cmd.mode === 'bash') return true
+  if (isLiteralNotice(cmd)) return false
+
+  // The REPL resolves bridge commands through isBridgeSafeCommand even with
+  // skipSlashCommands set. Reserve a turn for that decision, passing the
+  // original flags through to processUserInput.
+  return isSlashCommand(
+    cmd.bridgeOrigin ? { mode: cmd.mode, value: cmd.value } : cmd,
+  )
 }
 
 /**
@@ -67,7 +68,7 @@ export function processQueueIfReady({
 
   // Slash commands and bash-mode commands are processed individually.
   // Bash commands need per-command error isolation, exit codes, and progress UI.
-  if (isSlashCommand(next) || next.mode === 'bash') {
+  if (needsOwnTurn(next)) {
     const cmd = dequeue(isMainThread)!
     void executeInput([cmd])
     return { processed: true }
@@ -76,13 +77,20 @@ export function processQueueIfReady({
   // Drain all non-slash-command items with the same mode at once.
   const targetMode = next.mode
   const commands = dequeueAllMatching(
-    cmd => isMainThread(cmd) && !isSlashCommand(cmd) && cmd.mode === targetMode,
+    cmd => isMainThread(cmd) && cmd.mode === targetMode && !needsOwnTurn(cmd),
   )
   if (commands.length === 0) {
     return { processed: false }
   }
 
-  void executeInput(commands)
+  // handlePromptSubmit forwards only these two flags to the slash dispatcher.
+  // A notice must stay literal even when its text names a bridge-safe skill.
+  const inputs = commands.map(cmd =>
+    isLiteralNotice(cmd)
+      ? { ...cmd, skipSlashCommands: true, bridgeOrigin: false }
+      : cmd,
+  )
+  void executeInput(inputs)
   return { processed: true }
 }
 
