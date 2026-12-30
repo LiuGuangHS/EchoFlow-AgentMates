@@ -1,13 +1,82 @@
 import '../../../preload.ts'
 import { beforeEach, expect, test } from 'bun:test'
 import { join } from 'node:path'
-import { getAutoMemPath } from '../../memdir/paths.js'
+import { getFlagSettingsInline, setFlagSettingsInline } from '../../bootstrap/state.js'
+import { getAutoMemPath, isAutoMemoryEnabled } from '../../memdir/paths.js'
 import { FILE_UNEXPECTEDLY_MODIFIED_ERROR } from '../../tools/FileEditTool/constants.js'
 import { createAssistantAPIErrorMessage, createUserMessage } from '../../utils/messages.js'
+import { settingsChangeDetector } from '../../utils/settings/changeDetector.js'
+import { resetSettingsCache } from '../../utils/settings/settingsCache.js'
 import { forkTool, receipt, withMemoryFork, writeRequest } from '../__tests__/memoryFork.js'
 import { executeExtractMemories, initExtractMemories } from './extractMemories.js'
 
 beforeEach(initExtractMemories)
+
+test('disabling automatic memory cancels the active and queued extraction through a quick re-enable', () => withMemoryFork(async fork => {
+  const previous = getFlagSettingsInline()
+  delete process.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY
+  const toggle = (enabled: boolean) => {
+    setFlagSettingsInline({ ...previous, autoMemoryEnabled: enabled })
+    settingsChangeDetector.notifyChange('flagSettings')
+  }
+  const topic = join(getAutoMemPath(), 'topic.md')
+  const decisions: string[] = []
+  try {
+    toggle(true)
+    fork.output = [writeRequest('old', topic), receipt('old')]
+    fork.beforeReply = async () => {
+      fork.beforeReply = undefined
+      await executeExtractMemories({
+        ...fork.context,
+        messages: [...fork.context.messages, createUserMessage({ content: 'Queued before disable' })],
+      }, fork.append)
+      toggle(false)
+      decisions.push(isAutoMemoryEnabled() ? 'enabled' : 'disabled')
+      toggle(true)
+      decisions.push(await fork.read(topic))
+    }
+    await executeExtractMemories(fork.context, fork.append)
+    expect(decisions).toEqual(['disabled', 'deny'])
+    expect(fork.notices).toEqual([])
+    expect(fork.calls).toHaveLength(1)
+    expect(fork.calls[0]?.overrides?.abortController?.signal.aborted).toBe(true)
+    expect(fork.context.toolUseContext.abortController.signal.aborted).toBe(false)
+
+    fork.context.messages.push(createUserMessage({ content: 'New authorized turn' }))
+    fork.output = [writeRequest('new', topic), receipt('new')]
+    await executeExtractMemories(fork.context, fork.append)
+    expect(fork.calls).toHaveLength(2)
+    expect(fork.prompt).toContain('~2 messages')
+    expect(fork.notices).toMatchObject([{ writtenPaths: [topic] }])
+    toggle(false)
+    expect(fork.calls[1]?.overrides?.abortController?.signal.aborted).toBe(false)
+  } finally {
+    setFlagSettingsInline(previous)
+    settingsChangeDetector.notifyChange('flagSettings')
+  }
+}))
+
+test('a silent disable observed by tool admission retires the extraction through re-enable', () => withMemoryFork(async fork => {
+  const previous = getFlagSettingsInline()
+  delete process.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY
+  const topic = join(getAutoMemPath(), 'topic.md')
+  const decisions: string[] = []
+  try {
+    fork.beforeReply = async () => {
+      for (const enabled of [true, false, true]) {
+        setFlagSettingsInline({ ...previous, autoMemoryEnabled: enabled })
+        resetSettingsCache()
+        decisions.push(await fork.read(topic))
+      }
+    }
+    await executeExtractMemories(fork.context, fork.append)
+    expect(decisions).toEqual(['allow', 'deny', 'deny'])
+    expect(fork.context.toolUseContext.abortController.signal.aborted).toBe(false)
+  } finally {
+    setFlagSettingsInline(previous)
+    resetSettingsCache()
+  }
+}))
 
 test('only a confirmed main-thread memory write suppresses extraction', () => withMemoryFork(async fork => {
   const { context, calls } = fork

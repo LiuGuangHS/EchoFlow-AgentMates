@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto'
 import * as fs from 'node:fs/promises'
 import { appendFile, mkdir, readFile, writeFile } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
-import { getSessionId } from '../../bootstrap/state.js'
+import { getFlagSettingsInline, getSessionId, setFlagSettingsInline } from '../../bootstrap/state.js'
 import { getAutoMemPath } from '../../memdir/paths.js'
 import { DreamTask } from '../../tasks/DreamTask/DreamTask.js'
 import { FileWriteTool } from '../../tools/FileWriteTool/FileWriteTool.js'
@@ -12,9 +12,12 @@ import { getClaudeConfigHomeDir } from '../../utils/envUtils.js'
 import { createAssistantAPIErrorMessage, createAssistantMessage } from '../../utils/messages.js'
 import { writeSessionArchive } from '../../utils/sessionArchiveStore.js'
 import { getProjectDir } from '../../utils/sessionStorage.js'
+import { settingsChangeDetector } from '../../utils/settings/changeDetector.js'
+import { resetSettingsCache } from '../../utils/settings/settingsCache.js'
 import { forkTool, type MemoryFork, receipt, withMemoryFork, writeRequest } from '../__tests__/memoryFork.js'
 import { executeAutoDream, initAutoDream } from './autoDream.js'
 import * as lock from './consolidationLock.js'
+import * as sessions from './dreamSessions.js'
 
 beforeEach(initAutoDream)
 
@@ -205,6 +208,116 @@ describe('dream scan capacity', () => {
     fork.context.toolUseContext.abortController = new AbortController()
     await executeAutoDream(fork.context)
     expectReviewed(fork, paths)
+  }))
+})
+
+describe('dream settings revocation', () => {
+  function disableAndRestore(setting: 'autoDreamEnabled' | 'autoMemoryEnabled') {
+    const original = getFlagSettingsInline()
+    try {
+      setFlagSettingsInline({ ...original, [setting]: false })
+      settingsChangeDetector.notifyChange('flagSettings')
+    } finally {
+      setFlagSettingsInline(original)
+      settingsChangeDetector.notifyChange('flagSettings')
+    }
+  }
+
+  test('disabling during candidate preflight retires the scan before lock acquisition', () => withMemoryFork(async fork => {
+    await seed(fork)
+    const preflight = sessions.hasDreamCandidates
+    let cancelled = false
+    using scan = spyOn(sessions, 'hasDreamCandidates').mockImplementationOnce(async (...args) => {
+      const eligible = await preflight(...args)
+      disableAndRestore('autoDreamEnabled')
+      cancelled = args[2].aborted
+      return eligible
+    })
+    using acquire = spyOn(lock, 'tryAcquireConsolidationLock')
+    await executeAutoDream(fork.context)
+    expect(cancelled).toBe(true)
+    expect(acquire).not.toHaveBeenCalled()
+    expect(fork.calls).toHaveLength(0)
+    expect(fork.context.toolUseContext.abortController.signal.aborted).toBe(false)
+  }))
+
+  test('re-enabling memory before task registration cannot resume a locked scan', () => withMemoryFork(async fork => {
+    // The shared fixture normally forces auto-memory on via the environment.
+    delete process.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY
+    await seed(fork)
+    const select = sessions.selectDreamSessions
+    let cancelled = false
+    using scan = spyOn(sessions, 'selectDreamSessions').mockImplementationOnce(async (...args) => {
+      const selected = await select(...args)
+      disableAndRestore('autoMemoryEnabled')
+      cancelled = args[1]?.aborted === true
+      return selected
+    })
+    await executeAutoDream(fork.context, fork.append)
+    expect(cancelled).toBe(true)
+    expect(fork.tasks).toEqual([])
+    expect(fork.calls).toHaveLength(0)
+    expect(fork.notices).toEqual([])
+    expect(await lock.readLastConsolidatedAt()).toBe(0)
+    initAutoDream()
+    await executeAutoDream(fork.context)
+    expect(fork.tasks).toMatchObject([{ status: 'completed' }])
+  }))
+
+  test('tool admission catches a silent disable and rejects later work from that fork', () => withMemoryFork(async fork => {
+    const [file] = await seed(fork)
+    const decisions: string[] = []
+    fork.beforeReply = async () => {
+      settingsChangeDetector.notifyChange('flagSettings')
+      decisions.push(await fork.read(file!))
+      const original = getFlagSettingsInline()
+      try {
+        setFlagSettingsInline({ ...original, autoDreamEnabled: false })
+        resetSettingsCache()
+        decisions.push(await fork.read(file!))
+      } finally {
+        setFlagSettingsInline(original)
+        resetSettingsCache()
+      }
+      decisions.push(await fork.read(file!))
+    }
+    fork.output = [writeRequest('late', join(getAutoMemPath(), 'late.md')), receipt('late')]
+    await executeAutoDream(fork.context, fork.append)
+    expect(decisions).toEqual(['allow', 'deny', 'deny'])
+    expect(fork.tasks).toMatchObject([{ status: 'killed', filesTouched: [], turns: [] }])
+    expect(fork.notices).toEqual([])
+    expect(await lock.readLastConsolidatedAt()).toBe(0)
+    expect(fork.context.toolUseContext.abortController.signal.aborted).toBe(false)
+  }))
+
+  test('releases the settings listener on early return, failure, cancellation and success', () => withMemoryFork(async fork => {
+    let active = 0
+    using subscriptions = spyOn(settingsChangeDetector, 'subscribe').mockImplementation(() => {
+      active++
+      return () => { active-- }
+    })
+    await seed(fork, 4)
+    await executeAutoDream(fork.context)
+    expect(subscriptions).toHaveBeenCalled()
+    expect(active).toBe(0)
+
+    await transcript(fork)
+    const during: number[] = []
+    for (const outcome of ['failure', 'cancel', 'success']) {
+      initAutoDream()
+      fork.streamError = outcome === 'failure' ? new Error('offline') : undefined
+      fork.beforeReply = async () => {
+        during.push(active)
+        if (outcome === 'cancel') {
+          await DreamTask.kill(fork.tasks.at(-1)!.id, fork.context.toolUseContext.setAppState)
+          during.push(active)
+        }
+      }
+      await executeAutoDream(fork.context)
+      expect(active).toBe(0)
+    }
+    expect(during).toEqual([1, 1, 0, 1])
+    expect(fork.tasks.map(task => task.status)).toEqual(['failed', 'killed', 'completed'])
   }))
 })
 

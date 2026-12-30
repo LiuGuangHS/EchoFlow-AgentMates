@@ -51,6 +51,7 @@ import {
   createMemorySavedMessage,
   createUserMessage,
 } from '../../utils/messages.js'
+import { settingsChangeDetector } from '../../utils/settings/changeDetector.js'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from '../analytics/growthbook.js'
 import { logEvent } from '../analytics/index.js'
 import { sanitizeToolNameForAnalytics } from '../analytics/metadata.js'
@@ -205,6 +206,10 @@ let extractor:
 /** The active drain function, set by initExtractMemories(). No-op until init. */
 let drainer: (timeoutMs?: number) => Promise<void> = async () => {}
 
+function canExtractMemory(): boolean {
+  return isAutoMemoryEnabled() && !getIsRemoteMode()
+}
+
 /**
  * Initialize the memory extraction system.
  * Creates a fresh closure that captures all mutable state (cursor position,
@@ -247,7 +252,7 @@ export function initExtractMemories(): void {
     const parent = context.toolUseContext.abortController
     const sameProject = () => session === getSessionId() &&
       project === getProjectRoot() && memoryDir === getAutoMemPath()
-    if (parent.signal.aborted || !sameProject()) return
+    if (parent.signal.aborted || !canExtractMemory() || !sameProject()) return
     if (!cursor || cursor.session !== session || cursor.project !== project || cursor.memoryDir !== memoryDir) {
       cursor = { session, project, memoryDir, retry: false, turns: 0 }
     }
@@ -300,7 +305,17 @@ export function initExtractMemories(): void {
     const writes = new MemoryWriteLog('fork')
     const abortController = createChildAbortController(parent)
     const { signal } = abortController
-    const current = () => !signal.aborted && sameProject()
+    // Revocation also retires work queued under the previous setting. A
+    // quick re-enable may admit a new turn, never the old pending request.
+    function enabled() {
+      if (!canExtractMemory()) {
+        pendingContext = undefined
+        abortController.abort()
+      }
+      return !signal.aborted
+    }
+    const current = () => enabled() && sameProject()
+    const unsubscribe = settingsChangeDetector.subscribe(enabled)
     try {
       logForDebugging(
         `[extractMemories] starting — ${newMessageCount} new messages, memoryDir=${memoryDir}`,
@@ -419,6 +434,7 @@ export function initExtractMemories(): void {
         duration_ms: Date.now() - startTime,
       })
     } finally {
+      unsubscribe()
       inProgress = false
 
       // If a call arrived while we were running, run a trailing extraction
@@ -455,13 +471,7 @@ export function initExtractMemories(): void {
       return
     }
 
-    // Check auto-memory is enabled
-    if (!isAutoMemoryEnabled()) {
-      return
-    }
-
-    // Skip in remote mode
-    if (getIsRemoteMode() || context.toolUseContext.abortController.signal.aborted) {
+    if (!canExtractMemory() || context.toolUseContext.abortController.signal.aborted) {
       return
     }
 

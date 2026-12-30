@@ -30,6 +30,7 @@ import { isAutoMemoryEnabled, getAutoMemPath } from '../../memdir/paths.js'
 import { collectMemoryMarkdown } from '../../memdir/memoryScan.js'
 import { ENTRYPOINT_NAME } from '../../memdir/memdir.js'
 import { createChildAbortController } from '../../utils/abortController.js'
+import { settingsChangeDetector } from '../../utils/settings/changeDetector.js'
 import { isAutoDreamEnabled } from './config.js'
 import { getProjectDir } from '../../utils/sessionStorage.js'
 import {
@@ -105,6 +106,28 @@ function isGateOpen(): boolean {
   return isAutoDreamEnabled()
 }
 
+// A disable followed by a quick re-enable must retire this attempt even if
+// both changes arrive during the same await, before a DreamTask exists.
+function watchDreamSettings(controller: AbortController, force: boolean) {
+  const { signal } = controller
+  function enabled() {
+    // Tool admission also calls this directly for settings cache updates
+    // that do not produce a file watcher notification.
+    if (!signal.aborted && !force && !isGateOpen()) controller.abort()
+    return !signal.aborted
+  }
+  const unsubscribe = settingsChangeDetector.subscribe(enabled)
+  signal.addEventListener('abort', unsubscribe, { once: true })
+  return {
+    enabled,
+    // Task and lock settlement run first. Closing this private scope also
+    // detaches createChildAbortController's link to the foreground turn.
+    [Symbol.dispose]() {
+      controller.abort()
+    },
+  }
+}
+
 // Ant-build-only test override. Bypasses enabled/time/session gates but NOT
 // the lock (so repeated turns don't pile up dreams) or the memory-dir
 // precondition. Still scans sessions so the prompt's session-hint is populated.
@@ -137,6 +160,9 @@ export function initAutoDream(): void {
     const cfg = getConfig()
     const force = isForced()
     if (!force && !isGateOpen()) return
+    const abortController = createChildAbortController(parent)
+    const { signal } = abortController
+    using settings = watchDreamSettings(abortController, force)
 
     // --- Time gate ---
     let lastAt: number
@@ -151,8 +177,8 @@ export function initAutoDream(): void {
       return
     }
     const hoursSince = (Date.now() - lastAt) / 3_600_000
-    if (!force && hoursSince < cfg.minHours) return
-    const sameProject = () => getSessionId() === session &&
+    if (!settings.enabled() || (!force && hoursSince < cfg.minHours)) return
+    const current = () => settings.enabled() && getSessionId() === session &&
       getProjectRoot() === project && getAutoMemPath() === memoryRoot
 
     // --- Scan throttle ---
@@ -167,14 +193,13 @@ export function initAutoDream(): void {
     lastSessionScanAt = Date.now()
 
     // --- Session gate ---
-    if (!force && !(await hasDreamCandidates(lastAt, cfg.minSessions, parent.signal))) return
-    if (parent.signal.aborted || !sameProject()) return
+    if (!force && !(await hasDreamCandidates(lastAt, cfg.minSessions, signal))) return
+    if (!current()) return
 
     // --- Lock ---
     // Under force, skip acquire entirely — use the existing mtime so
     // kill's rollback is a no-op (rewinds to where it already is).
     // The lock file stays untouched; next non-force turn sees it as-is.
-    const abortController = createChildAbortController(parent)
     let priorMtime: number | null
     if (force) {
       priorMtime = lastAt
@@ -193,8 +218,6 @@ export function initAutoDream(): void {
     const setAppState =
       context.toolUseContext.setAppStateForTasks ??
       context.toolUseContext.setAppState
-    const { signal } = abortController
-    const current = () => !signal.aborted && sameProject()
     const selected = new Map<string, DreamSession>()
     const writes = new MemoryWriteLog('fork', selected)
     let taskId: string | undefined
