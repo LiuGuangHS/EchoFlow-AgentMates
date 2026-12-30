@@ -43,6 +43,7 @@ import { getPluginEditableScopes } from '../../utils/plugins/pluginStartupCheck.
 import { getSettings_DEPRECATED, updateSettingsForSource } from '../../utils/settings/settings.js';
 import { jsonParse } from '../../utils/slowOperations.js';
 import { plural } from '../../utils/stringUtils.js';
+import { pluginComponentNames } from './BrowseMarketplace.js'
 import { formatErrorMessage, getErrorGuidance } from './PluginErrors.js';
 import { PluginOptionsDialog } from './PluginOptionsDialog.js';
 import { PluginOptionsFlow } from './PluginOptionsFlow.js';
@@ -200,11 +201,11 @@ function PluginComponentsDisplay({
   marketplace: string;
 }): React.ReactNode {
   const [components, setComponents] = useState<{
-    commands?: string | string[] | Record<string, unknown> | null;
-    agents?: string | string[] | Record<string, unknown> | null;
-    skills?: string | string[] | Record<string, unknown> | null;
-    hooks?: unknown;
-    mcpServers?: unknown;
+    commands: string[] | null
+    agents: string[] | null
+    skills: string[] | null
+    hooks: string[] | null
+    mcpServers: string[] | null
   } | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -246,7 +247,7 @@ function PluginComponentsDisplay({
           }
 
           // Get base file names from all command paths
-          const commandList: string[] = [];
+          const commandList = Object.keys(plugin.commandsMetadata ?? {})
           for (const commandPath of commandPathList) {
             if (typeof commandPath === 'string') {
               // commandPath is already a full path
@@ -294,26 +295,11 @@ function PluginComponentsDisplay({
             }
           }
 
-          // Combine hooks from both sources
-          const hooksList = [];
-          if (plugin.hooksConfig) {
-            hooksList.push(Object.keys(plugin.hooksConfig));
-          }
-          if (pluginEntry.hooks) {
-            hooksList.push(pluginEntry.hooks);
-          }
-
-          // Combine MCP servers from both sources
-          const mcpServersList = [];
-          if (plugin.mcpServers) {
-            mcpServersList.push(Object.keys(plugin.mcpServers));
-          }
-          if (pluginEntry.mcpServers) {
-            mcpServersList.push(pluginEntry.mcpServers);
-          }
+          const hooksList = pluginComponentNames(plugin.hooksConfig, pluginEntry.hooks)
+          const mcpServersList = pluginComponentNames(plugin.mcpServers, pluginEntry.mcpServers)
           setComponents({
-            commands: commandList.length > 0 ? commandList : null,
-            agents: agentList.length > 0 ? agentList : null,
+            commands: commandList.length > 0 ? [...new Set(commandList)] : null,
+            agents: agentList.length > 0 ? [...new Set(agentList)] : null,
             skills: skillList.length > 0 ? skillList : null,
             hooks: hooksList.length > 0 ? hooksList : null,
             mcpServers: mcpServersList.length > 0 ? mcpServersList : null
@@ -328,7 +314,7 @@ function PluginComponentsDisplay({
       }
     }
     void loadComponents();
-  }, [plugin.name, plugin.commandsPath, plugin.commandsPaths, plugin.agentsPath, plugin.agentsPaths, plugin.skillsPath, plugin.skillsPaths, plugin.hooksConfig, plugin.mcpServers, marketplace]);
+  }, [plugin.name, plugin.commandsPath, plugin.commandsPaths, plugin.commandsMetadata, plugin.agentsPath, plugin.agentsPaths, plugin.skillsPath, plugin.skillsPaths, plugin.hooksConfig, plugin.mcpServers, marketplace])
   if (loading) {
     return null; // Don't show loading state for cleaner UI
   }
@@ -349,23 +335,23 @@ function PluginComponentsDisplay({
       <Text bold>Installed components:</Text>
       {components.commands ? <Text dimColor>
           • Commands:{' '}
-          {typeof components.commands === 'string' ? components.commands : Array.isArray(components.commands) ? components.commands.join(', ') : Object.keys(components.commands).join(', ')}
+          {components.commands.join(', ')}
         </Text> : null}
       {components.agents ? <Text dimColor>
           • Agents:{' '}
-          {typeof components.agents === 'string' ? components.agents : Array.isArray(components.agents) ? components.agents.join(', ') : Object.keys(components.agents).join(', ')}
+          {components.agents.join(', ')}
         </Text> : null}
       {components.skills ? <Text dimColor>
           • Skills:{' '}
-          {typeof components.skills === 'string' ? components.skills : Array.isArray(components.skills) ? components.skills.join(', ') : Object.keys(components.skills).join(', ')}
+          {components.skills.join(', ')}
         </Text> : null}
       {components.hooks ? <Text dimColor>
           • Hooks:{' '}
-          {typeof components.hooks === 'string' ? components.hooks : Array.isArray(components.hooks) ? components.hooks.map(String).join(', ') : typeof components.hooks === 'object' && components.hooks !== null ? Object.keys(components.hooks).join(', ') : String(components.hooks)}
+          {components.hooks.join(', ')}
         </Text> : null}
       {components.mcpServers ? <Text dimColor>
           • MCP Servers:{' '}
-          {typeof components.mcpServers === 'string' ? components.mcpServers : Array.isArray(components.mcpServers) ? components.mcpServers.map(String).join(', ') : typeof components.mcpServers === 'object' && components.mcpServers !== null ? Object.keys(components.mcpServers).join(', ') : String(components.mcpServers)}
+          {components.mcpServers.join(', ')}
         </Text> : null}
     </Box>;
 }

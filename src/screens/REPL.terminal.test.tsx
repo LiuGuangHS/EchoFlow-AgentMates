@@ -1,3 +1,4 @@
+import '../../preload.ts'
 import { expect, mock, spyOn, test } from 'bun:test'
 import { PassThrough } from 'node:stream'
 import { setImmediate } from 'node:timers/promises'
@@ -40,7 +41,7 @@ import { TerminalWriteProvider } from '../ink/useTerminalNotification.js'
 import * as keyboard from '../keybindings/KeybindingProviderSetup.js'
 import * as onboarding from '../projectOnboardingState.js'
 import * as model from '../query.js'
-import type { RemoteSessionConfig } from '../remote/RemoteSessionManager.js'
+import { type RemoteSessionConfig, RemoteSessionManager } from '../remote/RemoteSessionManager.js'
 import { diagnosticTracker } from '../services/diagnosticTracking.js'
 import * as mcp from '../services/mcp/MCPConnectionManager.js'
 import * as notifier from '../services/notifier.js'
@@ -50,6 +51,7 @@ import { AppStoreContext, getDefaultAppState } from '../state/AppState.js'
 import { createStore } from '../state/store.js'
 import * as tools from '../tools.js'
 import { WorkflowTool } from '../tools/WorkflowTool/WorkflowTool.js'
+import type { Message } from '../types/message.js'
 import * as auth from '../utils/auth.js'
 import * as housekeeping from '../utils/backgroundHousekeeping.js'
 import * as memory from '../utils/claudemd.js'
@@ -65,8 +67,9 @@ import { getLeaderSetToolPermissionContext, getLeaderToolUseConfirmQueue } from 
 import * as workflowConsent from '../utils/workflows/autoModeConsent.js'
 import { REPL } from './REPL.js'
 
+type Submit = (text: string) => Promise<void>
 type Action = 'suspend' | 'dismiss survey' | 'wait after /cost' | 'type after /cost'
-  | { remoteSessionConfig?: RemoteSessionConfig, run: () => Promise<void> }
+  | { remoteSessionConfig?: RemoteSessionConfig, showTranscript?: boolean, run: (submit: Submit) => Promise<void> }
 
 async function openSession(action: Action, name?: string) {
   const events = new EventEmitter()
@@ -76,6 +79,7 @@ async function openSession(action: Action, name?: string) {
   const answer = mock((_choice: string) => selected.resolve())
   const wrote: string[] = []
   const field = spyOn(input, 'default')
+  let messages: Message[] = []
   const costCall = spyOn(costCommand, 'call')
   const alerts: notifier.NotificationOptions[] = []
   const send = spyOn(notifier, 'sendNotification').mockImplementation(async alert => {
@@ -118,12 +122,14 @@ async function openSession(action: Action, name?: string) {
     spyOn(tasks, 'useTasksV2WithCollapseEffect').mockReturnValue(undefined),
     spyOn(memory, 'getMemoryFiles').mockResolvedValue([]),
     spyOn(diagnosticTracker, 'shutdown').mockResolvedValue(undefined),
-    spyOn(logging, 'useLogMessages').mockImplementation(() => {}),
+    spyOn(logging, 'useLogMessages').mockImplementation(current => { messages = current }),
     spyOn(cost, 'useCostSummary').mockImplementation(() => {}),
     spyOn(notifications, 'useNotifications').mockReturnValue({ addNotification: mock(), removeNotification: mock() }),
-    // Keep the actual prompt and survey mounted, without rendering the transcript or starting servers.
+    // Keep the actual prompt and survey mounted, with the transcript on demand.
     spyOn(mcp, 'MCPConnectionManager').mockImplementation(({ children }) => children),
-    spyOn(layout, 'FullscreenLayout').mockImplementation(({ bottom, overlay }) => <>{bottom}{overlay}</>),
+    ...(typeof action === 'object' && action.showTranscript ? [] : [
+      spyOn(layout, 'FullscreenLayout').mockImplementation(({ bottom, overlay }) => <>{bottom}{overlay}</>),
+    ]),
     spyOn(footer, 'PromptInputFooterLeftSide').mockReturnValue(null),
     spyOn(status, 'Notifications').mockReturnValue(null),
     spyOn(files, 'startBackgroundCacheRefresh').mockImplementation(() => {}),
@@ -172,7 +178,13 @@ async function openSession(action: Action, name?: string) {
     const prompt = () => field.mock.calls.at(-1)![0]
     expect(send).not.toHaveBeenCalled()
     if (typeof action === 'object') {
-      await action.run()
+      await action.run(async value => {
+        expect(field, stripAnsi(text)).toHaveBeenCalled()
+        prompt().onChange(value)
+        await setImmediate()
+        await prompt().onSubmit!(value)
+        await setImmediate()
+      })
     } else if (action === 'dismiss survey') {
       prompt().onChange('0')
       await withTimeout(selected.promise, 1_500, 'Survey dismissal timed out')
@@ -217,7 +229,7 @@ async function openSession(action: Action, name?: string) {
     stdout.destroy()
     stderr.destroy()
   }
-  return { title, wrote, events, alerts, text: stripAnsi(text).replace(/\s+/g, ' ').trim() }
+  return { title, wrote, events, alerts, messages, text: stripAnsi(text).replace(/\s+/g, ' ').trim() }
 }
 
 test('a new session shows its title and accepts 0 to dismiss an open memory survey', async () => {
@@ -332,8 +344,9 @@ class PermissionSocket extends EventTarget {
   }
 }
 
-async function remoteApprovals(
-  run: (socket: PermissionSocket, reconnected: Promise<PermissionSocket>) => Promise<void>,
+async function withRemoteSocket(
+  run: (socket: PermissionSocket, reconnected: Promise<PermissionSocket>, submit: Submit) => Promise<void>,
+  viewerOnly = false,
 ) {
   const original = Object.getOwnPropertyDescriptor(globalThis, 'WebSocket')
   if (!original) throw new Error('Missing WebSocket')
@@ -351,19 +364,64 @@ async function remoteApprovals(
   }
   try {
     Object.defineProperty(globalThis, 'WebSocket', { configurable: true, value: OfflineSocket })
-    await openSession({
-      remoteSessionConfig: { sessionId: 'session', orgUuid: 'org', getAccessToken: () => 'fixture' },
-      async run() {
+    const session = await openSession({
+      remoteSessionConfig: { sessionId: 'session', orgUuid: 'org', getAccessToken: () => 'fixture', viewerOnly },
+      async run(submit) {
         const socket = await withTimeout(connected.promise, 1500, 'Remote session did not connect')
         socket.dispatchEvent(new Event('open'))
-        await run(socket, reconnected.promise)
+        await run(socket, reconnected.promise, submit)
       },
     })
     for (const socket of sockets) expect(socket.closed).toBe(true)
+    return session
   } finally {
     Object.defineProperty(globalThis, 'WebSocket', original)
   }
 }
+
+test('an unconfirmed remote submission stays visible and warns before a manual retry', async () => {
+  using connect = spyOn(RemoteSessionManager.prototype, 'connect').mockReturnValue(undefined)
+  using post = spyOn(RemoteSessionManager.prototype, 'sendMessage').mockResolvedValue(false)
+  const session = await openSession({
+    remoteSessionConfig: { sessionId: 'session', orgUuid: 'org', getAccessToken: () => 'fixture' },
+    showTranscript: true,
+    run: submit => submit('remote submission fixture'),
+  }, 'Remote draft')
+  expect(post).toHaveBeenCalledTimes(1)
+  expect(session.text).toContain('remote submission fixture')
+  expect(session.text).toContain('Delivery unconfirmed. Check the remote session before resending.')
+})
+
+test('reconnection and late echoes do not replay a remote submission or warn for an accepted turn', async () => {
+  const sent = Promise.withResolvers<string | undefined>()
+  const confirmation = Promise.withResolvers<boolean>()
+  using post = spyOn(RemoteSessionManager.prototype, 'sendMessage').mockImplementationOnce((_, options) => {
+    sent.resolve(options?.uuid)
+    return confirmation.promise
+  }).mockResolvedValue(true)
+  const session = await withRemoteSocket(async (socket, reconnected, submit) => {
+    const pending = submit('unconfirmed')
+    const uuid = await withTimeout(sent.promise, 1500, 'Remote submission did not start')
+    expect(uuid).toBeDefined()
+    socket.closed = true
+    socket.dispatchEvent(new CloseEvent('close', { code: 1006 }))
+    const replacement = await withTimeout(reconnected, 3500, 'Remote session did not reconnect')
+    replacement.dispatchEvent(new Event('open'))
+    confirmation.resolve(false)
+    await pending
+    const echo = { type: 'user', uuid, session_id: 'session', message: { role: 'user', content: 'unconfirmed' } }
+    replacement.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(echo) }))
+    replacement.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(echo) }))
+    await submit('accepted')
+  }, true)
+  expect(post.mock.calls.map(([text]) => text)).toEqual(['unconfirmed', 'accepted'])
+  expect(session.messages).toHaveLength(3)
+  expect(session.messages).toMatchObject([
+    { type: 'user', uuid: post.mock.calls[0]![1]!.uuid },
+    { type: 'system', level: 'warning', content: 'Delivery unconfirmed. Check the remote session before resending.' },
+    { type: 'user', uuid: post.mock.calls[1]![1]!.uuid },
+  ])
+})
 
 function denial(requestId: string) {
   return {
@@ -378,7 +436,7 @@ function denial(requestId: string) {
 test.each(['approval', 'cancellation'])('remote Monitor %s keeps ReviewArtifact queued for a separate denial', async action => {
   using panel = spyOn(fallback, 'FallbackPermissionRequest')
   using dialog = watchChoices()
-  await remoteApprovals(async socket => {
+  await withRemoteSocket(async socket => {
     socket.ask('first', 'Monitor', 'tool-a')
     socket.ask('second', 'ReviewArtifact', 'tool-b')
     const monitor = await dialog.waitForPrompt()
@@ -406,7 +464,7 @@ test.each(['approval', 'cancellation'])('remote Monitor %s keeps ReviewArtifact 
 
 test.each(['new', 'old'])('cancellation and a stale choice cannot dismiss a replacement with request ID %s', async requestId => {
   using dialog = watchChoices()
-  await remoteApprovals(async socket => {
+  await withRemoteSocket(async socket => {
     socket.ask('old', 'Monitor', 'same-tool')
     await dialog.waitForPrompt()
     const lateApproval = dialog.approve
@@ -428,7 +486,7 @@ test.each(['new', 'old'])('cancellation and a stale choice cannot dismiss a repl
 
 test('a remote cancellation only removes its own request even when tool IDs coincide', async () => {
   using dialog = watchChoices()
-  await remoteApprovals(async socket => {
+  await withRemoteSocket(async socket => {
     socket.ask('keep', 'Monitor', 'shared')
     socket.ask('cancel', 'ReviewArtifact', 'shared')
     socket.receive({ type: 'control_cancel_request', request_id: 'cancel' })
@@ -445,7 +503,7 @@ test('a remote cancellation only removes its own request even when tool IDs coin
 
 test('redelivery replaces the pending prompt in place and invalidates the earlier choice', async () => {
   using dialog = watchChoices()
-  await remoteApprovals(async socket => {
+  await withRemoteSocket(async socket => {
     socket.ask('first', 'Monitor', 'tool-a')
     socket.ask('second', 'ReviewArtifact', 'tool-b')
     const original = await dialog.waitForPrompt()
@@ -467,7 +525,7 @@ test('redelivery replaces the pending prompt in place and invalidates the earlie
 
 test('remote control frames validate permission inputs before display and honor older request IDs', async () => {
   using dialog = watchChoices()
-  await remoteApprovals(async socket => {
+  await withRemoteSocket(async socket => {
     const request = { subtype: 'can_use_tool', tool_name: 'Monitor', tool_use_id: 'tool', input: {} }
     function receive(frame: unknown) {
       socket.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(frame) }))
@@ -498,7 +556,7 @@ test('remote workflow approval is a one-time response independent of local workf
   using available = spyOn(tools, 'getTools').mockReturnValue([WorkflowTool])
   using consent = spyOn(workflowConsent, 'recordWorkflowAutoModeConsent').mockReturnValue(undefined)
   using dialog = watchChoices()
-  await remoteApprovals(async socket => {
+  await withRemoteSocket(async socket => {
     const input = { name: 'review' }
     socket.receive({
       type: 'control_request', request_id: 'workflow',
@@ -526,7 +584,7 @@ test('remote workflow approval is a one-time response independent of local workf
 
 test('a socket awaiting reconnect cannot publish late permission requests', async () => {
   using dialog = watchChoices()
-  await remoteApprovals(async (socket, reconnected) => {
+  await withRemoteSocket(async (socket, reconnected) => {
     socket.ask('pending', 'Monitor', 'tool')
     await dialog.waitForPrompt()
     const staleApproval = dialog.approve
@@ -554,7 +612,7 @@ test('a socket awaiting reconnect cannot publish late permission requests', asyn
 
 test('a permanently closed remote session invalidates its pending approvals', async () => {
   using dialog = watchChoices()
-  await remoteApprovals(async socket => {
+  await withRemoteSocket(async socket => {
     socket.ask('first', 'Monitor', 'tool-a')
     socket.ask('second', 'ReviewArtifact', 'tool-b')
     await dialog.waitForPrompt()

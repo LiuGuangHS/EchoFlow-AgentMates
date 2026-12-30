@@ -201,6 +201,103 @@ test('Escape returns to the chosen marketplace without completing or installing'
   expect(installation.installPluginFromMarketplace).not.toHaveBeenCalled()
 })
 
+test.each(['install sample@wanted', 'manage'])('mixed plugin components show names and local paths once in %s', async args => {
+  const load = spyOn(mcpb, 'loadMcpbFile').mockRejectedValue(new Error('Unexpected bundle request'))
+  const entry = PluginMarketplaceEntrySchema().parse({
+    name: 'sample', source: './plugins/sample',
+    commands: './commands/check.md', agents: './agents/read.md',
+    hooks: ['./hooks.json', { PreToolUse: [], Stop: [] }, { Stop: [] }],
+    mcpServers: [
+      './servers.json',
+      { preview: { command: 'node', args: ['fake-private-argument'] } },
+      'https://fixture.invalid/private-source.mcpb',
+      './servers.json',
+    ],
+  })
+  spyOn(markets, 'getMarketplace').mockImplementation(memoize(async (name: string): Promise<PluginMarketplace> => ({
+    name, owner: { name: 'Fixture' }, plugins: [name === 'wanted' ? entry : entryFor(name)],
+  })))
+  if (args === 'manage') {
+    const plugin: LoadedPlugin = {
+      name: 'sample', source: 'sample@wanted', repository: 'sample@wanted',
+      path: '/fixture/sample', manifest: { name: 'sample' }, hooksConfig: { Stop: [], PostToolUse: [] },
+      mcpServers: { preview: { command: 'node', args: [] }, local: { command: 'node', args: [] } },
+    }
+    spyOn(loader, 'loadAllPlugins').mockResolvedValue({ enabled: [plugin], disabled: [], errors: [] })
+  }
+  using panel = openPanel(args)
+  if (args === 'manage') {
+    await panel.waitFor('sample')
+    await panel.press('\r')
+  }
+  const details = await panel.waitFor('MCP Servers:')
+  expect(details).not.toContain('[object Object]')
+  expect(details).not.toContain('fake-private-argument')
+  expect(details).not.toContain('private-source')
+  expect(details).toContain('configured')
+  expect(details).toContain('./hooks.json')
+  expect(details).toContain('PreToolUse')
+  expect(details.match(/\bStop\b/g)).toHaveLength(1)
+  expect(details.match(/\.\/servers\.json/g)).toHaveLength(1)
+  expect(details.match(/\bpreview\b/g)).toHaveLength(1)
+  if (args === 'manage') {
+    expect(details).toContain('sample @ wanted')
+    expect(details).toContain('PostToolUse')
+    expect(details).toContain('MCP Servers: preview, local')
+  } else {
+    expect(details).toContain('Commands: ./commands/check.md')
+    expect(details).toContain('Agents: ./agents/read.md')
+  }
+  expect(load).not.toHaveBeenCalled()
+  expect(installation.installPluginFromMarketplace).not.toHaveBeenCalled()
+})
+
+test('marketplace details show command keys and deduplicate agent paths without displaying command bodies', async () => {
+  const entry = PluginMarketplaceEntrySchema().parse({
+    name: 'sample', source: './plugins/sample',
+    commands: { inspect: { content: 'private-command-body' } },
+    agents: ['./agents/read.md', './agents/read.md'],
+  })
+  spyOn(markets, 'getMarketplace').mockResolvedValue({
+    name: 'wanted', owner: { name: 'Fixture' }, plugins: [entry],
+  })
+  using panel = openPanel('install sample@wanted')
+  const details = await panel.waitFor('Plugin Details')
+  expect(details).toContain('Commands: inspect')
+  expect(details).not.toContain('private-command-body')
+  expect(details.match(/\.\/agents\/read\.md/g)).toHaveLength(1)
+  expect(installation.installPluginFromMarketplace).not.toHaveBeenCalled()
+})
+
+test('installed component names merge command metadata and overlapping directories', async () => {
+  using root = mkdtempDisposableSync(join(tmpdir(), 'plugin-components-'))
+  const commandsPath = join(root.path, 'commands')
+  const agentsPath = join(root.path, 'agents')
+  mkdirSync(commandsPath)
+  mkdirSync(agentsPath)
+  writeFileSync(join(commandsPath, 'inspect.md'), 'private-file-body')
+  writeFileSync(join(agentsPath, 'review.md'), 'private-agent-body')
+  const plugin: LoadedPlugin = {
+    name: 'sample', source: 'sample@wanted', repository: 'sample@wanted',
+    path: root.path, manifest: { name: 'sample' },
+    commandsPath, commandsMetadata: {
+      inspect: { source: './commands/inspect.md' },
+      inline: { content: 'private-inline-body' },
+    },
+    agentsPath, agentsPaths: [agentsPath],
+  }
+  spyOn(loader, 'loadAllPlugins').mockResolvedValue({ enabled: [plugin], disabled: [], errors: [] })
+  using panel = openPanel('manage')
+  await panel.waitFor('sample')
+  await panel.press('\r')
+  const details = await panel.waitFor('Installed components:')
+  expect(details).toContain('Commands: inspect, inline')
+  expect(details.match(/\binspect\b/g)).toHaveLength(1)
+  expect(details.match(/\breview\b/g)).toHaveLength(1)
+  expect(details).not.toContain('private-')
+  expect(details).not.toContain(root.path)
+})
+
 test('opening an installed plugin from its marketplace allows marking and unmarking an update', async () => {
   const plugin = { ...builtin, isBuiltin: false, source: 'sample@wanted', repository: 'sample@wanted' }
   spyOn(loader, 'loadAllPlugins').mockResolvedValue({ enabled: [plugin], disabled: [], errors: [] })

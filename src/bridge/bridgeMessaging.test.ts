@@ -6,10 +6,15 @@ import {
   SDKControlInitializeResponseSchema,
   SDKControlRequestSchema,
 } from '../entrypoints/sdk/controlSchemas.js'
-import { BoundedUUIDSet, handleIngressMessage, handleServerControlRequest } from './bridgeMessaging.js'
+import {
+  BoundedUUIDSet,
+  handleIngressMessage,
+  handleServerControlRequest,
+  type ServerControlRequestHandlers,
+} from './bridgeMessaging.js'
 import { createV1ReplTransport } from './replBridgeTransport.js'
 
-function send(request: unknown) {
+function send(request: unknown, options: Pick<ServerControlRequestHandlers, 'onSetModel' | 'outboundOnly'> = {}) {
   const transport = createV1ReplTransport(new HybridTransport(new URL('ws://127.0.0.1/fixture')))
   const write = spyOn(transport, 'write').mockResolvedValue(undefined)
   const modes: string[] = []
@@ -19,6 +24,7 @@ function send(request: unknown) {
       undefined, undefined, incoming => handleServerControlRequest(incoming, {
         sessionId: 'fixture',
         transport,
+        ...options,
         onSetPermissionMode(mode) {
           modes.push(mode)
           return { ok: false, error: 'Unavailable in this session' }
@@ -30,6 +36,22 @@ function send(request: unknown) {
     transport.close()
   }
 }
+
+test('bridge set_model distinguishes a reset from an omitted override and acknowledges each request', () => {
+  const overrides: (string | undefined)[] = []
+  const onSetModel = (model: string | undefined) => { overrides.push(model) }
+  for (const fields of [{ model: 'named' }, { model: 'default' }, { model: null }, {}]) {
+    const { replies } = send({ subtype: 'set_model', ...fields }, { onSetModel })
+    const receipt = {
+      type: 'control_response', session_id: 'fixture',
+      response: { subtype: 'success', request_id: 'legacy' },
+    } as const
+    expect(replies).toEqual([receipt])
+  }
+  const blocked = send({ subtype: 'set_model', model: null }, { onSetModel, outboundOnly: true })
+  expect(blocked.replies).toMatchObject([{ response: { subtype: 'error', request_id: 'legacy' } }])
+  expect(overrides).toEqual(['named', 'default', 'default', undefined])
+})
 
 test('bridge initialization replies with SDK capabilities for absent, empty and partial hook maps', () => {
   const partial = { PreToolUse: [{ hookCallbackIds: ['review'], matcher: 'Read' }] }

@@ -3294,10 +3294,17 @@ export function REPL({
       });
       setMessages(prev => [...prev, userMessage]);
 
-      // Send to remote session
-      await activeRemote.sendMessage(remoteContent, {
+      const confirmed = await activeRemote.sendMessage(remoteContent, {
         uuid: userMessage.uuid
-      });
+      })
+      // The remote may have accepted the turn even if its acknowledgement was lost.
+      if (!confirmed && messagesRef.current.some(message => message.uuid === userMessage.uuid)) {
+        const warning = createSystemMessage(
+          'Delivery unconfirmed. Check the remote session before resending.',
+          'warning',
+        )
+        setMessages(prev => [...prev, warning])
+      }
       return;
     }
 

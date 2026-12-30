@@ -311,7 +311,8 @@ export function handleServerControlRequest(
       break
 
     case 'set_model':
-      onSetModel?.(request.request.model)
+      // An omitted override defers to the caller. Only an explicit null resets it.
+      onSetModel?.(request.request.model === null ? 'default' : request.request.model)
       response = {
         type: 'control_response',
         response: {

@@ -46,6 +46,22 @@ type MarketplaceInfo = {
   installedCount: number;
   source?: string;
 };
+
+// Display inline configuration keys and relative paths without exposing bundle URLs.
+export function pluginComponentNames(
+  ...sources: Array<InstallablePlugin['entry']['commands' | 'agents' | 'hooks' | 'mcpServers']>
+): string[] {
+  const names = new Set<string>()
+  for (const entry of sources.flat()) {
+    if (typeof entry === 'string') {
+      names.add(URL.canParse(entry) ? 'configured' : entry)
+    } else if (entry) {
+      for (const name of Object.keys(entry)) names.add(name)
+    }
+  }
+  return [...names]
+}
+
 export function BrowseMarketplace({
   error,
   setError,
@@ -644,18 +660,18 @@ export function BrowseMarketplace({
           <Text bold>Will install:</Text>
           {selectedPlugin.entry.commands && <Text dimColor>
               · Commands:{' '}
-              {Array.isArray(selectedPlugin.entry.commands) ? selectedPlugin.entry.commands.join(', ') : Object.keys(selectedPlugin.entry.commands).join(', ')}
+              {pluginComponentNames(selectedPlugin.entry.commands).join(', ')}
             </Text>}
           {selectedPlugin.entry.agents && <Text dimColor>
               · Agents:{' '}
-              {Array.isArray(selectedPlugin.entry.agents) ? selectedPlugin.entry.agents.join(', ') : Object.keys(selectedPlugin.entry.agents).join(', ')}
+              {pluginComponentNames(selectedPlugin.entry.agents).join(', ')}
             </Text>}
           {selectedPlugin.entry.hooks && <Text dimColor>
-              · Hooks: {Object.keys(selectedPlugin.entry.hooks).join(', ')}
+              · Hooks: {pluginComponentNames(selectedPlugin.entry.hooks).join(', ')}
             </Text>}
           {selectedPlugin.entry.mcpServers && <Text dimColor>
               · MCP Servers:{' '}
-              {Array.isArray(selectedPlugin.entry.mcpServers) ? selectedPlugin.entry.mcpServers.join(', ') : typeof selectedPlugin.entry.mcpServers === 'object' ? Object.keys(selectedPlugin.entry.mcpServers).join(', ') : 'configured'}
+              {pluginComponentNames(selectedPlugin.entry.mcpServers).join(', ')}
             </Text>}
           {!selectedPlugin.entry.commands && !selectedPlugin.entry.agents && !selectedPlugin.entry.hooks && !selectedPlugin.entry.mcpServers && <>
                 {typeof selectedPlugin.entry.source === 'object' && 'source' in selectedPlugin.entry.source && (selectedPlugin.entry.source.source === 'github' || selectedPlugin.entry.source.source === 'url' || selectedPlugin.entry.source.source === 'npm' || selectedPlugin.entry.source.source === 'pip') ? <Text dimColor>

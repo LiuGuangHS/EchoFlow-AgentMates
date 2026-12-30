@@ -1,6 +1,7 @@
 // Supplies the same MACRO.VERSION as the CLI when this file runs on its own.
 import '../../preload.ts'
 import { afterAll, beforeAll, expect, mock, spyOn, test } from 'bun:test'
+import { APIError } from '@anthropic-ai/sdk'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -52,7 +53,7 @@ import * as repository from '../utils/detectRepository.js'
 import { createFileStateCacheWithSizeLimit } from '../utils/fileStateCache.js'
 import * as worktrees from '../utils/getWorktreePaths.js'
 import * as git from '../utils/git.js'
-import { createAssistantMessage, createUserMessage } from '../utils/messages.js'
+import { createAssistantMessage, createSystemAPIErrorMessage, createUserMessage } from '../utils/messages.js'
 import * as plans from '../utils/plans.js'
 import * as releases from '../utils/releaseNotes.js'
 import { SandboxManager } from '../utils/sandbox/sandbox-adapter.js'
@@ -66,6 +67,7 @@ import { ViewHookMode } from './hooks/ViewHookMode.js'
 import { ChannelsNotice } from './LogoV2/ChannelsNotice.js'
 import { LogoV2 } from './LogoV2/LogoV2.js'
 import { LogSelector } from './LogSelector.js'
+import { copyTextOf, isNavigableMessage, MESSAGE_ACTIONS } from './messageActions.js'
 import { MCPAgentServerMenu } from './mcp/MCPAgentServerMenu.js'
 import { MCPRemoteServerMenu } from './mcp/MCPRemoteServerMenu.js'
 import { MCPStdioServerMenu } from './mcp/MCPStdioServerMenu.js'
@@ -191,6 +193,24 @@ function terminal(node: React.ReactElement, state = getDefaultAppState(), column
 
   return { text, press, waitFor, [Symbol.dispose]: () => update(null) }
 }
+
+test('copying a navigable API error falls back to the error only when text is missing', () => {
+  const error = new APIError(503, undefined, 'fixture unavailable', undefined)
+  const message = createSystemAPIErrorMessage(error, 20, 1, 3)
+  const copyAction = MESSAGE_ACTIONS.find(action => action.key === 'c')!
+  const copy = mock<(text: string) => void>()
+  for (const [entry, expected] of [
+    [message, String(error)],
+    [{ ...message, content: undefined }, String(error)],
+    [{ ...message, content: '' }, ''],
+    [{ ...message, content: 'retrying' }, 'retrying'],
+  ] as const) {
+    expect(isNavigableMessage(entry)).toBe(true)
+    expect(copyTextOf(entry)).toBe(expected)
+    copyAction.run(entry, { copy, edit: async () => {} })
+  }
+  expect(copy.mock.calls).toEqual([[String(error)], [String(error)], [''], ['retrying']])
+})
 
 test('the optional session survey identifies the product and all four responses', () => {
   using view = terminal(<FeedbackSurveyView onSelect={noop} inputValue="" setInputValue={noop} />)
