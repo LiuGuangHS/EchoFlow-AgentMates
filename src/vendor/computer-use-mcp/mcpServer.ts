@@ -38,6 +38,7 @@ import {
 } from "./toolCalls.js";
 import { buildComputerUseTools } from "./tools.js";
 import {
+  checkLegacyAccess,
   defersLockAcquire as legacyDefersLockAcquire,
   handleToolCall as legacyHandleToolCall,
   hasHeldMouseForSession,
@@ -251,8 +252,7 @@ export function bindSessionContext(
     }
     // ─── Static request validation (semantic face only) ───────────────────
     // Runs before the lock so a malformed call costs nothing: no cross-process
-    // lock acquisition, no TCC probe, no approval dialog. The legacy face
-    // validates inside its own dispatch and has no equivalent pure stage.
+    // lock acquisition, no TCC probe, no approval dialog.
     if (!legacyPixelFace && !adapter.isDisabled()) {
       const invalid = staticRequestError(
         name,
@@ -269,6 +269,13 @@ export function bindSessionContext(
     // cross-process locks (O_EXCL file) await the real primitive here
     // instead of pre-computing + feeding a fake sync result.
     if (ctx.checkCuLock) {
+      // A new lock activates the host overlay. Check access before taking
+      // it, then let the dispatcher recheck after the asynchronous handoff.
+      if (legacyPixelFace && !toolDefersLockAcquire(name)) {
+        const access = await checkLegacyAccess(adapter)
+        if (isAborted()) return cancellationResult('Computer Use cancelled before lock acquisition.', true)
+        if ('content' in access) return { ...access, [NATIVE_CALL_NOT_DISPATCHED]: true }
+      }
       const lock = await ctx.checkCuLock();
       if (isAborted()) {
         return cancellationResult('Computer Use cancelled before lock acquisition.', true, lock)

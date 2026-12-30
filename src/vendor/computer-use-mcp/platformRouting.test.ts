@@ -131,28 +131,29 @@ function makeDarwinAdapter(): ComputerUseHostAdapter {
   }
 }
 
-function makeWindowsAdapter(calls: string[]): ComputerUseHostAdapter {
+const monitorGeometry = { width: 100, height: 80, scaleFactor: 1, originX: 0, originY: 0 }
+const monitorImage = {
+  base64: Buffer.alloc(5_000, 1).toString('base64'),
+  width: 100,
+  height: 80,
+  displayWidth: 100,
+  displayHeight: 80,
+  originX: 0,
+  originY: 0,
+}
+
+function makeWindowsAdapter(
+  calls: string[],
+  { autoTargetDisplay = false } = {},
+): ComputerUseHostAdapter {
   const display: DisplayGeometry = {
+    ...monitorGeometry,
     id: 1,
     displayId: 1,
-    width: 100,
-    height: 80,
-    scaleFactor: 1,
-    originX: 0,
-    originY: 0,
     isPrimary: true,
     label: 'Test Display',
   }
-  const screenshot: ScreenshotResult = {
-    base64: Buffer.alloc(5_000, 1).toString('base64'),
-    width: 100,
-    height: 80,
-    displayWidth: 100,
-    displayHeight: 80,
-    displayId: 1,
-    originX: 0,
-    originY: 0,
-  }
+  const screenshot: ScreenshotResult = { ...monitorImage, displayId: 1 }
 
   const executor: ComputerExecutor = {
     capabilities: {
@@ -269,7 +270,7 @@ function makeWindowsAdapter(calls: string[]): ComputerUseHostAdapter {
       clipboardPasteMultiline: false,
       mouseAnimation: false,
       hideBeforeAction: true,
-      autoTargetDisplay: false,
+      autoTargetDisplay,
       clipboardGuard: false,
     }),
     getAutoUnhideEnabled: () => true,
@@ -719,6 +720,236 @@ describe('Computer Use platform routing', () => {
     } finally {
       await connection.close()
     }
+  })
+
+  for (const { name, args } of [
+    { name: 'request_access', args: { apps: ['Allowed App'], reason: 'Open a menu' } },
+    { name: 'request_teach_access', args: { apps: ['Allowed App'], reason: 'Show a menu' } },
+    { name: 'key', args: { text: 'a' } },
+  ]) {
+    test(`win32 legacy dispatcher stops ${name} before locking, teaching or input on OS denial`, async () => {
+      const calls: string[] = []
+      const adapter = makeWindowsAdapter(calls)
+      adapter.ensureOsPermissions = async () => {
+        calls.push('permissions')
+        return { granted: false }
+      }
+      const result = await legacyHandleToolCall(adapter, name, args, {
+        allowedApps: [],
+        userDeniedBundleIds: [],
+        grantFlags: DEFAULT_GRANT_FLAGS,
+        coordinateMode: 'pixels',
+        checkCuLock() {
+          calls.push('check')
+          return { holder: undefined, isSelf: false }
+        },
+        acquireCuLock() { calls.push('acquire') },
+        onTeachModeActivated() { calls.push('teach') },
+        async onTeachStep() { throw new Error('unexpected teach step') },
+      })
+      expect(calls).toEqual(['permissions'])
+      expect(result).toMatchObject({
+        isError: true,
+        telemetry: { error_kind: 'tcc_not_granted' },
+      })
+    })
+  }
+
+  test.each(['request_teach_access', 'key'])('win32 binder refuses %s before acquiring the async session lock', async name => {
+    const calls: string[] = []
+    const adapter = makeWindowsAdapter(calls)
+    adapter.ensureOsPermissions = async () => {
+      calls.push('permissions')
+      return { granted: false }
+    }
+    const dispatch = bindSessionContext(adapter, 'pixels', makeSessionContext({
+      async checkCuLock() {
+        calls.push('check')
+        return { holder: undefined, isSelf: false }
+      },
+      async acquireCuLock() { calls.push('acquire') },
+      onTeachModeActivated() { calls.push('teach') },
+      async onTeachStep() { throw new Error('unexpected teach step') },
+    }))
+    const result = await dispatch(name, { apps: ['Allowed App'], reason: 'Help', text: 'a' })
+    expect(result).toMatchObject({ isError: true, telemetry: { error_kind: 'tcc_not_granted' } })
+    expect(calls).toEqual(['permissions'])
+  })
+
+  test('win32 rechecks OS permission after taking the session lock', async () => {
+    const calls: string[] = []
+    const adapter = makeWindowsAdapter(calls)
+    let held = false
+    adapter.ensureOsPermissions = async () => ({ granted: !held })
+    const dispatch = bindSessionContext(adapter, 'pixels', makeSessionContext({
+      async checkCuLock() { return { holder: held ? 'self' : undefined, isSelf: held } },
+      async acquireCuLock() { held = true },
+    }))
+    const result = await dispatch('key', { text: 'a' })
+    expect(held).toBe(true)
+    expect(result).toMatchObject({ isError: true, telemetry: { error_kind: 'tcc_not_granted' } })
+    expect(calls).toEqual([])
+  })
+
+  test('win32 MCP starts teaching only after the host grants OS permissions', async () => {
+    const calls: string[] = []
+    const adapter = makeWindowsAdapter(calls)
+    let granted = false
+    adapter.ensureOsPermissions = async () => ({ granted })
+    const connection = await connect(adapter, makeSessionContext({
+      onTeachModeActivated() { calls.push('teach') },
+      async onTeachStep() { throw new Error('unexpected teach step') },
+      async onTeachPermissionRequest() { throw new Error('unexpected per-app prompt') },
+    }))
+    const request = {
+      name: 'request_teach_access',
+      arguments: { apps: ['Allowed App'], reason: 'Show a menu' },
+    }
+    try {
+      expect((await connection.client.callTool(request)).isError).toBe(true)
+      expect(calls).toEqual([])
+      granted = true
+      expect((await connection.client.callTool(request)).isError).toBeFalsy()
+      expect(calls).toEqual(['teach'])
+    } finally {
+      await connection.close()
+    }
+  })
+
+  test('win32 monitor labels round-trip legacy IDs across reordered and unidentified displays', async () => {
+    const adapter = makeWindowsAdapter([])
+    const monitors = [
+      { ...monitorGeometry, label: 'Unavailable' },
+      { ...monitorGeometry, id: 2, name: 'Desk', originX: 100 },
+      { ...monitorGeometry, displayId: 1, label: 'Desk' },
+    ]
+    adapter.executor.listDisplays = async () => monitors
+    const pins: (number | undefined)[] = []
+    const dispatch = bindSessionContext(adapter, 'pixels', makeSessionContext({
+      onDisplayPinned: id => pins.push(id),
+    }))
+    const shot = await dispatch('screenshot', {})
+    expect(shot.content[0]).toEqual({
+      type: 'text', text: expect.stringContaining('Other attached monitors: "Desk (2)".'),
+    })
+    monitors.reverse()
+    expect((await dispatch('switch_display', { display: 'Desk (2)' })).isError).toBeFalsy()
+    expect((await dispatch('switch_display', { display: 'Unavailable' })).isError).toBe(true)
+    expect(pins).toEqual([2])
+  })
+
+  test('win32 ignores unidentified monitors when only one usable screen remains', async () => {
+    const adapter = makeWindowsAdapter([])
+    adapter.executor.listDisplays = async () => [
+      { ...monitorGeometry, displayId: 1, label: 'Desk' },
+      { ...monitorGeometry, label: 'Unavailable' },
+    ]
+    const dispatch = bindSessionContext(adapter, 'pixels', makeSessionContext({
+      onDisplayPinned() { throw new Error('unexpected pin') },
+    }))
+    expect((await dispatch('screenshot', {})).content).toEqual([expect.objectContaining({ type: 'image' })])
+    const opened = await dispatch('open_application', { app: 'Allowed App' })
+    expect(opened.isError).toBeFalsy()
+    expect(opened.content[0]).toEqual({ type: 'text', text: 'Opened "Allowed App".' })
+    expect(await dispatch('switch_display', { display: 'Desk' })).toMatchObject({
+      isError: true, telemetry: { error_kind: 'bad_args' },
+    })
+  })
+
+  test('win32 recognizes display zero on repeat captures and when switching monitors', async () => {
+    const adapter = makeWindowsAdapter([], { autoTargetDisplay: true })
+    const left = { ...monitorGeometry, displayId: 0, label: 'Left' }
+    const right = { ...monitorGeometry, displayId: 1, label: 'Right', originX: 100 }
+    adapter.executor.listDisplays = async () => [left, right]
+    adapter.executor.resolvePrepareCapture = async ({ preferredDisplayId }) => {
+      const display = preferredDisplayId === 1 ? right : left
+      return { ...monitorImage, ...display, display, hidden: [] }
+    }
+    let selected: number | undefined
+    const dispatch = bindSessionContext(adapter, 'pixels', makeSessionContext({
+      getSelectedDisplayId: () => selected,
+      getDisplayPinnedByModel: () => selected !== undefined,
+      onDisplayPinned: id => { selected = id },
+    }))
+    const first = await dispatch('screenshot', {})
+    expect(first.screenshot?.displayId).toBe(0)
+    expect(first.content[0]).toEqual({
+      type: 'text', text: expect.stringContaining('This screenshot was taken on monitor "Left".'),
+    })
+    expect((await dispatch('screenshot', {})).content).toEqual([expect.objectContaining({ type: 'image' })])
+    expect((await dispatch('switch_display', { display: 'Right' })).isError).toBeFalsy()
+    const changed = await dispatch('screenshot', {})
+    expect(changed.screenshot?.displayId).toBe(1)
+    expect(changed.content[0]).toEqual({
+      type: 'text',
+      text: expect.stringContaining('monitor "Right", which is different from your previous screenshot (taken on "Left").'),
+    })
+    expect((await dispatch('switch_display', { display: 'Left' })).isError).toBeFalsy()
+    expect(selected).toBe(0)
+  })
+
+  test('win32 treats a restored zero as missing when no monitor has ID zero', async () => {
+    const adapter = makeWindowsAdapter([])
+    adapter.executor.listDisplays = async () => [
+      { ...monitorGeometry, displayId: 1, label: 'Desk' },
+      { ...monitorGeometry, displayId: 2, label: 'Side', originX: 100 },
+    ]
+    const dispatch = bindSessionContext(adapter, 'pixels', makeSessionContext({
+      getLastScreenshotDims: () => ({ ...monitorGeometry, displayId: 0, displayWidth: 100, displayHeight: 80 }),
+    }))
+    const shot = await dispatch('screenshot', {})
+    expect(shot.screenshot?.displayId).toBe(1)
+    expect(shot.content[0]).toEqual({
+      type: 'text', text: 'This screenshot was taken on monitor "Desk". Other attached monitors: "Side".',
+    })
+  })
+
+  test.each(['displayId', 'id'])('win32 atomic capture accepts zero from display.%s', async field => {
+    const adapter = makeWindowsAdapter([], { autoTargetDisplay: true })
+    adapter.executor.resolvePrepareCapture = async () => ({
+      ...monitorImage, display: { ...monitorGeometry, [field]: 0 }, hidden: [],
+    })
+    const selected: number[] = []
+    const dispatch = bindSessionContext(adapter, 'pixels', makeSessionContext({
+      onResolvedDisplayUpdated: id => selected.push(id),
+    }))
+    expect((await dispatch('screenshot', {})).screenshot?.displayId).toBe(0)
+    expect(selected).toEqual([0])
+  })
+
+  test('win32 atomic capture retries resolution until the host identifies a display', async () => {
+    const adapter = makeWindowsAdapter([], { autoTargetDisplay: true })
+    const autoResolve: boolean[] = []
+    let resolvedDisplayId: number | undefined
+    adapter.executor.listDisplays = async () => [
+      { ...monitorGeometry, displayId: 1, label: 'Desk' },
+      { ...monitorGeometry, displayId: 2, label: 'Side', originX: 100 },
+    ]
+    adapter.executor.resolvePrepareCapture = async options => {
+      autoResolve.push(options.autoResolve)
+      return { ...monitorImage, resolvedDisplayId, display: monitorGeometry, hidden: [] }
+    }
+    const selected: number[] = []
+    const resolved: string[] = []
+    const dispatch = bindSessionContext(adapter, 'pixels', makeSessionContext({
+      getSelectedDisplayId: () => selected.at(-1) ?? 1,
+      getDisplayResolvedForApps: () => resolved.at(-1),
+      onResolvedDisplayUpdated: id => selected.push(id),
+      onDisplayResolvedForApps: key => resolved.push(key),
+    }))
+    const unknown = await dispatch('screenshot', {})
+    expect(unknown.isError).toBeFalsy()
+    expect(unknown.screenshot?.displayId).toBeUndefined()
+    expect(selected).toHaveLength(0)
+    expect(resolved).toHaveLength(0)
+    expect(unknown.content).toEqual([expect.objectContaining({ type: 'image' })])
+
+    resolvedDisplayId = 2
+    expect((await dispatch('screenshot', {})).screenshot?.displayId).toBe(2)
+    expect((await dispatch('screenshot', {})).screenshot?.displayId).toBe(2)
+    expect(selected).toEqual([2])
+    expect(resolved).toEqual(['all-supported-apps'])
+    expect(autoResolve).toEqual([true, true, false])
   })
 
   test('win32 MCP calls reach the legacy pixel/Python executor surface', async () => {

@@ -227,10 +227,9 @@ export interface ComputerUseHostAdapter {
   createReplRuntime?(): import('./replProtocol.js').ComputerUseReplRuntime;
 
   /**
-   * TCC state check — Accessibility + Screen Recording on macOS. Pure check,
-   * no dialog, no relaunch. When either is missing, `request_access` threads
-   * the state through to the renderer which shows a toggle panel; all other
-   * tools return a tool error.
+   * Pure host OS permission check, including Accessibility and Screen
+   * Recording on macOS. The host owns permission guidance. Windows checks
+   * before taking the session lock and again before dispatching input.
    */
   ensureOsPermissions(): Promise<
     { granted: boolean; accessibility?: boolean; screenRecording?: boolean }

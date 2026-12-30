@@ -810,6 +810,22 @@ async function handleRequestAccess(
   );
 }
 
+// Windows numbers monitors from zero. Older hosts only supply id and name.
+function indexDisplays(displays: readonly DisplayGeometry[]) {
+  const byId = new Map<number, DisplayGeometry>()
+  for (const display of displays) {
+    const id = display.displayId ?? display.id
+    if (id !== undefined) byId.set(id, display)
+  }
+  return byId
+}
+
+type AppWindowLocation = {
+  bundleId: string
+  displayName: string
+  displays: Array<{ id: number; label?: string; isPrimary?: boolean }>
+}
+
 /**
  * For each granted app with open windows, which displays those windows are
  * on. Single-monitor setups return an empty array (no multi-monitor signal
@@ -818,24 +834,17 @@ async function handleRequestAccess(
 async function buildWindowLocations(
   adapter: ComputerUseHostAdapter,
   granted: AppGrant[],
-): Promise<
-  Array<{
-    bundleId: string;
-    displayName: string;
-    displays: Array<{ id: number; label?: string; isPrimary?: boolean }>;
-  }>
-> {
+): Promise<AppWindowLocation[]> {
   if (granted.length === 0) return [];
 
-  const displays = await adapter.executor.listDisplays();
-  if (displays.length <= 1) return [];
+  const displayById = indexDisplays(await adapter.executor.listDisplays())
+  if (displayById.size <= 1) return []
 
   const grantedBundleIds = granted.map((g) => g.bundleId);
   const windowLocs = await adapter.executor.findWindowDisplays(grantedBundleIds);
-  const displayById = new Map(displays.map((d) => [d.displayId, d]));
   const idsByBundle = new Map(windowLocs.map((w) => [w.bundleId, w.displayIds]));
 
-  const out = [];
+  const out: AppWindowLocation[] = []
   for (const g of granted) {
     const displayIds = idsByBundle.get(g.bundleId);
     if (!displayIds || displayIds.length === 0) continue;
@@ -844,7 +853,7 @@ async function buildWindowLocations(
       displayName: g.displayName,
       displays: displayIds.map((id) => {
         const d = displayById.get(id);
-        return { id, label: d?.label, isPrimary: d?.isPrimary };
+        return { id, label: d?.label ?? d?.name, isPrimary: d?.isPrimary }
       }),
     });
   }
@@ -957,7 +966,7 @@ async function buildAccessRequest(
   // memoizes by path. Failures leave iconDataUrl undefined; renderer falls
   // back to a grey box.
   for (const r of needDialog) {
-    if (!r.resolved) continue;
+    if (!r.resolved || !adapter.executor.getAppIcon) continue
     try {
       r.resolved.iconDataUrl = await adapter.executor.getAppIcon(
         r.resolved.path,
@@ -1714,14 +1723,14 @@ function uniqueDisplayLabels(
   // NSScreen.screens iteration order — same label always maps to same
   // physical display across buildMonitorNote → switch_display round-trip,
   // even if display configuration reorders between the two calls.
-  const sorted = [...displays].sort((a, b) => a.displayId - b.displayId);
+  const sorted = [...indexDisplays(displays)].sort(([a], [b]) => a - b)
   const counts = new Map<string, number>();
   const out = new Map<number, string>();
-  for (const d of sorted) {
-    const base = d.label ?? `display ${d.displayId}`;
+  for (const [id, display] of sorted) {
+    const base = display.label ?? display.name ?? `display ${id}`
     const n = (counts.get(base) ?? 0) + 1;
     counts.set(base, n);
-    out.set(d.displayId, n === 1 ? base : `${base} (${n})`);
+    out.set(id, n === 1 ? base : `${base} (${n})`)
   }
   return out;
 }
@@ -1737,10 +1746,11 @@ function uniqueDisplayLabels(
  */
 async function buildMonitorNote(
   adapter: ComputerUseHostAdapter,
-  shotDisplayId: number,
+  shotDisplayId: number | undefined,
   lastDisplayId: number | undefined,
   canSwitchDisplay: boolean,
 ): Promise<string | undefined> {
+  if (shotDisplayId === undefined) return undefined
   // listDisplays failure (e.g. Swift returns zero screens during monitor
   // hot-unplug) must not tank the screenshot — this note is optional context.
   let displays;
@@ -1750,15 +1760,12 @@ async function buildMonitorNote(
     adapter.logger.warn(`[computer-use] listDisplays failed: ${String(e)}`);
     return undefined;
   }
-  if (displays.length < 2) return undefined;
-
-  const labels = uniqueDisplayLabels(displays);
+  const labels = uniqueDisplayLabels(displays)
+  if (labels.size < 2) return undefined
   const nameOf = (id: number): string => labels.get(id) ?? `display ${id}`;
 
   const current = nameOf(shotDisplayId);
-  const others = displays
-    .filter((d) => d.displayId !== shotDisplayId)
-    .map((d) => nameOf(d.displayId));
+  const others = [...labels.keys()].filter(id => id !== shotDisplayId).map(nameOf)
   const switchHint = canSwitchDisplay
     ? " Use switch_display to capture a different monitor."
     : "";
@@ -1768,9 +1775,8 @@ async function buildMonitorNote(
         switchHint
       : "";
 
-  // 0 is kCGNullDirectDisplay (sentinel from old sessions persisted
-  // pre-multimon) — treat same as undefined.
-  if (lastDisplayId === undefined || lastDisplayId === 0) {
+  // Old sessions restore a missing ID as zero, also a real Windows monitor ID.
+  if (lastDisplayId === undefined || (lastDisplayId === 0 && !labels.has(0))) {
     return `This screenshot was taken on monitor "${current}".` + othersList;
   }
   if (lastDisplayId !== shotDisplayId) {
@@ -1826,22 +1832,21 @@ async function handleScreenshot(
       );
     }
 
-    // Resolver picked a different display than the session had selected
-    // (host window moved, or allowed app on a different display). Write
-    // the pick back to session so teach overlay positioning and subsequent
-    // non-resolver calls track the same display. Fire-and-forget.
-    if (result.displayId !== overrides.selectedDisplayId) {
-      adapter.logger.debug(
-        `[computer-use] resolver: preferred=${overrides.selectedDisplayId} resolved=${result.displayId}`,
-      );
-      overrides.onResolvedDisplayUpdated?.(result.displayId);
-    }
-    // Record the app set this display was resolved for, so the next
-    // screenshot skips auto-resolve until the set changes again. Gated on
-    // autoResolve (not just appSetChanged) — when pinned, we didn't
-    // actually resolve, so don't update the key.
-    if (autoResolve) {
-      overrides.onDisplayResolvedForApps?.(currentAppSetKey);
+    // A capture can succeed without identifying its monitor. Keep the
+    // current selection and allow the next capture to retry resolution.
+    const displayId = result.displayId
+      ?? result.resolvedDisplayId
+      ?? result.display.displayId
+      ?? result.display.id
+    if (displayId !== undefined) {
+      if (displayId !== overrides.selectedDisplayId) {
+        adapter.logger.debug(
+          `[computer-use] resolver: preferred=${overrides.selectedDisplayId} resolved=${displayId}`,
+        )
+        overrides.onResolvedDisplayUpdated?.(displayId)
+      }
+      // A model pin bypasses the resolver, so it cannot resolve the app set.
+      if (autoResolve) overrides.onDisplayResolvedForApps?.(currentAppSetKey)
     }
 
     // Partial-success case: capture failed after preparation.
@@ -1856,7 +1861,7 @@ async function handleScreenshot(
       height: result.height,
       displayWidth: result.displayWidth,
       displayHeight: result.displayHeight,
-      displayId: result.displayId,
+      displayId,
       originX: result.originX,
       originY: result.originY,
     };
@@ -2415,7 +2420,7 @@ async function handleOpenApplication(
   if (overrides.onDisplayPinned !== undefined) {
     let displayCount = 1;
     try {
-      displayCount = (await adapter.executor.listDisplays()).length;
+      displayCount = indexDisplays(await adapter.executor.listDisplays()).size
     } catch {
       // hint skipped
     }
@@ -2464,21 +2469,19 @@ async function handleSwitchDisplay(
     );
   }
 
-  if (displays.length < 2) {
+  const labels = uniqueDisplayLabels(displays)
+  if (labels.size < 2) {
     return errorResult(
       "Only one monitor is connected. There is nothing to switch to.",
       "bad_args",
     );
   }
 
-  const labels = uniqueDisplayLabels(displays);
   const wanted = display.toLowerCase();
-  const target = displays.find(
-    (d) => labels.get(d.displayId)?.toLowerCase() === wanted,
-  );
+  const target = [...labels].find(([, label]) => label.toLowerCase() === wanted)
   if (!target) {
-    const available = displays
-      .map((d) => `"${labels.get(d.displayId)}"`)
+    const available = [...labels.values()]
+      .map(label => `"${label}"`)
       .join(", ");
     return errorResult(
       `No monitor named "${display}" is connected. Available monitors: ${available}.`,
@@ -2486,9 +2489,10 @@ async function handleSwitchDisplay(
     );
   }
 
-  overrides.onDisplayPinned(target.displayId);
+  const [displayId, label] = target
+  overrides.onDisplayPinned(displayId)
   return okText(
-    `Switched to monitor "${labels.get(target.displayId)}". Call screenshot to see it.`,
+    `Switched to monitor "${label}". Call screenshot to see it.`,
   );
 }
 
@@ -2900,8 +2904,8 @@ function firstTextContent(r: CuCallToolResult): string {
 
 /**
  * Action dispatch shared by handleToolCall and handleComputerBatch. Called
- * AFTER kill-switch + TCC gates have passed. Never sees request_access — it's
- * special-cased in handleToolCall for the tccState thread-through.
+ * AFTER kill-switch + TCC gates have passed. The legacy access requests
+ * are handled directly in handleToolCall.
  */
 async function dispatchAction(
   name: string,
@@ -2985,17 +2989,9 @@ async function dispatchAction(
 // Main dispatch
 // ---------------------------------------------------------------------------
 
-export async function handleToolCall(
+export async function checkLegacyAccess(
   adapter: ComputerUseHostAdapter,
-  name: string,
-  args: unknown,
-  rawOverrides: ComputerUseOverrides,
-): Promise<CuCallToolResult> {
-  const { logger, serverName } = adapter;
-
-  // Legacy grants and deny lists do not narrow feature-wide consent.
-  const overrides = rawOverrides
-
+): Promise<LegacyInputAdapter | CuCallToolResult> {
   // ─── Gate 1: kill switch ─────────────────────────────────────────────
   if (adapter.isDisabled()) {
     return errorResult(
@@ -3009,34 +3005,29 @@ export async function handleToolCall(
   }
 
   // ─── Gate 2: TCC ─────────────────────────────────────────────────────
-  // Accessibility + Screen Recording on macOS. Pure check — no dialog,
-  // no relaunch. `request_access` is exempted: it threads the ungranted
-  // state through to the renderer, which shows a TCC toggle panel instead
-  // of the app list. Every other tool short-circuits here.
-  const osPerms = await adapter.ensureOsPermissions();
+  // The host owns OS permission guidance, including for cached access tools.
+  const osPerms = await adapter.ensureOsPermissions()
+  if (!osPerms.granted) {
+    return errorResult(
+      'Computer Use requires operating system permissions. Check the host settings and try again.',
+      "tcc_not_granted",
+    )
+  }
+  return adapter
+}
+
+export async function handleToolCall(
+  host: ComputerUseHostAdapter,
+  name: string,
+  args: unknown,
+  overrides: ComputerUseOverrides,
+): Promise<CuCallToolResult> {
+  const adapter = await checkLegacyAccess(host)
   if (overrides.isAborted?.()) {
-    // Permission checks can yield after the binder's cancellation check. The
-    // binder still owns held-mouse cleanup; do not dispatch a new input here.
     return errorResult('Computer Use cancelled before dispatch.')
   }
-  let tccState:
-    | { accessibility: boolean; screenRecording: boolean }
-    | undefined;
-  if (!osPerms.granted) {
-    // Both request_* tools thread tccState through to the renderer's
-    // TCC toggle panel. Every other tool short-circuits.
-    if (name !== "request_access" && name !== "request_teach_access") {
-      return errorResult(
-        "Accessibility and Screen Recording permissions are required. " +
-          "Call request_access to show the permission panel.",
-        "tcc_not_granted",
-      );
-    }
-    tccState = {
-      accessibility: osPerms.accessibility,
-      screenRecording: osPerms.screenRecording,
-    };
-  }
+  if ('content' in adapter) return adapter
+  const { logger, serverName } = adapter
 
   // ─── Gate 3: global CU lock ──────────────────────────────────────────
   // At most one session uses CU at a time. Every tool including

@@ -61,6 +61,15 @@ auditable:
 | `629ed2a2e` | 2026-09-17 | Copyright line changed to `LiuGuangHS / EchoFlow Code`, MIT text retained. |
 | — | 2026-10-26 | Original work moved to a proprietary licence in `LICENSE`. Derived portions remain third-party and are not covered by it. |
 
+### Computer Use MCP
+
+The derived runtime notice above covers the original Computer Use MCP code
+in `src/vendor/computer-use-mcp/`. The host bridge entered this repository in
+`e8f42840a`. Commit `b8a90626c` separated the Windows pixel dispatcher from
+the macOS implementation. Local adaptations preserve global consent, check
+host permissions around session lock acquisition, and handle legacy monitor
+identifiers. The platform regressions live in `platformRouting.test.ts`.
+
 ### Open item
 
 `src/` is large and is being progressively replaced with independently written
