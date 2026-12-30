@@ -1,4 +1,4 @@
-import { useEffect, useEffectEvent, useLayoutEffect } from 'react'
+import { useEffect, useLayoutEffect, useRef } from 'react'
 import type { InputEvent, Key } from '../events/input-event.js'
 import useStdin from './use-stdin.js'
 
@@ -58,27 +58,22 @@ const useInput = (inputHandler: Handler, options: Options = {}) => {
     }
   }, [options.isActive, setRawMode])
 
-  // Register the listener once on mount so its slot in the EventEmitter's
-  // listener array is stable. If isActive were in the effect's deps, the
-  // listener would re-append on false→true, moving it behind listeners
-  // that registered while it was inactive — breaking
-  // stopImmediatePropagation() ordering.
-  const onInput = useEffectEvent((event: InputEvent) => {
-    if (options.isActive === false) {
-      return
-    }
-    const { input, key } = event
-
-    // If app is not supposed to exit on Ctrl+C, then let input listener handle it
-    // Note: discreteUpdates is called at the App level when emitting events,
-    // so all listeners are already within a high-priority update context.
-    if (!(input === 'c' && key.ctrl) || !internal_exitOnCtrlC) {
+  // This renderer leaves effect events on their initial callback for memo
+  // components. Publish only committed handlers, before the next keystroke.
+  const current = useRef<((event: InputEvent) => void) | undefined>(undefined)
+  useLayoutEffect(() => {
+    if (options.isActive === false) return
+    current.current = event => {
+      const { input, key } = event
+      if (internal_exitOnCtrlC && input === 'c' && key.ctrl) return
       inputHandler(input, key, event)
     }
-  })
+    return () => { current.current = undefined }
+  }, [inputHandler, options.isActive, internal_exitOnCtrlC])
 
+  // Keep the listener in its original slot for stopImmediatePropagation().
   useEffect(() => {
-    const handleData = (event: InputEvent) => onInput(event)
+    const handleData = (event: InputEvent) => current.current?.(event)
     internal_eventEmitter?.on('input', handleData)
 
     return () => {

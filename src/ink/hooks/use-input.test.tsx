@@ -8,7 +8,7 @@ import { renderToScreen } from '../render-to-screen.js'
 import useInput from './use-input.js'
 import useStdin from './use-stdin.js'
 
-test('Enter uses the current terminal action as soon as the new frame commits', () => {
+test.each(['plain', 'memo'])('Enter uses the current terminal action as soon as the %s frame commits', kind => {
   const actions: string[] = []
   const events = new EventEmitter()
   function Prompt() {
@@ -32,10 +32,11 @@ test('Enter uses the current terminal action as soon as the new frame commits', 
     return null
   }
 
+  const Frame = kind === 'memo' ? React.memo(Prompt) : Prompt
   function Terminal() {
     const stdin = useStdin()
     return <StdinContext.Provider value={{ ...stdin, internal_eventEmitter: events }}>
-      <Prompt />
+      <Frame />
     </StdinContext.Provider>
   }
 
