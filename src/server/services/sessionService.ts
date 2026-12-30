@@ -16,7 +16,7 @@ import { isMobileSidecar } from '../../utils/desktopBundledCli.js'
 import { getSideChat, isSideChatId, sideChatSummary } from './sideChatRegistry.js'
 import { readRuntimeHistory } from './runtimeHistory.js'
 import { splitSessionReferenceContext } from './sessionReferenceContext.js'
-import { isRealUserPrompt } from './trajectoryProjection.js'
+import { createTrajectoryToolKey, isRealUserPrompt, scopedTrajectoryToolId } from './trajectoryProjection.js'
 import { parseSessionCollaborationEnvelope } from '../../utils/sessionCollaborationEnvelope.js'
 import { isShutdownTeamPrompt } from '../../utils/swarm/teamShutdownPrompt.js'
 import { isTeamLeadNotice } from '../../utils/swarm/teamLeadNotice.js'
@@ -474,11 +474,11 @@ function chargeRetained(budget: TranscriptReadBudget, bytes: number): void {
 const MAX_FILE_HISTORY_BASELINE_PATHS = 10_000
 
 /**
- * Agent results keep their text: it carries the id that links the subagent
- * transcript. Other outputs, structured results and image data are dropped.
+ * A sourced receipt may precede its call, and other tools can reuse its id.
+ * Keep only a possible agent link until the full batch can resolve ownership.
  * Returns whether the entry changed.
  */
-function omitEntryToolOutputs(entry: RawEntry, agentToolUseIds: Set<string>): boolean {
+function omitEntryToolOutputs(entry: RawEntry, agentLink: (content: unknown) => string): boolean {
   let changed = false
   if (entry.toolUseResult !== undefined) {
     delete entry.toolUseResult
@@ -489,15 +489,9 @@ function omitEntryToolOutputs(entry: RawEntry, agentToolUseIds: Set<string>): bo
   entry.message!.content = content.map((block: unknown) => {
     if (!block || typeof block !== 'object') return block
     const record = block as Record<string, unknown>
-    if (record.type === 'tool_use' && typeof record.id === 'string' &&
-      (record.name === 'Agent' || record.name === 'Task')) {
-      agentToolUseIds.add(record.id)
-      return block
-    }
-    if (record.type === 'tool_result' && record.content !== undefined && record.content !== '' &&
-      !(typeof record.tool_use_id === 'string' && agentToolUseIds.has(record.tool_use_id))) {
+    if (record.type === 'tool_result' && record.content !== undefined && record.content !== '') {
       changed = true
-      return { ...record, content: '' }
+      return { ...record, content: typeof record.tool_use_id === 'string' ? agentLink(record.content) : '' }
     }
     const source = record.type === 'image' ? record.source as Record<string, unknown> | undefined : undefined
     if (source && typeof source === 'object' && 'data' in source) {
@@ -1557,7 +1551,18 @@ export class SessionService {
     parseComplete: boolean
   }> {
     const entries: RawEntry[] = []
-    const agentToolUseIds = new Set<string>()
+    const agentLink = (content: unknown) => {
+      if (Array.isArray(content)) {
+        // Skip output blocks before the first candidate instead of joining the whole result.
+        const start = content.findIndex(block => typeof block?.text === 'string' && block.text.includes('agentId:'))
+        if (start < 0) return ''
+        content = this.extractTextFromContent(content.slice(start).filter(Boolean))
+      }
+      if (typeof content !== 'string' || !content.includes('agentId:')) return ''
+      const id = this.extractAgentIdFromResultText(content)
+      // Detach the capture from a potentially large source string.
+      return id ? `agentId: ${Buffer.from(id).toString()}` : ''
+    }
     const { omission, mayContainEntry } = options
     const signal = options.signal ?? omission?.signal
     let parseComplete = true
@@ -1594,13 +1599,13 @@ export class SessionService {
             // Keep just the launch identity for late background notices, never the full tool output.
             const result = entry.toolUseResult as Record<string, unknown> | undefined
             const taskId = result?.backgroundTaskId ?? result?.background_task_id
-            omitEntryToolOutputs(entry, agentToolUseIds)
+            omitEntryToolOutputs(entry, agentLink)
             if (typeof taskId === 'string' && taskId) entry.toolUseResult = { backgroundTaskId: taskId }
           }
         } else if (omission) {
           // Snapshots are read (and charged) on their own and never become messages.
           if (entry.type === 'file-history-snapshot') continue
-          chargeRetained(omission, omitEntryToolOutputs(entry, agentToolUseIds)
+          chargeRetained(omission, omitEntryToolOutputs(entry, agentLink)
             ? JSON.stringify(entry).length
             : trimmed.length)
         }
@@ -2862,35 +2867,79 @@ export class SessionService {
     return match?.[1]
   }
 
-  private extractAgentResultLinks(messages: MessageEntry[]): Map<string, string> {
+  private extractAgentResultLinks(messages: MessageEntry[]) {
     const agentToolUseIds = new Set(
       messages.flatMap((message) => this.extractAgentToolUseIdsFromMessage(message)),
     )
-    const resultLinks = new Map<string, string>()
+    if (!agentToolUseIds.size) return []
+
+    const toolKey = createTrajectoryToolKey()
+    const counts = new Map<string, number>()
+    type Issuer = { launches: number; receipts: ContentBlock[] }
+    const issuers = new Map<string, Issuer>()
+    const calls: Array<{
+      toolUseId: string
+      ordinal: number
+      messageId: string
+      block: ContentBlock
+      issuer: Issuer
+    }> = []
+    let position = 0
 
     for (const message of messages) {
-      if (message.type !== 'tool_result' || !Array.isArray(message.content)) {
-        continue
-      }
+      if (!Array.isArray(message.content)) continue
+      const call = message.type === 'tool_use'
+      if (!call && message.type !== 'tool_result') continue
 
       for (const block of message.content as ContentBlock[]) {
-        if (block.type !== 'tool_result' || typeof block.tool_use_id !== 'string') {
-          continue
+        if (block.type !== message.type) continue
+        const toolUseId = call ? block.id : block.tool_use_id
+        if (typeof toolUseId !== 'string' || !agentToolUseIds.has(toolUseId)) continue
+
+        // A sidechain result may derive its parent from this very call.
+        // parentUuid alone is a sequential link, never an issuer.
+        const record = {
+          type: call ? 'assistant' : 'user',
+          uuid: message.id,
+          sourceToolAssistantUUID: message.sourceToolAssistantUUID,
+          isSidechain: message.isSidechain,
+          parent_tool_use_id: message.isSidechain && message.parentToolUseId === toolUseId
+            ? undefined : message.parentToolUseId,
         }
-        if (!agentToolUseIds.has(block.tool_use_id)) {
+        const key = toolKey(toolUseId, record, position++)
+        const issuer: Issuer = issuers.get(key) ?? { launches: 0, receipts: [] }
+        issuers.set(key, issuer)
+        if (!call) {
+          issuer.receipts.push(block)
           continue
         }
 
-        const agentId = this.extractAgentIdFromResultText(
-          this.extractTextFromContent(block.content),
-        )
-        if (agentId) {
-          resultLinks.set(block.tool_use_id, agentId)
+        // A sourced result can precede its launch. Close that slot before
+        // matching the next legacy result to a single outstanding call.
+        if (issuer.receipts.length) {
+          toolKey(toolUseId, { ...record, type: 'user', sourceToolAssistantUUID: message.id }, position)
+        }
+        issuer.launches++
+        const ordinal = (counts.get(toolUseId) ?? 0) + 1
+        counts.set(toolUseId, ordinal)
+        if (block.name === 'Agent' || block.name === 'Task') {
+          calls.push({ toolUseId, ordinal, messageId: message.id, block, issuer })
         }
       }
     }
 
-    return resultLinks
+    return calls.map(({ toolUseId, ordinal, messageId, block, issuer }) => {
+      const ids = new Set<string>()
+      for (const receipt of issuer.receipts) {
+        const id = this.extractAgentIdFromResultText(this.extractTextFromContent(receipt.content))
+        if (id) ids.add(id)
+      }
+      const agentId = issuer.launches === 1 && ids.size === 1 ? ids.values().next().value : undefined
+      return {
+        toolUseId, ordinal, messageId, block, receipts: issuer.receipts, agentId,
+        reused: counts.get(toolUseId)! > 1,
+      }
+    })
   }
 
   private namespaceSubagentContentIds(content: unknown, namespace: string): unknown {
@@ -2998,19 +3047,34 @@ export class SessionService {
     let loadedTranscriptCount = 0
     let loadedMessageCount = 0
     let subagentEvidenceComplete = true
-    const initialResultLinks = this.extractAgentResultLinks(messages)
-    if (messages.some((message) =>
-      this.extractAgentToolUseIdsFromMessage(message).some((id) => !initialResultLinks.has(id))
-    )) {
-      subagentEvidenceComplete = false
+    let pendingLinks: PendingLink[] = []
+    const enqueue = (batch: MessageEntry[], depth: number, ancestry: Set<string>) => {
+      // A resumed agent can share a single transcript across several calls.
+      // The file alone cannot attribute its writes to any one of those turns.
+      const groups = Map.groupBy(this.extractAgentResultLinks(batch), link =>
+        link.agentId && JSON.stringify([link.toolUseId, transcriptIdentity(link.agentId)]))
+      for (const group of groups.values()) {
+        const [link] = group
+        if (group.length !== 1 || !link?.agentId) {
+          subagentEvidenceComplete = false
+          continue
+        }
+        let parentToolUseId = link.toolUseId
+        if (link.reused) {
+          // Checkpoints join on block.id and parentToolUseId. Scope both
+          // ends in the merged view, including UUID-less legacy turns.
+          parentToolUseId = scopedTrajectoryToolId(JSON.stringify([link.toolUseId, link.ordinal]))
+          link.block.original_tool_use_id ??= link.toolUseId
+          link.block.id = parentToolUseId
+          for (const receipt of link.receipts) {
+            receipt.original_tool_use_id ??= link.toolUseId
+            receipt.tool_use_id = parentToolUseId
+          }
+        }
+        pendingLinks.push({ parentToolUseId, agentId: link.agentId, depth, ancestry })
+      }
     }
-    let pendingLinks: PendingLink[] = [...initialResultLinks.entries()]
-      .map(([parentToolUseId, agentId]) => ({
-        parentToolUseId,
-        agentId,
-        depth: 1,
-        ancestry: new Set<string>(),
-      }))
+    enqueue(messages, 1, new Set())
 
     while (pendingLinks.length > 0) {
       const newLinks = pendingLinks.filter(({ parentToolUseId, agentId, depth, ancestry }) => {
@@ -3060,21 +3124,7 @@ export class SessionService {
 
         const ancestry = new Set(link.ancestry)
         ancestry.add(transcriptIdentity(link.agentId))
-        const childResultLinks = this.extractAgentResultLinks(acceptedMessages)
-        if (acceptedMessages.some((message) =>
-          this.extractAgentToolUseIdsFromMessage(message)
-            .some((id) => !childResultLinks.has(id))
-        )) {
-          subagentEvidenceComplete = false
-        }
-        for (const [parentToolUseId, agentId] of childResultLinks) {
-          pendingLinks.push({
-            parentToolUseId,
-            agentId,
-            depth: link.depth + 1,
-            ancestry,
-          })
-        }
+        enqueue(acceptedMessages, link.depth + 1, ancestry)
       }
     }
 
@@ -5150,15 +5200,18 @@ export class SessionService {
     const rootTranscript = await this.readJsonlFileWithDiagnostics(found.filePath, { omission })
     const rootMessages = this.entriesToMessages(rootTranscript.entries, sessionId)
     const rootEvidenceComplete = rootTranscript.exists && rootTranscript.parseComplete
-    if (options?.includeSubagents === false) {
-      return { messages: rootMessages, transcriptEvidenceComplete: rootEvidenceComplete }
+    const subagentResult = options?.includeSubagents === false
+      ? { messages: rootMessages, subagentEvidenceComplete: true }
+      : await this.appendSubagentToolMessages(found.projectDir, sessionId, rootMessages, omission)
+    if (omission) {
+      // Link candidates have served their purpose, including any from ordinary tools.
+      for (const message of subagentResult.messages) {
+        if (message.type !== 'tool_result' || !Array.isArray(message.content)) continue
+        for (const block of message.content) {
+          if (block?.type === 'tool_result' && block.content) block.content = ''
+        }
+      }
     }
-    const subagentResult = await this.appendSubagentToolMessages(
-      found.projectDir,
-      sessionId,
-      rootMessages,
-      omission,
-    )
     return {
       messages: subagentResult.messages,
       transcriptEvidenceComplete: rootEvidenceComplete &&
@@ -6987,30 +7040,57 @@ export class SessionService {
     })
   }
 
-  private taskOwnersForTrim(messages: MessageEntry[]) {
+  private taskOwnersForTrim(messages: MessageEntry[], removedIds: Set<string>) {
     const root = messages.filter(message => !message.isSidechain && !message.parentToolUseId)
     const calls = new Set<string>()
-    const tasks = this.extractAgentResultLinks(root)
-    const agents = new Set(tasks.values())
-    let hasAgentCalls = false
+    const retainedCalls = new Set<string>()
+    const unresolvedRetainedCalls = new Set<string>()
+    const agents = new Set<string>()
+    const retainedAgents = new Set<string>()
+    const tasks = new Map<string, Set<string>>()
+    const addTask = (toolUseId: string, task: string) => {
+      const existing = tasks.get(toolUseId)
+      if (existing) existing.add(task)
+      else tasks.set(toolUseId, new Set([task]))
+    }
+    let retainedAgentCalls = false
+    // Match before splitting the transcript: a result after the cut may
+    // belong to an earlier launch, even when a later call reused its id.
+    for (const { messageId, toolUseId, agentId } of this.extractAgentResultLinks(root)) {
+      if (!removedIds.has(messageId)) {
+        retainedAgentCalls = true
+        if (agentId) retainedAgents.add(agentId)
+        else unresolvedRetainedCalls.add(toolUseId)
+      } else if (agentId) {
+        agents.add(agentId)
+        addTask(toolUseId, agentId)
+      }
+    }
     for (const message of root) {
       if (!Array.isArray(message.content)) continue
+      const removed = removedIds.has(message.id)
       if (message.type === 'tool_use') {
         for (const block of message.content as ContentBlock[]) {
           if (block?.type !== 'tool_use' || typeof block.id !== 'string') continue
-          calls.add(block.id)
-          if (block.name === 'Agent' || block.name === 'Task') hasAgentCalls = true
+          if (removed) calls.add(block.id)
+          else {
+            retainedCalls.add(block.id)
+            if (block.name !== 'Agent' && block.name !== 'Task') unresolvedRetainedCalls.add(block.id)
+          }
         }
-      } else if (message.type === 'tool_result' && message.toolUseResult && typeof message.toolUseResult === 'object') {
+      } else if (removed && message.type === 'tool_result' && message.toolUseResult && typeof message.toolUseResult === 'object') {
         const result = message.toolUseResult as Record<string, unknown>
         const task = result.backgroundTaskId
         const results = message.content.filter(block => block?.type === 'tool_result')
         if (typeof task === 'string' && results.length === 1 && !results[0].is_error && typeof results[0].tool_use_id === 'string') {
-          tasks.set(results[0].tool_use_id, task)
+          addTask(results[0].tool_use_id, task)
         }
       }
     }
-    return { calls, agents, tasks, hasAgentCalls }
+    for (const id of retainedCalls) calls.delete(id)
+    for (const id of unresolvedRetainedCalls) tasks.delete(id)
+    for (const id of retainedAgents) agents.delete(id)
+    return { calls, agents, tasks, retainedAgentCalls }
   }
 
   private async trimSessionUnderLock(
@@ -7064,10 +7144,7 @@ export class SessionService {
     const removedIds = new Set(removedMessageIds)
     // Notifications can arrive several turns late. Only discard a notice
     // when its originating call or agent belongs exclusively to the cut.
-    const removed = this.taskOwnersForTrim(activeMessages.slice(startIndex))
-    const retained = this.taskOwnersForTrim(activeMessages.slice(0, startIndex))
-    for (const id of retained.calls) removed.calls.delete(id)
-    for (const id of retained.agents) removed.agents.delete(id)
+    const removed = this.taskOwnersForTrim(activeMessages, removedIds)
     const kept = (entry: RawEntry, index: number): boolean => {
       // Resume replays these records even when their parent was removed.
       // Session settings, titles and unrecognized extensions are independent.
@@ -7083,11 +7160,14 @@ export class SessionService {
         const [notice] = this.taskNotificationsFromEntries([entry])
         if (notice?.ownerAgentId) {
           if (removed.agents.has(notice.ownerAgentId)) return false
-        } else if (notice && removed.calls.has(notice.toolUseId)) {
-          // Older nested agents reported bare leaf IDs also used by the root.
-          // If an earlier agent can still own this notice, require its launch result.
-          const task = removed.tasks.get(notice.toolUseId)
-          if (task === notice.taskId || (!retained.hasAgentCalls && (!task || notice.taskId === notice.toolUseId))) return false
+        } else if (notice) {
+          // A shared tool id needs an explicit, exclusively discarded agent.
+          // Legacy nested notices can also carry a bare root tool id.
+          const exclusiveCall = removed.calls.has(notice.toolUseId)
+          const tasks = removed.tasks.get(notice.toolUseId)
+          const bare = notice.taskId === notice.toolUseId
+          if (tasks?.has(notice.taskId) && (exclusiveCall || (!bare && removed.agents.has(notice.taskId)))) return false
+          if (exclusiveCall && !removed.retainedAgentCalls && (!tasks || bare)) return false
         }
       }
       if (entry.type === 'file-history-snapshot') {
