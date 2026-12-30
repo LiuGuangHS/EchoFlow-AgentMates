@@ -1,7 +1,8 @@
 import { expect, test } from 'bun:test'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import { appendFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { createSandboxedTestEnvironment } from '../../scripts/pr/test-environment.js'
 import { ensureEchoFlowConfigRoot } from '../utils/echoFlowConfigRoot.js'
 
@@ -37,7 +38,7 @@ function chain(): { rows: Row[]; ids: Record<'prompt' | 'plan' | 'toolUse' | 'to
 }
 
 // Without --bare, so a SessionStart hook configured in the sandbox really runs.
-async function runSideChat(options: { rows: Row[]; resumeAt?: string; resumeHook?: boolean }) {
+async function runSideChat(options: { rows: Row[]; resumeAt?: string; resumeHook?: boolean; compactBeforeQuestion?: boolean }) {
   const home = await mkdtemp(join(tmpdir(), 'resume-session-at-'))
   const requests: any[] = []
   const server = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(request) {
@@ -46,11 +47,14 @@ async function runSideChat(options: { rows: Row[]; resumeAt?: string; resumeHook
   } })
   const env = createSandboxedTestEnvironment(home, {
     NODE_ENV: 'production', CI: '1', ECHOFLOW_SKIP_DOTENV: '1',
+    ...(options.compactBeforeQuestion && { CALLER_DIR: home }),
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
     DISABLE_AUTOUPDATER: '1', DISABLE_TELEMETRY: '1', DISABLE_ERROR_REPORTING: '1',
     ANTHROPIC_API_KEY: 'fixture-key', ANTHROPIC_BASE_URL: server.url.origin,
     ANTHROPIC_MODEL: 'claude-sonnet-4-5',
   })
+  let previousEnv: NodeJS.ProcessEnv | undefined
+  let input: Awaited<ReturnType<typeof import('../server/services/sideChatHistory.js').prepareSideChatHistory>> | undefined
   try {
     await ensureEchoFlowConfigRoot(env.CLAUDE_CONFIG_DIR!)
     const parentId = crypto.randomUUID()
@@ -63,23 +67,75 @@ async function runSideChat(options: { rows: Row[]; resumeAt?: string; resumeHook
       }))
     }
     const transcript = join(transcriptDir, `${parentId}.jsonl`)
-    const lines = options.rows.map(row => JSON.stringify({
-      ...row, sessionId: parentId, cwd: process.cwd(), version: '9.9.9',
-      timestamp: new Date().toISOString(), isSidechain: false, userType: 'external',
-    }))
-    await writeFile(transcript, lines.join('\n') + '\n')
+    let tick = Date.now()
+    const line = (row: object) => JSON.stringify({
+      ...row, sessionId: parentId, cwd: env.CALLER_DIR ?? process.cwd(), version: '9.9.9',
+      timestamp: new Date(tick++).toISOString(), isSidechain: false, userType: 'external',
+    }) + '\n'
+    const prefix = options.rows.map(line).join('')
+    await writeFile(transcript, prefix)
+    let resumeAt = options.resumeAt
+    let expectedParent = prefix
+    const prompt: string[] = []
+    if (options.compactBeforeQuestion) {
+      previousEnv = { ...process.env }
+      for (const key of Object.keys(process.env)) delete process.env[key]
+      Object.assign(process.env, env, { NODE_ENV: 'test', CLAUDE_CODE_SIMPLE: '1' })
+      const { captureSideChatHistory, prepareSideChatHistory } = await import('../server/services/sideChatHistory.js')
+      const { SIDE_CHAT_BOUNDARY } = await import('../server/services/sideChatRegistry.js')
+      const signal = new AbortController().signal
+      const history = await captureSideChatHistory(transcript, async () => {}, signal)
+      resumeAt = history.resumeAt
+      expect(resumeAt).toBe(options.rows.at(-1)!.uuid)
+      prompt.push('--append-system-prompt', SIDE_CHAT_BOUNDARY)
+
+      // The parent compacts after the side chat opens but before its first question.
+      const boundary = crypto.randomUUID()
+      const summary = crypto.randomUUID()
+      const appended = line({
+        type: 'system', subtype: 'compact_boundary', uuid: boundary, parentUuid: null,
+        logicalParentUuid: resumeAt, compactMetadata: { trigger: 'auto' },
+      }) + line({
+        type: 'user', uuid: summary, parentUuid: boundary, isCompactSummary: true,
+        message: { role: 'user', content: 'FUTURE-SUMMARY' },
+      })
+      await appendFile(transcript, appended)
+      expectedParent += appended
+      const { loadMessagesFromJsonlPath } = await import('../utils/conversationRecovery.js')
+      const current = await loadMessagesFromJsonlPath(transcript)
+      expect(current.messages.at(-1)?.uuid).toBe(summary)
+      expect(current.messages.some(row => row.uuid === resumeAt)).toBe(false)
+      input = await prepareSideChatHistory(history, signal)
+      await input.verify()
+      expect(input.path).not.toBe(transcript)
+      expect(await readFile(input.path, 'utf8')).toBe(prefix)
+    }
+    const childId = crypto.randomUUID()
     // The same arguments the desktop server passes for a side chat.
     const child = Bun.spawn(['./bin/agentmates', ...(options.resumeHook ? [] : ['--bare']), '-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose',
-      '--resume', transcript, ...(options.resumeAt ? ['--resume-session-at', options.resumeAt] : []), '--fork-session',
-      '--session-id', crypto.randomUUID(), '--no-session-persistence'],
+      '--resume', input?.path ?? transcript, ...(resumeAt ? ['--resume-session-at', resumeAt] : []), '--fork-session',
+      '--session-id', childId, '--no-session-persistence', ...prompt],
       { env, stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' })
     child.stdin.write(JSON.stringify({ type: 'user', message: { role: 'user', content: 'SIDE-QUESTION' } }) + '\n')
     child.stdin.end()
     const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited])
     const events = stdout.trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
+    if (input) {
+      expect(await readFile(transcript, 'utf8')).toBe(expectedParent)
+      const files = await readdir(dirname(transcriptDir), { recursive: true })
+      expect(files.some(path => path.endsWith(childId + '.jsonl'))).toBe(false)
+      input.release()
+      expect(existsSync(dirname(input.path))).toBe(false)
+      input = undefined
+    }
     return { code, stderr, events, requests }
   } finally {
     server.stop(true)
+    input?.release()
+    if (previousEnv) {
+      for (const key of Object.keys(process.env)) delete process.env[key]
+      Object.assign(process.env, previousEnv)
+    }
     await rm(home, { recursive: true, force: true })
   }
 }
@@ -104,6 +160,21 @@ test('side chat can fork at a tool call that has no result yet', async () => {
   // The pending call stays with the parent; the child never inherits a dangling tool_use.
   expect(toolIds(run.requests[0].messages).uses).toEqual([])
 }, 30_000)
+
+test('a delayed side chat sends its private pre-compact history to the model through the real CLI', async () => {
+  const { rows } = chain()
+  const run = await runSideChat({ rows: rows.slice(0, 2), compactBeforeQuestion: true })
+  const results = run.events.filter(event => event.type === 'result')
+  expect({ code: run.code, stderr: run.stderr }, JSON.stringify(results)).toEqual({ code: 0, stderr: '' })
+  expect(results.map(event => event.subtype)).toEqual(['success'])
+  expect(run.requests).toHaveLength(1)
+  expect(JSON.stringify(run.requests[0].system)).toContain('reference context only')
+  const text = JSON.stringify(run.requests[0].messages)
+  expect(text).toContain('start the long job')
+  expect(text).toContain('PLAN-VISIBLE')
+  expect(text).toContain('SIDE-QUESTION')
+  expect(text).not.toContain('FUTURE-SUMMARY')
+}, 60_000)
 
 test('a rewind boundary runs resume hooks but does not add their context after it', async () => {
   const { rows, ids } = chain()
