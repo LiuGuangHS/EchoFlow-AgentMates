@@ -77,15 +77,16 @@ function WorkspacePage({ hostId, id }: { hostId: string; id: string }) {
       void revision
       if (!client) return
       const controller = new AbortController()
+      const isCurrent = workspaceStatuses.beginRead(key, controller.signal)
       client
         .get<WorkspaceStatus>(`${root}/status`, { signal: controller.signal })
         .then((value) => {
-          if (controller.signal.aborted) return
+          if (!isCurrent()) return
           workspaceStatuses.set(key, value)
           setStatus({ value })
         })
         .catch((error) => {
-          if (!controller.signal.aborted) setStatus({ error: errorMessage(error) })
+          if (isCurrent()) setStatus({ error: errorMessage(error) })
         })
       return () => controller.abort()
     }, [client, key, root, revision])

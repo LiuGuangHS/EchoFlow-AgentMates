@@ -56,33 +56,28 @@ export function useCheckpointFileSummaries(
     useCallback(() => {
       if (!client || !checkpoint) return
       const controller = new AbortController()
+      // 入队时就登记读取，回退或更新同一文件也能让尚未发出的请求失效。
       const queue = checkpoint.code.filesChanged
         .slice(0, PREFETCH_LIMIT)
-        .filter(
-          (path) =>
-            !checkpointDiffs.has(checkpointDiffKey(hostId, sessionId, checkpoint, path))
-        )
+        .flatMap((path) => {
+          const key = checkpointDiffKey(hostId, sessionId, checkpoint, path)
+          if (checkpointDiffs.has(key)) return []
+          return [{ path, key, isCurrent: checkpointDiffs.beginRead(key, controller.signal) }]
+        })
       const worker = async () => {
-        for (
-          let path = queue.shift();
-          path !== undefined && !controller.signal.aborted;
-          path = queue.shift()
-        ) {
+        for (let read = queue.shift(); read; read = queue.shift()) {
+          if (!read.isCurrent()) continue
           try {
             const response = await checkpointDiff(
               client,
               sessionId,
               checkpoint.target,
-              path,
+              read.path,
               controller.signal
             )
-            if (controller.signal.aborted) return
             // 临时的 error 不缓存，下次进页面再试；missing / not_git_repo 是确定结果，照常缓存。
-            if (response.state === 'error') continue
-            checkpointDiffs.set(
-              checkpointDiffKey(hostId, sessionId, checkpoint, path),
-              response
-            )
+            if (!read.isCurrent() || response.state === 'error') continue
+            checkpointDiffs.set(read.key, response)
             bump()
           } catch {
             // 这一行只是不显示统计；打开差异页时会给出具体错误。
@@ -119,26 +114,32 @@ export function useTurnPrompt(
     useCallback(() => {
       if (!client || !key || turnPrompts.has(key)) return
       const controller = new AbortController()
+      const isCurrent = turnPrompts.beginRead(key, controller.signal)
+      // 未命中或失败也要释放读取，让后续历史页可以补齐这一轮。
+      const release = () => controller.abort()
       void (async () => {
         let cursor: string | undefined
         for (let page = 0; page < PROMPT_PAGES; page++) {
           const result = await client.history(sessionId, cursor, {
             signal: controller.signal,
           })
-          if (controller.signal.aborted) return
-          for (const entry of result.messages)
-            if (entry.type === 'user') {
-              const text = checkpointPrompt([entry], entry.id)
-              if (text) turnPrompts.set(`${scope}\u0000${entry.id}`, text)
-            }
+          if (!isCurrent()) return
+          for (const entry of result.messages) {
+            if (entry.type !== 'user') continue
+            const text = checkpointPrompt([entry], entry.id)
+            if (!text) continue
+            const entryKey = `${scope}\u0000${entry.id}`
+            if (entryKey === key) turnPrompts.set(key, text)
+            else turnPrompts.setIfUnclaimed(entryKey, text)
+          }
           if (turnPrompts.has(key)) return bump()
           if (!result.page?.hasMore || !result.page.nextCursor) return
           cursor = result.page.nextCursor
         }
       })().catch(() => {
         // 引用只是辅助信息：取不到时只显示轮次和时间。
-      })
-      return () => controller.abort()
+      }).finally(release)
+      return release
     }, [client, key, scope, sessionId])
   )
   return key ? turnPrompts.get(key) : undefined

@@ -122,7 +122,9 @@ function FilesSheet({ hostId, id, initialTab }: { hostId: string; id: string; in
     useCallback(
       async (signal: AbortSignal) => {
         if (!client || !readChanges) return null
+        const isCurrent = checkpointLists.beginRead(key, signal)
         const result = await listCheckpoints(client, id, signal)
+        if (!isCurrent()) return null
         checkpointLists.set(key, result.checkpoints)
         return result
       },

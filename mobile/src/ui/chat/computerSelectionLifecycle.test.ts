@@ -2454,6 +2454,7 @@ function editFixture(teamRequest = false, teamsEnabled = true, previewToken?: st
   }
   items = [{ id: 'user-1:0', sourceMessageId: 'user-1', type: 'user', text: originalText, editableText: originalText, sessionReferences: references }]
   await flushEffects()
+  focuses.forEach(start => start())
   channel.state = { ...channel.state, items }
   const box = composer()
   box.onDraft('unrelated draft')
@@ -2478,6 +2479,677 @@ function editFixture(teamRequest = false, teamsEnabled = true, previewToken?: st
 
 const editScenario = editFixture()
 
+const mutationSession = networkClock + `
+  initialConnection = 'connecting'
+  host.url = 'http://192.168.1.10:3457'
+  route.id = '5c48c5e4-a8e3-4087-aecc-0d07649272e1'
+  const key = host.id + ':' + route.id
+  const writes = []
+  const pending = Promise.withResolvers()
+  const receipt = { target: { targetUserMessageId: 'turn' }, mode: 'conversation',
+    conversation: { messagesRemoved: 1, removedMessageIds: ['turn'] } }
+  let history = [{ id: 'turn', type: 'user', timestamp: '', content: 'original' }]
+  let historyUnavailable = false
+  client = {
+    host, sameConnection(other) { return this === other },
+    async get(path) { return path.endsWith('/turn-checkpoints') ? { checkpoints: [] } : { id: route.id } },
+    async history() {
+      if (historyUnavailable) throw new ApiError('history down', 503)
+      return { messages: history }
+    },
+    async post(path, body) {
+      if (body.dryRun) return receipt
+      writes.push(path)
+      return pending.promise
+    },
+    async delete(path) { writes.push(path); return pending.promise },
+  }
+  const { createResumableSocketHandler, parseResumeRequest } = require('../src/server/ws/resumableStreams')
+  const sockets = [], executed = []
+  let socket, streamId = 0
+  const server = createResumableSocketHandler({
+    open(session) {
+      session.send(JSON.stringify({ type: 'connected', sessionId: route.id }))
+      session.send(JSON.stringify({ type: 'permission_requests_snapshot', toolRequestIds: [], computerUseRequestIds: [], turnActive: false }))
+      session.send(JSON.stringify({ type: 'session_state', turnState: 'idle', activeBackgroundTaskIds: [] }))
+    },
+    message(_, data) {
+      const frame = JSON.parse(data)
+      if (frame.type === 'user_message') executed.push(frame.content)
+    },
+  }, { epoch: 'host' })
+  createTransport = options => new RealTransport({
+    ...options, clock: () => clock.now,
+    newStreamId: () => String(++streamId).padStart(22, 's'),
+    socketFactory({ url }) {
+      const params = new URL(url).searchParams
+      const frames = []
+      const peer = {
+        data: { channel: 'client', sessionId: route.id, resume: parseResumeRequest(params) },
+        send(data) { frames.push(JSON.parse(data)); return data.length },
+        close() {},
+      }
+      socket = {
+        params, frames, readyState: 1,
+        attach() {
+          server.open(peer)
+          const attached = frames.shift()
+          assert.equal(attached.type, 'stream_attached')
+          assert.equal(attached.stream, params.get('stream'))
+          return attached
+        },
+        close() { this.readyState = 3; server.close(peer, 1001, 'closed') },
+        send(data) {
+          sends.push(JSON.parse(data))
+          if (!this.lost) server.message(peer, data)
+        },
+        accept(frame) { server.message(peer, JSON.stringify(frame)) },
+        receive(frame) { this.onmessage({ data: JSON.stringify(frame) }) },
+      }
+      sockets.push(socket)
+      return socket
+    },
+  })
+  const messages = () => sends.filter(frame => frame.type === 'user_message')
+  const queued = () => find(composer().above, 'QueuedMessages')?.props
+  const editor = () => view('EditResendSheet')
+  const complete = () => socket.receive({ type: 'message_complete', usage: { input_tokens: 1, output_tokens: 1 } })
+  async function sync() {
+    await flushEffects()
+    assert.equal(socket.params.has('epoch'), false)
+    const attached = socket.attach()
+    assert.equal(attached.resumed, false)
+    socket.onopen()
+    socket.receive(attached)
+    for (const frame of socket.frames.splice(0)) socket.receive(frame)
+    await enterChat()
+    assert.equal(channel.connection, 'ready')
+  }
+  await sync()
+  const releases = focuses.map(start => start())
+  const blur = () => releases.splice(0).forEach(release => release?.())
+  const focus = () => releases.push(...focuses.map(start => start()))
+  const { beginSessionMutation, takeSessionStale } = require('./src/core/sessionStale')
+`
+
+const coveredStream = mutationSession + `
+  const material = { type: 'file', id: 'old', name: 'old.txt', data: 'YQ==', bytes: 1 }
+  socket.lost = true
+  composer().onDraft('old input')
+  composer().onAttachments([material])
+  assert.equal(composer().onSend(), true)
+  assert.equal(messages()[0].cseq, 1)
+  composer().onDraft('queued')
+  composer().onAttachments([{ ...material, id: 'queued', name: 'queued.txt' }])
+  assert.equal(composer().onSend(), true)
+  composer().onDraft('new draft')
+  composer().onReferences([computerUseReference])
+  blur()
+  const checkDraft = () => {
+    assert.equal(composer().draft, 'queued\\n\\nnew draft')
+    assert.equal(composer().attachments[0].name, 'queued.txt')
+    assert.deepEqual(composer().references, [computerUseReference])
+    assert.equal(queued(), undefined)
+  }
+  checkDraft()
+  function reconnect() {
+    socket.onclose({ code: 1001 })
+    clock.advance(500)
+    assert.equal(socket.params.get('epoch'), 'host')
+    const attached = socket.attach()
+    assert.equal(attached.resumed, true)
+    assert.equal(attached.cack, 0)
+    socket.onopen()
+    const receive = socket.onmessage
+    return () => receive({ data: JSON.stringify(attached) })
+  }
+`
+
+test.each(['pending', 'changed', 'deleted'])('a covered native stream discards an old resume during %s', outcome => {
+  runChat(coveredStream + `
+    const outcome = ${JSON.stringify(outcome)}
+    const resume = reconnect()
+    const previous = channel
+    const finish = beginSessionMutation(client, route.id)
+    if (outcome !== 'pending') {
+      finish(outcome)
+      // Another route can take the shared marker before this page regains focus.
+      takeSessionStale(host.id, route.id, client)
+    }
+    resume()
+    previous.resume(undefined, true)
+    clock.advance(500)
+    await flushEffects()
+    assert.deepEqual(messages().map(frame => frame.content), ['old input'])
+    assert.deepEqual(executed, [])
+    assert.equal(previous.connection, 'offline')
+    assert.equal(sockets.length, 2)
+    assert.equal(backs, 0)
+    focus()
+    if (outcome === 'pending') {
+      await flushEffects()
+      assert.equal(sockets.length, 2)
+      finish()
+    }
+    if (outcome === 'deleted') {
+      assert.equal(backs, 1)
+      assert.equal(sockets.length, 2)
+    } else {
+      await sync()
+      assert.notEqual(socket.params.get('stream'), sockets[0].params.get('stream'))
+      const old = view('FlatList').data.find(row => row.item?.text === 'old input')?.item
+      assert.equal(old?.delivery, 'uncertain')
+      assert.equal(old.attachments[0].name, 'old.txt')
+      checkDraft()
+      blur()
+      focus()
+      await enterChat()
+      assert.equal(sockets.length, 3)
+      assert.equal(messages().length, 1)
+    }
+    blur()
+  `, 'android')
+})
+
+test('a covered native stream keeps ordinary retry for unrelated sessions, hosts and connections', () => {
+  runChat(coveredStream + `
+    const resume = reconnect()
+    beginSessionMutation(client, 'other')()
+    beginSessionMutation({ ...client, host: { ...host, id: 'other' } }, route.id)('deleted')
+    beginSessionMutation({ ...client }, route.id)()
+    resume()
+    assert.deepEqual(messages(), [messages()[0], messages()[0]])
+    assert.deepEqual(executed, ['old input'])
+    assert.equal(channel.connection, 'ready')
+    checkDraft()
+    focus()
+    await enterChat()
+    assert.equal(sockets.length, 2)
+    blur()
+  `, 'android')
+})
+
+test('a replacement native binding ignores the covered stream and a late delete receipt', () => {
+  runChat(coveredStream + `
+    const remove = beginSessionMutation(client, route.id)
+    client = { ...client }
+    await sync()
+    focus()
+    composer().onDraft('new connection')
+    const replacement = socket
+    remove('deleted')
+    await enterChat()
+    assert.equal(socket, replacement)
+    assert.equal(replacement.readyState, 1)
+    assert.equal(backs, 0)
+    assert.equal(composer().draft, 'new connection')
+    assert.equal(view('FlatList').data.some(row => row.item?.text === 'old input'), false)
+    assert.equal(messages().length, 1)
+    blur()
+  `, 'android')
+})
+
+test.each(['empty', 'newer'])('retiring a covered first submission respects the %s draft slot', slot => {
+  runChat(mutationSession + `
+    blur()
+    leaveChat()
+    history = []
+    const first = { type: 'image', id: 'first', name: 'first.png', mimeType: 'image/png', data: 'YQ==', bytes: 1 }
+    putPendingTask(host.id, route.id, { content: 'first', attachments: [first] })
+    await sync()
+    focus()
+    assert.equal(messages().length, 1)
+    assert.equal(composer().draft, '')
+    blur()
+    const { parkedComposer, saveComposerDraft } = require('./src/ui/chat/queue')
+    const newer = ${slot === 'newer'}
+    const replacement = { ...first, id: 'second', name: 'second.png' }
+    if (newer) saveComposerDraft(key, { draft: 'fresh', attachments: [replacement], team: false }, drafts)
+    beginSessionMutation(client, route.id)()
+    focus()
+    await sync()
+    assert.equal(drafts.get(key), newer ? 'fresh' : 'first')
+    assert.deepEqual(parkedComposer(key).attachments, [newer ? replacement : first])
+    const old = view('FlatList').data.find(row => row.item?.text === 'first')
+    assert.equal(old?.item.delivery, newer ? 'uncertain' : undefined)
+    assert.equal(messages().length, 1)
+    blur()
+  `, 'android')
+})
+
+test.each(['edit', 'delete', 'delete 503'])('a second native chat retires the covered socket before %s', action => {
+  runChat(coveredStream + `
+    const action = ${JSON.stringify(action)}
+    socket.onclose({ code: 1001 })
+    const hidden = { slots, mountedEffects, channel }
+    slots = []
+    mountedEffects = []
+    await sync()
+    focus()
+    checkDraft()
+    const writer = socket
+    if (action === 'edit') {
+      const list = view('FlatList')
+      const original = channel.state.items[0]
+      list.renderItem({ item: list.data.find(row => row.item === original) }).props.onLongPress(original, {})
+      view('MessageMenu').onAction('edit')
+      await Bun.sleep(0)
+      editor().onChange('replacement')
+      editor().onConfirm()
+    } else {
+      view('ActionMenu').items.find(item => item?.key === 'delete').onPress()
+      view('ConfirmSheet').onConfirm()
+    }
+    assert.equal(writes.length, 1)
+    assert.equal(writer.readyState, 3)
+    clock.advance(500)
+    assert.equal(hidden.channel.connection, 'offline')
+    assert.equal(sockets.length, 2)
+    if (action === 'delete 503') pending.reject(new ApiError('unknown receipt', 503))
+    else {
+      history = []
+      pending.resolve(action === 'edit' ? receipt : { ok: true })
+    }
+    await Bun.sleep(0)
+    if (action !== 'delete') {
+      await sync()
+      checkDraft()
+      if (action === 'edit') complete()
+      composer().onDraft('a newer draft')
+    }
+    blur()
+    for (const effect of mountedEffects) effect.cleanup?.()
+    ;({ slots, mountedEffects, channel } = hidden)
+    render()
+    focus()
+    if (action === 'delete') {
+      assert.equal(backs, 2)
+      assert.equal(sockets.length, 2)
+      assert.equal(drafts.has(key), false)
+    } else {
+      await sync()
+      assert.equal(sockets.length, 4)
+      assert.equal(drafts.get(key), 'a newer draft')
+    }
+    assert.deepEqual(messages().map(frame => frame.content), action === 'edit' ? ['old input', 'replacement'] : ['old input'])
+    assert.deepEqual(executed, action === 'edit' ? ['replacement'] : [])
+    assert.equal(writes.length, 1)
+    blur()
+  `, 'android')
+})
+
+test.each(['ack', 'confirmed'])('retiring a native stream keeps only uncertain material after %s', receipt => {
+  runChat(coveredStream + `
+    const confirmed = ${receipt === 'confirmed'}
+    socket.accept(messages()[0])
+    const ack = socket.frames.shift()
+    assert.deepEqual(ack, { type: 'command_ack', cseq: 1 })
+    socket.receive(ack)
+    if (confirmed) socket.receive({ type: 'user_message_replay', messageUuid: 'saved', content: 'old input' })
+    channel.migrate()
+    const attached = socket.attach()
+    assert.equal(attached.resumed, true)
+    assert.equal(attached.cack, 1)
+    const migrating = socket.onmessage
+    beginSessionMutation(client, route.id)()
+    migrating({ data: JSON.stringify(attached) })
+    history = []
+    focus()
+    await sync()
+    const old = view('FlatList').data.filter(row => row.item?.text === 'old input')
+    assert.deepEqual(old.map(row => row.item.delivery), confirmed ? [] : ['uncertain'])
+    assert.equal(messages().length, 1)
+    assert.deepEqual(executed, ['old input'])
+    checkDraft()
+    assert.equal(composer().onSend(), true)
+    socket.receive({ seq: 4, type: 'user_message_replay', content: messages()[1].content, messageUuid: 'new' })
+    composer().onDraft('new tail')
+    assert.equal(composer().onSend(), true)
+    complete()
+    await enterChat()
+    assert.equal(messages().length, 3)
+    assert.equal(messages()[2].content, 'new tail')
+    blur()
+  `, 'android')
+})
+
+test.each(['own', 'other'])('a fresh native history reconciles an announced input only with the %s turn', source => {
+  runChat(mutationSession + `
+    composer().onDraft('same text')
+    assert.equal(composer().onSend(), true)
+    socket.receive({ type: 'status', seq: 4, state: 'thinking', clientMessageId: messages()[0].clientMessageId, stopTurnId: 'own' })
+    const finish = beginSessionMutation(client, route.id)
+    history = [{ type: 'user', id: '${source}', timestamp: '', content: 'same text' }]
+    finish()
+    await sync()
+    const matching = view('FlatList').data.filter(row => row.item?.text === 'same text')
+    assert.equal(matching.length, ${source === 'own' ? 1 : 2})
+    assert.equal(matching.filter(row => row.item?.delivery === 'uncertain').length, ${source === 'own' ? 0 : 1})
+    assert.equal(messages().length, 1)
+    blur()
+  `, 'android')
+})
+
+const mutationChat = mutationSession + `
+  socket.receive({ type: 'status', state: 'thinking' })
+  const file = { type: 'file', id: 'queued', name: 'q.txt', data: 'YQ==', bytes: 1 }
+  composer().onDraft('Q')
+  composer().onAttachments([file])
+  assert.equal(composer().onSend(), true)
+  composer().onDraft('D')
+  composer().onAttachments([{ ...file, id: 'draft', name: 'd.txt' }])
+  composer().onReferences([computerUseReference])
+  await flushEffects()
+  const checkDraft = () => {
+    assert.equal(composer().draft, 'D')
+    assert.deepEqual(composer().attachments.map(item => item.name), ['d.txt'])
+    assert.deepEqual(composer().references.map(item => item.id), ['computer-use'])
+    assert.equal(queued().items[0].text, 'Q')
+    assert.deepEqual(queued().items[0].attachments, [file])
+  }
+  const checkRecovery = () => {
+    assert.deepEqual(messages(), [])
+    checkDraft()
+    assert.deepEqual(queued().items.map(item => item.text), ['Q', 'E'])
+    assert.ok(queued().paused)
+  }
+  function confirmDelete() {
+    view('ActionMenu').items.find(item => item?.key === 'delete').onPress()
+    const sheet = view('ConfirmSheet')
+    assert.equal(sheet.visible, true)
+    assert.equal(sheet.confirmLabel, '删除')
+    sheet.onConfirm()
+    return sheet.onConfirm
+  }
+  async function openEdit() {
+    socket.receive({ type: 'error', code: 'CLI_ERROR', message: 'failed turn' })
+    complete()
+    await flushEffects()
+    assert.ok(queued().paused)
+    const list = view('FlatList')
+    const original = channel.state.items[0]
+    list.renderItem({ item: list.data.find(row => row.item === original) }).props.onLongPress(original, {})
+    view('MessageMenu').onAction('edit')
+    await Bun.sleep(0)
+  }
+  async function edit() {
+    await openEdit()
+    assert.equal(editor().visible, true)
+    editor().onChange('E')
+    const confirm = editor().onConfirm
+    confirm()
+    confirm()
+    assert.deepEqual(writes, ['/api/sessions/' + route.id + '/rewind'])
+  }
+`
+
+test('a late native rewind preview cannot reopen an editor in a later visit', () => {
+  runChat(mutationChat + `
+    const preview = Promise.withResolvers()
+    client.post = async (_, body) => {
+      assert.equal(body.dryRun, true)
+      return preview.promise
+    }
+    await openEdit()
+    blur()
+    focus()
+    preview.resolve(receipt)
+    await Bun.sleep(0)
+    assert.equal(editor().visible, false)
+    assert.deepEqual(messages(), [])
+    blur()
+  `, 'android')
+})
+
+test('a 503 on native rewind cannot flush a failed turn queue after a successful reread', () => {
+  runChat(mutationChat + `
+    await edit()
+    pending.reject(new ApiError('rewind unavailable', 503))
+    await Bun.sleep(0)
+    await sync()
+    assert.deepEqual(messages(), [])
+    assert.ok(editor().error)
+    assert.equal(editor().value, 'E')
+    checkDraft()
+    editor().onClose()
+    checkRecovery()
+    blur()
+  `, 'android')
+})
+
+test('a successful native rewind sends only the edit and keeps the previous queue paused across completion', () => {
+  runChat(mutationChat + `
+    await edit()
+    history = []
+    pending.resolve(receipt)
+    await Bun.sleep(0)
+    await sync()
+    assert.deepEqual(messages().map(message => message.content), ['E'])
+    complete()
+    await enterChat()
+    assert.equal(messages().length, 1)
+    checkDraft()
+    assert.equal(queued().items.length, 1)
+    assert.ok(queued().paused)
+    blur()
+  `, 'android')
+})
+
+test.each(['post', 'sync', 'history 503', 'disconnect', 'background'])('interrupted native edit recovers once in its original chat after %s', interruption => {
+  runChat(mutationChat + `
+    const when = ${JSON.stringify(interruption)}
+    await edit()
+    if (when === 'post') blur()
+    history = []
+    pending.resolve(receipt)
+    await Bun.sleep(0)
+    if (when === 'sync') blur()
+    if (when === 'history 503') {
+      historyUnavailable = true
+      await flushEffects()
+      assert.equal(channel.connection, 'reconnecting')
+      historyUnavailable = false
+      clock.advance(500)
+    }
+    if (when === 'disconnect') {
+      await flushEffects()
+      socket.onclose({ code: 1001 })
+      clock.advance(500)
+    }
+    if (when === 'background') {
+      listeners.get('change')('background')
+      listeners.get('change')('active')
+    }
+    await sync()
+    if (when === 'post' || when === 'sync') focus()
+    if (editor().visible) editor().onClose()
+    checkRecovery()
+    blur()
+    leaveChat()
+    const original = route.id
+    route.id = 'other'
+    await sync()
+    assert.equal(queued(), undefined)
+    assert.equal(composer().draft, '')
+    leaveChat()
+    route.id = original
+    await sync()
+    focus()
+    await enterChat()
+    checkRecovery()
+    assert.equal(writes.length, 1)
+    blur()
+  `, 'android')
+})
+
+test('manual delivery after rewind keeps rejected material separate and consumes a paused item only once', () => {
+  runChat(mutationChat + `
+    await edit()
+    pending.reject(new ApiError('rewind unavailable', 503))
+    await Bun.sleep(0)
+    await sync()
+    editor().onClose()
+    const first = queued()
+    const id = first.items[0].id
+    first.onSendNow(id)
+    first.onSendNow(id)
+    assert.deepEqual(messages().map(item => item.content), ['Q'])
+    const refused = { type: 'error', code: 'CLI_NOT_RUNNING', message: 'not running', clientMessageId: messages()[0].clientMessageId }
+    socket.receive(refused)
+    socket.receive(refused)
+    socket.receive({ type: 'status', state: 'idle' })
+    await enterChat()
+    checkDraft()
+    assert.deepEqual(queued().items.map(item => item.text), ['Q', 'E'])
+    assert.equal(queued().items[0].id, id)
+    queued().onSendNow(id)
+    complete()
+    await enterChat()
+    assert.deepEqual(messages().map(item => item.content), ['Q', 'Q'])
+    assert.notEqual(messages()[0].clientMessageId, messages()[1].clientMessageId)
+    blur()
+    leaveChat()
+    await sync()
+    assert.equal(composer().draft, 'D')
+    assert.deepEqual(queued().items.map(item => item.text), ['E'])
+    assert.equal(messages().length, 2)
+  `, 'android')
+})
+
+test('a refused native edit keeps the latest correction and never repeats the rewind', () => {
+  runChat(mutationChat + `
+    await edit()
+    history = []
+    pending.resolve(receipt)
+    await Bun.sleep(0)
+    await sync()
+    assert.deepEqual(messages().map(item => item.content), ['E'])
+    socket.receive({ type: 'error', code: 'CLI_NOT_RUNNING', message: 'refused', clientMessageId: messages()[0].clientMessageId })
+    view('Input').onChangeText('corrected edit')
+    blur()
+    focus()
+    await enterChat()
+    checkDraft()
+    assert.deepEqual(queued().items.map(item => item.text), ['Q', 'corrected edit'])
+    assert.equal(queued().items[1].message.content, 'corrected edit')
+    assert.equal(messages().length, 1)
+    assert.equal(writes.length, 1)
+    blur()
+  `, 'android')
+})
+
+test('a matching native rewind still waits for overlapping mutations and never sends on a later focus', () => {
+  runChat(mutationChat + `
+    await edit()
+    const other = beginSessionMutation(client, route.id)
+    history = []
+    pending.resolve(receipt)
+    await Bun.sleep(0)
+    await sync()
+    assert.deepEqual(messages(), [])
+    blur()
+    other('changed')
+    focus()
+    await sync()
+    checkRecovery()
+    blur()
+  `, 'android')
+})
+
+test('a captured native delete button retires before a replacement connection becomes ready', () => {
+  runChat(mutationChat + `
+    view('ActionMenu').items.find(item => item?.key === 'delete').onPress()
+    const confirm = view('ConfirmSheet').onConfirm
+    client = { ...client }
+    await flushEffects()
+    confirm()
+    assert.deepEqual(writes, [])
+    blur()
+  `, 'android')
+})
+
+test('native delete fences a scheduled flush and rechecks history after 503 without replaying either write', () => {
+  runChat(mutationChat + `
+    complete()
+    const idle = flushEffects()
+    const oldQueue = queued()
+    const confirm = confirmDelete()
+    await idle
+    oldQueue.onSendNow(oldQueue.items[0].id)
+    oldQueue.onWithdraw(oldQueue.items[0].id)
+    assert.deepEqual(messages(), [])
+    confirm()
+    assert.deepEqual(writes, ['/api/sessions/' + route.id])
+    const old = socket
+    pending.reject(new ApiError('delete down', 503))
+    await Bun.sleep(0)
+    confirm()
+    assert.equal(writes.length, 1)
+    await sync()
+    assert.notEqual(socket, old)
+    assert.ok(view('ConfirmSheet').error)
+    assert.equal(backs, 0)
+    checkDraft()
+    assert.ok(queued().paused)
+    assert.deepEqual(messages(), [])
+    assert.equal(writes.length, 1)
+    blur()
+  `, 'android')
+})
+
+test.each(['focused', 'covered', 'replaced'])('a confirmed native delete retires only its original session when %s', context => {
+  runChat(mutationChat + `
+    const context = ${JSON.stringify(context)}
+    const { parkedComposer } = require('./src/ui/chat/queue')
+    const oldQueue = queued()
+    const confirm = confirmDelete()
+    if (context === 'covered') blur()
+    if (context === 'replaced') {
+      client = { ...client }
+      await sync()
+      composer().onDraft('replacement')
+    }
+    pending.resolve({ ok: true })
+    await Bun.sleep(0)
+    assert.equal(backs, context === 'focused' ? 1 : 0)
+    assert.equal(takeSessionStale(host.id, route.id, client), context !== 'replaced')
+    confirm()
+    oldQueue.onSendNow(oldQueue.items[0].id)
+    await flushEffects()
+    assert.equal(writes.length, 1)
+    assert.deepEqual(messages(), [])
+    blur()
+    if (context === 'replaced') {
+      assert.equal(drafts.get(key), 'replacement')
+      assert.equal(socket.readyState, 1)
+    } else {
+      assert.equal(drafts.has(key), false)
+      assert.equal(parkedComposer(key), undefined)
+      assert.equal(socket.readyState, 3)
+    }
+  `, 'android')
+})
+
+test('a late native delete cannot clear a newer draft after the original route unmounts', () => {
+  runChat(mutationChat + `
+    confirmDelete()
+    blur()
+    leaveChat()
+    await sync()
+    focus()
+    composer().onDraft('same route, new visit')
+    const fresh = { ...file, id: 'fresh', name: 'fresh.txt' }
+    composer().onAttachments([fresh])
+    pending.resolve({ ok: true })
+    await Bun.sleep(0)
+    assert.equal(backs, 0)
+    assert.equal(drafts.get(key), 'same route, new visit')
+    assert.deepEqual(require('./src/ui/chat/queue').parkedComposer(key).attachments, [fresh])
+    assert.deepEqual(messages(), [])
+    blur()
+  `, 'android')
+})
+
 test.each(['agent', 'audit'])('native /%s edit checks raw history and resends only explicit references once', name => {
   const body = name === 'agent' ? 'debugger 检查代码 @prior' : '检查代码 @prior <agent-team-request>示例</agent-team-request>'
   const prompt = `/${name} ${body}`
@@ -2501,6 +3173,7 @@ test.each(['agent', 'audit'])('native /%s edit checks raw history and resends on
     accepted = true
     items = chat.normalizeHistory([{ id: 'turn', type: 'user', timestamp: '', content: raw, ...selected }])
     await flushEffects()
+    focuses.forEach(start => start())
     channel.state = { ...channel.state, items }
     const list = view('FlatList')
     list.renderItem({ item: list.data[0] }).props.onLongPress(items[0], {})

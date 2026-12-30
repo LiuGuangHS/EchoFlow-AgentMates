@@ -1,6 +1,7 @@
 import { matchPromptCommand } from '../../../../src/shared/promptCommand'
 import { mergeComposerReferences, type ComposerReference } from '../../core/composerReferences'
 import type { ComposerAttachment, ComposerCommand } from '../../core/chatComposer'
+import type { ApiClient } from '../../core/client'
 import type { ClientMessage } from '../../core/types'
 import type { Drafts } from '../../state/storage'
 
@@ -11,6 +12,8 @@ import type { Drafts } from '../../state/storage'
 export type QueuedMessage = {
   id: string
   target?: string
+  /** 删除或回退前的输入只能在原连接上手动处理。 */
+  pausedFor?: ApiClient
   commandTarget?: ComposerCommand['commandTarget']
   text: string
   attachments: ComposerAttachment[]
@@ -83,7 +86,8 @@ export function withdrawQueuedComposer(
   drafts: Pick<Drafts, 'set' | 'delete'>,
   ids?: string[]
 ): ComposerQueueState {
-  const taken = current.queue.filter((item) => !ids || ids.includes(item.id))
+  // 自动收起时保留暂停项的边界，只有点选撤回才合入输入框。
+  const taken = current.queue.filter((item) => ids ? ids.includes(item.id) : !item.pausedFor)
   // 合并草稿时，排队消息的选择不能替用户决定如何执行另一份内容。
   const single = taken.length === 1 && !current.draft.trim() && !current.attachments.length &&
     !current.references?.length && !current.team ? taken[0] : undefined
@@ -122,7 +126,13 @@ export function saveNewTaskDraft(key: string, current: Parked & { draft: string 
  * 离开页面时，材料、团队开关和本机新任务的项目名先存在内存里（文字进草稿），
  * 回来时还给输入框。和草稿一样只在这次打开 App 期间有效，不落盘。
  */
-type Parked = ComposerCommand & { attachments: ComposerAttachment[]; team: boolean; references?: ComposerReference[]; project?: string }
+type Parked = ComposerCommand & {
+  attachments: ComposerAttachment[]
+  team: boolean
+  references?: ComposerReference[]
+  project?: string
+  queue?: QueuedMessage[]
+}
 const parked = new Map<string, Parked>()
 const lifetimes = new Map<string, AbortController>()
 
@@ -134,7 +144,8 @@ export function composerLifetime(hostId: string) {
 }
 
 export function parkComposer(key: string, value: Parked) {
-  if (!value.attachments.length && !value.team && !value.references?.length && !value.project && !value.selectedCommand) {
+  const queue = value.queue?.filter(item => item.pausedFor)
+  if (!value.attachments.length && !value.team && !value.references?.length && !value.project && !value.selectedCommand && !queue?.length) {
     parked.delete(key)
     return
   }
@@ -143,6 +154,7 @@ export function parkComposer(key: string, value: Parked) {
     team: value.team,
     ...(value.selectedCommand && { selectedCommand: { ...value.selectedCommand }, commandTarget: value.commandTarget }),
     ...(value.references?.length ? { references: [...value.references] } : {}),
+    ...(queue?.length ? { queue } : {}),
     ...(value.project ? { project: value.project } : {}),
   })
 }

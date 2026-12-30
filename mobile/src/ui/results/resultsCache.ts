@@ -6,6 +6,7 @@ import type { Checkpoint, DiffResponse } from '../../core/operations'
  */
 export class BoundedCache<V> {
   private readonly map = new Map<string, V>()
+  private readonly readers = new Map<string, symbol>()
   constructor(private readonly limit: number) {}
   get(key: string) {
     return this.map.get(key)
@@ -13,7 +14,30 @@ export class BoundedCache<V> {
   has(key: string) {
     return this.map.has(key)
   }
+  /** A new read, a newer write or a session reset retires an outstanding response, even on a cache miss. */
+  beginRead(key: string, signal: AbortSignal) {
+    if (signal.aborted) return () => false
+    const owner = Symbol()
+    this.readers.set(key, owner)
+    const isCurrent = () => this.readers.get(key) === owner
+    signal.addEventListener('abort', () => {
+      if (isCurrent()) this.readers.delete(key)
+    }, { once: true })
+    return isCurrent
+  }
+  forgetSession(scope: string) {
+    for (const entries of [this.map, this.readers]) {
+      for (const key of entries.keys()) {
+        if (key === scope || key.startsWith(scope + '\u0000')) entries.delete(key)
+      }
+    }
+  }
+  /** A related result from a batch must yield to a direct read or an existing value. */
+  setIfUnclaimed(key: string, value: V) {
+    if (!this.map.has(key) && !this.readers.has(key)) this.set(key, value)
+  }
   set(key: string, value: V) {
+    this.readers.delete(key)
     this.map.delete(key)
     this.map.set(key, value)
     while (this.map.size > this.limit) {
@@ -53,3 +77,11 @@ export const checkpointDiffs = new BoundedCache<DiffResponse>(400)
 export const workspaceStatuses = new BoundedCache<WorkspaceStatus>(16)
 /** key：sessionKey + 用户消息 id。消息 id 对应的文字不会变。 */
 export const turnPrompts = new BoundedCache<string>(400)
+
+export function forgetSessionResults(hostId: string, sessionId: string) {
+  const scope = sessionKey(hostId, sessionId)
+  checkpointLists.forgetSession(scope)
+  checkpointDiffs.forgetSession(scope)
+  workspaceStatuses.forgetSession(scope)
+  turnPrompts.forgetSession(scope)
+}

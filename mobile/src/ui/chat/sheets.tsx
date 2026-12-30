@@ -204,7 +204,7 @@ export function EditResendSheet({
       <Sheet visible={visible} onClose={onClose} title="编辑后重新发送">
         {error ? <InlineError text={error} /> : <Footnote>已回退，正在同步会话。同步完成后将发送修改内容。</Footnote>}
         <Text selectable>{value}</Text>
-        <Button title={error ? '关闭' : '取消发送'} variant="secondary" onPress={onClose} />
+        <Button title={error ? '关闭并保留修改' : '取消发送并保留修改'} variant="secondary" onPress={onClose} />
       </Sheet>
     )
   }

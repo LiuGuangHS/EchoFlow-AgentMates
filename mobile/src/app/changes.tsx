@@ -1,7 +1,7 @@
 import { useCallback, useRef, useState, type ReactNode } from 'react'
 import { Pressable, ScrollView, View } from 'react-native'
-import { markSessionStale } from '../core/sessionStale'
-import { router, useLocalSearchParams } from 'expo-router'
+import { beginSessionMutation } from '../core/sessionStale'
+import { router, useFocusEffect, useLocalSearchParams } from 'expo-router'
 import { Text } from '../ui/Text'
 import { useConnection } from '../state/AppContext'
 import { phoneId } from '../core/localRuntime'
@@ -113,9 +113,16 @@ function ChangesPage({ hostId, id }: { hostId: string; id: string }) {
     useCallback(
       async (signal: AbortSignal) => {
         if (!client) return null
-        const result = await listCheckpoints(client, id, signal)
-        checkpointLists.set(key, result.checkpoints)
-        return result
+        const isCurrent = checkpointLists.beginRead(key, signal)
+        try {
+          const result = await listCheckpoints(client, id, signal)
+          if (!isCurrent()) return null
+          checkpointLists.set(key, result.checkpoints)
+          return result
+        } catch (error) {
+          if (!isCurrent()) return null
+          throw error
+        }
       },
       [client, id, key]
     )
@@ -124,6 +131,13 @@ function ChangesPage({ hostId, id }: { hostId: string; id: string }) {
   const [picking, setPicking] = useState(false)
   const [preview, setPreview] = useState<Checkpoint | null>(null)
   const pendingPreview = useRef<Checkpoint | null>(null)
+  useFocusEffect(useCallback(() => {
+    if (!client) return
+    return () => {
+      pendingPreview.current = null
+      setPreview(null)
+    }
+  }, [client]))
   const [mode, setMode] = useState<RewindMode>('both')
   const checkpoints = resource.value?.checkpoints ?? []
   const latest = latestCheckpoint(checkpoints)
@@ -151,11 +165,25 @@ function ChangesPage({ hostId, id }: { hostId: string; id: string }) {
     pendingPreview.current = null
     setPreview(null)
     void resource.run(
-      (signal) => rewind(client, id, preview.target, mode, false, signal, preview.previewToken),
+      async (signal) => {
+        const finish = beginSessionMutation(client, id)
+        // The previous route can regain focus before a cancelled transport settles.
+        const onAbort = () => finish()
+        signal.addEventListener('abort', onAbort, { once: true })
+        try {
+          await rewind(client, id, preview.target, mode, false, signal, preview.previewToken)
+        } catch (error) {
+          // A lost response can follow a committed rewind. Recheck before offering a new preview.
+          finish()
+          if (!signal.aborted) await resource.refresh()
+          throw error
+        } finally {
+          signal.removeEventListener('abort', onAbort)
+        }
+        finish()
+      },
       () => {
-        // 改了对话记录之后回到会话页重新读取历史。从会话页进来的就返回原页（让它刷新），
-        // 不再在旧会话页上面再叠一个新的，否则返回时会看到回退前的内容。
-        markSessionStale(hostId, id)
+        // Only the original focus period can navigate, even if the write settled after blur.
         if (router.canGoBack()) router.back()
         else router.replace({ pathname: '/chat/[id]', params: { id, host: hostId } })
       }

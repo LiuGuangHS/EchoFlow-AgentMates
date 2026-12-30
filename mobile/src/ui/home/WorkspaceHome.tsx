@@ -9,6 +9,7 @@ import type { ApiClient } from '../../core/client'
 import { FocusedRequests } from '../../core/focusedRequests'
 import { hostLinks } from '../../core/hostLink'
 import { phoneId } from '../../core/localRuntime'
+import { bindSessionMutations } from '../../core/sessionStale'
 import { createWorkspaceBridge, type WorkspaceBrowser } from '../../core/workspaceBridge'
 import { saveFocusedWorkspaceFile } from '../../core/workspaceSave'
 import { useApp, useConnection } from '../../state/AppContext'
@@ -154,6 +155,7 @@ function ConnectedWorkspace({ client, credential, setFailed }: {
     }
     let browserVisible = false
     let welcomed = false
+    const mutations = bindSessionMutations(client)
     let background = AppState.currentState === 'background'
     const current = createWorkspaceBridge({
       client, credential, projectRoot, drafts,
@@ -165,6 +167,9 @@ function ConnectedWorkspace({ client, credential, setFailed }: {
         // Restored tabs can connect before navigation is ready.
         if (event.type === 'welcome') {
           welcomed = true
+          mutations.welcome((sessionId, state) => {
+            if (bridge.current === current) return post({ type: 'sessionInvalidated', sessionId, state })
+          })
           if (background) void post({ type: 'visibility', active: false })
         }
       },
@@ -175,6 +180,7 @@ function ConnectedWorkspace({ client, credential, setFailed }: {
       onDispose() {
         clearTimeout(timeout)
         change.remove()
+        mutations.dispose()
         if (bridge.current !== current) return
         bridge.current = null
         releaseNetwork()
@@ -186,6 +192,7 @@ function ConnectedWorkspace({ client, credential, setFailed }: {
       startup(ready) {
         clearTimeout(timeout)
         if (!ready) return fail()
+        mutations.ready()
         releaseWorkspace.current ??= bindWorkspaceSettings(host, (tab, control) => {
           current.dismissBrowser()
           void post({ type: 'settings', tab, control })

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { View } from 'react-native'
 import { router, useFocusEffect } from 'expo-router'
 import * as Clipboard from 'expo-clipboard'
@@ -10,6 +10,7 @@ import {
   checkpointDiff,
   listCheckpoints,
   parseDiff,
+  type Checkpoint,
 } from '../core/operations'
 import {
   diffTotals,
@@ -111,27 +112,32 @@ function DiffPage({
     return response ? fromTurn(response, path) : null
   })
   const [copied, setCopied] = useState(false)
+  const listedCheckpoint = useRef<Checkpoint | undefined>(undefined)
 
   // 用于左右切换的文件列表：检查点的文件，或工作区的改动文件。
   useFocusEffect(
     useCallback(() => {
+      listedCheckpoint.current = undefined
       if (!client) return
       const controller = new AbortController()
       const { signal } = controller
+      const cache = source === 'turn' ? checkpointLists : workspaceStatuses
+      const isCurrent = cache.beginRead(key, signal)
       const request =
         source === 'turn'
           ? listCheckpoints(client, id, signal).then(({ checkpoints }) => {
+              if (!isCurrent()) return
               checkpointLists.set(key, checkpoints)
               const found = checkpoints.find(
                 (item) => item.target.targetUserMessageId === target
               )
-              if (signal.aborted) return
+              listedCheckpoint.current = found
               setFiles(found?.code.filesChanged ?? [])
             })
           : client.get<WorkspaceStatus>(`${root}/status`, { signal }).then((status) => {
+              if (!isCurrent()) return
               workspaceStatuses.set(key, status)
-              if (!signal.aborted)
-                setFiles(Array.isArray(status.changedFiles) ? status.changedFiles.map((file) => file.path) : [])
+              setFiles(Array.isArray(status.changedFiles) ? status.changedFiles.map((file) => file.path) : [])
             })
       // 列表取不到只影响左右切换，差异本身照常显示。
       request.catch(() => {})
@@ -145,6 +151,11 @@ function DiffPage({
       if (!client || !path) return
       const controller = new AbortController()
       const { signal } = controller
+      // 写入差异会结束该版本的读取；页面仍需独立判断能否显示结果。
+      const isCurrent = checkpointDiffs.beginRead([key, source, target, path].join('\u0000'), signal)
+      const checkpoint = source === 'turn' ? cachedCheckpoint(hostId, id, target) : undefined
+      const requestedKey = checkpoint && checkpointDiffKey(hostId, id, checkpoint, path)
+      const isCurrentVersion = requestedKey ? checkpointDiffs.beginRead(requestedKey, signal) : undefined
       const request: Promise<Loaded> =
         source === 'turn'
           ? checkpointDiff(
@@ -155,8 +166,19 @@ function DiffPage({
               signal
             ).then((response) => {
               const known = cachedCheckpoint(hostId, id, target)
-              if (known && response.state !== 'error')
-                checkpointDiffs.set(checkpointDiffKey(hostId, id, known, path), response)
+              if (!isCurrent() || !known) return fromTurn(response, path)
+              const cacheKey = checkpointDiffKey(hostId, id, known, path)
+              const ownsVersion = cacheKey === requestedKey && isCurrentVersion?.()
+              const latest = checkpointDiffs.get(cacheKey)
+              if (latest && !ownsVersion) return fromTurn(latest, path)
+              if (response.state === 'error') return fromTurn(response, path)
+              const listed = listedCheckpoint.current
+              if (ownsVersion) {
+                checkpointDiffs.set(cacheKey, response)
+              } else if (!requestedKey && listed && cacheKey === checkpointDiffKey(hostId, id, listed, path)) {
+                // 冷启动只能用本次列表确认版本，且让已开始的同文件预取优先。
+                checkpointDiffs.setIfUnclaimed(cacheKey, response)
+              }
               return fromTurn(response, path)
             })
           : client
@@ -170,16 +192,16 @@ function DiffPage({
               })
       request
         .then((next) => {
-          if (!signal.aborted) setLoaded(next)
+          if (isCurrent()) setLoaded(next)
         })
         .catch((error) => {
-          if (signal.aborted) return
+          if (!isCurrent()) return
           if (hostId === phoneId && source === 'workspace' && error instanceof ApiError && error.status === 404)
             setLoaded({ path, problem: '暂时无法读取这个文件的项目差异。' })
           else setLoaded({ path, error: errorMessage(error) })
         })
       return () => controller.abort()
-    }, [client, hostId, id, path, root, source, target])
+    }, [client, hostId, id, key, path, root, source, target])
   )
 
   useEffect(() => {

@@ -24,12 +24,14 @@ const setup = `
     messages: { messages: [] },
   }
   const requests = []
+  let focused = true
   const client = new ApiClient(host, 'fake-token', {
     localInstanceId: host.id === '@phone' ? 'instance' : undefined,
     async fetch(input, init) {
       const url = new URL(input)
       requests.push(url)
       const reply = replies[url.pathname.slice(root.length)]
+      if (typeof reply === 'function') return reply(init.signal)
       return reply ? Response.json(reply) : Response.json({ error: 'Not Found' }, { status: 404 })
     },
   })
@@ -71,7 +73,7 @@ const setup = `
   mock.module('react-native-safe-area-context', () => ({ useSafeAreaInsets: () => ({ top: 20, bottom: 0 }) }))
   mock.module('expo-router', () => ({
     Stack: { Screen: 'Stack.Screen' }, useLocalSearchParams: () => route, useRoute: () => ({ params: route }),
-    useFocusEffect: fn => effect(fn, [fn]),
+    useFocusEffect: fn => effect(() => focused ? fn() : undefined, [fn, focused]),
     router: { push: input => navigation.push(input), setParams: params => Object.assign(route, params) },
   }))
   stub('expo-linear-gradient', 'LinearGradient')
@@ -94,6 +96,258 @@ const fileRouting = expoNavigation + `
     Object.assign(route, routeParams(target))
   }
 `
+
+const resultReads = setup + `
+  const {
+    checkpointLists, checkpointDiffs, workspaceStatuses, sessionKey, forgetSessionResults,
+  } = require('./src/ui/results/resultsCache')
+  const { checkpointDiffKey } = require('./src/ui/results/hooks')
+  const scope = sessionKey(host.id, route.id)
+  const diffKey = item => checkpointDiffKey(host.id, route.id, item, path)
+  const fresh = { ...checkpoint, startedAt: 2 }
+  const old = { ...checkpoint, startedAt: 1 }
+  const currentDiff = { state: 'ok', path, diff: '@@ -0,0 +1 @@\\n+current' }
+  const staleDiff = { state: 'ok', path, diff: '@@ -0,0 +1 @@\\n+stale' }
+  Object.assign(route, { tab: 'changed', path, target: checkpoint.target.targetUserMessageId })
+  replies['turn-checkpoints'] = { checkpoints: [fresh] }
+  replies['turn-checkpoints/diff'] = currentDiff
+  replies['workspace/status'] = { state: 'ok', changedFiles: [{ path }, { path: 'current' }] }
+  replies['workspace/diff'] = currentDiff
+
+  // The native adapter can complete successfully even after its caller cancels.
+  function hold(endpoint, value) {
+    const next = replies[endpoint]
+    const pending = Promise.withResolvers()
+    const read = { finish: () => pending.resolve(Response.json(value)) }
+    replies[endpoint] = signal => {
+      read.signal = signal
+      replies[endpoint] = next
+      return pending.promise
+    }
+    return read
+  }
+`
+
+test.each(['files', 'turn', 'workspace'])('a late %s read cannot overwrite a fresh result after refocus', source => {
+  phoneScreen(resultReads + `
+    route.source = '${source}'
+    const workspace = route.source === 'workspace'
+    const first = workspace
+      ? hold('workspace/status', { state: 'ok', changedFiles: [{ path: 'stale' }] })
+      : hold('turn-checkpoints', { checkpoints: [old] })
+    const page = await open(route.source === 'files' ? 'files' : 'diff')
+    focused = false
+    page.render()
+    assert.equal(first.signal.aborted, true)
+    focused = true
+    page.render()
+    await tick()
+    const cache = workspace ? workspaceStatuses : checkpointLists
+    const updated = cache.get(scope)
+    assert.deepEqual(updated, workspace ? replies['workspace/status'] : [fresh])
+    first.finish()
+    await tick()
+    assert.equal(cache.get(scope), updated)
+    page.dispose()
+  `)
+})
+
+test('a cancelled turn diff cannot replace a newer read of the same file and checkpoint', () => {
+  phoneScreen(resultReads + `
+    const first = hold('turn-checkpoints/diff', staleDiff)
+    const page = await open('diff')
+    focused = false
+    page.render()
+    focused = true
+    page.render()
+    await tick()
+    assert.equal(first.signal.aborted, true)
+    assert.deepEqual(checkpointDiffs.get(diffKey(fresh)), currentDiff)
+    first.finish()
+    await tick()
+    assert.deepEqual(checkpointDiffs.get(diffKey(fresh)), currentDiff)
+    assert.equal(find(page.render(), 'DiffView').props.lines.at(-1).text, 'current')
+    page.dispose()
+  `)
+})
+
+test('overlapping routes on the same device keep the most recent checkpoint list and file read', () => {
+  phoneScreen(resultReads + `
+    checkpointLists.set(scope, [checkpoint])
+    const list = hold('turn-checkpoints', { checkpoints: [old] })
+    const diff = hold('turn-checkpoints/diff', staleDiff)
+    const first = await open('diff')
+    const next = await open('diff')
+    assert.deepEqual(checkpointLists.get(scope), [fresh])
+    assert.deepEqual(checkpointDiffs.get(diffKey(fresh)), currentDiff)
+    list.finish()
+    diff.finish()
+    await tick()
+    assert.deepEqual(checkpointLists.get(scope), [fresh])
+    assert.deepEqual(checkpointDiffs.get(diffKey(fresh)), currentDiff)
+    assert.equal(find(next.render(), 'DiffView').props.lines.at(-1).text, 'current')
+    first.dispose()
+    next.dispose()
+  `)
+})
+
+test.each(['files', 'turn', 'workspace', 'diff'])('forgetting results fences a live %s read even with an empty cache', source => {
+  phoneScreen(resultReads + `
+    route.source = '${source}'
+    const first = route.source === 'workspace'
+      ? hold('workspace/status', { state: 'ok', changedFiles: [{ path: 'stale' }] })
+      : route.source === 'diff' ? hold('turn-checkpoints/diff', staleDiff)
+      : hold('turn-checkpoints', { checkpoints: [old] })
+    const page = await open(route.source === 'files' ? 'files' : 'diff')
+    forgetSessionResults(host.id, route.id)
+    if (route.source === 'diff') checkpointLists.set(scope, [fresh])
+    first.finish()
+    await tick()
+    assert.equal(checkpointLists.has(scope), route.source === 'diff')
+    assert.equal(workspaceStatuses.has(scope), false)
+    assert.equal(checkpointDiffs.has(diffKey(fresh)), false)
+    page.dispose()
+  `)
+})
+
+test.each(['reset', 'detail refresh'])('a late workspace status cannot refill results after %s', reason => {
+  phoneScreen(resultReads + `
+    route.source = 'workspace'
+    const read = hold('workspace/status', { state: 'ok', changedFiles: [{ path: 'stale' }] })
+    const page = await open('workspace')
+    find(page.render(), 'Segmented').props.onChange('changes')
+    const detail = '${reason}' === 'detail refresh' ? await open('diff') : undefined
+    if (!detail) forgetSessionResults(host.id, route.id)
+    assert.equal(read.signal.aborted, false)
+    const expected = detail ? replies['workspace/status'] : undefined
+    assert.deepEqual(workspaceStatuses.get(scope), expected)
+    read.finish()
+    await tick()
+    assert.deepEqual(workspaceStatuses.get(scope), expected)
+    assert.notEqual(find(page.render(), 'FileChangeRow')?.props.path, 'stale')
+    if (detail) {
+      assert.equal(find(detail.render(), 'DiffView').props.lines.at(-1).text, 'current')
+      detail.dispose()
+    }
+    find(page.render(), 'NavBar').props.right.props.onPress()
+    page.render()
+    await tick()
+    assert.deepEqual(workspaceStatuses.get(scope), replies['workspace/status'])
+    assert.equal(find(page.render(), 'FileChangeRow').props.path, path)
+    page.dispose()
+  `)
+})
+
+test.each(['active', 'queued'])('opening a turn diff retires its %s prefetch before the detail response', stage => {
+  phoneScreen(resultReads + `
+    const queued = '${stage}' === 'queued'
+    if (queued) checkpoint.code.filesChanged = ['one', 'two', 'three', path]
+    const batch = Promise.withResolvers()
+    replies['turn-checkpoints/diff'] = async () => {
+      const file = requests.at(-1).searchParams.get('path')
+      await batch.promise
+      return Response.json({ ...staleDiff, path: file })
+    }
+    const files = await open('files')
+    files.render()
+    const fileRequests = () => requests.filter(url => url.pathname === root + 'turn-checkpoints/diff')
+    assert.equal(fileRequests().length, queued ? 3 : 1)
+    replies['turn-checkpoints/diff'] = currentDiff
+    const read = hold('turn-checkpoints/diff', currentDiff)
+    const detail = await open('diff')
+    batch.resolve()
+    await tick()
+    assert.equal(fileRequests().length, queued ? 4 : 2)
+    assert.equal(checkpointDiffs.has(diffKey(fresh)), false)
+    if (queued) assert.equal(checkpointDiffs.size, 3)
+    read.finish()
+    await tick()
+    assert.deepEqual(checkpointDiffs.get(diffKey(fresh)), currentDiff)
+    assert.equal(find(detail.render(), 'DiffView').props.lines.at(-1).text, 'current')
+    files.dispose()
+    detail.dispose()
+  `)
+})
+
+test.each(['cold', 'cached'])('a %s detail read cannot retire a newer same-file prefetch', initial => {
+  phoneScreen(resultReads + `
+    if ('${initial}' === 'cached') checkpointLists.set(scope, [old])
+    const read = hold('turn-checkpoints/diff', staleDiff)
+    const detail = await open('diff')
+    const prefetch = hold('turn-checkpoints/diff', currentDiff)
+    const files = await open('files')
+    files.render()
+    assert.equal(prefetch.signal.aborted, false)
+    read.finish()
+    await tick()
+    assert.equal(checkpointDiffs.has(diffKey(fresh)), false)
+    prefetch.finish()
+    await tick()
+    assert.deepEqual(checkpointDiffs.get(diffKey(fresh)), currentDiff)
+    detail.dispose()
+    files.dispose()
+  `)
+})
+
+test('a warm detail refresh shows its own new value after publishing it to the shared cache', () => {
+  phoneScreen(resultReads + `
+    checkpointLists.set(scope, [old])
+    checkpointDiffs.set(diffKey(old), staleDiff)
+    const read = hold('turn-checkpoints/diff', currentDiff)
+    const page = await open('diff')
+    assert.equal(find(page.render(), 'DiffView').props.lines.at(-1).text, 'stale')
+    read.finish()
+    await tick()
+    assert.deepEqual(checkpointDiffs.get(diffKey(fresh)), currentDiff)
+    assert.equal(find(page.render(), 'DiffView').props.lines.at(-1).text, 'current')
+    page.dispose()
+  `)
+})
+
+test.each(['same', 'changed'])('a turn diff may populate only the requested checkpoint version (%s signature)', version => {
+  phoneScreen(resultReads + `
+    checkpointLists.set(scope, [old])
+    const read = hold('turn-checkpoints/diff', currentDiff)
+    const page = await open('diff')
+    const same = '${version}' === 'same'
+    const current = same ? fresh : { ...fresh, code: { ...fresh.code, insertions: 5 } }
+    checkpointLists.set(scope, [current])
+    read.finish()
+    await tick()
+    assert.deepEqual(checkpointDiffs.get(diffKey(current)), same ? currentDiff : undefined)
+    page.dispose()
+  `)
+})
+
+test('a newer cache replacement wins while an older diff for the same version is in flight', () => {
+  phoneScreen(resultReads + `
+    checkpointLists.set(scope, [old])
+    const read = hold('turn-checkpoints/diff', staleDiff)
+    const page = await open('diff')
+    checkpointDiffs.set(diffKey(fresh), currentDiff)
+    read.finish()
+    await tick()
+    assert.equal(checkpointDiffs.get(diffKey(fresh)), currentDiff)
+    assert.equal(find(page.render(), 'DiffView').props.lines.at(-1).text, 'current')
+    page.dispose()
+  `)
+})
+
+test.each(['own', 'other'])('an uncached file read only adopts a version from its own list (%s)', owner => {
+  phoneScreen(resultReads + `
+    const list = hold('turn-checkpoints', { checkpoints: [fresh] })
+    const diff = hold('turn-checkpoints/diff', currentDiff)
+    const page = await open('diff')
+    const own = '${owner}' === 'own'
+    if (!own) checkpointLists.set(scope, [fresh])
+    list.finish()
+    await tick()
+    diff.finish()
+    await tick()
+    assert.deepEqual(checkpointDiffs.get(diffKey(fresh)), own ? currentDiff : undefined)
+    page.dispose()
+  `)
+})
 
 test('native file preview distinguishes literal percent escapes from spaces and path separators', () => {
   phoneScreen(setup + fileRouting + `

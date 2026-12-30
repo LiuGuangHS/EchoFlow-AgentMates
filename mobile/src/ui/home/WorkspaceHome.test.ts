@@ -164,6 +164,138 @@ test.each(['lan', 'remote'])('the focused paired document reports each network c
   `)
 })
 
+const mutationSetup = setup + `
+  const { ApiClient } = require('./src/core/client')
+  const { beginSessionMutation, takeSessionStale } = require('./src/core/sessionStale')
+  const notice = (state, id = sessionId) => ({ type: 'sessionInvalidated', sessionId: id, state })
+  function connect(host, credential = 'fixture') {
+    select(host, credential)
+    connection.client = new ApiClient(host, credential)
+    return new ApiClient(host, credential)
+  }
+`
+
+test('covered workspaces receive only native invalidations for their own connection and keep their sockets', () => {
+  phoneScreen(mutationSetup + `
+    for (const host of [phone, desk, { ...desk, auth: 'lan', url: 'http://192.168.1.2:3456' }]) {
+      const writer = connect(host)
+      const page = open(home.render())
+      page.send({ type: 'ready' })
+      page.send({ type: 'connect', id: 1, sessionId })
+      const socket = sockets.at(-1)
+      focused = false
+      page.render()
+      checkFocus(0)
+      page.send(notice('deleted'))
+      beginSessionMutation(new ApiClient(host, 'other-credential'), sessionId)('deleted')
+      beginSessionMutation(new ApiClient({ ...host }, 'fixture'), sessionId)('deleted')
+      beginSessionMutation(writer, sessionId + '/other')('deleted')
+      assert.deepEqual(page.posts.slice(1), [])
+      const finish = beginSessionMutation(writer, sessionId)
+      assert.deepEqual(page.posts.slice(1), [notice('pending')])
+      finish()
+      finish('deleted')
+      focused = true
+      page.render()
+      assert.deepEqual(page.posts.slice(1), [notice('pending'), notice('changed')])
+      assert.deepEqual(socket.sent, [])
+      assert.equal(socket.closes, 0)
+      assert.deepEqual(navigation, [])
+      page.dispose()
+    }
+    home.dispose()
+    entry.dispose()
+  `)
+})
+
+test('mutations during draft restoration survive a failed startup and reach the replacement welcome once', () => {
+  phoneScreen(mutationSetup + `
+    const restore = Promise.withResolvers()
+    app.drafts = new (require('./src/state/storage').Drafts)({ getItem: () => restore.promise })
+    const writer = connect(desk)
+    const other = 'bb02a59d-39c8-4923-9025-6ac7977ff678'
+    const page = open(home.render())
+    const finish = beginSessionMutation(writer, sessionId)
+    beginSessionMutation(writer, other)('deleted')
+    assert.equal(takeSessionStale(desk.id, other, writer), true)
+    assert.deepEqual(page.posts, [])
+    restore.resolve(null)
+    await tick()
+    assert.equal(page.posts[0].type, 'welcome')
+    assert.deepEqual(page.posts.slice(1), [notice('pending'), notice('deleted', other)])
+    page.send({ type: 'failed' })
+    await find(home.render(), 'Button', '重新打开工作区').props.onPress()
+    const retry = open(home.render())
+    await tick()
+    page.dispose()
+    assert.equal(retry.posts[0].type, 'welcome')
+    assert.deepEqual(retry.posts.slice(1), [notice('pending'), notice('deleted', other)])
+    retry.send({ type: 'ready' })
+    retry.send({ type: 'ready' })
+    finish()
+    await tick()
+    assert.deepEqual(retry.posts.slice(3), [notice('changed')])
+    assert.equal(page.posts.length, 3)
+    retry.dispose()
+    const reopened = open(home.render())
+    await tick()
+    assert.deepEqual(reopened.posts.map(event => event.type), ['welcome'])
+    reopened.dispose()
+    home.dispose()
+    entry.dispose()
+  `)
+})
+
+test('a failed terminal post can be delivered on retry without repeating the native write', () => {
+  phoneScreen(mutationSetup + `
+    const writer = connect(desk)
+    const page = open(home.render())
+    page.send({ type: 'ready' })
+    const finish = beginSessionMutation(writer, sessionId)
+    page.view.props.ref.current.postMessage = async () => { throw Error('document lost') }
+    finish('deleted')
+    await tick()
+    await find(home.render(), 'Button', '重新打开工作区').props.onPress()
+    const retry = open(home.render())
+    assert.deepEqual(retry.posts.slice(1), [notice('deleted')])
+    retry.send({ type: 'ready' })
+    finish()
+    assert.deepEqual(retry.posts.slice(1), [notice('deleted')])
+    assert.deepEqual(sockets, [])
+    page.dispose()
+    retry.dispose()
+    home.dispose()
+    entry.dispose()
+  `)
+})
+
+test('a device switch and a credential rotation retire the old document and its pending delete', () => {
+  phoneScreen(mutationSetup + `
+    const old = connect(desk)
+    const previous = open(home.render())
+    const remove = beginSessionMutation(old, sessionId)
+    const otherWriter = connect(phone)
+    const other = open(home.render())
+    beginSessionMutation(otherWriter, sessionId)()
+    const replacement = connect(desk, 'rotated')
+    const page = open(home.render())
+    previous.dispose()
+    other.dispose()
+    const finish = beginSessionMutation(replacement, sessionId)
+    remove('deleted')
+    finish()
+    assert.deepEqual(previous.posts.slice(1), [notice('pending')])
+    assert.deepEqual(other.posts.slice(1), [notice('pending'), notice('changed')])
+    assert.deepEqual(page.posts.slice(1), [notice('pending'), notice('changed')])
+    assert.equal(takeSessionStale(desk.id, sessionId, old), false)
+    assert.equal(takeSessionStale(desk.id, sessionId, replacement), true)
+    assert.equal(takeSessionStale(phone.id, sessionId, otherWriter), true)
+    page.dispose()
+    home.dispose()
+    entry.dispose()
+  `)
+})
+
 test('only real background transitions reach the live document, including under a native route', () => {
   phoneScreen(setup + `
     for (const host of [phone, desk, { ...desk, auth: 'lan', url: 'http://192.168.1.2:3456' }]) {
