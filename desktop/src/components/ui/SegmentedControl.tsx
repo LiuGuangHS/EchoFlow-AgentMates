@@ -1,4 +1,4 @@
-import { type KeyboardEvent, type ReactNode } from 'react'
+import { useId, type KeyboardEvent, type ReactNode } from 'react'
 
 import { cx } from '@/lib/cx'
 
@@ -9,6 +9,24 @@ export type SegmentedItem<T extends string> = {
   disabled?: boolean
   /** Native tooltip, for icon-only segments. */
   title?: string
+}
+
+/** Bind a tablist to the panels mounted in this render, including any kept hidden. */
+export function useSegmentedTabs(...mounted: (string | undefined)[]) {
+  const prefix = useId()
+  const tabId = (value: string) => `${prefix}-tab-${encodeURIComponent(value)}`
+  const panelId = (value: string) => `${prefix}-panel-${encodeURIComponent(value)}`
+  return {
+    tabProps: (value: string) => ({
+      id: tabId(value),
+      'aria-controls': mounted.includes(value) ? panelId(value) : undefined,
+    }),
+    panelProps: (value: string) => ({
+      role: 'tabpanel' as const,
+      id: panelId(value),
+      'aria-labelledby': tabId(value),
+    }),
+  }
 }
 
 export type SegmentedControlProps<T extends string> = {
@@ -23,6 +41,8 @@ export type SegmentedControlProps<T extends string> = {
    * latter, and only a tablist implies associated panels.
    */
   as?: 'radiogroup' | 'tablist'
+  /** Share the instance returned by useSegmentedTabs with the controlled panels. */
+  tabs?: ReturnType<typeof useSegmentedTabs>
   /**
    * `chip` is a wrapping row of separate pill buttons rather than one framed
    * track — for option sets too long for a single line (the market's catalog
@@ -71,11 +91,14 @@ export function SegmentedControl<T extends string>({
   onChange,
   label,
   as = 'radiogroup',
+  tabs,
   appearance = 'solid',
   size = 'md',
   layout = 'auto',
   className,
 }: SegmentedControlProps<T>) {
+  const standaloneTabs = useSegmentedTabs()
+  const tabLinks = tabs ?? standaloneTabs
   const selectedItem = items.find(item => item.value === value && !item.disabled)
   const tabStop = selectedItem ?? items.find(item => !item.disabled)
 
@@ -137,6 +160,7 @@ export function SegmentedControl<T extends string>({
             key={item.value}
             type="button"
             role={isTabs ? 'tab' : 'radio'}
+            {...(isTabs ? tabLinks.tabProps(item.value) : undefined)}
             aria-selected={isTabs ? selected : undefined}
             aria-checked={isTabs ? undefined : selected}
             // Roving tabindex: the group is one tab stop, arrows move within it.

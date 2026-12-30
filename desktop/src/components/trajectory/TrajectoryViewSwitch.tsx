@@ -1,6 +1,6 @@
 import { MessagesSquare, ListTree } from 'lucide-react'
 import { useTranslation } from '../../i18n'
-import { SegmentedControl } from '@/components/ui/SegmentedControl'
+import { SegmentedControl, type SegmentedControlProps } from '@/components/ui/SegmentedControl'
 import { SessionAttentionMark } from '../layout/SessionAttentionMark'
 import { sessionNeedsAttention } from '../../lib/sessionAttention'
 import { useChatStore } from '../../stores/chatStore'
@@ -8,7 +8,11 @@ import { useTeamPlanStore } from '../../stores/teamPlanStore'
 import { useTrajectoryViewStore, type SessionViewMode } from '../../stores/trajectoryViewStore'
 
 /** The 对话 / 轨迹 switch in the session header. */
-export function TrajectoryViewSwitch({ sessionId, phone = false }: { sessionId: string; phone?: boolean }) {
+export function TrajectoryViewSwitch({ sessionId, phone = false, tabs }: {
+  sessionId: string
+  phone?: boolean
+  tabs?: SegmentedControlProps<SessionViewMode>['tabs']
+}) {
   const t = useTranslation()
   const mode = useTrajectoryViewStore((state) => state.modes[sessionId] ?? 'chat')
   const setMode = useTrajectoryViewStore((state) => state.setMode)
@@ -20,6 +24,7 @@ export function TrajectoryViewSwitch({ sessionId, phone = false }: { sessionId: 
   return (
     <SegmentedControl<SessionViewMode>
       as="tablist"
+      tabs={tabs}
       size={phone ? 'md' : 'sm'}
       className={phone ? '[&>button]:min-h-11 [&>button]:min-w-11' : undefined}
       layout="auto"

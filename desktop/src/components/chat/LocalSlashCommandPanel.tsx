@@ -15,7 +15,7 @@ import { EmptyState } from '@/components/ui/EmptyState'
 import { ErrorState } from '@/components/ui/ErrorState'
 import { IconButton } from '@/components/ui/IconButton'
 import { LoadingState } from '@/components/ui/LoadingState'
-import { SegmentedControl } from '@/components/ui/SegmentedControl'
+import { SegmentedControl, useSegmentedTabs } from '@/components/ui/SegmentedControl'
 import { mcpStatusTone } from '@/lib/mcpStatus'
 import { memorySettingsLink } from '@/lib/memoryNavigation'
 import { getPhoneWorkspace, isPhoneWorkspaceMode } from '@/lib/phoneWorkspace'
@@ -596,6 +596,7 @@ function SessionInspectorShell({
 }) {
   const [roomRef, roomAbove] = useRoomAbove<HTMLDivElement>()
   const phone = !!getPhoneWorkspace()
+  const inspectorTabs = useSegmentedTabs(selectedTab)
   return (
     <div
       ref={roomRef}
@@ -606,6 +607,7 @@ function SessionInspectorShell({
         {!phone && <div className="truncate text-sm font-semibold text-[var(--color-text-primary)]">{t('slash.inspector.title')}</div>}
         <SegmentedControl
           as="tablist"
+          tabs={inspectorTabs}
           size="sm"
           className={phone ? 'min-h-12 [&>button]:min-h-11 [&>button]:min-w-11' : undefined}
           label={t('slash.inspector.title')}
@@ -623,7 +625,7 @@ function SessionInspectorShell({
           />
         </div>
       </div>
-      <div className="min-h-0 max-h-[min(540px,58vh)] overflow-y-auto p-4">{children}</div>
+      <div {...inspectorTabs.panelProps(selectedTab)} className="min-h-0 max-h-[min(540px,58vh)] overflow-y-auto p-4">{children}</div>
     </div>
   )
 }

@@ -9,6 +9,7 @@ import type { RefObject } from 'react'
 import { ArrowLeft, Folder, GitBranch, GitFork, History, Target, MessageCircleQuestion, TriangleAlert } from 'lucide-react'
 import { IconButton } from '@/components/ui/IconButton'
 import { MobileBottomSheet } from '@/components/ui/MobileBottomSheet'
+import { useSegmentedTabs } from '@/components/ui/SegmentedControl'
 import { openSideChat } from '@/lib/workspace/openSideChat'
 import {
   SCHEDULED_TAB_ID,
@@ -421,6 +422,9 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
   const chatState = sessionState?.chatState ?? 'idle'
   const trajectoryMode = useTrajectoryViewStore((state) => activeTabId ? state.modes[activeTabId] === 'trajectory' : false)
   const trajectoryOpened = useTrajectoryViewStore((state) => activeTabId ? state.opened[activeTabId] === true : false)
+  // The phone keeps the original switch mounted for focus restoration under the sheet.
+  const headerTabs = useSegmentedTabs('chat', !workspace && trajectoryOpened ? 'trajectory' : undefined)
+  const sheetTabs = useSegmentedTabs('trajectory')
   const trajectoryLink = useMemo(() => (activeTabId ? { sessionId: activeTabId } : null), [activeTabId])
   const tokenUsage = sessionState?.tokenUsage ?? { input_tokens: 0, output_tokens: 0 }
   const hasRunningBackgroundTasks = hasAnyRunningBackgroundTasks(sessionState?.backgroundAgentTasks)
@@ -971,7 +975,12 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
     ? phoneSession : undefined
   const showTrajectory = trajectoryMode && (desktopTrajectory || !!phoneTrajectory)
   const trajectoryPanel = trajectoryOpened && (desktopTrajectory || showTrajectory) ? (
-    <div className={showTrajectory ? 'flex min-h-0 flex-1 flex-col' : 'hidden'} data-testid="session-trajectory-panel">
+    <div
+      {...(phoneTrajectory ? sheetTabs : headerTabs).panelProps('trajectory')}
+      hidden={!showTrajectory}
+      className={showTrajectory ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}
+      data-testid="session-trajectory-panel"
+    >
       <Suspense fallback={<LoadingState label={t('common.loading')} variant="inline" size="md" className="flex-1" />}>
         <TrajectoryView
           sessionId={activeTabId}
@@ -1086,7 +1095,7 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
                   compact={showRightPanel}
                   metadata={headerMetadata}
                   actions={<>
-                    {desktopTrajectory && <TrajectoryViewSwitch sessionId={activeTabId} />}
+                    {desktopTrajectory && <TrajectoryViewSwitch sessionId={activeTabId} tabs={headerTabs} />}
                     {sideChatAvailable && <IconButton icon={<MessageCircleQuestion size={16} strokeWidth={1.75} aria-hidden="true" />} label={t('sideChat.title')} size="sm"
                       pressed={sideChatOpen} onClick={() => void openSideChat(activeTabId)} />}
                   </>}
@@ -1133,7 +1142,7 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
 
               {phoneTrajectory && (
                 <div hidden={showTrajectory} className="phone-session-tools shrink-0 px-3 py-1 text-center">
-                  <TrajectoryViewSwitch sessionId={activeTabId} phone />
+                  <TrajectoryViewSwitch sessionId={activeTabId} phone tabs={headerTabs} />
                 </div>
               )}
               {phoneTrajectory && showTrajectory && (
@@ -1141,7 +1150,7 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
                   key={activeTabId}
                   open
                   tall
-                  title={<TrajectoryViewSwitch sessionId={activeTabId} phone />}
+                  title={<TrajectoryViewSwitch sessionId={activeTabId} phone tabs={sheetTabs} />}
                   ariaLabel={t('trajectory.switch.trajectory')}
                   closeLabel={t('common.close')}
                   onClose={() => useTrajectoryViewStore.getState().setMode(activeTabId, 'chat')}
@@ -1152,7 +1161,11 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
                 </MobileBottomSheet>
               )}
               {/* The chat stays mounted under 轨迹 so its scroll position, measured heights and draft survive the switch. */}
-              <div className={showTrajectory ? 'hidden' : 'contents'}>
+              <div
+                {...(desktopTrajectory || phoneTrajectory ? headerTabs.panelProps('chat') : undefined)}
+                hidden={showTrajectory}
+                className={showTrajectory ? 'hidden' : 'contents'}
+              >
                 {isHistoryLoading ? (
                   <div className="flex flex-1 items-center justify-center p-8">
                     <LoadingState label={t('common.loading')} variant="inline" size="md" />

@@ -1,5 +1,5 @@
 import '@testing-library/jest-dom'
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { TrajectoryRow } from '../../types/trajectory'
 
@@ -81,6 +81,38 @@ describe('TrajectoryDetailPanel', () => {
   it('offers the raw request tab on main-session responses, and only there', () => {
     renderPanel()
     expect(screen.getByRole('tab', { name: 'Raw request' })).toBeInTheDocument()
+  })
+
+  it('links only the rendered detail to its own tab across simultaneous instances', async () => {
+    renderPanel({ allowRawRequest: false })
+    renderPanel({ allowRawRequest: false })
+    const details = screen.getAllByTestId('trajectory-detail')
+    function checkPanels() {
+      for (const detail of details) {
+        const panel = within(detail).getByRole('tabpanel')
+        const selected = within(detail).getByRole('tab', { selected: true })
+        expect(panel.id).toBeTruthy()
+        expect(document.getElementById(panel.id)).toBe(panel)
+        expect(panel).toHaveAttribute('aria-labelledby', selected.id)
+        expect(selected).toHaveAttribute('aria-controls', panel.id)
+        for (const tab of within(detail).getAllByRole('tab')) {
+          expect(tab.id).toBeTruthy()
+          expect(document.getElementById(tab.id)).toBe(tab)
+          if (tab !== selected) expect(tab).not.toHaveAttribute('aria-controls')
+        }
+      }
+    }
+    checkPanels()
+    const first = within(details[0]!)
+    const overview = first.getByRole('tab', { selected: true })
+    const raw = first.getByRole('tab', { name: 'Raw' })
+    const rawId = raw.id
+    overview.focus()
+    fireEvent.keyDown(overview, { key: 'End' })
+    expect(raw).toHaveFocus()
+    expect(raw.id).toBe(rawId)
+    expect(await first.findByRole('tabpanel', { name: 'Raw' })).toBeInTheDocument()
+    checkPanels()
   })
 
   it('omits a whitespace-only thinking section from the transcript detail', async () => {

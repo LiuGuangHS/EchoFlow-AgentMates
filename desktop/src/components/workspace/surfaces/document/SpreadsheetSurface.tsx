@@ -1,7 +1,7 @@
 import { FileRefreshStatus } from '@/components/workspace/FileRefreshStatus'
 import { Table } from 'lucide-react'
 import { useCallback, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
-import { SegmentedControl } from '@/components/ui/SegmentedControl'
+import { SegmentedControl, useSegmentedTabs } from '@/components/ui/SegmentedControl'
 import { useElementSize } from '@/hooks/useElementSize'
 import { useTranslation } from '@/i18n'
 import { fileExtension } from '@/lib/fileCapabilities'
@@ -167,12 +167,18 @@ export default function SpreadsheetSurface({
     )
     : null
 
+  // During a read the previous grid can still be on screen, even after its tab was
+  // removed by a file refresh. A cover, in contrast, belongs to the chosen sheet.
+  const displayedSheet = cover || sameSheet ? selected : current?.sheets.find(item => item.name === gridName)
+  const sheetTabs = useSegmentedTabs(displayedSheet?.name)
+
   // One anonymous sheet has nothing to switch between.
   const tabs = current && selected && !current.delimited
     ? (
       <div className="min-w-0 overflow-x-auto">
         <SegmentedControl
           as="tablist"
+          tabs={sheetTabs}
           appearance="underline"
           size="sm"
           label={t('workspace.sheet.tabs')}
@@ -183,6 +189,11 @@ export default function SpreadsheetSurface({
       </div>
     )
     : undefined
+
+  const sheetPanel = tabs && displayedSheet ? sheetTabs.panelProps(displayedSheet.name) : undefined
+  const gridPanel = !cover && sheetPanel
+    ? sheetPanel
+    : { role: 'region', 'aria-label': gridName ?? fileNameOf(path) }
 
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
@@ -205,8 +216,7 @@ export default function SpreadsheetSurface({
           // The grid arrives after this mounts, so the panel leaves restoring the scroll position
           // to us (see WorkspaceFileTab); it still records where the reader leaves it.
           data-workspace-scroll-surface="deferred"
-          role="tabpanel"
-          aria-label={gridName ?? fileNameOf(path)}
+          {...gridPanel}
           aria-busy={busy}
           aria-hidden={cover ? true : undefined}
           tabIndex={cover ? -1 : 0}
@@ -219,7 +229,7 @@ export default function SpreadsheetSurface({
         >
           {grid && gridName !== null ? <SheetGrid key={gridName} grid={grid} label={gridName} selectionResetKey={blob} onAnnotate={ready ? onAnnotate : undefined} /> : null}
         </div>
-        {cover ? <div className="absolute inset-0 bg-[var(--color-surface)]">{cover}</div> : null}
+        {cover ? <div {...sheetPanel} className="absolute inset-0 bg-[var(--color-surface)]">{cover}</div> : null}
       </div>
       {refreshFailure ? (
         <FileRefreshStatus reason={failureMessage(refreshFailure, t)} />

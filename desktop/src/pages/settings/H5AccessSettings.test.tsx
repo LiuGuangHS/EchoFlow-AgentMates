@@ -34,6 +34,23 @@ describe('H5 advanced settings', () => {
     useSettingsStore.setState(useSettingsStore.getInitialState(), true)
   })
 
+  it('links each connection tab to its own mounted panel while switching visibility', () => {
+    const local = screen.getByRole('tab', { name: 'Same Wi-Fi' })
+    const remote = screen.getByRole('tab', { name: 'Away from home' })
+    const localPanel = screen.getByRole('tabpanel', { name: 'Same Wi-Fi' })
+    expect(localPanel).toContainElement(screen.getByLabelText('Fixed port'))
+    expect(local).toHaveAttribute('aria-controls', localPanel.id)
+    expect(localPanel).toHaveAttribute('aria-labelledby', local.id)
+    const remotePanel = document.getElementById(remote.getAttribute('aria-controls')!)
+    expect(remotePanel).toHaveAttribute('role', 'tabpanel')
+    expect(remotePanel).toHaveAttribute('aria-labelledby', remote.id)
+    expect(remotePanel).not.toBeVisible()
+    fireEvent.click(remote)
+    expect(screen.getByRole('tabpanel', { name: 'Away from home' })).toBe(remotePanel)
+    expect(document.getElementById(local.getAttribute('aria-controls')!)).toBe(localPanel)
+    expect(localPanel).not.toBeVisible()
+  })
+
   it('retains advanced drafts across token regeneration and submits the refreshed untouched host', async () => {
     const refreshed = { ...saved, token: 'fixture-new', tokenPreview: 'new…', publicBaseUrl: 'http://192.168.1.20:4567' }
     vi.spyOn(h5AccessApi, 'regenerate').mockResolvedValue({ token: refreshed.token, settings: refreshed })

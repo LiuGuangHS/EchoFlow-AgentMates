@@ -74,6 +74,10 @@ describe('SegmentedControl', () => {
     render(<SegmentedControl items={ITEMS} value="all" onChange={() => {}} label="Filter" />)
     expect(screen.getByRole('radiogroup', { name: 'Filter' })).toBeInTheDocument()
     expect(screen.getAllByRole('radio')).toHaveLength(3)
+    for (const radio of screen.getAllByRole('radio')) {
+      expect(radio).not.toHaveAttribute('aria-controls')
+      expect(radio).not.toHaveAttribute('aria-selected')
+    }
   })
 
   it('exposes a tablist when switching views', () => {
@@ -82,6 +86,11 @@ describe('SegmentedControl', () => {
     render(<SegmentedControl items={ITEMS} value="all" onChange={() => {}} label="View" as="tablist" />)
     expect(screen.getByRole('tablist', { name: 'View' })).toBeInTheDocument()
     expect(screen.getAllByRole('tab')).toHaveLength(3)
+    for (const tab of screen.getAllByRole('tab')) {
+      expect(tab.id).toBeTruthy()
+      expect(document.getElementById(tab.id)).toBe(tab)
+      expect(tab).not.toHaveAttribute('aria-controls')
+    }
   })
 
   it('marks the selected segment', () => {
@@ -162,6 +171,24 @@ describe('SegmentedControl', () => {
   })
 
   describe('chip appearance', () => {
+    it('changes a wrapped preference once per Home or End and skips disabled ends', () => {
+      const onChange = vi.fn()
+      const items = [
+        { value: 'start', label: 'Start', disabled: true },
+        ...ITEMS,
+        { value: 'end', label: 'End', disabled: true },
+      ]
+      render(<SegmentedControl items={items} value="active" onChange={onChange} label="Category" appearance="chip" />)
+      const active = screen.getByRole('radio', { name: 'Active' })
+      active.focus()
+      fireEvent.keyDown(active, { key: 'End' })
+      const done = screen.getByRole('radio', { name: 'Done' })
+      expect(done).toHaveFocus()
+      fireEvent.keyDown(done, { key: 'Home' })
+      expect(screen.getByRole('radio', { name: 'All' })).toHaveFocus()
+      expect(onChange.mock.calls).toEqual([['done'], ['all']])
+    })
+
     it('wraps separate pills instead of pinning one framed track height', () => {
       // A long category list in a single fixed-height track clips or forces a
       // sideways scroll; chips have to be free to wrap onto the next line.

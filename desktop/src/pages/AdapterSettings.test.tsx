@@ -94,10 +94,25 @@ describe('AdapterSettings IM setup entry', () => {
     expect(within(tabs).getAllByRole('tab')).toHaveLength(8)
     expect(tabs).toHaveClass('flex-wrap', 'max-w-full')
     const first = within(tabs).getByRole('tab', { name: 'Telegram' })
+    const telegram = screen.getByRole('tabpanel', { name: 'Telegram' })
+    expect(telegram).toContainElement(screen.getByLabelText('Bot Token'))
+    expect(telegram).toHaveAttribute('aria-labelledby', first.id)
+    expect(first).toHaveAttribute('aria-controls', telegram.id)
     first.focus()
     await act(async () => { fireEvent.keyDown(first, { key: 'End' }) })
     expect(within(tabs).getByRole('tab', { name: 'Slack', selected: true })).toHaveFocus()
     expect(screen.getByLabelText('App-Level Token')).toBeVisible()
+    const last = within(tabs).getByRole('tab', { name: 'Slack' })
+    const slack = screen.getByRole('tabpanel', { name: 'Slack' })
+    expect(slack).toContainElement(screen.getByLabelText('App-Level Token'))
+    expect(slack).toHaveAttribute('aria-labelledby', last.id)
+    expect(last).toHaveAttribute('aria-controls', slack.id)
+    for (const tab of within(tabs).getAllByRole('tab', { selected: false })) {
+      expect(tab).not.toHaveAttribute('aria-controls')
+    }
+    fireEvent.keyDown(last, { key: 'Home' })
+    expect(first).toHaveFocus()
+    expect(screen.getByRole('tabpanel', { name: 'Telegram' })).toContainElement(screen.getByLabelText('Bot Token'))
   })
 
   it('shows Telegram first by default and links to the unified documentation URL', () => {
@@ -120,6 +135,19 @@ describe('AdapterSettings IM setup entry', () => {
       'href',
       IM_CONFIG_DOCS_URL,
     )
+  })
+
+  it('only links the mounted form as each platform replaces the previous one', async () => {
+    renderAdapterSettings({})
+    const tabs = screen.getAllByRole('tab')
+    for (const tab of tabs) {
+      await act(async () => { fireEvent.click(tab) })
+      const panel = screen.getByRole('tabpanel')
+      expect(panel).not.toBeEmptyDOMElement()
+      expect(panel).toHaveAttribute('aria-labelledby', tab.id)
+      expect(document.getElementById(tab.getAttribute('aria-controls')!)).toBe(panel)
+      expect(tabs.filter(item => item.hasAttribute('aria-controls'))).toEqual([tab])
+    }
   })
 })
 

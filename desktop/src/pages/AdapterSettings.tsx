@@ -11,7 +11,7 @@ import { PRODUCT_IDENTITY } from '@/lib/productIdentity.generated'
 import { Input } from '@/components/ui/Input'
 import { Button } from '@/components/ui/Button'
 import { Badge, StatusDot, type Tone } from '@/components/ui/Badge'
-import { SegmentedControl } from '@/components/ui/SegmentedControl'
+import { SegmentedControl, useSegmentedTabs } from '@/components/ui/SegmentedControl'
 import { LoadingState } from '@/components/ui/LoadingState'
 import { DirectoryPicker } from '@/components/composite/DirectoryPicker'
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
@@ -385,6 +385,8 @@ function AdapterSettingsForm() {
 
   // Active IM tab
   const [activeIm, setActiveIm] = useState<ImTab>('telegram')
+  const imTabs = useSegmentedTabs(activeIm)
+  const imPanel = { ...imTabs.panelProps(activeIm), className: 'divide-y divide-[var(--color-border)]' }
   const { field, save } = useAdapterDraft(config, updateConfig)
   const saveErrorId = useId()
 
@@ -1253,6 +1255,7 @@ function AdapterSettingsForm() {
           <div className="@container flex min-w-0 px-3 py-2.5">
             <SegmentedControl
               as="tablist"
+              tabs={imTabs}
               label={t('settings.adapters.imTabs')}
               items={IM_TABS.map((tab) => ({ value: tab, label: t(`settings.adapters.${tab}` as const) }))}
               value={activeIm}
@@ -1263,7 +1266,7 @@ function AdapterSettingsForm() {
           </div>
 
           {activeIm === 'feishu' && (
-            <>
+            <div {...imPanel}>
               {/* Scan-to-create is the primary path: the confirmation page
                   pre-fills the exact scopes and events this adapter calls, and
                   the credentials never pass through the user's clipboard. */}
@@ -1351,11 +1354,11 @@ function AdapterSettingsForm() {
                 checked={fsStreamingCard}
                 onChange={setFsStreamingCard}
               />
-            </>
+            </div>
           )}
 
           {activeIm === 'wechat' && (
-            <>
+            <div {...imPanel}>
               <div className="px-4 py-3.5">
                 <PanelHead
                   tone={wechatTone}
@@ -1402,11 +1405,11 @@ function AdapterSettingsForm() {
                   hint={t('settings.adapters.wechatAllowedUsersHint')}
                 />
               </div>
-            </>
+            </div>
           )}
 
           {activeIm === 'dingtalk' && (
-            <>
+            <div {...imPanel}>
               <div className="px-4 py-3.5">
                 <PanelHead
                   tone={dingtalkTone}
@@ -1491,11 +1494,11 @@ function AdapterSettingsForm() {
                   hint={t('settings.adapters.allowedUsersHint')}
                 />
               </div>
-            </>
+            </div>
           )}
 
           {activeIm === 'telegram' && (
-            <div className="grid gap-4 p-4">
+            <div {...imTabs.panelProps('telegram')} className="grid gap-4 p-4">
               <Input
                 label={t('settings.adapters.botToken')}
                 type="password"
@@ -1514,7 +1517,7 @@ function AdapterSettingsForm() {
           )}
 
           {activeIm === 'whatsapp' && (
-            <>
+            <div {...imPanel}>
               <div className="px-4 py-3.5">
                 <PanelHead
                   tone={whatsappTone}
@@ -1572,11 +1575,11 @@ function AdapterSettingsForm() {
                   hint={t('settings.adapters.whatsappAllowedUsersHint')}
                 />
               </div>
-            </>
+            </div>
           )}
 
           {activeIm === 'wecom' && (
-            <>
+            <div {...imPanel}>
               <QrBindPanel
                 title={t('settings.adapters.wecomQrTitle')}
                 description={t('settings.adapters.wecomQrDesc')}
@@ -1602,11 +1605,11 @@ function AdapterSettingsForm() {
                   hint={t('settings.adapters.wecomAllowedUsersHint')}
                 />
               </div>
-            </>
+            </div>
           )}
 
           {activeIm === 'qq' && (
-            <>
+            <div {...imPanel}>
               <QrBindPanel
                 title={t('settings.adapters.qqQrTitle')}
                 description={t('settings.adapters.qqQrDesc')}
@@ -1632,11 +1635,11 @@ function AdapterSettingsForm() {
                   hint={t('settings.adapters.qqAllowedUsersHint')}
                 />
               </div>
-            </>
+            </div>
           )}
 
           {activeIm === 'slack' && (
-            <>
+            <div {...imPanel}>
               {/* Slack has no scan flow. The manifest is the closest equivalent:
                   one link that opens the create-app dialog fully configured. */}
               <div className="px-4 py-3.5">
@@ -1716,7 +1719,7 @@ function AdapterSettingsForm() {
                   hint={t('settings.adapters.allowedUsersHint')}
                 />
               </div>
-            </>
+            </div>
           )}
         </SettingsGroup>
       </SettingsSection>

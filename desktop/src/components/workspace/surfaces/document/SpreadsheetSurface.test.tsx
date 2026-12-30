@@ -146,10 +146,15 @@ describe('SpreadsheetSurface', () => {
       // The tabs are there as soon as the workbook is open; the sheet under them is still on its way.
       expect(screen.getByRole('tablist', { name: 'Worksheets' })).toBeInTheDocument()
       expect(screen.getByRole('status')).toHaveTextContent('Loading document...')
+      const loading = screen.getByRole('tabpanel', { name: 'Budget' })
+      expect(loading).toContainElement(screen.getByRole('status'))
+      expect(tab('Budget')).toHaveAttribute('aria-controls', loading.id)
 
       await act(async () => reads[0]!.finish())
       await screen.findByRole('cell', { name: 'Rent' })
       expect(screen.queryByText('Loading document...')).not.toBeInTheDocument()
+      expect(document.getElementById(tab('Budget').getAttribute('aria-controls')!)).toBe(scroller())
+      expect(scroller()).toHaveAttribute('aria-labelledby', tab('Budget').id)
     })
 
     it('hands the engine the bytes of the file', async () => {
@@ -221,6 +226,20 @@ describe('SpreadsheetSurface', () => {
   })
 
   describe('worksheets', () => {
+    it('distinguishes spaces from literal escape sequences in sheet names', async () => {
+      await shown({ sheets: [{ ...BUDGET, name: 'Q1 sales' }, { ...NOTES, name: 'Q1%20sales' }] })
+      const first = tab('Q1 sales')
+      const second = tab('Q1%20sales')
+      expect(first.id).not.toMatch(/\s/)
+      expect(first.id).not.toBe(second.id)
+      expect(document.getElementById(first.getAttribute('aria-controls')!)).toBe(scroller())
+      expect(scroller()).toHaveAttribute('aria-labelledby', first.id)
+      fireEvent.click(second)
+      await screen.findByRole('cell', { name: 'the milk' })
+      expect(document.getElementById(second.getAttribute('aria-controls')!)).toBe(scroller())
+      expect(scroller()).toHaveAttribute('aria-labelledby', second.id)
+    })
+
     it('opens on the sheet the reader was on last time', async () => {
       const { reads } = await shown({ sheet: 'Notes' })
 
@@ -270,6 +289,9 @@ describe('SpreadsheetSurface', () => {
       expect(tab('Notes')).toHaveFocus()
       expect(tab('Notes')).toHaveAttribute('aria-selected', 'true')
       expect(screen.getByRole('tabpanel', { name: 'Budget' })).toBe(panel)
+      expect(panel).toHaveAttribute('aria-labelledby', tab('Budget').id)
+      expect(tab('Budget')).toHaveAttribute('aria-controls', panel.id)
+      expect(tab('Notes')).not.toHaveAttribute('aria-controls')
       expect(screen.getByRole('cell', { name: 'Rent' })).toBeInTheDocument()
       expect(scroller()).toHaveAttribute('aria-busy', 'true')
       expect(screen.queryByText('Loading document...')).not.toBeInTheDocument()
@@ -281,6 +303,9 @@ describe('SpreadsheetSurface', () => {
       expect(scroller()).toHaveAttribute('aria-busy', 'false')
       expect(screen.getByRole('tabpanel', { name: 'Notes' })).toBe(panel)
       expect(tab('Notes')).toHaveFocus()
+      expect(panel).toHaveAttribute('aria-labelledby', tab('Notes').id)
+      expect(tab('Notes')).toHaveAttribute('aria-controls', panel.id)
+      expect(tab('Budget')).not.toHaveAttribute('aria-controls')
       expect(panel.scrollTop).toBe(0)
 
       fireEvent.keyDown(tab('Notes'), { key: 'ArrowLeft' })
@@ -441,6 +466,10 @@ describe('SpreadsheetSurface', () => {
       // Behind the message, out of reach of a screen reader and the keyboard.
       expect(scroller()).toHaveAttribute('aria-hidden', 'true')
       expect(scroller()).toHaveAttribute('tabindex', '-1')
+      const failure = screen.getByRole('tabpanel', { name: 'Notes' })
+      expect(failure).toContainElement(screen.getByRole('alert'))
+      expect(tab('Notes')).toHaveAttribute('aria-controls', failure.id)
+      expect(tab('Budget')).not.toHaveAttribute('aria-controls')
 
       fireEvent.click(tab('Budget'))
 
@@ -573,10 +602,15 @@ describe('SpreadsheetSurface', () => {
       await waitFor(() => expect(opens).toHaveLength(2))
       await act(async () => opens[1]!.finish())
       await waitFor(() => expect(reads).toHaveLength(2))
+      expect(scroller()).toHaveAttribute('aria-busy', 'true')
+      expect(scroller()).not.toHaveAttribute('aria-labelledby')
+      expect(tab('Notes')).not.toHaveAttribute('aria-controls')
       await act(async () => reads[1]!.finish())
 
       expect(await screen.findByRole('cell', { name: 'the milk' })).toBeInTheDocument()
       expect(tabNames()).toEqual(['Notes'])
+      expect(document.getElementById(tab('Notes').getAttribute('aria-controls')!)).toBe(scroller())
+      expect(scroller()).toHaveAttribute('aria-labelledby', tab('Notes').id)
     })
 
     it('keeps the last good version, and says why, when the new one will not open', async () => {
@@ -738,6 +772,8 @@ describe('SpreadsheetSurface with a delimited text file', () => {
 
     expect(await screen.findByRole('cell', { name: 'Rent' })).toBeInTheDocument()
     expect(screen.queryAllByRole('tab')).toEqual([])
+    expect(screen.queryByRole('tabpanel')).not.toBeInTheDocument()
+    expect(screen.getByRole('radio', { name: 'Table' })).not.toHaveAttribute('aria-controls')
     expect(screen.getByText(/every value as written/)).toBeInTheDocument()
   })
 

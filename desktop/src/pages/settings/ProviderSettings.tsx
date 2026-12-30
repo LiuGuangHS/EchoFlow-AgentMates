@@ -50,7 +50,7 @@ import { Spinner } from '@/components/ui/Spinner'
 import { SettingsGroup, SettingsPageHeader, SettingsPill, SettingsRow } from '@/components/settings/SettingsSection'
 import { ModelSelector } from '@/components/controls/ModelSelector'
 import { Dropdown } from '@/components/ui/Dropdown'
-import { SegmentedControl } from '@/components/ui/SegmentedControl'
+import { SegmentedControl, useSegmentedTabs } from '@/components/ui/SegmentedControl'
 import { Tooltip } from '@/components/ui/Tooltip'
 import type { SavedProvider, UpdateProviderInput, ProviderTestResult, ModelMapping, Model1mSupport, ApiFormat, ModelApiFormat, ProviderAuthStrategy, ProviderModelInfo, ProviderModelsErrorCode, ProviderProxyConfig, ProviderProxyMode } from '../../types/provider'
 import { groupProviderModels, hasPhoneProviderKey, needsSiHubLogin, providerModelsErrorKey, usesPairedProviderApi } from '../../lib/providerModels'
@@ -561,6 +561,7 @@ function ProviderPanel({ browserMode = false, loginPaneHost, onLoginActive, onDe
   )
 
   const tab = selectedTab ?? (hasLoadedProviders ? initialProviderTab(activeId) : 'api')
+  const providerTabs = useSegmentedTabs(tab)
   const otherTab: ProviderListTab = tab === 'api' ? 'official' : 'api'
   const defaultTab = hasLoadedProviders ? (oauthActive ? 'official' : providerTabOf(activeId)) : null
   // With no query every entry matches, so the counts are the tab sizes.
@@ -807,6 +808,7 @@ function ProviderPanel({ browserMode = false, loginPaneHost, onLoginActive, onDe
       <div className="mt-5 flex flex-wrap items-center justify-between gap-3">
         {!savedProvidersOnly && <SegmentedControl
           as="tablist"
+          tabs={providerTabs}
           className={touch ? '[&>button]:min-h-11 [&>button]:whitespace-normal' : undefined}
           label={t('settings.providers.tabs.label')}
           value={tab}
@@ -840,90 +842,92 @@ function ProviderPanel({ browserMode = false, loginPaneHost, onLoginActive, onDe
           />
         )}
       </div>
-      {showMagpieBanner && (
-        <MagpieConnectBanner
-          className="mt-4"
-          modelCount={magpieState?.models?.length ?? 0}
-          onConnect={() => setMagpieDialog({})}
-        />
-      )}
+      <div {...(savedProvidersOnly ? undefined : providerTabs.panelProps(tab))}>
+        {showMagpieBanner && (
+          <MagpieConnectBanner
+            className="mt-4"
+            modelCount={magpieState?.models?.length ?? 0}
+            onConnect={() => setMagpieDialog({})}
+          />
+        )}
 
-      {visibleEntries.length > 0 && (
-        <DndContext
-          sensors={sensors}
-          collisionDetection={closestCenter}
-          onDragEnd={handleProviderDragEnd}
-        >
-          {/* Only this tab's cards are sortable; the drop is applied to the full stored order. */}
-          <SortableContext
-            items={visibleEntries.map((entry) => entry.item.id)}
-            strategy={verticalListSortingStrategy}
+        {visibleEntries.length > 0 && (
+          <DndContext
+            sensors={sensors}
+            collisionDetection={closestCenter}
+            onDragEnd={handleProviderDragEnd}
           >
-            <div role="tabpanel" aria-label={tabLabels[tab]} className="mt-4 flex flex-col gap-2">
-              {visibleEntries.map((entry) => renderProviderEntry(entry.item, entry.match))}
-            </div>
-          </SortableContext>
-        </DndContext>
-      )}
-
-      {searching && visibleEntries.length > 0 && otherMatchCount > 0 && (
-        <button
-          type="button"
-          onClick={() => setSelectedTab(otherTab)}
-          className="mt-2 flex h-10 w-full items-center gap-2 rounded-[var(--radius-lg)] border border-dashed border-[var(--color-outline)] px-3.5 text-left text-[13px] text-[var(--color-text-secondary)] transition-colors duration-150 hover:border-[var(--color-border-strong)] hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]"
-        >
-          <Search size={14} strokeWidth={1.75} aria-hidden="true" className="shrink-0 text-[var(--color-text-tertiary)]" />
-          <span className="min-w-0 flex-1 truncate">
-            {t('settings.providers.search.otherTabMatches', { tab: tabLabels[otherTab], count: otherMatchCount })}
-          </span>
-          <span className="shrink-0 font-medium text-[var(--color-text-primary)]">{t('settings.providers.search.switchTab')}</span>
-          <ArrowRight size={14} strokeWidth={1.75} aria-hidden="true" className="shrink-0" />
-        </button>
-      )}
-
-      {searching && visibleEntries.length === 0 && (
-        <EmptyState
-          className="mt-4"
-          icon={<SearchX size={18} strokeWidth={1.75} />}
-          title={t('settings.providers.search.noResults', { tab: tabLabels[tab], query: query.trim() })}
-          description={otherMatchCount === 0 ? t('settings.providers.search.noResultsHint') : undefined}
-          action={otherMatchCount > 0 ? {
-            label: t('settings.providers.search.viewOtherTab', { tab: tabLabels[otherTab], count: otherMatchCount }),
-            onClick: () => setSelectedTab(otherTab),
-          } : undefined}
-        />
-      )}
-
-      {hasLoadedProviders && !searching && tab === 'api' && visibleEntries.length === 0 && (
-        <EmptyState
-          className="mt-4"
-          icon={<KeyRound size={18} strokeWidth={1.75} />}
-          title={t('settings.providers.apiKeyEmpty.title')}
-          description={t('settings.providers.apiKeyEmpty.description')}
-        >
-          {starterPresets.map((preset) => (
-            <Button key={preset.id} variant="secondary" size="sm" className={actionSize} onClick={() => openCreateModal(preset.id)}>
-              {preset.id === 'custom' ? t('settings.providers.customPreset') : preset.name}
-            </Button>
-          ))}
-          {!restricted && magpieState?.status.running === true && !providers.some(isMagpieProvider) && (
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={() => setMagpieDialog({})}
-              icon={<MagpieLogo size={18} />}
+            {/* Only this tab's cards are sortable; the drop is applied to the full stored order. */}
+            <SortableContext
+              items={visibleEntries.map((entry) => entry.item.id)}
+              strategy={verticalListSortingStrategy}
             >
-              {t('settings.providers.magpie.emptyConnectLabel')}
-            </Button>
-          )}
-        </EmptyState>
-      )}
+              <div className="mt-4 flex flex-col gap-2">
+                {visibleEntries.map((entry) => renderProviderEntry(entry.item, entry.match))}
+              </div>
+            </SortableContext>
+          </DndContext>
+        )}
 
-      {isLoading && providers.length === 0 ? (
-        <div className="flex justify-center py-8">
-          <Spinner size={20} tone="brand" label={t('common.loading')} />
-        </div>
-      ) : null}
+        {searching && visibleEntries.length > 0 && otherMatchCount > 0 && (
+          <button
+            type="button"
+            onClick={() => setSelectedTab(otherTab)}
+            className="mt-2 flex h-10 w-full items-center gap-2 rounded-[var(--radius-lg)] border border-dashed border-[var(--color-outline)] px-3.5 text-left text-[13px] text-[var(--color-text-secondary)] transition-colors duration-150 hover:border-[var(--color-border-strong)] hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]"
+          >
+            <Search size={14} strokeWidth={1.75} aria-hidden="true" className="shrink-0 text-[var(--color-text-tertiary)]" />
+            <span className="min-w-0 flex-1 truncate">
+              {t('settings.providers.search.otherTabMatches', { tab: tabLabels[otherTab], count: otherMatchCount })}
+            </span>
+            <span className="shrink-0 font-medium text-[var(--color-text-primary)]">{t('settings.providers.search.switchTab')}</span>
+            <ArrowRight size={14} strokeWidth={1.75} aria-hidden="true" className="shrink-0" />
+          </button>
+        )}
+
+        {searching && visibleEntries.length === 0 && (
+          <EmptyState
+            className="mt-4"
+            icon={<SearchX size={18} strokeWidth={1.75} />}
+            title={t('settings.providers.search.noResults', { tab: tabLabels[tab], query: query.trim() })}
+            description={otherMatchCount === 0 ? t('settings.providers.search.noResultsHint') : undefined}
+            action={otherMatchCount > 0 ? {
+              label: t('settings.providers.search.viewOtherTab', { tab: tabLabels[otherTab], count: otherMatchCount }),
+              onClick: () => setSelectedTab(otherTab),
+            } : undefined}
+          />
+        )}
+
+        {hasLoadedProviders && !searching && tab === 'api' && visibleEntries.length === 0 && (
+          <EmptyState
+            className="mt-4"
+            icon={<KeyRound size={18} strokeWidth={1.75} />}
+            title={t('settings.providers.apiKeyEmpty.title')}
+            description={t('settings.providers.apiKeyEmpty.description')}
+          >
+            {starterPresets.map((preset) => (
+              <Button key={preset.id} variant="secondary" size="sm" className={actionSize} onClick={() => openCreateModal(preset.id)}>
+                {preset.id === 'custom' ? t('settings.providers.customPreset') : preset.name}
+              </Button>
+            ))}
+            {!restricted && magpieState?.status.running === true && !providers.some(isMagpieProvider) && (
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => setMagpieDialog({})}
+                icon={<MagpieLogo size={18} />}
+              >
+                {t('settings.providers.magpie.emptyConnectLabel')}
+              </Button>
+            )}
+          </EmptyState>
+        )}
+
+        {isLoading && providers.length === 0 ? (
+          <div className="flex justify-center py-8">
+            <Spinner size={20} tone="brand" label={t('common.loading')} />
+          </div>
+        ) : null}
+      </div>
 
       {/* Create Modal — conditionally rendered so state resets on close */}
       {showCreateModal && (

@@ -10,7 +10,7 @@ import { Input } from '@/components/ui/Input'
 import { Button } from '@/components/ui/Button'
 import { Badge } from '@/components/ui/Badge'
 import { Switch } from '@/components/ui/Switch'
-import { SegmentedControl } from '@/components/ui/SegmentedControl'
+import { SegmentedControl, useSegmentedTabs } from '@/components/ui/SegmentedControl'
 import {
   SettingsBlock,
   SettingsGroup,
@@ -143,6 +143,7 @@ export function H5AccessSettings() {
   } = useSettingsStore()
   const t = useTranslation()
   const [connectionMethod, setConnectionMethod] = useState<'lan' | 'remote'>(() => getDesktopHost().kind === 'electron' ? 'remote' : 'lan')
+  const connectionTabs = useSegmentedTabs('lan', 'remote')
   const connectionMethodsId = useId()
   const connectionMethodsRef = useRef<HTMLDivElement>(null)
   const hostId = useId()
@@ -328,6 +329,7 @@ export function H5AccessSettings() {
           <SettingsSection title={t('settings.general.h5DesktopSetupTitle')} description={t('settings.general.h5DesktopSetupHint')}>
             <SegmentedControl
               as="tablist"
+              tabs={connectionTabs}
               label={t('settings.general.h5ConnectionMethod')}
               value={connectionMethod}
               onChange={setConnectionMethod}
@@ -341,7 +343,7 @@ export function H5AccessSettings() {
             </p>
           </SettingsSection>
         </div>
-        <div role="tabpanel" aria-label={t('settings.general.h5ConnectionLocal')} hidden={connectionMethod !== 'lan'}>
+        <div {...connectionTabs.panelProps('lan')} hidden={connectionMethod !== 'lan'}>
           <SettingsSection title={t('publicAccess.lanTitle')} description={t('publicAccess.lanHint')}>
             <SettingsGroup>
               <SettingsRow
@@ -633,7 +635,7 @@ export function H5AccessSettings() {
             </p>
           )}
         </div>
-        <div role="tabpanel" aria-label={t('settings.general.h5ConnectionRemote')} hidden={connectionMethod !== 'remote'}>
+        <div {...connectionTabs.panelProps('remote')} hidden={connectionMethod !== 'remote'}>
           <PublicAccessSettings />
         </div>
       </section>

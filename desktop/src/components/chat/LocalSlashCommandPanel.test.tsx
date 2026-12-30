@@ -344,8 +344,19 @@ describe('LocalSlashCommandPanel', () => {
     })
     expect(screen.getByText('Context window: 1,000,000')).toBeInTheDocument()
 
-    fireEvent.click(screen.getByRole('tab', { name: 'Usage' }))
+    const status = screen.getByRole('tab', { name: 'Status' })
+    const usage = screen.getByRole('tab', { name: 'Usage' })
+    const statusPanel = screen.getByRole('tabpanel', { name: 'Status' })
+    expect(statusPanel).toContainElement(screen.getByText('Context window: 1,000,000'))
+    expect(status).toHaveAttribute('aria-controls', statusPanel.id)
+    expect(usage).not.toHaveAttribute('aria-controls')
+    fireEvent.click(usage)
     expect(await screen.findByRole('alert')).toHaveTextContent(usageError)
+    const usagePanel = screen.getByRole('tabpanel', { name: 'Usage' })
+    expect(usagePanel).toContainElement(screen.getByRole('alert'))
+    expect(usagePanel).toHaveAttribute('aria-labelledby', usage.id)
+    expect(usage).toHaveAttribute('aria-controls', usagePanel.id)
+    expect(status).not.toHaveAttribute('aria-controls')
     expect(sessionsApiMock.getInspection).toHaveBeenNthCalledWith(2, 'session-1', {
       includeContext: false,
       signal: expect.any(AbortSignal),

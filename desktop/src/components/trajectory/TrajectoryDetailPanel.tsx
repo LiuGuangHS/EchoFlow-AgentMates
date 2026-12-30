@@ -7,7 +7,7 @@ import { Button } from '@/components/ui/Button'
 import { EmptyState } from '@/components/ui/EmptyState'
 import { IconButton } from '@/components/ui/IconButton'
 import { useModalFocus } from '@/components/ui/Modal'
-import { SegmentedControl } from '@/components/ui/SegmentedControl'
+import { SegmentedControl, useSegmentedTabs } from '@/components/ui/SegmentedControl'
 import { Spinner } from '@/components/ui/Spinner'
 import { formatClockTime, formatDurationMs, formatTokenCount } from '../../lib/trace/formatters'
 import { formatTokensPerSecond, formatTtft } from '../../lib/sessionUsageMetrics'
@@ -87,6 +87,7 @@ export function TrajectoryDetailPanel({
   const tabs = tabsFor(row, allowRawRequest)
   const [preferred, setPreferred] = useState<DetailTab>('overview')
   const tab: DetailTab = tabs.includes(preferred) ? preferred : tabs[0]!
+  const detailTabs = useSegmentedTabs(tab)
   const kindLabel = row.snapshot ? systemRowTitle(row, t) : t(KIND_LABEL_KEYS[row.kind])
   const context = row.kind === 'context' ? contextLabel(row, t) : null
   const subtitle = [turnLabel(row.turn, t), context, row.kind === 'tool' ? row.toolName : null].filter(Boolean).join(' · ')
@@ -123,6 +124,7 @@ export function TrajectoryDetailPanel({
       <div className="shrink-0 px-3 pt-1">
         <SegmentedControl
           as="tablist"
+          tabs={detailTabs}
           appearance="underline"
           size="sm"
           layout="auto"
@@ -132,7 +134,7 @@ export function TrajectoryDetailPanel({
           items={tabs.map((value) => ({ value, label: t(TAB_LABEL_KEYS[value]) }))}
         />
       </div>
-      <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3" role="tabpanel">
+      <div {...detailTabs.panelProps(tab)} className="min-h-0 flex-1 overflow-y-auto px-4 py-3">
         {row.snapshot ? (
           <SnapshotDetail sessionId={sessionId} snapshot={row.snapshot} tab={tab as SnapshotTab} />
         ) : tab === 'request' ? (
