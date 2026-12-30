@@ -261,6 +261,7 @@ test('scheduled user replays preserve their delivery identity and task metadata'
   expectTypeOf<SDKUserMessageReplay['isReplay']>().toEqualTypeOf<true>()
   expectTypeOf<SDKUserMessageReplay['message']>().toEqualTypeOf<MessageParam>()
   expectTypeOf<SDKUserMessageReplay['uuid']>().toEqualTypeOf<UUID>()
+  expectTypeOf<SDKUserMessageReplay['sourceToolAssistantUUID']>().toEqualTypeOf<UUID | undefined>()
   expectTypeOf<Omit<SDKUserMessageReplay, 'uuid'>>().not.toExtend<SDKUserMessageReplay>()
   expectTypeOf<Omit<SDKUserMessageReplay, 'session_id'>>().not.toExtend<SDKUserMessageReplay>()
   expect(SDKMessageSchema().parse(replay)).toStrictEqual(replay)

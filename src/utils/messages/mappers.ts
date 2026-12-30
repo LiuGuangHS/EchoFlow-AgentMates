@@ -20,8 +20,26 @@ import type {
 } from 'src/types/message.js'
 import type { DeepImmutable } from 'src/types/utils.js'
 import stripAnsi from 'strip-ansi'
+import { hasToolResultContent } from '../messagePredicates.js'
 import { createAssistantMessage } from '../messages.js'
 import { getPlan } from '../plans.js'
+
+// Tool IDs can be reused. Only the explicit issuer on a receipt identifies
+// the assistant, even when the corresponding call is on another history page.
+export function toolResultSource(row: {
+  message: { content: unknown }
+  sourceToolAssistantUUID?: string
+}) {
+  const { sourceToolAssistantUUID } = row
+  if (
+    typeof sourceToolAssistantUUID !== 'string' ||
+    !sourceToolAssistantUUID.trim() ||
+    !hasToolResultContent(row.message?.content)
+  ) return {}
+
+  // Like SDK message UUIDs, older issuer IDs can be opaque strings.
+  return { sourceToolAssistantUUID: sourceToolAssistantUUID as UUID }
+}
 
 export function toInternalMessages(
   messages: readonly DeepImmutable<SDKMessage>[],
@@ -46,6 +64,7 @@ export function toInternalMessages(
             uuid: message.uuid ?? randomUUID(),
             timestamp: message.timestamp ?? new Date().toISOString(),
             isMeta: message.isSynthetic,
+            ...toolResultSource(message),
           } as Message,
         ]
       case 'system':
@@ -136,6 +155,7 @@ export function toSDKMessages(messages: Message[]): SDKMessage[] {
             uuid: message.uuid,
             timestamp: message.timestamp,
             isSynthetic: message.isMeta || message.isVisibleInTranscriptOnly,
+            ...toolResultSource(message),
             // Structured tool output (not the string content sent to the
             // model — the full Output object). Rides the protobuf catchall
             // so web viewers can read things like BriefTool's file_uuid

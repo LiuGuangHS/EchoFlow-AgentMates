@@ -1316,6 +1316,7 @@ const SDKUserMessageContentSchema = lazySchema(() =>
         .refine(ids => parseExpertiseIds(ids) !== undefined),
     }).optional(),
     tool_use_result: z.unknown().optional(),
+    sourceToolAssistantUUID: UUIDPlaceholder().regex(/\S/).optional(),
     priority: z.enum(['now', 'next', 'later']).optional(),
     timestamp: z
       .string()

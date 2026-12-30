@@ -15,7 +15,10 @@ import type {
   SystemMessage,
 } from '../types/message.js'
 import { logForDebugging } from '../utils/debug.js'
-import { fromSDKCompactMetadata } from '../utils/messages/mappers.js'
+import {
+  fromSDKCompactMetadata,
+  toolResultSource,
+} from '../utils/messages/mappers.js'
 import { createUserMessage } from '../utils/messages.js'
 
 /**
@@ -188,6 +191,7 @@ export function convertSDKMessage(
           message: createUserMessage({
             content,
             toolUseResult: msg.tool_use_result,
+            ...toolResultSource(msg),
             uuid: msg.uuid,
             timestamp: msg.timestamp,
           }),

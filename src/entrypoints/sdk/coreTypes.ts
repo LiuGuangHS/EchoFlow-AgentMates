@@ -146,7 +146,7 @@ export type SDKPermissionDenial = FromSchema<typeof schemas.SDKPermissionDenialS
 
 // Restore UUID placeholders, including the preserved segment of a compaction.
 type WithUUIDs<T> = T extends { subtype: 'local_command' } ? T : {
-  [K in keyof T]: K extends 'uuid' | 'head_uuid' | 'anchor_uuid' | 'tail_uuid'
+  [K in keyof T]: K extends 'uuid' | 'sourceToolAssistantUUID' | 'head_uuid' | 'anchor_uuid' | 'tail_uuid'
     ? UUID
     : K extends 'compact_metadata' | 'preserved_segment'
       ? WithUUIDs<T[K]>
