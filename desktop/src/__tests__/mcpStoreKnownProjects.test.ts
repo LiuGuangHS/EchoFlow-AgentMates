@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 vi.mock('../api/sessions', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../api/sessions')>()
@@ -19,7 +19,9 @@ vi.mock('../api/mcp', async (importOriginal) => {
       ...actual.mcpApi,
       projectPaths: vi.fn(),
       list: vi.fn(),
+      create: vi.fn(),
       update: vi.fn(),
+      remove: vi.fn(),
       toggle: vi.fn(),
       reconnect: vi.fn(),
       status: vi.fn(),
@@ -28,6 +30,7 @@ vi.mock('../api/mcp', async (importOriginal) => {
   }
 })
 
+import { getAuthToken, getBaseUrl, setApiConnection } from '../api/client'
 import { mcpApi } from '../api/mcp'
 import { sessionsApi } from '../api/sessions'
 import { useMcpStore } from '../stores/mcpStore'
@@ -60,10 +63,130 @@ describe('fetchServersForKnownProjects', () => {
     vi.mocked(sessionsApi.getRecentProjects).mockReset()
     vi.mocked(mcpApi.projectPaths).mockReset()
     vi.mocked(mcpApi.list).mockReset()
+    vi.mocked(mcpApi.create).mockReset()
     vi.mocked(mcpApi.update).mockReset()
+    vi.mocked(mcpApi.remove).mockReset()
+    vi.mocked(mcpApi.saveProjectSharing).mockReset()
     vi.mocked(mcpApi.toggle).mockReset()
     vi.mocked(mcpApi.reconnect).mockReset()
     vi.mocked(mcpApi.status).mockReset()
+  })
+
+  describe('MCP connection ownership', () => {
+    const host = 'https://a.invalid'
+    const previous = record('tools', 'local', { projectPath: '/proj/a' })
+    let previousUrl: string
+    let previousToken: string | null
+
+    beforeEach(() => {
+      previousUrl = getBaseUrl()
+      previousToken = getAuthToken()
+      setApiConnection(host, 'fake-a')
+      vi.mocked(sessionsApi.getRecentProjects).mockResolvedValue({ projects: [] })
+      vi.mocked(mcpApi.projectPaths).mockResolvedValue({ projectPaths: ['/proj/configured'] })
+      vi.mocked(mcpApi.list).mockResolvedValue({ servers: [] })
+    })
+
+    afterEach(() => {
+      setApiConnection(previousUrl, previousToken)
+    })
+
+    it.each(['A-B-A', 'token', 'role'])('stops old project discovery before querying paths across %s', async change => {
+      const reading = useMcpStore.getState().fetchServersForKnownProjects('/proj/a', '/proj/imported')
+      if (change === 'A-B-A') setApiConnection('https://b.invalid', 'fake-b')
+      setApiConnection(host, change === 'token' ? 'fake-b' : 'fake-a', change === 'role')
+      await reading
+      expect(mcpApi.list).not.toHaveBeenCalled()
+    })
+
+    it('keeps the import target and project union on an unchanged connection', async () => {
+      const reading = useMcpStore.getState().fetchServersForKnownProjects('/proj/a', '/proj/imported')
+      setApiConnection(host, 'fake-a')
+      await reading
+      expect(vi.mocked(mcpApi.list).mock.calls).toEqual([['/proj/a'], ['/proj/configured'], ['/proj/imported']])
+    })
+
+    it.each(['success', 'error'])('ends loading immediately and ignores a late list %s', async outcome => {
+      useMcpStore.setState({ servers: [previous], selectedServer: previous })
+      const { selectionVersion, fetchServers } = useMcpStore.getState()
+      if (outcome === 'error') vi.mocked(mcpApi.list).mockRejectedValueOnce(new Error('old list failed'))
+      else vi.mocked(mcpApi.list).mockResolvedValueOnce({ servers: [previous] })
+      const pending = fetchServers(['/proj/a'])
+      expect(useMcpStore.getState().isLoading).toBe(true)
+      setApiConnection(host, 'fake-b')
+      const cleared = { servers: [], selectedServer: null, error: null, isLoading: false }
+      expect.soft(useMcpStore.getState()).toMatchObject(cleared)
+      expect.soft(useMcpStore.getState().selectionVersion).toBeGreaterThan(selectionVersion)
+      await pending
+      expect(useMcpStore.getState()).toMatchObject(cleared)
+    })
+
+    it('keeps the new list pending when an earlier connection settles first', async () => {
+      const { fetchServers } = useMcpStore.getState()
+      vi.mocked(mcpApi.list).mockRejectedValueOnce(new Error('old list failed'))
+      const old = fetchServers(['/proj/a'])
+      setApiConnection(host, 'fake-b')
+      let finish!: (result: { servers: McpServerRecord[] }) => void
+      vi.mocked(mcpApi.list).mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+      const current = fetchServers(['/proj/b'])
+      await old
+      expect(useMcpStore.getState()).toMatchObject({ isLoading: true, error: null })
+      finish({ servers: [record('current', 'project')] })
+      await current
+      expect(useMcpStore.getState()).toMatchObject({ servers: [{ name: 'current' }], isLoading: false, error: null })
+    })
+
+    it.each(['save', 'discovery'])('returns the sharing receipt without refreshing old paths after switching during %s', async phase => {
+      const target = { projectPath: '/proj/target', selected: true, expectedRevision: null }
+      const receipt = { results: [{ ...target, success: true }] }
+      vi.mocked(mcpApi.saveProjectSharing).mockResolvedValue(receipt)
+      const saved = useMcpStore.getState().saveProjectSharing('tools', {
+        config: previous.config, targets: [target],
+      }, '/proj/a')
+      if (phase === 'discovery') {
+        await Promise.resolve()
+        expect(mcpApi.projectPaths).toHaveBeenCalledOnce()
+      }
+      setApiConnection('https://b.invalid', 'fake-b')
+      expect(await saved).toBe(receipt)
+      expect(mcpApi.saveProjectSharing).toHaveBeenCalledOnce()
+      expect.soft(mcpApi.projectPaths).toHaveBeenCalledTimes(phase === 'save' ? 0 : 1)
+      expect(mcpApi.list).not.toHaveBeenCalled()
+    })
+
+    it.each(['create', 'update', 'delete', 'toggle'] as const)('keeps a same-name row on the new connection after a late %s', async action => {
+      const store = useMcpStore.getState()
+      const payload = { scope: 'local' as const, config: previous.config }
+      vi.mocked(mcpApi.create).mockResolvedValue({ server: previous })
+      vi.mocked(mcpApi.update).mockResolvedValue({ server: previous })
+      vi.mocked(mcpApi.remove).mockResolvedValue({ ok: true })
+      vi.mocked(mcpApi.toggle).mockResolvedValue({ server: previous })
+      const requests = {
+        create: () => store.createServer('tools', payload, previous.projectPath),
+        update: () => store.updateServer(previous, payload, previous.projectPath),
+        delete: () => store.deleteServer(previous, previous.projectPath),
+        toggle: () => store.toggleServer(previous, previous.projectPath),
+      }
+      const pending = requests[action]()
+      setApiConnection(host, 'fake-b')
+      const current = { ...previous, summary: 'new connection' }
+      useMcpStore.setState({ servers: [current], selectedServer: current, error: 'current error' })
+      await pending
+      expect(useMcpStore.getState()).toMatchObject({ servers: [current], selectedServer: current, error: 'current error' })
+    })
+
+    it.each(['status', 'reconnect'] as const)('does not restore an old project from a late %s before the list loads', async action => {
+      const store = useMcpStore.getState()
+      store.selectServer(previous)
+      vi.mocked(mcpApi[action]).mockResolvedValue({ server: { ...previous, status: 'connected' } })
+      const request = action === 'status'
+        ? store.refreshServerStatus(previous, previous.projectPath)
+        : store.reconnectServer(previous, previous.projectPath)
+      setApiConnection(host, 'fake-b')
+      const result = await request
+      if (action === 'reconnect') expect.soft(result).toMatchObject({ stale: true })
+      expect(useMcpStore.getState()).toMatchObject({ servers: [], selectedServer: null, error: null })
+    })
   })
 
   it('ignores an older project discovery that resolves after a newer readback', async () => {

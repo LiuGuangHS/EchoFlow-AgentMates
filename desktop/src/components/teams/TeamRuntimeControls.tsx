@@ -32,7 +32,7 @@ function selection(runtime: Required<TeamMemberChoice>['runtime']): RuntimeSelec
 }
 
 function selectionKey(entry: TeamPlanEntry) {
-  return JSON.stringify([entry.plan?.sessionId, captureTeamStop(entry), entry.plan?.revision])
+  return JSON.stringify([entry.plan?.sessionId, entry.plan?.teamName, captureTeamStop(entry), entry.plan?.revision])
 }
 
 /** Mounted alongside the plan card, which owns the session's plan refresh. */
@@ -51,15 +51,17 @@ export function TeamRuntimeControls({ sessionId }: { sessionId: string }) {
     void store.control(sessionId, action, members)
   }
   return <MemberSelection key={key} apply={apply} running={running}
-    control={entry.control} busy={entry.busy} error={entry.error} />
+    control={entry.control} busy={entry.busy} error={entry.error}
+    confirmed={!entry.loading && !entry.conflict && !entry.error} />
 }
 
-function MemberSelection({ apply, running, control, busy, error }: {
+function MemberSelection({ apply, running, control, busy, error, confirmed }: {
   apply: (action: 'pause' | 'resume', members?: TeamMemberChoice[]) => void
   running: boolean
   control: TeamRuntimeControl
   busy: boolean
   error: string | null
+  confirmed: boolean
 }) {
   const t = useTranslation()
   const [choices, setChoices] = useState<TeamMemberChoice[]>([])
@@ -71,7 +73,7 @@ function MemberSelection({ apply, running, control, busy, error }: {
   const held = control.members.filter(isTeamMemberHeld)
   const showRoster = !running || held.length > 0 || control.members.some(member => member.state === 'unknown') ||
     partial || control.state === 'resuming'
-  const canResume = control.members.some(member => member.selectable)
+  const resumableCount = control.members.filter(member => member.selectable).length
   return (
     <section className="@container min-w-0 rounded-[var(--radius-lg)] border border-[var(--color-border)] p-3"
       aria-label={t('teamPlan.roster')} aria-busy={disabled}>
@@ -81,11 +83,14 @@ function MemberSelection({ apply, running, control, busy, error }: {
             : control.state === 'paused' ? t('delegation.paused') : disabled ? t('common.loading')
             : !running ? t('agentTeams.member.stopped')
             : t('teamPlan.memberCount', { count: control.members.length })}
+          {held.length > 0 && confirmed && !disabled && (
+            <span className="inline-block"> · {t('teamPlan.resumableCount', { count: resumableCount })}</span>
+          )}
         </span>
         {canPause && <Button size="sm" variant="secondary" disabled={disabled} onClick={() => apply('pause')}>
           {t('agentTeams.replay.pause')}
         </Button>}
-        {canResume && <Button size="sm" disabled={disabled || !selected.length}
+        {resumableCount > 0 && <Button size="sm" disabled={disabled || !selected.length}
           onClick={() => apply('resume', selected)}>
           {t('scheduledChat.resume')} · {t('teamPlan.selectedCount', { count: selected.length })}
         </Button>}

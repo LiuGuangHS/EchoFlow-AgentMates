@@ -4,7 +4,7 @@ import { create } from 'zustand'
 import { ApiError } from '../api/client'
 import { connectionSignal, subscribeConnection } from '../api/connectionLifetime'
 import { settingsApi } from '../api/settings'
-import { modelsApi } from '../api/models'
+import { ModelWriteConflictError, modelsApi } from '../api/models'
 import { h5AccessApi } from '../api/h5Access'
 import { tracesApi } from '../api/traces'
 import { DEFAULT_TERMINAL_FONT_SIZE, normalizeTerminalFontSize } from '../lib/terminalTheme'
@@ -45,6 +45,7 @@ import {
   readStoredAppZoomLevel,
 } from '../lib/appZoom'
 import { useUIStore } from './uiStore'
+import { MAX_AI_REQUEST_TIMEOUT_MS, normalizeNetworkSettings } from '../../../src/shared/networkSettings'
 import { normalizeLocalRedactionSettings, type LocalRedactionSettings } from '../../../src/shared/localRedactionSettings'
 import {
   DEFAULT_AUTO_QUESTION_SETTINGS,
@@ -85,6 +86,7 @@ type SettingsStore = {
   localRedaction: LocalRedactionSettings
   autoModeOptInAccepted: boolean
   availableModels: ModelInfo[]
+  modelCatalogProviderId: string | null | undefined
   activeProviderName: string | null
   locale: Locale
   // No `theme` here on purpose: uiStore owns it. A copy in this store went
@@ -126,8 +128,8 @@ type SettingsStore = {
   fetchAll: () => Promise<void>
   fetchH5Access: () => Promise<void>
   setPermissionMode: (mode: PermissionMode) => Promise<void>
-  setModel: (modelId: string) => Promise<void>
-  setEffort: (level: EffortLevel) => Promise<void>
+  setModel: (modelId: string, expectedProviderId?: string | null) => Promise<void>
+  setEffort: (level: EffortLevel, expectedProviderId?: string | null) => Promise<void>
   setThinkingEnabled: (enabled: boolean) => Promise<void>
   setWorkflowKeywordTriggerEnabled: (enabled: boolean) => Promise<void>
   setNextPromptSuggestionsEnabled: (enabled: boolean) => Promise<void>
@@ -169,10 +171,6 @@ type SettingsStore = {
   setUiZoom: (zoom: number) => void
 }
 
-type NetworkSettingsInput = Partial<Omit<NetworkSettings, 'proxy'>> & {
-  proxy?: Partial<NetworkSettings['proxy']>
-}
-
 const DEFAULT_H5_ACCESS_SETTINGS: H5AccessSettings = {
   enabled: false,
   token: null,
@@ -195,16 +193,7 @@ const DEFAULT_UPDATE_PROXY_SETTINGS: UpdateProxySettings = {
   url: '',
 }
 
-// Keep milliseconds within the signed 32-bit timer limit, matching the server.
-export const NETWORK_TIMEOUT_MAX_SECONDS = Math.floor(2_147_483_647 / 1000)
-
-const DEFAULT_NETWORK_SETTINGS: NetworkSettings = {
-  aiRequestTimeoutMs: 1_800_000,
-  proxy: {
-    mode: 'system',
-    url: '',
-  },
-}
+export const NETWORK_TIMEOUT_MAX_SECONDS = MAX_AI_REQUEST_TIMEOUT_MS / 1000
 
 const DEFAULT_OUTPUT_STYLE = 'default'
 const DEFAULT_OUTPUT_STYLE_OPTIONS: OutputStyleOption[] = [
@@ -233,8 +222,25 @@ let settingsReadVersion = 0
 let modelSaveVersion = 0
 let pendingModelSave: AbortSignal | undefined
 
+function checkModelOwner(expected: string | null | undefined, actual: string | null | undefined) {
+  if (expected !== undefined && actual !== undefined && expected !== actual) {
+    throw new ApiError(409, { message: 'The active provider changed. Reload the model list.' })
+  }
+}
+
+async function reconcileSelectionConflict(owner: AbortSignal, version: number) {
+  try {
+    const { reloadProviderDefaults } = await import('./providerStore')
+    if (!owner.aborted && version === modelSaveVersion) await reloadProviderDefaults()
+  } catch {
+    // Keep the original rejection when the host is unreachable during refresh.
+  }
+}
+
 type QueuedPreference =
   | 'desktopTerminal' | 'localRedaction' | 'autoQuestion' | 'autoUpdateEnabled' | 'network'
+  | 'responseLanguage' | 'chatSendBehavior' | 'skipWebFetchPreflight'
+  | 'webSearch' | 'thinkingEnabled' | 'autoModeOptInAccepted'
   | 'desktopNotificationsEnabled' | 'leanModeEnabled' | 'autoCompactPercent' | 'outputLimitRetry'
 
 // Release the old controls immediately. An already dispatched PUT can still
@@ -246,7 +252,7 @@ async function persistPreference(owner: AbortSignal, patch: Partial<UserSettings
   owner.addEventListener('abort', release, { once: true })
   try {
     const result: { ok?: boolean } | void = await Promise.race([settingsApi.updateUser(patch), disconnected])
-    if (result?.ok === false) throw new Error(t('publicAccess.genericError'))
+    if (result && result.ok === false) throw new Error(t('publicAccess.genericError'))
   } finally {
     owner.removeEventListener('abort', release)
   }
@@ -257,6 +263,7 @@ async function persistPreference(owner: AbortSignal, patch: Partial<UserSettings
 function preferenceQueue<K extends QueuedPreference>(
   key: K,
   mode: 'optimistic' | 'confirmed',
+  settingsKey?: keyof UserSettings,
 ) {
   type Value = SettingsStore[K]
   const owner = connectionSignal()
@@ -269,12 +276,12 @@ function preferenceQueue<K extends QueuedPreference>(
     if (!pending) confirmed = current
     const apply = (previous: Value) => typeof value === 'function' ? value(previous) : value
     const next = apply(current)
-    const request = tail.then(async () => {
+    const persist = async () => {
       if (key === 'desktopNotificationsEnabled' && useSettingsStore.getState()[key] !== next) return
       // Rebase partial terminal edits on successful saves, never on a failed draft.
       const outgoing = apply(confirmed)
       try {
-        await persistPreference(owner, { [key]: patch ?? outgoing })
+        await persistPreference(owner, { [settingsKey ?? key]: patch ?? outgoing })
         owner.throwIfAborted()
         confirmed = outgoing
         if (mode === 'confirmed' || (tail === settled && useSettingsStore.getState()[key] !== outgoing)) {
@@ -285,7 +292,14 @@ function preferenceQueue<K extends QueuedPreference>(
         if (mode !== 'confirmed' && tail === settled) useSettingsStore.setState({ [key]: confirmed })
         throw error
       }
-    })
+    }
+    // Keep synchronous dispatch for these controls while queueing subsequent edits.
+    const startNow = !pending && (
+      key === 'responseLanguage' || key === 'webSearch' || key === 'thinkingEnabled' || key === 'autoModeOptInAccepted' ||
+      (key === 'chatSendBehavior' && !!getPhoneWorkspace())
+    )
+    let started: Promise<void> | undefined
+    const request = tail.then(() => started ?? persist())
     const finish = () => {
       if (tail === settled) pending = false
     }
@@ -302,6 +316,7 @@ function preferenceQueue<K extends QueuedPreference>(
       return request.then(() => publish('idle'), () => publish('failed'))
     }
     if (mode !== 'confirmed') useSettingsStore.setState({ [key]: next })
+    if (startNow) started = persist()
     return request
   }
 
@@ -323,6 +338,12 @@ function createPreferenceQueues() {
     localRedaction: preferenceQueue('localRedaction', 'optimistic'),
     autoUpdateEnabled: preferenceQueue('autoUpdateEnabled', 'optimistic'),
     network: preferenceQueue('network', 'optimistic'),
+    responseLanguage: preferenceQueue('responseLanguage', 'optimistic', 'language'),
+    thinkingEnabled: preferenceQueue('thinkingEnabled', 'optimistic', 'alwaysThinkingEnabled'),
+    autoModeOptInAccepted: preferenceQueue('autoModeOptInAccepted', 'optimistic', 'skipAutoPermissionPrompt'),
+    webSearch: preferenceQueue('webSearch', 'optimistic'),
+    chatSendBehavior: preferenceQueue('chatSendBehavior', 'optimistic'),
+    skipWebFetchPreflight: preferenceQueue('skipWebFetchPreflight', 'optimistic'),
     autoQuestion: preferenceQueue('autoQuestion', 'optimistic'),
     desktopNotificationsEnabled: preferenceQueue('desktopNotificationsEnabled', 'optimistic'),
     leanModeEnabled: preferenceQueue('leanModeEnabled', 'confirmed'),
@@ -333,6 +354,24 @@ function createPreferenceQueues() {
 
 let preferences = createPreferenceQueues()
 let terminalLoaded = true
+
+async function saveRuntimePreference<K extends 'maxConcurrentSubagents' | 'agentTeamsEnabled' | 'autoDreamEnabled'>(
+  key: K,
+  value: SettingsStore[K],
+) {
+  const owner = connectionSignal()
+  const previous = useSettingsStore.getState()[key]
+  useSettingsStore.setState({ [key]: value })
+  try {
+    owner.throwIfAborted()
+    await settingsApi.updateUser({ [key]: value })
+  } catch (error) {
+    if (!owner.aborted && useSettingsStore.getState()[key] === value) {
+      useSettingsStore.setState({ [key]: previous })
+    }
+    throw error
+  }
+}
 
 export const useSettingsStore = create<SettingsStore>((set, get) => ({
   permissionMode: 'default',
@@ -351,6 +390,7 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
   localRedaction: normalizeLocalRedactionSettings(null),
   autoModeOptInAccepted: false,
   availableModels: [],
+  modelCatalogProviderId: undefined,
   activeProviderName: null,
   locale: initialLocale,
   chatSendBehavior: 'enter',
@@ -364,11 +404,11 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
   desktopNotificationsEnabled: false,
   desktopNotificationsSaveStatus: 'idle',
   desktopTerminal: DEFAULT_DESKTOP_TERMINAL_SETTINGS,
-  webSearch: { mode: 'auto', tavilyApiKey: '', braveApiKey: '', deepseekApiKey: '' },
+  webSearch: normalizeWebSearchSettings(undefined),
   updateProxy: DEFAULT_UPDATE_PROXY_SETTINGS,
   updateProxyPending: false,
   autoUpdateEnabled: true,
-  network: DEFAULT_NETWORK_SETTINGS,
+  network: normalizeNetworkSettings(undefined),
   networkPending: false,
   cleanupPeriodDays: null,
   traceCapture: DEFAULT_TRACE_CAPTURE_SETTINGS,
@@ -403,6 +443,12 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
     const readRedaction = preferences.localRedaction.beginRead()
     const readAutoUpdate = preferences.autoUpdateEnabled.beginRead()
     const readNetwork = preferences.network.beginRead()
+    const readResponseLanguage = preferences.responseLanguage.beginRead()
+    const readThinking = preferences.thinkingEnabled.beginRead()
+    const readAutoConsent = preferences.autoModeOptInAccepted.beginRead()
+    const readWebSearch = preferences.webSearch.beginRead()
+    const readChatSendBehavior = preferences.chatSendBehavior.beginRead()
+    const readWebFetch = preferences.skipWebFetchPreflight.beginRead()
     const readAutoQuestion = preferences.autoQuestion.beginRead()
     const readNotifications = preferences.desktopNotificationsEnabled.beginRead()
     const readLeanMode = preferences.leanModeEnabled.beginRead()
@@ -414,7 +460,7 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
       const [
         { mode },
         modelsRes,
-        { model },
+        { model, providerId },
         { level },
         userSettings,
         h5AccessResult,
@@ -438,6 +484,8 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
       const current = get()
       const hydrateCatalog = current.availableModels === availableModels && current.activeProviderName === activeProviderName
       const hydrateModel = hydrateCatalog && modelVersion === modelSaveVersion && current.currentModel === currentModel
+      const modelCatalogProviderId = modelsRes.provider === null ? null : modelsRes.provider?.id
+      if (hydrateCatalog) checkModelOwner(modelCatalogProviderId, providerId)
       const loadedTerminal = normalizeDesktopTerminalSettings(userSettings.desktopTerminal)
       const desktopTerminal = readTerminal(loadedTerminal)
       if (desktopTerminal === loadedTerminal) terminalLoaded = true
@@ -452,11 +500,12 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
         // 服务端响应异常可能缺 models 字段,兜底为空数组防止下游渲染崩溃
         ...(hydrateCatalog && {
           availableModels: modelsRes.models ?? [],
+          modelCatalogProviderId,
           activeProviderName: modelsRes.provider?.name ?? null,
         }),
         ...(hydrateModel && { currentModel: model }),
         effortLevel: level,
-        thinkingEnabled: userSettings.alwaysThinkingEnabled !== false,
+        thinkingEnabled: readThinking(userSettings.alwaysThinkingEnabled !== false),
         workflowKeywordTriggerEnabled: userSettings.workflowKeywordTriggerEnabled !== false,
         // Opt-in: every suggestion is an extra model request.
         nextPromptSuggestionsEnabled: userSettings.nextPromptSuggestionsEnabled === true,
@@ -472,13 +521,13 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
         autoDreamEnabled: userSettings.autoDreamEnabled === true,
         autoQuestion: readAutoQuestion(normalizeAutoQuestionSettings(userSettings.autoQuestion)),
         localRedaction: readRedaction(normalizeLocalRedactionSettings(userSettings.localRedaction)),
-        autoModeOptInAccepted: userSettings.skipAutoPermissionPrompt === true,
-        chatSendBehavior: normalizeChatSendBehavior(userSettings.chatSendBehavior),
+        autoModeOptInAccepted: readAutoConsent(userSettings.skipAutoPermissionPrompt === true),
+        chatSendBehavior: readChatSendBehavior(normalizeChatSendBehavior(userSettings.chatSendBehavior)),
         outputStyle: normalizeOutputStyle(userSettings.outputStyle),
-        skipWebFetchPreflight: userSettings.skipWebFetchPreflight !== false,
+        skipWebFetchPreflight: readWebFetch(userSettings.skipWebFetchPreflight !== false),
         desktopNotificationsEnabled: readNotifications(userSettings.desktopNotificationsEnabled === true),
         desktopTerminal,
-        webSearch: normalizeWebSearchSettings(userSettings.webSearch),
+        webSearch: readWebSearch(normalizeWebSearchSettings(userSettings.webSearch)),
         updateProxy: normalizeUpdateProxySettings(userSettings.updateProxy),
         updateProxyPending: false,
         autoUpdateEnabled: readAutoUpdate(userSettings.autoUpdateEnabled !== false),
@@ -489,7 +538,7 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
         h5Access: h5AccessResult.settings,
         h5AccessDiagnostics: h5AccessResult.diagnostics,
         h5AccessError: h5AccessResult.error,
-        responseLanguage: typeof userSettings.language === 'string' ? userSettings.language : '',
+        responseLanguage: readResponseLanguage(typeof userSettings.language === 'string' ? userSettings.language : ''),
         proxyManagedSettingsWarning: hasProxyManagedOnlyUserSettings(userSettings),
         isLoading: false,
         error: null,
@@ -514,49 +563,61 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
   },
 
   setPermissionMode: async (mode) => {
+    const owner = connectionSignal()
     const prev = get().permissionMode
     set({ permissionMode: mode })
     try {
+      owner.throwIfAborted()
       await settingsApi.setPermissionMode(mode)
     } catch {
-      set({ permissionMode: prev })
+      if (!owner.aborted && get().permissionMode === mode) set({ permissionMode: prev })
     }
   },
 
-  setModel: async (modelId) => {
+  setModel: async (modelId, expectedProviderId = get().modelCatalogProviderId) => {
     const owner = connectionSignal()
     const version = ++modelSaveVersion
     pendingModelSave = owner
     try {
-      await modelsApi.setCurrent(modelId)
+      if (expectedProviderId === undefined) await modelsApi.setCurrent(modelId)
+      else await modelsApi.setCurrent(modelId, expectedProviderId)
       owner.throwIfAborted()
-      const { model } = await modelsApi.getCurrent()
+      const { model, providerId } = await modelsApi.getCurrent()
       owner.throwIfAborted()
+      if (version !== modelSaveVersion) return
+      checkModelOwner(expectedProviderId, providerId)
+      checkModelOwner(get().modelCatalogProviderId, providerId === undefined ? expectedProviderId : providerId)
       set({ currentModel: model })
+    } catch (error) {
+      if (!owner.aborted && version === modelSaveVersion && error instanceof ModelWriteConflictError) {
+        // The paired refresh uses fetchAll, which skips models during a pending save.
+        pendingModelSave = undefined
+        await reconcileSelectionConflict(owner, version)
+      }
+      throw error
     } finally {
       if (modelSaveVersion === version) pendingModelSave = undefined
     }
   },
 
-  setEffort: async (level) => {
+  setEffort: async (level, expectedProviderId = get().modelCatalogProviderId) => {
+    const owner = connectionSignal()
+    const version = modelSaveVersion
     const prev = get().effortLevel
     set({ effortLevel: level })
     try {
-      await modelsApi.setEffort(level)
-    } catch {
+      if (expectedProviderId === undefined) await modelsApi.setEffort(level)
+      else await modelsApi.setEffort(level, expectedProviderId)
+    } catch (error) {
+      if (owner.aborted || get().effortLevel !== level) return
       set({ effortLevel: prev })
+      if (expectedProviderId !== undefined && error instanceof ApiError && error.status === 409) {
+        await reconcileSelectionConflict(owner, version)
+      }
     }
   },
 
-  setThinkingEnabled: async (enabled) => {
-    const prev = get().thinkingEnabled
-    set({ thinkingEnabled: enabled })
-    try {
-      await settingsApi.updateUser({ alwaysThinkingEnabled: enabled })
-    } catch {
-      set({ thinkingEnabled: prev })
-    }
-  },
+  setThinkingEnabled: enabled => preferences.thinkingEnabled.save(enabled).catch(() => {}),
 
   setWorkflowKeywordTriggerEnabled: async (enabled) => {
     const prev = get().workflowKeywordTriggerEnabled
@@ -582,16 +643,7 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
 
   setLeanModeEnabled: enabled => preferences.leanModeEnabled.save(enabled),
 
-  setAgentTeamsEnabled: async (enabled) => {
-    const prev = get().agentTeamsEnabled
-    set({ agentTeamsEnabled: enabled })
-    try {
-      await settingsApi.updateUser({ agentTeamsEnabled: enabled })
-    } catch (error) {
-      set({ agentTeamsEnabled: prev })
-      throw error
-    }
-  },
+  setAgentTeamsEnabled: enabled => saveRuntimePreference('agentTeamsEnabled', enabled),
 
   setOutputLimitRetry: value => preferences.outputLimitRetry.save(value),
 
@@ -604,39 +656,14 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
     if (!isMaxConcurrentSubagents(value)) {
       throw new Error('SubAgent concurrency limit must be a positive safe integer or null')
     }
-    const previous = get().maxConcurrentSubagents
-    set({ maxConcurrentSubagents: value })
-    try {
-      await settingsApi.updateUser({ maxConcurrentSubagents: value })
-    } catch (error) {
-      set({ maxConcurrentSubagents: previous })
-      throw error
-    }
+    await saveRuntimePreference('maxConcurrentSubagents', value)
   },
 
-  setAutoDreamEnabled: async (enabled) => {
-    const prev = get().autoDreamEnabled
-    set({ autoDreamEnabled: enabled })
-    try {
-      await settingsApi.updateUser({ autoDreamEnabled: enabled })
-    } catch (error) {
-      set({ autoDreamEnabled: prev })
-      throw error
-    }
-  },
+  setAutoDreamEnabled: enabled => saveRuntimePreference('autoDreamEnabled', enabled),
 
   setAutoQuestion: settings => preferences.autoQuestion.save(normalizeAutoQuestionSettings(settings)),
 
-  acceptAutoModeOptIn: async () => {
-    const previous = get().autoModeOptInAccepted
-    set({ autoModeOptInAccepted: true })
-    try {
-      await settingsApi.updateUser({ skipAutoPermissionPrompt: true })
-    } catch (error) {
-      set({ autoModeOptInAccepted: previous })
-      throw error
-    }
-  },
+  acceptAutoModeOptIn: () => preferences.autoModeOptInAccepted.save(true),
 
   setLocale: (locale) => {
     set({ locale })
@@ -657,17 +684,7 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
     useUIStore.getState().setTheme(theme, followSystem)
   },
 
-  setChatSendBehavior: async (behavior) => {
-    const prev = get().chatSendBehavior
-    const next = normalizeChatSendBehavior(behavior)
-    set({ chatSendBehavior: next })
-    try {
-      await settingsApi.updateUser({ chatSendBehavior: next })
-    } catch (error) {
-      set({ chatSendBehavior: prev })
-      throw error
-    }
-  },
+  setChatSendBehavior: behavior => preferences.chatSendBehavior.save(normalizeChatSendBehavior(behavior)),
 
   fetchOutputStyles: async (workDir) => {
     const owner = connectionSignal()
@@ -738,13 +755,14 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
     }
   },
 
-  setSkipWebFetchPreflight: async (enabled) => {
-    const prev = get().skipWebFetchPreflight
-    set({ skipWebFetchPreflight: enabled })
+  setSkipWebFetchPreflight: async enabled => {
+    const owner = connectionSignal()
     try {
-      await settingsApi.updateUser({ skipWebFetchPreflight: enabled })
+      await preferences.skipWebFetchPreflight.save(enabled)
     } catch {
-      set({ skipWebFetchPreflight: prev })
+      if (!owner.aborted && getPhoneWorkspace()) {
+        useUIStore.getState().addToast({ type: 'error', message: t('publicAccess.genericError') })
+      }
     }
   },
 
@@ -764,16 +782,7 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
     return preferences.desktopTerminal.save(apply, terminalLoaded ? undefined : patch)
   },
 
-  setWebSearch: async (webSearch) => {
-    const prev = get().webSearch
-    const next = normalizeWebSearchSettings(webSearch)
-    set({ webSearch: next })
-    try {
-      await settingsApi.updateUser({ webSearch: next })
-    } catch {
-      set({ webSearch: prev })
-    }
-  },
+  setWebSearch: settings => preferences.webSearch.save(normalizeWebSearchSettings(settings)).catch(() => {}),
 
   setUpdateProxy: async (settings) => {
     const owner = connectionSignal()
@@ -793,7 +802,11 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
 
   setLocalRedaction: settings => preferences.localRedaction.save(normalizeLocalRedactionSettings(settings)),
 
-  setNetwork: settings => preferences.network.save(normalizeNetworkSettings(settings)),
+  setNetwork: settings => {
+    const next = normalizeNetworkSettings(settings)
+    const patch = getPhoneWorkspace() ? { aiRequestTimeoutMs: next.aiRequestTimeoutMs } : undefined
+    return preferences.network.save(next, patch)
+  },
 
   setCleanupPeriodDays: async (days) => {
     const next = normalizeCleanupPeriodDays(days)
@@ -886,17 +899,8 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
     }
   },
 
-  setResponseLanguage: async (language) => {
-    const owner = connectionSignal()
-    const prev = get().responseLanguage
-    set({ responseLanguage: language })
-    try {
-      // The phone bridge drops undefined fields. An empty string resets the host preference.
-      await settingsApi.updateUser({ language: getPhoneWorkspace() ? language : language || undefined })
-    } catch {
-      if (!owner.aborted && get().responseLanguage === language) set({ responseLanguage: prev })
-    }
-  },
+  // Empty language explicitly resets the host preference. The picker only observes the rollback.
+  setResponseLanguage: language => preferences.responseLanguage.save(language).catch(() => {}),
 
   fetchAppMode: async () => {
     const host = getDesktopHost()
@@ -940,6 +944,12 @@ subscribeConnection(() => {
   // shell paths, redaction words or question timeout into the next edit.
   const initial = useSettingsStore.getInitialState()
   useSettingsStore.setState({
+    modelCatalogProviderId: undefined,
+    webSearch: initial.webSearch,
+    autoModeOptInAccepted: initial.autoModeOptInAccepted,
+    responseLanguage: initial.responseLanguage,
+    chatSendBehavior: initial.chatSendBehavior,
+    skipWebFetchPreflight: initial.skipWebFetchPreflight,
     desktopTerminal: initial.desktopTerminal,
     localRedaction: initial.localRedaction,
     autoQuestion: initial.autoQuestion,
@@ -1026,29 +1036,6 @@ function normalizeUpdateProxySettings(
   return {
     mode,
     url: typeof settings?.url === 'string' ? settings.url.trim() : '',
-  }
-}
-
-function normalizeNetworkSettings(
-  settings: NetworkSettingsInput | undefined,
-): NetworkSettings {
-  const timeout = typeof settings?.aiRequestTimeoutMs === 'number' && Number.isFinite(settings.aiRequestTimeoutMs)
-    ? Math.min(Math.max(Math.round(settings.aiRequestTimeoutMs), 30_000), NETWORK_TIMEOUT_MAX_SECONDS * 1000)
-    : DEFAULT_NETWORK_SETTINGS.aiRequestTimeoutMs
-  const proxyMode = settings?.proxy?.mode === 'manual'
-    ? 'manual'
-    : settings?.proxy?.mode === 'direct'
-      ? 'direct'
-      : 'system'
-
-  return {
-    aiRequestTimeoutMs: timeout,
-    proxy: {
-      mode: proxyMode,
-      url: proxyMode === 'manual' && typeof settings?.proxy?.url === 'string'
-        ? settings.proxy.url.trim()
-        : '',
-    },
   }
 }
 

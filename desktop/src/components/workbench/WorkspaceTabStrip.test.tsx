@@ -1,9 +1,13 @@
 import { describe, expect, it, vi } from 'vitest'
 import { act, createEvent, fireEvent, render, screen, waitFor, within, type RenderOptions } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import '@testing-library/jest-dom'
 import { WorkspaceTabStrip } from './WorkspaceTabStrip'
 import type { WorkspaceTab } from '../../lib/workspace/types'
 import { resolveAppRegion } from '../../test/appRegion'
+import { useWorkspaceStore } from '../../stores/workspaceStore'
+import { useTabStore } from '../../stores/tabStore'
+import { endConnection } from '../../api/connectionLifetime'
 
 const FILE_TAB: WorkspaceTab = {
   id: 'tab-file',
@@ -294,6 +298,186 @@ describe('WorkspaceTabStrip', () => {
     expect(screen.queryByRole('menu')).not.toBeInTheDocument()
   })
 
+  describe('resource menu lifetime', () => {
+    it('cancels a requested tab menu when its host changes before the first render', () => {
+      renderStrip()
+      const tab = screen.getByRole('tab', { name: 'adapters.ts' })
+      act(() => {
+        fireEvent.contextMenu(tab)
+        endConnection()
+      })
+      expect(screen.queryByRole('menu')).toBeNull()
+      fireEvent.contextMenu(tab)
+      expect(screen.getByRole('menu')).toBeInTheDocument()
+    })
+
+    it('keeps an arriving file out of a stale close and closes only after opening a fresh menu', async () => {
+      const user = userEvent.setup()
+      const store = useWorkspaceStore.getState()
+      const session = 'file-arrival'
+      const selected = useTabStore.getState().activeTabId
+      useTabStore.setState({ activeTabId: session })
+      const anchor = store.openTarget(session, { kind: 'file', path: 'base.ts' })!
+      const last = store.openTarget(session, { kind: 'file', path: 'old.ts' })!
+      const tabs = () => store.getTabs(session, 'side')
+      const { props, rerender, unmount } = renderStrip({
+        tabs: tabs(), activeTabId: last,
+        onCloseScope: (id, scope) => store.closeTabs(session, id, scope),
+      })
+      try {
+        const target = screen.getByRole('tab', { name: 'base.ts' })
+        await user.pointer({ keys: '[MouseRight]', target })
+        const old = screen.getByRole('menuitem', { name: 'Close to the right' })
+        act(() => { store.openTarget(session, { kind: 'file', path: 'new.ts' }, { background: true }) })
+        const withArrival = tabs()
+        expect(withArrival).toHaveLength(3)
+        rerender(<WorkspaceTabStrip {...props} tabs={withArrival} />)
+        await user.click(old)
+        expect(tabs()).toEqual(withArrival)
+        await user.pointer({ keys: '[MouseRight]', target })
+        await user.click(screen.getByRole('menuitem', { name: 'Close to the right' }))
+        expect(tabs().map(tab => tab.id)).toEqual([anchor])
+        expect(store.getSession(session).closed).toHaveLength(1)
+      } finally {
+        unmount()
+        useWorkspaceStore.setState(store, true)
+        useTabStore.setState({ activeTabId: selected })
+      }
+    })
+
+    it.each(['append', 'reorder', 'replace browser', 'replace file'])('dismisses before close-right on %s', async change => {
+      const user = userEvent.setup()
+      const { props, rerender } = renderStrip({ tabs: [FILE_TAB, BROWSER_TAB] })
+      await user.pointer({ keys: '[MouseRight]', target: screen.getByRole('tab', { name: 'adapters.ts' }) })
+      const right = screen.getByRole('menuitem', { name: 'Close to the right' })
+      const replacements: Record<string, WorkspaceTab[]> = {
+        append: [FILE_TAB, BROWSER_TAB, REVIEW_TAB],
+        reorder: [BROWSER_TAB, FILE_TAB],
+        'replace browser': [FILE_TAB, { ...BROWSER_TAB, browserTabId: 'new-guest' }],
+        'replace file': [{ ...FILE_TAB, path: 'other/adapters.ts' }, BROWSER_TAB],
+      }
+      rerender(<WorkspaceTabStrip {...props} tabs={replacements[change]!} />)
+      await user.click(right)
+      expect(props.onCloseScope).not.toHaveBeenCalled()
+      expect(screen.queryByRole('menu')).toBeNull()
+    })
+
+    it.each(['move and undo', 'close and undo', 'switch session', 'switch host', 'hide'])('rejects the old pointer action through a batched %s', change => {
+      const previous = useWorkspaceStore.getState()
+      const selected = useTabStore.getState().activeTabId
+      const owner = 'resource-menu'
+      const first = previous.openTarget(owner, { kind: 'file', path: 'a.ts' })!
+      const last = previous.openTarget(owner, { kind: 'file', path: 'b.ts' })!
+      useTabStore.setState({ activeTabId: owner })
+      const { props, unmount } = renderStrip({ tabs: previous.getTabs(owner, 'side'), activeTabId: last })
+      try {
+        fireEvent.contextMenu(screen.getByRole('tab', { name: 'a.ts' }))
+        const all = screen.getByRole('menuitem', { name: 'Close all' })
+        act(() => {
+          if (change === 'move and undo') {
+            previous.moveTab(owner, first, 1)
+            previous.moveTab(owner, first, 0)
+          } else if (change === 'close and undo') {
+            previous.closeTab(owner, last)
+            previous.reopenClosedTab(owner)
+          } else if (change === 'switch session') {
+            useTabStore.setState({ activeTabId: 'other' })
+            useTabStore.setState({ activeTabId: owner })
+          } else if (change === 'switch host') {
+            endConnection()
+          } else {
+            previous.setLayout(owner, 'hidden')
+            previous.setLayout(owner, 'split')
+          }
+          fireEvent.click(all)
+        })
+        expect(props.onCloseScope).not.toHaveBeenCalled()
+        expect(screen.queryByRole('menu')).toBeNull()
+        expect(previous.getTabs(owner, 'side').map(tab => tab.id)).toEqual([first, last])
+      } finally {
+        unmount()
+        useWorkspaceStore.setState(previous, true)
+        useTabStore.setState({ activeTabId: selected })
+      }
+    })
+
+    it('does not send a restart to the replacement terminal with the same tab ID', async () => {
+      const { getTerminalRuntime, updateTerminalRuntime, destroyTerminalRuntime } = await import('@/lib/terminalRuntime')
+      const { t } = await import('@/i18n')
+      const old = getTerminalRuntime('previous', 'idle')
+      const next = getTerminalRuntime('replacement', 'idle')
+      const restartOld = vi.fn()
+      const restartNext = vi.fn()
+      updateTerminalRuntime(old, { restart: restartOld })
+      updateTerminalRuntime(next, { restart: restartNext })
+      const { props, rerender, unmount } = renderStrip({
+        tabs: [{ ...TERMINAL_TAB, runtimeId: old.id }], activeTabId: TERMINAL_TAB.id,
+      })
+      try {
+        fireEvent.click(screen.getByRole('button', { name: 'Tab actions' }))
+        const action = screen.getByRole('menuitem', { name: t('settings.terminal.restart') })
+        rerender(<WorkspaceTabStrip {...props} tabs={[{ ...TERMINAL_TAB, runtimeId: next.id }]} />)
+        fireEvent.click(action)
+        expect(restartOld).not.toHaveBeenCalled()
+        expect(restartNext).not.toHaveBeenCalled()
+        expect(screen.queryByRole('menu')).toBeNull()
+        fireEvent.click(screen.getByRole('button', { name: 'Tab actions' }))
+        fireEvent.click(screen.getByRole('menuitem', { name: t('settings.terminal.restart') }))
+        expect(restartNext).toHaveBeenCalledOnce()
+      } finally {
+        unmount()
+        destroyTerminalRuntime(old.id)
+        destroyTerminalRuntime(next.id)
+      }
+    })
+
+    it('retires the terminal menu when its shared trigger starts representing another tab', async () => {
+      const { destroyTerminalRuntime } = await import('@/lib/terminalRuntime')
+      const other = { ...TERMINAL_TAB, id: 'next-tab', runtimeId: 'next-terminal' }
+      const { props, rerender, unmount } = renderStrip({ tabs: [TERMINAL_TAB, other], activeTabId: TERMINAL_TAB.id })
+      try {
+        fireEvent.click(screen.getByRole('button', { name: 'Tab actions' }))
+        const move = screen.getByRole('menuitem', { name: 'Move to bottom panel' })
+        rerender(<WorkspaceTabStrip {...props} activeTabId={other.id} />)
+        fireEvent.click(move)
+        expect(props.onMoveDock).not.toHaveBeenCalled()
+        expect(screen.queryByRole('menu')).toBeNull()
+      } finally {
+        unmount()
+        destroyTerminalRuntime(other.runtimeId)
+        destroyTerminalRuntime(TERMINAL_TAB.runtimeId)
+      }
+    })
+
+    it('keeps a browser title update and other dock changes out of the close range', () => {
+      const { props, rerender } = renderStrip({ tabs: [FILE_TAB, BROWSER_TAB] })
+      fireEvent.contextMenu(screen.getByRole('tab', { name: 'adapters.ts' }))
+      rerender(<WorkspaceTabStrip {...props} tabs={[FILE_TAB, { ...BROWSER_TAB, title: 'Ready' }, { ...TERMINAL_TAB, dock: 'bottom' }]} />)
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Close to the right' }))
+      expect(props.onCloseScope).toHaveBeenCalledExactlyOnceWith(FILE_TAB.id, 'right')
+    })
+
+    it('exposes a touch action for a background file without activating, pinning or dragging it', async () => {
+      const html = document.documentElement
+      const previous = html.getAttribute('data-touch-h5')
+      html.setAttribute('data-touch-h5', 'true')
+      try {
+        const user = userEvent.setup()
+        const { props } = renderStrip({ tabs: [FILE_TAB, BROWSER_TAB], activeTabId: BROWSER_TAB.id })
+        const more = screen.getByRole('button', { name: 'Tab actions · adapters.ts' })
+        await user.pointer({ keys: '[TouchA]', target: more })
+        await user.pointer({ keys: '[TouchA]', target: screen.getByRole('menuitem', { name: 'Close others' }) })
+        expect(props.onCloseScope).toHaveBeenCalledExactlyOnceWith(FILE_TAB.id, 'others')
+        expect(props.onActivate).not.toHaveBeenCalled()
+        expect(props.onPin).not.toHaveBeenCalled()
+        expect(props.onReorder).not.toHaveBeenCalled()
+      } finally {
+        if (previous === null) html.removeAttribute('data-touch-h5')
+        else html.setAttribute('data-touch-h5', previous)
+      }
+    })
+  })
+
   it('offers the dock move only for terminals', () => {
     const { props, unmount } = renderStrip({ tabs: [TERMINAL_TAB], activeTabId: TERMINAL_TAB.id })
     fireEvent.contextMenu(screen.getByTestId('workspace-tab-tab-term'))
@@ -457,44 +641,53 @@ describe('WorkspaceTabStrip', () => {
     expect(screen.getByRole('menu', { name: 'Tab actions' })).toBeInTheDocument()
   })
 
-  it('moves focus into the context menu and walks it', () => {
+  it('moves focus into the context menu and walks it', async () => {
+    const user = userEvent.setup()
     renderStrip({ tabs: [FILE_TAB, BROWSER_TAB], canReopenClosed: true })
 
     fireEvent.contextMenu(screen.getByTestId('workspace-tab-tab-file'))
     const menu = screen.getByTestId('workspace-tab-menu')
     const items = within(menu).getAllByRole('menuitem')
 
-    expect(document.activeElement).toBe(items[0])
+    await waitFor(() => expect(document.activeElement).toBe(items[0]))
 
-    fireEvent.keyDown(menu, { key: 'ArrowDown' })
-    expect(document.activeElement).toBe(items[1])
+    await user.keyboard('{ArrowDown}')
+    await waitFor(() => expect(document.activeElement).toBe(items[1]))
 
-    fireEvent.keyDown(menu, { key: 'ArrowUp' })
-    expect(document.activeElement).toBe(items[0])
+    await user.keyboard('{ArrowUp}')
+    await waitFor(() => expect(document.activeElement).toBe(items[0]))
 
-    fireEvent.keyDown(menu, { key: 'End' })
-    expect(document.activeElement).toBe(items[items.length - 1])
+    await user.keyboard('{End}')
+    await waitFor(() => expect(document.activeElement).toBe(items[items.length - 1]))
   })
 
-  it('closes the context menu on Escape and returns focus to the tab', () => {
+  it('closes the context menu on Escape and returns focus to the tab', async () => {
     renderStrip({ tabs: [FILE_TAB, BROWSER_TAB] })
     const tab = screen.getByTestId('workspace-tab-tab-file')
 
+    fireEvent.keyDown(tab, { key: 'ContextMenu', isComposing: true })
+    expect(screen.queryByRole('menu')).toBeNull()
     fireEvent.contextMenu(tab)
-    fireEvent.keyDown(screen.getByTestId('workspace-tab-menu'), { key: 'Escape' })
+    const menu = screen.getByTestId('workspace-tab-menu')
+    fireEvent.keyDown(menu, { key: 'Escape', keyCode: 229 })
+    expect(menu).toBeInTheDocument()
+    fireEvent.keyDown(menu, { key: 'Escape' })
 
     expect(screen.queryByTestId('workspace-tab-menu')).toBeNull()
-    expect(document.activeElement).toBe(tab)
+    await waitFor(() => expect(document.activeElement).toBe(tab))
   })
 
-  it('skips the disabled menu item when focusing the menu', () => {
+  it('skips the disabled menu item when focusing the menu', async () => {
     renderStrip({ tabs: [FILE_TAB], canReopenClosed: false })
 
     fireEvent.contextMenu(screen.getByTestId('workspace-tab-tab-file'))
     // "Reopen closed tab" is disabled here; landing focus on it would look like
     // the menu is broken.
+    await waitFor(() => expect(screen.getByRole('menuitem', { name: 'Close' })).toHaveFocus())
     expect(document.activeElement).toHaveTextContent('Close')
     expect(document.activeElement).not.toBeDisabled()
+    await userEvent.setup().keyboard('{ArrowUp}')
+    await waitFor(() => expect(screen.getByRole('menuitem', { name: 'Close all' })).toHaveFocus())
   })
 
   it('stands at the one workbench bar height', () => {
@@ -506,20 +699,33 @@ describe('WorkspaceTabStrip', () => {
 })
 
 describe('terminal tab chrome', () => {
-  it('keeps the expanded terminal menu inside the viewport near the bottom edge', () => {
-    const measure = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
-      return this.getAttribute('role') === 'menu'
-        ? { x: 0, y: 0, top: 0, left: 0, right: 210, bottom: 300, width: 210, height: 300, toJSON: () => ({}) }
-        : { x: 900, y: 720, top: 720, left: 900, right: 928, bottom: 748, width: 28, height: 28, toJSON: () => ({}) }
+  it('keeps the expanded terminal menu inside the viewport near the bottom edge', async () => {
+    const viewportWidth = vi.spyOn(document.documentElement, 'clientWidth', 'get').mockReturnValue(window.innerWidth)
+    const viewportHeight = vi.spyOn(document.documentElement, 'clientHeight', 'get').mockReturnValue(window.innerHeight)
+    const width = vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockImplementation(function (this: HTMLElement) {
+      return this.querySelector('[role="menu"]') ? 210 : 0
+    })
+    const height = vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockImplementation(function (this: HTMLElement) {
+      return this.querySelector('[role="menu"]') ? 300 : 0
     })
     try {
       renderStrip({ tabs: [TERMINAL_TAB], activeTabId: TERMINAL_TAB.id })
-      fireEvent.keyDown(screen.getByRole('tab'), { key: 'F10', shiftKey: true })
+      const tab = screen.getByRole('tab')
+      tab.getBoundingClientRect = () => new DOMRect(900, 720, 28, 28)
+      fireEvent.keyDown(tab, { key: 'F10', shiftKey: true })
       const menu = screen.getByRole('menu')
-      expect(Number.parseFloat(menu.style.top) + 300).toBeLessThanOrEqual(window.innerHeight - 8)
+      // The Base UI positioner carries the coordinates outside the scroller.
+      expect(menu.closest('[data-base-ui-portal]')?.parentElement).toBe(document.body)
+      await waitFor(() => expect(menu.parentElement).toHaveStyle({
+        position: 'fixed', transform: `translate(${window.innerWidth - 8 - 210}px, ${720 - 300}px)`,
+      }))
+      expect(menu.parentElement).toHaveAttribute('data-side', 'top')
       expect(menu).toHaveClass('overflow-y-auto')
     } finally {
-      measure.mockRestore()
+      width.mockRestore()
+      height.mockRestore()
+      viewportWidth.mockRestore()
+      viewportHeight.mockRestore()
     }
   })
 

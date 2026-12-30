@@ -69,7 +69,7 @@ export function Checkbox({
         <span className={labelHidden ? 'sr-only' : 'min-w-0'}>
           {!labelHidden && <span id={labelId} className="block text-sm text-[var(--color-text-primary)]">{label}</span>}
           {description && (
-            <span id={descriptionId} className="mt-0.5 block text-xs text-[var(--color-text-secondary)]">
+            <span id={descriptionId} className="mt-0.5 block text-xs text-[var(--color-text-secondary)] [word-break:normal] [overflow-wrap:anywhere]">
               {description}
             </span>
           )}

@@ -1,7 +1,7 @@
 import type { CronTask, ScheduledTaskTrigger, TaskRun, TaskSchedule } from '@/types/task'
 import { describeCron, isValidCron, parseCron } from '@/lib/cronDescribe'
 import type { TranslationKey } from '@/i18n/locales/en'
-import { dateTimeInZone } from '../../../src/shared/taskSchedule'
+import { pendingTaskRun, validScheduleInstant, validScheduleTimeZone } from '../../../src/shared/taskSchedule'
 
 export type ScheduledTaskResult = {
   schemaVersion: 1
@@ -55,14 +55,12 @@ function readTaskSummary(task: unknown, allowMissingCron: boolean): Record<strin
   const { schedule } = task
   if (!allowMissingCron || task.cron !== undefined || !task.id.trim() || !schedule) return null
   // Both v1 schedule variants have exactly kind, timeZone and their single timing field.
-  if (Object.keys(schedule).length !== 3 || !schedule.timeZone || schedule.timeZone.length > 100) return null
+  if (Object.keys(schedule).length !== 3 || !validScheduleTimeZone(schedule.timeZone)) return null
   if (schedule.kind === 'cron') {
-    if (schedule.expression.length > 200 || !isValidCron(schedule.expression) || !dateTimeInZone('1970-01-01', schedule.timeZone)) return null
+    if (schedule.expression.length > 200 || !isValidCron(schedule.expression)) return null
     return { ...task, cron: schedule.expression }
   }
-  // Check the written calendar date before applying the offset: Date.parse normalizes February 30.
-  const wall = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2})(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/.exec(schedule.runAt)?.[1]
-  if (!wall || dateTimeInZone(wall + 'Z', 'UTC') !== wall || !dateTimeInZone(schedule.runAt, schedule.timeZone)) return null
+  if (!validScheduleInstant(schedule.runAt)) return null
   return { ...task, cron: '' }
 }
 
@@ -117,8 +115,8 @@ export function isLegacyOneTimeTask(task: Partial<CronTask>): boolean {
     Number.isFinite(task.createdAt) && typeof task.cron === 'string' && !!task.cron.trim()
 }
 
-function describeLegacyClock(cron: string, t: Translate): string {
-  const { frequency, time, selectedDays } = parseCron(cron, true)
+function describeOneTimeCron(cron: string, t: Translate, legacyClock: boolean): string {
+  const { frequency, time, selectedDays } = parseCron(cron, legacyClock)
   if (frequency === 'daily') return time
   if (frequency === 'weekdays') return `${t('newTask.weekdays')} · ${time}`
   if (frequency === 'specificDays') {
@@ -129,19 +127,60 @@ function describeLegacyClock(cron: string, t: Translate): string {
 }
 
 export function describeTaskSchedule(task: Pick<CronTask, 'cron'> & Partial<CronTask>, t: Translate): string {
-  if (task.schedule?.kind === 'once') {
-    return `${t('scheduledChat.once')} · ${formatTaskDate(task.schedule.runAt, task.schedule.timeZone)}`
+  const { schedule } = task
+  if (schedule && !validScheduleTimeZone(schedule.timeZone)) return t('scheduledChat.invalidZone')
+  if (schedule?.kind === 'once') {
+    if (!validScheduleInstant(schedule.runAt)) return t('scheduledChat.invalidDate')
+    return `${t('scheduledChat.once')} · ${formatTaskDate(schedule.runAt, schedule.timeZone)}`
   }
-  if (isLegacyOneTimeTask(task)) {
-    return `${t('scheduledChat.once')} · ${describeLegacyClock(task.cron, t)}`
+  const cron = schedule ? schedule.expression : task.cron
+  // Old host rules can contain literal N/S steps outside the zoned grammar.
+  if (typeof cron !== 'string' || (schedule && !isValidCron(cron))) return t('newTask.invalidCron')
+  const rule = task.cronRunsOnce === true || isLegacyOneTimeTask(task)
+    ? `${t('scheduledChat.once')} · ${describeOneTimeCron(cron, t, !schedule)}`
+    : describeCron(cron, t, !schedule)
+  return schedule ? `${rule} · ${schedule.timeZone}` : rule
+}
+
+/** A host can refresh the projected timing without advancing the edit revision. */
+export function sameTaskTiming(previous: CronTask, current: CronTask): boolean {
+  const saved = previous.schedule
+  const next = current.schedule
+  if ((previous.cronRunsOnce === true) !== (current.cronRunsOnce === true) ||
+      previous.scheduleAnchorAt !== current.scheduleAnchorAt || saved?.timeZone !== next?.timeZone) return false
+  if (saved?.kind === 'once') {
+    if (next?.kind !== 'once') return false
+    if (saved.runAt === next.runAt) return true
+    return validScheduleInstant(saved.runAt) && validScheduleInstant(next.runAt) &&
+      Date.parse(saved.runAt) === Date.parse(next.runAt)
   }
-  const cron = task.schedule?.kind === 'cron' ? task.schedule.expression : task.cron
-  return describeCron(cron, t, !task.schedule) + (task.schedule?.timeZone ? ` · ${task.schedule.timeZone}` : '')
+  if (saved?.kind === 'cron') return next?.kind === 'cron' && saved.expression === next.expression
+  return !next && previous.cron === current.cron && !!previous.recurring === !!current.recurring
+}
+
+/** A rearm keeps the previous run in history and advances the inclusive lower bound. */
+export function runBelongsToSchedule(task: CronTask, startedAt: number): boolean {
+  return startedAt >= (task.scheduleAnchorAt ?? task.createdAt)
+}
+
+export function oneTimeRunClaimed(task: CronTask): boolean {
+  if (!task.lastFiredAt || task.nextRunAt !== undefined) return false
+  if (task.schedule?.kind === 'once') return true
+  return task.cronRunsOnce === true && runBelongsToSchedule(task, Date.parse(task.lastFiredAt))
 }
 
 export function formatTaskDate(value: string | number, timeZone?: string): string {
   try { return new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short', timeZone }).format(new Date(value)) }
   catch { return String(value) }
+}
+
+export function describePendingRun(tasks: readonly CronTask[], now: number, t: Translate): string {
+  const pending = pendingTaskRun(tasks, now)
+  if (!pending) return ''
+  if (pending.kind === 'due') return t('scheduledChat.waiting')
+  const { at, timeZone } = pending
+  const time = [formatTaskDate(at, timeZone), timeZone].filter(Boolean).join(' · ')
+  return t('scheduledChat.deferred', { time })
 }
 
 export function taskIsAttached(task: CronTask, sessionId: string): boolean {

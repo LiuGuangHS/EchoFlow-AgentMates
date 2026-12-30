@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { endConnection } from '../api/connectionLifetime'
 
 const listMock = vi.hoisted(() => vi.fn())
 const detailMock = vi.hoisted(() => vi.fn())
@@ -78,6 +79,40 @@ describe('skillStore', () => {
       isLoading: false,
       error: null,
     })
+  })
+
+  it.each(['success', 'error'])('skill connection lifetime drops late list and detail %s after a round trip', async outcome => {
+    const cwd = '/workspace/same'
+    const list = deferred<{ skills: SkillMeta[] }>()
+    const detail = deferred<{ detail: SkillDetail }>()
+    listMock.mockReturnValueOnce(list.promise)
+    detailMock.mockReturnValueOnce(detail.promise)
+    useSkillStore.setState({
+      skills: [makeSkill('cached')], skillsContext: cwd,
+      selectedSkill: makeDetail('cached'), selectedSkillContext: cwd, selectedSkillReturnTab: 'plugins',
+    })
+    const store = useSkillStore.getState()
+    const listing = store.fetchSkills(cwd)
+    const opening = store.fetchSkillDetail('project', 'old', cwd)
+    // No newer request supersedes these reads while the browser is closed.
+    endConnection()
+    endConnection()
+    const cleared = useSkillStore.getState()
+    if (outcome === 'success') {
+      list.resolve({ skills: [makeSkill('old')] })
+      detail.resolve({ detail: makeDetail('old') })
+    } else {
+      list.reject(new Error('old list'))
+      detail.reject(new Error('old detail'))
+    }
+    await listing
+    await opening
+    const empty = {
+      skills: [], skillsContext: null, selectedSkill: null, selectedSkillContext: null,
+      selectedSkillReturnTab: 'skills', isLoading: false, isDetailLoading: false, error: null,
+    }
+    expect(useSkillStore.getState()).toMatchObject(empty)
+    expect(cleared).toMatchObject(empty)
   })
 
   it('hides the previous project list while the next context loads', async () => {

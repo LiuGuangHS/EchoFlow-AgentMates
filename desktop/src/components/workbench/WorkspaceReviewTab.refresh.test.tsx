@@ -1,6 +1,7 @@
 import '@testing-library/jest-dom/vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { ApiError } from '@/api/client'
 import { reviewApi, type ReviewDiffResult, type ReviewStatusResult } from '@/api/review'
 import { sessionsApi } from '@/api/sessions'
 import { useWorkspaceChatContextStore } from '@/stores/workspaceChatContextStore'
@@ -29,7 +30,103 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
+  vi.unstubAllEnvs()
   vi.restoreAllMocks()
+})
+
+const pairedId = 'f9678a7f-08ee-42df-a83e-b1c652868df9'
+const fileTab = { kind: 'file', id: 'phone-file', path: '', dock: 'side', preview: true, createdAt: 0 } as const
+
+it('opens only the selected paired patch with line numbers and no Git, PR or comment actions', async () => {
+  vi.stubEnv('MODE', 'phone-workspace')
+  useWorkspaceChatContextStore.getState().addReference(pairedId, {
+    kind: 'code-comment', source, snapshot: 'v1', path, name: 'feature.ts', hunkId: 'unstaged:file-0-hunk-0',
+    lineStart: 4, lineEnd: 4, diffSide: 'old', quote: 'before', note: 'existing draft',
+  })
+  const other = 'src/second.ts'
+  const file = status.files[0]!
+  vi.spyOn(reviewApi, 'getStatus').mockResolvedValue({
+    ...status, readOnly: false,
+    git: { state: 'ok', headSha: 'abcdef012345', branch: 'topic', repository: 'example/repo', revision: 'git-1' },
+    files: [file, { ...file, path: other }, { ...file, path: '../outside' }, { ...file, oldPath: '/tmp/other', path: 'rename' }],
+  })
+  const read = vi.spyOn(reviewApi, 'getDiff').mockImplementation(async (_id, _source, target) => ({
+    ...original, path: target, diff: diff.replaceAll(path, target),
+  }))
+  const view = render(<WorkspaceReviewTab sessionId={pairedId} tab={fileTab} isPhoneCurrent={() => true} />)
+  const first = await screen.findByRole('button', { name: path + ' diff' })
+  expect(screen.getByText('topic')).toBeVisible()
+  expect(screen.queryByText('existing draft')).toBeNull()
+  expect(screen.queryByRole('button', { name: /Pull request|Check PR|Stage file|Discard changes|Stage all/i })).toBeNull()
+  expect(screen.queryByRole('tree')).toBeNull()
+  expect(screen.queryByText('../outside')).toBeNull()
+  expect(screen.queryByText('rename')).toBeNull()
+  expect(screen.getByRole('alert')).toHaveTextContent(/outside the workspace/i)
+  expect(read).not.toHaveBeenCalled()
+  fireEvent.click(first)
+  const patch = await screen.findByRole('grid', { name: path + ' diff' })
+  expect(patch).toHaveTextContent('before')
+  expect(patch.querySelector('[data-row-text="after"]')?.closest('[role="row"]')?.querySelector('[data-diff-line-number="new"]'))
+    .toHaveTextContent('7')
+  expect(patch.querySelector('button')).toBeNull()
+  fireEvent.click(screen.getAllByRole('button', { name: 'Mark as viewed' })[0]!)
+  expect(first).toHaveAttribute('aria-expanded', 'true')
+  fireEvent.click(screen.getByRole('button', { name: other + ' diff' }))
+  await screen.findByRole('grid', { name: other + ' diff' })
+  expect(screen.queryByRole('grid', { name: path + ' diff' })).toBeNull()
+  expect(read.mock.calls.map(call => call[2])).toEqual([path, other])
+  expect(useWorkspaceStore.getState().bySession[pairedId]).toBeUndefined()
+  view.unmount()
+  expect(useWorkspaceChatContextStore.getState().referencesBySession[pairedId]).toMatchObject([{ note: 'existing draft' }])
+  expect(read.mock.calls[0]![4]?.signal?.aborted).toBe(true)
+  expect(useWorkspaceReviewStore.getState().getEntry(pairedId, source).status).toBeNull()
+})
+
+it('keeps the last paired patch visible while offline and hides it after access is withdrawn', async () => {
+  vi.stubEnv('MODE', 'phone-workspace')
+  vi.spyOn(reviewApi, 'getStatus').mockResolvedValueOnce(status)
+    .mockRejectedValueOnce(new Error('Host unavailable')).mockRejectedValueOnce(new ApiError(403, {}))
+  vi.spyOn(reviewApi, 'getDiff').mockResolvedValue(original)
+  render(<WorkspaceReviewTab sessionId={pairedId} tab={fileTab} isPhoneCurrent={() => true} />)
+  fireEvent.click(await screen.findByRole('button', { name: path + ' diff' }))
+  expect(await screen.findByRole('grid')).toHaveTextContent('before')
+  const refresh = screen.getByTestId('workspace-review-refresh')
+  fireEvent.click(refresh)
+  expect(await screen.findByRole('alert')).toHaveTextContent(/refresh failed/i)
+  expect(screen.getByRole('grid')).toHaveTextContent('before')
+  expect(screen.getByRole('button', { name: 'Copy path' })).toBeDisabled()
+  expect(screen.getByRole('button', { name: 'Mark as viewed' })).toBeDisabled()
+  fireEvent.click(refresh)
+  await waitFor(() => expect(screen.queryByRole('grid')).toBeNull())
+  expect(screen.queryByText(path)).toBeNull()
+  expect(screen.getByRole('alert')).toHaveTextContent('Unable to load this comparison.')
+})
+
+it('limits paired commit lookups to object IDs and drops the old lookup on comparison change', async () => {
+  vi.stubEnv('MODE', 'phone-workspace')
+  const read = vi.spyOn(reviewApi, 'getStatus').mockResolvedValueOnce(status)
+  render(<WorkspaceReviewTab sessionId={pairedId} tab={fileTab} isPhoneCurrent={() => true} />)
+  await screen.findByRole('button', { name: path + ' diff' })
+  fireEvent.click(screen.getByTestId('workspace-review-source'))
+  fireEvent.click(screen.getByRole('menuitem', { name: 'View commit…' }))
+  const field = screen.getByRole('textbox', { name: 'Commit reference' })
+  fireEvent.change(field, { target: { value: 'HEAD~1' } })
+  fireEvent.keyDown(field, { key: 'Enter' })
+  expect(read).toHaveBeenCalledTimes(1)
+  expect(field).toHaveAttribute('aria-invalid', 'true')
+  let finish!: (result: ReviewStatusResult) => void
+  read.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    .mockResolvedValueOnce({ ...status, source: { kind: 'staged' } })
+  fireEvent.change(field, { target: { value: 'abc1234' } })
+  fireEvent.keyDown(field, { key: 'Enter' })
+  expect(read).toHaveBeenCalledTimes(2)
+  fireEvent.click(screen.getByTestId('workspace-review-source'))
+  fireEvent.click(screen.getByRole('menuitem', { name: 'Staged' }))
+  await act(async () => finish({ ...status, source: { kind: 'commit', commit: 'abc1234fff' } }))
+  expect(read.mock.calls[1]![2]?.signal?.aborted).toBe(true)
+  expect(screen.getByTestId('workspace-review-source')).toHaveTextContent('Staged')
+  expect(screen.queryByRole('textbox', { name: 'Commit reference' })).toBeNull()
+  expect(useWorkspaceReviewStore.getState().getEntry(pairedId, { kind: 'commit', commit: 'abc1234' }).status).toBeNull()
 })
 
 function review(session: string, kind: 'git' | 'turn') {

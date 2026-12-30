@@ -115,6 +115,125 @@ describe('verified runtime ownership', () => {
     expect(localStorage.getItem('agentmates-session-runtime')).toBe(original)
   })
 
+  it('binds early imports to the device preference mirror only after phone startup', async () => {
+    vi.stubEnv('MODE', 'phone-workspace')
+    const runtimeKey = 'agentmates-session-runtime'
+    const shared = localStorage
+    const original = JSON.stringify({ same: other })
+    shared.setItem(runtimeKey, original)
+    const sent: Array<{ type: string; key?: string; value?: string }> = []
+    vi.stubGlobal('AgentMates', { postMessage: (data: string) => sent.push(JSON.parse(data)) })
+    const { initializeDesktopServerUrl } = await import('../lib/desktopRuntime')
+    const { useSessionRuntimeStore: runtime, setSessionRuntimeOwner } = await import('./sessionRuntimeStore')
+    const phone = await import('../lib/phoneWorkspace')
+    const saved = { ...model, extension: 42 }
+    try {
+      setSessionRuntimeOwner('phone')
+      expect(runtime.getState().selections).toEqual({})
+      const starting = phone.initializePhoneWorkspace()
+      window.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({
+        type: 'welcome', name: 'Device',
+        composer: JSON.stringify({ input: 'keep', origin: '/A', workDir: '/B', team: false }),
+        preferences: { [runtimeKey]: JSON.stringify({ __draft__: saved, same: model }) },
+      }) }))
+      await starting
+      sessionStorage.clear()
+      vi.stubGlobal('__AGENTMATES_MEMORY_STORAGE__', ['localStorage', 'sessionStorage'])
+      vi.stubGlobal('localStorage', phone.getPhoneWorkspace()!.preferenceStorage(sessionStorage))
+      await initializeDesktopServerUrl()
+      expect(runtime.getState().selections).toEqual({ '__draft__:/A': saved, same: model })
+      runtime.getState().setSelection('__draft__:/B', other)
+      const pending = runtime.getState().selections['__draft__:/B']
+      const stale = runtime.getState().selections
+      setSessionRuntimeOwner('phone')
+      expect(runtime.getState().selections['__draft__:/B']).toBe(pending)
+      runtime.getState().syncFromSessions([{ id: 'late', runtimeProviderId: null, runtimeModelId: 'old' } as SessionListItem], stale)
+      expect(runtime.getState().selections.late).toBeUndefined()
+      runtime.getState().moveSelection('__draft__:/A', 'created')
+      const last = sent.filter(message => message.type === 'preference' && message.key === runtimeKey).at(-1)
+      expect(JSON.parse(last!.value!)).toEqual({ created: saved, '__draft__:/B': other, same: model })
+      expect(shared.getItem(runtimeKey)).toBe(original)
+    } finally {
+      window.dispatchEvent(new Event('pagehide'))
+      sessionStorage.clear()
+    }
+  })
+
+  it('reloads project choices for a replacement phone and ignores writes and list responses from the old host', async () => {
+    vi.stubEnv('MODE', 'phone-workspace')
+    vi.stubGlobal('__AGENTMATES_MEMORY_STORAGE__', ['localStorage'])
+    const phone = await import('../lib/phoneWorkspace')
+    const original = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    const replacement = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    original.connected = replacement.connected = true
+    const current = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(original)
+    try {
+      const { useSessionRuntimeStore: runtime, draftRuntimeKey, setSessionRuntimeOwner } = await import('./sessionRuntimeStore')
+      const project = draftRuntimeKey('/work')
+      setSessionRuntimeOwner('phone')
+      runtime.getState().setSelection(project, model)
+      const previous = runtime.getState().selections
+      const next = JSON.stringify({ [project]: other })
+      current.mockReturnValue(replacement)
+      localStorage.setItem('agentmates-session-runtime', next)
+      runtime.getState().clearSelection(project)
+      expect(localStorage.getItem('agentmates-session-runtime')).toBe(next)
+      setSessionRuntimeOwner('phone')
+      runtime.getState().syncFromSessions([{ id: 'late', runtimeProviderId: null, runtimeModelId: 'old' } as SessionListItem], previous)
+      expect(runtime.getState().selections).toEqual({ [project]: other })
+      expect(localStorage.getItem('agentmates-session-runtime')).toBe(next)
+    } finally {
+      current.mockRestore()
+    }
+  })
+
+  it('migrates a legacy choice once by draft origin and keeps existing projects and future data intact', async () => {
+    vi.stubEnv('MODE', 'phone-workspace')
+    vi.stubGlobal('__AGENTMATES_MEMORY_STORAGE__', ['localStorage'])
+    const runtimeKey = 'agentmates-session-runtime'
+    const phone = await import('../lib/phoneWorkspace')
+    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    workspace.connected = true
+    workspace.newDraft = { origin: 'D:/MyProject/', workDir: 'D:/other', input: 'keep me', attachments: [], team: false }
+    const current = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    const saved = { ...model, effortLevel: 'high', extension: { keep: true } }
+    try {
+      localStorage.setItem(runtimeKey, JSON.stringify({ __draft__: saved }))
+      const { useSessionRuntimeStore: runtime, draftRuntimeKey, isDraftRuntimeKey, isPendingRuntime, setSessionRuntimeOwner } =
+        await import('./sessionRuntimeStore')
+      setSessionRuntimeOwner('phone')
+      const project = draftRuntimeKey('d:/myproject')
+      expect(draftRuntimeKey('')).not.toBe(draftRuntimeKey('/'))
+      expect(draftRuntimeKey('/Repo')).not.toBe(draftRuntimeKey('/repo'))
+      expect(isDraftRuntimeKey(project)).toBe(true)
+      expect(isDraftRuntimeKey(draftRuntimeKey())).toBe(true)
+      expect(isDraftRuntimeKey('__draft__other')).toBe(false)
+      expect(runtime.getState().selections).toEqual({ [project]: saved })
+      expect(JSON.parse(localStorage.getItem(runtimeKey)!)).toEqual({ [project]: saved })
+      setSessionRuntimeOwner('disconnected')
+      setSessionRuntimeOwner('phone')
+      runtime.getState().moveSelection(project, 'new-session')
+      expect(isPendingRuntime(runtime.getState().selections['new-session'])).toBe(true)
+      expect(JSON.parse(localStorage.getItem(runtimeKey)!)).toEqual({ 'new-session': saved })
+
+      setSessionRuntimeOwner('disconnected')
+      const existing = JSON.stringify({ __draft__: saved, [project]: other })
+      localStorage.setItem(runtimeKey, existing)
+      setSessionRuntimeOwner('phone')
+      expect(runtime.getState().selections[project]).toEqual(other)
+      expect(localStorage.getItem(runtimeKey)).toBe(existing)
+
+      setSessionRuntimeOwner('disconnected')
+      const future = JSON.stringify({ version: 99, __draft__: saved })
+      localStorage.setItem(runtimeKey, future)
+      setSessionRuntimeOwner('phone')
+      runtime.getState().setSelection(project, model)
+      expect(localStorage.getItem(runtimeKey)).toBe(future)
+    } finally {
+      current.mockRestore()
+    }
+  })
+
   it('updates only owned keys and protects string versions, future schemas and saved draft extensions', async () => {
     const { saveAndVerifyH5Connection: connect } = await import('../lib/desktopRuntime')
     const { useSessionRuntimeStore: runtime } = await import('./sessionRuntimeStore')

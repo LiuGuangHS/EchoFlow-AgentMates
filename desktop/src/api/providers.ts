@@ -19,20 +19,36 @@ import type {
 } from '../types/provider'
 import { LEGACY_PERSISTED_TAGS } from '../../../src/shared/brandCompatibility'
 
-type ProvidersResponse = { providers: SavedProvider[]; activeId: string | null }
-type ProvidersListResponse = ProvidersResponse & {
+export type {
+  SavedProvider as ProviderRecord,
+  CreateProviderInput as ProviderCreateInput,
+  UpdateProviderInput as ProviderEditInput,
+}
+
+type ProvidersListResponse = {
+  providers: SavedProvider[]
+  activeId: string | null
   providerOrder?: string[]
+  selectModelOnActivation?: boolean
   /** Saved alias mapping of the built-in DeepSeek account provider. */
   deepSeekAccountModels?: ModelMapping
 }
 type ProvidersReorderResponse = { providers: SavedProvider[]; providerOrder?: string[] }
-type ProviderResponse = { provider: SavedProvider }
+type ModelSelectionReceipt = { modelSelectionCommitted?: boolean; committedModelId?: string }
+type ProviderResponse = { provider: SavedProvider } & ModelSelectionReceipt
+type ActivationResponse = { ok: true } & ModelSelectionReceipt
 type TestResultResponse = { result: ProviderTestResult }
 type OfficialProviderModelsResponse = { models: ModelMapping }
 type AuthStatusResponse = {
   hasAuth: boolean
   source: 'agentmates-provider' | typeof LEGACY_PERSISTED_TAGS.providerSource | 'claude-oauth' | 'openai-oauth' | 'grok-oauth' | 'deepseek-oauth' | 'echoflowsihub-app-oauth' | 'echoflow-main-free' | 'original-settings' | 'env' | 'none'
   activeProvider?: string
+}
+
+function activate(path: string, selectModelId?: string) {
+  return selectModelId === undefined
+    ? api.post<ActivationResponse>(path)
+    : api.post<ActivationResponse>(path, { selectModelId })
 }
 
 export const providersApi = {
@@ -58,11 +74,17 @@ export const providersApi = {
     return api.put<{ ok: true }>('/api/providers/settings', settings)
   },
 
-  create(input: CreateProviderInput) {
+  create({ settingsChanges, ...input }: CreateProviderInput & { activateOnSave?: boolean }) {
+    if (settingsChanges?.length) {
+      return api.post<ProviderResponse>('/api/providers/settings', { input, changes: settingsChanges })
+    }
     return api.post<ProviderResponse>('/api/providers', input)
   },
 
-  update(id: string, input: UpdateProviderInput) {
+  update(id: string, { settingsChanges, ...input }: UpdateProviderInput & { activateOnSave?: boolean }) {
+    if (settingsChanges?.length) {
+      return api.post<ProviderResponse>('/api/providers/settings', { id, input, changes: settingsChanges })
+    }
     return api.put<ProviderResponse>(`/api/providers/${id}`, input)
   },
 
@@ -70,12 +92,12 @@ export const providersApi = {
     return api.delete<{ ok: true }>(`/api/providers/${id}`)
   },
 
-  activate(id: string) {
-    return api.post<{ ok: true }>(`/api/providers/${id}/activate`)
+  activate(id: string, selectModelId?: string) {
+    return activate(`/api/providers/${id}/activate`, selectModelId)
   },
 
-  activateOfficial() {
-    return api.post<{ ok: true }>('/api/providers/official')
+  activateOfficial(selectModelId?: string) {
+    return activate('/api/providers/official', selectModelId)
   },
 
   quota(id: QuotaProviderId, refresh = false, signal?: AbortSignal) {

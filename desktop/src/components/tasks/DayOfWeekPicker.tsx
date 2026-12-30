@@ -1,3 +1,4 @@
+import { useId } from 'react'
 import { useTranslation } from '../../i18n'
 
 type Props = {
@@ -21,6 +22,7 @@ const DAY_KEYS = [
 
 export function DayOfWeekPicker({ selected, onChange, touch }: Props) {
   const t = useTranslation()
+  const errorId = useId()
 
   const toggle = (day: number) => {
     if (selected.includes(day)) {
@@ -36,6 +38,7 @@ export function DayOfWeekPicker({ selected, onChange, touch }: Props) {
     <div
       role="group"
       aria-label={t('newTask.specificDays')}
+      aria-describedby={selected.length ? undefined : errorId}
       className={touch ? 'grid w-fit grid-cols-4 gap-1 min-[352px]:flex min-[352px]:flex-wrap min-[352px]:gap-0.5' : 'flex flex-wrap gap-1.5'}
     >
       {DAY_ORDER.map((day) => {
@@ -65,6 +68,11 @@ export function DayOfWeekPicker({ selected, onChange, touch }: Props) {
           </button>
         )
       })}
+      {selected.length === 0 && (
+        <p id={errorId} role="alert" className="col-span-full w-full rounded-[var(--radius-sm)] bg-[var(--color-error-container)] px-2 py-1 text-[13px] text-[var(--color-on-error-container)]">
+          {t('newTask.dayRequired')}
+        </p>
+      )}
     </div>
   )
 }

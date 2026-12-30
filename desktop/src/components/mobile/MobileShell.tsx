@@ -7,7 +7,7 @@ import { formatRelativeTime } from '../../lib/formatRelativeTime'
 import { resolveProjectDisplayName } from '../../stores/projectDisplayNameStore'
 import { useChatStore } from '../../stores/chatStore'
 import { useSessionStore } from '../../stores/sessionStore'
-import { useTabStore } from '../../stores/tabStore'
+import { getTabLifetime, useTabStore, type TabLifetime } from '../../stores/tabStore'
 import { EmptySession } from '../../pages/EmptySession'
 import { ContentRouter } from '../layout/ContentRouter'
 import { getSessionWorkspaceLabel } from '../layout/sidebarTaskGroups'
@@ -55,6 +55,11 @@ export function MobileShell({ layout, preferencesRequest }: Props) {
   const activeTabId = useTabStore((state) => state.activeTabId)
   const route = resolveMobileRoute(tabs, activeTabId)
   const activeTab = tabs.find((tab) => tab.sessionId === activeTabId)
+  // ContentRouter keeps the lead chat mounted. The workbench has its own Back button.
+  const workbench = activeTab?.type === 'team' && activeTab.sourceSessionId === activeTab.teamLeadSessionId &&
+    tabs.some(tab => tab.type === 'session' && tab.sessionId === activeTab.sourceSessionId)
+    ? activeTab : undefined
+  const memberOrigin = useRef<TabLifetime | undefined>(undefined)
   const [newTask, setNewTask] = useState<NewTaskRequest | null>(null)
   const [settingsDetail, setSettingsDetail] = useState<MobileSettingsDetail | null>(null)
   const dialog = useMobileDialog(true)
@@ -62,9 +67,15 @@ export function MobileShell({ layout, preferencesRequest }: Props) {
   const goUp = useCallback(() => {
     if (sheetOpen) setNewTask(null)
     else if (route.kind === 'settings' && settingsDetail) settingsDetail.onBack()
-    else navigateMobileUp()
-  }, [route.kind, settingsDetail, sheetOpen])
-  const depth = mobileRouteDepth(route) + Number(sheetOpen) + Number(!!settingsDetail)
+    else if (workbench) useTabStore.getState().returnFromTeamWorkbench(workbench.sessionId)
+    else if (activeTab?.type === 'team-member' && activeTab.returnTabId && memberOrigin.current &&
+      getTabLifetime(activeTab.returnTabId) === memberOrigin.current &&
+      tabs.some(tab => tab.type === 'team' && tab.sessionId === activeTab.returnTabId &&
+        tab.teamLeadSessionId === activeTab.teamLeadSessionId)) {
+      useTabStore.getState().returnFromTeamMember(activeTab.sessionId)
+    } else navigateMobileUp()
+  }, [activeTab, route.kind, settingsDetail, sheetOpen, tabs, workbench])
+  const depth = (workbench ? 2 : mobileRouteDepth(route)) + Number(sheetOpen) + Number(!!settingsDetail)
   const goBack = useMobileHistoryGuard(depth, true, goUp, dialog)
 
   const nextNewTaskId = useRef(0)
@@ -83,12 +94,12 @@ export function MobileShell({ layout, preferencesRequest }: Props) {
     sheetTabIdRef.current = activeTabId
   }, [activeTabId, layout])
 
-  // A desktop-only tab (terminal, scheduled tasks, the team canvas…) restored
-  // from storage or opened by a link has no page here: show home instead of a
-  // blank frame. The tab itself is kept for when the desktop opens it.
   useEffect(() => {
-    if (activeTab && !isMobileRoutableTab(activeTab)) goMobileHome()
-  }, [activeTab])
+    // Direct opens from chat also get a default workbench id. Only return to
+    // the workbench actually shown, even when its replacement reuses that id.
+    if (activeTab?.type !== 'team-member') memberOrigin.current = workbench && getTabLifetime(workbench.sessionId)
+    if (activeTab && !workbench && !isMobileRoutableTab(activeTab)) goMobileHome()
+  }, [activeTab, workbench])
 
   const showBack = route.kind !== 'home' && (layout === 'phone' || route.kind !== 'session')
 
@@ -105,7 +116,7 @@ export function MobileShell({ layout, preferencesRequest }: Props) {
         >
           <MobileSessionBrowser
             variant="pane"
-            selectedSessionId={route.kind === 'session' ? route.tabId : null}
+            selectedSessionId={route.kind === 'session' ? route.tabId : workbench?.teamLeadSessionId ?? null}
             preferencesRequest={preferencesRequest}
             onNewTask={startNewTask}
           />

@@ -2,10 +2,11 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import '@testing-library/jest-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { settingsApi } from '@/api/settings'
+import * as phone from '@/lib/phoneWorkspace'
 import { useOpenTargetStore } from '@/stores/openTargetStore'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { useUIStore } from '@/stores/uiStore'
-import { AgentAutomationSettings } from './AgentAutomationSettings'
+import { AgentAutomationSettings, type PhoneAutomation } from './AgentAutomationSettings'
 
 describe('Agent automation automatic answers', () => {
   beforeEach(() => {
@@ -27,6 +28,33 @@ describe('Agent automation automatic answers', () => {
     vi.restoreAllMocks()
     useSettingsStore.setState(useSettingsStore.getInitialState(), true)
     useOpenTargetStore.setState(useOpenTargetStore.getInitialState(), true)
+  })
+
+  it('confirms local phone changes before saving the team and dream settings', async () => {
+    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    workspace.projectRoot = '/app/project'
+    vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    useSettingsStore.setState({ agentTeamsEnabled: false, autoDreamEnabled: false })
+    render(<AgentAutomationSettings inline />)
+    fireEvent.click(screen.getByRole('switch', { name: '启用 智能体团队' }))
+    expect(settingsApi.updateUser).not.toHaveBeenCalled()
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '仍要开启' })) })
+    fireEvent.click(screen.getByRole('switch', { name: '启用自动做梦' }))
+    expect(settingsApi.updateUser).toHaveBeenCalledExactlyOnceWith({ agentTeamsEnabled: true })
+    const confirm = within(screen.getByRole('dialog')).getByRole('button', { name: '启用自动做梦' })
+    await act(async () => { fireEvent.click(confirm) })
+    expect(settingsApi.updateUser).toHaveBeenLastCalledWith({ autoDreamEnabled: true })
+  })
+
+  it('shows only reported team and dream values on a paired phone', () => {
+    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    const invalid = { agentTeamsEnabled: false, autoDreamEnabled: 'true' } as unknown as PhoneAutomation
+    render(<AgentAutomationSettings inline phoneAutomation={invalid} />)
+    expect(screen.getByRole('status', { name: '智能体团队' })).toHaveTextContent('已禁用只读')
+    expect(screen.queryByRole('status', { name: '自动做梦' })).toBeNull()
+    expect(screen.queryByRole('switch', { name: /智能体团队|自动做梦/ })).toBeNull()
+    expect(settingsApi.updateUser).not.toHaveBeenCalled()
   })
 
   it('requires the same cost confirmation when enabling teams from runtime', async () => {

@@ -3,12 +3,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import '@testing-library/jest-dom'
 import { InstalledSkills } from '@/pages/InstalledSkills'
 import { useSkillStore } from '@/stores/skillStore'
+import { useMarketStore } from '@/stores/marketStore'
 import { useSessionStore } from '@/stores/sessionStore'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { useUIStore } from '@/stores/uiStore'
 import { api, ApiError } from '@/api/client'
+import { endConnection } from '@/api/connectionLifetime'
 import { marketApi } from '@/api/market'
 import * as clipboard from '@/lib/clipboard'
+import * as desktopRuntime from '@/lib/desktopRuntime'
 import type { SkillDetail } from '@/types/skill'
 
 vi.mock('@/components/markdown/MarkdownRenderer', () => ({ MarkdownRenderer: () => <div /> }))
@@ -74,6 +77,42 @@ describe('InstalledSkills', () => {
     expect(useSkillStore.getState().isDetailLoading).toBe(false)
   })
 
+  it.each(['', '/fixture/project'])('skill connection lifetime reloads the same cwd "%s" and replaces a pending detail', async cwd => {
+    vi.spyOn(desktopRuntime, 'isDesktopRuntime').mockReturnValue(true)
+    if (cwd) useSessionStore.setState({ activeSessionId: 'a', sessions: [{ id: 'a', workDir: cwd } as never] })
+    useSkillStore.setState(useSkillStore.getInitialState())
+    const first = { ...detail.meta, displayName: 'First host' }
+    const second = { ...detail.meta, displayName: 'Second host' }
+    const last = { ...detail.meta, displayName: 'Current host' }
+    let complete!: () => void
+    const pending = new Promise(resolve => {
+      complete = () => resolve({ detail: { ...detail, meta: second } })
+    })
+    const get = vi.spyOn(api, 'get').mockResolvedValue({ skills: [] })
+      .mockResolvedValueOnce({ skills: [first] })
+      .mockResolvedValueOnce({ skills: [second] })
+      .mockReturnValueOnce(pending)
+      .mockResolvedValueOnce({ skills: [last] })
+      .mockResolvedValueOnce({ detail: { ...detail, meta: last } })
+    render(<InstalledSkills />)
+    expect(await screen.findByText('First host')).toBeInTheDocument()
+    await act(async () => endConnection())
+    const path = cwd ? '/api/skills?cwd=' + encodeURIComponent(cwd) : '/api/skills'
+    expect(get.mock.calls.map(([url]) => url)).toEqual([path, path])
+    expect(get.mock.calls[0]?.[1]?.signal?.aborted).toBe(true)
+    expect(screen.queryByText('First host')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: /Second host/ }))
+    await act(async () => endConnection())
+    await act(async () => complete())
+    expect(get.mock.calls[2]?.[1]?.signal?.aborted).toBe(true)
+    expect(get.mock.calls[3]?.[0]).toBe(path)
+    expect(screen.queryByText('Second host')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: /Current host/ }))
+    expect(await screen.findByRole('heading', { name: 'Current host' })).toBeInTheDocument()
+    expect(useSkillStore.getState().selectedSkillContext).toBe(cwd)
+    expect(get.mock.calls[4]?.[1]?.signal?.aborted).toBe(false)
+  })
+
   it('uninstalls a market skill through the existing confirmation flow and refreshes its project', async () => {
     useSessionStore.setState({ activeSessionId: 'a', sessions: [{ id: 'a', workDir: '/fixture/project' } as never] })
     render(<InstalledSkills />)
@@ -108,6 +147,44 @@ describe('InstalledSkills', () => {
   const legacy = { id: 'clawhub:example', slug: 'example', source: 'clawhub', installedAt: '2026-09-14' }
   const alice = { ...detail, marketMeta: { ...legacy, owner: 'alice' }, localUninstall: confirmation }
   const bob = { ...detail, marketMeta: { ...legacy, owner: 'bob' }, localUninstall: { ...confirmation, instanceId: 'b'.repeat(64) } }
+
+  it('skill connection lifetime revokes a local confirmation when the same path changes host', () => {
+    render(<InstalledSkills />)
+    selectSkill(alice)
+    fireEvent.click(screen.getByTestId('local-skill-uninstall-button'))
+    expect(screen.getByRole('dialog')).toHaveTextContent(detail.skillRoot)
+    act(() => endConnection())
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(api.post).not.toHaveBeenCalled()
+  })
+
+  it('skill connection lifetime discards a late local uninstall after a host round trip', async ({ onTestFinished }) => {
+    const previous = useMarketStore.getState()
+    onTestFinished(() => useMarketStore.setState(previous))
+    let finish!: () => void
+    vi.mocked(api.post).mockReturnValueOnce(new Promise(resolve => {
+      finish = () => resolve({ ok: true, removedPath: detail.skillRoot })
+    }))
+    render(<InstalledSkills />)
+    selectSkill(alice)
+    fireEvent.click(screen.getByTestId('local-skill-uninstall-button'))
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Uninstall' }))
+    const signal = vi.mocked(api.post).mock.calls[0]?.[2]?.signal
+    act(() => {
+      endConnection()
+      endConnection()
+    })
+    const installedInfo = { owner: 'alice', dirName: 'example', version: '2' }
+    useMarketStore.setState({ items: [{
+      id: legacy.id, source: 'clawhub', slug: 'example', author: { handle: 'alice' }, name: 'Example', summary: '',
+      tags: [], stats: { downloads: 1 }, securityStatus: 'benign', installState: 'installed', installedInfo,
+    }] })
+    await act(async () => { finish() })
+    expect(signal?.aborted).toBe(true)
+    expect(useMarketStore.getState().items[0]?.installedInfo).toEqual(installedInfo)
+    expect(useUIStore.getState().addToast).not.toHaveBeenCalled()
+    expect(api.post).toHaveBeenCalledTimes(1)
+  })
 
   it('requires a local directory confirmation for a legacy ClawHub install without guessing an owner', async () => {
     render(<InstalledSkills />)

@@ -15,22 +15,25 @@ vi.mock('../api/agents', () => ({
   },
 }))
 
-vi.mock('../stores/providerStore', () => ({
-  useProviderStore: () => ({
-    providers: [],
-    activeId: null,
-    presets: [],
-    isLoading: false,
-    fetchProviders: vi.fn().mockResolvedValue(undefined),
-    deleteProvider: vi.fn(),
-    activateProvider: vi.fn(),
-    activateOfficial: vi.fn(),
-    testProvider: vi.fn(),
-    createProvider: vi.fn(),
-    updateProvider: vi.fn(),
-    testConfig: vi.fn(),
-  }),
-}))
+vi.mock('../stores/providerStore', async () => {
+  const { create } = await import('zustand')
+  return {
+    useProviderStore: create(() => ({
+      providers: [],
+      activeId: null,
+      presets: [],
+      isLoading: false,
+      fetchProviders: vi.fn().mockResolvedValue(undefined),
+      deleteProvider: vi.fn(),
+      activateProvider: vi.fn(),
+      activateOfficial: vi.fn(),
+      testProvider: vi.fn(),
+      createProvider: vi.fn(),
+      updateProvider: vi.fn(),
+      testConfig: vi.fn(),
+    })),
+  }
+})
 
 vi.mock('../pages/AdapterSettings', () => ({
   AdapterSettings: () => <div>Adapter Settings Mock</div>,

@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ChangeEvent, type DragEvent, type RefObject } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type DragEvent, type RefObject } from 'react'
 import { getDesktopHost } from '../../lib/desktopHost'
-import { useComposerAttachmentPicker } from './useComposerAttachmentPicker'
+import { useComposerAttachmentPicker, type ComposerAttachmentPickerOptions } from './useComposerAttachmentPicker'
 import {
   dataTransferHasFiles,
   dataTransferToComposerAttachments,
@@ -59,15 +59,9 @@ export function useComposerFileDrop({
 
   useLayoutEffect(() => {
     disabledRef.current = disabled
-  }, [disabled])
-
-  useLayoutEffect(() => {
     onAttachmentsRef.current = onAttachments
-  }, [onAttachments])
-
-  useEffect(() => {
     onErrorRef.current = onError
-  }, [onError])
+  }, [disabled, onAttachments, onError])
 
   useEffect(() => {
     const host = getDesktopHost()
@@ -108,7 +102,7 @@ export function useComposerFileDrop({
         unlisten = nextUnlisten
       })
       .catch((error) => {
-        onErrorRef.current?.(error)
+        if (!disposed) onErrorRef.current?.(error)
       })
 
     return () => {
@@ -169,61 +163,27 @@ export function useComposerFileDrop({
   }
 }
 
-type ComposerFilesOptions = {
-  owner: string | number | null | undefined
-  project?: string
+type ComposerFilesOptions = ComposerAttachmentPickerOptions & {
   panelRef: RefObject<HTMLElement | null>
-  disabled: boolean
   setAttachments: (update: (previous: ComposerAttachment[]) => ComposerAttachment[]) => void
 }
 
-/** A picker belongs to the draft that opened it, even before the first file is read. */
-export function useComposerFiles({ owner, project, panelRef, disabled, setAttachments }: ComposerFilesOptions) {
-  const generation = useRef(0)
-  const fileInputRef = useRef<HTMLInputElement>(null)
-  const picker = useRef<number | null>(null)
-  const [pickerKey, setPickerKey] = useState(0)
+/** Picker, drop and paste share the originating draft's lifetime. */
+export function useComposerFiles({ panelRef, setAttachments, ...options }: ComposerFilesOptions) {
   const append = useCallback((files: ComposerAttachment[]) => {
-    if (files.length) setAttachments(previous => [...previous, ...files])
+    setAttachments(previous => [...previous, ...files])
   }, [setAttachments])
-  const { openPicker, readFiles, cancelPicker } = useComposerAttachmentPicker({
-    enabled: !disabled,
-    onChooseFiles: () => {
-      picker.current = generation.current
-      fileInputRef.current?.click()
-    },
-    onAttachments: append,
+  const picker = useComposerAttachmentPicker(options, append)
+  const drop = useComposerFileDrop({
+    panelRef, disabled: options.disabled, onFiles: picker.readFiles, onAttachments: append,
+    onError: error => console.warn('[attachments] Failed to read dropped files', error),
   })
-  const invalidateFiles = useCallback(() => {
-    cancelPicker()
-    generation.current++
-    if (picker.current !== null) {
-      // A late change from a superseded chooser must not claim a newly opened one.
-      picker.current = null
-      setPickerKey(generation.current)
-    }
-  }, [cancelPicker])
-
-  useLayoutEffect(invalidateFiles, [invalidateFiles, owner, project])
 
   // A document replacement may project to the same text. Appending to the
   // current prompt, including typing after an attachment-only start, is safe.
   function onTextEdit(previous: string, next: string) {
-    if (previous && (previous === next || !next.startsWith(previous))) invalidateFiles()
+    if (previous && (previous === next || !next.startsWith(previous))) picker.invalidateFiles()
   }
 
-  const drop = useComposerFileDrop({
-    panelRef, disabled, onFiles: readFiles, onAttachments: append,
-    onError: error => console.warn('[attachments] Failed to read dropped files', error),
-  })
-
-  function handleFileSelect(event: ChangeEvent<HTMLInputElement>) {
-    const input = event.currentTarget
-    const started = picker.current
-    picker.current = null
-    if (input.files && !disabled && (started === null || started === generation.current)) readFiles(input.files)
-    input.value = ''
-  }
-
-  return { ...drop, fileInputRef, pickerKey, handleFileSelect, openPicker, readFiles, invalidateFiles, onTextEdit }
+  return { ...drop, ...picker, onTextEdit }
 }

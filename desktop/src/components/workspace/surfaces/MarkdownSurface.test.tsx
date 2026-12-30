@@ -28,6 +28,14 @@ describe('MarkdownSurface', () => {
     useSettingsStore.setState({ locale: 'en' })
   })
 
+  it('marks only the rendered document as selectable for phone selection handles', () => {
+    const { container } = renderSurface({ value: '# Title\n\nA paragraph' })
+    const documentBody = screen.getByText('A paragraph').closest('[data-workspace-markdown]')
+    expect(documentBody).toHaveClass('select-text')
+    expect(documentBody).toContainElement(screen.getByText('Title'))
+    expect(container.querySelector('[data-workspace-scroll-surface]')).not.toBe(documentBody)
+  })
+
   it.each(['docs/guide.md', '/work/docs/guide.md', 'D:\\work\\docs\\guide.md'])('resolves sibling links once, with their line and workspace boundary from %s', path => {
     openLink.mockClear()
     const workDir = path.startsWith('D:') ? 'D:\\work' : '/work'

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react'
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import {
   ArrowLeft,
   Bot,
@@ -11,7 +11,7 @@ import {
   type LucideIcon,
 } from 'lucide-react'
 import { usePluginStore } from '../../stores/pluginStore'
-import { useSessionStore } from '../../stores/sessionStore'
+import { useExtensionWorkspace } from '@/components/skills/useExtensionWorkspace'
 import { useTranslation } from '../../i18n'
 import { useUIStore } from '../../stores/uiStore'
 import { Badge } from '@/components/ui/Badge'
@@ -25,15 +25,17 @@ import { SETTINGS_TAB_ID, useTabStore } from '../../stores/tabStore'
 import { useSkillStore } from '../../stores/skillStore'
 import { useAgentStore } from '../../stores/agentStore'
 import { useMcpStore } from '../../stores/mcpStore'
+import { connectionSignal } from '@/api/connectionLifetime'
+import { cx } from '@/lib/cx'
+import { canMutatePlugin, PluginStatus } from '@/components/plugins/PluginStatus'
 
-const CAPABILITY_ORDER: PluginCapabilityKey[] = [
-  'lspServers',
-]
+type PluginLink = { tab: 'skills' | 'agents'; name: string; error?: string }
 
 export function PluginDetail() {
   const {
     selectedPlugin,
     selectedPluginContext,
+    plugins,
     isDetailLoading,
     isApplying,
     clearSelection,
@@ -43,8 +45,7 @@ export function PluginDetail() {
     uninstallPlugin,
     reloadPlugins,
   } = usePluginStore()
-  const sessions = useSessionStore((s) => s.sessions)
-  const activeSessionId = useSessionStore((s) => s.activeSessionId)
+  const { cwd: currentWorkDir, activeSessionId, readOnly, available } = useExtensionWorkspace()
   const addToast = useUIStore((s) => s.addToast)
   const fetchSkillDetail = useSkillStore((s) => s.fetchSkillDetail)
   const fetchAgents = useAgentStore((s) => s.fetchAgents)
@@ -54,22 +55,32 @@ export function PluginDetail() {
   const t = useTranslation()
   const [actionKey, setActionKey] = useState<string | null>(null)
   const [showUninstallDialog, setShowUninstallDialog] = useState(false)
+  const [link, setLink] = useState<PluginLink | null>(null)
+  const pendingLink = useRef<PluginLink | null>(null)
 
-  const activeSession = sessions.find((session) => session.id === activeSessionId)
-  const currentWorkDir = activeSession?.workDir || undefined
-  const stale = selectedPluginContext != null && selectedPluginContext !== (currentWorkDir ?? '')
+  const stale = !available || (
+    (readOnly || selectedPluginContext != null) && selectedPluginContext !== (currentWorkDir ?? '')
+  )
   useEffect(() => {
     if (stale) clearSelection()
   }, [clearSelection, stale])
 
-  const otherCapabilityItems = useMemo(
-    () =>
-      CAPABILITY_ORDER.map((key) => ({
-        key,
-        items: selectedPlugin?.capabilities[key] ?? [],
-      })),
-    [selectedPlugin],
-  )
+  const canLinkOnPhone = readOnly && !stale && selectedPlugin?.enabled &&
+    !selectedPlugin.isBuiltin && selectedPlugin.scope !== 'builtin' &&
+    !plugins.some(other => other.enabled && other.name === selectedPlugin.name && other.id !== selectedPlugin.id)
+
+  // A manifest entry may stop identifying a unique target while its details load.
+  useEffect(() => {
+    setLink(null)
+    return () => {
+      const pending = pendingLink.current
+      pendingLink.current = null
+      if (pending?.tab === 'skills') {
+        const state = useSkillStore.getState()
+        if (state.isDetailLoading && state.selectedSkillContext === currentWorkDir) state.clearSelection()
+      }
+    }
+  }, [canLinkOnPhone, currentWorkDir, selectedPlugin])
 
   if (stale) return null
   if (isDetailLoading) {
@@ -78,10 +89,14 @@ export function PluginDetail() {
 
   if (!selectedPlugin) return null
 
-  const canMutate = selectedPlugin.scope !== 'managed' && selectedPlugin.scope !== 'builtin'
+  const canMutate = !readOnly && canMutatePlugin(selectedPlugin)
   const canNavigateSharedCapabilities = selectedPlugin.enabled
+  const canOpenEntry = (name: string) => !readOnly || (canLinkOnPhone && name.startsWith(selectedPlugin.name + ':'))
+  const openingLink = !!link && !link.error
+  const disabledHint = !readOnly && !canNavigateSharedCapabilities ? t('settings.plugins.sharedNavigationDisabled') : undefined
 
   const runAction = async (key: string, fn: () => Promise<string>) => {
+    if (!canMutate) return
     setActionKey(key)
     try {
       const message = await fn()
@@ -110,6 +125,7 @@ export function PluginDetail() {
   }
 
   const handleReload = async () => {
+    if (readOnly) return
     setActionKey('reload')
     try {
       const summary = await reloadPlugins(currentWorkDir, activeSessionId || undefined)
@@ -131,12 +147,66 @@ export function PluginDetail() {
     }
   }
 
-  const openSettingsTab = (tab: 'agents' | 'mcp') => {
+  const openSettingsTab = (tab: 'skills' | 'agents' | 'mcp') => {
     useUIStore.getState().setPendingSettingsTab(tab)
-    useTabStore.getState().openTab(SETTINGS_TAB_ID, 'Settings', 'settings')
+    useTabStore.getState().openTab(SETTINGS_TAB_ID, t('sidebar.settings'), 'settings')
+  }
+
+  // On a phone, stay on the plugin until its entry resolves in this project.
+  const openPhoneLink = async (tab: PluginLink['tab'], name: string) => {
+    if (!readOnly || !canOpenEntry(name) || pendingLink.current) return
+    const owner = connectionSignal()
+    const request = { tab, name }
+    pendingLink.current = request
+    setLink(request)
+    const current = () => pendingLink.current === request && !owner.aborted
+    try {
+      if (tab === 'skills') {
+        useSkillStore.getState().clearSelection()
+        await fetchSkillDetail('plugin', name, currentWorkDir, 'plugins')
+        if (!current()) return
+        const state = useSkillStore.getState()
+        const meta = state.selectedSkill?.meta
+        if (state.error || state.isDetailLoading || state.selectedSkillContext !== currentWorkDir ||
+          meta?.source !== 'plugin' || meta.name !== name || meta.pluginName !== selectedPlugin.name) {
+          if (state.selectedSkillContext === currentWorkDir && !state.isDetailLoading) state.clearSelection()
+          setLink({ ...request, error: state.error || t('settings.skills.unavailable') })
+          return
+        }
+      } else {
+        await fetchAgents(currentWorkDir)
+        if (!current()) return
+        const state = useAgentStore.getState()
+        const matches = state.allAgents.filter(entry => entry.source === 'plugin' && entry.agentType === name)
+        const agent = matches.length === 1 ? matches[0] : undefined
+        if (state.error || state.isLoading || state.isContextStale || state.resolvedCwd !== currentWorkDir || !agent) {
+          setLink({ ...request, error: state.error || t('settings.skills.unavailable') })
+          return
+        }
+        selectAgent(agent, 'plugins')
+      }
+      setLink(null)
+      openSettingsTab(tab)
+    } finally {
+      if (pendingLink.current === request) pendingLink.current = null
+    }
+  }
+
+  const linkStatus = (tab: PluginLink['tab'], name: string) => {
+    if (link?.tab !== tab || link.name !== name) return null
+    if (!link.error) return <LoadingState size="sm" label={t('common.loading')} />
+    return (
+      <ErrorState
+        title={name}
+        detail={link.error}
+        onRetry={() => void openPhoneLink(tab, name)}
+        retryLabel={t('common.retry')}
+      />
+    )
   }
 
   const handleOpenSkill = async (skillName: string) => {
+    if (readOnly) return openPhoneLink('skills', skillName)
     if (!canNavigateSharedCapabilities) {
       addToast({
         type: 'warning',
@@ -144,8 +214,7 @@ export function PluginDetail() {
       })
       return
     }
-    useUIStore.getState().setPendingSettingsTab('skills')
-    useTabStore.getState().openTab(SETTINGS_TAB_ID, 'Settings', 'settings')
+    openSettingsTab('skills')
     await fetchSkillDetail('plugin', skillName, currentWorkDir, 'plugins')
 
     const { selectedSkill, error } = useSkillStore.getState()
@@ -155,6 +224,7 @@ export function PluginDetail() {
   }
 
   const handleOpenAgent = async (agentType: string) => {
+    if (readOnly) return openPhoneLink('agents', agentType)
     if (!canNavigateSharedCapabilities) {
       addToast({
         type: 'warning',
@@ -179,6 +249,7 @@ export function PluginDetail() {
   }
 
   const handleOpenMcpServer = async (serverName: string) => {
+    if (readOnly) return
     if (!canNavigateSharedCapabilities) {
       addToast({
         type: 'warning',
@@ -206,7 +277,7 @@ export function PluginDetail() {
   }
 
   return (
-    <div className="flex min-w-0 flex-col gap-6">
+    <div className={cx('flex min-w-0 flex-col gap-6', readOnly && '[overflow-wrap:anywhere] [&_button]:min-h-11')}>
       <div>
         <Button
           variant="ghost"
@@ -227,7 +298,7 @@ export function PluginDetail() {
             <h2 className="break-all text-[22px] font-semibold leading-[30px] text-[var(--color-text-primary)]">
               {selectedPlugin.name}
             </h2>
-            <StatusPill enabled={selectedPlugin.enabled} hasErrors={selectedPlugin.hasErrors} />
+            <PluginStatus plugin={selectedPlugin} />
           </div>
           <p className="mt-1.5 max-w-[72ch] text-[13px] leading-5 text-[var(--color-text-secondary)]">
             {selectedPlugin.description || t('settings.plugins.noDescription')}
@@ -249,7 +320,7 @@ export function PluginDetail() {
               </>
             )}
           </div>
-          {(selectedPlugin.projectPath || selectedPlugin.installPath) && (
+          {!readOnly && (selectedPlugin.projectPath || selectedPlugin.installPath) && (
             <div className="mt-1 flex flex-col gap-0.5 break-all font-mono text-[11px] leading-5 text-[var(--color-text-tertiary)]">
               {selectedPlugin.projectPath && (
                 <span>{t('settings.plugins.projectPath', { value: selectedPlugin.projectPath })}</span>
@@ -261,72 +332,76 @@ export function PluginDetail() {
           )}
         </div>
 
-        <div className="flex flex-wrap gap-2">
-          {canMutate && (
-            selectedPlugin.enabled ? (
+        {!readOnly && (
+          <>
+            <div className="flex flex-wrap gap-2">
+              {canMutate && (
+                selectedPlugin.enabled ? (
+                  <Button
+                    variant="secondary"
+                    size="base"
+                    loading={isApplying && actionKey === 'disable'}
+                    onClick={() => void runAction('disable', () => disablePlugin(selectedPlugin.id, selectedPlugin.scope, currentWorkDir, activeSessionId || undefined))}
+                  >
+                    {t('settings.plugins.disable')}
+                  </Button>
+                ) : (
+                  <Button
+                    size="base"
+                    loading={isApplying && actionKey === 'enable'}
+                    onClick={() => void runAction('enable', () => enablePlugin(selectedPlugin.id, selectedPlugin.scope, currentWorkDir, activeSessionId || undefined))}
+                  >
+                    {t('settings.plugins.enable')}
+                  </Button>
+                )
+              )}
+
+              {canMutate && (
+                <Button
+                  variant="secondary"
+                  size="base"
+                  loading={isApplying && actionKey === 'update'}
+                  onClick={() => void runAction('update', () => updatePlugin(selectedPlugin.id, selectedPlugin.scope, currentWorkDir, activeSessionId || undefined))}
+                >
+                  {t('settings.plugins.update')}
+                </Button>
+              )}
+
               <Button
                 variant="secondary"
                 size="base"
-                loading={isApplying && actionKey === 'disable'}
-                onClick={() => void runAction('disable', () => disablePlugin(selectedPlugin.id, selectedPlugin.scope, currentWorkDir, activeSessionId || undefined))}
+                loading={isApplying && actionKey === 'reload'}
+                onClick={() => void handleReload()}
               >
-                {t('settings.plugins.disable')}
+                {t('settings.plugins.apply')}
               </Button>
-            ) : (
-              <Button
-                size="base"
-                loading={isApplying && actionKey === 'enable'}
-                onClick={() => void runAction('enable', () => enablePlugin(selectedPlugin.id, selectedPlugin.scope, currentWorkDir, activeSessionId || undefined))}
-              >
-                {t('settings.plugins.enable')}
-              </Button>
-            )
-          )}
 
-          {canMutate && (
-            <Button
-              variant="secondary"
-              size="base"
-              loading={isApplying && actionKey === 'update'}
-              onClick={() => void runAction('update', () => updatePlugin(selectedPlugin.id, selectedPlugin.scope, currentWorkDir, activeSessionId || undefined))}
-            >
-              {t('settings.plugins.update')}
-            </Button>
-          )}
+              {canMutate && (
+                <Button
+                  variant="danger-ghost"
+                  size="base"
+                  loading={isApplying && actionKey === 'uninstall'}
+                  onClick={() => {
+                    setShowUninstallDialog(true)
+                  }}
+                >
+                  {t('settings.plugins.uninstall')}
+                </Button>
+              )}
+            </div>
 
-          <Button
-            variant="secondary"
-            size="base"
-            loading={isApplying && actionKey === 'reload'}
-            onClick={() => void handleReload()}
-          >
-            {t('settings.plugins.apply')}
-          </Button>
-
-          {canMutate && (
-            <Button
-              variant="danger-ghost"
-              size="base"
-              loading={isApplying && actionKey === 'uninstall'}
-              onClick={() => {
-                setShowUninstallDialog(true)
-              }}
-            >
-              {t('settings.plugins.uninstall')}
-            </Button>
-          )}
-        </div>
-
-        <div className="flex flex-col gap-1 text-xs text-[var(--color-text-tertiary)]">
-          {!canMutate && (
-            <p>
-              {selectedPlugin.scope === 'managed'
-                ? t('settings.plugins.managedHint')
-                : t('settings.plugins.builtinHint')}
-            </p>
-          )}
-          <p>{t('settings.plugins.applyHint')}</p>
-        </div>
+            <div className="flex flex-col gap-1 text-xs text-[var(--color-text-tertiary)]">
+              {!canMutate && (
+                <p>
+                  {selectedPlugin.scope === 'managed'
+                    ? t('settings.plugins.managedHint')
+                    : t('settings.plugins.builtinHint')}
+                </p>
+              )}
+              <p>{t('settings.plugins.applyHint')}</p>
+            </div>
+          </>
+        )}
       </header>
 
       <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
@@ -357,7 +432,7 @@ export function PluginDetail() {
           buys. `bg-[var(--color-error)]/6` in particular is the pattern Safari
           15 WebView cannot parse, so this panel had no tint on the desktop
           shell at all. */}
-      {selectedPlugin.errors.length > 0 && (
+      {!readOnly && selectedPlugin.errors.length > 0 && (
         <ErrorState
           size="lg"
           title={t('settings.plugins.errorsTitle')}
@@ -391,7 +466,7 @@ export function PluginDetail() {
           icon={Box}
           count={selectedPlugin.skillEntries.length}
           emptyLabel={t('settings.plugins.capabilityEmpty')}
-          hint={!canNavigateSharedCapabilities ? t('settings.plugins.sharedNavigationDisabled') : undefined}
+          hint={disabledHint}
         >
           {selectedPlugin.skillEntries.map((skill) => (
             <CapabilityEntry
@@ -399,14 +474,15 @@ export function PluginDetail() {
               name={skill.displayName || skill.name}
               badges={(
                 <>
-                  {skill.version && <Badge mono>v{skill.version}</Badge>}
+                  {skill.version && <Badge mono wrap className="max-w-full">v{skill.version}</Badge>}
                   <Badge variant="outline">{t('settings.skills.slashCommand')}</Badge>
                 </>
               )}
               command={skill.name}
               description={skill.description}
-              onClick={() => void handleOpenSkill(skill.name)}
-              disabled={!canNavigateSharedCapabilities}
+              onClick={canOpenEntry(skill.name) ? () => void handleOpenSkill(skill.name) : undefined}
+              disabled={!canNavigateSharedCapabilities || openingLink}
+              feedback={linkStatus('skills', skill.name)}
             />
           ))}
         </CapabilityPreviewSection>
@@ -416,16 +492,16 @@ export function PluginDetail() {
           icon={Network}
           count={selectedPlugin.mcpServerEntries.length}
           emptyLabel={t('settings.plugins.capabilityEmpty')}
-          hint={!canNavigateSharedCapabilities ? t('settings.plugins.sharedNavigationDisabled') : undefined}
+          hint={disabledHint}
         >
           {selectedPlugin.mcpServerEntries.map((server) => (
             <CapabilityEntry
               key={server.name}
               name={server.displayName || server.name}
               badges={<Badge mono>{server.transport}</Badge>}
-              description={server.summary}
+              description={readOnly ? undefined : server.summary}
               mono
-              onClick={() => void handleOpenMcpServer(server.name)}
+              onClick={readOnly ? undefined : () => void handleOpenMcpServer(server.name)}
               disabled={!canNavigateSharedCapabilities}
             />
           ))}
@@ -451,15 +527,16 @@ export function PluginDetail() {
           icon={Bot}
           count={selectedPlugin.agentEntries.length}
           emptyLabel={t('settings.plugins.capabilityEmpty')}
-          hint={!canNavigateSharedCapabilities ? t('settings.plugins.sharedNavigationDisabled') : undefined}
+          hint={disabledHint}
         >
           {selectedPlugin.agentEntries.map((agent) => (
             <CapabilityEntry
               key={agent.name}
               name={agent.displayName || agent.name}
               description={agent.description}
-              onClick={() => void handleOpenAgent(agent.name)}
-              disabled={!canNavigateSharedCapabilities}
+              onClick={canOpenEntry(agent.name) ? () => void handleOpenAgent(agent.name) : undefined}
+              disabled={!canNavigateSharedCapabilities || openingLink}
+              feedback={linkStatus('agents', agent.name)}
             />
           ))}
         </CapabilityPreviewSection>
@@ -474,59 +551,56 @@ export function PluginDetail() {
             <HookPreviewCard
               key={`${hook.event}:${hook.matcher || 'all'}:${index}`}
               event={hook.event}
-              matcher={hook.matcher}
-              actions={hook.actions}
+              matcher={readOnly ? undefined : hook.matcher}
+              actions={readOnly ? [] : hook.actions}
             />
           ))}
         </CapabilityPreviewSection>
 
-        {otherCapabilityItems.map(({ key, items }) => (
-          <Card key={key} radius="lg" surface="lowest" padding="none" className="overflow-hidden">
-            <div className="flex h-10 items-center justify-between gap-2 border-b border-[var(--color-border)] px-4">
-              <div className="text-[13px] font-medium text-[var(--color-text-primary)]">
-                {t(`settings.plugins.capabilityLabel.${key}`)}
-              </div>
-              <span className="font-mono text-[11px] tabular-nums text-[var(--color-text-tertiary)]">
-                {items.length}
-              </span>
-            </div>
-            <div className="px-4 py-3">
-              {items.length > 0 ? (
-                <div className="flex flex-wrap gap-1.5">
-                  {items.map((item) => (
-                    <Badge key={item} size="sm" wrap mono>
-                      {item}
-                    </Badge>
-                  ))}
-                </div>
-              ) : (
-                <div className="text-xs text-[var(--color-text-tertiary)]">
-                  {t('settings.plugins.capabilityEmpty')}
-                </div>
-              )}
-            </div>
-          </Card>
-        ))}
+        <PluginCapabilityList kind="lspServers" items={selectedPlugin.capabilities.lspServers ?? []} />
       </section>
 
-      <ConfirmDialog
-        open={showUninstallDialog}
-        onClose={() => {
-          if (isApplying && actionKey === 'uninstall') return
-          setShowUninstallDialog(false)
-        }}
-        onConfirm={async () => {
-          setShowUninstallDialog(false)
-          await runAction('uninstall', () => uninstallPlugin(selectedPlugin.id, selectedPlugin.scope, false, currentWorkDir, activeSessionId || undefined))
-        }}
-        title={t('settings.plugins.uninstall')}
-        body={t('settings.plugins.confirmUninstall', { name: selectedPlugin.name })}
-        confirmLabel={t('settings.plugins.uninstall')}
-        cancelLabel={t('common.cancel')}
-        confirmVariant="danger"
-        loading={isApplying && actionKey === 'uninstall'}
-      />
+      {canMutate && (
+        <ConfirmDialog
+          open={showUninstallDialog}
+          onClose={() => {
+            if (isApplying && actionKey === 'uninstall') return
+            setShowUninstallDialog(false)
+          }}
+          onConfirm={async () => {
+            setShowUninstallDialog(false)
+            await runAction('uninstall', () => uninstallPlugin(selectedPlugin.id, selectedPlugin.scope, false, currentWorkDir, activeSessionId || undefined))
+          }}
+          title={t('settings.plugins.uninstall')}
+          body={t('settings.plugins.confirmUninstall', { name: selectedPlugin.name })}
+          confirmLabel={t('settings.plugins.uninstall')}
+          cancelLabel={t('common.cancel')}
+          confirmVariant="danger"
+          loading={isApplying && actionKey === 'uninstall'}
+        />
+      )}
     </div>
+  )
+}
+
+/** Names from a manifest or a paired reference, without management actions. */
+export function PluginCapabilityList({ kind, items }: { kind: PluginCapabilityKey; items: string[] }) {
+  const t = useTranslation()
+  const title = t(`settings.plugins.capabilityLabel.${kind}`)
+  return (
+    <CapabilityPreviewSection
+      title={title}
+      count={items.length}
+      emptyLabel={t('settings.plugins.capabilityEmpty')}
+    >
+      <ul aria-label={title} className="flex flex-wrap gap-1.5 px-4 py-3">
+        {items.map(item => (
+          <li key={item} className="min-w-0 max-w-full">
+            <Badge size="sm" wrap mono className="max-w-full">{item}</Badge>
+          </li>
+        ))}
+      </ul>
+    </CapabilityPreviewSection>
   )
 }
 
@@ -544,7 +618,7 @@ function CapabilityPreviewSection({
   hint,
 }: {
   title: string
-  icon: LucideIcon
+  icon?: LucideIcon
   count: number
   children: ReactNode
   emptyLabel: string
@@ -552,8 +626,8 @@ function CapabilityPreviewSection({
 }) {
   return (
     <Card as="section" radius="lg" surface="lowest" padding="none" className="overflow-hidden">
-      <div className="flex h-10 items-center gap-2 border-b border-[var(--color-border)] px-4">
-        <Icon className="flex-shrink-0 text-[var(--color-text-tertiary)]" size={15} strokeWidth={1.75} aria-hidden="true" />
+      <div className="flex min-h-10 items-center gap-2 border-b border-[var(--color-border)] px-4">
+        {Icon && <Icon className="flex-shrink-0 text-[var(--color-text-tertiary)]" size={15} strokeWidth={1.75} aria-hidden="true" />}
         <div className="min-w-0 flex-1 text-[13px] font-medium text-[var(--color-text-primary)]">
           {title}
         </div>
@@ -583,34 +657,52 @@ function CapabilityEntry({
   mono = false,
   onClick,
   disabled,
+  feedback,
 }: {
   name: string
   badges?: ReactNode
   command?: string
-  description: string
+  description?: string
   mono?: boolean
-  onClick: () => void
+  onClick?: () => void
   disabled: boolean
+  feedback?: ReactNode
 }) {
-  return (
-    <button type="button" onClick={onClick} disabled={disabled} className={ENTRY_BUTTON}>
-      <span className="min-w-0">
-        <span className="flex min-w-0 flex-wrap items-center gap-1.5">
-          <span className="break-all text-[13px] font-medium text-[var(--color-text-primary)]">{name}</span>
-          {badges}
-        </span>
-        {command && <span className="mt-0.5 block break-all font-mono text-[11px] text-[var(--color-text-tertiary)]">/{command}</span>}
+  const feedbackId = useId()
+  const content = (
+    <span className="min-w-0">
+      <span className="flex min-w-0 flex-wrap items-center gap-1.5">
+        <span className="break-all text-[13px] font-medium text-[var(--color-text-primary)]">{name}</span>
+        {badges}
+      </span>
+      {command && <span className="mt-0.5 block break-all font-mono text-[11px] text-[var(--color-text-tertiary)]">/{command}</span>}
+      {description && (
         <span className={`mt-1 block leading-5 text-[var(--color-text-secondary)] ${mono ? 'break-all font-mono text-[11px]' : 'break-words text-xs'}`}>
           {description}
         </span>
-      </span>
-      <ChevronRight
-        className="mt-0.5 shrink-0 text-[var(--color-text-tertiary)] opacity-60 transition-opacity group-hover:opacity-100"
-        size={14}
-        strokeWidth={1.75}
-        aria-hidden="true"
-      />
-    </button>
+      )}
+    </span>
+  )
+  if (!onClick) return <div className="px-4 py-3">{content}</div>
+  return (
+    <>
+      <button
+        type="button"
+        onClick={onClick}
+        disabled={disabled}
+        aria-describedby={feedback ? feedbackId : undefined}
+        className={ENTRY_BUTTON}
+      >
+        {content}
+        <ChevronRight
+          className="mt-0.5 shrink-0 text-[var(--color-text-tertiary)] opacity-60 transition-opacity group-hover:opacity-100"
+          size={14}
+          strokeWidth={1.75}
+          aria-hidden="true"
+        />
+      </button>
+      {feedback && <div id={feedbackId}>{feedback}</div>}
+    </>
   )
 }
 
@@ -679,23 +771,4 @@ function DetailStat({
       </div>
     </Card>
   )
-}
-
-function StatusPill({
-  enabled,
-  hasErrors,
-}: {
-  enabled: boolean
-  hasErrors: boolean
-}) {
-  const t = useTranslation()
-  const tone = hasErrors ? 'danger' : enabled ? 'success' : 'neutral'
-
-  const label = hasErrors
-    ? t('settings.plugins.status.attention')
-    : enabled
-      ? t('settings.plugins.status.enabled')
-      : t('settings.plugins.status.disabled')
-
-  return <Badge tone={tone}>{label}</Badge>
 }

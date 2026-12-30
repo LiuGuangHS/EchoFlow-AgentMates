@@ -66,9 +66,13 @@ export function taskInboxItem(input: ItemInput): TaskInboxItem {
 
   const uncertain = (useCards && cards.some(card => card.sourceConflict)) ||
     (host?.activityState === 'waiting' && !host.complete && (!local?.synced || cards.length > 0))
-  const failure = local?.failure ?? (host?.activityState === 'failed' ? String(host.startedAt ?? 'unknown') : undefined)
+  const hostFailed = host?.activityState === 'failed'
+  const failure = hostFailed || !!local?.failure
   const signals = decisions.map(decisionIdentity)
-  if (failure) signals.push('failure:' + failure)
+  // Remember both identities of a failure. Closing a tab only removes one
+  // signal, while either a new turn or a new error before the next poll wakes it.
+  if (hostFailed) signals.push('failure:' + (host.startedAt ?? 'unknown'))
+  if (local?.failure) signals.push('failure:' + local.failure)
   if (uncertain) signals.push('uncertain')
 
   let execution: TaskInboxItem['execution'] = 'idle'

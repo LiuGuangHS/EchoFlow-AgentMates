@@ -33,12 +33,26 @@ vi.mock('./WorkspaceFileTreePane', () => ({
   ),
 }))
 
-vi.mock('../workspace/surfaces/CodeSurface', () => ({
-  CodeSurface: ({ value, language, onAddSelection }: {
-    value: string
-    language: string
-    onAddSelection: (selection: { startLine: number; endLine: number; text: string }) => void
-  }) => (
+// Phone selections need actual token spans, line numbers and the touch editor.
+vi.mock('../workspace/surfaces/CodeSurface', async (importOriginal) => {
+  const { CodeSurface } = await importOriginal<typeof import('../workspace/surfaces/CodeSurface')>()
+  return {
+    CodeSurface: (props: Parameters<typeof CodeSurface>[0]) => props.onAddSelection
+      ? <DesktopCodeSurface {...props} onAddSelection={props.onAddSelection} />
+      : <CodeSurface {...props} />,
+  }
+})
+
+vi.mock('../workspace/workspaceDiffHighlighter', () => ({
+  highlightWorkspaceCode: async () => ({ engine: 'plain', tokensByLine: [] }),
+}))
+
+function DesktopCodeSurface({ value, language, onAddSelection }: {
+  value: string
+  language: string
+  onAddSelection: (selection: { startLine: number; endLine: number; text: string }) => void
+}) {
+  return (
     <div
       data-testid="code-surface"
       data-language={language}
@@ -60,8 +74,8 @@ vi.mock('../workspace/surfaces/CodeSurface', () => ({
         add selection
       </button>
     </div>
-  ),
-}))
+  )
+}
 
 /**
  * The document surface owns fetching and rendering bytes and has its own suite.
@@ -114,7 +128,7 @@ vi.mock('../../lib/systemFileOpen', async (importOriginal) => ({
 
 vi.mock('../workspace/surfaces/MarkdownSurface', () => ({
   MarkdownSurface: ({ value }: { value: string }) => (
-    <div data-testid="markdown-surface">{value}</div>
+    <div data-testid="markdown-surface" className="workspace-markdown-preview">{value}</div>
   ),
 }))
 
@@ -200,6 +214,175 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
+})
+
+describe('phone file selections', () => {
+  const path = 'src/note.ts'
+  const entry = {
+    watchPath: path,
+    previewType: 'text',
+    language: 'typescript',
+    content: 'const alpha = 1\nconst bravo = 2\nconst charlie = 3',
+  } as const
+
+  function selectText(first: string | Node, start: number, last: string | Node, end: number) {
+    function point(target: string | Node, offset: number): [Node, number] {
+      if (typeof target !== 'string') return [target, offset]
+      // Prism can include the whitespace around an identifier in its token.
+      const node = screen.getByText(target).firstChild as Text
+      return [node, node.data.indexOf(target) + offset]
+    }
+    const range = document.createRange()
+    range.setStart(...point(first, start))
+    range.setEnd(...point(last, end))
+    const selection = window.getSelection()!
+    selection.removeAllRanges()
+    selection.addRange(range)
+    fireEvent(document, new Event('selectionchange'))
+  }
+
+  it('quotes partial code across syntax tokens without gutters and only comments on touched lines', async () => {
+    const onAddToChat = vi.fn()
+    seedEntry(path, entry)
+    await act(async () => {
+      render(<WorkspaceFileTab sessionId={SESSION} tab={fileTab(path)} phone allowLineComments onAddToChat={onAddToChat} />)
+    })
+    expect(screen.queryByRole('button', { name: 'Comment line 1' })).toBeNull()
+    selectText('alpha', 2, 'bravo', 3)
+    const add = screen.getByRole('button', { name: 'Add to chat' })
+    expect(add).toHaveClass('min-h-11')
+    expect(fireEvent.pointerDown(add)).toBe(false)
+    fireEvent.click(add)
+    expect(onAddToChat).toHaveBeenCalledExactlyOnceWith({
+      kind: 'code-selection', path, name: 'note.ts', lineStart: 1, lineEnd: 2, quote: 'pha = 1\nconst bra',
+    })
+    expect(window.getSelection()?.isCollapsed).toBe(true)
+
+    const thirdLine = screen.getByText('charlie').closest('[data-workspace-code-text]')!
+    selectText('alpha', 2, thirdLine, 0)
+    fireEvent.click(screen.getByRole('button', { name: 'Local comment' }))
+    expect(screen.getByText('Lines 1–2')).toBeVisible()
+    fireEvent.change(screen.getByRole('textbox', { name: 'Review comment' }), { target: { value: '  check  ' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Add comment' }))
+    expect(onAddToChat).toHaveBeenCalledTimes(2)
+    expect(onAddToChat).toHaveBeenLastCalledWith({
+      kind: 'code-comment', path, name: 'note.ts', lineStart: 1, lineEnd: 2,
+      quote: 'const alpha = 1\nconst bravo = 2', note: 'check',
+    })
+    expect(useWorkspaceChatContextStore.getState().referencesBySession[SESSION]).toBeUndefined()
+  })
+
+  it('requires a fresh read and drops the editor when line comments are revoked', async () => {
+    const onAddToChat = vi.fn()
+    const props = { sessionId: SESSION, tab: fileTab(path), phone: true, onAddToChat }
+    let finish!: () => void
+    loadFile.mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve }))
+    seedEntry(path, entry)
+    const view = render(<WorkspaceFileTab {...props} allowLineComments />)
+    selectText('alpha', 0, 'alpha', 5)
+    expect(screen.queryByRole('button', { name: 'Add to chat' })).toBeNull()
+    await act(async () => { finish() })
+    selectText('bravo', 0, 'bravo', 5)
+    fireEvent.click(screen.getByRole('button', { name: 'Local comment' }))
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'old' } })
+    view.rerender(<WorkspaceFileTab {...props} />)
+    expect(screen.queryByRole('textbox')).toBeNull()
+    selectText('alpha', 0, 'alpha', 5)
+    expect(screen.getByRole('button', { name: 'Add to chat' })).toBeVisible()
+    expect(screen.queryByRole('button', { name: 'Local comment' })).toBeNull()
+    view.rerender(<WorkspaceFileTab {...props} allowLineComments />)
+    expect(screen.queryByRole('textbox')).toBeNull()
+    act(() => seedEntry(path, { ...entry, refreshError: 'offline' }))
+    expect(screen.queryByRole('button', { name: 'Add to chat' })).toBeNull()
+    expect(onAddToChat).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    { truncated: true }, { size: 200 }, { refreshError: 'offline' }, { watchPath: undefined }, { watchPath: 'other.ts' },
+  ])('withholds actions on an unverified or partial preview %o', async metadata => {
+    const onAddToChat = vi.fn()
+    seedEntry(path, { ...entry, ...metadata })
+    await act(async () => {
+      render(<WorkspaceFileTab sessionId={SESSION} tab={fileTab(path)} phone allowLineComments onAddToChat={onAddToChat} />)
+    })
+    if ('watchPath' in metadata && metadata.watchPath) {
+      expect(screen.getByText('Failed to load workspace data.')).toBeVisible()
+      expect(screen.queryByText('alpha')).toBeNull()
+    } else {
+      selectText('alpha', 0, 'alpha', 5)
+    }
+    expect(screen.queryByRole('button', { name: 'Add to chat' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Local comment' })).toBeNull()
+    expect(onAddToChat).not.toHaveBeenCalled()
+  })
+
+  it('only locates unique Markdown text and never offers code comments on rendered prose', async () => {
+    const onAddToChat = vi.fn()
+    const markdownPath = 'docs/note.md'
+    const content = 'repeat\nunique\nrepeat'
+    seedEntry(markdownPath, { previewType: 'text', watchPath: markdownPath, content })
+    await act(async () => {
+      render(<WorkspaceFileTab sessionId={SESSION} tab={fileTab(markdownPath)} phone allowLineComments onAddToChat={onAddToChat} />)
+    })
+    const prose = screen.getByTestId('markdown-surface').firstChild!
+    selectText(prose, 7, prose, 13)
+    expect(screen.queryByRole('button', { name: 'Local comment' })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Add to chat' }))
+    expect(onAddToChat).toHaveBeenCalledExactlyOnceWith({
+      kind: 'code-selection', path: markdownPath, name: 'note.md', lineStart: 2, lineEnd: 2, quote: 'unique',
+    })
+    selectText(prose, 14, prose, 20)
+    fireEvent.click(screen.getByRole('button', { name: 'Add to chat' }))
+    expect(onAddToChat).toHaveBeenLastCalledWith({
+      kind: 'code-selection', path: markdownPath, name: 'note.md', lineStart: undefined, lineEnd: undefined, quote: 'repeat',
+    })
+  })
+})
+
+describe('phone image preview', () => {
+  const path = 'assets/café.png'
+  const dataUrl = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+
+  function renderImage(metadata: Partial<WorkspaceFileEntry>) {
+    seedEntry(path, { previewType: 'image', watchPath: path, dataUrl, ...metadata })
+    render(<WorkspaceFileTab sessionId={SESSION} tab={fileTab(path)} phone />)
+  }
+
+  it('shows a matching inline raster with zoom and leaves native actions to the phone sheet', () => {
+    renderImage({ watchPath: path.normalize('NFD') })
+    expect(screen.getByAltText(path)).toHaveAttribute('src', dataUrl)
+    expect(screen.getByRole('button', { name: 'Zoom in' })).toBeVisible()
+    expect(screen.queryByRole('button', { name: 'Open in system app' })).toBeNull()
+    expect(loadFile).toHaveBeenCalledExactlyOnceWith(SESSION, path, { force: true, signal: expect.any(AbortSignal) })
+  })
+
+  it.each([undefined, 'assets/other.png'])('rejects an unconfirmed image path %s', watchPath => {
+    renderImage({ watchPath })
+    expect(screen.getByRole('alert')).toHaveTextContent('Failed to load workspace data.')
+    expect(screen.queryByRole('img')).toBeNull()
+  })
+
+  it.each([
+    'https://example.invalid/image.png', 'blob:local', 'data:image/svg+xml;base64,AAAA',
+    'data:image/png;base64,', 'data:text/plain;base64,AAAA',
+  ])('rejects a non-inline or unsafe image source %s', source => {
+    renderImage({ dataUrl: source })
+    expect(screen.queryByRole('img')).toBeNull()
+    expect(screen.getByText('Image preview is unavailable.')).toBeVisible()
+  })
+
+  it('withholds truncated raster data from both the viewer and text copy action', () => {
+    renderImage({ truncated: true, content: 'partial' })
+    expect(screen.getByText(/Preview truncated/)).toBeVisible()
+    expect(screen.queryByRole('img')).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Copy (Preview)' })).toBeNull()
+  })
+
+  it('keeps older phone text responses without a preview type or canonical path readable', () => {
+    seedEntry('legacy.md', { content: 'Readable' })
+    render(<WorkspaceFileTab sessionId={SESSION} tab={fileTab('legacy.md')} phone />)
+    expect(screen.getByTestId('markdown-surface')).toHaveTextContent('Readable')
+  })
 })
 
 describe('content states', () => {

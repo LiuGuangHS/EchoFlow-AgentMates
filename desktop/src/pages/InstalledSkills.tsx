@@ -4,7 +4,7 @@ import { EXTENSION_PAGE_COLUMN } from '@/components/market/pageLayout'
 import { SkillList } from '@/components/skills/SkillList'
 import { SkillDetail } from '@/components/skills/SkillDetail'
 import { useSkillStore } from '@/stores/skillStore'
-import { useSessionStore } from '@/stores/sessionStore'
+import { useExtensionWorkspace } from '@/components/skills/useExtensionWorkspace'
 
 /** Reuses Settings' installed skill browser and its existing uninstall flow. */
 export function InstalledSkills() {
@@ -12,18 +12,21 @@ export function InstalledSkills() {
   const selectedSkillContext = useSkillStore((state) => state.selectedSkillContext)
   const isDetailLoading = useSkillStore((state) => state.isDetailLoading)
   const clearSelection = useSkillStore((state) => state.clearSelection)
-  const currentWorkDir = useSessionStore((state) =>
-    state.sessions.find((session) => session.id === state.activeSessionId)?.workDir || '',
-  )
+  const { cwd, readOnly, available } = useExtensionWorkspace()
 
-  // Settings and this view share selection. Enter at the list, and invalidate
-  // pending detail requests whenever the active project changes or we leave.
+  // The market and Settings share selection. A plugin can hand its loaded
+  // skill to Settings during this pane's unmount.
   useEffect(() => {
     clearSelection()
-    return clearSelection
-  }, [clearSelection, currentWorkDir])
+    return () => {
+      const state = useSkillStore.getState()
+      if (readOnly && state.selectedSkillReturnTab === 'plugins' && state.selectedSkillContext === cwd) return
+      clearSelection()
+    }
+  }, [clearSelection, cwd, readOnly])
 
-  const showingDetail = selectedSkillContext === currentWorkDir && (selectedSkill || isDetailLoading)
+  if (!available) return null
+  const showingDetail = selectedSkillContext === (cwd ?? '') && (selectedSkill || (!readOnly && isDetailLoading))
   // The detail page scrolls and pads itself; the list borrows the extensions
   // page column so its search box starts on the page head's edge.
   return showingDetail

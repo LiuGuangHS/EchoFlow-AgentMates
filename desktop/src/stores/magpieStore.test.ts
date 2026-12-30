@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
+import { endConnection } from '../api/connectionLifetime'
 import { providersApi } from '../api/providers'
 import {
   MAGPIE_BANNER_DISMISSED_KEY,
@@ -7,7 +8,7 @@ import {
   groupMagpieModels,
   useMagpieStore,
 } from './magpieStore'
-import type { MagpieModel } from '../types/provider'
+import type { MagpieModel, MagpieState } from '../types/provider'
 
 const model = (overrides: Partial<MagpieModel> & Pick<MagpieModel, 'id'>): MagpieModel => ({
   runtimeId: overrides.id,
@@ -21,7 +22,7 @@ const model = (overrides: Partial<MagpieModel> & Pick<MagpieModel, 'id'>): Magpi
 afterEach(() => {
   vi.restoreAllMocks()
   localStorage.removeItem(MAGPIE_BANNER_DISMISSED_KEY)
-  useMagpieStore.setState({ state: null, loading: false, bannerDismissed: false })
+  useMagpieStore.setState({ state: null, editor: undefined, loading: false, bannerDismissed: false })
 })
 
 describe('Magpie catalog display', () => {
@@ -56,6 +57,31 @@ describe('Magpie store', () => {
 
     expect(useMagpieStore.getState().bannerDismissed).toBe(true)
     expect(localStorage.getItem(MAGPIE_BANNER_DISMISSED_KEY)).toBe('1')
+  })
+
+  it('clears both catalogs on disconnect and ignores late replies even when the next host reuses the ID', async () => {
+    const old = { status: { installed: true, running: true, baseUrl: 'https://old.invalid' }, models: [] }
+    const current = { ...old, status: { ...old.status, baseUrl: 'https://new.invalid' } }
+    const pending = Promise.withResolvers<MagpieState>()
+    const probe = vi.spyOn(providersApi, 'magpie').mockReturnValue(pending.promise)
+    const { dismissBanner, refresh } = useMagpieStore.getState()
+    dismissBanner()
+    useMagpieStore.setState({ state: old, editor: { providerId: 'same', state: old, loading: false } })
+    const previous = Promise.all([refresh(), refresh({ providerId: 'same' })])
+
+    endConnection()
+    const disconnected = useMagpieStore.getState()
+    probe.mockResolvedValue(current)
+    await refresh({ providerId: 'same' })
+    pending.resolve(old)
+    const replies = await previous
+
+    expect(disconnected).toMatchObject({ state: null, loading: false, bannerDismissed: true })
+    expect(disconnected.editor).toBeUndefined()
+    expect(replies).toEqual([null, null])
+    expect(useMagpieStore.getState()).toMatchObject({
+      state: null, loading: false, editor: { providerId: 'same', state: current, loading: false },
+    })
   })
 
   it('keeps the last state when our own server does not answer', async () => {

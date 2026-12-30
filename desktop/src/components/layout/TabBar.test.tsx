@@ -319,6 +319,7 @@ describe('TabBar', () => {
     } as Partial<ReturnType<typeof useChatStore.getState>>)
     useSessionStore.setState({
       sessions: [],
+      teamReviews: [],
       activeSessionId: null,
       isLoading: false,
       error: null,
@@ -358,6 +359,7 @@ describe('TabBar', () => {
       })
       render(<TabBar />)
       const strip = screen.getByTestId('tab-bar-scroll-region')
+      expect(screen.getByTestId('tab-bar')).toHaveClass('session-tabs')
       expect(strip).toHaveClass('overflow-x-auto')
       Object.defineProperties(strip, {
         scrollLeft: { configurable: true, value: 100 },
@@ -367,7 +369,7 @@ describe('TabBar', () => {
       fireEvent.touchMove(strip)
       fireEvent.scroll(strip)
       for (const name of ['Scroll tabs left', 'Scroll tabs right']) {
-        expect(screen.getByRole('button', { name })).toHaveClass('w-11')
+        expect(screen.getByRole('button', { name })).toHaveClass('w-11', 'session-tabs-scroll')
       }
       const select = screen.getByRole('button', { name: title })
       const close = screen.getByRole('button', { name: 'Close ' + title })
@@ -4274,6 +4276,72 @@ describe('TabBar', () => {
     const attentionMark = (title: string) =>
       within(tabOf(title)).queryByRole('img', { name: 'Waiting for your approval' })
     const runningMark = (title: string) => within(tabOf(title)).queryByLabelText('Session running')
+
+    it('keeps a tool request ahead of a team review and ignores an older list after approval', async () => {
+      const { TabBar } = await import('./TabBar')
+      const { useTabStore } = await import('../../stores/tabStore')
+      const { useSessionStore } = await import('../../stores/sessionStore')
+      const { useTeamPlanStore } = await import('../../stores/teamPlanStore')
+      const { useChatStore } = await import('../../stores/chatStore')
+      const review = { sessionId: 'lead', planId: 'p', incarnationId: 'i', revision: 3 }
+      useTabStore.getState().openTab('lead', 'Team lead')
+      useTabStore.getState().openTab('other', 'Reading')
+      useChatStore.setState({ sessions: { lead: makeChatSession('idle', waiting('tool')) } })
+      useSessionStore.setState({ teamReviews: [review] })
+      const original = useTeamPlanStore.getState().bySession
+      const { unmount } = render(<TabBar />)
+      try {
+        expect(screen.getByTestId('tab-attention-jump')).toHaveTextContent('1')
+        act(() => useChatStore.setState({ sessions: { lead: makeChatSession('idle') } }))
+        expect(attentionMark('Team lead')).toBeVisible()
+        const plan = { ...review, revision: 4, state: 'running' } as TeamPlanRecord
+        act(() => useTeamPlanStore.setState({ bySession: {
+          lead: { plan, loading: false, busy: false, error: null, conflict: false },
+        } }))
+        expect(attentionMark('Team lead')).toBeNull()
+        act(() => useSessionStore.setState({ teamReviews: [{ ...review }] }))
+        expect(attentionMark('Team lead')).toBeNull()
+        act(() => useChatStore.setState({ sessions: { lead: makeChatSession('idle', waiting('next-tool')) } }))
+        expect(attentionMark('Team lead')).toBeVisible()
+        act(() => useChatStore.setState({ sessions: { lead: makeChatSession('idle') } }))
+        act(() => useSessionStore.setState({ teamReviews: [{ ...review, incarnationId: 'replacement' }] }))
+        expect(attentionMark('Team lead')).toBeVisible()
+        act(() => useSessionStore.setState({ teamReviews: [{ ...review, planId: 'addition' }] }))
+        expect(attentionMark('Team lead')).toBeVisible()
+        act(() => {
+          useTeamPlanStore.setState({ bySession: {
+            lead: { plan: { ...plan, sessionId: 'other' }, loading: false, busy: false, error: null, conflict: false },
+          } })
+          useSessionStore.setState({ teamReviews: [review] })
+        })
+        expect(attentionMark('Team lead')).toBeVisible()
+      } finally {
+        unmount()
+        useTeamPlanStore.setState({ bySession: original })
+      }
+    })
+
+    it('shows reported phone activity and jumps only to waiting sessions with tabs', async () => {
+      const { TabBar } = await import('./TabBar')
+      const { useTabStore } = await import('../../stores/tabStore')
+      const store = useTabStore.getState()
+      store.openTab('reading', 'Reading')
+      store.openTab('working', 'Other run')
+      store.openTab('approval', 'Other approval')
+      store.setActiveTab('reading')
+      const live = new Map([['working', 'running'], ['approval', 'waiting'], ['unopened', 'waiting']] as const)
+      const { rerender } = render(<TabBar liveActivity={live} />)
+      expect(runningMark('Other run')).toBeVisible()
+      expect(attentionMark('Other approval')).toBeVisible()
+      const jump = screen.getByTestId('tab-attention-jump')
+      expect(jump).toHaveTextContent('1')
+      fireEvent.click(jump)
+      expect(useTabStore.getState().activeTabId).toBe('approval')
+      expect(useTabStore.getState().tabs.every(tab => tab.status === 'idle')).toBe(true)
+      rerender(<TabBar liveActivity={new Map()} />)
+      expect(attentionMark('Other approval')).toBeNull()
+      expect(runningMark('Other run')).toBeNull()
+    })
 
     async function renderStrip(
       titles: Record<string, string>,

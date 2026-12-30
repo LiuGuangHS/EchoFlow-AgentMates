@@ -18,6 +18,9 @@ type NotificationBoundary = {
   runId: string
   startedAtMs: number
   terminal: boolean
+  // Older v1 checkpoints have only a run ID and start time.
+  taskId?: string
+  sessionId?: string
 }
 
 type NotificationScanState = {
@@ -46,7 +49,14 @@ function isTerminalRun(run: TaskRun): boolean {
 }
 
 function hasDesktopNotification(task: CronTask | undefined): boolean {
-  return task?.notificationPolicy !== 'none' && !!task?.notification?.enabled && task.notification.channels.includes('desktop')
+  const notification = task?.notification
+  return task?.notificationPolicy !== 'none' && notification?.enabled === true &&
+    Array.isArray(notification.channels) && notification.channels.includes('desktop')
+}
+
+function runSessionId(run: TaskRun): string | undefined {
+  const id = run.sessionId
+  return typeof id === 'string' && id.length > 0 && id.trim() === id ? id : undefined
 }
 
 function notificationScope(): string | undefined {
@@ -78,6 +88,8 @@ function isBoundary(value: unknown): value is NotificationBoundary {
   const boundary = value as Partial<NotificationBoundary>
   return typeof boundary.runId === 'string' &&
     boundary.runId.length > 0 &&
+    (boundary.taskId === undefined || typeof boundary.taskId === 'string') &&
+    (boundary.sessionId === undefined || typeof boundary.sessionId === 'string') &&
     typeof boundary.startedAtMs === 'number' &&
     Number.isFinite(boundary.startedAtMs) &&
     typeof boundary.terminal === 'boolean'
@@ -142,13 +154,14 @@ function runStartedAtMs(run: TaskRun): number {
 }
 
 function boundaryFromRun(run: TaskRun | undefined): NotificationBoundary | undefined {
-  return run
-    ? {
-        runId: run.id,
-        startedAtMs: runStartedAtMs(run),
-        terminal: isTerminalRun(run),
-      }
-    : undefined
+  if (!run) return
+  const terminal = isTerminalRun(run)
+  return {
+    runId: run.id,
+    startedAtMs: runStartedAtMs(run),
+    terminal,
+    ...(!terminal && { taskId: run.taskId, sessionId: runSessionId(run) }),
+  }
 }
 
 function oldestNonTerminalBoundary(
@@ -225,12 +238,13 @@ function formatTaskRunNotification(run: TaskRun): { title: string; body: string 
 
 function deliverTaskRunNotification(scope: string, run: TaskRun): Promise<boolean> {
   const notification = formatTaskRunNotification(run)
+  const sessionId = runSessionId(run)
   return notifyDesktop({
     dedupeKey: `scheduled-task${scope}:${run.id}`,
     title: notification.title,
     body: notification.body,
-    target: run.sessionId
-      ? { type: 'session', sessionId: run.sessionId, title: run.taskName || run.taskId }
+    target: sessionId
+      ? { type: 'session', sessionId, title: run.taskName || run.taskId }
       : { type: 'scheduled' },
   })
 }
@@ -268,13 +282,15 @@ async function resolveNotificationRun(run: TaskRun, task: CronTask, signal: Abor
   const complete = run.taskName && typeof run.prompt === 'string'
   // A legacy unversioned task can already carry its session in a minimal row.
   // Modern projections omit the original policy and name even for bound sessions.
-  const legacySession = run.sessionId && task.revision === undefined && !task.execution &&
+  const sessionId = runSessionId(run)
+  const legacySession = sessionId && task.revision === undefined && !task.execution &&
     !task.notificationPolicy && run.hasOutput === undefined && run.hasError === undefined
   if (!needsDecision && (complete || legacySession)) return run
   const { run: detail } = await tasksApi.getRunDetail(encodeURIComponent(run.id), { signal })
+  const detailSessionId = runSessionId(detail)
   if (detail.id !== run.id || detail.taskId !== run.taskId || detail.startedAt !== run.startedAt ||
       detail.status !== run.status || (run.completedAt && detail.completedAt && run.completedAt !== detail.completedAt) ||
-      (run.sessionId && detail.sessionId && run.sessionId !== detail.sessionId)) {
+      (sessionId && detailSessionId && sessionId !== detailSessionId)) {
     throw new Error('Scheduled run changed during notification lookup')
   }
   // Resolve the original routing and policy without copying private output
@@ -282,7 +298,7 @@ async function resolveNotificationRun(run: TaskRun, task: CronTask, signal: Abor
   return {
     ...run,
     taskName: detail.taskName || run.taskName,
-    sessionId: detail.sessionId ?? run.sessionId,
+    sessionId: detailSessionId ?? sessionId,
     notificationPolicy: detail.notificationPolicy ?? run.notificationPolicy,
     notificationDecision: detail.notificationDecision ?? run.notificationDecision,
   }
@@ -319,6 +335,9 @@ async function readBoundarySummary(boundary: NotificationBoundary, signal: Abort
   try {
     const { run } = await tasksApi.getRunDetail(encodeURIComponent(boundary.runId), { signal })
     if (run.id !== boundary.runId || runStartedAtMs(run) !== boundary.startedAtMs || !isTerminalRun(run)) return
+    // A running task may acquire a session, but a reset must not redirect a known one.
+    if (boundary.taskId !== undefined && run.taskId !== boundary.taskId) return
+    if (boundary.sessionId !== undefined && run.sessionId !== boundary.sessionId) return
     // Match the normal summary path. Details can contain private prompts and output.
     const { id, taskId, taskName, startedAt, completedAt, status, sessionId, notificationPolicy, notificationDecision } = run
     return { id, taskId, taskName, startedAt, completedAt, status, sessionId, notificationPolicy, notificationDecision, prompt: '' }

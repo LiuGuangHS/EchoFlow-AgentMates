@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { isVoiceCaptureSupported } from '@/features/voiceInput/recorder'
-import { getPhoneWorkspace } from '@/lib/phoneWorkspace'
+import { getPhoneWorkspace, isPhoneWorkspaceMode, type PhoneWorkspace } from '@/lib/phoneWorkspace'
 import { Button } from '@/components/ui/Button'
 import { ErrorState } from '@/components/ui/ErrorState'
 import { LoadingState } from '@/components/ui/LoadingState'
@@ -12,6 +12,7 @@ import {
 } from '@/components/settings/SettingsSection'
 import { useTranslation } from '@/i18n'
 import { selectActiveVoiceProvider, useVoiceInputStore } from '@/stores/voiceInputStore'
+import { useSettingsConnection } from './RuntimeBehaviorSettings'
 import { recorderErrorKey, useMicrophoneSelection } from './useMicrophoneSelection'
 import { VoiceCorrectionSettings } from './VoiceCorrectionSettings'
 import { VoiceModelList } from './VoiceModelList'
@@ -30,19 +31,44 @@ const TEST_MAX_SECONDS = 30
  */
 export function VoiceInputSettings() {
   const t = useTranslation()
-  const paired = !!getPhoneWorkspace()
-  const catalog = useVoiceInputStore(state => state.catalog)
+  const { connection } = useSettingsConnection()
+  const workspace = getPhoneWorkspace()
+  const canUsePhoneVoice = workspace?.connected && workspace.voice && workspace.projectRoot === undefined
+  if ((workspace || isPhoneWorkspaceMode()) && !canUsePhoneVoice) {
+    return (
+      <div className="w-full min-w-0 [&>*+*]:mt-7">
+        <SettingsPageHeader title={t('settings.tab.voice')} />
+        <ErrorState size="lg" title={t('voice.composer.error.unavailable')} />
+      </div>
+    )
+  }
+
+  // A new connection owns its own microphone prompts, dialogs, and recordings.
+  return <VoiceSettingsPanel key={connection} workspace={workspace} />
+}
+
+function VoiceSettingsPanel({ workspace }: { workspace: PhoneWorkspace | null }) {
+  const t = useTranslation()
+  const paired = !!workspace
+  const cachedCatalog = useVoiceInputStore(state => state.catalog)
   const storeError = useVoiceInputStore(state => state.error)
   const loadCatalog = useVoiceInputStore(state => state.loadCatalog)
 
+  const [loadedPhone, setLoadedPhone] = useState<PhoneWorkspace | null>(null)
+  const loadingPhone = paired && loadedPhone !== workspace
+  const catalog = loadingPhone || (paired && storeError) ? null : cachedCatalog
   const [captureSupported] = useState(() => isVoiceCaptureSupported())
-  const microphone = useMicrophoneSelection(captureSupported)
+  const microphone = useMicrophoneSelection(captureSupported && !!catalog?.supported)
 
   useEffect(() => {
     // Always re-read on entering the tab: models can be removed or downloaded
-    // by another window while this page was closed.
-    void loadCatalog({ force: true })
-  }, [loadCatalog])
+    // by another window. A phone must not borrow the previous computer's catalog.
+    let current = true
+    void loadCatalog({ force: true }).then(() => {
+      if (current && workspace) setLoadedPhone(workspace)
+    })
+    return () => { current = false }
+  }, [loadCatalog, workspace])
 
   const header = (
     <SettingsPageHeader
@@ -55,11 +81,11 @@ export function VoiceInputSettings() {
     return (
       <div className="w-full min-w-0 [&>*+*]:mt-7">
         {header}
-        {storeError ? (
+        {!loadingPhone && storeError ? (
           <ErrorState
             size="lg"
             title={t('voice.settings.loadFailed')}
-            detail={storeError}
+            detail={paired ? undefined : storeError}
             retryLabel={t('common.retry')}
             onRetry={() => { void loadCatalog({ force: true }) }}
           />
@@ -84,8 +110,8 @@ export function VoiceInputSettings() {
     )
   }
 
-  const { preferences, providers, limits } = catalog
-  const provider = selectActiveVoiceProvider({ catalog }) ?? providers[0]
+  const { preferences, limits } = catalog
+  const provider = selectActiveVoiceProvider({ catalog })
 
   return (
     <div className="w-full min-w-0">
@@ -93,12 +119,21 @@ export function VoiceInputSettings() {
 
       <VoiceModelList catalog={catalog} readOnly={paired} />
       {!paired && <VoiceCorrectionSettings catalog={catalog} />}
-      {!paired && <VoiceVocabularySettings catalog={catalog} />}
+      {!paired && (
+        <div data-setting-section={t('voice.settings.vocabulary.title')} className="scroll-mt-4">
+          <VoiceVocabularySettings catalog={catalog} />
+        </div>
+      )}
 
-      <SettingsSection title={t('voice.settings.mic.title')} description={t('voice.settings.mic.description')}>
+      <SettingsSection
+        title={t('voice.settings.mic.title')}
+        description={paired && !captureSupported ? undefined : t('voice.settings.mic.description')}
+      >
         <SettingsGroup>
           {!captureSupported ? (
-            <p className="px-4 py-3 text-[13px] leading-5 text-[var(--color-text-tertiary)]">{t('voice.settings.capture.unsupported')}</p>
+            <p className="px-4 py-3 text-[13px] leading-5 text-[var(--color-text-tertiary)]">
+              {t(paired ? 'voice.composer.error.unavailable' : 'voice.settings.capture.unsupported')}
+            </p>
           ) : (
             <>
               <VoiceSettingRow label={t('voice.settings.mic.label')}>
@@ -141,7 +176,7 @@ export function VoiceInputSettings() {
                     <Button
                       variant="secondary"
                       size="base"
-                      className="shrink-0 self-start sm:self-auto"
+                      className={paired ? 'min-h-11 self-start whitespace-normal sm:self-auto' : 'shrink-0 self-start sm:self-auto'}
                       loading={microphone.requesting}
                       onClick={() => { void microphone.requestPermission() }}
                     >
@@ -162,7 +197,7 @@ export function VoiceInputSettings() {
           <SettingsBlock className="p-4">
             <VoiceTranscriptionTest
               deviceId={microphone.selectedId || undefined}
-              providerId={provider?.info.id ?? preferences.providerId}
+              providerId={preferences.providerId}
               language={preferences.language}
               maxSeconds={Math.max(1, Math.min(TEST_MAX_SECONDS, limits.maxAudioSeconds))}
               ready={provider?.preparation.phase === 'ready'}

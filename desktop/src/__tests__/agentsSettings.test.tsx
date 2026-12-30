@@ -1,9 +1,11 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import '@testing-library/jest-dom'
 
+import type { AgentDefinition } from '../api/agents'
 import { echoflowApi } from '../api/echoflow'
-import { DesktopSettings as Settings } from '../pages/Settings'
+import * as phone from '../lib/phoneWorkspace'
+import { DesktopSettings as Settings, Settings as SettingsRouter } from '../pages/Settings'
 import { useAgentStore } from '../stores/agentStore'
 import { useMagpieStore } from '../stores/magpieStore'
 import { usePluginStore } from '../stores/pluginStore'
@@ -13,12 +15,6 @@ import { useSettingsStore } from '../stores/settingsStore'
 import { useSessionStore } from '../stores/sessionStore'
 import { SETTINGS_TAB_ID, useTabStore } from '../stores/tabStore'
 import { useUIStore } from '../stores/uiStore'
-
-vi.mock('../api/agents', () => ({
-  agentsApi: {
-    list: vi.fn().mockResolvedValue({ activeAgents: [], allAgents: [] }),
-  },
-}))
 
 const noopFetch = vi.fn()
 
@@ -34,8 +30,10 @@ beforeEach(({ onTestFinished }) => {
   const ui = useUIStore.getState()
   const tabKey = 'agentmates-active-settings-tab'
   const savedTab = localStorage.getItem(tabKey)
+  vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('Unexpected browser request')))
   onTestFinished(() => {
     cleanup()
+    vi.unstubAllGlobals()
     vi.restoreAllMocks()
     useProviderStore.setState(providers, true)
     useMagpieStore.setState(magpie, true)
@@ -174,6 +172,57 @@ function switchToSkillsTab() {
   fireEvent.click(screen.getByText('Skills'))
 }
 
+it('edits an agent through the narrow phone settings directory and the phone transport', async () => {
+  const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+  workspace.projectRoot = '/app/project'
+  workspace.connected = true
+  vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+  vi.spyOn(phone, 'getPhoneTransport').mockReturnValue(workspace)
+  vi.spyOn(phone, 'isPhoneWorkspaceMode').mockReturnValue(true)
+  vi.stubGlobal('matchMedia', (query: string) => ({
+    matches: query.includes('max-width'), addEventListener: vi.fn(), removeEventListener: vi.fn(),
+  }))
+  const cwd = '/app/project/Team A'
+  const target = cwd + '/.claude/agents/team/reviewer.md'
+  const listPath = '/api/agents?cwd=%2Fapp%2Fproject%2FTeam%20A'
+  let agent: AgentDefinition = {
+    ...MOCK_AGENTS[0]!, source: 'projectSettings', baseDir: cwd + '/.claude/agents', target,
+  }
+  const request = vi.spyOn(workspace, 'request').mockImplementation(async (method, path) => {
+    if (method === 'GET' && path === '/api/settings/user') return Response.json({})
+    if (method === 'GET' && path === listPath) {
+      return Response.json({
+        activeAgents: [agent], allAgents: [agent], mobileAgentEditing: { cwd, user: false, project: true },
+      })
+    }
+    if (method === 'PUT' && path === '/api/agents/code-reviewer') {
+      agent = { ...agent, description: 'Saved reviewer' }
+      return Response.json({ agent })
+    }
+    return new Response(null, { status: 404 })
+  })
+  useUIStore.setState({ activeSettingsTab: 'runtime', newSessionDraft: { workDir: cwd, revision: 1, hasContent: true } })
+  useSessionStore.setState({ activeSessionId: null, sessions: [] })
+  await act(async () => { render(<SettingsRouter />) })
+  fireEvent.click(screen.getByRole('button', { name: 'All settings' }))
+  const directory = within(screen.getByRole('dialog', { name: 'All settings' }))
+  await act(async () => { fireEvent.click(directory.getByRole('button', { name: 'Agents' })) })
+  expect(screen.getByRole('heading', { name: 'Agents' })).toBeVisible()
+  fireEvent.click(screen.getByRole('button', { name: 'Edit code-reviewer' }))
+  fireEvent.change(screen.getByLabelText(/^Description/), { target: { value: 'Saved reviewer' } })
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save' })) })
+  expect(screen.getByText('Saved reviewer')).toBeVisible()
+  expect(request.mock.calls.filter(([, path]) => path.startsWith('/api/agents'))
+    .map(([method, path, , body]) => [method, path, body])).toEqual([
+    ['GET', listPath, undefined],
+    ['PUT', '/api/agents/code-reviewer', expect.objectContaining({
+      scope: 'project', cwd, target, name: 'code-reviewer', description: 'Saved reviewer',
+    })],
+    ['GET', listPath, undefined],
+  ])
+  expect(globalThis.fetch).not.toHaveBeenCalled()
+})
+
 describe('Settings > Agents tab', () => {
   beforeEach(() => {
     useTabStore.setState({
@@ -218,8 +267,8 @@ describe('Settings > Agents tab', () => {
     })
   })
 
-  it('renders the Agents tab button in sidebar', () => {
-    render(<Settings />)
+  it('renders the Agents tab button in sidebar', async () => {
+    await act(async () => { render(<Settings />) })
     expect(screen.getByRole('button', { name: 'Agents' })).toBeInTheDocument()
   })
 

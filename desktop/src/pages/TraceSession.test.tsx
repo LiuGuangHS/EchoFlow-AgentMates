@@ -585,6 +585,121 @@ describe('TraceSession', () => {
     expect(tree.queryByText('API call started')).not.toBeInTheDocument()
   })
 
+  it('finds folded tool output in the standalone trace and returns focus to the selected tree row', async () => {
+    const highlights = new Map<string, Set<Range>>()
+    const active = () => highlights.get('cc-find-active')?.values().next().value
+    vi.stubGlobal('CSS', { escape: CSS.escape, highlights })
+    vi.stubGlobal('Highlight', Set)
+    const output = '  first line\n'.repeat(300) + 'last ochre result  \n'
+    const messages = Array.from({ length: 21 }, (_, index) => ({
+      role: 'user', content: index === 8 ? [{ type: 'tool_result', content: output }] : 'ordinary',
+    }))
+    const preview = JSON.stringify({ messages, system: 'ochre system' })
+    vi.mocked(sessionsApi.getTraceCall).mockResolvedValue({ call: {
+      ...fullCall, request: { ...fullCall.request, body: { ...fullCall.request.body, preview } },
+    } })
+    const view = render(<TraceSession sessionId={SESSION_ID} standalone pollIntervalMs={60_000} />)
+    const row = (await traceRow(fullCall.model!)).closest('button')!
+    fireEvent.click(row)
+    row.focus()
+    await screen.findByText('Show 13 earlier messages')
+    const chord = { key: 'f', ctrlKey: true }
+    for (const modifier of [{ altKey: true }, { shiftKey: true }, { metaKey: true }, { isComposing: true }, { keyCode: 229 }]) {
+      expect(fireEvent.keyDown(row, { ...chord, ...modifier })).toBe(true)
+    }
+    expect(screen.queryByRole('searchbox', { name: 'Find' })).toBeNull()
+    expect(fireEvent.keyDown(row, chord)).toBe(false)
+    const field = screen.getByRole('searchbox', { name: 'Find' })
+    await waitFor(() => expect(field).toHaveFocus())
+    fireEvent.change(field, { target: { value: 'ochre' } })
+    await screen.findByText('1 / 2')
+    expect(active()?.startContainer.textContent).toBe(output)
+    expect(active()?.startContainer.parentElement).not.toHaveClass('overflow-y-auto')
+    expect(screen.getByTestId('trace-llm-detail').querySelector('.overflow-y-auto')).toBeNull()
+    fireEvent.keyDown(field, { key: 'Enter' })
+    expect(active()?.startContainer.textContent).toBe('ochre system')
+    fireEvent.keyDown(field, { key: 'Escape' })
+    expect(screen.queryByRole('searchbox', { name: 'Find' })).toBeNull()
+    expect(row).toHaveFocus()
+    expect(row).toHaveAttribute('aria-selected', 'true')
+    expect(screen.getByText('Show 13 earlier messages')).toBeVisible()
+    expect(highlights.size).toBe(0)
+    expect(sessionsApi.getTraceCall).toHaveBeenCalledOnce()
+    expect(sessionsApi.getTrace).toHaveBeenCalledOnce()
+    view.unmount()
+    expect(fireEvent.keyDown(document, chord)).toBe(true)
+  })
+
+  it('visits a hidden Markdown link target before the same word in a folded response', async () => {
+    const highlights = new Map<string, Set<Range>>()
+    const active = () => highlights.get('cc-find-active')?.values().next().value
+    vi.stubGlobal('CSS', { escape: CSS.escape, highlights })
+    vi.stubGlobal('Highlight', Set)
+    const text = '[link](https://example.invalid/ochre) and ochre'
+    const preview = JSON.stringify({ content: [{ type: 'text', text }] })
+    const response = fullCall.response!
+    vi.mocked(sessionsApi.getTraceCall).mockResolvedValue({ call: {
+      ...fullCall, response: { ...response, body: { ...response.body, preview } },
+    } })
+    render(<TraceSession sessionId={SESSION_ID} standalone pollIntervalMs={60_000} />)
+    const row = (await traceRow(fullCall.model!)).closest('button')!
+    fireEvent.click(row)
+    await screen.findByText('link')
+    const section = screen.getByRole('button', { name: /^Response/ })
+    fireEvent.click(section)
+    fireEvent.keyDown(row, { key: 'f', ctrlKey: true })
+    const field = screen.getByRole('searchbox', { name: 'Find' })
+    fireEvent.change(field, { target: { value: 'ochre' } })
+    await screen.findByText('1 / 2')
+    expect(active()?.startContainer.textContent).toBe(text)
+    expect(active()?.startOffset).toBe(text.indexOf('ochre'))
+    fireEvent.keyDown(field, { key: 'Enter' })
+    expect(active()?.startOffset).toBe(text.lastIndexOf('ochre'))
+    fireEvent.keyDown(field, { key: 'Escape' })
+    expect(section).toHaveAttribute('aria-expanded', 'false')
+    expect(sessionsApi.getTraceCall).toHaveBeenCalledOnce()
+  })
+
+  it('reserves only Command-F on macOS and leaves focus off a previously selected row', async () => {
+    const platform = vi.spyOn(navigator, 'platform', 'get').mockReturnValue('MacIntel')
+    try {
+      render(<TraceSession sessionId={SESSION_ID} standalone pollIntervalMs={60_000} />)
+      const row = (await traceRow(fullCall.model!)).closest('button')!
+      fireEvent.click(row)
+      row.focus()
+      await screen.findByText('Hi from the full record')
+      expect(fireEvent.keyDown(row, { key: 'f', ctrlKey: true })).toBe(true)
+      expect(fireEvent.keyDown(row, { key: 'f', ctrlKey: true, metaKey: true })).toBe(true)
+      expect(fireEvent.keyDown(row, { key: 'f', metaKey: true })).toBe(false)
+      const field = screen.getByRole('searchbox', { name: 'Find' })
+      await waitFor(() => expect(field).toHaveFocus())
+      fireEvent.change(field, { target: { value: 'full record' } })
+      await screen.findByText('1 / 1')
+      fireEvent.keyDown(screen.getByRole('tree'), { key: 'ArrowDown' })
+      expect(row).toHaveAttribute('aria-selected', 'false')
+      await waitFor(() => expect(within(screen.getByRole('dialog')).getByRole('status')).toHaveTextContent(/^0$/))
+      const close = screen.getByRole('button', { name: 'Close find bar' })
+      close.focus()
+      fireEvent.keyDown(close, { key: 'Escape' })
+      expect(screen.queryByRole('searchbox', { name: 'Find' })).toBeNull()
+      expect(row).not.toHaveFocus()
+    } finally {
+      platform.mockRestore()
+    }
+  })
+
+  it('leaves the tab shortcut to the shell and uses one scrolling column for long requests', async () => {
+    await renderReady()
+    const row = (await traceRow(fullCall.model!)).closest('button')!
+    fireEvent.click(row)
+    await screen.findByText('Hi from the full record')
+    expect(fireEvent.keyDown(row, { key: 'f', ctrlKey: true })).toBe(true)
+    expect(screen.queryByRole('searchbox', { name: 'Find' })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: /^System prompt/ }))
+    expect(screen.getByText('You are helpful.')).not.toHaveClass('overflow-y-auto')
+    expect(screen.getByText('You are helpful.').parentElement).toHaveClass('px-6')
+  })
+
   it('loads the full call record on demand and renders semantic sections', async () => {
     await renderReady()
 

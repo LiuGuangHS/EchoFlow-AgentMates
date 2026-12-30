@@ -184,6 +184,10 @@ export function resolveMemberModel(
   return undefined
 }
 
+export function memberName(member: TeamMember): string {
+  return member.name || member.role || member.agentId.split('@')[0] || member.agentId
+}
+
 function identityAliases(value: string): string[] {
   const normalized = value.trim().toLowerCase()
   const short = normalized.split('@')[0] ?? normalized
@@ -218,6 +222,22 @@ export function sameWorkbenchRun(left: TeamWorkbenchSnapshot['team'], right: Tea
     (Boolean(left.incarnationId) || left.createdAt === right.createdAt)
 }
 
+/** Find the last occupant of this roster slot, including a different execution. */
+export function lastMemberRosterIndex(
+  snapshots: readonly TeamWorkbenchSnapshot[],
+  fromIndex: number,
+  member: TeamMember,
+): number {
+  const selected = snapshots[fromIndex]
+  if (!selected) return -1
+  for (let index = fromIndex; index >= 0; index--) {
+    const { team } = snapshots[index]!
+    if (!sameWorkbenchRun(team, selected.team)) break
+    if (team.members.some(candidate => sameTeamMember(candidate, member))) return index
+  }
+  return -1
+}
+
 /**
  * Team config is a mutable live roster, while the workbench is a run history.
  * Rebuild the roster by replaying snapshots so a teammate removed during
@@ -241,6 +261,8 @@ export function snapshotWithHistoricalMembers(
         return {
           ...historicalMember,
           status: historicalMember.status === 'error' ? 'error' : 'completed',
+          // Keep the failure for replay, but a removed member is no longer restarting.
+          activity: historicalMember.activity === 'restarting' ? 'exited' : historicalMember.activity,
         }
       }
       const currentMember = remaining.splice(currentIndex, 1)[0]!
@@ -366,23 +388,34 @@ export function memberHitContextLimit(member: Pick<TeamMember, 'lastError'>): bo
 
 export type StalledTaskOwnerState = Extract<MemberWorkState, 'stopped' | 'error' | 'retrying'>
 
+export function isStalledState(state: MemberWorkState | undefined): state is StalledTaskOwnerState {
+  return state === 'stopped' || state === 'error' || state === 'retrying'
+}
+
 /**
- * Why a task still marked in progress is not moving: its owner was stopped,
- * failed, or waits for an automatic retry. Only the member updates its own
- * task, so the list keeps saying `in_progress`, and the board would animate
- * work nobody is doing.
+ * A task stays in progress while its owner recovers. Show the pause from the
+ * selected frame without changing task counts or dependency state.
  */
-export function stalledTaskOwnerState(
+export function taskOwnerDisplayState(
   task: TeamWorkbenchTask,
   snapshot: TeamWorkbenchSnapshot,
-): StalledTaskOwnerState | undefined {
+): StalledTaskOwnerState | 'restarting' | undefined {
   if (task.status !== 'in_progress' || snapshot.deletedAt) return undefined
   const owner = inferTaskOwner(task, snapshot)
   if (!owner) return undefined
   const { member, isLead } = resolveTeamMemberIdentity(snapshot.team, owner.identity)
   if (isLead || !snapshot.team.members.includes(member)) return undefined
   const state = getMemberWorkState(member)
-  return state === 'stopped' || state === 'error' || state === 'retrying' ? state : undefined
+  return state === 'restarting' || isStalledState(state) ? state : undefined
+}
+
+/** The runtime is already bringing a restarting owner back. */
+export function stalledTaskOwnerState(
+  task: TeamWorkbenchTask,
+  snapshot: TeamWorkbenchSnapshot,
+): StalledTaskOwnerState | undefined {
+  const state = taskOwnerDisplayState(task, snapshot)
+  return isStalledState(state) ? state : undefined
 }
 
 export type TaskOwnerAttribution = {

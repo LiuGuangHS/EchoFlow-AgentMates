@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, within } from '@testing-library/react'
+import { act, fireEvent, render, screen, within } from '@testing-library/react'
 import '@testing-library/jest-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -152,6 +152,19 @@ describe('MarketSkillDetail', () => {
     setStore({ detail: makeDetail() })
     render(<MarketSkillDetail onRequestInstall={vi.fn()} onRequestUninstall={vi.fn()} />)
     expect(screen.getByTestId('detail-view')).toHaveTextContent('12.5k')
+  })
+
+  it('resets the tab and hides errors for another publisher of the same slug', () => {
+    const installError = { id: 'skill-1', owner: 'ada', kind: 'generic', message: 'Failed for Ada' }
+    setStore({ detail: makeDetail(), selectedOwner: 'ada', installError })
+    render(<MarketSkillDetail onRequestInstall={vi.fn()} onRequestUninstall={vi.fn()} />)
+    fireEvent.click(screen.getByTestId('slot-tab-security'))
+    expect(screen.getByTestId('market-install-error')).toHaveTextContent('Failed for Ada')
+    act(() => setStore({
+      detail: makeDetail({ author: { handle: 'bob' } }), selectedOwner: 'bob', installError,
+    }))
+    expect(screen.getByTestId('detail-view')).toHaveAttribute('data-active-tab', 'overview')
+    expect(screen.queryByTestId('market-install-error')).not.toBeInTheDocument()
   })
 
   it('requests install for the selected skill, pinned to the owner it was opened with', () => {

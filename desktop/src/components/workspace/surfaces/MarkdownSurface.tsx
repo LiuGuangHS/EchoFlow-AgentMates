@@ -103,7 +103,7 @@ export function MarkdownSurface({
         if (event.key === 'Escape') setSelectionMenu(null)
       }}
     >
-      <div className="mx-auto w-full max-w-[860px] px-6 py-5">
+      <div data-workspace-markdown="" className="mx-auto w-full max-w-[860px] select-text px-6 py-5">
         <MarkdownRenderer
           content={value}
           variant="document"

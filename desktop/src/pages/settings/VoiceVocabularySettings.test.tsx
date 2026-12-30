@@ -2,7 +2,8 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import '@testing-library/jest-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError } from '@/api/client'
-import type { VoiceCatalog, VoiceVocabulary, VoiceVocabularyEntry } from '@/api/voice'
+import { endConnection } from '@/api/connectionLifetime'
+import type { VoiceCatalog, VoiceVocabulary, VoiceVocabularyAddResult, VoiceVocabularyEntry } from '@/api/voice'
 
 vi.mock('@/api/voice', () => ({
   voiceApi: {
@@ -20,6 +21,7 @@ import { voiceApi } from '@/api/voice'
 import { useProviderStore } from '@/stores/providerStore'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { useVoiceVocabularyStore } from '@/stores/voiceVocabularyStore'
+import { VoiceVocabularyBulkDialog } from './VoiceVocabularyBulkDialog'
 import { VOCABULARY_VISIBLE_ROWS, VoiceVocabularySettings } from './VoiceVocabularySettings'
 
 const api = vi.mocked(voiceApi)
@@ -62,6 +64,7 @@ const rowActions = (term: string) => screen.getByRole('button', { name: `Actions
 
 beforeEach(() => {
   vi.clearAllMocks()
+  api.vocabulary.mockReset()
   api.removeVocabulary.mockReset()
   // Base UI dispatches a PointerEvent for keyboard activation, which jsdom lacks.
   if (!window.PointerEvent) vi.stubGlobal('PointerEvent', MouseEvent)
@@ -333,7 +336,232 @@ describe('VoiceVocabularySettings', () => {
   })
 })
 
+describe('VoiceVocabularySettings pending requests', () => {
+  afterEach(() => {
+    api.addVocabulary.mockReset()
+    api.updateVocabulary.mockReset()
+  })
+
+  function pendingReply<T = { vocabulary: VoiceVocabulary }>() {
+    let resolve!: (value: T) => void
+    let reject!: (error: Error) => void
+    const promise = new Promise<T>((accept, decline) => {
+      resolve = accept
+      reject = decline
+    })
+    return { promise, resolve, reject }
+  }
+
+  function choose(term: string, action: 'Edit' | 'Delete') {
+    fireEvent.click(rowActions(term))
+    fireEvent.click(screen.getByRole('menuitem', { name: action }))
+  }
+
+  const word = () => screen.getByLabelText('Word')
+  const aliases = () => screen.getByLabelText('Often heard as (optional, separate with commas)')
+  const add = () => fireEvent.click(screen.getByRole('button', { name: 'Add' }))
+  const submit = () => fireEvent.keyDown(word(), { key: 'Enter' })
+
+  it('resets search, the pending editor and row ownership on a new connection with the same word', async () => {
+    await renderSection(vocabulary({ terms: [entry('Atlas', ['old host'])] }))
+    const pending = pendingReply()
+    api.updateVocabulary.mockReturnValueOnce(pending.promise)
+    fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'Atlas' } })
+    choose('Atlas', 'Edit')
+    fireEvent.change(aliases(), { target: { value: 'old draft' } })
+    submit()
+    await waitFor(() => expect(api.updateVocabulary).toHaveBeenCalledTimes(1))
+
+    api.vocabulary.mockResolvedValueOnce(vocabulary({ terms: [entry('Atlas', ['new host'])] }))
+    await act(async () => endConnection())
+    expect.soft(screen.queryByTestId('voice-vocabulary-draft')).toBeNull()
+    expect.soft(screen.getByRole('searchbox')).toHaveValue('')
+    expect.soft(api.vocabulary).toHaveBeenCalledTimes(2)
+    await act(async () => pending.reject(new ApiError(409, { error: 'conflict' })))
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(rowActions('Atlas')).toBeEnabled()
+    choose('Atlas', 'Edit')
+    expect(aliases()).toHaveValue('new host')
+  })
+
+  it('closes a row menu on a new connection before the same word can be deleted', async () => {
+    await renderSection(vocabulary({ terms: [entry('Atlas', ['old host'])] }))
+    fireEvent.click(rowActions('Atlas'))
+    expect(screen.getByRole('menuitem', { name: 'Delete' })).toBeInTheDocument()
+    api.vocabulary.mockResolvedValueOnce(vocabulary({ terms: [entry('Atlas', ['new host'])] }))
+    await act(async () => endConnection())
+    expect(screen.queryByRole('menu')).toBeNull()
+    expect(rows()[0]).toHaveTextContent('new host')
+    expect(api.removeVocabulary).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    { savedTerm: 'OpenRouter', nextTerm: 'OpenRouter' },
+    { savedTerm: 'RouterKit', nextTerm: 'RouterPro' },
+  ])('keeps editing after saving as $savedTerm and uses that name on the next save', async ({ savedTerm, nextTerm }) => {
+    await renderSection(vocabulary({ terms: [entry('OpenRouter'), entry('Codex')] }))
+    const pending = pendingReply()
+    api.updateVocabulary.mockReturnValueOnce(pending.promise)
+    choose('OpenRouter', 'Edit')
+    fireEvent.change(word(), { target: { value: savedTerm } })
+    fireEvent.change(aliases(), { target: { value: 'open router' } })
+    submit()
+    await waitFor(() => expect(api.updateVocabulary).toHaveBeenCalledWith('OpenRouter', {
+      term: savedTerm, aliases: ['open router'],
+    }))
+
+    fireEvent.change(word(), { target: { value: nextTerm } })
+    act(() => aliases().focus())
+    fireEvent.change(aliases(), { target: { value: 'router pro, 路由' } })
+    const saved = vocabulary({ terms: [entry(savedTerm, ['open router']), entry('Codex')] })
+    await act(async () => pending.resolve({ vocabulary: saved }))
+    expect(word()).toHaveValue(nextTerm)
+    expect(aliases()).toHaveValue('router pro, 路由')
+    expect(aliases()).toHaveFocus()
+
+    const updated = vocabulary({ terms: [entry(nextTerm, ['router pro', '路由']), entry('Codex')] })
+    api.updateVocabulary.mockResolvedValueOnce({ vocabulary: updated })
+    fireEvent.keyDown(aliases(), { key: 'Enter' })
+    await waitFor(() => expect(rowActions(nextTerm)).toBeEnabled())
+    expect(api.updateVocabulary).toHaveBeenLastCalledWith(savedTerm, { term: nextTerm, aliases: ['router pro', '路由'] })
+    expect(api.updateVocabulary).toHaveBeenCalledTimes(2)
+  })
+
+  it.each(['success', 'conflict'])('leaves the adjacent word alone after a late %s', async outcome => {
+    await renderSection(vocabulary({ terms: [entry('OpenRouter'), entry('Codex')] }))
+    const pending = pendingReply()
+    api.updateVocabulary.mockReturnValueOnce(pending.promise)
+    choose('OpenRouter', 'Edit')
+    const term = outcome === 'success' ? 'RouterKit' : 'Codex'
+    fireEvent.change(word(), { target: { value: term } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save ↵' }))
+    await waitFor(() => expect(api.updateVocabulary).toHaveBeenCalledWith('OpenRouter', { term, aliases: [] }))
+
+    choose('Codex', 'Edit')
+    act(() => aliases().focus())
+    fireEvent.change(aliases(), { target: { value: 'code x' } })
+    await act(async () => {
+      if (outcome === 'success') pending.resolve({ vocabulary: vocabulary({ terms: [entry('RouterKit'), entry('Codex')] }) })
+      else pending.reject(new ApiError(409, { error: 'conflict' }))
+    })
+    expect(word()).toHaveValue('Codex')
+    expect(aliases()).toHaveValue('code x')
+    expect(aliases()).toHaveFocus()
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(screen.getByRole('button', { name: 'Save ↵' })).toBeEnabled()
+  })
+
+  it('drops a conflict for a name the user has already corrected', async () => {
+    await renderSection(vocabulary({ terms: [entry('OpenRouter'), entry('Codex')] }))
+    const pending = pendingReply()
+    api.updateVocabulary.mockReturnValueOnce(pending.promise)
+    choose('OpenRouter', 'Edit')
+    fireEvent.change(word(), { target: { value: 'Codex' } })
+    submit()
+    await waitFor(() => expect(api.updateVocabulary).toHaveBeenCalledWith('OpenRouter', { term: 'Codex', aliases: [] }))
+    fireEvent.change(word(), { target: { value: 'RouterKit' } })
+    await act(async () => pending.reject(new ApiError(409, { error: 'conflict' })))
+    expect(word()).toHaveValue('RouterKit')
+    expect(word()).not.toHaveAttribute('aria-invalid', 'true')
+    expect(screen.queryByRole('alert')).toBeNull()
+  })
+
+  it.each([
+    { action: 'continue typing', reopen: false, next: 'Codex CLI' },
+    { action: 'cancel and re-enter the same text', reopen: true, next: 'Codex' },
+  ])('keeps the new draft after add when users $action', async ({ reopen, next }) => {
+    await renderSection(vocabulary())
+    const pending = pendingReply<VoiceVocabularyAddResult>()
+    api.addVocabulary.mockReturnValueOnce(pending.promise)
+    add()
+    fireEvent.change(word(), { target: { value: 'Codex' } })
+    submit()
+    await waitFor(() => expect(api.addVocabulary).toHaveBeenCalledWith([{ term: 'Codex', aliases: [] }], { source: 'manual' }))
+
+    if (reopen) {
+      fireEvent.keyDown(word(), { key: 'Escape' })
+      expect(screen.queryByTestId('voice-vocabulary-draft')).toBeNull()
+      add()
+    }
+    fireEvent.change(word(), { target: { value: next } })
+    const saved = vocabulary({ terms: [entry('Codex')] })
+    await act(async () => pending.resolve({ vocabulary: saved, added: 1, merged: 0, skipped: 0 }))
+    expect(word()).toHaveValue(next)
+    expect(word()).toHaveFocus()
+    expect(screen.getByRole('button', { name: 'Save ↵' })).toBeEnabled()
+  })
+
+  it('submits only once when Enter repeats across both fields', async () => {
+    await renderSection(vocabulary())
+    const pending = pendingReply<VoiceVocabularyAddResult>()
+    api.addVocabulary.mockReturnValue(pending.promise)
+    add()
+    fireEvent.change(word(), { target: { value: 'Codex' } })
+    submit()
+    fireEvent.keyDown(word(), { key: 'Enter', repeat: true })
+    fireEvent.keyDown(aliases(), { key: 'Enter' })
+    const saved = vocabulary({ terms: [entry('Codex')] })
+    await act(async () => pending.resolve({ vocabulary: saved, added: 1, merged: 0, skipped: 0 }))
+    expect(api.addVocabulary).toHaveBeenCalledExactlyOnceWith([{ term: 'Codex', aliases: [] }], { source: 'manual' })
+    expect(screen.queryByTestId('voice-vocabulary-draft')).toBeNull()
+  })
+
+  it('keeps each deleting row disabled and returns to the surviving neighbor', async () => {
+    await renderSection(vocabulary({ terms: [entry('A'), entry('B'), entry('C'), entry('D')] }))
+    const first = pendingReply()
+    const second = pendingReply()
+    api.removeVocabulary.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise)
+    choose('A', 'Delete')
+    choose('B', 'Delete')
+    expect.soft(rowActions('A')).toBeDisabled()
+    expect(rowActions('B')).toBeDisabled()
+    expect(rowActions('C')).toBeEnabled()
+    await act(async () => first.resolve({ vocabulary: vocabulary({ terms: [entry('B'), entry('C'), entry('D')] }) }))
+    expect.soft(rowActions('B')).toBeDisabled()
+    await act(async () => second.resolve({ vocabulary: vocabulary({ terms: [entry('C'), entry('D')] }) }))
+    expect(api.removeVocabulary.mock.calls).toEqual([['A'], ['B']])
+    expect(rows()).toHaveLength(2)
+    expect(rowActions('C')).toHaveFocus()
+  })
+})
+
 describe('VoiceVocabularyBulkDialog', () => {
+  it('locks the submitted paste until the reply and allows edits after failure', async () => {
+    const onClose = vi.fn()
+    const pending = Promise.withResolvers<never>()
+    api.addVocabulary.mockReturnValueOnce(pending.promise)
+    render(<VoiceVocabularyBulkDialog open onClose={onClose} vocabulary={vocabulary()} />)
+    const box = screen.getByRole('textbox', { name: 'Vocabulary list' })
+    fireEvent.change(box, { target: { value: 'Nova = nova one' } })
+    const submit = screen.getByRole('button', { name: 'Add 1' })
+    fireEvent.click(submit)
+
+    expect(box).toBeVisible()
+    expect.soft(box).toBeDisabled()
+    expect(box).toHaveValue('Nova = nova one')
+    expect(screen.getByRole('button', { name: 'Cancel' })).toBeDisabled()
+    expect(submit).toBeDisabled()
+    expect(submit).toHaveAttribute('aria-busy', 'true')
+    fireEvent.click(submit)
+    fireEvent.keyDown(document, { key: 'Escape' })
+    expect(onClose).not.toHaveBeenCalled()
+    expect(api.addVocabulary).toHaveBeenCalledExactlyOnceWith([{ term: 'Nova', aliases: ['nova one'] }], { source: 'manual' })
+
+    await act(async () => pending.reject(new Error('offline')))
+    expect(screen.getByRole('alert')).toHaveTextContent('Could not save the vocabulary')
+    expect(box).toBeEnabled()
+    expect(box).toHaveValue('Nova = nova one')
+    expect(submit).toBeEnabled()
+    fireEvent.change(box, { target: { value: 'Orbit' } })
+    api.addVocabulary.mockResolvedValueOnce({
+      vocabulary: vocabulary({ terms: [entry('Orbit')] }), added: 1, merged: 0, skipped: 0,
+    })
+    fireEvent.click(submit)
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1))
+    expect(api.addVocabulary).toHaveBeenCalledTimes(2)
+    expect(api.addVocabulary).toHaveBeenLastCalledWith([{ term: 'Orbit', aliases: [] }], { source: 'manual' })
+  })
+
   it('previews what a paste will do and adds it in one call', async () => {
     await renderSection(vocabulary({ terms: [entry('JSVMP')] }))
     fireEvent.click(screen.getByRole('button', { name: 'Paste list' }))

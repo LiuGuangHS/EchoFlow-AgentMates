@@ -42,12 +42,32 @@ it('counts confirmed holds separately from unknown exits and never resumes an ap
   useTeamPlanStore.setState({ bySession: { lead: entry } })
   render(<TeamRuntimeControls sessionId="lead" />)
   expect(screen.getByRole('status')).toHaveTextContent('Paused · 2/3')
+  expect(screen.getByRole('status')).toHaveTextContent('1 available to resume')
   expect(screen.getByRole('button', { name: 'Pause' })).toBeEnabled()
   expect(screen.getByRole('checkbox', { name: 'Check' })).toBeDisabled()
   act(() => useTeamPlanStore.setState({ bySession: { lead: controlledTeam({ revision: 4, state: 'partial', members: held }) } }))
   expect(screen.queryByRole('button', { name: 'Pause' })).toBeNull()
   expect(screen.getByRole('checkbox', { name: 'Review' })).toBeDisabled()
   expect(screen.getByRole('checkbox', { name: 'Build' })).toBeEnabled()
+})
+
+it('withdraws the resumable count while the control is unconfirmed or changing', () => {
+  useSettingsStore.setState({ locale: 'en' })
+  const runtime = { providerId: 'fixture', modelId: 'old' }
+  const entry = controlledTeam({ revision: 2, state: 'paused', members: [
+    { id: 'a', name: 'Build', sessionId: 'a1', state: 'paused', runtime, selectable: true, requestIds: [] },
+  ] })
+  useTeamPlanStore.setState({ bySession: { lead: entry } })
+  render(<TeamRuntimeControls sessionId="lead" />)
+  expect(screen.getByRole('status')).toHaveTextContent('1 available to resume')
+  for (const change of [
+    { loading: true }, { conflict: true }, { busy: true }, { error: 'offline' },
+    { control: { ...entry.control, state: 'resuming' as const } },
+    { control: { ...entry.control, state: 'pausing' as const } },
+  ]) {
+    act(() => useTeamPlanStore.setState({ bySession: { lead: { ...entry, ...change } } }))
+    expect(screen.getByRole('status')).not.toHaveTextContent('available to resume')
+  }
 })
 
 it('shows a live addition alongside the frozen parent and accepts an equivalent poll during Pause', async () => {
@@ -63,6 +83,8 @@ it('shows a live addition alongside the frozen parent and accepts an equivalent 
   useTeamPlanStore.setState({ bySession: { lead: entry } })
   render(<TeamRuntimeControls sessionId="lead" />)
   expect(screen.getByRole('status')).toHaveTextContent('Paused · 1/2')
+  expect(screen.getByRole('status')).toHaveTextContent('0 available to resume')
+  expect(screen.queryByRole('button', { name: /Resume/ })).toBeNull()
   expect(screen.getByRole('checkbox', { name: 'Review' })).toBeDisabled()
   const pause = screen.getByRole('button', { name: 'Pause' })
   pause.addEventListener('click', () => useTeamPlanStore.setState({ bySession: { lead: structuredClone(entry) } }), { once: true })
@@ -70,14 +92,15 @@ it('shows a live addition alongside the frozen parent and accepts an equivalent 
   expect(send).toHaveBeenCalledExactlyOnceWith(entry.plan, 'pause', 2, expect.any(String), undefined)
 })
 
-it.each(['approval', 'control'])('retires a rendered resume and selection when the %s changes during click', change => {
+it.each(['approval', 'control', 'team'])('retires a rendered resume and selection when the %s changes during click', change => {
   useSettingsStore.setState({ locale: 'en' })
   const runtime = { providerId: 'fixture', modelId: 'old' }
   const entry = controlledTeam({ revision: 1, state: 'paused', members: [
     { id: 'a', name: 'Build', sessionId: 'a1', state: 'paused', runtime, selectable: true, requestIds: [] },
   ] })
-  const next = change === 'approval' ? controlledTeam(entry.control, 'retry')
-    : controlledTeam({ ...entry.control, revision: 2 })
+  const next = controlledTeam(entry.control, change === 'approval' ? 'retry' : 'approve')
+  if (change === 'control') next.control = { ...entry.control, revision: 2 }
+  if (change === 'team') next.plan.teamName = 'other-team'
   const send = vi.spyOn(teamPlansApi, 'control').mockResolvedValue(next)
   const approve = vi.spyOn(teamPlansApi, 'act').mockResolvedValue(next)
   useTeamPlanStore.setState({ bySession: { lead: entry } })
@@ -148,6 +171,7 @@ it('pauses after a remote launch and resumes only the selected failed member wit
   expect(pause).toBeEnabled()
   fireEvent.click(pause)
   const build = await screen.findByRole('checkbox', { name: 'Build' })
+  expect(screen.getByRole('status')).toHaveTextContent('2 available to resume')
   expect(send).toHaveBeenCalledTimes(1)
   expect(send).toHaveBeenCalledWith(plan, 'pause', 4, expect.any(String), undefined)
   expect(screen.getByRole('checkbox', { name: 'Review' })).toBeDisabled()

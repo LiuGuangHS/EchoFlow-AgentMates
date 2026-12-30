@@ -26,7 +26,11 @@ import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
 import { EmptyState } from '@/components/ui/EmptyState'
 import { ErrorState } from '@/components/ui/ErrorState'
 import { LoadingState } from '@/components/ui/LoadingState'
+import { SearchField } from '@/components/ui/SearchField'
 import type { PluginSummary } from '../../types/plugin'
+import { useExtensionList } from '@/components/skills/useExtensionWorkspace'
+import { ExtensionListFeedback } from '@/components/skills/ExtensionListFeedback'
+import { canMutatePlugin, PluginStatus } from '@/components/plugins/PluginStatus'
 
 type PluginBucket = 'attention' | 'enabled' | 'disabled'
 type BatchAction = 'enable' | 'disable'
@@ -49,33 +53,34 @@ function activeSession(state: ReturnType<typeof useSessionStore.getState>) {
 export function PluginList() {
   const {
     plugins,
+    pluginsContext,
     marketplaces,
     summary,
     lastReloadSummary,
     isLoading,
+    isDetailLoading,
     isApplying,
     error,
     fetchPlugins,
     fetchPluginDetail,
+    clearSelection: cancelDetail,
     reloadPlugins,
     bulkEnablePlugins,
     bulkDisablePlugins,
   } = usePluginStore()
-  const session = useSessionStore(activeSession)
-  const activeSessionId = useSessionStore((s) => s.activeSessionId)
+  const owner = connectionSignal()
+  const {
+    cwd: currentWorkDir, activeSessionId, readOnly, available,
+    searchQuery, setSearchQuery, refresh, openDetail, retry, detailRequested,
+  } = useExtensionList('plugins', fetchPlugins, usePluginStore.getState, owner)
   const addToast = useUIStore((s) => s.addToast)
   const t = useTranslation()
   const [selectedKeys, setSelectedKeys] = useState<Set<string>>(() => new Set())
   const [batch, setBatch] = useState<BatchConfirmation | null>(null)
   const contextVersion = useRef(0)
-  const currentWorkDir = session?.workDir || undefined
-  const owner = connectionSignal()
 
   useEffect(() => {
-    void fetchPlugins(currentWorkDir)
-  }, [fetchPlugins, currentWorkDir, owner])
-
-  useEffect(() => {
+    if (readOnly) return
     // Observe each transition, including a switch away and back in one render.
     const invalidate = () => {
       contextVersion.current++
@@ -107,7 +112,17 @@ export function PluginList() {
       unsubscribeList()
       owner.removeEventListener('abort', invalidate)
     }
-  }, [owner])
+  }, [owner, readOnly])
+
+  const query = readOnly ? searchQuery.trim().toLocaleLowerCase() : ''
+  const visiblePlugins = useMemo(() => {
+    if (!query) return plugins
+    return plugins.filter(plugin =>
+      [plugin.name, plugin.id, plugin.description, plugin.marketplace].some(field =>
+        field?.toLocaleLowerCase().includes(query),
+      ),
+    )
+  }, [plugins, query])
 
   const grouped = useMemo(() => {
     const buckets: Record<PluginBucket, PluginSummary[]> = {
@@ -116,7 +131,7 @@ export function PluginList() {
       disabled: [],
     }
 
-    for (const plugin of plugins) {
+    for (const plugin of visiblePlugins) {
       if (plugin.hasErrors) {
         buckets.attention.push(plugin)
       } else if (plugin.enabled) {
@@ -127,7 +142,7 @@ export function PluginList() {
     }
 
     return buckets
-  }, [plugins])
+  }, [visiblePlugins])
 
   const selectedPlugins = useMemo(
     () => plugins.filter(plugin => selectedKeys.has(selectionKey(plugin)) && canMutatePlugin(plugin)),
@@ -161,6 +176,7 @@ export function PluginList() {
   }
 
   const handleReload = async () => {
+    if (readOnly) return
     const version = contextVersion.current
     const sessionId = activeSessionId || undefined
     try {
@@ -211,7 +227,7 @@ export function PluginList() {
   }
 
   const handleBatchConfirm = async () => {
-    if (!batch) return
+    if (readOnly || !batch) return
     setBatch(null)
     const { action, targets, keys, cwd, sessionId } = batch
     const current = () => !batch.owner.aborted && batch.version === contextVersion.current
@@ -263,31 +279,35 @@ export function PluginList() {
     }
   }
 
-  if (isLoading) {
+  if (!available) return null
+  if (isLoading || (readOnly && pluginsContext !== currentWorkDir)) {
     return <LoadingState label={t('common.loading')} labelHidden />
   }
-
-  if (error) {
-    // Was a bare red line of text with no role, so a screen reader only found
-    // the failure by walking into it.
-    return <ErrorState title={error} retryLabel={t('settings.plugins.refresh')} onRetry={() => void fetchPlugins(currentWorkDir)} />
+  if (readOnly && isDetailLoading) {
+    return <ExtensionListFeedback backLabel={t('settings.plugins.back')} onBack={cancelDetail} />
   }
+
+  if (error && !readOnly) {
+    return <ErrorState title={error} retryLabel={t('settings.plugins.refresh')} onRetry={refresh} />
+  }
+  const failure = error && <ExtensionListFeedback error={error} retry={retry} />
+  if (failure && !detailRequested) return failure
 
   if (plugins.length === 0) {
     return (
       <EmptyState
         icon={<Puzzle size={20} strokeWidth={1.75} aria-hidden="true" />}
         title={t('settings.plugins.empty')}
-        description={t('settings.plugins.emptyHint')}
-        action={{ label: t('settings.plugins.refresh'), onClick: () => void fetchPlugins(currentWorkDir) }}
+        description={readOnly ? undefined : t('settings.plugins.emptyHint')}
+        className={readOnly ? '[&_button]:min-h-11' : undefined}
+        action={{ label: t('settings.plugins.refresh'), onClick: refresh }}
       />
     )
   }
 
   return (
-    <div className="flex min-w-0 flex-col gap-6">
-      {/* The page head above already names this page, so the list opens on
-          its numbers and the two runtime actions rather than a second title. */}
+    <div className={cx('flex min-w-0 flex-col gap-6', readOnly && '[overflow-wrap:anywhere] [&_button]:min-h-11')}>
+      {failure}
       <div className="flex flex-col gap-3">
         <div className="grid min-w-0 grid-cols-2 gap-3 md:grid-cols-4">
           <SummaryCard
@@ -302,107 +322,118 @@ export function PluginList() {
           />
           <SummaryCard
             label={t('settings.plugins.summary.attention')}
-            value={String(grouped.attention.length)}
+            value={String(plugins.filter(plugin => plugin.hasErrors).length)}
             icon={TriangleAlert}
           />
-          <SummaryCard
-            label={t('settings.plugins.summary.marketplaces')}
-            value={String(summary?.marketplaceCount ?? marketplaces.length)}
-            icon={Store}
-          />
+          {readOnly ? (
+            <SummaryCard
+              label={t('settings.plugins.status.disabled')}
+              value={String(plugins.filter(plugin => !plugin.enabled).length)}
+              icon={ToggleLeft}
+            />
+          ) : (
+            <SummaryCard
+              label={t('settings.plugins.summary.marketplaces')}
+              value={String(summary?.marketplaceCount ?? marketplaces.length)}
+              icon={Store}
+            />
+          )}
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
-          <p className="min-w-0 flex-1 text-xs text-[var(--color-text-tertiary)]">
-            {lastReloadSummary && t('settings.plugins.lastReload', {
-              enabled: String(lastReloadSummary.enabled),
-              skills: String(lastReloadSummary.skills),
-              errors: String(lastReloadSummary.errors),
-            })}
-          </p>
+          {readOnly ? (
+            <SearchField
+              size="xl"
+              containerClassName="min-w-[9rem] flex-1"
+              label={t('extensions.searchPlugins')}
+              placeholder={t('extensions.searchPlugins')}
+              value={searchQuery}
+              onChange={setSearchQuery}
+              clearLabel={t('common.clearSearch')}
+            />
+          ) : (
+            <p className="min-w-0 flex-1 text-xs text-[var(--color-text-tertiary)]">
+              {lastReloadSummary && t('settings.plugins.lastReload', {
+                enabled: String(lastReloadSummary.enabled),
+                skills: String(lastReloadSummary.skills),
+                errors: String(lastReloadSummary.errors),
+              })}
+            </p>
+          )}
           <div className="flex flex-wrap gap-2">
             <Button
               variant="secondary"
               size="base"
               icon={<RefreshCw size={14} strokeWidth={1.75} aria-hidden="true" />}
-              onClick={() => void fetchPlugins(currentWorkDir)}
+              onClick={refresh}
             >
               {t('settings.plugins.refresh')}
             </Button>
-            <Button
-              size="base"
-              icon={<RotateCw size={14} strokeWidth={1.75} aria-hidden="true" />}
-              onClick={handleReload}
-              loading={isApplying}
-            >
-              {t('settings.plugins.apply')}
-            </Button>
+            {!readOnly && (
+              <Button
+                size="base"
+                icon={<RotateCw size={14} strokeWidth={1.75} aria-hidden="true" />}
+                onClick={handleReload}
+                loading={isApplying}
+              >
+                {t('settings.plugins.apply')}
+              </Button>
+            )}
           </div>
         </div>
       </div>
 
       {/* Batch selection: one quiet bar, filled only while something is picked. */}
-      <div
-        className={cx(
-          'flex flex-col gap-2 rounded-[var(--radius-lg)] border border-[var(--color-border)] px-4 py-2.5 sm:flex-row sm:items-center sm:justify-between',
-          selectedPlugins.length > 0 ? 'bg-[var(--color-surface-selected)]' : 'bg-[var(--color-surface-container-lowest)]',
-        )}
-      >
-        <div className="flex min-w-0 items-center gap-2 text-[13px] text-[var(--color-text-secondary)]">
-          <ListChecks className="flex-shrink-0 text-[var(--color-text-tertiary)]" size={14} strokeWidth={1.75} aria-hidden="true" />
-          <span className="font-medium text-[var(--color-text-primary)]">
-            {t('settings.plugins.selectionCount', { count: String(selectedPlugins.length) })}
-          </span>
-          {selectedPlugins.length > 0 && (
-            <Button variant="ghost" size="sm" onClick={clearSelection}>
-              {t('settings.plugins.clearSelection')}
-            </Button>
+      {!readOnly && (
+        <div
+          className={cx(
+            'flex flex-col gap-2 rounded-[var(--radius-lg)] border border-[var(--color-border)] px-4 py-2.5 sm:flex-row sm:items-center sm:justify-between',
+            selectedPlugins.length > 0 ? 'bg-[var(--color-surface-selected)]' : 'bg-[var(--color-surface-container-lowest)]',
           )}
+        >
+          <div className="flex min-w-0 items-center gap-2 text-[13px] text-[var(--color-text-secondary)]">
+            <ListChecks className="flex-shrink-0 text-[var(--color-text-tertiary)]" size={14} strokeWidth={1.75} aria-hidden="true" />
+            <span className="font-medium text-[var(--color-text-primary)]">
+              {t('settings.plugins.selectionCount', { count: String(selectedPlugins.length) })}
+            </span>
+            {selectedPlugins.length > 0 && (
+              <Button variant="ghost" size="sm" onClick={clearSelection}>
+                {t('settings.plugins.clearSelection')}
+              </Button>
+            )}
+          </div>
+          <div className="flex flex-wrap gap-2 sm:justify-end">
+            <Button
+              size="sm"
+              icon={<ToggleRight size={14} strokeWidth={1.75} aria-hidden="true" />}
+              disabled={enableCandidates.length === 0 || isApplying}
+              onClick={() => openBatch('enable')}
+            >
+              {t('settings.plugins.enableSelected')}
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
+              icon={<ToggleLeft size={14} strokeWidth={1.75} aria-hidden="true" />}
+              disabled={disableCandidates.length === 0 || isApplying}
+              onClick={() => openBatch('disable')}
+            >
+              {t('settings.plugins.disableSelected')}
+            </Button>
+          </div>
         </div>
-        <div className="flex flex-wrap gap-2 sm:justify-end">
-          <Button
-            size="sm"
-            icon={<ToggleRight size={14} strokeWidth={1.75} aria-hidden="true" />}
-            disabled={enableCandidates.length === 0 || isApplying}
-            onClick={() => openBatch('enable')}
-          >
-            {t('settings.plugins.enableSelected')}
-          </Button>
-          <Button
-            variant="secondary"
-            size="sm"
-            icon={<ToggleLeft size={14} strokeWidth={1.75} aria-hidden="true" />}
-            disabled={disableCandidates.length === 0 || isApplying}
-            onClick={() => openBatch('disable')}
-          >
-            {t('settings.plugins.disableSelected')}
-          </Button>
-        </div>
-      </div>
+      )}
 
-      {renderGroup('attention', grouped.attention, {
-        fetchPluginDetail,
-        cwd: currentWorkDir,
+      {visiblePlugins.length === 0 && <EmptyState title={t('extensions.empty')} />}
+      {(['attention', 'enabled', 'disabled'] as const).map(bucket => renderGroup(bucket, grouped[bucket], {
+        onOpen: id => openDetail(() => fetchPluginDetail(id, currentWorkDir)),
         t,
         selectedKeys,
+        readOnly,
         onToggleSelection: togglePluginSelection,
-      })}
-      {renderGroup('enabled', grouped.enabled, {
-        fetchPluginDetail,
-        cwd: currentWorkDir,
-        t,
-        selectedKeys,
-        onToggleSelection: togglePluginSelection,
-      })}
-      {renderGroup('disabled', grouped.disabled, {
-        fetchPluginDetail,
-        cwd: currentWorkDir,
-        t,
-        selectedKeys,
-        onToggleSelection: togglePluginSelection,
-      })}
+      }))}
 
-      {marketplaces.length > 0 && (
+      {!readOnly && marketplaces.length > 0 && (
         <section className="min-w-0">
           <GroupHeading title={t('settings.plugins.marketplacesTitle')} hint={t('settings.plugins.marketplacesHint')} />
           <Card radius="lg" surface="lowest" padding="none" className="divide-y divide-[var(--color-border)] overflow-hidden">
@@ -441,28 +472,30 @@ export function PluginList() {
         </section>
       )}
 
-      <ConfirmDialog
-        open={batch !== null}
-        onClose={() => setBatch(null)}
-        onConfirm={handleBatchConfirm}
-        title={t(batch?.action === 'enable' ? 'settings.plugins.bulkEnableTitle' : 'settings.plugins.bulkDisableTitle',
-          { count: String(batch?.targets.length ?? 0) })}
-        body={t(batch?.action === 'enable' ? 'settings.plugins.bulkEnableBody' : 'settings.plugins.bulkDisableBody',
-          { names: batch?.names ?? '' })}
-        confirmLabel={batch?.action === 'enable' ? t('settings.plugins.enable') : t('settings.plugins.disable')}
-        cancelLabel={t('common.cancel')}
-        confirmVariant={batch?.action === 'disable' ? 'danger' : 'primary'}
-        loading={isApplying}
-      />
+      {!readOnly && (
+        <ConfirmDialog
+          open={batch !== null}
+          onClose={() => setBatch(null)}
+          onConfirm={handleBatchConfirm}
+          title={t(batch?.action === 'enable' ? 'settings.plugins.bulkEnableTitle' : 'settings.plugins.bulkDisableTitle',
+            { count: String(batch?.targets.length ?? 0) })}
+          body={t(batch?.action === 'enable' ? 'settings.plugins.bulkEnableBody' : 'settings.plugins.bulkDisableBody',
+            { names: batch?.names ?? '' })}
+          confirmLabel={batch?.action === 'enable' ? t('settings.plugins.enable') : t('settings.plugins.disable')}
+          cancelLabel={t('common.cancel')}
+          confirmVariant={batch?.action === 'disable' ? 'danger' : 'primary'}
+          loading={isApplying}
+        />
+      )}
     </div>
   )
 }
 
 type RenderGroupOptions = {
-  fetchPluginDetail: (id: string, cwd?: string) => Promise<void>
-  cwd: string | undefined
+  onOpen: (id: string) => void
   t: ReturnType<typeof useTranslation>
   selectedKeys: Set<string>
+  readOnly: boolean
   onToggleSelection: (key: string, selected: boolean) => void
 }
 
@@ -485,8 +518,8 @@ function renderGroup(
   bucket: PluginBucket,
   items: PluginSummary[],
   {
-    fetchPluginDetail,
-    cwd,
+    onOpen,
+    readOnly,
     t,
     selectedKeys,
     onToggleSelection,
@@ -520,7 +553,7 @@ function renderGroup(
                 selected ? 'bg-[var(--color-surface-selected)]' : 'hover:bg-[var(--color-surface-hover)]',
               )}
             >
-              {canMutatePlugin(plugin) ? (
+              {!readOnly && (canMutatePlugin(plugin) ? (
                 <Checkbox
                   label={t('settings.plugins.selectPlugin', { name: plugin.name })}
                   labelHidden
@@ -530,10 +563,10 @@ function renderGroup(
                 />
               ) : (
                 <span className="mt-1 h-5 w-5 shrink-0" aria-hidden="true" />
-              )}
+              ))}
               <button
                 type="button"
-                onClick={() => void fetchPluginDetail(plugin.id, cwd)}
+                onClick={() => onOpen(plugin.id)}
                 className="flex min-w-0 flex-1 items-start gap-3 rounded-[var(--radius-sm)] text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--color-surface)]"
               >
                 <span
@@ -553,9 +586,9 @@ function renderGroup(
                     <span className="break-all text-[13px] font-medium text-[var(--color-text-primary)]">
                       {plugin.name}
                     </span>
-                    <StatusPill plugin={plugin} />
+                    <PluginStatus plugin={plugin} />
                     <ScopePill scope={plugin.scope} />
-                    {plugin.version && <Badge mono>v{plugin.version}</Badge>}
+                    {plugin.version && <Badge mono wrap className="max-w-full">v{plugin.version}</Badge>}
                   </div>
                   <p className="mt-0.5 break-words text-xs leading-5 text-[var(--color-text-secondary)]">
                     {plugin.description || t('settings.plugins.noDescription')}
@@ -571,7 +604,7 @@ function renderGroup(
                     {plugin.componentCounts.mcpServers > 0 && (
                       <span>{t('settings.plugins.capability.mcpServers', { count: String(plugin.componentCounts.mcpServers) })}</span>
                     )}
-                    {plugin.errors.length > 0 && (
+                    {!readOnly && plugin.errors.length > 0 && (
                       <span className="text-[var(--color-error)]">
                         {t('settings.plugins.errorCount', { count: String(plugin.errors.length) })}
                       </span>
@@ -591,10 +624,6 @@ function renderGroup(
       </Card>
     </section>
   )
-}
-
-function canMutatePlugin(plugin: PluginSummary) {
-  return !plugin.isBuiltin && (plugin.scope === 'user' || plugin.scope === 'project' || plugin.scope === 'local')
 }
 
 function selectionKey(plugin: PluginSummary) {
@@ -625,22 +654,6 @@ function SummaryCard({
         {value}
       </div>
     </Card>
-  )
-}
-
-function StatusPill({ plugin }: { plugin: PluginSummary }) {
-  const t = useTranslation()
-
-  if (plugin.hasErrors) {
-    return <Badge tone="danger">{t('settings.plugins.status.attention')}</Badge>
-  }
-
-  return (
-    <Badge tone={plugin.enabled ? 'success' : 'neutral'}>
-      {plugin.enabled
-        ? t('settings.plugins.status.enabled')
-        : t('settings.plugins.status.disabled')}
-    </Badge>
   )
 }
 

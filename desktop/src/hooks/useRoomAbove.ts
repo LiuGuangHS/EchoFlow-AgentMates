@@ -7,6 +7,14 @@ const MENU_GAP = 8
 
 type MenuSide = 'top' | 'bottom'
 
+type RoomOptions = {
+  allowBelow?: boolean
+  /** Keep the menu above if the preferred height fits, even when there is more space below. */
+  preferredHeight?: number
+  /** The fixed edge of the overlay, used to measure width inside a split workspace. */
+  align?: 'left' | 'right'
+}
+
 const CLIPPING_OVERFLOW = /^(hidden|clip|auto|scroll)$/
 
 /**
@@ -116,7 +124,11 @@ function observeMove(element: Element, onMove: () => void): () => void {
  * With `allowBelow`, choose the roomier side and measure from the containing
  * card, independently of the menu's current side or asynchronously loaded rows.
  */
-export function useRoomAbove<T extends HTMLElement>({ allowBelow = false }: { allowBelow?: boolean } = {}) {
+export function useRoomAbove<T extends HTMLElement>({
+  allowBelow = false,
+  preferredHeight = Infinity,
+  align = 'left',
+}: RoomOptions = {}) {
   const [position, setPosition] = useState<{ room?: number, side: MenuSide, width?: number }>({ side: 'top' })
   const nodeRef = useRef<T | null>(null)
   const cleanupRef = useRef<(() => void) | null>(null)
@@ -135,11 +147,12 @@ export function useRoomAbove<T extends HTMLElement>({ allowBelow = false }: { al
       const anchor = allowBelow ? node.offsetParent?.getBoundingClientRect() : undefined
       const above = Math.max(0, Math.floor((anchor ? anchor.top - MENU_GAP : rect.bottom) - top - EDGE_GAP))
       const bottom = Math.min(view.innerHeight, bounds?.bottom ?? view.innerHeight)
-      // A split workspace can clip a left-aligned menu well before the window edge.
+      const left = Math.max(0, bounds?.left ?? 0)
       const right = Math.min(view.innerWidth, bounds?.right ?? view.innerWidth)
-      const width = Math.max(0, Math.floor(right - rect.left - EDGE_GAP))
+      const availableWidth = align === 'right' ? rect.right - left : right - rect.left
+      const width = Math.max(0, Math.floor(availableWidth - EDGE_GAP))
       const below = anchor ? Math.max(0, Math.floor(bottom - anchor.bottom - MENU_GAP - EDGE_GAP)) : 0
-      const side = below > above ? 'bottom' : 'top'
+      const side = above < preferredHeight && below > above ? 'bottom' : 'top'
       const room = side === 'bottom' ? below : above
       setPosition(current => current.room === room && current.side === side && current.width === width
         ? current
@@ -160,7 +173,7 @@ export function useRoomAbove<T extends HTMLElement>({ allowBelow = false }: { al
       observer?.disconnect()
       if (allowBelow) view.removeEventListener('scroll', measure, true)
     }
-  }, [allowBelow])
+  }, [align, allowBelow, preferredHeight])
 
   const measuredRef = useCallback((node: T | null) => {
     nodeRef.current = node

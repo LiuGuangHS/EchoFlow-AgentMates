@@ -1,13 +1,18 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { Button } from '@/components/ui/Button'
+import { ErrorState } from '@/components/ui/ErrorState'
+import { SessionStatusSummary } from '@/components/chat/LocalSlashCommandPanel'
+import { SessionMcpRefresh, SessionStatusCheck } from '@/components/composite/SessionMcpStatus'
 import { SettingsPageHeader, SettingsSection } from '@/components/settings/SettingsSection'
 import { getDesktopHost } from '@/lib/desktopHost'
 import type { DeepSeekHarnessStatus, RuntimeDiscoveryResult, RuntimeInstallation } from '@/lib/desktopHost/types'
 import { useTranslation } from '@/i18n'
 import { useSessionCliRuntimeStore } from '@/stores/sessionCliRuntimeStore'
 import { isDesktopRuntime } from '@/lib/desktopRuntime'
-import { getPhoneWorkspace } from '@/lib/phoneWorkspace'
-import { AgentPreferences, RuntimeBehaviorSettings } from './RuntimeBehaviorSettings'
+import { getPhoneWorkspace, isPhoneWorkspaceMode, type PhoneWorkspace } from '@/lib/phoneWorkspace'
+import { useSessionStore } from '@/stores/sessionStore'
+import { isPhoneWorkspaceSession } from '../../../../src/shared/phoneWorkspace'
+import { AgentPreferences, RuntimeBehaviorSettings, useSettingsConnection } from './RuntimeBehaviorSettings'
 import { AgentAutomationSettings, type PhoneAutomation } from '@/components/settings/AgentAutomationSettings'
 import { AntigravityControls } from '@/components/settings/AntigravityControls'
 import { CliRuntimeSelector } from '@/components/controls/CliRuntimeSelector'
@@ -25,14 +30,18 @@ const initialDeepSeekStatus: DeepSeekHarnessStatus = {
 
 export function RuntimeSettings({ phoneAutomation }: { phoneAutomation?: PhoneAutomation }) {
   const t = useTranslation()
-  if (getPhoneWorkspace()) {
+  const workspace = getPhoneWorkspace()
+  if (workspace || isPhoneWorkspaceMode()) {
     return (
       <div className="w-full min-w-0">
         <SettingsPageHeader title={t('settings.runtime.title')} />
-        <AgentPreferences>
-          <RuntimeBehaviorSettings inline />
-          <AgentAutomationSettings inline phoneAutomation={phoneAutomation} />
-        </AgentPreferences>
+        <CurrentSessionStatus />
+        {workspace && (
+          <AgentPreferences>
+            <RuntimeBehaviorSettings inline />
+            <AgentAutomationSettings inline phoneAutomation={phoneAutomation} />
+          </AgentPreferences>
+        )}
       </div>
     )
   }
@@ -45,6 +54,54 @@ export function RuntimeSettings({ phoneAutomation }: { phoneAutomation?: PhoneAu
       <ClaudeCodeRuntimeCard />
       <DeepSeekHarnessCard />
     </div>
+  )
+}
+
+function CurrentSessionStatus() {
+  const t = useTranslation()
+  const detailsId = useId()
+  const workspace = getPhoneWorkspace()
+  const { owner } = useSettingsConnection()
+  const [expandedHost, setExpandedHost] = useState<{ workspace: PhoneWorkspace; owner: AbortSignal }>()
+  const expanded = expandedHost?.workspace === workspace && expandedHost?.owner === owner
+  // Settings owns the active tab. AppShell keeps the current chat in SessionStore.
+  const session = useSessionStore(state => state.sessions.find(item =>
+    item.id === state.activeSessionId && !item.archived && isPhoneWorkspaceSession(item.id),
+  ))
+  const loading = useSessionStore(state => state.isLoading)
+  const error = useSessionStore(state => state.error)
+  const title = t('slash.inspector.title')
+  if (!workspace?.connected) {
+    return <SettingsSection title={title}><ErrorState title={t('workspace.loadError')} /></SettingsSection>
+  }
+  if (!session) {
+    const message = loading ? 'common.loading' : error ? 'sidebar.sessionListFailed' : 'slash.inspector.error.noActiveSession'
+    return <SettingsSection title={title} description={t(message)} />
+  }
+  return (
+    <SettingsSection
+      title={title}
+      description={<span className="line-clamp-2 [overflow-wrap:anywhere]">{session.title || t('tabs.untitled')}</span>}
+      action={
+        <Button
+          variant="secondary"
+          className="min-h-11"
+          aria-expanded={expanded}
+          aria-controls={expanded ? detailsId : undefined}
+          onClick={() => setExpandedHost(expanded ? undefined : { workspace, owner })}
+        >
+          {t(expanded ? 'tool.showLess' : 'mobile.approval.viewDetails')}
+        </Button>
+      }
+    >
+      {expanded && (
+        <div id={detailsId}>
+          <SessionStatusCheck key={session.id} sessionId={session.id}>
+            {(data, refresh) => <SessionStatusSummary data={data} action={<SessionMcpRefresh onRefresh={refresh} />} />}
+          </SessionStatusCheck>
+        </div>
+      )}
+    </SettingsSection>
   )
 }
 

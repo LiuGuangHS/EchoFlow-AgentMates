@@ -202,6 +202,32 @@ describe('Stop & Close', () => {
     }
   })
 
+  it('preserves a recovered rewind draft and the current composer after Stop & Close acceptance', async () => {
+    const id = 'stop-after-rewind'
+    const send = vi.spyOn(wsManager, 'send').mockImplementation(() => {})
+    onTestFinished(() => { send.mockRestore() })
+    openPlaceholder(id, { connectionState: 'connected', chatState: 'thinking', stopTurnId: 'later-turn' })
+    const store = useChatStore.getState()
+    const draft = { content: 'Original', displayContent: 'Original', paused: true, recoveredFromRewind: true } as const
+    const rowId = store.queueUserMessage(id, draft)
+    const { tabs } = useTabStore.getState()
+    closeTabsWithPolicy(tabs, getRunningSessionIds(tabs), true)
+    expect(disconnectSession).not.toHaveBeenCalled()
+    const newer = { input: 'Later', attachments: [{ id: 'file', type: 'file' as const, name: 'later.pdf' }] }
+    store.setComposerDraft(id, newer)
+    store.handleServerMessage(id, { type: 'stop_accepted' })
+    await Promise.resolve()
+
+    expect(disconnectSession).toHaveBeenCalledExactlyOnceWith(id, { keepTranscript: true })
+    expect(useTabStore.getState().tabs).toHaveLength(0)
+    await expect(reopenClosedSessionTab()).resolves.toBe(true)
+    expect(store.getSession(id).queuedUserMessages).toMatchObject([{ ...draft, id: rowId }])
+    expect(store.getSession(id).composerDraft).toEqual(newer)
+    expect(send).toHaveBeenCalledExactlyOnceWith(id, {
+      type: 'stop_generation', target: expect.objectContaining({ sessionId: id, turnId: 'later-turn' }),
+    })
+  })
+
   it('does not close a new turn that starts before the previous Stop callback', async () => {
     const send = vi.spyOn(wsManager, 'send').mockImplementation(() => {})
     const id = 'new-turn'

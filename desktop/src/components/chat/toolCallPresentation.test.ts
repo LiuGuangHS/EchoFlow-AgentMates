@@ -51,6 +51,16 @@ describe('countDiffLines', () => {
     expect(countDiffLines('x'.repeat(500_000), 'y')).toBeNull()
   })
 
+  it('bounds both the expanded text size and the edit distance for large previews', () => {
+    const shared = 'context\n'.repeat(5000)
+    const before = shared + 'old\n'
+    const after = shared + 'new\nextra\n'
+    expect(countDiffLines(before, after)).toBeNull()
+    expect(countDiffLines(before, after, 'expanded')).toEqual({ additions: 2, deletions: 1 })
+    expect(countDiffLines('x'.repeat(120_000), 'y', 'expanded')).toBeNull()
+    expect(countDiffLines('old\n'.repeat(2048), 'new\n'.repeat(2048), 'expanded')).toBeNull()
+  })
+
   it('does not count a deletion for a brand-new file', () => {
     // Write diffs against ''. Splitting '' yields [''], which used to report a
     // phantom "−1" on every new file.

@@ -20,6 +20,7 @@ function inferLanguage(filePath: string): string {
   const ext = filePath.split('.').pop()?.toLowerCase()
   const langMap: Record<string, string> = {
     ts: 'typescript', tsx: 'tsx', js: 'javascript', jsx: 'jsx',
+    cjs: 'javascript', mjs: 'javascript',
     py: 'python', rs: 'rust', go: 'go', rb: 'ruby',
     json: 'json', yaml: 'yaml', yml: 'yaml', toml: 'toml',
     md: 'markdown', css: 'css', html: 'markup', xml: 'markup',

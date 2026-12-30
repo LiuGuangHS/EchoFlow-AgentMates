@@ -384,6 +384,38 @@ describe('ProviderSettings EchoFlow official account entry', () => {
     }))
   })
 
+  it('blocks unsupported token JSON edits but still fills supported model fields', async () => {
+    vi.mocked(providersApi.getSettings).mockResolvedValue({ env: { CUSTOM_ENV: 'existing' }, keep: true })
+    render(<ProviderSettings />)
+    fireEvent.click(await screen.findByRole('button', { name: L('echoflowsihub.tokens') }))
+    fireEvent.click(screen.getByRole('button', { name: L('echoflowsihub.advanced') }))
+    const dialog = within(await screen.findByRole('dialog'))
+    const editor = dialog.getByRole('textbox', { name: 'Settings JSON' }) as HTMLTextAreaElement
+    await waitFor(() => expect(editor.value).toContain('CUSTOM_ENV'))
+    const add = dialog.getByRole('button', { name: 'Add' })
+    const env = { ANTHROPIC_MODEL: 'pasted-model', CUSTOM_ENV: 'existing' }
+    for (const draft of [{ env: { ...env, CUSTOM_ENV: 'changed' } }, { env, extra: 'new' }]) {
+      fireEvent.change(editor, { target: { value: JSON.stringify(draft) } })
+      expect(dialog.getByPlaceholderText(L('settings.providers.modelIdPlaceholder'))).toHaveValue('pasted-model')
+      expect(add).toBeDisabled()
+      expect(dialog.getByRole('alert')).toHaveTextContent(L('settings.providers.tokenSettingsUnsupported'))
+      expect(JSON.parse(editor.value)).toMatchObject(draft)
+      fireEvent.click(add)
+      expect(apiMocks.createProviderFromToken).not.toHaveBeenCalled()
+    }
+    fireEvent.change(editor, { target: { value: JSON.stringify({ env, keep: true }) } })
+    expect(dialog.queryByRole('alert')).toBeNull()
+    vi.mocked(providersApi.list).mockRejectedValueOnce(new Error('offline'))
+    fireEvent.click(add)
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    expect(await screen.findByText(L('settings.providers.savedRefreshFailed'))).toHaveAttribute('role', 'alert')
+    expect(apiMocks.createProviderFromToken).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      tokenId: 'shared-token-id', models: expect.objectContaining({ main: 'pasted-model' }),
+    }))
+    expect(apiMocks.createProviderFromToken.mock.lastCall![0]).not.toHaveProperty('settingsChanges')
+    expect(providersApi.create).not.toHaveBeenCalled()
+  })
+
   it('creates a provider from the account token through the real add-from-token callback', async () => {
     render(<ProviderSettings />)
 

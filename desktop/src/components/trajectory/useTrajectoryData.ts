@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { projectPhoneTrajectory } from '../../../../src/shared/trajectory'
 import { ApiError } from '../../api/client'
 import { trajectoryApi } from '../../api/trajectory'
+import { getPhoneWorkspace, type PhoneWorkspace } from '../../lib/phoneWorkspace'
 import { mergeRows } from '../../lib/trajectory/mergeRows'
 import { createTrajectoryReader, trajectoryConnectionId } from '../../lib/trajectory/sharedRead'
 import type { TrajectoryPage, TrajectoryRequestMetrics, TrajectoryRow } from '../../types/trajectory'
@@ -41,6 +43,15 @@ const CACHE_LIMIT = 12
 const cache = new Map<string, TrajectoryDataState>()
 const pages = createTrajectoryReader<TrajectoryPage>()
 const activeViews = new Map<string, { generation: number; tails: Set<() => Promise<void>> }>()
+const phoneHosts = new WeakMap<PhoneWorkspace, number>()
+let nextPhoneHost = 0
+
+// Two computers can have the same session UUID. The native host owns its
+// cursors and cached rows, including while a previous view is being retired.
+export function trajectoryScopeKey(connection: number, sessionId: string, phone?: PhoneWorkspace, agentId?: string) {
+  if (phone && !phoneHosts.has(phone)) phoneHosts.set(phone, ++nextPhoneHost)
+  return JSON.stringify([connection, sessionId, phone && phoneHosts.get(phone), agentId])
+}
 
 function remember(key: string, state: TrajectoryDataState) {
   cache.delete(key)
@@ -56,7 +67,8 @@ export function clearTrajectoryDataCache() {
 export const APPEND_THROTTLE_MS = 1500
 export const RUNNING_POLL_MS = 4000
 
-function errorMessage(error: unknown): string {
+function errorMessage(error: unknown, phone?: PhoneWorkspace): string {
+  if (phone) return 'trajectory.loadFailed'
   return error instanceof Error ? error.message : String(error)
 }
 
@@ -107,13 +119,27 @@ function applyPage(state: TrajectoryDataState, page: TrajectoryPage, mode: 'tail
 export function useTrajectoryData(options: {
   sessionId: string
   agentId?: string
+  phone?: PhoneWorkspace
   visible: boolean
   running: boolean
   /** Changes whenever the chat sees new activity; drives throttled appends. */
   activityKey: string | number
 }) {
-  const { sessionId, agentId, visible, running, activityKey } = options
-  const key = JSON.stringify([trajectoryConnectionId(), sessionId, agentId])
+  const { sessionId, agentId, phone, running, activityKey } = options
+  const [background, setBackground] = useState(false)
+  useEffect(() => {
+    if (!phone) return
+    const pause = () => setBackground(true)
+    const resume = () => setBackground(false)
+    window.addEventListener('phone-background', pause)
+    window.addEventListener('phone-foreground', resume)
+    return () => {
+      window.removeEventListener('phone-background', pause)
+      window.removeEventListener('phone-foreground', resume)
+    }
+  }, [phone])
+  const visible = options.visible && !background
+  const key = trajectoryScopeKey(trajectoryConnectionId(), sessionId, phone, agentId)
   const [state, setState] = useState<TrajectoryDataState>(() => cache.get(key) ?? EMPTY_STATE)
   const stateRef = useRef(state)
   const keyRef = useRef(key)
@@ -143,9 +169,33 @@ export function useTrajectoryData(options: {
     }
   }, [key, visible])
 
-  const read = useCallback((params: { cursor?: string; after?: string }, signal: AbortSignal) =>
-    pages.read(JSON.stringify([key, activeViews.get(key)?.generation, params]), signal, sharedSignal =>
-      trajectoryApi.getPage(sessionId, { ...params, agentId }, { signal: sharedSignal })), [agentId, key, sessionId])
+  const read = useCallback(async (params: { cursor?: string; after?: string }, signal: AbortSignal) => {
+    const checkHost = () => {
+      if (phone && (phone !== getPhoneWorkspace() || !phone.connected || agentId)) {
+        throw new Error('Phone trajectory unavailable')
+      }
+    }
+    checkHost()
+    const page = await pages.read(JSON.stringify([key, activeViews.get(key)?.generation, params]), signal, sharedSignal =>
+      trajectoryApi.getPage(sessionId, { ...params, agentId }, { signal: sharedSignal }))
+    checkHost()
+    return phone ? projectPhoneTrajectory(page) : page
+  }, [agentId, key, phone, sessionId])
+
+  const discardRead = useCallback((error: unknown, signal: AbortSignal) => {
+    if (signal.aborted || isAbort(error) || keyRef.current !== key) return true
+    if (!phone) return false
+    const denied = error instanceof ApiError && (error.status === 401 || error.status === 403)
+    if (!denied && phone.connected && phone === getPhoneWorkspace()) return false
+
+    // Discard both cursors and any concurrent read. Keep the failure in this
+    // view only so reopening after authorization starts with a fresh tail.
+    inflight.current?.abort()
+    older.current?.abort()
+    commit(key, () => ({ ...EMPTY_STATE, status: 'error', error: errorMessage(error, phone) }))
+    cache.delete(key)
+    return true
+  }, [commit, key, phone])
 
   const loadTail = useCallback(async () => {
     const forKey = key
@@ -160,15 +210,15 @@ export function useTrajectoryData(options: {
       if (controller.signal.aborted) return
       commit(forKey, (previous) => applyPage(previous, page, 'tail'))
     } catch (error) {
-      if (controller.signal.aborted || isAbort(error)) return
-      commit(forKey, (previous) => ({ ...previous, loadingOlder: false, status: 'error', error: errorMessage(error) }))
+      if (discardRead(error, controller.signal)) return
+      commit(forKey, (previous) => ({ ...previous, loadingOlder: false, status: 'error', error: errorMessage(error, phone) }))
     } finally {
       if (inflight.current === controller) {
         inflight.current = null
         refreshing.current = false
       }
     }
-  }, [commit, key, read])
+  }, [commit, discardRead, key, phone, read])
 
   useEffect(() => {
     if (!visible) return
@@ -203,15 +253,15 @@ export function useTrajectoryData(options: {
       if (controller.signal.aborted) return
       commit(forKey, (previous) => applyPage(previous, page, 'append'))
     } catch (error) {
-      if (controller.signal.aborted || isAbort(error)) return
+      if (discardRead(error, controller.signal)) return
       if (inflight.current === controller) inflight.current = null
       // The transcript was rewritten (rewind, compaction rewrite): start over.
       if (error instanceof ApiError && error.status === 409) return reload()
-      commit(forKey, (previous) => ({ ...previous, error: errorMessage(error) }))
+      commit(forKey, (previous) => ({ ...previous, error: errorMessage(error, phone) }))
     } finally {
       if (inflight.current === controller) inflight.current = null
     }
-  }, [commit, key, loadTail, read, reload])
+  }, [commit, discardRead, key, loadTail, phone, read, reload])
 
   const loadOlder = useCallback(async () => {
     const forKey = key
@@ -226,15 +276,15 @@ export function useTrajectoryData(options: {
       commit(forKey, (previous) => applyPage(previous, page, 'older'))
       return page.olderCursor !== cursor
     } catch (error) {
-      if (controller.signal.aborted || isAbort(error)) return false
+      if (discardRead(error, controller.signal)) return false
       const staleCursor = error instanceof ApiError && error.status === 409
-      commit(forKey, (previous) => ({ ...previous, loadingOlder: staleCursor, olderError: errorMessage(error) }))
+      commit(forKey, (previous) => ({ ...previous, loadingOlder: staleCursor, olderError: errorMessage(error, phone) }))
       if (staleCursor) await reload()
       return false
     } finally {
       if (older.current === controller) older.current = null
     }
-  }, [commit, key, read, reload, visible])
+  }, [commit, discardRead, key, phone, read, reload, visible])
 
   const refresh = useCallback(() => {
     if (stateRef.current.error === null) void append()

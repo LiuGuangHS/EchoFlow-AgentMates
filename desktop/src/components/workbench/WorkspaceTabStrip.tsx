@@ -1,19 +1,32 @@
 import { WorkspaceMenuItem } from '@/components/workbench/WorkspaceMenuItem'
+import { Menu } from '@base-ui/react/menu'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { MessageCircle, FolderClosed, Globe, Ellipsis, SquareTerminal, SquareSplitVertical, X } from 'lucide-react'
 import { IconButton } from '@/components/ui/IconButton'
 import { tabChipClass, tabChipLabelClass } from '@/components/ui/tabChip'
-import { useDismissable } from '@/hooks/useDismissable'
-import { useAnchoredPosition } from '@/hooks/useAnchoredPosition'
-import { getTerminalRuntime, subscribeTerminalRuntime } from '@/lib/terminalRuntime'
+import { subscribeConnection } from '@/api/connectionLifetime'
+import { isImeComposing } from '@/lib/ime'
+import { isTouchH5Document } from '@/lib/touchH5'
+import { getTerminalRuntime, isTerminalRuntimeCurrent, subscribeTerminalRuntime, type TerminalRuntime } from '@/lib/terminalRuntime'
 import { useTranslation } from '../../i18n'
-import { workspaceTabTitle } from '../../stores/workspaceStore'
-import { useMenuKeyboard } from './menuKeyboard'
+import { useTabStore } from '@/stores/tabStore'
+import { planWorkspaceClose, useWorkspaceStore, workspaceTabTitle } from '../../stores/workspaceStore'
 import { WorkspaceAddMenu, type WorkspaceAddMenuProps } from './WorkspaceAddMenu'
 import { WorkspaceFileIcon } from './WorkspaceFileIcon'
 import type { WorkspaceDock, WorkspaceTab } from '../../lib/workspace/types'
 
 const DRAG_START_THRESHOLD = 4
+
+type ResourceMenu = {
+  tabId: string
+  activeTabId: string | null
+  sessionId: string | null
+  key: string
+  trigger: HTMLElement
+  anchor: HTMLElement | { getBoundingClientRect: () => DOMRect }
+  runtime: TerminalRuntime | null
+  startToken?: number
+}
 
 const KIND_ICON = {
   'side-chat': MessageCircle,
@@ -56,6 +69,7 @@ export function WorkspaceTabStrip({
   addMenu,
 }: WorkspaceTabStripProps) {
   const t = useTranslation()
+  const touch = isTouchH5Document()
   const [, refreshTerminalState] = useState(0)
   useEffect(() => {
     const unsubscribers = tabs.filter((tab) => tab.kind === 'terminal').map((tab) =>
@@ -63,16 +77,9 @@ export function WorkspaceTabStrip({
     )
     return () => unsubscribers.forEach((unsubscribe) => unsubscribe())
   }, [tabs])
-  const [menu, setMenu] = useState<{ tabId: string; x: number; y: number } | null>(null)
-  const menuRef = useRef<HTMLDivElement>(null)
-  const menuTriggerRef = useRef<HTMLElement | null>(null)
-  const menuPosition = useAnchoredPosition({
-    open: menu !== null,
-    anchorRect: { top: menu?.y ?? 0, bottom: menu?.y ?? 0, left: menu?.x ?? 0, right: menu?.x ?? 0 },
-    floatingRef: menuRef,
-    offset: 0,
-    clampHeight: true,
-  })
+  const [menu, setMenu] = useState<ResourceMenu | null>(null)
+  const currentMenu = useRef<ResourceMenu | null>(null)
+  const returnFocus = useRef<HTMLElement | null>(null)
   const [draggingId, setDraggingId] = useState<string | null>(null)
   const [focusedTabId, setFocusedTabId] = useState<string | null>(null)
   const dragRef = useRef<{ tabId: string; index: number; startX: number } | null>(null)
@@ -98,18 +105,50 @@ export function WorkspaceTabStrip({
     }
   }, [activeTabId, tabs])
 
-  useEffect(() => {
-    if (menu && !tabs.some((tab) => tab.id === menu.tabId && tab.dock === dock)) setMenu(null)
-  }, [dock, menu, tabs])
+  const closeMenu = useCallback(() => {
+    currentMenu.current = null
+    setMenu(null)
+  }, [])
 
-  const closeMenu = useCallback(() => setMenu(null), [])
-  useDismissable({ open: menu !== null, refs: [menuRef], onDismiss: closeMenu })
-  const handleMenuKeyDown = useMenuKeyboard({
-    open: menu !== null,
-    menuRef,
-    triggerRef: menuTriggerRef,
-    onClose: closeMenu,
-  })
+  useLayoutEffect(() => {
+    if (!menu) return
+    const rendered = tabs.filter(tab => tab.dock === dock)
+    if (addMenu.open || !menu.trigger.isConnected || activeTabId !== menu.activeTabId ||
+        planWorkspaceClose(rendered, menu.tabId, 'all')?.key !== menu.key) {
+      closeMenu()
+    }
+  }, [activeTabId, addMenu.open, closeMenu, dock, menu, tabs])
+
+  useLayoutEffect(() => {
+    // A host or dock can change between the invocation and the first render
+    // of the popup, including a switch away and back within one React batch.
+    const unsubscribeTabs = useTabStore.subscribe(state => {
+      const menu = currentMenu.current
+      if (menu && state.activeTabId !== menu.sessionId) closeMenu()
+    })
+    const unsubscribeWorkspace = useWorkspaceStore.subscribe((state, previous) => {
+      const menu = currentMenu.current
+      if (!menu?.sessionId) return
+      const { sessionId } = menu
+      const current = state.bySession[sessionId]
+      if (current === previous.bySession[sessionId]) return
+      const hidden = dock === 'side' ? current?.layout === 'hidden' : !current?.bottomOpen
+      const selected = dock === 'side' ? current?.activeSideTabId : current?.activeBottomTabId
+      if (!current || hidden || selected !== menu.activeTabId ||
+          current.closed.at(-1) !== previous.bySession[sessionId]?.closed.at(-1) ||
+          planWorkspaceClose(state.getTabs(sessionId, dock), menu.tabId, 'all')?.key !== menu.key) {
+        closeMenu()
+      }
+    })
+    const unsubscribeHost = subscribeConnection(() => {
+      if (currentMenu.current) closeMenu()
+    })
+    return () => {
+      unsubscribeHost()
+      unsubscribeTabs()
+      unsubscribeWorkspace()
+    }
+  }, [closeMenu, dock])
 
   /**
    * Roving tabindex: one tab is in the page's tab order, and the arrow keys
@@ -153,10 +192,19 @@ export function WorkspaceTabStrip({
     }
   }
 
-  const openMenuAt = (event: React.MouseEvent, tabId: string) => {
-    event.preventDefault()
-    menuTriggerRef.current = tabButtonRefs.current.get(tabId) ?? null
-    setMenu({ tabId, x: event.clientX, y: event.clientY })
+  const openMenu = (tab: WorkspaceTab, trigger: HTMLElement, point?: DOMRect) => {
+    const plan = planWorkspaceClose(menuDockTabs, tab.id, 'all')
+    if (!plan) return
+    const sessionId = useTabStore.getState().activeTabId
+    if (sessionId && useWorkspaceStore.getState().getTab(sessionId, tab.id) !== tab) return
+    const runtime = tab.kind === 'terminal' ? getTerminalRuntime(tab.runtimeId, 'idle') : null
+    const next = {
+      tabId: tab.id, activeTabId, sessionId, key: plan.key, trigger, runtime, startToken: runtime?.startToken,
+      anchor: point ? { getBoundingClientRect: () => point } : trigger,
+    }
+    returnFocus.current = null
+    currentMenu.current = next
+    setMenu(next)
   }
 
   const handlePointerDown = (event: React.PointerEvent, tab: WorkspaceTab, index: number) => {
@@ -200,17 +248,37 @@ export function WorkspaceTabStrip({
 
   const menuDockTabs = tabs.filter((tab) => tab.dock === dock)
   const menuTabIndex = menuDockTabs.findIndex((tab) => tab.id === menu?.tabId)
-  const menuTab = menuDockTabs[menuTabIndex]
-  const menuRuntime = menuTab?.kind === 'terminal' ? getTerminalRuntime(menuTab.runtimeId, 'idle') : null
+  const menuRuntime = menu?.runtime
   const activeTerminalTab = tabs.find((tab) => tab.id === activeTabId && tab.kind === 'terminal')
   const canCloseOthers = menuTabIndex >= 0 && menuDockTabs.length > 1
   const canCloseRight = menuTabIndex >= 0 && menuTabIndex < menuDockTabs.length - 1
+
+  const menuItem = (label: string, select: () => void, disabled = false) => {
+    // Native disabled rows are skipped by the existing keyboard contract.
+    if (disabled) return <WorkspaceMenuItem label={label} onSelect={select} disabled />
+    return (
+      <Menu.Item
+        nativeButton
+        render={<button type="button" />}
+        onClick={() => {
+          if (!menu || currentMenu.current !== menu) return
+          closeMenu()
+          if (menuRuntime && (!isTerminalRuntimeCurrent(menuRuntime) || menuRuntime.startToken !== menu.startToken)) return
+          menu.trigger.focus({ preventScroll: true })
+          select()
+        }}
+        className="flex min-h-8 w-full items-center rounded-[var(--radius-sm)] px-2 text-left text-[13px] text-[var(--color-text-primary)] outline-none data-[highlighted]:bg-[var(--color-surface-hover)] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)] [[data-touch-h5]_&]:min-h-11"
+      >
+        {label}
+      </Menu.Item>
+    )
+  }
 
   return (
     <div
       data-testid={`workspace-tab-strip-${dock}`}
       data-desktop-drag-region={placement === 'window' ? true : undefined}
-      className={`flex min-w-0 shrink-0 items-center gap-1 pl-2 pr-1 ${placement === 'window' ? 'h-[52px] flex-1' : 'h-10 border-b border-[var(--color-border)] bg-[var(--color-surface-sidebar)]'}`}
+      className={`flex min-w-0 shrink-0 items-center gap-1 pl-2 pr-1 [[data-touch-h5]_&]:min-h-[52px] ${placement === 'window' ? 'h-[52px] flex-1' : 'h-10 border-b border-[var(--color-border)] bg-[var(--color-surface-sidebar)]'}`}
     >
       <div className="flex min-w-0 flex-1 items-center gap-1">
         <div
@@ -255,9 +323,13 @@ export function WorkspaceTabStrip({
                 data-dragging={draggingId === tab.id ? 'true' : 'false'}
                 onPointerDown={(event) => handlePointerDown(event, tab, index)}
                 onDoubleClick={() => onPin(tab.id)}
-                onContextMenu={(event) => openMenuAt(event, tab.id)}
+                onContextMenu={event => {
+                  event.preventDefault()
+                  const trigger = tabButtonRefs.current.get(tab.id)
+                  if (trigger) openMenu(tab, trigger, new DOMRect(event.clientX, event.clientY))
+                }}
                 // The same chip as the session tabs above the chat (`ui/tabChip`).
-                className={`${tabChipClass(isActive)} cursor-default gap-0.5`}
+                className={`${tabChipClass(isActive)} cursor-default gap-0.5 [[data-touch-h5]_&]:min-h-11 [[data-touch-h5]_&]:min-w-[176px]`}
               >
                 <button
                   ref={(node) => { tabButtonRefs.current.set(tab.id, node) }}
@@ -274,6 +346,7 @@ export function WorkspaceTabStrip({
                     would announce the content as collapsed.
                   */
                   aria-haspopup="menu"
+                  aria-keyshortcuts="Shift+F10 ContextMenu"
                   data-testid={`workspace-tab-${tab.id}`}
                   data-preview={tab.preview ? 'true' : 'false'}
                   onFocus={() => setFocusedTabId(tab.id)}
@@ -303,14 +376,13 @@ export function WorkspaceTabStrip({
                     onClose(tab.id)
                   }}
                   onKeyDown={(event) => {
+                    if (event.defaultPrevented || isImeComposing(event.nativeEvent)) return
                     if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
                       event.preventDefault()
-                      const rect = event.currentTarget.getBoundingClientRect()
-                      menuTriggerRef.current = event.currentTarget
-                      setMenu({ tabId: tab.id, x: rect.left, y: rect.bottom })
+                      openMenu(tab, event.currentTarget)
                     } else handleTabKeyDown(event, index)
                   }}
-                  className="flex h-7 min-w-0 flex-1 cursor-default items-center gap-1.5 rounded-[var(--radius-sm)] text-left outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)]"
+                  className="flex h-7 min-w-0 flex-1 cursor-default items-center gap-1.5 rounded-[var(--radius-sm)] text-left outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)] [[data-touch-h5]_&]:min-h-11"
                 >
                   {tab.kind === 'file' && tab.path ? <WorkspaceFileIcon path={tab.path} /> : (
                     <Icon size={14} strokeWidth={1.75} aria-hidden="true" className="shrink-0" />
@@ -326,11 +398,25 @@ export function WorkspaceTabStrip({
                     {title}
                   </span>
                 </button>
-                <span className={`shrink-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100 ${isActive ? 'opacity-100' : 'opacity-0'}`}>
+                {touch && (
+                  <IconButton
+                    icon={<Ellipsis size={16} strokeWidth={1.75} />}
+                    label={`${t('workspace.tabMenu')} · ${title}`}
+                    size="2xl"
+                    tone="muted"
+                    aria-haspopup="menu"
+                    aria-expanded={menu?.tabId === tab.id}
+                    tabIndex={isRoving ? 0 : -1}
+                    onPointerDown={event => event.stopPropagation()}
+                    onDoubleClick={event => event.stopPropagation()}
+                    onClick={event => openMenu(tab, event.currentTarget)}
+                  />
+                )}
+                <span className={`shrink-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100 ${isActive || touch ? 'opacity-100' : 'opacity-0'}`}>
                   <IconButton
                     icon={<X size={12} strokeWidth={2} />}
                     label={t('workspace.tabClose', { title })}
-                    size="2xs"
+                    size={touch ? '2xl' : '2xs'}
                     tone="muted"
                     showTooltip={false}
                     // Shares the tab's stop in the roving order: Tab reaches the
@@ -354,7 +440,7 @@ export function WorkspaceTabStrip({
         </span>
       </div>
 
-      {activeTerminalTab ? (
+      {activeTerminalTab && !touch ? (
         <span className="tab-bar-interactive flex shrink-0 items-center">
           <IconButton
             icon={<Ellipsis size={16} strokeWidth={1.75} />}
@@ -363,58 +449,68 @@ export function WorkspaceTabStrip({
             tone="muted"
             aria-haspopup="menu"
             aria-expanded={menu?.tabId === activeTerminalTab.id}
-            onClick={(event) => {
-              const rect = event.currentTarget.getBoundingClientRect()
-              menuTriggerRef.current = event.currentTarget
-              setMenu({ tabId: activeTerminalTab.id, x: Math.max(8, rect.right - 210), y: rect.bottom })
-            }}
+            onClick={event => openMenu(activeTerminalTab, event.currentTarget)}
           />
         </span>
       ) : null}
 
       {menu ? (
-        <div
-          ref={menuRef}
-          role="menu"
-          aria-label={t('workspace.tabMenu')}
-          data-testid="workspace-tab-menu"
-          onKeyDown={handleMenuKeyDown}
-          className="fixed z-[var(--z-dropdown)] min-w-[190px] overflow-y-auto rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] p-1 shadow-[var(--shadow-dropdown)]"
-          style={menuPosition.style}
+        <Menu.Root
+          key={menu.tabId}
+          open
+          modal={false}
+          onOpenChange={(open, details) => {
+            if (open || currentMenu.current !== menu) return
+            if (details.reason === 'escape-key') {
+              if (details.event.defaultPrevented || isImeComposing(details.event)) return details.cancel()
+              returnFocus.current = menu.trigger
+            }
+            closeMenu()
+          }}
         >
-          {menuRuntime ? <>
-            <WorkspaceMenuItem
-              label={t('settings.terminal.clear')}
-              disabled={!menuRuntime.terminal}
-              onSelect={() => { menuRuntime.terminal?.clear(); closeMenu(); menuRuntime.terminal?.focus() }}
-            />
-            <WorkspaceMenuItem
-              label={t('settings.terminal.restart')}
-              disabled={!menuRuntime.restart || menuRuntime.status === 'starting' || menuRuntime.status === 'unavailable'}
-              onSelect={() => { menuRuntime.restart?.(); closeMenu() }}
-            />
-            <div className="-mx-1 my-1 border-t border-[var(--color-border)]" />
-          </> : null}
-          <WorkspaceMenuItem label={t('workspace.tabCloseCurrent')} onSelect={() => { onClose(menu.tabId); closeMenu() }} />
-          <WorkspaceMenuItem label={t('workspace.tabCloseOthers')} disabled={!canCloseOthers} onSelect={() => { onCloseScope(menu.tabId, 'others'); closeMenu() }} />
-          <WorkspaceMenuItem label={t('workspace.tabCloseRight')} disabled={!canCloseRight} onSelect={() => { onCloseScope(menu.tabId, 'right'); closeMenu() }} />
-          <WorkspaceMenuItem label={t('workspace.tabCloseAll')} onSelect={() => { onCloseScope(menu.tabId, 'all'); closeMenu() }} />
-          <div className="-mx-1 my-1 border-t border-[var(--color-border)]" />
-          <WorkspaceMenuItem
-            label={t('workspace.tabReopenClosed')}
-            disabled={!canReopenClosed}
-            onSelect={() => { onReopenClosed(); closeMenu() }}
-          />
-          {onMoveDock && tabs.find((tab) => tab.id === menu.tabId)?.kind === 'terminal' ? (
-            <WorkspaceMenuItem
-              label={dock === 'side' ? t('workspace.tabMoveToBottom') : t('workspace.tabMoveToSide')}
-              onSelect={() => {
-                onMoveDock(menu.tabId, dock === 'side' ? 'bottom' : 'side')
-                closeMenu()
-              }}
-            />
-          ) : null}
-        </div>
+          <Menu.Portal>
+            <Menu.Positioner
+              anchor={menu.anchor}
+              positionMethod="fixed"
+              align="start"
+              collisionPadding={8}
+              collisionAvoidance={{ side: 'flip', align: 'shift', fallbackAxisSide: 'none' }}
+              className="z-[var(--z-dropdown)]"
+            >
+              <Menu.Popup
+                aria-label={t('workspace.tabMenu')}
+                data-testid="workspace-tab-menu"
+                finalFocus={() => returnFocus.current ?? false}
+                onFocus={event => {
+                  if (event.target === event.currentTarget) {
+                    event.currentTarget.querySelector<HTMLElement>('[role="menuitem"]:enabled')?.focus({ preventScroll: true })
+                  }
+                }}
+                className="max-h-[var(--available-height)] min-w-[190px] max-w-[calc(100vw-16px)] overflow-y-auto overscroll-contain rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] p-1 shadow-[var(--shadow-dropdown)]"
+              >
+                {menuRuntime && <>
+                  {menuItem(t('settings.terminal.clear'), () => {
+                    menuRuntime.terminal?.clear()
+                    menuRuntime.terminal?.focus()
+                  }, !menuRuntime.terminal)}
+                  {menuItem(t('settings.terminal.restart'), () => menuRuntime.restart?.(),
+                    !menuRuntime.restart || menuRuntime.status === 'starting' || menuRuntime.status === 'unavailable')}
+                  <Menu.Separator className="-mx-1 my-1 border-t border-[var(--color-border)]" />
+                </>}
+                {menuItem(t('workspace.tabCloseCurrent'), () => onClose(menu.tabId))}
+                {menuItem(t('workspace.tabCloseOthers'), () => onCloseScope(menu.tabId, 'others'), !canCloseOthers)}
+                {menuItem(t('workspace.tabCloseRight'), () => onCloseScope(menu.tabId, 'right'), !canCloseRight)}
+                {menuItem(t('workspace.tabCloseAll'), () => onCloseScope(menu.tabId, 'all'))}
+                <Menu.Separator className="-mx-1 my-1 border-t border-[var(--color-border)]" />
+                {menuItem(t('workspace.tabReopenClosed'), onReopenClosed, !canReopenClosed)}
+                {onMoveDock && menuRuntime && menuItem(
+                  dock === 'side' ? t('workspace.tabMoveToBottom') : t('workspace.tabMoveToSide'),
+                  () => onMoveDock(menu.tabId, dock === 'side' ? 'bottom' : 'side'),
+                )}
+              </Menu.Popup>
+            </Menu.Positioner>
+          </Menu.Portal>
+        </Menu.Root>
       ) : null}
     </div>
   )

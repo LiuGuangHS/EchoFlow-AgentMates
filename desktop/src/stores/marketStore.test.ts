@@ -12,6 +12,7 @@ vi.mock('../api/market', () => ({
 }))
 
 import { marketApi } from '../api/market'
+import { endConnection } from '../api/connectionLifetime'
 import { useMarketStore, classifyInstallError, marketOwnerOf, marketSkillKey } from './marketStore'
 import { ApiError } from '../api/client'
 import type { MarketListResponse, NormalizedSkill, NormalizedSkillDetail } from '../types/market'
@@ -986,6 +987,157 @@ describe('marketStore install/uninstall', () => {
 
     await useMarketStore.getState().uninstall('clawhub:demo', { owner: 'alice', uninstallToken: 'a'.repeat(64) })
     expect(useMarketStore.getState().items).toEqual([])
+  })
+})
+
+describe('market installation identity', () => {
+  const confirmation = { owner: 'alice', uninstallToken: 'a'.repeat(64) }
+  const original = makeDetail({
+    version: '2', installState: 'installed',
+    installedInfo: { ...confirmation, dirName: 'demo', version: '1', installedAt: '2026-12-01' },
+  })
+  const removed = { ok: true, removedPath: '/fixture/demo', skill: null }
+
+  beforeEach(() => {
+    mockedApi.install.mockReset()
+    mockedApi.uninstall.mockReset()
+  })
+
+  it.each([
+    { ...confirmation, owner: 'bob' },
+    { ...confirmation, uninstallToken: 'b'.repeat(64) },
+  ])('rejects a proof outside the inspected installation for $owner before posting', async proof => {
+    useMarketStore.setState({ items: [original], detail: original })
+    expect(await useMarketStore.getState().uninstall(original.id, proof)).toBe(false)
+    expect(mockedApi.uninstall).not.toHaveBeenCalled()
+    expect(useMarketStore.getState().items).toEqual([original])
+  })
+
+  it('requires a new proof after a later list reports a reinstallation without a token', async () => {
+    useMarketStore.setState({ items: [original], detail: original, selectedId: original.id, selectedOwner: 'alice' })
+    const next = makeSkill({
+      installState: 'installed', installedInfo: { dirName: 'demo', installedAt: '2026-12-02' },
+    })
+    mockedApi.list.mockResolvedValueOnce(listResponse([next]))
+    await useMarketStore.getState().fetchList()
+    expect(useMarketStore.getState().detail?.installedInfo).toEqual(next.installedInfo)
+    expect(await useMarketStore.getState().uninstall(original.id, confirmation)).toBe(false)
+    expect(mockedApi.uninstall).not.toHaveBeenCalled()
+  })
+
+  it.each(['success', 'failure'])('ignores a late install %s after returning to the same host', async result => {
+    const listing = makeSkill({ version: '1' })
+    useMarketStore.setState({ items: [listing] })
+    const first = deferred<Awaited<ReturnType<typeof marketApi.install>>>()
+    const second = deferred<Awaited<ReturnType<typeof marketApi.install>>>()
+    mockedApi.install.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise)
+    const old = useMarketStore.getState().install(listing.id, 'alice')
+    endConnection()
+    endConnection()
+    useMarketStore.setState({ items: [listing] })
+    const current = useMarketStore.getState().install(listing.id, 'alice')
+    const receipt = { ok: true, installedPath: '/fixture/demo', skill: original }
+    if (result === 'success') first.resolve(receipt)
+    else first.reject(new Error('old connection'))
+    expect(await old).toBe(false)
+    expect(mockedApi.install).toHaveBeenCalledTimes(2)
+    expect(useMarketStore.getState().items).toEqual([listing])
+    expect(useMarketStore.getState().installingIds.has(listing.id)).toBe(true)
+    expect(useMarketStore.getState().installError).toBeNull()
+    second.resolve(receipt)
+    expect(await current).toBe(true)
+    expect(useMarketStore.getState().items[0]?.installedInfo).toEqual(original.installedInfo)
+  })
+
+  it('drops a late page and preview from the previous connection', async () => {
+    const page = deferred<MarketListResponse>()
+    const preview = deferred<Awaited<ReturnType<typeof marketApi.fileContent>>>()
+    mockedApi.list.mockReturnValueOnce(page.promise)
+    mockedApi.fileContent.mockReturnValueOnce(preview.promise)
+    const store = useMarketStore.getState()
+    const list = store.fetchList()
+    const read = store.fetchFileContent(original.id, 'SKILL.md', 'alice')
+    endConnection()
+    page.resolve(listResponse([original]))
+    preview.resolve({ file: { path: 'SKILL.md', content: 'old', size: 3, truncated: false, language: 'markdown' } })
+    await expect(read).rejects.toMatchObject({ name: 'AbortError' })
+    await list
+    expect(useMarketStore.getState().items).toEqual([])
+    expect(useMarketStore.getState().fileCache.size).toBe(0)
+  })
+
+  it.each([
+    { author: { handle: 'bob' }, version: '1' },
+    { author: { handle: 'alice' }, version: '2' },
+  ])('rejects a SkillHub install receipt outside the reviewed release ($author.handle v$version)', async change => {
+    const reviewed = makeDetail({
+      id: 'skillhub:demo', source: 'skillhub', version: '1', reviewId: 'c'.repeat(64), securityStatus: 'flagged',
+    })
+    useMarketStore.setState({ items: [reviewed], selectedId: reviewed.id, detail: reviewed })
+    mockedApi.install.mockResolvedValueOnce({
+      ok: true, installedPath: '/fixture/demo',
+      skill: { ...reviewed, ...change, installState: 'installed', installedInfo: { dirName: 'demo', version: change.version } },
+    })
+    const review = { reviewId: reviewed.reviewId, acknowledged: true }
+    const accepted = await useMarketStore.getState().install(reviewed.id, undefined, review)
+    expect(mockedApi.install).toHaveBeenCalledExactlyOnceWith(reviewed.id, undefined, review)
+    expect(accepted).toBe(false)
+    expect(useMarketStore.getState().items).toEqual([reviewed])
+    expect(useMarketStore.getState().detail?.installState).toBe('installable')
+  })
+
+  it.each(['inspection', 'removal'])('keeps a reinstalled copy when the older removal races a fresh inspection (%s first)', async first => {
+    const replacement = makeDetail({
+      ...original,
+      installedInfo: { dirName: 'demo', owner: 'alice', version: '2', installedAt: '2026-12-02', uninstallToken: 'b'.repeat(64) },
+    })
+    useMarketStore.setState({ items: [original], selectedId: original.id, selectedOwner: 'alice', detail: original })
+    const post = deferred<Awaited<ReturnType<typeof marketApi.uninstall>>>()
+    const read = deferred<Awaited<ReturnType<typeof marketApi.detail>>>()
+    mockedApi.uninstall.mockReturnValueOnce(post.promise)
+    mockedApi.detail.mockReturnValueOnce(read.promise)
+    const store = useMarketStore.getState()
+    const removal = store.uninstall(original.id, confirmation)
+    const inspection = store.refreshDetail(original.id)
+    if (first === 'removal') {
+      post.resolve(removed)
+      await removal
+    }
+    read.resolve({ skill: replacement, sourceStatus: { status: 'ok' } })
+    await inspection
+    if (first === 'inspection') {
+      post.resolve(removed)
+      await removal
+    }
+    const state = useMarketStore.getState()
+    expect(state.detail?.installedInfo).toEqual(replacement.installedInfo)
+    expect(state.items[0]?.installedInfo).toEqual(replacement.installedInfo)
+    expect(state.detailCache.get(marketSkillKey(original.id, 'alice'))?.installedInfo).toEqual(replacement.installedInfo)
+    expect(state.installingIds.has(original.id)).toBe(false)
+  })
+
+  it('keeps independent install and uninstall results when an earlier first page arrives last', async () => {
+    const other = makeSkill({ id: 'skillhub:other', slug: 'other', source: 'skillhub', securityStatus: 'benign' })
+    const extra = makeSkill({ id: 'clawhub:extra', slug: 'extra' })
+    useMarketStore.setState({ items: [original, other] })
+    const page = deferred<MarketListResponse>()
+    const post = deferred<Awaited<ReturnType<typeof marketApi.uninstall>>>()
+    mockedApi.list.mockReturnValueOnce(page.promise)
+    mockedApi.uninstall.mockReturnValueOnce(post.promise)
+    mockedApi.install.mockResolvedValueOnce({
+      ok: true, installedPath: '/fixture/other', skill: { ...other, installState: 'installed', installedInfo: { dirName: 'other' } },
+    })
+    const store = useMarketStore.getState()
+    const loading = store.fetchList({ reset: false })
+    const removal = store.uninstall(original.id, confirmation)
+    expect(await store.install(other.id)).toBe(true)
+    post.resolve(removed)
+    expect(await removal).toBe(true)
+    page.resolve(listResponse([original, other, extra]))
+    await loading
+    expect(useMarketStore.getState().items.map(item => [item.id, item.installState])).toEqual([
+      [original.id, 'installable'], [other.id, 'installed'], [extra.id, 'installable'],
+    ])
   })
 })
 

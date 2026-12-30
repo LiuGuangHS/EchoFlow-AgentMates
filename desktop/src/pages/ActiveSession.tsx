@@ -4,10 +4,11 @@ import { DelegatedSessionsManageButton, DelegationChangeStatusList, DelegationSy
 import { EMPTY_DELEGATED_SESSION_ROWS, useSessionDelegationStore, useSessionDelegationSync } from '@/stores/sessionDelegationStore'
 import { openSessionSource } from '@/lib/sessionNavigation'
 import { AgentTeamsPlanCard } from '@/components/agentTeams/AgentTeamsPlanCard'
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { RefObject } from 'react'
 import { ArrowLeft, Folder, GitBranch, GitFork, History, Target, MessageCircleQuestion, TriangleAlert } from 'lucide-react'
 import { IconButton } from '@/components/ui/IconButton'
+import { MobileBottomSheet } from '@/components/ui/MobileBottomSheet'
 import { openSideChat } from '@/lib/workspace/openSideChat'
 import {
   SCHEDULED_TAB_ID,
@@ -38,6 +39,7 @@ import { useWorkspaceContentStore } from '../stores/workspaceContentStore'
 import { PhoneWorkspaceFiles } from '../components/workbench/PhoneWorkspaceFiles'
 import { useTranslation } from '../i18n'
 import { goalWaitingReason } from '../../../src/shared/goalCommandOutput'
+import { isPhoneWorkspaceRoute } from '../../../src/shared/phoneWorkspace'
 import { LoadingState } from '@/components/ui/LoadingState'
 import { Tooltip } from '@/components/ui/Tooltip'
 import { NewSessionHeading, NewSessionStarter } from '@/components/layout/NewSessionStarter'
@@ -45,6 +47,7 @@ import { getSessionProjectKey, getSessionWorkspaceLabel } from '@/components/lay
 import { resolveProjectDisplayName } from '../stores/projectDisplayNameStore'
 import { MessageList } from '../components/chat/MessageList'
 import { ChatInput, type StarterExpertise } from '../components/chat/ChatInput'
+import { PairedComputerUseNotice } from '../components/chat/MobileApprovalDock'
 import { TrajectoryViewSwitch } from '../components/trajectory/TrajectoryViewSwitch'
 import { TrajectoryLinkContext } from '../components/trajectory/TrajectoryLinkContext'
 import { useTrajectoryViewStore } from '../stores/trajectoryViewStore'
@@ -419,8 +422,6 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
   const trajectoryMode = useTrajectoryViewStore((state) => activeTabId ? state.modes[activeTabId] === 'trajectory' : false)
   const trajectoryOpened = useTrajectoryViewStore((state) => activeTabId ? state.opened[activeTabId] === true : false)
   const trajectoryLink = useMemo(() => (activeTabId ? { sessionId: activeTabId } : null), [activeTabId])
-  // Mobile has no header to switch from, and a ledger plus detail pane does not fit a phone.
-  const showTrajectory = trajectoryMode && !isMobileLayout
   const tokenUsage = sessionState?.tokenUsage ?? { input_tokens: 0, output_tokens: 0 }
   const hasRunningBackgroundTasks = hasAnyRunningBackgroundTasks(sessionState?.backgroundAgentTasks)
   const stoppingBackgroundTaskIds = sessionState?.stoppingBackgroundTaskIds
@@ -457,14 +458,23 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
     activeTabId ? state.bySession[activeTabId]?.layout ?? 'hidden' : 'hidden',
   )
   const showWorkbench = workspaceEnabled && workspaceLayout !== 'hidden'
-  const phoneFile = workspace && active && activeTabId === selectedTabId && activeTabType === 'session' &&
-    workspaceLayout !== 'hidden' && activeResource?.kind === 'file' ? activeResource : null
+  const phoneSession = active && activeTabId === selectedTabId && activeTabType === 'session' ? workspace : null
+  const phoneFile = phoneSession && workspaceLayout !== 'hidden' && activeResource?.kind === 'file' ? activeResource : null
   const sideChatOpen = showWorkbench && activeResource?.kind === 'side-chat'
   const showRightPanel = showWorkbench
   // `full` still renders the same panel; the chat column is what gives way, so
   // no tab is recreated and no page or PTY restarts on the way in or out.
-  const compactWorkspace = useWorkspaceAdaptiveLayout(workbenchPanelRef, showWorkbench)
-  const isWorkspaceFull = showWorkbench && (workspaceLayout === 'full' || compactWorkspace || isMobileLayout)
+  const compactWorkspace = useWorkspaceAdaptiveLayout(workbenchPanelRef, showWorkbench) || isMobileLayout
+  const isWorkspaceFull = showWorkbench && (workspaceLayout === 'full' || compactWorkspace)
+  const chatJump = useTrajectoryViewStore(state =>
+    isWorkspaceFull && state.nav?.to === 'chat' && state.nav.sessionId === activeTabId ? state.nav : null,
+  )
+  // MessageList measures the target on the next frames. A compact split still hides chat.
+  useLayoutEffect(() => {
+    if (!active || !chatJump || chatJump.sessionId !== selectedTabId) return
+    useWorkspaceStore.getState().setLayout(chatJump.sessionId, compactWorkspace ? 'hidden' : 'split')
+  }, [active, chatJump, compactWorkspace, selectedTabId])
+
   const rightPanelWidth = useWorkspaceStore((state) => state.sideWidth)
   const showTerminalPanel = useWorkspaceStore((state) =>
     workspaceEnabled && activeTabId ? state.bySession[activeTabId]?.bottomOpen ?? false : false,
@@ -953,6 +963,26 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
   )
   const showRuntime = isSessionTabState(activeTabId, activeTabType)
   const inlineRuntime = showRuntime && !engine && !native && !showRightPanel
+  // A local or paired phone keeps its read-only summary even at desktop width.
+  const desktopTrajectory = !workspace && !isMobileLayout
+  const phoneTrajectory = phoneSession?.connected && !phoneFile && !isEmpty && !nativeSession &&
+    (!engine || engine.state === 'available') &&
+    isPhoneWorkspaceRoute('GET', `/api/sessions/${activeTabId}/trajectory`, !!phoneSession.projectRoot)
+    ? phoneSession : undefined
+  const showTrajectory = trajectoryMode && (desktopTrajectory || !!phoneTrajectory)
+  const trajectoryPanel = trajectoryOpened && (desktopTrajectory || showTrajectory) ? (
+    <div className={showTrajectory ? 'flex min-h-0 flex-1 flex-col' : 'hidden'} data-testid="session-trajectory-panel">
+      <Suspense fallback={<LoadingState label={t('common.loading')} variant="inline" size="md" className="flex-1" />}>
+        <TrajectoryView
+          sessionId={activeTabId}
+          phone={phoneTrajectory}
+          visible={showTrajectory && active}
+          running={chatState !== 'idle'}
+          activityKey={sessionState?.messages.length ?? 0}
+        />
+      </Suspense>
+    </div>
+  ) : null
 
   return (
     <SessionChatSurface
@@ -1056,7 +1086,7 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
                   compact={showRightPanel}
                   metadata={headerMetadata}
                   actions={<>
-                    {activeTabId && <TrajectoryViewSwitch sessionId={activeTabId} />}
+                    {desktopTrajectory && <TrajectoryViewSwitch sessionId={activeTabId} />}
                     {sideChatAvailable && <IconButton icon={<MessageCircleQuestion size={16} strokeWidth={1.75} aria-hidden="true" />} label={t('sideChat.title')} size="sm"
                       pressed={sideChatOpen} onClick={() => void openSideChat(activeTabId)} />}
                   </>}
@@ -1101,6 +1131,26 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
                 </SessionChatHeader>
               )}
 
+              {phoneTrajectory && (
+                <div hidden={showTrajectory} className="phone-session-tools shrink-0 px-3 py-1 text-center">
+                  <TrajectoryViewSwitch sessionId={activeTabId} phone />
+                </div>
+              )}
+              {phoneTrajectory && showTrajectory && (
+                <MobileBottomSheet
+                  key={activeTabId}
+                  open
+                  tall
+                  title={<TrajectoryViewSwitch sessionId={activeTabId} phone />}
+                  ariaLabel={t('trajectory.switch.trajectory')}
+                  closeLabel={t('common.close')}
+                  onClose={() => useTrajectoryViewStore.getState().setMode(activeTabId, 'chat')}
+                  panelClassName="h-[92dvh]"
+                  contentClassName="flex min-w-0 flex-col"
+                >
+                  {trajectoryPanel}
+                </MobileBottomSheet>
+              )}
               {/* The chat stays mounted under 轨迹 so its scroll position, measured heights and draft survive the switch. */}
               <div className={showTrajectory ? 'hidden' : 'contents'}>
                 {isHistoryLoading ? (
@@ -1112,23 +1162,12 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
                     {historyError}
                   </div>
                 ) : (
-                  <TrajectoryLinkContext.Provider value={isMobileLayout ? null : trajectoryLink}>
+                  <TrajectoryLinkContext.Provider value={desktopTrajectory ? trajectoryLink : null}>
                     <MessageList sessionId={activeTabId ?? undefined} compact={showRightPanel} mobileLayout={isMobileLayout} decisionsInComposer={isMobileLayout} />
                   </TrajectoryLinkContext.Provider>
                 )}
               </div>
-              {trajectoryOpened && activeTabId && !isMobileLayout ? (
-                <div className={showTrajectory ? 'flex min-h-0 flex-1 flex-col' : 'hidden'} data-testid="session-trajectory-panel">
-                  <Suspense fallback={<LoadingState label={t('common.loading')} variant="inline" size="md" className="flex-1" />}>
-                    <TrajectoryView
-                      sessionId={activeTabId}
-                      visible={showTrajectory && active}
-                      running={chatState !== 'idle'}
-                      activityKey={sessionState?.messages.length ?? 0}
-                    />
-                  </Suspense>
-                </div>
-              ) : null}
+              {desktopTrajectory && trajectoryPanel}
             </>
           )}
 
@@ -1151,9 +1190,12 @@ export function ActiveSession({ sessionId, active = true }: { sessionId?: string
           {active && activeTabId && !nativeSession && (
             <div
               data-testid="session-decision-dock"
-              className={`${showTrajectory ? 'hidden' : ''} min-h-0 shrink-0 ${isMobileLayout ? 'px-3' : showRightPanel ? 'px-4' : 'px-6'}`}
+              className={`session-decisions ${showTrajectory ? 'hidden' : ''} min-h-0 shrink-0 ${isMobileLayout ? 'px-3' : showRightPanel ? 'px-4' : 'px-6'}`}
             >
               <div className="mx-auto w-full min-w-0 max-w-[var(--chat-content-max-width)] max-h-[min(45dvh,440px)] space-y-2 overflow-y-auto overscroll-contain [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                {workspace && activeTabId === selectedTabId && !phoneFile && !showTrajectory && (
+                  <PairedComputerUseNotice key={`computer-use:${activeTabId}`} sessionId={activeTabId} />
+                )}
                 <AgentTeamsPlanCard key={activeTabId} sessionId={activeTabId} />
                 {!workspace && <SessionDelegationReviewBar key={`delegation:${activeTabId}`} sessionId={activeTabId} />}
               </div>

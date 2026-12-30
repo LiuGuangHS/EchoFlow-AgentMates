@@ -213,13 +213,14 @@ export const ToolCallBlock = memo(function ToolCallBlock({ toolName, input, resu
     : ''
 
   const showTotals = Boolean(result && !result.isError)
+  const countSurface = expanded && !isRow && toolName === 'Edit' ? 'expanded' : 'timeline'
   const diff = useMemo(() => {
     if (fragment) return null
     const change = toolDiffInput(toolName, obj)
     if (!change) return null
-    const counts = showTotals ? countDiffLines(change.oldString, change.newString) : undefined
+    const counts = showTotals ? countDiffLines(change.oldString, change.newString, countSurface) : undefined
     return { ...change, counts }
-  }, [fragment, obj, showTotals, toolName])
+  }, [countSurface, fragment, obj, showTotals, toolName])
   const preview = useMemo(
     () => renderPreview(toolName, obj, diff, result, t, durationSummary),
     [diff, durationSummary, obj, result, toolName, t],

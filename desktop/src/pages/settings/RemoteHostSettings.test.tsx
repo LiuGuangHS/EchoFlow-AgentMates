@@ -269,6 +269,69 @@ it('only offers the confirmed deletion for manual retry when reviewing installed
   expect(request).toHaveBeenCalledWith({ action: 'apply', id: 'a', generation: 7, selection: ['4'] })
 })
 
+it('desktop sync keeps a large catalog selectable within the 100-item IPC limit', async () => {
+  const { request, connection } = setup()
+  connection.hello!.capabilities.extensions = true
+  const choices = Array.from({ length: 101 }, (_, index) => ({
+    kind: 'skill', name: 'Guide ' + index, id: 'guide-' + index, status: 'ready',
+  } as const))
+  render(<RemoteHostSettings />)
+  const select = await screen.findByRole('button', { name: 'common.select' })
+  request.mockResolvedValueOnce({ connection, choices })
+  fireEvent.click(select)
+  const boxes = await screen.findAllByRole('checkbox')
+  expect(boxes).toHaveLength(101)
+  for (const box of boxes.slice(0, 100)) fireEvent.click(box)
+  expect(boxes[100]).toBeDisabled()
+  expect(screen.getByText('100 / 100')).toBeVisible()
+  expect(boxes[0]).toBeEnabled()
+  fireEvent.click(boxes[0]!)
+  expect(boxes[100]).toBeEnabled()
+  fireEvent.click(boxes[100]!)
+  request.mockResolvedValueOnce({ connection, choices: [] })
+  fireEvent.click(screen.getByRole('button', { name: 'remoteHost.sync' }))
+  await waitFor(() => expect(screen.getByRole('button', { name: 'common.select' })).toBeEnabled())
+  expect(request).toHaveBeenLastCalledWith({
+    action: 'apply', generation: 7, id: 'a', selection: choices.slice(1).map(choice => choice.id),
+  })
+})
+
+it('desktop sync asks for a fresh selection when the confirmed document changed', async () => {
+  const { request, connection } = setup()
+  connection.hello!.capabilities.extensions = true
+  render(<RemoteHostSettings />)
+  const select = await screen.findByRole('button', { name: 'common.select' })
+  const skill = { kind: 'skill', name: 'Guide', id: 'picked' } as const
+  request.mockResolvedValueOnce({ connection, choices: [{ ...skill, status: 'ready' }] })
+  fireEvent.click(select)
+  fireEvent.click(await screen.findByRole('checkbox', { name: skill.name }))
+  request.mockResolvedValueOnce({ connection, choices: [{ ...skill, status: 'changed' }] })
+  fireEvent.click(screen.getByRole('button', { name: 'remoteHost.sync' }))
+  expect(await screen.findByText('remoteHost.skillChanged')).toBeVisible()
+  expect(screen.queryByRole('checkbox', { name: skill.name })).toBeNull()
+  expect(screen.queryByRole('button', { name: 'remoteHost.sync' })).toBeNull()
+  expect(screen.getByRole('button', { name: 'common.select' })).toBeEnabled()
+})
+
+it('desktop sync clears a checked skill when only version binding is withdrawn and restored', async () => {
+  const { request, connection, change } = setup()
+  const hello = connection.hello!
+  Object.assign(hello.capabilities, { extensions: true, mcpAddRollback: true, skillVersionBinding: true })
+  render(<RemoteHostSettings />)
+  const select = await screen.findByRole('button', { name: 'common.select' })
+  request.mockResolvedValueOnce({ connection, choices: [{ kind: 'skill', name: 'Guide', id: 'versioned', status: 'ready' }] })
+  fireEvent.click(select)
+  fireEvent.click(await screen.findByRole('checkbox', { name: 'Guide' }))
+  expect(screen.getByRole('button', { name: 'remoteHost.sync' })).toBeEnabled()
+  act(() => change({
+    ...connection, revision: 2, hello: { ...hello, capabilities: { ...hello.capabilities, skillVersionBinding: false } },
+  }))
+  act(() => change({ ...connection, revision: 3 }))
+  expect(screen.queryByRole('checkbox', { name: 'Guide' })).toBeNull()
+  expect(screen.queryByRole('button', { name: 'remoteHost.sync' })).toBeNull()
+  expect(select).toBeEnabled()
+})
+
 it('routes directory skills through explicit confirmation outside the regular batch', async () => {
   const { connection, request } = setup()
   connection.hello!.capabilities.extensions = true

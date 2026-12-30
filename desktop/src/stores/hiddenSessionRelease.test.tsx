@@ -267,6 +267,61 @@ describe('releasing sessions that no tab shows (#1485)', () => {
     expect(reopened.sent).not.toContainEqual(expect.objectContaining({ type: 'user_message' }))
   })
 
+  it.each(['Keep Running', 'Back to list'])('retains a recovered rewind draft and releases the idle socket after %s', async action => {
+    if (action === 'Back to list') {
+      uninstall()
+      uninstall = installHiddenSessionRelease(useChatStore, { scope: 'active-tab' })
+    }
+    const id = 'hidden-after-rewind'
+    useTabStore.setState({ tabs: [sessionTab(id, 'Recovered')], activeTabId: id })
+    const socket = connect(id)
+    const draft = {
+      content: 'Original', displayContent: 'Original', paused: true, recoveredFromRewind: true as const,
+      attachments: [{ type: 'file' as const, path: '/repo/notes.pdf', name: 'notes.pdf' }],
+    }
+    const rowId = useChatStore.getState().queueUserMessage(id, draft)
+    serverSays(socket, cliRun('running'))
+    serverSays(socket, { type: 'status', state: 'thinking' })
+    if (action === 'Keep Running') {
+      render(<TabBar />)
+      closeTabKeepingItRunning('Recovered')
+    } else {
+      act(() => navigateMobileUp())
+    }
+    expect(useTabStore.getState().activeTabId).toBeNull()
+    serverSays(socket, TURN_COMPLETE)
+    await settle()
+    expect(isHeld(id)).toBe(true)
+    serverSays(socket, cliRun('idle'))
+    await settle()
+    expect(socket.sent).not.toContainEqual(expect.objectContaining({ type: 'user_message' }))
+    expect(socket.closedByClient).toBe(true)
+    expect(isHeld(id)).toBe(false)
+    act(() => useTabStore.getState().openTab(id, 'Recovered'))
+    const reopened = connect(id)
+    expect(useChatStore.getState().sessions[id]?.queuedUserMessages).toMatchObject([{ ...draft, id: rowId }])
+    expect(reopened.sent).not.toContainEqual(expect.objectContaining({ type: 'user_message' }))
+  })
+
+  it.each(['ordinary paused', 'uncertain delivery'])('keeps a hidden socket for %s alongside a recovered rewind draft', async reason => {
+    const id = 'other-queued-work'
+    useTabStore.setState({ tabs: [sessionTab(id, 'Other work')], activeTabId: id })
+    const socket = connect(id)
+    const chat = useChatStore.getState()
+    const draft = { content: 'Original', displayContent: 'Original', paused: true, recoveredFromRewind: true } as const
+    chat.queueUserMessage(id, draft)
+    const other = chat.queueUserMessage(id, reason === 'ordinary paused'
+      ? { content: 'Other', displayContent: 'Other', paused: true }
+      : { ...draft, delivery: 'uncertain' })
+    useTabStore.getState().closeTab(id)
+    await settle()
+    expect(socket.closedByClient).toBe(false)
+    chat.removeQueuedUserMessage(id, other)
+    await settle()
+    expect(socket.closedByClient).toBe(true)
+    expect(chat.getSession(id).queuedUserMessages).toMatchObject([draft])
+  })
+
   it('keeps an unseen first handshake alive and releases only its socket once idle', async ({ onTestFinished }) => {
     const id = 'phone-first'
     const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
@@ -284,7 +339,10 @@ describe('releasing sessions that no tab shows (#1485)', () => {
     expect(workspace.getPendingFirstDraft(id)?.input).toBe('run')
   })
 
-  it('ignores a queued release after the connection changes', async () => {
+  it('ignores a queued release after the connection changes', async ({ onTestFinished }) => {
+    // Electron keeps its socket while rediscovering the local sidecar.
+    vi.stubGlobal('desktopHost', { isDesktop: true })
+    onTestFinished(() => { vi.unstubAllGlobals() })
     const id = 'delayed-release'
     useTabStore.setState({ tabs: [sessionTab(id, 'Delayed')], activeTabId: id })
     const socket = connect(id)
@@ -292,12 +350,30 @@ describe('releasing sessions that no tab shows (#1485)', () => {
       useTabStore.getState().closeTab(id)
       endConnection()
     })
+    expect(socket.closedByClient).toBe(false)
     await settle()
     expect(socket.closedByClient).toBe(false)
 
     serverSays(socket, cliRun('idle'))
     await settle()
     expect(socket.closedByClient).toBe(true)
+  })
+
+  it('retires the old browser socket and draft when a different host reuses the session id', async () => {
+    const id = 'new-host'
+    useTabStore.setState({ tabs: [sessionTab(id, 'First')], activeTabId: id })
+    const first = connect(id)
+    useChatStore.getState().setComposerDraft(id, { input: 'First host', attachments: [] })
+    act(() => {
+      useTabStore.getState().closeTab(id)
+      endConnection()
+      useTabStore.getState().openTab(id, 'Second')
+    })
+    expect(first.closedByClient).toBe(true)
+    const second = connect(id)
+    await settle()
+    expect(second.closedByClient).toBe(false)
+    expect(useChatStore.getState().sessions[id]?.composerDraft).toBeNull()
   })
 
   it('stays for the reply a finished background task triggers and notifies it before releasing', async () => {

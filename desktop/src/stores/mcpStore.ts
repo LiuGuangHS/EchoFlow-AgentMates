@@ -1,4 +1,5 @@
 import { create } from 'zustand'
+import { connectionSignal, subscribeConnection } from '../api/connectionLifetime'
 import { mcpApi } from '../api/mcp'
 import { sessionsApi } from '../api/sessions'
 import {
@@ -172,9 +173,11 @@ export const useMcpStore = create<McpStore>((set, get) => ({
   },
 
   createServer: async (name, payload, cwd) => {
+    const owner = connectionSignal()
     const { selectionVersion } = get()
     const response = await mcpApi.create(name, payload, cwd)
     const created = attachProjectPath(response.server, cwd)
+    if (owner.aborted) return created
     set((state) => ({
       servers: [...state.servers, created],
       selectedServer: state.selectionVersion === selectionVersion ? created : state.selectedServer,
@@ -184,6 +187,7 @@ export const useMcpStore = create<McpStore>((set, get) => ({
   },
 
   updateServer: async (server, payload, cwd) => {
+    const owner = connectionSignal()
     const { selectionVersion } = get()
     const previousCwd = isProjectScoped(server) ? server.projectPath : undefined
     const response = await mcpApi.update(server.name, payload, cwd, previousCwd)
@@ -191,6 +195,7 @@ export const useMcpStore = create<McpStore>((set, get) => ({
       attachProjectPath(response.server, cwd ?? server.projectPath),
       server,
     )
+    if (owner.aborted) return updated
     set((state) => ({
       servers: replaceServer(state.servers, server, updated, cwd ?? server.projectPath),
       selectedServer: state.selectionVersion === selectionVersion && state.selectedServer && isSameMcpServer(state.selectedServer, server)
@@ -202,8 +207,10 @@ export const useMcpStore = create<McpStore>((set, get) => ({
   },
 
   deleteServer: async (server, cwd) => {
+    const owner = connectionSignal()
     const { selectionVersion } = get()
     await mcpApi.remove(server.name, server.scope, cwd)
+    if (owner.aborted) return
     set((state) => ({
       servers: state.servers.filter((item) => !isSameMcpServer(item, server)),
       selectedServer:
@@ -215,10 +222,13 @@ export const useMcpStore = create<McpStore>((set, get) => ({
   },
 
   saveProjectSharing: async (name, payload, currentWorkDir) => {
+    const owner = connectionSignal()
     const result = await mcpApi.saveProjectSharing(name, payload)
+    if (owner.aborted) return result
     // Read actual files again after partial success too. Never remove or add
     // rows optimistically for targets whose write failed.
     const knownPaths = await collectKnownProjectPaths(currentWorkDir)
+    if (owner.aborted) return result
     await get().fetchServers(dedupeMcpProjectPaths([
       ...knownPaths,
       ...payload.targets.map(target => target.projectPath),
@@ -228,17 +238,20 @@ export const useMcpStore = create<McpStore>((set, get) => ({
   },
 
   toggleServer: async (server, cwd, sessionId) => {
+    const owner = connectionSignal()
     const response = await mcpApi.toggle(server.name, cwd, sessionId)
     const updated = preserveCurrentContextActivity(
       attachProjectPath(response.server, cwd ?? server.projectPath),
       server,
     )
+    const result = { ...response, server: updated }
+    if (owner.aborted) return result
     set((state) => ({
       servers: replaceServer(state.servers, server, updated, cwd ?? server.projectPath),
       selectedServer: state.selectedServer && isSameMcpServer(state.selectedServer, server) ? updated : state.selectedServer,
       error: null,
     }))
-    return { ...response, server: updated }
+    return result
   },
 
   reconnectServer: async (server, cwd, sessionId) => {
@@ -270,8 +283,10 @@ export const useMcpStore = create<McpStore>((set, get) => ({
   },
 
   refreshServerStatus: async (server, cwd) => {
+    const owner = connectionSignal()
     const snapshot = get().servers.find((item) => isSameMcpServer(item, server))
     const response = await mcpApi.status(server.name, cwd)
+    if (owner.aborted) return server
     const current = get().servers.find((item) => isSameMcpServer(item, server))
     // A toggle, edit, or refresh completed while this probe was in flight.
     // Keep its newer state instead of restoring an old enabled connection.
@@ -289,9 +304,21 @@ export const useMcpStore = create<McpStore>((set, get) => ({
     return updated
   },
 
-  // Only explicit navigation starts a new editor, including reopening the same row.
+  // Reopening the same row also starts a new editor.
   selectServer: (server) => set(state => ({
     selectedServer: server,
     selectionVersion: state.selectionVersion + 1,
   })),
 }))
+
+subscribeConnection(() => {
+  // Expire discovery, in-flight lists and the editor even when the same URL returns.
+  fetchServersRequestId++
+  useMcpStore.setState(state => ({
+    servers: [],
+    selectedServer: null,
+    selectionVersion: state.selectionVersion + 1,
+    isLoading: false,
+    error: null,
+  }))
+})

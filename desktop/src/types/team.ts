@@ -103,6 +103,8 @@ export type TeamWorkbenchSnapshot = {
 export type TeamWorkbenchTimeline = {
   teamName: string
   source?: TeamWorkbenchSessionTimeline['source']
+  /** The cached view belongs to the previous connection and must be replaced on the next read. */
+  disconnected?: true
   historyEvicted?: boolean
   snapshots: TeamWorkbenchSnapshot[]
   loading: boolean

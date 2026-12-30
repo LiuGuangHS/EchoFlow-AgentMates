@@ -327,14 +327,19 @@ describe('settingsStore model refresh', () => {
   const getCurrent = vi.fn()
   const setCurrent = vi.fn()
   const getEffort = vi.fn()
+  const setEffort = vi.fn()
   const list = vi.fn()
   beforeEach(() => {
     vi.resetModules()
     getCurrent.mockReset().mockResolvedValue({ model: model('a') })
     setCurrent.mockReset().mockResolvedValue({ ok: true })
     getEffort.mockReset().mockResolvedValue({ level: 'medium' })
+    setEffort.mockReset().mockResolvedValue({ ok: true })
     list.mockReset().mockResolvedValue({ models: [model('a')], provider: { id: 'a', name: 'A' } })
-    vi.doMock('../api/models', () => ({ modelsApi: { getCurrent, setCurrent, getEffort, list } }))
+    vi.doMock('../api/models', async importOriginal => ({
+      ...await importOriginal<typeof import('../api/models')>(),
+      modelsApi: { getCurrent, setCurrent, getEffort, setEffort, list },
+    }))
     vi.doMock('../api/settings', () => ({
       settingsApi: {
         getUser: vi.fn().mockResolvedValue({ language: 'es' }),
@@ -350,6 +355,7 @@ describe('settingsStore model refresh', () => {
     vi.doUnmock('../api/settings')
     vi.doUnmock('../api/models')
     vi.doUnmock('../api/h5Access')
+    vi.doUnmock('./providerStore')
   })
 
   function holdEffort() {
@@ -385,6 +391,75 @@ describe('settingsStore model refresh', () => {
     await old
     expect(store.getState()).toMatchObject({ currentModel: model('chosen'), availableModels: [model('a')] })
     expect(setCurrent).toHaveBeenCalledExactlyOnceWith('chosen')
+  })
+
+  it.each([null, 'saved'])('passes the explicit target %s through a rejected model write without a fallback', async target => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    store.setState({ currentModel: model('previous') })
+    setCurrent.mockRejectedValueOnce(new ApiError(409, { error: 'CONFLICT' }))
+    await expect(store.getState().setModel('chosen', target)).rejects.toMatchObject({ status: 409 })
+    expect(setCurrent).toHaveBeenCalledExactlyOnceWith('chosen', target)
+    expect(getCurrent).not.toHaveBeenCalled()
+    expect(store.getState().currentModel?.id).toBe('previous')
+  })
+
+  it.each([null, 'saved'])('binds ordinary choices to the displayed catalog owner %s', async id => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    list.mockResolvedValueOnce({ models: [model('a')], provider: id ? { id, name: 'Saved' } : null })
+    await store.getState().fetchAll()
+    expect(store.getState().modelCatalogProviderId).toBe(id)
+    await store.getState().setModel('chosen')
+    expect(setCurrent).toHaveBeenCalledExactlyOnceWith('chosen', id)
+  })
+
+  it('hydrates the replacement model on the phone refresh after a rejected bound PUT', async () => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    const { ModelWriteConflictError } = await import('../api/models')
+    const reloadProviderDefaults = vi.fn(() => store.getState().fetchAll())
+    vi.doMock('./providerStore', () => ({ reloadProviderDefaults }))
+    store.setState({ modelCatalogProviderId: 'previous', currentModel: model('old') })
+    const conflict = new ModelWriteConflictError(409, { error: 'CONFLICT' })
+    setCurrent.mockRejectedValueOnce(conflict)
+    getCurrent.mockResolvedValueOnce({ providerId: 'a', model: model('active') })
+    await expect(store.getState().setModel('chosen')).rejects.toBe(conflict)
+    expect(reloadProviderDefaults).toHaveBeenCalledOnce()
+    expect(setCurrent).toHaveBeenCalledExactlyOnceWith('chosen', 'previous')
+    expect(store.getState()).toMatchObject({ modelCatalogProviderId: 'a', currentModel: { id: 'active' } })
+  })
+
+  it('restores the displayed effort and only reloads on a bound effort conflict', async () => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    const { ApiError } = await import('../api/client')
+    const reloadProviderDefaults = vi.fn().mockResolvedValue(undefined)
+    vi.doMock('./providerStore', () => ({ reloadProviderDefaults }))
+    store.setState({ effortLevel: 'medium' })
+    setEffort.mockRejectedValueOnce(new ApiError(409, {}))
+      .mockRejectedValueOnce(new ApiError(403, {}))
+      .mockRejectedValueOnce(new ApiError(409, {}))
+    await store.getState().setEffort('low')
+    await store.getState().setEffort('low', 'saved')
+    expect(reloadProviderDefaults).not.toHaveBeenCalled()
+    store.setState({ modelCatalogProviderId: null })
+    await store.getState().setEffort('high')
+    expect(setEffort.mock.calls).toEqual([['low'], ['low', 'saved'], ['high', null]])
+    expect(store.getState().effortLevel).toBe('medium')
+    expect(reloadProviderDefaults).toHaveBeenCalledOnce()
+  })
+
+  it('rejects mixed catalog and current owners without publishing either response', async () => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    getCurrent.mockResolvedValueOnce({ providerId: null, model: model('other') })
+    await expect(store.getState().fetchAll()).rejects.toMatchObject({ status: 409 })
+    expect(store.getState()).toMatchObject({ currentModel: null, availableModels: [], isLoading: false })
+  })
+
+  it('rejects a changed owner on readback without repeating an accepted model save', async () => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    await store.getState().fetchAll()
+    getCurrent.mockResolvedValueOnce({ providerId: 'b', model: model('other') })
+    await expect(store.getState().setModel('chosen')).rejects.toMatchObject({ status: 409 })
+    expect(setCurrent).toHaveBeenCalledExactlyOnceWith('chosen', 'a')
+    expect(store.getState().currentModel).toEqual(model('a'))
   })
 
   it('leaves a failed pending choice alone and permits a fresh authoritative read', async () => {
@@ -1763,13 +1838,15 @@ describe('settingsStore connection-bound saves', () => {
   type Preferences = ReturnType<typeof import('./settingsStore').useSettingsStore.getState>
   const updateUser = vi.fn()
   const getUser = vi.fn()
+  const setPermissionMode = vi.fn()
 
   beforeEach(() => {
     vi.resetModules()
     updateUser.mockReset().mockResolvedValue({ ok: true })
     getUser.mockReset().mockResolvedValue({})
+    setPermissionMode.mockReset().mockResolvedValue({ ok: true })
     vi.doMock('../api/settings', () => ({
-      settingsApi: { updateUser, getUser, getPermissionMode: async () => ({ mode: 'default' }) },
+      settingsApi: { updateUser, getUser, setPermissionMode, getPermissionMode: async () => ({ mode: 'default' }) },
     }))
     vi.doMock('../api/models', () => ({
       modelsApi: {
@@ -1787,6 +1864,156 @@ describe('settingsStore connection-bound saves', () => {
     vi.doUnmock('../api/settings')
     vi.doUnmock('../api/models')
     vi.doUnmock('../api/h5Access')
+  })
+
+  it('clears confirmed Auto consent until the replacement host loads its own preference', async () => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    const { endConnection } = await import('../api/connectionLifetime')
+    await store.getState().acceptAutoModeOptIn()
+    expect(store.getState().autoModeOptInAccepted).toBe(true)
+    endConnection()
+    expect(store.getState().autoModeOptInAccepted).toBe(false)
+    getUser.mockResolvedValueOnce({ skipAutoPermissionPrompt: true })
+    await store.getState().fetchAll()
+    expect(store.getState().autoModeOptInAccepted).toBe(true)
+    expect(updateUser).toHaveBeenCalledExactlyOnceWith({ skipAutoPermissionPrompt: true })
+  })
+
+  it.each([200, 403])('retires a previous host’s Auto consent after switching away and back (%s)', async status => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    const { endConnection } = await import('../api/connectionLifetime')
+    const old = createDeferred<{ ok: true }>()
+    updateUser.mockReturnValueOnce(old.promise)
+    const result = Promise.allSettled([store.getState().acceptAutoModeOptIn()])
+    expect(updateUser).toHaveBeenCalledExactlyOnceWith({ skipAutoPermissionPrompt: true })
+    expect(store.getState().autoModeOptInAccepted).toBe(true)
+    endConnection()
+    endConnection()
+    const accepted = status === 403
+    getUser.mockResolvedValueOnce({ skipAutoPermissionPrompt: accepted })
+    await store.getState().fetchAll()
+    if (status === 403) old.reject(new ApiError(403, { error: 'Forbidden' }))
+    else old.resolve({ ok: true })
+    const [reply] = await result
+    expect(store.getState().autoModeOptInAccepted).toBe(accepted)
+    expect(reply).toMatchObject({ status: 'rejected', reason: { name: 'AbortError' } })
+    expect(updateUser).toHaveBeenCalledOnce()
+  })
+
+  it('rolls back denied Auto consent on its own host and preserves a later save against an older read', async () => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    const denied = new ApiError(403, { error: 'Forbidden' })
+    updateUser.mockRejectedValueOnce(denied)
+    await expect(store.getState().acceptAutoModeOptIn()).rejects.toBe(denied)
+    expect(store.getState().autoModeOptInAccepted).toBe(false)
+    const old = createDeferred<Record<string, unknown>>()
+    getUser.mockReturnValueOnce(old.promise)
+    const loading = store.getState().fetchAll()
+    await store.getState().acceptAutoModeOptIn()
+    old.resolve({ skipAutoPermissionPrompt: false })
+    await loading
+    expect(store.getState().autoModeOptInAccepted).toBe(true)
+    expect(updateUser).toHaveBeenCalledTimes(2)
+  })
+
+  it.each([
+    ['maxConcurrentSubagents', 2, 3, 8, (state: Preferences) => state.setMaxConcurrentSubagents(3)],
+    ['agentTeamsEnabled', false, true, true, (state: Preferences) => state.setAgentTeamsEnabled(true)],
+    ['autoDreamEnabled', true, false, false, (state: Preferences) => state.setAutoDreamEnabled(false)],
+  ] as const)('keeps the replacement host’s %s after the old host replies 403', async (key, initial, next, replacement, save) => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    const { endConnection } = await import('../api/connectionLifetime')
+    const old = createDeferred<void>()
+    updateUser.mockReturnValueOnce(old.promise)
+    store.setState({ [key]: initial })
+    const saving = save(store.getState())
+    expect(store.getState()[key]).toBe(next)
+    expect(updateUser).toHaveBeenCalledExactlyOnceWith({ [key]: next })
+    endConnection()
+    getUser.mockResolvedValueOnce({ [key]: replacement })
+    await store.getState().fetchAll()
+    expect(store.getState()[key]).toBe(replacement)
+    const denied = new ApiError(403, { error: 'Forbidden' })
+    old.reject(denied)
+    await expect(saving).rejects.toBe(denied)
+    expect(store.getState()[key]).toBe(replacement)
+    expect(updateUser).toHaveBeenCalledOnce()
+  })
+
+  it('rolls back a rejected Auto-dream update and propagates the error on the same host', async () => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    const denied = new ApiError(403, { error: 'Forbidden' })
+    updateUser.mockRejectedValueOnce(denied)
+    await expect(store.getState().setAutoDreamEnabled(true)).rejects.toBe(denied)
+    expect(store.getState().autoDreamEnabled).toBe(false)
+  })
+
+  it('clears web search credentials as soon as the connection changes and ignores a late rollback', async () => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    const { endConnection } = await import('../api/connectionLifetime')
+    const previous = createDeferred<void>()
+    store.setState({ webSearch: { mode: 'brave', braveApiKey: 'fixture-initial' } })
+    updateUser.mockReturnValueOnce(previous.promise)
+    const saving = store.getState().setWebSearch({ mode: 'tavily', tavilyApiKey: 'fixture-edit' })
+    expect(updateUser).toHaveBeenCalledExactlyOnceWith({
+      webSearch: { mode: 'tavily', tavilyApiKey: 'fixture-edit', braveApiKey: '', deepseekApiKey: '' },
+    })
+    endConnection()
+    const cleared = store.getState().webSearch
+    endConnection()
+    getUser.mockResolvedValueOnce({ webSearch: { mode: 'deepseek', deepseekApiKey: 'fixture-active' } })
+    await store.getState().fetchAll()
+    previous.reject(new Error('previous host failed'))
+    await saving
+    expect(cleared).toEqual({ mode: 'auto', tavilyApiKey: '', braveApiKey: '', deepseekApiKey: '' })
+    expect(store.getState().webSearch).toEqual({
+      mode: 'deepseek', tavilyApiKey: '', braveApiKey: '', deepseekApiKey: 'fixture-active',
+    })
+    expect(updateUser).toHaveBeenCalledOnce()
+  })
+
+  it.each(['thinking', 'permission'])('ignores a late %s rollback after switching away and back', async kind => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    const { endConnection } = await import('../api/connectionLifetime')
+    const prior = createDeferred<void>()
+    const write = kind === 'thinking' ? updateUser : setPermissionMode
+    write.mockReturnValueOnce(prior.promise)
+    store.setState({ thinkingEnabled: true, permissionMode: 'default' })
+    const saving = kind === 'thinking'
+      ? store.getState().setThinkingEnabled(false)
+      : store.getState().setPermissionMode('plan')
+    expect(write).toHaveBeenCalledExactlyOnceWith(kind === 'thinking' ? { alwaysThinkingEnabled: false } : 'plan')
+    endConnection()
+    endConnection()
+    store.setState({ thinkingEnabled: false, permissionMode: 'plan' })
+    prior.reject(new Error('previous host failed'))
+    await saving
+    expect(store.getState()).toMatchObject({ thinkingEnabled: false, permissionMode: 'plan' })
+    expect(write).toHaveBeenCalledOnce()
+  })
+
+  it('rolls back rejected search and permission changes on their own host', async () => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    const original = { mode: 'brave' as const, braveApiKey: 'fixture-saved' }
+    store.setState({ webSearch: original, permissionMode: 'default' })
+    updateUser.mockResolvedValueOnce({ ok: false })
+    setPermissionMode.mockRejectedValueOnce(new Error('offline'))
+    await store.getState().setWebSearch({ mode: 'auto' })
+    await store.getState().setPermissionMode('plan')
+    expect(store.getState()).toMatchObject({ webSearch: original, permissionMode: 'default' })
+  })
+
+  it('keeps a saved web search edit when an older settings read returns late', async () => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    const old = createDeferred<Record<string, unknown>>()
+    getUser.mockReturnValueOnce(old.promise)
+    const loading = store.getState().fetchAll()
+    await store.getState().setWebSearch({ mode: 'brave', braveApiKey: 'fixture-edited' })
+    old.resolve({ webSearch: { mode: 'auto' }, language: 'es' })
+    await loading
+    expect(store.getState()).toMatchObject({
+      webSearch: { mode: 'brave', braveApiKey: 'fixture-edited' }, responseLanguage: 'es',
+    })
   })
 
   it('keeps the next host’s response language and output style after late failures', async () => {
@@ -1814,7 +2041,205 @@ describe('settingsStore connection-bound saves', () => {
     }
   })
 
+  it('sends an explicit empty language in the desktop response language reset PUT', async () => {
+    vi.doUnmock('../api/settings')
+    const { setApiConnection } = await import('../api/client')
+    const { useSettingsStore: store } = await import('./settingsStore')
+    setApiConnection('https://settings.invalid', null)
+    store.setState({ responseLanguage: 'chinese' })
+    const request = vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ ok: true }))
+    try {
+      await store.getState().setResponseLanguage('')
+      expect(request).toHaveBeenCalledOnce()
+      expect(request).toHaveBeenCalledWith('https://settings.invalid/api/settings/user', expect.objectContaining({
+        method: 'PUT',
+        body: JSON.stringify({ language: '' }),
+      }))
+      expect(store.getState().responseLanguage).toBe('')
+    } finally {
+      request.mockRestore()
+    }
+  })
+
+  it('rolls back a rejected response language reset only on the originating host', async () => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    const { endConnection } = await import('../api/connectionLifetime')
+    const previous = createDeferred<void>()
+    store.setState({ responseLanguage: 'chinese' })
+    updateUser.mockResolvedValueOnce({ ok: false }).mockReturnValueOnce(previous.promise)
+    await store.getState().setResponseLanguage('')
+    expect(store.getState().responseLanguage).toBe('chinese')
+
+    const reset = store.getState().setResponseLanguage('')
+    expect(updateUser).toHaveBeenNthCalledWith(2, { language: '' })
+    endConnection()
+    await store.getState().fetchAll()
+    previous.reject(new Error('previous host failed'))
+    await reset
+    expect(store.getState().responseLanguage).toBe('')
+  })
+
+  it.each([false, true])('restores the last saved response language after rapid edits (first accepted: %s)', async accepted => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    getUser.mockResolvedValueOnce({ language: 'chinese' })
+    await store.getState().fetchAll()
+    const first = createDeferred<void>()
+    const second = createDeferred<void>()
+    updateUser.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise)
+    const { setResponseLanguage } = store.getState()
+    const earlier = setResponseLanguage('english')
+    expect(updateUser).toHaveBeenCalledWith({ language: 'english' })
+    const results = Promise.allSettled([earlier, setResponseLanguage('')])
+    await Promise.resolve()
+    const dispatched = updateUser.mock.calls.length
+    expect(store.getState().responseLanguage).toBe('')
+
+    if (accepted) first.resolve()
+    else first.reject(new Error('first save failed'))
+    await vi.waitFor(() => expect(updateUser).toHaveBeenCalledTimes(2))
+    expect(store.getState().responseLanguage).toBe('')
+    second.reject(new Error('reset failed'))
+    expect((await results).map(result => result.status)).toEqual(['fulfilled', 'fulfilled'])
+    expect(updateUser.mock.calls).toEqual([[{ language: 'english' }], [{ language: '' }]])
+    expect({ dispatched, restored: store.getState().responseLanguage }).toEqual({
+      dispatched: 1,
+      restored: accepted ? 'english' : 'chinese',
+    })
+  })
+
+  it.each(['before', 'during'])('ignores stale response language reads started %s a save', async timing => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    const { fetchAll, setResponseLanguage } = store.getState()
+    const stale = createDeferred<object>()
+    getUser.mockReturnValueOnce(stale.promise)
+    const earlier = timing === 'before' ? fetchAll() : null
+    const saving = setResponseLanguage('japanese')
+    const refresh = earlier ?? fetchAll()
+    await saving
+    stale.resolve({ language: 'chinese', chatSendBehavior: 'modifierEnter' })
+    await refresh
+    expect(store.getState()).toMatchObject({ responseLanguage: 'japanese', chatSendBehavior: 'modifierEnter' })
+
+    getUser.mockResolvedValueOnce({ language: 'zh-CN' })
+    await fetchAll()
+    expect(store.getState().responseLanguage).toBe('zh-CN')
+  })
+
+  it('clears the response language and retires pending edits across A → B → A', async () => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    const { setApiConnection } = await import('../api/client')
+    const { fetchAll, setResponseLanguage } = store.getState()
+    setApiConnection('https://alpha.invalid', null)
+    getUser.mockResolvedValueOnce({ language: 'chinese' })
+    await fetchAll()
+    setApiConnection('https://beta.invalid', null)
+    const afterLoadedHost = store.getState().responseLanguage
+    getUser.mockResolvedValueOnce({ language: 'french' })
+    await fetchAll()
+
+    const old = createDeferred<void>()
+    updateUser.mockReturnValueOnce(old.promise)
+    const retired = Promise.allSettled([setResponseLanguage('english'), setResponseLanguage('japanese')])
+    setApiConnection('https://alpha.invalid', null)
+    const afterPendingHost = store.getState().responseLanguage
+    const current = setResponseLanguage('german')
+    const sent = updateUser.mock.calls.map(([patch]) => patch)
+    old.reject(new Error('retired host failed'))
+    await expect(current).resolves.toBeUndefined()
+    expect((await retired).map(result => result.status)).toEqual(['fulfilled', 'fulfilled'])
+    expect({ afterLoadedHost, afterPendingHost, sent }).toEqual({
+      afterLoadedHost: '',
+      afterPendingHost: '',
+      sent: [{ language: 'english' }, { language: 'german' }],
+    })
+    expect(updateUser).toHaveBeenCalledTimes(2)
+    expect(store.getState().responseLanguage).toBe('german')
+  })
+
+  it('restores the confirmed chat send behavior when both consecutive saves fail', async () => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    getUser.mockResolvedValueOnce({ chatSendBehavior: 'modifierEnter' })
+    await store.getState().fetchAll()
+    const first = createDeferred<void>()
+    const second = createDeferred<void>()
+    updateUser.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise)
+    const { setChatSendBehavior } = store.getState()
+    const earlier = setChatSendBehavior('enter')
+    await vi.waitFor(() => expect(updateUser).toHaveBeenCalledOnce())
+    expect(store.getState().chatSendBehavior).toBe('enter')
+    const results = Promise.allSettled([earlier, setChatSendBehavior('modifierEnter')])
+    await Promise.resolve()
+    const dispatched = updateUser.mock.calls.length
+    expect(store.getState().chatSendBehavior).toBe('modifierEnter')
+
+    first.reject(new Error('first save failed'))
+    await vi.waitFor(() => expect(updateUser).toHaveBeenCalledTimes(2))
+    second.reject(new Error('second save failed'))
+    expect((await results).map(result => result.status)).toEqual(['rejected', 'rejected'])
+    expect(updateUser.mock.calls.map(([patch]) => patch)).toEqual([
+      { chatSendBehavior: 'enter' },
+      { chatSendBehavior: 'modifierEnter' },
+    ])
+    expect({ dispatched, restored: store.getState().chatSendBehavior }).toEqual({
+      dispatched: 1,
+      restored: 'modifierEnter',
+    })
+  })
+
+  it('keeps the last accepted chat send behavior after a failed reversal and a stale refresh', async () => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    const { setChatSendBehavior, fetchAll } = store.getState()
+    const stale = createDeferred<object>()
+    getUser.mockReturnValueOnce(stale.promise)
+    const refresh = fetchAll()
+    updateUser.mockResolvedValueOnce({ ok: true }).mockResolvedValueOnce({ ok: false })
+    const results = await Promise.allSettled([setChatSendBehavior('modifierEnter'), setChatSendBehavior('enter')])
+    stale.resolve({ chatSendBehavior: 'enter' })
+    await refresh
+    expect(results.map(result => result.status)).toEqual(['fulfilled', 'rejected'])
+    expect(store.getState().chatSendBehavior).toBe('modifierEnter')
+    await fetchAll()
+    expect(store.getState().chatSendBehavior).toBe('enter')
+  })
+
+  it('updates only the phone request timeout and rolls back a rejected WebFetch preference', async () => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    const phone = await import('../lib/phoneWorkspace')
+    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    workspace.projectRoot = '/private/project'
+    const host = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    try {
+      await store.getState().setNetwork({ aiRequestTimeoutMs: 60000, proxy: { mode: 'system', url: '' } })
+      expect(updateUser).toHaveBeenCalledWith({ network: { aiRequestTimeoutMs: 60000 } })
+      updateUser.mockResolvedValueOnce({ ok: false })
+      await store.getState().setSkipWebFetchPreflight(false)
+      expect(store.getState().skipWebFetchPreflight).toBe(true)
+      expect(updateUser).toHaveBeenLastCalledWith({ skipWebFetchPreflight: false })
+      const { useUIStore } = await import('./uiStore')
+      expect(useUIStore.getState().toasts.at(-1)?.type).toBe('error')
+    } finally {
+      host.mockRestore()
+    }
+  })
+
+  it('retires an old WebFetch save without applying it or its rollback to the next connection', async () => {
+    const { useSettingsStore: store } = await import('./settingsStore')
+    const { endConnection } = await import('../api/connectionLifetime')
+    const previous = createDeferred<void>()
+    updateUser.mockReturnValueOnce(previous.promise)
+    const pending = store.getState().setSkipWebFetchPreflight(false)
+    await vi.waitFor(() => expect(updateUser).toHaveBeenCalledOnce())
+    const queued = store.getState().setSkipWebFetchPreflight(true)
+    endConnection()
+    store.setState({ skipWebFetchPreflight: false })
+    previous.reject(new Error('old write'))
+    await Promise.all([pending, queued])
+    expect(updateUser).toHaveBeenCalledOnce()
+    expect(store.getState().skipWebFetchPreflight).toBe(false)
+  })
+
   const writes = [
+    ['chatSendBehavior', (s: Preferences) => s.setChatSendBehavior('modifierEnter')],
     ['desktopTerminal', (s: Preferences) => s.setDesktopTerminal({ startupShell: 'pwsh' })],
     ['network', (s: Preferences) => s.setNetwork({ aiRequestTimeoutMs: 90_000, proxy: { mode: 'direct', url: '' } })],
     ['localRedaction', (s: Preferences) => s.setLocalRedaction({ enabled: true, personalInfo: true, customWords: ['fixture'] })],

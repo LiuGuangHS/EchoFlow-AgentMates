@@ -1,17 +1,17 @@
 import { H5Settings } from './settings/H5Settings'
-import { api } from '@/api/client'
+import { settingsApi } from '@/api/settings'
 import { getPhoneWorkspace, type PhoneWorkspace } from '@/lib/phoneWorkspace'
 import { getDesktopHost } from '@/lib/desktopHost'
 import { cx } from '@/lib/cx'
 import { getServerBaseUrl, isLoopbackServerUrl } from '@/lib/desktopRuntime'
 import { useMobileShellLayout } from '@/components/mobile/mobileShellLayout'
 import { useEffect, useRef, useState } from 'react'
-import { List, Smartphone, type LucideIcon } from 'lucide-react'
+import { List, type LucideIcon } from 'lucide-react'
 import { Button } from '@/components/ui/Button'
 import { MobileBottomSheet } from '@/components/ui/MobileBottomSheet'
 import { useTranslation } from '../i18n'
 import { InstalledReferences } from './ExtensionMarket'
-import { settingsNavigation, type SettingsNavEntry } from './settings/settingsNavigation'
+import { phoneSettingsActions, settingsNavigation, type SettingsNavEntry } from './settings/settingsNavigation'
 import type { PhoneAutomation } from '@/components/settings/AgentAutomationSettings'
 import { SettingsPageHeader } from '@/components/settings/SettingsSection'
 import { AdapterSettings } from './AdapterSettings'
@@ -40,6 +40,7 @@ import { AboutSettings } from './settings/AboutSettings'
 import { ProviderSettings } from './settings/ProviderSettings'
 import { NetworkSettings } from './settings/NetworkSettings'
 import { RuntimeSettings } from './settings/RuntimeSettings'
+import { useSettingsConnection } from './settings/RuntimeBehaviorSettings'
 import { DataSettings } from './settings/DataSettings'
 import { TraceList } from './TraceList'
 
@@ -60,34 +61,57 @@ function locateSetting(content: HTMLElement, title: string) {
   if (!target) return
 
   target.scrollIntoView?.({ block: row ? 'center' : 'start' })
-  return row?.querySelector('[data-setting-controls]') ?? target
+  return row?.querySelector<HTMLElement>('[data-setting-controls]') ?? target
 }
 
-// The store fills absent flags with desktop defaults. Only show values the
-// current host actually returned, sharing one read across both settings tabs.
-function usePhoneAutomation(workspace: PhoneWorkspace | null) {
-  const [result, setResult] = useState<{ host: PhoneWorkspace; values: PhoneAutomation }>()
+const settingControl = ':is(input, button, select, textarea, [tabindex="0"]):not(:disabled, [type="hidden"], [tabindex="-1"], [aria-disabled="true"])'
+
+function focusSettingControl(controls: HTMLElement) {
+  // A read-only value belongs to its row, not to the whole section.
+  const section = controls.hasAttribute('data-setting-section')
+  const selector = section ? settingControl : 'output[tabindex="-1"], ' + settingControl
+  const candidates = controls.matches(selector)
+    ? [controls]
+    : Array.from(controls.querySelectorAll<HTMLElement>(selector))
+  // A switch can have a help dialog in its label, before the actual input.
+  let control = candidates.find(element => !element.matches('[aria-haspopup="dialog"]')) ?? candidates[0]
+  // Keep waiting for a disabled control. A read-only section can focus its heading.
+  if (!control && section && !controls.querySelector(':disabled, [aria-disabled="true"]')) {
+    control = controls.querySelector('h3') ?? undefined
+    if (control) control.tabIndex = -1
+  }
+  if (!control) return false
+  control.focus({ preventScroll: true })
+  return controls.ownerDocument.activeElement === control
+}
+
+// Paired hosts can omit settings. Share only their explicit values across tabs.
+function usePhoneAutomation(workspace: PhoneWorkspace | null, owner: AbortSignal) {
+  const [result, setResult] = useState<{ host: PhoneWorkspace; owner: AbortSignal; values: PhoneAutomation }>()
   useEffect(() => {
     if (!workspace?.connected) return
     const controller = new AbortController()
     const { signal } = controller
-    void api.get<PhoneAutomation>('/api/settings/user', { signal }).then(settings => {
-      if (signal.aborted || !workspace.connected) return
+    void settingsApi.getUser({ signal }).then(settings => {
+      if (signal.aborted || owner.aborted || !workspace.connected) return
       const values: PhoneAutomation = {}
-      if (typeof settings?.agentTeamsEnabled === 'boolean') values.agentTeamsEnabled = settings.agentTeamsEnabled
-      if (typeof settings?.autoDreamEnabled === 'boolean') values.autoDreamEnabled = settings.autoDreamEnabled
-      setResult({ host: workspace, values })
+      for (const key of ['agentTeamsEnabled', 'autoDreamEnabled', 'leanModeEnabled', 'skipWebFetchPreflight'] as const) {
+        if (typeof settings?.[key] === 'boolean') values[key] = settings[key]
+      }
+      setResult({ host: workspace, owner, values })
     }).catch(() => {
-      if (!signal.aborted) setResult(undefined)
+      if (!signal.aborted && !owner.aborted) setResult(undefined)
     })
     return () => controller.abort()
-  }, [workspace])
-  return workspace?.connected && result?.host === workspace ? result.values : undefined
+  }, [workspace, owner])
+  return workspace?.connected && result?.host === workspace && result.owner === owner ? result.values : undefined
 }
 
 export function DesktopSettings({ compact = false }: { compact?: boolean }) {
   const workspace = getPhoneWorkspace()
-  const phoneAutomation = usePhoneAutomation(workspace)
+  const { owner } = useSettingsConnection()
+  const paired = !!workspace && (!workspace.projectRoot || workspace.remote)
+  const phoneAutomation = usePhoneAutomation(paired ? workspace : null, owner)
   const selectedTab = useUIStore((s) => s.activeSettingsTab)
   const groups = settingsNavigation(workspace)
   const pages = groups.flatMap(group => group.entries)
@@ -95,64 +119,66 @@ export function DesktopSettings({ compact = false }: { compact?: boolean }) {
   const activeTab = pages.some(entry => entry.tab === selectedTab) ? selectedTab : 'general'
   const setActiveTab = useUIStore((s) => s.setActiveSettingsTab)
   const pendingSettingsTab = useUIStore((s) => s.pendingSettingsTab)
+  const pendingVisible = pages.some(entry => entry.tab === pendingSettingsTab)
   const contentRef = useRef<HTMLDivElement>(null)
   const loginPaneHost = useRef<HTMLDivElement>(null)
   const [loginActive, setLoginActive] = useState(false)
+  const providerLoginActive = activeTab === 'providers' && loginActive
+  const [defaultModelVisible, setDefaultModelVisible] = useState(false)
+  const [browserVisible, setBrowserVisible] = useState(false)
   const [directoryOpen, setDirectoryOpen] = useState(false)
-  const [target, setTarget] = useState<{ tab: SettingsTab; title: string }>()
+  const pendingTarget = useRef<{ tab: SettingsTab; title: string; owner: AbortSignal }>()
   const t = useTranslation()
 
   useEffect(() => {
-    if (!target || pendingSettingsTab) return
+    if (pendingSettingsTab) return
+    // Consume once. While the control loads, only this visit's observer owns it.
+    const target = pendingTarget.current
+    pendingTarget.current = undefined
     const content = contentRef.current
-    if (target.tab !== activeTab || !content) {
-      setTarget(undefined)
-      return
-    }
+    if (!target || target.owner !== owner || target.tab !== activeTab || !content) return
 
     // A row can mount before its control is enabled. Scroll once while waiting for it.
-    let controls: Element | undefined
+    let controls: HTMLElement | undefined
     const focusSetting = () => {
+      if (owner.aborted) return false
       if (!controls?.isConnected) controls = locateSetting(content, target.title)
-      const control = controls?.querySelector<HTMLElement>(
-        'output[tabindex="-1"], :is(input, button, select, textarea, [tabindex="0"]):not(:disabled, [type="hidden"], [tabindex="-1"], [aria-disabled="true"])',
-      )
-      if (!control) return false
-      control.focus({ preventScroll: true })
-      return content.ownerDocument.activeElement === control
+      return controls && focusSettingControl(controls)
     }
-    if (focusSetting()) {
-      setTarget(undefined)
-      return
-    }
+    if (focusSetting()) return
 
-    const cancel = () => {
-      observer.disconnect()
-      setTarget(current => current === target ? undefined : current)
-    }
     const observer = new MutationObserver(() => {
       if (focusSetting()) cancel()
     })
-    observer.observe(content, { childList: true, subtree: true, attributeFilter: ['disabled', 'aria-disabled', 'tabindex'] })
-    const timeout = window.setTimeout(cancel, 3000)
-    document.addEventListener('pointerdown', cancel, true)
-    document.addEventListener('keydown', cancel, true)
-    document.addEventListener('input', cancel, true)
-    return () => {
+    const cancel = () => {
       observer.disconnect()
       window.clearTimeout(timeout)
       document.removeEventListener('pointerdown', cancel, true)
       document.removeEventListener('keydown', cancel, true)
       document.removeEventListener('input', cancel, true)
     }
-  }, [activeTab, pendingSettingsTab, target])
+    observer.observe(content, { childList: true, subtree: true, attributeFilter: ['disabled', 'aria-disabled', 'tabindex'] })
+    const timeout = window.setTimeout(cancel, 3000)
+    document.addEventListener('pointerdown', cancel, true)
+    document.addEventListener('keydown', cancel, true)
+    document.addEventListener('input', cancel, true)
+    return cancel
+  }, [activeTab, pendingSettingsTab, owner])
 
   useEffect(() => {
-    if (!pendingSettingsTab) return
-    setActiveTab(pendingSettingsTab)
-    if (contentRef.current) contentRef.current.scrollTop = 0
-    useUIStore.getState().setPendingSettingsTab(null)
-  }, [pendingSettingsTab, setActiveTab])
+    const ui = useUIStore.getState()
+    if (!pendingSettingsTab || ui.pendingSettingsTab !== pendingSettingsTab) return
+    const control = workspace?.takeSettingsControl()
+    if (pendingVisible) {
+      if (control && pendingSettingsTab === 'general') {
+        setDirectoryOpen(false)
+        pendingTarget.current = { tab: pendingSettingsTab, title: t(control), owner }
+      }
+      setActiveTab(pendingSettingsTab)
+      if (contentRef.current) contentRef.current.scrollTop = 0
+    }
+    ui.setPendingSettingsTab(null)
+  }, [pendingSettingsTab, pendingVisible, setActiveTab, workspace, owner, t])
 
   const selectTab = (tab: SettingsTab) => {
     setDirectoryOpen(false)
@@ -176,12 +202,17 @@ export function DesktopSettings({ compact = false }: { compact?: boolean }) {
       ))}
       <div aria-hidden="true" className={cx('mx-2.5 h-px shrink-0 bg-[var(--color-border)]',
         !compact && 'my-2 max-md:mx-1 max-md:h-auto max-md:w-px')} />
-      {workspace
-        ? <TabButton icon={Smartphone} label={t('mobile.workspace.phoneSettings')} active={false} onClick={() => {
-          setDirectoryOpen(false)
-          workspace.navigate('settings')
-        }} />
-        : about && navItem(about)}
+      {workspace ? (
+        <div role="group" aria-label={t('mobile.workspace.phoneSettings')}
+          className={cx('flex shrink-0 gap-px [&_button]:min-h-11', compact ? 'flex-wrap' : 'flex-col max-md:flex-row')}>
+          {phoneSettingsActions(workspace).map(({ icon, label, open }) => (
+            <TabButton key={label} icon={icon} label={t(label)} active={false} onClick={() => {
+              setDirectoryOpen(false)
+              open()
+            }} />
+          ))}
+        </div>
+      ) : about && navItem(about)}
     </div>
   )
 
@@ -201,9 +232,12 @@ export function DesktopSettings({ compact = false }: { compact?: boolean }) {
           <div className="px-2.5 pb-2 text-xs font-semibold text-[var(--color-text-tertiary)] max-md:sr-only">{t('settings.title')}</div>
           <div className={compact ? 'grid grid-cols-[minmax(0,1fr)_auto] items-center gap-2' : 'mb-3 shrink-0 max-md:mb-1'}>
             <SettingsSearch activeTab={activeTab} phoneAutomation={phoneAutomation}
+              browserVisible={activeTab === 'general' && browserVisible}
+              providerLoginActive={providerLoginActive}
+              defaultModelVisible={activeTab === 'providers' ? defaultModelVisible : undefined}
               onSelect={tab => useUIStore.getState().setPendingSettingsTab(tab)}
               onLocate={(tab, title) => {
-                setTarget({ tab, title })
+                pendingTarget.current = { tab, title, owner }
                 useUIStore.getState().setPendingSettingsTab(tab)
               }} />
             {compact && (
@@ -231,18 +265,23 @@ export function DesktopSettings({ compact = false }: { compact?: boolean }) {
         <div ref={loginPaneHost} className="relative min-w-0 flex-1">
           <div
             ref={contentRef}
-            aria-hidden={activeTab === 'providers' && loginActive ? true : undefined}
-            {...(activeTab === 'providers' && loginActive ? { inert: '' } : {})}
+            aria-hidden={providerLoginActive || undefined}
+            {...(providerLoginActive ? { inert: '' } : {})}
             className="absolute inset-0 overflow-y-auto [scrollbar-gutter:stable]"
           >
             <div data-testid="settings-page-frame" className={cx(
               'mx-auto w-full max-w-[1120px] px-10 pt-9 pb-[72px] max-md:px-4 max-md:pt-4',
               workspace && '[overflow-wrap:anywhere] [&_[data-setting-controls]_:is(button,select,label,input[type=range])]:min-h-11 [&_[data-setting-controls]>label]:min-w-11',
             )}>
-              {activeTab === 'providers' && <ProviderSettings loginPaneHost={loginPaneHost} onLoginActive={setLoginActive} />}
+              {activeTab === 'providers' && (
+                <ProviderSettings loginPaneHost={loginPaneHost} onLoginActive={setLoginActive}
+                  onDefaultModelVisibilityChange={setDefaultModelVisible} />
+              )}
               {activeTab === 'runtime' && <RuntimeSettings phoneAutomation={phoneAutomation} />}
               {activeTab === 'activity' && <ActivitySettings browserMode={!!workspace} />}
-              {activeTab === 'general' && <GeneralSettings phoneAutomation={phoneAutomation} />}
+              {activeTab === 'general' && (
+                <GeneralSettings phoneAutomation={phoneAutomation} onBrowserVisibilityChange={setBrowserVisible} />
+              )}
               {activeTab === 'network' && <NetworkSettings />}
               {activeTab === 'data' && <DataSettings />}
               {activeTab === 'voice' && <VoiceInputSettings />}
@@ -252,9 +291,9 @@ export function DesktopSettings({ compact = false }: { compact?: boolean }) {
               {activeTab === 'terminal' && <TerminalSettings showPreferences />}
               {activeTab === 'mcp' && <McpSettings />}
               {activeTab === 'agents' && <AgentManager />}
-              {activeTab === 'skills' && (workspace ? <InstalledReferences kind="skill" /> : <SkillSettings />)}
+              {activeTab === 'skills' && (paired ? <InstalledReferences kind="skill" /> : <SkillSettings />)}
               {activeTab === 'memory' && <MemorySettings />}
-              {activeTab === 'plugins' && (workspace ? <InstalledReferences kind="plugin" /> : <PluginSettings />)}
+              {activeTab === 'plugins' && (paired ? <InstalledReferences kind="plugin" /> : <PluginSettings />)}
               {activeTab === 'pets' && <PetSettings />}
               {activeTab === 'computerUse' && <ComputerUseSettings />}
               {activeTab === 'browserUse' && <BrowserUseSettings />}
@@ -322,7 +361,7 @@ function SkillSettings() {
     <div className="w-full min-w-0">
       <SettingsPageHeader
         title={t('settings.tab.skills')}
-        description={t('settings.skills.description')}
+        description={getPhoneWorkspace() ? undefined : t('settings.skills.description')}
         className="mb-5"
       />
       <SkillList />
@@ -346,7 +385,7 @@ function PluginSettings() {
     <div className="w-full min-w-0">
       <SettingsPageHeader
         title={t('settings.tab.plugins')}
-        description={t('settings.plugins.description')}
+        description={getPhoneWorkspace() ? undefined : t('settings.plugins.description')}
         className="mb-5"
       />
       <PluginList />

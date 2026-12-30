@@ -24,6 +24,7 @@ import { AgentTeamsCanvas } from './AgentTeamsCanvas'
 import { AgentTeamsCommunicationFeed, type FeedPosition } from './AgentTeamsCommunicationFeed'
 import { AgentTeamsHandoff, useTeamHandoffs, type OpenHandoffTask } from './AgentTeamsHandoff'
 import { AgentTeamsMemberInspector } from './AgentTeamsMemberInspector'
+import type { TranscriptPosition } from './useTranscriptFind'
 import { handoffMember, timestampMs as timestamp } from './teamHandoffModel'
 import {
   getMemberWorkState,
@@ -210,8 +211,11 @@ function WorkbenchRun({ sessionId, timeline, run, tabView }: {
   const latestSnapshot = snapshots[latestIndex]
   const sourceLabel = recordLabel(timeline?.source, latestSnapshot)
   const canFollowLive = !sourceLabel && !timeline?.error
-  const followingLive = historyIndex === null && canFollowLive && !!latestSnapshot
-  const selectedIndex = historyIndex === null
+  const viewingLatest = historyIndex === null
+  const followingLive = viewingLatest && canFollowLive && !!latestSnapshot
+  // A failed refresh makes the latest frame read-only without entering replay.
+  const memberPositions = useMemo(() => new Map<string, TranscriptPosition>(), [viewingLatest])
+  const selectedIndex = viewingLatest
     ? latestIndex
     : Math.max(0, Math.min(latestIndex, historyIndex))
   const snapshot = useMemo(
@@ -690,8 +694,11 @@ function WorkbenchRun({ sessionId, timeline, run, tabView }: {
                 selectedIndex={selectedIndex}
                 snapshot={snapshot}
                 member={selectedMember}
+                positions={memberPositions}
+                viewingLatest={viewingLatest}
                 isLead={selectedMemberIsLead}
                 leadIsStreaming={followingLive && leadIsStreaming}
+                readOnly={!followingLive}
                 now={followingLive ? now : undefined}
                 onBack={() => setMemberSelection(null)}
                 onClose={closeCommunication}

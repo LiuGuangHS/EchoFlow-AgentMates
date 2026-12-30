@@ -42,10 +42,11 @@ import { useSessionCliRuntimeStore } from './sessionCliRuntimeStore'
 import { useSessionRuntimeStore } from './sessionRuntimeStore'
 import { useSettingsStore } from './settingsStore'
 import { useTabStore } from './tabStore'
-import { ApiError } from '../api/client'
+import { ApiError, getBaseUrl, setBaseUrl } from '../api/client'
 import { connectionSignal, endConnection } from '../api/connectionLifetime'
 import { wsManager } from '../api/websocket'
 import { goMobileHome } from '../components/mobile/mobileNavigation'
+import { browserHost } from '../lib/desktopHost/browserHost'
 import * as phone from '../lib/phoneWorkspace'
 
 const initialState = useSessionStore.getState()
@@ -260,6 +261,137 @@ describe('sessionStore', () => {
     })
   })
 
+  it('makes older team reviews reachable without reading more history, moving the preview boundary or opening a tab', async () => {
+    phoneWorkspace()
+    const recent = makeSession('00000000-0000-4000-8000-000000000000', '2026-12-29T12:00:00Z')
+    const lead = {
+      ...makeSession('11111111-0000-4000-8000-000000000000', '2025-01-01T12:00:00Z'),
+      runtimeProviderId: 'provider', runtimeModelId: 'lead-model',
+    }
+    useSessionRuntimeStore.setState({ selections: {
+      [lead.id]: { providerId: 'previous', modelId: 'previous-model' },
+    } })
+    const review = { sessionId: lead.id, planId: 'plan', incarnationId: 'run', revision: 3, session: lead }
+    const preview = { sessions: [recent], projects: [{ projectRoot: recent.projectRoot, total: 8 }], total: 8 }
+    const store = useSessionStore.getState()
+    listMock.mockResolvedValue({ ...preview, teamReviews: [review] })
+    await store.fetchSessions()
+    expect(useSessionStore.getState().sessions).toEqual([recent, lead])
+    expect(useSessionStore.getState().teamReviews).toEqual([review])
+    expect(useSessionRuntimeStore.getState().selections[lead.id]).toMatchObject({ providerId: 'provider', modelId: 'lead-model' })
+    expect(useSessionStore.getState().recentSessionIds).toEqual(new Set([recent.id]))
+    expect(useSessionStore.getState().recentProjectBoundaries[recent.projectRoot]).toEqual({
+      beforeId: recent.id, beforeModifiedAt: recent.modifiedAt,
+    })
+    expect(useSessionStore.getState().activeSessionId).toBeNull()
+    expect(useTabStore.getState().tabs).toEqual([])
+    expect(listMock).toHaveBeenCalledOnce()
+    expect(summaryMock).not.toHaveBeenCalled()
+    expect(projectHistoryMock).not.toHaveBeenCalled()
+    expect(historyMock).not.toHaveBeenCalled()
+    projectHistoryMock.mockResolvedValue({ sessions: [lead], nextCursor: null })
+    await store.loadMoreProjectSessions(recent.projectRoot)
+    store.releaseProjectHistory(recent.projectRoot)
+    expect(useSessionStore.getState().sessions).toEqual([recent, lead])
+    listMock.mockResolvedValue(preview)
+    await store.fetchSessions()
+    expect(useSessionStore.getState().teamReviews).toEqual([])
+    expect(useSessionStore.getState().sessions).toEqual([recent])
+  })
+
+  it('limits team reviews to reachable ordinary rows and clears them when opening an archive snapshot', async () => {
+    phoneWorkspace()
+    const lead = makeSession('a0000000-0000-4000-8000-000000000002', '2026-01-01T00:00:00Z')
+    const review = { sessionId: lead.id, planId: 'plan', incarnationId: 'run', revision: 3 }
+    listMock.mockResolvedValue({
+      sessions: [lead], total: 1,
+      teamReviews: [
+        review,
+        { ...review, sessionId: 'member', session: { ...lead, id: 'member' } },
+        { ...review, sessionId: 'b0000000-0000-4000-8000-000000000003', session: lead },
+        { ...review, sessionId: 'c0000000-0000-4000-8000-000000000004' },
+      ],
+    })
+    const store = useSessionStore.getState()
+    await store.fetchSessions()
+    expect(useSessionStore.getState().teamReviews).toEqual([review])
+    expect(useSessionStore.getState().sessions).toEqual([lead])
+    store.hydrateHistoricalSessions([{ ...lead, archived: true }])
+    expect(useSessionStore.getState().teamReviews).toEqual([])
+    await store.fetchSessions('/new-project')
+    expect(useSessionStore.getState().teamReviews).toEqual([])
+  })
+
+  it('discards team reviews on archive, deletion and same-id host switches including a late A/B/A response', async () => {
+    phoneWorkspace()
+    const lead = makeSession('a0000000-0000-4000-8000-000000000001', '2026-01-01T00:00:00Z')
+    const review = { sessionId: lead.id, planId: 'plan', incarnationId: 'run', revision: 3 }
+    const preview = { sessions: [lead], total: 1, teamReviews: [review] }
+    const store = useSessionStore.getState()
+    listMock.mockResolvedValue(preview)
+    await store.fetchSessions()
+    expect(useSessionStore.getState().teamReviews).toEqual([review])
+    const late = createDeferred<typeof preview>()
+    listMock.mockReturnValueOnce(late.promise)
+    const stale = store.fetchSessions()
+    endConnection()
+    expect(useSessionStore.getState().teamReviews).toEqual([])
+    endConnection()
+    listMock.mockResolvedValueOnce({ sessions: [lead], total: 1 })
+    await store.fetchSessions()
+    late.resolve(preview)
+    await stale
+    expect(useSessionStore.getState().teamReviews).toEqual([])
+    await store.fetchSessions()
+    archiveMock.mockResolvedValue({ success: true, archived: true })
+    listMock.mockResolvedValueOnce({ ...preview, sessions: [], archivedSessionIds: [lead.id], teamReviews: [{ ...review, session: lead }] })
+    await store.setSessionArchived(lead.id, true)
+    expect(useSessionStore.getState().teamReviews).toEqual([])
+    expect(useSessionStore.getState().sessions.some(row => row.id === lead.id && !row.archived)).toBe(false)
+    await store.fetchSessions()
+    expect(useSessionStore.getState().teamReviews).toEqual([review])
+    await store.deleteSession(lead.id)
+    expect(useSessionStore.getState().teamReviews).toEqual([])
+  })
+
+  it('clears team reviews on desktop disconnect while retaining the project preview and ignoring a late list', async () => {
+    vi.stubGlobal('desktopHost', { isDesktop: true })
+    onTestFinished(() => { vi.unstubAllGlobals() })
+    const lead = makeSession('lead', '2026-12-29T12:00:00Z')
+    const review = { sessionId: lead.id, planId: 'plan', incarnationId: 'run', revision: 3 }
+    const preview = { sessions: [lead], total: 1, teamReviews: [review] }
+    const late = createDeferred<typeof preview>()
+    listMock.mockResolvedValueOnce(preview).mockReturnValueOnce(late.promise)
+    const store = useSessionStore.getState()
+    await store.fetchSessions()
+    expect(useSessionStore.getState().teamReviews).toEqual([review])
+    const pending = store.fetchSessions()
+    endConnection()
+    late.resolve(preview)
+    await pending
+    expect(useSessionStore.getState()).toMatchObject({ sessions: [lead], teamReviews: [], isLoading: false })
+  })
+
+  it('removes only confirmed batch deletions from team reviews and rejects stale list results', async () => {
+    const first = makeSession('deleted-lead', '2026-12-29T12:00:00Z')
+    const other = makeSession('busy-lead', '2026-12-29T11:00:00Z')
+    const sessions = [first, other]
+    const teamReviews = sessions.map(({ id }) => ({ sessionId: id, planId: id, incarnationId: 'run', revision: 1 }))
+    const preview = { sessions, total: 2, teamReviews }
+    const late = createDeferred<typeof preview>()
+    listMock.mockResolvedValueOnce(preview).mockReturnValueOnce(late.promise)
+    batchDeleteMock.mockResolvedValueOnce({
+      ok: false, successes: [first.id], failures: [{ sessionId: other.id, message: 'Busy' }],
+    })
+    const store = useSessionStore.getState()
+    await store.fetchSessions()
+    const pending = store.fetchSessions()
+    await store.deleteSessions([first.id, other.id])
+    late.resolve(preview)
+    await pending
+    expect(useSessionStore.getState()).toMatchObject({ sessions: [other], teamReviews: [teamReviews[1]] })
+  })
+
   it('keeps the runtime checkout through a stale index refresh and honors subsequent removal', async () => {
     const item = makeSession('runtime-worktree', '2026-10-01T00:00:00Z')
     const workDir = '/workspace/project/.claude/worktrees/desktop-main-abc12345'
@@ -344,6 +476,186 @@ describe('sessionStore', () => {
     expect(listMock).toHaveBeenCalledTimes(1)
     expect(useSessionStore.getState().sessions.filter(s => s.archived).map(s => s.id)).toEqual([])
     expect(useSessionStore.getState().sessions.map(s => s.id)).toEqual(expect.arrayContaining([first.id, busy.id, last.id]))
+  })
+
+  it('never sends a restore PATCH to another host after a late desktop archive summary', async () => {
+    const { sessionsApi } = await vi.importActual<typeof import('../api/sessions')>('../api/sessions')
+    summaryMock.mockImplementation(sessionsApi.getSummary)
+    archiveMock.mockImplementation(sessionsApi.setArchived)
+    const row = makeSession('shared', '2026-10-01T00:00:00Z', 'Host A')
+    const summary = createDeferred<Response>()
+    const originalUrl = getBaseUrl()
+    const originalHost = window.desktopHost
+    listMock.mockResolvedValue({ sessions: [], total: 0 })
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, options) =>
+      options?.method === 'GET' ? summary.promise : Response.json({ success: true, archived: false }))
+    try {
+      window.desktopHost = { ...browserHost, kind: 'electron', isDesktop: true }
+      setBaseUrl('https://a.invalid')
+      const restoring = useSessionStore.getState().setSessionArchived(row.id, false)
+      setBaseUrl('https://b.invalid')
+      useSessionStore.setState({ sessions: [{ ...row, title: 'Host B', archived: true }] })
+      const current = useSessionStore.getState()
+      summary.resolve(Response.json({ ...row, archived: true }))
+
+      const outcome = await restoring.catch(error => error)
+      expect.soft(fetch.mock.calls.map(([url, options]) => [url, options?.method])).toEqual([
+        ['https://a.invalid/api/sessions/shared/summary', 'GET'],
+      ])
+      expect.soft(fetch.mock.calls[0]?.[1]?.signal?.aborted).toBe(true)
+      expect(outcome).toMatchObject({ name: 'AbortError' })
+      expect(useSessionStore.getState()).toBe(current)
+      expect(listMock).not.toHaveBeenCalled()
+    } finally {
+      if (originalHost) window.desktopHost = originalHost
+      else Reflect.deleteProperty(window, 'desktopHost')
+      setBaseUrl(originalUrl)
+      fetch.mockRestore()
+    }
+  })
+
+  it.each(['archive', 'undo'] as const)('stops a batch %s on a host switch after an accepted write', async action => {
+    const archived = action === 'archive'
+    const ids = ['first', 'shared', 'last']
+    const originalUrl = getBaseUrl()
+    const { sessionsApi } = await vi.importActual<typeof import('../api/sessions')>('../api/sessions')
+    archiveMock.mockImplementation(sessionsApi.setArchived)
+    summaryMock.mockImplementation(async (id: string) => makeSession(id, '2026-10-01T00:00:00Z'))
+    const current = { ...makeSession('shared', '2026-10-01T00:00:00Z', 'Host B'), archived: !archived }
+    listMock.mockResolvedValue({ sessions: [current], total: 1 })
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async url => {
+      if (String(url).endsWith('/shared/archive')) {
+        setBaseUrl('https://b.invalid')
+        useSessionStore.setState({
+          sessions: [current],
+          selectedSessionIds: new Set(ids),
+          recentSessionIds: new Set(ids),
+          isBatchMode: true,
+        })
+        if (!archived) throw new Error('lost receipt')
+      }
+      return Response.json({ success: true, archived })
+    })
+    try {
+      setBaseUrl('https://a.invalid')
+      const result = await useSessionStore.getState().setSessionsArchived(ids, archived)
+      expect.soft(fetch.mock.calls.map(([url, init]) => [url, init?.method, init?.body])).toEqual([
+        ['https://a.invalid/api/sessions/first/archive', 'PATCH', JSON.stringify({ archived })],
+        ['https://a.invalid/api/sessions/shared/archive', 'PATCH', JSON.stringify({ archived })],
+      ])
+      expect.soft(result.successes).toEqual([])
+      expect.soft(result.failures).toEqual(ids.map(id => ({ id, error: expect.objectContaining({ name: 'AbortError' }) })))
+      expect(summaryMock).toHaveBeenCalledTimes(archived ? 0 : 2)
+      expect(useSessionStore.getState()).toMatchObject({
+        sessions: [current],
+        selectedSessionIds: new Set(ids),
+        recentSessionIds: new Set(ids),
+        isBatchMode: true,
+      })
+      expect(invalidateRecentProjectsCacheMock).not.toHaveBeenCalled()
+      expect(listMock).not.toHaveBeenCalled()
+    } finally {
+      setBaseUrl(originalUrl)
+      fetch.mockRestore()
+    }
+  })
+
+  it('discards a single archive receipt when the connection returns to the same address', async () => {
+    const response = createDeferred<{ success: true; archived: true }>()
+    archiveMock.mockReturnValueOnce(response.promise)
+    listMock.mockResolvedValue({ sessions: [], total: 0 })
+    const originalUrl = getBaseUrl()
+    try {
+      setBaseUrl('https://a.invalid')
+      const saving = useSessionStore.getState().setSessionArchived('shared', true)
+      setBaseUrl('https://b.invalid')
+      setBaseUrl('https://a.invalid')
+      useSessionStore.setState({ sessions: [makeSession('shared', '2026-10-01T00:00:00Z', 'Reconnected')] })
+      const current = useSessionStore.getState()
+      response.resolve({ success: true, archived: true })
+      await expect(saving).rejects.toMatchObject({ name: 'AbortError' })
+      expect(archiveMock.mock.calls).toEqual([['shared', true]])
+      expect(useSessionStore.getState()).toBe(current)
+      expect(invalidateRecentProjectsCacheMock).not.toHaveBeenCalled()
+      expect(listMock).not.toHaveBeenCalled()
+    } finally {
+      setBaseUrl(originalUrl)
+    }
+  })
+
+  it('skips the archive refresh when a store subscriber switches connections', async () => {
+    const session = makeSession('shared', '2026-10-01T00:00:00Z')
+    useSessionStore.setState({ sessions: [session] })
+    archiveMock.mockResolvedValueOnce({ success: true, archived: true })
+    listMock.mockResolvedValue({ sessions: [], total: 0 })
+    const unsubscribe = useSessionStore.subscribe((state, previous) => {
+      if (state.sessions[0]?.archived && !previous.sessions[0]?.archived) {
+        endConnection()
+        useSessionStore.setState({ ...initialState, sessions: [session] })
+      }
+    })
+    try {
+      const saving = useSessionStore.getState().setSessionArchived(session.id, true)
+      const outcome = await saving.catch(error => error)
+      expect(listMock).not.toHaveBeenCalled()
+      expect(outcome).toMatchObject({ name: 'AbortError' })
+      expect(useSessionStore.getState().sessions).toEqual([session])
+    } finally {
+      unsubscribe()
+    }
+  })
+
+  it('withholds the archive undo target when the host switches during the final refresh', async () => {
+    archiveMock.mockResolvedValueOnce({ success: true, archived: true })
+    const current = makeSession('shared', '2026-10-01T00:00:00Z', 'Host B')
+    listMock.mockImplementationOnce(async () => {
+      endConnection()
+      useSessionStore.setState({ ...initialState, sessions: [current] })
+      return { sessions: [], total: 0 }
+    })
+    const result = await useSessionStore.getState().setSessionsArchived([current.id], true)
+    expect(result.successes).toEqual([])
+    expect(result.failures).toMatchObject([{ id: current.id, error: { name: 'AbortError' } }])
+    expect(useSessionStore.getState().sessions).toEqual([current])
+    expect(archiveMock).toHaveBeenCalledOnce()
+    expect(listMock).toHaveBeenCalledOnce()
+  })
+
+  it('refuses a mismatched archive summary before sending a restore', async () => {
+    summaryMock.mockResolvedValueOnce(makeSession('other', '2026-10-01T00:00:00Z'))
+    archiveMock.mockResolvedValueOnce({ success: true, archived: false })
+    listMock.mockResolvedValue({ sessions: [], total: 0 })
+    const result = await useSessionStore.getState().setSessionsArchived(['shared'], false)
+    expect(archiveMock).not.toHaveBeenCalled()
+    expect(result.successes).toEqual([])
+    expect(result.failures).toMatchObject([{ id: 'shared' }])
+    expect(listMock).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    { archived: true, receipt: undefined },
+    { archived: true, receipt: { success: false } },
+    { archived: true, receipt: { success: true, archived: false } },
+    { archived: false, receipt: { success: true, archived: true } },
+  ])('rejects an unconfirmed archive change to $archived with receipt $receipt', async ({ archived, receipt }) => {
+    summaryMock.mockResolvedValueOnce(makeSession('shared', '2026-10-01T00:00:00Z'))
+    archiveMock.mockResolvedValueOnce(receipt)
+    listMock.mockResolvedValue({ sessions: [], total: 0 })
+    const current = useSessionStore.getState()
+    await expect(current.setSessionArchived('shared', archived)).rejects.toThrow()
+    expect(archiveMock).toHaveBeenCalledOnce()
+    expect(useSessionStore.getState()).toBe(current)
+    expect(invalidateRecentProjectsCacheMock).not.toHaveBeenCalled()
+    expect(listMock).not.toHaveBeenCalled()
+  })
+
+  it('rejects a single archive success when its batch settles before the connection changes', async () => {
+    const setSessionsArchived = vi.fn().mockResolvedValue({ successes: ['shared'], failures: [] })
+    useSessionStore.setState({ setSessionsArchived })
+    const saving = useSessionStore.getState().setSessionArchived('shared', true)
+    endConnection()
+    await expect(saving).rejects.toMatchObject({ name: 'AbortError' })
+    expect(setSessionsArchived).toHaveBeenCalledExactlyOnceWith(['shared'], true)
   })
 
   it('refreshes archive flags on cached historical tabs when another client archives or restores them', async () => {

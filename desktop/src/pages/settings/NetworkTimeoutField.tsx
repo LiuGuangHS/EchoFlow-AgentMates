@@ -4,7 +4,9 @@ import { SettingsRow } from '@/components/settings/SettingsSection'
 import { Button } from '@/components/ui/Button'
 import { Input } from '@/components/ui/Input'
 import { useTranslation } from '@/i18n'
+import { cx } from '@/lib/cx'
 import { isImeComposing } from '@/lib/ime'
+import { getPhoneWorkspace } from '@/lib/phoneWorkspace'
 import { NETWORK_TIMEOUT_MAX_SECONDS } from '@/stores/settingsStore'
 import { NETWORK_TIMEOUT_MIN_SECONDS, type useNetworkDraft } from './useNetworkDraft'
 
@@ -18,6 +20,7 @@ export function NetworkTimeoutField({ timeout, disabled, layout }: NetworkTimeou
   const t = useTranslation()
   const id = useId()
   const row = layout === 'row'
+  const phone = !!getPhoneWorkspace()
   const title = t('settings.general.networkTimeout')
   const hint = t('settings.general.networkTimeoutHint')
   const descriptionId = row && !timeout.error ? `${id}-help` : undefined
@@ -29,7 +32,7 @@ export function NetworkTimeoutField({ timeout, disabled, layout }: NetworkTimeou
       min={NETWORK_TIMEOUT_MIN_SECONDS}
       max={NETWORK_TIMEOUT_MAX_SECONDS}
       step={1}
-      value={disabled ? '' : timeout.input}
+      value={timeout.input}
       disabled={disabled}
       onChange={event => timeout.change(event.currentTarget.value)}
       onKeyDown={event => {
@@ -39,7 +42,7 @@ export function NetworkTimeoutField({ timeout, disabled, layout }: NetworkTimeou
         event.preventDefault()
         timeout.step(event.key === 'ArrowUp' ? 1 : -1)
       }}
-      size={row ? 'md' : 'lg'}
+      size={phone ? 'xl' : row ? 'md' : 'lg'}
       containerClassName={row ? 'w-full sm:w-[268px]' : undefined}
       className="min-w-0 tabular-nums"
       aria-describedby={descriptionId}
@@ -52,7 +55,7 @@ export function NetworkTimeoutField({ timeout, disabled, layout }: NetworkTimeou
           type="button"
           variant="secondary"
           size={row ? 'base' : 'lg'}
-          className="shrink-0 tabular-nums"
+          className={cx('shrink-0 tabular-nums', phone && 'min-h-11 w-11 px-0!')}
           disabled={disabled}
           aria-label={t(delta < 0 ? 'settings.general.networkTimeoutDecrease' : 'settings.general.networkTimeoutIncrease')}
           onKeyDown={event => {
@@ -75,7 +78,7 @@ export function NetworkTimeoutField({ timeout, disabled, layout }: NetworkTimeou
   }
 
   return (
-    <div className="mt-4">
+    <div data-setting-title={title} className={phone ? undefined : 'mt-4'}>
       <div className="mb-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
         <label htmlFor={id} className="text-sm font-medium text-[var(--color-text-primary)]">{title}</label>
         {!disabled && (

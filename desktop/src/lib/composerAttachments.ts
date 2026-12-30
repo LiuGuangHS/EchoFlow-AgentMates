@@ -1,6 +1,11 @@
+import type { WorkspaceChatReference } from '../stores/workspaceChatContextStore'
+import type { AttachmentRef } from '../types/chat'
 import { isInlineImagePath } from './attachmentImages'
 import { isDesktopRuntime } from './desktopRuntime'
 import { getDesktopHost } from './desktopHost'
+import { encodePhoneBlob, getPhoneWorkspace } from './phoneWorkspace'
+import { isReviewReference } from './workspace/reviewNote'
+import { PHONE_MESSAGE_LIMIT_BYTES } from '../../../src/shared/phoneWorkspace'
 
 export type ComposerAttachment = {
   id: string
@@ -18,6 +23,53 @@ export type ComposerAttachment = {
   note?: string
   referenceKind?: 'chat-selection'
   quote?: string
+}
+
+export function workspaceReferenceToAttachment(reference: WorkspaceChatReference) {
+  const selection = reference.kind === 'chat-selection'
+  return {
+    id: reference.id,
+    name: reference.name,
+    type: 'file' as const,
+    referenceKind: selection ? 'chat-selection' as const : undefined,
+    path: selection ? undefined : reference.path,
+    isDirectory: reference.isDirectory,
+    lineStart: reference.lineStart,
+    lineEnd: reference.lineEnd,
+    diffSide: reference.diffSide,
+    hunkId: reference.hunkId,
+    ...(isReviewReference(reference) && { review: { snapshot: reference.snapshot, version: reference.version } }),
+    note: reference.note,
+    quote: reference.quote,
+  }
+}
+
+/** The CLI resolves absolute paths. The editor and retry queue use the original labels and ranges. */
+export function composerMessageAttachments(
+  attachments: readonly ComposerAttachment[],
+  references: readonly WorkspaceChatReference[] = [],
+) {
+  const payload: AttachmentRef[] = []
+  const displayAttachments: AttachmentRef[] = []
+  for (const attachment of attachments) {
+    const { type, name, path, data, mimeType, isDirectory, lineStart, lineEnd, note, quote, referenceKind, diffSide, hunkId } = attachment
+    if (referenceKind === 'chat-selection') {
+      displayAttachments.push({ type: 'file', name, referenceKind, note, quote })
+      continue
+    }
+    // Sharing the upload object lets the phone queue store the data URL once.
+    const upload = { type, name, path, data, mimeType, isDirectory, lineStart, lineEnd, note, quote }
+    payload.push(upload)
+    displayAttachments.push(diffSide || hunkId ? { ...upload, diffSide, hunkId } : upload)
+  }
+  for (const reference of references) {
+    const { id: _id, review: _review, ...visible } = workspaceReferenceToAttachment(reference)
+    displayAttachments.push(visible)
+    if (reference.kind === 'chat-selection') continue
+    const { name, path, isDirectory, lineStart, lineEnd, note, quote } = reference
+    payload.push({ type: 'file', name, path: reference.absolutePath ?? path, isDirectory, lineStart, lineEnd, note, quote })
+  }
+  return { payload, displayAttachments }
 }
 
 function nextAttachmentId() {
@@ -88,10 +140,36 @@ export async function selectNativeFileAttachments(): Promise<ComposerAttachment[
   }
 }
 
-export async function filesToComposerAttachments(files: FileList | File[], inline = false): Promise<ComposerAttachment[]> {
+function dataUrlPrefix(file: File) {
+  return `data:${file.type || 'application/octet-stream'};base64,`
+}
+
+// Inline bytes are a lower bound. The final send still checks the complete UTF-8 frame.
+export function assertPhoneAttachmentBudget(remote: boolean, bytes: number) {
+  if (bytes >= PHONE_MESSAGE_LIMIT_BYTES[remote ? 'remote' : 'lan']) {
+    throw new DOMException('Attachments too large', 'QuotaExceededError')
+  }
+}
+
+export async function filesToComposerAttachments(
+  files: FileList | File[],
+  inline = false,
+  { signal, attachedBytes = 0 }: { signal?: AbortSignal; attachedBytes?: number } = {},
+): Promise<ComposerAttachment[]> {
   const entries = Array.from(files)
-  const attachments = await Promise.all(entries.map(file => fileToComposerAttachment(file, inline)))
-  return attachments.filter((attachment): attachment is ComposerAttachment => !!attachment)
+  const workspace = getPhoneWorkspace()
+  if (!workspace) return Promise.all(entries.map(file => fileToComposerAttachment(file, inline)))
+
+  const bytes = entries.reduce((sum, file) =>
+    sum + dataUrlPrefix(file).length + 4 * Math.ceil(file.size / 3), attachedBytes)
+  assertPhoneAttachmentBudget(workspace.remote, bytes)
+  const attachments: ComposerAttachment[] = []
+  for (const file of entries) {
+    const data = await encodePhoneBlob(file, signal)
+    if (getPhoneWorkspace() !== workspace) throw new DOMException('Workspace changed', 'AbortError')
+    attachments.push(inlineComposerAttachment(file.name, file.type, dataUrlPrefix(file) + data))
+  }
+  return attachments
 }
 
 function normalizeDialogSelection(selected: string | string[] | null): string[] {
@@ -117,7 +195,7 @@ export function inlineComposerAttachment(name: string, mimeType: string, data: s
   }
 }
 
-async function fileToComposerAttachment(file: File, inline: boolean): Promise<ComposerAttachment | null> {
+async function fileToComposerAttachment(file: File, inline: boolean): Promise<ComposerAttachment> {
   const nativePath = !inline && isDesktopRuntime() ? getNativeFilePath(file) : undefined
   if (nativePath) {
     return pathToComposerAttachment(nativePath)

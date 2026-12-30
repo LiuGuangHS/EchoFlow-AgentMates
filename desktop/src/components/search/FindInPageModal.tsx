@@ -4,6 +4,7 @@ import { ChevronDown, ChevronUp, X } from 'lucide-react'
 import {
   getConversationFindController,
   getConversationFindRevision,
+  isFindScopeVisible,
   subscribeConversationFindController,
   type ConversationFindController,
 } from './conversationFindBridge'
@@ -33,6 +34,24 @@ const CONVERSATION_AUXILIARY_CANDIDATES = [
 ].join(', ')
 const CONVERSATION_AUXILIARY_SURFACES = `${CONVERSATION_AUXILIARY_CANDIDATES}:not(.hidden)`
 
+// ActiveSession keeps chat mounted behind the trajectory. A pending lookup may
+// leave the visible panel without a controller, but its hidden chat is still there.
+function visibleController() {
+  const controller = getConversationFindController()
+  if (!controller || controller.scope) return controller
+  const panel = document.querySelector<HTMLElement>('[data-testid="session-trajectory-panel"]')
+  return panel && isFindScopeVisible(panel) ? null : controller
+}
+
+function traceSelection() {
+  const source = getConversationFindController()?.scope ?? document.activeElement
+  const view = source?.closest('[data-trace-session], [data-testid="trajectory-view"]')
+  // A narrow drawer covers the ledger. Return to its selected tab instead
+  // of giving keyboard focus to an option underneath it.
+  return view?.querySelector<HTMLElement>('[data-mode="drawer"] [role="tab"][aria-selected="true"]')
+    ?? view?.querySelector<HTMLElement>('[role="treeitem"][aria-selected="true"], [data-testid="trajectory-table"] [role="option"][aria-selected="true"]')
+}
+
 type Props = {
   open: boolean
   onClose: () => void
@@ -57,7 +76,7 @@ export function FindInPageModal({ open, onClose }: Props) {
     getConversationFindRevision,
     getConversationFindRevision,
   )
-  const conversationController = getConversationFindController()
+  const conversationController = open ? visibleController() : null
 
   // Focus + reset whenever the bar opens; clear highlights when it closes.
   useEffect(() => {
@@ -78,8 +97,15 @@ export function FindInPageModal({ open, onClose }: Props) {
     setCount(0)
     setActiveIndex(0)
     rangesRef.current = []
+    const origin = traceSelection()
     const id = requestAnimationFrame(() => inputRef.current?.focus())
-    return () => cancelAnimationFrame(id)
+    return () => {
+      cancelAnimationFrame(id)
+      if (!origin || !isFindScopeVisible(origin) || origin.getAttribute('aria-selected') !== 'true') return
+      if (document.activeElement !== document.body && !document.activeElement?.closest('[data-find-bar]')) return
+      const target = origin.closest<HTMLElement>('[role="listbox"]') ?? origin
+      target.focus({ preventScroll: true })
+    }
   }, [open])
 
   // Debounce the typed query.
@@ -95,10 +121,21 @@ export function FindInPageModal({ open, onClose }: Props) {
   }, [])
 
   useEffect(() => {
-    if (!open || !conversationController || !debouncedQuery.trim() || typeof MutationObserver === 'undefined') return
+    if (!open || !debouncedQuery.trim() || typeof MutationObserver === 'undefined') return
     let refreshTimer: number | null = null
+    const scope = conversationController?.scope ?? document.querySelector('[data-testid="session-trajectory-panel"]')
     const observer = new MutationObserver((mutations) => {
-      if (refreshTimer === null && mutationsTouchConversationAuxiliarySurface(mutations)) {
+      // A panel can stay mounted across tabs. Ignore class churn inside
+      // message rows and resolve the visible controller once per batch.
+      const modeChanged = mutations.some(record => record.attributeName === 'data-mode' && scope && record.target.contains(scope))
+      const ownerChanged = scope && !scope.isConnected || mutations.some(record =>
+        record.type === 'attributes' && (!scope || record.target.contains(scope)),
+      )
+      if (modeChanged || (ownerChanged && visibleController() !== conversationController)) {
+        setAuxiliaryRevision((current) => current + 1)
+        return
+      }
+      if (conversationController && refreshTimer === null && mutationsTouchConversationAuxiliarySurface(mutations)) {
         refreshTimer = window.setTimeout(() => {
           refreshTimer = null
           setAuxiliaryRevision((current) => current + 1)
@@ -107,10 +144,10 @@ export function FindInPageModal({ open, onClose }: Props) {
     })
     observer.observe(document.body, {
       subtree: true,
-      childList: true,
-      characterData: true,
+      childList: Boolean(conversationController || scope),
+      characterData: Boolean(conversationController),
       attributes: true,
-      attributeFilter: ['class', 'hidden', 'aria-hidden'],
+      attributeFilter: ['class', 'hidden', 'aria-hidden', 'inert', 'data-mode'],
     })
     return () => {
       observer.disconnect()
@@ -122,6 +159,10 @@ export function FindInPageModal({ open, onClose }: Props) {
   useEffect(() => {
     if (!open) return
     const q = debouncedQuery.trim()
+    if (conversationControllerRef.current && conversationControllerRef.current !== conversationController) {
+      conversationControllerRef.current.clear()
+      conversationControllerRef.current = null
+    }
     if (!q) {
       conversationControllerRef.current?.clear()
       conversationControllerRef.current = null
@@ -140,7 +181,7 @@ export function FindInPageModal({ open, onClose }: Props) {
     const searchRoots = conversationController
       ? Array.from(document.querySelectorAll<HTMLElement>(CONVERSATION_AUXILIARY_SURFACES))
       : [document.body]
-    const ranges = collectFindRanges(q, searchRoots)
+    const ranges = collectFindRanges(q, searchRoots, '[inert]')
     if (ranges.length > 0) {
       const nextActiveIndex = lastSearchQueryRef.current === q && rangesRef.current.length > 0
         ? Math.min(activeIndexRef.current, ranges.length - 1)
@@ -176,11 +217,12 @@ export function FindInPageModal({ open, onClose }: Props) {
     setActiveIndex(0)
     lastSearchQueryRef.current = q
     paintFindHighlights(ranges, 0)
-  }, [auxiliaryRevision, conversationRevision, debouncedQuery, open])
+  }, [auxiliaryRevision, conversationController, conversationRevision, debouncedQuery, open])
 
   // Next/previous — immediate, uses live state.
   function step(forward: boolean) {
-    const activeConversationController = conversationController ?? conversationControllerRef.current
+    const activeConversationController = conversationControllerRef.current
+    if (conversationController !== visibleController()) return
     if (activeConversationController && count > 0 && rangesRef.current.length === 0) {
       const nextConversationIndex = forward
         ? (activeIndex + 1) % count
@@ -200,9 +242,6 @@ export function FindInPageModal({ open, onClose }: Props) {
     if (e.key === 'Enter') {
       e.preventDefault()
       step(!e.shiftKey) // Enter = next, Shift+Enter = previous
-    } else if (e.key === 'Escape') {
-      e.preventDefault()
-      onClose()
     }
   }
 
@@ -224,6 +263,12 @@ export function FindInPageModal({ open, onClose }: Props) {
         className="animate-overlay-in-top flex min-h-10 items-center gap-1 rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] pl-2.5 pr-1.5 shadow-[var(--shadow-dropdown)] [[data-touch-h5]_&]:p-1"
         role="dialog"
         aria-label={t('search.findInPage.title')}
+        onKeyDown={(event) => {
+          if (event.key !== 'Escape') return
+          event.preventDefault()
+          event.stopPropagation()
+          onClose()
+        }}
       >
         <SearchField
           ref={inputRef}

@@ -1,5 +1,6 @@
 import '@testing-library/jest-dom/vitest'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { createHash, webcrypto } from 'node:crypto'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { TabBar } from '@/components/layout/TabBar'
 import { WorkspaceHeaderProvider } from '@/components/layout/WorkspaceHeaderContext'
@@ -47,7 +48,7 @@ afterEach(() => {
   vi.unstubAllEnvs()
 })
 
-async function start(options: { local?: boolean; old?: boolean } = {}) {
+async function start(options: { local?: boolean; old?: boolean; text?: string; tail?: string } = {}) {
   const requests: Extract<WorkspaceRequest, { type: 'request' }>[] = []
   const reply = (event: WorkspaceEvent) => window.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(event) }))
   const phone = new workspace.PhoneWorkspace({ postMessage(raw) {
@@ -58,6 +59,11 @@ async function start(options: { local?: boolean; old?: boolean } = {}) {
     if (path.includes('/workspace/tree')) return respond({ state: 'ok', path: '', entries: [] })
     if (path.includes('/workspace/status')) return respond({ state: 'ok', workDir: '/repo', isGitRepo: true, changedFiles: [] })
     if (path.includes('/workspace/file')) {
+      if (options.text) return respond({
+        state: 'ok', path: 'a.ts', previewType: 'text', content: options.text, language: 'typescript',
+        size: new TextEncoder().encode(options.text + (options.tail ?? '')).length, truncated: !!options.tail,
+        ...(options.tail && { version: createHash('sha256').update(options.text + options.tail).digest('hex') }),
+      })
       return respond({ state: 'ok', path: 'a.ts', previewType: 'text', content: 'private code\nnew\n', language: 'typescript' })
     }
     requests.push(message)
@@ -147,6 +153,35 @@ it.each(['file', 'review'])('the actual phone files sheet sends the current %s t
     { sessionId, review: !path },
     { hostId, id, sessionId, target: path ? { kind, path, line: 2 } : { kind, snapshot } },
   ])
+})
+
+it.each(['send', 'refresh', 'truncated preview'])('binds the actual phone preview bytes and limits the line on %s', async outcome => {
+  vi.stubGlobal('crypto', webcrypto)
+  const text = '标题\r\nsecond'
+  const tail = outcome === 'truncated preview' ? '\nhidden line' : ''
+  const options = { text, tail }
+  const { phone, requests } = await start(options)
+  render(<PhoneWorkspaceFiles sessionId={sessionId} sessionRoot="/repo" phone={phone} tab={{
+    id: 'tab', kind: 'file', dock: 'side', preview: true, createdAt: 0, path: 'a.ts',
+  }} />)
+  fireEvent.click(await screen.findByRole('button', opener))
+  const line = screen.getByRole('spinbutton', { name: 'Line number' })
+  await waitFor(() => expect(screen.getByRole('button', { name: 'Send' })).toBeEnabled())
+  if (outcome === 'refresh') {
+    options.text = '改写\r\nsecond'
+    await act(() => useWorkspaceContentStore.getState().loadFile(sessionId, 'a.ts', { force: true }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('This location expired or changed')
+    expect(screen.queryByRole('button', { name: 'Send' })).toBeNull()
+    expect(requests.map(request => request.path)).toEqual([handoffRoute + '/prepare'])
+    return
+  }
+  fireEvent.change(line, { target: { value: '3' } })
+  expect(screen.getByRole('button', { name: 'Send' })).toBeDisabled()
+  fireEvent.change(line, { target: { value: '2' } })
+  await send()
+  expect(requests[1]?.body).toEqual({
+    hostId, id, sessionId, target: { kind: 'file', path: 'a.ts', line: 2, version: createHash('sha256').update(text + tail).digest('hex') },
+  })
 })
 
 it('keeps the local phone out and ends an unsupported request at the handshake', async () => {

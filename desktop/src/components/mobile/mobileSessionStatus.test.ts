@@ -22,6 +22,17 @@ const pending = {
 } as never
 
 describe('deriveMobileSessionStatus', () => {
+  it('shows team reviews for unopened and connected leads, preserving a simultaneous tool approval', () => {
+    const chatSessions = { lead: chat(), both: chat({ pendingPermission: pending }) }
+    const live = new Map([['other', 'running'], ['lead', 'running']] as const)
+    const status = deriveMobileSessionStatus([], chatSessions, live, new Set(['other', 'lead', 'both']))
+    expect(status.attentionIds).toEqual(new Set(['other', 'lead', 'both']))
+    expect(status.runningIds.size).toBe(0)
+    const settled = deriveMobileSessionStatus([], chatSessions, live, new Set())
+    expect(settled.attentionIds).toEqual(new Set(['both']))
+    expect(settled.runningIds).toEqual(new Set(['other']))
+  })
+
   it('reads sessions nobody here connected to from the server answer', () => {
     const status = deriveMobileSessionStatus(
       [],

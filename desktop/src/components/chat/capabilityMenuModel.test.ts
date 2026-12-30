@@ -306,6 +306,15 @@ describe('buildCapabilitySections', () => {
     expect(agents.children!.at(-1)!.action).toEqual({ type: 'settings', tab: 'agents' })
   })
 
+  it('can manage agents independently of a read-only skills catalog', () => {
+    const local = buildInput({ readOnlyCatalog: true, readOnlyAgents: false })
+    const skills = rootItem(local, 'skills').children!.find(item => item.key === 'skills:all')!
+    expect(skills.children!.at(-1)!.label).toBe('chat.capabilities.viewSkills')
+    expect(rootItem(local, 'agents').children!.at(-1)!.label).toBe('chat.capabilities.manageAgents')
+    const paired = buildInput({ readOnlyCatalog: true })
+    expect(rootItem(paired, 'agents').children!.at(-1)!.label).toBe('chat.capabilities.viewAgents')
+  })
+
   it('lists workflows as /name text insertions with a save footer', () => {
     const workflows = rootItem(buildInput(), 'workflows')
     expect(workflows.count).toBe(1)

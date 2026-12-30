@@ -44,13 +44,25 @@ function windowWith(local: () => unknown, session: () => unknown): FakeWindow {
   return win
 }
 
-function run(win: FakeWindow) {
+function run(win: FakeWindow, mode = 'production') {
   // eslint-disable-next-line no-new-func -- running the shipped script verbatim is the point
-  new Function('window', script)(win)
+  new Function('window', script.replaceAll('%MODE%', mode))(win)
   return win
 }
 
 describe('index.html storage fallback', () => {
+  it('lets the diff viewer select its built-in synchronous path only under the packaged worker policy', () => {
+    const worker = class {}
+    const local = realStorage({ 'agentmates-open-tabs': 'previous-device' })
+    const launch = (mode: string) => run(Object.assign(windowWith(() => local, () => realStorage()), {
+      Worker: worker,
+    }), mode)
+    const phone = launch('phone-workspace')
+    expect(phone.Worker).toBeUndefined()
+    expect((phone.localStorage as Storage).getItem('agentmates-open-tabs')).toBeNull()
+    expect(launch('production').Worker).toBe(worker)
+  })
+
   it('leaves readable storage untouched, including Electron and every normal browser', () => {
     const local = realStorage({ 'agentmates-theme': 'dark' })
     const session = realStorage()

@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import '@testing-library/jest-dom'
 import { ApiError } from '@/api/client'
+import { endConnection } from '@/api/connectionLifetime'
 import type { VoiceCatalog, VoiceCorrection, VoiceCorrectionChange, VoiceCorrectionTarget } from '@/api/voice'
 import {
   getComposerViewForTesting,
@@ -313,6 +314,21 @@ describe('the correcting phase', () => {
     expect(screen.getByTestId('voice-recording-bar')).toHaveTextContent(en('voice.composer.correctingThenSend'))
   }
 
+  it('abandons the previous connection’s correction and pending send even with the same session id', async () => {
+    const onSubmit = vi.fn()
+    await correctingBeforeSend(onSubmit)
+
+    await act(async () => {
+      endConnection()
+      finishCorrection(correction())
+    })
+
+    expect(correctionSignal?.aborted).toBe(true)
+    expect(screen.queryByTestId('voice-recording-bar')).toBeNull()
+    expect(draft()).toBe('')
+    expect(onSubmit).not.toHaveBeenCalled()
+  })
+
   it('backs out of the send on Esc while correcting: the words go into the draft and nothing is sent', async () => {
     // Before correction existed, Esc during "transcribe, then send" sent nothing;
     // backing out must not turn into sending the uncorrected text.
@@ -552,13 +568,56 @@ describe('the change notice', () => {
     expect(draft()).toBe(`${CORRECTED}!`)
   })
 
-  it('adds a corrected word to the vocabulary with what it was heard as', async () => {
-    mocks.addVocabulary.mockResolvedValue({
-      vocabulary: { terms: [], suggestions: [], history: null, maxTerms: 500 },
-      added: 1,
-      merged: 0,
-      skipped: 0,
+  const added = {
+    vocabulary: { terms: [], suggestions: [], history: null, maxTerms: 500 },
+    added: 1,
+    merged: 0,
+    skipped: 0,
+  }
+
+  it('drops the old notice before a stale click can add a word to a new connection', async () => {
+    mocks.addVocabulary.mockResolvedValue(added)
+    await corrected()
+    openPanel()
+    const add = within(rows()[1]!).getByRole('button', { name: en('voice.correction.panel.addToVocabulary') })
+
+    await act(async () => {
+      endConnection()
+      endConnection()
+      fireEvent.click(add)
     })
+
+    expect(mocks.addVocabulary).not.toHaveBeenCalled()
+    expect(notice()).toBeNull()
+    expect(draft()).toBe(CORRECTED)
+  })
+
+  it.each([false, true])('keeps a late add out of a newer notice for the same word (reconnect: %s)', async reconnect => {
+    let finishAdd!: () => void
+    mocks.addVocabulary.mockImplementationOnce(() => new Promise(resolve => {
+      finishAdd = () => resolve(added)
+    }))
+    await corrected()
+    openPanel()
+    fireEvent.click(within(rows()[1]!).getByRole('button', { name: en('voice.correction.panel.addToVocabulary') }))
+    if (reconnect) {
+      await act(async () => { endConnection() })
+      expect(mocks.catalog).toHaveBeenCalledOnce()
+      await screen.findByRole('button', { name: en('voice.composer.start') })
+    }
+    await dictate()
+    await act(async () => { finishCorrection(correction()) })
+    openPanel()
+    await act(async () => { finishAdd() })
+
+    expect(mocks.addVocabulary).toHaveBeenCalledTimes(1)
+    expect(rows()[1]).toHaveTextContent(en('voice.correction.panel.notInVocabulary'))
+    expect(screen.queryByText(en('voice.correction.panel.addFailed'))).toBeNull()
+    expect(within(rows()[1]!).getByRole('button', { name: en('voice.correction.panel.addToVocabulary') })).toBeEnabled()
+  })
+
+  it('adds a corrected word to the vocabulary with what it was heard as', async () => {
+    mocks.addVocabulary.mockResolvedValue(added)
     await corrected()
     openPanel()
 

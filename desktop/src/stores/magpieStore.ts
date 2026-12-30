@@ -1,7 +1,8 @@
 import { create } from 'zustand'
 
+import { subscribeConnection } from '../api/connectionLifetime'
 import { providersApi } from '../api/providers'
-import type { MagpieModel, MagpieState, OpenMagpieResult, SavedProvider } from '../types/provider'
+import type { MagpieModel, OpenMagpieResult, SavedProvider } from '../types/provider'
 
 export const MAGPIE_PRESET_ID = 'magpie'
 export const MAGPIE_DISPLAY_NAME = 'Magpie'
@@ -26,6 +27,8 @@ function readBannerDismissed(): boolean {
 export function isMagpieProvider(provider: Pick<SavedProvider, 'presetId'> | null | undefined): boolean {
   return provider?.presetId === MAGPIE_PRESET_ID
 }
+
+type MagpieState = Awaited<ReturnType<typeof providersApi.magpie>>
 
 type MagpieStore = {
   state: MagpieState | null
@@ -90,6 +93,12 @@ export const useMagpieStore = create<MagpieStore>((set, get) => ({
     set({ bannerDismissed: true })
   },
 }))
+
+subscribeConnection(() => {
+  // Invalidate the active request and the editor's identity, retaining only the local preference.
+  requestGeneration++
+  useMagpieStore.setState({ state: null, editor: undefined, loading: false })
+})
 
 /** "256K", "1M": how the model lists show a window or reply limit. */
 export function formatTokenLimit(tokens: number): string {

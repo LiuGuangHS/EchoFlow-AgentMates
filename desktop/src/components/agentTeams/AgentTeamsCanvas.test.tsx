@@ -106,6 +106,16 @@ function props(overrides: Partial<AgentTeamsCanvasProps> = {}): AgentTeamsCanvas
   }
 }
 
+function canvasAt(snapshots: TeamWorkbenchSnapshot[], selectedIndex = snapshots.length - 1) {
+  return <AgentTeamsCanvas {...props({
+    snapshots,
+    selectedIndex,
+    snapshot: snapshots[selectedIndex]!,
+    previousSnapshot: snapshots[selectedIndex - 1],
+    activeMessageId: null,
+  })} />
+}
+
 describe('AgentTeamsCanvas', () => {
   beforeEach(() => {
     useSettingsStore.setState({ locale: 'en' })
@@ -165,6 +175,125 @@ describe('AgentTeamsCanvas', () => {
       expect(viewport.scrollLeft).toBeLessThanOrEqual(position[0]! - 76)
       expect(viewport.scrollTop).toBeLessThanOrEqual(position[1]! - 65)
       expect(document.activeElement).toBe(member)
+    })
+
+    describe('keyboard focus on resize', () => {
+      function renderResizableCanvas(splitView = false) {
+        const width = vi.spyOn(Element.prototype, 'clientWidth', 'get').mockReturnValue(1280)
+        const height = vi.spyOn(Element.prototype, 'clientHeight', 'get').mockReturnValue(900)
+        let notify = () => {}
+        vi.stubGlobal('ResizeObserver', class {
+          constructor(listener: () => void) { notify = listener }
+          observe() {}
+          disconnect() {}
+        })
+        const current = canvasProps([
+          task('1', 'completed'), task('2', 'completed'), task('3', 'pending', ['1', '2']),
+        ])
+        render(
+          <>
+            <button type="button">Outside</button>
+            <AgentTeamsCanvas {...current} focusedTaskId="3" splitView={splitView} />
+          </>,
+        )
+        const viewport = getViewport()
+        vi.spyOn(viewport, 'getBoundingClientRect').mockImplementation(
+          () => new DOMRect(20, 80, viewport.clientWidth, viewport.clientHeight),
+        )
+
+        function focusCard(id: string, cardWidth = 200, cardHeight = 92) {
+          const node = screen.getByTestId(`agent-teams-canvas-${id}`)
+          vi.spyOn(node, 'getBoundingClientRect').mockImplementation(() => new DOMRect(
+            20 + parseFloat(node.style.left) - viewport.scrollLeft,
+            80 + parseFloat(node.style.top) - viewport.scrollTop,
+            cardWidth, cardHeight,
+          ))
+          act(() => node.focus())
+          return node
+        }
+
+        function resize(nextWidth: number, nextHeight: number) {
+          width.mockReturnValue(nextWidth)
+          height.mockReturnValue(nextHeight)
+          act(() => notify())
+        }
+
+        return { viewport, focusCard, resize }
+      }
+
+      it('keeps the same task visible through successive width changes without a second Tab', () => {
+        const { viewport, focusCard, resize } = renderResizableCanvas()
+        const target = focusCard('task-3')
+        resize(960, 900)
+        expect(viewport.scrollLeft).toBe(0)
+        resize(390, 900)
+        expect(viewport.scrollLeft).toBe(476)
+        fireEvent.scroll(viewport)
+        resize(320, 900)
+        expect(viewport.scrollLeft).toBe(546)
+        expect(viewport.scrollTop).toBe(0)
+        expect(document.activeElement).toBe(target)
+      })
+
+      it('reveals a lower row on a height-only resize after a keyboard pan', () => {
+        const { viewport, focusCard, resize } = renderResizableCanvas()
+        resize(390, 900)
+        const target = focusCard('task-2')
+        fireEvent.scroll(viewport)
+        const left = viewport.scrollLeft
+        resize(390, 320)
+        expect(viewport.scrollTop).toBe(328)
+        expect(viewport.scrollLeft).toBe(left)
+        expect(document.activeElement).toBe(target)
+      })
+
+      it('keeps the focused lead in view when framing the first row would hide it', () => {
+        const { viewport, focusCard, resize } = renderResizableCanvas()
+        const lead = focusCard('member-team-lead@canvas-team', 176, 130)
+        resize(390, 280)
+        expect(viewport.scrollTop).toBe(0)
+        expect(viewport.scrollLeft).toBe(346)
+        expect(document.activeElement).toBe(lead)
+      })
+
+      it.each([false, true])('follows focus again after widening clamps both scroll offsets (split: %s)', split => {
+        const { viewport, focusCard, resize } = renderResizableCanvas(split)
+        const target = focusCard('task-3')
+        resize(390, 320)
+        expect([viewport.scrollLeft, viewport.scrollTop]).toEqual([476, 222])
+        fireEvent.scroll(viewport)
+
+        // The browser clamps both axes before delivering the resize.
+        viewport.scrollLeft = 0
+        viewport.scrollTop = 0
+        resize(1280, 900)
+        fireEvent.scroll(viewport)
+        resize(320, 280)
+        expect([viewport.scrollLeft, viewport.scrollTop]).toEqual([546, 262])
+        expect(document.activeElement).toBe(target)
+      })
+
+      it('respects a manual pan away from the still focused card', () => {
+        const { viewport, focusCard, resize } = renderResizableCanvas()
+        const target = focusCard('task-3')
+        resize(390, 640)
+        viewport.scrollLeft = 109
+        viewport.scrollTop = 25
+        fireEvent.scroll(viewport)
+        resize(320, 350)
+        expect([viewport.scrollLeft, viewport.scrollTop]).toEqual([109, 25])
+        expect(document.activeElement).toBe(target)
+      })
+
+      it('ignores external keyboard focus and a highlighted task without DOM focus', () => {
+        const { viewport, focusCard, resize } = renderResizableCanvas()
+        focusCard('task-3')
+        const outside = screen.getByText('Outside')
+        act(() => outside.focus())
+        resize(390, 760)
+        expect([viewport.scrollLeft, viewport.scrollTop]).toEqual([0, 0])
+        expect(document.activeElement).toBe(outside)
+      })
     })
 
     it.each([334, 544, 712])('shows the lead, worker and task in a %ipx pane without moving focus', width => {
@@ -517,6 +646,137 @@ describe('AgentTeamsCanvas', () => {
     expect(screen.getByTestId('agent-teams-canvas-task-1').className).toContain('h-[92px]')
     expect(screen.getByTestId('agent-teams-canvas-task-1').className).toContain('w-[200px]')
     expect(screen.getByTestId('agent-teams-legend').style.top).toBe('684px')
+  })
+
+  describe('dependency layers and unlocks', () => {
+    function frame(tasks: TeamWorkbenchTask[]): TeamWorkbenchSnapshot {
+      return { ...snapshot('current'), tasks, messages: [] }
+    }
+
+    const card = (id: string) => screen.getByTestId(`agent-teams-canvas-task-${id}`)
+    const edge = (from: string, to: string) => screen.getByTestId(`agent-teams-canvas-edge-${from}-${to}`)
+
+    it('labels a single layer by depth and completion count for both completed and mixed tasks', () => {
+      const done = task('1', 'completed', [], 'builder')
+      const { rerender } = render(canvasAt([frame([done])]))
+      expect(screen.getByText('Layer 1').parentElement?.textContent).toContain('1/1')
+
+      rerender(canvasAt([frame([done, task('2', 'in_progress', [], 'builder'), task('3', 'pending')])]))
+      expect(screen.getByText('Layer 1').parentElement?.textContent).toContain('1/3')
+      expect(card('3').textContent).toContain('Waiting for a teammate')
+    })
+
+    it('numbers all six layers even when the last task is still blocked', () => {
+      const chain = Array.from({ length: 6 }, (_, index) => index === 0
+        ? task('1', 'in_progress', [], 'builder')
+        : task(String(index + 1), 'pending', [String(index)]))
+      render(canvasAt([frame(chain)]))
+
+      for (let layer = 1; layer <= 6; layer++) {
+        expect(screen.getByText(`Layer ${layer}`).parentElement?.textContent).toContain('0/1')
+      }
+      expect(card('6').getAttribute('data-state')).toBe('blocked')
+      expect(card('6').style.left).toBe('1220px')
+    })
+
+    it('omits empty cycle headings and counts without changing task coordinates', () => {
+      render(canvasAt([frame([task('1', 'pending', ['2']), task('2', 'pending', ['1'])])]))
+      expect(card('2').style.left).toBe('540px')
+      expect(card('1').style.left).toBe('776px')
+      expect(screen.queryByText('0/0')).toBeNull()
+      expect(screen.queryByText('Layer 1')).toBeNull()
+      expect(screen.getByText('Layer 2')).toBeTruthy()
+      expect(screen.getByText('Layer 3')).toBeTruthy()
+    })
+
+    it('reserves the waiting-to-claim hint for open tasks without an owner', () => {
+      const current = frame([
+        task('1', 'pending'), task('2', 'pending', ['1']), task('3', 'pending', [], 'builder'),
+        task('4', 'pending', ['1'], 'reviewer'), task('5', 'pending', ['missing']),
+      ])
+      const { rerender } = render(canvasAt([current]))
+      expect(card('1').textContent).toContain('Waiting for a teammate')
+      expect(card('5').textContent).toContain('Waiting for a teammate')
+      expect(card('2').textContent).toContain('Unassigned')
+      expect(card('2').textContent).toContain('Depends on #1')
+      expect(card('2').textContent).not.toContain('Waiting for a teammate')
+      expect(card('3').textContent).toContain('builder')
+      expect(card('3').textContent).not.toContain('Waiting for a teammate')
+      expect(card('4').textContent).toContain('reviewer')
+      expect(card('4').textContent).not.toContain('Unassigned')
+
+      const inferred = snapshot('current')
+      inferred.tasks = [task('2', 'pending')]
+      rerender(canvasAt([inferred]))
+      expect(card('2').textContent).toContain('builder (inferred)')
+      expect(card('2').textContent).not.toContain('Waiting for a teammate')
+    })
+
+    it('keeps an already satisfied edge quiet on first load and when its source first appears', () => {
+      const target = task('2', 'pending', ['1'])
+      const current = frame([task('1', 'completed'), target])
+      const { rerender } = render(canvasAt([current]))
+      expect(edge('1', '2').getAttribute('data-edge-satisfied')).toBe('true')
+      expect(edge('1', '2').getAttribute('data-edge-fresh')).toBe('false')
+      expect(edge('1', '2').classList.contains('agent-teams-unlocked')).toBe(false)
+      expect(card('2').textContent).not.toContain('Just unlocked')
+
+      rerender(canvasAt([frame([target]), current]))
+      expect(edge('1', '2').getAttribute('data-edge-fresh')).toBe('false')
+    })
+
+    it('marks only the last newly satisfied prerequisite and follows the selected replay frame', () => {
+      const target = task('3', 'pending', ['1', '2'])
+      const frames = [
+        frame([task('1', 'pending'), task('2', 'pending'), target]),
+        frame([task('1', 'completed'), task('2', 'pending'), target]),
+        frame([task('1', 'completed'), task('2', 'completed'), target]),
+      ]
+      const { rerender } = render(canvasAt(frames, 1))
+      expect(card('3').getAttribute('data-state')).toBe('blocked')
+      expect(card('3').textContent).toContain('Depends on #2')
+      expect(card('3').textContent).not.toContain('Just unlocked')
+      expect(edge('1', '3').getAttribute('data-edge-satisfied')).toBe('true')
+      expect(edge('1', '3').getAttribute('data-edge-fresh')).toBe('false')
+      expect(edge('1', '3').classList.contains('agent-teams-unlocked')).toBe(false)
+
+      rerender(canvasAt(frames, 2))
+      expect(card('3').getAttribute('data-state')).toBe('open')
+      expect(card('3').textContent).toContain('Just unlocked')
+      expect(card('3').querySelector('[title="#1 #2"]')?.textContent).toBe('← #1 #2')
+      expect(edge('1', '3').getAttribute('data-edge-fresh')).toBe('false')
+      expect(edge('2', '3').getAttribute('data-edge-fresh')).toBe('true')
+      expect(edge('2', '3').classList.contains('agent-teams-unlocked')).toBe(true)
+
+      rerender(canvasAt(frames, 0))
+      expect(card('3').getAttribute('data-state')).toBe('blocked')
+      expect(card('3').textContent).not.toContain('Just unlocked')
+      expect(edge('2', '3').getAttribute('data-edge-satisfied')).toBe('false')
+      expect(edge('2', '3').getAttribute('data-edge-fresh')).toBe('false')
+    })
+
+    it('keeps a previously satisfied edge quiet when another blocker disappears', () => {
+      const done = task('1', 'completed')
+      const target = task('3', 'pending', ['1', '2'])
+      render(canvasAt([frame([done, task('2', 'pending'), target]), frame([done, target])]))
+      expect(card('3').textContent).toContain('Just unlocked')
+      expect(edge('1', '3').getAttribute('data-edge-satisfied')).toBe('true')
+      expect(edge('1', '3').getAttribute('data-edge-fresh')).toBe('false')
+    })
+
+    it('ignores blockers from a different run or task list that reused the same ids', () => {
+      const current = frame([task('1', 'completed'), task('2', 'pending', ['1'])])
+      const oldRun = frame([task('1', 'pending'), task('2', 'pending', ['1'])])
+      oldRun.team.incarnationId = 'older'
+      const oldList = frame(oldRun.tasks.map(item => ({ ...item, taskListId: 'other' })))
+      const { rerender } = render(canvasAt([oldRun, current]))
+      expect(card('2').textContent).not.toContain('Just unlocked')
+      expect(edge('1', '2').getAttribute('data-edge-fresh')).toBe('false')
+
+      rerender(canvasAt([oldList, current]))
+      expect(card('2').textContent).not.toContain('Just unlocked')
+      expect(edge('1', '2').getAttribute('data-edge-fresh')).toBe('false')
+    })
   })
 
   it('draws dependency state, a maximum-one-per-active-member tether, and indeterminate real work', () => {
@@ -893,6 +1153,118 @@ describe('AgentTeamsCanvas', () => {
     const next = screen.getByTestId('agent-teams-canvas-member-reviewer@canvas-team').querySelector<HTMLElement>('[data-task-next]')!
     expect(next.style.backgroundColor).not.toBe('transparent')
     expect(next.style.backgroundColor).not.toBe('')
+  })
+
+  it('keeps the selected member focused and distinguishes a failed exit from a normal exit', () => {
+    const previous = snapshot('previous')
+    const current = snapshot('current')
+    current.team.members[1] = {
+      ...current.team.members[1]!, status: 'error', activity: 'exited', lastError: 'Worker failed',
+    }
+    const base = props({ snapshots: [previous, current], snapshot: current, previousSnapshot: previous, selectedMemberId: 'builder' })
+    const { rerender } = render(
+      <AgentTeamsCanvas {...base} snapshot={previous} previousSnapshot={undefined} selectedIndex={0} />,
+    )
+    const builder = screen.getByTestId('agent-teams-canvas-member-builder@canvas-team')
+    act(() => builder.focus())
+    rerender(<AgentTeamsCanvas {...base} />)
+
+    expect(document.activeElement).toBe(builder)
+    expect(builder.dataset.memberId).toBe('builder@canvas-team')
+    expect(builder.getAttribute('data-member-state')).toBe('exited')
+    expect(builder.getAttribute('aria-pressed')).toBe('true')
+    expect(builder.textContent).toContain('Error · Exited')
+    expect(screen.getByText('Error · Exited').title).toBe('Worker failed')
+    expect(screen.getByTestId('agent-teams-canvas-member-qa@canvas-team').textContent).not.toContain('Error')
+    expect(screen.queryByTestId('agent-teams-canvas-tether-builder@canvas-team')).toBeNull()
+  })
+
+  describe('restarting task owner', () => {
+    function restartingFrame() {
+      const frame = snapshot('current')
+      frame.team.members[1]!.activity = 'restarting'
+      return frame
+    }
+
+    const card = () => screen.getByTestId('agent-teams-canvas-task-2')
+
+    it('pauses the running animation and tether until work resumes, keeping the same focused card', () => {
+      const restarting = restartingFrame()
+      restarting.tasks[1]!.owner = ' Builder@canvas-team '
+      const frames = [restarting, snapshot('current')]
+      const { rerender } = render(canvasAt(frames, 0))
+      const target = card()
+      expect(screen.getByTestId('agent-teams-canvas-member-builder@canvas-team').getAttribute('data-member-state')).toBe('restarting')
+      expect(target.getAttribute('data-state')).toBe('running')
+      expect(target.getAttribute('data-stalled')).toBeNull()
+      expect(target.textContent).toContain('Restarting')
+      expect(target.textContent).not.toContain('In progress')
+      expect(target.querySelector('[data-progress]')).toBeNull()
+      expect(screen.queryByTestId('agent-teams-canvas-tether-builder@canvas-team')).toBeNull()
+      expect(screen.getByTestId('agent-teams-canvas-task-1').getAttribute('data-state')).toBe('completed')
+      expect(screen.getByTestId('agent-teams-canvas-task-3').getAttribute('data-state')).toBe('blocked')
+
+      act(() => target.focus())
+      rerender(canvasAt(frames, 1))
+      expect(document.activeElement).toBe(target)
+      expect(target.textContent).toContain('In progress')
+      expect(target.querySelector('[data-progress="indeterminate"]')).toBeTruthy()
+      expect(screen.getByTestId('agent-teams-canvas-tether-builder@canvas-team').getAttribute('data-task-id')).toBe('2')
+    })
+
+    it.each([
+      { metadata: { progressPercent: 0 }, percent: 0 },
+      { metadata: { completedSteps: 3, totalSteps: 5 }, percent: 60 },
+    ])('keeps recorded $percent% progress while restarting after a failure', ({ metadata, percent }) => {
+      const frame = restartingFrame()
+      frame.team.members[1] = {
+        ...frame.team.members[1]!, status: 'error', lastError: 'Worker failed',
+        autoRetry: { attempt: 2, max: 3, nextAt: Date.parse('2026-08-12T02:30:45.000Z') },
+      }
+      frame.tasks[1]!.metadata = metadata
+      render(canvasAt([frame]))
+
+      expect(card().getAttribute('data-stalled')).toBeNull()
+      expect(card().querySelector<HTMLElement>('[data-progress]')?.style.width).toBe(`${percent}%`)
+      expect(card().textContent).toContain('Restarting')
+      expect(card().textContent).not.toMatch(/Auto-retry|Error/)
+    })
+
+    it('shows inferred ownership until an assignment is cleared or replaced', () => {
+      const inferred = restartingFrame()
+      delete inferred.tasks[1]!.owner
+      const { rerender } = render(canvasAt([inferred]))
+      expect(card().textContent).toContain('builder (inferred)')
+      expect(card().textContent).toContain('Restarting')
+      expect(card().querySelector('[data-progress="indeterminate"]')).toBeNull()
+
+      for (const owner of [' ', 'reviewer', 'team-lead', 'absent']) {
+        const updated = restartingFrame()
+        updated.tasks[1]!.owner = owner
+        rerender(canvasAt([updated]))
+        expect(card().textContent).not.toMatch(/Restarting|inferred/)
+        expect(card().getAttribute('data-stalled')).toBeNull()
+      }
+    })
+
+    it.each(['Archived', 'Exited'])('replaces an unfinished restart with %s and hides the running animation', label => {
+      const ended = restartingFrame()
+      if (label === 'Archived') {
+        ended.deletedAt = ended.generatedAt
+      } else {
+        ended.team.members[1] = {
+          ...ended.team.members[1]!, status: 'error', activity: 'exited', lastError: 'Worker failed',
+        }
+      }
+      const frames = [restartingFrame(), ended]
+      const { rerender } = render(canvasAt(frames, 0))
+      rerender(canvasAt(frames, 1))
+      expect(card().getAttribute('data-state')).toBe('running')
+      expect(card().getAttribute('data-stalled')).toBeNull()
+      expect(card().textContent).toContain(label)
+      expect(card().textContent).not.toContain('Restarting')
+      expect(card().querySelector('[data-progress]')).toBeNull()
+    })
   })
 
   it('labels stopped, retrying and failed members and keeps their failure on hover', () => {

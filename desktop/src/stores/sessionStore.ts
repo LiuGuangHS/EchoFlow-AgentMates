@@ -7,6 +7,7 @@ import {
   type CreateSessionRequest,
   type ProjectSessionHistoryParams,
   type ProjectSessionHistoryResponse,
+  type SidebarTeamReview,
 } from '../api/sessions'
 import { ApiError } from '../api/client'
 import { connectionSignal, subscribeConnection } from '../api/connectionLifetime'
@@ -53,6 +54,7 @@ export type ArchiveSessionsResult = { successes: string[]; failures: ArchiveSess
 
 type SessionStore = {
   sessions: SessionListItem[]
+  teamReviews: SidebarTeamReview[]
   activeSessionId: string | null
   isLoading: boolean
   error: string | null
@@ -116,6 +118,7 @@ const pendingSessionWorkDirs = new Map<string, string>()
 
 export const useSessionStore = create<SessionStore>((set, get) => ({
   sessions: [],
+  teamReviews: [],
   activeSessionId: null,
   isLoading: false,
   error: null,
@@ -146,19 +149,35 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
       if (!isCurrent()) return
       const raw = response.sessions
       const archivedIds = response.archivedSessionIds ? new Set(response.archivedSessionIds) : null
+      const teamReviews: SidebarTeamReview[] = []
+      const reviewSessions: SessionListItem[] = []
+      if (!project && response.teamReviews?.length) {
+        const previews = new Map(raw.map(session => [session.id, session]))
+        for (const review of response.teamReviews) {
+          const id = review.sessionId
+          if (archivedIds?.has(id) || (workspace && !isPhoneWorkspaceSession(id))) continue
+          const row = previews.get(id) ?? review.session
+          if (!row || row.id !== id || row.archived) continue
+          teamReviews.push(review)
+          if (!previews.has(id)) reviewSessions.push(row)
+        }
+      }
+      const listed = reviewSessions.length ? [...raw, ...reviewSessions] : raw
       const indexStatus = response.index ?? null
       if (workspace) {
         recoverableIds = new Set(workspace.recoverableSessionIds().filter(id =>
           isPhoneWorkspaceSession(id) && !archivedIds?.has(id)))
       }
-      useSessionRuntimeStore.getState().syncFromSessions(raw, runtimeSelections)
+      useSessionRuntimeStore.getState().syncFromSessions(listed, runtimeSelections)
       let syncedSessions: SessionListItem[] = []
       set((state) => {
-        if (requestId !== state.sessionListRequestId) return state
+        if (!isCurrent()) return state
         const openSessionIds = getOpenSessionIds()
         const projectSessionIds = getProjectHistorySessionIds(state.projectHistory)
         const historicalSessionIds = new Set([...state.historicalSessionIds]
           .filter((id) => openSessionIds.has(id)))
+        // Off-page leads stay reachable until the next snapshot without moving the preview cursor.
+        for (const session of reviewSessions) historicalSessionIds.add(session.id)
         // A closed phone tab can still own a first turn or queue. Keep the
         // original row without advancing the recent page's history cursor.
         if (recoverableIds?.size) {
@@ -170,7 +189,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
         )).map((session) => archivedIds && Boolean(session.archived) !== archivedIds.has(session.id)
           ? { ...session, archived: archivedIds.has(session.id) }
           : session)
-        const incomingSessions = reconcilePendingCreatedSessions(raw, retainedSessions)
+        const incomingSessions = reconcilePendingCreatedSessions(listed, retainedSessions)
         const incomingIds = new Set(incomingSessions.map((session) => session.id))
         const retainedHistory = retainedSessions.filter((session) => (
           (historicalSessionIds.has(session.id) || projectSessionIds.has(session.id)) && !incomingIds.has(session.id)
@@ -184,6 +203,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
         syncedSessions = sessions
         return {
           sessions,
+          teamReviews,
           historicalSessionIds,
           recentSessionIds: new Set([
             ...(shouldRetainRenderedSessions(indexStatus) ? state.recentSessionIds : []),
@@ -200,7 +220,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
           isLoading: indexStatus?.state === 'building' && sessions.length === 0,
         }
       })
-      syncOpenSessionTabTitles(syncedSessions)
+      if (isCurrent()) syncOpenSessionTabTitles(syncedSessions)
     } catch (err) {
       if (!isCurrent()) return
       console.error('[session-list] refresh failed', err)
@@ -346,6 +366,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     const { sessions, recentSessionIds, historicalSessionIds } = get()
     const selected = reconcileSessionSnapshots(snapshots, sessions)
     const selectedIds = new Set(selected.map((session) => session.id))
+    const archivedIds = new Set(selected.filter(session => session.archived).map(session => session.id))
     // Recent rows and opened history already went through runtime sync. A
     // cached click cannot confirm or replace a later choice. Project pages
     // hydrate on first open, and fresh reads carry their own request snapshot.
@@ -363,6 +384,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
         ...state.sessions.filter((item) => !selectedIds.has(item.id)),
       ], state.sessions),
       historicalSessionIds: new Set([...state.historicalSessionIds, ...selectedIds]),
+      teamReviews: archivedIds.size ? state.teamReviews.filter(review => !archivedIds.has(review.sessionId)) : state.teamReviews,
     }))
     return selected
   },
@@ -497,6 +519,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     excludeDeletedProjectSessions([id])
     set((s) => ({
       sessions: s.sessions.filter((session) => session.id !== id),
+      teamReviews: s.teamReviews.filter(review => review.sessionId !== id),
       historicalSessionIds: removeIdsFromSet(s.historicalSessionIds, [id]),
       recentSessionIds: removeIdsFromSet(s.recentSessionIds, [id]),
       projectHistory: removeProjectHistorySessionIds(s.projectHistory, [id]),
@@ -529,6 +552,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
     useTabStore.getState().markSessionsDeleted(result.successes)
     set((s) => ({
       sessions: s.sessions.filter((session) => !result.successes.includes(session.id)),
+      teamReviews: s.teamReviews.filter(review => !result.successes.includes(review.sessionId)),
       historicalSessionIds: removeIdsFromSet(s.historicalSessionIds, result.successes),
       recentSessionIds: removeIdsFromSet(s.recentSessionIds, result.successes),
       projectHistory: removeProjectHistorySessionIds(s.projectHistory, result.successes),
@@ -565,7 +589,9 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   clearSessionSelection: () => set({ selectedSessionIds: new Set() }),
 
   setSessionArchived: async (id, archived) => {
+    const owner = connectionSignal()
     const { failures } = await get().setSessionsArchived([id], archived)
+    owner.throwIfAborted()
     if (failures.length > 0) throw failures[0]!.error
   },
 
@@ -585,12 +611,15 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
         // from the cache. Read its metadata before the mutation, so a failed
         // read leaves the archive intact and a fully loaded project can regain
         // the actual row.
-        const restored = archived ? null : { ...await sessionsApi.getSummary(id, { signal }), archived: false }
+        const restored = archived ? null : await sessionsApi.getSummary(id, { signal })
         if (signal.aborted) return cancelled()
-        if (restored && restored.id !== id) throw new Error('Mismatched session summary')
-        await sessionsApi.setArchived(id, archived)
+        if (!archived && restored?.id !== id) throw new Error('Mismatched session summary')
+        const receipt = await sessionsApi.setArchived(id, archived)
         if (signal.aborted) return cancelled()
-        if (restored) restoredSessions.push(restored)
+        if (receipt?.success !== true || (receipt.archived !== undefined && receipt.archived !== archived)) {
+          throw new Error('Unconfirmed session archive state')
+        }
+        if (restored) restoredSessions.push({ ...restored, archived: false })
         successes.push(id)
       } catch (error) {
         if (signal.aborted) return cancelled()
@@ -622,6 +651,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
         ? state.sessions.map((session) => changed.has(session.id) ? { ...session, archived } : session)
         : mergeSessionList([...restoredSessions, ...state.sessions.filter((session) => !changed.has(session.id))], state.sessions),
       recentSessionIds: archived ? removeIdsFromSet(state.recentSessionIds, successes) : state.recentSessionIds,
+      teamReviews: state.teamReviews.filter(review => !changed.has(review.sessionId)),
       historicalSessionIds: successes.some((id) => openIds.has(id))
         ? new Set([...state.historicalSessionIds, ...successes.filter((id) => openIds.has(id))])
         : state.historicalSessionIds,
@@ -704,6 +734,7 @@ subscribeConnection(() => {
   // expanded projects in place and allow interrupted reads to be retried.
   if (isDesktopRuntime()) {
     useSessionStore.setState(state => ({
+      teamReviews: [],
       isLoading: false,
       projectHistory: Object.fromEntries(Object.entries(state.projectHistory).map(([root, page]) =>
         [root, page.isLoading ? { ...page, isLoading: false } : page])),
@@ -723,7 +754,7 @@ subscribeConnection(() => {
   pendingSessionTitles.clear()
   pendingSessionWorkDirs.clear()
   useSessionStore.setState({
-    sessions, activeSessionId: null, isBatchMode: false, selectedSessionIds: new Set(),
+    sessions, teamReviews: [], activeSessionId: null, isBatchMode: false, selectedSessionIds: new Set(),
     isLoading: false, indexStatus: null, projectHistory: {},
     historicalSessionIds: new Set(), recentSessionIds: new Set(), recentProjectBoundaries: {},
     projectSessionTotals: {}, projectArchivedTotals: {},

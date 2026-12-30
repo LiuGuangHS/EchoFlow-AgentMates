@@ -1,7 +1,9 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import '@testing-library/jest-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { endConnection } from '@/api/connectionLifetime'
 import { settingsApi } from '@/api/settings'
+import type { PhoneAutomation } from '@/components/settings/AgentAutomationSettings'
 import * as notifications from '@/lib/desktopNotifications'
 import * as phone from '@/lib/phoneWorkspace'
 import { useOpenTargetStore } from '@/stores/openTargetStore'
@@ -51,6 +53,7 @@ describe('General settings automatic answers', () => {
 describe('General settings in the phone workspace', () => {
   function connect(local: boolean, remote = false) {
     const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    workspace.connected = true
     if (local) workspace.projectRoot = '/phone/projects'
     workspace.remote = remote
     vi.spyOn(phone, 'isPhoneWorkspaceMode').mockReturnValue(true)
@@ -102,9 +105,19 @@ describe('General settings in the phone workspace', () => {
     expect(screen.getByLabelText('最多保留的会话标签')).toBeVisible()
     expect(!!screen.queryByText(/这些默认设置与桌面共享/)).toBe(!local)
     expect(screen.getByText('默认会话权限')).toBeVisible()
-    expect(screen.queryAllByText(/^(系统通知|网络|输出截断后重试|启用自动做梦|输入建议)$/)).toHaveLength(0)
-    expect(screen.queryByTestId('auto-compact-percent')).toBeNull()
-    expect(screen.queryByTestId('subagent-concurrency-setting')).toBeNull()
+    expect(screen.queryAllByText(/^(系统通知|网络|AI 请求超时|跳过 WebFetch 域名预检|WebSearch|输入建议)$/)).toHaveLength(0)
+    if (local) {
+      expect(screen.getByTestId('auto-compact-percent')).toBeVisible()
+      expect(screen.getByTestId('subagent-concurrency-setting')).toBeVisible()
+      expect(screen.getByRole('combobox', { name: '输出截断后重试' })).toBeEnabled()
+      expect(screen.getByRole('switch', { name: '启用精简模式' })).toBeEnabled()
+      expect(screen.getByRole('switch', { name: '启用自动做梦' })).toBeEnabled()
+      expect(screen.getByRole('switch', { name: '启用 智能体团队' })).toBeEnabled()
+    } else {
+      expect(screen.queryAllByText(/^(输出截断后重试|启用精简模式|启用自动做梦|启用 智能体团队)$/)).toHaveLength(0)
+      expect(screen.queryByTestId('auto-compact-percent')).toBeNull()
+      expect(screen.queryByTestId('subagent-concurrency-setting')).toBeNull()
+    }
     request.mockClear()
 
     const language = screen.getByRole('button', { name: '回复语言' })
@@ -140,6 +153,150 @@ describe('General settings in the phone workspace', () => {
       ['PUT', '/api/settings/user', { autoQuestion: { enabled: true, timeoutMinutes: 5 } }],
       ['PUT', '/api/settings/user', { autoQuestion: { enabled: true, timeoutMinutes: 10 } }],
     ]))
+  })
+
+  it('saves the local runtime controls through the user settings transport', async () => {
+    const request = connect(true)
+    useSettingsStore.setState({ leanModeEnabled: false, outputLimitRetry: 'auto' })
+    render(<GeneralSettings />)
+    for (const [id, value] of [['auto-compact-percent', '72'], ['subagent-concurrency-setting', '3']] as const) {
+      const row = within(screen.getByTestId(id))
+      const field = row.getByRole('textbox')
+      expect(field).toHaveClass('h-11')
+      fireEvent.change(field, { target: { value } })
+      await act(async () => { fireEvent.click(row.getByRole('button', { name: '保存' })) })
+    }
+    const retry = screen.getByRole('combobox', { name: '输出截断后重试' })
+    expect(retry).toHaveClass('h-11')
+    await act(async () => { fireEvent.change(retry, { target: { value: 'off' } }) })
+    const lean = screen.getByRole('switch', { name: '启用精简模式' })
+    expect(lean.closest('label')).toHaveClass('min-h-11')
+    expect(lean.closest('[data-setting-title]')).toHaveAttribute('data-setting-title', '启用精简模式')
+    await act(async () => { fireEvent.click(lean) })
+    expect(lean).toBeChecked()
+    expect(request.mock.calls.map(([method, path, , body]) => [method, path, body])).toEqual([
+      ['PUT', '/api/settings/user', { autoCompactPercent: 72 }],
+      ['PUT', '/api/settings/user', { maxConcurrentSubagents: 3 }],
+      ['PUT', '/api/settings/user', { outputLimitRetry: 'off' }],
+      ['PUT', '/api/settings/user', { leanModeEnabled: true }],
+    ])
+  })
+
+  it.each([
+    ['启用 智能体团队', '仍要开启', 'agentTeamsEnabled'],
+    ['启用自动做梦', '启用自动做梦', 'autoDreamEnabled'],
+  ] as const)('confirms %s before enabling it on the local phone', async (label, confirm, setting) => {
+    const request = connect(true)
+    useSettingsStore.setState({ agentTeamsEnabled: false, autoDreamEnabled: false })
+    render(<GeneralSettings />)
+    const toggle = screen.getByRole('switch', { name: label })
+    expect(toggle).not.toBeChecked()
+    fireEvent.click(toggle)
+    const dialog = screen.getByRole('dialog')
+    if (setting === 'autoDreamEnabled') expect(dialog).toHaveTextContent('请保持应用运行')
+    fireEvent.click(within(dialog).getByRole('button', { name: '取消' }))
+    expect(toggle).not.toBeChecked()
+    fireEvent.click(toggle)
+    expect(request).not.toHaveBeenCalled()
+    await act(async () => { fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: confirm })) })
+    expect(toggle).toBeChecked()
+    expect(screen.queryByRole('dialog')).toBeNull()
+    await act(async () => { fireEvent.click(toggle) })
+    expect(toggle).not.toBeChecked()
+    expect(request.mock.calls.map(([method, path, , body]) => [method, path, body])).toEqual([
+      ['PUT', '/api/settings/user', { [setting]: true }],
+      ['PUT', '/api/settings/user', { [setting]: false }],
+    ])
+  })
+
+  it.each([false, true])('only shows explicit paired flags as read-only values (remote=%s)', async remote => {
+    const request = connect(false, remote)
+    useSettingsStore.setState({ leanModeEnabled: false, skipWebFetchPreflight: true })
+    const flags = { agentTeamsEnabled: false, autoDreamEnabled: true, leanModeEnabled: true, skipWebFetchPreflight: false }
+    const view = render(<GeneralSettings phoneAutomation={flags} />)
+    expect(screen.getByRole('status', { name: '智能体团队' })).toHaveTextContent('已禁用只读')
+    expect(screen.getByRole('status', { name: '自动做梦' })).toHaveTextContent('已启用只读')
+    expect(screen.getByRole('status', { name: '启用精简模式' })).toHaveTextContent('已启用只读')
+    expect(screen.getByRole('status', { name: '跳过 WebFetch 域名预检' })).toHaveTextContent('已禁用只读')
+    expect(screen.queryByRole('switch', { name: /智能体团队|自动做梦|精简模式|WebFetch/ })).toBeNull()
+    expect(screen.queryAllByText(/^(输出截断后重试|网络|WebSearch|AI 请求超时)$/)).toHaveLength(0)
+    expect(screen.queryByTestId('auto-compact-percent')).toBeNull()
+    expect(screen.queryByTestId('subagent-concurrency-setting')).toBeNull()
+
+    const partial = { leanModeEnabled: false, skipWebFetchPreflight: 'true' } as unknown as PhoneAutomation
+    await act(async () => { view.rerender(<GeneralSettings phoneAutomation={partial} />) })
+    expect(screen.getByRole('status', { name: '启用精简模式' })).toHaveTextContent('已禁用只读')
+    expect(screen.queryByRole('status', { name: /智能体团队|自动做梦|WebFetch/ })).toBeNull()
+    expect(request.mock.calls.filter(([method]) => method !== 'GET')).toHaveLength(0)
+  })
+
+  it('keeps local editors hidden if a remote workspace also reports a project root', async () => {
+    const request = connect(true, true)
+    await act(async () => { render(<GeneralSettings phoneAutomation={{ leanModeEnabled: false }} />) })
+    expect(screen.queryByTestId('auto-compact-percent')).toBeNull()
+    expect(screen.queryByTestId('subagent-concurrency-setting')).toBeNull()
+    expect(screen.queryByRole('combobox', { name: '输出截断后重试' })).toBeNull()
+    expect(screen.queryByRole('switch', { name: '启用精简模式' })).toBeNull()
+    expect(screen.getByRole('status', { name: '启用精简模式' })).toHaveTextContent('已禁用只读')
+    expect(request.mock.calls.map(([method, path]) => [method, path])).toEqual([['GET', '/api/browser-use']])
+  })
+
+  it('dismisses the previous host confirmation when another local phone connects', async () => {
+    const previous = connect(true)
+    useSettingsStore.setState({ autoDreamEnabled: false })
+    render(<GeneralSettings />)
+    fireEvent.click(screen.getByRole('switch', { name: '启用自动做梦' }))
+    expect(screen.getByRole('dialog')).toBeVisible()
+    const current = connect(true)
+    await act(async () => endConnection())
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(previous).not.toHaveBeenCalled()
+    expect(current).not.toHaveBeenCalled()
+  })
+
+  it('keeps the new phone concurrency limit after a previous host rejects a save', async () => {
+    const reply = Promise.withResolvers<Response>()
+    const previous = connect(true).mockReturnValueOnce(reply.promise)
+    useSettingsStore.setState({ maxConcurrentSubagents: 2 })
+    render(<GeneralSettings />)
+    const row = within(screen.getByTestId('subagent-concurrency-setting'))
+    fireEvent.change(row.getByRole('textbox'), { target: { value: '3' } })
+    await act(async () => { fireEvent.click(row.getByRole('button', { name: '保存' })) })
+    expect(previous).toHaveBeenCalledExactlyOnceWith('PUT', '/api/settings/user', expect.any(AbortSignal), { maxConcurrentSubagents: 3 })
+    const current = connect(true)
+    await act(async () => {
+      endConnection()
+      useSettingsStore.setState({ maxConcurrentSubagents: 8 })
+    })
+    await act(async () => { reply.resolve(Response.json({ ok: false }, { status: 403 })) })
+    expect(useSettingsStore.getState().maxConcurrentSubagents).toBe(8)
+    expect(screen.getByRole('textbox', { name: '普通 SubAgent 并发上限' })).toHaveValue('8')
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(current).not.toHaveBeenCalled()
+  })
+
+  it('discards local drafts and pending feedback on phone host replacement', async () => {
+    const reply = Promise.withResolvers<Response>()
+    const previous = connect(true).mockReturnValueOnce(reply.promise)
+    useSettingsStore.setState({ leanModeEnabled: false, autoCompactPercent: 60 })
+    render(<GeneralSettings />)
+    const compact = () => within(screen.getByTestId('auto-compact-percent')).getByRole('textbox')
+    const lean = () => screen.getByRole('switch', { name: '启用精简模式' })
+    fireEvent.change(compact(), { target: { value: '72' } })
+    await act(async () => { fireEvent.click(lean()) })
+    expect(lean()).toBeDisabled()
+    expect(previous).toHaveBeenCalledExactlyOnceWith('PUT', '/api/settings/user', expect.any(AbortSignal), { leanModeEnabled: true })
+    const current = connect(true)
+    await act(async () => {
+      endConnection()
+      useSettingsStore.setState({ leanModeEnabled: false, autoCompactPercent: 40 })
+    })
+    await act(async () => { reply.resolve(Response.json({ ok: true })) })
+    expect(compact()).toHaveValue('40')
+    expect(lean()).toBeEnabled()
+    expect(lean()).not.toBeChecked()
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(current).not.toHaveBeenCalled()
   })
 
   it.each([true, false])('confirms elevated defaults without writing desktop consent (local=%s)', async local => {
@@ -196,6 +353,29 @@ describe('General settings in the phone workspace', () => {
     expect(request).toHaveBeenCalledTimes(3)
   })
 
+  it.each([200, 403])('ignores a late permission reply from the previous phone host (%s)', async status => {
+    const reply = Promise.withResolvers<Response>()
+    const previous = connect(false).mockReturnValueOnce(reply.promise)
+    useSettingsStore.setState({ permissionMode: 'dontAsk' })
+    render(<GeneralSettings />)
+    fireEvent.click(screen.getByRole('button', { name: '不询问' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: /询问权限/ }))
+    expect(previous).toHaveBeenCalledExactlyOnceWith('PUT', '/api/permissions/mode', expect.any(AbortSignal), { mode: 'default' })
+
+    const current = connect(true)
+    act(() => {
+      endConnection()
+      useSettingsStore.setState({ permissionMode: 'plan' })
+    })
+    expect(screen.getByRole('button', { name: '计划模式' })).toBeEnabled()
+    await act(async () => {
+      reply.resolve(Response.json({ ok: status === 200, mode: 'default' }, { status }))
+    })
+    expect(useSettingsStore.getState().permissionMode).toBe('plan')
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(current).not.toHaveBeenCalled()
+  })
+
   it('keeps public preferences and the read-only legacy mode visible when browser access is denied', async () => {
     const request = connect(false, true)
     request.mockResolvedValueOnce(new Response(null, { status: 403 }))
@@ -209,6 +389,23 @@ describe('General settings in the phone workspace', () => {
     expect(request.mock.calls.map(([method, path]) => [method, path])).toEqual([['GET', '/api/browser-use']])
   })
 
+  it('ignores a late browser grant after the replacement host denies access', async () => {
+    const reply = Promise.withResolvers<Response>()
+    const previous = connect(false, true).mockReturnValueOnce(reply.promise)
+    const onVisibility = vi.fn()
+    render(<GeneralSettings onBrowserVisibilityChange={onVisibility} />)
+    const current = connect(false, true).mockResolvedValueOnce(new Response(null, { status: 403 }))
+    await act(async () => endConnection())
+    await act(async () => {
+      reply.resolve(Response.json({ enabled: true, driver: 'system', revision: 3 }))
+    })
+    expect(onVisibility).not.toHaveBeenCalledWith(true)
+    expect(screen.queryByRole('switch', { name: '允许操作浏览器' })).toBeNull()
+    for (const request of [previous, current]) {
+      expect(request).toHaveBeenCalledExactlyOnceWith('GET', '/api/browser-use', expect.any(AbortSignal), undefined)
+    }
+  })
+
   it('confirms the granted public browser switch and removes it on revocation without losing preferences', async () => {
     const path = '/api/browser-use'
     const status = { enabled: true, driver: 'system', revision: 3 }
@@ -216,8 +413,10 @@ describe('General settings in the phone workspace', () => {
       .mockResolvedValueOnce(Response.json(status))
       .mockResolvedValueOnce(Response.json({ ...status, enabled: false, revision: 4 }))
       .mockResolvedValueOnce(new Response(null, { status: 403 }))
-    render(<GeneralSettings />)
+    const onVisibility = vi.fn()
+    render(<GeneralSettings onBrowserVisibilityChange={onVisibility} />)
     const toggle = await screen.findByRole('switch', { name: '允许操作浏览器' })
+    expect(onVisibility).toHaveBeenLastCalledWith(true)
     expect(toggle).toBeChecked()
     expect(screen.queryByRole('radio', { name: '系统浏览器' })).toBeNull()
     expect(screen.queryByPlaceholderText(/devtools\/browser/)).toBeNull()
@@ -230,6 +429,7 @@ describe('General settings in the phone workspace', () => {
     fireEvent.click(toggle)
     fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '启用' }))
     await waitFor(() => expect(toggle).not.toBeInTheDocument())
+    expect(onVisibility).toHaveBeenLastCalledWith(false)
     expect(screen.queryByRole('dialog')).toBeNull()
     expect(screen.getByText('默认会话权限')).toBeVisible()
     expect(request.mock.calls.map(([method, url, , body]) => [method, url, body])).toEqual([

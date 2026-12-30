@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useId, useMemo, useState, useSyncExternalStore, type ReactNode } from 'react'
+import { createStore, useStore } from 'zustand'
 import {
   ArrowLeft,
   Check,
@@ -11,6 +12,8 @@ import {
   Plus,
   RefreshCw,
 } from 'lucide-react'
+import { ApiError } from '@/api/client'
+import { connectionSignal, subscribeConnection } from '@/api/connectionLifetime'
 import {
   desktopUiPreferencesApi,
   type DesktopPetPreferences,
@@ -79,14 +82,142 @@ function petCreateErrorKey(method: PetCreationMethod, code: string): Translation
   return PET_CREATE_ERROR_KEYS[code] ?? 'settings.pets.createError'
 }
 
+type PetKey = keyof DesktopPetPreferences
+type PetEdit = {
+  value: DesktopPetPreferences[PetKey]
+  revision: number
+  pending?: Promise<void>
+  error?: 'failed' | 'unknown'
+}
+
+// Switching settings pages can unmount this editor before a write settles.
+const pendingEditors = new WeakMap<AbortSignal, ReturnType<typeof createPetEditor>>()
+
+async function persistPetField<K extends PetKey>(owner: AbortSignal, key: K, value: DesktopPetPreferences[K]) {
+  try {
+    const result = await desktopUiPreferencesApi.updatePetPreferences({ [key]: value })
+    const pet = 'preferences' in result ? result.preferences.pet : result.pet
+    if (result.ok && pet?.[key] !== undefined) return pet[key]
+  } catch (error) {
+    if (error instanceof ApiError && [400, 401, 403, 404, 405, 409, 422].includes(error.status)) return
+  }
+
+  // A lost receipt can follow a committed PUT. Reconcile it with a read only.
+  if (owner.aborted) return
+  const { pet } = await desktopUiPreferencesApi.getPetPreferences()
+  if (pet[key] === undefined) throw new Error('Missing pet preference in confirmation')
+  return pet[key]
+}
+
+function createPetEditor(owner: AbortSignal) {
+  const view = createStore<{ pet: DesktopPetPreferences | null; error?: PetEdit['error'] }>(() => ({ pet: null }))
+  const edits = new Map<PetKey, PetEdit>()
+  let confirmed: DesktopPetPreferences
+  let revision = 0
+  let lastRead = 0
+
+  function publish() {
+    if (owner.aborted) return
+    const pet = { ...confirmed }
+    let error: PetEdit['error']
+    for (const [key, edit] of edits) {
+      if (edit.pending) Object.assign(pet, { [key]: edit.value })
+      else if (edit.error === 'unknown' || !error) error = edit.error
+    }
+    view.setState({ pet, error })
+  }
+
+  async function read(manual = false) {
+    if (owner.aborted) return
+    const started = ++revision
+    const { preferences } = await desktopUiPreferencesApi.getPreferences()
+    if (owner.aborted || started < lastRead) return
+    lastRead = started
+    const pet = { ...preferences.pet }
+    for (const [key, edit] of edits) {
+      // A focus refresh can start while the field is being written and
+      // finish after its receipt. Accept unrelated fields from that read.
+      if (edit.pending || edit.revision > started) {
+        Object.assign(pet, { [key]: confirmed[key] })
+      } else if (edit.error === 'unknown') {
+        edit.error = pet[key] === edit.value ? undefined : 'failed'
+      } else if (manual) {
+        edit.error = undefined
+      }
+    }
+    confirmed = pet
+    publish()
+  }
+
+  async function save<K extends PetKey>(key: K, value: DesktopPetPreferences[K]) {
+    if (!confirmed || owner.aborted) return
+    const previous = edits.get(key)?.pending
+    const enabledAtStart = edits.get('enabled')
+    const edit: PetEdit = { value, revision: ++revision }
+    edits.set(key, edit)
+    pendingEditors.set(owner, editor)
+
+    function ownsWindow() {
+      if (owner.aborted || edits.get(key) !== edit) return false
+      if (key === 'enabled') return true
+      return key === 'selectedPetId' && confirmed.enabled && !enabledAtStart?.pending && edits.get('enabled') === enabledAtStart
+    }
+
+    async function write(requested: DesktopPetPreferences[K]) {
+      try {
+        const saved = await persistPetField(owner, key, requested)
+        if (owner.aborted) return false
+        if (saved !== undefined) confirmed[key] = saved
+        if (saved === requested) return true
+        edit.error = 'failed'
+      } catch {
+        edit.error = 'unknown'
+      }
+      return false
+    }
+
+    async function persist() {
+      if (owner.aborted) return
+      const before = confirmed[key]
+      if (!await write(value) || !ownsWindow()) return
+      const host = getDesktopHost()
+      if (!host.isDesktop) return
+      const syncWindow = () => confirmed.enabled ? host.pets.show() : host.pets.hide()
+      try {
+        await syncWindow()
+      } catch {
+        if (!ownsWindow()) return
+        // Compensate only the field that required the failed window change.
+        edit.error = 'failed'
+        edit.value = before
+        if (before === value || !await write(before) || !ownsWindow()) return
+        await syncWindow().catch(() => undefined)
+      }
+    }
+
+    edit.pending = previous ? previous.then(persist) : persist()
+    publish()
+    try {
+      await edit.pending
+    } finally {
+      edit.pending = undefined
+      edit.revision = ++revision
+      if (edits.get(key) === edit) publish()
+      if (![...edits.values()].some(item => item.pending)) pendingEditors.delete(owner)
+    }
+  }
+
+  const editor = { view, read, save }
+  return editor
+}
+
 export function PetSettings() {
   const t = useTranslation()
   const sizeId = useId()
   const desktopAvailable = getDesktopHost().isDesktop
-  const [preferences, setPreferences] = useState<DesktopPetPreferences | null>(null)
-  const preferencesRef = useRef<DesktopPetPreferences | null>(null)
-  const preferenceRevisionRef = useRef(0)
-  const windowSyncRevisionRef = useRef(0)
+  const owner = useSyncExternalStore(subscribeConnection, connectionSignal)
+  const editor = useMemo(() => pendingEditors.get(owner) ?? createPetEditor(owner), [owner])
+  const { pet: preferences, error } = useStore(editor.view)
   const [customPets, setCustomPets] = useState<CustomPet[]>([])
   const [invalidPetCount, setInvalidPetCount] = useState(0)
   const [loading, setLoading] = useState(true)
@@ -112,21 +243,19 @@ export function PetSettings() {
 
     try {
       const host = getDesktopHost()
-      const [preferencesResult, petsResult] = await Promise.all([
-        desktopUiPreferencesApi.getPreferences(),
+      const [, petsResult] = await Promise.all([
+        editor.read(true),
         host.isDesktop ? host.pets.list() : Promise.resolve({ pets: [], errors: [] }),
       ])
-      const nextPreferences = preferencesResult.preferences.pet
-      preferencesRef.current = nextPreferences
-      setPreferences(nextPreferences)
+      if (owner.aborted) return
       setCustomPets(petsResult.pets.map((pet) => ({ source: 'custom' as const, ...pet })))
       setInvalidPetCount(petsResult.errors.length)
     } catch {
-      setLoadError(true)
+      if (!owner.aborted) setLoadError(true)
     } finally {
-      setLoading(false)
+      if (!owner.aborted) setLoading(false)
     }
-  }, [])
+  }, [editor, owner])
 
   useEffect(() => {
     void load()
@@ -136,14 +265,7 @@ export function PetSettings() {
     let cancelled = false
     let unlisten: (() => void) | undefined
     const refreshPreferences = () => {
-      const revision = preferenceRevisionRef.current
-      void desktopUiPreferencesApi.getPreferences()
-        .then((result) => {
-          if (cancelled || revision !== preferenceRevisionRef.current) return
-          preferencesRef.current = result.preferences.pet
-          setPreferences(result.preferences.pet)
-        })
-        .catch(() => {})
+      if (!cancelled) void editor.read().catch(() => {})
     }
 
     window.addEventListener('focus', refreshPreferences)
@@ -160,71 +282,12 @@ export function PetSettings() {
       window.removeEventListener('focus', refreshPreferences)
       unlisten?.()
     }
-  }, [])
+  }, [editor])
 
-  const updatePreferences = useCallback(async (
-    patch: Partial<DesktopPetPreferences>,
-    syncWindow = false,
-  ) => {
-    const current = preferencesRef.current
-    if (!current) return
-
-    const preferenceRevision = ++preferenceRevisionRef.current
-    const next = { ...current, ...patch }
-    const windowSyncRevision = syncWindow ? ++windowSyncRevisionRef.current : null
-    preferencesRef.current = next
-    setPreferences(next)
+  function updatePreference<K extends PetKey>(key: K, value: DesktopPetPreferences[K]) {
     setSaveError(null)
-
-    let savedPet: DesktopPetPreferences
-    try {
-      const result = await desktopUiPreferencesApi.updatePetPreferences(patch)
-      savedPet = 'preferences' in result ? result.preferences.pet : result.pet
-    } catch {
-      const latest = preferencesRef.current
-      if (latest) {
-        const rolledBack = { ...latest }
-        for (const key of Object.keys(patch) as Array<keyof DesktopPetPreferences>) {
-          if (Object.is(latest[key], next[key])) {
-            Object.assign(rolledBack, { [key]: current[key] })
-          }
-        }
-        preferencesRef.current = rolledBack
-        setPreferences(rolledBack)
-      }
-      setSaveError(t('settings.pets.saveError'))
-      return
-    }
-
-    if (syncWindow && windowSyncRevision === windowSyncRevisionRef.current) {
-      try {
-        const host = getDesktopHost()
-        if (savedPet.enabled) await host.pets.show()
-        else await host.pets.hide()
-      } catch {
-        if (preferenceRevision !== preferenceRevisionRef.current) return
-        const latest = preferencesRef.current
-        if (latest) {
-          const rolledBack = { ...latest }
-          const rollbackPatch: Partial<DesktopPetPreferences> = {}
-          for (const key of Object.keys(patch) as Array<keyof DesktopPetPreferences>) {
-            if (!Object.is(latest[key], next[key])) continue
-            Object.assign(rolledBack, { [key]: current[key] })
-            Object.assign(rollbackPatch, { [key]: current[key] })
-          }
-          preferencesRef.current = rolledBack
-          setPreferences(rolledBack)
-          if (Object.keys(rollbackPatch).length > 0) {
-            await desktopUiPreferencesApi.updatePetPreferences(rollbackPatch).catch(() => undefined)
-          }
-          const host = getDesktopHost()
-          if (rolledBack.enabled) await host.pets.show().catch(() => undefined)
-          else await host.pets.hide().catch(() => undefined)
-        }
-        setSaveError(t('settings.pets.saveError'))
-      }
-    }
-  }, [t])
+    void editor.save(key, value)
+  }
 
   const handleOpenFolder = async () => {
     setSaveError(null)
@@ -339,21 +402,13 @@ export function PetSettings() {
       setSaveError(t('settings.pets.loadError'))
     }
 
-    try {
-      const result = await desktopUiPreferencesApi.updatePetPreferences({ selectedPetId: created.id })
-      const nextPreferences = 'preferences' in result ? result.preferences.pet : result.pet
-      preferencesRef.current = nextPreferences
-      setPreferences(nextPreferences)
-      if (nextPreferences.enabled) await host.pets.show()
-    } catch {
-      setSaveError(t('settings.pets.saveError'))
-    } finally {
-      setCreateBusy(false)
-    }
+    await editor.save('selectedPetId', created.id)
+    setCreateBusy(false)
   }
 
   const pets: readonly PetDescriptor[] = [...BUILTIN_PETS, ...customPets]
   const sizeText = preferences ? t('common.pixelSize', { size: preferences.size }) : ''
+  const message = error ? t(error === 'unknown' ? 'remoteHost.syncUnknown' : 'settings.pets.saveError') : saveError
 
   return (
     <div className="w-full min-w-0">
@@ -380,7 +435,7 @@ export function PetSettings() {
               description={t('settings.pets.enableDescription')}
               checked={preferences.enabled}
               disabled={!desktopAvailable}
-              onChange={(checked) => void updatePreferences({ enabled: checked }, true)}
+              onChange={checked => updatePreference('enabled', checked)}
             />
           </SettingsGroup>
 
@@ -390,7 +445,7 @@ export function PetSettings() {
             selectedPetId={preferences.selectedPetId}
             selectedLabel={t('settings.pets.selected')}
             selectLabel={t('settings.pets.select')}
-            onSelect={(id) => void updatePreferences({ selectedPetId: id }, preferences.enabled && desktopAvailable)}
+            onSelect={id => updatePreference('selectedPetId', id)}
           />
 
           <SettingsSection
@@ -428,7 +483,7 @@ export function PetSettings() {
                 selectedPetId={preferences.selectedPetId}
                 selectedLabel={t('settings.pets.selected')}
                 selectLabel={t('settings.pets.select')}
-                onSelect={(id) => void updatePreferences({ selectedPetId: id }, preferences.enabled && desktopAvailable)}
+                onSelect={id => updatePreference('selectedPetId', id)}
               />
             ) : (
               <EmptyState description={t('settings.pets.customEmpty')} variant="dashed" size="md" />
@@ -455,7 +510,7 @@ export function PetSettings() {
                     step={8}
                     value={preferences.size}
                     valueText={sizeText}
-                    onChange={size => void updatePreferences({ size })}
+                    onChange={size => updatePreference('size', size)}
                   />
                 )}
               >
@@ -467,13 +522,13 @@ export function PetSettings() {
                 title={t('settings.pets.motion')}
                 description={t('settings.pets.motionDescription')}
                 checked={preferences.motionEnabled}
-                onChange={(checked) => void updatePreferences({ motionEnabled: checked })}
+                onChange={checked => updatePreference('motionEnabled', checked)}
               />
               <SettingsSwitchRow
                 title={t('settings.pets.showTaskPanel')}
                 description={t('settings.pets.showTaskPanelDescription')}
                 checked={preferences.showTaskPanel}
-                onChange={(checked) => void updatePreferences({ showTaskPanel: checked })}
+                onChange={checked => updatePreference('showTaskPanel', checked)}
               />
             </SettingsGroup>
           </SettingsSection>
@@ -497,7 +552,7 @@ export function PetSettings() {
         </>
       )}
 
-      {saveError && <p role="alert" className="mt-4 text-[13px] text-[var(--color-error)]">{saveError}</p>}
+      {message && <p role="alert" className="mt-4 text-[13px] text-[var(--color-error)]">{message}</p>}
 
       <Modal
         open={createOpen}

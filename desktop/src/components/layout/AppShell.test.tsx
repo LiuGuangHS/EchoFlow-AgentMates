@@ -4,11 +4,14 @@ import '@testing-library/jest-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import * as apiClient from '@/api/client'
 import { providersApi } from '@/api/providers'
+import type { LiveActivityMap } from '../mobile/useLiveSessionActivity'
 import { endConnection } from '@/api/connectionLifetime'
 import { useUIStore } from '../../stores/uiStore'
 import { useExpertiseStore } from '../../stores/expertiseStore'
 import { useSessionCliRuntimeStore } from '../../stores/sessionCliRuntimeStore'
 import { useSessionStore } from '../../stores/sessionStore'
+import { useWorkspaceStore } from '../../stores/workspaceStore'
+import { useTrajectoryViewStore } from '../../stores/trajectoryViewStore'
 import {
   hydrateProjectDisplayNames,
   resolveProjectDisplayName,
@@ -35,6 +38,8 @@ const mocks = vi.hoisted(() => ({
   restoreTabs: vi.fn(),
   noteDraftInput: vi.fn(),
   connectToSession: vi.fn(),
+  getLiveStatus: vi.fn(),
+  chatSessions: {} as Record<string, { connectionState: string; chatState: string }>,
   setActiveTab: vi.fn(),
   openTab: vi.fn(),
   getDesktopUiPreferences: vi.fn(),
@@ -45,9 +50,12 @@ const mocks = vi.hoisted(() => ({
   },
 }))
 
+vi.mock('../../api/sessions', () => ({ sessionsApi: { getLiveStatus: mocks.getLiveStatus } }))
+
 vi.mock('../../lib/phoneWorkspace', async importOriginal => ({
   ...await importOriginal<typeof import('../../lib/phoneWorkspace')>(),
   getPhoneWorkspace: () => mocks.workspace,
+  isPhoneWorkspaceMode: () => !!mocks.workspace,
 }))
 
 vi.mock('../../api/desktopUiPreferences', () => ({
@@ -98,7 +106,7 @@ vi.mock('../mobile/MobileShell', () => ({
   ),
 }))
 
-vi.mock('../../stores/tabStore', () => {
+vi.mock('../../stores/tabStore', async importOriginal => {
   const useTabStore = (selector: (state: {
     tabs: typeof mocks.tabState.tabs
     activeTabId: string | null
@@ -111,6 +119,7 @@ vi.mock('../../stores/tabStore', () => {
   useTabStore.subscribe = vi.fn(() => vi.fn())
   useTabStore.getState = () => ({
     restoreTabs: mocks.restoreTabs,
+    closedSessionTabs: [],
     noteDraftInput: mocks.noteDraftInput,
     activeTabId: mocks.tabState.activeTabId,
     tabs: mocks.tabState.tabs,
@@ -121,18 +130,19 @@ vi.mock('../../stores/tabStore', () => {
     if ('activeTabId' in next) mocks.tabState.activeTabId = next.activeTabId ?? null
   }
   return {
-    SETTINGS_TAB_ID: '__settings__',
-    SCHEDULED_TAB_ID: '__scheduled__',
+    ...await importOriginal<typeof import('../../stores/tabStore')>(),
     useTabStore,
   }
 })
 
 vi.mock('../../stores/chatStore', () => ({
-  useChatStore: {
+  useChatStore: Object.assign((select: (state: { sessions: typeof mocks.chatSessions }) => unknown) =>
+    select({ sessions: mocks.chatSessions }), {
     getState: () => ({
       connectToSession: mocks.connectToSession,
     }),
-  },
+  }),
+  listPendingPermissions: () => [],
 }))
 
 vi.mock('../../hooks/useKeyboardShortcuts', () => ({
@@ -146,9 +156,11 @@ vi.mock('../../i18n', () => {
 
 vi.mock('./Sidebar', () => ({
   Sidebar: ({
+    liveActivity,
     desktopUiPreferencesRequest,
     onDesktopUiPreferencesConsumed,
   }: {
+    liveActivity?: LiveActivityMap
     desktopUiPreferencesRequest?: Promise<unknown> | null
     onDesktopUiPreferencesConsumed?: (request: Promise<unknown>) => void
   }) => {
@@ -164,7 +176,7 @@ vi.mock('./Sidebar', () => ({
         cancelled = true
       }
     }, [desktopUiPreferencesRequest, onDesktopUiPreferencesConsumed])
-    return <aside>sidebar loaded</aside>
+    return <aside data-activity={JSON.stringify([...(liveActivity ?? [])])}>sidebar loaded</aside>
   },
 }))
 
@@ -173,7 +185,8 @@ vi.mock('./ContentRouter', () => ({
 }))
 
 vi.mock('./TabBar', () => ({
-  TabBar: () => <nav>tabs loaded</nav>,
+  TabBar: ({ liveActivity }: { liveActivity?: LiveActivityMap }) =>
+    <nav data-activity={JSON.stringify([...(liveActivity ?? [])])}>tabs loaded</nav>,
 }))
 
 vi.mock('./H5ConnectionView', () => ({
@@ -211,6 +224,8 @@ describe('AppShell boot flow', () => {
     mocks.mobileHandoffEligible = []
     mocks.initializeDesktopServerUrl.mockResolvedValue('http://127.0.0.1:3456')
     mocks.fetchAll.mockResolvedValue(undefined)
+    mocks.getLiveStatus.mockReset().mockResolvedValue({ sessions: [] })
+    mocks.chatSessions = {}
     mocks.restoreTabs.mockResolvedValue(undefined)
     mocks.getDesktopUiPreferences.mockResolvedValue({
       exists: true,
@@ -252,8 +267,10 @@ describe('AppShell boot flow', () => {
     })
     mocks.tabState.activeTabId = null
     mocks.tabState.tabs = []
-    useSessionStore.setState({ sessions: [], activeSessionId: null, isLoading: false, error: null })
-    useUIStore.setState({ sidebarOpen: true })
+    useWorkspaceStore.setState(useWorkspaceStore.getInitialState(), true)
+    useTrajectoryViewStore.setState(useTrajectoryViewStore.getInitialState(), true)
+    useSessionStore.setState({ sessions: [], teamReviews: [], activeSessionId: null, isLoading: false, error: null })
+    useUIStore.setState({ sidebarOpen: true, newSessionDraft: null })
     Reflect.deleteProperty(window, 'desktopHost')
     window.history.pushState({}, '', '/')
   })
@@ -314,6 +331,7 @@ describe('AppShell boot flow', () => {
     expect(screen.getByText('tabs loaded')).toBeInTheDocument()
     expect(screen.getByText('content loaded')).toBeInTheDocument()
     expect(screen.getByText('updates loaded')).toBeInTheDocument()
+    expect(mocks.getLiveStatus).not.toHaveBeenCalled()
 
     const content = screen.getByText('content loaded')
     content.setAttribute('data-composer-editor', 'true')
@@ -351,6 +369,116 @@ describe('AppShell boot flow', () => {
     expect(mocks.connectToSession).not.toHaveBeenCalled()
   })
 
+  function phoneWorkspace() {
+    mocks.layout = 'phone'
+    mocks.workspace = {
+      name: 'Studio', navigate: vi.fn(), startup: vi.fn(), setBackEnabled: vi.fn(),
+      onNativeTarget: vi.fn(() => vi.fn()), onNativeMenuNavigate: vi.fn(() => vi.fn()),
+    }
+    return mocks.workspace
+  }
+
+  it.each(['cancelled', 'hidden'])('leaves the draft active when a %s empty chat arrives during restoration', async mode => {
+    const workspace = phoneWorkspace()
+    let finish!: () => void
+    mocks.restoreTabs.mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve }))
+    const placeholder = {
+      id: 'empty', title: 'New Session', messageCount: 0, createdAt: '', modifiedAt: '',
+      projectPath: '/repo', workDir: '/repo', workDirExists: true,
+    }
+    render(<AppShell />)
+    await screen.findByText('content loaded')
+    if (mode === 'hidden') {
+      mocks.tabState.tabs = [{ type: 'session', sessionId: placeholder.id, title: placeholder.title, status: 'idle' }]
+    }
+    // Creation temporarily sets the project context. The composer returns it
+    // to the draft, then the empty row arrives again on the next refresh.
+    act(() => useSessionStore.setState({ activeSessionId: placeholder.id, sessions: [placeholder] }))
+    act(() => useSessionStore.getState().setActiveSession(null))
+    await act(async () => {
+      useSessionStore.setState({ sessions: [{ ...placeholder }] })
+      finish()
+    })
+    await waitFor(() => expect(workspace.startup).toHaveBeenCalledWith('ready'))
+    expect(useSessionStore.getState().activeSessionId).toBeNull()
+    expect(mocks.tabState.activeTabId).toBeNull()
+    expect(mocks.openTab).not.toHaveBeenCalled()
+    expect(mocks.setActiveTab).not.toHaveBeenCalled()
+    expect(mocks.connectToSession).not.toHaveBeenCalled()
+  })
+
+  it('marks the phone drawer for an unopened team review without opening or selecting it', async () => {
+    phoneWorkspace()
+    const lead = {
+      id: 'lead', title: 'Team lead', projectPath: '/repo', workDir: '/repo', workDirExists: true,
+      createdAt: '', modifiedAt: '', messageCount: 1,
+    }
+    useSessionStore.setState({
+      sessions: [lead], teamReviews: [{ sessionId: lead.id, planId: 'p', incarnationId: 'i', revision: 3 }],
+    })
+    const { rerender } = render(<AppShell />)
+    const button = await screen.findByRole('button', { name: 'sidebar.expand' })
+    expect(button.parentElement).toContainElement(screen.getByTestId('mobile-attention-dot'))
+    expect(mocks.getLiveStatus).toHaveBeenCalledOnce()
+    expect(mocks.openTab).not.toHaveBeenCalled()
+    expect(mocks.connectToSession).not.toHaveBeenCalled()
+    mocks.tabState.tabs = [{ type: 'session', sessionId: lead.id, title: lead.title, status: 'idle' }]
+    mocks.tabState.activeTabId = lead.id
+    rerender(<AppShell />)
+    expect(screen.queryByTestId('mobile-attention-dot')).toBeNull()
+  })
+
+  it('marks an unopened tool approval on the phone drawer and drops it on answer or a device change', async () => {
+    phoneWorkspace()
+    const row = {
+      id: 'same', title: 'Other chat', projectPath: '/repo', workDir: '/repo', workDirExists: true,
+      createdAt: '', modifiedAt: '', messageCount: 1,
+    }
+    useSessionStore.setState({ sessions: [row] })
+    mocks.getLiveStatus.mockResolvedValue({ sessions: [{ id: row.id, activityState: 'waiting' }] })
+    const { rerender } = render(<AppShell />)
+    const button = await screen.findByRole('button', { name: 'sidebar.expand' })
+    expect(button.parentElement).toContainElement(await screen.findByTestId('mobile-attention-dot'))
+    expect(mocks.openTab).not.toHaveBeenCalled()
+    expect(mocks.connectToSession).not.toHaveBeenCalled()
+    mocks.chatSessions[row.id] = { connectionState: 'connected', chatState: 'idle' }
+    rerender(<AppShell />)
+    expect(screen.queryByTestId('mobile-attention-dot')).toBeNull()
+    act(() => {
+      endConnection()
+      mocks.chatSessions = {}
+      useSessionStore.setState({ sessions: [{ ...row, title: 'Another device' }] })
+    })
+    expect(screen.queryByTestId('mobile-attention-dot')).toBeNull()
+    expect(mocks.getLiveStatus).toHaveBeenCalledOnce()
+  })
+
+  it('shares a phone live-status poll across the drawer and tabs and yields to connected chats', async () => {
+    phoneWorkspace()
+    mocks.tabState.tabs = [{ type: 'session', sessionId: 'other', title: 'Other', status: 'idle' }]
+    mocks.chatSessions = { answered: { connectionState: 'connected', chatState: 'idle' } }
+    mocks.getLiveStatus.mockResolvedValue({ sessions: [
+      { id: 'other', activityState: 'waiting' },
+      { id: 'answered', activityState: 'waiting' },
+      { id: 'unopened', activityState: 'running' },
+    ] })
+    const { rerender, unmount } = render(<AppShell />)
+    const expected = JSON.stringify([['other', 'waiting'], ['unopened', 'running']])
+    await waitFor(() => expect(screen.getByText('tabs loaded')).toHaveAttribute('data-activity', expected))
+    fireEvent.click(screen.getByRole('button', { name: 'sidebar.expand' }))
+    expect(screen.getByText('sidebar loaded')).toHaveAttribute('data-activity', expected)
+    expect(mocks.getLiveStatus).toHaveBeenCalledOnce()
+    mocks.chatSessions.other = { connectionState: 'connected', chatState: 'idle' }
+    rerender(<AppShell />)
+    for (const label of ['sidebar loaded', 'tabs loaded']) {
+      expect(screen.getByText(label)).toHaveAttribute('data-activity', JSON.stringify([['unopened', 'running']]))
+    }
+    expect(mocks.getLiveStatus).toHaveBeenCalledOnce()
+    expect(mocks.connectToSession).not.toHaveBeenCalled()
+    unmount()
+    expect(mocks.getLiveStatus.mock.calls[0]![0]?.aborted).toBe(true)
+  })
+
   it.each(['此手机', 'Studio'])('uses the desktop sidebar, tabs and draft router inside the Android workspace on %s', async name => {
     mocks.layout = 'phone'
     mocks.workspace = {
@@ -382,12 +510,7 @@ describe('AppShell boot flow', () => {
   })
 
   it('distinguishes input in the phone draft from other fields while restoring tabs', async () => {
-    mocks.layout = 'phone'
-    mocks.workspace = {
-      name: '此手机', navigate: vi.fn(), startup: vi.fn(), setBackEnabled: vi.fn(),
-      onNativeTarget: vi.fn(() => vi.fn()),
-      onNativeMenuNavigate: vi.fn(() => vi.fn()),
-    }
+    phoneWorkspace()
     const { rerender } = render(<AppShell />)
     const content = await screen.findByText('content loaded')
     fireEvent.input(content)
@@ -454,6 +577,98 @@ describe('AppShell boot flow', () => {
     expect(stop).toHaveBeenCalledOnce()
   })
 
+  it('reveals chat once for a native target even when the same tab is already active', async () => {
+    const workspace = phoneWorkspace()
+    mocks.tabState.activeTabId = 'one'
+    mocks.tabState.tabs = [{ type: 'session', sessionId: 'one', title: 'First', status: 'idle' }]
+    const files = useWorkspaceStore.getState()
+    const trajectory = useTrajectoryViewStore.getState()
+    const fileId = files.openTarget('one', { kind: 'file', path: 'notes.md' })
+    trajectory.setMode('one', 'trajectory')
+    files.openTarget('other', { kind: 'file', path: 'other.md' })
+    trajectory.revealInTrajectory('other', 'row')
+    const other = files.getSession('other')
+    const request = useTrajectoryViewStore.getState().nav
+
+    const { rerender } = render(<AppShell />)
+    await waitFor(() => expect(workspace.startup).toHaveBeenCalledWith('ready'))
+    const open = workspace.onNativeTarget.mock.calls[0]![0]
+    fireEvent.click(screen.getByRole('button', { name: 'sidebar.expand' }))
+    expect(screen.getByRole('main')).toHaveAttribute('inert')
+    expect(files.getSession('one').layout).toBe('split')
+    expect(useTrajectoryViewStore.getState().modes.one).toBe('trajectory')
+
+    act(() => open({ type: 'session', sessionId: 'one', title: 'Review' }))
+    expect(screen.getByRole('main')).not.toHaveAttribute('inert')
+    expect(mocks.openTab).toHaveBeenCalledWith('one', 'Review', 'session')
+    expect(files.getSession('one')).toMatchObject({ layout: 'hidden', activeSideTabId: fileId })
+    expect(useTrajectoryViewStore.getState().modes).toMatchObject({ one: 'chat', other: 'trajectory' })
+    expect(files.getSession('other')).toBe(other)
+    expect(useTrajectoryViewStore.getState().nav).toBe(request)
+
+    act(() => {
+      files.setLayout('one', 'full')
+      trajectory.setMode('one', 'trajectory')
+    })
+    rerender(<AppShell />)
+    act(() => open({ type: 'scheduled' }))
+    expect(files.getSession('one').layout).toBe('full')
+    expect(useTrajectoryViewStore.getState().modes.one).toBe('trajectory')
+  })
+
+  it('keeps a synthetic tab out of native session navigation', async () => {
+    const workspace = phoneWorkspace()
+    render(<AppShell />)
+    await waitFor(() => expect(workspace.startup).toHaveBeenCalledWith('ready'))
+    const open = workspace.onNativeTarget.mock.calls[0]![0]
+    fireEvent.click(screen.getByRole('button', { name: 'sidebar.expand' }))
+    act(() => open({ type: 'session', sessionId: '__settings__' }))
+    expect(screen.getByRole('main')).toHaveAttribute('inert')
+    expect(useTrajectoryViewStore.getState().modes).toEqual({})
+    expect(mocks.openTab).not.toHaveBeenCalled()
+    expect(mocks.connectToSession).not.toHaveBeenCalled()
+  })
+
+  it('ignores a retired native target even when the next connection reuses the session id', async () => {
+    const workspace = phoneWorkspace()
+    render(<AppShell />)
+    await waitFor(() => expect(workspace.startup).toHaveBeenCalledWith('ready'))
+    const open = workspace.onNativeTarget.mock.calls[0]![0]
+    act(() => {
+      endConnection()
+      useWorkspaceStore.getState().openTarget('same', { kind: 'file', path: 'current.md' })
+      useTrajectoryViewStore.getState().setMode('same', 'trajectory')
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'sidebar.expand' }))
+    act(() => open({ type: 'session', sessionId: 'same' }))
+    act(() => workspace.onNativeMenuNavigate.mock.calls[0]![0]('providers'))
+    expect(screen.getByRole('main')).toHaveAttribute('inert')
+    expect(useWorkspaceStore.getState().getSession('same').layout).toBe('split')
+    expect(useTrajectoryViewStore.getState().modes.same).toBe('trajectory')
+    expect(mocks.openTab).not.toHaveBeenCalled()
+    expect(mocks.connectToSession).not.toHaveBeenCalled()
+  })
+
+  it('does not connect a reused tab id for a retired phone workspace bootstrap', async () => {
+    let finishRestore!: () => void
+    mocks.restoreTabs.mockImplementationOnce(() => new Promise<void>(resolve => { finishRestore = resolve }))
+    mocks.workspace = {
+      name: 'Studio', navigate: vi.fn(), startup: vi.fn(), setBackEnabled: vi.fn(),
+      onNativeTarget: vi.fn(() => vi.fn()), onNativeMenuNavigate: vi.fn(() => vi.fn()),
+    }
+    render(<AppShell />)
+    await waitFor(() => expect(mocks.restoreTabs).toHaveBeenCalledOnce())
+    await act(async () => {
+      endConnection()
+      endConnection()
+      mocks.tabState.activeTabId = 'same'
+      mocks.tabState.tabs = [{ type: 'session', sessionId: 'same', title: 'New host', status: 'idle' }]
+      finishRestore()
+    })
+    expect(mocks.connectToSession).not.toHaveBeenCalled()
+    expect(mocks.workspace.startup).not.toHaveBeenCalled()
+  })
+
   it('keeps the last real session as Settings project context', async () => {
     useSessionStore.setState({
       sessions: [{
@@ -491,6 +706,24 @@ describe('AppShell boot flow', () => {
     ]
     rerender(<AppShell />)
     expect(useSessionStore.getState().activeSessionId).toBe('session-1')
+  })
+
+  it('keeps the phone draft project when a background conversation arrives after opening Settings', async () => {
+    phoneWorkspace()
+    useUIStore.setState({ newSessionDraft: { workDir: '/project/B', revision: 1, hasContent: true } })
+    mocks.tabState.activeTabId = '__settings__'
+    mocks.tabState.tabs = [
+      { sessionId: 'chat-a', title: 'Session A', type: 'session', status: 'idle' },
+      { sessionId: '__settings__', title: 'Settings', type: 'settings', status: 'idle' },
+    ]
+    render(<AppShell />)
+    expect(await screen.findByText('content loaded')).toBeInTheDocument()
+    act(() => useSessionStore.setState({ sessions: [{
+      id: 'chat-a', title: 'Session A', messageCount: 2, workDir: '/project/A',
+      projectPath: '/project/A', createdAt: '', modifiedAt: '', workDirExists: true,
+    }] }))
+    expect(useSessionStore.getState().activeSessionId).toBeNull()
+    expect(useUIStore.getState().newSessionDraft?.workDir).toBe('/project/B')
   })
 
   it('restores the most recent open real session as Settings project context', async () => {
@@ -830,6 +1063,7 @@ describe('AppShell boot flow', () => {
 
     const shell = await screen.findByTestId('mobile-shell-stub')
     expect(shell).toHaveAttribute('data-layout', 'phone')
+    expect(mocks.getLiveStatus).not.toHaveBeenCalled()
     // The phone list reads hidden projects from this request.
     expect(shell).toHaveAttribute('data-has-preferences', 'yes')
     expect(screen.queryByText('sidebar loaded')).not.toBeInTheDocument()

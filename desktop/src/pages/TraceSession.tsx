@@ -18,6 +18,8 @@ import { isPlaceholderSessionTitle } from '@/lib/sessionTitle'
 import type { MessageEntry } from '../types/session'
 import type { TraceSession as TraceSessionData } from '../types/trace'
 import { getDesktopHost } from '../lib/desktopHost'
+import { isImeComposing } from '@/lib/ime'
+import { detectPlatform } from '@/lib/workspace/shortcuts'
 import { buildTraceWindowUrl } from '../lib/traceLaunch'
 import { formatClockTime, formatDurationMs, formatTokenCount } from '../lib/trace/formatters'
 import { Button } from '@/components/ui/Button'
@@ -26,6 +28,7 @@ import { StatusDot } from '@/components/ui/Badge'
 import { CopyButton } from '@/components/ui/CopyButton'
 import { EmptyState } from '@/components/ui/EmptyState'
 import { IconButton } from '@/components/ui/IconButton'
+import { FindInPageModal } from '@/components/search/FindInPageModal'
 import { TraceSplitLayout } from '../components/trace/TraceSplitLayout'
 import { TraceTree } from '../components/trace/TraceTree'
 import { TraceDetail } from '../components/trace/TraceDetail'
@@ -360,7 +363,8 @@ export function TraceSession({
   }
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col bg-[var(--color-surface)] text-[var(--color-text-primary)]">
+    <div data-trace-session="" className="flex min-h-0 flex-1 flex-col bg-[var(--color-surface)] text-[var(--color-text-primary)]">
+      {standalone && <StandaloneTraceFind key={sessionId} />}
       <TraceHeader
         sessionId={sessionId}
         live={live}
@@ -391,7 +395,7 @@ export function TraceSession({
       <DiagnosisBanner viewModel={viewModel} onSelect={setSelectedId} />
       {hasTraceContent && activeSpan ? (
         <div ref={panesRef} className="flex min-h-0 flex-1 flex-col">
-          <TraceSectionStateProvider scopeId={sessionId}>
+          <TraceSectionStateProvider scopeId={sessionId} continuous={activeSpan.kind === 'llm'} inset>
             <TraceSplitLayout
               tree={
                 <TraceTree
@@ -418,6 +422,30 @@ export function TraceSession({
       )}
     </div>
   )
+}
+
+// A standalone trace runs outside AppShell. Tabs use the shell's shortcut and bar.
+function StandaloneTraceFind() {
+  const [open, setOpen] = useState(false)
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || isImeComposing(event)) return
+      if (event.key === 'Escape') {
+        setOpen(false)
+        return
+      }
+      if (event.key.toLowerCase() !== 'f' || event.shiftKey || event.altKey) return
+      const primary = detectPlatform() === 'mac' ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey
+      if (!primary) return
+      event.preventDefault()
+      setOpen(true)
+      document.querySelector<HTMLInputElement>('[data-find-bar] input')?.focus()
+    }
+    document.addEventListener('keydown', onKeyDown)
+    return () => document.removeEventListener('keydown', onKeyDown)
+  }, [])
+
+  return <FindInPageModal open={open} onClose={() => setOpen(false)} />
 }
 
 function spanContentKey(span: TraceSpan | null, scanCursor?: string): string | undefined {

@@ -3,6 +3,7 @@ import { act, fireEvent, render, screen, within } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import '@testing-library/jest-dom'
 import { translate } from '@/i18n'
+import * as phone from '@/lib/phoneWorkspace'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { SlashCommandMenu, getSlashCommandOptionId } from './SlashCommandMenu'
 
@@ -36,6 +37,7 @@ describe('SlashCommandMenu', () => {
     )
 
     const options = screen.getAllByRole('option')
+    expect(screen.getByRole('listbox')).not.toHaveAttribute('data-phone-menu')
     expect(options[0]).toHaveAttribute('id', getSlashCommandOptionId('slash-menu', 0))
     expect(options[1]).toHaveAttribute('id', getSlashCommandOptionId('slash-menu', 1))
     expect(options[1]).toHaveAttribute('aria-selected', 'true')
@@ -46,6 +48,33 @@ describe('SlashCommandMenu', () => {
 
     fireEvent.click(options[1]!)
     expect(onSelect).toHaveBeenCalledWith('project-audit')
+  })
+
+  it('registers the slash listbox with the phone Back handler while mounted', () => {
+    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    const current = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    const menus: Array<string | undefined> = []
+    const changed = () => { menus.push(document.querySelector('[data-phone-menu]')?.id) }
+    window.addEventListener('phone-menu-change', changed)
+    try {
+      const { unmount } = render(
+        <SlashCommandMenu
+          id="phone-slash"
+          groups={{ system: [{ name: 'help', description: 'Help' }], skills: [], ordered: [] }}
+          selectedIndex={0}
+          itemRefs={{ current: [] }}
+          onSelect={vi.fn()}
+          onHighlight={vi.fn()}
+          showKeyboardHints={false}
+        />,
+      )
+      expect(screen.getByRole('listbox')).toHaveAttribute('data-phone-menu')
+      unmount()
+      expect(menus).toEqual(['phone-slash', undefined])
+    } finally {
+      window.removeEventListener('phone-menu-change', changed)
+      current.mockRestore()
+    }
   })
 })
 

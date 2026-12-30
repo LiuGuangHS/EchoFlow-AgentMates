@@ -1,16 +1,20 @@
-import { act, cleanup, renderHook } from '@testing-library/react'
+import { act, cleanup, render, renderHook, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError } from '@/api/client'
 import { endConnection } from '@/api/connectionLifetime'
 import { sessionsApi } from '@/api/sessions'
+import { ToastContainer } from '@/components/layout/Toast'
+import { t } from '@/i18n'
 import * as notifications from '@/lib/desktopNotifications'
 import { createDefaultSessionState, useChatStore } from '@/stores/chatStore'
 import { useSessionStore } from '@/stores/sessionStore'
+import { useUIStore } from '@/stores/uiStore'
 import type { SessionListItem } from '@/types/session'
 import {
   decisionIdentity, permissionDecision, type AttentionSnapshot, type SessionAttention,
 } from '../../../../src/shared/sessionAttentionSnapshot'
 import { changeReminder, quietInboxNotification, readReminderFile, REMINDER_STORAGE_KEY } from './inboxReminders'
+import { groupTaskInbox } from './taskInboxModel'
 import { useTaskInbox } from './useTaskInbox'
 
 const row: SessionListItem = {
@@ -44,6 +48,8 @@ beforeEach(() => {
 afterEach(() => {
   cleanup()
   vi.restoreAllMocks()
+  notifications.resetDesktopNotificationsForTests()
+  useUIStore.setState({ toasts: [] })
   localStorage.removeItem(REMINDER_STORAGE_KEY)
   useSessionStore.setState({ sessions: [] })
   useChatStore.setState({ sessions: {} })
@@ -106,6 +112,77 @@ describe('task inbox refresh and reminders', () => {
     expect(result.current.attention.rows).toEqual([])
   })
 
+  it('keeps an off-page approval on summary timeout, recovers, and drops confirmed removals', async () => {
+    const cold = { ...row, id: 'cold' }
+    const archived = { ...row, id: 'archived' }
+    vi.mocked(sessionsApi.getAttention).mockResolvedValue(snapshot([
+      { ...waiting, id: cold.id }, { ...waiting, id: archived.id },
+    ]))
+    const summaries = vi.spyOn(sessionsApi, 'getSummary').mockImplementation(async id => ({ ...row, id }))
+    const { result } = renderHook(() => useTaskInbox(true, sessions, running))
+    await flush()
+    expect(result.current.attention.rows).toEqual([cold, archived])
+    summaries.mockRejectedValueOnce(new Error('timeout'))
+    await flush(5_000)
+    expect(result.current.attention.ids).toEqual(new Set([cold.id, archived.id]))
+    expect(result.current.stale).toBe(true)
+    expect(result.current.complete).toBe(false)
+
+    await flush(5_000)
+    expect(result.current.stale).toBe(false)
+    expect(result.current.complete).toBe(true)
+    summaries.mockRejectedValueOnce(new ApiError(404, null)).mockResolvedValueOnce({ ...archived, archived: true })
+      .mockRejectedValue(new Error('timeout'))
+    await flush(10_000)
+    expect(result.current.attention.rows).toEqual([])
+    expect(result.current.items.size).toBe(sessions.length)
+    expect(useSessionStore.getState().sessions).toEqual(sessions)
+  })
+
+  it('keeps a running off-page task through completion and bounds cold lookups to recent results', async () => {
+    const cold = { ...row, id: 'cold' }
+    vi.mocked(sessionsApi.getAttention).mockResolvedValue(snapshot([
+      { id: cold.id, activityState: 'running', decisions: [], complete: true },
+    ]))
+    const summaries = vi.spyOn(sessionsApi, 'getSummary').mockImplementation(async id => ({ ...row, id }))
+    const { result } = renderHook(() => useTaskInbox(true, sessions, running))
+    await flush()
+    expect(result.current.items.get(cold.id)?.execution).toBe('running')
+    const completed = (id: string, completedAt: number): SessionAttention =>
+      ({ id, activityState: 'completed', completedAt, decisions: [], complete: true })
+    const now = Date.now()
+    const recent = Array.from({ length: 100 }, (_, i) => completed('recent-' + i, now + i))
+    vi.mocked(sessionsApi.getAttention).mockResolvedValue(snapshot([completed(cold.id, now - 1), ...recent]))
+    summaries.mockClear()
+    await flush(5_000)
+    const groups = groupTaskInbox([...result.current.items.values()], Date.now())
+    const done = groups.find(group => group.id === 'completed')?.sessions ?? []
+    expect(done).toContainEqual(cold)
+    expect(done).toContainEqual({ ...row, id: 'recent-99' })
+    expect(summaries.mock.calls.length).toBeLessThanOrEqual(4)
+    summaries.mockClear()
+    await flush(5_000)
+    expect(summaries).not.toHaveBeenCalled()
+    vi.mocked(sessionsApi.getAttention).mockResolvedValue(snapshot([]))
+    await flush(5_000)
+    expect(result.current.items.size).toBe(sessions.length)
+  })
+
+  it('never borrows an off-page summary from another host on the same connection', async () => {
+    const cold = { ...row, id: 'cold' }
+    const remote = { ...waiting, id: cold.id }
+    vi.mocked(sessionsApi.getAttention).mockResolvedValue(snapshot([remote]))
+    const summaries = vi.spyOn(sessionsApi, 'getSummary').mockResolvedValue(cold)
+    const { result } = renderHook(() => useTaskInbox(true, sessions, running))
+    await flush()
+    expect(result.current.attention.rows).toEqual([cold])
+    vi.mocked(sessionsApi.getAttention).mockResolvedValue(snapshot([remote], 'another'))
+    summaries.mockRejectedValue(new Error('timeout'))
+    await flush(5_000)
+    expect(result.current.attention.rows).toEqual([])
+    expect(result.current.stale).toBe(true)
+  })
+
   it('retires local decisions as soon as a synchronized socket clears and does not count stale results', async () => {
     const { result } = renderHook(() => useTaskInbox(true, sessions, running))
     await flush()
@@ -124,6 +201,56 @@ describe('task inbox refresh and reminders', () => {
     await flush()
     expect(result.current.stale).toBe(false)
     expect(result.current.complete).toBe(true)
+  })
+
+  it('shows an idle reminder once in the app when native notifications are off and the inbox is closed', async () => {
+    vi.mocked(notifications.notifyDesktop).mockRestore()
+    const send = vi.fn(() => true)
+    notifications.setNativeNotificationSenderForTests(send)
+    vi.mocked(sessionsApi.getAttention).mockResolvedValue(snapshot([]))
+    render(<ToastContainer />)
+    const hook = renderHook(visible => useTaskInbox(visible, sessions, running), { initialProps: true })
+    await flush()
+    const item = hook.result.current.items.get(row.id)!
+    expect(item.execution).toBe('idle')
+    act(() => expect(hook.result.current.remind?.(item, Date.now() + 1_000)).toBe(true))
+    hook.rerender(false)
+    renderHook(() => useTaskInbox(false, sessions, running))
+    await flush(999)
+    expect(screen.queryByRole('status')).toBeNull()
+    await flush(1)
+    expect(readReminderFile()?.reminders).toEqual([])
+    expect(screen.getByRole('status').textContent).toContain(t('inbox.reminder'))
+    expect(screen.getByRole('status').textContent).toContain(row.title)
+    await flush(10_000)
+    expect(screen.getAllByRole('status')).toHaveLength(1)
+    expect(send).not.toHaveBeenCalled()
+  })
+
+  it.each(['host', 'local'])('keeps the same failure snoozed but wakes for a new %s failure', async source => {
+    const failed: SessionAttention = { id: row.id, activityState: 'failed', startedAt: 50, decisions: [], complete: true }
+    vi.mocked(sessionsApi.getAttention).mockResolvedValue(snapshot([failed]))
+    useChatStore.setState({ sessions: { [row.id]: createDefaultSessionState() } })
+    const { result } = renderHook(() => useTaskInbox(true, sessions, running))
+    await flush()
+    const fail = () => useChatStore.getState().handleServerMessage(row.id, { type: 'error', code: 'CLI_ERROR', message: 'failed' })
+    act(fail)
+    const item = result.current.items.get(row.id)!
+    expect(item.execution).toBe('failed')
+    act(() => expect(result.current.remind?.(item, Date.now() + 60_000)).toBe(true))
+    if (source === 'host') act(() => useChatStore.getState().disconnectSession(row.id))
+    await flush(5_000)
+    expect(result.current.items.get(row.id)?.reminder).toBeDefined()
+    expect(notifications.notifyDesktop).not.toHaveBeenCalled()
+    if (source === 'local') {
+      act(fail)
+    } else {
+      vi.mocked(sessionsApi.getAttention).mockResolvedValue(snapshot([{ ...failed, startedAt: 100 }]))
+      await flush(5_000)
+    }
+    expect(readReminderFile()?.reminders).toEqual([])
+    await flush(5_000)
+    expect(notifications.notifyDesktop).toHaveBeenCalledOnce()
   })
 
   it('restores a snooze when the list is closed, ignores completion and fires exactly once at expiry', async () => {

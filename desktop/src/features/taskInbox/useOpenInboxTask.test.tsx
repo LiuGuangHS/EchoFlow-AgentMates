@@ -37,7 +37,7 @@ beforeEach(() => {
   useChatStore.setState({ connectToSession: connect, sessions: {} })
   useTabStore.setState({ activeTabId: null, tabs: [] })
   useSessionStore.setState({ sessions: [session], historicalSessionIds: new Set() })
-  useTrajectoryViewStore.setState({ nav: null, modes: {} })
+  useTrajectoryViewStore.setState({ nav: null, modes: {}, opened: {} })
   useTeamPlanStore.setState({ bySession: {}, reviewTarget: undefined })
   vi.spyOn(useUIStore.getState(), 'addToast').mockImplementation(() => {})
 })
@@ -55,6 +55,7 @@ afterEach(() => {
 describe('open an inbox task', () => {
   it('waits for reconnect synchronization before revealing the synthetic card in a cold chat', async () => {
     const { result } = renderHook(() => useOpenInboxTask())
+    useTrajectoryViewStore.getState().setMode(id, 'trajectory')
     useSessionStore.setState({ sessions: [] })
     const getSummary = vi.spyOn(sessionsApi, 'getSummary').mockResolvedValue(session)
     await act(async () => result.current(target, permission))
@@ -63,7 +64,9 @@ describe('open an inbox task', () => {
     expect(connect).toHaveBeenCalledExactlyOnceWith(id)
     useChatStore.setState({ sessions: { [id]: { ...syncedCard(), awaitingReconnectSync: true } } })
     expect(useTrajectoryViewStore.getState().nav).toBeNull()
+    expect(useTrajectoryViewStore.getState().modes[id]).toBe('trajectory')
     useChatStore.setState({ sessions: { [id]: syncedCard() } })
+    expect(useTrajectoryViewStore.getState().modes[id]).toBe('chat')
     expect(useTrajectoryViewStore.getState().nav).toMatchObject({
       to: 'chat', sessionId: id, target: { permission: { requestId: 'r', requestInstanceId: 'instance' } },
     })
@@ -91,6 +94,7 @@ describe('open an inbox task', () => {
 
   it.each(['instance', 'archive', 'tab', 'timeout', 'host'] as const)('cancels a pending jump after %s changes', async reason => {
     vi.useFakeTimers()
+    useTrajectoryViewStore.getState().setMode(id, 'trajectory')
     const { result } = renderHook(() => useOpenInboxTask())
     await act(async () => result.current(target, permission))
     act(() => {
@@ -102,6 +106,7 @@ describe('open an inbox task', () => {
     })
     useChatStore.setState({ sessions: { [id]: syncedCard() } })
     expect(useTrajectoryViewStore.getState().nav).toBeNull()
+    expect(useTrajectoryViewStore.getState().modes[id]).toBe('trajectory')
   })
 
   it('blocks a stale summary that returns after another host takes over', async () => {

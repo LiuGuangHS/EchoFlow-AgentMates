@@ -4,12 +4,57 @@ import { legacyEnvName } from '../../../../src/shared/brandCompatibility'
 import {
   API_KEY_JSON_PLACEHOLDER,
   maskSettingsJsonSecrets,
+  providerSettingsChanges,
   providerSettingsEnvChanges,
   restoreSettingsJsonSecrets,
   stripProviderSettingsJsonEnv,
 } from '../providerSettingsJson'
 
 describe('provider settings JSON helpers', () => {
+  it('only removes omitted shared environment keys for an explicit full preview', () => {
+    const original = { env: { KEEP: 'keep', REMOVE: 'old', PRESET: 'preset', ANTHROPIC_API_KEY: 'fixture' } }
+    const edited = { env: { KEEP: 'keep' } }
+    expect(providerSettingsChanges(original, edited, ['PRESET'])).toEqual([])
+    expect(providerSettingsChanges(original, edited, ['PRESET'], true)).toEqual([
+      { env: true, key: 'REMOVE', previous: 'old', remove: true },
+    ])
+  })
+
+  it('leaves a future environment value alone when a JSON preview round-trips it', () => {
+    const original = { env: { EXTRA: { values: ['newer', 'format'] }, CUSTOM: 'before' } }
+    const edited = JSON.parse(JSON.stringify(original))
+    edited.env.CUSTOM = 'after'
+    expect(providerSettingsChanges(original, edited, [], true)).toEqual([
+      { env: true, key: 'CUSTOM', previous: 'before', value: 'after' },
+    ])
+  })
+
+  it('omits absent and generated fields from fragment changes and retains an explicit null', () => {
+    const changed = providerSettingsChanges({ a: true, b: false }, {
+      a: undefined, b: null, env: {
+        CUSTOM_ENV: 'saved', ECHOFLOW_IMAGE_API_KEY: 'fixture', AGENTMATES_IMAGE_PROVIDER_ID: 'other',
+        CLAUDE_CODE_ATTRIBUTION_HEADER: '1', DEEPSEEK_OAUTH_FILE: 'other-path',
+      },
+    }, [])
+    expect(changed).toEqual([
+      { key: 'b', previous: false, value: null },
+      { key: 'CUSTOM_ENV', value: 'saved', env: true },
+    ])
+  })
+
+  it('keeps previous shared values for explicit edits and ignores omitted fields and preview defaults', () => {
+    const original = { untouched: true, theme: 'dark', env: { OMITTED: 'keep', CUSTOM: 'before' } }
+    const edited = {
+      theme: 'light', model: 'preview', modelContext: {}, requestCompatibility: {}, schemaVersion: 1,
+      skipWebFetchPreflight: true,
+      env: { CUSTOM: '', PRESET_ONLY: 'preset', CLAUDE_CODE_PROVIDER_CLIENT_IDENTITY: 'derived' },
+    }
+    expect(providerSettingsChanges(original, edited, ['preset_only'])).toEqual([
+      { key: 'theme', previous: 'dark', value: 'light' },
+      { env: true, key: 'CUSTOM', previous: 'before', value: '' },
+    ])
+  })
+
   it('excludes derived account and image fields across brand prefixes while keeping custom settings', () => {
     const env = {
       CUSTOM_ENV: 'keep', CLAUDE_CODE_ATTRIBUTION_HEADER: '1', CLAUDE_CODE_MODEL_MAX_OUTPUT_TOKENS: '{}',

@@ -22,8 +22,9 @@ import { canUninstallMarketSkill, marketKeyOf, marketOwnerOf, marketSecurityStat
 import { InstalledSkillsButton } from './MarketHome'
 import { CapabilityPanel, useSkillInsights } from './CapabilityPanel'
 import { ChangelogPanel } from './ChangelogPanel'
+import { InstallStateBadge } from './InstallStateBadge'
 import { resolveCategory, skillSummary, useMarketLocale, visibleTags } from './catalogLocale'
-import { formatCount, formatIsoDate, safeUrl } from './marketFormat'
+import { formatCount, formatIsoDate, installedMarketVersion, safeUrl } from './marketFormat'
 import { SecurityBadge } from './SecurityBadge'
 import { SecurityReportPanel } from './SecurityReportPanel'
 import { EXTENSION_PAGE_COLUMN } from './pageLayout'
@@ -51,6 +52,9 @@ export function MarketSkillDetail({
   const detail = useMarketStore((s) => s.detail)
   const card = useMarketStore((s) => detail && s.items.find(item => sameMarketRelease(item, detail)))
   const owner = marketOwnerOf(detail)
+  const installedVersion = detail && detail.id === selectedId && (!selectedOwner || owner === selectedOwner)
+    ? installedMarketVersion(detail)
+    : undefined
   const categories = useMarketStore((s) => s.categories)
   const isDetailLoading = useMarketStore((s) => s.isDetailLoading)
   const detailError = useMarketStore((s) => s.detailError)
@@ -86,7 +90,16 @@ export function MarketSkillDetail({
       { label: t('market.filter.source'), value: t(`market.source.${detail.source}`) },
     ]
     if (categoryName) items.push({ label: t('market.detail.category'), value: categoryName })
-    if (detail.version) items.push({ label: t('market.detail.version'), value: `v${detail.version}` })
+    if (detail.version) {
+      const label = installedVersion === undefined ? t('market.detail.version') : t('market.detail.marketVersion')
+      items.push({ label, value: `v${detail.version}` })
+    }
+    if (installedVersion !== undefined) {
+      items.push({
+        label: t('market.detail.installedVersion'),
+        value: installedVersion ? `v${installedVersion}` : t('market.detail.unknownVersion'),
+      })
+    }
     if (detail.license) items.push({ label: t('market.detail.license'), value: detail.license })
     items.push({ label: t('market.detail.updated'), value: updated || '—' })
     if (detail.requiresApiKey) {
@@ -96,7 +109,7 @@ export function MarketSkillDetail({
       })
     }
     return items
-  }, [detail, t, author, owner, categoryName, updated])
+  }, [detail, t, author, owner, categoryName, updated, installedVersion])
 
   if (!selectedId) return null
 
@@ -189,6 +202,9 @@ export function MarketSkillDetail({
   const chips = (
     <>
       <SecurityBadge status={securityStatus} />
+      {installedVersion !== undefined && (
+        <InstallStateBadge state="installed" installedVersion={installedVersion} className="max-w-full" />
+      )}
       {detail.featured && (
         <Badge tone="info" size="md" pill={false} data-testid="market-detail-featured">
           {t('market.featured')}

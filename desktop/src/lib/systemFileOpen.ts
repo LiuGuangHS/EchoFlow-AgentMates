@@ -26,7 +26,7 @@ export function reportOpenFailure(path: string): void {
 }
 
 /** Only a foreground conversation owns a visible file surface. */
-function isForegroundSession(sessionId: string) {
+export function isForegroundSession(sessionId: string) {
   const { activeTabId, tabs } = useTabStore.getState()
   return activeTabId === sessionId && tabs.some(tab => tab.sessionId === sessionId && tab.type === 'session')
 }
@@ -63,15 +63,18 @@ export function phoneFileTarget(sessionId: string, path: string, workDir?: strin
   const relPath = relative.split('/').filter(part => part && part !== '.').join('/')
   if (!isPhoneWorkspaceFile(sessionId, relPath)) return null
   const openNative = () => phone.openFile(sessionId, relPath)
-  const open = () => {
-    if (!phone.connected) return reportOpenFailure(relPath)
-    const textCandidate = isEditorOpenableFile(relPath) && !isWorkspaceDocumentFile(relPath) &&
-      describeFileType(relPath).categoryKey !== 'openWith.fileType.image'
-    if (textCandidate && isForegroundSession(sessionId) &&
+  const open = (source: 'tree' | 'link') => {
+    if (!phone.connected || phone !== getPhoneWorkspace()) return reportOpenFailure(relPath)
+    // Only the workspace tree has an inline raster preview. Chat images open in the native reader.
+    const image = describeFileType(relPath).categoryKey === 'openWith.fileType.image' || /\.apng$/i.test(relPath)
+    const previewable = image
+      ? source === 'tree' && /\.(?:avif|gif|jpe?g|png|webp)$/i.test(relPath)
+      : isEditorOpenableFile(relPath) && !isWorkspaceDocumentFile(relPath)
+    if (previewable && isForegroundSession(sessionId) &&
       workspaceOpen.file(sessionId, relPath, { preview: true, ...reveal })) return
     openNative()
   }
-  return { relPath, open, openNative }
+  return { relPath, open: () => open('link'), openFromTree: () => open('tree'), openNative }
 }
 
 /** Workspace listings already carry literal paths, just like parsed chat references. */

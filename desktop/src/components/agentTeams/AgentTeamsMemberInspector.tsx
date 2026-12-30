@@ -1,5 +1,6 @@
-import { useId, useLayoutEffect, useMemo, useState } from 'react'
+import { useId, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject } from 'react'
 import { ArrowLeft, ArrowRight, ChevronLeft, ChevronRight } from 'lucide-react'
+import { useShallow } from 'zustand/react/shallow'
 
 import { MarkdownRenderer } from '@/components/markdown/MarkdownRenderer'
 import { AgentTeamsHandoff, useTeamHandoffs, type OpenHandoffTask } from '@/components/agentTeams/AgentTeamsHandoff'
@@ -12,14 +13,14 @@ import {
   getMemberWorkState,
   getWorkbenchTaskInfo,
   inferTaskOwner,
+  isStalledState,
   memberHitContextLimit,
   memberWaitingDependency,
   parseCommunicationMessage,
   resolveMemberModel,
   sameWorkbenchRun,
-  stalledTaskOwnerState,
+  taskOwnerDisplayState,
   type MemberWorkState,
-  type StalledTaskOwnerState,
   type WorkbenchTaskInfo,
   type WorkbenchTaskState,
 } from '@/components/agentTeams/agentTeamsModel'
@@ -32,6 +33,8 @@ import { IconButton } from '@/components/ui/IconButton'
 import { useTranslation, type TranslationKey } from '@/i18n'
 import { getPhoneWorkspace } from '@/lib/phoneWorkspace'
 import { isTouchH5Document } from '@/lib/touchH5'
+import { getActionablePermission, useChatStore, type PerSessionState } from '@/stores/chatStore'
+import { canControlTeamPlan, useTeamPlanStore, type TeamPlanEntry } from '@/stores/teamPlanStore'
 import type {
   TeamMember,
   TeamMemberAutoRetry,
@@ -45,8 +48,11 @@ export type AgentTeamsMemberInspectorProps = {
   selectedIndex: number
   snapshot: TeamWorkbenchSnapshot
   member: TeamMember
+  positions?: Map<string, TranscriptPosition>
+  viewingLatest?: boolean
   isLead: boolean
   leadIsStreaming: boolean
+  readOnly?: boolean
   /**
    * The live clock, for the time left until an automatic retry. Omitted while
    * replaying, where a countdown from the present would describe nothing.
@@ -195,12 +201,6 @@ function taskGroup(state: WorkbenchTaskState): TaskGroup {
   return 'upcoming'
 }
 
-function stalledTone(state: StalledTaskOwnerState): Tone {
-  if (state === 'error') return 'danger'
-  if (state === 'retrying') return 'warning'
-  return 'neutral'
-}
-
 function taskTone(state: WorkbenchTaskState): Tone {
   if (state === 'running') return 'info'
   if (state === 'completed') return 'success'
@@ -218,8 +218,6 @@ function memberStateLabel(state: MemberWorkState, member: TeamMember, t: Transla
 }
 
 function memberTone(state: MemberWorkState): Tone {
-  if (state === 'working') return 'info'
-  if (state === 'restarting') return 'info'
   if (state === 'error') return 'danger'
   if (state === 'retrying') return 'warning'
   if (state === 'exited' || state === 'stopped') return 'neutral'
@@ -227,9 +225,9 @@ function memberTone(state: MemberWorkState): Tone {
 }
 
 /** Container and foreground pairs, the same ones `Badge` uses for these tones. */
-function recoveryNoticeClasses(state: MemberWorkState): string {
-  if (state === 'error') return 'bg-[var(--color-error-container)] text-[var(--color-on-error-container)]'
-  if (state === 'retrying') return 'bg-[var(--color-warning-container)] text-[var(--color-on-warning-container)]'
+function recoveryNoticeClasses(tone: Tone): string {
+  if (tone === 'danger') return 'bg-[var(--color-error-container)] text-[var(--color-on-error-container)]'
+  if (tone === 'warning') return 'bg-[var(--color-warning-container)] text-[var(--color-on-warning-container)]'
   return 'bg-[var(--color-surface-container)] text-[var(--color-text-secondary)]'
 }
 
@@ -238,6 +236,72 @@ function retryCountdown(autoRetry: TeamMemberAutoRetry, now: number, t: Translat
   if (seconds <= 0) return t('agentTeams.member.retryNow')
   if (seconds < 60) return t('agentTeams.member.retryInSeconds', { n: seconds })
   return t('agentTeams.member.retryInMinutes', { n: Math.round(seconds / 60) })
+}
+
+type MemberGuidance = { label?: string; tone?: Tone; hint?: string }
+
+function memberGuidance(
+  entry: TeamPlanEntry | undefined,
+  leader: PerSessionState | undefined,
+  frame: TeamWorkbenchSnapshot,
+  member: TeamMember,
+  state: MemberWorkState,
+  now: number | undefined,
+  t: TranslationFn,
+): MemberGuidance {
+  if (entry?.loading || entry?.busy || entry?.error || entry?.conflict) return {}
+  if (entry?.plan) {
+    const { plan, control } = entry
+    const { team } = frame
+    if (!control || plan.state !== 'running' || plan.sessionId !== team.leadSessionId ||
+        !team.incarnationId || plan.incarnationId !== team.incarnationId || plan.teamName !== team.name ||
+        control.state === 'pausing' || control.state === 'resuming' || !member.sessionId) return {}
+    // The same version and timestamp can be reused after a roster change.
+    if (entry.controlFrame?.deref() !== frame) return {}
+
+    // An incremental launch can retain a member from the parent plan.
+    const [row, duplicate] = control.members.filter(item => item.sessionId === member.sessionId)
+    if (!row || duplicate || row.name !== member.name) return {}
+    if (row.state === 'waiting_approval') {
+      if (!row.requestIds.length || row.selectable) return {}
+      // A restored roster can retain resolved IDs. Only the leader owns the
+      // live requests, including questions that need an answer first.
+      let hint: string | undefined
+      for (const id of row.requestIds) {
+        if (typeof id !== 'string' || !id.trim() || id.startsWith('runtime:')) continue
+        const request = getActionablePermission(leader, id)
+        if (!request || request.agentId !== member.agentId ||
+            control.members.some(other => other !== row && other.requestIds.includes(id))) continue
+        if (request.toolName === 'AskUserQuestion') {
+          return { label: t('delegation.blocked'), tone: 'warning', hint: t('agentTeams.member.planQuestionHint') }
+        }
+        hint = t('agentTeams.member.planApprovalHint')
+      }
+      return { label: t('permission.awaitingApproval'), tone: 'warning', hint }
+    }
+    if (row.requestIds.length) return {}
+    if (row.state === 'paused' || row.state === 'start_failed') {
+      if (state !== 'stopped') return {}
+      const failed = row.state === 'start_failed'
+      const hint = canControlTeamPlan(team.name, 'resume') ? 'agentTeams.member.planResumeHint' : 'settings.agents.readOnly'
+      return {
+        label: t(failed ? 'delegation.state.failed' : 'delegation.paused'),
+        tone: failed ? 'danger' : 'neutral',
+        hint: row.selectable ? t(hint) : undefined,
+      }
+    }
+    if (row.state === 'unknown' || row.state === 'resuming' || row.state === 'completed' ||
+        (state === 'stopped' && row.state !== 'stopped')) return {}
+  }
+
+  // A scheduled retry still runs when this client can only read the member.
+  if (state === 'retrying' && member.autoRetry && now !== undefined) {
+    return { hint: retryCountdown(member.autoRetry, now, t) }
+  }
+  if (state !== 'stopped' && state !== 'error') return {}
+  if (getPhoneWorkspace()) return { hint: t('settings.agents.readOnly') }
+  if (memberHitContextLimit(member)) return { hint: t('agentTeams.member.contextLimitHint') }
+  return { hint: t(state === 'stopped' ? 'agentTeams.member.stoppedHint' : 'agentTeams.member.errorHint') }
 }
 
 function leadStatusLabel(snapshot: TeamWorkbenchSnapshot, t: TranslationFn): string {
@@ -322,24 +386,30 @@ export function AgentTeamsMemberInspector(props: AgentTeamsMemberInspectorProps)
   const { member, snapshot: { team } } = props
   const scope = JSON.stringify([
     team.leadSessionId, team.name, team.incarnationId ?? team.createdAt,
-    props.now !== undefined,
+    props.viewingLatest ?? (props.now !== undefined),
   ])
   // Switching members keeps a bookmark. Entering or leaving replay starts
   // another reading session, even when the selected frame is still the latest.
-  const reader = useMemo(() => ({ scope, positions: new Map<string, TranscriptPosition>() }), [scope])
+  const reader = useMemo(() => ({
+    scope, positions: props.positions ?? new Map<string, TranscriptPosition>(),
+  }), [scope, props.positions])
   const readerKey = JSON.stringify([reader.scope, member.agentId, member.sessionId])
-  return <MemberReader key={readerKey} {...props} readerKey={readerKey} positions={reader.positions} />
+  const restoreFocus = useRef(false)
+  return <MemberReader key={readerKey} {...props} readerKey={readerKey} positions={reader.positions} restoreFocus={restoreFocus} />
 }
 
 function MemberReader({
   readerKey,
   positions,
+  restoreFocus,
   snapshots,
   selectedIndex,
   snapshot,
   member,
   isLead,
   leadIsStreaming,
+  viewingLatest,
+  readOnly,
   now,
   onBack,
   onClose,
@@ -349,9 +419,19 @@ function MemberReader({
 }: AgentTeamsMemberInspectorProps & {
   readerKey: string
   positions: Map<string, TranscriptPosition>
+  restoreFocus: MutableRefObject<boolean>
 }) {
   const t = useTranslation()
   const headingId = useId()
+  const panel = useRef<HTMLElement>(null)
+  const back = useRef<HTMLButtonElement>(null)
+  // A roster refresh can replace the focused execution. Restore navigation
+  // only if the old panel held focus and nothing else has taken it.
+  useLayoutEffect(() => {
+    const element = panel.current
+    if (restoreFocus.current && document.activeElement === document.body) back.current?.focus({ preventScroll: true })
+    return () => { restoreFocus.current = Boolean(element?.contains(document.activeElement)) }
+  }, [restoreFocus])
   const touchH5 = isTouchH5Document()
   const name = memberName(member, snapshot)
   const memberIndex = Math.max(0, snapshot.team.members.findIndex(candidate => (
@@ -418,6 +498,23 @@ function MemberReader({
   }, [anchor, find, limit, positions, readerKey, scrollRootRef])
   const completedTasks = taskHistory.filter(entry => entry.state === 'completed').length
   const waitingDependency = memberWaitingDependency(taskHistory)
+  // A reconstructed roster retains departed workers for transcript access.
+  const latest = snapshots.at(-1) ?? snapshot
+  const [current, duplicate] = latest.team.members.filter(row =>
+    row.agentId === member.agentId || (member.sessionId && row.sessionId === member.sessionId))
+  const live = !isLead && !readOnly && viewingLatest !== false && selectedIndex === Math.max(0, snapshots.length - 1) &&
+    !latest.native && !latest.deletedAt && sameWorkbenchRun(snapshot.team, latest.team) && current && !duplicate &&
+    current.agentId === member.agentId && current.sessionId === member.sessionId &&
+    current.status !== 'completed' && current.activity !== 'exited' && current.activity !== 'unknown' &&
+    current.activity !== 'restarting'
+  const lead = live ? latest.team.leadSessionId : undefined
+  const entry = useTeamPlanStore(store => lead ? store.bySession[lead] : undefined)
+  const guidance = useChatStore(useShallow((store): MemberGuidance => live
+    ? memberGuidance(entry, lead ? store.sessions[lead] : undefined, latest, member, workState, now, t)
+    : {}))
+  const failedExit = member.status === 'error' && member.activity === 'exited'
+  const tone = failedExit ? 'danger' : guidance.tone ?? memberTone(workState)
+  const recoveryHint = guidance.hint
   const currentStatusLabel = isLead
     ? leadStatusLabel(snapshot, t)
     : workState === 'working' && runningTask
@@ -431,28 +528,14 @@ function MemberReader({
             : (workState === 'stopped' || workState === 'error' || workState === 'retrying') && runningTask
               ? t('agentTeams.member.stalledOnTask', { state: memberStateLabel(workState, member, t), task: runningTask.id })
               : memberStateLabel(workState, member, t)
-  // Stopped, retrying and failed members all come back on their own or through
-  // a message; say why they paused and what brings them back.
   const awaitsRecovery = !isLead && (
     workState === 'stopped' || workState === 'retrying' || workState === 'error'
   )
-  const failureReason = awaitsRecovery ? member.lastError : undefined
-  // A scheduled retry still runs when this client can only read the member.
-  let recoveryHint: string | undefined
-  if (awaitsRecovery) {
-    if (workState === 'retrying') {
-      if (member.autoRetry && now !== undefined) recoveryHint = retryCountdown(member.autoRetry, now, t)
-    } else if (getPhoneWorkspace()) {
-      recoveryHint = t('settings.agents.readOnly')
-    } else if (memberHitContextLimit(member)) {
-      recoveryHint = t('agentTeams.member.contextLimitHint')
-    } else {
-      recoveryHint = t(workState === 'stopped' ? 'agentTeams.member.stoppedHint' : 'agentTeams.member.errorHint')
-    }
-  }
+  const failureReason = awaitsRecovery || failedExit ? member.lastError : undefined
 
   return (
     <section
+      ref={panel}
       data-testid="agent-teams-member-inspector"
       data-member-id={member.agentId}
       aria-labelledby={headingId}
@@ -461,6 +544,7 @@ function MemberReader({
       <header className="shrink-0 border-b border-[var(--color-border)] px-3.5 py-3">
         <div className="flex items-center justify-between gap-2">
           <Button
+            ref={back}
             variant="secondary"
             size="sm"
             className={touchH5 ? 'min-h-11 min-w-11' : undefined}
@@ -509,8 +593,10 @@ function MemberReader({
               {t('agentTeams.inspector.current')}
             </dt>
             <dd className="mt-0.5 flex min-w-0 items-center gap-1.5 font-semibold">
-              <StatusDot tone={memberTone(workState)} pulse={workState === 'working'} />
-              <span className="truncate">{currentStatusLabel}</span>
+              <StatusDot tone={tone} pulse={workState === 'working' && !guidance.label} />
+              <span className="truncate">
+                {failedExit ? `${t('agentTeams.member.error')} · ${t('agentTeams.member.exited')}` : guidance.label ?? currentStatusLabel}
+              </span>
             </dd>
           </div>
           <div>
@@ -555,7 +641,7 @@ function MemberReader({
           <div
             data-testid="agent-teams-member-recovery"
             data-member-state={workState}
-            className={`mt-3 min-w-0 rounded-[var(--radius-md)] px-2.5 py-2 text-[11px] leading-[1.45] ${recoveryNoticeClasses(workState)}`}
+            className={`mt-3 min-w-0 rounded-[var(--radius-md)] px-2.5 py-2 text-[11px] leading-[1.45] ${recoveryNoticeClasses(tone)}`}
           >
             {failureReason ? (
               <p className="flex min-w-0 items-baseline gap-1.5">
@@ -615,7 +701,13 @@ function MemberReader({
                       {entries.map(entry => {
                         const handoff = handoffs.get(entry.task.id)
                         const expanded = expandedTask === entry.task.id
-                        const stalled = stalledTaskOwnerState(entry.task, snapshot)
+                        const ownerState = taskOwnerDisplayState(entry.task, snapshot)
+                        const ended = entry.state === 'running' && workState === 'exited'
+                        const statusLabel = ownerState
+                          ? memberStateLabel(ownerState, member, t)
+                          : ended
+                            ? t(snapshot.deletedAt ? 'agentTeams.read.archived' : 'agentTeams.member.exited')
+                            : t(`agentTeams.task.${entry.state}` as TranslationKey)
                         const aside = entry.state === 'blocked'
                           ? `${t('agentTeams.task.dependsOn')} ${entry.dependencyIds.map(id => `#${id}`).join(' ')}`
                           : formatTaskSpan(entry)
@@ -624,7 +716,7 @@ function MemberReader({
                             key={entry.task.id}
                             data-testid={`agent-teams-member-task-${entry.task.id}`}
                             data-task-state={entry.state}
-                            data-task-stalled={stalled}
+                            data-task-stalled={isStalledState(ownerState) ? ownerState : undefined}
                             className="@container min-w-0 border-b border-[var(--color-border)] py-1.5 last:border-b-0"
                           >
                             <div className="grid min-w-0 grid-cols-[26px_minmax(0,1fr)_auto_82px_auto] items-center gap-x-2 @max-[330px]:grid-cols-[26px_minmax(0,1fr)_auto_auto]">
@@ -636,13 +728,11 @@ function MemberReader({
                               </span>
                               <Badge
                                 data-testid={`agent-teams-member-task-${entry.task.id}-state`}
-                                tone={stalled ? stalledTone(stalled) : taskTone(entry.state)}
+                                tone={ownerState ? memberTone(ownerState) : ended ? 'neutral' : taskTone(entry.state)}
                                 size="xs"
                                 bordered
                               >
-                                {stalled
-                                  ? memberStateLabel(stalled, member, t)
-                                  : t(`agentTeams.task.${entry.state}` as TranslationKey)}
+                                {statusLabel}
                               </Badge>
                               <time
                                 dateTime={entry.startedAt === null ? undefined : new Date(entry.startedAt).toISOString()}
@@ -748,7 +838,7 @@ function MemberReader({
       </div>
 
       <footer className="shrink-0 border-t border-[var(--color-border)] bg-[var(--color-surface)] px-3.5 py-3">
-        <Button variant="primary" size="base" block onClick={onOpenExecution}>
+        <Button variant="primary" size="base" block className={touchH5 ? 'min-h-11' : undefined} onClick={onOpenExecution}>
           {t('agentTeams.openExecution', { name })}
         </Button>
       </footer>

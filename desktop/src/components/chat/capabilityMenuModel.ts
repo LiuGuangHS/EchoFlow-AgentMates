@@ -129,6 +129,7 @@ export type CapabilityMenuInput = {
   agents: AgentDefinition[]
   connectors: ConnectorDto[]
   readOnlyCatalog?: boolean
+  readOnlyAgents?: boolean
   photoPicker?: boolean
   workflows: WorkflowDefinition[]
   agentTeam: { enabled: boolean, armed: boolean, disabledReason?: string }
@@ -335,6 +336,7 @@ function buildAgentProfileItem(
 
 export function buildCapabilitySections(input: CapabilityMenuInput): CapabilityMenuSection[] {
   const { t } = input
+  const readOnlyAgents = input.readOnlyAgents ?? input.readOnlyCatalog
 
   const connectorChildren = buildConnectorChildren(input)
   const skills: CapabilityMenuItem = {
@@ -407,7 +409,7 @@ export function buildCapabilitySections(input: CapabilityMenuInput): CapabilityM
     }))
   agentChildren.push({
     key: 'agents:manage',
-    label: t(input.readOnlyCatalog ? 'chat.capabilities.viewAgents' : 'chat.capabilities.manageAgents'),
+    label: t(readOnlyAgents ? 'chat.capabilities.viewAgents' : 'chat.capabilities.manageAgents'),
     icon: { kind: 'lucide', icon: Settings2 },
     action: { type: 'settings', tab: 'agents' },
   })

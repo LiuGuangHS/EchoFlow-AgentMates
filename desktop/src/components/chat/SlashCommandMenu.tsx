@@ -24,15 +24,17 @@ import {
 } from 'lucide-react'
 import { useTranslation } from '@/i18n'
 import { useRoomAbove } from '@/hooks/useRoomAbove'
+import { usePhoneMenuBack } from '@/components/mobile/mobileNavigation'
 import type { SlashCommandGroups } from './composerUtils'
 import type { ComposerReferenceCandidate } from '@/types/composerReference'
 import { safeMentionIcon } from '@/lib/composerMentions'
 import { publicAssetPath } from '@/lib/publicAsset'
+import { isTouchH5Document } from '@/lib/touchH5'
 import { referenceFallbackIcon, skillSourceLabelKey } from './referencePresentation'
 import { COMPOSER_KBD, COMPOSER_MENU_SECTION } from './composerMenuStyles'
 
 /** One menu row: icon, then the name over its description (the 「素」 menu item). */
-const ROW = 'flex min-h-8 w-full cursor-default items-center gap-2.5 rounded-[var(--radius-sm)] px-2 py-1.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]'
+const ROW = 'flex w-full cursor-default items-center gap-2.5 rounded-[var(--radius-sm)] px-2 py-1.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]'
 
 const SYSTEM_SLASH_COMMAND_ICONS: Record<string, LucideIcon> = {
   agent: Bot,
@@ -100,6 +102,9 @@ export const SlashCommandMenu = forwardRef<HTMLDivElement, SlashCommandMenuProps
     ref,
   ) {
     const t = useTranslation()
+    const phoneMenu = usePhoneMenuBack(true)
+    const touch = isTouchH5Document()
+    const rowClass = `${ROW} ${touch ? 'min-h-11' : 'min-h-8'}`
     const [roomRef, room, side] = useRoomAbove<HTMLDivElement>({ allowBelow })
     const setMenuRef = useCallback((node: HTMLDivElement | null) => {
       roomRef(node)
@@ -122,7 +127,7 @@ export const SlashCommandMenu = forwardRef<HTMLDivElement, SlashCommandMenuProps
           ref={(element) => { itemRefs.current[index] = element }}
           onClick={() => onSelect(command.name)}
           onMouseEnter={() => onHighlight(index)}
-          className={`${ROW} ${
+          className={`${rowClass} ${
             index === selectedIndex
               ? 'bg-[var(--color-surface-hover)]'
               : 'hover:bg-[var(--color-surface-hover)]'
@@ -163,6 +168,7 @@ export const SlashCommandMenu = forwardRef<HTMLDivElement, SlashCommandMenuProps
         <div
           id={id}
           role="listbox"
+          data-phone-menu={phoneMenu}
           aria-label={t('chat.slashCommands')}
           className="min-h-0 max-h-[min(360px,45vh)] overflow-y-auto p-1"
         >
@@ -189,7 +195,7 @@ export const SlashCommandMenu = forwardRef<HTMLDivElement, SlashCommandMenuProps
                   title={[candidate?.displayName || command.name, command.argumentHint, command.description].filter(Boolean).join(' — ')}
                   ref={element => { itemRefs.current[index] = element }}
                   onClick={() => onSelect(command.name)} onMouseEnter={() => onHighlight(index)}
-                  className={`${ROW} ${index === selectedIndex ? 'bg-[var(--color-surface-hover)]' : 'hover:bg-[var(--color-surface-hover)]'}`}>
+                  className={`${rowClass} ${index === selectedIndex ? 'bg-[var(--color-surface-hover)]' : 'hover:bg-[var(--color-surface-hover)]'}`}>
                   {icon ? <img src={publicAssetPath(icon)} alt="" className="h-4 w-4 shrink-0 object-contain" /> : <Icon aria-hidden="true" className="h-4 w-4 shrink-0 text-[var(--color-text-tertiary)]" strokeWidth={1.75} />}
                   <span className="grid min-w-0 flex-1 gap-px">
                     <span id={`${id}-label-${index}`} className="truncate text-[13px] font-medium text-[var(--color-text-primary)]">{candidate?.displayName || command.name}</span>
@@ -202,7 +208,7 @@ export const SlashCommandMenu = forwardRef<HTMLDivElement, SlashCommandMenuProps
           ) : null)}
         </div>
         {!isSearching ? <div className="px-3 pb-2 text-xs text-[var(--color-text-tertiary)]">{t('chat.slashSearchHint')}</div> : null}
-        {showKeyboardHints ? (
+        {showKeyboardHints && !touch ? (
           <div className="flex items-center gap-1.5 border-t border-[var(--color-border)] px-3 py-2 text-[11px] text-[var(--color-text-tertiary)]">
             <kbd className={COMPOSER_KBD}>↑↓</kbd>
             <span>{t('chat.navigate')}</span>

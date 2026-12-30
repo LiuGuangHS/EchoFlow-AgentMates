@@ -1,12 +1,16 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 
-import { AgentTeamsMemberInspector } from '@/components/agentTeams/AgentTeamsMemberInspector'
+import { teamPlansApi, type TeamRuntimeControl } from '@/api/teamPlans'
+import { AgentTeamsMemberInspector, type AgentTeamsMemberInspectorProps } from '@/components/agentTeams/AgentTeamsMemberInspector'
 import { FindInPageModal } from '@/components/search/FindInPageModal'
-import { formatWorkbenchMessageTime } from '@/components/agentTeams/agentTeamsModel'
+import { formatWorkbenchMessageTime, snapshotWithHistoricalMembers } from '@/components/agentTeams/agentTeamsModel'
 import { REVEAL_PAGE_SIZE } from '@/components/agentTeams/useProgressiveReveal'
+import { t } from '@/i18n'
 import * as phone from '@/lib/phoneWorkspace'
+import { createDefaultSessionState, useChatStore, type PendingPermission, type PerSessionState } from '@/stores/chatStore'
 import { useSettingsStore } from '@/stores/settingsStore'
+import { useTeamPlanStore, type TeamPlanEntry } from '@/stores/teamPlanStore'
 import { useTeamStore } from '@/stores/teamStore'
 import { teamMemberSessionId } from '@/types/team'
 import type {
@@ -87,18 +91,27 @@ function renderInspector(options: {
   const snapshots = options.snapshots ?? [snapshot('2026-08-08T07:00:00.000Z', 'pending')]
   const selectedIndex = options.selectedIndex ?? snapshots.length - 1
   const selected = options.snapshot ?? snapshots[selectedIndex]!
-  return render(
+  return render(inspectMember(builder, selected, { ...options, snapshots, selectedIndex }))
+}
+
+function inspectMember(
+  member: TeamMember,
+  frame: TeamWorkbenchSnapshot,
+  options: Partial<AgentTeamsMemberInspectorProps> = {},
+) {
+  return (
     <AgentTeamsMemberInspector
-      snapshots={snapshots}
-      selectedIndex={selectedIndex}
-      snapshot={selected}
-      member={builder}
+      snapshots={[frame]}
+      selectedIndex={0}
+      snapshot={frame}
+      member={member}
       isLead={false}
       leadIsStreaming={false}
-      onBack={options.onBack ?? vi.fn()}
-      onClose={options.onClose ?? vi.fn()}
-      onOpenExecution={options.onOpenExecution ?? vi.fn()}
-    />,
+      onBack={vi.fn()}
+      onClose={vi.fn()}
+      onOpenExecution={vi.fn()}
+      {...options}
+    />
   )
 }
 
@@ -178,6 +191,23 @@ describe('AgentTeamsMemberInspector', () => {
     expect(screen.getByTestId('agent-teams-member-message-own')).toBeTruthy()
   })
 
+  it('honors a handoff message target and task callback when replacing the focused reader', () => {
+    const frame = snapshot('2026-08-08T07:10:00Z', 'in_progress', [message({ id: 'report' })])
+    const view = render(inspectMember(reviewer, frame))
+    screen.getByRole('button', { name: 'View reviewer execution' }).focus()
+    const onOpenTask = vi.fn()
+    const onOpenExecution = vi.fn()
+    view.rerender(inspectMember(builder, frame, {
+      messageTarget: { messageId: 'report' }, onOpenTask, onOpenExecution, readOnly: true,
+    }))
+    expect(document.activeElement).toBe(screen.getByTestId('agent-teams-member-message-report'))
+    fireEvent.click(screen.getByRole('button', { name: 'Handoff summary for task #7' }))
+    const taskLink = screen.getByRole('button', { name: 'View task #7' })
+    fireEvent.click(taskLink)
+    expect(onOpenTask).toHaveBeenCalledExactlyOnceWith('7', taskLink)
+    expect(onOpenExecution).not.toHaveBeenCalled()
+  })
+
   it('uses only the selected historical frame when expanding a task', () => {
     const first = snapshot('2026-08-08T07:00:00Z', 'in_progress')
     const later = snapshot('2026-08-08T07:12:00Z', 'completed', [
@@ -208,20 +238,7 @@ describe('AgentTeamsMemberInspector', () => {
 
     function renderFor(member: TeamMember, messages: TeamWorkbenchMessage[], now?: number) {
       const selected = snapshot('2026-08-08T08:00:00.000Z', 'in_progress', messages)
-      return (
-        <AgentTeamsMemberInspector
-          snapshots={[selected]}
-          selectedIndex={0}
-          snapshot={selected}
-          member={member}
-          isLead={false}
-          leadIsStreaming={false}
-          now={now}
-          onBack={vi.fn()}
-          onClose={vi.fn()}
-          onOpenExecution={vi.fn()}
-        />
-      )
+      return inspectMember(member, selected, { now })
     }
 
     afterEach(() => {
@@ -277,6 +294,46 @@ describe('AgentTeamsMemberInspector', () => {
 
       view.rerender(renderFor(reviewer, messages))
       expect(mounted()).toHaveLength(REVEAL_PAGE_SIZE)
+    })
+
+    it('returns focus to navigation on replacement and leaves external focus alone', () => {
+      const frame = snapshot('2026-08-08T08:00:00Z', 'in_progress', history(2))
+      const reader = (member: TeamMember, incarnationId = 'first') => {
+        const team = { ...frame.team, incarnationId, members: [member] }
+        return <><input aria-label="Replay" />{inspectMember(member, { ...frame, team })}</>
+      }
+      const view = render(reader(builder))
+      const execution = screen.getByRole('button', { name: 'View builder execution' })
+      execution.focus()
+      view.rerender(reader({ ...builder }))
+      expect(document.activeElement).toBe(execution)
+      view.rerender(reader({ ...builder, sessionId: 'replacement' }))
+      expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Back to communication' }))
+      view.rerender(reader(reviewer))
+      expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Back to communication' }))
+      const replay = screen.getByRole('textbox', { name: 'Replay' })
+      replay.focus()
+      view.rerender(reader(reviewer, 'second'))
+      expect(document.activeElement).toBe(replay)
+    })
+
+    it('restores the workbench bookmark only for the same execution and keeps it across a read failure', () => {
+      const frame = snapshot('2026-08-08T08:00:00Z', 'in_progress', history(3))
+      const positions: AgentTeamsMemberInspectorProps['positions'] = new Map()
+      const reader = (incarnationId: string, readOnly = false) => inspectMember(builder, {
+        ...frame, team: { ...frame.team, incarnationId },
+      }, { positions, viewingLatest: true, readOnly, now: readOnly ? undefined : 1000 })
+      const root = () => screen.getByTestId('agent-teams-member-messages').closest<HTMLElement>('.overflow-y-auto')!
+      const first = render(reader('run-a'))
+      root().scrollTop = 112
+      fireEvent.scroll(root())
+      first.rerender(reader('run-a', true))
+      expect(root().scrollTop).toBe(112)
+      first.unmount()
+      const reopened = render(reader('run-a'))
+      expect(root().scrollTop).toBe(112)
+      reopened.rerender(reader('run-b'))
+      expect(root().scrollTop).toBe(0)
     })
 
     it('keeps the first visible member message across a page boundary and a round trip to another member', () => {
@@ -583,7 +640,7 @@ describe('AgentTeamsMemberInspector', () => {
     expect(protocol.textContent).not.toContain('idle_notification')
   })
 
-  it('gives both inspector navigation buttons 44px touch targets on H5', () => {
+  it('gives inspector navigation and execution buttons 44px touch targets on H5', () => {
     document.documentElement.setAttribute('data-touch-h5', 'true')
     onTestFinished(() => document.documentElement.removeAttribute('data-touch-h5'))
     renderInspector()
@@ -592,6 +649,7 @@ describe('AgentTeamsMemberInspector', () => {
     const close = screen.getByRole('button', { name: 'Close communication panel' })
     expect(back.className).toContain('min-h-11 min-w-11')
     expect(close.className).toContain('h-11 w-11')
+    expect(screen.getByRole('button', { name: 'View builder execution' }).className).toContain('min-h-11')
   })
 
   it('calls back for the feed, close control, and explicit execution handoff', () => {
@@ -677,27 +735,274 @@ describe('AgentTeamsMemberInspector', () => {
   describe('recovery states', () => {
     const now = Date.parse('2026-08-08T07:00:00.000Z')
 
-    function renderMember(member: TeamMember, clock?: number) {
+    function memberFrame(member: TeamMember, incarnationId?: string): TeamWorkbenchSnapshot {
       const base = snapshot('2026-08-08T07:00:00.000Z', 'in_progress')
-      const frame: TeamWorkbenchSnapshot = {
+      return {
         ...base,
-        team: { ...base.team, members: [member, reviewer] },
+        team: { ...base.team, incarnationId, members: [member, reviewer] },
       }
-      return render(
-        <AgentTeamsMemberInspector
-          snapshots={[frame]}
-          selectedIndex={0}
-          snapshot={frame}
-          member={member}
-          isLead={false}
-          leadIsStreaming={false}
-          now={clock}
-          onBack={vi.fn()}
-          onClose={vi.fn()}
-          onOpenExecution={vi.fn()}
-        />,
-      )
     }
+
+    function renderMember(member: TeamMember, clock?: number, frame = memberFrame(member)) {
+      return render(inspectMember(member, frame, { now: clock }))
+    }
+
+    it.each([
+      ['restarting', false, 'Restarting', null],
+      ['exited', false, 'Exited', null],
+      ['restarting', true, 'Archived', null],
+      ['active', false, 'In progress', null],
+      ['stopped', false, 'Stopped', 'stopped'],
+    ] as const)('matches the canvas task status when its owner is %s (archived %s)', (activity, archived, label, stalled) => {
+      const member = { ...builder, activity }
+      const frame = memberFrame(member)
+      if (archived) frame.deletedAt = frame.generatedAt
+      frame.tasks.push({ ...task('completed'), id: '8' })
+      renderMember(member, now, frame)
+
+      const row = screen.getByTestId('agent-teams-member-task-7')
+      expect(row.getAttribute('data-task-state')).toBe('running')
+      expect(row.getAttribute('data-task-stalled')).toBe(stalled)
+      expect(screen.getByTestId('agent-teams-member-task-7-state').textContent).toBe(label)
+      expect(screen.getByTestId('agent-teams-member-task-8-state').textContent).toBe('Completed')
+    })
+
+    describe('plan recovery guidance', () => {
+      const approval = { requestId: 'request', toolName: 'Read', input: {}, agentId: builder.agentId }
+      const question = { ...approval, requestId: 'question', toolName: 'AskUserQuestion' }
+
+      function leader(...pending: PendingPermission[]): PerSessionState {
+        return {
+          ...createDefaultSessionState(), connectionState: 'connected', connectionSnapshotReady: true,
+          pendingPermissions: Object.fromEntries(pending.map(request => [request.requestId, request])),
+          pendingPermission: pending.at(-1) ?? null,
+        }
+      }
+
+      async function showControlledMember(state: 'paused' | 'start_failed' | 'waiting_approval') {
+        const runtime = { providerId: 'fixture', modelId: 'model' }
+        const worker = { id: 'build', name: 'builder', agentType: 'worker', prompt: 'Build', runtime }
+        const plan = {
+          schemaVersion: 1, sessionId: 'lead-session', planId: 'plan', teamName: 'team-a', incarnationId: 'run-a',
+          revision: 3, state: 'running', workDir: '/fixture', createdAt: now - 2000, updatedAt: now - 1000,
+          leaderRuntime: runtime, members: [worker], tasks: [],
+          launch: { status: 'running', memberIds: { build: 'cli-a' } },
+        } satisfies NonNullable<TeamPlanEntry['plan']>
+        const control: TeamRuntimeControl = {
+          revision: 4, state: 'partial',
+          members: [{
+            id: worker.id, name: worker.name, sessionId: 'cli-a', runtime, state,
+            selectable: state !== 'waiting_approval', requestIds: state === 'waiting_approval' ? [approval.requestId] : [],
+          }],
+        }
+        const member: TeamMember = {
+          ...builder, sessionId: 'cli-a', activity: 'stopped',
+          status: state === 'start_failed' ? 'error' : 'idle',
+          lastError: state === 'start_failed' ? 'Prompt is too long' : undefined,
+        }
+        const frame = memberFrame(member, plan.incarnationId)
+        const timeline = { teamName: plan.teamName, snapshots: [frame], loading: false, error: null }
+        const { bySession } = useTeamPlanStore.getState()
+        const { sessions } = useChatStore.getState()
+        const { workbenchesBySession } = useTeamStore.getState()
+        const get = vi.spyOn(teamPlansApi, 'get').mockImplementation(async () => structuredClone({ plan, control }))
+        onTestFinished(() => {
+          get.mockRestore()
+          useTeamPlanStore.setState({ bySession })
+          useChatStore.setState({ sessions })
+          useTeamStore.setState({ workbenchesBySession })
+        })
+        useChatStore.setState({ sessions: { [plan.sessionId]: leader(approval) } })
+        useTeamStore.setState({ workbenchesBySession: { [plan.sessionId]: timeline } })
+        await useTeamPlanStore.getState().refresh(plan.sessionId)
+        const snapshot = snapshotWithHistoricalMembers(timeline.snapshots, 0)!
+        const view = render(inspectMember(member, snapshot, { now, snapshots: timeline.snapshots }))
+        expect(get).toHaveBeenCalledOnce()
+        return { plan, control, member, frame, timeline, view, get }
+      }
+
+      it.each([
+        ['paused', 'Paused'],
+        ['start_failed', 'Launch failed'],
+      ] as const)('points a %s member to the original team roster', async (state, label) => {
+        await showControlledMember(state)
+        expect(screen.getByText('Current').nextElementSibling?.textContent).toBe(label)
+        const advice = screen.getByTestId('agent-teams-member-recovery-hint').textContent
+        expect(advice).toBe(t('agentTeams.member.planResumeHint'))
+        expect(advice).not.toMatch(/send a message|\/compact/i)
+        if (state === 'start_failed') {
+          expect(screen.getByTestId('agent-teams-member-last-error').textContent).toBe('Prompt is too long')
+        }
+      })
+
+      it('respects the phone workspace permission to resume a team', async () => {
+        const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+        workspace.remote = true
+        const mock = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+        onTestFinished(() => { mock.mockRestore() })
+        const { view, frame, member } = await showControlledMember('paused')
+        expect(screen.getByTestId('agent-teams-member-recovery-hint').textContent).toBe('Read only')
+        workspace.remote = false
+        view.rerender(inspectMember(member, frame, { now }))
+        expect(screen.getByTestId('agent-teams-member-recovery-hint').textContent).toBe(t('agentTeams.member.planResumeHint'))
+      })
+
+      it('withdraws approval instructions as soon as the leader resolves the request', async () => {
+        const { plan, get } = await showControlledMember('waiting_approval')
+        expect(screen.getByTestId('agent-teams-member-recovery-hint').textContent).toBe(t('agentTeams.member.planApprovalHint'))
+        act(() => useChatStore.getState().handleServerMessage(plan.sessionId, {
+          type: 'permission_resolved', requestId: approval.requestId, permissionType: 'tool', allowed: true,
+        }))
+        expect(screen.queryByTestId('agent-teams-member-recovery-hint')).toBeNull()
+        expect(screen.getByText('Awaiting approval')).toBeTruthy()
+        expect(get).toHaveBeenCalledOnce()
+      })
+
+      it('requires an actionable request for this member in the synchronized lead session', async () => {
+        const { plan, get } = await showControlledMember('waiting_approval')
+        const live = leader(approval)
+        for (const session of [
+          undefined, leader(), leader({ ...approval, submitting: true }), leader({ ...approval, sourceConflict: true }),
+          leader({ ...approval, agentId: undefined }), leader({ ...approval, agentId: reviewer.agentId }),
+          { ...live, connectionState: 'disconnected' as const }, { ...live, connectionSnapshotReady: false },
+          { ...live, awaitingReconnectSync: true },
+        ]) {
+          act(() => useChatStore.setState({ sessions: session ? { other: live, [plan.sessionId]: session } : { other: live } }))
+          expect(screen.queryByTestId('agent-teams-member-recovery-hint')).toBeNull()
+        }
+        act(() => useChatStore.setState({ sessions: { [plan.sessionId]: { ...live, pendingPermissions: undefined } } }))
+        expect(screen.getByTestId('agent-teams-member-recovery-hint').textContent).toBe(t('agentTeams.member.planApprovalHint'))
+        expect(get).toHaveBeenCalledOnce()
+      })
+
+      it('rejects a request shared by two members or reserved for the native runtime', async () => {
+        const { plan, control } = await showControlledMember('waiting_approval')
+        const row = control.members[0]!
+        control.members.push({ ...row, name: 'reviewer', id: 'review', sessionId: 'cli-b' })
+        await act(async () => useTeamPlanStore.getState().refresh(plan.sessionId))
+        expect(screen.queryByTestId('agent-teams-member-recovery-hint')).toBeNull()
+        control.members.pop()
+        const native = { ...approval, requestId: 'runtime:review:read' }
+        row.requestIds = [native.requestId]
+        act(() => useChatStore.setState({ sessions: { [plan.sessionId]: leader(native) } }))
+        await act(async () => useTeamPlanStore.getState().refresh(plan.sessionId))
+        expect(screen.queryByTestId('agent-teams-member-recovery-hint')).toBeNull()
+      })
+
+      it('prioritizes the member question and falls back to an outstanding approval without another read', async () => {
+        const { plan, control, get } = await showControlledMember('waiting_approval')
+        control.members[0]!.requestIds.push(question.requestId)
+        await act(async () => useTeamPlanStore.getState().refresh(plan.sessionId))
+        act(() => useChatStore.setState({ sessions: { [plan.sessionId]: leader(approval, question) } }))
+        const hint = () => screen.getByTestId('agent-teams-member-recovery-hint').textContent
+        expect(screen.getByText(t('delegation.blocked'))).toBeTruthy()
+        expect(hint()).toBe(t('agentTeams.member.planQuestionHint'))
+        act(() => useChatStore.getState().handleServerMessage(plan.sessionId, {
+          type: 'permission_resolved', requestId: question.requestId, permissionType: 'tool', allowed: true,
+        }))
+        expect(screen.getByText('Awaiting approval')).toBeTruthy()
+        expect(hint()).toBe(t('agentTeams.member.planApprovalHint'))
+        expect(get).toHaveBeenCalledTimes(2)
+      })
+
+      it.each(['time', 'roster'])('requires a fresh read when a frame with the same version changes %s', async change => {
+        const { frame, member, plan, timeline, view, get } = await showControlledMember('paused')
+        const store = useTeamPlanStore.getState()
+        const next = change === 'time'
+          ? { ...frame, generatedAt: new Date(now + 1000).toISOString() }
+          : { ...frame, team: { ...frame.team, members: [member] } }
+        await act(async () => {
+          const pending = store.refresh(plan.sessionId)
+          useTeamStore.setState({ workbenchesBySession: { [plan.sessionId]: { ...timeline, snapshots: [next] } } })
+          expect(store.refresh(plan.sessionId)).toBe(pending)
+          await pending
+        })
+        view.rerender(inspectMember(member, next, { now: now + 1000 }))
+        expect(screen.queryByTestId('agent-teams-member-recovery-hint')).toBeNull()
+        await act(async () => store.refresh(plan.sessionId))
+        expect(screen.getByTestId('agent-teams-member-recovery-hint').textContent).toBe(t('agentTeams.member.planResumeHint'))
+        expect(get).toHaveBeenCalledTimes(3)
+      })
+
+      it('restores guidance on a successful read after a temporary failure', async () => {
+        const { plan, get } = await showControlledMember('paused')
+        get.mockRejectedValueOnce(new Error('Offline'))
+        await act(async () => useTeamPlanStore.getState().refresh(plan.sessionId))
+        expect(screen.queryByTestId('agent-teams-member-recovery-hint')).toBeNull()
+        await act(async () => useTeamPlanStore.getState().refresh(plan.sessionId))
+        expect(screen.getByTestId('agent-teams-member-recovery-hint').textContent).toBe(t('agentTeams.member.planResumeHint'))
+      })
+
+      it('withdraws advice when the control is stale, ambiguous or unavailable', async () => {
+        const { plan, control, get } = await showControlledMember('paused')
+        const original = useTeamPlanStore.getState().bySession[plan.sessionId]!
+        const row = control.members[0]!
+        for (const flag of [{ loading: true }, { error: 'offline' }, { busy: true }, { conflict: true }]) {
+          act(() => useTeamPlanStore.setState({ bySession: { [plan.sessionId]: { ...original, ...flag } } }))
+          expect(screen.queryByTestId('agent-teams-member-recovery-hint'), JSON.stringify(flag)).toBeNull()
+        }
+        const changes: Partial<Pick<TeamPlanEntry, 'plan' | 'control'>>[] = [
+          { plan: { ...plan, incarnationId: 'run-b' } },
+          { plan: { ...plan, teamName: 'team-b' } },
+          { plan: { ...plan, sessionId: 'other-lead' } },
+          { plan: { ...plan, state: 'interrupted' } },
+          { control: undefined },
+          { control: { ...control, state: 'resuming' } },
+          { control: { ...control, state: 'pausing' } },
+          { control: { ...control, members: [{ ...row, sessionId: 'cli-b' }] } },
+          { control: { ...control, members: [{ ...row, name: 'reviewer' }] } },
+          { control: { ...control, members: [row, { ...row, id: 'duplicate' }] } },
+          { control: { ...control, members: [{ ...row, state: 'unknown', selectable: false }] } },
+          { control: { ...control, members: [{ ...row, state: 'waiting_approval', selectable: false }] } },
+          { control: { ...control, members: [{ ...row, requestIds: ['unexpected'] }] } },
+          { control: { ...control, members: [{ ...row, selectable: false }] } },
+        ]
+        for (const change of changes) {
+          get.mockResolvedValueOnce({ plan, control, ...change })
+          await act(async () => useTeamPlanStore.getState().refresh(plan.sessionId))
+          expect(screen.queryByTestId('agent-teams-member-recovery-hint'), JSON.stringify(change)).toBeNull()
+        }
+      })
+    })
+
+    it('keeps native stops and failed exits readable without offering recovery by message', () => {
+      const onOpenExecution = vi.fn()
+      const inspect = (member: TeamMember, state: 'running' | 'stopped') => inspectMember(member, {
+        ...memberFrame(member), native: { state, pendingApprovalIds: [] },
+      }, { now, onOpenExecution })
+      const view = render(inspect({ ...builder, status: 'idle', activity: 'stopped' }, 'stopped'))
+      expect(screen.queryByTestId('agent-teams-member-recovery-hint')).toBeNull()
+      view.rerender(inspect({ ...builder, status: 'error', activity: 'exited', lastError: 'Worker failed' }, 'running'))
+      expect(screen.getByText('Error · Exited')).toBeTruthy()
+      expect(screen.getByTestId('agent-teams-member-last-error').textContent).toBe('Worker failed')
+      expect(screen.queryByTestId('agent-teams-member-recovery-hint')).toBeNull()
+      fireEvent.click(screen.getByRole('button', { name: 'View builder execution' }))
+      expect(onOpenExecution).toHaveBeenCalledOnce()
+      view.rerender(inspect({ ...builder, status: 'completed', activity: 'exited' }, 'running'))
+      expect(screen.getByText('Current').nextElementSibling?.textContent).toBe('Exited')
+      expect(screen.queryByTestId('agent-teams-member-recovery')).toBeNull()
+    })
+
+    it('withholds recovery instructions for replay, read-only and departed or ambiguous executions', () => {
+      const member: TeamMember = { ...builder, sessionId: 'cli-a', status: 'error', lastError: 'Prompt is too long' }
+      const frame = memberFrame(member, 'run-a')
+      const view = renderMember(member, now, frame)
+      expect(screen.getByTestId('agent-teams-member-recovery-hint').textContent).toContain('/compact')
+      const withRoster = (...members: TeamMember[]) => ({ ...frame, team: { ...frame.team, members } })
+      const cases: Partial<AgentTeamsMemberInspectorProps>[] = [
+        { readOnly: true }, { viewingLatest: false }, { snapshots: [frame, frame], selectedIndex: 0 },
+        { snapshots: [withRoster(reviewer)] },
+        { snapshots: [withRoster({ ...member, sessionId: 'cli-b' })] },
+        { snapshots: [withRoster(member, { ...reviewer, sessionId: member.sessionId })] },
+        { snapshots: [withRoster(member, { ...member, sessionId: 'cli-b' })] },
+        { snapshots: [withRoster({ ...member, activity: 'unknown' })] },
+      ]
+      for (const props of cases) {
+        view.rerender(inspectMember(member, frame, { now, ...props }))
+        expect(screen.getByTestId('agent-teams-member-last-error').textContent).toBe('Prompt is too long')
+        expect(screen.queryByTestId('agent-teams-member-recovery-hint'), JSON.stringify(props)).toBeNull()
+      }
+    })
 
     it('keeps the Android execution and retry countdown without suggesting a member write', () => {
       const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })

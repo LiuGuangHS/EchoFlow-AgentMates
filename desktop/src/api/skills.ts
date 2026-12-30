@@ -10,12 +10,12 @@ export const skillsApi = {
     return api.get<{ commands: SlashCommandOption[] }>(`/api/skills/commands?${query}`)
   },
 
-  list: (cwd?: string) => {
+  list: (cwd?: string, signal?: AbortSignal) => {
     const query = cwd ? `?cwd=${encodeURIComponent(cwd)}` : ''
-    return api.get<{ skills: SkillMeta[] }>(`/api/skills${query}`, { timeout: 120_000 })
+    return api.get<{ skills: SkillMeta[] }>(`/api/skills${query}`, { timeout: 120_000, signal })
   },
 
-  detail: (source: string, name: string, cwd?: string) => {
+  detail: (source: string, name: string, cwd?: string, signal?: AbortSignal) => {
     const query = new URLSearchParams({
       source,
       name,
@@ -24,7 +24,7 @@ export const skillsApi = {
 
     return api.get<{ detail: SkillDetail }>(
       `/api/skills/detail?${query.toString()}`,
-      { timeout: 120_000 },
+      { timeout: 120_000, signal },
     )
   },
 }

@@ -220,8 +220,12 @@ import { runsForOwner, runsForSession, useWorkflowStore } from './workflowStore'
 import {
   mapHistoryMessagesToUiMessages,
   appendReplayedUserMessage,
+  canReplaceUnconfirmedUserMessage,
   canSendQueuedUserMessage,
   commitFirstDraft,
+  getActionablePermission,
+  getRuntimeApproval,
+  permissionChoices,
   reconcileFirstDraft,
   prepareCliInput,
   registerAgentRunSession,
@@ -617,6 +621,206 @@ describe('native main chat', () => {
     expect(sendMock).toHaveBeenCalledTimes(1)
   })
 
+  describe('runtime approvals', () => {
+    type RuntimeTurn = Extract<ServerMessage, { type: 'runtime_turn' }>['runtime']
+    const turnId = '00000000-0000-4000-8000-000000000001'
+    const requestId = 'runtime:' + turnId + ':cmd'
+    const card = { type: 'permission_request', requestId, toolName: 'Bash', toolUseId: 'tool', input: { command: 'build' } } as const
+    const once = { id: 'once', effect: 'allow-once', label: 'Once' } as const
+    const deny = { id: 'reject', effect: 'deny', label: 'No' } as const
+    const always = { id: 'persist', effect: 'allow-always', label: 'Always in this folder' } as const
+    const choices = () => permissionChoices(session().pendingPermission!, getRuntimeApproval(session(), requestId))
+    const sync = () => receive({ type: 'permission_requests_snapshot', toolRequestIds: [requestId], turnActive: true })
+    function offer(options: NonNullable<RuntimeTurn['approval']>['options'], patch: Partial<RuntimeTurn> = {}) {
+      receive({ type: 'runtime_turn', runtime: {
+        sessionId: id, runId: 'run', turnId, source: 'engine', origin: 'user', eventId: 'approval', at: 100, seq: 3,
+        kind: 'approval.requested', requestId: 'cmd', toolUseId: 'tool', approval: { kind: 'tool', title: 'Build', options },
+        ...patch,
+      } })
+    }
+
+    beforeEach(sync)
+
+    it('binds only unambiguous choices from a matching offer even before the engine snapshot', () => {
+      receive(card)
+      expect(chat().respondToPermission(id, requestId, true)).toBe(false)
+      offer([once, { ...once, id: 'duplicate' }, deny])
+      expect(chat().respondToPermission(id, requestId, false)).toBe(false)
+      receive(card)
+      receive({ type: 'antigravity_session', state: 'active', snapshot: { runId: 'run', seq: 9 } })
+      expect(choices()).toEqual({ runtime: true, allow: false, deny: true, question: false, alwaysLabel: null })
+      expect(chat().respondToPermission(id, requestId, true)).toBe(false)
+      expect(chat().respondToPermission(id, requestId, false, { denyMessage: 'why' })).toBe(false)
+      expect(chat().respondToPermission(id, requestId, false)).toBe(true)
+      expect(sendMock).toHaveBeenCalledExactlyOnceWith(id, { type: 'permission_response', requestId, allowed: false })
+    })
+
+    it('requires a new card and matching scope for a replacement older than the usage snapshot', () => {
+      receive({ type: 'antigravity_session', state: 'active', snapshot: { runId: 'run', seq: 9 } })
+      offer([once])
+      receive(card)
+      offer([always], { seq: 4 })
+      expect(chat().respondToPermission(id, requestId, true)).toBe(false)
+      receive({ ...card, allowAlwaysLabel: 'Other' })
+      expect(chat().respondToPermission(id, requestId, true, { rule: 'always' })).toBe(false)
+      offer([always], { seq: 5 })
+      receive({ ...card, allowAlwaysLabel: always.label })
+      offer([once], { seq: 4 })
+      expect(choices().alwaysLabel).toBe(always.label)
+      expect(chat().respondToPermission(id, requestId, true, { rule: 'always' })).toBe(true)
+      expect(session().runtimeSnapshot?.seq).toBe(9)
+      expect(sendMock).toHaveBeenCalledExactlyOnceWith(id, { type: 'permission_response', requestId, allowed: true, rule: 'always' })
+    })
+
+    it('rejects a card without its tool identity, a second card alone and SDK-only overrides', () => {
+      offer([once])
+      receive({ ...card, toolUseId: undefined })
+      expect(chat().respondToPermission(id, requestId, true)).toBe(false)
+      offer([once])
+      receive(card)
+      expect(chat().respondToPermission(id, requestId, true, { runtimeOverride: selection })).toBe(false)
+      receive({ ...card, input: { command: 'different' } })
+      expect(chat().respondToPermission(id, requestId, true)).toBe(false)
+      expect(sendMock).not.toHaveBeenCalled()
+    })
+
+    it('requires an offered question, nonempty answers and explicit image support', () => {
+      const question = { ...card, toolName: 'AskUserQuestion', input: {} }
+      const updatedInput = { answers: { channel: 'Stable' } }
+      receive(question)
+      expect(chat().respondToPermission(id, requestId, true, { updatedInput })).toBe(false)
+      offer([], { approval: { kind: 'user-input', title: 'Channel', options: [once, deny] } })
+      receive(question)
+      expect(choices()).toMatchObject({ runtime: true, allow: false, deny: false, question: true })
+      expect(chat().respondToPermission(id, requestId, true, { updatedInput: { answers: {} } })).toBe(false)
+      expect(chat().respondToPermission(id, requestId, true, { updatedInput, attachments: [{ type: 'image', data: 'eA==' }] })).toBe(false)
+      expect(chat().respondToPermission(id, requestId, true, { updatedInput })).toBe(true)
+      expect(sendMock).toHaveBeenCalledExactlyOnceWith(id, { type: 'permission_response', requestId, allowed: true, updatedInput })
+    })
+
+    it.each([
+      { type: 'antigravity_session', state: 'resume' },
+      { type: 'antigravity_session', state: 'active', snapshot: { runId: 'new', seq: 1 } },
+      { type: 'permission_resolved', permissionType: 'tool', requestId, allowed: false },
+      { type: 'permission_requests_snapshot', turnActive: false, toolRequestIds: [] },
+      { type: 'message_complete', usage: { input_tokens: 0, output_tokens: 0 } },
+    ] satisfies ServerMessage[])('rejects a stale replay after $type $state', terminal => {
+      offer([once])
+      receive(card)
+      receive(terminal)
+      offer([once])
+      receive(card)
+      expect(chat().respondToPermission(id, requestId, true)).toBe(false)
+      expect(sendMock).not.toHaveBeenCalled()
+    })
+
+    it.each(['approval.resolved', 'turn.completed'] as const)('retires only the matching turn on %s', kind => {
+      const other = '00000000-0000-4000-8000-000000000002'
+      const otherId = 'runtime:' + other + ':cmd'
+      offer([once])
+      receive(card)
+      offer([deny], { turnId: other, seq: 4 })
+      receive({ ...card, requestId: otherId })
+      offer([], { kind, seq: 5 })
+      offer([once])
+      receive(card)
+      expect(chat().respondToPermission(id, requestId, true)).toBe(false)
+      expect(chat().respondToPermission(id, otherId, false)).toBe(true)
+      expect(sendMock).toHaveBeenCalledExactlyOnceWith(id, { type: 'permission_response', requestId: otherId, allowed: false })
+    })
+
+    it('requires fresh choices and a matching card after a desktop connection switch', () => {
+      offer([once])
+      receive(card)
+      endConnection()
+      expect(chat().respondToPermission(id, requestId, true)).toBe(false)
+      sync()
+      expect(chat().respondToPermission(id, requestId, true)).toBe(false)
+      offer([deny])
+      expect(chat().respondToPermission(id, requestId, false)).toBe(false)
+      expect(sendMock).not.toHaveBeenCalled()
+      receive(card)
+      expect(chat().respondToPermission(id, requestId, false)).toBe(true)
+    })
+
+    it('rechecks the connection after the transport readiness probe', () => {
+      offer([once])
+      receive(card)
+      vi.mocked(wsManager.isConnected).mockImplementationOnce(() => {
+        endConnection()
+        return true
+      })
+      expect(chat().respondToPermission(id, requestId, true)).toBe(false)
+      expect(sendMock).not.toHaveBeenCalled()
+    })
+  })
+
+  it.each(['runtime:approval', 'approval'])('requires a fresh desktop permission snapshot before reusing %s', requestId => {
+    const request = { type: 'permission_request', requestId, toolName: 'AskUserQuestion', input: {} } as const
+    const sync = () => receive({ type: 'permission_requests_snapshot', toolRequestIds: [requestId], turnActive: true })
+    receive(request)
+    sync()
+    expect(session().connectionSnapshotReady).toBe(true)
+    endConnection()
+    endConnection()
+    expect(getActionablePermission(session(), requestId)).toBeUndefined()
+    expect(chat().recordAskUserQuestionActivity(id, requestId)).toBe(false)
+    expect(chat().respondToPermission(id, requestId, true)).toBe(false)
+    receive(request)
+    expect(chat().respondToPermission(id, requestId, true)).toBe(false)
+    expect(sendMock).not.toHaveBeenCalled()
+    sync()
+    expect(getActionablePermission(session(), requestId)).toBe(session().pendingPermission)
+    expect(chat().respondToPermission(id, requestId, true)).toBe(true)
+    expect(getActionablePermission(session(), requestId)).toBeUndefined()
+    expect(sendMock.mock.calls).toEqual([[id, { type: 'permission_response', requestId, allowed: true }]])
+  })
+
+  it('requires a fresh desktop permission snapshot for same-id Computer Use and SDK replacements', () => {
+    const requestId = 'shared'
+    const request = { requestId, reason: 'first', apps: [], requestedFlags: {}, screenshotFiltering: 'native' as const }
+    const tool = { type: 'permission_request', requestId, toolName: 'Read', requestInstanceId: 'first', input: {} } as const
+    const sync = () => receive({ type: 'permission_requests_snapshot', toolRequestIds: [requestId], computerUseRequestIds: [requestId], turnActive: true })
+    const answer = () => chat().respondToComputerUsePermission(id, requestId, {
+      granted: [], denied: [], flags: { clipboardRead: false, clipboardWrite: false, systemKeyCombos: false },
+    })
+    receive(tool)
+    receive({ type: 'computer_use_permission_request', requestId, request })
+    sync()
+    endConnection()
+    answer()
+    expect(chat().respondToPermission(id, requestId, true)).toBe(false)
+    receive({ ...tool, requestInstanceId: 'next' })
+    receive({ type: 'computer_use_permission_request', requestId, request: { ...request, reason: 'next' } })
+    answer()
+    expect(chat().respondToPermission(id, requestId, true)).toBe(false)
+    expect(sendMock).not.toHaveBeenCalled()
+    sync()
+    answer()
+    expect(chat().respondToPermission(id, requestId, true)).toBe(true)
+    expect(sendMock.mock.calls.map(([, frame]) => frame)).toEqual([
+      expect.objectContaining({ type: 'computer_use_permission_response', requestId }),
+      { type: 'permission_response', requestId, requestInstanceId: 'next', allowed: true },
+    ])
+  })
+
+  it('requires a fresh desktop permission snapshot for a side chat with its own history', () => {
+    const side = 'side-approval'
+    chat().connectToSession(side)
+    onTestFinished(() => {
+      chat().disconnectSession(side)
+      connectionStateHandlers.delete(side)
+    })
+    connectionStateHandlers.get(side)!('connected')
+    const requestId = 'runtime:side'
+    chat().handleServerMessage(side, { type: 'permission_request', requestId, toolName: 'Read', input: {} })
+    chat().handleServerMessage(side, { type: 'permission_requests_snapshot', toolRequestIds: [requestId], turnActive: true })
+    expect(getActionablePermission(chat().getSession(side), requestId)).toBeDefined()
+    endConnection()
+    expect(chat().respondToPermission(side, requestId, true)).toBe(false)
+    expect(sendMock).not.toHaveBeenCalled()
+  })
+
   it.each(['error', 'cancelled'] as const)('keeps %s terminal without restoring or resending', state => {
     receive({ type: 'native_agent_session', state: 'active', ...selection })
     chat().sendMessage(id, 'question')
@@ -969,6 +1173,22 @@ describe('chatStore session CLI runtime', () => {
       expect(sendMock).toHaveBeenCalledExactlyOnceWith(id, { type: 'user_message', content: 'legacy', attachments: [] })
     })
 
+    it('rejects a prepared edit if the connection check rebinds the same session id', () => {
+      ready()
+      const store = useChatStore.getState()
+      vi.mocked(wsManager.createClientMessageId).mockReturnValueOnce('edit')
+      const preparedCliInput = prepareCliInput(id, 'private')
+      const next = makeSession({ chatState: 'idle', connectionSnapshotReady: true })
+      vi.mocked(wsManager.isConnected).mockImplementationOnce(() => {
+        endConnection()
+        useChatStore.setState({ sessions: { [id]: next } })
+        return true
+      })
+      expect(store.sendMessage(id, 'private', [], { preparedCliInput })).toBe(false)
+      expect(store.getSession(id)).toBe(next)
+      expect(sendMock).not.toHaveBeenCalled()
+    })
+
     it.each(['content', 'session', 'reconnect', 'host'])('rejects an ID after a change of %s without regenerating it', change => {
       ready()
       const store = useChatStore.getState()
@@ -991,6 +1211,54 @@ describe('chatStore session CLI runtime', () => {
       expect(useChatStore.getState().sessions).toBe(sessions)
       expect(sendMock.mock.calls.some(([, frame]) => frame.type === 'user_message')).toBe(false)
     })
+  })
+
+  it.each(['input_turn_start', 'input_turn_snapshot', 'unknown'] as const)(
+    'CLI replay ownership: keeps the original prompt after Stop while awaiting replay (%s)', receipt => {
+      const id = TEST_SESSION_ID
+      const store = useChatStore.getState()
+      receive({ type: 'permission_requests_snapshot', turnActive: false, toolRequestIds: [], computerUseRequestIds: [] })
+      const attachments = [{ type: 'image' as const, name: 'photo.png', mimeType: 'image/png', data: 'QQ==' }]
+      vi.mocked(wsManager.createClientMessageId).mockReturnValueOnce('original')
+      store.sendMessage(id, 'Original', attachments)
+      receive({ type: 'status', state: 'thinking', clientMessageId: 'original', stopTurnId: 'mine' })
+      const pending = store.getSession(id)
+      expect(canReplaceUnconfirmedUserMessage(pending.messages[0], pending.pendingCliInputs)).toBe(false)
+      if (receipt !== 'unknown') receive({ type: receipt, messageUuids: ['mine'] })
+      expect(store.stopGeneration(id, { turnId: 'mine' })).toBe(true)
+      receive({ type: 'stop_accepted' })
+      const session = store.getSession(id)
+      expect(session).toMatchObject({ chatState: 'idle', connectionSnapshotReady: true })
+      expect(store.discardUnconfirmedUserMessage(id, 'original')).toBe(false)
+      expect(canReplaceUnconfirmedUserMessage(session.messages[0], session.pendingCliInputs)).toBe(false)
+      receive({ type: 'user_message_replay', content: 'Original', messageUuid: 'mine' })
+      expect(store.getSession(id).messages).toMatchObject([
+        { id: 'original', transcriptMessageId: 'mine', content: 'Original', attachments },
+      ])
+    },
+  )
+
+  it('CLI replay ownership: retires local replacement on a socket gap before the first status', () => {
+    const store = useChatStore.getState()
+    const id = TEST_SESSION_ID
+    vi.mocked(wsManager.createClientMessageId).mockReturnValueOnce('written')
+    store.sendMessage(id, 'Original')
+    receive({ type: 'permission_requests_snapshot', turnActive: false })
+    const canReplace = () => {
+      const session = store.getSession(id)
+      return canReplaceUnconfirmedUserMessage(session.messages[0], session.pendingCliInputs)
+    }
+    expect(canReplace()).toBe(true)
+    const change = connectionStateHandlers.get(id)!
+    change('reconnecting')
+    change('connected')
+    receive({ type: 'session_state', turnState: 'idle' })
+    receive({ type: 'permission_requests_snapshot', turnActive: false })
+    expect(canReplace()).toBe(false)
+    expect(store.discardUnconfirmedUserMessage(id, 'written')).toBe(false)
+    receive({ type: 'user_message_replay', content: 'Original', messageUuid: 'committed' })
+    expect(store.getSession(id).messages).toMatchObject([{ id: 'written', transcriptMessageId: 'committed' }])
+    expect(sendMock.mock.calls.filter(([, frame]) => frame.type === 'user_message')).toHaveLength(1)
   })
 
   describe('CLI refusal', () => {
@@ -1595,6 +1863,115 @@ describe('chatStore session CLI runtime', () => {
       useWorkspaceChatContextStore.getState().clearSession(id)
     })
 
+    it.each(['success', 'CLI_ERROR'])('settles a guided review independently of the previous batch’s %s', outcome => {
+      const store = useChatStore.getState()
+      const complete = () => receive({ type: 'message_complete', usage: { input_tokens: 1, output_tokens: 1 } })
+      const consume = (messageUuid: string) => {
+        receive({ type: 'input_turn_start', messageUuids: [messageUuid] })
+        receive({ type: 'user_message_replay', content: 'Review', messageUuid })
+        receive({ type: 'status', state: 'streaming', stopTurnId: messageUuid })
+      }
+      vi.mocked(wsManager.createClientMessageId).mockReturnValueOnce('first').mockReturnValueOnce('guide')
+      const before = session()
+      store.sendMessage(id, 'Review')
+      submitWorkspaceReferences(id, addReview('first'), before)
+      receive({ type: 'status', state: 'thinking', clientMessageId: 'first', stopTurnId: 'sdk-first' })
+      consume('sdk-first')
+
+      const queued = store.queueUserMessage(id, { content: 'Review', displayContent: 'Review' })
+      submitWorkspaceReferences(id, addReview('guide'), session(), queued)
+      expect(store.sendQueuedUserMessage(id, queued)).toBe(true)
+      receive({ type: 'status', state: 'thinking', clientMessageId: 'guide', stopTurnId: 'sdk-guide' })
+      if (outcome === 'CLI_ERROR') receive({ type: 'error', code: 'CLI_ERROR', message: 'First failed' })
+      complete()
+      const firstResult = notes()
+      expect(session().pendingCliInputs).toMatchObject([{ id: 'guide', messageUuid: 'sdk-guide' }])
+      consume('sdk-guide')
+      complete()
+      const firstStatus = outcome === 'CLI_ERROR' ? 'failed' : 'pending'
+      expect(notes().map(note => note.status)).toEqual([firstStatus, 'pending'])
+      expect(firstResult.map(note => note.status)).toEqual([firstStatus, 'sending'])
+      expect(firstResult[1]?.turnOutcome).toBeUndefined()
+      expect(sendMock.mock.calls.filter(([, frame]) => frame.type === 'user_message')).toHaveLength(2)
+    })
+
+    it('verifies all guided reviews consumed together under one stop target', () => {
+      const store = useChatStore.getState()
+      const complete = () => receive({ type: 'message_complete', usage: { input_tokens: 1, output_tokens: 1 } })
+      receive({ type: 'status', state: 'streaming', stopTurnId: 'earlier' })
+      for (const clientMessageId of ['one', 'two']) {
+        vi.mocked(wsManager.createClientMessageId).mockReturnValueOnce(clientMessageId)
+        const queued = store.queueUserMessage(id, { content: 'Review', displayContent: 'Review' })
+        submitWorkspaceReferences(id, addReview(clientMessageId), session(), queued)
+        expect(store.sendQueuedUserMessage(id, queued)).toBe(true)
+        receive({ type: 'status', state: 'thinking', clientMessageId, stopTurnId: 'sdk-' + clientMessageId })
+      }
+      complete()
+      receive({ type: 'input_turn_start', messageUuids: ['sdk-one', 'sdk-two'] })
+      receive({ type: 'status', state: 'streaming', stopTurnId: 'sdk-two' })
+      complete()
+      expect(notes().map(note => note.status)).toEqual(['pending', 'pending'])
+    })
+
+    it.each(['peer', 'background'])('does not verify a delivered review on a different input batch’s completion (%s)', next => {
+      const before = session()
+      vi.mocked(wsManager.createClientMessageId).mockReturnValueOnce('local')
+      useChatStore.getState().sendMessage(id, 'Review')
+      submitWorkspaceReferences(id, addReview('first'), before)
+      receive({ type: 'status', state: 'thinking', clientMessageId: 'local', stopTurnId: 'mine' })
+      receive({ type: 'input_turn_start', messageUuids: ['mine'] })
+      receive({ type: 'input_turn_start', messageUuids: next === 'peer' ? ['peer'] : [] })
+      receive({ type: 'status', state: 'streaming' })
+      receive({ type: 'message_complete', usage: { input_tokens: 1, output_tokens: 1 } })
+      expect(notes()).toMatchObject([{ status: 'delivered', turnOutcome: 'unknown' }])
+    })
+
+    it('does not use a later local send as activity for an idle review receipt', () => {
+      const store = useChatStore.getState()
+      const before = session()
+      vi.mocked(wsManager.createClientMessageId).mockReturnValueOnce('local').mockReturnValueOnce('another')
+      store.sendMessage(id, 'Review')
+      submitWorkspaceReferences(id, addReview('first'), before)
+      receive({ type: 'status', state: 'thinking', clientMessageId: 'local', stopTurnId: 'mine' })
+      receive({ type: 'status', state: 'idle' })
+      receive({ type: 'input_turn_start', messageUuids: ['mine'] })
+      store.sendMessage(id, 'Next prompt')
+      receive({ type: 'status', state: 'thinking', clientMessageId: 'another', stopTurnId: 'another-sdk' })
+      receive({ type: 'user_message_replay', messageUuid: 'another-sdk', content: 'Next prompt' })
+      receive({ type: 'message_complete', usage: { input_tokens: 1, output_tokens: 1 } })
+      expect(notes()).toMatchObject([{ status: 'delivered', turnOutcome: 'unknown' }])
+    })
+
+    it.each(['before', 'after'])('verifies a buffered review first written on reconnect, with sync %s the receipt', timing => {
+      const change = connectionStateHandlers.get(id)!
+      change('reconnecting')
+      const before = session()
+      vi.mocked(wsManager.createClientMessageId).mockReturnValueOnce('buffered')
+      let buffered = true
+      vi.mocked(wsManager.isQueuedInput).mockImplementation((sessionId, input) =>
+        buffered && sessionId === id && input === 'buffered')
+      onTestFinished(() => { vi.mocked(wsManager.isQueuedInput).mockReset() })
+      useChatStore.getState().sendMessage(id, 'Review')
+      submitWorkspaceReferences(id, addReview('first'), before)
+      const waiting = notes()[0]!
+      // The socket announces connected before draining its queue and requesting sync.
+      change('connected')
+      buffered = false
+      receive({ type: 'permission_requests_snapshot', turnActive: false, toolRequestIds: [], computerUseRequestIds: [] })
+      const sync = () => receive({ type: 'session_state', turnState: 'running', stopTurnId: 'mine' })
+      if (timing === 'before') sync()
+      receive({ type: 'status', state: 'thinking', clientMessageId: 'buffered', stopTurnId: 'mine' })
+      receive({ type: 'input_turn_start', messageUuids: ['mine'] })
+      if (timing === 'after') sync()
+      receive({ type: 'user_message_replay', messageUuid: 'mine', content: 'Review' })
+      receive({ type: 'status', state: 'streaming', stopTurnId: 'mine' })
+      receive({ type: 'message_complete', usage: { input_tokens: 1, output_tokens: 1 } })
+      expect(notes()).toMatchObject([{ status: 'pending', messageUuid: 'mine' }])
+      expect(waiting.status).toBe('sending')
+      expect(waiting.turnOutcome).toBeUndefined()
+      expect(sendMock.mock.calls.filter(([, frame]) => frame.type === 'user_message')).toHaveLength(1)
+    })
+
     it('follows an uncertain phone ACP review when its wire request replaces the local queue ID', () => {
       const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
       const host = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
@@ -2145,6 +2522,312 @@ describe('chatStore session CLI runtime', () => {
       vi.mocked(wsManager.isSynchronized).mockReset()
       vi.mocked(wsManager.isConnected).mockReset()
       sendMock.mockReset()
+    })
+
+    describe('rewind draft', () => {
+      const id = TEST_SESSION_ID
+      const attachments = [{ type: 'file' as const, name: 'notes.md', path: '/repo/notes.md' }]
+      const displayAttachments = [{ ...attachments[0]!, path: 'notes.md' }]
+      const draft = {
+        recoveredFromRewind: true as const, content: 'Original', displayContent: 'Original',
+        attachments, displayAttachments, composer: { text: 'Original', mentions: [], prefix: '' },
+      }
+      const ready = () => receive({ type: 'permission_requests_snapshot', turnActive: false, toolRequestIds: [], computerUseRequestIds: [] })
+      const row = () => session().queuedUserMessages![0]!
+      const runState = (state: 'running' | 'idle') =>
+        receive({ type: 'system_notification', subtype: 'session_state_changed', data: { state } })
+
+      it('restores a refused prepared edit as a paused recovery beside the independent composer', () => {
+        const store = useChatStore.getState()
+        ready()
+        vi.mocked(wsManager.createClientMessageId).mockReturnValueOnce('prepared')
+        const preparedCliInput = prepareCliInput(id, draft.content)
+        store.sendMessage(id, draft.content, attachments, { preparedCliInput, displayAttachments })
+        store.setComposerDraft(id, { input: 'Independent', attachments: [] })
+        receive({ type: 'error', code: 'RUNTIME_BUSY', clientMessageId: 'prepared', message: 'Not sent' })
+        expect(row()).toMatchObject({ id: 'prepared', paused: true, recoveredFromRewind: true, attachments, displayAttachments })
+        expect(store.sendQueuedUserMessage(id, 'prepared')).toBe(false)
+        expect(session().composerDraft?.input).toBe('Independent')
+        expect(frames()).toHaveLength(1)
+      })
+
+      it.each(['CLI', 'ACP'])('checks the idle session again if %s preflight starts another turn', engine => {
+        const store = useChatStore.getState()
+        ready()
+        if (engine === 'ACP') receive({ type: 'antigravity_session', state: 'active' })
+        const key = store.queueUserMessage(id, draft)
+        vi.mocked(wsManager.isConnected).mockImplementationOnce(() => {
+          receive({ type: 'status', state: 'thinking', stopTurnId: 'other' })
+          return true
+        })
+        expect(store.sendQueuedUserMessage(id, key)).toBe(false)
+        expect(row()).toMatchObject({ ...draft, paused: true })
+        expect(frames()).toEqual([])
+      })
+
+      it('pauses on enqueue and never guides, substitutes the composer or auto-sends on completion', () => {
+        const store = useChatStore.getState()
+        ready()
+        store.setComposerDraft(id, { input: 'Independent', attachments: [] })
+        receive({ type: 'status', state: 'thinking' })
+        const key = store.queueUserMessage(id, { ...draft, paused: false })
+        expect(row()).toMatchObject({ ...draft, paused: true })
+        expect(canSendQueuedUserMessage(session(), row())).toBe(false)
+        expect(store.sendQueuedUserMessage(id, key)).toBe(false)
+        complete()
+        expect(store.sendQueuedUserMessage(id, key, { content: 'Independent', displayContent: 'Independent' })).toBe(false)
+        store.setQueuedUserMessageEdit(id, key, { text: 'Edited', mentions: [] })
+        expect(store.sendQueuedUserMessage(id, key)).toBe(false)
+        expect(store.updateQueuedUserMessage(id, key, 'Edited')).toBe(true)
+        expect(frames()).toEqual([])
+        vi.mocked(wsManager.createClientMessageId).mockReturnValueOnce('edit')
+        expect(store.sendQueuedUserMessage(id, key)).toBe(true)
+        expect(session().pendingCliInputs).toMatchObject([{ id: 'edit', content: 'Edited', attachments, paused: true, recoveredFromRewind: true }])
+        expect(session().messages).toMatchObject([{ id: 'edit', content: 'Edited', attachments: displayAttachments }])
+        expect(session().composerDraft?.input).toBe('Independent')
+        expect(frames()).toEqual([{ type: 'user_message', clientMessageId: 'edit', content: 'Edited', attachments }])
+      })
+
+      it('counts brief CLI activity once per idle chat run without double-counting a visible turn', () => {
+        ready()
+        const initial = session().turnStartRevision ?? 0
+        runState('running')
+        runState('running')
+        runState('idle')
+        expect(session().turnStartRevision).toBe(initial + 1)
+        runState('running')
+        expect(session().turnStartRevision).toBe(initial + 2)
+        runState('idle')
+        receive({ type: 'status', state: 'thinking' })
+        const visible = session().turnStartRevision
+        runState('running')
+        expect(session().turnStartRevision).toBe(visible)
+      })
+
+      it('keeps a recovery paused during brief CLI activity while the chat stays idle', () => {
+        const store = useChatStore.getState()
+        ready()
+        const key = store.queueUserMessage(id, draft)
+        runState('running')
+        expect(session()).toMatchObject({ chatState: 'idle', cliRunState: 'running' })
+        expect(store.sendQueuedUserMessage(id, key)).toBe(false)
+        expect(canSendQueuedUserMessage(session(), row())).toBe(false)
+        runState('idle')
+        expect(frames()).toEqual([])
+        expect(row()).toMatchObject({ ...draft, paused: true })
+        expect(canSendQueuedUserMessage(session(), row())).toBe(true)
+        expect(store.sendQueuedUserMessage(id, key)).toBe(true)
+        expect(frames()).toMatchObject([{ content: draft.content, attachments }])
+      })
+
+      it('waits for a synchronized idle session, the workspace and the original team capability', () => {
+        const store = useChatStore.getState()
+        const { agentTeamsEnabled } = useSettingsStore.getState()
+        const sessions = sessionStoreSnapshot.sessions
+        onTestFinished(() => {
+          sessionStoreSnapshot.sessions = sessions
+          useSettingsStore.setState({ agentTeamsEnabled })
+        })
+        useSettingsStore.setState({ agentTeamsEnabled: true })
+        const listed: SessionListItem = {
+          id, title: 'Review', projectPath: '/repo', workDir: '/repo', workDirExists: true,
+          createdAt: '', modifiedAt: '', messageCount: 1,
+        }
+        sessionStoreSnapshot.sessions = [listed]
+        const content = withAgentTeamRequest(draft.content)
+        const key = store.queueUserMessage(id, { ...draft, content, paused: true })
+        const send = () => store.sendQueuedUserMessage(id, key)
+        expect(send()).toBe(false)
+        ready()
+        store.setPreparingTurn(id, true)
+        expect(send()).toBe(false)
+        store.setPreparingTurn(id, false)
+        store.setSwitchingProject(id, true)
+        expect(send()).toBe(false)
+        store.setSwitchingProject(id, false)
+        listed.workDirExists = false
+        expect(send()).toBe(false)
+        listed.workDirExists = true
+        listed.agentProfile = 'lean'
+        expect(canSendQueuedUserMessage(session(), row(), listed)).toBe(false)
+        expect(send()).toBe(false)
+        listed.agentProfile = undefined
+        useSettingsStore.setState({ agentTeamsEnabled: false })
+        expect(send()).toBe(false)
+        useSettingsStore.setState({ agentTeamsEnabled: true })
+        vi.mocked(wsManager.isSynchronized).mockReturnValueOnce(false)
+        expect(send()).toBe(false)
+        expect(frames()).toEqual([])
+        expect(send()).toBe(true)
+        expect(frames()).toMatchObject([{ content, attachments }])
+      })
+
+      it('keeps the refusal paused and retries an explicit edit with its files and a fresh identity', () => {
+        const store = useChatStore.getState()
+        ready()
+        vi.mocked(wsManager.createClientMessageId).mockReturnValueOnce('first').mockReturnValueOnce('retry')
+        const key = store.queueUserMessage(id, draft)
+        expect(store.sendQueuedUserMessage(id, key)).toBe(true)
+        receive({ type: 'status', state: 'thinking', clientMessageId: 'first', stopTurnId: 'old' })
+        receive({ type: 'error', code: 'RUNTIME_BUSY', clientMessageId: 'first', message: 'Not sent' })
+        expect(session().queuedUserMessages).toMatchObject([{ ...draft, id: 'first', delivery: 'rejected', paused: true }])
+        expect(store.sendQueuedUserMessage(id, 'first')).toBe(false)
+        receive({ type: 'status', state: 'idle' })
+        expect(store.updateQueuedUserMessage(id, 'first', 'Edited')).toBe(true)
+        expect(store.sendQueuedUserMessage(id, 'first')).toBe(true)
+        receive({ type: 'user_message_replay', messageUuid: 'old', content: draft.content })
+        expect(session().pendingCliInputs).toMatchObject([{ id: 'retry', paused: true, recoveredFromRewind: true }])
+        receive({ type: 'status', state: 'thinking', clientMessageId: 'retry', stopTurnId: 'new' })
+        receive({ type: 'input_turn_start', messageUuids: ['new'] })
+        receive({ type: 'error', code: 'RUNTIME_BUSY', clientMessageId: 'retry', message: 'Late refusal' })
+        receive({ type: 'user_message_replay', messageUuid: 'new', content: 'Edited' })
+        expect(session().queuedUserMessages).toEqual([])
+        expect(session().messages.find(item => item.id === 'retry')).toMatchObject({ transcriptMessageId: 'new', attachments: displayAttachments })
+        expect(frames()).toMatchObject([{ clientMessageId: 'first' }, { clientMessageId: 'retry', content: 'Edited', attachments }])
+      })
+
+      it.each(['editing', 'saved'] as const)('retires the accepted original on a delayed receipt while %s', phase => {
+        const store = useChatStore.getState()
+        ready()
+        vi.mocked(wsManager.createClientMessageId).mockReturnValueOnce('first')
+        const key = store.queueUserMessage(id, draft)
+        store.sendQueuedUserMessage(id, key)
+        receive({ type: 'status', state: 'thinking', clientMessageId: 'first', stopTurnId: 'mine' })
+        receive({ type: 'error', code: 'RUNTIME_BUSY', clientMessageId: 'first', message: 'Not sent' })
+        receive({ type: 'status', state: 'idle' })
+        store.setQueuedUserMessageEdit(id, 'first', { text: draft.content, mentions: [] })
+        if (phase === 'saved') expect(store.updateQueuedUserMessage(id, 'first', draft.content)).toBe(true)
+        receive({ type: 'input_turn_snapshot', messageUuids: ['mine'] })
+        if (phase === 'editing') {
+          expect(session().queuedEdit).toMatchObject({ originalAccepted: true, text: draft.content })
+          store.setQueuedUserMessageEdit(id, 'first')
+        }
+        expect(store.sendQueuedUserMessage(id, 'first')).toBe(false)
+        expect(session().queuedUserMessages).toEqual([])
+        expect(frames()).toHaveLength(1)
+      })
+
+      it('recovers the refused files on a delayed replay while keeping the changed edit separate', () => {
+        const store = useChatStore.getState()
+        ready()
+        vi.mocked(wsManager.createClientMessageId).mockReturnValueOnce('first')
+        const key = store.queueUserMessage(id, draft)
+        store.sendQueuedUserMessage(id, key)
+        receive({ type: 'status', state: 'thinking', clientMessageId: 'first', stopTurnId: 'mine' })
+        receive({ type: 'error', code: 'RUNTIME_BUSY', clientMessageId: 'first', message: 'Not sent' })
+        receive({ type: 'status', state: 'idle' })
+        store.setQueuedUserMessageEdit(id, 'first', { text: 'Different', mentions: [] })
+        receive({ type: 'user_message_replay', messageUuid: 'mine', content: draft.content })
+        expect(session().messages).toMatchObject([{ transcriptMessageId: 'mine', attachments: displayAttachments }])
+        expect(store.updateQueuedUserMessage(id, 'first', 'Different')).toBe(true)
+        expect(row()).toMatchObject({ content: 'Different', attachments, paused: true, recoveredFromRewind: true })
+        expect(frames()).toHaveLength(1)
+      })
+
+      it('prevents a second explicit send while the transport is writing the first one', () => {
+        const store = useChatStore.getState()
+        ready()
+        const key = store.queueUserMessage(id, draft)
+        let duplicate: boolean | undefined
+        sendMock.mockImplementationOnce(() => { duplicate = store.sendQueuedUserMessage(id, key) })
+        expect(store.sendQueuedUserMessage(id, key)).toBe(true)
+        expect(duplicate).toBe(false)
+        expect(session().queuedUserMessages).toEqual([])
+        expect(frames()).toHaveLength(1)
+      })
+
+      it('waits for the original socket to resynchronize and prevents replacement after an unacknowledged write', () => {
+        const store = useChatStore.getState()
+        const change = connectionStateHandlers.get(id)!
+        const reconnect = () => {
+          change('reconnecting')
+          change('connected')
+          receive({ type: 'session_state', turnState: 'idle' })
+        }
+        ready()
+        const key = store.queueUserMessage(id, draft)
+        reconnect()
+        expect(store.sendQueuedUserMessage(id, key)).toBe(false)
+        ready()
+        vi.mocked(wsManager.createClientMessageId).mockReturnValueOnce('written')
+        expect(store.sendQueuedUserMessage(id, key)).toBe(true)
+        reconnect()
+        ready()
+        expect(store.discardUnconfirmedUserMessage(id, 'written')).toBe(false)
+        expect(canReplaceUnconfirmedUserMessage(session().messages[0], session().pendingCliInputs)).toBe(false)
+        expect(store.sendQueuedUserMessage(id, key)).toBe(false)
+        expect(frames()).toHaveLength(1)
+      })
+
+      it('locks an ambiguous CLI write until its own receipt restores the original files', () => {
+        const store = useChatStore.getState()
+        ready()
+        const key = store.queueUserMessage(id, draft)
+        vi.mocked(wsManager.createClientMessageId).mockReturnValueOnce('attempt')
+        sendMock.mockImplementationOnce(() => { throw new Error('outcome unknown') })
+        expect(store.sendQueuedUserMessage(id, key)).toBe(false)
+        expect(row()).toMatchObject({ ...draft, paused: true, delivery: 'uncertain' })
+        expect(store.sendQueuedUserMessage(id, key)).toBe(false)
+        receive({ type: 'status', state: 'thinking', clientMessageId: 'attempt', stopTurnId: 'mine' })
+        receive({ type: 'input_turn_snapshot', messageUuids: ['peer'] })
+        expect(row()).toMatchObject({ id: key, paused: true, delivery: 'uncertain' })
+        receive({ type: 'user_message_replay', content: draft.content, messageUuid: 'mine' })
+        expect(session().queuedUserMessages).toEqual([])
+        expect(session().messages).toMatchObject([{ id: 'attempt', transcriptMessageId: 'mine', attachments: displayAttachments }])
+        expect(frames()).toHaveLength(1)
+      })
+
+      it('keeps an unconfirmed ACP attachment paused through disconnect and accepts its late receipt once', () => {
+        const store = useChatStore.getState()
+        ready()
+        receive({ type: 'antigravity_session', state: 'active' })
+        const key = store.queueUserMessage(id, draft)
+        expect(store.sendQueuedUserMessage(id, key)).toBe(true)
+        const attachmentRequestId = frames()[0].attachmentRequestId
+        expect(session().pendingRuntimeAttachment).toMatchObject({ ...draft, paused: true })
+        connectionStateHandlers.get(id)!('reconnecting')
+        connectionStateHandlers.get(id)!('connected')
+        receive({ type: 'session_state', turnState: 'idle' })
+        ready()
+        expect(row()).toMatchObject({ ...draft, paused: true, delivery: 'uncertain' })
+        expect(store.sendQueuedUserMessage(id, attachmentRequestId)).toBe(false)
+        receive({ type: 'user_message_replay', content: draft.content, attachmentRequestId, messageUuid: 'received' })
+        expect(session().queuedUserMessages).toEqual([])
+        expect(session().messages).toMatchObject([{ transcriptMessageId: 'received', attachments: displayAttachments }])
+        expect(frames()).toHaveLength(1)
+      })
+
+      it.each(['project', 'remote', 'bridge'])('rejects a different phone %s after the recovery was queued', change => {
+        const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+        const host = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+        onTestFinished(() => host.mockRestore())
+        const store = useChatStore.getState()
+        ready()
+        useChatStore.setState({ sessions: { [id]: { ...session(), historyStatus: 'ready' } } })
+        const key = store.queueUserMessage(id, draft)
+        expect(canSendQueuedUserMessage(session(), row())).toBe(true)
+        if (change === 'project') workspace.projectRoot = '/other'
+        if (change === 'remote') workspace.remote = true
+        if (change === 'bridge') host.mockReturnValue(new phone.PhoneWorkspace({ postMessage: vi.fn() }))
+        expect(store.sendQueuedUserMessage(id, key)).toBe(false)
+        expect(frames()).toEqual([])
+        expect(workspace.getQueue(id)).toMatchObject([{ ...draft, paused: true }])
+      })
+
+      it('never forwards an edited recovery to a new desktop host reusing the session id', () => {
+        vi.stubGlobal('desktopHost', { isDesktop: true })
+        onTestFinished(() => { vi.unstubAllGlobals() })
+        const store = useChatStore.getState()
+        ready()
+        const key = store.queueUserMessage(id, { ...draft, paused: true })
+        expect(store.updateQueuedUserMessage(id, key, 'Private')).toBe(true)
+        endConnection()
+        store.handleServerMessage(id, { type: 'permission_requests_snapshot', turnActive: false })
+        expect(canSendQueuedUserMessage(session(), row())).toBe(false)
+        expect(store.sendQueuedUserMessage(id, key)).toBe(false)
+        expect(row()).toMatchObject({ content: 'Private', attachments, paused: true })
+        expect(frames()).toEqual([])
+      })
     })
 
     function queuePair() {
@@ -3170,6 +3853,48 @@ describe('chatStore session CLI runtime', () => {
       }
     })
 
+    it('sends a .png directory to a text-only ACP session as a file', () => {
+      receive({ type: 'antigravity_session', state: 'active', image: false })
+      const directory = { type: 'file' as const, path: '/repo/icons.png', name: 'icons.png', isDirectory: true }
+      expect(useChatStore.getState().sendMessage(TEST_SESSION_ID, 'check', [directory])).not.toBe(false)
+      expect(frames()).toMatchObject([{ attachments: [directory] }])
+    })
+
+    it('preserves a .png directory on the visible message and its confirmed replay', () => {
+      const directory = { type: 'file' as const, path: 'icons.png', name: 'icons.png', isDirectory: true }
+      const attachments = [{ ...directory, path: '/repo/icons.png' }]
+      useChatStore.getState().sendMessage(TEST_SESSION_ID, 'check', attachments, { displayAttachments: [directory] })
+      expect(frames()).toMatchObject([{ attachments }])
+      expect(session().messages).toMatchObject([{ attachments: [directory] }])
+      receive({ type: 'user_message_replay', content: '@"/repo/icons.png" check', messageUuid: 'mine' })
+      expect(session().messages).toMatchObject([{ transcriptMessageId: 'mine', attachments: [directory] }])
+    })
+
+    it('keeps .png directories on both sides of a recovered phone first draft', () => {
+      const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+      const host = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+      onTestFinished(() => host.mockRestore())
+      const id = TEST_SESSION_ID
+      const directory = { type: 'file' as const, path: '/repo/icons.png', name: 'icons.png', isDirectory: true }
+      workspace.saveSessionDraft(id, {
+        input: 'check', attachments: [{ ...directory, id: 'folder' }], pendingFirstSend: true, pendingFirstUuid: 'mine',
+        workspaceReferences: [
+          { kind: 'file', id: 'ref', path: 'docs.png', absolutePath: '/repo/docs.png', name: 'docs.png', isDirectory: true },
+          { kind: 'chat-selection', id: 'quote', name: 'quote', path: '', quote: 'context' },
+        ],
+      })
+      workspace.saveSessionDraft(id, { input: 'later', attachments: [] })
+      reconcileFirstDraft(workspace, id, { ...session(), historyStatus: 'ready', connectionSnapshotReady: true })
+      const head = session().queuedUserMessages![0]!
+      expect(head.attachments).toMatchObject([directory, { path: '/repo/docs.png', isDirectory: true }])
+      expect(head.displayAttachments).toMatchObject([
+        directory, { path: 'docs.png', isDirectory: true }, { referenceKind: 'chat-selection', quote: 'context' },
+      ])
+      expect(head.attachments![0]).toBe(head.displayAttachments![0])
+      expect(frames()).toEqual([])
+      expect(workspace.getSessionDraft(id)?.input).toBe('later')
+    })
+
     it('promotes the phone followup while keeping an edited first prompt independent of its receipt', () => {
       const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
       const host = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
@@ -3669,6 +4394,16 @@ describe('phone first draft attachment identity', () => {
     expect(messages).toMatchObject([{ content: input, modelContent: replay, transcriptMessageId: 'received' }])
     reconcileFirstDraft(workspace, id, { ...session, messages })
     expect(workspace.hasSessionDraft(id)).toBe(false)
+  })
+
+  it.each([false, true])('matches a first draft directory only when the replay carries its path (present=%s)', present => {
+    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    const folder = { id: 'ref', kind: 'file' as const, name: 'icons.png', path: 'icons.png', absolutePath: '/repo/icons.png', isDirectory: true }
+    workspace.markFirstDraftPending(id, { input: 'review', attachments: [], workspaceReferences: [folder] }, 'review')
+    const attachments = present ? [{ type: 'file' as const, name: folder.name, path: folder.absolutePath, isDirectory: true }] : undefined
+    const retry = reconcileFirstDraft(workspace, id, { ...session, messages: [{ ...row, attachments }] })
+    if (present) expect(workspace.hasSessionDraft(id)).toBe(false)
+    else expect(retry?.workspaceReferences).toEqual([folder])
   })
 
   it('uses a known first UUID before legacy attachment checks and promotes only its followup', () => {
@@ -5145,6 +5880,46 @@ describe('chatStore history mapping', () => {
       await vi.waitFor(() => expect(session().historyRecoveryStatus).toBe('ready'))
       expect(session().activeGoal).toMatchObject({ ...wait, objective: 'ship docs' })
       expect(session().messages).toEqual([])
+    })
+
+    it.each([
+      ['loadHistory', 'full'], ['loadHistory', 'paged'],
+      ['reloadHistory', 'full'], ['reloadHistory', 'paged'],
+    ] as const)('fills a cold live wait from %s with %s history', async (method, mode) => {
+      useChatStore.setState({ sessions: { [id]: makeSession({ activeGoal: null, chatState: 'idle' }) } })
+      const history = Promise.withResolvers<SessionHistoryPage>()
+      vi.mocked(sessionsApi.getFullHistory).mockReturnValueOnce(history.promise)
+      const load = useChatStore.getState()[method](id)
+      await vi.waitFor(() => expect(sessionsApi.getFullHistory).toHaveBeenCalled())
+      notify(wait)
+      const updatedAt = session().activeGoal?.updatedAt
+      if (mode === 'paged') {
+        vi.mocked(sessionsApi.getHistoryRecovery).mockResolvedValueOnce({
+          status: 'ready', sourceVersion: 'v1', omittedRecords: 0, messages: [base], tokenUsage: null,
+        })
+        history.resolve({
+          messages: [], page: { historyComplete: false, sourceVersion: 'v1', nextCursor: 'older', hasMore: true, scannedBytes: 10, omittedOversizedEntries: 0 },
+        })
+      } else {
+        history.resolve({ messages: [base] })
+      }
+      await load
+      await vi.waitFor(() => expect(session().historyRecoveryStatus).toBe('ready'))
+      expect(session().activeGoal).toMatchObject({ ...wait, objective: 'ship docs', updatedAt })
+      expect(session().messages.filter(row => row.type === 'goal_event' && row.status === 'waiting_team')).toHaveLength(1)
+    })
+
+    it.each(['cleared', 'replaced'])('keeps a cold live wait independent of the %s goal', async action => {
+      useChatStore.setState({ sessions: { [id]: makeSession({ activeGoal: null, chatState: 'idle' }) } })
+      const history = Promise.withResolvers<SessionHistoryPage>()
+      vi.mocked(sessionsApi.getFullHistory).mockReturnValueOnce(history.promise)
+      const load = useChatStore.getState().loadHistory(id)
+      notify({ action })
+      notify(wait)
+      history.resolve({ messages: [base] })
+      await load
+      expect(session().activeGoal).toMatchObject(wait)
+      expect(session().activeGoal?.objective).toBeUndefined()
     })
 
     it.each(['loadHistory', 'reloadHistory'] as const)('protects a live wait before the first %s page and a later clear during recovery', async method => {
@@ -14397,6 +15172,25 @@ describe('chatStore history mapping', () => {
     expect(session.chatState).toBe('permission_pending')
   })
 
+  it.each([false, true])('preserves synchronous Computer Use resolution and same-id replacement (%s)', replace => {
+    const id = TEST_SESSION_ID
+    useChatStore.setState({ sessions: { [id]: makeSession() } })
+    const store = useChatStore.getState()
+    const request = { requestId: 'cu', reason: 'first', apps: [], requestedFlags: {}, screenshotFiltering: 'native' as const }
+    const receive = (frame: ServerMessage) => store.handleServerMessage(id, frame)
+    receive({ type: 'computer_use_permission_request', requestId: 'cu', request })
+    sendMock.mockImplementationOnce(() => {
+      receive({ type: 'permission_resolved', permissionType: 'computer_use', requestId: 'cu', allowed: false })
+      if (replace) receive({ type: 'computer_use_permission_request', requestId: 'cu', request: { ...request, reason: 'next' } })
+    })
+    store.respondToComputerUsePermission(id, 'cu', {
+      granted: [], denied: [], flags: { clipboardRead: false, clipboardWrite: false, systemKeyCombos: false },
+    })
+    const session = store.getSession(id)
+    expect(session.pendingComputerUsePermission?.request.reason).toBe(replace ? 'next' : undefined)
+    expect(session.pendingComputerUsePermissions?.cu?.submitting).toBeFalsy()
+  })
+
   it('shows an unknown Computer Use outcome on replay until rejection or an empty snapshot', () => {
     const store = useChatStore.getState()
     store.connectToSession(TEST_SESSION_ID, { minimalBootstrap: true, prewarm: false })
@@ -14629,6 +15423,26 @@ describe('chatStore history mapping', () => {
       receive(question)
     })
 
+    it('selects only the actionable permission matching the synchronized owner and request', () => {
+      const session = useChatStore.getState().getSession(id)
+      const request = current()!
+      expect(getActionablePermission(undefined, requestId)).toBeUndefined()
+      expect(getActionablePermission(session, 'other')).toBeUndefined()
+      expect(getActionablePermission(session, requestId)).toBe(request)
+      expect(getActionablePermission({ ...session, awaitingReconnectSync: true }, requestId)).toBeUndefined()
+      expect(getActionablePermission({ ...session, connectionState: 'disconnected' }, requestId)).toBeUndefined()
+      const legacy = makeSession({ pendingPermission: request })
+      expect(getActionablePermission(legacy, requestId)).toBe(request)
+      for (const invalid of [{ requestId: 'other' }, { sourceConflict: true }, { submitting: true }]) {
+        const cached = makeSession({ pendingPermissions: { [requestId]: { ...request, ...invalid } } })
+        expect(getActionablePermission(cached, requestId)).toBeUndefined()
+      }
+      receive({ ...question, requestInstanceId: 'second', agentId: 'worker' })
+      expect(getActionablePermission(useChatStore.getState().getSession(id), requestId)).toMatchObject({
+        requestInstanceId: 'second', agentId: 'worker',
+      })
+    })
+
     it('sends the owner-issued instance with activity and the response, keeping its lock through refresh', () => {
       const store = useChatStore.getState()
       expect(store.recordAskUserQuestionActivity(id, requestId)).toBe(true)
@@ -14714,6 +15528,27 @@ describe('chatStore history mapping', () => {
       expect(useChatStore.getState().respondToPermission(id, requestId, true)).toBe(true)
       expect(current()?.requestInstanceId).toBe('second')
       expect(current()?.submitting).toBeFalsy()
+      expect(sendMock).toHaveBeenCalledTimes(1)
+    })
+
+    it('ignores retired replays after a synchronous replacement, resolution or snapshot removal', () => {
+      const store = useChatStore.getState()
+      const second = { ...question, requestInstanceId: 'second' }
+      sendMock.mockImplementationOnce(() => receive(second))
+      expect(store.respondToPermission(id, requestId, true)).toBe(true)
+      const active = current()
+      receive(question)
+      expect(current()).toBe(active)
+      expect(current()?.requestInstanceId).toBe('second')
+      expect(current()?.submitting).toBeFalsy()
+      receive({ type: 'permission_resolved', requestId, permissionType: 'tool', requestInstanceId: 'second', allowed: true })
+      receive(second)
+      expect(current()).toBeNull()
+      const third = { ...question, requestInstanceId: 'third' }
+      receive(third)
+      receive({ type: 'permission_requests_snapshot', toolRequestIds: [], turnActive: false })
+      receive(third)
+      expect(current()).toBeNull()
       expect(sendMock).toHaveBeenCalledTimes(1)
     })
 

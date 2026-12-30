@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { sessionsApi, type LiveSessionActivity } from '../../api/sessions'
+import { subscribeConnection } from '../../api/connectionLifetime'
 import { isDocumentVisible } from '../../hooks/useSessionListAutoRefresh'
 
 export const LIVE_ACTIVITY_POLL_MS = 5_000
@@ -21,7 +22,10 @@ export function useLiveSessionActivity(enabled = true): LiveActivityMap {
   const [activity, setActivity] = useState<LiveActivityMap>(EMPTY)
 
   useEffect(() => {
-    if (!enabled) return
+    if (!enabled) {
+      setActivity(EMPTY)
+      return
+    }
     let cancelled = false
     let controller: AbortController | null = null
 
@@ -38,16 +42,21 @@ export function useLiveSessionActivity(enabled = true): LiveActivityMap {
         .catch(() => undefined)
     }
 
+    const unsubscribe = subscribeConnection(() => {
+      controller?.abort()
+      setActivity(EMPTY)
+    })
     poll()
     const timer = window.setInterval(poll, LIVE_ACTIVITY_POLL_MS)
     document.addEventListener('visibilitychange', poll)
     return () => {
       cancelled = true
+      unsubscribe()
       controller?.abort()
       window.clearInterval(timer)
       document.removeEventListener('visibilitychange', poll)
     }
   }, [enabled])
 
-  return activity
+  return enabled ? activity : EMPTY
 }

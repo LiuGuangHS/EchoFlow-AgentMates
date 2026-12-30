@@ -2,6 +2,8 @@ import { act, renderHook, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError } from '../../api/client'
 import { trajectoryApi } from '../../api/trajectory'
+import * as phone from '../../lib/phoneWorkspace'
+import { toolHasResult } from '../../lib/trajectory/viewModel'
 import type { TrajectoryPage, TrajectoryRow, TrajectoryRowDetail } from '../../types/trajectory'
 import { clearTrajectoryDataCache, useTrajectoryData } from './useTrajectoryData'
 import { clearTrajectoryDetailCache, useRowDetail } from './useTrajectoryDetail'
@@ -36,6 +38,197 @@ describe('trajectory history readers', () => {
     vi.resetAllMocks()
     clearTrajectoryDataCache()
     clearTrajectoryDetailCache()
+  })
+
+  it('keeps the local summary cache separate and drops snapshots, tool arguments, results and host errors', async () => {
+    const host = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    host.projectRoot = '/repo'
+    host.connected = true
+    const current = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(host)
+    const local = { ...options, sessionId: '7bb3e036-fbf7-41b3-88c7-d2c3e7dd4572', phone: host }
+    const usage = { input: 20, output: 5, cacheRead: 2, cacheWrite: 0, extra: 'private usage record' }
+    const metrics = { requestId: 'round', durationMs: 640, preview: 'private request record' }
+    getPage.mockResolvedValueOnce(page({
+      rows: [{ ...row, usage }, {
+        ...row, kind: 'tool', id: 't:1', toolName: 'Bash', preview: 'private command',
+        inputSummary: 'private input', resultPreview: 'private result', resultTs: '',
+      }],
+      requestMetrics: [metrics],
+      snapshots: [{ ...row, kind: 'system', preview: 'private prompt' }],
+      olderCursor: 'older',
+    })).mockRejectedValueOnce(new Error('private transcript path'))
+      .mockRejectedValueOnce(new Error('private live error'))
+    const view = renderHook((running: boolean) => useTrajectoryData({ ...local, running }), { initialProps: true })
+    try {
+      await waitFor(() => expect(view.result.current.state.version).toBe(1))
+      await act(async () => { await view.result.current.loadOlder() })
+      expect(view.result.current.state).toMatchObject({ error: null, olderError: 'trajectory.loadFailed' })
+      await act(async () => { view.rerender(false) })
+      expect(getPage.mock.calls[2]![1]).toMatchObject({ after: 'tail' })
+      view.unmount()
+      const cached = renderHook(() => useTrajectoryData({ ...local, visible: false }))
+      const { rows, snapshots, error, olderError } = cached.result.current.state
+      expect(snapshots).toEqual([])
+      expect(error).toBe('trajectory.loadFailed')
+      expect(olderError).toBe('trajectory.loadFailed')
+      expect(JSON.stringify([Array.from(rows.values()), error, olderError])).not.toContain('private')
+      expect(rows.get(row.id)).toMatchObject({ durationMs: 640, usage: { input: 20, output: 5, cacheRead: 2, cacheWrite: 0 } })
+      expect(toolHasResult(rows.get('t:1')!)).toBe(true)
+      const desktop = renderHook(() => useTrajectoryData({ ...options, sessionId: local.sessionId, visible: false }))
+      expect(desktop.result.current.state.rows.size).toBe(0)
+      cached.unmount()
+      desktop.unmount()
+    } finally {
+      current.mockRestore()
+      clearTrajectoryDataCache()
+    }
+  })
+
+  it('never reuses a previous phone page or cursor for the same session on another computer', async () => {
+    const sessionId = '7bb3e036-fbf7-41b3-88c7-d2c3e7dd4572'
+    const first = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    const next = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    first.connected = true
+    next.connected = true
+    first.projectRoot = '/repo'
+    const current = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(first)
+    getPage.mockResolvedValueOnce(page({ tailToken: 'previous-tail', olderCursor: 'previous-cursor' }))
+      .mockResolvedValueOnce(page({ rows: [], tailToken: 'new-tail' }))
+    const view = renderHook(({ host, visible }) => useTrajectoryData({ ...options, sessionId, phone: host, visible }), {
+      initialProps: { host: first, visible: true },
+    })
+    try {
+      await waitFor(() => expect(view.result.current.state.tailToken).toBe('previous-tail'))
+      current.mockReturnValue(next)
+      view.rerender({ host: next, visible: false })
+      expect(view.result.current.state.rows.size).toBe(0)
+      expect(view.result.current.state.olderCursor).toBeNull()
+      view.rerender({ host: next, visible: true })
+      await waitFor(() => expect(view.result.current.state.tailToken).toBe('new-tail'))
+      expect(getPage.mock.calls[1]![1]?.after).toBeUndefined()
+      expect(getPage.mock.calls[1]![1]?.cursor).toBeUndefined()
+    } finally {
+      view.unmount()
+      current.mockRestore()
+      clearTrajectoryDataCache()
+    }
+  })
+
+  it('discards concurrent history on revoked access and refreshes a rewritten paired transcript from the tail', async () => {
+    const host = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    host.connected = true
+    host.remote = true
+    const current = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(host)
+    const paired = { ...options, sessionId: '7bb3e036-fbf7-41b3-88c7-d2c3e7dd4572', phone: host }
+    const oldPage = deferred<TrajectoryPage>()
+    getPage.mockResolvedValueOnce(page({ olderCursor: 'before' }))
+      .mockReturnValueOnce(oldPage.promise)
+      .mockRejectedValueOnce(new ApiError(401, {}))
+      .mockResolvedValueOnce(page({ tailToken: 'reauthorized' }))
+      .mockRejectedValueOnce(new ApiError(409, {}))
+      .mockResolvedValueOnce(page({ tailToken: 'rewritten', rows: [] }))
+    const view = renderHook((running: boolean) => useTrajectoryData({ ...paired, running }), { initialProps: true })
+    try {
+      await waitFor(() => expect(view.result.current.state.olderCursor).toBe('before'))
+      act(() => { void view.result.current.loadOlder() })
+      await act(async () => { view.rerender(false) })
+      expect(getPage.mock.calls[2]![1]).toMatchObject({ after: 'tail' })
+      expect(getPage.mock.calls[1]![2]?.signal?.aborted).toBe(true)
+      await act(async () => oldPage.resolve(page()))
+      expect(view.result.current.state).toMatchObject({ status: 'error', olderCursor: null, tailToken: null })
+      expect(view.result.current.state.rows.size).toBe(0)
+      view.rerender(true)
+      await act(async () => { view.rerender(false) })
+      expect(getPage).toHaveBeenCalledTimes(3)
+      await act(async () => { await view.result.current.reload() })
+      view.rerender(true)
+      await act(async () => { view.rerender(false) })
+      expect(getPage.mock.calls[4]![1]).toMatchObject({ after: 'reauthorized' })
+      expect(getPage.mock.calls[5]![1]?.after).toBeUndefined()
+      expect(view.result.current.state.tailToken).toBe('rewritten')
+      expect(view.result.current.state.rows.size).toBe(0)
+    } finally {
+      view.unmount()
+      current.mockRestore()
+      clearTrajectoryDataCache()
+    }
+  })
+
+  it('clears a denied phone history page and starts from a fresh tail when the user reopens it', async () => {
+    const host = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    host.connected = true
+    const current = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(host)
+    const paired = { ...options, phone: host }
+    getPage.mockResolvedValueOnce(page({ olderCursor: 'before' }))
+      .mockRejectedValueOnce(new ApiError(403, { error: 'private host path' }))
+      .mockResolvedValueOnce(page({ rows: [], tailToken: 'authorized' }))
+    try {
+      const first = renderHook(() => useTrajectoryData(paired))
+      await waitFor(() => expect(first.result.current.state.olderCursor).toBe('before'))
+      await act(async () => { await first.result.current.loadOlder() })
+      expect(first.result.current.state).toMatchObject({
+        status: 'error', error: 'trajectory.loadFailed', olderError: null, olderCursor: null, tailToken: null,
+      })
+      expect(first.result.current.state.rows.size).toBe(0)
+      first.unmount()
+      const reopened = renderHook(() => useTrajectoryData(paired))
+      await waitFor(() => expect(reopened.result.current.state.tailToken).toBe('authorized'))
+      expect(getPage).toHaveBeenCalledTimes(3)
+      expect(getPage.mock.calls[2]![1]?.cursor).toBeUndefined()
+      expect(getPage.mock.calls[2]![1]?.after).toBeUndefined()
+    } finally {
+      current.mockRestore()
+    }
+  })
+
+  it('retries a failed phone rewind from the tail without appending to the obsolete transcript', async () => {
+    const host = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    host.connected = true
+    host.remote = true
+    const current = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(host)
+    getPage.mockResolvedValueOnce(page({ olderCursor: 'obsolete' }))
+      .mockRejectedValueOnce(new ApiError(409, { error: 'private conflict' }))
+      .mockRejectedValueOnce(new Error('private read failure'))
+      .mockResolvedValueOnce(page({ rows: [], tailToken: 'rewritten' }))
+    try {
+      const view = renderHook(() => useTrajectoryData({ ...options, phone: host }))
+      await waitFor(() => expect(view.result.current.state.olderCursor).toBe('obsolete'))
+      await act(async () => { expect(await view.result.current.loadOlder()).toBe(false) })
+      expect(view.result.current.state).toMatchObject({
+        status: 'error', error: 'trajectory.loadFailed', olderError: 'trajectory.loadFailed', loadingOlder: false,
+      })
+      await act(async () => { expect(await view.result.current.loadOlder()).toBe(false) })
+      expect(getPage).toHaveBeenCalledTimes(3)
+      await act(async () => { await view.result.current.retry() })
+      expect(getPage).toHaveBeenCalledTimes(4)
+      expect(getPage.mock.calls[3]![1]?.after).toBeUndefined()
+      expect(getPage.mock.calls[3]![1]?.cursor).toBeUndefined()
+      expect(view.result.current.state).toMatchObject({ tailToken: 'rewritten', error: null, olderError: null })
+      expect(view.result.current.state.rows.size).toBe(0)
+    } finally {
+      current.mockRestore()
+    }
+  })
+
+  it('aborts a phone read in the background and ignores its reply after resuming', async () => {
+    const host = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    host.connected = true
+    const current = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(host)
+    const pending = deferred<TrajectoryPage>()
+    getPage.mockReturnValueOnce(pending.promise).mockResolvedValueOnce(page({ tailToken: 'resumed' }))
+    const view = renderHook(() => useTrajectoryData({ ...options, phone: host }))
+    try {
+      act(() => { window.dispatchEvent(new Event('phone-background')) })
+      expect(getPage.mock.calls[0]![2]?.signal?.aborted).toBe(true)
+      expect(getPage).toHaveBeenCalledTimes(1)
+      await act(async () => { window.dispatchEvent(new Event('phone-foreground')) })
+      await act(async () => pending.resolve(page({ tailToken: 'obsolete' })))
+      expect(getPage).toHaveBeenCalledTimes(2)
+      expect(view.result.current.state.tailToken).toBe('resumed')
+    } finally {
+      view.unmount()
+      current.mockRestore()
+    }
   })
 
   it('coalesces concurrent reads and holds a late metric until its older response arrives', async () => {

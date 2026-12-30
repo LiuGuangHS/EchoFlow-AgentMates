@@ -5,15 +5,17 @@ import { legacyEnvName } from '../../../../src/shared/brandCompatibility'
 import { isFullProviderSettingsEnv } from '../../../../src/shared/providerModelSlots'
 import { providersApi } from '../../api/providers'
 import { endConnection } from '../../api/connectionLifetime'
-import { modelsApi } from '../../api/models'
+import { modelsApi, queueModelWrite } from '../../api/models'
 import { api, ApiError } from '../../api/client'
 import { getDesktopHost } from '../../lib/desktopHost'
 import * as phone from '../../lib/phoneWorkspace'
 import { useProviderStore } from '../../stores/providerStore'
+import { draftRuntimeKey, useSessionRuntimeStore } from '../../stores/sessionRuntimeStore'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { useUIStore } from '../../stores/uiStore'
 import { MAGPIE_BANNER_DISMISSED_KEY, useMagpieStore } from '../../stores/magpieStore'
 import { BUNDLED_PROVIDER_PRESETS } from '../../config/providerPresets'
+import { translate } from '../../i18n'
 import type { SavedProvider } from '../../types/provider'
 import { ProviderSettings } from './ProviderSettings'
 
@@ -124,9 +126,9 @@ describe('DeepSeek preset defaults', () => {
     await waitFor(() => expect(providersApi.create).toHaveBeenCalledWith(expect.objectContaining({
       presetId: 'deepseek', apiFormat: 'anthropic', requestCompatibility: { omitClientIdentity: true },
     })))
-    const settings = vi.mocked(providersApi.updateSettings).mock.lastCall?.[0]
-    expect(settings).not.toHaveProperty('requestCompatibility')
-    expect(settings).not.toHaveProperty('env.CLAUDE_CODE_PROVIDER_CLIENT_IDENTITY')
+    expect(JSON.parse(editor.value)).not.toHaveProperty('env.CLAUDE_CODE_PROVIDER_CLIENT_IDENTITY')
+    expect(providersApi.updateSettings).not.toHaveBeenCalled()
+    expect(vi.mocked(providersApi.create).mock.lastCall![0]).not.toHaveProperty('settingsChanges')
   })
 
   it('shares the Fable window edit across Flash slots, settings JSON and the saved provider', async () => {
@@ -145,9 +147,9 @@ describe('DeepSeek preset defaults', () => {
     await waitFor(() => expect(providersApi.create).toHaveBeenCalledWith(expect.objectContaining({
       modelContextWindows: expected,
     })))
-    expect(providersApi.updateSettings).toHaveBeenCalledWith(expect.objectContaining({
-      env: expect.objectContaining({ CLAUDE_CODE_MODEL_CONTEXT_WINDOWS: JSON.stringify(expected) }),
-    }))
+    expect(JSON.parse(editor.value).env.CLAUDE_CODE_MODEL_CONTEXT_WINDOWS).toBe(JSON.stringify(expected))
+    expect(providersApi.updateSettings).not.toHaveBeenCalled()
+    expect(vi.mocked(providersApi.create).mock.lastCall![0]).not.toHaveProperty('settingsChanges')
   })
 
   it('keeps explicit windows when reopening a marked model, changing IDs and returning to a shared ID', async () => {
@@ -253,9 +255,9 @@ describe('DeepSeek preset defaults', () => {
       modelContextWindows: { 'deepseek-flash': 222000 },
       model1mSupport: { main: true, fable: true, haiku: true, sonnet: true, opus: true },
     })))
-    expect(providersApi.updateSettings).toHaveBeenCalledWith(expect.objectContaining({
-      env: expect.objectContaining({ CLAUDE_CODE_MODEL_CONTEXT_WINDOWS: '{"deepseek-flash":222000}' }),
-    }))
+    expect(JSON.parse(editor.value).env.CLAUDE_CODE_MODEL_CONTEXT_WINDOWS).toBe('{"deepseek-flash":222000}')
+    expect(providersApi.updateSettings).not.toHaveBeenCalled()
+    expect(vi.mocked(providersApi.create).mock.lastCall![0]).not.toHaveProperty('settingsChanges')
   })
 
   it('keeps extra JSON window entries through manual edits and rejects an incomplete nested map', async () => {
@@ -841,10 +843,10 @@ describe('provider connection ownership', () => {
     const dialog = edit()
     fireEvent.change(dialog.getByLabelText(/API Key/, { selector: 'input' }), { target: { value: 'fixture-rotated' } })
     fireEvent.click(dialog.getByRole('button', { name: 'Save' }))
-    await dialog.findByRole('alert')
+    expect(await screen.findByRole('alert')).toHaveTextContent(translate('en', 'settings.providers.savedRefreshFailed'))
     expect(providersApi.update).toHaveBeenCalledOnce()
     expect(modelsApi.list).toHaveBeenCalledOnce()
-    fireEvent.click(dialog.getByRole('button', { name: 'Cancel' }))
+    expect(screen.queryByRole('dialog')).toBeNull()
     expect(card().queryByText(/317ms/)).toBeNull()
     expect(providersApi.test).toHaveBeenCalledOnce()
   })
@@ -1028,6 +1030,69 @@ describe('provider request compatibility', () => {
     expect(JSON.parse(field.value).env.CUSTOM_ENV).toBe('keep')
   })
 
+  it('pins the opening revision and keeps the draft on conflict until reopened with the latest provider', async () => {
+    const original = { ...provider, editRevision: 'a'.repeat(64) }
+    const changed = { ...provider, editRevision: 'b'.repeat(64), models: { ...provider.models, main: 'other-model' } }
+    vi.mocked(providersApi.list).mockResolvedValue({ providers: [original], activeId: null })
+    const dialog = await open()
+    const notes = dialog.getByRole('textbox', { name: 'Notes' })
+    fireEvent.change(notes, { target: { value: 'my draft' } })
+    vi.mocked(providersApi.list).mockResolvedValue({ providers: [changed], activeId: null })
+    await act(async () => useProviderStore.getState().fetchProviders())
+    const latest = { ...changed, editRevision: 'c'.repeat(64), apiKey: 'fake-new-key' }
+    vi.mocked(providersApi.list).mockResolvedValue({ providers: [latest], activeId: null })
+    vi.mocked(providersApi.update).mockRejectedValueOnce(new ApiError(409, { error: 'changed' }))
+    const save = dialog.getByRole('button', { name: 'Save' })
+    fireEvent.click(save)
+    const alert = await dialog.findByRole('alert')
+    expect(providersApi.update).toHaveBeenCalledExactlyOnceWith(provider.id, expect.objectContaining({
+      expectedRevision: original.editRevision, notes: 'my draft',
+    }))
+    expect(alert).toHaveTextContent(translate('en', 'settings.providers.editConflict'))
+    expect(notes).toHaveValue('my draft')
+    expect(save).toBeDisabled()
+    await waitFor(() => expect(useProviderStore.getState().providers).toEqual([latest]))
+    fireEvent.click(dialog.getByRole('button', { name: 'Cancel' }))
+    fireEvent.click(within(screen.getByTestId('provider-compat-provider')).getByRole('button', { name: 'Edit' }))
+    const reopened = within(screen.getByRole('dialog'))
+    expect(reopened.getByLabelText(/Main Model/, { selector: 'input' })).toHaveValue('other-model')
+    expect(reopened.getByLabelText(/API Key/, { selector: 'input' })).toHaveValue(latest.apiKey)
+    fireEvent.click(reopened.getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    expect(providersApi.update).toHaveBeenLastCalledWith(provider.id, expect.objectContaining({
+      expectedRevision: latest.editRevision, apiKey: latest.apiKey, models: latest.models,
+    }))
+  })
+
+  it.each(['settings', 'list'])('closes a committed creation when the %s refresh fails', async (failure) => {
+    const create = vi.spyOn(providersApi, 'create').mockResolvedValue({ provider })
+    render(<ProviderSettings />)
+    await screen.findByTestId('provider-compat-provider')
+    fireEvent.click(screen.getByRole('button', { name: 'Add Model' }))
+    const dialog = within(screen.getByRole('dialog'))
+    fireEvent.click(dialog.getByRole('button', { name: 'DeepSeek' }))
+    fireEvent.change(dialog.getAllByPlaceholderText('sk-...')[0]!, { target: { value: 'fake-create-key' } })
+    if (failure === 'list') vi.mocked(providersApi.list).mockRejectedValueOnce(new Error('offline'))
+    else vi.mocked(useSettingsStore.getState().fetchAll).mockRejectedValueOnce(new ApiError(409, {}))
+    await act(async () => { fireEvent.click(dialog.getByRole('button', { name: 'Add' })) })
+    expect(create).toHaveBeenCalledOnce()
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(screen.getByRole('alert')).toHaveTextContent(translate('en', 'settings.providers.savedRefreshFailed'))
+  })
+
+  it('closes a committed active edit when the store cannot refresh settings', async () => {
+    vi.mocked(providersApi.list).mockResolvedValue({ providers: [provider], activeId: provider.id })
+    vi.mocked(providersApi.update).mockResolvedValueOnce({ provider, modelSelectionCommitted: true })
+    const dialog = await open()
+    const refresh = vi.spyOn(modelsApi, 'list').mockRejectedValueOnce(new ApiError(409, {}))
+    vi.spyOn(modelsApi, 'getCurrent').mockResolvedValue({ model: { id: 'current', name: 'Current', context: '', description: '' } })
+    await act(async () => { fireEvent.click(dialog.getByRole('button', { name: 'Save' })) })
+    expect(providersApi.update).toHaveBeenCalledOnce()
+    expect(refresh).toHaveBeenCalledOnce()
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(screen.getByRole('alert')).toHaveTextContent(translate('en', 'settings.providers.savedRefreshFailed'))
+  })
+
   it('omits untouched 1M and proxy objects with extensions on rename', async () => {
     const saved = {
       ...provider,
@@ -1160,12 +1225,11 @@ describe('provider request compatibility', () => {
     expect(create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
       presetId: 'custom', baseUrl: env.ANTHROPIC_BASE_URL, apiKey: env.ANTHROPIC_AUTH_TOKEN,
       models: expect.objectContaining({ main: 'pasted-main' }),
+      settingsChanges: [{ env: true, key: 'CUSTOM_ENV', previous: 'before', value: 'after' }],
     }))
     expect(screen.queryByRole('dialog')).toBeNull()
     expect(providersApi.getSettings).toHaveBeenCalledOnce()
-    expect(providersApi.updateSettings).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-      env: expect.objectContaining({ CUSTOM_ENV: 'after', OTHER_ENV: 'keep' }),
-    }))
+    expect(providersApi.updateSettings).not.toHaveBeenCalled()
   })
 
   it('keeps provider fields when pasting a shared JSON fragment on a legacy host', async () => {
@@ -1187,9 +1251,8 @@ describe('provider request compatibility', () => {
       toolSearchEnabled: true, disableExperimentalBetas: true,
       models: saved.models, apiKey: saved.apiKey, baseUrl: saved.baseUrl,
     })
-    expect(providersApi.updateSettings).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-      env: expect.objectContaining({ CUSTOM_ENV: 'changed' }),
-    }))
+    expect(input.settingsChanges).toEqual([{ env: true, key: 'CUSTOM_ENV', previous: 'keep', value: 'changed' }])
+    expect(providersApi.updateSettings).not.toHaveBeenCalled()
   })
 
   it('applies a partial budget edit without resetting other compatibility options', async () => {
@@ -1244,8 +1307,32 @@ describe('provider request compatibility', () => {
       requestCompatibility: { ...saved.requestCompatibility, reasoning: 'unsupported' },
       toolSearchEnabled: false, disableExperimentalBetas: false, autoCompactWindow: 96000,
     })))
-    expect(providersApi.updateSettings).toHaveBeenCalledWith(expect.objectContaining({
-      env: expect.objectContaining({ CUSTOM_ENV: 'keep' }),
+    expect(providersApi.updateSettings).not.toHaveBeenCalled()
+    expect(vi.mocked(providersApi.update).mock.lastCall![1]).not.toHaveProperty('settingsChanges')
+  })
+
+  it('does not publish an inactive connection when saving a provider with a rejected edit', async () => {
+    const dialog = await open()
+    vi.mocked(providersApi.update).mockRejectedValueOnce(new Error('provider was deleted'))
+    fireEvent.click(dialog.getByRole('button', { name: 'Save' }))
+    expect(await dialog.findByRole('alert')).toBeVisible()
+    expect(providersApi.updateSettings).not.toHaveBeenCalled()
+    expect(providersApi.update).toHaveBeenCalledOnce()
+  })
+
+  it('keeps a failed settings edit open with the original JSON ready to retry', async () => {
+    const dialog = await open()
+    const editor = dialog.getByRole('textbox', { name: 'Settings JSON' }) as HTMLTextAreaElement
+    const settings = JSON.parse(editor.value)
+    settings.env.CUSTOM_ENV = 'changed'
+    fireEvent.change(editor, { target: { value: JSON.stringify(settings) } })
+    vi.mocked(providersApi.update).mockRejectedValueOnce(new ApiError(405, { error: 'Unsupported method' }))
+    fireEvent.click(dialog.getByRole('button', { name: 'Save' }))
+    expect(await dialog.findByRole('alert')).toBeVisible()
+    expect(JSON.parse(editor.value).env.CUSTOM_ENV).toBe('changed')
+    expect(providersApi.updateSettings).not.toHaveBeenCalled()
+    expect(providersApi.update).toHaveBeenCalledExactlyOnceWith(provider.id, expect.objectContaining({
+      settingsChanges: [{ env: true, key: 'CUSTOM_ENV', previous: 'keep', value: 'changed' }],
     }))
   })
 
@@ -1328,7 +1415,8 @@ describe('provider request compatibility', () => {
     await waitFor(() => expect(providersApi.update).toHaveBeenCalledWith(provider.id, expect.objectContaining({
       requestCompatibility: { ...provider.requestCompatibility, maxOutputTokens: 48000, omitClientIdentity: true },
     })))
-    expect(vi.mocked(providersApi.updateSettings).mock.lastCall?.[0]).not.toHaveProperty('requestCompatibility')
+    expect(providersApi.updateSettings).not.toHaveBeenCalled()
+    expect(vi.mocked(providersApi.update).mock.lastCall![1]).not.toHaveProperty('settingsChanges')
   })
 
   it('validates client identity edits in Anthropic JSON and clears the last option on save', async () => {
@@ -1410,20 +1498,44 @@ describe('provider request compatibility', () => {
     expect(screen.queryByRole('switch', clientIdentitySwitch)).toBeNull()
   })
 
-  it('stops an edit after disconnecting during the managed settings write', async () => {
+  it('discards a queued shared edit before it can reach a different connection', async () => {
     const dialog = await open()
-    let finish!: () => void
-    vi.mocked(providersApi.updateSettings).mockReturnValueOnce(new Promise(resolve => {
-      finish = () => resolve({ ok: true })
-    }))
+    const editor = dialog.getByRole('textbox', { name: 'Settings JSON' })
+    fireEvent.change(editor, { target: { value: '{"env":{"CUSTOM_ENV":"changed"}}' } })
+    const pending = Promise.withResolvers<void>()
+    const earlier = queueModelWrite(() => pending.promise)
     fireEvent.click(dialog.getByRole('button', { name: 'Save' }))
-    await waitFor(() => expect(providersApi.updateSettings).toHaveBeenCalledOnce())
     await act(async () => {
       endConnection()
-      finish()
+      pending.resolve()
+      await expect(earlier).rejects.toMatchObject({ name: 'AbortError' })
     })
     expect(providersApi.update).not.toHaveBeenCalled()
+    expect(providersApi.updateSettings).not.toHaveBeenCalled()
     expect(useSettingsStore.getState().fetchAll).not.toHaveBeenCalled()
+  })
+
+  it('stops an edit after disconnecting during the combined settings write', async () => {
+    const dialog = await open()
+    const pending = Promise.withResolvers<Awaited<ReturnType<typeof providersApi.update>>>()
+    vi.mocked(providersApi.update).mockReturnValueOnce(pending.promise)
+    const editor = dialog.getByRole('textbox', { name: 'Settings JSON' })
+    fireEvent.change(editor, { target: { value: '{"env":{"CUSTOM_ENV":"changed"}}' } })
+    fireEvent.click(dialog.getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(providersApi.update).toHaveBeenCalledExactlyOnceWith(provider.id, expect.objectContaining({
+      settingsChanges: [{ env: true, key: 'CUSTOM_ENV', previous: 'keep', value: 'changed' }],
+    })))
+    const replacement = { ...provider, name: 'New host' }
+    vi.mocked(providersApi.list).mockResolvedValue({ providers: [replacement], activeId: null })
+    await act(async () => endConnection())
+    expect(providersApi.list).toHaveBeenCalledTimes(2)
+    await act(async () => pending.resolve({ provider }))
+    expect(providersApi.update).toHaveBeenCalledOnce()
+    expect(providersApi.updateSettings).not.toHaveBeenCalled()
+    expect(providersApi.list).toHaveBeenCalledTimes(2)
+    expect(useProviderStore.getState().providers).toEqual([replacement])
+    expect(useSettingsStore.getState().fetchAll).not.toHaveBeenCalled()
+    expect(screen.queryByRole('alert')).toBeNull()
   })
 
   it('preserves the active environment and explicit custom JSON edits on an inactive card', async () => {
@@ -1439,8 +1551,10 @@ describe('provider request compatibility', () => {
     fireEvent.change(editor, { target: { value: JSON.stringify(edited) } })
     fireEvent.click(dialog.getByRole('button', { name: 'Save' }))
     await waitFor(() => expect(providersApi.update).toHaveBeenCalledOnce())
-    const settings = vi.mocked(providersApi.updateSettings).mock.lastCall?.[0]
-    expect(settings?.env).toEqual({ ANTHROPIC_MODEL: 'other-model', ANTHROPIC_BASE_URL: other.baseUrl, CUSTOM_ENV: 'changed' })
+    expect(vi.mocked(providersApi.update).mock.lastCall![1].settingsChanges).toEqual([
+      { env: true, key: 'CUSTOM_ENV', previous: 'keep', value: 'changed' },
+    ])
+    expect(providersApi.updateSettings).not.toHaveBeenCalled()
     expect(useSettingsStore.getState().fetchAll).not.toHaveBeenCalled()
   })
 
@@ -1454,7 +1568,7 @@ describe('provider request compatibility', () => {
     CUSTOM_ENV: 'keep', OTHER: 'original', REMOVE: 'old',
   }
 
-  it.each(['rename', 'budget'])('leaves the active environment intact if a %s edit fails after the first write', async edit => {
+  it.each(['rename', 'budget'])('leaves the active environment intact if a %s edit fails', async edit => {
     vi.mocked(providersApi.list).mockResolvedValue({ providers: [provider], activeId: provider.id })
     vi.mocked(providersApi.getSettings).mockResolvedValue({ env: activeEnv, futureSetting: true })
     vi.mocked(providersApi.update).mockRejectedValueOnce(new Error('provider write failed'))
@@ -1469,8 +1583,9 @@ describe('provider request compatibility', () => {
     }
     fireEvent.click(dialog.getByRole('button', { name: 'Save' }))
     expect(await dialog.findByRole('alert')).toBeVisible()
-    expect(providersApi.updateSettings).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ futureSetting: true }))
-    expect(vi.mocked(providersApi.updateSettings).mock.lastCall![0]).not.toHaveProperty('env')
+    expect(JSON.parse(editor.value)).toMatchObject({ futureSetting: true, env: { CUSTOM_ENV: 'keep' } })
+    expect(providersApi.updateSettings).not.toHaveBeenCalled()
+    expect(vi.mocked(providersApi.update).mock.lastCall![1]).not.toHaveProperty('settingsChanges')
     expect(providersApi.getSettings).toHaveBeenCalledOnce()
     expect(providersApi.update).toHaveBeenCalledExactlyOnceWith(provider.id, expect.objectContaining(
       edit === 'rename' ? { name: 'Renamed' } : { requestCompatibility: { ...provider.requestCompatibility, maxOutputTokens: 32000 } },
@@ -1478,11 +1593,10 @@ describe('provider request compatibility', () => {
     expect(editor.value).not.toMatch(/hidden-|ECHOFLOW_IMAGE_API_KEY|GROK_OAUTH_FILE/)
   })
 
-  it.each(['full preview', 'fragment'])('preserves the current active environment on both hosts for a shared %s edit', async edit => {
+  it.each(['full preview', 'fragment'])('only sends edited shared keys from an active %s', async edit => {
     mockActiveModels()
     vi.mocked(providersApi.list).mockResolvedValue({ providers: [provider], activeId: provider.id })
-    const current = { ...activeEnv, ECHOFLOW_IMAGE_API_KEY: 'hidden-rotated', OTHER: 'concurrent', NEW: 'added' }
-    vi.mocked(providersApi.getSettings).mockResolvedValueOnce({ env: activeEnv }).mockResolvedValueOnce({ env: current })
+    vi.mocked(providersApi.getSettings).mockResolvedValueOnce({ env: activeEnv })
     const dialog = await open()
     const editor = dialog.getByRole('textbox', { name: 'Settings JSON' }) as HTMLTextAreaElement
     const json = edit === 'full preview' ? JSON.parse(editor.value) : { env: {} }
@@ -1492,13 +1606,14 @@ describe('provider request compatibility', () => {
     fireEvent.click(dialog.getByRole('button', { name: 'Save' }))
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
     expect(providersApi.update).toHaveBeenCalledOnce()
-    expect(providersApi.updateSettings).toHaveBeenCalledOnce()
-    const sent = vi.mocked(providersApi.updateSettings).mock.lastCall![0].env as Record<string, string>
-    // Older hosts replace env. Newer hosts require the complete preview to remove a key.
-    const expected: Record<string, string> = { ...current, CUSTOM_ENV: 'changed' }
-    if (edit === 'full preview') delete expected.REMOVE
-    expect(sent).toEqual(expected)
-    expect(isFullProviderSettingsEnv(sent)).toBe(true)
+    expect(providersApi.updateSettings).not.toHaveBeenCalled()
+    expect(providersApi.getSettings).toHaveBeenCalledOnce()
+    const changes = vi.mocked(providersApi.update).mock.lastCall![1].settingsChanges
+    expect(changes).toEqual([
+      { env: true, key: 'CUSTOM_ENV', previous: 'keep', value: 'changed' },
+      ...(edit === 'full preview' ? [{ env: true, key: 'REMOVE', previous: 'old', remove: true }] : []),
+    ])
+    expect(JSON.stringify(changes)).not.toMatch(/hidden-|OTHER|ECHOFLOW_IMAGE_API_KEY|GROK_OAUTH_FILE/)
     expect(editor.value).not.toMatch(/hidden-|ECHOFLOW_IMAGE_API_KEY|GROK_OAUTH_FILE/)
   })
 
@@ -1514,8 +1629,9 @@ describe('provider request compatibility', () => {
     expect(isFullProviderSettingsEnv(JSON.parse(editor.value).env)).toBe(true)
     fireEvent.click(dialog.getByRole('button', { name: 'Save' }))
     expect(await dialog.findByRole('alert')).toBeVisible()
-    expect(vi.mocked(providersApi.updateSettings).mock.lastCall![0].env).toEqual({ ...activeEnv, CUSTOM_ENV: 'changed' })
-    expect(providersApi.update).toHaveBeenCalledWith(provider.id, expect.objectContaining({
+    expect(providersApi.updateSettings).not.toHaveBeenCalled()
+    expect(providersApi.update).toHaveBeenCalledExactlyOnceWith(provider.id, expect.objectContaining({
+      settingsChanges: [{ env: true, key: 'CUSTOM_ENV', previous: 'keep', value: 'changed' }],
       models: expect.objectContaining({ main: 'new-main' }),
     }))
     expect(editor.value).not.toMatch(/hidden-|ECHOFLOW_IMAGE_API_KEY|GROK_OAUTH_FILE/)
@@ -1524,11 +1640,14 @@ describe('provider request compatibility', () => {
   it.each(['offline', 'malformed'])('stops an active shared edit when the current environment is %s', async problem => {
     mockActiveModels()
     vi.mocked(providersApi.list).mockResolvedValue({ providers: [provider], activeId: provider.id })
-    vi.mocked(providersApi.getSettings).mockResolvedValueOnce({ env: activeEnv })
     if (problem === 'offline') vi.mocked(providersApi.getSettings).mockRejectedValueOnce(new Error('offline'))
     else vi.mocked(providersApi.getSettings).mockResolvedValueOnce({ env: 'unknown format' })
-    const dialog = await open()
+    render(<ProviderSettings />)
+    const card = await screen.findByTestId('provider-compat-provider')
+    fireEvent.click(within(card).getByRole('button', { name: 'Edit' }))
+    const dialog = within(screen.getByRole('dialog'))
     const editor = dialog.getByRole('textbox', { name: 'Settings JSON' }) as HTMLTextAreaElement
+    await waitFor(() => expect(editor.value).toBe('{}'))
     fireEvent.change(editor, { target: { value: '{"env":{"CUSTOM_ENV":"changed"}}' } })
     await act(async () => { fireEvent.click(dialog.getByRole('button', { name: 'Save' })) })
     expect(providersApi.updateSettings).not.toHaveBeenCalled()
@@ -1537,20 +1656,23 @@ describe('provider request compatibility', () => {
     expect(JSON.parse(editor.value).env.CUSTOM_ENV).toBe('changed')
   })
 
-  it('keeps a manual choice made during the first managed settings write of an active edit', async () => {
+  it('keeps a manual choice made during the combined write of an active edit', async () => {
     mockActiveModels()
     vi.mocked(providersApi.list).mockResolvedValue({ providers: [provider], activeId: provider.id })
-    let finish!: () => void
-    vi.mocked(providersApi.updateSettings).mockReturnValueOnce(new Promise(resolve => {
-      finish = () => resolve({ ok: true })
-    }))
+    const pending = Promise.withResolvers<Awaited<ReturnType<typeof providersApi.update>>>()
+    vi.mocked(providersApi.update).mockReturnValueOnce(pending.promise)
     const put = vi.spyOn(api, 'put').mockResolvedValue({ ok: true, model: 'picked' })
     const dialog = await open()
+    const editor = dialog.getByRole('textbox', { name: 'Settings JSON' })
+    fireEvent.change(editor, { target: { value: '{"env":{"CUSTOM_ENV":"changed"}}' } })
     fireEvent.click(dialog.getByRole('button', { name: 'Save' }))
-    await waitFor(() => expect(providersApi.updateSettings).toHaveBeenCalledOnce())
+    await waitFor(() => expect(providersApi.update).toHaveBeenCalledExactlyOnceWith(provider.id, expect.objectContaining({
+      settingsChanges: [{ env: true, key: 'CUSTOM_ENV', previous: 'keep', value: 'changed' }],
+    })))
+    expect(providersApi.updateSettings).not.toHaveBeenCalled()
     await act(async () => {
       const pick = useSettingsStore.getState().setModel('picked')
-      finish()
+      pending.resolve({ provider, modelSelectionCommitted: true })
       await pick
     })
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
@@ -1660,9 +1782,10 @@ describe('provider request compatibility', () => {
     fireEvent.change(dialog.getByRole('combobox', { name: 'Output token field' }), { target: { value: 'max_completion_tokens' } })
     fireEvent.click(dialog.getByRole('button', { name: 'Save' }))
     await waitFor(() => expect(providersApi.update).toHaveBeenCalledWith('compat-provider', expect.objectContaining({ requestCompatibility: { maxOutputTokens: 48000, sampling: 'unsupported', outputTokenField: 'max_completion_tokens', futureOption: { keep: true } } })))
-    const settings = vi.mocked(providersApi.updateSettings).mock.lastCall?.[0]
-    expect(settings).not.toHaveProperty('requestCompatibility')
+    const settings = JSON.parse((settingsJson as HTMLTextAreaElement).value)
     expect(settings).toMatchObject({ futureSetting: true, env: { CUSTOM_ENV: 'keep', CLAUDE_CODE_PROVIDER_MAX_OUTPUT_TOKENS: '48000' } })
+    expect(providersApi.updateSettings).not.toHaveBeenCalled()
+    expect(vi.mocked(providersApi.update).mock.lastCall![1]).not.toHaveProperty('settingsChanges')
   })
   it('disables save for invalid budgets and clearing sends null', async () => {
     const dialog = await open()
@@ -1670,9 +1793,12 @@ describe('provider request compatibility', () => {
     expect(dialog.getByRole('button', { name: 'Save' })).toBeDisabled()
     expect(dialog.getByRole('alert')).toHaveTextContent('positive whole number')
     fireEvent.click(dialog.getByRole('button', { name: 'Reset compatibility' }))
+    const editor = dialog.getByRole('textbox', { name: 'Settings JSON' }) as HTMLTextAreaElement
+    expect(JSON.parse(editor.value)).not.toHaveProperty('env.CLAUDE_CODE_PROVIDER_MAX_OUTPUT_TOKENS')
     fireEvent.click(dialog.getByRole('button', { name: 'Save' }))
     await waitFor(() => expect(providersApi.update).toHaveBeenCalledWith('compat-provider', expect.objectContaining({ requestCompatibility: null })))
-    expect(vi.mocked(providersApi.updateSettings).mock.lastCall?.[0]).not.toHaveProperty('env.CLAUDE_CODE_PROVIDER_MAX_OUTPUT_TOKENS')
+    expect(providersApi.updateSettings).not.toHaveBeenCalled()
+    expect(vi.mocked(providersApi.update).mock.lastCall![1]).not.toHaveProperty('settingsChanges')
   })
   it('raw JSON updates and removes the same provider configuration', async () => {
     const dialog = await open()
@@ -1706,15 +1832,16 @@ describe('provider request compatibility', () => {
     expect(budget).toHaveValue('64000')
     expect(dialog.queryByRole('button', { name: 'Advanced compatibility' })).not.toBeInTheDocument()
     fireEvent.change(budget, { target: { value: '4096' } })
+    const editor = dialog.getByRole('textbox', { name: 'Settings JSON' }) as HTMLTextAreaElement
+    expect(JSON.parse(editor.value)).toMatchObject({ env: { CUSTOM_ENV: 'keep', CLAUDE_CODE_PROVIDER_MAX_OUTPUT_TOKENS: '4096' } })
     fireEvent.click(dialog.getByRole('button', { name: 'Save' }))
     await waitFor(() => expect(providersApi.update).toHaveBeenCalledWith('compat-provider', expect.objectContaining({
       apiFormat: 'anthropic',
       // Exact object match: sampling/futureOption must be gone, not just omitted from the assertion.
       requestCompatibility: { maxOutputTokens: 4096 },
     })))
-    const settings = vi.mocked(providersApi.updateSettings).mock.lastCall?.[0]
-    expect(settings).not.toHaveProperty('requestCompatibility')
-    expect(settings).toMatchObject({ env: { CUSTOM_ENV: 'keep', CLAUDE_CODE_PROVIDER_MAX_OUTPUT_TOKENS: '4096' } })
+    expect(providersApi.updateSettings).not.toHaveBeenCalled()
+    expect(vi.mocked(providersApi.update).mock.lastCall![1]).not.toHaveProperty('settingsChanges')
   })
 })
 
@@ -2494,5 +2621,123 @@ describe('Magpie on the provider list', () => {
     fireEvent.click(within(banner).getByRole('button', { name: 'Connect' }))
     expect(await screen.findByRole('dialog', { name: 'Connect Magpie' })).toBeInTheDocument()
     expect(screen.queryByRole('dialog', { name: 'Add Model' })).not.toBeInTheDocument()
+  })
+})
+
+describe('active provider default model', () => {
+  const main = { id: 'main', name: 'Main', context: '', description: '' }
+  const alternate = { ...main, id: 'vendor:small[1m]', name: 'Small' }
+  const provider: SavedProvider = {
+    ...savedProviders[0]!, id: 'active', name: 'Relay', presetId: 'custom',
+    models: { main: main.id, sonnet: alternate.id, haiku: main.id, opus: main.id },
+  }
+  const catalog = { provider: { id: provider.id, name: provider.name }, models: [main, alternate] }
+
+  beforeEach(() => {
+    useProviderStore.setState(useProviderStore.getInitialState(), true)
+    useSettingsStore.setState({
+      locale: 'en', currentModel: main, availableModels: catalog.models,
+      activeProviderName: provider.name, modelCatalogProviderId: provider.id,
+    })
+    vi.spyOn(useMagpieStore.getState(), 'refresh').mockResolvedValue(null)
+    vi.spyOn(providersApi, 'list').mockResolvedValue({ providers: [provider], activeId: provider.id })
+    vi.spyOn(providersApi, 'authStatus').mockResolvedValue({ hasAuth: true, source: 'agentmates-provider' })
+    vi.spyOn(modelsApi, 'list').mockResolvedValue(catalog)
+    vi.spyOn(modelsApi, 'getCurrent').mockResolvedValue({ model: alternate, providerId: provider.id })
+    vi.spyOn(api, 'put').mockResolvedValue({ ok: true, model: alternate.id })
+    vi.spyOn(api, 'post').mockRejectedValue(new Error('Unexpected activation'))
+  })
+
+  afterEach(() => {
+    cleanup()
+    vi.restoreAllMocks()
+    document.documentElement.removeAttribute('data-touch-h5')
+    useProviderStore.setState(useProviderStore.getInitialState(), true)
+    useSessionRuntimeStore.setState(useSessionRuntimeStore.getInitialState(), true)
+  })
+
+  function onPhone(target: 'local' | 'lan' | 'remote') {
+    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    workspace.projectRoot = target === 'local' ? '/phone/projects' : undefined
+    workspace.remote = target === 'remote'
+    vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    document.documentElement.setAttribute('data-touch-h5', 'true')
+  }
+
+  async function choose() {
+    const trigger = await screen.findByRole('button', { name: 'Default model' })
+    expect(trigger).toHaveTextContent('Main')
+    fireEvent.click(trigger)
+    const option = await screen.findByRole('option', { name: /Small/ })
+    await act(async () => { fireEvent.click(option) })
+    return trigger
+  }
+
+  it.each(['desktop', 'local', 'lan', 'remote'] as const)('changes the next chat default on %s without switching providers or rewriting drafts', async target => {
+    if (target !== 'desktop') {
+      onPhone(target)
+      const saved = { ...provider, apiKey: '', hasApiKey: true, hasModelCatalog: false }
+      vi.mocked(providersApi.list).mockResolvedValue({ providers: [saved], activeId: saved.id })
+    }
+    const draft = draftRuntimeKey(target === 'desktop' ? undefined : '/phone/projects/first')
+    const selections = { [draft]: { providerId: provider.id, modelId: main.id } }
+    useSessionRuntimeStore.setState({ selections })
+    const setModel = vi.spyOn(useSettingsStore.getState(), 'setModel')
+    render(<ProviderSettings />)
+    const trigger = await choose()
+    await waitFor(() => expect(trigger).toHaveTextContent('Small'))
+    expect(trigger.closest('[data-setting-title]')).toHaveAttribute('data-setting-title', 'Default model')
+    if (target !== 'desktop') expect(trigger.parentElement).toHaveClass('min-h-11')
+    expect(setModel).toHaveBeenCalledExactlyOnceWith(alternate.id, provider.id)
+    expect(api.put).toHaveBeenCalledExactlyOnceWith('/api/models/current', { modelId: alternate.id, expectedProviderId: provider.id })
+    expect(api.post).not.toHaveBeenCalled()
+    expect(useProviderStore.getState().providers[0]?.models.main).toBe(main.id)
+    expect(useSessionRuntimeStore.getState().selections).toEqual(selections)
+  })
+
+  it('never offers the fallback SDK model for a keyless local phone', async () => {
+    onPhone('local')
+    const keyless = { ...provider, apiKey: '', hasApiKey: false }
+    vi.mocked(providersApi.list).mockResolvedValue({ providers: [keyless], activeId: keyless.id })
+    render(<ProviderSettings />)
+    expect(await screen.findByText('Credentials missing')).toBeVisible()
+    expect(screen.queryByRole('button', { name: 'Default model' })).toBeNull()
+    expect(api.put).not.toHaveBeenCalled()
+  })
+
+  it('locates Add Model and exposes the default model only for the selected catalog', async () => {
+    const visibility = vi.fn()
+    const view = render(<ProviderSettings onDefaultModelVisibilityChange={visibility} />)
+    expect(screen.getByRole('button', { name: 'Add Model' })).toHaveAttribute('data-setting-title', 'Add Model')
+    expect(await screen.findByRole('button', { name: 'Default model' })).toBeVisible()
+    expect(visibility).toHaveBeenLastCalledWith(true)
+    act(() => useSettingsStore.setState({ modelCatalogProviderId: 'same-name-other-provider' }))
+    expect(screen.queryByRole('button', { name: 'Default model' })).toBeNull()
+    expect(visibility).toHaveBeenLastCalledWith(false)
+    act(() => useSettingsStore.setState({ modelCatalogProviderId: undefined }))
+    expect(screen.getByRole('button', { name: 'Default model' })).toBeVisible()
+    expect(visibility).toHaveBeenLastCalledWith(true)
+    view.unmount()
+    expect(visibility).toHaveBeenLastCalledWith(false)
+    expect(api.put).not.toHaveBeenCalled()
+  })
+
+  it('retires the old selection when switching default providers on desktop', async () => {
+    const other = { ...provider, id: 'other', name: 'Other' }
+    vi.mocked(providersApi.list).mockResolvedValue({ providers: [provider, other], activeId: provider.id })
+    const auth = Promise.withResolvers<Awaited<ReturnType<typeof providersApi.authStatus>>>()
+    vi.mocked(providersApi.authStatus).mockReturnValueOnce(auth.promise)
+    const activation = Promise.withResolvers<{ ok: true }>()
+    vi.spyOn(providersApi, 'activate').mockReturnValueOnce(activation.promise)
+    render(<ProviderSettings />)
+    await choose()
+    fireEvent.click(within(screen.getByTestId('provider-other')).getByRole('button', { name: 'Set default' }))
+    await waitFor(() => expect(providersApi.activate).toHaveBeenCalledExactlyOnceWith(other.id))
+    expect(screen.queryByRole('button', { name: 'Default model' })).toBeNull()
+    await act(async () => auth.resolve({ hasAuth: true, source: 'agentmates-provider' }))
+    await act(async () => activation.reject(new Error('activation failed')))
+    expect(await screen.findByRole('alert')).toHaveTextContent('The action failed')
+    expect(screen.getByRole('button', { name: 'Default model' })).toHaveTextContent('Main')
+    expect(api.put).not.toHaveBeenCalled()
   })
 })

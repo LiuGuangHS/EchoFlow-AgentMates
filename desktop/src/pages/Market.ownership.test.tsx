@@ -3,9 +3,11 @@ import '@testing-library/jest-dom'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { Market } from './Market'
 import { marketApi } from '@/api/market'
+import { getBaseUrl, setBaseUrl } from '@/api/client'
 import { useMarketStore } from '@/stores/marketStore'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { useSkillStore } from '@/stores/skillStore'
+import { useUIStore } from '@/stores/uiStore'
 import type { NormalizedSkillDetail } from '@/types/market'
 
 vi.mock('@/components/markdown/MarkdownRenderer', () => ({ MarkdownRenderer: () => <div /> }))
@@ -34,11 +36,15 @@ beforeEach(() => {
   })
   vi.stubGlobal('fetch', vi.fn(async (raw: string, init: RequestInit) => {
     const url = new URL(raw)
+    if (url.pathname === '/api/market/skills') {
+      return Response.json({ items: [detail], sources: {}, nextCursor: null })
+    }
     if (url.pathname === '/api/market/skills/clawhub/shared' && url.searchParams.get('owner') === 'alice') {
       return Response.json({ skill: detail, sourceStatus: { status: 'ok' } })
     }
-    if (url.pathname === '/api/market/uninstall') {
+    if (url.pathname === '/api/market/install' || url.pathname === '/api/market/uninstall') {
       requests.push(JSON.parse(String(init.body)))
+      if (url.pathname === '/api/market/install') return Response.json({ ok: true, skill: detail })
       return Response.json({ ok: true, skill: null, removedPath: '/fixture/shared' })
     }
     throw new Error('Unexpected request')
@@ -66,6 +72,62 @@ it('sends the proof shown at confirmation even if a newer detail arrives, then c
   expect(useMarketStore.getState().items.map(item => [item.author.handle, item.installState]))
     .toEqual([['bob', 'installable'], ['alice', 'installable']])
   expect(useMarketStore.getState().detail?.installState).toBe('installable')
+})
+
+it('aborts the original POST on host change and rejects a late success even if transport ignores abort', async () => {
+  const originalUrl = getBaseUrl()
+  render(<Market />)
+  fireEvent.click(screen.getByRole('button', { name: 'Shared' }))
+  fireEvent.click(await screen.findByTestId('market-uninstall-button'))
+  const uninstall = vi.spyOn(useMarketStore.getState(), 'uninstall')
+  const toast = vi.spyOn(useUIStore.getState(), 'addToast')
+  let finish!: (response: Response) => void
+  let signal: AbortSignal | null | undefined
+  vi.mocked(fetch).mockImplementationOnce((raw, init) => {
+    expect(raw).toBe(`${originalUrl}/api/market/uninstall`)
+    signal = init?.signal
+    requests.push(JSON.parse(String(init?.body)))
+    return new Promise<Response>(resolve => { finish = resolve })
+  })
+  try {
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Uninstall' }))
+    expect(signal?.aborted).toBe(false)
+    act(() => setBaseUrl('http://127.0.0.1:47123'))
+    await screen.findByRole('button', { name: 'Shared' })
+    expect(signal?.aborted).toBe(true)
+    await act(async () => {
+      finish(Response.json({ ok: true, skill: null, removedPath: '/fixture/shared' }))
+      await uninstall.mock.results[0]?.value
+    })
+    expect(requests).toEqual([{ id, owner: 'alice', uninstallToken }])
+    expect(useMarketStore.getState().items).toEqual([detail])
+    expect(useSkillStore.getState().fetchSkills).not.toHaveBeenCalled()
+    expect(toast).not.toHaveBeenCalled()
+  } finally {
+    cleanup()
+    setBaseUrl(originalUrl)
+  }
+})
+
+it('cancels an install without posting and pins the next review to its own publisher', async () => {
+  const shared = { ...detail, installedInfo: undefined, installState: 'installable' as const }
+  const other = { ...shared, author: { handle: 'bob' } }
+  const read = vi.spyOn(marketApi, 'detail')
+    .mockResolvedValueOnce({ skill: other, sourceStatus: { status: 'ok' } })
+    .mockResolvedValueOnce({ skill: shared, sourceStatus: { status: 'ok' } })
+  useMarketStore.setState({ items: [shared, other] })
+  render(<Market />)
+  const [alice, bob] = screen.getAllByRole('button', { name: 'Shared' }).map(button => button.closest('article')!)
+  fireEvent.click(within(bob!).getByRole('button', { name: /install/i }))
+  await waitFor(() => expect(screen.getByTestId('market-install-confirm-button')).toBeEnabled())
+  fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: /cancel/i }))
+  expect(requests).toEqual([])
+  fireEvent.click(within(alice!).getByRole('button', { name: /install/i }))
+  await waitFor(() => expect(screen.getByTestId('market-install-confirm-button')).toBeEnabled())
+  expect(read).toHaveBeenLastCalledWith('clawhub', 'shared', { owner: 'alice' })
+  fireEvent.click(screen.getByTestId('market-install-confirm-button'))
+  await waitFor(() => expect(useSkillStore.getState().fetchSkills).toHaveBeenCalledTimes(1))
+  expect(requests).toEqual([{ id, owner: 'alice' }])
 })
 
 it('never emits an ID-only uninstall request when the proof is unavailable', async () => {

@@ -1,13 +1,10 @@
-import { useEffect, useState } from 'react'
-
 import { Button } from '@/components/ui/Button'
 import { Card } from '@/components/ui/Card'
 import { Checkbox } from '@/components/ui/Checkbox'
 import { Input } from '@/components/ui/Input'
 import { SettingsPageHeader } from '@/components/settings/SettingsSection'
 import { useTranslation } from '@/i18n'
-import { useSettingsStore } from '@/stores/settingsStore'
-import type { NetworkProxyMode } from '@/types/settings'
+import { cx } from '@/lib/cx'
 import { NetworkTimeoutField } from './NetworkTimeoutField'
 import { useNetworkDraft } from './useNetworkDraft'
 import { webSearchModeItems } from './shared'
@@ -20,49 +17,22 @@ import { webSearchModeItems } from './shared'
  */
 export function NetworkSettings() {
   const t = useTranslation()
-  const {
-    skipWebFetchPreflight,
-    setSkipWebFetchPreflight,
-    webSearch,
-    setWebSearch,
-  } = useSettingsStore()
-  const [webSearchDraft, setWebSearchDraft] = useState(webSearch)
   const network = useNetworkDraft()
-
-  useEffect(() => {
-    setWebSearchDraft(webSearch)
-  }, [webSearch])
-
-  const webSearchDirty = JSON.stringify(webSearchDraft) !== JSON.stringify(webSearch)
-
-  const NETWORK_PROXY_MODES: Array<{ value: NetworkProxyMode; label: string; description: string }> = [
-    {
-      value: 'direct',
-      label: t('settings.general.networkProxyModeDirect'),
-      description: t('settings.general.networkProxyModeDirectDescription'),
-    },
-    {
-      value: 'system',
-      label: t('settings.general.networkProxyModeSystem'),
-      description: t('settings.general.networkProxyModeSystemDescription'),
-    },
-    {
-      value: 'manual',
-      label: t('settings.general.networkProxyModeManual'),
-      description: t('settings.general.networkProxyModeManualDescription'),
-    },
-  ]
+  if (network.paired) return null
+  const { phone, webSearchDraft } = network
 
   return (
     <div className="w-full min-w-0">
       <SettingsPageHeader title={t('settings.tab.network')} />
 
       <div>
-        <h2 className="text-[18px] font-semibold leading-tight text-[var(--color-text-primary)] mb-1" style={{ fontFamily: 'var(--font-headline)' }}>{t('settings.general.networkTitle')}</h2>
-        <p className="text-sm text-[var(--color-text-tertiary)] mb-3">{t('settings.general.networkDescription')}</p>
+        {!phone && <>
+          <h2 className="text-[18px] font-semibold leading-tight text-[var(--color-text-primary)] mb-1" style={{ fontFamily: 'var(--font-headline)' }}>{t('settings.general.networkTitle')}</h2>
+          <p className="text-sm text-[var(--color-text-tertiary)] mb-3">{t('settings.general.networkDescription')}</p>
+        </>}
         <Card radius="xl" surface="low" padding="none" className="@container px-4 py-4">
-          <div className="grid grid-cols-1 gap-2 @xs:grid-cols-2">
-            {NETWORK_PROXY_MODES.map((mode) => (
+          {!phone && <div className="grid grid-cols-1 gap-2 @xs:grid-cols-2">
+            {network.proxyModes.map(mode => (
               <button
                 key={mode.value}
                 type="button"
@@ -81,15 +51,16 @@ export function NetworkSettings() {
                 </div>
               </button>
             ))}
-          </div>
+          </div>}
 
-          {network.proxy.mode === 'manual' && (
+          {!phone && network.proxy.mode === 'manual' && (
             <div className="mt-4">
               <Input
                 id="network-proxy-url"
                 label={t('settings.general.networkProxyUrl')}
                 hint={t('settings.general.networkProxyUrlHint')}
                 error={network.proxyError}
+                disabled={network.pending}
                 value={network.proxy.url}
                 placeholder="http://127.0.0.1:7890"
                 autoComplete="off"
@@ -98,16 +69,16 @@ export function NetworkSettings() {
             </div>
           )}
 
-          <NetworkTimeoutField layout="block" timeout={network.timeout} disabled={network.pending} />
+          <NetworkTimeoutField layout="block" timeout={network.timeout} disabled={network.timeoutLocked} />
 
-          <div className="mt-4 flex items-center justify-between gap-3">
-            <p className="min-w-0 text-[11px] leading-4 text-[var(--color-text-tertiary)]">
+          <div className={cx('mt-4 flex items-center gap-3', phone ? 'justify-end' : 'justify-between')}>
+            {!phone && <p className="min-w-0 text-[11px] leading-4 text-[var(--color-text-tertiary)]">
               {t('settings.general.networkScopeHint')}
-            </p>
+            </p>}
             <Button
               size="sm"
               variant="secondary"
-              className="min-w-[72px] px-4 whitespace-nowrap"
+              className={cx('min-w-[72px] px-4 whitespace-nowrap', phone && 'min-h-11')}
               disabled={!network.canSave}
               aria-describedby={network.saveErrorId}
               loading={network.saving}
@@ -125,19 +96,20 @@ export function NetworkSettings() {
         </Card>
       </div>
 
-      <div className="mt-8">
+      <div className="mt-8" data-setting-title={t('settings.general.webFetchPreflightEnabled')}>
         <h2 className="text-[18px] font-semibold leading-tight text-[var(--color-text-primary)] mb-1" style={{ fontFamily: 'var(--font-headline)' }}>{t('settings.general.webFetchPreflightTitle')}</h2>
         <p className="text-sm text-[var(--color-text-tertiary)] mb-3">{t('settings.general.webFetchPreflightDescription')}</p>
         <Checkbox
           label={t('settings.general.webFetchPreflightEnabled')}
           description={t('settings.general.webFetchPreflightHint')}
-          checked={skipWebFetchPreflight}
-          onChange={(e) => void setSkipWebFetchPreflight(e.target.checked)}
-          containerClassName="rounded-[var(--radius-xl)] border border-[var(--color-border)] bg-[var(--color-surface-container-low)] px-4 py-3 hover:border-[var(--color-border-focus)] transition-colors"
+          disabled={network.pending}
+          checked={network.skipWebFetchPreflight}
+          onChange={event => network.changePreflight(event.currentTarget.checked)}
+          containerClassName="min-h-11 rounded-[var(--radius-xl)] border border-[var(--color-border)] bg-[var(--color-surface-container-low)] px-4 py-3 hover:border-[var(--color-border-focus)] transition-colors"
         />
       </div>
 
-      <div className="mt-8">
+      {!phone && <div className="mt-8">
         <h2 className="text-[18px] font-semibold leading-tight text-[var(--color-text-primary)] mb-1" style={{ fontFamily: 'var(--font-headline)' }}>{t('settings.general.webSearchTitle')}</h2>
         <p className="text-sm text-[var(--color-text-tertiary)] mb-3">{t('settings.general.webSearchDescription')}</p>
         <Card radius="xl" surface="low" padding="none" className="@container px-4 py-4">
@@ -150,8 +122,9 @@ export function NetworkSettings() {
                   variant={selected ? 'tonal' : 'secondary'}
                   size="md"
                   className="min-w-0"
+                  disabled={network.pending}
                   aria-pressed={selected}
-                  onClick={() => setWebSearchDraft({ ...webSearchDraft, mode: value })}
+                  onClick={() => network.changeWebSearch({ mode: value })}
                   title={title}
                 >
                   <span className="truncate">{label}</span>
@@ -164,15 +137,11 @@ export function NetworkSettings() {
               id="web-search-tavily-key"
               type="password"
               label={t('settings.general.webSearchTavilyKey')}
+              disabled={network.pending}
               value={webSearchDraft.tavilyApiKey ?? ''}
               placeholder="tvly-..."
               autoComplete="off"
-              onChange={(event) =>
-                setWebSearchDraft({
-                  ...webSearchDraft,
-                  tavilyApiKey: event.target.value,
-                })
-              }
+              onChange={event => network.changeWebSearch({ tavilyApiKey: event.currentTarget.value })}
             />
             <div className="-mt-1 flex items-center justify-between gap-3 text-xs text-[var(--color-text-tertiary)]">
               <span>{t('settings.general.webSearchTavilyFreeHint')}</span>
@@ -190,15 +159,11 @@ export function NetworkSettings() {
               id="web-search-brave-key"
               type="password"
               label={t('settings.general.webSearchBraveKey')}
+              disabled={network.pending}
               value={webSearchDraft.braveApiKey ?? ''}
               placeholder={t('settings.general.webSearchBravePlaceholder')}
               autoComplete="off"
-              onChange={(event) =>
-                setWebSearchDraft({
-                  ...webSearchDraft,
-                  braveApiKey: event.target.value,
-                })
-              }
+              onChange={event => network.changeWebSearch({ braveApiKey: event.currentTarget.value })}
             />
             <div className="-mt-1 flex items-center justify-between gap-3 text-xs text-[var(--color-text-tertiary)]">
               <span>{t('settings.general.webSearchBraveFreeHint')}</span>
@@ -216,15 +181,11 @@ export function NetworkSettings() {
               id="web-search-deepseek-key"
               type="password"
               label={t('settings.general.webSearchDeepSeekKey')}
+              disabled={network.pending}
               value={webSearchDraft.deepseekApiKey ?? ''}
               placeholder={t('settings.general.webSearchDeepSeekPlaceholder')}
               autoComplete="off"
-              onChange={(event) =>
-                setWebSearchDraft({
-                  ...webSearchDraft,
-                  deepseekApiKey: event.target.value,
-                })
-              }
+              onChange={event => network.changeWebSearch({ deepseekApiKey: event.currentTarget.value })}
             />
             <div className="-mt-1 flex items-center justify-between gap-3 text-xs text-[var(--color-text-tertiary)]">
               <span>{t('settings.general.webSearchDeepSeekHint')}</span>
@@ -248,15 +209,15 @@ export function NetworkSettings() {
                 size="sm"
                 variant="secondary"
                 className="min-w-[72px] px-4 whitespace-nowrap"
-                disabled={!webSearchDirty}
-                onClick={() => void setWebSearch(webSearchDraft)}
+                disabled={!network.webSearchDirty}
+                onClick={() => void network.saveWebSearch()}
               >
                 {t('settings.general.webSearchSave')}
               </Button>
             </div>
           </div>
         </Card>
-      </div>
+      </div>}
     </div>
   )
 }

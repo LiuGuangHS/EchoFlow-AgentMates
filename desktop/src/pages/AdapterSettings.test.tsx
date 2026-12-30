@@ -4,6 +4,7 @@ import '@testing-library/jest-dom'
 
 import { adaptersApi } from '../api/adapters'
 import { endConnection } from '@/api/connectionLifetime'
+import { api } from '../api/client'
 import { browserHost } from '@/lib/desktopHost/browserHost'
 import { AdapterSettings } from './AdapterSettings'
 import { useAdapterStore } from '../stores/adapterStore'
@@ -263,6 +264,104 @@ describe('AdapterSettings Feishu onboarding', () => {
 })
 
 describe('AdapterSettings config saving', () => {
+  it('sends only edited fields to the adapter API so an older panel cannot revert a newer binding', async () => {
+    const put = vi.spyOn(api, 'put').mockResolvedValue({ telegram: { allowedUsers: [17] } })
+    try {
+      renderAdapterSettings({
+        telegram: { botToken: '****oken', allowedUsers: [17, 29] },
+        feishu: { appId: 'old-app', appSecret: '****cret' },
+        allowedProjectRoots: ['/work'],
+      }, { updateConfig: useAdapterStore.getInitialState().updateConfig })
+      fireEvent.change(screen.getByLabelText('Allowed Users'), { target: { value: '17' } })
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save' })) })
+      expect(put).toHaveBeenCalledExactlyOnceWith('/api/adapters', { telegram: { allowedUsers: [17] } })
+    } finally { put.mockRestore() }
+  })
+
+  it('keeps the previous Telegram list when any entered ID is invalid', async () => {
+    const updateConfig = vi.fn(async () => {})
+    renderAdapterSettings({ telegram: { allowedUsers: [123] } }, { updateConfig })
+    fireEvent.change(screen.getByLabelText('Allowed Users'), { target: { value: '123, typo' } })
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save' })) })
+    expect(updateConfig).not.toHaveBeenCalled()
+    expect(screen.getByRole('alert')).toHaveTextContent('Telegram')
+    expect(screen.getByLabelText('Allowed Users')).toHaveValue('123, typo')
+  })
+
+  it('discards a revoked Slack credential draft without losing a draft for another platform', async () => {
+    const unbindSlackApp = vi.fn(async () => {
+      useAdapterStore.setState({ config: { slack: { pairedUsers: [] } } })
+    })
+    renderAdapterSettings({ slack: { botToken: '****oken', appToken: '****lock' } }, { unbindSlackApp })
+    fireEvent.change(screen.getByLabelText('Bot Token'), { target: { value: 'telegram-draft' } })
+    fireEvent.click(screen.getByRole('tab', { name: 'Slack' }))
+    fireEvent.change(screen.getByLabelText('Bot Token'), { target: { value: 'slack-draft' } })
+    fireEvent.click(screen.getByRole('button', { name: /Unbind/ }))
+    const dialog = screen.getByRole('dialog')
+    await act(async () => { fireEvent.click(within(dialog).getByRole('button', { name: /Unbind/ })) })
+    expect(unbindSlackApp).toHaveBeenCalledTimes(1)
+    expect(screen.getByLabelText('Bot Token')).toHaveValue('')
+    fireEvent.click(screen.getByRole('tab', { name: 'Telegram' }))
+    expect(screen.getByLabelText('Bot Token')).toHaveValue('telegram-draft')
+  })
+
+  it('keeps credentials read-only until a failed initial load can be retried', async () => {
+    const fetchConfig = vi.fn(async () => {})
+    renderAdapterSettings({}, { fetchConfig, hasLoaded: false, error: 'fixture load failed' })
+    expect(screen.queryByRole('button', { name: 'Save' })).toBeNull()
+    expect(screen.getByRole('alert')).toHaveTextContent('Could not load')
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    expect(fetchConfig).toHaveBeenCalledTimes(2)
+    act(() => useAdapterStore.setState({ error: null, hasLoaded: true, config: { telegram: { botToken: '****1234' } } }))
+    expect(screen.getByLabelText('Bot Token')).toHaveValue('****1234')
+  })
+
+  it.each([1, null])('unbinds only the pairing shown when the dialog opened (time %s)', async pairedAt => {
+    const old = { userId: 'user', ...(pairedAt === null ? {} : { displayName: 'First', pairedAt }) }
+    const replacement = { userId: 'user', displayName: 'Replacement', pairedAt: 2 }
+    const latest = { wechat: { pairedUsers: [replacement] } }
+    const remove = vi.spyOn(adaptersApi, 'removePairedUser').mockResolvedValue(latest)
+    try {
+      renderAdapterSettings(
+        { wechat: { pairedUsers: [old] } },
+        { removePairedUser: useAdapterStore.getInitialState().removePairedUser },
+      )
+      fireEvent.click(screen.getByRole('button', { name: 'Unbind' }))
+      const dialog = screen.getByRole('dialog', { name: 'Unbind' })
+      act(() => useAdapterStore.setState({ config: latest }))
+      await act(async () => { fireEvent.click(within(dialog).getByRole('button', { name: 'Unbind' })) })
+      expect(remove).toHaveBeenCalledExactlyOnceWith('wechat', 'user', pairedAt)
+      expect(screen.getByText('Replacement')).toBeVisible()
+    } finally { remove.mockRestore() }
+  })
+
+  it('shows legacy pairings and recovers from a refused removal without retrying the new pairing', async () => {
+    const remove = vi.fn().mockRejectedValueOnce(new Error('Pairing changed'))
+    const fetchConfig = vi.fn(async () => {})
+    renderAdapterSettings({ qq: { pairedUsers: [{ userId: 'legacy-user' }] } }, { removePairedUser: remove, fetchConfig })
+    const row = screen.getByText('legacy-user').closest('li')!
+    expect(row).not.toHaveTextContent('Invalid Date')
+    fireEvent.click(within(row).getByRole('button', { name: 'Unbind' }))
+    const dialog = screen.getByRole('dialog', { name: 'Unbind' })
+    expect(dialog).toHaveTextContent('Allowed Users')
+    await act(async () => { fireEvent.click(within(dialog).getByRole('button', { name: 'Unbind' })) })
+    expect(remove).toHaveBeenCalledExactlyOnceWith('qq', 'legacy-user', null)
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(screen.getByRole('alert')).toHaveTextContent('Check the latest pairing')
+    expect(fetchConfig).toHaveBeenCalledTimes(2)
+  })
+
+  it('clears an unsaved WhatsApp allowlist when the same account is bound again', () => {
+    const accountJid = '15550000000@s.whatsapp.net'
+    renderAdapterSettings({ whatsapp: { accountJid, bindingId: 'first', allowedUsers: ['user-1'] } })
+    fireEvent.click(screen.getByRole('tab', { name: 'WhatsApp' }))
+    fireEvent.change(screen.getByLabelText('Allowed Users'), { target: { value: 'draft' } })
+    act(() => useAdapterStore.setState({
+      config: { whatsapp: { accountJid, bindingId: 'replacement', allowedUsers: ['user-2'] } },
+    }))
+    expect(screen.getByLabelText('Allowed Users')).toHaveValue('user-2')
+  })
+
   it('keeps an edited allowlist through pairing and saves fresh untouched settings', async () => {
     const telegram = { botToken: '****1234', allowedUsers: [101] }
     const updateConfig = vi.fn(async (_patch: Partial<AdapterFileConfig>) => {})
@@ -292,7 +391,7 @@ describe('AdapterSettings config saving', () => {
       defaultProjectDir: '/fixture/new',
       allowedProjectRoots: ['/fixture'],
       feishu: expect.objectContaining({ appId: 'fixture', appSecret: '****new1', streamingCard: true }),
-    }))
+    }), useAdapterStore.getState().config)
   })
 
   it('drops only the replaced account edits and clears all local edits on a new connection', () => {
@@ -666,6 +765,28 @@ describe('AdapterSettings account unbind confirmation', () => {
     await waitFor(() => {
       expect(unbindDingtalkBot).toHaveBeenCalledTimes(1)
     })
+  })
+
+  it.each([undefined, 'first'])('freezes WhatsApp confirmation across rebinding (previous %s)', async bindingId => {
+    const accountJid = '15550000000@s.whatsapp.net'
+    const fetchConfig = vi.fn(async () => {})
+    const post = vi.spyOn(api, 'post').mockRejectedValue(new Error('fixture stale binding'))
+    try {
+      renderAdapterSettings({ whatsapp: { accountJid, bindingId } }, {
+        unbindWhatsAppAccount: useAdapterStore.getInitialState().unbindWhatsAppAccount, fetchConfig,
+      })
+      fireEvent.click(screen.getByRole('tab', { name: 'WhatsApp' }))
+      const name = 'Unbind WhatsApp account'
+      fireEvent.click(screen.getByRole('button', { name }))
+      const dialog = screen.getByRole('dialog', { name })
+      expect(post).not.toHaveBeenCalled()
+      act(() => useAdapterStore.setState({ config: { whatsapp: { accountJid, bindingId: 'replacement' } } }))
+      await act(async () => { fireEvent.click(within(dialog).getByRole('button', { name })) })
+      expect(post).toHaveBeenCalledExactlyOnceWith('/api/adapters/whatsapp/unbind', { accountJid, bindingId: bindingId ?? null })
+      expect(screen.getByRole('alert')).toHaveTextContent('WhatsApp')
+      expect(useAdapterStore.getState().config.whatsapp?.bindingId).toBe('replacement')
+      expect(fetchConfig).toHaveBeenCalledTimes(2)
+    } finally { post.mockRestore() }
   })
 
   it('shows WhatsApp QR binding controls', () => {

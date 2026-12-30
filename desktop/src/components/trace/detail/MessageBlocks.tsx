@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { memo, useState } from 'react'
 import { Wrench } from 'lucide-react'
 import { useTranslation } from '../../../i18n'
 import type { NormalizedBlock, NormalizedMessage } from '../../../lib/trace/types'
@@ -38,11 +38,19 @@ const ROLE_STYLES: Record<NormalizedMessage['role'], { badge: string; container:
   },
 }
 
-export function MessageBlocks({ message }: { message: NormalizedMessage }) {
+export type BlockMatch = { block: number; literal?: boolean }
+
+export const MessageBlocks = memo(function MessageBlocks({
+  message,
+  findBlock,
+}: {
+  message: NormalizedMessage
+  findBlock?: BlockMatch
+}) {
   const styles = ROLE_STYLES[message.role]
   return (
     <div
-      className={`trace-message-cv rounded-[var(--radius-md)] px-3.5 py-3 ${styles.container}`}
+      className={`${findBlock ? '' : 'trace-message-cv'} rounded-[var(--radius-md)] px-3.5 py-3 ${styles.container}`}
       data-testid={`trace-message-${message.role}`}
     >
       <div className={`font-mono text-[11px] font-medium ${styles.badge}`}>
@@ -50,23 +58,28 @@ export function MessageBlocks({ message }: { message: NormalizedMessage }) {
       </div>
       <div className="mt-2 flex flex-col gap-2.5">
         {message.content.map((block, index) => (
-          <BlockView key={index} block={block} />
+          <BlockView key={index} block={block} match={findBlock?.block === index ? findBlock : undefined} />
         ))}
       </div>
     </div>
   )
-}
+})
 
-function BlockView({ block }: { block: NormalizedBlock }) {
+function BlockView({ block, match }: { block: NormalizedBlock; match?: BlockMatch }) {
+  const found = Boolean(match)
   switch (block.type) {
     case 'text':
-      return <TextBlock text={block.text} />
+      return (
+        <div className="contents" data-trace-text={found ? 'active' : ''}>
+          {match?.literal ? <TextResult text={block.text} /> : <TextBlock text={block.text} />}
+        </div>
+      )
     case 'thinking':
-      return <ThinkingBlock thinking={block.thinking} />
+      return <ThinkingBlock thinking={block.thinking} found={found} />
     case 'tool_use':
       return <ToolUseBlock id={block.id} name={block.name} input={block.input} />
     case 'tool_result':
-      return <ToolResultBlock toolUseId={block.toolUseId} content={block.content} isError={block.isError} />
+      return <ToolResultBlock toolUseId={block.toolUseId} content={block.content} isError={block.isError} found={found} />
     case 'image':
       return <ImageChip mediaType={block.mediaType} />
     default:
@@ -93,22 +106,23 @@ function TextBlock({ text }: { text: string }) {
   )
 }
 
-function ThinkingBlock({ thinking }: { thinking: string }) {
+function ThinkingBlock({ thinking, found }: { thinking: string; found: boolean }) {
   const continuous = useContinuousDetail()
   const t = useTranslation()
   const [open, setOpen] = useState(false)
+  const expanded = open || found
   return (
     <div>
       <Button
         variant="secondary"
         size="sm"
         onClick={() => setOpen((value) => !value)}
-        aria-expanded={open}
+        aria-expanded={expanded}
       >
         {t('trace.detail.thinking')} · {t('trace.detail.chars', { count: thinking.length })}
       </Button>
-      {open ? (
-        <pre className={`mt-2 ${continuous ? '' : 'max-h-[300px] overflow-y-auto'} whitespace-pre-wrap break-words text-[13px] leading-[1.7] text-[var(--color-text-tertiary)]`}>
+      {expanded ? (
+        <pre data-trace-text={found ? 'active' : ''} className={`mt-2 ${continuous ? '' : 'max-h-[300px] overflow-y-auto'} whitespace-pre-wrap break-words text-[13px] leading-[1.7] text-[var(--color-text-tertiary)]`}>
           {thinking}
         </pre>
       ) : null}
@@ -131,7 +145,12 @@ function ToolUseBlock({ id, name, input }: { id?: string; name: string; input: u
   )
 }
 
-function ToolResultBlock({ toolUseId, content, isError }: { toolUseId?: string; content: unknown; isError?: boolean }) {
+function ToolResultBlock({ toolUseId, content, isError, found }: {
+  toolUseId?: string
+  content: unknown
+  isError?: boolean
+  found: boolean
+}) {
   const t = useTranslation()
   const text = extractPlainText(content)
   return (
@@ -144,7 +163,7 @@ function ToolResultBlock({ toolUseId, content, isError }: { toolUseId?: string; 
           <span className="truncate font-mono text-[12px] font-normal text-[var(--color-text-tertiary)]">{toolUseId}</span>
         ) : null}
       </div>
-      <div className="mt-2">
+      <div className="mt-2" data-trace-text={text === null ? undefined : found ? 'active' : ''}>
         {text !== null
           ? <TextResult text={text} />
           : <TraceCode code={safeJson(content)} language="json" maxLines={24} showLineNumbers />}
@@ -171,6 +190,14 @@ function ImageChip({ mediaType }: { mediaType?: string }) {
       {mediaType ? <span>{mediaType}</span> : null}
     </Badge>
   )
+}
+
+/** The same text is searchable whether or not this block is mounted. */
+export function messageBlockText(block: NormalizedBlock): string | null {
+  if (block.type === 'text') return block.text
+  if (block.type === 'thinking') return block.thinking
+  if (block.type === 'tool_result') return extractPlainText(block.content)
+  return null
 }
 
 function extractPlainText(content: unknown): string | null {

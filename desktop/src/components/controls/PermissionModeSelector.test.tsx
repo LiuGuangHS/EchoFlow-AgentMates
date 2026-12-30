@@ -52,6 +52,8 @@ vi.mock('../../i18n', () => ({
 }))
 
 import { createRef } from 'react'
+import { endConnection } from '@/api/connectionLifetime'
+import { wsManager } from '@/api/websocket'
 import { Modal } from '@/components/ui/Modal'
 import * as phone from '@/lib/phoneWorkspace'
 import { PermissionModeSelector, type PermissionModeSelectorHandle } from './PermissionModeSelector'
@@ -121,6 +123,26 @@ describe('PermissionModeSelector', () => {
       ...active, antigravity: { state: 'active', canConfigure: false },
     } } }))
     expect(screen.queryByRole('menuitem')).toBeNull()
+  })
+
+  it('rejects a confirmation when the runtime withdraws the mode before the selector rerenders', () => {
+    const update = vi.fn()
+    const engine = (permissionModes: Array<'default' | 'bypassPermissions'>): PerSessionState => ({
+      ...makeChatSession('idle'),
+      antigravity: { state: 'active', canConfigure: true },
+      runtimeSnapshot: { runId: 'run', seq: 1, configuration: { revision: 'one', permissionMode: 'default', permissionModes } },
+    })
+    useChatStore.setState({ setSessionPermissionMode: update, sessions: { engine: engine(['default', 'bypassPermissions']) } })
+    render(<PermissionModeSelector sessionId="engine" />)
+    fireEvent.click(screen.getByRole('button', { name: 'Ask permissions' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Bypass permissions' }))
+    const confirm = screen.getByRole('button', { name: 'Enable bypass' })
+    act(() => {
+      useChatStore.setState({ sessions: { engine: engine(['default']) } })
+      confirm.click()
+    })
+    expect(update).not.toHaveBeenCalled()
+    expect(screen.queryByRole('dialog')).toBeNull()
   })
 
   it('hides plan for lean drafts while preserving other permission options', () => {
@@ -446,6 +468,92 @@ describe('PermissionModeSelector', () => {
 
     expect(setSessionPermissionMode).not.toHaveBeenCalled()
     expect(screen.queryByRole('dialog', { name: 'Enable bypass mode' })).not.toBeInTheDocument()
+  })
+
+  it('retires a side chat confirmation when its parent tab changes before the child rerenders', () => {
+    const update = vi.fn()
+    useTabStore.setState({ activeTabId: 'parent' })
+    useChatStore.setState({ setSessionPermissionMode: update })
+    render(<PermissionModeSelector sessionId="child" workDir="/child" />)
+    fireEvent.click(screen.getByRole('button', { name: 'Ask permissions' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Bypass permissions' }))
+    const confirm = screen.getByRole('button', { name: 'Enable bypass' })
+    act(() => {
+      useTabStore.setState({ activeTabId: 'other' })
+      confirm.click()
+    })
+    expect(update).not.toHaveBeenCalled()
+    expect(screen.queryByRole('dialog')).toBeNull()
+  })
+
+  it.each(['menu', 'bypass', 'auto'])('retires %s on a host switch even with the same session id', step => {
+    const update = vi.fn()
+    const acceptAutoModeOptIn = vi.fn().mockResolvedValue(undefined)
+    useSettingsStore.setState({ acceptAutoModeOptIn })
+    useChatStore.setState({ setSessionPermissionMode: update })
+    render(<PermissionModeSelector sessionId="same" workDir="/project" />)
+    fireEvent.click(screen.getByRole('button', { name: 'Ask permissions' }))
+    if (step !== 'menu') {
+      fireEvent.click(screen.getByRole('menuitem', { name: step === 'auto' ? 'Auto mode' : 'Bypass permissions' }))
+    }
+    const stale = step === 'menu'
+      ? screen.getByRole('menuitem', { name: 'Auto accept edits' })
+      : screen.getByRole('button', { name: step === 'auto' ? 'Enable Auto mode' : 'Enable bypass' })
+    act(() => {
+      endConnection()
+      useChatStore.setState({ sessions: { same: makeChatSession('idle') } })
+      stale.click()
+    })
+    expect(acceptAutoModeOptIn).not.toHaveBeenCalled()
+    expect(update).not.toHaveBeenCalled()
+    expect(screen.queryByRole('menu')).toBeNull()
+    expect(screen.queryByRole('dialog')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Ask permissions' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Auto accept edits' }))
+    expect(update).toHaveBeenCalledExactlyOnceWith('same', 'acceptEdits')
+  })
+
+  it.each([{ workDir: '/other' }, { disabled: true }, { value: 'plan' as const }])(
+    'retires a bypass prompt when the draft scope changes to %o',
+    change => {
+      const onChange = vi.fn()
+      const props = { value: 'default' as const, onChange, workDir: '/first' }
+      const { rerender } = render(<PermissionModeSelector {...props} />)
+      fireEvent.click(screen.getByRole('button', { name: 'Ask permissions' }))
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Bypass permissions' }))
+      const confirm = screen.getByRole('button', { name: 'Enable bypass' })
+      rerender(<PermissionModeSelector {...props} {...change} />)
+      expect(screen.queryByRole('dialog')).toBeNull()
+      fireEvent.click(confirm)
+      expect(onChange).not.toHaveBeenCalled()
+    },
+  )
+
+  it('honors a permission mode broadcast from another client while a tool decision is pending', () => {
+    const pending = { requestId: 'request', requestInstanceId: 'one', toolName: 'Edit', input: {} }
+    useChatStore.setState({ sessions: { session: {
+      ...makeChatSession('permission_pending'), permissionMode: 'default', pendingPermission: pending,
+    } } })
+    const send = vi.spyOn(wsManager, 'send').mockImplementation(() => {})
+    try {
+      render(<PermissionModeSelector sessionId="session" />)
+      fireEvent.click(screen.getByRole('button', { name: 'Ask permissions' }))
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Bypass permissions' }))
+      const stale = screen.getByRole('button', { name: 'Enable bypass' })
+      act(() => {
+        useChatStore.getState().handleServerMessage('session', { type: 'permission_mode_changed', mode: 'plan' })
+        stale.click()
+      })
+      expect(send).not.toHaveBeenCalled()
+      expect(screen.queryByRole('dialog')).toBeNull()
+      fireEvent.click(screen.getByRole('button', { name: 'Plan mode' }))
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Ask permissions' }))
+      expect(send).toHaveBeenCalledExactlyOnceWith('session', { type: 'set_permission_mode', mode: 'default' })
+      expect(useChatStore.getState().sessions.session?.pendingPermission).toBe(pending)
+      expect(screen.getByRole('button', { name: 'Plan mode' })).toBeVisible()
+    } finally {
+      send.mockRestore()
+    }
   })
 
   it('reports controlled permission changes through onChange', () => {
@@ -779,6 +887,48 @@ describe('PermissionModeSelector', () => {
 
     await waitFor(() => expect(acceptAutoModeOptIn).toHaveBeenCalledOnce())
     expect(onChange).not.toHaveBeenCalled()
+  })
+
+  it.each(['host', 'unmount', 'draft'])('drops first-use Auto consent after a change of %s with no selected tab', async change => {
+    let resolveConsent!: () => void
+    const acceptAutoModeOptIn = vi.fn(() => new Promise<void>(resolve => { resolveConsent = resolve }))
+    const onChange = vi.fn()
+    useSettingsStore.setState({ acceptAutoModeOptIn })
+    const { rerender, unmount } = render(<PermissionModeSelector value="default" workDir="/first" onChange={onChange} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Ask permissions' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Auto mode' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Enable Auto mode' }))
+    expect(acceptAutoModeOptIn).toHaveBeenCalledOnce()
+    if (change === 'host') act(() => endConnection())
+    else if (change === 'unmount') unmount()
+    else rerender(<PermissionModeSelector value="default" workDir="/second" onChange={onChange} />)
+    await act(async () => resolveConsent())
+    expect(onChange).not.toHaveBeenCalled()
+    expect(screen.queryByRole('dialog')).toBeNull()
+  })
+
+  it('keeps a new Auto confirmation active when consent from the prior draft fails late', async () => {
+    let rejectOld!: (reason: Error) => void
+    const acceptAutoModeOptIn = vi.fn().mockReturnValueOnce(new Promise<void>((_, reject) => { rejectOld = reject }))
+      .mockResolvedValueOnce(undefined)
+    const onChange = vi.fn()
+    useSettingsStore.setState({ acceptAutoModeOptIn })
+    const { rerender } = render(<PermissionModeSelector value="default" workDir="/first" onChange={onChange} />)
+    const openAuto = () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Ask permissions' }))
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Auto mode' }))
+    }
+    openAuto()
+    fireEvent.click(screen.getByRole('button', { name: 'Enable Auto mode' }))
+    rerender(<PermissionModeSelector value="default" workDir="/second" onChange={onChange} />)
+    openAuto()
+    await act(async () => rejectOld(new Error('stale consent')))
+    expect(useUIStore.getState().toasts).toEqual([])
+    const confirm = screen.getByRole('button', { name: 'Enable Auto mode' })
+    expect(confirm).toBeEnabled()
+    await act(async () => { fireEvent.click(confirm) })
+    expect(onChange).toHaveBeenCalledExactlyOnceWith('auto')
+    expect(acceptAutoModeOptIn).toHaveBeenCalledTimes(2)
   })
 
   it('keeps the Auto confirmation open and reports a consent persistence failure', async () => {

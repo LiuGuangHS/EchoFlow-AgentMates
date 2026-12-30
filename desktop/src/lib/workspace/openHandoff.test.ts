@@ -84,6 +84,51 @@ it.each(['ready', 'disconnect', 'abort', 'other tab', 'host change'])('guards a 
   expect(await result).toBe(outcome === 'ready')
 })
 
+it.each(['match', 'repeated cursor', 'changed source'])('loads older history for a mixed text UUID until %s', async outcome => {
+  const { item, api } = setup({ kind: 'message', messageId })
+  const page = {
+    sourceVersion: 'original', nextCursor: 'one', hasMore: true, historyComplete: false,
+    scannedBytes: 1024, omittedOversizedEntries: 0,
+  }
+  useChatStore.setState({ sessions: {
+    [sessionId]: {
+      ...createDefaultSessionState(), connectionState: 'connected', historyHydrated: true, historyStatus: 'ready',
+      historyPage: page, messages: [{ id: 'new', type: 'assistant_text', content: 'Text', timestamp: 1 }],
+    },
+  } })
+  const respond = api.getMockImplementation()!
+  const cursors: string[] = []
+  api.mockImplementation(async (input, options) => {
+    const url = new URL(input)
+    if (!url.pathname.endsWith('/messages')) return respond(input, options)
+    const cursor = url.searchParams.get('cursor')!
+    cursors.push(cursor)
+    if (outcome === 'repeated cursor') return Response.json({ page, messages: [] })
+    return Response.json({
+      page: {
+        ...page, nextCursor: cursor === 'one' ? 'two' : null, hasMore: cursor === 'one',
+        sourceVersion: outcome === 'changed source' ? 'replacement' : page.sourceVersion,
+      },
+      messages: cursor === 'one' ? [] : [{
+        id: messageId, timestamp: '2026-12-30T01:00:00Z', type: 'tool_use',
+        content: [{ type: 'text', text: 'Text' }, { type: 'tool_use', name: 'Read', id: 'call', input: {} }],
+      }],
+    })
+  })
+  const result = openHandoff(item, new AbortController().signal)
+  if (outcome !== 'match') {
+    expect(await result).toBe(false)
+    expect(cursors).toEqual(['one'])
+    expect(useTrajectoryViewStore.getState().nav).toBeNull()
+    return
+  }
+  await vi.waitFor(() => expect(useTrajectoryViewStore.getState().nav).toMatchObject({ to: 'chat', target: { uuids: [messageId] } }))
+  expect(cursors).toEqual(['one', 'two'])
+  const { nav, consumeNav } = useTrajectoryViewStore.getState()
+  consumeNav(nav!.nonce)
+  expect(await result).toBe(true)
+})
+
 it.each([true, false])('opens the existing review surface only for a matching view revision (%s)', async same => {
   const { item, api } = setup({ kind: 'review', snapshot: revision }, { revision: same ? revision : 'changed' })
   expect(await openHandoff(item, new AbortController().signal)).toBe(same)

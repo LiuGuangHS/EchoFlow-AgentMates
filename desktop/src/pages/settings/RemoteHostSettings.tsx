@@ -13,7 +13,7 @@ import {
   type RemoteHostRequest, type RemoteImRequest, type RemoteImStatus, type RemoteMcpChoice, type RemoteSkillChoice, type RemoteSyncChoice,
 } from '@/lib/desktopHost/remoteHosts'
 import { remoteErrors, useRemoteHosts } from '@/lib/desktopHost/useRemoteHosts'
-import type { RemoteHostGrant, RemoteImPlatform, RemoteWorkspaceItem } from '../../../../src/server/services/remoteHostProtocol'
+import { SYNC_BATCH_LIMIT, type RemoteHostGrant, type RemoteImPlatform, type RemoteWorkspaceItem } from '../../../../src/server/services/remoteHostProtocol'
 import { RemoteProviderLogins } from '@/components/remote/RemoteProviderLogins'
 import { PublicAccessSettings } from './PublicAccessSettings'
 import { RemoteSkillSync } from '@/components/remote/RemoteSkillSync'
@@ -88,7 +88,7 @@ const categories = {
 } as const
 const results = {
   added: 'echoflowApiOfficialLogin.added', failed: 'remoteHost.syncFailed',
-  conflict: 'remoteHost.syncConflict', unsupported: 'remoteHost.syncUnsupported',
+  conflict: 'remoteHost.syncConflict', unsupported: 'remoteHost.syncUnsupported', changed: 'remoteHost.skillChanged',
   skipped: 'remoteHost.syncSkipped', unknown: 'remoteHost.syncUnknown', matched: 'remoteHost.syncMatched',
 } as const
 
@@ -157,6 +157,7 @@ function HostForm({ bridge, connection, send, error }: {
 
   const { activeId, generation, profiles, hello } = connection
   const active = profiles.find(item => item.id === activeId)
+  const selectable = choices?.filter(choice => choice.status === 'ready').length ?? 0
   const target = { generation, id: activeId }
   const run = async (request: RemoteHostRequest) => {
     const syncing = request.action === 'apply' || request.action === 'preview' || request.action === 'syncMcp'
@@ -249,7 +250,8 @@ function HostForm({ bridge, connection, send, error }: {
         }).catch(() => {})
       }
     }
-  }, [bridge, capabilities?.extensions, capabilities?.mcpAddRollback, capabilities?.settings, hello?.version, generation])
+  }, [bridge, capabilities?.extensions, capabilities?.mcpAddRollback, capabilities?.skillVersionBinding,
+    capabilities?.settings, hello?.version, generation])
   // Reset the previous IM scope before the new controls can accept a status request.
   useLayoutEffect(() => {
     if (imRequest.current) setBusy(false)
@@ -454,7 +456,14 @@ function HostForm({ bridge, connection, send, error }: {
                 ? t(categories.provider) + ' · ' + t('settings.providers.apiKey')
                 : t(categories[choice.kind])} description={choice.kind !== 'settings' && (
                   <span className="[overflow-wrap:anywhere]">{choice.name}</span>
-                )} footer={choice.status === 'unknown' && (
+                )} footer={choice.manualInstall ? (
+                  <p role="status" className="text-sm [overflow-wrap:anywhere]">
+                    {t('remoteHost.skillVersionManual', {
+                      source: t(`market.source.${choice.manualInstall.source}`),
+                      skill: choice.manualInstall.skill, version: choice.manualInstall.version,
+                    })}
+                  </p>
+                ) : choice.status === 'unknown' && (
                   <p role="status" className="text-sm">
                     {choice.sameName && <span className="block">{t('remoteHost.syncConflict')}</span>}
                     <span>{t('remoteHost.syncUnknown')}</span>
@@ -462,15 +471,18 @@ function HostForm({ bridge, connection, send, error }: {
                 )}>
                 {choice.status === 'ready' ? (
                   <Checkbox label={choice.kind === 'settings' ? t(categories.settings) : choice.name} labelHidden
-                    checked={selection.includes(choice.id)} disabled={busy}
+                    checked={selection.includes(choice.id)}
+                    disabled={busy || (selection.length >= SYNC_BATCH_LIMIT && !selection.includes(choice.id))}
                     onChange={event => setSelection(event.target.checked ? [...selection, choice.id] : selection.filter(id => id !== choice.id))} />
-                ) : choice.status !== 'unknown' && (
+                ) : choice.status !== 'unknown' && !choice.manualInstall && (
                   <span role={choice.status === 'failed' ? 'alert' : 'status'}>{t(results[choice.status])}</span>
                 )}
               </SettingsRow>
             ))}
-            {choices?.some(choice => choice.status === 'ready') && (
-              <SettingsRow title={t('remoteHost.sync')}>
+            {selectable > 0 && (
+              <SettingsRow title={t('remoteHost.sync')} description={selectable > SYNC_BATCH_LIMIT && (
+                <span role="status">{selection.length} / {SYNC_BATCH_LIMIT}</span>
+              )}>
                 <Button disabled={!selection.length || busy} onClick={() => void run({ action: 'apply', selection, ...target })}>{t('remoteHost.sync')}</Button>
               </SettingsRow>
             )}

@@ -12,6 +12,7 @@ import { useSessionRuntimeStore } from '@/stores/sessionRuntimeStore'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { useSessionCliRuntimeStore } from '@/stores/sessionCliRuntimeStore'
 import { useSessionStore } from '@/stores/sessionStore'
+import { useTabStore } from '@/stores/tabStore'
 import { useUIStore } from '@/stores/uiStore'
 import type { UIMessage } from '@/types/chat'
 import type { TranslationKey } from '@/i18n/locales/en'
@@ -645,7 +646,7 @@ describe('useUserMessageEditResend session and recovery boundaries', () => {
     const { result } = setup()
     act(() => result.current.editActionByMessageId.get('shared-user')!.onSubmit(draft))
     await waitFor(() => expect(sessionsApi.rewind).toHaveBeenCalledTimes(2))
-    endConnection()
+    act(() => endConnection())
     await act(async () => { response.resolve(preview) })
     expect(reload).not.toHaveBeenCalled()
     expect(useChatStore.getState().sendMessage).not.toHaveBeenCalled()
@@ -665,6 +666,240 @@ describe('useUserMessageEditResend session and recovery boundaries', () => {
     expect(useChatStore.getState().sessions['session-a']?.composerPrefill).toMatchObject(teamDraft)
     expect(prefill).toHaveBeenCalledExactlyOnceWith('session-a', teamDraft, { restoreMissingSession: true })
     expect(useChatStore.getState().sessions['session-a']?.composerPrefill).toMatchObject(teamDraft)
+  })
+
+  function selectSourceTab() {
+    const previous = useTabStore.getState().activeTabId
+    onTestFinished(() => useTabStore.setState({ activeTabId: previous }))
+    useTabStore.setState({ activeTabId: 'session-a' })
+    return () => {
+      useTabStore.setState({ activeTabId: 'session-b' })
+      useTabStore.setState({ activeTabId: 'session-a' })
+    }
+  }
+
+  it('rejects a captured confirmation after leaving and returning to the same panel', async () => {
+    const leaveAndReturn = selectSourceTab()
+    vi.mocked(sessionsApi.rewind).mockResolvedValue(codePreview)
+    const { result } = setup()
+    await act(async () => result.current.editActionByMessageId.get('shared-user')!.onSubmit(draft))
+    const confirm = result.current.dialog.actions.at(-1)!.onClick
+    act(leaveAndReturn)
+    await act(async () => confirm())
+    expect(sessionsApi.rewind).toHaveBeenCalledOnce()
+    expect(useChatStore.getState().sendMessage).not.toHaveBeenCalled()
+    expect(result.current.editActionByMessageId.get('shared-user')!.getDraft()).toEqual(draft)
+  })
+
+  it.each(['commit', 'reload'])('recovers for the original tab visit without resending after a round trip during %s', async stage => {
+    const leaveAndReturn = selectSourceTab()
+    const committed = deferred<SessionRewindResponse>()
+    const refreshed = deferred<void>()
+    vi.mocked(sessionsApi.rewind).mockResolvedValueOnce(preview).mockReturnValueOnce(committed.promise)
+    const store = useChatStore.getState()
+    const reload = vi.spyOn(store, 'reloadHistory').mockReturnValueOnce(refreshed.promise)
+    const { result } = setup()
+    await act(async () => result.current.editActionByMessageId.get('shared-user')!.onSubmit(draft))
+    if (stage === 'commit') act(leaveAndReturn)
+    await act(async () => committed.resolve(preview))
+    expect(reload).toHaveBeenCalledOnce()
+    if (stage === 'reload') act(leaveAndReturn)
+    await act(async () => refreshed.resolve())
+    expect(store.sendMessage).not.toHaveBeenCalled()
+    expect(store.getSession('session-a').composerPrefill?.text).toBe(draft.text)
+    expect(store.getSession('session-b').composerPrefill).toBeFalsy()
+  })
+
+  it('ignores a submit captured by a cancelled editor after reopening the same row', async () => {
+    const { result } = setup()
+    const action = () => result.current.editActionByMessageId.get('shared-user')!
+    act(() => action().onStart())
+    const submit = action().onSubmit
+    act(() => action().onCancel())
+    act(() => action().onStart())
+    act(() => action().onDraftChange({ ...draft, text: 'later' }))
+    await act(async () => submit(draft))
+    expect(sessionsApi.rewind).not.toHaveBeenCalled()
+    expect(action().getDraft().text).toBe('later')
+  })
+
+  it('drops the prior host’s editor and callbacks when the next host reuses a session and row', async () => {
+    const { result, rerender } = setup()
+    const action = () => result.current.editActionByMessageId.get('shared-user')!
+    act(() => action().onStart())
+    const old = action()
+    act(() => old.onDraftChange(draft))
+    act(() => endConnection())
+    rerender({ sessionId: 'session-a' })
+    expect(action().editing).toBe(false)
+    expect(action().getDraft().text).toBe('continue')
+    act(() => old.onDraftChange(draft))
+    await act(async () => old.onSubmit(draft))
+    expect(action().getDraft().text).toBe('continue')
+    expect(sessionsApi.rewind).not.toHaveBeenCalled()
+  })
+
+  it('keeps a newer inline draft when an earlier preview resolves', async () => {
+    const pending = deferred<SessionRewindResponse>()
+    vi.mocked(sessionsApi.rewind).mockReturnValueOnce(pending.promise)
+    const { result } = setup()
+    const action = () => result.current.editActionByMessageId.get('shared-user')!
+    act(() => action().onStart())
+    act(() => action().onSubmit(draft))
+    act(() => action().onDraftChange({ ...draft, text: 'later' }))
+    await act(async () => pending.resolve(preview))
+    expect(sessionsApi.rewind).toHaveBeenCalledOnce()
+    expect(action().getDraft().text).toBe('later')
+    expect(action().submitting).toBe(false)
+  })
+
+  it.each(['preview', 'confirmation', 'refresh'])('retires an edit after brief CLI activity during %s', async stage => {
+    const store = useChatStore.getState()
+    const runBetweenRenders = () => {
+      for (const state of ['running', 'idle']) {
+        store.handleServerMessage('session-a', { type: 'system_notification', subtype: 'session_state_changed', data: { state } })
+      }
+    }
+    vi.mocked(sessionsApi.rewind).mockImplementationOnce(async () => {
+      if (stage === 'preview') runBetweenRenders()
+      return stage === 'confirmation' ? codePreview : preview
+    })
+    const reload = vi.spyOn(store, 'reloadHistory').mockImplementation(async () => {
+      if (stage === 'refresh') runBetweenRenders()
+      updateSession({ messages: [] })
+    })
+    const { result } = setup()
+    await act(async () => result.current.editActionByMessageId.get('shared-user')!.onSubmit(draft))
+    if (stage === 'confirmation') {
+      const confirm = result.current.dialog.actions.at(-1)!.onClick
+      act(runBetweenRenders)
+      await act(async () => confirm())
+    }
+    expect(sessionsApi.rewind).toHaveBeenCalledTimes(stage === 'refresh' ? 2 : 1)
+    expect(reload).toHaveBeenCalledTimes(stage === 'refresh' ? 1 : 0)
+    expect(store.sendMessage).not.toHaveBeenCalled()
+    if (stage === 'refresh') expect(store.getSession('session-a').composerPrefill?.text).toBe(draft.text)
+    else expect(result.current.editActionByMessageId.get('shared-user')!.getDraft()).toEqual(draft)
+  })
+
+  it('keeps the inline draft while the CLI is still running behind an idle chat', async () => {
+    updateSession({ cliRunState: 'running' })
+    const { result } = setup()
+    const action = () => result.current.editActionByMessageId.get('shared-user')!
+    act(() => action().onStart())
+    await act(async () => action().onSubmit(draft))
+    expect(action().getDraft()).toEqual(draft)
+    expect(sessionsApi.rewind).not.toHaveBeenCalled()
+    expect(useChatStore.getState().sendMessage).not.toHaveBeenCalled()
+  })
+
+  it('preserves the edited local bubble after a late CLI receipt removes its replace action', async () => {
+    const row = { id: 'unconfirmed', type: 'user_text', content: 'continue', timestamp: 1, awaitingReplay: true } as const
+    const local = { target: { messageId: row.id, expectedContent: row.content }, unconfirmed: true } as const
+    updateSession({ messages: [row] })
+    const { result, rerender } = setup({ messages: [row], turnCards: [local] })
+    const action = () => result.current.editActionByMessageId.get(row.id)!
+    act(() => action().onStart())
+    act(() => action().onDraftChange(draft))
+    const submit = action().onSubmit
+    updateSession({ pendingCliInputs: [{
+      id: row.id, messageUuid: 'accepted', content: row.content, displayContent: row.content, createdAt: 1,
+    }] })
+    rerender({ sessionId: 'session-a', messages: [row], turnCards: [] })
+    expect(action()).toMatchObject({ editing: true, disabled: true })
+    await act(async () => submit(draft))
+    expect(action().getDraft()).toEqual(draft)
+    expect(useChatStore.getState().getSession('session-a').messages).toEqual([row])
+    expect(useChatStore.getState().sendMessage).not.toHaveBeenCalled()
+    expect(sessionsApi.rewind).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    { windowed: false, sameBranch: false },
+    { windowed: true, sameBranch: false },
+    { windowed: true, sameBranch: true },
+  ])('checks retained prompt identity on history replacement (windowed=$windowed, sameBranch=$sameBranch)', async ({ windowed, sameBranch }) => {
+    const earlier = { id: 'earlier', type: 'user_text', content: 'same', transcriptMessageId: 'original', timestamp: 0 } as const
+    const history = [earlier, ...messages]
+    const older = windowed ? [{ ...earlier, id: 'older', transcriptMessageId: 'older' }] : []
+    const selected = { ...target, userMessageIndex: older.length + 1, userMessageCount: older.length + 2 }
+    updateSession({ messages: history, historyWindowed: windowed })
+    vi.mocked(sessionsApi.rewind).mockResolvedValue({ ...preview, target: selected })
+    const store = useChatStore.getState()
+    vi.spyOn(store, 'reloadHistory').mockImplementation(async () => {
+      const retained = { ...earlier, id: 'reloaded', transcriptMessageId: sameBranch ? 'original' : 'other-branch' }
+      updateSession({ messages: [...older, retained], historyWindowed: false })
+    })
+    const visible = { targetUserMessageId: target.targetUserMessageId, userMessageIndex: 1 }
+    const { result } = setup({ messages: history, turnCards: [{ target: card.target, checkpoint: { target: visible } }] })
+    await act(async () => result.current.editActionByMessageId.get('shared-user')!.onSubmit(draft))
+    expect(store.reloadHistory).toHaveBeenCalledOnce()
+    expect(store.sendMessage).toHaveBeenCalledTimes(sameBranch ? 1 : 0)
+    if (!sameBranch) expect(store.getSession('session-a').composerPrefill?.text).toBe(draft.text)
+  })
+
+  it.each(['removed', 'retained'])('reads back a lost rewind response once without replaying the edit (%s)', async outcome => {
+    const store = useChatStore.getState()
+    vi.mocked(sessionsApi.rewind).mockResolvedValueOnce(preview).mockRejectedValueOnce(new TypeError('Network unavailable'))
+    const read = vi.spyOn(sessionsApi, 'getFullHistory').mockResolvedValue({
+      messages: outcome === 'removed' ? [] : [
+        { type: 'user', id: 'shared-user', content: 'continue', timestamp: '2026-01-01T00:00:00Z' },
+      ],
+    })
+    const { result } = setup()
+    const action = () => result.current.editActionByMessageId.get('shared-user')!
+    act(() => action().onStart())
+    await act(async () => action().onSubmit(draft))
+    expect(read).toHaveBeenCalledOnce()
+    expect(sessionsApi.rewind).toHaveBeenCalledTimes(2)
+    expect(store.sendMessage).not.toHaveBeenCalled()
+    if (outcome === 'removed') {
+      expect(store.getSession('session-a').composerPrefill?.text).toBe(draft.text)
+    } else {
+      expect(action().getDraft()).toEqual(draft)
+      expect(store.getSession('session-a').composerPrefill).toBeFalsy()
+    }
+  })
+
+  it('uses the same paired host for readback after the phone bridge loses the receipt', async () => {
+    vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(new phone.PhoneWorkspace({ postMessage: vi.fn() }))
+    vi.mocked(sessionsApi.rewind).mockResolvedValueOnce(preview).mockRejectedValueOnce(new Error('Host unavailable'))
+    const read = vi.spyOn(sessionsApi, 'getFullHistory').mockResolvedValue({ messages: [] })
+    const { result } = setup()
+    await act(async () => result.current.editActionByMessageId.get('shared-user')!.onSubmit(draft))
+    expect(read).toHaveBeenCalledOnce()
+    expect(sessionsApi.rewind).toHaveBeenCalledTimes(2)
+    expect(useChatStore.getState().sendMessage).not.toHaveBeenCalled()
+    expect(useChatStore.getState().getSession('session-a').composerPrefill?.text).toBe(draft.text)
+  })
+
+  it('keeps a paused edit through the reconnect history read after a simultaneous socket and receipt loss', async () => {
+    vi.mocked(sessionsApi.rewind).mockResolvedValueOnce(preview).mockImplementationOnce(async () => {
+      updateSession({
+        connectionState: 'reconnecting', awaitingReconnectSync: true, connectionSnapshotReady: false,
+        historyStatus: 'idle', historyHydrated: false,
+      })
+      throw new TypeError('Network unavailable')
+    })
+    const read = vi.spyOn(sessionsApi, 'getFullHistory').mockResolvedValue({ messages: [] })
+    const store = useChatStore.getState()
+    const { result } = setup()
+    const action = () => result.current.editActionByMessageId.get('shared-user')!
+    act(() => action().onStart())
+    await act(async () => action().onSubmit(draft))
+    expect(read).not.toHaveBeenCalled()
+    act(() => {
+      updateSession({ connectionState: 'connected' })
+      store.handleServerMessage('session-a', { type: 'session_state', turnState: 'idle' })
+    })
+    await waitFor(() => expect(store.getSession('session-a').historyHydrated).toBe(true))
+    expect(read).toHaveBeenCalledOnce()
+    expect(store.getSession('session-a').messages).toEqual([])
+    expect(store.getSession('session-a').queuedUserMessages).toMatchObject([
+      { paused: true, recoveredFromRewind: true, content: draft.text },
+    ])
+    expect(sessionsApi.rewind).toHaveBeenCalledTimes(2)
+    expect(store.sendMessage).not.toHaveBeenCalled()
   })
 
   it('keeps the full edit on a preview conflict without reloading or resending', async () => {
@@ -907,7 +1142,7 @@ describe('useUserMessageEditResend session and recovery boundaries', () => {
     expect(session.composerDraft).toEqual(saved)
     expect(session.composerPrefill).toBeFalsy()
     expect(session.queuedUserMessages).toMatchObject([{
-      paused: true, content: expect.stringContaining('edited prompt'),
+      paused: true, recoveredFromRewind: true, content: expect.stringContaining('edited prompt'),
       attachments: [{ path: '/repo/app.ts', lineStart: 3, quote: 'value' }],
       composer: { prefix: expect.stringContaining('<agent-team-request>') },
     }])

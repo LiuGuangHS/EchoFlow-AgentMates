@@ -5,8 +5,14 @@ import { newTaskRequestId, tasksApi } from '@/api/tasks'
 import { phoneProjectWorkDir } from '@/components/chat/PhoneProjectPicker'
 import { getPhoneWorkspace } from '@/lib/phoneWorkspace'
 import { hasPhoneProviderKey } from '@/lib/providerModels'
-import { isReviewBranch, isReviewCommit, phoneTaskBinding, type TaskExecution, type TaskNotificationConfig } from '../../../../src/shared/taskSchedule'
-import { dateTimeInZone, zonedDateTimeToIso, formatTaskDate, taskIsActive } from '@/lib/scheduledTask'
+import {
+  isReviewBranch, isReviewCommit, parseTaskCron, phoneTaskBinding, validScheduleInstant, validScheduleTimeZone,
+  type TaskExecution, type TaskNotificationConfig,
+} from '../../../../src/shared/taskSchedule'
+import {
+  dateTimeInZone, describeTaskSchedule, formatTaskDate, isLegacyOneTimeTask, sameTaskTiming, taskIsActive,
+  zonedDateTimeToIso,
+} from '@/lib/scheduledTask'
 import { reconcileRuntimeSelection, resolveDefaultRuntimeSelection } from '@/lib/runtimeSelection'
 import { useProviderStore } from '@/stores/providerStore'
 import { useSettingsStore } from '@/stores/settingsStore'
@@ -24,12 +30,14 @@ import { SelectField } from '@/components/ui/SelectField'
 import { Button } from '@/components/ui/Button'
 import { PromptEditor } from './PromptEditor'
 import { DayOfWeekPicker } from './DayOfWeekPicker'
+import { ScheduleConversion } from './ScheduleConversion'
+import { TimeZoneField } from './TimeZoneField'
 import { useTaskTouchLayout } from './useTaskTouchLayout'
 import { useTranslation } from '../../i18n'
 import { cx } from '@/lib/cx'
-import { buildCron, describeCron, isValidCron, parseCron, type FrequencyKey } from '@/lib/cronDescribe'
+import { buildCron, describeCron, isValidCron, type FrequencyKey } from '@/lib/cronDescribe'
 import { getSessionBrowsablePath, getSessionSeedWorkDir } from '../../lib/sessionWorkspace'
-import type { CronTask, TaskNotificationPolicy } from '../../types/task'
+import type { CronTask, TaskNotificationPolicy, TaskSchedule } from '@/types/task'
 
 type NotificationChannel = TaskNotificationConfig['channels'][number]
 type SubmitAction = 'save' | 'toggle'
@@ -44,6 +52,7 @@ const MINUTE_INTERVALS = [5, 10, 15, 20, 30]
 const HOUR_INTERVALS = [1, 2, 3, 4, 6, 8, 12]
 const MINUTE_OFFSETS = [0, 15, 30, 45]
 const DEFAULT_TIME = '09:00'
+const DEFAULT_CRON = '0 9 * * *'
 const REVIEW_FIELD_CLASS = cx(
   '[&>[role=alert]]:rounded-[var(--radius-sm)] [&>[role=alert]]:px-2 [&>[role=alert]]:py-1',
   '[&>[role=alert]]:bg-[var(--color-error-container)] [&>[role=alert]]:text-[var(--color-on-error-container)]',
@@ -164,6 +173,7 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
   const active = editTask && taskIsActive(editTask)
   const changed = editTask && latestTask && (
     (latestTask.revision ?? 1) !== revision || latestTask.createdAt !== editTask.createdAt ||
+    !sameTaskTiming(editTask, latestTask) ||
     taskIsActive(latestTask) !== active || latestCompleted !== completed ||
     latestTask.execution?.kind !== editTask.execution?.kind ||
     (latestTask.execution?.kind === 'session' && editTask.execution?.kind === 'session' &&
@@ -203,8 +213,13 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
   }, [projectRoot, sessions, t])
 
   const isEdit = !!editTask
-  const originalCron = editTask?.schedule?.kind === 'cron' ? editTask.schedule.expression : editTask?.cron
-  const [parsed] = useState(() => originalCron ? parseCron(originalCron, !editTask?.schedule) : null)
+  const hostTask = !!editTask && !editTask.schedule
+  const singleCron = !!editTask && (editTask.cronRunsOnce === true || isLegacyOneTimeTask(editTask))
+  const savedOnce = editTask?.schedule?.kind === 'once' ? editTask.schedule : undefined
+  const savedRule = editTask?.schedule?.kind === 'cron' ? editTask.schedule.expression : editTask?.cron
+  // A damaged cron needs an explicit replacement. Only new or dated plans start with a default.
+  const originalCron = typeof savedRule === 'string' && !savedOnce ? savedRule : ''
+  const [parsed] = useState(() => parseTaskCron(!editTask || savedOnce ? DEFAULT_CRON : originalCron, hostTask))
 
   const FREQUENCY_OPTIONS: Array<{ value: FrequencyKey | 'once'; label: string }> = [
     { value: 'once', label: t('scheduledChat.once') },
@@ -221,9 +236,15 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
   const [name, setName] = useState(initialName)
   const [description, setDescription] = useState(editTask?.description || '')
   const [prompt, setPrompt] = useState(editTask?.prompt || '')
-  const originalFrequency = editTask?.schedule?.kind === 'once' ? 'once' : parsed?.frequency || 'daily'
-  const [frequency, setFrequency] = useState<FrequencyKey | 'once'>(originalFrequency)
-  const [time, setTime] = useState(parsed?.time || DEFAULT_TIME)
+  const originalFrequency = savedOnce ? 'once' : parsed.frequency
+  const [once, setOnce] = useState(!!savedOnce)
+  const [cronDraft, setCronDraft] = useState(() => parsed.frequency === 'customCron' ? parsed : { ...parsed, customCron: DEFAULT_CRON })
+  // Switching back to device time restores edits made before trying a zoned rule.
+  const [hostDraft, setHostDraft] = useState<typeof cronDraft>()
+  const legacyClock = hostTask && !hostDraft && !once
+  const frequency = once ? 'once' : cronDraft.frequency
+  const { time, minuteInterval, hourInterval, minuteOffset, selectedDays, monthDay, customCron } = cronDraft
+  const clockHintId = useId()
   const [initialRuntime] = useState(() => ({
     model: editTask?.model || '',
     providerId: editTask?.providerId,
@@ -247,8 +268,18 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
   useEffect(() => {
     if (touch && submitError) errorRef.current?.focus()
   }, [touch, submitError])
-  const [timeZone, setTimeZone] = useState(editTask?.schedule?.timeZone || Intl.DateTimeFormat().resolvedOptions().timeZone)
-  const [runAt, setRunAt] = useState(() => editTask?.schedule?.kind === 'once' ? dateTimeInZone(editTask.schedule.runAt, editTask.schedule.timeZone) : '')
+  const [timeZone, setTimeZone] = useState(() => {
+    if (!editTask?.schedule) return Intl.DateTimeFormat().resolvedOptions().timeZone
+    return typeof editTask.schedule.timeZone === 'string' ? editTask.schedule.timeZone : ''
+  })
+  const zoneValid = validScheduleTimeZone(timeZone)
+  const savedInstant = validScheduleInstant(savedOnce?.runAt) ? savedOnce.runAt : undefined
+  const savedWallTime = useMemo(() => savedInstant && zoneValid
+    ? dateTimeInZone(savedInstant, timeZone) : '', [savedInstant, zoneValid, timeZone])
+  // An invalid zone has no wall time. Keep projecting the saved instant during
+  // repair until the user supplies a date or explicitly clears the field.
+  const [draftTime, setRunAt] = useState<string | undefined>(savedWallTime || undefined)
+  const runAt = draftTime ?? savedWallTime
   const [executionMode, setExecutionMode] = useState<'legacy' | 'session' | 'new-session'>(editTask ? editTask.execution?.kind ?? 'legacy' : 'new-session')
   const [targetSessionId, setTargetSessionId] = useState(editTask?.execution?.kind === 'session' ? editTask.execution.targetSessionId : activeSessionId ?? '')
   const [reviewEnabled, setReviewEnabled] = useState(!!editTask?.review)
@@ -282,33 +313,31 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
     return () => controller.abort()
   }, [projectRoot, notifyEnabled, channelStatus])
 
-  const runAtIso = frequency === 'once'
-    ? editTask?.schedule?.kind === 'once' && timeZone === editTask.schedule.timeZone && runAt === dateTimeInZone(editTask.schedule.runAt, timeZone)
-      ? editTask.schedule.runAt
+  const runAtIso = once && zoneValid && runAt
+    ? savedInstant && runAt === savedWallTime
+      ? savedInstant
       : zonedDateTimeToIso(runAt, timeZone)
     : null
-  let zoneValid = true
-  try { new Intl.DateTimeFormat(undefined, { timeZone }).format() } catch { zoneValid = false }
-  const onceValid = !!runAtIso && (Date.parse(runAtIso) > Date.now() || (editTask?.schedule?.kind === 'once' && editTask.schedule.runAt === runAtIso))
-
-  // Enhanced scheduling state
-  const [minuteInterval, setMinuteInterval] = useState(parsed?.minuteInterval || 15)
-  const [hourInterval, setHourInterval] = useState(parsed?.hourInterval || 1)
-  const [minuteOffset, setMinuteOffset] = useState(parsed?.minuteOffset || 0)
-  const [selectedDays, setSelectedDays] = useState<number[]>(parsed?.selectedDays || [1])
-  const [monthDay, setMonthDay] = useState(parsed?.monthDay || 1)
-  const [customCron, setCustomCron] = useState(parsed?.customCron || '0 9 * * *')
+  const onceValid = !!runAtIso && (runAtIso === savedInstant || Date.parse(runAtIso) > Date.now())
+  const invalidDate = zoneValid && !onceValid && (!!savedOnce || draftTime !== undefined)
 
   const showTime = ['daily', 'weekdays', 'specificDays', 'monthly'].includes(frequency)
   const missingTime = showTime && !time
+  const missingDays = frequency === 'specificDays' && !selectedDays.length
+  const invalidCron = frequency === 'customCron' && !isValidCron(customCron)
 
-  const draftCron = buildCron(frequency === 'once' ? 'daily' : frequency, time || DEFAULT_TIME, {
-    minuteInterval, hourInterval, minuteOffset, selectedDays, monthDay, customCron,
-  })
+  const draftCron = buildCron(once ? 'daily' : cronDraft.frequency, time || DEFAULT_TIME, cronDraft)
   // Formatting a saved cron (leading zeros, day order) must not re-arm a one-shot.
-  const cronValue = originalCron && parsed && draftCron === buildCron(parsed.frequency, parsed.time, parsed)
+  const cronValue = originalCron && draftCron === buildCron(parsed.frequency, parsed.time, parsed)
     ? originalCron : draftCron
-  const legacyClock = !!editTask && !editTask.schedule && frequency !== 'once'
+  const schedule = useMemo<TaskSchedule | undefined>(() => {
+    if (legacyClock) return
+    if (once) return runAtIso ? { kind: 'once', runAt: runAtIso, timeZone } : undefined
+    return { kind: 'cron', expression: cronValue, timeZone }
+  }, [legacyClock, once, runAtIso, timeZone, cronValue])
+  const scheduleChanged = !!schedule && (!editTask || !sameTaskTiming(editTask, { ...editTask, schedule }))
+  const startsRepeating = scheduleChanged && !once && (singleCron || !!savedOnce)
+  const [pendingConversion, setPendingConversion] = useState<TaskSchedule>()
 
   // Snapshot the model shown by the picker even when the user never opens it.
   const needsStandaloneRuntime = executionMode === 'new-session' && (
@@ -345,15 +374,12 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
     phoneBinding !== null &&
     (frequency !== 'once' || onceValid) &&
     (executionMode !== 'session' || !!targetSessionId) &&
-    (frequency !== 'customCron' || isValidCron(customCron)) &&
-    (frequency !== 'specificDays' || selectedDays.length > 0) &&
+    !invalidCron &&
+    !missingDays &&
     (!!projectRoot || !notifyEnabled || notifyChannels.length > 0)
 
-  const savedSchedule = editTask?.schedule
-  const scheduleChanged = !savedSchedule || savedSchedule.timeZone !== timeZone ||
-    (savedSchedule.kind === 'once'
-      ? frequency !== 'once' || savedSchedule.runAt !== runAtIso
-      : frequency === 'once' || savedSchedule.expression !== cronValue)
+  const executionChanged = executionMode !== (editTask?.execution?.kind ?? 'legacy') ||
+    (editTask?.execution?.kind === 'session' && targetSessionId !== editTask.execution.targetSessionId)
   const previousChannels = editTask?.notification?.channels ?? []
   const notificationChanged = !editTask || notifyEnabled !== !!editTask.notification?.enabled ||
     (notifyEnabled && (notificationPolicy !== (editTask.notificationPolicy ?? 'all') ||
@@ -364,16 +390,21 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
   const showToggle = !!editTask && !completed && !latestCompleted && !blocked
   const dirty = !!editTask && (
     name !== initialName || description !== (editTask.description ?? '') || prompt !== editTask.prompt ||
-    frequency !== originalFrequency || missingTime || (legacyClock ? cronValue !== originalCron : scheduleChanged) ||
-    executionMode !== (editTask.execution?.kind ?? 'legacy') ||
-    (editTask.execution?.kind === 'session' && targetSessionId !== editTask.execution.targetSessionId) ||
+    frequency !== originalFrequency || missingTime || missingDays || executionChanged ||
+    (legacyClock ? cronValue !== originalCron : scheduleChanged || !schedule) ||
     modelChanged || folderChanged || useWorktree !== !!editTask.useWorktree || notificationChanged ||
     reviewChanged || resetReview
   )
   const showToggleHint = showToggle && dirty && !conflict
 
+  // A temporary projection change also invalidates the decision if the original
+  // timing returns at the same revision.
+  if (pendingConversion && (pendingConversion !== schedule || conflict || !canSubmit || owner.aborted)) {
+    setPendingConversion(undefined)
+  }
+
   const submit = async (action: SubmitAction, write: () => Promise<void>) => {
-    if (conflict || isSubmitting || (action === 'toggle' && dirty)) return
+    if (conflict || owner.aborted || isSubmitting || (action === 'toggle' && dirty)) return
     setPendingAction(action)
     setSubmitError(null)
     try {
@@ -392,15 +423,20 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
     }
   }
 
-  const handleSubmit = () => {
-    if (!canSubmit || (!editTask && owner.aborted)) return
+  const handleSubmit = (confirmed?: TaskSchedule) => {
+    if (!canSubmit || owner.aborted || conflict || isSubmitting || confirmed !== pendingConversion) return
+    if (!confirmed && scheduleChanged && (hostTask || startsRepeating)) {
+      setPendingConversion(schedule)
+      return
+    }
+    setPendingConversion(undefined)
+    if (confirmed?.kind === 'once' && Date.parse(confirmed.runAt) <= Date.now()) return
     return submit('save', async () => {
-      const schedule = frequency === 'once'
-        ? { kind: 'once' as const, runAt: runAtIso!, timeZone }
-        : { kind: 'cron' as const, expression: cronValue, timeZone }
       // Phone edits keep the original execution binding, even if its model is no longer listed.
       const binding = projectRoot ? phoneBinding : {
-        ...(executionMode === 'legacy' ? {} : { execution }),
+        // Keep metadata-only edits away from stored binding extensions. Replans
+        // and target changes send only the fields accepted by the strict API.
+        ...(executionMode !== 'legacy' && (executionChanged || scheduleChanged) ? { execution } : {}),
         ...(reviewChanged ? { review } : {}),
         ...(blocked && resetReview ? { reviewResetRunId: blocked.runId } : {}),
         ...(executionMode !== 'session' ? {
@@ -424,7 +460,7 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
         ...(!editTask || (frequency !== 'once' && cronValue !== originalCron) ? { cron: cronValue } : {}),
         prompt: prompt.trim(),
         ...binding,
-        ...(!scheduleChanged || legacyClock ? {} : {
+        ...(!scheduleChanged ? {} : {
           schedule,
           recurring: frequency !== 'once',
         }),
@@ -445,9 +481,19 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
     })
   }
 
-  const cronPreview = frequency === 'once' ? `${t('scheduledChat.once')} · ${runAtIso ? formatTaskDate(runAtIso, timeZone) : t('scheduledChat.runAt')}` : frequency === 'customCron' && customCron.trim() && !isValidCron(customCron)
-    ? t('newTask.invalidCron')
-    : describeCron(cronValue, t, legacyClock)
+  function schedulePreview() {
+    if (once) {
+      return `${t('scheduledChat.once')} · ${runAtIso ? formatTaskDate(runAtIso, timeZone) : t('scheduledChat.runAt')}`
+    }
+    if (invalidCron) return t('newTask.invalidCron')
+    if (singleCron && !scheduleChanged) {
+      if (legacyClock && frequency === 'customCron') {
+        return <>{t('scheduledChat.once')} · <span>{t('cron.customSchedule', { cron: cronValue })}</span></>
+      }
+      return describeTaskSchedule({ ...editTask, cron: cronValue }, t)
+    }
+    return describeCron(cronValue, t, legacyClock)
+  }
 
   const promptFields = (
     <>
@@ -482,15 +528,42 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
       {phoneBinding === null && hasLoadedProviders && <p role="alert" className="text-xs text-[var(--color-error)]">{t('mobile.workspace.taskModel')}</p>}
     </>
   )
-  const zoneField = legacyClock
-    ? <p className={cx('text-[13px] text-[var(--color-text-secondary)]', !touch && 'md:pt-6')}>{t('scheduledChat.hostTime')}</p>
-    : <Input
-        size={fieldSize}
-        label={t('scheduledChat.zone')}
-        value={timeZone}
-        onChange={event => setTimeZone(event.target.value)}
-        error={!zoneValid ? t('scheduledChat.invalidTime') : undefined}
-      />
+  const zoneField = (
+    <div className="flex min-w-0 flex-col gap-1.5">
+      {legacyClock ? (
+        <p id={clockHintId} className="text-[13px] text-[var(--color-text-secondary)]">
+          {t(singleCron ? 'scheduledChat.hostOnce' : 'scheduledChat.hostTime')}
+        </p>
+      ) : (
+        <TimeZoneField
+          value={timeZone}
+          onChange={setTimeZone}
+          valid={zoneValid}
+          disabled={isSubmitting}
+          touch={touch}
+          describedBy={startsRepeating ? clockHintId : undefined}
+        />
+      )}
+      {hostTask && (
+        <Button
+          variant="secondary"
+          size="base"
+          className={cx('self-start', actionClass)}
+          onClick={() => {
+            if (legacyClock) {
+              setHostDraft(cronDraft)
+            } else {
+              if (hostDraft) setCronDraft(hostDraft)
+              setHostDraft(undefined)
+              setOnce(false)
+            }
+          }}
+        >
+          {t(legacyClock ? 'scheduledChat.setZone' : 'scheduledChat.useDevice')}
+        </Button>
+      )}
+    </div>
+  )
   const formColumns = touch
     ? 'flex flex-col gap-4'
     : 'grid min-w-0 grid-cols-1 gap-3 md:grid-cols-[minmax(0,1fr)_minmax(0,1.15fr)_minmax(0,1.2fr)]'
@@ -518,9 +591,9 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
             </Button>
           </div> : (
             <div className="min-w-0 flex-[1_1_12rem] space-y-1 text-[13px] text-[var(--color-text-secondary)] [overflow-wrap:anywhere]">
-              {!missingTime && <div className="flex items-center gap-1.5">
+              {!missingTime && !missingDays && (legacyClock || zoneValid) && <div className="flex items-center gap-1.5">
                 <Clock size={14} strokeWidth={1.75} aria-hidden="true" className="shrink-0" />
-                <span>{cronPreview}</span>
+                <span>{schedulePreview()}</span>
               </div>}
               {showToggleHint && <p id={toggleHintId} role="status">{t('newTask.saveBeforeToggle')}</p>}
             </div>
@@ -538,7 +611,7 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
               {active ? t('scheduledChat.pause') : t('scheduledChat.resume')}
             </Button>}
             <Button variant="secondary" size="base" className={actionClass} onClick={onClose}>{t('common.cancel')}</Button>
-            <Button size="base" className={actionClass} onClick={handleSubmit} disabled={!canSubmit || conflict || isSubmitting} loading={pendingAction === 'save'}>
+            <Button size="base" className={actionClass} onClick={() => handleSubmit()} disabled={!canSubmit || conflict || isSubmitting} loading={pendingAction === 'save'}>
               {isEdit ? t('tasks.saveChanges') : t('newTask.create')}
             </Button>
           </div>
@@ -555,7 +628,11 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
         <span>{t(projectRoot ? 'mobile.workspace.scheduleNotice' : 'newTask.localWarning')}</span>
       </div>
 
-      <fieldset disabled={isSubmitting} className={cx('flex min-w-0 flex-col', touch ? 'gap-4' : 'gap-3')}>
+      <fieldset
+        disabled={isSubmitting}
+        className={cx('flex min-w-0 flex-col', touch ? 'gap-4' : 'gap-3')}
+        onChangeCapture={() => { if (pendingConversion) setPendingConversion(undefined) }}
+      >
         {submitError ? <p ref={errorRef} role="alert" tabIndex={-1} className="text-[13px] text-[var(--color-error)]">{submitError}</p> : null}
         <div className={formColumns}>
           <Input
@@ -680,8 +757,12 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
               size={fieldSize}
               containerClassName={touch ? 'grow basis-[220px]' : undefined}
               label={t('newTask.frequency')}
+              aria-describedby={legacyClock || startsRepeating ? clockHintId : undefined}
               value={frequency}
-              onChange={setFrequency}
+              onChange={value => {
+                setOnce(value === 'once')
+                if (value !== 'once') setCronDraft({ ...cronDraft, frequency: value })
+              }}
               options={FREQUENCY_OPTIONS}
             />
             {showTime && (
@@ -692,7 +773,7 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
                 aria-label={touch ? t('newTask.time') : undefined}
                 error={missingTime ? t('newTask.timeRequired') : undefined}
                 value={time}
-                onChange={event => setTime(event.target.value)}
+                onChange={event => setCronDraft({ ...cronDraft, time: event.target.value })}
                 containerClassName={touch ? 'w-full sm:w-40' : undefined}
                 className="font-mono tabular-nums"
               />
@@ -707,7 +788,7 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
               label={t('scheduledChat.runAt')}
               value={runAt}
               onChange={event => setRunAt(event.target.value)}
-              error={runAt && !onceValid ? t('scheduledChat.invalidTime') : undefined}
+              error={invalidDate ? t('scheduledChat.invalidTime') : undefined}
             />
           )}
           {frequency === 'everyNMinutes' && (
@@ -717,8 +798,8 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
               labelHidden
               containerClassName={touch ? undefined : 'md:pt-6'}
               value={String(minuteInterval)}
-              onChange={value => setMinuteInterval(Number(value))}
-              options={includeSavedValue(MINUTE_INTERVALS, parsed?.minuteInterval).map(interval => ({
+              onChange={value => setCronDraft({ ...cronDraft, minuteInterval: Number(value) })}
+              options={includeSavedValue(MINUTE_INTERVALS, parsed.minuteInterval).map(interval => ({
                 value: String(interval), label: t('newTask.intervalMinutes', { n: interval }),
               }))}
             />
@@ -731,8 +812,8 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
                 label={t('newTask.everyNHours')}
                 labelHidden
                 value={String(hourInterval)}
-                onChange={value => setHourInterval(Number(value))}
-                options={includeSavedValue(HOUR_INTERVALS, parsed?.hourInterval).map(interval => ({
+                onChange={value => setCronDraft({ ...cronDraft, hourInterval: Number(value) })}
+                options={includeSavedValue(HOUR_INTERVALS, parsed.hourInterval).map(interval => ({
                   value: String(interval), label: t('newTask.intervalHours', { n: interval }),
                 }))}
               />
@@ -742,8 +823,8 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
                 label={t('newTask.atMinute', { m: '00' })}
                 labelHidden
                 value={String(minuteOffset)}
-                onChange={value => setMinuteOffset(Number(value))}
-                options={includeSavedValue(MINUTE_OFFSETS, parsed?.minuteOffset).map(offset => ({
+                onChange={value => setCronDraft({ ...cronDraft, minuteOffset: Number(value) })}
+                options={includeSavedValue(MINUTE_OFFSETS, parsed.minuteOffset).map(offset => ({
                   value: String(offset),
                   label: t('newTask.atMinute', { m: offset.toString().padStart(2, '0') }),
                 }))}
@@ -757,7 +838,7 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
               labelHidden
               containerClassName={touch ? undefined : 'md:pt-6'}
               value={String(monthDay)}
-              onChange={value => setMonthDay(Number(value))}
+              onChange={value => setCronDraft({ ...cronDraft, monthDay: Number(value) })}
               hint={monthDay > 28 ? t('newTask.shortMonth') : undefined}
               options={Array.from({ length: 31 }, (_, index) => ({
                 value: String(index + 1),
@@ -771,17 +852,26 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
               label={touch ? undefined : t('newTask.customCron')}
               aria-label={touch ? t('newTask.customCron') : undefined}
               value={customCron}
-              onChange={event => setCustomCron(event.target.value)}
+              onChange={event => setCronDraft({ ...cronDraft, customCron: event.target.value })}
               placeholder={t('newTask.cronFormatHint')}
               className="font-mono"
               hint={t('newTask.cronFormatHint')}
-              error={customCron.trim() && !isValidCron(customCron) ? t('newTask.invalidCron') : undefined}
+              error={invalidCron ? t('newTask.invalidCron') : undefined}
             />
           )}
           {!touch && zoneField}
         </div>
         {frequency === 'specificDays' && (
-          <DayOfWeekPicker touch={touch} selected={selectedDays} onChange={setSelectedDays} />
+          <DayOfWeekPicker
+            touch={touch}
+            selected={selectedDays}
+            onChange={days => setCronDraft({ ...cronDraft, selectedDays: days })}
+          />
+        )}
+        {startsRepeating && (
+          <p id={clockHintId} role="status" className="rounded-[var(--radius-sm)] bg-[var(--color-warning-container)] px-2 py-1 text-[13px] leading-5 text-[var(--color-on-warning-container)]">
+            {t('scheduledChat.toRepeating')}
+          </p>
         )}
 
         {!touch && promptFields}
@@ -876,6 +966,15 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
           )}
         </Card>}
       </fieldset>
+      {pendingConversion && editTask && (
+        <ScheduleConversion
+          task={editTask}
+          next={pendingConversion}
+          touch={touch}
+          onClose={() => setPendingConversion(undefined)}
+          onConfirm={() => handleSubmit(pendingConversion)}
+        />
+      )}
     </TaskEditorDialog>
   )
 }

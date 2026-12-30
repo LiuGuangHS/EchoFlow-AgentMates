@@ -459,6 +459,20 @@ describe('overlay opacity contract', () => {
     expect(getThemeBlock('.glass-panel--composer')).toContain('box-shadow: var(--shadow-composer);')
   })
 
+  it('keeps the short phone composer and tabs in place across editor blur', () => {
+    expect(getThemeBlock('.sidebar-shell[data-mobile="true"] + #content-area')).toContain('container: phone-workspace / size')
+    const short = getThemeBlock('@container phone-workspace (max-height: 440px)')
+    expect(short).not.toMatch(/:focus|display:\s*none|position:\s*(absolute|fixed)/)
+    expect(short).toMatch(/\.session-tabs\s*\{[^}]*min-height:\s*44px/)
+    expect(short).toMatch(/\.session-tabs-scroll\s*\{[^}]*height:\s*44px/)
+    expect(short).toMatch(/\.session-intro\s*\{[^}]*padding-block:\s*0/)
+    expect(short).toMatch(/\.composer-pm\.chat-reading-text\s*\{[^}]*min-height:\s*44px;[^}]*max-height:\s*56px/)
+    expect(short).toMatch(/\.composer-controls\s*\{[^}]*flex-shrink:\s*0/)
+    expect(short).toMatch(/\.composer-photo img\s*\{[^}]*height:\s*44px/)
+    expect(short).toMatch(/\.composer-queue,\s*\.session-entry \.composer-attachment-tray\s*\{[^}]*max-height:\s*56px/)
+    expect(short).toMatch(/\.session-decisions\s*\{[^}]*overflow-y:\s*auto/)
+  })
+
   it('disables glass blur for reduced-transparency and forced-colors users', () => {
     const fallback = normalizedCss.match(
       /@media \(prefers-reduced-transparency: reduce\), \(forced-colors: active\)\s*\{\s*\.glass-panel \{([^}]*)\}/,

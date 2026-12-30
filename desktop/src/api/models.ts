@@ -1,14 +1,13 @@
-import { api } from './client'
+import { api, ApiError } from './client'
 import { connectionSignal, subscribeConnection } from './connectionLifetime'
 import type { ModelInfo, EffortLevel } from '../types/settings'
 
 type ModelsResponse = { models: ModelInfo[]; provider: { id: string; name: string } | null }
 type ModelCatalogResponse = { models: ModelInfo[] }
-type CurrentModelResponse = { model: ModelInfo }
+type CurrentModelResponse = { model: ModelInfo; providerId?: string | null; selectedModelId?: string }
 type EffortResponse = { level: EffortLevel; available: EffortLevel[] }
 
-// PUT /models/current writes to whichever provider is active when it runs.
-// Order it with provider changes, but never hold up a switch for a catalog read.
+// Serialize local writes. The expected provider guards a switch in another window.
 let pendingWrite: Promise<unknown> | undefined
 let pendingActivation: Promise<unknown> | undefined
 let choiceVersion = 0
@@ -48,13 +47,25 @@ export async function queueModelWrite<T>(write: () => Promise<T>, kind: 'activat
   }
 }
 
-function putCurrent(modelId: string) {
-  return api.put<{ ok: true; model: string }>('/api/models/current', { modelId })
+// Only the bound PUT can tell us the selection was rejected. An activation
+// or the readback may also conflict, even when the selection was accepted.
+export class ModelWriteConflictError extends ApiError {}
+
+async function putCurrent(modelId: string, expectedProviderId?: string | null) {
+  const body = expectedProviderId === undefined ? { modelId } : { modelId, expectedProviderId }
+  try {
+    return await api.put<{ ok: true; model: string }>('/api/models/current', body)
+  } catch (error) {
+    if (expectedProviderId !== undefined && error instanceof ApiError && error.status === 409) {
+      throw new ModelWriteConflictError(error.status, error.body)
+    }
+    throw error
+  }
 }
 
-export function applyProviderModel(modelId: string, isCurrent: () => boolean) {
+export function applyProviderModel(modelId: string, isCurrent: () => boolean, expectedProviderId?: string | null) {
   return queueModelWrite(async () => {
-    if (isCurrent()) await putCurrent(modelId)
+    if (isCurrent()) await putCurrent(modelId, expectedProviderId)
   })
 }
 
@@ -76,20 +87,23 @@ export const modelsApi = {
       const version = committedVersion
       const response = await api.get<CurrentModelResponse>('/api/models/current')
       owner.throwIfAborted()
-      if (version === committedVersion) return response
+      if (version !== committedVersion) continue
+      if (!response.selectedModelId) return response
+      return { ...response, model: { ...response.model, id: response.selectedModelId } }
     }
   },
 
-  setCurrent(modelId: string) {
+  setCurrent(modelId: string, expectedProviderId?: string | null) {
     choiceVersion++
-    return queueModelWrite(() => putCurrent(modelId), 'select')
+    return queueModelWrite(() => putCurrent(modelId, expectedProviderId), 'select')
   },
 
   getEffort() {
     return api.get<EffortResponse>('/api/effort')
   },
 
-  setEffort(level: EffortLevel) {
-    return api.put<{ ok: true; level: EffortLevel }>('/api/effort', { level })
+  setEffort(level: EffortLevel, expectedProviderId?: string | null) {
+    const body = expectedProviderId === undefined ? { level } : { level, expectedProviderId }
+    return api.put<{ ok: true; level: EffortLevel }>('/api/effort', body)
   },
 }

@@ -1,4 +1,4 @@
-import { api } from './client'
+import { api, type ApiRequestOptions } from './client'
 import type {
   OutputStylesResponse,
   PermissionMode,
@@ -21,8 +21,8 @@ export type CliLauncherStatus = {
 }
 
 export const settingsApi = {
-  getUser() {
-    return api.get<UserSettings>('/api/settings/user')
+  getUser(options?: ApiRequestOptions) {
+    return api.get<UserSettings>('/api/settings/user', options)
   },
 
   updateUser(settings: Partial<UserSettings>) {

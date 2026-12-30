@@ -120,6 +120,31 @@ it('reconciles legacy one-time schedules on admission and completion by ID only'
   expect(list).toHaveBeenCalledTimes(2)
 })
 
+it.each([undefined, { kind: 'cron' as const, expression: task.cron, timeZone: 'UTC' }])(
+  'reconciles a projected one-shot against the current anchor after a pending history read for %j', async schedule => {
+    const startedAt = '2031-01-01T09:00:00Z'
+    const started = Date.parse(startedAt)
+    const run = { id: 'r', taskId: task.id, taskName: task.name, prompt: task.prompt, startedAt, status: 'completed' as const }
+    const claimed = { ...task, schedule, cronRunsOnce: true as const, lastFiredAt: startedAt }
+    const paused = { ...claimed, enabled: false, scheduleState: 'paused' as const }
+    vi.spyOn(tasksApi, 'getTaskRuns').mockResolvedValue({ runs: [run] })
+    const list = vi.spyOn(tasksApi, 'list').mockResolvedValue({ tasks: [paused] })
+    useTaskStore.setState({ tasks: [claimed] })
+    const poll = () => useTaskStore.getState().fetchTaskRuns(task.id)
+    const previous = poll()
+    useTaskStore.setState({ tasks: [{ ...claimed, scheduleAnchorAt: started + 1 }] })
+    await expect(previous).resolves.toEqual([run])
+    useTaskStore.setState({ tasks: [{ ...claimed, createdAt: started + 1, lastFiredAt: undefined }] })
+    await poll()
+    expect(list).not.toHaveBeenCalled()
+
+    useTaskStore.setState({ tasks: [{ ...claimed, scheduleAnchorAt: started, lastFiredAt: new Date(started).toISOString() }] })
+    await poll()
+    expect(list).toHaveBeenCalledOnce()
+    expect(useTaskStore.getState().tasks).toEqual([paused])
+  },
+)
+
 it('skips history reconciliation for partial snapshots and repeating schedules', async () => {
   const list = vi.spyOn(tasksApi, 'list').mockResolvedValue({ tasks: [] })
   vi.spyOn(tasksApi, 'getTaskRuns').mockResolvedValue({ runs: [{

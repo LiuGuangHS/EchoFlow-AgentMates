@@ -13,6 +13,7 @@ import { useUIStore } from '../../stores/uiStore'
 import { useTranslation, type TranslationKey } from '../../i18n'
 import { BrandSeal } from '@/components/composite/BrandSeal'
 import { PRODUCT_IDENTITY, PRODUCT_NAME, PRODUCT_REPO_URL } from '@/lib/productIdentity.generated'
+import { StatusDot } from '@/components/ui/Badge'
 import { Button } from '@/components/ui/Button'
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
 import { EmptyState } from '@/components/ui/EmptyState'
@@ -67,7 +68,8 @@ import {
 } from '../../api/desktopUiPreferences'
 import { getDesktopHost } from '../../lib/desktopHost'
 import { hasRunningBackgroundTasks } from '../../lib/backgroundTasks'
-import { collectAttentionIds } from '../../lib/sessionAttention'
+import { collectAttentionIds, useTeamReviewIds } from '../../lib/sessionAttention'
+import type { LiveActivityMap } from '../mobile/useLiveSessionActivity'
 import { getSessionWorkspaceState, getSessionSeedWorkDir } from '../../lib/sessionWorkspace'
 import { detectPlatform } from '../../lib/workspace/shortcuts'
 import { SessionAttentionMark } from './SessionAttentionMark'
@@ -137,6 +139,7 @@ type ProjectEditorState =
   }
 
 type SidebarProps = {
+  liveActivity?: LiveActivityMap
   onNavigate?: () => void
   desktopUiPreferencesRequest?: Promise<DesktopUiPreferencesResponse> | null
   onDesktopUiPreferencesConsumed?: (request: Promise<DesktopUiPreferencesResponse>) => void
@@ -161,6 +164,7 @@ function openInFileManagerKey(platform: string | null): TranslationKey {
 }
 
 export function Sidebar({
+  liveActivity,
   onNavigate,
   desktopUiPreferencesRequest,
   onDesktopUiPreferencesConsumed,
@@ -210,6 +214,7 @@ export function Sidebar({
       return sessionState.chatState !== 'idle' || hasRunningBackgroundTasks(sessionState.backgroundAgentTasks)
     })))
   const attentionSessionIdList = useChatStore(useShallow((s) => collectAttentionIds(s.sessions)))
+  const teamReviewIds = useTeamReviewIds()
   const closeTab = useTabStore((s) => s.closeTab)
   const disconnectSession = useChatStore((s) => s.disconnectSession)
   const fileManagerPlatform = useOpenTargetStore((s) => (
@@ -381,22 +386,42 @@ export function Sidebar({
   // identical — so it stays silent in both the visible sidebar and the live
   // region instead of taking a row to explain itself.
   const selectedCount = selectedSessionIds.size
-  const runningSessionIds = useMemo(() => {
-    const ids = new Set<string>()
+  // AppShell owns the phone poll and reconciles it with the connected sockets.
+  const activity = workspace?.connected ? liveActivity : undefined
+  const { runningSessionIds, permissionSessionIds } = useMemo(() => {
+    const runningSessionIds = new Set(runningChatSessionIds)
+    const permissionSessionIds = new Set(attentionSessionIdList)
     for (const tab of tabs) {
-      if (tab.type === 'session' && tab.status === 'running') ids.add(tab.sessionId)
+      if (tab.type === 'session' && tab.status === 'running') runningSessionIds.add(tab.sessionId)
     }
-    for (const sessionId of runningChatSessionIds) ids.add(sessionId)
-    return ids
-  }, [runningChatSessionIds, tabs])
-  // 停在权限请求上的会话在 `runningSessionIds` 里也算「没结束」，但它不是在
-  // 干活而是在等人。两个视图都要把这两种状态分开显示。
-  // 判定看挂起的请求记录而不是 `chatState`：`status` / `session_state` 消息会在
-  // 卡片还开着的时候把 chatState 改掉，按它判定会在有卡的会话上熄灯。tab 栏与
-  // 这里共用同一个 `sessionNeedsAttention`，不要各写各的。
-  const attentionSessionIds = useMemo(() => new Set(attentionSessionIdList), [attentionSessionIdList])
+    activity?.forEach((state, id) => {
+      if (state === 'waiting') permissionSessionIds.add(id)
+      else runningSessionIds.add(id)
+    })
+    return { runningSessionIds, permissionSessionIds }
+  }, [activity, attentionSessionIdList, runningChatSessionIds, tabs])
+  // A team plan can outlive the turn. Its marker alone must not block archive.
+  const attentionSessionIds = useMemo(() => teamReviewIds.size
+    ? new Set([...permissionSessionIds, ...teamReviewIds])
+    : permissionSessionIds, [permissionSessionIds, teamReviewIds])
   const inboxVisible = (sidebarOpen && isTaskView && !archiveView) || activeModal === 'globalSearch'
   const inbox = useTaskInbox(inboxVisible, sessions, runningSessionIds)
+  // While the detailed inbox is loading, a phone wait has no request identity
+  // or count. Keep real decisions and reminders in charge of their own rows.
+  const taskActivity = useMemo(() => {
+    if (!isTaskView || !workspace?.connected || inbox.complete || !attentionSessionIds.size) {
+      return { items: inbox.items, ids: inbox.attention.ids }
+    }
+    const items = new Map(inbox.items)
+    const ids = new Set(inbox.attention.ids)
+    for (const id of attentionSessionIds) {
+      const item = items.get(id)
+      if (!item || item.reminder || needsDecision(item)) continue
+      items.set(id, { ...item, uncertain: true })
+      ids.add(id)
+    }
+    return { items, ids }
+  }, [attentionSessionIds, inbox.attention.ids, inbox.complete, inbox.items, isTaskView, workspace?.connected])
   const forgetInboxRows = inbox.forget
   const openInboxTask = useOpenInboxTask(onNavigate)
   const sessionsById = useMemo(() => {
@@ -411,10 +436,13 @@ export function Sidebar({
     return row && !row.archived && !hiddenProjectKeys.has(currentProjectKey(getSessionProjectKey(row))) ? [row] : []
   }), [pinnedIds, sessionsById, hiddenProjectKeys, currentProjectKey])
   const archiveBusy = useCallback((id: string) => {
-    if (runningSessionIds.has(id) || attentionSessionIds.has(id)) return true
+    if (runningSessionIds.has(id) || permissionSessionIds.has(id)) return true
     const item = inbox.items.get(id)
-    return !!item && (needsDecision(item) || item.execution === 'running' || item.execution === 'waiting_team')
-  }, [attentionSessionIds, inbox.items, runningSessionIds])
+    if (!item) return false
+    if (item.execution === 'running' || item.execution === 'waiting_team' || item.uncertain) return true
+    const idleTeamReview = workspace?.connected && teamReviewIds.has(id)
+    return item.decisions.some(decision => !idleTeamReview || decision.kind !== 'team_plan')
+  }, [permissionSessionIds, inbox.items, runningSessionIds, teamReviewIds, workspace?.connected])
   // Row times ("10m ago") and the task view's day buckets read the clock. They
   // used to refresh as a side effect of re-rendering on every streamed token;
   // a minute tick keeps them current without that.
@@ -426,12 +454,12 @@ export function Sidebar({
   const taskGroups = useMemo(() => {
     if (!isTaskView) return []
     // 隐藏的项目在任务视图里也要隐藏，否则两个视图对「有哪些会话」说法不一致。
-    const visible = [...inbox.items.values()].filter(({ session }) =>
+    const visible = [...taskActivity.items.values()].filter(({ session }) =>
       !pinned.has(session.id) && !hiddenProjectKeys.has(currentProjectKey(getSessionProjectKey(session))))
     // `clockMinute` only schedules the regrouping; the buckets read the clock now.
     void clockMinute
     return groupTaskInbox(visible, Date.now())
-  }, [clockMinute, currentProjectKey, hiddenProjectKeys, inbox.items, isTaskView, pinned])
+  }, [clockMinute, currentProjectKey, hiddenProjectKeys, taskActivity.items, isTaskView, pinned])
   const displayedGroups = useMemo(() => pinnedRows.length
     ? [{ id: 'pinned' as const, sessions: pinnedRows }, ...taskGroups] : taskGroups, [pinnedRows, taskGroups])
   const filteredSessionIds = useMemo(() => [
@@ -450,6 +478,10 @@ export function Sidebar({
     [pendingBatchDeleteSessionIds, sessionsById],
   )
   const expanded = sidebarOpen
+  const needsGroupAttention = (row: SessionListItem) => row.id !== activeTabId &&
+    (teamReviewIds.has(row.id) || (!!workspace?.connected && permissionSessionIds.has(row.id)))
+  const railReview = !expanded && !onNavigate && attentionSessionIds.size > 0 &&
+    visibleProjectGroups.some(project => project.sessions.some(needsGroupAttention))
   // Only the packaged app has a version worth showing; the browser host
   // answers with a placeholder.
   const [appVersion, setAppVersion] = useState<string | null>(null)
@@ -1340,11 +1372,13 @@ export function Sidebar({
               type="button"
               onClick={toggleSidebar}
               data-testid={expanded ? 'sidebar-collapse-button' : 'sidebar-expand-button'}
-              className={`sidebar-toggle-button ${expanded ? 'sidebar-toggle-button--open' : 'sidebar-toggle-button--collapsed'} ${touch ? 'h-11 w-11' : expanded ? 'h-7 w-7' : 'h-8 w-8'} flex items-center justify-center rounded-[var(--radius-sm)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--color-surface-sidebar)]`}
+              className={`relative sidebar-toggle-button ${expanded ? 'sidebar-toggle-button--open' : 'sidebar-toggle-button--collapsed'} ${touch ? 'h-11 w-11' : expanded ? 'h-7 w-7' : 'h-8 w-8'} flex items-center justify-center rounded-[var(--radius-sm)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--color-surface-sidebar)]`}
               aria-label={expanded ? t('sidebar.collapse') : t('sidebar.expand')}
+              aria-description={railReview ? t('sidebar.sessionNeedsAttention') : undefined}
               title={expanded ? t('sidebar.collapse') : t('sidebar.expand')}
             >
               <SidebarToggleIcon collapsed={!expanded} />
+              {railReview && <StatusDot tone="warning" className="pointer-events-none absolute right-0.5 top-0.5" />}
             </button>
           </div>
         </div>
@@ -1536,10 +1570,10 @@ export function Sidebar({
               ) : (isTaskView || pinnedRows.length > 0) && (
                 <SidebarTaskList
                   groups={displayedGroups}
-                  inbox={isTaskView ? { ...inbox, open: openInboxTask } : undefined}
+                  inbox={isTaskView ? { ...inbox, items: taskActivity.items, open: openInboxTask } : undefined}
                   activeTabId={activeTabId}
                   runningSessionIds={runningSessionIds}
-                  attentionSessionIds={isTaskView ? inbox.attention.ids : attentionSessionIds}
+                  attentionSessionIds={isTaskView ? taskActivity.ids : attentionSessionIds}
                   selectedSessionIds={selectedSessionIds}
                   isBatchMode={isBatchMode}
                   renamingId={rename?.id}
@@ -1554,6 +1588,7 @@ export function Sidebar({
               {!archiveView && !isTaskView && visibleProjectGroups.map((project) => {
                 const unpinnedRows = project.sessions.filter(row => !pinned.has(row.id))
                 const projectCollapsed = collapsedProjectKeys.has(project.key)
+                const collapsedReview = projectCollapsed && unpinnedRows.some(needsGroupAttention)
                 const sessionsExpanded = expandedProjectKeys.has(project.key)
                 const visibleItems = projectCollapsed
                   ? []
@@ -1601,6 +1636,7 @@ export function Sidebar({
                         className={`flex min-w-0 flex-1 cursor-grab items-center gap-2 rounded-[var(--radius-sm)] px-2 text-left transition-colors active:cursor-grabbing hover:bg-[var(--color-sidebar-item-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] ${touch ? 'h-11' : 'h-7'}`}
                         aria-expanded={!projectCollapsed}
                         aria-label={t(projectCollapsed ? 'sidebar.expandProject' : 'sidebar.collapseProject', { project: project.title })}
+                        aria-description={collapsedReview ? t('sidebar.sessionNeedsAttention') : undefined}
                         title={project.subtitle || project.title}
                       >
                         <span
@@ -1617,6 +1653,7 @@ export function Sidebar({
                         <span className="min-w-0 flex-1 truncate text-[13px] font-semibold text-[var(--color-text-primary)]">
                           {project.title}
                         </span>
+                        {collapsedReview && <SessionAttentionMark label={t('sidebar.sessionNeedsAttention')} />}
                         {isProjectPinned && (
                           <Pin size={12} strokeWidth={2} className="flex-shrink-0 text-[var(--color-text-tertiary)]" aria-hidden="true" />
                         )}
@@ -2548,9 +2585,7 @@ function getVisibleProjectSessions(
   // 折叠掉的行是要人自己去翻的。当前打开的会话不该被翻到看不见，正在等人的会话
   // 更不该：手机上没有 tab 栏，汉堡按钮上的提示点指向的就是抽屉里这一行，
   // 折叠起来等于信号在最后一步断了。它们按列表原有顺序排在前几行之后。
-  // 只管已经加载进列表的行：侧边栏每个项目只预取最近
-  // `SIDEBAR_PROJECT_SESSION_PREVIEW_LIMIT` 条，更早的会话在列表里根本没有行，
-  // 桌面上由 tab 栏兜底，手机上要展开历史后才看得到。
+  // 已加载的行还包括列表摘要带回的较早待审团队主会话。
   const pinned = sessions
     .slice(PROJECT_GROUP_VISIBLE_COUNT)
     .filter((session) => session.id === activeSessionId || attentionSessionIds.has(session.id))

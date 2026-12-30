@@ -1,3 +1,4 @@
+import { wsManager } from '@/api/websocket'
 import { useChatStore, type PerSessionState } from '@/stores/chatStore'
 import { useWorkspaceChatContextStore, type WorkspaceChatReference } from '@/stores/workspaceChatContextStore'
 import { deliveredReviewNote, isReviewReference, type WorkspaceReviewNote } from './reviewNote'
@@ -46,6 +47,7 @@ function interruptedTurn(previous: PerSessionState, current: PerSessionState) {
 }
 
 function reconcileReceipt(
+  sessionId: string,
   note: WorkspaceReviewNote,
   previous: PerSessionState | undefined,
   current: PerSessionState | undefined,
@@ -57,18 +59,28 @@ function reconcileReceipt(
       turnOutcome: note.turnOutcome ?? 'unknown', queueId: undefined, updatedAt: Date.now(),
     }
   }
-  const changedTurn = previous && (
-    (previous.chatState === 'idle' && current.chatState !== 'idle') ||
-    (previous.stopTurnId && current.chatState !== 'idle' && previous.stopTurnId !== current.stopTurnId)
+  // A directed thinking status reserves a stop target before the CLI
+  // consumes the input. The preceding batch can still finish in this gap.
+  const preparingTarget = current.stopTurnId && current.pendingCliInputs?.some(input => input.messageUuid === current.stopTurnId)
+  const changedTurn = previous && current.chatState !== 'idle' && (
+    previous.chatState === 'idle' ||
+    (previous.stopTurnId && previous.stopTurnId !== current.stopTurnId && !preparingTarget)
   )
-  const lostConnection = current.awaitingReconnectSync || current.connectionState === 'disconnected' ||
-    current.connectionState === 'reconnecting'
+  // The socket drains buffered inputs before sync_state. A fresh receipt
+  // on that socket can therefore precede the reconnect snapshot.
+  const lostConnection = current.connectionState === 'disconnected' || current.connectionState === 'reconnecting'
   if (note.status === 'delivered') {
-    if (changedTurn || lostConnection || (previous?.messages.length && !current.messages.length)) {
-      return { ...note, turnOutcome: 'unknown', updatedAt: Date.now() }
+    const starting = note.startingBatch && (!current.stopTurnId || note.startingBatch.has(current.stopTurnId)) &&
+      !appendedUserRow(previous, current)?.awaitingReplay
+    if ((changedTurn && !starting) || lostConnection || (previous?.messages.length && !current.messages.length)) {
+      return { ...note, startingBatch: undefined, turnOutcome: 'unknown', updatedAt: Date.now() }
     }
+    if (starting && current.chatState !== 'idle') return { ...note, startingBatch: undefined }
     return note
   }
+  const pending = current.pendingCliInputs?.find(item => item.id === note.deliveryId)
+  if (pending?.messageUuid && !note.messageUuid) note = { ...note, messageUuid: pending.messageUuid }
+  if (pending && note.status === 'sending' && (!lostConnection || wsManager.isQueuedInput(sessionId, pending.id))) return note
   // A late acknowledgement of a recovered queue item proves delivery only.
   // A manual resend below will have its own ID and a fresh turn.
   const previousInput = note.messageUuid && note.messageUuid === previous?.stopTurnId
@@ -90,10 +102,6 @@ function reconcileReceipt(
       : { ...note, status, queueId: queued.id, updatedAt: Date.now() }
   }
 
-  if (note.deliveryId && !note.messageUuid) {
-    const input = current.pendingCliInputs?.find(item => item.id === note.deliveryId)
-    if (input?.messageUuid) note = { ...note, messageUuid: input.messageUuid }
-  }
   if (acceptedOriginal || hasReplay(note, previous, current)) {
     const turnOutcome = note.turnOutcome ?? (retryUuid || current.chatState === 'idle' || changedTurn ? 'unknown' : undefined)
     return deliveredReviewNote({ ...note, turnOutcome })
@@ -147,8 +155,13 @@ function watchReceipts(sessionId: string) {
         current?.stopTurnId === previous?.stopTurnId &&
         current?.awaitingReconnectSync === previous?.awaitingReconnectSync)) return
     const context = useWorkspaceChatContextStore.getState()
-    context.updateReviewNotes(sessionId, note => reconcileReceipt(note, previous, current))
-    if (previous && current && interruptedTurn(previous, current)) context.failReviewTurn(sessionId)
+    context.updateReviewNotes(sessionId, note => reconcileReceipt(sessionId, note, previous, current))
+    if (previous && current && interruptedTurn(previous, current)) {
+      const last = current.messages.at(-1)
+      const failedWrite = last?.type === 'error' && last.code === 'USER_TURN_FAILED'
+      context.failReviewTurn(sessionId, current.pendingCliInputs?.filter(input =>
+        !failedWrite || input.messageUuid !== current.stopTurnId))
+    }
   })
   const stopContext = useWorkspaceChatContextStore.subscribe(state => {
     if (state.reviewNotesBySession[sessionId]?.some(awaitingReceipt)) return
@@ -173,6 +186,6 @@ export function submitWorkspaceReferences(
   if (refs.some(isReviewReference) && (queueId || deliveryId) &&
       useWorkspaceChatContextStore.getState().reviewNotesBySession[sessionId]?.some(awaitingReceipt)) {
     watchReceipts(sessionId)
-    context.updateReviewNotes(sessionId, note => reconcileReceipt(note, current, current))
+    context.updateReviewNotes(sessionId, note => reconcileReceipt(sessionId, note, current, current))
   }
 }

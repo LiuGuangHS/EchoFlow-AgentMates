@@ -205,6 +205,56 @@ it.each([200, 201, 251])('checks a known running boundary while every cursor res
   expect(ids().length).toBeLessThanOrEqual(200)
 })
 
+it.each([{ taskId: 'two' }, { sessionId: 'unrelated' }])(
+  'rejects a mismatched running boundary detail after a cold cursor reset (%o)', async mismatch => {
+    const slow: TaskRun = { ...run(0, -100), status: 'running', completedAt: undefined }
+    rows.push(slow)
+    const first = await mount()
+    rows.push(...Array.from({ length: 55 }, (_, i) => run(i + 1)))
+    revision++
+    await poll()
+    first.unmount()
+    installSender()
+
+    Object.assign(slow, { status: 'completed', completedAt: new Date(Date.now()).toISOString() })
+    rows.push(run(56))
+    revision++
+    get.mockImplementation(async (path: string) => {
+      const result = await response(path)
+      return path.endsWith('/runs/' + slow.id) ? { run: { ...slow, ...mismatch } } : result
+    })
+    await mount()
+    expect(details).toEqual([slow.id])
+    expect(ids()).not.toContain(slow.id)
+    expect(sent).toHaveLength(51)
+
+    get.mockImplementation(response)
+    rows.push(run(57))
+    revision++
+    await poll(2)
+    expect(sent.filter(id => id === slow.id)).toHaveLength(1)
+    expect(new Set(sent)).toEqual(new Set(rows.map(row => row.id)))
+    expect(sent).toHaveLength(rows.length)
+  },
+)
+
+it.each([{}, { taskId: 'one' }])('resumes a v1 running boundary before its session was known (%o)', async owner => {
+  const slow = { ...run(0, -100), completedAt: new Date(start).toISOString() }
+  rows.push(slow, ...Array.from({ length: 50 }, (_, i) => run(i + 1)))
+  localStorage.setItem(idsKey, JSON.stringify(rows.slice(1).map(row => row.id)))
+  localStorage.setItem(scanKey, JSON.stringify({
+    initializedAtMs: start, cursor: '0:50', revisionToken: '0', extension: 'keep',
+    boundary: { runId: slow.id, startedAtMs: start - 100, terminal: false, ...owner },
+  }))
+
+  await mount()
+  expect(details).toEqual([slow.id])
+  expect(sent).toEqual([slow.id])
+  await poll()
+  expect(sent).toEqual([slow.id])
+  expect(scan().extension).toBe('keep')
+})
+
 it('uses summary content and the existing task policy when a reset needs the run detail', async () => {
   const slow: TaskRun = { ...run(0, -100), status: 'running', completedAt: undefined, output: 'private output' }
   rows.push(slow)

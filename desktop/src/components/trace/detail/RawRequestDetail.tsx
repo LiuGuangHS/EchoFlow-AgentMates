@@ -1,11 +1,11 @@
-import { useMemo, useState, type ComponentType } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentType } from 'react'
 import { useTranslation } from '../../../i18n'
 import type { TraceBodySnapshot, TraceCallRecord, TraceCallStatus } from '../../../types/trace'
 import { formatTraceJson } from '../../../lib/trace/formatters'
 import { getCallStatus } from '@/lib/traceViewModel'
 import { useTraceCallDetail } from './useTraceCallDetail'
 import { parseTraceRequestBody, parseTraceResponseBody } from '../../../lib/trace/requestParse'
-import { splitRequestMessages, type LocatedInjection } from '../../../lib/trace/semanticTimeline'
+import { splitRequestMessages, type LocatedInjection, type SplitRequestMessages } from '../../../lib/trace/semanticTimeline'
 import type { NormalizedMessage } from '../../../lib/trace/types'
 import { formatBytes } from '../../../lib/formatBytes'
 import { TraceCode } from './TraceCode'
@@ -14,14 +14,183 @@ import { CopyButton } from '@/components/ui/CopyButton'
 import { EmptyState } from '@/components/ui/EmptyState'
 import { ErrorState } from '@/components/ui/ErrorState'
 import { Spinner } from '@/components/ui/Spinner'
-import { Section, useContinuousDetail } from './Section'
+import { Section, useContinuousDetail, useDetailInset } from './Section'
 import { Button } from '@/components/ui/Button'
 import type { ParsedResponse } from '@/lib/trace/requestParse'
-import { MessageBlocks } from './MessageBlocks'
+import { MessageBlocks, messageBlockText, type BlockMatch } from './MessageBlocks'
+import { registerConversationFindController } from '@/components/search/conversationFindBridge'
+import {
+  collectFindRanges,
+  FIND_ACTIVE_HIGHLIGHT,
+  FIND_RESULTS_HIGHLIGHT,
+  MAX_FIND_MATCHES,
+  paintFindHighlights,
+} from '@/components/search/findHighlights'
 
 const MESSAGE_FOLD_THRESHOLD = 20
 const MESSAGE_HEAD_COUNT = 2
 const MESSAGE_TAIL_COUNT = 6
+
+type RequestText =
+  | ({ section: 'messages' | 'response'; row: number } & BlockMatch)
+  | { section: 'context'; row: number }
+  | { section: 'system' }
+
+type RequestMatch =
+  | (RequestText & { occurrence: number; occurrences: number })
+  | { section: 'page'; occurrence: number }
+
+// Index bodies from the parsed exchange. Opening a folded row must not
+// change the count or require mounting the intervening messages.
+function requestMatches(
+  query: string,
+  page: Range[],
+  split: SplitRequestMessages,
+  response: NormalizedMessage | null,
+  system: string | undefined,
+) {
+  const matches: RequestMatch[] = page.map((_, occurrence) => ({ section: 'page', occurrence }))
+  const needle = query.toLowerCase()
+
+  function add(text: string | null | undefined, target: RequestText) {
+    if (!text || matches.length >= MAX_FIND_MATCHES) return
+    const lower = text.toLowerCase()
+    let occurrences = 0
+    let offset = lower.indexOf(needle)
+    while (offset !== -1 && matches.length + occurrences < MAX_FIND_MATCHES) {
+      occurrences += 1
+      offset = lower.indexOf(needle, offset + needle.length)
+    }
+    for (let occurrence = 0; occurrence < occurrences; occurrence++) {
+      matches.push({ ...target, occurrence, occurrences })
+    }
+  }
+
+  function addMessage(message: NormalizedMessage, row: number, section: 'messages' | 'response') {
+    for (const [block, content] of message.content.entries()) {
+      if (matches.length >= MAX_FIND_MATCHES) break
+      add(messageBlockText(content), { section, row, block })
+    }
+  }
+
+  if (response) addMessage(response, 0, 'response')
+  for (const [row, injection] of split.injections.entries()) {
+    if (matches.length >= MAX_FIND_MATCHES) break
+    add(injection.text, { section: 'context', row })
+  }
+  for (const [row, message] of split.conversation.entries()) {
+    if (matches.length >= MAX_FIND_MATCHES) break
+    addMessage(message, row, 'messages')
+  }
+  add(system, { section: 'system' })
+  return matches
+}
+
+function useRequestFind(
+  split: SplitRequestMessages | null,
+  response: NormalizedMessage | null,
+  system: string | undefined,
+) {
+  const root = useRef<HTMLDivElement>(null)
+  const painted = useRef<{ active: Highlight; results: Highlight } | null>(null)
+  const [selection, setSelection] = useState<{
+    split: SplitRequestMessages
+    query: string
+    page: Range[]
+    match: RequestMatch
+  } | null>(null)
+  const active = selection?.split === split ? selection : null
+
+  useEffect(() => {
+    const node = root.current
+    if (!node || !split) return
+    let matches: RequestMatch[] = []
+    let page: Range[] = []
+    let query = ''
+    const navigate = (index: number) => {
+      const match = matches[index]
+      setSelection(match ? { split, query, page, match } : null)
+    }
+    return registerConversationFindController({
+      scope: node,
+      restoreHighlights() {
+        // A retained chat can clear the document-wide names as its virtual rows change.
+        const highlights = globalThis.CSS?.highlights
+        if (painted.current && highlights && !highlights.has(FIND_ACTIVE_HIGHLIGHT)) {
+          highlights.set(FIND_RESULTS_HIGHLIGHT, painted.current.results)
+          highlights.set(FIND_ACTIVE_HIGHLIGHT, painted.current.active)
+        }
+      },
+      search(value, preferred = 0) {
+        query = value
+        const scope = node.closest(
+          '[data-mode="drawer"], [data-testid="trajectory-view"], [data-testid="session-trajectory-panel"], [data-trace-session]',
+        ) ?? node
+        page = collectFindRanges(query, [scope], '[data-trace-text], [data-trace-summary], [inert]')
+        matches = requestMatches(query, page, split, response, system)
+        navigate(Math.min(preferred, matches.length - 1))
+        return matches.length
+      },
+      navigate,
+      clear() {
+        matches = []
+        page = []
+        setSelection(null)
+      },
+    })
+  }, [split, response, system])
+
+  useLayoutEffect(() => {
+    const node = root.current
+    if (!node || !active) return
+    const { query, page, match } = active
+    const bodies = Array.from(node.querySelectorAll<HTMLElement>('[data-trace-text]'))
+    const ranges = page.concat(collectFindRanges(query, bodies)).slice(0, MAX_FIND_MATCHES)
+    let index = match.occurrence
+    if (match.section !== 'page') {
+      const body = node.querySelector('[data-trace-text="active"]')
+      const visible = ranges.filter(range => body?.contains(range.startContainer))
+      // Markdown can hide the first occurrence in a link target or split
+      // a literal across nodes. Use source order for the entire block.
+      if (visible.length < match.occurrences && 'block' in match && !match.literal) {
+        setSelection({ ...active, match: { ...match, literal: true } })
+        return
+      }
+      const selected = visible[match.occurrence]
+      index = selected ? ranges.indexOf(selected) : -1
+    }
+    paintFindHighlights(ranges, index)
+    const selected = globalThis.CSS?.highlights?.get(FIND_ACTIVE_HIGHLIGHT)
+    const results = globalThis.CSS?.highlights?.get(FIND_RESULTS_HIGHLIGHT)
+    if (selected && results) painted.current = { active: selected, results }
+
+    // A tool result may span thousands of lines. Centre the range itself
+    // and re-align if restoring a hidden panel changes the column width.
+    const scroller = match.section === 'page' ? null : node.closest<HTMLElement>('.overflow-y-auto')
+    const alignLine = () => {
+      const line = ranges[index]?.getBoundingClientRect?.()
+      if (!scroller || !line?.height) return
+      const top = scroller.getBoundingClientRect().top
+      scroller.scrollTop += line.top - top + (line.height - scroller.clientHeight) / 2
+    }
+    let frame = 0
+    if (scroller) {
+      alignLine()
+      const width = scroller.clientWidth
+      frame = requestAnimationFrame(() => {
+        frame = requestAnimationFrame(() => {
+          if (width !== scroller.clientWidth) alignLine()
+        })
+      })
+    }
+    return () => {
+      cancelAnimationFrame(frame)
+      painted.current = null
+    }
+  }, [active])
+
+  return { root, match: active?.match }
+}
 
 /**
  * The captured HTTP exchange for one model call: response, the context the
@@ -50,6 +219,7 @@ export function RawRequestDetail({
 }) {
   const t = useTranslation()
   const continuous = useContinuousDetail()
+  const inset = useDetailInset()
   const { detail, loading: loadingDetail, failed: fetchFailed, retry } = useTraceCallDetail(sessionId, call, revisionKey, at)
   const mismatch = detail && (detail.id !== call?.id || detail.sessionId !== sessionId || (validateDetail && !validateDetail(detail)))
   const effectiveCall = mismatch ? null : detail ?? call
@@ -76,19 +246,24 @@ export function RawRequestDetail({
     () => splitRequestMessages(parsed.request?.messages ?? []),
     [parsed.request],
   )
+  const status = effectiveCall && getCallStatus(effectiveCall)
+  const response = status === 'pending' || (status === 'error' && effectiveCall?.error)
+    ? null : parsed.response?.message ?? null
+  const hasPreview = Boolean(call?.request.body.preview || call?.request.semantic || call?.response?.body.preview || call?.error)
+  const waiting = loadingDetail && !detail && (Boolean(validateDetail) || !hasPreview)
+  const { root, match } = useRequestFind(waiting || !effectiveCall ? null : split, response, parsed.request?.system)
 
   if (mismatch) {
     return <EmptyState description={t('trajectory.request.unmatched')} variant="dashed" size="sm" />
   }
-  if (!call || !effectiveCall) return null
+  if (!call || !effectiveCall || !status) return null
 
-  const hasPreview = Boolean(call.request.body.preview || call.request.semantic || call.response?.body.preview || call.error)
-  if (loadingDetail && !detail && (validateDetail || !hasPreview)) {
+  if (waiting) {
     return <div className="flex justify-center py-8" data-testid="trace-detail-loading"><Spinner size={16} /></div>
   }
   const failure = fetchFailed && (
     <ErrorState
-      className={continuous ? 'mb-3' : 'mx-6 mt-4'}
+      className={inset ? 'mx-6 mt-4' : 'mb-3'}
       size="sm"
       title={t(hasPreview ? 'trace.detail.fetchFailed' : 'trace.loadFailed')}
       onRetry={retry}
@@ -97,7 +272,6 @@ export function RawRequestDetail({
   )
   if (failure && !hasPreview) return <div data-testid="trace-llm-detail">{failure}</div>
 
-  const status = getCallStatus(effectiveCall)
   const requestParseFailed = Boolean(effectiveCall.request.body.preview) && parsed.request === null
   const responseParseFailed = Boolean(effectiveCall.response?.body.preview) &&
     (parsed.response === null || parsed.response.message === null)
@@ -106,7 +280,7 @@ export function RawRequestDetail({
   const paramEntries = Object.entries(params)
 
   return (
-    <div data-testid="trace-llm-detail">
+    <div ref={root} data-testid="trace-llm-detail">
       {approximate && <p className="mb-3 text-[12px] text-[var(--color-text-tertiary)]">{t('trajectory.request.closest')}</p>}
       {loadingDetail ? (
         <div className="progress-indeterminate-track h-0.5 bg-[var(--color-surface-container)]" data-testid="trace-detail-loading" />
@@ -119,11 +293,12 @@ export function RawRequestDetail({
       {Summary && <Summary call={effectiveCall} response={parsed.response} />}
 
       {(status === 'pending' || detail || effectiveCall.error || parsed.response?.message) && (
-        <Section sectionKey="llm.response" title={t('trace.section.response')} defaultOpen>
+        <Section sectionKey="llm.response" title={t('trace.section.response')} defaultOpen reveal={match?.section === 'response'}>
           <ResponseContent
             call={effectiveCall}
             status={status}
-            parsedMessage={parsed.response?.message ?? null}
+            parsedMessage={response}
+            findBlock={match?.section === 'response' ? match : undefined}
             stopReason={parsed.response?.stopReason}
           />
         </Section>
@@ -134,9 +309,10 @@ export function RawRequestDetail({
           sectionKey="llm.context"
           title={t('trace.section.context')}
           badge={split.injections.length}
+          reveal={match?.section === 'context'}
           defaultOpen
         >
-          <ContextInjectionList injections={split.injections} />
+          <ContextInjectionList injections={split.injections} findRow={match?.section === 'context' ? match.row : undefined} />
         </Section>
       ) : null}
 
@@ -145,15 +321,17 @@ export function RawRequestDetail({
           sectionKey="llm.messages"
           title={t('trace.section.messages')}
           badge={split.conversation.length}
+          reveal={match?.section === 'messages'}
           defaultOpen
         >
-          <MessageList messages={split.conversation} />
+          <MessageList key={effectiveCall.id} messages={split.conversation} match={match} />
         </Section>
       ) : null}
 
       {parsed.request?.system ? (
         <Section
           sectionKey="llm.systemPrompt"
+          reveal={match?.section === 'system'}
           title={t('trace.section.systemPrompt')}
           badge={t('trace.detail.chars', { count: parsed.request.system.length })}
           actions={
@@ -165,7 +343,7 @@ export function RawRequestDetail({
             />
           }
         >
-          <pre className={`whitespace-pre-wrap break-words text-[13px] leading-[1.7] text-[var(--color-text-secondary)] ${continuous ? '' : 'max-h-[400px] overflow-y-auto'}`}>
+          <pre data-trace-text={match?.section === 'system' ? 'active' : ''} className={`whitespace-pre-wrap break-words text-[13px] leading-[1.7] text-[var(--color-text-secondary)] ${continuous ? '' : 'max-h-[400px] overflow-y-auto'}`}>
             {parsed.request.system}
           </pre>
         </Section>
@@ -204,11 +382,13 @@ function ResponseContent({
   call,
   status,
   parsedMessage,
+  findBlock,
   stopReason,
 }: {
   call: TraceCallRecord
   status: TraceCallStatus
   parsedMessage: NormalizedMessage | null
+  findBlock?: BlockMatch
   stopReason?: string
 }) {
   const t = useTranslation()
@@ -266,7 +446,7 @@ function ResponseContent({
   }
   return (
     <div className="flex flex-col gap-3">
-      <MessageBlocks message={parsedMessage} />
+      <MessageBlocks message={parsedMessage} findBlock={findBlock} />
       {stopReason ? (
         <div className="flex items-center gap-2 text-[13px] text-[var(--color-text-secondary)]">
           <span>{t('trace.detail.stopReason')}</span>
@@ -277,32 +457,31 @@ function ResponseContent({
   )
 }
 
-function MessageList({ messages }: { messages: NormalizedMessage[] }) {
+function MessageList({ messages, match }: { messages: NormalizedMessage[]; match?: RequestMatch }) {
   const t = useTranslation()
   const [showAll, setShowAll] = useState(false)
-  if (showAll || messages.length <= MESSAGE_FOLD_THRESHOLD) {
-    return (
-      <div className="flex flex-col gap-2.5">
-        {messages.map((message, index) => <MessageBlocks key={index} message={message} />)}
-      </div>
-    )
-  }
-  const head = messages.slice(0, MESSAGE_HEAD_COUNT)
-  const tail = messages.slice(messages.length - MESSAGE_TAIL_COUNT)
-  const hiddenCount = messages.length - head.length - tail.length
-  return (
-    <div className="flex flex-col gap-2.5">
-      {head.map((message, index) => <MessageBlocks key={`head-${index}`} message={message} />)}
-      <Button
-        variant="secondary"
-        block
-        onClick={() => setShowAll(true)}
-      >
-        {t('trace.detail.earlierMessages', { count: hiddenCount })}
-      </Button>
-      {tail.map((message, index) => <MessageBlocks key={`tail-${index}`} message={message} />)}
-    </div>
+  const found = match?.section === 'messages' ? match : undefined
+  const renderRow = (message: NormalizedMessage, index: number) => (
+    <MessageBlocks key={index} message={message} findBlock={found?.row === index ? found : undefined} />
   )
+  if (showAll || messages.length <= MESSAGE_FOLD_THRESHOLD) {
+    return <div className="flex flex-col gap-2.5">{messages.map(renderRow)}</div>
+  }
+  const tailStart = messages.length - MESSAGE_TAIL_COUNT
+  const revealed = found && found.row >= MESSAGE_HEAD_COUNT && found.row < tailStart ? found.row : null
+  const hiddenCount = tailStart - MESSAGE_HEAD_COUNT - (revealed === null ? 0 : 1)
+  // Keep one keyed list so expanding the fold preserves the active DOM range.
+  const rows = messages.slice(0, MESSAGE_HEAD_COUNT).map(renderRow)
+  rows.push(
+    <Button key="earlier" variant="secondary" block onClick={() => setShowAll(true)}>
+      {t('trace.detail.earlierMessages', { count: hiddenCount })}
+    </Button>,
+  )
+  if (revealed !== null) rows.push(renderRow(messages[revealed]!, revealed))
+  for (let index = tailStart; index < messages.length; index++) {
+    rows.push(renderRow(messages[index]!, index))
+  }
+  return <div className="flex flex-col gap-2.5">{rows}</div>
 }
 
 const CONTEXT_KIND_LABEL = {
@@ -316,7 +495,7 @@ const CONTEXT_KIND_LABEL = {
  * Collapsed rows carry the kind and size so a scan shows what was added
  * without opening anything.
  */
-function ContextInjectionList({ injections }: { injections: LocatedInjection[] }) {
+function ContextInjectionList({ injections, findRow }: { injections: LocatedInjection[]; findRow?: number }) {
   const continuous = useContinuousDetail()
   const t = useTranslation()
   // Keyed by content, not position: a live session re-renders on every poll and
@@ -324,9 +503,9 @@ function ContextInjectionList({ injections }: { injections: LocatedInjection[] }
   const [expanded, setExpanded] = useState<string | null>(null)
   return (
     <div className="flex flex-col gap-1.5">
-      {injections.map((injection) => {
+      {injections.map((injection, index) => {
         const key = `${injection.messageIndex}:${injection.kind}:${injection.label}`
-        const open = expanded === key
+        const open = expanded === key || findRow === index
         return (
           <div key={key} className="rounded-[var(--radius-md)] border border-[var(--color-border)]">
             <button
@@ -338,7 +517,7 @@ function ContextInjectionList({ injections }: { injections: LocatedInjection[] }
               <span className="shrink-0 rounded-[var(--radius-xs)] bg-[var(--color-surface-container)] px-1.5 py-0.5 text-[11px] text-[var(--color-text-tertiary)]">
                 {t(CONTEXT_KIND_LABEL[injection.kind])}
               </span>
-              <span className="min-w-0 flex-1 truncate text-[13px] text-[var(--color-text-primary)]">
+              <span data-trace-summary="" className="min-w-0 flex-1 truncate text-[13px] text-[var(--color-text-primary)]">
                 {injection.label}
               </span>
               <span className="shrink-0 font-mono text-[11px] tabular-nums text-[var(--color-text-tertiary)]">
@@ -346,7 +525,7 @@ function ContextInjectionList({ injections }: { injections: LocatedInjection[] }
               </span>
             </button>
             {open ? (
-              <pre className={`whitespace-pre-wrap break-words border-t border-[var(--color-border)] px-2.5 py-2 text-[13px] leading-[1.7] text-[var(--color-text-secondary)] ${continuous ? '' : 'max-h-[320px] overflow-y-auto'}`}>
+              <pre data-trace-text={findRow === index ? 'active' : ''} className={`whitespace-pre-wrap break-words border-t border-[var(--color-border)] px-2.5 py-2 text-[13px] leading-[1.7] text-[var(--color-text-secondary)] ${continuous ? '' : 'max-h-[320px] overflow-y-auto'}`}>
                 {injection.text}
               </pre>
             ) : null}
@@ -458,9 +637,9 @@ function RawHeaders({ title, headers }: { title: string; headers: Record<string,
 }
 
 function NoticeBar({ text }: { text: string }) {
-  const continuous = useContinuousDetail()
+  const inset = useDetailInset()
   return (
-    <div className={`rounded-[var(--radius-md)] bg-[var(--color-warning-container)] px-3.5 py-2 text-[12px] text-[var(--color-on-warning-container)] ${continuous ? 'mb-3' : 'mx-6 mt-4'}`}>
+    <div className={`rounded-[var(--radius-md)] bg-[var(--color-warning-container)] px-3.5 py-2 text-[12px] text-[var(--color-on-warning-container)] ${inset ? 'mx-6 mt-4' : 'mb-3'}`}>
       {text}
     </div>
   )

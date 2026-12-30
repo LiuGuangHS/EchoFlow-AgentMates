@@ -50,6 +50,26 @@ describe('SkillCard', () => {
     expect(screen.queryByText('Install')).not.toBeInTheDocument()
   })
 
+  it('installed skill version keeps the catalog release separate from the matching installation on a card', () => {
+    const installedInfo = { dirName: 'demo', owner: 'alice', version: '0.9.0' }
+    const skill = makeSkill({ installState: 'installed', installedInfo })
+    const view = render(<SkillCard skill={skill} onOpen={vi.fn()} />)
+    expect(screen.getByRole('article')).toHaveTextContent('v1.2.0')
+    expect(screen.getByRole('article')).toHaveTextContent(/Installed\s+v0\.9\.0/)
+    view.rerender(<SkillCard skill={{ ...skill, author: { handle: 'bob' } }} onOpen={vi.fn()} />)
+    expect(screen.getByRole('article')).not.toHaveTextContent('v0.9.0')
+    expect(screen.queryByTestId('install-badge-installed')).toBeNull()
+  })
+
+  it('installed skill version leaves an unverified legacy publisher unknown and accepts an ownerless SkillHub release', () => {
+    const skill = makeSkill({ installState: 'installed', installedInfo: { dirName: 'demo', version: '0.9.0' } })
+    const view = render(<SkillCard skill={skill} onOpen={vi.fn()} />)
+    expect(screen.getByTestId('install-badge-installed')).toHaveTextContent(/unknown version/i)
+    expect(screen.getByRole('article')).not.toHaveTextContent('v0.9.0')
+    view.rerender(<SkillCard skill={{ ...skill, source: 'skillhub', id: 'skillhub:demo' }} onOpen={vi.fn()} />)
+    expect(screen.getByTestId('install-badge-installed')).toHaveTextContent('v0.9.0')
+  })
+
   it('shows the not-installable badge', () => {
     render(<SkillCard skill={makeSkill({ installState: 'not-installable' })} onOpen={vi.fn()} />)
 

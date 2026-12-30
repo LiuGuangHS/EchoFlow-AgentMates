@@ -8,8 +8,10 @@ import { EmptyState } from '@/components/ui/EmptyState'
 import { ErrorState } from '@/components/ui/ErrorState'
 import { LoadingState } from '@/components/ui/LoadingState'
 import { topDialog } from '@/components/ui/Modal'
+import { cx } from '@/lib/cx'
 import { isImeComposing } from '@/lib/ime'
 import { useTrajectoryViewStore } from '../../stores/trajectoryViewStore'
+import type { PhoneWorkspace } from '../../lib/phoneWorkspace'
 import { formatDurationMs } from '../../lib/trace/formatters'
 import { buildMinimap } from '../../lib/trajectory/minimap'
 import {
@@ -29,7 +31,7 @@ import { TrajectoryTable, type TableRange, type TableScrollRequest } from './Tra
 import { TrajectoryStopButton } from './TrajectoryStopButton'
 import { TrajectoryToolbar } from './TrajectoryToolbar'
 import { turnLabel } from './trajectoryLabels'
-import { useTrajectoryData } from './useTrajectoryData'
+import { trajectoryScopeKey, useTrajectoryData } from './useTrajectoryData'
 import { trajectoryApi } from '../../api/trajectory'
 
 /** Search text is derived once per row object; merged rows are new objects. */
@@ -54,6 +56,8 @@ type AgentFrame = { agentId: string; label: string; parentSelectedId: string | n
 
 type Props = {
   sessionId: string
+  /** Android hosts expose the session ledger, without row or trace reads. */
+  phone?: PhoneWorkspace
   /** False while the chat tab is showing; nothing is fetched or polled then. */
   visible: boolean
   running: boolean
@@ -62,7 +66,7 @@ type Props = {
 
 export default function TrajectoryView(props: Props) {
   const connection = useSyncExternalStore(listener => subscribeConnection(listener), trajectoryConnectionId)
-  return <SessionTrajectory key={JSON.stringify([connection, props.sessionId])} {...props} />
+  return <SessionTrajectory key={trajectoryScopeKey(connection, props.sessionId, props.phone)} {...props} />
 }
 
 function TrajectoryLoadError({ error, older, onRetry, loading }: {
@@ -86,13 +90,14 @@ function TrajectoryLoadError({ error, older, onRetry, loading }: {
   )
 }
 
-function SessionTrajectory({ sessionId, visible, running, activityKey }: Props) {
+function SessionTrajectory({ sessionId, phone, visible, running, activityKey }: Props) {
   const t = useTranslation()
   const [agentStack, setAgentStack] = useState<AgentFrame[]>([])
   const agent = agentStack[agentStack.length - 1]
   const agentId = agent?.agentId
   const { state, loadOlder, retry } = useTrajectoryData({
     sessionId,
+    phone,
     agentId,
     visible,
     running,
@@ -115,7 +120,7 @@ function SessionTrajectory({ sessionId, visible, running, activityKey }: Props) 
   const setDetailWidth = useTrajectoryViewStore((s) => s.setDetailWidth)
   const revealInChat = useTrajectoryViewStore((s) => s.revealInChat)
   const consumeNav = useTrajectoryViewStore((s) => s.consumeNav)
-  const nav = useTrajectoryViewStore((s) => (s.nav?.to === 'trajectory' && s.nav.sessionId === sessionId ? s.nav : null))
+  const nav = useTrajectoryViewStore((s) => (!phone && s.nav?.to === 'trajectory' && s.nav.sessionId === sessionId ? s.nav : null))
 
   useEffect(() => {
     const timer = setTimeout(() => setDebouncedQuery(query), SEARCH_DEBOUNCE_MS)
@@ -133,7 +138,7 @@ function SessionTrajectory({ sessionId, visible, running, activityKey }: Props) 
   }, [])
 
   const hasOlder = Boolean(state.olderCursor)
-  const drawer = visible && splitWidth > 0 && splitWidth < DRAWER_BELOW
+  const drawer = !phone && visible && splitWidth > 0 && splitWidth < DRAWER_BELOW
   const olderBlocked = state.olderError !== null || state.status === 'error'
   const ordered = useMemo(
     () => orderTrajectoryRows(state.rows, state.snapshots, { hasOlder }),
@@ -153,11 +158,11 @@ function SessionTrajectory({ sessionId, visible, running, activityKey }: Props) 
   const turnStats = useMemo(() => computeTurnStats(ordered), [ordered])
   const terms = useMemo(() => queryTerms(debouncedQuery), [debouncedQuery])
   const minimap = useMemo(
-    () => buildMinimap(ordered, durationMode ? 'duration' : 'sequence', {
+    () => phone ? null : buildMinimap(ordered, durationMode ? 'duration' : 'sequence', {
       selectedId,
       isMatch: terms.length ? (row) => matchesQuery(cachedSearchText(row), terms) : undefined,
     }),
-    [durationMode, ordered, selectedId, terms],
+    [durationMode, ordered, phone, selectedId, terms],
   )
 
   const requestScroll = useCallback((index: number, align: TableScrollRequest['align'], offset?: number) => {
@@ -307,7 +312,7 @@ function SessionTrajectory({ sessionId, visible, running, activityKey }: Props) 
   }, [revealInChat, sessionId])
 
   const viewport = useMemo(() => {
-    if (!range || !items.length) return null
+    if (!minimap || !range || !items.length) return null
     const slice = items.slice(range.first, range.last + 1)
     const first = slice.find((item) => item.type === 'row')
     const last = [...slice].reverse().find((item) => item.type === 'row')
@@ -316,7 +321,7 @@ function SessionTrajectory({ sessionId, visible, running, activityKey }: Props) 
     const b = minimap.positions.get(last.row.id)
     if (!a || !b) return null
     return { x: a.x, w: Math.max(0, b.x + b.w - a.x) }
-  }, [items, minimap.positions, range])
+  }, [items, minimap, range])
 
   const currentTurn = useMemo(() => {
     if (!range) return null
@@ -336,20 +341,31 @@ function SessionTrajectory({ sessionId, visible, running, activityKey }: Props) 
   }, [drawerOpen, focusTable, selectedRow, visible])
   const maxDetailWidth = Math.max(320, splitWidth - LEDGER_MIN_WIDTH)
   const closeDetail = useCallback(() => setSelectedId(null), [])
-  const missingSnapshots = ordered.some(row => row.kind === 'assistant') && !ordered.some(row => row.snapshot)
+  const missingSnapshots = !phone && ordered.some(row => row.kind === 'assistant') && !ordered.some(row => row.snapshot)
   const earlierSnapshots = missingSnapshots && hasOlder && state.snapshots.length > 0
+  const showPageError = (state.status === 'error' && state.version === 0) || (!!phone && state.error !== null)
 
   let body: React.ReactNode
   if (state.status === 'loading' && state.version === 0) {
     body = <LoadingState label={t('trajectory.loading')} variant="inline" size="md" className="flex-1" />
-  } else if (state.status === 'error' && state.version === 0) {
+  } else if (showPageError) {
     body = (
       <div className="flex flex-1 items-center justify-center p-8">
-        <ErrorState title={t('trajectory.loadFailed')} detail={state.error ?? undefined} onRetry={() => void retry()} retryLabel={t('common.retry')} />
+        <ErrorState title={t('trajectory.loadFailed')} detail={phone ? undefined : state.error ?? undefined} onRetry={() => void retry()} retryLabel={t('common.retry')} />
       </div>
     )
   } else if (!ordered.length) {
-    body = <EmptyState title={t('trajectory.empty.title')} description={t('trajectory.empty.description')} className="flex-1" />
+    body = (
+      <EmptyState
+        title={t('trajectory.empty.title')}
+        description={phone ? undefined : t('trajectory.empty.description')}
+        action={phone && hasOlder && !olderBlocked ? {
+          label: t(state.loadingOlder ? 'common.loading' : 'trajectory.table.loadOlder'),
+          onClick: () => void loadOlder(),
+        } : undefined}
+        className="flex-1"
+      />
+    )
   } else if (!items.length && terms.length) {
     body = (
       <EmptyState
@@ -362,6 +378,7 @@ function SessionTrajectory({ sessionId, visible, running, activityKey }: Props) 
   } else {
     body = (
       <TrajectoryTable
+        summaryOnly={!!phone}
         items={items}
         selectedId={selectedId}
         collapsedTurns={collapsedTurns}
@@ -386,11 +403,12 @@ function SessionTrajectory({ sessionId, visible, running, activityKey }: Props) 
     )
   }
 
+  const showControls = !phone || (ordered.length > 0 && !showPageError)
   const currentStats = currentTurn !== null ? turnStats.get(currentTurn) : undefined
 
   return (
     <div
-      className="flex min-h-0 min-w-0 flex-1 flex-col"
+      className={cx('flex min-h-0 min-w-0 flex-1 flex-col', phone && '[&_button]:min-h-11 [&_button]:min-w-11')}
       data-testid="trajectory-view"
       onKeyDown={(event) => {
         if (event.key === 'Escape' && selectedId && !drawerOpen && !topDialog() && !isImeComposing(event.nativeEvent)) {
@@ -399,7 +417,8 @@ function SessionTrajectory({ sessionId, visible, running, activityKey }: Props) 
         }
       }}
     >
-      <TrajectoryToolbar
+      {showControls && <TrajectoryToolbar
+        summaryOnly={!!phone}
         durationMode={durationMode}
         onDurationModeChange={setDurationMode}
         turnsCollapsed={collapsedTurns.size > 0}
@@ -418,9 +437,9 @@ function SessionTrajectory({ sessionId, visible, running, activityKey }: Props) 
           setSelectedId(null)
           if (parentSelection) setPendingRestore(parentSelection)
         }}
-        actions={<TrajectoryStopButton sessionId={sessionId} />}
-      />
-      {ordered.length > 0 && <TrajectoryMinimap model={minimap} viewport={viewport} rowsById={rowsById} onSelect={reveal} />}
+        actions={phone ? null : <TrajectoryStopButton sessionId={sessionId} />}
+      />}
+      {minimap && ordered.length > 0 && <TrajectoryMinimap model={minimap} viewport={viewport} rowsById={rowsById} onSelect={reveal} />}
       {missingSnapshots && !terms.length && (
         <div data-testid="trajectory-no-snapshots" className="flex shrink-0 flex-wrap items-center gap-2 border-b border-[var(--color-border)] px-3 py-1 text-[12px] text-[var(--color-text-secondary)]">
           <span>{t(agentId ? 'trajectory.subagent.breadcrumb' : 'trajectory.subagent.main')} · {t('trajectory.tab.prompt')}</span>
@@ -436,19 +455,19 @@ function SessionTrajectory({ sessionId, visible, running, activityKey }: Props) 
           ) : <span>{t('trajectory.detail.notLoaded')}</span>}
         </div>
       )}
-      {state.version > 0 && state.error !== null && (
+      {!showPageError && state.error !== null && (
         <TrajectoryLoadError error={state.error} onRetry={() => void retry()} />
       )}
-      {state.olderError !== null && state.status !== 'error' && (
+      {!showPageError && state.olderError !== null && state.status !== 'error' && (
         <TrajectoryLoadError
-          error={state.olderError}
+          error={phone ? '' : state.olderError}
           older
           loading={state.loadingOlder}
           onRetry={() => void (nav ? loadOlder() : handleLoadOlder())}
         />
       )}
-      {currentTurn !== null && currentStats && !terms.length && (
-        <div className="flex h-7 shrink-0 items-center gap-2 border-b border-[var(--color-border)] bg-[var(--color-surface-container-low)] px-3 text-[12px] tabular-nums text-[var(--color-text-tertiary)]" data-testid="trajectory-turn-bar">
+      {showControls && currentTurn !== null && currentStats && !terms.length && (
+        <div className={`flex ${phone ? 'flex-wrap gap-y-1' : 'h-7'} shrink-0 items-center gap-x-2 border-b border-[var(--color-border)] bg-[var(--color-surface-container-low)] px-3 text-[12px] tabular-nums text-[var(--color-text-tertiary)]`} data-testid="trajectory-turn-bar">
           <Button
             variant="ghost"
             size="sm"
@@ -472,7 +491,7 @@ function SessionTrajectory({ sessionId, visible, running, activityKey }: Props) 
         >
           {body}
         </div>
-        {selectedRow && (
+        {!phone && selectedRow && (
           <TrajectoryDetailPanel
             sessionId={sessionId}
             agentId={agentId}

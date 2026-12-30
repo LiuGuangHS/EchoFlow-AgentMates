@@ -88,6 +88,45 @@ describe('useScheduledTaskDesktopNotifications', () => {
       })
     })
 
+    it('opens scheduled tasks when the run has no usable session after rebinding', async () => {
+      const run = { ...original, sessionId: '  ' }
+      getRecentRunsMock.mockImplementation((_limit, options) =>
+        Promise.resolve({ runs: options?.nonterminalOnly ? [] : [run] }))
+      render(<Harness />)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(notifyDesktopMock).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        dedupeKey: 'scheduled-task:run', target: { type: 'scheduled' },
+      }))
+    })
+
+    it('uses the run detail when the summary has a blank session ID', async () => {
+      getRecentRunsMock.mockImplementation((_limit, options) =>
+        Promise.resolve({ runs: options?.nonterminalOnly ? [] : [{ ...summary, sessionId: '  ' }] }))
+      render(<Harness />)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(notifyDesktopMock).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        target: { type: 'session', sessionId: 'session-A', title: 'A' },
+      }))
+    })
+
+    it('isolates malformed legacy desktop settings from other tasks in the same scan', async () => {
+      const malformed = [
+        { enabled: true, channels: 'desktop' },
+        { enabled: 'false', channels: ['desktop'] },
+        { enabled: true },
+      ].map((notification, index) => ({ ...current, id: 'legacy-' + index, notification }))
+      const tasks = [...malformed, current]
+      const runs = tasks.map(task => ({ ...original, id: task.id, taskId: task.id }))
+      listMock.mockResolvedValue({ tasks })
+      getRecentRunsMock.mockImplementation((_limit, options) =>
+        Promise.resolve({ runs: options?.nonterminalOnly ? [] : runs }))
+      render(<Harness />)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(notifyDesktopMock).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        dedupeKey: 'scheduled-task:task',
+      }))
+    })
+
     it.each(['important', 'failed', 'none'])('honors the original %s restriction after rebinding to all', async notificationPolicy => {
       getRunDetailMock.mockResolvedValue({ run: { ...original, notificationPolicy, notificationDecision: 'silent' } })
       render(<Harness />)

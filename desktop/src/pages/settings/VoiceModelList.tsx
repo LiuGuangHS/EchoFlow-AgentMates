@@ -1,5 +1,6 @@
 import { useId, useState } from 'react'
 import { Check, Download, Trash2 } from 'lucide-react'
+import { connectionSignal } from '@/api/connectionLifetime'
 import type {
   VoiceCatalog,
   VoiceDownloadSource,
@@ -26,7 +27,7 @@ import type { TranslationKey } from '@/i18n/locales/en'
 import { formatBytes } from '@/lib/formatBytes'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { useUIStore } from '@/stores/uiStore'
-import { useVoiceInputStore } from '@/stores/voiceInputStore'
+import { selectActiveVoiceProvider, useVoiceInputStore } from '@/stores/voiceInputStore'
 import type { NetworkProxyMode } from '@/types/settings'
 import { DEFAULT_VOICE_PROVIDER_ID, voiceModelCopy } from './voiceModelCopy'
 import { VoicePicker, VoiceSettingRow } from './VoiceSettingsControls'
@@ -92,6 +93,7 @@ function languageLabel(t: (key: TranslationKey) => string, code: string): string
  */
 export function VoiceModelList({ catalog, readOnly = false }: { catalog: VoiceCatalog; readOnly?: boolean }) {
   const t = useTranslation()
+  const owner = connectionSignal()
   const storeError = useVoiceInputStore(state => state.error)
   const updatePreferences = useVoiceInputStore(state => state.updatePreferences)
   const prepare = useVoiceInputStore(state => state.prepare)
@@ -105,16 +107,19 @@ export function VoiceModelList({ catalog, readOnly = false }: { catalog: VoiceCa
   const [removeId, setRemoveId] = useState<string | null>(null)
 
   const { preferences, providers } = catalog
-  const active = providers.find(item => item.info.id === preferences.providerId) ?? providers[0]
+  const active = selectActiveVoiceProvider({ catalog })
   const activePhase = active?.preparation.phase
   const enableNotice = preferences.enabled && activePhase !== 'ready' && activePhase !== 'downloading' && activePhase !== 'verifying'
-  const languages = active ? withCurrent(active.info.languages, preferences.language) : []
+  // Keep desktop setup available if the configured provider has disappeared.
+  const languageProvider = active ?? (readOnly ? undefined : providers[0])
+  const languages = languageProvider ? withCurrent(languageProvider.info.languages, preferences.language) : []
   // A model that only detects the language itself has nothing to choose.
-  const languageFixed = !!active && active.info.languages.every(code => code === 'auto')
+  const languageFixed = !!languageProvider && languageProvider.info.languages.every(code => code === 'auto')
   const showSource = providers.some(item => item.info.location === 'local' && item.preparation.phase !== 'ready')
   const removing = providers.find(item => item.info.id === removeId) ?? null
 
   const savePreferences = async (patch: Partial<VoicePreferences>) => {
+    if (readOnly || owner.aborted) return
     setSaveFailed(false)
     try {
       await updatePreferences(patch)
@@ -134,6 +139,7 @@ export function VoiceModelList({ catalog, readOnly = false }: { catalog: VoiceCa
   }
 
   const runAction = async (providerId: string, action: () => Promise<void>) => {
+    if (readOnly || owner.aborted) return
     setPendingId(providerId)
     try {
       await action()
@@ -143,9 +149,10 @@ export function VoiceModelList({ catalog, readOnly = false }: { catalog: VoiceCa
   }
 
   const confirmRemove = async () => {
-    if (!removing) return
+    if (!removing || readOnly || owner.aborted) return
     const providerId = removing.info.id
     await runAction(providerId, () => removeAssets(providerId))
+    if (owner.aborted) return
     setRemoveId(null)
     // Deleting the model in use leaves dictation with nothing to run; go back
     // to the default model rather than to a dead choice.
@@ -210,21 +217,28 @@ export function VoiceModelList({ catalog, readOnly = false }: { catalog: VoiceCa
         ) : null}
       </SettingsGroup>
 
-      {active && !readOnly ? (
+      {languageProvider ? (
         <SettingsGroup className="mt-2">
           <VoiceSettingRow
             label={t('voice.settings.language.label')}
-            hint={languageFixed ? t('voice.settings.language.autoOnly', { name: active.info.name }) : undefined}
+            hint={!readOnly && languageFixed ? t('voice.settings.language.autoOnly', { name: languageProvider.info.name }) : undefined}
           >
-            <VoicePicker
-              label={t('voice.settings.language.label')}
-              value={preferences.language}
-              disabled={languageFixed}
-              onChange={(language) => { void savePreferences({ language }) }}
-              items={languages.map(code => ({ value: code, label: languageLabel(t, code) }))}
-            />
+            {readOnly ? (
+              <output tabIndex={-1} aria-label={t('voice.settings.language.label')} className="flex flex-wrap items-center gap-2 text-sm">
+                {languageLabel(t, preferences.language)}
+                <Badge size="sm">{t('settings.agents.readOnly')}</Badge>
+              </output>
+            ) : (
+              <VoicePicker
+                label={t('voice.settings.language.label')}
+                value={preferences.language}
+                disabled={languageFixed}
+                onChange={(language) => { void savePreferences({ language }) }}
+                items={languages.map(code => ({ value: code, label: languageLabel(t, code) }))}
+              />
+            )}
           </VoiceSettingRow>
-          {showSource ? (
+          {!readOnly && showSource ? (
             <VoiceSettingRow
               label={t('voice.settings.downloadSource.label')}
               hint={
@@ -253,7 +267,7 @@ export function VoiceModelList({ catalog, readOnly = false }: { catalog: VoiceCa
       ) : null}
 
       <ConfirmDialog
-        open={removing !== null}
+        open={!readOnly && removing !== null}
         onClose={() => setRemoveId(null)}
         loading={pendingId !== null && pendingId === removeId}
         onConfirm={confirmRemove}
@@ -335,8 +349,7 @@ function VoiceModelRow({ provider, readOnly, active, groupName, pending, onSelec
         type="radio"
         name={groupName}
         checked={active}
-        // Only a downloaded model can run; the one in use stays marked even
-        // while it is being (re)downloaded.
+        // Keep the saved selection checked while its assets are being prepared.
         disabled={phase !== 'ready'}
         onChange={onSelect}
         aria-labelledby={nameId}
@@ -352,7 +365,10 @@ function VoiceModelRow({ provider, readOnly, active, groupName, pending, onSelec
             )}
           </span>
           {info.id === DEFAULT_VOICE_PROVIDER_ID ? <Badge tone="neutral" size="xs">{t('voice.settings.model.defaultBadge')}</Badge> : null}
-          {active ? <Badge tone="success" size="xs">{t('voice.settings.model.activeBadge')}</Badge> : null}
+          {active && phase === 'ready' && <Badge tone="success" size="xs">{t('voice.settings.model.activeBadge')}</Badge>}
+          {active && phase !== 'ready' && info.id !== DEFAULT_VOICE_PROVIDER_ID && (
+            <Badge tone="neutral" size="xs">{t('settings.pets.selected')}</Badge>
+          )}
           {readOnly && <Badge tone="neutral" size="xs">{t(`voice.settings.phase.${phase}`)}</Badge>}
         </div>
         <div id={detailId} className="space-y-0.5 text-xs leading-[1.5] text-[var(--color-text-tertiary)]">
@@ -379,14 +395,14 @@ function VoiceModelRow({ provider, readOnly, active, groupName, pending, onSelec
             </div>
             <p className="break-all text-xs text-[var(--color-text-tertiary)]">
               {preparation.step ? t(STEP_KEYS[preparation.step]) : t('voice.settings.model.downloading')}
-              {preparation.resource ? ` · ${preparation.resource}` : ''}
+              {!readOnly && preparation.resource ? ` · ${preparation.resource}` : ''}
             </p>
-            {preparation.resumedFromBytes ? (
+            {!readOnly && preparation.resumedFromBytes ? (
               <p className="text-xs text-[var(--color-text-tertiary)]">
                 {t('voice.settings.model.resumed', { size: formatBytes(preparation.resumedFromBytes) })}
               </p>
             ) : null}
-            {preparation.source ? (
+            {!readOnly && preparation.source ? (
               <p className="break-all text-xs text-[var(--color-text-tertiary)]">
                 {t('voice.settings.model.source', { source: preparation.source })}
               </p>
@@ -406,21 +422,21 @@ function VoiceModelRow({ provider, readOnly, active, groupName, pending, onSelec
             <p role="alert" className="text-xs font-medium leading-5 text-[var(--color-error)]">
               {t(FAILURE_KEYS[error?.reason ?? 'unknown'])}
             </p>
-            {error?.message ? (
+            {!readOnly && error?.message ? (
               <p className="break-words text-xs leading-5 text-[var(--color-text-tertiary)]">{error.message}</p>
             ) : null}
-            {error?.source ? (
+            {!readOnly && error?.source ? (
               <p className="break-all text-xs text-[var(--color-text-tertiary)]">
                 {t('voice.settings.model.source', { source: error.source })}
               </p>
             ) : null}
-            {error && RESUMABLE_FAILURES.has(error.reason) ? (
+            {!readOnly && error && RESUMABLE_FAILURES.has(error.reason) ? (
               <p className="text-xs text-[var(--color-text-tertiary)]">{t('voice.settings.model.resumeHint')}</p>
             ) : null}
           </div>
         ) : null}
 
-        {phase === 'cancelled' ? (
+        {!readOnly && phase === 'cancelled' ? (
           <p className="pt-1 text-xs text-[var(--color-text-secondary)]">{t('voice.settings.model.cancelled')}</p>
         ) : null}
       </div>

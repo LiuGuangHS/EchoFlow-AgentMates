@@ -6,7 +6,8 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useDismissable } from '@/hooks/useDismissable'
 import { ArrowUp, Cpu, Feather, ShieldCheck } from 'lucide-react'
 import { NewSessionHeading, NewSessionStarter } from '@/components/layout/NewSessionStarter'
-import { PhoneProjectPicker, phoneProjectWorkDir } from '@/components/chat/PhoneProjectPicker'
+import { phoneProjectWorkDir } from '@/components/chat/PhoneProjectPicker'
+import { DirectoryPicker } from '@/components/composite/DirectoryPicker'
 import { getPhoneWorkspace, watchPhoneFirstSend, type PhoneWorkspace } from '@/lib/phoneWorkspace'
 import { wsManager } from '@/api/websocket'
 import { connectionSignal } from '@/api/connectionLifetime'
@@ -25,7 +26,7 @@ import { useSessionStore } from '../stores/sessionStore'
 import { commitFirstDraft, useChatStore } from '../stores/chatStore'
 import { usePluginStore } from '../stores/pluginStore'
 import { useProviderStore } from '../stores/providerStore'
-import { useSessionRuntimeStore, DRAFT_RUNTIME_SELECTION_KEY } from '../stores/sessionRuntimeStore'
+import { draftRuntimeKey, useSessionRuntimeStore } from '../stores/sessionRuntimeStore'
 import { useSettingsStore } from '../stores/settingsStore'
 import { useUIStore } from '../stores/uiStore'
 import { useWorkspaceStore } from '../stores/workspaceStore'
@@ -60,7 +61,7 @@ import {
   resolveActiveProviderRuntimeSelection,
   resolveDefaultRuntimeSelection,
 } from '../lib/runtimeSelection'
-import { getDataTransferFiles, type ComposerAttachment } from '../lib/composerAttachments'
+import { composerMessageAttachments, getDataTransferFiles, type ComposerAttachment } from '../lib/composerAttachments'
 import { useComposerFiles } from '../components/chat/useComposerFileDrop'
 import { shouldSubmitOnEnter } from '../components/chat/sendShortcut'
 import { MentionComposer, type MentionComposerHandle } from '../components/chat/MentionComposer'
@@ -96,7 +97,7 @@ import { AgentTeamsCostDialog } from '@/components/agentTeams/AgentTeamsCostDial
 import { withAgentTeamRequest } from '@/lib/agentTeamRequest'
 import { checkUserMessageBudget, userMessageFrame } from '@/lib/userMessageBudget'
 import { recordRecentSkills } from '@/lib/recentSkills'
-import type { AttachmentRef, UIAttachment } from '../types/chat'
+import type { UIAttachment } from '../types/chat'
 import type { SavedProvider } from '../types/provider'
 import type { PermissionMode } from '../types/settings'
 import type { SlashCommandOption } from '../components/chat/composerUtils'
@@ -302,13 +303,15 @@ export function EmptySession({ initialWorkDir: requestedWorkDir, visible = true,
   const panelRef = useRef<HTMLDivElement>(null)
   const {
     isDragActive, dragHandlers, fileInputRef, pickerKey, handleFileSelect,
-    openPicker, readFiles, invalidateFiles, onTextEdit,
+    openPicker, readFiles, invalidateFiles, onTextEdit, readingFiles, isReadingFiles,
   } = useComposerFiles({
     panelRef,
     owner: visible ? draftRevision : null,
     project: workDir,
-    disabled: !visible || isSubmitting,
+    disabled: !visible || isSubmitting || getPhoneWorkspace() !== workspace,
+    attachments,
     setAttachments,
+    onClose: () => setPlusMenuOpen(false),
   })
   const replaceComposerInput = useCallback((text: string, pills: ComposerMention[]) => {
     invalidateFiles()
@@ -374,7 +377,8 @@ export function EmptySession({ initialWorkDir: requestedWorkDir, visible = true,
   const [pickedPermissionMode, setDraftPermissionMode] = useState<PermissionMode | null>(null)
   const draftPermissionMode = pickedPermissionMode ?? defaultPermissionMode
   const lastPluginReloadSummary = usePluginStore((state) => state.lastReloadSummary)
-  const draftRuntimeSelection = useSessionRuntimeStore((state) => state.selections[DRAFT_RUNTIME_SELECTION_KEY])
+  const runtimeKey = draftRuntimeKey(workspace && draftRevision !== undefined ? origin : undefined)
+  const draftRuntimeSelection = useSessionRuntimeStore((state) => state.selections[runtimeKey])
   const referenceProviderId = mentionProviderId(draftRuntimeSelection)
   const referenceContext = `${workDir}\0${referenceProviderId ?? ''}\0${agentProfile}`
   const referenceCurrent = referenceState?.context === referenceContext ? referenceState : null
@@ -650,7 +654,7 @@ export function EmptySession({ initialWorkDir: requestedWorkDir, visible = true,
     const isCurrent = () => !owner.aborted && getPhoneWorkspace() === workspace
     if (!isCurrent()) return null
     const runtimeStore = useSessionRuntimeStore.getState()
-    const explicitDraftSelection = runtimeStore.selections[DRAFT_RUNTIME_SELECTION_KEY]
+    const explicitDraftSelection = runtimeStore.selections[runtimeKey]
     const revision = draftRevision ?? useUIStore.getState().newSessionDraft?.revision
     // Run sends a snapshot. A workspace action instead transfers the latest editor contents.
     const phoneRun = workspace && draftRevision !== undefined && runSubmittingRef.current && !chooseRuntime
@@ -857,9 +861,9 @@ export function EmptySession({ initialWorkDir: requestedWorkDir, visible = true,
       const ownedDraft = !detached && ownsDraft()
       if (
         explicitDraftSelection && ownedDraft &&
-        useSessionRuntimeStore.getState().selections[DRAFT_RUNTIME_SELECTION_KEY] === explicitDraftSelection
+        useSessionRuntimeStore.getState().selections[runtimeKey] === explicitDraftSelection
       ) {
-        runtimeStore.moveSelection(DRAFT_RUNTIME_SELECTION_KEY, sessionId)
+        runtimeStore.moveSelection(runtimeKey, sessionId)
       } else if (runtimeSelection && !firstSend?.sessionId) {
         runtimeStore.setSelection(sessionId, runtimeSelection)
       }
@@ -907,6 +911,7 @@ export function EmptySession({ initialWorkDir: requestedWorkDir, visible = true,
     projectRoot,
     providers,
     requestedSelection,
+    runtimeKey,
     selection,
     selectedBranch,
     t,
@@ -937,7 +942,8 @@ export function EmptySession({ initialWorkDir: requestedWorkDir, visible = true,
 
   const handleSubmit = async (chooseRuntime = false) => {
     const text = input.trim()
-    if (!visible || isSubmitting || runSubmittingRef.current || !repositoryLaunchReady || expertise.blocked || (!chooseRuntime && !canSubmit)) return
+    if (!visible || getPhoneWorkspace() !== workspace || isReadingFiles() || isSubmitting || runSubmittingRef.current ||
+        !repositoryLaunchReady || expertise.blocked || (!chooseRuntime && !canSubmit)) return
     const slashUiAction = chooseRuntime ? null : pendingSlashUiAction
     if (slashUiAction?.type === 'unavailable') {
       addToast({ type: 'info', message: t(slashUiAction.message) })
@@ -987,13 +993,7 @@ export function EmptySession({ initialWorkDir: requestedWorkDir, visible = true,
     // serialized from the live document; the bubble keeps the pill text.
     const serializedText = (composerRef.current?.getModelContent() ?? input).trim()
     const sessionReferences = getSessionReferences(input, mentions)
-    const attachmentPayload: AttachmentRef[] = attachments.map((attachment) => ({
-      type: attachment.type,
-      name: attachment.name,
-      path: attachment.path,
-      data: attachment.data,
-      mimeType: attachment.mimeType,
-    }))
+    const { payload: attachmentPayload } = composerMessageAttachments(attachments)
     // Agent Team armed in the + menu: the model gets the team instruction,
     // the bubble keeps what the user typed.
     const sendAsTeam = capabilityMenu.agentTeamArmed
@@ -1127,7 +1127,7 @@ export function EmptySession({ initialWorkDir: requestedWorkDir, visible = true,
   // being driven by Run. Keep it queued until one shared creation has completed.
   useEffect(() => {
     const request = draftWorkspaceRequest
-    if (!request || !visible || expertise.blocked || draftRevision === undefined || request.revision !== draftRevision) return
+    if (!request || !visible || readingFiles || expertise.blocked || draftRevision === undefined || request.revision !== draftRevision) return
     if (workspaceRequestInFlightRef.current.has(request.nonce)) return
     if (workspaceRequestAttemptRef.current.get(request.nonce) === materializationAttempt) return
     workspaceRequestAttemptRef.current.set(request.nonce, materializationAttempt)
@@ -1211,6 +1211,7 @@ export function EmptySession({ initialWorkDir: requestedWorkDir, visible = true,
     materializationAttempt,
     materializeDraftSession,
     mentions,
+    readingFiles,
     t,
     visible,
     workDir,
@@ -1470,10 +1471,7 @@ export function EmptySession({ initialWorkDir: requestedWorkDir, visible = true,
         setInput(replacement.value)
         focusAfterTool(replacement.cursorPos)
       },
-      onAttachment: (source) => {
-        setPlusMenuOpen(false)
-        void openPicker(source)
-      },
+      onAttachment: openPicker,
       onSlashTrigger: insertSlashCommand,
       onSaveWorkflow: () => setLocalSlashPanel('save-workflow'),
       onReferencesChanged: () => setReferencesVersion(version => version + 1),
@@ -1550,13 +1548,24 @@ export function EmptySession({ initialWorkDir: requestedWorkDir, visible = true,
       {creationDialog}
       {isMobileComposer && (
         <div data-testid="empty-session-mobile-launch" className="flex shrink-0 justify-center px-4 pt-1">
-          {projectRoot ? (
+          {projectRoot && workspace ? (
             visible && (
-              <PhoneProjectPicker
-                root={projectRoot}
-                workDir={workDir}
+              <DirectoryPicker
+                value={workDir}
                 disabled={isSubmitting}
-                onSelect={handleWorkDirChange}
+                localProject={{
+                  root: projectRoot,
+                  draftPaths: workspace.projectDraftPaths,
+                  onRetarget: hasUnsentContent || draftRuntimeSelection || pickedPermissionMode || isLean
+                    ? handleWorkDirChange
+                    : undefined,
+                }}
+                onChange={path => {
+                  if (getPhoneWorkspace() !== workspace) return
+                  const ui = useUIStore.getState()
+                  if (draftRevision === undefined) handleWorkDirChange(path)
+                  else if (ui.newSessionDraft?.revision === draftRevision) ui.startNewSessionDraft(path)
+                }}
               />
             )
           ) : (
@@ -1812,7 +1821,7 @@ export function EmptySession({ initialWorkDir: requestedWorkDir, visible = true,
                   {!isMobileComposer ? permissionSelector : null}
                   <ModelSelector
                     ref={modelSelectorRef}
-                    runtimeKey={DRAFT_RUNTIME_SELECTION_KEY}
+                    runtimeKey={runtimeKey}
                     disabled={isSubmitting}
                     compact={isMobileComposer}
                     fluid={isMobileComposer && showDraftAction}
@@ -1830,6 +1839,7 @@ export function EmptySession({ initialWorkDir: requestedWorkDir, visible = true,
                     shape="circle"
                     onClick={() => void handleSubmit()}
                     disabled={!canSubmit}
+                    loading={readingFiles}
                     aria-label={t('common.run')}
                     title={t('common.run')}
                     className={`shrink-0 ${isMobileComposer ? 'h-11 w-11' : ''}`}

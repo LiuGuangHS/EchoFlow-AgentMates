@@ -17,7 +17,10 @@ vi.mock('../../api/trajectory', () => ({
 }))
 
 import TrajectoryView from './TrajectoryView'
+import { TrajectoryViewSwitch } from './TrajectoryViewSwitch'
+import { useTeamPlanStore } from '../../stores/teamPlanStore'
 import { endConnection } from '../../api/connectionLifetime'
+import * as phone from '../../lib/phoneWorkspace'
 import { clearTrajectoryDataCache } from './useTrajectoryData'
 import { clearTrajectoryDetailCache } from './useTrajectoryDetail'
 import { useSettingsStore } from '../../stores/settingsStore'
@@ -103,6 +106,74 @@ describe('TrajectoryView', () => {
     getPage.mockResolvedValue(page(baseRows()))
     renderView({ visible: false })
     expect(getPage).not.toHaveBeenCalled()
+  })
+
+  it('marks a pending plan on the phone chat tab while the trajectory is active', () => {
+    const sessionId = 'session-1'
+    const previous = useTeamPlanStore.getState().bySession
+    useTeamPlanStore.setState({ bySession: {
+      [sessionId]: {
+        loading: false, busy: false, error: null, conflict: false,
+        plan: {
+          schemaVersion: 1, planId: 'plan', sessionId, teamName: 'team', incarnationId: 'run',
+          revision: 1, state: 'review_pending', workDir: '/fixture', createdAt: 1, updatedAt: 1,
+          leaderRuntime: { providerId: 'fixture', modelId: 'leader' }, tasks: [], members: [],
+        },
+      },
+    } })
+    const view = render(<TrajectoryViewSwitch sessionId={sessionId} phone />)
+    try {
+      const pending = () => screen.queryByRole('img', { name: 'Waiting for your approval' })
+      expect(pending()).toBeNull()
+      fireEvent.click(screen.getByRole('tab', { name: 'Trajectory' }))
+      expect(pending()).toBeVisible()
+      expect(screen.getByRole('tablist')).toHaveClass('[&>button]:min-h-11', '[&>button]:min-w-11')
+      fireEvent.click(screen.getByRole('tab', { name: /Chat/ }))
+      expect(pending()).toBeNull()
+    } finally {
+      view.unmount()
+      useTeamPlanStore.setState({ bySession: previous })
+    }
+  })
+
+  it('retries the same history cursor from a snapshot-only phone page and keeps the touch ledger summary-only', async () => {
+    const host = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    host.connected = true
+    const current = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(host)
+    getPage.mockResolvedValueOnce(page([], { snapshots: [SNAPSHOT], olderCursor: 'before' }))
+      .mockRejectedValueOnce(new Error('private host path'))
+      .mockResolvedValueOnce(page(baseRows(), { snapshots: [SNAPSHOT], tailToken: '' }))
+    try {
+      useTrajectoryViewStore.getState().revealInTrajectory('session-1', 'a:m1')
+      render(<TrajectoryView sessionId="session-1" phone={host} visible running={false} activityKey={0} />)
+      fireEvent.click(await screen.findByRole('button', { name: 'Load earlier records' }))
+      const alert = await screen.findByRole('alert')
+      expect(alert).toHaveTextContent("Load earlier records · Couldn't load the trajectory")
+      expect(alert).not.toHaveTextContent(/private|trajectory\.loadFailed/)
+      expect(screen.queryByRole('button', { name: 'Load earlier records' })).toBeNull()
+      fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+      const list = await screen.findByRole('list', { name: 'Trajectory' })
+      expect(getPage.mock.calls.map(([, request]) => request?.cursor)).toEqual([undefined, 'before', 'before'])
+      expect(screen.queryByRole('alert')).toBeNull()
+      const view = screen.getByTestId('trajectory-view')
+      expect(view).toHaveClass('[&_button]:min-h-11', '[&_button]:min-w-11')
+      expect(screen.getByTestId('trajectory-totals')).toHaveClass('block')
+      expect(screen.getByTestId('trajectory-totals')).not.toHaveClass('truncate')
+      expect(await screen.findByTestId('trajectory-turn-bar')).toHaveClass('flex-wrap')
+      expect(within(list).getAllByRole('listitem')[0]!.parentElement).toHaveStyle({ height: '44px' })
+      expect(view).not.toHaveTextContent(/Build the console|Checking the project|package\.json|system prompt/i)
+      expect(screen.queryByRole('searchbox')).toBeNull()
+      expect(screen.queryByRole('button', { name: 'By duration' })).toBeNull()
+      fireEvent.click(within(list).getByText('Bash'))
+      fireEvent.keyDown(list, { key: 'End' })
+      expect(screen.queryByTestId('trajectory-detail')).toBeNull()
+      expect(getRow).not.toHaveBeenCalled()
+      expect(getSnapshot).not.toHaveBeenCalled()
+      fireEvent.click(screen.getByRole('button', { name: 'Hide tools' }))
+      expect(within(list).queryByText('Bash')).toBeNull()
+    } finally {
+      current.mockRestore()
+    }
   })
 
   it('waits for an explicit retry of the initial page before completing a chat jump', async () => {

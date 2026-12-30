@@ -1,8 +1,9 @@
-import { useState } from 'react'
+import { useId, useState } from 'react'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import '@testing-library/jest-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { sessionsApi, type SessionsResponse } from '../../api/sessions'
+import { useDismissable } from '../../hooks/useDismissable'
 import * as desktopRuntime from '../../lib/desktopRuntime'
 import * as phone from '../../lib/phoneWorkspace'
 import { useChatStore } from '../../stores/chatStore'
@@ -11,6 +12,9 @@ import { useSettingsStore } from '../../stores/settingsStore'
 import { SETTINGS_TAB_ID, useTabStore } from '../../stores/tabStore'
 import { useTaskStore } from '../../stores/taskStore'
 import { useUIStore } from '../../stores/uiStore'
+import { ComposerReferenceMenu } from '../chat/ComposerReferenceMenu'
+import { MentionComposer } from '../chat/MentionComposer'
+import { SlashCommandMenu } from '../chat/SlashCommandMenu'
 import { AppShell } from '../layout/AppShell'
 import { ConfirmDialog } from '../ui/ConfirmDialog'
 import { Dropdown } from '../ui/Dropdown'
@@ -57,6 +61,39 @@ function openDrawer() {
   return within(sidebar)
 }
 
+function InlineComposer({ trigger, onSelect, disabled }: { trigger: '@' | '/'; onSelect: () => void; disabled?: boolean }) {
+  const [open, setOpen] = useState(true)
+  const id = useId()
+  useDismissable({ open, refs: [], onDismiss: () => setOpen(false) })
+  return (
+    <>
+      {open && (trigger === '@'
+        ? <ComposerReferenceMenu id={id} cwd="" references={[]} onSelect={onSelect} />
+        : <SlashCommandMenu
+            id={id}
+            groups={{ system: [{ name: 'status', description: 'Status' }], skills: [], ordered: [] }}
+            selectedIndex={0} itemRefs={{ current: [] }} onHighlight={vi.fn()} onSelect={onSelect} showKeyboardHints={false}
+          />)}
+      <MentionComposer
+        value={trigger === '@' ? 'draft @' : '/st'}
+        disabled={disabled}
+        mentions={[]}
+        onChange={onSelect}
+        aria={{
+          role: open ? 'combobox' : 'textbox', 'aria-label': 'Message',
+          'aria-expanded': open ? 'true' : undefined, 'aria-controls': open ? id : undefined,
+        }}
+        onKeyDown={event => {
+          if (event.key !== 'Escape' || !open) return false
+          event.preventDefault()
+          setOpen(false)
+          return true
+        }}
+      />
+    </>
+  )
+}
+
 describe('Android workspace back navigation', () => {
   beforeEach(async () => {
     window.history.replaceState(null, '', '/')
@@ -90,6 +127,7 @@ describe('Android workspace back navigation', () => {
 
   afterEach(() => {
     cleanup()
+    vi.unstubAllGlobals()
     window.dispatchEvent(new Event('pagehide'))
     vi.restoreAllMocks()
     useUIStore.setState(useUIStore.getInitialState())
@@ -99,6 +137,116 @@ describe('Android workspace back navigation', () => {
     useSettingsStore.setState(useSettingsStore.getInitialState())
     useTaskStore.setState(useTaskStore.getInitialState())
     localStorage.clear()
+  })
+
+  it('dismisses inline @ over the root draft and releases Android back without editing the text', async () => {
+    const select = vi.fn()
+    render(<InlineComposer trigger="@" onSelect={select} />)
+    const editor = screen.getByRole('combobox', { name: 'Message' })
+    expect(editor).toHaveAttribute('aria-controls', screen.getByRole('listbox').id)
+    const historyBack = vi.spyOn(window.history, 'back')
+    await back()
+    expect(screen.queryByRole('listbox')).toBeNull()
+    expect(editor).toHaveTextContent('draft @')
+    expect(select).not.toHaveBeenCalled()
+    expect(backEnabled).toBe(false)
+    expect(historyBack).toHaveBeenCalledTimes(1)
+    expect(window.history.state).toBeNull()
+  })
+
+  it('ignores embedded references and hidden retained menus when returning from a session', async () => {
+    act(() => useTabStore.getState().openTab('one', 'First session'))
+    const select = vi.fn()
+    render(<>
+      <div hidden><InlineComposer trigger="@" onSelect={select} /></div>
+      <ComposerReferenceMenu id="installed" embedded browseReferences cwd="" references={[]} onSelect={select} />
+    </>)
+    await back()
+    expect(screen.getByLabelText('Draft')).toBeVisible()
+    expect(screen.getByRole('listbox')).toHaveAttribute('id', 'installed')
+    expect(select).not.toHaveBeenCalled()
+    expect(backEnabled).toBe(false)
+    expect(window.history.state).toBeNull()
+  })
+
+  it('rearms back for a new draft menu after Escape closed the previous one', async () => {
+    const select = vi.fn()
+    const view = render(<InlineComposer trigger="@" onSelect={select} />)
+    await waitFor(() => expect(backEnabled).toBe(true))
+    fireEvent.keyDown(screen.getByRole('combobox'), { key: 'Escape' })
+    await waitFor(() => expect(window.history.state).toBeNull())
+    expect(backEnabled).toBe(false)
+    view.rerender(<InlineComposer key="slash" trigger="/" onSelect={select} />)
+    await back()
+    expect(screen.queryByRole('listbox')).toBeNull()
+    expect(screen.getByLabelText('Message')).toHaveTextContent('/st')
+    expect(select).not.toHaveBeenCalled()
+    expect(backEnabled).toBe(false)
+    expect(window.history.state).toBeNull()
+  })
+
+  it('dismisses inline slash after a covering dialog and before the session, without a selection', async () => {
+    act(() => useTabStore.getState().openTab('one', 'First session'))
+    const select = vi.fn()
+    render(<InlineComposer trigger="/" onSelect={select} />)
+    const editor = screen.getByRole('combobox', { name: 'Message' })
+    function Cover() {
+      const [open, setOpen] = useState(true)
+      return <Modal open={open} title="Details" onClose={() => setOpen(false)}>Details</Modal>
+    }
+    render(<Cover />)
+    await back()
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(screen.getByRole('listbox')).toBeVisible()
+    await back()
+    expect(screen.queryByRole('listbox')).toBeNull()
+    expect(editor).toHaveTextContent('/st')
+    expect(select).not.toHaveBeenCalled()
+    expect(useTabStore.getState().activeTabId).toBe('one')
+    await back()
+    expect(screen.getByLabelText('Draft')).toBeVisible()
+    expect(backEnabled).toBe(false)
+  })
+
+  it('dismisses suggestions if a pending question disabled the editor while typing', async () => {
+    act(() => useTabStore.getState().openTab('one', 'First session'))
+    const select = vi.fn()
+    const view = render(<InlineComposer trigger="@" onSelect={select} />)
+    view.rerender(<InlineComposer trigger="@" onSelect={select} disabled />)
+    const editor = screen.getByRole('combobox', { name: 'Message' })
+    expect(editor).toHaveAttribute('contenteditable', 'false')
+    await back()
+    expect(screen.queryByRole('listbox')).toBeNull()
+    expect(editor).toHaveTextContent('draft @')
+    expect(select).not.toHaveBeenCalled()
+    expect(useTabStore.getState().activeTabId).toBe('one')
+    await back()
+    expect(backEnabled).toBe(false)
+  })
+
+  it('dismisses the tab context menu before the session, retaining the tab and focus', async () => {
+    const { TabBar } = await vi.importActual<typeof import('../layout/TabBar')>('../layout/TabBar')
+    vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} })
+    act(() => useTabStore.getState().openTab('one', 'First session'))
+    const scroll = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollIntoView')
+    HTMLElement.prototype.scrollIntoView = vi.fn()
+    try {
+      render(<TabBar />)
+    } finally {
+      if (scroll) Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', scroll)
+      else Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView')
+    }
+    const tab = screen.getByRole('button', { name: 'First session' })
+    tab.focus()
+    fireEvent.contextMenu(tab)
+    expect(screen.getByRole('menu')).toBeVisible()
+    await back()
+    expect(screen.queryByRole('menu')).toBeNull()
+    expect(tab).toHaveFocus()
+    expect(useTabStore.getState().activeTabId).toBe('one')
+    await back()
+    expect(screen.getByLabelText('Draft')).toBeVisible()
+    expect(useTabStore.getState().tabs.map(item => item.sessionId)).toEqual(['one'])
   })
 
   it('dismisses a sheet, a dialog, search and the drawer one at a time before returning to the draft', async () => {

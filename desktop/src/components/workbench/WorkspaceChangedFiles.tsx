@@ -42,13 +42,12 @@ function WorkspaceFilePatch({ sessionId, path }: { sessionId: string; path: stri
     )
   }
   if (!result.diff?.trim()) return <PanelMessage compact message={t('workspace.review.empty')} />
-  // The shared surface renders a hover-only comment gutter even without a
-  // comment handler. Keep its line numbers visible and its controls out of focus.
   return (
     <WorkspaceDiffSurface
       path={path}
       value={result.diff}
       mode="unified"
+      readOnly
       wrapLines
       hideSingleFileHeader
       className="bg-[var(--color-surface)] [&_[data-diff-gutter-utility-slot]]:hidden [&_[data-diff-line-number]]:opacity-100! [&_button]:min-h-11"

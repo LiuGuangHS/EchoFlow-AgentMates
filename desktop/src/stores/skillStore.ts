@@ -1,4 +1,5 @@
 import { create } from 'zustand'
+import { connectionSignal, subscribeConnection } from '../api/connectionLifetime'
 import { skillsApi } from '../api/skills'
 import type { SkillMeta, SkillDetail } from '../types/skill'
 
@@ -31,18 +32,23 @@ function contextKey(cwd?: string) {
   return cwd ?? ''
 }
 
-export const useSkillStore = create<SkillStore>((set) => ({
+const initialSkillState = {
   skills: [],
   skillsContext: null,
   selectedSkill: null,
-  selectedSkillReturnTab: 'skills',
+  selectedSkillReturnTab: 'skills' as const,
   selectedSkillContext: null,
   isLoading: false,
   isDetailLoading: false,
   error: null,
+}
+
+export const useSkillStore = create<SkillStore>((set) => ({
+  ...initialSkillState,
 
   fetchSkills: async (cwd) => {
     const requestId = ++latestListRequestId
+    const connection = connectionSignal()
     const requestedContext = contextKey(cwd)
     set((state) => ({
       isLoading: true,
@@ -52,7 +58,7 @@ export const useSkillStore = create<SkillStore>((set) => ({
         : {}),
     }))
     try {
-      const { skills } = await skillsApi.list(cwd)
+      const { skills } = await skillsApi.list(cwd, connection)
       if (requestId !== latestListRequestId) return
       set({ skills, skillsContext: requestedContext, isLoading: false })
     } catch (err) {
@@ -66,6 +72,7 @@ export const useSkillStore = create<SkillStore>((set) => ({
 
   fetchSkillDetail: async (source, name, cwd, returnTab = 'skills') => {
     const requestId = ++latestDetailRequestId
+    const connection = connectionSignal()
     const requestedContext = contextKey(cwd)
     set({
       isDetailLoading: true,
@@ -73,7 +80,7 @@ export const useSkillStore = create<SkillStore>((set) => ({
       error: null,
     })
     try {
-      const { detail } = await skillsApi.detail(source, name, cwd)
+      const { detail } = await skillsApi.detail(source, name, cwd, connection)
       if (requestId !== latestDetailRequestId) return
       set({
         selectedSkill: detail,
@@ -100,3 +107,10 @@ export const useSkillStore = create<SkillStore>((set) => ({
     })
   },
 }))
+
+subscribeConnection(() => {
+  // Invalidate both reads even when the browser is closed or the cwd is unchanged.
+  latestListRequestId++
+  latestDetailRequestId++
+  useSkillStore.setState(initialSkillState)
+})

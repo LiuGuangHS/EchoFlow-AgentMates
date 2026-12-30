@@ -1,13 +1,14 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useState, useSyncExternalStore } from 'react'
 import { skillsApi } from '../../api/skills'
 import { mcpApi } from '../../api/mcp'
+import type { SessionContextSnapshot, SessionInspectionResponse, SessionUsageSnapshot } from '../../api/sessions'
+import { Info, X } from 'lucide-react'
 import {
-  sessionsApi,
-  type SessionContextSnapshot,
-  type SessionInspectionResponse,
-  type SessionUsageSnapshot,
-} from '../../api/sessions'
-import { Info, PowerOff, RefreshCw, Server, X } from 'lucide-react'
+  SessionMcpRefresh,
+  SessionMcpStatus,
+  useSessionInspection,
+  type SessionInspectorTab,
+} from '@/components/composite/SessionMcpStatus'
 import { Badge } from '@/components/ui/Badge'
 import { Button } from '@/components/ui/Button'
 import { EmptyState } from '@/components/ui/EmptyState'
@@ -17,16 +18,18 @@ import { LoadingState } from '@/components/ui/LoadingState'
 import { SegmentedControl } from '@/components/ui/SegmentedControl'
 import { mcpStatusTone } from '@/lib/mcpStatus'
 import { memorySettingsLink } from '@/lib/memoryNavigation'
+import { getPhoneWorkspace, isPhoneWorkspaceMode } from '@/lib/phoneWorkspace'
 import { formatDurationMs } from '@/lib/trace/formatters'
 import { useRoomAbove } from '@/hooks/useRoomAbove'
 import { useTranslation, type TranslationKey } from '../../i18n'
 import { useUIStore } from '../../stores/uiStore'
 import { SETTINGS_TAB_ID, useTabStore } from '../../stores/tabStore'
+import { useSessionStore } from '../../stores/sessionStore'
 import { useMcpStore } from '../../stores/mcpStore'
 import { useSkillStore } from '../../stores/skillStore'
 import type { McpServerRecord } from '../../types/mcp'
 import type { SkillMeta } from '../../types/skill'
-import type { SlashCommandOption } from './composerUtils'
+import { phoneSessionCommandError, type SlashCommandOption } from './composerUtils'
 import { sessionUsageCost } from './ContextUsageIndicator'
 import { SlashCommandPanelShell as PanelShell } from './SlashCommandPanelShell'
 import { WorkflowSavePanel } from './WorkflowSavePanel'
@@ -48,15 +51,7 @@ type Props = {
   onClose: () => void
 }
 
-type SessionInspectorTab = 'status' | 'usage' | 'context'
-type SessionInspectorTabResult = { data: SessionInspectionResponse; error?: never } | { data?: never; error: string }
 type Translate = ReturnType<typeof useTranslation>
-
-const inspectionOptionsByTab = {
-  status: { statusOnly: true },
-  usage: { includeContext: false },
-  context: { includeContext: true, contextOnly: true, timeout: 45_000 },
-}
 
 function scopeLabel(scope: string, t: ReturnType<typeof useTranslation>) {
   switch (scope) {
@@ -90,26 +85,6 @@ function sessionInspectorInitialTab(command: LocalSlashCommandName): SessionInsp
   if (command === 'cost') return 'usage'
   if (command === 'context') return 'context'
   return 'status'
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value && typeof value === 'object')
-}
-
-function isSessionInspectionResponse(value: unknown): value is SessionInspectionResponse {
-  if (!isRecord(value)) return false
-  if (typeof value.active !== 'boolean') return false
-  if (!isRecord(value.status)) return false
-  return (
-    typeof value.status.sessionId === 'string' &&
-    typeof value.status.workDir === 'string' &&
-    typeof value.status.permissionMode === 'string'
-  )
-}
-
-function assertSessionInspectionResponse(value: unknown, t: Translate): SessionInspectionResponse {
-  if (isSessionInspectionResponse(value)) return value
-  throw new Error(t('slash.inspector.error.unavailable'))
 }
 
 /** Small section label: 12px semibold tertiary, sentence case. */
@@ -151,11 +126,11 @@ function KeyValueRows({ rows }: { rows: Array<[string, React.ReactNode]> }) {
   return (
     <div className="overflow-hidden rounded-[var(--radius-md)] border border-[var(--color-border)]">
       {rows.map(([label, value]) => (
-        <div key={label} className="grid grid-cols-[180px_minmax(0,1fr)] border-t border-[var(--color-border)] first:border-t-0">
+        <div key={label} className="grid grid-cols-[min(38%,180px)_minmax(0,1fr)] border-t border-[var(--color-border)] first:border-t-0">
           <div className="bg-[var(--color-surface-container)] px-3 py-2 text-xs font-medium text-[var(--color-text-secondary)]">
             {label}
           </div>
-          <div className="min-w-0 break-words px-3 py-2 text-[13px] text-[var(--color-text-primary)]">{value}</div>
+          <div className="min-w-0 select-text px-3 py-2 text-[13px] text-[var(--color-text-primary)] [overflow-wrap:anywhere]">{value}</div>
         </div>
       ))}
     </div>
@@ -440,41 +415,6 @@ function ContextStatPill({ label, value, detail }: { label: string; value: strin
   )
 }
 
-function statusDisplayLabel(status: string, t: Translate) {
-  const normalized = status.toLowerCase()
-  if (normalized === 'connected') return t('slash.inspector.status.connected')
-  if (normalized === 'failed') return t('slash.inspector.status.failed')
-  return status
-}
-
-function InspectorStatusBadge({ status, t }: { status: string; t: Translate }) {
-  const normalized = status.toLowerCase()
-  const tone = normalized === 'connected' ? 'success' : normalized === 'failed' ? 'danger' : 'neutral'
-
-  return (
-    <Badge
-      tone={tone}
-      size="md"
-      icon={<span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-current" />}
-    >
-      {statusDisplayLabel(status, t)}
-    </Badge>
-  )
-}
-
-function McpServerIcon({ status }: { status: string }) {
-  const isFailed = status === 'failed'
-  const Icon = isFailed ? PowerOff : Server
-  return (
-    <Icon
-      size={16}
-      strokeWidth={1.75}
-      aria-hidden="true"
-      className={`shrink-0 ${isFailed ? 'text-[var(--color-error)]' : 'text-[var(--color-success)]'}`}
-    />
-  )
-}
-
 function ContextOverview({ context, categories, t }: { context: SessionContextSnapshot; categories: ContextCategory[]; t: Translate }) {
   const usedPercent = Math.min(100, Math.max(0, context.percentage))
   const freeTokens = Math.max(0, context.rawMaxTokens - context.totalTokens)
@@ -546,16 +486,13 @@ function ContextTab({
   )
 }
 
-function StatusTab({
-  data,
-  commands,
-  t,
-}: {
+export function SessionStatusSummary({ data, commandCount, action }: {
   data: SessionInspectionResponse
-  commands?: SlashCommandOption[]
-  t: Translate
+  commandCount?: number
+  action?: React.ReactNode
 }) {
-  const mcpServers = Array.isArray(data.status.mcpServers) ? data.status.mcpServers : []
+  const t = useTranslation()
+  const mcpServers = data.status.mcpServers
   const tools = Array.isArray(data.status.tools) ? data.status.tools : []
   const context = data.context ?? data.contextEstimate
   const model = data.status.model ?? context?.model ?? data.usage?.models?.[0]?.displayName ?? data.usage?.models?.[0]?.model ?? t('slash.inspector.status.unknown')
@@ -563,12 +500,12 @@ function StatusTab({
     ?? data.usage?.models?.find((entry) => entry.contextWindow > 0)?.contextWindow
   const slashCommandCount = (data.status.slashCommandCount ?? 0) > 0
     ? data.status.slashCommandCount
-    : commands?.length ?? 0
-  const connectedMcp = mcpServers.filter((server) => server.status === 'connected').length
-  const failedMcp = mcpServers.filter((server) => server.status === 'failed').length
+    : commandCount ?? 0
+  const connectedMcp = mcpServers?.filter((server) => server.status === 'connected').length
+  const failedMcp = mcpServers?.filter((server) => server.status === 'failed').length
   return (
-    <div className="space-y-5">
-      <div className="grid grid-cols-2 gap-2 lg:grid-cols-4">
+    <div className="flex flex-col gap-5">
+      <div className="grid grid-cols-2 gap-2 [overflow-wrap:anywhere] lg:grid-cols-4">
         <MetricCard
           label={t('slash.inspector.status.cliStatus')}
           value={(
@@ -585,14 +522,14 @@ function StatusTab({
         />
         <MetricCard
           label={t('slash.inspector.status.mcpConnections')}
-          value={(
+          value={mcpServers ? (
             <span>
               <span className="text-[var(--color-success)]">{formatNumber(connectedMcp)}</span>
               <span className="mx-2 font-normal text-[var(--color-text-tertiary)]">/</span>
               <span className="text-[var(--color-error)]">{formatNumber(failedMcp)}</span>
             </span>
-          )}
-          detail={(
+          ) : t('slash.inspector.status.unknown')}
+          detail={mcpServers && (
             <span>
               <span>{t('slash.inspector.status.connected')}</span>
               <span className="mx-1.5" aria-hidden="true">·</span>
@@ -603,7 +540,7 @@ function StatusTab({
         <MetricCard label={t('slash.inspector.status.registeredTools')} value={`${formatNumber(tools.length)} / ${formatNumber(slashCommandCount)} ${t('slash.inspector.status.commands')}`} />
       </div>
       <section>
-        <InspectorSectionTitle>{t('slash.inspector.status.sessionMetadata')}</InspectorSectionTitle>
+        <InspectorSectionTitle action={action}>{t('slash.inspector.status.sessionMetadata')}</InspectorSectionTitle>
         <KeyValueRows
           rows={[
             [t('slash.inspector.status.version'), data.status.version ?? t('slash.inspector.status.unknown')],
@@ -615,35 +552,27 @@ function StatusTab({
           ]}
         />
       </section>
-      {mcpServers.length > 0 && (
-        <section>
-          <InspectorSectionTitle
-            action={(
-              <Button
-                variant="ghost"
-                size="sm"
-                icon={<RefreshCw size={12} strokeWidth={2} aria-hidden="true" />}
-              >
-                {t('slash.inspector.status.refresh')}
-              </Button>
-            )}
-          >
+    </div>
+  )
+}
+
+function StatusTab({ data, commands, mcpFirst, onRefresh, t }: {
+  data: SessionInspectionResponse
+  commands?: SlashCommandOption[]
+  mcpFirst: boolean
+  onRefresh: () => void
+  t: Translate
+}) {
+  const mcpServers = data.status.mcpServers
+  return (
+    <div className="flex flex-col gap-5">
+      <SessionStatusSummary data={data} commandCount={commands?.length} />
+      {(mcpFirst || (data.active && mcpServers?.length !== 0)) && (
+        <section className={mcpFirst ? 'order-first' : undefined}>
+          <InspectorSectionTitle action={<SessionMcpRefresh onRefresh={onRefresh} />}>
             {t('slash.inspector.status.mcpServers')}
           </InspectorSectionTitle>
-          <div className="grid gap-2 lg:grid-cols-2">
-            {mcpServers.map((server) => (
-              <div
-                key={`${server.name}:${server.status}`}
-                className="flex min-h-10 items-center justify-between gap-3 rounded-[var(--radius-md)] border border-[var(--color-border)] px-3 py-2"
-              >
-                <div className="flex min-w-0 items-center gap-2.5">
-                  <McpServerIcon status={server.status} />
-                  <span className="min-w-0 truncate text-[13px] text-[var(--color-text-primary)]">{server.name}</span>
-                </div>
-                <InspectorStatusBadge status={server.status} t={t} />
-              </div>
-            ))}
-          </div>
+          {data.active && <SessionMcpStatus servers={mcpServers} />}
         </section>
       )}
     </div>
@@ -666,17 +595,19 @@ function SessionInspectorShell({
   t: Translate
 }) {
   const [roomRef, roomAbove] = useRoomAbove<HTMLDivElement>()
+  const phone = !!getPhoneWorkspace()
   return (
     <div
       ref={roomRef}
       style={{ maxHeight: roomAbove }}
       className="absolute bottom-full left-0 right-0 z-[var(--z-dropdown)] mb-2 flex flex-col overflow-hidden rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] text-[var(--color-text-primary)] shadow-[var(--shadow-dropdown)]"
     >
-      <div className="grid min-h-12 grid-cols-[1fr_auto_1fr] items-center gap-3 border-b border-[var(--color-border)] px-4 py-2">
-        <div className="truncate text-sm font-semibold text-[var(--color-text-primary)]">{t('slash.inspector.title')}</div>
+      <div className={`grid min-h-12 items-center border-b border-[var(--color-border)] ${phone ? 'grid-cols-[minmax(0,1fr)_auto] gap-1 px-2 py-1' : 'grid-cols-[1fr_auto_1fr] gap-3 px-4 py-2'}`}>
+        {!phone && <div className="truncate text-sm font-semibold text-[var(--color-text-primary)]">{t('slash.inspector.title')}</div>}
         <SegmentedControl
           as="tablist"
           size="sm"
+          className={phone ? 'min-h-12 [&>button]:min-h-11 [&>button]:min-w-11' : undefined}
           label={t('slash.inspector.title')}
           items={tabs.map((tab) => ({ value: tab.id, label: tab.label }))}
           value={selectedTab}
@@ -686,7 +617,7 @@ function SessionInspectorShell({
           <IconButton
             icon={<X size={16} strokeWidth={1.75} aria-hidden="true" />}
             label={t('slash.inspector.close')}
-            size="sm"
+            size={phone ? '2xl' : 'sm'}
             tone="muted"
             onClick={onClose}
           />
@@ -695,6 +626,16 @@ function SessionInspectorShell({
       <div className="min-h-0 max-h-[min(540px,58vh)] overflow-y-auto p-4">{children}</div>
     </div>
   )
+}
+
+// A retained phone panel can outlive its active tab or session.
+function subscribeInspectionTarget(onChange: () => void) {
+  const unsubscribeTabs = useTabStore.subscribe(onChange)
+  const unsubscribeSessions = useSessionStore.subscribe(onChange)
+  return () => {
+    unsubscribeTabs()
+    unsubscribeSessions()
+  }
 }
 
 function SessionInspectorPanel({
@@ -710,22 +651,16 @@ function SessionInspectorPanel({
 }) {
   const t = useTranslation()
   const [selectedTab, setSelectedTab] = useState<SessionInspectorTab>(() => sessionInspectorInitialTab(command))
-  const [tabResults, setTabResults] = useState<Partial<Record<SessionInspectorTab, SessionInspectorTabResult>>>({})
-  const result = tabResults[selectedTab]
-
-  useEffect(() => {
-    if (!sessionId || result) return
-    const controller = new AbortController()
-    const finish = (result: SessionInspectorTabResult) => {
-      if (controller.signal.aborted) return
-      setTabResults((current) => ({ ...current, [selectedTab]: result }))
+  const workspace = getPhoneWorkspace()
+  const unavailable = useSyncExternalStore(subscribeInspectionTarget, (): TranslationKey | undefined => {
+    if (command !== 'mcp') return
+    if (!workspace) return 'workspace.loadError'
+    if (useSessionStore.getState().sessions.some(item => item.id === sessionId && item.archived)) {
+      return 'slash.inspector.error.noActiveSession'
     }
-    sessionsApi.getInspection(sessionId, { ...inspectionOptionsByTab[selectedTab], signal: controller.signal })
-      .then((response) => finish({ data: assertSessionInspectionResponse(response, t) }))
-      .catch((err) => finish({ error: err instanceof Error ? err.message : String(err) }))
-    return () => controller.abort()
-  }, [result, selectedTab, sessionId, t])
-
+    return phoneSessionCommandError('mcp', workspace, { sessionId })
+  })
+  const { result, tabResults, refresh } = useSessionInspection(unavailable ? undefined : sessionId, selectedTab)
   const data = result?.data
   const error = !sessionId ? t('slash.inspector.error.noActiveSession') : result?.error
   const contextData = tabResults.context?.data
@@ -740,7 +675,9 @@ function SessionInspectorPanel({
 
   return (
     <SessionInspectorShell selectedTab={selectedTab} tabs={tabs} onSelectTab={setSelectedTab} onClose={onClose} t={t}>
-      {sessionId && selectedTab === 'context' ? (
+      {unavailable ? (
+        <ErrorState title={t(unavailable)} />
+      ) : sessionId && selectedTab === 'context' ? (
         <ContextTab
           context={context}
           error={error ?? data?.errors?.context}
@@ -748,13 +685,18 @@ function SessionInspectorPanel({
           t={t}
         />
       ) : error ? (
-        <ErrorState title={error} />
+        <ErrorState
+          title={error}
+          onRetry={sessionId ? refresh : undefined}
+          retryLabel={t('common.retry')}
+          className={workspace ? '[&_button]:min-h-11' : undefined}
+        />
       ) : !data ? (
         <LoadingState label={t('slash.inspector.loading')} />
       ) : selectedTab === 'usage' ? (
         <UsageTab usage={data.usage} context={context} error={data.errors?.usage} t={t} />
       ) : (
-        <StatusTab data={data} commands={commands} t={t} />
+        <StatusTab data={data} commands={commands} mcpFirst={command === 'mcp'} onRefresh={refresh} t={t} />
       )}
     </SessionInspectorShell>
   )
@@ -1025,7 +967,9 @@ function HelpPanel({
 }
 
 export function LocalSlashCommandPanel({ command, sessionId, cwd, commands, onClose }: Props) {
-  if (command === 'mcp') return <McpPanel cwd={cwd} onClose={onClose} />
+  if (command === 'mcp' && !getPhoneWorkspace() && !isPhoneWorkspaceMode()) {
+    return <McpPanel cwd={cwd} onClose={onClose} />
+  }
   if (command === 'skills') return <SkillsPanel cwd={cwd} onClose={onClose} />
   if (command === 'save-workflow') {
     return (
@@ -1037,7 +981,7 @@ export function LocalSlashCommandPanel({ command, sessionId, cwd, commands, onCl
       />
     )
   }
-  if (command === 'status' || command === 'cost' || command === 'context') {
+  if (command === 'mcp' || command === 'status' || command === 'cost' || command === 'context') {
     return (
       <SessionInspectorPanel
         key={`${command}:${sessionId ?? ''}`}

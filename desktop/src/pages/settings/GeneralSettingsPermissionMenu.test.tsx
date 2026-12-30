@@ -1,6 +1,6 @@
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import '@testing-library/jest-dom'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { useOpenTargetStore } from '@/stores/openTargetStore'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { GeneralSettings } from './GeneralSettings'
@@ -18,6 +18,7 @@ describe('General settings default permission menu', () => {
 
   afterEach(() => {
     cleanup()
+    vi.restoreAllMocks()
     useSettingsStore.setState(useSettingsStore.getInitialState(), true)
     useOpenTargetStore.setState(useOpenTargetStore.getInitialState(), true)
   })
@@ -25,14 +26,18 @@ describe('General settings default permission menu', () => {
   // The trigger sits at the end of a settings row, against the right edge of
   // the scrolling content column. A menu growing rightwards from the trigger's
   // left edge ran past the window and was clipped (#1474).
-  it('opens the menu leftwards from the trigger at the end of the row', () => {
-    render(<GeneralSettings />)
+  it('opens the menu leftwards from the trigger at the end of the row', async () => {
+    await act(async () => { render(<GeneralSettings />) })
 
-    fireEvent.click(screen.getByRole('button', { name: '询问权限' }))
+    const trigger = screen.getByRole('button', { name: '询问权限' })
+    const rect = new DOMRect(window.innerWidth - 180, 100, 100, 32)
+    vi.spyOn(trigger, 'getBoundingClientRect').mockReturnValue(rect)
+    fireEvent.click(trigger)
 
     const menu = screen.getByRole('menu')
     expect(within(menu).getByRole('menuitem', { name: /询问权限/ })).toBeInTheDocument()
-    expect(menu).toHaveClass('right-0')
-    expect(menu).not.toHaveClass('left-0')
+    const left = Number.parseFloat(menu.style.left)
+    expect(left).toBeLessThan(rect.left)
+    expect(left + Number.parseFloat(menu.style.width)).toBe(rect.right)
   })
 })

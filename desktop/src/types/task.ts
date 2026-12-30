@@ -17,6 +17,10 @@ type TaskOptions = {
 
 export type CronTask = TaskOptions & {
   id: string
+  /** Host projections on snapshots, never part of an edit. */
+  readonly cronRunsOnce?: true
+  readonly scheduleAnchorAt?: number
+  readonly deferredReason?: 'session_busy'
   reviewState?: TaskReviewState
   name: string
   description?: string

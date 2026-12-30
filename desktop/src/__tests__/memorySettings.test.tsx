@@ -195,6 +195,30 @@ describe('MemorySettings', () => {
       })))
     }
 
+    it('keeps the scoped memory directory folded under the selected project name on phones', async () => {
+      render(<MemorySettings />)
+      await screen.findByTestId('markdown-preview')
+      const directory = screen.getByText(project('demo').memoryDir)
+      expect(directory).not.toBeVisible()
+      const summary = screen.getByText('demo', { selector: 'summary' })
+      expect(summary).toHaveClass('min-h-11', 'truncate')
+      fireEvent.click(summary)
+      expect(directory).toBeVisible()
+      expect(directory).toHaveClass('select-text', '[overflow-wrap:anywhere]')
+      fireEvent.click(summary)
+      expect(directory).not.toBeVisible()
+      expect(memoryApiMock.readFile).toHaveBeenCalledTimes(1)
+
+      fireEvent.click(summary)
+      fireEvent.click(screen.getByRole('button', { name: 'Toggle workspace/other' }))
+      await waitFor(() => expect(screen.getByTestId('markdown-preview')).toHaveTextContent(projectId('other')))
+      expect(directory).not.toBeInTheDocument()
+      const next = screen.getByText(project('other').memoryDir)
+      expect(next).not.toBeVisible()
+      fireEvent.click(screen.getByText('other', { selector: 'summary' }))
+      expect(next).toBeVisible()
+    })
+
     it('gives tree, search and edit controls touch targets with space for long paths and a short viewport', async () => {
       const memoryDir = `/workspace/${'directory'.repeat(18)}/memory`
       const title = `${'preferences'.repeat(8)}.md`
@@ -207,6 +231,7 @@ describe('MemorySettings', () => {
       const edit = await screen.findByRole('button', { name: 'Edit' })
       const search = screen.getByRole('searchbox')
       expect(search).toHaveClass('h-11')
+      expect(search.closest('aside')).toHaveClass('max-h-[clamp(12rem,38dvh,18rem)]')
       fireEvent.change(search, { target: { value: 'notes' } })
       const clear = screen.getByRole('button', { name: 'Clear search' })
       expect(clear.closest('[class*="button]:min-h-11"]')).not.toBeNull()
@@ -306,6 +331,38 @@ describe('MemorySettings', () => {
       answerDiscard('Discard')
       expect(await screen.findByTestId('markdown-preview')).toHaveTextContent(projectId('other'))
       expect(memoryApiMock.readFile).toHaveBeenCalledTimes(2)
+    })
+
+    it('retires a pending discard when the active workspace changes under a draft', async () => {
+      render(<MemorySettings />)
+      const editor = await editDraft()
+      fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+      const dialog = discardDialog()
+      changeProject('other')
+      await waitFor(() => expect(useMemoryStore.getState().isLoadingProjects).toBe(false))
+      expect(dialog).not.toBeInTheDocument()
+      expect(editor).toHaveValue('keep my draft')
+      expect(memoryApiMock.readFile).toHaveBeenCalledTimes(1)
+      expect(useMemoryStore.getState().selectedProjectId).toBe(projectId('demo'))
+    })
+
+    it('ignores a confirmed refresh lookup that finishes after switching away and back', async () => {
+      render(<MemorySettings />)
+      const editor = await editDraft()
+      let finishLookup!: () => void
+      memoryApiMock.listProjects.mockReturnValueOnce(new Promise(resolve => {
+        finishLookup = () => resolve({ projects: [project('demo', '/workspace/demo')] })
+      }))
+      fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+      answerDiscard('Discard')
+      expect(useMemoryStore.getState().isLoadingProjects).toBe(true)
+      changeProject('other')
+      await waitFor(() => expect(useMemoryStore.getState().isLoadingProjects).toBe(false))
+      changeProject('demo')
+      await waitFor(() => expect(useMemoryStore.getState().isLoadingProjects).toBe(false))
+      await act(async () => finishLookup())
+      expect(memoryApiMock.readFile).toHaveBeenCalledTimes(1)
+      expect(editor).toHaveValue('keep my draft')
     })
 
     it('guards chat links, file reloads and edits made after the discard dialog opened', async () => {
@@ -412,6 +469,7 @@ describe('MemorySettings', () => {
     render(<MemorySettings />)
     expect(await screen.findByTestId('markdown-preview')).toHaveTextContent('Project Memory')
     expect(memoryApiMock.readFile).toHaveBeenCalledWith(id, 'MEMORY.md')
+    expect(screen.getByTitle('/tmp/claude/projects/' + id + '/memory')).toBeVisible()
   })
 
   it('opens memory files in preview mode, edits on demand, and returns to preview after save', async () => {

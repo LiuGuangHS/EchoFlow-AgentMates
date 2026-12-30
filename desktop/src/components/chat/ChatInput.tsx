@@ -5,13 +5,14 @@ import { useSideChatStore } from '@/stores/sideChatStore'
 import { openSideChat } from '@/lib/workspace/openSideChat'
 import { parseSideQuestionCommand } from './composerUtils'
 import { getSessionReferences } from '@/lib/composerMentions'
+import { isInlineImageAttachment } from '../../../../src/shared/attachmentReferences'
 import { supportsClaudeXHigh } from '../../../../src/shared/runtimeModes'
 import { hasWorkflowKeyword } from '../../../../src/utils/workflows/keyword'
 import { expandCapabilityPills, withSessionMentions } from './userMessageEdit'
 import { isComposerReferenceVisible, isComposerSlashCommandVisible } from '@/lib/composerCapabilityVisibility'
 import { useState, useRef, useEffect, useCallback, useMemo, useId } from 'react'
 import { useShallow } from 'zustand/react/shallow'
-import { ArrowUp, CircleAlert, CornerDownRight, Cpu, Feather, Gauge, Globe, Paperclip, Pencil, RotateCw, ShieldCheck, Square, Trash2 } from 'lucide-react'
+import { ArrowUp, CircleAlert, CornerDownRight, Cpu, Feather, Gauge, Globe, ListPlus, Paperclip, Pencil, RotateCw, ShieldCheck, Square, Trash2 } from 'lucide-react'
 import { basenameOf } from '@/lib/workspace/types'
 import { isReviewReference } from '@/lib/workspace/reviewNote'
 import { submitWorkspaceReferences } from '@/lib/workspace/reviewNoteDelivery'
@@ -35,6 +36,7 @@ import {
   type RepositoryLaunchDraftState,
 } from '../../stores/chatStore'
 import { SETTINGS_TAB_ID, useTabStore } from '../../stores/tabStore'
+import { trackComposerDraft } from '../../stores/hiddenSessionRelease'
 import { useUIStore } from '../../stores/uiStore'
 import { useSessionStore } from '../../stores/sessionStore'
 import { useSessionRuntimeStore } from '../../stores/sessionRuntimeStore'
@@ -53,7 +55,6 @@ import { agentsApi } from '../../api/agents'
 import { PermissionModeSelector, type PermissionModeSelectorHandle } from '../controls/PermissionModeSelector'
 import { PERMISSION_MODE_LABEL_KEYS, useResolvedPermissionMode } from '../controls/permissionModeState'
 import { ModelSelector, type ModelSelectorHandle } from '../controls/ModelSelector'
-import type { AttachmentRef } from '../../types/chat'
 import type { RuntimeSelection } from '../../types/runtime'
 import type { SlashCommandOption } from '../../types/slashCommand'
 import { CLAUDE_OFFICIAL_PROVIDER_ID } from '@/constants/openaiOfficialProvider'
@@ -92,6 +93,8 @@ import {
   isRefusedTeamMemberCommand,
   isTeamMemberSlashCommand,
   mergeSlashCommands,
+  PANEL_SLASH_COMMANDS,
+  phoneSessionCommandError,
   replaceSlashToken,
   resolveSlashUiAction,
 } from './composerUtils'
@@ -100,7 +103,12 @@ import { getPhoneWorkspace, watchPhoneFirstSend } from '../../lib/phoneWorkspace
 import { useElementWidth } from '../../hooks/useElementWidth'
 import { isDesktopRuntime } from '../../lib/desktopRuntime'
 import { checkUserMessageBudget, userMessageFrame } from '../../lib/userMessageBudget'
-import { getDataTransferFiles, type ComposerAttachment } from '../../lib/composerAttachments'
+import {
+  composerMessageAttachments,
+  getDataTransferFiles,
+  workspaceReferenceToAttachment,
+  type ComposerAttachment,
+} from '../../lib/composerAttachments'
 import { useComposerFiles } from './useComposerFileDrop'
 import { shouldSubmitOnEnter } from './sendShortcut'
 import { MentionComposer, type MentionComposerHandle } from './MentionComposer'
@@ -176,24 +184,6 @@ function canReplaceEmptySession(sessionId: string, session: PerSessionState | un
  */
 const TOOLBAR_LOCATION_MIN_WIDTH = 530
 
-function workspaceReferenceToAttachment(reference: WorkspaceChatReference): AttachmentPreview {
-  return {
-    id: reference.id,
-    name: reference.name,
-    referenceKind: reference.kind === 'chat-selection' ? 'chat-selection' : undefined,
-    type: 'file',
-    path: reference.kind === 'chat-selection' ? undefined : reference.path,
-    isDirectory: reference.isDirectory,
-    lineStart: reference.lineStart,
-    lineEnd: reference.lineEnd,
-    diffSide: reference.diffSide,
-    hunkId: reference.hunkId,
-    ...(isReviewReference(reference) && { review: { snapshot: reference.snapshot, version: reference.version } }),
-    note: reference.note,
-    quote: reference.quote,
-  }
-}
-
 function insertComposerText(value: string, start: number, end: number, { text: token, appendParagraph }: ComposerReferenceInsertion) {
   if (appendParagraph) {
     const next = value ? `${value}\n\n${token}` : token
@@ -234,12 +224,19 @@ function queuedEditorDraft(message: QueuedUserMessage) {
 
 export function ChatInput(props: ChatInputProps) {
   const activeTabId = useTabStore(state => props.sessionId ?? state.activeTabId)
+  // A retained browser tab may get the same ID from another host. Wait for
+  // its session before mounting a fresh editor to read that host's draft.
+  const sessionOwner = useChatStore(state => activeTabId && state.sessions[activeTabId] ? connectionSignal() : null)
+  const [editor, setEditor] = useState(() => ({ owner: connectionSignal(), revision: 0 }))
+  if (sessionOwner && sessionOwner !== editor.owner && !isDesktopRuntime() && !getPhoneWorkspace()) {
+    setEditor({ owner: sessionOwner, revision: editor.revision + 1 })
+  }
   // Only a returned phone draft needs its own team switch. Decide on entry
   // so clearing the draft on send doesn't remount the live editor.
   const retryKey = useMemo(() => {
     if (activeTabId && useChatStore.getState().sessions[activeTabId]?.composerDraft?.phoneFirstTurn) return activeTabId
   }, [activeTabId])
-  return <SessionComposer key={retryKey} {...props} sessionId={activeTabId ?? undefined} />
+  return <SessionComposer key={retryKey ?? editor.revision} {...props} sessionId={activeTabId ?? undefined} />
 }
 
 function SessionComposer({ variant = 'default', compact = false, sessionId, visible = true, onStarterExpertise }: ChatInputProps) {
@@ -338,11 +335,13 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
   const activeTabId = sessionId ?? null
   const { createSession, creationDialog } = useDraftSessionCreation(visible ? activeTabId : null)
   const workspace = getPhoneWorkspace()
-  // A phone host owns its WebView for its lifetime. Its last render and
-  // unmount can run after another host has already opened the same session ID.
-  const [phoneEditor] = useState(() => workspace && { workspace, signal: connectionSignal() })
-  const ownsEditor = useCallback(() => !phoneEditor ||
-    (!phoneEditor.signal.aborted && getPhoneWorkspace() === phoneEditor.workspace), [phoneEditor])
+  // A browser or phone editor can unmount after another host reuses its ID.
+  // Electron keeps its local editor when it rediscovers the sidecar.
+  const [editorHost] = useState(() => ({
+    workspace, signal: workspace || !isDesktopRuntime() ? connectionSignal() : undefined,
+  }))
+  const ownsEditor = useCallback(() => !editorHost.signal?.aborted &&
+    getPhoneWorkspace() === editorHost.workspace, [editorHost])
   currentChatRef.current = activeTabId
   const activeTabType = useTabStore((s) =>
     s.tabs.find((tab) => tab.sessionId === activeTabId)?.type,
@@ -483,7 +482,7 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
   const nativeReady = sessionState?.nativeAgent?.state === 'active' && isDesktopRuntime() &&
     sessionState.connectionState === 'connected' && !sessionState.awaitingReconnectSync
   const retryNativeSelection = sessionState?.nativeAgent?.state === 'failed' && !sessionState.nativeAgent.resume
-  const composerDisabled = isWorkspaceMissing || launchTransitioning || questionPending ||
+  const composerDisabled = !ownsEditor() || isWorkspaceMissing || launchTransitioning || questionPending ||
     engineState === 'pending' || engineState === 'resume' || (native && !nativeReady)
   const focusDraftEditor = useAttachmentEditorFocus(
     composerRef, composerContainerRef, !!activeTabId && visible && !composerDisabled, activeTabId,
@@ -512,12 +511,14 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
   const showLaunchControls = !workspace?.projectRoot && !boundEngine && !isMemberSession && !sideChat && messageCount === 0
   const {
     isDragActive, dragHandlers, fileInputRef, pickerKey, handleFileSelect,
-    openPicker, readFiles, invalidateFiles, onTextEdit,
+    openPicker, readFiles, invalidateFiles, onTextEdit, readingFiles, isReadingFiles,
   } = useComposerFiles({
     panelRef,
     owner: !visible || native || isMemberSession || sessionState?.isSwitchingProject ? null : activeTabId,
     project: launchWorkDir || activeSession?.workDir || undefined,
     disabled: !visible || native || isMemberSession || composerDisabled,
+    attachments,
+    onClose: () => setPlusMenuOpen(false),
     setAttachments: setComposerAttachments,
   })
   const replaceComposerInput = useCallback((text: string, pills: ComposerMention[]) => {
@@ -608,6 +609,23 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
   // second line on columns with hundreds of pixels to spare.
   const showLocationInToolbar = !useCompactControls && !isMemberSession
   const embedLaunchControlsInToolbar = showLocationInToolbar && showLaunchControls
+  const phonePanelError = useCallback((name: string) => {
+    if (!workspace) return
+    const panel = PANEL_SLASH_COMMANDS.find(command => command.name === name)
+    if (panel?.phone === 'standard-session') {
+      return phoneSessionCommandError(panel.name, workspace, { sessionId: activeTabId ?? undefined, cwd: referenceCwd })
+    }
+  }, [workspace, activeTabId, referenceCwd])
+  function openLocalPanel(command: LocalSlashCommandName) {
+    if (!ownsEditor()) return false
+    const message = phonePanelError(command)
+    if (message) {
+      useUIStore.getState().addToast({ type: 'info', message: t(message) })
+      return false
+    }
+    setLocalSlashPanel(command)
+    return true
+  }
   const pendingSlashUiAction = !isMemberSession && !boundEngine && input.trim().startsWith('/')
     ? resolveSlashUiAction(input.trim().slice(1), workspace)
     : null
@@ -618,7 +636,11 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
     !nativeExtras && !(native && isActive) &&
     (!showLaunchControls || launchReady || !!pendingSlashUiAction) &&
     hasDraft
-  const composerAttachments = useMemo(
+  // A wide phone workspace can report a fine pointer and still need touch controls.
+  const touchActions = isMobileComposer || !!workspace
+  const touchSubmit = touchActions && stopOffer === 'turn' && canSubmit && !retryingFirstTurn
+  const touchSubmitLabel = t(pendingSlashUiAction ? 'common.run' : 'chat.queueMessage')
+  const composerAttachments = useMemo<AttachmentPreview[]>(
     () => [
       ...attachments,
       ...workspaceReferences.map(workspaceReferenceToAttachment),
@@ -670,6 +692,12 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
     setAtCursorPos(-1)
     previousActiveTabIdRef.current = activeTabId
   }, [activeTabId, restoreReferences, invalidateFiles, ownsEditor, saveComposerDraft, setComposerAttachments, setComposerInput, workspace])
+
+  const connection = connectionSignal()
+  useEffect(() => {
+    if (!activeTabId || !ownsEditor()) return
+    return trackComposerDraft(activeTabId, () => ownsEditor() && Boolean(currentComposerDraft(activeTabId)))
+  }, [activeTabId, connection, currentComposerDraft, ownsEditor])
 
   // A refusal can arrive after the user has already started another draft.
   // The previous send is also available through the composer's Up history.
@@ -726,7 +754,7 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
   }, [activeTabId, deliveryState, saveComposerDraft, setComposerInput, setComposerAttachments])
 
   useEffect(() => {
-    if (!composerPrefill || !activeTabId) return
+    if (!composerPrefill || !activeTabId || !ownsEditor()) return
     if (useChatStore.getState().sessions[activeTabId]?.composerPrefill !== composerPrefill) return
     // Recovery may finish before this editor mounts with a newer saved draft.
     // Keep explicit replacements, same-text file refreshes and appends working.
@@ -807,6 +835,7 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
     clearWorkspaceReferences,
     composerPrefill,
     currentComposerDraft,
+    ownsEditor,
     input,
     teamRequested,
     attachments.length,
@@ -817,7 +846,7 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
   ])
 
   useEffect(() => {
-    if (!composerInsertion || !activeTabId || isMemberSession) return
+    if (!composerInsertion || !activeTabId || isMemberSession || !ownsEditor()) return
     if (useChatStore.getState().sessions[activeTabId]?.composerInsertion !== composerInsertion) return
 
     const currentInput = inputRef.current
@@ -845,6 +874,7 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
     addWorkspaceReference,
     clearComposerInsertion,
     composerInsertion,
+    ownsEditor,
     visible,
     isMemberSession,
     setComposerInput,
@@ -975,7 +1005,7 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
       return mergeSlashCommands(listed, getLocalizedFallbackCommands(t))
         .filter(command => isComposerSlashCommandVisible(command) && isTeamMemberSlashCommand(command.name))
     }
-    const commands = appendAgentSlashCommands(mergeSlashCommands(slashCommands, getLocalizedFallbackCommands(t)), agentSlashCommands)
+    const commands = appendAgentSlashCommands(mergeSlashCommands(slashCommands, getLocalizedFallbackCommands(t, !!workspace)), agentSlashCommands)
     const names = new Set(commands.map(command => command.name.toLowerCase()))
     for (const reference of composerReferences) {
       const name = reference.kind === 'plugin' ? reference.id : reference.name
@@ -988,9 +1018,9 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
       isComposerSlashCommandVisible(command) &&
       (!isLean || isLeanSlashCommand(command, listedSlashCommandNames)) &&
       (sideChatAvailable || command.name !== 'btw') &&
-      (!workspace || resolveSlashUiAction(command.name, workspace)?.type !== 'unavailable'),
+      (!workspace || (!phonePanelError(command.name) && resolveSlashUiAction(command.name, workspace)?.type !== 'unavailable')),
     )
-  }, [boundEngine, sessionState?.runtimeSnapshot?.commands, agentSlashCommands, slashCommands, listedSlashCommandNames, composerReferences, sideChatAvailable, isLean, isMemberSession, memberCliSessionId, memberSlashCommands, workspace, t])
+  }, [boundEngine, sessionState?.runtimeSnapshot?.commands, agentSlashCommands, slashCommands, listedSlashCommandNames, composerReferences, sideChatAvailable, isLean, isMemberSession, memberCliSessionId, memberSlashCommands, workspace, phonePanelError, t])
 
   const filteredCommandGroups = useMemo(() => {
     return groupSlashCommands(filterSlashCommands(allSlashCommands, slashFilter))
@@ -1279,7 +1309,7 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
   const handleSubmit = async (guideId?: string) => {
     // Belt and braces: the composer is disabled too, but every send path (Enter,
     // slash-Enter, programmatic) funnels through here.
-    if (composerDisabled || phoneRetryRef.current || !ownsEditor() || expertise.blocked || engineState === 'failed' ||
+    if (composerDisabled || phoneRetryRef.current || !ownsEditor() || isReadingFiles() || expertise.blocked || engineState === 'failed' ||
         memberExecutionChanged() || nativeExtras || (native && (isActive || guideId))) return
     if (workspace && (inputRef.current !== input || mentionsRef.current !== mentions || attachmentsRef.current !== attachments)) return
     if (sessionState?.composerExpertise?.ids.length && !turnExpertise) {
@@ -1350,7 +1380,7 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
     }
 
     if (pendingSlashUiAction?.type === 'panel') {
-      setLocalSlashPanel(pendingSlashUiAction.command as LocalSlashCommandName)
+      if (!openLocalPanel(pendingSlashUiAction.command)) return
       replaceComposerInput('', [])
       setSlashMenuOpen(false)
       setFileSearchOpen(false)
@@ -1402,8 +1432,8 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
     // Agent Team armed in the + menu: the model gets the team instruction, the
     // bubble keeps what the user typed.
     const sendAsTeam = agentTeamArmed && !isMemberSession
-    if (engineState === 'active' && !sessionState?.antigravity?.image && composerAttachments.some(item =>
-      item.type === 'image' || item.mimeType?.startsWith('image/') || /\.(?:png|jpe?g|webp|gif)$/i.test(item.name ?? ''))) {
+    const { payload, displayAttachments } = composerMessageAttachments(attachments, workspaceReferences)
+    if (engineState === 'active' && !sessionState?.antigravity?.image && payload.some(isInlineImageAttachment)) {
       useUIStore.getState().addToast({ type: 'info', message: t('settings.runtime.antigravity.imageUnsupported') })
       return
     }
@@ -1420,47 +1450,6 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
         ? t('chat.contextReferencesOnly', { count: workspaceReferences.length })
         : ''
     )
-    const uploadAttachmentPayload: AttachmentRef[] = attachments.map((attachment) => ({
-      type: attachment.type,
-      name: attachment.name,
-      path: attachment.path,
-      data: attachment.data,
-      mimeType: attachment.mimeType,
-      lineStart: attachment.lineStart,
-      lineEnd: attachment.lineEnd,
-      note: attachment.note,
-      quote: attachment.quote,
-    }))
-    const workspaceAttachmentPayload: AttachmentRef[] = workspaceReferences
-      .filter((reference) => reference.kind !== 'chat-selection')
-      .map((reference) => ({
-        type: 'file' as const,
-        name: reference.name,
-        path: reference.absolutePath ?? reference.path,
-        isDirectory: reference.isDirectory,
-        lineStart: reference.lineStart,
-        lineEnd: reference.lineEnd,
-        note: reference.note,
-        quote: reference.quote,
-      }))
-    const visibleAttachmentPayload: AttachmentRef[] = [
-      ...uploadAttachmentPayload,
-      ...workspaceReferences.map((reference): AttachmentRef => ({
-        type: 'file' as const,
-        name: reference.name,
-        referenceKind: reference.kind === 'chat-selection' ? 'chat-selection' : undefined,
-        path: reference.kind === 'chat-selection' ? undefined : reference.path,
-        isDirectory: reference.isDirectory,
-        lineStart: reference.lineStart,
-        lineEnd: reference.lineEnd,
-        diffSide: reference.diffSide,
-        hunkId: reference.hunkId,
-        note: reference.note,
-        quote: reference.quote,
-      })),
-    ]
-
-    const payload = [...uploadAttachmentPayload, ...workspaceAttachmentPayload]
     if (!isMemberSession && !checkUserMessageBudget(userMessageFrame(contentForModel, payload, sessionReferences, ultracode, turnExpertise))) return
 
     const submittedDraft = workspace?.getSessionDraft(activeTabId!)
@@ -1569,7 +1558,7 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
       ...(ultracode ? { ultracode: true } : {}),
       ...(turnExpertise && { expertise: turnExpertise }),
       displayContent,
-      displayAttachments: visibleAttachmentPayload,
+      displayAttachments,
     }
     if (native) {
       if (sendMessage(targetSessionId, text, undefined, { nativeDraft: input }) === false) return
@@ -1965,6 +1954,7 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
 
   const capabilityMenu = useCapabilityMenu({
     open: plusMenuOpen && !isMemberSession && !native,
+    sessionId: activeTabId,
     agentTeamDisabledReason,
     cwd: referenceCwd,
     references: composerReferences,
@@ -1980,12 +1970,9 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
         setComposerInput(replacement.value)
         focusAfterTool(replacement.cursorPos)
       },
-      onAttachment: (source) => {
-        setPlusMenuOpen(false)
-        void openPicker(source)
-      },
+      onAttachment: openPicker,
       onSlashTrigger: insertSlashCommand,
-      onSaveWorkflow: () => setLocalSlashPanel('save-workflow'),
+      onSaveWorkflow: () => openLocalPanel('save-workflow'),
       onReferencesChanged: () => setReferencesVersion(version => version + 1),
       onClose: () => setPlusMenuOpen(false),
     },
@@ -2062,6 +2049,20 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
               : t('teams.memberPlaceholder')
             : t(useCompactControls ? 'empty.placeholder' : 'chat.placeholder')
 
+  const stopButton = stopOffer && (
+    <Button
+      variant="primary"
+      size="base"
+      shape="circle"
+      onClick={stop}
+      disabled={!!sessionState?.pendingStop || (native && (!nativeReady || sessionState?.nativeStopPending))}
+      aria-label={t('common.stop')}
+      title={t('chat.stopTitle')}
+      className={`shrink-0 ${touchActions ? 'h-11 w-11' : ''}`}
+      icon={<Square data-icon="stop" size={touchActions ? 12 : 10} strokeWidth={2} fill="currentColor" aria-hidden="true" />}
+    />
+  )
+
   // On a phone a waiting request takes the composer's place (MessageList shows
   // a marker where the card was). Not for a member's page or a side chat:
   // neither hosts its list with `decisionsInComposer`, so the card stays there.
@@ -2076,7 +2077,7 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
         data-session-id={activeTabId}
         className="composer-fade bg-[var(--color-surface)] px-3 pb-[calc(env(safe-area-inset-bottom)+10px)] pt-1"
       >
-        <MobileApprovalDock sessionId={activeTabId} />
+        <MobileApprovalDock sessionId={activeTabId} stopButton={stopButton} />
       </div>
     )
   }
@@ -2228,7 +2229,7 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
             >
               {queuedUserMessages.map((message) => {
                 const isEditing = queuedEdit?.id === message.id
-                const canGuide = !message.delivery && (!message.paused || (!workspace && isActive))
+                const canGuide = !message.recoveredFromRewind && !message.delivery && (!message.paused || (!workspace && isActive))
                 const actionLabel = canGuide ? guideLabel : message.delivery ? t('chat.antigravity.retry') : t('common.send')
                 const expertiseLabel = message.expertise?.ids.map(id => t(`expertise.${id}`)).join(t('toolGroup.separator'))
                 const descriptionId = `${queuedListId}-${message.id}`
@@ -2334,8 +2335,13 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
                           variant="ghost"
                           size="sm"
                           disabled={composerDisabled || (canGuide && hasDraft && expertise.blocked) ||
-                            !sessionState || !canSendQueuedUserMessage(sessionState, message)}
-                          onClick={() => hasDraft && canGuide ? void handleSubmit(message.id) : sendQueuedUserMessage(activeTabId, message.id)}
+                            !sessionState || !canSendQueuedUserMessage(sessionState, message, listedSession)}
+                          loading={canGuide && readingFiles}
+                          onClick={() => {
+                            if (!ownsEditor() || (canGuide && isReadingFiles())) return
+                            if (hasDraft && canGuide) void handleSubmit(message.id)
+                            else sendQueuedUserMessage(activeTabId, message.id)
+                          }}
                           aria-label={actionLabel}
                           aria-describedby={descriptionId}
                           title={actionLabel}
@@ -2622,58 +2628,33 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
                 <DraftActionButton actions={draftActions} mobile={isMobileComposer} />
               )}
               {!native && <VoiceInputButton dictation={dictation} blocked={composerDisabled} mobile={isMobileComposer} />}
-              {stopOffer === 'background' ? (
-                // Stopping background work while the composer can still send:
-                // the same ink stop circle as a running turn, beside the send key.
+              {touchSubmit && (
                 <Button
-                  variant="primary"
+                  variant="accent"
+                  shape="circle"
+                  aria-label={touchSubmitLabel}
+                  loading={readingFiles}
+                  title={touchSubmitLabel}
+                  className="h-11 w-11 shrink-0"
+                  icon={pendingSlashUiAction ? <ArrowUp size={18} aria-hidden /> : <ListPlus size={18} aria-hidden />}
+                  onClick={() => void handleSubmit()}
+                />
+              )}
+              {stopButton}
+              {stopOffer !== 'turn' && (
+                <Button
+                  variant="accent"
                   size="base"
                   shape="circle"
-                  onClick={stop}
-                  aria-label={t('common.stop')}
-                  title={t('chat.stopTitle')}
-                  className={`shrink-0 ${isMobileComposer ? 'h-11 w-11' : ''}`}
-                  icon={<Square size={isMobileComposer ? 12 : 10} strokeWidth={2} fill="currentColor" aria-hidden="true" />}
+                  onClick={() => void handleSubmit()}
+                  disabled={!canSubmit}
+                  loading={readingFiles}
+                  aria-label={isMemberSession ? t('common.send') : t('common.run')}
+                  title={isMemberSession ? t('common.send') : t('common.run')}
+                  className={`shrink-0 ${touchActions ? 'h-11 w-11' : ''}`}
+                  icon={<ArrowUp data-icon="send" size={touchActions ? 18 : 16} strokeWidth={2} aria-hidden="true" />}
                 />
-              ) : null}
-              {/* Same component, shape and icon as EmptySession's send button.
-                  The two rendered mirror images of each other until it was
-                  spotted in a walkthrough — the arrow led here and trailed
-                  there, on what is the same button to the user.
-
-                  A round icon-only target rather than a labelled pill: the
-                  label said "run" while every other composer control on the row
-                  is already icon-only, and the width it cost was the widest
-                  fixed block in a toolbar that has to fit a model picker and a
-                  location chip. The arrow points *up* — into the transcript the
-                  message is being sent to — which is also what makes it read as
-                  send without a word next to it. Dropping the label is why the
-                  name now lives only in `aria-label`, on both breakpoints.
-
-                  Terracotta (`accent`) is the send key's alone; mid-turn the
-                  same circle turns ink (`primary`) with a filled square, so a
-                  running turn does not read as an error. */}
-              <Button
-                variant={stopOffer === 'turn' ? 'primary' : 'accent'}
-                size="base"
-                shape="circle"
-                onClick={stopOffer === 'turn' ? stop : () => void handleSubmit()}
-                disabled={stopOffer === 'turn' ? native && (!nativeReady || sessionState?.nativeStopPending) : !canSubmit}
-                aria-label={stopOffer === 'turn' ? t('common.stop') : isMemberSession ? t('common.send') : t('common.run')}
-                title={
-                  stopOffer === 'turn'
-                    ? t('chat.stopTitle')
-                    : isMemberSession
-                      ? t('common.send')
-                      : t('common.run')
-                }
-                // 44px on touch is the platform minimum for a primary target;
-                // the desktop circle stays at the size's own 32px.
-                className={`shrink-0 ${isMobileComposer ? 'h-11 w-11' : ''}`}
-                icon={stopOffer === 'turn'
-                  ? <Square data-icon="stop" size={isMobileComposer ? 12 : 10} strokeWidth={2} fill="currentColor" aria-hidden="true" />
-                  : <ArrowUp data-icon="send" size={isMobileComposer ? 18 : 16} strokeWidth={2} aria-hidden="true" />}
-              />
+              )}
             </div>
           </div>
 

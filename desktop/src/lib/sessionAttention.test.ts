@@ -1,7 +1,12 @@
-import { describe, expect, it } from 'vitest'
+import { act, cleanup, renderHook } from '@testing-library/react'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { TeamPlanRecord } from '../../../src/shared/teamPlan'
 import { createDefaultSessionState, type PendingPermission, type PerSessionState } from '../stores/chatStore'
+import { useSessionStore } from '../stores/sessionStore'
+import { useTeamPlanStore } from '../stores/teamPlanStore'
 import type { ChatState } from '../types/chat'
-import { collectAttentionIds, nextAttentionSessionId, sessionNeedsAttention } from './sessionAttention'
+import * as phone from './phoneWorkspace'
+import { collectAttentionIds, nextAttentionSessionId, pairedComputerUseRequests, sessionNeedsAttention, useTeamReviewIds } from './sessionAttention'
 
 const CHAT_STATES: ChatState[] = [
   'idle',
@@ -24,7 +29,7 @@ function session(overrides: Partial<PerSessionState> = {}): PerSessionState {
 // mirror and every outstanding one in `pendingPermissions`.
 function waiting(...requests: PendingPermission[]): Partial<PerSessionState> {
   return {
-    pendingPermission: requests.at(-1) ?? null,
+    pendingPermission: requests[requests.length - 1] ?? null,
     pendingPermissions: Object.fromEntries(requests.map((request) => [request.requestId, request])),
   }
 }
@@ -61,15 +66,109 @@ describe('sessionNeedsAttention', () => {
     expect(sessionNeedsAttention(session(waiting(perm('r1', toolName))))).toBe(true)
   })
 
-  it('does not count a Computer Use request, which has no card to answer', () => {
+  it('does not count a Computer Use request outside the paired workspace', () => {
     expect(sessionNeedsAttention(session({
       pendingComputerUsePermission: { requestId: 'cu-1', request: {} as never },
       pendingComputerUsePermissions: { 'cu-1': { requestId: 'cu-1', request: {} as never } },
     }))).toBe(false)
   })
 
+  it('marks legacy and current Computer Use requests only on a connected paired computer', () => {
+    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    const host = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    const request = {
+      requestId: 'cu', submitting: true,
+      request: { requestId: 'cu', reason: 'Test', apps: [], requestedFlags: {}, screenshotFiltering: 'native' as const },
+    }
+    const sessions = {
+      mirror: session({ pendingComputerUsePermission: request }),
+      plural: session({ pendingComputerUsePermissions: { cu: request } }),
+      tool: session(waiting(perm('cu'))),
+    }
+    try {
+      expect(collectAttentionIds(sessions)).toEqual(['tool'])
+      workspace.connected = true
+      workspace.projectRoot = '/phone'
+      expect(collectAttentionIds(sessions)).toEqual(['tool'])
+      workspace.projectRoot = undefined
+      expect(collectAttentionIds(sessions)).toEqual(['mirror', 'plural', 'tool'])
+      workspace.remote = true
+      expect(collectAttentionIds(sessions)).toEqual(['mirror', 'plural', 'tool'])
+      const current = { ...request, submitting: false }
+      const requests = pairedComputerUseRequests(session({
+        pendingComputerUsePermission: request,
+        pendingComputerUsePermissions: { cu: current },
+      }))
+      expect(requests).toHaveLength(1)
+      // The decision dock checks the live record's identity before it replies.
+      expect(requests[0]).toBe(current)
+      workspace.connected = false
+      expect(collectAttentionIds(sessions)).toEqual(['tool'])
+    } finally {
+      host.mockRestore()
+    }
+  })
+
   it('stays dark for a session the store does not know', () => {
     expect(sessionNeedsAttention(undefined)).toBe(false)
+  })
+})
+
+describe('useTeamReviewIds', () => {
+  const review = { sessionId: 'lead', planId: 'p', incarnationId: 'i', revision: 2 }
+  const plan: TeamPlanRecord = {
+    ...review, schemaVersion: 1, state: 'running', teamName: 'team', workDir: '/fixture',
+    leaderRuntime: { providerId: 'fixture', modelId: 'leader' },
+    members: [], tasks: [], createdAt: 1, updatedAt: 2,
+  }
+
+  function showPlan(current: TeamPlanRecord | null) {
+    useTeamPlanStore.setState({ bySession: {
+      lead: { plan: current, loading: false, busy: false, error: null, conflict: false },
+    } })
+  }
+
+  afterEach(() => {
+    cleanup()
+    useSessionStore.setState({ teamReviews: [] })
+    useTeamPlanStore.setState({ bySession: {} })
+  })
+
+  it('retires a late sidebar review only after the matching plan is resolved at that revision or newer', () => {
+    useSessionStore.setState({ teamReviews: [review] })
+    const { result } = renderHook(() => useTeamReviewIds())
+    expect([...result.current]).toEqual(['lead'])
+    act(() => showPlan(plan))
+    expect(result.current.size).toBe(0)
+    act(() => showPlan({ ...plan, revision: 3 }))
+    act(() => useSessionStore.setState({ teamReviews: [{ ...review }] }))
+    expect(result.current.size).toBe(0)
+    act(() => useSessionStore.setState({ teamReviews: [{ ...review, revision: 4 }] }))
+    expect([...result.current]).toEqual(['lead'])
+    act(() => useSessionStore.setState({ teamReviews: [] }))
+    expect(result.current.size).toBe(0)
+  })
+
+  it('keeps a sidebar review when the plan is null or the session entry is missing', () => {
+    useSessionStore.setState({ teamReviews: [review] })
+    showPlan(plan)
+    const { result } = renderHook(() => useTeamReviewIds())
+    expect(result.current.size).toBe(0)
+    act(() => showPlan(null))
+    expect([...result.current]).toEqual(['lead'])
+    act(() => showPlan(plan))
+    expect(result.current.size).toBe(0)
+    act(() => useTeamPlanStore.setState({ bySession: {} }))
+    expect([...result.current]).toEqual(['lead'])
+  })
+
+  it.each([
+    { sessionId: 'other' }, { planId: 'other' }, { incarnationId: 'other' }, { state: 'review_pending' },
+  ] as const)('keeps the review for a different or pending card %o', override => {
+    useSessionStore.setState({ teamReviews: [review] })
+    showPlan({ ...plan, revision: 3, ...override })
+    const { result } = renderHook(() => useTeamReviewIds())
+    expect([...result.current]).toEqual(['lead'])
   })
 })
 

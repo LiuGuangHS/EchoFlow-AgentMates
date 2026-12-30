@@ -409,23 +409,23 @@ describe('Settings > General tab', () => {
     return () => useSessionStore.setState({ fetchSessions })
   })
 
-  it('shows WebFetch preflight toggle enabled by default', () => {
+  it('shows WebFetch preflight toggle enabled by default', async () => {
     render(<Settings />)
 
-    fireEvent.click(screen.getByText('General'))
+    await act(async () => { fireEvent.click(screen.getByText('General')) })
 
     const toggle = screen.getByLabelText('Skip WebFetch domain preflight')
     expect(toggle).toBeChecked()
   })
 
-  it('keeps the selected settings tab when returning to Settings', () => {
+  it('keeps the selected settings tab when returning to Settings', async () => {
     const { unmount } = render(<Settings />)
 
-    fireEvent.click(screen.getByText('General'))
+    await act(async () => { fireEvent.click(screen.getByText('General')) })
     expect(screen.getByLabelText('Skip WebFetch domain preflight')).toBeInTheDocument()
 
     unmount()
-    render(<Settings />)
+    await act(async () => { render(<Settings />) })
 
     expect(screen.getByLabelText('Skip WebFetch domain preflight')).toBeInTheDocument()
   })
@@ -454,9 +454,9 @@ describe('Settings > General tab', () => {
     expect(useSettingsStore.getState().setTheme).toHaveBeenCalledWith('ink-blue')
   })
 
-  it('gives the settings rail the handoff width and a rounded selected item', () => {
+  it('gives the settings rail the handoff width and a rounded selected item', async () => {
     useUIStore.setState({ activeSettingsTab: 'general', pendingSettingsTab: null })
-    render(<Settings />)
+    await act(async () => { render(<Settings />) })
 
     const activeItem = screen.getByRole('button', { name: 'General' })
     // Selection is a rounded ground inside the rail, not a full-bleed band:
@@ -477,9 +477,9 @@ describe('Settings > General tab', () => {
     expect((diagnostics.compareDocumentPosition(about) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0).toBe(true)
   })
 
-  it('titles each pane with its rail label', () => {
+  it('titles each pane with its rail label', async () => {
     useUIStore.setState({ activeSettingsTab: 'general', pendingSettingsTab: null })
-    render(<Settings />)
+    await act(async () => { render(<Settings />) })
 
     expect(screen.getByRole('heading', { level: 2, name: 'General' })).toBeInTheDocument()
   })
@@ -630,10 +630,10 @@ describe('Settings > General tab', () => {
     }
   })
 
-  it('groups General settings into topic sections in a stable order', () => {
+  it('groups General settings into topic sections in a stable order', async () => {
     render(<Settings />)
 
-    fireEvent.click(screen.getByText('General'))
+    await act(async () => { fireEvent.click(screen.getByText('General')) })
 
     // The stand-alone toggles are grouped by topic: what the app looks like
     // first, then what a new session starts from, then plumbing and data.
@@ -749,10 +749,10 @@ describe('Settings > General tab', () => {
     }))
   })
 
-  it('validates typed provider network timeout and supports precise step controls', () => {
+  it('validates typed provider network timeout and supports precise step controls', async () => {
     render(<Settings />)
 
-    fireEvent.click(screen.getByText('General'))
+    await act(async () => { fireEvent.click(screen.getByText('General')) })
     const timeoutInput = screen.getByLabelText('AI request timeout')
     const networkSection = screen.getByRole('heading', { name: 'Network' }).closest('section')!
     const saveButton = within(networkSection).getByRole('button', { name: 'Save' })
@@ -1032,11 +1032,11 @@ describe('Settings > General tab', () => {
     }
   })
 
-  it('hides the retention controls on a touch-H5 phone browser', () => {
+  it('hides the retention controls on a touch-H5 phone browser', async () => {
     document.documentElement.setAttribute('data-touch-h5', 'true')
     try {
       render(<Settings />)
-      fireEvent.click(screen.getByText('General'))
+      await act(async () => { fireEvent.click(screen.getByText('General')) })
 
       expect(
         screen.queryByRole('heading', { name: 'Session History' }),
@@ -1208,13 +1208,13 @@ describe('Settings > General tab', () => {
     expect(screen.getByRole('button', { name: 'Trace' })).toBeInTheDocument()
   })
 
-  it('lets the user disable WebFetch preflight skipping', () => {
+  it('lets the user disable WebFetch preflight skipping', async () => {
     render(<Settings />)
 
-    fireEvent.click(screen.getByText('General'))
+    await act(async () => { fireEvent.click(screen.getByText('General')) })
 
     const toggle = screen.getByLabelText('Skip WebFetch domain preflight')
-    fireEvent.click(toggle)
+    await act(async () => { fireEvent.click(toggle) })
 
     expect(useSettingsStore.getState().setSkipWebFetchPreflight).toHaveBeenCalledWith(false)
   })
@@ -1402,7 +1402,7 @@ describe('Settings > General tab', () => {
   it('keeps Auto-dream disabled by default and confirms before enabling it', async () => {
     render(<Settings />)
 
-    fireEvent.click(screen.getByText('General'))
+    await act(async () => { fireEvent.click(screen.getByText('General')) })
 
     const toggle = screen.getByLabelText('Enable Auto-dream')
     expect(toggle).not.toBeChecked()
@@ -1410,7 +1410,7 @@ describe('Settings > General tab', () => {
 
     expect(useSettingsStore.getState().setAutoDreamEnabled).not.toHaveBeenCalled()
     const dialog = screen.getByRole('dialog', { name: 'Enable Auto-dream?' })
-    expect(within(dialog).getByText(/Keep the desktop app running/i)).toBeInTheDocument()
+    expect(within(dialog).getByText(/Keep the app running so memory consolidation can start after eligible sessions finish/i)).toBeInTheDocument()
     expect(within(dialog).getByText(/uses additional model tokens/i)).toBeInTheDocument()
 
     await act(async () => {
@@ -2384,10 +2384,35 @@ describe('Settings > General tab', () => {
     expect(within(section).getByText(/10\.255\.255\.254/)).toBeInTheDocument()
   })
 
-  it('saves WebSearch fallback provider settings', () => {
+  it('clears the previous host search keys and locks General network fields while loading', async () => {
+    useSettingsStore.setState({ webSearch: { mode: 'tavily', tavilyApiKey: 'old-fixture' } })
+    render(<Settings />)
+    await act(async () => { fireEvent.click(screen.getByText('General')) })
+    fireEvent.change(screen.getByLabelText('Tavily API key'), { target: { value: 'old-draft' } })
+    await act(async () => endConnection())
+    const key = screen.getByLabelText('Tavily API key')
+    expect(key).toHaveValue('')
+    expect(key).toBeDisabled()
+    expect(screen.getByRole('radio', { name: 'DeepSeek' })).toBeDisabled()
+    expect(screen.getByLabelText('Skip WebFetch domain preflight')).toBeDisabled()
+    expect(screen.getByLabelText('AI request timeout')).toBeDisabled()
+    const save = within(key.closest('section')!).getByRole('button', { name: 'Save' })
+    expect(save).toBeDisabled()
+    act(() => useSettingsStore.setState({
+      networkPending: false,
+      webSearch: { mode: 'brave', braveApiKey: 'current-fixture' },
+    }))
+    expect(key).toBeEnabled()
+    expect(key).toHaveValue('')
+    expect(screen.getByLabelText('Brave Search API key')).toHaveValue('current-fixture')
+    expect(save).toBeDisabled()
+    expect(useSettingsStore.getState().setWebSearch).not.toHaveBeenCalled()
+  })
+
+  it('saves WebSearch fallback provider settings', async () => {
     render(<Settings />)
 
-    fireEvent.click(screen.getByText('General'))
+    await act(async () => { fireEvent.click(screen.getByText('General')) })
 
     fireEvent.click(screen.getByRole('radio', { name: 'Tavily' }))
     fireEvent.change(screen.getByLabelText('Tavily API key'), {
@@ -2395,7 +2420,7 @@ describe('Settings > General tab', () => {
     })
     const webSearchSection = screen.getByRole('heading', { name: 'WebSearch' })
       .closest('section') as HTMLElement
-    fireEvent.click(within(webSearchSection).getByRole('button', { name: 'Save' }))
+    await act(async () => { fireEvent.click(within(webSearchSection).getByRole('button', { name: 'Save' })) })
 
     expect(useSettingsStore.getState().setWebSearch).toHaveBeenCalledWith({
       mode: 'tavily',
@@ -2404,12 +2429,12 @@ describe('Settings > General tab', () => {
     })
   })
 
-  it('saves the independent DeepSeek search key without changing other search keys', () => {
+  it('saves the independent DeepSeek search key without changing other search keys', async () => {
     useSettingsStore.setState({
       webSearch: { mode: 'auto', tavilyApiKey: 'tvly-existing', braveApiKey: 'brave-existing' },
     })
     render(<Settings />)
-    fireEvent.click(screen.getByText('General'))
+    await act(async () => { fireEvent.click(screen.getByText('General')) })
     expect(screen.getByRole('radio', { name: 'Model native' })).toBeInTheDocument()
     fireEvent.click(screen.getByRole('radio', { name: 'DeepSeek' }))
     const keyInput = screen.getByLabelText('DeepSeek API key')
@@ -2417,7 +2442,7 @@ describe('Settings > General tab', () => {
     expect(keyInput).toHaveAttribute('type', 'password')
     fireEvent.change(keyInput, { target: { value: 'sk-deepseek-fixture' } })
     const section = screen.getByRole('heading', { name: 'WebSearch' }).closest('section') as HTMLElement
-    fireEvent.click(within(section).getByRole('button', { name: 'Save' }))
+    await act(async () => { fireEvent.click(within(section).getByRole('button', { name: 'Save' })) })
     expect(useSettingsStore.getState().setWebSearch).toHaveBeenCalledWith({
       mode: 'deepseek',
       tavilyApiKey: 'tvly-existing',
@@ -2426,10 +2451,10 @@ describe('Settings > General tab', () => {
     })
   })
 
-  it('links to WebSearch provider API key dashboards', () => {
+  it('links to WebSearch provider API key dashboards', async () => {
     render(<Settings />)
 
-    fireEvent.click(screen.getByText('General'))
+    await act(async () => { fireEvent.click(screen.getByText('General')) })
 
     expect(screen.getByRole('link', { name: 'Get DeepSeek API key' })).toHaveAttribute(
       'href',
@@ -2470,7 +2495,7 @@ describe('Settings > Providers tab', () => {
   beforeEach(() => {
     MOCK_DELETE_PROVIDER.mockReset()
     MOCK_GET_SETTINGS.mockResolvedValue({})
-    MOCK_UPDATE_SETTINGS.mockResolvedValue({})
+    MOCK_UPDATE_SETTINGS.mockReset().mockResolvedValue({})
     useUIStore.setState({ activeSettingsTab: 'providers', pendingSettingsTab: null, toasts: [] })
     useSettingsStore.setState({
       locale: 'en',
@@ -3145,18 +3170,19 @@ describe('Settings > Providers tab', () => {
     const displayed = JSON.parse(settingsTextarea.value) as Record<string, unknown>
     expect(displayed).not.toHaveProperty('model')
     expect(displayed).not.toHaveProperty('modelContext')
-    expect(displayed).toMatchObject({ futureSetting: true })
+    expect(displayed).toMatchObject({ futureSetting: true, env: { EXISTING_ENV: '1' } })
 
+    fireEvent.change(settingsTextarea, { target: { value: JSON.stringify({ ...displayed, futureSetting: false }) } })
     fireEvent.change(within(dialog).getByPlaceholderText('sk-...'), { target: { value: 'sk-test' } })
     fireEvent.click(within(dialog).getByRole('button', { name: /Save|Add/i }))
 
-    await waitFor(() => {
-      expect(MOCK_UPDATE_SETTINGS).toHaveBeenCalled()
-    })
-    const saved = MOCK_UPDATE_SETTINGS.mock.calls.at(-1)?.[0] as Record<string, unknown>
+    await waitFor(() => expect(providerStoreState.createProvider).toHaveBeenCalledOnce())
+    const saved = providerStoreState.createProvider.mock.lastCall![0]
     expect(saved).not.toHaveProperty('model')
     expect(saved).not.toHaveProperty('modelContext')
-    expect(saved).toMatchObject({ futureSetting: true, env: expect.objectContaining({ EXISTING_ENV: '1' }) })
+    expect(saved.models.main).toBe('custom-main')
+    expect(saved.settingsChanges).toEqual([{ key: 'futureSetting', previous: true, value: false }])
+    expect(MOCK_UPDATE_SETTINGS).not.toHaveBeenCalled()
   })
 
   it('defaults Tool Search off and requires confirmation before persisting an explicit enable', async () => {
@@ -3215,11 +3241,8 @@ describe('Settings > Providers tab', () => {
     fireEvent.click(within(confirmDialog).getByRole('button', { name: 'Enable anyway' }))
 
     expect(toolSearchCheckbox).toBeChecked()
-    await waitFor(() => {
-      expect(within(dialog).getByDisplayValue((value) => (
-        typeof value === 'string' && value.includes('"ENABLE_TOOL_SEARCH": "true"')
-      ))).toBeInTheDocument()
-    })
+    const settingsTextarea = within(dialog).getByRole('textbox', { name: 'Settings JSON' }) as HTMLTextAreaElement
+    expect(JSON.parse(settingsTextarea.value).env).toMatchObject({ EXISTING_ENV: '1', ENABLE_TOOL_SEARCH: 'true' })
 
     fireEvent.change(within(dialog).getByPlaceholderText('sk-...'), { target: { value: 'sk-test' } })
     fireEvent.click(within(dialog).getByRole('button', { name: /Save|Add/i }))
@@ -3229,12 +3252,8 @@ describe('Settings > Providers tab', () => {
         toolSearchEnabled: true,
       }))
     })
-    expect(MOCK_UPDATE_SETTINGS).toHaveBeenCalledWith(expect.objectContaining({
-      env: expect.objectContaining({
-        EXISTING_ENV: '1',
-        ENABLE_TOOL_SEARCH: 'true',
-      }),
-    }))
+    expect(providerStoreState.createProvider.mock.lastCall![0]).not.toHaveProperty('settingsChanges')
+    expect(MOCK_UPDATE_SETTINGS).not.toHaveBeenCalled()
   })
 
   it('defaults experimental beta headers on and persists a provider disable', async () => {
@@ -3303,12 +3322,11 @@ describe('Settings > Providers tab', () => {
         disableExperimentalBetas: true,
       }))
     })
-    expect(MOCK_UPDATE_SETTINGS).toHaveBeenCalledWith(expect.objectContaining({
-      env: expect.objectContaining({
-        EXISTING_ENV: '1',
-        CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS: '1',
-      }),
-    }))
+    expect(JSON.parse(settingsTextarea.value).env).toMatchObject({
+      EXISTING_ENV: '1', CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS: '1',
+    })
+    expect(providerStoreState.createProvider.mock.lastCall![0]).not.toHaveProperty('settingsChanges')
+    expect(MOCK_UPDATE_SETTINGS).not.toHaveBeenCalled()
   })
 
   it('saves 1M model declarations for the main and role mappings', async () => {
@@ -3360,17 +3378,24 @@ describe('Settings > Providers tab', () => {
     fireEvent.change(within(dialog).getByPlaceholderText('sk-...'), { target: { value: 'sk-test' } })
     fireEvent.click(within(dialog).getByRole('checkbox', { name: /1M support: main/i }))
     fireEvent.click(within(dialog).getByRole('checkbox', { name: /1M support: sonnet/i }))
-    await waitFor(() => {
-      const settingsTextarea = dialog.querySelector('textarea')
-      expect(settingsTextarea?.value).toContain('"ANTHROPIC_MODEL": "claude-sonnet-4-6[1m]"')
-      expect(settingsTextarea?.value).toContain('"ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-sonnet-4-6[1m]"')
-      expect(settingsTextarea?.value).toContain('"CLAUDE_CODE_MODEL_CONTEXT_WINDOWS"')
-      expect(settingsTextarea?.value).toContain('\\"claude-sonnet-4-6\\":1000000')
+    const settingsTextarea = within(dialog).getByRole('textbox', { name: 'Settings JSON' }) as HTMLTextAreaElement
+    const { env } = JSON.parse(settingsTextarea.value)
+    expect(env).toMatchObject({
+      ANTHROPIC_MODEL: 'claude-sonnet-4-6[1m]',
+      ANTHROPIC_DEFAULT_HAIKU_MODEL: 'claude-haiku-4-5',
+      ANTHROPIC_DEFAULT_SONNET_MODEL: 'claude-sonnet-4-6[1m]',
+      ANTHROPIC_DEFAULT_OPUS_MODEL: 'claude-opus-4-7',
+      CLAUDE_CODE_MODEL_CONTEXT_WINDOWS: '{"claude-sonnet-4-6":1000000}',
     })
+    expect(env).not.toHaveProperty('ANTHROPIC_DEFAULT_FABLE_MODEL')
     fireEvent.click(within(dialog).getByRole('button', { name: /Save|Add|保存|添加/i }))
 
     await waitFor(() => {
       expect(providerStoreState.createProvider).toHaveBeenCalledWith(expect.objectContaining({
+        models: {
+          main: 'claude-sonnet-4-6', haiku: 'claude-haiku-4-5',
+          sonnet: 'claude-sonnet-4-6', opus: 'claude-opus-4-7',
+        },
         model1mSupport: {
           main: true,
           fable: false,
@@ -3383,16 +3408,8 @@ describe('Settings > Providers tab', () => {
         },
       }))
     })
-    expect(MOCK_UPDATE_SETTINGS).toHaveBeenCalledWith(expect.objectContaining({
-      env: expect.objectContaining({
-        ANTHROPIC_MODEL: 'claude-sonnet-4-6[1m]',
-        ANTHROPIC_DEFAULT_HAIKU_MODEL: 'claude-haiku-4-5',
-        ANTHROPIC_DEFAULT_SONNET_MODEL: 'claude-sonnet-4-6[1m]',
-        ANTHROPIC_DEFAULT_OPUS_MODEL: 'claude-opus-4-7',
-        CLAUDE_CODE_MODEL_CONTEXT_WINDOWS: '{"claude-sonnet-4-6":1000000}',
-      }),
-    }))
-    expect(MOCK_UPDATE_SETTINGS.mock.lastCall?.[0].env).not.toHaveProperty('ANTHROPIC_DEFAULT_FABLE_MODEL')
+    expect(providerStoreState.createProvider.mock.lastCall![0]).not.toHaveProperty('settingsChanges')
+    expect(MOCK_UPDATE_SETTINGS).not.toHaveBeenCalled()
   })
 
   it('persists the Fable slot to its own env var with its own 1M marker', async () => {
@@ -3460,15 +3477,19 @@ describe('Settings > Providers tab', () => {
       .toHaveAttribute('placeholder', 'Same as main')
 
     fireEvent.click(within(dialog).getByRole('checkbox', { name: /1M support: fable/i }))
+    const settingsTextarea = within(dialog).getByRole('textbox', { name: 'Settings JSON' }) as HTMLTextAreaElement
+    expect(JSON.parse(settingsTextarea.value).env.ANTHROPIC_DEFAULT_FABLE_MODEL).toBe('claude-fable-5[1m]')
     fireEvent.click(within(dialog).getByRole('button', { name: /Save|Add|保存|添加/i }))
 
     await waitFor(() => {
-      expect(MOCK_UPDATE_SETTINGS).toHaveBeenCalledWith(expect.objectContaining({
-        env: expect.objectContaining({
-          ANTHROPIC_DEFAULT_FABLE_MODEL: 'claude-fable-5[1m]',
-        }),
+      expect(providerStoreState.createProvider).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        models: expect.objectContaining({ fable: 'claude-fable-5' }),
+        model1mSupport: expect.objectContaining({ fable: true }),
+        modelContextWindows: { 'claude-fable-5': 1000000 },
       }))
     })
+    expect(providerStoreState.createProvider.mock.lastCall![0]).not.toHaveProperty('settingsChanges')
+    expect(MOCK_UPDATE_SETTINGS).not.toHaveBeenCalled()
   })
 
   it('hides the API key by default and reveals it from the eye button', () => {

@@ -1,4 +1,4 @@
-import { isLegacyOneTimeTask, taskIsActive } from '@/lib/scheduledTask'
+import { isLegacyOneTimeTask, runBelongsToSchedule, taskIsActive } from '@/lib/scheduledTask'
 import { create } from 'zustand'
 import { connectionSignal, subscribeConnection } from '../api/connectionLifetime'
 import { tasksApi, type RunsPageInfo } from '../api/tasks'
@@ -10,7 +10,7 @@ type TaskRowState = {
   run?: boolean
   toggle?: boolean
   delete?: boolean
-  unconfirmedRun?: Pick<CronTask, 'revision'>
+  unconfirmedRun?: Pick<CronTask, 'revision' | 'createdAt' | 'scheduleAnchorAt'>
   logsVersion?: number
 }
 
@@ -30,7 +30,7 @@ type TaskStore = {
 
   fetchTasks: () => Promise<void>
   createTask: (input: CreateTaskInput) => Promise<void>
-  updateTask: (id: string, updates: Partial<CronTask>) => Promise<void>
+  updateTask: (id: string, updates: Partial<CreateTaskInput>) => Promise<void>
   deleteTask: (id: string, expectedRevision?: number) => Promise<void>
   runTask: (taskId: string, expectedRevision?: number) => Promise<void>
   fetchRecentRuns: () => Promise<void>
@@ -45,6 +45,7 @@ type TaskStore = {
 }
 
 export function isOneTimeTask(task: CronTask): boolean {
+  if (task.cronRunsOnce === true) return true
   if (task.schedule) return task.schedule.kind === 'once'
   return task.recurring === false || isLegacyOneTimeTask(task)
 }
@@ -147,9 +148,11 @@ export const useTaskStore = create<TaskStore>((set, get) => ({
     const task = state.tasks.find(item => item.id === taskId)
     const latest = !options?.cursor || page.reset ? runs[0] : undefined
     if (latest && task && taskIsActive(task) && isOneTimeTask(task) && !state.isLoading) {
-      const newer = !task.lastFiredAt || Date.parse(latest.startedAt) > Date.parse(task.lastFiredAt)
-      const finished = latest.startedAt === task.lastFiredAt && latest.status !== 'running' && task.nextRunAt === undefined
-      if (newer || finished) void state.fetchTasks()
+      const started = Date.parse(latest.startedAt)
+      const lastFired = task.lastFiredAt ? Date.parse(task.lastFiredAt) : undefined
+      const newer = lastFired === undefined || started > lastFired
+      const finished = started === lastFired && latest.status !== 'running' && task.nextRunAt === undefined
+      if (runBelongsToSchedule(task, started) && (newer || finished)) void state.fetchTasks()
     }
     onPage?.(page)
     return runs

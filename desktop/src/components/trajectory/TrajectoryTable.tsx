@@ -4,7 +4,7 @@ import { useTranslation } from '../../i18n'
 import { Badge } from '@/components/ui/Badge'
 import { cx } from '@/lib/cx'
 import { formatBytes } from '../../lib/formatBytes'
-import { formatDurationMs, formatTokenCount } from '../../lib/trace/formatters'
+import { formatClockTime, formatDurationMs, formatTokenCount } from '../../lib/trace/formatters'
 import { hasUsage, isOrphanTool, rowDurationMs, toolHasResult, type TrajectoryItem } from '../../lib/trajectory/viewModel'
 import { useFixedRowWindow, visibleRange, type ScrollAlign } from '../../lib/trajectory/useFixedRowWindow'
 import type { TrajectoryRow } from '../../types/trajectory'
@@ -24,6 +24,7 @@ export type TableRange = {
 }
 
 type Props = {
+  summaryOnly?: boolean
   items: readonly TrajectoryItem[]
   selectedId: string | null
   collapsedTurns: ReadonlySet<number>
@@ -41,6 +42,7 @@ type Props = {
 }
 
 export function TrajectoryTable({
+  summaryOnly = false,
   items,
   selectedId,
   collapsedTurns,
@@ -57,7 +59,8 @@ export function TrajectoryTable({
   const scrollerRef = useRef<HTMLDivElement>(null)
   const headerRows = header ? 1 : 0
   const total = items.length + headerRows
-  const { start, end, scrollTop, viewportHeight, scrollToIndex } = useFixedRowWindow(scrollerRef, { count: total, rowHeight: TRAJECTORY_ROW_HEIGHT })
+  const rowHeight = summaryOnly ? 44 : TRAJECTORY_ROW_HEIGHT
+  const { start, end, scrollTop, viewportHeight, scrollToIndex } = useFixedRowWindow(scrollerRef, { count: total, rowHeight })
 
   useEffect(() => {
     if (!scrollRequest) return
@@ -66,18 +69,18 @@ export function TrajectoryTable({
 
   useEffect(() => {
     if (!onRangeChange) return
-    const visible = visibleRange(scrollTop, viewportHeight, TRAJECTORY_ROW_HEIGHT, total)
+    const visible = visibleRange(scrollTop, viewportHeight, rowHeight, total)
     const first = Math.max(0, visible.first - headerRows)
     onRangeChange({
       first,
       last: Math.max(first, visible.last - headerRows),
-      firstOffset: (first + headerRows) * TRAJECTORY_ROW_HEIGHT - scrollTop,
+      firstOffset: (first + headerRows) * rowHeight - scrollTop,
       atBottom: visible.last >= total - 1,
     })
-  }, [headerRows, onRangeChange, scrollTop, total, viewportHeight])
+  }, [headerRows, onRangeChange, rowHeight, scrollTop, total, viewportHeight])
 
   const selectedIndex = selectedId ? items.findIndex((item) => item.type === 'row' && item.row.id === selectedId) : -1
-  const pageRows = Math.max(1, Math.floor(viewportHeight / TRAJECTORY_ROW_HEIGHT) - 1)
+  const pageRows = Math.max(1, Math.floor(viewportHeight / rowHeight) - 1)
 
   const selectAt = (target: number, direction: 1 | -1) => {
     let index = Math.max(0, Math.min(items.length - 1, target))
@@ -111,10 +114,10 @@ export function TrajectoryTable({
   const rendered = []
   let selectedRendered = false
   for (let index = start; index < end; index++) {
-    const top = index * TRAJECTORY_ROW_HEIGHT
+    const top = index * rowHeight
     if (headerRows && index === 0) {
       rendered.push(
-        <div key="__header" role="presentation" className="absolute inset-x-0 flex items-center justify-center" style={{ top, height: TRAJECTORY_ROW_HEIGHT }}>
+        <div key="__header" role="presentation" className="absolute inset-x-0 flex items-center justify-center" style={{ top, height: rowHeight }}>
           {header}
         </div>,
       )
@@ -124,9 +127,10 @@ export function TrajectoryTable({
     if (!item) continue
     if (item.type === 'row' && item.row.id === selectedId) selectedRendered = true
     rendered.push(
-      <div key={item.key} role="presentation" className="absolute inset-x-0" style={{ top, height: TRAJECTORY_ROW_HEIGHT }}>
+      <div key={item.key} role="presentation" className="absolute inset-x-0" style={{ top, height: rowHeight }}>
         {item.type === 'row' ? (
           <TrajectoryRowView
+            summaryOnly={summaryOnly}
             item={item}
             selected={item.row.id === selectedId}
             collapsed={item.row.turn !== null && collapsedTurns.has(item.row.turn)}
@@ -139,7 +143,8 @@ export function TrajectoryTable({
           <button
             type="button"
             onClick={() => onToggleTurn(item.turn)}
-            className="flex h-full w-full items-center gap-2 pl-[120px] pr-3 text-left text-[12px] text-[var(--color-text-tertiary)] hover:bg-[var(--color-surface-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)]"
+            className={cx('flex h-full w-full items-center gap-x-2 pr-3 text-left text-[12px] text-[var(--color-text-tertiary)] hover:bg-[var(--color-surface-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)]',
+              summaryOnly ? 'flex-wrap pl-3' : 'pl-[120px]')}
           >
             <span>{t('trajectory.table.folded', { count: item.hiddenRows })}</span>
             {item.toolCount > 0 && <span>· {t('trajectory.table.toolCount', { count: item.toolCount })}</span>}
@@ -154,15 +159,15 @@ export function TrajectoryTable({
   return (
     <div
       ref={scrollerRef}
-      role="listbox"
+      role={summaryOnly ? 'list' : 'listbox'}
       aria-label={t('trajectory.table.label')}
       aria-activedescendant={selectedId && selectedRendered ? rowDomId(selectedId) : undefined}
       tabIndex={0}
-      onKeyDown={handleKeyDown}
+      onKeyDown={summaryOnly ? undefined : handleKeyDown}
       data-testid="trajectory-table"
       className="relative min-h-0 flex-1 overflow-y-auto overflow-x-hidden focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)]"
     >
-      <div className="relative" style={{ height: total * TRAJECTORY_ROW_HEIGHT }}>
+      <div className="relative" style={{ height: total * rowHeight }}>
         {rendered}
       </div>
     </div>
@@ -174,6 +179,7 @@ function rowDomId(rowId: string) {
 }
 
 type RowProps = {
+  summaryOnly: boolean
   item: Extract<TrajectoryItem, { type: 'row' }>
   selected: boolean
   collapsed: boolean
@@ -183,17 +189,19 @@ type RowProps = {
   onToggleTurn: (turn: number) => void
 }
 
-const TrajectoryRowView = memo(function TrajectoryRowView({ item, selected, collapsed, terms, running, onSelect, onToggleTurn }: RowProps) {
+const TrajectoryRowView = memo(function TrajectoryRowView({ item, summaryOnly, selected, collapsed, terms, running, onSelect, onToggleTurn }: RowProps) {
   const t = useTranslation()
   const { row, turnStart, hiddenTools } = item
   const duration = rowDurationMs(row)
   return (
     <div
+      role={summaryOnly ? 'listitem' : undefined}
       className={cx(
         'group flex h-full items-center border-l-2 pr-3 text-[13px]',
         selected
           ? 'border-l-[var(--color-brand)] bg-[var(--color-surface-selected)]'
-          : 'border-l-transparent hover:bg-[var(--color-surface-hover)]',
+          : 'border-l-transparent',
+        !selected && !summaryOnly && 'hover:bg-[var(--color-surface-hover)]',
         turnStart && 'border-t border-t-[var(--color-border)]',
       )}
     >
@@ -205,20 +213,21 @@ const TrajectoryRowView = memo(function TrajectoryRowView({ item, selected, coll
             onClick={() => onToggleTurn(row.turn!)}
             aria-expanded={!collapsed}
             aria-label={t(collapsed ? 'trajectory.table.expandTurn' : 'trajectory.table.collapseTurn', { turn: turnLabel(row.turn, t) })}
-            className="flex items-center gap-0.5 rounded-[var(--radius-xs)] px-1 text-[11px] font-medium text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]"
+            className={cx('flex items-center gap-0.5 rounded-[var(--radius-xs)] px-1 text-[11px] font-medium text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]',
+              summaryOnly && 'min-w-11 max-w-full justify-center')}
           >
             {collapsed ? <ChevronRight size={12} strokeWidth={2} aria-hidden /> : <ChevronDown size={12} strokeWidth={2} aria-hidden />}
-            <span className="whitespace-nowrap">{turnLabel(row.turn, t)}</span>
+            <span className={summaryOnly ? 'truncate' : 'whitespace-nowrap'}>{turnLabel(row.turn, t)}</span>
           </button>
         )}
       </div>
       <div
-        id={rowDomId(row.id)}
-        role="option"
-        aria-selected={selected}
-        data-row-id={row.id}
+        id={summaryOnly ? undefined : rowDomId(row.id)}
+        role={summaryOnly ? undefined : 'option'}
+        aria-selected={summaryOnly ? undefined : selected}
+        data-row-id={summaryOnly ? undefined : row.id}
         data-kind={row.kind}
-        onClick={() => onSelect(row.id)}
+        onClick={summaryOnly ? undefined : () => onSelect(row.id)}
         className="flex h-full min-w-0 flex-1 cursor-default items-center gap-2"
       >
         <Badge tone={row.isError ? 'danger' : KIND_TONES[row.kind]} variant={KIND_VARIANTS[row.kind]} size="xs" pill={false} className="min-w-11 justify-center">
@@ -226,7 +235,13 @@ const TrajectoryRowView = memo(function TrajectoryRowView({ item, selected, coll
         </Badge>
         {row.isError && <CircleX size={14} strokeWidth={1.75} aria-label={t('trajectory.status.error')} className="shrink-0 text-[var(--color-error)]" />}
         <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden whitespace-nowrap">
-          <RowContent row={row} hiddenTools={hiddenTools} terms={terms} running={running} />
+          {summaryOnly ? (
+            <span className="truncate text-xs tabular-nums text-[var(--color-text-secondary)]">
+              {row.kind === 'tool' ? row.toolName : hiddenTools
+                ? t('trajectory.table.toolCount', { count: hiddenTools.count })
+                : Number.isFinite(Date.parse(row.ts)) && formatClockTime(row.ts)}
+            </span>
+          ) : <RowContent row={row} hiddenTools={hiddenTools} terms={terms} running={running} />}
         </div>
         {row.kind === 'assistant' && hasUsage(row) && (
           <span
@@ -239,8 +254,9 @@ const TrajectoryRowView = memo(function TrajectoryRowView({ item, selected, coll
             })}
           </span>
         )}
-        <span className="w-14 shrink-0 text-right font-mono text-[11px] tabular-nums text-[var(--color-text-tertiary)]">
-          {duration !== null ? formatDurationMs(duration) : ''}
+        <span className={cx('shrink-0 text-right font-mono text-[11px] tabular-nums text-[var(--color-text-tertiary)]', !summaryOnly && 'w-14')}>
+          {duration !== null ? formatDurationMs(duration) : summaryOnly && row.kind === 'tool' && !toolHasResult(row)
+            ? t(running ? 'trajectory.tool.running' : 'trajectory.tool.noResult') : ''}
         </span>
       </div>
     </div>

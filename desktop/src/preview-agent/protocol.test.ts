@@ -44,6 +44,14 @@ describe('preview-agent protocol', () => {
 })
 
 
+it('keeps legacy v1 whole-batch commit and rejects malformed partial commits', () => {
+  const base = { v: 1, type: 'commit-selection-draft' }
+  const parse = (itemIds?: unknown) => parseHostMessage(JSON.stringify({ ...base, itemIds }))
+  expect(parse()).toEqual({ type: base.type })
+  expect(parse(['one', 'two'])).toEqual({ type: base.type, itemIds: ['one', 'two'] })
+  for (const ids of [null, 'one', [], [''], [1], ['a'.repeat(129)]]) expect(parse(ids)).toBeNull()
+})
+
 it('supports opt-in persistent picking while preserving legacy v1 single-shot messages', () => {
   expect(parseHostMessage('{"v":1,"type":"enter-picker","persistent":true}')).toEqual({ type: 'enter-picker', persistent: true })
   expect(parseHostMessage('{"v":1,"type":"enter-picker","persistent":"yes"}')).toBeNull()

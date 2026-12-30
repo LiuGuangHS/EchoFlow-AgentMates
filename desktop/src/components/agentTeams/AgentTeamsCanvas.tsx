@@ -12,15 +12,18 @@ import {
   getMemberAvatarKey,
   getMemberWorkState,
   getWorkbenchRoster,
-  getWorkbenchTaskState,
+  getWorkbenchTaskInfo,
   inferTaskOwner,
+  isStalledState,
   layoutWorkbenchTasks,
+  memberName,
   memberWaitingDependency,
   parseWorkbenchMessageBody,
   resolveMemberModel,
   resolveTeamMemberIdentity,
-  stalledTaskOwnerState,
+  sameWorkbenchRun,
   taskOwnedByMember,
+  taskOwnerDisplayState,
   WORKBENCH_TASK_HEIGHT as TASK_HEIGHT,
   WORKBENCH_TASK_WIDTH as TASK_WIDTH,
   type MemberWorkState,
@@ -117,10 +120,6 @@ function aliases(value: string | undefined): string[] {
   return normalized === short ? [normalized] : [normalized, short]
 }
 
-function memberName(member: TeamMember): string {
-  return member.name || member.role || member.agentId.split('@')[0] || member.agentId
-}
-
 function memberMatches(member: TeamMember, identity: string | undefined): boolean {
   const identityAliases = aliases(identity)
   if (identityAliases.length === 0) return false
@@ -150,6 +149,13 @@ function memberDotColor(state: MemberWorkState): string {
   return memberStatusColor(state)
 }
 
+const UNOWNED_TASK_LABEL: Record<WorkbenchTaskState, TranslationKey> = {
+  open: 'agentTeams.task.unclaimed',
+  blocked: 'teamPlan.unassigned',
+  running: 'agentTeams.task.runningNoOwner',
+  completed: 'agentTeams.task.completedNoOwner',
+}
+
 function taskStateLabel(state: WorkbenchTaskState, t: TranslationFn): string {
   return t(`agentTeams.task.${state}` as TranslationKey)
 }
@@ -162,10 +168,6 @@ function memberStateLabel(state: MemberWorkState, member: TeamMember, t: Transla
     })
   }
   return t(`agentTeams.member.${state}` as TranslationKey)
-}
-
-function isStalledState(state: MemberWorkState): state is StalledTaskOwnerState {
-  return state === 'stopped' || state === 'error' || state === 'retrying'
 }
 
 function stalledColors(state: StalledTaskOwnerState) {
@@ -530,6 +532,7 @@ function MemberNode({
   t: TranslationFn
 }) {
   const { member, isLead, centerX, accent, workState: state, waitingDependency } = position
+  const failedExit = member.status === 'error' && member.activity === 'exited'
   const model = resolveMemberModel(member, isLead ? undefined : leadModel)
   const top = isLead ? LEAD_TOP : MEMBER_TOP
   const avatarSize = isLead ? 96 : 84
@@ -627,14 +630,14 @@ function MemberNode({
         {!isLead ? (
           <span
             className="h-1.5 w-1.5 shrink-0 rounded-full"
-            style={{ backgroundColor: memberDotColor(state) }}
+            style={{ backgroundColor: memberDotColor(failedExit ? 'error' : state) }}
           />
         ) : null}
         <span
           className="truncate"
-          title={state === 'stopped' || state === 'retrying' || state === 'error' ? member.lastError : undefined}
+          title={failedExit || isStalledState(state) ? member.lastError : undefined}
         >
-          {stateLabel}
+          {failedExit ? `${t('agentTeams.member.error')} · ${t('agentTeams.member.exited')}` : stateLabel}
         </span>
         {isLead ? (
           <span className="shrink-0">
@@ -701,21 +704,20 @@ function TaskCard({
   const owner = taskOwnerVisual(task, snapshot, members, depth)
   const accent = owner?.accent ?? 'var(--color-info)'
   const colors = taskStateColors(state, accent)
-  // Still in progress on the list, but its owner stopped, failed or waits to
-  // retry: say so instead of animating work nobody is doing.
-  const stalled = owner ? stalledTaskOwnerState(task, snapshot) : undefined
+  const ownerState = owner && taskOwnerDisplayState(task, snapshot)
+  const stalled = isStalledState(ownerState) ? ownerState : undefined
   const stall = stalled ? stalledColors(stalled) : undefined
   const progress = taskProgress(task)
+  const ended = state === 'running' && (
+    snapshot.deletedAt || (owner && !owner.isLead && getMemberWorkState(owner.member) === 'exited')
+  )
+  const statusLabel = ownerState && owner
+    ? memberStateLabel(ownerState, owner.member, t)
+    : ended
+      ? t(snapshot.deletedAt ? 'agentTeams.read.archived' : 'agentTeams.member.exited')
+      : taskStateLabel(state, t)
   const dependencies = positioned.dependencyIds.map(id => `#${id}`).join(' ')
-  const ownerLabel = owner
-    ? owner.inferred
-      ? t('agentTeams.task.inferredOwner', { name: owner.name })
-      : owner.name
-    : task.status === 'completed'
-      ? t('agentTeams.task.completedNoOwner')
-      : task.status === 'in_progress'
-        ? t('agentTeams.task.runningNoOwner')
-        : t('agentTeams.task.unclaimed')
+  const ownerLabel = owner?.name ?? t(UNOWNED_TASK_LABEL[state])
 
   return (
     <button
@@ -750,11 +752,7 @@ function TaskCard({
             color: justUnlocked ? 'var(--color-on-success-container)' : stall?.foreground ?? colors.pillForeground,
           }}
         >
-          {justUnlocked
-            ? t('agentTeams.task.unlocked')
-            : stalled && owner
-              ? memberStateLabel(stalled, owner.member, t)
-              : taskStateLabel(state, t)}
+          {justUnlocked ? t('agentTeams.task.unlocked') : statusLabel}
         </span>
       </span>
 
@@ -762,21 +760,25 @@ function TaskCard({
         {task.subject}
       </span>
 
-      <span className="flex min-w-0 items-center gap-1.5">
-        {owner ? (
-          <img aria-hidden="true" alt="" src={owner.avatar} className="h-5 w-5 shrink-0 object-contain" />
-        ) : (
-          <span aria-hidden="true" className="h-5 w-5 shrink-0" />
-        )}
-        <span className="min-w-0 flex-1 truncate font-mono text-[11px] font-medium text-[var(--color-text-secondary)]" title={owner?.inferred ? t('agentTeams.task.reconstructedOwner') : undefined}>
-          {ownerLabel}
+      <span className="flex h-5 min-w-0 items-center justify-between gap-1 text-[11px] text-[var(--color-text-secondary)]">
+        <span
+          className="flex min-w-0 max-w-[75%] shrink-0 items-center font-medium"
+          title={owner?.inferred ? t('agentTeams.task.reconstructedOwner') : owner?.name}
+        >
+          {owner && (
+            <img aria-hidden="true" alt="" src={owner.avatar} className="mr-1 h-5 w-5 shrink-0 object-contain" />
+          )}
+          <span className={owner ? 'truncate font-mono' : 'truncate'}>{ownerLabel}</span>
+          {owner?.inferred && (
+            <span className="shrink-0 whitespace-pre font-sans">{t('agentTeams.task.inferredOwner', { name: '' })}</span>
+          )}
         </span>
-        <span className="shrink-0 whitespace-nowrap font-mono text-[11px] text-[var(--color-text-secondary)]">
-          {dependencies
-            ? state === 'blocked'
-              ? `${t('agentTeams.task.dependsOn')} ${dependencies}`
-              : `← ${dependencies}`
-            : t('agentTeams.task.start')}
+        <span className="min-w-0 truncate" title={dependencies || undefined}>
+          {dependencies ? (
+            <>
+              {state === 'blocked' ? t('agentTeams.task.dependsOn') : '←'} <span className="font-mono">{dependencies}</span>
+            </>
+          ) : t('agentTeams.task.start')}
         </span>
       </span>
 
@@ -788,13 +790,14 @@ function TaskCard({
             : 'var(--color-surface-container-high)',
         }}
       >
-        {stalled && progress === null ? null : progress === null ? (
+        {progress === null && !ownerState && !ended && (
           <span
             data-progress="indeterminate"
             className="agent-teams-task-running-fill block h-full rounded-full"
             style={{ backgroundColor: colors.progress }}
           />
-        ) : (
+        )}
+        {progress !== null && (
           <span
             data-progress={Math.round(progress)}
             className="block h-full rounded-full"
@@ -836,6 +839,27 @@ export function AgentTeamsCanvas({
   const leadCenter = layout.width / 2
   const workerStart = leadCenter - Math.max(0, workers.length - 1) * MEMBER_PITCH / 2
 
+  function revealKeyboardFocus(viewport: HTMLDivElement) {
+    const target = viewport.ownerDocument.activeElement
+    if (!target || !viewport.contains(target) || !target.matches('button:is(:focus-visible)')) return false
+    if (!viewport.clientWidth || !viewport.clientHeight) return false
+
+    // Leave the surrounding workspace in place while revealing the focus ring.
+    const frame = viewport.getBoundingClientRect()
+    const card = target.getBoundingClientRect()
+    const dx = revealOffset(card.left - frame.left, card.width, viewport.clientWidth)
+    const dy = revealOffset(card.top - frame.top, card.height, viewport.clientHeight)
+    if (dx) viewport.scrollLeft += dx
+    if (dy) viewport.scrollTop += dy
+
+    // Widening can clamp both offsets even when the card is already visible.
+    // Remember the actual position so the next resize can follow focus again.
+    view.current.left = viewport.scrollLeft
+    view.current.top = viewport.scrollTop
+    view.current.manual = false
+    return true
+  }
+
   useLayoutEffect(() => {
     const viewport = viewportRef.current
     if (!viewport) return
@@ -851,6 +875,7 @@ export function AgentTeamsCanvas({
       const height = viewport.clientHeight
       const clampedTop = Math.min(previous.top, Math.max(0, layout.height - height))
       if (viewport.scrollTop !== clampedTop || (viewport.scrollLeft !== previous.left && viewport.scrollLeft !== clamped)) return
+      if (revealKeyboardFocus(viewport)) return
 
       // The playback toolbar can wrap onto another line. Follow its height
       // until the reader pans, without recentering the lane on each frame.
@@ -948,22 +973,23 @@ export function AgentTeamsCanvas({
     () => dependencyChain(focusedTaskId, snapshot.tasks),
     [focusedTaskId, snapshot.tasks],
   )
-  const previousTasksById = useMemo(
-    () => new Map(previousSnapshot?.tasks.map(task => [task.id, task]) ?? []),
-    [previousSnapshot],
-  )
-  const previousStatesById = useMemo(() => {
-    const states = new Map<string, WorkbenchTaskState>()
-    for (const task of previousSnapshot?.tasks ?? []) {
-      states.set(task.id, getWorkbenchTaskState(task, previousTasksById))
+  const clearedBlockers = useMemo(() => {
+    const cleared = new Map<string, Set<string>>()
+    if (!previousSnapshot || !sameWorkbenchRun(previousSnapshot.team, snapshot.team)) return cleared
+    const previousTasks = new Map(previousSnapshot.tasks.map(task => [task.id, task]))
+    for (const { task, dependencyIds } of layout.tasks) {
+      const previous = previousTasks.get(task.id)
+      if (!previous || previous.taskListId !== task.taskListId) continue
+      const before = getWorkbenchTaskInfo(previous, previousTasks)
+      if (before.state !== 'blocked') continue
+      // A task may have started between frames. Only its former blockers can
+      // light up, and only when all surviving prerequisites are complete.
+      if (dependencyIds.every(id => layout.byId.get(id)?.state === 'completed')) {
+        cleared.set(task.id, new Set(before.dependencyIds))
+      }
     }
-    return states
-  }, [previousSnapshot, previousTasksById])
-  const justUnlockedIds = useMemo(() => new Set(layout.tasks
-    .filter(positioned => (
-      previousStatesById.get(positioned.task.id) === 'blocked' && positioned.state === 'open'
-    ))
-    .map(positioned => positioned.task.id)), [layout.tasks, previousStatesById])
+    return cleared
+  }, [layout, previousSnapshot, snapshot.team])
   const activeMessage = activeMessageId
     ? snapshot.messages.find(message => message.id === activeMessageId)
     : undefined
@@ -983,7 +1009,6 @@ export function AgentTeamsCanvas({
       }
     }
   }
-  const maxDepth = Math.max(0, ...layout.lanes.map(lane => lane.depth))
   const activeTethers = workerPositions
     .filter(position => (
       position.workState === 'working' &&
@@ -995,15 +1020,7 @@ export function AgentTeamsCanvas({
     <div
       ref={viewportRef}
       data-testid="agent-teams-canvas-viewport"
-      onFocus={({ target, currentTarget: viewport }) => {
-        // The browser can consider a few visible pixels enough for Tab. Only
-        // pan this canvas, keeping the surrounding workspace at its position.
-        if (!target.matches('button:is(:focus-visible)') || !viewport.clientWidth || !viewport.clientHeight) return
-        const frame = viewport.getBoundingClientRect()
-        const card = target.getBoundingClientRect()
-        viewport.scrollLeft += revealOffset(card.left - frame.left, card.width, viewport.clientWidth)
-        viewport.scrollTop += revealOffset(card.top - frame.top, card.height, viewport.clientHeight)
-      }}
+      onFocus={event => revealKeyboardFocus(event.currentTarget)}
       onScroll={({ currentTarget }) => {
         // Preserve the requested offset across a temporary clamp when the rail closes.
         const limit = Math.max(0, layout.width - currentTarget.clientWidth)
@@ -1115,8 +1132,7 @@ export function AgentTeamsCanvas({
             const from = layout.byId.get(dependencyId)
             if (!from) return null
             const satisfied = from.task.status === 'completed'
-            const justCompleted = satisfied && previousTasksById.get(dependencyId)?.status !== 'completed'
-            const fresh = justCompleted || justUnlockedIds.has(to.task.id)
+            const fresh = clearedBlockers.get(to.task.id)?.has(dependencyId) === true
             const owner = taskOwnerVisual(from.task, snapshot, uniqueMembers, from.depth)
             const related = !focusedChain || (focusedChain.has(from.task.id) && focusedChain.has(to.task.id))
             return (
@@ -1194,13 +1210,8 @@ export function AgentTeamsCanvas({
         </div>
 
         {layout.lanes.map(lane => {
-          const tasks = layout.tasks.filter(task => task.depth === lane.depth)
-          const completed = tasks.filter(task => task.state === 'completed').length
-          const title = lane.depth === 0
-            ? t('agentTeams.canvas.laneRoot')
-            : lane.depth === maxDepth
-              ? t('agentTeams.canvas.laneWrapUp')
-              : t('agentTeams.canvas.laneDepth', { layer: lane.depth + 1 })
+          if (lane.count === 0) return null
+          const completed = layout.tasks.filter(task => task.depth === lane.depth && task.state === 'completed').length
           return (
             <div
               key={lane.depth}
@@ -1208,7 +1219,7 @@ export function AgentTeamsCanvas({
               style={{ left: lane.x, top: LANE_TOP + 8, width: lane.width }}
             >
               <span className="truncate text-[11px] font-semibold text-[var(--color-text-secondary)]">
-                {title}
+                {t('agentTeams.canvas.laneDepth', { layer: lane.depth + 1 })}
               </span>
               <span className="shrink-0 font-mono text-[11px] font-medium text-[var(--color-text-secondary)]">
                 {completed}/{lane.count}
@@ -1237,7 +1248,7 @@ export function AgentTeamsCanvas({
             snapshot={snapshot}
             members={uniqueMembers}
             focused={Boolean(focusedChain?.has(positioned.task.id))}
-            justUnlocked={justUnlockedIds.has(positioned.task.id)}
+            justUnlocked={positioned.state === 'open' && clearedBlockers.has(positioned.task.id)}
             onHover={() => setHoveredTaskId(positioned.task.id)}
             onHoverEnd={() => setHoveredTaskId(current => current === positioned.task.id ? null : current)}
             onFocus={() => setKeyboardFocusedTaskId(positioned.task.id)}

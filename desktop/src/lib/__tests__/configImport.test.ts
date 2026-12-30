@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { importConfig } from '../configImport'
 import type { ShareableConfig } from '../../types/configShare'
 import type { RequestCompatibility, SavedProvider } from '../../types/provider'
@@ -26,6 +26,28 @@ const existing: SavedProvider = {
 }
 
 describe('importConfig', () => {
+  it('requires the saved identity and a nonempty ID when the caller requests a receipt', async () => {
+    const single = { ...config, config: { providers: [config.config.providers[1]!] } }
+    const receipt = { ...single.config.providers[0]!, id: 'saved' }
+    for (const invalid of [
+      undefined, null, {}, { ...receipt, id: '' }, { ...receipt, id: '  ' },
+      { ...receipt, name: 'other' }, { ...receipt, baseUrl: 'https://other.example.test' },
+    ]) {
+      const createProvider = vi.fn(async () => invalid)
+      await expect(importConfig(single, { providers: [], createProvider }, { requireReceipt: true })).rejects.toThrow()
+      expect(createProvider).toHaveBeenCalledOnce()
+    }
+    await expect(importConfig(single, {
+      providers: [], createProvider: async () => ({ ...receipt, baseUrl: receipt.baseUrl + '/' }),
+    }, { requireReceipt: true })).resolves.toEqual({ imported: 1, skipped: 0, skippedNames: [] })
+  })
+
+  it('rejects one credential for a multi-provider link before skipping or writing any row', async () => {
+    const createProvider = vi.fn(async () => existing)
+    await expect(importConfig(config, { providers: [existing], createProvider }, { apiKey: 'fixture' })).rejects.toThrow()
+    expect(createProvider).not.toHaveBeenCalled()
+  })
+
   it('skips matching providers without overwriting credentials and creates new providers without keys', async () => {
     const created: unknown[] = []
     const result = await importConfig(config, {

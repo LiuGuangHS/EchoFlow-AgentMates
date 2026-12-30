@@ -182,6 +182,8 @@ export interface WorkspaceDiffSurfaceProps {
   mode?: WorkspaceDiffMode
   wrapLines?: boolean
   compactHunks?: boolean
+  /** Keep line numbers visible without interactive gutters or patch actions. */
+  readOnly?: boolean
   hunkAction?: { label: string; disabled?: boolean; onApply: (hunkIndex: number) => void }
   onAddComment?: (selection: WorkspaceDiffCommentSelection, note: string) => void
 }
@@ -290,6 +292,8 @@ function hunkRange(start: number, count: number) {
 
 function isStructuralMetadata(row: WorkspaceDiffRow, compact = false) {
   if (row.kind !== 'metadata') return false
+  // jsdiff can prefix the file headers with an Index line and an equals rule.
+  if (row.hunkId === null && (row.text.startsWith('Index: ') || /^={3,}\r?$/.test(row.text))) return true
   return row.text.startsWith('diff --') || row.text.startsWith('--- ') || row.text.startsWith('+++ ')
     || (compact && /^(?:index |(?:old|new|deleted) (?:file )?mode |$)/.test(row.text))
 }
@@ -305,6 +309,7 @@ export function WorkspaceDiffSurface({
   mode = 'unified',
   wrapLines = false,
   compactHunks = false,
+  readOnly = false,
   hunkAction,
   onAddComment,
 }: WorkspaceDiffSurfaceProps) {
@@ -370,7 +375,8 @@ export function WorkspaceDiffSurface({
   const previousValue = useRef(saved?.value ?? value)
   const previousMode = useRef(saved?.mode ?? mode)
   const previousSnapshot = useRef(saved ? saved.snapshot : snapshot)
-  const selectedIds = new Set(review.selection?.rowIds ?? [])
+  const selection = readOnly ? null : review.selection
+  const selectedIds = new Set(selection?.rowIds ?? [])
   const sideLabel = (side: 'old' | 'new') => t(`workspace.diffReview.side.${side}`)
 
   useEffect(() => {
@@ -661,8 +667,8 @@ export function WorkspaceDiffSurface({
         >
           {files.map((file) => {
             const headerVisible = showFileHeaders && visibleItemIds.has(`${file.id}-header`)
-            const editorRow = file.rows.find(row => row.id === review.selection?.endId)?.displayRow
-            const fileRows = file.rows.filter((row) => visibleItemIds.has(row.id) && !isStructuralMetadata(row, compactHunks))
+            const editorRow = file.rows.find(row => row.id === selection?.endId)?.displayRow
+            const fileRows = file.rows.filter((row) => visibleItemIds.has(row.id))
             const hunkIds = file.rows.filter(row => row.kind === 'hunk').map(row => row.hunkId)
             if (!headerVisible && fileRows.length === 0) return null
             const oldPath = file.oldPath ? `a/${file.oldPath}` : '/dev/null'
@@ -711,7 +717,7 @@ export function WorkspaceDiffSurface({
                       style={mode === 'split' ? { gridColumn: '1 / -1', gridRow: row.displayRow! + (editorRow && row.displayRow! > editorRow ? 1 : 0) } : undefined}
                     >
                       <span className="min-w-0 truncate">{label}</span>
-                      {hunkAction && <Button
+                      {!readOnly && hunkAction && <Button
                         size="sm"
                         variant="ghost"
                         className="ml-auto shrink-0 opacity-0 group-hover/hunk:opacity-100 focus-visible:opacity-100"
@@ -769,12 +775,12 @@ export function WorkspaceDiffSurface({
                           {/* The comment control lands on the last column, so only it fades. */}
                           <span
                             data-diff-line-number={twoNumberColumns ? 'new' : ''}
-                            className={`shrink-0 transition-opacity duration-100 group-hover:opacity-0 group-focus-within:opacity-0 ${selectionFocus ? 'opacity-0' : ''}`}
+                            className={readOnly ? 'shrink-0' : `shrink-0 transition-opacity duration-100 group-hover:opacity-0 group-focus-within:opacity-0 ${selectionFocus ? 'opacity-0' : ''}`}
                             style={twoNumberColumns ? { width: `${lineNumberCharacters}ch` } : undefined}
                           >
                             {(twoNumberColumns ? row.newLine : line) ?? ''}
                           </span>
-                          {row.selectable && row.side && line !== null && (
+                          {!readOnly && row.selectable && row.side && line !== null && (
                             <span
                               data-diff-gutter-utility-slot=""
                               className={`absolute inset-y-0 right-0 flex ${wrapLines ? 'items-start' : 'items-center'} justify-end`}
@@ -825,7 +831,7 @@ export function WorkspaceDiffSurface({
                           </span>
                         </span>
                       </div>
-                      {review.selection?.endId === row.id ? mode === 'split' ? <div style={{ gridColumn: '1 / -1', gridRow: row.displayRow! + 1 }}>{renderEditor()}</div> : renderEditor() : null}
+                      {selection?.endId === row.id ? mode === 'split' ? <div style={{ gridColumn: '1 / -1', gridRow: row.displayRow! + 1 }}>{renderEditor()}</div> : renderEditor() : null}
                     </Fragment>
                   )
                 })}
@@ -835,7 +841,7 @@ export function WorkspaceDiffSurface({
           })}
         </div>
 
-        {status && !review.selection && (
+        {!readOnly && status && !review.selection && (
           <div className="sticky bottom-0 border-t border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] px-3 py-2">
             <div role="status" aria-live="polite" className="font-body text-[12px] text-[var(--color-on-warning-container)]">
               {t(`workspace.diffReview.${status}`)}

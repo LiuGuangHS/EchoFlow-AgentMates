@@ -33,7 +33,7 @@ import {
 import { getPhoneWorkspace } from '../../lib/phoneWorkspace'
 import { isTouchH5Document } from '../../lib/touchH5'
 import { useSettingsStore } from '../../stores/settingsStore'
-import { ProviderCredentialsMissingError, saveProviderEdit, useProviderStore } from '../../stores/providerStore'
+import { ProviderCredentialsMissingError, ProviderRefreshError, useProviderStore } from '../../stores/providerStore'
 import { useUIStore } from '../../stores/uiStore'
 import { useTranslation, type TranslationKey } from '../../i18n'
 import { Modal } from '@/components/ui/Modal'
@@ -47,12 +47,14 @@ import { Badge } from '@/components/ui/Badge'
 import { EmptyState } from '@/components/ui/EmptyState'
 import { SearchField } from '@/components/ui/SearchField'
 import { Spinner } from '@/components/ui/Spinner'
-import { SettingsPageHeader, SettingsPill } from '@/components/settings/SettingsSection'
+import { SettingsGroup, SettingsPageHeader, SettingsPill, SettingsRow } from '@/components/settings/SettingsSection'
+import { ModelSelector } from '@/components/controls/ModelSelector'
 import { Dropdown } from '@/components/ui/Dropdown'
 import { SegmentedControl } from '@/components/ui/SegmentedControl'
 import { Tooltip } from '@/components/ui/Tooltip'
 import type { SavedProvider, UpdateProviderInput, ProviderTestResult, ModelMapping, Model1mSupport, ApiFormat, ModelApiFormat, ProviderAuthStrategy, ProviderModelInfo, ProviderModelsErrorCode, ProviderProxyConfig, ProviderProxyMode } from '../../types/provider'
 import { groupProviderModels, hasPhoneProviderKey, needsSiHubLogin, providerModelsErrorKey, usesPairedProviderApi } from '../../lib/providerModels'
+import { canChooseDefaultModel } from './settingsNavigation'
 import { resolveModelApiFormat, supportsClientIdentityOption, withoutClientIdentityOption } from '../../../../src/shared/modelApiFormats'
 import { hasProjectedCatalog, isAccountCatalog } from '../../../../src/shared/pairedProviderCatalog'
 import { baseProviderModelId as stripModel1mMarker, isFullProviderSettingsEnv } from '../../../../src/shared/providerModelSlots'
@@ -108,10 +110,10 @@ import { GROK_OFFICIAL_PROVIDER_ID } from '../../constants/grokOfficialProvider'
 import { DEEPSEEK_ACCOUNT_PROVIDER_ID } from '../../constants/deepseekAccountProvider'
 import { ApiError, getBaseUrl } from '../../api/client'
 import { connectionSignal, subscribeConnection } from '../../api/connectionLifetime'
-import { queueModelWrite } from '../../api/models'
+import { ModelWriteConflictError } from '../../api/models'
 import { getDesktopHost } from '../../lib/desktopHost'
 import {
-  API_KEY_JSON_PLACEHOLDER, maskSettingsJsonSecrets, providerSettingsEnvChanges, readCompatibilityFragment,
+  API_KEY_JSON_PLACEHOLDER, maskSettingsJsonSecrets, providerSettingsChanges, readCompatibilityFragment,
   restoreSettingsJsonSecrets, stripProviderSettingsJsonEnv,
 } from '../../lib/providerSettingsJson'
 import { cx } from '@/lib/cx'
@@ -341,6 +343,7 @@ type ProviderSettingsProps = {
   browserMode?: boolean
   loginPaneHost?: RefObject<HTMLDivElement>
   onLoginActive?: (active: boolean) => void
+  onDefaultModelVisibilityChange?: (visible: boolean) => void
 }
 
 export function ProviderSettings(props: ProviderSettingsProps) {
@@ -350,7 +353,8 @@ export function ProviderSettings(props: ProviderSettingsProps) {
   return <ProviderPanel key={connection} {...props} />
 }
 
-function ProviderPanel({ browserMode = false, loginPaneHost, onLoginActive }: ProviderSettingsProps) {
+function ProviderPanel({ browserMode = false, loginPaneHost, onLoginActive, onDefaultModelVisibilityChange }: ProviderSettingsProps) {
+  const providerState = useProviderStore()
   const {
     providers,
     providerOrder,
@@ -365,7 +369,7 @@ function ProviderPanel({ browserMode = false, loginPaneHost, onLoginActive }: Pr
     reorderProviders,
     activateProvider,
     testProvider,
-  } = useProviderStore()
+  } = providerState
   const t = useTranslation()
   const [editingProvider, setEditingProvider] = useState<SavedProvider | null>(null)
   /** A token picked from the EchoFlow account card; prefills a create dialog. */
@@ -393,6 +397,7 @@ function ProviderPanel({ browserMode = false, loginPaneHost, onLoginActive }: Pr
   const [isDeletingProvider, setIsDeletingProvider] = useState(false)
   const [actionError, setActionError] = useState<TranslationKey | null>(null)
   const activationRequest = useRef(0)
+  const [switchingDefault, setSwitchingDefault] = useState(false)
   const [testResults, setTestResults] = useState<Record<string, { loading: boolean; result?: ProviderTestResult }>>({})
   const discardTests = useCallback((ids: string[]) => {
     if (!ids.length) return
@@ -500,6 +505,7 @@ function ProviderPanel({ browserMode = false, loginPaneHost, onLoginActive }: Pr
     const request = ++activationRequest.current
     const owner = connectionSignal()
     setActionError(null)
+    setSwitchingDefault(true)
     try {
       await activateProvider(id)
     } catch (error) {
@@ -507,6 +513,8 @@ function ProviderPanel({ browserMode = false, loginPaneHost, onLoginActive }: Pr
       setActionError(error instanceof ProviderCredentialsMissingError
         ? 'settings.providers.credentialMissing'
         : 'publicAccess.genericError')
+    } finally {
+      if (!owner.aborted && request === activationRequest.current) setSwitchingDefault(false)
     }
   }
 
@@ -581,9 +589,42 @@ function ProviderPanel({ browserMode = false, loginPaneHost, onLoginActive }: Pr
     setCreatePresetId(presetId)
     setShowCreateModal(true)
   }
+  const handleProviderSaved = async (refreshFailed: boolean) => {
+    const owner = connectionSignal()
+    setActionError(null)
+    if (showCreateModal && workspace) {
+      setSelectedTab('api')
+      setQuery('')
+    }
+    try {
+      // Token creation goes through the account API and needs its own list refresh.
+      if (echoFlowDraft) await fetchProviders()
+      if (owner.aborted) return
+      if (refreshFailed || useProviderStore.getState().error) {
+        setActionError('settings.providers.savedRefreshFailed')
+      } else if (showCreateModal && !workspace) {
+        await useSettingsStore.getState().fetchAll()
+      }
+    } catch {
+      if (!owner.aborted) setActionError('settings.providers.savedRefreshFailed')
+    }
+  }
+
   const showMagpieBanner = !restricted && !searching && tab === 'api'
     && magpieState?.status.running === true && !magpieBannerDismissed
     && !providers.some(isMagpieProvider)
+
+  const catalogName = useSettingsStore(state => state.activeProviderName)
+  const catalogId = useSettingsStore(state => state.modelCatalogProviderId)
+  const hasModels = useSettingsStore(state => state.availableModels.length > 0)
+  const defaultModelLabel = t('echoflowsihub.model')
+  const canChooseDefault = listArrived && !switchingDefault && canChooseDefaultModel(providerState, {
+    hasModels, catalogName, catalogId, workspace, restricted, oauthAccount,
+  })
+  useLayoutEffect(() => {
+    onDefaultModelVisibilityChange?.(canChooseDefault)
+    return () => onDefaultModelVisibilityChange?.(false)
+  }, [canChooseDefault, onDefaultModelVisibilityChange])
 
   const renderProviderEntry = (item: ProviderListItem, match: ProviderSearchMatch | null) => {
     if (item.kind !== 'saved') {
@@ -713,6 +754,7 @@ function ProviderPanel({ browserMode = false, loginPaneHost, onLoginActive }: Pr
             <Button
               size="base"
               className={workspace || touch ? 'min-h-11' : undefined}
+              data-setting-title={t('settings.providers.addProvider')}
               onClick={() => openCreateModal()}
               icon={<Plus size={14} strokeWidth={1.75} aria-hidden="true" />}
             >
@@ -723,6 +765,15 @@ function ProviderPanel({ browserMode = false, loginPaneHost, onLoginActive }: Pr
       />
 
       {(actionError || providerLoadError) && <p role="alert" className="mt-4 text-[13px] text-[var(--color-error)]">{t(actionError ?? 'publicAccess.genericError')}</p>}
+      {canChooseDefault && (
+        <SettingsGroup className="mt-5">
+          <SettingsRow title={defaultModelLabel} description={catalogName ?? t('settings.providers.officialName')}>
+            <div className="w-full min-w-0 sm:w-64">
+              <ModelSelector key={activeId} appearance="field" ariaLabel={defaultModelLabel} lockedProviderId={activeId} />
+            </div>
+          </SettingsRow>
+        </SettingsGroup>
+      )}
       {!restricted && (
         <div
           data-testid="echoflow-api-official-provider"
@@ -883,11 +934,7 @@ function ProviderPanel({ browserMode = false, loginPaneHost, onLoginActive }: Pr
             setShowCreateModal(false)
             setEchoFlowDraft(null)
           }}
-          onCreated={() => {
-            setSelectedTab('api')
-            setQuery('')
-            setActionError(null)
-          }}
+          onSaved={handleProviderSaved}
           mode="create"
           presets={presets}
           initialPresetId={createPresetId}
@@ -910,6 +957,7 @@ function ProviderPanel({ browserMode = false, loginPaneHost, onLoginActive }: Pr
           browserMode={restricted}
           open={true}
           onClose={() => setEditingProvider(null)}
+          onSaved={handleProviderSaved}
           onEditSubmitted={() => discardTests([editingProvider.id])}
           mode="edit"
           provider={editingProvider}
@@ -1154,7 +1202,7 @@ type ProviderFormProps = {
   browserMode?: boolean
   open: boolean
   onClose: () => void
-  onCreated?: () => void
+  onSaved: (refreshFailed: boolean) => void
   onEditSubmitted?: () => void
   mode: 'create' | 'edit'
   provider?: SavedProvider
@@ -1602,10 +1650,10 @@ function openExternalUrl(url: string) {
     .catch(() => window.open(url, '_blank', 'noopener,noreferrer'))
 }
 
-function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, provider, presets, initialPresetId, onPickMagpie, echoFlowDraft, browserMode = false }: ProviderFormProps) {
-  const { createProvider, testConfig, fetchModels } = useProviderStore()
+function ProviderFormModal({ open, onClose, onSaved, onEditSubmitted, mode, provider, presets, initialPresetId, onPickMagpie, echoFlowDraft, browserMode = false }: ProviderFormProps) {
+  const { createProvider, updateProvider, fetchProviders, testConfig, fetchModels } = useProviderStore()
   const [owner] = useState(connectionSignal)
-  const fetchSettings = useSettingsStore((s) => s.fetchAll)
+  const [editingActive] = useState(() => provider?.id === useProviderStore.getState().activeId)
   const addToast = useUIStore((s) => s.addToast)
   const t = useTranslation()
   const baseUrlInputId = useId()
@@ -1762,11 +1810,12 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
     return useProviderStore.subscribe((next, previous) => {
       if (next.providers === previous.providers) return
       const saved = next.providers.find(row => row.id === provider.id)
+      // A versioned edit keeps its opening snapshot so a conflict leaves a copyable draft.
+      if (provider.editRevision && saved?.editRevision) return
       if (!sameProviderConnection(provider, saved)) onClose()
     })
   }, [provider, isSubmitting, onClose])
-  const [saveFailed, setSaveFailed] = useState(false)
-  const [credentialRequired, setCredentialRequired] = useState(false)
+  const [saveError, setSaveError] = useState<TranslationKey | null>(null)
   const [testResult, setTestResult] = useState<ProviderTestResult | null>(null)
   const [isTesting, setIsTesting] = useState(false)
   const testRequestRef = useRef(0)
@@ -1782,7 +1831,7 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
   // complete preview can express a deletion by omission.
   const [settingsJsonEdit, setSettingsJsonEdit] = useState<'full' | 'fragment'>()
   const settingsJsonUserEdited = settingsJsonEdit !== undefined
-  const [originalEnv, setOriginalEnv] = useState<Record<string, string> | null>()
+  const [originalSettings, setOriginalSettings] = useState<Record<string, unknown> | null>()
   const providerProxyBaseUrl = useMemo(() => getProviderProxyBaseUrl(), [])
   const currentProviderSettings = {
     settingsJsonUserEdited,
@@ -1812,8 +1861,11 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
       if (cancelled || owner.aborted) return
       providersApi.getSettings().then((settings) => {
         if (cancelled || owner.aborted) return
+        if (settings.env !== undefined && (!settings.env || typeof settings.env !== 'object' || Array.isArray(settings.env))) {
+          throw new Error('Invalid shared provider environment')
+        }
         const cleanedEnv = stripProviderSettingsJsonEnv((settings.env as Record<string, string>) || {}, presetDefaultEnvKeys)
-        setOriginalEnv(cleanedEnv)
+        setOriginalSettings(settings)
         if (providerSettingsRef.current.settingsJsonUserEdited) return
         const {
           compatibility,
@@ -1865,7 +1917,7 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
         setSettingsJson(JSON.stringify(writeCompatibilityJson(merged, apiFormat === 'anthropic' ? parseAnthropicBudgetForm(compatibility) : parseCompatibilityForm(compatibility)), null, 2))
       }).catch(() => {
         if (cancelled || owner.aborted) return
-        setOriginalEnv(null)
+        setOriginalSettings(null)
         if (!providerSettingsRef.current.settingsJsonUserEdited) {
           setSettingsJson((current) => current.trim() ? current : JSON.stringify({}, null, 2))
         }
@@ -1904,7 +1956,8 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
       return
     }
     setSettingsJsonEdit(undefined)
-    setOriginalEnv(undefined)
+    setOriginalSettings(undefined)
+    setSettingsJsonError(null)
     setSettingsLoadVersion(version => version + 1)
     setSelectedPreset(preset)
     setCompatibility(compatibilityForm())
@@ -1943,8 +1996,15 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
     || (apiFormat !== 'anthropic' && invalidCompatibilityNumber(compatibility.outputTokenLimit))
   const canTestConnection = !proxyUrlInvalid && !compatibilityInvalid && !!baseUrl.trim()
     && !!models.main.trim() && (keepSavedKey || hasCredential)
-  const waitingForSettings = settingsJsonUserEdited && !echoFlowDraft && originalEnv === undefined
-  const canSubmit = !waitingForSettings && canTestConnection && !!name.trim() && (!imageGeneration.enabled || !!imageGeneration.model.trim())
+  const settingsChanges = useMemo(() => {
+    if (!settingsJsonEdit || browserMode || settingsJsonError || !settingsJson.trim()) return []
+    const removeOmitted = settingsJsonEdit === 'full' && (!!echoFlowDraft || editingActive)
+    return providerSettingsChanges(originalSettings ?? {}, JSON.parse(settingsJson), presetDefaultEnvKeys, removeOmitted)
+  }, [settingsJsonEdit, browserMode, settingsJsonError, settingsJson, echoFlowDraft, editingActive, originalSettings, presetDefaultEnvKeys])
+  const waitingForSettings = settingsJsonUserEdited && originalSettings === undefined
+  const tokenSettingsUnsupported = !!echoFlowDraft && !waitingForSettings && settingsChanges.length > 0
+  const canSubmit = saveError !== 'settings.providers.editConflict' && !tokenSettingsUnsupported &&
+    !waitingForSettings && canTestConnection && !!name.trim() && (!imageGeneration.enabled || !!imageGeneration.model.trim())
     && !settingsJsonError && !autoCompactWindowErrorKey && modelContextWindowErrorSlots.length === 0
   const normalizedBaseUrl = normalizeProviderBaseUrl(baseUrl)
   const isPresetDefaultEndpoint = normalizedBaseUrl === normalizeProviderBaseUrl(echoFlowDraft ? echoFlowBaseUrl : selectedPreset.baseUrl)
@@ -2289,43 +2349,10 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
         }
       : undefined
     setIsSubmitting(true)
-    setSaveFailed(false)
-    setCredentialRequired(false)
+    setSaveError(null)
     try {
-      const saveSettings = async () => {
-        if (echoFlowDraft || browserMode || !settingsJson.trim()) return
-        if (settingsJsonUserEdited && originalEnv === null) throw new Error('Unable to load shared provider settings')
-        const parsed = restoreSettingsJsonSecrets(JSON.parse(settingsJson), settingsJson, apiKey)
-        const { providersApi } = await import('../../api/providers')
-        owner.throwIfAborted()
-        const settings = writeCompatibilityJson(parsed, storedCompatibility)
-        delete settings.requestCompatibility
-        delete settings.model
-        delete settings.modelContext
-        // The provider write owns the generated fields. Older hosts replace
-        // the entire env, so apply shared edits to a fresh copy just before PUT.
-        const { activeId } = useProviderStore.getState()
-        if (activeId) {
-          const changes = settingsJsonUserEdited && originalEnv && providerSettingsEnvChanges(
-            originalEnv, settings.env as Record<string, string>, presetDefaultEnvKeys,
-            activeId === provider?.id && settingsJsonEdit === 'full',
-          )
-          if (changes) {
-            const current = await providersApi.getSettings()
-            owner.throwIfAborted()
-            if (current.env !== undefined && (!current.env || typeof current.env !== 'object' || Array.isArray(current.env))) {
-              throw new Error('Unable to load shared provider settings')
-            }
-            const env = { ...current.env, ...changes.updates }
-            for (const key of changes.removed) delete env[key]
-            settings.env = env
-          } else {
-            delete settings.env
-          }
-        } else if (!isFullProviderSettingsEnv(parsed.env)) {
-          settings.env = { ...originalEnv, ...settings.env as Record<string, string> }
-        }
-        await providersApi.updateSettings(settings)
+      if (settingsJsonUserEdited && !originalSettings && !echoFlowDraft) {
+        throw new Error('Unable to load shared provider settings')
       }
 
       if (mode === 'create' && echoFlowDraft) {
@@ -2354,9 +2381,9 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
           notes: notes.trim() || undefined,
         })
       } else if (mode === 'create') {
-        if (!browserMode && settingsJson.trim()) await queueModelWrite(saveSettings)
         owner.throwIfAborted()
         await createProvider({
+          ...(settingsChanges.length && { settingsChanges }),
           presetId: selectedPreset.id,
           name: name.trim(),
           apiKey: apiKey.trim(),
@@ -2396,6 +2423,8 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
         }
         const modelContextWindows = editedModelContextWindows(provider.modelContextWindows, initialWindows, parsedModelContextWindows)
         const input: UpdateProviderInput = {
+          ...(provider.editRevision !== undefined && { expectedRevision: provider.editRevision }),
+          ...(settingsChanges.length && { settingsChanges }),
           name: name.trim(),
           baseUrl: baseUrl.trim(),
           authStrategy,
@@ -2415,22 +2444,30 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
         if (apiKey.trim() || (environmentAuth && keyEdited && !browserMode)) input.apiKey = apiKey.trim()
         // A rotation can keep the same preview and commit before a refresh fails.
         onEditSubmitted?.()
-        await saveProviderEdit(provider.id, input, saveSettings)
+        await updateProvider(provider.id, input)
       }
-      // Normal edits already refresh the active provider in the store.
-      if (owner.aborted) return
-      if (mode === 'create' && getPhoneWorkspace()) onCreated?.()
-      else if (echoFlowDraft) await fetchSettings()
-      if (!owner.aborted) onClose()
     } catch (error) {
       if (owner.aborted) return
-      setCredentialRequired(browserMode && error instanceof ApiError &&
-        !!error.body && typeof error.body === 'object' && 'code' in error.body &&
-        error.body.code === 'REMOTE_PROVIDER_CREDENTIAL_REQUIRED')
-      setSaveFailed(true)
-    } finally {
+      if (error instanceof ProviderRefreshError || error instanceof ModelWriteConflictError) {
+        onClose()
+        onSaved(true)
+        return
+      }
       setIsSubmitting(false)
+      if (browserMode && error instanceof ApiError && error.body && typeof error.body === 'object' &&
+          'code' in error.body && error.body.code === 'REMOTE_PROVIDER_CREDENTIAL_REQUIRED') {
+        setSaveError('h5Settings.credentialRequired')
+      } else if (!echoFlowDraft && error instanceof ApiError && error.status === 409) {
+        setSaveError('settings.providers.editConflict')
+        void fetchProviders()
+      } else {
+        setSaveError('publicAccess.genericError')
+      }
+      return
     }
+    if (owner.aborted) return
+    onClose()
+    onSaved(false)
   }
 
   const handleClose = () => {
@@ -2522,7 +2559,7 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
         touch && '[&_input:not([type=checkbox])]:min-h-11 [&_select]:min-h-11 [&_button]:min-h-11 [&_button]:min-w-11',
       )}>
         {browserMode && !getPhoneWorkspace()?.projectRoot && <p className="text-xs leading-5 text-[var(--color-text-secondary)]">{t('h5Settings.providerPrivacy')}</p>}
-        {saveFailed && <p role="alert" className="text-[13px] text-[var(--color-error)]">{t(credentialRequired ? 'h5Settings.credentialRequired' : 'publicAccess.genericError')}</p>}
+        {saveError && <p role="alert" className="text-[13px] text-[var(--color-error)]">{t(saveError)}</p>}
         {/* Preset chips */}
         {mode === 'create' && !echoFlowDraft && (
           <div>
@@ -2937,7 +2974,9 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
           <TextArea
             label={t('settings.providers.settingsJson')}
             aria-describedby={jsonHintId}
-            error={settingsJsonError ? t('settings.providers.jsonError', { error: settingsJsonError }) : undefined}
+            error={settingsJsonError
+              ? t('settings.providers.jsonError', { error: settingsJsonError })
+              : tokenSettingsUnsupported ? t('settings.providers.tokenSettingsUnsupported') : undefined}
             value={displayedSettingsJson}
             onChange={(e) => {
               const raw = e.target.value

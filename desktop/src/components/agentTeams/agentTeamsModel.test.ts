@@ -11,6 +11,7 @@ import {
   getMemberAvatarKey,
   inferTaskOwner,
   layoutWorkbenchTasks,
+  memberName,
   memberWaitingDependency,
   parseWorkbenchMessageBody,
   resolveMemberModel,
@@ -20,6 +21,7 @@ import {
   snapshotWithHistoricalMembers,
   stalledTaskOwnerState,
   taskOwnedByMember,
+  taskOwnerDisplayState,
   WORKBENCH_TASK_WIDTH,
 } from './agentTeamsModel'
 
@@ -57,6 +59,14 @@ function snapshot(tasks: TeamWorkbenchTask[]): TeamWorkbenchSnapshot {
 }
 
 describe('Agent Teams workbench model', () => {
+  it('uses the member name, role, short id and full id in that order', () => {
+    const worker: TeamMember = { agentId: 'builder@team-a', role: 'Frontend', status: 'idle' }
+    expect(memberName({ ...worker, name: 'Lin' })).toBe('Lin')
+    expect(memberName({ ...worker, name: '' })).toBe('Frontend')
+    expect(memberName({ ...worker, role: '' })).toBe('builder')
+    expect(memberName({ ...worker, role: '', agentId: '@team-a' })).toBe('@team-a')
+  })
+
   it('lays out dependency depth as horizontal lanes and keeps edge states honest', () => {
     const tasks = [
       task('1', 'completed'),
@@ -645,12 +655,65 @@ describe('Agent Teams stalled tasks', () => {
       ],
     )
     expect(frame.tasks.map(item => stalledTaskOwnerState(item, frame))).toEqual(['stopped', 'error', 'retrying', undefined])
+    expect(frame.tasks.map(item => taskOwnerDisplayState(item, frame))).toEqual(['stopped', 'error', 'retrying', undefined])
   })
 
   it('never marks finished, unstarted or unowned work as stalled', () => {
     const owner = member('stopper', { activity: 'stopped' })
     const frame = withMembers([task('1', 'completed', [], 'stopper'), task('2', 'pending', [], 'stopper'), task('3', 'in_progress')], [owner])
     expect(frame.tasks.map(item => stalledTaskOwnerState(item, frame))).toEqual([undefined, undefined, undefined])
+  })
+
+  describe('restarting task owner', () => {
+    const tasks = [
+      task('1', 'completed', [], 'builder'),
+      task('2', 'in_progress', ['1'], ' Builder@team-a '),
+      task('3', 'pending', ['2'], 'builder'),
+    ]
+
+    it('only shows a restart for started work owned by a teammate in the selected frame', () => {
+      const frame = withMembers(tasks, [
+        member('lead', { activity: 'restarting' }),
+        member('builder', { status: 'error', activity: 'restarting', lastError: 'Worker failed' }),
+      ])
+      expect(tasks.map(item => taskOwnerDisplayState(item, frame))).toEqual([undefined, 'restarting', undefined])
+      for (const owner of ['lead', 'missing', '', undefined]) {
+        expect(taskOwnerDisplayState({ ...tasks[1]!, owner }, frame)).toBeUndefined()
+      }
+      expect(taskOwnerDisplayState(tasks[1]!, { ...frame, deletedAt: frame.generatedAt })).toBeUndefined()
+    })
+
+    it('replays stopped, restarting and active turns without changing task counts or dependencies', () => {
+      const frames = [
+        withMembers(tasks, [member('builder', { activity: 'stopped' })]),
+        withMembers(tasks, [member('builder', { status: 'running', activity: 'restarting' })]),
+        withMembers(tasks, [member('builder', { status: 'running', activity: 'active' })]),
+      ]
+      function read(index: number) {
+        const frame = snapshotWithHistoricalMembers(frames, index)!
+        const byId = new Map(frame.tasks.map(item => [item.id, item]))
+        expect(frame.tasks.map(item => getWorkbenchTaskState(item, byId))).toEqual(['completed', 'running', 'blocked'])
+        expect(getWorkbenchProgress(frame)).toEqual({ completed: 1, total: 3, percent: 33 })
+        return [getMemberWorkState(frame.team.members[0]!), stalledTaskOwnerState(frame.tasks[1]!, frame)]
+      }
+
+      expect(read(2)).toEqual(['working', undefined])
+      expect(read(1)).toEqual(['restarting', undefined])
+      expect(read(0)).toEqual(['stopped', 'stopped'])
+    })
+
+    it('retires a restart when the owner leaves the roster and preserves the earlier failure', () => {
+      const restarting = member('builder', { status: 'error', activity: 'restarting', lastError: 'Worker failed' })
+      const frames = [withMembers(tasks, [restarting]), withMembers(tasks, [])]
+      const removed = snapshotWithHistoricalMembers(frames, 1)!
+      const historical = removed.team.members[0]!
+
+      expect(historical).toMatchObject({ status: 'error', lastError: 'Worker failed' })
+      expect(getMemberWorkState(historical)).toBe('exited')
+      expect(taskOwnerDisplayState(removed.tasks[1]!, removed)).toBeUndefined()
+      expect(stalledTaskOwnerState(removed.tasks[1]!, removed)).toBeUndefined()
+      expect(getMemberWorkState(snapshotWithHistoricalMembers(frames, 0)!.team.members[0]!)).toBe('restarting')
+    })
   })
 })
 

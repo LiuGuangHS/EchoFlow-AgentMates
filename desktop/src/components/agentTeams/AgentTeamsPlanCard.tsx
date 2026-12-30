@@ -19,6 +19,7 @@ import type { RuntimeSelection } from '@/types/runtime'
 import { CLAUDE_OFFICIAL_PROVIDER_ID } from '@/constants/openaiOfficialProvider'
 import { getBundledPresetReasoningProviderKind } from '@/config/providerPresets'
 import { getProviderModelCapabilityOverride } from '@/lib/runtimeSelection'
+import { isTeamMemberHeld } from '@/lib/teamRunning'
 import type { ReasoningEffortLevel } from '@/types/settings'
 import { normalizeModelReasoningEffort } from '../../../../src/shared/modelReasoning'
 import { isValidTeamMemberName, type TeamPlanRecord, type TeamPlanRuntime, type TeamPlanMember } from '../../../../src/shared/teamPlan'
@@ -110,7 +111,7 @@ export function AgentTeamsPlanCard({ sessionId }: { sessionId: string }) {
     if (canControlTeamPlan(plan.teamName, 'pause')) return <TeamRuntimeControls sessionId={sessionId} />
     const control = entry?.control
     if (!control) return null
-    const held = control.members.filter(member => member.selectable || member.state === 'waiting_approval' || member.state === 'unknown')
+    const held = control.members.filter(isTeamMemberHeld)
     const status = control.state === 'partial'
       ? `${t('delegation.paused')} · ${held.length}/${control.members.length}`
       : control.state === 'paused' ? t('delegation.paused')
@@ -355,6 +356,8 @@ export function AgentTeamsPlanCard({ sessionId }: { sessionId: string }) {
                         <Dropdown
                           key={plan.revision}
                           className="w-full" width="100%" maxHeight={200} placement="top"
+                          portal={false}
+                          skipDisabledOnHomeEnd
                           label={`${task.subject} · ${t('teamPlan.owner')}`}
                           value={owner?.id ?? ''}
                           items={[

@@ -1,4 +1,4 @@
-import { useState, useEffect, useId, useMemo, useRef, type KeyboardEvent } from 'react'
+import { useState, useEffect, useId, useLayoutEffect, useMemo, useReducer, useRef, type KeyboardEvent } from 'react'
 import { createPortal } from 'react-dom'
 import {
   ArrowUp,
@@ -12,7 +12,9 @@ import {
   Plus,
 } from 'lucide-react'
 import { usePickerPopover } from '@/components/controls/usePickerPopover'
+import { PhoneProjectPanel, phoneProjectWorkDir, type LocalProject } from '@/components/chat/PhoneProjectPicker'
 import { isImeComposing } from '@/lib/ime'
+import { connectionSignal, subscribeConnection } from '@/api/connectionLifetime'
 import { sessionsApi, type RecentProject } from '../../api/sessions'
 import { filesystemApi } from '../../api/filesystem'
 import { useTranslation } from '../../i18n'
@@ -42,6 +44,8 @@ type Props = {
   variant?: 'chip' | 'workbar'
   placeholder?: string
   isGitProject?: boolean
+  disabled?: boolean
+  localProject?: LocalProject
 }
 
 type BrowseTarget = { path?: string }
@@ -50,6 +54,16 @@ type Directory = Awaited<ReturnType<typeof filesystemApi.browse>>
 export type DirectoryPanelMode = 'recent' | 'browse'
 
 const DESKTOP_WORKTREE_MARKER = '/.claude/worktrees/'
+
+// The cache can outlive all open pickers. A new host may use the same paths.
+subscribeConnection(invalidateRecentProjectsCache)
+
+// A switch invalidates the draft input, folder navigation and loaded labels.
+function usePickerKey(localProject?: LocalProject) {
+  const [connection, reset] = useReducer((version: number) => version + 1, 0)
+  useLayoutEffect(() => subscribeConnection(reset), [])
+  return localProject ? JSON.stringify([connection, localProject.root]) : connection
+}
 
 function isDesktopRuntime() {
   return typeof window !== 'undefined' && getDesktopHost().isDesktop
@@ -124,6 +138,7 @@ function RecentProjectItem({
 
 type PanelProps = {
   value: string
+  localProject?: LocalProject
   /**
    * Fires for every way a directory can be chosen — a recent row, a browsed
    * folder, or the native dialog. The recent-project cache is invalidated
@@ -165,8 +180,14 @@ type PanelProps = {
  * inside that menu is what made choosing a directory in a fresh session cost
  * two clicks.
  */
-export function RecentProjectsPanel({
+export function RecentProjectsPanel(props: PanelProps) {
+  const key = usePickerKey(props.localProject)
+  return <ProjectPanel key={key} {...props} />
+}
+
+function ProjectPanel({
   value,
+  localProject,
   onSelect,
   touch = false,
   showRecentHeading = true,
@@ -176,6 +197,7 @@ export function RecentProjectsPanel({
   onCreateProject,
 }: PanelProps) {
   const t = useTranslation()
+  const [owner] = useState(connectionSignal)
   const [projects, setProjects] = useState<RecentProject[] | null>(null)
   const [browseTarget, setBrowseTarget] = useState<BrowseTarget | null>(null)
   const [response, setResponse] = useState<{ target: BrowseTarget; directory: Directory | null }>()
@@ -206,7 +228,7 @@ export function RecentProjectsPanel({
   // every project in the session history, not just the latest handful; the
   // 30s caches on both sides keep repeat opens cheap.
   useEffect(() => {
-    if (mode !== 'recent') return
+    if (mode !== 'recent' || owner.aborted) return
     const cachedProjects = getCachedRecentProjects()
     if (cachedProjects) {
       setProjects(cachedProjects)
@@ -217,45 +239,46 @@ export function RecentProjectsPanel({
     setProjects(null)
     sessionsApi.getRecentProjects(500, 5000)
       .then(({ projects: p }) => {
-        if (!active) return
+        if (!active || owner.aborted) return
         setCachedRecentProjects(p)
         setProjects(p)
         onProjectsChangeRef.current?.(p)
       })
-      .catch(() => { if (active) setProjects([]) })
+      .catch(() => { if (active && !owner.aborted) setProjects([]) })
     return () => { active = false }
-  }, [mode])
+  }, [mode, owner])
 
   useEffect(() => {
-    if (!browseTarget) return
+    if (!browseTarget || owner.aborted) return
     // Browsing replaces the button that opened the folder.
     if (document.activeElement === document.body) backRef.current?.focus({ preventScroll: true })
     const controller = new AbortController()
     const finish = (directory: Directory | null) => {
-      if (!controller.signal.aborted) setResponse({ target: browseTarget, directory })
+      if (!controller.signal.aborted && !owner.aborted) setResponse({ target: browseTarget, directory })
     }
     filesystemApi.browse(browseTarget.path, { signal: controller.signal })
       .then(directory => finish(directory.currentPath.trim() ? directory : null))
       .catch(() => finish(null))
     return () => controller.abort()
-  }, [browseTarget])
+  }, [browseTarget, owner])
 
   // Pointer users get a focused search box on open; on touch that would only
   // pop the software keyboard over the list they came for.
   useEffect(() => {
-    if (touch || mode !== 'recent') return
+    if (touch || localProject || mode !== 'recent') return
     const frame = requestAnimationFrame(() => searchRef.current?.focus())
     return () => cancelAnimationFrame(frame)
-  }, [mode, touch])
+  }, [mode, touch, localProject])
 
   const filteredProjects = useMemo(() => {
     // Recompute when a rename lands even though `projects` itself is unchanged.
     void displayNameRevision
+    if (localProject) return []
     return fuzzyFilter(projects ?? [], query, (project) => [
       resolveProjectDisplayName(project.realPath) || project.repoName || project.projectName,
       project.realPath,
     ])
-  }, [projects, query, displayNameRevision])
+  }, [projects, query, displayNameRevision, localProject])
 
   useEffect(() => {
     setSelectedIndex(0)
@@ -276,6 +299,7 @@ export function RecentProjectsPanel({
   // Every selection path funnels through here, including the native dialog —
   // which used to call `onChange` directly and so left a stale cache behind.
   const handleSelect = (path: string) => {
+    if (owner.aborted) return
     invalidateRecentProjectsCache()
     onSelect(path)
   }
@@ -299,6 +323,17 @@ export function RecentProjectsPanel({
       // Web browser: directory tree via backend API
       loadBrowseDir(value || undefined)
     }
+  }
+
+  if (localProject) {
+    return (
+      <PhoneProjectPanel
+        {...localProject}
+        workDir={value}
+        recentPaths={projects?.map(project => project.realPath)}
+        onSelect={handleSelect}
+      />
+    )
   }
 
   if (browseTarget) {
@@ -483,14 +518,24 @@ export function RecentProjectsPanel({
   )
 }
 
-export function DirectoryPicker({ value, onChange, variant = 'chip', isGitProject = false, placeholder }: Props) {
+export function DirectoryPicker(props: Props) {
+  const key = usePickerKey(props.localProject)
+  return <DirectoryField key={key} {...props} />
+}
+
+function DirectoryField({
+  value, onChange, variant = 'chip', isGitProject = false, placeholder, disabled, localProject,
+}: Props) {
   const t = useTranslation()
   const [isOpen, setIsOpen] = useState(false)
   const [mode, setMode] = useState<DirectoryPanelMode>('recent')
   const [projects, setProjects] = useState<RecentProject[]>([])
   const triggerRef = useRef<HTMLButtonElement>(null)
   const dropdownRef = useRef<HTMLDivElement>(null)
-  const isMobileBrowser = useMobileViewport() && !isDesktopRuntime()
+  const isMobileBrowser = (useMobileViewport() && !isDesktopRuntime()) || !!localProject
+  useLayoutEffect(() => {
+    if (disabled) setIsOpen(false)
+  }, [disabled])
   const { position, closePicker } = usePickerPopover({
     open: isOpen,
     sheet: isMobileBrowser,
@@ -504,10 +549,10 @@ export function DirectoryPicker({ value, onChange, variant = 'chip', isGitProjec
     preferredHeight: 380,
   })
 
-  const handleSelect = (path: string) => {
+  const handleSelect = (path: string, select = onChange) => {
     // A native folder dialog can outlive the field that requested it.
-    if (!triggerRef.current?.isConnected) return
-    onChange(path)
+    if (!triggerRef.current?.isConnected || triggerRef.current.disabled) return
+    select(path)
     closePicker()
     setMode('recent')
   }
@@ -540,21 +585,27 @@ export function DirectoryPicker({ value, onChange, variant = 'chip', isGitProjec
   const selectedLabel = selectedDisplayName || selectedProject?.repoName || selectedProject?.projectName || projectNameFromPath(value)
   const ProjectIcon = selectedProject?.isGit || isGitProject ? FolderGit2 : Folder
   const TriggerIcon = value ? ProjectIcon : FolderOpen
-  const triggerLabel = value ? selectedLabel : placeholder ?? t('dirPicker.selectProject')
+  const triggerLabel = localProject
+    ? phoneProjectWorkDir(localProject.root, value).slice(localProject.root.length + 1) || t('mobile.workspace.defaultProject')
+    : value ? selectedLabel : placeholder ?? t('dirPicker.selectProject')
   const iconSize = isWorkbar ? 16 : 14
 
   const containerClassName = isWorkbar
     ? `relative min-w-0 ${isMobileBrowser ? 'flex-1' : 'max-w-[320px] shrink'}`
-    : 'relative'
+    : 'relative min-w-0 max-w-full'
 
   const dropdownClassName = 'fixed z-[var(--z-dropdown)] flex flex-col overflow-y-auto rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] p-1 shadow-[var(--shadow-dropdown)]'
   const dialog = isOpen && !isMobileBrowser ? triggerRef.current?.closest<HTMLElement>('[aria-modal="true"]') : null
   // The anchor and fixed offsets are already measured in viewport pixels.
   const zoom = dialog?.currentCSSZoom ? 1 / dialog.currentCSSZoom : undefined
-  const dropdownTitle = mode === 'recent' ? t('dirPicker.recent') : t('dirPicker.chooseProjectFolder')
+  const dropdownTitle = localProject ? t('mobile.workspace.localProject')
+    : mode === 'recent' ? t('dirPicker.recent') : t('dirPicker.chooseProjectFolder')
   const dropdownContent = (
-    <RecentProjectsPanel
+    <ProjectPanel
       value={value}
+      localProject={localProject?.onRetarget
+        ? { ...localProject, onRetarget: path => handleSelect(path, localProject.onRetarget) }
+        : localProject}
       onSelect={handleSelect}
       touch={isMobileBrowser}
       showRecentHeading={!isMobileBrowser}
@@ -567,7 +618,7 @@ export function DirectoryPicker({ value, onChange, variant = 'chip', isGitProjec
           dropdownRef.current?.focus({ preventScroll: true })
         }
       }}
-      onProjectsChange={setProjects}
+      onProjectsChange={localProject ? undefined : setProjects}
     />
   )
 
@@ -575,7 +626,9 @@ export function DirectoryPicker({ value, onChange, variant = 'chip', isGitProjec
     <div className={containerClassName} onKeyDown={handlePanelKey}>
       <Button
         ref={triggerRef}
-        variant={isWorkbar || value ? 'secondary' : 'ghost'}
+        variant={!localProject && (isWorkbar || value) ? 'secondary' : 'ghost'}
+        disabled={disabled}
+        aria-haspopup={isMobileBrowser ? 'dialog' : undefined}
         size={isWorkbar ? 'md' : 'sm'}
         aria-expanded={isOpen}
         onClick={() => {
@@ -583,7 +636,7 @@ export function DirectoryPicker({ value, onChange, variant = 'chip', isGitProjec
           setMode('recent')
         }}
         className={`min-w-0 max-w-full ${isMobileBrowser ? 'min-h-11' : 'min-h-7'}`}
-        title={value || triggerLabel}
+        title={localProject ? triggerLabel : value || triggerLabel}
         icon={<TriggerIcon size={iconSize} strokeWidth={1.75} aria-hidden="true" className="shrink-0 text-[var(--color-text-tertiary)]" />}
       >
         <span className="min-w-0 truncate">{triggerLabel}</span>

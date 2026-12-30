@@ -20,6 +20,7 @@ import {
   SettingsRow,
   SettingsSection,
   SettingsSwitchRow,
+  SettingsSwitchStatus,
 } from '@/components/settings/SettingsSection'
 import { Dropdown } from '@/components/ui/Dropdown'
 import { SegmentedControl } from '@/components/ui/SegmentedControl'
@@ -39,7 +40,7 @@ import { getDesktopHost } from '../../lib/desktopHost'
 import { getDesktopNotificationPermission, notifyDesktop, getDesktopNotificationPlatform, openDesktopNotificationSettings, requestDesktopNotificationPermission, type DesktopNotificationPermission } from '../../lib/desktopNotifications'
 import { NetworkTimeoutField } from './NetworkTimeoutField'
 import { useNetworkDraft } from './useNetworkDraft'
-import { webSearchModeItems } from '../settings/shared'
+import { webSearchModeItems } from './shared'
 import { isTouchH5Document } from '../../lib/touchH5'
 import { RemoteBrowserSettings } from '../BrowserUseSettings'
 import { ChatAppearanceSettings } from './ChatAppearanceSettings'
@@ -53,8 +54,13 @@ import { SessionRetentionSettings } from './SessionRetentionSettings'
 // An OS prompt can outlive this panel and the connection that started it.
 let pendingNotificationPrompt: Promise<DesktopNotificationPermission> | undefined
 
-export function GeneralSettings({ phoneAutomation }: { phoneAutomation?: PhoneAutomation }) {
+export function GeneralSettings({ phoneAutomation, onBrowserVisibilityChange }: {
+  phoneAutomation?: PhoneAutomation
+  onBrowserVisibilityChange?: (visible: boolean) => void
+}) {
   const workspace = getPhoneWorkspace()
+  const paired = !!workspace && (workspace.remote || !workspace.projectRoot)
+  const browserSection = useRef<HTMLDivElement>(null)
   const {
     nextPromptSuggestionsEnabled,
     setNextPromptSuggestionsEnabled,
@@ -68,13 +74,9 @@ export function GeneralSettings({ phoneAutomation }: { phoneAutomation?: PhoneAu
     setLocale,
     chatSendBehavior,
     setChatSendBehavior,
-    skipWebFetchPreflight,
-    setSkipWebFetchPreflight,
     desktopNotificationsEnabled,
     desktopNotificationsSaveStatus,
     setDesktopNotificationsEnabled,
-    webSearch,
-    setWebSearch,
     traceCapture,
     setTraceCaptureEnabled,
     responseLanguage,
@@ -88,8 +90,8 @@ export function GeneralSettings({ phoneAutomation }: { phoneAutomation?: PhoneAu
   } = useSettingsStore()
   const { connection, owner } = useSettingsConnection()
   const t = useTranslation()
-  const [webSearchDraft, setWebSearchDraft] = useState(webSearch)
   const network = useNetworkDraft()
+  const { webSearchDraft } = network
   const [notificationPermission, setNotificationPermission] = useState<DesktopNotificationPermission>('default')
   const [notificationActionRunning, setNotificationActionRunning] = useState(false)
   const notificationIntent = useRef(0)
@@ -116,39 +118,58 @@ export function GeneralSettings({ phoneAutomation }: { phoneAutomation?: PhoneAu
     () => openTargets.filter((target) => target.kind === 'ide'),
     [openTargets],
   )
-  const webSearchDirty = JSON.stringify(webSearchDraft) !== JSON.stringify(webSearch)
   const uiZoomPercent = Math.round(uiZoomDraft * 100)
   const activeConfigDir = appMode.activeConfigDir ?? (appMode.mode === 'portable' ? appMode.portableDir : null)
   const configDirSource = appMode.configDirSource ?? (appMode.mode === 'portable' ? 'portable' : 'system')
   const isEnvironmentConfigDir = configDirSource === 'environment'
 
-  useEffect(() => {
-    setWebSearchDraft(webSearch)
-  }, [webSearch])
+  useLayoutEffect(() => {
+    const section = browserSection.current
+    if (!section || !onBrowserVisibilityChange) return
+    // The remote switch already checks the grant and handles retries and revocation.
+    const update = () => onBrowserVisibilityChange(!!section.querySelector('[role="switch"]'))
+    const observer = new MutationObserver(update)
+    observer.observe(section, { childList: true, subtree: true })
+    update()
+    return () => {
+      observer.disconnect()
+      onBrowserVisibilityChange(false)
+    }
+  }, [workspace, connection, onBrowserVisibilityChange])
 
   useEffect(() => {
     if (!workspace) void ensureOpenTargets()
   }, [ensureOpenTargets, workspace])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     setSubagentLimitInput(String(maxConcurrentSubagents ?? ''))
-  }, [maxConcurrentSubagents])
+  }, [maxConcurrentSubagents, owner])
+
+  useLayoutEffect(() => {
+    setCompactDraft(null)
+    setCompactSaving(false)
+    setCompactError(null)
+    setPendingOutputRetry(null)
+    setOutputRetryFailed(false)
+    setSubagentLimitSaving(false)
+    setSubagentLimitError(null)
+  }, [owner])
 
   async function saveOutputRetry(value: typeof outputLimitRetry) {
-    if (pendingOutputRetry !== null) return
+    if (owner.aborted || pendingOutputRetry !== null) return
     setPendingOutputRetry(value)
     setOutputRetryFailed(false)
     try {
       await setOutputLimitRetry(value)
     } catch {
-      setOutputRetryFailed(true)
+      if (!owner.aborted) setOutputRetryFailed(true)
     } finally {
-      setPendingOutputRetry(null)
+      if (!owner.aborted) setPendingOutputRetry(null)
     }
   }
 
   async function saveCompactPercent() {
-    if (compactDraft === null) return
+    if (owner.aborted || compactDraft === null) return
     const input = compactDraft.trim()
     const value = input === '' ? null : Number(input)
     if (!/^\d*$/.test(input) || !isAutoCompactPercent(value)) {
@@ -158,16 +179,18 @@ export function GeneralSettings({ phoneAutomation }: { phoneAutomation?: PhoneAu
     setCompactSaving(true)
     try {
       await setAutoCompactPercent(value)
+      if (owner.aborted) return
       setCompactDraft(null)
       setCompactError(null)
     } catch {
-      setCompactError('SaveFailed')
+      if (!owner.aborted) setCompactError('SaveFailed')
     } finally {
-      setCompactSaving(false)
+      if (!owner.aborted) setCompactSaving(false)
     }
   }
 
   async function handleSubagentLimitSave() {
+    if (owner.aborted) return
     const input = subagentLimitInput.trim()
     const value = input === '' ? null : Number(input)
     if ((input !== '' && !/^\d+$/.test(input)) || !isMaxConcurrentSubagents(value)) {
@@ -179,9 +202,9 @@ export function GeneralSettings({ phoneAutomation }: { phoneAutomation?: PhoneAu
     try {
       await setMaxConcurrentSubagents(value)
     } catch {
-      setSubagentLimitError(t('settings.general.subagentConcurrencySaveFailed'))
+      if (!owner.aborted) setSubagentLimitError(t('settings.general.subagentConcurrencySaveFailed'))
     } finally {
-      setSubagentLimitSaving(false)
+      if (!owner.aborted) setSubagentLimitSaving(false)
     }
   }
 
@@ -250,24 +273,6 @@ export function GeneralSettings({ phoneAutomation }: { phoneAutomation?: PhoneAu
   const selectedResponseLanguageLabel =
     RESPONSE_LANGUAGES.find(({ value }) => value === responseLanguage)?.label ??
       (workspace ? responseLanguage : RESPONSE_LANGUAGES[0]!.label)
-
-  const NETWORK_PROXY_MODES: Array<{ value: NetworkProxyMode; label: string; description: string }> = [
-    {
-      value: 'direct',
-      label: t('settings.general.networkProxyModeDirect'),
-      description: t('settings.general.networkProxyModeDirectDescription'),
-    },
-    {
-      value: 'system',
-      label: t('settings.general.networkProxyModeSystem'),
-      description: t('settings.general.networkProxyModeSystemDescription'),
-    },
-    {
-      value: 'manual',
-      label: t('settings.general.networkProxyModeManual'),
-      description: t('settings.general.networkProxyModeManualDescription'),
-    },
-  ]
 
   const CHAT_SEND_BEHAVIORS: Array<{ value: ChatSendBehavior; label: string; description: string }> = [
     {
@@ -471,9 +476,11 @@ export function GeneralSettings({ phoneAutomation }: { phoneAutomation?: PhoneAu
     </SettingsSection>
   )
 
-  const selectedProxyMode = NETWORK_PROXY_MODES.find((mode) => mode.value === network.proxy.mode)
+  const selectedProxyMode = network.proxyModes.find(mode => mode.value === network.proxy.mode)
   const selectedSendBehavior = CHAT_SEND_BEHAVIORS.find((option) => option.value === chatSendBehavior)
-  const reportSaveError = () => addToast({ type: 'error', message: t('publicAccess.genericError') })
+  const reportSaveError = () => {
+    if (!owner.aborted) addToast({ type: 'error', message: t('publicAccess.genericError') })
+  }
 
   async function saveResponseLanguage(value: string) {
     if (owner.aborted) return
@@ -543,7 +550,7 @@ export function GeneralSettings({ phoneAutomation }: { phoneAutomation?: PhoneAu
       {(workspace || !isTouchH5Document()) && <TabBehaviorSettings />}
 
       {/* Everything a new session starts from, in one card. */}
-      <AgentPreferences>
+      <AgentPreferences key={connection}>
         <SettingsRow
           title={t('settings.general.chatSendBehaviorTitle')}
           description={selectedSendBehavior?.description ?? t('settings.general.chatSendBehaviorDescription')}
@@ -568,7 +575,7 @@ export function GeneralSettings({ phoneAutomation }: { phoneAutomation?: PhoneAu
           />
         )}
         <RuntimeBehaviorSettings inline>
-          {!workspace && <SettingsRow
+          {!paired && <SettingsRow
             title={t('settings.general.autoCompactPercentTitle')}
             description={t('settings.general.autoCompactPercentDescription')}
             data-testid="auto-compact-percent"
@@ -576,7 +583,7 @@ export function GeneralSettings({ phoneAutomation }: { phoneAutomation?: PhoneAu
             <Input
               type="text"
               inputMode="numeric"
-              size="md"
+              size={workspace ? 'xl' : 'md'}
               containerClassName="w-[120px]"
               aria-label={t('settings.general.autoCompactPercentTitle')}
               placeholder={t('settings.general.autoCompactPercentDefault')}
@@ -597,12 +604,13 @@ export function GeneralSettings({ phoneAutomation }: { phoneAutomation?: PhoneAu
               {t('common.save')}
             </Button>
           </SettingsRow>}
-          {!workspace && <SettingsRow
+          {!paired && <SettingsRow
             title={t('settings.general.outputLimitRetryTitle')}
             description={t('settings.general.outputLimitRetryDescription')}
           >
             <SelectField<typeof outputLimitRetry>
               labelHidden
+              size={workspace ? 'xl' : 'lg'}
               label={t('settings.general.outputLimitRetryTitle')}
               value={pendingOutputRetry ?? outputLimitRetry}
               options={[
@@ -648,9 +656,23 @@ export function GeneralSettings({ phoneAutomation }: { phoneAutomation?: PhoneAu
             />
           </SettingsRow>
         )}
-        {!workspace && <LeanModeSettings />}
+        {!paired && <LeanModeSettings />}
+        {paired && typeof phoneAutomation?.leanModeEnabled === 'boolean' && (
+          <SettingsSwitchStatus
+            title={t('settings.general.leanModeEnabled')}
+            description={t('settings.general.leanModeDescription')}
+            checked={phoneAutomation.leanModeEnabled}
+          />
+        )}
+        {paired && typeof phoneAutomation?.skipWebFetchPreflight === 'boolean' && (
+          <SettingsSwitchStatus
+            title={t('settings.general.webFetchPreflightEnabled')}
+            description={t('settings.general.webFetchPreflightDescription')}
+            checked={phoneAutomation.skipWebFetchPreflight}
+          />
+        )}
         <AgentAutomationSettings inline phoneAutomation={phoneAutomation}>
-          {!workspace && <SettingsRow
+          {!paired && <SettingsRow
             title={t('settings.general.subagentConcurrencyTitle')}
             description={t('settings.general.subagentConcurrencyDescription')}
             help={<SettingsHelpTopic topic="subagents" />}
@@ -664,7 +686,7 @@ export function GeneralSettings({ phoneAutomation }: { phoneAutomation?: PhoneAu
             <Input
               type="text"
               inputMode="numeric"
-              size="md"
+              size={workspace ? 'xl' : 'md'}
               containerClassName="w-[180px]"
               aria-label={t('settings.general.subagentConcurrencyTitle')}
               placeholder={t('settings.general.subagentConcurrencyUnlimited')}
@@ -739,7 +761,7 @@ export function GeneralSettings({ phoneAutomation }: { phoneAutomation?: PhoneAu
               size="sm"
               value={network.proxy.mode}
               onChange={mode => network.changeProxy({ mode })}
-              items={NETWORK_PROXY_MODES.map(({ value, label }) => ({ value, label, disabled: network.pending }))}
+              items={network.proxyModes.map(({ value, label }) => ({ value, label, disabled: network.pending }))}
             />
             {selectedProxyMode && (
               <p className="mt-2 text-xs leading-[1.5] text-[var(--color-text-tertiary)]">{selectedProxyMode.description}</p>
@@ -756,6 +778,7 @@ export function GeneralSettings({ phoneAutomation }: { phoneAutomation?: PhoneAu
                 size="md"
                 containerClassName="w-full sm:w-[260px]"
                 className="font-mono text-xs"
+                disabled={network.pending}
                 value={network.proxy.url}
                 placeholder="http://127.0.0.1:7890"
                 autoComplete="off"
@@ -766,7 +789,7 @@ export function GeneralSettings({ phoneAutomation }: { phoneAutomation?: PhoneAu
             </SettingsRow>
           )}
 
-          <NetworkTimeoutField layout="row" timeout={network.timeout} disabled={network.pending} />
+          <NetworkTimeoutField layout="row" timeout={network.timeout} disabled={network.timeoutLocked} />
 
           <SettingsBlock className="flex items-center justify-between gap-4">
             <div className="min-w-0 text-xs leading-[1.5]">
@@ -797,8 +820,9 @@ export function GeneralSettings({ phoneAutomation }: { phoneAutomation?: PhoneAu
                 <span>{t('settings.general.webFetchPreflightHint')}</span>
               </>
             )}
-            checked={skipWebFetchPreflight}
-            onChange={(enabled) => void setSkipWebFetchPreflight(enabled)}
+            disabled={network.pending}
+            checked={network.skipWebFetchPreflight}
+            onChange={network.changePreflight}
           />
         </SettingsGroup>
       </SettingsSection>
@@ -811,8 +835,8 @@ export function GeneralSettings({ phoneAutomation }: { phoneAutomation?: PhoneAu
               layout="fill"
               size="sm"
               value={webSearchDraft.mode ?? 'auto'}
-              onChange={(mode) => setWebSearchDraft({ ...webSearchDraft, mode })}
-              items={webSearchModeItems(t)}
+              onChange={mode => network.changeWebSearch({ mode })}
+              items={webSearchModeItems(t).map(item => ({ ...item, disabled: network.pending }))}
             />
             <p className="mt-2 text-xs leading-[1.5] text-[var(--color-text-tertiary)]">{t('settings.general.webSearchHint')}</p>
           </SettingsBlock>
@@ -839,15 +863,11 @@ export function GeneralSettings({ phoneAutomation }: { phoneAutomation?: PhoneAu
               type="password"
               size="md"
               containerClassName="w-full sm:w-[260px]"
+              disabled={network.pending}
               value={webSearchDraft.tavilyApiKey ?? ''}
               placeholder="tvly-..."
               autoComplete="off"
-              onChange={(event) =>
-                setWebSearchDraft({
-                  ...webSearchDraft,
-                  tavilyApiKey: event.target.value,
-                })
-              }
+              onChange={event => network.changeWebSearch({ tavilyApiKey: event.currentTarget.value })}
             />
           </SettingsRow>
           <SettingsRow
@@ -873,15 +893,11 @@ export function GeneralSettings({ phoneAutomation }: { phoneAutomation?: PhoneAu
               type="password"
               size="md"
               containerClassName="w-full sm:w-[260px]"
+              disabled={network.pending}
               value={webSearchDraft.braveApiKey ?? ''}
               placeholder={t('settings.general.webSearchBravePlaceholder')}
               autoComplete="off"
-              onChange={(event) =>
-                setWebSearchDraft({
-                  ...webSearchDraft,
-                  braveApiKey: event.target.value,
-                })
-              }
+              onChange={event => network.changeWebSearch({ braveApiKey: event.currentTarget.value })}
             />
           </SettingsRow>
           <SettingsRow
@@ -907,15 +923,11 @@ export function GeneralSettings({ phoneAutomation }: { phoneAutomation?: PhoneAu
               type="password"
               size="md"
               containerClassName="w-full sm:w-[260px]"
+              disabled={network.pending}
               value={webSearchDraft.deepseekApiKey ?? ''}
               placeholder={t('settings.general.webSearchDeepSeekPlaceholder')}
               autoComplete="off"
-              onChange={(event) =>
-                setWebSearchDraft({
-                  ...webSearchDraft,
-                  deepseekApiKey: event.target.value,
-                })
-              }
+              onChange={event => network.changeWebSearch({ deepseekApiKey: event.currentTarget.value })}
             />
           </SettingsRow>
           <SettingsBlock className="flex justify-end">
@@ -923,8 +935,8 @@ export function GeneralSettings({ phoneAutomation }: { phoneAutomation?: PhoneAu
               size="base"
               variant="secondary"
               className="whitespace-nowrap"
-              disabled={!webSearchDirty}
-              onClick={() => void setWebSearch(webSearchDraft)}
+              disabled={!network.webSearchDirty}
+              onClick={() => void network.saveWebSearch()}
             >
               {t('settings.general.webSearchSave')}
             </Button>
@@ -1007,7 +1019,11 @@ export function GeneralSettings({ phoneAutomation }: { phoneAutomation?: PhoneAu
   return (
     <div className="w-full min-w-0">
       {preferences}
-      {workspace?.remote && <RemoteBrowserSettings />}
+      {workspace?.remote && (
+        <div className="contents" ref={browserSection}>
+          <RemoteBrowserSettings key={connection} />
+        </div>
+      )}
       {desktopSections}
     </div>
   )

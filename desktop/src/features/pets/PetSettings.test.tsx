@@ -1,12 +1,15 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import '@testing-library/jest-dom'
-import type { DesktopPetPreferences } from '../../api/desktopUiPreferences'
+import { ApiError } from '@/api/client'
+import { endConnection } from '@/api/connectionLifetime'
+import type { DesktopPetPreferences, DesktopPetPreferencesUpdateResponse } from '../../api/desktopUiPreferences'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { PetSettings } from './PetSettings'
 
 const {
   getPreferencesMock,
+  getPetPreferencesMock,
   updatePetPreferencesMock,
   listPetsMock,
   createFromImageMock,
@@ -19,6 +22,7 @@ const {
   onVisibilityChangedMock,
 } = vi.hoisted(() => ({
   getPreferencesMock: vi.fn(),
+  getPetPreferencesMock: vi.fn(),
   updatePetPreferencesMock: vi.fn(),
   listPetsMock: vi.fn(),
   createFromImageMock: vi.fn(),
@@ -44,6 +48,7 @@ vi.mock('../../api/desktopUiPreferences', async () => {
     desktopUiPreferencesApi: {
       ...actual.desktopUiPreferencesApi,
       getPreferences: getPreferencesMock,
+      getPetPreferences: getPetPreferencesMock,
       updatePetPreferences: updatePetPreferencesMock,
     },
   }
@@ -104,6 +109,7 @@ describe('PetSettings', () => {
     let persistedPet = { ...defaultPetPreferences }
     useSettingsStore.setState({ locale: 'en' })
     getPreferencesMock.mockReset()
+    getPetPreferencesMock.mockReset()
     updatePetPreferencesMock.mockReset()
     listPetsMock.mockReset()
     createFromImageMock.mockReset()
@@ -117,6 +123,7 @@ describe('PetSettings', () => {
     onVisibilityChangedMock.mockReset()
 
     getPreferencesMock.mockResolvedValue(preferencesResponse(defaultPetPreferences))
+    getPetPreferencesMock.mockImplementation(async () => ({ exists: true, pet: { ...persistedPet } }))
     listPetsMock.mockResolvedValue({
       pets: [{
         id: 'custom:moon-cat',
@@ -272,6 +279,200 @@ describe('PetSettings', () => {
       expect(updatePetPreferencesMock).toHaveBeenCalledWith({ size: 176 })
       expect(updatePetPreferencesMock).toHaveBeenCalledWith({ motionEnabled: false })
       expect(updatePetPreferencesMock).toHaveBeenCalledWith({ showTaskPanel: true })
+    })
+  })
+
+  describe('pet preference writes', () => {
+    async function openSettings() {
+      render(<PetSettings />)
+      const slider = await screen.findByRole('slider', { name: 'Pet size' })
+      expect(slider).toHaveValue('144')
+      return (size: number) => fireEvent.change(slider, { target: { value: String(size) } })
+    }
+
+    function expectSize(size: number) {
+      const slider = screen.getByRole('slider', { name: 'Pet size' })
+      expect(slider).toHaveValue(String(size))
+      expect(slider).toHaveAttribute('aria-valuetext', `${size}px`)
+      expect(screen.getByText(`${size}px`, { selector: 'output' })).toBeInTheDocument()
+    }
+
+    it('restores the last confirmed size when two consecutive writes are refused', async () => {
+      const first = Promise.withResolvers<never>()
+      const second = Promise.withResolvers<never>()
+      updatePetPreferencesMock.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise)
+      const resize = await openSettings()
+      resize(152)
+      resize(160)
+      expectSize(160)
+
+      await act(async () => { first.reject(new ApiError(409, null)) })
+      expect(updatePetPreferencesMock.mock.calls).toEqual([[{ size: 152 }], [{ size: 160 }]])
+      await act(async () => { second.reject(new ApiError(409, null)) })
+      expectSize(144)
+      expect(screen.getByRole('alert')).toHaveTextContent('Pet preferences could not be saved.')
+      expect(getPetPreferencesMock).not.toHaveBeenCalled()
+    })
+
+    it('orders size writes while allowing the animation switch to save independently', async () => {
+      const first = Promise.withResolvers<DesktopPetPreferencesUpdateResponse>()
+      updatePetPreferencesMock.mockReturnValueOnce(first.promise)
+      const resize = await openSettings()
+      const motion = screen.getByRole('switch', { name: 'Play animations' })
+      resize(152)
+      resize(176)
+      await act(async () => { fireEvent.click(motion) })
+      expectSize(176)
+      const pending = updatePetPreferencesMock.mock.calls.slice()
+      await act(async () => { first.resolve({ ok: true, pet: { ...defaultPetPreferences, size: 152 } }) })
+      expect(pending).toEqual([[{ size: 152 }], [{ motionEnabled: false }]])
+      expect(updatePetPreferencesMock).toHaveBeenNthCalledWith(3, { size: 176 })
+      expectSize(176)
+      expect(motion).not.toBeChecked()
+      expect(showPetMock).not.toHaveBeenCalled()
+    })
+
+    it('keeps a newer choice of the same size after an earlier refusal', async () => {
+      const first = Promise.withResolvers<never>()
+      updatePetPreferencesMock.mockReturnValueOnce(first.promise)
+      const resize = await openSettings()
+      resize(152)
+      resize(160)
+      resize(152)
+      await act(async () => { first.reject(new ApiError(403, null)) })
+      expect(updatePetPreferencesMock.mock.calls).toEqual([[{ size: 152 }], [{ size: 160 }], [{ size: 152 }]])
+      expectSize(152)
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    })
+
+    it('applies other fields from a focus read without overwriting a concurrent size save', async () => {
+      const write = Promise.withResolvers<DesktopPetPreferencesUpdateResponse>()
+      const read = Promise.withResolvers<ReturnType<typeof preferencesResponse>>()
+      updatePetPreferencesMock.mockReturnValueOnce(write.promise)
+      const resize = await openSettings()
+      getPreferencesMock.mockReturnValueOnce(read.promise)
+      resize(176)
+      window.dispatchEvent(new Event('focus'))
+      await act(async () => { write.resolve({ ok: true, pet: { ...defaultPetPreferences, size: 176 } }) })
+      await act(async () => { read.resolve(preferencesResponse({ ...defaultPetPreferences, showTaskPanel: true })) })
+
+      expectSize(176)
+      expect(screen.getByRole('switch', { name: 'Show active task panel' })).toBeChecked()
+      expect(updatePetPreferencesMock.mock.calls).toEqual([[{ size: 176 }]])
+    })
+
+    it('keeps a newer visibility read when an older focus read returns last', async () => {
+      let notify!: (visible: boolean) => void
+      onVisibilityChangedMock.mockImplementation(async handler => {
+        notify = handler
+        return () => {}
+      })
+      const read = Promise.withResolvers<ReturnType<typeof preferencesResponse>>()
+      await openSettings()
+      getPreferencesMock.mockReturnValueOnce(read.promise)
+        .mockResolvedValueOnce(preferencesResponse({ ...defaultPetPreferences, size: 184, enabled: true }))
+      window.dispatchEvent(new Event('focus'))
+      await act(async () => { notify(true) })
+      expectSize(184)
+      await act(async () => { read.resolve(preferencesResponse(defaultPetPreferences)) })
+      expectSize(184)
+      expect(screen.getByRole('switch', { name: 'Show desktop pet' })).toBeChecked()
+      expect(updatePetPreferencesMock).not.toHaveBeenCalled()
+    })
+
+    it('confirms a lost size receipt by reading the pet without replaying the write', async () => {
+      const resize = await openSettings()
+      updatePetPreferencesMock.mockRejectedValueOnce(new TypeError('reply lost after write'))
+      getPetPreferencesMock.mockResolvedValueOnce({ exists: true, pet: { ...defaultPetPreferences, size: 176 } })
+      await act(async () => { resize(176) })
+
+      expect(getPetPreferencesMock).toHaveBeenCalledOnce()
+      expect(updatePetPreferencesMock.mock.calls).toEqual([[{ size: 176 }]])
+      expectSize(176)
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    })
+
+    it('keeps an uncertain save visible until a fresh read confirms the value', async () => {
+      const resize = await openSettings()
+      updatePetPreferencesMock.mockRejectedValueOnce(new TypeError('reply lost'))
+      getPetPreferencesMock.mockRejectedValueOnce(new ApiError(503, null))
+      await act(async () => { resize(176) })
+      expect(getPetPreferencesMock).toHaveBeenCalledOnce()
+      expect(screen.getByRole('alert')).toBeVisible()
+
+      getPreferencesMock.mockResolvedValueOnce(preferencesResponse({ ...defaultPetPreferences, size: 176 }))
+      await act(async () => { window.dispatchEvent(new Event('focus')) })
+      expectSize(176)
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+      expect(updatePetPreferencesMock.mock.calls).toEqual([[{ size: 176 }]])
+    })
+
+    it('compensates only the failed window change even when a size save intervenes', async () => {
+      const show = Promise.withResolvers<void>()
+      showPetMock.mockReturnValueOnce(show.promise)
+      const resize = await openSettings()
+      const enabled = screen.getByRole('switch', { name: 'Show desktop pet' })
+      await act(async () => { fireEvent.click(enabled) })
+      expect(showPetMock).toHaveBeenCalledOnce()
+      await act(async () => { resize(176) })
+      await act(async () => { show.reject(new Error('window unavailable')) })
+
+      expect(updatePetPreferencesMock.mock.calls).toEqual([[{ enabled: true }], [{ size: 176 }], [{ enabled: false }]])
+      expect(hidePetMock).toHaveBeenCalledOnce()
+      expect(enabled).not.toBeChecked()
+      expectSize(176)
+      expect(screen.getByRole('alert')).toHaveTextContent('Pet preferences could not be saved.')
+    })
+
+    it('keeps the confirmed setting if the window compensation itself is refused', async () => {
+      showPetMock.mockRejectedValueOnce(new Error('window unavailable'))
+      updatePetPreferencesMock
+        .mockResolvedValueOnce({ ok: true, pet: { ...defaultPetPreferences, enabled: true } })
+        .mockRejectedValueOnce(new ApiError(409, null))
+      const resize = await openSettings()
+      const enabled = screen.getByRole('switch', { name: 'Show desktop pet' })
+      await act(async () => { fireEvent.click(enabled) })
+      await act(async () => { resize(176) })
+
+      expect(updatePetPreferencesMock.mock.calls).toEqual([[{ enabled: true }], [{ enabled: false }], [{ size: 176 }]])
+      expect(enabled).toBeChecked()
+      expectSize(176)
+      expect(hidePetMock).not.toHaveBeenCalled()
+      expect(screen.getByRole('alert')).toHaveTextContent('Pet preferences could not be saved.')
+    })
+
+    it('continues the size queue across a settings remount on the same connection', async () => {
+      const first = Promise.withResolvers<DesktopPetPreferencesUpdateResponse>()
+      updatePetPreferencesMock.mockReturnValueOnce(first.promise)
+      const page = render(<PetSettings />)
+      fireEvent.change(await screen.findByRole('slider'), { target: { value: '152' } })
+      page.unmount()
+      render(<PetSettings />)
+      const reopened = await screen.findByRole('slider')
+      const initialValue = reopened.getAttribute('aria-valuetext')
+      fireEvent.change(reopened, { target: { value: '176' } })
+      const pending = updatePetPreferencesMock.mock.calls.slice()
+      await act(async () => { first.resolve({ ok: true, pet: { ...defaultPetPreferences, size: 152 } }) })
+      expect(initialValue).toBe('152px')
+      expect(pending).toEqual([[{ size: 152 }]])
+      expect(updatePetPreferencesMock.mock.calls).toEqual([[{ size: 152 }], [{ size: 176 }]])
+      expectSize(176)
+    })
+
+    it('drops queued writes and receipt checks when the connection changes', async () => {
+      const first = Promise.withResolvers<never>()
+      updatePetPreferencesMock.mockReturnValueOnce(first.promise)
+      const resize = await openSettings()
+      resize(152)
+      resize(176)
+      getPreferencesMock.mockResolvedValueOnce(preferencesResponse({ ...defaultPetPreferences, size: 184 }))
+      await act(async () => { endConnection() })
+      await act(async () => { first.reject(new TypeError('lost reply from the former connection')) })
+      expectSize(184)
+      expect(getPreferencesMock).toHaveBeenCalledTimes(2)
+      expect(getPetPreferencesMock).not.toHaveBeenCalled()
+      expect(updatePetPreferencesMock.mock.calls).toEqual([[{ size: 152 }]])
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument()
     })
   })
 

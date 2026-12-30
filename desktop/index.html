@@ -73,11 +73,15 @@
           Object.defineProperty(storage, 'length', { get: function () { return Object.keys(data).length } })
           return storage
         }
+        var phoneWorkspace = '%MODE%' === 'phone-workspace'
+        // WorkspaceAssets forbids workers. Let the diff viewer choose its
+        // synchronous fallback before it tries to launch a blob worker.
+        if (phoneWorkspace) window.Worker = undefined
         var swapped = []
         var names = ['localStorage', 'sessionStorage']
         for (var i = 0; i < names.length; i++) {
           // Each packaged workspace belongs to one device for the life of the view.
-          if ('%MODE%' !== 'phone-workspace') {
+          if (!phoneWorkspace) {
             try {
               window[names[i]].getItem('agentmates-storage-probe')
               continue

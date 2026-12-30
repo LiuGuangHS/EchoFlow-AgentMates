@@ -1,4 +1,5 @@
 import { api } from './client'
+import { connectionSignal } from './connectionLifetime'
 import type { LocalMarketUninstall } from '../types/skill'
 import type {
   MarketFileContent,
@@ -28,6 +29,14 @@ export type MarketListParams = {
 
 export type MarketUninstall = { uninstallToken: string; owner?: string; local?: boolean }
 
+async function postMarketChange<T>(path: string, body: unknown, timeout: number) {
+  const signal = connectionSignal()
+  const result = await api.post<T>(path, body, { timeout, signal })
+  // The old host can finish a write after the desktop has switched connections.
+  signal.throwIfAborted()
+  return result
+}
+
 export const marketApi = {
   list: (params: MarketListParams = {}) => {
     const search = new URLSearchParams()
@@ -40,7 +49,7 @@ export const marketApi = {
     if (params.cursor) search.set('cursor', params.cursor)
     if (params.limit) search.set('limit', String(params.limit))
     const query = search.toString()
-    return api.get<MarketListResponse>(`/api/market/skills${query ? `?${query}` : ''}`, { timeout: 30_000 })
+    return api.get<MarketListResponse>(`/api/market/skills${query ? `?${query}` : ''}`, { timeout: 30_000, signal: connectionSignal() })
   },
 
   /**
@@ -52,7 +61,7 @@ export const marketApi = {
       `/api/market/skills/${source}/${encodeURIComponent(slug)}${
         options.owner ? `?owner=${encodeURIComponent(options.owner)}` : ''
       }`,
-      { timeout: 30_000 },
+      { timeout: 30_000, signal: connectionSignal() },
     ),
 
   fileContent: (source: MarketSource, slug: string, path: string, owner?: string) =>
@@ -60,14 +69,14 @@ export const marketApi = {
       `/api/market/skills/${source}/${encodeURIComponent(slug)}/file?path=${encodeURIComponent(path)}${
         owner ? `&owner=${encodeURIComponent(owner)}` : ''
       }`,
-      { timeout: 30_000 },
+      { timeout: 30_000, signal: connectionSignal() },
     ),
 
   install: (id: string, owner?: string, review?: MarketInstallReview) =>
-    api.post<{ ok: boolean; installedPath: string; skill: NormalizedSkill }>(
+    postMarketChange<{ ok: boolean; installedPath: string; skill: NormalizedSkill }>(
       '/api/market/install',
       { id, ...(owner ? { owner } : {}), ...review },
-      { timeout: 120_000 },
+      120_000,
     ),
 
   uninstall: async (id: string, confirmation?: MarketUninstall, options?: { refresh?: boolean }) => {
@@ -75,7 +84,7 @@ export const marketApi = {
     if (!confirmation?.uninstallToken || (needsOwner ? !confirmation.owner : confirmation.owner !== undefined)) {
       throw new Error('Missing skill uninstall confirmation')
     }
-    return api.post<{ ok: boolean; removedPath: string; skill: NormalizedSkill | null }>(
+    return postMarketChange<{ ok: boolean; removedPath: string; skill: NormalizedSkill | null }>(
       options?.refresh === false ? '/api/market/uninstall?refresh=false' : '/api/market/uninstall',
       {
         id,
@@ -83,17 +92,17 @@ export const marketApi = {
         ...(confirmation.local ? { local: true } : {}),
         uninstallToken: confirmation.uninstallToken,
       },
-      { timeout: 30_000 },
+      30_000,
     )
   },
 
   uninstallLocal: ({ dirName, instanceId }: LocalMarketUninstall) =>
-    api.post<{ ok: true; removedPath: string }>(
+    postMarketChange<{ ok: true; removedPath: string }>(
       '/api/market/uninstall-local',
       { dirName, instanceId },
-      { timeout: 30_000 },
+      30_000,
     ),
 
   status: () =>
-    api.get<{ sources: Record<MarketSource, SourceStatusInfo> }>('/api/market/status'),
+    api.get<{ sources: Record<MarketSource, SourceStatusInfo> }>('/api/market/status', { signal: connectionSignal() }),
 }

@@ -8,6 +8,7 @@ import { formatTokenCount } from '../../lib/trace/formatters'
 import type { TrajectoryTotals } from '../../lib/trajectory/viewModel'
 
 type Props = {
+  summaryOnly?: boolean
   durationMode: boolean
   onDurationModeChange: (value: boolean) => void
   turnsCollapsed: boolean
@@ -46,6 +47,7 @@ function ToggleButton({ pressed, onClick, icon, children, title }: { pressed: bo
 }
 
 export function TrajectoryToolbar({
+  summaryOnly = false,
   durationMode,
   onDurationModeChange,
   turnsCollapsed,
@@ -79,14 +81,14 @@ export function TrajectoryToolbar({
   return (
     <div className="@container flex min-h-10 min-w-0 shrink-0 flex-wrap items-center gap-1 border-b border-[var(--color-border)] px-2 py-1">
       <div className="flex min-w-0 flex-wrap items-center gap-1">
-        <ToggleButton
+        {!summaryOnly && <ToggleButton
           pressed={durationMode}
           onClick={() => onDurationModeChange(!durationMode)}
           icon={<Clock size={14} strokeWidth={1.75} aria-hidden />}
           title={t('trajectory.toolbar.durationHint')}
         >
           {t('trajectory.toolbar.duration')}
-        </ToggleButton>
+        </ToggleButton>}
         <ToggleButton pressed={turnsCollapsed} onClick={() => onTurnsCollapsedChange(!turnsCollapsed)} icon={<ListCollapse size={14} strokeWidth={1.75} aria-hidden />}>
           {t('trajectory.toolbar.collapseTurns')}
         </ToggleButton>
@@ -103,19 +105,20 @@ export function TrajectoryToolbar({
           <span className="truncate font-medium text-[var(--color-text-primary)]" title={agentLabel}>{agentLabel}</span>
         </nav>
       )}
-      <div className="flex min-w-0 flex-[2_1_16rem] items-center justify-end gap-2">
+      <div className={summaryOnly ? 'w-full pb-1' : 'flex min-w-0 flex-[2_1_16rem] items-center justify-end gap-2'}>
         <span
           id={totalsId}
           className={cx(
-            'min-w-0 truncate text-[12px] tabular-nums text-[var(--color-text-tertiary)]',
-            matchCount === null ? 'hidden @min-[760px]:block' : 'shrink-0',
+            'min-w-0 text-[12px] tabular-nums text-[var(--color-text-tertiary)]',
+            summaryOnly ? 'block' : 'truncate',
+            !summaryOnly && (matchCount === null ? 'hidden @min-[760px]:block' : 'shrink-0'),
           )}
           data-testid="trajectory-totals"
           title={matchCount === null ? t('trajectory.toolbar.totalsHint') : undefined}
         >
           {matchCount !== null ? t('trajectory.toolbar.matches', { count: matchCount }) : summary}
         </span>
-        <SearchField
+        {!summaryOnly && <SearchField
           value={query}
           onChange={onQueryChange}
           label={t('trajectory.toolbar.search')}
@@ -125,7 +128,7 @@ export function TrajectoryToolbar({
           clearLabel={t('trajectory.toolbar.clearSearch')}
           size="sm"
           containerClassName="flex-[1_1_10rem] @min-[560px]:max-w-44 @min-[760px]:shrink-0"
-        />
+        />}
         {actions}
       </div>
     </div>

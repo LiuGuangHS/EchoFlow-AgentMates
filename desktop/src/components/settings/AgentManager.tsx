@@ -26,16 +26,21 @@ import type {
   AgentMutationInput,
   AgentScope,
   AgentSource,
+  MobileAgentEditing,
 } from '../../api/agents'
+import { AGENT_SLUG_PATTERN } from '../../../../src/shared/agentName'
+import { phoneProjectWorkDir } from '@/components/chat/PhoneProjectPicker'
 import { useAgentStore } from '../../stores/agentStore'
 import { useProviderStore } from '../../stores/providerStore'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { useSessionStore } from '../../stores/sessionStore'
 import { getSessionBrowsablePath } from '../../lib/sessionWorkspace'
-import { getPhoneWorkspace } from '../../lib/phoneWorkspace'
+import { getPhoneWorkspace, isPhoneWorkspaceMode } from '../../lib/phoneWorkspace'
+import { hasPhoneProviderKey } from '@/lib/providerModels'
 import { getProviderModelReasoningEfforts } from '../../lib/runtimeSelection'
 import { useUIStore } from '../../stores/uiStore'
 import { MarkdownRenderer } from '../markdown/MarkdownRenderer'
+import { ExtensionListFeedback } from '@/components/skills/ExtensionListFeedback'
 import { Badge } from '@/components/ui/Badge'
 import { Button } from '@/components/ui/Button'
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
@@ -58,6 +63,7 @@ import {
 } from '@/components/settings/SettingsSection'
 import { ModelSelector, type ModelProviderChoice } from '@/components/controls/ModelSelector'
 import { ReasoningEffortPopover } from '@/components/controls/ReasoningEffortPopover'
+import { getFileNameFromPath } from '@/lib/composerAttachments'
 import { cx } from '@/lib/cx'
 
 /**
@@ -105,7 +111,6 @@ const DEFAULT_CHOICE = '__default__'
 const SESSION_PROVIDER_CHOICE = '__session__'
 /** `providerId: null` follows the session's provider. */
 type AgentRuntimeChoice = { providerId: string | null; modelId: string }
-const NAME_PATTERN = /^[a-z0-9](?:[a-z0-9_-]{0,62}[a-z0-9])?$/
 type ToolAccessMode = 'inherit' | 'none' | 'custom'
 type ToolCategory = 'readSearch' | 'modify' | 'execute' | 'workflow' | 'other'
 
@@ -153,10 +158,18 @@ function getAgentProjectPath(agent?: AgentDefinition): string | undefined {
   return /^[A-Za-z]:$/.test(projectPath) ? `${projectPath}/` : projectPath
 }
 
+function agentWorkDir(sessionDir?: string, draftDir?: string) {
+  const workspace = getPhoneWorkspace()
+  const path = sessionDir || draftDir
+  if (!workspace?.projectRoot) return path
+  return phoneProjectWorkDir(workspace.projectRoot, path || workspace.newDraft?.workDir || workspace.projectRoot)
+}
+
 export function AgentManager() {
   const {
     activeAgents,
     allAgents,
+    mobileAgentEditing,
     isLoading,
     error,
     mutationWarning,
@@ -175,10 +188,14 @@ export function AgentManager() {
 
   const activeSession = sessions.find((session) => session.id === activeSessionId)
   const workspace = getPhoneWorkspace()
-  const draftDir = useUIStore(state => workspace && state.newSessionDraft?.workDir)
-  const currentWorkDir = getSessionBrowsablePath(activeSession) || draftDir || workspace?.projectRoot
-  const [agentContextPath, setAgentContextPath] = useState<string | undefined>(currentWorkDir)
-  const contextSessionId = (
+  const unavailable = isPhoneWorkspaceMode() && !workspace?.connected
+  const draftDir = useUIStore(state => workspace ? state.newSessionDraft?.workDir : undefined)
+  const currentWorkDir = agentWorkDir(getSessionBrowsablePath(activeSession), draftDir)
+  const [desktopPath, setDesktopPath] = useState(currentWorkDir)
+  const agentContextPath = workspace ? currentWorkDir : desktopPath
+  const editing = workspace?.projectRoot && !workspace.remote && mobileAgentEditing?.cwd === currentWorkDir
+    ? mobileAgentEditing : undefined
+  const contextSessionId = workspace ? undefined : (
     activeSession && getSessionBrowsablePath(activeSession) === agentContextPath
       ? activeSession
       : sessions.find(
@@ -187,9 +204,20 @@ export function AgentManager() {
   )?.id
 
   useEffect(() => {
-    setAgentContextPath(currentWorkDir)
+    if (unavailable) return
+    if (workspace) setFormState(null)
+    else setDesktopPath(currentWorkDir)
     void fetchAgents(currentWorkDir)
-  }, [fetchAgents, currentWorkDir])
+  }, [fetchAgents, currentWorkDir, workspace, unavailable])
+
+  function canEdit(agent: AgentDefinition) {
+    const scope = getEditableScope(agent)
+    if (!scope || agent.editable !== true) return false
+    if (!workspace) return true
+    const project = getAgentProjectPath(agent)
+    return editing?.[scope] === true && !!agent.target?.trim() &&
+      AGENT_SLUG_PATTERN.test(agent.agentType) && (!project || project === editing.cwd)
+  }
 
   const groupedAgents = useMemo(() => {
     const groups: Partial<Record<AgentSource, AgentDefinition[]>> = {}
@@ -205,6 +233,8 @@ export function AgentManager() {
     selectAgent(null)
     if (returnTab === 'plugins') useUIStore.getState().setPendingSettingsTab('plugins')
   }
+
+  if (unavailable) return <ExtensionListFeedback error={t('settings.agents.loadError')} />
 
   return (
     <div className="w-full min-w-0">
@@ -222,6 +252,7 @@ export function AgentManager() {
           <Button
             variant="secondary"
             size="base"
+            className={workspace ? 'min-h-11' : undefined}
             icon={<RefreshCw size={14} strokeWidth={1.75} />}
             onClick={() => void retryMutationRefresh(
               agentContextPath,
@@ -235,7 +266,8 @@ export function AgentManager() {
       {selectedAgent ? (
         <AgentDetailView
           agent={selectedAgent}
-          readOnly={!!workspace}
+          editable={canEdit(selectedAgent)}
+          phone={!!workspace}
           projected={workspace?.remote}
           onBack={handleAgentBack}
           onEdit={() => setFormState({ mode: 'edit', agent: selectedAgent })}
@@ -246,11 +278,12 @@ export function AgentManager() {
         <>
           <SettingsPageHeader
             title={t('settings.tab.agents')}
-            description={workspace ? agentContextPath : t('settings.agents.description')}
-            action={!workspace && (
+            description={workspace ? undefined : t('settings.agents.description')}
+            action={(!workspace || editing) && (
               <Button
                 variant="primary"
                 size="base"
+                className={workspace ? 'min-h-11' : undefined}
                 icon={<Plus size={14} strokeWidth={1.75} />}
                 onClick={() => setFormState({ mode: 'create' })}
               >
@@ -258,6 +291,16 @@ export function AgentManager() {
               </Button>
             )}
           />
+          {workspace && agentContextPath && (
+            <details key={agentContextPath} className="text-[13px] text-[var(--color-text-secondary)]">
+              <summary className="min-h-11 cursor-pointer truncate py-3 leading-5 focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]">
+                {getFileNameFromPath(agentContextPath)}
+              </summary>
+              <code className="block select-text whitespace-pre-wrap font-mono text-xs [overflow-wrap:anywhere]">
+                {agentContextPath}
+              </code>
+            </details>
+          )}
 
           {isLoading && allAgents.length === 0 ? (
             <div className="mt-7">
@@ -265,12 +308,19 @@ export function AgentManager() {
             </div>
           ) : error ? (
             <div className="mt-7">
-              <ErrorState
-                title={t('settings.agents.loadError')}
-                onRetry={() => void fetchAgents(agentContextPath)}
-                retryLabel={t('common.retry')}
-                size="lg"
-              />
+              {workspace ? (
+                <ExtensionListFeedback
+                  error={t('settings.agents.loadError')}
+                  retry={() => void fetchAgents(agentContextPath)}
+                />
+              ) : (
+                <ErrorState
+                  title={t('settings.agents.loadError')}
+                  onRetry={() => void fetchAgents(agentContextPath)}
+                  retryLabel={t('common.retry')}
+                  size="lg"
+                />
+              )}
             </div>
           ) : allAgents.length === 0 ? (
             <div className="mt-7">
@@ -350,12 +400,14 @@ export function AgentManager() {
                               </span>}
                             </span>
                           </button>
-                          {!workspace && <AgentRowActions
+                          <AgentRowActions
                             agent={agent}
+                            editable={canEdit(agent)}
+                            phone={!!workspace}
                             onEdit={() => setFormState({ mode: 'edit', agent })}
                             onDelete={() => setDeleteTarget(agent)}
                             onOverride={() => setOverrideTarget(agent)}
-                          />}
+                          />
                         </div>
                       ))}
                     </SettingsGroup>
@@ -367,13 +419,14 @@ export function AgentManager() {
         </>
       )}
 
-      {formState && (
+      {formState && (!workspace || (editing && (!formState.agent || canEdit(formState.agent)))) && (
         <AgentFormModal
           mode={formState.mode}
           agent={formState.agent}
           cwd={agentContextPath}
           sessionId={contextSessionId}
-          onProjectContextChange={setAgentContextPath}
+          mobileEditing={editing}
+          onProjectContextChange={setDesktopPath}
           onClose={() => setFormState(null)}
         />
       )}
@@ -397,7 +450,8 @@ export function AgentManager() {
 
 function AgentDetailView({
   agent,
-  readOnly,
+  editable,
+  phone,
   projected,
   onBack,
   onEdit,
@@ -405,7 +459,8 @@ function AgentDetailView({
   onOverride,
 }: {
   agent: AgentDefinition
-  readOnly: boolean
+  editable: boolean
+  phone: boolean
   projected?: boolean
   onBack: () => void
   onEdit: () => void
@@ -414,7 +469,6 @@ function AgentDetailView({
 }) {
   const t = useTranslation()
   const sourceLabel = t(`settings.agents.source.${agent.source}`)
-  const editable = !readOnly && isEditableAgent(agent)
   const inherited = t('settings.agents.detail.inherit')
 
   const toolSummary = agent.tools === undefined
@@ -426,21 +480,21 @@ function AgentDetailView({
   return (
     <div className="min-w-0">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <Button variant="ghost" size="base" className="-ml-3" icon={<ArrowLeft size={14} strokeWidth={1.75} />} onClick={onBack}>
+        <Button variant="ghost" size="base" className={cx('-ml-3', phone && 'min-h-11')} icon={<ArrowLeft size={14} strokeWidth={1.75} />} onClick={onBack}>
           {t('settings.agents.backToList')}
         </Button>
         {editable ? (
           <div className="flex items-center gap-2">
-            <Button variant="secondary" size="base" icon={<Pencil size={14} strokeWidth={1.75} />} onClick={onEdit}>
+            <Button variant="secondary" size="base" className={phone ? 'min-h-11' : undefined} icon={<Pencil size={14} strokeWidth={1.75} />} onClick={onEdit}>
               {t('settings.agents.edit')}
             </Button>
-            <Button variant="danger-ghost" size="base" icon={<Trash2 size={14} strokeWidth={1.75} />} onClick={onDelete}>
+            {!phone && <Button variant="danger-ghost" size="base" icon={<Trash2 size={14} strokeWidth={1.75} />} onClick={onDelete}>
               {t('settings.agents.delete')}
-            </Button>
+            </Button>}
           </div>
         ) : (
           <div className="flex items-center gap-2">
-            {!readOnly && agent.overridable && (
+            {!phone && agent.overridable && (
               <Button variant="secondary" size="base" icon={<Bolt size={14} strokeWidth={1.75} />} onClick={onOverride}>
                 {t('settings.agents.override')}
               </Button>
@@ -483,7 +537,7 @@ function AgentDetailView({
 
       {!projected && <SettingsSection title={t('settings.agents.entryEyebrow')}>
         <SettingsGroup>
-          <SettingsRow title={t('settings.agents.detail.configuredModel')} layout="inline">
+          <SettingsRow title={t('settings.agents.detail.configuredModel')} layout={phone ? 'stack' : 'inline'}>
             <span className="break-all font-mono text-xs text-[var(--color-text-secondary)]">
               {agent.model || inherited}
               {agent.provider && ` · ${agent.providerName ?? agent.provider}`}
@@ -492,9 +546,9 @@ function AgentDetailView({
           <SettingsRow
             title={t('settings.agents.detail.configuredEffort')}
             description={t('settings.agents.detail.effortHint')}
-            layout="inline"
+            layout={phone ? 'stack' : 'inline'}
           >
-            <span className="font-mono text-xs text-[var(--color-text-secondary)]">
+            <span className="break-all font-mono text-xs text-[var(--color-text-secondary)]">
               {agent.effort === undefined ? inherited : String(agent.effort)}
             </span>
           </SettingsRow>
@@ -507,7 +561,7 @@ function AgentDetailView({
                   <span
                     key={tool}
                     role="listitem"
-                    className="inline-flex h-6 items-center rounded-[var(--radius-xs)] bg-[var(--color-surface-container)] px-2 font-mono text-[11px] text-[var(--color-text-secondary)]"
+                    className="inline-flex min-h-6 max-w-full items-center break-all rounded-[var(--radius-xs)] bg-[var(--color-surface-container)] px-2 font-mono text-[11px] text-[var(--color-text-secondary)]"
                   >
                     {tool}
                   </span>
@@ -545,6 +599,7 @@ function AgentFormModal({
   agent,
   cwd,
   sessionId,
+  mobileEditing,
   onProjectContextChange,
   onClose,
 }: {
@@ -552,6 +607,7 @@ function AgentFormModal({
   agent?: AgentDefinition
   cwd?: string
   sessionId?: string
+  mobileEditing?: MobileAgentEditing
   onProjectContextChange: (path: string) => void
   onClose: () => void
 }) {
@@ -561,10 +617,10 @@ function AgentFormModal({
   const isMutating = useAgentStore((state) => state.isMutating)
   const availableTools = useAgentStore((state) => state.availableTools)
   const sessions = useSessionStore((state) => state.sessions)
-  const initialScope = agent?.source === 'projectSettings' ? 'project' : 'user'
+  const initialScope = agent?.source === 'projectSettings' || mobileEditing?.user === false ? 'project' : 'user'
   const [scope, setScope] = useState<AgentScope>(initialScope)
   const [projectPath, setProjectPath] = useState(
-    initialScope === 'project' ? getAgentProjectPath(agent) || cwd || '' : cwd || '',
+    mobileEditing?.cwd ?? (initialScope === 'project' ? getAgentProjectPath(agent) || cwd || '' : cwd || ''),
   )
   const [name, setName] = useState(agent?.agentType || '')
   const [description, setDescription] = useState(agent?.description || '')
@@ -573,7 +629,10 @@ function AgentFormModal({
     providerId: agent?.provider ?? null,
     modelId: agent?.model || 'inherit',
   })
-  const initialEffort = agent?.effort === undefined ? 'inherit' : String(agent.effort)
+  const savedEffort = agent?.effort
+  const initialEffort = savedEffort === undefined ||
+    (mobileEditing && typeof savedEffort === 'string' && !EFFORTS.some(level => level === savedEffort))
+    ? 'inherit' : String(savedEffort)
   const [effort, setEffort] = useState(initialEffort)
   const initialToolAccess: ToolAccessMode = agent?.tools === undefined
     ? 'inherit'
@@ -593,14 +652,25 @@ function AgentFormModal({
     () => [...new Set([...selectedBuiltInTools, ...parseTools(customTools)])],
     [customTools, selectedBuiltInTools],
   )
-  const [color, setColor] = useState(agent?.color || '')
+  const savedColor = agent?.color ?? ''
+  const initialColor = mobileEditing && !Object.keys(AGENT_COLORS).includes(savedColor) ? '' : savedColor
+  const [color, setColor] = useState(initialColor)
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({})
   const [submitError, setSubmitError] = useState<string | null>(null)
 
   const handleSubmit = async () => {
+    if (mobileEditing) {
+      const { sessions, activeSessionId } = useSessionStore.getState()
+      const activeSession = sessions.find(session => session.id === activeSessionId)
+      const currentDir = agentWorkDir(getSessionBrowsablePath(activeSession), useUIStore.getState().newSessionDraft?.workDir)
+      if (currentDir !== mobileEditing.cwd || useAgentStore.getState().mobileAgentEditing !== mobileEditing) {
+        onClose()
+        return
+      }
+    }
     const nextErrors: Record<string, string> = {}
     const trimmedName = name.trim()
-    if (!NAME_PATTERN.test(trimmedName)) nextErrors.name = t('settings.agents.form.nameError')
+    if (!AGENT_SLUG_PATTERN.test(trimmedName)) nextErrors.name = t('settings.agents.form.nameError')
     if (!description.trim()) nextErrors.description = t('settings.agents.form.descriptionRequired')
     if (mode === 'create' && !systemPrompt.trim()) nextErrors.systemPrompt = t('settings.agents.form.systemPromptRequired')
     if (toolAccess === 'custom' && parsedTools.length === 0) nextErrors.tools = t('settings.agents.form.toolsCustomRequired')
@@ -641,18 +711,32 @@ function AgentFormModal({
         : toolAccess === 'inherit' ? {} : { tools: toolAccess === 'none' ? [] : parsedTools }),
       ...(mode === 'edit' ? { color: color || null } : color ? { color } : {}),
     }
+    if (mobileEditing && agent) {
+      // PUT treats null as a deletion. Leave fields the editor did not see
+      // alone, including values from a newer version of the service.
+      if (!initialColor && !color) delete input.color
+      if (initialEffort === 'inherit' && effort === 'inherit') delete input.effort
+      if (toolSelectionIsUnchanged && agent.tools === undefined) delete input.tools
+      if (!agent.model && !agent.provider && runtimeChoice.modelId === 'inherit' && !runtimeChoice.providerId) {
+        delete input.model
+        delete input.provider
+      }
+    }
 
     setSubmitError(null)
     try {
-      const targetSessionId = scope === 'project'
+      const targetSessionId = !mobileEditing && scope === 'project'
         ? sessions.find((session) => getSessionBrowsablePath(session) === projectPath)?.id
         : sessionId
-      if (mode === 'edit' && agent) {
-        await updateAgent(agent.agentType, input, targetSessionId)
-      } else {
-        await createAgent(input, targetSessionId)
+      const saved = mode === 'edit' && agent
+        ? await updateAgent(agent.agentType, input, targetSessionId)
+        : await createAgent(input, targetSessionId)
+      if (mobileEditing) {
+        if (useAgentStore.getState().selectedAgent !== saved) return
+        useUIStore.getState().addToast({ type: 'success', message: t('settings.agents.mobileSaved') })
+      } else if (scope === 'project' && targetCwd) {
+        onProjectContextChange(targetCwd)
       }
-      if (scope === 'project' && targetCwd) onProjectContextChange(targetCwd)
       onClose()
     } catch {
       setSubmitError(t('settings.agents.form.saveError'))
@@ -665,6 +749,7 @@ function AgentFormModal({
       onClose={isMutating ? () => {} : onClose}
       title={mode === 'edit' ? t('settings.agents.editTitle') : t('settings.agents.createTitle')}
       width={680}
+      className={mobileEditing ? 'min-w-0 [&_button]:min-h-11 [&_button]:min-w-11 [&_input]:min-h-11 [&_select]:min-h-11' : undefined}
       footer={(
         <>
           <Button variant="secondary" onClick={onClose} disabled={isMutating}>{t('common.cancel')}</Button>
@@ -672,13 +757,18 @@ function AgentFormModal({
         </>
       )}
     >
-      <div className="grid gap-4">
+      <div className="grid min-w-0 grid-cols-1 gap-4">
         <Field label={t('settings.agents.form.scope')} error={fieldErrors.scope} required>
-          <div className="grid grid-cols-2 gap-2" role="group" aria-label={t('settings.agents.form.scope')}>
+          <div
+            className={cx('grid gap-2', (!mobileEditing || (mobileEditing.user && mobileEditing.project)) && 'grid-cols-2')}
+            role="group"
+            aria-label={t('settings.agents.form.scope')}
+          >
             {([
               { value: 'user' as const, label: t('settings.agents.form.scopeUser'), icon: <User size={16} strokeWidth={1.75} /> },
               { value: 'project' as const, label: t('settings.agents.form.scopeProject'), icon: <Folder size={16} strokeWidth={1.75} /> },
             ]).map((option) => {
+              if (mobileEditing && !mobileEditing[option.value]) return null
               const selected = scope === option.value
               return (
                 <button
@@ -724,7 +814,7 @@ function AgentFormModal({
                       : t('settings.agents.form.projectUnavailable')}
                   </p>
                 </div>
-                {mode === 'create' && (
+                {mode === 'create' && !mobileEditing && (
                   <DirectoryPicker value={projectPath} onChange={setProjectPath} />
                 )}
               </div>
@@ -735,6 +825,9 @@ function AgentFormModal({
         <Input
           label={t('settings.agents.form.name')}
           required
+          autoCapitalize="none"
+          autoCorrect="off"
+          spellCheck={false}
           value={name}
           disabled={mode === 'edit'}
           error={fieldErrors.name}
@@ -762,7 +855,7 @@ function AgentFormModal({
           className="min-h-32 resize-y"
         />
 
-        <div className="grid gap-4 sm:grid-cols-2">
+        <div className="grid min-w-0 grid-cols-1 gap-4 sm:grid-cols-2">
           <Field label={t('settings.agents.form.model')}>
             <AgentModelSelector
               label={t('settings.agents.form.model')}
@@ -917,7 +1010,7 @@ function ToolPicker({
                 <h4 className="mb-1.5 text-xs font-semibold text-[var(--color-text-tertiary)]">
                   {t(`settings.agents.form.toolCategory.${category}`)}
                 </h4>
-                <div className="grid gap-2 sm:grid-cols-2">
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                   {tools.map((tool) => {
                     const selected = selectedTools.includes(tool)
                     const description = t(TOOL_METADATA[tool]?.description ?? 'settings.agents.form.toolDescription.generic')
@@ -949,7 +1042,7 @@ function ToolPicker({
                           {selected && <Check size={12} strokeWidth={2.5} />}
                         </span>
                         <span className="min-w-0">
-                          <span className="block font-mono text-xs font-medium text-[var(--color-text-primary)]">{tool}</span>
+                          <span className="block break-all font-mono text-xs font-medium text-[var(--color-text-primary)]">{tool}</span>
                           <span className="mt-0.5 block text-[11px] leading-4 text-[var(--color-text-tertiary)]">{description}</span>
                         </span>
                       </button>
@@ -1219,18 +1312,21 @@ function BuiltInAgentOverrideModal({
  */
 function AgentRowActions({
   agent,
+  editable,
+  phone,
   onEdit,
   onDelete,
   onOverride,
 }: {
   agent: AgentDefinition
+  editable: boolean
+  phone: boolean
   onEdit: () => void
   onDelete: () => void
   onOverride: () => void
 }) {
   const t = useTranslation()
-  const editable = isEditableAgent(agent)
-  const overridable = agent.overridable === true
+  const overridable = !phone && agent.overridable === true
 
   if (!editable && !overridable) return null
 
@@ -1239,18 +1335,18 @@ function AgentRowActions({
       // Marked for the touch stylesheet: hover-only affordances are
       // permanently invisible on a touchscreen.
       data-agent-row-actions
-      className="flex shrink-0 items-center gap-1 opacity-0 transition-opacity duration-150 group-hover:opacity-100 focus-within:opacity-100"
+      className={cx('flex shrink-0 items-center gap-1', !phone && 'opacity-0 transition-opacity duration-150 group-hover:opacity-100 focus-within:opacity-100')}
     >
       {editable ? (
         <>
           <IconButton
-            size="sm"
+            size={phone ? '2xl' : 'sm'}
             tone="muted"
             icon={<Pencil size={14} strokeWidth={1.75} />}
             label={t('settings.agents.rowEdit', { name: agent.agentType })}
             onClick={onEdit}
           />
-          <IconButton
+          {!phone && <IconButton
             size="sm"
             tone="muted"
             // A delete icon that sits red at rest reads as an error state.
@@ -1258,7 +1354,7 @@ function AgentRowActions({
             icon={<Trash2 size={14} strokeWidth={1.75} />}
             label={t('settings.agents.rowDelete', { name: agent.agentType })}
             onClick={onDelete}
-          />
+          />}
         </>
       ) : (
         // Built-ins get model/effort only — their file is never rewritten, so
@@ -1273,10 +1369,6 @@ function AgentRowActions({
       )}
     </span>
   )
-}
-
-function isEditableAgent(agent: AgentDefinition) {
-  return agent.editable === true && getEditableScope(agent) !== null
 }
 
 function getEditableScope(agent: AgentDefinition): AgentScope | null {
@@ -1349,6 +1441,7 @@ function AgentModelSelector({
   const providers = useProviderStore((state) => state.providers)
   const hasLoadedProviders = useProviderStore((state) => state.hasLoadedProviders)
   const availableModels = useSettingsStore((state) => state.availableModels)
+  const localPhone = !!getPhoneWorkspace()?.projectRoot
   const leadingChoices = useMemo(() => {
     const models: ModelInfo[] = []
     const seen = new Set<string>()
@@ -1398,23 +1491,26 @@ function AgentModelSelector({
       isDefault: false,
       models,
     }]
-    // A provider deleted after this Agent was saved keeps showing the saved
-    // choice instead of silently turning into the default provider's model.
-    if (value.providerId && hasLoadedProviders && !providers.some((provider) => provider.id === value.providerId)) {
+    // ModelSelector filters unconfigured phone providers. Keep the saved pin
+    // visible even when the provider was deleted or its key is unavailable.
+    const pinned = providers.find(provider => provider.id === value.providerId)
+    if (value.providerId && hasLoadedProviders && (!pinned || (localPhone && !hasPhoneProviderKey(pinned)))) {
+      const reason = pinned ? t('settings.providers.credentialMissing') : t('settings.agents.form.providerMissing')
       choices.push({
         providerId: value.providerId,
-        providerName: value.providerId,
+        providerName: pinned?.name ?? value.providerId,
         isDefault: false,
         models: [{
           id: value.modelId,
           name: value.modelId,
-          description: t('settings.agents.form.providerMissing'),
+          description: reason,
+          unavailableReason: localPhone ? reason : undefined,
           context: '',
         }],
       })
     }
     return choices
-  }, [availableModels, defaultLabel, hasLoadedProviders, providers, t, value.modelId, value.providerId])
+  }, [availableModels, defaultLabel, hasLoadedProviders, localPhone, providers, t, value.modelId, value.providerId])
 
   return (
     <ModelSelector
@@ -1549,7 +1645,7 @@ function AgentSelect<T extends string>({
 
 function Field({ label, error, required, children }: { label: string; error?: string; required?: boolean; children: ReactNode }) {
   return (
-    <div className="flex flex-col gap-1">
+    <div className="flex min-w-0 flex-col gap-1">
       <span className="text-sm font-medium text-[var(--color-text-primary)]">
         {label}{required && <span className="ml-0.5 text-[var(--color-error)]">*</span>}
       </span>
@@ -1565,7 +1661,7 @@ function Field({ label, error, required, children }: { label: string; error?: st
  */
 function MetaPill({ children, mono = false }: { children: ReactNode; mono?: boolean }) {
   return (
-    <Badge tone="neutral" mono={mono}>
+    <Badge tone="neutral" mono={mono} wrap className="max-w-full">
       {children}
     </Badge>
   )

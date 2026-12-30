@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
+import { connectionSignal, subscribeConnection } from '../../api/connectionLifetime'
 import type { SessionRewindMode, SessionRewindResponse } from '../../api/sessions'
 import { wsManager } from '../../api/websocket'
 import type { ActionDialogAction } from '@/components/ui/ActionDialog'
 import type { TranslationKey } from '../../i18n/locales/en'
 import {
-  approvalConnectionReady, hasPendingPermissionRequests, isEngineUnresolved, prepareCliInput,
+  approvalConnectionReady, canReplaceUnconfirmedUserMessage, hasPendingPermissionRequests, isEngineUnresolved, prepareCliInput,
   supportsSessionExpertise, useChatStore, usesNativeAgent, type PreparedCliInput,
 } from '../../stores/chatStore'
 import { useExpertiseStore } from '../../stores/expertiseStore'
@@ -21,7 +22,8 @@ import type { UIMessage } from '../../types/chat'
 import type { RuntimeSelection } from '../../types/runtime'
 import {
   captureRewindGuard, captureRewindState, describeRewindResult, getApiErrorMessage, isCurrentRewind,
-  isRewindHostCurrent, isRewindIdle, previewTurnRewind, reloadRewoundHistory, RewindTargetChangedError,
+  isRewindHostCurrent, isRewindIdle, isRewindPanelCurrent, previewTurnRewind, reloadRewoundHistory,
+  RewindOutcomeUnknownError, RewindTargetChangedError,
   rewindToTurnCheckpoint, type RewindCheckpointTarget, type RewindGuard, type RewindState,
 } from './turnRewind'
 import type { UserMessageEditAction } from './UserMessage'
@@ -61,7 +63,9 @@ export type EditableTurnCard = RewindableTurnCard | UnconfirmedTurnCard
 type EditContext = {
   sessionId: string | null | undefined
   active: boolean
-  rewinding?: boolean
+  owner: AbortSignal
+  editorRevision: number
+  rewinding?: RewindState
 }
 
 type EditGuard = RewindGuard & {
@@ -103,6 +107,7 @@ type Options = {
   pendingReason: string | null
   /** An agent tab, a side chat, an open undo dialog: no edit action at all. */
   disabled: boolean
+  isUndoPending?: () => boolean
   rewindingTurnId: string | null
   setRewindingTurnId: (messageId: string | null) => void
   t: Translate
@@ -126,6 +131,30 @@ function isEditableUserMessage(message: UIMessage | undefined): message is Extra
     !message.teammateFrom &&
     !message.collaboration,
   )
+}
+
+// A reload can remove the target yet return another branch. Compare the
+// visible prefix by transcript identity, never by text or generated UI ids.
+function matchesRetainedPrompts(request: EditRequest, refreshed: UIMessage[], originalIndex: number) {
+  const { source, messageId } = request
+  const session = source.session
+  if (!session) return false
+  // The strict reload already checks removal. Only a replacement provides
+  // two different history snapshots to compare.
+  if (session.messages === refreshed) return true
+  const before = session.messages.filter(isEditableUserMessage)
+  const targetIndex = before.findIndex(message => message.id === messageId)
+  const after = refreshed.filter(isEditableUserMessage)
+  // A full reload may include earlier pages missing from the original view.
+  const offset = after.length - targetIndex
+  if (targetIndex < 0 || offset < 0 || after.length > originalIndex) return false
+  if (offset > 0 && !session.historyWindowed) return false
+  for (let index = 0; index < targetIndex; index++) {
+    const original = before[index]!.transcriptMessageId
+    const restored = after[offset + index]!.transcriptMessageId
+    if (original && restored && original !== restored) return false
+  }
+  return true
 }
 
 function captureEditGuard(sessionId: string): EditGuard {
@@ -155,13 +184,16 @@ function editBlocked(
       useSessionRuntimeStore.getState().selections[sessionId] !== guard.runtime) {
     return 'chat.rewindTargetChanged'
   }
-  if (session.chatState !== 'idle' || session.isPreparingTurn || session.streamingText.trim() ||
+  if (session.chatState !== 'idle' || session.cliRunState === 'running' || session.isPreparingTurn || session.streamingText.trim() ||
       session.activeThinkingId || session.activeToolUseId || session.activeToolName || hasPendingPermissionRequests(session)) {
     return 'chat.editMessageWaitForTurn'
   }
   if (hasRunningBackgroundTasks(session.backgroundAgentTasks)) return 'chat.editMessageWaitForBackgroundTasks'
   if (!card) return
   const message = session.messages.find(item => item.id === card.target.messageId)
+  if ('unconfirmed' in card && !canReplaceUnconfirmedUserMessage(message, session.pendingCliInputs)) {
+    return 'chat.editResendStale'
+  }
   if (!isEditableUserMessage(message) || (message.modelContent ?? message.content) !== card.target.expectedContent ||
       (laterTurns !== undefined && countLaterUserTurns(session.messages, message.id) !== laterTurns) ||
       ('checkpoint' in card && message.transcriptMessageId && message.transcriptMessageId !== card.checkpoint.target.targetUserMessageId)) {
@@ -200,7 +232,8 @@ export function restoreUserMessageDraft(
   payload?: UserMessageResendPayload,
 ) {
   const store = useChatStore.getState()
-  if (composerOccupied(sessionId)) {
+  const session = store.sessions[sessionId]
+  if ((session && !approvalConnectionReady(session)) || composerOccupied(sessionId)) {
     const editable = withSessionMentions(draft)
     const pending = payload ?? buildUserMessageResendPayload(draft, {
       contextReferencesOnly: count => t('chat.contextReferencesOnly', { count }),
@@ -208,7 +241,7 @@ export function restoreUserMessageDraft(
     if (pending) {
       const context = userMessageEditContext(draft)
       store.queueUserMessage(sessionId, {
-        paused: true, content: pending.content, attachments: pending.attachments, ...pending.options,
+        paused: true, recoveredFromRewind: true, content: pending.content, attachments: pending.attachments, ...pending.options,
         composer: { text: editable.text, mentions: editable.mentions ?? [], prefix: context ? context + '\n\n' : '' },
       })
     }
@@ -268,6 +301,7 @@ export function useUserMessageEditResend({
   blockedReason,
   pendingReason,
   disabled,
+  isUndoPending,
   rewindingTurnId,
   setRewindingTurnId,
   t,
@@ -276,26 +310,33 @@ export function useUserMessageEditResend({
   const [submitting, setSubmitting] = useState<EditRequest | null>(null)
   const [confirm, setConfirm] = useState<PendingConfirm | null>(null)
   const pendingRequest = useRef<EditRequest | null>(null)
-  const draftsRef = useRef(new Map<string, UserMessageEditDraft>())
+  const owner = useSyncExternalStore(subscribeConnection, connectionSignal, connectionSignal)
+  const drafts = useMemo(() => new Map<string, UserMessageEditDraft>(), [owner])
   // A new identity also invalidates A → B → A requests and captured dialog actions.
-  const contextRef = useRef<EditContext>({ sessionId, active: true })
-  if (contextRef.current.sessionId !== sessionId) contextRef.current = { sessionId, active: true }
-  const context = contextRef.current
-  const editingMessageId = editing && editing.sessionId === sessionId ? editing.messageId : null
+  const context = useMemo<EditContext>(() => ({ sessionId, owner, active: true, editorRevision: 0 }), [sessionId, owner])
+  const editingMessageId = editing && editing.sessionId === sessionId && editing.guard.owner === owner ? editing.messageId : null
   const submittingMessageId = submitting?.context === context ? submitting.messageId : null
   const isCurrentContext = useCallback((candidate: EditContext) =>
-    candidate.active && contextRef.current === candidate, [])
+    candidate.active && !candidate.owner.aborted && candidate === context, [context])
 
-  useEffect(() => {
-    const current = contextRef.current
-    current.active = true
+  const isEditPending = useCallback(() => Boolean(pendingRequest.current || context.rewinding), [context])
+  const leaveEditPanel = useCallback(() => {
+    if (context.rewinding) context.rewinding.panelLeft = true
+    pendingRequest.current = null
+    setSubmitting(null)
+    setConfirm(null)
+  }, [context])
+
+  useLayoutEffect(() => {
+    context.active = true
     setRewindingTurnId(null)
+    setSubmitting(null)
     setConfirm(null)
     return () => {
-      current.active = false
+      context.active = false
       pendingRequest.current = null
     }
-  }, [sessionId, setRewindingTurnId])
+  }, [context, setRewindingTurnId])
 
   const messagesRef = useRef(messages)
   messagesRef.current = messages
@@ -324,9 +365,10 @@ export function useUserMessageEditResend({
   )
 
   const closeEditor = useCallback((targetSessionId: string, messageId: string) => {
-    draftsRef.current.delete(JSON.stringify([targetSessionId, messageId]))
+    context.editorRevision++
+    drafts.delete(JSON.stringify([targetSessionId, messageId]))
     setEditing((current) => current?.sessionId === targetSessionId && current.messageId === messageId ? null : current)
-  }, [])
+  }, [context, drafts])
 
   const runResend = useCallback(async (confirmation: PendingConfirm, mode: SessionRewindMode) => {
     const { request, preview } = confirmation
@@ -341,13 +383,16 @@ export function useUserMessageEditResend({
       setConfirm(null)
       return
     }
-    if (!isRewindIdle(source)) {
+    if (!isRewindPanelCurrent(source) || !isRewindIdle(source)) {
       setConfirm(null)
       addToast({ type: 'warning', message: t('chat.rewindStale') })
       return
     }
-    requestContext.rewinding = true
+    requestContext.rewinding = source
     setRewindingTurnId(messageId)
+    const closeSubmittedEditor = () => {
+      if (drafts.get(JSON.stringify([targetSessionId, messageId])) === draft) closeEditor(targetSessionId, messageId)
+    }
     let result: SessionRewindResponse
     try {
       result = await rewindToTurnCheckpoint(targetSessionId, {
@@ -358,11 +403,24 @@ export function useUserMessageEditResend({
         source,
       }, mode)
     } catch (error) {
-      requestContext.rewinding = false
+      requestContext.rewinding = undefined
+      if (error instanceof RewindOutcomeUnknownError && isRewindHostCurrent(source)) {
+        const session = useChatStore.getState().sessions[targetSessionId]
+        // During a socket gap the reconnect snapshot owns the history read
+        // and may remove this row before the editor sees the result.
+        if (error.historyReplaced || !approvalConnectionReady(session) || !session?.messages.some(row => row.id === messageId)) {
+          closeSubmittedEditor()
+          restoreUserMessageDraft(targetSessionId, draft, t, payload)
+        }
+      }
       if (isCurrentContext(requestContext)) {
         setConfirm(null)
         setRewindingTurnId(null)
-        if (!isRewindHostCurrent(source)) return
+        if (!isRewindHostCurrent(source) || !isRewindPanelCurrent(source)) return
+        if (error instanceof RewindOutcomeUnknownError) {
+          addToast({ type: 'warning', message: t('chat.rewindStale') })
+          return
+        }
         const message = error instanceof RewindTargetChangedError
           ? error.message
           : t('chat.editResendFailed', { detail: getApiErrorMessage(error) })
@@ -373,13 +431,11 @@ export function useUserMessageEditResend({
 
     // From here the old turn is gone. The edit must reach either the model or
     // the composer — never be dropped with the editor.
-    if (draftsRef.current.get(JSON.stringify([targetSessionId, messageId])) === draft) {
-      closeEditor(targetSessionId, messageId)
-    }
+    closeSubmittedEditor()
     if (isCurrentContext(requestContext)) setConfirm(null)
     const refreshed = await reloadRewoundHistory(source, result.target.targetUserMessageId)
     if (!isRewindHostCurrent(source)) {
-      requestContext.rewinding = false
+      requestContext.rewinding = undefined
       if (isCurrentContext(requestContext)) setRewindingTurnId(null)
       return
     }
@@ -387,29 +443,31 @@ export function useUserMessageEditResend({
     const removedId = result.conversation.removedMessageIds?.[0]
     const stillPresent = removedId && current?.messages.some(message => message.type === 'user_text' &&
       (message.transcriptMessageId === removedId || message.id === removedId || message.id === messageId))
-    const ready = refreshed && !stillPresent && isRewindIdle(source, { historyReplaced: true }) &&
+    const inPanel = isRewindPanelCurrent(source)
+    const ready = refreshed && inPanel && !stillPresent && isRewindIdle(source, { historyReplaced: true }) &&
+      !!current && matchesRetainedPrompts(request, current.messages, preview.target.userMessageIndex) &&
       !editBlocked(targetSessionId, draft, guard, payload) && fitsBudget(payload, preparedCliInput)
     const sent = ready && sendEdit(targetSessionId, payload, preparedCliInput, t, draft.agentTeam)
     if (sent === false) {
       const prefilled = restoreUserMessageDraft(targetSessionId, draft, t, payload)
-      addToast({ type: 'warning', message: t(prefilled ? 'chat.editResendPrefilled' : 'settings.runtime.native.not_sent') })
+      if (inPanel) addToast({ type: 'warning', message: t(prefilled ? 'chat.editResendPrefilled' : 'settings.runtime.native.not_sent') })
     } else if (sent === true && mode === 'both') {
       addToast(describeRewindResult(result, mode, t))
     }
-    requestContext.rewinding = false
+    requestContext.rewinding = undefined
     if (isCurrentContext(requestContext)) setRewindingTurnId(null)
-  }, [closeEditor, isCurrentContext, setRewindingTurnId, t])
+  }, [closeEditor, drafts, isCurrentContext, setRewindingTurnId, t])
 
   const submit = useCallback(async (messageId: string, draft: UserMessageEditDraft) => {
     const requestContext = context
-    if (!isCurrentContext(requestContext) || requestContext.rewinding || pendingRequest.current) return
+    if (!isCurrentContext(requestContext) || isEditPending() || isUndoPending?.()) return
     const card = editableCards.get(messageId)
     if (!sessionId || !card || disabled || blockedReason || submittingMessageId || rewindingTurnId) return
     const expertise = messageById.get(messageId)?.expertise
     const payload = buildUserMessageResendPayload(draft, { contextReferencesOnly }, expertise)
     if (!payload) return
-    draftsRef.current.set(JSON.stringify([sessionId, messageId]), draft)
-    const guard = editing?.sessionId === sessionId && editing.messageId === messageId
+    drafts.set(JSON.stringify([sessionId, messageId]), draft)
+    const guard = editing && editingMessageId === messageId
       ? editing.guard
       : captureEditGuard(sessionId)
     const reason = editBlocked(sessionId, draft, guard, payload, card)
@@ -493,13 +551,18 @@ export function useUserMessageEditResend({
       return
     }
     setConfirm(confirmation)
-  }, [blockedReason, closeEditor, context, contextReferencesOnly, disabled, editableCards, editing, isCurrentContext, messageById, rewindingTurnId, runResend, sessionId, submittingMessageId, t])
+  }, [blockedReason, closeEditor, context, contextReferencesOnly, disabled, drafts, editableCards, editing, editingMessageId,
+    isCurrentContext, isEditPending, isUndoPending, messageById, rewindingTurnId, runResend, sessionId, submittingMessageId, t])
 
   const editActionByMessageId = useMemo(() => {
     const result = new Map<string, UserMessageEditAction>()
     if (!sessionId) return result
     const label = t('chat.editMessage')
-    for (const messageId of new Set([...editableCards.keys(), ...completedMessageIds])) {
+    const revision = context.editorRevision
+    const ownsEditor = () => isCurrentContext(context) && context.editorRevision === revision && !context.rewinding
+    const messageIds = new Set([...editableCards.keys(), ...completedMessageIds])
+    if (editingMessageId) messageIds.add(editingMessageId)
+    for (const messageId of messageIds) {
       const message = messageById.get(messageId)
       if (!isEditableUserMessage(message)) continue
       const card = editableCards.get(messageId)
@@ -517,32 +580,32 @@ export function useUserMessageEditResend({
         disabled: disabled || !card || Boolean(unavailableReason) ||
           Boolean(rewindingTurnId && rewindingTurnId !== messageId),
         ...(unavailableReason ? { disabledReason: unavailableReason } : {}),
-        getDraft: () => draftsRef.current.get(JSON.stringify([sessionId, messageId])) ?? withSessionMentions(createUserMessageEditDraft(message)),
+        getDraft: () => drafts.get(JSON.stringify([sessionId, messageId])) ?? withSessionMentions(createUserMessageEditDraft(message)),
         onStart: () => {
-          if (!isCurrentContext(context) || context.rewinding || pendingRequest.current) return
-          const guard = captureEditGuard(sessionId)
-          setEditing((current) => {
-            if (current && (current.sessionId !== sessionId || current.messageId !== messageId)) {
-              draftsRef.current.delete(JSON.stringify([current.sessionId, current.messageId]))
-            }
-            return { sessionId, messageId, guard }
-          })
+          if (!ownsEditor() || isEditPending() || isUndoPending?.()) return
+          if (editingMessageId && editingMessageId !== messageId) {
+            context.editorRevision++
+            drafts.delete(JSON.stringify([sessionId, editingMessageId]))
+          }
+          setEditing({ sessionId, messageId, guard: captureEditGuard(sessionId) })
         },
         onCancel: () => {
-          if (!isCurrentContext(context) || context.rewinding) return
-          if (pendingRequest.current?.context === context && pendingRequest.current.messageId === messageId) {
-            pendingRequest.current = null
-            setSubmitting(null)
-            setConfirm(null)
-          }
+          if (!ownsEditor()) return
+          if (pendingRequest.current?.messageId === messageId) leaveEditPanel()
           closeEditor(sessionId, messageId)
         },
-        onDraftChange: (draft) => { draftsRef.current.set(JSON.stringify([sessionId, messageId]), draft) },
-        onSubmit: (draft) => { void submit(messageId, draft) },
+        onDraftChange: (draft) => {
+          if (!ownsEditor()) return
+          if (pendingRequest.current?.messageId === messageId) leaveEditPanel()
+          drafts.set(JSON.stringify([sessionId, messageId]), draft)
+        },
+        onSubmit: (draft) => { if (ownsEditor()) void submit(messageId, draft) },
       })
     }
     return result
-  }, [blockedReason, closeEditor, completedMessageIds, context, disabled, editableCards, editingMessageId, messageById, pendingReason, rewindingTurnId, sessionId, submit, submittingMessageId, t])
+  }, [blockedReason, closeEditor, completedMessageIds, context, disabled, drafts, editableCards, editingMessageId,
+    isCurrentContext, isEditPending, isUndoPending, leaveEditPanel, messageById, pendingReason, rewindingTurnId,
+    sessionId, submit, submittingMessageId, t])
 
   const dialog = useMemo<UserMessageEditDialog>(() => {
     const busy = Boolean(rewindingTurnId)
@@ -610,5 +673,5 @@ export function useUserMessageEditResend({
     }
   }, [confirm, context, isCurrentContext, rewindingTurnId, runResend, t])
 
-  return { editActionByMessageId, dialog }
+  return { editActionByMessageId, dialog, isEditPending, leaveEditPanel }
 }

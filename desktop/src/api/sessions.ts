@@ -2,14 +2,21 @@ import { sessionAttentionResponse } from '../../../src/shared/sessionAttentionSn
 import { api, ApiError, apiGetBlob, type ApiRequestOptions } from './client'
 import { connectionSignal } from './connectionLifetime'
 import type { ExpertiseSelection } from '../../../src/shared/expertise'
+import type { TeamPlanRecord } from '../../../src/shared/teamPlan'
 import type { SlashCommandOption } from '../types/slashCommand'
 import type { AgentTaskNotification } from '../types/chat'
 import type { AgentProfile, LocalIndexStatus, SessionListItem, MessageEntry } from '../types/session'
 import type { PermissionMode } from '../types/settings'
 import type { TraceCallRecord, TraceSession } from '../types/trace'
 
+export type SidebarTeamReview = Pick<TeamPlanRecord, 'sessionId' | 'planId' | 'incarnationId' | 'revision'> & {
+  /** Present only when the lead falls outside its project's recent preview. */
+  session?: SessionListItem
+}
+
 export type SessionsResponse = {
   sessions: SessionListItem[]
+  teamReviews?: SidebarTeamReview[]
   archivedSessionIds?: string[]
   total: number
   projects?: Array<{

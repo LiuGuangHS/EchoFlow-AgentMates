@@ -1,6 +1,7 @@
 import { create } from 'zustand'
 import { marketApi, type MarketUninstall } from '../api/market'
 import { ApiError } from '../api/client'
+import { connectionSignal, subscribeConnection } from '../api/connectionLifetime'
 import type {
   MarketCategory,
   MarketFileContent,
@@ -138,8 +139,12 @@ type MarketStore = {
 }
 
 let searchDebounceTimer: ReturnType<typeof setTimeout> | null = null
-let listRequestSeq = 0
 const pendingFileReads = new Map<string, FileRead>()
+
+// Only the latest page can land. Keep installation changes made during that
+// read so an old page can still contribute unrelated rows and its cursor.
+type PageChanges = Map<string, (row: NormalizedSkill) => NormalizedSkill>
+let pendingPage: PageChanges | null = null
 
 function listParams(state: MarketStore) {
   const catalog = state.scope === 'catalog'
@@ -228,12 +233,19 @@ export async function readMarketDetail(id: string, owner?: string | null): Promi
   return skill
 }
 
-function appendSkills(current: NormalizedSkill[], page: NormalizedSkill[]): NormalizedSkill[] {
+function matchesInstalledFilter(skill: NormalizedSkill, filter: MarketInstalledFilter) {
+  if (filter === 'installed') return skill.installState === 'installed'
+  if (filter === 'installable') return skill.installState !== 'installed'
+  return true
+}
+
+function appendSkills(current: NormalizedSkill[], page: NormalizedSkill[], changes: PageChanges, filter: MarketInstalledFilter) {
   const seen = new Set(current.map(marketKeyOf))
   const items = [...current]
-  for (const skill of page) {
+  for (const row of page) {
+    const skill = changes.get(row.id)?.(row) ?? row
     const key = marketKeyOf(skill)
-    if (seen.has(key)) continue
+    if (seen.has(key) || !matchesInstalledFilter(skill, filter)) continue
     seen.add(key)
     items.push(skill)
   }
@@ -264,6 +276,7 @@ function fileRevision(state: MarketStore, identity: string) {
 
 function createFileReader(): MarketStore['fetchFileContent'] {
   return async (id, path, owner) => {
+    const connection = connectionSignal()
     const state = useMarketStore.getState()
     const identity = marketSkillKey(id, owner)
     const revision = fileRevision(state, identity)
@@ -276,7 +289,9 @@ function createFileReader(): MarketStore['fetchFileContent'] {
     pendingFileReads.set(key, request)
     try {
       const { file } = await marketApi.fileContent(source as MarketSource, slugParts.join(':'), path, owner || undefined)
+      connection.throwIfAborted()
       const current = useMarketStore.getState()
+      if (current.detailRequestId !== state.detailRequestId) throw new DOMException('Selection changed', 'AbortError')
       if (pendingFileReads.get(key) === request && current.fetchFileContent === state.fetchFileContent &&
           fileRevision(current, identity) === revision) {
         const fileCache = new Map(current.fileCache)
@@ -298,11 +313,70 @@ export function canUninstallMarketSkill(skill: NormalizedSkill): boolean {
   return info.owner === undefined || info.owner === owner
 }
 
+type Installation = NonNullable<NormalizedSkill['installedInfo']>
+
+// List responses normally omit the proof. A changed local version or install
+// time still invalidates a proof, even if the catalog release has not changed.
+export function differentInstallation(a: Installation, b: Installation): boolean {
+  return a.dirName !== b.dirName ||
+    (a.owner !== undefined && b.owner !== undefined && a.owner !== b.owner) ||
+    (a.version !== undefined && b.version !== undefined && a.version !== b.version) ||
+    (a.installedAt !== undefined && b.installedAt !== undefined && a.installedAt !== b.installedAt)
+}
+
+// SkillHub uses a bare id on the wire, even when its publisher has changed.
+function samePublisher(a: NormalizedSkill, b: NormalizedSkill) {
+  return marketKeyOf(a) === marketKeyOf(b) &&
+    (!a.author.handle || !b.author.handle || a.author.handle === b.author.handle)
+}
+
+function sameInstalledCopy(a: NormalizedSkill | undefined, b: NormalizedSkill) {
+  if (a === b) return true
+  if (!a?.installedInfo || !b.installedInfo || !samePublisher(a, b)) return false
+  const first = a.installedInfo
+  const second = b.installedInfo
+  if (first.uninstallToken && second.uninstallToken && first.uninstallToken !== second.uninstallToken) return false
+  return !differentInstallation(first, second)
+}
+
+function reconcileDetail(detail: NormalizedSkillDetail | null, items: NormalizedSkill[]) {
+  if (!detail) return null
+  const card = items.find(item => samePublisher(item, detail))
+  if (!card) {
+    if (!items.some(item => item.id === detail.id && item.installState === 'installed')) return detail
+    return { ...detail, installState: 'not-installable' as const, installedInfo: undefined, notInstallableReason: 'name-conflict' as const }
+  }
+  if (card.installState !== 'installed' && detail.installState !== 'installed') return detail
+  if (sameInstalledCopy(card, detail)) return detail
+  return { ...detail, installState: card.installState, installedInfo: card.installedInfo, notInstallableReason: card.notInstallableReason }
+}
+
+function installedCopy(state: MarketStore, id: string) {
+  if (state.detail?.id === id && state.detail.installState === 'installed') return state.detail
+  return state.items.find(item => item.id === id && item.installState === 'installed')
+}
+
+function matchesRemoval(state: MarketStore, id: string, confirmation: MarketUninstall) {
+  const installed = installedCopy(state, id)
+  if (!installed || confirmation.local) return true
+  if (marketOwnerOf(installed) !== confirmation.owner) return false
+  const info = installed.installedInfo
+  // List-only callers can supply a proof separately. An open detail whose
+  // proof was withdrawn needs another inspection before it can be removed.
+  if (!info?.uninstallToken) return installed !== state.detail
+  if (!canUninstallMarketSkill(installed)) return false
+  if (info.uninstallToken === confirmation.uninstallToken) return true
+  // Older hosts can refresh a detail's proof without identifying a new copy.
+  // Keep the proof displayed at confirmation only while its listing still agrees.
+  return state.items.some(item => item.installedInfo?.uninstallToken === confirmation.uninstallToken &&
+    canUninstallMarketSkill(item) && sameMarketRelease(item, installed) &&
+    !differentInstallation(item.installedInfo, info))
+}
+
 /** An operation updates only installation facts, never another release's author, scan or contents. */
 function mergeSkillUpdate(
   state: MarketStore,
-  identity: string,
-  updated: Pick<NormalizedSkill, 'id' | 'installState' | 'notInstallableReason' | 'installedInfo'>,
+  updated: NormalizedSkill,
 ): Partial<MarketStore> {
   const installPatch = {
     installState: updated.installState,
@@ -310,19 +384,14 @@ function mergeSkillUpdate(
     installedInfo: updated.installedInfo,
   }
   function patchInstallation<T extends NormalizedSkill>(item: T): T {
-    if (marketKeyOf(item) === identity) return { ...item, ...installPatch }
+    if (samePublisher(item, updated)) return { ...item, ...installPatch }
     if (updated.installedInfo && item.id === updated.id && item.installState !== 'not-installable') {
       return { ...item, installState: 'not-installable', notInstallableReason: 'name-conflict', installedInfo: undefined }
     }
     return item
   }
-  const items = state.items
-    .map(patchInstallation)
-    .filter((item) => {
-      if (state.filters.installed === 'installed') return item.installState === 'installed'
-      if (state.filters.installed === 'installable') return item.installState !== 'installed'
-      return true
-    })
+  pendingPage?.set(updated.id, patchInstallation)
+  const items = state.items.map(patchInstallation).filter(item => matchesInstalledFilter(item, state.filters.installed))
   const patch: Partial<MarketStore> = {
     items,
     fileCache: invalidateSkillFiles(state.fileCache, updated.id),
@@ -332,7 +401,7 @@ function mergeSkillUpdate(
   for (const [key, cached] of state.detailCache) {
     if (cached.id !== updated.id) continue
     cache ??= new Map(state.detailCache)
-    if (marketKeyOf(cached) === identity) cache.set(key, { ...cached, ...installPatch })
+    if (samePublisher(cached, updated)) cache.set(key, { ...cached, ...installPatch })
     else cache.delete(key)
   }
   if (cache) patch.detailCache = cache
@@ -345,11 +414,16 @@ export function mergeMarketRemoval(
   id: string,
   owner?: string,
   refreshed?: NormalizedSkill | null,
+  origin?: { before: MarketStore; local?: Installation },
 ): Partial<MarketStore> {
+  const previous = installedCopy(origin?.before ?? state, id)
+  const current = installedCopy(state, id)
+  if (current && !sameInstalledCopy(previous, current)) return {}
+  if (origin?.local && current?.installedInfo && differentInstallation(origin.local, current.installedInfo)) return {}
   const reset = <T extends NormalizedSkill>(skill: T): T => {
     if (skill.id !== id || (skill.installState !== 'installed' && skill.notInstallableReason !== 'name-conflict')) return skill
     if (skill.installState === 'installed' && owner && marketOwnerOf(skill) !== owner) return skill
-    if (refreshed?.id === id && marketOwnerOf(refreshed) === owner && marketOwnerOf(skill) === owner) {
+    if (refreshed?.id === id && marketOwnerOf(refreshed) === owner && samePublisher(skill, refreshed)) {
       return {
         ...skill,
         installState: refreshed.installState,
@@ -359,6 +433,11 @@ export function mergeMarketRemoval(
     }
     return { ...skill, installState: 'installable', installedInfo: undefined, notInstallableReason: undefined }
   }
+  pendingPage?.set(id, row => {
+    if (row.installState === 'installed' && previous && !sameInstalledCopy(previous, row)) return row
+    if (origin?.local && row.installedInfo && differentInstallation(origin.local, row.installedInfo)) return row
+    return reset(row)
+  })
   const items = state.items.map(reset)
   return {
     items: state.filters.installed === 'installed' ? items.filter(item => item.installState === 'installed') : items,
@@ -401,7 +480,8 @@ export const useMarketStore = create<MarketStore>((set, get) => ({
   installError: null,
 
   fetchList: async ({ reset = true } = {}) => {
-    const seq = ++listRequestSeq
+    const changes: PageChanges = new Map()
+    pendingPage = changes
     const params = listParams(get())
     set({
       isLoading: true,
@@ -412,10 +492,13 @@ export const useMarketStore = create<MarketStore>((set, get) => ({
     })
     try {
       const result = await marketApi.list(params)
-      if (seq !== listRequestSeq) return
+      if (pendingPage !== changes) return
+      const state = get()
+      const items = appendSkills([], result.items, changes, state.filters.installed)
       set({
-        items: appendSkills([], result.items),
-        detailCache: new Map(),
+        items,
+        detail: reconcileDetail(state.detail, items),
+        detailCache: new Map([...state.detailCache].filter(([, detail]) => changes.has(detail.id))),
         nextCursor: result.nextCursor,
         sources: result.sources,
         total: result.total ?? null,
@@ -426,29 +509,37 @@ export const useMarketStore = create<MarketStore>((set, get) => ({
         isLoading: false,
       })
     } catch (err) {
-      if (seq !== listRequestSeq) return
+      if (pendingPage !== changes) return
       set({ error: err instanceof Error ? err.message : String(err), isLoading: false })
+    } finally {
+      if (pendingPage === changes) pendingPage = null
     }
   },
 
   loadMore: async () => {
     const { nextCursor, isLoadingMore, isLoading } = get()
     if (!nextCursor || isLoadingMore || isLoading) return
-    const seq = listRequestSeq
+    const changes: PageChanges = new Map()
+    pendingPage = changes
     set({ isLoadingMore: true, loadMoreError: null })
     try {
       const result = await marketApi.list({ ...listParams(get()), cursor: nextCursor })
-      if (seq !== listRequestSeq) return
+      if (pendingPage !== changes) return
+      const state = get()
+      const items = appendSkills(state.items, result.items, changes, state.filters.installed)
       set({
-        items: appendSkills(get().items, result.items),
+        items,
+        detail: reconcileDetail(state.detail, items.slice(state.items.length)),
         nextCursor: result.nextCursor,
         sources: result.sources,
         isLoadingMore: false,
         loadMoreError: null,
       })
     } catch (err) {
-      if (seq !== listRequestSeq) return
+      if (pendingPage !== changes) return
       set({ loadMoreError: err instanceof Error ? err.message : String(err), isLoadingMore: false })
+    } finally {
+      if (pendingPage === changes) pendingPage = null
     }
   },
 
@@ -535,30 +626,41 @@ export const useMarketStore = create<MarketStore>((set, get) => ({
   },
 
   refreshDetail: async (id) => {
-    const seq = get().detailRequestId + 1
+    const start = get()
+    const seq = start.detailRequestId + 1
     // Only the open detail has a known owner; a refresh of anything else is unpinned.
-    const owner = get().selectedId === id ? get().selectedOwner : null
+    const owner = start.selectedId === id ? start.selectedOwner : null
     // Installation changes replace the affected detail without changing the
     // selection id used by the confirmation dialog and the operation receipt.
-    const original = get().detail
+    const original = start.detail
     const isCurrent = () => {
       const state = get()
-      return seq === state.detailRequestId && state.selectedId === id && state.selectedOwner === owner &&
-        state.detail === original
+      return seq === state.detailRequestId && state.selectedId === id && state.selectedOwner === owner
     }
     set({ detailRequestId: seq, isDetailLoading: original?.id !== id, detailError: null })
     try {
-      const detail = await readMarketDetail(id, owner)
+      const result = await readMarketDetail(id, owner)
       if (!isCurrent()) return
+      const state = get()
+      // A read started during removal can see a replacement even when the
+      // removal receipt got here first. A repeat of the removed proof is stale.
+      const replacement = start.installingIds.has(id) && state.detail?.installState === 'installable' &&
+        original?.installedInfo && result?.installedInfo && !sameInstalledCopy(original, result)
+      if (state.detail !== original && !replacement) return
+      const newerRows = state.items.filter(item => item.id === id && !start.items.includes(item))
+      const detail = replacement ? result : reconcileDetail(result, newerRows)
       if (!detail) {
         set({ detail: null, isDetailLoading: false })
         return
       }
-      const cache = new Map(get().detailCache)
+      const listed = state.items.find(item => samePublisher(item, detail))
+      const changed = detail.installState === 'installed' ? !sameInstalledCopy(listed, detail) : listed?.installState === 'installed'
+      const installation: Partial<MarketStore> = changed ? mergeSkillUpdate(state, detail) : {}
+      const cache = new Map(installation.detailCache ?? state.detailCache)
       cache.set(marketSkillKey(id, owner), detail)
-      set({ ...displayedDetail(get(), detail), detailCache: cache })
+      set({ ...installation, ...displayedDetail(state, detail), detailCache: cache })
     } catch (err) {
-      if (!isCurrent()) return
+      if (!isCurrent() || get().detail !== original) return
       set({
         detailError: err instanceof Error ? err.message : String(err),
         isDetailLoading: false,
@@ -569,36 +671,53 @@ export const useMarketStore = create<MarketStore>((set, get) => ({
   fetchFileContent: createFileReader(),
 
   install: async (id, owner, review) => {
-    const { installingIds } = get()
+    const connection = connectionSignal()
+    const before = get()
+    const { installingIds } = before
     if (installingIds.has(id)) return false
-    const detail = currentDetail(get(), marketSkillKey(id, owner))
-    const card = detail && get().items.find(item => sameMarketRelease(item, detail))
+    const detail = currentDetail(before, marketSkillKey(id, owner))
+    const card = detail && before.items.find(item => sameMarketRelease(item, detail))
     const status = detail && marketSecurityStatus(card ?? detail, detail)
     const needsCheck = status === 'flagged' || status === 'unknown'
-    if ((review && review.reviewId !== detail?.reviewId) || (needsCheck && !review?.acknowledged)) {
+    if ((review && (!detail || review.reviewId !== detail.reviewId)) || (needsCheck && !review?.acknowledged)) {
       set({ installError: { id, owner, kind: 'reviewRequired', message: 'MARKET_REVIEW_REQUIRED' } })
       return false
     }
-    const origin = get().detailRequestId
+    const origin = before.detailRequestId
     set({ installingIds: new Set(installingIds).add(id), installError: null })
     try {
+      if (connection.aborted) return false
       const result = review?.reviewId
         ? await marketApi.install(id, owner, review)
         : await marketApi.install(id, owner || undefined)
+      if (connection.aborted) return false
       const state = get()
       const next = new Set(state.installingIds)
       next.delete(id)
       const skill = result.skill
       const publisher = marketOwnerOf(skill)
-      if (skill.id !== id || (owner && publisher !== owner) || (skill.installedInfo?.owner && skill.installedInfo.owner !== publisher)) {
+      const changedRelease = review && detail && (
+        detail.source !== skill.source || detail.slug !== skill.slug ||
+        (detail.author.handle && detail.author.handle !== skill.author.handle) ||
+        (detail.version && (detail.version !== skill.version ||
+          (skill.installedInfo?.version && detail.version !== skill.installedInfo.version)))
+      )
+      if (!result.ok || skill.installState !== 'installed' || skill.id !== id || changedRelease ||
+          (owner && publisher !== owner) || (skill.installedInfo?.owner && skill.installedInfo.owner !== publisher)) {
         set({ installingIds: next, ...(origin === state.detailRequestId && {
           installError: { id, owner, kind: 'reviewRequired', message: 'MARKET_REVIEW_REQUIRED' },
         }) })
         return false
       }
-      set({ installingIds: next, ...mergeSkillUpdate(state, marketKeyOf(skill), skill) })
+      const current = installedCopy(state, id)
+      if (current && current !== installedCopy(before, id) && !sameInstalledCopy(current, skill)) {
+        set({ installingIds: next })
+        return false
+      }
+      set({ installingIds: next, ...mergeSkillUpdate(state, skill) })
       return true
     } catch (err) {
+      if (connection.aborted) return false
       const state = get()
       const next = new Set(state.installingIds)
       next.delete(id)
@@ -609,19 +728,29 @@ export const useMarketStore = create<MarketStore>((set, get) => ({
   },
 
   uninstall: async (id, confirmation) => {
-    const { installingIds } = get()
+    const connection = connectionSignal()
+    const before = get()
+    const { installingIds } = before
     const owner = confirmation?.owner
     if (!confirmation?.uninstallToken || installingIds.has(id) || (id.startsWith('clawhub:') && !owner)) return false
-    const origin = get().detailRequestId
+    if (!matchesRemoval(before, id, confirmation)) return false
+    const origin = before.detailRequestId
     set({ installingIds: new Set(installingIds).add(id), installError: null })
     try {
+      if (connection.aborted) return false
       const result = await marketApi.uninstall(id, confirmation)
+      if (connection.aborted) return false
       const state = get()
       const next = new Set(state.installingIds)
       next.delete(id)
-      set({ installingIds: next, ...mergeMarketRemoval(state, id, owner, result.skill) })
+      if (!result.ok) {
+        set({ installingIds: next })
+        return false
+      }
+      set({ installingIds: next, ...mergeMarketRemoval(state, id, owner, result.skill, { before }) })
       return true
     } catch (err) {
+      if (connection.aborted) return false
       const state = get()
       const next = new Set(state.installingIds)
       next.delete(id)
@@ -643,3 +772,13 @@ export const useMarketStore = create<MarketStore>((set, get) => ({
     })
   },
 }))
+
+subscribeConnection(() => {
+  cancelSearchDebounce()
+  pendingPage = null
+  pendingFileReads.clear()
+  useMarketStore.setState({
+    ...useMarketStore.getInitialState(),
+    detailRequestId: useMarketStore.getState().detailRequestId + 1,
+  })
+})

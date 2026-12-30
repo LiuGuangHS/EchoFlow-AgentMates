@@ -70,4 +70,18 @@ describe('desktopNotificationNavigation', () => {
     expect(useTabStore.getState().activeTabId).toBe(SCHEDULED_TAB_ID)
     expect(connectToSession).not.toHaveBeenCalled()
   })
+
+  it.each(['  ', SCHEDULED_TAB_ID])('ignores an invalid session route %j without replacing the scheduled tab', sessionId => {
+    const connectToSession = vi.fn()
+    useChatStore.setState({ connectToSession })
+    openDesktopNotificationTarget({ type: 'scheduled' })
+
+    openDesktopNotificationTarget({ type: 'session', sessionId, title: 'Old run' })
+
+    expect(useTabStore.getState().tabs).toEqual([
+      { sessionId: SCHEDULED_TAB_ID, title: 'Scheduled Tasks', type: 'scheduled', status: 'idle' },
+    ])
+    expect(useTabStore.getState().activeTabId).toBe(SCHEDULED_TAB_ID)
+    expect(connectToSession).not.toHaveBeenCalled()
+  })
 })

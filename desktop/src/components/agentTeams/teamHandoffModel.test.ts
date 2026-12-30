@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { TeamTaskAnchor } from '@/api/teams'
 import type { TeamMember, TeamWorkbenchMessage, TeamWorkbenchSnapshot, TeamWorkbenchTask } from '@/types/team'
+import { snapshotWithHistoricalMembers } from './agentTeamsModel'
 import { buildTeamHandoffs } from './teamHandoffModel'
 
 const lead: TeamMember = { agentId: 'team-lead@alpha', name: 'team-lead', role: 'lead', status: 'running' }
@@ -132,6 +133,52 @@ describe('buildTeamHandoffs', () => {
     frame.messages.push(assignment({ id: 'back', timestamp: at(6) }))
     expect(buildTeamHandoffs(frame).get('1')?.report).toBeUndefined()
     expect(buildTeamHandoffs(frame).get('1')?.assignment?.messageId).toBe('back')
+  })
+
+  it('keeps evidence for a departed execution across later frames using only the selected mailbox', () => {
+    const completed = snapshot()
+    const departed = {
+      ...completed, generatedAt: at(7), team: { ...completed.team, members: [lead, reviewer] },
+    }
+    const previousSnapshots = [completed, departed]
+    const current = snapshotWithHistoricalMembers([...previousSnapshots, {
+      ...departed, generatedAt: at(8),
+      tasks: [task('1', { owner: author.agentId }), task('2', { owner: 'qa', status: 'in_progress' })],
+    }], 2)!
+    const anchor: TeamTaskAnchor = { taskId: '1', status: 'completed', messageId: 'update', timestamp: at(5) }
+    const execution = { team: completed.team, agentId: author.agentId, anchors: [anchor] }
+    expect(buildTeamHandoffs(current, { previousSnapshots, execution }).get('1')).toMatchObject({
+      owner: { member: { agentId: 'dev@alpha', sessionId: 'dev-1', status: 'completed' } },
+      assignment: { messageId: 'assign' }, report: { messageId: 'report' }, update: anchor,
+    })
+    const empty = buildTeamHandoffs({ ...current, messages: [] }, { previousSnapshots }).get('1')
+    expect(empty?.assignment).toBeUndefined()
+    expect(empty?.report).toBeUndefined()
+  })
+
+  it('does not backfill an execution into a roster gap before it joined or replaced a teammate', () => {
+    const original = snapshot()
+    const gap = {
+      ...original, generatedAt: at(7), team: { ...original.team, members: [lead, reviewer] },
+      messages: [assignment({ timestamp: at(6) }), report({ timestamp: at(7) })],
+    }
+    const replacement = {
+      ...gap, generatedAt: at(8),
+      team: { ...gap.team, members: [lead, reviewer, { ...author, sessionId: 'dev-2' }] },
+    }
+    const previousRun = { ...original, team: { ...replacement.team, incarnationId: 'old-run' } }
+    const current = { ...replacement, generatedAt: at(11) }
+    for (const previousSnapshots of [
+      [gap],
+      [original, gap],
+      [previousRun, gap],
+      [original, gap, replacement, { ...gap, generatedAt: at(9) }, { ...gap, generatedAt: at(10) }],
+    ]) {
+      const handoff = buildTeamHandoffs(current, { previousSnapshots }).get('1')
+      expect(handoff?.owner?.member.sessionId).toBe('dev-2')
+      expect(handoff?.assignment).toBeUndefined()
+      expect(handoff?.report).toBeUndefined()
+    }
   })
 
   it('treats a changed execution, an intervening transfer, a reused task ID and a reopened task as new work', () => {

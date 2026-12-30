@@ -1,8 +1,10 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { ArrowLeft, Plus, RefreshCw, Server, Settings, Trash2 } from 'lucide-react'
+import { connectionSignal, subscribeConnection } from '@/api/connectionLifetime'
 import { Button } from '@/components/ui/Button'
-import { Badge, StatusDot, type Tone } from '@/components/ui/Badge'
+import { Badge, type Tone } from '@/components/ui/Badge'
 import { SegmentedControl } from '@/components/ui/SegmentedControl'
+import { SelectField } from '@/components/ui/SelectField'
 import { Switch } from '@/components/ui/Switch'
 import { LoadingState } from '@/components/ui/LoadingState'
 import { EmptyState } from '@/components/ui/EmptyState'
@@ -10,7 +12,19 @@ import { ErrorState } from '@/components/ui/ErrorState'
 import { IconButton } from '@/components/ui/IconButton'
 import { mcpStatusTone } from '@/lib/mcpStatus'
 import { getMcpServerIdentityKey, isSameMcpServer, mcpProjectPathKey } from '@/lib/mcpIdentity'
+import { getPhoneWorkspace, isPhoneWorkspaceMode, type PhoneWorkspace } from '@/lib/phoneWorkspace'
+import { isPhoneWorkspaceSession } from '../../../src/shared/phoneWorkspace'
 import { DirectoryPicker } from '@/components/composite/DirectoryPicker'
+import {
+  MCP_GROUP_ORDER,
+  type McpGroupKey,
+  McpServerDetails,
+  McpServerRowContent,
+  SessionMcpRefresh,
+  SessionMcpStatus,
+  SessionStatusCheck,
+  transportLabel,
+} from '@/components/composite/SessionMcpStatus'
 import { McpProjectTargets } from './mcp/McpProjectTargets'
 import { McpImportDialog } from './mcp/McpImportDialog'
 import { useMcpProjectSharing } from './mcp/useMcpProjectSharing'
@@ -64,27 +78,6 @@ type McpDraft = {
   oauthClientId: string
   oauthCallbackPort: string
 }
-
-type McpGroupKey =
-  | 'plugin'
-  | 'user'
-  | 'project'
-  | 'local'
-  | 'managed'
-  | 'enterprise'
-  | 'claudeai'
-  | 'dynamic'
-
-const MCP_GROUP_ORDER: McpGroupKey[] = [
-  'plugin',
-  'user',
-  'project',
-  'local',
-  'managed',
-  'enterprise',
-  'claudeai',
-  'dynamic',
-]
 
 const WRITABLE_SCOPES: McpWritableScope[] = ['local', 'project', 'user']
 const TRANSPORTS: TransportKind[] = ['stdio', 'http', 'sse']
@@ -285,39 +278,9 @@ function isDraftValid(draft: McpDraft, sharesProjects = false) {
   return draft.url.trim().length > 0
 }
 
-function transportLabel(transport: string, t: ReturnType<typeof useTranslation>) {
-  switch (transport) {
-    case 'stdio':
-      return 'STDIO'
-    case 'http':
-      return t('settings.mcp.transport.http')
-    case 'sse':
-      return 'SSE'
-    default:
-      return transport
-  }
-}
-
 function getServerGroupKey(server: McpServerRecord): McpGroupKey {
   if (server.name.startsWith('plugin:')) return 'plugin'
-  switch (server.scope) {
-    case 'user':
-    case 'project':
-    case 'local':
-    case 'managed':
-    case 'enterprise':
-    case 'claudeai':
-    case 'dynamic':
-      return server.scope
-    default:
-      return 'dynamic'
-  }
-}
-
-function scopeLabel(server: McpServerRecord, t: ReturnType<typeof useTranslation>) {
-  const group = getServerGroupKey(server)
-  if (group === 'plugin') return t('settings.mcp.scope.plugin')
-  return t(`settings.mcp.scope.${group}`)
+  return MCP_GROUP_ORDER.find(group => group === server.scope) ?? 'dynamic'
 }
 
 function isActiveInCurrentContext(server: McpServerRecord) {
@@ -334,26 +297,12 @@ function statusTone(server: McpServerRecord): Tone {
   return isActiveInCurrentContext(server) ? mcpStatusTone(server.status) : 'neutral'
 }
 
-/** The dot leading a server row. A check in flight is "in progress", which reads as info. */
-function statusDotTone(server: McpServerRecord): Tone {
-  if (isActiveInCurrentContext(server) && server.status === 'checking') return 'info'
-  return statusTone(server)
-}
-
-function StatusBadge({ server, t }: { server: McpServerRecord; t: ReturnType<typeof useTranslation> }) {
-  return (
-    <Badge tone={statusTone(server)} size="xs">
-      {statusLabel(server, t)}
-    </Badge>
-  )
-}
-
 /** Badge plus the one-line reason, shown under a sub-view's title. */
 function StatusLine({ server, t }: { server: McpServerRecord; t: ReturnType<typeof useTranslation> }) {
   const active = isActiveInCurrentContext(server)
   return (
     <span className="mt-2.5 flex flex-wrap items-center gap-2">
-      <StatusBadge server={server} t={t} />
+      <Badge tone={statusTone(server)} size="xs">{statusLabel(server, t)}</Badge>
       {active && server.statusDetail && (
         <span className="text-xs text-[var(--color-text-tertiary)]">{server.statusDetail}</span>
       )}
@@ -473,21 +422,16 @@ function ServerRow({
   const active = isActiveInCurrentContext(server)
   return (
     <div className="flex items-start gap-3 px-4 py-3.5">
-      <StatusDot
-        tone={statusDotTone(server)}
-        size="md"
-        pulse={active && server.status === 'checking'}
-        className="mt-[7px]"
-      />
-      <div className="min-w-0 flex-1">
-        <div className="flex min-w-0 items-center gap-2">
-          <span className="truncate text-sm font-semibold text-[var(--color-text-primary)]">{server.name}</span>
-          <StatusBadge server={server} t={t} />
-        </div>
-        <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-xs text-[var(--color-text-tertiary)]">
+      <McpServerRowContent
+        name={server.name}
+        label={statusLabel(server, t)}
+        tone={statusTone(server)}
+        checking={active && server.status === 'checking'}
+      >
+        <span className="mt-0.5 flex min-w-0 items-center gap-1.5 text-xs text-[var(--color-text-tertiary)]">
           <span className="shrink-0">{transportLabel(server.transport, t)}</span>
           <span aria-hidden="true" className="shrink-0">·</span>
-          <span className="shrink-0">{scopeLabel(server, t)}</span>
+          <span className="shrink-0">{t(`settings.mcp.scope.${getServerGroupKey(server)}`)}</span>
           {serverHasProjectContext(server) && (
             <>
               <span aria-hidden="true" className="shrink-0">·</span>
@@ -496,26 +440,26 @@ function ServerRow({
               </span>
             </>
           )}
-        </div>
-        <div className="mt-1 truncate font-mono text-[11px] text-[var(--color-text-tertiary)]">
+        </span>
+        <span className="mt-1 block truncate font-mono text-[11px] text-[var(--color-text-tertiary)]">
           {redactSensitiveText(server.summary)}
-        </div>
+        </span>
         {!active && (
-          <div className="mt-1.5 text-xs leading-[1.5] text-[var(--color-text-tertiary)]">
+          <span className="mt-1.5 block text-xs leading-[1.5] text-[var(--color-text-tertiary)]">
             {t('settings.mcp.status.configuredElsewhere')}
-          </div>
+          </span>
         )}
         {active && server.statusDetail && (
-          <div
+          <span
             className={cx(
-              'mt-1.5 truncate text-xs',
+              'mt-1.5 block truncate text-xs',
               server.status === 'failed' ? 'text-[var(--color-error)]' : 'text-[var(--color-text-tertiary)]',
             )}
           >
             {server.statusDetail}
-          </div>
+          </span>
         )}
-      </div>
+      </McpServerRowContent>
 
       <div className="flex shrink-0 items-center gap-2 self-center">
         <IconButton
@@ -539,6 +483,113 @@ function ServerRow({
 }
 
 export function McpSettings() {
+  const workspace = getPhoneWorkspace()
+  if (workspace || isPhoneWorkspaceMode()) return <SessionMcpSettings workspace={workspace} />
+  return <McpManagement />
+}
+
+function SessionMcpSettings({ workspace }: { workspace: PhoneWorkspace | null }) {
+  const t = useTranslation()
+  const sessions = useSessionStore(state => state.sessions)
+  const activeSessionId = useSessionStore(state => state.activeSessionId)
+  const loading = useSessionStore(state => state.isLoading)
+  const error = useSessionStore(state => state.error)
+  // Settings owns the tab. Inspecting another chat is local to this host and
+  // must not change the conversation AppShell will restore.
+  const owner = useSyncExternalStore(subscribeConnection, connectionSignal)
+  const [selection, setSelection] = useState<{ workspace: PhoneWorkspace; owner: AbortSignal; id: string }>()
+  const choices = useMemo(() => sessions.filter(session =>
+    !session.archived && isPhoneWorkspaceSession(session.id),
+  ), [sessions])
+  const shortIds = new Set(choices.map(item => item.id.slice(0, 8))).size === choices.length
+  const selectedId = selection?.owner === owner && selection.workspace === workspace ? selection.id : activeSessionId
+  const session = choices.find(item => item.id === selectedId)
+  const label = t('scheduledChat.selectSession')
+
+  return (
+    <div className={PAGE_CLASS}>
+      <SettingsPageHeader
+        title={t('settings.mcp.title')}
+        action={workspace?.connected && session && (
+          <Button variant="secondary" className="min-h-11" onClick={() => useSessionStore.getState().openHistoricalSession(session)}>
+            {t('tasks.openSession')}
+          </Button>
+        )}
+      />
+      <SettingsSection title={t('slash.inspector.status.mcpConnections')}>
+        {!workspace?.connected ? (
+          <ErrorState title={t('workspace.loadError')} />
+        ) : choices.length > 0 ? (
+          <>
+            <SettingsGroup>
+              <SettingsRow title={label} layout="stack">
+                <SelectField
+                  label={label}
+                  labelHidden
+                  className="min-h-11"
+                  containerClassName="min-w-0 w-full"
+                  value={session?.id ?? ''}
+                  onChange={id => setSelection({ workspace, owner, id })}
+                  options={[
+                    { value: '', label: t('slash.inspector.error.noActiveSession'), disabled: true },
+                    ...choices.map(item => ({
+                      value: item.id,
+                      label: `${item.title || t('tabs.untitled')} · ${shortIds ? item.id.slice(0, 8) : item.id}`,
+                    })),
+                  ]}
+                />
+              </SettingsRow>
+            </SettingsGroup>
+            {session?.agentProfile === 'lean' ? (
+              <EmptyState description={t('settings.mcp.toast.syncLeanProfile')} className="mt-4" />
+            ) : session && (
+              <SessionConnections key={session.id} sessionId={session.id} />
+            )}
+          </>
+        ) : loading ? (
+          <LoadingState label={t('common.loading')} />
+        ) : error ? (
+          <ErrorState
+            title={t('sidebar.sessionListFailed')}
+            retryLabel={t('common.retry')}
+            onRetry={() => void useSessionStore.getState().fetchSessions()}
+            className="[&_button]:min-h-11"
+          />
+        ) : (
+          <EmptyState
+            title={t('sidebar.noSessions')}
+            action={{ label: t('mobile.home.openSearch'), onClick: () => useUIStore.getState().openModal('globalSearch') }}
+            className="[&_button]:min-h-11"
+          />
+        )}
+      </SettingsSection>
+    </div>
+  )
+}
+
+function SessionConnections({ sessionId }: { sessionId: string }) {
+  const t = useTranslation()
+  return (
+    <SessionStatusCheck sessionId={sessionId}>
+      {({ active, status }, refresh) => (
+        <div className="mt-3">
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2 text-[13px] text-[var(--color-text-secondary)]">
+              {t('slash.inspector.status.cliStatus')}
+              <Badge tone={active ? 'success' : 'neutral'} size="md">
+                {t(active ? 'slash.inspector.status.running' : 'slash.inspector.status.notRunning')}
+              </Badge>
+            </div>
+            <SessionMcpRefresh onRefresh={refresh} />
+          </div>
+          {active && <SessionMcpStatus servers={status.mcpServers} />}
+        </div>
+      )}
+    </SessionStatusCheck>
+  )
+}
+
+function McpManagement() {
   const { servers, selectedServer, selectionVersion, isLoading, error, fetchServersForKnownProjects, createServer, updateServer, saveProjectSharing, deleteServer, toggleServer, reconnectServer, refreshServerStatus, selectServer } = useMcpStore()
   const addToast = useUIStore((s) => s.addToast)
   const sessions = useSessionStore((s) => s.sessions)
@@ -929,10 +980,12 @@ export function McpSettings() {
           />
 
           <SettingsGroup className="mt-6">
-            <InfoRow label={t('settings.mcp.form.transport')} value={transportLabel(server.transport, t)} />
-            <InfoRow label={t('settings.mcp.form.scope')} value={scopeLabel(server, t)} />
-            <InfoRow label={t('settings.mcp.form.status')} value={statusLabel(status, t)} />
-            <InfoRow label={t('settings.mcp.form.location')} value={server.configLocation} mono />
+            <McpServerDetails
+              transport={server.transport}
+              scope={getServerGroupKey(server)}
+              status={statusLabel(status, t)}
+              location={server.configLocation}
+            />
           </SettingsGroup>
 
           <SettingsSection title={t('settings.mcp.form.rawConfig')}>
@@ -1266,7 +1319,7 @@ export function McpSettings() {
                   key={group}
                   title={(
                     <>
-                      {group === 'plugin' ? t('settings.mcp.scope.plugin') : t(`settings.mcp.scope.${group}`)}
+                      {t(`settings.mcp.scope.${group}`)}
                       <span className="ml-1.5 font-mono text-[11px] font-normal tabular-nums text-[var(--color-text-tertiary)]">
                         {groupServers.length}
                       </span>
@@ -1292,22 +1345,6 @@ export function McpSettings() {
         </>
       )}
       {deleteModal}
-    </div>
-  )
-}
-
-function InfoRow({ label, value, mono = false }: { label: string; value: string; mono?: boolean }) {
-  return (
-    <div className="flex min-h-[52px] items-center gap-6 px-4 py-3">
-      <div className="w-32 shrink-0 text-[13px] font-medium text-[var(--color-text-primary)]">{label}</div>
-      <div
-        className={cx(
-          'min-w-0 flex-1 break-all text-right',
-          mono ? 'font-mono text-xs text-[var(--color-text-secondary)]' : 'text-[13px] text-[var(--color-text-secondary)]',
-        )}
-      >
-        {value}
-      </div>
     </div>
   )
 }

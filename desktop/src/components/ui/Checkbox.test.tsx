@@ -53,6 +53,20 @@ describe('Checkbox', () => {
     expect(document.getElementById(describedBy!)).toHaveTextContent('Runs with full file access.')
   })
 
+  it('wraps long paths without inheriting break-all for the rest of an import receipt', () => {
+    const path = `/local/${'project'.repeat(20)}`
+    render(
+      <div className="break-all">
+        <Checkbox label="Server" description={<>Check this path before retrying. <span>{path}</span></>} />
+      </div>,
+    )
+
+    const input = screen.getByRole('checkbox', { name: 'Server' })
+    expect(input).toHaveAccessibleDescription(`Check this path before retrying. ${path}`)
+    const description = document.getElementById(input.getAttribute('aria-describedby')!)
+    expect(description).toHaveClass('[word-break:normal]', '[overflow-wrap:anywhere]')
+  })
+
   it('disables the input itself rather than only dimming it', () => {
     // See the note in Switch.test.tsx: jsdom fires change on disabled inputs,
     // so the attribute is the only meaningful assertion here.

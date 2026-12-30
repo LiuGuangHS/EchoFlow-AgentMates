@@ -17,7 +17,8 @@ vi.mock('../api/openTargets', () => ({
   },
 }))
 
-import { openLocalFileWithSystem, resolveAbsoluteOpenPath } from './systemFileOpen'
+import { useTabStore } from '../stores/tabStore'
+import { isForegroundSession, openLocalFileWithSystem, resolveAbsoluteOpenPath } from './systemFileOpen'
 
 describe('systemFileOpen', () => {
   beforeEach(() => {
@@ -28,6 +29,27 @@ describe('systemFileOpen', () => {
   it('resolves relative files against the session work directory', () => {
     expect(resolveAbsoluteOpenPath('reports/brief.docx', '/work/project')).toBe('/work/project/reports/brief.docx')
     expect(resolveAbsoluteOpenPath('/tmp/brief.docx', '/work/project')).toBe('/tmp/brief.docx')
+  })
+
+  it('only associates a file action with the foreground conversation', () => {
+    const original = useTabStore.getState()
+    try {
+      useTabStore.setState({
+        tabs: [
+          { sessionId: 'chat', type: 'session', title: 'Chat', status: 'idle' },
+          { sessionId: 'settings', type: 'settings', title: 'Settings', status: 'idle' },
+        ],
+        activeTabId: 'chat',
+      })
+      expect(isForegroundSession('chat')).toBe(true)
+      useTabStore.setState({ activeTabId: 'settings' })
+      expect(isForegroundSession('chat')).toBe(false)
+      expect(isForegroundSession('settings')).toBe(false)
+      useTabStore.setState({ activeTabId: null })
+      expect(isForegroundSession('chat')).toBe(false)
+    } finally {
+      useTabStore.setState(original)
+    }
   })
 
   it('preserves a Windows UNC target without treating it as workspace-relative', () => {

@@ -5,6 +5,7 @@ import '@testing-library/jest-dom'
 
 import { TaskRow } from './TaskRow'
 import { TaskList } from './TaskList'
+import { SessionScheduleMark } from './SessionScheduleMark'
 import { ScheduledTasks } from '@/pages/ScheduledTasks'
 import { ApiError } from '@/api/client'
 import { endConnection } from '@/api/connectionLifetime'
@@ -77,6 +78,98 @@ afterEach(() => {
 })
 
 describe('TaskRow', () => {
+  it.each([
+    ['en', /Waiting for the scheduler/, /Session busy/, /Run deferred/, /Originally scheduled for/],
+    ['zh', /等待调度/, /会话忙碌/, /顺延/, /原定/],
+    ['zh-TW', /等待排程/, /對話忙碌/, /順延/, /原訂/],
+    ['jp', /スケジューラの実行待ち/, /セッションが使用中/, /延期/, /当初の予定時刻/],
+    ['kr', /스케줄 대기 중/, /세션 사용 중/, /연기/, /원래 예정 시각/],
+  ] as const)('schedule deferral: %s updates the row and session clock on a same-revision refresh', async (
+    locale, waiting, busy, deferred, original,
+  ) => {
+    vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-10-23T01:50:00Z'))
+    useSettingsStore.setState({ locale })
+    const due = {
+      ...task, revision: 4, lastFiredAt: '2026-10-23T01:00:00Z',
+      execution: { kind: 'session' as const, targetSessionId: 'chat' },
+      schedule: { kind: 'cron' as const, expression: task.cron, timeZone: 'Asia/Shanghai' },
+      nextRunAt: Date.parse('2026-10-23T01:20:00Z'),
+    }
+    const later = {
+      ...due, id: 'later', name: 'Later', lastFiredAt: '2026-10-23T01:40:00Z',
+      nextRunAt: Date.parse('2026-10-23T02:00:00Z'),
+    }
+    const observed = { ...due, deferredReason: 'session_busy' as const }
+    vi.spyOn(tasksApi, 'list')
+      .mockResolvedValueOnce({ tasks: [later, due] })
+      .mockResolvedValue({ tasks: [later, observed] })
+    await act(async () => {
+      render(<><ScheduledTasks /><button aria-label="Chat"><SessionScheduleMark sessionId="chat" /></button></>)
+    })
+    const row = screen.getByRole('group', { name: due.name })
+    const clock = within(button('Chat')).getByRole('img')
+    expect(within(row).getByText(waiting)).toBeVisible()
+    expect(clock).toHaveAccessibleName(waiting)
+    expect(row).not.toHaveTextContent(busy)
+    expect(clock).not.toHaveAccessibleName(busy)
+
+    await act(async () => { await useTaskStore.getState().fetchTasks() })
+    expect(within(row).getByText(busy)).toBeVisible()
+    expect(row).not.toHaveTextContent(waiting)
+    expect(clock).not.toHaveAccessibleName(waiting)
+    for (const meaning of [busy, deferred, original, /9:20/, /Asia\/Shanghai/]) {
+      expect(row).toHaveTextContent(meaning)
+      expect(clock).toHaveAccessibleName(meaning)
+    }
+    expect(clock).not.toHaveAccessibleName(/10:00/)
+    expect(clock.getAttribute('title')).toBe(clock.getAttribute('aria-label'))
+    act(() => useTaskStore.getState().setRowState(due.id, { run: true }))
+    expect(row).not.toHaveTextContent(busy)
+    expect(row).not.toHaveTextContent(waiting)
+    expect(clock).toHaveAccessibleName(/10:00/)
+    expect(clock).not.toHaveAccessibleName(busy)
+  })
+
+  it('schedule deferral: a claimed or inactive snapshot retires the busy status', () => {
+    vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-10-23T01:50:00Z'))
+    const observed = {
+      ...task, deferredReason: 'session_busy' as const, nextRunAt: Date.parse('2026-10-23T01:20:00Z'),
+      execution: { kind: 'session' as const, targetSessionId: 'chat' },
+    }
+    const view = renderRow({ task: observed })
+    const group = screen.getByRole('group', { name: task.name })
+    expect(group).toHaveTextContent(/Session busy.*Originally scheduled for/i)
+    for (const state of [
+      { enabled: false }, { scheduleState: 'paused' }, { scheduleState: 'completed' },
+      { lastFiredAt: '2026-10-23T01:20:00Z' }, { nextRunAt: undefined },
+    ] as const) {
+      view.rerender(<TaskRow task={{ ...observed, ...state }} showLogs={false} onToggleLogs={vi.fn()} />)
+      expect(group).not.toHaveTextContent(/busy|waiting for the scheduler/i)
+    }
+  })
+
+  it('schedule deferral: a manual admission refreshes the waiting occurrence before unlocking the row', async () => {
+    vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-10-23T01:50:00Z'))
+    useSettingsStore.setState({ locale: 'en' })
+    const bound = {
+      ...task, revision: 4, execution: { kind: 'session' as const, targetSessionId: 'chat' },
+    }
+    const waiting = { ...bound, nextRunAt: Date.parse('2026-10-23T01:20:00Z'), deferredReason: 'session_busy' as const }
+    const list = vi.spyOn(tasksApi, 'list')
+      .mockResolvedValueOnce({ tasks: [waiting] })
+      .mockResolvedValue({ tasks: [{ ...bound, lastFiredAt: '2026-10-23T01:50:00Z' }] })
+    const run = vi.spyOn(tasksApi, 'runTask').mockResolvedValue({ ok: true })
+    vi.spyOn(tasksApi, 'getTaskRuns').mockResolvedValue({ runs: [] })
+    await act(async () => { render(<ScheduledTasks />) })
+    expect(screen.getByText(/Session busy/)).toBeVisible()
+    fireEvent.click(button('Run now'))
+    await act(async () => { fireEvent.click(confirmation('Run now')) })
+    expect(run).toHaveBeenCalledExactlyOnceWith(task.id, 4)
+    expect(list).toHaveBeenCalledTimes(2)
+    expect(screen.queryByText(/Session busy/)).toBeNull()
+    expect(button('Run now')).toBeEnabled()
+  })
+
   it('exposes the full review branch on hover when the caption is truncated', () => {
     const branch = 'feature/' + 'a'.repeat(192)
     renderRow({ task: { ...task, review: { branch } } })
@@ -360,6 +453,56 @@ describe('TaskRow', () => {
     expect(screen.getByRole('button', { name: 'Run now' })).toBeDisabled()
   })
 
+  it('keeps a broken fixed date and a healthy neighbor readable on the scheduled tasks page', async () => {
+    useSettingsStore.setState({ locale: 'en' })
+    const schedule = { kind: 'once' as const, runAt: '2031-02-29T12:00Z', timeZone: 'UTC' }
+    const broken = { ...task, id: 'broken', name: 'Needs repair', schedule }
+    vi.spyOn(tasksApi, 'list').mockResolvedValue({ tasks: [broken, task] })
+    await act(async () => { render(<ScheduledTasks />) })
+    const row = within(screen.getByRole('group', { name: broken.name }))
+    expect(row.getByTitle(schedule.runAt)).toHaveTextContent('Invalid date')
+    expect(row.queryByTitle(task.cron)).toBeNull()
+    expect(screen.getByTitle(task.cron)).toHaveTextContent('Runs every 20 minutes')
+  })
+
+  it('withdraws stale consent when the host projects a one-shot at the same revision', async () => {
+    const schedule = { kind: 'cron' as const, expression: '0 9 * * 7', timeZone: 'Asia/Tokyo' }
+    const current = { ...task, schedule, revision: 4, recurring: false, lastFiredAt: undefined }
+    const runTask = vi.fn()
+    const fetchTasks = vi.fn()
+    useTaskStore.setState({ runTask, fetchTasks })
+    const { rerender } = renderRow({ task: current })
+    fireEvent.click(button('Run now'))
+    const old = confirmation('Run now')
+    const marked = { ...current, cronRunsOnce: true as const }
+    rerender(<TaskRow task={marked} showLogs={false} onToggleLogs={vi.fn()} />)
+    expect(screen.queryByRole('dialog')).toBeNull()
+    fireEvent.click(old)
+    expect(runTask).not.toHaveBeenCalled()
+    expect(screen.getByTitle(schedule.expression)).toHaveTextContent('Once · Sun · 09:00 · Asia/Tokyo')
+    fireEvent.click(button('Run now'))
+    await waitFor(() => expect(screen.getByRole('dialog', { name: t('tasks.confirmRunOnce') })).toBeVisible())
+    await act(async () => { fireEvent.click(confirmation('Run now')) })
+    expect(runTask).toHaveBeenCalledExactlyOnceWith(task.id, 4)
+    expect(fetchTasks).toHaveBeenCalledOnce()
+  })
+
+  it.each([undefined, { kind: 'cron' as const, expression: '0 9 * * *', timeZone: 'UTC' }])(
+    'guards a claimed one-shot until a new schedule anchor arrives for %j', schedule => {
+      const claimed = { ...task, recurring: false, schedule, revision: 4, cronRunsOnce: true as const }
+      const { rerender } = renderRow({ task: claimed })
+      expect(button('Run now')).toBeDisabled()
+      const resumed = { ...claimed, revision: 5, scheduleAnchorAt: Date.parse(task.lastFiredAt!) + 1 }
+      rerender(<TaskRow task={resumed} showLogs={false} onToggleLogs={vi.fn()} />)
+      expect(button('Run now')).toBeEnabled()
+      fireEvent.click(button('Run now'))
+      const admitted = { ...resumed, lastFiredAt: new Date(resumed.scheduleAnchorAt).toISOString() }
+      rerender(<TaskRow task={admitted} showLogs={false} onToggleLogs={vi.fn()} />)
+      expect(screen.queryByRole('dialog')).toBeNull()
+      expect(button('Run now')).toBeDisabled()
+    },
+  )
+
   it('retires a run confirmation when an unversioned refresh changes the one-time warning', async () => {
     const runTask = vi.fn()
     useTaskStore.setState({ runTask, fetchTasks: vi.fn() })
@@ -494,6 +637,7 @@ describe('TaskRow', () => {
     { change: 'revision and action', patch: { revision: 4, enabled: false } },
     { change: 'action alone', patch: { enabled: false } },
     { change: 'task ID', patch: { id: 'task-2' } },
+    { change: 'schedule anchor', patch: { scheduleAnchorAt: task.createdAt + 1 } },
   ])('retires an open confirmation after a change in $change', ({ patch }) => {
     const updateTask = vi.fn()
     useTaskStore.setState({ updateTask })
@@ -521,6 +665,8 @@ describe('TaskRow', () => {
       { change: 'revision and enabled state', patch: { revision: 4, enabled: false } },
       { change: 'enabled state alone', patch: { enabled: false } },
       { change: 'task ID', patch: { id: 'task-2' } },
+      { change: 'creation time', patch: { createdAt: task.createdAt + 1 } },
+      { change: 'cron expression', patch: { cron: '0 9 * * *' } },
     ])('discards the old confirmation after a change in $change', async ({ patch }) => {
       const request = vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ ok: true }))
       const current = { ...task, revision: 3 }
@@ -599,6 +745,21 @@ describe('TaskRow', () => {
     await act(async () => { confirmation('Run now').click() })
     expect(runTask.mock.calls).toEqual([[task.id, 3], [task.id, 3]])
     expect(screen.queryByText(t('tasks.runUnconfirmed'))).toBeNull()
+  })
+
+  it('keeps a late missing receipt with its original one-shot anchor', async () => {
+    const pending = deferred<void>()
+    useTaskStore.setState({ runTask: () => pending.promise, fetchTasks: vi.fn() })
+    useUIStore.setState({ addToast: vi.fn() })
+    const current = { ...task, cronRunsOnce: true as const, recurring: false, revision: 3, lastFiredAt: undefined }
+    const { rerender } = renderRow({ task: current })
+    fireEvent.click(button('Run now'))
+    fireEvent.click(confirmation('Run now'))
+    const rearmed = { ...current, scheduleAnchorAt: current.createdAt + 1 }
+    rerender(<TaskRow task={rearmed} showLogs={false} onToggleLogs={vi.fn()} />)
+    await act(async () => pending.reject(new TypeError('lost receipt')))
+    expect(screen.queryByText(t('tasks.runUnconfirmed'))).toBeNull()
+    expect(button('Run now')).toBeEnabled()
   })
 
   it('refreshes logs opened on the returning page when the old request settles', async () => {

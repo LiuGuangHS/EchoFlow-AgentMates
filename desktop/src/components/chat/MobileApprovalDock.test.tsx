@@ -9,16 +9,19 @@ vi.mock('../../api/websocket', () => ({
     onConnectionState: vi.fn(() => () => {}),
     onMessage: vi.fn(() => () => {}),
     clearHandlers: vi.fn(),
+    isConnected: vi.fn(() => true),
     send: vi.fn(),
   },
 }))
 
 import { wsManager } from '../../api/websocket'
 import { t } from '../../i18n'
+import * as phone from '../../lib/phoneWorkspace'
 import { useChatStore, type PendingPermission } from '../../stores/chatStore'
+import type { ServerMessage } from '../../types/chat'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { useTabStore } from '../../stores/tabStore'
-import { MobileApprovalDock } from './MobileApprovalDock'
+import { MobileApprovalDock, PairedComputerUseNotice } from './MobileApprovalDock'
 import { AskUserQuestion } from './AskUserQuestion'
 import { PermissionDialog } from './PermissionDialog'
 
@@ -59,6 +62,30 @@ const plan: PendingPermission = {
 
 const sendPermission = useChatStore.getInitialState().respondToPermission
 
+const runtime = {
+  sessionId: SESSION, runId: 'run', turnId: '00000000-0000-4000-8000-000000000001',
+  source: 'engine', origin: 'user', eventId: 'approval', at: 100, seq: 3,
+  kind: 'approval.requested', requestId: 'cmd', toolUseId: bash.toolUseId,
+} as const
+const runtimeCard = {
+  ...bash, type: 'permission_request', requestId: `runtime:${runtime.turnId}:cmd`,
+} as const
+const once = { id: 'once', effect: 'allow-once', label: 'Once' } as const
+const deny = { id: 'no', effect: 'deny', label: 'No' } as const
+const always = { id: 'persist', effect: 'allow-always', label: 'Always in this folder' } as const
+type RuntimeTurn = Extract<ServerMessage, { type: 'runtime_turn' }>['runtime']
+function offer(options: NonNullable<RuntimeTurn['approval']>['options'], patch: Partial<RuntimeTurn> = {}): ServerMessage {
+  return { type: 'runtime_turn', runtime: {
+    ...runtime, approval: { kind: 'tool', title: 'Build', options }, ...patch,
+  } }
+}
+
+function receive(...frames: ServerMessage[]) {
+  act(() => {
+    for (const frame of frames) useChatStore.getState().handleServerMessage(SESSION, frame)
+  })
+}
+
 function seed(pending: PendingPermission[], respond: typeof sendPermission = respondToPermission) {
   useChatStore.setState({
     respondToPermission: respond,
@@ -84,6 +111,219 @@ describe('MobileApprovalDock', () => {
     useTabStore.setState({ activeTabId: SESSION, tabs: [] })
     document.documentElement.setAttribute('data-touch-h5', 'true')
     return () => document.documentElement.removeAttribute('data-touch-h5')
+  })
+
+  describe('runtime approvals', () => {
+    beforeEach(() => seed([], sendPermission))
+
+    it('binds only the offered denial before the runtime snapshot and enforces it in details', () => {
+      receive(offer([deny]))
+      render(<MobileApprovalDock sessionId={SESSION} />)
+      expect(screen.queryByRole('region')).toBeNull()
+      receive(runtimeCard, { type: 'antigravity_session', state: 'active', snapshot: { runId: 'run', seq: 9 } })
+      expect(screen.queryByRole('button', { name: /Allow|Deny and explain/ })).toBeNull()
+      expect(screen.getByRole('button', { name: 'Deny' })).toBeEnabled()
+      fireEvent.click(screen.getByRole('button', { name: 'View details' }))
+      const sheet = within(screen.getByRole('dialog'))
+      expect(sheet.queryByRole('button', { name: /^Allow/ })).toBeNull()
+      fireEvent.click(sheet.getByRole('button', { name: /^Deny: / }))
+      expect(sendPermission(SESSION, runtimeCard.requestId, false)).toBe(false)
+      expect(wsManager.send).toHaveBeenCalledExactlyOnceWith(SESSION, {
+        type: 'permission_response', requestId: runtimeCard.requestId, allowed: false,
+      })
+    })
+
+    it('keeps unknown, ambiguous and missing offers read-only without blocking a later decision', () => {
+      const invalid = [
+        { id: 'x', effect: 'other', label: 'Allow' }, { id: 'y', effect: 'allow-session', label: 'Session' },
+        once, { ...once, id: 'also' }, deny, { ...deny, id: 'no2' }, always, { ...always, id: 'another' },
+      ] as const
+      receive(offer([...invalid]), { ...runtimeCard, allowAlwaysLabel: always.label })
+      render(<MobileApprovalDock sessionId={SESSION} stopButton={<button>Stop</button>} />)
+      expect(screen.getByRole('button', { name: 'Stop' })).toBeEnabled()
+      expect(screen.queryByRole('button', { name: /Allow|Deny|Always/ })).toBeNull()
+      fireEvent.click(screen.getByRole('button', { name: 'View details' }))
+      expect(within(screen.getByRole('dialog')).queryByRole('button', { name: /Allow|Deny|Always/ })).toBeNull()
+      receive({ ...runtimeCard, requestId: 'legacy', toolName: 'RuntimeTool' }, { ...edit, type: 'permission_request' })
+      expect(screen.getByTestId('mobile-approval-dock')).toHaveTextContent('3 of 3')
+      expect(screen.queryByRole('dialog')).toBeNull()
+      expect(sendPermission(SESSION, 'legacy', true)).toBe(false)
+      expect(wsManager.send).not.toHaveBeenCalled()
+    })
+
+    it('matches the only persistent scope on a replay older than the active snapshot', () => {
+      receive({ type: 'antigravity_session', state: 'active', snapshot: { runId: 'run', seq: 9 } },
+        offer([always, once, { ...once, id: 'second' }]), { ...runtimeCard, allowAlwaysLabel: 'Different' })
+      render(<PermissionDialog sessionId={SESSION} {...runtimeCard} />)
+      expect(screen.queryByRole('button', { name: /Different|Allow|Deny/ })).toBeNull()
+      expect(sendPermission(SESSION, runtimeCard.requestId, true, { rule: 'always' })).toBe(false)
+      receive(offer([always]), { ...runtimeCard, allowAlwaysLabel: always.label })
+      expect(screen.queryByRole('button', { name: /^(Allow:|Deny:)/ })).toBeNull()
+      fireEvent.click(screen.getByRole('button', { name: /^Always in this folder:/ }))
+      expect(wsManager.send).toHaveBeenCalledExactlyOnceWith(SESSION, {
+        type: 'permission_response', requestId: runtimeCard.requestId, allowed: true, rule: 'always',
+      })
+      expect(useChatStore.getState().sessions[SESSION]?.runtimeSnapshot?.seq).toBe(9)
+    })
+
+    it('rejects unsupported direct responses before sending or applying an override', () => {
+      const id = runtimeCard.requestId
+      receive(runtimeCard)
+      expect(sendPermission(SESSION, id, true)).toBe(false)
+      receive(offer([once, deny]), runtimeCard)
+      expect(sendPermission(SESSION, id, true, { rule: 'always' })).toBe(false)
+      expect(sendPermission(SESSION, id, false, { denyMessage: 'why' })).toBe(false)
+      expect(sendPermission(SESSION, id, true, { updatedInput: { answers: { q: 'x' } } })).toBe(false)
+      expect(sendPermission(SESSION, id, true, { runtimeOverride: { providerId: null, modelId: 'other' } })).toBe(false)
+      expect(sendPermission(SESSION, id, true, { attachments: [{ type: 'image', data: 'eA==' }] })).toBe(false)
+      expect(sendPermission(SESSION, id, true, { permissionUpdates: [{ type: 'setMode', mode: 'plan', destination: 'session' }] })).toBe(false)
+      expect(wsManager.send).not.toHaveBeenCalled()
+      expect(sendPermission(SESSION, id, true)).toBe(true)
+    })
+
+    it('closes stale details and waits for the matching replacement card before accepting a decision', () => {
+      receive(offer([once]), runtimeCard)
+      render(<MobileApprovalDock sessionId={SESSION} />)
+      fireEvent.click(screen.getByRole('button', { name: 'View details' }))
+      const stale = screen.getByRole('button', { name: /^Allow: / })
+      receive(offer([deny], { seq: 4 }))
+      expect(screen.queryByRole('dialog')).toBeNull()
+      expect(sendPermission(SESSION, runtimeCard.requestId, false)).toBe(false)
+      receive({ ...runtimeCard, input: { command: 'other' } })
+      fireEvent.click(stale)
+      expect(screen.queryByRole('button', { name: 'Allow' })).toBeNull()
+      expect(screen.getByRole('button', { name: 'Deny' })).toBeVisible()
+      expect(wsManager.send).not.toHaveBeenCalled()
+    })
+
+    it('never applies a click on the old command to a replacement with the same action', () => {
+      receive(offer([once]), runtimeCard)
+      render(<>
+        <MobileApprovalDock sessionId={SESSION} />
+        <PermissionDialog sessionId={SESSION} {...runtimeCard} />
+      </>)
+      const oldDock = screen.getByRole('button', { name: 'Allow' })
+      const oldDetail = screen.getByRole('button', { name: /^Allow: bun run build/ })
+      receive(offer([once], { seq: 4 }), { ...runtimeCard, input: { command: 'replacement' } })
+      fireEvent.click(oldDock)
+      fireEvent.click(oldDetail)
+      expect(wsManager.send).not.toHaveBeenCalled()
+      fireEvent.click(screen.getByRole('button', { name: /^Allow: replacement/ }))
+      expect(wsManager.send).toHaveBeenCalledTimes(1)
+    })
+
+    it('requires an offered form and answers and preserves the existing question submission', () => {
+      const card = { ...runtimeCard, toolName: 'AskUserQuestion', input: question.input }
+      receive(offer([], { approval: { kind: 'user-input', title: 'Channel', options: [once, deny] } }), card)
+      expect(sendPermission(SESSION, card.requestId, true)).toBe(false)
+      expect(sendPermission(SESSION, card.requestId, true, { updatedInput: { answers: {} } })).toBe(false)
+      expect(sendPermission(SESSION, card.requestId, true, {
+        updatedInput: { answers: { q: 'a' } }, attachments: [{ type: 'image', data: 'eA==' }],
+      })).toBe(false)
+      render(<MobileApprovalDock sessionId={SESSION} />)
+      fireEvent.click(screen.getByRole('button', { name: 'Answer' }))
+      fireEvent.click(screen.getByRole('button', { name: 'Stable' }))
+      fireEvent.click(screen.getByRole('button', { name: 'Submit' }))
+      expect(wsManager.send).toHaveBeenLastCalledWith(SESSION, expect.objectContaining({
+        type: 'permission_response', requestId: card.requestId, allowed: true,
+        updatedInput: expect.objectContaining({ answers: { 'Which channel should the release go to?': 'Stable' } }),
+      }))
+    })
+
+    it('expires an offer on resolution even if a stale replay beats the permission receipt', () => {
+      const stale = offer([once])
+      receive(stale, runtimeCard, offer([], { kind: 'approval.resolved', seq: 4 }), stale, runtimeCard)
+      expect(sendPermission(SESSION, runtimeCard.requestId, true)).toBe(false)
+      expect(wsManager.send).not.toHaveBeenCalled()
+    })
+
+    it('retires an inline answer when the runtime replaces the form behind the same request id', () => {
+      const card = { ...runtimeCard, toolName: 'AskUserQuestion', input: question.input }
+      const form = (seq: number) => offer([], {
+        seq, approval: { kind: 'user-input', title: 'Channel', options: [once, deny] },
+      })
+      receive(form(3), card)
+      render(<AskUserQuestion sessionId={SESSION} requestId={card.requestId} toolUseId={bash.toolUseId!} input={card.input} />)
+      fireEvent.click(screen.getByRole('button', { name: 'Stable' }))
+      receive(form(3), card)
+      const stale = screen.getByRole('button', { name: 'Submit' })
+      expect(stale).toBeEnabled()
+      receive(form(4))
+      fireEvent.click(stale)
+      expect(vi.mocked(wsManager.send).mock.calls.some(([, message]) => message.type === 'permission_response')).toBe(false)
+      receive(card)
+      expect(screen.getByRole('button', { name: 'Submit' })).toBeDisabled()
+      fireEvent.click(screen.getByRole('button', { name: 'Beta' }))
+      fireEvent.click(screen.getByRole('button', { name: 'Submit' }))
+      expect(wsManager.send).toHaveBeenLastCalledWith(SESSION, expect.objectContaining({
+        type: 'permission_response', requestId: card.requestId, allowed: true,
+        updatedInput: expect.objectContaining({ answers: { 'Which channel should the release go to?': 'Beta' } }),
+      }))
+    })
+
+    it.each([
+      { type: 'antigravity_session', state: 'resume' },
+      { type: 'permission_resolved', requestId: runtimeCard.requestId, permissionType: 'tool', allowed: false },
+      { type: 'permission_requests_snapshot', toolRequestIds: [], turnActive: false },
+      { type: 'message_complete', usage: { input_tokens: 0, output_tokens: 0 } },
+    ] satisfies ServerMessage[])('does not reauthorize a late replay after $type', terminal => {
+      receive(offer([once]), runtimeCard, terminal, offer([once]), runtimeCard)
+      expect(sendPermission(SESSION, runtimeCard.requestId, true)).toBe(false)
+      expect(wsManager.send).not.toHaveBeenCalled()
+    })
+
+    it('drops a completed turn before the engine snapshot without retiring another turn', () => {
+      const turnId = '00000000-0000-4000-8000-000000000002'
+      const requestId = `runtime:${turnId}:cmd`
+      receive(offer([once]), runtimeCard, offer([deny], { turnId, seq: 4 }), { ...runtimeCard, requestId },
+        offer([], { kind: 'turn.completed', seq: 5 }))
+      expect(sendPermission(SESSION, runtimeCard.requestId, true)).toBe(false)
+      expect(sendPermission(SESSION, requestId, false)).toBe(true)
+    })
+
+    it('does not carry approvals across runs, resolutions or authoritative removal', () => {
+      const active = { type: 'antigravity_session', state: 'active', snapshot: { runId: 'run', seq: 1 } } as const
+      const id = runtimeCard.requestId
+      receive(active, offer([once]), runtimeCard, { ...active, snapshot: { runId: 'new', seq: 1 } })
+      expect(sendPermission(SESSION, id, true)).toBe(false)
+      receive(offer([once]), runtimeCard)
+      expect(sendPermission(SESSION, id, true)).toBe(false)
+      receive(offer([once], { runId: 'new', requestId: 'later' }), { ...runtimeCard, requestId: id + '2' })
+      expect(sendPermission(SESSION, id + '2', true)).toBe(false)
+      const later = `runtime:${runtime.turnId}:later`
+      receive({ ...runtimeCard, requestId: later }, offer([], { kind: 'approval.resolved', requestId: 'later', runId: 'new', seq: 4 }))
+      expect(sendPermission(SESSION, later, true)).toBe(false)
+      receive({ type: 'permission_requests_snapshot', toolRequestIds: [], turnActive: false }, { ...runtimeCard, requestId: later })
+      expect(sendPermission(SESSION, later, true)).toBe(false)
+      expect(wsManager.send).not.toHaveBeenCalled()
+    })
+
+    it('cannot inherit a missing scope or tool identity, or decide a replacement card alone', () => {
+      const id = runtimeCard.requestId
+      receive(offer([always]), { ...runtimeCard, allowAlwaysLabel: always.label },
+        offer([always], { seq: 4 }), runtimeCard)
+      expect(sendPermission(SESSION, id, true, { rule: 'always' })).toBe(false)
+      receive(offer([once], { seq: 5 }), { ...runtimeCard, toolUseId: undefined })
+      expect(sendPermission(SESSION, id, true)).toBe(false)
+      receive(offer([once], { seq: 6 }), runtimeCard, { ...runtimeCard, input: { command: 'different' } })
+      expect(sendPermission(SESSION, id, true)).toBe(false)
+      expect(wsManager.send).not.toHaveBeenCalled()
+    })
+
+    it.each([
+      { ...runtimeCard, toolUseId: 'another' },
+      { ...runtimeCard, requestInstanceId: 'sdk' },
+      { ...runtimeCard, toolName: 'ExitPlanMode', input: plan.input },
+      { ...runtimeCard, toolName: 'AskUserQuestion', input: question.input },
+    ])('never falls through to ordinary $toolName actions on a mismatched runtime card', card => {
+      receive(offer([once, deny]), card)
+      render(<MobileApprovalDock sessionId={SESSION} />)
+      expect(screen.queryByRole('button', { name: /Allow|Deny|Answer|Review the plan/ })).toBeNull()
+      fireEvent.click(screen.getByRole('button', { name: 'View details' }))
+      expect(within(screen.getByRole('dialog')).queryByRole('button', { name: /Allow|Deny|Approve|Submit/ })).toBeNull()
+      expect(sendPermission(SESSION, card.requestId, true)).toBe(false)
+      expect(wsManager.send).not.toHaveBeenCalled()
+    })
   })
 
   it('shows a failed send on the active tool in both approval surfaces', () => {
@@ -259,6 +499,148 @@ describe('MobileApprovalDock', () => {
 
     fireEvent.click(within(dock).getByRole('button', { name: 'Allow for session' }))
     expect(respondToPermission).toHaveBeenLastCalledWith(SESSION, 'perm-bash', true, { rule: 'always' })
+  })
+
+  it('keeps the denial field outside the scrolling actions and resets the scroll only for a new request', () => {
+    const current = {
+      ...bash, requestInstanceId: 'first', allowAlwaysLabel: 'scope/'.repeat(70),
+      displayName: 'Agent'.repeat(60), approvalError: 'permission.notSent' as const,
+    }
+    seed([current])
+    const stop = vi.fn()
+    render(<MobileApprovalDock sessionId={SESSION} stopButton={<button onClick={stop}>Stop</button>} />)
+    const dock = screen.getByTestId('mobile-approval-dock')
+    expect(dock.className).toContain('var(--touch-h5-viewport-height,100dvh)')
+    const body = screen.getByRole('heading').closest('.overflow-y-auto')!
+    expect(body).toHaveClass('min-h-0', 'overscroll-contain')
+    for (const name of ['Stop', 'Allow', 'Deny', 'View details', current.allowAlwaysLabel]) {
+      expect(body).toContainElement(screen.getByRole('button', { name }))
+    }
+    expect(body).toContainElement(screen.getByRole('alert'))
+    fireEvent.click(screen.getByRole('button', { name: 'Deny and explain why' }))
+    const field = screen.getByLabelText('Reason for denying')
+    expect(field).toHaveFocus()
+    expect(body).not.toContainElement(field)
+    expect(field.closest('form')).toHaveClass('shrink-0')
+    expect(screen.getByRole('button', { name: 'Deny with this reason' })).toHaveClass('h-11', 'w-11', 'shrink-0')
+    body.scrollTop = 100
+    fireEvent.change(field, { target: { value: 'Check the path' } })
+    act(() => seed([{ ...current }]))
+    expect(body.scrollTop).toBe(100)
+    expect(field).toHaveFocus()
+    fireEvent.click(screen.getByRole('button', { name: 'Stop' }))
+    expect(stop).toHaveBeenCalledOnce()
+    expect(respondToPermission).not.toHaveBeenCalled()
+    act(() => seed([{ ...current, requestInstanceId: 'second' }]))
+    expect(screen.getByRole('heading').closest('.overflow-y-auto')?.scrollTop).toBe(0)
+    expect(screen.queryByLabelText('Reason for denying')).toBeNull()
+  })
+
+  it('shares short-screen space with a legacy Computer Use notice without mixing same-ID decisions', () => {
+    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    workspace.connected = true
+    const host = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    try {
+      seed([bash])
+      receive({
+        type: 'computer_use_permission_request', requestId: bash.requestId,
+        request: { requestId: bash.requestId, reason: 'Read the screen '.repeat(50), apps: [], requestedFlags: {}, screenshotFiltering: 'native' },
+      })
+      render(<><div><PairedComputerUseNotice sessionId={SESSION} /></div><MobileApprovalDock sessionId={SESSION} /></>)
+      const notice = screen.getByRole('region', { name: 'Computer Use' })
+      expect(notice.className).toContain('var(--touch-h5-viewport-height,100dvh)')
+      expect(notice).toHaveClass('only:overflow-y-auto')
+      const dock = screen.getByTestId('mobile-approval-dock')
+      expect(dock).toHaveClass('max-h-[calc(var(--touch-h5-viewport-height,100dvh)*0.3)]')
+      fireEvent.click(within(dock).getByRole('button', { name: 'Deny and explain why' }))
+      const field = screen.getByLabelText('Reason for denying')
+      fireEvent.change(field, { target: { value: 'Check first' } })
+      fireEvent.click(within(notice).getByRole('button', { name: 'Deny' }))
+      expect(wsManager.send).toHaveBeenCalledExactlyOnceWith(SESSION, expect.objectContaining({
+        type: 'computer_use_permission_response', requestId: bash.requestId,
+      }))
+      receive({ type: 'permission_resolved', permissionType: 'computer_use', requestId: bash.requestId, allowed: false })
+      expect(notice).not.toBeInTheDocument()
+      expect(dock).toHaveClass('max-h-[calc(var(--touch-h5-viewport-height,100dvh)*0.4)]')
+      expect(field).toHaveValue('Check first')
+      fireEvent.click(screen.getByRole('button', { name: 'Deny with this reason' }))
+      expect(respondToPermission).toHaveBeenCalledExactlyOnceWith(SESSION, bash.requestId, false, { denyMessage: 'Check first' })
+    } finally {
+      host.mockRestore()
+    }
+  })
+
+  it('disables stale decisions until the connected session finishes its snapshot', () => {
+    seed([bash])
+    const sync = (ready: boolean) => act(() => useChatStore.setState(state => ({
+      sessions: { [SESSION]: { ...state.sessions[SESSION]!, connectionSnapshotReady: ready } },
+    })))
+    render(<MobileApprovalDock sessionId={SESSION} />)
+    sync(false)
+    for (const name of ['Allow', 'Deny', 'Allow for session', 'Deny and explain why']) {
+      expect(screen.getByRole('button', { name })).toBeDisabled()
+    }
+    fireEvent.click(screen.getByRole('button', { name: 'View details' }))
+    const action = screen.getByRole('button', { name: /^Allow: / })
+    expect(action).toBeDisabled()
+    fireEvent.click(action)
+    expect(respondToPermission).not.toHaveBeenCalled()
+    sync(true)
+    fireEvent.click(screen.getByRole('button', { name: /^Allow: / }))
+    expect(respondToPermission).toHaveBeenCalledExactlyOnceWith(SESSION, bash.requestId, true)
+  })
+
+  it('keeps paired Computer Use refusal bound to the current host, request and snapshot', () => {
+    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    workspace.connected = true
+    const host = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    try {
+      seed([])
+      const prompt = (name: string) => receive({
+        type: 'computer_use_permission_request', requestId: 'screen',
+        request: {
+          requestId: 'screen', reason: 'Check this document', requestedFlags: {}, screenshotFiltering: 'native',
+          apps: [{ requestedName: name, isSentinel: false, alreadyGranted: true, proposedTier: 'full' }],
+        },
+      })
+      prompt('Private app A')
+      render(<PairedComputerUseNotice sessionId={SESSION} />)
+      const notice = within(screen.getByRole('region', { name: 'Computer Use' }))
+      const deny = () => notice.getByRole('button', { name: 'Deny' })
+      const refresh = () => notice.getByRole('button', { name: 'Recheck Status' })
+      const previous = deny()
+      prompt('Private app B')
+      fireEvent.click(previous)
+      expect(wsManager.send).not.toHaveBeenCalled()
+      expect(notice.queryByText(/Private app/)).toBeNull()
+      expect(notice.getAllByRole('button')).toHaveLength(2)
+      act(() => useChatStore.setState(state => ({
+        sessions: { [SESSION]: { ...state.sessions[SESSION]!, connectionSnapshotReady: false } },
+      })))
+      expect(deny()).toBeDisabled()
+      fireEvent.click(refresh())
+      expect(wsManager.send).toHaveBeenCalledExactlyOnceWith(SESSION, { type: 'sync_state' })
+      receive({ type: 'permission_requests_snapshot', computerUseRequestIds: ['screen'], turnActive: true })
+      expect(deny()).toBeEnabled()
+      const second = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+      second.connected = true
+      host.mockReturnValue(second)
+      fireEvent.click(deny())
+      fireEvent.click(refresh())
+      expect(wsManager.send).toHaveBeenCalledTimes(1)
+      host.mockReturnValue(workspace)
+      fireEvent.click(deny())
+      fireEvent.click(deny())
+      expect(wsManager.send).toHaveBeenCalledTimes(2)
+      expect(wsManager.send).toHaveBeenLastCalledWith(SESSION, {
+        type: 'computer_use_permission_response', requestId: 'screen', response: {
+          granted: [], denied: [{ bundleId: 'Private app B', reason: 'user_denied' }], userConsented: false,
+          flags: { clipboardRead: false, clipboardWrite: false, systemKeyCombos: false },
+        },
+      })
+    } finally {
+      host.mockRestore()
+    }
   })
 
   it('retires the denial draft and old decision buttons when an approval instance is replaced', () => {

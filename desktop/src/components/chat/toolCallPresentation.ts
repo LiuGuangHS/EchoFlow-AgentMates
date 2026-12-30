@@ -73,12 +73,18 @@ function fileLines(text: string): number {
 }
 
 /** Count content changes only. The viewer still receives the original strings. */
-export function countDiffLines(oldString: string, newString: string): DiffLineCounts | null {
+export function countDiffLines(
+  oldString: string,
+  newString: string,
+  surface: 'timeline' | 'expanded' = 'timeline',
+): DiffLineCounts | null {
   if (oldString === newString) return { additions: 0, deletions: 0 }
   if (!oldString) return { additions: fileLines(newString), deletions: 0 }
   if (!newString) return { additions: 0, deletions: fileLines(oldString) }
-  // The timeline computes this synchronously, including for collapsed rows.
-  if (oldString.length + newString.length > 2 * MAX_PREVIEW_CHARS) return null
+  // Timeline rows compute totals synchronously even while collapsed. Only a
+  // standalone preview the user opened gets the larger text budget.
+  const maxChars = surface === 'expanded' ? 4 * MAX_PREVIEW_CHARS : 2 * MAX_PREVIEW_CHARS
+  if (oldString.length + newString.length > maxChars) return null
   const changes = diffLines(oldString, newString, {
     stripTrailingCr: true,
     ignoreNewlineAtEof: true,

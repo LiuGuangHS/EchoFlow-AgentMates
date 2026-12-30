@@ -105,6 +105,41 @@ describe('AgentTeamsPlanCard', () => {
     expect(teamPlansApi.control).not.toHaveBeenCalled()
   })
 
+  it.each(['LAN', 'public'])('counts confirmed holds separately from unknown exits on %s', async device => {
+    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    workspace.remote = device === 'public'
+    const mock = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    onTestFinished(() => { mock.mockRestore() })
+    const plan: TeamPlanRecord = { ...fixture(), state: 'running' }
+    const control: TeamRuntimeControl = { revision: 1, state: 'partial', members: [
+      { ...plan.members[0]!, sessionId: 'worker', state: 'paused', requestIds: [], selectable: true },
+      { ...plan.members[1]!, sessionId: 'reviewer', state: 'waiting_approval', requestIds: ['approval'], selectable: false },
+      { ...plan.members[1]!, id: 'check', name: 'Check', sessionId: 'check', state: 'unknown', requestIds: [], selectable: false },
+    ] }
+    vi.mocked(teamPlansApi.get).mockResolvedValue({ plan, control })
+    render(<AgentTeamsPlanCard sessionId="session" />)
+    const status = await screen.findByRole('status')
+    expect(status).toHaveTextContent('Paused · 2/3')
+    if (workspace.remote) {
+      expect(status).toHaveTextContent('Read only')
+      expect(status).not.toHaveTextContent('available to resume')
+      expect(screen.queryByRole('button', { name: /Resume/ })).toBeNull()
+    } else {
+      expect(status).toHaveTextContent('1 available to resume')
+      expect(screen.getByRole('checkbox', { name: 'Check' })).toBeDisabled()
+      expect(screen.getByRole('checkbox', { name: 'Reviewer' })).toBeDisabled()
+      expect(screen.getByRole('button', { name: /Resume/ })).toBeDisabled()
+    }
+
+    vi.mocked(teamPlansApi.get).mockResolvedValue({
+      plan, control: { ...control, revision: 2, members: [control.members[2]!] },
+    })
+    await act(async () => useTeamPlanStore.getState().refresh('session'))
+    expect(screen.getByRole('status')).toHaveTextContent('Paused · 0/1')
+    expect(screen.queryByRole('button', { name: /Resume/ })).toBeNull()
+    expect(teamPlansApi.control).not.toHaveBeenCalled()
+  })
+
   it.each(['local', 'LAN'])('keeps Android team recovery on %s paused until the user resumes a selected member', async device => {
     const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
     if (device === 'local') workspace.projectRoot = '/projects'
@@ -247,6 +282,75 @@ describe('AgentTeamsPlanCard', () => {
     expect(owner).toHaveTextContent('Reviewer')
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Approve and launch' })).toBeEnabled()
+  })
+
+  it.each([
+    ['Home', 'Builder', 'build'],
+    ['End', 'Reviewer', 'review'],
+    ['ArrowDown', 'Builder', 'build'],
+    ['ArrowUp', 'Reviewer', 'review'],
+  ])('navigates to an assignable member with %s from an unassigned task', async (key, name, id) => {
+    const plan = fixture()
+    plan.tasks[0]!.ownerId = undefined
+    vi.mocked(teamPlansApi.get).mockResolvedValue({ plan })
+    await open()
+    const owner = screen.getByRole('button', { name: 'Implement task · Assigned member' })
+    fireEvent.keyDown(owner, { key: 'Enter' })
+    const list = screen.getByRole('listbox')
+    fireEvent.keyDown(list, { key: 'Enter' })
+    expect(owner).toHaveTextContent('Unassigned')
+    expect(screen.getByTestId('team-plan-approve')).toBeDisabled()
+    fireEvent.keyDown(list, { key })
+    fireEvent.keyDown(list, { key: 'Enter', isComposing: true })
+    expect(list).toHaveFocus()
+    expect(screen.getByTestId('team-plan-save')).toBeDisabled()
+    fireEvent.keyDown(list, { key: 'Enter' })
+    expect(owner).toHaveTextContent(name)
+    expect(owner).toHaveFocus()
+    expect(screen.getByTestId('team-plan-approve')).toBeEnabled()
+    expect(useTeamPlanStore.getState().bySession.session!.draft!.tasks[0]!.ownerId).toBe(id)
+    expect(teamPlansApi.save).not.toHaveBeenCalled()
+    expect(teamPlansApi.act).not.toHaveBeenCalled()
+  })
+
+  it('keeps the owner list within the dialog scroller and returns focus on Escape', async () => {
+    await open()
+    const owner = screen.getByRole('button', { name: 'Implement task · Assigned member' })
+    const anchor = owner.parentElement!
+    const panel = owner.closest<HTMLElement>('.overflow-y-auto')!
+    panel.style.overflowY = 'auto'
+    panel.getBoundingClientRect = () => new DOMRect(0, 100, 480, 220)
+    anchor.getBoundingClientRect = () => new DOMRect(240, 120, 160, 32)
+    const offset = vi.spyOn(HTMLElement.prototype, 'offsetParent', 'get').mockImplementation(function (this: HTMLElement) {
+      return this.parentElement === anchor ? anchor : null
+    })
+    try {
+      fireEvent.click(owner)
+      const list = screen.getByRole('listbox')
+      expect(panel).toContainElement(list)
+      expect(list).toHaveStyle({ width: '100%' })
+      expect(list).toHaveClass('top-full', 'overflow-y-auto')
+      expect(parseFloat(list.style.maxHeight)).toBeGreaterThan(100)
+      expect(parseFloat(list.style.maxHeight)).toBeLessThanOrEqual(320 - 152)
+
+      // Prefer the requested side once the 200px list fits, even if there
+      // is more space below the trigger.
+      panel.getBoundingClientRect = () => new DOMRect(0, 100, 480, 620)
+      anchor.getBoundingClientRect = () => new DOMRect(240, 340, 160, 32)
+      fireEvent.scroll(panel)
+      expect(list).toHaveClass('bottom-full')
+      expect(list).toHaveStyle({ maxHeight: '200px' })
+      expect(list).toHaveFocus()
+
+      fireEvent.keyDown(list, { key: 'Escape', isComposing: true })
+      expect(list).toHaveFocus()
+      fireEvent.keyDown(list, { key: 'Escape' })
+      expect(owner).toHaveFocus()
+      expect(screen.queryByRole('listbox')).toBeNull()
+      expect(screen.getByTestId('team-plan-save')).toBeDisabled()
+    } finally {
+      offset.mockRestore()
+    }
   })
 
   it('blocks an old review with an unlaunchable member name and points to revision', async () => {

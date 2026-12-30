@@ -83,8 +83,8 @@ export function useOpenInboxTask(onNavigate?: () => void) {
       return cancel()
     }
 
-    useTrajectoryViewStore.getState().setMode(id, 'chat')
     if (target.kind !== 'team_plan') return locatePermission(id, target, controller)
+    useTrajectoryViewStore.getState().setMode(id, 'chat')
     await useTeamPlanStore.getState().refresh(id)
     if (signal.aborted) return
     const { planId, incarnationId, revision } = target

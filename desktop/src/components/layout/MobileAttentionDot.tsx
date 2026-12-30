@@ -1,29 +1,43 @@
+import { useShallow } from 'zustand/react/shallow'
 import { StatusDot } from '@/components/ui/Badge'
 import { useTranslation } from '../../i18n'
-import { sessionNeedsAttention } from '../../lib/sessionAttention'
+import { getPhoneWorkspace } from '../../lib/phoneWorkspace'
+import { collectAttentionIds, useTeamReviewIds } from '../../lib/sessionAttention'
 import { useChatStore } from '../../stores/chatStore'
+import { useSessionStore } from '../../stores/sessionStore'
+import type { LiveActivityMap } from '../mobile/useLiveSessionActivity'
+import { readStoredProjectHidden } from './sidebarProjectPreferenceStorage'
+import { getSessionProjectCompareKey, normalizePathKey } from './sidebarTaskGroups'
 
 /**
  * A dot in the corner of the phone header's hamburger when a session other than
  * the one on screen is waiting for the person.
  *
- * The phone has no tab strip: the sidebar drawer behind that button is the only
- * way to change session, so it is the only place the marks on the session rows
- * can be found from. On H5 neither a notification click nor `requestAttention`
- * exists, so without this the drawer would have to be opened on a guess.
- *
- * Its own session is left out — the card is already in front of the person —
- * and every session counts, not only ones with a tab, because the drawer lists
- * them all. It renders inside a `relative` wrapper around the button.
+ * The drawer (or Back on H5) leads to the marked row even for an unopened
+ * session. The current session already has its card on screen.
  */
-export function MobileAttentionDot({ activeSessionId }: { activeSessionId: string | null }) {
+export function MobileAttentionDot({ activeSessionId, liveActivity }: {
+  activeSessionId: string | null
+  liveActivity?: LiveActivityMap
+}) {
   const t = useTranslation()
-  const waitingElsewhere = useChatStore((state) =>
-    Object.entries(state.sessions).some(
-      ([sessionId, session]) => sessionId !== activeSessionId && sessionNeedsAttention(session),
-    ))
+  const reviews = useTeamReviewIds()
+  const sessions = useSessionStore(state => state.sessions)
+  const socketIds = useChatStore(useShallow(state => collectAttentionIds(state.sessions)))
+  const waiting = new Set([...socketIds, ...reviews])
+  liveActivity?.forEach((activity, id) => {
+    if (activity === 'waiting') waiting.add(id)
+  })
+  if (activeSessionId) waiting.delete(activeSessionId)
+  if (!waiting.size) return null
 
-  if (!waitingElsewhere) return null
+  const hidden = new Set([...readStoredProjectHidden()].map(normalizePathKey))
+  const visible = sessions.some(row => waiting.has(row.id) && !row.archived &&
+    !hidden.has(getSessionProjectCompareKey(row)))
+  // H5 can receive a socket card before its session list has loaded.
+  const unlistedCard = !visible && !getPhoneWorkspace() && socketIds.some(id =>
+    waiting.has(id) && !sessions.some(row => row.id === id))
+  if (!visible && !unlistedCard) return null
 
   return (
     <>

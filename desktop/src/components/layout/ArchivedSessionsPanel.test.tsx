@@ -1,7 +1,9 @@
 import '@testing-library/jest-dom'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError } from '@/api/client'
+import { endConnection } from '@/api/connectionLifetime'
 import { useTabStore } from '@/stores/tabStore'
 import type { SessionListItem } from '@/types/session'
 import { ArchivedSessionsPanel } from './ArchivedSessionsPanel'
@@ -135,6 +137,115 @@ describe('ArchivedSessionsPanel', () => {
     expect(mocks.openHistoricalSession).not.toHaveBeenCalled()
   })
 
+  it('opens a named restore menu from the keyboard and leaves Enter and Space for the transcript', async () => {
+    const user = userEvent.setup()
+    const archived = session('a')
+    mocks.list.mockResolvedValue({ sessions: [archived], total: 1 })
+    render(<ArchivedSessionsPanel onBack={vi.fn()} />)
+    const trigger = await screen.findByTitle('Session a')
+    trigger.focus()
+    fireEvent.keyDown(trigger, { key: 'ArrowDown', isComposing: true })
+    expect(screen.queryByRole('menu')).toBeNull()
+    for (const key of ['{Shift>}{F10}{/Shift}', '{ContextMenu}', '{ArrowDown}']) {
+      await user.keyboard(key)
+      const menu = screen.getByRole('menu', { name: 'Session a' })
+      const action = within(menu).getByRole('menuitem', { name: 'Restore' })
+      expect(action).toHaveFocus()
+      await user.keyboard('{ArrowUp}{ArrowDown}')
+      fireEvent.keyDown(action, { key: 'Escape', isComposing: true })
+      expect(action).toHaveFocus()
+      await user.keyboard('{Escape}')
+      expect(screen.queryByRole('menu')).toBeNull()
+      expect(trigger).toHaveFocus()
+    }
+    expect(mocks.openHistoricalSession).not.toHaveBeenCalled()
+    await user.keyboard('{Enter}[Space]')
+    expect(mocks.openHistoricalSession).toHaveBeenCalledTimes(2)
+    expect(mocks.openHistoricalSession).toHaveBeenCalledWith(archived)
+    expect(mocks.setSessionArchived).not.toHaveBeenCalled()
+  })
+
+  it('follows the next displayed row by id when a restore reorders projects', async () => {
+    const user = userEvent.setup()
+    const a = session('a', '/work/alpha')
+    const b = session('b', '/work/beta')
+    const c = session('c', '/work/alpha')
+    mocks.list.mockResolvedValueOnce({ sessions: [a, b, c], total: 3 })
+      .mockResolvedValueOnce({ sessions: [b, c], total: 2 })
+    render(<ArchivedSessionsPanel onBack={vi.fn()} />)
+    fireEvent.contextMenu(await screen.findByTitle('Session a'))
+    expect(screen.getByRole('menuitem', { name: 'Restore' })).toHaveFocus()
+    await user.keyboard('{Enter}')
+    await waitFor(() => expect(row('Session c')).toHaveFocus())
+    expect(screen.getAllByRole('region').map(group => group.getAttribute('aria-label'))).toEqual(['beta', 'alpha'])
+    expect(mocks.setSessionArchived).toHaveBeenCalledExactlyOnceWith('a', false)
+    expect(mocks.connectToSession).not.toHaveBeenCalled()
+  })
+
+  it('dismisses on outside scroll or focus without taking focus from another control', async () => {
+    const user = userEvent.setup()
+    mocks.list.mockResolvedValue({ sessions: [session('a')], total: 1 })
+    render(<><ArchivedSessionsPanel onBack={vi.fn()} /><input aria-label="Outside" /></>)
+    const trigger = await screen.findByTitle('Session a')
+    fireEvent.contextMenu(trigger)
+    fireEvent.scroll(screen.getByRole('menu'))
+    expect(screen.getByRole('menuitem')).toHaveFocus()
+    fireEvent.scroll(screen.getByTestId('sidebar-archive-view'))
+    expect(screen.queryByRole('menu')).toBeNull()
+    expect(trigger).toHaveFocus()
+    fireEvent.contextMenu(trigger)
+    const outside = screen.getByRole('textbox')
+    await user.click(outside)
+    expect(screen.queryByRole('menu')).toBeNull()
+    expect(outside).toHaveFocus()
+    expect(mocks.setSessionArchived).not.toHaveBeenCalled()
+  })
+
+  it('retargets identically titled rows and allows only one in-flight restore', async () => {
+    const first = session('a')
+    const second = { ...session('b'), title: first.title }
+    const pending = deferred<void>()
+    mocks.list.mockResolvedValueOnce({ sessions: [first, second], total: 2 })
+      .mockResolvedValueOnce({ sessions: [first], total: 1 })
+    mocks.setSessionArchived.mockReturnValueOnce(pending.promise)
+    render(<ArchivedSessionsPanel onBack={vi.fn()} />)
+    const [a, b] = await screen.findAllByTitle(first.title)
+    fireEvent.contextMenu(a!)
+    const staleAction = screen.getByRole('menuitem')
+    fireEvent.contextMenu(b!)
+    const action = screen.getByRole('menuitem')
+    expect(action).toHaveFocus()
+    fireEvent.click(staleAction)
+    fireEvent.click(action)
+    fireEvent.contextMenu(a!)
+    expect(screen.queryByRole('menu')).toBeNull()
+    expect(mocks.setSessionArchived).toHaveBeenCalledExactlyOnceWith('b', false)
+    await act(async () => pending.resolve())
+    expect(a).toHaveFocus()
+  })
+
+  it('keeps touch actions separate, returns to the opener on Escape and to Back after the last restore', async () => {
+    const user = userEvent.setup()
+    mocks.list.mockResolvedValueOnce({ sessions: [session('a')], total: 1 })
+      .mockResolvedValueOnce({ sessions: [], total: 0 })
+    render(<ArchivedSessionsPanel touch onBack={vi.fn()} />)
+    const trigger = await screen.findByTitle('Session a')
+    const direct = screen.getByRole('button', { name: 'Restore session: Session a' })
+    expect(direct).toHaveClass('w-11', 'h-11')
+    expect(trigger).toHaveClass('h-11')
+    expect(trigger).not.toContainElement(direct)
+    fireEvent.contextMenu(trigger)
+    expect(screen.getByRole('dialog', { name: 'Session a' })).toBeVisible()
+    await user.keyboard('{Escape}')
+    expect(trigger).toHaveFocus()
+    expect(mocks.setSessionArchived).not.toHaveBeenCalled()
+    await user.click(direct)
+    await screen.findByText('No archived sessions')
+    expect(screen.getByRole('button', { name: 'Back to sessions' })).toHaveFocus()
+    expect(mocks.setSessionArchived).toHaveBeenCalledExactlyOnceWith('a', false)
+    expect(mocks.openHistoricalSession).not.toHaveBeenCalled()
+  })
+
   it('opens the row menu at the pointer even inside the transformed, clipped sidebar section', async () => {
     // The sidebar section hosting this panel carries `transform: translateX(0)`
     // and `overflow: hidden`. A fixed menu rendered inside it is positioned from
@@ -217,6 +328,43 @@ describe('ArchivedSessionsPanel', () => {
     expect(mocks.history.mock.calls[1]![0].cursor).toBe('cursor')
   })
 
+  it('moves keyboard focus through a failed page, retry and the first new row after a duplicate', async () => {
+    const user = userEvent.setup()
+    mocks.history.mockResolvedValueOnce({ sessions: [session('a')], nextCursor: 'next' })
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce({ sessions: [session('a'), session('b')], nextCursor: null })
+    render(<ArchivedSessionsPanel projectRoot="/work/project" onBack={vi.fn()} />)
+    const more = await screen.findByRole('button', { name: 'Load more' })
+    more.focus()
+    await user.keyboard('{Enter}')
+    expect(await screen.findByRole('button', { name: 'Retry' })).toHaveFocus()
+    await user.keyboard('{Enter}')
+    expect(await screen.findByTitle('Session b')).toHaveFocus()
+    expect(mocks.openHistoricalSession).not.toHaveBeenCalled()
+    expect(mocks.setSessionArchived).not.toHaveBeenCalled()
+  })
+
+  it('blocks stale menu targets during a cursor restart and respects focus moved outside', async () => {
+    const pending = deferred<{ sessions: SessionListItem[]; nextCursor: null }>()
+    mocks.history.mockResolvedValueOnce({ sessions: [session('stale')], nextCursor: 'cursor' })
+      .mockRejectedValueOnce(new ApiError(409, { message: 'Expired' }))
+      .mockReturnValueOnce(pending.promise)
+    render(<><ArchivedSessionsPanel projectRoot="/work/project" onBack={vi.fn()} /><input aria-label="Outside" /></>)
+    const stale = await screen.findByTitle('Session stale')
+    const more = screen.getByRole('button', { name: 'Load more' })
+    more.focus()
+    fireEvent.click(more)
+    await waitFor(() => expect(mocks.history).toHaveBeenCalledTimes(3))
+    fireEvent.contextMenu(stale)
+    expect(screen.queryByRole('menu')).toBeNull()
+    const outside = screen.getByRole('textbox')
+    outside.focus()
+    await act(async () => pending.resolve({ sessions: [session('fresh')], nextCursor: null }))
+    expect(await screen.findByTitle('Session fresh')).toBeVisible()
+    expect(outside).toHaveFocus()
+    expect(mocks.setSessionArchived).not.toHaveBeenCalled()
+  })
+
   it.each([undefined, '/work/project'])('rejects an ordinary page from a host ignoring the archive filter for %s', async (root) => {
     const list = root ? mocks.history : mocks.list
     list.mockResolvedValueOnce({ sessions: [{ ...session('ordinary'), archived: undefined }], nextCursor: null, total: 1 })
@@ -227,6 +375,18 @@ describe('ArchivedSessionsPanel', () => {
     expect(retry).toHaveClass('min-h-11')
     fireEvent.click(retry)
     expect(await screen.findByText('Session archived')).toBeVisible()
+    expect(mocks.setSessionArchived).not.toHaveBeenCalled()
+  })
+
+  it('rejects a mixed project page and accepts equivalent Windows paths on retry', async () => {
+    mocks.history.mockResolvedValueOnce({ sessions: [session('a', 'C:/work'), session('b', 'D:/work')], nextCursor: null })
+      .mockResolvedValueOnce({ sessions: [session('a', 'C:/WORK/')], nextCursor: null })
+    render(<ArchivedSessionsPanel projectRoot="c:/work" onBack={vi.fn()} />)
+    const retry = await screen.findByRole('button', { name: 'Retry' })
+    expect(screen.queryByTitle('Session a')).toBeNull()
+    expect(screen.queryByTitle('Session b')).toBeNull()
+    fireEvent.click(retry)
+    expect(await screen.findByTitle('Session a')).toBeVisible()
     expect(mocks.setSessionArchived).not.toHaveBeenCalled()
   })
 
@@ -259,11 +419,27 @@ describe('ArchivedSessionsPanel', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('Could not restore the session.')
     expect(screen.getByText('Session a')).toBeInTheDocument()
     expect(restore).toBeEnabled()
+    expect(row('Session a')).toHaveFocus()
 
     mocks.history.mockResolvedValue({ sessions: [], nextCursor: null })
     fireEvent.click(restore)
     expect(await screen.findByText('No archived sessions')).toBeInTheDocument()
     expect(mocks.setSessionArchived).toHaveBeenCalledTimes(2)
+  })
+
+  it('leaves outside focus alone while a restore is pending', async () => {
+    const pending = deferred<void>()
+    mocks.list.mockResolvedValueOnce({ sessions: [session('a'), session('b')], total: 2 })
+      .mockResolvedValueOnce({ sessions: [session('b')], total: 1 })
+    mocks.setSessionArchived.mockReturnValueOnce(pending.promise)
+    render(<><ArchivedSessionsPanel onBack={vi.fn()} /><input aria-label="Outside" /></>)
+    fireEvent.contextMenu(await screen.findByTitle('Session a'))
+    fireEvent.click(screen.getByRole('menuitem'))
+    const outside = screen.getByRole('textbox')
+    outside.focus()
+    await act(async () => pending.resolve())
+    expect(outside).toHaveFocus()
+    expect(screen.queryByTitle('Session a')).toBeNull()
   })
 
   it('shows load failures with a retry and then the empty state', async () => {
@@ -285,6 +461,66 @@ describe('ArchivedSessionsPanel', () => {
     await act(async () => oldPage.resolve({ sessions: [session('old', '/work/old')], nextCursor: null }))
     expect(screen.queryByText('Session old')).not.toBeInTheDocument()
     expect(oldSignal.aborted).toBe(true)
+  })
+
+  it('retires commands before React removes an archive from a disconnected host', async () => {
+    const onBack = vi.fn()
+    mocks.list.mockResolvedValue({ sessions: [session('a')], total: 1 })
+    render(<ArchivedSessionsPanel onBack={onBack} />)
+    const trigger = await screen.findByTitle('Session a')
+    fireEvent.contextMenu(trigger)
+    const action = screen.getByRole('menuitem')
+    act(() => {
+      endConnection()
+      fireEvent.click(action)
+      fireEvent.click(trigger)
+    })
+    expect(onBack).toHaveBeenCalledOnce()
+    expect(screen.queryByRole('menu')).toBeNull()
+    expect(screen.queryByTitle('Session a')).toBeNull()
+    expect(mocks.openHistoricalSession).not.toHaveBeenCalled()
+    expect(mocks.connectToSession).not.toHaveBeenCalled()
+    expect(mocks.setSessionArchived).not.toHaveBeenCalled()
+    expect(mocks.list).toHaveBeenCalledOnce()
+  })
+
+  it('aborts a disconnected host page and drops the old response', async () => {
+    const page = deferred<{ sessions: SessionListItem[]; total: number }>()
+    mocks.list.mockReturnValueOnce(page.promise)
+    const onBack = vi.fn()
+    render(<ArchivedSessionsPanel onBack={onBack} />)
+    const signal = mocks.list.mock.calls[0]![1].signal as AbortSignal
+    act(() => endConnection())
+    expect(signal.aborted).toBe(true)
+    await act(async () => page.resolve({ sessions: [session('old')], total: 1 }))
+    expect(screen.queryByTitle('Session old')).toBeNull()
+    expect(onBack).toHaveBeenCalledOnce()
+  })
+
+  it('never refreshes a different host after an accepted restore', async () => {
+    const restored = deferred<void>()
+    mocks.setSessionArchived.mockReturnValueOnce(restored.promise)
+    mocks.list.mockResolvedValue({ sessions: [session('a')], total: 1 })
+    render(<ArchivedSessionsPanel onBack={vi.fn()} />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Restore session: Session a' }))
+    act(() => endConnection())
+    await act(async () => restored.resolve())
+    expect(mocks.list).toHaveBeenCalledOnce()
+    expect(mocks.setSessionArchived).toHaveBeenCalledExactlyOnceWith('a', false)
+    expect(screen.queryByRole('alert')).toBeNull()
+  })
+
+  it('discards the menu when another project reuses the session id', async () => {
+    mocks.history.mockResolvedValueOnce({ sessions: [session('same', '/old')], nextCursor: null })
+      .mockResolvedValueOnce({ sessions: [session('same', '/new')], nextCursor: null })
+    const { rerender } = render(<ArchivedSessionsPanel projectRoot="/old" onBack={vi.fn()} />)
+    fireEvent.contextMenu(await screen.findByTitle('Session same'))
+    const stale = screen.getByRole('menuitem')
+    rerender(<ArchivedSessionsPanel projectRoot="/new" onBack={vi.fn()} />)
+    await screen.findByTitle('Session same')
+    expect(screen.queryByRole('menu')).toBeNull()
+    fireEvent.click(stale)
+    expect(mocks.setSessionArchived).not.toHaveBeenCalled()
   })
 
   it('restarts once when a project history cursor expires', async () => {

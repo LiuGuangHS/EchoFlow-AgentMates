@@ -1,6 +1,6 @@
 import { create } from 'zustand'
 import { adaptersApi } from '../api/adapters'
-import type { AdapterFileConfig } from '../types/adapter'
+import type { AdapterFileConfig, WhatsAppConfirmation } from '../types/adapter'
 import type {
   DingtalkRegistrationBegin,
   DingtalkRegistrationPoll,
@@ -40,8 +40,35 @@ const CODE_TTL_MS = 60 * 60 * 1000 // 60 minutes
 let configRequestVersion = 0
 let configUpdateQueue: Promise<void> = Promise.resolve()
 
-async function saveConfig(request: () => Promise<AdapterFileConfig>): Promise<void> {
+function beginConfigWrite() {
   const version = ++configRequestVersion
+  // A superseded fetch cannot clear its own spinner, even if this write fails.
+  if (useAdapterStore.getState().isLoading) useAdapterStore.setState({ isLoading: false })
+  return version
+}
+
+// The editor renders defaults for all eight platforms. Send only fields the
+// user actually changed so a stale panel cannot clear a newly bound account.
+function changedSettings(form: AdapterFileConfig, displayed: AdapterFileConfig) {
+  const patch: AdapterFileConfig = {}
+  if (form.defaultProjectDir !== (displayed.defaultProjectDir ?? '')) patch.defaultProjectDir = form.defaultProjectDir
+  if (JSON.stringify(form.allowedProjectRoots) !== JSON.stringify(displayed.allowedProjectRoots ?? [])) {
+    patch.allowedProjectRoots = form.allowedProjectRoots
+  }
+  for (const platform of IM_PLATFORMS) {
+    const original: Record<string, unknown> = displayed[platform] ?? {}
+    const entries = Object.entries(form[platform] ?? {}).filter(([key, value]) => {
+      const previous = original[key]
+      if (Array.isArray(value)) return JSON.stringify(value) !== JSON.stringify(previous ?? [])
+      return value !== (previous ?? (typeof value === 'boolean' ? false : ''))
+    })
+    if (entries.length) patch[platform] = Object.fromEntries(entries)
+  }
+  return patch
+}
+
+async function saveConfig(request: () => Promise<AdapterFileConfig>): Promise<void> {
+  const version = beginConfigWrite()
   const result = configUpdateQueue.then(request)
   configUpdateQueue = result.then(() => {}, () => {})
   const config = await result
@@ -53,15 +80,8 @@ async function saveConfig(request: () => Promise<AdapterFileConfig>): Promise<vo
   if (version === configRequestVersion) useAdapterStore.setState({ restartWarning })
 }
 
-export type ImPlatformKey =
-  | 'telegram'
-  | 'feishu'
-  | 'wechat'
-  | 'dingtalk'
-  | 'whatsapp'
-  | 'wecom'
-  | 'qq'
-  | 'slack'
+export const IM_PLATFORMS = ['telegram', 'feishu', 'wechat', 'dingtalk', 'whatsapp', 'wecom', 'qq', 'slack'] as const
+export type ImPlatformKey = typeof IM_PLATFORMS[number]
 
 /** A QR poll answers with either the saved config or a not-yet state. */
 function isBoundConfig(result: AdapterFileConfig | { connected: false }): result is AdapterFileConfig {
@@ -144,7 +164,7 @@ function createQrBinding(platform: ImPlatformKey, identity: (config: AdapterFile
     async unbind(request: () => Promise<AdapterFileConfig>): Promise<void> {
       attempt = {}
       const version = ++revision
-      configRequestVersion += 1
+      beginConfigWrite()
       const config = await request()
       if (version === revision) await apply(config)
     },
@@ -182,18 +202,18 @@ type AdapterStore = {
   restartWarning: string | null
 
   fetchConfig: () => Promise<void>
-  updateConfig: (patch: Partial<AdapterFileConfig>) => Promise<void>
+  updateConfig: (patch: Partial<AdapterFileConfig>, displayed?: AdapterFileConfig) => Promise<void>
   generatePairingCode: () => Promise<string>
   startWechatLogin: () => Promise<{ qrcodeUrl?: string; message: string; sessionKey: string }>
   pollWechatLogin: (sessionKey: string) => Promise<{ connected: boolean; status?: string; message?: string }>
   startWhatsAppLogin: () => Promise<{ qrDataUrl?: string; message: string; sessionKey: string }>
   pollWhatsAppLogin: (sessionKey: string) => Promise<{ connected: boolean; status?: string; message?: string; qrDataUrl?: string }>
-  removePairedUser: (platform: ImPlatformKey, userId: string | number) => Promise<void>
+  removePairedUser: (platform: ImPlatformKey, userId: string | number, pairedAt?: number | null) => Promise<void>
   beginDingtalkRegistration: () => Promise<DingtalkRegistrationBegin>
   pollDingtalkRegistration: (deviceCode: string) => Promise<DingtalkRegistrationPoll>
   unbindWechatAccount: () => Promise<void>
   unbindDingtalkBot: () => Promise<void>
-  unbindWhatsAppAccount: () => Promise<void>
+  unbindWhatsAppAccount: (confirmed: WhatsAppConfirmation) => Promise<void>
   beginFeishuRegistration: () => Promise<FeishuRegistrationBegin>
   pollFeishuRegistration: (sessionKey: string) => Promise<{ status: string; intervalSeconds?: number; message?: string }>
   cancelFeishuRegistration: (sessionKey: string) => Promise<void>
@@ -219,6 +239,7 @@ export const useAdapterStore = create<AdapterStore>((set, get) => ({
     const requestVersion = ++configRequestVersion
     set({ isLoading: true, error: null })
     try {
+      await configUpdateQueue
       const config = await adaptersApi.getConfig()
       if (requestVersion !== configRequestVersion) return
       set({ config, isLoading: false, hasLoaded: true })
@@ -229,7 +250,11 @@ export const useAdapterStore = create<AdapterStore>((set, get) => ({
     }
   },
 
-  updateConfig: patch => saveConfig(() => adaptersApi.updateConfig(patch)),
+  updateConfig: async (settings, displayed) => {
+    const patch = displayed ? changedSettings(settings, displayed) : settings
+    if (displayed && !Object.keys(patch).length) return
+    await saveConfig(() => adaptersApi.updateConfig(patch))
+  },
 
   generatePairingCode: async () => {
     const code = generateCode()
@@ -294,7 +319,7 @@ export const useAdapterStore = create<AdapterStore>((set, get) => ({
     return dingtalkBinding.unbind(adaptersApi.unbindDingtalk)
   },
 
-  unbindWhatsAppAccount: () => whatsappBinding.unbind(adaptersApi.unbindWhatsApp),
+  unbindWhatsAppAccount: confirmed => whatsappBinding.unbind(() => adaptersApi.unbindWhatsApp(confirmed)),
 
   beginFeishuRegistration: () => feishuBinding.start(adaptersApi.beginFeishuRegistration),
 
@@ -352,8 +377,13 @@ export const useAdapterStore = create<AdapterStore>((set, get) => ({
 
   unbindSlackApp: () => slackBinding.unbind(adaptersApi.unbindSlack),
 
-  removePairedUser: async (platform, userId) => {
-    const user = get().config[platform]?.pairedUsers?.find(item => String(item.userId) === String(userId))
-    if (user) await saveConfig(() => adaptersApi.removePairedUser(platform, userId, user.pairedAt ?? null))
+  removePairedUser: async (platform, userId, pairedAt) => {
+    if (pairedAt === undefined) {
+      const user = get().config[platform]?.pairedUsers?.find(item => String(item.userId) === String(userId))
+      if (!user) return
+      pairedAt = user.pairedAt ?? null
+    }
+    const expected = pairedAt
+    await saveConfig(() => adaptersApi.removePairedUser(platform, userId, expected))
   },
 }))

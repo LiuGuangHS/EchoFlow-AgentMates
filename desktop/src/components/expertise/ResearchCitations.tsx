@@ -61,7 +61,7 @@ function Registration({ result }: { result: CrossrefResult }) {
   if (result.status !== 'found') return <span>{t(`expertise.citations.crossref.${result.status}`)}</span>
   return (
     <span>
-      Crossref · <span className="text-[var(--color-text-primary)]">{result.title}</span>
+      {t('expertise.citations.crossref.source')} · <span className="text-[var(--color-text-primary)]">{result.title}</span>
       {result.year && ` (${result.year})`}
     </span>
   )
@@ -205,7 +205,7 @@ export function ResearchCitations({ sessionId, reply, turn, disclosureKey }: Pro
     function registration(value: string) {
       const record = records[value]
       if (record?.status === 'found') {
-        return ` · Crossref · ${JSON.stringify(record.title)}${record.year ? ' (' + record.year + ')' : ''}`
+        return ` · ${t('expertise.citations.crossref.source')} · ${JSON.stringify(record.title)}${record.year ? ' (' + record.year + ')' : ''}`
       }
       return record?.status === 'missing' ? ' · ' + t('expertise.citations.crossref.missing') : ''
     }

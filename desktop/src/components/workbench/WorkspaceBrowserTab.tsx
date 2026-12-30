@@ -327,19 +327,13 @@ export function WorkspaceBrowserTab({ sessionId, tab, active }: WorkspaceBrowser
     }
   }, [hasPendingNavigation, updatePending])
 
-  const requestNavigation = (run: () => void) => {
-    if (!active || !canCommand() || pendingRef.current) return
-    const draft = usePreviewSelectionStore.getState().bySession[browserTabId]
-    if (!draft?.items.length) {
-      run()
-      return
-    }
+  const capturePage = () => {
     const guest = registeredBrowserGuestId(browserTabId)
     const host = getDesktopHost().browser
     const request = navigationRequestRef.current
     const foreground = useTabStore.getState().activeTabId
-    if (guest === undefined || (foreground && foreground !== sessionId)) return
-    const isCurrent = () => {
+    if (guest === undefined || (foreground && foreground !== sessionId)) return () => false
+    return () => {
       if (!canCommand() || request !== navigationRequestRef.current || foreground !== useTabStore.getState().activeTabId) return false
       if (host !== getDesktopHost().browser || guest !== registeredBrowserGuestId(browserTabId)) return false
       const workspace = useWorkspaceStore.getState()
@@ -349,6 +343,32 @@ export function WorkspaceBrowserTab({ sessionId, tab, active }: WorkspaceBrowser
       return isWorkspaceVisible(workspace.getSession(sessionId)) && current.loadError === tab.loadError &&
         live.navigationId === navigationId && (live.url || current.url || '') === currentAddress
     }
+  }
+
+  const runSelectionCommand = async (command: (isCurrent: () => boolean) => Promise<unknown>) => {
+    if (!active || !canCommand() || pendingRef.current) return
+    const samePage = capturePage()
+    // A switch away and back can finish before React commits a render.
+    let current = true
+    const validate = () => { current &&= samePage() }
+    const stopSession = useTabStore.subscribe(validate)
+    const stopWorkspace = useWorkspaceStore.subscribe(validate)
+    try {
+      await command(() => current && samePage())
+    } finally {
+      stopSession()
+      stopWorkspace()
+    }
+  }
+
+  const requestNavigation = (run: () => void) => {
+    if (!active || !canCommand() || pendingRef.current) return
+    const draft = usePreviewSelectionStore.getState().bySession[browserTabId]
+    if (!draft?.items.length) {
+      run()
+      return
+    }
+    const isCurrent = capturePage()
     if (isCurrent()) updatePending({ browserTabId, draft, isCurrent, run, busy: false })
   }
 
@@ -702,7 +722,7 @@ export function WorkspaceBrowserTab({ sessionId, tab, active }: WorkspaceBrowser
         ) : null}
       </div>
 
-      <WorkspaceBrowserSelectionBar sessionId={sessionId} browserTabId={browserTabId} />
+      <WorkspaceBrowserSelectionBar sessionId={sessionId} browserTabId={browserTabId} runOnPage={runSelectionCommand} />
       <ConfirmDialog
         open={hasPendingNavigation}
         loading={pendingNavigation?.busy}

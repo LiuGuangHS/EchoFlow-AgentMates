@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import '@testing-library/jest-dom'
 import { api, ApiError } from '../api/client'
+import { endConnection } from '../api/connectionLifetime'
 import { marketApi } from '../api/market'
 import { useMarketStore } from '../stores/marketStore'
 import { useSettingsStore } from '../stores/settingsStore'
@@ -47,6 +48,122 @@ const uninstallToken = 'a'.repeat(64)
 const installedAlice: NormalizedSkillDetail = {
   ...alice, installState: 'installed', installedInfo: { dirName: 'demo', owner: 'alice', uninstallToken },
 }
+
+function renderMarketDetail(skill: NormalizedSkillDetail, nextListing = skill) {
+  useMarketStore.setState({
+    items: [skill], selectedId: skill.id, selectedOwner: skill.source === 'clawhub' ? skill.author.handle : null, detail: skill,
+  })
+  vi.spyOn(marketApi, 'list').mockResolvedValue({
+    items: [nextListing], nextCursor: null, sources: { clawhub: { status: 'ok' }, skillhub: { status: 'ok' } },
+  })
+  render(<Market />)
+}
+
+it.each([
+  ['0.9', 'v0.9'], [undefined, 'Unknown version'],
+] as const)('installed skill version distinguishes the recorded release %s from the market preview', (version, expected) => {
+  const selected = { ...installedAlice, installedInfo: { ...installedAlice.installedInfo!, version } }
+  renderMarketDetail(selected)
+  const sidebar = within(screen.getByTestId('skill-detail-sidebar'))
+  expect(screen.getByTestId('skill-detail-version')).toHaveTextContent('v1.0')
+  expect(sidebar.getByText('Market version').parentElement).toHaveTextContent('v1.0')
+  expect(sidebar.getByText('Installed version').parentElement).toHaveTextContent(expected)
+  expect(screen.getByTestId('market-uninstall-button')).toBeEnabled()
+  expect(screen.queryByTestId('market-install-button')).toBeNull()
+})
+
+it('installed skill version never labels a conflicting publisher’s release as the selected local copy', () => {
+  useMarketStore.setState({
+    items: [{ ...installedAlice, installedInfo: { ...installedAlice.installedInfo!, version: '0.9' } }, bob],
+    selectedId: bob.id, selectedOwner: 'bob',
+    detail: { ...bob, installState: 'not-installable', notInstallableReason: 'name-conflict' },
+  })
+  render(<Market />)
+  expect(screen.getByTestId('skill-detail-version')).toHaveTextContent('v1.0')
+  expect(screen.queryByText('Installed version')).toBeNull()
+  expect(screen.queryByText('v0.9')).toBeNull()
+  expect(screen.queryByTestId('market-uninstall-button')).toBeNull()
+})
+
+it('market installation identity withdraws an uninstall when the list reports a newer local version', async () => {
+  const previous = {
+    ...installedAlice, installedInfo: { ...installedAlice.installedInfo!, version: '0.9', installedAt: '2026-12-01' },
+  }
+  const current = {
+    ...installedAlice, installedInfo: { dirName: 'demo', owner: 'alice', version: '1.0', installedAt: '2026-12-02' },
+  }
+  renderMarketDetail(previous, current)
+  fireEvent.click(screen.getByTestId('market-uninstall-button'))
+  expect(screen.getByRole('dialog')).toHaveTextContent('@alice')
+  await act(() => useMarketStore.getState().fetchList({ reset: false }))
+  expect(screen.queryByRole('dialog')).toBeNull()
+  expect(screen.queryByTestId('market-uninstall-button')).toBeNull()
+  expect(api.post).not.toHaveBeenCalled()
+})
+
+it.each(['install', 'uninstall'])('market installation identity revokes a ready %s dialog across a connection round trip', async action => {
+  renderMarketDetail(action === 'install' ? flagged : installedAlice)
+  fireEvent.click(screen.getByTestId(`market-${action}-button`))
+  const dialog = within(screen.getByRole('dialog'))
+  if (action === 'install') fireEvent.click(dialog.getByRole('checkbox'))
+  const confirm = dialog.getByRole('button', { name: action === 'install' ? 'Install' : 'Uninstall' })
+  expect(confirm).toBeEnabled()
+  await act(async () => {
+    endConnection()
+    endConnection()
+  })
+  expect(screen.queryByRole('dialog')).toBeNull()
+  fireEvent.click(confirm)
+  expect(api.post).not.toHaveBeenCalled()
+})
+
+it('market installation identity reloads a mounted catalog once on the new host and cancels the old card review', async () => {
+  useMarketStore.setState({ items: [alice] })
+  const list = vi.spyOn(marketApi, 'list').mockResolvedValue({
+    items: [bob], nextCursor: null, sources: { clawhub: { status: 'ok' }, skillhub: { status: 'ok' } },
+  })
+  let finish!: () => void
+  vi.spyOn(marketApi, 'detail').mockReturnValueOnce(new Promise(resolve => {
+    finish = () => resolve({ skill: alice, sourceStatus: { status: 'ok' } })
+  }))
+  render(<Market />)
+  fireEvent.click(within(screen.getByRole('article')).getByRole('button', { name: 'Install' }))
+  expect(screen.getByRole('dialog')).toHaveTextContent('@alice')
+  expect(list).not.toHaveBeenCalled()
+  await act(async () => {
+    endConnection()
+    finish()
+  })
+  expect(list).toHaveBeenCalledOnce()
+  expect(useMarketStore.getState().items).toEqual([bob])
+  expect(useMarketStore.getState().detailCache.size).toBe(0)
+  expect(screen.queryByRole('dialog')).toBeNull()
+  expect(api.post).not.toHaveBeenCalled()
+})
+
+it('market installation identity rejects a late uninstall receipt even when transport ignores cancellation', async () => {
+  const current = { ...installedAlice, installedInfo: { ...installedAlice.installedInfo!, uninstallToken: 'b'.repeat(64) } }
+  let finish!: () => void
+  vi.mocked(api.post).mockReturnValueOnce(new Promise(resolve => {
+    finish = () => resolve({ ok: true, removedPath: '/fixture/demo', skill: null })
+  }))
+  renderMarketDetail(installedAlice, current)
+  fireEvent.click(screen.getByTestId('market-uninstall-button'))
+  fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Uninstall' }))
+  expect(api.post).toHaveBeenCalledExactlyOnceWith('/api/market/uninstall', {
+    id: alice.id, owner: 'alice', uninstallToken,
+  }, expect.anything())
+  const signal = vi.mocked(api.post).mock.calls[0]?.[2]?.signal
+  await act(async () => {
+    endConnection()
+    await useMarketStore.getState().fetchList()
+    finish()
+  })
+  expect(useMarketStore.getState().items).toEqual([current])
+  expect(signal?.aborted).toBe(true)
+  expect(useUIStore.getState().addToast).not.toHaveBeenCalled()
+  expect(useSkillStore.getState().fetchSkills).not.toHaveBeenCalled()
+})
 
 it('binds uninstall confirmation to the open copy even with another publisher first in the list', async () => {
   useMarketStore.setState({

@@ -1,4 +1,5 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import '@testing-library/jest-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -8,6 +9,7 @@ const mocks = vi.hoisted(() => ({
   getWorkspaceStatus: vi.fn(),
   getWorkspaceFile: vi.fn(),
   openTarget: vi.fn().mockResolvedValue(undefined),
+  getTargetsForPath: vi.fn(() => new Promise<unknown[]>(() => {})),
   copyText: vi.fn().mockResolvedValue(true),
 }))
 
@@ -26,12 +28,16 @@ vi.mock('@/stores/openTargetStore', () => {
     { id: 'system-default', kind: 'system_default', label: 'System default', platform: 'win32' },
     { id: 'explorer', kind: 'file_manager', label: 'Explorer', platform: 'win32' },
   ]
-  const state = { targets, getTargetsForPath: () => new Promise(() => {}), openTarget: mocks.openTarget }
+  const state = { targets, getTargetsForPath: mocks.getTargetsForPath, openTarget: mocks.openTarget }
   return { useOpenTargetStore: Object.assign((select: (s: typeof state) => unknown) => select(state), { getState: () => state }) }
 })
 
+import { endConnection } from '../../api/connectionLifetime'
+import { useTabStore } from '../../stores/tabStore'
 import { useWorkspaceContentStore } from '../../stores/workspaceContentStore'
+import { useWorkspaceStore } from '../../stores/workspaceStore'
 import { WorkspaceFileTreePane } from './WorkspaceFileTreePane'
+import { WorkspaceTreeSidebar } from './WorkspaceTreeSidebar'
 import { useWorkspaceChatContextStore } from '@/stores/workspaceChatContextStore'
 
 const SESSION = 'session-a'
@@ -660,6 +666,81 @@ describe('file chat references', () => {
   })
 })
 
+describe('phone tree actions', () => {
+  const sessionId = '073b8670-9249-4ea5-8241-93295d30d2e6'
+
+  it('passes the literal file to the phone callback without opening it or writing to the desktop draft', async () => {
+    const name = '任务 #1%2F.md'
+    const path = 'notes/' + name
+    const onAddToChat = vi.fn()
+    const onOpen = vi.fn()
+    const user = userEvent.setup()
+    mocks.searchWorkspace.mockResolvedValueOnce({
+      state: 'ok', query: '任务', entries: [null, { name, path, isDirectory: false }],
+    })
+    render(<WorkspaceFileTreePane sessionId={sessionId} selectedPath={null} phone onOpen={onOpen} onAddToChat={onAddToChat} />)
+    fireEvent.change(screen.getByRole('searchbox'), { target: { value: '任务' } })
+    const row = await screen.findByRole('treeitem', { name })
+    const add = screen.getByRole('button', { name: 'Add to chat: ' + path })
+    expect(add).toHaveClass('h-11', 'w-11')
+    expect(screen.queryByRole('button', { name: 'Add to chat: notes' })).toBeNull()
+    fireEvent.contextMenu(row)
+    expect(screen.queryByRole('menu')).toBeNull()
+    act(() => add.focus())
+    await user.keyboard('{Enter}')
+    expect(onAddToChat).toHaveBeenCalledExactlyOnceWith({ kind: 'file', path, name, isDirectory: false })
+    expect(onOpen).not.toHaveBeenCalled()
+    expect(useWorkspaceChatContextStore.getState().referencesBySession[sessionId]).toBeUndefined()
+  })
+
+  it('enables only literal directory references and keeps activation separate from expansion', async () => {
+    const names = ['src', 'docs#draft', 'name"quoted', ' trailing ', 'helper (agent)', 'docs @other']
+    mocks.getWorkspaceTree.mockResolvedValueOnce({
+      ...ROOT, entries: names.map(name => ({ name, path: name, isDirectory: true })),
+    })
+    const props = { sessionId, selectedPath: null, phone: true, onOpen: vi.fn(), onAddToChat: vi.fn() }
+    const view = render(<WorkspaceFileTreePane {...props} />)
+    const src = await screen.findByRole('treeitem', { name: 'src' })
+    expect(screen.queryByRole('button', { name: /Add to chat/ })).toBeNull()
+    view.rerender(<WorkspaceFileTreePane {...props} allowDirectoryReferences />)
+    expect(screen.getAllByRole('treeitem')).toHaveLength(names.length)
+    const add = screen.getByRole('button', { name: /Add to chat/ })
+    fireEvent.click(add)
+    expect(props.onAddToChat).toHaveBeenCalledExactlyOnceWith({ kind: 'file', path: 'src', name: 'src', isDirectory: true })
+    expect(src).toHaveAttribute('aria-expanded', 'false')
+    expect(mocks.getWorkspaceTree).toHaveBeenCalledTimes(1)
+    expect(props.onOpen).not.toHaveBeenCalled()
+  })
+
+  it.each([undefined, { state: 'ok', path: '' }])('offers recovery for an incomplete tree response %j until retry succeeds', async result => {
+    mocks.getWorkspaceTree.mockResolvedValueOnce(result)
+    const recover = vi.fn()
+    render(<WorkspaceFileTreePane sessionId={sessionId} selectedPath={null} phone onOpen={vi.fn()}
+      readErrorAction={<button onClick={recover}>Native files</button>} />)
+    expect(await screen.findByRole('alert')).toHaveTextContent('Unable to read directory')
+    expect(screen.queryByText('No files')).toBeNull()
+    expect(recover).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: 'Native files' }))
+    expect(recover).toHaveBeenCalledTimes(1)
+    fireEvent.click(screen.getByRole('button', { name: 'Retry: Project root' }))
+    await screen.findByRole('treeitem', { name: 'README.md' })
+    expect(screen.queryByRole('button', { name: 'Native files' })).toBeNull()
+  })
+
+  it('shows the recovery action for a mismatched search and clears it with the filter', async () => {
+    mocks.searchWorkspace.mockResolvedValueOnce({ state: 'ok', query: 'old', entries: SRC.entries })
+    render(<WorkspaceFileTreePane sessionId={sessionId} selectedPath={null} phone onOpen={vi.fn()}
+      readErrorAction={<button>Native files</button>} />)
+    await screen.findByRole('treeitem', { name: 'src' })
+    expect(screen.queryByRole('button', { name: 'Native files' })).toBeNull()
+    fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'new' } })
+    expect(await screen.findByRole('alert')).toHaveTextContent('Failed to load workspace data.')
+    expect(screen.getByRole('button', { name: 'Native files' })).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: 'Clear file filter' }))
+    expect(screen.queryByRole('button', { name: 'Native files' })).toBeNull()
+  })
+})
+
 // #1361: the unified tree dropped the existing native-open and copy actions.
 describe('file tree open actions', () => {
   it.each([
@@ -693,5 +774,398 @@ describe('file tree open actions', () => {
     fireEvent.click(screen.getByRole('menuitem', { name: 'Workspace preview' }))
     expect(onOpen).toHaveBeenCalledWith('README.md')
     expect(screen.queryByRole('menu')).toBeNull()
+  })
+})
+
+describe('file menu lifetime', () => {
+  const state = useWorkspaceContentStore.getState
+  const row = () => screen.getByTestId('workspace-tree-row-README.md')
+  const item = (name: string) => screen.getByRole('menuitem', { name })
+  const references = () => useWorkspaceChatContextStore.getState().referencesBySession[SESSION] ?? []
+
+  beforeEach(() => {
+    mocks.openTarget.mockClear()
+    mocks.copyText.mockClear()
+    mocks.getWorkspaceFile.mockResolvedValue({ state: 'ok', content: 'file', size: 4 })
+    useWorkspaceChatContextStore.getState().clearSession(SESSION)
+  })
+
+  afterEach(() => {
+    useWorkspaceChatContextStore.getState().clearSession(SESSION)
+    vi.unstubAllGlobals()
+  })
+
+  async function openMenu() {
+    const pane = await renderPane()
+    const user = userEvent.setup()
+    await user.pointer({ keys: '[MouseRight]', target: row() })
+    expect(item('Add to chat')).toHaveFocus()
+    return { ...pane, user }
+  }
+
+  function expectNoAction(onOpen: ReturnType<typeof vi.fn>) {
+    expect(references()).toEqual([])
+    expect(mocks.getWorkspaceFile).not.toHaveBeenCalled()
+    expect(mocks.copyText).not.toHaveBeenCalled()
+    expect(mocks.openTarget).not.toHaveBeenCalled()
+    expect(onOpen).not.toHaveBeenCalled()
+  }
+
+  it.each(['removed', 'directory'])('rejects a watched file that became %s', async change => {
+    const { user, onOpen } = await openMenu()
+    const action = item('Add to chat')
+    const entries = change === 'removed' ? [] : [{ name: 'README.md', path: 'README.md', isDirectory: true }]
+    mocks.getWorkspaceTree.mockResolvedValueOnce({ ...ROOT, entries })
+    await act(() => state().refreshWatchedPaths(SESSION, ['README.md'], [''], new AbortController().signal))
+    if (change === 'removed') expect(screen.queryByTestId('workspace-tree-row-README.md')).toBeNull()
+    else expect(row()).toHaveAttribute('aria-expanded', 'false')
+    await user.click(action)
+    expectNoAction(onOpen)
+    expect(screen.queryByRole('menu')).toBeNull()
+  })
+
+  it.each([
+    ['Add to chat', '{Enter}'],
+    ['Copy path', ' '],
+    ['Copy file contents', '{Enter}'],
+    ['Default application', ' '],
+    ['Open containing folder', '{Enter}'],
+    ['Workspace preview', '{Enter}'],
+  ])('blocks keyboard activation of %s when the target disappears and returns', async (label, key) => {
+    const { user, onOpen } = await openMenu()
+    const button = item(label)
+    act(() => button.focus())
+    // Invalidate between the physical key press and the button's native click.
+    button.addEventListener('keydown', () => {
+      const { treeByKey } = state()
+      useWorkspaceContentStore.setState({ treeByKey: { [`${SESSION}::`]: { ...ROOT, entries: [] } } })
+      useWorkspaceContentStore.setState({ treeByKey })
+    }, { once: true })
+    await user.keyboard(key)
+    expectNoAction(onOpen)
+    expect(screen.queryByRole('menu')).toBeNull()
+    expect(row()).not.toHaveFocus()
+  })
+
+  it.each(['root', 'host', 'session', 'hidden tree'])('revokes a pending click synchronously on a %s switch', async change => {
+    const { onOpen } = await openMenu()
+    const copy = item('Copy path')
+    act(() => {
+      if (change === 'host') endConnection()
+      if (change === 'root') {
+        const { statusBySession } = state()
+        useWorkspaceContentStore.setState({ statusBySession: { [SESSION]: { ...statusBySession[SESSION]!, workDir: '/other' } } })
+        useWorkspaceContentStore.setState({ statusBySession })
+      }
+      if (change === 'session') {
+        const { activeTabId } = useTabStore.getState()
+        useTabStore.setState({ activeTabId: 'other' })
+        useTabStore.setState({ activeTabId })
+      }
+      if (change === 'hidden tree') {
+        state().setTreeView(SESSION, { open: false })
+        state().setTreeView(SESSION, { open: true })
+      }
+      fireEvent.click(copy)
+    })
+    expectNoAction(onOpen)
+    expect(screen.queryByRole('menu')).toBeNull()
+  })
+
+  it('cancels a requested menu if its host goes away before the first render', async () => {
+    await renderPane()
+    act(() => {
+      fireEvent.contextMenu(row())
+      endConnection()
+    })
+    expect(screen.queryByRole('menu')).toBeNull()
+  })
+
+  it('rejects an explicitly missing root even when status still carries its path', async () => {
+    const { onOpen } = await openMenu()
+    const button = item('Default application')
+    mocks.getWorkspaceStatus.mockResolvedValueOnce({ state: 'missing_workdir', workDir: '/repo', changedFiles: [] })
+    await act(() => state().loadStatus(SESSION, { force: true }))
+    fireEvent.click(button)
+    expectNoAction(onOpen)
+    fireEvent.contextMenu(row())
+    expect(screen.queryByRole('menu')).toBeNull()
+  })
+
+  it('invalidates the menu even when the previous workspace tab is reactivated immediately', async () => {
+    const { bySession, openTarget, activateTab } = useWorkspaceStore.getState()
+    const first = openTarget(SESSION, { kind: 'file', path: '' })!
+    const second = openTarget(SESSION, { kind: 'file', path: 'README.md' })!
+    activateTab(SESSION, first)
+    try {
+      const { onOpen } = await openMenu()
+      const preview = item('Workspace preview')
+      act(() => {
+        activateTab(SESSION, second)
+        activateTab(SESSION, first)
+        fireEvent.click(preview)
+      })
+      expectNoAction(onOpen)
+    } finally {
+      act(() => useWorkspaceStore.setState({ bySession }))
+    }
+  })
+
+  it('rejects an old action when a parent collapses and reopens', async () => {
+    const { onOpen } = await renderPane()
+    fireEvent.click(screen.getByTestId('workspace-tree-row-src'))
+    fireEvent.contextMenu(await screen.findByTestId('workspace-tree-row-src/adapters.ts'))
+    const action = item('Copy file contents')
+    act(() => {
+      void state().toggleDirectory(SESSION, 'src')
+      void state().toggleDirectory(SESSION, 'src')
+      fireEvent.click(action)
+    })
+    expectNoAction(onOpen)
+  })
+
+  it('allows initial root resolution, invalidates a changed root and requires a fresh invocation', async () => {
+    state().clearSession(SESSION)
+    const { user, onOpen } = await openMenu()
+    await user.click(await screen.findByRole('menuitem', { name: 'Default application' }))
+    expect(mocks.openTarget).toHaveBeenCalledExactlyOnceWith('system-default', '/repo/README.md')
+    mocks.openTarget.mockClear()
+    await user.pointer({ keys: '[MouseRight]', target: row() })
+    const old = item('Default application')
+    mocks.getWorkspaceStatus.mockResolvedValueOnce({ state: 'ok', workDir: '/other', changedFiles: [] })
+    await act(() => state().loadStatus(SESSION, { force: true }))
+    await user.click(old)
+    expectNoAction(onOpen)
+    await user.pointer({ keys: '[MouseRight]', target: row() })
+    await user.click(item('Default application'))
+    expect(mocks.openTarget).toHaveBeenCalledExactlyOnceWith('system-default', '/other/README.md')
+  })
+
+  it('keeps the same file actionable after a sibling refresh, then rejects a filtered-out preview', async () => {
+    const { user, onOpen } = await openMenu()
+    mocks.getWorkspaceTree.mockResolvedValueOnce({
+      ...ROOT, entries: [{ name: 'new', path: 'new', isDirectory: false }, ...ROOT.entries.map(entry => ({ ...entry }))],
+    })
+    await act(() => state().loadTree(SESSION, '', { force: true }))
+    await user.keyboard('{ArrowDown}')
+    expect(item('Default application')).toHaveFocus()
+    await user.keyboard('{Enter}')
+    expect(mocks.openTarget).toHaveBeenCalledExactlyOnceWith('system-default', '/repo/README.md')
+    await user.pointer({ keys: '[MouseRight]', target: row() })
+    const preview = item('Workspace preview')
+    act(() => state().setTreeView(SESSION, { filter: 'src' }))
+    fireEvent.click(preview)
+    expect(onOpen).not.toHaveBeenCalled()
+    expect(screen.queryByRole('menu')).toBeNull()
+  })
+
+  it('preserves a search-only menu across an unrelated watch and drops it when its hit disappears', async () => {
+    state().setTreeView(SESSION, { filter: 'adapters' })
+    const { onOpen } = await renderPane()
+    const hit = await screen.findByTestId('workspace-tree-row-src/adapters.ts')
+    expect(state().getTree(SESSION, 'src')).toBeUndefined()
+    fireEvent.contextMenu(hit)
+    const action = item('Add to chat')
+    const signal = new AbortController().signal
+    await act(async () => {
+      const refresh = state().refreshWatchedPaths(SESSION, ['other'], [''], signal)
+      fireEvent.click(action)
+      await refresh
+    })
+    expectNoAction(onOpen)
+    await waitFor(() => expect(mocks.searchWorkspace).toHaveBeenCalledTimes(2))
+    expect(item('Add to chat')).toHaveFocus()
+    fireEvent.click(item('Copy path'))
+    expect(mocks.copyText).toHaveBeenCalledExactlyOnceWith('/repo/src/adapters.ts')
+    mocks.copyText.mockClear()
+    fireEvent.contextMenu(hit)
+    const pending = item('Add to chat')
+    mocks.searchWorkspace.mockResolvedValue({ state: 'ok', query: 'adapters', truncated: false, entries: [] })
+    await act(() => state().refreshWatchedPaths(SESSION, ['src/adapters.ts'], ['src'], signal))
+    await waitFor(() => expect(mocks.searchWorkspace).toHaveBeenCalledTimes(3))
+    expect(screen.queryByTestId('workspace-tree-row-src/adapters.ts')).toBeNull()
+    fireEvent.click(pending)
+    expectNoAction(onOpen)
+    expect(screen.queryByRole('menu')).toBeNull()
+  })
+
+  it('does not reuse the previous menu button when another row invokes its menu', async () => {
+    const { onOpen } = await openMenu()
+    const oldAction = item('Copy path')
+    fireEvent.contextMenu(screen.getByTestId('workspace-tree-row-src'))
+    fireEvent.click(oldAction)
+    expectNoAction(onOpen)
+    expect(item('Add to chat')).toHaveFocus()
+    fireEvent.click(item('Copy path'))
+    expect(mocks.copyText).toHaveBeenCalledExactlyOnceWith('/repo/src')
+  })
+
+  it('focuses the first command only after the positioned menu becomes visible', async () => {
+    const actual = HTMLElement.prototype.focus
+    const focus = vi.spyOn(HTMLElement.prototype, 'focus').mockImplementation(function (this: HTMLElement, options) {
+      // Chromium ignores focus() during the hidden measurement pass.
+      if (this.closest<HTMLElement>('[role="menu"]')?.style.visibility !== 'hidden') actual.call(this, options)
+    })
+    try {
+      const { user } = await openMenu()
+      await user.keyboard('{ArrowDown}')
+      expect(item('Default application')).toHaveFocus()
+      await user.keyboard('{Escape}')
+      expect(row()).toHaveFocus()
+    } finally {
+      focus.mockRestore()
+    }
+  })
+
+  it.each([
+    ['Copy path', '', 'Copy path'],
+    ['Copy path', '{ArrowDown}', 'Copy file contents'],
+    ['Default application', '{ArrowDown}', 'New editor'],
+  ])('keeps %s as the navigation origin after applications arrive, then %s Enter activates %s', async (start, move, expected) => {
+    let respond!: (targets: unknown[]) => void
+    mocks.getTargetsForPath.mockImplementationOnce(() => new Promise(resolve => { respond = resolve }))
+    const { user, onOpen } = await openMenu()
+    await user.keyboard(start === 'Copy path' ? '{End}{ArrowUp}' : '{ArrowDown}')
+    const original = item(start)
+    await waitFor(() => expect(original).toHaveFocus())
+    await act(async () => respond([
+      { id: 'system-default', kind: 'system_default', label: 'System default' },
+      { id: 'editor', kind: 'application', label: 'New editor' },
+      { id: 'viewer', kind: 'application', label: 'New viewer' },
+      { id: 'explorer', kind: 'file_manager', label: 'Explorer' },
+    ]))
+    expect(item('New viewer')).toBeVisible()
+    expect(original).toHaveFocus()
+    if (move) await user.keyboard(move)
+    await waitFor(() => expect(item(expected)).toHaveFocus())
+    expectNoAction(onOpen)
+    await user.keyboard('{Enter}')
+    expect(screen.queryByRole('menu')).toBeNull()
+    expect(mocks.openTarget.mock.calls).toEqual(expected === 'New editor' ? [['editor', '/repo/README.md']] : [])
+    expect(mocks.getWorkspaceFile.mock.calls).toEqual(expected === 'Copy file contents' ? [[SESSION, 'README.md']] : [])
+    const copied = expected === 'Copy path' ? '/repo/README.md' : 'file'
+    expect(mocks.copyText.mock.calls).toEqual(expected === 'New editor' ? [] : [[copied]])
+    expect(onOpen).not.toHaveBeenCalled()
+    expect(references()).toEqual([])
+  })
+
+  it('repositions after delayed application discovery without resetting focus or opening a target', async () => {
+    let resize = () => {}
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(callback: () => void) { resize = callback }
+      observe() {}
+      disconnect() {}
+    })
+    vi.stubGlobal('innerWidth', 375)
+    vi.stubGlobal('innerHeight', 568)
+    let respond!: (targets: unknown[]) => void
+    mocks.getTargetsForPath.mockImplementationOnce(() => new Promise(resolve => { respond = resolve }))
+    const actual = HTMLElement.prototype.getBoundingClientRect
+    const bounds = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.getAttribute('role') !== 'menu') return actual.call(this)
+      return this.textContent?.includes('New editor') ? new DOMRect(0, 0, 240, 370) : new DOMRect(0, 0, 170, 180)
+    })
+    try {
+      const { onOpen } = await renderPane()
+      fireEvent.contextMenu(row(), { clientX: 330, clientY: 300 })
+      const menu = screen.getByRole('menu')
+      expect(menu).toHaveStyle({ left: '197px', top: '300px' })
+      const copy = item('Copy path')
+      act(() => copy.focus())
+      await act(async () => respond([{ id: 'editor', kind: 'application', label: 'New editor' }]))
+      expect(item('New editor')).toBeVisible()
+      act(() => resize())
+      expect(menu).toHaveStyle({ left: '127px', top: '190px' })
+      expect(copy).toHaveFocus()
+      expectNoAction(onOpen)
+      fireEvent.click(item('New editor'))
+      expect(mocks.openTarget).toHaveBeenCalledExactlyOnceWith('editor', '/repo/README.md')
+    } finally {
+      bounds.mockRestore()
+    }
+  })
+
+  it('honors an Escape consumed at the focused command', async () => {
+    const { user } = await openMenu()
+    const first = item('Add to chat')
+    first.addEventListener('keydown', event => event.preventDefault(), { once: true })
+    await user.keyboard('{Escape}')
+    expect(first).toHaveFocus()
+  })
+
+  it('keeps IME and consumed keys inside the tree and dismisses one overlay per Escape', async () => {
+    let resize: ResizeObserverCallback = () => {}
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(callback: ResizeObserverCallback) { resize = callback }
+      observe() {}
+      disconnect() {}
+    })
+    const user = userEvent.setup()
+    const close = vi.fn()
+    const onOpen = vi.fn()
+    render(
+      <WorkspaceTreeSidebar open collapseOnNarrow={false} onOpenChange={close}>
+        <WorkspaceFileTreePane sessionId={SESSION} selectedPath={null} onOpen={onOpen} />
+      </WorkspaceTreeSidebar>,
+    )
+    await screen.findByTestId('workspace-tree-row-README.md')
+    act(() => resize([{ contentRect: { width: 412 } } as ResizeObserverEntry], {} as ResizeObserver))
+    expect(screen.getByTestId('workspace-tree-sidebar')).toHaveAttribute('data-overlay', 'true')
+    act(() => row().focus())
+    fireEvent.keyDown(row(), { key: 'Enter', isComposing: true })
+    fireEvent.keyDown(row(), { key: 'F10', shiftKey: true, keyCode: 229 })
+    expect(screen.queryByRole('menu')).toBeNull()
+    await user.keyboard('{Shift>}{F10}{/Shift}')
+    const first = item('Add to chat')
+    fireEvent.keyDown(first, { key: 'ArrowDown', isComposing: true })
+    expect(first).toHaveFocus()
+    expect(fireEvent.keyDown(first, { key: 'Enter', keyCode: 229 })).toBe(false)
+    fireEvent.keyDown(first, { key: 'Escape', keyCode: 229 })
+    const consumed = new KeyboardEvent('keydown', { key: 'Escape', cancelable: true, bubbles: true })
+    consumed.preventDefault()
+    fireEvent(first, consumed)
+    expect(first).toHaveFocus()
+    await user.keyboard('{Escape}')
+    expect(screen.queryByRole('menu')).toBeNull()
+    expect(row()).toHaveFocus()
+    expect(close).not.toHaveBeenCalled()
+    const search = screen.getByRole('searchbox')
+    act(() => search.focus())
+    fireEvent.compositionStart(search)
+    await user.keyboard('{ArrowDown}{Escape}')
+    expect(search).toHaveFocus()
+    expect(close).not.toHaveBeenCalled()
+    fireEvent.compositionEnd(search)
+    await user.keyboard('{Escape}')
+    expect(close).toHaveBeenCalledExactlyOnceWith(false)
+    expectNoAction(onOpen)
+  })
+
+  it('separates explicit touch actions from opening files and expanding directories', async () => {
+    const html = document.documentElement
+    const previous = html.getAttribute('data-touch-h5')
+    html.setAttribute('data-touch-h5', 'true')
+    try {
+      const { onOpen } = await renderPane()
+      const user = userEvent.setup()
+      const more = screen.getByRole('button', { name: /More actions.*README.md/ })
+      await user.pointer({ keys: '[TouchA]', target: more })
+      expect(more).toHaveAttribute('aria-expanded', 'true')
+      await user.keyboard('{Escape}')
+      expect(more).toHaveFocus()
+      await user.keyboard('{Enter}')
+      await user.pointer({ keys: '[TouchB]', target: item('Add to chat') })
+      expect(references()).toEqual([expect.objectContaining({ path: 'README.md', isDirectory: false })])
+      await user.pointer({ keys: '[TouchC]', target: screen.getByRole('button', { name: /More actions.*src/ }) })
+      expect(screen.getByRole('treeitem', { name: 'src' })).toHaveAttribute('aria-expanded', 'false')
+      expect(item('Add to chat')).toHaveFocus()
+      await user.keyboard('{Escape}')
+      expect(onOpen).not.toHaveBeenCalled()
+      await user.pointer({ keys: '[TouchA]', target: row() })
+      expect(onOpen).toHaveBeenCalledExactlyOnceWith('README.md')
+    } finally {
+      if (previous === null) html.removeAttribute('data-touch-h5')
+      else html.setAttribute('data-touch-h5', previous)
+    }
   })
 })

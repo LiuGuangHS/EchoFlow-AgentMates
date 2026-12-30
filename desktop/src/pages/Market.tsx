@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
+import { connectionSignal, subscribeConnection } from '../api/connectionLifetime'
 import { useTranslation } from '../i18n'
 import {
-  canUninstallMarketSkill, marketKeyOf, marketOwnerOf, marketSkillKey, readMarketDetail, sameMarketRelease, useMarketStore,
+  canUninstallMarketSkill, differentInstallation, marketKeyOf, marketOwnerOf, marketSkillKey, readMarketDetail,
+  sameMarketRelease, useMarketStore,
 } from '../stores/marketStore'
 import { useSkillStore } from '../stores/skillStore'
 import { useUIStore } from '../stores/uiStore'
@@ -24,7 +26,8 @@ function confirmedRemoval(state: ReturnType<typeof useMarketStore.getState>, tar
   const { skill } = target
   if (selectedId !== skill.id || (selectedOwner ?? undefined) !== marketOwnerOf(skill)) return null
   // A same-release update may replace the proof. Only the proof shown in this dialog was confirmed.
-  if (!sameMarketRelease(skill, detail) || skill.installedInfo?.dirName !== detail.installedInfo?.dirName) return null
+  if (!sameMarketRelease(skill, detail) || !skill.installedInfo || !detail.installedInfo ||
+      differentInstallation(skill.installedInfo, detail.installedInfo)) return null
   return skill
 }
 
@@ -54,6 +57,16 @@ export function Market({ featured }: { featured?: ReactNode } = {}) {
   const [uninstallTarget, setUninstallTarget] = useState<UninstallTarget | null>(null)
   const confirmUninstall = useMarketStore(s => confirmedRemoval(s, uninstallTarget))
   const uninstallOwner = marketOwnerOf(confirmUninstall)
+  const dialogConnection = connectionSignal()
+
+  useEffect(() => subscribeConnection(() => {
+    setTarget(null)
+    setUninstallTarget(null)
+  }), [])
+
+  useEffect(() => {
+    if (!confirmUninstall) setUninstallTarget(null)
+  }, [confirmUninstall])
 
   useEffect(() => {
     if (!confirmInstall) {
@@ -69,9 +82,10 @@ export function Market({ featured }: { featured?: ReactNode } = {}) {
       return
     }
     let cancelled = false
+    const connection = connectionSignal()
     const { id } = confirmInstall
     void readMarketDetail(id, confirmOwner).then(detail => {
-      if (cancelled) return
+      if (cancelled || connection.aborted) return
       const state = useMarketStore.getState()
       if (!detail || !sameMarketRelease(confirmInstall, detail)) {
         setTarget(null)
@@ -82,7 +96,7 @@ export function Market({ featured }: { featured?: ReactNode } = {}) {
       detailCache.set(marketKeyOf(confirmInstall), detail)
       useMarketStore.setState({ detailCache })
     }, () => {
-      if (cancelled) return
+      if (cancelled || connection.aborted) return
       setTarget(null)
       useUIStore.getState().addToast({ type: 'error', message: t('market.detail.loadError') })
     })
@@ -122,10 +136,12 @@ export function Market({ featured }: { featured?: ReactNode } = {}) {
 
   const runInstall = async (acknowledged: boolean) => {
     const skill = confirmInstall
-    if (!skill || confirmDetail?.installState !== 'installable') return
+    if (dialogConnection.aborted || !skill || confirmDetail?.installState !== 'installable') return
     const review = { reviewId: confirmDetail.reviewId, acknowledged }
     const origin = useMarketStore.getState()
+    if (origin.selectedId ? origin.detail !== skill : !origin.items.includes(skill)) return
     const ok = await origin.install(skill.id, confirmOwner, review)
+    if (dialogConnection.aborted) return
     setTarget(current => current === skill ? null : current)
     const state = useMarketStore.getState()
     if (origin.detailRequestId !== state.detailRequestId) return
@@ -155,8 +171,9 @@ export function Market({ featured }: { featured?: ReactNode } = {}) {
     const skill = confirmUninstall
     const origin = useMarketStore.getState()
     const uninstallToken = skill?.installedInfo?.uninstallToken
-    if (!skill || !uninstallToken || confirmedRemoval(origin, uninstallTarget) !== skill) return
+    if (dialogConnection.aborted || !skill || !uninstallToken || confirmedRemoval(origin, uninstallTarget) !== skill) return
     const ok = await origin.uninstall(skill.id, { owner: uninstallOwner, uninstallToken })
+    if (dialogConnection.aborted) return
     setUninstallTarget(current => current === uninstallTarget ? null : current)
     const state = useMarketStore.getState()
     if (origin.detailRequestId !== state.detailRequestId) return

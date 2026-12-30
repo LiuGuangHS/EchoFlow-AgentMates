@@ -29,4 +29,26 @@ describe('previewSelectionStore', () => {
     expect(store.add('s1', payload('overflow'))).toBeNull()
     expect(usePreviewSelectionStore.getState().bySession.s1?.items).toHaveLength(MAX_PREVIEW_SELECTIONS)
   })
+
+  it('starts the next single pick at screenshot 1 after undoing a rejected last item', () => {
+    const store = usePreviewSelectionStore.getState()
+    store.add('s1', payload('one'), 'uncertain')
+    store.undoLast('s1')
+    expect(store.add('s1', payload('two'))?.number).toBe(1)
+    expect(usePreviewSelectionStore.getState().bySession.s1?.deliveryIssue).toBeUndefined()
+  })
+
+  it('retires a captured batch without touching a later addition or a reused id', () => {
+    const store = usePreviewSelectionStore.getState()
+    const first = store.add('s1', payload('one'), 'refused')!
+    const next = store.add('s1', payload('two'))!
+    expect(usePreviewSelectionStore.getState().bySession.s1?.deliveryIssue).toBe('refused')
+    store.remove('s1', [first])
+    expect(usePreviewSelectionStore.getState().bySession.s1?.items).toEqual([next])
+    expect(usePreviewSelectionStore.getState().bySession.s1?.deliveryIssue).toBeUndefined()
+    store.clear('s1')
+    const replacement = store.add('s1', payload('one'))
+    store.remove('s1', [first])
+    expect(usePreviewSelectionStore.getState().bySession.s1?.items[0]).toBe(replacement)
+  })
 })

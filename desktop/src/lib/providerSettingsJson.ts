@@ -1,4 +1,5 @@
 import { envNamesWithLegacy } from '../../../src/shared/brandCompatibility'
+import type { ProviderSettingsChange } from '../../../src/server/types/provider'
 import { PROVIDER_DERIVED_ENV_KEYS } from '../../../src/utils/managedEnvConstants'
 import {
   parseCompatibilityForm, PROVIDER_OUTPUT_BUDGET_ENV_KEY, readCompatibilityEditorJson,
@@ -140,6 +141,38 @@ export function stripProviderSettingsJsonEnv(
   )
 }
 
+/** Only explicit shared edits travel alongside a provider. Generated fields
+ * come from the saved provider when it is active. A pasted fragment can omit
+ * unrelated settings, so omission is never an instruction to erase them. */
+export function providerSettingsChanges(
+  original: Record<string, unknown>,
+  edited: Record<string, unknown>,
+  presetKeys: Iterable<string>,
+  removeOmittedEnv = false,
+): ProviderSettingsChange[] {
+  const changes: ProviderSettingsChange[] = []
+  for (const [key, value] of Object.entries(edited)) {
+    if (value === undefined || ['env', 'model', 'modelContext', 'requestCompatibility', 'schemaVersion'].includes(key)) continue
+    const previous = Object.hasOwn(original, key) ? original[key] : undefined
+    if (key === 'skipWebFetchPreflight' && previous === undefined && value === true) continue
+    if (JSON.stringify(value) !== JSON.stringify(previous)) changes.push({ key, previous, value })
+  }
+  const keys = [...presetKeys]
+  const before = stripProviderSettingsJsonEnv((original.env ?? {}) as Record<string, string>, keys)
+  const diff = providerSettingsEnvChanges(before, (edited.env ?? {}) as Record<string, string>, keys, removeOmittedEnv)
+  if (diff) {
+    for (const [key, value] of Object.entries(diff.updates)) {
+      const previous = Object.hasOwn(before, key) ? before[key] : undefined
+      changes.push({ env: true, key, previous, value })
+    }
+    for (const key of diff.removed) {
+      const previous = before[key]
+      if (typeof previous === 'string') changes.push({ env: true, key, previous, remove: true })
+    }
+  }
+  return changes
+}
+
 /** Compare against the shared fields that were visible when the editor opened. */
 export function providerSettingsEnvChanges(
   originalShared: Record<string, string>,
@@ -148,7 +181,9 @@ export function providerSettingsEnvChanges(
   removeOmitted: boolean,
 ) {
   const shared = stripProviderSettingsJsonEnv(edited, presetKeys)
-  const updates = Object.entries(shared).filter(([key, value]) => value !== originalShared[key])
+  const updates = Object.entries(shared).filter(([key, value]) =>
+    !Object.hasOwn(originalShared, key) || JSON.stringify(value) !== JSON.stringify(originalShared[key]),
+  )
   const removed = removeOmitted
     ? Object.keys(originalShared).filter(key => !Object.prototype.hasOwnProperty.call(shared, key))
     : []

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type CSSProperties, type MouseEvent } from 'react'
+import { useCallback, useEffect, useRef, useState, type CSSProperties, type MouseEvent, type ReactNode } from 'react'
 import { Highlight, type RenderProps, type Token } from 'prism-react-renderer'
 import { MessageSquare } from 'lucide-react'
 import { Button } from '@/components/ui/Button'
@@ -56,6 +56,7 @@ export function CodeSurface({
   revealScroll = true,
   onAddLineComment,
   onAddSelection,
+  renderPhoneSelection,
 }: {
   value: string
   language: string
@@ -63,6 +64,7 @@ export function CodeSurface({
   revealScroll?: boolean
   onAddLineComment?: (lineStart: number, lineEnd: number, note: string, quote: string) => void
   onAddSelection?: (selection: WorkspaceTextSelection) => void
+  renderPhoneSelection?: (onComment?: (lineStart: number, lineEnd: number) => void) => ReactNode
 }) {
   const t = useTranslation()
   const surfaceRef = useRef<HTMLDivElement>(null)
@@ -73,6 +75,8 @@ export function CodeSurface({
   const [showAllLines, setShowAllLines] = useState(false)
   const [selectionMenu, setSelectionMenu] = useState<FloatingSelectionMenuState | null>(null)
   const [shikiTokensByLine, setShikiTokensByLine] = useState<WorkspaceDiffHighlightToken[][] | null>(null)
+  const canComment = !!onAddLineComment
+  const inlineComments = canComment && !renderPhoneSelection
   const lines = value.split('\n')
   const visibleLines = showAllLines ? lines : lines.slice(0, WORKSPACE_PREVIEW_LINE_LIMIT)
   const commentLineStart = commentRange ? Math.min(commentRange.anchorLine, commentRange.focusLine) : null
@@ -87,10 +91,13 @@ export function CodeSurface({
 
   useEffect(() => {
     setShowAllLines(false)
-    setCommentRange(null)
-    setCommentDraft('')
     setSelectionMenu(null)
   }, [language, value])
+
+  useEffect(() => {
+    setCommentRange(null)
+    setCommentDraft('')
+  }, [canComment, language, value])
 
   const revealLine = reveal?.line
   const revealNonce = reveal?.nonce
@@ -190,12 +197,20 @@ export function CodeSurface({
     clearWindowSelection()
   }
 
-  const renderLineCommentEditor = (lineNumber: number) => {
-    if (!commentLineStart || commentLineEnd !== lineNumber) return null
+  const startPhoneComment = (anchorLine: number, focusLine: number) => {
+    if (anchorLine < 1 || focusLine < anchorLine || focusLine > visibleLines.length) return
+    setCommentRange({ anchorLine, focusLine })
+    setCommentDraft('')
+  }
+
+  const renderLineCommentEditor = () => {
+    if (!canComment || !commentLineStart || !commentLineEnd) return null
 
     return (
-      <div className="sticky left-0 grid max-w-[100cqi] grid-cols-[32px_minmax(0,720px)] gap-4 whitespace-normal bg-[var(--color-info-container)] px-3 py-2 font-body">
-        <span aria-hidden="true" />
+      <div className={inlineComments
+        ? 'sticky left-0 grid max-w-[100cqi] grid-cols-[32px_minmax(0,720px)] gap-4 whitespace-normal bg-[var(--color-info-container)] px-3 py-2 font-body'
+        : 'max-h-[60%] shrink-0 overflow-y-auto bg-[var(--color-info-container)] px-2 py-1 font-body'}>
+        {inlineComments && <span aria-hidden="true" />}
         <div className="min-w-0 rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] shadow-[var(--shadow-card)]">
           <div className="flex min-h-10 flex-wrap items-center gap-2 border-b border-[var(--color-border)] px-3">
             <MessageSquare size={14} strokeWidth={1.75} aria-hidden="true" className="shrink-0 text-[var(--color-text-tertiary)]" />
@@ -212,12 +227,13 @@ export function CodeSurface({
             onCancel={closeLineComment}
             onSubmit={submitLineComment}
             autoFocus
-            rows={3}
+            rows={inlineComments ? 3 : 2}
           />
           <div className="flex flex-wrap justify-end gap-2 px-3 pb-3">
             <Button
               variant="ghost"
               size="sm"
+              className={inlineComments ? undefined : 'min-h-11 min-w-11'}
               onClick={closeLineComment}
             >
               {t('common.cancel')}
@@ -225,6 +241,7 @@ export function CodeSurface({
             <Button
               variant="primary"
               size="sm"
+              className={inlineComments ? undefined : 'min-h-11 min-w-11'}
               onClick={submitLineComment}
               disabled={!commentDraft.trim()}
             >
@@ -235,6 +252,12 @@ export function CodeSurface({
       </div>
     )
   }
+
+  const renderInlineComment = (lineNumber: number) =>
+    inlineComments && commentLineEnd === lineNumber && renderLineCommentEditor()
+
+  // Keep the touch editor outside wide rows and mounted across highlight changes.
+  const phoneEditor = renderPhoneSelection && renderLineCommentEditor()
 
   const isCommentLineSelected = (lineNumber: number) => (
     commentLineStart !== null
@@ -256,7 +279,7 @@ export function CodeSurface({
   }
 
   const renderLineNumberButton = (lineNumber: number) => {
-    if (!onAddLineComment) {
+    if (!inlineComments) {
       return <span className="select-none text-right tabular-nums text-[var(--color-text-tertiary)]">{lineNumber}</span>
     }
     const selected = isCommentLineSelected(lineNumber)
@@ -313,9 +336,9 @@ export function CodeSurface({
                     data-workspace-line-number={lineNumber}
                   >
                     {renderLineNumberButton(lineNumber)}
-                    <span className="whitespace-pre pr-6">{line || ' '}</span>
+                    <span data-workspace-code-text="" className="select-text whitespace-pre pr-6">{line || ' '}</span>
                   </div>
-                  {renderLineCommentEditor(lineNumber)}
+                  {renderInlineComment(lineNumber)}
                 </div>
               )
             })}
@@ -348,11 +371,11 @@ export function CodeSurface({
                         className={lineRowClassName(lineNumber)}
                       >
                         {renderLineNumberButton(lineNumber)}
-                        <span className="whitespace-pre pr-6">
+                        <span data-workspace-code-text="" className="select-text whitespace-pre pr-6">
                           {renderLineTokens(line, getTokenProps, shikiLine)}
                         </span>
                       </div>
-                      {renderLineCommentEditor(lineNumber)}
+                      {renderInlineComment(lineNumber)}
                     </div>
                   )
                 })}
@@ -368,7 +391,7 @@ export function CodeSurface({
   return (
     <>
       {scroller}
-      {lines.length > WORKSPACE_PREVIEW_LINE_LIMIT && (
+      {lines.length > WORKSPACE_PREVIEW_LINE_LIMIT && !phoneEditor && (
         <div className="flex shrink-0 flex-wrap items-center gap-3 border-t border-[var(--color-border)] bg-[var(--color-surface)] px-3 py-2 text-xs text-[var(--color-text-tertiary)]">
           <span>
             {showAllLines
@@ -379,12 +402,13 @@ export function CodeSurface({
             variant="ghost"
             size="sm"
             onClick={() => setShowAllLines((current) => !current)}
-            className={onAddLineComment ? 'ml-auto shrink-0' : 'ml-auto shrink-0 min-h-11'}
+            className={inlineComments ? 'ml-auto shrink-0' : 'ml-auto shrink-0 min-h-11'}
           >
             {showAllLines ? t('workspace.collapsePreview') : t('workspace.showAllLoadedLines')}
           </Button>
         </div>
       )}
+      {phoneEditor ?? renderPhoneSelection?.(canComment ? startPhoneComment : undefined)}
     </>
   )
 }

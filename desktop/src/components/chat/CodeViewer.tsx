@@ -57,8 +57,16 @@ const warmShikiTheme = {
 const CODE_AREA_PADDING = '10px 0 12px'
 const CODE_LINE_HEIGHT = 1.65
 
+// react-shiki looks up fence names directly, including names supplied by the author.
+const shikiLanguageAliases: Record<string, string> = Object.assign(Object.create(null), {
+  svg: 'xml',
+  markup: 'html',
+  webmanifest: 'json',
+})
+
 type ShikiHighlighterProps = {
   language: string
+  langAlias: Record<string, string>
   theme: typeof warmShikiTheme
   engine: unknown
   showLineNumbers: boolean
@@ -245,6 +253,7 @@ function CodeArea({
           <ShikiHighlighter
             key={JSON.stringify([language, showLineNumbers, code])}
             language={language || 'text'}
+            langAlias={shikiLanguageAliases}
             theme={warmShikiTheme}
             engine={runtime.engine}
             showLineNumbers={showLineNumbers}

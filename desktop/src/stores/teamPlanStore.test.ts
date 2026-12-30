@@ -3,7 +3,10 @@ import * as phone from '@/lib/phoneWorkspace'
 import { api, ApiError } from '@/api/client'
 import { endConnection } from '@/api/connectionLifetime'
 import { teamPlansApi } from '@/api/teamPlans'
+import { teamsApi } from '@/api/teams'
+import type { TeamWorkbenchSnapshot, TeamWorkbenchTimeline } from '@/types/team'
 import { useTeamPlanStore } from './teamPlanStore'
+import { useTeamStore } from './teamStore'
 import type { TeamPlanRecord } from '../../../src/shared/teamPlan'
 
 vi.mock('@/api/teamPlans', () => ({ teamPlansApi: { get: vi.fn(), save: vi.fn(), act: vi.fn(), control: vi.fn() } }))
@@ -30,6 +33,104 @@ beforeEach(() => {
 })
 
 describe('durable team plan review', () => {
+  it.each(['refresh', 'control', 'act'])('%s binds controls to the live frame at dispatch across a same-version roster change', async operation => {
+    const store = useTeamPlanStore.getState()
+    const running = { ...plan(2), state: 'running' as const }
+    const control = { revision: 1, state: 'running' as const, members: [] }
+    if (operation !== 'refresh') {
+      vi.mocked(teamPlansApi.get).mockResolvedValueOnce(operation === 'act' ? { plan: plan() } : { plan: running, control })
+      await store.refresh('session')
+    }
+    const frame: TeamWorkbenchSnapshot = {
+      version: 'same', generatedAt: '2026-12-30T08:00:00Z', tasks: [], messages: [],
+      team: { name: 'team', leadSessionId: 'session', incarnationId: 'incarnation', members: [] },
+    }
+    const read = vi.spyOn(teamsApi, 'getWorkbench').mockResolvedValue({
+      ...frame, team: { ...frame.team, members: [{ agentId: 'builder@team', role: 'worker', status: 'idle' }] },
+    })
+    onTestFinished(() => {
+      read.mockRestore()
+      useTeamStore.getState().clearTeam()
+    })
+    useTeamStore.setState({ workbenchesBySession: {
+      session: { teamName: 'team', source: 'live', snapshots: [frame], loading: false, error: null },
+    } })
+
+    const result = { plan: running, control: { ...control, state: 'paused' as const, revision: 2 } }
+    let finish!: (reply: typeof result) => void
+    const response = new Promise<typeof result>(resolve => { finish = resolve })
+    let pending: Promise<void | boolean>
+    if (operation === 'refresh') {
+      vi.mocked(teamPlansApi.get).mockReturnValueOnce(response)
+      pending = store.refresh('session')
+    } else if (operation === 'control') {
+      vi.mocked(teamPlansApi.control).mockReturnValueOnce(response)
+      pending = store.control('session', 'pause')
+    } else {
+      vi.mocked(teamPlansApi.act).mockReturnValueOnce(response)
+      pending = store.act('session', 'approve')
+    }
+    await useTeamStore.getState().fetchWorkbench('team')
+    const replacement = useTeamStore.getState().workbenchesBySession.session!.snapshots.at(-1)!
+    expect(replacement).not.toBe(frame)
+    expect(replacement.generatedAt).toBe(frame.generatedAt)
+    if (operation === 'refresh') expect(store.refresh('session')).toBe(pending)
+    finish(result)
+    await pending
+    const entry = () => useTeamPlanStore.getState().bySession.session!
+    expect(entry().control).toEqual(result.control)
+    expect(entry().controlFrame?.deref()).toBe(frame)
+    vi.mocked(teamPlansApi.get).mockResolvedValueOnce(result).mockResolvedValueOnce({ plan: running })
+    await store.refresh('session')
+    expect(entry().controlFrame?.deref()).toBe(replacement)
+    await store.refresh('session')
+    expect(entry().controlFrame).toBeUndefined()
+  })
+
+  it('withholds control frame references for unavailable, historical and native workbenches', async () => {
+    const frame: TeamWorkbenchSnapshot = {
+      version: 'v1', generatedAt: '2026-12-30T08:00:00Z', tasks: [], messages: [],
+      team: { name: 'team', leadSessionId: 'session', incarnationId: 'incarnation', members: [] },
+    }
+    const live: TeamWorkbenchTimeline = { teamName: 'team', snapshots: [frame], loading: false, error: null }
+    const timelines: TeamWorkbenchTimeline[] = [
+      { ...live, snapshots: [] }, { ...live, disconnected: true }, { ...live, error: 'offline' },
+      { ...live, source: 'archive' }, { ...live, source: 'transcript' },
+      { ...live, snapshots: [{ ...frame, deletedAt: frame.generatedAt }] },
+      { ...live, snapshots: [{ ...frame, native: { state: 'running', pendingApprovalIds: [] } }] },
+    ]
+    const result = { plan: { ...plan(), state: 'running' as const }, control: { revision: 1, state: 'paused' as const, members: [] } }
+    const { workbenchesBySession } = useTeamStore.getState()
+    onTestFinished(() => useTeamStore.setState({ workbenchesBySession }))
+    for (const session of timelines) {
+      useTeamStore.setState({ workbenchesBySession: { session } })
+      vi.mocked(teamPlansApi.get).mockResolvedValueOnce(result)
+      await useTeamPlanStore.getState().refresh('session')
+      const entry = useTeamPlanStore.getState().bySession.session!
+      expect(entry.control).toEqual(result.control)
+      expect(entry.controlFrame).toBeUndefined()
+    }
+  })
+
+  it('clears a temporary plan read error on recovery and preserves a failed action through polling', async () => {
+    const store = useTeamPlanStore.getState()
+    const result = { plan: { ...plan(), state: 'running' as const }, control: { revision: 1, state: 'running' as const, members: [] } }
+    const get = vi.mocked(teamPlansApi.get)
+    get.mockResolvedValueOnce(result)
+    await store.refresh('session')
+    const poll = async () => {
+      get.mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce(result)
+      await store.refresh('session')
+      await store.refresh('session')
+    }
+    await poll()
+    expect(useTeamPlanStore.getState().bySession.session?.error).toBeNull()
+    vi.mocked(teamPlansApi.control).mockRejectedValueOnce(new Error('pause failed'))
+    expect(await store.control('session', 'pause')).toBe(false)
+    await poll()
+    expect(useTeamPlanStore.getState().bySession.session?.error).toBe('pause failed')
+  })
+
   it.each(['local', 'LAN', 'public'])('respects Android plan controls on %s and preserves the last roster on failure', async device => {
     const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
     if (device === 'local') workspace.projectRoot = '/projects'

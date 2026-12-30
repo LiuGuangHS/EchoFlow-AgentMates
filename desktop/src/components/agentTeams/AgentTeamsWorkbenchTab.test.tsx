@@ -1,9 +1,10 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { ApiError } from '../../api/client'
 import { endConnection } from '../../api/connectionLifetime'
 import { teamsApi } from '../../api/teams'
 import * as phone from '../../lib/phoneWorkspace'
+import { createDefaultSessionState, useChatStore } from '../../stores/chatStore'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { useTabStore } from '../../stores/tabStore'
 import { useTeamStore } from '../../stores/teamStore'
@@ -65,14 +66,14 @@ function workbenchSnapshot(overrides: Partial<TeamWorkbenchSnapshot> = {}): Team
   }
 }
 
-function installTimeline(snapshot = workbenchSnapshot()) {
+function installTimeline(snapshot = workbenchSnapshot(), ...rest: TeamWorkbenchSnapshot[]) {
   useTeamStore.setState({
     workbenchesBySession: {
       'lead-session': {
         teamName: 't',
         loading: false,
         error: null,
-        snapshots: [snapshot],
+        snapshots: [snapshot, ...rest],
       },
     },
   })
@@ -90,6 +91,130 @@ describe('AgentTeamsWorkbenchTab', () => {
     cleanup()
     vi.restoreAllMocks()
     vi.unstubAllGlobals()
+  })
+
+  describe('native team requests', () => {
+    const leadId = 'lead-session'
+    const tool = { requestId: 'runtime:turn:tool', toolName: 'Read', input: {} }
+    const question = { requestId: 'runtime:turn:ask', toolName: 'AskUserQuestion', input: {} }
+    const unrelated = { ...tool, requestId: 'local-request' }
+
+    function nativeSnapshot() {
+      const frame = workbenchSnapshot()
+      frame.team.incarnationId = 'run'
+      frame.native = {
+        state: 'running',
+        pendingApprovalIds: [tool.requestId, question.requestId, tool.requestId, unrelated.requestId],
+      }
+      return frame
+    }
+
+    function open() {
+      const { sessions, respondToPermission } = useChatStore.getState()
+      const respond = vi.fn(() => true)
+      const session = {
+        ...createDefaultSessionState(), connectionState: 'connected' as const, connectionSnapshotReady: true,
+        pendingPermission: question,
+        pendingPermissions: { [tool.requestId]: tool, [question.requestId]: question, [unrelated.requestId]: unrelated },
+      }
+      useChatStore.setState({ sessions: { [leadId]: session }, respondToPermission: respond })
+      onTestFinished(() => useChatStore.setState({ sessions, respondToPermission }))
+      const tabs = useTabStore.getState()
+      tabs.openTab(leadId, 'Leader')
+      tabs.openTab('other', 'Other')
+      const tabId = tabs.openTeamWorkbenchTab(leadId)
+      const timeline = {
+        teamName: 't', source: 'live' as const, snapshots: [nativeSnapshot(), nativeSnapshot()], loading: false, error: null,
+      }
+      useTeamStore.setState({ workbenchesBySession: { [leadId]: timeline } })
+      const element = <AgentTeamsWorkbenchTab tabId={tabId} leadSessionId={leadId} />
+      const view = render(element)
+      return { session, timeline, respond, tabs, tabId, view, element }
+    }
+
+    it('counts unique actionable runtime tools and questions and returns to the leader without responding', () => {
+      const { respond } = open()
+      expect(screen.getByText('2 pending').getAttribute('role')).toBe('status')
+      act(() => useChatStore.getState().handleServerMessage(leadId, {
+        type: 'permission_resolved', requestId: tool.requestId, permissionType: 'tool', allowed: true,
+      }))
+      expect(screen.getByText('1 pending')).toBeTruthy()
+      fireEvent.click(screen.getByRole('button', { name: 'Back to session' }))
+      expect(useTabStore.getState().activeTabId).toBe(leadId)
+      expect(respond).not.toHaveBeenCalled()
+    })
+
+    it('ignores inaccessible sessions, duplicate sources, submissions and replaced requests', () => {
+      const { session, tabs } = open()
+      for (const change of [
+        { connectionState: 'disconnected' as const }, { connectionSnapshotReady: false },
+        { awaitingReconnectSync: true }, { pendingPermission: null, pendingPermissions: {} },
+        { pendingPermission: null, pendingPermissions: {
+          [tool.requestId]: { ...tool, sourceConflict: true }, [question.requestId]: { ...question, submitting: true },
+        } },
+        { pendingPermission: null, pendingPermissions: {
+          [tool.requestId]: { ...tool, requestId: 'different' }, [question.requestId]: { ...question, agentId: 'other' },
+        } },
+      ]) {
+        act(() => useChatStore.setState({ sessions: { other: session, [leadId]: { ...session, ...change } } }))
+        expect(screen.queryByText(/^\d+ pending$/)).toBeNull()
+      }
+      act(() => useChatStore.setState({ sessions: { [leadId]: { ...session, pendingPermissions: undefined } } }))
+      expect(screen.getByText('1 pending')).toBeTruthy()
+      act(() => tabs.closeTab(leadId))
+      expect(screen.queryByText('1 pending')).toBeNull()
+    })
+
+    it('scopes requests to the active team tab and its own leader when switching teams', () => {
+      const { session, timeline, tabs, tabId, view, element } = open()
+      const other = nativeSnapshot()
+      other.team = { ...other.team, name: 'second', leadSessionId: 'other', incarnationId: 'another-run' }
+      act(() => {
+        useChatStore.setState({ sessions: { [leadId]: session, other: { ...session, pendingPermissions: undefined } } })
+        useTeamStore.setState({ workbenchesBySession: {
+          [leadId]: timeline, other: { ...timeline, teamName: other.team.name, snapshots: [other] },
+        } })
+        tabs.openTeamWorkbenchTab('other')
+      })
+      expect(screen.queryByText(/^\d+ pending$/)).toBeNull()
+      const otherTab = useTabStore.getState().activeTabId!
+      view.rerender(<AgentTeamsWorkbenchTab tabId={otherTab} leadSessionId="other" />)
+      expect(screen.getByText('1 pending')).toBeTruthy()
+      act(() => tabs.setActiveTab(tabId))
+      view.rerender(element)
+      expect(screen.getByText('2 pending')).toBeTruthy()
+    })
+
+    it('withdraws the badge on replay, failed reads, missing identity, stale native status and device replacement', () => {
+      const { timeline, view, element, session } = open()
+      const store = useTeamStore.getState()
+      act(() => store.setWorkbenchHistoryIndex(leadId, 0))
+      expect(screen.queryByText('2 pending')).toBeNull()
+      act(() => store.setWorkbenchHistoryIndex(leadId, null))
+      expect(screen.getByText('2 pending')).toBeTruthy()
+      const frame = nativeSnapshot()
+      for (const change of [
+        { source: 'archive' as const }, { source: 'transcript' as const }, { loading: true }, { error: 'offline' },
+        { disconnected: true as const }, { teamName: 'other-team' },
+        { snapshots: [{ ...frame, deletedAt: frame.generatedAt }] },
+        { snapshots: [{ ...frame, team: { ...frame.team, leadSessionId: 'other' } }] },
+        { snapshots: [{ ...frame, team: { ...frame.team, incarnationId: undefined } }] },
+        { snapshots: [{ ...frame, native: { ...frame.native!, state: 'unknown' as const } }] },
+      ]) {
+        act(() => useTeamStore.setState({ workbenchesBySession: { [leadId]: { ...timeline, ...change } } }))
+        expect(screen.queryByText(/^\d+ pending$/)).toBeNull()
+      }
+      act(() => useTeamStore.setState({ workbenchesBySession: { [leadId]: timeline } }))
+      expect(screen.getByText('2 pending')).toBeTruthy()
+      view.unmount()
+      endConnection()
+      render(element)
+      expect(screen.queryByText('2 pending')).toBeNull()
+      act(() => useChatStore.setState({ sessions: { [leadId]: session } }))
+      expect(screen.queryByText('2 pending')).toBeNull()
+      act(() => useTeamStore.setState({ workbenchesBySession: { [leadId]: timeline } }))
+      expect(screen.getByText('2 pending')).toBeTruthy()
+    })
   })
 
   it('refreshes a cached Android workbench on opening and keeps its canvas and back action on failure', async () => {
@@ -263,6 +388,39 @@ describe('AgentTeamsWorkbenchTab', () => {
     tabs.returnFromTeamMember(memberTabId)
     render(<AgentTeamsWorkbenchTab tabId={teamTabId} leadSessionId="lead-session" />)
     expect(document.activeElement).not.toBe(screen.getByTestId('agent-teams-canvas-member-reviewer@t'))
+  })
+
+  it.each([
+    { lastCli: 'cli-a', replay: false, focused: true },
+    { lastCli: 'cli-b', replay: false, focused: false },
+    { lastCli: 'cli-b', replay: true, focused: true },
+  ])('matches return focus to the displayed execution after removal ($lastCli, replay=$replay)', ({
+    lastCli, replay, focused,
+  }) => {
+    const first = workbenchSnapshot({ tasks: [], messages: [] })
+    first.team.incarnationId = 'run-a'
+    first.team.members = [lead, { ...reviewer, sessionId: 'cli-a' }]
+    installTimeline(first)
+    const tabs = useTabStore.getState()
+    const teamTabId = tabs.openTeamWorkbenchTab('lead-session', 't')
+    const page = <AgentTeamsWorkbenchTab tabId={teamTabId} leadSessionId="lead-session" />
+    const view = render(page)
+    const member = () => screen.getByTestId('agent-teams-canvas-member-reviewer@t')
+    if (replay) fireEvent.click(screen.getByRole('button', { name: 'Review history' }))
+    fireEvent.click(member())
+    fireEvent.click(screen.getByRole('button', { name: 'View reviewer execution' }))
+    const memberTabId = useTabStore.getState().activeTabId!
+    expect(useTeamStore.getState().memberTeamBySession[memberTabId]?.members[1]?.sessionId).toBe('cli-a')
+    view.unmount()
+
+    installTimeline(first,
+      { ...first, version: 'v2', team: { ...first.team, members: [lead, { ...reviewer, sessionId: lastCli }] } },
+      { ...first, version: 'v3', team: { ...first.team, members: [lead] } },
+    )
+    tabs.returnFromTeamMember(memberTabId)
+    render(page)
+    expect(member().getAttribute('data-member-state')).toBe(replay ? 'working' : 'exited')
+    expect(document.activeElement === member()).toBe(focused)
   })
 
   it('does not restore focus from a closed tab to another one with the same ID', () => {

@@ -2,6 +2,7 @@ import { TaskEditorHost } from '@/components/tasks/TaskEditorHost'
 import { QuotaPanel } from '@/components/settings/QuotaPanel'
 import { useScheduledTasksSync } from '@/hooks/useScheduledTasksSync'
 import { useCallback, useEffect, useState } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import { installCompletionFeedback } from '@/lib/completionSound'
 import { useWorkbenchPreferences, watchWorkbenchPreferences } from '@/stores/workbenchPreferences'
 import { WindowControls, showWindowControls } from './WindowControls'
@@ -37,14 +38,19 @@ import { WorkspaceHeaderProvider } from './WorkspaceHeaderContext'
 import { WorkspaceHandoffInbox } from '@/components/workbench/WorkspaceHandoffInbox'
 import { StartupErrorView } from './StartupErrorView'
 import { useTabStore, SETTINGS_TAB_ID } from '../../stores/tabStore'
+import { isSessionTabId } from '../../stores/tabClose'
 import { useChatStore } from '../../stores/chatStore'
 import { useSessionStore } from '../../stores/sessionStore'
+import { useWorkspaceStore } from '../../stores/workspaceStore'
+import { useTrajectoryViewStore } from '../../stores/trajectoryViewStore'
 import { useTranslation } from '../../i18n'
 import { H5ConnectionView } from './H5ConnectionView'
 import { MobileShell } from '../mobile/MobileShell'
+import { useLiveSessionActivity } from '../mobile/useLiveSessionActivity'
+import { deriveMobileSessionStatus } from '../mobile/mobileSessionStatus'
 import { MobileWorkspaceBar } from '../mobile/MobileTopBar'
 import { usePhoneWorkspaceBack } from '../mobile/mobileNavigation'
-import { getPhoneWorkspace } from '../../lib/phoneWorkspace'
+import { getPhoneWorkspace, isPhoneWorkspaceMode } from '../../lib/phoneWorkspace'
 import { useMobileShellLayout } from '../mobile/mobileShellLayout'
 import { phoneAppCanAuthenticate, useMobileH5Handoff } from '../mobile/mobileH5Handoff'
 import { getAuthToken, getBaseUrl } from '../../api/client'
@@ -82,6 +88,16 @@ export function AppShell() {
   const shellLayout = useMobileShellLayout(desktopRuntime)
   const drawer = !!workspace && shellLayout === 'phone'
   const mobileBrowser = !workspace && shellLayout !== 'desktop'
+  // MobileSessionBrowser owns the browser poll. The embedded workspace shares
+  // one snapshot across the drawer, sidebar and tabs, leaving socket state in charge.
+  const live = useLiveSessionActivity(ready && !!workspace && isPhoneWorkspaceMode())
+  const liveActivity = useChatStore(useShallow(state => {
+    if (!live.size) return undefined
+    const reported = Object.fromEntries(Array.from(live.keys(), id => [id, state.sessions[id]]))
+    const { attentionIds, runningIds } = deriveMobileSessionStatus([], reported, live)
+    return new Map([...live].filter(([id, activity]) =>
+      activity === 'waiting' ? attentionIds.has(id) : runningIds.has(id)))
+  }))
   const tabs = useTabStore((s) => s.tabs)
   const activeTabId = useTabStore((s) => s.activeTabId)
   const sessions = useSessionStore((s) => s.sessions)
@@ -129,6 +145,8 @@ export function AppShell() {
       return
     }
     if (sessionStore.activeSessionId || activeTab?.type !== 'settings') return
+    // A phone draft owns its project even after its composer has unmounted.
+    if (workspace && useUIStore.getState().newSessionDraft) return
 
     const openSessionIds = new Set(
       tabs.filter((tab) => tab.type === 'session').map((tab) => tab.sessionId),
@@ -139,7 +157,7 @@ export function AppShell() {
     if (fallbackSession) {
       sessionStore.setActiveSession(fallbackSession.id)
     }
-  }, [activeSession, activeTab?.type, sessions, tabs])
+  }, [activeSession, activeTab?.type, sessions, tabs, workspace])
 
   useEffect(() => {
     let cancelled = false
@@ -201,16 +219,17 @@ export function AppShell() {
 
         setReady(true)
 
+        const owner = connectionSignal()
         void (async () => {
           await useTabStore.getState().restoreTabs()
-          if (cancelled) return
+          if (cancelled || owner.aborted) return
           const { activeTabId: activeId, tabs } = useTabStore.getState()
           const activeTab = tabs.find((tab) => tab.sessionId === activeId)
           if (activeId && activeTab?.type === 'session') {
             useChatStore.getState().connectToSession(activeId)
           }
         })().catch(() => {}).finally(() => {
-          if (!cancelled) setNativeNavigationReady(true)
+          if (!cancelled && (!workspace || !owner.aborted)) setNativeNavigationReady(true)
         })
       } catch (error) {
         if (!cancelled) {
@@ -243,18 +262,26 @@ export function AppShell() {
     if ((!host.isDesktop && !workspace) || !ready || !nativeNavigationReady) return
     let disposed = false
     let unlisten: (() => void) | undefined
+    const owner = connectionSignal()
+    const isCurrent = () => !disposed && (!workspace || (!owner.aborted && getPhoneWorkspace() === workspace))
     const releaseTarget = workspace?.onNativeTarget(target => {
+      if (!isCurrent() || (target.type === 'session' && !isSessionTabId(target.sessionId))) return
       if (drawer) closeDrawer()
       if (target.type === 'new') {
         useUIStore.getState().startNewSessionDraft(target.workDir)
         useSessionStore.getState().setActiveSession(null)
         useTabStore.getState().setActiveTab(null)
-      } else {
-        openDesktopNotificationTarget(target)
+        return
       }
+      // A native jump can target the active tab. Reveal its chat only on this event.
+      if (target.type === 'session') {
+        useWorkspaceStore.getState().setLayout(target.sessionId, 'hidden')
+        useTrajectoryViewStore.getState().setMode(target.sessionId, 'chat')
+      }
+      openDesktopNotificationTarget(target)
     })
     host.window.onNativeMenuNavigate((target) => {
-      if (disposed) return
+      if (!isCurrent()) return
       let destination: SettingsTab
       switch (target) {
         case 'about': destination = 'about'; break
@@ -268,13 +295,13 @@ export function AppShell() {
       useTabStore.getState().openTab(SETTINGS_TAB_ID, t('settings.title'), 'settings')
     })
       .then((fn) => {
-        if (disposed) fn()
+        if (!isCurrent()) fn()
         else {
           unlisten = fn
           workspace?.startup('ready')
         }
       })
-      .catch(() => { if (!disposed) workspace?.startup('failed') })
+      .catch(() => { if (isCurrent()) workspace?.startup('failed') })
     return () => {
       disposed = true
       releaseTarget?.()
@@ -353,6 +380,7 @@ export function AppShell() {
         className={right ? 'sidebar-shell order-last' : 'sidebar-shell'}
       >
         <Sidebar
+          liveActivity={liveActivity}
           onNavigate={drawer ? closeDrawer : undefined}
           desktopUiPreferencesRequest={desktopUiPreferencesRequest}
           onDesktopUiPreferencesConsumed={consumeDesktopUiPreferencesRequest}
@@ -386,11 +414,13 @@ export function AppShell() {
           {workspace && (
             <MobileWorkspaceBar
               workspace={workspace}
+              activeSessionId={activeTabId}
+              liveActivity={liveActivity}
               onShowSidebar={drawer ? () => useUIStore.getState().setSidebarOpen(true) : undefined}
               onSettings={() => useTabStore.getState().openTab(SETTINGS_TAB_ID, t('sidebar.settings'), 'settings')}
             />
           )}
-          {(!workspace || tabs.length > 0) && <TabBar />}
+          {(!workspace || tabs.length > 0) && <TabBar liveActivity={liveActivity} />}
           {desktopRuntime && nativeNavigationReady && !workspace && <WorkspaceHandoffInbox />}
           <ContentRouter />
         </WorkspaceHeaderProvider>

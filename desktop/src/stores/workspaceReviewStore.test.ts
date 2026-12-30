@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const reviewApi = vi.hoisted(() => ({
   getStatus: vi.fn(),
@@ -22,6 +22,7 @@ vi.mock('../api/review', () => ({ reviewApi }))
 vi.mock('../api/sessions', () => ({ sessionsApi }))
 
 import {
+  sameCheckpointFile,
   toGitReviewSource,
   useWorkspaceReviewStore,
   type WorkspaceReviewWriteOutcome,
@@ -35,6 +36,8 @@ import type {
 } from '../api/review'
 
 import type { WorkspaceReviewSource } from '../lib/workspace/types'
+import * as phoneWorkspace from '../lib/phoneWorkspace'
+import { ApiError } from '../api/client'
 import { useWorkspaceChatContextStore } from './workspaceChatContextStore'
 
 import { translate } from '../i18n'
@@ -125,6 +128,103 @@ beforeEach(() => {
   useWorkspaceReviewStore.setState({ byKey: {} })
   for (const mock of Object.values(reviewApi)) mock.mockReset()
   for (const mock of Object.values(sessionsApi)) mock.mockReset()
+})
+
+describe('paired Git review', () => {
+  beforeEach(() => { vi.stubEnv('MODE', 'phone-workspace') })
+  afterEach(() => {
+    vi.unstubAllEnvs()
+    vi.restoreAllMocks()
+  })
+
+  it('treats writable Git snapshots as read-only in the phone renderer', async () => {
+    reviewApi.getStatus.mockResolvedValue(status('one', { readOnly: false }))
+    await store().load(SESSION, UNSTAGED)
+    expect(entry().readOnly).toBe(true)
+    expect(refusalOf(await store().stage(SESSION, UNSTAGED, ['src/a.ts']))).toBe('read_only_source')
+    expect(refusalOf(await store().stageHunk(SESSION, UNSTAGED, 'patch'))).toBe('read_only_source')
+    expect(reviewApi.stage).not.toHaveBeenCalled()
+    expect(reviewApi.stageHunk).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    { path: 'src/b.ts' },
+    { oldPath: 'other.ts' },
+    { source: STAGED },
+    { snapshot: '' },
+    { diff: undefined },
+  ])('rejects an unrelated or incomplete paired patch and retries after refresh %o', async override => {
+    reviewApi.getStatus.mockResolvedValue(status('one'))
+    const path = 'src/a.ts'
+    const patch = diff(path, 'one')
+    reviewApi.getDiff.mockResolvedValueOnce({ ...patch, ...override }).mockResolvedValueOnce(patch)
+    await store().load(SESSION, UNSTAGED)
+    await store().loadDiff(SESSION, UNSTAGED, path)
+    expect(entry().diffsByPath[path]?.state).toBe('error')
+    expect(entry().diffsByPath[path]?.diff).toBeUndefined()
+    await store().load(SESSION, UNSTAGED, { force: true })
+    await store().loadDiff(SESSION, UNSTAGED, path)
+    expect(entry().diffsByPath[path]?.diff).toContain('+new')
+  })
+
+  it('rejects a different comparison returned as the paired status', async () => {
+    reviewApi.getStatus.mockResolvedValue(status('one', { source: { kind: 'branch', baseRef: 'other' } }))
+    await store().load(SESSION, BRANCH)
+    expect(entry(SESSION, BRANCH).status).toBeNull()
+    expect(entry(SESSION, BRANCH).error).toBeTruthy()
+  })
+
+  it('preserves local repository writes when a standalone project is mounted', async () => {
+    const local = new phoneWorkspace.PhoneWorkspace({ postMessage: vi.fn() })
+    local.projectRoot = '/fixture/local'
+    local.connected = true
+    vi.spyOn(phoneWorkspace, 'getPhoneWorkspace').mockReturnValue(local)
+    reviewApi.getStatus.mockResolvedValue(status('one'))
+    reviewApi.stage.mockResolvedValue(writeResult())
+    await store().load(SESSION, UNSTAGED)
+    expect(entry().readOnly).toBe(false)
+    expect((await store().stage(SESSION, UNSTAGED, ['src/a.ts'])).state).toBe('ok')
+    expect(reviewApi.stage).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps the last patch only on a transient refresh failure and clears it when access is withdrawn', async () => {
+    const path = 'src/a.ts'
+    reviewApi.getStatus.mockResolvedValueOnce(status('one'))
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce(status('one'))
+      .mockRejectedValueOnce(new ApiError(403, {}))
+    reviewApi.getDiff.mockResolvedValue(diff(path, 'one'))
+    await store().load(SESSION, UNSTAGED)
+    await store().loadDiff(SESSION, UNSTAGED, path)
+    await store().load(SESSION, UNSTAGED, { force: true })
+    expect(entry()).toMatchObject({ stale: true, refreshFailed: true, loading: false, readOnly: true })
+    expect(entry().diffsByPath[path]?.diff).toContain('+new')
+    await store().load(SESSION, UNSTAGED, { force: true })
+    expect(entry()).toMatchObject({ stale: false, refreshFailed: false })
+    expect(entry().diffsByPath[path]?.diff).toContain('+new')
+    await store().load(SESSION, UNSTAGED, { force: true })
+    expect(entry()).toMatchObject({ status: null, diffsByPath: {}, readOnly: true })
+    expect(entry().error).toBeTruthy()
+  })
+
+  it('drops cancelled patch responses and retires only the selected comparison', async () => {
+    const path = 'src/a.ts'
+    const pending = deferred<ReviewDiffResult>()
+    const abort = new AbortController()
+    reviewApi.getStatus.mockResolvedValueOnce(status('one')).mockResolvedValueOnce(status('two', { source: STAGED }))
+    reviewApi.getDiff.mockReturnValueOnce(pending.promise)
+    await store().load(SESSION, UNSTAGED)
+    await store().load(SESSION, STAGED)
+    const read = store().loadDiff(SESSION, UNSTAGED, path, undefined, abort.signal)
+    abort.abort()
+    pending.resolve(diff(path, 'one'))
+    await read
+    expect(entry().diffLoadingByPath[path]).toBe(false)
+    expect(entry().diffsByPath[path]).toBeUndefined()
+    store().clearGitReview(SESSION, UNSTAGED)
+    expect(entry().status).toBeNull()
+    expect(entry(SESSION, STAGED).status?.snapshot).toBe('two')
+  })
 })
 
 describe('source routing', () => {
@@ -833,6 +933,66 @@ describe('turn review labels', () => {
 })
 
 describe('frozen turn identity and stale generations', () => {
+  it('matches only a literal checkpoint path under the recorded root', () => {
+    expect(sameCheckpointFile('/repo/src/file.ts', 'src/file.ts', '/repo')).toBe(true)
+    expect(sameCheckpointFile('/repo-other/src/file.ts', 'src/file.ts', '/repo')).toBe(false)
+    expect(sameCheckpointFile('/Repo/src/file.ts', 'src/file.ts', '/repo')).toBe(false)
+    expect(sameCheckpointFile('C:\\Repo\\Src\\a%2Fb.ts', 'src/a%2Fb.ts', 'c:/repo/')).toBe(true)
+    expect(sameCheckpointFile('a%2Fb.ts', 'a/b.ts')).toBe(false)
+  })
+
+  it('keeps the previous record when a cancelled checkpoint refresh resolves late', async () => {
+    const original = workspaceStatus([{ path: 'src/a.ts' }])
+    sessionsApi.getTurnCheckpoints.mockResolvedValueOnce(original)
+    await store().load(SESSION, TURN)
+    const controller = new AbortController()
+    const pending = deferred<typeof original>()
+    sessionsApi.getTurnCheckpoints.mockReturnValueOnce(pending.promise)
+    const refresh = store().load(SESSION, TURN, { force: true, signal: controller.signal })
+    controller.abort()
+    pending.resolve(workspaceStatus([{ path: 'src/other.ts' }]))
+    await refresh
+    expect(entry(SESSION, TURN).status?.files.map(file => file.path)).toEqual(['src/a.ts'])
+    expect(entry(SESSION, TURN)).toMatchObject({ loading: false, error: null })
+    expect(sessionsApi.getTurnCheckpoints).toHaveBeenLastCalledWith(SESSION, { signal: controller.signal }, true)
+  })
+
+  it.each([
+    ['another file', { path: 'src/b.ts' }],
+    ['another root', { workDir: '/Repo' }],
+    ['another turn', { target: { targetUserMessageId: 't2', userMessageIndex: 0 } }],
+    ['a replaced index', { target: { targetUserMessageId: 't1', userMessageIndex: 2 } }],
+    ['a missing patch', { diff: undefined }],
+    ['an error with a payload', { state: 'error' }],
+  ] as const)('does not label %s as the selected frozen patch', async (_, override) => {
+    const path = 'src/a.ts'
+    sessionsApi.getTurnCheckpoints.mockResolvedValueOnce(workspaceStatus([{ path }]))
+    await store().load(SESSION, TURN)
+    sessionsApi.getTurnCheckpointDiff.mockResolvedValueOnce({
+      state: 'ok', path, diff: diff(path, '').diff, ...override,
+    })
+    await store().loadDiff(SESSION, TURN, path)
+    const review = entry(SESSION, TURN)
+    expect(review.diffsByPath[path]?.diff).toBeUndefined()
+    expect(review.diffsByPath[path]?.state).toBe('error')
+    expect(review.diffLoadingByPath[path]).toBe(false)
+    expect(review.status?.files[0]).toMatchObject({ additions: 0, deletions: 0 })
+  })
+
+  it('accepts absolute checkpoint replies under the recorded Windows root with literal path characters', async () => {
+    const path = 'src/a%2F.ts'
+    const checkpoint = workspaceStatus([{ path: 'D:\\Repo\\src\\a%2F.ts' }]).checkpoints[0]!
+    sessionsApi.getTurnCheckpoints.mockResolvedValueOnce({ checkpoints: [{ ...checkpoint, workDir: 'd:/repo/' }] })
+    await store().load(SESSION, TURN)
+    expect(entry(SESSION, TURN).status?.files[0]?.path).toBe(path)
+    sessionsApi.getTurnCheckpointDiff.mockResolvedValueOnce({
+      state: 'ok', path: 'd:\\repo\\src\\a%2F.ts', workDir: 'D:\\Repo', target: checkpoint.target, diff: diff(path, '').diff,
+    })
+    await store().loadDiff(SESSION, TURN, path)
+    expect(entry(SESSION, TURN).diffsByPath[path]?.diff).toContain('+new')
+    expect(entry(SESSION, TURN).status?.files[0]).toMatchObject({ additions: 1, deletions: 1 })
+  })
+
   it('keeps a partial frozen checkpoint visibly unavailable even when it contains a successful file', async () => {
     const checkpoint = workspaceStatus([{ path: 'src/a.ts' }]).checkpoints[0]!
     sessionsApi.getTurnCheckpoints.mockResolvedValue({ checkpoints: [{

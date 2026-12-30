@@ -50,9 +50,12 @@ type WorkspaceChatContextStore = {
     receipt: { queueId?: string; deliveryId?: string; unknown?: boolean },
   ) => void
   updateReviewNotes: (sessionId: string, update: (note: WorkspaceReviewNote) => WorkspaceReviewNote | undefined) => void
-  confirmReviewDelivery: (sessionId: string, deliveryId: string) => void
+  confirmReviewDelivery: (
+    sessionId: string, deliveryId: string,
+    receipt?: { messageUuid: string; startingBatch?: ReadonlySet<string> },
+  ) => void
   completeReviewTurn: (sessionId: string) => void
-  failReviewTurn: (sessionId: string) => void
+  failReviewTurn: (sessionId: string, unconsumed?: readonly { id: string }[]) => void
   refreshReviewNotes: (sessionId: string, source: WorkspaceReviewSource, entry: WorkspaceReviewEntry) => void
   resolveReviewNote: (sessionId: string, note: WorkspaceReviewNote) => void
   followUpReviewNote: (sessionId: string, note: WorkspaceReviewNote, question: string) => void
@@ -252,9 +255,9 @@ export const useWorkspaceChatContextStore = create<WorkspaceChatContextStore>((s
     return { reviewNotesBySession: { ...state.reviewNotesBySession, [sessionId]: next } }
   }),
 
-  confirmReviewDelivery: (sessionId, deliveryId) => get().updateReviewNotes(sessionId, note =>
+  confirmReviewDelivery: (sessionId, deliveryId, receipt) => get().updateReviewNotes(sessionId, note =>
     note.deliveryId === deliveryId && (note.status === 'sending' || note.status === 'unknown')
-      ? deliveredReviewNote(note)
+      ? deliveredReviewNote({ ...note, ...receipt })
       : note),
 
   completeReviewTurn: sessionId => get().updateReviewNotes(sessionId, note =>
@@ -262,11 +265,12 @@ export const useWorkspaceChatContextStore = create<WorkspaceChatContextStore>((s
       ? { ...note, status: note.location === null ? 'stale' : 'pending', updatedAt: Date.now(), previous: undefined }
       : note),
 
-  failReviewTurn: sessionId => get().updateReviewNotes(sessionId, note => {
+  failReviewTurn: (sessionId, unconsumed) => get().updateReviewNotes(sessionId, note => {
     if (note.turnOutcome || !['delivered', 'sending', 'unknown'].includes(note.status)) return note
+    if (unconsumed?.some(input => input.id === note.deliveryId)) return note
     return {
       ...note, status: note.status === 'delivered' ? 'failed' : 'unknown',
-      turnOutcome: 'failed', updatedAt: Date.now(),
+      startingBatch: undefined, turnOutcome: 'failed', updatedAt: Date.now(),
     }
   }),
 

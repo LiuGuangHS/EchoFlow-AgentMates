@@ -34,6 +34,18 @@ describe('tasksApi', () => {
     expect(JSON.parse(String(request?.body))).toEqual({ enabled: false, expectedRevision: 4 })
   })
 
+  it('omits host projections from an edit while preserving the revision and review reset', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ task: { id: 'task' } }))
+    const edit = {
+      name: 'Edited', revision: 4, reviewResetRunId: 'run', cronRunsOnce: true as const,
+      scheduleAnchorAt: 123, nextRunAt: 456, deferredReason: 'session_busy' as const,
+    }
+    await tasksApi.update('task', edit)
+    expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toEqual({
+      name: 'Edited', expectedRevision: 4, reviewResetRunId: 'run',
+    })
+  })
+
   it.each([4, undefined])('guards run and deletion using the observed revision %s', async revision => {
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json({ ok: true }))
     await tasksApi.runTask('task', revision)

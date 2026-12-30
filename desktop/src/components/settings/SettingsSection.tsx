@@ -1,6 +1,8 @@
 import type { ButtonHTMLAttributes, HTMLAttributes, ReactNode } from 'react'
 
+import { Badge } from '@/components/ui/Badge'
 import { Switch } from '@/components/ui/Switch'
+import { useTranslation } from '@/i18n'
 import { cx } from '@/lib/cx'
 
 /**
@@ -219,6 +221,18 @@ export type SettingsSwitchRowProps = {
   'data-testid'?: string
 }
 
+export function SettingsSwitchStatus({ title, description, checked }: Pick<SettingsSwitchRowProps, 'title' | 'description' | 'checked'>) {
+  const t = useTranslation()
+  return (
+    <SettingsRow title={title} description={description}>
+      <output tabIndex={-1} aria-label={title} className="flex flex-wrap items-center gap-2 text-sm">
+        <span>{t(checked ? 'settings.plugins.status.enabled' : 'settings.plugins.status.disabled')}</span>
+        <Badge size="sm">{t('settings.agents.readOnly')}</Badge>
+      </output>
+    </SettingsRow>
+  )
+}
+
 /**
  * A row whose control is a `Switch`. The switch is named by the title, so a
  * screen reader hears the same words a sighted user reads.
@@ -317,11 +331,11 @@ export function SettingsStat({ label, value, hint, className }: SettingsStatProp
   return (
     <div
       className={cx(
-        'grid min-w-0 gap-1 rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] px-4 py-3.5',
+        'flex min-w-0 flex-col gap-1 rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] px-2 py-3.5 sm:px-4',
         className,
       )}
     >
-      <div className="truncate text-xs text-[var(--color-text-tertiary)]">{label}</div>
+      <div className="flex-1 text-xs [overflow-wrap:anywhere] text-[var(--color-text-tertiary)]">{label}</div>
       <div className="text-[22px] font-semibold leading-tight tracking-[-0.02em] tabular-nums text-[var(--color-text-primary)]">
         {value}
       </div>

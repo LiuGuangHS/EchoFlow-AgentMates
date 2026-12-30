@@ -11,7 +11,12 @@ import {
   TriangleAlert,
   type LucideIcon,
 } from 'lucide-react'
-import { getPendingPermission, permissionSource, useChatStore, type PendingPermission } from '../../stores/chatStore'
+import { connectionSignal } from '../../api/connectionLifetime'
+import { getPhoneWorkspace } from '../../lib/phoneWorkspace'
+import {
+  getActionablePermission, getPendingPermission, getRuntimeApproval, permissionChoices, permissionSource,
+  useChatStore, type PendingPermission,
+} from '../../stores/chatStore'
 import { useTabStore } from '../../stores/tabStore'
 import { useSessionRuntimeStore } from '../../stores/sessionRuntimeStore'
 import { useSettingsStore } from '../../stores/settingsStore'
@@ -141,22 +146,36 @@ export function PermissionDialog({
     if (!pending || pending.toolName !== toolName) return undefined
     return requestInstanceId && requestInstanceId !== pending.requestInstanceId ? undefined : pending
   })
-  const approvalKey = JSON.stringify([targetSessionId, requestId, requestInstanceId ?? pendingPermission?.requestInstanceId])
-  const input = pendingPermission?.requestInstanceId ? pendingPermission.input : rowInput
-  const description = pendingPermission?.requestInstanceId ? pendingPermission.description : rowDescription
+  const offer = useChatStore(state => targetSessionId ? getRuntimeApproval(state.sessions[targetSessionId], requestId) : undefined)
+  const choices = pendingPermission && permissionChoices(pendingPermission, offer)
+  const approvalKey = JSON.stringify([
+    targetSessionId, requestId, requestInstanceId ?? pendingPermission?.requestInstanceId, offer?.runId, offer?.seq,
+  ])
+  const liveCard = pendingPermission && (pendingPermission.requestInstanceId || choices?.runtime) ? pendingPermission : undefined
+  const input = liveCard ? liveCard.input : rowInput
+  const description = liveCard ? liveCard.description : rowDescription
   const t = useTranslation()
   const isPending = Boolean(pendingPermission)
   const [showRaw, setShowRaw] = useState(false)
   const source = pendingPermission ?? { displayName, agentId, requestId }
-  const canDecide = () => !!targetSessionId && !!pendingPermission && !pendingPermission.submitting &&
-    getPendingPermission(useChatStore.getState().sessions[targetSessionId], requestId) === pendingPermission
+  const owner = connectionSignal()
+  const workspace = getPhoneWorkspace()
+  const disabled = useChatStore(state => !targetSessionId || !pendingPermission ||
+    getActionablePermission(state.sessions[targetSessionId], requestId) !== pendingPermission)
+  const canDecide = () => {
+    if (!targetSessionId || disabled || owner.aborted || workspace !== getPhoneWorkspace()) return false
+    if (workspace && (!workspace.connected || useTabStore.getState().activeTabId !== targetSessionId)) return false
+    const live = useChatStore.getState().sessions[targetSessionId]
+    return getActionablePermission(live, requestId) === pendingPermission && getRuntimeApproval(live, requestId) === offer
+  }
 
-  if (isExitPlanModeTool(toolName)) {
+  if (isExitPlanModeTool(toolName) && !choices?.runtime) {
     return (
       <ExitPlanModePermissionDialog
         key={approvalKey}
         actor={permissionSource(source)}
         canDecide={canDecide}
+        disabled={disabled}
         sessionId={targetSessionId}
         requestId={requestId}
         input={input}
@@ -179,7 +198,7 @@ export function PermissionDialog({
     return <PendingDecisionMarker title={title} />
   }
 
-  if (!pendingPermission) {
+  if (!pendingPermission || !choices) {
     return (
       <div role="group" aria-label={`${title}: ${permissionContext}`} className={RESOLVED_ROW}>
         <ToolIcon aria-hidden="true" size={14} strokeWidth={1.75} className="shrink-0 text-[var(--color-text-tertiary)]" />
@@ -257,37 +276,41 @@ export function PermissionDialog({
       </div>
 
       <div className={DECISION_ROW}>
-        <Button
-          variant="primary"
-          size="base"
-          aria-label={`${t('permission.allow')}: ${permissionContext}`}
-          disabled={pendingPermission.submitting}
-          onClick={() => targetSessionId && canDecide() && respondToPermission(targetSessionId, requestId, true)}
-        >
-          {t('permission.allow')}
-        </Button>
-        {pendingPermission.allowAlwaysLabel !== null && (
+        {choices.allow && (
+          <Button
+            variant="primary"
+            size="base"
+            aria-label={`${t('permission.allow')}: ${permissionContext}`}
+            disabled={disabled}
+            onClick={() => targetSessionId && canDecide() && respondToPermission(targetSessionId, requestId, true)}
+          >
+            {t('permission.allow')}
+          </Button>
+        )}
+        {choices.alwaysLabel !== null && (
           <Button
             variant="ghost"
             size="base"
             className="min-h-min max-w-full py-1.5 text-left [overflow-wrap:anywhere]"
-            aria-label={`${pendingPermission.allowAlwaysLabel ?? t('permission.allowForSession')}: ${permissionContext}`}
-            disabled={pendingPermission.submitting}
+            aria-label={`${choices.alwaysLabel ?? t('permission.allowForSession')}: ${permissionContext}`}
+            disabled={disabled}
             onClick={() => targetSessionId && canDecide() && respondToPermission(targetSessionId, requestId, true, { rule: 'always' })}
           >
-            {pendingPermission.allowAlwaysLabel ?? t('permission.allowForSession')}
+            {choices.alwaysLabel ?? t('permission.allowForSession')}
           </Button>
         )}
-        <Button
-          variant="secondary"
-          size="base"
-          className="ml-auto"
-          aria-label={`${t('permission.deny')}: ${permissionContext}`}
-          disabled={pendingPermission.submitting}
-          onClick={() => targetSessionId && canDecide() && respondToPermission(targetSessionId, requestId, false)}
-        >
-          {t('permission.deny')}
-        </Button>
+        {choices.deny && (
+          <Button
+            variant="secondary"
+            size="base"
+            className="ml-auto"
+            aria-label={`${t('permission.deny')}: ${permissionContext}`}
+            disabled={disabled}
+            onClick={() => targetSessionId && canDecide() && respondToPermission(targetSessionId, requestId, false)}
+          >
+            {t('permission.deny')}
+          </Button>
+        )}
       </div>
     </PendingApproval>
   )
@@ -296,6 +319,7 @@ export function PermissionDialog({
 function ExitPlanModePermissionDialog({
   actor,
   canDecide,
+  disabled,
   sessionId,
   requestId,
   input,
@@ -310,12 +334,12 @@ function ExitPlanModePermissionDialog({
   pendingPermission?: PendingPermission
   actor?: string
   canDecide: () => boolean
+  disabled: boolean
   markerWhenPending: boolean
 }) {
   const respondToPermission = useChatStore((s) => s.respondToPermission)
   const t = useTranslation()
   const isPending = Boolean(pendingPermission)
-  const submitting = pendingPermission?.submitting
   const title = [t('permission.planReadyTitle'), actor].filter(Boolean).join(' · ')
   const [feedback, setFeedback] = useState('')
   // null = execute on the planning model (unchanged); non-null = the staged
@@ -407,7 +431,7 @@ function ExitPlanModePermissionDialog({
         />
         <TextArea
           aria-label={t('permission.planFeedbackPlaceholder')}
-          disabled={submitting}
+          disabled={disabled}
           value={feedback}
           onChange={(event) => canDecide() && setFeedback(event.target.value)}
           placeholder={t('permission.planFeedbackPlaceholder')}
@@ -424,7 +448,7 @@ function ExitPlanModePermissionDialog({
           >
             <ModelSelector
               compact
-              disabled={submitting}
+              disabled={disabled}
               ariaLabel={t('permission.planExecutionModel')}
               runtimeSelection={executionRuntime ?? currentRuntime}
               onRuntimeSelectionChange={handleExecutionRuntimeChange}
@@ -442,7 +466,7 @@ function ExitPlanModePermissionDialog({
         <Button
           variant="primary"
           size="base"
-          disabled={submitting}
+          disabled={disabled}
           onClick={() => approve(permissionUpdates.length ? { permissionUpdates } : undefined)}
         >
           {t('permission.planApprove')}
@@ -450,7 +474,7 @@ function ExitPlanModePermissionDialog({
         <Button
           variant="ghost"
           size="base"
-          disabled={submitting}
+          disabled={disabled}
           onClick={() => approveWithMode('acceptEdits')}
         >
           {t('permission.planApproveAcceptEdits')}
@@ -460,7 +484,7 @@ function ExitPlanModePermissionDialog({
           size="base"
           icon={<TriangleAlert aria-hidden="true" size={14} strokeWidth={1.75} />}
           title={t('permMode.badge.risky')}
-          disabled={submitting}
+          disabled={disabled}
           onClick={() => approveWithMode('bypassPermissions')}
         >
           {t('permission.planApproveBypass')}
@@ -469,7 +493,7 @@ function ExitPlanModePermissionDialog({
           variant="secondary"
           size="base"
           className="ml-auto"
-          disabled={submitting}
+          disabled={disabled}
           onClick={() => sessionId && canDecide() && respondToPermission(sessionId, requestId, false, trimmedFeedback ? { denyMessage: trimmedFeedback } : undefined)}
         >
           {t('permission.planKeepPlanning')}

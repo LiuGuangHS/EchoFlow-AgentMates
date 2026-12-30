@@ -2,7 +2,7 @@
 
 import { create } from 'zustand'
 import { connectionSignal, subscribeConnection } from '../api/connectionLifetime'
-import { applyProviderModel, modelChoiceVersion, modelsApi, queueModelWrite } from '../api/models'
+import { applyProviderModel, modelChoiceVersion, ModelWriteConflictError, modelsApi, queueModelWrite } from '../api/models'
 import { providersApi } from '../api/providers'
 import { useChatStore } from './chatStore'
 import { useSessionRuntimeStore } from './sessionRuntimeStore'
@@ -38,6 +38,16 @@ export class ProviderCredentialsMissingError extends Error {
   }
 }
 
+/** The provider was saved. Only the subsequent read needs to be retried. */
+export class ProviderRefreshError extends Error {
+  constructor(reason: unknown) {
+    super(reason instanceof Error ? reason.message : String(reason))
+    this.name = 'ProviderRefreshError'
+  }
+}
+
+type ActivationRequest = { isCurrent: () => boolean; onAccepted: () => void }
+
 type ProviderStore = {
   providers: SavedProvider[]
   providerOrder: string[]
@@ -55,7 +65,7 @@ type ProviderStore = {
   updateProvider: (id: string, input: UpdateProviderInput) => Promise<SavedProvider>
   deleteProvider: (id: string) => Promise<void>
   reorderProviders: (orderedIds: string[]) => Promise<void>
-  activateProvider: (id: string) => Promise<void>
+  activateProvider: (id: string, request?: ActivationRequest) => Promise<void>
   activateOfficial: () => Promise<void>
   testProvider: (id: string, overrides?: { modelId?: string }) => Promise<ProviderTestResult>
   testConfig: (input: TestProviderConfigInput) => Promise<ProviderTestResult>
@@ -179,7 +189,7 @@ let providerListVersion = 0
 let defaultVersion = 0
 
 function clearProviderModels() {
-  useSettingsStore.setState({ availableModels: [], currentModel: null, activeProviderName: null })
+  useSettingsStore.setState({ availableModels: [], currentModel: null, activeProviderName: null, modelCatalogProviderId: undefined })
 }
 
 async function reloadAfterWrite(version: number, needsSavedModel: boolean) {
@@ -191,6 +201,16 @@ async function reloadAfterWrite(version: number, needsSavedModel: boolean) {
   if (needsSavedModel && version === defaultVersion && (error || isLoading) && !getPhoneWorkspace()) {
     await fetchProviders()
   }
+}
+
+/** Reconcile a rejected selection without writing the saved main again. */
+export async function reloadProviderDefaults() {
+  const owner = connectionSignal()
+  const choice = modelChoiceVersion()
+  await useProviderStore.getState().fetchProviders()
+  const { activeId, error, isLoading } = useProviderStore.getState()
+  if (owner.aborted || error || isLoading || choice !== modelChoiceVersion()) return
+  await refreshDefault(activeId, defaultVersion, choice)
 }
 
 async function refreshDefault(
@@ -206,21 +226,34 @@ async function refreshDefault(
 
   const [catalog, observed] = await Promise.all([phone ? null : modelsApi.list(), modelsApi.getCurrent()])
   if (!current() || (catalog && (catalog.provider?.id ?? null) !== activeId)) return
-  let model = observed.model
+  if (observed.providerId !== undefined && observed.providerId !== activeId) return
+  let selected = observed
   // Older hosts only changed the runtime env. Repair a mismatched default
   // once, after confirming the active card and the picker's generation.
   const canApply = () => current() && choice === modelChoiceVersion()
-  if (main && model.id !== main && canApply()) {
-    await applyProviderModel(main, canApply)
+  if (main && selected.model.id !== main && canApply()) {
+    if (phone) {
+      // Older paired hosts may ignore the provider in the PUT.
+      const latest = await modelsApi.list()
+      if (!canApply()) return
+      if (latest.provider?.id !== activeId) return reloadProviderDefaults()
+    }
+    try {
+      await applyProviderModel(main, canApply, activeId)
+    } catch (error) {
+      if (error instanceof ModelWriteConflictError && canApply()) await reloadProviderDefaults().catch(() => {})
+      throw error
+    }
     if (!current()) return
-    if (catalog && canApply()) model = (await modelsApi.getCurrent()).model
+    if (catalog && canApply()) selected = await modelsApi.getCurrent()
   }
-  if (!current()) return
+  if (!current() || (selected.providerId !== undefined && selected.providerId !== activeId)) return
   if (!catalog) return useSettingsStore.getState().fetchAll()
   useSettingsStore.setState({
     availableModels: catalog.models ?? [],
+    modelCatalogProviderId: activeId,
     activeProviderName: catalog.provider?.name ?? null,
-    ...(canApply() && { currentModel: model }),
+    ...(canApply() && { currentModel: selected.model }),
   })
 }
 
@@ -233,29 +266,40 @@ export async function saveProviderEdit(
 ): Promise<SavedProvider> {
   const owner = connectionSignal()
   const choice = modelChoiceVersion()
+  const editsCatalog = input.models !== undefined || input.model1mSupport !== undefined
   const { provider, version, mainChanged } = await queueModelWrite(async () => {
     // A concurrent list can observe the new mapping before the edit returns.
     const previous = useProviderStore.getState().providers.find(entry => entry.id === id)
-    if (saveSettings) {
+    if (saveSettings && !input.settingsChanges?.length) {
       await saveSettings()
       owner.throwIfAborted()
     }
-    const { provider } = await providersApi.update(id, input)
+    const { provider, modelSelectionCommitted } = await providersApi.update(id, input)
     owner.throwIfAborted()
-    const mainChanged = !!input.models && previous?.models.main !== provider.models.main
-    if (input.models && useProviderStore.getState().activeId === id) defaultVersion++
+    const mainChanged = modelSelectionCommitted !== true && !!input.models && previous?.models.main !== provider.models.main
+    if (editsCatalog && useProviderStore.getState().activeId === id) defaultVersion++
     return { provider, version: defaultVersion, mainChanged }
   })
   const get = useProviderStore.getState
   await reloadAfterWrite(version, mainChanged && get().activeId === id)
   const { activeId, providers, isLoading, error } = get()
-  if (owner.aborted || isLoading || error) return provider
+  if (owner.aborted || isLoading) return provider
+  if (error) throw new ProviderRefreshError(error)
   const saved = providers.find(entry => entry.id === id)
   if (!saved) return provider
-  if (activeId === id && input.models) {
-    await refreshDefault(activeId, version, choice, mainChanged ? saved.models.main.trim() : undefined)
+  if (activeId === id && editsCatalog) {
+    const main = mainChanged ? resolveConfiguredProviderModelId(provider) : undefined
+    const repair = main && main === resolveConfiguredProviderModelId(saved)
+    try {
+      await refreshDefault(activeId, version, choice, repair ? main : undefined)
+    } catch (reason) {
+      if (owner.aborted || reason instanceof ModelWriteConflictError) throw reason
+      throw new ProviderRefreshError(reason)
+    }
   }
-  if (!owner.aborted && get().providers.includes(saved)) refreshSessionsForProvider(saved, get().activeId)
+  const latest = get()
+  const current = latest.providers.find(entry => entry.id === id)
+  if (!owner.aborted && current && !latest.isLoading && !latest.error) refreshSessionsForProvider(current, latest.activeId)
   return provider
 }
 
@@ -317,8 +361,9 @@ export const useProviderStore = create<ProviderStore>((set, get) => ({
   },
 
   createProvider: async (input) => {
+    const owner = connectionSignal()
     const { provider } = await providersApi.create(input)
-    await get().fetchProviders()
+    if (!owner.aborted) await get().fetchProviders()
     return provider
   },
 
@@ -365,7 +410,8 @@ export const useProviderStore = create<ProviderStore>((set, get) => ({
     }
   },
 
-  activateProvider: async (id) => {
+  activateProvider: async (id, request) => {
+    if (request && !request.isCurrent()) throw new DOMException('Activation cancelled', 'AbortError')
     const owner = connectionSignal()
     const choice = modelChoiceVersion()
     const workspace = getPhoneWorkspace()
@@ -381,7 +427,7 @@ export const useProviderStore = create<ProviderStore>((set, get) => ({
       const claude = id === CLAUDE_OFFICIAL_PROVIDER_ID
       const activeId = claude ? null : id
       let dispatched: number | undefined
-      const version = await queueModelWrite(async () => {
+      const { version, committed } = await queueModelWrite(async () => {
         const saved = get().providers.find(provider => provider.id === id)
         if (workspace?.projectRoot) {
           if (official || !saved || !hasPhoneProviderKey(saved)) throw new ProviderCredentialsMissingError()
@@ -400,30 +446,34 @@ export const useProviderStore = create<ProviderStore>((set, get) => ({
           // A removal while queued must not fall through to legacy activation by ID.
           throw new Error('Provider or model unavailable')
         }
+        // The dialog may close while queued or while authorization is pending.
+        if (request && !request.isCurrent()) throw new DOMException('Activation cancelled', 'AbortError')
         // A lost response can still mean that the host switched. Retire older
         // defaults before dispatch, and reconcile by reading, never replaying.
         dispatched = ++defaultVersion
-        if (claude) await providersApi.activateOfficial()
-        else await providersApi.activate(id)
+        const receipt = claude ? await providersApi.activateOfficial() : await providersApi.activate(id)
         owner.throwIfAborted()
         // A background list may have already observed this switch. The
         // acknowledgement owns a fresh generation even in that case.
         providerListVersion++
         clearProviderModels()
         set({ activeId, hasLoadedProviders: true })
-        return ++defaultVersion
+        const version = ++defaultVersion
+        request?.onAccepted()
+        return { version, committed: receipt?.modelSelectionCommitted === true }
       }, 'activate').catch(async error => {
         if (dispatched === defaultVersion) await get().fetchProviders()
         throw error
       })
       if (owner.aborted || version !== defaultVersion) return
-      await reloadAfterWrite(version, !official)
+      await reloadAfterWrite(version, !official && !committed)
       if (owner.aborted || version !== defaultVersion) return
       const { providers, isLoading, error } = get()
       const saved = providers.find(entry => entry.id === id)
       if (!official && (isLoading || error || !saved)) return
       // Official activations already persist the configured mapping on the host.
-      await refreshDefault(activeId, version, choice, official ? undefined : saved?.models.main.trim())
+      const main = !official && !committed && saved ? resolveConfiguredProviderModelId(saved) : undefined
+      await refreshDefault(activeId, version, choice, main)
     } finally {
       if (restricted && !owner.aborted) set({ isActivating: false })
     }

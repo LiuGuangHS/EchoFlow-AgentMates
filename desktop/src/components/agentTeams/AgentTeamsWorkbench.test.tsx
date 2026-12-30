@@ -142,6 +142,109 @@ describe('AgentTeamsWorkbench', () => {
     expect(getWorkbenchForSessionMock).toHaveBeenCalledExactlyOnceWith('lead-session')
   })
 
+  it('shows member recovery guidance only while following the live frame', async () => {
+    const frame = workbench('v1', ['in_progress', 'pending', 'pending'])
+    Object.assign(frame.team.members[1]!, { status: 'error', activity: 'idle', lastError: 'Prompt is too long' })
+    installTimeline(frame)
+    render(<AgentTeamsWorkbench sessionId="lead-session" />)
+    fireEvent.click(screen.getByTestId('agent-teams-canvas-member-builder@visual-team'))
+    const hint = () => screen.queryByTestId('agent-teams-member-recovery-hint')
+    expect(hint()?.textContent).toContain('/compact')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Review history' }))
+    expect(screen.getByTestId('agent-teams-member-last-error').textContent).toBe('Prompt is too long')
+    expect(hint()).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Back to live' }))
+    expect(hint()?.textContent).toContain('/compact')
+
+    getWorkbenchMock.mockRejectedValueOnce(new Error('offline'))
+    await act(async () => useTeamStore.getState().fetchWorkbench(frame.team.name))
+    expect(screen.getByRole('alert')).toBeTruthy()
+    expect(hint()).toBeNull()
+    getWorkbenchForSessionMock.mockResolvedValueOnce({
+      sessionId: 'lead-session', teamName: frame.team.name, source: 'live', snapshots: [frame],
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    await waitFor(() => expect(hint()?.textContent).toContain('/compact'))
+  })
+
+  it.each(['live', 'history'])('keeps the %s member reader through a failed refresh and retry', async mode => {
+    const first = workbench('v1', ['in_progress', 'pending', 'pending'])
+    const latest = workbench('v2', ['completed', 'in_progress', 'pending'])
+    for (const frame of [first, latest]) {
+      Object.assign(frame.team.members[1]!, { status: 'error', activity: 'idle', lastError: 'Prompt is too long' })
+      frame.messages = Array.from({ length: REVEAL_PAGE_SIZE + 1 }, (_, index) => ({
+        ...frame.messages[0]!, id: String(index), text: `Note ${index}`,
+      }))
+    }
+    installTimeline(first, latest)
+    render(<AgentTeamsWorkbench sessionId="lead-session" />)
+    if (mode === 'history') {
+      fireEvent.click(screen.getByRole('button', { name: 'Review history' }))
+      fireEvent.keyDown(screen.getByRole('slider'), { key: 'ArrowLeft' })
+    }
+    fireEvent.click(screen.getByTestId('agent-teams-canvas-member-builder@visual-team'))
+    fireEvent.click(screen.getByRole('button', { name: /Show earlier messages/ }))
+    const list = () => screen.getByTestId('agent-teams-member-messages').closest<HTMLElement>('[tabindex="0"]')!
+    const reader = list()
+    reader.focus()
+    reader.scrollTop = 706
+    fireEvent.scroll(reader)
+    const reading = () => ({
+      top: list().scrollTop,
+      focused: document.activeElement === reader,
+      secondPage: Boolean(screen.queryByTestId('agent-teams-member-message-0')),
+      task: screen.getByTestId('agent-teams-canvas-task-1').getAttribute('data-state'),
+    })
+    const before = reading()
+    expect(before).toEqual({
+      top: 706, focused: true, secondPage: true, task: mode === 'live' ? 'completed' : 'running',
+    })
+    const hint = () => screen.queryByTestId('agent-teams-member-recovery-hint')
+    expect(Boolean(hint())).toBe(mode === 'live')
+
+    getWorkbenchMock.mockRejectedValueOnce(new Error('offline'))
+    await act(async () => useTeamStore.getState().fetchWorkbench(first.team.name))
+    expect(screen.getByRole('alert').textContent).toContain('Refresh failed')
+    expect(screen.queryByText('LIVE')).toBeNull()
+    expect(hint()).toBeNull()
+    expect.soft(reading()).toEqual(before)
+
+    getWorkbenchForSessionMock.mockResolvedValueOnce({
+      sessionId: 'lead-session', teamName: first.team.name, source: 'live', snapshots: [first, latest],
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    await waitFor(() => expect(screen.queryByRole('alert')).toBeNull())
+    expect(Boolean(screen.queryByText('LIVE'))).toBe(mode === 'live')
+    expect(Boolean(hint())).toBe(mode === 'live')
+    expect(reading()).toEqual(before)
+  })
+
+  it('retains a closed member bookmark through a refresh failure without reviving a removed member', async () => {
+    const first = workbench('v1', ['in_progress', 'pending', 'pending'])
+    Object.assign(first.team.members[1]!, { status: 'error', activity: 'idle', lastError: 'Prompt is too long' })
+    installTimeline(first)
+    render(<AgentTeamsWorkbench sessionId="lead-session" />)
+    const open = () => fireEvent.click(screen.getByTestId('agent-teams-canvas-member-builder@visual-team'))
+    const list = () => screen.getByTestId('agent-teams-member-messages').closest<HTMLElement>('[tabindex="0"]')!
+    open()
+    list().scrollTop = 120
+    fireEvent.scroll(list())
+    fireEvent.keyDown(list(), { key: 'Escape' })
+    const next = workbench('v2', ['completed', 'in_progress', 'pending'])
+    next.messages = first.messages
+    next.team.members.splice(1, 1)
+    getWorkbenchMock.mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce(next)
+    await act(async () => useTeamStore.getState().fetchWorkbench(first.team.name))
+    expect(screen.getByRole('alert')).toBeTruthy()
+    await act(async () => useTeamStore.getState().fetchWorkbench(first.team.name))
+    expect(screen.queryByRole('alert')).toBeNull()
+    open()
+    expect(screen.queryByTestId('agent-teams-member-recovery-hint')).toBeNull()
+    expect(screen.getByTestId('agent-teams-member-last-error').textContent).toBe('Prompt is too long')
+    expect(list().scrollTop).toBe(120)
+  })
+
   it.each([
     ['archive', 'Last saved view'],
     ['transcript', 'Reconstructed from conversation'],
@@ -598,6 +701,39 @@ describe('AgentTeamsWorkbench', () => {
     expect(screen.getByTestId('agent-teams-task-detail').getAttribute('data-task-id')).toBe('2')
   })
 
+  it('keeps handoff links after the owner leaves and a teammate starts another task', () => {
+    const completed = workbench('v1', ['completed', 'pending', 'pending'])
+    completed.tasks = [completed.tasks[0]!]
+    completed.team.members[1]!.sessionId = 'builder-1'
+    completed.messages = [{
+      id: 'assigned', taskId: '1', from: 'team-lead', to: 'builder', recipients: ['builder'],
+      kind: 'system', protocolType: 'task_assignment', text: 'Task 1', timestamp: '2026-08-08T00:00:00.000Z',
+    }, {
+      id: 'reported', taskId: '1', from: 'builder', to: 'team-lead', recipients: ['team-lead'],
+      kind: 'direct', text: 'Build verified', timestamp: completed.generatedAt,
+    }]
+    const departed = {
+      ...completed, version: 'v2', generatedAt: '2026-08-08T00:00:02.000Z',
+      team: { ...completed.team, members: completed.team.members.filter(member => member.name !== 'builder') },
+    }
+    installTimeline(completed, departed, {
+      ...departed, version: 'v3', generatedAt: '2026-08-08T00:00:03.000Z',
+      tasks: [...departed.tasks, task('2', 'in_progress', ['1'], 'reviewer')],
+    })
+    render(<AgentTeamsWorkbench sessionId="lead-session" />)
+
+    fireEvent.click(screen.getByTestId('agent-teams-canvas-task-1'))
+    const detail = within(screen.getByTestId('agent-teams-task-detail'))
+    expect(detail.getByText('builder')).toBeTruthy()
+    expect(detail.queryAllByRole('button', { name: /^Go to (assignment|report)$/ })).toHaveLength(2)
+    fireEvent.click(detail.getByRole('button', { name: 'Go to report' }))
+    expect(document.activeElement).toBe(screen.getByTestId('agent-teams-member-message-reported'))
+    const inspector = within(screen.getByTestId('agent-teams-member-inspector'))
+    fireEvent.click(inspector.getByRole('button', { name: 'Handoff summary for task #1' }))
+    fireEvent.click(inspector.getByRole('button', { name: 'Go to assignment' }))
+    expect(document.activeElement).toBe(screen.getByTestId('agent-teams-member-message-assigned'))
+  })
+
   it.each([390, 1100])('navigates from a handoff to the downstream task and back to the owner report at %ipx', width => {
     const measured = vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockReturnValue(width)
     onTestFinished(() => measured.mockRestore())
@@ -737,6 +873,83 @@ describe('AgentTeamsWorkbench', () => {
     expect(screen.getByTestId('agent-teams-filter-peer').closest('button')?.getAttribute('aria-checked')).toBe('true')
     const feed = screen.getByTestId('agent-teams-communication')
     expect(within(feed).getByText('Note 0').closest('.overflow-y-auto')?.scrollTop).toBe(706)
+  })
+
+  it('restores the second member page after closing to reach another member on a narrow workbench', () => {
+    const measured = vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockReturnValue(390)
+    onTestFinished(() => measured.mockRestore())
+    const frame = workbench('v1', ['in_progress', 'pending', 'pending'])
+    const message = frame.messages[0]!
+    frame.messages = Array.from({ length: REVEAL_PAGE_SIZE + 1 }, (_, i) => ({
+      ...message, id: String(i), text: `Note ${i}`,
+    }))
+    installTimeline(frame)
+    render(<AgentTeamsWorkbench sessionId="lead-session" />)
+    const canvas = screen.getByTestId('agent-teams-canvas-viewport')
+    canvas.scrollLeft = 115
+    fireEvent.scroll(canvas)
+    const builder = screen.getByTestId('agent-teams-canvas-member-builder@visual-team')
+    const list = () => screen.getByTestId('agent-teams-member-messages').closest<HTMLElement>('.overflow-y-auto')!
+    const close = () => fireEvent.click(screen.getByRole('button', { name: 'Close communication panel' }))
+    fireEvent.click(builder)
+    fireEvent.click(screen.getByRole('button', { name: /Show earlier messages/ }))
+    list().scrollTop = 706
+    fireEvent.scroll(list())
+    close()
+    expect(document.activeElement).toBe(builder)
+    expect(getConversationFindController()).toBeNull()
+    fireEvent.click(screen.getByTestId('agent-teams-canvas-member-reviewer@visual-team'))
+    expect(list().scrollTop).toBe(0)
+    expect(screen.queryByTestId('agent-teams-member-message-0')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Back to communication' }))
+    close()
+    fireEvent.click(builder)
+    expect(list().scrollTop).toBe(706)
+    expect(screen.getByTestId('agent-teams-member-message-0')).toBeTruthy()
+    expect(screen.getByTestId('agent-teams-canvas-viewport')).toBe(canvas)
+    expect(canvas.scrollLeft).toBe(115)
+  })
+
+  it('drops member bookmarks on a new execution, a mode or run change, and leaving the workbench', () => {
+    const frame = workbench('v1', ['in_progress', 'pending', 'pending'])
+    frame.team.incarnationId = 'first-run'
+    installTimeline(frame)
+    const view = { openedAt: 1 }
+    const page = <AgentTeamsWorkbench sessionId="lead-session" tabView={view} />
+    const { rerender } = render(page)
+    const list = () => screen.getByTestId('agent-teams-member-messages').closest<HTMLElement>('.overflow-y-auto')!
+    const open = () => fireEvent.click(screen.getByTestId('agent-teams-canvas-member-builder@visual-team'))
+    const remember = () => {
+      list().scrollTop = 250
+      fireEvent.scroll(list())
+      fireEvent.keyDown(list(), { key: 'Escape' })
+    }
+    open()
+    remember()
+    open()
+    expect(list().scrollTop).toBe(250)
+    remember()
+    const replacement = {
+      ...frame.team,
+      members: frame.team.members.map(member => ({ ...member, sessionId: `new-${member.agentId}` })),
+    }
+    installTimeline({ ...frame, team: replacement })
+    open()
+    expect(list().scrollTop).toBe(0)
+    remember()
+    fireEvent.click(screen.getByRole('button', { name: 'Review history' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Back to live' }))
+    open()
+    expect(list().scrollTop).toBe(0)
+    remember()
+    installTimeline({ ...frame, team: { ...replacement, incarnationId: 'second-run' } })
+    open()
+    expect(list().scrollTop).toBe(0)
+    remember()
+    rerender(<></>)
+    rerender(page)
+    open()
+    expect(list().scrollTop).toBe(0)
   })
 
   it('keeps an expanded report after closing communication to visit a member on narrow screens', () => {

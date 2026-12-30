@@ -39,7 +39,9 @@ import { openPhoneWorkspaceFiles } from '../../lib/systemFileOpen'
 import { PhoneHandoff } from '@/components/workbench/PhoneHandoff'
 import { hasRunningBackgroundTasks } from '../../lib/backgroundTasks'
 import { useTeamRunningSessionIds } from '../../hooks/useTeamRunningSessionIds'
-import { collectAttentionIds, nextAttentionSessionId } from '../../lib/sessionAttention'
+import { nextAttentionSessionId, sessionNeedsAttention, useTeamReviewIds } from '../../lib/sessionAttention'
+import type { LiveActivityMap } from '../mobile/useLiveSessionActivity'
+import { usePhoneMenuBack } from '../mobile/mobileNavigation'
 import { SessionAttentionMark } from './SessionAttentionMark'
 import { TabAttentionJump } from './TabAttentionJump'
 import { WindowControls, showWindowControls } from './WindowControls'
@@ -130,7 +132,7 @@ type TabMenu = {
   y: number
 }
 
-export function TabBar() {
+export function TabBar({ liveActivity }: { liveActivity?: LiveActivityMap }) {
   const workspace = getPhoneWorkspace()
   const touch = isTouchH5Document()
   const right = useWorkbenchPreferences(state => state.sidebarPosition === 'right')
@@ -147,6 +149,7 @@ export function TabBar() {
   )
   const activeChatSessionIds = useChatStore(useShallow((s) =>
     sessionTabIds.filter((sessionId) => {
+      if (liveActivity?.get(sessionId) === 'running') return true
       const sessionState = s.sessions[sessionId]
       return !!sessionState &&
         (sessionState.chatState !== 'idle' || hasRunningBackgroundTasks(sessionState.backgroundAgentTasks))
@@ -154,11 +157,14 @@ export function TabBar() {
   ))
   // A lead whose own turn is idle while its teammates still work (#1524).
   const teamRunningSessionIds = useTeamRunningSessionIds(sessionTabIds)
+  const teamReviewIds = useTeamReviewIds()
   // Tabs that are stopped on a decision only the user can make. Read from the
   // outstanding requests rather than from `chatState` (see
   // `sessionNeedsAttention`), and `useShallow` for the same reason as above: a
   // fresh array from every store update would loop the subscription.
-  const attentionList = useChatStore(useShallow((s) => collectAttentionIds(s.sessions, sessionTabIds)))
+  const attentionList = useChatStore(useShallow((s) => sessionTabIds.filter((id) =>
+    liveActivity?.get(id) === 'waiting' || sessionNeedsAttention(s.sessions[id]) || teamReviewIds.has(id),
+  )))
   const attentionSet = useMemo(() => new Set(attentionList), [attentionList])
   // The waiting tabs other than the one on screen: the places a jump can take
   // you, and so the number on the button that offers it.
@@ -289,6 +295,7 @@ export function TabBar() {
     idleRequest.current = null
   }, [])
   const contextIndex = contextMenu ? tabs.findIndex(tab => tab.sessionId === contextMenu.sessionId) : -1
+  const phoneMenu = usePhoneMenuBack(contextIndex >= 0)
   const liveMenuRef = useRef<TabMenu | null>(null)
   const [pendingCloseRequest, setPendingCloseRequest] = useState<PendingCloseRequest | null>(null)
   const [dragOverIndex, setDragOverIndex] = useState<number | null>(null)
@@ -737,7 +744,7 @@ export function TabBar() {
     </>
   ) : null
 
-  const scrollButtonClass = `relative flex h-[52px] ${touch ? 'w-11' : 'w-7'} flex-shrink-0 items-center justify-center text-[var(--color-text-tertiary)] transition-colors hover:bg-[var(--color-sidebar-item-hover)] hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)]`
+  const scrollButtonClass = `session-tabs-scroll relative flex h-[52px] ${touch ? 'w-11' : 'w-7'} flex-shrink-0 items-center justify-center text-[var(--color-text-tertiary)] transition-colors hover:bg-[var(--color-sidebar-item-hover)] hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)]`
   const rightScrollControl = canScrollRight && (
         <button type="button" onClick={() => scroll('right')} aria-label={t('tabs.scrollRight')} aria-describedby={attentionOffscreen.right ? `${attentionHintId}-right` : undefined} title={attentionOffscreen.right ? t('sidebar.sessionNeedsAttention') : undefined} className={scrollButtonClass}>
           <ChevronRight size={16} strokeWidth={1.75} aria-hidden="true" />
@@ -765,7 +772,7 @@ export function TabBar() {
         No `border-b`: the selected tab's bottom edge has to run straight into
         the content below it, and a rule across the whole strip cuts through it.
       */
-      className="flex min-h-[52px] items-stretch bg-[var(--color-surface-sidebar)] select-none"
+      className="session-tabs flex min-h-[52px] items-stretch bg-[var(--color-surface-sidebar)] select-none"
       style={right ? {
         paddingLeft: isDesktopRuntime && /Mac/.test(navigator.platform) ? 80 : undefined,
         paddingRight: showWindowControls && !sidebarOpen ? 'calc(138px - var(--sidebar-rail-width))' : undefined,
@@ -968,6 +975,7 @@ export function TabBar() {
         <div
           ref={contextMenuRef}
           role="menu"
+          data-phone-menu={phoneMenu}
           aria-label={t('workspace.tabMenu')}
           onKeyDown={handleMenuKeyDown}
           className="z-[var(--z-dropdown)] min-w-[min(180px,calc(100vw-16px))] max-w-[calc(100vw-16px)] overflow-y-auto overscroll-contain rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] p-1 shadow-[var(--shadow-dropdown)]"

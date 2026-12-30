@@ -205,6 +205,27 @@ describe('preview agent picker flow', () => {
     expect(selection.payload?.change).toMatchObject({ text: { from: 'Old', to: 'New' } })
   })
 
+  it('allows the workspace to undo a refused direct edit and retire an accepted one', () => {
+    const target = document.getElementById('t')!
+    const submit = (text: string) => {
+      sendFromHost({ type: 'enter-picker', persistent: true })
+      pick(target)
+      const confirm = bubbleButton('confirm')
+      const input = (confirm.getRootNode() as ShadowRoot).querySelector<HTMLInputElement>('[data-field="text"]')!
+      input.value = text
+      input.dispatchEvent(new Event('input'))
+      confirm.click()
+      return posted.filter(event => event.type === 'selection').at(-1)!.payload!.draftItemId!
+    }
+    const refused = submit('Not sent')
+    sendFromHost({ type: 'undo-selection', itemId: refused })
+    expect(target.textContent).toBe('Old')
+    const accepted = submit('Sent')
+    sendFromHost({ type: 'commit-selection-draft', itemIds: [accepted] })
+    sendFromHost('clear-selection-draft')
+    expect(target.textContent).toBe('Sent')
+  })
+
   it('cancel 发 picker-exited 解除宿主授权，且不发 selection', () => {
     sendFromHost('enter-picker')
     pick(document.getElementById('t')!)
@@ -247,6 +268,27 @@ describe('preview agent picker flow', () => {
 
     sendFromHost({ type: 'undo-selection', itemId: selection.payload!.draftItemId! })
     expect(target.textContent).toBe('Old')
+  })
+
+  it('only commits the addressed selections when another capture arrives before the reply', () => {
+    const target = document.getElementById('t')!
+    function annotate(text: string) {
+      sendFromHost({ type: 'enter-picker', mode: 'batch' })
+      pick(target)
+      const root = bubbleButton('queue').getRootNode() as ShadowRoot
+      const input = root.querySelector<HTMLInputElement>('[data-field="text"]')!
+      input.value = text
+      input.dispatchEvent(new Event('input'))
+      bubbleButton('queue').click()
+      return posted.filter(m => m.type === 'selection').at(-1)!.payload!.draftItemId!
+    }
+    const first = annotate('Accepted')
+    const next = annotate('New draft')
+    sendFromHost({ type: 'commit-selection-draft', itemIds: [first] })
+    sendFromHost({ type: 'undo-selection', itemId: next })
+    expect(target.textContent).toBe('Accepted')
+    sendFromHost({ type: 'undo-selection', itemId: first })
+    expect(target.textContent).toBe('Accepted')
   })
 })
 

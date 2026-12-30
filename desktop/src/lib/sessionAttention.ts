@@ -1,6 +1,21 @@
+import { useShallow } from 'zustand/react/shallow'
 import { listPendingPermissions, type PerSessionState } from '../stores/chatStore'
+import { useSessionStore } from '../stores/sessionStore'
+import { useTeamPlanStore } from '../stores/teamPlanStore'
+import { getPhoneWorkspace } from './phoneWorkspace'
 
-type AttentionSource = Pick<PerSessionState, 'pendingPermission' | 'pendingPermissions'>
+type AttentionSource = Pick<PerSessionState, 'pendingPermission' | 'pendingPermissions'> &
+  Partial<Pick<PerSessionState, 'pendingComputerUsePermission' | 'pendingComputerUsePermissions'>>
+
+/** Older paired computers can still have a pending request during global setup. */
+export function pairedComputerUseRequests(session: AttentionSource | undefined) {
+  const workspace = getPhoneWorkspace()
+  if (!session || !workspace?.connected || workspace.projectRoot !== undefined) return []
+  const requests = Object.values(session.pendingComputerUsePermissions ?? {})
+  const mirror = session.pendingComputerUsePermission
+  if (mirror && !session.pendingComputerUsePermissions?.[mirror.requestId]) requests.push(mirror)
+  return requests
+}
 
 /**
  * Whether a session is parked on a decision only the user can make: a tool
@@ -11,15 +26,28 @@ type AttentionSource = Pick<PerSessionState, 'pendingPermission' | 'pendingPermi
  *
  * It reads the records, not `chatState`. `status(tool_executing)`,
  * `session_state(running)` and `content_start` overwrite `chatState` while the
- * request is still open, which switched a state-based marker off under a card
- * that was still waiting. Computer Use records are left out on purpose: nothing
- * renders them, so counting them would light a marker with no card to answer.
- *
- * This is the one place that decides. The tab strip, both sidebar views and the
- * mobile header all call it; a surface that grows its own rule will drift.
+ * request is still open. The paired workspace also exposes outstanding legacy
+ * Computer Use requests in the session decision dock.
  */
 export function sessionNeedsAttention(session: AttentionSource | undefined): boolean {
-  return listPendingPermissions(session).length > 0
+  return listPendingPermissions(session).length > 0 || pairedComputerUseRequests(session).length > 0
+}
+
+/** Team reviews can outlive the lead's turn. A resolved card supersedes a late
+ * sidebar response only within the same plan and incarnation. */
+export function useTeamReviewIds(): ReadonlySet<string> {
+  const reviews = useSessionStore(state => state.teamReviews)
+  return useTeamPlanStore(useShallow(({ bySession }) => {
+    const ids = new Set<string>()
+    for (const review of reviews ?? []) {
+      const plan = bySession[review.sessionId]?.plan
+      if (plan && plan.sessionId === review.sessionId &&
+          plan.planId === review.planId && plan.incarnationId === review.incarnationId &&
+          plan.revision >= review.revision && plan.state !== 'review_pending') continue
+      ids.add(review.sessionId)
+    }
+    return ids
+  }))
 }
 
 /** The ids among `ids` (every session by default) that are waiting on the user. */

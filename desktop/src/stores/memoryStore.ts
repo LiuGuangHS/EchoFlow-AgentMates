@@ -43,7 +43,7 @@ function fileError(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-let projectsRequest = 0
+let projectsRequest: { cwd: string | null } | undefined
 let filesRequest = 0
 let fileRequest = 0
 let saveRequest = 0
@@ -81,7 +81,7 @@ type MemoryStore = {
   error: string | null
   lastSavedAt: string | null
 
-  fetchProjects: (cwd?: string, options?: { followCurrent?: boolean }) => Promise<void>
+  fetchProjects: (cwd?: string, options?: { followCurrent?: boolean }) => Promise<boolean>
   selectProject: (projectId: string) => void
   fetchFiles: (projectId: string) => Promise<void>
   openFile: (projectId: string, path: string) => Promise<boolean>
@@ -106,19 +106,26 @@ export const useMemoryStore = create<MemoryStore>((set, get) => ({
   lastSavedAt: null,
 
   fetchProjects: async (cwd, { followCurrent = false } = {}) => {
-    const request = ++projectsRequest
     const initial = get()
     const context = cwd ?? null
-    const changing = initial.projectCwd !== undefined && initial.projectCwd !== context &&
+    // The last lookup follows the workspace even while projectCwd stays
+    // attached to a draft or a pending save in another project.
+    const previousCwd = projectsRequest ? projectsRequest.cwd : initial.projectCwd
+    const request = { cwd: context }
+    projectsRequest = request
+    const detach = initial.projectCwd !== undefined && initial.projectCwd !== context &&
       !hasDraft(initial) && !initial.isSaving
+    const retireRead = !detach && previousCwd !== undefined && previousCwd !== context
+    if (retireRead) fileRequest += 1
     set({
       isLoadingProjects: true,
       error: null,
-      ...(changing && { ...resetSelection(null), projects: [], projectCwd: context }),
+      ...(retireRead && { isLoadingFile: false }),
+      ...(detach && { ...resetSelection(null), projects: [], projectCwd: context }),
     })
     try {
       const { projects } = await memoryApi.listProjects(cwd)
-      if (request !== projectsRequest) return
+      if (request !== projectsRequest) return false
       const selectableProjects = projects.filter(canSelectMemoryProject)
       const current = selectableProjects.find(canOpenAutomatically)
       const state = get()
@@ -134,7 +141,7 @@ export const useMemoryStore = create<MemoryStore>((set, get) => ({
           projects: retained ? [retained, ...projects] : projects,
           isLoadingProjects: false,
         })
-        return
+        return true
       }
       // A manual choice survives refresh. An automatic choice belongs to the active checkout.
       const keepManual = !state.selectedAutomatically && (!followCurrent || !current) &&
@@ -147,15 +154,16 @@ export const useMemoryStore = create<MemoryStore>((set, get) => ({
         isLoadingProjects: false,
         ...(selectedProjectId !== previousSelectedProjectId && resetSelection(selectedProjectId, !!selectedProjectId)),
       })
+      return true
     } catch (err) {
-      if (request !== projectsRequest) return
-      set({ error: (err as Error).message, isLoadingProjects: false })
+      if (request === projectsRequest) set({ error: (err as Error).message, isLoadingProjects: false })
+      return false
     }
   },
 
   selectProject: (projectId) => {
     if (get().selectedProjectId === projectId) return
-    projectsRequest += 1
+    projectsRequest = undefined
     set({
       ...resetSelection(projectId),
       isLoadingProjects: false,
@@ -292,7 +300,7 @@ export const useMemoryStore = create<MemoryStore>((set, get) => ({
 subscribeConnection(() => {
   // Electron can rediscover the same local sidecar on a different port.
   if (getDesktopHost().isDesktop) return
-  projectsRequest += 1
+  projectsRequest = undefined
   useUIStore.getState().setPendingMemoryPath(null)
   useMemoryStore.setState({
     ...resetSelection(null),

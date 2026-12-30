@@ -1,5 +1,7 @@
 // desktop/src/types/provider.ts
 
+import type { ProviderSettingsChange } from '../../../src/server/types/provider'
+
 export type { ProviderQuota, ProviderWallet, QuotaProviderId } from '../../../src/server/types/providerQuota'
 
 export type ApiFormat = 'anthropic' | 'openai_chat' | 'openai_responses'
@@ -88,6 +90,8 @@ export type CredentialSource = {
 }
 
 export type SavedProvider = {
+  /** Present in editor lists on hosts supporting stale edit detection. */
+  editRevision?: string
   credentialSource?: CredentialSource
   id: string
   presetId: string
@@ -114,6 +118,7 @@ export type SavedProvider = {
 }
 
 export type CreateProviderInput = {
+  settingsChanges?: ProviderSettingsChange[]
   presetId: string
   name: string
   apiKey: string
@@ -136,6 +141,8 @@ export type CreateProviderInput = {
 }
 
 export type UpdateProviderInput = {
+  expectedRevision?: string
+  settingsChanges?: ProviderSettingsChange[]
   name?: string
   apiKey?: string
   authStrategy?: ProviderAuthStrategy
@@ -310,6 +317,7 @@ export type MagpieState = {
   status: MagpieStatus
   /** Null while Magpie is not running or did not answer. */
   models: MagpieModel[] | null
+  catalogUpdate?: { previousRevision: string; editRevision: string }
 }
 
 export type OpenMagpieResult = { ok: boolean; unsupported?: boolean }

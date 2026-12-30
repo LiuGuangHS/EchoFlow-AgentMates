@@ -1,5 +1,6 @@
-import { forwardRef, useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
+import { forwardRef, useEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent, type ReactNode } from 'react'
 import { ArrowUpRight, CloudOff, PackageSearch, RefreshCw, Store } from 'lucide-react'
+import { connectionSignal, subscribeConnection } from '../../api/connectionLifetime'
 import { useTranslation } from '../../i18n'
 import { cx } from '@/lib/cx'
 import { Badge } from '@/components/ui/Badge'
@@ -92,13 +93,14 @@ export function MarketHome({ onRequestInstall, featured }: { onRequestInstall: (
    * instead of the list simply ending.
    */
   const [canAutoLoad] = useState(() => typeof IntersectionObserver === 'function')
+  const connection = useSyncExternalStore(subscribeConnection, connectionSignal)
 
   useEffect(() => {
-    if (items.length === 0 && !nextCursor && !isLoading && !error) {
+    if (!connection.aborted && items.length === 0 && !nextCursor && !isLoading && !error) {
       void fetchList({ reset: true })
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+  }, [connection])
 
   useEffect(() => {
     // A failed page stops the auto-loading: the observer would otherwise walk

@@ -1,10 +1,17 @@
 import { ApiError } from '../api/client'
+import { searchApi } from '../api/search'
 import { sessionsApi } from '../api/sessions'
+import * as chatMessages from '../components/chat/MessageList'
+import { GlobalSearchModal } from '../components/search/GlobalSearchModal'
+import { TaskInboxPanel } from '../features/taskInbox/TaskInboxPanel'
+import { taskInboxItem } from '../features/taskInbox/taskInboxModel'
+import { useOpenInboxTask } from '../features/taskInbox/useOpenInboxTask'
 import { openSideChat } from '@/lib/workspace/openSideChat'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, createEvent, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import '@testing-library/jest-dom'
-import { act } from 'react'
+import { act, useState } from 'react'
+import type { ServerMessage } from '../types/chat'
 import type { TeamWorkbenchSessionTimeline, TeamWorkbenchSnapshot } from '../types/team'
 
 vi.mock('../components/agentTeams/AgentTeamsPlanCard', () => ({
@@ -72,11 +79,14 @@ vi.mock('../components/chat/MessageList', () => ({
   ),
 }))
 
-vi.mock('../components/trajectory/TrajectoryView', () => ({
-  default: ({ sessionId, visible, running }: { sessionId: string; visible: boolean; running: boolean }) => (
-    <div data-testid="trajectory-view" data-session-id={sessionId} data-visible={visible ? 'true' : 'false'} data-running={running ? 'true' : 'false'} />
-  ),
-}))
+vi.mock('../components/trajectory/TrajectoryView', async importOriginal => {
+  const { default: View } = await importOriginal<typeof import('../components/trajectory/TrajectoryView')>()
+  return {
+    default: (props: React.ComponentProps<typeof View>) => props.phone ? <View {...props} /> : (
+      <div data-testid="trajectory-view" data-session-id={props.sessionId} data-visible={props.visible ? 'true' : 'false'} data-running={props.running ? 'true' : 'false'} />
+    ),
+  }
+})
 
 vi.mock('../components/chat/ChatInput', () => ({
   ChatInput: ({ compact, variant, sessionId, visible }: { compact?: boolean; variant?: string; sessionId?: string; visible?: boolean }) => (
@@ -135,7 +145,7 @@ import { useOpenTargetStore } from '../stores/openTargetStore'
 import { wsManager } from '../api/websocket'
 import { getDesktopHost } from '../lib/desktopHost'
 import { installFakeBrowserGuests, isBrowserPageShown } from '../test/fakeBrowserGuests'
-import { createDefaultSessionState, useChatStore } from '../stores/chatStore'
+import { approvalConnectionReady, createDefaultSessionState, listPendingPermissions, useChatStore } from '../stores/chatStore'
 import { useSessionCliRuntimeStore } from '../stores/sessionCliRuntimeStore'
 import { useSessionRuntimeStore } from '../stores/sessionRuntimeStore'
 import { useProviderStore } from '../stores/providerStore'
@@ -150,6 +160,8 @@ import { useActivityPanelStore } from '../stores/activityPanelStore'
 import { useSessionDelegationStore } from '../stores/sessionDelegationStore'
 import { sessionCollaborationApi, type SessionDelegationSnapshot } from '../api/sessionCollaboration'
 import { useTrajectoryViewStore } from '../stores/trajectoryViewStore'
+import { clearTrajectoryDataCache } from '../components/trajectory/useTrajectoryData'
+import { usePhoneWorkspaceBack } from '../components/mobile/mobileNavigation'
 import {
   WORKSPACE_BOTTOM_DEFAULT_HEIGHT,
   WORKSPACE_BOTTOM_MAX_HEIGHT,
@@ -214,6 +226,118 @@ describe('ActiveSession trajectory view', () => {
     useSessionStore.setState({ sessions: [{ id, title: 'Main', messageCount: 1, createdAt: '', modifiedAt: '', projectPath: '/repo', workDir: '/repo', workDirExists: true }] })
     useChatStore.setState({ sessions: { [id]: { ...createDefaultSessionState(), connectionState: 'connected', historyStatus: 'ready', historyHydrated: true, messages: [{ id: 'm', type: 'assistant_text', content: 'main', timestamp: 1 }] } } })
   }
+
+  describe('full workspace navigation', () => {
+    const id = 'fullscreen-chat'
+
+    beforeEach(async () => {
+      const actual = await vi.importActual<typeof chatMessages>('../components/chat/MessageList')
+      vi.spyOn(chatMessages, 'MessageList').mockImplementation(actual.MessageList)
+      vi.stubGlobal('fetch', vi.fn(async () => Response.json({ plan: null, tasks: [] })))
+      seedSession(id)
+      workspaceOpen.terminal(id, '/repo', { dock: 'side' })
+    })
+
+    function maximizeOverTrajectory() {
+      useTrajectoryViewStore.getState().setMode(id, 'trajectory')
+      useWorkspaceStore.getState().toggleFullscreen(id)
+    }
+
+    async function expectChatTarget(key: string) {
+      const column = screen.getByTestId('active-session-chat-column')
+      expect(column).not.toHaveClass('hidden')
+      await waitFor(() => expect(column.querySelector('.chat-render-item--navigation-target'))
+        .toHaveAttribute('data-chat-render-item-key', key))
+      expect(useTrajectoryViewStore.getState().nav).toBeNull()
+      expect(column).not.toHaveClass('hidden')
+      expect(screen.getByRole('tab', { name: /^Chat/ })).toHaveAttribute('aria-selected', 'true')
+    }
+
+    function expectSplit(terminal: HTMLElement) {
+      expect(screen.getByTestId('workbench-panel')).toHaveAttribute('data-workspace-layout', 'split')
+      expect(screen.getByTestId('workspace-terminal-host-1')).toBe(terminal)
+    }
+
+    it.each(['full', 'split', 'compact'])('reveals the second identical search hit in the %s layout', async layout => {
+      if (layout === 'full') maximizeOverTrajectory()
+      if (layout === 'compact') {
+        vi.stubGlobal('ResizeObserver', class {
+          constructor(private callback: ResizeObserverCallback) {}
+          observe(row: Element) {
+            if (row.getAttribute('data-testid') === 'active-session-content-row') {
+              this.callback([{ contentRect: { width: 760 } } as ResizeObserverEntry], this)
+            }
+          }
+          unobserve() {}
+          disconnect() {}
+        })
+      }
+      const tab = useWorkspaceStore.getState().getActiveTab(id, 'side')
+      const messages = ['first', 'second'].map(key => ({
+        type: 'user_text' as const, id: key, content: 'Repeated text', timestamp: 1,
+      }))
+      const chat = useChatStore.getState().sessions[id]!
+      useChatStore.setState({ sessions: { [id]: { ...chat, messages } } })
+      vi.spyOn(searchApi, 'searchSessions').mockResolvedValue({
+        results: [{
+          sessionId: id, title: 'Main', projectPath: '/repo', workDir: '/repo', modifiedAt: '', matchCount: 2,
+          matches: messages.map((message, index) => ({
+            role: 'user' as const, messageId: message.id, lineNumber: index + 1, snippet: message.content, highlights: [],
+          })),
+        }],
+        total: 1, truncated: false,
+      })
+      function Search() {
+        const [open, setOpen] = useState(true)
+        return <GlobalSearchModal open={open} onClose={() => setOpen(false)} />
+      }
+      render(<><ActiveSession sessionId={id} /><Search /></>)
+      const terminal = screen.getByTestId('workspace-terminal-host-1')
+      const column = screen.getByTestId('active-session-chat-column')
+      expect(column.classList.contains('hidden')).toBe(layout !== 'split')
+      fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'Repeated' } })
+      const hits = await screen.findAllByRole('option', { name: /Repeated text/ })
+      expect(hits).toHaveLength(2)
+      fireEvent.click(hits[1]!)
+      await expectChatTarget('second')
+      expect(useWorkspaceStore.getState().getActiveTab(id, 'side')).toBe(tab)
+      if (layout === 'compact') expect(screen.queryByTestId('workbench-panel')).toBeNull()
+      else expectSplit(terminal)
+    })
+
+    it('reveals the second inbox approval for the same tool only after synchronization', async () => {
+      maximizeOverTrajectory()
+      const receive = useChatStore.getState().handleServerMessage
+      for (const requestId of ['one', 'two']) {
+        receive(id, {
+          type: 'permission_request', requestId, requestInstanceId: 'instance-' + requestId, toolName: 'Read',
+          toolUseId: 'same-tool', input: { file_path: '/' + requestId }, agentId: requestId + '@team',
+        })
+      }
+      const chat = useChatStore.getState().sessions[id]!
+      const item = taskInboxItem({
+        session: useSessionStore.getState().sessions[0]!,
+        local: { permissions: listPendingPermissions(chat), synced: approvalConnectionReady(chat), waitingTeam: false },
+        now: Date.now(), running: false, reviewCount: 0,
+      })
+      function Inbox() {
+        const open = useOpenInboxTask()
+        return <TaskInboxPanel item={item} actions={{ open, items: new Map([[id, item]]), complete: true }} />
+      }
+      render(<><ActiveSession sessionId={id} /><Inbox /></>)
+      const terminal = screen.getByTestId('workspace-terminal-host-1')
+      fireEvent.click(screen.getByRole('button', { name: 'Task actions for Main' }))
+      fireEvent.click(await screen.findByRole('option', { name: /^2\. .*Read/ }))
+      expect(screen.getByTestId('active-session-chat-column')).toHaveClass('hidden')
+      expect(useTrajectoryViewStore.getState().nav).toBeNull()
+      act(() => receive(id, { type: 'permission_requests_snapshot', turnActive: true, toolRequestIds: ['one', 'two'] }))
+      const second = useChatStore.getState().sessions[id]!.messages.find(row =>
+        row.type === 'permission_request' && row.requestInstanceId === 'instance-two',
+      )
+      await expectChatTarget(second!.id)
+      expectSplit(terminal)
+    })
+  })
 
   it('remembers an absent workbench when returning to an ordinary session and rediscovers on reconnect', async () => {
     useTeamStore.getState().clearTeam()
@@ -280,6 +404,140 @@ describe('ActiveSession trajectory view', () => {
     expect(screen.getByTestId('message-list')).toHaveAttribute('data-session-id', 'android-history')
     expect(screen.getByTestId('chat-input')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Side chat' })).not.toBeInTheDocument()
+  })
+
+  const computerUseRequest = {
+    type: 'computer_use_permission_request', requestId: 'cu-1',
+    request: {
+      requestId: 'cu-1', reason: 'Verify the current document', screenshotFiltering: 'native',
+      requestedFlags: { clipboardRead: true, clipboardWrite: true, systemKeyCombos: true },
+      apps: [
+        { requestedName: 'First private app', isSentinel: false, alreadyGranted: true, proposedTier: 'full',
+          resolved: { displayName: 'Private name', bundleId: 'internal.bundle' } },
+        { requestedName: 'Second private app', isSentinel: false, alreadyGranted: false, proposedTier: 'read' },
+      ],
+    },
+  } satisfies Extract<ServerMessage, { type: 'computer_use_permission_request' }>
+
+  describe('legacy Computer Use', () => {
+    const id = '289796c3-a839-49f4-a1b7-a01165378abe'
+    const request = computerUseRequest
+
+    function prepare(device: 'local' | 'LAN' | 'public' | 'desktop') {
+      vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('Unexpected browser fetch')))
+      const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+      workspace.connected = true
+      workspace.remote = device === 'public'
+      if (device === 'local') workspace.projectRoot = '/phone'
+      const host = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(device === 'desktop' ? null : workspace)
+      vi.spyOn(useChatStore.getState(), 'connectToSession').mockImplementation(() => {})
+      vi.spyOn(useWorkspaceContentStore.getState(), 'loadStatus').mockResolvedValue(undefined)
+      vi.spyOn(wsManager, 'isConnected').mockReturnValue(true)
+      const send = vi.spyOn(wsManager, 'send').mockImplementation(() => {})
+      viewportMocks.isMobile = device === 'LAN' || device === 'local'
+      seedSession(id)
+      const store = useChatStore.getState()
+      store.handleServerMessage(id, request)
+      store.handleServerMessage(id, { type: 'permission_requests_snapshot', computerUseRequestIds: ['cu-1'], turnActive: true })
+      return { host, send, receive: (event: ServerMessage) => act(() => store.handleServerMessage(id, event)) }
+    }
+
+    it.each(['LAN', 'public'] as const)('offers only refresh and whole-request refusal on the paired %s workspace', async device => {
+      const { send, receive } = prepare(device)
+      await act(async () => { render(<ActiveSession sessionId={id} />) })
+      const panel = within(screen.getByTestId('session-decision-dock')).getByRole('region', { name: 'Computer Use' })
+      expect(screen.getByTestId('chat-input')).toBeVisible()
+      expect(panel).toHaveTextContent('Change on the computer')
+      expect(panel).toHaveTextContent('System Permissions')
+      expect(panel).toHaveTextContent('all supported applications')
+      expect(panel).toHaveTextContent(request.request.reason)
+      expect(panel).not.toHaveTextContent(/private app|Private name|internal.bundle/)
+      const controls = within(panel)
+      expect(controls.getAllByRole('button')).toHaveLength(2)
+      expect(send).not.toHaveBeenCalled()
+      fireEvent.click(controls.getByRole('button', { name: 'Recheck Status' }))
+      expect(send).toHaveBeenCalledExactlyOnceWith(id, { type: 'sync_state' })
+      receive(request)
+      receive({ type: 'permission_requests_snapshot', computerUseRequestIds: ['cu-1'], turnActive: true })
+      const deny = controls.getByRole('button', { name: 'Deny' })
+      fireEvent.click(deny)
+      fireEvent.click(deny)
+      expect(send).toHaveBeenCalledTimes(2)
+      expect(send).toHaveBeenLastCalledWith(id, {
+        type: 'computer_use_permission_response', requestId: 'cu-1',
+        response: {
+          userConsented: false, granted: [],
+          denied: [
+            { bundleId: 'internal.bundle', reason: 'user_denied' },
+            { bundleId: 'Second private app', reason: 'user_denied' },
+          ],
+          flags: { clipboardRead: false, clipboardWrite: false, systemKeyCombos: false },
+        },
+      })
+      expect(controls.getByRole('button', { name: 'Deny' })).toBeDisabled()
+      expect(controls.getByRole('button', { name: 'Recheck Status' })).toBeEnabled()
+      receive({ type: 'permission_resolved', permissionType: 'tool', requestId: 'cu-1', allowed: true })
+      expect(panel).toBeVisible()
+      receive({ type: 'permission_resolved', permissionType: 'computer_use', requestId: 'cu-1', allowed: false })
+      expect(panel).not.toBeInTheDocument()
+    })
+
+    it('keeps tool and computer decisions independent through a failed write, replay and snapshot', async () => {
+      const { send, receive } = prepare('LAN')
+      receive({ type: 'permission_request', requestId: 'cu-1', toolName: 'Read', input: {} })
+      receive({ ...request, requestId: 'cu-2', request: { ...request.request, requestId: 'cu-2', reason: 'Second task', apps: [] } })
+      await act(async () => { render(<ActiveSession sessionId={id} />) })
+      const panel = within(screen.getByRole('region', { name: 'Computer Use' }))
+      const buttons = () => panel.getAllByRole('button', { name: 'Deny' })
+      expect(buttons()).toHaveLength(2)
+      send.mockImplementationOnce(() => { throw new Error('closed') })
+      fireEvent.click(buttons()[0]!)
+      expect(panel.getByRole('alert')).toHaveTextContent('Approval not sent')
+      fireEvent.click(buttons()[0]!)
+      receive(request)
+      expect(panel.getByRole('alert')).toHaveTextContent('Approval outcome unknown')
+      expect(buttons()[0]).toBeDisabled()
+      expect(buttons()[1]).toBeEnabled()
+      fireEvent.click(buttons()[1]!)
+      expect(send).toHaveBeenLastCalledWith(id, {
+        type: 'computer_use_permission_response', requestId: 'cu-2',
+        response: { granted: [], denied: [], userConsented: false, flags: { clipboardRead: false, clipboardWrite: false, systemKeyCombos: false } },
+      })
+      receive({ type: 'permission_requests_snapshot', toolRequestIds: ['cu-1'], turnActive: true })
+      expect(buttons()).toHaveLength(2)
+      receive({ type: 'permission_requests_snapshot', computerUseRequestIds: [], turnActive: true })
+      expect(screen.queryByRole('region', { name: 'Computer Use' })).toBeNull()
+      expect(useChatStore.getState().sessions[id]?.pendingPermission?.requestId).toBe('cu-1')
+    })
+
+    it('rejects stale device and replaced request actions and waits for a synchronized socket before refusal', async () => {
+      const { host, send, receive } = prepare('public')
+      await act(async () => { render(<ActiveSession sessionId={id} />) })
+      const deny = () => screen.getByRole('button', { name: 'Deny' })
+      const old = deny()
+      receive({ ...request, request: { ...request.request, reason: 'Replacement' } })
+      fireEvent.click(old)
+      expect(send).not.toHaveBeenCalled()
+      act(() => useChatStore.setState(state => ({
+        sessions: { [id]: { ...state.sessions[id]!, connectionSnapshotReady: false } },
+      })))
+      expect(deny()).toBeDisabled()
+      receive({ type: 'permission_requests_snapshot', computerUseRequestIds: ['cu-1'], turnActive: true })
+      expect(deny()).toBeEnabled()
+      const replacement = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+      replacement.connected = true
+      host.mockReturnValue(replacement)
+      fireEvent.click(deny())
+      fireEvent.click(screen.getByRole('button', { name: 'Recheck Status' }))
+      expect(send).not.toHaveBeenCalled()
+    })
+
+    it.each(['local', 'desktop'] as const)('keeps the compatibility actions off %s', async device => {
+      const { send } = prepare(device)
+      await act(async () => { render(<ActiveSession sessionId={id} />) })
+      expect(screen.queryByRole('region', { name: 'Computer Use' })).toBeNull()
+      expect(send).not.toHaveBeenCalled()
+    })
   })
 
   describe('embedded workspace files', () => {
@@ -376,6 +634,28 @@ describe('ActiveSession trajectory view', () => {
       expect(fetch).not.toHaveBeenCalled()
     })
 
+    it('unmounts paired decisions and the trajectory switch behind files and other tabs', async () => {
+      prepareFiles(true)
+      useChatStore.getState().handleServerMessage(id, computerUseRequest)
+      await act(async () => { render(<ActiveSession sessionId={id} />) })
+      const notice = () => screen.getByRole('region', { name: 'Computer Use' })
+      const trigger = () => screen.getByRole('tab', { name: 'Trajectory' })
+      const first = notice()
+      const firstTrigger = trigger()
+      await act(async () => { workspaceOpen.file(id, '', { preview: true }) })
+      expect(screen.getByRole('dialog', { name: 'Files' })).toBeVisible()
+      expect(first).not.toBeInTheDocument()
+      expect(firstTrigger).not.toBeInTheDocument()
+      fireEvent.keyDown(document, { key: 'Escape' })
+      const restored = notice()
+      expect(trigger()).toBeVisible()
+      act(() => useTabStore.setState({ activeTabId: 'other' }))
+      expect(restored).not.toBeInTheDocument()
+      expect(screen.queryByRole('tab', { name: 'Trajectory' })).toBeNull()
+      act(() => useTabStore.setState({ activeTabId: id }))
+      expect(notice()).toBeVisible()
+    })
+
     it('keeps paired file links in the foreground session and offers native fallback for binary content', async () => {
       const { discover } = prepareFiles(true)
       await act(async () => { render(<ActiveSession sessionId={id} />) })
@@ -389,6 +669,9 @@ describe('ActiveSession trajectory view', () => {
       expect(messages).toEqual([{ type: 'file', sessionId: id, path: 'unknown.dat' }])
       expect(discover).not.toHaveBeenCalled()
       fireEvent.click(screen.getByRole('button', { name: 'File tree' }))
+      expect(await screen.findByRole('treeitem', { name: 'docs' })).toBeVisible()
+      expect(messages).toEqual([{ type: 'file', sessionId: id, path: 'unknown.dat' }])
+      fireEvent.click(screen.getByRole('button', { name: 'Changed files' }))
       fireEvent.click(await screen.findByRole('button', { name: 'All files' }))
       expect(messages.at(-1)).toEqual({ type: 'files', sessionId: id })
       expect(screen.queryByRole('button', { name: 'Import' })).toBeNull()
@@ -571,15 +854,329 @@ describe('ActiveSession trajectory view', () => {
     expect(screen.getByRole('tab', { name: 'Trajectory' })).toHaveAttribute('aria-selected', 'true')
   })
 
-  it('offers no trajectory switch on mobile', () => {
+  it('offers no trajectory switch on the mobile web', async () => {
     viewportMocks.isMobile = true
     const id = 'mobile-trajectory'
+    vi.spyOn(useChatStore.getState(), 'connectToSession').mockImplementation(() => {})
+    vi.spyOn(useWorkspaceContentStore.getState(), 'loadStatus').mockResolvedValue(undefined)
     seedSession(id)
     useTrajectoryViewStore.setState({ modes: { [id]: 'trajectory' }, opened: { [id]: true }, nav: null })
-    render(<ActiveSession sessionId={id} />)
+    await act(async () => { render(<ActiveSession sessionId={id} />) })
     expect(screen.queryByRole('tab', { name: 'Trajectory' })).not.toBeInTheDocument()
     expect(screen.queryByTestId('trajectory-view')).not.toBeInTheDocument()
     expect(screen.getByTestId('message-list').parentElement).not.toHaveClass('hidden')
+  })
+
+  describe('Android trajectory', () => {
+    const id = '4cd9c978-2253-4ee2-a4dd-fc6d6980cfab'
+    const other = '1079a384-96ae-41a0-80af-3bc2fe9ac126'
+    const path = '/api/sessions/' + id + '/trajectory'
+    const page = {
+      rows: [
+        { id: 'u:private-id', kind: 'user', turn: 2, ts: '2026-12-29T00:00:00Z', preview: 'private prompt', loc: [[0, 18]] },
+        { id: 'a:response', kind: 'assistant', turn: 2, ts: '2026-12-29T00:00:01Z', preview: 'private reply', loc: [[18, 60]],
+          usage: { input: 123, output: 4, cacheRead: 0, cacheWrite: 0 }, durationMs: 600 },
+        { id: 't:tool', kind: 'tool', turn: 2, ts: '2026-12-29T00:00:02Z', loc: [[60, 82]], toolName: 'Bash', parentId: 'a:response',
+          preview: 'private tool', inputPreview: 'private input', inputSummary: 'private command', resultPreview: 'private result',
+          resultTs: '2026-12-29T00:00:03Z', isError: true, agentId: 'private-agent' },
+      ],
+      snapshots: [{ id: 's:private', kind: 'system', ts: '2026-12-29T00:00:00Z', loc: [], preview: 'private prompt',
+        snapshot: { scope: 'main', change: 'initial', sys: 'private-snapshot' } }],
+      olderCursor: 'older+page', tailToken: 'tail/2', historyComplete: false, turnBase: 1, omittedOversizedEntries: 0,
+    }
+
+    function prepare(device: 'local' | 'lan' | 'remote' = 'local') {
+      vi.stubEnv('MODE', 'phone-workspace')
+      vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('Unexpected browser fetch')))
+      viewportMocks.isMobile = true
+      const host = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+      host.connected = true
+      if (device === 'local') host.projectRoot = '/repo'
+      host.remote = device === 'remote'
+      vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(host)
+      vi.spyOn(phone, 'getPhoneTransport').mockReturnValue(host)
+      vi.spyOn(useChatStore.getState(), 'connectToSession').mockImplementation(() => {})
+      vi.spyOn(useWorkspaceContentStore.getState(), 'loadStatus').mockResolvedValue(undefined)
+      const request = vi.spyOn(host, 'request').mockImplementation(async (_method, url) => {
+        if (url === path) return Response.json(page)
+        if (url === path + '?cursor=older%2Bpage') return Response.json({
+          ...page, rows: [{ ...page.rows[0], id: 'u:old', turn: 1, loc: [[0, 1]] }], olderCursor: null,
+        })
+        if (url === path + '?after=tail%2F2') return Response.json({ ...page, rows: [] })
+        return Response.json({ plan: null })
+      })
+      seedSession(id)
+      const reads = () => request.mock.calls.filter(([, url]) => /\/(trajectory|trace)/.test(url))
+        .map(([method, url]) => [method, url])
+      return { host, request, reads }
+    }
+
+    afterEach(() => {
+      vi.unstubAllEnvs()
+      clearTrajectoryDataCache()
+    })
+
+    it.each(['local', 'lan', 'remote'] as const)('opens only the %s summary, pages through the bridge and returns to the pending approval in the same chat', async device => {
+      const { reads } = prepare(device)
+      render(<ActiveSession sessionId={id} />)
+      const input = screen.getByTestId('chat-input')
+      const messages = screen.getByTestId('message-list')
+      expect(reads()).toEqual([])
+      const trigger = screen.getByRole('tab', { name: 'Trajectory' })
+      expect(trigger.parentElement).toHaveClass('[&>button]:min-h-11')
+      expect(trigger.closest('.phone-session-tools')).toBeVisible()
+      expect(screen.getByTestId('session-decision-dock')).toHaveClass('session-decisions')
+      expect(input.closest('.session-entry')).toBeVisible()
+      fireEvent.click(trigger)
+      const sheet = await screen.findByRole('dialog', { name: 'Trajectory' })
+      const list = await within(sheet).findByRole('list', { name: 'Trajectory' })
+      expect(within(list).getAllByRole('listitem')).toHaveLength(3)
+      expect(within(list).getByText('Bash')).toBeVisible()
+      expect(within(list).getByText('600ms')).toBeVisible()
+      expect(within(list).getByText('123↑ 4↓')).toBeVisible()
+      expect(screen.getByTestId('trajectory-totals')).toHaveTextContent('1 turns · 1 steps · 1 tool calls · 127 tok')
+      expect(screen.getByTestId('trajectory-totals')).toHaveTextContent('1 failed')
+      expect(sheet.innerHTML).not.toContain('private')
+      expect(within(sheet).queryByRole('searchbox')).toBeNull()
+      expect(within(sheet).queryByRole('button', { name: 'Stop' })).toBeNull()
+      expect(screen.queryByTestId('trajectory-no-snapshots')).toBeNull()
+      for (const row of within(list).getAllByRole('listitem')) {
+        expect(row.parentElement).toHaveStyle({ height: '44px' })
+        fireEvent.click(row)
+      }
+      fireEvent.keyDown(list, { key: 'End' })
+      expect(screen.queryByTestId('trajectory-detail')).toBeNull()
+      fireEvent.click(within(list).getByRole('button', { name: 'Collapse Turn 2' }))
+      expect(within(list).queryByText('Bash')).toBeNull()
+      fireEvent.click(within(list).getByRole('button', { name: 'Expand Turn 2' }))
+      const tools = within(sheet).getByRole('button', { name: 'Hide tools' })
+      fireEvent.click(tools)
+      expect(within(list).queryByText('Bash')).toBeNull()
+      fireEvent.click(tools)
+      expect(within(list).getByText('Bash')).toBeVisible()
+      fireEvent.click(within(list).getByRole('button', { name: 'Load earlier records' }))
+      expect(await within(list).findByText('Turn 1')).toBeVisible()
+      expect(reads()).toEqual([['GET', path], ['GET', path + '?cursor=older%2Bpage']])
+      expect(sheet.innerHTML).not.toContain('private')
+      const permission = { requestId: 'pending', toolName: 'Bash', input: { command: 'ls' } }
+      act(() => useChatStore.setState(state => ({ sessions: {
+        [id]: { ...state.sessions[id]!, pendingPermission: permission, pendingPermissions: { pending: permission } },
+      } })))
+      expect(input).toHaveAttribute('data-visible', 'false')
+      fireEvent.click(within(sheet).getByRole('tab', { name: 'Chat Waiting for your approval' }))
+      expect(screen.queryByRole('dialog')).toBeNull()
+      expect(screen.getByTestId('message-list')).toBe(messages)
+      expect(screen.getByTestId('chat-input')).toBe(input)
+      expect(input).toHaveAttribute('data-visible', 'true')
+      expect(useChatStore.getState().sessions[id]?.pendingPermission).toBe(permission)
+      expect(screen.getByTestId('session-decision-dock')).not.toHaveClass('hidden')
+      fireEvent.click(screen.getByRole('tab', { name: 'Trajectory' }))
+      await waitFor(() => expect(reads()).toEqual([
+        ['GET', path], ['GET', path + '?cursor=older%2Bpage'], ['GET', path + '?after=tail%2F2'],
+      ]))
+      fireEvent.keyDown(document, { key: 'Escape' })
+      expect(screen.queryByRole('dialog')).toBeNull()
+      expect(screen.getByRole('tab', { name: 'Chat' })).toHaveAttribute('aria-selected', 'true')
+      expect(fetch).not.toHaveBeenCalled()
+    })
+
+    it('can reach earlier history past a snapshot-only page and dismisses the sheet with Android back', async () => {
+      const { host, request, reads } = prepare()
+      const original = request.getMockImplementation()!
+      request.mockImplementation((method, url, ...args) => url === path
+        ? Promise.resolve(Response.json({ ...page, rows: [] }))
+        : original(method, url, ...args))
+      vi.spyOn(window.history, 'pushState').mockImplementation(() => {})
+      function PhoneSession() {
+        usePhoneWorkspaceBack(host, useTabStore.getState().tabs[0], false, () => {})
+        return <ActiveSession sessionId={id} />
+      }
+      render(<PhoneSession />)
+      const trigger = screen.getByRole('tab', { name: 'Trajectory' })
+      trigger.focus()
+      await act(async () => { fireEvent.click(trigger) })
+      const sheet = await screen.findByRole('dialog', { name: 'Trajectory' })
+      expect(await within(sheet).findByText('No trajectory yet')).toBeVisible()
+      expect(sheet.innerHTML).not.toContain('private')
+      fireEvent.click(within(sheet).getByRole('button', { name: 'Load earlier records' }))
+      await within(sheet).findByRole('listitem')
+      expect(reads()).toEqual([['GET', path], ['GET', path + '?cursor=older%2Bpage']])
+      try {
+        act(() => useTeamPlanStore.setState({ bySession: { [id]: {
+          plan: { teamName: 'review', state: 'review_pending' } as TeamPlanRecord,
+          loading: false, busy: false, error: null, conflict: false,
+        } } }))
+        expect(within(sheet).getByRole('tab', { name: 'Chat Waiting for your approval' })).toBeVisible()
+        await act(async () => { fireEvent(window, new PopStateEvent('popstate')) })
+        expect(screen.queryByRole('dialog')).toBeNull()
+        expect(useTabStore.getState().activeTabId).toBe(id)
+        expect(screen.getByTestId('durable-team-plan')).toHaveAttribute('data-session-id', id)
+        expect(screen.getByTestId('session-decision-dock')).not.toHaveClass('hidden')
+        expect(trigger).toHaveFocus()
+      } finally {
+        act(() => useTeamPlanStore.setState({ bySession: {} }))
+      }
+    })
+
+    it('returns from the read-only summary to a paired Computer Use request without answering it', async () => {
+      const { reads } = prepare('lan')
+      const send = vi.spyOn(wsManager, 'send').mockImplementation(() => {})
+      useChatStore.getState().handleServerMessage(id, computerUseRequest)
+      render(<ActiveSession sessionId={id} />)
+      const notice = screen.getByRole('region', { name: 'Computer Use' })
+      fireEvent.click(screen.getByRole('tab', { name: 'Trajectory' }))
+      const sheet = await screen.findByRole('dialog', { name: 'Trajectory' })
+      expect(await within(sheet).findByText('Bash')).toBeVisible()
+      expect(notice).not.toBeInTheDocument()
+      expect(within(sheet).queryByRole('button', { name: 'Deny' })).toBeNull()
+      fireEvent.click(within(sheet).getByRole('tab', { name: 'Chat Waiting for your approval' }))
+      expect(screen.getByRole('region', { name: 'Computer Use' })).toHaveTextContent(computerUseRequest.request.reason)
+      expect(reads()).toEqual([['GET', path]])
+      expect(send).not.toHaveBeenCalled()
+    })
+
+    function pendingRead() {
+      const { request, reads } = prepare()
+      let finish!: () => void
+      let signal!: AbortSignal
+      const original = request.getMockImplementation()!
+      request.mockImplementation((method, url, abort, ...args) => {
+        if (url !== path) return original(method, url, abort, ...args)
+        signal = abort
+        return new Promise<Response>(resolve => { finish = () => resolve(Response.json(page)) })
+      })
+      return { request, reads, original, finish: () => finish(), get signal() { return signal } }
+    }
+
+    it('aborts on background, retries on foreground and hides raw bridge errors', async () => {
+      const pending = pendingRead()
+      render(<ActiveSession sessionId={id} />)
+      fireEvent.click(screen.getByRole('tab', { name: 'Trajectory' }))
+      await waitFor(() => expect(pending.reads()).toEqual([['GET', path]]))
+      fireEvent(window, new Event('phone-background'))
+      expect(pending.signal.aborted).toBe(true)
+      await act(async () => pending.finish())
+      expect(pending.reads()).toHaveLength(1)
+      pending.request.mockImplementation(pending.original).mockRejectedValueOnce(new Error('private bridge error'))
+      fireEvent(window, new Event('phone-foreground'))
+      const sheet = screen.getByRole('dialog')
+      expect(await within(sheet).findByRole('alert')).toHaveTextContent("Couldn't load the trajectory")
+      expect(sheet.innerHTML).not.toContain('private')
+      expect(within(sheet).queryByTestId('trajectory-totals')).toBeNull()
+      fireEvent.click(within(sheet).getByRole('button', { name: 'Retry' }))
+      expect(await within(sheet).findByText('Bash')).toBeVisible()
+      expect(pending.reads()).toEqual([['GET', path], ['GET', path], ['GET', path]])
+    })
+
+    it('rejects a late local reply and refuses to retry against a replacement host', async () => {
+      const pending = pendingRead()
+      render(<ActiveSession sessionId={id} />)
+      fireEvent.click(screen.getByRole('tab', { name: 'Trajectory' }))
+      await waitFor(() => expect(pending.reads()).toEqual([['GET', path]]))
+      const replacement = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+      replacement.connected = true
+      const remoteRead = vi.spyOn(replacement, 'request').mockResolvedValue(Response.json(page))
+      vi.mocked(phone.getPhoneWorkspace).mockReturnValue(replacement)
+      vi.mocked(phone.getPhoneTransport).mockReturnValue(replacement)
+      await act(async () => pending.finish())
+      const sheet = screen.getByRole('dialog')
+      expect(within(sheet).queryByText('Bash')).toBeNull()
+      await act(async () => { fireEvent.click(within(sheet).getByRole('button', { name: 'Retry' })) })
+      expect(pending.reads()).toEqual([['GET', path]])
+      expect(remoteRead).not.toHaveBeenCalled()
+      expect(fetch).not.toHaveBeenCalled()
+    })
+
+    it('cancels a hidden read, ignores the old response and leaves another session in chat', async () => {
+      const pending = pendingRead()
+      const view = render(<ActiveSession sessionId={id} />)
+      fireEvent.click(screen.getByRole('tab', { name: 'Trajectory' }))
+      await waitFor(() => expect(pending.reads()).toEqual([['GET', path]]))
+      view.rerender(<ActiveSession sessionId={id} active={false} />)
+      expect(pending.signal.aborted).toBe(true)
+      expect(screen.queryByRole('dialog')).toBeNull()
+      act(() => seedSession(other))
+      view.rerender(<ActiveSession sessionId={other} />)
+      await act(async () => pending.finish())
+      expect(screen.queryByTestId('trajectory-view')).toBeNull()
+      expect(screen.getByRole('tab', { name: 'Chat' })).toHaveAttribute('aria-selected', 'true')
+      expect(screen.getByTestId('chat-input')).toHaveAttribute('data-session-id', other)
+      expect(pending.reads()).toEqual([['GET', path]])
+    })
+
+    it.each(['lan', 'remote'] as const)('keeps the trajectory closed on a disconnected %s device at either width', async device => {
+      const { host, reads } = prepare(device)
+      host.connected = false
+      useTrajectoryViewStore.getState().setMode(id, 'trajectory')
+      const view = render(<ActiveSession sessionId={id} />)
+      for (const mobile of [true, false]) {
+        viewportMocks.isMobile = mobile
+        await act(async () => { view.rerender(<ActiveSession sessionId={id} />) })
+        expect(screen.queryByRole('tab', { name: 'Trajectory' })).toBeNull()
+        expect(screen.queryByTestId('session-trajectory-panel')).toBeNull()
+        expect(screen.getByTestId('chat-input')).toHaveAttribute('data-visible', 'true')
+      }
+      expect(reads()).toEqual([])
+    })
+
+    it.each(['lan', 'remote'] as const)('keeps restored %s sessions in summary mode across rotation and drops the result on lost access', async device => {
+      const { request, reads } = prepare(device)
+      const original = request.getMockImplementation()!
+      let allowed = true
+      request.mockImplementation(async (method, url, ...args) => {
+        if (!url.startsWith(path)) return original(method, url, ...args)
+        if (!allowed) return Response.json({ message: 'private device error' }, { status: device === 'remote' ? 401 : 403 })
+        return Response.json({
+          rows: [{ id: 'a:step', kind: 'assistant', turn: 1, ts: '2026-12-29T00:00:01Z',
+            loc: [[10, 10]], requestId: 'step', usage: { input: 6, output: 1, cacheRead: 2, cacheWrite: 0 } }],
+          requestMetrics: [{ requestId: 'step', durationMs: 320 }],
+          olderCursor: 'older', tailToken: 'after', historyComplete: false,
+        })
+      })
+      useTrajectoryViewStore.getState().revealInTrajectory(id, 't:private')
+      const view = render(<ActiveSession sessionId={id} />)
+      const dialog = await screen.findByRole('dialog', { name: 'Trajectory' })
+      const list = await within(dialog).findByRole('list')
+      expect(within(list).getByText('320ms')).toBeVisible()
+      expect(within(list).getByText('8↑ 1↓')).toBeVisible()
+      viewportMocks.isMobile = false
+      view.rerender(<ActiveSession sessionId={id} />)
+      expect(screen.getByRole('dialog')).toBe(dialog)
+      fireEvent.click(within(list).getByRole('listitem'))
+      fireEvent.keyDown(list, { key: 'End' })
+      expect(screen.queryByTestId('trajectory-detail')).toBeNull()
+      expect(within(dialog).queryByRole('searchbox')).toBeNull()
+      expect(reads()).toEqual([['GET', path]])
+      allowed = false
+      fireEvent.click(within(list).getByRole('button', { name: 'Load earlier records' }))
+      expect(await within(dialog).findByRole('alert')).toHaveTextContent("Couldn't load the trajectory")
+      expect(dialog.innerHTML).not.toContain('private')
+      expect(within(dialog).queryByTestId('trajectory-totals')).toBeNull()
+      expect(within(dialog).queryByRole('list')).toBeNull()
+      fireEvent.click(within(dialog).getByRole('tab', { name: 'Chat' }))
+      expect(screen.getByTestId('chat-input')).toHaveAttribute('data-visible', 'true')
+      allowed = true
+      fireEvent.click(screen.getByRole('tab', { name: 'Trajectory' }))
+      await screen.findByRole('list', { name: 'Trajectory' })
+      expect(reads()).toEqual([['GET', path], ['GET', path + '?cursor=older'], ['GET', path]])
+      expect(fetch).not.toHaveBeenCalled()
+    })
+
+    it('requires a connected workspace and a foreground session accepted by the bridge', () => {
+      const { host, reads } = prepare()
+      host.connected = false
+      const view = render(<ActiveSession sessionId={id} />)
+      expect(screen.queryByRole('tab', { name: 'Trajectory' })).toBeNull()
+      host.connected = true
+      act(() => useTabStore.setState({ activeTabId: other }))
+      expect(screen.queryByRole('tab', { name: 'Trajectory' })).toBeNull()
+      act(() => useTabStore.setState({ activeTabId: id, tabs: [{ sessionId: id, type: 'subagent', status: 'idle', title: 'Child' }] }))
+      expect(screen.queryByRole('tab', { name: 'Trajectory' })).toBeNull()
+      act(() => seedSession('legacy'))
+      view.rerender(<ActiveSession sessionId="legacy" />)
+      expect(screen.queryByRole('tab', { name: 'Trajectory' })).toBeNull()
+      expect(reads()).toEqual([])
+    })
   })
 })
 

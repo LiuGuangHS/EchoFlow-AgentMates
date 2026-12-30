@@ -1,6 +1,8 @@
 import { WorkspaceMenuItem } from '@/components/workbench/WorkspaceMenuItem'
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { ChevronDown, ChevronRight } from 'lucide-react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { ChevronDown, ChevronRight, Ellipsis, MessageCirclePlus } from 'lucide-react'
+import { subscribeConnection } from '@/api/connectionLifetime'
+import { IconButton } from '@/components/ui/IconButton'
 import { SearchField } from '@/components/ui/SearchField'
 import { Button } from '@/components/ui/Button'
 import { WorkspaceFileIcon } from '@/components/workbench/WorkspaceFileIcon'
@@ -11,9 +13,13 @@ import { useTranslation } from '../../i18n'
 import { EMPTY_WORKSPACE_TREE_VIEW, useWorkspaceContentStore } from '../../stores/workspaceContentStore'
 import { basenameOf } from '../../lib/workspace/types'
 import { useRovingTree } from './treeKeyboard'
-import { useWorkspaceChatContextStore } from '@/stores/workspaceChatContextStore'
+import { useWorkspaceChatContextStore, type WorkspaceChatReference } from '@/stores/workspaceChatContextStore'
+import { useTabStore } from '@/stores/tabStore'
+import { useWorkspaceStore } from '@/stores/workspaceStore'
+import { isImeComposing } from '@/lib/ime'
+import { isTouchH5Document } from '@/lib/touchH5'
 import { useDismissable } from '@/hooks/useDismissable'
-import { useAnchoredPosition } from '@/hooks/useAnchoredPosition'
+import { useAnchoredPosition, type AnchoredRect } from '@/hooks/useAnchoredPosition'
 import { WorkspaceFileOpenWith } from '@/components/workspace/WorkspaceFileOpenWith'
 import { resolveAbsoluteOpenPath } from '@/lib/systemFileOpen'
 import { isPhoneWorkspaceFile } from '../../../../src/shared/phoneWorkspace'
@@ -27,6 +33,9 @@ export type WorkspaceFileTreePaneProps = {
   onOpen: (path: string) => void
   autoFocus?: boolean
   phone?: boolean
+  readErrorAction?: ReactNode
+  allowDirectoryReferences?: boolean
+  onAddToChat?: (reference: Omit<WorkspaceChatReference, 'id'>) => void
 }
 
 type TreeRow = {
@@ -35,6 +44,55 @@ type TreeRow = {
   depth: number
   isDirectory: boolean
   expanded: boolean
+}
+
+type FileMenu = {
+  id: number
+  sessionId: string
+  triggerRef: { current: HTMLElement | null }
+  row: TreeRow
+  anchor: AnchoredRect
+}
+
+type ContentState = ReturnType<typeof useWorkspaceContentStore.getState>
+
+// The CLI parses a directory as a quoted @mention. Fragments, nested mentions
+// and trimmed names can resolve to a different entry than the tapped row.
+function isLiteralDirectoryMention(path: string) {
+  return path === path.trim() && !/["#]|\s@/.test(path) && !path.endsWith(' (agent)')
+}
+
+function lostMenuTarget({ sessionId, row }: FileMenu, state: ContentState, previous: ContentState) {
+  const root = previous.statusBySession[sessionId]?.workDir
+  const status = state.statusBySession[sessionId]
+  // The first status response supplies a missing root. A known root can never
+  // be substituted under the relative path of a menu that is already open.
+  if (status?.state === 'missing_workdir' || (root && root !== status?.workDir)) return true
+  const view = state.treeViewBySession[sessionId] ?? EMPTY_WORKSPACE_TREE_VIEW
+  const before = previous.treeViewBySession[sessionId] ?? EMPTY_WORKSPACE_TREE_VIEW
+  if ((before.open && !view.open) || before.filter.trim() !== view.filter.trim()) return true
+  if (state.treeByKey === previous.treeByKey &&
+      state.expandedBySession[sessionId] === previous.expandedBySession[sessionId]) return false
+
+  // Check only the target's branch. Search can list a file whose parent has
+  // never been loaded, so a missing cache entry alone is not a removal.
+  let path = row.path
+  while (path) {
+    const parent = path.slice(0, Math.max(0, path.lastIndexOf('/')))
+    if (parent && !view.filter.trim() && !state.isExpanded(sessionId, parent)) return true
+    const key = `${sessionId}::${parent}`
+    const listing = state.treeByKey[key]
+    if (listing !== previous.treeByKey[key]) {
+      if (listing?.state !== 'ok' || !Array.isArray(listing.entries)) return true
+      const entry = listing.entries.find(candidate => candidate?.path === path)
+      if (!entry) return true
+      const isTarget = path === row.path
+      if (entry.isDirectory !== (isTarget ? row.isDirectory : true)) return true
+      if (isTarget && entry.name !== row.name) return true
+    }
+    path = parent
+  }
+  return false
 }
 
 /**
@@ -51,22 +109,90 @@ export function WorkspaceFileTreePane({
   onOpen,
   autoFocus = false,
   phone = false,
+  readErrorAction,
+  allowDirectoryReferences = false,
+  onAddToChat,
 }: WorkspaceFileTreePaneProps) {
   const t = useTranslation()
-  const [contextMenu, setContextMenu] = useState<{ sessionId: string; row: TreeRow; x: number; y: number } | null>(null)
+  const touch = !phone && isTouchH5Document()
+  const [contextMenu, setContextMenu] = useState<FileMenu | null>(null)
+  const currentMenu = useRef<FileMenu | null>(null)
   const menu = !phone && contextMenu?.sessionId === sessionId ? contextMenu : null
   const menuRef = useRef<HTMLDivElement>(null)
-  const menuTriggerRef = useRef<HTMLElement | null>(null)
-  const closeMenu = useCallback(() => setContextMenu(null), [])
-  useEffect(closeMenu, [closeMenu, sessionId])
+  const nextMenuId = useRef(0)
+  const openMenu = (row: TreeRow, trigger: HTMLElement, point?: { x: number; y: number }) => {
+    if (useWorkspaceContentStore.getState().statusBySession[sessionId]?.state === 'missing_workdir') return
+    const next = {
+      id: ++nextMenuId.current, sessionId, row, triggerRef: { current: trigger },
+      anchor: point
+        ? { top: point.y, bottom: point.y, left: point.x, right: point.x }
+        : trigger.getBoundingClientRect(),
+    }
+    if (currentMenu.current) currentMenu.current.triggerRef.current = null
+    currentMenu.current = next
+    setContextMenu(next)
+  }
+  const closeMenu = useCallback(() => {
+    currentMenu.current = null
+    setContextMenu(null)
+  }, [])
+  const invalidateMenu = useCallback(() => {
+    if (!currentMenu.current) return
+    currentMenu.current.triggerRef.current = null
+    closeMenu()
+  }, [closeMenu])
+
+  // A change can arrive before the first menu render or switch A → B → A
+  // within one render. Revoke the invocation synchronously in either case.
+  useLayoutEffect(() => {
+    const unsubscribeContent = useWorkspaceContentStore.subscribe((state, previous) => {
+      const target = currentMenu.current
+      if (target && lostMenuTarget(target, state, previous)) invalidateMenu()
+    })
+    const unsubscribeTabs = useTabStore.subscribe((state, previous) => {
+      if (state.activeTabId !== previous.activeTabId) invalidateMenu()
+    })
+    const unsubscribeWorkspace = useWorkspaceStore.subscribe((state, previous) => {
+      if (!currentMenu.current) return
+      const next = state.bySession[sessionId]
+      const before = previous.bySession[sessionId]
+      if (next?.activeSideTabId !== before?.activeSideTabId ||
+          (next?.layout === 'hidden' && before?.layout !== 'hidden')) invalidateMenu()
+    })
+    const unsubscribeHost = subscribeConnection(invalidateMenu)
+    return () => {
+      unsubscribeContent()
+      unsubscribeTabs()
+      unsubscribeWorkspace()
+      unsubscribeHost()
+    }
+  }, [invalidateMenu, sessionId])
+
   useDismissable({ open: menu !== null, refs: [menuRef], onDismiss: closeMenu })
-  const handleMenuKeyDown = useMenuKeyboard({ open: menu !== null, menuRef, triggerRef: menuTriggerRef, onClose: closeMenu })
+  // Both the initial root and the list of native applications can arrive
+  // after opening. Remeasure the popup without remounting its focused items.
+  const [measuredMenu, setMeasuredMenu] = useState<{ current: HTMLDivElement } | null>(null)
+  useLayoutEffect(() => {
+    const popup = menuRef.current
+    if (!popup || typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(() => setMeasuredMenu({ current: popup }))
+    observer.observe(popup)
+    return () => {
+      observer.disconnect()
+      setMeasuredMenu(null)
+    }
+  }, [menu])
   const menuPosition = useAnchoredPosition({
     open: menu !== null,
-    anchorRect: { top: menu?.y ?? 0, bottom: menu?.y ?? 0, left: menu?.x ?? 0, right: menu?.x ?? 0 },
-    floatingRef: menuRef,
+    anchorRect: menu?.anchor ?? { top: 0, bottom: 0, left: 0, right: 0 },
+    floatingRef: measuredMenu ?? menuRef,
     offset: 0,
-    clampHeight: true,
+  })
+  const handleMenuKeyDown = useMenuKeyboard({
+    open: menu !== null && menuPosition.ready,
+    menuRef,
+    triggerRef: menu?.triggerRef,
+    onClose: closeMenu,
   })
   const workDir = useWorkspaceContentStore((state) => state.statusBySession[sessionId]?.workDir)
   const loadStatus = useWorkspaceContentStore((state) => state.loadStatus)
@@ -77,7 +203,7 @@ export function WorkspaceFileTreePane({
   const setTreeView = useWorkspaceContentStore((state) => state.setTreeView)
   const { filter } = treeView
   const setFilter = (filter: string) => setTreeView(sessionId, { filter, scrollTop: 0 })
-  const [search, setSearch] = useState<(WorkspaceSearchResult & { sessionId: string }) | null>(null)
+  const [search, setSearch] = useState<(WorkspaceSearchResult & { sessionId: string; revision: number }) | null>(null)
   const [searchError, setSearchError] = useState<string | null>(null)
   const [searching, setSearching] = useState(false)
   const inputRef = useRef<HTMLInputElement>(null)
@@ -108,7 +234,7 @@ export function WorkspaceFileTreePane({
 
   useEffect(() => {
     const query = filter.trim()
-    setSearch(null)
+    setSearch(previous => previous?.sessionId === sessionId && previous.query === query ? previous : null)
     setSearchError(null)
     setSearching(!!query)
     if (!query) return
@@ -116,10 +242,16 @@ export function WorkspaceFileTreePane({
     const timer = setTimeout(() => {
       void sessionsApi.searchWorkspace(sessionId, query, controller.signal).then((result) => {
         if (controller.signal.aborted) return
-        setSearch({ ...result, sessionId })
+        if (phone && (result?.state !== 'ok' || result.query !== query || !Array.isArray(result.entries))) {
+          setSearch(null)
+          setSearchError(t('workspace.loadError'))
+        } else {
+          setSearch({ ...result, sessionId, revision: watchRevision })
+        }
         setSearching(false)
       }).catch((error: unknown) => {
         if (controller.signal.aborted) return
+        setSearch(null)
         setSearchError(error instanceof Error ? error.message : String(error))
         setSearching(false)
       })
@@ -128,7 +260,7 @@ export function WorkspaceFileTreePane({
       clearTimeout(timer)
       controller.abort()
     }
-  }, [filter, sessionId, watchRevision])
+  }, [filter, phone, sessionId, t, watchRevision])
   const loadTree = useWorkspaceContentStore((state) => state.loadTree)
   const toggleDirectory = useWorkspaceContentStore((state) => state.toggleDirectory)
   const treeByKey = useWorkspaceContentStore((state) => state.treeByKey)
@@ -175,8 +307,12 @@ export function WorkspaceFileTreePane({
 
   const treeFailures = useMemo(() => filter.trim() ? [] : ['', ...expanded].flatMap((path) => {
     if (phone && path && !isPhoneWorkspaceFile(sessionId, path)) return []
-    const entry = treeByKey[`${sessionId}::${path}`]
-    return entry && entry.state !== 'ok' ? [{ path, state: entry.state, error: entry.error }] : []
+    const key = `${sessionId}::${path}`
+    // A completed 204 stores undefined. An unrequested directory has no key.
+    if (!Object.prototype.hasOwnProperty.call(treeByKey, key)) return []
+    const entry = treeByKey[key]
+    if (entry?.state === 'ok' && Array.isArray(entry.entries)) return []
+    return [{ path, state: entry?.state, error: entry?.error }]
   }), [expanded, filter, phone, sessionId, treeByKey])
 
   const rows = useMemo(() => {
@@ -189,7 +325,7 @@ export function WorkspaceFileTreePane({
     if (matches) {
       const byPath = new Map<string, TreeRow>()
       for (const file of matches) {
-        if (phone && !isPhoneWorkspaceFile(sessionId, file.path)) continue
+        if (phone && !isPhoneWorkspaceFile(sessionId, file?.path)) continue
         const parts = file.path.split('/').filter(Boolean)
         const prefix = file.path.startsWith('/') ? '/' : ''
         parts.forEach((name, depth) => {
@@ -222,9 +358,9 @@ export function WorkspaceFileTreePane({
 
     const walk = (path: string, depth: number) => {
       const node = treeByKey[`${sessionId}::${path}`]
-      if (!node || node.state !== 'ok') return
+      if (node?.state !== 'ok' || !Array.isArray(node.entries)) return
       for (const entry of node.entries) {
-        if (phone && !isPhoneWorkspaceFile(sessionId, entry.path)) continue
+        if (phone && !isPhoneWorkspaceFile(sessionId, entry?.path)) continue
         const matches = !query || entry.path.toLowerCase().includes(query)
         // A filter must not make a directory's matching children unreachable,
         // so a directory survives when anything under it survives. That is why
@@ -253,6 +389,18 @@ export function WorkspaceFileTreePane({
   }, [expanded, filter, phone, search, sessionId, treeByKey])
 
   useLayoutEffect(() => {
+    if (contextMenu && (!menu || !rows.some(row =>
+      row.path === menu.row.path && row.isDirectory === menu.row.isDirectory && row.name === menu.row.name,
+    ))) invalidateMenu()
+  }, [contextMenu, invalidateMenu, menu, rows])
+
+  // Keep focus across unrelated watch events. Only the confirmed result can
+  // act, including for clicks delivered before the next render.
+  const searchRevision = search?.sessionId === sessionId && search.query === filter.trim() ? search.revision : undefined
+  const isSearchRefreshing = () => searchRevision !== undefined &&
+    searchRevision !== (useWorkspaceContentStore.getState().watchRevisionBySession[sessionId] ?? 0)
+
+  useLayoutEffect(() => {
     revealedPath.current = null
   }, [filter, selectedTreePath, sessionId])
 
@@ -271,11 +419,21 @@ export function WorkspaceFileTreePane({
   }, [filter, rows, selectedTreePath, sessionId, treeView.open])
 
   const handleActivate = (row: TreeRow) => {
+    if (isSearchRefreshing()) return
     if (row.isDirectory) {
       void toggleDirectory(sessionId, row.path)
       return
     }
     onOpen(row.path)
+  }
+
+  const addRowToChat = (row: TreeRow) => {
+    if (isSearchRefreshing()) return
+    const reference = {
+      kind: 'file' as const, path: row.path, name: row.name || basenameOf(row.path), isDirectory: row.isDirectory,
+    }
+    if (onAddToChat) onAddToChat(reference)
+    else useWorkspaceChatContextStore.getState().addReference(sessionId, reference)
   }
 
   const { activePath, handleKeyDown, registerRow, setFocusedPath } = useRovingTree(rows, {
@@ -293,6 +451,11 @@ export function WorkspaceFileTreePane({
   return (
     <div
       data-testid="workspace-file-tree"
+      onKeyDownCapture={event => {
+        if (!event.defaultPrevented && !isImeComposing(event.nativeEvent)) return
+        if (event.target instanceof HTMLButtonElement && (event.key === 'Enter' || event.key === ' ')) event.preventDefault()
+        event.stopPropagation()
+      }}
       className="flex h-full min-h-0 w-full flex-col border-l border-[var(--color-border)] bg-[var(--color-surface)]"
     >
       <div className="shrink-0 px-2 pb-2 pt-2.5">
@@ -300,9 +463,9 @@ export function WorkspaceFileTreePane({
           ref={inputRef}
           data-workspace-autofocus={autoFocus && treeView.open ? '' : undefined}
           onKeyDown={(event) => {
-            if (event.key === 'ArrowDown') {
+            if (!event.defaultPrevented && event.key === 'ArrowDown') {
               event.preventDefault()
-              inputRef.current?.closest('[data-testid="workspace-file-tree"]')?.querySelector<HTMLElement>('[role="treeitem"]')?.focus()
+              scrollRef.current?.querySelector<HTMLElement>('[role="treeitem"]')?.focus()
             }
           }}
           value={filter}
@@ -334,6 +497,9 @@ export function WorkspaceFileTreePane({
           })}
         </div>
       ) : null}
+      {readErrorAction && (searchError || treeFailures.length > 0) && (
+        <div className="shrink-0 px-2 pb-1">{readErrorAction}</div>
+      )}
       <div ref={scrollRef} onScroll={(event) => setTreeView(sessionId, { scrollTop: event.currentTarget.scrollTop })} className="min-h-0 flex-1 overflow-auto px-2 pb-2" role="tree" aria-label={t('workspace.files.tree')}>
         {rootLoading && rows.length === 0 ? (
           <LoadingState size="sm" labelHidden label={t('common.loading')} />
@@ -347,6 +513,9 @@ export function WorkspaceFileTreePane({
                 key={row.path}
                 ref={registerRow(row.path)}
                 role="treeitem"
+                aria-label={phone || touch ? row.name || basenameOf(row.path) : undefined}
+                aria-keyshortcuts={phone ? undefined : 'Shift+F10 ContextMenu'}
+                aria-haspopup={phone ? undefined : 'menu'}
                 // Exactly one row is tabbable; the arrow keys move the tab stop.
                 tabIndex={row.path === activePath ? 0 : -1}
                 aria-selected={isSelected}
@@ -363,23 +532,22 @@ export function WorkspaceFileTreePane({
                 onContextMenu={(event) => {
                   event.preventDefault()
                   if (phone) return
-                  menuTriggerRef.current = event.currentTarget
-                  setContextMenu({ sessionId, row, x: event.clientX, y: event.clientY })
+                  openMenu(row, event.currentTarget, { x: event.clientX, y: event.clientY })
                 }}
                 onKeyDown={(event) => {
+                  if (event.defaultPrevented || event.target !== event.currentTarget) return
                   if (!phone && (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10'))) {
                     event.preventDefault()
-                    const rect = event.currentTarget.getBoundingClientRect()
-                    menuTriggerRef.current = event.currentTarget
-                    setContextMenu({ sessionId, row, x: rect.left, y: rect.bottom })
+                    openMenu(row, event.currentTarget)
                     return
                   }
                   handleKeyDown(event, row)
                 }}
                 style={{ paddingLeft: 6 + row.depth * 16 }}
                 className={[
-                  phone ? 'h-11' : 'h-7',
-                  'relative flex cursor-default items-center gap-1.5 rounded-[var(--radius-sm)] pr-2 text-[13px] outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)]',
+                  'relative flex cursor-default items-center gap-1.5 rounded-[var(--radius-sm)] text-[13px] outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)]',
+                  phone || touch ? 'h-11' : 'h-7',
+                  !touch && 'pr-2',
                   isSelected
                     ? 'bg-[var(--color-surface-selected)] font-medium text-[var(--color-text-primary)]'
                     : 'text-[var(--color-text-secondary)] hover:bg-[var(--color-surface-hover)]',
@@ -398,6 +566,35 @@ export function WorkspaceFileTreePane({
                 <span className="min-w-0 flex-1 truncate" title={row.path}>
                   {row.name || basenameOf(row.path)}
                 </span>
+                {phone && onAddToChat && (!row.isDirectory || (allowDirectoryReferences && isLiteralDirectoryMention(row.path))) && (
+                  <IconButton
+                    size="2xl"
+                    icon={<MessageCirclePlus size={18} aria-hidden="true" />}
+                    label={t('workspace.addSelectionToChat') + ': ' + row.path}
+                    onKeyDown={event => {
+                      if (event.key === 'Enter' || event.key === ' ') event.stopPropagation()
+                    }}
+                    onClick={event => {
+                      event.stopPropagation()
+                      addRowToChat(row)
+                    }}
+                  />
+                )}
+                {touch && (
+                  <IconButton
+                    icon={<Ellipsis size={16} strokeWidth={1.75} />}
+                    label={`${t('tasks.moreActions')} · ${row.path}`}
+                    size="2xl"
+                    tone="muted"
+                    tabIndex={-1}
+                    aria-haspopup="menu"
+                    aria-expanded={menu?.row.path === row.path}
+                    onClick={event => {
+                      event.stopPropagation()
+                      openMenu(row, event.currentTarget)
+                    }}
+                  />
+                )}
               </div>
             )
           })
@@ -405,20 +602,29 @@ export function WorkspaceFileTreePane({
       </div>
       {menu ? (
         <div
+          key={menu.id}
           ref={menuRef}
           role="menu"
-          aria-label={t('workspace.addSelectionToChat')}
-          onKeyDown={handleMenuKeyDown}
+          aria-label={`${t('tasks.moreActions')} · ${menu.row.path}`}
+          aria-busy={searchRevision !== undefined && searchRevision !== watchRevision}
+          onClickCapture={event => {
+            // Native button activation (including Enter/Space) must be stopped
+            // before OpenWith starts a read, a clipboard write or a shell call.
+            if (currentMenu.current === menu && !isSearchRefreshing()) return
+            event.preventDefault()
+            event.stopPropagation()
+          }}
+          onKeyDown={event => {
+            if (event.key === 'Escape') event.stopPropagation()
+            if (!event.defaultPrevented) handleMenuKeyDown(event)
+          }}
           style={menuPosition.style}
-          className="fixed z-[var(--z-dropdown)] min-w-[160px] overflow-y-auto rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] p-1 shadow-[var(--shadow-dropdown)]"
+          className="fixed z-[var(--z-dropdown)] max-h-[calc(100vh-16px)] w-max min-w-[160px] max-w-[calc(100vw-16px)] overflow-y-auto overscroll-contain rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] p-1 shadow-[var(--shadow-dropdown)] [[data-touch-h5]_&>button]:min-h-11"
         >
           <WorkspaceMenuItem
             label={t('workspace.addSelectionToChat')}
             onSelect={() => {
-              useWorkspaceChatContextStore.getState().addReference(sessionId, {
-                kind: 'file', path: menu.row.path, name: menu.row.name,
-                isDirectory: menu.row.isDirectory,
-              })
+              addRowToChat(menu.row)
               closeMenu()
             }}
           />

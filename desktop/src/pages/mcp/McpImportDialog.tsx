@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import { FolderOpen } from 'lucide-react'
-import { getBaseUrl } from '@/api/client'
+import { connectionSignal } from '@/api/connectionLifetime'
 import { mcpApi } from '@/api/mcp'
 import { DirectoryPicker } from '@/components/composite/DirectoryPicker'
 import { Button } from '@/components/ui/Button'
@@ -9,17 +9,24 @@ import { FilePickerButton } from '@/components/ui/FilePickerButton'
 import { Modal } from '@/components/ui/Modal'
 import { SelectField } from '@/components/ui/SelectField'
 import { useTranslation, type TranslationKey } from '@/i18n'
+import { getMcpServerIdentityKey } from '@/lib/mcpIdentity'
 import { useMcpStore } from '@/stores/mcpStore'
 import { useSessionStore } from '@/stores/sessionStore'
 import type { McpImportItem, McpWritableScope } from '@/types/mcp'
 
 const scopes: McpWritableScope[] = ['local', 'project', 'user']
-const statusKeys: Record<McpImportItem['status'], TranslationKey> = {
+type PreviewItem = Omit<McpImportItem, 'status'> & { status: McpImportItem['status'] | 'unknown' }
+const statusKeys: Record<PreviewItem['status'], TranslationKey> = {
   add: 'common.add',
   conflict: 'settings.mcp.import.conflict',
   invalid: 'settings.mcp.import.invalid',
   added: 'configImport.success',
   failed: 'configImport.failed',
+  unknown: 'remoteHost.syncUnknown',
+}
+
+function canApply(item: PreviewItem) {
+  return item.status === 'add' || item.status === 'failed'
 }
 
 async function readServers(file: File): Promise<Record<string, unknown>> {
@@ -39,18 +46,19 @@ type Preview = {
   file: File
   scope: McpWritableScope
   cwd?: string
-  host: string
   servers: Record<string, unknown>
-  items: McpImportItem[]
+  items: PreviewItem[]
 }
 
 export function McpImportDialog({ currentWorkDir, onClose }: { currentWorkDir?: string; onClose: () => void }) {
   const t = useTranslation()
+  const [owner] = useState(connectionSignal)
   const [scope, setScope] = useState<McpWritableScope>('local')
   const [path, setPath] = useState(currentWorkDir ?? '')
   const cwd = scope === 'user' ? undefined : path
   const [file, setFile] = useState<File>()
   const fileNameId = useId()
+  const receipts = useRef(new Map<string, PreviewItem['status']>())
   const [preview, setPreview] = useState<Preview>()
   const [selected, setSelected] = useState(new Set<string>())
   const [error, setError] = useState(false)
@@ -60,26 +68,42 @@ export function McpImportDialog({ currentWorkDir, onClose }: { currentWorkDir?: 
   const current = preview?.file === file && preview?.scope === scope && preview.cwd === cwd ? preview : undefined
 
   useEffect(() => {
+    if (owner.aborted) return onClose()
+    owner.addEventListener('abort', onClose)
+    return () => owner.removeEventListener('abort', onClose)
+  }, [owner, onClose])
+
+  useEffect(() => {
     setPreview(undefined)
+    setSelected(new Set())
     setError(false)
     setLoading(false)
-    if (!file || cwd === '') return
-    const host = getBaseUrl()
+    if (!file || cwd === '' || owner.aborted) return
     let disposed = false
     setLoading(true)
     void readServers(file).then(async servers => {
-      if (disposed || getBaseUrl() !== host) return
+      if (disposed || owner.aborted) return
       const { items } = await mcpApi.importServers('preview', scope, servers, cwd)
-      if (disposed || getBaseUrl() !== host) return
-      setPreview({ file, scope, cwd, host, servers, items })
-      setSelected(new Set(items.filter(item => item.status === 'add').map(item => item.name)))
+      if (disposed || owner.aborted) return
+      // The preview must account for each file entry exactly once.
+      const names = new Set(Object.keys(servers))
+      if (!Array.isArray(items) || items.length !== names.size) throw new Error()
+      const rows = items.map(item => {
+        if (!names.delete(item.name) || !['add', 'invalid', 'conflict'].includes(item.status)) throw new Error()
+        if (item.status !== 'add') return item
+        // A preview can lag a write if the user switches scopes and returns.
+        const key = getMcpServerIdentityKey({ scope, projectPath: cwd, name: item.name })
+        return { ...item, status: receipts.current.get(key) ?? item.status }
+      })
+      setPreview({ file, scope, cwd, servers, items: rows })
+      setSelected(new Set(rows.filter(item => item.status === 'add').map(item => item.name)))
     }).catch(() => {
-      if (!disposed) setError(true)
+      if (!disposed && !owner.aborted) setError(true)
     }).finally(() => {
-      if (!disposed) setLoading(false)
+      if (!disposed && !owner.aborted) setLoading(false)
     })
     return () => { disposed = true }
-  }, [file, scope, cwd])
+  }, [file, scope, cwd, owner])
 
   useEffect(() => () => {
     operation.current?.abort()
@@ -92,29 +116,30 @@ export function McpImportDialog({ currentWorkDir, onClose }: { currentWorkDir?: 
   }
 
   async function apply() {
-    if (!current || operation.current) return
+    if (!current || operation.current || owner.aborted) return
     const controller = new AbortController()
     operation.current = controller
     setSaving(true)
     try {
       for (const item of current.items) {
-        if (controller.signal.aborted) break
-        if (getBaseUrl() !== current.host) {
-          setError(true)
-          break
-        }
-        if (!selected.has(item.name) || item.status !== 'add') continue
+        if (controller.signal.aborted || owner.aborted) break
+        if (!selected.has(item.name) || !canApply(item)) continue
         // Cancellation stops the next registration. An accepted write must
         // settle before the list is read back, even when the dialog unmounts.
-        let status: McpImportItem['status'] = 'failed'
+        let status: PreviewItem['status'] = 'unknown'
         try {
-          const result = await mcpApi.importServers('apply', scope, { [item.name]: current.servers[item.name] }, cwd)
-          const saved = result.items[0]
-          if (saved?.name === item.name) status = saved.status
+          const { items } = await mcpApi.importServers('apply', scope, { [item.name]: current.servers[item.name] }, cwd)
+          const saved = Array.isArray(items) && items.length === 1 ? items[0] : undefined
+          // Only a matching failure confirms that registration did not persist.
+          if (saved?.name === item.name && ['added', 'failed', 'conflict', 'invalid'].includes(saved.status)) {
+            status = saved.status
+          }
         } catch {
           // A lost response is not permission to repeat a write.
         }
-        if (operation.current !== controller) break
+        if (operation.current !== controller || owner.aborted) break
+        const key = getMcpServerIdentityKey({ scope, projectPath: cwd, name: item.name })
+        receipts.current.set(key, status)
         setPreview(previous => previous && ({
           ...previous,
           items: previous.items.map(row => row.name === item.name ? { ...row, status } : row),
@@ -126,12 +151,12 @@ export function McpImportDialog({ currentWorkDir, onClose }: { currentWorkDir?: 
         })
       }
     } finally {
-      const { sessions, activeSessionId } = useSessionStore.getState()
-      const active = sessions.find(session => session.id === activeSessionId)?.workDir
-      if (getBaseUrl() === current.host) {
+      if (!owner.aborted) {
+        const { sessions, activeSessionId } = useSessionStore.getState()
+        const active = sessions.find(session => session.id === activeSessionId)?.workDir
         await useMcpStore.getState().fetchServersForKnownProjects(active ?? undefined, cwd)
       }
-      if (operation.current === controller) {
+      if (operation.current === controller && !owner.aborted) {
         operation.current = null
         setSaving(false)
         if (controller.signal.aborted) onClose()
@@ -158,7 +183,15 @@ export function McpImportDialog({ currentWorkDir, onClose }: { currentWorkDir?: 
         />
         {scope !== 'user' && <DirectoryPicker value={path} onChange={setPath} />}
         <div className="flex min-w-0 flex-wrap items-center gap-2.5">
-          <FilePickerButton label="mcp.json" accept=".json,application/json" onPick={setFile} aria-describedby={fileNameId}>
+          <FilePickerButton
+            label="mcp.json"
+            accept=".json,application/json"
+            aria-describedby={fileNameId}
+            onPick={nextFile => {
+              receipts.current.clear()
+              setFile(nextFile)
+            }}
+          >
             <FolderOpen size={14} strokeWidth={1.75} aria-hidden="true" />
             {t('common.chooseFile')}
           </FilePickerButton>
@@ -176,7 +209,7 @@ export function McpImportDialog({ currentWorkDir, onClose }: { currentWorkDir?: 
             label={item.name || t('configImport.unknown')}
             description={[item.transport, t(statusKeys[item.status])].filter(Boolean).join(' · ')}
             checked={selected.has(item.name) || item.status === 'added'}
-            disabled={saving || item.status !== 'add'}
+            disabled={saving || !canApply(item)}
             onChange={event => {
               const next = new Set(selected)
               if (event.target.checked) next.add(item.name)

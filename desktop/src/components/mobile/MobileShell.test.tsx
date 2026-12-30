@@ -7,6 +7,8 @@ import '@testing-library/jest-dom'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { endConnection } from '@/api/connectionLifetime'
+import { sessionsApi } from '@/api/sessions'
+import { PhoneWorkspace } from '@/lib/phoneWorkspace'
 import { useUIStore } from '../../stores/uiStore'
 import { SETTINGS_TAB_ID, useTabStore, type Tab } from '../../stores/tabStore'
 import { useProviderStore } from '../../stores/providerStore'
@@ -14,7 +16,7 @@ import { H5Settings } from '../../pages/settings/H5Settings'
 
 import { useSessionStore } from '../../stores/sessionStore'
 
-import { useChatStore } from '../../stores/chatStore'
+import { createDefaultSessionState, useChatStore } from '../../stores/chatStore'
 
 import { useActivityPanelStore } from '../../stores/activityPanelStore'
 
@@ -69,6 +71,7 @@ vi.mock('../layout/UpdateChecker', () => ({ UpdateChecker: () => null }))
 vi.mock('../layout/Toast', () => ({ ToastContainer: () => null }))
 
 import { MobileShell } from './MobileShell'
+import { MobileWorkspaceBar } from './MobileTopBar'
 
 import { SHEET_DISMISS_DISTANCE_PX } from './MobileNewTaskSheet'
 
@@ -361,6 +364,98 @@ describe('MobileShell', () => {
     await waitFor(() => expect(window.history.state).toEqual({ agentMatesMobileGuard: true }))
   })
 
+  it.each(['phone', 'tablet'] as const)('returns through the team to the original chat on %s', async layout => {
+    const lead = 's-login'
+    seed({
+      tabs: [{ sessionId: lead, title: 'Fix login i18n', type: 'session', status: 'idle' }],
+      activeTabId: lead,
+    })
+    const chat = { ...createDefaultSessionState(), composerDraft: { input: 'unsent', attachments: [] } }
+    useChatStore.setState({ sessions: { [lead]: chat } })
+    renderShell(layout)
+    const tabs = useTabStore.getState()
+    const guardedLength = window.history.length
+    act(() => { tabs.openTeamWorkbenchTab(lead, 'Review') })
+    const workbench = useTabStore.getState().tabs.find(tab => tab.type === 'team')!.sessionId
+    expect(screen.getByTestId('routed-page')).toHaveTextContent(workbench)
+    expect(screen.queryByTestId('mobile-top-bar')).not.toBeInTheDocument()
+    expect(window.history.state).toEqual({ agentMatesMobileGuard: true })
+    if (layout === 'tablet') {
+      const pane = within(screen.getByTestId('mobile-tablet-pane'))
+      expect((await pane.findByText('Fix login i18n')).closest('button')).toHaveAttribute('aria-current', 'true')
+    }
+
+    act(() => { tabs.openTeamMemberTab(lead, 'worker@review', 'Worker') })
+    expect(screen.getByTestId('mobile-top-bar')).toHaveTextContent('Worker')
+    fireEvent.click(screen.getByTestId('mobile-back'))
+    await waitFor(() => expect(useTabStore.getState().activeTabId).toBe(workbench))
+    await systemBack()
+    expect(useTabStore.getState().activeTabId).toBe(lead)
+    expect(useTabStore.getState().tabs.map(tab => tab.sessionId)).toEqual([lead])
+    expect(useChatStore.getState().sessions[lead]).toBe(chat)
+    expect(connectToSession).not.toHaveBeenCalled()
+    expect(disconnectSession).not.toHaveBeenCalled()
+    expect(window.history.state).toEqual({ agentMatesMobileGuard: true })
+    expect(window.history.length).toBe(guardedLength)
+  })
+
+  it('returns a directly opened member to the chat even with a background workbench', async () => {
+    const lead = 's-login'
+    const tabs = useTabStore.getState()
+    tabs.openTab(lead, 'Fix login i18n')
+    const workbench = tabs.openTeamWorkbenchTab(lead, 'Review')
+    tabs.setActiveTab(lead)
+    renderShell()
+    act(() => { tabs.openTeamMemberTab(lead, 'worker@review', 'Worker') })
+    fireEvent.click(screen.getByTestId('mobile-back'))
+    await waitFor(() => expect(useTabStore.getState().activeTabId).toBe(lead))
+    expect(useTabStore.getState().tabs.map(tab => tab.sessionId)).toEqual([lead, workbench])
+  })
+
+  it('does not send a member back to a replacement workbench with the same id', async () => {
+    const tabs = useTabStore.getState()
+    tabs.openTab('s-login', 'Fix login i18n')
+    const workbench = tabs.openTeamWorkbenchTab('s-login', 'Review')
+    renderShell()
+    expect(useTabStore.getState().activeTabId).toBe(workbench)
+    act(() => { tabs.openTeamMemberTab('s-login', 'worker@review', 'Worker') })
+    const member = useTabStore.getState().activeTabId
+    act(() => {
+      tabs.closeTab(workbench)
+      tabs.openTeamWorkbenchTab('s-login', 'Replacement')
+      tabs.setActiveTab(member)
+    })
+    await systemBack()
+    expect(useTabStore.getState().activeTabId).toBe('s-login')
+    expect(useTabStore.getState().tabs.map(tab => tab.sessionId)).toEqual(['s-login', workbench])
+  })
+
+  it('closes a tablet session menu before leaving the team workbench', async () => {
+    const tabs = useTabStore.getState()
+    tabs.openTab('s-login', 'Fix login i18n')
+    const workbench = tabs.openTeamWorkbenchTab('s-login', 'Review')
+    renderShell('tablet')
+    expect(useTabStore.getState().activeTabId).toBe(workbench)
+    fireEvent.contextMenu(await screen.findByText('Draft release notes'))
+    expect(screen.getByTestId('mobile-session-actions')).toBeVisible()
+    await systemBack()
+    expect(screen.queryByTestId('mobile-session-actions')).toBeNull()
+    expect(useTabStore.getState().activeTabId).toBe(workbench)
+    await systemBack()
+    expect(useTabStore.getState().activeTabId).toBe('s-login')
+  })
+
+  it('keeps a team tab with no matching lead out of the phone route', async () => {
+    const tabs = useTabStore.getState()
+    tabs.openTab('s-login', 'Fix login i18n')
+    const orphan = tabs.openTeamWorkbenchTab('missing', 'Review')
+    renderShell()
+    expect(await screen.findByTestId('mobile-session-list')).toBeVisible()
+    expect(useTabStore.getState().activeTabId).toBeNull()
+    expect(useTabStore.getState().tabs.map(tab => tab.sessionId)).toContain(orphan)
+    expect(connectToSession).not.toHaveBeenCalled()
+  })
+
   it('sends a desktop-only tab home instead of showing a blank frame', async () => {
     seed({
       tabs: [{ sessionId: '__terminal__1', title: 'Terminal', type: 'terminal', status: 'idle' }],
@@ -400,6 +495,46 @@ describe('MobileShell', () => {
     expect(useTabStore.getState().activeTabId).toBeNull()
     expect(screen.getByTestId('new-task-page')).toHaveTextContent('new task in /work/cc-haha')
     expect(screen.queryByTestId('mobile-new-task-sheet')).not.toBeInTheDocument()
+  })
+
+  it('uses the shared activity snapshot on the drawer button without starting another poll', () => {
+    const workspace = new PhoneWorkspace({ postMessage: vi.fn() })
+    const onShowSidebar = vi.fn()
+    const props = { workspace, onShowSidebar, onSettings: vi.fn() }
+    const liveActivity = new Map([['s-release', 'waiting']] as const)
+    const { rerender } = render(<MobileWorkspaceBar {...props} activeSessionId="s-login" liveActivity={liveActivity} />)
+    const menu = screen.getByRole('button', { name: 'sidebar.expand' })
+    expect(menu).toHaveAttribute('aria-controls', 'sidebar-shell')
+    expect(within(menu.parentElement!).getByTestId('mobile-attention-dot')).toBeVisible()
+    fireEvent.click(menu)
+    expect(onShowSidebar).toHaveBeenCalledOnce()
+    rerender(<MobileWorkspaceBar {...props} activeSessionId="s-release" liveActivity={liveActivity} />)
+    expect(screen.queryByTestId('mobile-attention-dot')).toBeNull()
+    rerender(<MobileWorkspaceBar {...props} activeSessionId={null} liveActivity={liveActivity} onShowSidebar={undefined} />)
+    expect(screen.queryByRole('button', { name: 'sidebar.expand' })).toBeNull()
+    expect(screen.queryByTestId('mobile-attention-dot')).toBeNull()
+    expect(sessionsApi.getLiveStatus).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    { name: 'paired', projectRoot: undefined, canStartPhone: true, shortcut: true },
+    { name: 'paired only', projectRoot: undefined, canStartPhone: false, shortcut: false },
+    { name: 'local', projectRoot: '/projects', canStartPhone: true, shortcut: false },
+  ])('keeps device and tools shortcuts for $name and honors the phone capability', ({ name, projectRoot, canStartPhone, shortcut }) => {
+    const postMessage = vi.fn()
+    const workspace = new PhoneWorkspace({ postMessage })
+    Object.assign(workspace, { name, projectRoot, canStartPhone })
+    const onSettings = vi.fn()
+    render(<MobileWorkspaceBar workspace={workspace} activeSessionId={null} onSettings={onSettings} />)
+    fireEvent.click(screen.getByText(name))
+    fireEvent.click(screen.getByRole('button', { name: 'mobile.workspace.phoneTools' }))
+    fireEvent.click(screen.getByRole('button', { name: 'sidebar.settings' }))
+    expect(onSettings).toHaveBeenCalledOnce()
+    const local = screen.queryByRole('button', { name: 'mobile.workspace.returnToPhone' })
+    expect(Boolean(local)).toBe(shortcut)
+    if (local) fireEvent.click(local)
+    const pages = shortcut ? ['hosts', 'dashboard', 'phone'] : ['hosts', 'dashboard']
+    expect(postMessage.mock.calls.map(([data]) => JSON.parse(data))).toEqual(pages.map(page => ({ type: 'navigate', page })))
   })
 
   it('puts the parallel work behind a pill in the session bar, once there is some', async () => {

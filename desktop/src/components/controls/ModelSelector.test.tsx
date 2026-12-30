@@ -32,7 +32,7 @@ import { useHahaDeepSeekOAuthStore } from '../../stores/hahaDeepSeekOAuthStore'
 
 import { useProviderStore } from '../../stores/providerStore'
 
-import { useSessionRuntimeStore } from '../../stores/sessionRuntimeStore'
+import { draftRuntimeKey, useSessionRuntimeStore } from '../../stores/sessionRuntimeStore'
 
 import { translate, type TranslationKey } from '../../i18n'
 
@@ -46,7 +46,9 @@ import { useUIStore } from '../../stores/uiStore'
 
 import { useMagpieStore } from '../../stores/magpieStore'
 
-import { api } from '../../api/client'
+import { api, ApiError } from '../../api/client'
+import { endConnection } from '../../api/connectionLifetime'
+import { modelsApi } from '../../api/models'
 import { wsManager } from '../../api/websocket'
 import { providersApi } from '../../api/providers'
 import * as phone from '../../lib/phoneWorkspace'
@@ -1113,13 +1115,19 @@ describe('ModelSelector', () => {
     )
 
     const trigger = screen.getByRole('button', { name: 'Model' })
-    expect(trigger.parentElement).toHaveClass('h-10', 'border-[var(--color-border)]')
+    expect(trigger.parentElement).toHaveClass(
+      'h-10', 'rounded-[var(--radius-md)]', 'border', 'border-[var(--color-outline)]',
+      'shadow-[var(--shadow-control-lift)]', 'hover:border-[var(--color-border-strong)]',
+    )
     fireEvent.click(trigger)
     const dropdown = screen.getByTestId('model-selector-dropdown')
     expect(within(dropdown).queryByRole('option', { name: /Alpha/ })).not.toBeInTheDocument()
+    expect(within(dropdown).getByRole('option', { name: /Inherit from parent/ })).toHaveAttribute('aria-selected', 'true')
     fireEvent.click(within(dropdown).getByRole('option', { name: /Provider Model/ }))
 
-    expect(onChange).toHaveBeenCalledWith('provider-model')
+    expect(onChange).toHaveBeenCalledExactlyOnceWith('provider-model')
+    expect(screen.queryByRole('listbox')).toBeNull()
+    expect(useSettingsStore.getState().currentModel).toEqual(MODELS[0])
   })
 
   it('routes uncontrolled model changes through settings actions', async () => {
@@ -1250,6 +1258,28 @@ describe('ModelSelector', () => {
       expect(useChatStore.getState().setSessionRuntime).not.toHaveBeenCalled()
       expect(useSessionRuntimeStore.getState().selections).toEqual({ first: selection, second: selection })
       expect(screen.queryByRole('listbox')).toBeNull()
+    })
+
+    it('retires the search and rejects old model clicks when a new host reuses the same ids', async () => {
+      const onModelSelected = vi.fn()
+      render(<ModelSelector {...props} onModelSelected={onModelSelected} />)
+      await clickByRole(/Alpha/)
+      fireEvent.change(screen.getByRole('combobox'), { target: { value: 'beta' } })
+      const stale = screen.getByRole('option', { name: /Beta/ })
+      act(() => {
+        endConnection()
+        fireEvent.click(stale)
+      })
+      expect(useChatStore.getState().setSessionRuntime).not.toHaveBeenCalled()
+      expect(useSessionRuntimeStore.getState().selections.first).toEqual(selection)
+      expect(onModelSelected).not.toHaveBeenCalled()
+      expect(screen.queryByRole('listbox')).toBeNull()
+      await clickByRole(/Alpha/)
+      expect(screen.getByRole('combobox')).toHaveValue('')
+      await clickByRole(/Beta/, 'option')
+      expect(useChatStore.getState().setSessionRuntime).toHaveBeenCalledExactlyOnceWith(
+        'first', expect.objectContaining({ modelId: 'beta' }),
+      )
     })
 
     it('retires the effort popover instead of applying its next step to the new session', async () => {
@@ -2692,6 +2722,177 @@ describe('ModelSelector provider availability', () => {
     await clickByRole(/saved-model/, 'option')
     expect(useSessionRuntimeStore.getState().selections.__draft__).toMatchObject({
       providerId: saved.id, modelId: saved.models.main,
+    })
+  })
+
+  it('keeps a replacement model on the original phone draft without configuring a live session', async () => {
+    mockPhone('local')
+    useProviderStore.setState({ providers: [legacy, saved], activeId: saved.id })
+    const setSessionRuntime = vi.fn()
+    useChatStore.setState({ setSessionRuntime })
+    const key = draftRuntimeKey('/phone/projects/Notes')
+    const other = draftRuntimeKey('/phone/projects/Inbox')
+    const unavailable = { providerId: legacy.id, modelId: legacy.models.main }
+    useSessionRuntimeStore.setState({ selections: { [key]: unavailable, [other]: unavailable } })
+    render(<ModelSelector runtimeKey={key} />)
+    await clickByRole('Select model')
+    await clickByRole(/saved-model/, 'option')
+    const { selections } = useSessionRuntimeStore.getState()
+    expect(selections[key]).toMatchObject({ providerId: saved.id, modelId: saved.models.main })
+    expect(selections[other]).toEqual(unavailable)
+    expect(setSessionRuntime).not.toHaveBeenCalled()
+  })
+
+  describe('default model for the active provider', () => {
+    const provider = { ...saved, hasModelCatalog: false }
+    const catalog = { provider: { id: saved.id, name: saved.name }, models: MODELS }
+
+    beforeEach(() => {
+      mockPhone('remote')
+      useProviderStore.setState({ providers: [provider], activeId: provider.id })
+      useSettingsStore.setState({ modelCatalogProviderId: provider.id })
+      vi.spyOn(providersApi, 'authStatus').mockResolvedValue({ hasAuth: true, source: 'agentmates-provider' })
+      vi.spyOn(modelsApi, 'list').mockResolvedValue(catalog)
+      vi.spyOn(modelsApi, 'getCurrent').mockResolvedValue({ model: MODELS[1]!, providerId: provider.id })
+      vi.spyOn(api, 'put').mockResolvedValue({ ok: true, model: 'beta' })
+    })
+
+    async function chooseBeta(lockedProviderId: string | null = provider.id) {
+      render(<ModelSelector appearance="field" ariaLabel="Default model" lockedProviderId={lockedProviderId} />)
+      const trigger = screen.getByRole('button', { name: 'Default model' })
+      await clickByRole('Default model')
+      await clickByRole(/Beta/, 'option')
+      return trigger
+    }
+
+    it('writes only the bound default and leaves existing drafts and live sessions intact', async () => {
+      const selected = { providerId: saved.id, modelId: 'alpha' }
+      const selections = { [draftRuntimeKey('/phone/projects/Notes')]: selected, session: selected }
+      useSessionRuntimeStore.setState({ selections })
+      const trigger = await chooseBeta()
+      expect(trigger).toHaveTextContent('Beta')
+      expect(trigger).toBeEnabled()
+      expect(providersApi.authStatus).toHaveBeenCalledExactlyOnceWith(provider.id)
+      expect(modelsApi.list).toHaveBeenCalledOnce()
+      expect(api.put).toHaveBeenCalledExactlyOnceWith('/api/models/current', {
+        modelId: 'beta', expectedProviderId: provider.id,
+      })
+      expect(useSessionRuntimeStore.getState().selections).toEqual(selections)
+      expect(useProviderStore.getState().providers).toEqual([provider])
+    })
+
+    it.each(['revoked', 'missing model', 'different provider', 'authorized'])(
+      'uses one projected catalog as the authorization and active model check (%s)',
+      async outcome => {
+        useProviderStore.setState({ providers: [{ ...provider, hasModelCatalog: true }] })
+        const response = {
+          provider: { ...catalog.provider, id: outcome === 'different provider' ? 'other' : provider.id },
+          hasAuth: outcome !== 'revoked',
+          models: outcome === 'missing model' ? [MODELS[0]!] : MODELS,
+        }
+        vi.mocked(modelsApi.list).mockResolvedValue(response)
+        const trigger = await chooseBeta()
+        expect(modelsApi.list).toHaveBeenCalledOnce()
+        expect(providersApi.authStatus).not.toHaveBeenCalled()
+        if (outcome === 'authorized') {
+          expect(trigger).toHaveTextContent('Beta')
+          expect(api.put).toHaveBeenCalledOnce()
+        } else {
+          expect(trigger).toHaveTextContent('Alpha')
+          const alert = screen.getByRole('alert')
+          expect(trigger).toHaveAttribute('aria-describedby', alert.id)
+          expect(api.put).not.toHaveBeenCalled()
+        }
+      },
+    )
+
+    it.each([false, true])('checks Claude authorization explicitly for a null default provider (authorized: %s)', async hasAuth => {
+      useProviderStore.setState({ providers: [], activeId: null })
+      useSettingsStore.setState({ modelCatalogProviderId: null })
+      vi.mocked(providersApi.authStatus).mockResolvedValue({ hasAuth, source: hasAuth ? 'claude-oauth' : 'none' })
+      vi.mocked(modelsApi.list).mockResolvedValue({ provider: null, models: MODELS })
+      vi.mocked(modelsApi.getCurrent).mockResolvedValue({ providerId: null, model: MODELS[1]! })
+      const trigger = await chooseBeta(null)
+      expect(providersApi.authStatus).toHaveBeenCalledExactlyOnceWith('claude-official')
+      if (hasAuth) {
+        expect(trigger).toHaveTextContent('Beta')
+        expect(api.put).toHaveBeenCalledExactlyOnceWith('/api/models/current', { modelId: 'beta', expectedProviderId: null })
+      } else {
+        expect(screen.getByRole('alert')).toHaveTextContent('Credentials missing')
+        expect(modelsApi.list).not.toHaveBeenCalled()
+        expect(api.put).not.toHaveBeenCalled()
+      }
+    })
+
+    it.each(['account', 'host', 'catalog'])('drops a slow check after the %s changes under the same id', async change => {
+      let allow!: (access: Awaited<ReturnType<typeof providersApi.authStatus>>) => void
+      vi.mocked(providersApi.authStatus).mockReturnValueOnce(new Promise(resolve => { allow = resolve }))
+      const trigger = await chooseBeta()
+      expect(trigger).toBeDisabled()
+      expect(trigger).toHaveAttribute('aria-busy', 'true')
+      expect(modelsApi.list).not.toHaveBeenCalled()
+      await act(async () => {
+        if (change === 'host') {
+          endConnection()
+          useProviderStore.setState({ providers: [provider], activeId: provider.id, hasLoadedProviders: true })
+          useSettingsStore.setState({ availableModels: MODELS, currentModel: MODELS[0], modelCatalogProviderId: provider.id })
+        } else if (change === 'account') {
+          useProviderStore.setState({ providers: [{ ...provider, baseUrl: 'https://changed.invalid' }] })
+        } else {
+          useSettingsStore.setState({ availableModels: [...MODELS] })
+        }
+        allow({ hasAuth: true, source: 'agentmates-provider' })
+      })
+      expect(screen.getByRole('button', { name: 'Default model' })).toBeEnabled()
+      expect(screen.queryByRole('alert')).toBeNull()
+      expect(modelsApi.list).not.toHaveBeenCalled()
+      expect(api.put).not.toHaveBeenCalled()
+    })
+
+    it('checks the active provider again after authentication even if both offer the model', async () => {
+      vi.mocked(modelsApi.list).mockResolvedValue({ ...catalog, provider: { id: 'other', name: 'Other' } })
+      await chooseBeta()
+      expect(screen.getByRole('alert')).toHaveTextContent(l('model.configurationApplyFailed'))
+      expect(api.put).not.toHaveBeenCalled()
+    })
+
+    it('distinguishes a failed check from an unconfirmed write and allows a fresh choice', async () => {
+      vi.mocked(providersApi.authStatus).mockRejectedValueOnce(new Error('private error'))
+      const trigger = await chooseBeta()
+      expect(screen.getByRole('alert')).toHaveTextContent(l('publicAccess.genericError'))
+      expect(api.put).not.toHaveBeenCalled()
+      expect(trigger).toBeEnabled()
+      await clickByRole('Default model')
+      await clickByRole(/Beta/, 'option')
+      expect(screen.queryByRole('alert')).toBeNull()
+      expect(trigger).toHaveTextContent('Beta')
+      expect(api.put).toHaveBeenCalledOnce()
+    })
+
+    it.each(['different', 'failed', 'conflicting'])('never replays an accepted write after a %s readback', async result => {
+      if (result === 'different') vi.mocked(modelsApi.getCurrent).mockResolvedValue({ model: MODELS[0]! })
+      else vi.mocked(modelsApi.getCurrent).mockRejectedValue(
+        result === 'conflicting' ? new ApiError(409, { error: 'CONFLICT' }) : new Error('readback failed'),
+      )
+      const trigger = await chooseBeta()
+      expect(screen.getByRole('alert')).toHaveTextContent(l('model.configurationUnconfirmed'))
+      expect(trigger).toHaveTextContent('Alpha')
+      expect(trigger).toBeEnabled()
+      expect(api.put).toHaveBeenCalledOnce()
+    })
+
+    it('reports a rejected bound write even when the store refresh replaces the provider', async () => {
+      const notify = vi.spyOn(useUIStore.getState(), 'addToast').mockImplementation(() => {})
+      const fetchAll = vi.fn().mockResolvedValue(undefined)
+      useSettingsStore.setState({ fetchAll })
+      vi.spyOn(providersApi, 'list').mockResolvedValue({ providers: [legacy], activeId: legacy.id })
+      vi.mocked(api.put).mockRejectedValueOnce(new ApiError(409, { error: 'CONFLICT' }))
+      await chooseBeta()
+      await waitFor(() => expect(notify).toHaveBeenCalledWith({ type: 'error', message: l('model.configurationApplyFailed') }))
+      expect(api.put).toHaveBeenCalledOnce()
+      expect(providersApi.list).toHaveBeenCalledOnce()
+      expect(fetchAll).toHaveBeenCalledOnce()
+      expect(useProviderStore.getState().activeId).toBe(legacy.id)
     })
   })
 

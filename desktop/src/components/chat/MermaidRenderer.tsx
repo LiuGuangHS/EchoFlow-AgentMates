@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, useCallback } from 'react'
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useCallback } from 'react'
 import DOMPurify from 'dompurify'
 import mermaid from 'mermaid'
 import { Spinner } from '@/components/ui/Spinner'
@@ -405,13 +405,15 @@ function parseSvgMetrics(svg: string): SvgMetrics | null {
 
 export function MermaidRenderer({ code }: Props) {
   const t = useTranslation()
+  const errorId = useId()
   const theme = useUIStore((state) => state.theme)
   const containerRef = useRef<HTMLDivElement>(null)
   const previewViewportRef = useRef<HTMLDivElement>(null)
   const previewContentRef = useRef<HTMLDivElement>(null)
   const dragStateRef = useRef<DragState | null>(null)
-  const [svg, setSvg] = useState<string | null>(null)
-  const [error, setError] = useState<string | null>(null)
+  const [result, setResult] = useState<{ code: string; svg: string | null; error: string | null } | null>(null)
+  const svg = result?.code === code ? result.svg : null
+  const error = result?.code === code ? result.error : null
   const [previewOpen, setPreviewOpen] = useState(false)
   const [previewZoom, setPreviewZoom] = useState(1)
   const [previewFitMode, setPreviewFitMode] = useState(true)
@@ -453,14 +455,12 @@ export function MermaidRenderer({ code }: Props) {
     mermaid.render(id, renderCode).then(
       ({ svg: renderedSvg }) => {
         if (!cancelled) {
-          setSvg(normalizeMermaidSvg(renderedSvg, lineColor))
-          setError(null)
+          setResult({ code, svg: normalizeMermaidSvg(renderedSvg, lineColor), error: null })
         }
       },
       (err) => {
         if (!cancelled) {
-          setError(String(err?.message || err))
-          setSvg(null)
+          setResult({ code, svg: null, error: String(err?.message || err) })
         }
       },
     )
@@ -646,16 +646,22 @@ export function MermaidRenderer({ code }: Props) {
       }
     : undefined
 
-  if (error) {
+  if (error !== null) {
     return (
-      <div className="my-4 overflow-hidden rounded-[var(--radius-md)] border border-[var(--color-error-soft-hover)]">
-        <div className="flex h-[30px] items-center gap-1.5 border-b border-[var(--color-error-soft-hover)] bg-[var(--color-error-container)] px-3 text-[11px] font-medium text-[var(--color-on-error-container)]">
-          <CircleAlert size={13} strokeWidth={1.75} aria-hidden="true" />
-          {t('mermaid.renderError')}
+      <div role="group" aria-describedby={errorId} className="my-4 overflow-hidden rounded-[var(--radius-md)] border border-[var(--color-error-soft-hover)] bg-[var(--color-code-bg)]">
+        <div className="flex min-h-[30px] items-center gap-1.5 border-b border-[var(--color-error-soft-hover)] bg-[var(--color-error-container)] pl-3 pr-1.5 text-[11px] font-medium text-[var(--color-on-error-container)]">
+          <CircleAlert size={13} strokeWidth={1.75} aria-hidden="true" className="shrink-0" />
+          <span className="min-w-0 flex-1">{t('mermaid.renderError')}</span>
+          <DetailCopyButton text={code} />
         </div>
-        <div className="bg-[var(--color-error-soft)] px-3 py-2 font-mono text-[11px] text-[var(--color-on-error-container)]">
+        <div id={errorId} role="alert" className="whitespace-pre-wrap bg-[var(--color-error-container)] px-3 py-2 font-mono text-[11px] text-[var(--color-on-error-container)] [overflow-wrap:anywhere]">
           {error}
         </div>
+        <pre
+          data-code-viewer-content=""
+          tabIndex={0}
+          className="max-h-[420px] overflow-auto whitespace-pre px-3 py-2 font-mono text-[13px] text-[var(--color-code-fg)]"
+        >{code}</pre>
       </div>
     )
   }

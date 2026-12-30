@@ -5,6 +5,7 @@ import { Button } from '@/components/ui/Button'
 import { useTranslation } from '../../i18n'
 import { IconButton } from '@/components/ui/IconButton'
 import { MobileAttentionDot } from '../layout/MobileAttentionDot'
+import type { LiveActivityMap } from './useLiveSessionActivity'
 
 type Props = {
   title: ReactNode
@@ -61,8 +62,10 @@ export function MobileTopBar({ title, leading, subtitle, onBack, backLabel, acti
   )
 }
 
-export function MobileWorkspaceBar({ workspace, onShowSidebar, onSettings }: {
+export function MobileWorkspaceBar({ workspace, activeSessionId, liveActivity, onShowSidebar, onSettings }: {
   workspace: PhoneWorkspace
+  activeSessionId: string | null
+  liveActivity?: LiveActivityMap
   onShowSidebar?: () => void
   onSettings: () => void
 }) {
@@ -70,8 +73,11 @@ export function MobileWorkspaceBar({ workspace, onShowSidebar, onSettings }: {
   return (
     <MobileTopBar
       leading={onShowSidebar && (
-        <IconButton size="2xl" label={t('sidebar.expand')} aria-controls="sidebar-shell"
-          icon={<PanelLeft size={20} strokeWidth={1.75} aria-hidden="true" />} onClick={onShowSidebar} />
+        <span className="relative inline-flex shrink-0">
+          <IconButton size="2xl" label={t('sidebar.expand')} aria-controls="sidebar-shell"
+            icon={<PanelLeft size={20} strokeWidth={1.75} aria-hidden="true" />} onClick={onShowSidebar} />
+          <MobileAttentionDot activeSessionId={activeSessionId} liveActivity={liveActivity} />
+        </span>
       )}
       title={
         <Button size="base" variant="ghost" className="min-h-11 max-w-full"
@@ -83,7 +89,7 @@ export function MobileWorkspaceBar({ workspace, onShowSidebar, onSettings }: {
       }
       trailing={
         <>
-          {!workspace.projectRoot && (
+          {!workspace.projectRoot && workspace.canStartPhone && (
             <IconButton size="2xl" tone="secondary" label={t('mobile.workspace.returnToPhone')}
               icon={<Smartphone size={20} strokeWidth={1.75} aria-hidden="true" />}
               onClick={() => workspace.navigate('phone')} />

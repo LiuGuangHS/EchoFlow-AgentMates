@@ -1,12 +1,70 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-const apiGetMock = vi.hoisted(() => vi.fn())
+const { apiGetMock, apiPutMock } = vi.hoisted(() => ({ apiGetMock: vi.fn(), apiPutMock: vi.fn() }))
 
-vi.mock('./client', () => ({
-  api: { get: apiGetMock },
+vi.mock('./client', async importOriginal => ({
+  ...await importOriginal<typeof import('./client')>(),
+  api: { get: apiGetMock, put: apiPutMock },
 }))
 
-import { modelsApi } from './models'
+import { ApiError } from './client'
+import { ModelWriteConflictError, modelsApi, queueModelWrite } from './models'
+
+describe('modelsApi.setCurrent', () => {
+  afterEach(() => vi.clearAllMocks())
+
+  it('preserves the exact picker ID without inferring a tier from catalog metadata', async () => {
+    const model = { id: 'local:7b', name: 'Local', context: '1m', description: '' }
+    apiGetMock.mockResolvedValueOnce({ providerId: 'saved', model, selectedModelId: 'local:7b:1m' })
+    expect(await modelsApi.getCurrent()).toMatchObject({ providerId: 'saved', model: { ...model, id: 'local:7b:1m' } })
+    apiGetMock.mockResolvedValueOnce({ model })
+    expect(await modelsApi.getCurrent()).toEqual({ model })
+  })
+
+  it('preserves omitted, Claude and saved targets for model and effort requests', async () => {
+    await modelsApi.setCurrent('legacy')
+    await modelsApi.setCurrent('official', null)
+    await modelsApi.setCurrent('local:7b', 'saved')
+    await modelsApi.setEffort('low')
+    await modelsApi.setEffort('medium', null)
+    await modelsApi.setEffort('high', 'saved')
+    expect(apiPutMock.mock.calls).toEqual([
+      ['/api/models/current', { modelId: 'legacy' }],
+      ['/api/models/current', { modelId: 'official', expectedProviderId: null }],
+      ['/api/models/current', { modelId: 'local:7b', expectedProviderId: 'saved' }],
+      ['/api/effort', { level: 'low' }],
+      ['/api/effort', { level: 'medium', expectedProviderId: null }],
+      ['/api/effort', { level: 'high', expectedProviderId: 'saved' }],
+    ])
+  })
+
+  it('leaves unbound conflicts and rejected authorization intact', async () => {
+    const legacy = new ApiError(409, { message: 'Legacy conflict' })
+    const denied = new ApiError(403, { message: 'No longer authorized' })
+    apiPutMock.mockRejectedValueOnce(legacy).mockRejectedValueOnce(denied)
+    await expect(modelsApi.setCurrent('old')).rejects.toBe(legacy)
+    await expect(modelsApi.setCurrent('new', 'saved')).rejects.toBe(denied)
+    expect(apiPutMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('identifies a bound PUT conflict and preserves the host error', async () => {
+    const conflict = new ApiError(409, { error: 'CONFLICT', message: 'Provider changed' })
+    apiPutMock.mockRejectedValueOnce(conflict)
+    const write = modelsApi.setCurrent('shared', null)
+    await expect(write).rejects.toBeInstanceOf(ModelWriteConflictError)
+    await expect(write).rejects.toMatchObject({ status: 409, body: conflict.body, message: conflict.message })
+    expect(apiPutMock).toHaveBeenCalledExactlyOnceWith('/api/models/current', { modelId: 'shared', expectedProviderId: null })
+  })
+
+  it('preserves a 409 from a pending activation without dispatching a choice', async () => {
+    const conflict = new ApiError(409, { error: 'CONFLICT' })
+    const activation = queueModelWrite(async () => { throw conflict }, 'activate')
+    const choice = modelsApi.setCurrent('shared', 'saved')
+    await expect(activation).rejects.toBe(conflict)
+    await expect(choice).rejects.toBe(conflict)
+    expect(apiPutMock).not.toHaveBeenCalled()
+  })
+})
 
 describe('modelsApi.catalog', () => {
   afterEach(() => vi.clearAllMocks())

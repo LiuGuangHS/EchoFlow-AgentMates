@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { api } from '../api/client'
+import { api, ApiError } from '../api/client'
 import { endConnection } from '../api/connectionLifetime'
 import { useSettingsStore } from './settingsStore'
 import * as phone from '../lib/phoneWorkspace'
@@ -451,7 +451,7 @@ describe('providerStore runtime refresh', () => {
     const { useProviderStore } = await import('./providerStore')
     await useProviderStore.getState().activateProvider(provider.id)
 
-    expect(api.put).toHaveBeenCalledExactlyOnceWith('/api/models/current', { modelId: 'model-main' })
+    expect(api.put).toHaveBeenCalledExactlyOnceWith('/api/models/current', { modelId: 'model-main', expectedProviderId: provider.id })
     expect(useSettingsStore.getState().currentModel?.id).toBe('model-main')
   })
 
@@ -466,7 +466,7 @@ describe('providerStore runtime refresh', () => {
     const { useProviderStore } = await import('./providerStore')
     await useProviderStore.getState().updateProvider(provider.id, { models: provider.models })
 
-    expect(api.put).toHaveBeenCalledExactlyOnceWith('/api/models/current', { modelId: 'model-flash' })
+    expect(api.put).toHaveBeenCalledExactlyOnceWith('/api/models/current', { modelId: 'model-flash', expectedProviderId: provider.id })
     expect(useSettingsStore.getState().currentModel?.id).toBe('model-flash')
   })
 })
@@ -510,6 +510,209 @@ describe('current provider writes', () => {
     return { started: started.promise, release: finish.resolve }
   }
 
+  it('keeps the Magpie creation receipt without reloading a replacement connection', async () => {
+    const { useProviderStore } = await import('./providerStore')
+    const input = { presetId: 'magpie', name: 'Magpie', apiKey: '', baseUrl: 'http://127.0.0.1:4100', models: a.models }
+    const created = makeProvider(input)
+    const pending = deferred<{ provider: SavedProvider }>()
+    providersApiMock.create.mockReturnValueOnce(pending.promise)
+    const receipt = useProviderStore.getState().createProvider(input)
+    endConnection()
+    endConnection()
+    pending.resolve({ provider: created })
+
+    await expect(receipt).resolves.toEqual(created)
+    expect(providersApiMock.create).toHaveBeenCalledOnce()
+    expect(providersApiMock.list).not.toHaveBeenCalled()
+    expect(useProviderStore.getState().hasLoadedProviders).toBe(false)
+  })
+
+  it.each(['before queue', 'while queued'])('cancels a retired activation %s without dispatching or acknowledging it', async timing => {
+    const { useProviderStore } = await import('./providerStore')
+    const prior = deferred<void>()
+    vi.mocked(api.put).mockReturnValueOnce(prior.promise)
+    const selecting = modelsApi.setCurrent('pending', b.id)
+    let current = timing === 'while queued'
+    const request = { isCurrent: vi.fn(() => current), onAccepted: vi.fn() }
+    const activation = useProviderStore.getState().activateProvider(a.id, request)
+    const checkedImmediately = request.isCurrent.mock.calls.length
+    current = false
+    prior.resolve()
+    await selecting
+    await expect(activation).rejects.toMatchObject({ name: 'AbortError' })
+    expect(checkedImmediately).toBe(1)
+    expect(request.onAccepted).not.toHaveBeenCalled()
+    expect(providersApiMock.activate).not.toHaveBeenCalled()
+    expect(providersApiMock.list).not.toHaveBeenCalled()
+    expect(useProviderStore.getState().activeId).toBe(b.id)
+  })
+
+  it('acknowledges a successful activation once before the refresh and preserves a newer choice', async () => {
+    const { useProviderStore } = await import('./providerStore')
+    const held = holdList()
+    const onAccepted = vi.fn(() => useProviderStore.getState().activeId)
+    const activation = useProviderStore.getState().activateProvider(a.id, { isCurrent: () => true, onAccepted })
+    await held.started
+    const accepted = onAccepted.mock.results[0]?.value
+    await useSettingsStore.getState().setModel('chosen', a.id)
+    held.release()
+    await activation
+    expect(accepted).toBe(a.id)
+    expect(onAccepted).toHaveBeenCalledOnce()
+    expect(api.put).toHaveBeenCalledExactlyOnceWith('/api/models/current', { modelId: 'chosen', expectedProviderId: a.id })
+    expect(useSettingsStore.getState().currentModel?.id).toBe('chosen')
+  })
+
+  it('does not acknowledge a rejected activation or dispatch the queued choice', async () => {
+    const { useProviderStore } = await import('./providerStore')
+    const onAccepted = vi.fn()
+    const conflict = new ApiError(409, { message: 'Changed before activation' })
+    providersApiMock.activate.mockRejectedValueOnce(conflict)
+    const activation = useProviderStore.getState().activateProvider(a.id, { isCurrent: () => true, onAccepted })
+    const choice = useSettingsStore.getState().setModel('chosen', a.id)
+    await expect(activation).rejects.toBe(conflict)
+    await expect(choice).rejects.toBe(conflict)
+    expect(onAccepted).not.toHaveBeenCalled()
+    expect(api.put).not.toHaveBeenCalled()
+  })
+
+  it('acknowledges once when the host accepts activation but the current-model read then conflicts', async () => {
+    const { useProviderStore } = await import('./providerStore')
+    const onAccepted = vi.fn()
+    const conflict = new ApiError(409, { error: 'CONFLICT' })
+    providersApiMock.activate.mockImplementationOnce(async () => {
+      activeId = a.id
+      return { ok: true, modelSelectionCommitted: true, committedModelId: a.models.main }
+    })
+    vi.mocked(api.get).mockResolvedValueOnce({ models: [model(a.models.main)], provider: a })
+      .mockRejectedValueOnce(conflict)
+    await expect(useProviderStore.getState().activateProvider(a.id, { isCurrent: () => true, onAccepted }))
+      .rejects.toBe(conflict)
+    expect(onAccepted).toHaveBeenCalledOnce()
+    expect(useProviderStore.getState().activeId).toBe(a.id)
+    expect(providersApiMock.activate).toHaveBeenCalledOnce()
+    expect(api.put).not.toHaveBeenCalled()
+  })
+
+  it.each(['activate', 'edit'])('keeps a later same-provider choice after a committed %s receipt', async action => {
+    const { useProviderStore } = await import('./providerStore')
+    const receipt = { modelSelectionCommitted: true, committedModelId: a.models.main }
+    const edited = { ...b, models: a.models }
+    providersApiMock.list.mockImplementationOnce(async () => {
+      activeModel = 'later:choice:1m'
+      return { providers, activeId }
+    })
+    if (action === 'activate') {
+      providersApiMock.activate.mockImplementationOnce(async () => {
+        activeId = a.id
+        return { ok: true, ...receipt }
+      })
+      await useProviderStore.getState().activateProvider(a.id)
+    } else {
+      providersApiMock.update.mockImplementationOnce(async () => {
+        providers = [a, edited]
+        return { provider: edited, ...receipt }
+      })
+      await useProviderStore.getState().updateProvider(b.id, { models: edited.models })
+    }
+    expect(api.put).not.toHaveBeenCalled()
+    expect(useSettingsStore.getState()).toMatchObject({
+      modelCatalogProviderId: activeId, currentModel: { id: 'later:choice:1m' },
+    })
+  })
+
+  it('reports the successful edit separately from a failed refresh without resending the write', async () => {
+    const { useProviderStore } = await import('./providerStore')
+    providersApiMock.update.mockResolvedValueOnce({ provider: b, modelSelectionCommitted: true })
+    vi.mocked(api.get).mockRejectedValueOnce(new Error('offline'))
+    const saved = useProviderStore.getState().updateProvider(b.id, { models: b.models })
+    await expect(saved).rejects.toMatchObject({ name: 'ProviderRefreshError', message: 'offline' })
+    await expect(saved).rejects.not.toHaveProperty('provider')
+    expect(providersApiMock.update).toHaveBeenCalledOnce()
+    expect(api.put).not.toHaveBeenCalled()
+  })
+
+  it('refreshes the active catalog after a tier-only receipt without overwriting a later picker choice', async () => {
+    const { useProviderStore } = await import('./providerStore')
+    const flags = { main: true, fable: false, haiku: false, sonnet: false, opus: false }
+    const edited = { ...b, model1mSupport: flags }
+    providersApiMock.update.mockImplementationOnce(async () => {
+      providers = [a, edited]
+      activeModel = 'later'
+      return { provider: edited, modelSelectionCommitted: true, committedModelId: 'b-main[1m]' }
+    })
+    vi.mocked(api.get).mockResolvedValueOnce({ provider: b, models: [model('b-main[1m]')] })
+    await useProviderStore.getState().updateProvider(b.id, { model1mSupport: flags })
+    expect(useSettingsStore.getState()).toMatchObject({
+      modelCatalogProviderId: b.id, currentModel: { id: 'later' }, availableModels: [{ id: 'b-main[1m]' }],
+    })
+    expect(api.put).not.toHaveBeenCalled()
+  })
+
+  it('keeps explicit JSON changes in the provider write when the combined edit conflicts', async () => {
+    const { saveProviderEdit } = await import('./providerStore')
+    const conflict = new ApiError(409, { error: 'CONFLICT' })
+    const input = {
+      notes: 'editor',
+      expectedRevision: 'a'.repeat(64),
+      settingsChanges: [{ env: true, key: 'EXTRA', previous: 'before', value: 'after' }],
+    }
+    const legacySave = vi.fn(async () => {})
+    providersApiMock.update.mockRejectedValueOnce(conflict)
+    await expect(saveProviderEdit(b.id, input, legacySave)).rejects.toBe(conflict)
+    expect(legacySave).not.toHaveBeenCalled()
+    expect(providersApiMock.update).toHaveBeenCalledExactlyOnceWith(b.id, input)
+    expect(providersApiMock.list).not.toHaveBeenCalled()
+    await saveProviderEdit(b.id, { notes: 'legacy' }, legacySave)
+    expect(legacySave).toHaveBeenCalledOnce()
+    expect(providersApiMock.update).toHaveBeenLastCalledWith(b.id, { notes: 'legacy' })
+  })
+
+  it('forwards the editor revision unchanged through the queue and propagates a stale edit once', async () => {
+    const { useProviderStore } = await import('./providerStore')
+    const expectedRevision = 'a'.repeat(64)
+    const stale = new ApiError(409, { error: 'CONFLICT' })
+    providersApiMock.update.mockRejectedValueOnce(stale)
+    const prior = deferred<void>()
+    vi.mocked(api.put).mockReturnValueOnce(prior.promise)
+    const pending = modelsApi.setCurrent('earlier', b.id)
+    const edit = useProviderStore.getState().updateProvider(b.id, { expectedRevision, notes: 'change' })
+    const refreshed = { ...b, editRevision: 'b'.repeat(64) }
+    useProviderStore.setState({ providers: [a, refreshed] })
+    expect(providersApiMock.update).not.toHaveBeenCalled()
+    prior.resolve()
+    await pending
+    await expect(edit).rejects.toBe(stale)
+    expect(providersApiMock.update).toHaveBeenCalledExactlyOnceWith(b.id, { expectedRevision, notes: 'change' })
+    expect(useProviderStore.getState().providers[1]).toBe(refreshed)
+    expect(api.put).toHaveBeenCalledOnce()
+  })
+
+  it('skips repair if a second editor has already replaced the saved main on an older host', async () => {
+    const { useProviderStore } = await import('./providerStore')
+    const newer = { ...b, models: { ...b.models, main: 'newer' } }
+    providersApiMock.list.mockResolvedValueOnce({ providers: [a, newer], activeId: b.id })
+    activeModel = 'manual'
+    await useProviderStore.getState().updateProvider(b.id, { models: { ...b.models, main: 'earlier' } })
+    expect(api.put).not.toHaveBeenCalled()
+    expect(useSettingsStore.getState().currentModel?.id).toBe('manual')
+  })
+
+  it('keeps the effective 1M slot on an older host and repairs only a mismatched model', async () => {
+    const { useProviderStore } = await import('./providerStore')
+    const model1mSupport = { main: true, fable: false, haiku: false, sonnet: false, opus: false }
+    providers = [{ ...a, model1mSupport }, b]
+    activeModel = 'model-main[1m]'
+    await useProviderStore.getState().activateProvider(a.id)
+    expect(api.put).not.toHaveBeenCalled()
+    await useProviderStore.getState().updateProvider(a.id, {
+      models: { ...a.models, main: 'new:7b' }, model1mSupport,
+    })
+    expect(api.put).toHaveBeenCalledExactlyOnceWith('/api/models/current', {
+      modelId: 'new:7b[1m]', expectedProviderId: a.id,
+    })
+  })
+
   it('does not resend a main model already applied by the host on activation and edit', async () => {
     const { useProviderStore } = await import('./providerStore')
     providersApiMock.activate.mockImplementationOnce(async () => {
@@ -542,7 +745,7 @@ describe('current provider writes', () => {
       return { provider: edited }
     })
     await useProviderStore.getState().updateProvider(b.id, { models: edited.models })
-    expect(api.put).toHaveBeenCalledExactlyOnceWith('/api/models/current', { modelId: 'edited' })
+    expect(api.put).toHaveBeenCalledExactlyOnceWith('/api/models/current', { modelId: 'edited', expectedProviderId: b.id })
     expect(useSettingsStore.getState().currentModel?.id).toBe('edited')
   })
 
@@ -613,7 +816,10 @@ describe('current provider writes', () => {
     held.release()
     await first
     expect(api.put).toHaveBeenCalledTimes(2)
-    expect(vi.mocked(api.put).mock.calls.map(call => call[1])).toEqual([{ modelId: 'b-main' }, { modelId: 'a-current' }])
+    expect(vi.mocked(api.put).mock.calls.map(call => call[1])).toEqual([
+      { modelId: 'b-main', expectedProviderId: b.id },
+      { modelId: 'a-current', expectedProviderId: a.id },
+    ])
     expect(useProviderStore.getState().activeId).toBe(a.id)
     expect(useSettingsStore.getState().currentModel?.id).toBe('a-current')
   })
@@ -658,7 +864,7 @@ describe('current provider writes', () => {
     await useProviderStore.getState().fetchProviders()
     hold.resolve()
     await pending
-    expect(api.put).toHaveBeenCalledExactlyOnceWith('/api/models/current', { modelId: a.models.main })
+    expect(api.put).toHaveBeenCalledExactlyOnceWith('/api/models/current', { modelId: a.models.main, expectedProviderId: a.id })
     expect(useSettingsStore.getState().currentModel?.id).toBe(a.models.main)
   })
 
@@ -675,7 +881,7 @@ describe('current provider writes', () => {
     hold.resolve()
     await Promise.all(pending)
     expect(providersApiMock.activate.mock.calls).toEqual([[a.id], [b.id], [a.id]])
-    expect(api.put).toHaveBeenCalledExactlyOnceWith('/api/models/current', { modelId: a.models.main })
+    expect(api.put).toHaveBeenCalledExactlyOnceWith('/api/models/current', { modelId: a.models.main, expectedProviderId: a.id })
     expect(useProviderStore.getState().activeId).toBe(a.id)
   })
 
@@ -685,6 +891,30 @@ describe('current provider writes', () => {
     await useProviderStore.getState().activateProvider(a.id)
     expect(useProviderStore.getState().activeId).toBe(b.id)
     expect(api.put).not.toHaveBeenCalled()
+  })
+
+  it('reloads the actual provider after a 409 on automatic repair without repeating either write', async () => {
+    const { useProviderStore } = await import('./providerStore')
+    vi.mocked(api.put).mockImplementationOnce(async () => {
+      activeId = b.id
+      activeModel = b.models.sonnet
+      throw new ApiError(409, { error: 'CONFLICT' })
+    })
+    await expect(useProviderStore.getState().activateProvider(a.id)).rejects.toMatchObject({ status: 409 })
+    expect(providersApiMock.activate).toHaveBeenCalledExactlyOnceWith(a.id)
+    expect(api.put).toHaveBeenCalledExactlyOnceWith('/api/models/current', { modelId: a.models.main, expectedProviderId: a.id })
+    expect(useProviderStore.getState().activeId).toBe(b.id)
+    expect(useSettingsStore.getState().currentModel?.id).toBe(b.models.sonnet)
+  })
+
+  it('reloads the actual catalog after a rejected bound picker PUT without retrying the choice', async () => {
+    useSettingsStore.setState({ modelCatalogProviderId: a.id })
+    activeModel = b.models.opus
+    vi.mocked(api.put).mockRejectedValueOnce(new ApiError(409, { error: 'CONFLICT' }))
+    await expect(useSettingsStore.getState().setModel('choice')).rejects.toMatchObject({ status: 409 })
+    expect(api.put).toHaveBeenCalledExactlyOnceWith('/api/models/current', { modelId: 'choice', expectedProviderId: a.id })
+    expect(providersApiMock.list).toHaveBeenCalledOnce()
+    expect(useSettingsStore.getState()).toMatchObject({ modelCatalogProviderId: b.id, currentModel: { id: activeModel } })
   })
 
   it('discards another provider’s catalog returned alongside a current model read', async () => {
@@ -727,7 +957,7 @@ describe('current provider writes', () => {
     providersApiMock.list.mockRejectedValueOnce(new Error('offline'))
     await useProviderStore.getState().activateProvider(a.id)
     expect(providersApiMock.activate).toHaveBeenCalledOnce()
-    expect(api.put).toHaveBeenCalledExactlyOnceWith('/api/models/current', { modelId: 'a-fresh' })
+    expect(api.put).toHaveBeenCalledExactlyOnceWith('/api/models/current', { modelId: 'a-fresh', expectedProviderId: a.id })
     expect(useSettingsStore.getState().currentModel?.id).toBe('a-fresh')
   })
 
@@ -786,7 +1016,7 @@ describe('current provider writes', () => {
     await Promise.all([failed, next])
     expect(dispatched).toBe(2)
     expect(useProviderStore.getState().activeId).toBe(a.id)
-    expect(api.put).toHaveBeenCalledExactlyOnceWith('/api/models/current', { modelId: a.models.main })
+    expect(api.put).toHaveBeenCalledExactlyOnceWith('/api/models/current', { modelId: a.models.main, expectedProviderId: a.id })
   })
 
   it('ignores a late current model response from a previous manual selection', async () => {
@@ -807,29 +1037,41 @@ describe('current provider writes', () => {
 
   it('discards a pending choice on disconnect without blocking the new connection', async () => {
     const { useProviderStore } = await import('./providerStore')
-    const hold = deferred<void>()
+    const hold = deferred<{ ok: true; modelSelectionCommitted: true; committedModelId: string }>()
     providersApiMock.activate.mockReturnValueOnce(hold.promise)
     const activate = useProviderStore.getState().activateProvider
-    const old = Promise.allSettled([activate(a.id), useSettingsStore.getState().setModel('obsolete')])
+    const onAccepted = vi.fn()
+    const old = Promise.allSettled([
+      activate(a.id, { isCurrent: () => true, onAccepted }),
+      useSettingsStore.getState().setModel('obsolete'),
+    ])
+    expect(providersApiMock.activate).toHaveBeenCalledExactlyOnceWith(a.id)
     endConnection()
     activeModel = 'new-host-previous-default'
     await activate(b.id)
-    hold.resolve()
+    hold.resolve({ ok: true, modelSelectionCommitted: true, committedModelId: a.models.main })
     expect((await old).map(result => result.status)).toEqual(['rejected', 'rejected'])
-    expect(api.put).toHaveBeenCalledExactlyOnceWith('/api/models/current', { modelId: 'b-main' })
+    expect(onAccepted).not.toHaveBeenCalled()
+    expect(providersApiMock.list).toHaveBeenCalledOnce()
+    expect(useProviderStore.getState().activeId).toBe(b.id)
+    expect(api.put).toHaveBeenCalledExactlyOnceWith('/api/models/current', { modelId: 'b-main', expectedProviderId: b.id })
     expect(useSettingsStore.getState().currentModel?.id).toBe('b-main')
   })
 
   it('never writes to a different host after a delayed list, even for identical provider IDs', async () => {
     const { useProviderStore } = await import('./providerStore')
     const held = holdList()
-    const retired = useProviderStore.getState().activateProvider(a.id)
+    const onAccepted = vi.fn()
+    const retired = useProviderStore.getState().activateProvider(a.id, { isCurrent: () => true, onAccepted })
     await held.started
+    expect(onAccepted).toHaveBeenCalledOnce()
     endConnection()
     providers = [{ ...a, models: { ...a.models, main: 'other-host' } }]
     await useProviderStore.getState().fetchProviders()
     held.release()
     await retired
+    expect(onAccepted).toHaveBeenCalledOnce()
+    expect(api.get).not.toHaveBeenCalled()
     expect(api.put).not.toHaveBeenCalled()
     expect(useProviderStore.getState().providers).toEqual(providers)
   })
@@ -911,6 +1153,22 @@ describe('phone provider activation', () => {
     expect(settingsFetchAllMock).toHaveBeenCalledOnce()
   })
 
+  it('rechecks a dialog after paired authorization and before dispatch', async () => {
+    const { useProviderStore } = await import('./providerStore')
+    const approval = deferred<{ hasAuth: boolean }>()
+    providersApiMock.authStatus.mockReturnValueOnce(approval.promise)
+    let current = true
+    const onAccepted = vi.fn()
+    const pending = useProviderStore.getState().activateProvider('openai-official', { isCurrent: () => current, onAccepted })
+    expect(providersApiMock.authStatus).toHaveBeenCalledOnce()
+    current = false
+    approval.resolve({ hasAuth: true })
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+    expect(onAccepted).not.toHaveBeenCalled()
+    expect(providersApiMock.activate).not.toHaveBeenCalled()
+    expect(useProviderStore.getState().isActivating).toBe(false)
+  })
+
   it.each([false, 'true', undefined])('leaves the current default intact when hasAuth is %j', async hasAuth => {
     const { useProviderStore } = await import('./providerStore')
     providersApiMock.authStatus.mockResolvedValueOnce({ hasAuth })
@@ -957,7 +1215,7 @@ describe('phone provider activation', () => {
     expect(catalog).toHaveBeenLastCalledWith(account.id)
     expect(providersApiMock.authStatus).not.toHaveBeenCalled()
     expect(providersApiMock.activate).toHaveBeenCalledExactlyOnceWith(account.id)
-    expect(api.put).toHaveBeenCalledExactlyOnceWith('/api/models/current', { modelId: account.models.main })
+    expect(api.put).toHaveBeenCalledExactlyOnceWith('/api/models/current', { modelId: account.models.main, expectedProviderId: account.id })
   })
 
   it('does not activate a paired account removed while an earlier model write was pending', async () => {
@@ -1033,6 +1291,20 @@ describe('phone provider activation', () => {
     expect(providersApiMock.authStatus.mock.calls).toEqual([[other.id], [other.id]])
   })
 
+  it('skips automatic repair when an older paired host has already switched away from the listed provider', async () => {
+    const { useProviderStore } = await import('./providerStore')
+    const other = makeProvider({ id: 'other', name: 'Other' })
+    const providers = [saved, other]
+    providersApiMock.list.mockResolvedValueOnce({ providers, activeId: saved.id })
+      .mockResolvedValue({ providers, activeId: other.id })
+    activeModel = 'other-main'
+    vi.spyOn(modelsApi, 'list').mockResolvedValue({ provider: other, models: [model(activeModel)] })
+    await useProviderStore.getState().activateProvider(saved.id)
+    expect(providersApiMock.activate).toHaveBeenCalledExactlyOnceWith(saved.id)
+    expect(api.put).not.toHaveBeenCalled()
+    expect(useProviderStore.getState().activeId).toBe(other.id)
+  })
+
   it('requires a saved key only for local activation and still sets the saved main model', async () => {
     const { useProviderStore } = await import('./providerStore')
     const legacy = makeProvider({ id: 'legacy', apiKey: '', hasApiKey: false })
@@ -1047,7 +1319,7 @@ describe('phone provider activation', () => {
     await store.activateProvider(saved.id)
     expect(providersApiMock.authStatus).not.toHaveBeenCalled()
     expect(providersApiMock.activate).toHaveBeenCalledExactlyOnceWith(saved.id)
-    expect(api.put).toHaveBeenCalledExactlyOnceWith('/api/models/current', { modelId: saved.models.main })
+    expect(api.put).toHaveBeenCalledExactlyOnceWith('/api/models/current', { modelId: saved.models.main, expectedProviderId: saved.id })
     expect(settingsFetchAllMock).toHaveBeenCalledOnce()
   })
 
@@ -1058,7 +1330,7 @@ describe('phone provider activation', () => {
     await useProviderStore.getState().activateProvider(provider.id)
     expect(providersApiMock.authStatus).not.toHaveBeenCalled()
     expect(providersApiMock.activate).toHaveBeenCalledExactlyOnceWith(provider.id)
-    expect(api.put).toHaveBeenCalledExactlyOnceWith('/api/models/current', { modelId: provider.models.main })
+    expect(api.put).toHaveBeenCalledExactlyOnceWith('/api/models/current', { modelId: provider.models.main, expectedProviderId: provider.id })
   })
 })
 

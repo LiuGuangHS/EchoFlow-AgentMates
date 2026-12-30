@@ -1,6 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Button } from '@/components/ui/Button'
+import { useMobileViewport } from '@/hooks/useMobileViewport'
 import type { ComposerMention } from '@/lib/composerMentions'
+import { cx } from '@/lib/cx'
+import { isDesktopRuntime } from '@/lib/desktopRuntime'
 import { useTranslation } from '../../i18n'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { AgentTeamChip } from './AgentTeamChip'
@@ -33,6 +36,7 @@ export function UserMessageEditor({
   onSubmit,
 }: Props) {
   const t = useTranslation()
+  const touch = useMobileViewport() && !isDesktopRuntime()
   const chatSendBehavior = useSettingsStore((state) => state.chatSendBehavior)
   const [draft, setDraft] = useState(initialDraft)
   const composerRef = useRef<MentionComposerHandle>(null)
@@ -95,12 +99,15 @@ export function UserMessageEditor({
       // The keys typed here belong to the editor; the message list reads arrows
       // and Space as scroll intent.
       onKeyDown={(event) => event.stopPropagation()}
-      className="relative flex w-full flex-col gap-2 rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] p-2.5"
+      className={cx(
+        'relative flex w-full flex-col gap-2 rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] p-2.5',
+        touch && '[&_button]:min-h-11 [&_button]:min-w-11',
+      )}
     >
       {triggers.menus}
       {draft.agentTeam ? (
-        <div className="flex">
-          <AgentTeamChip onRemove={submitting ? undefined : () => updateDraft({ ...draft, agentTeam: false })} />
+        <div className={cx('flex', touch && 'min-h-11 items-center')}>
+          <AgentTeamChip touch={touch} onRemove={submitting ? undefined : () => updateDraft({ ...draft, agentTeam: false })} />
         </div>
       ) : null}
       {draft.attachments.length > 0 ? (
@@ -134,13 +141,13 @@ export function UserMessageEditor({
         editorClassName="chat-reading-text min-h-[52px] max-h-[320px] overflow-y-auto px-1 py-0.5 text-[var(--color-text-primary)]"
         aria={aria}
       />
-      <div className="flex items-center justify-end gap-2">
-        <Button variant="ghost" size="sm" onClick={onCancel} disabled={submitting}>
+      <div className={cx('flex items-center justify-end gap-2', touch && 'flex-wrap')}>
+        <Button variant="ghost" size={touch ? 'md' : 'sm'} onClick={onCancel} disabled={submitting}>
           {t('common.cancel')}
         </Button>
         <Button
           variant="primary"
-          size="sm"
+          size={touch ? 'md' : 'sm'}
           onClick={() => onSubmit(draft)}
           disabled={!canSubmit}
           loading={submitting}

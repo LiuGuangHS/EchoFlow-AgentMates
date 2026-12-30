@@ -1,6 +1,10 @@
-import { useEffect, useId, useMemo, useState } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { Check, CircleAlert } from 'lucide-react'
 
+import { ApiError } from '@/api/client'
+import { connectionSignal, subscribeConnection } from '@/api/connectionLifetime'
+import { ModelWriteConflictError } from '@/api/models'
+import type { ProviderRecord } from '@/api/providers'
 import { Modal } from '@/components/ui/Modal'
 import { Button } from '@/components/ui/Button'
 import { Input } from '@/components/ui/Input'
@@ -10,20 +14,48 @@ import { SelectField } from '@/components/ui/SelectField'
 import { cx } from '@/lib/cx'
 import { useTranslation } from '../../i18n'
 import { getAutoCompactWindowErrorKey, parseAutoCompactWindowInput } from '../../lib/providerModelContext'
-import { useProviderStore } from '../../stores/providerStore'
+import { ProviderRefreshError, useProviderStore } from '../../stores/providerStore'
 import { useSettingsStore } from '../../stores/settingsStore'
 import {
   MAGPIE_PRESET_ID,
   formatTokenLimit,
   groupMagpieModels,
+  isMagpieProvider,
   useMagpieStore,
 } from '../../stores/magpieStore'
-import type { MagpieModel, ModelMapping, SavedProvider } from '../../types/provider'
+import type { MagpieModel, ModelMapping } from '../../types/provider'
 
 /** Magpie's own default for Claude Code on models with a longer window (its "working window"). */
 export const MAGPIE_WORKING_WINDOW = 272_000
 
 type CompactMode = 'full' | 'working' | 'custom'
+
+type FormProps = {
+  onClose: () => void
+  provider?: ProviderRecord
+}
+
+const saveErrors = {
+  save: 'settings.providers.magpie.saveFailed',
+  conflict: 'settings.providers.editConflict',
+  saved: 'settings.providers.savedRefreshFailed',
+  settings: 'settings.providers.savedRefreshFailed',
+  verify: 'settings.providers.magpie.verifyDefault',
+  unknown: 'remoteHost.syncUnknown',
+} as const
+
+type SaveFailure = { step: keyof typeof saveErrors } | { step: 'activate'; providerId: string }
+
+function activationFailure(providerId: string, refused: boolean): SaveFailure {
+  // The store reconciles a lost activation reply by reading the current provider list.
+  const { activeId, providers, isLoading, error } = useProviderStore.getState()
+  const listed = !isLoading && !error
+  if (listed && activeId === providerId && providers.some(entry => entry.id === providerId && isMagpieProvider(entry))) {
+    return { step: 'settings' }
+  }
+  if (refused) return { step: 'activate', providerId }
+  return { step: listed ? 'verify' : 'unknown' }
+}
 
 function compactModeOf(window: number | undefined): CompactMode {
   if (window === undefined) return 'full'
@@ -37,6 +69,21 @@ function matchesQuery(model: MagpieModel, query: string): boolean {
   return terms.every((term) => text.includes(term))
 }
 
+function useModelChoice(saved: string, models: MagpieModel[], catalogKnown: boolean) {
+  const [{ value, needsPick }, setChoice] = useState({ value: saved, needsPick: false })
+  const model = models.find(item => item.runtimeId === value)
+  // Only a complete catalog can withdraw a draft choice. A saved ID may outlive its listing.
+  if (catalogKnown && value && value !== saved && !model && !needsPick) {
+    setChoice({ value, needsPick: true })
+  }
+
+  function choose(runtimeId: string) {
+    setChoice({ value: runtimeId, needsPick: false })
+  }
+
+  return { value, model, needsPick, choose }
+}
+
 const TAG = 'inline-flex h-[18px] items-center rounded-[var(--radius-xs)] px-1.5 text-[11px]'
 const TAG_NEUTRAL = cx(TAG, 'bg-[var(--color-surface-container)] text-[var(--color-text-tertiary)]')
 const TAG_WARNING = cx(TAG, 'bg-[var(--color-warning-container)] text-[var(--color-on-warning-container)]')
@@ -46,69 +93,146 @@ const TAG_WARNING = cx(TAG, 'bg-[var(--color-warning-container)] text-[var(--col
  * The catalog, each model's window and reply limit come from the gateway; the
  * user only picks the main model, the background model and when to compact.
  */
-export function MagpieProviderDialog({
-  open,
-  onClose,
-  provider,
-}: {
-  open: boolean
-  onClose: () => void
-  provider?: SavedProvider
-}) {
+export function MagpieProviderDialog({ open, ...props }: FormProps & { open: boolean }) {
+  const { provider } = props
+  const [form, setForm] = useState({ provider, version: 0 })
+  const previous = form.provider
+  // A replacement account can reuse the provider ID. Keep credentials out of React keys.
+  if (previous !== provider && (
+    previous?.id !== provider?.id || previous?.baseUrl !== provider?.baseUrl ||
+    previous?.apiKey !== provider?.apiKey || previous?.hasApiKey !== provider?.hasApiKey ||
+    JSON.stringify(previous?.credentialSource) !== JSON.stringify(provider?.credentialSource) ||
+    previous?.models.main !== provider?.models.main || previous?.models.haiku !== provider?.models.haiku ||
+    previous?.autoCompactWindow !== provider?.autoCompactWindow
+  )) {
+    setForm({ provider, version: form.version + 1 })
+  }
+  return open ? <MagpieProviderForm key={form.version} {...props} /> : null
+}
+
+function MagpieProviderForm({ onClose, provider }: FormProps) {
   const t = useTranslation()
   const editing = provider !== undefined
-  const state = useMagpieStore(store => provider
+  const saved = provider?.models
+  const savedBackground = saved?.haiku && saved.haiku !== saved.main ? saved.haiku : ''
+  const snapshot = useMagpieStore(store => provider
     ? store.editor?.providerId === provider.id ? store.editor.state : null
     : store.state)
-  const loading = useMagpieStore(store => provider ? store.editor?.loading : store.loading)
+  const refreshing = useMagpieStore(store => provider
+    ? store.editor?.providerId === provider.id && store.editor.loading
+    : store.loading)
   const refresh = useMagpieStore((store) => store.refresh)
   const openApp = useMagpieStore((store) => store.open)
   const createProvider = useProviderStore((store) => store.createProvider)
   const updateProvider = useProviderStore((store) => store.updateProvider)
   const activateProvider = useProviderStore((store) => store.activateProvider)
+  const fetchProviders = useProviderStore((store) => store.fetchProviders)
   const fetchSettings = useSettingsStore((store) => store.fetchAll)
   const backgroundId = useId()
+  const catalogErrorId = useId()
+  const saveErrorId = useId()
 
   const [query, setQuery] = useState('')
-  const [main, setMain] = useState(provider?.models.main ?? '')
-  const [background, setBackground] = useState(
-    provider && provider.models.haiku !== provider.models.main ? provider.models.haiku : '',
-  )
   const [compactMode, setCompactMode] = useState<CompactMode>(compactModeOf(provider?.autoCompactWindow))
   const [customCompact, setCustomCompact] = useState(
     compactModeOf(provider?.autoCompactWindow) === 'custom' ? String(provider?.autoCompactWindow) : '',
   )
   const [saving, setSaving] = useState(false)
-  const [failed, setFailed] = useState(false)
+  const [editRevision, setEditRevision] = useState(provider?.editRevision)
+  const [failure, setFailure] = useState<SaveFailure>()
+  const submitting = useRef(false)
   const [openUnsupported, setOpenUnsupported] = useState(false)
 
-  useEffect(() => {
-    if (open) void refresh({ force: true, providerId: provider?.id })
-  }, [open, refresh, provider?.id])
+  const connection = useSyncExternalStore(subscribeConnection, connectionSignal)
+  const [owner] = useState(connection)
+  const disconnected = connection !== owner
+  const mounted = useRef(false)
+  const isCurrent = useCallback(() => mounted.current && !owner.aborted, [owner])
+  useLayoutEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
 
+  function close() {
+    if (!mounted.current) return
+    mounted.current = false
+    onClose()
+  }
+
+  // On failure the store retains the previous response, which may belong to another account.
+  const [cached] = useState(snapshot)
+  const [checked, setChecked] = useState<boolean>()
+  const probed = useRef(false)
+  const checkCatalog = useCallback(async () => {
+    if (!isCurrent()) return
+    const result = await refresh({ force: true, providerId: provider?.id })
+    if (isCurrent()) setChecked(result !== null)
+  }, [isCurrent, refresh, provider?.id])
+  useEffect(() => {
+    // A second opening probe can supersede the receipt for limits persisted by the first.
+    if (probed.current) return
+    probed.current = true
+    void checkCatalog()
+  }, [checkCatalog])
+
+  const state = !disconnected && (checked || snapshot !== cached) ? snapshot : null
+  // A probe can persist a new port or limits. Follow only writes based on this edit.
+  const update = state?.catalogUpdate
+  useEffect(() => {
+    if (!update?.editRevision) return
+    setEditRevision(current => current && current === update.previousRevision ? update.editRevision : current)
+  }, [update])
+
+  const loading = refreshing || (!state && checked === undefined)
   const status = state?.status
   const running = status?.running === true
   const models = useMemo(() => state?.models ?? [], [state])
+  const catalogKnown = running && !loading && Array.isArray(state?.models)
+  const readFailed = !disconnected && !loading && (!status || (running && !catalogKnown))
   const groups = useMemo(
     () => groupMagpieModels(models.filter((model) => matchesQuery(model, query))),
     [models, query],
   )
-  const selected = models.find((model) => model.runtimeId === main)
+  const mainChoice = useModelChoice(saved?.main ?? '', models, catalogKnown)
+  const backgroundChoice = useModelChoice(savedBackground, models, catalogKnown)
+  const { value: main, model: selected } = mainChoice
+  const { value: background, model: selectedBackground } = backgroundChoice
   const unknownWindow = models.filter((model) => !model.isGroup && model.contextWindow === undefined)
   const customError = compactMode === 'custom' ? getAutoCompactWindowErrorKey(customCompact) : null
   const customMissing = compactMode === 'custom' && parseAutoCompactWindowInput(customCompact) === undefined
+  const refreshOnly = failure?.step === 'settings'
+  const locked = saving || (failure !== undefined && failure.step !== 'save')
+  const ready = catalogKnown && !!main && !customMissing && !mainChoice.needsPick && !backgroundChoice.needsPick
+  const canSave = !saving && (refreshOnly || failure?.step === 'activate' || (!locked && ready))
+
+  function saveLabel() {
+    if (editing) return t('common.save')
+    if (failure?.step === 'activate') return t('settings.providers.setDefault')
+    if (refreshOnly) return t('settings.adapters.channel.refresh')
+    return t('settings.providers.magpie.connectAndActivate')
+  }
 
   const handleOpenApp = async () => {
+    if (!isCurrent()) return
     const result = await openApp()
+    if (!isCurrent()) return
     if (result.unsupported) setOpenUnsupported(true)
-    else void refresh({ force: true, providerId: provider?.id })
+    else void checkCatalog()
   }
 
   const handleSave = async () => {
-    if (!main || !status) return
+    if (!canSave || !isCurrent() || submitting.current) return
+    submitting.current = true
     setSaving(true)
-    setFailed(false)
-    const mapping: ModelMapping = { main, haiku: background || main, sonnet: main, opus: main }
+    let accepted = refreshOnly
+    let createdId = failure?.step === 'activate' ? failure.providerId : undefined
+    const mapping: ModelMapping = {
+      ...saved,
+      main,
+      haiku: background || main,
+      sonnet: saved?.sonnet && saved.sonnet !== saved.main ? saved.sonnet : main,
+      opus: saved?.opus && saved.opus !== saved.main ? saved.opus : main,
+    }
     const autoCompactWindow = compactMode === 'full'
       ? null
       : compactMode === 'working'
@@ -116,8 +240,14 @@ export function MagpieProviderDialog({
         : parseAutoCompactWindowInput(customCompact) ?? null
     try {
       if (editing) {
-        await updateProvider(provider.id, { models: mapping, autoCompactWindow })
-      } else {
+        const original = provider.models
+        const modelsChanged = main !== original.main || mapping.haiku !== (original.haiku || original.main)
+        await updateProvider(provider.id, {
+          ...(modelsChanged && { models: mapping }),
+          autoCompactWindow,
+          ...(editRevision && { expectedRevision: editRevision }),
+        })
+      } else if (!refreshOnly && !createdId && status) {
         const created = await createProvider({
           presetId: MAGPIE_PRESET_ID,
           name: 'Magpie',
@@ -127,18 +257,53 @@ export function MagpieProviderDialog({
           models: mapping,
           ...(autoCompactWindow !== null && { autoCompactWindow }),
         })
+        if (!isCurrent()) return
+        if (!created?.id?.trim() || !isMagpieProvider(created)) {
+          setFailure({ step: 'unknown' })
+          return
+        }
+        createdId = created.id
         // The server writes each model's window and reply limit onto the new
         // provider when it reads the catalog; do that before it becomes the
         // default so the settings it syncs already carry them.
-        await refresh({ force: true, providerId: created.id })
-        await activateProvider(created.id)
-        await fetchSettings()
+        await refresh({ force: true, providerId: createdId })
       }
-      onClose()
-    } catch {
-      setFailed(true)
+      if (createdId) {
+        if (!isCurrent()) return
+        await activateProvider(createdId, {
+          isCurrent,
+          // The POST may already have succeeded when a later model or settings read fails.
+          onAccepted: () => { accepted = true },
+        })
+        if (!isCurrent()) return
+        if (!accepted) {
+          setFailure({ step: 'verify' })
+          return
+        }
+      }
+      if (accepted && isCurrent()) await fetchSettings()
+      if (isCurrent()) close()
+    } catch (error) {
+      if (!isCurrent()) return
+      const refused = error instanceof ApiError && [400, 401, 403, 404, 405, 409, 422].includes(error.status)
+      if (accepted) {
+        setFailure({ step: 'settings' })
+      } else if (createdId) {
+        setFailure(activationFailure(createdId, refused))
+      } else if (error instanceof ProviderRefreshError || error instanceof ModelWriteConflictError) {
+        setFailure({ step: 'saved' })
+      } else if (editing && error instanceof ApiError && error.status === 409) {
+        setFailure({ step: 'conflict' })
+        void fetchProviders()
+      } else if (editing || refused) {
+        setFailure({ step: 'save' })
+      } else {
+        setFailure({ step: 'unknown' })
+        void fetchProviders()
+      }
     } finally {
-      setSaving(false)
+      submitting.current = false
+      if (isCurrent()) setSaving(false)
     }
   }
 
@@ -156,37 +321,55 @@ export function MagpieProviderDialog({
 
   return (
     <Modal
-      open={open}
-      onClose={onClose}
+      open
+      onClose={close}
       title={t(editing ? 'settings.providers.magpie.editTitle' : 'settings.providers.magpie.connectTitle')}
       width={600}
       typography="interface"
-      footer={(
+      footer={disconnected ? <Button onClick={close}>{t('common.close')}</Button> : (
         <>
-          <Button variant="secondary" onClick={onClose} disabled={saving}>{t('common.cancel')}</Button>
+          <Button variant="secondary" onClick={close} disabled={saving}>{t('common.cancel')}</Button>
           <Button
             onClick={() => void handleSave()}
+            aria-describedby={failure && !saving ? saveErrorId : undefined}
             loading={saving}
-            disabled={!main || !running || customMissing}
+            disabled={!canSave}
           >
-            {t(editing ? 'common.save' : 'settings.providers.magpie.connectAndActivate')}
+            {saveLabel()}
           </Button>
         </>
       )}
     >
       <div className="flex flex-col gap-3">
-        {status && running && (
+        {status && running && state?.models && (
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[var(--color-text-tertiary)]">
             <span aria-hidden="true" className="size-1.5 rounded-full bg-[var(--color-success)]" />
             <span>{t('settings.providers.magpie.running', { count: models.length })}</span>
-            <span className="font-mono text-[11px]">{status.baseUrl}</span>
+            <span className="break-all font-mono text-[11px]">{status.baseUrl}</span>
           </div>
         )}
         {!editing && running && (
           <p className="text-[13px] leading-5 text-[var(--color-text-secondary)]">{t('settings.providers.magpie.connectDescription')}</p>
         )}
+        {readFailed && (
+          <div className="flex flex-wrap items-center gap-2">
+            <p id={catalogErrorId} role="alert" className="text-[13px] text-[var(--color-error)]">
+              {t('settings.providers.fetchModelsErrorUnknown')}
+            </p>
+            <Button
+              variant="secondary"
+              size="sm"
+              aria-describedby={catalogErrorId}
+              onClick={() => void checkCatalog()}
+            >
+              {t('settings.providers.magpie.recheck')}
+            </Button>
+          </div>
+        )}
 
-        {status && !running ? (
+        {disconnected ? (
+          <p role="status" className="text-sm text-[var(--color-text-secondary)]">{t('status.disconnected')}</p>
+        ) : status && !running ? (
           <div role="status" className="rounded-[var(--radius-lg)] bg-[var(--color-surface-container)] px-4 py-3">
             <div className="text-sm font-semibold text-[var(--color-text-primary)]">{t('settings.providers.magpie.notRunningTitle')}</div>
             <p className="mt-1 text-[13px] leading-5 text-[var(--color-text-secondary)]">
@@ -196,7 +379,7 @@ export function MagpieProviderDialog({
               {!openUnsupported && (
                 <Button variant="secondary" size="sm" onClick={() => void handleOpenApp()}>{t('settings.providers.magpie.openApp')}</Button>
               )}
-              <Button variant="ghost" size="sm" loading={loading} onClick={() => void refresh({ force: true, providerId: provider?.id })}>
+              <Button variant="ghost" size="sm" loading={loading} onClick={() => void checkCatalog()}>
                 {t('settings.providers.magpie.recheck')}
               </Button>
             </div>
@@ -215,7 +398,19 @@ export function MagpieProviderDialog({
               aria-label={t('settings.providers.mainModel')}
               className="max-h-[320px] overflow-y-auto rounded-[var(--radius-lg)] border border-[var(--color-border)] p-1"
             >
-              {models.length === 0 ? (
+              {main && !selected && (
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked="true"
+                  disabled
+                  className="flex w-full items-center gap-3 rounded-[var(--radius-md)] bg-[var(--color-surface-hover)] px-2.5 py-1.5 text-left"
+                >
+                  <span className="min-w-0 flex-1 break-all font-mono text-[13px] text-[var(--color-text-primary)]">{main}</span>
+                  {catalogKnown && <span className={TAG_WARNING}>{t('echoflowsihub.unavailable')}</span>}
+                </button>
+              )}
+              {catalogKnown && models.length === 0 ? (
                 <p className="px-3 py-6 text-center text-[13px] text-[var(--color-text-tertiary)]">{t('settings.providers.magpie.noModels')}</p>
               ) : groups.map((group) => (
                 <div key={group.key}>
@@ -223,14 +418,15 @@ export function MagpieProviderDialog({
                     {group.label ?? t('settings.providers.magpie.routingGroups')}
                   </div>
                   {group.models.map((model) => {
-                    const isSelected = model.runtimeId === main
+                    const isSelected = model.runtimeId === main && !mainChoice.needsPick
                     return (
                       <button
                         key={model.id}
                         type="button"
                         role="radio"
                         aria-checked={isSelected}
-                        onClick={() => setMain(model.runtimeId)}
+                        disabled={locked}
+                        onClick={() => mainChoice.choose(model.runtimeId)}
                         className={cx(
                           'flex w-full items-center gap-3 rounded-[var(--radius-md)] px-2.5 py-1.5 text-left transition-colors duration-150',
                           'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]',
@@ -255,6 +451,12 @@ export function MagpieProviderDialog({
               ))}
             </div>
 
+            {mainChoice.needsPick && selected && (
+              <p role="status" className="text-xs text-[var(--color-text-secondary)]">
+                {t('settings.providers.fetchModelsPick', { label: t('settings.providers.mainModel') })}
+              </p>
+            )}
+
             {selected && !selected.isGroup && selected.contextWindow === undefined && (
               <div role="note" className="flex gap-2 rounded-[var(--radius-md)] bg-[var(--color-warning-container)] px-3 py-2.5 text-xs leading-[18px] text-[var(--color-on-warning-container)]">
                 <CircleAlert aria-hidden="true" size={14} strokeWidth={1.75} className="mt-0.5 shrink-0" />
@@ -266,12 +468,29 @@ export function MagpieProviderDialog({
               id={backgroundId}
               label={t('settings.providers.magpie.backgroundModel')}
               value={background}
-              onChange={setBackground}
+              disabled={locked}
+              onChange={backgroundChoice.choose}
               options={[
                 { value: '', label: t('settings.providers.magpie.sameAsMain') },
+                ...(background && !selectedBackground ? [{
+                  value: background,
+                  label: catalogKnown ? `${t('echoflowsihub.unavailable')} · ${background}` : background,
+                  disabled: true,
+                }] : []),
                 ...models.map((model) => ({ value: model.runtimeId, label: `${model.displayName} (${model.id})` })),
               ]}
             />
+            {backgroundChoice.needsPick && selectedBackground && (
+              <Button
+                variant="secondary"
+                size="base"
+                className="max-w-full self-start"
+                disabled={locked}
+                onClick={() => backgroundChoice.choose(background)}
+              >
+                {t('common.select')} <span className="truncate font-mono">{background}</span>
+              </Button>
+            )}
 
             {editing && (
               <section className="mt-1 border-t border-[var(--color-border)] pt-4">
@@ -284,9 +503,9 @@ export function MagpieProviderDialog({
                     value={compactMode}
                     onChange={setCompactMode}
                     items={[
-                      { value: 'full', label: t('settings.providers.magpie.compactFull') },
-                      { value: 'working', label: t('settings.providers.magpie.compactWorking') },
-                      { value: 'custom', label: t('settings.providers.magpie.compactCustom') },
+                      { value: 'full', label: t('settings.providers.magpie.compactFull'), disabled: locked },
+                      { value: 'working', label: t('settings.providers.magpie.compactWorking'), disabled: locked },
+                      { value: 'custom', label: t('settings.providers.magpie.compactCustom'), disabled: locked },
                     ]}
                   />
                 </div>
@@ -294,6 +513,7 @@ export function MagpieProviderDialog({
                   <Input
                     containerClassName="mt-3 max-w-[260px]"
                     label={t('settings.providers.magpie.compactCustomLabel')}
+                    disabled={locked}
                     inputMode="numeric"
                     value={customCompact}
                     onChange={(event) => setCustomCompact(event.target.value)}
@@ -321,11 +541,17 @@ export function MagpieProviderDialog({
               </section>
             )}
           </>
-        ) : (
+        ) : loading ? (
           <p className="py-6 text-center text-[13px] text-[var(--color-text-tertiary)]">{t('common.loading')}</p>
-        )}
+        ) : null}
 
-        {failed && <p role="alert" className="text-[13px] text-[var(--color-error)]">{t('settings.providers.magpie.saveFailed')}</p>}
+        {failure && !saving && !disconnected && (
+          <p id={saveErrorId} role="alert" className="text-[13px] text-[var(--color-error)]">
+            {failure.step === 'activate'
+              ? <>{t('settings.adapters.saved')} · {t('settings.providers.requestFailed')}</>
+              : t(saveErrors[failure.step])}
+          </p>
+        )}
       </div>
     </Modal>
   )

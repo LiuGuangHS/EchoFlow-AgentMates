@@ -3,6 +3,7 @@ import type { TeamDetail, TeamMember, TeamWorkbenchMessage, TeamWorkbenchSnapsho
 import {
   getWorkbenchTaskInfo,
   inferTaskOwner,
+  lastMemberRosterIndex,
   parseCommunicationMessage,
   sameWorkbenchRun,
   type TaskOwnerAttribution,
@@ -73,19 +74,34 @@ function evidenceBoundaries(
   handoffs: Map<string, TeamTaskHandoff>,
 ): Map<string, number> {
   const boundaries = new Map<string, number>()
+  // The boundary scan runs backward. Reuse the last occupied roster slot
+  // for every frame and task in the gap, never the selected frame's member.
+  const lastSeen = new Map<TeamMember, number>()
+  function ownerAt(index: number, member: TeamMember, identity: string | undefined) {
+    const recorded = handoffMember(previous[index]!.team, identity)
+    if (recorded || !identity) return recorded
+    let seen = lastSeen.get(member)
+    if (seen === undefined || seen > index) {
+      seen = lastMemberRosterIndex(previous, index, member)
+      lastSeen.set(member, seen)
+    }
+    return seen >= 0 ? handoffMember(previous[seen]!.team, identity) : undefined
+  }
+
   const remaining = new Map(snapshot.tasks.filter(task => handoffs.get(task.id)?.owner).map(task => [task.id, task]))
   for (let index = previous.length - 1; index >= 0 && remaining.size; index--) {
     const frame = previous[index]!
-    const sameRun = sameWorkbenchRun(frame.team, snapshot.team)
-    const before = new Map(frame.tasks.map(task => [task.id, task]))
+    const before = sameWorkbenchRun(frame.team, snapshot.team)
+      ? new Map(frame.tasks.map(task => [task.id, task]))
+      : undefined
     for (const [id, task] of remaining) {
-      const prior = before.get(id)
+      const prior = before?.get(id)
       const owner = handoffs.get(id)?.owner?.member
-      const oldOwner = prior && handoffMember(frame.team, inferTaskOwner(prior, frame)?.identity)
+      const oldOwner = prior && owner && ownerAt(index, owner, inferTaskOwner(prior, frame)?.identity)
       const sameOwner = oldOwner && oldOwner.agentId === owner?.agentId && oldOwner.sessionId === owner.sessionId
       const reopened = (prior?.status === 'completed' && task.status !== 'completed') ||
         (prior?.status === 'in_progress' && task.status === 'pending')
-      if (sameRun && sameOwner && prior?.taskListId === task.taskListId && !reopened) {
+      if (sameOwner && prior?.taskListId === task.taskListId && !reopened) {
         remaining.set(id, prior)
         continue
       }

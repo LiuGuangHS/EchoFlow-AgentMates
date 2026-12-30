@@ -7,15 +7,19 @@ import { isTeamPlanActive } from '@/lib/teamRunning'
 import { teamPlansApi, type TeamMemberChoice, type TeamPlanAction, type TeamPlanEdits, type TeamRuntimeControl } from '@/api/teamPlans'
 import { isPhoneWorkspaceRoute } from '../../../src/shared/phoneWorkspace'
 import type { TeamPlanIdentity, TeamPlanRecord } from '../../../src/shared/teamPlan'
+import type { TeamWorkbenchSnapshot } from '../types/team'
+import { useTeamStore } from './teamStore'
 
 export type TeamPlanDraft = TeamPlanEdits & { planId: string; revision: number; dirty: boolean; baseline: TeamPlanEdits }
 export type TeamPlanEntry = {
   plan: TeamPlanRecord | null
   control?: TeamRuntimeControl
+  controlFrame?: WeakRef<TeamWorkbenchSnapshot>
   draft?: TeamPlanDraft
   loading: boolean
   busy: boolean
   error: string | null
+  readFailed?: boolean
   conflict: boolean
 }
 const EMPTY: TeamPlanEntry = { plan: null, loading: false, busy: false, error: null, conflict: false }
@@ -45,15 +49,29 @@ function draftFor(plan: TeamPlanRecord | null): TeamPlanDraft | undefined {
   return { planId: plan.planId, revision: plan.revision, members: clone(plan.members), tasks: clone(plan.tasks), baseline: { members: clone(plan.members), tasks: clone(plan.tasks) }, dirty: false }
 }
 
-function reconcile(entry: TeamPlanEntry, plan: TeamPlanRecord | null, control?: TeamRuntimeControl): TeamPlanEntry {
+// A roster refresh may replace the frame without changing its version or
+// timestamp. Capture its identity at dispatch without retaining the log.
+function currentFrame(id: string) {
+  const timeline = useTeamStore.getState().workbenchesBySession[id]
+  if (!timeline || timeline.error || timeline.disconnected || (timeline.source && timeline.source !== 'live')) return
+  const frame = timeline.snapshots.at(-1)
+  if (frame && !frame.native && !frame.deletedAt) return new WeakRef(frame)
+}
+
+function reconcile(
+  entry: TeamPlanEntry,
+  plan: TeamPlanRecord | null,
+  control: TeamRuntimeControl | undefined,
+  controlFrame: TeamPlanEntry['controlFrame'],
+): TeamPlanEntry {
   const active = isTeamPlanActive(plan)
   const cleaning = !!pendingCancellation(plan) || plan?.pendingEnd !== undefined
   const draft = active || cleaning ? undefined : entry.draft
   const changed = !!draft && (!plan || plan.planId !== draft.planId || plan.revision !== draft.revision)
   const replaced = entry.plan?.planId !== plan?.planId || entry.plan?.incarnationId !== plan?.incarnationId
-  const clearError = replaced || (entry.draft && active) || (plan?.state === 'cancelled' && !cleaning)
+  const clearError = entry.readFailed || replaced || (entry.draft && active) || (plan?.state === 'cancelled' && !cleaning)
   return {
-    ...entry, plan, control, loading: false,
+    ...entry, plan, control, controlFrame: control && controlFrame, loading: false, readFailed: false,
     draft: changed && !draft.dirty ? draftFor(plan) : draft,
     error: clearError ? null : entry.error,
     conflict: changed && !!draft?.dirty,
@@ -84,7 +102,10 @@ export const useTeamPlanStore = create<TeamPlanState>((set, get) => {
   }))
   const fail = async (id: string, error: unknown, refreshPlan = false) => {
     const owner = connectionSignal()
-    update(id, entry => ({ ...entry, busy: false, loading: false, error: error instanceof Error ? error.message : String(error) }))
+    update(id, entry => ({
+      ...entry, busy: false, loading: false, readFailed: false,
+      error: error instanceof Error ? error.message : String(error),
+    }))
     if (refreshPlan || (error instanceof ApiError && error.status === 409)) {
       await reads.get(id)
       if (!owner.aborted) await get().refresh(id)
@@ -98,15 +119,18 @@ export const useTeamPlanStore = create<TeamPlanState>((set, get) => {
       if (get().bySession[id]?.busy) return Promise.resolve()
       const owner = connectionSignal()
       const epoch = epochs.get(id) ?? 0
+      const frame = currentFrame(id)
       update(id, entry => ({ ...entry, loading: true }))
       const request = (async () => {
         try {
           const { plan, control } = await teamPlansApi.get(id)
           if (owner.aborted || epoch !== (epochs.get(id) ?? 0)) return
-          update(id, entry => reconcile(entry, plan, control))
+          update(id, entry => reconcile(entry, plan, control, frame))
         } catch (error) {
           if (owner.aborted || epoch !== (epochs.get(id) ?? 0)) return
-          update(id, entry => ({ ...entry, loading: false, error: error instanceof Error ? error.message : String(error) }))
+          update(id, entry => entry.error && !entry.readFailed
+            ? { ...entry, loading: false }
+            : { ...entry, loading: false, readFailed: true, error: error instanceof Error ? error.message : String(error) })
         } finally {
           if (!owner.aborted) reads.delete(id)
         }
@@ -181,6 +205,7 @@ export const useTeamPlanStore = create<TeamPlanState>((set, get) => {
       actionRequests.set(key, requestId)
       const epoch = (epochs.get(id) ?? 0) + 1
       epochs.set(id, epoch)
+      const frame = currentFrame(id)
       update(id, current => ({ ...current, busy: true, loading: false, error: null,
         control: { ...control, state: action === 'pause' ? 'pausing' : 'resuming' },
       }))
@@ -190,7 +215,7 @@ export const useTeamPlanStore = create<TeamPlanState>((set, get) => {
         actionRequests.delete(key)
         if (epochs.get(id) !== epoch || get().bySession[id]?.plan?.planId !== plan.planId) return false
         epochs.set(id, epoch + 1)
-        update(id, current => ({ ...reconcile(current, result.plan, result.control), busy: false }))
+        update(id, current => ({ ...reconcile(current, result.plan, result.control, frame), busy: false }))
         return true
       } catch (error) {
         if (owner.aborted || epochs.get(id) !== epoch || get().bySession[id]?.plan?.planId !== plan.planId) return false
@@ -222,6 +247,7 @@ export const useTeamPlanStore = create<TeamPlanState>((set, get) => {
       const requestId = cleanup?.requestId ?? actionRequests.get(key) ?? crypto.randomUUID()
       actionRequests.set(key, requestId)
       epochs.set(id, (epochs.get(id) ?? 0) + 1)
+      const frame = currentFrame(id)
       update(id, current => ({ ...current, busy: true, error: null }))
       try {
         const { plan: next, control } = await teamPlansApi.act(plan, action, requestId, feedback)
@@ -236,7 +262,10 @@ export const useTeamPlanStore = create<TeamPlanState>((set, get) => {
         actionRequests.delete(key)
         if (get().bySession[id]?.plan !== entry.plan) return false
         epochs.set(id, (epochs.get(id) ?? 0) + 1)
-        update(id, current => ({ ...current, plan: next, control, draft: draftFor(next), busy: false, loading: false, conflict: false }))
+        update(id, current => ({
+          ...current, plan: next, control, controlFrame: control && frame,
+          draft: draftFor(next), busy: false, loading: false, readFailed: false, conflict: false,
+        }))
         return true
       } catch (error) {
         if (owner.aborted || get().bySession[id]?.plan !== entry.plan) return false

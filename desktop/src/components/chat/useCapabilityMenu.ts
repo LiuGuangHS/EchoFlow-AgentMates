@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useRef, useState, type RefObject } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type RefObject } from 'react'
 import { agentsApi, type AgentDefinition } from '@/api/agents'
+import { connectionSignal, subscribeConnection } from '@/api/connectionLifetime'
 import { computerUseApi, type ComputerUseStatus } from '@/api/computerUse'
 import { connectorsApi } from '@/api/connectors'
 import { marketApi } from '@/api/market'
@@ -9,6 +10,7 @@ import { COMPUTER_USE_ENABLE_REQUEST, needsComputerUsePermissionCard } from '@/l
 import { dismissAgentTeamsNotice, isAgentTeamsNoticeDismissed } from '@/lib/agentTeamsNotice'
 import { readRecentSkills } from '@/lib/recentSkills'
 import { useMarketStore } from '@/stores/marketStore'
+import { useSessionStore } from '@/stores/sessionStore'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { useSkillStore } from '@/stores/skillStore'
 import { MARKET_TAB_ID, SETTINGS_TAB_ID, useTabStore } from '@/stores/tabStore'
@@ -21,6 +23,7 @@ import type { NormalizedSkill } from '@/types/market'
 import type { WorkflowDefinition } from '@/types/workflow'
 import type { AgentProfile } from '@/types/session'
 import type { MentionComposerHandle } from './MentionComposer'
+import { phoneSessionCommandError } from './composerUtils'
 import {
   buildCapabilitySections,
   type CapabilityAction,
@@ -92,7 +95,9 @@ export type AgentTeamsNotice = {
 
 type CapabilityMenuData = {
   agents: AgentDefinition[]
+  agentEditingCwd?: string
   connectors: ConnectorDto[]
+  popularSkills: NormalizedSkill[]
   workflows: WorkflowDefinition[]
   computerUse: { supported: boolean, enabled: boolean, status: ComputerUseStatus | null } | null
 }
@@ -100,10 +105,12 @@ type CapabilityMenuData = {
 const EMPTY_DATA: CapabilityMenuData = {
   agents: [],
   connectors: [],
+  popularSkills: [],
   workflows: [],
   computerUse: null,
 }
 
+const CLOSED_CONSENT = { open: false, loading: false }
 const SAFE_SECURITY = new Set(['verified', 'benign'])
 
 /**
@@ -118,26 +125,27 @@ export function pickPopularSkills(items: NormalizedSkill[]): NormalizedSkill[] {
     .map(({ skill }) => skill)
 }
 
-// The curated catalog ships with the app and barely changes during a run, so
-// one read serves every composer; an install drops its entry locally.
+// Composers on one connection share a catalog. Install state belongs to its host.
 let popularSkillsRequest: Promise<NormalizedSkill[]> | null = null
-function loadPopularSkills(): Promise<NormalizedSkill[]> {
+function loadPopularSkills(connection: AbortSignal): Promise<NormalizedSkill[]> {
   popularSkillsRequest ??= marketApi.list({ scope: 'catalog', installed: 'installable', limit: 30 })
     .then(response => pickPopularSkills(response.items))
     .catch((error: unknown) => {
-      popularSkillsRequest = null
+      if (!connection.aborted) popularSkillsRequest = null
       throw error
     })
   return popularSkillsRequest
 }
 
-/** Tests only: forget the shared catalog read. */
 export function resetPopularSkillsCache(): void {
   popularSkillsRequest = null
 }
 
+subscribeConnection(resetPopularSkillsCache)
+
 export function useCapabilityMenu(options: {
   open: boolean
+  sessionId?: string | null
   lean?: boolean
   agentTeamDisabledReason?: string
   initialTeamArmed?: boolean
@@ -158,17 +166,36 @@ export function useCapabilityMenu(options: {
   agentTeamsNotice: AgentTeamsNotice
   computerUseConsent: ComputerUseConsent
 } {
-  const { open, cwd, references, handlers, lean = false, agentProfile } = options
+  const { open, sessionId, cwd, references, handlers, lean = false, agentProfile } = options
   const workspace = getPhoneWorkspace()
+  const connection = useSyncExternalStore(subscribeConnection, connectionSignal, connectionSignal)
+  const isCurrentHost = useCallback(
+    () => !connection.aborted && getPhoneWorkspace() === workspace,
+    [connection, workspace],
+  )
   const t = useTranslation()
   const [data, setData] = useState<CapabilityMenuData>(EMPTY_DATA)
+
+  // A retained tab can lose the active session without its composer props changing.
+  const watchTarget = !!(open && workspace && sessionId && !lean)
+  const subscribeTarget = useCallback((notify: () => void) => {
+    if (!watchTarget) return () => {}
+    const unsubscribeTabs = useTabStore.subscribe(notify)
+    const unsubscribeSessions = useSessionStore.subscribe(notify)
+    return () => {
+      unsubscribeTabs()
+      unsubscribeSessions()
+    }
+  }, [watchTarget])
+  const canSaveWorkflow = () => !workspace ||
+    (!!sessionId && !phoneSessionCommandError('save-workflow', workspace, { sessionId, cwd }))
+  const showSaveWorkflow = useSyncExternalStore(subscribeTarget, canSaveWorkflow, canSaveWorkflow)
   const available = lean ? isLeanAction : workspace
-    ? (action: CapabilityAction) => isPhoneAction(action, workspace, data.connectors.length > 0)
+    ? (action: CapabilityAction) => isPhoneAction(action, workspace, data.connectors.length > 0, showSaveWorkflow)
     : null
-  const [popularSkills, setPopularSkills] = useState<NormalizedSkill[]>([])
   const [recentSkillIds, setRecentSkillIds] = useState<string[]>([])
   const [armed, setArmed] = useState(options.initialTeamArmed ?? false)
-  const [consent, setConsent] = useState<{ open: boolean, loading: boolean }>({ open: false, loading: false })
+  const [consent, setConsent] = useState(CLOSED_CONSENT)
   const [agentTeamsNoticeOpen, setAgentTeamsNoticeOpen] = useState(false)
   const agentTeamsEnabled = useSettingsStore(state => state.agentTeamsEnabled)
   const installingSkillIds = useMarketStore(state => state.installingIds)
@@ -179,60 +206,74 @@ export function useCapabilityMenu(options: {
   const profileValue = agentProfile?.value
   const profileLocked = agentProfile ? !agentProfile.onChange : undefined
 
+  // A retained composer can see the same path and session id on a new host.
+  useLayoutEffect(() => {
+    setData(EMPTY_DATA)
+    setConsent(CLOSED_CONSENT)
+    setAgentTeamsNoticeOpen(false)
+  }, [connection, workspace, cwd])
+
   useEffect(() => {
     if (!canArmAgentTeam) setAgentTeamsNoticeOpen(false)
   }, [canArmAgentTeam])
 
   useEffect(() => {
-    if (!open || lean) return
+    if (!open || lean || !isCurrentHost()) return
     let active = true
     const cwdArg = cwd || undefined
     setRecentSkillIds(readRecentSkills())
+    // Reopening a local phone project must re-establish its editing grant.
+    if (workspace?.projectRoot) setData(EMPTY_DATA)
 
     // Each source is independent: a failing one (e.g. computer-use off macOS)
     // must not blank the others.
     const load = <T,>(request: Promise<T>, apply: (value: T) => Partial<CapabilityMenuData>) => {
       void request.then(value => {
-        if (active) setData(previous => ({ ...previous, ...apply(value) }))
+        if (active && isCurrentHost()) setData(previous => ({ ...previous, ...apply(value) }))
       }).catch(() => {})
     }
 
-    load(agentsApi.list(cwdArg), value => ({ agents: value.activeAgents }))
+    load(agentsApi.list(cwdArg), ({ activeAgents, mobileAgentEditing: grant }) => {
+      const editable = grant && typeof grant.project === 'boolean' && typeof grant.user === 'boolean' &&
+        (grant.project || grant.user)
+      return { agents: activeAgents, agentEditingCwd: editable ? grant.cwd : undefined }
+    })
     load(workflowsApi.list(cwdArg), value => ({ workflows: value.workflows }))
     if (workspace?.projectRoot) return () => { active = false }
     load(connectorsApi.list(), value => ({ connectors: value.items }))
-    if (!workspace) void loadPopularSkills().then(items => {
-      if (active) setPopularSkills(items)
-    }).catch(() => {})
+    if (!workspace) load(loadPopularSkills(connection), popularSkills => ({ popularSkills }))
     void (async () => {
       try {
         const status = await computerUseApi.getStatus()
+        if (!active || !isCurrentHost()) return
         const config = await computerUseApi.getAuthorizedApps()
-        if (active) {
+        if (active && isCurrentHost()) {
           setData(previous => ({
             ...previous,
             computerUse: { supported: status.supported, enabled: config.enabled, status },
           }))
         }
       } catch {
-        if (active) {
+        if (active && isCurrentHost()) {
           setData(previous => ({ ...previous, computerUse: { supported: false, enabled: false, status: null } }))
         }
       }
     })()
 
     return () => { active = false }
-  }, [open, cwd, lean, workspace])
+  }, [open, cwd, lean, workspace, connection, isCurrentHost])
 
+  const readOnlyAgents = !!workspace && (!workspace.projectRoot || workspace.remote || !cwd || data.agentEditingCwd !== cwd)
   const sections = useMemo(() => buildCapabilitySections({
     skills: references.filter(reference => reference.kind === 'skill'),
     plugins: references.filter(reference => reference.kind === 'plugin'),
     recentSkillIds,
-    popularSkills,
+    popularSkills: data.popularSkills,
     installingSkillIds,
     agents: data.agents,
     connectors: data.connectors,
     readOnlyCatalog: !!workspace,
+    readOnlyAgents,
     photoPicker: workspace?.photoPicker,
     workflows: data.workflows,
     agentTeam: { enabled: agentTeamsEnabled, armed: agentTeamArmed, disabledReason },
@@ -240,7 +281,7 @@ export function useCapabilityMenu(options: {
     browserUse: getDesktopHost().isDesktop,
     agentProfile: profileValue ? { value: profileValue, locked: profileLocked ?? true } : undefined,
     t,
-  }), [references, recentSkillIds, popularSkills, installingSkillIds, data, agentTeamsEnabled, agentTeamArmed, disabledReason, profileValue, profileLocked, t, workspace])
+  }), [references, recentSkillIds, installingSkillIds, data, agentTeamsEnabled, agentTeamArmed, disabledReason, profileValue, profileLocked, t, workspace, readOnlyAgents])
 
   const setComputerUseEnabled = (enabled: boolean) => setData(previous => previous.computerUse
     ? { ...previous, computerUse: { ...previous.computerUse, enabled } }
@@ -249,10 +290,11 @@ export function useCapabilityMenu(options: {
   const installSkill = async (id: string, name: string) => {
     const market = useMarketStore.getState()
     const ok = await market.install(id)
+    if (!isCurrentHost()) return
     if (ok) {
       useUIStore.getState().addToast({ type: 'success', message: t('market.installSuccess', { name }) })
       popularSkillsRequest = popularSkillsRequest?.then(items => items.filter(skill => skill.id !== id)) ?? null
-      setPopularSkills(previous => previous.filter(skill => skill.id !== id))
+      setData(previous => ({ ...previous, popularSkills: previous.popularSkills.filter(skill => skill.id !== id) }))
       handlers.onReferencesChanged()
       // Keep the Settings → Skills browser in sync.
       void useSkillStore.getState().fetchSkills()
@@ -270,7 +312,7 @@ export function useCapabilityMenu(options: {
   }
 
   const onAction = (action: CapabilityAction) => {
-    if (available && !available(action)) return
+    if (!isCurrentHost() || (available && !available(action))) return
     switch (action.type) {
       case 'attachment':
         handlers.onAttachment(action.source)
@@ -287,6 +329,7 @@ export function useCapabilityMenu(options: {
         handlers.onClose()
         return
       case 'saveWorkflowPanel':
+        if (!canSaveWorkflow()) return
         handlers.onSaveWorkflow()
         handlers.onClose()
         return
@@ -327,9 +370,10 @@ export function useCapabilityMenu(options: {
         agentProfile.onChange(action.profile)
         return
       case 'toggleComputerUse': {
+        if (!data.computerUse?.supported) return
         // Turning it on goes through the same consent dialog as Settings —
         // that confirmation is what authorizes every app.
-        if (!data.computerUse?.enabled) {
+        if (!data.computerUse.enabled) {
           setConsent({ open: true, loading: false })
           handlers.onClose()
           return
@@ -338,6 +382,7 @@ export function useCapabilityMenu(options: {
         // failure. The menu stays open so the user sees the result.
         setComputerUseEnabled(false)
         void computerUseApi.setAuthorizedApps({ enabled: false }).catch(error => {
+          if (!isCurrentHost()) return
           setComputerUseEnabled(true)
           useUIStore.getState().addToast({
             type: 'error',
@@ -353,7 +398,7 @@ export function useCapabilityMenu(options: {
     open: agentTeamsNoticeOpen,
     onClose: () => setAgentTeamsNoticeOpen(false),
     onConfirm: ({ dontRemind }) => {
-      if (!canArmAgentTeam || !agentTeamsNoticeOpen) return
+      if (!isCurrentHost() || !canArmAgentTeam || !agentTeamsNoticeOpen) return
       if (dontRemind) dismissAgentTeamsNotice()
       setAgentTeamsNoticeOpen(false)
       setArmed(true)
@@ -364,23 +409,27 @@ export function useCapabilityMenu(options: {
     open: consent.open,
     loading: consent.loading,
     platform: data.computerUse?.status?.platform === 'win32' ? 'win32' : 'darwin',
-    onClose: () => setConsent({ open: false, loading: false }),
+    onClose: () => setConsent(CLOSED_CONSENT),
     onConfirm: async () => {
+      if (!isCurrentHost() || !consent.open || consent.loading) return
       setConsent({ open: true, loading: true })
       try {
         await computerUseApi.setAuthorizedApps(COMPUTER_USE_ENABLE_REQUEST)
       } catch {
+        if (!isCurrentHost()) return
         setConsent({ open: true, loading: false })
         useUIStore.getState().addToast({ type: 'error', message: t('settings.computerUse.configSaveFailed') })
         return
       }
+      if (!isCurrentHost()) return
       setComputerUseEnabled(true)
-      setConsent({ open: false, loading: false })
+      setConsent(CLOSED_CONSENT)
       if (needsComputerUsePermissionCard(data.computerUse?.status)) {
         try {
           const result = await computerUseApi.openPermissionCard()
           if (!result.ok) throw new Error(result.reason ?? 'permission card failed')
         } catch {
+          if (!isCurrentHost()) return
           useUIStore.getState().addToast({ type: 'warning', message: t('settings.computerUse.openCardFailed') })
         }
       }
@@ -406,10 +455,16 @@ function isLeanAction(action: CapabilityAction): boolean {
     (action.type === 'insertMention' && action.reference.kind === 'skill')
 }
 
-function isPhoneAction(action: CapabilityAction, workspace: PhoneWorkspace, hasConnectors: boolean): boolean {
+function isPhoneAction(
+  action: CapabilityAction,
+  workspace: PhoneWorkspace,
+  hasConnectors: boolean,
+  showSaveWorkflow: boolean,
+): boolean {
   if (action.type === 'market') return !workspace.projectRoot && hasConnectors && action.section === 'plugins'
   if (action.type === 'settings') return canOpenPhoneSettingsTab(action.tab, workspace)
-  return action.type !== 'installSkill' && action.type !== 'saveWorkflowPanel'
+  if (action.type === 'saveWorkflowPanel') return showSaveWorkflow
+  return action.type !== 'installSkill'
 }
 
 function filterAvailableItems(items: CapabilityMenuItem[], available: (action: CapabilityAction) => boolean): CapabilityMenuItem[] {

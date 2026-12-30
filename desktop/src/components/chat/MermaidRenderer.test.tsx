@@ -15,6 +15,7 @@ vi.mock('mermaid', () => ({
 }))
 
 import { MermaidRenderer } from './MermaidRenderer'
+import * as clipboard from '@/lib/clipboard'
 import { useUIStore } from '../../stores/uiStore'
 import { useSettingsStore } from '../../stores/settingsStore'
 
@@ -100,6 +101,29 @@ describe('MermaidRenderer', () => {
         ].join('\n'),
       )
     })
+  })
+
+  it('shows the parse error and copies the exact original diagram before normalization', async () => {
+    const code = 'flowchart TD\n  A[/api/dcl] --> B[<bad>\n'
+    const copy = vi.spyOn(clipboard, 'copyTextToClipboard').mockResolvedValue(true)
+    renderMock.mockRejectedValueOnce(new Error('Unexpected end of diagram'))
+    try {
+      const { container, rerender } = render(<MermaidRenderer code={code} />)
+      expect(await screen.findByText('Mermaid Error')).toBeVisible()
+      expect(screen.getByText('Unexpected end of diagram')).toBeVisible()
+      expect(container.querySelector('pre')?.textContent).toBe(code)
+      expect(container.querySelector('bad')).toBeNull()
+      fireEvent.click(screen.getByRole('button', { name: 'Copy' }))
+      expect(copy).toHaveBeenCalledExactlyOnceWith(code)
+      expect(await screen.findByRole('button', { name: 'Copied' })).toBeEnabled()
+      rerender(<MermaidRenderer code={'graph LR\nA-->B'} />)
+      expect(screen.queryByText('Unexpected end of diagram')).toBeNull()
+      expect(container.querySelector('pre')).toBeNull()
+      expect(await screen.findByLabelText('Mermaid inline canvas')).toBeVisible()
+      expect(screen.queryByText('Mermaid Error')).toBeNull()
+    } finally {
+      copy.mockRestore()
+    }
   })
 
   it('preserves slash-delimited Mermaid flowchart shapes', async () => {

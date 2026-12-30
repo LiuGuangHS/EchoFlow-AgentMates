@@ -523,6 +523,7 @@ describe('Sidebar', () => {
     useUIStore.setState({ newSessionDraft: null, activeSettingsTab: 'providers', pendingSettingsTab: null })
     useSessionStore.setState({
       sessions: [],
+      teamReviews: [],
       projectHistory: {},
       projectSessionTotals: {},
       projectArchivedTotals: {},
@@ -2414,6 +2415,183 @@ describe('Sidebar', () => {
         document.documentElement.removeAttribute(TOUCH_H5_ATTRIBUTE)
         useUIStore.getState().closeModal()
       }
+    })
+
+    it('reveals an older team review in its project and opens only the lead on click', async () => {
+      phone.getPhoneWorkspace()!.connected = true
+      const lead = makeSession('2d28cbfc-601a-456b-be67-d2aa729605cd', 'Team lead', '/repo', '2025-02-01')
+      const recent = Array.from({ length: 6 }, (_, i) => makeSession('recent-' + i, 'Recent ' + i, '/repo', '2026-01-01'))
+      sessionsApiMock.list.mockResolvedValueOnce({
+        sessions: recent, total: 7, projects: [{ projectRoot: '/repo', total: 7 }],
+        teamReviews: [{ sessionId: lead.id, planId: 'p', incarnationId: 'i', revision: 3, session: lead }],
+      })
+      await useSessionStore.getInitialState().fetchSessions()
+      const navigate = vi.fn()
+      render(<Sidebar onNavigate={navigate} />)
+      expect(useTabStore.getState().activeTabId).toBeNull()
+      expect(connectToSession).not.toHaveBeenCalled()
+      const row = screen.getByRole('button', { name: /^Team lead/ })
+      expect(within(row).getByLabelText('Waiting for your approval')).toBeVisible()
+      expect(sessionsApiMock.listProjectHistory).not.toHaveBeenCalled()
+      fireEvent.click(row)
+      expect(connectToSession).toHaveBeenCalledExactlyOnceWith(lead.id)
+      expect(useTabStore.getState().activeTabId).toBe(lead.id)
+      expect(navigate).toHaveBeenCalledOnce()
+    })
+
+    it('marks a collapsed phone project and rail only for a visible pending tool approval', () => {
+      phone.getPhoneWorkspace()!.connected = true
+      window.localStorage.setItem(PROJECT_COLLAPSED_STORAGE_KEY, JSON.stringify(['/workspace/alpha']))
+      window.localStorage.setItem(PROJECT_HIDDEN_STORAGE_KEY, JSON.stringify(['d:/hidden/']))
+      useSessionStore.setState({ sessions: [
+        session,
+        { ...makeSession('archived', 'Archived', '/workspace/alpha', '2026-01-01'), archived: true },
+        makeSession('hidden', 'Hidden', 'D:/Hidden', '2026-01-01'),
+      ] })
+      const excluded = new Map([['archived', 'waiting'], ['hidden', 'waiting']] as const)
+      const live = new Map([...excluded, [session.id, 'waiting']] as const)
+      const { rerender } = render(<Sidebar liveActivity={live} />)
+      const expand = screen.getByRole('button', { name: 'Expand alpha' })
+      expect(expand).toHaveAccessibleDescription('Waiting for your approval')
+      expect(within(expand).getByLabelText('Waiting for your approval')).toBeVisible()
+      act(() => useTabStore.setState({ activeTabId: session.id }))
+      expect(expand).not.toHaveAttribute('aria-description')
+      act(() => useTabStore.setState({ activeTabId: null }))
+      fireEvent.click(screen.getByTestId('sidebar-collapse-button'))
+      const rail = screen.getByTestId('sidebar-expand-button')
+      expect(rail).toHaveAccessibleDescription('Waiting for your approval')
+      rerender(<Sidebar liveActivity={excluded} />)
+      expect(rail).not.toHaveAttribute('aria-description')
+      fireEvent.click(rail)
+      expect(screen.getByRole('button', { name: 'Expand alpha' })).not.toHaveAttribute('aria-description')
+      expect(connectToSession).not.toHaveBeenCalled()
+      expect(sessionsApiMock.listProjectHistory).not.toHaveBeenCalled()
+    })
+
+    it('shows live work and approvals for unopened phone sessions and clears a finished snapshot', () => {
+      phone.getPhoneWorkspace()!.connected = true
+      useSessionStore.setState({ sessions: [
+        makeSession('working', 'Other run', '/repo', '2026-01-01'),
+        makeSession('waiting', 'Other approval', '/repo', '2026-01-01'),
+      ] })
+      const live = new Map([['working', 'running'], ['waiting', 'waiting']] as const)
+      const { rerender } = render(<Sidebar liveActivity={live} />)
+      const work = within(screen.getByRole('button', { name: /^Other run/ }))
+      const approval = within(screen.getByRole('button', { name: /^Other approval/ }))
+      expect(work.getByLabelText('Session running')).toBeVisible()
+      expect(approval.getByLabelText('Waiting for your approval')).toBeVisible()
+      expect(approval.queryByLabelText('Session running')).toBeNull()
+      fireEvent.click(screen.getByRole('button', { name: 'More actions for Other approval' }))
+      expect(screen.getByRole('menuitem', { name: 'sidebar.archiveSession' })).toBeDisabled()
+      rerender(<Sidebar liveActivity={new Map()} />)
+      expect(work.queryByLabelText('Session running')).toBeNull()
+      expect(approval.queryByLabelText('Waiting for your approval')).toBeNull()
+      expect(screen.getByRole('menuitem', { name: 'sidebar.archiveSession' })).toBeEnabled()
+      expect(connectToSession).not.toHaveBeenCalled()
+      expect(sessionsApiMock.getAttention).not.toHaveBeenCalled()
+    })
+
+    it('drops a paired phone snapshot on disconnect and keeps the socket card after the poll clears', () => {
+      const workspace = phone.getPhoneWorkspace()!
+      workspace.connected = true
+      const live = new Map([[session.id, 'waiting']] as const)
+      const { rerender } = render(<Sidebar liveActivity={live} />)
+      const row = within(screen.getByTitle(session.title))
+      expect(row.getByLabelText('Waiting for your approval')).toBeVisible()
+      workspace.connected = false
+      act(() => endConnection())
+      expect(row.queryByLabelText('Waiting for your approval')).toBeNull()
+      workspace.connected = true
+      act(() => useChatStore.setState({ sessions: { [session.id]: makeChatSessionState(openRequest) } }))
+      rerender(<Sidebar />)
+      expect(row.getByLabelText('Waiting for your approval')).toBeVisible()
+      expect(connectToSession).not.toHaveBeenCalled()
+    })
+
+    it('retires the paired Computer Use marker and archive lock on a lost phone connection', () => {
+      const workspace = phone.getPhoneWorkspace()!
+      workspace.connected = true
+      useChatStore.setState({ sessions: {
+        [session.id]: makeChatSessionState({
+          pendingComputerUsePermission: {
+            requestId: 'cu',
+            request: { requestId: 'cu', reason: 'Test', apps: [], requestedFlags: {}, screenshotFiltering: 'native' },
+          },
+        }),
+      } })
+      render(<Sidebar />)
+      const row = within(screen.getByTitle(session.title))
+      expect(row.getByLabelText('Waiting for your approval')).toBeVisible()
+      fireEvent.click(screen.getByRole('button', { name: 'More actions for ' + session.title }))
+      expect(screen.getByRole('menuitem', { name: 'sidebar.archiveSession' })).toBeDisabled()
+      workspace.connected = false
+      act(() => endConnection())
+      expect(row.queryByLabelText('Waiting for your approval')).toBeNull()
+      fireEvent.click(screen.getByRole('button', { name: 'More actions for ' + session.title }))
+      expect(screen.getByRole('menuitem', { name: 'sidebar.archiveSession' })).toBeEnabled()
+    })
+
+    it('skips phone work and approvals during batch archive but allows an idle team review', async () => {
+      phone.getPhoneWorkspace()!.connected = true
+      useSessionStore.setState({
+        sessions: [
+          session,
+          makeSession('working', 'Other run', '/repo', '2026-01-01'),
+          makeSession('waiting', 'Other approval', '/repo', '2026-01-01'),
+        ],
+        teamReviews: [{ sessionId: session.id, planId: 'plan', incarnationId: 'team', revision: 1 }],
+      })
+      const live = new Map([['working', 'running'], ['waiting', 'waiting']] as const)
+      setSessionsArchived.mockResolvedValueOnce({ successes: [session.id], failures: [] })
+      render(<Sidebar liveActivity={live} />)
+      expect(within(screen.getByTitle(session.title)).getByLabelText('Waiting for your approval')).toBeVisible()
+      fireEvent.click(screen.getByRole('button', { name: 'Batch manage' }))
+      fireEvent.click(screen.getByRole('button', { name: 'Select all' }))
+      fireEvent.click(screen.getByRole('button', { name: 'sidebar.batchArchiveSelected' }))
+      await waitFor(() => expect(setSessionsArchived).toHaveBeenCalledExactlyOnceWith([session.id], true))
+      expect(connectToSession).not.toHaveBeenCalled()
+    })
+
+    it('keeps the precise inbox action for an idle phone team review without locking archive', async () => {
+      phone.getPhoneWorkspace()!.connected = true
+      const plan = { planId: 'plan', incarnationId: 'run', revision: 2 }
+      useSessionStore.setState({ teamReviews: [{ sessionId: session.id, ...plan }] })
+      sessionsApiMock.getAttention.mockResolvedValue({
+        version: 1, scope: 'attention', complete: true, sessions: [
+          { id: session.id, complete: true, activityState: 'waiting', decisions: [{ kind: 'team_plan', ...plan }] },
+        ],
+      })
+      render(<Sidebar />)
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Task view' })) })
+      const group = within(screen.getByTestId('sidebar-task-group-attention'))
+      expect(group.getByText('Review team plan')).toBeVisible()
+      expect(group.getByText('Chats: 1 · Requests: 1')).toBeVisible()
+      expect(group.queryByLabelText('Session running')).toBeNull()
+      fireEvent.click(group.getByRole('button', { name: 'More actions for ' + session.title }))
+      expect(screen.getByRole('menuitem', { name: 'sidebar.archiveSession' })).toBeEnabled()
+      expect(connectToSession).not.toHaveBeenCalled()
+    })
+
+    it('projects a coarse phone wait into the inbox without inventing a decision and opens only on tap', async () => {
+      phone.getPhoneWorkspace()!.connected = true
+      const waiting = makeSession('waiting', 'Other approval', '/repo', '2026-01-01')
+      useSessionStore.setState({ sessions: [session, waiting] })
+      const navigate = vi.fn()
+      const live = new Map([[session.id, 'running'], [waiting.id, 'waiting']] as const)
+      render(<Sidebar liveActivity={live} onNavigate={navigate} />)
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Task view' })) })
+      const run = within(screen.getByTestId('sidebar-task-group-running'))
+      expect(run.getByLabelText('Session running')).toBeVisible()
+      const group = within(screen.getByTestId('sidebar-task-group-attention'))
+      expect(group.getByLabelText('Waiting for your approval')).toBeVisible()
+      expect(group.queryByLabelText('Session running')).toBeNull()
+      expect(group.queryByText(/Chats:/)).toBeNull()
+      expect(group.queryByRole('button', { name: /Task actions/ })).toBeNull()
+      expect(connectToSession).not.toHaveBeenCalled()
+      fireEvent.click(group.getByTitle(waiting.title))
+      expect(connectToSession).toHaveBeenCalledExactlyOnceWith(waiting.id)
+      expect(useTabStore.getState().activeTabId).toBe(waiting.id)
+      expect(navigate).toHaveBeenCalledOnce()
     })
 
     it.each([

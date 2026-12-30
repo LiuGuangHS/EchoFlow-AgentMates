@@ -53,15 +53,19 @@ const RESULT: VoiceHistorySuggestions = {
 
 const onClose = vi.fn()
 
-function renderDialog() {
-  render(
+function historyDialog(open: boolean) {
+  return (
     <VoiceHistoryVocabularyDialog
-      open
+      open={open}
       onClose={onClose}
       initialModel={{ providerId: null, modelId: null }}
       defaultTarget={DEFAULT_TARGET}
-    />,
+    />
   )
+}
+
+function renderDialog() {
+  render(historyDialog(true))
   return screen.getByRole('dialog', { name: 'Build vocabulary from chat history' })
 }
 
@@ -125,6 +129,104 @@ describe('VoiceHistoryVocabularyDialog', () => {
     fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Cancel' }))
     expect(signal?.aborted).toBe(true)
     expect(screen.getByTestId('voice-history-intro')).toBeInTheDocument()
+  })
+
+  it('requires fresh history sources after reopening, including when the new read fails', async () => {
+    const view = render(historyDialog(true))
+    await waitFor(() => expect(checkbox('Claude Code')).toBeChecked())
+    fireEvent.click(screen.getByRole('button', { name: 'Close dialog' }))
+    expect(onClose).toHaveBeenCalledTimes(1)
+    view.rerender(historyDialog(false))
+
+    const sources = Promise.withResolvers<never>()
+    api.historySources.mockReturnValueOnce(sources.promise)
+    view.rerender(historyDialog(true))
+    const start = screen.getByRole('button', { name: 'Start analysis' })
+    expect.soft(start).toBeDisabled()
+    await act(async () => sources.reject(new Error('offline')))
+    expect(screen.getByText('Could not read chat history.')).toBeInTheDocument()
+    expect(start).toBeDisabled()
+    expect(api.suggestFromHistory).not.toHaveBeenCalled()
+  })
+
+  it.each(['cancel', 'unmount', 'reopen'])('ignores late history recommendations after %s', async action => {
+    const pending = Promise.withResolvers<VoiceHistorySuggestions>()
+    api.suggestFromHistory.mockReturnValueOnce(pending.promise)
+    const view = render(historyDialog(true))
+    await waitFor(() => expect(checkbox('Claude Code')).toBeChecked())
+    fireEvent.click(screen.getByRole('button', { name: 'Start analysis' }))
+    const signal = api.suggestFromHistory.mock.calls[0]?.[2]?.signal
+    if (action === 'cancel') {
+      fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    } else if (action === 'reopen') {
+      view.rerender(historyDialog(false))
+      api.historySources.mockResolvedValueOnce({
+        sources: [{ id: 'codex', available: true, sessions: 3 }], days: 14,
+      })
+      view.rerender(historyDialog(true))
+      await waitFor(() => expect(checkbox('Codex')).toBeChecked())
+    } else {
+      view.unmount()
+    }
+    expect.soft(signal?.aborted).toBe(true)
+
+    // A response already being decoded can still resolve after abort.
+    await act(async () => pending.resolve(RESULT))
+    expect(screen.queryByTestId('voice-history-results')).toBeNull()
+    if (action === 'reopen') expect(checkbox('Codex')).toBeChecked()
+    expect(api.vocabulary).not.toHaveBeenCalled()
+    expect(api.addVocabulary).not.toHaveBeenCalled()
+  })
+
+  it('locks the submitted history choices until the reply and allows changes after failure', async () => {
+    const pending = Promise.withResolvers<never>()
+    api.suggestFromHistory.mockResolvedValueOnce(RESULT)
+    api.addVocabulary.mockReturnValueOnce(pending.promise)
+    const dialog = renderDialog()
+    await waitFor(() => expect(checkbox('Claude Code')).toBeChecked())
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Start analysis' }))
+    await screen.findByTestId('voice-history-results')
+    fireEvent.click(checkbox('worktree'))
+    const submit = screen.getByRole('button', { name: 'Add 1' })
+    const all = screen.getByRole('button', { name: 'Select all' })
+    const none = screen.getByRole('button', { name: 'Select none' })
+    fireEvent.click(submit)
+
+    expect(screen.getByTestId('voice-history-results')).toBeVisible()
+    for (const control of [all, none, ...screen.getAllByRole('checkbox')]) expect.soft(control).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Cancel' })).toBeDisabled()
+    expect(submit).toBeDisabled()
+    expect(submit).toHaveAttribute('aria-busy', 'true')
+    fireEvent.click(submit)
+    fireEvent.keyDown(document, { key: 'Escape' })
+    expect(onClose).not.toHaveBeenCalled()
+    expect(api.addVocabulary).toHaveBeenCalledExactlyOnceWith(
+      [{ term: 'cc-haha' }], { source: 'history', dismiss: ['worktree', 'e.g'] },
+    )
+
+    await act(async () => pending.reject(new Error('offline')))
+    expect(screen.getByRole('alert')).toHaveTextContent('Could not save the vocabulary')
+    expect(checkbox('cc-haha')).toBeChecked()
+    expect(checkbox('worktree')).not.toBeChecked()
+    expect(checkbox('Harness')).toBeDisabled()
+    expect(all).toBeEnabled()
+    expect(none).toBeEnabled()
+    expect(submit).toBeEnabled()
+    fireEvent.click(checkbox('worktree'))
+    api.addVocabulary.mockResolvedValueOnce({
+      vocabulary: {
+        terms: ['worktree', 'cc-haha'].map(term => ({ term, aliases: [], source: 'history', addedAt: '2026-11-01T08:00:00.000Z' })),
+        suggestions: [], history: { lastRunAt: '2026-11-01T08:00:00.000Z', addedCount: 2 }, maxTerms: 500,
+      },
+      added: 2, merged: 0, skipped: 0,
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Add 2' }))
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1))
+    expect(api.addVocabulary).toHaveBeenCalledTimes(2)
+    expect(api.addVocabulary).toHaveBeenLastCalledWith(
+      [{ term: 'worktree' }, { term: 'cc-haha' }], { source: 'history', dismiss: ['e.g'] },
+    )
+    expect(api.suggestFromHistory).toHaveBeenCalledTimes(1)
   })
 
   it('groups the picks by category, leaves doubtful ones unticked, and adds the ticked ones', async () => {

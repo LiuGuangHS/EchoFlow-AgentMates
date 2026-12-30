@@ -1,4 +1,5 @@
 import { create } from 'zustand'
+import { connectionSignal, subscribeConnection } from '@/api/connectionLifetime'
 import {
   voiceApi,
   type VoiceCatalog,
@@ -17,11 +18,6 @@ const CORRECTION_FIELDS: ReadonlyArray<keyof VoicePreferences> = [
   'correctionProviderId',
   'correctionModelId',
 ]
-
-const pollTimers = new Map<string, ReturnType<typeof setTimeout>>()
-// Bumped on every stop so a status request already in flight when the user
-// cancels or deletes cannot land afterwards and restart the loop.
-const pollGenerations = new Map<string, number>()
 
 type VoiceInputState = {
   catalog: VoiceCatalog | null
@@ -47,44 +43,66 @@ function replaceProvider(catalog: VoiceCatalog | null, status: VoiceProviderStat
 export const useVoiceInputStore = create<VoiceInputState>((set, get) => {
   let catalogLoad: Promise<void> | null = null
   let catalogRefreshRequested = false
+  const polls = new Map<string, { timer: ReturnType<typeof setTimeout> }>()
 
-  const applyStatus = (status: VoiceProviderStatus) => {
-    set(state => ({ catalog: replaceProvider(state.catalog, status) }))
-  }
+  // A replacement host can use the same provider IDs. Its first catalog read
+  // must start immediately, even if the retired host has not replied.
+  subscribeConnection(() => {
+    for (const poll of polls.values()) clearTimeout(poll.timer)
+    polls.clear()
+    catalogLoad = null
+    catalogRefreshRequested = false
+    set({ catalog: null, loading: false, error: null })
+  })
 
   const stopPolling = (providerId: string) => {
-    const timer = pollTimers.get(providerId)
-    if (timer) clearTimeout(timer)
-    pollTimers.delete(providerId)
-    pollGenerations.set(providerId, (pollGenerations.get(providerId) ?? 0) + 1)
+    const poll = polls.get(providerId)
+    if (poll) clearTimeout(poll.timer)
+    polls.delete(providerId)
   }
 
-  const poll = (providerId: string) => {
+  const poll = (providerId: string, owner: AbortSignal) => {
+    if (owner.aborted) return
     stopPolling(providerId)
-    const generation = pollGenerations.get(providerId)
+    // Cancelling or restarting a download also retires its in-flight status read.
+    const current = () => !owner.aborted && polls.get(providerId) === task
     let failures = 0
     const tick = async () => {
+      if (!current()) return
       try {
         const status = await voiceApi.providerStatus(providerId)
-        if (pollGenerations.get(providerId) !== generation) return
+        if (!current()) return
         failures = 0
-        applyStatus(status)
-        if (TERMINAL_PHASES.has(status.preparation.phase)) {
-          stopPolling(providerId)
-          return
-        }
+        if (TERMINAL_PHASES.has(status.preparation.phase)) stopPolling(providerId)
+        set(state => ({ catalog: replaceProvider(state.catalog, status) }))
       } catch (error) {
-        if (pollGenerations.get(providerId) !== generation) return
+        if (!current()) return
         failures += 1
         if (failures >= MAX_CONSECUTIVE_POLL_FAILURES) {
-          set({ error: String(error) })
           stopPolling(providerId)
-          return
+          set({ error: String(error) })
         }
       }
-      pollTimers.set(providerId, setTimeout(tick, POLL_INTERVAL_MS))
+      if (current()) task.timer = setTimeout(tick, POLL_INTERVAL_MS)
     }
-    pollTimers.set(providerId, setTimeout(tick, POLL_INTERVAL_MS))
+    const task = { timer: setTimeout(tick, POLL_INTERVAL_MS) }
+    polls.set(providerId, task)
+  }
+
+  async function updateModel(action: 'prepare' | 'cancelPrepare' | 'removeAssets', providerId: string) {
+    const owner = connectionSignal()
+    if (action !== 'prepare') stopPolling(providerId)
+    try {
+      const status = await voiceApi[action](providerId)
+      if (owner.aborted) return
+      set(state => ({
+        catalog: replaceProvider(state.catalog, status),
+        error: action === 'cancelPrepare' ? state.error : null,
+      }))
+      if (action === 'prepare' && !TERMINAL_PHASES.has(status.preparation.phase)) poll(providerId, owner)
+    } catch (error) {
+      if (!owner.aborted) set({ error: String(error) })
+    }
   }
 
   return {
@@ -100,6 +118,7 @@ export const useVoiceInputStore = create<VoiceInputState>((set, get) => {
         return catalogLoad
       }
       if (get().catalog && !options?.force) return
+      const owner = connectionSignal()
       set({ loading: true })
       catalogLoad = (async () => {
         try {
@@ -108,71 +127,50 @@ export const useVoiceInputStore = create<VoiceInputState>((set, get) => {
             try {
               const catalog = await voiceApi.catalog()
               // Do not publish a superseded snapshot or restart its poll loops.
-              if (catalogRefreshRequested) continue
+              if (owner.aborted || catalogRefreshRequested) continue
               set({ catalog, error: null })
               // Only the desktop manages downloads. The phone reads the catalog alone.
               if (isPhoneWorkspaceMode()) continue
               // Resume progress display if the server is already downloading.
               for (const provider of catalog.providers) {
                 if (provider.preparation.phase === 'downloading' || provider.preparation.phase === 'verifying') {
-                  poll(provider.info.id)
+                  poll(provider.info.id, owner)
                 }
               }
             } catch (error) {
-              if (!catalogRefreshRequested) set({ error: String(error) })
+              if (!owner.aborted && !catalogRefreshRequested) set({ error: String(error) })
             }
-          } while (catalogRefreshRequested)
+          } while (!owner.aborted && catalogRefreshRequested)
         } finally {
-          catalogLoad = null
-          set({ loading: false })
+          if (!owner.aborted) {
+            catalogLoad = null
+            set({ loading: false })
+          }
         }
       })()
       return catalogLoad
     },
 
     updatePreferences: async (patch) => {
+      const owner = connectionSignal()
       const { preferences } = await voiceApi.updatePreferences(patch)
+      if (owner.aborted) return
       set(state => ({ catalog: state.catalog ? { ...state.catalog, preferences } : state.catalog }))
       // The server resolves which model correction will use; a changed choice
       // (or switching it on) has to be read back rather than guessed here.
-      if (!CORRECTION_FIELDS.some(field => field in patch)) return
+      if (owner.aborted || !CORRECTION_FIELDS.some(field => field in patch)) return
       try {
         const { correction } = await voiceApi.catalog()
+        if (owner.aborted) return
         set(state => ({ catalog: state.catalog ? { ...state.catalog, correction } : state.catalog }))
       } catch {
         // Keep the previous resolution; the next catalog load corrects it.
       }
     },
 
-    prepare: async (providerId) => {
-      try {
-        const status = await voiceApi.prepare(providerId)
-        applyStatus(status)
-        set({ error: null })
-        if (!TERMINAL_PHASES.has(status.preparation.phase)) poll(providerId)
-      } catch (error) {
-        set({ error: String(error) })
-      }
-    },
-
-    cancelPrepare: async (providerId) => {
-      stopPolling(providerId)
-      try {
-        applyStatus(await voiceApi.cancelPrepare(providerId))
-      } catch (error) {
-        set({ error: String(error) })
-      }
-    },
-
-    removeAssets: async (providerId) => {
-      stopPolling(providerId)
-      try {
-        applyStatus(await voiceApi.removeAssets(providerId))
-        set({ error: null })
-      } catch (error) {
-        set({ error: String(error) })
-      }
-    },
+    prepare: providerId => updateModel('prepare', providerId),
+    cancelPrepare: providerId => updateModel('cancelPrepare', providerId),
+    removeAssets: providerId => updateModel('removeAssets', providerId),
   }
 })
 

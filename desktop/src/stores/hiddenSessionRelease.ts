@@ -1,5 +1,5 @@
 import type { StoreApi } from 'zustand'
-import { connectionSignal } from '../api/connectionLifetime'
+import { connectionSignal, subscribeConnection } from '../api/connectionLifetime'
 import { wsManager } from '../api/websocket'
 import { hasRunningBackgroundTasks } from '../lib/backgroundTasks'
 import { getPhoneWorkspace } from '../lib/phoneWorkspace'
@@ -36,7 +36,26 @@ function isShown(sessionId: string, scope: SessionDisplayScope): boolean {
   return shownTabs(scope).some((tab) => tabReferences(tab).includes(sessionId))
 }
 
+// ChatInput hands off its draft on tab switch or unmount. Until then a close
+// or rewind needs the live editor, without copying every keystroke into chat.
+const openComposers = new Map<string, Set<() => boolean>>()
+
+export function trackComposerDraft(sessionId: string, hasDraft: () => boolean) {
+  const readers = openComposers.get(sessionId) ?? new Set<() => boolean>()
+  const owner = connectionSignal()
+  const read = () => !owner.aborted && hasDraft()
+  readers.add(read)
+  openComposers.set(sessionId, readers)
+  return () => {
+    readers.delete(read)
+    if (!readers.size) openComposers.delete(sessionId)
+  }
+}
+
 export function hasSessionDraft(sessionId: string, session: PerSessionState | undefined): boolean {
+  for (const read of openComposers.get(sessionId) ?? []) {
+    if (read()) return true
+  }
   const draft = session?.composerDraft
   return Boolean(
     getPhoneWorkspace()?.hasSessionDraft(sessionId) ||
@@ -53,7 +72,8 @@ export function hasSessionDraft(sessionId: string, session: PerSessionState | un
 export function hasForegroundWork(session: PerSessionState): boolean {
   return session.chatState !== 'idle' ||
     session.isPreparingTurn === true ||
-    (session.queuedUserMessages?.length ?? 0) > 0 ||
+    // A paused rewind row retains the transcript without keeping the CLI alive.
+    !!session.queuedUserMessages?.some(row => !row.recoveredFromRewind || !row.paused || row.delivery === 'uncertain') ||
     session.pendingPermission != null ||
     Object.keys(session.pendingPermissions ?? {}).length > 0 ||
     session.pendingComputerUsePermission != null ||
@@ -91,6 +111,10 @@ export function installHiddenSessionRelease(
 ): () => void {
   let installed = true
   const scheduled = new Map<string, AbortSignal>()
+  // The chat store invalidates its snapshots synchronously on a host change.
+  // That cleanup must not schedule a release against the new connection.
+  let connection = connectionSignal()
+  const unsubscribeConnection = subscribeConnection(() => { connection = connectionSignal() })
 
   const releaseIfDone = (sessionId: string) => {
     const { sessions, disconnectSession } = chatStore.getState()
@@ -109,8 +133,8 @@ export function installHiddenSessionRelease(
   }
 
   const schedule = (sessionId: string | undefined) => {
-    if (!sessionId) return
-    const owner = connectionSignal()
+    if (!sessionId || connection.aborted) return
+    const owner = connection
     if (scheduled.get(sessionId) === owner) return
     scheduled.set(sessionId, owner)
     // Decide after the current update: the same task may reopen the tab or send
@@ -151,6 +175,7 @@ export function installHiddenSessionRelease(
 
   return () => {
     installed = false
+    unsubscribeConnection()
     unsubscribeChat()
     unsubscribeTabs()
     unsubscribeTeams()

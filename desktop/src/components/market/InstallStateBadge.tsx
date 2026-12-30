@@ -28,18 +28,27 @@ const LABEL_KEYS: Record<InstallState, 'market.install.state.installed' | 'marke
   'not-installable': 'market.install.state.notInstallable',
 }
 
-export function InstallStateBadge({ state, className = '' }: { state: InstallState; className?: string }) {
+export function InstallStateBadge({ state, installedVersion, className = '' }: {
+  state: InstallState
+  installedVersion?: string | null
+  className?: string
+}) {
   const t = useTranslation()
   const Icon = ICONS[state]
+  let label = t(LABEL_KEYS[state])
+  if (state === 'installed' && installedVersion !== undefined) {
+    label += installedVersion ? ` v${installedVersion}` : ` · ${t('market.detail.unknownVersion')}`
+  }
   return (
     <Badge
       data-testid={`install-badge-${state}`}
       tone={TONES[state]}
       size="sm"
+      wrap={installedVersion !== undefined}
       className={className}
       icon={<Icon size={12} strokeWidth={2} aria-hidden="true" />}
     >
-      {t(LABEL_KEYS[state])}
+      {label}
     </Badge>
   )
 }

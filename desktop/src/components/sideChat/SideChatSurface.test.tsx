@@ -9,6 +9,16 @@ import { useSideChatStore } from '@/stores/sideChatStore'
 vi.mock('@/components/chat/ChatInput', () => ({ ChatInput: ({ sessionId, visible }: { sessionId: string; visible: boolean }) => <div data-testid="composer" data-session={sessionId} data-visible={String(visible)} /> }))
 vi.mock('@/components/chat/MessageList', () => ({ MessageList: ({ sessionId }: { sessionId: string }) => <div data-testid="messages" data-session={sessionId} /> }))
 beforeEach(() => useSideChatStore.setState({ entries: { child: { sessionId: 'child', parentSessionId: 'parent', workDir: '/repo', title: 'Side chat', ephemeral: true } } }))
+afterEach(() => {
+  cleanup()
+  vi.restoreAllMocks()
+  // A Zustand update can copy a spied action into a newer state object.
+  useSideChatStore.setState(useSideChatStore.getInitialState(), true)
+  useChatStore.setState(useChatStore.getInitialState(), true)
+  useTabStore.setState({ activeTabId: null })
+  useWorkspaceStore.setState({ bySession: {} })
+})
+
 it('constrains the message list to the space above the composer', () => {
   render(<SideChatSurface parentSessionId="parent" sideChatId="child" />)
   // MessageList uses flex-1 and an h-full scroll area. Without a flex parent,
@@ -48,14 +58,6 @@ it('explains the temporary lifetime in the empty conversation', () => {
 })
 
 describe('side chat runtime configuration', () => {
-  afterEach(() => {
-    cleanup()
-    vi.restoreAllMocks()
-    useTabStore.setState({ activeTabId: null })
-    useWorkspaceStore.setState({ bySession: {} })
-    useChatStore.setState({ sessions: {} })
-  })
-
   const snapshot = (runId: string, revision: string) => ({
     runId, seq: 1, configuration: { revision, permissionModes: [], model: {
       current: 'small', options: [{ value: 'small', name: 'Small' }, { value: 'large', name: 'Large' }],

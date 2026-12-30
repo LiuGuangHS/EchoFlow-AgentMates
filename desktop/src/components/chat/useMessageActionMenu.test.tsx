@@ -10,6 +10,7 @@ vi.mock('../../lib/clipboard', () => ({ copyTextToClipboard: clipboard.copy }))
 
 import { useSettingsStore } from '../../stores/settingsStore'
 import { useUIStore } from '../../stores/uiStore'
+import { endConnection } from '../../api/connectionLifetime'
 import { LONG_PRESS_DELAY_MS } from '../../hooks/useLongPress'
 import { UserMessage } from './UserMessage'
 
@@ -81,7 +82,8 @@ describe('message actions on a phone', () => {
     hold(shell)
 
     const sheet = screen.getByTestId('message-action-sheet')
-    expect(sheet).toHaveTextContent('02:35')
+    expect(within(sheet).getByText(/2026/)).toHaveTextContent('02:35')
+    expect(sheet).toHaveClass('select-none', '[-webkit-touch-callout:none]')
     expect(within(sheet).getAllByRole('menuitem').map((item) => item.textContent)).toEqual([
       'Copy', 'Select text', 'Edit and resend', 'Branch from here',
     ])
@@ -107,7 +109,40 @@ describe('message actions on a phone', () => {
 
     const text = screen.getByTestId('message-select-text')
     expect(text).toHaveTextContent('把登录页错误提示改成 i18n')
-    expect(text).toHaveClass('select-text')
+    expect(text).toHaveClass('select-text', '[-webkit-touch-callout:default]')
+    expect(text.closest('.select-none')).toBeNull()
+    expect(fireEvent.contextMenu(text)).toBe(true)
+    expect(screen.queryByTestId('message-action-sheet')).not.toBeInTheDocument()
+  })
+
+  it('closes the actions and edits the held message once', () => {
+    const { shell, onStart } = renderPrompt()
+    hold(shell)
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Edit and resend' }))
+    expect(onStart).toHaveBeenCalledOnce()
+    expect(screen.queryByTestId('message-action-sheet')).not.toBeInTheDocument()
+  })
+
+  it('dismisses an open message sheet when the browser switches hosts', () => {
+    const { shell, onStart, onBranch } = renderPrompt()
+    hold(shell)
+    expect(screen.getByTestId('message-action-sheet')).toBeInTheDocument()
+    act(() => endConnection())
+    expect(screen.queryByTestId('message-action-sheet')).not.toBeInTheDocument()
+    expect(onStart).not.toHaveBeenCalled()
+    expect(onBranch).not.toHaveBeenCalled()
+  })
+
+  it('drops the result of a copy that finishes on a different host', async () => {
+    let finish!: (copied: boolean) => void
+    clipboard.copy.mockImplementationOnce(() => new Promise<boolean>(resolve => { finish = resolve }))
+    const { shell } = renderPrompt()
+    hold(shell)
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Copy' }))
+    expect(clipboard.copy).toHaveBeenCalledOnce()
+    act(() => endConnection())
+    await act(async () => { finish(true) })
+    expect(useUIStore.getState().toasts).toHaveLength(0)
   })
 
   it('says why an edit cannot be made instead of hiding it', () => {

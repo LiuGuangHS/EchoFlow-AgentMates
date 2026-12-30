@@ -82,6 +82,7 @@ vi.mock('../api/sessions', () => ({
     getRepositoryContext: mocks.getRepositoryContext,
     getMessages: mocks.getMessages,
     getSlashCommands: mocks.getSlashCommands,
+    getRecentProjects: async () => ({ projects: [] }),
   },
 }))
 
@@ -183,7 +184,8 @@ vi.mock('@tauri-apps/api/webview', () => ({
   }),
 }))
 
-vi.mock('@/components/composite/DirectoryPicker', () => ({
+vi.mock('@/components/composite/DirectoryPicker', async importOriginal => ({
+  ...await importOriginal<typeof import('@/components/composite/DirectoryPicker')>(),
   RecentProjectsPanel: ({ value, onSelect }: { value: string; onSelect: (path: string) => void }) => (
     <button type="button" aria-label="Pick project" data-value={value} onClick={() => onSelect('/workspace/project')}>
       Pick project
@@ -223,12 +225,12 @@ vi.mock('../components/controls/PermissionModeSelector', async importOriginal =>
 vi.mock('../components/controls/ModelSelector', async () => {
   const React = await vi.importActual<typeof import('react')>('react')
   return {
-    ModelSelector: React.forwardRef<{ open: () => void }, { compact?: boolean; fluid?: boolean }>(({ compact, fluid }, ref) => {
+    ModelSelector: React.forwardRef<{ open: () => void }, { compact?: boolean; fluid?: boolean; runtimeKey?: string }>(({ compact, fluid, runtimeKey }, ref) => {
       const [open, setOpen] = React.useState(false)
       React.useImperativeHandle(ref, () => ({ open: () => setOpen(true) }), [])
       return (
         <>
-          <button type="button" data-testid="model-selector" data-compact={compact ? 'true' : 'false'} data-fluid={fluid ? 'true' : 'false'}>
+          <button type="button" data-testid="model-selector" data-runtime-key={runtimeKey} data-compact={compact ? 'true' : 'false'} data-fluid={fluid ? 'true' : 'false'}>
             Model
           </button>
           {open && <div data-testid="model-selector-dropdown">Model selector opened</div>}
@@ -245,7 +247,7 @@ import { wsManager } from '../api/websocket'
 import { useChatStore } from '../stores/chatStore'
 import { installHiddenSessionRelease } from '../stores/hiddenSessionRelease'
 import { useProviderStore } from '../stores/providerStore'
-import { useSessionRuntimeStore } from '../stores/sessionRuntimeStore'
+import { draftRuntimeKey, useSessionRuntimeStore } from '../stores/sessionRuntimeStore'
 import { useSessionStore } from '../stores/sessionStore'
 import { useSettingsStore } from '../stores/settingsStore'
 import { useTabStore } from '../stores/tabStore'
@@ -457,6 +459,76 @@ describe('EmptySession', () => {
     await act(async () => useUIStore.getState().startNewSessionDraft(origin))
   }
 
+  it('returns from a named project to the same default Android draft and its original model', async () => {
+    const workspace = phoneDrafts('/projects')
+    render(<ContentRouter />)
+    setComposerText('default notes')
+    const selection = { providerId: phoneProvider.id, modelId: phoneProvider.models.main }
+    const key = screen.getByTestId('model-selector').dataset.runtimeKey!
+    act(() => useSessionRuntimeStore.getState().setSelection(key, selection))
+    expect(workspace.getProjectDraft('/projects')?.input).toBe('default notes')
+    expect(workspace.getProjectDraft('')).toBeUndefined()
+    fireEvent.click(screen.getByRole('button', { name: 'Default project' }))
+    fireEvent.change(screen.getByRole('textbox', { name: 'Project name' }), { target: { value: 'Beta' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Open project' }))
+    setComposerText('Beta notes')
+    fireEvent.click(screen.getByRole('button', { name: 'Beta' }))
+    const defaultProject = await screen.findByRole('option', { name: 'Default project' })
+    await act(async () => { fireEvent.click(defaultProject) })
+    expect(getComposerText()).toBe('default notes')
+    expect(screen.getByTestId('model-selector').dataset.runtimeKey).toBe(key)
+    expect(useSessionRuntimeStore.getState().selections[key]).toMatchObject(selection)
+    expect(workspace.getProjectDraft('/projects/Beta')?.input).toBe('Beta notes')
+    expect(useUIStore.getState().newSessionDraft?.origin).toBe('/projects')
+    expect(mocks.createSession).not.toHaveBeenCalled()
+  })
+
+  it('uses the local picker to reopen old unassigned drafts alongside a newer default draft', async () => {
+    const workspace = phoneDrafts('/projects')
+    workspace.saveNewDraft({ input: 'old', origin: '', workDir: '/projects', team: false, attachments: [] }, '')
+    workspace.saveNewDraft({ input: 'new', workDir: '/projects', team: false, attachments: [] }, '/projects')
+    render(<ContentRouter />)
+    expect(getComposerText()).toBe('new')
+    fireEvent.click(screen.getByRole('button', { name: 'Default project' }))
+    const unassigned = await screen.findByRole('button', { name: 'Draft without a project' })
+    await act(async () => { fireEvent.click(unassigned) })
+    expect(getComposerText()).toBe('old')
+    expect(workspace.getProjectDraft('/projects')?.input).toBe('new')
+  })
+
+  it('reopens an inactive default Android draft when starting in the local root', async () => {
+    const workspace = phoneDrafts('/projects')
+    workspace.saveNewDraft({ input: 'notes', workDir: '/projects', team: false, attachments: [] }, '/projects')
+    workspace.saveNewDraft({ input: 'other', workDir: '/projects/Other', team: false, attachments: [] }, '/projects/Other')
+    workspace.saveNewDraft(undefined, '/projects/Other')
+    await act(async () => { render(<ContentRouter />) })
+    expect(getComposerText()).toBe('notes')
+    expect(workspace.newDraft?.input).toBe('notes')
+  })
+
+  it('opens independent unsent projects from the local picker before either has a session', async () => {
+    const workspace = phoneDrafts('/projects')
+    render(<ContentRouter />)
+    fireEvent.click(screen.getByRole('button', { name: 'Default project' }))
+    fireEvent.change(screen.getByRole('textbox', { name: 'Project name' }), { target: { value: 'Alpha' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Select' }))
+    setComposerText('draft Alpha')
+    expect(workspace.getProjectDraft('/projects/Alpha')?.input).toBe('draft Alpha')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Alpha' }))
+    fireEvent.change(screen.getByRole('textbox', { name: 'Project name' }), { target: { value: 'Beta' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Open project' }))
+    expect(getComposerText()).toBe('')
+    setComposerText('draft Beta')
+    fireEvent.click(screen.getByRole('button', { name: 'Beta' }))
+    const alpha = await screen.findByRole('option', { name: 'Alpha' })
+    await act(async () => { fireEvent.click(alpha) })
+    expect(getComposerText()).toBe('draft Alpha')
+    expect(workspace.getProjectDraft('/projects/Beta')?.input).toBe('draft Beta')
+    expect(workspace.getProjectDraft('')).toBeUndefined()
+    expect(mocks.createSession).not.toHaveBeenCalled()
+  })
+
   it.each([true, false])('restores all Android project draft fields after A/B/A and reactivates A (local=%s)', async local => {
     const workspace = phoneDrafts(local ? '/projects' : undefined)
     const a = '/projects/A'
@@ -490,6 +562,33 @@ describe('EmptySession', () => {
     expect(workspace.newDraft).toBeUndefined()
     expect(workspace.getProjectDraft(a)?.attachments[0]?.name).toBe('guide.md')
     expect(mocks.createSession).not.toHaveBeenCalled()
+  })
+
+  it('uses the model and effort selected in each Android project after A/B/A and moves only the submitted choice', async () => {
+    phoneDrafts('/projects')
+    const another = { ...phoneProvider, id: 'another', name: 'Another', models: { ...phoneProvider.models, main: 'second' } }
+    useProviderStore.setState({ providers: [phoneProvider, another] })
+    const a = { providerId: phoneProvider.id, modelId: phoneProvider.models.main, effortLevel: 'high' as const }
+    const b = { providerId: another.id, modelId: another.models.main, effortLevel: 'low' as const }
+    const runtime = useSessionRuntimeStore.getState()
+    const picker = () => screen.getByTestId('model-selector').dataset.runtimeKey!
+    await openDraft('/projects/A')
+    render(<ContentRouter />)
+    setComposerText('send A')
+    const aKey = picker()
+    act(() => runtime.setSelection(aKey, a))
+    await openDraft('/projects/B')
+    setComposerText('keep B')
+    const bKey = picker()
+    expect(useSessionRuntimeStore.getState().selections[bKey]).toBeUndefined()
+    act(() => runtime.setSelection(bKey, b))
+    await openDraft('/projects/A')
+    expect(picker()).toBe(aKey)
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Run' })) })
+    expect(mocks.getProviderAuthStatus).toHaveBeenCalledExactlyOnceWith(a.providerId)
+    expect(mocks.wsSend).toHaveBeenCalledWith('draft-session', { type: 'set_runtime_config', ...a })
+    expect(useSessionRuntimeStore.getState().selections).toMatchObject({ 'draft-session': a, [bKey]: b })
+    expect(useSessionRuntimeStore.getState().selections[aKey]).toBeUndefined()
   })
 
   it('marks a restored Android draft as edited on Run while tab restoration is pending', async () => {
@@ -535,7 +634,7 @@ describe('EmptySession', () => {
     const composer = getComposerElement()
     fireEvent.click(screen.getByRole('button', { name: 'A' }))
     fireEvent.change(screen.getByRole('textbox', { name: 'Project name' }), { target: { value: 'B' } })
-    fireEvent.click(screen.getByRole('button', { name: 'Select' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Use current draft here' }))
     await openDraft(a)
     expect(getComposerElement()).toBe(composer)
     expect(workspace.getProjectDraft(b)?.input).toBe('only B')
@@ -1223,7 +1322,8 @@ describe('EmptySession', () => {
     it('does not launch in the former permission mode after the user selects Ask before open', async () => {
       useSettingsStore.setState({ permissionMode: 'bypassPermissions' })
       const selection = { providerId: phoneProvider.id, modelId: phoneProvider.models.main }
-      useSessionRuntimeStore.getState().setSelection('__draft__', selection)
+      const key = draftRuntimeKey('')
+      useSessionRuntimeStore.getState().setSelection(key, selection)
       const { receive, connects, frames, id, clears } = await run(true)
       expect(mocks.createSession).toHaveBeenCalledWith(expect.objectContaining({ permissionMode: 'bypassPermissions' }))
       fireEvent.click(screen.getByRole('button', { name: 'Bypass' }))
@@ -1234,7 +1334,7 @@ describe('EmptySession', () => {
       expect(useSessionStore.getState().activeSessionId).toBeNull()
       expect(getComposerText()).toBe('review this')
       expect(clears()).toHaveLength(0)
-      expect(useSessionRuntimeStore.getState().selections.__draft__).toMatchObject(selection)
+      expect(useSessionRuntimeStore.getState().selections[key]).toMatchObject(selection)
       mocks.createSession.mockResolvedValueOnce({ sessionId: 'revised-permission' })
       await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Run' })) })
       expect(mocks.createSession).toHaveBeenLastCalledWith(expect.objectContaining({ permissionMode: 'default' }))
@@ -2668,6 +2768,51 @@ describe('EmptySession', () => {
   })
 
   describe('pending first-message files', () => {
+    it.each(['Take photo', 'Choose from photos'])('blocks phone submission during %s until the first attachment is ready', async choice => {
+      const workspace = phoneDrafts('/projects')
+      workspace.photoPicker = true
+      const photo = Promise.withResolvers<{ name: string; data: string }[]>()
+      workspace.pickImages = vi.fn(() => photo.promise)
+      await openDraft('/projects/Alpha')
+      render(<ContentRouter />)
+      setComposerText('inspect')
+      fireEvent.click(screen.getByRole('button', { name: 'Open composer tools' }))
+      fireEvent.click(screen.getByText('Add files or photos'))
+      fireEvent.click(screen.getByText(choice))
+      const run = screen.getByRole('button', { name: 'Run' })
+      await act(async () => { fireEvent.keyDown(getComposerElement(), { key: 'Enter' }) })
+      expect(mocks.createSession).not.toHaveBeenCalled()
+      expect(run).toBeDisabled()
+      expect(run).toHaveAttribute('aria-busy', 'true')
+      await act(async () => photo.resolve([{ name: 'photo.jpg', data: 'cGl4ZWxz' }]))
+      expect(run).toBeEnabled()
+      expect(mocks.createSession).not.toHaveBeenCalled()
+      fireEvent.click(run)
+      await waitFor(() => expect(mocks.wsSend).toHaveBeenCalledWith('draft-session', expect.objectContaining({
+        type: 'user_message', content: 'inspect',
+        attachments: [expect.objectContaining({ name: 'photo.jpg', data: 'data:image/jpeg;base64,cGl4ZWxz' })],
+      })))
+    })
+
+    it('includes a restored file in the phone budget before reading another document', async () => {
+      const workspace = phoneDrafts()
+      const previous = { id: 'old', type: 'file' as const, name: 'keep.pdf', data: 'A'.repeat(512 * 1024) }
+      workspace.saveNewDraft({ input: 'check this', workDir: '/a', team: false, attachments: [previous] }, '/a')
+      render(<ContentRouter />)
+      const read = vi.spyOn(FileReader.prototype, 'readAsDataURL')
+      onTestFinished(() => read.mockRestore())
+      const file = new File(['fixture'], 'late.txt')
+      vi.spyOn(file, 'size', 'get').mockReturnValue(384 * 1024)
+      await act(async () => {
+        fireEvent.drop(screen.getByTestId('empty-session-composer-panel'), { dataTransfer: { types: ['Files'], files: [file] } })
+      })
+      expect(read).not.toHaveBeenCalled()
+      expect(workspace.getProjectDraft('/a')?.attachments).toEqual([previous])
+      expect(getComposerText()).toBe('check this')
+      expect(useUIStore.getState().toasts.at(-1)?.type).toBe('error')
+      expect(mocks.createSession).not.toHaveBeenCalled()
+    })
+
     it('starts a new scene without carrying over a file that already finished reading', async () => {
       render(<EmptySession />)
       setComposerText('private draft')

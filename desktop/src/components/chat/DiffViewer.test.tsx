@@ -25,6 +25,16 @@ describe('DiffViewer', () => {
     useUIStore.setState({ theme: 'white' })
   })
 
+  it.each(['cjs', 'mjs'])('highlights a JavaScript line added to a .%s file', (ext) => {
+    const source = 'const label = "中文 <&>"'
+    render(<DiffViewer filePath={`src/main.${ext}`} oldString="" newString={source} />)
+    const { renderContent } = diffViewerMock.mock.lastCall![0]
+    const { container } = render(renderContent(source))
+
+    expect(container.textContent).toBe(source)
+    expect(container.querySelector('.token.keyword')).toHaveTextContent('const')
+  })
+
   it('keeps original input and word differences when only line endings change', () => {
     render(<DiffViewer filePath="source.ts" oldString={'a\r\nb'} newString={'a\nb\n'} />)
     expect(screen.getByText('+0')).toBeVisible()

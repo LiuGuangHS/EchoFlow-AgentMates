@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { endConnection } from '@/api/connectionLifetime'
+import { useWorkspaceReviewStore } from './workspaceReviewStore'
 import { useWorkspaceStore } from './workspaceStore'
 import {
   formatWorkspaceReferenceLocation,
@@ -130,6 +131,41 @@ describe('workspaceChatContextStore', () => {
       store.clearSession('main')
       expect(notes()).toEqual([])
       expect(notes('side')).toHaveLength(1)
+    })
+
+    it.each(['removed', 'deleted', 'moved'])('rechecks a cancelled follow-up when the original line was %s', change => {
+      const store = useWorkspaceChatContextStore.getState()
+      store.addReference('main', review)
+      store.submitReferences('main', references(), { deliveryId: 'msg1' })
+      store.confirmReviewDelivery('main', 'msg1')
+      store.completeReviewTurn('main')
+      const original = notes()[0]!
+      store.followUpReviewNote('main', original, 'What changed?')
+      const { path, source } = review
+      const moved = change === 'moved'
+      const files = change === 'removed' ? [] : [{
+        path, status: moved ? 'modified' as const : 'deleted' as const,
+        additions: moved ? 1 : 0, deletions: moved ? 0 : 1,
+        binary: false, staged: false, unstaged: true, conflicted: false,
+      }]
+      store.refreshReviewNotes('main', source, {
+        ...useWorkspaceReviewStore.getState().getEntry('main', source),
+        status: {
+          state: 'ok', snapshot: 's2', source, files, untracked: [],
+          totals: { files: files.length, additions: moved ? 1 : 0, deletions: change === 'deleted' ? 1 : 0 },
+        },
+        diffsByPath: moved ? {
+          [path]: { state: 'ok', snapshot: 's2', source, path, diff: '@@ -16,0 +17 @@\n+return result' },
+        } : {},
+      })
+      if (change === 'removed') store.removeReference('main', original.id)
+      else store.clearReferences('main')
+      expect(notes()).toMatchObject([{
+        id: original.id, version: 1, note: 'Review', snapshot: 's1', lineStart: 11, checkedSnapshot: 's2',
+        status: moved ? 'pending' : 'stale',
+        location: moved ? { snapshot: 's2', lineStart: 17, lineEnd: 17 } : null,
+      }])
+      expect(store.getPendingReviewCount('main')).toBe(1)
     })
 
     it('does not repopulate a deleted session on late delivery or transfer another chat’s references', () => {

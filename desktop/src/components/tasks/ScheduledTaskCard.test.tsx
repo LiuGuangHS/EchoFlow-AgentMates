@@ -69,6 +69,36 @@ it('keeps legacy one-time schedules tied to the live ID, original receipt or too
   expect(screen.getByRole('button', { name: 'Open task' })).toBeDisabled()
 })
 
+it('keeps the projected one-shot in list and deletion receipts when the live task now repeats', () => {
+  useSettingsStore.setState({ locale: 'en' })
+  const schedule = { kind: 'cron' as const, expression: '0 9 * * 7', timeZone: 'UTC' }
+  const summary = { id: result.taskId, cron: '0 18 * * *', schedule, cronRunsOnce: true as const }
+  const old = { ...result.task, ...summary }
+  const live = { ...old, cronRunsOnce: undefined, recurring: true }
+  useTaskStore.setState({ tasks: [live], loaded: true })
+  const list = parseScheduledTaskResult('ScheduledTask', JSON.stringify({
+    schemaVersion: 1, kind: 'scheduled_task_list', tasks: [summary],
+  }))
+  const { rerender } = render(<ScheduledTaskCard result={list!} />)
+  expect(screen.getByText('Once · Sun · 09:00 · UTC')).toBeVisible()
+  rerender(<ScheduledTaskCard result={{ ...result, task: old }} />)
+  expect(screen.getByText('Runs every Sun at 09:00 · UTC')).toBeVisible()
+  rerender(<ScheduledTaskCard result={{ ...result, task: old, operation: 'deleted' }} />)
+  expect(screen.getByText('Once · Sun · 09:00 · UTC')).toBeVisible()
+  expect(screen.getByRole('button', { name: 'Open task' })).toBeDisabled()
+})
+
+it('shows a broken live plan while keeping its editor available for repair', () => {
+  useSettingsStore.setState({ locale: 'en' })
+  const schedule = { kind: 'once' as const, runAt: '2031-02-29T09:00:00Z', timeZone: 'UTC' }
+  const openTaskEditor = vi.fn()
+  useTaskStore.setState({ tasks: [{ ...result.task, schedule }], loaded: true, openTaskEditor })
+  render(<ScheduledTaskCard result={result} />)
+  expect(screen.getByText('Invalid date')).toBeVisible()
+  fireEvent.click(screen.getByRole('button', { name: 'Open task' }))
+  expect(openTaskEditor).toHaveBeenCalledExactlyOnceWith(result.taskId)
+})
+
 it('opens the shared editor and follows live paused/deleted state without losing history', () => {
   useSettingsStore.setState({ locale: 'en' })
   const openTaskEditor = vi.fn()

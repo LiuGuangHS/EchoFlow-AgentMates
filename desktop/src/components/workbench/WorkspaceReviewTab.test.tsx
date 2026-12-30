@@ -240,9 +240,27 @@ describe('live Git workspace', () => {
 })
 
 describe('comparison picker', () => {
+  it('ignores a delayed commit lookup after the tab has moved to a different comparison', async () => {
+    const { tabId, rerender } = await renderReview()
+    let finish!: (result: ReviewStatusResult) => void
+    reviewApi.getStatus.mockReturnValueOnce(new Promise<ReviewStatusResult>(resolve => { finish = resolve }))
+    fireEvent.click(screen.getByTestId('workspace-review-source'))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'View commit…' }))
+    const field = screen.getByRole('textbox', { name: 'Commit reference' })
+    fireEvent.change(field, { target: { value: 'abc1234' } })
+    fireEvent.keyDown(field, { key: 'Enter' })
+    useWorkspaceStore.getState().setReviewSource(SESSION, tabId, { kind: 'staged' })
+    rerender()
+    await act(async () => finish(status({ source: { kind: 'commit', commit: 'abc1234' } })))
+    expect(currentTab(tabId).source).toEqual({ kind: 'staged' })
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(screen.getByTestId('workspace-review-source')).toHaveTextContent('Staged')
+  })
+
   it.each([
     ['Compare branch…', 'Branch reference', 'feature/base', { kind: 'branch', baseRef: 'feature/base' }],
     ['View commit…', 'Commit reference', 'a1b2c3d4', { kind: 'commit', commit: 'a1b2c3d4' }],
+    ['View commit…', 'Commit reference', 'HEAD~1', { kind: 'commit', commit: 'HEAD~1' }],
   ] as const)('opens a user-specified comparison from %s with Enter', async (label, fieldLabel, value, expectedSource) => {
     const { tabId, rerender } = await renderReview()
     fireEvent.click(screen.getByTestId('workspace-review-source'))
@@ -524,6 +542,51 @@ describe('stale writes', () => {
 })
 
 describe('read-only comparisons', () => {
+  it('retries just the failed Git preview on refresh even when the revision is unchanged', async () => {
+    const source = { kind: 'commit', commit: 'abc1234' } as const
+    reviewApi.getStatus.mockResolvedValue(status({ source, files: [file(MODIFIED), file(STAGED_FILE)] }))
+    reviewApi.getDiff.mockRejectedValueOnce(new Error('offline'))
+    await renderReview({ source })
+    const section = within(screen.getByTestId('workspace-review-section-' + MODIFIED))
+    const warning = section.getByRole('alert').textContent
+    expect(screen.getByTestId('diff-surface-' + STAGED_FILE)).toHaveTextContent('+new')
+    fireEvent.click(screen.getByTestId('workspace-review-refresh'))
+    await settle()
+    expect(section.getByTestId('diff-surface-' + MODIFIED)).toHaveTextContent('+new')
+    expect(warning).toBe('Unable to load this comparison.')
+    expect(reviewApi.getDiff.mock.calls.map(call => call[2])).toEqual([MODIFIED, STAGED_FILE, MODIFIED])
+  })
+
+  it('keeps readable files and their comment source in a partially recorded turn', async () => {
+    const source = { kind: 'turn', turnKey: 'message-1', userMessageIndex: 0 } as const
+    const target = { targetUserMessageId: source.turnKey, userMessageIndex: 0, userMessageCount: 1 }
+    const checkpoints = vi.spyOn(sessionsApi, 'getTurnCheckpoints').mockResolvedValue({ checkpoints: [{
+      target, workDir: '/repo', code: { available: false, filesChanged: ['/repo/' + MODIFIED], insertions: 1, deletions: 1 },
+    }] })
+    const patch = vi.spyOn(sessionsApi, 'getTurnCheckpointDiff').mockResolvedValue({
+      state: 'ok', target, path: MODIFIED, workDir: '/repo', diff: diffFor(MODIFIED).diff,
+    })
+    try {
+      const tabId = openReviewTab(source, MODIFIED)
+      render(<WorkspaceReviewTab sessionId={SESSION} tab={currentTab(tabId)} />)
+      await settle()
+      expect(screen.getByRole('status')).toHaveTextContent(/partial/i)
+      expect(screen.getByTestId('diff-surface-' + MODIFIED)).toHaveTextContent('+new')
+      expect(screen.queryByRole('button', { name: 'Stage file' })).toBeNull()
+      fireEvent.click(screen.getByText('Submit fixture comment'))
+      const references = useWorkspaceChatContextStore.getState().referencesBySession[SESSION]!
+      expect(references[references.length - 1]).toMatchObject({
+        path: MODIFIED, messageId: source.turnKey, hunkId: 'turn:message-1:0:hunk-0', quote: 'old code',
+      })
+      expect(reviewApi.getStatus).not.toHaveBeenCalled()
+      expect(reviewApi.getDiff).not.toHaveBeenCalled()
+    } finally {
+      checkpoints.mockRestore()
+      patch.mockRestore()
+      act(() => useWorkspaceChatContextStore.getState().clearSession(SESSION))
+    }
+  })
+
   it.each([
     [{ kind: 'branch', baseRef: 'origin/main' } as WorkspaceReviewSource],
     [{ kind: 'commit', commit: 'abc1234def' } as WorkspaceReviewSource],

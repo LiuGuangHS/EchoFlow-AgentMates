@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const apiListMock = vi.hoisted(() => vi.fn())
 const apiCreateMock = vi.hoisted(() => vi.fn())
@@ -21,6 +21,8 @@ vi.mock('../api/agents', () => ({
 }))
 
 import type { AgentDefinition, AgentMutationInput } from '../api/agents'
+import { endConnection } from '../api/connectionLifetime'
+import * as phone from '../lib/phoneWorkspace'
 import { useAgentStore } from './agentStore'
 
 function makeAgent(overrides: Partial<AgentDefinition> = {}): AgentDefinition {
@@ -98,7 +100,108 @@ describe('agentStore', () => {
       selectedAgentReturnTab: 'agents',
       requestedCwd: undefined,
       resolvedCwd: undefined,
+      mobileAgentEditing: undefined,
       isContextStale: false,
+    })
+  })
+
+  describe('phone agent editing', () => {
+    const cwd = '/workspace/current'
+    const agent = makeAgent({ target: 'nested/reviewer.md' })
+    const list = { activeAgents: [agent], allAgents: [agent] }
+    const mobileAgentEditing = { cwd, user: true, project: false }
+
+    beforeEach(() => {
+      const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+      workspace.projectRoot = '/workspace'
+      vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+      apiListMock.mockResolvedValue({ ...list, mobileAgentEditing })
+    })
+
+    afterEach(() => { vi.restoreAllMocks() })
+
+    it('blocks desktop-only mutations even when the phone can edit custom files', async () => {
+      const store = useAgentStore.getState()
+      await store.fetchAgents(cwd)
+      await expect(store.deleteAgent('reviewer', 'user', cwd, agent.target)).rejects.toThrow()
+      await expect(store.setAgentOverride('Explore', { cwd, model: 'opus' })).rejects.toThrow()
+      await expect(store.clearAgentOverride('Explore', cwd)).rejects.toThrow()
+      expect(apiDeleteMock).not.toHaveBeenCalled()
+      expect(apiSetOverrideMock).not.toHaveBeenCalled()
+      expect(apiClearOverrideMock).not.toHaveBeenCalled()
+    })
+
+    it('drops the previous phone catalog during a project change and ignores a retired connection', async () => {
+      const store = useAgentStore.getState()
+      await store.fetchAgents(cwd)
+      store.selectAgent(agent)
+      const next = deferred<typeof list & { mobileAgentEditing: typeof mobileAgentEditing }>()
+      const other = '/workspace/other'
+      apiListMock.mockReturnValueOnce(next.promise)
+      const switching = store.fetchAgents(other)
+      expect(useAgentStore.getState()).toMatchObject({
+        allAgents: [], activeAgents: [], selectedAgent: null, isLoading: true,
+      })
+      endConnection()
+      next.resolve({ ...list, mobileAgentEditing: { ...mobileAgentEditing, cwd: other } })
+      await switching
+      expect(useAgentStore.getState().allAgents).toEqual([])
+      await expect(store.createAgent(makeInput({ cwd: other }))).rejects.toThrow()
+      expect(apiCreateMock).not.toHaveBeenCalled()
+    })
+
+    it('requires the latest cwd, scope and exact editable file before writing', async () => {
+      const store = useAgentStore.getState()
+      await store.fetchAgents(cwd)
+      await expect(store.createAgent(makeInput({ scope: 'project' }))).rejects.toThrow()
+      await expect(store.createAgent(makeInput({ cwd: '/workspace/other' }))).rejects.toThrow()
+      await expect(store.updateAgent('reviewer', makeInput())).rejects.toThrow()
+      await expect(store.updateAgent('reviewer', makeInput({ target: 'other.md' }))).rejects.toThrow()
+      await expect(store.createAgent(makeInput({ name: 'Invalid name' }))).rejects.toThrow()
+      const next = deferred<typeof list>()
+      apiListMock.mockReturnValueOnce(next.promise)
+      const switching = store.fetchAgents('/workspace/other')
+      await expect(store.updateAgent('reviewer', makeInput({ target: agent.target }))).rejects.toThrow()
+      next.resolve(list)
+      await switching
+      await expect(store.createAgent(makeInput({ cwd: '/workspace/other' }))).rejects.toThrow()
+      expect(apiCreateMock).not.toHaveBeenCalled()
+      expect(apiUpdateMock).not.toHaveBeenCalled()
+    })
+
+    it('forgets write grants on failed fetch, legacy response or a mismatched cwd', async () => {
+      const { fetchAgents } = useAgentStore.getState()
+      await fetchAgents(cwd)
+      expect(useAgentStore.getState().mobileAgentEditing).toEqual(mobileAgentEditing)
+      apiListMock.mockRejectedValueOnce(new Error('offline'))
+      await fetchAgents(cwd)
+      expect(useAgentStore.getState().mobileAgentEditing).toBeUndefined()
+      await fetchAgents(cwd)
+      apiListMock.mockResolvedValueOnce(list)
+      await fetchAgents(cwd)
+      expect(useAgentStore.getState().mobileAgentEditing).toBeUndefined()
+      apiListMock.mockResolvedValueOnce({ ...list, mobileAgentEditing: { cwd, user: true } })
+      await fetchAgents(cwd)
+      expect(useAgentStore.getState().mobileAgentEditing).toBeUndefined()
+      await fetchAgents('/workspace/other')
+      expect(useAgentStore.getState().mobileAgentEditing).toBeUndefined()
+    })
+
+    it('uses only GET after a mobile save and on retry, even with a session id', async () => {
+      const store = useAgentStore.getState()
+      await store.fetchAgents(cwd)
+      apiCreateMock.mockResolvedValue({ agent })
+      apiListMock.mockRejectedValueOnce(new Error('Could not refresh'))
+      await store.createAgent(makeInput(), 'active')
+      expect(useAgentStore.getState().mutationWarning).toBeTruthy()
+      apiListMock.mockRejectedValueOnce(new Error('Still offline'))
+      await store.retryMutationRefresh(cwd, 'active')
+      expect(useAgentStore.getState().mutationWarning).toBeTruthy()
+      await store.retryMutationRefresh(cwd, 'active')
+      expect(useAgentStore.getState().mutationWarning).toBeNull()
+      expect(apiListMock.mock.calls).toEqual([[cwd], [cwd], [cwd], [cwd]])
+      expect(apiCreateMock).toHaveBeenCalledTimes(1)
+      expect(apiReloadMock).not.toHaveBeenCalled()
     })
   })
 

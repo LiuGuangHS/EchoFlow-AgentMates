@@ -1,9 +1,24 @@
 import { describe, expect, it } from 'vitest'
-import { dateTimeInZone, describeTaskSchedule, parseScheduledTaskResult, taskIsAttached, zonedDateTimeToIso } from './scheduledTask'
+import {
+  dateTimeInZone, describeTaskSchedule, oneTimeRunClaimed, parseScheduledTaskResult,
+  sameTaskTiming, taskIsAttached, zonedDateTimeToIso,
+} from './scheduledTask'
 import { translate } from '@/i18n'
 import type { CronTask } from '@/types/task'
 
 const task: CronTask = { id: 'task-1', name: 'Check build', prompt: 'Check build', cron: '0 9 * * *', enabled: true, createdAt: 1 }
+
+it('labels broken plans without using the local clock, normalizing dates or showing a stale cron mirror', () => {
+  const t = translate.bind(null, 'en')
+  const cron = { kind: 'cron' as const, expression: '60 9 * * *', timeZone: 'UTC' }
+  const once = { kind: 'once' as const, runAt: '2030-02-30T09:00Z', timeZone: 'UTC' }
+  expect(describeTaskSchedule({ ...task, schedule: cron }, t)).toBe('Invalid cron expression')
+  expect(describeTaskSchedule({ ...task, schedule: { ...cron, timeZone: '' } }, t)).toBe('Invalid time zone')
+  const missingZone = JSON.parse(JSON.stringify({ ...task, schedule: { ...once, timeZone: undefined } }))
+  expect(describeTaskSchedule(missingZone, t)).toBe('Invalid time zone')
+  expect(describeTaskSchedule({ ...task, schedule: once }, t)).toBe('Invalid date')
+  expect(describeTaskSchedule({ ...task, schedule: { ...once, timeZone: 'Mars/Orbit' } }, t)).toBe('Invalid time zone')
+})
 
 describe('legacy one-time schedules', () => {
   const t = translate.bind(null, 'en')
@@ -13,7 +28,7 @@ describe('legacy one-time schedules', () => {
     expect(describeTaskSchedule(legacy, t)).toBe('Once · 09:00')
     expect(describeTaskSchedule({ ...legacy, recurring: false, cron: '5 8 * * 1-5' }, t)).toBe('Once · Weekdays (Mon–Fri) · 08:05')
     expect(describeTaskSchedule({ ...legacy, cron: '0 9 * * 0,2' }, t)).toBe('Once · Sun, Tue · 09:00')
-    for (const cron of ['0 9 * * 7', '0 9 * * 0,7', '0 9 * * 5-7', '00 09 * * 07', '10 */3 * * *', '0 9 15 * *']) {
+    for (const cron of ['0 9 * * 7', '0 9 * * 0,7', '0 9 * * 5-7', '00 09 * * 07', '10 */3 * * *', '0 9 15 * *', '5/2 * * * *']) {
       expect(describeTaskSchedule({ ...legacy, cron }, t)).toBe('Once · ' + cron)
     }
     expect(legacy).not.toHaveProperty('recurring')
@@ -28,6 +43,55 @@ describe('legacy one-time schedules', () => {
     const schedule = { kind: 'cron' as const, expression: cron, timeZone: 'UTC' }
     expect(describeTaskSchedule({ ...legacy, schedule, recurring: false }, t)).toBe('Runs every Sun at 09:00 · UTC')
   })
+})
+
+describe('one-shot cron snapshots', () => {
+  const t = translate.bind(null, 'en')
+  const schedule = { kind: 'cron' as const, expression: '0 9 * * 7,0,2', timeZone: 'Asia/Tokyo' }
+  const summary = { id: 'summary', cron: '0 18 * * *', schedule, cronRunsOnce: true as const }
+
+  it('uses the execution clock and the literal top-level projection even in a partial receipt', () => {
+    expect(describeTaskSchedule(summary, t)).toBe('Once · Sun, Tue · 09:00 · Asia/Tokyo')
+    expect(describeTaskSchedule({ ...summary, schedule: undefined }, t)).toBe('Once · 18:00')
+    expect(describeTaskSchedule({ ...summary, schedule: { ...schedule, timeZone: '' } }, t)).toBe('Invalid time zone')
+    for (const cronRunsOnce of [undefined, false, 'true', 1, {}]) {
+      const old = JSON.parse(JSON.stringify({ ...summary, schedule: { ...schedule, cronRunsOnce: true }, cronRunsOnce }))
+      expect(describeTaskSchedule(old, t)).toBe('Runs every Sun, Tue at 09:00 · Asia/Tokyo')
+    }
+  })
+
+  it('uses the projected clock for edit conflicts and ignores a stale mirror and run progress', () => {
+    const saved = { ...task, ...summary, scheduleAnchorAt: 123 }
+    expect(sameTaskTiming(saved, {
+      ...saved, cron: schedule.expression, recurring: true, schedule: { ...schedule }, lastFiredAt: '2031-01-01T00:00Z',
+    })).toBe(true)
+    for (const patch of [
+      { cronRunsOnce: undefined }, { scheduleAnchorAt: 124 }, { schedule: undefined },
+      { schedule: { ...schedule, timeZone: 'UTC' } }, { schedule: { ...schedule, expression: task.cron } },
+    ]) expect(sameTaskTiming(saved, { ...saved, ...patch })).toBe(false)
+  })
+
+  it('only attributes a launch to the current plan from its anchor or creation time', () => {
+    const lastFiredAt = '2031-01-01T00:00:00Z'
+    const fired = Date.parse(lastFiredAt)
+    const claimed = { ...task, ...summary, lastFiredAt, createdAt: fired }
+    expect(oneTimeRunClaimed(claimed)).toBe(true)
+    expect(oneTimeRunClaimed({ ...claimed, createdAt: fired + 1 })).toBe(false)
+    expect(oneTimeRunClaimed({ ...claimed, scheduleAnchorAt: fired + 1 })).toBe(false)
+    expect(oneTimeRunClaimed({ ...claimed, nextRunAt: fired + 1 })).toBe(false)
+    expect(oneTimeRunClaimed({ ...claimed, cronRunsOnce: undefined, recurring: false })).toBe(false)
+  })
+})
+
+it('compares the original host clock separately from a zoned plan or a fixed instant', () => {
+  const host = { ...task, cron: '0 9 * * 7' }
+  expect(sameTaskTiming(host, { ...host, recurring: false })).toBe(true)
+  expect(sameTaskTiming(host, { ...host, cron: '0 9 * * 0' })).toBe(false)
+  const schedule = { kind: 'once' as const, runAt: '2031-01-01T01:00:00.123+01:00', timeZone: 'UTC' }
+  const once = { ...task, schedule }
+  expect(sameTaskTiming(once, { ...once, schedule: { ...schedule, runAt: '2031-01-01T00:00:00.123Z' } })).toBe(true)
+  expect(sameTaskTiming(once, { ...once, schedule: { ...schedule, runAt: '2031-01-01T00:00:00.124Z' } })).toBe(false)
+  expect(sameTaskTiming(once, { ...once, schedule: { ...schedule, timeZone: 'Asia/Tokyo' } })).toBe(false)
 })
 
 it('describes Sunday aliases only for clocks that support them', () => {

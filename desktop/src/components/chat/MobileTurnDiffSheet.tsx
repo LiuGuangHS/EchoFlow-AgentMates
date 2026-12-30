@@ -7,6 +7,7 @@ import { LoadingState } from '@/components/ui/LoadingState'
 import { MobileBottomSheet } from '@/components/ui/MobileBottomSheet'
 import { getPhoneWorkspace } from '@/lib/phoneWorkspace'
 import { phoneFileTarget } from '@/lib/systemFileOpen'
+import { connectionSignal } from '../../api/connectionLifetime'
 import { sessionsApi, type TurnCheckpointDiffResult } from '../../api/sessions'
 import { WorkspaceDiffSurface } from '../workspace/WorkspaceDiffSurface'
 import { PanelMessage } from '../workspace/surfaces/PanelMessage'
@@ -41,38 +42,64 @@ function OpenFileDiff({
   const t = useTranslation()
   const [current, setCurrent] = useState(false)
   const [result, setResult] = useState<TurnCheckpointDiffResult | null>(null)
-  const local = Boolean(getPhoneWorkspace()?.projectRoot)
+  // The frozen turn and any later live read must belong to the same connection.
+  const [phone] = useState(getPhoneWorkspace)
+  const [owner] = useState(() => phone && connectionSignal())
   const index = paths.indexOf(openPath)
   const source = t(current ? 'chat.turnChangesCurrentWorkspaceDiff' : 'workspace.review.sourceTurn')
 
   useEffect(() => {
     let cancelled = false
+    const retired = () => phone && (owner?.aborted || !phone.connected || phone !== getPhoneWorkspace())
+    const retire = () => {
+      cancelled = true
+      setResult({ state: 'error', path: openPath })
+    }
+    if (retired()) {
+      retire()
+      return
+    }
+    owner?.addEventListener('abort', retire, { once: true })
     const request = current
       ? sessionsApi.getWorkspaceDiff(sessionId, openPath)
       : sessionsApi.getTurnCheckpointDiff(sessionId, targetUserMessageId, openPath, userMessageIndex, true)
     void request
       .then((response) => {
         if (cancelled) return
-        setResult(current && response.path !== openPath ? { state: 'error', path: openPath } : response)
+        const wrongFile = current && response?.path !== openPath
+        // An empty frozen turn can omit its patch. A requested live read must supply one.
+        const invalidPatch = response?.state === 'ok' && (current || response.diff !== undefined) &&
+          typeof response.diff !== 'string'
+        if (retired() || !response || wrongFile || invalidPatch) retire()
+        else setResult(response)
       })
       .catch((error: unknown) => {
         if (!cancelled) setResult({ state: 'error', path: openPath, error: error instanceof Error ? error.message : undefined })
       })
     return () => {
       cancelled = true
+      owner?.removeEventListener('abort', retire)
     }
-  }, [current, openPath, sessionId, targetUserMessageId, userMessageIndex])
+  }, [current, openPath, owner, phone, sessionId, targetUserMessageId, userMessageIndex])
 
-  const missingSnapshot = local && !current && result?.state === 'missing' && !result.error
-  const canCompareCurrent = missingSnapshot && phoneFileTarget(sessionId, openPath, result.workDir)?.relPath === openPath
+  const target = result?.target
+  const sameTurn = !target || (target.targetUserMessageId === targetUserMessageId &&
+    (userMessageIndex === undefined || target.userMessageIndex === userMessageIndex))
+  const matchesSnapshot = result?.path === openPath && sameTurn
+  const missingSnapshot = !current && result?.state === 'missing' && !result.error && matchesSnapshot
+  // Older paired hosts cannot identify which turn is missing.
+  const legacyPaired = missingSnapshot && !phone?.projectRoot && !target
+  const canCompareCurrent = phone && missingSnapshot && !legacyPaired && index >= 0 &&
+    phoneFileTarget(sessionId, openPath, result.workDir)?.relPath === openPath
+  const validPatch = result?.state === 'ok' && (!phone || current || matchesSnapshot)
 
   function comparisonMessage() {
     if (result?.state === 'error' || result?.state === 'not_git_repo') {
-      return local ? t('mobile.diff.failed') : result.error ?? t('mobile.diff.failed')
+      return phone ? t('mobile.diff.failed') : result.error ?? t('mobile.diff.failed')
     }
-    if (!local) return t('mobile.diff.empty')
+    if (!phone || legacyPaired) return t('mobile.diff.empty')
     if (missingSnapshot) return t('workspace.review.historyUnavailable')
-    return t(result?.state === 'ok' ? 'workspace.review.empty' : 'workspace.review.refUnavailable')
+    return t(validPatch ? 'workspace.review.empty' : 'workspace.review.refUnavailable')
   }
 
   return (
@@ -80,13 +107,13 @@ function OpenFileDiff({
       open
       onClose={() => onOpenPathChange(null)}
       title={<>
-        {local && <span className="block text-xs text-[var(--color-text-secondary)]">{source}</span>}
+        {phone && <span className="block text-xs text-[var(--color-text-secondary)]">{source}</span>}
         <span className="block truncate font-mono text-[13px]">{openPath}</span>
       </>}
-      ariaLabel={local ? `${source} ${openPath}` : openPath}
+      ariaLabel={phone ? `${source} ${openPath}` : openPath}
       closeLabel={t('common.close')}
       testId="mobile-turn-diff-sheet"
-      panelClassName={local ? '[&>div:first-child_button]:min-h-11 [&>div:first-child_button]:min-w-11' : undefined}
+      panelClassName={phone ? '[&>div:first-child_button]:min-h-11 [&>div:first-child_button]:min-w-11' : undefined}
       tall
       headerExtra={paths.length > 1 ? (
         <div className="flex items-center justify-between gap-2">
@@ -114,14 +141,15 @@ function OpenFileDiff({
     >
       {!result ? (
         <LoadingState label={t('common.loading')} variant="inline" size="md" className="py-10" />
-      ) : result.state === 'ok' && result.diff?.trim() ? (
+      ) : validPatch && result.diff?.trim() ? (
         <WorkspaceDiffSurface
           value={result.diff}
           path={openPath}
           mode="unified"
+          readOnly={!!phone}
           wrapLines
           hideSingleFileHeader
-          className={local
+          className={phone
             ? 'bg-[var(--color-surface)] [&_[data-diff-gutter-utility-slot]]:hidden [&_[data-diff-line-number]]:opacity-100! [&_button]:min-h-11'
             : 'bg-[var(--color-surface)]'}
         />

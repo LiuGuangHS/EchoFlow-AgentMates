@@ -32,25 +32,42 @@ export async function importConfig(
     providers: SavedProvider[]
     createProvider: (input: CreateProviderInput) => Promise<unknown>
   },
-  options: { apiKey?: string } = {},
+  options: { apiKey?: string; requireReceipt?: boolean } = {},
 ): Promise<ConfigImportResult> {
+  if (options.apiKey && config.config.providers.length !== 1) {
+    throw new Error('A provider key requires a single destination')
+  }
   const existing = new Set(stores.providers.map(providerIdentity))
   const result: ConfigImportResult = { imported: 0, skipped: 0, skippedNames: [] }
 
   for (const provider of config.config.providers) {
-    if (existing.has(providerIdentity(provider))) {
+    const identity = providerIdentity(provider)
+    if (existing.has(identity)) {
       result.skipped += 1
       result.skippedNames.push(provider.name)
       continue
     }
-    await stores.createProvider(providerToCreateInput(provider, options.apiKey))
-    existing.add(providerIdentity(provider))
+    const saved = await stores.createProvider(providerToCreateInput(provider, options.apiKey))
+    // Legacy callers can supply a void writer. The desktop store returns the
+    // saved provider, so its caller can distinguish a lost receipt from success.
+    if (options.requireReceipt && !matchesReceipt(saved, identity)) {
+      throw new Error('Unconfirmed provider creation')
+    }
+    existing.add(identity)
     result.imported += 1
   }
   return result
 }
 
-function providerIdentity(provider: Pick<SavedProvider, 'name' | 'baseUrl'> | ShareableProvider): string {
+function matchesReceipt(saved: unknown, identity: string) {
+  if (!saved || typeof saved !== 'object' ||
+      !('id' in saved) || typeof saved.id !== 'string' || !saved.id.trim() ||
+      !('name' in saved) || typeof saved.name !== 'string' ||
+      !('baseUrl' in saved) || typeof saved.baseUrl !== 'string') return false
+  return providerIdentity({ name: saved.name, baseUrl: saved.baseUrl }) === identity
+}
+
+export function providerIdentity(provider: Pick<SavedProvider, 'name' | 'baseUrl'>): string {
   return `${provider.name.trim().toLocaleLowerCase()}\n${normalizeBaseUrl(provider.baseUrl)}`
 }
 

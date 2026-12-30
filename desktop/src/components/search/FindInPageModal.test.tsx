@@ -7,6 +7,13 @@ import {
   registerConversationFindController,
 } from './conversationFindBridge'
 import { useSettingsStore } from '../../stores/settingsStore'
+import { createDefaultSessionState, useChatStore } from '../../stores/chatStore'
+import { useTabStore } from '../../stores/tabStore'
+import { MessageList } from '../chat/MessageList'
+import { AgentTeamsCommunicationFeed } from '../agentTeams/AgentTeamsCommunicationFeed'
+import { RawRequestDetail } from '../trace/detail/RawRequestDetail'
+import type { TeamWorkbenchSnapshot } from '../../types/team'
+import type { TraceCallRecord } from '../../types/trace'
 
 describe('FindInPageModal', () => {
   beforeEach(() => {
@@ -218,6 +225,116 @@ describe('FindInPageModal', () => {
       await waitFor(() => expect(screen.getByText('1 / 4')).toBeTruthy())
     } finally {
       act(() => unregisterSecond())
+    }
+  })
+
+  it('keeps a single open search with the visible chat, team or folded request', async () => {
+    const highlights = new Map<string, Set<Range>>()
+    vi.stubGlobal('CSS', { ...globalThis.CSS, highlights })
+    vi.stubGlobal('Highlight', Set)
+    const scroll = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollIntoView')
+    Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', { configurable: true, value: vi.fn() })
+    const previousChat = useChatStore.getState()
+    const previousTab = useTabStore.getState()
+    const timestamp = '2026-08-08T07:42:16.666Z'
+    const team: TeamWorkbenchSnapshot = {
+      version: 'v1', generatedAt: timestamp,
+      team: { name: 'sample', leadAgentId: 'lead', leadSessionId: 's', members: [] },
+      tasks: [],
+      messages: [{ id: 'report', from: 'writer', to: 'lead', recipients: ['lead'], kind: 'direct', text: 'team ochre ochre', timestamp }],
+    }
+    const messages = Array.from({ length: 21 }, (_, i) => ({ role: 'user', content: i === 7 ? 'request ochre' : 'ordinary' }))
+    const call: TraceCallRecord = {
+      id: 'p', sessionId: 's', source: 'anthropic', status: 'pending', startedAt: timestamp,
+      request: {
+        method: 'POST', url: '/messages', headers: {},
+        body: { contentType: 'json', bytes: 0, sha256: '', preview: JSON.stringify({ messages }), truncated: false },
+      },
+    }
+    useChatStore.setState({ sessions: { s: {
+      ...createDefaultSessionState(), chatState: 'streaming', historyStatus: 'ready',
+      messages: [{ id: 'answer', type: 'assistant_text', content: 'chat ochre ochre ochre', timestamp: 1 }],
+    } } })
+    useTabStore.setState({ activeTabId: 's' })
+    const view = (page: 'chat' | 'request' | 'team') => (
+      <>
+        <div aria-hidden={page === 'team'}>
+          <div className={page === 'chat' ? 'contents' : 'hidden'}><MessageList sessionId="s" /></div>
+          <div data-testid="session-trajectory-panel" className={page === 'chat' ? 'hidden' : 'flex'}>
+            <RawRequestDetail sessionId="s" call={call} />
+          </div>
+        </div>
+        {page === 'team' && <div data-agent-teams-workbench=""><AgentTeamsCommunicationFeed snapshot={team} fill /></div>}
+        <FindInPageModal open onClose={() => {}} />
+      </>
+    )
+    const current = () => highlights.get('cc-find-active')?.values().next().value?.startContainer.textContent
+    const root = render(view('chat'))
+    try {
+      fireEvent.change(screen.getByPlaceholderText('Find'), { target: { value: 'ochre' } })
+      await waitFor(() => expect(current()).toContain('chat ochre'))
+      fireEvent.click(screen.getByRole('button', { name: 'Next match' }))
+      expect(screen.getByText('2 / 3')).toBeTruthy()
+      root.rerender(view('request'))
+      await waitFor(() => expect(current()).toBe('request ochre'))
+      expect(screen.getByText('1 / 1')).toBeTruthy()
+      const hit = highlights.get('cc-find-active')
+      act(() => useChatStore.setState(({ sessions }) => ({
+        sessions: { s: {
+          ...sessions.s!,
+          messages: [...sessions.s!.messages, { id: 'late', type: 'assistant_text', content: 'hidden update ochre', timestamp: 2 }],
+        } },
+      })))
+      await waitFor(() => expect(current()).toBe('request ochre'))
+      expect(highlights.get('cc-find-active')).toBe(hit)
+      act(() => useTabStore.setState({ activeTabId: 'team' }))
+      root.rerender(view('team'))
+      await waitFor(() => expect(current()).toContain('team ochre'))
+      expect(screen.getByText('1 / 2')).toBeTruthy()
+      expect(screen.queryByText('request ochre')).toBeNull()
+      act(() => useTabStore.setState({ activeTabId: 's' }))
+      root.rerender(view('request'))
+      await waitFor(() => expect(current()).toBe('request ochre'))
+      root.rerender(view('chat'))
+      await waitFor(() => expect(current()).toContain('chat ochre'))
+      expect(screen.getByText('1 / 4')).toBeTruthy()
+    } finally {
+      root.unmount()
+      useTabStore.setState(previousTab, true)
+      useChatStore.setState(previousChat, true)
+      if (scroll) Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', scroll)
+      else Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView')
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('drops the chat hit as soon as a trajectory starts loading, even before a detail registers', async () => {
+    vi.stubGlobal('CSS', { highlights: new Map() })
+    const chat = { search: vi.fn(() => 2), navigate: vi.fn(), clear: vi.fn() }
+    const release = registerConversationFindController(chat)
+    const view = (loading: boolean) => (
+      <>
+        <div className={loading ? 'hidden' : 'contents'}>chat</div>
+        {loading && <div data-testid="session-trajectory-panel">Loading</div>}
+        <FindInPageModal open onClose={() => {}} />
+      </>
+    )
+    const root = render(view(false))
+    try {
+      const field = screen.getByPlaceholderText('Find')
+      fireEvent.change(field, { target: { value: 'ochre' } })
+      await screen.findByText('1 / 2')
+      root.rerender(view(true))
+      fireEvent.keyDown(field, { key: 'Enter' })
+      await screen.findByText('0')
+      expect(chat.navigate).not.toHaveBeenCalled()
+      expect(chat.clear).toHaveBeenCalledTimes(1)
+      root.rerender(view(false))
+      await screen.findByText('1 / 2')
+    } finally {
+      root.unmount()
+      release()
+      vi.unstubAllGlobals()
     }
   })
 

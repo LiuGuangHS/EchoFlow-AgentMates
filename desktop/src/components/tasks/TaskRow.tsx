@@ -1,4 +1,4 @@
-import { describeTaskSchedule, taskIsActive } from '@/lib/scheduledTask'
+import { describePendingRun, describeTaskSchedule, oneTimeRunClaimed, sameTaskTiming, taskIsActive } from '@/lib/scheduledTask'
 import { Menu } from '@base-ui/react/menu'
 import { Fragment, useId, useState, useRef } from 'react'
 import { CirclePause, CirclePlay, Clock, Ellipsis, Pencil, Play, ScrollText, Trash2, type LucideIcon } from 'lucide-react'
@@ -23,9 +23,9 @@ type Props = {
   onDeleted?: (trigger: HTMLButtonElement) => void
 }
 
-type Confirmation = Pick<CronTask, 'id' | 'revision'> & {
+type Confirmation = {
+  task: CronTask
   enabled: boolean
-  oneTime: boolean
   action: 'run' | 'delete' | 'toggle'
   owner: AbortSignal
 }
@@ -83,17 +83,22 @@ export function TaskRow({ task, showLogs, onToggleLogs, onDeleted }: Props) {
 
   const enabled = taskIsActive(task)
   const oneTime = isOneTimeTask(task)
+  const pending = isRunning ? '' : describePendingRun([task], Date.now(), t)
+  const scheduleTitle = task.schedule
+    ? (task.schedule.kind === 'once' ? task.schedule.runAt : task.schedule.expression)
+    : task.cron
   const openConfirm = (action: Confirmation['action']) => {
     setShowMenu(false)
-    setConfirmation({ action, owner, id: task.id, revision: task.revision, enabled, oneTime })
+    setConfirmation({ action, owner, task, enabled })
   }
 
   // A finished one-time task has no future run to resume; it is not "disabled".
   const finished = task.scheduleState === 'completed'
   const reviewBlock = task.reviewState?.blocked
   // A claimed one-shot has no next run, even before its terminal revision arrives.
-  const claimed = task.schedule?.kind === 'once' && !!task.lastFiredAt && task.nextRunAt === undefined
-  const canRun = enabled && !claimed && !reviewBlock
+  const canRun = enabled && !oneTimeRunClaimed(task) && !reviewBlock
+  const showUnconfirmedRun = unconfirmedRun && unconfirmedRun.revision === task.revision &&
+    unconfirmedRun.createdAt === task.createdAt && unconfirmedRun.scheduleAnchorAt === task.scheduleAnchorAt
   const prompts = {
     run: { message: oneTime ? 'tasks.confirmRunOnce' : 'tasks.confirmRun', label: 'tasks.runNow' },
     delete: { message: 'tasks.confirmDelete', label: 'common.delete' },
@@ -105,17 +110,21 @@ export function TaskRow({ task, showLogs, onToggleLogs, onDeleted }: Props) {
   // Retire the old confirmation before a refreshed row can act on another task or revision.
   if (confirmation && (
     confirmation.owner.aborted ||
-    confirmation.id !== task.id ||
-    confirmation.revision !== task.revision ||
+    confirmation.task.id !== task.id ||
+    confirmation.task.createdAt !== task.createdAt ||
+    confirmation.task.revision !== task.revision ||
     confirmation.enabled !== enabled ||
-    (confirmation.action === 'run' && (!canRun || confirmation.oneTime !== oneTime)) ||
+    !sameTaskTiming(confirmation.task, task) ||
+    (confirmation.action === 'run' && (!canRun || isOneTimeTask(confirmation.task) !== oneTime)) ||
     (confirmation.action === 'toggle' && (finished || reviewBlock))
   )) {
     setConfirmation(null)
   }
 
-  const handleRunNow = async ({ id, revision, owner }: Confirmation) => {
-    let refreshTask = oneTime || !!task.review
+  const handleRunNow = async ({ task: confirmed, owner }: Confirmation) => {
+    const { id, revision, createdAt, scheduleAnchorAt } = confirmed
+    // Manual admission also consumes a deferred occurrence without changing its revision.
+    let refreshTask = oneTime || !!confirmed.review || !!pending
     try {
       if (!showLogs) onToggleLogs() // open logs panel (accordion will close others)
       if (revision === undefined) await runTask(id)
@@ -136,7 +145,7 @@ export function TaskRow({ task, showLogs, onToggleLogs, onDeleted }: Props) {
       let message = t('scheduledChat.unavailable')
       if (status === 409 && code === 'SCHEDULED_SESSION_BUSY') message += ` · ${t('sidebar.sessionRunning')}`
       else if (status === 409 && code === 'SCHEDULED_TASK_RUNNING') message += ` · ${t('session.activity.task.inProgress')}`
-      else if (!refused) setRowState(id, { unconfirmedRun: { revision } })
+      else if (!refused) setRowState(id, { unconfirmedRun: { revision, createdAt, scheduleAnchorAt } })
       addToast({ type: 'error', message })
     } finally {
       if (!owner.aborted) {
@@ -146,7 +155,7 @@ export function TaskRow({ task, showLogs, onToggleLogs, onDeleted }: Props) {
     }
   }
 
-  const handleChange = async ({ action, id, revision, enabled, owner }: Confirmation) => {
+  const handleChange = async ({ action, task: { id, revision }, enabled, owner }: Confirmation) => {
     try {
       if (action === 'toggle') {
         await updateTask(id, revision === undefined ? { enabled: !enabled } : { enabled: !enabled, revision })
@@ -173,7 +182,7 @@ export function TaskRow({ task, showLogs, onToggleLogs, onDeleted }: Props) {
 
   const handleConfirm = async () => {
     if (!confirmation || confirmation.owner.aborted) return
-    const { action, id } = confirmation
+    const { action, task: { id } } = confirmation
     if (action === 'run' && !canRun) return
     // Read synchronously so even two clicks in the same render batch share the lock.
     if (useTaskStore.getState().rowStates.get(id)?.[action]) return
@@ -264,12 +273,16 @@ export function TaskRow({ task, showLogs, onToggleLogs, onDeleted }: Props) {
               </Fragment>
             ))}
           </div>
+          {pending && (
+            <div className="col-start-2 col-end-4 row-start-4 text-xs text-[var(--color-text-secondary)] [overflow-wrap:anywhere] @xl:mt-0.5">
+              {pending}
+            </div>
+          )}
         </div>
 
-        {/* Right: schedule + actions. The schedule is a sentence, not code, so
-            it is not set in mono; the raw cron stays on hover. */}
+        {/* Keep the original execution time or rule available on hover. */}
         <Badge
-          title={task.cron}
+          title={scheduleTitle}
           icon={<Clock size={11} strokeWidth={2} aria-hidden="true" className="shrink-0" />}
           className="col-start-2 col-end-4 row-start-3 max-w-full justify-self-start @max-xl:whitespace-normal @max-xl:[overflow-wrap:anywhere]"
         >
@@ -398,7 +411,7 @@ export function TaskRow({ task, showLogs, onToggleLogs, onDeleted }: Props) {
           {t(reviewBlock.reason === 'diverged' ? 'tasks.reviewDiverged' : 'tasks.reviewUncertain')}
         </p>
       )}
-      {unconfirmedRun && unconfirmedRun.revision === task.revision && (
+      {showUnconfirmedRun && (
         <p role="status" className="px-4 pb-3 text-xs text-[var(--color-warning)]">
           {t('tasks.runUnconfirmed')}
         </p>

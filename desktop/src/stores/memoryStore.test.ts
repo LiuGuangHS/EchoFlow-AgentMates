@@ -223,6 +223,25 @@ describe('memoryStore request ownership', () => {
     })
   })
 
+  it.each(['second', 'first'])('retires a pending reload across a workspace switch to %s while retaining the original draft and revision', async target => {
+    const store = await openFirstProject()
+    store.updateDraft('draft for first')
+    memoryApiMock.listProjects.mockImplementation(async (cwd: string) => ({
+      projects: ['first', 'second'].map(id => project(id, cwd === '/workspace/' + id)),
+    }))
+    if (target === 'first') await store.fetchProjects('/workspace/second', { followCurrent: true })
+    const read = deferred<{ file: ReturnType<typeof file> & { content: string; revision: string } }>()
+    memoryApiMock.readFile.mockReturnValueOnce(read.promise)
+    const reload = store.openFile('first', 'MEMORY.md')
+    await store.fetchProjects('/workspace/' + target, { followCurrent: true })
+    read.resolve({ file: { ...file('MEMORY.md'), content: 'late first', revision: 'r2' } })
+    await expect(reload).resolves.toBe(false)
+    expect(useMemoryStore.getState()).toMatchObject({
+      selectedProjectId: 'first', selectedFile: { content: 'original', revision: 'r1' },
+      draftContent: 'draft for first', isLoadingFile: false,
+    })
+  })
+
   it('keeps edits with their original revision owner across a phone switch and a pending save', async () => {
     const store = await openFirstProject()
     const save = deferred<{ file: ReturnType<typeof file> & { revision: string } }>()

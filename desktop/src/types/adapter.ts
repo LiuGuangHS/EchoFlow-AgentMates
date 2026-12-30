@@ -1,8 +1,10 @@
 export type PairedUser = {
   userId: string | number
-  displayName: string
-  pairedAt: number
+  displayName?: string
+  pairedAt?: number
 }
+
+export type WhatsAppConfirmation = { accountJid: string; bindingId: string | null }
 
 export type PairingState = {
   code: string | null
@@ -56,6 +58,7 @@ export type AdapterFileConfig = {
   }
   whatsapp?: {
     accountJid?: string
+    bindingId?: string
     authDir?: string
     allowedUsers?: string[]
     pairedUsers?: PairedUser[]

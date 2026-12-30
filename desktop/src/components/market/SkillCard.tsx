@@ -7,7 +7,7 @@ import { Card } from '@/components/ui/Card'
 import type { NormalizedSkill } from '../../types/market'
 import { skillSummary, useMarketLocale, visibleTags } from './catalogLocale'
 import { InstallStateBadge } from './InstallStateBadge'
-import { formatCount } from './marketFormat'
+import { formatCount, installedMarketVersion } from './marketFormat'
 import { SecurityBadge } from './SecurityBadge'
 import { SkillAvatar } from './SkillAvatar'
 
@@ -47,6 +47,9 @@ export function SkillCard({
   const tags = visibleTags(skill, locale)
   const extraTags = Math.max(0, tags.length - MAX_VISIBLE_TAGS)
   const showInstallButton = Boolean(onInstall) && skill.installState === 'installable'
+  const installedVersion = installedMarketVersion(skill)
+  const badgeState = skill.installState === 'installed' && installedVersion === undefined
+    ? 'not-installable' : skill.installState
   const authorId = useId()
   const owner = skill.source === 'clawhub' ? skill.author.handle : undefined
   const author = skill.author.displayName || (owner ? undefined : skill.author.handle)
@@ -152,7 +155,7 @@ export function SkillCard({
             {installing ? t('market.install.installing') : t('market.install.action')}
           </Button>
         ) : (
-          <InstallStateBadge state={skill.installState} />
+          <InstallStateBadge state={badgeState} installedVersion={installedVersion} className="max-w-[60%]" />
         )}
       </footer>
     </Card>

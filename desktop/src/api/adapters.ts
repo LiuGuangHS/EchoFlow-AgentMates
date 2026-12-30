@@ -1,6 +1,6 @@
 import type { WechatChannelStatus } from '../../../src/server/services/remoteHostProtocol'
 import { api } from './client'
-import type { AdapterFileConfig } from '../types/adapter'
+import type { AdapterFileConfig, WhatsAppConfirmation } from '../types/adapter'
 
 export type DingtalkRegistrationBegin = {
   deviceCode: string
@@ -123,8 +123,8 @@ export const adaptersApi = {
     return api.post<WhatsAppLoginPoll>('/api/adapters/whatsapp/login/poll', { sessionKey }, { timeout: 45_000 })
   },
 
-  unbindWhatsApp() {
-    return api.post<AdapterFileConfig>('/api/adapters/whatsapp/unbind', {})
+  unbindWhatsApp(confirmed: WhatsAppConfirmation) {
+    return api.post<AdapterFileConfig>('/api/adapters/whatsapp/unbind', confirmed)
   },
 
   beginFeishuRegistration() {

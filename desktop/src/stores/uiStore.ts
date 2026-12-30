@@ -418,11 +418,14 @@ export const useUIStore = create<UIStore>((set, get) => ({
     if (draft && workDir === undefined) return { activeView: 'code' }
     const workspace = getPhoneWorkspace()
     if (workspace) {
-      const candidate = workDir === undefined ? workspace.newDraft : workspace.getProjectDraft(workDir)
+      const candidate = workDir === undefined
+        ? workspace.newDraft ?? (workspace.projectRoot ? workspace.getProjectDraft(workspace.projectRoot) : undefined)
+        : workspace.getProjectDraft(workDir)
       const saved = workspace.draftSessionId && candidate === workspace.newDraft ? undefined : candidate
-      // An unselected directory has its own key, even when the local device
-      // will run the task in its default project root.
-      const origin = saved?.origin ?? workDir ?? saved?.workDir ?? ''
+      // Start in the project shown by the picker. An older unassigned draft still owns its empty key.
+      const origin = saved
+        ? saved.origin ?? workDir ?? saved.workDir ?? ''
+        : workDir ?? workspace.projectRoot ?? ''
       if (saved && saved !== workspace.newDraft) {
         workspace.saveNewDraft(saved, origin)
       } else if (draft && normalizePathKey(draft.origin ?? draft.workDir) === normalizePathKey(origin)) {

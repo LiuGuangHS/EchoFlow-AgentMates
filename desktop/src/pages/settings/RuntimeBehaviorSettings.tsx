@@ -95,7 +95,7 @@ const styleOwners = new WeakMap<OutputStyleOption[], AbortSignal>()
 
 function useOutputStylePicker(settings: ReturnType<typeof useSettingsStore.getState>, phone: boolean) {
   const { fetchOutputStyles, setOutputStyle, outputStyles, outputStyleWorkDir } = settings
-  const { connection, owner } = useSettingsConnection()
+  const owner = connectionSignal()
   const directory = useSessionStore(outputStyleDirectory)
   const workDir = phone ? null : directory
   const t = useTranslation()
@@ -136,7 +136,7 @@ function useOutputStylePicker(settings: ReturnType<typeof useSettingsStore.getSt
   }
 
   return {
-    outputStyleKey: JSON.stringify([connection, workDir]),
+    outputStyleKey: workDir,
     outputStyles: ready ? outputStyles : [],
     outputStylesDisabled: settings.outputStylesLoading || !ready,
     outputStylePlaceholder: settings.outputStyleError ? t('common.error') : t('settings.general.outputStyleLoading'),
@@ -221,9 +221,9 @@ function OutputStyleRow({ detailed }: { detailed: boolean }) {
 
 // General and Runtime remount the row independently while the same host may
 // still be acknowledging a change. Only the in-flight request is shared.
-const pendingPermissions = new WeakMap<PhoneWorkspace, Promise<boolean>>()
+const pendingPermissions = new WeakMap<AbortSignal, Promise<boolean>>()
 
-async function saveDefaultPermission(workspace: PhoneWorkspace | null, mode: PermissionMode) {
+async function saveDefaultPermission(workspace: PhoneWorkspace | null, mode: PermissionMode, owner: AbortSignal) {
   try {
     if (!workspace) {
       await useSettingsStore.getState().setPermissionMode(mode)
@@ -232,6 +232,7 @@ async function saveDefaultPermission(workspace: PhoneWorkspace | null, mode: Per
     // The desktop setter updates optimistically. Keep a phone's default at the
     // last acknowledged mode until this exact change has been confirmed.
     const reply = await settingsApi.setPermissionMode(mode)
+    if (owner.aborted || workspace !== getPhoneWorkspace() || workspace.remote) return false
     if (reply?.ok !== true || reply.mode !== mode) return false
     useSettingsStore.setState({ permissionMode: mode })
     return true
@@ -242,25 +243,28 @@ async function saveDefaultPermission(workspace: PhoneWorkspace | null, mode: Per
 
 function DefaultPermissionRow({ detailed }: { detailed: boolean }) {
   const t = useTranslation()
+  const owner = connectionSignal()
   const workspace = getPhoneWorkspace()
   const permissionMode = useSettingsStore(state => state.permissionMode)
-  const [pending, setPending] = useState(() => workspace && pendingPermissions.get(workspace))
+  const [pending, setPending] = useState(() => workspace && pendingPermissions.get(owner))
   const [failed, setFailed] = useState(false)
 
   useEffect(() => {
     if (!pending) return
     void pending.then(saved => {
+      if (owner.aborted || workspace !== getPhoneWorkspace()) return
       setFailed(!saved)
       setPending(null)
     })
-  }, [pending])
+  }, [pending, owner, workspace])
 
   function save(mode: PermissionMode) {
+    if (owner.aborted || workspace !== getPhoneWorkspace() || pendingPermissions.has(owner)) return
     if (workspace?.remote || pending || mode === permissionMode) return
-    const request = saveDefaultPermission(workspace, mode)
+    const request = saveDefaultPermission(workspace, mode, owner)
     if (workspace) {
-      pendingPermissions.set(workspace, request)
-      void request.then(() => pendingPermissions.delete(workspace))
+      pendingPermissions.set(owner, request)
+      void request.then(() => pendingPermissions.delete(owner))
     }
     setFailed(false)
     setPending(request)
@@ -292,12 +296,14 @@ function DefaultPermissionRow({ detailed }: { detailed: boolean }) {
   )
 }
 
-function useEffortModel(current: ModelInfo | null, activeProviderName: string | null, models: ModelInfo[]) {
-  const provider = useProviderStore(({ activeId, providers }) => providers.find(item =>
+function useEffortModel(current: ModelInfo | null, activeProviderName: string | null, models: ModelInfo[], catalogId?: string | null) {
+  const activeId = useProviderStore(state => state.activeId)
+  const provider = useProviderStore(({ providers }) => providers.find(item =>
     activeId ? item.id === activeId : item.name === activeProviderName,
   ))
   const hasLoadedProviders = useProviderStore(state => state.hasLoadedProviders)
   if (!current || suppressesModelEffort(provider, current.id)) return null
+  if (catalogId !== undefined && catalogId !== activeId) return null
   if (provider && activeProviderName && provider.name !== activeProviderName) return null
   if (getPhoneWorkspace()?.projectRoot && hasLoadedProviders) {
     if (!provider || !hasPhoneProviderKey(provider)) return null
@@ -317,8 +323,9 @@ function useEffortModel(current: ModelInfo | null, activeProviderName: string | 
 
 function EffortRow() {
   const t = useTranslation()
-  const { activeProviderName, currentModel, availableModels, effortLevel, setEffort } = useSettingsStore()
-  const model = useEffortModel(currentModel, activeProviderName, availableModels)
+  const owner = connectionSignal()
+  const { activeProviderName, currentModel, availableModels, modelCatalogProviderId, effortLevel, setEffort } = useSettingsStore()
+  const model = useEffortModel(currentModel, activeProviderName, availableModels, modelCatalogProviderId)
   const latest = useRef<Promise<void>>()
   const effortLabels: Record<ReasoningEffortLevel, string> = {
     low: t('settings.general.effort.low'),
@@ -331,10 +338,11 @@ function EffortRow() {
   const selectedEffort = resolveCatalogEffort(effortOptions, model?.defaultReasoningEffort, effortLevel)
 
   async function saveEffort(level: ReasoningEffortLevel) {
+    if (owner.aborted) return
     const save = setEffort(level)
     latest.current = save
     await save
-    if (latest.current === save && useSettingsStore.getState().effortLevel !== level) {
+    if (!owner.aborted && latest.current === save && useSettingsStore.getState().effortLevel !== level) {
       useUIStore.getState().addToast({ type: 'error', message: t('publicAccess.genericError') })
     }
   }
@@ -371,16 +379,27 @@ function EffortRow() {
   )
 }
 
-export function RuntimeBehaviorSettings({ inline = false, children }: { inline?: boolean; children?: ReactNode }) {
+type RuntimeBehaviorProps = { inline?: boolean; children?: ReactNode }
+
+export function RuntimeBehaviorSettings(props: RuntimeBehaviorProps) {
+  const { connection } = useSettingsConnection()
+  // An open confirmation, a pending save and its feedback belong to the same host.
+  return <RuntimeBehaviorControls key={connection} {...props} />
+}
+
+function RuntimeBehaviorControls({ inline = false, children }: RuntimeBehaviorProps) {
   const t = useTranslation()
+  const owner = connectionSignal()
   const thinkingEnabled = useSettingsStore(state => state.thinkingEnabled)
   const setThinkingEnabled = useSettingsStore(state => state.setThinkingEnabled)
   const [saving, setSaving] = useState(false)
 
   async function saveThinking(enabled: boolean) {
+    if (owner.aborted) return
     if (!getPhoneWorkspace()) return setThinkingEnabled(enabled)
     setSaving(true)
     await setThinkingEnabled(enabled)
+    if (owner.aborted) return
     setSaving(false)
     if (useSettingsStore.getState().thinkingEnabled !== enabled) {
       useUIStore.getState().addToast({ type: 'error', message: t('publicAccess.genericError') })

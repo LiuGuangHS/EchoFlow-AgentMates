@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Mic, Square } from 'lucide-react'
 import { ApiError } from '@/api/client'
+import { connectionSignal } from '@/api/connectionLifetime'
 import { voiceApi, type VoiceLanguage, type VoiceTranscript } from '@/api/voice'
 import { getPhoneWorkspace } from '@/lib/phoneWorkspace'
 import { Button } from '@/components/ui/Button'
@@ -22,6 +23,12 @@ import { selectVoiceCorrectionTarget, useVoiceInputStore } from '@/stores/voiceI
 import { recorderErrorKey, voiceErrorKey } from './useMicrophoneSelection'
 
 type Phase = 'idle' | 'starting' | 'recording' | 'transcribing' | 'correcting'
+
+type TestRun = {
+  controller: AbortController
+  recording?: ActiveRecording
+  stopping?: boolean
+}
 
 /** How the correction step of a test ended. */
 type CorrectionResult =
@@ -60,19 +67,21 @@ type Props = {
  */
 export function VoiceTranscriptionTest({ deviceId, providerId, language, maxSeconds, ready, captureSupported }: Props) {
   const t = useTranslation()
+  const owner = connectionSignal()
+  const paired = !!getPhoneWorkspace()
+  const canStart = ready && captureSupported
   const [phase, setPhase] = useState<Phase>('idle')
   const [errorKey, setErrorKey] = useState<TranslationKey | null>(null)
   const [transcript, setTranscript] = useState<VoiceTranscript | null>(null)
   const [correction, setCorrection] = useState<CorrectionResult | null>(null)
   const [playbackUrl, setPlaybackUrl] = useState<string | null>(null)
-  const correctionTarget = useVoiceInputStore(state => getPhoneWorkspace() ? null : selectVoiceCorrectionTarget(state))
+  const correctionTarget = useVoiceInputStore(state => paired ? null : selectVoiceCorrectionTarget(state))
   const [startedAt, setStartedAt] = useState(0)
 
-  const recordingRef = useRef<ActiveRecording | null>(null)
-  const startAbortRef = useRef<AbortController | null>(null)
-  const transcribeAbortRef = useRef<AbortController | null>(null)
+  const runRef = useRef<TestRun | null>(null)
   const playbackUrlRef = useRef<string | null>(null)
-  const mountedRef = useRef(true)
+  const phoneBackground = useRef(false)
+  const isCovered = useCallback(() => paired && (phoneBackground.current || document.hidden), [paired])
   // The limit/interrupt callbacks outlive the render that created them by up to
   // `maxSeconds`, so they read the latest choices from here, not from closure.
   const latestRef = useRef({ providerId, language, correct: correctionTarget !== null })
@@ -86,57 +95,81 @@ export function VoiceTranscriptionTest({ deviceId, providerId, language, maxSeco
   }
 
   useEffect(() => {
-    mountedRef.current = true
-    return () => {
-      mountedRef.current = false
-      startAbortRef.current?.abort()
-      transcribeAbortRef.current?.abort()
-      recordingRef.current?.cancel()
-      recordingRef.current = null
+    // Invalidate first: stop() or a permission grant may resolve before React
+    // has had a chance to unmount this computer's settings.
+    const release = () => {
+      const run = runRef.current
+      runRef.current = null
+      run?.controller.abort()
+      run?.recording?.cancel()
       if (playbackUrlRef.current) URL.revokeObjectURL(playbackUrlRef.current)
       playbackUrlRef.current = null
     }
-  }, [])
+    const onVisibility = (event: Event) => {
+      if (event.type === 'phone-background') phoneBackground.current = true
+      if (event.type === 'phone-foreground') phoneBackground.current = false
+      // Android can briefly cover the view to ask for microphone permission.
+      if (!isCovered() || !runRef.current?.recording) return
+      release()
+      setPhase('idle')
+    }
+    owner.addEventListener('abort', release, { once: true })
+    if (paired) {
+      window.addEventListener('phone-background', onVisibility)
+      window.addEventListener('phone-foreground', onVisibility)
+      document.addEventListener('visibilitychange', onVisibility)
+    }
+    return () => {
+      owner.removeEventListener('abort', release)
+      window.removeEventListener('phone-background', onVisibility)
+      window.removeEventListener('phone-foreground', onVisibility)
+      document.removeEventListener('visibilitychange', onVisibility)
+      release()
+    }
+  }, [owner, paired, isCovered])
 
-  const readLevel = useCallback(() => recordingRef.current?.getLevel() ?? 0, [])
+  const readLevel = useCallback(() => runRef.current?.recording?.getLevel() ?? 0, [])
 
-  const finish = async () => {
-    const recording = recordingRef.current
-    if (!recording) return
-    recordingRef.current = null
+  const finish = async (run: TestRun | null) => {
+    if (!run?.recording || runRef.current !== run || run.stopping) return
+    run.stopping = true
     setPhase('transcribing')
 
     let recorded: RecordingResult
     try {
-      recorded = await recording.stop()
+      recorded = await run.recording.stop()
     } catch (error) {
-      if (!mountedRef.current) return
+      if (runRef.current !== run) return
+      runRef.current = null
       setErrorKey(recorderErrorKey(error))
       setPhase('idle')
       return
     }
-    if (!mountedRef.current) return
+    if (runRef.current !== run) return
+    run.recording = undefined
     replacePlayback(recorded.wav)
 
-    const controller = new AbortController()
-    transcribeAbortRef.current = controller
+    const { signal } = run.controller
     const { providerId: provider, language: lang, correct } = latestRef.current
     try {
-      const result = await voiceApi.transcribe(recorded.wav, { providerId: provider, language: lang, signal: controller.signal })
-      if (!mountedRef.current) return
+      const result = await voiceApi.transcribe(recorded.wav, { providerId: provider, language: lang, signal })
+      if (runRef.current !== run) return
       setTranscript(result)
       const heard = normalizeDictationText(result.text)
       // The same second step dictation takes, so the test shows what the
       // composer would receive.
       if (correct && heard) {
         setPhase('correcting')
-        setCorrection(await runCorrection(heard, controller.signal))
+        const corrected = await runCorrection(heard, signal)
+        if (runRef.current === run) setCorrection(corrected)
       }
     } catch (error) {
-      if (mountedRef.current && !controller.signal.aborted) setErrorKey(transcribeErrorKey(error))
+      if (runRef.current === run) setErrorKey(transcribeErrorKey(error))
     } finally {
-      if (transcribeAbortRef.current === controller) transcribeAbortRef.current = null
-      if (mountedRef.current) setPhase('idle')
+      if (runRef.current === run) {
+        runRef.current = null
+        setPhase('idle')
+      }
     }
   }
 
@@ -164,58 +197,55 @@ export function VoiceTranscriptionTest({ deviceId, providerId, language, maxSeco
     }
   }
 
-  const handleInterrupted = () => {
-    const recording = recordingRef.current
-    recordingRef.current = null
-    recording?.cancel()
-    if (!mountedRef.current) return
-    setErrorKey('voice.composer.error.interrupted')
-    setPhase('idle')
-  }
-
   const start = async () => {
+    if (!canStart || owner.aborted || runRef.current || isCovered()) return
+    const run: TestRun = { controller: new AbortController() }
+    runRef.current = run
     setErrorKey(null)
     setTranscript(null)
     setCorrection(null)
     replacePlayback(null)
     setPhase('starting')
-    const controller = new AbortController()
-    startAbortRef.current = controller
     try {
       const recording = await startRecording({
         deviceId,
         maxSeconds,
-        signal: controller.signal,
-        onLimitReached: () => { void finish() },
-        onInterrupted: handleInterrupted,
+        signal: run.controller.signal,
+        onLimitReached: () => { void finish(run) },
+        onInterrupted: () => {
+          if (runRef.current !== run) return
+          runRef.current = null
+          run.recording?.cancel()
+          setErrorKey('voice.composer.error.interrupted')
+          setPhase('idle')
+        },
       })
-      if (!mountedRef.current || controller.signal.aborted) {
+      if (runRef.current !== run || isCovered()) {
         recording.cancel()
+        if (runRef.current === run) {
+          runRef.current = null
+          setPhase('idle')
+        }
         return
       }
-      recordingRef.current = recording
+      run.recording = recording
       setStartedAt(Date.now())
       setPhase('recording')
     } catch (error) {
-      if (!mountedRef.current) return
+      if (runRef.current !== run) return
+      runRef.current = null
       setErrorKey(recorderErrorKey(error))
       setPhase('idle')
-    } finally {
-      if (startAbortRef.current === controller) startAbortRef.current = null
     }
   }
 
-  const canStart = ready && captureSupported
-
   return (
     <div className="space-y-3">
-      {!captureSupported ? (
-        <p className="text-[13px] leading-5 text-[var(--color-text-tertiary)]">{t('voice.settings.capture.unsupported')}</p>
-      ) : !ready ? (
+      {!paired && !canStart && (
         <p className="text-[13px] leading-5 text-[var(--color-text-tertiary)]">
-          {t(getPhoneWorkspace() ? 'voice.composer.error.notReady' : 'voice.settings.test.needModel')}
+          {t(captureSupported ? 'voice.settings.test.needModel' : 'voice.settings.capture.unsupported')}
         </p>
-      ) : null}
+      )}
 
       {phase === 'recording' || phase === 'transcribing' || phase === 'correcting' ? (
         // One element across these phases, so recognition freezes the trace
@@ -232,17 +262,19 @@ export function VoiceTranscriptionTest({ deviceId, providerId, language, maxSeco
           />
           <IconButton
             icon={<Square size={12} strokeWidth={1.75} fill="currentColor" aria-hidden="true" />}
+            size={paired ? '2xl' : undefined}
             label={phase === 'recording' ? t('voice.settings.test.stop') : phase === 'correcting' ? t('voice.composer.correcting') : t('voice.settings.test.transcribing')}
             shape="circle"
             soft
             loading={phase !== 'recording'}
-            onClick={() => void finish()}
+            onClick={() => void finish(runRef.current)}
           />
         </div>
       ) : (
         <Button
           variant="secondary"
           size="base"
+          className={paired ? 'min-h-11' : undefined}
           icon={<Mic size={14} strokeWidth={1.75} aria-hidden="true" />}
           loading={phase === 'starting'}
           disabled={!canStart || phase === 'starting'}
@@ -253,7 +285,9 @@ export function VoiceTranscriptionTest({ deviceId, providerId, language, maxSeco
       )}
 
       {errorKey ? (
-        <p role="alert" className="text-[13px] leading-5 text-[var(--color-error)]">{t(errorKey)}</p>
+        <p role="alert" className="text-[13px] leading-5 text-[var(--color-error)]">
+          {t(paired && errorKey === 'voice.composer.error.notReady' ? 'voice.composer.error.unknownProvider' : errorKey)}
+        </p>
       ) : null}
 
       {transcript && (correction || phase === 'correcting') ? (

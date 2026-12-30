@@ -113,6 +113,35 @@ it.each(['en', 'zh', 'zh-TW', 'jp', 'kr'] as const)('renders pairing guidance, p
   expect(upload).toBeEnabled()
 })
 
+it.each(['en', 'zh', 'zh-TW', 'jp', 'kr'] as const)('desktop sync gives source-specific manual install instructions on older hosts in %s', async locale => {
+  const { request, connection, labels, change } = setup(locale)
+  await screen.findByText(labels['remoteHost.pairHint'])
+  const hello = connection.hello!
+  const granted = { ...connection, revision: 2, hello: {
+    ...hello, capabilities: { ...hello.capabilities, settings: true, extensions: true },
+  } }
+  act(() => change(granted))
+  const sources = [
+    { source: 'clawhub', skill: 'alice/pin', version: '2.1.0' },
+    { source: 'skillhub', skill: 'guide', version: '1.4.2' },
+  ] as const
+  const choices = sources.map(manualInstall => ({
+    kind: 'skill', name: manualInstall.skill.split('/').pop()!, id: manualInstall.source, status: 'unsupported', manualInstall,
+  } as const))
+  request.mockResolvedValueOnce({ connection: granted, choices })
+  fireEvent.click(screen.getByRole('button', { name: labels['common.select'] }))
+  await screen.findByText('pin')
+  const template = labels['remoteHost.skillVersionManual']
+  for (const field of ['{source}', '{skill}', '{version}']) expect(template).toContain(field)
+  for (const { source, skill, version } of sources) {
+    const guidance = template.replace('{source}', labels[`market.source.${source}`])
+      .replace('{skill}', skill).replace('{version}', version)
+    expect(screen.getByText(guidance)).toBeVisible()
+  }
+  expect(screen.queryByRole('checkbox')).toBeNull()
+  expect(screen.queryByRole('button', { name: labels['remoteHost.sync'] })).toBeNull()
+})
+
 it('keeps the IM status requested as soon as the host form appears', async () => {
   let clicked = false
   // Click in the first form commit, before passive effects, regardless of scheduler timing.

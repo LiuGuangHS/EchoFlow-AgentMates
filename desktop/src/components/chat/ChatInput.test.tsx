@@ -194,11 +194,14 @@ vi.mock('../controls/ModelSelector', async () => {
 })
 
 import { ChatInput } from './ChatInput'
+import { restoreUserMessageDraft } from './useUserMessageEditResend'
 import { AskUserQuestion } from './AskUserQuestion'
 import { getComposerElement, getComposerText, getComposerView, setComposerSelection, setComposerText } from './composerTestUtils'
 import { useVoiceInputStore } from '../../stores/voiceInputStore'
 import { extractRestoredUserDisplay, useChatStore, type RepositoryLaunchDraftState } from '../../stores/chatStore'
 import { useSessionStore } from '../../stores/sessionStore'
+import { isProtectedSessionTab } from '../../stores/sessionTabLimit'
+import { closeTabsWithPolicy } from '../../stores/tabClose'
 import { useSessionRuntimeStore } from '../../stores/sessionRuntimeStore'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { useTabStore } from '../../stores/tabStore'
@@ -832,6 +835,67 @@ describe('ChatInput file mentions', () => {
     await waitFor(() => {
       expect(getComposerText()).toBe('history tab draft')
     })
+  })
+
+  it('protects mounted text and attachment-only drafts through tab close and handoff', async () => {
+    const view = render(<ChatInput sessionId={sessionId} />)
+    const { tabs } = useTabStore.getState()
+    const protectedNow = () => isProtectedSessionTab(tabs[0]!, tabs)
+    expect(protectedNow()).toBe(false)
+    setComposerText('still editing')
+    expect(protectedNow()).toBe(true)
+    setComposerText('')
+    expect(protectedNow()).toBe(false)
+    act(() => useChatStore.getState().queueComposerPrefill(sessionId, {
+      text: '', attachments: [{ type: 'file', path: '/repo/test.pdf', name: 'test.pdf' }],
+    }))
+    await waitFor(() => expect(useChatStore.getState().sessions[sessionId]?.composerPrefill).toBeNull())
+    expect(protectedNow()).toBe(true)
+    setComposerText('independent draft')
+    act(() => closeTabsWithPolicy(tabs, [], false))
+    expect(useChatStore.getState().sessions[sessionId]?.messages[0]?.id).toBe('existing')
+    view.unmount()
+    expect(useChatStore.getState().sessions[sessionId]?.composerDraft).toMatchObject({
+      input: 'independent draft', attachments: [{ name: 'test.pdf' }],
+    })
+    useTabStore.getState().openTab(sessionId, 'Project')
+    const reopened = render(<ChatInput sessionId={sessionId} />)
+    expect(getComposerText()).toBe('independent draft')
+    expect(screen.getByTestId('composer-attachment-tray')).toHaveTextContent('test.pdf')
+    reopened.unmount()
+    useChatStore.getState().clearComposerDraft(sessionId)
+    expect(protectedNow()).toBe(false)
+  })
+
+  it('prevents the previous browser editor from sending or overwriting the next host draft', async () => {
+    const session = useChatStore.getState().sessions[sessionId]!
+    const view = render(<ChatInput sessionId={sessionId} />)
+    setComposerText('first host')
+    const previousRun = screen.getByRole('button', { name: 'Run' })
+    const nextDraft = { input: 'second host', attachments: [{ id: 'new', type: 'file' as const, name: 'new.pdf' }] }
+    await act(async () => {
+      endConnection()
+      useChatStore.setState({ sessions: { [sessionId]: { ...session, composerDraft: nextDraft } } })
+      fireEvent.click(previousRun)
+    })
+    expect(mocks.wsSend).not.toHaveBeenCalled()
+    expect(useChatStore.getState().sessions[sessionId]?.composerDraft).toEqual(nextDraft)
+    expect(getComposerText()).toBe('second host')
+    expect(screen.getByTestId('composer-attachment-tray')).toHaveTextContent('new.pdf')
+    expect(screen.getByRole('button', { name: 'Run' })).toBeEnabled()
+    view.unmount()
+    expect(useChatStore.getState().sessions[sessionId]?.composerDraft).toMatchObject(nextDraft)
+  })
+
+  it('retains the mounted desktop draft across local sidecar rediscovery', async () => {
+    installElectronFileHost()
+    const view = render(<ChatInput sessionId={sessionId} />)
+    setComposerText('local draft')
+    await act(async () => endConnection())
+    const { tabs } = useTabStore.getState()
+    expect(isProtectedSessionTab(tabs[0]!, tabs)).toBe(true)
+    view.unmount()
+    expect(useChatStore.getState().sessions[sessionId]?.composerDraft?.input).toBe('local draft')
   })
 
   it('keeps a retained conversation draft when settings becomes the selected tab', async () => {
@@ -1597,6 +1661,21 @@ describe('ChatInput file mentions', () => {
     })
   })
 
+  it('sends a workspace directory named icons.png to a text-only ACP session', async () => {
+    useChatStore.getState().handleServerMessage(sessionId, { type: 'antigravity_session', state: 'active', image: false })
+    useWorkspaceChatContextStore.getState().addReference(sessionId, {
+      kind: 'file', name: 'icons.png', path: 'icons.png', absolutePath: '/repo/icons.png', isDirectory: true,
+    })
+    await act(async () => { render(<ChatInput compact />) })
+    setComposerText('check')
+    fireEvent.click(screen.getByRole('button', { name: 'Run' }))
+    expect(mocks.wsSend).toHaveBeenCalledExactlyOnceWith(sessionId, expect.objectContaining({
+      type: 'user_message',
+      attachments: [expect.objectContaining({ type: 'file', path: '/repo/icons.png', isDirectory: true })],
+    }))
+    expect(getComposerText()).toBe('')
+  })
+
   it('keeps an ACP attachment through unsupported capability and a failed socket write', async () => {
     const bind = (image: boolean) => act(() => useChatStore.getState().handleServerMessage(sessionId, {
       type: 'antigravity_session', state: 'active', image,
@@ -1939,6 +2018,87 @@ describe('ChatInput file mentions', () => {
   })
 
   describe('phone commands', () => {
+    const phoneId = 'aaaaaaaa-1111-2222-3333-444444444444'
+
+    function connectStandardSession() {
+      const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+      workspace.connected = true
+      vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+      useTabStore.setState({
+        activeTabId: phoneId,
+        tabs: [{ sessionId: phoneId, title: 'Project', type: 'session', status: 'idle' }],
+      })
+      useSessionStore.setState(state => ({
+        activeSessionId: phoneId, sessions: [{ ...state.sessions[0]!, id: phoneId }],
+      }))
+      useChatStore.setState(state => ({ sessions: { ...state.sessions, [phoneId]: state.sessions[sessionId]! } }))
+      return workspace
+    }
+
+    it('offers session MCP status and workflow saving on a connected standard phone session', async () => {
+      connectStandardSession()
+      const getInspection = vi.fn().mockResolvedValue({
+        active: true,
+        status: {
+          sessionId: phoneId, workDir: '/repo', permissionMode: 'default',
+          mcpServers: [{ name: 'Project tools', status: 'connected' }],
+        },
+      })
+      const api = { ...sessions.sessionsApi, getInspection }
+      vi.spyOn(sessions, 'sessionsApi', 'get').mockReturnValue(api)
+      render(<ChatInput sessionId={phoneId} />)
+      setComposerText('/mcp')
+      expect(await screen.findByRole('option', { name: '/mcp' })).toHaveTextContent(t('slashCmd.mcp.sessionDescription'))
+      fireEvent.click(screen.getByRole('button', { name: 'Run' }))
+      expect(await screen.findByText('Project tools')).toBeVisible()
+      expect(getInspection).toHaveBeenCalledWith(phoneId, { statusOnly: true, signal: expect.any(AbortSignal) })
+      fireEvent.keyDown(getComposerElement(), { key: 'Escape' })
+      setComposerText('/save-workflow')
+      expect(await screen.findByRole('option', { name: '/save-workflow' })).toBeVisible()
+      fireEvent.click(screen.getByRole('button', { name: 'Run' }))
+      expect(await screen.findByText(t('slash.saveWorkflow.noCompletedRun'))).toBeVisible()
+      expect(mocks.wsSend).not.toHaveBeenCalled()
+    })
+
+    it('opens workflow saving for the current phone project from composer tools', async () => {
+      const workspace = connectStandardSession()
+      workspace.projectRoot = '/repo'
+      vi.spyOn(workflowsApi, 'list').mockResolvedValue({ workflows: [] })
+      viewportMocks.isMobile = true
+      render(<ChatInput sessionId={phoneId} />)
+      setComposerText('keep this draft')
+      fireEvent.click(screen.getByRole('button', { name: 'Open composer tools' }))
+      fireEvent.click(await screen.findByText(t('chat.capabilities.workflows')))
+      fireEvent.click(await screen.findByText(t('chat.capabilities.saveWorkflow')))
+      expect(await screen.findByText(t('slash.saveWorkflow.noCompletedRun'))).toBeVisible()
+      expect(getComposerText()).toBe('keep this draft')
+      expect(mocks.wsSend).not.toHaveBeenCalled()
+    })
+
+    it.each(['mcp', 'save-workflow'])('keeps /%s in a retained phone editor when a different tab is active', async command => {
+      connectStandardSession()
+      render(<ChatInput sessionId={sessionId} />)
+      const text = '/' + command
+      setComposerText(text)
+      expect(screen.queryByRole('option', { name: text })).toBeNull()
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Run' })) })
+      expect(getComposerText()).toBe(text)
+      expect(useUIStore.getState().toasts.at(-1)?.message).toBe(t('slash.inspector.error.noActiveSession'))
+      expect(mocks.wsSend).not.toHaveBeenCalled()
+    })
+
+    it.each(['mcp', 'save-workflow'])('rechecks phone connectivity before opening /%s', async command => {
+      const workspace = connectStandardSession()
+      render(<ChatInput sessionId={phoneId} />)
+      const text = '/' + command
+      setComposerText(text)
+      workspace.connected = false
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Run' })) })
+      expect(getComposerText()).toBe(text)
+      expect(useUIStore.getState().toasts.at(-1)?.message).toBe(t('settings.runtime.antigravity.unavailable'))
+      expect(mocks.wsSend).not.toHaveBeenCalled()
+    })
+
     it('keeps a handed-off retry on its tab when a new project takes the phone draft slot', () => {
       const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
       vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
@@ -2023,6 +2183,7 @@ describe('ChatInput file mentions', () => {
 
     it('offers inspection commands and opens status in an existing phone session', async () => {
       const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+      workspace.connected = true
       workspace.projectRoot = '/repo'
       vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
       const getInspection = vi.fn().mockResolvedValue({
@@ -2583,6 +2744,73 @@ describe('ChatInput file mentions', () => {
     expect(useChatStore.getState().sessions[sessionId]?.queuedUserMessages ?? []).toEqual([])
   })
 
+  it.each(['mobile', 'local', 'paired'])('queues the next message by touch without interrupting a running turn on %s', async host => {
+    viewportMocks.isMobile = host === 'mobile'
+    const workspace = viewportMocks.isMobile ? null : new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    if (workspace) {
+      // A tablet can have a wide viewport and a fine pointer.
+      stubComposerColumnWidth(1024)
+      workspace.connected = true
+      if (host === 'local') workspace.projectRoot = '/repo'
+      else workspace.remote = true
+      vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    }
+    const { chatSendBehavior } = useSettingsStore.getState()
+    onTestFinished(() => useSettingsStore.setState({ chatSendBehavior }))
+    useSettingsStore.setState({ chatSendBehavior: 'modifierEnter' })
+    render(<ChatInput sessionId={sessionId} />)
+    expect(screen.getByRole('button', { name: 'Run' })).toHaveClass('h-11', 'w-11')
+    await act(async () => {
+      useChatStore.setState(state => ({ sessions: { [sessionId]: {
+        ...state.sessions[sessionId]!, chatState: 'streaming',
+      } } }))
+    })
+    const stop = screen.getByRole('button', { name: 'Stop' })
+    expect(stop).toHaveClass('h-11', 'w-11')
+    expect(screen.queryByRole('button', { name: 'Queue message' })).toBeNull()
+    setComposerText('next task')
+    const queue = screen.getByRole('button', { name: 'Queue message' })
+    expect(queue).toHaveClass('h-11', 'w-11')
+    expect(queue).toHaveAttribute('title', t('chat.queueMessage'))
+    expect(stop).toBeEnabled()
+    fireEvent.click(queue)
+    if (workspace) expect(workspace.getQueue(sessionId)?.map(item => item.content)).toEqual(['next task'])
+    expect(screen.getByTestId('pending-user-message')).toHaveTextContent('next task')
+    expect(getComposerText()).toBe('')
+    expect(screen.queryByRole('button', { name: 'Queue message' })).toBeNull()
+    expect(screen.getByRole('button', { name: 'Stop' })).toBeEnabled()
+    expect(mocks.wsSend).not.toHaveBeenCalled()
+  })
+
+  it('runs local commands by touch alongside Stop without queueing them', async () => {
+    viewportMocks.isMobile = true
+    useChatStore.setState(state => ({ sessions: { [sessionId]: {
+      ...state.sessions[sessionId]!, chatState: 'streaming',
+    } } }))
+    render(<ChatInput compact />)
+    setComposerText('/save-workflow')
+    expect(screen.queryByRole('button', { name: 'Queue message' })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Run' }))
+    expect(await screen.findByText(t('slash.saveWorkflow.noCompletedRun'))).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Stop' })).toBeEnabled()
+    expect(screen.queryByTestId('pending-user-message')).toBeNull()
+    expect(mocks.wsSend).not.toHaveBeenCalled()
+  })
+
+  it('keeps a returned first turn out of the touch queue during another turn', async () => {
+    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    workspace.saveSessionDraft(sessionId, { input: 'retry me', attachments: [], retryFirstSend: true })
+    useChatStore.setState(state => ({ sessions: { [sessionId]: {
+      ...state.sessions[sessionId]!, chatState: 'streaming',
+    } } }))
+    await act(async () => { render(<ChatInput compact />) })
+    expect(getComposerText()).toBe('retry me')
+    expect(screen.queryByRole('button', { name: 'Queue message' })).toBeNull()
+    expect(screen.getByRole('button', { name: 'Stop' })).toBeEnabled()
+    expect(mocks.wsSend).not.toHaveBeenCalled()
+  })
+
   it('queues prompts submitted while a turn is running until the user guides them', async () => {
     useChatStore.setState({
       sessions: {
@@ -2611,6 +2839,7 @@ describe('ChatInput file mentions', () => {
     render(<ChatInput compact />)
 
     setComposerText('please adjust the current direction', 35)
+    expect(screen.queryByRole('button', { name: 'Queue message' })).toBeNull()
     fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
 
     expect(mocks.wsSend).not.toHaveBeenCalledWith(sessionId, expect.objectContaining({
@@ -3165,6 +3394,49 @@ describe('ChatInput file mentions', () => {
       setComposerText(text, text.length)
       fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
     }
+
+    it('holds a recovered rewind draft through busy and offline states and sends it separately from live edits', async () => {
+      const store = useChatStore.getState()
+      const original = { type: 'file' as const, path: '/repo/original.pdf', name: 'original.pdf' }
+      render(<ChatInput compact />)
+      setComposerText('later draft')
+      act(() => store.queueComposerPrefill(sessionId, {
+        text: '', mode: 'append', attachments: [{ type: 'file', name: 'later.pdf', path: '/repo/later.pdf' }],
+      }))
+      act(() => {
+        restoreUserMessageDraft(sessionId, {
+          text: 'Original', attachments: [{ ...original, id: 'original', sendable: true }], sessionReferences: [],
+        }, t)
+      })
+      expect(session().queuedUserMessages).toMatchObject([{ paused: true, recoveredFromRewind: true, attachments: [original] }])
+      const row = within(screen.getByTestId('pending-user-message'))
+      expect(row.queryByRole('button', { name: /Guide/ })).toBeNull()
+      const send = row.getByRole('button', { name: 'Send' })
+      expect(send).toBeDisabled()
+      await complete()
+      expect(frames()).toEqual([])
+      act(() => useChatStore.setState({ sessions: { [sessionId]: { ...session(), connectionState: 'disconnected' } } }))
+      expect(send).toBeDisabled()
+      act(() => useChatStore.setState({ sessions: { [sessionId]: { ...session(), connectionState: 'connected' } } }))
+      expect(send).toBeEnabled()
+      mocks.synchronized.mockReturnValueOnce(false)
+      fireEvent.click(send)
+      expect(frames()).toEqual([])
+      fireEvent.click(send)
+      expect(frames()).toMatchObject([{ content: 'Original', attachments: [original] }])
+      expect(getComposerText()).toBe('later draft')
+      expect(screen.getByTestId('composer-attachment-tray')).toHaveTextContent('later.pdf')
+      expect(screen.queryByTestId('pending-user-message')).toBeNull()
+    })
+
+    it('still guides with the current draft for an ordinary paused desktop row', async () => {
+      useChatStore.getState().queueUserMessage(sessionId, { content: 'First', displayContent: 'First', paused: true })
+      render(<ChatInput compact />)
+      setComposerText('replacement')
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Guide with current draft' })) })
+      expect(frames()).toMatchObject([{ content: 'replacement' }])
+      expect(getComposerText()).toBe('')
+    })
 
     it('binds a queued review to its new message ID and keeps later drafts through a rejection and manual resend', async () => {
       const context = useWorkspaceChatContextStore.getState()
@@ -6799,12 +7071,13 @@ describe('ChatInput file mentions', () => {
         if (source === 'select') select()
       }
       expect(readers).toHaveLength(source === 'picker' ? 0 : 1)
-      return async () => {
+      return async (success = true) => {
         await act(async () => {
           if (source === 'picker') select()
           for (const reader of readers) {
-            Object.defineProperty(reader, 'result', { value: 'data:text/plain;base64,bGF0ZQ==' })
-            reader.dispatchEvent(new Event('load'))
+            if (success) Object.defineProperty(reader, 'result', { value: 'data:text/plain;base64,bGF0ZQ==' })
+            reader.dispatchEvent(new Event(success ? 'load' : 'error'))
+            reader.dispatchEvent(new Event('loadend'))
           }
         })
       }
@@ -6812,6 +7085,65 @@ describe('ChatInput file mentions', () => {
 
     const send = () => fireEvent.keyDown(getComposerElement(), { key: 'Enter' })
     const frames = () => mocks.wsSend.mock.calls.filter(([, frame]) => frame.type === 'user_message')
+
+    it.each(['send', 'queue', 'failure'] as const)('blocks phone submission during file reads (%s)', async action => {
+      const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+      vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+      vi.spyOn(globalThis, 'fetch').mockRejectedValue(new TypeError('offline'))
+      viewportMocks.isMobile = true
+      if (action === 'queue') {
+        useChatStore.setState(state => ({ sessions: { [sessionId]: {
+          ...state.sessions[sessionId]!, chatState: 'streaming',
+        } } }))
+      }
+      render(<ChatInput compact />)
+      setComposerText('read this')
+      const finish = startFile('select')
+      send()
+      expect(getComposerText()).toBe('read this')
+      expect(screen.queryByTestId('pending-user-message')).toBeNull()
+      const submit = screen.getByRole('button', { name: action === 'queue' ? 'Queue message' : 'Run' })
+      expect(submit).toBeDisabled()
+      expect(submit).toHaveAttribute('aria-busy', 'true')
+      if (action === 'queue') expect(screen.getByRole('button', { name: 'Stop' })).toBeEnabled()
+      await finish(action !== 'failure')
+      expect(submit).toBeEnabled()
+      expect(frames()).toEqual([])
+      if (action === 'failure') {
+        expect(getComposerText()).toBe('read this')
+        expect(useUIStore.getState().toasts.at(-1)?.type).toBe('error')
+        return
+      }
+      fireEvent.click(submit)
+      const outgoing = action === 'queue' ? workspace.getQueue(sessionId) : frames().map(([, frame]) => frame)
+      expect(outgoing).toMatchObject([{
+        content: 'read this', attachments: [{ name: 'late.txt', data: 'data:text/plain;base64,bGF0ZQ==' }],
+      }])
+    })
+
+    it.each(['', 'current draft'])('blocks phone guidance during file reads with "%s"', async draft => {
+      const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+      vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+      useChatStore.setState(state => ({ sessions: { [sessionId]: {
+        ...state.sessions[sessionId]!, chatState: 'streaming',
+      } } }))
+      useChatStore.getState().queueUserMessage(sessionId, { content: 'Original', displayContent: 'Original' })
+      render(<ChatInput compact />)
+      if (draft) setComposerText(draft)
+      const guide = screen.getByRole('button', { name: /Guide/ })
+      let finish!: ReturnType<typeof startFile>
+      act(() => {
+        finish = startFile('paste')
+        fireEvent.click(guide)
+      })
+      expect(frames()).toEqual([])
+      expect(guide).toBeDisabled()
+      expect(guide).toHaveAttribute('aria-busy', 'true')
+      await finish()
+      expect(guide).toBeEnabled()
+      fireEvent.click(guide)
+      expect(frames()).toMatchObject([[sessionId, { content: draft, attachments: [{ name: 'late.txt' }] }]])
+    })
 
     it.each(['drop', 'paste', 'select', 'picker'] as const)('isolates a late %s when switching chats', async source => {
       const child = 'side-files'
@@ -7163,6 +7495,23 @@ describe('ChatInput file mentions', () => {
     expect(await screen.findByTestId('context-usage-sheet')).toBeInTheDocument()
   })
 
+  it('keeps the same targeted Stop on a phone while approval replaces the composer', async () => {
+    viewportMocks.isMobile = true
+    const turnId = 'first-turn'
+    const request = { requestId: 'request', toolName: 'Write', input: { file_path: '/project/file' } }
+    useChatStore.setState(state => ({ sessions: { [sessionId]: {
+      ...state.sessions[sessionId]!, chatState: 'thinking', stopTurnId: turnId, pendingPermission: request,
+    } } }))
+    await act(async () => { render(<ChatInput />) })
+    const dock = within(screen.getByTestId('mobile-approval-dock'))
+    const stop = dock.getByRole('button', { name: 'Stop' })
+    expect(stop).toHaveClass('h-11', 'w-11')
+    fireEvent.click(stop)
+    expect(mocks.wsSend).toHaveBeenCalledExactlyOnceWith(sessionId, { type: 'stop_generation', target: { sessionId, turnId } })
+    expect(stop).toBeDisabled()
+    expect(useChatStore.getState().sessions[sessionId]?.pendingPermission).toBe(request)
+  })
+
   it('hands the phone composer slot to the approval bar while a request waits, and takes it back', async () => {
     viewportMocks.isMobile = true
     render(<ChatInput />)
@@ -7465,7 +7814,18 @@ describe('ChatInput file mentions', () => {
         'release-audit',
       )
     })
-    expect(await screen.findByText(/Start a new session and run \/release-audit/)).toBeInTheDocument()
+    expect(await screen.findByText(t('slash.saveWorkflow.success', { name: 'release-audit' }))).toBeInTheDocument()
+    fireEvent.keyDown(getComposerElement(), { key: 'Escape' })
+    vi.spyOn(globalThis, 'fetch').mockRejectedValue(new TypeError('offline'))
+    const list = vi.spyOn(workflowsApi, 'list').mockResolvedValue({ workflows: [
+      { name: 'release-audit', description: 'Audit routes', source: 'projectSettings' },
+    ] })
+    fireEvent.click(screen.getByLabelText('Open composer tools'))
+    fireEvent.click(await screen.findByRole('option', { name: /^Workflows/ }))
+    const workflow = await screen.findByRole('option', { name: /release-audit/ })
+    await act(async () => { fireEvent.click(workflow) })
+    expect(list).toHaveBeenCalledWith('/repo')
+    expect(getComposerText()).toBe('/release-audit ')
     expect(mocks.wsSend).not.toHaveBeenCalledWith(
       sessionId,
       expect.objectContaining({ type: 'user_message' }),

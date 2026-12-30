@@ -165,9 +165,11 @@ describe('adapterStore IM pairing behavior', () => {
 
     const { useAdapterStore } = await import('./adapterStore')
 
-    await useAdapterStore.getState().unbindWhatsAppAccount()
+    const confirmed = { accountJid: 'old', bindingId: 'first' }
+    await useAdapterStore.getState().unbindWhatsAppAccount(confirmed)
 
     expect(adaptersApi.unbindWhatsApp).toHaveBeenCalledTimes(1)
+    expect(adaptersApi.unbindWhatsApp).toHaveBeenCalledWith(confirmed)
     expect(useAdapterStore.getState().config).toBe(nextConfig)
   })
 
@@ -188,6 +190,58 @@ describe('adapterStore IM pairing behavior', () => {
 
     expect(useAdapterStore.getState().config).toEqual({ feishu: { appId: 'newer' } })
     expect(useAdapterStore.getState().hasLoaded).toBe(true)
+  })
+
+  it.each(['success', 'conflict'])('leaves loading after a pending refresh is superseded by a pairing change (%s)', async outcome => {
+    const stale = deferred<{ telegram: { botToken: string } }>()
+    adaptersApi.getConfig.mockReturnValueOnce(stale.promise)
+    if (outcome === 'success') adaptersApi.removePairedUser.mockResolvedValueOnce({ qq: { pairedUsers: [] } })
+    else adaptersApi.removePairedUser.mockRejectedValueOnce(new Error('Pairing changed'))
+    const { useAdapterStore } = await import('./adapterStore')
+    const current = { qq: { pairedUsers: [{ userId: 'old', displayName: 'Old', pairedAt: 1 }] } }
+    useAdapterStore.setState({ config: current, hasLoaded: true })
+    const refresh = useAdapterStore.getState().fetchConfig()
+    const removal = useAdapterStore.getState().removePairedUser('qq', 'old')
+    if (outcome === 'success') await removal
+    else await expect(removal).rejects.toThrow('Pairing changed')
+    stale.resolve({ telegram: { botToken: 'older' } })
+    await refresh
+    expect(useAdapterStore.getState().isLoading).toBe(false)
+    expect(useAdapterStore.getState().config).toEqual(outcome === 'success' ? { qq: { pairedUsers: [] } } : current)
+  })
+
+  it('leaves loading when a bot unbind supersedes a pending fetch and then fails', async () => {
+    const { useAdapterStore } = await import('./adapterStore')
+    const current = { qq: { appId: 'keep' } }
+    useAdapterStore.setState({ config: current, hasLoaded: true })
+    const stale = deferred<Record<string, never>>()
+    adaptersApi.getConfig.mockReturnValueOnce(stale.promise)
+    adaptersApi.unbindQq.mockRejectedValueOnce(new Error('Offline'))
+    const refresh = useAdapterStore.getState().fetchConfig()
+    await expect(useAdapterStore.getState().unbindQqBot()).rejects.toThrow('Offline')
+    stale.resolve({})
+    await refresh
+    expect(useAdapterStore.getState().isLoading).toBe(false)
+    expect(useAdapterStore.getState().config).toEqual(current)
+  })
+
+  it('refreshes after an in-flight paired-user removal has reached the server', async () => {
+    const { useAdapterStore } = await import('./adapterStore')
+    const current = { qq: { pairedUsers: [{ userId: 'old', displayName: 'Old', pairedAt: 1 }] } }
+    const latest = { qq: { pairedUsers: [] } }
+    const pending = deferred<typeof latest>()
+    let stored: typeof current = current
+    adaptersApi.getConfig.mockImplementationOnce(async () => stored)
+    adaptersApi.removePairedUser.mockReturnValueOnce(pending.promise)
+    useAdapterStore.setState({ config: current, hasLoaded: true })
+    const removal = useAdapterStore.getState().removePairedUser('qq', 'old')
+    const refresh = useAdapterStore.getState().fetchConfig()
+    await Promise.resolve()
+    stored = latest
+    pending.resolve(latest)
+    await Promise.all([removal, refresh])
+    expect(useAdapterStore.getState().isLoading).toBe(false)
+    expect(useAdapterStore.getState().config).toEqual(latest)
   })
 
   it('serializes config updates and exposes only the latest response', async () => {
@@ -272,7 +326,8 @@ describe('adapterStore scan-to-bind flows', () => {
     const store = useAdapterStore.getState()
 
     const pending = store[poll]('old')
-    await store[unbind]()
+    if (unbind === 'unbindWhatsAppAccount') await store[unbind]({ accountJid: 'old', bindingId: null })
+    else await store[unbind]()
     late.resolve(success)
     expect(await pending).toEqual(inactive)
     expect(await store[poll]('old')).toEqual(inactive)
@@ -400,7 +455,7 @@ describe('adapterStore scan-to-bind flows', () => {
     useAdapterStore.setState({ config: { defaultProjectDir: '/keep', whatsapp: { accountJid: 'old' } } })
     const store = useAdapterStore.getState()
     const pending = store.pollWecomLogin('wecom')
-    await store.unbindWhatsAppAccount()
+    await store.unbindWhatsAppAccount({ accountJid: 'old', bindingId: null })
     expect(await store.pollFeishuRegistration('feishu')).toEqual({ status: 'success' })
     late.resolve({ wecom: { botId: 'new' }, feishu: { appId: 'old' }, whatsapp: { accountJid: 'old' } })
     expect(await pending).toEqual({ connected: true })
@@ -422,7 +477,7 @@ describe('adapterStore scan-to-bind flows', () => {
     const { useAdapterStore } = await import('./adapterStore')
     const store = useAdapterStore.getState()
     const pending = store.pollWhatsAppLogin('old')
-    const unbind = store.unbindWhatsAppAccount()
+    const unbind = store.unbindWhatsAppAccount({ accountJid: 'old', bindingId: null })
     old.resolve({ connected: false, status: 'waiting', qrDataUrl: 'old' })
     expect(await pending).toEqual({ connected: false, status: 'expired' })
     const next = await store.startWhatsAppLogin()
@@ -484,7 +539,7 @@ describe('adapterStore scan-to-bind flows', () => {
       const { useAdapterStore } = await import('./adapterStore')
       const store = useAdapterStore.getState()
       await store.pollWhatsAppLogin('old')
-      await store.unbindWhatsAppAccount()
+      await store.unbindWhatsAppAccount({ accountJid: 'old', bindingId: null })
       slow.resolve()
       await slow.promise
       await Promise.resolve()

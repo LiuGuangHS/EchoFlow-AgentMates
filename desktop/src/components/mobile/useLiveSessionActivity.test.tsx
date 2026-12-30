@@ -9,6 +9,7 @@ vi.mock('../../api/sessions', () => ({
 }))
 
 import { LIVE_ACTIVITY_POLL_MS, useLiveSessionActivity } from './useLiveSessionActivity'
+import { endConnection } from '../../api/connectionLifetime'
 
 function Probe({ enabled = true }: { enabled?: boolean }) {
   const activity = useLiveSessionActivity(enabled)
@@ -55,6 +56,40 @@ describe('useLiveSessionActivity', () => {
 
     expect(getLiveStatus).toHaveBeenCalledTimes(2)
     expect(screen.getByTestId('activity')).toHaveTextContent('a=waiting')
+  })
+
+  it('drops the old snapshot and in-flight response when a connection reuses a session ID', async () => {
+    let finish!: (value: unknown) => void
+    const waiting = { sessions: [{ id: 'lead', activityState: 'waiting' }] }
+    getLiveStatus.mockResolvedValueOnce(waiting)
+      .mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+      .mockResolvedValue({ sessions: [{ id: 'lead', activityState: 'running' }] })
+    render(<Probe />)
+    await flush()
+    expect(screen.getByTestId('activity')).toHaveTextContent('lead=waiting')
+    act(() => { vi.advanceTimersByTime(LIVE_ACTIVITY_POLL_MS) })
+    act(() => endConnection())
+    expect(getLiveStatus.mock.calls[1]![0].aborted).toBe(true)
+    expect(screen.getByTestId('activity')).toBeEmptyDOMElement()
+    await act(async () => { finish(waiting) })
+    expect(screen.getByTestId('activity')).toBeEmptyDOMElement()
+    await act(async () => { vi.advanceTimersByTime(LIVE_ACTIVITY_POLL_MS) })
+    expect(getLiveStatus).toHaveBeenCalledTimes(3)
+    expect(screen.getByTestId('activity')).toHaveTextContent('lead=running')
+  })
+
+  it('clears the snapshot when disabled and waits for a fresh answer when re-enabled', async () => {
+    getLiveStatus.mockResolvedValueOnce({ sessions: [{ id: 'a', activityState: 'waiting' }] })
+      .mockResolvedValueOnce({ sessions: [{ id: 'a', activityState: 'running' }] })
+    const { rerender } = render(<Probe />)
+    await flush()
+    expect(screen.getByTestId('activity')).toHaveTextContent('a=waiting')
+    rerender(<Probe enabled={false} />)
+    expect(screen.getByTestId('activity')).toBeEmptyDOMElement()
+    rerender(<Probe />)
+    expect(screen.getByTestId('activity')).toBeEmptyDOMElement()
+    await flush()
+    expect(screen.getByTestId('activity')).toHaveTextContent('a=running')
   })
 
   it('does not poll while disabled', async () => {

@@ -6,7 +6,11 @@ import {
   type AgentOverrideInput,
   type AgentScope,
   type AgentSource,
+  type MobileAgentEditing,
 } from '../api/agents'
+import { subscribeConnection } from '../api/connectionLifetime'
+import { getPhoneWorkspace, isPhoneWorkspaceMode } from '../lib/phoneWorkspace'
+import { AGENT_SLUG_PATTERN } from '../../../src/shared/agentName'
 
 export type AgentDetailReturnTab = 'agents' | 'plugins'
 
@@ -14,6 +18,7 @@ type AgentStore = {
   activeAgents: AgentDefinition[]
   allAgents: AgentDefinition[]
   availableTools: string[]
+  mobileAgentEditing?: MobileAgentEditing
   isLoading: boolean
   isMutating: boolean
   error: string | null
@@ -71,6 +76,7 @@ export const useAgentStore = create<AgentStore>((set, get) => ({
   activeAgents: [],
   allAgents: [],
   availableTools: [],
+  mobileAgentEditing: undefined,
   isLoading: false,
   isMutating: false,
   error: null,
@@ -86,26 +92,35 @@ export const useAgentStore = create<AgentStore>((set, get) => ({
     const requestId = ++latestFetchRequestId
     const requestedCwd = normalizeAgentCwd(cwd)
     const resolvedCwd = get().resolvedCwd
+    const isContextStale = resolvedCwd !== undefined && resolvedCwd !== requestedCwd
     set((state) => ({
       isLoading: true,
       error: null,
       requestedCwd,
-      isContextStale: resolvedCwd !== undefined && resolvedCwd !== requestedCwd,
+      mobileAgentEditing: undefined,
+      ...(getPhoneWorkspace() && isContextStale
+        ? {
+            activeAgents: [],
+            allAgents: [],
+            availableTools: [],
+            selectedAgent: null,
+            selectedAgentReturnTab: 'agents' as const,
+          }
+        : {}),
+      isContextStale,
       ...(!state.isMutating
         ? { mutationError: null, mutationWarning: null }
         : {}),
     }))
     try {
-      const { activeAgents, allAgents, availableTools = [] } = await agentsApi.list(cwd)
+      const response = await loadAgentList(cwd)
       if (requestId !== latestFetchRequestId) return
       set((state) => {
         const selectedAgent = state.selectedAgent
-          ? findMatchingAgent(allAgents, state.selectedAgent)
+          ? findMatchingAgent(response.allAgents, state.selectedAgent)
           : null
         return {
-          activeAgents,
-          allAgents,
-          availableTools,
+          ...response,
           isLoading: false,
           requestedCwd,
           resolvedCwd: requestedCwd,
@@ -126,15 +141,24 @@ export const useAgentStore = create<AgentStore>((set, get) => ({
   },
 
   retryMutationRefresh: async (cwd, sessionId) => {
+    const workspace = getPhoneWorkspace()
+    const { requestedCwd, mutationWarning } = get()
+    if (workspace && requestedCwd !== normalizeAgentCwd(cwd)) return
     const requestId = latestFetchRequestId + 1
     await get().fetchAgents(cwd)
-    if (requestId !== latestFetchRequestId || get().error) return
-    const mutationWarning = await getSessionReloadWarning(sessionId)
     if (requestId !== latestFetchRequestId) return
-    set({ mutationWarning })
+    if (workspace) {
+      if (get().error) set({ mutationWarning })
+      return
+    }
+    if (get().error) return
+    const reloadWarning = await getSessionReloadWarning(sessionId)
+    if (requestId !== latestFetchRequestId) return
+    set({ mutationWarning: reloadWarning })
   },
 
   createAgent: async (input, sessionId) => {
+    assertMobileAgentWrite(get(), input)
     let createdTarget: string | undefined
     return runAgentMutation({
       mutate: async () => {
@@ -160,6 +184,7 @@ export const useAgentStore = create<AgentStore>((set, get) => ({
   },
 
   updateAgent: async (name, input, sessionId) => {
+    assertMobileAgentWrite(get(), input, name)
     let updatedTarget: string | undefined
     return runAgentMutation({
       mutate: async () => {
@@ -184,8 +209,9 @@ export const useAgentStore = create<AgentStore>((set, get) => ({
     })
   },
 
-  setAgentOverride: async (name, input, sessionId) =>
-    runAgentMutation({
+  setAgentOverride: async (name, input, sessionId) => {
+    assertDesktopAgentAction()
+    return runAgentMutation({
       mutate: async () => (await agentsApi.setOverride(name, input)).agent,
       locate: (agents) => findBuiltInAgent(agents, name),
       cwd: input.cwd,
@@ -196,10 +222,12 @@ export const useAgentStore = create<AgentStore>((set, get) => ({
       missingAfterRefreshMessage:
         'Overridden agent was not returned by the refreshed list',
       set,
-    }),
+    })
+  },
 
-  clearAgentOverride: async (name, cwd, sessionId) =>
-    runAgentMutation({
+  clearAgentOverride: async (name, cwd, sessionId) => {
+    assertDesktopAgentAction()
+    return runAgentMutation({
       // The server decides what "built-in default" is — this build's default
       // differs per agent, so the store must never reconstruct it locally.
       mutate: async () => (await agentsApi.clearOverride(name, cwd)).agent,
@@ -212,9 +240,11 @@ export const useAgentStore = create<AgentStore>((set, get) => ({
       missingAfterRefreshMessage:
         'Reset agent was not returned by the refreshed list',
       set,
-    }),
+    })
+  },
 
   deleteAgent: async (name, scope, cwd, target, sessionId) => {
+    assertDesktopAgentAction()
     const requestId = ++latestMutationRequestId
     const displayRequestId = ++latestFetchRequestId
     set({
@@ -238,7 +268,7 @@ export const useAgentStore = create<AgentStore>((set, get) => ({
 
     startSessionReloadWarning(sessionId, requestId, displayRequestId, set)
     try {
-      const response = await agentsApi.list(cwd)
+      const response = await loadAgentList(cwd)
       if (requestId !== latestMutationRequestId) return
       if (displayRequestId !== latestFetchRequestId) {
         set({ isMutating: false })
@@ -297,8 +327,52 @@ export const useAgentStore = create<AgentStore>((set, get) => ({
     }),
 }))
 
+subscribeConnection(() => {
+  // A new phone connection can have the same project path as the retired one.
+  if (!getPhoneWorkspace() && !isPhoneWorkspaceMode()) return
+  latestFetchRequestId++
+  latestMutationRequestId++
+  useAgentStore.setState(useAgentStore.getInitialState())
+})
+
 function normalizeAgentCwd(cwd?: string): string | null {
   return cwd ?? null
+}
+
+function assertDesktopAgentAction() {
+  if (getPhoneWorkspace() || isPhoneWorkspaceMode()) {
+    throw new Error('Agent deletion and built-in overrides are unavailable on a phone')
+  }
+}
+
+async function loadAgentList(cwd?: string) {
+  const workspace = getPhoneWorkspace()
+  const { activeAgents, allAgents, availableTools = [], mobileAgentEditing } = await agentsApi.list(cwd)
+  const granted = workspace?.projectRoot && !workspace.remote && workspace === getPhoneWorkspace() &&
+    cwd && mobileAgentEditing?.cwd === cwd &&
+    typeof mobileAgentEditing.user === 'boolean' && typeof mobileAgentEditing.project === 'boolean' &&
+    (mobileAgentEditing.user || mobileAgentEditing.project)
+  return { activeAgents, allAgents, availableTools, mobileAgentEditing: granted ? mobileAgentEditing : undefined }
+}
+
+function assertMobileAgentWrite(state: AgentStore, input: AgentMutationInput, originalName?: string) {
+  const workspace = getPhoneWorkspace()
+  if (!workspace && !isPhoneWorkspaceMode()) return
+  const grant = state.mobileAgentEditing
+  if (
+    !workspace?.projectRoot || workspace.remote ||
+    !grant || grant[input.scope] !== true ||
+    input.cwd !== grant.cwd || input.cwd !== state.requestedCwd || input.cwd !== state.resolvedCwd ||
+    state.isMutating || !AGENT_SLUG_PATTERN.test(input.name)
+  ) {
+    throw new Error('Agent editing is unavailable for this project')
+  }
+  if (originalName !== undefined && (
+    input.name !== originalName || !input.target?.trim() ||
+    findEditableAgent(state.allAgents, originalName, input.scope, input.target)?.editable !== true
+  )) {
+    throw new Error('Agent target is no longer editable')
+  }
 }
 
 /**
@@ -357,12 +431,16 @@ async function runAgentMutation({
     throw error
   }
 
+  if (getPhoneWorkspace() && displayRequestId !== latestFetchRequestId) {
+    if (requestId === latestMutationRequestId) set({ isMutating: false })
+    return mutatedAgent
+  }
   startSessionReloadWarning(sessionId, requestId, displayRequestId, set)
   try {
     // Refetch rather than trusting the mutation response: overrides and
     // overriddenBy are computed across every source, so only a full list is
     // consistent.
-    const response = await agentsApi.list(cwd)
+    const response = await loadAgentList(cwd)
     const refreshedAgent = locate(response.allAgents)
     if (!refreshedAgent) {
       throw new Error(missingAfterRefreshMessage)
@@ -390,6 +468,7 @@ async function runAgentMutation({
       const contextCwd = normalizeAgentCwd(cwd)
       set((state) => ({
         ...upsertMutationAgent(state, mutatedAgent),
+        mobileAgentEditing: undefined,
         selectedAgent: mutatedAgent,
         selectedAgentReturnTab: 'agents',
         isMutating: false,
@@ -509,7 +588,7 @@ function startSessionReloadWarning(
 async function getSessionReloadWarning(
   sessionId?: string,
 ): Promise<string | null> {
-  if (!sessionId) return null
+  if (!sessionId || getPhoneWorkspace() || isPhoneWorkspaceMode()) return null
 
   try {
     const { session } = await agentsApi.reload(sessionId)

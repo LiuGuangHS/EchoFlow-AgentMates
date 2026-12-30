@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import '@testing-library/jest-dom'
 import { api, ApiError } from '@/api/client'
+import { endConnection } from '@/api/connectionLifetime'
 import { filesystemApi } from '@/api/filesystem'
 import * as phone from '@/lib/phoneWorkspace'
 import { useSessionStore } from '@/stores/sessionStore'
@@ -31,6 +32,7 @@ it('previews capabilities without tabs or filesystem reads and inserts structure
   const ref = createRef<ComposerReferenceMenuHandle>()
   const onSelect = vi.fn()
   render(<ComposerReferenceMenu ref={ref} id="references" cwd="/work" references={references} onSelect={onSelect} />)
+  expect(screen.getByRole('listbox')).not.toHaveAttribute('data-phone-menu')
   expect(screen.getAllByRole('option').map(row => row.textContent)).toEqual(['DesignCreate interfacesPersonal', 'HyperFramesVideo creationPlugin'])
   expect(screen.queryByRole('radiogroup')).not.toBeInTheDocument()
   expect(filesystemApi.browse).not.toHaveBeenCalled()
@@ -129,6 +131,34 @@ it('keeps plugin results usable after search failure without exposing raw errors
   expect(document.querySelector('img')).toBeNull()
   fireEvent.click(screen.getByRole('option', { name: 'HyperFrames' }))
   expect(onSelect).toHaveBeenCalled()
+})
+
+it('retires H5 file and session suggestions when another host has the same project path', async () => {
+  vi.useFakeTimers()
+  try {
+    const ref = createRef<ComposerReferenceMenuHandle>()
+    const onSelect = vi.fn()
+    vi.mocked(sessionCollaborationApi.list).mockResolvedValueOnce({ sessions: [{
+      sessionId: 'previous', title: 'App notes', cwd: '/work', status: 'idle', updatedAt: '',
+    }] })
+    vi.mocked(filesystemApi.search).mockResolvedValueOnce({
+      currentPath: '/work', parentPath: '/', entries: [{ ...file, name: 'app-old.ts', path: '/work/app-old.ts' }],
+    })
+    render(<ComposerReferenceMenu ref={ref} id="files" cwd="/work" filter="app" references={[]} onSelect={onSelect} />)
+    await act(async () => { await vi.advanceTimersByTimeAsync(150) })
+    expect(screen.getByRole('option', { name: 'App notes' })).toBeInTheDocument()
+    expect(screen.getByRole('option', { name: 'app-old.ts' })).toBeInTheDocument()
+
+    act(() => endConnection())
+    act(() => ref.current!.handleKeyDown(new KeyboardEvent('keydown', { key: 'Enter' })))
+    expect(onSelect).not.toHaveBeenCalled()
+    expect(screen.queryByRole('option')).toBeNull()
+    await act(async () => { await vi.advanceTimersByTimeAsync(150) })
+    expect(screen.getByRole('option', { name: 'app.ts' })).toBeInTheDocument()
+    expect(screen.queryByRole('option', { name: 'App notes' })).toBeNull()
+  } finally {
+    vi.useRealTimers()
+  }
 })
 
 it('preserves explicitly highlighted results when asynchronous files change their ranking', async () => {
@@ -330,6 +360,14 @@ describe('Android workspace references', () => {
     }
   })
 
+  it('registers only the standalone @ listbox for phone Back, leaving embedded lists to their sheet', () => {
+    const props = { id: 'references', cwd, references, onSelect: vi.fn() }
+    const view = render(<ComposerReferenceMenu {...props} />)
+    expect(screen.getByRole('listbox')).toHaveAttribute('data-phone-menu')
+    view.rerender(<ComposerReferenceMenu {...props} embedded />)
+    expect(screen.getByRole('listbox')).not.toHaveAttribute('data-phone-menu')
+  })
+
   it('searches @ in the active session and inserts only paths under its work directory', async () => {
     vi.mocked(api.get).mockResolvedValueOnce({ state: 'ok', query: 'app', truncated: false, entries: [
       { ...file, path: 'src/app.ts' },
@@ -380,6 +418,7 @@ describe('Android workspace references', () => {
     fireEvent.change(search, { target: { value: '/' } })
     await settle()
     expect(api.get).toHaveBeenCalledExactlyOnceWith(base + 'tree', { signal: expect.any(AbortSignal) })
+    expect(screen.getByTitle('Open folder')).toHaveClass('h-11', 'w-11')
     fireEvent.click(screen.getByTitle('Open folder'))
     await settle()
     expect(api.get).toHaveBeenLastCalledWith(base + 'tree?path=src', { signal: expect.any(AbortSignal) })

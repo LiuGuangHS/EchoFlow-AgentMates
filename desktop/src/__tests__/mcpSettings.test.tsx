@@ -3,9 +3,10 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import '@testing-library/jest-dom'
 
 import { McpSettings } from '../pages/McpSettings'
-import { api } from '../api/client'
+import { api, getAuthToken, getBaseUrl, setApiConnection } from '../api/client'
 import { sessionsApi } from '../api/sessions'
 import { mcpApi } from '../api/mcp'
+import * as desktopRuntime from '../lib/desktopRuntime'
 import { useUIStore } from '../stores/uiStore'
 import { useMcpStore } from '../stores/mcpStore'
 import { useSessionStore } from '../stores/sessionStore'
@@ -175,6 +176,204 @@ describe('McpSettings', () => {
     } finally {
       send.mockRestore()
     }
+  })
+
+  describe('MCP import targets', () => {
+    const host = 'https://a.invalid'
+    const entry = { command: 'node', env: { TOKEN: 'private-value' } }
+    const preview = { items: [{ name: 'first', status: 'add' }, { name: 'second', status: 'add' }] }
+    const accepted = { items: [{ name: 'first', status: 'added' }] }
+    let previousUrl: string
+    let previousToken: string | null
+
+    beforeEach(() => {
+      // Desktop reconnects can retain the active project and its dialog key.
+      vi.spyOn(desktopRuntime, 'isDesktopRuntime').mockReturnValue(true)
+      previousUrl = getBaseUrl()
+      previousToken = getAuthToken()
+      setApiConnection(host, 'fake-a')
+    })
+
+    afterEach(() => {
+      cleanup()
+      vi.restoreAllMocks()
+      setApiConnection(previousUrl, previousToken)
+    })
+
+    function openImport(names = ['first', 'second']) {
+      fireEvent.click(screen.getByRole('button', { name: 'Import' }))
+      const dialog = within(screen.getByRole('dialog'))
+      const mcpServers = Object.fromEntries(names.map(name => [name, entry]))
+      const file = new File([JSON.stringify({ mcpServers })], 'mcp.json')
+      fireEvent.change(dialog.getByLabelText('mcp.json'), { target: { files: [file] } })
+      return dialog
+    }
+
+    function applyCall(name: string) {
+      return ['/api/mcp/import/apply', {
+        scope: 'local', cwd: '/workspace/project', config: { mcpServers: { [name]: entry } },
+      }]
+    }
+
+    it.each(['A-B-A', 'same URL, new token', 'same URL, new role'])('stops the batch across %s', async change => {
+      const first = deferred<typeof accepted>()
+      const post = vi.spyOn(api, 'post').mockResolvedValueOnce(preview).mockReturnValueOnce(first.promise)
+        .mockResolvedValue({ items: [{ name: 'second', status: 'added' }] })
+      await renderLoadedMcpSettings()
+      const dialog = openImport()
+      expect(await dialog.findByRole('checkbox', { name: 'first' })).toBeChecked()
+      const reload = vi.mocked(useMcpStore.getState().fetchServers)
+      reload.mockClear()
+      fireEvent.click(dialog.getByRole('button', { name: 'Import' }))
+      expect(post.mock.calls.slice(1)).toEqual([applyCall('first')])
+      act(() => {
+        if (change === 'A-B-A') setApiConnection('https://b.invalid', 'fake-b')
+        setApiConnection(host, change === 'same URL, new token' ? 'fake-b' : 'fake-a', change === 'same URL, new role')
+      })
+      await act(async () => first.resolve(accepted))
+      expect.soft(post.mock.calls.slice(1)).toEqual([applyCall('first')])
+      expect.soft(reload).not.toHaveBeenCalled()
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    })
+
+    it('discards a pending preview when the identity changes and leaves the new dialog untouched', async () => {
+      const pending = deferred<typeof preview>()
+      const post = vi.spyOn(api, 'post').mockReturnValueOnce(pending.promise)
+      await renderLoadedMcpSettings()
+      openImport()
+      await waitFor(() => expect(post).toHaveBeenCalledTimes(1))
+      act(() => setApiConnection(host, 'fake-b'))
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+      fireEvent.click(screen.getByRole('button', { name: 'Import' }))
+      await act(async () => pending.resolve(preview))
+      const fresh = within(screen.getByRole('dialog'))
+      expect(fresh.queryByRole('checkbox')).not.toBeInTheDocument()
+      expect(fresh.getByRole('button', { name: 'Import' })).toBeDisabled()
+      expect(post).toHaveBeenCalledTimes(1)
+    })
+
+    it('prevents submitting a ready preview under another identity at the same address', async () => {
+      const post = vi.spyOn(api, 'post').mockResolvedValueOnce(preview).mockResolvedValue(accepted)
+      await renderLoadedMcpSettings()
+      const dialog = openImport()
+      await dialog.findByRole('checkbox', { name: 'first' })
+      const submit = dialog.getByRole('button', { name: 'Import' })
+      act(() => {
+        setApiConnection(host, 'fake-b')
+        fireEvent.click(submit)
+      })
+      expect(post).toHaveBeenCalledTimes(1)
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    })
+
+    it('rejects a duplicate preview before it can replay an unconfirmed write', async () => {
+      const post = vi.spyOn(api, 'post').mockResolvedValueOnce({ items: [preview.items[0], preview.items[0]] })
+        .mockResolvedValue({ items: [] })
+      await renderLoadedMcpSettings()
+      const dialog = openImport()
+      await waitFor(() => expect(dialog.queryByRole('status')).not.toBeInTheDocument())
+      await act(async () => { fireEvent.click(dialog.getByRole('button', { name: 'Import' })) })
+      expect(post).toHaveBeenCalledTimes(1)
+      expect(dialog.getByRole('alert')).toHaveTextContent('Failed to import configuration')
+    })
+
+    it.each(['Escape', 'unmount', 'cancel then reconnect'])('settles the accepted write after %s', async action => {
+      const first = deferred<typeof accepted>()
+      const post = vi.spyOn(api, 'post').mockResolvedValueOnce(preview).mockReturnValue(first.promise)
+      const view = await renderLoadedMcpSettings()
+      const dialog = openImport()
+      await dialog.findByRole('checkbox', { name: 'first' })
+      const reload = vi.mocked(useMcpStore.getState().fetchServers)
+      reload.mockClear()
+      fireEvent.click(dialog.getByRole('button', { name: 'Import' }))
+      if (action === 'unmount') view.unmount()
+      else fireEvent.keyDown(document, { key: 'Escape' })
+      if (action === 'cancel then reconnect') act(() => setApiConnection(host, 'fake-b'))
+      expect(reload).not.toHaveBeenCalled()
+      await act(async () => first.resolve(accepted))
+      expect(post.mock.calls.slice(1)).toEqual([applyCall('first')])
+      expect(reload).toHaveBeenCalledTimes(action === 'cancel then reconnect' ? 0 : 1)
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    })
+
+    it('only retries a matching failed receipt after manual selection on the same connection', async () => {
+      const post = vi.spyOn(api, 'post').mockResolvedValueOnce(preview).mockResolvedValueOnce(accepted)
+        .mockResolvedValueOnce({ items: [{ name: 'second', status: 'failed' }] })
+        .mockResolvedValueOnce({ items: [{ name: 'second', status: 'added' }] })
+      await renderLoadedMcpSettings()
+      const dialog = openImport()
+      const first = await dialog.findByRole('checkbox', { name: 'first' })
+      const second = dialog.getByRole('checkbox', { name: 'second' })
+      act(() => setApiConnection(host, 'fake-a'))
+      fireEvent.click(dialog.getByRole('button', { name: 'Import' }))
+      await dialog.findByText('Failed to import configuration')
+      expect(post.mock.calls.slice(1)).toEqual([applyCall('first'), applyCall('second')])
+      expect(first).toBeChecked()
+      expect(first).toBeDisabled()
+      expect(second).not.toBeChecked()
+      expect(second).toBeEnabled()
+      expect(dialog.getByRole('button', { name: 'Import' })).toBeDisabled()
+      fireEvent.click(second)
+      fireEvent.click(dialog.getByRole('button', { name: 'Import' }))
+      await waitFor(() => expect(dialog.getAllByText('Configuration imported successfully')).toHaveLength(2))
+      expect(second).toBeChecked()
+      expect(post.mock.calls.slice(1)).toEqual([applyCall('first'), applyCall('second'), applyCall('second')])
+    })
+
+    it('keeps unconfirmed writes separate from conflicts and failures without replaying them', async () => {
+      const names = ['lost', 'empty', 'mismatch', 'multiple', 'preview', 'existing', 'invalid']
+      const post = vi.spyOn(api, 'post').mockResolvedValueOnce({ items: names.map(name => ({ name, status: 'add' })) })
+        .mockRejectedValueOnce(new Error('private-value'))
+        .mockResolvedValueOnce({ items: [] })
+        .mockResolvedValueOnce({ items: [{ name: 'other', status: 'failed' }] })
+        .mockResolvedValueOnce({ items: [{ name: 'multiple', status: 'failed' }, { name: 'extra', status: 'added' }] })
+        .mockResolvedValueOnce({ items: [{ name: 'preview', status: 'add' }] })
+        .mockResolvedValueOnce({ items: [{ name: 'existing', status: 'conflict' }] })
+        .mockResolvedValueOnce({ items: [{ name: 'invalid', status: 'invalid' }] })
+      await renderLoadedMcpSettings()
+      const dialog = openImport(names)
+      await dialog.findByRole('checkbox', { name: 'lost' })
+      fireEvent.click(dialog.getByRole('button', { name: 'Import' }))
+      await dialog.findByText('Invalid configuration')
+      expect(post.mock.calls.slice(1)).toEqual(names.map(applyCall))
+      expect(dialog.getByText('Name already exists. Existing configuration kept.')).toBeVisible()
+      expect(document.body.textContent).not.toContain('private-value')
+      for (const name of names.slice(0, 5)) {
+        const row = dialog.getByRole('checkbox', { name })
+        expect.soft(row).toHaveAccessibleDescription(/Sent without confirmation/)
+        expect.soft(row).toBeDisabled()
+      }
+      expect(dialog.getByRole('button', { name: 'Import' })).toBeDisabled()
+    })
+
+    it('does not reselect an unconfirmed write when returning to the same file and scope', async () => {
+      const post = vi.spyOn(api, 'post').mockResolvedValueOnce(preview)
+        .mockResolvedValueOnce({ items: [] })
+        .mockResolvedValueOnce(preview).mockResolvedValueOnce(preview)
+        .mockResolvedValue({ items: [{ name: 'second', status: 'added' }] })
+      await renderLoadedMcpSettings()
+      const dialog = openImport()
+      fireEvent.click(await dialog.findByRole('checkbox', { name: 'second' }))
+      fireEvent.click(dialog.getByRole('button', { name: 'Import' }))
+      await dialog.findByText(/Sent without confirmation/)
+      const scope = dialog.getByRole('combobox')
+      fireEvent.change(scope, { target: { value: 'user' } })
+      expect(await dialog.findByRole('checkbox', { name: 'first' })).toBeChecked()
+      fireEvent.change(scope, { target: { value: 'local' } })
+      const first = await dialog.findByRole('checkbox', { name: 'first' })
+      expect.soft(first).not.toBeChecked()
+      expect.soft(first).toBeDisabled()
+      expect(dialog.getByRole('checkbox', { name: 'second' })).toBeChecked()
+      await act(async () => { fireEvent.click(dialog.getByRole('button', { name: 'Import' })) })
+      expect(post.mock.calls.filter(([path]) => path.endsWith('/apply'))).toEqual([
+        applyCall('first'), applyCall('second'),
+      ])
+      post.mockResolvedValueOnce({ items: [preview.items[0]] })
+      const replacement = new File([JSON.stringify({ mcpServers: { first: { command: 'other' } } })], 'other.json')
+      fireEvent.change(dialog.getByLabelText('mcp.json'), { target: { files: [replacement] } })
+      expect(await dialog.findByRole('checkbox', { name: 'first' })).toBeChecked()
+      expect(post).toHaveBeenCalledTimes(6)
+    })
   })
 
   it('loads MCP servers for the active and recent projects on mount', async () => {

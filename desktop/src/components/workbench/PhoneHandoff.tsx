@@ -9,9 +9,10 @@ import { SelectField } from '@/components/ui/SelectField'
 import { useTranslation, type TranslationKey } from '@/i18n'
 import { getPhoneWorkspace, type PhoneWorkspace } from '@/lib/phoneWorkspace'
 import { useChatStore } from '@/stores/chatStore'
+import { useWorkspaceContentStore } from '@/stores/workspaceContentStore'
 import { isPhoneWorkspaceSession } from '../../../../src/shared/phoneWorkspace'
 import {
-  handoffRoute, isHandoffTarget, isHandoffTicket, maxHandoffLine, type HandoffTarget, type HandoffTicket,
+  handoffFileVersion, handoffLineCount, handoffRoute, isHandoffTarget, isHandoffTicket, type HandoffTarget, type HandoffTicket,
 } from '../../../../src/shared/workspaceHandoff'
 
 type Props = {
@@ -60,40 +61,56 @@ function HandoffSheet({ phone, sessionId, file, review = false, close }: Props &
   const t = useTranslation()
   const [messages] = useState(() => file || review ? [] : recentMessages(sessionId))
   const [messageId, setMessageId] = useState('')
+  const current = useWorkspaceContentStore(state => file && state.getFile(sessionId, file.path))
+  const [preview] = useState(current)
+  const [lineLimit] = useState(() => handoffLineCount(preview?.content ?? ''))
+  const [version, setVersion] = useState<string>()
   const [line, setLine] = useState(String(file?.line ?? 1))
   const [ticket, setTicket] = useState<HandoffTicket>()
   const [status, setStatus] = useState<TranslationKey>()
   const [sending, setSending] = useState(false)
   const request = useRef<AbortController | null>(null)
+  const consumed = useRef(false)
 
   useEffect(() => {
     const controller = new AbortController()
     request.current = controller
-    void api.post<unknown>(handoffRoute + '/prepare', { sessionId, review }, {
-      signal: controller.signal, timeout: 15_000,
-    }).then(result => {
+    void Promise.all([
+      api.post<unknown>(handoffRoute + '/prepare', { sessionId, review }, {
+        signal: controller.signal, timeout: 15_000,
+      }),
+      preview?.size !== undefined && typeof preview.content === 'string'
+        ? handoffFileVersion(preview.content, preview.size, preview.version) : undefined,
+    ]).then(([result, digest]) => {
       if (controller.signal.aborted) return
       if (!isHandoffTicket(result) || result.sessionId !== sessionId || !!result.snapshot !== review) {
         setStatus('workspace.handoff.unavailable')
         return
       }
+      setVersion(digest)
       setTicket(result)
     }).catch(error => {
       if (!controller.signal.aborted) setStatus(error instanceof ApiError && error.status === 409
         ? 'workspace.handoff.stale' : 'workspace.handoff.unavailable')
     })
     return () => controller.abort()
-  }, [sessionId, review])
+  }, [sessionId, review, preview])
 
-  const target: HandoffTarget = file ? { kind: 'file', path: file.path, line: Number(line) }
+  const target: HandoffTarget = file ? { kind: 'file', path: file.path, line: Number(line), ...(version !== undefined && { version }) }
     : review ? { kind: 'review', snapshot: ticket?.snapshot ?? '' }
     : messageId ? { kind: 'message', messageId } : { kind: 'session' }
-  const available = !!ticket && !status && isHandoffTarget(sessionId, target)
+  const stale = file && (current !== preview || preview?.watchPath !== file.path || !lineLimit)
+  const notice = status ?? (stale && !sending ? 'workspace.handoff.stale' : undefined)
+  const available = !!ticket && !notice && isHandoffTarget(sessionId, target) &&
+    (target.kind !== 'file' || target.line <= lineLimit)
 
   async function send() {
     const signal = request.current?.signal
-    if (!signal || signal.aborted || !available || sending || !ticket || phone !== getPhoneWorkspace()) return
-    if (ticket.expiresAt <= Date.now()) return setStatus('workspace.handoff.stale')
+    if (!signal || signal.aborted || !available || consumed.current || !ticket || phone !== getPhoneWorkspace()) return
+    if (ticket.expiresAt <= Date.now() || (file && preview !== useWorkspaceContentStore.getState().getFile(sessionId, file.path))) {
+      return setStatus('workspace.handoff.stale')
+    }
+    consumed.current = true
     setSending(true)
     try {
       const { hostId, id } = ticket
@@ -117,8 +134,8 @@ function HandoffSheet({ phone, sessionId, file, review = false, close }: Props &
     <MobileBottomSheet open title={title} ariaLabel={title} onClose={close} closeLabel={t('common.close')}
       panelClassName="[&>div:first-child_button]:min-h-11 [&>div:first-child_button]:min-w-11"
       contentClassName="flex flex-col gap-3 px-4 pb-4 text-sm text-[var(--color-text-primary)]">
-      {status ? (
-        <p role={status === 'workspace.handoff.sent' ? 'status' : 'alert'}>{t(status)}</p>
+      {notice ? (
+        <p role={notice === 'workspace.handoff.sent' ? 'status' : 'alert'}>{t(notice)}</p>
       ) : (
         <>
           <p className="text-[var(--color-text-secondary)]">{t('workspace.handoff.hint')}</p>
@@ -126,7 +143,7 @@ function HandoffSheet({ phone, sessionId, file, review = false, close }: Props &
             <>
               <p className="break-all">{file.path}</p>
               <Input label={t('workspace.handoff.line')} type="number" size="xl" inputMode="numeric" min={1}
-                max={maxHandoffLine} value={line} disabled={sending} onChange={event => setLine(event.currentTarget.value)} />
+                max={lineLimit} value={line} disabled={sending} onChange={event => setLine(event.currentTarget.value)} />
             </>
           ) : messages.length ? (
             <SelectField label={t('workspace.handoff.recent')} size="xl" value={messageId} onChange={setMessageId}

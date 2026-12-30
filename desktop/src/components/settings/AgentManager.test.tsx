@@ -1,6 +1,6 @@
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import '@testing-library/jest-dom'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const apiListMock = vi.hoisted(() => vi.fn())
 const apiCreateMock = vi.hoisted(() => vi.fn())
@@ -47,6 +47,8 @@ import { useAgentStore } from '../../stores/agentStore'
 import { useProviderStore } from '../../stores/providerStore'
 import { useSessionStore } from '../../stores/sessionStore'
 import { useSettingsStore } from '../../stores/settingsStore'
+import { useUIStore } from '../../stores/uiStore'
+import { t } from '../../i18n'
 import { AgentManager } from './AgentManager'
 import * as phone from '../../lib/phoneWorkspace'
 
@@ -241,6 +243,296 @@ describe('AgentManager', () => {
       mutationWarning: null,
       selectedAgent: null,
       selectedAgentReturnTab: 'agents',
+      mobileAgentEditing: undefined,
+      requestedCwd: undefined,
+      resolvedCwd: undefined,
+      isContextStale: false,
+    })
+  })
+
+  describe('phone agent editing', () => {
+    const cwd = '/workspace/project'
+    const editing = { cwd, user: true, project: true }
+    const projectAgent = makeAgent({
+      source: 'projectSettings',
+      baseDir: cwd + '/.claude/agents',
+      target: cwd + '/.claude/agents/nested/reviewer.md',
+    })
+
+    function connect(host: 'local' | 'lan' | 'remote' = 'local') {
+      const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+      if (host === 'local') workspace.projectRoot = '/workspace'
+      workspace.connected = true
+      workspace.remote = host === 'remote'
+      vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+      return workspace
+    }
+
+    function fillCreateForm() {
+      fireEvent.change(screen.getByLabelText(/^Name/), { target: { value: 'code_reviewer' } })
+      fireEvent.change(screen.getByLabelText(/^Description/), { target: { value: 'Review code' } })
+      fireEvent.change(screen.getByLabelText('System prompt'), { target: { value: 'Review carefully.' } })
+    }
+
+    afterEach(() => {
+      cleanup()
+      useUIStore.setState({ newSessionDraft: null, toasts: [] })
+      vi.restoreAllMocks()
+    })
+
+    it('keeps desktop actions unavailable while the native workspace is missing', () => {
+      vi.spyOn(phone, 'isPhoneWorkspaceMode').mockReturnValue(true)
+      vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(null)
+      render(<AgentManager />)
+      expect(screen.getByRole('alert')).toHaveTextContent('Failed to load agents')
+      expect(screen.queryByRole('button', { name: /create|edit|delete|adjust/i })).toBeNull()
+      expect(apiListMock).not.toHaveBeenCalled()
+    })
+
+    it('uses the restored native draft when opening settings before the composer mounts', async () => {
+      const workspace = connect()
+      workspace.newDraft = { input: '', attachments: [], workDir: cwd, team: false }
+      setProjectSession()
+      await renderManager({ ...EMPTY_RESPONSE, mobileAgentEditing: editing })
+      expect(apiListMock).toHaveBeenCalledExactlyOnceWith(cwd)
+      expect(screen.getByRole('button', { name: 'Create Agent' })).toBeVisible()
+    })
+
+    it.each([
+      ['local', '/workspace/project'],
+      ['lan', 'C:\\Users\\user\\long workspace\\project\\'],
+      ['remote', '/home/user/a long workspace/project'],
+    ] as const)('reveals the selectable %s working directory under a compact project name', async (host, path) => {
+      connect(host)
+      setProjectSession(path)
+      await renderManager(host === 'local' ? { ...EMPTY_RESPONSE, mobileAgentEditing: editing } : EMPTY_RESPONSE)
+      const directory = screen.getByText(path)
+      expect(directory).not.toBeVisible()
+      const summary = screen.getByText('project', { selector: 'summary' })
+      expect(summary).toHaveClass('min-h-11', 'truncate')
+      fireEvent.click(summary)
+      expect(directory).toBeVisible()
+      expect(directory).toHaveClass('select-text', '[overflow-wrap:anywhere]')
+      fireEvent.click(summary)
+      expect(directory).not.toBeVisible()
+      expect(apiListMock).toHaveBeenCalledExactlyOnceWith(path)
+      expect(recentProjectsMock).not.toHaveBeenCalled()
+      if (host === 'local') expect(screen.getByRole('button', { name: 'Create Agent' })).toBeVisible()
+
+      fireEvent.click(summary)
+      await act(async () => setProjectSession('/workspace/next'))
+      expect(directory).not.toBeInTheDocument()
+      expect(screen.getByText('next', { selector: 'summary' })).toBeVisible()
+      expect(screen.getByText('/workspace/next')).not.toBeVisible()
+    })
+
+    it.each(['lan', 'remote', 'wrong project', 'disabled'] as const)(
+      'keeps %s list and detail read-only even with editable files',
+      async (host) => {
+        connect(host === 'lan' || host === 'remote' ? host : 'local')
+        const agents = [projectAgent, makeBuiltInAgent()]
+        const mobileAgentEditing = host === 'wrong project' ? { ...editing, cwd: '/workspace/other' }
+          : host === 'disabled' ? { cwd, user: false, project: false } : editing
+        await renderManager({ activeAgents: agents, allAgents: agents, mobileAgentEditing })
+        expect(screen.queryByRole('button', { name: /create|edit|delete|adjust/i })).toBeNull()
+        fireEvent.click(screen.getByText('code_reviewer'))
+        expect(screen.queryByRole('button', { name: /edit|delete/i })).toBeNull()
+        if (host === 'remote') expect(screen.queryByText('Review carefully.')).toBeNull()
+      },
+    )
+
+    it('creates only in the granted draft project and selects the exact refreshed file without a reload', async () => {
+      connect()
+      setProjectSession()
+      useUIStore.setState({ newSessionDraft: { workDir: cwd, revision: 1, hasContent: true } })
+      const mobileAgentEditing = { ...editing, user: false }
+      const refreshed = { ...projectAgent, description: 'Refreshed project file' }
+      const other = { ...projectAgent, target: cwd + '/.claude/agents/other.md' }
+      apiListMock.mockResolvedValueOnce({ ...EMPTY_RESPONSE, mobileAgentEditing })
+        .mockResolvedValueOnce({ activeAgents: [other], allAgents: [other, refreshed], mobileAgentEditing })
+      apiCreateMock.mockResolvedValue({ agent: projectAgent })
+      render(<AgentManager />)
+      fireEvent.click(await screen.findByRole('button', { name: 'Create Agent' }))
+      expect(screen.queryByRole('button', { name: 'User' })).toBeNull()
+      expect(screen.getByRole('button', { name: 'Project' })).toHaveAttribute('aria-pressed', 'true')
+      expect(screen.getByText('Target project: ' + cwd)).toBeVisible()
+      expect(screen.queryByTitle(cwd)).toBeNull()
+      expect(recentProjectsMock).not.toHaveBeenCalled()
+      fillCreateForm()
+      fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+      expect(await screen.findByText('Refreshed project file')).toBeVisible()
+      expect(apiCreateMock).toHaveBeenCalledExactlyOnceWith({
+        scope: 'project', cwd, name: 'code_reviewer', description: 'Review code', systemPrompt: 'Review carefully.',
+      })
+      expect(apiListMock.mock.calls).toEqual([[cwd], [cwd]])
+      expect(apiReloadMock).not.toHaveBeenCalled()
+      expect(screen.queryByRole('button', { name: 'Delete' })).toBeNull()
+      expect(useUIStore.getState().toasts).toContainEqual(expect.objectContaining({
+        type: 'success', message: t('settings.agents.mobileSaved'),
+      }))
+    })
+
+    it('uses the default phone project for a saved path outside the project picker', async () => {
+      connect()
+      setProjectSession('/workspace/project/nested')
+      await renderManager({ ...EMPTY_RESPONSE, mobileAgentEditing: editing })
+      expect(apiListMock).toHaveBeenCalledExactlyOnceWith('/workspace')
+      expect(screen.queryByRole('button', { name: 'Create Agent' })).toBeNull()
+    })
+
+    it('creates a personal agent with a saved local provider and explicit empty tools', async () => {
+      connect()
+      useProviderStore.setState({ providers: SAVED_PROVIDERS.map(provider => ({ ...provider, hasApiKey: true })) })
+      const created = makeAgent({ tools: [], model: 'glm-5.3', provider: 'zhipu' })
+      apiListMock.mockResolvedValueOnce({ ...EMPTY_RESPONSE, mobileAgentEditing: editing })
+        .mockResolvedValueOnce({ activeAgents: [created], allAgents: [created], mobileAgentEditing: editing })
+      apiCreateMock.mockResolvedValue({ agent: created })
+      render(<AgentManager />)
+      fireEvent.click(await screen.findByRole('button', { name: 'Create Agent' }))
+      fillCreateForm()
+      chooseAgentModel(/glm-5\.3/)
+      chooseAgentSelect('Tools', 'No tools')
+      fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+      expect(await screen.findByText('Agent Profile')).toBeVisible()
+      expect(apiCreateMock).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        scope: 'user', cwd, model: 'glm-5.3', provider: 'zhipu', tools: [],
+      }))
+      expect(apiReloadMock).not.toHaveBeenCalled()
+    })
+
+    it('edits a nested target without changing hidden tools, numeric effort or a saved provider, and retries GET only', async () => {
+      connect()
+      const agent = {
+        ...projectAgent, effort: 4096, provider: 'former-provider', model: 'legacy-v2',
+        tools: ['Agent(worker, researcher)', 'Read', 'mcp__hidden__lookup'],
+      }
+      const initial = { activeAgents: [agent], allAgents: [agent], mobileAgentEditing: editing, availableTools: ['Read'] }
+      const updated = { ...agent, description: 'Updated' }
+      apiListMock.mockResolvedValueOnce(initial)
+        .mockRejectedValueOnce(new Error('GET interrupted'))
+        .mockResolvedValueOnce({ ...initial, allAgents: [{ ...agent, target: 'other.md' }, updated] })
+      apiUpdateMock.mockResolvedValue({ agent: updated })
+      render(<AgentManager />)
+      const edit = await screen.findByRole('button', { name: 'Edit code_reviewer' })
+      expect(edit).toHaveClass('h-11', 'w-11')
+      fireEvent.click(edit)
+      expect(screen.getByRole('button', { name: 'Project' })).toBeDisabled()
+      expect(screen.getByLabelText(/^Name/)).toBeDisabled()
+      expect(screen.getByRole('button', { name: 'Model' })).toHaveTextContent('legacy-v2')
+      expect(screen.getByRole('button', { name: 'Reasoning effort: 4096' })).toBeVisible()
+      fireEvent.change(screen.getByLabelText(/^Description/), { target: { value: 'Updated' } })
+      fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+      fireEvent.click(await screen.findByRole('button', { name: 'Retry' }))
+      await waitFor(() => expect(useAgentStore.getState().selectedAgent).toBe(updated))
+      expect(apiUpdateMock).toHaveBeenCalledExactlyOnceWith('code_reviewer', expect.objectContaining({
+        cwd, scope: 'project', target: agent.target, description: 'Updated', tools: agent.tools,
+        effort: 4096, model: 'legacy-v2', provider: 'former-provider',
+      }))
+      expect(apiListMock.mock.calls).toEqual([[cwd], [cwd], [cwd]])
+      expect(apiReloadMock).not.toHaveBeenCalled()
+    })
+
+    it('keeps a filtered provider pin and leaves unrecognized options untouched on a personal edit', async () => {
+      connect()
+      const agent = makeAgent({
+        provider: 'custom-provider', model: 'saved-only', effort: 'future-effort', color: 'future-color',
+        tools: ['FutureTool', 'Read'],
+      })
+      const response = {
+        activeAgents: [agent], allAgents: [agent], availableTools: ['Read', 'Grep'],
+        mobileAgentEditing: { ...editing, project: false },
+      }
+      apiUpdateMock.mockResolvedValue({ agent })
+      await renderManager(response)
+      fireEvent.click(screen.getByText('code_reviewer'))
+      fireEvent.click(screen.getByRole('button', { name: 'Edit' }))
+      expect(screen.queryByRole('button', { name: 'Project' })).toBeNull()
+      expect(screen.getByRole('button', { name: 'Model' })).toHaveTextContent('saved-only')
+      fireEvent.click(screen.getByRole('checkbox', { name: /^Grep/ }))
+      fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+      const [, payload] = apiUpdateMock.mock.calls[0]!
+      expect(payload).toMatchObject({
+        scope: 'user', cwd, target: agent.target, provider: 'custom-provider', model: 'saved-only',
+        tools: expect.arrayContaining(['Read', 'Grep', 'FutureTool']),
+      })
+      expect(payload).not.toHaveProperty('color')
+      expect(payload).not.toHaveProperty('effort')
+    })
+
+    it('keeps inherited tools, no tools and a deliberate reset distinct when editing', async () => {
+      connect()
+      const agent = makeAgent({ tools: [] })
+      apiUpdateMock.mockResolvedValue({ agent })
+      await renderManager({ activeAgents: [agent], allAgents: [agent], mobileAgentEditing: editing })
+      fireEvent.click(screen.getByRole('button', { name: 'Edit code_reviewer' }))
+      fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+      expect(apiUpdateMock.mock.calls[0]![1].tools).toEqual([])
+      fireEvent.click(screen.getByRole('button', { name: 'Edit' }))
+      chooseAgentSelect('Tools', 'All tools')
+      fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+      expect(apiUpdateMock.mock.calls[1]![1].tools).toBeNull()
+      expect(apiReloadMock).not.toHaveBeenCalled()
+    })
+
+    it('rechecks the current project before a click from the previous render can write', async () => {
+      connect()
+      await renderManager({ ...EMPTY_RESPONSE, mobileAgentEditing: editing })
+      fireEvent.click(screen.getByRole('button', { name: 'Create Agent' }))
+      fillCreateForm()
+      const save = screen.getByRole('button', { name: 'Save' })
+      await act(async () => {
+        setProjectSession('/workspace/next')
+        save.click()
+      })
+      expect(apiCreateMock).not.toHaveBeenCalled()
+      expect(screen.queryByRole('dialog')).toBeNull()
+    })
+
+    it('locks other scopes, missing targets and built-ins, and closes a stale editor on project change', async () => {
+      connect()
+      const agents = [
+        makeAgent(), makeBuiltInAgent(), { ...projectAgent, agentType: 'no-target', target: undefined },
+        { ...projectAgent, agentType: 'wrong-project', baseDir: '/workspace/other/.claude/agents' }, projectAgent,
+      ]
+      apiListMock.mockResolvedValueOnce({
+        activeAgents: agents, allAgents: agents, mobileAgentEditing: { ...editing, user: false },
+      }).mockResolvedValueOnce({ activeAgents: agents, allAgents: agents })
+      render(<AgentManager />)
+      await screen.findByText('Explore')
+      expect(screen.getAllByRole('button', { name: /^Edit / })).toHaveLength(1)
+      expect(screen.queryByRole('button', { name: /delete|adjust/i })).toBeNull()
+      fireEvent.click(screen.getByText('Explore'))
+      expect(screen.queryByRole('button', { name: /adjust/i })).toBeNull()
+      fireEvent.click(screen.getByRole('button', { name: /back to list/i }))
+      fireEvent.click(screen.getByRole('button', { name: 'Edit code_reviewer' }))
+      expect(screen.getByRole('dialog')).toBeVisible()
+      await act(async () => setProjectSession('/workspace/next'))
+      expect(apiListMock).toHaveBeenLastCalledWith('/workspace/next')
+      expect(screen.queryByRole('dialog')).toBeNull()
+      expect(screen.queryByRole('button', { name: /create|edit/i })).toBeNull()
+      expect(apiUpdateMock).not.toHaveBeenCalled()
+    })
+
+    it('does not rebind a late project save to the project opened while it was pending', async () => {
+      connect()
+      let finish!: (value: { agent: AgentDefinition }) => void
+      apiUpdateMock.mockReturnValue(new Promise(resolve => { finish = resolve }))
+      apiListMock.mockResolvedValueOnce({
+        activeAgents: [projectAgent], allAgents: [projectAgent], mobileAgentEditing: editing,
+      }).mockResolvedValue({ ...EMPTY_RESPONSE, mobileAgentEditing: { ...editing, cwd: '/workspace/next' } })
+      render(<AgentManager />)
+      fireEvent.click(await screen.findByRole('button', { name: 'Edit code_reviewer' }))
+      fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+      await act(async () => setProjectSession('/workspace/next'))
+      await act(async () => finish({ agent: projectAgent }))
+      fireEvent.click(screen.getByText('next', { selector: 'summary' }))
+      expect(screen.getByText('/workspace/next')).toBeVisible()
+      expect(screen.queryByText('code_reviewer')).toBeNull()
+      expect(useUIStore.getState().toasts).toHaveLength(0)
+      expect(apiReloadMock).not.toHaveBeenCalled()
     })
   })
 

@@ -58,6 +58,7 @@ type Props = {
 export function VoiceHistoryVocabularyDialog({ open, onClose, initialModel, defaultTarget }: Props) {
   const t = useTranslation()
   const addVocabulary = useVoiceVocabularyStore(state => state.add)
+  const loadVocabulary = useVoiceVocabularyStore(state => state.load)
 
   const [sources, setSources] = useState<VoiceHistorySource[] | null>(null)
   const [days, setDays] = useState(0)
@@ -70,6 +71,11 @@ export function VoiceHistoryVocabularyDialog({ open, onClose, initialModel, defa
   const [saveFailed, setSaveFailed] = useState(false)
   const runRef = useRef<AbortController | null>(null)
 
+  const cancelRun = () => {
+    runRef.current?.abort()
+    runRef.current = null
+  }
+
   // Every opening starts over: fresh counts, the current correction model.
   useEffect(() => {
     if (!open) return
@@ -77,6 +83,7 @@ export function VoiceHistoryVocabularyDialog({ open, onClose, initialModel, defa
     setStep({ kind: 'intro' })
     setModel(initialModel)
     setSources(null)
+    setChosenSources(new Set())
     setSourcesFailed(false)
     setSaveFailed(false)
     voiceApi.historySources().then(
@@ -88,19 +95,20 @@ export function VoiceHistoryVocabularyDialog({ open, onClose, initialModel, defa
       },
       () => { if (!cancelled) setSourcesFailed(true) },
     )
-    return () => { cancelled = true }
+    return () => {
+      cancelled = true
+      cancelRun()
+    }
     // The initial model is read once per opening, not tracked while open.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open])
-
-  useEffect(() => () => runRef.current?.abort(), [])
 
   const modelName = model.modelId ?? defaultTarget?.modelId ?? null
 
   const start = async () => {
     const chosen = [...chosenSources]
     if (chosen.length === 0) return
-    runRef.current?.abort()
+    cancelRun()
     const controller = new AbortController()
     runRef.current = controller
     setStep({ kind: 'running' })
@@ -113,7 +121,7 @@ export function VoiceHistoryVocabularyDialog({ open, onClose, initialModel, defa
       setStep({ kind: 'results', result })
       // The server noted when this analysis ran; the settings footer shows that
       // date even if the user closes the results without adding anything.
-      void useVoiceVocabularyStore.getState().load({ force: true })
+      void loadVocabulary({ force: true })
     } catch (error) {
       if (runRef.current !== controller || controller.signal.aborted) return
       const code = error instanceof ApiError ? (error.body as { error?: unknown } | null)?.error : undefined
@@ -124,15 +132,13 @@ export function VoiceHistoryVocabularyDialog({ open, onClose, initialModel, defa
   }
 
   const stopRun = () => {
-    runRef.current?.abort()
-    runRef.current = null
+    cancelRun()
     setStep({ kind: 'intro' })
   }
 
   const close = () => {
     if (saving) return
-    runRef.current?.abort()
-    runRef.current = null
+    cancelRun()
     onClose()
   }
 
@@ -316,11 +322,12 @@ export function VoiceHistoryVocabularyDialog({ open, onClose, initialModel, defa
                 <Button
                   variant="link"
                   size="sm"
+                  disabled={saving}
                   onClick={() => setChecked(new Set(selectable.map(term => vocabularyKey(term.term))))}
                 >
                   {t('voice.settings.vocabulary.history.selectAll')}
                 </Button>
-                <Button variant="link" size="sm" onClick={() => setChecked(new Set())}>
+                <Button variant="link" size="sm" disabled={saving} onClick={() => setChecked(new Set())}>
                   {t('voice.settings.vocabulary.history.selectNone')}
                 </Button>
               </div>
@@ -345,7 +352,7 @@ export function VoiceHistoryVocabularyDialog({ open, onClose, initialModel, defa
                             </span>
                           </span>
                         }
-                        disabled={term.inVocabulary}
+                        disabled={saving || term.inVocabulary}
                         checked={term.inVocabulary || checked.has(vocabularyKey(term.term))}
                         onChange={(event) => toggle(term.term, event.target.checked)}
                       />

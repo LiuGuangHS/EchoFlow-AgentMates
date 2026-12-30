@@ -24,7 +24,7 @@ import {
   getHeightsForSession,
   type VirtualRenderItemMetric,
 } from './virtualHeightCache'
-import { setComposerText, stubRangeGeometry } from './composerTestUtils'
+import { getComposerText, setComposerText, stubRangeGeometry } from './composerTestUtils'
 import { ChatInput } from './ChatInput'
 import { relativizeWorkspacePath } from './CurrentTurnChangeCard'
 import { sessionsApi } from '../../api/sessions'
@@ -55,6 +55,7 @@ import { useTrajectoryViewStore } from '../../stores/trajectoryViewStore'
 import { useUIStore } from '../../stores/uiStore'
 import { useTeamStore } from '../../stores/teamStore'
 import { useTeamPlanStore } from '../../stores/teamPlanStore'
+import { useWorkflowStore } from '../../stores/workflowStore'
 import type { TeamPlanRecord } from '../../../../src/shared/teamPlan'
 import type { ExpertiseSelection } from '../../../../src/shared/expertise'
 import { formatExactMessageTimestamp, formatMessageHoverTime } from '../../lib/formatMessageTimestamp'
@@ -12011,6 +12012,196 @@ describe('MessageList edit and resend', () => {
 
   const fileChange = { available: true, filesChanged: ['src/edit.ts'], insertions: 1, deletions: 1 }
 
+  it('rewind ownership: retires an edit preview across a new draft and return to the retained panel', async () => {
+    const { reloadHistory, sendMessage } = setup(oneTurn, [checkpoint('user-1', 0, 1)])
+    let finish!: (value: RewindResult) => void
+    const rewind = vi.spyOn(sessionsApi, 'rewind').mockResolvedValue(rewindResult())
+      .mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    render(<MessageList sessionId={ACTIVE_TAB} />)
+    typeAndSend(await openEditorFor('Build a page'), 'Keep this edit')
+    expect(rewind).toHaveBeenCalledExactlyOnceWith(ACTIVE_TAB, firstPreview)
+
+    // Cmd/Ctrl+N hides ActiveSession without changing its explicit sessionId.
+    act(() => useTabStore.setState({ activeTabId: null }))
+    act(() => useTabStore.setState({ activeTabId: ACTIVE_TAB }))
+    await act(async () => finish(rewindResult()))
+    expect(rewind).toHaveBeenCalledOnce()
+    expect(reloadHistory).not.toHaveBeenCalled()
+    expect(sendMessage).not.toHaveBeenCalled()
+    expect(screen.getByRole('textbox', { name: 'Edited message' })).toHaveTextContent('Keep this edit')
+    expect(screen.getByRole('button', { name: 'Send' })).toBeEnabled()
+  })
+
+  it('rewind ownership: a targeted Stop receipt cannot commit an undo behind a new draft', async () => {
+    const send = vi.spyOn(wsManager, 'send').mockImplementation(() => {})
+    const { reloadHistory } = setup(oneTurn, [checkpoint('user-1', 0, 1)])
+    useChatStore.setState({ stopGeneration: useChatStore.getInitialState().stopGeneration })
+    const rewind = vi.spyOn(sessionsApi, 'rewind').mockResolvedValue(rewindResult())
+    render(<MessageList sessionId={ACTIVE_TAB} />)
+    const undo = await screen.findByRole('button', { name: 'Roll back conversation' })
+    const store = useChatStore.getState()
+    act(() => store.handleServerMessage(ACTIVE_TAB, { type: 'status', state: 'thinking', stopTurnId: 'A' }))
+    fireEvent.click(undo)
+    fireEvent.click(await conversationUndoButton())
+    expect(send).toHaveBeenCalledExactlyOnceWith(ACTIVE_TAB, {
+      type: 'stop_generation', target: { sessionId: ACTIVE_TAB, turnId: 'A', forRewind: true },
+    })
+    act(() => useTabStore.setState({ activeTabId: null }))
+    await act(async () => store.handleServerMessage(ACTIVE_TAB, { type: 'stop_accepted' }))
+    expect(rewind).toHaveBeenCalledExactlyOnceWith(ACTIVE_TAB, firstPreview)
+    expect(reloadHistory).not.toHaveBeenCalled()
+    expect(screen.queryByRole('dialog')).toBeNull()
+  })
+
+  it('rewind ownership: an edit preview and the rollback button cannot start competing rewinds', async () => {
+    const { sendMessage } = setup(oneTurn, [checkpoint('user-1', 0, 1)])
+    let finish!: (value: RewindResult) => void
+    const rewind = vi.spyOn(sessionsApi, 'rewind').mockResolvedValue(rewindResult())
+      .mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    render(<MessageList sessionId={ACTIVE_TAB} />)
+    typeAndSend(await openEditorFor('Build a page'), 'Use the edit')
+    expect(rewind).toHaveBeenCalledExactlyOnceWith(ACTIVE_TAB, firstPreview)
+    const undo = screen.queryByRole('button', { name: 'Roll back conversation' })
+    if (undo) fireEvent.click(undo)
+    await act(async () => finish(rewindResult()))
+    expect(rewind).toHaveBeenCalledTimes(2)
+    expect(rewind).toHaveBeenLastCalledWith(ACTIVE_TAB, { ...firstSelector, mode: 'conversation' })
+    expect(sendMessage).toHaveBeenCalledOnce()
+    expect(screen.queryByRole('dialog')).toBeNull()
+  })
+
+  it('rewind ownership: blocks an inline submit in the same event as opening Undo', async () => {
+    const { sendMessage, reloadHistory } = setup(oneTurn, [checkpoint('user-1', 0, 1)])
+    const rewind = vi.spyOn(sessionsApi, 'rewind').mockResolvedValue(rewindResult())
+    render(<MessageList sessionId={ACTIVE_TAB} />)
+    await openEditorFor('Build a page')
+    setComposerText('My unsent edit')
+    const submit = screen.getByRole('button', { name: 'Send' })
+    const undo = screen.getByRole('button', { name: 'Roll back conversation' })
+    await act(async () => {
+      undo.click()
+      submit.click()
+    })
+    await conversationUndoButton()
+    expect(rewind).toHaveBeenCalledExactlyOnceWith(ACTIVE_TAB, firstPreview)
+    expect(sendMessage).not.toHaveBeenCalled()
+    expect(reloadHistory).not.toHaveBeenCalled()
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Cancel' }))
+    expect(getComposerText()).toBe('My unsent edit')
+    expect(screen.getByRole('button', { name: 'Send' })).toBeEnabled()
+  })
+
+  it('rewind ownership: a trajectory round trip retires a retained file preview before it resolves', async () => {
+    const { reloadHistory, sendMessage } = setup(oneTurn, [checkpoint('user-1', 0, 1, { code: fileChange })])
+    const trajectory = useTrajectoryViewStore.getState()
+    onTestFinished(() => useTrajectoryViewStore.setState(trajectory, true))
+    trajectory.setMode(ACTIVE_TAB, 'chat')
+    let finish!: (value: RewindResult) => void
+    const rewind = vi.spyOn(sessionsApi, 'rewind').mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    render(<MessageList sessionId={ACTIVE_TAB} />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Undo current turn changes' }))
+    const signal = rewind.mock.calls[0]![2]
+    act(() => {
+      trajectory.setMode(ACTIVE_TAB, 'trajectory')
+      trajectory.setMode(ACTIVE_TAB, 'chat')
+    })
+    await act(async () => finish(rewindResult({ code: fileChange, restoreRevision: 'old-files' })))
+    expect(signal?.aborted).toBe(true)
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(rewind).toHaveBeenCalledOnce()
+    expect(reloadHistory).not.toHaveBeenCalled()
+    expect(sendMessage).not.toHaveBeenCalled()
+  })
+
+  it('rewind ownership: a committed Undo restores only the source draft after leaving during refresh', async () => {
+    const { sendMessage, reloadHistory } = setup(oneTurn, [checkpoint('user-1', 0, 1)])
+    let finish!: () => void
+    reloadHistory.mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve }))
+    const rewind = vi.spyOn(sessionsApi, 'rewind').mockResolvedValue(rewindResult())
+    render(<MessageList sessionId={ACTIVE_TAB} />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Roll back conversation' }))
+    const confirm = await conversationUndoButton()
+    act(() => {
+      confirm.click()
+      confirm.click()
+    })
+    await waitFor(() => expect(reloadHistory).toHaveBeenCalledOnce())
+    act(() => {
+      useChatStore.getState().setComposerDraft(ACTIVE_TAB, { input: 'Keep this draft', attachments: [] })
+      useTabStore.setState({ activeTabId: null })
+    })
+    await act(async () => finish())
+    expect(rewind).toHaveBeenCalledTimes(2)
+    expect(sendMessage).not.toHaveBeenCalled()
+    expect(useChatStore.getState().getSession(ACTIVE_TAB)).toMatchObject({
+      composerDraft: { input: 'Keep this draft' },
+      queuedUserMessages: [{ content: 'Build a page', paused: true, recoveredFromRewind: true }],
+    })
+    expect(useUIStore.getState().toasts).toEqual([])
+    expect(screen.queryByRole('dialog')).toBeNull()
+  })
+
+  it.each(['removed', 'retained'])('rewind ownership: checks whether a disconnected Undo left the prompt %s before recovery', async outcome => {
+    const { sendMessage } = setup(oneTurn, [checkpoint('user-1', 0, 1)])
+    const { reloadHistory, queueComposerPrefill } = useChatStore.getInitialState()
+    useChatStore.setState({ reloadHistory, queueComposerPrefill })
+    const history = vi.spyOn(sessionsApi, 'getFullHistory').mockResolvedValue({
+      messages: outcome === 'removed' ? [] : [
+        { type: 'user', id: 'user-1', content: 'Build a page', timestamp: '2026-01-01T00:00:00Z' },
+      ],
+    })
+    const rewind = vi.spyOn(sessionsApi, 'rewind')
+      .mockResolvedValueOnce(rewindResult())
+      .mockRejectedValue(new TypeError('Failed to fetch'))
+    // ActiveSession unmounts the list as soon as the first prompt disappears.
+    function SessionHistory() {
+      const empty = useChatStore(state => state.sessions[ACTIVE_TAB]?.messages.length === 0)
+      return empty ? null : <MessageList sessionId={ACTIVE_TAB} />
+    }
+    render(<SessionHistory />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Roll back conversation' }))
+    fireEvent.click(await conversationUndoButton())
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    expect(rewind).toHaveBeenCalledTimes(2)
+    expect(rewind).toHaveBeenNthCalledWith(1, ACTIVE_TAB, firstPreview)
+    expect(rewind).toHaveBeenLastCalledWith(ACTIVE_TAB, { ...firstSelector, mode: 'conversation' })
+    expect(history).toHaveBeenCalledOnce()
+    expect(sendMessage).not.toHaveBeenCalled()
+    const session = useChatStore.getState().getSession(ACTIVE_TAB)
+    if (outcome === 'retained') {
+      expect(session.messages).toEqual(oneTurn)
+      expect(session.composerPrefill).toBeFalsy()
+      expect(session.queuedUserMessages ?? []).toEqual([])
+      return
+    }
+    expect(session.messages).toEqual([])
+    expect(screen.queryByTestId('message-list')).toBeNull()
+    expect(session.composerPrefill?.text).toBe('Build a page')
+    expect(useUIStore.getState().toasts).toMatchObject([{
+      type: 'warning', message: 'The conversation changed. Your draft is still here. Review the latest messages before resending.',
+    }])
+  })
+
+  it('rewind ownership: rechecks a removed worktree before applying a reviewed file rollback', async () => {
+    const { reloadHistory, stopGeneration } = setup(oneTurn, [checkpoint('user-1', 0, 1, { code: fileChange })])
+    const rewind = vi.spyOn(sessionsApi, 'rewind').mockResolvedValue(rewindResult({
+      code: fileChange, restoreRevision: 'reviewed-files',
+    }))
+    render(<MessageList sessionId={ACTIVE_TAB} />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Undo current turn changes' }))
+    const confirm = await within(screen.getByRole('dialog')).findByRole('button', { name: 'Undo current turn' })
+    await act(async () => {
+      useSessionStore.setState({ sessions: [{
+        id: ACTIVE_TAB, title: 'Test', projectPath: '/repo', projectRoot: '/repo', workDir: '/repo/.claude/worktrees/old',
+        workDirExists: false, workspaceState: 'worktree_removed', createdAt: '2026-01-01', modifiedAt: '2026-01-01', messageCount: 2,
+      }] })
+      confirm.click()
+    })
+    expect(rewind).toHaveBeenCalledOnce()
+    expect(stopGeneration).not.toHaveBeenCalled()
+    expect(reloadHistory).not.toHaveBeenCalled()
+  })
+
   it.each(['cancel', 'switch', 'unmount'])('invalidates a pending file undo on %s', async action => {
     const { reloadHistory, sendMessage, stopGeneration } = setup(oneTurn, [checkpoint('user-1', 0, 1, { code: fileChange })])
     useChatStore.setState(state => ({ sessions: { ...state.sessions, branch: makeSessionState({ messages: oneTurn }) } }))
@@ -12243,6 +12434,162 @@ describe('MessageList edit and resend', () => {
     expect(composer.getByTestId('pending-user-message')).toHaveTextContent('Build a page')
     expect(useChatStore.getState().sessions[ACTIVE_TAB]?.queuedUserMessages).toMatchObject([{ paused: true }])
     expect(sendMessage).not.toHaveBeenCalled()
+  })
+
+  describe('recovered rewind draft', () => {
+    function recordPrompts() {
+      vi.spyOn(globalThis, 'fetch').mockRejectedValue(new TypeError('offline'))
+      vi.spyOn(sessionsApi, 'appendPrompt').mockResolvedValue({ ok: true })
+      vi.spyOn(wsManager, 'isSynchronized').mockReturnValue(true)
+      vi.spyOn(wsManager, 'createClientMessageId').mockReturnValue('queued-1')
+      const wire = vi.spyOn(wsManager, 'send').mockImplementation(() => {})
+      return () => wire.mock.calls.filter(([, frame]) => frame.type === 'user_message')
+    }
+
+    async function rollBackFirstPrompt(team = false) {
+      const original = {
+        content: team ? withAgentTeamRequest('Review notes') : 'Review notes',
+        attachments: [{ type: 'file' as const, name: 'notes.pdf', path: '/repo/notes.pdf' }],
+        sessionReferences: [{ sessionId: 'source' }],
+      }
+      const frames = recordPrompts()
+      setup([{
+        id: 'user-1', type: 'user_text', transcriptMessageId: 'user-1', timestamp: 1,
+        content: 'Review notes', modelContent: '@"/repo/notes.pdf" ' + original.content,
+        attachments: original.attachments, sessionReferences: original.sessionReferences,
+      }, oneTurn[1]!], [checkpoint('user-1', 0, 1)])
+      const { sendMessage, reloadHistory, queueComposerPrefill } = useChatStore.getInitialState()
+      useChatStore.setState({ sendMessage, reloadHistory, queueComposerPrefill })
+      vi.spyOn(sessionsApi, 'getFullHistory').mockResolvedValue({ messages: [] })
+      const rewind = vi.spyOn(sessionsApi, 'rewind').mockResolvedValue(rewindResult())
+      const panel = (empty: boolean) => (
+        <>{!empty && <MessageList />}<ChatInput variant={empty ? 'hero' : 'default'} /></>
+      )
+      const view = render(panel(false))
+      setComposerText('Independent draft')
+      fireEvent.click(await screen.findByRole('button', { name: 'Roll back conversation' }))
+      fireEvent.click(await conversationUndoButton())
+      await screen.findByTestId('pending-user-message')
+      expect(rewind).toHaveBeenCalledTimes(2)
+      expect(useChatStore.getState().getSession(ACTIVE_TAB)).toMatchObject({
+        messages: [], queuedUserMessages: [{ ...original, paused: true }],
+      })
+      await act(async () => view.rerender(panel(true)))
+      expect(getComposerText()).toBe('Independent draft')
+      const row = screen.getByTestId('pending-user-message')
+      expect(row).toHaveTextContent('notes.pdf')
+      expect(frames()).toEqual([])
+      return { frames, original, row: within(row) }
+    }
+
+    it('keeps the independent composer when the recovered row is used during a later turn', async () => {
+      const { frames, original, row } = await rollBackFirstPrompt()
+      const store = useChatStore.getState()
+      await act(async () => {
+        store.handleServerMessage(ACTIVE_TAB, { type: 'user_message_replay', content: 'Other window', messageUuid: 'turn-2' })
+        store.handleServerMessage(ACTIVE_TAB, { type: 'content_start', blockType: 'text' })
+      })
+      const action = row.getByRole<HTMLButtonElement>('button', { name: /^(Send|Guide now|Guide with current draft)$/ })
+      // A busy session may defer the explicit send until the current turn ends.
+      if (action.disabled) {
+        await act(async () => store.handleServerMessage(ACTIVE_TAB, { type: 'message_complete', usage: { input_tokens: 1, output_tokens: 1 } }))
+        expect(frames()).toEqual([])
+        await act(async () => row.getByRole('button', { name: 'Send' }).click())
+      } else {
+        await act(async () => action.click())
+      }
+      expect(frames()).toMatchObject([[ACTIVE_TAB, { type: 'user_message', ...original }]])
+      expect(getComposerText()).toBe('Independent draft')
+      expect(screen.queryByTestId('pending-user-message')).toBeNull()
+    })
+
+    it('holds the full team prompt while teams are disabled and sends it once after re-enabling', async () => {
+      const { agentTeamsEnabled } = useSettingsStore.getState()
+      onTestFinished(() => useSettingsStore.setState({ agentTeamsEnabled }))
+      useSettingsStore.setState({ agentTeamsEnabled: true })
+      const { frames, original, row } = await rollBackFirstPrompt(true)
+      act(() => useSettingsStore.setState({ agentTeamsEnabled: false }))
+      fireEvent.click(row.getByRole('button', { name: 'Send' }))
+      expect(frames()).toEqual([])
+      expect(useChatStore.getState().getSession(ACTIVE_TAB).queuedUserMessages).toMatchObject([
+        { ...original, paused: true, recoveredFromRewind: true },
+      ])
+      act(() => useSettingsStore.setState({ agentTeamsEnabled: true }))
+      await act(async () => row.getByRole('button', { name: 'Send' }).click())
+      expect(frames()).toMatchObject([[ACTIVE_TAB, { type: 'user_message', ...original }]])
+      expect(getComposerText()).toBe('Independent draft')
+      expect(screen.queryByTestId('pending-user-message')).toBeNull()
+    })
+
+    it('still guides with the current draft for an ordinary paused row', async () => {
+      const frames = recordPrompts()
+      setup(oneTurn, [], { chatState: 'streaming' })
+      useChatStore.getState().queueUserMessage(ACTIVE_TAB, { paused: true, content: 'Earlier', displayContent: 'Earlier' })
+      await act(async () => { render(<ChatInput compact />) })
+      setComposerText('New instruction')
+      fireEvent.click(screen.getByRole('button', { name: 'Guide with current draft' }))
+      expect(frames()).toMatchObject([[ACTIVE_TAB, { type: 'user_message', content: 'New instruction' }]])
+      expect(screen.queryByTestId('pending-user-message')).toBeNull()
+      expect(getComposerText()).toBe('')
+    })
+  })
+
+  it('rewind ownership: after leaving during refresh, recovers the first edit beside the saved draft in the empty composer', async () => {
+    vi.spyOn(globalThis, 'fetch').mockRejectedValue(new TypeError('offline'))
+    const file = { type: 'file', name: 'notes.pdf', path: '/repo/notes.pdf' } as const
+    const { sendMessage } = setup([
+      { id: 'user-1', type: 'user_text', content: 'Read notes', transcriptMessageId: 'user-1', attachments: [file], timestamp: 1 },
+      oneTurn[1]!,
+    ], [checkpoint('user-1', 0, 1)])
+    useChatStore.setState({ reloadHistory: useChatStore.getInitialState().reloadHistory })
+    const rewind = vi.spyOn(sessionsApi, 'rewind').mockResolvedValue(rewindResult())
+    let finish!: (value: Awaited<ReturnType<typeof sessionsApi.getFullHistory>>) => void
+    const history = vi.spyOn(sessionsApi, 'getFullHistory').mockReturnValue(new Promise(resolve => { finish = resolve }))
+    const view = render(<MessageList sessionId={ACTIVE_TAB} />)
+    typeAndSend(await openEditorFor('Read notes'), 'Summarize notes')
+    await waitFor(() => expect(history).toHaveBeenCalledOnce())
+    act(() => {
+      useChatStore.getState().setComposerDraft(ACTIVE_TAB, { input: 'A newer question', attachments: [] })
+      useTabStore.setState({ activeTabId: null })
+    })
+    await act(async () => finish({ messages: [] }))
+    expect(useChatStore.getState().sessions[ACTIVE_TAB]!.messages).toEqual([])
+    expect(sendMessage).not.toHaveBeenCalled()
+
+    // The empty session drops MessageList. Recovery must survive in ChatInput alone.
+    await act(async () => view.rerender(<ChatInput sessionId={ACTIVE_TAB} variant="hero" visible={false} />))
+    act(() => useTabStore.setState({ activeTabId: ACTIVE_TAB }))
+    await act(async () => view.rerender(<ChatInput sessionId={ACTIVE_TAB} variant="hero" />))
+    expect(screen.getByRole('textbox')).toHaveTextContent('A newer question')
+    const recovered = screen.getByTestId('pending-user-message')
+    expect(recovered).toHaveTextContent('Summarize notes')
+    expect(recovered).toHaveTextContent('notes.pdf')
+    expect(useChatStore.getState().sessions[ACTIVE_TAB]!.queuedUserMessages).toMatchObject([{ paused: true }])
+    expect(rewind).toHaveBeenCalledTimes(2)
+    expect(sendMessage).not.toHaveBeenCalled()
+  })
+
+  it('rewind ownership: withholds a resend if the retained prompt has the same text but a different transcript id', async () => {
+    const latest = checkpoint('user-2', 1, 2)
+    const { sendMessage } = setup([
+      ...oneTurn,
+      { id: 'user-2', type: 'user_text', content: 'Add a title', transcriptMessageId: 'user-2', timestamp: 3 },
+      { id: 'assistant-2', type: 'assistant_text', content: 'Added', timestamp: 4 },
+    ], [checkpoint('user-1', 0, 2), latest])
+    const { reloadHistory, queueComposerPrefill } = useChatStore.getInitialState()
+    useChatStore.setState({ reloadHistory, queueComposerPrefill })
+    const rewind = vi.spyOn(sessionsApi, 'rewind').mockResolvedValue(rewindResult({ target: latest.target }))
+    vi.spyOn(sessionsApi, 'getFullHistory').mockResolvedValue({ messages: [
+      { type: 'user', id: 'different-user', content: 'Build a page', timestamp: '2026-01-01T00:00:00Z' },
+    ] })
+    render(<MessageList sessionId={ACTIVE_TAB} />)
+    typeAndSend(await openEditorFor('Add a title'), 'Use a short title')
+    await waitFor(() => expect(useChatStore.getState().sessions[ACTIVE_TAB]!.messages[0]).toMatchObject({
+      transcriptMessageId: 'different-user',
+    }))
+    expect(rewind).toHaveBeenCalledTimes(2)
+    expect(sendMessage).not.toHaveBeenCalled()
+    expect(useChatStore.getState().sessions[ACTIVE_TAB]!.composerPrefill?.text).toBe('Use a short title')
   })
 
   it('removes the original session identity when the edited prompt replaces its pill with literal text', async () => {
@@ -12557,6 +12904,106 @@ describe('MessageList edit and resend', () => {
     } }))
     expect(await screen.findByRole('button', { name: 'Edit and resend' })).toBeEnabled()
     expect(sendMessage).not.toHaveBeenCalled()
+  })
+
+  it('rewind ownership: keeps a queued CLI prompt with an assigned turn id while replay is outstanding', async () => {
+    const content = 'Already handed off'
+    const { sendMessage } = setup([
+      { id: 'queued-1', type: 'user_text', content, awaitingReplay: true, timestamp: 1 },
+    ], [], {
+      pendingQueuedMessageId: 'queued-1',
+      pendingCliInputs: [{ id: 'queued-1', content, displayContent: content, createdAt: 1 }],
+    })
+    const store = useChatStore.getState()
+    store.handleServerMessage(ACTIVE_TAB, { type: 'status', state: 'thinking', clientMessageId: 'queued-1', stopTurnId: 'turn-1' })
+    store.handleServerMessage(ACTIVE_TAB, { type: 'status', state: 'idle' })
+    expect(store.getSession(ACTIVE_TAB).pendingCliInputs).toMatchObject([{ id: 'queued-1', messageUuid: 'turn-1' }])
+    const rewind = vi.spyOn(sessionsApi, 'rewind').mockResolvedValue(rewindResult())
+    render(<MessageList sessionId={ACTIVE_TAB} />)
+    const bubble = (await screen.findByText(content)).closest('[data-message-shell="user"]') as HTMLElement
+    const edit = within(bubble).queryByRole<HTMLButtonElement>('button', { name: 'Edit and resend' })
+    if (edit && !edit.disabled) typeAndSend(await openEditorFor(content), 'Another attempt')
+    expect(rewind).not.toHaveBeenCalled()
+    expect(sendMessage).not.toHaveBeenCalled()
+    expect(store.getSession(ACTIVE_TAB).messages).toMatchObject([{ id: 'queued-1', awaitingReplay: true }])
+  })
+
+  function sendCliPrompt() {
+    setup([], [])
+    vi.spyOn(globalThis, 'fetch').mockRejectedValue(new TypeError('offline'))
+    const { sendMessage, stopGeneration } = useChatStore.getInitialState()
+    useChatStore.setState({ sendMessage, stopGeneration })
+    const transport = vi.spyOn(wsManager, 'send').mockImplementation(() => {})
+    vi.spyOn(wsManager, 'createClientMessageId').mockReturnValueOnce('client-1').mockReturnValue('client-2')
+    const store = useChatStore.getState()
+    const sent = () => transport.mock.calls.filter(([, frame]) => frame.type === 'user_message')
+    store.sendMessage(ACTIVE_TAB, 'Build a page')
+    expect(sent()).toMatchObject([[ACTIVE_TAB, { clientMessageId: 'client-1', content: 'Build a page' }]])
+
+    function consumeAndStop() {
+      store.handleServerMessage(ACTIVE_TAB, {
+        type: 'status', state: 'thinking', clientMessageId: 'client-1', stopTurnId: 'user-1',
+      })
+      store.handleServerMessage(ACTIVE_TAB, { type: 'input_turn_start', messageUuids: ['user-1'] })
+      expect(store.stopGeneration(ACTIVE_TAB, { turnId: 'user-1' })).toBe(true)
+      store.handleServerMessage(ACTIVE_TAB, { type: 'stop_accepted' })
+      expect(store.getSession(ACTIVE_TAB).chatState).toBe('idle')
+    }
+    return { store, sent, consumeAndStop }
+  }
+
+  it('CLI replay ownership: waits through a failed history refresh and previews the confirmed turn before resending', async () => {
+    vi.spyOn(useWorkflowStore.getState(), 'hydrateSession').mockResolvedValue(undefined)
+    vi.spyOn(sessionsApi, 'getFullHistory')
+      .mockRejectedValueOnce(new ApiError(503, { error: 'History unavailable' }))
+      .mockResolvedValue({ messages: [
+        { type: 'user', id: 'user-1', content: 'Build a page', timestamp: '2026-01-01T00:00:00Z' },
+      ] })
+    const rewind = vi.spyOn(sessionsApi, 'rewind').mockResolvedValue(rewindResult({ restoreAvailable: false }))
+    const { store, sent, consumeAndStop } = sendCliPrompt()
+    consumeAndStop()
+    store.handleServerMessage(ACTIVE_TAB, { type: 'message_complete', usage: { input_tokens: 0, output_tokens: 0 } })
+    await waitFor(() => expect(store.getSession(ACTIVE_TAB).historyStatus).toBe('error'))
+    render(<MessageList />)
+    const bubble = (await screen.findByText('Build a page')).closest('[data-message-shell="user"]') as HTMLElement
+    const edit = within(bubble).queryByRole<HTMLButtonElement>('button', { name: 'Edit and resend' })
+    if (edit && !edit.disabled) typeAndSend(await openEditorFor('Build a page'), 'Premature retry')
+    expect(sent()).toHaveLength(1)
+    expect(rewind).not.toHaveBeenCalled()
+    if (edit) expect(edit).toBeDisabled()
+    expect(store.getSession(ACTIVE_TAB).messages).toMatchObject([{ id: 'client-1', awaitingReplay: true }])
+
+    await act(async () => { await store.loadHistory(ACTIVE_TAB) })
+    expect(store.getSession(ACTIVE_TAB).messages).toMatchObject([{ transcriptMessageId: 'user-1' }])
+    typeAndSend(await openEditorFor('Build a page'), 'Build two pages')
+    await screen.findByRole('dialog', { name: 'Edit and resend?' })
+    expect(rewind).toHaveBeenCalledExactlyOnceWith(ACTIVE_TAB, {
+      targetUserMessageId: 'user-1', userMessageIndex: 0, expectedContent: 'Build a page',
+      expectedLastUserMessageId: 'user-1', dryRun: true,
+    })
+    expect(sent()).toHaveLength(1)
+  })
+
+  it('CLI replay ownership: rechecks a previously opened editor when the CLI consumes the prompt before submit', async () => {
+    const { store, sent, consumeAndStop } = sendCliPrompt()
+    // An idle snapshot can arrive before the thinking frame assigns the SDK id.
+    store.handleServerMessage(ACTIVE_TAB, {
+      type: 'permission_requests_snapshot', turnActive: false, toolRequestIds: [], computerUseRequestIds: [],
+    })
+    const rewind = vi.spyOn(sessionsApi, 'rewind').mockResolvedValue(rewindResult())
+    render(<MessageList />)
+    await openEditorFor('Build a page')
+    setComposerText('Build two pages')
+    const submit = screen.getByRole('button', { name: 'Send' })
+    act(() => {
+      consumeAndStop()
+      submit.click()
+    })
+    expect(sent()).toHaveLength(1)
+    expect(rewind).not.toHaveBeenCalled()
+    expect(store.getSession(ACTIVE_TAB).messages).toMatchObject([{ id: 'client-1', awaitingReplay: true }])
+    expect(screen.getByRole('textbox', { name: 'Edited message' })).toHaveTextContent('Build two pages')
+    expect(screen.getByRole('button', { name: 'Send' })).toBeDisabled()
   })
 
   it('replaces a prompt the CLI never acknowledged without any rewind', async () => {

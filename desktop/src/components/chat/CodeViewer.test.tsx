@@ -1,11 +1,17 @@
-import { fireEvent, render, screen } from '@testing-library/react'
-import { beforeEach, describe, expect, it } from 'vitest'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import * as clipboard from '@/lib/clipboard'
 import { CodeViewer } from './CodeViewer'
 import { useSettingsStore } from '../../stores/settingsStore'
 
 describe('CodeViewer', () => {
   beforeEach(() => {
     useSettingsStore.setState({ locale: 'en' })
+  })
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+    vi.unstubAllEnvs()
   })
 
   it('translates its line count and copy action', () => {
@@ -32,6 +38,38 @@ describe('CodeViewer', () => {
     expect(copy.className.split(/\s+/)).not.toContain('border')
     // The card is a code block, so it takes the 8px block radius.
     expect((container.firstElementChild as HTMLElement).className).toContain('rounded-[var(--radius-md)]')
+  })
+
+  it.each([
+    ['svg', 'xml', '<svg viewBox="0 0 8 8"><path d="M0,0" /></svg>'],
+    ['markup', 'html', '<strong class="tag">示例 &amp; 🎨</strong>'],
+    ['webmanifest', 'json', '{"name":"示例 🎨","version":1}'],
+  ])('keeps the %s label and original copy when Shiki takes over from Prism', async (language, grammar, code) => {
+    vi.stubEnv('MODE', 'development')
+    const copy = vi.spyOn(clipboard, 'copyTextToClipboard').mockResolvedValue(true)
+    const { container, rerender } = render(<CodeViewer language={language} code={code} />)
+    const first = container.querySelector('[data-highlight-engine="prism"]')
+    expect(first?.textContent).toBe(code)
+    expect(first?.querySelector('.token:not(.plain)')).toBeTruthy()
+
+    // Shiki can render a complete, uncoloured <code> for an unknown language.
+    const visibleTokens = () => waitFor(() => {
+      const body = container.querySelector('[data-highlight-engine="shiki"][aria-hidden="false"] code')
+      expect(body?.textContent).toBe(code)
+      return Array.from(body!.querySelectorAll('span'))
+        .filter(span => span.style.color)
+        .map(span => [span.textContent, span.style.color])
+    }, { timeout: 3000 })
+
+    const tokens = await visibleTokens()
+    expect(screen.getByText(language, { selector: 'span.font-mono' })).toBeTruthy()
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Copy' })) })
+    expect(copy.mock.calls).toEqual([[code]])
+
+    rerender(<CodeViewer language={grammar} code={code} />)
+    const reference = await visibleTokens()
+    expect(reference.length).toBeGreaterThan(1)
+    expect(tokens).toEqual(reference)
   })
 
   it('bounds highlighting on oversized single lines, labels truncation and preserves the full Unicode text', () => {

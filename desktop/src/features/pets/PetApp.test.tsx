@@ -1,6 +1,9 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import '@testing-library/jest-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { ApiError } from '@/api/client'
+import { endConnection } from '@/api/connectionLifetime'
+import type { SessionChatStatusResponse } from '@/api/sessions'
 import type { SessionListItem } from '../../types/session'
 
 const mocks = vi.hoisted(() => ({
@@ -71,9 +74,9 @@ vi.mock('../../stores/sessionStore', () => {
 })
 
 vi.mock('../../stores/chatStore', () => {
-  const useChatStore = (selector: (state: { sessions: Record<string, any> }) => unknown) => selector({
-    sessions: mocks.chats,
-  })
+  const getState = () => ({ sessions: mocks.chats })
+  const useChatStore = (selector: (state: ReturnType<typeof getState>) => unknown) => selector(getState())
+  useChatStore.getState = getState
   return { useChatStore }
 })
 
@@ -83,7 +86,9 @@ vi.mock('../../i18n', () => ({
   ),
 }))
 
+import { PetActivityPanel } from './PetActivityPanel'
 import { PetApp } from './PetApp'
+import type { PetSessionActivity } from './petSessionModel'
 
 function session(id: string, title: string, modifiedAt: string): SessionListItem {
   return {
@@ -150,6 +155,7 @@ describe('PetApp', () => {
     mocks.setInteractiveRegions.mockResolvedValue(undefined)
     mocks.onPanelPlacementChanged.mockResolvedValue(() => undefined)
     mocks.focusMainWindow.mockResolvedValue(undefined)
+    mocks.focusSession.mockResolvedValue(undefined)
     mocks.getChatStatus.mockImplementation(async (sessionId: string) => ({
       state: sessionId === 'session-running' ? 'thinking' : 'idle',
       activityState: sessionId === 'session-running' ? 'running' : 'idle',
@@ -161,6 +167,39 @@ describe('PetApp', () => {
   })
 
   afterEach(() => cleanup())
+
+  it('passes the rendered activity to the parent after same-title rows change order', () => {
+    const first: PetSessionActivity = {
+      session: session('first', 'Shared title', '2026-07-19T12:01:00Z'),
+      status: 'waiting',
+      preview: '',
+    }
+    const second: PetSessionActivity = {
+      ...first,
+      session: session('second', 'Shared title', '2026-07-19T12:00:00Z'),
+    }
+    const props = {
+      cardRef: null,
+      toggleRef: null,
+      error: null,
+      onOpen: vi.fn(),
+      onCollapse: vi.fn(),
+      onMouseEnter: vi.fn(),
+      onMouseLeave: vi.fn(),
+    }
+    const view = render(<PetActivityPanel {...props} activities={[first, second]} permissions />)
+    fireEvent.click(screen.getAllByText('Shared title')[1]!)
+    expect(props.onOpen.mock.calls[0]?.[0]).toBe(second)
+
+    const resumed: PetSessionActivity = { ...second, status: 'running' }
+    view.rerender(<PetActivityPanel {...props} activities={[resumed, first]} permissions={false} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Shared title, pet.window.status.running' }))
+    fireEvent.click(screen.getByRole('button', { name: 'pet.window.hideTasks:2' }))
+    expect(props.onOpen.mock.calls[1]?.[0]).toBe(resumed)
+    expect(props.onOpen).toHaveBeenCalledTimes(2)
+    expect(props.onCollapse).toHaveBeenCalledOnce()
+    expect(mocks.focusSession).not.toHaveBeenCalled()
+  })
 
   it('hides the task panel by preference even while work is active', async () => {
     mocks.preferences.showTaskPanel = false
@@ -343,9 +382,12 @@ describe('PetApp', () => {
     expect(screen.queryByRole('button', { name: 'pet.window.expandPermissions:2' })).not.toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'pet.window.expandTasks:3' })).toBeInTheDocument()
 
-    fireEvent.click(screen.getByRole('button', {
-      name: 'Approve file edit, pet.window.status.waiting',
-    }))
+    mocks.getChatStatus.mockResolvedValueOnce({ state: 'thinking', activityState: 'waiting' })
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', {
+        name: 'Approve file edit, pet.window.status.waiting',
+      }))
+    })
     expect(mocks.focusSession).toHaveBeenCalledWith('session-first-permission')
 
     fireEvent.click(screen.getByRole('button', { name: 'pet.window.hidePermissions:2' }))
@@ -455,8 +497,9 @@ describe('PetApp', () => {
     })
     expect(rows).toHaveLength(2)
 
-    fireEvent.click(rows[0]!)
-    fireEvent.click(rows[1]!)
+    mocks.getChatStatus.mockResolvedValue({ state: 'thinking', activityState: 'waiting' })
+    await act(async () => { fireEvent.click(rows[0]!) })
+    await act(async () => { fireEvent.click(rows[1]!) })
     expect(mocks.focusSession.mock.calls).toEqual([
       ['session-second-permission'],
       ['session-first-permission'],
@@ -518,6 +561,230 @@ describe('PetApp', () => {
     })).toBeInTheDocument()
     expect(screen.getAllByRole('listitem')).toHaveLength(1)
     expect(mocks.chats['session-remote']).toBeUndefined()
+  })
+
+  describe('approval status and navigation', () => {
+    const waiting: SessionChatStatusResponse = { state: 'thinking', activityState: 'waiting' }
+    const idle: SessionChatStatusResponse = { state: 'idle', activityState: 'idle' }
+    const running: SessionChatStatusResponse = { state: 'thinking', activityState: 'running' }
+    const badge = 'pet.window.expandPermissions:1'
+    const pendingRow = 'Review action, pet.window.status.waiting'
+
+    async function poll() {
+      await act(async () => { await vi.advanceTimersByTimeAsync(2_000) })
+    }
+
+    async function openApprovals() {
+      const view = render(<PetApp />)
+      fireEvent.click(await screen.findByRole('button', { name: badge }))
+      expect(screen.getByRole('button', { name: pendingRow })).toBeVisible()
+      return view
+    }
+
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+      mocks.preferences.showTaskPanel = false
+      mocks.preferences.motionEnabled = false
+      mocks.chats = {}
+      mocks.sessions = [session('review', 'Review action', '2026-07-19T12:00:00Z')]
+      mocks.getChatStatus.mockResolvedValue(waiting)
+    })
+
+    afterEach(() => {
+      cleanup()
+      vi.useRealTimers()
+      mocks.getChatStatus.mockReset()
+    })
+
+    it.each([401, 403, 404])('drops a stale approval on HTTP %i until a successful read', async status => {
+      await openApprovals()
+      mocks.getChatStatus.mockRejectedValueOnce(new ApiError(status, null))
+      await poll()
+      expect(screen.queryByRole('list')).not.toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: badge })).not.toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: 'pet.window.expandTasks:1' })).not.toBeInTheDocument()
+      mocks.getChatStatus.mockRejectedValueOnce(new ApiError(503, null))
+      await poll()
+      expect(screen.queryByRole('button', { name: badge })).not.toBeInTheDocument()
+      await poll()
+      expect(screen.getByRole('button', { name: badge })).toBeVisible()
+      expect(mocks.focusSession).not.toHaveBeenCalled()
+    })
+
+    it('removes a denied local approval independently of a slow neighbor and recognizes a new request', async () => {
+      mocks.chats.review = chat('permission_pending', '')
+      mocks.sessions.push(session('slow', 'Another task', '2026-07-19T11:00:00Z'))
+      mocks.getChatStatus.mockImplementation(async id => id === 'review' ? waiting : idle)
+      const view = await openApprovals()
+      const slow = Promise.withResolvers<SessionChatStatusResponse>()
+      mocks.getChatStatus.mockImplementation(async id => {
+        if (id === 'slow') return slow.promise
+        throw new ApiError(403, null)
+      })
+      await poll()
+      expect(screen.queryByRole('button', { name: pendingRow })).not.toBeInTheDocument()
+      await act(async () => { slow.resolve(waiting) })
+      fireEvent.click(screen.getByRole('button', { name: badge }))
+      expect(screen.getByText('Another task')).toBeVisible()
+      expect(screen.queryByText('Review action')).not.toBeInTheDocument()
+      mocks.getChatStatus.mockResolvedValue(idle)
+      await poll()
+      expect(screen.queryByRole('list')).not.toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: badge })).not.toBeInTheDocument()
+      mocks.chats = { review: chat('permission_pending', '') }
+      view.rerender(<PetApp />)
+      expect(screen.getByRole('button', { name: badge })).toBeVisible()
+    })
+
+    it('retires the old local approval when the server resumes the task', async () => {
+      mocks.chats.review = chat('permission_pending', '')
+      await openApprovals()
+      mocks.getChatStatus.mockResolvedValue(running)
+      await poll()
+      expect(screen.queryByRole('list')).not.toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: badge })).not.toBeInTheDocument()
+      fireEvent.click(screen.getByRole('button', { name: 'pet.window.expandTasks:1' }))
+      expect(screen.getByRole('button', { name: 'Review action, pet.window.status.running' })).toBeVisible()
+      expect(mocks.focusSession).not.toHaveBeenCalled()
+    })
+
+    it.each([true, false])('rechecks a resolved approval before opening it from the task panel = %s', async tasks => {
+      mocks.preferences.showTaskPanel = tasks
+      render(<PetApp />)
+      if (!tasks) fireEvent.click(await screen.findByRole('button', { name: badge }))
+      const row = await screen.findByRole('button', { name: pendingRow })
+      mocks.getChatStatus.mockResolvedValue(idle)
+      await act(async () => { fireEvent.click(row) })
+      expect(mocks.focusSession).not.toHaveBeenCalled()
+      expect(mocks.focusMainWindow).not.toHaveBeenCalled()
+      expect(screen.queryByRole('list')).not.toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: badge })).not.toBeInTheDocument()
+    })
+
+    it('replaces a stale local approval with the running task after a click', async () => {
+      mocks.chats.review = chat('permission_pending', '')
+      mocks.getChatStatus.mockResolvedValue(idle)
+      await openApprovals()
+      mocks.getChatStatus.mockResolvedValue(running)
+      await act(async () => { fireEvent.click(screen.getByText('Review action')) })
+      expect(mocks.focusSession).not.toHaveBeenCalled()
+      expect(screen.queryByRole('list')).not.toBeInTheDocument()
+      await poll()
+      expect(screen.queryByRole('button', { name: badge })).not.toBeInTheDocument()
+      fireEvent.click(screen.getByRole('button', { name: 'pet.window.expandTasks:1' }))
+      expect(screen.getByRole('button', { name: 'Review action, pet.window.status.running' })).toBeVisible()
+    })
+
+    it('keeps the row on 503 and sends one focus request on a verified retry', async () => {
+      await openApprovals()
+      mocks.getChatStatus.mockRejectedValue(new ApiError(503, null))
+      await poll()
+      await act(async () => { fireEvent.click(screen.getByText('Review action')) })
+      expect(mocks.focusSession).not.toHaveBeenCalled()
+      const row = screen.getByRole('button', { name: pendingRow })
+      const check = Promise.withResolvers<SessionChatStatusResponse>()
+      const focus = Promise.withResolvers<void>()
+      mocks.getChatStatus.mockClear().mockReturnValue(check.promise)
+      mocks.focusSession.mockReturnValueOnce(focus.promise)
+      fireEvent.click(row)
+      fireEvent.click(row)
+      expect(mocks.getChatStatus).toHaveBeenCalledTimes(1)
+      expect(mocks.focusSession).not.toHaveBeenCalled()
+      await act(async () => { check.resolve(waiting) })
+      await act(async () => { fireEvent.click(row) })
+      await act(async () => { focus.resolve() })
+      expect(mocks.focusSession.mock.calls).toEqual([['review']])
+    })
+
+    it('ignores a stale poll when the click check loses access', async () => {
+      await openApprovals()
+      const old = Promise.withResolvers<SessionChatStatusResponse>()
+      mocks.getChatStatus.mockReturnValueOnce(old.promise)
+      await poll()
+      mocks.getChatStatus.mockRejectedValueOnce(new ApiError(403, null))
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: pendingRow })) })
+      await act(async () => { old.resolve(waiting) })
+      expect(mocks.focusSession).not.toHaveBeenCalled()
+      expect(screen.queryByRole('list')).not.toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: badge })).not.toBeInTheDocument()
+    })
+
+    it.each([idle, waiting])('respects a newer $activityState poll when the click completes late', async status => {
+      await openApprovals()
+      const check = Promise.withResolvers<SessionChatStatusResponse>()
+      mocks.getChatStatus.mockReturnValueOnce(check.promise).mockResolvedValue(status)
+      fireEvent.click(screen.getByRole('button', { name: pendingRow }))
+      await poll()
+      await act(async () => { check.resolve(status === idle ? waiting : idle) })
+      expect(mocks.focusSession).not.toHaveBeenCalled()
+      if (status === idle) {
+        expect(screen.queryByRole('list')).not.toBeInTheDocument()
+        expect(screen.queryByRole('button', { name: badge })).not.toBeInTheDocument()
+      } else {
+        expect(screen.getByRole('button', { name: pendingRow })).toBeVisible()
+      }
+    })
+
+    it.each(['collapse', 'leave and re-enter', 'connection change', 'main window', 'unmount', 'close pet'])(
+      'invalidates a pending click on %s',
+      async change => {
+        const view = await openApprovals()
+        const check = Promise.withResolvers<SessionChatStatusResponse>()
+        mocks.getChatStatus.mockReturnValueOnce(check.promise)
+        fireEvent.click(screen.getByRole('button', { name: pendingRow }))
+        if (change === 'connection change') await act(async () => { endConnection() })
+        else if (change === 'main window') {
+          fireEvent.click(screen.getByRole('button', { name: 'pet.window.interact' }))
+          expect(mocks.focusMainWindow).toHaveBeenCalledOnce()
+        } else if (change === 'unmount') view.unmount()
+        else if (change === 'close pet') {
+          await act(async () => { fireEvent.contextMenu(screen.getByRole('button', { name: 'pet.window.interact' })) })
+          expect(mocks.hidePet).toHaveBeenCalledOnce()
+        } else {
+          if (change === 'collapse') {
+            fireEvent.click(screen.getByRole('button', { name: 'pet.window.hidePermissions:1' }))
+          } else {
+            const original = mocks.sessions
+            mocks.sessions = []
+            view.rerender(<PetApp />)
+            mocks.sessions = original
+            view.rerender(<PetApp />)
+          }
+          fireEvent.click(await screen.findByRole('button', { name: badge }))
+        }
+        await act(async () => { check.resolve(waiting) })
+        expect(mocks.focusSession).not.toHaveBeenCalled()
+      },
+    )
+
+    it('opens the selected running task immediately and cancels an older approval check', async () => {
+      mocks.preferences.showTaskPanel = true
+      mocks.sessions.push(session('other', 'Review action', '2026-07-19T11:00:00Z'))
+      mocks.getChatStatus.mockImplementation(async id => id === 'review' ? waiting : running)
+      render(<PetApp />)
+      const row = await screen.findByRole('button', { name: pendingRow })
+      const check = Promise.withResolvers<SessionChatStatusResponse>()
+      mocks.getChatStatus.mockClear().mockReturnValueOnce(check.promise)
+      fireEvent.click(row)
+      fireEvent.click(screen.getByRole('button', { name: 'Review action, pet.window.status.running' }))
+      await act(async () => { check.resolve(waiting) })
+      expect(mocks.getChatStatus.mock.calls.map(([id]) => id)).toEqual(['review'])
+      expect(mocks.focusSession.mock.calls).toEqual([['other']])
+    })
+
+    it('opens only the latest selection across reordered same-title rows', async () => {
+      mocks.sessions.push(session('other', 'Review action', '2026-07-19T11:00:00Z'))
+      const view = render(<PetApp />)
+      fireEvent.click(await screen.findByRole('button', { name: 'pet.window.expandPermissions:2' }))
+      const check = Promise.withResolvers<SessionChatStatusResponse>()
+      mocks.getChatStatus.mockReturnValueOnce(check.promise)
+      fireEvent.click(screen.getAllByRole('button', { name: pendingRow })[0]!)
+      mocks.sessions = [session('other', 'Review action', '2026-07-19T13:00:00Z'), mocks.sessions[0]!]
+      await act(async () => { view.rerender(<PetApp />) })
+      await act(async () => { fireEvent.click(screen.getAllByRole('button', { name: pendingRow })[0]!) })
+      await act(async () => { check.resolve(waiting) })
+      expect(mocks.focusSession.mock.calls).toEqual([['other']])
+    })
   })
 
   it('updates permission hit regions even when the total number of active tasks stays the same', async () => {

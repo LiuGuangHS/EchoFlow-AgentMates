@@ -53,8 +53,12 @@ export const tasksApi = {
     return reply
   },
 
-  update(id: string, updates: Partial<CronTask>) {
-    const { revision, ...fields } = updates
+  update(id: string, updates: Partial<CreateTaskInput>) {
+    // A spread snapshot can still carry host-only fields at runtime.
+    const {
+      revision, cronRunsOnce: _once, scheduleAnchorAt: _anchor,
+      nextRunAt: _next, deferredReason: _reason, ...fields
+    }: Partial<CronTask> = updates
     return api.put<TaskResponse>(`/api/scheduled-tasks/${id}`, {
       ...fields,
       ...(revision === undefined ? {} : { expectedRevision: revision }),

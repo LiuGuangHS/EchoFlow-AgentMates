@@ -2,15 +2,17 @@ import { supportsClaudeFast, supportsClaudeXHigh } from '../../../../src/shared/
 import { mappedProviderModels, type ModelSlot } from '../../../../src/shared/providerModelSlots'
 import {
   applyAccountCatalog,
+  canUsePairedModel,
   catalogEfforts,
   isAccountCatalog,
   isLegacyKeyedProvider,
+  readPairedProviderAccess,
   suppressesModelEffort,
   type PairedProviderAccess,
 } from '../../../../src/shared/pairedProviderCatalog'
 import { formatTokenCount } from '@/lib/formatTokenCount'
 import { useDismissable } from '@/hooks/useDismissable'
-import { forwardRef, useCallback, useEffect, type KeyboardEvent, useId, useImperativeHandle, useMemo, useRef, useState } from 'react'
+import { forwardRef, useCallback, useEffect, type KeyboardEvent, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { ArrowRight, Check, ChevronDown } from 'lucide-react'
 import {
@@ -26,10 +28,12 @@ import {
   OPENAI_OFFICIAL_MODELS,
   OPENAI_OFFICIAL_PROVIDER_ID,
 } from '../../constants/openaiOfficialProvider'
-import { useTranslation } from '../../i18n'
+import { useTranslation, type TranslationKey } from '../../i18n'
 import { useChatStore } from '../../stores/chatStore'
 import { useProviderStore } from '../../stores/providerStore'
 import { echoflowApi, type EchoFlowSiHubStatus } from '@/api/echoflow'
+import { connectionSignal, subscribeConnection } from '@/api/connectionLifetime'
+import { ModelWriteConflictError, modelsApi } from '@/api/models'
 import { providersApi } from '@/api/providers'
 import {
   canUsePhoneDraftProvider,
@@ -39,7 +43,7 @@ import {
   usesPairedProviderApi,
 } from '@/lib/providerModels'
 import { formatTokenLimit, isMagpieProvider, magpieProviderDisplayName } from '../../stores/magpieStore'
-import { DRAFT_RUNTIME_SELECTION_KEY, useSessionRuntimeStore } from '../../stores/sessionRuntimeStore'
+import { isDraftRuntimeKey, useSessionRuntimeStore } from '../../stores/sessionRuntimeStore'
 import { useSettingsStore } from '../../stores/settingsStore'
 import type { MagpieModel, ModelMapping, SavedProvider } from '../../types/provider'
 import type { RuntimeSelection } from '../../types/runtime'
@@ -354,7 +358,15 @@ function modelMatchesSearch(model: ModelInfo, query: string): boolean {
     .some(value => value.toLocaleLowerCase().includes(query))
 }
 
-export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function ModelSelector({
+export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function ModelSelector(props, ref) {
+  // A different host can reuse every id. Retire the picker and its cached account
+  // checks together, including pending opens and the effort popover.
+  const [connection, setConnection] = useState(0)
+  useLayoutEffect(() => subscribeConnection(() => setConnection(value => value + 1)), [])
+  return <ModelPicker key={connection} ref={ref} {...props} />
+})
+
+const ModelPicker = forwardRef<ModelSelectorHandle, Props>(function ModelPicker({
   value,
   onChange,
   onModelSelected,
@@ -370,11 +382,18 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
   onEffortChange,
   leadingChoices,
   savedProvidersOnly: onlySaved = false,
-  disabled = false,
+  disabled: disabledByCaller = false,
   compact = false,
   fluid = false,
 }: Props = {}, selectorRef) {
   const t = useTranslation()
+  const [owner] = useState(connectionSignal)
+  const defaultRequest = useRef<symbol>()
+  const [defaultStatus, setDefaultStatus] = useState<'saving' | TranslationKey>()
+  const defaultErrorId = useId()
+  const savingDefault = defaultStatus === 'saving'
+  const defaultError = savingDefault ? undefined : defaultStatus
+  const disabled = disabledByCaller || savingDefault
   const isMobileBrowser = useMobileViewport() && !isDesktopRuntime()
   const workspace = getPhoneWorkspace()
   const isLocalPhone = !!workspace?.projectRoot
@@ -382,6 +401,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
   const {
     currentModel: storeModel,
     availableModels,
+    modelCatalogProviderId,
     effortLevel,
     activeProviderName,
     setModel,
@@ -391,6 +411,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
     activeId,
     deepSeekAccountModels,
     hasLoadedProviders,
+    isActivating,
     isLoading: providersLoading,
     fetchProviders,
   } = useProviderStore()
@@ -462,7 +483,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
     }
   }, [])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     mountedRef.current = true
     return () => {
       mountedRef.current = false
@@ -472,7 +493,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
 
   const requestProviders = useCallback(() => {
     const current = useProviderStore.getState()
-    if (current.hasLoadedProviders || current.isLoading || requestedProvidersRef.current || providerRetryTimerRef.current !== null) return
+    if (owner.aborted || current.hasLoadedProviders || current.isLoading || requestedProvidersRef.current || providerRetryTimerRef.current !== null) return
     requestedProvidersRef.current = true
     setProviderRetryScheduled(false)
     setProviderLoadError(false)
@@ -511,7 +532,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
         setProviderRetryTick((tick) => tick + 1)
       }, delayMs)
     })
-  }, [fetchProviders])
+  }, [fetchProviders, owner])
 
   useEffect(() => {
     if (hasLoadedProviders) {
@@ -527,7 +548,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
   }, [clearProviderRetryTimer, requestProviders, hasLoadedProviders, isRuntimeScoped, providerRetryTick, providersLoading, runtimeChoices])
 
   const fetchOfficialAccess = useCallback(async () => {
-    if (savedProvidersOnly) return
+    if (owner.aborted || savedProvidersOnly) return
     requestedOfficialAccessRef.current = true
     if (isPairedPhone) {
       const access = await Promise.all(BUILT_IN_PROVIDER_IDS.map(async id => {
@@ -550,6 +571,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
     fetchGrokOAuthStatus,
     fetchOpenAIOAuthStatus,
     isPairedPhone,
+    owner,
     savedProvidersOnly,
   ])
 
@@ -611,6 +633,12 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
   const explicitSelection = controlledRuntimeSelection ?? runtimeSelection
   const selectedId = explicitSelection ? explicitSelection.providerId : activeId
   const selectedSaved = selectableProviders.find(provider => provider.id === selectedId)
+  useLayoutEffect(() => {
+    defaultRequest.current = undefined
+    setDefaultStatus(undefined)
+  }, [activeId, availableModels, disabledByCaller, isActivating, isControlled, isRuntimeScoped,
+    lockedProviderId, modelCatalogProviderId, selectedSaved, tabId])
+
   // Resolve the current effort control even before the first open. Opening
   // again rechecks every visible source, including its account binding.
   const checkSelected = !open && canEditRuntimeEffort && selectedSaved && !pairedSources.has(selectedSaved)
@@ -752,7 +780,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
   const isLeadingSelection = !!requestedRuntimeSelection && !!leadingChoices?.some(
     (choice) => choice.providerId === requestedRuntimeSelection.providerId,
   )
-  const unavailableDraft = workspace && runtimeKey === DRAFT_RUNTIME_SELECTION_KEY &&
+  const unavailableDraft = workspace && isDraftRuntimeKey(runtimeKey) &&
     requestedRuntimeSelection && hasLoadedProviders &&
     !canUsePhoneDraftProvider(requestedRuntimeSelection.providerId, savedProviders, isLocalPhone)
   const selectedAccount = isPairedPhone && runtimeChoices === undefined && selectedSaved && isAccountCatalog(selectedSaved)
@@ -894,15 +922,15 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
   }, [t])
 
   const openSelector = useCallback(() => {
-    if (disabled || tabId !== useTabStore.getState().activeTabId) return
+    if (owner.aborted || disabled || tabId !== useTabStore.getState().activeTabId) return
     const pending = isRuntimeScoped && runtimeChoices === undefined && !providerChoices.length
     setPanel({ kind: pending ? 'pending' : 'models', tabId, runtimeKey, lockedProviderId })
     if (pending) requestProviders()
-  }, [disabled, isRuntimeScoped, lockedProviderId, providerChoices.length, requestProviders, runtimeChoices, runtimeKey, tabId])
+  }, [disabled, isRuntimeScoped, lockedProviderId, owner, providerChoices.length, requestProviders, runtimeChoices, runtimeKey, tabId])
 
   useEffect(() => {
     if (!panel) return
-    if (!currentPanel || panel.tabId !== useTabStore.getState().activeTabId) {
+    if (owner.aborted || !currentPanel || panel.tabId !== useTabStore.getState().activeTabId) {
       setPanel(undefined)
       return
     }
@@ -917,7 +945,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
     } else if (officialCheckReady) {
       navigateToProviderSettings()
     }
-  }, [panel, currentPanel, isRuntimeScoped, runtimeChoices, hasLoadedProviders,
+  }, [panel, currentPanel, owner, isRuntimeScoped, runtimeChoices, hasLoadedProviders,
     providersLoading, providerChoices.length, providers.length, officialCheckReady, navigateToProviderSettings])
 
   useImperativeHandle(selectorRef, () => ({
@@ -926,7 +954,7 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
 
   // A tab change can arrive before React has committed the next composer.
   const canCommit = (kind: 'models' | 'effort') =>
-    currentPanel === kind && tabId === useTabStore.getState().activeTabId
+    !owner.aborted && mountedRef.current && currentPanel === kind && tabId === useTabStore.getState().activeTabId
 
   const handleRuntimeSelect = (selection: RuntimeSelection) => {
     if (lockedProviderId !== undefined && selection.providerId !== lockedProviderId) return
@@ -940,9 +968,9 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
     )
     if (lockedProviderId !== undefined) normalizedSelection.effortLevel = activeRuntimeSelection?.effortLevel
     onRuntimeSelectionChange?.(normalizedSelection)
-    if (runtimeKey) {
+    if (runtimeKey && !owner.aborted) {
       useSessionRuntimeStore.getState().setSelection(runtimeKey, normalizedSelection)
-      if (runtimeKey !== DRAFT_RUNTIME_SELECTION_KEY) {
+      if (!isDraftRuntimeKey(runtimeKey)) {
         useChatStore.getState().setSessionRuntime(runtimeKey, normalizedSelection)
       }
     }
@@ -1016,11 +1044,78 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
     else setActiveKey(null)
   }, [activeOptionId])
 
+  async function saveDefaultModel(modelId: string) {
+    if (defaultRequest.current) return
+    const request = Symbol()
+    defaultRequest.current = request
+    const isCurrent = () => {
+      const state = useProviderStore.getState()
+      const settings = useSettingsStore.getState()
+      return !owner.aborted && mountedRef.current && defaultRequest.current === request &&
+        tabId === useTabStore.getState().activeTabId && state.activeId === activeId && !state.isActivating &&
+        (!selectedSaved || state.providers.includes(selectedSaved)) &&
+        settings.availableModels === availableModels && settings.modelCatalogProviderId === modelCatalogProviderId
+    }
+    let failure: TranslationKey | undefined
+    let dispatched = false
+    try {
+      if (!isCurrent()) return
+      setDefaultStatus('saving')
+      if (lockedProviderId !== undefined) {
+        if (lockedProviderId !== activeId || (modelCatalogProviderId !== undefined && modelCatalogProviderId !== activeId)) {
+          failure = 'model.configurationApplyFailed'
+          return
+        }
+        // A projected account's grant lives in the active catalog. Other sources
+        // need the catalog read after the credential check, in case the host switched.
+        let catalogRequest: ReturnType<typeof modelsApi.list> | undefined
+        const readCatalog = () => {
+          catalogRequest ??= modelsApi.list()
+          return catalogRequest
+        }
+        const provider = selectedSaved ?? { id: activeId ?? CLAUDE_OFFICIAL_PROVIDER_ID }
+        const access = await readPairedProviderAccess(provider, providersApi.authStatus, readCatalog)
+        if (!isCurrent()) return
+        if (!canUsePairedModel(provider, access, modelId)) {
+          failure = access.auth === 'missing' ? 'settings.providers.credentialMissing' : 'model.configurationApplyFailed'
+          return
+        }
+        const catalog = await readCatalog()
+        if (!isCurrent()) return
+        const catalogId = catalog.provider === null ? null : catalog.provider.id
+        if (catalogId !== lockedProviderId || !catalog.models.some(model => model.id === modelId)) {
+          failure = 'model.configurationApplyFailed'
+          return
+        }
+      }
+
+      dispatched = true
+      if (lockedProviderId === undefined) await setModel(modelId)
+      else await setModel(modelId, lockedProviderId)
+      if (lockedProviderId !== undefined && useSettingsStore.getState().currentModel?.id !== modelId) {
+        failure = 'model.configurationUnconfirmed'
+      }
+    } catch (error) {
+      if (owner.aborted) return
+      if (error instanceof ModelWriteConflictError) {
+        // setModel already reconciled the host. That refresh can replace this field.
+        useUIStore.getState().addToast({ type: 'error', message: t('model.configurationApplyFailed') })
+      } else {
+        failure = dispatched ? 'model.configurationUnconfirmed' : 'publicAccess.genericError'
+      }
+    } finally {
+      if (defaultRequest.current === request) {
+        if (mountedRef.current && !owner.aborted) setDefaultStatus(isCurrent() ? failure : undefined)
+        defaultRequest.current = undefined
+      }
+    }
+  }
+
   const selectRow = ({ model, choice }: typeof enabledRows[number]) => {
     if (!canCommit('models') || model.unavailableReason) return
     if (!choice) {
       if (isControlled) onChange?.(model.id)
-      else void setModel(model.id)
+      else void saveDefaultModel(model.id)
       closePicker()
       onModelSelected?.()
       return
@@ -1265,6 +1360,8 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
           aria-label={ariaLabel ?? (buttonProviderLabel ? `${buttonModelLabel}, ${buttonProviderLabel}` : buttonModelLabel)}
           aria-haspopup="listbox"
           aria-controls={open ? listboxId : undefined}
+          aria-describedby={defaultError ? defaultErrorId : undefined}
+          aria-busy={savingDefault || undefined}
           title={summary}
           // `focus-visible:rounded-*` restores the other pair of corners while
           // focused. The ring traces `border-radius`, so on the half-rounded
@@ -1336,6 +1433,9 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
         )}
       </div>
       {dropdown}
+      {defaultError && (
+        <p id={defaultErrorId} role="alert" className="mt-1 text-xs text-[var(--color-error)]">{t(defaultError)}</p>
+      )}
     </div>
   )
 })

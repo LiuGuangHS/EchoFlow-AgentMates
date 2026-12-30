@@ -48,6 +48,49 @@ describe('Dropdown', () => {
     expect(menu).toHaveFocus()
   })
 
+  it('fits a top-aligned inline list to its scroller and keeps keyboard focus as it flips', () => {
+    const change = vi.fn()
+    render(
+      <div data-testid="scroller" style={{ overflowY: 'auto' }}>
+        <Dropdown
+          portal={false} placement="top" width="100%" maxHeight={200}
+          items={ITEMS} value="sonnet" onChange={change} trigger={<Button>Model</Button>}
+        />
+      </div>,
+    )
+    const panel = screen.getByTestId('scroller')
+    const trigger = screen.getByRole('button', { name: 'Model' })
+    const anchor = trigger.parentElement!
+    panel.getBoundingClientRect = () => new DOMRect(0, 100, 480, 220)
+    anchor.getBoundingClientRect = () => new DOMRect(240, 120, 160, 32)
+    const offset = vi.spyOn(HTMLElement.prototype, 'offsetParent', 'get').mockImplementation(function (this: HTMLElement) {
+      return this.parentElement === anchor ? anchor : null
+    })
+    try {
+      open()
+      const list = screen.getByRole('listbox')
+      expect(panel).toContainElement(list)
+      expect(list).toHaveClass('top-full', 'overflow-y-auto')
+      expect(list).toHaveStyle({ width: '100%', maxHeight: '152px' })
+      fireEvent.keyDown(list, { key: 'o' })
+
+      panel.getBoundingClientRect = () => new DOMRect(0, 100, 480, 620)
+      anchor.getBoundingClientRect = () => new DOMRect(240, 340, 160, 32)
+      fireEvent.scroll(panel)
+      expect(list).toHaveClass('bottom-full')
+      expect(list).toHaveStyle({ maxHeight: '200px' })
+      expect(list).toHaveAttribute('aria-activedescendant', screen.getByRole('option', { name: 'Opus' }).id)
+      fireEvent.keyDown(list, { key: 'Escape', isComposing: true })
+      expect(list).toHaveFocus()
+      fireEvent.keyDown(list, { key: 'Escape' })
+      expect(trigger).toHaveFocus()
+      expect(screen.queryByRole('listbox')).toBeNull()
+      expect(change).not.toHaveBeenCalled()
+    } finally {
+      offset.mockRestore()
+    }
+  })
+
   it('does not let rows scrolling under a still pointer change the keyboard target', () => {
     const change = vi.fn()
     render(<Dropdown items={ITEMS} value="sonnet" onChange={change} trigger={<Button>Model</Button>} />)
@@ -379,6 +422,50 @@ describe('Dropdown', () => {
 
     fireEvent.keyDown(list, { key: 'Home' })
     expect(list.getAttribute('aria-activedescendant')).toContain('-0')
+  })
+
+  it.each([['Home', 'Sonnet', 'sonnet'], ['End', 'Opus', 'opus']])(
+    'skips disabled placeholders on %s when requested and waits for confirmation',
+    (key, label, value) => {
+      const change = vi.fn()
+      const items = [{ value: '', label: 'Unassigned', disabled: true }, ...ITEMS]
+      render(<Dropdown skipDisabledOnHomeEnd items={items} value="" onChange={change} trigger={<Button>Model</Button>} />)
+      open()
+      const list = screen.getByRole('listbox')
+      fireEvent.keyDown(list, { key: 'Enter' })
+      fireEvent.click(screen.getByRole('option', { name: 'Unassigned' }))
+      fireEvent.keyDown(list, { key })
+      expect(list).toHaveAttribute('aria-activedescendant', screen.getByRole('option', { name: label }).id)
+      expect(change).not.toHaveBeenCalled()
+      fireEvent.keyDown(list, { key: 'Enter' })
+      expect(change).toHaveBeenCalledExactlyOnceWith(value)
+      expect(screen.getByRole('button', { name: 'Model' })).toHaveFocus()
+    },
+  )
+
+  it('clears the keyboard target when every option becomes disabled until fresh navigation', () => {
+    const change = vi.fn()
+    const view = (disabled: boolean) => (
+      <Dropdown
+        skipDisabledOnHomeEnd value="" onChange={change} trigger={<Button>Model</Button>}
+        items={[{ value: '', label: 'Unassigned', disabled: true }, { value: 'opus', label: 'Opus', disabled }]}
+      />
+    )
+    const { rerender } = render(view(false))
+    open()
+    const list = screen.getByRole('listbox')
+    fireEvent.keyDown(list, { key: 'End' })
+    rerender(view(true))
+    for (const key of ['Home', 'End']) {
+      fireEvent.keyDown(list, { key })
+      expect(list).not.toHaveAttribute('aria-activedescendant')
+    }
+    rerender(view(false))
+    fireEvent.keyDown(list, { key: ' ' })
+    expect(change).not.toHaveBeenCalled()
+    fireEvent.keyDown(list, { key: 'Home' })
+    fireEvent.keyDown(list, { key: ' ' })
+    expect(change).toHaveBeenCalledExactlyOnceWith('opus')
   })
 
   it('ignores clicks on a disabled option', () => {

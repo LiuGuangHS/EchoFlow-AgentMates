@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useMemo } from 'react'
 import {
   Box,
   ChevronRight,
@@ -13,16 +13,16 @@ import {
   type LucideIcon,
 } from 'lucide-react'
 import { useSkillStore } from '../../stores/skillStore'
-import { useSessionStore } from '../../stores/sessionStore'
 import { useTranslation } from '../../i18n'
 import { cx } from '@/lib/cx'
 import { Badge } from '@/components/ui/Badge'
 import { Card } from '@/components/ui/Card'
 import { EmptyState } from '@/components/ui/EmptyState'
-import { ErrorState } from '@/components/ui/ErrorState'
 import { LoadingState } from '@/components/ui/LoadingState'
 import { SearchField } from '@/components/ui/SearchField'
 import type { SkillMeta, SkillSource } from '../../types/skill'
+import { ExtensionListFeedback } from './ExtensionListFeedback'
+import { useExtensionList } from './useExtensionWorkspace'
 
 const SOURCE_ORDER: SkillSource[] = ['user', 'project', 'plugin', 'mcp', 'bundled']
 
@@ -38,6 +38,13 @@ function estimateTokens(contentLength: number) {
   return Math.ceil(contentLength / 4)
 }
 
+function displayVersion(skill: SkillMeta) {
+  if (skill.source === 'user' && skill.rootFlavor === 'claude' && skill.installedVersion !== undefined) {
+    return skill.installedVersion
+  }
+  return skill.version
+}
+
 /**
  * The installed-skill browser.
  *
@@ -48,19 +55,20 @@ function estimateTokens(contentLength: number) {
  * status colors standing in for categories that have no state.
  */
 export function SkillList({ compact = false }: { compact?: boolean }) {
-  const { skills, isLoading, error, fetchSkills, fetchSkillDetail } =
-    useSkillStore()
-  const sessions = useSessionStore((s) => s.sessions)
-  const activeSessionId = useSessionStore((s) => s.activeSessionId)
+  const {
+    skills, skillsContext, isLoading, isDetailLoading, error, fetchSkills, fetchSkillDetail, clearSelection,
+  } = useSkillStore()
+  const {
+    cwd, readOnly, available, searchQuery, setSearchQuery, refresh, openDetail, retry, detailRequested,
+  } = useExtensionList('skills', fetchSkills, useSkillStore.getState)
   const t = useTranslation()
-  const activeSession = sessions.find((session) => session.id === activeSessionId)
-  const currentWorkDir = activeSession?.workDir || undefined
-  const [searchQuery, setSearchQuery] = useState('')
   const normalizedSearchQuery = searchQuery.trim().toLocaleLowerCase()
 
-  useEffect(() => {
-    fetchSkills(currentWorkDir)
-  }, [fetchSkills, currentWorkDir])
+  function versionBadge(skill: SkillMeta) {
+    const version = displayVersion(skill)
+    if (version === null) return <Badge>{t('market.detail.unknownVersion')}</Badge>
+    return version && <Badge mono wrap className="max-w-full">v{version}</Badge>
+  }
 
   const filteredSkills = useMemo(() => {
     if (!normalizedSearchQuery) return skills
@@ -72,7 +80,7 @@ export function SkillList({ compact = false }: { compact?: boolean }) {
         skill.description,
         skill.source,
         t(`settings.skills.source.${skill.source}`),
-        skill.version,
+        displayVersion(skill),
         skill.pluginName,
       ]
 
@@ -101,14 +109,14 @@ export function SkillList({ compact = false }: { compact?: boolean }) {
     [grouped],
   )
 
-  if (isLoading) {
+  if (!available) return null
+  const failure = error && <ExtensionListFeedback error={error} retry={retry} />
+  if (failure && !detailRequested) return failure
+  if (isLoading || (readOnly && skillsContext !== cwd)) {
     return <LoadingState label={t('common.loading')} labelHidden />
   }
-
-  if (error) {
-    // Was a bare red line of text with no role, so a screen reader only found
-    // the failure by walking into it.
-    return <ErrorState title={error} />
+  if (readOnly && isDetailLoading) {
+    return <ExtensionListFeedback backLabel={t('settings.skills.back')} onBack={clearSelection} />
   }
 
   if (skills.length === 0) {
@@ -116,15 +124,20 @@ export function SkillList({ compact = false }: { compact?: boolean }) {
       <EmptyState
         icon={<Box size={20} strokeWidth={1.75} aria-hidden="true" />}
         title={t('settings.skills.empty')}
-        description={t('settings.skills.emptyHint')}
+        description={readOnly ? undefined : t('settings.skills.emptyHint')}
+        className={readOnly ? '[&_button]:min-h-11' : undefined}
+        action={readOnly ? { label: t('settings.plugins.refresh'), onClick: refresh } : undefined}
       />
     )
   }
 
   return (
-    <div className="flex min-w-0 flex-col gap-5">
+    <div className={cx('flex min-w-0 flex-col gap-5', readOnly && '[overflow-wrap:anywhere] [&_button]:min-h-11')}>
+      {failure}
       <div className="flex flex-col gap-1.5">
         <SearchField
+          size={readOnly ? 'xl' : 'md'}
+          containerClassName={readOnly ? '[&_button]:min-w-11 [&_input]:pr-12' : undefined}
           label={t('settings.skills.searchLabel')}
           placeholder={t('settings.skills.searchPlaceholder')}
           value={searchQuery}
@@ -190,7 +203,7 @@ export function SkillList({ compact = false }: { compact?: boolean }) {
           return (
             <section key={source} className="min-w-0">
               <div
-                className="mb-2 flex items-center gap-2 px-0.5"
+                className="mb-2 flex flex-wrap items-center gap-2 px-0.5"
                 title={t('settings.skills.groupHint', { source: sourceLabel, count: String(group.length) })}
               >
                 <SourceIcon className="flex-shrink-0 text-[var(--color-text-tertiary)]" size={14} strokeWidth={1.75} aria-hidden="true" />
@@ -214,10 +227,8 @@ export function SkillList({ compact = false }: { compact?: boolean }) {
                 {group.map((skill) => (
                   <button
                     key={`${skill.source}-${skill.name}`}
-                    onClick={() =>
-                      skill.hasDirectory &&
-                      fetchSkillDetail(skill.source, skill.name, currentWorkDir, 'skills')
-                    }
+                    type="button"
+                    onClick={() => openDetail(() => fetchSkillDetail(skill.source, skill.name, cwd, 'skills'))}
                     disabled={!skill.hasDirectory}
                     className="group flex w-full items-start gap-3 px-4 py-3 text-left transition-colors duration-150 hover:bg-[var(--color-surface-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)] disabled:cursor-default disabled:opacity-60 disabled:hover:bg-transparent"
                   >
@@ -229,7 +240,7 @@ export function SkillList({ compact = false }: { compact?: boolean }) {
                         <span className="break-all text-[13px] font-medium text-[var(--color-text-primary)]">
                           {skill.displayName || skill.name}
                         </span>
-                        {skill.version && <Badge mono>v{skill.version}</Badge>}
+                        {versionBadge(skill)}
                         {skill.userInvocable && (
                           <Badge variant="outline">{t('settings.skills.slashCommand')}</Badge>
                         )}
@@ -261,12 +272,14 @@ export function SkillList({ compact = false }: { compact?: boolean }) {
                         <span>{skill.hasDirectory ? t('settings.skills.ready') : t('settings.skills.unavailable')}</span>
                       </div>
                     </div>
-                    <ChevronRight
-                      className="mt-1.5 flex-shrink-0 text-[var(--color-text-tertiary)] opacity-60 transition-opacity duration-150 group-hover:opacity-100 motion-reduce:transition-none"
-                      size={14}
-                      strokeWidth={1.75}
-                      aria-hidden="true"
-                    />
+                    {skill.hasDirectory && (
+                      <ChevronRight
+                        className="mt-1.5 flex-shrink-0 text-[var(--color-text-tertiary)] opacity-60 transition-opacity duration-150 group-hover:opacity-100 motion-reduce:transition-none"
+                        size={14}
+                        strokeWidth={1.75}
+                        aria-hidden="true"
+                      />
+                    )}
                   </button>
                 ))}
               </Card>

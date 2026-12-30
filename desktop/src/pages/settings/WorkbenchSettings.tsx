@@ -49,7 +49,7 @@ function LaunchSettings() {
 
 export function WorkbenchSettings({ mobile = false }: { mobile?: boolean }) {
   const t = useTranslation()
-  const { sidebarPosition, activityDisplay, completionSound, fileLinkAction } = useWorkbenchPreferences()
+  const { sidebarPosition, activityDisplay, completionSound, fileLinkAction, promptHistoryArrows } = useWorkbenchPreferences()
   const desktop = !mobile && getDesktopHost().isDesktop
   const hasSidebar = !mobile || !!getPhoneWorkspace()
   return <>
@@ -72,6 +72,12 @@ export function WorkbenchSettings({ mobile = false }: { mobile?: boolean }) {
         ]}
         onChange={action => setWorkbenchPreference('fileLinkAction', action)} />
     </SettingsRow>}
+    {!mobile && <SettingsSwitchRow
+      title={t('settings.general.promptHistoryArrows')}
+      description={t('settings.general.promptHistoryArrowsDescription')}
+      checked={promptHistoryArrows}
+      onChange={enabled => setWorkbenchPreference('promptHistoryArrows', enabled)}
+    />}
     <SettingsSwitchRow title={t('settings.general.completionSound')} checked={completionSound}
       onChange={enabled => {
         setWorkbenchPreference('completionSound', enabled)

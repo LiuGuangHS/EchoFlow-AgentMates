@@ -58,6 +58,23 @@ describe('ToolCallBlock · timeline row', () => {
     expect(screen.getAllByText('−0')).toHaveLength(2)
   })
 
+  it('counts a large successful Edit only while its standalone card is expanded', async () => {
+    const { container } = render(
+      <ToolCallBlock
+        toolName="Edit"
+        input={{ file_path: '/repo/app.ts', old_string: 'x'.repeat(60_000), new_string: 'y' }}
+        result={{ content: 'Updated', isError: false }}
+      />,
+    )
+    expect(screen.getByText(t('chat.diffCountUnavailable'))).toBeTruthy()
+    await act(async () => openRow(container))
+    const block = within(container.querySelector<HTMLElement>('[data-diff-block]')!)
+    expect(block.getByText('+1')).toBeTruthy()
+    expect(block.getByText('−1')).toBeTruthy()
+    await act(async () => openRow(container))
+    expect(screen.getByText(t('chat.diffCountUnavailable'))).toBeTruthy()
+  })
+
   it('retains the full path when a long file name and an uncounted diff share the header', async () => {
     const filePath = '/src/' + 'translated-file-name-'.repeat(6) + '.ts'
     const { container } = render(

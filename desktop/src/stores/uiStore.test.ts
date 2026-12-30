@@ -825,6 +825,42 @@ describe('uiStore settings tab persistence', () => {
 })
 
 describe('uiStore new-session draft navigation', () => {
+  it('starts at the local root, keeps unassigned drafts separate and leaves a transferred first draft in its session', async () => {
+    vi.resetModules()
+    const phone = await import('../lib/phoneWorkspace')
+    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    const root = '/projects'
+    workspace.projectRoot = root
+    const mock = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    try {
+      const { useUIStore } = await import('./uiStore')
+      const { startNewSessionDraft } = useUIStore.getState()
+      startNewSessionDraft()
+      expect(useUIStore.getState().newSessionDraft).toMatchObject({ origin: root, workDir: root, hasContent: false })
+
+      const legacy = { input: 'legacy', origin: '', workDir: root, attachments: [], team: false }
+      const draft = { input: 'root', workDir: root, attachments: [], team: false }
+      workspace.saveNewDraft(draft, root)
+      workspace.saveNewDraft(legacy, '')
+      startNewSessionDraft('')
+      expect(useUIStore.getState().newSessionDraft).toMatchObject({ origin: '', workDir: root, hasContent: true })
+      workspace.saveNewDraft(undefined, '')
+      useUIStore.setState({ newSessionDraft: null })
+      startNewSessionDraft()
+      expect(workspace.newDraft).toBe(draft)
+      expect(useUIStore.getState().newSessionDraft).toMatchObject({ origin: root, workDir: root, hasContent: true })
+
+      workspace.saveNewDraft(draft, root, 'awaiting-retry')
+      useUIStore.setState({ newSessionDraft: null })
+      startNewSessionDraft()
+      expect(useUIStore.getState().newSessionDraft).toMatchObject({ origin: root, hasContent: false })
+      expect(workspace.draftSessionId).toBe('awaiting-retry')
+      expect(workspace.newDraft).toBe(draft)
+    } finally {
+      mock.mockRestore()
+    }
+  })
+
   it.each([
     ['C:\\Dev\\Notes', 'c:/DEV//notes/', 'D:/Dev/Notes'],
     ['\\\\Server\\Share\\Notes', '//server/share/NOTES/', '//other/share/Notes'],

@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 const api = vi.hoisted(() => ({ getRevision: vi.fn(), getStatus: vi.fn() }))
 vi.mock('@/api/review', () => ({ reviewApi: api }))
 import { useWorkspaceReviewRefresh } from './useWorkspaceReviewRefresh'
+import { ApiError } from '@/api/client'
 import { useWorkspaceReviewStore } from '@/stores/workspaceReviewStore'
 import type { ReviewStatusResult } from '@/api/review'
 const source = { kind: 'unstaged' as const }
@@ -17,6 +18,53 @@ beforeEach(async () => {
 })
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks() })
 describe('visible review revalidation', () => {
+  it.each([401, 403, 404])('removes a paired comparison after access failure %i', async code => {
+    api.getRevision.mockRejectedValueOnce(new ApiError(code, {}))
+    const hook = renderHook(() => useWorkspaceReviewRefresh('a', source, true, () => true))
+    await act(async () => { await Promise.resolve() })
+    expect(useWorkspaceReviewStore.getState().getEntry('a', source).status).toBeNull()
+    expect(api.getStatus).not.toHaveBeenCalled()
+    hook.unmount()
+  })
+
+  it('ignores a late access failure after a successful manual refresh', async () => {
+    let reject!: (error: Error) => void
+    api.getRevision.mockReturnValueOnce(new Promise((_resolve, fail) => { reject = fail }))
+    const hook = renderHook(() => useWorkspaceReviewRefresh('a', source, true, () => true))
+    api.getStatus.mockResolvedValueOnce(status('current'))
+    const store = useWorkspaceReviewStore.getState()
+    await act(() => store.load('a', source, { force: true }))
+    await act(async () => { reject(new ApiError(403, {})) })
+    expect(store.getEntry('a', source).status?.snapshot).toBe('current')
+    hook.unmount()
+  })
+
+  it('ignores a paired probe for an older comparison after a manual refresh', async () => {
+    let resolve!: (result: ReviewStatusResult) => void
+    api.getRevision.mockReturnValueOnce(new Promise<ReviewStatusResult>(done => { resolve = done }))
+    const hook = renderHook(() => useWorkspaceReviewRefresh('a', source, true, () => true))
+    api.getStatus.mockResolvedValueOnce(status('current'))
+    const store = useWorkspaceReviewStore.getState()
+    await act(() => store.load('a', source, { force: true }))
+    await act(async () => { resolve(status('old')) })
+    expect(api.getStatus).toHaveBeenCalledTimes(1)
+    expect(store.getEntry('a', source).status?.snapshot).toBe('current')
+    hook.unmount()
+  })
+
+  it('ignores a paired revision after switching devices and never polls the replacement', async () => {
+    let resolve!: (value: ReviewStatusResult) => void
+    api.getRevision.mockReturnValueOnce(new Promise<ReviewStatusResult>(done => { resolve = done }))
+    let current = true
+    const hook = renderHook(() => useWorkspaceReviewRefresh('a', source, true, () => current))
+    current = false
+    await act(async () => { resolve(status('other-device')) })
+    await act(() => vi.advanceTimersByTimeAsync(10_000))
+    expect(api.getStatus).not.toHaveBeenCalled()
+    expect(api.getRevision).toHaveBeenCalledTimes(1)
+    hook.unmount()
+  })
+
   it('does not download status/diffs for unchanged probes and refreshes after an external index revision', async () => {
     const hook = renderHook(() => useWorkspaceReviewRefresh('a', source, true))
     await act(() => vi.advanceTimersByTimeAsync(5_000))

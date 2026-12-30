@@ -2,7 +2,9 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import {
   approvalConnectionReady,
   getPendingPermission,
+  getRuntimeApproval,
   listPendingPermissions,
+  permissionChoices,
   permissionSource,
   useChatStore,
   type AskUserQuestionDraft,
@@ -148,40 +150,53 @@ export function AskUserQuestion(props: Props) {
       (!props.agentId || request.agentId === props.agentId))
     return matches.length === 1 ? matches[0]! : null
   })
+  const offer = useChatStore(state => owner && pending ? getRuntimeApproval(state.sessions[owner], pending.requestId) : undefined)
+  const choices = pending && permissionChoices(pending, offer)
+  const runtimeKey = offer && choices?.runtime && choices.question ? JSON.stringify([offer.runId, offer.seq]) : undefined
   // A transcript may omit the wire ids. Keep the same card through resolution
   // so its receipt survives, but never reuse that binding on a different tab.
   const scope = JSON.stringify([target, owner, props.toolUseId, props.requestId, props.agentId])
-  const [lastRequest, setLastRequest] = useState<{ scope: string; requestId: string; requestInstanceId?: string }>()
+  const [lastRequest, setLastRequest] = useState<{
+    scope: string
+    requestId: string
+    requestInstanceId?: string
+    runtimeKey?: string
+  }>()
   const previous = lastRequest?.scope === scope ? lastRequest : undefined
-  if (pending && (member || pending.requestInstanceId) &&
-    (previous?.requestId !== pending.requestId || previous.requestInstanceId !== pending.requestInstanceId)) {
-    setLastRequest({ scope, requestId: pending.requestId, requestInstanceId: pending.requestInstanceId })
+  if (pending && (member || pending.requestInstanceId || runtimeKey) &&
+    (previous?.requestId !== pending.requestId || previous.requestInstanceId !== pending.requestInstanceId ||
+      previous.runtimeKey !== runtimeKey)) {
+    setLastRequest({ scope, requestId: pending.requestId, requestInstanceId: pending.requestInstanceId, runtimeKey })
   }
   const bound = pending ?? previous
-  const requestId = props.requestId ?? (member || bound?.requestInstanceId ? bound?.requestId : undefined)
+  const boundRuntime = pending ? runtimeKey : previous?.runtimeKey
+  const requestId = props.requestId ?? (member || bound?.requestInstanceId || boundRuntime ? bound?.requestId : undefined)
   const requestInstanceId = props.requestInstanceId ?? bound?.requestInstanceId
   const input = pending && requestId ? pending.input : props.input
   const shape = JSON.stringify(parseInput(input))
   const draftKey = requestId || requestInstanceId
-    ? JSON.stringify([props.toolUseId, requestId, requestInstanceId, shape])
+    ? JSON.stringify([props.toolUseId, requestId, requestInstanceId, shape, ...(boundRuntime ? [boundRuntime] : [])])
     : props.toolUseId
   // A previous editor may already be unmounted (virtualized or in a closed
   // sheet). Release its text and attachments when the owner replaces it.
   useEffect(() => {
-    if (!target || !owner || !pending?.requestInstanceId) return
+    if (!target || !owner || !pending || (!pending.requestInstanceId && !runtimeKey)) return
     const store = useChatStore.getState()
-    if (getPendingPermission(store.sessions[owner], pending.requestId)?.requestInstanceId !== pending.requestInstanceId) return
+    if (getPendingPermission(store.sessions[owner], pending.requestId) !== pending) return
+    if (runtimeKey && getRuntimeApproval(store.sessions[owner], pending.requestId) !== offer) return
     const drafts: Record<string, CardDraft> = store.askUserQuestionDrafts[target] ?? {}
     for (const [key, draft] of Object.entries(drafts)) {
-      if (draft.requestId === pending.requestId && draft.requestInstanceId && draft.requestInstanceId !== pending.requestInstanceId) {
+      if (draft.requestId !== pending.requestId || key === draftKey) continue
+      if (runtimeKey || (draft.requestInstanceId && draft.requestInstanceId !== pending.requestInstanceId)) {
         store.clearAskUserQuestionDraft(target, key)
       }
     }
-  }, [owner, target, pending?.requestId, pending?.requestInstanceId])
+  }, [owner, target, pending, runtimeKey, offer, draftKey])
   const current = useCallback(() => {
     if (!owner || !pending || pending.submitting) return false
     const session = useChatStore.getState().sessions[owner]
     if (getPendingPermission(session, pending.requestId) !== pending) return false
+    if (!permissionChoices(pending, getRuntimeApproval(session, pending.requestId)).question) return false
     if (!member) return true
     const selected = useTabStore.getState().tabs.find(item => item.sessionId === target)
     return selected?.teamLeadSessionId === owner && memberQuestionForTab(useTeamStore.getState(), selected,
@@ -192,7 +207,7 @@ export function AskUserQuestion(props: Props) {
   }) : undefined
   // A transcript marker must not write a second draft or send activity
   // when the actual editor lives in the approval sheet.
-  if (props.markerWhenPending && pending) {
+  if (pending && (props.markerWhenPending || !choices?.question)) {
     return <PendingDecisionMarker title={[actor, t('mobile.approval.questionTitle')].filter(Boolean).join(' · ')} />
   }
   return <QuestionCard

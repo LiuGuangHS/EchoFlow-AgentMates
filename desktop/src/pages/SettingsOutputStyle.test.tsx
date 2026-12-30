@@ -78,6 +78,13 @@ function changeDirectory(workDir: string) {
   useSessionStore.setState(state => ({ sessions: state.sessions.map(session => ({ ...session, workDir })) }))
 }
 
+function reconnectToProject() {
+  const { sessions, activeSessionId } = useSessionStore.getState()
+  endConnection()
+  // A browser connection resets its active session until the new host selects one.
+  useSessionStore.setState({ sessions, activeSessionId })
+}
+
 describe('Settings output style', () => {
   beforeEach(() => {
     vi.clearAllMocks()
@@ -196,7 +203,8 @@ describe('Settings output style', () => {
       const previous = Promise.withResolvers<OutputStylesResponse>()
       settingsApiMock.getOutputStyles.mockReturnValueOnce(previous.promise).mockResolvedValue(styles('/repo', 'New style'))
       render(<Panel />)
-      await act(async () => endConnection())
+      await act(async () => reconnectToProject())
+      expect(settingsApiMock.getOutputStyles).toHaveBeenNthCalledWith(2, '/repo')
       await act(async () => previous.resolve(styles('/repo', 'Old style')))
       const list = openPicker()
       expect(list).toHaveTextContent('New style')
@@ -215,13 +223,26 @@ describe('Settings output style', () => {
       const next = styles('/repo', 'New style')
       settingsApiMock.getOutputStyles.mockReturnValueOnce(previous.promise).mockReturnValueOnce(current.promise).mockResolvedValue(next)
       render(<Panel />)
-      act(() => endConnection())
+      act(reconnectToProject)
+      expect(settingsApiMock.getOutputStyles).toHaveBeenNthCalledWith(2, '/repo')
       await act(async () => {
         current.resolve(next)
         previous.resolve(styles('/repo', 'Old style'))
       })
       expect(openPicker()).toHaveTextContent('New style')
       expect(settingsApiMock.setOutputStyle).not.toHaveBeenCalled()
+    })
+
+    it('uses user styles when the new connection has no active session', async () => {
+      const previous = Promise.withResolvers<OutputStylesResponse>()
+      settingsApiMock.getOutputStyles.mockReturnValueOnce(previous.promise).mockResolvedValue(styles(null, 'User style'))
+      render(<Panel />)
+      await act(async () => endConnection())
+      expect(settingsApiMock.getOutputStyles).toHaveBeenNthCalledWith(2, null)
+      await act(async () => previous.resolve(styles('/repo', 'Old style')))
+      const list = openPicker()
+      expect(list).toHaveTextContent('User style')
+      expect(list).not.toHaveTextContent('Old style')
     })
 
     it('keeps previous styles unavailable on a failed load and recovers on directory change', async () => {

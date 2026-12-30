@@ -1,9 +1,10 @@
 import { useSideChatStore } from '@/stores/sideChatStore'
-import { forwardRef, useState, useRef, useEffect, useCallback, useId, useImperativeHandle } from 'react'
+import { forwardRef, useState, useRef, useLayoutEffect, useCallback, useId, useImperativeHandle, useSyncExternalStore } from 'react'
 import { createPortal } from 'react-dom'
 import DOMPurify from 'dompurify'
 import { Check, ChevronDown, CirclePlay, DraftingCompass, Folder, Gavel, ShieldCheck, Zap, type LucideIcon } from 'lucide-react'
 import { useMenuKeyboard } from '@/components/workbench/menuKeyboard'
+import { connectionSignal, subscribeConnection } from '@/api/connectionLifetime'
 import { isImeComposing } from '@/lib/ime'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { useChatStore } from '../../stores/chatStore'
@@ -101,6 +102,7 @@ export const PermissionModeSelector = forwardRef<PermissionModeSelectorHandle, P
   handleRef,
 ) {
   const t = useTranslation()
+  const owner = useSyncExternalStore(subscribeConnection, connectionSignal)
   const workspace = getPhoneWorkspace()
   const mobileViewport = useMobileViewport()
   const isMobile = !!workspace || (mobileViewport && !isDesktopRuntime())
@@ -116,12 +118,11 @@ export const PermissionModeSelector = forwardRef<PermissionModeSelectorHandle, P
   const runtimeModes = useChatStore(s => activeTabId ? s.sessions[activeTabId]?.runtimeSnapshot?.configuration?.permissionModes : undefined)
   const sideChat = useSideChatStore(s => activeTabId ? s.entries[activeTabId] : undefined)
   const sessions = useSessionStore((s) => s.sessions)
-  const [open, setOpen] = useState(false)
+  const [panel, setPanel] = useState<'menu' | 'bypass' | 'auto' | 'saving'>()
+  const open = panel === 'menu'
+  const autoConsentPending = panel === 'saving'
   const [initialFocus, setInitialFocus] = useState<'first' | 'last'>('first')
-  const [confirmDialog, setConfirmDialog] = useState(false)
-  const [autoDialog, setAutoDialog] = useState(false)
-  const [autoConsentPending, setAutoConsentPending] = useState(false)
-  const interactionTabIdRef = useRef<string | null>(null)
+  const consentRequest = useRef<symbol>()
   const triggerRef = useRef<HTMLButtonElement>(null)
   const menuRef = useRef<HTMLDivElement>(null)
 
@@ -186,26 +187,33 @@ export const PermissionModeSelector = forwardRef<PermissionModeSelectorHandle, P
   // duplicate the browser resolved first.
   const menuId = useId()
 
-  useEffect(() => {
-    if (
-      (open || confirmDialog || autoDialog) &&
-      activeTabId !== interactionTabIdRef.current
-    ) {
-      setOpen(false)
-      setConfirmDialog(false)
-      setAutoDialog(false)
-      interactionTabIdRef.current = null
-    }
-  }, [activeTabId, autoDialog, confirmDialog, open])
+  const canConfigure = engine?.state !== 'active' || (engine.canConfigure && !!runtimeModes?.length)
+  const modePolicy = engine?.state === 'active' ? runtimeModes?.join(',') : undefined
+  const closePanel = useCallback(() => setPanel(undefined), [])
 
-  const closeMenu = useCallback(() => setOpen(false), [])
+  // Consent belongs to the host, parent tab, and workspace that displayed it.
+  // Starting another turn in that same session still permits a mode change.
+  useLayoutEffect(() => {
+    setPanel(undefined)
+    return () => { consentRequest.current = undefined }
+  }, [owner, selectedTabId, sessionId, workDir, currentMode, isControlled, disabled, canConfigure, modePolicy])
+
+  const canInteract = useCallback((mode?: PermissionMode) => {
+    if (owner.aborted || disabled || !canConfigure || selectedTabId !== useTabStore.getState().activeTabId) return false
+    if (isControlled || !activeTabId) return true
+    // A server update can change the mode or withdraw a capability before React commits.
+    const live = useChatStore.getState().sessions[activeTabId]
+    if (live?.permissionMode && live.permissionMode !== currentMode) return false
+    if (live?.antigravity?.state !== 'active') return true
+    const offered = live.runtimeSnapshot?.configuration?.permissionModes
+    return !!live.antigravity.canConfigure && !!offered?.some(candidate => !mode || candidate === mode)
+  }, [owner, disabled, canConfigure, selectedTabId, isControlled, activeTabId, currentMode])
 
   const openMenu = useCallback((focus: 'first' | 'last' = 'first') => {
-    if (disabled) return
-    interactionTabIdRef.current = sessionId ?? useTabStore.getState().activeTabId
+    if (!canInteract() || consentRequest.current) return
     setInitialFocus(focus)
-    setOpen(true)
-  }, [disabled, sessionId])
+    setPanel('menu')
+  }, [canInteract])
 
   useImperativeHandle(handleRef, () => ({ open: openMenu }), [openMenu])
 
@@ -213,7 +221,7 @@ export const PermissionModeSelector = forwardRef<PermissionModeSelectorHandle, P
     open: open && !isMobile,
     triggerRef,
     panelRef: menuRef,
-    onClose: closeMenu,
+    onClose: closePanel,
     align: menuAlign === 'right' ? 'end' : 'start',
     width: 340,
     gap: 8,
@@ -229,7 +237,38 @@ export const PermissionModeSelector = forwardRef<PermissionModeSelectorHandle, P
     onClose: closePicker,
   })
 
-  if (engine?.state === 'active' && (!engine.canConfigure || !runtimeModes?.length)) return null
+  if (!canConfigure) return null
+  const applyMode = (mode: PermissionMode) => {
+    if (canInteract(mode)) {
+      if (isControlled) onChange?.(mode)
+      else if (activeTabId) setSessionPermissionMode(activeTabId, mode)
+    }
+    closePanel()
+  }
+
+  const confirmAuto = async () => {
+    if (consentRequest.current) return
+    if (!canInteract('auto')) return closePanel()
+    const request = Symbol()
+    consentRequest.current = request
+    setPanel('saving')
+    try {
+      // The phone bridge permits a mode change, never a saved prompt exemption.
+      if (!workspace && !autoModeOptInAccepted) await acceptAutoModeOptIn()
+      if (consentRequest.current === request) applyMode('auto')
+    } catch (error) {
+      if (consentRequest.current !== request) return
+      if (!canInteract('auto')) return closePanel()
+      setPanel('auto')
+      useUIStore.getState().addToast({
+        type: 'error',
+        message: error instanceof Error ? error.message : t('common.error'),
+      })
+    } finally {
+      if (consentRequest.current === request) consentRequest.current = undefined
+    }
+  }
+
   const availableModes = PERMISSION_ITEMS.filter(item => {
     if (item.value === 'plan' && (lean || (!isControlled && activeSession?.agentProfile === 'lean'))) return false
     return engine?.state !== 'active' || runtimeModes?.some(mode => mode === item.value)
@@ -248,31 +287,10 @@ export const PermissionModeSelector = forwardRef<PermissionModeSelectorHandle, P
             ? `${menuId}-${item.value}-badge ${menuId}-${item.value}-description`
             : `${menuId}-${item.value}-description`}
           onClick={() => {
-            const actionTabId = sessionId ?? useTabStore.getState().activeTabId
-            if (actionTabId !== interactionTabIdRef.current) {
-              setOpen(false)
-              setConfirmDialog(false)
-              setAutoDialog(false)
-              interactionTabIdRef.current = null
-              return
-            }
-            if (item.value === 'auto' && item.value !== currentMode) {
-              setOpen(false)
-              setAutoDialog(true)
-              return
-            }
-            if (item.value === 'bypassPermissions') {
-              setOpen(false)
-              setConfirmDialog(true)
-              return
-            }
-            if (isControlled) {
-              onChange?.(item.value)
-            } else {
-              if (actionTabId) setSessionPermissionMode(actionTabId, item.value)
-            }
-            setOpen(false)
-            interactionTabIdRef.current = null
+            if (!canInteract(item.value)) return closePanel()
+            if (item.value === 'auto' && item.value !== currentMode) return setPanel('auto')
+            if (item.value === 'bypassPermissions') return setPanel('bypass')
+            applyMode(item.value)
           }}
           className={`${COMPOSER_MENU_ITEM} [overflow-wrap:anywhere] ${isMobile ? 'min-h-11' : ''} ${item.value === currentMode ? COMPOSER_MENU_ITEM_ACTIVE : ''}`}
         >
@@ -322,12 +340,8 @@ export const PermissionModeSelector = forwardRef<PermissionModeSelectorHandle, P
           openMenu(event.key === 'ArrowUp' ? 'last' : 'first')
         }}
         onClick={() => {
-          if (open) {
-            closeMenu()
-            interactionTabIdRef.current = null
-            return
-          }
-          openMenu()
+          if (open) closePanel()
+          else openMenu()
         }}
         disabled={disabled}
         aria-label={modeLabel}
@@ -360,7 +374,7 @@ export const PermissionModeSelector = forwardRef<PermissionModeSelectorHandle, P
         isMobile ? (
           <MobileBottomSheet
             open={open}
-            onClose={closeMenu}
+            onClose={closePanel}
             title={t('permMode.executionPermissions')}
             closeLabel={t('tabs.close')}
             ariaLabel={t('permMode.executionPermissions')}
@@ -393,11 +407,8 @@ export const PermissionModeSelector = forwardRef<PermissionModeSelectorHandle, P
       )}
 
       <ActionDialog
-        open={confirmDialog}
-        onClose={() => {
-          setConfirmDialog(false)
-          interactionTabIdRef.current = null
-        }}
+        open={panel === 'bypass'}
+        onClose={closePanel}
         title={t('permMode.enableBypassTitle')}
         width={420}
         body={(
@@ -432,74 +443,22 @@ export const PermissionModeSelector = forwardRef<PermissionModeSelectorHandle, P
         actions={[
           {
             label: t('common.cancel'),
-            onClick: () => {
-              setConfirmDialog(false)
-              interactionTabIdRef.current = null
-            },
+            onClick: closePanel,
             variant: 'secondary',
           },
           {
             label: t('permMode.enableBypassBtn'),
-            onClick: () => {
-              const actionTabId = sessionId ?? useTabStore.getState().activeTabId
-              if (actionTabId !== interactionTabIdRef.current) {
-                setConfirmDialog(false)
-                interactionTabIdRef.current = null
-                return
-              }
-              if (isControlled) {
-                onChange?.('bypassPermissions')
-              } else if (actionTabId) {
-                setSessionPermissionMode(actionTabId, 'bypassPermissions')
-              }
-              setConfirmDialog(false)
-              interactionTabIdRef.current = null
-            },
+            onClick: () => applyMode('bypassPermissions'),
             variant: 'danger',
           },
         ]}
       />
 
       <AutoModeOptInDialog
-        open={autoDialog}
+        open={panel === 'auto' || autoConsentPending}
         loading={autoConsentPending}
-        onClose={() => {
-          if (autoConsentPending) return
-          setAutoDialog(false)
-          interactionTabIdRef.current = null
-        }}
-        onConfirm={async () => {
-          const actionTabId = sessionId ?? useTabStore.getState().activeTabId
-          if (actionTabId !== interactionTabIdRef.current) {
-            setAutoDialog(false)
-            interactionTabIdRef.current = null
-            return
-          }
-
-          setAutoConsentPending(true)
-          try {
-            // The phone bridge permits a mode change, never a saved prompt exemption.
-            if (!workspace && !autoModeOptInAccepted) {
-              await acceptAutoModeOptIn()
-            }
-            const confirmedTabId = sessionId ?? useTabStore.getState().activeTabId
-            if (confirmedTabId !== interactionTabIdRef.current) return
-            if (isControlled) {
-              onChange?.('auto')
-            } else if (confirmedTabId) {
-              setSessionPermissionMode(confirmedTabId, 'auto')
-            }
-            setAutoDialog(false)
-            interactionTabIdRef.current = null
-          } catch (err) {
-            useUIStore.getState().addToast({
-              type: 'error',
-              message: err instanceof Error ? err.message : t('common.error'),
-            })
-          } finally {
-            setAutoConsentPending(false)
-          }
-        }}
+        onClose={() => { if (!consentRequest.current) closePanel() }}
+        onConfirm={confirmAuto}
       />
     </div>
   )

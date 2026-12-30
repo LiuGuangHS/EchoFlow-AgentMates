@@ -1,12 +1,18 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useLayoutEffect, useReducer, useState } from 'react'
 import { ArrowLeft, PackageCheck } from 'lucide-react'
+import { useShallow } from 'zustand/react/shallow'
 import { useTranslation } from '@/i18n'
 import { useUIStore } from '@/stores/uiStore'
+import { useChatStore, usesNativeAgent } from '@/stores/chatStore'
+import { MARKET_TAB_ID, useTabStore } from '@/stores/tabStore'
+import { useTeamStore } from '@/stores/teamStore'
 import { cx } from '@/lib/cx'
 import { Button } from '@/components/ui/Button'
+import { EmptyState } from '@/components/ui/EmptyState'
+import { MobileBottomSheet } from '@/components/ui/MobileBottomSheet'
 import { SegmentedControl } from '@/components/ui/SegmentedControl'
 import { SelectField } from '@/components/ui/SelectField'
-import { PluginDetail } from '@/components/plugins/PluginDetail'
+import { PluginCapabilityList, PluginDetail } from '@/components/plugins/PluginDetail'
 import { PluginList } from '@/components/plugins/PluginList'
 import { usePluginStore } from '@/stores/pluginStore'
 import { McpSettings } from '@/pages/McpSettings'
@@ -15,12 +21,19 @@ import { Connectors } from '@/pages/Connectors'
 import { Market } from '@/pages/Market'
 import { ExpertMarket } from '@/components/expertMarket/ExpertMarket'
 import { InstalledSkills } from '@/pages/InstalledSkills'
+import { ExtensionListFeedback } from '@/components/skills/ExtensionListFeedback'
 import { MarketplaceBrowser } from '@/components/plugins/MarketplaceBrowser'
 import { ConnectorMarket } from '@/components/mainStationExt/ConnectorMarket'
 import { ScenePlaybookMarket } from '@/components/mainStationExt/ScenePlaybookMarket'
-import { getPhoneWorkspace } from '@/lib/phoneWorkspace'
+import { getPhoneWorkspace, isPhoneWorkspaceMode } from '@/lib/phoneWorkspace'
+import { getSessionBrowsablePath } from '@/lib/sessionWorkspace'
+import { publicAssetPath } from '@/lib/publicAsset'
+import { isComposerReferenceVisible } from '@/lib/composerCapabilityVisibility'
 import { useSessionStore } from '@/stores/sessionStore'
-import { composerReferencesApi } from '@/api/composerReferences'
+import { draftRuntimeKey, useSessionRuntimeStore } from '@/stores/sessionRuntimeStore'
+import { useProviderStore } from '@/stores/providerStore'
+import { subscribeConnection } from '@/api/connectionLifetime'
+import { composerReferencesApi, mentionProviderId } from '@/api/composerReferences'
 import { ComposerReferenceMenu } from '@/components/chat/ComposerReferenceMenu'
 import { ComposerReferenceDetail } from '@/components/chat/ComposerReferenceDetail'
 import { SearchField } from '@/components/ui/SearchField'
@@ -42,36 +55,122 @@ function ManagedExtensions({ view }: { view: ManagementView }) {
 
 type ReferenceKind = ComposerReferenceCandidate['kind']
 
-export function InstalledReferences({ kind }: { kind?: ReferenceKind }) {
-  const activeDir = useSessionStore(state => state.sessions.find(session => session.id === state.activeSessionId)?.workDir)
-  const draftDir = useUIStore(state => state.newSessionDraft?.workDir)
-  const cwd = activeDir || draftDir || getPhoneWorkspace()?.projectRoot || ''
-  return <ReferenceDirectory key={JSON.stringify([cwd, kind])} cwd={cwd} kind={kind} />
+function capabilityNames(values?: string[]) {
+  if (!Array.isArray(values)) return []
+  const names = values.filter(name => typeof name === 'string').map(name => name.trim())
+  return [...new Set(names.filter(Boolean))]
 }
 
-function ReferenceDirectory({ cwd, kind }: { cwd: string; kind?: ReferenceKind }) {
+export function InstalledReferences({ kind }: { kind?: ReferenceKind }) {
+  const t = useTranslation()
+  const [connection, reset] = useReducer((value: number) => value + 1, 0)
+  useLayoutEffect(() => subscribeConnection(reset), [])
+  const workspace = getPhoneWorkspace()
+  const session = useSessionStore(state => state.sessions.find(item => item.id === state.activeSessionId))
+  const draft = useUIStore(state => state.newSessionDraft) ?? workspace?.newDraft
+  const sessionDir = getSessionBrowsablePath(session)
+  const sessionId = sessionDir ? session?.id : undefined
+  const member = useTeamStore(state => !!sessionId && !!state.getMemberBySessionId(sessionId))
+  const subagent = useTabStore(state => !!sessionId && state.tabs.some(tab => tab.sessionId === sessionId && tab.type === 'subagent'))
+  const { native, engine, runId, launchDir } = useChatStore(useShallow(state => {
+    const chat = sessionId ? state.sessions[sessionId] : undefined
+    return {
+      native: usesNativeAgent(chat),
+      engine: chat?.antigravity,
+      runId: chat?.runtimeSnapshot?.runId,
+      launchDir: chat?.messages.length ? undefined : chat?.repositoryLaunchDraft?.workDir,
+    }
+  }))
+  const localSkills = engine?.state === 'active' && engine.localSkills === true
+  const bound = engine?.state === 'active' || engine?.state === 'pending' || engine?.state === 'resume'
+  const useLaunchDir = !session?.messageCount && !bound && session?.workspaceState !== 'worktree_removed'
+  const cwd = (useLaunchDir && launchDir) || sessionDir || draft?.workDir || ''
+  // A draft retains its runtime selection when its launch directory changes.
+  const runtimeKey = sessionId ?? (draft && draftRuntimeKey(draft.origin ?? draft.workDir))
+  const selection = useSessionRuntimeStore(state => runtimeKey ? state.selections[runtimeKey] : undefined)
+  const providerId = mentionProviderId(selection)
+  const inheritedProvider = useProviderStore(state => providerId ? undefined : state.activeId)
+  const lean = !!sessionId && session?.agentProfile === 'lean'
+  if (member || subagent || native || (bound && !localSkills)) {
+    return <EmptyState title={t('settings.runtime.antigravity.unsupported')} />
+  }
+  const context = JSON.stringify([connection, runtimeKey, cwd, providerId, inheritedProvider, lean, kind, localSkills, runId])
+  return <ReferenceDirectory key={context} cwd={cwd} kind={kind} providerId={providerId} lean={lean} localSkills={localSkills} />
+}
+
+function ReferenceDirectory({ cwd, kind, providerId, lean, localSkills }: {
+  cwd: string
+  kind?: ReferenceKind
+  providerId?: string
+  lean: boolean
+  localSkills: boolean
+}) {
   const t = useTranslation()
   const [query, setQuery] = useState('')
+  const [attempt, retry] = useReducer((value: number) => value + 1, 0)
   const [references, setReferences] = useState<ComposerReferenceCandidate[] | null>()
   const [selected, setSelected] = useState<ComposerMention | null>(null)
   useEffect(() => {
     let active = true
-    void composerReferencesApi.list(cwd || undefined).then(({ skills, plugins }) => {
-      if (active) setReferences(kind === 'skill' ? skills : kind === 'plugin' ? plugins : [...skills, ...plugins])
+    setReferences(undefined)
+    function load() {
+      const directory = cwd || undefined
+      if (localSkills) return composerReferencesApi.list(directory, undefined, undefined, 'antigravity')
+      if (providerId || lean) return composerReferencesApi.list(directory, providerId, lean ? 'lean' : undefined)
+      return composerReferencesApi.list(directory)
+    }
+    void load().then(({ skills, plugins }) => {
+      if (!active) return
+      // Hosts predating plugin mentions only return skills.
+      const items = lean || localSkills ? skills : [...skills, ...(plugins ?? [])]
+      setReferences(items.filter(item => (!kind || item.kind === kind) && isComposerReferenceVisible(item)))
     }).catch(() => {
       if (active) setReferences(null)
     })
     return () => { active = false }
-  }, [cwd, kind])
+  }, [cwd, kind, providerId, lean, localSkills, attempt])
   const search = t(kind === 'skill' ? 'settings.skills.searchLabel' : kind === 'plugin'
     ? 'extensions.searchPlugins' : 'mobile.workspace.searchExtensions')
+  const plugin = selected?.kind === 'plugin'
+    ? references?.find(item => item.kind === 'plugin' && item.id === selected.id)
+    : undefined
+  const skills = capabilityNames(plugin?.skillNames)
+  const servers = capabilityNames(plugin?.mcpServerNames)
+  const workspace = getPhoneWorkspace()
+  const browseConnectors = workspace && (workspace.remote || !workspace.projectRoot) && (
+    <Button variant="secondary" className="min-h-11" onClick={() => {
+      setSelected(null)
+      useUIStore.getState().setPendingMarketTarget({ section: 'connectors' })
+      useTabStore.getState().openTab(MARKET_TAB_ID, t('sidebar.extensions'), 'market')
+    }}>
+      {t('chat.capabilities.connectorsBrowse')}
+    </Button>
+  )
   return <div className={cx(!kind && EXTENSION_PAGE_COLUMN, !kind && 'py-4', 'flex min-h-0 flex-col gap-3')}>
-    {kind && <SettingsPageHeader title={t(kind === 'skill' ? 'settings.tab.skills' : 'settings.tab.plugins')} />}
+    {kind && <SettingsPageHeader title={t(kind === 'skill' ? 'settings.tab.skills' : 'settings.tab.plugins')}
+      action={kind === 'plugin' && browseConnectors} />}
     <SearchField size="xl" value={query} onChange={setQuery} label={search} placeholder={search} clearLabel={t('common.clearSearch')} />
-    <ComposerReferenceMenu id="installed-references" embedded touch browseReferences cwd={cwd}
-      references={references ?? []} referencesLoading={references === undefined} referencesError={references === null}
-      filter={query} onSelect={mention => setSelected({ ...mention, tokenOrdinal: 0 })} />
-    <ComposerReferenceDetail mention={selected} onClose={() => setSelected(null)} />
+    {references === null ? (
+      <ExtensionListFeedback error={t('chat.referencesLoadFailed')} retry={retry} />
+    ) : (
+      <ComposerReferenceMenu id="installed-references" embedded touch browseReferences cwd={cwd}
+        references={references ?? []} referencesLoading={references === undefined}
+        filter={query} onSelect={mention => setSelected({ ...mention, tokenOrdinal: 0 })} />
+    )}
+    {selected && plugin && (skills.length > 0 || servers.length > 0) ? (
+      <MobileBottomSheet open onClose={() => setSelected(null)} closeLabel={t('common.close')}
+        title={selected.label} panelClassName="[overflow-wrap:anywhere]" contentClassName="space-y-3 p-4">
+        <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--color-text-tertiary)]">
+          {selected.icon && <img src={publicAssetPath(selected.icon)} alt="" className="h-5 w-5 shrink-0" />}
+          {t('chat.referencePlugins')}
+          <span className="font-mono">{plugin.id}</span>
+        </div>
+        {selected.description && <p className="whitespace-pre-wrap text-[13px] leading-6">{selected.description}</p>}
+        {skills.length > 0 && <PluginCapabilityList kind="skills" items={skills} />}
+        {servers.length > 0 && <PluginCapabilityList kind="mcpServers" items={servers} />}
+        {browseConnectors}
+      </MobileBottomSheet>
+    ) : <ComposerReferenceDetail mention={selected} onClose={() => setSelected(null)} />}
   </div>
 }
 
@@ -84,8 +183,9 @@ export function ExtensionMarket() {
   const [legacyMarketplace, setLegacyMarketplace] = useState(false)
   const [focusConnectorId, setFocusConnectorId] = useState<string>()
   const pendingTarget = useUIStore(state => state.pendingMarketTarget)
-  const paired = !!workspace && !workspace.projectRoot
+  const paired = !!workspace && (workspace.remote || !workspace.projectRoot)
   const showConnectors = paired && section === 'connectors'
+  const installedSection = section === 'skills' ? 'skills' : 'plugins'
   // The composer's + menu opens the market at a section, or straight at one
   // connector's detail. Consumed once, so reopening the tab later starts fresh.
   useEffect(() => {
@@ -96,6 +196,7 @@ export function ExtensionMarket() {
     setFocusConnectorId(pendingTarget.connectorId)
     useUIStore.getState().setPendingMarketTarget(null)
   }, [pendingTarget])
+  if (!workspace && isPhoneWorkspaceMode()) return null
   const managedSection = section === 'plugins' || section === 'skills'
   const myLabel = t(section === 'plugins' ? 'extensions.myPlugins' : section === 'skills' ? 'extensions.mySkills' : 'expertMarket.tabLabel')
   const description = section === 'plugins'
@@ -119,6 +220,16 @@ export function ExtensionMarket() {
             { value: 'plugins', label: t('market.installedFilter.installed') },
             { value: 'connectors', label: t('mainStationExt.tabConnectors') },
           ]} />}
+        {workspace && !paired && (
+          <SegmentedControl
+            label={t('extensions.sections')} className="min-h-11 [&_button]:min-h-11"
+            value={installedSection} onChange={setSection}
+            items={[
+              { value: 'plugins', label: t('extensions.myPlugins') },
+              { value: 'skills', label: t('extensions.mySkills') },
+            ]}
+          />
+        )}
         {!workspace && <div className="flex min-w-0 flex-wrap items-center gap-2">
           {managing && section === 'plugins' && (
             <SelectField<ManagementView> size="md" label={t('extensions.manageType')} labelHidden
@@ -146,10 +257,12 @@ export function ExtensionMarket() {
       {/* Curated skill packages are not offered for now. Their catalog, lock
           file and installer stay in src/services/connectors, so restoring the
           previous featured row is a change to the skills branch below. */}
-      {workspace ? <>
+      {paired ? <>
         <div hidden={showConnectors} className="min-h-0 overflow-y-auto"><InstalledReferences /></div>
         {showConnectors && <Connectors readOnly focusConnectorId={focusConnectorId} onFocusHandled={() => setFocusConnectorId(undefined)} />}
-      </> : section === 'experts'
+      </> : workspace
+        ? installedSection === 'skills' ? <InstalledSkills /> : <ManagedExtensions view="plugins" />
+        : section === 'experts'
         ? <ExpertMarket />
         : section === 'connectors'
           ? <ConnectorMarket />

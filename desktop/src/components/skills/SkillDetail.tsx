@@ -4,6 +4,7 @@ import { useSkillStore } from '../../stores/skillStore'
 import { useTranslation } from '../../i18n'
 import { useUIStore } from '../../stores/uiStore'
 import { ApiError } from '../../api/client'
+import { connectionSignal, subscribeConnection } from '../../api/connectionLifetime'
 import { marketApi } from '../../api/market'
 import { mergeMarketRemoval, useMarketStore } from '../../stores/marketStore'
 import { SkillDetailView, type SkillDetailMetaItem } from '../market/SkillDetailView'
@@ -12,17 +13,32 @@ import { Button } from '@/components/ui/Button'
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
 import { CopyButton } from '@/components/ui/CopyButton'
 import { LoadingState } from '@/components/ui/LoadingState'
+import { useExtensionWorkspace } from './useExtensionWorkspace'
 
 export function SkillDetail({ embedded = false }: { embedded?: boolean }) {
   const {
     selectedSkill, selectedSkillReturnTab, selectedSkillContext,
     isDetailLoading, clearSelection, fetchSkills, fetchSkillDetail, error,
   } = useSkillStore()
+  const { cwd, available, readOnly } = useExtensionWorkspace()
+  const stale = !available || (readOnly && selectedSkillContext !== cwd)
   const t = useTranslation()
   const checkHintId = useId()
   const [unverified, setUnverified] = useState<typeof selectedSkill>(null)
   const [target, setTarget] = useState<typeof selectedSkill>(null)
   const [removing, setRemoving] = useState<typeof selectedSkill>(null)
+
+  useEffect(() => {
+    if (stale) clearSelection()
+    if (readOnly) setTarget(null)
+  }, [clearSelection, readOnly, stale])
+
+  useEffect(() => subscribeConnection(() => {
+    setTarget(null)
+    setRemoving(null)
+    setUnverified(null)
+    clearSelection()
+  }), [clearSelection])
 
   useEffect(() => useSkillStore.subscribe((state, previous) => {
     if (state.isDetailLoading || state.selectedSkill !== previous.selectedSkill ||
@@ -85,6 +101,7 @@ export function SkillDetail({ embedded = false }: { embedded?: boolean }) {
     return items
   }, [selectedSkill, t])
 
+  if (stale) return null
   if (isDetailLoading) {
     return <LoadingState label={t('common.loading')} labelHidden />
   }
@@ -97,15 +114,23 @@ export function SkillDetail({ embedded = false }: { embedded?: boolean }) {
   const name = skillMeta.displayName || skillMeta.name
   const removalName = owner ? `${name} · @${owner}` : name
   const uninstalling = removing === selectedSkill
-  const localMarketSkill = marketMeta && skillMeta.source === 'user' && skillMeta.rootFlavor !== 'agents' &&
+  const userSkill = skillMeta.source === 'user' && skillMeta.rootFlavor !== 'agents'
+  const localMarketSkill = marketMeta && userSkill &&
     marketMeta.id === `${marketMeta.source}:${marketMeta.slug}` && marketMeta.slug.toLowerCase() === skillMeta.name &&
     (marketMeta.source === 'skillhub' || marketMeta.source === 'clawhub')
+  // An explicit null also covers a marker whose files failed local inspection.
+  let version: string | null | undefined = userSkill && skillMeta.installedVersion === null ? null : skillMeta.version
+  if (localMarketSkill && version !== null) {
+    const identified = marketMeta.source === 'skillhub' || owner
+    const release = skillMeta.installedVersion ?? marketMeta.version
+    version = identified ? release?.trim() || null : null
+  }
   // The host-local instance binds both the directory and its files, and expires on restart.
   const confirmation = localUninstall ?? marketUninstallToken
-  const canUninstall = localMarketSkill && unverified !== selectedSkill && confirmation &&
+  const canUninstall = !readOnly && localMarketSkill && unverified !== selectedSkill && confirmation &&
     (!localUninstall || localUninstall.dirName === skillMeta.name) &&
     /^[a-f0-9]{64}$/.test(typeof confirmation === 'string' ? confirmation : confirmation.instanceId)
-  const needsCheck = localMarketSkill && !canUninstall
+  const needsCheck = !readOnly && localMarketSkill && !canUninstall
   const hint = needsCheck ? (
     error ? t('market.detail.loadError') : unverified === selectedSkill ? t('remoteHost.skillChanged') :
     <>
@@ -117,21 +142,26 @@ export function SkillDetail({ embedded = false }: { embedded?: boolean }) {
   const description = entryFile ? (entryFile.body ?? entryFile.content) : ''
   const descriptionFrontmatter = entryFile?.frontmatter
 
+  const connection = connectionSignal()
   const isCurrent = () => {
     const state = useSkillStore.getState()
-    return !state.isDetailLoading && state.selectedSkill === selectedSkill && state.selectedSkillContext === selectedSkillContext
+    return !connection.aborted && !state.isDetailLoading && state.selectedSkill === selectedSkill && state.selectedSkillContext === selectedSkillContext
   }
 
   const runUninstall = async () => {
     if (!canUninstall || target !== selectedSkill || uninstalling || !isCurrent()) return
+    const before = useMarketStore.getState()
     setRemoving(selectedSkill)
     try {
-      if (typeof confirmation === 'string') {
-        await marketApi.uninstall(marketMeta.id, { local: true, uninstallToken: confirmation })
-      } else {
-        await marketApi.uninstallLocal(confirmation)
-      }
-      useMarketStore.setState(state => mergeMarketRemoval(state, marketMeta.id, owner))
+      const result = typeof confirmation === 'string'
+        ? await marketApi.uninstall(marketMeta.id, { local: true, uninstallToken: confirmation })
+        : await marketApi.uninstallLocal(confirmation)
+      if (connection.aborted) return
+      if (!result.ok) throw new Error(t('common.error'))
+      useMarketStore.setState(state => mergeMarketRemoval(state, marketMeta.id, owner, null, {
+        before,
+        local: { dirName: skillMeta.name, owner, version: marketMeta.version, installedAt: marketMeta.installedAt },
+      }))
       if (!isCurrent()) return
       useUIStore.getState().addToast({
         type: 'success',
@@ -153,7 +183,7 @@ export function SkillDetail({ embedded = false }: { embedded?: boolean }) {
       }
       useUIStore.getState().addToast({ type: 'error', message })
     } finally {
-      setRemoving(current => current === selectedSkill ? null : current)
+      if (!connection.aborted) setRemoving(current => current === selectedSkill ? null : current)
     }
   }
 
@@ -187,39 +217,50 @@ export function SkillDetail({ embedded = false }: { embedded?: boolean }) {
     </Button>
   ) : undefined
 
+  const detail = (
+    <SkillDetailView
+      key={localUninstall?.instanceId ?? marketUninstallToken ?? selectedSkill.skillRoot}
+      framed={!embedded}
+      banner={hint && !readOnly ? (
+        <p
+          id={needsCheck ? checkHintId : undefined}
+          role={needsCheck && (error || unverified === selectedSkill) ? 'alert' : undefined}
+          className="mt-4 text-xs leading-5 text-[var(--color-text-tertiary)]"
+        >
+          {hint}
+        </p>
+      ) : undefined}
+      name={name}
+      version={version ?? undefined}
+      sourceLabel={t(`settings.skills.source.${skillMeta.source}`)}
+      summary={skillMeta.description}
+      installState={marketMeta ? 'installed' : undefined}
+      actions={actions}
+      meta={version === null
+        ? [...meta, { label: t('market.detail.installedVersion'), value: t('market.detail.unknownVersion') }]
+        : meta}
+      description={description}
+      descriptionFrontmatter={descriptionFrontmatter}
+      files={selectedSkill.files.map((f) => ({
+        path: f.path,
+        size: f.content.length,
+        language: f.language,
+      }))}
+      loadFile={loadFile}
+      onBack={handleBack}
+      backLabel={t('settings.skills.back')}
+    />
+  )
+  if (readOnly) {
+    return (
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col [overflow-wrap:anywhere] [&_button]:min-h-11">
+        {detail}
+      </div>
+    )
+  }
   return (
     <>
-      <SkillDetailView
-        key={localUninstall?.instanceId ?? marketUninstallToken ?? selectedSkill.skillRoot}
-        framed={!embedded}
-        banner={hint ? (
-          <p
-            id={needsCheck ? checkHintId : undefined}
-            role={needsCheck && (error || unverified === selectedSkill) ? 'alert' : undefined}
-            className="mt-4 text-xs leading-5 text-[var(--color-text-tertiary)]"
-          >
-            {hint}
-          </p>
-        ) : undefined}
-        name={name}
-        version={skillMeta.version}
-        sourceLabel={t(`settings.skills.source.${skillMeta.source}`)}
-        summary={skillMeta.description}
-        installState={marketMeta ? 'installed' : undefined}
-        actions={actions}
-        meta={meta}
-        description={description}
-        descriptionFrontmatter={descriptionFrontmatter}
-        files={selectedSkill.files.map((f) => ({
-          path: f.path,
-          size: f.content.length,
-          language: f.language,
-        }))}
-        loadFile={loadFile}
-        onBack={handleBack}
-        backLabel={t('settings.skills.back')}
-      />
-
+      {detail}
       <ConfirmDialog
         open={!!canUninstall && target === selectedSkill}
         onClose={() => setTarget(null)}

@@ -1,6 +1,6 @@
 import '@testing-library/jest-dom'
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { TraceCallRecord } from '../../../types/trace'
 import type { TraceCallsNear, TrajectoryRow } from '../../../types/trajectory'
 
@@ -20,6 +20,11 @@ vi.mock('../../../api/sessions', () => ({
 }))
 
 import { RawRequestTab } from './RawRequestTab'
+import { TrajectoryTable } from '../TrajectoryTable'
+import { useKeyboardShortcuts } from '@/hooks/useKeyboardShortcuts'
+import { useUIStore } from '@/stores/uiStore'
+import { FindInPageModal } from '@/components/search/FindInPageModal'
+import { registerConversationFindController } from '@/components/search/conversationFindBridge'
 import { clearTraceCallCache } from '../../../lib/trace/callCache'
 import { resetTraceSectionState } from '@/components/trace/detail/Section'
 import { useSettingsStore } from '../../../stores/settingsStore'
@@ -72,6 +77,329 @@ describe('RawRequestTab', () => {
     clearTraceCallCache()
     resetTraceSectionState()
     useSettingsStore.setState({ locale: 'en', traceCapture: { enabled: true, storageDir: '/tmp' }, setTraceCaptureEnabled })
+  })
+
+  describe('finding request text', () => {
+    const highlights = new Map<string, Set<Range>>()
+    const active = () => highlights.get('cc-find-active')?.values().next().value
+    const originalScroll = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollIntoView')
+
+    beforeEach(() => {
+      highlights.clear()
+      vi.stubGlobal('CSS', { ...globalThis.CSS, highlights })
+      vi.stubGlobal('Highlight', Set)
+      Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', { configurable: true, value: vi.fn() })
+    })
+
+    afterEach(() => {
+      vi.unstubAllGlobals()
+      if (originalScroll) Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', originalScroll)
+      else Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView')
+    })
+
+    function captured(messages: unknown[], id = 'match') {
+      const shell = call(id, 1, 8)
+      const preview = JSON.stringify({ ...REQUEST, messages })
+      const request = { ...shell.request, body: { ...shell.request.body, preview } }
+      getTraceCallsNear.mockResolvedValue({ captured: true, calls: [shell], locs: { [id]: '100-500' } })
+      getTraceCall.mockResolvedValue({ call: { ...shell, request } })
+    }
+
+    it('finds folded text in reading order without mounting the whole request and restores the manual fold', async () => {
+      const messages = Array.from({ length: 21 }, (_, index) => ({
+        role: 'user', content: `line ${index}`,
+      }))
+      messages[4]!.content = 'first amber, second amber'
+      messages[14]!.content = 'third amber'
+      messages[20]!.content = 'last amber'
+      captured(messages)
+      const view = (open: boolean) => (
+        <>
+          <RawRequestTab sessionId="s1" row={ROW} />
+          <FindInPageModal open={open} onClose={() => {}} />
+        </>
+      )
+      const root = render(view(true))
+      await screen.findByText('Show 13 earlier messages')
+      expect(screen.getAllByTestId('trace-message-user')).toHaveLength(8)
+      const field = screen.getByRole('searchbox', { name: 'Find' })
+      fireEvent.change(field, { target: { value: 'amber' } })
+      await screen.findByText('1 / 4')
+      expect(active()?.startContainer.textContent).toBe('first amber, second amber')
+      expect(active()?.startOffset).toBe(6)
+      expect(screen.queryByText('line 9')).not.toBeInTheDocument()
+      fireEvent.keyDown(field, { key: 'Enter' })
+      expect(active()?.startOffset).toBe(20)
+      fireEvent.keyDown(field, { key: 'Enter' })
+      expect(active()?.startContainer.textContent).toBe('third amber')
+      fireEvent.keyDown(field, { key: 'Enter' })
+      expect(active()?.startContainer.textContent).toBe('last amber')
+      fireEvent.keyDown(field, { key: 'Enter', shiftKey: true })
+      expect(active()?.startContainer.textContent).toBe('third amber')
+
+      root.rerender(view(false))
+      expect(highlights.size).toBe(0)
+      expect(screen.getAllByTestId('trace-message-user')).toHaveLength(8)
+      expect(screen.getByText('Show 13 earlier messages')).toBeInTheDocument()
+      expect(getTraceCall).toHaveBeenCalledExactlyOnceWith('s1', 'match', '100-500')
+    })
+
+    it('hands an open search back to the retained chat and drops hits on a different exchange', async () => {
+      captured(Array.from({ length: 21 }, (_, index) => ({ role: 'user', content: index === 6 ? 'violet hidden' : 'ordinary' })))
+      const chat = { search: vi.fn(() => 2), navigate: vi.fn(), clear: vi.fn() }
+      const releaseChat = registerConversationFindController(chat)
+      const view = (visible: boolean, row = ROW) => (
+        <>
+          <div className={visible ? 'hidden' : 'contents'}>retained chat</div>
+          <div data-testid="session-trajectory-panel" className={visible ? 'flex' : 'hidden'}>
+            <RawRequestTab sessionId="s1" row={row} />
+          </div>
+          <FindInPageModal open onClose={() => {}} />
+        </>
+      )
+      try {
+        const root = render(view(true))
+        await screen.findByText('Show 13 earlier messages')
+        const field = screen.getByRole('searchbox', { name: 'Find' })
+        fireEvent.change(field, { target: { value: 'violet' } })
+        await waitFor(() => expect(active()?.toString()).toBe('violet'))
+        expect(chat.search).not.toHaveBeenCalled()
+
+        root.rerender(view(false))
+        await screen.findByText('1 / 2')
+        expect(active()).toBeUndefined()
+        expect(screen.queryByText('violet hidden')).not.toBeInTheDocument()
+        fireEvent.keyDown(field, { key: 'Enter' })
+        expect(chat.navigate).toHaveBeenCalledWith(1)
+
+        root.rerender(view(true))
+        await waitFor(() => expect(active()?.toString()).toBe('violet'))
+        expect(chat.clear).toHaveBeenCalled()
+        expect(getTraceCall).toHaveBeenCalledTimes(1)
+        chat.search.mockClear()
+        captured([{ role: 'user', content: 'new exchange' }], 'second')
+        root.rerender(view(true, { ...ROW, id: 'a:msg_2' }))
+        await screen.findByText('new exchange')
+        await waitFor(() => expect(within(screen.getByRole('dialog')).getByRole('status')).toHaveTextContent(/^0$/))
+        expect(chat.search).not.toHaveBeenCalled()
+        expect(active()).toBeUndefined()
+        expect(getTraceCall).toHaveBeenCalledTimes(2)
+      } finally {
+        act(() => releaseChat())
+      }
+    })
+
+    it('returns from the shell find bar to the same table option only while it is selected and visible', async () => {
+      captured(Array.from({ length: 21 }, (_, i) => ({ role: 'user', content: i === 4 ? 'ochre hidden' : 'plain' })))
+      const closeDetail = vi.fn()
+      const previous = useUIStore.getState().activeModal
+      function Shell({ visible, selected }: { visible: boolean; selected: boolean }) {
+        useKeyboardShortcuts()
+        const open = useUIStore(state => state.activeModal === 'findInPage')
+        return <>
+          <div data-testid="trajectory-view" hidden={!visible}>
+            <TrajectoryTable
+              items={[{ type: 'row', key: ROW.id, row: ROW, turnStart: false, hiddenTools: null }]}
+              selectedId={selected ? ROW.id : null} collapsedTurns={new Set()} terms={[]} running={false}
+              onSelect={() => {}} onToggleTurn={() => {}} onEscape={closeDetail} scrollRequest={null}
+            />
+            {selected && <RawRequestTab sessionId="s1" row={ROW} />}
+          </div>
+          <FindInPageModal open={open} onClose={useUIStore.getState().closeModal} />
+        </>
+      }
+      const root = render(<Shell visible selected />)
+      try {
+        await screen.findByText('Show 13 earlier messages')
+        const table = screen.getByRole('listbox')
+        table.focus()
+        fireEvent.keyDown(table, { key: 'f', ctrlKey: true })
+        const field = screen.getByRole('searchbox', { name: 'Find' })
+        await waitFor(() => expect(field).toHaveFocus())
+        fireEvent.change(field, { target: { value: 'ochre' } })
+        await screen.findByText('1 / 1')
+        fireEvent.keyDown(field, { key: 'Escape' })
+        expect(table).toHaveFocus()
+        expect(table).toHaveAttribute('aria-activedescendant', screen.getByRole('option', { selected: true }).id)
+        expect(closeDetail).not.toHaveBeenCalled()
+        expect(screen.getByText('Show 13 earlier messages')).toBeVisible()
+
+        fireEvent.keyDown(table, { key: 'f', ctrlKey: true })
+        await waitFor(() => expect(screen.getByPlaceholderText('Find')).toHaveFocus())
+        root.rerender(<Shell visible={false} selected />)
+        fireEvent.click(screen.getByRole('button', { name: 'Close find bar' }))
+        expect(table).not.toHaveFocus()
+        root.rerender(<Shell visible selected />)
+        table.focus()
+        fireEvent.keyDown(table, { key: 'f', ctrlKey: true })
+        await waitFor(() => expect(screen.getByPlaceholderText('Find')).toHaveFocus())
+        root.rerender(<Shell visible selected={false} />)
+        fireEvent.click(screen.getByRole('button', { name: 'Close find bar' }))
+        expect(table).not.toHaveFocus()
+      } finally {
+        root.unmount()
+        useUIStore.setState({ activeModal: previous })
+      }
+    })
+
+    it('excludes the covered ledger and returns to the visible request tab in a drawer', async () => {
+      captured(Array.from({ length: 21 }, (_, i) => ({ role: 'user', content: i === 7 ? 'ochre match' : 'ordinary' })))
+      const view = (open: boolean) => (
+        <div data-testid="trajectory-view">
+          <div data-testid="trajectory-table" role="listbox" tabIndex={0}>
+            <div role="option" aria-selected="true">ochre ledger</div>
+          </div>
+          <aside data-testid="trajectory-detail" data-mode="drawer">
+            <button type="button" role="tab" aria-selected="true">Request</button>
+            <RawRequestTab sessionId="s1" row={ROW} />
+          </aside>
+          <FindInPageModal open={open} onClose={() => {}} />
+        </div>
+      )
+      const root = render(view(false))
+      await screen.findByText('Show 13 earlier messages')
+      const tab = screen.getByRole('tab')
+      tab.focus()
+      root.rerender(view(true))
+      const field = screen.getByPlaceholderText('Find')
+      await waitFor(() => expect(field).toHaveFocus())
+      fireEvent.change(field, { target: { value: 'ochre' } })
+      await screen.findByText('1 / 1')
+      expect(active()?.startContainer.textContent).toBe('ochre match')
+      fireEvent.click(screen.getByText('Show 12 earlier messages'))
+      expect(active()?.toString()).toBe('ochre')
+      expect(active()?.startContainer.isConnected).toBe(true)
+      root.rerender(view(false))
+      expect(screen.getAllByTestId('trace-message-user')).toHaveLength(21)
+      expect(tab).toHaveFocus()
+    })
+
+    it('centres the actual occurrence in a long result and stops counting at the search limit', async () => {
+      const output = 'header\n'.repeat(500) + 'ochre '.repeat(1200)
+      const messages = Array.from({ length: 300 }, (_, index) => ({
+        role: 'user', content: index === 150 ? [{ type: 'tool_result', content: output }] : 'plain',
+      }))
+      captured(messages)
+      const bounds = Object.getOwnPropertyDescriptor(Range.prototype, 'getBoundingClientRect')
+      Object.defineProperty(Range.prototype, 'getBoundingClientRect', {
+        configurable: true, value: () => new DOMRect(0, 4000, 20, 12),
+      })
+      try {
+        render(<>
+          <div role="tabpanel" className="overflow-y-auto"><RawRequestTab sessionId="s1" row={ROW} /></div>
+          <FindInPageModal open onClose={() => {}} />
+        </>)
+        await screen.findByText('Show 292 earlier messages')
+        const panel = screen.getByRole('tabpanel')
+        Object.defineProperty(panel, 'clientHeight', { value: 500 })
+        const field = screen.getByRole('searchbox', { name: 'Find' })
+        fireEvent.change(field, { target: { value: 'ochre' } })
+        await screen.findByText('1 / 1000')
+        expect(screen.getAllByTestId('trace-message-user')).toHaveLength(9)
+        expect(active()?.startOffset).toBe(3500)
+        expect(panel.scrollTop).toBeGreaterThan(3500)
+        expect(panel.scrollTop).toBeLessThan(4000)
+        fireEvent.keyDown(field, { key: 'Enter', shiftKey: true })
+        expect(screen.getByText('1000 / 1000')).toBeTruthy()
+        expect(active()?.startOffset).toBe(3500 + 999 * 6)
+      } finally {
+        if (bounds) Object.defineProperty(Range.prototype, 'getBoundingClientRect', bounds)
+        else Reflect.deleteProperty(Range.prototype, 'getBoundingClientRect')
+      }
+    })
+
+    it('searches the visible fallback only after a failed read and clears it before verifying a retry', async () => {
+      const shell = call('fallback', 1, 8)
+      const messages = Array.from({ length: 21 }, (_, i) => ({ role: 'user', content: i === 11 ? 'ochre preview' : 'line' }))
+      shell.request.body.preview = JSON.stringify({ messages })
+      getTraceCallsNear.mockResolvedValue({ captured: true, calls: [shell], locs: { fallback: '80-160' } })
+      let fail!: (error: Error) => void
+      let resolve!: (value: { call: TraceCallRecord }) => void
+      getTraceCall.mockReturnValueOnce(new Promise((_, reject) => { fail = reject }))
+        .mockReturnValueOnce(new Promise(done => { resolve = done }))
+      render(<><RawRequestTab sessionId="s1" row={ROW} /><FindInPageModal open onClose={() => {}} /></>)
+      await screen.findByTestId('trace-detail-loading')
+      fireEvent.change(screen.getByRole('searchbox', { name: 'Find' }), { target: { value: 'ochre' } })
+      await screen.findByText('0')
+      await act(async () => fail(new TypeError('offline')))
+      await screen.findByText('1 / 1')
+      expect(active()?.startContainer.textContent).toBe('ochre preview')
+      fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+      await screen.findByText('0')
+      expect(active()).toBeUndefined()
+      await act(async () => resolve({ call: { ...shell, sessionId: 'different' } }))
+      expect(screen.getByText(/No captured call matches/)).toBeVisible()
+      expect(screen.getByText('0')).toBeVisible()
+      expect(getTraceCall.mock.calls).toEqual([['s1', 'fallback', '80-160'], ['s1', 'fallback', '80-160']])
+    })
+
+    it('can reveal a literal Markdown source match that has no text node in the formatted message', async () => {
+      captured(Array.from({ length: 21 }, (_, i) => ({
+        role: 'assistant', content: i === 7 ? 'the **ochre** label' : 'ordinary',
+      })))
+      render(<><RawRequestTab sessionId="s1" row={ROW} /><FindInPageModal open onClose={() => {}} /></>)
+      await screen.findByText('Show 13 earlier messages')
+      const field = screen.getByPlaceholderText('Find')
+      fireEvent.change(field, { target: { value: '**ochre**' } })
+      await screen.findByText('1 / 1')
+      expect(active()?.toString()).toBe('**ochre**')
+      fireEvent.change(field, { target: { value: 'ochre' } })
+      await waitFor(() => expect(active()?.startContainer.parentElement?.tagName).toBe('STRONG'))
+    })
+
+    it('returns search to a retained request even when there is no underlying chat', async () => {
+      captured(Array.from({ length: 21 }, (_, i) => ({ role: 'user', content: i === 4 ? 'ochre hidden' : 'ordinary' })))
+      const view = (hidden: boolean) => (
+        <>
+          <div data-testid="session-trajectory-panel" aria-hidden={hidden}>
+            <RawRequestTab sessionId="s1" row={ROW} />
+          </div>
+          <FindInPageModal open onClose={() => {}} />
+        </>
+      )
+      const root = render(view(false))
+      await screen.findByText('Show 13 earlier messages')
+      fireEvent.change(screen.getByPlaceholderText('Find'), { target: { value: 'ochre' } })
+      await screen.findByText('1 / 1')
+      root.rerender(view(true))
+      await screen.findByText('0')
+      expect(active()).toBeUndefined()
+      root.rerender(view(false))
+      await waitFor(() => expect(active()?.startContainer.textContent).toBe('ochre hidden'))
+      expect(getTraceCall).toHaveBeenCalledTimes(1)
+    })
+
+    it('opens only the matching bodies and keeps manual section choices after clearing', async () => {
+      const rows = Array.from({ length: 250 }, (_, index) => ({ role: 'assistant', content: [{ type: 'text', text: `item ${index}` }] }))
+      captured([
+        { role: 'user', content: [{ type: 'text', text: '<system-reminder>amber header\nbody</system-reminder>' }] },
+        ...rows.slice(0, 70),
+        { role: 'assistant', content: [{ type: 'thinking', thinking: 'amber thought' }] },
+        { role: 'user', content: [{ type: 'tool_result', content: [{ type: 'text', text: 'amber output' }] }] },
+        ...rows.slice(70),
+      ])
+      render(<><RawRequestTab sessionId="s1" row={ROW} /><FindInPageModal open onClose={() => {}} /></>)
+      const section = await screen.findByRole('button', { name: /^Messages/ })
+      fireEvent.click(section)
+      fireEvent.click(screen.getByRole('button', { name: /^System prompt/ }))
+      const field = screen.getByRole('searchbox', { name: 'Find' })
+      fireEvent.change(field, { target: { value: 'amber' } })
+      await screen.findByText('1 / 3')
+      expect(active()?.startContainer.textContent).toContain('<system-reminder>')
+      fireEvent.keyDown(field, { key: 'Enter' })
+      expect(active()?.startContainer.textContent).toBe('amber thought')
+      expect(screen.getByRole('button', { name: /thinking/ })).toHaveAttribute('aria-expanded', 'true')
+      expect(section).toHaveAttribute('aria-expanded', 'true')
+      expect(screen.getAllByTestId(/^trace-message-/)).toHaveLength(9)
+      fireEvent.keyDown(field, { key: 'Enter' })
+      expect(active()?.startContainer.textContent).toBe('amber output')
+      expect(screen.queryByText('amber thought')).toBeNull()
+      fireEvent.change(field, { target: { value: '' } })
+      await waitFor(() => expect(section).toHaveAttribute('aria-expanded', 'false'))
+      expect(active()).toBeUndefined()
+      expect(screen.getByText('You are the harness system prompt.')).toBeVisible()
+      expect(getTraceCall).toHaveBeenCalledTimes(1)
+    })
   })
 
   it('shows the captured request and response of the closest call', async () => {

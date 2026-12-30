@@ -1,9 +1,9 @@
 import { useState, useEffect, useLayoutEffect, useCallback, useId, useRef, type ReactNode } from 'react'
 import { Bot, ChevronRight, CircleAlert, CircleCheck, ExternalLink, QrCode, TriangleAlert } from 'lucide-react'
-import { useAdapterStore } from '../stores/adapterStore'
+import { IM_PLATFORMS as IM_TABS, useAdapterStore, type ImPlatformKey as ImTab } from '../stores/adapterStore'
+import type { AdapterFileConfig, WhatsAppConfirmation } from '../types/adapter'
 import { adaptersApi } from '@/api/adapters'
 import { useSettingsConnection } from '@/pages/settings/RuntimeBehaviorSettings'
-import type { AdapterFileConfig } from '@/types/adapter'
 import { getDesktopHost } from '@/lib/desktopHost'
 import { useTranslation } from '../i18n'
 import { cx } from '@/lib/cx'
@@ -87,7 +87,6 @@ function WechatConnection() {
   </div>
 }
 
-type ImTab = 'telegram' | 'feishu' | 'wechat' | 'dingtalk' | 'whatsapp' | 'wecom' | 'qq' | 'slack'
 type ImPlatform = ImTab
 type AdapterUnbindTarget =
   | 'wechatAccount'
@@ -97,6 +96,8 @@ type AdapterUnbindTarget =
   | 'wecomBot'
   | 'qqBot'
   | 'slackApp'
+
+type PendingAdapterUnbind = Exclude<AdapterUnbindTarget, 'whatsappAccount'> | WhatsAppConfirmation
 
 const FEISHU_CREATE_BOT_URL = 'https://open.feishu.cn/page/openclaw?form=multiAgent'
 const IM_CONFIG_DOCS_URL = `${PRODUCT_IDENTITY.docsUrl}/im/`
@@ -117,17 +118,6 @@ const LINK_BUTTON = [
   'transition-[background-color,border-color] duration-150 hover:border-[var(--color-outline)] hover:bg-[var(--color-surface-hover)]',
   'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--color-surface)]',
 ].join(' ')
-
-const IM_TABS: readonly ImTab[] = [
-  'telegram',
-  'feishu',
-  'wechat',
-  'dingtalk',
-  'whatsapp',
-  'wecom',
-  'qq',
-  'slack',
-]
 
 type QrBindingState = {
   qrDataUrl: string | null
@@ -283,7 +273,7 @@ function adapterAccounts(config: AdapterFileConfig) {
     telegram: config.telegram?.botToken ?? '',
     feishu: config.feishu?.appId ?? '',
     wechat: config.wechat?.accountId ?? '',
-    whatsapp: config.whatsapp?.accountJid ?? '',
+    whatsapp: JSON.stringify([config.whatsapp?.accountJid, config.whatsapp?.bindingId]),
     dingtalk: config.dingtalk?.clientId ?? '',
     wecom: config.wecom?.botId ?? '',
     qq: config.qq?.appId ?? '',
@@ -296,7 +286,7 @@ type AdapterEdit = {
   value: string | boolean | string[]
 }
 
-function useAdapterDraft(config: AdapterFileConfig, updateConfig: (patch: Partial<AdapterFileConfig>) => Promise<void>) {
+function useAdapterDraft(config: AdapterFileConfig, updateConfig: ReturnType<typeof useAdapterStore.getState>['updateConfig']) {
   const [edits, setEdits] = useState<Record<string, AdapterEdit>>({})
   const submitted = useRef<{ edits: typeof edits; accounts: ReturnType<typeof adapterAccounts> }>()
 
@@ -344,7 +334,7 @@ function useAdapterDraft(config: AdapterFileConfig, updateConfig: (patch: Partia
     }
     submitted.current = { edits, accounts }
     try {
-      await updateConfig(patch)
+      await updateConfig(patch, config)
       if (useAdapterStore.getState().config === config) return
       setEdits(current => Object.fromEntries(Object.entries(current).filter(([key, edit]) => edit !== edits[key])))
     } finally {
@@ -365,6 +355,7 @@ function AdapterSettingsForm() {
   const {
     config,
     isLoading,
+    error: loadError,
     fetchConfig,
     updateConfig,
     generatePairingCode,
@@ -432,6 +423,7 @@ function AdapterSettingsForm() {
   const [whatsappStatus, setWhatsappStatus] = useState('')
   const [isWhatsAppBinding, setIsWhatsAppBinding] = useState(false)
   const [isUnbindingWhatsAppAccount, setIsUnbindingWhatsAppAccount] = useState(false)
+  const [whatsappUnbindFailed, setWhatsappUnbindFailed] = useState(false)
 
   // DingTalk
   const [dtClientId, setDtClientId] = field('dtClientId', config.dingtalk?.clientId ?? '', 'dingtalk')
@@ -480,8 +472,11 @@ function AdapterSettingsForm() {
   // Pairing
   const [pairingCode, setPairingCode] = useState<string | null>(null)
   const [isGenerating, setIsGenerating] = useState(false)
-  const [pendingUnbind, setPendingUnbind] = useState<{ platform: ImPlatform; userId: string | number } | null>(null)
-  const [pendingAdapterUnbind, setPendingAdapterUnbind] = useState<AdapterUnbindTarget | null>(null)
+  const [pendingUnbind, setPendingUnbind] = useState<{ platform: ImPlatform; userId: string | number; pairedAt: number | null } | null>(null)
+  const [unbindFailed, setUnbindFailed] = useState(false)
+  const unbindErrorId = useId()
+  const [pendingAdapterUnbind, setPendingAdapterUnbind] = useState<PendingAdapterUnbind | null>(null)
+  const pendingWhatsApp = typeof pendingAdapterUnbind === 'object' ? pendingAdapterUnbind : null
   const [isUnbinding, setIsUnbinding] = useState(false)
 
   useEffect(() => {
@@ -692,16 +687,14 @@ function AdapterSettingsForm() {
         allowedProjectRoots,
       }
 
-      const tgUsers = tgAllowedUsers
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean)
-        .map(Number)
-        .filter((n) => !isNaN(n))
-
+      const tgUsers = splitAllowedUsers(tgAllowedUsers)
+      const editedUsers = tgAllowedUsers !== (config.telegram?.allowedUsers?.join(', ') ?? '')
+      if (editedUsers && tgUsers.some(id => !/^\d+$/.test(id) || !Number.isSafeInteger(Number(id)) || Number(id) <= 0)) {
+        throw new Error(t('settings.adapters.telegramInvalidId'))
+      }
       patch.telegram = {
         botToken: tgBotToken,
-        allowedUsers: tgUsers.length ? tgUsers : [],
+        allowedUsers: editedUsers ? tgUsers.map(Number) : config.telegram?.allowedUsers ?? [],
       }
 
       const fsUsers = fsAllowedUsers
@@ -811,6 +804,7 @@ function AdapterSettingsForm() {
   }, [startWechatLogin])
 
   const handleWhatsAppBind = useCallback(async () => {
+    setWhatsappUnbindFailed(false)
     setIsWhatsAppBinding(true)
     setWhatsappStatus('')
     try {
@@ -884,22 +878,24 @@ function AdapterSettingsForm() {
   }, [unbindDingtalkBot, fetchConfig, t])
 
   const handleUnbindWhatsAppAccount = useCallback(async () => {
+    if (!pendingWhatsApp || isUnbindingWhatsAppAccount) return
     setIsUnbindingWhatsAppAccount(true)
+    setWhatsappUnbindFailed(false)
     setWhatsappStatus('')
+    setWhatsappQrUrl(null)
+    setWhatsappSessionKey(null)
     try {
-      await unbindWhatsAppAccount()
-      await fetchConfig()
-      setWhatsappQrUrl(null)
-      setWhatsappSessionKey(null)
+      await unbindWhatsAppAccount(pendingWhatsApp)
       setWhatsappStatus(t('settings.adapters.whatsappUnbound'))
-    } catch (err) {
-      setWhatsappStatus(err instanceof Error ? err.message : t('settings.adapters.whatsappUnbindFailed'))
+    } catch {
+      setWhatsappUnbindFailed(true)
     } finally {
       setIsUnbindingWhatsAppAccount(false)
       setIsWhatsAppBinding(false)
       setPendingAdapterUnbind(null)
+      await fetchConfig()
     }
-  }, [unbindWhatsAppAccount, fetchConfig, t])
+  }, [pendingWhatsApp, isUnbindingWhatsAppAccount, unbindWhatsAppAccount, fetchConfig, t])
 
   const handleUnbindFeishuApp = useCallback(async () => {
     setIsUnbindingFeishuApp(true)
@@ -957,21 +953,19 @@ function AdapterSettingsForm() {
     }
   }, [unbindSlackApp, t])
 
-  const handleUnbind = useCallback(async (platform: ImPlatform, userId: string | number) => {
-    setPendingUnbind({ platform, userId })
-  }, [])
-
   const confirmUnbind = useCallback(async () => {
-    if (!pendingUnbind) return
+    if (!pendingUnbind || isUnbinding) return
     setIsUnbinding(true)
     try {
-      await removePairedUser(pendingUnbind.platform, pendingUnbind.userId)
-      await fetchConfig()
-      setPendingUnbind(null)
+      await removePairedUser(pendingUnbind.platform, pendingUnbind.userId, pendingUnbind.pairedAt)
+    } catch {
+      setUnbindFailed(true)
     } finally {
+      setPendingUnbind(null)
       setIsUnbinding(false)
+      await fetchConfig()
     }
-  }, [pendingUnbind, removePairedUser, fetchConfig])
+  }, [pendingUnbind, isUnbinding, removePairedUser, fetchConfig])
 
   /**
    * Everything the account-unbind dialog needs, per target.
@@ -992,7 +986,7 @@ function AdapterSettingsForm() {
     },
     whatsappAccount: {
       label: t('settings.adapters.whatsappUnbindAccount'),
-      body: t('settings.adapters.whatsappUnbindAccountConfirm'),
+      body: `${pendingWhatsApp?.accountJid ?? ''} ${t('settings.adapters.whatsappUnbindAccountConfirm')}`,
       onConfirm: handleUnbindWhatsAppAccount,
       loading: isUnbindingWhatsAppAccount,
     },
@@ -1027,7 +1021,9 @@ function AdapterSettingsForm() {
       loading: isUnbindingSlackApp,
     },
   }
-  const adapterUnbind = pendingAdapterUnbind ? adapterUnbindTargets[pendingAdapterUnbind] : null
+  const adapterUnbind = pendingAdapterUnbind && adapterUnbindTargets[
+    typeof pendingAdapterUnbind === 'string' ? pendingAdapterUnbind : 'whatsappAccount'
+  ]
 
   // Collect all paired users across platforms
   const allPairedUsers = IM_TABS.flatMap((platform) =>
@@ -1039,6 +1035,15 @@ function AdapterSettingsForm() {
   const isPairingActive = pairingExpiry ? Date.now() < pairingExpiry : false
   const minutesLeft = pairingExpiry ? Math.max(0, Math.ceil((pairingExpiry - Date.now()) / 60000)) : 0
   const hasSavedFeishuCredentials = Boolean(config.feishu?.appId && config.feishu?.appSecret)
+
+  if (loadError) {
+    return (
+      <div className="flex flex-wrap items-center gap-3">
+        <span role="alert" className="text-sm text-[var(--color-error)]">{t('settings.adapters.loadFailed')}</span>
+        <Button size="sm" variant="secondary" onClick={() => void fetchConfig()}>{t('common.retry')}</Button>
+      </div>
+    )
+  }
 
   if (isLoading) {
     return (
@@ -1122,6 +1127,11 @@ function AdapterSettingsForm() {
                 <span className="font-mono text-[11px] tabular-nums text-[var(--color-text-tertiary)]">{allPairedUsers.length}</span>
               )}
             </div>
+            {unbindFailed && (
+              <p id={unbindErrorId} role="alert" className="mt-2 text-xs text-[var(--color-error)]">
+                {t('settings.adapters.unbindUserFailed')}
+              </p>
+            )}
             {allPairedUsers.length === 0 ? (
               <p className="mt-1 text-xs text-[var(--color-text-tertiary)]">{t('settings.adapters.noPairedUsers')}</p>
             ) : (
@@ -1132,15 +1142,21 @@ function AdapterSettingsForm() {
                     className="flex min-h-[36px] items-center gap-2 rounded-[var(--radius-sm)] px-2 py-1 transition-colors hover:bg-[var(--color-surface-hover)]"
                   >
                     <Badge size="xs">{t(`settings.adapters.platform.${user.platform}`)}</Badge>
-                    <span className="min-w-0 truncate text-[13px] text-[var(--color-text-primary)]">{user.displayName}</span>
-                    <span className="shrink-0 text-xs tabular-nums text-[var(--color-text-tertiary)]">
-                      {new Date(user.pairedAt).toLocaleDateString()}
-                    </span>
+                    <span className="min-w-0 truncate text-[13px] text-[var(--color-text-primary)]">{user.displayName || user.userId}</span>
+                    {user.pairedAt != null && (
+                      <span className="shrink-0 text-xs tabular-nums text-[var(--color-text-tertiary)]">
+                        {new Date(user.pairedAt).toLocaleDateString()}
+                      </span>
+                    )}
                     <Button
                       variant="danger-ghost"
                       size="sm"
                       className="ml-auto"
-                      onClick={() => handleUnbind(user.platform, user.userId)}
+                      aria-describedby={unbindFailed ? unbindErrorId : undefined}
+                      onClick={() => {
+                        setUnbindFailed(false)
+                        setPendingUnbind({ platform: user.platform, userId: user.userId, pairedAt: user.pairedAt ?? null })
+                      }}
                     >
                       {t('settings.adapters.unbind')}
                     </Button>
@@ -1514,12 +1530,18 @@ function AdapterSettingsForm() {
                         size="sm"
                         icon={<QrCode size={14} strokeWidth={1.75} aria-hidden="true" />}
                         onClick={handleWhatsAppBind}
+                        disabled={isUnbindingWhatsAppAccount}
                         loading={isWhatsAppBinding && !whatsappQrUrl}
                       >
                         {config.whatsapp?.accountJid ? t('settings.adapters.whatsappRebind') : t('settings.adapters.whatsappBind')}
                       </Button>
                       {config.whatsapp?.accountJid && (
-                        <Button variant="danger-ghost" size="sm" onClick={() => setPendingAdapterUnbind('whatsappAccount')} loading={isUnbindingWhatsAppAccount}>
+                        <Button variant="danger-ghost" size="sm" loading={isUnbindingWhatsAppAccount} onClick={() => {
+                          const account = config.whatsapp
+                          if (account?.accountJid) setPendingAdapterUnbind({
+                            accountJid: account.accountJid, bindingId: account.bindingId ?? null,
+                          })
+                        }}>
                           {t('settings.adapters.whatsappUnbindAccount')}
                         </Button>
                       )}
@@ -1535,6 +1557,9 @@ function AdapterSettingsForm() {
 
                 {!whatsappQrUrl && whatsappStatus && (
                   <p className={`mt-2 pl-5 ${STATUS_TEXT}`}>{whatsappStatus}</p>
+                )}
+                {whatsappUnbindFailed && (
+                  <p role="alert" className="mt-2 pl-5 text-xs text-[var(--color-error)]">{t('settings.adapters.whatsappUnbindFailed')}</p>
                 )}
               </div>
 

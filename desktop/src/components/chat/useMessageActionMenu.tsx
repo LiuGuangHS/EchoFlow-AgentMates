@@ -1,5 +1,6 @@
-import { useState, type ReactNode } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import { Copy, GitFork, Pencil, TextCursorInput } from 'lucide-react'
+import { connectionSignal, subscribeConnection } from '../../api/connectionLifetime'
 import { useTranslation } from '../../i18n'
 import { MobileBottomSheet } from '@/components/ui/MobileBottomSheet'
 import { useLongPress } from '../../hooks/useLongPress'
@@ -29,6 +30,9 @@ type MessageActionMenu = {
   sheet: ReactNode
 }
 
+// While the finger is still down Android can retarget the hold to the sheet title.
+const LONG_PRESS_CLASS = 'select-none [-webkit-touch-callout:none]'
+
 /**
  * Press and hold a message on a phone for its actions: copy, select text,
  * edit and resend, branch from here. On the desktop these are a hover bar
@@ -49,9 +53,15 @@ export function useMessageActionMenu({ copyText, branchAction, editAction, times
   const longPress = useLongPress({ onLongPress: () => setMode('actions'), disabled: !enabled || !hasActions })
   const close = () => setMode('closed')
 
+  useEffect(() => {
+    if (mode !== 'closed') return subscribeConnection(() => setMode('closed'))
+  }, [mode])
+
   const copy = async () => {
+    const owner = connectionSignal()
     close()
     const ok = await copyTextToClipboard(text)
+    if (owner.aborted) return
     useUIStore.getState().addToast({
       type: ok ? 'success' : 'error',
       message: ok ? t('common.copied') : t('common.copyFailed'),
@@ -69,6 +79,7 @@ export function useMessageActionMenu({ copyText, branchAction, editAction, times
         ariaLabel={t('chat.messageActions.title')}
         closeLabel={t('common.close')}
         testId="message-action-sheet"
+        panelClassName={LONG_PRESS_CLASS}
       >
         <div role="menu" aria-label={t('chat.messageActions.title')} className="flex flex-col p-2">
           {text ? (
@@ -130,7 +141,7 @@ export function useMessageActionMenu({ copyText, branchAction, editAction, times
   return {
     enabled,
     pressProps: longPress,
-    pressClassName: enabled && hasActions ? 'select-none [-webkit-touch-callout:none]' : '',
+    pressClassName: enabled && hasActions ? LONG_PRESS_CLASS : '',
     sheet,
   }
 }

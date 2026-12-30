@@ -1,7 +1,9 @@
 import { create } from 'zustand'
+import { normalizePathKey } from '../../../src/shared/projectPath'
+import { isLocalStoragePersistent } from '../lib/browserStorage'
 import { isSupportedDesktopSchema, readDesktopPersistenceVersion } from '../lib/legacyPreferenceMigration'
 import { readSessionRuntimePreference } from '../lib/persistenceMigrations'
-import { isPhoneWorkspaceMode } from '../lib/phoneWorkspace'
+import { getPhoneWorkspace, isPhoneWorkspaceMode, type PhoneWorkspace } from '../lib/phoneWorkspace'
 import { isSideChatSession } from '../lib/sideChatSessions'
 import type { RuntimeSelection } from '../types/runtime'
 import type { SessionListItem } from '../types/session'
@@ -18,6 +20,7 @@ export type SessionRuntimeOwner = 'desktop' | 'phone' | 'disconnected' |
   `h5:${string}` | `public:${string}` | `loopback:${string}`
 // A bundled document has no stable server identity. Its asset origin is shared by all devices.
 let activeStorageKey: string | null = isPhoneWorkspaceMode() ? null : STORAGE_KEY
+let activePhone: PhoneWorkspace | null = null
 // Session-list metadata can lag behind runtime changes or arrive out of order.
 // Protect local choices until the server confirms them. Object identity also
 // lets callers discard list responses started before a choice/confirmation.
@@ -39,6 +42,15 @@ const RETIRED_GROK_MODEL_IDS = new Set([
 ])
 
 export const DRAFT_RUNTIME_SELECTION_KEY = '__draft__'
+
+/** A phone project owns its draft selection even when the send directory changes. */
+export function draftRuntimeKey(origin?: string) {
+  return origin === undefined ? DRAFT_RUNTIME_SELECTION_KEY : `${DRAFT_RUNTIME_SELECTION_KEY}:${normalizePathKey(origin)}`
+}
+
+export function isDraftRuntimeKey(key?: string) {
+  return key === DRAFT_RUNTIME_SELECTION_KEY || !!key?.startsWith(DRAFT_RUNTIME_SELECTION_KEY + ':')
+}
 
 type SessionRuntimeStore = {
   selections: Record<string, RuntimeSelection>
@@ -128,6 +140,16 @@ function loadSelections(): Record<string, RuntimeSelection> {
     if (writable && current !== null && normalized.changed) {
       persistSelections(normalized.selections, Object.keys(parsed).filter(key => parsed[key] !== normalized.selections[key]))
     }
+    const unscoped = normalized.selections[DRAFT_RUNTIME_SELECTION_KEY]
+    if (activePhone && unscoped) {
+      const draft = activePhone.newDraft
+      const key = draftRuntimeKey(draft ? draft.origin ?? draft.workDir ?? '' : activePhone.projectRoot ?? '')
+      if (!normalized.selections[key]) {
+        normalized.selections[key] = unscoped
+        delete normalized.selections[DRAFT_RUNTIME_SELECTION_KEY]
+        if (writable) persistSelections(normalized.selections, [key], DRAFT_RUNTIME_SELECTION_KEY)
+      }
+    }
     return normalized.selections
   } catch {
     return {}
@@ -136,6 +158,7 @@ function loadSelections(): Record<string, RuntimeSelection> {
 
 function persistSelections(selections: Record<string, RuntimeSelection>, keys: string[], movedFrom?: string): boolean {
   if (!activeStorageKey) return true
+  if (activePhone && (!activePhone.connected || activePhone !== getPhoneWorkspace())) return false
   if (typeof localStorage === 'undefined') return false
   try {
     const { current, legacy, writable } = readSelections(activeStorageKey)
@@ -196,7 +219,7 @@ export const useSessionRuntimeStore = create<SessionRuntimeStore>((set) => ({
     set((state) => {
       const selection = state.selections[fromKey]
       if (!selection) return state
-      if (fromKey === DRAFT_RUNTIME_SELECTION_KEY) pendingRuntimes.add(selection)
+      if (isDraftRuntimeKey(fromKey)) pendingRuntimes.add(selection)
       const selections = { ...state.selections, [toKey]: selection }
       if (fromKey !== toKey && !isSideChatSession(toKey) && persistSelections(selections, [toKey], fromKey)) {
         delete selections[fromKey]
@@ -258,12 +281,17 @@ useSessionRuntimeStore.subscribe(({ selections }) => ownerSnapshots.add(selectio
 
 export function setSessionRuntimeOwner(owner: SessionRuntimeOwner) {
   const previous = activeStorageKey
+  const previousPhone = activePhone
+  activePhone = owner === 'phone' ? getPhoneWorkspace() : null
   if (owner === 'desktop') activeStorageKey = STORAGE_KEY
-  else if (owner === 'phone' || owner === 'disconnected') activeStorageKey = null
+  else if (owner === 'phone') {
+    // Bootstrap installs the device's preference mirror after welcome. Never load the shared asset origin.
+    activeStorageKey = activePhone?.connected && !isLocalStoragePersistent() ? STORAGE_KEY : null
+  } else if (owner === 'disconnected') activeStorageKey = null
   else activeStorageKey = `${STORAGE_KEY}:${owner}`
   ownerSnapshots = new WeakSet()
   // Renewing a credential invalidates outstanding lists, but keeps pending model choices.
-  const selections = activeStorageKey && previous === activeStorageKey
+  const selections = activeStorageKey && previous === activeStorageKey && previousPhone === activePhone
     ? { ...useSessionRuntimeStore.getState().selections }
     : loadSelections()
   useSessionRuntimeStore.setState({ selections })

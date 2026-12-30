@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { describeCron, isValidCron } from '../cronDescribe'
+import { describeCron, isValidCron, parseCron } from '../cronDescribe'
 
 // Simple mock t() that returns the key with params interpolated
 const t = (key: string, params?: Record<string, string | number>) => {
@@ -62,6 +62,13 @@ describe('describeCron', () => {
   it('invalid field count falls back to custom', () => {
     expect(describeCron('0 9 *', t)).toBe('cron.customSchedule')
   })
+})
+
+it('keeps weekday 7 literal on the old host clock without adding an invisible selection', () => {
+  const cron = '00 09 * * 1,07,1'
+  expect(parseCron(cron, true)).toMatchObject({ frequency: 'customCron', customCron: cron, selectedDays: [1] })
+  expect(parseCron('0 9 * * 7', true).selectedDays).toEqual([])
+  expect(parseCron(cron)).toMatchObject({ frequency: 'specificDays', selectedDays: [1, 0], time: '09:00' })
 })
 
 describe('isValidCron', () => {

@@ -75,6 +75,23 @@ afterEach(() => {
 })
 
 describe('phone workspace bootstrap', () => {
+  it.each(['local', 'lan', 'remote'])('shares the settings catalog with the native %s workspace', async host => {
+    const local = host === 'local'
+    const phone = await start(local ? localDevice : { name: 'Paired computer', remote: host === 'remote' })
+    for (const tab of ['mcp', 'agents', 'skills', 'plugins', 'providers', 'runtime', 'general', 'activity'] as const) {
+      expect(renderer.canOpenPhoneSettingsTab(tab, phone), tab).toBe(true)
+    }
+    for (const tab of ['network', 'data', 'memory'] as const) {
+      expect(renderer.canOpenPhoneSettingsTab(tab, phone), tab).toBe(local)
+    }
+    for (const tab of ['voice', 'computerUse'] as const) {
+      expect(renderer.canOpenPhoneSettingsTab(tab, phone), tab).toBe(!local)
+    }
+    for (const tab of ['h5Access', 'remoteHosts', 'terminal', 'browserUse', 'diagnostics'] as const) {
+      expect(renderer.canOpenPhoneSettingsTab(tab, phone), tab).toBe(false)
+    }
+  })
+
   it('sends generated files only to the local native picker and reports success, cancellation and failure', async () => {
     vi.useRealTimers()
     const phone = await start({ name: 'Computer', remote: true, fileExport: true })
@@ -1405,6 +1422,7 @@ describe('phone workspace bootstrap', () => {
     const phone = await start()
     phone.openFiles(sessionId)
     phone.navigate('settings')
+    phone.navigate('settings', 'permissions')
     phone.navigate('dashboard')
     phone.setBackEnabled(true)
     receive({ type: 'back' })
@@ -1414,6 +1432,7 @@ describe('phone workspace bootstrap', () => {
     expect(outbound.splice(0)).toEqual([
       { type: 'files', sessionId },
       { type: 'navigate', page: 'settings' },
+      { type: 'navigate', page: 'settings', section: 'permissions' },
       { type: 'navigate', page: 'dashboard' },
       { type: 'backEnabled', enabled: true },
       { type: 'backEnabled', enabled: false },
@@ -1447,6 +1466,66 @@ describe('phone workspace bootstrap', () => {
     receive({ type: 'settings', tab: 'providers' })
     expect(navigate.mock.calls).toEqual([['providers'], ['settings']])
     expect(outbound).toEqual([])
+  })
+
+  it.each([false, true])('hands off paired native settings rows once, including before the page mounts (remote=%s)', async remote => {
+    const phone = await start({ name: 'Computer', remote })
+    const navigate = vi.fn()
+    const stop = phone.onNativeMenuNavigate(navigate)
+    for (const [control, title] of [
+      ['permission', 'settings.general.defaultPermissionTitle'],
+      ['effort', 'settings.general.effortDefaultLabel'],
+      ['autoQuestion', 'settings.general.autoQuestionEnabled'],
+    ] as const) {
+      receive({ type: 'settings', tab: 'general', control })
+      expect(navigate).toHaveBeenLastCalledWith('settings')
+      expect(phone.takeSettingsControl()).toBe(title)
+      expect(phone.takeSettingsControl()).toBeUndefined()
+    }
+    receive({ type: 'settings', tab: 'general', control: 'permission' })
+    receive({ type: 'settings', tab: 'general' })
+    expect(phone.takeSettingsControl()).toBeUndefined()
+    receive({ type: 'settings', tab: 'general', control: 'effort' })
+    receive({ type: 'settings', tab: 'providers', control: 'permission' })
+    expect(navigate).toHaveBeenLastCalledWith('providers')
+    expect(phone.takeSettingsControl()).toBeUndefined()
+    receive({ type: 'settings', tab: 'general', control: 'constructor' } as unknown as WorkspaceEvent)
+    expect(phone.takeSettingsControl()).toBeUndefined()
+    receive({ type: 'settings', tab: 'general', control: 'autoQuestion' })
+    stop()
+    expect(phone.takeSettingsControl()).toBeUndefined()
+    receive({ type: 'settings', tab: 'general', control: 'effort' })
+    expect(phone.takeSettingsControl()).toBeUndefined()
+    expect(outbound).toEqual([])
+  })
+
+  it('locates local device settings once and keeps unqualified navigation at the tab level', async () => {
+    const phone = await start()
+    const navigate = vi.fn()
+    phone.onNativeMenuNavigate(navigate)
+    receive({ type: 'settings', tab: 'general', control: 'permission' })
+    expect(navigate).toHaveBeenCalledExactlyOnceWith('settings')
+    expect(phone.takeSettingsControl()).toBe('settings.general.defaultPermissionTitle')
+    receive({ type: 'settings', tab: 'general' })
+    expect(phone.takeSettingsControl()).toBeUndefined()
+  })
+
+  it('retires native settings targets with their menu listener and device', async () => {
+    const phone = await start({ name: 'Computer' })
+    const { endConnection } = await import('../api/connectionLifetime')
+    const release = phone.onNativeMenuNavigate(vi.fn())
+    receive({ type: 'settings', tab: 'general', control: 'permission' })
+    endConnection()
+    expect(phone.takeSettingsControl()).toBeUndefined()
+    receive({ type: 'settings', tab: 'general', control: 'effort' })
+    phone.onNativeMenuNavigate(vi.fn())
+    expect(phone.takeSettingsControl()).toBeUndefined()
+    receive({ type: 'settings', tab: 'general', control: 'permission' })
+    release()
+    expect(phone.takeSettingsControl()).toBe('settings.general.defaultPermissionTitle')
+    receive({ type: 'settings', tab: 'general', control: 'autoQuestion' })
+    window.dispatchEvent(new Event('pagehide'))
+    expect(phone.takeSettingsControl()).toBeUndefined()
   })
 })
 

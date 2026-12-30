@@ -8,6 +8,7 @@ import {
 import {
   clearFindHighlights,
   collectFindRanges,
+  FIND_ACTIVE_HIGHLIGHT,
   MAX_FIND_MATCHES,
   paintFindHighlights,
 } from '@/components/search/findHighlights'
@@ -128,11 +129,15 @@ export function useTranscriptFind<Row>({
   const matchesRef = useRef<TranscriptFindMatch[]>([])
   const positionRef = useRef<TranscriptFindPosition | null>(initialPosition ?? null)
   const controllerRef = useRef<ConversationFindController | null>(null)
-  const [active, setActive] = useState<{ match: TranscriptFindMatch; query: string } | null>(null)
+  const [active, setActive] = useState<{
+    match: TranscriptFindMatch
+    query: string
+    refresh: boolean
+  } | null>(null)
 
   useEffect(() => {
     if (!enabled) return
-    const show = (match: TranscriptFindMatch | undefined, query: string, session: symbol) => {
+    const show = (match: TranscriptFindMatch | undefined, query: string, session: symbol, refresh = false) => {
       positionRef.current = match ? { session, match } : null
       if (!match) {
         setActive(null)
@@ -140,10 +145,11 @@ export function useTranscriptFind<Row>({
         return
       }
       if (match.kind === 'row') latestRef.current.revealThrough(match.rowIndex)
-      setActive({ match, query })
+      setActive({ match, query, refresh })
     }
     let lastQuery = ''
     function searchWithPosition(query: string, preferredIndex: number, session: symbol) {
+      const refreshing = lastQuery === query && matchesRef.current.length > 0
       lastQuery = query
       const { rows: currentRows, rowKey: keyOf, rowText: textOf } = latestRef.current
       const { scope } = findSurfaces(anchorRef.current)
@@ -173,7 +179,7 @@ export function useTranscriptFind<Row>({
         ))
         : -1
       const index = restored >= 0 ? restored : Math.min(preferredIndex, Math.max(0, matches.length - 1))
-      show(matches[index], query, session)
+      show(matches[index], query, session, refreshing && restored >= 0)
       return { count: matches.length, index }
     }
     const controller: ConversationFindController = {
@@ -230,9 +236,18 @@ export function useTranscriptFind<Row>({
       const target = inRow[Math.min(match.occurrence, inRow.length - 1)]
       if (target) activeIndex = pageRanges.length + rowRanges.indexOf(target)
       // Markdown can render the matched source differently; still bring the row up.
-      else rowElement?.scrollIntoView?.({ block: 'center' })
+      else if (!active.refresh) rowElement?.scrollIntoView?.({ block: 'center' })
     }
-    paintFindHighlights([...pageRanges, ...rowRanges], activeIndex)
+    const ranges = [...pageRanges, ...rowRanges]
+    // A live refresh repaints the same hit without replaying the find bar's smooth scroll.
+    paintFindHighlights(ranges, active.refresh ? -1 : activeIndex)
+    const selected = ranges[activeIndex]
+    if (active.refresh && selected && CSS.highlights && typeof Highlight !== 'undefined') {
+      const highlight = new Highlight()
+      highlight.add(selected)
+      highlight.priority = 1
+      CSS.highlights.set(FIND_ACTIVE_HIGHLIGHT, highlight)
+    }
   }, [active, anchorRef])
 
   return positionRef

@@ -28,10 +28,12 @@ const MAX_SUGGESTIONS = 5
 const GRID = 'grid grid-cols-[minmax(0,200px)_minmax(0,1fr)_28px] items-center gap-x-4'
 
 type Draft = {
+  id: number
   /** The term being edited, or null while adding a new one. */
   from: string | null
   term: string
   aliases: string
+  error?: TranslationKey
 }
 
 function saveErrorKey(error: unknown): TranslationKey {
@@ -47,6 +49,12 @@ function saveErrorKey(error: unknown): TranslationKey {
  * pasting a list, from words correction keeps fixing, or from chat history.
  */
 export function VoiceVocabularySettings({ catalog }: { catalog: VoiceCatalog }) {
+  const connection = useVoiceVocabularyStore(state => state.connectionVersion)
+  // A matching word on the next host must not inherit an editor or an open menu.
+  return <VocabularySection key={connection} catalog={catalog} />
+}
+
+function VocabularySection({ catalog }: { catalog: VoiceCatalog }) {
   const t = useTranslation()
   const locale = useSettingsStore(state => state.locale)
   const vocabulary = useVoiceVocabularyStore(state => state.vocabulary)
@@ -59,27 +67,30 @@ export function VoiceVocabularySettings({ catalog }: { catalog: VoiceCatalog }) 
 
   const [query, setQuery] = useState('')
   const [expanded, setExpanded] = useState(false)
+  const nextDraftId = useRef(0)
   const [draft, setDraft] = useState<Draft | null>(null)
-  const [draftError, setDraftError] = useState<TranslationKey | null>(null)
-  const [saving, setSaving] = useState(false)
-  const [busy, setBusy] = useState<string | null>(null)
+  // Reserve a row synchronously across keyboard and button handlers. An edit
+  // also records its proposed name until the store publishes the new list.
+  const pending = useRef(new Map<string, string | null>())
+  const [busy, setBusy] = useState<ReadonlyMap<string, string | null>>(() => new Map())
+  const latestAction = useRef<string | null>(null)
   const [actionFailed, setActionFailed] = useState(false)
   const [bulkOpen, setBulkOpen] = useState(false)
   const [historyOpen, setHistoryOpen] = useState(false)
   const addRef = useRef<HTMLButtonElement>(null)
   const searchRef = useRef<HTMLInputElement>(null)
-  const rowTriggers = useRef<(HTMLButtonElement | null)[]>([])
-  const [focusIndex, setFocusIndex] = useState<number | null>(null)
+  const rowTriggers = useRef(new Map<string, HTMLButtonElement>())
+  const [focusOrder, setFocusOrder] = useState<string[] | null>(null)
 
   useLayoutEffect(() => {
-    if (focusIndex === null) return
-    setFocusIndex(null)
+    if (!focusOrder) return
+    setFocusOrder(null)
     // A deletion can finish after the user has already moved elsewhere.
     if (document.activeElement !== document.body) return
-    const triggers = rowTriggers.current
-    const target = triggers[focusIndex] ?? triggers[focusIndex - 1] ?? searchRef.current ?? addRef.current
+    const row = focusOrder.map(term => rowTriggers.current.get(term)).find(button => button && !button.disabled)
+    const target = row ?? searchRef.current ?? addRef.current
     target?.focus()
-  }, [focusIndex])
+  }, [focusOrder])
 
   useEffect(() => {
     // Correction keeps adding suggestions in the background; re-read on entry.
@@ -97,41 +108,72 @@ export function VoiceVocabularySettings({ catalog }: { catalog: VoiceCatalog }) 
   const visible = collapsible && !expanded ? filtered.slice(0, VOCABULARY_VISIBLE_ROWS) : filtered
   const suggestions = (vocabulary?.suggestions ?? []).slice(0, MAX_SUGGESTIONS)
 
-  const startAdding = () => {
-    setDraft({ from: null, term: '', aliases: '' })
-    setDraftError(null)
+  const restoreRowFocus = (index: number) => {
+    // Another deletion may have shifted the original neighbors by the time we finish.
+    const candidates = [filtered[index], filtered[index + 1], filtered[index - 1]]
+    setFocusOrder(candidates.flatMap(entry => entry ? [entry.term] : []))
   }
 
+  const startDraft = (entry?: VoiceVocabularyEntry) => {
+    setDraft({
+      id: ++nextDraftId.current,
+      from: entry?.term ?? null,
+      term: entry?.term ?? '',
+      aliases: entry?.aliases.join(', ') ?? '',
+    })
+  }
+
+  const begin = (key: string, nextTerm: string | null = null) => {
+    if (pending.current.has(key)) return false
+    pending.current.set(key, nextTerm)
+    setBusy(new Map(pending.current))
+    return true
+  }
+
+  const finish = (key: string) => {
+    pending.current.delete(key)
+    setBusy(new Map(pending.current))
+  }
+
+  const draftKey = draft && (draft.from === null ? `add:${draft.id}` : `word:${draft.from}`)
   const saveDraft = async () => {
-    if (!draft) return
+    if (!draft || !draftKey) return
     const term = cleanVocabularyTerm(draft.term)
     if (!term) {
-      setDraftError('voice.settings.vocabulary.invalidTerm')
+      setDraft({ ...draft, error: 'voice.settings.vocabulary.invalidTerm' })
       return
     }
+    if (!begin(draftKey, term)) return
     const aliases = parseVocabularyAliases(draft.aliases, term)
-    setSaving(true)
-    setDraftError(null)
+    const submitted = { ...draft, error: undefined }
+    setDraft(submitted)
     try {
       if (draft.from === null) await add([{ term, aliases }], { source: 'manual' })
       else await update(draft.from, { term, aliases })
-      setDraft(null)
+      setDraft(current => {
+        if (current === submitted) return null
+        // More typing in this editor belongs to the newly confirmed name.
+        if (current?.id === submitted.id && submitted.from !== null) return { ...current, from: term }
+        return current
+      })
     } catch (error) {
-      setDraftError(saveErrorKey(error))
+      setDraft(current => current === submitted ? { ...current, error: saveErrorKey(error) } : current)
     } finally {
-      setSaving(false)
+      finish(draftKey)
     }
   }
 
-  const act = async (key: string, action: () => Promise<unknown>) => {
-    setBusy(key)
+  const act = async (key: string, action: () => Promise<unknown>, index?: number) => {
+    if (!begin(key)) return
+    latestAction.current = key
     setActionFailed(false)
     try {
       await action()
     } catch {
-      setActionFailed(true)
+      if (latestAction.current === key) setActionFailed(true)
     } finally {
-      setBusy(null)
+      finish(key)
+      if (latestAction.current === key && index !== undefined) restoreRowFocus(index)
     }
   }
 
@@ -174,7 +216,7 @@ export function VoiceVocabularySettings({ catalog }: { catalog: VoiceCatalog }) 
         variant="primary"
         size="sm"
         icon={<Plus size={13} strokeWidth={1.75} aria-hidden="true" />}
-        onClick={startAdding}
+        onClick={() => startDraft()}
         disabled={!vocabulary || draft !== null}
       >
         {t('voice.settings.vocabulary.add')}
@@ -182,21 +224,40 @@ export function VoiceVocabularySettings({ catalog }: { catalog: VoiceCatalog }) 
     </>
   )
 
-  const draftRow = (key: string, index: number | null = null) => draft ? (
+  const draftRow = (index: number | null = null) => draft && draftKey ? (
     <VocabularyDraftRow
-      key={key}
+      key={`draft:${draft.id}`}
       draft={draft}
-      saving={saving}
-      errorKey={draftError}
-      onChange={setDraft}
+      saving={busy.has(draftKey)}
+      errorKey={draft.error ?? null}
+      onChange={next => setDraft({ ...next, error: undefined })}
       onSave={() => { void saveDraft() }}
       onCancel={() => {
-        setFocusIndex(index)
+        if (index !== null) restoreRowFocus(index)
         setDraft(null)
-        setDraftError(null)
       }}
     />
   ) : null
+
+  // The store can render a rename before the awaiting save resumes. Keep
+  // the same keyed input mounted through that handoff and through filtering.
+  const editingTerm = draft?.from && draftKey && !terms.some(entry => entry.term === draft.from)
+    ? busy.get(draftKey) ?? draft.from
+    : draft?.from
+  const rows = visible.map((entry, index) => editingTerm === entry.term ? draftRow(index) : (
+    <VocabularyRow
+      key={`word:${entry.term}`}
+      entry={entry}
+      triggerRef={button => {
+        if (button) rowTriggers.current.set(entry.term, button)
+        else rowTriggers.current.delete(entry.term)
+      }}
+      busy={busy.has(`word:${entry.term}`)}
+      onEdit={() => startDraft(entry)}
+      onRemove={() => { void act(`word:${entry.term}`, () => remove(entry.term), index) }}
+    />
+  ))
+  if (draft && !visible.some(entry => entry.term === editingTerm)) rows.unshift(draftRow())
 
   return (
     <SettingsSection title={title} description={t('voice.settings.vocabulary.description')} action={actions}>
@@ -242,25 +303,7 @@ export function VoiceVocabularySettings({ catalog }: { catalog: VoiceCatalog }) 
               <span>{t('voice.settings.vocabulary.column.aliases')}</span>
               <span />
             </div>
-            <ul aria-label={t('voice.settings.vocabulary.title')}>
-              {draft?.from === null ? draftRow('new') : null}
-              {visible.map((entry, index) => draft?.from === entry.term ? draftRow(entry.term, index) : (
-                <VocabularyRow
-                  key={entry.term}
-                  entry={entry}
-                  triggerRef={button => { rowTriggers.current[index] = button }}
-                  busy={busy === `remove:${entry.term}`}
-                  onEdit={() => {
-                    setDraft({ from: entry.term, term: entry.term, aliases: entry.aliases.join(', ') })
-                    setDraftError(null)
-                  }}
-                  onRemove={async () => {
-                    await act(`remove:${entry.term}`, () => remove(entry.term))
-                    setFocusIndex(index)
-                  }}
-                />
-              ))}
-            </ul>
+            <ul aria-label={t('voice.settings.vocabulary.title')}>{rows}</ul>
             {query.trim() && filtered.length === 0 ? (
               <p className="border-t border-[var(--color-border)] py-3 text-xs text-[var(--color-text-tertiary)]">
                 {t('voice.settings.vocabulary.noMatches')}
@@ -292,7 +335,7 @@ export function VoiceVocabularySettings({ catalog }: { catalog: VoiceCatalog }) 
               <SuggestionRow
                 key={suggestion.term}
                 suggestion={suggestion}
-                busy={busy === `suggest:${suggestion.term}`}
+                busy={busy.has(`suggest:${suggestion.term}`)}
                 onAdd={() => {
                   void act(`suggest:${suggestion.term}`, () => add(
                     [{ term: suggestion.term, aliases: suggestion.heardAs }],

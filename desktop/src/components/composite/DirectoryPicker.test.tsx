@@ -18,14 +18,23 @@ vi.mock('../../api/filesystem', () => ({
 
 import { DirectoryPicker, RecentProjectsPanel } from './DirectoryPicker'
 import { Modal } from '@/components/ui/Modal'
+import { endConnection } from '@/api/connectionLifetime'
 import { sessionsApi } from '../../api/sessions'
 import { filesystemApi } from '../../api/filesystem'
 import { getCachedRecentProjects, invalidateRecentProjectsCache } from '@/lib/recentProjectsCache'
 import { browserHost } from '../../lib/desktopHost/browserHost'
+import { useSettingsStore } from '@/stores/settingsStore'
 import {
   captureProjectDisplayNameHydrationRevision,
   hydrateProjectDisplayNames,
 } from '../../stores/projectDisplayNameStore'
+
+function recentProject(realPath: string) {
+  return {
+    projectPath: realPath, realPath, projectName: realPath.split('/').pop()!,
+    isGit: false, repoName: null, branch: null, modifiedAt: '', sessionCount: 1,
+  }
+}
 
 describe('DirectoryPicker', () => {
   let originalInnerWidth: number
@@ -343,22 +352,27 @@ describe('DirectoryPicker', () => {
     expect(trigger).not.toHaveTextContent('main')
   })
 
-  it('supports the flat workbar trigger variant without changing the selected label', () => {
+  it('supports the flat workbar trigger variant without changing the selected label', async () => {
+    const onChange = vi.fn()
+    vi.mocked(sessionsApi.getRecentProjects).mockResolvedValue({ projects: [recentProject('/workspace/other')] })
     render(
       <DirectoryPicker
         value="/workspace/project"
-        onChange={vi.fn()}
+        onChange={onChange}
         variant="workbar"
       />,
     )
 
     const trigger = screen.getByRole('button')
     expect(trigger).toHaveTextContent('project')
-    // The workbar trigger is a form field in ProjectEditorModal, where it stands
-    // in for a secondary button: the same h-9 hairline-bordered 8px block.
-    expect(trigger.className).toContain('rounded-[var(--radius-md)]')
-    expect(trigger.className).toContain('border-[var(--color-border)]')
-    expect(trigger.className).not.toContain('rounded-full')
+    // ProjectEditorModal uses the workbench's outlined secondary button.
+    expect(trigger).toHaveClass('workbench-key', 'h-9', 'rounded-[var(--radius-md)]', 'border', 'border-[var(--color-outline)]')
+    expect(trigger).not.toHaveClass('rounded-full')
+    fireEvent.click(trigger)
+    fireEvent.click(await screen.findByRole('option', { name: /other/ }))
+    expect(onChange).toHaveBeenCalledExactlyOnceWith('/workspace/other')
+    expect(trigger).toHaveAttribute('aria-expanded', 'false')
+    expect(trigger).toHaveFocus()
   })
 
   it('constrains long workbar project names without hiding the full path from hover users', () => {
@@ -472,6 +486,145 @@ describe('DirectoryPicker', () => {
     errorSpy.mockRestore()
   })
 
+  describe('projects on this phone', () => {
+    const root = '/private/project'
+    const localProject = { root, draftPaths: [root + '/Notes', root + '/Before first send', '', '/another/app'] }
+    const locale = useSettingsStore.getState().locale
+
+    beforeEach(() => {
+      useSettingsStore.setState({ locale: 'en' })
+    })
+
+    afterEach(() => {
+      act(() => useSettingsStore.setState({ locale }))
+    })
+
+    it('offers only unique accessible project names and keeps the phone root out of the UI', async () => {
+      const projects = ['Notes', 'Images', 'Drafts/Secrets', '.private', '../escape', ' trailing ']
+        .map(name => recentProject(root + '/' + name))
+      vi.mocked(sessionsApi.getRecentProjects).mockResolvedValue({ projects })
+      const onChange = vi.fn()
+      render(<DirectoryPicker localProject={localProject} value={root} onChange={onChange} />)
+      const trigger = screen.getByRole('button', { name: 'Default project' })
+      trigger.focus()
+      fireEvent.click(trigger)
+      expect(screen.getByRole('dialog', { name: 'Project on this phone' })).toHaveFocus()
+      const images = await screen.findByRole('option', { name: 'Images' })
+      expect(screen.getAllByRole('option').map(option => option.textContent)).toEqual(['Notes', 'Before first send', 'Images'])
+      expect(screen.queryByText('Choose a different folder')).toBeNull()
+      expect(document.body).not.toHaveTextContent(root)
+      expect(screen.queryByTitle(root)).toBeNull()
+      fireEvent.click(images)
+      expect(onChange).toHaveBeenCalledExactlyOnceWith(root + '/Images')
+      expect(trigger).toHaveFocus()
+      expect(filesystemApi.browse).not.toHaveBeenCalled()
+    })
+
+    it('keeps opening a saved project separate from retargeting the current draft', async () => {
+      const onChange = vi.fn()
+      const onRetarget = vi.fn()
+      const settings = { ...localProject, onRetarget }
+      render(<DirectoryPicker localProject={settings} value={root + '/Notes'} onChange={onChange} />)
+      const trigger = screen.getByRole('button', { name: 'Notes' })
+      await act(async () => { fireEvent.click(trigger) })
+      const input = screen.getByLabelText('Project name')
+      expect(input).toHaveValue('Notes')
+      expect(screen.queryByRole('button', { name: 'Use current draft here' })).toBeNull()
+      fireEvent.change(input, { target: { value: '../another' } })
+      expect(screen.getByRole('button', { name: 'Open project' })).toBeDisabled()
+      expect(screen.queryByRole('button', { name: 'Use current draft here' })).toBeNull()
+      fireEvent.change(input, { target: { value: ' Before first send ' } })
+      fireEvent.click(screen.getByRole('button', { name: 'Use current draft here' }))
+      expect(onRetarget).toHaveBeenCalledExactlyOnceWith(root + '/Before first send')
+      expect(onChange).not.toHaveBeenCalled()
+      expect(screen.queryByRole('dialog')).toBeNull()
+      await act(async () => { fireEvent.click(trigger) })
+      fireEvent.change(screen.getByLabelText('Project name'), { target: { value: ' Before first send ' } })
+      fireEvent.click(screen.getByRole('button', { name: 'Open project' }))
+      expect(onChange).toHaveBeenCalledExactlyOnceWith(root + '/Before first send')
+      expect(onRetarget).toHaveBeenCalledOnce()
+    })
+
+    it('honors the launch lock and keeps name editing local to the active sheet', async () => {
+      const onChange = vi.fn()
+      const picker = (disabled: boolean) => (
+        <DirectoryPicker localProject={localProject} value={root + '/Notes'} disabled={disabled} onChange={onChange} />
+      )
+      const view = render(picker(false))
+      const trigger = screen.getByRole('button', { name: 'Notes' })
+      await act(async () => { fireEvent.click(trigger) })
+      const input = screen.getByLabelText('Project name')
+      fireEvent.compositionStart(input)
+      fireEvent.keyDown(input, { key: 'Escape' })
+      fireEvent.compositionEnd(input)
+      expect(input).toBeVisible()
+      fireEvent.change(input, { target: { value: 'Other' } })
+      view.rerender(picker(true))
+      expect(trigger).toBeDisabled()
+      expect(screen.queryByRole('dialog')).toBeNull()
+      expect(onChange).not.toHaveBeenCalled()
+      view.rerender(picker(false))
+      await act(async () => { fireEvent.click(trigger) })
+      expect(screen.getByLabelText('Project name')).toHaveValue('Notes')
+      fireEvent.change(screen.getByLabelText('Project name'), { target: { value: '  Weekend plans  ' } })
+      fireEvent.click(screen.getByRole('button', { name: 'Select' }))
+      expect(onChange).toHaveBeenCalledExactlyOnceWith(root + '/Weekend plans')
+    })
+
+    it('keeps unassigned and default drafts distinct even when the recent scan fails', async () => {
+      vi.mocked(sessionsApi.getRecentProjects).mockRejectedValue(new Error('offline'))
+      const onChange = vi.fn()
+      const settings = { root, draftPaths: [root, ''] }
+      render(<DirectoryPicker localProject={settings} value={root + '/Notes'} onChange={onChange} />)
+      const trigger = screen.getByRole('button', { name: 'Notes' })
+      await act(async () => { fireEvent.click(trigger) })
+      fireEvent.click(screen.getByRole('button', { name: 'Draft without a project' }))
+      await act(async () => { fireEvent.click(trigger) })
+      fireEvent.click(screen.getByRole('option', { name: 'Default project' }))
+      expect(onChange.mock.calls).toEqual([[''], [root]])
+    })
+
+    it('discards the previous phone edit and late project list even when both roots match', async () => {
+      const first = Promise.withResolvers<Awaited<ReturnType<typeof sessionsApi.getRecentProjects>>>()
+      vi.mocked(sessionsApi.getRecentProjects).mockReturnValueOnce(first.promise)
+        .mockResolvedValueOnce({ projects: [recentProject(root + '/Second')] })
+      const onChange = vi.fn()
+      const settings = { root, draftPaths: [root + '/First draft'] }
+      const view = render(<DirectoryPicker localProject={settings} value={root} onChange={onChange} />)
+      fireEvent.click(screen.getByRole('button', { name: 'Default project' }))
+      expect(screen.getByRole('option', { name: 'First draft' })).toBeEnabled()
+      fireEvent.change(screen.getByLabelText('Project name'), { target: { value: 'First edit' } })
+      act(() => endConnection())
+      expect(screen.queryByRole('dialog')).toBeNull()
+      view.rerender(<DirectoryPicker localProject={{ root, draftPaths: [] }} value={root} onChange={onChange} />)
+      fireEvent.click(screen.getByRole('button', { name: 'Default project' }))
+      await screen.findByRole('option', { name: 'Second' })
+      await act(async () => first.resolve({ projects: [recentProject(root + '/First')] }))
+      expect(screen.getByLabelText('Project name')).toHaveValue('')
+      expect(screen.queryByRole('option', { name: /First/ })).toBeNull()
+      expect(screen.queryByRole('button', { name: 'Draft without a project' })).toBeNull()
+      expect(onChange).not.toHaveBeenCalled()
+    })
+  })
+
+  it('clears cached project rows and labels when a new host reuses a path', async () => {
+    const path = '/workspace/shared'
+    const project = recentProject(path)
+    vi.mocked(sessionsApi.getRecentProjects)
+      .mockResolvedValueOnce({ projects: [{ ...project, repoName: 'Previous host' }] })
+      .mockResolvedValueOnce({ projects: [{ ...project, repoName: 'Next host' }] })
+    render(<DirectoryPicker value={path} onChange={vi.fn()} />)
+    fireEvent.click(screen.getByRole('button', { name: 'shared' }))
+    await screen.findByRole('option', { name: /Previous host/ })
+    fireEvent.keyDown(document, { key: 'Escape' })
+    expect(screen.getByRole('button', { name: 'Previous host' })).toBeInTheDocument()
+    act(() => endConnection())
+    expect(getCachedRecentProjects()).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'shared' }))
+    expect(await screen.findByRole('option', { name: /Next host/ })).toBeVisible()
+    expect(screen.queryByText('Previous host')).toBeNull()
+  })
+
   describe('folder browsing', () => {
     type Directory = Awaited<ReturnType<typeof filesystemApi.browse>>
     const browse = vi.mocked(filesystemApi.browse)
@@ -580,6 +733,40 @@ describe('DirectoryPicker', () => {
       expect(onSelect.mock.calls).toEqual([[child.currentPath]])
       expect(getCachedRecentProjects()).toBeNull()
     })
+
+    it('abandons an embedded touch browse on host switch without replaying the old path', async () => {
+      const pending = Promise.withResolvers<Directory>()
+      browse.mockReturnValueOnce(pending.promise)
+      const onSelect = vi.fn()
+      render(<RecentProjectsPanel value="/workspace" touch onSelect={onSelect} />)
+      await chooseFolder()
+      await act(async () => endConnection())
+      expect(browse.mock.calls[0]?.[1]?.signal?.aborted).toBe(true)
+      await act(async () => pending.resolve(home))
+      expect(screen.queryByRole('button', { name: 'atlas' })).toBeNull()
+      expect(screen.getByRole('combobox')).toHaveValue('')
+      expect(browse).toHaveBeenCalledOnce()
+      expect(onSelect).not.toHaveBeenCalled()
+    })
+  })
+
+  it.each(['host', 'lock'])('ignores a pending native selection after a %s change', async change => {
+    const dialog = Promise.withResolvers<string | null>()
+    const open = vi.fn().mockReturnValue(dialog.promise)
+    window.desktopHost = {
+      ...browserHost, kind: 'electron', isDesktop: true,
+      capabilities: { ...browserHost.capabilities, dialogs: true },
+      dialogs: { ...browserHost.dialogs, open },
+    }
+    const onChange = vi.fn()
+    const view = render(<DirectoryPicker value="" onChange={onChange} />)
+    fireEvent.click(screen.getByRole('button'))
+    fireEvent.click(await screen.findByText(/选择其他文件夹|Choose a different folder/))
+    expect(open).toHaveBeenCalledOnce()
+    if (change === 'host') act(() => endConnection())
+    else view.rerender(<DirectoryPicker value="" onChange={onChange} disabled />)
+    await act(async () => dialog.resolve('/previous/choice'))
+    expect(onChange).not.toHaveBeenCalled()
   })
 
   it.each(['/workspace/native-project', 'C:\\Work Dir\\项目', null])('handles the native folder result %s after closing the picker', async (path) => {

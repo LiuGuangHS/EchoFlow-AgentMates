@@ -16,7 +16,10 @@ export type SkillMeta = {
   userInvocable: boolean
   /** A lean session can run it. Absent for servers predating the field, which counts as yes. */
   leanCompatible?: boolean
+  /** The file's own declaration, also used by hosts predating installedVersion. */
   version?: string
+  /** Recorded market release. Null means the release could not be confirmed. */
+  installedVersion?: string | null
   contentLength: number
   hasDirectory: boolean
   pluginName?: string

@@ -322,7 +322,7 @@ describe('desktopNotifications', () => {
   it.each([
     { change: 'off/on', revoke: toggleOffAndOn },
     { change: 'same-host reconnect', revoke: reconnectSameHost },
-  ])('immediately frees the key and cooldown after $change while the old permission query stalls', async ({ revoke }) => {
+  ])('immediately frees the key and cooldown after $change while the old permission query stalls', async ({ change, revoke }) => {
     const permission = deferredResult()
     const freshPermission = deferredResult()
     const check = notificationPluginMock.isPermissionGranted
@@ -334,6 +334,13 @@ describe('desktopNotifications', () => {
       await vi.waitFor(() => expect(check).toHaveBeenCalledOnce())
       await expect(notifyDesktop(options)).resolves.toBe(false)
       revoke()
+      if (change === 'same-host reconnect') {
+        // A replacement connection needs its own notification preference.
+        expect(useSettingsStore.getState().desktopNotificationsEnabled).toBe(false)
+        await expect(notifyDesktop(options)).resolves.toBe(false)
+        expect(check).toHaveBeenCalledOnce()
+        useSettingsStore.setState({ desktopNotificationsEnabled: true })
+      }
       const fresh = notifyDesktop({ ...options, title: 'Fresh approval' })
       await vi.waitFor(() => expect(settled).toHaveBeenCalledWith(false))
       const duplicate = notifyDesktop(options)

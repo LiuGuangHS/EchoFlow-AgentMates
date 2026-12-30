@@ -5,6 +5,7 @@ import { wsManager } from '../../api/websocket'
 import { t } from '../../i18n'
 import * as phone from '../../lib/phoneWorkspace'
 import { createDefaultSessionState, useChatStore } from '../../stores/chatStore'
+import { useSessionStore } from '../../stores/sessionStore'
 import { useWorkspaceReviewStore } from '../../stores/workspaceReviewStore'
 import { useWorkspaceStore } from '../../stores/workspaceStore'
 import {
@@ -23,6 +24,61 @@ afterEach(() => {
   useWorkspaceReviewStore.setState(useWorkspaceReviewStore.getInitialState(), true)
   useWorkspaceStore.setState(useWorkspaceStore.getInitialState(), true)
   useChatStore.setState({ sessions: {} })
+})
+
+it.each([
+  { target: { targetUserMessageId: 'u', userMessageIndex: 1, userMessageCount: 2 } },
+  { target: { targetUserMessageId: 'u', userMessageIndex: 0, userMessageCount: 0 } },
+  { previewToken: ' ' },
+  { code: { available: true, filesChanged: [null] } },
+])('rejects an inconsistent rewind preview before a commit (%o)', async change => {
+  const checkpointTarget = { targetUserMessageId: 'u', userMessageIndex: 0 }
+  vi.spyOn(sessionsApi, 'rewind').mockResolvedValue({
+    target: { ...checkpointTarget, userMessageCount: 1 },
+    conversation: { messagesRemoved: 1 },
+    code: { available: false, filesChanged: [], insertions: 0, deletions: 0 },
+    ...change,
+  } as Awaited<ReturnType<typeof sessionsApi.rewind>>)
+  await expect(previewTurnRewind('lead', { checkpointTarget, expectedContent: 'original' }))
+    .rejects.toBeInstanceOf(RewindTargetChangedError)
+})
+
+it('rejects incorrect removed ids without changing the review tabs', async () => {
+  const target = { targetUserMessageId: 'u', userMessageIndex: 0, userMessageCount: 1 }
+  vi.spyOn(sessionsApi, 'rewind').mockResolvedValue({
+    target, mode: 'conversation', conversation: { messagesRemoved: 2, removedMessageIds: ['u', ''] },
+    code: { available: false, filesChanged: [], insertions: 0, deletions: 0 },
+  })
+  const prune = vi.spyOn(useWorkspaceStore.getState(), 'pruneTurnReviewTabs')
+  await expect(rewindToTurnCheckpoint('lead', { checkpointTarget: target, expectedContent: 'original' }, 'conversation'))
+    .rejects.toBeInstanceOf(RewindTargetChangedError)
+  expect(prune).not.toHaveBeenCalled()
+})
+
+it('does not rewind a still-running CLI from an idle chat', async () => {
+  const lead = useChatStore.getState().sessions.lead!
+  useChatStore.setState({ sessions: { lead: { ...lead, cliRunState: 'running' } } })
+  const rewind = vi.spyOn(sessionsApi, 'rewind').mockRejectedValue(new Error('unexpected commit'))
+  await expect(rewindToTurnCheckpoint('lead', {
+    source: captureRewindState('lead'),
+    checkpointTarget: { targetUserMessageId: 'u', userMessageIndex: 0 }, expectedContent: 'old',
+  }, 'conversation')).rejects.toThrow()
+  expect(rewind).not.toHaveBeenCalled()
+})
+
+it('does not commit from a panel that lost its workspace after preview', async () => {
+  const source = captureRewindState('lead')
+  const previous = useSessionStore.getState().sessions
+  const rewind = vi.spyOn(sessionsApi, 'rewind')
+  try {
+    useSessionStore.setState({ sessions: [{ id: 'lead', workDirExists: false } as typeof previous[number]] })
+    await expect(rewindToTurnCheckpoint('lead', {
+      source, checkpointTarget: { targetUserMessageId: 'u', userMessageIndex: 0 }, expectedContent: 'old',
+    }, 'conversation')).rejects.toThrow()
+    expect(rewind).not.toHaveBeenCalled()
+  } finally {
+    useSessionStore.setState({ sessions: previous })
+  }
 })
 
 it.each(['local', 'lan', 'remote'])('uses the %s workspace rewind contract and preserves the review boundary', async host => {

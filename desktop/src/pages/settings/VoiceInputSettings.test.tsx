@@ -156,6 +156,14 @@ function threeModels(
 
 const EMPTY_VOCABULARY: VoiceVocabulary = { terms: [], suggestions: [], history: null, maxTerms: 500 }
 
+function connectPhone(overrides: Partial<phone.PhoneWorkspace> = {}) {
+  const workspace = Object.assign(new phone.PhoneWorkspace({ postMessage: vi.fn() }), {
+    connected: true, voice: true, ...overrides,
+  })
+  vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+  vi.spyOn(phone, 'isPhoneWorkspaceMode').mockReturnValue(true)
+}
+
 async function renderPage(catalog: VoiceCatalog) {
   api.catalog.mockResolvedValue(catalog)
   render(<VoiceInputSettings />)
@@ -240,38 +248,89 @@ afterEach(async () => {
   useSettingsStore.setState(useSettingsStore.getInitialState(), true)
   useProviderStore.setState(useProviderStore.getInitialState(), true)
   useUIStore.setState(useUIStore.getInitialState(), true)
+  vi.restoreAllMocks()
 })
 
 describe('VoiceInputSettings loading states', () => {
+  it.each([
+    ['legacy', { voice: false }],
+    ['disconnected', { connected: false }],
+    ['standalone', { projectRoot: '/fixture/project' }],
+  ] as const)('keeps a %s phone away from cached desktop controls and microphone access', async (_, host) => {
+    connectPhone(host)
+    useVoiceInputStore.setState({ catalog: makeCatalog(READY) })
+    api.catalog.mockResolvedValue(makeCatalog(READY))
+    await act(async () => { render(<VoiceInputSettings />) })
+    expect(api.catalog).not.toHaveBeenCalled()
+    expect(listInputs).not.toHaveBeenCalled()
+    expect(api.vocabulary).not.toHaveBeenCalled()
+    expect(screen.queryByTestId('voice-model-row')).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Start test' })).toBeNull()
+    expect(screen.getByText('Dictation is not available in this environment.')).toBeVisible()
+  })
+
   it('routes paired users to the computer when the speech model is missing', async () => {
-    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
-    workspace.voice = true
-    const host = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
-    try {
-      await renderPage(makeCatalog(UNPREPARED))
-      expect(screen.getByRole('button', { name: 'Start test' })).toBeDisabled()
-      expect(screen.queryByText(/download.*above|AI correction below/i)).toBeNull()
-      expect(screen.getByText(/paired computer transcribes/)).toBeVisible()
-    } finally {
-      host.mockRestore()
-    }
+    connectPhone()
+    await renderPage(makeCatalog(UNPREPARED))
+    expect(within(modelRow()).getByText('Default')).toBeVisible()
+    expect(screen.queryByText('In use')).toBeNull()
+    expect(trigger('Start test')).toBeDisabled()
+    expect(screen.queryByText(/download.*above|AI correction below|Check Settings → Voice input/i)).toBeNull()
+    expect(screen.getByText(/paired computer transcribes/)).toBeVisible()
+  })
+
+  it('shows paired model states without desktop diagnostics or browser setup instructions', async () => {
+    connectPhone()
+    captureSupported.mockReturnValue(false)
+    await renderPage(threeModels({
+      sense: { phase: 'failed', error: { reason: 'network', message: 'Download the model above', source: 'private-source' } },
+      nano: { phase: 'cancelled' },
+      qwen: { phase: 'downloading', source: 'private-source', resource: 'private-resource' },
+    }))
+    expect(modelRow()).toHaveTextContent('Download failed: network connection problem')
+    expect(modelRow(FUNASR.id)).toHaveTextContent('Paused')
+    expect(modelRow(QWEN.id)).toHaveTextContent('Downloading')
+    expect(screen.queryByText(/Retry once|continue any time|model above|over HTTPS|private-/)).toBeNull()
+    expect(screen.getByText('Dictation is not available in this environment.')).toBeVisible()
+    expect(trigger('Start test')).toBeDisabled()
+    expect(listInputs).not.toHaveBeenCalled()
+    expect(api.prepare).not.toHaveBeenCalled()
   })
 
   it('tests a ready model on a paired phone without loading desktop vocabulary or managing downloads', async () => {
-    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
-    workspace.voice = true
-    const host = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
-    try {
-      await renderPage(threeModels())
-      expect(modelRow()).toHaveAttribute('data-phase', 'ready')
-      expect(screen.getByRole('button', { name: 'Start test' })).toBeEnabled()
-      expect(screen.queryByRole('button', { name: /download|delete/i })).toBeNull()
-      expect(screen.queryByRole('switch')).toBeNull()
-      expect(api.vocabulary).not.toHaveBeenCalled()
-      expect(api.updatePreferences).not.toHaveBeenCalled()
-    } finally {
-      host.mockRestore()
-    }
+    connectPhone()
+    await renderPage(threeModels({ nano: READY }))
+    expect(modelRow()).toHaveAttribute('data-phase', 'ready')
+    expect(within(modelRow()).getByText('In use')).toBeVisible()
+    const alternate = modelRow(FUNASR.id)
+    expect(alternate.firstElementChild).toHaveClass('col-span-full')
+    expect(within(alternate).queryByRole('radio')).toBeNull()
+    fireEvent.click(within(alternate).getByText(FUNASR.name))
+    expect(trigger('Start test')).toBeEnabled()
+    expect(screen.queryByRole('button', { name: /download|delete/i })).toBeNull()
+    expect(screen.queryByRole('switch')).toBeNull()
+    expect(api.vocabulary).not.toHaveBeenCalled()
+    expect(api.updatePreferences).not.toHaveBeenCalled()
+  })
+
+  it('hides the previous phone catalog while a replacement computer loads or refuses the read', async () => {
+    connectPhone()
+    await renderPage(threeModels())
+    listInputs.mockClear()
+    const next = Promise.withResolvers<VoiceCatalog>()
+    api.catalog.mockReturnValue(next.promise)
+    act(() => { endConnection() })
+    expect(api.catalog).toHaveBeenCalledTimes(2)
+    const previous = screen.queryAllByTestId('voice-model-row')
+    await act(async () => { next.reject(new ApiError(403, { message: 'private computer detail' })) })
+    expect(previous).toHaveLength(0)
+    expect(listInputs).not.toHaveBeenCalled()
+    expect(screen.queryByRole('button', { name: 'Start test' })).toBeNull()
+    expect(screen.getByRole('alert')).toHaveTextContent('Could not load voice input settings.')
+    expect(screen.queryByText(/private computer detail/)).toBeNull()
+    api.catalog.mockResolvedValue(makeCatalog(UNPREPARED))
+    fireEvent.click(trigger('Retry'))
+    expect(await screen.findByTestId('voice-model-row')).toHaveAttribute('data-phase', 'unprepared')
   })
 
   it('shows a retryable error when the catalog cannot be loaded', async () => {
@@ -319,6 +378,8 @@ describe('VoiceInputSettings layout', () => {
       'Keyboard shortcut',
       'Transcription test',
     ])
+    const vocabulary = screen.getByRole('heading', { name: /^Personal vocabulary/ })
+    expect(vocabulary.closest('[data-setting-section]')).toHaveAttribute('data-setting-section', 'Personal vocabulary')
     // The header says recognition is local and correction sends only text.
     expect(screen.getByText(/it sends the text, never the audio/)).toBeInTheDocument()
   })
@@ -339,6 +400,33 @@ describe('VoiceInputSettings layout', () => {
 })
 
 describe('VoiceInputSettings recognition models', () => {
+  it('keeps the selected model checked while preparing and reserves In use for the ready selection', async () => {
+    const selected = { providerId: FUNASR.id }
+    await renderPage(threeModels({}, selected))
+    for (const phase of ['unprepared', 'downloading', 'verifying', 'cancelled', 'failed'] as const) {
+      act(() => useVoiceInputStore.setState({ catalog: threeModels({ nano: { phase } }, selected) }))
+      const row = within(modelRow(FUNASR.id))
+      expect(row.getByRole('radio')).toBeChecked()
+      expect(row.getByRole('radio')).toBeDisabled()
+      expect(screen.queryByText('In use')).toBeNull()
+      expect(row.getByText('Selected')).toBeVisible()
+    }
+    act(() => useVoiceInputStore.setState({ catalog: threeModels({ nano: READY }, selected) }))
+    expect(within(modelRow(FUNASR.id)).getByText('In use')).toBeVisible()
+    expect(screen.queryByText('Selected')).toBeNull()
+    expect(api.updatePreferences).not.toHaveBeenCalled()
+  })
+
+  it.each(['desktop', 'phone'])('does not use a different ready model for a missing selection on %s', async host => {
+    if (host === 'phone') connectPhone()
+    await renderPage(threeModels({}, { providerId: 'removed' }))
+    expect(within(modelRow()).getByText('Default')).toBeVisible()
+    expect(screen.queryByText('In use')).toBeNull()
+    expect(screen.queryByRole('status', { name: 'Language' })).toBeNull()
+    expect(trigger('Start test')).toBeDisabled()
+    expect(api.updatePreferences).not.toHaveBeenCalled()
+  })
+
   it('describes each known model: badges, what it is good at, vendor, size, speed and memory', async () => {
     await renderPage(threeModels())
 
@@ -541,6 +629,19 @@ describe('VoiceInputSettings recognition models', () => {
     await waitFor(() => expect(within(modelRow('sensevoice-local')).getByRole('radio')).toBeChecked())
   })
 
+  it('does not switch the new computer to the default model when a previous deletion settles', async () => {
+    await renderPage(threeModels({ qwen: READY }, { enabled: true, providerId: QWEN.id }))
+    const removed = Promise.withResolvers<VoiceProviderStatus>()
+    api.removeAssets.mockReturnValueOnce(removed.promise)
+    fireEvent.click(within(modelRow(QWEN.id)).getByRole('button', { name: 'Delete Qwen3-ASR 0.6B' }))
+    fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Delete' }))
+    expect(api.removeAssets).toHaveBeenCalledWith(QWEN.id)
+    await act(async () => { endConnection() })
+    await act(async () => { removed.resolve(makeProvider(UNPREPARED, QWEN)) })
+    expect(api.updatePreferences).not.toHaveBeenCalled()
+    expect(screen.queryByRole('dialog')).toBeNull()
+  })
+
   it.each([
     ['cancelled', { phase: 'cancelled', completedBytes: 50 * 1024 * 1024, totalBytes: 200 * 1024 * 1024 }],
     ['failed', { phase: 'failed', completedBytes: 50 * 1024 * 1024, error: { reason: 'network', message: 'boom' } }],
@@ -575,6 +676,8 @@ describe('VoiceInputSettings preferences', () => {
     ['Download source', { downloadSource: 'official' }],
   ] as const)('discards the old %s menu on connection replacement', async (name, patch) => {
     await renderPage(threeModels())
+    const replacement = Promise.withResolvers<VoiceCatalog>()
+    api.catalog.mockReturnValueOnce(replacement.promise)
     const list = openPicker(name)
     fireEvent.keyDown(list, { key: 'ArrowDown' })
     act(() => {
@@ -583,7 +686,10 @@ describe('VoiceInputSettings preferences', () => {
     })
     expect(api.updatePreferences).not.toHaveBeenCalled()
     expect(list).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name })).toBeNull()
+    expect(api.catalog).toHaveBeenCalledTimes(2)
 
+    await act(async () => replacement.resolve(threeModels()))
     const current = openPicker(name)
     fireEvent.keyDown(current, { key: 'ArrowDown' })
     fireEvent.keyDown(current, { key: 'Enter' })
@@ -935,6 +1041,7 @@ describe('VoiceInputSettings microphone', () => {
   })
 
   it('falls back to the system default, with a notice, when the saved device is gone', async () => {
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null)
     localStorage.setItem('agentmates-voice-input-device', 'mic-unplugged')
     listInputs.mockResolvedValue([{ deviceId: 'mic-a', label: 'Built-in Microphone' }])
     await renderPage(makeCatalog(READY))
@@ -1011,6 +1118,169 @@ describe('VoiceInputSettings transcription test', () => {
     expect(screen.getByRole('button', { name: 'Start test' })).toBeDisabled()
     expect(screen.getByText('Download the speech model above before testing.')).toBeInTheDocument()
     expect(start).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['lan', 'yue', 'Cantonese'],
+    ['remote', 'auto', 'Auto detect'],
+  ] as const)('shows the %s computer’s read-only language and uses it for transcription', async (transport, language, label) => {
+    connectPhone({ remote: transport === 'remote' })
+    const catalog = threeModels({}, { language, correctionEnabled: true })
+    catalog.correction.target = DEFAULT_TARGET
+    await renderPage(catalog)
+    const output = screen.getByRole('status', { name: 'Language' })
+    expect(output).toHaveAttribute('tabindex', '-1')
+    expect(output).toHaveTextContent(label)
+    expect(output).toHaveTextContent('Read only')
+    expect(screen.queryByRole('button', { name: 'Language' })).toBeNull()
+    expect(screen.queryByText('Download source')).toBeNull()
+    expect(listInputs).toHaveBeenCalledExactlyOnceWith(undefined)
+    start.mockResolvedValue(fakeRecording())
+    api.transcribe.mockResolvedValue(TRANSCRIPT)
+    expect(trigger('Start test')).toHaveClass('min-h-11')
+    fireEvent.click(trigger('Start test'))
+    const stop = await screen.findByRole('button', { name: 'Stop' })
+    expect(stop).toHaveClass('h-11', 'w-11')
+    fireEvent.click(stop)
+    expect(await screen.findByTestId('voice-transcript')).toHaveTextContent(TRANSCRIPT.text)
+    expect(api.transcribe.mock.calls[0]?.[1]).toMatchObject({ providerId: 'sensevoice-local', language })
+    expect(api.updatePreferences).not.toHaveBeenCalled()
+    expect(api.correct).not.toHaveBeenCalled()
+  })
+
+  it('reports a paired model that became unavailable during recording without linking back to this page', async () => {
+    connectPhone()
+    await renderPage(makeCatalog(READY))
+    start.mockResolvedValue(fakeRecording())
+    api.transcribe.mockRejectedValueOnce(new ApiError(409, { error: 'voice/not-ready' }))
+    fireEvent.click(trigger('Start test'))
+    fireEvent.click(await screen.findByRole('button', { name: 'Stop' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('The selected speech engine is unavailable.')
+    expect(screen.queryByText(/Check Settings → Voice input/)).toBeNull()
+    expect(screen.getByLabelText('Play back the recording')).toBeVisible()
+  })
+
+  it('asks for phone microphone access only on demand and keeps a refusal local', async () => {
+    connectPhone()
+    listInputs.mockImplementation(async options => {
+      options?.onPermissionError?.(new DOMException('denied', 'NotAllowedError'))
+      return [{ deviceId: '', label: '' }]
+    })
+    await renderPage(makeCatalog(READY))
+    const allow = await screen.findByRole('button', { name: 'Allow microphone access to show device names' })
+    expect(listInputs).toHaveBeenCalledExactlyOnceWith(undefined)
+    fireEvent.click(allow)
+    expect(listInputs).toHaveBeenLastCalledWith(expect.objectContaining({ requestPermission: true }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('Microphone access was denied.')
+    expect(start).not.toHaveBeenCalled()
+    expect(api.transcribe).not.toHaveBeenCalled()
+    expect(api.updatePreferences).not.toHaveBeenCalled()
+  })
+
+  it.each(['phone-background', 'visibilitychange'])('releases a paired recording on %s and ignores its old limit callback', async event => {
+    connectPhone()
+    await renderPage(makeCatalog(READY))
+    const recording = fakeRecording()
+    start.mockResolvedValueOnce(recording)
+    fireEvent.click(trigger('Start test'))
+    await screen.findByRole('button', { name: 'Stop' })
+    act(() => {
+      if (event === 'visibilitychange') {
+        vi.spyOn(document, 'hidden', 'get').mockReturnValue(true)
+        document.dispatchEvent(new Event(event))
+      } else window.dispatchEvent(new Event(event))
+    })
+    expect(recording.cancel).toHaveBeenCalledOnce()
+    act(() => { start.mock.calls[0]![0].onLimitReached?.() })
+    expect(recording.stop).not.toHaveBeenCalled()
+    expect(api.transcribe).not.toHaveBeenCalled()
+    expect(trigger('Start test')).toBeEnabled()
+  })
+
+  it.each([true, false])('checks whether the phone returned from the permission prompt before capture (foreground %s)', async foreground => {
+    connectPhone()
+    await renderPage(makeCatalog(READY))
+    const opening = Promise.withResolvers<ReturnType<typeof fakeRecording>>()
+    start.mockReturnValueOnce(opening.promise)
+    fireEvent.click(trigger('Start test'))
+    const recording = fakeRecording()
+    await act(async () => {
+      window.dispatchEvent(new Event('phone-background'))
+      if (foreground) window.dispatchEvent(new Event('phone-foreground'))
+      opening.resolve(recording)
+    })
+    expect(recording.cancel).toHaveBeenCalledTimes(foreground ? 0 : 1)
+    expect(trigger(foreground ? 'Stop' : 'Start test')).toBeEnabled()
+    expect(api.transcribe).not.toHaveBeenCalled()
+  })
+
+  it('releases a late microphone grant and ignores old callbacks after replacing the paired computer', async () => {
+    connectPhone()
+    await renderPage(makeCatalog(READY))
+    const opening = Promise.withResolvers<ReturnType<typeof fakeRecording>>()
+    start.mockReturnValueOnce(opening.promise)
+    fireEvent.click(trigger('Start test'))
+    const old = start.mock.calls[0]![0]
+    const late = fakeRecording()
+    await act(async () => { endConnection() })
+    await act(async () => { opening.resolve(late) })
+    expect(old.signal?.aborted).toBe(true)
+    expect(late.cancel).toHaveBeenCalledOnce()
+
+    const current = fakeRecording()
+    start.mockResolvedValueOnce(current)
+    fireEvent.click(trigger('Start test'))
+    await screen.findByRole('button', { name: 'Stop' })
+    act(() => {
+      old.onLimitReached?.()
+      old.onInterrupted?.(new VoiceRecorderError('interrupted'))
+    })
+    expect(current.stop).not.toHaveBeenCalled()
+    expect(current.cancel).not.toHaveBeenCalled()
+    expect(trigger('Stop')).toBeEnabled()
+  })
+
+  it('discards a WAV finishing after a connection change before it can reach the new host', async () => {
+    connectPhone()
+    await renderPage(makeCatalog(READY))
+    const ready = Promise.withResolvers<{ wav: Blob; seconds: number }>()
+    const recording = fakeRecording()
+    recording.stop.mockReturnValueOnce(ready.promise)
+    start.mockResolvedValueOnce(recording)
+    fireEvent.click(trigger('Start test'))
+    fireEvent.click(await screen.findByRole('button', { name: 'Stop' }))
+    expect(recording.stop).toHaveBeenCalledOnce()
+    await act(async () => {
+      endConnection()
+      ready.resolve({ wav: new Blob(['prior recording']), seconds: 2 })
+    })
+    expect(api.transcribe).not.toHaveBeenCalled()
+    expect(recording.cancel).toHaveBeenCalledOnce()
+    expect(createObjectURL).not.toHaveBeenCalled()
+    expect(trigger('Start test')).toBeEnabled()
+  })
+
+  it.each(['success', 'failure'])('abandons a late transcription %s and releases playback when the host changes', async outcome => {
+    connectPhone()
+    await renderPage(makeCatalog(READY))
+    const reply = Promise.withResolvers<VoiceTranscript>()
+    api.transcribe.mockReturnValueOnce(reply.promise)
+    start.mockResolvedValueOnce(fakeRecording())
+    fireEvent.click(trigger('Start test'))
+    fireEvent.click(await screen.findByRole('button', { name: 'Stop' }))
+    await screen.findByLabelText('Play back the recording')
+    const signal = api.transcribe.mock.calls[0]![1].signal
+    await act(async () => { endConnection() })
+    await act(async () => {
+      if (outcome === 'success') reply.resolve(TRANSCRIPT)
+      else reply.reject(new Error('previous host'))
+    })
+    expect(signal?.aborted).toBe(true)
+    expect(revokeObjectURL).toHaveBeenCalledExactlyOnceWith('blob:voice-1')
+    expect(screen.queryByLabelText('Play back the recording')).toBeNull()
+    expect(screen.queryByTestId('voice-transcript')).toBeNull()
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(trigger('Start test')).toBeEnabled()
   })
 
   it('records with the chosen device, draws the trace, and shows text, duration and timing', async () => {

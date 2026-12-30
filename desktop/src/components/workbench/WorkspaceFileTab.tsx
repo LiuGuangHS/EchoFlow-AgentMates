@@ -1,10 +1,12 @@
 import { FileRefreshStatus } from '@/components/workspace/FileRefreshStatus'
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react'
 import { Binary, ChevronDown, ChevronRight, CircleAlert, Database, ExternalLink, FolderClosed, FolderOpen, PanelLeftClose, PanelLeftOpen, SearchX } from 'lucide-react'
 import { MediaPlayer } from '@/components/media/MediaPlayer'
 import { workspaceMediaKind } from '@/lib/fileCapabilities'
 import { workspaceMediaUrl } from '@/lib/mediaPreview'
 import { copyTextToClipboard } from '@/lib/clipboard'
+import { isSafeMarkdownImageSource } from '@/lib/markdownImages'
+import { clearWindowSelection } from '@/hooks/useSelectionPopoverDismiss'
 import { useUIStore } from '@/stores/uiStore'
 import { Button } from '@/components/ui/Button'
 import { IconButton } from '@/components/ui/IconButton'
@@ -19,13 +21,15 @@ import { ImagePreview } from '../workspace/surfaces/ImagePreview'
 import { MarkdownSurface } from '../workspace/surfaces/MarkdownSurface'
 import { OpenInSystemButton } from '../workspace/surfaces/OpenInSystemButton'
 import { PanelMessage } from '../workspace/surfaces/PanelMessage'
-import type { WorkspaceTextSelection } from '../workspace/surfaces/textSelection'
+import {
+  getElementForNode, getLineNumberFromNode, getLineRangeForText, type WorkspaceTextSelection,
+} from '../workspace/surfaces/textSelection'
 import { WorkspaceFileOpenWith } from '../workspace/WorkspaceFileOpenWith'
 import { WorkspaceTreeSidebar } from '@/components/workbench/WorkspaceTreeSidebar'
 import { WorkspaceFileTreePane } from './WorkspaceFileTreePane'
 import { useMenuKeyboard } from './menuKeyboard'
-import { useWorkspaceContentStore, type WorkspaceFileView } from '../../stores/workspaceContentStore'
-import { useWorkspaceChatContextStore } from '../../stores/workspaceChatContextStore'
+import { useWorkspaceContentStore, type WorkspaceFileEntry, type WorkspaceFileView } from '../../stores/workspaceContentStore'
+import { useWorkspaceChatContextStore, type WorkspaceChatReference } from '../../stores/workspaceChatContextStore'
 import { workspaceOpen } from '../../lib/workspace/openTarget'
 import { isRootedLocalPath } from '../../lib/handlePreviewLink'
 import { resolveAbsoluteOpenPath } from '../../lib/systemFileOpen'
@@ -38,6 +42,8 @@ export type WorkspaceFileTabProps = {
   tab: WorkspaceFileTabModel
   /** The Android sheet owns navigation and native file actions. */
   phone?: boolean
+  allowLineComments?: boolean
+  onAddToChat?: (reference: Omit<WorkspaceChatReference, 'id'>) => void
 }
 
 function isMarkdown(path: string) {
@@ -68,6 +74,93 @@ function TruncatedPreviewNotice({ text, phone }: { text: string; phone: boolean 
   )
 }
 
+function phoneSelectionRange(root: HTMLElement | null) {
+  const selection = window.getSelection()
+  if (!root || !selection || selection.isCollapsed || selection.rangeCount !== 1) return null
+  const range = selection.getRangeAt(0)
+  if (!root.contains(range.commonAncestorContainer)) return null
+  const selector = '[data-workspace-code-text], .workspace-markdown-preview'
+  const first = getElementForNode(range.startContainer)?.closest(selector)
+  const last = getElementForNode(range.endContainer)?.closest(selector)
+  if (!first || !last) return null
+  return { selection, range, first, last }
+}
+
+// Count within one row so a multi-line DOM selection never quotes the gutters.
+function sourceColumn(line: Element, node: Node, offset: number) {
+  const prefix = document.createRange()
+  prefix.setStart(line, 0)
+  prefix.setEnd(node, offset)
+  return prefix.toString().length
+}
+
+type CommentLines = (startLine: number, endLine: number) => void
+
+function PhoneSelectionAction({ preview, value, onAdd, onComment }: {
+  preview: RefObject<HTMLDivElement>
+  value: string
+  onAdd: (selection: WorkspaceTextSelection) => void
+  onComment?: CommentLines
+}) {
+  const t = useTranslation()
+  const [active, setActive] = useState(false)
+
+  useEffect(() => {
+    // Android can move both selection handles without a mouseup.
+    const update = () => setActive(!!phoneSelectionRange(preview.current))
+    document.addEventListener('selectionchange', update)
+    return () => document.removeEventListener('selectionchange', update)
+  }, [preview])
+
+  if (!active) return null
+  const apply = (comment?: CommentLines) => {
+    const root = preview.current
+    const current = phoneSelectionRange(root)
+    if (!root || !current) return
+    const { selection, range, first, last } = current
+    if (first.matches('.workspace-markdown-preview')) {
+      const text = selection.toString().trim()
+      if (!text) return
+      const lines = value.indexOf(text) === value.lastIndexOf(text) ? getLineRangeForText(value, text) : {}
+      onAdd({ text, ...lines })
+    } else {
+      const startLine = getLineNumberFromNode(first, root)
+      const endLine = getLineNumberFromNode(last, root)
+      if (!startLine || !endLine || endLine < startLine) return
+      const end = sourceColumn(last, range.endContainer, range.endOffset)
+      if (comment) {
+        // A drag ending at column zero excludes the following line.
+        comment(startLine, endLine > startLine && end === 0 ? endLine - 1 : endLine)
+      } else {
+        const lines = value.split('\n').slice(startLine - 1, endLine)
+        const start = sourceColumn(first, range.startContainer, range.startOffset)
+        lines[lines.length - 1] = lines[lines.length - 1]!.slice(0, end)
+        lines[0] = lines[0]!.slice(start)
+        const text = lines.join('\n')
+        if (!text.trim()) return
+        onAdd({ text, startLine, endLine })
+      }
+    }
+    clearWindowSelection()
+    setActive(false)
+  }
+
+  return (
+    <div className="mx-3 my-1 flex shrink-0 flex-wrap gap-2">
+      <Button variant="secondary" className="min-h-11 grow"
+        onPointerDown={event => event.preventDefault()} onClick={() => apply()}>
+        {t('workspace.addSelectionToChat')}
+      </Button>
+      {onComment && (
+        <Button variant="secondary" className="min-h-11 grow"
+          onPointerDown={event => event.preventDefault()} onClick={() => apply(onComment)}>
+          {t('workspace.localComment')}
+        </Button>
+      )}
+    </div>
+  )
+}
+
 /**
  * File content with its tree alongside it.
  *
@@ -76,7 +169,9 @@ function TruncatedPreviewNotice({ text, phone }: { text: string; phone: boolean 
  * selected row points at. Narrow widths collapse the tree rather than dropping
  * the content, because the content is what was asked for.
  */
-export function WorkspaceFileTab({ sessionId, tab, phone = false }: WorkspaceFileTabProps) {
+export function WorkspaceFileTab({
+  sessionId, tab, phone = false, allowLineComments = !phone, onAddToChat,
+}: WorkspaceFileTabProps) {
   const t = useTranslation()
   const treeToggleRef = useRef<HTMLButtonElement>(null)
   const treeOpen = useWorkspaceContentStore((state) => state.treeViewBySession[sessionId]?.open ?? true)
@@ -95,6 +190,8 @@ export function WorkspaceFileTab({ sessionId, tab, phone = false }: WorkspaceFil
   const openWithMenuId = useId()
   const loadFile = useWorkspaceContentStore((state) => state.loadFile)
   const loadStatus = useWorkspaceContentStore((state) => state.loadStatus)
+  const phoneActions = phone && !!onAddToChat
+  const [loadedPhoneFile, setLoadedPhoneFile] = useState<WorkspaceFileEntry>()
   const entry = useWorkspaceContentStore((state) => state.filesByKey[`${sessionId}::${tab.path}`])
   /**
    * The working directory is read here rather than taken as a prop: it used to
@@ -164,12 +261,21 @@ export function WorkspaceFileTab({ sessionId, tab, phone = false }: WorkspaceFil
       return
     }
     const controller = new AbortController()
-    void loadFile(sessionId, path, { force: true, signal: controller.signal })
+    void loadFile(sessionId, path, { force: true, signal: controller.signal }).then(() => {
+      if (!controller.signal.aborted && phoneActions) {
+        setLoadedPhoneFile(useWorkspaceContentStore.getState().getFile(sessionId, path))
+      }
+    })
     return () => controller.abort()
-  }, [loadFile, path, phone, sessionId])
+  }, [loadFile, path, phone, phoneActions, sessionId])
+
+  const addReference = useCallback((reference: Omit<WorkspaceChatReference, 'id'>) => {
+    if (onAddToChat) onAddToChat(reference)
+    else useWorkspaceChatContextStore.getState().addReference(sessionId, reference)
+  }, [onAddToChat, sessionId])
 
   const addSelectionToChat = useCallback((selection: WorkspaceTextSelection) => {
-    useWorkspaceChatContextStore.getState().addReference(sessionId, {
+    addReference({
       kind: 'code-selection',
       path,
       name: basenameOf(path),
@@ -177,7 +283,7 @@ export function WorkspaceFileTab({ sessionId, tab, phone = false }: WorkspaceFil
       lineEnd: selection.endLine,
       quote: selection.text,
     })
-  }, [path, sessionId])
+  }, [addReference, path])
 
   const addLineComment = useCallback((
     lineStart: number,
@@ -185,7 +291,7 @@ export function WorkspaceFileTab({ sessionId, tab, phone = false }: WorkspaceFil
     note: string,
     quote: string,
   ) => {
-    useWorkspaceChatContextStore.getState().addReference(sessionId, {
+    addReference({
       kind: 'code-comment',
       path,
       name: basenameOf(path),
@@ -194,7 +300,7 @@ export function WorkspaceFileTab({ sessionId, tab, phone = false }: WorkspaceFil
       quote,
       note,
     })
-  }, [path, sessionId])
+  }, [addReference, path])
 
   const closeOpenWith = useCallback(() => setOpenWithOpen(false), [])
 
@@ -220,7 +326,8 @@ export function WorkspaceFileTab({ sessionId, tab, phone = false }: WorkspaceFil
   // The server's canonical identity also resolves aliases and external chat
   // paths. Until it arrives, normalize separators without labelling a path
   // outside the project as project-relative.
-  const relativePath = (entry?.watchPath ?? (insideRoot ? normalizedPath.slice(rootPrefix.length) : normalizedPath)).replaceAll('\\', '/')
+  const watchPath = typeof entry?.watchPath === 'string' ? entry.watchPath : undefined
+  const relativePath = (watchPath ?? (insideRoot ? normalizedPath.slice(rootPrefix.length) : normalizedPath)).replaceAll('\\', '/')
   const segments = relativePath ? relativePath.split('/').filter(Boolean) : []
   const projectSegment = repoName && relativePath && !relativePath.startsWith('/') && !/^[A-Za-z]:/.test(relativePath) ? repoName : null
   const breadcrumbSegments = projectSegment ? [projectSegment, ...segments] : segments
@@ -238,6 +345,25 @@ export function WorkspaceFileTab({ sessionId, tab, phone = false }: WorkspaceFil
     return phone && entry.previewType === 'text' && typeof entry.size === 'number' &&
       typeof entry.content === 'string' && new TextEncoder().encode(entry.content).byteLength < entry.size
   }, [entry, media, phone])
+  const phoneImage = phone && entry?.previewType === 'image'
+  const matchesPhonePath = phone && watchPath?.normalize() === path.normalize()
+  const mismatchedPath = phone && (phoneImage || entry?.watchPath !== undefined) && !matchesPhonePath
+  const imageDataUrl = useMemo(() => {
+    if (!phone) return entry?.dataUrl
+    if (!matchesPhonePath || entry?.previewType !== 'image' || entry.truncated) return undefined
+    const { dataUrl } = entry
+    return typeof dataUrl === 'string' && dataUrl.startsWith('data:') && isSafeMarkdownImageSource(dataUrl)
+      ? dataUrl : undefined
+  }, [entry, matchesPhonePath, phone])
+  // The store retains the last readable payload during refreshes and after failures.
+  // Attach only text returned by this view's own successful read.
+  const phoneText = phoneActions && matchesPhonePath && entry?.state === 'ok' && entry.previewType === 'text' &&
+    entry === loadedPhoneFile && !entry.refreshError && typeof entry.content === 'string' ? entry.content : undefined
+  const renderPhoneSelection = phoneText && !truncated
+    ? (onComment?: CommentLines) => (
+        <PhoneSelectionAction preview={fileContentRef} value={phoneText} onAdd={addSelectionToChat} onComment={onComment} />
+      )
+    : undefined
   const systemAction = canOpenInSystem ? <OpenInSystemButton absolutePath={absolutePath} /> : undefined
 
   return (
@@ -354,7 +480,7 @@ export function WorkspaceFileTab({ sessionId, tab, phone = false }: WorkspaceFil
             revealNonce: tab.reveal?.nonce,
           })
         }}>
-          {truncated && typeof entry?.content === 'string' ? (
+          {truncated && !phoneImage && typeof entry?.content === 'string' && !mismatchedPath && (!phoneActions || phoneText !== undefined) ? (
             <TruncatedPreviewNotice text={entry.content} phone={phone} />
           ) : truncated ? (
             <PanelMessage compact message={t('market.file.truncated')} />
@@ -385,17 +511,19 @@ export function WorkspaceFileTab({ sessionId, tab, phone = false }: WorkspaceFil
             <PanelMessage icon={Database} message={t('workspace.previewState.tooLarge')} action={systemAction} />
           ) : entry.state === 'binary' ? (
             <PanelMessage icon={Binary} message={t('workspace.previewState.binary')} action={systemAction} />
-          ) : phone && ((entry.previewType && entry.previewType !== 'text') || typeof entry.content !== 'string') ? (
-            <PanelMessage message={t('workspace.document.unsupported')} />
+          ) : mismatchedPath ? (
+            <PanelMessage tone="error" message={t('workspace.loadError')} />
           ) : entry.previewType === 'image' ? (
             <ImagePreview
               sessionId={sessionId}
-              dataUrl={entry.dataUrl}
+              dataUrl={imageDataUrl}
               path={path}
               absolutePath={canOpenInSystem ? absolutePath : undefined}
               error={entry.error}
               initialView={savedView}
             />
+          ) : phone && ((entry.previewType && entry.previewType !== 'text') || typeof entry.content !== 'string') ? (
+            <PanelMessage message={t('workspace.document.unsupported')} />
           ) : isDocumentPreviewType(entry.previewType) ? (
             <DocumentSurface
               sessionId={sessionId}
@@ -412,20 +540,24 @@ export function WorkspaceFileTab({ sessionId, tab, phone = false }: WorkspaceFil
               }}
             />
           ) : isMarkdown(path) && !tab.reveal?.sourceText ? (
-            <MarkdownSurface
-              value={entry.content ?? ''}
-              path={path}
-              sessionId={sessionId}
-              workDir={workDir}
-              onAddSelection={phone ? undefined : addSelectionToChat}
-            />
+            <>
+              <MarkdownSurface
+                value={entry.content ?? ''}
+                path={path}
+                sessionId={sessionId}
+                workDir={workDir}
+                onAddSelection={phone ? undefined : addSelectionToChat}
+              />
+              {renderPhoneSelection?.()}
+            </>
           ) : (
             <CodeSurface
               value={entry.content ?? ''}
               language={entry.language ?? 'text'}
               reveal={tab.reveal}
               revealScroll={revealScroll}
-              onAddLineComment={phone ? undefined : addLineComment}
+              onAddLineComment={allowLineComments && (!phone || renderPhoneSelection) ? addLineComment : undefined}
+              renderPhoneSelection={renderPhoneSelection}
               onAddSelection={phone ? undefined : addSelectionToChat}
             />
           )}

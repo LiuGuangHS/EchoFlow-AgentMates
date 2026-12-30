@@ -4,21 +4,24 @@ import { SegmentedControl } from '@/components/ui/SegmentedControl'
 import { SessionAttentionMark } from '../layout/SessionAttentionMark'
 import { sessionNeedsAttention } from '../../lib/sessionAttention'
 import { useChatStore } from '../../stores/chatStore'
+import { useTeamPlanStore } from '../../stores/teamPlanStore'
 import { useTrajectoryViewStore, type SessionViewMode } from '../../stores/trajectoryViewStore'
 
 /** The 对话 / 轨迹 switch in the session header. */
-export function TrajectoryViewSwitch({ sessionId }: { sessionId: string }) {
+export function TrajectoryViewSwitch({ sessionId, phone = false }: { sessionId: string; phone?: boolean }) {
   const t = useTranslation()
   const mode = useTrajectoryViewStore((state) => state.modes[sessionId] ?? 'chat')
   const setMode = useTrajectoryViewStore((state) => state.setMode)
   // Approval and question cards render in the chat, which 轨迹 hides; the mark
   // on 对话 is the only sign one is waiting while the ledger is up.
   const needsAttention = useChatStore((state) => sessionNeedsAttention(state.sessions[sessionId]))
+  const planWaiting = useTeamPlanStore(state => phone && state.bySession[sessionId]?.plan?.state === 'review_pending')
   const chatLabel = t('trajectory.switch.chat')
   return (
     <SegmentedControl<SessionViewMode>
       as="tablist"
-      size="sm"
+      size={phone ? 'md' : 'sm'}
+      className={phone ? '[&>button]:min-h-11 [&>button]:min-w-11' : undefined}
       layout="auto"
       label={t('trajectory.switch.label')}
       value={mode}
@@ -26,7 +29,7 @@ export function TrajectoryViewSwitch({ sessionId }: { sessionId: string }) {
       items={[
         {
           value: 'chat',
-          label: mode === 'trajectory' && needsAttention
+          label: mode === 'trajectory' && (needsAttention || planWaiting)
             ? <>{chatLabel}<SessionAttentionMark label={t('sidebar.sessionNeedsAttention')} /></>
             : chatLabel,
           icon: <MessagesSquare size={14} strokeWidth={1.75} aria-hidden />,

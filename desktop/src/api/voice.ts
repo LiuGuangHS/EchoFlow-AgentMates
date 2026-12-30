@@ -1,6 +1,7 @@
 import { PHONE_VOICE_MAX_BYTES, type PhoneVoiceUpload } from '../../../src/shared/phoneWorkspace'
-import { getPhoneTransport } from '../lib/phoneWorkspace'
+import { encodePhoneBlob, getPhoneTransport } from '../lib/phoneWorkspace'
 import { ApiError, api, getApiUrl, getAuthToken } from './client'
+import { connectionSignal } from './connectionLifetime'
 
 /**
  * Wire types mirror `src/server/services/voice/types.ts`. Keep them in sync;
@@ -204,59 +205,79 @@ export type VoiceCorrectionModelChoice = {
   modelId: string | null
 }
 
-function encodePhoneWav(wav: Blob, signal?: AbortSignal): Promise<string> {
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) return reject(signal.reason)
-    if (wav.type !== 'audio/wav' || !wav.size || wav.size > PHONE_VOICE_MAX_BYTES)
-      return reject(new ApiError(400, { error: 'voice/invalid-audio' }))
-    const reader = new FileReader()
-    const abort = () => reader.abort()
-    reader.onloadend = () => {
-      signal?.removeEventListener('abort', abort)
-      if (signal?.aborted) reject(signal.reason)
-      else if (typeof reader.result !== 'string') reject(reader.error)
-      else resolve(reader.result.slice(reader.result.indexOf(',') + 1))
-    }
-    reader.readAsDataURL(wav)
-    signal?.addEventListener('abort', abort, { once: true })
-  })
+function phoneVoiceConnection(caller?: AbortSignal) {
+  const phone = getPhoneTransport()
+  if (!phone) return
+  if (!phone.voice || phone.projectRoot !== undefined) throw new ApiError(403, { error: 'voice/not-ready' })
+  caller?.throwIfAborted()
+  const owner = connectionSignal()
+  return {
+    signal: caller ?? owner,
+    throwIfChanged() {
+      owner.throwIfAborted()
+      caller?.throwIfAborted()
+      if (!phone.voice || phone.projectRoot !== undefined || getPhoneTransport() !== phone) {
+        throw new DOMException('Voice connection changed', 'AbortError')
+      }
+    },
+  }
+}
+
+// Only the desktop manages models. A late receipt must not replace the new
+// computer's preferences, change its model status or start a download poll.
+async function desktopModelRequest<T>(send: () => Promise<T>): Promise<T> {
+  if (getPhoneTransport()) throw new ApiError(403, { error: 'voice/not-ready' })
+  const owner = connectionSignal()
+  const result = await send()
+  owner.throwIfAborted()
+  return result
 }
 
 export const voiceApi = {
-  catalog: () => api.get<VoiceCatalog>('/api/voice/catalog'),
+  async catalog() {
+    const phone = phoneVoiceConnection()
+    const catalog = await api.get<VoiceCatalog>('/api/voice/catalog', { signal: phone?.signal })
+    phone?.throwIfChanged()
+    return catalog
+  },
 
   updatePreferences: (patch: Partial<VoicePreferences>) =>
-    api.put<{ preferences: VoicePreferences }>('/api/voice/preferences', patch),
+    desktopModelRequest(() => api.put<{ preferences: VoicePreferences }>('/api/voice/preferences', patch)),
 
   /** Starts (or joins) the download for a provider; poll `providerStatus` for progress. */
   prepare: (providerId: string) =>
-    api.post<VoiceProviderStatus>(`/api/voice/providers/${encodeURIComponent(providerId)}/prepare`),
+    desktopModelRequest(() => api.post<VoiceProviderStatus>(`/api/voice/providers/${encodeURIComponent(providerId)}/prepare`)),
 
   cancelPrepare: (providerId: string) =>
-    api.post<VoiceProviderStatus>(`/api/voice/providers/${encodeURIComponent(providerId)}/cancel`),
+    desktopModelRequest(() => api.post<VoiceProviderStatus>(`/api/voice/providers/${encodeURIComponent(providerId)}/cancel`)),
 
   providerStatus: (providerId: string) =>
-    api.get<VoiceProviderStatus>(`/api/voice/providers/${encodeURIComponent(providerId)}/status`),
+    desktopModelRequest(() => api.get<VoiceProviderStatus>(`/api/voice/providers/${encodeURIComponent(providerId)}/status`)),
 
   /** Deletes downloaded runtime and models for a provider. */
   removeAssets: (providerId: string) =>
-    api.delete<VoiceProviderStatus>(`/api/voice/providers/${encodeURIComponent(providerId)}/assets`),
+    desktopModelRequest(() => api.delete<VoiceProviderStatus>(`/api/voice/providers/${encodeURIComponent(providerId)}/assets`)),
 
   /** Uploads a 16 kHz mono PCM16 WAV as the raw request body. */
   async transcribe(
     wav: Blob,
     options: { providerId: string; language: VoiceLanguage; signal?: AbortSignal },
   ): Promise<VoiceTranscript> {
-    const phone = getPhoneTransport()
+    const phone = phoneVoiceConnection(options.signal)
     if (phone) {
-      if (!phone.voice) throw new ApiError(403, { error: 'voice/not-ready' })
+      if (wav.type !== 'audio/wav' || !wav.size || wav.size > PHONE_VOICE_MAX_BYTES)
+        throw new ApiError(400, { error: 'voice/invalid-audio' })
       const body: PhoneVoiceUpload = {
         providerId: options.providerId,
         language: options.language,
-        wavBase64: await encodePhoneWav(wav, options.signal),
+        wavBase64: await encodePhoneBlob(wav, options.signal),
       }
+      // The port can change after FileReader finishes but before the upload starts.
+      phone.throwIfChanged()
       // Match the native transcription budget, including a cold recognizer start.
-      return api.post<VoiceTranscript>('/api/voice/transcribe', body, { signal: options.signal, timeout: 240_000 })
+      const transcript = await api.post<VoiceTranscript>('/api/voice/transcribe', body, { signal: phone.signal, timeout: 240_000 })
+      phone.throwIfChanged()
+      return transcript
     }
     const headers: Record<string, string> = { 'Content-Type': 'audio/wav' }
     const token = getAuthToken()
@@ -287,7 +308,7 @@ export const voiceApi = {
    * The caller owns the time budget through `signal`.
    */
   correct: (text: string, options: { signal?: AbortSignal } = {}) =>
-    api.post<VoiceCorrection>('/api/voice/correct', { text }, { signal: options.signal }),
+    desktopModelRequest(() => api.post<VoiceCorrection>('/api/voice/correct', { text }, { signal: options.signal })),
 
   vocabulary: () => api.get<VoiceVocabulary>('/api/voice/vocabulary'),
 

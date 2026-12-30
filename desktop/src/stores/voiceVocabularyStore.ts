@@ -1,4 +1,5 @@
-import { create } from 'zustand'
+import { create, type StoreApi } from 'zustand'
+import { connectionSignal, subscribeConnection } from '@/api/connectionLifetime'
 import {
   voiceApi,
   type VoiceVocabulary,
@@ -8,6 +9,7 @@ import {
 } from '@/api/voice'
 
 type VoiceVocabularyState = {
+  connectionVersion: number
   vocabulary: VoiceVocabulary | null
   loading: boolean
   /** Why the last load failed; mutations throw to their caller instead. */
@@ -39,46 +41,99 @@ export class VoiceVocabularySkippedError extends Error {
  * correction notice ("add to vocabulary"), so a word added from one shows up
  * in the other without a reload.
  */
-export const useVoiceVocabularyStore = create<VoiceVocabularyState>((set, get) => ({
-  vocabulary: null,
-  loading: false,
-  error: null,
+export const useVoiceVocabularyStore = create<VoiceVocabularyState>((set, get, store) => {
+  subscribeConnection(() => set(forConnection(store, get().connectionVersion + 1)))
+  return forConnection(store, 0)
+})
 
-  load: async (options) => {
-    if (get().loading) return
-    if (get().vocabulary && !options?.force) return
-    set({ loading: true })
-    try {
-      set({ vocabulary: await voiceApi.vocabulary(), error: null })
-    } catch (error) {
-      set({ error: String(error) })
-    } finally {
-      set({ loading: false })
+function forConnection(store: StoreApi<VoiceVocabularyState>, connectionVersion: number): VoiceVocabularyState {
+  const owner = connectionSignal()
+  let writes: Promise<void> | null = null
+  let revision = 0
+  let reading: Promise<void> | null = null
+  let refreshRequested = false
+
+  // Each mutation returns the whole table. Dispatch once, in order, even
+  // across different rows and callers. A failure only rejects its own caller.
+  function write<T extends { vocabulary: VoiceVocabulary }>(submit: () => Promise<T>) {
+    const run = async () => {
+      owner.throwIfAborted()
+      const result = await submit()
+      owner.throwIfAborted()
+      revision++
+      store.setState({ vocabulary: result.vocabulary, error: null })
+      return result
     }
-  },
+    const request = writes ? writes.then(run) : run()
+    const finish = () => {
+      if (writes === settled) writes = null
+    }
+    const settled = request.then(finish, finish)
+    writes = settled
+    return request
+  }
 
-  add: async (entries, options) => {
-    const result = await voiceApi.addVocabulary(entries, options)
-    set({ vocabulary: result.vocabulary, error: null })
-    if (entries.length > 0 && result.added === 0 && result.merged === 0) throw new VoiceVocabularySkippedError()
-    return result
-  },
+  async function read() {
+    try {
+      do {
+        // A refresh while waiting for writes is covered by the upcoming GET.
+        while (writes && !owner.aborted) await writes
+        if (owner.aborted) return
+        refreshRequested = false
+        const startedAt = revision
+        const current = () => !owner.aborted && !refreshRequested && startedAt === revision
+        try {
+          const vocabulary = await voiceApi.vocabulary()
+          if (current()) store.setState({ vocabulary, error: null })
+        } catch (error) {
+          if (current()) store.setState({ error: String(error) })
+        }
+      } while (refreshRequested)
+    } finally {
+      reading = null
+      if (!owner.aborted) store.setState({ loading: false })
+    }
+  }
 
-  update: async (from, next) => {
-    const { vocabulary } = await voiceApi.updateVocabulary(from, next)
-    set({ vocabulary, error: null })
-  },
+  return {
+    connectionVersion,
+    vocabulary: null,
+    loading: false,
+    error: null,
 
-  remove: async (term) => {
-    const { vocabulary } = await voiceApi.removeVocabulary(term)
-    set({ vocabulary, error: null })
-  },
+    load: async (options) => {
+      if (owner.aborted) return
+      if (reading) {
+        if (options?.force) refreshRequested = true
+        return reading
+      }
+      if (store.getState().vocabulary && !options?.force) return
+      store.setState({ loading: true })
+      reading = read()
+      return reading
+    },
 
-  dismissSuggestion: async (term) => {
-    const { vocabulary } = await voiceApi.dismissSuggestion(term)
-    set({ vocabulary, error: null })
-  },
-}))
+    add: async (entries, options) => {
+      const input = structuredClone({ entries, options })
+      const result = await write(() => voiceApi.addVocabulary(input.entries, input.options))
+      if (input.entries.length > 0 && result.added === 0 && result.merged === 0) throw new VoiceVocabularySkippedError()
+      return result
+    },
+
+    update: async (from, next) => {
+      const input = structuredClone(next)
+      await write(() => voiceApi.updateVocabulary(from, input))
+    },
+
+    remove: async (term) => {
+      await write(() => voiceApi.removeVocabulary(term))
+    },
+
+    dismissSuggestion: async (term) => {
+      await write(() => voiceApi.dismissSuggestion(term))
+    },
+  }
+}
 
 /** Vocabulary keys are case-insensitive, matching the server's store. */
 export function vocabularyKey(term: string): string {

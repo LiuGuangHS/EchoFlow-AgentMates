@@ -1,15 +1,104 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { browserHost } from './desktopHost/browserHost'
+import * as phone from './phoneWorkspace'
+import type { WorkspaceChatReference } from '@/stores/workspaceChatContextStore'
 import {
+  composerMessageAttachments,
   filesToComposerAttachments,
   getDataTransferFiles,
   pathToComposerAttachment,
   selectNativeFileAttachments,
+  workspaceReferenceToAttachment,
 } from './composerAttachments'
 
 describe('composer attachment payloads', () => {
   afterEach(() => {
+    vi.restoreAllMocks()
     Reflect.deleteProperty(window, 'desktopHost')
+  })
+
+  it('preserves the review preview and directory markers without leaking editor metadata into a retry', () => {
+    const review: WorkspaceChatReference = {
+      id: 'r', kind: 'code-comment', name: 'app.ts', path: 'src/app.ts', absolutePath: '/repo/src/app.ts',
+      source: { kind: 'staged' }, snapshot: 'snapshot-2', version: 2, hunkId: 'hunk-1',
+      diffSide: 'old', lineStart: 3, lineEnd: 5, note: 'explain deletion', quote: 'old code',
+    }
+    const directory: WorkspaceChatReference = {
+      id: 'd', kind: 'file', name: 'icons.png', path: 'icons.png', absolutePath: '/repo/icons.png', isDirectory: true,
+    }
+    const quote: WorkspaceChatReference = {
+      id: 'q', kind: 'chat-selection', name: 'Source', path: 'private', quote: 'only in the prompt',
+    }
+    const image = { id: 'i', type: 'image' as const, name: 'photo.jpg', data: 'data:image/jpeg;base64,YQ==' }
+    const upload = { id: 'f', type: 'file' as const, name: 'saved', path: '/repo/saved', isDirectory: true }
+    const { payload, displayAttachments } = composerMessageAttachments(
+      [{ ...image, previewUrl: image.data }, upload], [review, directory, quote],
+    )
+    expect(workspaceReferenceToAttachment(review)).toMatchObject({
+      id: review.id, review: { snapshot: review.snapshot, version: review.version },
+    })
+    expect(payload).toEqual([
+      { type: 'image', name: 'photo.jpg', data: image.data },
+      { type: 'file', name: 'saved', path: upload.path, isDirectory: true },
+      { type: 'file', name: review.name, path: review.absolutePath, lineStart: 3, lineEnd: 5, note: review.note, quote: review.quote },
+      { type: 'file', name: directory.name, path: directory.absolutePath, isDirectory: true },
+    ])
+    // PhoneWorkspace.saveQueue stores a single copy of an upload by object identity.
+    expect(displayAttachments[0]).toBe(payload[0])
+    expect(displayAttachments[2]).toEqual({
+      type: 'file', name: review.name, path: review.path, lineStart: 3, lineEnd: 5, note: review.note,
+      quote: review.quote, diffSide: review.diffSide, hunkId: review.hunkId,
+    })
+    expect(displayAttachments[3]).toMatchObject({ path: directory.path, isDirectory: true })
+    expect(displayAttachments[4]).toEqual({ type: 'file', name: quote.name, referenceKind: 'chat-selection', quote: quote.quote })
+  })
+
+  it.each([
+    { remote: true, fileSize: 384 * 1024 },
+    { remote: false, fileSize: 3 * 1024 * 1024 },
+  ])('rejects a phone batch whose base64 alone fills the message before reading any file (remote=$remote)', async ({ remote, fileSize }) => {
+    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    workspace.remote = remote
+    vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    const read = vi.spyOn(FileReader.prototype, 'readAsDataURL')
+    const files = ['one.bin', 'two.bin'].map(name => {
+      const file = new File(['small fixture'], name)
+      vi.spyOn(file, 'size', 'get').mockReturnValue(fileSize)
+      return file
+    })
+
+    await expect(filesToComposerAttachments(files)).rejects.toMatchObject({ name: 'QuotaExceededError' })
+    expect(read).not.toHaveBeenCalled()
+  })
+
+  it('counts the data URL and the existing attachment before reading a near-limit phone file', async () => {
+    const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    workspace.remote = true
+    vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+    const read = vi.spyOn(FileReader.prototype, 'readAsDataURL')
+    const file = new File(['a'], 'tiny.png', { type: 'image/png' })
+    const batch = filesToComposerAttachments([file], false, { attachedBytes: 1024 * 1024 - 24 })
+    await expect(batch).rejects.toMatchObject({ name: 'QuotaExceededError' })
+    expect(read).not.toHaveBeenCalled()
+  })
+
+  it('reads phone files one at a time in selection order and cancels the rest on invalidation', async () => {
+    vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(new phone.PhoneWorkspace({ postMessage: vi.fn() }))
+    const read = vi.spyOn(FileReader.prototype, 'readAsDataURL')
+    const files = ['one.txt', 'two.txt'].map(name => new File([name], name))
+    const batch = filesToComposerAttachments(files)
+    expect(read).toHaveBeenCalledTimes(1)
+    expect(await batch).toMatchObject([
+      { name: 'one.txt', data: 'data:application/octet-stream;base64,b25lLnR4dA==' },
+      { name: 'two.txt', data: 'data:application/octet-stream;base64,dHdvLnR4dA==' },
+    ])
+    expect(read).toHaveBeenCalledTimes(2)
+
+    const controller = new AbortController()
+    const cancelled = filesToComposerAttachments(files, false, { signal: controller.signal })
+    controller.abort()
+    await expect(cancelled).rejects.toMatchObject({ name: 'AbortError' })
+    expect(read).toHaveBeenCalledTimes(3)
   })
 
   it('keeps many selected desktop project files as paths instead of request-body data', () => {

@@ -29,6 +29,8 @@ export type WorkspaceReviewNote = ReviewReference & {
   queueId?: string
   deliveryId?: string
   messageUuid?: string
+  // A whole CLI batch may be consumed before the first active status.
+  startingBatch?: ReadonlySet<string>
   // A late input receipt can prove delivery after a stop or a socket gap,
   // but a future, unrelated completion must never verify that turn.
   turnOutcome?: 'failed' | 'unknown'
@@ -94,10 +96,16 @@ export function refreshReviewLocation(
   entry: WorkspaceReviewEntry,
 ): WorkspaceReviewNote {
   const status = entry.status
-  if (!status || entry.loading || entry.error || entry.stale || status.state !== 'ok' ||
-      note.status === 'resolved' || note.checkedSnapshot === status.snapshot) return note
+  if (!status || entry.loading || entry.error || entry.stale || status.state !== 'ok') return note
+  // Cancelling a draft or its queued send restores the original submission.
+  if (note.previous) {
+    const previous = refreshReviewLocation(note.previous, entry)
+    if (previous !== note.previous) note = { ...note, previous }
+  }
+  if (note.status === 'resolved' || note.checkedSnapshot === status.snapshot) return note
   const snapshot = status.snapshot
-  const file = status.files.find(item => item.path === note.path)
+  const file = status.files.find(item => item.path === note.path &&
+    !(item.status === 'deleted' && note.diffSide === 'new'))
   const diff = entry.diffsByPath[note.path]
   let location: ReviewLocation | null | undefined
   if (snapshot !== note.snapshot) {

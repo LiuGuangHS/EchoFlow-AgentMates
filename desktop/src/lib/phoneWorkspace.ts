@@ -1,15 +1,17 @@
 import {
   isPhoneWorkspaceFile, isPhoneWorkspaceSession, phonePreferenceScope, PHONE_EXPORT_MAX_BYTES,
   type PhoneDraft, type PhoneImage, type PhoneImageSource, type PhoneMethod, type PhonePage, type PhonePreferences,
-  type PhoneWorkspaceTarget, type WorkspaceEvent, type WorkspaceRequest,
+  type PhoneSettingsControl, type PhoneSettingsSection, type PhoneWorkspaceTarget, type WorkspaceEvent, type WorkspaceRequest,
 } from '../../../src/shared/phoneWorkspace'
 import { normalizePathKey } from '../../../src/shared/projectPath'
 import { connectionSignal, endConnection } from '../api/connectionLifetime'
 import type { CreateSessionRepositoryOptions } from '../api/sessions'
+import type { TranslationKey } from '../i18n'
 import type { BrowserWindowTarget } from './desktopHost/types'
 import { isSupportedDesktopSchema, readDesktopPersistenceVersion } from './legacyPreferenceMigration'
 import type { ComposerDraftState, QueuedUserMessage } from '../stores/chatStore'
-import type { SettingsTab } from '../stores/uiStore'
+
+export { canOpenPhoneSettingsTab } from '../pages/SettingsCatalog'
 
 type NativePort = { postMessage(data: string): void }
 export type SessionExport = { sessionId: string; signal: AbortSignal }
@@ -144,13 +146,6 @@ export function watchPhoneFirstSend() {
   return controller
 }
 
-/** The settings rail, search results and slash commands share the same host capabilities. */
-export function canOpenPhoneSettingsTab(tab: SettingsTab, host: Pick<PhoneWorkspace, 'projectRoot'>): boolean {
-  if (tab === 'memory') return !!host.projectRoot
-  if (tab === 'computerUse' || tab === 'voice') return !host.projectRoot
-  return ['general', 'providers', 'runtime', 'agents', 'skills', 'plugins', 'activity'].includes(tab)
-}
-
 // A missing or retired native port must never select the browser network stack.
 export function getPhoneTransport() {
   if (!isPhoneWorkspaceMode()) return null
@@ -191,6 +186,7 @@ export class PhoneWorkspace {
   private disposed = false
   private sequence = 0
   private menuHandler?: (target: string) => void
+  private pendingSettingsControl?: { control: PhoneSettingsControl; owner: AbortSignal }
   private targetHandler?: (target: PhoneWorkspaceTarget) => void
   private readonly importListeners = new Set<(sessionId: string, path: string) => void>()
   private projectDrafts = new Map<string, NewDraft>()
@@ -306,8 +302,11 @@ export class PhoneWorkspace {
           return
         }
         if (event.type === 'settings') {
-          if (event.tab === 'providers') this.menuHandler?.('providers')
-          if (event.tab === 'general') this.menuHandler?.('settings')
+          if (!this.menuHandler || (event.tab !== 'providers' && event.tab !== 'general')) return
+          this.pendingSettingsControl = event.tab === 'general' && event.control
+            ? { control: event.control, owner: connectionSignal() }
+            : undefined
+          this.menuHandler(event.tab === 'providers' ? 'providers' : 'settings')
           return
         }
         if (event.type === 'target') {
@@ -343,6 +342,7 @@ export class PhoneWorkspace {
         cleanup()
         if (!this.connected) reject(new Error('Android workspace closed'))
         this.connected = false
+        this.pendingSettingsControl = undefined
         for (const id of this.pending.keys()) this.cancel(id)
         for (const socket of this.sockets.values()) socket.close()
         this.sockets.clear()
@@ -367,8 +367,23 @@ export class PhoneWorkspace {
 
   onNativeMenuNavigate(handler: (target: string) => void) {
     this.menuHandler = handler
+    this.pendingSettingsControl = undefined
     return () => {
-      if (this.menuHandler === handler) this.menuHandler = undefined
+      if (this.menuHandler !== handler) return
+      this.menuHandler = undefined
+      this.pendingSettingsControl = undefined
+    }
+  }
+
+  // The menu can navigate before Settings mounts. Consume the shortcut only on its original connection.
+  takeSettingsControl(): TranslationKey | undefined {
+    const pending = this.pendingSettingsControl
+    this.pendingSettingsControl = undefined
+    if (!pending || pending.owner.aborted) return
+    switch (pending.control) {
+      case 'permission': return 'settings.general.defaultPermissionTitle'
+      case 'effort': return 'settings.general.effortDefaultLabel'
+      case 'autoQuestion': return 'settings.general.autoQuestionEnabled'
     }
   }
 
@@ -669,8 +684,8 @@ export class PhoneWorkspace {
     return false
   }
 
-  navigate(page: PhonePage) {
-    this.post({ type: 'navigate', page })
+  navigate(page: PhonePage, section?: PhoneSettingsSection) {
+    this.post({ type: 'navigate', page, section })
   }
 
   openExternal(url: string) {

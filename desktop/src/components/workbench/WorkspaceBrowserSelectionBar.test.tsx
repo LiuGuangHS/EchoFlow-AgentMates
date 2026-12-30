@@ -13,10 +13,55 @@ vi.mock('@/lib/workspace/browserHost', () => ({ workspaceBrowserHost: { message 
 beforeEach(() => {
   useSettingsStore.setState({ locale: 'en' })
   usePreviewSelectionStore.setState({ bySession: {} })
-  sendMessage.mockClear()
-  message.mockClear()
+  sendMessage.mockReset()
+  message.mockReset()
 })
 afterEach(cleanup)
+
+it('shows one pending action and keeps a refused batch available for explicit retry', async () => {
+  handleBrowserSelectionEvent('session', 'a', { type: 'selection', persistent: true, payload: {
+    pageUrl: 'https://same.test/', delivery: 'queue', draftItemId: 'title',
+    element: { selector: '#title', tag: 'p', classes: [] },
+  } })
+  let finish!: (result: { ok: boolean }) => void
+  message.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+  sendMessage.mockReturnValueOnce(false)
+  render(<WorkspaceBrowserSelectionBar sessionId="session" browserTabId="a" />)
+  const send = screen.getByRole('button', { name: 'Send 1' })
+  fireEvent.click(send)
+  try {
+    expect(send).toHaveAttribute('aria-busy', 'true')
+    for (const button of screen.getAllByRole('button')) expect(button).toBeDisabled()
+    fireEvent.click(send)
+    fireEvent.click(screen.getByRole('button', { name: /Undo/ }))
+    expect(message).toHaveBeenCalledTimes(1)
+  } finally {
+    await act(async () => finish({ ok: true }))
+  }
+  expect(send).toBeEnabled()
+  expect(screen.getByRole('alert')).toHaveTextContent('kept on this page')
+  expect(send).toHaveAccessibleDescription(screen.getByRole('alert').textContent!)
+  expect(sendMessage).toHaveBeenCalledTimes(1)
+  await act(async () => { fireEvent.click(send) })
+  expect(sendMessage).toHaveBeenCalledTimes(2)
+  expect(screen.queryByRole('region')).not.toBeInTheDocument()
+})
+
+it('keeps uncertain delivery attached to its page when remounted and clears it on undo', async () => {
+  sendMessage.mockImplementationOnce(() => { throw new Error('after write') })
+  handleBrowserSelectionEvent('session', 'a', { type: 'selection', payload: {
+    delivery: 'send', pageUrl: 'https://same.test/', element: { selector: '#title', tag: 'p', classes: [] },
+  } })
+  const view = render(<WorkspaceBrowserSelectionBar sessionId="session" browserTabId="a" />)
+  expect(screen.getByRole('alert')).toHaveTextContent('Check the conversation before sending again')
+  view.rerender(<WorkspaceBrowserSelectionBar sessionId="session" browserTabId="b" />)
+  expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  view.rerender(<WorkspaceBrowserSelectionBar sessionId="session" browserTabId="a" />)
+  expect(screen.getByRole('alert')).toHaveTextContent('Check the conversation before sending again')
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Undo/ })) })
+  expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  expect(sendMessage).toHaveBeenCalledTimes(1)
+})
 
 it('keeps queued picks out of chat until Send, with page-specific undo and clear', async () => {
   for (const page of ['a', 'b']) handleBrowserSelectionEvent('session', page, {

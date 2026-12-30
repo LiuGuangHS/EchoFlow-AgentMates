@@ -1,5 +1,6 @@
 import { useChatStore } from '../stores/chatStore'
 import { useSessionStore } from '../stores/sessionStore'
+import { isSessionTabId } from '../stores/tabClose'
 import { SCHEDULED_TAB_ID, useTabStore } from '../stores/tabStore'
 import {
   installDesktopNotificationClickListener,
@@ -13,6 +14,7 @@ export function openDesktopNotificationTarget(target: DesktopNotificationTarget)
     useTabStore.getState().openTab(SCHEDULED_TAB_ID, SCHEDULED_TAB_TITLE, 'scheduled')
     return
   }
+  if (target.sessionId.trim() !== target.sessionId || !isSessionTabId(target.sessionId)) return
 
   const knownTitle = useSessionStore
     .getState()

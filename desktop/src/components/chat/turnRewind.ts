@@ -4,16 +4,19 @@ import {
   type SessionRewindResponse,
   type SessionTurnCheckpoint,
 } from '../../api/sessions'
-import { ApiError } from '../../api/client'
+import { ApiError, ApiResponseParseError } from '../../api/client'
 import { connectionSignal } from '../../api/connectionLifetime'
 import { t, type TranslationKey } from '../../i18n'
 import { teamStopTarget } from '../../../../src/shared/stopTarget'
 import { getPhoneWorkspace } from '../../lib/phoneWorkspace'
+import { getSessionWorkspaceState } from '../../lib/sessionWorkspace'
 import { hasRunningBackgroundTasks } from '../../lib/backgroundTasks'
 import {
   approvalConnectionReady, currentHistoryLifecycle, hasPendingPermissionRequests, isEngineUnresolved,
   lastTranscriptUserMessageId, useChatStore, usesNativeAgent,
 } from '../../stores/chatStore'
+import { useSessionStore } from '../../stores/sessionStore'
+import { getTabLastViewed, useTabStore } from '../../stores/tabStore'
 import { useTeamPlanStore } from '../../stores/teamPlanStore'
 import { useWorkspaceReviewStore } from '../../stores/workspaceReviewStore'
 import { useWorkspaceStore } from '../../stores/workspaceStore'
@@ -30,6 +33,22 @@ export class RewindTargetChangedError extends Error {
   constructor() {
     super(t('chat.rewindTargetChanged'))
   }
+}
+
+export class RewindOutcomeUnknownError extends RewindTargetChangedError {
+  readonly historyReplaced: boolean
+
+  constructor(historyReplaced: boolean) {
+    super()
+    this.historyReplaced = historyReplaced
+  }
+}
+
+function mayHaveCommitted(error: unknown) {
+  return error instanceof TypeError || error instanceof ApiResponseParseError ||
+    (error instanceof ApiError && error.status >= 500) ||
+    (error instanceof Error && (error.name === 'AbortError' || error.name === 'TimeoutError' ||
+      error.message === 'Host unavailable' || error.message.startsWith('Request timed out')))
 }
 
 export type RewindGuard = {
@@ -77,7 +96,7 @@ export async function reloadRewoundHistory(source: RewindState, rewoundMessageId
 function rewindRequest({ checkpointTarget, expectedContent, source }: TurnRewindRequest, mode?: SessionRewindMode) {
   const { targetUserMessageId, userMessageIndex } = checkpointTarget
   const local = Boolean(getPhoneWorkspace()?.projectRoot)
-  if (local && (!targetUserMessageId?.trim() || !expectedContent.trim())) throw new RewindTargetChangedError()
+  if (!targetUserMessageId?.trim() || (local && !expectedContent.trim())) throw new RewindTargetChangedError()
   const body = {
     targetUserMessageId,
     expectedContent,
@@ -92,22 +111,43 @@ function rewindRequest({ checkpointTarget, expectedContent, source }: TurnRewind
   return { local, body }
 }
 
-function matchesTarget(result: SessionRewindResponse, targetUserMessageId: string) {
-  return result?.target?.targetUserMessageId === targetUserMessageId &&
-    Number.isSafeInteger(result.conversation?.messagesRemoved) && result.conversation.messagesRemoved > 0
+function nonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0
+}
+
+function matchesTarget(result: SessionRewindResponse, target: RewindCheckpointTarget, windowed = false) {
+  const actual = result?.target
+  // A partial transcript can omit a prefix. Once the preview supplies a
+  // count, the commit must agree with its absolute position.
+  return actual?.targetUserMessageId === target.targetUserMessageId &&
+    Number.isSafeInteger(actual.userMessageIndex) && actual.userMessageIndex >= 0 &&
+    Number.isSafeInteger(actual.userMessageCount) && actual.userMessageCount > actual.userMessageIndex &&
+    (actual.userMessageIndex === target.userMessageIndex ||
+      (windowed && target.userMessageCount === undefined && actual.userMessageIndex > target.userMessageIndex)) &&
+    (target.userMessageCount === undefined || actual.userMessageCount === target.userMessageCount) &&
+    Number.isSafeInteger(result.conversation?.messagesRemoved) && result.conversation.messagesRemoved > 0 &&
+    typeof result.code?.available === 'boolean' && Array.isArray(result.code.filesChanged) &&
+    result.code.filesChanged.every(nonEmptyString) &&
+    (result.previewToken === undefined || nonEmptyString(result.previewToken)) &&
+    (result.lastUserMessageId === undefined || nonEmptyString(result.lastUserMessageId)) &&
+    (result.restoreRevision === undefined || nonEmptyString(result.restoreRevision)) &&
+    (result.restoreAvailable === undefined || typeof result.restoreAvailable === 'boolean') &&
+    (result.unverifiedChangeSources === undefined ||
+      (Array.isArray(result.unverifiedChangeSources) && result.unverifiedChangeSources.every(nonEmptyString)))
 }
 
 export async function previewTurnRewind(sessionId: string, request: TurnRewindRequest, signal?: AbortSignal) {
   const { checkpointTarget } = request
   const source = request.source ?? captureRewindState(sessionId)
-  if (source.sessionId !== sessionId || !isRewindHostCurrent(source)) throw new RewindTargetChangedError()
+  if (source.sessionId !== sessionId || !isRewindHostCurrent(source) || !isRewindPanelCurrent(source)) {
+    throw new RewindTargetChangedError()
+  }
   const { body } = rewindRequest(request)
   const result = signal
     ? await sessionsApi.rewind(sessionId, body, signal)
     : await sessionsApi.rewind(sessionId, body)
   signal?.throwIfAborted()
-  if (!matchesTarget(result, body.targetUserMessageId) ||
-      (checkpointTarget.userMessageCount !== undefined && result.target.userMessageCount !== checkpointTarget.userMessageCount) ||
+  if (!matchesTarget(result, checkpointTarget, source.session?.historyWindowed) || !isRewindPanelCurrent(source) ||
       !isRewindHostCurrent(source) || source.lifecycle !== currentHistoryLifecycle(sessionId) ||
       (source.lastUserMessageId && result.lastUserMessageId && source.lastUserMessageId !== result.lastUserMessageId)) {
     throw new RewindTargetChangedError()
@@ -130,12 +170,26 @@ export function captureRewindState(sessionId: string, lastCheckpointId?: string)
     projectRoot: guard.workspace?.projectRoot,
     remote: guard.workspace?.remote,
     session,
+    tabView: useTabStore.getState().activeTabId === sessionId ? getTabLastViewed(sessionId) : undefined,
+    panelLeft: false,
     team: teamStopTarget(useTeamPlanStore.getState().bySession[sessionId]?.plan),
     lastUserMessageId: (session && lastTranscriptUserMessageId(session)) ?? lastCheckpointId,
   }
 }
 
 export type RewindState = ReturnType<typeof captureRewindState>
+
+// A first-turn rewind can unmount MessageList. The tab visit survives that
+// transition, but changes on a round trip to another session.
+export function isRewindPanelCurrent(source: RewindState) {
+  return !source.panelLeft && (source.tabView === undefined ||
+    (useTabStore.getState().activeTabId === source.sessionId && getTabLastViewed(source.sessionId) === source.tabView))
+}
+
+function rewindWorkspaceAvailable(source: RewindState) {
+  const listed = useSessionStore.getState().sessions.find(row => row.id === source.sessionId)
+  return !!source.projectRoot || getSessionWorkspaceState(listed) === 'available'
+}
 
 export function isRewindHostCurrent(source: RewindState) {
   const workspace = getPhoneWorkspace()
@@ -152,7 +206,8 @@ export function isRewindIdle(source: RewindState, options?: { historyReplaced: b
     (options?.historyReplaced || current.messages === source.session.messages) &&
     current.turnStartRevision === source.session.turnStartRevision &&
     current.connectionState === source.session.connectionState && !current.awaitingReconnectSync &&
-    current.chatState === 'idle' && !current.stopTurnId && !current.pendingStop && !current.isPreparingTurn &&
+    current.chatState === 'idle' && current.cliRunState !== 'running' &&
+    !current.stopTurnId && !current.pendingStop && !current.isPreparingTurn &&
     !current.activeThinkingId && !current.activeToolUseId && !current.activeToolName && !current.streamingText.trim() &&
     !hasPendingPermissionRequests(current) && !hasRunningBackgroundTasks(current.backgroundAgentTasks))
 }
@@ -177,7 +232,8 @@ export async function rewindToTurnCheckpoint(
   const source = request.source ?? captureRewindState(sessionId)
   const original = source.session
   const current = chatStore.sessions[sessionId]
-  if (source.sessionId !== sessionId || !original || !current || !isRewindHostCurrent(source) || request.isCurrent?.() === false) {
+  if (source.sessionId !== sessionId || !original || !current || !isRewindHostCurrent(source) ||
+      !isRewindPanelCurrent(source) || !rewindWorkspaceAvailable(source) || request.isCurrent?.() === false) {
     throw new Error(t('chat.stopTargetChanged'))
   }
   if (!isCurrentRewind(sessionId, source) || current.isSwitchingProject ||
@@ -206,19 +262,29 @@ export async function rewindToTurnCheckpoint(
       throw new RewindTargetChangedError()
     }
   }
-  if (request.isCurrent?.() === false || !isRewindIdle(source, { historyReplaced: running })) {
+  if (request.isCurrent?.() === false || !isRewindPanelCurrent(source) || !rewindWorkspaceAvailable(source) ||
+      !isRewindIdle(source, { historyReplaced: running }) ||
+      (request.source && !approvalConnectionReady(useChatStore.getState().sessions[sessionId]))) {
     throw new Error(t('chat.stopTargetChanged'))
   }
 
   const { checkpointTarget } = request
-  const result = await sessionsApi.rewind(sessionId, {
-    ...body,
-    ...(request.previewToken !== undefined && { previewToken: request.previewToken }),
-    ...(body.mode === 'both' && request.restoreRevision && { expectedRestoreRevision: request.restoreRevision }),
-    ...(running && original.stopTurnId && { stoppedTurnId: original.stopTurnId }),
-  })
-  if (!isRewindHostCurrent(source) || !matchesTarget(result, body.targetUserMessageId) ||
-      (checkpointTarget.userMessageCount !== undefined && result.target.userMessageCount !== checkpointTarget.userMessageCount) ||
+  let result: SessionRewindResponse
+  try {
+    result = await sessionsApi.rewind(sessionId, {
+      ...body,
+      ...(request.previewToken !== undefined && { previewToken: request.previewToken }),
+      ...(body.mode === 'both' && request.restoreRevision && { expectedRestoreRevision: request.restoreRevision }),
+      ...(running && original.stopTurnId && { stoppedTurnId: original.stopTurnId }),
+    })
+  } catch (error) {
+    if (!isRewindHostCurrent(source) || !mayHaveCommitted(error)) throw error
+    // Only read back the original history. A missing receipt cannot authorize
+    // another rewind, a file restore or a follow-up send.
+    const applied = await reloadRewoundHistory(source, body.targetUserMessageId)
+    throw new RewindOutcomeUnknownError(applied)
+  }
+  if (!isRewindHostCurrent(source) || !matchesTarget(result, checkpointTarget) ||
       (source.lastUserMessageId && result.lastUserMessageId && source.lastUserMessageId !== result.lastUserMessageId)) {
     throw new RewindTargetChangedError()
   }
@@ -226,12 +292,15 @@ export async function rewindToTurnCheckpoint(
   // Older desktop hosts may omit either receipt field.
   if ((local || result?.mode !== undefined) && result?.mode !== body.mode) throw new RewindTargetChangedError()
   if ((local || removed !== undefined) && (!Array.isArray(removed) ||
-      removed.length !== result.conversation.messagesRemoved || removed[0] !== body.targetUserMessageId)) {
+      removed.length !== result.conversation.messagesRemoved || removed[0] !== body.targetUserMessageId ||
+      !removed.every(nonEmptyString))) {
     throw new RewindTargetChangedError()
   }
 
-  useWorkspaceStore.getState().pruneTurnReviewTabs(sessionId, checkpointTarget.userMessageIndex)
-  useWorkspaceReviewStore.getState().clearTurnReviews(sessionId, checkpointTarget.userMessageIndex)
+  if (isCurrentRewind(sessionId, source)) {
+    useWorkspaceStore.getState().pruneTurnReviewTabs(sessionId, checkpointTarget.userMessageIndex)
+    useWorkspaceReviewStore.getState().clearTurnReviews(sessionId, checkpointTarget.userMessageIndex)
+  }
   return result
 }
 

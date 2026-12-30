@@ -16,8 +16,8 @@ import { ApiError } from '../../api/client'
 import { teamsApi } from '../../api/teams'
 import { sessionsApi, type SessionRewindMode, type SessionRewindResponse, type SessionTurnCheckpoint, type WorkspaceChangedFile } from '../../api/sessions'
 import {
-  approvalConnectionReady, getPendingPermission, hasPendingPermissionRequests, listPendingPermissions, useChatStore, usesNativeAgent,
-  type PendingPermission, type PerSessionState,
+  approvalConnectionReady, canReplaceUnconfirmedUserMessage, getPendingPermission, hasPendingPermissionRequests,
+  listPendingPermissions, useChatStore, usesNativeAgent, type PendingPermission, type PerSessionState,
 } from '../../stores/chatStore'
 import { BrowserActivityCard } from '../workspace/BrowserActivityCard'
 import { useSessionStore } from '../../stores/sessionStore'
@@ -55,7 +55,8 @@ import { InlineTaskSummary } from './InlineTaskSummary'
 import { CurrentTurnChangeCard } from './CurrentTurnChangeCard'
 import {
   captureRewindState, describeRewindResult, getApiErrorMessage, isCurrentRewind, isRewindHostCurrent,
-  previewTurnRewind, reloadRewoundHistory, rewindToTurnCheckpoint, type RewindState,
+  isRewindPanelCurrent, previewTurnRewind, reloadRewoundHistory, RewindOutcomeUnknownError,
+  rewindToTurnCheckpoint, type RewindState,
 } from './turnRewind'
 import { restoreUserMessageDraft, useUserMessageEditResend, type EditableTurnCard } from './useUserMessageEditResend'
 import { createUserMessageEditDraft } from './userMessageEdit'
@@ -150,7 +151,7 @@ type RewindTurnTarget = {
   messageId: string
   /** The prompt's own transcript id; a live prompt has none until history reloads. */
   transcriptMessageId?: string
-  /** The CLI never acknowledged this prompt, so the transcript may not hold it. */
+  /** Replay can still be outstanding after the CLI consumed this prompt. */
   awaitingReplay?: boolean
   userMessageIndex: number
   content: string
@@ -2832,6 +2833,7 @@ export function MessageList({
   const [turnUndo, setTurnUndo] = useState<TurnUndo | null>(null)
   const pendingUndo = useRef<TurnUndo | null>(null)
   const activeUndoRef = useRef<RewindState | null>(null)
+  const isUndoPending = useCallback(() => Boolean(pendingUndo.current || activeUndoRef.current), [])
   useLayoutEffect(() => () => {
     pendingUndo.current?.controller?.abort()
     pendingUndo.current = null
@@ -3852,7 +3854,7 @@ export function MessageList({
   }, [chatState, completedTurnTargets, hasRunningBackgroundTasks, historyMutationEpoch, isDirectAgentSession, native, latestCompletedTurnId, resolvedSessionId, checkpointHistoryReady, localConversationOnly, sessionState?.historyWindowed])
 
   const openTurnUndo = useCallback(async (card: TurnChangeCardModel) => {
-    if (!resolvedSessionId || pendingUndo.current || activeUndoRef.current || rewindingTurnId || hasRunningBackgroundTasks) return
+    if (!resolvedSessionId || isUndoPending() || rewindingTurnId || hasRunningBackgroundTasks) return
     const source = captureRewindState(resolvedSessionId, card.lastUserMessageId)
     const controller = !source.projectRoot && card.checkpoint.code.available && card.checkpoint.restoreAvailable !== false
       ? new AbortController()
@@ -3886,7 +3888,7 @@ export function MessageList({
         setTurnActionErrors(current => ({ ...current, [card.target.messageId]: getApiErrorMessage(error) }))
       }
     }
-  }, [hasRunningBackgroundTasks, resolvedSessionId, rewindingTurnId])
+  }, [hasRunningBackgroundTasks, isUndoPending, resolvedSessionId, rewindingTurnId])
 
   const cancelTurnUndo = () => {
     if (rewindingTurnId || pendingUndo.current !== turnUndo) return
@@ -3943,11 +3945,19 @@ export function MessageList({
       if (!isRewindHostCurrent(source)) return
       // The receipt committed the rewind even when a newer approval blocked the reload.
       restoreUserMessageDraft(resolvedSessionId, draft, t)
-      if (activeUndoRef.current === source) addToast(refreshed
+      if (activeUndoRef.current === source && isRewindPanelCurrent(source)) addToast(refreshed
         ? describeRewindResult(result, mode, t)
         : { type: 'warning', message: t('chat.history.loadFailed') })
     } catch (error) {
-      if (activeUndoRef.current !== source || !isRewindHostCurrent(source)) return
+      if (error instanceof RewindOutcomeUnknownError && error.historyReplaced && isRewindHostCurrent(source)) {
+        restoreUserMessageDraft(resolvedSessionId, draft, t)
+        // Removing the first prompt can unmount this list during readback.
+        if (isRewindPanelCurrent(source)) {
+          addToast({ type: 'warning', message: t('chat.rewindStale') })
+        }
+        return
+      }
+      if (activeUndoRef.current !== source || !isRewindPanelCurrent(source) || !isRewindHostCurrent(source)) return
       setTurnActionErrors((current) => ({
         ...current,
         [target.messageId]: getApiErrorMessage(error),
@@ -4069,10 +4079,13 @@ export function MessageList({
       : visibleTurnChangeCards,
     [checkpointPreviewOverBudget, completedTurnTargets, visibleTurnChangeCards],
   )
-  // A prompt stopped before any reply has no checkpoint but nothing to restore
-  // either, so it rewinds the conversation only. One the CLI never
-  // acknowledged is not in the transcript at all: it is dropped locally.
-  // The prompt still being answered is not a stopped one.
+  // Check the live row even when the deferred timeline still shows a local prompt.
+  const lastUnanswered = unansweredTurnTargets.at(-1)
+  const canReplaceLatest = lastUnanswered?.latest && lastUnanswered.target.awaitingReplay &&
+    canReplaceUnconfirmedUserMessage(
+      messages.findLast(row => row.id === lastUnanswered.target.messageId),
+      sessionState?.pendingCliInputs,
+    )
   const unansweredEditCards = useMemo<EditableTurnCard[]>(
     () => unansweredTurnTargets.flatMap<EditableTurnCard>(({ target, latest }) => {
       if (latest && turnInProgress) return []
@@ -4087,15 +4100,16 @@ export function MessageList({
         }]
       }
       // A WebView may have handed this frame to the phone before a connection gap.
-      return !phoneWorkspace && latest && target.awaitingReplay ? [{ target: cardTarget, unconfirmed: true as const }] : []
+      if (phoneWorkspace || !latest || !canReplaceLatest) return []
+      return [{ target: cardTarget, unconfirmed: true as const }]
     }),
-    [phoneWorkspace, turnInProgress, unansweredTurnTargets],
+    [canReplaceLatest, phoneWorkspace, turnInProgress, unansweredTurnTargets],
   )
   const editTurnCards = useMemo(
     () => unansweredEditCards.length === 0 ? completedEditCards : [...completedEditCards, ...unansweredEditCards],
     [completedEditCards, unansweredEditCards],
   )
-  const editBlockedReason = turnInProgress
+  const editBlockedReason = turnInProgress || sessionState?.cliRunState === 'running'
     ? t('chat.editMessageWaitForTurn')
     : hasRunningBackgroundTasks
       ? t('chat.editMessageWaitForBackgroundTasks')
@@ -4106,7 +4120,7 @@ export function MessageList({
       ? t('chat.editMessageCheckpointsUnavailable')
       : null
 
-  const { editActionByMessageId, dialog: editResendDialog } = useUserMessageEditResend({
+  const { editActionByMessageId, dialog: editResendDialog, isEditPending, leaveEditPanel } = useUserMessageEditResend({
     sessionId: resolvedSessionId,
     messages,
     turnCards: editTurnCards,
@@ -4114,10 +4128,36 @@ export function MessageList({
     blockedReason: editBlockedReason,
     pendingReason: editPendingReason,
     disabled: native || isDirectAgentSession || isSideChatSession || Boolean(turnUndo),
+    isUndoPending,
     rewindingTurnId,
     setRewindingTurnId,
     t,
   })
+
+  useLayoutEffect(() => {
+    // ContentRouter retains this list behind other pages. Observe the transition
+    // so a same-tick return cannot revive an earlier confirmation.
+    const leavePanel = () => {
+      if (isEditPending()) leaveEditPanel()
+      if (!isUndoPending()) return
+      pendingUndo.current?.controller?.abort()
+      pendingUndo.current = null
+      if (activeUndoRef.current) activeUndoRef.current.panelLeft = true
+      setTurnUndo(null)
+    }
+    const unsubscribeTab = useTabStore.subscribe((state, previous) => {
+      if (state.activeTabId !== previous.activeTabId) leavePanel()
+    })
+    const unsubscribeTrajectory = !mobileLayout && resolvedSessionId
+      ? useTrajectoryViewStore.subscribe((state, previous) => {
+          if (state.modes[resolvedSessionId] === 'trajectory' && previous.modes[resolvedSessionId] !== 'trajectory') leavePanel()
+        })
+      : undefined
+    return () => {
+      unsubscribeTab()
+      unsubscribeTrajectory?.()
+    }
+  }, [isEditPending, isUndoPending, leaveEditPanel, mobileLayout, resolvedSessionId])
 
   const toolResultByToolUseId = useMemo(() => {
     if (toolResultMap.size === 0) return new Map<string, { content: unknown; isError: boolean }>()
@@ -4521,7 +4561,7 @@ export function MessageList({
         {resolvedSessionId && cardsForItem.map((card) => {
           const error = turnActionErrors[card.target.messageId] ?? null
           const openUndoDialog = () => {
-            void openTurnUndo(card)
+            if (!isEditPending()) void openTurnUndo(card)
           }
           // An incomplete frozen comparison can still list readable files.
           // The local phone only offers conversation rollback in either case.

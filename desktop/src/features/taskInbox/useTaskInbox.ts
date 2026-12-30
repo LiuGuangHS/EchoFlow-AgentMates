@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import { ApiError } from '@/api/client'
 import { connectionSignal, subscribeConnection } from '@/api/connectionLifetime'
@@ -13,11 +13,12 @@ import { useTeamPlanStore } from '@/stores/teamPlanStore'
 import { useUIStore } from '@/stores/uiStore'
 import { useWorkspaceChatContextStore } from '@/stores/workspaceChatContextStore'
 import type { SessionListItem } from '@/types/session'
-import { decisionIdentity, type AttentionSnapshot } from '../../../../src/shared/sessionAttentionSnapshot'
+import { decisionIdentity, type AttentionSnapshot, type SessionAttention } from '../../../../src/shared/sessionAttentionSnapshot'
 import { bindInboxHost, changeReminder, readReminderFile, REMINDER_STORAGE_KEY, type InboxReminder } from './inboxReminders'
 import { needsDecision, taskInboxItem, type LocalInboxState, type TaskInboxItem } from './taskInboxModel'
 
 const POLL_MS = 5_000
+const SUMMARY_BATCH_SIZE = 4
 
 type ReadResult = {
   owner: AbortSignal
@@ -51,29 +52,45 @@ function createCardSelector() {
   }
 }
 
-async function fetchMissing(snapshot: AttentionSnapshot, signal: AbortSignal, visible: boolean) {
+async function fetchMissing(
+  snapshot: AttentionSnapshot,
+  signal: AbortSignal,
+  visible: boolean,
+  cached: ReadonlyMap<string, SessionListItem>,
+) {
   const known = new Set(useSessionStore.getState().sessions.map(session => session.id))
   const ids = new Set<string>()
+  const extra: SessionListItem[] = []
   if (snapshot.hostId) {
     for (const item of readReminderFile()?.reminders ?? []) {
       if (item.hostId === snapshot.hostId) ids.add(item.sessionId)
     }
   }
   if (visible) {
+    const completed: SessionAttention[] = []
     for (const row of snapshot.sessions) {
       if (row.activityState !== 'completed') ids.add(row.id)
+      else if (!known.has(row.id)) completed.push(row)
     }
     for (const [id, notes] of Object.entries(useWorkspaceChatContextStore.getState().reviewNotesBySession)) {
       if (notes?.some(needsReview)) ids.add(id)
     }
+    // The host owns the 48-hour window. Keep transitions we already saw and
+    // hydrate only the newest batch, without paging back on every poll.
+    completed.sort((a, b) => (b.completedAt ?? 0) - (a.completedAt ?? 0))
+    for (const [rank, { id }] of completed.entries()) {
+      if (ids.has(id)) continue
+      const summary = cached.get(id)
+      if (summary) extra.push(summary)
+      else if (rank < SUMMARY_BATCH_SIZE) ids.add(id)
+    }
   }
   const missing = [...ids].filter(id => !known.has(id))
-  const extra: SessionListItem[] = []
   const unavailable = new Set<string>()
-  let complete = true
+  let stale = false
   // A single slow or deleted conversation must not discard other decisions.
-  for (let start = 0; start < missing.length && !signal.aborted; start += 4) {
-    const batch = missing.slice(start, start + 4)
+  for (let start = 0; start < missing.length && !signal.aborted; start += SUMMARY_BATCH_SIZE) {
+    const batch = missing.slice(start, start + SUMMARY_BATCH_SIZE)
     const results = await Promise.allSettled(batch.map(id => sessionsApi.getSummary(id, { signal, timeout: 5_000 })))
     for (const [index, result] of results.entries()) {
       const id = batch[index]!
@@ -86,16 +103,24 @@ async function fetchMissing(snapshot: AttentionSnapshot, signal: AbortSignal, vi
       } else if (result.status === 'rejected' && result.reason instanceof ApiError && result.reason.status === 404) {
         unavailable.add(id)
       } else {
-        complete = false
+        stale = true
+        const summary = cached.get(id)
+        if (summary) extra.push(summary)
       }
     }
   }
-  return { extra, unavailable, complete }
+  return { extra, unavailable, stale }
 }
 
 function useHostAttention(visible: boolean, reminders: InboxReminder[] | undefined, owner: AbortSignal) {
   const [result, setResult] = useState<ReadResult>()
   const current = result?.owner === owner ? result : undefined
+  // A later poll must see removals even if React batches both reads into one render.
+  const latest = useRef<ReadResult>()
+  const publish = useCallback((next: ReadResult | undefined) => {
+    latest.current = next
+    setResult(next)
+  }, [])
   const hasReminders = !!reminders?.length
   // Probe once per connection. A reminder for a different host must not keep
   // the hidden inbox polling this one.
@@ -105,16 +130,17 @@ function useHostAttention(visible: boolean, reminders: InboxReminder[] | undefin
   const refresh = useCallback(() => setRevision(value => value + 1), [])
   const forget = useCallback((ids: string[]) => {
     if (!ids.length || owner.aborted) return
-    setResult(last => last?.owner === owner ? {
+    const last = latest.current
+    if (last?.owner === owner) publish({
       ...last,
       extra: last.extra.filter(row => !ids.includes(row.id)),
       unavailable: new Set([...last.unavailable, ...ids]),
-    } : last)
+    })
     refresh()
-  }, [owner, refresh])
+  }, [owner, publish, refresh])
   useEffect(() => {
     if (!enabled) {
-      if (!hasReminders) setResult(undefined)
+      if (!hasReminders) publish(undefined)
       return
     }
     let timer: number | undefined
@@ -131,10 +157,14 @@ function useHostAttention(visible: boolean, reminders: InboxReminder[] | undefin
         const snapshot = await sessionsApi.getAttention(signal)
         if (!active()) return
         bindInboxHost(owner, snapshot.hostId)
-        const { extra, unavailable, complete } = await fetchMissing(snapshot, signal, visible)
-        if (active()) setResult({ owner, snapshot: complete ? snapshot : { ...snapshot, complete: false }, extra, unavailable })
+        const previous = latest.current
+        const cached = previous?.owner === owner && previous.snapshot.hostId === snapshot.hostId
+          ? previous.extra : []
+        const summaries = await fetchMissing(snapshot, signal, visible, new Map(cached.map(row => [row.id, row])))
+        if (active()) publish({ owner, snapshot, ...summaries })
       } catch {
-        if (active()) setResult(last => last?.owner === owner ? { ...last, stale: true } : {
+        const last = latest.current
+        if (active()) publish(last?.owner === owner ? { ...last, stale: true } : {
           owner, snapshot: { version: 1, scope: 'attention', sessions: [], complete: false },
           extra: [], unavailable: new Set(), stale: true,
         })
@@ -150,7 +180,7 @@ function useHostAttention(visible: boolean, reminders: InboxReminder[] | undefin
       controller?.abort()
       document.removeEventListener('visibilitychange', poll)
     }
-  }, [enabled, hasReminders, owner, revision, visible])
+  }, [enabled, hasReminders, owner, publish, revision, visible])
   return { result: enabled ? current : undefined, enabled, refresh, forget }
 }
 
@@ -250,10 +280,15 @@ export function useTaskInbox(
       const cold = !cards?.get(reminder.sessionId)?.synced
       const newDecision = item.decisions.some(decision =>
         (decision.kind === 'team_plan' || cold) && !reminder.signals.includes(decisionIdentity(decision)))
-      if (reminder.until <= now || item.execution === 'failed' || newDecision) {
+      const due = reminder.until <= now
+      if (due || item.execution === 'failed' || newDecision) {
+        const title = t('inbox.reminder')
+        const body = item.session.title || t('tabs.untitled')
+        // An expiry can run in a hidden window with OS notifications disabled.
+        // Keep the reminder visible until dismissed, only after claiming it.
+        if (due) useUIStore.getState().addToast({ type: 'info', message: `${title} · ${body}`, duration: 0 })
         void notifyDesktop({
-          title: t('inbox.reminder'),
-          body: item.session.title || t('tabs.untitled'),
+          title, body,
           dedupeKey: JSON.stringify(['reminder', hostId, reminder.sessionId, reminder.until]),
           target: { type: 'session', sessionId: reminder.sessionId },
         })

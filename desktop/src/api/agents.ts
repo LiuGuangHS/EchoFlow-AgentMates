@@ -64,10 +64,18 @@ export type AgentMutationInput = {
   color?: string | null
 }
 
+/** Only the local phone sidecar grants writes, for this exact project. */
+export type MobileAgentEditing = {
+  cwd: string
+  user: boolean
+  project: boolean
+}
+
 export type AgentListResponse = {
   activeAgents: AgentDefinition[]
   allAgents: AgentDefinition[]
   availableTools?: string[]
+  mobileAgentEditing?: MobileAgentEditing
 }
 
 export type AgentMutationResponse = {

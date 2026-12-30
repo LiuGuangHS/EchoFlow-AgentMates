@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import '@testing-library/jest-dom'
 
 import { NewTaskModal } from './NewTaskModal'
@@ -21,6 +22,7 @@ import { useSessionStore } from '../../stores/sessionStore'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { useTaskStore } from '../../stores/taskStore'
 import { invalidateRecentProjectsCache, setCachedRecentProjects } from '../../lib/recentProjectsCache'
+import type { CronTask } from '@/types/task'
 
 beforeEach(() => {
   // Scheduling uses the mounted model picker with a local provider snapshot.
@@ -487,14 +489,16 @@ describe('NewTaskModal', () => {
       renderModal()
       const frequency = screen.getByRole<HTMLSelectElement>('combobox', { name: 'Frequency' })
       const prompt = screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'Task instructions' })
-      const zone = screen.getByLabelText('Time zone')
+      const zone = screen.getByRole('combobox', { name: 'Time zone' })
+      expect(zone).toHaveClass('h-8')
       fireEvent.change(zone, { target: { value: 'Asia/Tokyo' } })
       expect(frequency.options).toHaveLength(8)
       for (const option of frequency.options) {
         fireEvent.change(frequency, { target: { value: option.value } })
         expect(frequency).toHaveValue(option.value)
         expect(screen.getByLabelText('Time zone')).toHaveValue('Asia/Tokyo')
-        for (const control of screen.getByRole('dialog').querySelectorAll('input:not([type="checkbox"]), select')) {
+        // Base UI also renders an aria-hidden input for form bookkeeping.
+        for (const control of screen.getByRole('dialog').querySelectorAll('input:not([type="checkbox"]):not([aria-hidden="true"]), select')) {
           expect(control).toHaveClass('h-8')
           expect(control.compareDocumentPosition(prompt) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
         }
@@ -625,10 +629,12 @@ describe('scheduled tasks in the Android workspace', () => {
     setup()
     render(<NewTaskModal open onClose={vi.fn()} />)
     const dialog = screen.getByRole('dialog')
+    expect(within(dialog).getByRole('combobox', { name: 'Time zone' })).toHaveClass('h-11')
+    expect(within(dialog).getByRole('button', { name: 'Choose a time zone' })).toHaveClass('h-11', 'w-11')
     const frequency = screen.getByRole<HTMLSelectElement>('combobox', { name: 'Frequency' })
     for (const option of frequency.options) {
       fireEvent.change(frequency, { target: { value: option.value } })
-      for (const control of dialog.querySelectorAll('input, select')) {
+      for (const control of dialog.querySelectorAll('input:not([aria-hidden="true"]), select')) {
         expect(control).toHaveClass('h-11')
       }
     }
@@ -806,6 +812,37 @@ describe('scheduled tasks in the Android workspace', () => {
     })
   })
 
+  it('keeps the conversion above the touch editor and returns focus to Save on Escape', async () => {
+    vi.stubEnv('MODE', 'phone-workspace')
+    const { updateTask } = setup()
+    const onClose = vi.fn()
+    render(<NewTaskModal open onClose={onClose} editTask={{
+      id: 'task', name: 'Check', prompt: 'Check', createdAt: 1, cron: '0 9 * * *',
+      execution: { kind: 'session', targetSessionId: '0' }, recurring: false,
+    }} />)
+    const setZone = screen.getByRole('button', { name: 'Set time zone' })
+    expect(setZone).toHaveClass('min-h-11')
+    fireEvent.click(setZone)
+    fireEvent.change(screen.getByLabelText('Time zone'), { target: { value: 'Asia/Tokyo' } })
+    const save = screen.getByRole('button', { name: 'Save changes' })
+    save.focus()
+    fireEvent.click(save)
+    const dialog = screen.getByRole('dialog', { name: 'Review schedule' })
+    expect(dialog).toHaveAttribute('data-mobile-sheet')
+    expect(within(dialog).getByRole('button', { name: 'Confirm' })).toHaveClass('min-h-11')
+    fireEvent.keyDown(document, { key: 'Escape' })
+    expect(screen.getAllByRole('dialog')).toHaveLength(1)
+    expect(save).toHaveFocus()
+    expect(onClose).not.toHaveBeenCalled()
+    expect(updateTask).not.toHaveBeenCalled()
+    fireEvent.click(save)
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Confirm' })) })
+    expect(updateTask).toHaveBeenCalledExactlyOnceWith('task', {
+      name: 'Check', description: '', prompt: 'Check', revision: 1, recurring: true,
+      schedule: { kind: 'cron', expression: '0 9 * * *', timeZone: 'Asia/Tokyo' },
+    })
+  })
+
   it('uses notification readiness from the paired computer without reading adapter credentials', async () => {
     const { get, fetchConfig } = setup(false)
     await act(async () => { render(<NewTaskModal open onClose={vi.fn()} />) })
@@ -923,6 +960,8 @@ describe('conversation schedules', () => {
     expect(other).toBeDisabled()
     expect(other).not.toHaveAttribute('aria-busy')
     expect(screen.getByLabelText(/^Name/)).toBeDisabled()
+    expect(screen.getByRole('combobox', { name: 'Time zone' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Choose a time zone' })).toBeDisabled()
     await act(async () => { fail(new Error('offline')) })
     expect(screen.getByRole('alert')).toHaveTextContent('offline')
     expect(requested).not.toHaveAttribute('aria-busy')
@@ -1183,6 +1222,407 @@ describe('conversation schedules', () => {
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save changes' })) })
     expect(updateTask.mock.calls[1]![1]).toMatchObject({
       schedule: { kind: 'cron', expression: '0 9 * * *', timeZone: 'Asia/Tokyo' }, recurring: true,
+    })
+  })
+
+  describe('schedule repair and conversion', () => {
+    const save = () => screen.getByRole('button', { name: 'Save changes' })
+    const review = () => screen.getByRole('dialog', { name: 'Review schedule' })
+    const confirm = () => within(review()).getByRole('button', { name: 'Confirm' })
+    const change = (label: string | RegExp, value: string) => {
+      fireEvent.change(screen.getByLabelText(label), { target: { value } })
+    }
+
+    function edit(task: CronTask) {
+      const updateTask = vi.fn(async (_id: string, _patch: Partial<CronTask>) => {})
+      useTaskStore.setState({ updateTask })
+      render(<NewTaskModal open onClose={vi.fn()} editTask={task} />)
+      return updateTask
+    }
+
+    it.each([undefined, '', ['UTC'], 'Mars/Orbit'].map(value => ({ value })))(
+      'requires an explicit repair of saved time zone $value', async ({ value }) => {
+        const task = inheritedNewChatTask()
+        Object.assign(task.schedule, { timeZone: value })
+        const update = edit(task)
+        const zone = screen.getByLabelText('Time zone')
+        change(/^Name/, 'Review')
+        expect(save()).toBeDisabled()
+        expect(zone).toHaveValue(typeof value === 'string' ? value : '')
+        expect(zone).toHaveAccessibleDescription('Invalid time zone')
+        expect(screen.getByRole('alert')).toHaveTextContent('Invalid time zone')
+        expect(update).not.toHaveBeenCalled()
+        change('Time zone', 'Asia/Kathmandu')
+        await act(async () => { fireEvent.click(save()) })
+        expect(update).toHaveBeenCalledExactlyOnceWith(task.id, expect.objectContaining({
+          name: 'Review', schedule: { kind: 'cron', expression: task.cron, timeZone: 'Asia/Kathmandu' },
+        }))
+      },
+    )
+
+    it.each([{ expression: { broken: true } }, { expression: '' }])(
+      'requires an explicit replacement for a damaged single cron rule $expression', async ({ expression }) => {
+        const task = { ...inheritedNewChatTask(), cronRunsOnce: true as const }
+        Object.assign(task.schedule, { expression })
+        const update = edit(task)
+        const input = screen.getByLabelText('Custom cron expression')
+        expect(input).toHaveValue('')
+        expect(input).toHaveAttribute('aria-invalid', 'true')
+        change(/^Name/, 'Edited')
+        expect(save()).toBeDisabled()
+        change('Custom cron expression', '15 11 * * *')
+        fireEvent.click(save())
+        expect(review()).toHaveTextContent('Invalid cron expression')
+        expect(review()).not.toHaveTextContent(task.cron)
+        expect(review()).toHaveTextContent('15 11 * * *')
+        expect(update).not.toHaveBeenCalled()
+        await act(async () => { fireEvent.click(confirm()) })
+        expect(update).toHaveBeenCalledExactlyOnceWith(task.id, expect.objectContaining({
+          recurring: true, schedule: { kind: 'cron', expression: '15 11 * * *', timeZone: 'UTC' },
+        }))
+      },
+    )
+
+    it('searches zones by city and waits for Save after keyboard selection', async () => {
+      const user = userEvent.setup()
+      const task = inheritedNewChatTask()
+      const update = edit(task)
+      const zone = screen.getByRole('combobox', { name: 'Time zone' })
+      const saveButton = save()
+      await user.clear(zone)
+      await user.type(zone, 'new york')
+      expect(saveButton).toBeDisabled()
+      expect(await screen.findByRole('option', { name: 'America/New_York' })).toBeVisible()
+      await user.keyboard('{Enter}')
+      expect(zone).toHaveValue('America/New_York')
+      expect(zone).toHaveFocus()
+      expect(saveButton).toBeEnabled()
+      expect(update).not.toHaveBeenCalled()
+      await user.click(saveButton)
+      expect(update).toHaveBeenCalledExactlyOnceWith(task.id, expect.objectContaining({
+        revision: 1, schedule: { kind: 'cron', expression: task.cron, timeZone: 'America/New_York' },
+      }))
+    })
+
+    it.each(['desktop', 'touch'])('dismisses empty zone suggestions before the %s editor without clearing the draft', async layout => {
+      if (layout === 'touch') vi.stubEnv('MODE', 'phone-workspace')
+      const user = userEvent.setup()
+      const onClose = vi.fn()
+      render(<NewTaskModal open onClose={onClose} editTask={inheritedNewChatTask()} />)
+      const zone = screen.getByRole('combobox', { name: 'Time zone' })
+      await user.clear(zone)
+      await user.type(zone, 'Mars/Orbit')
+      expect(zone).toHaveAttribute('aria-expanded', 'true')
+      expect(await screen.findByText(translate('en', 'scheduledChat.zoneManual'))).toBeVisible()
+      await user.keyboard('{Escape}')
+      expect(onClose).not.toHaveBeenCalled()
+      expect(zone).toHaveAttribute('aria-expanded', 'false')
+      expect(zone).toHaveValue('Mars/Orbit')
+      expect(zone).toHaveAccessibleDescription('Invalid time zone')
+      expect(save()).toBeDisabled()
+      await user.keyboard('{Escape}')
+      expect(onClose).toHaveBeenCalledOnce()
+      expect(zone).toHaveValue('Mars/Orbit')
+    })
+
+    it('repairs a zone without moving the second occurrence of an overlapping minute', async () => {
+      const runAt = '2030-11-03T01:30:34.567-05:00'
+      const task = {
+        ...inheritedNewChatTask(), cron: '', enabled: false,
+        schedule: { kind: 'once' as const, timeZone: '', runAt },
+      }
+      const update = edit(task)
+      const date = screen.getByLabelText('Date and time')
+      expect(date).toHaveValue('')
+      expect(save()).toBeDisabled()
+      change('Time zone', 'UTC')
+      expect(date).toHaveValue('2030-11-03T06:30')
+      change('Time zone', 'America/New_York')
+      expect(date).toHaveValue('2030-11-03T01:30')
+      await act(async () => { fireEvent.click(save()) })
+      expect(update).toHaveBeenCalledExactlyOnceWith(task.id, expect.objectContaining({
+        revision: 1, recurring: false, schedule: { kind: 'once', runAt, timeZone: 'America/New_York' },
+      }))
+      expect(update.mock.calls[0]![1]).not.toHaveProperty('enabled')
+    })
+
+    it('keeps an explicitly cleared date empty during zone repair and blocks DST gaps', async () => {
+      const update = edit({
+        ...inheritedNewChatTask(), cron: '',
+        schedule: { kind: 'once', timeZone: '', runAt: '2030-03-10T06:30:00Z' },
+      })
+      change('Time zone', 'UTC')
+      change('Date and time', '')
+      change('Time zone', 'America/New_York')
+      const date = screen.getByLabelText('Date and time')
+      expect(date).toHaveValue('')
+      expect(save()).toBeDisabled()
+      expect(screen.getByRole('button', { name: 'Pause' })).toBeDisabled()
+      change('Date and time', '2030-03-10T02:30')
+      expect(date).toHaveAccessibleDescription(translate('en', 'scheduledChat.invalidTime'))
+      expect(save()).toBeDisabled()
+      expect(update).not.toHaveBeenCalled()
+      change('Date and time', '2030-03-10T03:30')
+      await act(async () => { fireEvent.click(save()) })
+      expect(update).toHaveBeenCalledExactlyOnceWith('task', expect.objectContaining({
+        schedule: { kind: 'once', timeZone: 'America/New_York', runAt: '2030-03-10T07:30:00.000Z' },
+      }))
+    })
+
+    it.each(['2030-02-30T09:00Z', 'invalid', '2030-02-28T09:00'])(
+      'requires a replacement for a malformed saved date %s', async runAt => {
+        const update = edit({
+          ...inheritedNewChatTask(), cron: '',
+          schedule: { kind: 'once', timeZone: 'UTC', runAt },
+        })
+        const date = screen.getByLabelText('Date and time')
+        expect(date).toHaveValue('')
+        expect(date).toHaveAttribute('aria-invalid', 'true')
+        expect(date).toHaveAccessibleDescription(screen.getByRole('alert').textContent!)
+        expect(save()).toBeDisabled()
+        change('Date and time', '2099-02-28T09:00')
+        await act(async () => { fireEvent.click(save()) })
+        expect(update).toHaveBeenCalledExactlyOnceWith('task', expect.objectContaining({
+          schedule: { kind: 'once', runAt: '2099-02-28T09:00:00.000Z', timeZone: 'UTC' },
+        }))
+      },
+    )
+
+    it('leaves nested extensions with the server and sends only editable fields on conversion', async () => {
+      const initial = inheritedNewChatTask()
+      const task = {
+        ...initial, cronRunsOnce: true as const, scheduleAnchorAt: 123,
+        execution: { kind: 'session' as const, targetSessionId: 'source', annotation: { saved: true } },
+        schedule: { ...initial.schedule, extra: ['stored'] },
+        notification: { enabled: false, channels: [], template: 'fixture' },
+        review: { branch: 'main', metadata: 'stored' },
+      }
+      const put = vi.spyOn(api, 'put').mockResolvedValue({ task })
+      render(<NewTaskModal open onClose={vi.fn()} editTask={task} />)
+      change(/^Name/, 'Renamed')
+      await act(async () => { fireEvent.click(save()) })
+      const rename = put.mock.calls[0]![1]
+      expect(rename).toMatchObject({ name: 'Renamed', expectedRevision: 1 })
+      for (const key of ['cron', 'schedule', 'recurring', 'execution', 'notification', 'review', 'cronRunsOnce', 'scheduleAnchorAt']) {
+        expect(rename).not.toHaveProperty(key)
+      }
+      change('Frequency', 'once')
+      change('Date and time', '2099-02-28T09:00')
+      change('Run in', 'other')
+      await act(async () => { fireEvent.click(save()) })
+      const conversion = put.mock.calls[1]![1]
+      expect(conversion).toEqual({
+        name: 'Renamed', description: '', prompt: task.prompt, expectedRevision: 1, recurring: false,
+        execution: { kind: 'session', targetSessionId: 'other' },
+        schedule: { kind: 'once', timeZone: 'UTC', runAt: '2099-02-28T09:00:00.000Z' },
+      })
+      expect(task.schedule.extra).toEqual(['stored'])
+      expect(task.execution.annotation).toEqual({ saved: true })
+    })
+
+    it.each([false, undefined])('keeps host cron edits single when recurring is %s', recurring => {
+      const task = { ...inheritedNewChatTask(), schedule: undefined, cron: '00 09 * * *', recurring }
+      edit(task)
+      expect(screen.getByLabelText('Frequency')).toHaveAccessibleDescription(/once at the next match/i)
+      expect(screen.getByText('Once · 09:00')).toBeVisible()
+      change('Run time', '10:15')
+      expect(screen.getByText('Once · 10:15')).toBeVisible()
+      expect(screen.queryByText(/Runs daily/)).toBeNull()
+      change('Frequency', 'once')
+      expect(screen.getByLabelText('Frequency')).not.toHaveAccessibleDescription(/once at the next match/i)
+    })
+
+    it.each([
+      ['7', null, '0 9 * * 2'],
+      ['1,7,1', 'Mon', '0 9 * * 1,2'],
+      ['0,07', 'Sun', '0 9 * * 0,2'],
+    ])('only selects visible weekdays when replacing device weekday %s', async (days, selected, cron) => {
+      const task = { ...inheritedNewChatTask(), cron: '0 9 * * ' + days, schedule: undefined, recurring: true }
+      const update = edit(task)
+      expect(screen.getByLabelText('Custom cron expression')).toHaveValue(task.cron)
+      change('Frequency', 'specificDays')
+      const group = screen.getByRole('group', { name: 'Specific days of week' })
+      if (selected) {
+        const day = within(group).getByRole('button', { name: selected, pressed: true })
+        fireEvent.click(day)
+        expect(day).toHaveAttribute('aria-pressed', 'true')
+      } else {
+        expect(within(group).queryAllByRole('button', { pressed: true })).toHaveLength(0)
+        expect(save()).toBeDisabled()
+        expect(screen.queryByText(/Custom:|Runs every/)).toBeNull()
+        expect(group).toHaveAccessibleDescription('Select at least one day.')
+      }
+      expect(update).not.toHaveBeenCalled()
+      fireEvent.click(within(group).getByRole('button', { name: 'Tue', pressed: false }))
+      expect(screen.queryByText('Select at least one day.')).toBeNull()
+      await act(async () => { fireEvent.click(save()) })
+      expect(update).toHaveBeenCalledExactlyOnceWith(task.id, expect.objectContaining({ cron, revision: 1 }))
+      for (const key of ['schedule', 'recurring']) expect(update.mock.calls[0]![1]).not.toHaveProperty(key)
+    })
+
+    it('restores the pending device rule after trying a time zone and a fixed date', async () => {
+      const task = { ...inheritedNewChatTask(), schedule: undefined, cron: '00 09 * * *' }
+      const update = edit(task)
+      change('Run time', '10:15')
+      fireEvent.click(screen.getByRole('button', { name: 'Set time zone' }))
+      change('Time zone', 'Asia/Tokyo')
+      change('Run time', '11:45')
+      change('Frequency', 'once')
+      fireEvent.click(screen.getByRole('button', { name: 'Use device time' }))
+      expect(screen.queryByLabelText('Time zone')).toBeNull()
+      expect(screen.getByLabelText('Run time')).toHaveValue('10:15')
+      await act(async () => { fireEvent.click(save()) })
+      expect(update).toHaveBeenCalledExactlyOnceWith(task.id, expect.objectContaining({ cron: '15 10 * * *' }))
+      for (const key of ['schedule', 'recurring']) expect(update.mock.calls[0]![1]).not.toHaveProperty(key)
+    })
+
+    it('reviews both clock rules, restores focus on Escape and saves only the confirmed draft', async () => {
+      const user = userEvent.setup()
+      const task = { ...inheritedNewChatTask(), schedule: undefined, cron: '0 9 */3 * 5-7/2' }
+      const update = edit(task)
+      await user.click(screen.getByRole('button', { name: 'Set time zone' }))
+      change('Time zone', 'Europe/Berlin')
+      expect(screen.getByLabelText('Frequency')).toHaveAccessibleDescription(/makes the task repeat/)
+      expect(screen.getByRole('combobox', { name: 'Time zone' })).toHaveAccessibleDescription(/makes the task repeat/)
+      await user.click(save())
+      expect(update).not.toHaveBeenCalled()
+      expect(review()).toHaveTextContent('Device time')
+      expect(review()).toHaveTextContent('Europe/Berlin')
+      expect(within(review()).getAllByText(task.cron)).toHaveLength(2)
+      expect(review()).toHaveTextContent(/weekday 7/i)
+      expect(review()).toHaveTextContent(/start at 1/i)
+      expect(review()).toHaveTextContent(/both must match/i)
+      await user.keyboard('{Escape}')
+      expect(save()).toHaveFocus()
+      expect(update).not.toHaveBeenCalled()
+      change('Time zone', 'Asia/Tokyo')
+      await user.click(save())
+      expect(review()).not.toHaveTextContent('Europe/Berlin')
+      await user.click(confirm())
+      expect(update).toHaveBeenCalledExactlyOnceWith(task.id, expect.objectContaining({
+        revision: 1, recurring: true, schedule: { kind: 'cron', expression: task.cron, timeZone: 'Asia/Tokyo' },
+      }))
+    })
+
+    it('requires confirmation of the local time and UTC instant before replacing a repeating device rule', async () => {
+      const task = { ...inheritedNewChatTask(), schedule: undefined, recurring: true }
+      const update = edit(task)
+      expect(screen.getByText('Runs daily at 09:00')).toBeVisible()
+      change('Frequency', 'once')
+      change('Time zone', 'Asia/Kathmandu')
+      change('Date and time', '2099-01-01T02:15')
+      fireEvent.click(save())
+      expect(update).not.toHaveBeenCalled()
+      expect(review()).toHaveTextContent('2099-01-01 02:15')
+      expect(review()).toHaveTextContent('2098-12-31T20:30:00.000Z')
+      await act(async () => { fireEvent.click(confirm()) })
+      expect(update).toHaveBeenCalledExactlyOnceWith(task.id, expect.objectContaining({
+        recurring: false, schedule: { kind: 'once', timeZone: 'Asia/Kathmandu', runAt: '2098-12-31T20:30:00.000Z' },
+      }))
+    })
+
+    it('rejects a date that elapsed while its confirmation was open', () => {
+      const update = edit({ ...inheritedNewChatTask(), schedule: undefined })
+      change('Frequency', 'once')
+      change('Time zone', 'UTC')
+      change('Date and time', '2099-01-01T09:00')
+      fireEvent.click(save())
+      vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2099-01-01T09:00:00Z'))
+      fireEvent.click(confirm())
+      expect(update).not.toHaveBeenCalled()
+      expect(save()).toBeDisabled()
+      expect(screen.getByLabelText('Date and time')).toHaveAttribute('aria-invalid', 'true')
+    })
+
+    it('shows the exact instant before turning the second DST occurrence into a repeating rule', async () => {
+      const task = {
+        ...inheritedNewChatTask(), cron: '',
+        schedule: { kind: 'once' as const, timeZone: 'America/New_York', runAt: '2030-11-03T01:30:34.567-05:00' },
+      }
+      const update = edit(task)
+      change('Frequency', 'daily')
+      fireEvent.click(save())
+      expect(review()).toHaveTextContent('2030-11-03 01:30')
+      expect(review()).toHaveTextContent('2030-11-03T06:30:34.567Z')
+      expect(update).not.toHaveBeenCalled()
+      fireEvent.click(within(review()).getByRole('button', { name: 'Cancel' }))
+      change('Frequency', 'once')
+      expect(screen.getByRole('button', { name: 'Pause' })).toBeEnabled()
+      await act(async () => { fireEvent.click(save()) })
+      for (const key of ['cron', 'schedule', 'recurring']) expect(update.mock.calls[0]![1]).not.toHaveProperty(key)
+    })
+
+    it('keeps a projected one-shot on rename and asks again after a rejected conversion', async () => {
+      const task = { ...inheritedNewChatTask(), cronRunsOnce: true as const, cron: '0 18 * * *' }
+      const update = edit(task)
+      expect(screen.getByText('Once · 09:00 · UTC')).toBeVisible()
+      change('Run time', '11:00')
+      change('Run time', '09:00')
+      change(/^Name/, 'Edited')
+      await act(async () => { fireEvent.click(save()) })
+      for (const key of ['cron', 'schedule', 'recurring']) expect(update.mock.calls[0]![1]).not.toHaveProperty(key)
+      update.mockClear().mockRejectedValueOnce(new ApiError(503, { message: 'Busy' }))
+      change('Time zone', 'Asia/Tokyo')
+      fireEvent.click(save())
+      expect(update).not.toHaveBeenCalled()
+      expect(review()).toHaveTextContent('Once')
+      expect(review()).toHaveTextContent('Repeating')
+      expect(review()).not.toHaveTextContent(task.cron)
+      await act(async () => { fireEvent.click(confirm()) })
+      expect(screen.getByRole('alert')).toHaveTextContent('Busy')
+      fireEvent.click(save())
+      expect(update).toHaveBeenCalledOnce()
+      await act(async () => { fireEvent.click(confirm()) })
+      expect(update).toHaveBeenCalledTimes(2)
+      expect(update.mock.calls[1]![1]).toMatchObject({
+        recurring: true, schedule: { ...task.schedule, timeZone: 'Asia/Tokyo' },
+      })
+    })
+
+    it('requires a literal one-shot projection before treating a structured cron as single', async () => {
+      const task = inheritedNewChatTask()
+      Object.assign(task, { cronRunsOnce: 'true' })
+      const update = edit(task)
+      change('Run time', '10:30')
+      expect(screen.getByLabelText('Frequency')).not.toHaveAccessibleDescription(/makes the task repeat/)
+      await act(async () => { fireEvent.click(save()) })
+      expect(update).toHaveBeenCalledExactlyOnceWith(task.id, expect.objectContaining({
+        schedule: { ...task.schedule, expression: '30 10 * * *' }, recurring: true,
+      }))
+    })
+
+    it.each([
+      { cronRunsOnce: true as const },
+      { scheduleAnchorAt: 123 },
+      { schedule: { kind: 'cron' as const, expression: '0 8 * * *', timeZone: 'UTC' } },
+    ])('blocks a stale draft when timing changes without a revision bump: %o', timing => {
+      const task = inheritedNewChatTask()
+      const props = { open: true, onClose: vi.fn() }
+      const { rerender } = render(<NewTaskModal {...props} editTask={task} />)
+      change('Time zone', 'Europe/Berlin')
+      rerender(<NewTaskModal {...props} editTask={{ ...task, ...timing }} />)
+      expect(save()).toBeDisabled()
+      expect(screen.getByRole('button', { name: 'Pause' })).toBeDisabled()
+      expect(screen.getByLabelText('Time zone')).toHaveValue('Europe/Berlin')
+    })
+
+    it('discards a review after a transient projection change or connection replacement', () => {
+      const task = { ...inheritedNewChatTask(), cronRunsOnce: true as const }
+      const update = vi.spyOn(tasksApi, 'update').mockResolvedValue({ task })
+      useTaskStore.setState({ tasks: [task], editorTaskId: task.id, fetchTasks: vi.fn(async () => {}) })
+      render(<TaskEditorHost />)
+      change('Time zone', 'Europe/Berlin')
+      fireEvent.click(save())
+      expect(review()).toBeVisible()
+      act(() => useTaskStore.setState({ tasks: [{ ...task, cronRunsOnce: undefined }] }))
+      expect(save()).toBeDisabled()
+      act(() => useTaskStore.setState({ tasks: [task] }))
+      expect(screen.getAllByRole('dialog')).toHaveLength(1)
+      fireEvent.click(save())
+      expect(review()).toBeVisible()
+      act(() => endConnection())
+      expect(screen.queryByRole('dialog')).toBeNull()
+      expect(update).not.toHaveBeenCalled()
     })
   })
 

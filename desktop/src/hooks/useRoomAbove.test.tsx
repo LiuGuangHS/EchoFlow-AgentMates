@@ -97,8 +97,8 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-function Overlay({ allowBelow = false }: { allowBelow?: boolean }) {
-  const [roomRef, room, side, width] = useRoomAbove<HTMLDivElement>({ allowBelow })
+function Overlay(options: Parameters<typeof useRoomAbove>[0]) {
+  const [roomRef, room, side, width] = useRoomAbove<HTMLDivElement>(options)
   return <div ref={roomRef} data-testid="overlay" data-room={room ?? 'unmeasured'} data-side={side} data-width={width} />
 }
 
@@ -127,6 +127,18 @@ describe('useRoomAbove', () => {
     expect(screen.getByTestId('overlay')).toHaveAttribute('data-width', '617')
   })
 
+  it('constrains a right-aligned notice to the left edge of the column or viewport', () => {
+    setRect('page', { left: 96, right: 420 })
+    setRect('overlay', { left: -37, right: 251 })
+    render(<Page><Overlay align="right" /></Page>)
+    const overlay = screen.getByTestId('overlay')
+    expect(overlay).toHaveAttribute('data-width', '147')
+
+    setRect('page', { left: -20, right: 320 })
+    notifyResizeObservers()
+    expect(overlay).toHaveAttribute('data-width', '243')
+  })
+
   it.each([
     { top: 120, bottom: 240, side: 'bottom', available: 444 },
     { top: 500, bottom: 620, side: 'top', available: 384 },
@@ -147,6 +159,23 @@ describe('useRoomAbove', () => {
     render(<Page><Overlay allowBelow /></Page>)
 
     expect(room()).toBe(String(window.innerHeight - 240 - 16))
+  })
+
+  it('keeps a preferred menu above when it fits and flips to the roomier side after scrolling', () => {
+    setRect('page', { top: 100, bottom: 720 })
+    setRect('composer', { top: 316, bottom: 348 })
+    const { rerender } = render(<Page><Overlay allowBelow /></Page>)
+    const overlay = screen.getByTestId('overlay')
+    expect(overlay.dataset.side).toBe('bottom')
+
+    rerender(<Page><Overlay allowBelow preferredHeight={200} /></Page>)
+    expect(overlay.dataset.side).toBe('top')
+    expect(room()).toBe('200')
+
+    setRect('composer', { top: 315, bottom: 347 })
+    act(() => { screen.getByTestId('page').dispatchEvent(new Event('scroll')) })
+    expect(overlay.dataset.side).toBe('bottom')
+    expect(room()).toBe('357')
   })
 
   it('reselects the side and height when an inline editor grows or scrolls', () => {

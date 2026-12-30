@@ -15,7 +15,7 @@ export function mentionProviderId(selection: RuntimeSelection | undefined): stri
 }
 
 export const composerReferencesApi = {
-  list(cwd?: string, providerId?: string, agentProfile?: 'lean', engine?: 'antigravity') {
+  async list(cwd?: string, providerId?: string, agentProfile?: 'lean', engine?: 'antigravity') {
     const params = [
       cwd ? `cwd=${encodeURIComponent(cwd)}` : '',
       providerId ? `providerId=${encodeURIComponent(providerId)}` : '',
@@ -23,6 +23,11 @@ export const composerReferencesApi = {
       engine ? `engine=${engine}` : '',
     ].filter(Boolean)
     const query = params.length ? `?${params.join('&')}` : ''
-    return api.get<{ skills: ComposerReferenceCandidate[], plugins: ComposerReferenceCandidate[] }>(`/api/skills/mentions${query}`)
+    const catalog = await api.get<{
+      skills: ComposerReferenceCandidate[]
+      plugins?: ComposerReferenceCandidate[]
+    }>(`/api/skills/mentions${query}`)
+    // Older LAN hosts return the installed skills alone.
+    return { ...catalog, plugins: catalog.plugins ?? [] }
   },
 }

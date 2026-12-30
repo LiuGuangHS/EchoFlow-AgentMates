@@ -35,7 +35,12 @@ import { SearchField } from '@/components/ui/SearchField'
 import { Spinner } from '@/components/ui/Spinner'
 import { useDismissable } from '@/hooks/useDismissable'
 import { useTranslation } from '../../i18n'
+import { isPhoneWorkspaceFile } from '../../../../src/shared/phoneWorkspace'
+import { copyTextToClipboard } from '@/lib/clipboard'
+import { phoneFileTarget, reportOpenFailure } from '@/lib/systemFileOpen'
+import { cx } from '@/lib/cx'
 import { formatBytes } from '../../lib/formatBytes'
+import { useUIStore } from '@/stores/uiStore'
 import { useWorkspaceChatContextStore } from '@/stores/workspaceChatContextStore'
 import type { WorkspaceDiffCommentSelection, WorkspaceDiffDraft } from '@/components/workspace/WorkspaceDiffSurface'
 import type { WorkspaceDiffMode } from '@/components/workspace/workspaceDiffLayout'
@@ -50,10 +55,12 @@ import { needsReview, reviewLocation, type WorkspaceReviewNote } from '@/lib/wor
 import { useMenuKeyboard } from './menuKeyboard'
 import { useRovingTree } from './treeKeyboard'
 import { useWorkspaceReviewRefresh } from '@/lib/workspace/useWorkspaceReviewRefresh'
-import { isIndexOnlyReviewFile, useWorkspaceReviewStore, type WorkspaceReviewRevertConfirmation } from '../../stores/workspaceReviewStore'
+import { isIndexOnlyReviewFile, useWorkspaceReviewStore, type WorkspaceReviewDiff, type WorkspaceReviewRevertConfirmation } from '../../stores/workspaceReviewStore'
 import { isWorkspaceVisible, useWorkspaceStore } from '../../stores/workspaceStore'
 import {
+  DEFAULT_REVIEW_SOURCE,
   reviewSourceKey,
+  type WorkspaceFileTab,
   type WorkspaceReviewSource,
   type WorkspaceReviewTab as WorkspaceReviewTabModel,
 } from '../../lib/workspace/types'
@@ -68,10 +75,12 @@ const SOURCE_OPTIONS: readonly WorkspaceReviewSource[] = [
 export type WorkspaceReviewTabProps = {
   active?: boolean
   sessionId: string
-  tab: WorkspaceReviewTabModel
   /** Branch offered in the comparison picker, when the repo reports one. */
   defaultBranchRef?: string | null
-}
+} & (
+  | { tab: WorkspaceReviewTabModel; isPhoneCurrent?: never }
+  | { tab: WorkspaceFileTab; isPhoneCurrent: () => boolean }
+)
 
 /** One row of the change tree: a directory group, or a changed file. */
 type ChangeRow = {
@@ -206,11 +215,17 @@ export function WorkspaceReviewTab({
   tab,
   defaultBranchRef,
   active = true,
+  isPhoneCurrent,
 }: WorkspaceReviewTabProps) {
   const t = useTranslation()
   const sourceLabel = useSourceLabel()
+  // Android keeps the file tab active. Its comparison belongs to this opening of the sheet.
+  const phone = tab.kind === 'file'
+  const [phoneSource, setPhoneSource] = useState<WorkspaceReviewSource>(DEFAULT_REVIEW_SOURCE)
+  const [phonePath, setPhonePath] = useState<string | null>(null)
+  const phoneRead = useRef<AbortController | null>(null)
   const [diffMode, setDiffMode] = useState<WorkspaceDiffMode>('unified')
-  const [wrapLines, setWrapLines] = useState(false)
+  const [wrapLines, setWrapLines] = useState(phone)
   // Expansion is an in-memory reading preference, scoped to the comparison.
   // Viewed files default to closed but can still be reopened without unmarking.
   const [openByScope, setOpenByScope] = useState<Record<string, Record<string, boolean>>>({})
@@ -221,6 +236,7 @@ export function WorkspaceReviewTab({
   const [refValue, setRefValue] = useState('')
   const [refError, setRefError] = useState<string | null>(null)
   const [refSubmitting, setRefSubmitting] = useState(false)
+  const pendingRefLookup = useRef<WorkspaceReviewSource | null>(null)
   const [collapsedDirs, setCollapsedDirs] = useState<ReadonlySet<string>>(() => new Set())
   const [pendingRevert, setPendingRevert] = useState<{
     scope: string
@@ -234,16 +250,23 @@ export function WorkspaceReviewTab({
   const locatedRequest = useRef<string | null>(null)
   const fieldIds = useId()
 
-  const source = tab.source
-  useWorkspaceReviewRefresh(sessionId, source, active)
+  const source = phone ? phoneSource : tab.source
+  const entry = useWorkspaceReviewStore((state) => state.getEntry(sessionId, source))
+  const readable = entry.status?.state === 'ok' && !entry.error
+  useWorkspaceReviewRefresh(sessionId, source, active && (!phone || readable), isPhoneCurrent)
   const reviewScope = JSON.stringify([sessionId, tab.id, reviewSourceKey(source)])
-  const sessionNotes = useWorkspaceChatContextStore(state => state.reviewNotesBySession[sessionId])
+  const sessionNotes = useWorkspaceChatContextStore(state => phone ? undefined : state.reviewNotesBySession[sessionId])
   const notes = useMemo(() => sessionNotes?.filter(note => reviewSourceKey(note.source) === reviewSourceKey(source)) ?? [], [sessionNotes, source])
-  const focus = useWorkspaceChatContextStore(state => state.reviewFocus?.sessionId === sessionId ? state.reviewFocus : null)
+  const focus = useWorkspaceChatContextStore(state => !phone && state.reviewFocus?.sessionId === sessionId ? state.reviewFocus : null)
   const [reveal, setReveal] = useState<{ id: string; version: number; scope: string } | null>(null)
   const revealed = reveal?.scope === reviewScope ? notes.find(note => note.id === reveal.id && note.version === reveal.version) : undefined
   // A status refresh can unmount every file. Drafts live only in this comparison.
   const drafts = useMemo(() => new Map<string, WorkspaceDiffDraft>(), [reviewScope])
+  useEffect(() => {
+    setRefEditor(null)
+    setRefSubmitting(false)
+    return () => { pendingRefLookup.current = null }
+  }, [active, reviewScope])
   const setFileOpen = useCallback((path: string, open: boolean | undefined) => {
     setOpenByScope(current => {
       if (current[reviewScope]?.[path] === open) return current
@@ -253,12 +276,11 @@ export function WorkspaceReviewTab({
       return { ...current, [reviewScope]: overrides }
     })
   }, [reviewScope])
-  const selectedPath = tab.selectedPath
-  const entry = useWorkspaceReviewStore((state) => state.getEntry(sessionId, source))
+  const selectedPath = phone ? null : tab.selectedPath
   const load = useWorkspaceReviewStore((state) => state.load)
   const loadDiff = useWorkspaceReviewStore((state) => state.loadDiff)
   const writing = useWorkspaceReviewStore((state) => state.isWriting(sessionId))
-  const writable = !entry.readOnly
+  const writable = !phone && !entry.readOnly
   const canRevert = active && writable && !writing && !entry.stale && !entry.loading &&
     entry.error === null && entry.status?.state === 'ok'
   const discard = canRevert && pendingRevert?.scope === reviewScope ? pendingRevert : null
@@ -271,6 +293,13 @@ export function WorkspaceReviewTab({
   }, [reviewScope, canRevert, entry.status])
 
   const closeSourceMenu = useCallback(() => setSourceMenuOpen(false), [])
+  const changeSource = (next: WorkspaceReviewSource) => {
+    if (!phone) return useWorkspaceStore.getState().setReviewSource(sessionId, tab.id, next)
+    if (!isPhoneCurrent?.()) return
+    setFilter('')
+    setPhonePath(null)
+    if (reviewSourceKey(next) !== reviewSourceKey(source)) setPhoneSource(next)
+  }
   const closeRefEditor = useCallback(() => {
     setRefEditor(null)
     sourceTriggerRef.current?.focus()
@@ -286,31 +315,40 @@ export function WorkspaceReviewTab({
   }
 
   const submitRef = async () => {
-    if (!refEditor || refSubmitting) return
+    if (!refEditor || refSubmitting || (phone && !isPhoneCurrent?.())) return
     const value = refValue.trim()
     if (!value) {
       setRefError(t('workspace.review.refRequired'))
       return
     }
+    if (phone && refEditor === 'commit' && !/^[0-9a-f]{4,64}$/i.test(value)) {
+      setRefError(t('workspace.review.refUnavailable'))
+      return
+    }
     const nextSource: WorkspaceReviewSource = refEditor === 'branch'
       ? { kind: 'branch', baseRef: value }
       : { kind: 'commit', commit: value }
+    pendingRefLookup.current = nextSource
     setRefSubmitting(true)
     setRefError(null)
     try {
       // The existing status endpoint resolves and validates Git refs. Keep the
       // current comparison visible until the requested one can actually load.
       const store = useWorkspaceReviewStore.getState()
-      await store.load(sessionId, nextSource, { force: true })
+      await store.load(sessionId, nextSource, { force: true, signal: phoneRead.current?.signal })
+      if (pendingRefLookup.current !== nextSource || (phone && !isPhoneCurrent?.())) return
       const result = store.getEntry(sessionId, nextSource)
-      if (result.error || result.status?.state !== 'ok') {
-        setRefError(result.error ?? t('workspace.review.refUnavailable'))
+      if (result.error || result.status?.state !== 'ok' || (phone && result.stale)) {
+        setRefError(phone ? t('workspace.review.refUnavailable') : result.error ?? t('workspace.review.refUnavailable'))
         return
       }
-      useWorkspaceStore.getState().setReviewSource(sessionId, tab.id, nextSource)
+      changeSource(nextSource)
       closeRefEditor()
     } finally {
-      setRefSubmitting(false)
+      if (pendingRefLookup.current === nextSource) {
+        pendingRefLookup.current = null
+        setRefSubmitting(false)
+      }
     }
   }
 
@@ -318,6 +356,7 @@ export function WorkspaceReviewTab({
     open: sourceMenuOpen,
     refs: [sourceMenuRef, sourceTriggerRef],
     onDismiss: closeSourceMenu,
+    stopEscapePropagation: phone,
   })
 
   const handleSourceMenuKeyDown = useMenuKeyboard({
@@ -328,19 +367,62 @@ export function WorkspaceReviewTab({
   })
 
   useEffect(() => {
+    if (phone) {
+      if (!isPhoneCurrent?.()) return
+      const controller = new AbortController()
+      phoneRead.current = controller
+      void load(sessionId, source, { signal: controller.signal })
+      return () => {
+        controller.abort()
+        phoneRead.current = null
+        if (source.kind !== 'turn') useWorkspaceReviewStore.getState().clearGitReview(sessionId, source)
+      }
+    }
     const saved = useWorkspaceStore.getState().getTab(sessionId, tab.id)
     if (saved?.kind === 'review' && saved.viewedPaths) useWorkspaceReviewStore.getState().restoreViewed(sessionId, source, saved.viewedPaths, saved.viewedSnapshot)
     void load(sessionId, source)
-  }, [load, sessionId, source, tab.id])
+  }, [load, sessionId, source, tab.id, phone, isPhoneCurrent])
 
   useEffect(() => {
-    if (entry.status && !entry.loading) useWorkspaceStore.getState().setReviewViewedPaths(sessionId, tab.id, entry.viewedPaths, entry.viewedSnapshot ?? undefined)
-  }, [entry.status, entry.loading, entry.viewedPaths, entry.viewedSnapshot, sessionId, tab.id])
+    if (!phone && entry.status && !entry.loading) useWorkspaceStore.getState().setReviewViewedPaths(sessionId, tab.id, entry.viewedPaths, entry.viewedSnapshot ?? undefined)
+  }, [entry.status, entry.loading, entry.viewedPaths, entry.viewedSnapshot, sessionId, tab.id, phone])
 
-  const files = entry.status?.files ?? []
-  const writableFiles = files.filter(file => !file.sessionOnly)
-  const untracked = useMemo(() => new Set(entry.status?.untracked ?? []), [entry.status])
+  const files = useMemo(() => {
+    if (!phone) return entry.status?.files ?? []
+    if (!readable || !entry.status) return []
+    return entry.status.files.filter(file => isPhoneWorkspaceFile(sessionId, file?.path) &&
+      (file.oldPath === undefined || isPhoneWorkspaceFile(sessionId, file.oldPath)))
+  }, [entry.status, phone, readable, sessionId])
+  const writableFiles = writable ? files.filter(file => !file.sessionOnly) : []
+  const untracked = useMemo(() => new Set(phone && !readable ? [] : entry.status?.untracked ?? []), [entry.status, phone, readable])
   const canRevertInBulk = (file: ReviewFile) => !untracked.has(file.path) && !isIndexOnlyReviewFile(source, file)
+
+  const phoneActionsDisabled = phone && (!active || entry.loading || entry.stale)
+  const isCurrentPhoneReview = () => {
+    const current = useWorkspaceReviewStore.getState().getEntry(sessionId, source)
+    return active && isPhoneCurrent?.() && current.status === entry.status &&
+      !current.error && !current.loading && !current.stale
+  }
+  const copyPhonePath = async (path: string) => {
+    if (!isCurrentPhoneReview()) return
+    const copied = await copyTextToClipboard(path)
+    if (!isCurrentPhoneReview()) return
+    useUIStore.getState().addToast({
+      type: copied ? 'success' : 'error',
+      message: t(copied ? 'common.copied' : 'common.copyFailed'),
+    })
+  }
+  const toggleViewed = (path: string) => {
+    if (phone && !isCurrentPhoneReview()) return
+    const store = useWorkspaceReviewStore.getState()
+    store.toggleViewed(sessionId, source, path)
+    // The phone keeps its one open patch and owns no persistent review tab.
+    if (phone) return
+    // Use the viewed mark as the default so a new snapshot reopens the file.
+    setFileOpen(path, undefined)
+    const updated = store.getEntry(sessionId, source)
+    useWorkspaceStore.getState().setReviewViewedPaths(sessionId, tab.id, updated.viewedPaths, updated.viewedSnapshot ?? undefined)
+  }
 
   const requestRevert = (path?: string) => {
     const store = useWorkspaceReviewStore.getState()
@@ -372,8 +454,14 @@ export function WorkspaceReviewTab({
   // `git` processes.
   const requestDiff = useCallback((file: ReviewFile) => {
     if (file.binary || file.conflicted || file.statsTruncated) return
+    if (phone) {
+      if (isPhoneCurrent?.() && phoneRead.current) {
+        void loadDiff(sessionId, source, file.path, file.oldPath, phoneRead.current.signal)
+      }
+      return
+    }
     void loadDiff(sessionId, source, file.path, file.oldPath)
-  }, [loadDiff, sessionId, source])
+  }, [loadDiff, sessionId, source, phone, isPhoneCurrent])
 
   const locate = useCallback((path: string) => {
     setFileOpen(path, true)
@@ -425,8 +513,8 @@ export function WorkspaceReviewTab({
   ), [defaultBranchRef])
 
   const changeRows = useMemo(
-    () => buildChangeRows(visibleFiles, collapsedDirs),
-    [collapsedDirs, visibleFiles],
+    () => phone ? [] : buildChangeRows(visibleFiles, collapsedDirs),
+    [phone, collapsedDirs, visibleFiles],
   )
 
   const toggleDirectory = useCallback((path: string) => {
@@ -474,18 +562,54 @@ export function WorkspaceReviewTab({
     onToggleDirectory: (row) => toggleDirectory(row.path),
   })
 
-  const totals = entry.status?.totals
+  if (phone && !isPhoneCurrent?.()) return <PanelMessage tone="error" message={t('workspace.review.refUnavailable')} />
+
+  const totals = phone && !readable ? undefined : entry.status?.totals
+  const hiddenPaths = phone && readable && files.length < (entry.status?.files.length ?? 0)
+  const refField = (
+    <Input
+      label={t(refEditor === 'branch' ? 'workspace.review.branchReference' : 'workspace.review.commitReference')}
+      value={refValue}
+      placeholder={refEditor === 'branch' ? 'feature/base' : phone ? 'a1b2c3d' : 'HEAD~1'}
+      error={refError ?? undefined}
+      size={phone ? 'xl' : 'lg'}
+      disabled={refSubmitting}
+      autoComplete="off"
+      spellCheck={false}
+      onChange={event => { setRefValue(event.target.value); setRefError(null) }}
+      onKeyDown={event => {
+        if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
+          event.preventDefault()
+          void submitRef()
+        }
+      }}
+    />
+  )
+  const fileFilter = (
+    <SearchField
+      value={filter}
+      onChange={setFilter}
+      size={phone ? 'xl' : 'sm'}
+      icon={<ListFilter size={14} strokeWidth={1.75} aria-hidden="true" />}
+      label={t('workspace.review.filterFiles')}
+      placeholder={t('workspace.review.filterFiles')}
+      clearLabel={t('workspace.clearFilter')}
+      data-testid="workspace-review-filter"
+    />
+  )
 
   return (
     <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
       <div
         data-testid="workspace-review-toolbar"
-        className="flex h-10 shrink-0 items-center gap-2 border-b border-[var(--color-border)] pl-3 pr-2"
+        className={cx('flex shrink-0 items-center gap-2 border-b border-[var(--color-border)] pl-3 pr-2',
+          phone ? 'flex-wrap py-1' : 'h-10')}
       >
-        <span className="relative shrink-0">
+        <span className={phone ? 'relative min-w-0 flex-1' : 'relative shrink-0'}>
           <Button
             ref={sourceTriggerRef}
-            variant="secondary" size="sm"
+            variant="secondary" size={phone ? 'base' : 'sm'}
+            className={phone ? 'min-h-11 max-w-full' : undefined}
             data-testid="workspace-review-source"
             /*
               `aria-label` used to sit here and overrode the visible text, so
@@ -500,7 +624,7 @@ export function WorkspaceReviewTab({
             <span id={`${fieldIds}-source-label`} className="sr-only">
               {t('workspace.review.sourceLabel')}
             </span>
-            <span id={`${fieldIds}-source-value`}>{sourceLabel(source)}</span>
+            <span id={`${fieldIds}-source-value`} className={phone ? 'truncate' : undefined}>{sourceLabel(source)}</span>
             <ChevronDown size={12} strokeWidth={2} aria-hidden="true" className="text-[var(--color-text-tertiary)]" />
           </Button>
           {sourceMenuOpen ? (
@@ -509,7 +633,10 @@ export function WorkspaceReviewTab({
               role="menu"
               aria-label={t('workspace.review.sourceLabel')}
               onKeyDown={handleSourceMenuKeyDown}
-              className="absolute left-0 top-8 z-[var(--z-dropdown)] min-w-[200px] overflow-hidden rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] p-1 shadow-[var(--shadow-dropdown)]"
+              className={cx(
+                'absolute left-0 z-[var(--z-dropdown)] min-w-[200px] rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] p-1 shadow-[var(--shadow-dropdown)]',
+                phone ? 'top-full max-h-[50dvh] max-w-[85vw] overflow-auto [&>button]:min-h-11' : 'top-8 overflow-hidden',
+              )}
             >
               {sourceOptions.map((option) => {
                 const current = reviewSourceKey(option) === reviewSourceKey(source)
@@ -519,7 +646,7 @@ export function WorkspaceReviewTab({
                     current={current}
                     onSelect={() => {
                       setSourceMenuOpen(false)
-                      useWorkspaceStore.getState().setReviewSource(sessionId, tab.id, option)
+                      changeSource(option)
                     }}
                     label={
                       <>
@@ -542,38 +669,21 @@ export function WorkspaceReviewTab({
           ) : null}
         </span>
 
-        <ActionDialog
+        {!phone && <ActionDialog
           open={refEditor !== null}
           onClose={closeRefEditor}
           title={t(refEditor === 'branch' ? 'workspace.review.compareBranch' : 'workspace.review.viewCommit')}
           width={420}
           loading={refSubmitting}
-          body={(
-            <Input
-              label={t(refEditor === 'branch' ? 'workspace.review.branchReference' : 'workspace.review.commitReference')}
-              value={refValue}
-              placeholder={refEditor === 'branch' ? 'feature/base' : 'HEAD~1'}
-              error={refError ?? undefined}
-              disabled={refSubmitting}
-              autoComplete="off"
-              spellCheck={false}
-              onChange={event => { setRefValue(event.target.value); setRefError(null) }}
-              onKeyDown={event => {
-                if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
-                  event.preventDefault()
-                  void submitRef()
-                }
-              }}
-            />
-          )}
+          body={refField}
           actions={[
             { label: t('common.cancel'), onClick: closeRefEditor },
             { label: t('workspace.review.compare'), onClick: submitRef, variant: 'primary', loading: refSubmitting },
           ]}
-        />
+        />}
 
         {totals ? (
-          <span className="flex shrink-0 items-center gap-2 text-[12px]">
+          <span className={cx('flex shrink-0 items-center gap-2 text-[12px]', phone && 'order-last w-full flex-wrap')}>
             <span className="font-mono tabular-nums">
               <span className="text-[var(--color-diff-added-text)]">+{totals.additions}</span>
               {' '}
@@ -584,8 +694,8 @@ export function WorkspaceReviewTab({
             </span>
           </span>
         ) : null}
-        {entry.status?.source.resolvedBase && entry.status.git?.headSha !== null ? (
-          <span className="min-w-0 truncate font-mono text-[11px] text-[var(--color-text-tertiary)]">
+        {entry.status?.source?.resolvedBase && entry.status.git?.headSha !== null && (!phone || readable) ? (
+          <span className={cx('min-w-0 truncate font-mono text-[11px] text-[var(--color-text-tertiary)]', phone && 'order-last')}>
             {t('workspace.review.resolvedBase', {
               ref: entry.status.source.resolvedBase.slice(0, 10),
             })}
@@ -593,7 +703,7 @@ export function WorkspaceReviewTab({
         ) : null}
 
         <span className="ml-auto flex shrink-0 items-center gap-1">
-          <SegmentedControl<WorkspaceDiffMode>
+          {!phone && <SegmentedControl<WorkspaceDiffMode>
             size="sm"
             label={t('workspace.review.diffLayout')}
             value={diffMode}
@@ -602,24 +712,48 @@ export function WorkspaceReviewTab({
               { value: 'unified', title: t('workspace.review.unified'), icon: <List size={14} strokeWidth={1.75} aria-hidden="true" />, label: <span className="sr-only">{t('workspace.review.unified')}</span> },
               { value: 'split', title: t('workspace.review.split'), icon: <Columns2 size={14} strokeWidth={1.75} aria-hidden="true" />, label: <span className="sr-only">{t('workspace.review.split')}</span> },
             ]}
-          />
-          <IconButton icon={<WrapText size={14} strokeWidth={1.75} />} label={t(wrapLines ? 'workspace.review.disableWrap' : 'workspace.review.enableWrap')} pressed={wrapLines} size="sm" tone="muted" onClick={() => setWrapLines(wrap => !wrap)} />
-          <IconButton icon={treeOpen ? <FolderOpen size={14} strokeWidth={1.75} /> : <FolderClosed size={14} strokeWidth={1.75} />} label={t('workspace.files.toggleTree')} size="sm" tone="muted" pressed={treeOpen} onClick={() => setTreeOpen(open => !open)} />
+          />}
+          <IconButton icon={<WrapText size={14} strokeWidth={1.75} />} label={t(wrapLines ? 'workspace.review.disableWrap' : 'workspace.review.enableWrap')} pressed={wrapLines} size={phone ? '2xl' : 'sm'} tone="muted" onClick={() => setWrapLines(wrap => !wrap)} />
+          {!phone && <IconButton icon={treeOpen ? <FolderOpen size={14} strokeWidth={1.75} /> : <FolderClosed size={14} strokeWidth={1.75} />} label={t('workspace.files.toggleTree')} size="sm" tone="muted" pressed={treeOpen} onClick={() => setTreeOpen(open => !open)} />}
           <IconButton
             icon={<RefreshCw size={14} strokeWidth={1.75} />}
             label={t('workspace.review.refresh')}
-            size="sm"
+            size={phone ? '2xl' : 'sm'}
             tone="muted"
             data-testid="workspace-review-refresh"
-            onClick={() => { void load(sessionId, source, { force: true }) }}
+            onClick={() => {
+              if (phone && !isPhoneCurrent?.()) return
+              void load(sessionId, source, { force: true, signal: phoneRead.current?.signal })
+            }}
           />
         </span>
       </div>
 
-      {entry.status?.git && (
-        <GitReviewStatus key={sessionId} sessionId={sessionId} head={entry.status.git} active={active} />
+      {phone && refEditor && (
+        <div className="shrink-0 space-y-2 border-b border-[var(--color-border)] p-3" onKeyDown={event => {
+          if (event.key === 'Escape') {
+            event.stopPropagation()
+            if (!refSubmitting) closeRefEditor()
+          }
+        }}>
+          {refField}
+          <div className="flex flex-wrap justify-end gap-2">
+            <Button className="min-h-11" variant="secondary" disabled={refSubmitting} onClick={closeRefEditor}>{t('common.cancel')}</Button>
+            <Button className="min-h-11" variant="primary" loading={refSubmitting} onClick={submitRef}>{t('workspace.review.compare')}</Button>
+          </div>
+        </div>
       )}
-      {entry.status?.partial && (
+      {entry.status?.git && (!phone || readable) && (
+        <GitReviewStatus
+          key={sessionId}
+          sessionId={sessionId}
+          head={phone ? { ...entry.status.git, repository: null } : entry.status.git}
+          active={active && !phone}
+        />
+      )}
+      {phone && !refEditor && (files.length > 1 || filter.length > 0) && <div className="shrink-0 px-2 pt-2">{fileFilter}</div>}
+      {hiddenPaths && <PanelMessage compact tone="error" message={t('workspace.document.outsideWorkspace')} />}
+      {entry.status?.partial && (!phone || readable) && (
         <p role="status" className="shrink-0 border-b border-[var(--color-border)] bg-[var(--color-warning-container)] px-3 py-1.5 text-[12px] text-[var(--color-on-warning-container)]">
           {t('workspace.review.git.partial')}
         </p>
@@ -641,7 +775,9 @@ export function WorkspaceReviewTab({
               data-testid="workspace-review-stale"
               className="shrink-0 border-b border-[var(--color-border)] bg-[var(--color-warning-container)] px-3 py-1.5 text-[12px] text-[var(--color-on-warning-container)]"
             >
-              {t('workspace.review.stale')}
+              {entry.refreshFailed
+                ? t('workspace.files.refreshFailed', { reason: t('workspace.review.refUnavailable') })
+                : t('workspace.review.stale')}
             </p>
           ) : null}
           {operationError ? (
@@ -671,7 +807,7 @@ export function WorkspaceReviewTab({
 
           {/* The cards scroll vertically here; each card's diff scrolls sideways
               on its own so a long line never pushes the card frames apart. */}
-          <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto overflow-x-hidden p-3 pb-20">
+          <div className={cx('flex min-h-0 flex-1 flex-col overflow-y-auto overflow-x-hidden', phone ? 'gap-2 p-2' : 'gap-3 p-3 pb-20')}>
             {entry.loading && !entry.status ? (
               <div className="flex items-center justify-center py-8">
                 <Spinner size={18} label={t('common.loading')} />
@@ -682,20 +818,32 @@ export function WorkspaceReviewTab({
               <PanelMessage icon={FolderX} tone="error" message={t('workspace.review.missingWorkdir')} />
             ) : entry.status?.state === 'no_head' ? (
               <PanelMessage icon={History} message={t('workspace.review.noHead')} />
-            ) : entry.error ? (
+            ) : phone && !readable ? (
+              <PanelMessage icon={CircleAlert} tone="error" message={t('workspace.review.refUnavailable')} />
+            ) : entry.error && !(source.kind === 'turn' && entry.status?.partial && entry.error === entry.status.error) ? (
               <PanelMessage icon={CircleAlert} tone="error" message={source.kind === 'turn' ? t('workspace.review.historyUnavailable') : entry.error} />
-            ) : visibleFiles.length === 0 && entry.status?.partial ? null : visibleFiles.length === 0 ? (
+            ) : visibleFiles.length === 0 && (entry.status?.partial || hiddenPaths) ? null : visibleFiles.length === 0 ? (
               <PanelMessage icon={CircleCheck} message={t('workspace.review.empty')} />
             ) : (
               visibleFiles.map((file) => (
                 <ReviewFileSection
                   key={`${reviewScope}:${file.path}`}
                   file={file}
+                  phone={phone}
                   diffMode={diffMode}
                   wrapLines={wrapLines}
-                  open={openByScope[reviewScope]?.[file.path] ?? !entry.viewedPaths.includes(file.path)}
-                  onToggleOpen={() => setFileOpen(file.path, !(openByScope[reviewScope]?.[file.path] ?? !entry.viewedPaths.includes(file.path)))}
-                  onOpenFile={line => workspaceOpen.file(sessionId, file.path, { line, preview: false })}
+                  open={phone ? phonePath === file.path : openByScope[reviewScope]?.[file.path] ?? !entry.viewedPaths.includes(file.path)}
+                  onToggleOpen={() => {
+                    if (phone) setPhonePath(current => current === file.path ? null : file.path)
+                    else setFileOpen(file.path, !(openByScope[reviewScope]?.[file.path] ?? !entry.viewedPaths.includes(file.path)))
+                  }}
+                  onOpenFile={line => {
+                    if (!phone) return workspaceOpen.file(sessionId, file.path, { line, preview: false })
+                    if (!active || !isPhoneCurrent?.()) return
+                    const target = phoneFileTarget(sessionId, file.path, undefined, { line })
+                    if (!target) return reportOpenFailure(file.path)
+                    target.openFromTree()
+                  }}
                   onAddComment={(selection, note) => useWorkspaceChatContextStore.getState().addReference(sessionId, {
                     kind: 'code-comment', path: file.path, name: file.path.split('/').pop() ?? file.path,
                     source, snapshot: entry.status?.snapshot, oldPath: file.oldPath,
@@ -711,14 +859,10 @@ export function WorkspaceReviewTab({
                   writable={writable && !file.sessionOnly && !entry.stale && !entry.loading}
                   source={source}
                   viewed={entry.viewedPaths.includes(file.path)}
-                  diff={entry.diffsByPath[file.path]?.diff}
                   snapshot={entry.status?.snapshot}
                   reveal={revealed?.path === file.path && reveal ? { note: revealed, request: reveal } : undefined}
                   drafts={drafts}
-                  diffUnavailable={entry.diffsByPath[file.path]?.state === 'missing' || entry.diffsByPath[file.path]?.state === 'error'}
-                  diffTruncated={entry.diffsByPath[file.path]?.truncated}
-                  diffPartial={entry.diffsByPath[file.path]?.partial}
-                  diffBytes={entry.diffsByPath[file.path]?.bytes}
+                  patch={entry.diffsByPath[file.path]}
                   diffLoading={entry.diffLoadingByPath[file.path] === true}
                   onReachedView={() => requestDiff(file)}
                   onStage={() => { void runWrite('stage', [file.path]) }}
@@ -728,14 +872,8 @@ export function WorkspaceReviewTab({
                     const result = await useWorkspaceReviewStore.getState()[source.kind === 'staged' ? 'unstageHunk' : 'stageHunk'](sessionId, source, patch)
                     if (result.state !== 'stale' && result.state !== 'refused' && result.error) setOperationError(result.error)
                   }}
-                  onToggleViewed={() => {
-                    // Let the viewed mark supply the default so a new snapshot
-                    // that invalidates that mark also reveals the changed diff.
-                    setFileOpen(file.path, undefined)
-                    const store = useWorkspaceReviewStore.getState()
-                    store.toggleViewed(sessionId, source, file.path)
-                    useWorkspaceStore.getState().setReviewViewedPaths(sessionId, tab.id, store.getEntry(sessionId, source).viewedPaths, store.getEntry(sessionId, source).viewedSnapshot ?? undefined)
-                  }}
+                  onCopyPath={phone && !phoneActionsDisabled ? copyPhonePath : undefined}
+                  onToggleViewed={phoneActionsDisabled ? undefined : () => toggleViewed(file.path)}
                 />
               ))
             )}
@@ -774,19 +912,10 @@ export function WorkspaceReviewTab({
           ) : null}
         </div>
 
-        <WorkspaceTreeSidebar open={treeOpen} onOpenChange={setTreeOpen}>
+        {!phone && <WorkspaceTreeSidebar open={treeOpen} onOpenChange={setTreeOpen}>
           <div className="flex min-h-0 flex-1 flex-col border-l border-[var(--color-border)]">
           <div className="shrink-0 px-2 pb-2 pt-2.5">
-            <SearchField
-              value={filter}
-              onChange={setFilter}
-              size="sm"
-              icon={<ListFilter size={14} strokeWidth={1.75} aria-hidden="true" />}
-              label={t('workspace.review.filterFiles')}
-              placeholder={t('workspace.review.filterFiles')}
-              clearLabel={t('workspace.clearFilter')}
-              data-testid="workspace-review-filter"
-            />
+            {fileFilter}
           </div>
           <div
             className="min-h-0 flex-1 overflow-auto px-2 pb-2"
@@ -856,10 +985,10 @@ export function WorkspaceReviewTab({
             })}
           </div>
           </div>
-        </WorkspaceTreeSidebar>
+        </WorkspaceTreeSidebar>}
       </div>
 
-      <ConfirmDialog
+      {!phone && <ConfirmDialog
         open={discard !== null}
         onClose={() => setPendingRevert(null)}
         onConfirm={async () => {
@@ -888,7 +1017,7 @@ export function WorkspaceReviewTab({
         confirmLabel={t('workspace.review.revert')}
         cancelLabel={t('common.cancel')}
         confirmVariant="danger"
-      />
+      />}
     </div>
   )
 }
@@ -1033,24 +1162,22 @@ function ReviewNoteRow({ note, snapshotLabel, onLocate, onFinish }: {
 
 function ReviewFileSection({
   file,
+  phone,
   registerSection,
   untracked,
   writable,
   source,
   viewed,
-  diff,
   snapshot,
   reveal,
   drafts,
-  diffTruncated,
-  diffPartial,
-  diffUnavailable,
-  diffBytes,
+  patch,
   diffLoading,
   onReachedView,
   onStage,
   onUnstage,
   onRevert,
+  onCopyPath,
   onToggleViewed,
   onHunk,
   diffMode,
@@ -1061,26 +1188,23 @@ function ReviewFileSection({
   onAddComment,
 }: {
   file: ReviewFile
+  phone: boolean
   registerSection: (node: HTMLElement | null) => void
   untracked: boolean
   writable: boolean
   source: WorkspaceReviewSource
   viewed: boolean
-  diff?: string
   snapshot?: string
   reveal?: { note: WorkspaceReviewNote; request: { id: string; version: number } }
   drafts: Map<string, WorkspaceDiffDraft>
-  /** The file was past the diff cap; `diff` is a header with no hunk. */
-  diffTruncated?: boolean
-  diffPartial?: boolean
-  diffUnavailable?: boolean
-  diffBytes?: number
+  patch?: WorkspaceReviewDiff
   diffLoading: boolean
   onReachedView: () => void
   onStage: () => void
   onUnstage: () => void
   onRevert?: () => void
-  onToggleViewed: () => void
+  onCopyPath?: (path: string) => void
+  onToggleViewed?: () => void
   onHunk: (patch: string) => Promise<void>
   diffMode: WorkspaceDiffMode
   wrapLines: boolean
@@ -1090,8 +1214,15 @@ function ReviewFileSection({
   onAddComment: (selection: WorkspaceDiffCommentSelection, note: string) => void
 }) {
   const t = useTranslation()
+  const diff = patch?.diff
+  const diffUnavailable = patch && (phone ? patch.state !== 'ok' : patch.state === 'missing' || patch.state === 'error')
+  const diffTruncated = patch?.truncated || (phone && file.statsTruncated)
+  const diffPartial = patch?.partial
   const unstage = isIndexOnlyReviewFile(source, file)
-  const hunks = useMemo(() => diff && !file.oldPath && !file.binary && !file.conflicted && !diffPartial && !diffTruncated && (source.kind === 'staged' || source.kind === 'unstaged') ? splitReviewHunks(diff) : [], [diff, diffPartial, diffTruncated, file.oldPath, file.binary, file.conflicted, source.kind])
+  const hunks = useMemo(() => {
+    if (!writable || !diff || file.oldPath || file.binary || file.conflicted || diffPartial || diffTruncated) return []
+    return source.kind === 'staged' || source.kind === 'unstaged' ? splitReviewHunks(diff) : []
+  }, [writable, diff, diffPartial, diffTruncated, file.oldPath, file.binary, file.conflicted, source.kind])
   const [hunkPending, setHunkPending] = useState(false)
   const display = file.oldPath ? `${file.oldPath} → ${file.path}` : file.path
   const { head, tail } = splitForStartTruncation(display)
@@ -1139,6 +1270,42 @@ function ReviewFileSection({
     return () => observer.disconnect()
   }, [onReachedView, open])
 
+  const status = changeLetter(file, untracked)
+  const viewedButton = (
+    <IconButton
+      icon={<Eye size={phone ? 16 : 14} strokeWidth={1.75} />}
+      label={t(viewed ? 'workspace.review.viewed' : 'workspace.review.markViewed')}
+      size={phone ? '2xl' : 'xs'}
+      tone="muted"
+      pressed={viewed}
+      disabled={!onToggleViewed}
+      onClick={onToggleViewed}
+    />
+  )
+  const stats = (
+    <>
+      {phone && <span className={cx('font-mono text-xs', status.tone)}>{status.letter}</span>}
+      {file.sessionOnly ? (
+        <Badge tone="neutral" size="sm">{t('workspace.review.git.ignored')}</Badge>
+      ) : untracked ? (
+        <Badge tone="success" size="sm" className="shrink-0">{t('workspace.review.untracked')}</Badge>
+      ) : file.status === 'added' ? (
+        <Badge tone="success" size="sm" className="shrink-0">{t('workspace.review.newFile')}</Badge>
+      ) : null}
+      {file.statsTruncated ? (
+        <span className="shrink-0 text-[11px] text-[var(--color-text-tertiary)]">
+          {t('workspace.review.statsTruncated')}
+        </span>
+      ) : (
+        <span className="shrink-0 font-mono text-[12px] tabular-nums">
+          <span className="text-[var(--color-diff-added-text)]">+{file.additions}</span>
+          {' '}
+          <span className="text-[var(--color-diff-removed-text)]">-{file.deletions}</span>
+        </span>
+      )}
+    </>
+  )
+
   return (
     <section
       ref={(node) => {
@@ -1150,7 +1317,36 @@ function ReviewFileSection({
       // corners without becoming the scroll box its sticky header pins against.
       className="shrink-0 overflow-clip rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-surface)]"
     >
-      <header className={`sticky top-0 z-[var(--z-sticky)] flex h-9 items-center gap-2 bg-[var(--color-surface-container)] pl-1.5 pr-1.5 ${open ? 'border-b border-[var(--color-border)]' : ''}`}>
+      <header className={cx('sticky top-0 z-[var(--z-sticky)] flex items-center bg-[var(--color-surface-container)]',
+        phone ? 'flex-wrap' : 'h-9 gap-2 pl-1.5 pr-1.5', open && 'border-b border-[var(--color-border)]')}>
+        {phone ? (
+          <>
+            <Button
+              variant="ghost" size="base" className="min-h-11 min-w-0 grow basis-44" style={{ height: 'auto' }}
+              aria-label={t('workspace.diffGridLabel', { path: file.path })}
+              aria-expanded={open}
+              aria-controls={open ? contentId : undefined}
+              onClick={onToggleOpen}
+              icon={open ? <ChevronDown size={16} strokeWidth={1.75} /> : <ChevronRight size={16} strokeWidth={1.75} />}
+            >
+              <span className="min-w-0 flex-1 text-left leading-4">
+                <span className="block truncate font-mono" dir="rtl"><bdi dir="ltr">{file.path}</bdi></span>
+                <span className="flex flex-wrap items-center gap-x-2">{stats}</span>
+              </span>
+            </Button>
+            <span className="ml-auto flex shrink-0 items-center">
+              <IconButton size="2xl" icon={<Copy size={16} strokeWidth={1.75} />}
+                label={t('openWith.copyPath')} disabled={!onCopyPath} onClick={() => onCopyPath?.(file.path)} />
+              {file.status !== 'deleted' && (
+                <IconButton size="2xl" icon={<ExternalLink size={16} strokeWidth={1.75} />}
+                  label={t('chat.workspaceChangesFallbackOpenFile', { path: file.path })}
+                  onClick={() => onOpenFile(firstChangeLine)} />
+              )}
+              {viewedButton}
+            </span>
+          </>
+        ) : (
+        <>
         <IconButton
           icon={open ? <ChevronDown size={14} strokeWidth={1.75} /> : <ChevronRight size={14} strokeWidth={1.75} />}
           label={t(open ? 'workspace.review.collapseFile' : 'workspace.review.expandFile')}
@@ -1195,24 +1391,7 @@ function ReviewFileSection({
             <span dir="ltr">{head ? `/${tail}` : tail}</span>
           </span>
         </span>
-        {file.sessionOnly ? (
-          <Badge tone="neutral" size="sm">{t('workspace.review.git.ignored')}</Badge>
-        ) : untracked ? (
-          <Badge tone="success" size="sm" className="shrink-0">{t('workspace.review.untracked')}</Badge>
-        ) : file.status === 'added' ? (
-          <Badge tone="success" size="sm" className="shrink-0">{t('workspace.review.newFile')}</Badge>
-        ) : null}
-        {file.statsTruncated ? (
-          <span className="shrink-0 text-[11px] text-[var(--color-text-tertiary)]">
-            {t('workspace.review.statsTruncated')}
-          </span>
-        ) : (
-          <span className="shrink-0 font-mono text-[12px] tabular-nums">
-            <span className="text-[var(--color-diff-added-text)]">+{file.additions}</span>
-            {' '}
-            <span className="text-[var(--color-diff-removed-text)]">-{file.deletions}</span>
-          </span>
-        )}
+        {stats}
         {/* The actions never shrink: the path gives up its head first. */}
         <span className="ml-auto flex shrink-0 items-center">
           <CopyButton
@@ -1231,14 +1410,7 @@ function ReviewFileSection({
             disabled={file.status === 'deleted'}
             onClick={() => onOpenFile(firstChangeLine)}
           />
-          <IconButton
-            icon={<Eye size={14} strokeWidth={1.75} />}
-            label={t(viewed ? 'workspace.review.viewed' : 'workspace.review.markViewed')}
-            size="xs"
-            tone="muted"
-            pressed={viewed}
-            onClick={onToggleViewed}
-          />
+          {viewedButton}
           {writable ? (
             <>
               {!unstage ? <IconButton
@@ -1260,8 +1432,13 @@ function ReviewFileSection({
             </>
           ) : null}
         </span>
+        </>
+        )}
       </header>
 
+      {phone && open && (
+        <p className="break-all px-3 py-1.5 font-mono text-xs text-[var(--color-text-secondary)]">{display}</p>
+      )}
       {open && diffPartial && !diffTruncated && (
         <p role="status" className="bg-[var(--color-warning-container)] px-3 py-1.5 text-[12px] text-[var(--color-on-warning-container)]">
           {t('workspace.review.git.partial')}
@@ -1269,27 +1446,32 @@ function ReviewFileSection({
       )}
       {open ? <div id={contentId}>{file.conflicted ? (
         <p className="px-3 py-2.5 text-[12px] text-[var(--color-text-tertiary)]">
-          {t('workspace.review.conflicted')}
+          {t(phone ? 'workspace.review.git.conflicts' : 'workspace.review.conflicted')}
         </p>
-      ) : file.binary ? (
+      ) : file.binary || (phone && patch?.binary) ? (
         <p className="px-3 py-2.5 text-[12px] text-[var(--color-text-tertiary)]">
           {t('workspace.review.binary')}
         </p>
       ) : diffTruncated ? (
         <p className="px-3 py-2.5 text-[12px] text-[var(--color-text-tertiary)]">
-          {diffBytes === undefined ? t('workspace.review.git.partial') : t('workspace.review.diffTruncated', { size: formatBytes(diffBytes) })}
+          {patch?.bytes === undefined ? t('workspace.review.git.partial') : t('workspace.review.diffTruncated', { size: formatBytes(patch.bytes) })}
         </p>
       ) : diffUnavailable ? (
-        <p role="alert" className="px-3 py-2.5 text-[12px] text-[var(--color-text-tertiary)]">{t('workspace.review.historyUnavailable')}</p>
+        <p role="alert" className="px-3 py-2.5 text-[12px] text-[var(--color-text-tertiary)]">
+          {t(source.kind === 'turn' ? 'workspace.review.historyUnavailable' : 'workspace.review.refUnavailable')}
+        </p>
       ) : diffLoading ? (
         <div className="flex items-center justify-center py-4">
           <Spinner size={14} label={t('common.loading')} />
         </div>
+      ) : phone && patch && !diff?.trim() ? (
+        <PanelMessage compact message={t('workspace.review.empty')} />
       ) : diff ? (
         <WorkspaceDiffSurface
           mode={diffMode}
           lineLimit={row ? Math.max(WORKSPACE_PREVIEW_LINE_LIMIT, (rowIndex + 1) * (diffMode === 'split' ? 2 : 1)) : undefined}
           wrapLines={wrapLines}
+          readOnly={phone}
           compactHunks
           hunkAction={writable && hunks.length > 0 ? {
             label: t(source.kind === 'staged' ? 'workspace.review.unstageHunk' : 'workspace.review.stageHunk'),
@@ -1301,15 +1483,15 @@ function ReviewFileSection({
               void onHunk(hunk.patch).finally(() => setHunkPending(false))
             },
           } : undefined}
-          onAddComment={onAddComment}
+          onAddComment={phone ? undefined : onAddComment}
           value={diff}
           snapshot={snapshot}
-          drafts={drafts}
+          drafts={phone ? undefined : drafts}
           path={file.path}
           hideSingleFileHeader
           // Sideways only: the gutter buttons' enlarged hit areas poke a few px
           // below the last row and must not grow a vertical scrollbar.
-          className="overflow-x-auto overflow-y-hidden bg-[var(--color-surface)]"
+          className={cx('overflow-x-auto overflow-y-hidden bg-[var(--color-surface)]', phone && '[&_button]:min-h-11')}
         />
       ) : null}</div> : null}
     </section>

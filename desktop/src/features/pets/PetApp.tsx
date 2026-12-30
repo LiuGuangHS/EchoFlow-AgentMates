@@ -8,6 +8,8 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from 'react'
 import { TriangleAlert } from 'lucide-react'
+import { ApiError } from '@/api/client'
+import { connectionSignal, subscribeConnection } from '@/api/connectionLifetime'
 import {
   desktopUiPreferencesApi,
   type DesktopPetPreferences,
@@ -17,7 +19,7 @@ import { useTranslation } from '../../i18n'
 import { getDesktopHost } from '../../lib/desktopHost'
 import type { DesktopPetPanelPlacement } from '../../lib/desktopHost/types'
 import { initializeDesktopServerUrl } from '../../lib/desktopRuntime'
-import { useChatStore } from '../../stores/chatStore'
+import { useChatStore, type PerSessionState } from '../../stores/chatStore'
 import { useSessionStore } from '../../stores/sessionStore'
 import { BUILTIN_PETS, findBuiltinPet } from './builtinPets'
 import {
@@ -31,6 +33,7 @@ import { PetRenderer } from './PetRenderer'
 import {
   buildPetSessionActivities,
   petStatusAnimation,
+  type PetSessionActivity,
 } from './petSessionModel'
 import type { CustomPet, PetDescriptor } from './types'
 
@@ -57,6 +60,29 @@ type PetDragGesture = {
   startPromise: Promise<void> | null
 }
 
+type SessionObservation = {
+  status: PetSessionRuntimeStatus | null
+  resolvedChat?: PerSessionState
+}
+
+type ApprovalNavigation = {
+  id: string
+  controller: AbortController
+  newerWaiting: boolean
+}
+
+async function readSessionStatus(id: string, signal: AbortSignal) {
+  const owner = connectionSignal()
+  try {
+    const result = await sessionsApi.getChatStatus(id, signal)
+    if (!owner.aborted) return result.activityState
+  } catch (error) {
+    // A missing or inaccessible session must disappear. Transient failures
+    // leave the last observation intact and cannot authorize navigation.
+    if (!owner.aborted && error instanceof ApiError && [401, 403, 404].includes(error.status)) return null
+  }
+}
+
 function toCustomPets(result: Awaited<ReturnType<ReturnType<typeof getDesktopHost>['pets']['list']>>): CustomPet[] {
   return result.pets.map((pet) => ({ source: 'custom' as const, ...pet }))
 }
@@ -67,7 +93,9 @@ export function PetApp() {
   const chats = useChatStore((state) => state.sessions)
   const [preferences, setPreferences] = useState<DesktopPetPreferences | null>(null)
   const [customPets, setCustomPets] = useState<CustomPet[]>([])
-  const [observedStatuses, setObservedStatuses] = useState<Record<string, PetSessionRuntimeStatus>>({})
+  const [observations, setObservations] = useState<Record<string, SessionObservation>>({})
+  const statusPolls = useRef(new Map<string, AbortController>())
+  const approvalNavigation = useRef<ApprovalNavigation | null>(null)
   const [startupError, setStartupError] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
   const [permissionPanelOpen, setPermissionPanelOpen] = useState(false)
@@ -241,61 +269,100 @@ export function PetApp() {
       .sort((left, right) => Date.parse(right.modifiedAt) - Date.parse(left.modifiedAt)),
     [sessions],
   )
-  const observedSessionKey = observedSessions.map((session) => session.id).join('\u0000')
+
+  const cancelNavigation = useCallback(() => {
+    approvalNavigation.current?.controller.abort()
+    approvalNavigation.current = null
+  }, [])
+
+  const recordStatus = useCallback((
+    id: string,
+    status: PetSessionRuntimeStatus | null,
+    chat: PerSessionState | undefined,
+    rechecked = false,
+  ) => {
+    setObservations(current => {
+      const previous = current[id]
+      // A later local approval must remain visible even if a previous one
+      // on the same session was already resolved by the server.
+      const resolved = rechecked || status === null || previous?.status === 'waiting' || previous?.resolvedChat === chat
+      const resolvedChat = resolved && status !== 'waiting' && chat?.chatState === 'permission_pending'
+        ? chat
+        : undefined
+      if (!previous && status === 'idle' && !resolvedChat) return current
+      if (previous?.status === status && previous.resolvedChat === resolvedChat) return current
+      return { ...current, [id]: { status, resolvedChat } }
+    })
+  }, [])
 
   useEffect(() => {
-    if (!observedSessionKey) {
-      setObservedStatuses({})
-      return
-    }
+    const polls = statusPolls.current
+    const ids = new Set(observedSessions.map(session => session.id))
+    setObservations(current => Object.fromEntries(Object.entries(current).filter(([id]) => ids.has(id))))
+    if (!ids.size) return
 
-    let cancelled = false
-    let inFlight = false
-    const controller = new AbortController()
-    const refresh = async () => {
-      if (inFlight) return
-      inFlight = true
-      try {
-        const results = await Promise.all(observedSessions.map(async (session) => {
-          try {
-            const result = await sessionsApi.getChatStatus(session.id, controller.signal)
-            return [session.id, result.activityState] as const
-          } catch {
-            return [session.id, null] as const
+    const refresh = () => {
+      for (const id of ids) {
+        if (polls.has(id)) continue
+        const controller = new AbortController()
+        const chat = useChatStore.getState().sessions[id]
+        polls.set(id, controller)
+        void readSessionStatus(id, controller.signal).then(status => {
+          if (controller.signal.aborted) return
+          polls.delete(id)
+          if (status === undefined) return
+          const pending = approvalNavigation.current
+          const rechecked = pending?.id === id
+          if (rechecked) {
+            if (status === 'waiting') pending.newerWaiting = true
+            else cancelNavigation()
           }
-        }))
-        if (cancelled) return
-        setObservedStatuses((current) => Object.fromEntries(results.map(([sessionId, status]) => [
-          sessionId,
-          status ?? current[sessionId] ?? 'idle',
-        ])))
-      } finally {
-        inFlight = false
+          recordStatus(id, status, chat, rechecked)
+        })
       }
     }
-    void refresh()
-    const timer = setInterval(() => void refresh(), STATUS_REFRESH_INTERVAL_MS)
-    return () => {
-      cancelled = true
-      controller.abort()
-      clearInterval(timer)
+    const stopPolls = () => {
+      for (const controller of polls.values()) controller.abort()
+      polls.clear()
     }
-  }, [observedSessionKey, observedSessions])
+    const unsubscribe = subscribeConnection(() => {
+      cancelNavigation()
+      stopPolls()
+      setObservations({})
+    })
+    refresh()
+    const timer = setInterval(refresh, STATUS_REFRESH_INTERVAL_MS)
+    return () => {
+      unsubscribe()
+      clearInterval(timer)
+      stopPolls()
+    }
+  }, [cancelNavigation, observedSessions, recordStatus])
 
-  const activities = useMemo(() => buildPetSessionActivities({
-    sessions: observedSessions.slice(0, TASK_SESSION_LIMIT),
-    chats,
-    observedStatuses,
-    limit: TASK_SESSION_LIMIT,
-  }).filter((activity) => activity.status !== 'idle'), [chats, observedSessions, observedStatuses])
-
-  // Older approvals must not be hidden by the recent-task display limit.
-  const permissionActivities = useMemo(() => buildPetSessionActivities({
-    sessions: observedSessions,
-    chats,
-    observedStatuses,
-    limit: observedSessions.length,
-  }).filter((activity) => activity.status === 'waiting'), [chats, observedSessions, observedStatuses])
+  const { activities, permissionActivities } = useMemo(() => {
+    const visible = observedSessions.filter(({ id }) => observations[id]?.status !== null)
+    const observedStatuses: Record<string, PetSessionRuntimeStatus | undefined> = {}
+    const visibleChats: Record<string, PerSessionState | undefined> = {}
+    for (const { id } of visible) {
+      const observation = observations[id]
+      observedStatuses[id] = observation?.status ?? undefined
+      if (chats[id] !== observation?.resolvedChat) visibleChats[id] = chats[id]
+    }
+    const inputs = { chats: visibleChats, observedStatuses }
+    return {
+      activities: buildPetSessionActivities({
+        ...inputs,
+        sessions: visible.slice(0, TASK_SESSION_LIMIT),
+        limit: TASK_SESSION_LIMIT,
+      }).filter(activity => activity.status !== 'idle'),
+      // Older approvals must not be hidden by the recent-task display limit.
+      permissionActivities: buildPetSessionActivities({
+        ...inputs,
+        sessions: visible,
+        limit: visible.length,
+      }).filter(activity => activity.status === 'waiting'),
+    }
+  }, [chats, observations, observedSessions])
 
   useEffect(() => {
     if (permissionActivities.length === 0) setPermissionPanelOpen(false)
@@ -317,6 +384,7 @@ export function PetApp() {
   }, [])
 
   const closePet = useCallback(async () => {
+    cancelNavigation()
     const persisted = await persistPreferences({ enabled: false })
     if (!persisted) {
       setActionError(t('pet.window.saveError'))
@@ -329,7 +397,7 @@ export function PetApp() {
       await persistPreferences({ enabled: true })
       setActionError(t('pet.window.closeError'))
     }
-  }, [persistPreferences, t])
+  }, [cancelNavigation, persistPreferences, t])
 
   const primaryActivity = permissionActivities[0] ?? activities[0]
   const baseAnimation = primaryActivity ? petStatusAnimation(primaryActivity.status) : 'idle'
@@ -345,6 +413,38 @@ export function PetApp() {
   )
   const showActivityCard = showPermissionCard || showTaskCard
   const expanded = showActivityCard
+  const panelActivities = showPermissionCard ? permissionActivities : activities
+
+  useLayoutEffect(() => cancelNavigation, [cancelNavigation, showActivityCard, showPermissionCard])
+  useLayoutEffect(() => {
+    const pending = approvalNavigation.current
+    if (pending && !panelActivities.some(item => item.session.id === pending.id && item.status === 'waiting')) {
+      cancelNavigation()
+    }
+  }, [cancelNavigation, panelActivities])
+
+  async function openActivity({ session: { id }, status }: PetSessionActivity) {
+    if (status === 'waiting' && approvalNavigation.current?.id === id) return
+    cancelNavigation()
+    if (status !== 'waiting') {
+      await getDesktopHost().pets.focusSession(id).catch(() => undefined)
+      return
+    }
+
+    // A poll begun before the click cannot confirm that the approval still exists.
+    statusPolls.current.get(id)?.abort()
+    statusPolls.current.delete(id)
+    const navigation: ApprovalNavigation = { id, controller: new AbortController(), newerWaiting: false }
+    approvalNavigation.current = navigation
+    try {
+      const next = await readSessionStatus(id, navigation.controller.signal)
+      if (navigation.controller.signal.aborted || next === undefined) return
+      if (!navigation.newerWaiting) recordStatus(id, next, chats[id], true)
+      if (next === 'waiting') await getDesktopHost().pets.focusSession(id).catch(() => undefined)
+    } finally {
+      if (approvalNavigation.current === navigation) approvalNavigation.current = null
+    }
+  }
 
   // Ignoring an unchanged placement matters: the host answers every region
   // report and every drag tick, and a fresh object each time would re-render the
@@ -561,6 +661,7 @@ export function PetApp() {
                 }
                 return
               }
+              cancelNavigation()
               void getDesktopHost().pets.focusMainWindow().catch(() => undefined)
               playTransient('waving')
             }}
@@ -679,11 +780,12 @@ export function PetApp() {
 
         {showActivityCard && (
           <PetActivityPanel
-            activities={showPermissionCard ? permissionActivities : activities}
+            activities={panelActivities}
             permissions={showPermissionCard}
             error={actionError}
             cardRef={activityCardRef}
             toggleRef={panelToggleRef}
+            onOpen={openActivity}
             onMouseEnter={() => void getDesktopHost().pets.setIgnoreMouseEvents(false)}
             onMouseLeave={(event) => releasePointerPassthrough(event.relatedTarget)}
             onCollapse={() => {

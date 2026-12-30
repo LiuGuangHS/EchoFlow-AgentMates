@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { endConnection } from '@/api/connectionLifetime'
 import type { VoiceCatalog, VoicePreparationState, VoiceProviderStatus } from '@/api/voice'
 
 vi.mock('@/api/voice', () => ({
@@ -64,11 +65,105 @@ beforeEach(() => {
 })
 
 afterEach(async () => {
-  // Poll timers live at module scope; cancelling is the public way to stop them.
+  // Stop any outstanding download poll before restoring the real clock.
   api.cancelPrepare.mockResolvedValue(provider({ phase: 'unprepared' }))
   await useVoiceInputStore.getState().cancelPrepare(ID)
   vi.unstubAllEnvs()
   vi.useRealTimers()
+})
+
+describe('voiceInputStore connection changes', () => {
+  it('clears cached models, errors and scheduled polling when the host is retired', async () => {
+    api.catalog.mockResolvedValueOnce(catalog({ phase: 'downloading' }))
+    await useVoiceInputStore.getState().loadCatalog()
+    useVoiceInputStore.setState({ error: 'previous host' })
+    endConnection()
+    expect(useVoiceInputStore.getState()).toMatchObject({ catalog: null, loading: false, error: null })
+    await vi.advanceTimersByTimeAsync(1500)
+    expect(api.providerStatus).not.toHaveBeenCalled()
+  })
+
+  it.each(['success', 'failure'])('isolates a late catalog %s, queued refresh and loading flag', async outcome => {
+    const old = deferred<VoiceCatalog>()
+    const next = deferred<VoiceCatalog>()
+    api.catalog.mockReturnValueOnce(old.promise).mockReturnValueOnce(next.promise)
+    const first = useVoiceInputStore.getState().loadCatalog()
+    const refresh = useVoiceInputStore.getState().loadCatalog({ force: true })
+    endConnection()
+    const current = useVoiceInputStore.getState().loadCatalog()
+    const independent = api.catalog.mock.calls.length
+    if (outcome === 'failure') old.reject(new DOMException('old host', 'AbortError'))
+    else old.resolve(catalog({ phase: 'downloading' }))
+    await flush()
+    const joined = useVoiceInputStore.getState().loadCatalog()
+    const duringLoad = useVoiceInputStore.getState()
+    next.resolve(catalog({ phase: 'ready' }))
+    await Promise.all([first, refresh, current, joined])
+    expect(independent).toBe(2)
+    expect(api.catalog).toHaveBeenCalledTimes(2)
+    expect(duringLoad).toMatchObject({ catalog: null, loading: true, error: null })
+    expect(phase()).toBe('ready')
+    expect(useVoiceInputStore.getState().loading).toBe(false)
+    await vi.advanceTimersByTimeAsync(1500)
+    expect(api.providerStatus).not.toHaveBeenCalled()
+  })
+
+  it.each(['success', 'failure'])('drops a late poll %s even if the new host reuses the provider ID', async outcome => {
+    const status = deferred<VoiceProviderStatus>()
+    api.catalog.mockResolvedValueOnce(catalog({ phase: 'downloading' })).mockResolvedValueOnce(catalog({ phase: 'ready' }))
+    api.providerStatus.mockReturnValueOnce(status.promise)
+    await useVoiceInputStore.getState().loadCatalog()
+    await vi.advanceTimersByTimeAsync(500)
+    endConnection()
+    await useVoiceInputStore.getState().loadCatalog({ force: true })
+    if (outcome === 'failure') status.reject(new DOMException('old host', 'AbortError'))
+    else status.resolve(provider({ phase: 'verifying' }))
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(api.providerStatus).toHaveBeenCalledTimes(1)
+    expect(phase()).toBe('ready')
+    expect(useVoiceInputStore.getState().error).toBeNull()
+  })
+
+  it.each(['prepare', 'cancelPrepare', 'removeAssets'] as const)('drops stale %s status and error replies', async action => {
+    for (const outcome of ['success', 'failure']) {
+      const status = deferred<VoiceProviderStatus>()
+      api[action].mockReturnValueOnce(status.promise)
+      const old = useVoiceInputStore.getState()[action](ID)
+      endConnection()
+      const current = catalog({ phase: 'ready' })
+      useVoiceInputStore.setState({ catalog: current, error: 'current host' })
+      if (outcome === 'failure') status.reject(new DOMException('old host', 'AbortError'))
+      else status.resolve(provider({ phase: 'downloading' }))
+      await old
+      expect(useVoiceInputStore.getState().catalog).toBe(current)
+      expect(useVoiceInputStore.getState().error).toBe('current host')
+      await vi.advanceTimersByTimeAsync(1500)
+      expect(api.providerStatus).not.toHaveBeenCalled()
+    }
+  })
+
+  it.each(['preferences', 'correction'])('discards the previous host’s %s without issuing another read', async stage => {
+    const previous = catalog({ phase: 'ready' })
+    const preferences = deferred<Pick<VoiceCatalog, 'preferences'>>()
+    const resolution = deferred<VoiceCatalog>()
+    api.updatePreferences.mockReturnValueOnce(preferences.promise)
+    api.catalog.mockReturnValueOnce(resolution.promise)
+    useVoiceInputStore.setState({ catalog: previous })
+    const write = useVoiceInputStore.getState().updatePreferences({ correctionEnabled: true })
+    const saved = { preferences: { ...previous.preferences, correctionEnabled: true } }
+    if (stage === 'correction') {
+      preferences.resolve(saved)
+      await flush()
+    }
+    endConnection()
+    const current = catalog({ phase: 'ready' })
+    useVoiceInputStore.setState({ catalog: current })
+    if (stage === 'preferences') preferences.resolve(saved)
+    resolution.resolve(previous)
+    await write
+    expect(api.catalog).toHaveBeenCalledTimes(stage === 'correction' ? 1 : 0)
+    expect(useVoiceInputStore.getState().catalog).toBe(current)
+  })
 })
 
 describe('voiceInputStore.loadCatalog', () => {

@@ -1,7 +1,6 @@
 import type { MouseEventHandler, Ref } from 'react'
 import { ChevronDown } from 'lucide-react'
 import { useTranslation } from '../../i18n'
-import { getDesktopHost } from '../../lib/desktopHost'
 import type { PetSessionActivity } from './petSessionModel'
 
 type PetActivityPanelProps = {
@@ -10,6 +9,7 @@ type PetActivityPanelProps = {
   error: string | null
   cardRef: Ref<HTMLElement>
   toggleRef: Ref<HTMLButtonElement>
+  onOpen: (activity: PetSessionActivity) => void
   onCollapse: () => void
   onMouseEnter: MouseEventHandler<HTMLElement>
   onMouseLeave: MouseEventHandler<HTMLElement>
@@ -21,6 +21,7 @@ export function PetActivityPanel({
   error,
   cardRef,
   toggleRef,
+  onOpen,
   onCollapse,
   onMouseEnter,
   onMouseLeave,
@@ -66,7 +67,9 @@ export function PetActivityPanel({
                 type="button"
                 className="pet-session-row"
                 aria-label={`${title}, ${status}`}
-                onClick={() => void getDesktopHost().pets.focusSession(activity.session.id)}
+                onClick={event => {
+                  if (!event.defaultPrevented) onOpen(activity)
+                }}
               >
                 <span className="pet-session-copy">
                   <span className="pet-session-title">{title}</span>

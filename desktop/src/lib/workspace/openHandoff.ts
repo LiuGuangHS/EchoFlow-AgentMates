@@ -9,12 +9,16 @@ import { useTrajectoryViewStore } from '@/stores/trajectoryViewStore'
 import { useWorkspaceContentStore } from '@/stores/workspaceContentStore'
 import { useWorkspaceReviewStore } from '@/stores/workspaceReviewStore'
 import { useWorkspaceStore } from '@/stores/workspaceStore'
-import { handoffRoute, isWorkspaceHandoff, type WorkspaceHandoff } from '../../../../src/shared/workspaceHandoff'
+import {
+  handoffFileVersion, handoffLineCount, handoffRoute, isWorkspaceHandoff, maxHandoffHistoryPages, type WorkspaceHandoff,
+} from '../../../../src/shared/workspaceHandoff'
 
 /** ActiveSession owns the socket and history. Publish the one-shot jump only after the row exists. */
 function revealMessage(sessionId: string, messageId: string, signal: AbortSignal, expiresAt: number) {
   return new Promise<boolean>(resolve => {
     const owner = connectionSignal()
+    const cursors = new Set<string>()
+    let sourceVersion: string | undefined
     let lifecycle: number | undefined
     let nonce: number | undefined
     let releaseNav: (() => void) | undefined
@@ -47,6 +51,7 @@ function revealMessage(sessionId: string, messageId: string, signal: AbortSignal
       if (currentHistoryLifecycle(sessionId) !== lifecycle) return cancel()
       if (nonce !== undefined) return
       if (chat.awaitingReconnectSync || chat.historyStatus === 'loading' || chat.historyPageLoading) return
+      if (sourceVersion !== undefined && chat.historyPage?.sourceVersion !== sourceVersion) return cancel()
       if (chat.messages.some(message => (message.type === 'user_text' || message.type === 'assistant_text') &&
           (message.transcriptMessageId ?? message.id) === messageId)) {
         // MessageList consumes this after layout. Keep cancellation live until that exact jump is gone.
@@ -61,7 +66,14 @@ function revealMessage(sessionId: string, messageId: string, signal: AbortSignal
         })
         return
       }
-      if (chat.historyStatus === 'error' || (chat.historyHydrated && chat.historyRecoveryStatus !== 'loading')) cancel()
+      if (chat.historyStatus === 'error') return cancel()
+      if (!chat.historyHydrated) return
+      const cursor = chat.historyPage?.nextCursor
+      if (!cursor || cursors.has(cursor) || cursors.size >= maxHandoffHistoryPages - 1) return cancel()
+      // loadOlderHistory owns the request and publishes historyPageLoading before the next check.
+      sourceVersion = chat.historyPage?.sourceVersion
+      cursors.add(cursor)
+      void useChatStore.getState().loadOlderHistory(sessionId).catch(cancel)
     }
     check()
   })
@@ -86,7 +98,12 @@ export async function openHandoff(item: WorkspaceHandoff, signal: AbortSignal) {
     await files.loadFile(sessionId, target.path, { force: true, signal })
     const file = files.getFile(sessionId, target.path)
     if (!current() || file?.state !== 'ok' || file.refreshError || file.watchPath !== target.path ||
-        typeof file.content !== 'string' || (file.previewType && file.previewType !== 'text')) return false
+        typeof file.content !== 'string' || (file.previewType && file.previewType !== 'text') ||
+        target.line > handoffLineCount(file.content)) return false
+    if (target.version !== undefined) {
+      const version = await handoffFileVersion(file.content, file.size, file.version)
+      if (target.version !== version || !current() || files.getFile(sessionId, target.path) !== file) return false
+    }
   }
   const source = { kind: 'uncommitted' } as const
   if (target.kind === 'review') {

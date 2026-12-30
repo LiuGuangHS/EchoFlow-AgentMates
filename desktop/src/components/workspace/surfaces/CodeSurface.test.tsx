@@ -171,6 +171,38 @@ describe('CodeSurface', () => {
     expect(last).toHaveFocus()
   })
 
+  it('keeps phone comments on expanded lines outside the scroller until submitted', () => {
+    const onAddLineComment = vi.fn()
+    render(
+      <CodeSurface
+        value={makeFile(previewLineLimit + 1)}
+        language="text"
+        onAddLineComment={onAddLineComment}
+        renderPhoneSelection={comment => (
+          <button onClick={() => comment?.(20, 21)}>Comment on selection</button>
+        )}
+      />,
+    )
+    expect(screen.queryByRole('button', { name: 'Comment line 1' })).toBeNull()
+    const expand = screen.getByRole('button', { name: 'Show all loaded lines' })
+    expect(expand).toHaveClass('min-h-11')
+    fireEvent.click(screen.getByRole('button', { name: 'Comment on selection' }))
+    expect(screen.queryByRole('textbox')).toBeNull()
+    fireEvent.click(expand)
+    expect(screen.getByTestId('workspace-code').querySelectorAll('[data-workspace-code-text]')).toHaveLength(21)
+    fireEvent.click(screen.getByRole('button', { name: 'Comment on selection' }))
+    const editor = screen.getByRole('textbox', { name: 'Review comment' })
+    expect(editor.closest('[data-workspace-scroll-surface]')).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Collapse preview' })).toBeNull()
+    expect(screen.getByRole('button', { name: 'Cancel' })).toHaveClass('min-h-11', 'min-w-11')
+    fireEvent.change(editor, { target: { value: 'last two lines' } })
+    const submit = screen.getByRole('button', { name: 'Add comment' })
+    expect(submit).toHaveClass('min-h-11', 'min-w-11')
+    fireEvent.click(submit)
+    expect(onAddLineComment).toHaveBeenCalledExactlyOnceWith(20, 21, 'last two lines', 'const line20 = 20\nconst line21 = 21')
+    expect(screen.getByRole('button', { name: 'Collapse preview' })).toHaveClass('min-h-11')
+  })
+
   it('leaves the expand control off a preview that fits', () => {
     renderSurface({ value: makeFile(previewLineLimit) })
 

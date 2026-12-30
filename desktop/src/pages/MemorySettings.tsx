@@ -6,6 +6,7 @@ import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
 import { EmptyState } from '@/components/ui/EmptyState'
 import { SearchField } from '@/components/ui/SearchField'
 import { SettingsPageHeader } from '@/components/settings/SettingsSection'
+import { getFileNameFromPath } from '@/lib/composerAttachments'
 import { MarkdownRenderer } from '../components/markdown/MarkdownRenderer'
 import type { MemoryFileSnapshot } from '../api/memory'
 import { useTranslation } from '../i18n'
@@ -107,6 +108,7 @@ export function MemorySettings() {
   const selectedFilePath = selectedFile?.path ?? null
 
   useEffect(() => {
+    setPendingDiscard(null)
     void fetchProjects(activeCwd, { followCurrent: !!workspace })
   }, [activeCwd, fetchProjects, workspace])
 
@@ -172,7 +174,7 @@ export function MemorySettings() {
     if (selectedAutomatically) {
       // The list effect follows the validated project. Only reread the body
       // if the same file and draft still own the refresh after the lookup.
-      await lookup
+      if (!(await lookup)) return
       const current = useMemoryStore.getState()
       if (!current.selectedAutomatically || !canReloadMemoryProject(current, selectedProjectId) || current.isLoadingFile ||
           current.selectedFile !== selectedFile || current.draftContent !== draftContent) return
@@ -271,6 +273,17 @@ export function MemorySettings() {
   }
 
   const touchButton = touch ? 'min-h-11 min-w-11' : undefined
+  const memoryDirectory = selectedProject?.memoryDir && (
+    <code
+      title={selectedProject.memoryDir}
+      className={cx(
+        'block min-w-0 font-mono text-[11px]',
+        touch ? 'select-text whitespace-pre-wrap [overflow-wrap:anywhere]' : 'truncate',
+      )}
+    >
+      {selectedProject.memoryDir}
+    </code>
+  )
   const fileActions = selectedFile && (isEditing ? (
     <div className="ml-auto flex max-w-full flex-wrap items-center justify-end gap-1">
       <Button
@@ -375,7 +388,7 @@ export function MemorySettings() {
           aria-label={t('settings.memory.resourceManager')}
           className={cx(
             'flex min-h-0 min-w-0 flex-col border-b border-[var(--color-border)] bg-[var(--color-surface-sidebar)]',
-            touch ? 'h-[clamp(12rem,38dvh,18rem)]' : '@[600px]:border-b-0 @[600px]:border-r',
+            touch ? 'max-h-[clamp(12rem,38dvh,18rem)]' : '@[600px]:border-b-0 @[600px]:border-r',
           )}
         >
           <div className={cx('flex shrink-0 items-center justify-between gap-2 px-3', touch ? 'h-10' : 'h-9')}>
@@ -398,7 +411,7 @@ export function MemorySettings() {
               containerClassName={touch ? '[&_button]:min-h-11 [&_button]:min-w-11 [&_input]:pr-14' : undefined}
             />
           </div>
-          <div className="min-h-0 min-w-0 flex-1 overflow-y-auto px-2 pb-2">
+          <div className={cx('min-h-0 min-w-0 overflow-y-auto px-2 pb-2', touch ? 'flex-auto' : 'flex-1')}>
             {projects.length === 0 && !isLoadingProjects ? (
               <EmptyState icon={<FolderGit2 size={18} strokeWidth={1.75} />} description={t('settings.memory.emptyProjects')} variant="plain" size="sm" />
             ) : filteredProjects.length === 0 ? (
@@ -443,7 +456,7 @@ export function MemorySettings() {
                 className={cx('text-sm font-semibold text-[var(--color-text-primary)]', touch ? '[overflow-wrap:anywhere]' : 'truncate')}
                 title={touch ? undefined : selectedFile?.path}
               >
-                {selectedFile?.path ? fileNameFromPath(selectedFile.path) : t('settings.memory.noFileSelected')}
+                {selectedFile?.path ? getFileNameFromPath(selectedFile.path) : t('settings.memory.noFileSelected')}
               </h3>
               <span role="status" className="shrink-0 empty:hidden">
                 {isSaving && !touch ? (
@@ -458,14 +471,14 @@ export function MemorySettings() {
               'flex w-full min-w-0 text-[var(--color-text-tertiary)]',
               touch ? 'flex-col gap-1' : 'items-center justify-between gap-3',
             )}>
-              {selectedProject?.memoryDir ? (
-                <p className={cx(
-                  'min-w-0 font-mono text-[11px]',
-                  touch ? '[overflow-wrap:anywhere]' : 'truncate',
-                )} title={selectedProject.memoryDir}>
-                  {selectedProject.memoryDir}
-                </p>
-              ) : (
+              {touch && selectedProject?.memoryDir ? (
+                <details key={selectedProject.memoryDir} className="min-w-0 text-[13px] text-[var(--color-text-secondary)]">
+                  <summary className="min-h-11 cursor-pointer truncate py-3 leading-5 focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]">
+                    {getFileNameFromPath(selectedProject.label)}
+                  </summary>
+                  {memoryDirectory}
+                </details>
+              ) : memoryDirectory || (
                 <p className="truncate text-xs">{t('settings.memory.selectProject')}</p>
               )}
               {selectedFile && (
@@ -965,11 +978,6 @@ function sortMemoryTree(nodes: MemoryTreeNode[]): void {
   for (const node of nodes) {
     if (node.kind === 'folder') sortMemoryTree(node.children)
   }
-}
-
-function fileNameFromPath(path: string): string {
-  const parts = path.split('/').filter(Boolean)
-  return parts[parts.length - 1] ?? path
 }
 
 function formatDate(value: string): string {

@@ -2,7 +2,7 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import '@testing-library/jest-dom'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { useSettingsStore } from '@/stores/settingsStore'
-import { PhoneProjectPicker } from './PhoneProjectPicker'
+import { PhoneProjectPicker, phoneProjectWorkDir } from './PhoneProjectPicker'
 
 const root = '/private/project'
 
@@ -48,4 +48,36 @@ it('discards a cancelled edit, restores focus and respects the launch lock', () 
   fireEvent.click(screen.getByRole('button', { name: 'Close' }))
   view.rerender(<PhoneProjectPicker {...props} disabled />)
   expect(trigger).toBeDisabled()
+})
+
+it('discards paths outside the current root before showing or submitting a project name', () => {
+  const onSelect = vi.fn()
+  const outside = root + '-other/Private'
+  expect(phoneProjectWorkDir(root, outside)).toBe(root)
+  expect(phoneProjectWorkDir(root, root + '/nested/path')).toBe(root)
+  expect(phoneProjectWorkDir(root, root + '/Notes')).toBe(root + '/Notes')
+  render(<PhoneProjectPicker root={root} workDir={outside} disabled={false} onSelect={onSelect} />)
+  fireEvent.click(screen.getByRole('button', { name: 'Default project' }))
+  expect(screen.getByLabelText('Project name')).toHaveValue('')
+  expect(document.body).not.toHaveTextContent('Private')
+  fireEvent.click(screen.getByRole('button', { name: 'Select' }))
+  expect(onSelect).toHaveBeenCalledExactlyOnceWith(root)
+})
+
+it('drops an in-progress name when the phone project root or launch lock changes', () => {
+  const onSelect = vi.fn()
+  const picker = (path: string, disabled = false) => (
+    <PhoneProjectPicker root={path} workDir={path} disabled={disabled} onSelect={onSelect} />
+  )
+  const view = render(picker(root))
+  fireEvent.click(screen.getByRole('button', { name: 'Default project' }))
+  fireEvent.change(screen.getByLabelText('Project name'), { target: { value: 'First phone' } })
+  view.rerender(picker('/other'))
+  expect(screen.queryByRole('dialog')).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: 'Default project' }))
+  expect(screen.getByLabelText('Project name')).toHaveValue('')
+  view.rerender(picker('/other', true))
+  expect(screen.queryByRole('dialog')).toBeNull()
+  expect(screen.getByRole('button', { name: 'Default project' })).toBeDisabled()
+  expect(onSelect).not.toHaveBeenCalled()
 })

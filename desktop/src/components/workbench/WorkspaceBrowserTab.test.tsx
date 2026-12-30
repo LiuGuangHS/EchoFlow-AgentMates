@@ -868,6 +868,41 @@ describe('selection navigation confirmation', () => {
     expect(screen.queryByRole('dialog')).toBeNull()
   }
 
+  it.each(['host', 'unmount', 'tab round trip', 'task round trip'] as const)(
+    'stops a selection send if exit-picker outlives the current %s', async change => {
+      const other = openBrowserTab()
+      const tab = openBrowserTab()
+      queue(tab, 'original')
+      const original = draft(tab)
+      const view = await renderReady(<WorkspaceSurface sessionId={SESSION} dock="side" cwd="/repo" />)
+      const send = vi.spyOn(useChatStore.getState(), 'sendMessage').mockReturnValue(undefined)
+      const reply = deferredCreate()
+      host.message.mockReturnValueOnce(reply.promise)
+      try {
+        await act(async () => {
+          fireEvent.click(screen.getByRole('button', { name: 'Send 1' }))
+          if (change === 'host') replaceHost()
+          if (change === 'unmount') view.unmount()
+          if (change === 'tab round trip') {
+            workspace.activateTab(SESSION, other.id)
+            workspace.activateTab(SESSION, tab.id)
+          }
+          if (change === 'task round trip') {
+            useTabStore.setState({ activeTabId: 'other-task' })
+            useTabStore.setState({ activeTabId: SESSION })
+          }
+        })
+        await act(async () => reply.resolve({ ok: true }))
+        expect(cleanupMessages()).toEqual([[tab.browserTabId, 'exit-picker']])
+        expect(send).not.toHaveBeenCalled()
+        expect(draft(tab)).toBe(original)
+      } finally {
+        reply.resolve({ ok: true })
+        send.mockRestore()
+      }
+    },
+  )
+
   it('drops the old address confirmation on a workspace tab switch and allows a fresh one on the new page', async () => {
     const first = openBrowserTab()
     const second = openBrowserTab('https://second.test/')

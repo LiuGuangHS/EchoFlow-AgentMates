@@ -1,6 +1,7 @@
+import '@testing-library/jest-dom/vitest'
 import { useState } from 'react'
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { agentsApi } from '@/api/agents'
 import { composerReferencesApi } from '@/api/composerReferences'
 import { useChatStore } from '../../stores/chatStore'
@@ -50,8 +51,10 @@ describe('UserMessageEditor', () => {
 
   afterEach(() => {
     vi.restoreAllMocks()
-    useSettingsStore.setState({ locale: 'en', chatSendBehavior: 'enter' })
-    useSessionStore.setState({ sessions: [] })
+    act(() => {
+      useSettingsStore.setState({ locale: 'en', chatSendBehavior: 'enter' })
+      useSessionStore.setState({ sessions: [] })
+    })
   })
 
   it('opens focused on the draft with the caret at the end', () => {
@@ -63,6 +66,28 @@ describe('UserMessageEditor', () => {
     const selection = window.getSelection()!
     expect(selection.anchorNode?.textContent).toBe('Fix the bug')
     expect(selection.anchorOffset).toBe('Fix the bug'.length)
+    expect(screen.getByRole('button', { name: 'Send' })).toHaveClass('h-6')
+    expect(screen.getByTestId('user-message-editor')).not.toHaveClass('[&_button]:min-h-11')
+  })
+
+  it('gives touch edits 44px actions and submits the updated draft from Send', () => {
+    document.documentElement.setAttribute('data-touch-h5', 'true')
+    onTestFinished(() => document.documentElement.removeAttribute('data-touch-h5'))
+    useSettingsStore.setState({ locale: 'en', chatSendBehavior: 'modifierEnter' })
+    const { onSubmit, textbox } = renderEditor({ initialDraft: { ...DRAFT, agentTeam: true } })
+    const card = screen.getByTestId('user-message-editor')
+    expect(card).toHaveClass('[&_button]:min-h-11', '[&_button]:min-w-11')
+    expect(screen.getByTestId('agent-team-chip')).toHaveClass('h-9')
+    for (const name of ['Cancel', 'Send', 'Remove Agent Teams', 'Remove notes.md']) {
+      expect(card).toContainElement(screen.getByRole('button', { name }))
+    }
+
+    fireEvent.click(screen.getByRole('button', { name: 'Remove Agent Teams' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Remove notes.md' }), { detail: 1 })
+    fireEvent.keyDown(textbox, { key: 'Enter' })
+    expect(onSubmit).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+    expect(onSubmit).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ agentTeam: false, attachments: [] }))
   })
 
   it('submits the edited draft on Enter but not on Shift+Enter', () => {
@@ -356,6 +381,26 @@ describe('UserMessageEditor', () => {
       expect(onCancel).not.toHaveBeenCalled()
       fireEvent.keyDown(textbox, { key: 'Escape' })
       expect(onCancel).toHaveBeenCalledOnce()
+    })
+
+    it.each(['@', '/'])('gives %s suggestions touch targets while editing and dismisses only the list', async trigger => {
+      document.documentElement.setAttribute('data-touch-h5', 'true')
+      onTestFinished(() => document.documentElement.removeAttribute('data-touch-h5'))
+      useSettingsStore.setState({ locale: 'en' })
+      seedSession()
+      const { textbox, onCancel, onSubmit } = renderEditor({
+        sessionId: 'session-1', initialDraft: { text: '', attachments: [], sessionReferences: [] },
+      })
+      setComposerText(trigger + 'front', 6)
+      const option = await screen.findByRole('option', { name: 'Frontend Design' })
+      expect(option).toHaveClass('min-h-11')
+      expect(textbox).toHaveAttribute('aria-controls', screen.getByRole('listbox').id)
+      expect(screen.queryByText('Esc')).toBeNull()
+      fireEvent.keyDown(textbox, { key: 'Escape' })
+      expect(screen.queryByRole('listbox')).toBeNull()
+      expect(getComposerText()).toBe(trigger + 'front')
+      expect(onCancel).not.toHaveBeenCalled()
+      expect(onSubmit).not.toHaveBeenCalled()
     })
 
     it('does not offer the composer-only commands that act on the composer', async () => {

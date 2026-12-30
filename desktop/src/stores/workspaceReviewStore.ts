@@ -1,7 +1,9 @@
 import { create } from 'zustand'
+import { isWindowsPathLike, normalizePathKey } from '../../../src/shared/projectPath'
 import { parseWorkspaceDiff } from '@/components/workspace/workspaceDiffModel'
 import { useWorkspaceChatContextStore } from './workspaceChatContextStore'
-import { sessionsApi } from '../api/sessions'
+import { getPhoneWorkspace, isPhoneWorkspaceMode } from '../lib/phoneWorkspace'
+import { sessionsApi, type SessionTurnCheckpoint, type TurnCheckpointDiffResult } from '../api/sessions'
 import {
   reviewApi,
   type GitReviewSource,
@@ -40,6 +42,7 @@ export type WorkspaceReviewSourceDescriptor =
 
 export type WorkspaceReviewStatus = Omit<ReviewStatusResult, 'source'> & {
   source: WorkspaceReviewSourceDescriptor
+  checkpoint?: Pick<SessionTurnCheckpoint, 'target' | 'workDir'>
 }
 
 export type WorkspaceReviewDiff = Omit<ReviewDiffResult, 'source'> & {
@@ -97,8 +100,10 @@ export type WorkspaceReviewEntry = {
   status: WorkspaceReviewStatus | null
   loading: boolean
   error: string | null
-  /** Set when a write was rejected because the working tree moved underneath. */
+  /** The displayed comparison needs revalidation before further actions. */
   stale: boolean
+  /** A paired refresh lost transport while an earlier comparison was visible. */
+  refreshFailed?: boolean
   /**
    * The comparison accepts no writes. `branch`/`commit` compare against
    * history and `turn` is not Git data at all; the server refuses all three,
@@ -131,13 +136,17 @@ const EMPTY_ENTRY: WorkspaceReviewEntry = {
 
 const EMPTY_READ_ONLY_ENTRY: WorkspaceReviewEntry = { ...EMPTY_ENTRY, readOnly: true }
 
+function isPairedReview() {
+  return isPhoneWorkspaceMode() && !getPhoneWorkspace()?.projectRoot
+}
+
 /**
  * Both are module constants on purpose: `getEntry` is used as a Zustand
  * selector, so returning a freshly built object for an unseen key would make
  * every render produce a new snapshot.
  */
 function emptyEntryFor(source: WorkspaceReviewSource): WorkspaceReviewEntry {
-  return isWritableReviewSource(source) ? EMPTY_ENTRY : EMPTY_READ_ONLY_ENTRY
+  return isWritableReviewSource(source) && !isPairedReview() ? EMPTY_ENTRY : EMPTY_READ_ONLY_ENTRY
 }
 
 type WorkspaceReviewStore = {
@@ -152,7 +161,7 @@ type WorkspaceReviewStore = {
     source: WorkspaceReviewSource,
     options?: { force?: boolean; signal?: AbortSignal },
   ) => Promise<void>
-  loadDiff: (sessionId: string, source: WorkspaceReviewSource, path: string, oldPath?: string) => Promise<void>
+  loadDiff: (sessionId: string, source: WorkspaceReviewSource, path: string, oldPath?: string, signal?: AbortSignal) => Promise<void>
   restoreViewed: (sessionId: string, source: WorkspaceReviewSource, paths: string[], snapshot?: string) => void
   toggleViewed: (sessionId: string, source: WorkspaceReviewSource, path: string) => void
   /**
@@ -180,6 +189,7 @@ type WorkspaceReviewStore = {
   stageHunk: (sessionId: string, source: WorkspaceReviewSource, patch: string) => Promise<WorkspaceReviewWriteOutcome>
   unstageHunk: (sessionId: string, source: WorkspaceReviewSource, patch: string) => Promise<WorkspaceReviewWriteOutcome>
   clearSession: (sessionId: string) => void
+  clearGitReview: (sessionId: string, source: GitReviewSource) => void
   clearTurnReviews: (sessionId: string, fromUserMessageIndex: number) => void
 }
 
@@ -190,6 +200,14 @@ export function toGitReviewSource(source: WorkspaceReviewSource): GitReviewSourc
 
 export function isIndexOnlyReviewFile(source: WorkspaceReviewSource, file: ReviewFile): boolean {
   return source.kind === 'staged' || (source.kind === 'uncommitted' && file.staged && !file.unstaged)
+}
+
+function matchesGitSource(requested: GitReviewSource, actual: ResolvedReviewSource) {
+  if (actual?.kind !== requested.kind) return false
+  // The server expands an abbreviated commit to its full object ID.
+  if (requested.kind === 'commit') return actual.kind === 'commit' && typeof actual.commit === 'string' &&
+    actual.commit.toLowerCase().startsWith(requested.commit.toLowerCase())
+  return reviewSourceKey(requested) === reviewSourceKey(actual)
 }
 
 function entryKey(sessionId: string, source: WorkspaceReviewSource) {
@@ -250,12 +268,19 @@ export const useWorkspaceReviewStore = create<WorkspaceReviewStore>((set, get) =
       },
     }))
 
+    const phone = isPairedReview()
+    let receivedStatus = false
     try {
       const status = await (options?.signal ? reviewApi.getStatus(sessionId, git, { signal: options.signal }) : reviewApi.getStatus(sessionId, git))
+      receivedStatus = true
       if (requests.get(key) !== request) return
       if (options?.signal?.aborted) {
         set(state => ({ byKey: { ...state.byKey, [key]: { ...(state.byKey[key] ?? base), loading: false } } }))
         return
+      }
+      if (phone && status.state === 'ok' && (!matchesGitSource(git, status.source) ||
+        !status.snapshot || !Array.isArray(status.files) || !Array.isArray(status.untracked) || !status.totals)) {
+        throw new Error('Invalid Git comparison')
       }
       set((state) => {
         const entry = state.byKey[key] ?? base
@@ -273,26 +298,41 @@ export const useWorkspaceReviewStore = create<WorkspaceReviewStore>((set, get) =
               viewedSnapshot: status.snapshot,
               loading: false,
               stale: false,
-              readOnly: base.readOnly || status.readOnly === true,
+              refreshFailed: false,
+              readOnly: phone || base.readOnly || status.readOnly === true,
               // A read that ended in a terminal state is not "no changes".
               // `missing_workdir` in particular used to arrive with no message
               // at all, and the panel drew a green check over a deleted
               // worktree.
               error: status.error ?? null,
-              diffsByPath: snapshotChanged ? {} : entry.diffsByPath,
+              // Keep successful previews, but allow a refresh to retry failed reads.
+              diffsByPath: snapshotChanged ? {} : Object.fromEntries(
+                Object.entries(entry.diffsByPath).filter(([, diff]) => diff?.state === 'ok'),
+              ),
               diffLoadingByPath: {},
             },
           },
         }
       })
-      useWorkspaceChatContextStore.getState().refreshReviewNotes(sessionId, source, get().getEntry(sessionId, source))
+      if (!phone) useWorkspaceChatContextStore.getState().refreshReviewNotes(sessionId, source, get().getEntry(sessionId, source))
     } catch (error) {
       if (requests.get(key) !== request) return
+      // PhoneWorkspace.exchange and request timeouts reject with a plain Error.
+      // HTTP errors, invalid JSON and empty (204) responses have distinct error types.
+      const transportFailed = !receivedStatus && error instanceof Error && error.constructor === Error
+      if (phone && transportFailed && options?.force && !options.signal?.aborted &&
+          current?.status?.state === 'ok' && !current.error) {
+        set(state => ({ byKey: {
+          ...state.byKey,
+          [key]: { ...current, loading: false, diffLoadingByPath: {}, stale: true, refreshFailed: true },
+        } }))
+        return
+      }
       set((state) => ({
         byKey: {
           ...state.byKey,
           [key]: {
-            ...(state.byKey[key] ?? base),
+            ...(phone && !options?.signal?.aborted ? EMPTY_READ_ONLY_ENTRY : state.byKey[key] ?? base),
             loading: false,
             error: options?.signal?.aborted ? state.byKey[key]?.error ?? null : error instanceof Error ? error.message : 'Failed to load review',
           },
@@ -301,7 +341,8 @@ export const useWorkspaceReviewStore = create<WorkspaceReviewStore>((set, get) =
     }
   },
 
-  loadDiff: async (sessionId, source, path, oldPath) => {
+  loadDiff: async (sessionId, source, path, oldPath, signal) => {
+    if (signal?.aborted) return
     const git = toGitReviewSource(source)
     if (!git) return loadSessionChangeDiff(set, get, sessionId, source, path)
     const key = entryKey(sessionId, source)
@@ -312,6 +353,7 @@ export const useWorkspaceReviewStore = create<WorkspaceReviewStore>((set, get) =
     if (existing?.stale || existing?.loading || existing?.diffsByPath[path] || existing?.diffLoadingByPath[path]) return
 
     const generation = requests.get(key)
+    const phone = isPairedReview()
     const base = emptyEntryFor(source)
     set((state) => {
       const entry = state.byKey[key] ?? base
@@ -327,8 +369,16 @@ export const useWorkspaceReviewStore = create<WorkspaceReviewStore>((set, get) =
     })
 
     try {
-      const diff = await reviewApi.getDiff(sessionId, git, path, oldPath)
+      const diff = await (signal
+        ? reviewApi.getDiff(sessionId, git, path, oldPath, { signal })
+        : reviewApi.getDiff(sessionId, git, path, oldPath))
       if (requests.get(key) !== generation || !get().byKey[key]) return
+      signal?.throwIfAborted()
+      if (phone && diff.state === 'ok' && (!diff.snapshot || diff.path !== path ||
+        (diff.oldPath !== undefined && diff.oldPath !== oldPath) || !matchesGitSource(git, diff.source) ||
+        (!diff.truncated && !diff.binary && typeof diff.diff !== 'string'))) {
+        throw new Error('Invalid Git patch')
+      }
       set((state) => {
         const entry = state.byKey[key] ?? base
         // Drop a diff that arrived for a snapshot we have already moved past.
@@ -359,6 +409,9 @@ export const useWorkspaceReviewStore = create<WorkspaceReviewStore>((set, get) =
       if (requests.get(key) !== generation || !get().byKey[key]) return
       set((state) => {
         const entry = state.byKey[key] ?? base
+        if (signal?.aborted) return { byKey: { ...state.byKey, [key]: {
+          ...entry, diffLoadingByPath: { ...entry.diffLoadingByPath, [path]: false },
+        } } }
         return {
           byKey: {
             ...state.byKey,
@@ -380,7 +433,7 @@ export const useWorkspaceReviewStore = create<WorkspaceReviewStore>((set, get) =
         }
       })
     }
-    if (requests.get(key) === generation && get().byKey[key]) {
+    if (!phone && !signal?.aborted && requests.get(key) === generation && get().byKey[key]) {
       useWorkspaceChatContextStore.getState().refreshReviewNotes(sessionId, source, get().getEntry(sessionId, source))
     }
   },
@@ -415,6 +468,7 @@ export const useWorkspaceReviewStore = create<WorkspaceReviewStore>((set, get) =
   },
 
   prepareRevert: (sessionId, source, paths) => {
+    if (isPairedReview()) return null
     const entry = get().getEntry(sessionId, source)
     if (entry.loading || entry.error !== null || entry.stale || entry.readOnly || get().isWriting(sessionId)) return null
     const status = entry.status
@@ -436,6 +490,16 @@ export const useWorkspaceReviewStore = create<WorkspaceReviewStore>((set, get) =
   stageHunk: (sessionId, source, patch) => runHunkWrite(set, get, sessionId, source, patch, 'stageHunk'),
   unstageHunk: (sessionId, source, patch) => runHunkWrite(set, get, sessionId, source, patch, 'unstageHunk'),
 
+  // A paired sheet owns just this comparison. Other comparisons (including
+  // frozen turns) may still be in use by the conversation.
+  clearGitReview: (sessionId, source) => {
+    const key = entryKey(sessionId, source)
+    nextRequest(key)
+    set(state => {
+      const { [key]: _entry, ...byKey } = state.byKey
+      return { byKey }
+    })
+  },
   clearSession: (sessionId) =>
     set((state) => {
       const prefix = `${sessionId}::`
@@ -499,7 +563,7 @@ async function runWrite(
   // commit, a merge-base, or the session's own record. The server refuses them
   // too; refusing here keeps the request off the wire and gives the caller a
   // reason it can show instead of a silent no-op.
-  if (!git || !isWritableReviewSource(source)) return refuse('read_only_source')
+  if (isPairedReview() || !git || !isWritableReviewSource(source)) return refuse('read_only_source')
   if (source.kind === 'staged' && operation !== 'unstage') return refuse('wrong_source')
   if (paths.length === 0) return refuse('no_paths')
 
@@ -571,6 +635,7 @@ async function runHunkWrite(
   patch: string,
   operation: 'stageHunk' | 'unstageHunk',
 ): Promise<WorkspaceReviewWriteOutcome> {
+  if (isPairedReview()) return refuse('read_only_source')
   if (source.kind !== (operation === 'stageHunk' ? 'unstaged' : 'staged')) return refuse('wrong_source')
   const key = entryKey(sessionId, source)
   const entry = get().byKey[key]
@@ -599,42 +664,75 @@ type SetState = (updater: (state: { byKey: Record<string, WorkspaceReviewEntry |
   byKey: Record<string, WorkspaceReviewEntry | undefined>
 }) => void
 
+/** A checkpoint can spell the same file as an absolute path or relative to the turn's cwd. */
+function checkpointPath(path: string, workDir?: string) {
+  const normalized = path.replaceAll('\\', '/')
+  if (!workDir) return normalized
+  const root = workDir.replaceAll('\\', '/').replace(/\/+$/, '')
+  if (normalized[root.length] !== '/' ||
+    normalizePathKey(normalized.slice(0, root.length + 1)) !== normalizePathKey(workDir)) return normalized
+  return normalized.slice(root.length + 1)
+}
+
+export function sameCheckpointFile(recorded: string, path: string, workDir?: string): boolean {
+  const candidate = checkpointPath(recorded, workDir)
+  return workDir && isWindowsPathLike(workDir) ? candidate.toLowerCase() === path.toLowerCase() : candidate === path
+}
+
+function matchesCheckpoint(
+  result: TurnCheckpointDiffResult,
+  checkpoint: WorkspaceReviewStatus['checkpoint'],
+  path: string,
+) {
+  if (!checkpoint || typeof result?.path !== 'string') return false
+  const { target, workDir } = checkpoint
+  if (result.target && (result.target.targetUserMessageId !== target.targetUserMessageId ||
+    result.target.userMessageIndex !== target.userMessageIndex)) return false
+  if (result.workDir !== undefined && (typeof result.workDir !== 'string' ||
+    (workDir && normalizePathKey(result.workDir) !== normalizePathKey(workDir)))) return false
+  return sameCheckpointFile(result.path, path, workDir ?? result.workDir)
+}
+
 /** A turn review only reads recorded checkpoint boundaries, never workspace Git. */
 async function loadSessionChangeStatus(
   set: SetState,
   get: () => WorkspaceReviewStore,
   sessionId: string,
   source: WorkspaceReviewSource,
-  options?: { force?: boolean },
+  options?: { force?: boolean; signal?: AbortSignal },
 ): Promise<void> {
   if (source.kind !== 'turn') return
   const key = entryKey(sessionId, source)
-  if (get().byKey[key]?.status && !options?.force) return
+  const previous = get().byKey[key]
+  if (previous?.status && !options?.force) return
   const request = nextRequest(key)
   const base = emptyEntryFor(source)
   set(state => ({ byKey: { ...state.byKey, [key]: { ...(state.byKey[key] ?? base), loading: true, error: null, diffLoadingByPath: {} } } }))
   try {
-    const result = await sessionsApi.getTurnCheckpoints(sessionId, undefined, true)
+    const signal = options?.signal
+    const result = await sessionsApi.getTurnCheckpoints(sessionId, signal ? { signal } : undefined, true)
     if (requests.get(key) !== request) return
+    signal?.throwIfAborted()
     const checkpoint = result.checkpoints.find(candidate =>
       (source.turnKey ? candidate.target.targetUserMessageId === source.turnKey : true) &&
       (source.userMessageIndex === undefined ? !!source.turnKey : candidate.target.userMessageIndex === source.userMessageIndex))
     if (!checkpoint) throw new Error('The recorded turn checkpoint is unavailable')
-    const root = checkpoint.workDir?.replaceAll('\\', '/').replace(/\/+$/, '')
-    const paths = checkpoint.code.filesChanged.map(path => {
-      const normalized = path.replaceAll('\\', '/')
-      return root && normalized.startsWith(`${root}/`) ? normalized.slice(root.length + 1) : normalized
-    })
+    const paths = checkpoint.code.filesChanged.map(path => checkpointPath(path, checkpoint.workDir))
+    const unavailable = checkpoint.code.available === false
+    const error = unavailable ? checkpoint.code.reason ?? 'The recorded turn checkpoint is unavailable' : undefined
     set(state => ({ byKey: { ...state.byKey, [key]: {
       ...(state.byKey[key] ?? base),
       loading: false,
       readOnly: true,
       stale: false,
-      error: checkpoint.code.available === false ? checkpoint.code.reason ?? 'The recorded turn checkpoint is unavailable' : null,
+      error: error ?? null,
       diffsByPath: {},
       diffLoadingByPath: {},
       status: {
-        state: checkpoint.code.available === false ? 'error' : 'ok',
+        state: unavailable ? 'error' : 'ok',
+        checkpoint: { target: checkpoint.target, workDir: checkpoint.workDir },
+        partial: unavailable && paths.length > 0,
+        error,
         source,
         snapshot: reviewSourceKey(source),
         untracked: [],
@@ -644,7 +742,9 @@ async function loadSessionChangeStatus(
     } } }))
   } catch (error) {
     if (requests.get(key) !== request) return
-    set(state => ({ byKey: { ...state.byKey, [key]: { ...(state.byKey[key] ?? base), loading: false, error: error instanceof Error ? error.message : 'Failed to load checkpoint' } } }))
+    const reason = options?.signal?.aborted ? previous?.error ?? null
+      : error instanceof Error ? error.message : 'Failed to load checkpoint'
+    set(state => ({ byKey: { ...state.byKey, [key]: { ...(state.byKey[key] ?? base), loading: false, error: reason } } }))
   }
 }
 
@@ -661,11 +761,13 @@ async function loadSessionChangeDiff(
   if (!existing?.status || existing.loading || existing.diffsByPath[path] || existing.diffLoadingByPath[path]) return
   const generation = requests.get(key)
   set(state => ({ byKey: { ...state.byKey, [key]: { ...state.byKey[key]!, diffLoadingByPath: { ...state.byKey[key]!.diffLoadingByPath, [path]: true } } } }))
-  const result = await sessionsApi.getTurnCheckpointDiff(sessionId, source.turnKey, path, source.userMessageIndex, true).catch((error: unknown) => ({
+  const result: TurnCheckpointDiffResult = await sessionsApi.getTurnCheckpointDiff(sessionId, source.turnKey, path, source.userMessageIndex, true).catch((error: unknown) => ({
     state: 'error' as const, path, error: error instanceof Error ? error.message : 'Failed to load checkpoint diff',
   }))
   if (requests.get(key) !== generation || !get().byKey[key]) return
-  const parsed = 'diff' in result && result.diff ? parseWorkspaceDiff(result.diff) : []
+  const matches = matchesCheckpoint(result, existing.status.checkpoint, path)
+  const diff = matches && result.state === 'ok' && typeof result.diff === 'string' ? result.diff : undefined
+  const parsed = diff ? parseWorkspaceDiff(diff) : []
   const rows = parsed.flatMap(file => file.rows)
   set(state => ({ byKey: { ...state.byKey, [key]: {
     ...state.byKey[key]!,
@@ -679,10 +781,10 @@ async function loadSessionChangeDiff(
     } : null,
     diffLoadingByPath: { ...state.byKey[key]!.diffLoadingByPath, [path]: false },
     diffsByPath: { ...state.byKey[key]!.diffsByPath, [path]: {
-      state: result.state === 'ok' ? 'ok' : result.state === 'missing' ? 'missing' : 'error',
+      state: diff !== undefined ? 'ok' : matches && result.state === 'missing' ? 'missing' : 'error',
       source, snapshot: reviewSourceKey(source), path,
-      diff: 'diff' in result ? result.diff : undefined,
-      error: result.error,
+      diff,
+      error: matches ? result.error : undefined,
     } },
   } } }))
 }

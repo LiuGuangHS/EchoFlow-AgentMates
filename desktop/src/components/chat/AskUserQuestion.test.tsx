@@ -767,7 +767,7 @@ describe('AskUserQuestion', () => {
       }],
     }
 
-    function openMemberPage(leadRequest: { displayName?: string; agentId?: string }) {
+    function openMemberPage(leadRequest: { displayName?: string; agentId?: string; requestInstanceId?: string }) {
       useTabStore.setState({
         activeTabId: MEMBER_TAB,
         tabs: [
@@ -852,6 +852,31 @@ describe('AskUserQuestion', () => {
         type: 'permission_resolved', requestId: 'member-request', permissionType: 'tool', allowed: true,
       }))
       expect(screen.getByText(/Hello/, { selector: 'strong' })).toBeTruthy()
+    })
+
+    it('resets an inferred member draft when the lead replaces the question instance', () => {
+      openMemberPage({ agentId: MEMBER_AGENT, requestInstanceId: 'first' })
+      render(<AskUserQuestion sessionId={MEMBER_TAB} toolUseId={TOOL_USE} input={QUESTION} />)
+      fireEvent.click(screen.getByRole('button', { name: /^Hello/ }))
+      act(() => useChatStore.getState().handleServerMessage(LEAD, {
+        type: 'permission_request', requestId: 'member-request', requestInstanceId: 'second',
+        toolName: 'AskUserQuestion', toolUseId: TOOL_USE, agentId: MEMBER_AGENT, input: QUESTION,
+      }))
+      expect(screen.getByRole('button', { name: /^submit$/i })).toBeDisabled()
+      fireEvent.click(screen.getByRole('button', { name: /^Hi/ }))
+      fireEvent.click(screen.getByRole('button', { name: /^submit$/i }))
+      expect(sendMock.mock.calls).toEqual([
+        [LEAD, { type: 'ask_user_question_activity', requestId: 'member-request', requestInstanceId: 'first' }],
+        [LEAD, { type: 'ask_user_question_activity', requestId: 'member-request', requestInstanceId: 'second' }],
+        [LEAD, {
+          type: 'permission_response', requestId: 'member-request', requestInstanceId: 'second', allowed: true,
+          updatedInput: { ...QUESTION, answers: { 'Which greeting should go into hello.txt?': 'Hi' } },
+        }],
+      ])
+      act(() => useChatStore.getState().handleServerMessage(LEAD, {
+        type: 'permission_resolved', permissionType: 'tool', requestId: 'member-request', requestInstanceId: 'second',
+      }))
+      expect(screen.getByText('Hi', { selector: 'strong' })).toBeVisible()
     })
 
     it('does not infer a member approval from its exact display name on a legacy frame', () => {

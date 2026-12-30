@@ -1,5 +1,5 @@
 import { createContext, useEffect, useReducer, useRef, useState } from 'react'
-import type { PhoneWorkspace } from '../../lib/phoneWorkspace'
+import { getPhoneWorkspace, type PhoneWorkspace } from '../../lib/phoneWorkspace'
 import { useTabStore, type Tab } from '../../stores/tabStore'
 import { useSessionStore } from '../../stores/sessionStore'
 import { useChatStore } from '../../stores/chatStore'
@@ -89,6 +89,45 @@ export function navigateMobileUp(): void {
 }
 
 const MOBILE_DIALOG = 'body > div > div[role="dialog"][aria-modal="true"]'
+const PHONE_MENU_CHANGE = 'phone-menu-change'
+const HIDDEN_OWNER = '[hidden], [inert], [aria-hidden="true"]'
+
+/** Inline menus signal their own lifetime so a streaming chat needs no subtree observer. */
+export function usePhoneMenuBack(open: boolean) {
+  const enabled = open && !!getPhoneWorkspace()
+  useEffect(() => {
+    if (!enabled) return
+    const notify = () => { window.dispatchEvent(new Event(PHONE_MENU_CHANGE)) }
+    notify()
+    return notify
+  }, [enabled])
+  return enabled || undefined
+}
+
+function phoneMenu() {
+  for (const menu of document.querySelectorAll<HTMLElement>('[data-phone-menu]')) {
+    if (!menu.closest(HIDDEN_OWNER)) return menu
+  }
+  return null
+}
+
+function dismissPhoneMenu() {
+  const menu = phoneMenu()
+  if (!menu) return false
+  // The editor still owns its suggestions after the keyboard hides. Other
+  // menus handle Escape in capture through useDismissable.
+  const target = menu.getAttribute('role') === 'listbox'
+    ? Array.from(document.querySelectorAll<HTMLElement>('[data-composer-editor][aria-expanded="true"]'))
+        .find(editor => !editor.closest(HIDDEN_OWNER) && editor.getAttribute('aria-controls') === menu.id)
+    : menu
+  if (!target) return false
+  // Disabled ProseMirror editors skip their key handlers. In that case let
+  // the composer's document-level dismiss handler receive the key.
+  target.dispatchEvent(new KeyboardEvent('keydown', {
+    key: 'Escape', cancelable: true, bubbles: target.getAttribute('contenteditable') === 'false',
+  }))
+  return true
+}
 
 function dismissMobileDialog() {
   // Body portals stack by their wrapper's z-index, then by insertion order.
@@ -114,18 +153,22 @@ function dismissMobileDialog() {
   return true
 }
 
-export function useMobileDialog(enabled: boolean) {
+export function useMobileDialog(enabled: boolean, includeMenus = false) {
   const [dialog, setDialog] = useState<Element | null>(null)
   useEffect(() => {
     if (!enabled) return
     // Modal and MobileBottomSheet portal directly into the body. Observe only
     // its immediate children, never the streaming content inside the app.
-    const sync = () => setDialog(document.querySelector(MOBILE_DIALOG))
+    const sync = () => setDialog(document.querySelector(MOBILE_DIALOG) ?? (includeMenus ? phoneMenu() : null))
     const observer = new MutationObserver(sync)
     observer.observe(document.body, { childList: true })
+    if (includeMenus) window.addEventListener(PHONE_MENU_CHANGE, sync)
     sync()
-    return () => observer.disconnect()
-  }, [enabled])
+    return () => {
+      observer.disconnect()
+      window.removeEventListener(PHONE_MENU_CHANGE, sync)
+    }
+  }, [enabled, includeMenus])
   return dialog
 }
 
@@ -133,11 +176,12 @@ export function useMobileDialog(enabled: boolean) {
 export function usePhoneWorkspaceBack(
   workspace: PhoneWorkspace | null, tab: Tab | undefined, drawerOpen: boolean, closeDrawer: () => void,
 ) {
-  const dialog = useMobileDialog(!!workspace)
   const depth = Number(drawerOpen) + Number(!!tab)
+  const dialog = useMobileDialog(!!workspace, depth === 0)
   useMobileHistoryGuard(depth, !!workspace, () => {
-    if (drawerOpen) closeDrawer()
-    else if (isMobileRoutableTab(tab)) navigateMobileUp()
+    if (drawerOpen) return closeDrawer()
+    if (dismissPhoneMenu()) return
+    if (isMobileRoutableTab(tab)) navigateMobileUp()
     else goMobileHome()
   }, dialog)
   const enabled = depth > 0 || !!dialog
@@ -200,13 +244,14 @@ export function useMobileHistoryGuard(
       // Reconcile even when the depth stays the same (a picker consumed
       // Escape, a busy dialog stayed open, or a drawer reopened mid-pop).
       if (!guardedRef.current && !ignoreNextPopRef.current) return
-      recordPop()
       if (ignoreNextPopRef.current) {
         ignoreNextPopRef.current = false
-        return
+      } else {
+        guardedRef.current = false
+        goUpRef.current()
       }
-      guardedRef.current = false
-      goUpRef.current()
+      // Queue dismissal before checking whether the same element still needs a guard.
+      recordPop()
     }
     window.addEventListener('popstate', handlePopState)
     return () => window.removeEventListener('popstate', handlePopState)

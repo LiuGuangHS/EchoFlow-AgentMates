@@ -2,7 +2,7 @@ import { createBridge } from './bridge'
 import { captureToDataUrl, createAnnotationOverlay } from './screenshot'
 import { createPicker } from './picker'
 import { buildElementMetadata } from './metadata'
-import { createEditBubble, type EditBubbleCopy } from './editBubble'
+import { createEditBubble, type EditBubbleChange, type EditBubbleCopy } from './editBubble'
 import { createZoomControls } from './zoomControls'
 import { afterNextPaint } from './paint'
 
@@ -163,7 +163,12 @@ import { afterNextPaint } from './paint'
     queuedReverts.clear()
     clearSelectionOverlay()
   })
-  bridge.on('commit-selection-draft', () => {
+  bridge.on('commit-selection-draft', message => {
+    if (message.itemIds) {
+      // A later capture may already have a preview of its own.
+      for (const id of message.itemIds) queuedReverts.delete(id)
+      return
+    }
     queuedReverts.clear()
     clearSelectionOverlay()
   })
@@ -183,17 +188,19 @@ import { afterNextPaint } from './paint'
     const el = picker.current()
     pickerOn = false   // stop hovering; keep highlight on the selected element while the bubble is open
     if (!(el instanceof HTMLElement)) { teardown('invalid-target'); return }
+    const submit = (change: EditBubbleChange, delivery: 'send' | 'queue') => {
+      // The workspace can refuse a direct edit. Legacy one-shot previews
+      // never acknowledge it, so only keep those edits for persistent pickers.
+      const hold = delivery === 'queue' || persistentPicker
+      const itemId = hold ? `preview-selection-${++itemSequence}` : undefined
+      if (itemId && activeBubble) queuedReverts.set(itemId, activeBubble.revert)
+      closePicker()
+      void emitSelection(el, change, delivery, itemId)
+    }
     activeBubble = createEditBubble(el, {
-      // selection 自带「本次拾取结束」的语义，宿主收到后会自行复位 picker 态。
-      // 若这里先发 picker-exited，宿主会把授权解除在前、selection 到达在后而丢弃它。
-      onConfirm: (change) => { closePicker(); void emitSelection(el, change, 'send') },
-      onQueue: (change) => {
-        const itemId = `preview-selection-${++itemSequence}`
-        const revert = activeBubble?.revert
-        closePicker()
-        if (revert) queuedReverts.set(itemId, revert)
-        void emitSelection(el, change, 'queue', itemId)
-      },
+      // selection 消费本次授权，先发 picker-exited 会导致宿主丢弃本次选区。
+      onConfirm: change => submit(change, 'send'),
+      onQueue: change => submit(change, 'queue'),
       onCancel: () => {
         if (!persistentPicker) { teardown('cancel-current'); return }
         activeBubble?.revert()

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { setApiConnection, setBaseUrl } from './client'
-import { sessionsApi, type CreateSessionRequest } from './sessions'
+import { sessionsApi, type CreateSessionRequest, type SidebarTeamReview } from './sessions'
 
 describe('sessionsApi', () => {
   const requestId = '11111111-1111-4111-8111-111111111111'
@@ -192,6 +192,25 @@ describe('sessionsApi', () => {
     expect(fetchMock.mock.calls[0]?.[0]).toBe(
       'http://127.0.0.1:3456/api/sessions?view=sidebar&perProjectLimit=6',
     )
+  })
+
+  it('reads team reviews in the bounded sidebar response and accepts a legacy preview without them', async () => {
+    const review: SidebarTeamReview = {
+      sessionId: 'lead', planId: 'plan', incarnationId: 'run', revision: 3,
+      session: {
+        id: 'lead', title: 'Older lead', messageCount: 2, projectPath: '/repo',
+        createdAt: '2026-01-01T00:00:00Z', modifiedAt: '2026-01-02T00:00:00Z',
+        workDir: '/repo', workDirExists: true,
+      },
+    }
+    const preview = { sessions: [], total: 7 }
+    const fetchMock = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(Response.json({ ...preview, teamReviews: [review] }))
+      .mockResolvedValueOnce(Response.json(preview))
+    const params = { view: 'sidebar', perProjectLimit: 6 } as const
+    expect((await sessionsApi.list(params)).teamReviews).toEqual([review])
+    expect(await sessionsApi.list(params)).toEqual(preview)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
   })
 
   it('fetches one historical session summary without requesting its messages', async () => {

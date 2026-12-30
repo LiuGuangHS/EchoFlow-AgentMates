@@ -23,7 +23,7 @@ export type HostMessage =
   | { type: 'exit-picker'; generation?: number }
   | { type: 'undo-selection'; itemId: string }
   | { type: 'clear-selection-draft' }
-  | { type: 'commit-selection-draft' }
+  | { type: 'commit-selection-draft'; itemIds?: string[] }
   | { type: 'capture'; kind: 'full' | 'viewport' | 'element' }
 
 const MAX_COPY_LENGTH = 80
@@ -78,11 +78,15 @@ export function parseHostMessage(raw: string): HostMessage | null {
       }
     }
     if (obj.type === 'exit-picker') return { type: 'exit-picker', ...(typeof obj.generation === 'number' ? { generation: obj.generation } : {}) }
+    if (obj.type === 'commit-selection-draft' && obj.itemIds !== undefined) {
+      if (!Array.isArray(obj.itemIds) || !obj.itemIds.length || !obj.itemIds.every(isItemId)) return null
+      return { type: obj.type, itemIds: obj.itemIds }
+    }
     if (obj.type === 'clear-selection-draft' || obj.type === 'commit-selection-draft') {
       return { type: obj.type }
     }
     if (obj.type === 'undo-selection') {
-      return typeof obj.itemId === 'string' && obj.itemId.length > 0 && obj.itemId.length <= 128
+      return isItemId(obj.itemId)
         ? { type: 'undo-selection', itemId: obj.itemId }
         : null
     }
@@ -95,4 +99,8 @@ export function parseHostMessage(raw: string): HostMessage | null {
   } catch {
     return null
   }
+}
+
+function isItemId(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= 128
 }

@@ -17,6 +17,7 @@ import { useAnchoredPosition } from '@/hooks/useAnchoredPosition'
 import { Check } from 'lucide-react'
 
 import { useDismissable } from '@/hooks/useDismissable'
+import { useRoomAbove } from '@/hooks/useRoomAbove'
 import { cx } from '@/lib/cx'
 import { isImeComposing } from '@/lib/ime'
 
@@ -43,6 +44,8 @@ type DropdownProps<T extends string> = {
   maxHeight?: CSSProperties['maxHeight']
   align?: 'left' | 'right'
   placement?: 'bottom' | 'top'
+  /** Jump to selectable options when the list starts or ends with a disabled placeholder. */
+  skipDisabledOnHomeEnd?: boolean
   className?: string
   /** Keep the menu inside the viewport and outside clipping containers. */
   portal?: boolean
@@ -77,6 +80,7 @@ export function Dropdown<T extends string>({
   maxHeight,
   align = 'left',
   placement = 'bottom',
+  skipDisabledOnHomeEnd = false,
   className = '',
   portal = true,
 }: DropdownProps<T>) {
@@ -96,8 +100,17 @@ export function Dropdown<T extends string>({
   }
   const containerRef = useRef<HTMLDivElement>(null)
   const triggerRef = useRef<HTMLElement>(null)
-  const listRef = useRef<HTMLDivElement>(null)
+  const listRef = useRef<HTMLDivElement | null>(null)
   const listId = useId()
+  const inlineTop = !portal && placement === 'top' && typeof maxHeight === 'number'
+  const [measureList, room, side] = useRoomAbove<HTMLDivElement>({
+    allowBelow: true,
+    preferredHeight: inlineTop ? maxHeight : undefined,
+  })
+  const setInlineListRef = useCallback((node: HTMLDivElement | null) => {
+    listRef.current = node
+    measureList(node)
+  }, [measureList])
   const anchored = useAnchoredPosition({
     open: open && portal,
     anchorRef: triggerRef,
@@ -254,13 +267,12 @@ export function Dropdown<T extends string>({
         step(-1)
         break
       case 'Home':
+      case 'End': {
         event.preventDefault()
-        highlight(items[0])
+        const choices = skipDisabledOnHomeEnd ? items.filter(item => !item.disabled) : items
+        highlight(event.key === 'Home' ? choices[0] : choices[choices.length - 1])
         break
-      case 'End':
-        event.preventDefault()
-        highlight(items[items.length - 1])
-        break
+      }
       case 'Enter':
       case ' ':
         event.preventDefault()
@@ -300,6 +312,7 @@ export function Dropdown<T extends string>({
     },
   })
 
+  const menuPlacement = inlineTop ? side : placement
   const menuStyle: CSSProperties = portal
     ? {
       ...anchored.style,
@@ -309,10 +322,10 @@ export function Dropdown<T extends string>({
         : anchored.style.maxHeight == null ? maxHeight
         : `min(${typeof maxHeight === 'number' ? `${maxHeight}px` : maxHeight}, ${anchored.style.maxHeight}px)`,
     }
-    : { width, maxHeight }
+    : { width, maxHeight: inlineTop && room != null ? Math.min(maxHeight, room) : maxHeight }
   const menu = open ? (
     <div
-      ref={listRef}
+      ref={inlineTop ? setInlineListRef : listRef}
       id={listId}
       role="listbox"
       aria-label={label}
@@ -325,7 +338,7 @@ export function Dropdown<T extends string>({
         portal || maxHeight ? 'overflow-y-auto' : 'overflow-hidden',
         !portal && (align === 'right' ? 'right-0' : 'left-0'),
         portal ? 'animate-overlay-in' : 'absolute',
-        !portal && (placement === 'top' ? 'bottom-full mb-1 animate-overlay-in-bottom' : 'top-full mt-1 animate-overlay-in-top'),
+        !portal && (menuPlacement === 'top' ? 'bottom-full mb-1 animate-overlay-in-bottom' : 'top-full mt-1 animate-overlay-in-top'),
       )}
       style={menuStyle}
     >

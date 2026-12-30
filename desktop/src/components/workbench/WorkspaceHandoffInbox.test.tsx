@@ -1,4 +1,5 @@
 import '@testing-library/jest-dom/vitest'
+import { createHash, webcrypto } from 'node:crypto'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { getDefaultBaseUrl, setApiConnection } from '@/api/client'
@@ -44,7 +45,9 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-function fixture(response: () => Response | Promise<Response>, pending: unknown = item) {
+function fixture(response: () => Response | Promise<Response>, pending: unknown = item, preview: {
+  content?: string; size?: number; truncated?: boolean; version?: string
+} = {}) {
   const calls: { method: string | undefined; path: string; body: unknown }[] = []
   vi.stubGlobal('fetch', vi.fn(async (input: string, init: RequestInit) => {
     const path = new URL(input).pathname
@@ -54,6 +57,7 @@ function fixture(response: () => Response | Promise<Response>, pending: unknown 
     if (path.endsWith('/workspace/file')) return Response.json({
       state: 'ok', previewType: 'text', path: new URL(input).searchParams.get('path'),
       content: '# Header\n' + 'Current\n'.repeat(24), language: 'text',
+      ...preview,
     })
     if (path === handoffRoute + '/open' || path === handoffRoute + '/dismiss') return response()
     throw new Error('Unexpected request')
@@ -80,6 +84,35 @@ it('displays a passive location and opens the exact workspace file and line only
   expect(send).not.toHaveBeenCalled()
 })
 
+it.each(['different bytes', 'line outside preview'])('keeps the original tab after /open when the file has %s', async reason => {
+  vi.stubGlobal('crypto', webcrypto)
+  const toast = vi.spyOn(useUIStore.getState(), 'addToast').mockImplementation(() => {})
+  const version = createHash('sha256').update('# Header\n' + 'Earlier\n'.repeat(24)).digest('hex')
+  const stale = { ...item, target: reason === 'different bytes' ? { ...target, version } : { ...target, line: 27 } }
+  const calls = fixture(() => Response.json(stale), stale)
+  fireEvent.click(await screen.findByRole('button', { name: 'Open' }))
+  await waitFor(() => expect(screen.queryByRole('status')).toBeNull())
+  expect(calls.filter(call => call.path.endsWith('/workspace/file'))).toHaveLength(1)
+  expect(useTabStore.getState().activeTabId).toBe('other')
+  expect(useWorkspaceStore.getState().getActiveTab(sessionId, 'side')).toBeNull()
+  expect(toast).toHaveBeenCalledOnce()
+})
+
+it.each([true, false])('checks the complete file digest on a truncated desktop preview (same tail %s)', async same => {
+  vi.stubGlobal('crypto', webcrypto)
+  const toast = vi.spyOn(useUIStore.getState(), 'addToast').mockImplementation(() => {})
+  const content = '# Header\n' + 'Current\n'.repeat(24)
+  const digest = (tail: string) => createHash('sha256').update(content + tail).digest('hex')
+  const pending = { ...item, target: { ...target, version: digest('tail') } }
+  fixture(() => Response.json(pending), pending, {
+    content, truncated: true, size: content.length + 4, version: digest(same ? 'tail' : 'edit'),
+  })
+  fireEvent.click(await screen.findByRole('button', { name: 'Open' }))
+  await waitFor(() => expect(screen.queryByRole('status')).toBeNull())
+  expect(useTabStore.getState().activeTabId).toBe(same ? sessionId : 'other')
+  expect(toast).toHaveBeenCalledTimes(same ? 0 : 1)
+})
+
 it('keeps the session, path and line independently readable for a long file target', async () => {
   const title = 'December review — client actions and current workspace'
   const path = 'projects/' + 'a-long-directory/'.repeat(25) + 'december-review.md'
@@ -102,9 +135,11 @@ it('dismisses without reading session metadata or navigating', async () => {
   expect(useTabStore.getState().activeTabId).toBe('other')
 })
 
-it('refreshes a cached Markdown file and marks the requested source line', async () => {
+it.each([false, true])('refreshes a cached Markdown file and marks the requested source line (versioned %s)', async versioned => {
+  vi.stubGlobal('crypto', webcrypto)
   const path = 'notes.md'
-  const markdown = { ...item, target: { ...target, path, line: 2 } }
+  const version = createHash('sha256').update('# Header\n' + 'Current\n'.repeat(24)).digest('hex')
+  const markdown = { ...item, target: { ...target, path, line: 2, ...(versioned && { version }) } }
   useWorkspaceContentStore.setState({
     filesByKey: { [sessionId + '::' + path]: { state: 'ok', content: 'Previous', path } },
     treeByKey: { [sessionId + '::']: { state: 'ok', path: '', entries: [] } },

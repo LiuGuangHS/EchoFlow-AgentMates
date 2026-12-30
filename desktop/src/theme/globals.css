@@ -2867,6 +2867,74 @@ html[data-touch-h5][data-touch-h5-keyboard] .app-shell-viewport {
   padding-bottom: 0px;
 }
 
+/* The embedded phone drawer and the content column share the fitted shell.
+   Query its available height: Android may resize both viewports together.
+   Keeping the geometry independent of focus also keeps Send under the finger
+   when a tap moves focus out of the editor. */
+.sidebar-shell[data-mobile="true"] + #content-area {
+  container: phone-workspace / size;
+}
+
+@container phone-workspace (max-height: 440px) {
+  .session-tabs {
+    min-height: 44px;
+  }
+
+  .session-tabs-scroll {
+    height: 44px;
+  }
+
+  .session-intro {
+    padding-block: 0;
+  }
+
+  .phone-session-tools,
+  .session-decisions {
+    flex-shrink: 1;
+    min-height: 0;
+    margin-block: 0;
+    padding-block: 0;
+    overflow-y: auto;
+  }
+
+  .session-entry,
+  .session-composer {
+    flex-shrink: 0;
+    padding-block: 0 4px;
+  }
+
+  .session-entry .glass-panel--composer {
+    padding-block: 2px;
+  }
+
+  .session-entry .composer-pm.chat-reading-text {
+    min-height: 44px;
+    max-height: 56px;
+    padding-block: 4px;
+    line-height: 1.5;
+    overscroll-behavior-y: contain;
+  }
+
+  .session-entry .composer-controls {
+    flex-shrink: 0;
+    padding-top: 2px;
+  }
+
+  .session-entry .composer-queue,
+  .session-entry .composer-attachment-tray {
+    max-height: 56px;
+  }
+
+  .session-entry .composer-photo {
+    padding-block: 0;
+  }
+
+  .session-entry .composer-photo img {
+    width: 44px;
+    height: 44px;
+  }
+}
+
 /* Agent list rows reveal their edit / delete / override buttons on hover, which
    never fires on a touchscreen — the controls would be unreachable there. */
 .app-shell--mobile [data-agent-row-actions],

@@ -1,9 +1,12 @@
 import '@testing-library/jest-dom'
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { endConnection } from '@/api/connectionLifetime'
+import { settingsApi } from '@/api/settings'
 import * as phone from '@/lib/phoneWorkspace'
 import { useProviderStore } from '@/stores/providerStore'
 import { useSettingsStore } from '@/stores/settingsStore'
+import { useUIStore } from '@/stores/uiStore'
 import type { SavedProvider } from '@/types/provider'
 import { RuntimeBehaviorSettings } from './RuntimeBehaviorSettings'
 
@@ -39,6 +42,88 @@ function connect(host: string) {
     return new Response(null, { status: 404 })
   })
 }
+
+it('discards a permission confirmation opened on the previous connection', () => {
+  const request = connect('lan')
+  render(<RuntimeBehaviorSettings inline />)
+  fireEvent.click(screen.getByRole('button', { name: '询问权限' }))
+  fireEvent.click(screen.getByRole('menuitem', { name: '跳过权限' }))
+  expect(screen.getByRole('dialog')).toBeVisible()
+  act(() => endConnection())
+  expect(screen.queryByRole('dialog')).toBeNull()
+  expect(screen.getByRole('button', { name: '询问权限' })).toBeEnabled()
+  expect(request).not.toHaveBeenCalled()
+})
+
+it('keeps a new permission save locked when the retired connection resolves on the same phone', async () => {
+  connect('lan')
+  const previous = Promise.withResolvers<{ ok: true; mode: 'plan' }>()
+  const current = Promise.withResolvers<{ ok: true; mode: 'acceptEdits' }>()
+  const write = vi.spyOn(settingsApi, 'setPermissionMode')
+    .mockReturnValueOnce(previous.promise)
+    .mockReturnValueOnce(current.promise)
+  render(<RuntimeBehaviorSettings inline />)
+  fireEvent.click(screen.getByRole('button', { name: '询问权限' }))
+  fireEvent.click(screen.getByRole('menuitem', { name: '计划模式' }))
+  act(() => endConnection())
+  fireEvent.click(screen.getByRole('button', { name: '询问权限' }))
+  fireEvent.click(screen.getByRole('menuitem', { name: /自动接受/ }))
+  expect(write.mock.calls).toEqual([['plan'], ['acceptEdits']])
+  await act(async () => previous.resolve({ ok: true, mode: 'plan' }))
+  expect(screen.getByRole('button', { name: '询问权限' })).toBeDisabled()
+  await act(async () => current.resolve({ ok: true, mode: 'acceptEdits' }))
+  expect(useSettingsStore.getState().permissionMode).toBe('acceptEdits')
+  expect(screen.queryByRole('alert')).toBeNull()
+})
+
+it('drops late feedback and releases the thinking switch when its host changes', async () => {
+  connect('local')
+  const pending = Promise.withResolvers<void>()
+  const addToast = vi.spyOn(useUIStore.getState(), 'addToast')
+  useSettingsStore.setState({ thinkingEnabled: true, setThinkingEnabled: () => pending.promise })
+  render(<RuntimeBehaviorSettings inline />)
+  const toggle = () => screen.getByRole('switch', { name: '启用思考模式' })
+  fireEvent.click(toggle())
+  expect(toggle()).toBeDisabled()
+  act(() => endConnection())
+  expect(toggle()).toBeEnabled()
+  await act(async () => pending.resolve())
+  expect(addToast).not.toHaveBeenCalled()
+})
+
+it('ignores a late effort failure after the same phone reconnects', async () => {
+  const request = connect('lan')
+  const pending = Promise.withResolvers<Response>()
+  request.mockReturnValueOnce(pending.promise)
+  const addToast = vi.spyOn(useUIStore.getState(), 'addToast')
+  useSettingsStore.setState({ availableModels: [{ ...extra, supportedReasoningEfforts: ['low', 'high'] }] })
+  render(<RuntimeBehaviorSettings inline />)
+  fireEvent.click(screen.getByRole('button', { name: '默认推理强度：高' }))
+  fireEvent.keyDown(screen.getByRole('slider', { name: '默认推理强度' }), { key: 'ArrowLeft' })
+  expect(request).toHaveBeenCalledOnce()
+  act(() => {
+    endConnection()
+    useSettingsStore.setState({ effortLevel: 'medium' })
+  })
+  await act(async () => pending.resolve(new Response(null, { status: 403 })))
+  expect(useSettingsStore.getState().effortLevel).toBe('medium')
+  expect(screen.queryByRole('slider')).toBeNull()
+  expect(addToast).not.toHaveBeenCalled()
+})
+
+it('waits for the active provider’s own effort catalog when two providers have the same name', () => {
+  const request = connect('local')
+  useProviderStore.setState({ providers: [{ ...account, hasApiKey: true, hasModelCatalog: undefined }] })
+  useSettingsStore.setState({
+    modelCatalogProviderId: 'previous',
+    availableModels: [{ ...extra, supportedReasoningEfforts: ['low', 'high'] }],
+  })
+  render(<RuntimeBehaviorSettings inline />)
+  expect(screen.getByRole('button', { name: '不可调节' })).toBeDisabled()
+  act(() => useSettingsStore.setState({ modelCatalogProviderId: account.id }))
+  expect(screen.getByRole('button', { name: '默认推理强度：高' })).toBeEnabled()
+  expect(request).not.toHaveBeenCalled()
+})
 
 it.each(['lan', 'remote'])('uses only the matching off-slot model and supported effort stops on %s', async host => {
   const request = connect(host)
@@ -116,14 +201,15 @@ it.each(['local', 'lan'])('honors the active provider beta setting and GPT excep
   expect(request).not.toHaveBeenCalled()
 })
 
-it('keeps desktop output styles and resolves missing effort metadata from the active model list', () => {
+it('keeps desktop output styles and resolves missing effort metadata from the active model list', async () => {
   const fetchOutputStyles = vi.fn().mockResolvedValue(undefined)
   useProviderStore.setState({ providers: [], activeId: null })
   useSettingsStore.setState({
     activeProviderName: null, fetchOutputStyles,
     availableModels: [{ ...extra, supportedReasoningEfforts: ['low', 'max'], defaultReasoningEffort: 'max' }],
   })
-  render(<RuntimeBehaviorSettings />)
+  await act(async () => { render(<RuntimeBehaviorSettings />) })
+  expect(screen.getByRole('button', { name: '选择输出风格' })).toBeEnabled()
   expect(fetchOutputStyles).toHaveBeenCalledExactlyOnceWith(null)
   expect(screen.getByRole('button', { name: '默认推理强度：最大' })).toBeEnabled()
   expect(globalThis.fetch).not.toHaveBeenCalled()

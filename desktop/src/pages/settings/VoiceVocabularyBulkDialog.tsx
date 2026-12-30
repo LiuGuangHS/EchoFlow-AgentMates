@@ -95,6 +95,7 @@ export function VoiceVocabularyBulkDialog({ open, onClose, vocabulary }: Props) 
         <TextArea
           aria-label={t('voice.settings.vocabulary.bulk.label')}
           rows={9}
+          disabled={saving}
           value={text}
           onChange={(event) => setText(event.target.value)}
           placeholder={t('voice.settings.vocabulary.bulk.placeholder')}

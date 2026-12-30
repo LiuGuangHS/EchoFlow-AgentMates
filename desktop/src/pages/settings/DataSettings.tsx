@@ -5,9 +5,11 @@ import { Switch } from '@/components/ui/Switch'
 import { SettingsBlock, SettingsGroup, SettingsPageHeader, SettingsRow, SettingsSection } from '@/components/settings/SettingsSection'
 import { useTranslation } from '@/i18n'
 import { isDesktopRuntime } from '@/lib/desktopRuntime'
+import { getPhoneWorkspace } from '@/lib/phoneWorkspace'
 import { isTouchH5Document } from '@/lib/touchH5'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { normalizeLocalRedactionSettings } from '../../../../src/shared/localRedactionSettings'
+import { canOpenPhoneSettingsTab } from '../SettingsCatalog'
 import { DataMigrationSettings } from './DataMigrationSettings'
 import { useSettingsConnection } from './RuntimeBehaviorSettings'
 import { SessionRetentionSettings } from './SessionRetentionSettings'
@@ -24,7 +26,8 @@ export function DataSettings() {
 
   const activeConfigDir = appMode.activeConfigDir ?? (appMode.mode === 'portable' ? appMode.portableDir : null)
   const isEnvironmentConfigDir = appMode.configDirSource === 'environment'
-  const isDesktop = isDesktopRuntime()
+  const workspace = getPhoneWorkspace()
+  const isDesktop = !workspace && isDesktopRuntime()
 
   useEffect(() => {
     if (!isDesktop) return
@@ -35,6 +38,8 @@ export function DataSettings() {
     // An in-pane shortcut unmounts its focused trigger; rail navigation keeps focus.
     if (document.activeElement === document.body) pageRef.current?.focus({ preventScroll: true })
   }, [])
+
+  if (workspace && !canOpenPhoneSettingsTab('data', workspace)) return null
 
   return (
     <div ref={pageRef} role="region" aria-labelledby="data-settings-title" tabIndex={-1} className="w-full min-w-0">
@@ -60,15 +65,16 @@ export function DataSettings() {
       )}
 
       <Fragment key={connection}>
-        {!isTouchH5Document() && <SessionRetentionSettings owner={owner} />}
-        <LocalRedactionSettings owner={owner} />
+        {!workspace && !isTouchH5Document() && <SessionRetentionSettings owner={owner} />}
+        <LocalRedactionSettings owner={owner} phone={!!workspace} />
       </Fragment>
     </div>
   )
 }
 
-function LocalRedactionSettings({ owner }: { owner: AbortSignal }) {
+function LocalRedactionSettings({ owner, phone }: { owner: AbortSignal; phone: boolean }) {
   const translate = useTranslation()
+  const enabledLabel = translate('settings.general.localRedactionEnabled')
   const localRedaction = useSettingsStore(state => state.localRedaction)
   const setLocalRedaction = useSettingsStore(state => state.setLocalRedaction)
   const [wordDraft, setWordDraft] = useState<string>()
@@ -85,7 +91,7 @@ function LocalRedactionSettings({ owner }: { owner: AbortSignal }) {
       await setLocalRedaction(normalizeLocalRedactionSettings(settings))
     } catch (error) {
       if (owner.aborted || version !== revision.current) return
-      const message = error instanceof Error ? error.message : String(error)
+      const message = phone ? translate('publicAccess.genericError') : error instanceof Error ? error.message : String(error)
       if (words === undefined) {
         setSaveError(message)
       } else {
@@ -102,17 +108,21 @@ function LocalRedactionSettings({ owner }: { owner: AbortSignal }) {
     >
       <SettingsGroup>
         <SettingsBlock>
-          <Switch
-            label={translate('settings.general.localRedactionEnabled')}
-            description={translate('settings.general.localRedactionEnabledHint')}
-            checked={localRedaction.enabled}
-            onChange={enabled => void save({ ...localRedaction, enabled })}
-          />
+          <div data-setting-title={enabledLabel}>
+            <Switch
+              className={phone ? 'min-h-11' : undefined}
+              label={enabledLabel}
+              description={translate('settings.general.localRedactionEnabledHint')}
+              checked={localRedaction.enabled}
+              onChange={enabled => void save({ ...localRedaction, enabled })}
+            />
+          </div>
         </SettingsBlock>
         {localRedaction.enabled && (
           <>
             <SettingsBlock>
               <Switch
+                className={phone ? 'min-h-11' : undefined}
                 label={translate('settings.general.localRedactionPersonalInfo')}
                 checked={localRedaction.personalInfo}
                 onChange={personalInfo => void save({ ...localRedaction, personalInfo })}

@@ -1,5 +1,6 @@
 import '@testing-library/jest-dom/vitest'
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { createPatch, createTwoFilesPatch } from 'diff'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { WorkspaceDiffSurface } from './WorkspaceDiffSurface'
@@ -57,6 +58,77 @@ describe('WorkspaceDiffSurface', () => {
     useSettingsStore.setState({ locale: 'en' })
     highlightRequestSpy.mockReset()
     highlightRequestSpy.mockImplementation(() => new Promise(() => {}))
+  })
+
+  it('keeps the patch and line numbers but omits comment and hunk controls in read-only mode', () => {
+    render(<WorkspaceDiffSurface value={diff} path="src/a.ts" readOnly compactHunks
+      hunkAction={{ label: 'Stage hunk', onApply: vi.fn() }} />)
+    expect(screen.getByRole('grid')).toHaveTextContent('const b = 3')
+    expect(screen.queryByRole('button')).toBeNull()
+    expect(getCodeRow('const b = 3').closest('[role="row"]')?.querySelector('[data-diff-line-number="new"]'))
+      .toHaveTextContent('11')
+  })
+
+  it('hides an open editor and its selection when a diff becomes read-only', () => {
+    const { rerender } = render(<WorkspaceDiffSurface value={diff} path="src/a.ts" />)
+    fireEvent.click(screen.getByRole('button', { name: 'Comment on src/a.ts new line 11' }))
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'private draft' } })
+    rerender(<WorkspaceDiffSurface value={diff} path="src/a.ts" readOnly />)
+    expect(screen.queryByRole('textbox')).toBeNull()
+    expect(screen.queryByRole('button')).toBeNull()
+    expect(document.querySelector('[data-diff-selection-rail]')).toBeNull()
+    rerender(<WorkspaceDiffSurface value={diff} path="src/a.ts" />)
+    expect(screen.getByRole('textbox')).toHaveValue('private draft')
+  })
+
+  it('fits the original hunk and all three new lines in the read-only turn sheet without a jsdiff divider', () => {
+    const value = createTwoFilesPatch('/dev/null', 'b/tasks.md', '', '# Tasks\n\n- [ ] Review\n', '', '', { context: 3 })
+    render(<WorkspaceDiffSurface value={value} path="tasks.md" readOnly wrapLines hideSingleFileHeader lineLimit={4} />)
+
+    const grid = screen.getByRole('grid', { name: 'tasks.md diff' })
+    expect(grid).not.toHaveTextContent(/={4,}/)
+    expect(Array.from(grid.querySelectorAll('[data-row-text]'), row => row.getAttribute('data-row-text')))
+      .toEqual(['@@ -0,0 +1,3 @@', '# Tasks', '', '- [ ] Review'])
+    expect(getCodeRow('- [ ] Review').closest('[role="row"]')?.querySelector('[data-diff-line-number="new"]'))
+      .toHaveTextContent('3')
+    expect(grid.querySelector('button')).toBeNull()
+  })
+
+  it('hides the jsdiff preamble in compact review but preserves filenames, source lines and the no-newline marker', () => {
+    const path = 'docs/====.md'
+    const value = createPatch(path, '========\nIndex: old\n====\n', '========\nIndex: new\n=======\nvalue ==== end')
+    render(<WorkspaceDiffSurface value={value} path={path} compactHunks />)
+
+    expect(screen.getByTestId('workspace-diff-file-header')).toHaveTextContent(path)
+    expect(screen.queryByText('Index: docs/====.md')).toBeNull()
+    expect(screen.queryByText(/^={9,}$/)).toBeNull()
+    expect(getCodeRow('========')).toBeVisible()
+    expect(getCodeRow('Index: old').closest('[role="row"]')?.querySelector('[data-diff-line-number="old"]'))
+      .toHaveTextContent('2')
+    expect(getCodeRow('Index: new')).toBeVisible()
+    expect(getCodeRow('====')).toBeVisible()
+    expect(getCodeRow('=======')).toBeVisible()
+    expect(getCodeRow('value ==== end')).toBeVisible()
+    expect(screen.getByText('\\ No newline at end of file')).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Comment on docs/====.md new line 4' })).toBeVisible()
+  })
+
+  it.each(['Index: tasks.md', '=======\r\n======='])('omits CRLF decoration %s but keeps the browser fallback hunk', preamble => {
+    const value = [preamble, '--- a/tasks.md', '+++ b/tasks.md', '@@ -1 +1 @@ section ====', '-old', '+new'].join('\r\n')
+    render(<WorkspaceDiffSurface value={value} path="tasks.md" wrapLines hideSingleFileHeader />)
+
+    expect(screen.queryByText('Index: tasks.md')).toBeNull()
+    expect(screen.queryAllByText(/^=+$/)).toHaveLength(0)
+    expect(screen.getByText('@@ -1 +1 @@ section ====')).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Comment on tasks.md new line 1' })).toBeVisible()
+  })
+
+  it('keeps a mode-only change visible in the read-only file sheet', () => {
+    const value = 'diff --git a/run.sh b/run.sh\nold mode 100644\nnew mode 100755\n'
+    render(<WorkspaceDiffSurface value={value} path="run.sh" readOnly wrapLines hideSingleFileHeader />)
+
+    expect(screen.getByText('old mode 100644')).toBeVisible()
+    expect(screen.getByText('new mode 100755')).toBeVisible()
   })
 
   it('wraps split columns within the viewport without changing source coordinates', () => {

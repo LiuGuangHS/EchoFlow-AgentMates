@@ -5,6 +5,7 @@ import { findMentionRanges, mentionToken, mentionsEqual, tokenOccurrences, type 
 import type { UIMessage } from '@/types/chat'
 import { useTranslation } from '@/i18n'
 import { useUIStore } from '@/stores/uiStore'
+import { useWorkbenchPreferences } from '@/stores/workbenchPreferences'
 import type { MentionComposerHandle } from './MentionComposer'
 
 type Draft = { text: string; mentions: ComposerMention[] }
@@ -87,8 +88,9 @@ export function useComposerDraftActions(options: Options) {
   const [undo, setUndo] = useState<Draft | null>(null)
 
   function stopHistory() {
-    navigation.current?.request?.abort()
+    const request = navigation.current?.request
     navigation.current = null
+    request?.abort()
   }
 
   function cancel() {
@@ -127,7 +129,17 @@ export function useComposerDraftActions(options: Options) {
   }, [providerId, modelId])
 
   useLayoutEffect(() => {
-    if (blocked || !sameDraft(expected.current, { text, mentions })) edited()
+    if (!blocked) return
+    // Opening Settings hides the retained composer. Stop reading now, but
+    // keep the original draft available if the user turns history off there.
+    navigation.current?.request?.abort()
+    cancel()
+    setUndo(null)
+    return stopHistory
+  }, [blocked])
+
+  useLayoutEffect(() => {
+    if (!sameDraft(expected.current, { text, mentions })) edited()
     expected.current = { text, mentions }
   })
 
@@ -136,6 +148,17 @@ export function useComposerDraftActions(options: Options) {
     editor.current?.replaceContent(draft.text, draft.mentions, caret)
     update(draft.text, draft.mentions)
   }
+
+  // React may batch an off/on pair into one render. Retire the navigation at
+  // the off transition so its pending read cannot replace a later draft.
+  useLayoutEffect(() => useWorkbenchPreferences.subscribe(state => {
+    const nav = navigation.current
+    if (!nav || state.promptHistoryArrows) return
+    stopHistory()
+    if (lifetime.aborted || nav.index === 0) return
+    const preview = nav.entries[nav.index - 1]
+    if (preview && sameDraft(expected.current, preview)) replace(nav.original, 'end')
+  }), [editor, lifetime, update])
 
   function show(nav: Navigation, direction: 'up' | 'down') {
     nav.index = Math.min(nav.wanted, nav.entries.length)
@@ -169,6 +192,7 @@ export function useComposerDraftActions(options: Options) {
     }
     if (event.altKey || event.metaKey || event.ctrlKey || event.shiftKey || busy) return false
     if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return false
+    if (lifetime.aborted || !useWorkbenchPreferences.getState().promptHistoryArrows) return false
     const direction = event.key === 'ArrowUp' ? 'up' : 'down'
     if (!editor.current?.isSelectionAtBoundary(direction)) return false
     let nav = navigation.current

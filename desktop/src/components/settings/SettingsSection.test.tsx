@@ -12,7 +12,10 @@ import {
   SettingsSection,
   SettingsStat,
   SettingsSwitchRow,
+  SettingsSwitchStatus,
 } from './SettingsSection'
+import { translate } from '@/i18n'
+import { useSettingsStore } from '@/stores/settingsStore'
 
 describe('SettingsPageHeader', () => {
   it('renders the title as a heading so panes are navigable by landmark', () => {
@@ -132,6 +135,16 @@ describe('SettingsGroup / SettingsRow', () => {
 })
 
 describe('SettingsSwitchRow', () => {
+  it.each([true, false])('exposes the reported value as a focusable read-only status (%s)', checked => {
+    const { locale } = useSettingsStore.getState()
+    render(<SettingsSwitchStatus title="Lean mode" description="Host setting" checked={checked} />)
+    const status = screen.getByRole('status', { name: 'Lean mode' })
+    expect(status).toHaveTextContent(translate(locale, checked ? 'settings.plugins.status.enabled' : 'settings.plugins.status.disabled'))
+    expect(status).toHaveTextContent(translate(locale, 'settings.agents.readOnly'))
+    expect(status).toHaveAttribute('tabindex', '-1')
+    expect(screen.queryByRole('switch')).toBeNull()
+  })
+
   it('names the switch with the visible title and reports changes', () => {
     const onChange = vi.fn()
     render(<SettingsSwitchRow title="Enable thinking" description="New sessions" checked={false} onChange={onChange} />)
@@ -221,7 +234,9 @@ describe('SettingsStat', () => {
     render(<SettingsStat label="Sessions" value="128" />)
     expect(screen.getByText('128').className).toContain('tabular-nums')
     expect(screen.getByText('128').className).toContain('text-[22px]')
-    expect(screen.getByText('Sessions')).toBeInTheDocument()
+    const label = screen.getByText('Sessions')
+    expect(label).not.toHaveClass('truncate')
+    expect(label).toHaveClass('[overflow-wrap:anywhere]')
   })
 
   it('renders the optional hint line', () => {

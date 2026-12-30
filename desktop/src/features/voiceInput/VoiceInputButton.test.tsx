@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { undo } from 'prosemirror-history'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import '@testing-library/jest-dom'
 import { ApiError } from '@/api/client'
+import { endConnection } from '@/api/connectionLifetime'
 import type { VoiceCatalog } from '@/api/voice'
 import {
   getComposerViewForTesting,
@@ -103,13 +105,14 @@ let handle: MentionComposerHandle | null
 type HarnessProps = {
   initial?: string
   blocked?: boolean
+  mobile?: boolean
   contextKey?: string | null
   /** Receives the draft as the render that submits it sees it. */
   onSubmit?: (draft: string) => void
 }
 
 /** Wired like ChatInput and EmptySession: the bar takes the toolbar's place while dictating. */
-function Harness({ initial = '', blocked = false, contextKey = 'session-a', onSubmit }: HarnessProps) {
+function Harness({ initial = '', blocked = false, mobile = false, contextKey = 'session-a', onSubmit }: HarnessProps) {
   const [input, setInput] = useState(initial)
   const [mentions, setMentions] = useState<never[]>([])
   const ref = useRef<MentionComposerHandle>(null)
@@ -137,7 +140,7 @@ function Harness({ initial = '', blocked = false, contextKey = 'session-a', onSu
       <div data-testid="toolbar">
         {live && <VoiceRecordingBar dictation={dictation} />}
         <div data-testid="toolbar-controls" hidden={live}>
-          <VoiceInputButton dictation={dictation} blocked={blocked} />
+          <VoiceInputButton dictation={dictation} blocked={blocked} mobile={mobile} />
         </div>
       </div>
       <output data-testid="draft">{input}</output>
@@ -323,6 +326,23 @@ describe('voice input in the packaged Android workspace', () => {
     expect(mocks.transcribe).toHaveBeenCalledTimes(1)
   })
 
+  it('returns focus to the draft if the phone loses the model before keyboard dismissal', async () => {
+    const user = userEvent.setup()
+    const submit = vi.fn()
+    mocks.startRecording.mockRejectedValueOnce(new VoiceRecorderError('no-device'))
+    render(<Harness mobile initial="keep" onSubmit={submit} />)
+    await user.click(startButton())
+    const dismiss = screen.getByRole('button', { name: en('voice.composer.dismiss') })
+    act(() => dismiss.focus())
+    act(() => useVoiceInputStore.setState({ catalog: catalogFixture({}, 'unprepared') }))
+    expect(startButton()).toBeDisabled()
+    await user.keyboard(' ')
+    expect(screen.queryByTestId('voice-input')).toBeNull()
+    expect(editorView().editor).toHaveFocus()
+    expect(draft()).toBe('keep')
+    expect(submit).not.toHaveBeenCalled()
+  })
+
   it('never offers desktop downloads or asks the phone sidecar for a catalog', () => {
     useVoiceInputStore.setState({ catalog: catalogFixture({}, 'unprepared') })
     const view = render(<Harness />)
@@ -343,6 +363,36 @@ describe('voice input in the packaged Android workspace', () => {
     await act(async () => { document.dispatchEvent(new Event('visibilitychange')) })
     expect(startButton()).toBeInTheDocument()
     expect(mocks.catalog).toHaveBeenCalledOnce()
+  })
+
+  it('rechecks the paired voice grant and waits for a fresh catalog while the composer stays mounted', async () => {
+    const workspace = phoneWorkspace.getPhoneWorkspace()!
+    const next = Promise.withResolvers<VoiceCatalog>()
+    mocks.catalog.mockReturnValueOnce(next.promise)
+    render(<Harness mobile initial="draft" />)
+    const previous = startButton()
+    expect(previous).toBeEnabled()
+    workspace.voice = false
+    act(() => {
+      endConnection()
+      fireEvent.click(previous)
+      document.dispatchEvent(new Event('visibilitychange'))
+    })
+    expect(mocks.startRecording).not.toHaveBeenCalled()
+    expect(screen.queryByTestId('voice-input')).toBeNull()
+    workspace.voice = true
+    workspace.projectRoot = '/app/project'
+    act(() => endConnection())
+    act(() => { document.dispatchEvent(new Event('visibilitychange')) })
+    expect(mocks.catalog).not.toHaveBeenCalled()
+    workspace.projectRoot = undefined
+    act(() => endConnection())
+    expect(mocks.catalog).toHaveBeenCalledOnce()
+    expect(screen.queryByTestId('voice-input')).toBeNull()
+    await act(async () => next.resolve(catalogFixture({ language: 'en' })))
+    expect(startButton()).toBeEnabled()
+    expect(draft()).toBe('draft')
+    expect(mocks.startRecording).not.toHaveBeenCalled()
   })
 
   it('releases the microphone in the background and cancels an outstanding send when the page closes', async () => {
@@ -1040,17 +1090,66 @@ describe('draft changed during recognition', () => {
     expect(screen.queryByTestId('voice-input-pending')).toBeNull()
   })
 
-  it('lets the user discard the held text', async () => {
+  it('returns keyboard focus to the microphone after discarding held text without sending', async () => {
+    const user = userEvent.setup()
+    const submit = vi.fn()
+    render(<Harness mobile initial="hello" onSubmit={submit} />)
+    await beginRecording()
+    await stopRecording()
+    typeText('!', 5)
+    await deliver('dictated')
+    const discard = screen.getByRole('button', { name: en('voice.composer.discard') })
+    discard.focus()
+    await user.keyboard('{Enter}')
+    expect(screen.queryByTestId('voice-input-pending')).toBeNull()
+    expect(startButton()).toHaveFocus()
+    expect(draft()).toBe('hello!')
+    expect(submit).not.toHaveBeenCalled()
+  })
+
+  it('keeps the draft selection when discarding held text with the pointer', async () => {
+    const user = userEvent.setup()
     render(<Harness initial="hello" />)
     await beginRecording()
     await stopRecording()
     typeText('!', 5)
     await deliver('dictated')
 
-    fireEvent.click(screen.getByRole('button', { name: en('voice.composer.discard') }))
+    act(() => {
+      handle!.focus()
+      handle!.setSelectionOffsets(1, 4)
+    })
+    await user.click(screen.getByRole('button', { name: en('voice.composer.discard') }))
 
     expect(screen.queryByTestId('voice-input-pending')).toBeNull()
     expect(draft()).toBe('hello!')
+    expect(editorView().editor).toHaveFocus()
+    expect(handle!.getSelectionOffsets()).toEqual({ start: 1, end: 4 })
+  })
+
+  it('fits the held text and touch actions inside a narrow scroller', async () => {
+    render(<Harness mobile initial="hello" />)
+    const panel = screen.getByTestId('toolbar')
+    const anchor = screen.getByTestId('voice-input')
+    panel.style.overflowY = 'auto'
+    panel.getBoundingClientRect = () => new DOMRect(80, 100, 280, 320)
+    anchor.getBoundingClientRect = () => new DOMRect(240, 128, 44, 44)
+    vi.spyOn(HTMLElement.prototype, 'offsetParent', 'get').mockImplementation(function (this: HTMLElement) {
+      return this.parentElement === anchor ? anchor : null
+    })
+    await beginRecording()
+    await stopRecording()
+    typeText('!', 5)
+    await deliver('dictated')
+
+    const feedback = screen.getByRole('group', { name: en('voice.composer.pendingTitle') })
+    feedback.getBoundingClientRect = () => new DOMRect(-4, 180, 288, 224)
+    fireEvent.scroll(panel)
+    expect(feedback).toHaveStyle({ maxWidth: '196px', maxHeight: '232px' })
+    expect(feedback).toHaveClass('top-full', 'overflow-y-auto')
+    for (const key of ['voice.composer.discard', 'voice.composer.insertText'] as const) {
+      expect(screen.getByRole('button', { name: en(key) })).toHaveClass('min-h-11', 'min-w-11')
+    }
   })
 
   it('discards stale held text when a new recording starts', async () => {
@@ -1184,6 +1283,70 @@ describe('errors', () => {
     })
 
     expect(mocks.catalog).not.toHaveBeenCalled()
+  })
+
+  it('returns keyboard focus to the microphone without starting a new recording', async () => {
+    const user = userEvent.setup()
+    mocks.startRecording.mockRejectedValueOnce(new VoiceRecorderError('no-device'))
+    render(<Harness initial="keep" />)
+    await user.click(startButton())
+    startButton().focus()
+    await user.tab()
+    expect(screen.getByRole('button', { name: en('voice.composer.dismiss') })).toHaveFocus()
+    await user.keyboard('{Enter}')
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(startButton()).toHaveFocus()
+    expect(mocks.startRecording).toHaveBeenCalledTimes(1)
+    expect(draft()).toBe('keep')
+  })
+
+  it('leaves the caret and selection in the editor on pointer dismissal', async () => {
+    const user = userEvent.setup()
+    mocks.startRecording.mockRejectedValueOnce(new VoiceRecorderError('no-device'))
+    render(<Harness initial="keep" />)
+    act(() => {
+      handle!.focus()
+      handle!.setSelectionOffsets(1, 3)
+    })
+    await user.click(startButton())
+    await user.click(screen.getByRole('button', { name: en('voice.composer.dismiss') }))
+    expect(editorView().editor).toHaveFocus()
+    expect(handle!.getSelectionOffsets()).toEqual({ start: 1, end: 3 })
+    expect(draft()).toBe('keep')
+  })
+
+  it('keeps a focused issue open, then expires it without moving focus', async () => {
+    vi.useFakeTimers()
+    mocks.startRecording.mockRejectedValueOnce(new VoiceRecorderError('no-device'))
+    render(<Harness />)
+    await act(async () => { fireEvent.click(startButton()) })
+    const dismiss = screen.getByRole('button', { name: en('voice.composer.dismiss') })
+    act(() => dismiss.focus())
+    await act(async () => { await vi.advanceTimersByTimeAsync(9000) })
+    expect(dismiss).toHaveFocus()
+    act(() => handle!.focus())
+    await act(async () => { await vi.advanceTimersByTimeAsync(9000) })
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(editorView().editor).toHaveFocus()
+  })
+
+  it('pauses expiry for a hovering mouse but ignores touch pointer entry', async () => {
+    vi.useFakeTimers()
+    mocks.startRecording.mockRejectedValueOnce(new VoiceRecorderError('no-device'))
+    render(<Harness mobile />)
+    await act(async () => { fireEvent.click(startButton()) })
+    const issue = screen.getByTestId('voice-input-issue')
+    const enter = (pointerType: string) => fireEvent(issue, Object.assign(
+      new MouseEvent('pointerover', { bubbles: true }), { pointerType },
+    ))
+    enter('mouse')
+    await act(async () => { await vi.advanceTimersByTimeAsync(9000) })
+    expect(screen.getByRole('alert')).toHaveTextContent(en('voice.composer.error.noDevice'))
+    expect(screen.getByRole('button', { name: en('voice.composer.dismiss') })).toHaveClass('h-11', 'w-11')
+    fireEvent.pointerOut(issue)
+    enter('touch')
+    await act(async () => { await vi.advanceTimersByTimeAsync(9000) })
+    expect(screen.queryByRole('alert')).toBeNull()
   })
 
   it('can be dismissed, and clears itself after a while', async () => {

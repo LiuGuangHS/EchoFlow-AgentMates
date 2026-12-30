@@ -314,6 +314,48 @@ describe('workspace browser guests', () => {
     rect(stage, { left: 100, top: 86, width: 300, height: 164 })
     observers.find(observer => observer.targets.includes(stage))!.callback()
     expect(webviews()[0]!.parentElement!.style).toMatchObject({ top: '36px', height: '164px' })
+
+    // The layer and the placeholder share CSS coordinates. At 125% the
+    // 150px offset snaps to 188 device pixels, without scaling the slot twice.
+    vi.stubGlobal('devicePixelRatio', 1.25)
+    rect(layer, { left: 48, top: 32, width: 800, height: 640 })
+    rect(stage, { left: 228, top: 182, width: 420, height: 300 })
+    observers.find(observer => observer.targets.includes(layer))!.callback()
+    const { left, top, width, height } = webviews()[0]!.parentElement!.style
+    expect({ left, top, width, height }).toEqual({
+      left: '180px', top: '150.4px', width: '420px', height: '300px',
+    })
+  })
+
+  it('parks a collapsed placeholder without resizing or recreating its page', async () => {
+    registry.setWorkspaceBrowserGuestLayer(layer)
+    const stage = document.createElement('div')
+    document.body.appendChild(stage)
+    const ready = registry.ensureWorkspaceBrowserGuest('tab-a', async () => {})
+    await settle()
+    const page = webviews()[0]!
+    attach(page)
+    await ready
+    const slot = page.parentElement!
+    const place = (width: number, height: number) => {
+      rect(stage, { left: 95, top: 45, width, height })
+      registry.placeWorkspaceBrowserGuest('tab-a', stage, true)
+    }
+
+    place(300, 200)
+    expect(slot.style.left).toBe('-5px')
+    expect(slot.style.top).toBe('-5px')
+    for (const [width, height] of [[0, 200], [300, 0], [-10, 200], [300, -10]] as const) {
+      place(width, height)
+      expect(slot.style.visibility).toBe('hidden')
+      expect(slot.style.pointerEvents).toBe('none')
+      expect(slot.style.width).toBe('300px')
+      expect(slot.style.height).toBe('200px')
+      place(300, 200)
+      expect(slot.style.visibility).toBe('visible')
+      expect(slot.style.pointerEvents).toBe('auto')
+      expect(webviews()[0]).toBe(page)
+    }
   })
 
   it('ends a page by removing its element, and forgets a page the host lost', async () => {

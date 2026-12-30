@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react'
 import { ApiError } from '@/api/client'
+import { subscribeConnection } from '@/api/connectionLifetime'
 import { voiceApi, type VoiceCorrectionChange } from '@/api/voice'
 import { isPhoneWorkspaceMode } from '@/lib/phoneWorkspace'
 import { useVoiceInputStore } from '@/stores/voiceInputStore'
@@ -110,7 +111,6 @@ type ComposerDictationOptions = {
 
 /** Recordings shorter than this are a mis-tap, not speech. */
 const MIN_SECONDS = 0.4
-const ISSUE_TIMEOUT_MS = 8_000
 
 function issueFromRecorder(code: VoiceRecorderErrorCode): DictationIssue {
   switch (code) {
@@ -583,7 +583,8 @@ export function useComposerDictation({ composerRef, draft, blocked, contextKey, 
 
   /** Adds a corrected word to the vocabulary, with what it was heard as. */
   const addCorrectionToVocabulary = useCallback(async (index: number) => {
-    const change = noticeRef.current?.changes[index]
+    if (correctionNotice?.kind !== 'changes' || correctionNotice !== noticeRef.current) return
+    const change = correctionNotice.changes[index]
     if (!change) return
     const term = change.to.trim()
     if (!term) return
@@ -593,13 +594,14 @@ export function useComposerDictation({ composerRef, draft, blocked, contextKey, 
       { source: 'correction' },
     )
     const notice = noticeRef.current
-    if (notice?.kind !== 'changes') return
+    // A revert can shift the remaining changes within the same notice.
+    if (notice?.id !== correctionNotice.id || notice.kind !== 'changes') return
     const key = vocabularyKey(term)
     setNotice({
       ...notice,
       changes: notice.changes.map(other => vocabularyKey(other.to) === key ? { ...other, inVocabulary: true } : other),
     })
-  }, [setNotice])
+  }, [correctionNotice, setNotice])
 
   /** Runs correction again on text that went in uncorrected, and rewrites it in place. */
   const retryCorrection = useCallback(async () => {
@@ -678,12 +680,6 @@ export function useComposerDictation({ composerRef, draft, blocked, contextKey, 
     return () => window.removeEventListener('keydown', onKeyDown, true)
   }, [cancel, phase])
 
-  useEffect(() => {
-    if (!issue) return
-    const timer = setTimeout(() => setIssue(null), ISSUE_TIMEOUT_MS)
-    return () => clearTimeout(timer)
-  }, [issue])
-
   // A different session means a different draft: nothing recorded or held for
   // the old one belongs here.
   useEffect(() => {
@@ -692,7 +688,15 @@ export function useComposerDictation({ composerRef, draft, blocked, contextKey, 
     abandon()
   }, [abandon, contextKey])
 
-  useEffect(() => abandon, [abandon])
+  // A new connection can reuse the same session id. Invalidate the old
+  // recording, pending send and vocabulary actions before the next render.
+  useEffect(() => {
+    const unsubscribe = subscribeConnection(abandon)
+    return () => {
+      unsubscribe()
+      abandon()
+    }
+  }, [abandon])
 
   // A covered Android WebView can stay mounted with its composer and port.
   useEffect(() => {
