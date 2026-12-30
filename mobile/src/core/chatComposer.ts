@@ -2,8 +2,10 @@ import type { AttachmentRef } from '../../../src/server/ws/events'
 import { stripAgentTeamRequest, withAgentTeamRequest } from '../../../src/shared/agentTeamRequest'
 import { attachmentName } from '../../../src/shared/attachmentReferences'
 import { PHONE_MESSAGE_LIMIT_BYTES as MESSAGE_LIMIT_BYTES } from '../../../src/shared/phoneWorkspace'
+import { matchPromptCommand, type PromptCommandSelection } from '../../../src/shared/promptCommand'
 import type { ApiClient } from './client'
 import { validSessionTarget } from './composerReferences'
+import { projectKey } from './newTask'
 import type { ChatItem, ClientMessage, Host, RuntimeConfig } from './types'
 
 export { attachmentName, attachmentOnlyPlaceholder, restoreFileReferences } from '../../../src/shared/attachmentReferences'
@@ -25,6 +27,33 @@ export type ComposerAttachment = AttachmentRef & {
   uri?: string
   bytes: number
 }
+
+/** A pick belongs to the catalog on the original connection and project. Only the selection goes on the wire. */
+export type ComposerCommand = {
+  selectedCommand?: PromptCommandSelection
+  commandTarget?: { client: ApiClient; workDir?: string }
+}
+
+export function matchesCommandTarget(target: ComposerCommand['commandTarget'], client: ApiClient | null, workDir?: string | null) {
+  return !target || (!!client && (target.client === client || target.client.sameConnection(client)) &&
+    (target.workDir === undefined || projectKey(target.workDir) === projectKey(workDir ?? '')))
+}
+
+export function editComposerCommand(
+  current: ComposerCommand,
+  draft: string,
+  selection: PromptCommandSelection | null | undefined,
+  client: ApiClient | null,
+  workDir?: string | null,
+) {
+  // Typing can keep a pick, but only a new explicit choice may change its target.
+  const commandTarget = selection && client ? { client, workDir: workDir ?? undefined } : current.commandTarget
+  const selectedCommand = client && matchesCommandTarget(commandTarget, client, workDir)
+    ? matchPromptCommand(draft, selection === undefined ? current.selectedCommand : selection)
+    : undefined
+  return { selectedCommand, commandTarget: selectedCommand ? commandTarget : undefined }
+}
+
 export type SkillCommand = {
   name: string
   description: string
@@ -89,15 +118,18 @@ export function buildComposerMessage(
   text: string,
   attachments: ComposerAttachment[],
   team: boolean,
-  sessionReferences?: ChatItem['sessionReferences']
+  sessionReferences?: ChatItem['sessionReferences'],
+  selection?: PromptCommandSelection
 ): Extract<ClientMessage, { type: 'user_message' }> {
   const content = text.trim()
   if (!content && !attachments.length)
     throw new Error('请先写下消息或添加材料。')
   if (sessionReferences && (sessionReferences.length > 20 || sessionReferences.some(ref => !validSessionTarget(ref?.sessionId))))
     throw new Error('引用会话无效，请重新选择。')
+  const selectedCommand = team ? undefined : matchPromptCommand(content, selection)
   return {
     type: 'user_message',
+    ...(selectedCommand && { selectedCommand }),
     ...(sessionReferences?.length ? { sessionReferences: sessionReferences.map(({ sessionId }) => ({ sessionId })) } : {}),
     content: team ? withAgentTeamRequest(content) : content,
     ...(attachments.length

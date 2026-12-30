@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type ComponentRef, type ReactNode } from '
 import { Image, Keyboard, Platform, Pressable, ScrollView, TextInput, View, type GestureResponderEvent } from 'react-native'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { LinearGradient } from 'expo-linear-gradient'
+import type { PromptCommandSelection } from '../../../src/shared/promptCommand'
 import { Text } from './Text'
 import { type } from './palette'
 import type { ApiClient } from '../core/client'
@@ -351,7 +352,7 @@ export function ChatComposer({
   runtimeCommands?: SkillCommand[]
   runtimeImage?: boolean
   draft: string
-  onDraft(value: string): void
+  onDraft(value: string, selection?: PromptCommandSelection | null): void
   references: ComposerReference[]
   onReferences(value: ComposerReference[]): void
   attachments: ComposerAttachment[]
@@ -938,8 +939,9 @@ export function ChatComposer({
           current.onReferences(withComputerUseReference(current.references, value))
         }}
         onApply={(next) => {
-          if (!currentCatalog() || referenceState.current.disabled) return
-          onDraft(next.draft)
+          const current = referenceState.current
+          if (!currentCatalog() || current.disabled || (unrendered.current ?? current.draft) !== draft) return
+          onDraft(next.draft, next.selectedCommand)
           onReferences(mergeComposerReferences(next.references, references.filter(ref => ref.kind === 'session')))
           moveCaret(next.draft.length)
           setBringOpen(false)

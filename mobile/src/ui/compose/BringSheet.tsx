@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ComponentRef } from 'react'
 import { Platform, Pressable, TextInput, View } from 'react-native'
+import type { PromptCommandSelection } from '../../../../src/shared/promptCommand'
 import { Text } from '../Text'
 import { radius, type } from '../palette'
 import { DetentSheet } from '../DetentSheet'
@@ -393,8 +394,8 @@ export function BringSheet({
   error: string
   references: ComposerReference[]
   draft: string
-  /** 选好了：新的草稿文字和技能引用。 */
-  onApply(next: { draft: string; references: ComposerReference[] }): void
+  /** 仅改引用时沿用原选择；追加其他命令时以 null 清除原选择。 */
+  onApply(next: { draft: string; references: ComposerReference[]; selectedCommand?: PromptCommandSelection | null }): void
   /** 「运行方式」一组：Agent 团队（只对下一条消息生效）和操作电脑。 */
   team: boolean
   onTeam(value: boolean): void
@@ -459,7 +460,11 @@ export function BringSheet({
     if (next.added.length) {
       void recentRepository.record(next.added.map(toRecent)).catch(() => {})
     }
-    onApply({ draft: next.draft, references: next.references })
+    onApply({
+      draft: next.draft,
+      references: next.references,
+      ...(next.draft !== draft && { selectedCommand: next.selectedCommand ?? null }),
+    })
   }
   const toggle = (item: BringItem) => setSelected((value) => toggleBringItem(value, item))
   // 手机上做不了的事（授权、连接）：在搜索框下面说一句，几秒后收起。

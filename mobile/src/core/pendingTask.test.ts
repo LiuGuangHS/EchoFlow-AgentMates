@@ -82,6 +82,18 @@ test('handoff snapshots the submitted draft instead of following later form edit
   clearPendingTask('host', 'session')
 })
 
+test('the first message snapshots its explicit command without inferring a choice from text', () => {
+  const content = '/agent reviewer 检查代码'
+  const selectedCommand = { kind: 'agent' as const, name: 'reviewer' }
+  const task = putPendingTask('host', 'picked', { content, attachments: [], selectedCommand })
+  selectedCommand.name = 'other'
+  expect(task.selectedCommand).toEqual({ kind: 'agent', name: 'reviewer' })
+  expect(takePendingTask('host', 'picked', task)).toBe(true)
+  expect(putPendingTask('host', 'picked', { content, attachments: [], selectedCommand })).not.toHaveProperty('selectedCommand')
+  expect(putPendingTask('host', 'picked', { content, attachments: [] })).not.toHaveProperty('selectedCommand')
+  clearPendingTask('host', 'picked')
+})
+
 test('a team task keeps its marker for sending but drafts only the user text', () => {
   const team = buildComposerMessage('拆成三个人做', [], true).content
   putPendingTask('host', 'team', { content: team, attachments: [] })

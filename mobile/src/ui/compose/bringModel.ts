@@ -1,3 +1,4 @@
+import { matchPromptCommand, type PromptCommandSelection } from '../../../../src/shared/promptCommand'
 import {
   mergeComposerReferences,
   type ComposerCandidate,
@@ -451,20 +452,21 @@ export function applyBringSelection(input: {
   draft: string
   selected: BringItem[]
   initial: BringItem[]
-}): { draft: string; references: ComposerReference[]; added: BringItem[] } {
+}): { draft: string; references: ComposerReference[]; added: BringItem[]; selectedCommand?: PromptCommandSelection } {
   const added = input.selected.filter((item) => !isBringSelected(input.initial, item))
   const references = mergeComposerReferences(
     input.selected.flatMap((item) => (item.reference ? [item.reference] : []))
   )
-  const draft = added.reduce((text, item) => {
-    if (!item.insertText) return text
-    // 单选 Agent 或工作流时，命令放在开头，普通草稿原样作为参数。
-    const takesPrompt = item.group === 'workflow' || item.group === 'agent'
-    if (takesPrompt && added.length === 1 && !text.trimStart().startsWith('/')) {
-      return item.insertText + text
-    }
-    return appendInsertText(text, item.insertText)
-  }, input.draft)
+  const pick = added.length === 1 ? added[0] : undefined
+  if (pick?.insertText && (pick.group === 'workflow' || pick.group === 'agent') && !input.draft.trimStart().startsWith('/')) {
+    const draft = pick.insertText + input.draft
+    const selectedCommand = !pick.unavailable && input.selected.length === 1 && !pick.reference
+      ? matchPromptCommand(draft, { kind: pick.group, name: pick.name })
+      : undefined
+    return { draft, references, added, ...(selectedCommand && { selectedCommand }) }
+  }
+  const draft = added.reduce((text, item) =>
+    item.insertText ? appendInsertText(text, item.insertText) : text, input.draft)
   return { draft, references, added }
 }
 

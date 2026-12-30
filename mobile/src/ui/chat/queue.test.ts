@@ -123,6 +123,34 @@ test('withdrawing one message preserves the remaining queue and does not duplica
   clearParkedComposer(key)
 })
 
+test('only a single unmerged withdrawal parks its explicit command with the restored text', () => {
+  const drafts = new Drafts()
+  const key = 'picked:session'
+  const selectedCommand = { kind: 'workflow' as const, name: 'audit' }
+  const text = '/audit 检查代码'
+  const message = { type: 'user_message' as const, content: text, selectedCommand }
+  const item = { id: 'one', text, attachments: [], team: false, message }
+  const other = { ...item, id: 'two' }
+  const initial = { queue: [item, other], draft: '', attachments: [], team: false }
+  const restored = withdrawQueuedComposer(key, initial, drafts, ['two'])
+  expect(restored.queue).toEqual([item])
+  expect(restored.selectedCommand).toEqual(selectedCommand)
+  expect(parkedComposer(key)?.selectedCommand).toEqual(selectedCommand)
+  expect(drafts.get(key)).toBe(text)
+  expect(withdrawQueuedComposer(key, restored, drafts, ['two'])).toBe(restored)
+  expect(withdrawQueuedComposer(key, restored, drafts).selectedCommand).toBeUndefined()
+  expect(parkedComposer(key)).toBeUndefined()
+  expect(withdrawQueuedComposer(key, initial, drafts).selectedCommand).toBeUndefined()
+  for (const changed of [
+    { draft: '还有一份草稿' }, { team: true }, { attachments: queuedComposer().queue[0]!.attachments },
+  ]) {
+    const merged = withdrawQueuedComposer(key, { ...initial, ...changed }, drafts, ['one'])
+    expect(merged.selectedCommand).toBeUndefined()
+    expect(parkedComposer(key)?.selectedCommand).toBeUndefined()
+  }
+  clearParkedComposer(key)
+})
+
 test('editing or clearing a restored composer before blur replaces its parked contents', () => {
   const drafts = new Drafts()
   const key = 'edited-restored:session'

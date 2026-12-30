@@ -1,4 +1,5 @@
 import { phoneProjectDirectory } from '../../../../src/shared/phoneWorkspace'
+import { matchPromptCommand } from '../../../../src/shared/promptCommand'
 import { phoneId } from '../../core/localRuntime'
 import { newTaskDraftKey } from '../../core/newTask'
 import type { Drafts } from '../../state/storage'
@@ -33,9 +34,11 @@ export function taskDraftStore(drafts: Drafts, hostId: string) {
 
   function read(key: string) {
     const parked = parkedComposer(key)
+    const draft = drafts.get(key) ?? ''
+    const selectedCommand = matchPromptCommand(draft, parked?.selectedCommand)
     return {
-      key, parked,
-      draft: drafts.get(key) ?? '',
+      key, parked, draft, selectedCommand,
+      commandTarget: selectedCommand ? parked?.commandTarget : undefined,
       project: parked?.project ?? '',
       attachments: parked?.attachments ?? [],
       references: parked?.references ?? [],

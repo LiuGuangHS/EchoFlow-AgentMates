@@ -314,6 +314,36 @@ describe('selection and 完成', () => {
     expect(applyBringSelection({ draft: '', initial: [], selected: [agent, flow] }).draft).toBe('/agent reviewer /ship ')
   })
 
+  test.each([
+    ['/agent reviewer', agentBringItems([{ agentType: 'reviewer' }])[0]!, 'agent'],
+    ['/checks:audit', workflowBringItems([{ name: 'checks:audit' }])[0]!, 'workflow'],
+  ] as const)('a single %s pick survives file, image and session attachments', (head, item, kind) => {
+    const draft = '检查代码\n  保留缩进  '
+    const next = applyBringSelection({ draft, initial: [], selected: [item] })
+    const file = attachmentFromBase64({ name: 'notes.txt', base64: 'aGk=', mimeType: 'text/plain' })
+    const image = attachmentFromBase64({ name: 'photo.png', base64: 'YQ==', mimeType: 'image/png' })
+    const sessionReferences = [{ sessionId: 'prior' }]
+    const message = buildComposerMessage(
+      serializeComposer(next.draft, next.references), [file, image], false, sessionReferences, next.selectedCommand
+    )
+    expect(message.content).toBe(head + ' ' + draft.trim())
+    expect(message.sessionReferences).toEqual(sessionReferences)
+    expect(message.attachments?.map(value => value.name)).toEqual(['notes.txt', 'photo.png'])
+    expect(item.group).toBe(kind)
+    expect(message.selectedCommand).toEqual({ kind, name: item.name })
+    expect(buildComposerMessage(message.content, [file, image], false, sessionReferences)).not.toHaveProperty('selectedCommand')
+  })
+
+  test('multiple picks, regular commands, unavailable items and existing slash text never grant a selection', () => {
+    const agent = agentBringItems([{ agentType: 'reviewer' }])[0]!
+    const flow = workflowBringItems([{ name: 'audit' }])[0]!
+    for (const selected of [[agent, flow], [flow, bringItemFromReference(review)], [find('command:review')],
+      [{ ...flow, unavailable: 'unavailable' }], [{ ...agent, name: 'different' }]]) {
+      expect(applyBringSelection({ draft: '', initial: [], selected }).selectedCommand).toBeUndefined()
+    }
+    expect(applyBringSelection({ draft: '  /audit 手写', initial: [], selected: [flow] }).selectedCommand).toBeUndefined()
+  })
+
   test('a workflow picked after typing reaches the slash parser with the draft as arguments and the file attached', () => {
     const draft = '检查代码\n  保留说明  '
     const file = attachmentFromBase64({ name: 'notes.txt', base64: 'aGk=', mimeType: 'text/plain' })

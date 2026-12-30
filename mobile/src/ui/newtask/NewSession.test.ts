@@ -24,6 +24,11 @@ const fixture = `
       if (path === '/api/models' && route.catalog) return Promise.resolve(route.catalog)
       if (path.startsWith('/api/sessions/recent-projects')) return Promise.resolve({ projects: route.projects ?? [] })
       if (path.startsWith('/api/skills/')) return Promise.resolve({ skills: [], plugins: [], commands: [] })
+      if (path.startsWith('/api/agents?')) return Promise.resolve({ activeAgents: [{ agentType: 'reviewer' }] })
+      if (path.startsWith('/api/workflows?')) return Promise.resolve({ workflows: [{ name: 'audit' }] })
+      if (route.id && path.startsWith('/api/sessions/' + route.id + '/')) {
+        return Promise.resolve({ id: route.id, messageCount: 0, workDir: route.dir, checkpoints: [], commands: [] })
+      }
       if (path.startsWith('/api/providers/auth-status')) {
         authChecks.push(path)
         return Promise.resolve({ hasAuth: configured })
@@ -46,14 +51,14 @@ const fixture = `
   })
   let client = connection()
   mock.module('./src/state/AppContext', () => ({
-    useConnection: () => ({ host, client }),
+    useConnection: () => ({ host, client, credential: 'fixture' }),
     useApp: () => ({
       ready: true, registry: {}, drafts,
       phoneProject: host.id === '@phone' && !route.starting ? '/private/project' : undefined,
     }),
   }))
   mock.module('react-native', () => ({
-    BackHandler: AppState,
+    BackHandler: AppState, AppState, Linking: {},
     Platform: { OS: 'android' }, FlatList: 'FlatList', RefreshControl: 'RefreshControl', useWindowDimensions: () => ({ height: 800 }),
     Pressable: 'Pressable', View: 'View', ScrollView: 'ScrollView', Alert: { alert: (...args) => alerts.push(args) },
     Image: 'Image', TextInput: 'TextInput', Keyboard: { addListener: () => ({ remove() {} }) },
@@ -65,13 +70,24 @@ const fixture = `
     Segmented: 'Segmented', Spinner: 'Spinner', Sheet: 'Sheet', SearchField: 'SearchField', Loading: 'Loading',
     Separator: 'Separator', SectionHeader: 'SectionHeader', ScreenView: 'ScreenView', FloatingButton: 'FloatingButton',
     Dot: 'Dot', StatusGlyph: 'StatusGlyph', EmptyState: 'EmptyState', IconButton: 'IconButton',
+    ActionMenu: 'ActionMenu', Card: 'Card', CodeBlock: 'CodeBlock', DiffView: 'DiffView', Input: 'Input',
+    NavBar: 'NavBar', Toast: 'Toast',
   }))
   const file = { id: 'id', type: 'file', name: '行程.txt', data: 'YQ==', mimeType: 'text/plain', bytes: 1 }
   mock.module('./src/ui/chatMaterials', () => ({ pickChatMaterial: async kind => kind === 'file' ? [file] : [] }))
   mock.module('./src/core/useVoiceDictation', () => ({ useVoiceDictation: () => ({ live: false, edited() {} }) }))
   stub('expo-linear-gradient', 'LinearGradient')
   stub('./src/ui/chat/ImagePreview', 'ImagePreview')
-  stub('./src/ui/compose/BringSheet', 'BringSheet')
+  if (route.command) {
+    host.auth = 'lan'
+    host.url = 'http://127.0.0.1:3456'
+    client.sameConnection = other => other.host === host
+    stub('./src/ui/compose/RunToggles', 'RunToggles')
+    stub('./src/ui/ConnectorIcon', 'ConnectorIcon')
+    mock.module('./src/ui/compose/recentStore', () => ({
+      recentRepository: { load: async () => [{ key: route.command }], record: async () => {} },
+    }))
+  } else stub('./src/ui/compose/BringSheet', 'BringSheet')
   stub('./src/ui/compose/DraftTools', 'DraftTools')
   stub('./src/ui/compose/VoiceInput', 'VoiceFeedback', 'VoiceRecordingBar', 'VoiceMicrophone')
   stub('./src/ui/compose/glyphs', 'Glyph')
@@ -126,6 +142,203 @@ const materials = `
     assert.deepEqual([item.draft, item.attachments, item.references, item.team], [draft, attachments, references, team])
   }
 `
+
+// Keep both screens and the session transport real. The socket is the delivery boundary.
+const commandChat = `
+  stub('./src/ui/chat/StatusCaption', 'StatusCaption')
+  stub('./src/ui/chat/OlderHistoryStatus', 'OlderHistoryStatus')
+  stub('./src/ui/chat/sheets', 'ConfirmSheet', 'EditResendSheet', 'RenameSheet', 'SelectTextSheet')
+  const hooks = { ...require('react'), useEffectEvent: fn => fn }
+  mock.module('react', () => hooks)
+  globalThis.cancelAnimationFrame = () => {}
+  globalThis.fetch = () => assert.fail('unexpected HTTP')
+  const refresh = () => {}
+  const wire = []
+  let socket
+  mock.module('./src/state/DashboardContext', () => ({ useDashboard: () => ({ snapshot: null, refresh, holdActivityScope: () => () => {} }) }))
+  mock.module('./src/core/sessionActivity', () => ({ teamMembersAllStopped: () => false, useSessionActivity: () => ({ runningCount: 0 }) }))
+  mock.module('./src/ui/team/useTeamPlan', () => ({ useTeamPlan: () => ({ plan: null, pending: null, error: '' }) }))
+  mock.module('./src/ui/activity/useNow', () => ({ useNow: () => 1 }))
+  mock.module('./src/ui/chat/ContextSheet', () => ({ ContextMenuHeader: 'ContextMenuHeader', ContextSheet: 'ContextSheet', useContextInspection: () => ({}) }))
+  stub('expo-clipboard', 'setStringAsync')
+  stub('./src/ui/Approval', 'Approval')
+  stub('./src/ui/Message', 'Message')
+  stub('./src/ui/chat/StepGroup', 'StepGroup', 'TurnFold')
+  stub('./src/ui/chat/MessageMenu', 'MessageMenu')
+  stub('./src/ui/team/TeamPlanCard', 'TeamPlanCard')
+  stub('./src/ui/team/TeamPlanSheet', 'TeamPlanSheet')
+  stub('./src/ui/SessionChangesCard', 'SessionChangesCard')
+  stub('./src/ui/activity/ActivitySheet', 'ActivitySheet')
+  stub('./src/ui/activity/ActivityCapsule', 'ActivityCapsule')
+  mock.module('./src/state/api', () => ({
+    hostLinkFor() {}, watchDeviceNetwork: () => () => {},
+    nativeSocketFactory: () => socket = {
+      readyState: 1, close() { this.readyState = 3 },
+      send: raw => wire.push(JSON.parse(raw)),
+      receive: frame => socket.onmessage({ data: JSON.stringify(frame) })
+    }
+  }))
+  Object.assign(route, navigation[0].params)
+  client = connection()
+  client.history = async () => ({ messages: [] })
+  const { default: Chat } = require('./src/app/chat/[id]')
+  page = screen(() => {
+    const chatPage = Chat()
+    return chatPage.type(chatPage.props)
+  })
+  async function settle() {
+    page.render()
+    await tick()
+    page.render()
+    await tick()
+  }
+  const messages = () => wire.filter(frame => frame.type === 'user_message')
+`
+
+test.each(['workflow:audit', 'agent:reviewer'])('native %s quick pick sends once on first and continuing turns', command => {
+  phoneScreen('route.command = ' + JSON.stringify(command) + '\n' + mounted + materials + `
+    globalThis.requestAnimationFrame = () => 0
+    const { BringSheet } = require('./src/ui/compose/BringSheet')
+    const { parkedComposer } = require('./src/ui/chat/queue')
+    const [kind, name] = route.command.split(':')
+    const head = kind === 'agent' ? '/agent ' + name : '/' + name
+    const buttons = node => !node?.props ? [] : [
+      ...(node.type === 'Pressable' ? [node.props] : []), ...[node.props.children].flat(Infinity).flatMap(buttons),
+    ]
+    async function pick(body) {
+      const editor = screen(ChatComposer)
+      const sheet = screen(BringSheet)
+      const render = () => editor.render(box())
+      find(render(), 'TextInput').props.onChangeText(body)
+      await tick()
+      box().onAttachments([file])
+      box().onReferences([refs[1]])
+      buttons(render()).find(item => item.accessibilityLabel === '添加：技能、命令、材料').onPress()
+      const menu = () => sheet.render(find(render(), BringSheet).props)
+      menu()
+      await tick()
+      const quick = find(menu(), 'Pressable').props
+      assert.ok(quick.accessibilityLabel.includes(name))
+      quick.onPress()
+      check(head + ' ' + body, [file], [refs[1]])
+      sheet.dispose()
+      editor.dispose()
+    }
+    function send(label) {
+      const editor = screen(ChatComposer)
+      const button = buttons(editor.render(box())).find(item => item.accessibilityLabel === label)
+      assert.equal(button.disabled, false)
+      button.onPress()
+      button.onPress()
+      editor.dispose()
+    }
+    await pick('检查代码')
+    assert.deepEqual(parkedComposer('h:new:/project')?.selectedCommand, { kind, name })
+    box().onDraft(head + ' 修改正文')
+    where().onPath('/other')
+    check('')
+    box().onDraft(head + ' 修改正文')
+    assert.equal(parkedComposer('h:new:/other').selectedCommand, undefined)
+    where().onPath('/project')
+    reopen()
+    check(head + ' 修改正文', [file], [refs[1]])
+    await tick()
+    send('开始任务')
+    assert.equal(reads.length, 1)
+    reads[0].resolve(repo)
+    await tick()
+    assert.equal(creates.length, 1)
+    creates[0].resolve({ sessionId: 'picked' })
+    await tick()
+    const task = peekPendingTask(host.id, 'picked')
+    assert.equal(task.content, head + ' 修改正文')
+    assert.deepEqual(task.selectedCommand, { kind, name })
+    assert.deepEqual(task.attachments, [file])
+    assert.deepEqual(task.references, [refs[1]])
+    assert.equal(navigation.length, 1)
+    page.dispose()
+  ` + commandChat + `
+    await settle()
+    socket.onopen()
+    socket.receive({ type: 'stream_attached', epoch: 'phone', cack: 0, resumed: false, next: 1, last: 0 })
+    socket.receive({ seq: 1, type: 'connected', sessionId: route.id })
+    socket.receive({ seq: 2, type: 'permission_requests_snapshot', toolRequestIds: [], computerUseRequestIds: [], turnActive: false })
+    socket.receive({ seq: 3, type: 'session_state', turnState: 'idle', activeBackgroundTaskIds: [] })
+    await settle()
+    assert.deepEqual(wire.filter(frame => frame.type === 'set_runtime_config'), [{ type: 'set_runtime_config', ...task.runtime, cseq: 1 }])
+    assert.equal(messages().length, 0)
+    socket.receive({ seq: 4, type: 'runtime_config_applied', ...task.runtime })
+    await settle()
+    assert.equal(messages().length, 1)
+    assert.equal(peekPendingTask(host.id, route.id), undefined)
+    const first = messages()[0]
+    socket.receive({
+      seq: 5, type: 'user_message_replay', content: first.content,
+      attachments: first.attachments, sessionReferences: first.sessionReferences,
+    })
+    socket.receive({ seq: 6, type: 'status', state: 'idle' })
+    await settle()
+    await pick('复查')
+    send('发送')
+    await settle()
+    const { parseSlashCommand } = require('../src/utils/slashCommandParsing')
+    const { parseAgentCommandArgs } = require('../src/commands/agent')
+    assert.equal(messages().length, 2)
+    for (const [index, body] of ['修改正文', '复查'].entries()) {
+      const frame = messages()[index]
+      assert.equal(frame.cseq, index + 2)
+      assert.deepEqual(frame.selectedCommand, { kind, name })
+      assert.equal(frame.content, head + ' ' + body)
+      assert.equal(frame.attachments[0].data, file.data)
+      assert.deepEqual(frame.sessionReferences, [{ sessionId: 'source' }])
+      const parsed = parseSlashCommand(frame.content)
+      assert.equal(parsed.isMcp, false)
+      assert.equal(parsed.commandName, kind === 'agent' ? 'agent' : name)
+      if (kind === 'agent') assert.deepEqual(parseAgentCommandArgs(parsed.args), { agentType: name, prompt: body })
+      else assert.equal(parsed.args, body)
+    }
+    page.dispose()
+    assert.equal(socket.readyState, 3)
+  `)
+})
+
+test.each(['binding', 'project', 'edited', 'multi', 'team', 'lean', 'skill'])('new task drops a stale or incompatible pick on %s', reason => {
+  phoneScreen("route.host = '@phone'\n" + setup + materials + `
+    const reason = ${JSON.stringify(reason)}
+    const text = '/audit 检查代码'
+    const original = client
+    original.sameConnection = other => other === original
+    box().onDraft(text, { kind: 'workflow', name: 'audit' })
+    if (reason === 'binding') {
+      client = connection()
+      reopen()
+      box()
+      await tick()
+    }
+    if (reason === 'project') {
+      view('FieldRow').onChangeText('other')
+      view('FieldRow').onChangeText('')
+    }
+    if (reason === 'edited') {
+      const edit = box().onDraft
+      edit('/audit-more 检查代码')
+      edit(text)
+    }
+    if (reason === 'multi') box().onDraft(text + ' /second ', null)
+    if (reason === 'team') box().onTeam(true)
+    if (reason === 'lean') view(RunSheet).profile.onChange('lean')
+    if (reason === 'skill') box().onReferences([refs[0]])
+    box().onSend()
+    await tick()
+    assert.equal(creates.length, 1)
+    creates[0].resolve({ sessionId: 'plain' })
+    await tick()
+    const task = peekPendingTask(host.id, 'plain')
+    assert.ok(task.content.includes(text))
+    assert.equal(task.selectedCommand, undefined)
+    page.dispose()
+  `)
+})
 
 test('paired project switches restore each complete first draft and hand off only the submitted one', () => {
   phoneScreen(mounted + materials + `
@@ -856,6 +1069,29 @@ test('new task keeps the creating connection and the server-selected worktree fo
     assert.equal(pending.target.workDir, '/generated/worktree')
     assert.equal(pending.target.permissionMode, 'default')
     assert.equal(pending.target.agentProfile, 'standard')
+    page.dispose()
+  `)
+})
+
+test('navigation failure parks the first command on the created worktree for manual recovery', () => {
+  phoneScreen(setup + `
+    const { router } = require('expo-router')
+    const { parkedComposer } = require('./src/ui/chat/queue')
+    router.replace = () => { throw new Error('Route unavailable') }
+    const selectedCommand = { kind: 'workflow', name: 'audit' }
+    box().onDraft('/audit 检查代码', selectedCommand)
+    where().onWorktree(true)
+    box().onSend()
+    reads[0].resolve(repo)
+    await tick()
+    creates[0].resolve({ sessionId: 'manual', workDir: '/generated/worktree' })
+    await tick()
+    assert.equal(peekPendingTask(host.id, 'manual'), undefined)
+    assert.equal(drafts.get('h:manual'), '/audit 检查代码')
+    const parked = parkedComposer('h:manual')
+    assert.deepEqual(parked.selectedCommand, selectedCommand)
+    assert.equal(parked.commandTarget.client, client)
+    assert.equal(parked.commandTarget.workDir, '/generated/worktree')
     page.dispose()
   `)
 })

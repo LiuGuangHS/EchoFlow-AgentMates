@@ -1,5 +1,6 @@
+import { matchPromptCommand } from '../../../../src/shared/promptCommand'
 import { mergeComposerReferences, type ComposerReference } from '../../core/composerReferences'
-import type { ComposerAttachment } from '../../core/chatComposer'
+import type { ComposerAttachment, ComposerCommand } from '../../core/chatComposer'
 import type { ClientMessage } from '../../core/types'
 import type { Drafts } from '../../state/storage'
 
@@ -10,6 +11,7 @@ import type { Drafts } from '../../state/storage'
 export type QueuedMessage = {
   id: string
   target?: string
+  commandTarget?: ComposerCommand['commandTarget']
   text: string
   attachments: ComposerAttachment[]
   team: boolean
@@ -66,7 +68,7 @@ export function queueAttachments(
   return [...queued.flatMap((item) => item.attachments), ...current]
 }
 
-export type ComposerQueueState = {
+export type ComposerQueueState = ComposerCommand & {
   queue: QueuedMessage[]
   draft: string
   attachments: ComposerAttachment[]
@@ -82,9 +84,15 @@ export function withdrawQueuedComposer(
   ids?: string[]
 ): ComposerQueueState {
   const taken = current.queue.filter((item) => !ids || ids.includes(item.id))
+  // 合并草稿时，排队消息的选择不能替用户决定如何执行另一份内容。
+  const single = taken.length === 1 && !current.draft.trim() && !current.attachments.length &&
+    !current.references?.length && !current.team ? taken[0] : undefined
+  const selectedCommand = single?.message.type === 'user_message'
+    ? matchPromptCommand(single.text, single.message.selectedCommand) : undefined
   const next = taken.length ? {
     queue: current.queue.filter((item) => !taken.includes(item)),
     draft: queueToDraft(current.draft, taken),
+    ...(selectedCommand && { selectedCommand, commandTarget: single?.commandTarget }),
     attachments: queueAttachments(taken, current.attachments),
     team: current.team || taken.some((item) => item.team),
     ...(current.references?.length || taken.some((item) => item.references?.length) ? { references: mergeComposerReferences(...taken.map((item) => item.references), current.references) } : {}),
@@ -114,7 +122,7 @@ export function saveNewTaskDraft(key: string, current: Parked & { draft: string 
  * 离开页面时，材料、团队开关和本机新任务的项目名先存在内存里（文字进草稿），
  * 回来时还给输入框。和草稿一样只在这次打开 App 期间有效，不落盘。
  */
-type Parked = { attachments: ComposerAttachment[]; team: boolean; references?: ComposerReference[]; project?: string }
+type Parked = ComposerCommand & { attachments: ComposerAttachment[]; team: boolean; references?: ComposerReference[]; project?: string }
 const parked = new Map<string, Parked>()
 const lifetimes = new Map<string, AbortController>()
 
@@ -126,13 +134,14 @@ export function composerLifetime(hostId: string) {
 }
 
 export function parkComposer(key: string, value: Parked) {
-  if (!value.attachments.length && !value.team && !value.references?.length && !value.project) {
+  if (!value.attachments.length && !value.team && !value.references?.length && !value.project && !value.selectedCommand) {
     parked.delete(key)
     return
   }
   parked.set(key, {
     attachments: [...value.attachments],
     team: value.team,
+    ...(value.selectedCommand && { selectedCommand: { ...value.selectedCommand }, commandTarget: value.commandTarget }),
     ...(value.references?.length ? { references: [...value.references] } : {}),
     ...(value.project ? { project: value.project } : {}),
   })

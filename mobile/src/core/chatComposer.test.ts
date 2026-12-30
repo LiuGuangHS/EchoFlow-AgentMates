@@ -4,6 +4,7 @@ import {
   attachmentFromBase64,
   buildComposerMessage,
   draftSkill,
+  editComposerCommand,
   forkTargetMessageId,
   formatBytes,
   materialsFootnote,
@@ -14,6 +15,7 @@ import {
   withSkill,
 } from './chatComposer'
 import { createChatState, normalizeHistory } from './chat'
+import { ApiClient } from './client'
 import { notificationPermissionResponse, runtimeMatches } from './chatActions'
 import type { ChatItem } from './types'
 
@@ -57,6 +59,23 @@ describe('native fork targets', () => {
 })
 
 describe('real mobile composition', () => {
+  test('a picked command follows equivalent project paths on the same binding only', () => {
+    const host = { id: 'h', name: 'fixture', auth: 'lan' as const, url: 'http://127.0.0.1:3456' }
+    const original = new ApiClient(host, 'fixture')
+    const reopened = new ApiClient(host, 'fixture')
+    const command = { kind: 'workflow' as const, name: 'audit' }
+    const draft = '/audit 检查代码'
+    const picked = editComposerCommand({}, draft, command, original, 'C:\\project')
+    const edited = editComposerCommand(picked, draft + ' 与文档', undefined, reopened, 'c:/PROJECT/')
+    expect(edited.selectedCommand).toEqual(command)
+    expect(editComposerCommand(edited, draft, undefined, reopened, 'C:/other').selectedCommand).toBeUndefined()
+    const rotated = new ApiClient(host, 'rotated')
+    const stale = editComposerCommand(edited, draft, undefined, rotated, 'C:/project')
+    expect(stale.selectedCommand).toBeUndefined()
+    expect(editComposerCommand(stale, draft, undefined, original, 'C:/project').selectedCommand).toBeUndefined()
+    expect(editComposerCommand(stale, draft, command, rotated, 'C:/project').selectedCommand).toEqual(command)
+  })
+
   test('reloads desktop upload references as materials without exposing transport paths or offering lossy edits', () => {
     const path = '/tmp/profile/.claude/uploads/session/56e5975d-c6d6-4ab2-a6f2-2ac971e98908-native-output.txt'
     const prompt = `@"${path}" Read the attached file.`
@@ -121,6 +140,19 @@ describe('real mobile composition', () => {
     const message = buildComposerMessage('中'.repeat(360_000), [], false)
     expect(() => validateMessageSize(message, 'remote')).toThrow('1 MB')
     expect(() => validateMessageSize(message, 'lan')).not.toThrow()
+  })
+  test('checks the selected command against the final frame and counts its bytes in the remote budget', () => {
+    const selection = { kind: 'workflow', name: 'audit' } as const
+    const prompt = '/audit 检查代码'
+    for (const text of ['/audit-more 检查代码', 'Use a skill\n\n' + prompt, '/agent audit 检查代码']) {
+      expect(buildComposerMessage(text, [], false, [], selection)).not.toHaveProperty('selectedCommand')
+    }
+    expect(buildComposerMessage(prompt, [], true, [], selection)).not.toHaveProperty('selectedCommand')
+    const base = buildComposerMessage('/audit x', [], false)
+    const remaining = MESSAGE_LIMIT_BYTES.remote - JSON.stringify({ cseq: Number.MAX_SAFE_INTEGER, ...base }).length
+    const text = base.content + 'x'.repeat(remaining - 1)
+    expect(() => validateMessageSize(buildComposerMessage(text, [], false), 'remote')).not.toThrow()
+    expect(() => validateMessageSize(buildComposerMessage(text, [], false, [], selection), 'remote')).toThrow('1 MB')
   })
   test('retains durable ids and complete editable text, but rejects mixed-material edits and live forks', () => {
     const history = normalizeHistory([

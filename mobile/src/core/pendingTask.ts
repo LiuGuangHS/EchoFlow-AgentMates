@@ -1,3 +1,4 @@
+import { matchPromptCommand, type PromptCommandSelection } from '../../../src/shared/promptCommand'
 import type { ComposerReference } from './composerReferences'
 import { visibleMessageText, type ComposerAttachment } from './chatComposer'
 import type { ApiClient } from './client'
@@ -11,6 +12,7 @@ export type PendingTask = {
     agentProfile: 'standard' | 'lean'
   }
   content: string
+  selectedCommand?: PromptCommandSelection
   displayText?: string
   references?: ComposerReference[]
   runtime?: RuntimeConfig
@@ -25,9 +27,11 @@ export function putPendingTask(
   sessionId: string,
   task: PendingTask
 ) {
+  const selectedCommand = matchPromptCommand(task.content, task.selectedCommand)
   const snapshot: PendingTask = {
     ...(task.target && { target: { ...task.target } }),
     content: task.content,
+    ...(selectedCommand && { selectedCommand }),
     ...(task.displayText !== undefined ? { displayText: task.displayText } : {}),
     ...(task.references?.length ? { references: task.references.map((value) => ({ ...value })) } : {}),
     runtime: task.runtime && { ...task.runtime },

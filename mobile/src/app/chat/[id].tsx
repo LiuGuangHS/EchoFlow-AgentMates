@@ -1,4 +1,5 @@
 import { stripAgentTeamRequest } from '../../../../src/shared/agentTeamRequest'
+import { matchPromptCommand } from '../../../../src/shared/promptCommand'
 import { runtimeCatalog, serializeComposer, sessionTargets, validSessionTarget } from '../../core/composerReferences'
 import { runtimeAllows, runtimeInputError, runtimeTarget } from '../../core/chatRuntime'
 import { KeyboardViewport } from '../../ui/KeyboardViewport'
@@ -21,7 +22,9 @@ import { setSessionArchived } from '../../core/sessionArchive'
 import { ApiError, type ApiClient } from '../../core/client'
 import {
   buildComposerMessage,
+  editComposerCommand,
   forkTargetMessageId,
+  matchesCommandTarget,
   persistedMessageId,
   validateMessageSize,
   visibleMessageText,
@@ -241,8 +244,11 @@ function ChatSession({
   const [composer, setComposer] = useState<ComposerQueueState>(() => {
     const initial = initialTask && pendingTaskDraft(initialTask)
     const parked = initialTask ? undefined : parkedComposer(draftKey)
+    const draft = initial?.text ?? drafts.get(draftKey) ?? ''
+    const selectedCommand = matchPromptCommand(draft, initialTask?.selectedCommand ?? parked?.selectedCommand)
     return {
-      draft: initial?.text ?? drafts.get(draftKey) ?? '',
+      draft, selectedCommand,
+      commandTarget: selectedCommand && (initialTask?.target ?? parked?.commandTarget),
       attachments: initialTask?.attachments ?? parked?.attachments ?? [],
       references: initialTask?.references ?? parked?.references ?? [],
       team: initial?.team ?? parked?.team ?? false,
@@ -357,7 +363,10 @@ function ChatSession({
     saveComposerDraft(draftKey, next, drafts)
   }
   function clearDraft(nextQueue = leaving.current.queue) {
-    changeDraft({ draft: '', attachments: [], references: [], team: false, queue: nextQueue })
+    changeDraft({
+      draft: '', selectedCommand: undefined, commandTarget: undefined,
+      attachments: [], references: [], team: false, queue: nextQueue,
+    })
   }
   const checkFirstDelivery = useEffectEvent((value?: ChatState) => {
     const receipt = firstDelivery.current
@@ -687,6 +696,12 @@ function ChatSession({
     session?.workspaceState === 'worktree_removed' ||
     session?.workDirExists === false
   const lean = session?.agentProfile === 'lean'
+  // Session targets travel separately. Skill and plugin instructions precede the draft in the actual prompt.
+  const commandCatalog = !lean && !agy && runtimeCommands === undefined
+  const selectedCommand = commandCatalog && !team && references.every(ref => ref.kind === 'session') &&
+    matchesCommandTarget(composer.commandTarget, client, session?.workDir)
+    ? composer.selectedCommand
+    : undefined
   // A disabled team blocks this edit. Never disarm the unrelated composer draft.
   const editTeams = useTeamsSetting(rewindPreview?.team ? client : null, workbenchEpoch, false, () => {})
   const teamEditBlocked = rewindPreview?.team && runSheetReasons({ lean, teams: editTeams, local }).team
@@ -713,13 +728,16 @@ function ChatSession({
     deliveryUncertain: lastUser?.delivery === 'uncertain',
   }
   const queuePaused = queue.length ? queuePauseReason(queueGate) : ''
+  const queueTargetChanged = queue.some(item => item.target !== target ||
+    (item.commandTarget && (!commandCatalog || !matchesCommandTarget(item.commandTarget, client, session?.workDir))))
   function removeQueued(itemId: string) {
     const current = leaving.current
     replaceComposer({ ...current, queue: current.queue.filter(item => item.id !== itemId) })
   }
   const flushQueue = useEffectEvent(() => {
     const next = queue[0]
-    if (!next || next.target !== target || !canFlushQueue(queueGate, focused.current)) return
+    // A withdrawal or manual send can consume the head before this microtask runs.
+    if (!next || leaving.current.queue[0] !== next || queueTargetChanged || !canFlushQueue(queueGate, focused.current)) return
     if (dispatch(next.message, () => {}, restoreRejected(next))) {
       removeQueued(next.id)
       showLatest()
@@ -735,6 +753,7 @@ function ChatSession({
     }
   }, [
     queue,
+    queueTargetChanged,
     target,
     ready,
     state.turnActive,
@@ -760,10 +779,10 @@ function ChatSession({
     }
   }
   useEffect(() => {
-    if (!queue.some(item => item.target !== target)) return
+    if (!queueTargetChanged) return
     restoreQueue(leaving.current)
     queueMicrotask(() => setNotice('会话运行环境已变化，排队消息已退回输入框。'))
-  }, [target, queue, restoreQueue])
+  }, [queueTargetChanged, restoreQueue])
   useFocusEffect(
     useCallback(() => {
       focused.current = true
@@ -782,7 +801,7 @@ function ChatSession({
   )
   function sendQueuedNow(itemId: string) {
     const item = leaving.current.queue.find((value) => value.id === itemId)
-    if (!item || item.target !== target || !ready || state.turnActive || waitingForDecision || pendingUser) return
+    if (!item || queueTargetChanged || item.target !== target || !ready || state.turnActive || waitingForDecision || pendingUser) return
     if (dispatch(item.message, setError, restoreRejected(item))) {
       removeQueued(itemId)
       showLatest()
@@ -792,7 +811,7 @@ function ChatSession({
   function guideQueued(itemId: string) {
     const item = leaving.current.queue.find(value => value.id === itemId)
     const channel = transport.current
-    if (!focused.current || !item || item.target !== target || !channel ||
+    if (!focused.current || !item || queueTargetChanged || item.target !== target || !channel ||
         runtimeTarget(channel.state) !== target || draftOwner.aborted || deleted.current) return
     const runId = state.runtimeUsage?.runId
     if (agy && (!runId || agy.state !== 'active')) return
@@ -1047,7 +1066,7 @@ function ChatSession({
         return
       }
       const message = edit?.message ?? (task && buildComposerMessage(
-        task.content, task.attachments, false, sessionTargets(task.references, hostId, id)
+        task.content, task.attachments, false, sessionTargets(task.references, hostId, id), selectedCommand
       ))
       if (!message) return
       validateCliInputSize(message, edit?.client.host.auth ?? host?.auth ?? 'lan')
@@ -1293,16 +1312,20 @@ function ChatSession({
   /** Returns true when the draft was sent or queued (and is being cleared). */
   function submit(): boolean {
     if (!mounted.current || workspaceMissing || draftOwner.aborted || deleted.current || leaving.current !== composer) return false
+    if (selectedCommand && (workbench?.client !== client || workbenchEpoch !== connectionEpoch.current)) return false
     cancelFirstTask(handoff.current)
     try {
       if (agy && (references.length || team)) throw new Error('请移除引用和团队选项，再发送给 Antigravity。')
-      const message = buildComposerMessage(serializeComposer(draft, references), attachments, team, sessionTargets(references, hostId, id))
+      const message = buildComposerMessage(
+        serializeComposer(draft, references), attachments, team, sessionTargets(references, hostId, id), selectedCommand
+      )
       const blocked = runtimeInputError(agy, message)
       if (blocked) throw new Error(blocked)
       if (agy) validateMessageSize(message, host?.auth ?? 'lan')
       else validateCliInputSize(message, host?.auth ?? 'lan')
       const item = {
         id: `queued-${++queueSeq.current}`, target, text: draft.trim(), attachments, team, references, message,
+        ...(message.selectedCommand && { commandTarget: composer.commandTarget }),
       }
       if (busy) {
         if (approval) return false
@@ -2213,7 +2236,9 @@ function ChatSession({
             references={references}
             onReferences={(value) => changeDraft({ references: value })}
             draft={draft}
-            onDraft={(value) => changeDraft({ draft: value })}
+            onDraft={(draft, selection) => changeDraft({
+              draft, ...editComposerCommand(leaving.current, draft, selection, client, session?.workDir),
+            })}
             attachments={attachments}
             onAttachments={(value) => {
               // 换了材料，之前关于材料的错误就过时了。

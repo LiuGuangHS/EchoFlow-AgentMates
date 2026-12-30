@@ -35,7 +35,7 @@ import {
 } from '../../core/newTask'
 import { putPendingTask, takePendingTask } from '../../core/pendingTask'
 import { saveComposerDraft } from '../chat/queue'
-import { buildComposerMessage } from '../../core/chatComposer'
+import { buildComposerMessage, editComposerCommand, matchesCommandTarget } from '../../core/chatComposer'
 import { validateCliInputSize } from '../../core/chat'
 import {
   checkRuntimeProvider,
@@ -291,7 +291,8 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
     return owner.current === destination && currentDraft.current.key === composer.key &&
       currentDraft.current.editor === composer.editor && !store.owner.aborted && !submitted.current
   }
-  function changeDraft(changes: Partial<Pick<typeof composer, 'draft' | 'project' | 'attachments' | 'references' | 'team'>>) {
+  function changeDraft(changes: Partial<Pick<typeof composer,
+    'draft' | 'project' | 'attachments' | 'references' | 'team' | 'selectedCommand' | 'commandTarget'>>) {
     if (!ownsEditor() || !ensureCurrent()) return
     // The remove actions on chips stay available while the editor is locked.
     if (creating.current && !(currentDraft.current === composer && (
@@ -301,6 +302,10 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
     if (changes.project !== undefined) openingPhoneProject.current = false
     const previous = currentDraft.current
     const next = { ...previous, ...changes }
+    if (next.project.trim() !== previous.project.trim()) {
+      next.selectedCommand = undefined
+      next.commandTarget = undefined
+    }
     // 只在首问内容变化时换号。项目名和运行选项由服务端按原请求核对。
     if (next.draft !== previous.draft || next.team !== previous.team ||
         !sameItems(previous.attachments, next.attachments) || !sameItems(previous.references, next.references))
@@ -388,7 +393,11 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
     onPosting?.(true)
     setError('')
     try {
-      const message = buildComposerMessage(serializeComposer(content, references), attachments, teamOn, sessionTargets(references, hostId))
+      const selectedCommand = !lean && references.every(ref => ref.kind === 'session') &&
+        matchesCommandTarget(composer.commandTarget, client, workDir) ? composer.selectedCommand : undefined
+      const message = buildComposerMessage(
+        serializeComposer(content, references), attachments, teamOn, sessionTargets(references, hostId), selectedCommand
+      )
       validateCliInputSize(message, client.host.auth)
       if (local) {
         const provider = runtime?.config.providerId
@@ -431,6 +440,7 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
       const pending = putPendingTask(hostId, result.sessionId, {
         target: { client, workDir: result.workDir ?? workDir, permissionMode: mode, agentProfile: profile },
         content: message.content,
+        selectedCommand: message.selectedCommand,
         displayText: content,
         references,
         attachments,
@@ -442,6 +452,7 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
       if (!opened && !store.owner.aborted && takePendingTask(hostId, result.sessionId, pending)) {
         saveComposerDraft(`${hostId}:${result.sessionId}`, {
           draft: content, attachments, references, team: teamOn,
+          selectedCommand: pending.selectedCommand, commandTarget: pending.target,
         }, drafts)
       }
     } catch (e) {
@@ -575,7 +586,9 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
           workDir={workDir}
           runtime={runtime?.config}
           draft={content}
-          onDraft={draft => changeDraft({ draft })}
+          onDraft={(draft, selection) => changeDraft({
+            draft, ...editComposerCommand(currentDraft.current, draft, selection, client, workDir),
+          })}
           references={references}
           onReferences={references => changeDraft({ references })}
           attachments={attachments}

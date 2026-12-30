@@ -1283,6 +1283,189 @@ test('a chat losing focus after unpairing cannot park the removed device draft a
   `)
 })
 
+test.each(['binding', 'directory'])('a changed first task %s cannot transfer a command to manual recovery', reason => {
+  runChat(firstTask + `
+    const content = '/audit 检查代码'
+    const selectedCommand = { kind: 'workflow', name: 'audit' }
+    const original = client
+    original.sameConnection = other => other === original
+    const reason = ${JSON.stringify(reason)}
+    if (reason === 'binding') client = { ...original }
+    client.get = async () => ({ id: route.id, messageCount: 0, workDir: reason === 'directory' ? '/other' : '/project' })
+    const target = { client: original, workDir: '/project', permissionMode: 'default', agentProfile: 'standard' }
+    putPendingTask(host.id, route.id, { content, selectedCommand, target, attachments: [attachment] })
+    accepted = true
+    await enterChat()
+    assert.deepEqual(sends, [])
+    assert.equal(composer().draft, content)
+    assert.equal(composer().onSend(), true)
+    assert.deepEqual(sends, [buildComposerMessage(content, [attachment], false)])
+  `)
+})
+
+test('replacing the chat binding retires the previous send callback for a picked command', () => {
+  runChat(runtimeScenario + `
+    const original = client
+    original.sameConnection = other => other === original
+    const content = '/audit 检查代码'
+    composer().onDraft(content, { kind: 'workflow', name: 'audit' })
+    const oldSend = composer().onSend
+    client = { ...original }
+    await enterChat()
+    assert.equal(oldSend(), false)
+    assert.deepEqual(sends, [])
+    assert.equal(composer().draft, content)
+    assert.equal(composer().onSend(), true)
+    assert.deepEqual(sends, [{ type: 'user_message', content }])
+  `)
+})
+
+test('changing the connection while busy withdraws a picked command before the next automatic send', () => {
+  runChat(runtimeScenario + `
+    const original = client
+    original.sameConnection = other => other === original
+    const release = focuses.map(focus => focus())
+    const content = '/audit 检查代码'
+    running = true
+    composer().onDraft(content, { kind: 'workflow', name: 'audit' })
+    assert.equal(composer().onSend(), true)
+    await flushEffects()
+    running = false
+    client = { ...original }
+    await enterChat()
+    assert.deepEqual(sends, [])
+    assert.equal(composer().draft, content)
+    composer().onDraft(content + ' 增补')
+    assert.equal(composer().onSend(), true)
+    assert.deepEqual(sends, [{ type: 'user_message', content: content + ' 增补' }])
+    for (const cleanup of release) cleanup?.()
+  `)
+})
+
+test('withdrawing a picked command before the scheduled flush cancels automatic delivery', () => {
+  runChat(runtimeScenario + `
+    const release = focuses.map(focus => focus())
+    const selectedCommand = { kind: 'workflow', name: 'audit' }
+    const content = '/audit 检查代码'
+    running = true
+    composer().onDraft(content, selectedCommand)
+    assert.equal(composer().onSend(), true)
+    await flushEffects()
+    const queued = find(composer().above, 'QueuedMessages').props
+    running = false
+    const idle = flushEffects()
+    queued.onWithdraw(queued.items[0].id)
+    await idle
+    assert.deepEqual(sends, [])
+    assert.equal(composer().onSend(), true)
+    assert.deepEqual(sends, [{ type: 'user_message', content, selectedCommand }])
+    for (const cleanup of release) cleanup?.()
+  `)
+})
+
+test('leaving a busy chat parks a single picked message for manual delivery after reopening', () => {
+  runChat(runtimeScenario + `
+    running = true
+    const selectedCommand = { kind: 'agent', name: 'reviewer' }
+    const content = '/agent reviewer 检查代码'
+    composer().onDraft(content, selectedCommand)
+    assert.equal(composer().onSend(), true)
+    await flushEffects()
+    leaveChat()
+    running = false
+    await enterChat()
+    assert.deepEqual(sends, [])
+    assert.equal(composer().draft, content)
+    assert.equal(composer().onSend(), true)
+    assert.deepEqual(sends, [{ type: 'user_message', content, selectedCommand }])
+    leaveChat()
+    await enterChat()
+    assert.equal(composer().draft, '')
+    assert.equal(sends.length, 1)
+  `)
+})
+
+test('native command picks stay with one draft through argument edits, busy queues and withdrawal', () => {
+  runChat(runtimeScenario + `
+    const { applyBringSelection, agentBringItems, workflowBringItems } = require('./src/ui/compose/bringModel')
+    const reference = { kind: 'session', hostId: host.id, id: 'prior', name: 'prior', displayName: 'Private', modelText: '', description: '' }
+    const file = { id: 'fixture', type: 'file', name: 'note.txt', data: 'YQ==', mimeType: 'text/plain', bytes: 1 }
+    const pick = item => {
+      const next = applyBringSelection({ draft: '检查代码', initial: [], selected: [item] })
+      composer().onDraft(next.draft, next.selectedCommand)
+      composer().onReferences([reference])
+      composer().onAttachments([file])
+    }
+    running = true
+    pick(agentBringItems([{ agentType: 'reviewer' }])[0])
+    composer().onDraft('/agent reviewer 修改正文')
+    assert.equal(composer().onSend(), true)
+    assert.equal(sends.length, 0)
+    const queued = find(composer().above, 'QueuedMessages').props
+    const frame = queued.items[0].message
+    assert.deepEqual(frame.selectedCommand, { kind: 'agent', name: 'reviewer' })
+    assert.equal(frame.content, '/agent reviewer 修改正文')
+    assert.deepEqual(frame.sessionReferences, [{ sessionId: 'prior' }])
+    assert.equal(frame.attachments[0].data, 'YQ==')
+    queued.onWithdraw(queued.items[0].id)
+    running = false
+    assert.equal(composer().onSend(), true)
+    assert.deepEqual(sends, [frame])
+    composer().onDraft(frame.content)
+    assert.equal(composer().onSend(), true)
+    assert.equal(sends.at(-1).selectedCommand, undefined)
+
+    const workflow = workflowBringItems([{ name: 'audit' }])[0]
+    pick(workflow)
+    const editor = composer()
+    editor.onDraft('/audit-more 修改')
+    editor.onDraft('/audit 检查代码')
+    assert.equal(composer().onSend(), true)
+    assert.equal(sends.at(-1).selectedCommand, undefined)
+    running = true
+    pick(workflow)
+    assert.equal(composer().onSend(), true)
+    const queuedFlow = find(composer().above, 'QueuedMessages').props
+    running = false
+    composer().onDraft('下一条')
+    const sendNow = find(composer().above, 'QueuedMessages').props.onSendNow
+    sendNow(queuedFlow.items[0].id)
+    sendNow(queuedFlow.items[0].id)
+    assert.equal(sends.length, 4)
+    assert.deepEqual(sends.at(-1).selectedCommand, { kind: 'workflow', name: 'audit' })
+    assert.equal(composer().draft, '下一条')
+  `)
+})
+
+test('a busy native chat flushes the original command once and never applies it to a merged draft', () => {
+  runChat(runtimeScenario + `
+    const release = focuses.map(focus => focus())
+    const selection = { kind: 'workflow', name: 'audit' }
+    const content = '/audit 检查代码'
+    running = true
+    composer().onDraft(content, selection)
+    composer().onSend()
+    composer().onDraft('下一条')
+    await flushEffects()
+    assert.deepEqual(sends, [])
+    running = false
+    await flushEffects()
+    await flushEffects()
+    assert.deepEqual(sends, [{ type: 'user_message', content, selectedCommand: selection }])
+    assert.equal(composer().draft, '下一条')
+    running = true
+    composer().onDraft(content, selection)
+    composer().onSend()
+    composer().onDraft('单独的草稿')
+    const queued = find(composer().above, 'QueuedMessages').props
+    queued.onWithdraw(queued.items[0].id)
+    running = false
+    assert.equal(composer().onSend(), true)
+    assert.deepEqual(sends[1], { type: 'user_message', content: content + '\\n\\n单独的草稿' })
+    for (const cleanup of release) cleanup?.()
+  `)
+})
+
 test('session references stay separate from prompts through enqueue and withdrawal and cannot cross computers', () => {
   runChat(runtimeScenario + `
     const reference = { kind: 'session', hostId: host.id, id: 'other', displayName: 'Private title', name: 'other', modelText: 'unsafe', description: '' }
