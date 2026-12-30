@@ -54,6 +54,8 @@ bun run dev:browser
 
 构建会导出手机 H5，需预先准备 `mobile/` 的锁定依赖。安装移动依赖须先获授权。目录包还需 Node ≥ 24.9.0 和独立的 harness 依赖。联网准备阶段在仓库根目录运行 `npm --prefix harness ci` 和 `node desktop/node_modules/electron/install.js`，再使用下方离线目录打包入口。[依赖准备](../docs/internals/contributing.md)
 
+`electron:dev` 和 `build` 均从 `src/preview-agent/index.ts` 生成 `resources/preview-agent.js`。
+
 ```bash
 # renderer、TypeScript 和 H5
 bun run build

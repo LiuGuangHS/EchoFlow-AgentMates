@@ -32,7 +32,9 @@ Electron main
 - **CLI subprocess** executes model requests, tool calls, and agent orchestration.
 - **Adapter sidecar** bridges IM platform messages into the same server and CLI sessions.
 
-Electron hosts the desktop app. The build stages icons, the preview script, and native executables under `desktop/src-tauri/`.
+Icon sources live in `desktop/resources/`. Both development startup and packaging compile `desktop/src/preview-agent/index.ts` into `resources/preview-agent.js`. Electron reads the icons and preview script from `app.asar`.
+
+The build stages native executables in `desktop/src-tauri/binaries/`.
 
 ## Current stack
 

@@ -1209,7 +1209,7 @@ function inspectWindowsArtifacts(rootDir: string, report: PackageSmokeReport, op
     const iconRecord = { label: 'Windows application and taskbar icons', path: toRelative(rootDir, executable) }
     let iconProbeRoot: string | undefined
     try {
-      const expectedIconPath = join(rootDir, 'desktop', 'src-tauri', 'icons', 'icon.ico')
+      const expectedIconPath = join(rootDir, 'desktop', 'resources', 'icons', 'icon.ico')
       const expectedIcon = readFileSync(expectedIconPath)
       if (!readFileSync(shellIcon).equals(expectedIcon)) throw new Error('The taskbar ICO differs from the application ICO')
       if (!existsSync(executable)) throw new Error('The Windows app executable is missing')

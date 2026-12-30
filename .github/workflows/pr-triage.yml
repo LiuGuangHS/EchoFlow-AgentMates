@@ -103,8 +103,12 @@ jobs:
             if (filenames.some(file => file.startsWith('src/tools/') || file.startsWith('src/utils/'))) {
               riskNotes.push('Agent/model runtime path changed: use mock/request-shape tests in PR and maintainer live-model smoke before release.')
             }
-            if (filenames.some((file) => file.startsWith('desktop/src-tauri/'))) {
-              riskNotes.push('Legacy native resources changed: inspect Electron sidecar/package output and package-smoke results.')
+            if (filenames.some((file) =>
+              file.startsWith('desktop/src-tauri/') ||
+              file.startsWith('desktop/resources/') ||
+              file.startsWith('desktop/src/preview-agent/')
+            )) {
+              riskNotes.push('Desktop package resources changed: inspect Electron sidecar/package output and package-smoke results.')
             }
             if (filenames.some((file) => file.startsWith('desktop/src/stores/') || file.startsWith('desktop/src/api/'))) {
               riskNotes.push('Desktop state/API layer changed: verify store persistence, WebSocket behavior, and startup errors.')

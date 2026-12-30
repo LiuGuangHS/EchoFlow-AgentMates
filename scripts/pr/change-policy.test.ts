@@ -41,6 +41,16 @@ test('only a single existing skill test without import consumers qualifies for m
   expect(canFocusSkillTests(['src/skills/bundled/loop.ts'], [])).toBe(false)
 })
 
+test.each([
+  'desktop/src-tauri/Cargo.toml',
+  'desktop/src-tauri/icons/icon.ico',
+  'desktop/resources/icons/icon.ico',
+  'desktop/resources/app-icon.svg',
+  'desktop/src/preview-agent/index.ts',
+])('routes desktop package input %s to native checks', file => {
+  expect(evaluateChangePolicy([file]).checks.desktopNative).toBe(true)
+})
+
 test('platform-specific builds retain native packaging while shared changes also require Swift', () => {
   const windows = 'native/agent-desktop/crates/windows/src/lib.rs'
   const swift = 'native/cu-helper/Package.swift'
@@ -762,6 +772,7 @@ describe('agent guidance check selection', () => {
     'desktop/electron/services',
     'desktop/scripts',
     'desktop/src-tauri/resources',
+    'desktop/resources',
     'native/agent-desktop/src',
     'src/server/ws',
     'src/server/config/provider',

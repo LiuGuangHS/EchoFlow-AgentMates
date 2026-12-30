@@ -163,16 +163,16 @@ async function generate() {
   if (process.argv.includes('--installer-bitmaps-only')) return
 
   const publicDir = path.join(root, 'desktop', 'public')
-  const tauriDir = path.join(root, 'desktop', 'src-tauri')
-  const tauriIcons = path.join(tauriDir, 'icons')
+  const desktopResources = path.join(root, 'desktop', 'resources')
+  const desktopIcons = path.join(desktopResources, 'icons')
   const mobileAssets = path.join(root, 'mobile', 'assets')
   const docsImages = path.join(root, 'docs', 'images')
 
   for (const file of [
     path.join(publicDir, 'app-icon.svg'),
-    path.join(tauriDir, 'app-icon.svg'),
-    path.join(tauriDir, 'app-icon-macos.svg'),
-    path.join(tauriIcons, 'tray', 'tray.svg'),
+    path.join(desktopResources, 'app-icon.svg'),
+    path.join(desktopResources, 'app-icon-macos.svg'),
+    path.join(desktopIcons, 'tray', 'tray.svg'),
     path.join(docsImages, 'app-icon.svg'),
     path.join(docsImages, 'app-icon-dark.svg'),
   ]) copy(file, sourceSvgText)
@@ -186,14 +186,14 @@ async function generate() {
     ['apple-touch-icon.png', 180],
   ] as const) await renderPng(path.join(publicDir, name), size)
 
-  await renderPng(path.join(tauriDir, 'app-icon.png'), 1024)
-  await renderPng(path.join(tauriIcons, 'icon.png'), 512)
-  for (const size of [32, 64, 128, 256, 512]) await renderPng(path.join(tauriIcons, size + 'x' + size + '.png'), size)
-  await renderPng(path.join(tauriIcons, '128x128@2x.png'), 256)
+  await renderPng(path.join(desktopResources, 'app-icon.png'), 1024)
+  await renderPng(path.join(desktopIcons, 'icon.png'), 512)
+  for (const size of [32, 64, 128, 256, 512]) await renderPng(path.join(desktopIcons, size + 'x' + size + '.png'), size)
+  await renderPng(path.join(desktopIcons, '128x128@2x.png'), 256)
   for (const size of [30, 44, 71, 89, 107, 142, 150, 284, 310]) {
-    await renderPng(path.join(tauriIcons, 'Square' + size + 'x' + size + 'Logo.png'), size)
+    await renderPng(path.join(desktopIcons, 'Square' + size + 'x' + size + 'Logo.png'), size)
   }
-  await renderPng(path.join(tauriIcons, 'StoreLogo.png'), 50)
+  await renderPng(path.join(desktopIcons, 'StoreLogo.png'), 50)
 
   const iosSizes: Record<string, number> = {
     'AppIcon-20x20@1x.png': 20,
@@ -216,7 +216,7 @@ async function generate() {
     'AppIcon-512@2x.png': 1024,
   }
   for (const [name, size] of Object.entries(iosSizes)) {
-    await renderPng(path.join(tauriIcons, 'ios', name), size, '#FFFFFF')
+    await renderPng(path.join(desktopIcons, 'ios', name), size, '#FFFFFF')
   }
 
   for (const [name, size] of [
@@ -226,16 +226,16 @@ async function generate() {
     ['mipmap-xxhdpi', 144],
     ['mipmap-xxxhdpi', 192],
   ] as const) {
-    const destination = path.join(tauriIcons, 'android', name)
+    const destination = path.join(desktopIcons, 'android', name)
     for (const file of ['ic_launcher.png', 'ic_launcher_foreground.png', 'ic_launcher_round.png']) {
       await renderPng(path.join(destination, file), size)
     }
   }
 
-  await renderPng(path.join(tauriIcons, 'tray', 'tray.png'), 16)
-  await renderPng(path.join(tauriIcons, 'tray', 'tray@2x.png'), 32)
-  await writeWindowsIcon(path.join(tauriIcons, 'icon.ico'))
-  await writeMacIcon(path.join(tauriIcons, 'icon.icns'))
+  await renderPng(path.join(desktopIcons, 'tray', 'tray.png'), 16)
+  await renderPng(path.join(desktopIcons, 'tray', 'tray@2x.png'), 32)
+  await writeWindowsIcon(path.join(desktopIcons, 'icon.ico'))
+  await writeMacIcon(path.join(desktopIcons, 'icon.icns'))
 
   await renderPng(path.join(mobileAssets, 'icon.png'), 1024)
   await adaptiveForegroundPng(path.join(mobileAssets, 'icon-foreground.png'), 1024)

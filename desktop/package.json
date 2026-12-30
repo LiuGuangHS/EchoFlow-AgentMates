@@ -43,8 +43,8 @@
       "dist/m/assets/node_modules/**",
       "src-tauri/binaries/**",
       "!src-tauri/binaries/installer-storage-recovery-*",
-      "src-tauri/icons/**",
-      "src-tauri/resources/preview-agent.js",
+      "resources/icons/**",
+      "resources/preview-agent.js",
       "package.json"
     ],
     "mac": {
@@ -53,7 +53,7 @@
         "dmg",
         "zip"
       ],
-      "icon": "src-tauri/icons/icon.icns",
+      "icon": "resources/icons/icon.icns",
       "hardenedRuntime": true,
       "gatekeeperAssess": false,
       "extendInfo": {
@@ -71,10 +71,10 @@
     },
     "win": {
       "target": "nsis",
-      "icon": "src-tauri/icons/icon.ico",
+      "icon": "resources/icons/icon.ico",
       "extraResources": [
         {
-          "from": "src-tauri/icons/icon.ico",
+          "from": "resources/icons/icon.ico",
           "to": "app-icon.ico"
         },
         {
@@ -102,7 +102,7 @@
         "AppImage",
         "deb"
       ],
-      "icon": "src-tauri/icons",
+      "icon": "resources/icons",
       "category": "Development",
       "maintainer": "LiuGuangHS <zhijun2003@users.noreply.github.com>"
     },
@@ -138,7 +138,7 @@
     "test:windows-storage-recovery": "powershell -NoLogo -NoProfile -ExecutionPolicy Bypass -File ./build/recover-legacy-install-data.ps1 -SelfTest",
     "build:linux-x64": "bash ./scripts/build-linux.sh",
     "build:linux-arm64": "LINUX_ARCH=arm64 bash ./scripts/build-linux.sh",
-    "electron:dev": "bun run build:electron && bun run ./scripts/electron-dev.ts",
+    "electron:dev": "bun run build:preview-agent && bun run build:electron && bun run ./scripts/electron-dev.ts",
     "electron:build": "bun run build:sidecars && bun run build && bun run build:electron",
     "electron:package": "bun run prepare:cloudflared && bun run clean:electron-output && bun run electron:build && node ./node_modules/electron-builder/out/cli/cli.js --publish never",
     "electron:package:dir": "bun run ./scripts/package-electron-directory.ts",

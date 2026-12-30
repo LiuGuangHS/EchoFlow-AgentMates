@@ -163,7 +163,7 @@ function writeWindowsBranding(rootDir: string, unpackedDir: string) {
   const icon = 'synthetic application ICO'
   writeFile(rootDir, `${unpackedDir}/EchoFlow AgentMates.exe`, 'synthetic branded executable')
   writeFile(rootDir, `${unpackedDir}/resources/app-icon.ico`, icon)
-  writeFile(rootDir, 'desktop/src-tauri/icons/icon.ico', icon)
+  writeFile(rootDir, 'desktop/resources/icons/icon.ico', icon)
 }
 
 const tempDirs: string[] = []

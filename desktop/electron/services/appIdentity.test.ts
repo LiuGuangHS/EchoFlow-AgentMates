@@ -37,7 +37,7 @@ describe('Windows window and pinned taskbar identity', () => {
     const resourcesPath = path.join(root, 'resources')
     const executablePath = path.join(root, 'EchoFlow Code.exe')
     const externalIcon = path.join(resourcesPath, 'app-icon.ico')
-    const bundledIcon = path.join(desktopRoot, 'src-tauri', 'icons', 'icon.ico')
+    const bundledIcon = path.join(desktopRoot, 'resources', 'icons', 'icon.ico')
     const write = (file: string) => {
       mkdirSync(path.dirname(file), { recursive: true })
       writeFileSync(file, 'icon')

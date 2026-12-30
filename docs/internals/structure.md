@@ -55,7 +55,8 @@ order: 3
 │   ├── sidecars/
 │   │   └── agentmates-sidecar.ts       # server / cli / adapters 统一入口
 │   ├── scripts/                    # 构建、打包和资源准备
-│   └── src-tauri/                  # 应用图标、预览脚本和原生程序
+│   ├── resources/                  # 应用图标和生成的预览脚本
+│   └── src-tauri/binaries/         # 原生程序
 ├── adapters/
 │   ├── common/                     # 配置、配对、消息与 WS 共享层
 │   ├── telegram/

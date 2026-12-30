@@ -54,7 +54,7 @@ PKG_DIR="$(cd -P "$(dirname "$SCRIPT_SOURCE")" >/dev/null 2>&1 && pwd)"
 BUILD_CONFIG="release"
 BUILD_DIR="$PKG_DIR/.build"
 # Reuse the desktop brand asset so both Privacy lists show the product logo.
-APP_ICON_PATH="$PKG_DIR/../../desktop/src-tauri/icons/icon.icns"
+APP_ICON_PATH="$PKG_DIR/../../desktop/resources/icons/icon.icns"
 
 BUNDLE_ID="${CU_HELPER_BUNDLE_ID:-com.echoflow.agentmates.computer-use}"
 ARCH="${CU_HELPER_ARCH:-$(uname -m)}"

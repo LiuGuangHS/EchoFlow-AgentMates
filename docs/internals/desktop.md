@@ -34,7 +34,9 @@ Electron main
 - **CLI 子进程** 执行模型请求、工具调用和 Agent 编排。
 - **Adapter Sidecar** 把 IM 平台消息桥接到同一套 Server/CLI 会话。
 
-Electron 负责桌面宿主能力。图标、预览脚本和原生程序的构建输入位于 `desktop/src-tauri/`。
+图标源文件位于 `desktop/resources/`。开发启动和打包都会把 `desktop/src/preview-agent/index.ts` 编译为 `resources/preview-agent.js`。Electron 从 `app.asar` 读取图标和预览脚本。
+
+原生程序的构建输入位于 `desktop/src-tauri/binaries/`。
 
 ## 当前技术栈
 

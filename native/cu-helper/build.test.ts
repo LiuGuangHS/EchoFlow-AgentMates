@@ -5,7 +5,7 @@ import path from 'node:path'
 import { createSandboxedTestEnvironment } from '../../scripts/pr/test-environment'
 
 const buildScript = path.resolve(import.meta.dirname, 'build.sh')
-const productIcon = path.resolve(import.meta.dirname, '../../desktop/src-tauri/icons/icon.icns')
+const productIcon = path.resolve(import.meta.dirname, '../../desktop/resources/icons/icon.icns')
 const fixtureDirectories: string[] = []
 const resourceBundleName = 'cu-helper_agentmates-computer-use.bundle'
 

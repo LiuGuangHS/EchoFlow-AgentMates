@@ -287,7 +287,7 @@ function petPreloadPath() {
 }
 
 function previewAgentPath() {
-  return path.join(appRoot(), 'src-tauri', 'resources', 'preview-agent.js')
+  return path.join(appRoot(), 'resources', 'preview-agent.js')
 }
 
 function rendererEntry() {

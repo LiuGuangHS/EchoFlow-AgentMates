@@ -5,6 +5,7 @@ import { createRequire } from 'node:module'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { createSandboxedTestEnvironment } from '../../scripts/pr/test-environment'
 import { packageElectronDirectory } from './package-electron-directory'
 import { createCuHelperBuildEnv } from './cu-helper-build-target'
 import { codesignTimestampArgument, resolveStableSigningIdentity } from './sign-identity'
@@ -80,6 +81,27 @@ describe('offline current-platform Electron directory packaging', () => {
       env: { ELECTRON_RUN_AS_NODE: '1', NODE_OPTIONS: '' },
     })
     for (const call of f.run.mock.calls.slice(1)) expect(call[2]).toMatchObject({ cwd: f.desktopRoot, stdio: 'inherit' })
+  })
+
+  it('builds a missing preview agent and preserves the last valid file on failure', () => {
+    const { desktopRoot, write } = fixture()
+    const resources = path.join(desktopRoot, 'resources')
+    const script = path.join(import.meta.dirname, 'build-preview-agent.ts')
+    const env = createSandboxedTestEnvironment(path.join(desktopRoot, '..', 'home'))
+    const build = () => spawnSync('bun', ['--no-env-file', script], { cwd: desktopRoot, env, encoding: 'utf8' })
+
+    mkdirSync(resources)
+    write('src/preview-agent/index.ts', 'window.previewMarker = "ready"')
+    const first = build()
+    expect(first.status, first.stderr).toBe(0)
+    const output = path.join(resources, 'preview-agent.js')
+    const original = readFileSync(output, 'utf8')
+    expect(original).toContain('ready')
+
+    write('src/preview-agent/index.ts', 'window.previewMarker = ')
+    expect(build().status).toBe(1)
+    expect(readFileSync(output, 'utf8')).toBe(original)
+    expect(readdirSync(resources)).toEqual(['preview-agent.js'])
   })
 
   it.each(targets)('copies the native worker beside the sidecar for %s/%s', async (platform, arch) => {
