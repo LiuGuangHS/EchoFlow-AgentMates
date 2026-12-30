@@ -21,6 +21,7 @@ import * as handler from '../ws/handler.js'
 import { startServer, stopServerRuntimeForShutdown } from '../serverRuntime.js'
 import { ensureCliSessionStartedForControl } from '../ws/handler.js'
 import { StandaloneIm } from '../services/standaloneIm.js'
+import { phoneWorkflowRecording } from './fixtures/phoneWorkflow.js'
 
 const original = { ...process.env }
 const execPath = process.execPath
@@ -850,6 +851,45 @@ test('phone schedules persist, resume after restart and deliver each occurrence 
   }
 })
 
+test('the local workspace browses installed extensions and uses the same project for Agent edits and chat', async () => {
+  const cwd = join(project, 'Notes')
+  const folder = join(cwd, '.claude', 'skills', 'proofread')
+  await mkdir(folder, { recursive: true })
+  await writeFile(join(folder, 'SKILL.md'), '---\ndescription: Check text\n---\nRead my notes.')
+  const get = (path: string, dir = cwd) => fetch(base + '/api/' + path +
+    (path.includes('?') ? '&' : '?') + new URLSearchParams({ cwd: dir }), { headers })
+  for (const path of ['skills', 'skills/detail?source=project&name=proofread', 'plugins', 'plugins/detail?id=missing', 'agents']) {
+    expect((await get(path, sandbox.home)).status).toBe(400)
+  }
+  expect(await (await get('skills')).json()).toMatchObject({ skills: [
+    { name: 'proofread', source: 'project', description: 'Check text' },
+  ] })
+  const skill = await get('skills/detail?source=project&name=proofread')
+  expect(await skill.json()).toMatchObject({ detail: { files: [{ path: 'SKILL.md', body: 'Read my notes.' }] } })
+  expect((await get('skills/detail?source=project&name=proofread', project)).status).toBe(404)
+  expect(await (await get('plugins')).json()).toMatchObject({ plugins: [], marketplaces: [] })
+  expect((await get('plugins/detail?id=missing')).status).toBe(404)
+  expect((await fetch(base + '/api/plugins/reload', { method: 'POST', headers })).status).toBe(404)
+  const agents = base + '/api/agents'
+  const agent = { name: 'note-helper', description: 'Read notes', systemPrompt: 'Summarize my notes.', scope: 'project', cwd }
+  const post = (input: object) => fetch(agents, { method: 'POST', headers, body: JSON.stringify(input) })
+  expect((await fetch(agents, { method: 'POST', body: JSON.stringify(agent) })).status).toBe(401)
+  expect((await post({ ...agent, cwd: sandbox.home })).status).toBe(400)
+  const { mobileAgentEditing } = await (await get('agents')).json()
+  expect(mobileAgentEditing).toEqual({ cwd, user: true, project: true })
+  const created = await post(agent)
+  expect(created.status).toBe(201)
+  const { target } = (await created.json()).agent
+  expect(target).toBe(join(cwd, '.claude', 'agents', 'note-helper.md'))
+  const update = { cwd, target, scope: 'project', systemPrompt: 'Review my notes.' }
+  const url = agents + '/note-helper'
+  expect((await fetch(url, { method: 'PUT', headers, body: JSON.stringify(update) })).status).toBe(200)
+  expect((await fetch(url, { method: 'DELETE', headers })).status).toBe(404)
+  const helper = expect.objectContaining({ agentType: 'note-helper', editable: true, systemPrompt: update.systemPrompt })
+  expect((await (await get('agents')).json()).activeAgents).toContainEqual(helper)
+  expect((await (await get('agents', project)).json()).activeAgents).not.toContainEqual(helper)
+})
+
 test('the phone composer lists agents and workflows for the selected project', async () => {
   const query = '?cwd=' + encodeURIComponent(project)
   const agents = await fetch(base + '/api/agents' + query, { headers })
@@ -858,6 +898,32 @@ test('the phone composer lists agents and workflows for the selected project', a
   const workflows = await fetch(base + '/api/workflows' + query, { headers })
   expect(workflows.status).toBe(200)
   expect(await workflows.json()).toMatchObject({ workflows: expect.any(Array) })
+})
+
+test('the authenticated phone saves a completed workflow from its original session as a project command', async () => {
+  const cwd = join(project, 'Release')
+  const { sessionId, filePath } = await createPhoneSession([], cwd)
+  const request = { sessionId, runId: 'wf_12345678-aaa', taskId: 'task-a', scope: 'project', name: 'check-release' }
+  const run = phoneWorkflowRecording(join(dirname(filePath), sessionId), sessionId, cwd, request.runId, request.taskId)
+  await mkdir(dirname(run.scriptPath), { recursive: true })
+  await writeFile(run.scriptPath, run.source)
+  const rows = [run.assistant, run.result, run.terminal].map((entry, index) =>
+    JSON.stringify({ ...entry, timestamp: new Date(Date.UTC(2026, 11, 1, 0, 0, index)).toISOString() }))
+  await appendFile(filePath, rows.join('\n') + '\n')
+  const path = base + '/api/workflows'
+  const history = await fetch(path + '/session-runs/' + sessionId, { headers })
+  expect(await history.json()).toMatchObject({ runs: [{ taskId: request.taskId, runId: request.runId, status: 'completed' }] })
+  const save = (body: object) => fetch(path + '/save', { method: 'POST', headers, body: JSON.stringify(body) })
+  expect((await fetch(path + '/save', { method: 'POST', body: JSON.stringify(request) })).status).toBe(401)
+  expect((await save({ ...request, sessionId: crypto.randomUUID() })).status).toBe(404)
+  expect((await save({ ...request, script: run.source })).status).toBe(400)
+  const saved = await save(request)
+  expect(saved.status).toBe(200)
+  expect(await saved.json()).toEqual({ ok: true, name: request.name })
+  expect((await save(request)).status).toBe(409)
+  const commands = await fetch(path + '?cwd=' + encodeURIComponent(cwd), { headers })
+  expect((await commands.json()).workflows).toContainEqual(expect.objectContaining({ name: request.name, source: 'projectSettings' }))
+  expect(await readFile(run.scriptPath, 'utf8')).toBe(run.source)
 })
 
 test('phone draft optimization uses the chosen provider and respects the session binding', async () => {

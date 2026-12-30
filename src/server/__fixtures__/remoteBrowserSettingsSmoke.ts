@@ -15,7 +15,10 @@ globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
 }) as typeof fetch
 await mkdir(process.env.CLAUDE_CONFIG_DIR!, { recursive: true })
 const settingsPath = path.join(process.env.CLAUDE_CONFIG_DIR!, 'settings.json')
-await writeFile(settingsPath, JSON.stringify({ env: { ANTHROPIC_API_KEY: 'fake-original-key' }, language: 'en', unknownFutureSetting: { keep: true } }))
+await writeFile(settingsPath, JSON.stringify({
+  env: { ANTHROPIC_API_KEY: 'fake-original-key' }, language: 'en', unknownFutureSetting: { keep: true },
+  leanModeEnabled: true, skipWebFetchPreflight: false,
+}))
 const server = startServer(0, '127.0.0.1')
 const local = `http://127.0.0.1:${server.port}`
 const control = (route: string, body: unknown) => fetch(`${local}/api/public-access/${route}`, { method: 'POST', headers: { Authorization: `Bearer ${readLegacyProductEnv('LOCAL_ACCESS_TOKEN')}` }, body: JSON.stringify(body) })
@@ -55,6 +58,10 @@ try {
       ['lan', local, { Origin: origin, Authorization: `Bearer ${token}` }],
     ] as const) {
       const list = await (await fetch(base + '/api/providers', { headers })).text()
+      const settings = await (await fetch(base + '/api/settings/user', { headers })).json()
+      check(settings.leanModeEnabled === true && settings.skipWebFetchPreflight === false, `${transport}: missing host capabilities`)
+      const change = await fetch(base + '/api/settings/user', { method: 'PUT', headers, body: JSON.stringify({ leanModeEnabled: false }) })
+      check(change.status === 400, `${transport}: remote changed the host Lean setting`)
       check(!list.includes('private-') && JSON.parse(list).providers.some((item: { id: string; hasModelCatalog?: boolean }) =>
         item.id === freeId && item.hasModelCatalog), `${transport}: missing public catalog capability or exposed binding`)
       const response = await fetch(base + catalogPath, { headers })
@@ -127,6 +134,7 @@ try {
     check((await request('/api/settings/user', 'PUT', { env: { API_KEY: 'must-not-save' } })).status === 400, 'Remote env mutation accepted')
     for (const route of ['/api/providers/settings', '/api/providers/cc-switch/scan', '/api/settings/project', '/api/settings/cli-launcher']) check((await request(route)).status === 403, `${transport}: admin route accessible ${route}`)
     const original = JSON.parse(await readFile(settingsPath, 'utf8'))
+    check(original.leanModeEnabled === true && original.skipWebFetchPreflight === false, 'Settings edit changed host capabilities')
     check(original.env.ANTHROPIC_API_KEY === 'fake-original-key' && original.unknownFutureSetting.keep, 'Settings edit lost unknown or protected data')
     check((await fetch(base + `/api/providers/${id}`, { method: 'DELETE', headers: { ...headers, Origin: 'https://attacker.invalid' } })).status === 403, 'Cross-origin mutation accepted')
     check((await request('/api/providers/official', 'POST', {})).ok, 'Official activation failed')

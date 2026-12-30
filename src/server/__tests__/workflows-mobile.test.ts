@@ -12,10 +12,7 @@ import { sanitizePath } from '../../utils/sessionStoragePortable.js'
 import { resetSettingsCache } from '../../utils/settings/settingsCache.js'
 import { handleWorkflowsApi } from '../api/workflows.js'
 import { workflowService, type ReconstructedRun, type WorkflowDefinitionSummary } from '../services/workflowService.js'
-
-const script = (name: string, description = name) =>
-  'export const meta = ' + JSON.stringify({ name, description }) + '\nreturn 1\n'
-const VALID_SCRIPT = script('my-audit', 'Audit the routes')
+import { phoneWorkflowRecording, phoneWorkflowScript as VALID_SCRIPT, workflowScript as script } from './fixtures/phoneWorkflow.js'
 
 function call(endpoint: string, body?: object) {
   const url = new URL('/api/workflows' + endpoint, 'http://localhost')
@@ -264,25 +261,8 @@ describe('Mobile Workflows', () => {
   })
 
   function recording(task = taskId, toolUseId = 'tool-1') {
-    const scriptPath = path.join(dir, 'workflows', 'my-audit.' + runId + '.js')
-    const transcriptDir = path.join(dir, 'subagents', 'workflows', runId)
-    const uuid = crypto.randomUUID()
-    const tool = { type: 'tool_use', id: toolUseId, name: 'Workflow', input: { script: VALID_SCRIPT } }
-    const assistant = {
-      type: 'assistant', uuid, sessionId, cwd, message: { role: 'assistant', content: [tool] },
-    }
-    const toolUseResult = {
-      status: 'async_launched', taskType: 'local_workflow', workflowName: 'my-audit',
-      taskId: task, runId, scriptPath, transcriptDir, summary: 'Audit the routes',
-    }
-    const result = {
-      type: 'user', sessionId, cwd, sourceToolAssistantUUID: uuid, toolUseResult,
-      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: toolUseId, content: JSON.stringify(toolUseResult) }] },
-    }
-    const terminal = {
-      type: 'agentmates-task-notification', isMeta: true,
-      taskNotification: { taskId: task, workflowRunId: runId, toolUseId, status: 'completed', result: 'report' },
-    }
+    const { scriptPath, tool, assistant, result, terminal } =
+      phoneWorkflowRecording(dir, sessionId, cwd, runId, task, toolUseId)
     const request = { sessionId, runId, taskId: task, name: 'saved-audit', scope: 'project' as const }
     async function persist(rows: object[] = [assistant, result, terminal]) {
       await write(dir + '.jsonl', rows.map(row => JSON.stringify(row)).join('\n') + '\n')
