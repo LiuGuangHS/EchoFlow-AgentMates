@@ -1,5 +1,7 @@
 import { expect, test } from 'bun:test'
-import { isPhoneWorkspaceRoute, isPhoneWorkspaceSession, phoneMarkdownFilename, phoneProjectDirectory } from './phoneWorkspace'
+import {
+  isPhoneWorkflowSave, isPhoneWorkspaceRoute, isPhoneWorkspaceSession, phoneMarkdownFilename, phoneProjectDirectory,
+} from './phoneWorkspace'
 
 const id = 'f13556e3-7d3c-4c34-a36b-bc8f92c32af4'
 const session = '/api/sessions/' + id
@@ -29,6 +31,33 @@ test('session creation recovery is an exact collection POST on local and paired 
     for (const other of [path + '/', path + '/extra', path + '?id=1', session + '/recover-create', '/api/sessions/recover'])
       expect(isPhoneWorkspaceRoute('POST', other, local), other).toBe(false)
   }
+})
+
+test('only the phone can save a workflow receipt through the shared route', () => {
+  const path = '/api/workflows/save'
+  expect(isPhoneWorkspaceRoute('POST', path)).toBe(true)
+  expect(isPhoneWorkspaceRoute('POST', path, false)).toBe(false)
+  for (const method of ['GET', 'PUT', 'PATCH', 'DELETE']) expect(isPhoneWorkspaceRoute(method, path)).toBe(false)
+  for (const other of [path + '/', path + '?cwd=x', '/api/workflows/validate', '/api/workflows/runs/' + id + '/wf_12345678-abc']) {
+    expect(isPhoneWorkspaceRoute('POST', other)).toBe(false)
+    expect(isPhoneWorkspaceRoute('GET', other)).toBe(false)
+  }
+})
+
+test('a phone workflow save names a session, run, task, destination and command only', () => {
+  const input = { sessionId: id, runId: 'wf_12345678-abc', taskId: 'w12345678', scope: 'project', name: 'Audit_v2-1' }
+  expect(isPhoneWorkflowSave(input)).toBe(true)
+  expect(isPhoneWorkflowSave({ ...input, scope: 'user' })).toBe(true)
+  for (const field of Object.keys(input)) {
+    expect(isPhoneWorkflowSave({ ...input, [field]: undefined })).toBe(false)
+    expect(isPhoneWorkflowSave({ ...input, [field]: 1 })).toBe(false)
+  }
+  for (const patch of [
+    { sessionId: 'other' }, { runId: 'wf_short' }, { runId: 'wf_1234/5678' }, { taskId: '' },
+    { taskId: '../foo' }, { scope: 'plugin' }, { name: ' bad' }, { name: 'one.js' }, { name: 'p:review' },
+    { script: 'return 1' }, { scriptPath: '/file' }, { cwd: '/project' }, { ownerAgentId: 'worker' },
+  ]) expect(isPhoneWorkflowSave({ ...input, ...patch })).toBe(false)
+  for (const value of [null, [], {}, 'invalid']) expect(isPhoneWorkflowSave(value)).toBe(false)
 })
 
 test('the renderer can edit an API provider and operate on one session', () => {
@@ -100,12 +129,40 @@ test('the phone service exposes usage reads and project memory only through its 
   expect(isPhoneWorkspaceRoute('GET', '/api/memory/file/other')).toBe(false)
 })
 
+test('only the local runtime exposes installed extension details and edits individual Agent definitions', () => {
+  for (const local of [true, false]) {
+    for (const path of ['/api/skills', '/api/skills/detail', '/api/plugins', '/api/plugins/detail']) {
+      expect(isPhoneWorkspaceRoute('GET', path, local)).toBe(local)
+      for (const verb of ['POST', 'PUT', 'PATCH', 'DELETE']) expect(isPhoneWorkspaceRoute(verb, path, local)).toBe(false)
+    }
+    expect(isPhoneWorkspaceRoute('GET', '/api/agents', local)).toBe(true)
+    expect(isPhoneWorkspaceRoute('POST', '/api/agents', local)).toBe(local)
+    for (const slug of ['a', 'review_2', 'a'.repeat(64)]) {
+      expect(isPhoneWorkspaceRoute('PUT', '/api/agents/' + slug, local)).toBe(local)
+    }
+    for (const path of ['/api/agents', '/api/agents/a/b', '/api/agents/a%2Fb', '/api/agents/a/override',
+      '/api/agents/' + 'a'.repeat(65), '/api/agents/-a', '/api/agents/A', '/api/agents/a_', '/api/agents/.hidden']) {
+      expect(isPhoneWorkspaceRoute('PUT', path, local)).toBe(false)
+    }
+    expect(isPhoneWorkspaceRoute('POST', '/api/agents/reload', local)).toBe(false)
+    expect(isPhoneWorkspaceRoute('DELETE', '/api/agents/review_2', local)).toBe(false)
+  }
+})
+
 test('browser streaming, replays and control stay outside the generic WebView routes', () => {
   for (const local of [true, false]) {
     for (const method of ['GET', 'POST']) {
       expect(isPhoneWorkspaceRoute(method, session + '/workspace/browser', local)).toBe(false)
     }
   }
+})
+
+test('only the local core adds the conditional placeholder route to the shared session API', () => {
+  const discard = session + '/discard-placeholder'
+  expect(isPhoneWorkspaceRoute('POST', discard)).toBe(true)
+  expect(isPhoneWorkspaceRoute('POST', discard, false)).toBe(false)
+  for (const local of [true, false]) expect(isPhoneWorkspaceRoute('POST', '/api/sessions/repository-branch', local)).toBe(false)
+  for (const method of ['GET', 'PATCH', 'PUT', 'DELETE']) expect(isPhoneWorkspaceRoute(method, discard)).toBe(false)
 })
 
 test('native status, SDK, provider proxy, unrestricted filesystem and desktop operations stay outside the renderer', () => {
@@ -116,7 +173,8 @@ test('native status, SDK, provider proxy, unrestricted filesystem and desktop op
     '/api/providers/official', '/api/settings/project', '/api/remote-host', '/api/filesystem/browse',
     '/api/sessions/other/messages', '/api/sessions/live-status/messages', session + '/archive/extra',
     session + '/workspace/../file', session + '/tool-images/call/1/extra',
-    session + '/workspace/raw', session + '/discard-placeholder', '/api/models/catalog',
+    session + '/workspace/raw', session + '/discard-placeholder/extra', '/api/models/catalog',
+    '/api/sessions/other/discard-placeholder', session + '/review', session + '/review/diff',
     '/api/teams/..%2Fother/plan', '/api/teams/project/members/%/transcript', '/api/teams/%2e/plan',
     session + '/subagents/by-agent/a%2fb', '/api/scheduled-tasks/invalid/run', '/proxy/providers/p/v1/messages',
   ]) {

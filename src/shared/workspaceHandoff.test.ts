@@ -34,6 +34,17 @@ test('only exact paired navigation requests cross the bridge, never a local phon
   }
 })
 
+test('accepts only a complete file digest alongside a legacy file location', () => {
+  const version = 'f'.repeat(64)
+  const target = { ...file, version }
+  expect(isHandoffSubmission({ ...submission, target })).toBe(true)
+  expect(isWorkspaceHandoff({ ...ticket, target })).toBe(true)
+  for (const value of ['', undefined, null, 3, 'A'.repeat(64), 'a'.repeat(63), 'x'.repeat(64)]) {
+    expect(isHandoffSubmission({ ...submission, target: { ...file, version: value } })).toBe(false)
+  }
+  expect(isHandoffSubmission({ ...submission, target: { ...target, content: 'raw' } })).toBe(false)
+})
+
 test('rejects payloads with commands, raw content, invalid file coordinates or arbitrary review sources', () => {
   const snapshot = 'a'.repeat(32) + ':' + 'b'.repeat(64)
   for (const target of [

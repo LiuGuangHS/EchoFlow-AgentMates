@@ -1,10 +1,19 @@
 import { isRawJsonValue } from '../../utils/jsonRead.js'
-import { isReviewBranch, isReviewCommit } from '../../shared/taskSchedule.js'
-import type { CronTask } from './cronService.js'
+import {
+  isReviewBranch,
+  isReviewCommit,
+  type TaskExecution,
+  type TaskReview,
+  type TaskReviewState,
+} from '../../shared/taskSchedule.js'
 
 // Review is additive in v1. Keep legacy records and unknown properties intact,
 // but never reinterpret malformed progress as a fresh review of the latest tip.
-function validateReviewRecord({ review, reviewState: state, execution }: CronTask) {
+function validateReviewRecord({ review, reviewState: state, execution }: {
+  review?: TaskReview | null
+  reviewState?: TaskReviewState
+  execution?: TaskExecution
+}) {
   if (review == null && state === undefined) return
   if (!review || !isReviewBranch(review.branch) ||
       (review.startAfter !== undefined && !isReviewCommit(review.startAfter)) ||

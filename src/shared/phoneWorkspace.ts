@@ -1,7 +1,12 @@
+import { AGENT_SLUG_PATTERN } from './agentName'
+
 /** Packaged renderer ↔ Expo. Device credentials and server addresses stay in Expo. */
 export const phonePages = ['hosts', 'settings', 'dashboard', 'activity', 'phone'] as const
 export type PhonePage = typeof phonePages[number]
 export type PhoneSettingsTab = 'providers' | 'general'
+export const phoneSettingsSections = ['notifications', 'permissions', 'about'] as const
+export type PhoneSettingsSection = typeof phoneSettingsSections[number]
+export type PhoneSettingsControl = 'permission' | 'effort' | 'autoQuestion'
 export type PhoneWorkspaceTarget =
   | { type: 'session'; sessionId: string; title?: string }
   | { type: 'scheduled' }
@@ -52,7 +57,7 @@ export type WorkspaceRequest =
   | { type: 'saveExport'; id: number; name: string; data: string; sessionId?: string }
   // The existing socket id identifies the session. Expo owns the viewer and all controls.
   | { type: 'browser'; id: number; target?: { runId: string; tabId: string } }
-  | { type: 'navigate'; page: PhonePage }
+  | { type: 'navigate'; page: PhonePage; section?: PhoneSettingsSection }
   | { type: 'external'; url: string }
   | { type: 'backEnabled'; enabled: boolean }
   | { type: 'request'; id: number; path: string; method: PhoneMethod; body?: unknown; image?: boolean }
@@ -72,7 +77,7 @@ export type WorkspaceEvent =
   | { type: 'back' }
   | { type: 'networkChanged' }
   | { type: 'visibility'; active: boolean }
-  | { type: 'settings'; tab: PhoneSettingsTab }
+  | { type: 'settings'; tab: PhoneSettingsTab; control?: PhoneSettingsControl }
   | { type: 'target'; target: PhoneWorkspaceTarget }
   | { type: 'workspaceImported'; sessionId: string; path: string }
   | { type: 'response'; id: number; status: number; body?: unknown }
@@ -104,6 +109,27 @@ export function phoneMarkdownFilename(markdown: string) {
   safe = safe.replace(/[. ]+$/, '') || 'session'
   if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(safe)) safe = 'session-' + safe
   return safe + '.md'
+}
+
+export type PhoneWorkflowSave = {
+  sessionId: string
+  runId: string
+  taskId: string
+  scope: 'user' | 'project'
+  name: string
+}
+
+/** A phone can select an attempt, never supply its script or filesystem paths. */
+export function isPhoneWorkflowSave(body: unknown): body is PhoneWorkflowSave {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return false
+  const keys = Object.keys(body)
+  if (keys.length !== 5 || !['sessionId', 'runId', 'taskId', 'scope', 'name'].every(key => keys.includes(key))) return false
+  const { sessionId, runId, taskId, scope, name } = body as Record<string, unknown>
+  return isPhoneWorkspaceSession(sessionId) &&
+    typeof runId === 'string' && /^wf_[a-z0-9-]{6,128}$/.test(runId) &&
+    typeof taskId === 'string' && /^[\w-]{1,128}$/.test(taskId) &&
+    (scope === 'user' || scope === 'project') &&
+    typeof name === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,251}$/.test(name)
 }
 
 /** The reader accepts a literal, already decoded path under the session workdir. */
@@ -143,6 +169,11 @@ function isTeamPathSegment(value: string): boolean {
 
 /** Business API shared by the phone sidecar and the bundled renderer. */
 export function isPhoneWorkspaceRoute(method: string, path: string, local = true): boolean {
+  if (local) {
+    if (method === 'GET' && ['/api/skills', '/api/skills/detail', '/api/plugins', '/api/plugins/detail'].includes(path)) return true
+    if (method === 'POST' && (path === '/api/agents' || path === '/api/workflows/save')) return true
+    if (method === 'PUT' && path.startsWith('/api/agents/')) return AGENT_SLUG_PATTERN.test(path.slice('/api/agents/'.length))
+  }
   if (local && path.startsWith('/api/memory/')) {
     if (method === 'PUT') return path === '/api/memory/file'
     return method === 'GET' && ['/api/memory/projects', '/api/memory/files', '/api/memory/file'].includes(path)
@@ -151,6 +182,7 @@ export function isPhoneWorkspaceRoute(method: string, path: string, local = true
   if (session && isPhoneWorkspaceSession(session[1])) {
     const part = session[2]
     if (!part) return ['GET', 'PATCH', 'DELETE'].includes(method)
+    if (part === 'discard-placeholder') return local && method === 'POST'
     if (method === 'POST') return part === 'branch' || part === 'rewind' || part === 'optimize-draft'
     if (method === 'PATCH') return part === 'archive'
     if (method !== 'GET') return false

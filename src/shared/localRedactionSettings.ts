@@ -10,6 +10,8 @@ export const DEFAULT_LOCAL_REDACTION_SETTINGS: LocalRedactionSettings = {
   customWords: [],
 }
 
+export const MAX_REDACTION_WORDS = 100
+
 export function normalizeLocalRedactionSettings(value: unknown): LocalRedactionSettings {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return { ...DEFAULT_LOCAL_REDACTION_SETTINGS }
   const record = value as Record<string, unknown>
@@ -17,7 +19,7 @@ export function normalizeLocalRedactionSettings(value: unknown): LocalRedactionS
     enabled: record.enabled === true,
     personalInfo: record.personalInfo === true,
     customWords: Array.isArray(record.customWords)
-      ? [...new Set(record.customWords.filter((word): word is string => typeof word === 'string').map(word => word.trim()).filter(Boolean))].slice(0, 100)
+      ? [...new Set(record.customWords.filter((word): word is string => typeof word === 'string').map(word => word.trim()).filter(Boolean))].slice(0, MAX_REDACTION_WORDS)
       : [],
   }
 }

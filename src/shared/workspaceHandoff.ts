@@ -2,12 +2,36 @@ import { isPhoneWorkspaceFile, isPhoneWorkspaceSession } from './phoneWorkspace'
 
 export const handoffRoute = '/api/workspace-handoff'
 export const maxHandoffLine = 1_000_000
+export const maxHandoffHistoryPages = 32
+
+/** Count source lines without allocating an array of every line in the preview. */
+export function handoffLineCount(content: string) {
+  let count = 0
+  let start = 0
+  while (start < content.length && count < maxHandoffLine) {
+    count++
+    const end = content.indexOf('\n', start)
+    if (end < 0) break
+    start = end + 1
+  }
+  return count
+}
+
+/** Only older clipped previews need the prefix-and-size fallback. */
+export async function handoffFileVersion(content: string, size?: number, version?: string) {
+  const encoder = new TextEncoder()
+  const bytes = encoder.encode(content)
+  if (size !== undefined && size > bytes.length && version !== undefined) return version
+  const input = size !== undefined && size !== bytes.length ? encoder.encode(size + '\0' + content) : bytes
+  const digest = await crypto.subtle.digest('SHA-256', input)
+  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')
+}
 
 /** A navigation reference only. The computer owns the session, review and file. */
 export type HandoffTarget =
   | { kind: 'session' }
   | { kind: 'message'; messageId: string }
-  | { kind: 'file'; path: string; line: number }
+  | { kind: 'file'; path: string; line: number; version?: string }
   | { kind: 'review'; snapshot: string }
 
 export type PrepareHandoff = { sessionId: string; review: boolean }
@@ -37,7 +61,9 @@ export function isHandoffTarget(sessionId: string, value: unknown): value is Han
     case 'message':
       return fields(value, 'kind', 'messageId') && isPhoneWorkspaceSession(value.messageId)
     case 'file':
-      return fields(value, 'kind', 'path', 'line') && typeof value.path === 'string' &&
+      return (fields(value, 'kind', 'path', 'line') ||
+        (fields(value, 'kind', 'path', 'line', 'version') && typeof value.version === 'string' &&
+          /^[a-f0-9]{64}$/.test(value.version))) && typeof value.path === 'string' &&
         isPhoneWorkspaceFile(sessionId, value.path) && value.path.length <= 1024 &&
         !/[\u202a-\u202e\u2066-\u2069]/.test(value.path) &&
         typeof value.line === 'number' && Number.isSafeInteger(value.line) && value.line >= 1 && value.line <= maxHandoffLine
