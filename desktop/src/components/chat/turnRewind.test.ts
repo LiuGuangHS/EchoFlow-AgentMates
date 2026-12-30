@@ -55,6 +55,35 @@ it('rejects incorrect removed ids without changing the review tabs', async () =>
   expect(prune).not.toHaveBeenCalled()
 })
 
+it('rejects a preview when a CLI session is rebound to read-only file review', async () => {
+  const source = captureRewindState('lead')
+  const rewind = vi.spyOn(sessionsApi, 'rewind').mockRejectedValue(new Error('unexpected preview'))
+  useChatStore.getState().handleServerMessage('lead', { type: 'antigravity_session', state: 'active' })
+  await expect(previewTurnRewind('lead', {
+    source, checkpointTarget: { targetUserMessageId: 'u', userMessageIndex: 0 }, expectedContent: 'old',
+  })).rejects.toBeInstanceOf(RewindTargetChangedError)
+  expect(rewind).not.toHaveBeenCalled()
+})
+
+it('rechecks the execution binding after a targeted Stop is accepted', async () => {
+  const lead = useChatStore.getState().sessions.lead!
+  useChatStore.setState({ sessions: { lead: { ...lead, chatState: 'thinking', stopTurnId: 'A' } } })
+  const send = vi.spyOn(wsManager, 'send').mockImplementation(() => {})
+  const rewind = vi.spyOn(sessionsApi, 'rewind').mockRejectedValue(new Error('unexpected commit'))
+  const request = rewindToTurnCheckpoint('lead', {
+    source: captureRewindState('lead'),
+    checkpointTarget: { targetUserMessageId: 'u', userMessageIndex: 0 }, expectedContent: 'old',
+  }, 'conversation')
+  expect(send).toHaveBeenCalledExactlyOnceWith('lead', {
+    type: 'stop_generation', target: { sessionId: 'lead', turnId: 'A', forRewind: true },
+  })
+  const store = useChatStore.getState()
+  store.handleServerMessage('lead', { type: 'stop_accepted' })
+  store.handleServerMessage('lead', { type: 'antigravity_session', state: 'active' })
+  await expect(request).rejects.toThrow(t('chat.stopTargetChanged'))
+  expect(rewind).not.toHaveBeenCalled()
+})
+
 it('does not rewind a still-running CLI from an idle chat', async () => {
   const lead = useChatStore.getState().sessions.lead!
   useChatStore.setState({ sessions: { lead: { ...lead, cliRunState: 'running' } } })

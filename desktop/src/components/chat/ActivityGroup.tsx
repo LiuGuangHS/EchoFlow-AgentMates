@@ -6,6 +6,7 @@ import { Badge } from '@/components/ui/Badge'
 import { Spinner } from '@/components/ui/Spinner'
 import { MobileBottomSheet } from '@/components/ui/MobileBottomSheet'
 import { ToolCallBlock, formatDuration } from './ToolCallBlock'
+import { isEnterPlanModeTool, isExitPlanModeTool } from './PlanModePreview'
 import { ThinkingBlock } from './ThinkingBlock'
 import { ToolResultMedia } from './ToolResultImages'
 import {
@@ -15,6 +16,7 @@ import {
   countFailedToolCalls,
   formatActivitySummary,
   hasUnresolvedToolCalls,
+  isToolCallStopped,
   toolCallDurationMs,
   type ActivityStep,
 } from './activityGroupModel'
@@ -157,7 +159,11 @@ export function ToolActivityStatus({
     )
   }
   if (!settled) return null
-  const stopped = toolCalls.some(call => call.status === 'stopped' && !resultMap.has(call.toolUseId))
+  function hasStopped(call: ToolCall): boolean {
+    return isToolCallStopped(call, resultMap.get(call.toolUseId)) ||
+      (childToolCallsByParent.get(call.toolUseId)?.some(hasStopped) ?? false)
+  }
+  const stopped = toolCalls.some(hasStopped)
   return (
     <span className="inline-flex shrink-0">
       {stopped
@@ -279,7 +285,9 @@ export const ActivityGroup = memo(function ActivityGroup({
   }
 
   const segments = buildActivitySegments(steps, t)
-  const summaryText = formatActivitySummary(segments, t)
+  const stoppedWrite = soleToolCall?.toolName === 'Write' &&
+    isToolCallStopped(soleToolCall, resultMap.get(soleToolCall.toolUseId))
+  const summaryText = stoppedWrite ? t('tool.createFile') : formatActivitySummary(segments, t)
   // One glyph per kind of work: searching the web and reading a page share the
   // globe, and two globes side by side read as a rendering glitch.
   const headerIcons = segments
@@ -479,6 +487,9 @@ export const ActivityToolRow = memo(function ActivityToolRow({
 }: ActivityToolRowProps) {
   const result = resultMap.get(toolCall.toolUseId)
   const childToolCalls = childToolCallsByParent.get(toolCall.toolUseId) ?? NO_CHILD_TOOL_CALLS
+  // Plan cards use the original result to display the decision.
+  const stopped = isToolCallStopped(toolCall, result) &&
+    !isEnterPlanModeTool(toolCall.toolName) && !isExitPlanModeTool(toolCall.toolName)
 
   return (
     <div data-chat-anchor-id={toolCall.id}>
@@ -489,14 +500,14 @@ export const ActivityToolRow = memo(function ActivityToolRow({
         input={toolCall.input}
         // The transcript's own result object, not a copy: `ToolCallBlock` is
         // memoized, and a fresh `{ content, isError }` here defeated it.
-        result={result ?? null}
-        isPending={toolCall.isPending}
-        status={toolCall.status}
+        result={stopped ? null : result ?? null}
+        isPending={!stopped && toolCall.isPending}
+        status={stopped ? 'stopped' : toolCall.status}
         partialInput={toolCall.partialInput}
         durationMs={toolCallDurationMs(toolCall, result)}
         toolUseId={toolCall.parentToolUseId ? undefined : toolCall.toolUseId}
         navigationHighlighted={revealToolUseId !== undefined && toolCall.toolUseId === revealToolUseId}
-        awaitingApproval={!result && isAwaiting(toolCall, awaitingToolUseIds)}
+        awaitingApproval={!stopped && !result && isAwaiting(toolCall, awaitingToolUseIds)}
         running={live && !result && toolCall.status !== 'stopped'}
       />
       {childToolCalls.length > 0 && (

@@ -106,6 +106,8 @@ async function preview(
   name: string, input: Extract<z.infer<typeof command>, { action: 'preflight' }>, signal: AbortSignal, grant: AbortSignal,
 ) {
   const { config, checks } = await preflightMcp(name, input.config, signal)
+  // A host change must retire earlier receipts even when this probe failed.
+  if (targetChecks.get(grant)?.() === false) return { status: 'failed' }
   if (!config) return { status: 'unsupported', checks }
   if (checks.connection !== 'ok') return { status: 'failed', checks }
   refreshGlobalConfigFromDisk()

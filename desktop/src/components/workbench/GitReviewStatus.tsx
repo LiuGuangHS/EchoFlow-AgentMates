@@ -6,6 +6,7 @@ import { Badge } from '@/components/ui/Badge'
 import { Button } from '@/components/ui/Button'
 import { CopyButton } from '@/components/ui/CopyButton'
 import { useTranslation } from '@/i18n'
+import { getPhoneWorkspace } from '@/lib/phoneWorkspace'
 import { useWorkspaceReviewStore } from '@/stores/workspaceReviewStore'
 
 const PR_MESSAGES = {
@@ -64,6 +65,7 @@ function safeLogUrl(value?: string) {
 
 function PullRequestStatus({ pr, head, summaryOnly }: { pr: GitPrStatus & { checkDetails?: CheckDetail[] }; head: GitHead; summaryOnly?: boolean }) {
   const t = useTranslation()
+  const phone = getPhoneWorkspace()
   if (pr.state !== 'ok') {
     const failed = pr.state !== 'none' && pr.state !== 'different_head'
     return <span role={failed ? 'alert' : 'status'}>{t(PR_MESSAGES[pr.state])}</span>
@@ -84,7 +86,7 @@ function PullRequestStatus({ pr, head, summaryOnly }: { pr: GitPrStatus & { chec
       </span>
       {!summaryOnly && Array.isArray(checkDetails) && checkDetails.length > 0 && (
         <details className="w-full min-w-0">
-          <summary className="cursor-pointer focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]">
+          <summary className="cursor-pointer focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:py-3">
             {t('workspace.review.git.details', { count: checkDetails.length })}
           </summary>
           <ul className="max-h-48 overflow-y-auto divide-y divide-[var(--color-border)]">
@@ -97,7 +99,11 @@ function PullRequestStatus({ pr, head, summaryOnly }: { pr: GitPrStatus & { chec
                     {t(CHECK_MESSAGES[check.status])}
                   </Badge>
                   {url && <a href={url} target="_blank" rel="noopener noreferrer" title={url}
-                    className="underline focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]">
+                    onClick={phone ? event => {
+                      event.preventDefault()
+                      phone.openExternal(url)
+                    } : undefined}
+                    className="inline-flex items-center underline focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] [@media(pointer:coarse)]:min-h-11">
                     {t('workspace.review.git.log')}
                   </a>}
                 </li>
@@ -127,6 +133,7 @@ type GitResult = Awaited<ReturnType<typeof reviewApi.getGitStatus>>
 
 export function SidebarGitStatus({ sessionId }: { sessionId: string }) {
   const t = useTranslation()
+  const phone = getPhoneWorkspace()
   const [result, setResult] = useState<GitResult | null>(null)
   const [loading, setLoading] = useState(false)
   const snapshot = useRef<{ controller: AbortController; head?: GitHead } | null>(null)
@@ -190,6 +197,7 @@ export function SidebarGitStatus({ sessionId }: { sessionId: string }) {
   return (
     <div className="min-w-0 px-2 py-1 text-xs text-[var(--color-text-secondary)] [overflow-wrap:anywhere]">
       <Button size="sm" variant="ghost" onClick={loading ? clear : query}
+        className={phone ? 'min-h-11 max-w-full whitespace-normal' : undefined}
         icon={<GitPullRequest size={14} strokeWidth={1.75} aria-hidden="true" />}>
         {t(loading ? 'common.cancel' : 'workspace.review.git.query')}
       </Button>
@@ -197,7 +205,7 @@ export function SidebarGitStatus({ sessionId }: { sessionId: string }) {
         <div className="flex min-w-0 flex-col gap-1 px-2 py-1">
           <span className="font-mono">{result.branch ?? t('workspace.review.git.detached')} {result.headSha?.slice(0, 10)}</span>
           {!result.headSha && <span>{t('workspace.review.noHead')}</span>}
-          {result.pr && <PullRequestStatus pr={result.pr} head={result} summaryOnly />}
+          {result.pr && <PullRequestStatus pr={result.pr} head={result} summaryOnly={!phone} />}
         </div>
       ) : result && (
         <div role="status">{t(result.state === 'not_git_repo' ? 'workspace.review.notGitRepo'

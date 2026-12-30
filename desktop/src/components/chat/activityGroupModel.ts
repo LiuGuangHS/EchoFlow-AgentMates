@@ -189,13 +189,27 @@ export function formatActivitySummary(segments: ActivitySegment[], t: Translate)
   return segments.map((segment) => segment.label).join(t('toolGroup.separator'))
 }
 
+// The CLI reports these user interruptions as error results. Match the whole
+// frame so timeouts, quoted messages and failed parallel calls stay errors.
+const interruptedResults = new Set([
+  'Tool permission request failed: AbortError',
+  'Interrupted by user',
+  '[Request interrupted by user for tool use]',
+  "The user doesn't want to take this action right now. STOP what you are doing and wait for the user to tell you how to proceed.",
+])
+
+export function isToolCallStopped(call: ToolCall, result: ToolResult | undefined): boolean {
+  if (!result) return call.status === 'stopped'
+  return result.isError && typeof result.content === 'string' && interruptedResults.has(result.content)
+}
+
 export function toolCallHasError(
   toolCall: ToolCall,
   resultMap: Map<string, ToolResult>,
   childToolCallsByParent: Map<string, ToolCall[]>,
 ): boolean {
   const result = resultMap.get(toolCall.toolUseId)
-  if (result?.isError) return true
+  if (result?.isError && !isToolCallStopped(toolCall, result)) return true
 
   return (childToolCallsByParent.get(toolCall.toolUseId) ?? []).some((childToolCall) =>
     toolCallHasError(childToolCall, resultMap, childToolCallsByParent),

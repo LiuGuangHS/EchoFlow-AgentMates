@@ -284,6 +284,58 @@ describe('ActivityGroup', () => {
     expect(screen.getByTestId('activity-group').getAttribute('data-expanded')).toBe('false')
   })
 
+  it('keeps real failures alongside interrupted steps and accepts later results for the same call', () => {
+    const child = { ...bashCall, id: 'child', toolUseId: 'child', parentToolUseId: readCall.toolUseId }
+    const props = {
+      steps: [
+        { kind: 'tool', toolCall: { ...readCall, status: 'stopped' } },
+        { kind: 'tool', toolCall: { ...bashCall, status: 'stopped' } },
+      ] satisfies ActivityStep[],
+      childToolCallsByParent: new Map([[readCall.toolUseId, [child]]]),
+    }
+    const interrupted = toolResult({ id: 'read', toolUseId: readCall.toolUseId, content: 'Interrupted by user', isError: true })
+    const failed = toolResult({ id: 'bash', toolUseId: bashCall.toolUseId, content: 'Exit code 1', isError: true })
+    const nested = toolResult({ id: 'nested', toolUseId: child.toolUseId, content: '[Request interrupted by user for tool use]', isError: true })
+    const { rerender } = render(<ActivityGroup {...props} resultMap={resultsOf([interrupted, failed, nested])} />)
+    const summary = screen.getByRole('button', { name: /Read 1 file/ })
+    expect(summary).toHaveTextContent('1 failed')
+    fireEvent.click(summary)
+    const group = screen.getByTestId('activity-group')
+    expect(group.querySelectorAll('[data-tool-status="stopped"]')).toHaveLength(2)
+    expect(group.querySelectorAll('[data-tool-status="error"]')).toHaveLength(1)
+
+    const success = { ...failed, isError: false, content: 'ok' }
+    rerender(<ActivityGroup {...props} resultMap={resultsOf([interrupted, success, nested])} />)
+    expect(summary).toHaveAccessibleName(/Stopped/)
+    expect(group.querySelectorAll('[data-tool-status="done"]')).toHaveLength(1)
+    const completed = { ...interrupted, isError: false }
+    rerender(<ActivityGroup {...props} resultMap={resultsOf([completed, success, nested])} />)
+    expect(summary).toHaveAccessibleName(/Stopped/)
+    expect(group.querySelectorAll('[data-tool-status="done"]')).toHaveLength(2)
+    rerender(<ActivityGroup {...props} resultMap={resultsOf([interrupted, success, { ...nested, content: 'User rejected tool use' }])} />)
+    expect(summary).toHaveTextContent('1 failed')
+    expect(group.querySelector('[data-chat-anchor-id="child"] [data-tool-status]')).toHaveAttribute('data-tool-status', 'error')
+  })
+
+  it('restores a cancelled approval from the result alone without hiding a plan decision', () => {
+    const content = 'Tool permission request failed: AbortError'
+    const plan = toolCall({ id: 'plan', toolUseId: 'plan-1', toolName: 'ExitPlanMode' })
+    const { container } = render(
+      <ActivityGroup
+        steps={[{ kind: 'tool', toolCall: readCall }, { kind: 'tool', toolCall: plan }]}
+        resultMap={resultsOf([
+          toolResult({ id: 'cancel', toolUseId: readCall.toolUseId, content, isError: true }),
+          toolResult({ id: 'plan-result', toolUseId: plan.toolUseId, content, isError: true }),
+        ])}
+        childToolCallsByParent={new Map()}
+      />,
+    )
+    fireEvent.click(screen.getByRole('button', { name: /Read 1 file.*Stopped/ }))
+    expect(container.querySelector('[data-chat-anchor-id="use-read"] [data-tool-status]')).toHaveAttribute('data-tool-status', 'stopped')
+    expect(screen.getByText('Plan rejected')).toBeVisible()
+    expect(container.querySelector('[data-chat-anchor-id="plan"]')).toHaveTextContent(content)
+  })
+
   it('keeps each row openable for its own detail', () => {
     render(
       <ActivityGroup
@@ -556,6 +608,63 @@ describe('ActivityGroup on a phone', () => {
   const read = toolCall({ id: 'use-read', toolUseId: 'read-1', toolName: 'Read', input: { file_path: '/repo/src/todo.ts' }, timestamp: 1_000 })
   const bash = toolCall({ id: 'use-bash', toolUseId: 'bash-1', toolName: 'Bash', input: { command: 'bun test' }, timestamp: 2_000 })
   const steps: ActivityStep[] = [{ kind: 'tool', toolCall: read }, { kind: 'tool', toolCall: bash }]
+
+  it('keeps an aborted Write approval stopped after the error frame and cold history replay', () => {
+    const write = toolCall({
+      id: 'write', toolUseId: 'write-1', toolName: 'Write', input: { file_path: '/repo/new.txt', content: 'draft' },
+    })
+    const props = {
+      presentation: 'sheet' as const,
+      steps: [{ kind: 'tool', toolCall: write }] satisfies ActivityStep[],
+      childToolCallsByParent: new Map(),
+    }
+    const { rerender } = render(
+      <ActivityGroup {...props} isLive awaitingToolUseIds={new Set([write.toolUseId])} resultMap={new Map()} />,
+    )
+    const summary = screen.getByRole('button', { name: /created a file.*Awaiting approval/ })
+    const stopped: ActivityStep[] = [{ kind: 'tool', toolCall: { ...write, status: 'stopped' } }]
+    rerender(<ActivityGroup {...props} steps={stopped} resultMap={new Map()} />)
+    expect(summary).toHaveAccessibleName(/Create file Stopped/)
+    const result = toolResult({
+      id: 'cancel', toolUseId: write.toolUseId, isError: true, content: 'Tool permission request failed: AbortError', timestamp: 41_000,
+    })
+    rerender(<ActivityGroup {...props} steps={stopped} resultMap={resultsOf([result])} />)
+    expect(summary).toHaveAccessibleName(/Create file Stopped/)
+    expect(summary).not.toHaveTextContent(/failed|Done/)
+    expect(summary).toHaveTextContent('41s')
+
+    // A cold transcript carries the result, without the optimistic stopped flag.
+    rerender(<ActivityGroup {...props} resultMap={resultsOf([{ ...result }])} />)
+    expect(summary).toHaveAccessibleName(/Create file Stopped/)
+    fireEvent.click(summary)
+    const sheet = screen.getByTestId('activity-timeline-sheet')
+    expect(within(sheet).getByText('Stopped').closest('[data-tool-status]')).toHaveAttribute('data-tool-status', 'stopped')
+    expect(sheet.querySelector('[data-tool-status="error"]')).toBeNull()
+
+    const beforeLaunch = "The user doesn't want to take this action right now. STOP what you are doing and wait for the user to tell you how to proceed."
+    rerender(<ActivityGroup {...props} resultMap={resultsOf([{ ...result, content: beforeLaunch }])} />)
+    expect(summary).toHaveAccessibleName(/Create file Stopped/)
+    rerender(<ActivityGroup {...props} steps={stopped} resultMap={resultsOf([{ ...result, content: 'ok', isError: false }])} />)
+    expect(summary).toHaveAccessibleName(/created a file Done/)
+    expect(sheet.querySelector('[data-tool-status="done"]')).toBeTruthy()
+  })
+
+  it.each([
+    'Tool permission request failed: Error: Stream closed',
+    'Tool permission request failed: AbortError: timeout',
+    'Log: Interrupted by user',
+    '<tool_use_error>Cancelled: parallel tool call errored</tool_use_error>',
+  ])('keeps a genuine error after stop: %s', (content) => {
+    render(
+      <ActivityGroup
+        presentation="sheet"
+        steps={[{ kind: 'tool', toolCall: { ...read, status: 'stopped' } }]}
+        childToolCallsByParent={new Map()}
+        resultMap={resultsOf([toolResult({ id: 'failure', toolUseId: read.toolUseId, content, isError: true })])}
+      />,
+    )
+    expect(screen.getByRole('button')).toHaveAccessibleName(/1 failed/)
+  })
 
   it('folds a finished run into one card and opens the whole timeline in a sheet', () => {
     render(

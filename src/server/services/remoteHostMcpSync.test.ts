@@ -387,6 +387,45 @@ test('a rollback waiting for its body rechecks the target before committing', as
   expect(stored()).toEqual(config)
 })
 
+// The stdio fixture exits before the handshake unless LOG_LEVEL is warn.
+const failedHandshake = { ...config, env: { LOG_LEVEL: 'error' } }
+
+test('a failed preflight on the same host preserves the original rollback receipt', async () => {
+  const client = await authorizedClient()
+  const first = await (await client.recover()).json()
+  expect(await (await client.submit(first.receipt)).json()).toEqual({ status: 'added' })
+  expect(await (await client.recover(failedHandshake)).json()).toMatchObject({
+    status: 'failed', checks: { connection: 'failed' },
+  })
+  expect(await (await client.submit(first.receipt, 'rollback')).json()).toEqual({ status: 'restored' })
+  expect(stored()).toBeUndefined()
+})
+
+test.each(['policy', 'connection'] as const)('a host change during a failed %s preflight retires old rollback receipts', async failure => {
+  let host = 'host'
+  const client = await authorizedClient(() => host)
+  const first = await (await client.recover()).json()
+  expect(await (await client.submit(first.receipt)).json()).toEqual({ status: 'added' })
+
+  const policy = await import('../../services/mcp/config.js')
+  const disabled = spyOn(policy, 'isMcpServerDisabledForExecution').mockImplementationOnce(() => {
+    host = 'another-host'
+    return failure === 'policy'
+  })
+  let failed: Response
+  try {
+    failed = await client.recover(failedHandshake)
+  } finally {
+    disabled.mockRestore()
+  }
+
+  host = 'host'
+  expect(await (await client.submit(first.receipt, 'rollback')).json()).toEqual({ status: 'unsupported' })
+  expect(stored()).toEqual(config)
+  expect(failed.status).toBe(403)
+  expect(await (await client.recover()).json()).not.toHaveProperty('receipt')
+})
+
 test('a host change during write validation cancels the rollback before it edits the new target', async () => {
   let host = 'host'
   const client = await authorizedClient(() => host)

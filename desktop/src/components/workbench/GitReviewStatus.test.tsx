@@ -4,6 +4,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { reviewApi, type GitHead } from '@/api/review'
 import { endConnection } from '@/api/connectionLifetime'
 import * as clipboard from '@/lib/clipboard'
+import * as phone from '@/lib/phoneWorkspace'
 import { useWorkspaceReviewStore } from '@/stores/workspaceReviewStore'
 import { GitReviewStatus, SidebarGitStatus } from './GitReviewStatus'
 
@@ -20,6 +21,8 @@ const pr = {
   state: 'ok', number: 2, merge: 'conflicts', review: 'approved',
   checks: { passed: 12, failed: 1, pending: 3, unknown: 0 },
 } as const
+const logUrl = 'https://ci.test/log/1'
+const prWithDetails = { ...pr, checkDetails: [{ name: 'linux', status: 'failed', url: logUrl }] }
 
 afterEach(() => {
   cleanup()
@@ -32,7 +35,7 @@ it('reads the sidebar HEAD before PR checks, preserves long branch names and nev
   const head = { ...first, branch: 'feature/' + 'long'.repeat(32) }
   const fetchStatus = vi.spyOn(globalThis, 'fetch')
     .mockResolvedValueOnce(Response.json(head))
-    .mockResolvedValueOnce(Response.json({ ...head, pr }))
+    .mockResolvedValueOnce(Response.json({ ...head, pr: prWithDetails }))
     .mockResolvedValueOnce(Response.json({ state: 'not_git_repo' }))
   render(<SidebarGitStatus sessionId="s" />)
   const query = screen.getByRole('button', { name: 'query' })
@@ -43,6 +46,7 @@ it('reads the sidebar HEAD before PR checks, preserves long branch names and nev
   expect(screen.getByText(/feature\//)).toHaveTextContent(head.branch)
   expect(screen.getByRole('status')).toHaveTextContent('pr 2 approved')
   expect(screen.getByRole('status')).toHaveTextContent('checks 12 1 3 0')
+  expect(screen.queryByText('details 1')).not.toBeInTheDocument()
   for (const label of ['conflicts', 'checks 12 1 3 0']) {
     expect(screen.getByText(label)).toHaveClass('max-w-full')
     expect(screen.getByText(label)).not.toHaveClass('whitespace-nowrap')
@@ -53,6 +57,35 @@ it('reads the sidebar HEAD before PR checks, preserves long branch names and nev
   expect(screen.getByRole('status')).toHaveTextContent('workspace.review.notGitRepo')
   expect(screen.queryByText(/feature\//)).not.toBeInTheDocument()
   expect(fetchStatus).toHaveBeenCalledTimes(3)
+})
+
+it('shows CI details in the paired sidebar and opens a log through the native browser only on tap', async () => {
+  const post = vi.fn()
+  const workspace = new phone.PhoneWorkspace({ postMessage: post })
+  workspace.connected = true
+  vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+  vi.spyOn(phone, 'getPhoneTransport').mockReturnValue(workspace)
+  const browser = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unexpected browser request'))
+  const id = 'feded000-7777-4000-8000-456789abcdef'
+  const head = { ...first, revision: 'c'.repeat(64) }
+  const query = vi.spyOn(workspace, 'request')
+    .mockResolvedValueOnce(Response.json(head))
+    .mockResolvedValueOnce(Response.json({ ...head, pr: prWithDetails }))
+  render(<SidebarGitStatus sessionId={id} />)
+  expect(query).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole('button', { name: 'query' }))
+  fireEvent.click(await screen.findByText('details 1'))
+  expect(screen.getByRole('listitem')).toHaveTextContent(/linux.*checkFailed/)
+  expect(post).not.toHaveBeenCalled()
+  expect(fireEvent.click(screen.getByRole('link', { name: 'log' }))).toBe(false)
+  expect(post).toHaveBeenCalledExactlyOnceWith(JSON.stringify({ type: 'external', url: logUrl }))
+  const gitPath = '/api/sessions/' + id + '/workspace/git'
+  expect(query.mock.calls.map(([method, path]) => [method, path])).toEqual([
+    ['GET', gitPath], ['GET', gitPath + '?pr=' + head.revision],
+  ])
+  expect(browser).not.toHaveBeenCalled()
+  act(() => endConnection())
+  expect(screen.queryByText('details 1')).not.toBeInTheDocument()
 })
 
 it('discards sidebar results on same-SHA checkout, workspace invalidation and host changes', async () => {

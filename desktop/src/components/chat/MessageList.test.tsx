@@ -2,6 +2,7 @@ import '@testing-library/jest-dom/vitest'
 import { setDisclosure, getDisclosure, clearDisclosureMemory, disclosureKeyFor } from '@/lib/disclosureMemory'
 import { openSideChat } from '@/lib/workspace/openSideChat'
 import * as phone from '@/lib/phoneWorkspace'
+import * as desktopRuntime from '@/lib/desktopRuntime'
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { act, createEvent, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
@@ -416,6 +417,7 @@ describe('MessageList nested tool calls', () => {
     expect(screen.getByText('Saved reply')).toBeTruthy()
     expect(sessionsApi.getTurnCheckpoints).not.toHaveBeenCalled()
     expect(screen.queryByRole('button', { name: /Edit and resend|Branch|Undo this turn/ })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Fork a new conversation' })).toBeNull()
   })
 
   it('does not load checkpoints from stale cached rows before history hydration completes', async () => {
@@ -7880,6 +7882,7 @@ describe('MessageList nested tool calls', () => {
 
   it('keeps a live-only phone file out of the frozen turn and preserves conversation rollback', async () => {
     const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    workspace.connected = true
     workspace.projectRoot = '/phone'
     vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
     vi.mocked(sessionsApi.getTurnCheckpoints).mockImplementation(async (_id, _options, frozen) => ({
@@ -7906,6 +7909,7 @@ describe('MessageList nested tool calls', () => {
 
   it('keeps recorded phone files readable when another frozen file is unavailable', async () => {
     const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    workspace.connected = true
     workspace.projectRoot = '/phone'
     vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
     vi.mocked(sessionsApi.getTurnCheckpoints).mockResolvedValue({ checkpoints: [{
@@ -11924,7 +11928,10 @@ describe('MessageList edit and resend', () => {
     useSettingsStore.setState({ locale: 'en', chatSendBehavior: 'enter' })
     useUIStore.setState({ toasts: [] })
     useTabStore.setState({ activeTabId: ACTIVE_TAB, tabs: [{ sessionId: ACTIVE_TAB, title: 'Test', type: 'session' as const, status: 'idle' }] })
-    useSessionStore.setState({ sessions: [], activeSessionId: null, isLoading: false, error: null })
+    useSessionStore.setState({
+      sessions: [], activeSessionId: null, isLoading: false, error: null,
+      branchSession: useSessionStore.getInitialState().branchSession,
+    })
     useSideChatStore.setState({ entries: {} })
     useTeamStore.getState().clearTeam()
     useWorkspaceStore.setState(useWorkspaceStore.getInitialState(), true)
@@ -12011,6 +12018,87 @@ describe('MessageList edit and resend', () => {
   )
 
   const fileChange = { available: true, filesChanged: ['src/edit.ts'], insertions: 1, deletions: 1 }
+
+  it('keeps the comparison while waiting for a stoppable turn, a ready connection and settled approvals', async () => {
+    setup(oneTurn, [checkpoint('user-1', 0, 1, { code: fileChange })])
+    render(<MessageList />)
+    const undo = () => screen.queryByRole('button', { name: 'Undo current turn changes' })
+    fireEvent.click(await screen.findByRole('button', { name: 'Show 1 changed files' }))
+    const session = useChatStore.getState().sessions[ACTIVE_TAB]!
+    const update = (changes: Partial<PerSessionState>) => act(() => {
+      useChatStore.setState({ sessions: { [ACTIVE_TAB]: { ...session, ...changes } } })
+    })
+    for (const changes of [
+      { isPreparingTurn: true }, { isSwitchingProject: true }, { awaitingReconnectSync: true },
+      { connectionSnapshotReady: false }, { pendingPermission: { requestId: 'busy', toolName: 'Read', input: {} } },
+      { activeToolUseId: 'tool' }, { chatState: 'thinking' }, { cliRunState: 'running' },
+    ] satisfies Partial<PerSessionState>[]) {
+      update(changes)
+      expect(undo()).toBeNull()
+      expect(screen.getByRole('button', { name: 'Open src/edit.ts in workspace' })).toBeEnabled()
+    }
+    update({ chatState: 'thinking', stopTurnId: 'active' })
+    expect(undo()).toBeEnabled()
+  })
+
+  it('hides file and text undo while a team works and invalidates its pending preview', async () => {
+    onTestFinished(() => { useTeamPlanStore.setState({ bySession: {} }) })
+    setup(threeTurns, [checkpoint('user-1', 0, 3, { code: fileChange }), checkpoint('user-3', 2, 3)])
+    const rewind = vi.spyOn(sessionsApi, 'rewind').mockImplementation(() => new Promise(() => {}))
+    render(<MessageList />)
+    const name = /Rewind to before this turn|Roll back conversation/
+    const card = await screen.findByRole('region', { name: 'Turn changed files' })
+    expect(screen.getAllByRole('button', { name })).toHaveLength(2)
+    act(() => setWorkerState('running'))
+    expect(screen.queryAllByRole('button', { name })).toHaveLength(0)
+    expect(within(card).getByRole('button', { name: 'Show 1 changed files' })).toBeEnabled()
+    act(() => setWorkerState('idle'))
+    fireEvent.click(within(card).getByRole('button', { name: 'Rewind to before this turn' }))
+    expect(screen.getByRole('dialog')).toBeVisible()
+    act(() => setWorkerState('launching'))
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(rewind.mock.calls[0]![2]?.aborted).toBe(true)
+    expect(rewind).toHaveBeenCalledOnce()
+  })
+
+  it.each(['worker', 'disconnected', 'replacement'])('rechecks a paired file undo before reading the preview on %s', async change => {
+    onTestFinished(() => { useTeamPlanStore.setState({ bySession: {} }) })
+    const host = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    host.connected = true
+    host.remote = true
+    const current = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(host)
+    setup(oneTurn, [checkpoint('user-1', 0, 1, { code: fileChange })])
+    const rewind = vi.spyOn(sessionsApi, 'rewind').mockResolvedValue(rewindResult())
+    render(<MessageList />)
+    const undo = await screen.findByRole('button', { name: 'Undo current turn changes' })
+    undo.addEventListener('click', () => {
+      if (change === 'worker') setWorkerState('running')
+      if (change === 'disconnected') host.connected = false
+      if (change === 'replacement') {
+        const next = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+        next.connected = true
+        current.mockReturnValue(next)
+      }
+    }, { once: true })
+    await act(async () => { fireEvent.click(undo) })
+    expect(rewind).not.toHaveBeenCalled()
+    expect(screen.queryByRole('dialog')).toBeNull()
+  })
+
+  it.each(['local without original text', 'disconnected LAN'])('keeps the file list without an unusable rollback on %s', async mode => {
+    const host = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    if (mode === 'local without original text') {
+      host.connected = true
+      host.projectRoot = '/phone'
+    }
+    vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(host)
+    setup([{ id: 'user-1', type: 'user_text', content: 'Image', modelContent: '', timestamp: 1 }, oneTurn[1]!],
+      [checkpoint('user-1', 0, 1, { code: fileChange })])
+    render(<MessageList />)
+    const card = within(await screen.findByRole('region', { name: 'Turn changed files' }))
+    expect(card.queryByRole('button', { name: /Undo current turn changes|Roll back conversation/ })).toBeNull()
+    expect(card.getByRole('button', { name: 'Show 1 changed files' })).toBeEnabled()
+  })
 
   it('rewind ownership: retires an edit preview across a new draft and return to the retained panel', async () => {
     const { reloadHistory, sendMessage } = setup(oneTurn, [checkpoint('user-1', 0, 1)])
@@ -12617,6 +12705,7 @@ describe('MessageList edit and resend', () => {
 
   it.each(['local', 'lan', 'remote'])('uses the %s undo choices and returns the original team prompt to the composer', async host => {
     const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+    workspace.connected = true
     if (host === 'local') workspace.projectRoot = '/project'
     workspace.remote = host === 'remote'
     vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
@@ -12758,6 +12847,213 @@ describe('MessageList edit and resend', () => {
     await waitFor(() => expect(sessionsApi.getTurnCheckpoints).toHaveBeenCalled())
     await act(async () => { await Promise.resolve() })
     expect(screen.queryByRole('button', { name: 'Edit and resend' })).toBeNull()
+  })
+
+  it.each([
+    ['lan', 'active'], ['remote', 'resume'], ['desktop', 'active'], ['desktop', 'resume'],
+  ] as const)('keeps %s Antigravity file review with only supported message actions (%s)', async (host, state) => {
+    const desktop = host === 'desktop'
+    vi.spyOn(desktopRuntime, 'isDesktopRuntime').mockReturnValue(desktop)
+    if (!desktop) {
+      const workspace = new phone.PhoneWorkspace({ postMessage: vi.fn() })
+      workspace.connected = true
+      workspace.remote = host === 'remote'
+      vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(workspace)
+      document.documentElement.setAttribute('data-touch-h5', 'true')
+      onTestFinished(() => document.documentElement.removeAttribute('data-touch-h5'))
+    }
+    const code = { available: true, filesChanged: ['file.ts'], insertions: 1, deletions: 0 }
+    setup(oneTurn, [checkpoint('user-1', 0, 1, { code })], { antigravity: { state } })
+    render(<MessageList mobileLayout={!desktop} />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Show 1 changed files' }))
+    expect(screen.getByRole('button', { name: 'Open file.ts in workspace' })).toBeEnabled()
+    expect(screen.queryByRole('button', { name: /Undo current turn changes|Roll back conversation/ })).toBeNull()
+    if (!desktop) fireEvent.contextMenu(screen.getByText('Build a page'))
+    const role = desktop ? 'button' : 'menuitem'
+    expect(screen.getByRole(role, { name: desktop ? 'Copy prompt' : 'Copy' })).toBeEnabled()
+    expect(screen.queryByRole(role, { name: /Edit and resend/ })).toBeNull()
+    const fork = screen.queryByRole(role, { name: 'Fork a new conversation' })
+    if (desktop) expect(fork).toBeEnabled()
+    else expect(fork).toBeNull()
+  })
+
+  it('stops an Antigravity review card from previewing a rejected rewind', async () => {
+    const code = { available: true, filesChanged: ['file.ts'], insertions: 1, deletions: 0 }
+    setup(oneTurn, [checkpoint('user-1', 0, 1, { code })], { antigravity: { state: 'available' } })
+    const rewind = vi.spyOn(sessionsApi, 'rewind').mockRejectedValue(new Error('Unexpected rewind'))
+    render(<MessageList />)
+    const undo = await screen.findByRole('button', { name: 'Undo current turn changes' })
+    undo.addEventListener('click', () => {
+      useChatStore.getState().handleServerMessage(ACTIVE_TAB, { type: 'antigravity_session', state: 'active' })
+    }, { once: true })
+    await act(async () => { fireEvent.click(undo) })
+    expect(useUIStore.getState().toasts.at(-1)?.message).toBe('This CLI or platform does not support this action.')
+    expect(screen.queryByRole('button', { name: 'Undo current turn changes' })).toBeNull()
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(rewind).not.toHaveBeenCalled()
+  })
+
+  it('skips the conversation recheck if Antigravity is bound during confirmation of a failed file preview', async () => {
+    setup(oneTurn, [checkpoint('user-1', 0, 1, { code: fileChange })])
+    const rewind = vi.spyOn(sessionsApi, 'rewind').mockRejectedValue(new Error('Backup unavailable'))
+    render(<MessageList />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Undo current turn changes' }))
+    const confirm = await conversationUndoButton()
+    expect(screen.getByRole('alert')).toHaveTextContent('Backup unavailable')
+    confirm.addEventListener('click', () => {
+      useChatStore.getState().handleServerMessage(ACTIVE_TAB, { type: 'antigravity_session', state: 'active' })
+    }, { once: true })
+    await act(async () => { fireEvent.click(confirm) })
+    expect(rewind).toHaveBeenCalledOnce()
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(screen.getByRole('button', { name: 'Show 1 changed files' })).toBeEnabled()
+  })
+
+  it('keeps a CLI prompt editable and forkable until Antigravity is bound', async () => {
+    setup(oneTurn, [checkpoint('user-1', 0, 1)], {
+      nativeAgent: { state: 'available' }, antigravity: { state: 'available' },
+    })
+    const branch = vi.spyOn(sessionsApi, 'branch').mockRejectedValue(new Error('Unexpected fork'))
+    render(<MessageList />)
+    await waitFor(() => expect(editButtonIn('Build a page')).toBeEnabled())
+    const fork = screen.getByRole('button', { name: 'Fork a new conversation' })
+    fork.addEventListener('click', () => {
+      useChatStore.getState().handleServerMessage(ACTIVE_TAB, { type: 'antigravity_session', state: 'resume' })
+    }, { once: true })
+    await act(async () => { fireEvent.click(fork) })
+    expect(branch).not.toHaveBeenCalled()
+    expect(screen.queryByRole('button', { name: /Fork a new conversation|Edit and resend|Roll back conversation/ })).toBeNull()
+  })
+
+  function setWorkerState(state: 'running' | 'idle' | 'paused' | 'launching' | 'no-control', sessionId = ACTIVE_TAB) {
+    const runtime = { providerId: 'fixture', modelId: 'model' }
+    const plan: TeamPlanRecord = {
+      schemaVersion: 1, sessionId, planId: 'plan', teamName: 'review', incarnationId: 'current',
+      revision: 2, state: state === 'launching' ? 'launching' : 'running', workDir: '/repo', createdAt: 1, updatedAt: 2,
+      leaderRuntime: runtime, members: [], tasks: [],
+    }
+    useTeamPlanStore.setState({ bySession: { [sessionId]: {
+      plan, loading: false, busy: false, error: null, conflict: false,
+      control: state === 'launching' || state === 'no-control' ? undefined : {
+        revision: 1, state: state === 'paused' ? 'paused' : 'running', members: [{
+          id: 'worker', name: 'Worker', sessionId: 'worker-1', runtime, state, selectable: state === 'paused', requestIds: [],
+        }],
+      },
+    } } })
+  }
+
+  it('uses only a matching live team snapshot for a busy worker when control is missing', async () => {
+    onTestFinished(() => {
+      useTeamPlanStore.setState({ bySession: {} })
+      useTeamStore.getState().clearTeam()
+    })
+    setup(oneTurn, [checkpoint('user-1', 0, 1)])
+    setWorkerState('no-control')
+    function snapshot(incarnationId: string, activity: 'active' | 'idle') {
+      useTeamStore.setState({ workbenchesBySession: { [ACTIVE_TAB]: {
+        teamName: 'review', source: 'live', loading: false, error: null, snapshots: [{
+          version: incarnationId, generatedAt: '2026-12-28T12:00:00Z', tasks: [], messages: [],
+          team: {
+            name: 'review', leadSessionId: ACTIVE_TAB, incarnationId, leadAgentId: 'lead', members: [
+              { agentId: 'lead', role: 'lead', status: 'running', activity: 'active' },
+              { agentId: 'worker', role: 'worker', status: 'running', activity, sessionId: 'worker-1' },
+            ],
+          },
+        }],
+      } } })
+    }
+    snapshot('old', 'active')
+    render(<MessageList />)
+    await waitFor(() => expect(editButtonIn('Build a page')).toBeEnabled())
+    act(() => snapshot('current', 'active'))
+    expect(editButtonIn('Build a page')).toBeDisabled()
+    expect(screen.queryByRole('button', { name: 'Fork a new conversation' })).toBeNull()
+    act(() => snapshot('current', 'idle'))
+    expect(editButtonIn('Build a page')).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Fork a new conversation' })).toBeEnabled()
+  })
+
+  it('does not send a rewind Stop when a team launches during confirmation', async () => {
+    onTestFinished(() => { useTeamPlanStore.setState({ bySession: {} }) })
+    const { stopGeneration } = setup(oneTurn, [checkpoint('user-1', 0, 1)])
+    const rewind = vi.spyOn(sessionsApi, 'rewind').mockResolvedValue(rewindResult())
+    render(<MessageList />)
+    const undo = await screen.findByRole('button', { name: 'Roll back conversation' })
+    act(() => useChatStore.setState(state => ({ sessions: {
+      [ACTIVE_TAB]: { ...state.sessions[ACTIVE_TAB]!, chatState: 'thinking', stopTurnId: 'turn' },
+    } })))
+    fireEvent.click(undo)
+    const confirm = await conversationUndoButton()
+    act(() => setWorkerState('launching'))
+    await act(async () => { fireEvent.click(confirm) })
+    expect(stopGeneration).not.toHaveBeenCalled()
+    expect(rewind).toHaveBeenCalledOnce()
+  })
+
+  it('rechecks a team worker starting during a fork click', async () => {
+    onTestFinished(() => { useTeamPlanStore.setState({ bySession: {} }) })
+    const branch = vi.spyOn(sessionsApi, 'branch').mockRejectedValue(new Error('Unexpected fork'))
+    setup(oneTurn, [checkpoint('user-1', 0, 1)])
+    render(<MessageList />)
+    const button = screen.getByRole('button', { name: 'Fork a new conversation' })
+    button.addEventListener('click', () => setWorkerState('running'), { once: true })
+    await act(async () => { fireEvent.click(button) })
+    expect(branch).not.toHaveBeenCalled()
+  })
+
+  it.each(['preview', 'confirmation'])('keeps the draft when a team worker starts during edit %s', async stage => {
+    onTestFinished(() => { useTeamPlanStore.setState({ bySession: {} }) })
+    const { sendMessage, stopGeneration } = setup(oneTurn, [checkpoint('user-1', 0, 1)])
+    const rewind = vi.spyOn(sessionsApi, 'rewind').mockResolvedValue(rewindResult())
+    rewind.mockImplementationOnce(async () => {
+      if (stage === 'preview') setWorkerState('running')
+      return rewindResult({
+        restoreRevision: 'files',
+        code: { available: true, filesChanged: ['app.ts'], insertions: 1, deletions: 0 },
+      })
+    })
+    render(<MessageList />)
+    const editor = await openEditorFor('Build a page')
+    await act(async () => typeAndSend(editor, 'Keep this draft'))
+    if (stage === 'confirmation') {
+      const dialog = screen.getByRole('dialog', { name: 'Edit and resend?' })
+      act(() => setWorkerState('running'))
+      await act(async () => { fireEvent.click(within(dialog).getByRole('button', { name: 'Roll back conversation only and send' })) })
+    }
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(rewind).toHaveBeenCalledExactlyOnceWith(ACTIVE_TAB, firstPreview)
+    expect(sendMessage).not.toHaveBeenCalled()
+    expect(stopGeneration).not.toHaveBeenCalled()
+    expect(editor).toHaveTextContent('Keep this draft')
+    expect(screen.getByRole('button', { name: 'Send' })).toBeDisabled()
+    act(() => setWorkerState('idle'))
+    expect(screen.getByRole('button', { name: 'Send' })).toBeEnabled()
+  })
+
+  it('updates the open phone edit and fork menu when only the current team worker is busy', async () => {
+    document.documentElement.setAttribute('data-touch-h5', 'true')
+    onTestFinished(() => {
+      document.documentElement.removeAttribute('data-touch-h5')
+      useTeamPlanStore.setState({ bySession: {} })
+    })
+    setup(oneTurn, [checkpoint('user-1', 0, 1)])
+    setWorkerState('running', 'another-lead')
+    render(<MessageList mobileLayout />)
+    fireEvent.contextMenu(screen.getByText('Build a page'))
+    const edit = () => screen.getByRole('menuitem', { name: /Edit and resend/ })
+    const fork = () => screen.queryByRole('menuitem', { name: 'Fork a new conversation' })
+    await waitFor(() => expect(edit()).toBeEnabled())
+    expect(fork()).toBeEnabled()
+
+    act(() => setWorkerState('running'))
+    expect(edit()).toBeDisabled()
+    expect(edit()).toHaveTextContent('running background tasks')
+    expect(fork()).toBeNull()
+    for (const state of ['idle', 'paused'] as const) {
+      act(() => setWorkerState(state))
+      expect(edit()).toBeEnabled()
+      expect(fork()).toBeEnabled()
+    }
   })
 
   it('keeps edit disabled while a background task runs, even when the checkpoints never loaded, then enables it', async () => {

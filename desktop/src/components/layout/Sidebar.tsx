@@ -200,6 +200,9 @@ export function Sidebar({
   const openModal = useUIStore((s) => s.openModal)
   const closeModal = useUIStore((s) => s.closeModal)
   const activeTabId = useTabStore((s) => s.activeTabId)
+  const canQueryGit = !workspace || (
+    workspace.connected && workspace.projectRoot === undefined && isPhoneWorkspaceSession(activeTabId)
+  )
   const tabs = useTabStore((s) => s.tabs)
   const activeSettingsTab = useUIStore((s) => s.activeSettingsTab)
   const showPhoneConnection = getDesktopHost().isDesktop
@@ -1714,7 +1717,7 @@ export function Sidebar({
                     </div>
                     {!projectCollapsed && (
                       <div className="mt-px">
-                        {!workspace && sidebarOpen && !isBatchMode && activeTabId && project.sessions.some(row => row.id === activeTabId) && (
+                        {sidebarOpen && !isBatchMode && activeTabId && canQueryGit && project.sessions.some(row => row.id === activeTabId) && (
                           <SidebarGitStatus key={activeTabId} sessionId={activeTabId} />
                         )}
                         <ProjectSessionList

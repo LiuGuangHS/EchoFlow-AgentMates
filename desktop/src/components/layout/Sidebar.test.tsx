@@ -2753,6 +2753,32 @@ describe('Sidebar', () => {
       expect(addToast).not.toHaveBeenCalled()
     })
 
+    it.each(['phone', 'lan', 'remote', 'disconnected', 'invalid session'])('offers the shared Git action only on a paired project (%s)', async target => {
+      const workspace = phone.getPhoneWorkspace()!
+      workspace.connected = target !== 'disconnected'
+      workspace.remote = target === 'remote'
+      if (target === 'phone') workspace.projectRoot = '/workspace/alpha'
+      const id = target === 'invalid session' ? session.id : 'feded000-7777-4000-8000-456789abcdef'
+      useSessionStore.setState({ sessions: [{ ...session, id }] })
+      useTabStore.setState({ activeTabId: id })
+      const query = vi.spyOn(reviewApi, 'getGitStatus').mockResolvedValue({ state: 'not_git_repo' })
+      try {
+        render(<Sidebar />)
+        const button = screen.queryByRole('button', { name: 'workspace.review.git.query' })
+        expect(query).not.toHaveBeenCalled()
+        if (target !== 'lan' && target !== 'remote') {
+          expect(button).toBeNull()
+          return
+        }
+        expect(button).toHaveClass('min-h-11')
+        fireEvent.click(button!)
+        await waitFor(() => expect(query).toHaveBeenCalledExactlyOnceWith(id, undefined, { signal: expect.any(AbortSignal) }))
+        expect(await screen.findByText('workspace.review.notGitRepo')).toBeVisible()
+      } finally {
+        query.mockRestore()
+      }
+    })
+
     it('keeps project preferences local and offers only actions supported by the workspace bridge', () => {
       useTabStore.setState({ activeTabId: session.id })
       render(<Sidebar />)

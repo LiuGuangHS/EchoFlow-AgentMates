@@ -33,7 +33,7 @@ type CurrentTurnChangeCardProps = {
   isLatest: boolean
   expanded: boolean
   onExpandedChange: (expanded: boolean) => void
-  onUndo: () => void
+  onUndo?: () => void
 }
 
 type ChangedFileEntry = {
@@ -240,28 +240,28 @@ export function CurrentTurnChangeCard({
           {isMobile && disclosureChevron}
         </button>
 
-        {/* Never disabled: rolling the conversation back is always possible, even
-            when the files are not restorable. The dialog picks what to touch.
-            What the checkpoint covers is the button's hint rather than a line
-            of grey text under every card; the confirm dialog repeats it. */}
-        <Button
-          variant="ghost"
-          size="sm"
-          loading={isUndoing}
-          onClick={onUndo}
-          aria-label={undoAria}
-          title={subtitle}
-          className={cx('relative shrink-0', isMobile && 'ml-auto min-h-11 min-w-11 max-w-full')}
-          icon={<Undo2 size={13} strokeWidth={1.75} aria-hidden="true" />}
-        >
-          {isUndoing ? t('chat.turnChangesUndoing') : undoLabel}
-        </Button>
+        {/* An incomplete checkpoint can still support conversation rollback.
+            The session owns availability and the dialog chooses what to restore. */}
+        {onUndo && (
+          <Button
+            variant="ghost"
+            size="sm"
+            loading={isUndoing}
+            onClick={onUndo}
+            aria-label={undoAria}
+            title={subtitle}
+            className={cx('relative shrink-0', isMobile && 'ml-auto min-h-11 min-w-11 max-w-full')}
+            icon={<Undo2 size={13} strokeWidth={1.75} aria-hidden="true" />}
+          >
+            {isUndoing ? t('chat.turnChangesUndoing') : undoLabel}
+          </Button>
+        )}
         {!isMobile && disclosureChevron}
       </div>
 
       {/* A partial checkpoint changes what undo will do, so that one stays in
           view; the routine "what this card compares" notes live in the hint. */}
-      {hasUnverifiedChanges && (
+      {onUndo && hasUnverifiedChanges && (
         <div className="flex items-start gap-2 border-t border-[var(--color-border)] px-3 py-2 text-xs text-[var(--color-text-secondary)]">
           <TriangleAlert size={13} strokeWidth={1.75} aria-hidden="true" className="mt-0.5 shrink-0 text-[var(--color-warning)]" />
           <span className="min-w-0">{subtitle}</span>

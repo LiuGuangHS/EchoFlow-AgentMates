@@ -11,13 +11,16 @@ import { teamStopTarget } from '../../../../src/shared/stopTarget'
 import { getPhoneWorkspace } from '../../lib/phoneWorkspace'
 import { getSessionWorkspaceState } from '../../lib/sessionWorkspace'
 import { hasRunningBackgroundTasks } from '../../lib/backgroundTasks'
+import { isTeamPlanActive } from '../../lib/teamRunning'
+import { getMemberWorkState, resolveTeamMemberIdentity } from '../agentTeams/agentTeamsModel'
 import {
   approvalConnectionReady, currentHistoryLifecycle, hasPendingPermissionRequests, isEngineUnresolved,
-  lastTranscriptUserMessageId, useChatStore, usesNativeAgent,
+  lastTranscriptUserMessageId, useChatStore, usesNativeAgent, type PerSessionState,
 } from '../../stores/chatStore'
 import { useSessionStore } from '../../stores/sessionStore'
 import { getTabLastViewed, useTabStore } from '../../stores/tabStore'
 import { useTeamPlanStore } from '../../stores/teamPlanStore'
+import { useTeamStore } from '../../stores/teamStore'
 import { useWorkspaceReviewStore } from '../../stores/workspaceReviewStore'
 import { useWorkspaceStore } from '../../stores/workspaceStore'
 
@@ -139,7 +142,9 @@ function matchesTarget(result: SessionRewindResponse, target: RewindCheckpointTa
 export async function previewTurnRewind(sessionId: string, request: TurnRewindRequest, signal?: AbortSignal) {
   const { checkpointTarget } = request
   const source = request.source ?? captureRewindState(sessionId)
-  if (source.sessionId !== sessionId || !isRewindHostCurrent(source) || !isRewindPanelCurrent(source)) {
+  const current = useChatStore.getState().sessions[sessionId]
+  if (source.sessionId !== sessionId || !isRewindHostCurrent(source) || !isRewindPanelCurrent(source) ||
+      !supportsTurnRewind(current) || hasActiveTeamWork(sessionId)) {
     throw new RewindTargetChangedError()
   }
   const { body } = rewindRequest(request)
@@ -197,19 +202,56 @@ export function isRewindHostCurrent(source: RewindState) {
     source.projectRoot === workspace?.projectRoot && source.remote === workspace?.remote
 }
 
+export function supportsTurnRewind(session: PerSessionState | undefined) {
+  return !!session && !usesNativeAgent(session) && !isEngineUnresolved(session) && session.antigravity?.state !== 'active'
+}
+
+// Stop also owns idle team processes. Rewind only waits for active work
+// belonging to the current lead.
+export function hasActiveTeamWork(
+  sessionId: string,
+  entry = useTeamPlanStore.getState().bySession[sessionId],
+  workbench = useTeamStore.getState().workbenchesBySession[sessionId],
+) {
+  if (!entry?.plan || entry.plan.sessionId !== sessionId || !isTeamPlanActive(entry.plan)) return false
+  const { plan, control } = entry
+  if (plan.state === 'launching') return true
+  if (control?.members.some(member =>
+    member.state === 'running' || member.state === 'resuming' ||
+    (member.state === 'waiting_approval' && control.state === 'running'),
+  )) return true
+
+  // A snapshot may outlive its team. Only a matching live roster can fill
+  // missing control data or report an automatic retry between worker turns.
+  const snapshot = workbench?.snapshots.at(-1)
+  if (!snapshot || snapshot.deletedAt || snapshot.native?.state === 'stopped' ||
+      workbench?.disconnected || workbench?.source === 'archive' || workbench?.source === 'transcript') return false
+  const { team } = snapshot
+  if (team.name !== plan.teamName || team.incarnationId !== plan.incarnationId || team.leadSessionId !== sessionId) return false
+  return team.members.some(member => {
+    const work = getMemberWorkState(member)
+    if (control) {
+      return work === 'retrying' && control.members.some(row => row.sessionId === member.sessionId && row.state === 'idle')
+    }
+    const busy = work === 'retrying' || work === 'restarting' || (work === 'working' && member.activity === 'active')
+    return busy && !resolveTeamMemberIdentity(team, member.agentId).isLead
+  })
+}
+
 // A successful stop can flush partial output and a reload replaces the list.
 // Neither should hide a concurrent send, replay, approval or background task.
 export function isRewindIdle(source: RewindState, options?: { historyReplaced: boolean }): boolean {
   const current = useChatStore.getState().sessions[source.sessionId]
   return Boolean(isRewindHostCurrent(source) && isCurrentRewind(source.sessionId, source) &&
-    current && source.session && !current.isSwitchingProject && !usesNativeAgent(current) && !isEngineUnresolved(current) &&
+    current && source.session && !current.isSwitchingProject && supportsTurnRewind(current) &&
     (options?.historyReplaced || current.messages === source.session.messages) &&
     current.turnStartRevision === source.session.turnStartRevision &&
     current.connectionState === source.session.connectionState && !current.awaitingReconnectSync &&
     current.chatState === 'idle' && current.cliRunState !== 'running' &&
     !current.stopTurnId && !current.pendingStop && !current.isPreparingTurn &&
     !current.activeThinkingId && !current.activeToolUseId && !current.activeToolName && !current.streamingText.trim() &&
-    !hasPendingPermissionRequests(current) && !hasRunningBackgroundTasks(current.backgroundAgentTasks))
+    !hasPendingPermissionRequests(current) && !hasRunningBackgroundTasks(current.backgroundAgentTasks) &&
+    !hasActiveTeamWork(source.sessionId))
 }
 
 /**
@@ -236,8 +278,7 @@ export async function rewindToTurnCheckpoint(
       !isRewindPanelCurrent(source) || !rewindWorkspaceAvailable(source) || request.isCurrent?.() === false) {
     throw new Error(t('chat.stopTargetChanged'))
   }
-  if (!isCurrentRewind(sessionId, source) || current.isSwitchingProject ||
-      usesNativeAgent(current) || isEngineUnresolved(current) || current.antigravity?.state === 'active') {
+  if (!isCurrentRewind(sessionId, source) || current.isSwitchingProject || !supportsTurnRewind(current)) {
     throw new Error(t('chat.stopTargetChanged'))
   }
   if (request.source && !approvalConnectionReady(current)) throw new Error(t('chat.stopUnavailable'))
@@ -250,7 +291,7 @@ export async function rewindToTurnCheckpoint(
     if (current.messages !== original.messages ||
         current.turnStartRevision !== original.turnStartRevision ||
         current.chatState === 'idle' || current.isPreparingTurn || hasPendingPermissionRequests(current) ||
-        hasRunningBackgroundTasks(current.backgroundAgentTasks)) {
+        hasRunningBackgroundTasks(current.backgroundAgentTasks) || hasActiveTeamWork(sessionId)) {
       throw new Error(t('chat.stopTargetChanged'))
     }
     if (!chatStore.stopGeneration(sessionId, {

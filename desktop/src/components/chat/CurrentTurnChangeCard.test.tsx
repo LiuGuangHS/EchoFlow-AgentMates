@@ -180,6 +180,28 @@ afterEach(() => {
 })
 
 describe('CurrentTurnChangeCard – disclosure', () => {
+  it('keeps a read-only comparison usable without advertising undo or its coverage', () => {
+    const checkpoint = makeCheckpoint(['/w/proj/src/file.ts'], true, ['Bash'])
+    render(<CurrentTurnChangeCard
+      sessionId="s1"
+      checkpoint={checkpoint}
+      workDir="/w/proj"
+      isLatest={false}
+      expanded
+      onExpandedChange={vi.fn()}
+      isUndoing={false}
+      onUndo={undefined}
+      error={null}
+    />)
+    expect(screen.queryByRole('button', { name: 'chat.turnChangesHistoricalUndoAria' })).toBeNull()
+    expect(screen.queryByText('chat.turnChangesPartialCoverageSubtitle')).toBeNull()
+    expect(screen.getByRole('button', { name: 'openWith.title' })).toBeEnabled()
+    fireEvent.click(screen.getByTitle('src/file.ts'))
+    expect(reviewOpenSpy).toHaveBeenCalledWith('s1', expect.objectContaining({
+      path: 'src/file.ts', source: { kind: 'turn', turnKey: 'msg-1', userMessageIndex: 0 },
+    }))
+  })
+
   it('keeps incomplete coverage visible while files are collapsed', () => {
     const onUndo = vi.fn()
     renderCard(['/w/proj/src/main.ts'], true, true, ['Bash'], onUndo)
