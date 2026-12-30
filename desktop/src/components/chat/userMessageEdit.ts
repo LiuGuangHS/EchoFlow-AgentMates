@@ -139,6 +139,20 @@ function reconstructAttachments(
   return [...candidates.map((candidate) => candidate.attachment), ...extraAttachments]
 }
 
+function restoreEditInput(source: string, attachments: UIAttachment[]) {
+  const hasImage = attachments.some(attachment => attachment.type === 'image')
+  const sanitized = hasImage ? stripGeneratedImageMetadataLines(source) : source
+  const referenceContext = splitSessionReferenceContext(sanitized)
+  // Match transport paths separately so a relative workspace path cannot consume an upload.
+  const leading = extractLeadingFileReferences(referenceContext.content)
+  const parsed = extractRestoredUserDisplay(leading.content)
+  return {
+    content: parsed.content,
+    attachments: reconstructAttachments(leading.attachments ?? [], parsed.attachments ?? [], attachments),
+    sessionReferences: referenceContext.sessionReferences,
+  }
+}
+
 /**
  * Rebuild what the user originally typed from the prompt that actually reached
  * the model. Parsing the model-facing text with the same reader history uses
@@ -148,18 +162,15 @@ function reconstructAttachments(
  * text is the prompt body.
  */
 export function createUserMessageEditDraft(
-  message: Pick<UserTextMessage, 'content' | 'modelContent' | 'attachments' | 'sessionReferences' | 'expertise'>,
+  message: Pick<UserTextMessage, 'content' | 'modelContent' | 'commandInput' | 'attachments' | 'sessionReferences' | 'expertise'>,
 ): UserMessageEditDraft {
   const messageAttachments = message.attachments ?? []
-  const hasImage = messageAttachments.some((attachment) => attachment.type === 'image')
-  const source = message.modelContent ?? message.content
-  const sanitized = hasImage ? stripGeneratedImageMetadataLines(source) : source
-  const referenceContext = splitSessionReferenceContext(sanitized)
-  // Parse transport prefixes separately: the history display reader otherwise
-  // deduplicates absolute paths against relative workspace paths by suffix.
-  const leading = extractLeadingFileReferences(referenceContext.content)
-  const parsed = extractRestoredUserDisplay(leading.content)
-  const attachments = reconstructAttachments(leading.attachments ?? [], parsed.attachments ?? [], messageAttachments)
+  const source = message.commandInput ?? message.modelContent ?? message.content
+  // Command arguments have already been split. Treat decoded examples as user text.
+  const parsed = message.commandInput !== undefined
+    ? { content: source, attachments: messageAttachments, sessionReferences: [] }
+    : restoreEditInput(source, messageAttachments)
+  const attachments = parsed.attachments
     .map((attachment, index) => ({
       ...attachment,
       id: `edit-attachment-${index}`,
@@ -174,7 +185,7 @@ export function createUserMessageEditDraft(
     text,
     attachments,
     ...(message.expertise && { expertise: message.expertise }),
-    sessionReferences: message.sessionReferences ?? referenceContext.sessionReferences,
+    sessionReferences: message.sessionReferences ?? parsed.sessionReferences,
     ...(stripAgentTeamRequest(source).requested ? { agentTeam: true } : {}),
     ...(capabilities.mentions.length > 0 ? { mentions: capabilities.mentions } : {}),
   }

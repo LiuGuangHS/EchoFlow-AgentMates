@@ -507,6 +507,44 @@ test('rewind refuses to delete a turn whose prompt no longer matches', async () 
   expect(preview.conversation.messagesRemoved).toBe(2)
 })
 
+test.each([
+  ['agent', 'debugger 检查代码', 'none'],
+  ['agent', 'debugger 检查代码', 'prior'],
+  ['audit', '检查代码', 'none'],
+  ['audit', '检查代码', 'prior'],
+])('rewind checks the original /%s metadata for %s (reference: %s)', async (name, body, reference) => {
+  const { resolveSessionReferenceContext } = await import('../services/sessionReferenceContext.js')
+  const { sessionService } = await import('../services/sessionService.js')
+  const { translateCliMessage } = await import('../ws/handler.js')
+  const sessionId = crypto.randomUUID()
+  const targetUserMessageId = crypto.randomUUID()
+  const references = reference === 'none' ? [] : [{ sessionId: reference }]
+  const args = await resolveSessionReferenceContext(body, references, async () => true)
+  const metadata = `<command-message>${name}</command-message>\n<command-name>/${name}</command-name>\n<command-args>${args}</command-args>`
+  const content = name === 'agent' ? metadata : [{ type: 'text', text: metadata }]
+  const transcript = row('user', content, { uuid: targetUserMessageId, sessionId }) +
+    row('assistant', 'done', { parentUuid: targetUserMessageId, sessionId })
+  const file = join(configDir, 'projects', 'fixture', sessionId + '.jsonl')
+  await writeFile(file, transcript)
+
+  expect(translateCliMessage({
+    type: 'user', uuid: targetUserMessageId, isReplay: true, message: { role: 'user', content },
+  }, sessionId)).toEqual([{
+    type: 'user_message_replay', messageUuid: targetUserMessageId, content: `/${name} ${body}`,
+    ...(references.length && { sessionReferences: references }),
+  }])
+  const history = await sessionService.getSessionHistoryPage(sessionId)
+  expect(history.messages[0]?.content).toEqual(content)
+  // This field authorizes collaboration reads. Nested command text is only an edit/display source.
+  expect(history.messages[0]?.sessionReferences).toBeUndefined()
+  const preview = (expectedContent: string) => post(sessionId, { targetUserMessageId, expectedContent, dryRun: true })
+  const mismatch = await preview(`/${name} ${args}`)
+  expect(mismatch.status).toBe(400)
+  expect(await errorText(mismatch)).toContain('does not match the selected prompt')
+  expect((await preview(metadata)).status).toBe(200)
+  expect(await readFile(file, 'utf8')).toBe(transcript)
+})
+
 test('rewind ignores surrounding whitespace when matching the expected prompt', async () => {
   const { sessionId, secondId } = await createTwoPromptSession()
   const response = await post(sessionId, {

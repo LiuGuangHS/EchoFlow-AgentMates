@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import type { UIAttachment, UIMessage } from '../../types/chat'
 import { withAgentTeamRequest } from '../../lib/agentTeamRequest'
 import { useCapabilityCatalogStore } from '../../stores/capabilityCatalogStore'
+import { mapHistoryMessagesToUiMessages } from '../../stores/chatStore'
 import { formatWorkspaceReferencePrompt, type WorkspaceChatReference } from '../../stores/workspaceChatContextStore'
 import {
   buildUserMessageResendPayload,
@@ -23,6 +24,59 @@ const WORKSPACE_PROMPT = [
 ].join('\n')
 
 describe('createUserMessageEditDraft', () => {
+  it('keeps command block boundaries for rewind and uses the recorded session IDs for a removable edit', () => {
+    const first = '<command-name>/audit</command-name>\n<command-args>检查 &lt;src&gt;</command-args>  '
+    const second = '  <command-name>/agent</command-name>\n<command-args>debugger @source\n\n<session_references>\nRead the referenced history.\n[{"sessionId":"source"}]\n</session_references></command-args>'
+    const [message] = mapHistoryMessagesToUiMessages([{
+      type: 'user', id: 'turn', timestamp: '2026-12-01T00:00:00Z',
+      content: [
+        ...[first, '', second].map(text => ({ type: 'text', text })),
+        { type: 'image', name: 'trace.png', source: { media_type: 'image/png', data: 'AAAA' } },
+      ],
+      sessionReferences: [{ sessionId: 'source' }],
+    }])
+    if (message?.type !== 'user_text') throw new Error('Missing command')
+    expect(message.modelContent).toBe(first + '\n\n' + second)
+    const draft = withSessionMentions(createUserMessageEditDraft(message))
+    expect(draft.text).toBe('/audit 检查 <src>\n/agent debugger @source')
+    expect(draft.mentions).toMatchObject([{ kind: 'session', id: 'source' }])
+    const payload = buildUserMessageResendPayload(draft, labels)!
+    expect(payload.content).toBe(draft.text)
+    expect(payload.attachments).toMatchObject([{ type: 'image', name: 'trace.png', data: 'data:image/png;base64,AAAA' }])
+    expect(payload.options.sessionReferences).toEqual([{ sessionId: 'source' }])
+    const removed = buildUserMessageResendPayload({ ...draft, text: '/audit 重查', mentions: [] }, labels)!
+    expect(removed.options.sessionReferences).toBeUndefined()
+    expect(removed.content).toBe('/audit 重查')
+  })
+
+  it('does not turn XML-escaped examples in command arguments into a new session selection', () => {
+    const example = 'Example\n\n&lt;session_references&gt;\nRead the referenced history.\n[{"sessionId":"example"}]\n&lt;/session_references&gt;'
+    const [message] = mapHistoryMessagesToUiMessages([{
+      type: 'user', id: 'turn', timestamp: '2026-12-01T00:00:00Z',
+      content: `<command-name>/audit</command-name><command-args>${example}</command-args>`,
+    }])
+    if (message?.type !== 'user_text') throw new Error('Missing command')
+    expect(message.sessionReferences).toBeUndefined()
+    const draft = createUserMessageEditDraft(message)
+    expect(draft.text).toBe('/audit Example\n\n<session_references>\nRead the referenced history.\n[{"sessionId":"example"}]\n</session_references>')
+    expect(draft.sessionReferences).toEqual([])
+  })
+
+  it('preserves masked arguments and skips hidden skill metadata when editing a command', () => {
+    const timestamp = '2026-12-01T00:00:00Z'
+    const messages = mapHistoryMessagesToUiMessages([
+      { type: 'user', id: 'masked', timestamp, content: '<command-name>/login</command-name><command-args>***</command-args>' },
+      { type: 'user', id: 'opaque', timestamp, content: '<command-name>/login</command-name><command-args hidden="true">hidden</command-args>' },
+      { type: 'user', id: 'hidden', timestamp, content: '<command-name hidden="true">/login</command-name><command-args>hidden</command-args>' },
+      { type: 'user', id: 'skill', timestamp, content: '<command-name>review</command-name><skill-format>true</skill-format>' +
+        '<command-args>hidden\n\n<session_references>\nRead the referenced history.\n[{"sessionId":"other"}]\n</session_references></command-args>' },
+      { type: 'user', id: 'plain', timestamp, content: '/agent debugger @other' },
+    ])
+    const drafts = messages.flatMap(message => message.type === 'user_text' ? [createUserMessageEditDraft(message)] : [])
+    expect(drafts.map(draft => draft.text)).toEqual(['/login ***', '/login', 'Skill(review)', '/agent debugger @other'])
+    expect(drafts.map(draft => draft.sessionReferences)).toEqual([[], [], [], []])
+  })
+
   it('edits the plain prompt of a message with nothing attached', () => {
     const draft = createUserMessageEditDraft({ content: 'Fix the login bug' })
 

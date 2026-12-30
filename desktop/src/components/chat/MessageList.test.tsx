@@ -12849,6 +12849,129 @@ describe('MessageList edit and resend', () => {
     expect(useChatStore.getState().sessions[ACTIVE_TAB]!.composerPrefill?.text).toBe('Use a short title')
   })
 
+  it.each([
+    ['agent', 'debugger 检查代码 @prior', false],
+    ['agent', 'debugger 检查代码 @prior', true],
+    ['audit', '检查代码 @prior', false],
+    ['audit', '检查代码 @prior', true],
+  ] as const)('rewinds /%s history using the XML and restores %s (references: %s)', async (name, body, referenced) => {
+    const envelope = '\n\n<session_references>\nRead the referenced history.\n[{"sessionId":"prior"}]\n</session_references>'
+    const metadata = `<command-message>${name}</command-message>\n<command-name>/${name}</command-name>\n<command-args>${body}${referenced ? envelope : ''}</command-args>`
+    const content = name === 'agent' ? metadata : [{ type: 'text', text: metadata }]
+    const messages = mapHistoryMessagesToUiMessages([
+      { id: 'user-1', type: 'user', timestamp: '2026-12-01T00:00:00Z', content },
+      { id: 'assistant-1', type: 'assistant', timestamp: '2026-12-01T00:00:01Z', content: 'Done' },
+    ])
+    const { sendMessage, queueComposerPrefill } = setup(messages, [checkpoint('user-1', 0, 1)])
+    const rewind = vi.spyOn(sessionsApi, 'rewind').mockResolvedValue(rewindResult())
+    const { container } = render(<MessageList />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Roll back conversation' }))
+    const confirm = await conversationUndoButton()
+    expect(rewind).toHaveBeenCalledExactlyOnceWith(ACTIVE_TAB, { ...firstPreview, expectedContent: metadata })
+    const bubble = container.querySelector('[data-message-shell="user"]')
+    expect(bubble).toHaveTextContent(`/${name} ${body}`)
+    expect(bubble).not.toHaveTextContent(/command-args|session_references|Read the referenced history/)
+    fireEvent.click(confirm)
+    await waitFor(() => expect(queueComposerPrefill).toHaveBeenCalledOnce())
+    expect(rewind).toHaveBeenNthCalledWith(2, ACTIVE_TAB, { ...firstSelector, expectedContent: metadata, mode: 'conversation' })
+    const draft = queueComposerPrefill.mock.calls[0]![1]
+    expect(draft.text).toBe(`/${name} ${body}`)
+    expect(draft.sessionReferences).toEqual(referenced ? [{ sessionId: 'prior' }] : undefined)
+    expect(sendMessage).not.toHaveBeenCalled()
+  })
+
+  it('hydrates the identified live command before editing and resends the selected session only once', async () => {
+    const body = '/agent debugger 检查代码 @prior'
+    const metadata = '<command-name>/agent</command-name>\n<command-message>agent</command-message>\n' +
+      '<command-args>debugger 检查代码 @prior\n\n<session_references>\nRead the referenced history.\n[{"sessionId":"prior"}]\n</session_references></command-args>'
+    const { sendMessage } = setup([], [checkpoint('user-1', 0, 1)])
+    const store = useChatStore.getState()
+    store.handleServerMessage(ACTIVE_TAB, {
+      type: 'user_message_replay', messageUuid: 'user-1', content: body, sessionReferences: [{ sessionId: 'prior' }],
+    })
+    store.handleServerMessage(ACTIVE_TAB, { type: 'content_delta', text: 'Done' })
+    vi.spyOn(useWorkflowStore.getState(), 'hydrateSession').mockResolvedValue(undefined)
+    vi.spyOn(sessionsApi, 'getFullHistory').mockResolvedValue({ messages: [
+      { id: 'user-1', type: 'user', timestamp: '2026-12-01T00:00:00Z', content: metadata },
+      { id: 'assistant-1', type: 'assistant', timestamp: '2026-12-01T00:00:01Z', content: 'Done' },
+    ] })
+    store.handleServerMessage(ACTIVE_TAB, { type: 'message_complete', usage: { input_tokens: 1, output_tokens: 2 } })
+    await waitFor(() => expect(store.getSession(ACTIVE_TAB).messages).toMatchObject([
+      { type: 'user_text', content: body, transcriptMessageId: 'user-1', modelContent: metadata },
+      { type: 'assistant_text', transcriptMessageId: 'assistant-1' },
+    ]))
+    const rewind = vi.spyOn(sessionsApi, 'rewind').mockResolvedValue(rewindResult())
+    const { container } = render(<MessageList />)
+    const bubble = container.querySelector<HTMLElement>('[data-message-shell="user"]')!
+    fireEvent.click(await enabledEditButton(bubble))
+    const editor = screen.getByRole('textbox', { name: 'Edited message' })
+    expect(editor).toHaveTextContent(body)
+    expect(editor).not.toHaveTextContent(/command-args|session_references/)
+    expect(editor.querySelectorAll('[data-mention-id="prior"]')).toHaveLength(1)
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+    await waitFor(() => expect(sendMessage).toHaveBeenCalledOnce())
+    expect(rewind).toHaveBeenNthCalledWith(1, ACTIVE_TAB, { ...firstPreview, expectedContent: metadata })
+    expect(rewind).toHaveBeenNthCalledWith(2, ACTIVE_TAB, { ...firstSelector, expectedContent: metadata, mode: 'conversation' })
+    expect(sendMessage).toHaveBeenCalledWith(ACTIVE_TAB, body, [], expect.objectContaining({
+      sessionReferences: [{ sessionId: 'prior' }],
+    }))
+  })
+
+  it('keeps one command after history precedes its replay and the composer label differs from the input', async () => {
+    const content = '/audit  Use the Skill tool with skill: "tools:review" for this request.'
+    const displayContent = '/audit  @review'
+    const metadata = '<command-name>/audit</command-name><command-args> Use the Skill tool with skill: "tools:review" for this request.</command-args>'
+    setup([{ id: 'client', type: 'user_text', content: displayContent, modelContent: content, awaitingReplay: true, timestamp: 1 }], [], {
+      pendingCliInputs: [{ id: 'client', content, displayContent, createdAt: 1, messageUuid: 'user-1' }],
+    })
+    vi.spyOn(useWorkflowStore.getState(), 'hydrateSession').mockResolvedValue(undefined)
+    vi.spyOn(sessionsApi, 'getFullHistory').mockResolvedValue({ messages: [
+      { id: 'user-1', type: 'user', timestamp: '2026-12-01T00:00:00Z', content: metadata },
+    ] })
+    const store = useChatStore.getState()
+    await store.loadHistory(ACTIVE_TAB)
+    expect(store.getSession(ACTIVE_TAB).messages).toMatchObject([
+      { id: 'client', content: displayContent, modelContent: metadata, transcriptMessageId: 'user-1', awaitingReplay: false },
+    ])
+    store.handleServerMessage(ACTIVE_TAB, { type: 'user_message_replay', content: content.replace('  ', ' ') })
+    expect(store.getSession(ACTIVE_TAB).messages).toHaveLength(1)
+    const { container } = render(<MessageList />)
+    const bubble = container.querySelector('[data-message-shell="user"]')
+    expect(bubble).toHaveTextContent('/audit @review')
+    expect(bubble).not.toHaveTextContent(/command-name|command-args|Use the Skill tool/)
+  })
+
+  it('does not attach a changed command or another turn’s session selection to a live prompt', async () => {
+    const content = '/audit check @prior'
+    setup([
+      { id: 'local', type: 'user_text', content, transcriptMessageId: 'user-1', timestamp: 1 },
+      { id: 'unidentified', type: 'user_text', content, timestamp: 1 },
+      { id: 'new', type: 'user_text', content, awaitingReplay: true, timestamp: 2 },
+    ], [], { pendingCliInputs: [{ id: 'new', content, displayContent: content, createdAt: 2, messageUuid: 'user-2' }] })
+    const envelope = '\n\n<session_references>\nRead the referenced history.\n[{"sessionId":"different"}]\n</session_references>'
+    const entry = (id: string, args: string) => ({
+      id, type: 'user' as const, timestamp: '2026-12-01T00:00:00Z',
+      content: `<command-name>/audit</command-name><command-args>${args}</command-args>`,
+    })
+    const own = entry('user-2', 'check @prior')
+    vi.spyOn(useWorkflowStore.getState(), 'hydrateSession').mockResolvedValue(undefined)
+    vi.spyOn(sessionsApi, 'getFullHistory').mockResolvedValue({ messages: [
+      entry('user-1', 'different body' + envelope), entry('peer', 'check @prior' + envelope), own,
+    ] })
+    const store = useChatStore.getState()
+    await store.loadHistory(ACTIVE_TAB)
+    await store.loadHistory(ACTIVE_TAB)
+    const messages = store.getSession(ACTIVE_TAB).messages
+    expect(messages).toMatchObject([
+      { id: 'local', content, transcriptMessageId: 'user-1' },
+      { id: 'unidentified', content },
+      { id: 'new', content, transcriptMessageId: 'user-2', modelContent: own.content },
+    ])
+    expect(messages[0]).not.toHaveProperty('modelContent')
+    expect(messages[1]).not.toHaveProperty('modelContent')
+    expect(messages.some(message => 'sessionReferences' in message)).toBe(false)
+  })
+
   it('removes the original session identity when the edited prompt replaces its pill with literal text', async () => {
     const { sendMessage } = setup([{
       id: 'user-1', type: 'user_text', content: 'Compare @review', timestamp: 1,

@@ -24,26 +24,23 @@ function decodeXmlText(text: string): string {
     .replace(/&amp;/g, '&')
 }
 
-function readXmlTag(xml: string, tag: string): string | undefined {
-  const match = xml.match(new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${tag}>`, 'i'))
-  const value = match?.[1]?.trim()
-  return value ? decodeXmlText(value) : undefined
+function rawXmlTag(xml: string, tag: string, plainTagsOnly: boolean): string {
+  const attributes = plainTagsOnly ? '' : '(?:\\s[^>]*)?'
+  return xml.match(new RegExp(`<${tag}${attributes}>([\\s\\S]*?)<\\/${tag}>`, 'i'))?.[1] ?? ''
 }
 
 function extractTextBlocks(content: unknown): string[] {
   if (typeof content === 'string') return [content]
   if (!Array.isArray(content)) return []
 
-  return content
-    .flatMap((block) => {
-      if (!block || typeof block !== 'object') return []
-      const record = block as Record<string, unknown>
-      return record.type === 'text' && typeof record.text === 'string'
-        ? [record.text]
-        : []
-    })
-    .map((text) => text.trim())
-    .filter(Boolean)
+  // Rewind compares every text block, including blanks and internal whitespace.
+  return content.flatMap((block) => {
+    if (!block || typeof block !== 'object') return []
+    const record = block as Record<string, unknown>
+    return record.type === 'text' && typeof record.text === 'string'
+      ? [record.text]
+      : []
+  })
 }
 
 function hasCommandMetadataTag(text: string): boolean {
@@ -63,41 +60,56 @@ function isOnlyKnownCommandMetadata(text: string): boolean {
   return remainder.trim().length === 0
 }
 
-function formatCommandDisplayText(commandName: string, args: string, skillFormat: boolean, commandMessage?: string): string {
-  if (skillFormat) {
-    return `Skill(${commandMessage || commandName.replace(/^\//, '')})`
-  }
+type SplitReferences = (args: string) => { content: string; sessionReferences: { sessionId: string }[] }
 
-  const normalizedName = commandName.startsWith('/') ? commandName : `/${commandName}`
-  return [normalizedName, args.trim()].filter(Boolean).join(' ')
-}
-
-function parseCommandMetadataText(text: string): string | null {
+function parseCommandMetadataText(text: string, splitReferences?: SplitReferences) {
   const trimmed = text.trim()
   if (!hasCommandMetadataTag(trimmed)) return null
   if (!isOnlyKnownCommandMetadata(trimmed)) return null
 
-  const commandName = readXmlTag(trimmed, COMMAND_NAME_TAG)
+  // Retain the desktop reader's plain-tag boundary for editable metadata.
+  const read = (tag: string) => rawXmlTag(trimmed, tag, !!splitReferences)
+  const commandName = decodeXmlText(read(COMMAND_NAME_TAG).trim())
   if (!commandName) return null
 
-  const args = readXmlTag(trimmed, COMMAND_ARGS_TAG) ?? ''
-  const commandMessage = readXmlTag(trimmed, COMMAND_MESSAGE_TAG)
-  const skillFormat = readXmlTag(trimmed, 'skill-format') === 'true'
-  return formatCommandDisplayText(commandName, args, skillFormat, commandMessage)
+  if (read('skill-format').trim() === 'true') {
+    const skill = decodeXmlText(read(COMMAND_MESSAGE_TAG).trim()) || commandName.replace(/^\//, '')
+    return { displayText: `Skill(${skill})`, sessionReferences: [] }
+  }
+  const name = commandName.startsWith('/') ? commandName : `/${commandName}`
+  // Split before decoding so a quoted XML example cannot become a selection.
+  const rawArgs = read(COMMAND_ARGS_TAG)
+  const parsed = splitReferences?.(rawArgs)
+  const args = decodeXmlText((parsed?.content ?? rawArgs).trim())
+  return {
+    displayText: [name, args].filter(Boolean).join(' '),
+    sessionReferences: parsed?.sessionReferences ?? [],
+  }
+}
+
+/** History can split the argument envelope for editing. WS replay splits it after formatting. */
+export function getCommandMetadata(content: unknown, splitReferences?: SplitReferences) {
+  const textBlocks = extractTextBlocks(content)
+  const displayBlocks: string[] = []
+  const sessionReferences: { sessionId: string }[] = []
+  for (const text of textBlocks) {
+    if (!text.trim()) continue
+    const command = parseCommandMetadataText(text, splitReferences)
+    if (!command) return null
+    sessionReferences.push(...command.sessionReferences)
+    displayBlocks.push(command.displayText)
+  }
+  if (!displayBlocks.length) return null
+  return { rawText: textBlocks.join('\n'), displayText: displayBlocks.join('\n'), sessionReferences }
 }
 
 export function getCommandMetadataDisplayText(content: unknown): string | null {
-  const textBlocks = extractTextBlocks(content)
-  if (textBlocks.length === 0) return null
-
-  const displayBlocks = textBlocks.map(parseCommandMetadataText)
-  if (displayBlocks.some((text) => text === null)) return null
-  return displayBlocks.join('\n')
+  return getCommandMetadata(content)?.displayText ?? null
 }
 
-export function shouldHideCommandMetadataContent(content: unknown): boolean {
+export function shouldHideCommandMetadataContent(content: unknown, splitReferences?: SplitReferences): boolean {
   const textBlocks = extractTextBlocks(content)
   if (textBlocks.length === 0) return false
   if (!textBlocks.some(hasCommandMetadataTag)) return false
-  return getCommandMetadataDisplayText(content) === null
+  return getCommandMetadata(content, splitReferences) === null
 }

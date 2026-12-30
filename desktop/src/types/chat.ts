@@ -402,7 +402,26 @@ export type UIMessage =
    * the user's own prompt render identically, which is what flattened the
    * member transcript.
    */
-  | { id: string; type: 'user_text'; content: string; expertise?: ExpertiseSelection; scheduledTask?: ScheduledTaskTrigger; sessionReferences?: Array<{ sessionId: string }>; collaboration?: { sourceSessionId: string; messageId?: string }; modelContent?: string; transcriptMessageId?: string; timestamp: number; attachments?: UIAttachment[]; pending?: boolean; optimisticQueued?: boolean; awaitingReplay?: boolean; teammateFrom?: string }
+  | {
+      id: string
+      type: 'user_text'
+      content: string
+      expertise?: ExpertiseSelection
+      scheduledTask?: ScheduledTaskTrigger
+      sessionReferences?: Array<{ sessionId: string }>
+      collaboration?: { sourceSessionId: string; messageId?: string }
+      /** Exact prompt checked by rewind, including the CLI's command XML. */
+      modelContent?: string
+      /** Editable slash input without the XML wrapper or session reference envelope. */
+      commandInput?: string
+      transcriptMessageId?: string
+      timestamp: number
+      attachments?: UIAttachment[]
+      pending?: boolean
+      optimisticQueued?: boolean
+      awaitingReplay?: boolean
+      teammateFrom?: string
+    }
   | { id: string; type: 'assistant_text'; content: string; transcriptMessageId?: string; timestamp: number; model?: string }
   | { id: string; type: 'thinking'; content: string; timestamp: number }
   | {

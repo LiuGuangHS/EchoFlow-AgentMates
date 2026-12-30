@@ -20,6 +20,7 @@ import { checkUserMessageBudget, userMessageFrame } from '../lib/userMessageBudg
 import { randomRequestId } from '../lib/requestId'
 import { getPhoneWorkspace, type PhoneWorkspace } from '@/lib/phoneWorkspace'
 import { PHONE_MESSAGE_LIMIT_BYTES } from '../../../src/shared/phoneWorkspace'
+import { getCommandMetadata, shouldHideCommandMetadataContent } from '../../../src/utils/commandMetadata'
 import { hasWorkflowKeyword } from '../../../src/utils/workflows/keyword'
 import { ASK_USER_QUESTION_CLARIFY_WITH_QUESTIONS_PREFIX, ASK_USER_QUESTION_EXPIRED_ANSWER_PREFIX } from '../../../src/constants/messages'
 import { sessionsApi, type CreateSessionRepositoryOptions, type SessionHistoryPage } from '../api/sessions'
@@ -2284,6 +2285,36 @@ function mergeRestoredTerminalGoalEvents(
     : messages
 }
 
+function matchesRestoredCommand(
+  live: Extract<UIMessage, { type: 'user_text' }>,
+  restored: Extract<UIMessage, { type: 'user_text' }>,
+): boolean {
+  if (!restored.commandInput || live.commandInput) return false
+  // CLI formatting trims the separator before the arguments. Keep the body comparison strict.
+  const input = (live.modelContent ?? live.content).trim().replace(/^(\/\S+) +/, '$1 ')
+  if (input.replace(/\r\n/g, '\n') !== restored.commandInput.replace(/\r\n/g, '\n')) return false
+  const references = live.sessionReferences
+  return !references || !restored.sessionReferences || (
+    references.length === restored.sessionReferences.length &&
+    references.every((reference, index) => reference.sessionId === restored.sessionReferences?.[index]?.sessionId)
+  )
+}
+
+/** A replay carries the visible command. Only its own transcript row can supply the rewind text. */
+function restoredUserInput(message: UIMessage, restored: UIMessage | undefined) {
+  if (message.type !== 'user_text' || restored?.type !== 'user_text') return
+  const expertise = !message.expertise && restored.expertise
+  const commandInput = matchesRestoredCommand(message, restored) && restored.commandInput
+  if (!expertise && !commandInput) return
+  return {
+    ...(expertise && { expertise }),
+    ...(commandInput && { commandInput, modelContent: restored.modelContent }),
+    ...(commandInput && !message.sessionReferences && restored.sessionReferences && {
+      sessionReferences: restored.sessionReferences,
+    }),
+  }
+}
+
 function mergeRestoredTranscriptMessageIds(
   messages: UIMessage[],
   restoredMessages: UIMessage[],
@@ -2323,11 +2354,11 @@ function mergeRestoredTranscriptMessageIds(
       if (anchorIndex >= 0) restoredCursor = anchorIndex + 1
       if (message.type === 'assistant_text') {
         currentTurnAssistantTranscriptIds.add(message.transcriptMessageId)
-      } else if (!message.expertise) {
-        const restored = restoredCandidates[anchorIndex]
-        if (restored?.type === 'user_text' && restored.expertise) {
+      } else {
+        const input = restoredUserInput(message, restoredCandidates[anchorIndex])
+        if (input) {
           changed = true
-          return { ...message, expertise: restored.expertise }
+          return { ...message, ...input }
         }
       }
       return message
@@ -2345,7 +2376,10 @@ function mergeRestoredTranscriptMessageIds(
       candidate.type === message.type &&
       !previousUuids?.has(candidate.transcriptMessageId!) &&
       (!expectedUuid || candidate.transcriptMessageId === expectedUuid) &&
-      candidate.content.trim() === message.content.trim())
+      // A displayed slash line cannot identify the command or its reference choices.
+      (candidate.type === 'user_text' && candidate.commandInput
+        ? !!expectedUuid && message.type === 'user_text' && matchesRestoredCommand(message, candidate)
+        : candidate.content.trim() === message.content.trim()))
 
     // A repeated reply in the same turn is a replay only when that turn already
     // claimed the matching transcript id. A new user message resets this set, so
@@ -2368,14 +2402,11 @@ function mergeRestoredTranscriptMessageIds(
     if (message.type === 'assistant_text') {
       currentTurnAssistantTranscriptIds.add(transcriptMessageId)
     }
-    const expertise = expectedUuid && message.type === 'user_text' && !message.expertise && restored.type === 'user_text'
-      ? restored.expertise
-      : undefined
     changed = true
     return {
       ...message,
       transcriptMessageId,
-      ...(expertise && { expertise }),
+      ...(expectedUuid && restoredUserInput(message, restored)),
       ...(expectedUuid && { awaitingReplay: false, optimisticQueued: false }),
     }
   })
@@ -8956,76 +8987,6 @@ function extractHistoryTextBlocks(content: unknown): string[] {
     .filter(Boolean)
 }
 
-const COMMAND_METADATA_TAGS = new Set([
-  'command-name',
-  'command-message',
-  'command-args',
-  'local-command-caveat',
-  'skill-format',
-])
-const COMMAND_METADATA_BLOCK_RE = /<([a-z][\w-]*)(?:\s[^>]*)?>[\s\S]*?<\/\1>\s*/gi
-
-function hasCommandMetadataTag(text: string): boolean {
-  return (
-    text.includes('<command-name>') ||
-    text.includes('<command-message>') ||
-    text.includes('<command-args>') ||
-    text.includes('<local-command-caveat>') ||
-    text.includes('<skill-format>')
-  )
-}
-
-function isOnlyKnownCommandMetadata(text: string): boolean {
-  const remainder = text.replace(COMMAND_METADATA_BLOCK_RE, (match, tag: string) => (
-    COMMAND_METADATA_TAGS.has(tag.toLowerCase()) ? '' : match
-  ))
-  return remainder.trim().length === 0
-}
-
-function formatCommandMetadataDisplayText(
-  commandName: string,
-  args: string,
-  skillFormat: boolean,
-  commandMessage?: string,
-): string {
-  if (skillFormat) {
-    return `Skill(${commandMessage || commandName.replace(/^\//, '')})`
-  }
-
-  const normalizedName = commandName.startsWith('/') ? commandName : `/${commandName}`
-  return [normalizedName, args.trim()].filter(Boolean).join(' ')
-}
-
-function parseCommandMetadataText(text: string): string | null {
-  const trimmed = text.trim()
-  if (!hasCommandMetadataTag(trimmed)) return null
-  if (!isOnlyKnownCommandMetadata(trimmed)) return null
-
-  const commandName = readXmlTag(trimmed, 'command-name')
-  if (!commandName) return null
-
-  const args = readXmlTag(trimmed, 'command-args') ?? ''
-  const commandMessage = readXmlTag(trimmed, 'command-message')
-  const skillFormat = readXmlTag(trimmed, 'skill-format') === 'true'
-  return formatCommandMetadataDisplayText(commandName, args, skillFormat, commandMessage)
-}
-
-function getCommandMetadataDisplayText(content: unknown): string | null {
-  const textBlocks = extractHistoryTextBlocks(content)
-  if (textBlocks.length === 0) return null
-
-  const displayBlocks = textBlocks.map(parseCommandMetadataText)
-  if (displayBlocks.some((text) => text === null)) return null
-  return displayBlocks.join('\n')
-}
-
-function shouldHideCommandMetadataContent(content: unknown): boolean {
-  const textBlocks = extractHistoryTextBlocks(content)
-  if (textBlocks.length === 0) return false
-  if (!textBlocks.some(hasCommandMetadataTag)) return false
-  return getCommandMetadataDisplayText(content) === null
-}
-
 type BackgroundContinueTask = { taskId: string; summary: string }
 
 function pendingAfterWorkflowUpdate(session: PerSessionState, runId: string | undefined, taskId: string) {
@@ -10275,11 +10236,11 @@ function collapseWhitespaceRuns(text: string): string {
 }
 
 function replayMatchesCurrentUserMessage(
-  message: Pick<Extract<UIMessage, { type: 'user_text' }>, 'content' | 'modelContent' | 'attachments'>,
+  message: Pick<Extract<UIMessage, { type: 'user_text' }>, 'content' | 'modelContent' | 'commandInput' | 'attachments'>,
   replayDisplay: RestoredUserDisplay,
   replayModelContent: string,
 ): boolean {
-  const storedModelContent = (message.modelContent ?? message.content).trim()
+  const storedModelContent = (message.commandInput ?? message.modelContent ?? message.content).trim()
   // History can hydrate a guide before its delayed replay arrives. It retains
   // the image source/resize notes in modelContent, whereas replay comparison
   // already strips them. Normalize both sides without changing the stored
@@ -10698,18 +10659,34 @@ export function mapHistoryMessagesToUiMessages(
     // and stays visible.
     if (msg.type === 'user' && isTaskNotificationContent(msg.content)) continue
     if (msg.type === 'user') {
-      const commandDisplayText = getCommandMetadataDisplayText(msg.content)
-      if (commandDisplayText) {
+      const command = getCommandMetadata(msg.content, splitSessionReferenceContext)
+      if (command) {
+        // Keep the nested IDs local to this draft. Server history references also grant read access.
+        const references = normalizeSessionReferences(msg.sessionReferences ?? command.sessionReferences)
+        const attachments: UIAttachment[] = []
+        if (Array.isArray(msg.content)) {
+          for (const block of msg.content as UserHistoryBlock[]) {
+            if (block?.type === 'image') attachments.push(normalizeHistoryImageAttachment(block))
+            if (block?.type === 'file') attachments.push({ type: 'file', name: block.name || 'file' })
+          }
+        }
         uiMessages.push({
           id: msg.id || nextId(),
           type: 'user_text',
-          content: commandDisplayText,
+          content: command.displayText,
+          commandInput: command.displayText,
+          modelContent: command.rawText,
+          ...(attachments.length ? { attachments } : {}),
+          ...(references.length ? { sessionReferences: references } : {}),
+          ...(msg.collaboration ? { collaboration: msg.collaboration } : {}),
+          ...(validScheduledTaskTrigger(msg.scheduledTask) ? { scheduledTask: msg.scheduledTask } : {}),
+          ...expertiseSnapshot(msg.expertise),
           ...(msg.id ? { transcriptMessageId: msg.id } : {}),
           timestamp: new Date(msg.timestamp).getTime(),
         })
         continue
       }
-      if (shouldHideCommandMetadataContent(msg.content)) {
+      if (shouldHideCommandMetadataContent(msg.content, splitSessionReferenceContext)) {
         continue
       }
     }

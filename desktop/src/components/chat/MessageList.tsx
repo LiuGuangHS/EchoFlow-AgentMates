@@ -4953,7 +4953,7 @@ export const MessageBlock = memo(function MessageBlock({
           <UserMessage
             content={message.content}
             expertise={message.expertise}
-            modelContent={message.modelContent}
+            modelContent={message.commandInput ?? message.modelContent}
             attachments={message.attachments}
             sessionReferences={message.sessionReferences}
             collaboration={message.collaboration}
