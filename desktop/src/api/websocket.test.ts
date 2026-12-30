@@ -562,6 +562,33 @@ describe('wsManager reconnect buffering', () => {
     expect(handler).toHaveBeenCalledTimes(1)
   })
 
+  it('validates approval submission ids and keeps mixed CLI refusals out of the store', () => {
+    const id = 'approval-attempts'
+    wsManager.connect(id)
+    const receive = vi.fn()
+    wsManager.onMessage(id, receive)
+    const socket = FakeWebSocket.instances[0]!
+    socket.open()
+    const plan = { type: 'permission_request', requestId: 'r', toolName: 'ExitPlanMode', input: {} }
+    const refusal = {
+      type: 'error', code: 'RUNTIME_CONFIG_INVALID', message: 'retry', requestId: 'r',
+      permissionType: 'tool', approvalOutcome: 'rejected', inputAttemptId: 'peer',
+    }
+    for (const rejectedInputAttemptIds of ['mine', ['mine', {}], ['mine', 'invalid id'], ['x'.repeat(129)]]) {
+      socket.receive({ ...plan, rejectedInputAttemptIds })
+      socket.receive({ ...refusal, rejectedInputAttemptIds })
+    }
+    for (const inputAttemptId of [null, 1, '', 'invalid id', 'x'.repeat(129)]) socket.receive({ ...refusal, inputAttemptId })
+    const cli = { type: 'error', message: 'busy', code: 'RUNTIME_BUSY', clientMessageId: 'draft' }
+    socket.receive({ ...cli, inputAttemptId: 'mine' })
+    socket.receive({ ...cli, rejectedInputAttemptIds: ['mine'] })
+    expect(receive).not.toHaveBeenCalled()
+    const rejectedInputAttemptIds = ['peer', 'mine-1']
+    const valid = [{ ...plan, rejectedInputAttemptIds }, { ...refusal, rejectedInputAttemptIds }, cli]
+    for (const frame of valid) socket.receive(frame)
+    expect(receive.mock.calls.map(([frame]) => frame)).toEqual(valid)
+  })
+
   it('validates the optional approval instance on prompts, resolutions and refusals', () => {
     wsManager.connect('approval-instance')
     const receive = vi.fn()

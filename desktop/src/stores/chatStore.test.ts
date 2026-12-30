@@ -15131,6 +15131,253 @@ describe('chatStore history mapping', () => {
     expect(session?.chatState).toBe('tool_executing')
   })
 
+  describe('approval submission ids', () => {
+    const id = TEST_SESSION_ID
+    const store = () => useChatStore.getState()
+    const session = () => store().getSession(id)
+    const request = {
+      type: 'permission_request', requestId: 'same', requestInstanceId: 'owner', toolName: 'Read', input: {},
+    } as const
+    const plan = { ...request, toolName: 'ExitPlanMode', toolUseId: 'call' }
+    const approvePlan = () => store().respondToPermission(id, 'same', true, {
+      runtimeOverride: { providerId: null, modelId: 'new' },
+    })
+    const refusal = {
+      type: 'error', code: 'PERMISSION_RESPONSE_DROPPED', requestId: 'same', requestInstanceId: 'owner',
+      message: 'retry', permissionType: 'tool', approvalOutcome: 'rejected',
+    } as const
+    const computer: ServerMessage = { type: 'computer_use_permission_request', requestId: 'cu', request: {
+      requestId: 'cu', reason: 'fixture', apps: [], requestedFlags: {}, screenshotFiltering: 'native',
+    } }
+    const computerRefusal = {
+      type: 'error', code: 'MIGRATION_IN_PROGRESS', message: 'retry', requestId: 'cu',
+      permissionType: 'computer_use', approvalOutcome: 'rejected',
+    } as const
+    const answerComputer = () => store().respondToComputerUsePermission(id, 'cu', {
+      granted: [], denied: [], flags: { clipboardRead: false, clipboardWrite: false, systemKeyCombos: false },
+    })
+    const responses = () => sendMock.mock.calls.map(([, frame]) => frame)
+      .filter(frame => frame.type === 'permission_response' || frame.type === 'computer_use_permission_response')
+    let receive: (message: ServerMessage) => void
+    const connect = () => {
+      store().connectToSession(id, { minimalBootstrap: true, prewarm: false })
+      connectionStateHandlers.get(id)!('connected')
+      receive = vi.mocked(wsManager.onMessage).mock.lastCall![1]
+      receive({ type: 'connected', sessionId: id, inputAttemptIds: true })
+    }
+    const snapshot = (toolRequestIds: string[], computerUseRequestIds: string[] = []) => {
+      receive({ type: 'permission_requests_snapshot', turnActive: true, toolRequestIds, computerUseRequestIds })
+    }
+
+    beforeEach(() => {
+      connect()
+      snapshot([])
+    })
+    afterEach(() => store().disconnectSession(id))
+
+    it('keeps the same SDK instance locked for foreign, missing and late refusals', () => {
+      receive(request)
+      const answer = () => store().respondToPermission(id, 'same', false)
+      expect(answer()).toBe(true)
+      const first = responses()[0].inputAttemptId
+      receive({ ...refusal, inputAttemptId: 'peer' })
+      expect(answer()).toBe(false)
+      receive({ ...refusal, inputAttemptId: 'peer', rejectedInputAttemptIds: [first] })
+      expect(answer()).toBe(false)
+      receive(refusal)
+      expect(answer()).toBe(false)
+      expect(first).toMatch(/^[\w-]{1,128}$/)
+      receive(request)
+      expect(session().pendingPermission?.approvalError).toBe('permission.outcomeUnknown')
+      expect(answer()).toBe(false)
+      receive({ ...refusal, inputAttemptId: first })
+      expect(responses()).toHaveLength(1)
+      expect(answer()).toBe(true)
+      const retry = responses()[1].inputAttemptId
+      expect(retry).not.toBe(first)
+      receive({ ...refusal, inputAttemptId: first })
+      receive({ ...refusal, requestInstanceId: 'other', inputAttemptId: retry })
+      expect(answer()).toBe(false)
+      receive({ ...request, requestInstanceId: 'next' })
+      expect(answer()).toBe(true)
+      receive({ ...refusal, inputAttemptId: retry })
+      expect(answer()).toBe(false)
+      expect(responses()).toHaveLength(3)
+    })
+
+    it('keeps an explicitly uncertain numbered decision locked through late refusals and cold reopen', () => {
+      receive(plan)
+      expect(approvePlan()).toBe(true)
+      const { inputAttemptId } = responses()[0]
+      receive({ ...refusal, code: 'PERMISSION_RESPONSE_UNCERTAIN', approvalOutcome: 'uncertain', inputAttemptId })
+      expect(session().pendingPermission?.approvalError).toBe('permission.outcomeUnknown')
+      expect(approvePlan()).toBe(false)
+      store().disconnectSession(id, { keepTranscript: true })
+      connect()
+      receive({ ...plan, rejectedInputAttemptIds: [inputAttemptId] })
+      snapshot(['same'])
+      expect(approvePlan()).toBe(false)
+      receive({ ...refusal, inputAttemptId })
+      expect(approvePlan()).toBe(false)
+      expect(useSessionRuntimeStore.getState().selections[id]?.modelId).toBe('new')
+      expect(responses()).toHaveLength(1)
+      snapshot([])
+      expect(session().pendingPermission).toBeNull()
+    })
+
+    it('waits for a non-submitting plan snapshot to release a remote lock on a fresh renderer', () => {
+      const answer = () => store().respondToPermission(id, 'same', false)
+      store().disconnectSession(id)
+      connect()
+      receive({ ...plan, submitting: true })
+      snapshot(['same'])
+      receive({ ...refusal, inputAttemptId: 'peer' })
+      expect(sendMock).toHaveBeenLastCalledWith(id, { type: 'sync_state' })
+      expect(answer()).toBe(false)
+      receive({ ...plan, submitting: true, rejectedInputAttemptIds: ['peer'] })
+      receive(plan)
+      expect(answer()).toBe(false)
+      receive({ ...plan, rejectedInputAttemptIds: ['peer'] })
+      expect(responses()).toHaveLength(0)
+      expect(answer()).toBe(true)
+      receive({ ...plan, rejectedInputAttemptIds: ['peer'] })
+      expect(answer()).toBe(false)
+      expect(responses()).toHaveLength(1)
+    })
+
+    it.each(['event', 'snapshot'] as const)('releases only an explicitly refused coalesced plan on reconnect via %s', via => {
+      const reject = (rejectedInputAttemptIds: string[]) => via === 'snapshot'
+        ? receive({ ...plan, rejectedInputAttemptIds })
+        : receive({ ...refusal, code: 'RUNTIME_CONFIG_INVALID', inputAttemptId: 'peer', rejectedInputAttemptIds })
+      receive(plan)
+      expect(approvePlan()).toBe(true)
+      const attempt = responses()[0].inputAttemptId
+      const connection = connectionStateHandlers.get(id)!
+      connection('reconnecting')
+      connection('connected')
+      receive({ type: 'connected', sessionId: id, inputAttemptIds: true })
+      receive({ ...plan, submitting: true, rejectedInputAttemptIds: [attempt] })
+      snapshot(['same'])
+      receive({ type: 'session_state', turnState: 'running', activeBackgroundTaskIds: [] })
+      reject(['peer'])
+      expect(approvePlan()).toBe(false)
+      expect(useSessionRuntimeStore.getState().selections[id]?.modelId).toBe('new')
+      reject(['peer', attempt])
+      expect(session().pendingPermission?.submitting).toBe(false)
+      expect(useSessionRuntimeStore.getState().selections[id]).toBeUndefined()
+      expect(responses()).toHaveLength(1)
+      expect(approvePlan()).toBe(true)
+      reject(['peer', attempt])
+      expect(approvePlan()).toBe(false)
+      expect(responses()).toHaveLength(2)
+    })
+
+    it('retains outstanding attempts on cold reopen and reconciles before retrying without reapplying a plan', () => {
+      receive(plan)
+      receive(computer)
+      expect(approvePlan()).toBe(true)
+      answerComputer()
+      const [tool, cu] = responses()
+      store().disconnectSession(id, { keepTranscript: true })
+      connect()
+      receive({ ...plan, rejectedInputAttemptIds: ['peer'] })
+      receive(computer)
+      snapshot(['same'], ['cu'])
+      expect(approvePlan()).toBe(false)
+      answerComputer()
+      expect(responses()).toHaveLength(2)
+      expect(sendMock.mock.calls.some(([, frame]) => frame.type === 'set_runtime_config')).toBe(false)
+      receive({ ...computerRefusal, inputAttemptId: 'peer' })
+      expect(session().pendingComputerUsePermission?.submitting).toBe(true)
+      receive({ ...computerRefusal, inputAttemptId: cu.inputAttemptId })
+      expect(session().pendingComputerUsePermission?.submitting).toBe(false)
+      store().disconnectSession(id, { keepTranscript: true })
+      connect()
+      receive({ ...plan, rejectedInputAttemptIds: [tool.inputAttemptId] })
+      expect(useSessionRuntimeStore.getState().selections[id]).toBeUndefined()
+      expect(approvePlan()).toBe(false)
+      snapshot(['same'])
+      expect(session().pendingComputerUsePermission).toBeNull()
+      expect(responses()).toHaveLength(2)
+      expect(approvePlan()).toBe(true)
+      expect(responses()[2].inputAttemptId).not.toBe(tool.inputAttemptId)
+    })
+
+    it('correlates Computer Use refusals even during a synchronous write and ignores old attempts', () => {
+      receive(computer)
+      sendMock.mockImplementationOnce(() => receive({ ...computerRefusal, inputAttemptId: 'peer' }))
+      answerComputer()
+      const first = responses()[0].inputAttemptId
+      expect(session().pendingComputerUsePermission?.submitting).toBe(true)
+      expect(first).toMatch(/^[\w-]{1,128}$/)
+      receive(computerRefusal)
+      answerComputer()
+      expect(responses()).toHaveLength(1)
+      receive({ ...computerRefusal, inputAttemptId: first })
+      answerComputer()
+      expect(responses()[1].inputAttemptId).not.toBe(first)
+      receive({ ...computerRefusal, inputAttemptId: first })
+      answerComputer()
+      expect(responses()).toHaveLength(2)
+    })
+
+    it('keeps a worker image submission through lead completion until owner settlement', () => {
+      const question = {
+        ...request, toolName: 'AskUserQuestion', toolUseId: 'worker-call',
+        displayName: 'Worker', rejectedAttachmentAttemptId: null,
+      }
+      const answer = () => store().respondToPermission(id, 'same', true, {
+        attachments: [{ type: 'image', name: 'answer.png', data: 'data:image/png;base64,YQ==' }],
+      })
+      receive(question)
+      expect(answer()).toBe(true)
+      const attempt = responses()[0].attachmentAttemptId
+      store().queueUserMessage(id, { content: 'Wait', displayContent: 'Wait' })
+      receive({ type: 'message_complete', usage: { input_tokens: 1, output_tokens: 1 } })
+      receive(question)
+      expect(answer()).toBe(false)
+      expect(session()).toMatchObject({
+        chatState: 'permission_pending', queuedUserMessages: [{ content: 'Wait' }],
+        pendingPermission: { submitting: true, attachmentAttemptId: attempt, inputAttemptId: attempt },
+      })
+      expect(responses()).toHaveLength(1)
+      receive({ type: 'permission_requests_snapshot', toolRequestIds: [], computerUseRequestIds: [], turnActive: false })
+      expect(session().pendingPermission).toBeNull()
+    })
+
+    it('leaves a newer model choice intact when a refused plan is replayed', () => {
+      receive(plan)
+      expect(approvePlan()).toBe(true)
+      useSessionRuntimeStore.getState().setSelection(id, { providerId: null, modelId: 'later' })
+      receive({ ...plan, rejectedInputAttemptIds: [responses()[0].inputAttemptId] })
+      expect(session().pendingPermission?.submitting).toBe(false)
+      expect(useSessionRuntimeStore.getState().selections[id]?.modelId).toBe('later')
+    })
+
+    it('shares an image submission id and keeps the original wire shape after a legacy handshake', () => {
+      const question = { ...request, toolName: 'AskUserQuestion', rejectedAttachmentAttemptId: null }
+      const attachments = [{ type: 'image' as const, data: 'data:image/png;base64,YQ==' }]
+      receive(question)
+      expect(store().respondToPermission(id, 'same', true, { attachments })).toBe(true)
+      const image = responses()[0]
+      expect(image.inputAttemptId).toBe(image.attachmentAttemptId)
+      expect(image.attachments).toEqual(attachments)
+      receive({ ...question, rejectedAttachmentAttemptId: image.attachmentAttemptId })
+      expect(session().pendingPermission?.approvalError).toBe('permission.attachmentFailed')
+      receive({ type: 'connected', sessionId: id })
+      receive(computer)
+      snapshot(['same'], ['cu'])
+      expect(store().respondToPermission(id, 'same', false)).toBe(true)
+      answerComputer()
+      expect(responses()[1]).toStrictEqual({ type: 'permission_response', requestId: 'same', requestInstanceId: 'owner', allowed: false })
+      expect(responses()[2]).not.toHaveProperty('inputAttemptId')
+      receive(refusal)
+      receive(computerRefusal)
+      expect(session().pendingPermission?.submitting).toBe(false)
+      expect(session().pendingComputerUsePermission?.submitting).toBe(false)
+    })
+  })
+
   it('retains pending while submitting and restores only an explicitly rejected request', () => {
     useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession() } })
     const store = useChatStore.getState()

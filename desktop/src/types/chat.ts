@@ -18,6 +18,7 @@ export type ClientMessage =
       type: 'permission_response'
       requestId: string
       requestInstanceId?: string
+      inputAttemptId?: string
       allowed: boolean
       rule?: string
       updatedInput?: Record<string, unknown>
@@ -31,6 +32,7 @@ export type ClientMessage =
   | {
       type: 'computer_use_permission_response'
       requestId: string
+      inputAttemptId?: string
       response: ComputerUsePermissionResponse
     }
   | { type: 'set_permission_mode'; mode: PermissionMode }
@@ -194,6 +196,7 @@ export function isClientMessageId(value: unknown): value is string {
 function hasOtherErrorTarget(message: ErrorFrame): boolean {
   return message.replyAnchor !== undefined || message.guideId !== undefined || message.requestId !== undefined ||
     message.requestInstanceId !== undefined || message.permissionType !== undefined || message.approvalOutcome !== undefined ||
+    message.inputAttemptId !== undefined || message.rejectedInputAttemptIds !== undefined ||
     message.attachmentAttemptId !== undefined || 'attachmentRequestId' in message || 'nativeMessageUuid' in message
 }
 

@@ -347,7 +347,15 @@ type ComposerPrefill = {
 type ApprovalError = 'permission.notSent' | 'permission.outcomeUnknown' | 'permission.attachmentFailed'
 type RuntimeOffer = RuntimeApproval & { seq: number }
 
-export type PendingPermission = {
+type ApprovalSubmission = {
+  submitting?: boolean
+  inputAttemptId?: string
+  /** A remote plan can be retried after a refusal snapshot. An uncertain write requires settlement. */
+  ownerSubmission?: 'remote' | 'uncertain'
+  approvalError?: ApprovalError
+}
+
+export type PendingPermission = ApprovalSubmission & {
   requestId: string
   requestInstanceId?: string
   /** Bound to the exact preceding runtime event. Null means a card arrived without an offer. */
@@ -363,21 +371,16 @@ export type PendingPermission = {
   /** Two sources claimed the same wire id. Only the server can retire it. */
   sourceConflict?: boolean
   autoAnswerDeadline?: number | null
-  /** A local send or owner-reported submission still awaiting confirmation. */
-  submitting?: boolean
   /** Undefined on legacy questions, null when supported with no local upload in flight. */
   attachmentAttemptId?: string | null
-  approvalError?: ApprovalError
   runtimeEcho?: { previous?: RuntimeSelection; selection: RuntimeSelection }
 }
 
 type PendingPermissions = Record<string, PendingPermission>
 
-type PendingComputerUsePermission = {
+type PendingComputerUsePermission = ApprovalSubmission & {
   requestId: string
   request: ComputerUsePermissionRequest
-  submitting?: boolean
-  approvalError?: ApprovalError
 }
 
 type PendingComputerUsePermissions = Record<string, PendingComputerUsePermission>
@@ -419,6 +422,8 @@ export type PerSessionState = {
   connectionState: ConnectionState
   /** True after the server's authoritative reconnect snapshot has arrived. */
   connectionSnapshotReady?: boolean
+  /** The current socket can correlate approval refusals with individual submissions. */
+  inputAttemptIds?: boolean
   historyStatus?: 'idle' | 'loading' | 'ready' | 'error'
   /** True once durable transcript history has been applied for this lifecycle. */
   historyHydrated?: boolean
@@ -936,6 +941,19 @@ function getCurrentComputerUsePermission(
 export function hasPendingPermissionRequests(session: PerSessionState): boolean {
   return Object.keys(getPendingPermissionRecord(session)).length > 0 ||
     Object.keys(getPendingComputerUsePermissionRecord(session)).length > 0
+}
+
+// A tab reopen or the lead's completion can precede the owner's decision.
+// Keep only outstanding locks. Runtime offers expire with their turn.
+function pendingSubmissions(session: PerSessionState, reason: 'reconnect' | 'completion') {
+  const pendingPermissions = Object.fromEntries(Object.entries(getPendingPermissionRecord(session))
+    .filter(([, request]) => request.submitting && (reason === 'reconnect' || !isRuntimePermission(request))))
+  const pendingComputerUsePermissions = Object.fromEntries(Object.entries(getPendingComputerUsePermissionRecord(session))
+    .filter(([, request]) => request.submitting))
+  const pendingPermission = Object.values(pendingPermissions).at(-1) ?? null
+  const pendingComputerUsePermission = getCurrentComputerUsePermission(pendingComputerUsePermissions, session.pendingComputerUsePermission)
+  const chatState: ChatState = pendingPermission || pendingComputerUsePermission ? 'permission_pending' : 'idle'
+  return { pendingPermissions, pendingPermission, pendingComputerUsePermissions, pendingComputerUsePermission, chatState }
 }
 
 export function canSendQueuedUserMessage(
@@ -3999,6 +4017,21 @@ export function getActionablePermission(session: PerSessionState | undefined, re
   if (request?.requestId === requestId && !request.submitting && !request.sourceConflict) return request
 }
 
+// Plain LAN HTTP also supports getRandomValues.
+const newInputAttemptId = () => crypto.getRandomValues(new Uint32Array(4)).join('-')
+
+function restoreRejectedRuntimeSelection(sessionId: string, echo: PendingPermission['runtimeEcho']) {
+  const runtime = useSessionRuntimeStore.getState()
+  // A later user choice or server confirmation owns a different selection.
+  if (!echo || runtime.selections[sessionId] !== echo.selection) return
+  if (echo.previous) {
+    runtime.setSelection(sessionId, echo.previous)
+    if (!isPendingRuntime(echo.previous)) runtime.settleSelection(sessionId)
+  } else {
+    runtime.clearSelection(sessionId)
+  }
+}
+
 function sendApproval(
   sessionId: string,
   message: Extract<ClientMessage, { type: 'permission_response' | 'computer_use_permission_response' | 'ask_user_question_activity' }>,
@@ -4422,6 +4455,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           preHydrationSocketGapPending: false,
           historyBootstrapDisabled: options?.minimalBootstrap === true,
           activeGoal: existing?.activeGoal ?? null,
+          ...(existing && pendingSubmissions(existing, 'reconnect')),
           retiredPermissionInstances: existing?.retiredPermissionInstances,
           nativeDelivery: existing?.nativeDelivery,
           composerDraft: existing?.composerDraft ?? null,
@@ -4560,6 +4594,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         sessions: updateSessionIn(s.sessions, sessionId, (session) => ({
           connectionState,
           connectionSnapshotReady: false,
+          inputAttemptIds: false,
           runtimeApprovals: undefined,
           ...(connectionState !== 'connected' && {
             browserActivities: undefined, ...recoverRuntimeInputs(session),
@@ -4624,7 +4659,9 @@ export const useChatStore = create<ChatStore>((setState, get) => {
     })
 
     const runtimeSelection = useSessionRuntimeStore.getState().selections[sessionId]
-    if (!deferRuntimeConfig && runtimeSelection && options?.applyRuntimeSelection !== false) {
+    // An optimistic plan selection must not become a separate config write on reopen.
+    if (!deferRuntimeConfig && runtimeSelection && options?.applyRuntimeSelection !== false &&
+        !listPendingPermissions(existing).some(request => request.submitting && request.runtimeEcho?.selection === runtimeSelection)) {
       get().setSessionRuntime(sessionId, runtimeSelection)
     }
     if (
@@ -5058,11 +5095,13 @@ export const useChatStore = create<ChatStore>((setState, get) => {
     const offer = getRuntimeApproval(session, requestId)
     if (isRuntimePermission(pending) && !acceptsRuntimeDecision(pending, offer, allowed, options)) return false
     const attachmentAttemptId = pending.attachmentAttemptId !== undefined && options?.attachments?.length
-      ? crypto.getRandomValues(new Uint32Array(4)).join('-') : undefined
+      ? newInputAttemptId() : undefined
+    const inputAttemptId = session?.inputAttemptIds ? attachmentAttemptId ?? newInputAttemptId() : undefined
     const response = {
       type: 'permission_response' as const,
       requestId,
       ...(pending.requestInstanceId && { requestInstanceId: pending.requestInstanceId }),
+      ...(inputAttemptId && { inputAttemptId }),
       allowed,
       ...(options?.rule ? { rule: options.rule } : {}),
       ...(options?.updatedInput ? { updatedInput: options.updatedInput } : {}),
@@ -5096,7 +5135,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
     // The transport can synchronously refresh this prompt, resolve it or
     // replace its owner. Only the same prompt inherits the in-flight lock.
     const submitting = {
-      ...pending, submitting: true, runtimeEcho: undefined, approvalError: undefined,
+      ...pending, submitting: true, inputAttemptId, runtimeEcho: undefined, approvalError: undefined,
       ...(attachmentAttemptId && { attachmentAttemptId }),
     }
     replacePending(pending, submitting)
@@ -5137,18 +5176,12 @@ export const useChatStore = create<ChatStore>((setState, get) => {
     if (!session) return
     const pending = getPendingComputerUsePermissionRecord(session)[requestId]
     if (!pending || pending.submitting) return
-    const sent = sendApproval(sessionId, {
-      type: 'computer_use_permission_response',
-      requestId,
-      response,
-    })
-    set((s) => ({
+    const inputAttemptId = session.inputAttemptIds ? newInputAttemptId() : undefined
+    const replacePending = (expected: PendingComputerUsePermission, next: PendingComputerUsePermission) => set((s) => ({
       sessions: updateSessionIn(s.sessions, sessionId, (session) => {
         const pendingComputerUsePermissions = getPendingComputerUsePermissionRecord(session)
-        if (pendingComputerUsePermissions[requestId] !== pending) return {}
-        pendingComputerUsePermissions[requestId] = {
-          ...pending, submitting: sent, approvalError: sent ? undefined : 'permission.notSent',
-        }
+        if (pendingComputerUsePermissions[requestId] !== expected) return {}
+        pendingComputerUsePermissions[requestId] = next
         return {
           pendingComputerUsePermissions,
           pendingComputerUsePermission: getCurrentComputerUsePermission(
@@ -5158,6 +5191,16 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         }
       }),
     }))
+    const submitting = { ...pending, submitting: true, inputAttemptId, approvalError: undefined }
+    replacePending(pending, submitting)
+    if (get().sessions[sessionId]?.pendingComputerUsePermissions?.[requestId] !== submitting) return
+    const sent = sendApproval(sessionId, {
+      type: 'computer_use_permission_response',
+      requestId,
+      ...(inputAttemptId && { inputAttemptId }),
+      response,
+    })
+    if (!sent) replacePending(submitting, { ...pending, submitting: false, approvalError: 'permission.notSent' })
   },
 
   setSessionRuntime: (sessionId, selection) => {
@@ -6469,6 +6512,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       case 'connected':
         // A restarted server begins its own sequence of applied configurations.
         update(() => ({
+          inputAttemptIds: msg.sessionId === sessionId && msg.inputAttemptIds === true,
           runtimeApprovals: undefined,
           runtimeConfigVersion: undefined, fastModeStatus: undefined, browserActivities: undefined, stopTurnId: msg.stopTurnId,
         }))
@@ -7583,6 +7627,13 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         }
         // SDK reminders follow the inbox host. Replaying one must never replace the live card.
         if (retired) break
+        const rejectedPlan = !msg.submitting && !sourceConflict && msg.toolName === 'ExitPlanMode' &&
+          previous?.toolName === msg.toolName && previous.requestInstanceId === msg.requestInstanceId &&
+          previous.toolUseId === msg.toolUseId && previous.ownerSubmission !== 'uncertain' &&
+          (previous.ownerSubmission === 'remote'
+            ? !!msg.rejectedInputAttemptIds?.length
+            : previous.inputAttemptId && msg.rejectedInputAttemptIds?.includes(previous.inputAttemptId))
+        if (rejectedPlan) restoreRejectedRuntimeSelection(sessionId, previous?.runtimeEcho)
         if (msg.toolName === 'AskUserQuestion' && msg.toolUseId) clearPendingToolInputDelta(sessionId, msg.toolUseId)
         update((s) => {
           const sameQuestion = msg.toolName === 'AskUserQuestion' && previous?.toolName === msg.toolName &&
@@ -7590,14 +7641,21 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           // An owner-reported submission supersedes any earlier preparation failure.
           const attemptId = sameQuestion ? previous.attachmentAttemptId : undefined
           const tracksUploads = msg.rejectedAttachmentAttemptId !== undefined || attemptId !== undefined
-          const rejected = !msg.submitting && typeof attemptId === 'string' && msg.rejectedAttachmentAttemptId === attemptId
-          const activeAttempt = msg.submitting || rejected ? null : attemptId ?? null
+          const rejectedImage = !msg.submitting && typeof attemptId === 'string' && msg.rejectedAttachmentAttemptId === attemptId
+          const activeAttempt = msg.submitting || rejectedImage ? null : attemptId ?? null
           const pendingPermission: PendingPermission = {
+            // A peer's numbered refusal will not update this card. Publish its
+            // ready state on receipt instead of relying on a later broadcast.
+            ...(s.inputAttemptIds && { submitting: false }),
             ...previous,
             attachmentAttemptId: tracksUploads ? activeAttempt : undefined,
-            ...((msg.submitting || previous?.submitting) && {
-              submitting: !rejected,
-              approvalError: rejected ? 'permission.attachmentFailed' : 'permission.outcomeUnknown',
+            ...(rejectedPlan || rejectedImage ? {
+              submitting: false, inputAttemptId: undefined, ownerSubmission: undefined, runtimeEcho: undefined,
+              approvalError: rejectedImage ? 'permission.attachmentFailed' : undefined,
+            } : (msg.submitting || previous?.submitting) && {
+              submitting: true, approvalError: 'permission.outcomeUnknown',
+              ...(s.inputAttemptIds && msg.submitting && !previous?.submitting && msg.toolName === 'ExitPlanMode' &&
+                { ownerSubmission: 'remote' as const }),
             }),
             requestId: msg.requestId,
             ...(msg.requestInstanceId !== undefined && { requestInstanceId: msg.requestInstanceId }),
@@ -7843,13 +7901,9 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             nativeDelivery: { messageUuid: session.nativeDelivery.messageUuid, state: 'completed' as const },
           }),
           fastModeStatus: msg.fastModeStatus,
-          chatState: 'idle',
           activeThinkingId: null,
-          pendingPermission: null,
-          pendingPermissions: {},
+          ...pendingSubmissions(current, 'completion'),
           ...retireRuntimeApprovals(current),
-          pendingComputerUsePermission: null,
-          pendingComputerUsePermissions: {},
           elapsedTimer: null,
           apiRetry: null,
           streamingFallback: null,
@@ -7883,6 +7937,10 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           session.replaceHistoryOnCompletion === true,
         )
         const current = get().sessions[sessionId]
+        if (current && hasPendingPermissionRequests(current)) {
+          sendConnectedFrame(sessionId, { type: 'sync_state' })
+          break
+        }
         const head = current?.queuedUserMessages?.[0]
         if (preparingCliHead(session) || (getPhoneWorkspace() && session.pendingCliInputs?.length)) break
         if (!head || head.id !== session.queuedUserMessages?.[0]?.id || head.delivery || head.paused || head.recoveredFromRewind) break
@@ -7997,6 +8055,21 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       case 'error': {
         if (msg.permissionType === 'tool' && msg.requestId &&
             getPendingPermission(get().sessions[sessionId], msg.requestId)?.requestInstanceId !== msg.requestInstanceId) break
+        if (msg.requestId && msg.permissionType && msg.approvalOutcome === 'rejected') {
+          const session = get().sessions[sessionId]
+          const request = msg.permissionType === 'tool'
+            ? getPendingPermission(session, msg.requestId)
+            : session && getPendingComputerUsePermissionRecord(session)[msg.requestId]
+          if (request?.ownerSubmission === 'uncertain') break
+          if (request?.ownerSubmission === 'remote') {
+            wsManager.send(sessionId, { type: 'sync_state' })
+            break
+          }
+          // Refusals are broadcast. Only plan validation can refuse multiple submissions together.
+          if (request?.inputAttemptId !== msg.inputAttemptId &&
+              !(request?.inputAttemptId && 'toolName' in request && request.toolName === 'ExitPlanMode' &&
+                msg.rejectedInputAttemptIds?.includes(request.inputAttemptId))) break
+        }
         if (msg.clientMessageId !== undefined) {
           const current = get().sessions[sessionId]
           if (current?.connectionState !== 'connected' || !isCliInputRefusal(msg)) break
@@ -8070,17 +8143,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           const pending = getPendingPermission(get().sessions[sessionId], msg.requestId)
           if ((msg.code === 'ATTACHMENT_PROCESSING_FAILED' || msg.attachmentAttemptId !== undefined) &&
               msg.attachmentAttemptId !== pending?.attachmentAttemptId) break
-          const echo = pending?.runtimeEcho
-          const runtime = useSessionRuntimeStore.getState()
-          // A later user choice or server confirmation owns a different selection.
-          if (echo && runtime.selections[sessionId] === echo.selection) {
-            if (echo.previous) {
-              runtime.setSelection(sessionId, echo.previous)
-              if (!isPendingRuntime(echo.previous)) runtime.settleSelection(sessionId)
-            } else {
-              runtime.clearSelection(sessionId)
-            }
-          }
+          if (!pending?.sourceConflict) restoreRejectedRuntimeSelection(sessionId, pending?.runtimeEcho)
         } else if (!msg.requestId && (msg.code === 'RUNTIME_CONFIG_INVALID' || msg.code === 'CLI_RESTART_FAILED')) {
           useSessionRuntimeStore.getState().settleSelection(sessionId)
         }
@@ -8095,12 +8158,14 @@ export const useChatStore = create<ChatStore>((setState, get) => {
               ? { attachmentAttemptId: null } : {}
             if (pending && msg.approvalOutcome === 'rejected' && !('sourceConflict' in pending && pending.sourceConflict)) {
               requests[msg.requestId!] = {
-                ...pending, ...clearUpload, submitting: false,
+                ...pending, ...clearUpload, submitting: false, inputAttemptId: undefined,
+                ...(msg.permissionType === 'tool' && { runtimeEcho: undefined }),
                 approvalError: msg.code === 'ATTACHMENT_PROCESSING_FAILED' ? 'permission.attachmentFailed' : undefined,
               }
             } else if (pending && msg.approvalOutcome === 'uncertain') {
               requests[msg.requestId!] = {
                 ...pending, ...clearUpload, submitting: true, approvalError: 'permission.outcomeUnknown',
+                ...((session.inputAttemptIds || pending.inputAttemptId || msg.inputAttemptId) && { ownerSubmission: 'uncertain' as const }),
               }
             }
             const remaining = Object.values(pendingPermissions)

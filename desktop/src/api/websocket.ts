@@ -38,6 +38,10 @@ type Connection = {
 
 function isValidControlMessage(message: ServerMessage): boolean {
   const ids = (value: unknown) => value === undefined || (Array.isArray(value) && value.every(id => typeof id === 'string' && id.length > 0))
+  if ('rejectedInputAttemptIds' in message && message.rejectedInputAttemptIds !== undefined) {
+    if (!Array.isArray(message.rejectedInputAttemptIds) || !message.rejectedInputAttemptIds.every(isClientMessageId)) return false
+    if (message.type !== 'permission_request' && (message.permissionType !== 'tool' || message.approvalOutcome !== 'rejected')) return false
+  }
   if ('requestInstanceId' in message && message.requestInstanceId !== undefined) {
     if (typeof message.requestInstanceId !== 'string' || !message.requestInstanceId.trim()) return false
     if (message.type !== 'permission_request' && (message.permissionType !== 'tool' || !message.requestId)) return false
@@ -67,6 +71,7 @@ function isValidControlMessage(message: ServerMessage): boolean {
     case 'error':
       if (message.clientMessageId !== undefined) return isCliInputRefusal(message)
       return typeof message.message === 'string' && typeof message.code === 'string' &&
+        (message.inputAttemptId === undefined || (isClientMessageId(message.inputAttemptId) && message.approvalOutcome !== undefined)) &&
         (message.requestId === undefined || (typeof message.requestId === 'string' && message.requestId.length > 0 &&
           (message.permissionType === 'tool' || message.permissionType === 'computer_use'))) &&
         (message.approvalOutcome === undefined || (message.requestId !== undefined &&
