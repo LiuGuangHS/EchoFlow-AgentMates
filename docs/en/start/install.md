@@ -36,15 +36,9 @@ Files ending in `-update.zip` and the `latest*.yml` files are used by the app's 
 
 ### If macOS says the app is damaged
 
-A "damaged" warning can result from an incomplete download, signature verification, or a system security check; the message alone does not establish that a package is safe. First verify the download source, signing status, and integrity information in the corresponding release notes, and download the package again if needed. Historical releases, development builds, and current release requirements can differ. This page does not promise that every official package is signed and notarized, or that signed software can never be blocked. Consider the operations below only for a trusted unsigned build whose release notes explicitly call for them; do not bypass system checks when the source or integrity is uncertain.
+An incomplete download or a failed security check can cause this warning. Find the matching version on [GitHub Releases](https://github.com/LiuGuangHS/EchoFlow-AgentMates/releases). Check the signing information and the DMG for your processor. In Terminal, type `shasum -a 256` followed by a space, drag the DMG into the window and press Return. Compare the result with the SHA-256 for that exact asset.
 
-The official Release provides a DMG and ZIP for each supported architecture. After copying the app into Applications, clear the quarantine attribute manually if macOS still blocks launch:
-
-```bash
-xattr -dr com.apple.quarantine "/Applications/EchoFlow AgentMates.app"
-```
-
-Only do this for packages you have confirmed came from this repository's Releases. Never bypass Gatekeeper for software of unknown origin.
+If the digest differs, do not install the file. Download it again from the official release. A match confirms that the bytes are the same; it does not replace Apple signing or notarization. macOS may still block an unsigned, unnotarized app. If you cannot verify the source or macOS still blocks launch, stop and see [Troubleshooting](./troubleshooting.md).
 
 ## Windows
 
@@ -52,7 +46,7 @@ Only do this for packages you have confirmed came from this repository's Release
 2. Double-click the `.exe`.
 3. **Don't** right-click and choose "Run as administrator" — the installer is per-user, and running it elevated puts your data directory in the wrong place.
 
-Unsigned packages trigger a SmartScreen warning. Once you've confirmed the file came from this repository's Releases, click "More info" → "Run anyway".
+SmartScreen may warn about an unsigned installer. Check the release notes and target architecture. In PowerShell, run `Get-FileHash -Algorithm SHA256 -LiteralPath 'path to installer'` and compare the digest with the matching asset on the official release page. Stop if you cannot verify the source, the digest differs or your system policy blocks installation.
 
 When upgrading in place, the installer inspects user data in the old install directory. If it reports that the program is still running, quit the main window and the tray icon, give the background sidecar, terminal, and IM adapter processes a few seconds to exit, then run the installer again. Don't delete the old install directory by hand first.
 
