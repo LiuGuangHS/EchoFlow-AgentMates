@@ -190,6 +190,32 @@ describe('WebSocket memory events', () => {
     }, 'session-1')).toEqual([])
   })
 
+  it('replays selected command materials with their original XML, including a no-argument workflow', () => {
+    const xml = '<command-message>audit</command-message>\n<command-name>/audit</command-name>\n' +
+      '<command-args>\n\n<session_references>\nReferences\n[{"sessionId":"earlier"}]\n</session_references></command-args>'
+    const selectedCommand = { kind: 'workflow', name: 'audit' } as const
+    const commandMaterials = { attachments: [{ type: 'file' as const, path: '/repo/files', isDirectory: true }] }
+    const event = {
+      type: 'user', uuid: 'owner', isReplay: true, parent_tool_use_id: null,
+      message: { role: 'user', content: xml }, selectedCommand, commandMaterials,
+    }
+    const replay = {
+      type: 'user_message_replay' as const, messageUuid: 'owner', content: '/audit',
+      sessionReferences: [{ sessionId: 'earlier' }],
+    }
+    expect(translateCliMessage(event, 'session-1')).toEqual([{
+      ...replay, promptCommand: { xml, selectedCommand, commandMaterials },
+    }])
+    for (const stale of [
+      { selectedCommand: undefined }, { selectedCommand: { ...selectedCommand, name: 'another' } },
+      { origin: { kind: 'channel' } }, { isVirtual: true }, { isSidechain: true },
+      { commandMaterials: { ...commandMaterials, data: 'hidden' } },
+    ]) {
+      expect(translateCliMessage({ ...event, ...stale }, 'session-1')).toEqual([replay])
+    }
+    expect(translateCliMessage({ ...event, isMeta: true }, 'session-1')).toEqual([])
+  })
+
   it('forwards CLI memory_saved system messages to the desktop client', () => {
     const messages = translateCliMessage(
       {

@@ -188,6 +188,27 @@ test('ask scopes expertise to the current request and keeps the original prompt 
   expect(JSON.stringify(options.mutableMessages)).not.toContain('# expertise')
 })
 
+test('the SDK acknowledges a chosen workflow with its quoted context on the original user frame only', async () => {
+  const { createWorkflowCommand } = await import('./tools/WorkflowTool/createWorkflowCommand.js')
+  const command = createWorkflowCommand({ name: 'audit', source: 'projectSettings', description: 'Audit', script: '' })
+  const context = 'Referenced chat context:\nUser message:\n```\n检查 📎\n```\n\n'
+  const selection = { kind: 'workflow', name: 'audit', contextLength: context.length }
+  const metadata = { selection, precedingBlockCount: 1 }
+  const prompt = [
+    { type: 'text' as const, text: context },
+    { type: 'text' as const, text: '/audit', attachedPromptCommand: metadata },
+  ]
+  const uuid = randomUUID()
+  const events = await Array.fromAsync(ask({ ...session(), commands: [command], prompt, promptUuid: uuid }))
+  const replay = events.filter(event => event.type === 'user' && event.uuid === uuid)
+  expect(replay).toHaveLength(1)
+  expect(StdoutMessageSchema().parse(replay[0])).toMatchObject({
+    type: 'user', isReplay: true, uuid, selectedCommand: selection, commandMaterials: { context },
+    message: { content: '<command-message>audit</command-message>\n<command-name>/audit</command-name>' },
+  })
+  expect(history.filter(message => 'commandMaterials' in message).map(message => message.uuid)).toEqual([uuid])
+})
+
 test('without a Skill tool the guidance still applies, with no skill suggestion', async () => {
   await Array.fromAsync(ask({ ...session(), tools: [], expertise: research }))
   expect(reminder(0)).toContain('[research]')

@@ -1341,6 +1341,21 @@ export const SDKUserMessageReplaySchema = lazySchema(() =>
     session_id: z.string(),
     isReplay: z.literal(true),
     scheduledTask: scheduledTaskMetadataSchema.optional(),
+    selectedCommand: z.object({
+      kind: z.enum(['agent', 'workflow']),
+      name: z.string().min(1),
+      contextLength: z.number().int().nonnegative().optional(),
+    }).optional(),
+    commandMaterials: z.object({
+      context: z.string().optional(),
+      attachments: z.array(z.object({
+        type: z.enum(['file', 'image']),
+        path: z.string().min(1),
+        name: z.string().optional(),
+        mimeType: z.string().optional(),
+        isDirectory: z.boolean().optional(),
+      })).optional(),
+    }).optional(),
   }),
 )
 

@@ -61,6 +61,7 @@ import { toSDKRetryMessage } from './services/api/errors.js'
 import type { MCPServerConnection } from './services/mcp/types.js'
 
 import { parseExpertiseSelection, type ExpertiseSelection } from './shared/expertise.js'
+import { readStoredPromptCommand } from './utils/commandMetadata.js'
 
 import { getComputerUsePrompt } from './skills/bundled/computerUse.js'
 import { expertiseContext } from './skills/expertise.js'
@@ -339,6 +340,8 @@ function replayPrompt(user: ReturnType<typeof createUserMessage>): SDKUserMessag
     parent_tool_use_id: null,
     isReplay: true,
     ...(user.scheduledTask ? { scheduledTask: user.scheduledTask } : {}),
+    ...(!user.isSynthetic && !user.scheduledTask && !user.isVirtual &&
+      (!user.origin || user.origin.kind === 'human') && readStoredPromptCommand(user.message.content, user)),
     ...(user.expertise ? { expertise: user.expertise } : {}),
     ...(user.isSynthetic ? { isSynthetic: true } : {}),
   }

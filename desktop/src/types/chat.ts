@@ -129,7 +129,7 @@ export type ServerMessage =
       computerUseRequestIds?: string[]
       turnActive: boolean
     }
-  | { type: 'user_message_replay'; messageUuid?: string; expertise?: ExpertiseSelection; guideId?: string; attachmentRequestId?: string; content: string; scheduledTask?: ScheduledTaskTrigger; sessionReferences?: Array<{ sessionId: string }>; collaboration?: { sourceSessionId: string; messageId?: string } }
+  | (Extract<WireServerMessage, { type: 'user_message_replay' }> & { scheduledTask?: ScheduledTaskTrigger })
   | { type: 'message_complete'; usage: TokenUsage; usageScope?: 'turn' | 'unavailable'; timing?: TurnTiming; scheduledTask?: ScheduledTaskTrigger; fastModeStatus?: import('../../../src/shared/runtimeModes').FastModeStatus }
   /** `complete` marks a whole thinking block; without it `text` is a stream fragment. */
   | { type: 'thinking'; text: string; complete?: boolean }
@@ -413,6 +413,7 @@ export type UIMessage =
       modelContent?: string
       /** Editable slash input without the XML wrapper or session reference envelope. */
       commandInput?: string
+      selectedCommand?: PromptCommandSelection
       transcriptMessageId?: string
       timestamp: number
       attachments?: UIAttachment[]

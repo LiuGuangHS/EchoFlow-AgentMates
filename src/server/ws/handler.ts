@@ -1,5 +1,6 @@
 import { parseExpertiseSelection } from '../../shared/expertise.js'
 import { matchPromptCommand } from '../../shared/promptCommand.js'
+import { getCommandMetadata, readStoredPromptCommand } from '../../utils/commandMetadata.js'
 import { readRuntimeModes, reportedServiceTier, sameRuntimeModes, supportsClaudeFast, supportsClaudeXHigh, type FastModeStatus, type RuntimeConfig, type RuntimeModes } from '../../shared/runtimeModes.js'
 
 import { getMobileActivityTiming, mobileActivityClock } from './mobileActivityClock.js'
@@ -611,6 +612,19 @@ function projectUserReplay(cliMsg: any): Extract<ServerMessage, { type: 'user_me
   }
   if (!cliMsg.isMeta) {
     const expertise = parseExpertiseSelection(cliMsg.expertise)
+    const metadata = getCommandMetadata(cliMsg.message?.content, splitSessionReferenceContext)
+    if (metadata) {
+      const selected = cliMsg.message.role === 'user' && !cliMsg.parent_tool_use_id &&
+        !cliMsg.isVirtual && !cliMsg.isSidechain && !cliMsg.scheduledTask && !cliMsg.tool_use_result &&
+        (cliMsg.origin === undefined || cliMsg.origin?.kind === 'human') &&
+        readStoredPromptCommand(cliMsg.message.content, cliMsg)
+      return {
+        ...identity, content: metadata.displayText,
+        ...(expertise && { expertise }),
+        ...(metadata.sessionReferences.length && { sessionReferences: metadata.sessionReferences }),
+        ...(selected && { promptCommand: { xml: metadata.rawText, ...selected } }),
+      }
+    }
     return { ...identity, ...splitSessionReferenceContext(text), ...(expertise && { expertise }) }
   }
 }

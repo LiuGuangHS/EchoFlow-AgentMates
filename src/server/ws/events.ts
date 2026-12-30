@@ -1,4 +1,4 @@
-import type { PromptCommandSelection } from '../../shared/promptCommand.js'
+import type { PromptCommandMaterials, PromptCommandSelection } from '../../shared/promptCommand.js'
 import type { ExpertiseSelection } from '../../shared/expertise.js'
 import type { FastModeStatus, RuntimeConfig } from '../../shared/runtimeModes.js'
 import type { TeamStopTarget } from '../../shared/stopTarget.js'
@@ -192,7 +192,18 @@ export type ServerMessage =
   | { type: 'input_turn_start'; messageUuids: string[] }
   | { type: 'input_turn_snapshot'; messageUuids: string[] }
   | { type: 'browser_activity'; sessionId: string; activities: import('../services/browserUseService.js').BrowserSummary[] }
-  | { type: 'user_message_replay'; messageUuid?: string; expertise?: ExpertiseSelection; guideId?: string; attachmentRequestId?: string; content: string; sessionReferences?: { sessionId: string }[]; scheduledTask?: ScheduledTaskMetadata; collaboration?: { sourceSessionId: string; messageId?: string } }
+  | {
+      type: 'user_message_replay'
+      messageUuid?: string
+      expertise?: ExpertiseSelection
+      guideId?: string
+      attachmentRequestId?: string
+      content: string
+      sessionReferences?: { sessionId: string }[]
+      scheduledTask?: ScheduledTaskMetadata
+      collaboration?: { sourceSessionId: string; messageId?: string }
+      promptCommand?: { xml: string; selectedCommand: PromptCommandSelection; commandMaterials?: PromptCommandMaterials }
+    }
   | { type: 'message_complete'; usage: TokenUsage; usageScope?: 'turn' | 'unavailable'; timing?: TurnTiming; scheduledTask?: ScheduledTaskMetadata; fastModeStatus?: FastModeStatus }
   /**
    * `text` is a fragment when the CLI streams `thinking_delta`, and a whole block when
