@@ -677,14 +677,23 @@ describe('ElectronServerRuntime', () => {
     const server = sidecarMocks.serverChildren[0]!
     vi.useFakeTimers()
     try {
-      const failed = expect(prepare()).rejects.toThrow('Runtime processes did not exit')
-      await vi.advanceTimersByTimeAsync(16_000)
-      await failed
+      // Bun and Vitest must both let the normal and forced exit waits arm
+      // before their respective deadlines. Await the rejection only afterwards.
+      const stopping = new Promise<void>(resolve => server.kill.mockImplementationOnce(() => resolve()))
+      const forcing = new Promise<void>(resolve => server.kill.mockImplementationOnce(() => resolve()))
+      const preparing = prepare()
+      await stopping
+      vi.advanceTimersByTime(15_000)
+      await forcing
+      vi.advanceTimersByTime(1_000)
+      await expect(preparing).rejects.toThrow('Runtime processes did not exit')
       server.emit('error', new Error('stop unconfirmed'))
       await expect(runtime.getServerUrl()).rejects.toThrow(/shutting down/)
       let stopped = false
+      const waiting = new Promise<void>(resolve => server.once('newListener', () => resolve()))
       const retry = prepare().then(() => { stopped = true })
-      await vi.advanceTimersByTimeAsync(1)
+      await waiting
+      vi.advanceTimersByTime(1)
       expect(stopped).toBe(false)
       server.exit()
       await retry
