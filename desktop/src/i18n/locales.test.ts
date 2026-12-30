@@ -8,6 +8,14 @@ import { zh as zhTW } from './locales/zh-TW'
 
 const LOCALES = { en, jp, kr, zh, 'zh-TW': zhTW }
 
+it.each(Object.keys(LOCALES) as Locale[])('preserves translation parameters in %s', locale => {
+  const parameters = (text: string) => [...new Set(text.match(/\{\w+\}/g))].sort().join(' ')
+  const mismatches = (Object.keys(en) as (keyof typeof en)[]).filter(key =>
+    parameters(LOCALES[locale][key]) !== parameters(en[key]))
+  expect(mismatches).toEqual([])
+  expect(translate(locale, 'configImport.providers', { count: 0 })).toContain('(0)')
+})
+
 it.each(Object.keys(LOCALES) as Locale[])('uses the full product name in session and settings copy in %s', (locale) => {
   expect(LOCALES[locale]['slashCmd.init.description']).not.toMatch(/claude/i)
   for (const key of [

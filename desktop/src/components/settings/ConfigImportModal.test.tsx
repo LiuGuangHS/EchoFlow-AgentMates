@@ -94,6 +94,15 @@ function choice(name: string) {
 }
 
 describe('provider import targets', () => {
+  it.each(['zh', 'en', 'zh-TW', 'jp', 'kr'] as const)('shows the provider count in %s as the preview changes', async locale => {
+    useSettingsStore.setState({ locale })
+    await open(link(1, 'first'))
+    expect(screen.getByRole('heading', { level: 3 })).toHaveTextContent('(1)')
+    await deliver(link(2, 'first', 'second'))
+    expect(screen.getByRole('heading', { level: 3 })).toHaveTextContent('(2)')
+    expect(providersApi.create).not.toHaveBeenCalled()
+  })
+
   it('previews distinct destinations, excludes duplicates and writes only checked rows', async () => {
     const delivery = link(1, 'existing', 'first', 'other', 'omit', 'duplicate')
     const [existing, first, other, , duplicate] = delivery.config.config.providers

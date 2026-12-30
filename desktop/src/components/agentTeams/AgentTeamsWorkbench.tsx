@@ -490,7 +490,7 @@ function WorkbenchRun({ sessionId, timeline, run, tabView }: {
               <span>{t('agentTeams.stats.completed')} {counts.completed}/{snapshot.tasks.length}</span>
               <span>{t('agentTeams.stats.running')} {counts.running}</span>
               <span>{t('agentTeams.stats.blocked')} {counts.blocked}</span>
-              <span>{t('agentTeams.stats.available')} {counts.open}</span>
+              <span>{t('agentTeams.task.open')} {counts.open}</span>
             </SummaryRow>
             <SummaryRow label={t('agentTeams.stats.members')}>
               {MEMBER_STATES.map(state => {

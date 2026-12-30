@@ -474,6 +474,52 @@ describe('AgentTeamsWorkbench', () => {
     }
   })
 
+  it('counts assigned and unassigned tasks that are ready to start separately from blocked work', () => {
+    const frame = workbench('v1', ['completed', 'pending', 'pending'])
+    frame.tasks.push(task('4', 'pending', ['missing']), task('5', 'in_progress', [], 'builder'))
+    frame.team.members[1]!.activity = 'restarting'
+    installTimeline(frame)
+    render(<AgentTeamsWorkbench sessionId="lead-session" />)
+
+    const tasks = headerStats('Tasks')
+    for (const label of ['Done 1/5', 'In progress 1', 'Blocked 1', 'Ready to start 2']) {
+      expect(tasks.getByText(label)).toBeTruthy()
+    }
+    expect(headerStats('Members').getByText('Restarting 1')).toBeTruthy()
+    expect(headerStats('Members').getByText('Working 0')).toBeTruthy()
+    const assigned = within(screen.getByTestId('agent-teams-canvas-task-2'))
+    const unassigned = within(screen.getByTestId('agent-teams-canvas-task-4'))
+    expect(assigned.getByText('Ready to start')).toBeTruthy()
+    expect(assigned.getByText('reviewer')).toBeTruthy()
+    expect(unassigned.getByText('Ready to start')).toBeTruthy()
+    expect(unassigned.getByText('Waiting for a teammate')).toBeTruthy()
+    fireEvent.click(screen.getByTestId('agent-teams-canvas-task-2'))
+    expect(within(screen.getByTestId('agent-teams-task-detail')).getByText('Ready to start')).toBeTruthy()
+  })
+
+  it.each([
+    ['zh', '待开始'],
+    ['zh-TW', '待開始'],
+    ['jp', '開始待ち'],
+    ['kr', '시작 대기'],
+  ] as const)('uses the same ready status on the card, detail and count in %s with a blocked cycle', (locale, label) => {
+    useSettingsStore.setState({ locale })
+    const frame = workbench('v1', ['pending', 'pending', 'pending'])
+    frame.tasks[1]!.blockedBy = ['3']
+    frame.tasks[2]!.blockedBy = ['2']
+    installTimeline(frame)
+    render(<AgentTeamsWorkbench sessionId="lead-session" />)
+
+    expect(screen.getByText(`${label} 1`)).toBeTruthy()
+    const ready = screen.getByTestId('agent-teams-canvas-task-1')
+    expect(within(ready).getByText(label)).toBeTruthy()
+    for (const id of ['2', '3']) {
+      expect(screen.getByTestId(`agent-teams-canvas-task-${id}`).getAttribute('data-state')).toBe('blocked')
+    }
+    fireEvent.click(ready)
+    expect(within(screen.getByTestId('agent-teams-task-detail')).getByText(label)).toBeTruthy()
+  })
+
   it('separates unfinished tasks from worker activity and follows the selected replay frame', async () => {
     const previous = workbench('v1', ['completed', 'pending', 'pending'])
     const current = workbench('v2', ['in_progress', 'in_progress', 'in_progress'])
