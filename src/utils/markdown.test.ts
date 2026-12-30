@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
+import { cliHighlight } from '../native-ts/color-diff/index.js'
 import { OSC8_END, OSC8_START } from './hyperlink.js'
 import { applyMarkdown } from './markdown.js'
 
@@ -40,6 +41,19 @@ function hyperlinkTargets(rendered: string): string[] {
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
+
+test('fenced code uses the selected syntax theme while preserving the source', () => {
+  const source = 'const answer = 42'
+  const fence = ['```typescript', source, '```'].join('\n')
+  const light = applyMarkdown(fence, 'light', cliHighlight)
+  const dark = applyMarkdown(fence, 'dark', cliHighlight)
+
+  expect(Bun.stripANSI(light)).toBe(source)
+  expect(Bun.stripANSI(dark)).toBe(source)
+  expect(light).not.toBe(dark)
+  expect(light).toBe(cliHighlight.highlight(source, { language: 'typescript', theme: 'light' }))
+  expect(dark).toBe(cliHighlight.highlight(source, { language: 'typescript', theme: 'dark' }))
+})
 
 describe('applyMarkdown bare-URL hyperlinks', () => {
   test('links a bare URL inside a plain Chinese sentence', () => {
