@@ -199,6 +199,7 @@ describe('Electron terminal service', () => {
   })
 
   it.each([
+    '{"bash_path":"old","bash_path":"other"}',
     '{"bash_path":"old","schemaVersion":999,"extension":true}',
     '{"bash_path":"old","version":999,"extension":true}',
     '{"bash_path":{"future":true}}',
@@ -214,6 +215,35 @@ describe('Electron terminal service', () => {
     expect(fs.readFileSync(file, 'utf8')).toBe(original)
     expect(service.getBashPath()).toBeNull()
     expect(service.resolveShell()).toBe('cmd.exe')
+  })
+
+  it('rejects damaged UTF-8 in a terminal extension and accepts a BOM on retry', () => {
+    const env = { CLAUDE_CONFIG_DIR: tempDir() }
+    const file = terminalConfigPath(undefined, env)!
+    const service = new ElectronTerminalService({ env, isFile: () => true })
+    const damaged = Buffer.concat([Buffer.from('{"bash_path":"old","extra":"'), Buffer.of(0xff), Buffer.from('"}')])
+    fs.writeFileSync(file, damaged)
+    expect(() => service.setBashPath('new')).toThrow()
+    expect(() => service.setBashPath(null)).toThrow()
+    expect(fs.readFileSync(file)).toEqual(damaged)
+    expect(service.getBashPath()).toBeNull()
+
+    fs.writeFileSync(file, '\uFEFF{"bash_path":"old","extra":"保留"}')
+    expect(service.getBashPath()).toBe('old')
+    service.setBashPath(null)
+    expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual({ bash_path: null, extra: '保留' })
+  })
+
+  it('preserves precise terminal extensions when clearing a saved path', () => {
+    const env = { CLAUDE_CONFIG_DIR: tempDir() }
+    const file = terminalConfigPath(undefined, env)!
+    const service = new ElectronTerminalService({ env, isFile: () => true })
+    fs.writeFileSync(file, '{"bash_path":"old","extension":{"id":9007199254740993}}')
+    service.setBashPath(null)
+    const saved = fs.readFileSync(file, 'utf8')
+    expect(JSON.parse(saved)).toEqual({ bash_path: null, extension: { id: expect.any(Number) } })
+    expect(saved).toMatch(/"id"\s*:\s*9007199254740993\s*\}/)
+    expect(service.getBashPath()).toBeNull()
   })
 
   it('protects the native preference after a terminal read failure and retains extensions on retry', () => {
