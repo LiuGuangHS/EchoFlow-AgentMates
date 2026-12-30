@@ -353,24 +353,29 @@ describe('session collaboration', () => {
   })
 
   test('keeps the creation title while the transcript index is missing or temporarily untitled', async () => {
-    let indexedTitle: string | undefined = 'Untitled Session'
-    deps.sessions.titles = sessionIds => indexedTitle
-      ? Object.fromEntries(sessionIds.map(sessionId => [sessionId, indexedTitle]))
-      : {}
+    const indexedTitles: Record<string, string> = { root: 'Indexed main' }
+    deps.sessions.titles = sessionIds => Object.fromEntries(
+      Object.entries(indexedTitles).filter(([sessionId]) => sessionIds.includes(sessionId)),
+    )
 
     const created = await service.create('root', {
       prompt: 'Review the authentication boundary',
       title: 'Auth boundary review',
     })
+    indexedTitles[created.sessionId] = 'Untitled Session'
     expect((await service.status([created.sessionId])).members[0]?.title)
       .toBe('Auth boundary review')
 
-    indexedTitle = undefined
+    delete indexedTitles[created.sessionId]
     service = new SessionCollaborationService(deps)
     expect((await service.status([created.sessionId])).members[0]?.title)
       .toBe('Auth boundary review')
+    const { members } = await service.status(['root', created.sessionId])
+    expect(Object.fromEntries(members.map(member => [member.sessionId, member.title]))).toEqual({
+      root: 'Indexed main', [created.sessionId]: 'Auth boundary review',
+    })
 
-    indexedTitle = 'Indexed auth review'
+    indexedTitles[created.sessionId] = 'Indexed auth review'
     expect((await service.status([created.sessionId])).members[0]?.title)
       .toBe('Indexed auth review')
   })

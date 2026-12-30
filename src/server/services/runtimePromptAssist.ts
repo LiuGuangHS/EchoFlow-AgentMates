@@ -45,8 +45,8 @@ async function discard(host: RuntimeHost, slot: Slot) {
 export async function releaseRuntimeAssistant(host: RuntimeHost, sessionId: string, owner: RuntimeSession) {
   const map = assistants.get(host)
   const slot = map?.get(sessionId)
-  if (!slot || slot.owner !== owner) return
-  map!.delete(sessionId)
+  if (!map || !slot || slot.owner !== owner) return
+  map.delete(sessionId)
   slot.job?.controller.abort()
   await discard(host, slot)
   await slot.job?.finished
@@ -169,8 +169,9 @@ async function runAssistant(host: RuntimeHost, request: {
     current()
     await assertDirectTransportAllowed()
     const launch = sessionId ? await sessionService.getSessionLaunchInfo(sessionId) : null
-    if (owner && (launch?.executionBinding?.accountFingerprint !== owner.accountFingerprint ||
-        launch.executionBinding.nativeSessionId !== owner.nativeSessionId)) {
+    const binding = launch?.executionBinding
+    if (owner && (!binding || binding.accountFingerprint !== owner.accountFingerprint ||
+        binding.nativeSessionId !== owner.nativeSessionId)) {
       throw ApiError.conflict('Session identity changed')
     }
     if (task === 'suggestion' && (launch?.permissionMode === 'plan' || owner?.snapshot?.configuration?.permissionMode === 'plan')) return ''

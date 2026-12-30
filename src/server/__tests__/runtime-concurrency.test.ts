@@ -71,9 +71,11 @@ test.each(['native', 'acp'] as const)('%s replies follow the IM owner across rec
   const replyAnchor = 'original-thread'
   sender.send({ type: 'user_message', content: model ? 'native input' : 'hold-references', replyAnchor })
   await sender.wait(e => model ? e.type === 'native_delivery' && e.state === 'consumed' : e.type === 'content_delta')
-  const replay = sender.events.find(e => e.type === 'user_message_replay')!
+  const replay = sender.events.find(e => e.type === 'user_message_replay')
+  if (typeof replay?.messageUuid !== 'string' || !replay.messageUuid) throw new Error('Missing replay message UUID')
   const messageUuid = replay.messageUuid
   expect(messageUuid).toBeString()
+  expect(sender.events.filter(e => e.type === 'user_message_replay')).toHaveLength(1)
   const committed = { type: 'input_committed', messageUuid, replyAnchor } as const
   expect(sender.events.filter(e => e.type === 'input_committed')).toEqual([committed])
   expect(sender.events.findIndex(e => e.type === 'input_committed')).toBeLessThan(sender.events.indexOf(replay))
@@ -149,7 +151,10 @@ test.each(runtimes)('stop only %s while legacy CLI, native DSH and external ACP 
   expect(runtimes.map(key => getSessionTurnState(ids[key]))).toEqual(['running', 'running', 'running'])
   expect(runtimes.map(key => conversationService.hasSession(ids[key]))).toEqual([true, false, false])
   expect(runtimes.map(key => host.driverOf(ids[key]))).toEqual([undefined, 'dsh-native', 'antigravity-acp'])
-  const runs = { native: host.getSession(nativeId).snapshot!.runId, acp: host.getSession(acpId).snapshot!.runId }
+  const nativeRun = host.getSession(nativeId).snapshot?.runId
+  const acpRun = host.getSession(acpId).snapshot?.runId
+  if (!nativeRun || !acpRun) throw new Error('Missing native or ACP run ID during concurrent turns')
+  const runs = { native: nativeRun, acp: acpRun }
   const agentId = host.getSession(acpId).nativeSessionId
   expect(runs.native).not.toBe(runs.acp)
   for (const client of Object.values(clients)) expect(client.events.some(finished)).toBeFalse()

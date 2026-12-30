@@ -25,8 +25,7 @@ const prefix = 'a'.repeat(RUNTIME_TEXT_CHECKPOINT_CHARS)
 const suffix = ' confirmed 尾段'
 const saved = cold ? JSON.parse(readFileSync(state, 'utf8')) : undefined
 const sessionId: string = cold ? saved.sessionId : (await sessions.createSession(home)).sessionId
-const info = await sessions.getSessionLaunchInfo(sessionId)
-assert(info)
+const info = await sessions.getSessionLaunchInfo(sessionId) ?? assert.fail(`Missing launch info for ${sessionId}`)
 const { filePath, workDir } = info
 const product = () => readFileSync(filePath, 'utf8')
 const original = product()
@@ -129,7 +128,8 @@ async function interruptTurn(owner: RuntimeSession, bindingBytes: number) {
   const text = stage === 'turn-input-mismatch' ? 'changed' : 'fixture'
   for await (const event of host.send(sessionId, { messageUuid, text })) {
     if (event.kind === 'diagnostic') {
-      assert.equal((event.native as { messageUuid: string }).messageUuid, messageUuid)
+      assert(event.native && typeof event.native === 'object' && 'messageUuid' in event.native)
+      assert.equal(event.native.messageUuid, messageUuid)
       if (event.code === 'dsh.input.accepted' || event.code === 'dsh.input.consumed') {
         const state = event.code === 'dsh.input.accepted' ? 'accepted' : 'consumed'
         await sessions.appendRuntimeMessage(sessionId, owner, { delivery: { messageUuid, state } })
@@ -155,7 +155,6 @@ async function interruptTurn(owner: RuntimeSession, bindingBytes: number) {
 }
 
 async function verifyTurn() {
-  assert.equal(info.executionBinding?.nativeSessionId, saved.nativeSessionId)
   if (stage === 'turn-native-only') {
     assert.equal(info.transcriptMessageCount, 0)
     assert.equal(info.runtimeTail, undefined)
@@ -251,8 +250,6 @@ async function verifyDispatch() {
   assert.equal(info.transcriptMessageCount, 1)
   assert.equal(info.runtimeTail?.uuid, messageUuid)
   assert.deepEqual(info.executionBinding, metadata.executionBinding)
-  assert.equal(info.executionBinding?.nativeSessionId, saved.nativeSessionId)
-  assert.equal(info.executionBinding?.accountFingerprint, fingerprint)
   assert.equal(reservation.type, 'native-delivery')
   assert.equal(reservation.nativeSessionId, saved.nativeSessionId)
   assert.equal(reservation.state, 'prepared')
@@ -310,6 +307,13 @@ async function verifyCold() {
   assert.equal(saved.at, stage)
   assert.equal(original, saved.product)
   assert.deepEqual(nativeLogs(), saved.native)
+  if (stage !== 'opened' && stage !== 'before-write') {
+    const binding = info.executionBinding
+    assert(binding, `Missing native binding after ${stage}`)
+    assert.equal(binding.driverId, 'dsh-native')
+    assert.equal(binding.nativeSessionId, saved.nativeSessionId)
+    assert.equal(binding.accountFingerprint, fingerprint)
+  }
   if (dispatch) return verifyDispatch()
   if (turn) return verifyTurn()
   assert.equal(info.transcriptMessageCount, stage === 'product-only' ? 1 : 0)
@@ -321,7 +325,6 @@ async function verifyCold() {
     return
   }
   assert(original.startsWith(saved.original))
-  assert.equal(info.executionBinding?.nativeSessionId, saved.nativeSessionId)
   const history = info[nativeHistory]
   assert(history)
   if (stage === 'product-only') {

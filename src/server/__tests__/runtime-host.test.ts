@@ -99,32 +99,39 @@ test('one service isolates two ACP sessions and retires the previous run before 
     expect(observed.sort()).toEqual([...left, ...right].map(frame => frame.eventId).sort())
     const pending = send(a, 'needs-approval')
     await waitFor(() => left.some(frame => frame.kind === 'approval.requested'))
-    const request = left.find(frame => frame.kind === 'approval.requested')!
+    const request = left.find(frame => frame.kind === 'approval.requested')
+    if (!request?.requestId) throw new Error('Missing runtime approval request ID')
     expect(request.approval?.options.map(option => option.id)).toEqual(['allow', 'deny'])
     expect(request.approval).not.toHaveProperty('details')
     const additional = await client(a)
     await waitFor(() => additional.some(frame => frame.eventId === request.eventId) && permissions.length === 2)
-    const requestId = permissions[0]!.requestId
-    expect(permissions[1]!.requestId).toBe(requestId)
+    const requestId = permissions[0]?.requestId
+    if (!requestId) throw new Error('Missing permission request ID')
+    expect(permissions[1]?.requestId).toBe(requestId)
+    const [primary, unrelated, observer] = sockets
+    if (!primary || !unrelated || !observer) throw new Error('Missing approval clients')
     const decision = { type: 'permission_response', requestId, allowed: false }
-    sockets[0]!.send(JSON.stringify({ ...decision, requestId: requestId + '-retired' }))
-    sockets[1]!.send(JSON.stringify(decision))
+    primary.send(JSON.stringify({ ...decision, requestId: requestId + '-retired' }))
+    unrelated.send(JSON.stringify(decision))
     await waitFor(() => rejected.length === 2)
     expect(host.pendingApprovals(a)).toHaveLength(1)
-    sockets[0]!.send(JSON.stringify(decision))
-    sockets[2]!.send(JSON.stringify({ ...decision, allowed: true }))
+    primary.send(JSON.stringify(decision))
+    observer.send(JSON.stringify({ ...decision, allowed: true }))
     await pending
     await waitFor(() => rejected.length === 3 && [left, additional].every(frames =>
       frames.some(frame => frame.turnId === request.turnId && frame.kind === 'turn.completed')))
     const winner = left.find(frame => frame.kind === 'approval.resolved')?.optionId
+    if (winner == null) throw new Error('Missing resolved approval option')
     expect(['allow', 'deny']).toContain(winner)
+    expect(host.pendingApprovals(a)).toHaveLength(0)
     const confirmations = permissions.filter(frame => frame.type === 'permission_resolved')
     expect(confirmations.map(frame => frame.allowed)).toEqual([winner === 'allow', winner === 'allow'])
     expect(confirmations.every(frame => frame.requestId === requestId)).toBe(true)
     expect(new Set(confirmations.map(frame => frame.socket)).size).toBe(2)
     for (const frames of [left, additional]) {
-      expect(frames.filter(frame => frame.kind === 'approval.resolved')).toHaveLength(1)
-      expect(frames.find(frame => frame.kind === 'approval.resolved')?.optionId).toBe(winner)
+      const resolved = frames.filter(frame => frame.kind === 'approval.resolved')
+      expect(resolved).toHaveLength(1)
+      expect(resolved[0]).toMatchObject({ requestId: request.requestId, turnId: request.turnId, optionId: winner })
       expect(frames.find(frame => frame.turnId === request.turnId && frame.kind === 'assistant.delta')?.text)
         .toBe(winner === 'allow' ? 'approved' : 'denied')
     }
@@ -145,8 +152,9 @@ test('one service isolates two ACP sessions and retires the previous run before 
     await connectAccount('first@example.test')
     const agySession = await host.openSession(selection)
     const saved = await sessionService.getSessionLaunchInfo(product.sessionId)
-    expect(saved?.executionBinding?.nativeSessionId).toBe(agySession.nativeSessionId)
-    const before = readFileSync(saved!.filePath)
+    if (!saved?.executionBinding) throw new Error('Missing Antigravity binding')
+    expect(saved.executionBinding.nativeSessionId).toBe(agySession.nativeSessionId)
+    const before = readFileSync(saved.filePath)
     expect(before.toString()).not.toContain('first@example.test')
     const resume = { ...selection, nativeSessionId: agySession.nativeSessionId }
     await connectAccount('other@example.test')
@@ -158,9 +166,28 @@ test('one service isolates two ACP sessions and retires the previous run before 
     await expect(host.openSession(selection)).rejects.toThrow(/binding/i)
     expect((await host.resumeSession(resume)).nativeSessionId).toBe(resume.nativeSessionId)
     expect(host.getSession(product.sessionId).snapshot?.commands).toEqual([{ name: 'review', description: 'Review changes' }])
-    expect(readFileSync(saved!.filePath)).toEqual(before)
+    {
+      const { suggestRuntimePrompt } = await import('../services/runtimePromptAssist.js')
+      using launch = spyOn(sessionService, 'getSessionLaunchInfo')
+      using history = spyOn(sessionService, 'getSessionHistoryPage')
+      using helper = spyOn(host, 'openTextSession')
+      for (const stale of [
+        null,
+        { ...saved, executionBinding: undefined },
+        { ...saved, executionBinding: { ...saved.executionBinding, nativeSessionId: 'retired' } },
+        { ...saved, executionBinding: { ...saved.executionBinding, accountFingerprint: 'b'.repeat(64) } },
+      ]) {
+        launch.mockResolvedValueOnce(stale)
+        await expect(suggestRuntimePrompt(host, product.sessionId, new AbortController().signal))
+          .rejects.toMatchObject({ statusCode: 409, message: 'Session identity changed' })
+      }
+      expect(history).not.toHaveBeenCalled()
+      expect(helper).not.toHaveBeenCalled()
+    }
+    expect(readFileSync(saved.filePath)).toEqual(before)
     const productFrames = await client(product.sessionId)
-    const productSocket = sockets.at(-1)!
+    const productSocket = sockets.at(-1)
+    if (!productSocket) throw new Error('Missing Antigravity client')
     const messages: ServerMessage[] = []
     productSocket.addEventListener('message', event => messages.push(JSON.parse(String(event.data))))
     productSocket.send(JSON.stringify({ type: 'user_message', content: 'hello' }))
@@ -170,7 +197,7 @@ test('one service isolates two ACP sessions and retires the previous run before 
     expect(messages.filter(frame => frame.type === 'message_complete')).toMatchObject([
       { usageScope: 'unavailable' },
     ])
-    const transcript = readFileSync(saved!.filePath, 'utf8').slice(before.toString().length).trim().split('\n').map(line => JSON.parse(line))
+    const transcript = readFileSync(saved.filePath, 'utf8').slice(before.toString().length).trim().split('\n').map(line => JSON.parse(line))
     expect(transcript).toMatchObject([
       { type: 'user', message: { content: 'hello' } },
       { type: 'assistant', parentUuid: transcript[0].uuid, message: { content: [{ type: 'text', text: 'hello from fixture' }] } },
@@ -207,7 +234,7 @@ test('one service isolates two ACP sessions and retires the previous run before 
       { type: 'tool_result', toolUseId: tools[2]!.toolUseId, isError: true, content: 'failed token=[REDACTED]' },
     ])
     const history = await sessionService.getSessionHistory(product.sessionId)
-    const savedTurn = readFileSync(saved!.filePath, 'utf8').trim().split('\n').slice(-7).map(line => JSON.parse(line))
+    const savedTurn = readFileSync(saved.filePath, 'utf8').trim().split('\n').slice(-7).map(line => JSON.parse(line))
     expect(savedTurn[0].message.content).toBe('tool-results')
     expect(savedTurn.slice(1).map(entry => entry.parentUuid)).toEqual(savedTurn.slice(0, -1).map(entry => entry.uuid))
     expect(history.messages.slice(-6)).toMatchObject([
@@ -218,7 +245,7 @@ test('one service isolates two ACP sessions and retires the previous run before 
       { type: 'tool_result', content: [{ tool_use_id: tools[2]!.toolUseId, is_error: true, content: 'failed token=[REDACTED]' }] },
       { type: 'assistant', content: [{ text: 'after' }] },
     ])
-    for (const data of [JSON.stringify(messages), readFileSync(saved!.filePath, 'utf8')]) {
+    for (const data of [JSON.stringify(messages), readFileSync(saved.filePath, 'utf8')]) {
       expect(data).not.toContain('fixture-private')
       expect(data).not.toContain('stale output')
     }
@@ -250,11 +277,11 @@ test('one service isolates two ACP sessions and retires the previous run before 
     ])
     expect(await inspect('slash-commands')).toEqual({ commands: [] })
     messages.length = 0
-    const beforeMissingCommand = readFileSync(saved!.filePath)
+    const beforeMissingCommand = readFileSync(saved.filePath)
     productSocket.send(JSON.stringify({ type: 'user_message', content: '/review' }))
     await waitFor(() => messages.some(frame => frame.type === 'status' && frame.state === 'idle'))
     expect(messages.some(frame => frame.type === 'error')).toBe(true)
-    expect(readFileSync(saved!.filePath)).toEqual(beforeMissingCommand)
+    expect(readFileSync(saved.filePath)).toEqual(beforeMissingCommand)
     messages.length = 0
     productSocket.send(JSON.stringify({ type: 'user_message', content: 'question' }))
     await waitFor(() => messages.some(frame => frame.type === 'permission_request' || frame.type === 'error'))
@@ -308,14 +335,14 @@ test('one service isolates two ACP sessions and retires the previous run before 
       type: 'user', sessionReferences: [{ sessionId: referenced.sessionId }],
     })
     expect(JSON.stringify(referenceHistory.messages.at(-2))).not.toContain('referenced fact 128')
-    const beforeMissingReference = readFileSync(saved!.filePath)
+    const beforeMissingReference = readFileSync(saved.filePath)
     messages.length = 0
     productSocket.send(JSON.stringify({
       type: 'user_message', content: 'invalid reference', sessionReferences: [{ sessionId: crypto.randomUUID() }],
     }))
     await waitFor(() => messages.some(frame => frame.type === 'status' && frame.state === 'idle'))
     expect(messages.some(frame => frame.type === 'error')).toBe(true)
-    expect(readFileSync(saved!.filePath)).toEqual(beforeMissingReference)
+    expect(readFileSync(saved.filePath)).toEqual(beforeMissingReference)
     // Hold the approval at the driver boundary until the server sees the last socket leave.
     const { getActiveSessionIds } = await import('../ws/handler.js')
     const sessionId = product.sessionId
@@ -373,6 +400,8 @@ test('one service isolates two ACP sessions and retires the previous run before 
       await connectAccount('first@example.test')
       const owner = await host.openSession({ ...selection, sessionId })
       const info = await sessionService.getSessionLaunchInfo(sessionId)
+      if (!info?.executionBinding) throw new Error(`Missing Antigravity binding before ${action}`)
+      expect(info.executionBinding.nativeSessionId).toBe(owner.nativeSessionId)
       const frames = await client(sessionId)
       const socket = sockets.at(-1)!
       const replies: ServerMessage[] = []
@@ -389,7 +418,7 @@ test('one service isolates two ACP sessions and retires the previous run before 
       const delayedOpen = action === 'cancel' ? spyOn(fs, 'open').mockImplementation(async (...args) => {
         const handle = await openFile(...args)
         const [path, flags] = args
-        if (!promptSent || path !== info!.filePath || typeof flags !== 'number' || !(flags & constants.O_APPEND)) return handle
+        if (!promptSent || path !== info.filePath || typeof flags !== 'number' || !(flags & constants.O_APPEND)) return handle
         toolAppends++
         if (toolAppends === 2) {
           checkpointPending = true
@@ -428,7 +457,7 @@ test('one service isolates two ACP sessions and retires the previous run before 
           socket.send(JSON.stringify({ type: 'sync_state' }))
           await waitFor(() => replies.some(frame => frame.type === 'session_state'))
         }
-        const beforeFlush = readFileSync(info!.filePath)
+        const beforeFlush = readFileSync(info.filePath)
         if (action === 'cancel') {
           expect(beforeFlush.toString()).toContain(calls[0]!.toolUseId)
           expect(beforeFlush.toString()).not.toContain(calls[1]!.toolUseId)
@@ -436,7 +465,7 @@ test('one service isolates two ACP sessions and retires the previous run before 
         readNext.resolve()
         await migrationMaintenance.drain()
         if (action !== 'exit' && action !== 'unpaused') {
-          expect(readFileSync(info!.filePath)).toEqual(beforeFlush)
+          expect(readFileSync(info.filePath)).toEqual(beforeFlush)
           expect(beforeFlush.toString()).not.toContain('saved result')
           if (action === 'clear') expect(beforeFlush.toString()).not.toContain('die-after-tools')
           continue
@@ -626,15 +655,16 @@ test('one service isolates two ACP sessions and retires the previous run before 
         open()
         await waitFor(() => replies.some(frame => frame.type === 'antigravity_session' && frame.state === 'active'))
         const bound = await sessionService.getSessionLaunchInfo(sessionId)
+        if (!bound?.executionBinding?.nativeSessionId) throw new Error('Missing native session ID before worktree resume')
         expect(bound).toMatchObject({ workDir: worktree, permissionMode: 'plan', executionBinding: { cwd: worktree } })
-        expect(readFileSync(bound!.filePath, 'utf8')).toContain('"futureOption":42')
+        expect(readFileSync(bound.filePath, 'utf8')).toContain('"futureOption":42')
         expect(readFileSync(join(worktree, 'local-changes'), 'utf8')).toBe('keep')
         expect(replies).toContainEqual(expect.objectContaining({ type: 'antigravity_session', state: 'active', workDir: worktree }))
         await host.closeSession(sessionId, true)
         replies.length = 0
         socket.send(JSON.stringify({ type: 'open_antigravity' }))
         await waitFor(() => replies.some(frame => frame.type === 'antigravity_session' && frame.state === 'active'))
-        expect(host.getSession(sessionId).nativeSessionId).toBe(bound!.executionBinding!.nativeSessionId!)
+        expect(host.getSession(sessionId).nativeSessionId).toBe(bound.executionBinding.nativeSessionId)
         const calls = readFileSync(marker, 'utf8').trim().split('\n').map(row => JSON.parse(row))
         expect(calls.filter(call => call.params.cwd === worktree).map(call => call.method))
           .toEqual(['session/new', 'session/new', 'session/resume'])
@@ -642,10 +672,10 @@ test('one service isolates two ACP sessions and retires the previous run before 
         await waitFor(() => replies.some(frame => frame.type === 'message_complete'))
         expect(frames.find(frame => frame.kind === 'assistant.delta')?.text).toBe(worktree)
         git('-C', worktree, 'switch', '--quiet', '-c', 'changed-' + sessionId)
-        const before = readFileSync(bound!.filePath)
+        const before = readFileSync(bound.filePath)
         socket.send(JSON.stringify({ type: 'user_message', content: 'wrong-checkout' }))
         await waitFor(() => replies.some(frame => frame.type === 'error'))
-        expect(readFileSync(bound!.filePath)).toEqual(before)
+        expect(readFileSync(bound.filePath)).toEqual(before)
         await host.closeSession(sessionId, true)
       }
       expect(git('worktree', 'list', '--porcelain').match(/^worktree /gm)).toHaveLength(3)

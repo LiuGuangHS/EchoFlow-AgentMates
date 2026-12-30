@@ -6,6 +6,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createSandboxedTestEnvironment } from '../../../../scripts/pr/test-environment.js'
+import type { SessionDelegationBatch } from '../../../shared/sessionDelegation.js'
+import type { CollaborationSnapshot } from '../../services/sessionCollaborationService.js'
 
 async function eventually<T>(read: () => Promise<T>, ready: (value: T) => boolean, label: string): Promise<T> {
   const deadline = Date.now() + 10_000
@@ -15,7 +17,7 @@ async function eventually<T>(read: () => Promise<T>, ready: (value: T) => boolea
     if (ready(value)) return value
     await Bun.sleep(20)
   } while (Date.now() < deadline)
-  throw new Error(`${label}: ${JSON.stringify(value!)}`)
+  throw new Error(`${label}: ${JSON.stringify(value)}`)
 }
 
 test('desktop host dispatches independent sessions, exchanges messages, exposes history and stops the group', async () => {
@@ -56,31 +58,57 @@ test('desktop host dispatches independent sessions, exchanges messages, exposes 
     await eventually(async () => events, values => values.some(value => value.type === 'message_complete'), 'root initial turn')
     const { conversationService } = await import('../../services/conversationService.js')
     // Read only the synthetic process token minted in this isolated test server.
-    const processRecord = (conversationService as unknown as { sessions: Map<string, { sdkToken: string }> }).sessions.get(root.sessionId)!
-    const headers = { authorization: `Bearer ${processRecord.sdkToken}`, 'x-session-id': root.sessionId }
+    const sdkHeaders = (sessionId: string) => {
+      const token = conversationService['sessions'].get(sessionId)?.sdkToken
+      if (!token) throw new Error(`Missing fixture process for session ${sessionId}`)
+      return { authorization: `Bearer ${token}`, 'x-session-id': sessionId }
+    }
+    const headers = sdkHeaders(root.sessionId)
     const tool = (action: string, body: unknown) => api(`/api/session-collaboration/${action}`, body, headers)
+    const review = `/api/session-collaboration/${root.sessionId}`
+    async function confirmChild(batch: SessionDelegationBatch) {
+      expect(batch.sessions).toHaveLength(1)
+      const [task] = batch.sessions
+      const accepted: SessionDelegationBatch = await api(`${review}/batches/${encodeURIComponent(batch.id)}/confirm`, {
+        expectedRevision: batch.revision,
+      })
+      expect(accepted).toMatchObject({
+        id: batch.id, requestId: batch.requestId, callerSessionId: root.sessionId, sessions: [{ id: task.id }],
+      })
+      expect(['launching', 'launched']).toContain(accepted.state)
+      const launched = await eventually(async () => {
+        const { batches }: { batches: SessionDelegationBatch[] } = await api(review + '/delegation')
+        return batches.find(item => item.id === accepted.id)
+      }, item => item?.state === 'launched', `batch ${accepted.id} launched`)
+      expect(launched?.sessions).toHaveLength(1)
+      const entry = launched?.sessions[0]
+      if (typeof entry?.sessionId !== 'string' || !entry.sessionId.trim()) {
+        throw new Error(`Missing child session ID for batch ${accepted.id}`)
+      }
+      expect(entry).toMatchObject({ id: task.id, launched: true })
+      const acceptedId = accepted.sessions[0].sessionId
+      if (accepted.state === 'launched' || acceptedId !== undefined) expect(acceptedId).toBe(entry.sessionId)
+      return { sessionId: entry.sessionId }
+    }
     const startSession = conversationService.startSession.bind(conversationService)
     // A launched batch can still be starting its CLI. Reproduce that boundary
     // explicitly instead of depending on a fast or slow CI scheduler.
-    let releaseStarts!: () => void
-    const childStartup = new Promise<void>(resolve => { releaseStarts = resolve })
+    const childStartup = Promise.withResolvers<void>()
     const startup = spyOn(conversationService, 'startSession').mockImplementation(async (...args) => {
-      if (args[0] !== root.sessionId) await childStartup
+      if (args[0] !== root.sessionId) await childStartup.promise
       return startSession(...args)
     })
-    restoreStartup = () => { releaseStarts(); startup.mockRestore() }
-    const proposals = await Promise.all([
+    restoreStartup = () => {
+      childStartup.resolve()
+      startup.mockRestore()
+    }
+    const proposals: SessionDelegationBatch[] = await Promise.all([
       tool('create', { prompt: 'MOCK_RECONNECT_GATE Review alpha', title: 'Alpha session', requestId: 'alpha-create' }),
       tool('create', { prompt: 'MOCK_RECONNECT_GATE Review beta', title: 'Beta session', requestId: 'beta-create' }),
     ])
-    expect(proposals.every(batch => batch.state === 'review' && batch.sessions.every((item: any) => !item.sessionId))).toBe(true)
-    const children = []
-    for (const batch of proposals) {
-      const accepted = await api(`/api/session-collaboration/${root.sessionId}/batches/${encodeURIComponent(batch.id)}/confirm`, { expectedRevision: batch.revision })
-      expect(['launching', 'launched']).toContain(accepted.state)
-      const snapshot = await eventually(() => api(`/api/session-collaboration/${root.sessionId}/delegation`), value => value.batches.some((item: any) => item.id === batch.id && item.state === 'launched'), 'batch launched')
-      children.push(snapshot.batches.find((item: any) => item.id === batch.id).sessions[0])
-    }
+    expect(proposals.every(batch => batch.state === 'review' && batch.sessions.every(item => !item.sessionId))).toBe(true)
+    const children: Array<{ sessionId: string }> = []
+    for (const batch of proposals) children.push(await confirmChild(batch))
     expect(new Set([root.sessionId, ...children.map(child => child.sessionId)]).size).toBe(3)
     const busyDelivery = await tool('send', { targetSessionId: children[0].sessionId, content: 'Progress while running', messageId: 'busy-message' })
     expect(['queued', 'accepted']).toContain(busyDelivery.status)
@@ -90,18 +118,24 @@ test('desktop host dispatches independent sessions, exchanges messages, exposes 
       await eventually(async () => conversationService.getRecentSdkMessages(child.sessionId),
         messages => messages.some(message => message.type === 'stream_event' && message.event?.type === 'message_start'), 'child CLI reached the stream gate')
     }
-    const childToken = (conversationService as unknown as { sessions: Map<string, { sdkToken: string }> }).sessions.get(children[0].sessionId)!.sdkToken
-    const peerDelivery = await api('/api/session-collaboration/send', { targetSessionId: children[1].sessionId, content: 'Peer finding from alpha', messageId: 'peer-message' }, { authorization: `Bearer ${childToken}`, 'x-session-id': children[0].sessionId })
+    const peerDelivery = await api('/api/session-collaboration/send', { targetSessionId: children[1].sessionId, content: 'Peer finding from alpha', messageId: 'peer-message' }, sdkHeaders(children[0].sessionId))
     expect(peerDelivery.sourceSessionId).toBe(children[0].sessionId)
     for (const child of children) {
       expect(conversationService.getRecentSdkMessages(child.sessionId).some(message => message.type === 'result')).toBe(false)
       await conversationService.requestControl(child.sessionId, { subtype: 'mock_release_reconnect_stream' }, 1000)
     }
     const groupPath = `/api/session-collaboration/${root.sessionId}/status`
-    const completed = await eventually(() => api(groupPath), status => children.every(child => status.members.some((member: any) => member.sessionId === child.sessionId && member.state === 'completed')) && status.messages.filter((message: any) => message.targetSessionId !== root.sessionId).every((message: any) => message.status === 'consumed'), 'children completed')
+    const completed = await eventually<CollaborationSnapshot>(
+      () => api(groupPath),
+      status => children.every(child => status.members.some(member => member.sessionId === child.sessionId && member.state === 'completed')) &&
+        status.messages.filter(message => message.targetSessionId !== root.sessionId).every(message => message.status === 'consumed'),
+      'children completed',
+    )
     expect(completed.members).toHaveLength(3)
-    expect(completed.messages.filter((message: any) => message.targetSessionId !== root.sessionId).every((message: any) => message.status === 'consumed')).toBe(true)
-    expect(completed.messages.some((message: any) => message.targetSessionId === root.sessionId)).toBe(true)
+    expect(completed.messages.filter(message => message.targetSessionId !== root.sessionId).every(message => message.status === 'consumed')).toBe(true)
+    expect(completed.messages.some(message => message.targetSessionId === root.sessionId)).toBe(true)
+    expect(completed.messages).toContainEqual(expect.objectContaining({ id: 'busy-message', targetSessionId: children[0].sessionId, status: 'consumed' }))
+    expect(completed.messages).toContainEqual(expect.objectContaining({ id: 'peer-message', targetSessionId: children[1].sessionId, status: 'consumed' }))
     const alternate = await api('/api/providers', { presetId: 'custom', name: 'Alternate fixture', apiKey: 'fake-key-2', baseUrl: 'http://127.0.0.1:1', apiFormat: 'anthropic', models: { main: 'mock-opus', haiku: 'mock-opus', sonnet: 'mock-opus', opus: 'mock-opus' } })
     const alternateId = alternate.provider?.id ?? alternate.id
     await tool('send', { targetSessionId: children[0].sessionId, content: 'Finish this turn before changing provider', messageId: 'before-change' })
@@ -114,10 +148,10 @@ test('desktop host dispatches independent sessions, exchanges messages, exposes 
     const changed = await eventually(() => api(`/api/session-collaboration/${root.sessionId}/delegation`), value => value.changes.some((item: any) => item.id === change.id && item.state === 'applied'), 'after-turn provider applied')
     expect(changed.sessions.find((item: any) => item.sessionId === children[0].sessionId)?.runtime).toMatchObject({ providerId: alternateId, modelId: 'mock-opus' })
     const listed = await api('/api/sessions')
-    for (const child of children) {
+    for (const [index, child] of children.entries()) {
       expect(listed.sessions.some((session: any) => session.id === child.sessionId)).toBe(true)
       const history = await tool('read', { sessionId: child.sessionId, limit: 3 })
-      expect(JSON.stringify(history)).toContain('Review')
+      expect(JSON.stringify(history)).toContain(proposals[index].sessions[0].prompt)
     }
     const sent = await tool('send', { targetSessionId: children[0].sessionId, content: 'Second assignment', messageId: 'second-assignment' })
     const duplicate = await tool('send', { targetSessionId: children[0].sessionId, content: 'Second assignment', messageId: 'second-assignment' })
@@ -136,12 +170,12 @@ test('desktop host dispatches independent sessions, exchanges messages, exposes 
     await git('init', '--quiet', '--initial-branch=main')
     const existing = join(await realpath(home), 'user checkout')
     await git('worktree', 'add', '--orphan', '-b', 'existing', existing)
-    const review = `/api/session-collaboration/${root.sessionId}`
     const candidates = () => api(review + '/worktrees')
     const [candidate] = (await candidates()).worktrees
     expect(candidate).toMatchObject({ path: existing, branch: 'existing', available: true })
-    const proposal = await tool('create', { requestId: 'reuse', prompt: 'Review existing checkout' })
+    const proposal: SessionDelegationBatch = await tool('create', { requestId: 'reuse', prompt: 'Review existing checkout' })
     const route = review + '/batches/' + encodeURIComponent(proposal.id)
+    expect(proposal.sessions).toHaveLength(1)
     const selection = { id: proposal.sessions[0].id, runtime: proposal.sessions[0].runtime,
       worktreePath: existing, worktreeRevision: candidate.revision }
     const update = (worktreePath: string) => api(route + '/update', {
@@ -169,7 +203,8 @@ test('desktop host dispatches independent sessions, exchanges messages, exposes 
     await expect(update(existing)).rejects.toThrow('409')
     await git('-C', existing, 'rm', '--cached', 'keep.txt')
     await rm(file)
-    const saved = await update(existing)
+    const saved: SessionDelegationBatch = await update(existing)
+    expect(saved.id).toBe(proposal.id)
     expect(saved.sessions[0]).toMatchObject({ worktreePath: existing, worktreeRevision: candidate.revision })
     expect((await candidates()).worktrees[0].reason).toBe('occupied')
     const ownCandidates = await api(review + '/worktrees?batchId=' + encodeURIComponent(saved.id))
@@ -180,10 +215,7 @@ test('desktop host dispatches independent sessions, exchanges messages, exposes 
     expect(await readFile(file, 'utf8')).toBe('user data')
     await rm(file)
     const before = (await git('worktree', 'list', '--porcelain')).stdout
-    await api(route + '/confirm', { expectedRevision: saved.revision })
-    const launched = await eventually(() => api(review + '/delegation'),
-      value => value.batches.some((item: any) => item.id === proposal.id && item.state === 'launched'), 'reused checkout launch')
-    const child = launched.batches.find((item: any) => item.id === proposal.id).sessions[0]
+    const child = await confirmChild(saved)
     await eventually(async () => conversationService.getSessionWorkDir(child.sessionId), value => value === existing, 'child checkout')
     expect((await candidates()).worktrees[0]).toMatchObject({ available: false, reason: 'occupied' })
     expect((await api(route + '/confirm', { expectedRevision: saved.revision })).sessions[0].sessionId).toBe(child.sessionId)
