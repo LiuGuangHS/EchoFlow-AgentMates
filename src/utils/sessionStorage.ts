@@ -59,6 +59,7 @@ import type {
   AttachmentMessage,
   Message,
   SystemCompactBoundaryMessage,
+  SystemMemorySavedMessage,
   SystemMessage,
   UserMessage,
 } from '../types/message.js'
@@ -729,7 +730,7 @@ class Project {
     string,
     Array<{ entry: Entry; identity: { dev: number; ino: number }; onWritten?: () => void }>
   >()
-  private transcriptFileIdentities = new Map<string, { dev: number; ino: number }>()
+  private transcriptFileIdentities = new Map<string, { dev: number; ino: number; lastTurnTimestamp?: string }>()
   private flushTimer: ReturnType<typeof setTimeout> | null = null
   private activeDrain: Promise<void> | null = null
   private flushInFlight: Promise<void> | null = null
@@ -802,6 +803,9 @@ class Project {
       if (!queue) {
         queue = []
         this.writeQueues.set(filePath, queue)
+      }
+      if ((entry.type === 'user' || entry.type === 'assistant') && !entry.isSidechain) {
+        identity.lastTurnTimestamp = entry.timestamp
       }
       queue.push({ entry, identity, onWritten })
       this.scheduleDrain()
@@ -1463,6 +1467,30 @@ class Project {
     })
   }
 
+  captureMemorySavedRecorder() {
+    const sessionId = getSessionId()
+    const file = this.sessionFile
+    if (!file || this.sessionFileOwner !== sessionId || this.shouldSkipPersistence()) return
+    const original = this.transcriptFileIdentities.get(file)
+    if (!original) return
+
+    const seen = new Set<UUID>()
+    return async (message: SystemMemorySavedMessage) => {
+      // A new turn can recreate the same path after cleanup. Compare the
+      // original inode before enqueueWrite captures the current one for flush.
+      const current = this.transcriptFileIdentities.get(file)
+      if (project !== this || getSessionId() !== sessionId || this.sessionFileOwner !== sessionId ||
+          this.sessionFile !== file || !current || current.dev !== original.dev ||
+          current.ino !== original.ino || seen.has(message.uuid)) return
+      seen.add(message.uuid)
+      const { subtype, uuid, timestamp, writtenPaths, teamCount, verb } = message
+      await this.appendEntry({
+        type: 'memory-saved', sessionId, subtype, uuid, timestamp, writtenPaths, teamCount, verb,
+        lastTurnTimestamp: current.lastTurnTimestamp,
+      })
+    }
+  }
+
   async appendEntry(
     entry: Entry,
     sessionId: UUID = getSessionId() as UUID,
@@ -1539,7 +1567,7 @@ class Project {
     } else if (entry.type === 'mode') {
       // Mode entries can always be appended
       await this.enqueueWrite(sessionFile, entry)
-    } else if (entry.type === 'worktree-state') {
+    } else if (entry.type === 'worktree-state' || entry.type === 'memory-saved') {
       await this.enqueueWrite(sessionFile, entry)
     } else if (entry.type === 'content-replacement') {
       // Content replacement records can always be appended. Subagent records
@@ -1863,6 +1891,10 @@ export async function recordSidechainTranscript(
     agentId,
     startingParentUuid,
   )
+}
+
+export function captureMemorySavedRecorder() {
+  return project?.captureMemorySavedRecorder()
 }
 
 export async function recordQueueOperation(queueOp: QueueOperationMessage) {
@@ -5122,6 +5154,7 @@ const INITIAL_ENRICH_COUNT = 50
 
 type LiteMetadata = {
   firstPrompt: string
+  lastTurnTimestamp?: string
   gitBranch?: string
   isSidechain: boolean
   projectPath?: string
@@ -5272,6 +5305,29 @@ async function getLogsWithoutIndex(
   return logs
 }
 
+// An idle save advances the file mtime without making this the most recent
+// conversation. The timestamp on the receipt also covers turns larger than
+// the tail buffer. A later user or assistant message restores normal ordering.
+function lastTurnBeforeMemorySave(tail: string): string | undefined {
+  if (!tail.includes('"memory-saved"')) return
+  let saved = false
+  for (const line of tail.split('\n').reverse()) {
+    if (!line.trim()) continue
+    try {
+      const entry = jsonParse(line)
+      if (entry.type === 'memory-saved') {
+        saved = true
+        if (typeof entry.lastTurnTimestamp === 'string') return entry.lastTurnTimestamp
+      } else if (entry.type === 'user' || entry.type === 'assistant') {
+        return saved && typeof entry.timestamp === 'string' ? entry.timestamp : undefined
+      }
+    } catch {
+      // A partial first or last row has no reliable timestamp.
+      return
+    }
+  }
+}
+
 /**
  * Reads the first and last ~64KB of a JSONL file and extracts lite metadata.
  *
@@ -5342,6 +5398,7 @@ async function readLiteMetadata(
 
   return {
     firstPrompt,
+    lastTurnTimestamp: lastTurnBeforeMemorySave(tail),
     gitBranch,
     isSidechain,
     projectPath,
@@ -5571,9 +5628,11 @@ async function enrichLog(
   if (!log.isLite || !log.fullPath) return log
 
   const meta = await readLiteMetadata(log.fullPath, log.fileSize ?? 0, readBuf)
+  const lastTurn = meta.lastTurnTimestamp && new Date(meta.lastTurnTimestamp)
 
   const enriched: LogOption = {
     ...log,
+    ...(lastTurn && lastTurn < log.modified && { modified: lastTurn, date: lastTurn.toISOString() }),
     isLite: false,
     firstPrompt: meta.firstPrompt,
     gitBranch: meta.gitBranch,

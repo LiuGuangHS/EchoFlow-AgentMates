@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { createSandboxedTestEnvironment } from '../../scripts/pr/test-environment.js'
 import { streamJsonOptions, unexpectedToolCall } from './__tests__/headlessFixtures.js'
 import type { StdoutMessage } from '../entrypoints/sdk/controlTypes.js'
+import type { ToolUseContext } from '../Tool.js'
 
 const home = mkdtempSync(join(tmpdir(), 'peer-control-'))
 const originalEnv = { ...process.env }
@@ -219,6 +220,73 @@ test.each([
       clearCommandQueue()
       pending.mockRestore()
       query.mockRestore()
+    }
+  },
+  15_000,
+)
+
+test.each(['idle', 'interrupted', 'switched', 'closed'] as const)(
+  'background memory receipt reaches only its original SDK session while %s',
+  async stage => {
+    clearCommandQueue()
+    const bootstrap = await import('../bootstrap/state.js')
+    const { asSessionId } = await import('../types/ids.js')
+    const { createMemorySavedMessage } = await import('../utils/messages.js')
+    const owner = bootstrap.getSessionId()
+    const directory = bootstrap.getSessionProjectDir()
+    const saved = createMemorySavedMessage([join(home, 'memory', 'theme.md')])
+    const input = new Stream<string>()
+    let state = getDefaultAppState()
+    let append: ToolUseContext['appendSystemMessage']
+    const query = spyOn(queryModule, 'query').mockImplementation(async function* (params) {
+      append = params.toolUseContext.appendSystemMessage
+      yield createAssistantMessage({ content: 'fixture reply' })
+      return { reason: 'completed' } as const
+    })
+    const output = __runHeadlessStreamingForTests(
+      new StructuredIO(input), [], [], [], [], unexpectedToolCall,
+      {}, () => state, update => { state = update(state) }, [],
+      { ...streamJsonOptions, systemPrompt: 'fixture', userSpecifiedModel: 'claude-sonnet-4-5' },
+    )
+    const send = (frame: unknown) => input.enqueue(JSON.stringify(frame) + '\n')
+    const received: StdoutMessage[] = []
+    const finish = () => {
+      append?.(saved)
+      append?.(saved)
+      input.done()
+    }
+    try {
+      send({ type: 'user', uuid: crypto.randomUUID(), message: { role: 'user', content: 'test' } })
+      for await (const frame of output) {
+        if (frame.type === 'system' && frame.subtype === 'memory_saved') received.push(frame)
+        if (frame.type === 'result') {
+          if (stage === 'closed') input.done()
+          else if (stage === 'interrupted') {
+            send({ type: 'control_request', request_id: 'interrupt', request: { subtype: 'interrupt' } })
+          } else {
+            if (stage === 'switched') {
+              bootstrap.switchSession(asSessionId(crypto.randomUUID()))
+              bootstrap.switchSession(owner, directory)
+            }
+            finish()
+          }
+        }
+        if (frame.type === 'control_response' && frame.response.request_id === 'interrupt') finish()
+      }
+      expect(append).toBeFunction()
+      append?.(createMemorySavedMessage(saved.writtenPaths))
+      expect(query).toHaveBeenCalledTimes(1)
+      if (stage === 'idle') {
+        expect(received).toMatchObject([{
+          uuid: saved.uuid, session_id: owner, timestamp: saved.timestamp,
+          writtenPaths: saved.writtenPaths, subtype: 'memory_saved',
+        }])
+      } else expect(received).toEqual([])
+    } finally {
+      input.done()
+      clearCommandQueue()
+      query.mockRestore()
+      if (bootstrap.getSessionId() !== owner) bootstrap.switchSession(owner, directory)
     }
   },
   15_000,

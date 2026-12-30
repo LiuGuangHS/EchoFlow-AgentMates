@@ -7,12 +7,29 @@ import {
   translateCliMessage,
 } from '../ws/handler.js'
 import { parseSlashCommand } from '../../utils/slashCommandParsing.js'
+import { StdoutMessageSchema } from '../../entrypoints/sdk/controlSchemas.js'
+import type { StdoutMessage } from '../../entrypoints/sdk/controlTypes.js'
 
 afterEach(() => {
   __resetWebSocketHandlerStateForTests()
 })
 
 describe('WebSocket memory events', () => {
+  it('keeps the background memory receipt identity across the SDK and socket and rejects a different session', () => {
+    const event = {
+      type: 'system', subtype: 'memory_saved', uuid: crypto.randomUUID(), session_id: 'session-1',
+      timestamp: '2026-01-01T00:00:01.000Z',
+      writtenPaths: ['/fixture/memory/preferences.md'], verb: 'Improved', teamCount: 0,
+    } satisfies StdoutMessage
+    expect(StdoutMessageSchema().parse(event)).toEqual(event)
+    expect(translateCliMessage(event, 'session-1')).toMatchObject([{
+      type: 'system_notification', subtype: 'memory_saved',
+      data: { uuid: event.uuid, timestamp: event.timestamp, writtenPaths: event.writtenPaths, teamCount: 0, verb: 'Improved' },
+    }])
+    expect(translateCliMessage(event, 'session-2')).toEqual([])
+    expect(translateCliMessage({ ...event, writtenPaths: ['', false] }, 'session-1')).toEqual([])
+  })
+
   it('forwards nested task ownership without marking the main turn as tool executing', () => {
     const sessionId = 'nested-task-owner-session'
     __markActiveTurnForTests(sessionId)

@@ -7561,20 +7561,26 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         if (msg.subtype === 'memory_saved') {
           const files = normalizeMemoryEventFiles(msg.data)
           if (files.length > 0) {
-            update((session) => ({
-              messages: [
-                ...session.messages,
-                {
-                  id: nextId(),
-                  type: 'memory_event',
-                  event: 'saved',
-                  files,
-                  message: msg.message,
-                  teamCount: normalizeMemoryTeamCount(msg.data),
-                  timestamp: Date.now(),
-                },
-              ],
-            }))
+            const { uuid, timestamp } = msg.data as { uuid?: unknown; timestamp?: unknown }
+            const id = typeof uuid === 'string' && uuid ? uuid : nextId()
+            update((session) => {
+              if (session.messages.some(item => item.type === 'memory_event' && item.id === id)) return {}
+              return {
+                historyMutationEpoch: (session.historyMutationEpoch ?? 0) + 1,
+                messages: [
+                  ...session.messages,
+                  {
+                    id,
+                    type: 'memory_event',
+                    event: 'saved',
+                    files,
+                    message: msg.message,
+                    teamCount: normalizeMemoryTeamCount(msg.data),
+                    timestamp: typeof timestamp === 'string' ? transcriptTimestamp(timestamp) : Date.now(),
+                  },
+                ],
+              }
+            })
           }
         }
         if (msg.subtype === 'goal_event') {

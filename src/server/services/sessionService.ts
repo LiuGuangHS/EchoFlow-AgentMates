@@ -4830,7 +4830,7 @@ export class SessionService {
     const stat = await fs.stat(filePath)
     const entries = await this.readJsonlFile(filePath)
 
-    const rootMessages = this.entriesToMessages(entries)
+    const rootMessages = this.entriesToMessages(entries, sessionId)
     const messages = options?.includeSubagents === false
       ? rootMessages
       : (await this.appendSubagentToolMessages(projectDir, sessionId, rootMessages)).messages
@@ -4970,7 +4970,7 @@ export class SessionService {
       ? { entries: result.entries.map(item => item.entry as RawEntry), contextScanBytes: 0 }
       : await this.projectHistoryPageEntries(found.filePath, result, options.signal)
     const entries = result.entries.map(item => item.entry as RawEntry)
-    const messages = this.entriesToMessages(projection.entries)
+    const messages = this.entriesToMessages(projection.entries, options.projectContext === false ? undefined : sessionId)
     const response = {
       messages: mediaRefs ? messages.map(message => projectMessageMedia(message, sessionId)) : messages,
       taskNotifications: this.taskNotificationsFromEntries(entries),
@@ -5002,7 +5002,7 @@ export class SessionService {
       }
       const entries = await this.readJsonlFile(found.filePath)
       return {
-        messages: this.entriesToMessages(entries),
+        messages: this.entriesToMessages(entries, sessionId),
         taskNotifications: this.taskNotificationsFromEntries(entries),
       }
     })()
@@ -5048,7 +5048,7 @@ export class SessionService {
 
     const omission = options?.omitToolOutputs
     const rootTranscript = await this.readJsonlFileWithDiagnostics(found.filePath, { omission })
-    const rootMessages = this.entriesToMessages(rootTranscript.entries)
+    const rootMessages = this.entriesToMessages(rootTranscript.entries, sessionId)
     const rootEvidenceComplete = rootTranscript.exists && rootTranscript.parseComplete
     if (options?.includeSubagents === false) {
       return { messages: rootMessages, transcriptEvidenceComplete: rootEvidenceComplete }
@@ -5865,6 +5865,8 @@ export class SessionService {
           throw ApiError.notFound(`Session not found: ${sessionId}`)
         }
 
+        const original = lstatSync(found.filePath, { bigint: true, throwIfNoEntry: false })
+        if (original && !original.isFile()) throw ApiError.conflict('Session transcript is no longer a file.')
         let legacyArchived: boolean | null = false
         let hasLegacyArchive = false
         if (needsLegacyArchive) {
@@ -5964,14 +5966,30 @@ export class SessionService {
 
         if (scope !== this.getConfigDir()) throw ApiError.conflict('Session storage changed; retry')
         if (!this.shouldPersistSession()) return
+        // Replace the inode so delayed CLI writes and already-open append
+        // handles cannot put old entries back into the cleared transcript.
+        const tempPath = `${found.filePath}.clear-${crypto.randomUUID()}.tmp`
+        const temp = await fs.open(tempPath, 'wx', original ? Number(original.mode) : 0o600)
+        let staged = true
+        try {
+          try {
+            const lines = [initialEntry, metaEntry, ...(customTitleEntry ? [customTitleEntry] : [])]
+            await fs.writeFile(temp, lines.map(entry => JSON.stringify(entry)).join('\n') + '\n', 'utf-8')
+          } finally {
+            await temp.close()
+          }
+          if (scope !== this.getConfigDir()) throw ApiError.conflict('Session storage changed; retry')
+          if (!this.shouldPersistSession()) return
+          const current = lstatSync(found.filePath, { bigint: true, throwIfNoEntry: false })
+          if (original ? !current || !isSameFileIdentity(original, current) : current !== undefined) {
+            throw ApiError.conflict('Session transcript changed during clear; retry')
+          }
+          renameSync(tempPath, found.filePath)
+          staged = false
+        } finally {
+          if (staged) await fs.rm(tempPath, { force: true })
+        }
         this.memoryLaunchInfo.delete(this.memorySessionKey(sessionId))
-        await fs.writeFile(
-          found.filePath,
-          [initialEntry, metaEntry, ...(customTitleEntry ? [customTitleEntry] : [])]
-            .map(entry => JSON.stringify(entry))
-            .join('\n') + '\n',
-          'utf-8',
-        )
         if (customTitleEntry) {
           this.syncIndexedSessionTitle(sessionId, customTitleEntry.customTitle)
         }
@@ -6588,7 +6606,7 @@ export class SessionService {
     if (!transcriptStats.isFile()) throw ApiError.conflict('Session transcript is no longer a file.')
     const trimLineNumbers: number[] = []
     const { entries } = await this.readJsonlFileWithDiagnostics(found.filePath, { signal, trimLineNumbers })
-    const activeMessages = this.entriesToMessages(entries)
+    const activeMessages = this.entriesToMessages(entries, sessionId)
     const startIndex = activeMessages.findIndex((message) => message.id === startMessageId)
     const targetRow = entries.findLastIndex(entry => entry.uuid === startMessageId)
 
@@ -6999,7 +7017,7 @@ export class SessionService {
   // Private helpers
   // --------------------------------------------------------------------------
 
-  private entriesToMessages(entries: RawEntry[]): MessageEntry[] {
+  private entriesToMessages(entries: RawEntry[], sessionId?: string): MessageEntry[] {
     const messages: MessageEntry[] = []
     const entriesByUuid = new Map<string, RawEntry>()
     const parentToolUseIdCache = new Map<string, string | undefined>()
@@ -7015,6 +7033,25 @@ export class SessionService {
       // latest record already owns parent resolution above; project it once
       // too, so history cannot create duplicate desktop message/row identities.
       if (typeof entry.uuid === 'string' && entry.uuid && entriesByUuid.get(entry.uuid) !== entry) continue
+
+      // Interactive transcripts store a system message. Headless saves are
+      // metadata, since they can arrive after the next user prompt.
+      if (entry.type === 'memory-saved' || (entry.type === 'system' && entry.subtype === 'memory_saved' && !entry.message)) {
+        if (!sessionId || (entry.sessionId !== undefined && entry.sessionId !== sessionId) ||
+            entry.isSidechain || entry.forkedFrom || !entry.uuid || !Array.isArray(entry.writtenPaths)) continue
+        const writtenPaths = entry.writtenPaths.filter((path): path is string => typeof path === 'string' && Boolean(path.trim()))
+        if (!writtenPaths.length) continue
+        messages.push({
+          id: entry.uuid, type: 'system', timestamp: entry.timestamp ?? new Date().toISOString(),
+          content: {
+            subtype: 'memory_saved', writtenPaths,
+            ...(entry.verb === 'Improved' && { verb: entry.verb }),
+            ...(typeof entry.teamCount === 'number' && Number.isSafeInteger(entry.teamCount) &&
+              entry.teamCount >= 0 && { teamCount: entry.teamCount }),
+          },
+        })
+        continue
+      }
 
       const goalLocalCommandMessage = this.goalLocalCommandEntryToMessage(entry)
       if (goalLocalCommandMessage) {

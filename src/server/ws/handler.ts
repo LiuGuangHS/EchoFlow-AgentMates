@@ -6644,12 +6644,20 @@ export function translateCliMessage(cliMsg: any, sessionId: string): ServerMessa
         return messages
       }
       if (subtype === 'memory_saved') {
+        if (cliMsg.session_id && cliMsg.session_id !== sessionId &&
+            cliMsg.session_id !== getSideChat(sessionId)?.cliSessionId) return []
+        const writtenPaths = Array.isArray(cliMsg.writtenPaths)
+          ? cliMsg.writtenPaths.filter((path: unknown) => typeof path === 'string' && path.trim())
+          : []
+        if (!writtenPaths.length) return []
         return [{
           type: 'system_notification',
           subtype: 'memory_saved',
           message: cliMsg.message,
           data: {
-            writtenPaths: Array.isArray(cliMsg.writtenPaths) ? cliMsg.writtenPaths : [],
+            ...(typeof cliMsg.uuid === 'string' && cliMsg.uuid && { uuid: cliMsg.uuid }),
+            ...(typeof cliMsg.timestamp === 'string' && { timestamp: cliMsg.timestamp }),
+            writtenPaths,
             teamCount: typeof cliMsg.teamCount === 'number' ? cliMsg.teamCount : undefined,
             verb: typeof cliMsg.verb === 'string' ? cliMsg.verb : undefined,
           },

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test'
-import { mkdtemp, mkdir, writeFile, appendFile, rm } from 'node:fs/promises'
+import { mkdtemp, mkdir, writeFile, appendFile, open, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { SessionService } from './sessionService.js'
@@ -373,3 +373,52 @@ for (const order of ['shell-write', 'write-shell'] as const) {
     expect(recovery.messages).toHaveLength(2048)
   })
 }
+
+test('clearing history isolates a late memory receipt from the old CLI file descriptor', async () => {
+  await writeFile(file, JSON.stringify(entry('user', 'ask', 'old turn', { sessionId: id, cwd: directory })) + '\n')
+  const original = await open(file, 'a')
+  try {
+    await service.clearSessionTranscript(id, directory)
+    await original.appendFile(JSON.stringify({
+      type: 'memory-saved', subtype: 'memory_saved', sessionId: id, uuid: crypto.randomUUID(),
+      writtenPaths: ['stale-topic.md'], timestamp: new Date().toISOString(),
+    }) + '\n')
+    const cleared = await readFile(file, 'utf8')
+    expect(cleared).toContain('session-meta')
+    expect(cleared).not.toContain('old turn')
+    expect(cleared).not.toContain('stale-topic.md')
+  } finally {
+    await original.close()
+  }
+})
+
+test('background memory receipts survive paged and cold history without becoming restored prompts', async () => {
+  const saved = {
+    type: 'memory-saved', subtype: 'memory_saved', uuid: crypto.randomUUID(), sessionId: id,
+    timestamp: '2026-01-01T00:00:01.000Z', writtenPaths: ['/fixture/memory/topics.md'], verb: 'Improved',
+  }
+  const earlier = { ...saved, type: 'system', uuid: crypto.randomUUID(), teamCount: 0 }
+  const rows = [
+    entry('user', 'ask', 'remember this'), earlier,
+    { ...saved, uuid: 'wrong', sessionId: 'another-session' },
+    { ...saved, uuid: 'invalid', writtenPaths: [false, '', 10] },
+    { ...saved, uuid: 'side', isSidechain: true },
+    { ...saved, uuid: 'fork', forkedFrom: { sessionId: 'source', messageUuid: 'original' } },
+    saved, saved, entry('assistant', 'answer', 'ok'),
+  ]
+  await writeFile(file, rows.map(row => JSON.stringify(row)).join('\n') + '\n')
+  for (const history of [
+    await service.getSessionHistoryPage(id),
+    await service.getSessionHistory(id),
+    await service.getSessionMessagesWithEvidence(id, { includeSubagents: false }),
+  ]) {
+    expect(history.messages.map(message => message.id)).toEqual(['ask', earlier.uuid, saved.uuid, 'answer'])
+    expect(history.messages[1]?.content).toMatchObject({ subtype: 'memory_saved', teamCount: 0 })
+    expect(history.messages[2]).toMatchObject({
+      type: 'system', timestamp: saved.timestamp,
+      content: { subtype: 'memory_saved', writtenPaths: saved.writtenPaths, verb: 'Improved' },
+    })
+  }
+  const context = await service.getSessionHistoryPage(id, { projectContext: false })
+  expect(JSON.stringify(context)).not.toContain('topics.md')
+})

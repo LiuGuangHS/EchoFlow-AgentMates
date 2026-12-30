@@ -2,7 +2,7 @@ import type { UUID } from 'crypto'
 import type { FileHistorySnapshot } from 'src/utils/fileHistory.js'
 import type { ContentReplacementRecord } from 'src/utils/toolResultStorage.js'
 import type { AgentId } from './ids.js'
-import type { Message } from './message.js'
+import type { Message, SystemMemorySavedMessage } from './message.js'
 import type { QueueOperationMessage } from './messageQueueTypes.js'
 
 export type SerializedMessage = Message & {
@@ -294,8 +294,20 @@ export type ContextCollapseSnapshotEntry = {
   lastSpawnTokens: number
 }
 
+// Background saves can arrive during another turn. Metadata has no parent
+// and must never become the tip of a resumed conversation.
+type MemorySavedEntry = Pick<
+  SystemMemorySavedMessage,
+  'uuid' | 'timestamp' | 'subtype' | 'writtenPaths' | 'teamCount' | 'verb'
+> & {
+  type: 'memory-saved'
+  sessionId: string
+  lastTurnTimestamp?: string
+}
+
 export type Entry =
   | TranscriptMessage
+  | MemorySavedEntry
   | SummaryMessage
   | CustomTitleMessage
   | AiTitleMessage

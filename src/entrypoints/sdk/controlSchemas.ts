@@ -898,6 +898,16 @@ const agentEventSchema = lazySchema(() => {
 
 export const StdoutMessageSchema = lazySchema(() =>
   z.union([
+    z.object({
+      type: z.literal('system'),
+      subtype: z.literal('memory_saved'),
+      timestamp: z.string().optional(),
+      writtenPaths: z.array(z.string().min(1)).min(1),
+      teamCount: z.number().int().nonnegative().optional(),
+      verb: z.enum(['Saved', 'Improved']).optional(),
+      session_id: z.string(),
+      uuid: UUIDPlaceholder(),
+    }),
     z.object({ type: z.literal('system'), subtype: z.literal('input_turn_start'), message_uuids: z.array(z.string()), session_id: z.string(), uuid: z.string() }),
     z.object({
       type: z.literal('system'),

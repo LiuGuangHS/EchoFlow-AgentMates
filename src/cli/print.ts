@@ -236,6 +236,7 @@ import {
   restoreSessionMessageHistory,
   findUnresolvedToolUse,
   recordAttributionSnapshot,
+  captureMemorySavedRecorder,
   saveAgentSetting,
   saveMode,
   saveAiGeneratedTitle,
@@ -325,6 +326,7 @@ import { modelSupportsAdaptiveThinking } from 'src/utils/thinking.js'
 import { ensureModelStringsInitialized } from 'src/utils/model/modelStrings.js'
 import {
   getSessionId,
+  onSessionSwitch,
   setMainLoopModelOverride,
   setMainThreadAgentType,
   switchSession,
@@ -1184,6 +1186,7 @@ export async function runHeadless(
       !(
         message.type === 'system' &&
         (message.subtype === 'session_state_changed' ||
+          message.subtype === 'memory_saved' ||
           message.subtype === 'task_notification' ||
           message.subtype === 'task_started' ||
           message.subtype === 'task_progress' ||
@@ -1384,6 +1387,9 @@ function runHeadlessStreaming(
     output.enqueue({ type: 'system', subtype: 'session_message_receipt', ...receipt, source_uuid: sessionMessageUuid(receipt.message_id), session_id: getSessionId(), uuid: randomUUID() })
   }, initialMessages)
   const removeAgentRunMessageSink = bindAgentRunMessageSink(structuredIO)
+  // Switching away and back to the same session also invalidates an old fork.
+  let memorySessionGeneration = 0
+  const stopTrackingMemorySession = onSessionSwitch(() => { memorySessionGeneration++ })
 
   const {
     publish: publishTaskNotification,
@@ -2572,6 +2578,8 @@ function runHeadlessStreaming(
           // const-capture: TS loses `while ((command = dequeue()))` narrowing
           // inside the closure.
           const cmd = command
+          const memoryGeneration = memorySessionGeneration
+          const turnSession = getSessionId()
           const requiredComputerUse = batch.length === 1 && requiresComputerUse(cmd) && !isPendingSessionMessage(cmd.uuid)
             ? { unavailableMessage: computerUseUnavailableMessage(computerUseMcp.unavailableReason()) }
             : undefined
@@ -2642,6 +2650,23 @@ function runHeadlessStreaming(
               agents: currentAgents,
               orphanedPermission: cmd.orphanedPermission,
               requiredComputerUse,
+              createSystemMessageHandler: () => {
+                const record = captureMemorySavedRecorder()
+                const delivered = new Set<UUID>()
+                return event => {
+                  if (event.subtype !== 'memory_saved' || !event.writtenPaths.length ||
+                      signal.aborted || outputClosing || isShuttingDown() ||
+                      memoryGeneration !== memorySessionGeneration || turnSession !== getSessionId() ||
+                      delivered.has(event.uuid)) return
+                  delivered.add(event.uuid)
+                  const { uuid, timestamp, writtenPaths, teamCount, verb } = event
+                  output.enqueue({
+                    type: 'system', subtype: 'memory_saved', session_id: turnSession,
+                    uuid, timestamp, writtenPaths, teamCount, verb,
+                  })
+                  void record?.(event).catch(logError)
+                }
+              },
               setSDKStatus: (status, detail) => {
                 output.enqueue({
                   type: 'system',
@@ -3093,6 +3118,7 @@ function runHeadlessStreaming(
         statusListeners.delete(rateLimitListener)
         unsubscribeTaskNotifications()
         removeAgentRunMessageSink()
+        stopTrackingMemorySession()
         sessionMessageInbox.dispose()
         output.done()
       }
@@ -4835,6 +4861,7 @@ function runHeadlessStreaming(
       statusListeners.delete(rateLimitListener)
       unsubscribeTaskNotifications()
       removeAgentRunMessageSink()
+      stopTrackingMemorySession()
       output.done()
     }
   })()

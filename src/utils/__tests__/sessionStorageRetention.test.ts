@@ -5,14 +5,16 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { switchSession } from '../../bootstrap/state.js'
 import { asSessionId } from '../../types/ids.js'
-import type { UserMessage } from '../../types/message.js'
+import type { SystemMemorySavedMessage, UserMessage } from '../../types/message.js'
 import { validateUuid } from '../uuid.js'
 import {
+  captureMemorySavedRecorder,
   clearSessionMessagesCache,
   doesMessageExistInSession,
   flushSessionStorage,
   getLastSessionLog,
   getTranscriptPathForSession,
+  loadMessageLogs,
   reAppendSessionMetadata,
   recordTranscript,
   recordSidechainTranscript,
@@ -167,6 +169,69 @@ describe('session retention transitions', () => {
     await expect(flushSessionStorage(randomUUID())).rejects.toThrow()
     if (change === 'replaced') expect(await fs.readFile(transcriptPath, 'utf8')).toBe('replacement\n')
     else await expect(fs.readFile(transcriptPath)).rejects.toMatchObject({ code: 'ENOENT' })
+  })
+
+  it('keeps --continue on the last conversation when an older session saves memory while idle', async () => {
+    const older = getTranscriptPathForSession(sessionId)
+    const first = user('older conversation ' + 'a'.repeat(70 * 1024))
+    await recordTranscript([first])
+    await flushSessionStorage()
+    const save = captureMemorySavedRecorder()
+    if (!save) throw new Error('Expected an active transcript')
+    const other = randomUUID()
+    const newer = getTranscriptPathForSession(other)
+    const second = { ...user('newer conversation'), sessionId: other, parentUuid: null }
+    await fs.writeFile(newer, JSON.stringify(second) + '\n')
+    const active = new Date(second.timestamp)
+    await fs.utimes(newer, active, active)
+    await save({
+      type: 'system', subtype: 'memory_saved', uuid: randomUUID(), timestamp: new Date().toISOString(),
+      writtenPaths: ['notes.md'], teamCount: 0,
+    })
+    await flushSessionStorage()
+    reAppendSessionMetadata()
+    expect((await fs.stat(older)).mtimeMs).toBeGreaterThan((await fs.stat(newer)).mtimeMs)
+    expect((await loadMessageLogs()).map(log => log.sessionId)).toEqual([other, sessionId])
+    await recordTranscript([first, user('back to the older conversation')])
+    await flushSessionStorage()
+    expect((await loadMessageLogs())[0]?.sessionId).toBe(sessionId)
+  })
+
+  it('binds delayed AutoDream receipts to the original transcript across turns and replacement', async () => {
+    const path = getTranscriptPathForSession(sessionId)
+    const first = user('first')
+    await recordTranscript([first])
+    const save = captureMemorySavedRecorder()
+    if (!save) throw new Error('Expected an active transcript')
+    const receipt: SystemMemorySavedMessage = {
+      type: 'system', subtype: 'memory_saved', uuid: randomUUID(),
+      timestamp: new Date().toISOString(), verb: 'Improved',
+      writtenPaths: ['project-conventions.md'], teamCount: 1,
+    }
+    const next = user('second')
+    await recordTranscript([first, next])
+    await save(receipt)
+    await save(receipt)
+    await flushSessionStorage()
+    const rows = (await fs.readFile(path, 'utf8')).trim().split('\n').map(line => JSON.parse(line))
+    expect(rows.filter(row => row.uuid === receipt.uuid)).toHaveLength(1)
+    expect(rows.find(row => row.uuid === receipt.uuid)?.teamCount).toBe(1)
+    expect(rows.find(row => row.uuid === next.uuid)?.parentUuid).toBe(first.uuid)
+    expect((await getLastSessionLog(sessionId))?.messages.map(row => row.uuid)).toEqual([first.uuid, next.uuid])
+
+    // Keep the old inode alive while a subsequent turn reuses the same session ID and path.
+    const stale = captureMemorySavedRecorder()
+    if (!stale) throw new Error('Expected the original transcript')
+    await fs.rename(path, path + '.old')
+    const fresh = user('after cleanup')
+    await recordTranscript([first, next, fresh])
+    await stale({ ...receipt, uuid: randomUUID(), writtenPaths: ['stale.md'] })
+    await flushSessionStorage()
+    const replacement = await fs.readFile(path, 'utf8')
+    expect(replacement).toContain(fresh.uuid)
+    expect(replacement).not.toContain('stale.md')
+    retention(0)
+    expect(captureMemorySavedRecorder()).toBeUndefined()
   })
 
   it('keeps receipts out of the user chain and does not restore them after cleanup', async () => {

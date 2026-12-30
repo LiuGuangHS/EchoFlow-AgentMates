@@ -17047,6 +17047,33 @@ describe('chatStore history mapping', () => {
     expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.streamingFallback).toBeNull()
   })
 
+  it('merges a background memory receipt into cold history once and preserves subsequent saves to the same file', async () => {
+    const receipt = {
+      uuid: 'saved-1', writtenPaths: ['/fixture/memory/preferences.md'], verb: 'Improved',
+      timestamp: '2026-01-01T00:00:01.000Z',
+    }
+    const history = Promise.withResolvers<{ messages: MessageEntry[] }>()
+    vi.mocked(sessionsApi.getFullHistory).mockReturnValueOnce(history.promise)
+    useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession({ messages: [], chatState: 'idle' }) } })
+    const store = useChatStore.getState()
+    const announce = (uuid: string) => store.handleServerMessage(TEST_SESSION_ID, {
+      type: 'system_notification', subtype: 'memory_saved', data: { ...receipt, uuid },
+    })
+    const loaded = store.loadHistory(TEST_SESSION_ID)
+    announce(receipt.uuid)
+    expect(useChatStore.getState().sessions[TEST_SESSION_ID]!.messages[0]?.timestamp).toBe(Date.parse(receipt.timestamp))
+    history.resolve({ messages: [
+      { id: 'ask', type: 'user', content: 'remember this', timestamp: '2026-01-01T00:00:00Z' },
+      { id: receipt.uuid, type: 'system', content: { ...receipt, subtype: 'memory_saved' }, timestamp: '2026-01-01T00:00:01Z' },
+    ] })
+    await loaded
+    announce(receipt.uuid)
+    announce('saved-2')
+    const messages = useChatStore.getState().sessions[TEST_SESSION_ID]!.messages
+    expect(messages.map(message => message.id)).toEqual(['ask', 'saved-1', 'saved-2'])
+    expect(messages.filter(message => message.type === 'memory_event')).toHaveLength(2)
+  })
+
   it('renders memory saved notifications as chat memory events', () => {
     useChatStore.setState({
       sessions: {

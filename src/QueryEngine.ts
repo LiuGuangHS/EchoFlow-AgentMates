@@ -219,6 +219,8 @@ export type QueryEngineConfig = {
   replayUserMessages?: boolean
   /** Handler for URL elicitations triggered by MCP tool -32042 errors. */
   handleElicitation?: ToolUseContext['handleElicitation']
+  /** Bind after the turn's user message has established the transcript file. */
+  createSystemMessageHandler?: () => ToolUseContext['appendSystemMessage']
   includePartialMessages?: boolean
   setSDKStatus?: (status: SDKStatus, detail?: SDKStatusDetail) => void
   abortController?: AbortController
@@ -807,6 +809,7 @@ export class QueryEngine {
       setMessages: () => {},
       onChangeAPIKey: () => {},
       handleElicitation: this.config.handleElicitation,
+      appendSystemMessage: this.config.createSystemMessageHandler?.(),
       options: {
         commands,
         debug: false,
@@ -1572,6 +1575,7 @@ export async function* ask({
   replayUserMessages = false,
   includePartialMessages = false,
   handleElicitation,
+  createSystemMessageHandler,
   agents = [],
   setSDKStatus,
   orphanedPermission,
@@ -1603,6 +1607,7 @@ export async function* ask({
   replayUserMessages?: boolean
   includePartialMessages?: boolean
   handleElicitation?: ToolUseContext['handleElicitation']
+  createSystemMessageHandler?: QueryEngineConfig['createSystemMessageHandler']
   agents?: AgentDefinition[]
   setSDKStatus?: (status: SDKStatus, detail?: SDKStatusDetail) => void
   orphanedPermission?: OrphanedPermission
@@ -1632,6 +1637,7 @@ export async function* ask({
     jsonSchema,
     verbose,
     handleElicitation,
+    createSystemMessageHandler,
     replayUserMessages,
     includePartialMessages,
     setSDKStatus,
