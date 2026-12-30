@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from 'vitest'
-import { spawn } from 'node:child_process'
+import { spawn, type ChildProcess } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -16,6 +16,7 @@ afterEach(async () => {
 
 function launch(previous?: string) {
   const root = previous ?? mkdtempSync(join(tmpdir(), 'native-worker-'))
+  if (!previous) cleanup.push(async () => rmSync(root, { recursive: true, force: true }))
   const home = join(root, 'dsh')
   const cwd = join(root, 'workspace')
   mkdirSync(home, { recursive: true })
@@ -34,17 +35,35 @@ function launch(previous?: string) {
       DSH_HOME: home, DSH_AGENTS_HOME: join(root, 'agents'), DSH_TELEMETRY_DISABLED: '1',
     },
   })
+  return { ...observeWorker(child), root, home }
+}
+
+function observeWorker(child: ChildProcess) {
   const messages: any[] = []
   let diagnostics = ''
-  child.stdout.on('data', data => { diagnostics += data })
-  child.stderr.on('data', data => { diagnostics += data })
-  child.on('message', frame => messages.push(frame))
-  const exit = new Promise<number | null>(resolve => child.once('close', resolve))
+  let closed = false
+  let failure: Error | undefined
+  const collect = (data: Buffer) => { diagnostics += data }
+  const record = (frame: unknown) => { messages.push(frame) }
+  const onError = (error: Error) => { failure = error }
+  const { stdout, stderr } = child
+  child.on('error', onError)
+  const exit = new Promise<number | null>(resolve => child.once('close', code => {
+    closed = true
+    child.off('error', onError)
+    child.off('message', record)
+    stdout?.off('data', collect)
+    stderr?.off('data', collect)
+    resolve(code)
+  }))
   cleanup.push(async () => {
-    if (child.exitCode === null) child.kill('SIGKILL')
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
     await exit
-    if (!previous) rmSync(root, { recursive: true, force: true })
   })
+  if (!stdout || !stderr) throw new Error('Expected both native worker diagnostic pipes')
+  stdout.on('data', collect)
+  stderr.on('data', collect)
+  child.on('message', record)
   async function wait(kind: string, id: number) {
     return await new Promise<any>((resolve, reject) => {
       const timeout = setTimeout(() => finish(new Error('missing ' + kind)), 10_000)
@@ -59,8 +78,8 @@ function launch(previous?: string) {
         if (found) {
           finish()
           resolve(found)
-        } else if (child.exitCode !== null || messages.some(frame => frame.kind === 'fatal')) {
-          finish(new Error(JSON.stringify(messages) + diagnostics))
+        } else if (closed || messages.some(frame => frame.kind === 'fatal')) {
+          finish(failure ?? new Error(JSON.stringify(messages) + diagnostics))
         }
       }
       child.on('message', check)
@@ -68,8 +87,27 @@ function launch(previous?: string) {
       check()
     })
   }
-  return { child, root, home, messages, exit, wait, logs: () => diagnostics }
+  return { child, messages, exit, wait, logs: () => diagnostics }
 }
+
+test.each(['stdout', 'stderr'])('rejects a worker without its %s diagnostic pipe', missing => {
+  const child = spawn(process.execPath, ['-e', ''], {
+    stdio: ['ignore', missing === 'stdout' ? 'ignore' : 'pipe', missing === 'stderr' ? 'ignore' : 'pipe'],
+  })
+  expect(() => observeWorker(child)).toThrow('Expected both native worker diagnostic pipes')
+})
+
+test('a worker closing before ready releases the pending wait and listeners', async () => {
+  const child = spawn(process.execPath, ['-e', 'process.stderr.write("closed early")'])
+  const { wait, exit } = observeWorker(child)
+  await expect(wait('ready', 0)).rejects.toThrow('closed early')
+  expect(await exit).toBe(0)
+  expect(child.listenerCount('error')).toBe(0)
+  expect(child.listenerCount('message')).toBe(0)
+  expect(child.listenerCount('close')).toBe(0)
+  expect(child.stdout.listenerCount('data')).toBe(0)
+  expect(child.stderr.listenerCount('data')).toBe(0)
+})
 
 const apiKey = 'offline-native-token'
 const open = {
