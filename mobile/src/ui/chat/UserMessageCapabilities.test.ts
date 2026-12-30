@@ -59,6 +59,18 @@ test('sent capabilities precede the user text with the same colored badges after
     assert.ok(plain.some(node => node.type === 'Text' && node.props.children === '手写 @review 和 /folder/file 都是原文'))
     const assistant = flatten(Message({ item: { id: 'answer', type: 'assistant', text: references[0].modelText } }))
     assert.equal(assistant.some(node => node.props.testID === 'user-message-capabilities'), false, 'quoted instructions in an assistant response must stay response text')
+    const command = '<command-name>/agent</command-name><command-args>debugger 检查代码 @prior\\n\\n' +
+      '<session_references>\\nRead the referenced history.\\n[{"sessionId":"prior"}]\\n</session_references></command-args>'
+    const [saved] = normalizeHistory([{ id: 'command', type: 'user', timestamp: '', content: [
+      { type: 'text', text: command },
+      { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AA==' } },
+    ] }])
+    const nodes = flatten(Message({ item: saved }))
+    assert.deepEqual(nodes.filter(node => node.props.testID === 'user-message-capability')
+      .map(node => node.props.accessibilityLabel), ['/agent'])
+    assert.ok(nodes.some(node => node.type === 'Text' && node.props.children === 'debugger 检查代码 @prior'))
+    assert.ok(nodes.some(node => node.type === 'Text' && [node.props.children].flat().join('') === '引用了 1 个会话'))
+    assert.ok(nodes.some(node => node.type === 'Image' && node.props.source.uri === 'data:image/png;base64,AA=='))
     const unclosed = flatten(Message({ item: { id: 'literal-tag', type: 'user', text: '没有闭合的 <agent-team-request> 原文' } }))
     assert.equal(unclosed.some(node => node.props.testID === 'user-message-capabilities'), false)
   `

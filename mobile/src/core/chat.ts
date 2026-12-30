@@ -11,11 +11,13 @@ import type {
 import {
   applyImageMetadata,
   attachmentOnlyPlaceholder,
+  draftSkill,
   parseImageMetadata,
   restoreFileReferences,
   restoreImageReplay,
   validateMessageSize,
 } from './chatComposer'
+import { readCommandHistory } from './commandHistory'
 import { reduceSubagents } from './subagentLive'
 import { isTeammateEnvelope, teammateMessages } from './teammateEnvelope'
 import { antigravityView, applyRuntimeFrame, runtimeApproval, runtimeFrame, type RuntimeView } from './chatRuntime'
@@ -368,11 +370,32 @@ export function normalizeHistory(
     const blocks = Array.isArray(entry.content)
       ? entry.content
       : [entry.content]
-    const envelope =
+    const entryFields = {
+      sourceMessageId: entry.id,
+      ...(entry.type === 'user' ? referenceFields(entry.sessionReferences) : {}),
+      timestamp: entry.timestamp,
+      model: entry.model,
+      parentToolUseId: entry.parentToolUseId,
+    }
+    const userText: string[] | undefined =
       entry.type === 'user' &&
       blocks.every((block) => string(block) || (record(block)?.type === 'text' && string(record(block)?.text)))
-        ? teammateMessages(blocks.map((block) => (string(block) ? block : record(block)!.text)).join('\n'))
-        : null
+        ? blocks.map((block) => string(block) ? block : block.text)
+        : undefined
+    const editableText = userText?.join('\n')
+    const commandHistory = userText && readCommandHistory(userText)
+    if (commandHistory) {
+      items.push({
+        ...entryFields,
+        id: `${entry.id}:0`,
+        type: 'user',
+        commandHistory,
+        text: commandHistory.displayText,
+        editableText,
+      })
+      continue
+    }
+    const envelope = editableText && !draftSkill(editableText) && teammateMessages(editableText)
     if (envelope) {
       if (options.teammates === 'show')
         envelope.forEach((message, index) =>
@@ -430,15 +453,13 @@ export function normalizeHistory(
           else text.push(value)
         }
       }
-      const restored = restoreFileReferences(text.join('\n'))
+      const command = readCommandHistory(text)
+      const restored = restoreFileReferences(command?.displayText ?? text.join('\n'))
       items.push({
+        ...entryFields,
         id: `${entry.id}:0`,
-        sourceMessageId: entry.id,
-        timestamp: entry.timestamp,
-        model: entry.model,
-        parentToolUseId: entry.parentToolUseId,
         type: 'user',
-        ...referenceFields(entry.sessionReferences),
+        ...(command && { commandHistory: command }),
         text: attachmentOnlyPlaceholder(restored.text.trim())
           ? ''
           : restored.text,
@@ -449,17 +470,6 @@ export function normalizeHistory(
       })
       continue
     }
-    const editableText =
-      entry.type === 'user' &&
-      blocks.every(
-        (block) =>
-          string(block) ||
-          (record(block)?.type === 'text' && string(record(block)?.text))
-      )
-        ? blocks
-            .map((block) => (string(block) ? block : record(block)!.text))
-            .join('\n')
-        : undefined
     const role =
       entry.type === 'assistant' || entry.type === 'tool_use'
         ? 'assistant'
@@ -469,13 +479,9 @@ export function normalizeHistory(
     blocks.forEach((content, index) => {
       const id = `${entry.id}:${index}`
       const base = {
+        ...entryFields,
         id,
-        sourceMessageId: entry.id,
-        ...(entry.type === 'user' ? referenceFields(entry.sessionReferences) : {}),
         ...(editableText !== undefined ? { editableText } : {}),
-        timestamp: entry.timestamp,
-        model: entry.model,
-        parentToolUseId: entry.parentToolUseId,
       }
       const pushText = (text: string) => {
         if (role === 'user' && attachmentOnlyPlaceholder(text) &&
@@ -1153,7 +1159,7 @@ function reduceChat(state: ChatState, event: ServerEvent): ChatState {
       if (event.guideId && state.items.some(item => item.type === 'user' && !item.awaitingReplay &&
           (item.guideId === event.guideId || (!!event.messageUuid && item.sourceMessageId === event.messageUuid)))) return state
       // 成员发给队长的消息开启了队长的新一轮，但不是用户发言（和桌面端一致）。
-      if (isTeammateEnvelope(event.content))
+      if (isTeammateEnvelope(event.content) && !draftSkill(event.content))
         return {
           ...clearActive(state),
           turnActive: true,

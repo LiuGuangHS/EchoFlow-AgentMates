@@ -2295,6 +2295,57 @@ function editFixture(teamRequest = false, teamsEnabled = true, previewToken?: st
 
 const editScenario = editFixture()
 
+test.each(['agent', 'audit'])('native /%s edit checks raw history and resends only explicit references once', name => {
+  const body = name === 'agent' ? 'debugger 检查代码 @prior' : '检查代码 @prior <agent-team-request>示例</agent-team-request>'
+  const prompt = `/${name} ${body}`
+  const envelope = '\n\n<session_references>\nRead the referenced history.\n[{"sessionId":"prior"}]\n</session_references>'
+  const xml = ` <command-name>/${name}</command-name>\n<command-message>${name}</command-message>\n<command-args>${body}${envelope}</command-args> `
+  const selected = name === 'audit' ? { sessionReferences: [{ sessionId: 'selected' }] } : {}
+  runChat(`
+    const raw = ${JSON.stringify(xml)}
+    const prompt = ${JSON.stringify(prompt)}
+    const selected = ${JSON.stringify(selected)}
+    const target = { targetUserMessageId: 'turn' }
+    const writes = []
+    client = {
+      host,
+      async get() { return { id: route.id, title: 'Fixture' } },
+      async post(path, body) {
+        writes.push({ path, body })
+        return { target, mode: 'conversation', conversation: { messagesRemoved: 1 }, previewToken: 'preview' }
+      },
+    }
+    accepted = true
+    items = chat.normalizeHistory([{ id: 'turn', type: 'user', timestamp: '', content: raw, ...selected }])
+    await flushEffects()
+    channel.state = { ...channel.state, items }
+    const list = view('FlatList')
+    list.renderItem({ item: list.data[0] }).props.onLongPress(items[0], {})
+    view('MessageMenu').onAction('edit')
+    await Bun.sleep(0)
+    const editor = () => view('EditResendSheet')
+    assert.equal(editor().value, prompt)
+    assert.deepEqual(sends, [])
+    editor().onChange(prompt + ' 修改')
+    const submit = editor().onConfirm
+    submit()
+    submit()
+    await Bun.sleep(0)
+    const path = '/api/sessions/computer-lifecycle/rewind'
+    const expected = { ...target, expectedContent: raw, mode: 'conversation' }
+    assert.deepEqual(writes, [
+      { path, body: { ...expected, dryRun: true } },
+      { path, body: { ...expected, previewToken: 'preview' } },
+    ])
+    assert.deepEqual(sends, [])
+    items = []
+    await flushEffects()
+    await flushEffects()
+    await flushEffects()
+    assert.deepEqual(sends, [{ type: 'user_message', content: prompt + ' 修改', ...selected }])
+  `, 'android')
+})
+
 test('an edit confirms the exact preview once and preserves drafts on a history conflict', () => {
   runChat(editFixture(true, true, 'history-preview') + `
     execute = async () => { throw new ApiError('history changed', 409) }

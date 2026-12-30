@@ -35,7 +35,8 @@ export type SkillCommand = {
 }
 
 export function visibleMessageText(text: string) {
-  return stripAgentTeamRequest(text).content
+  // The team switch wraps the whole prompt. Tags after a command are its arguments.
+  return draftSkill(text) ? text : stripAgentTeamRequest(text).content
 }
 // Same generated formats as desktop/src/stores/chatStore.ts. These are only
 // consumed with a real history image or an optimistic image attachment.

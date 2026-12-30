@@ -2,6 +2,7 @@ import { ApiError, type ApiClient } from './client'
 import { ApprovalHandoff, approvalKey, selectToolApproval, type ApprovalSubmission } from './approvalHandoff'
 import { buildSocketOptions } from './connection'
 import { validateEncodedMessageSize } from './chatComposer'
+import { displayedSessionReferences } from './commandHistory'
 import { resumeAction } from './resume'
 import { runtimeAllows, runtimeTarget } from './chatRuntime'
 import {
@@ -1323,7 +1324,9 @@ export class SessionTransport {
       })
     )
       return
-    const ids = new Set(suffix.map((item) => item.id))
+    const ids = new Set(suffix.map((item, index) =>
+      historySuppliesCommandImage(item, live[index]) ? live[index].id : item.id
+    ))
     if (this.state.items.some((item) => ids.has(item.id)))
       this.#publish({
         ...this.state,
@@ -1822,12 +1825,20 @@ function equivalent(a: ChatItem, b: ChatItem) {
     matchesInputReplay(b, a.sourceMessageId) &&
     (!a.sourceMessageId || !b.sourceMessageId || a.sourceMessageId === b.sourceMessageId) &&
     a.text === b.text &&
-    sameReferences(a.sessionReferences, b.sessionReferences) &&
+    sameReferences(displayedSessionReferences(a), displayedSessionReferences(b)) &&
     (a.type !== 'tool' || a.toolUseId === b.toolUseId) &&
     ((!a.attachments?.length && !b.attachments?.length) || sameMaterials(a, b))
   )
 }
+// An identified replay from another device carries only command text and references.
+// Keep the history bubble when it is the only copy of the image.
+function historySuppliesCommandImage(saved: ChatItem, live: ChatItem) {
+  return !!saved.commandHistory && !!saved.attachments?.length && !live.attachments?.length &&
+    live.delivery === 'confirmed' && !live.pending && !live.awaitingReplay && !!live.sourceMessageId &&
+    saved.sourceMessageId === live.sourceMessageId
+}
 function sameMaterials(a: ChatItem, b: ChatItem) {
+  if (historySuppliesCommandImage(a, b)) return true
   return (
     !!a.attachments?.length &&
     a.attachments.length === b.attachments?.length &&
@@ -1855,7 +1866,7 @@ function compatiblePrefix(saved: ChatItem, live: ChatItem) {
     saved.type !== live.type ||
     !matchesInputReplay(live, saved.sourceMessageId) ||
     (saved.sourceMessageId && live.sourceMessageId && saved.sourceMessageId !== live.sourceMessageId) ||
-    !sameReferences(saved.sessionReferences, live.sessionReferences) ||
+    !sameReferences(displayedSessionReferences(saved), displayedSessionReferences(live)) ||
     (saved.type === 'tool' && saved.toolUseId !== live.toolUseId)
   )
     return false

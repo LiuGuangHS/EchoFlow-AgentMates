@@ -122,9 +122,11 @@ export type ComputerUsePermissionRequest = Extract<
 export type ChatItem = {
   id: string
   sessionReferences?: { sessionId: string }[]
+  /** 命令参数里的引用只用于气泡和回放对账。编辑重发只认上面的结构化引用。 */
+  commandHistory?: { displayText: string; sessionReferences: { sessionId: string }[] }
   /** Durable transcript record id; live stream ids must never be used for branch/rewind. */
   sourceMessageId?: string
-  /** Complete text-only user record, safe to use for rewind/edit; absent for mixed material. */
+  /** Exact text-only record for rewind verification, including command XML. Absent for mixed material. */
   editableText?: string
   attachments?: import('../../../src/server/ws/events').AttachmentRef[]
   type: 'user' | 'assistant' | 'thinking' | 'tool' | 'system' | 'error'

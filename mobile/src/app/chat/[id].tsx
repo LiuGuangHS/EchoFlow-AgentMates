@@ -1450,10 +1450,12 @@ function ChatSession({
     const expectedContent = item.editableText
     const channel = transport.current
     if (!client || !channel || !targetUserMessageId || !expectedContent?.trim() || busy || working || menuBusy) return
-    const original = stripAgentTeamRequest(expectedContent)
+    const input = item.commandHistory?.displayText ?? expectedContent
+    const original = visibleMessageText(input)
+    const team = original !== input
     setMenuBusy('edit')
     try {
-      if (agy || channel.state.antigravity || (original.requested && lean)) {
+      if (agy || channel.state.antigravity || (team && lean)) {
         throw new Error('当前运行环境不支持回退这条消息。')
       }
       const preview = await client.post<RewindPreview>(
@@ -1467,11 +1469,11 @@ function ChatSession({
       if (mounted.current && channel === transport.current) {
         const edit = {
           ...preview, expectedContent, client, runtime, epoch: workbenchEpoch,
-          team: original.requested, sessionReferences: item.sessionReferences,
+          team, sessionReferences: item.sessionReferences,
         }
         activeEdit.current = edit
         setRewindPreview(edit)
-        setEditText(original.content)
+        setEditText(original)
         openPanel('edit')
       }
     } catch (e) {

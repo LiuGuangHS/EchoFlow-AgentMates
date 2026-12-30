@@ -5,6 +5,7 @@ import { Text } from './Text'
 import { type } from './palette'
 import type { ChatItem } from '../core/types'
 import { visibleMessageText } from '../core/chatComposer'
+import { displayedSessionReferences } from '../core/commandHistory'
 import { userMessageDisplay, type UserMessageCapability } from '../core/userMessageDisplay'
 import { Callout, CodeBlock, Icon, InlineCode, useColors } from './kit'
 import {
@@ -384,6 +385,7 @@ export const Message = memo(function Message({
     )
   const text = visibleMessageText(item.text)
   const team = text !== item.text
+  const references = displayedSessionReferences(item)
   const longPress = () => {
     const node = bubble.current
     if (!node || !onLongPress) return
@@ -404,9 +406,9 @@ export const Message = memo(function Message({
             <UserBubble item={item} text={text} team={team} selectable={inlineSelectable} />
           </View>
         </Pressable>
-        {item.sessionReferences?.length ? (
+        {references?.length ? (
           <Text style={{ fontSize: 13, color: colors.ink3 }} selectable>
-            引用了 {item.sessionReferences.length} 个会话
+            引用了 {references.length} 个会话
           </Text>
         ) : null}
         {browserActions}

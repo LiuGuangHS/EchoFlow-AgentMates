@@ -1274,6 +1274,47 @@ describe('session synchronization', () => {
     h.transport.dispose()
   })
 
+  test('a buffered command replay keeps the matching history image and reference without another send', async () => {
+    const pending = deferred<HistoryPage>()
+    const xml = '<command-name>/audit</command-name><command-args>检查代码 @prior\n\n' +
+      '<session_references>\nRead the referenced history.\n[{"sessionId":"prior"}]\n</session_references></command-args>'
+    const saved = history([
+      entry('turn', 'user', [
+        { type: 'text', text: xml },
+        { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'aGk=' } },
+      ]),
+      entry('answer', 'assistant', 'Done'),
+    ], 'v2')
+    const h = harness(async () => pending.promise)
+    try {
+      await flush()
+      const socket = h.sockets[0]
+      socket.open()
+      socket.snapshots()
+      socket.receive({
+        type: 'user_message_replay', content: '/audit 检查代码 @prior',
+        sessionReferences: [{ sessionId: 'prior' }], messageUuid: 'turn',
+      })
+      socket.receive({ type: 'content_delta', text: 'Done' })
+      socket.receive({ type: 'message_complete', usage: { input_tokens: 1, output_tokens: 1 } })
+      pending.resolve(saved)
+      await flush()
+      for (const delay of [0, 100]) {
+        h.timers.advance(delay)
+        await flush()
+        expect(h.transport.state.items.map(item => item.text)).toEqual(['/audit 检查代码 @prior', 'Done'])
+        expect(h.transport.state.items[0]).toMatchObject({
+          sourceMessageId: 'turn', attachments: [{ type: 'image', data: 'aGk=' }],
+        })
+        expect(h.transport.state.items[0].editableText).toBeUndefined()
+      }
+      expect(h.transport.state.items[0].id).toBe('turn:0')
+      expect(socket.sent.filter(frame => frame.type === 'user_message')).toEqual([])
+    } finally {
+      h.transport.dispose()
+    }
+  })
+
   test('partial persisted answer overlaps only the matching user-bounded live turn', async () => {
     const pending = deferred<HistoryPage>()
     const h = harness(async () => pending.promise)
