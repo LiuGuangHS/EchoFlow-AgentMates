@@ -6,7 +6,10 @@ import { ControlRequestOutcomeUnknownError, conversationService } from './conver
 import { sessionService } from './sessionService.js'
 import { observeSessionTurns } from './sessionTurnEvents.js'
 import * as turnEvents from './sessionTurnEvents.js'
+import { configureSessionCollaborationHost, getSessionCollaborationService } from './sessionCollaborationHost.js'
 import { ApiError } from '../middleware/errorHandler.js'
+import { migrationMaintenance } from '../migrationMaintenance.js'
+import { getEchoFlowInternalDir } from '../../utils/echoFlowConfigRoot.js'
 import { sessionMessageUuid } from '../../utils/sessionMessageInbox.js'
 import { __resetWebSocketHandlerStateForTests, getSessionTurnState, getSessionChatActivityState, handleWebSocket, stopSessionTurn, stopScheduledTaskTurn, submitSessionTurn, submitScheduledTaskTurn, translateCliMessage } from '../ws/handler.js'
 
@@ -26,6 +29,8 @@ describe('background session turn admission', () => {
 
   it('refuses scheduled and peer deliveries to an external binding even with a stale CLI and provider selection', async () => {
     fixture()
+    const client = userSocket('external')
+    handleWebSocket.open(client)
     const { getCollaborationRuntime } = await import('../ws/handler.js')
     const cwd = tmpdir()
     spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue({
@@ -43,6 +48,8 @@ describe('background session turn admission', () => {
     expect(beforeSend).not.toHaveBeenCalled()
     expect(control).not.toHaveBeenCalled()
     expect(getSessionTurnState('external')).toBe('idle')
+    expect(client.sent.filter(frame => frame.type === 'status').map(frame => frame.state))
+      .toEqual(['thinking', 'idle', 'thinking', 'idle'])
   })
 
   it('admits scheduled work through the normal guard and sends independent trusted provenance', async () => {
@@ -480,6 +487,282 @@ describe('background session turn admission', () => {
     const sent: any[] = []
     return { data: { sessionId, connectedAt: Date.now(), channel: 'client' as const, sdkToken: null, serverHost: '127.0.0.1', serverPort: 1234 }, send: mock((value: string) => { sent.push(JSON.parse(value)); return 1 }), close: mock(() => {}), sent }
   }
+
+  // Drive both WebSocket channels in memory, including requestControl's final
+  // admission check, SDK write and the independent session output observer.
+  function deliveryClient() {
+    spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue(null)
+    spyOn(sessionService, 'getCustomTitle').mockResolvedValue('Delivery fixture')
+    spyOn(sessionService, 'shouldPersistSession').mockReturnValue(false)
+    const sessionId = crypto.randomUUID()
+    const exit = Promise.withResolvers<number>()
+    type Session = NonNullable<ReturnType<typeof conversationService['sessions']['get']>>
+    type Fixture = Pick<Session, 'sdkSocket' | 'sdkToken' | 'pendingControlRequests' | 'pendingPermissionRequests' |
+      'outputCallbacks' | 'outputDrain' | 'sdkMessages' | 'pendingOutbound'> & {
+      proc: Pick<Session['proc'], 'exitCode' | 'exited'>
+      cliRuntime: Pick<Session['cliRuntime'], 'cliRuntimeId'>
+    }
+    const sessions: Map<string, Fixture> = conversationService['sessions']
+    const session: Fixture = {
+      proc: { exitCode: null, exited: exit.promise }, cliRuntime: { cliRuntimeId: 'bundled' },
+      sdkToken: 'fixture', sdkSocket: null, pendingControlRequests: new Map(), pendingPermissionRequests: new Map(),
+      outputCallbacks: [], outputDrain: Promise.resolve(), sdkMessages: [], pendingOutbound: [],
+    }
+    const client = userSocket(sessionId)
+    const messageId = 'delivery'
+    const sdk = {
+      data: { ...client.data, channel: 'sdk' as const, sdkToken: session.sdkToken },
+      send: mock((line: string): number => {
+        const frame = JSON.parse(line)
+        if (frame.request?.message_id) queueMicrotask(() => emit({
+          type: 'control_response', response: {
+            request_id: frame.request_id, subtype: 'success',
+            response: { status: 'queued', message_id: frame.request.message_id },
+          },
+        }))
+        return -1
+      }),
+      close: mock(() => {}),
+    }
+    function emit(frame: object) {
+      handleWebSocket.message(sdk, JSON.stringify(frame))
+    }
+    sessions.set(sessionId, session)
+    handleWebSocket.open(sdk)
+    handleWebSocket.open(client)
+    return {
+      sessionId, session, client, messageId, emit, write: sdk.send,
+      input: (frame: object) => handleWebSocket.message(client, JSON.stringify(frame)),
+      statuses: () => client.sent.filter(frame => frame.type === 'status').map(frame => frame.state),
+      consume: () => emit({
+        type: 'system', subtype: 'session_message_receipt', status: 'consumed',
+        message_id: messageId, source_uuid: sessionMessageUuid(messageId),
+      }),
+      submit(source: 'scheduled' | 'peer', beforeSend?: () => Promise<boolean>, canSend?: () => boolean) {
+        const { serverHost, serverPort } = client.data
+        const options = { serverHost, serverPort, messageId, beforeSend, canSend }
+        if (source === 'peer') return submitSessionTurn(sessionId, 'Check', { ...options, sourceSessionId: 'root' })
+        return submitScheduledTaskTurn(sessionId, 'Check', {
+          ...options, scheduledTask: { taskId: 'task', runId: 'run', scheduledFor: '2026-10-26T01:00:00Z', taskName: 'Check' },
+        })
+      },
+      close() {
+        handleWebSocket.close(client, 1000, 'done')
+        handleWebSocket.close(sdk, 1000, 'done')
+        sessions.delete(sessionId)
+        exit.resolve(0)
+      },
+    }
+  }
+
+  const deliverySources = ['scheduled', 'peer'] as const
+  it.each(deliverySources)('preserves a %s reservation until the inbox write and refuses only the sender', async source => {
+    const f = deliveryClient()
+    const other = userSocket(f.sessionId)
+    handleWebSocket.open(other)
+    const ready = Promise.withResolvers<void>()
+    const resume = Promise.withResolvers<boolean>()
+    const pending = f.submit(source, () => { ready.resolve(); return resume.promise })
+    try {
+      await Promise.race([ready.promise, pending])
+      const prompt = { type: 'user_message', content: 'Human' }
+      f.input({ ...prompt, clientMessageId: 'draft-1' })
+      f.input({ ...prompt, replyAnchor: 'thread', clientMessageId: 'mixed' })
+      f.input({ ...prompt, clientMessageId: 'invalid id', inputAttemptId: 'approval-only' })
+      f.input(prompt)
+      resume.resolve(true)
+      expect(await pending).toEqual({ status: 'queued' })
+      await migrationMaintenance.drain()
+      expect(f.write).toHaveBeenCalledTimes(1)
+      expect(JSON.parse(f.write.mock.calls[0]![0]).request.message_id).toBe(f.messageId)
+      const busy = { type: 'error', code: 'RUNTIME_BUSY', retryable: true, message: expect.any(String) }
+      expect(f.client.sent.filter(frame => frame.type === 'error')).toEqual([
+        { ...busy, clientMessageId: 'draft-1' }, { ...busy, replyAnchor: 'thread' }, busy, busy,
+      ])
+      expect(other.sent.some(frame => frame.type === 'error' || frame.clientMessageId || frame.replyAnchor)).toBe(false)
+      expect(f.statuses()).toEqual(['thinking'])
+      expect(getSessionTurnState(f.sessionId)).toBe('running')
+      f.input({ ...prompt, clientMessageId: 'retry' })
+      await migrationMaintenance.drain()
+      expect(f.write).toHaveBeenCalledTimes(2)
+      expect(JSON.parse(f.write.mock.calls[1]![0]).type).toBe('user')
+    } finally {
+      resume.resolve(false)
+      await pending.catch(() => {})
+      await migrationMaintenance.drain()
+      handleWebSocket.close(other, 1000, 'done')
+      f.close()
+    }
+  })
+
+  it.each([
+    ['scheduled', 'send=0'], ['peer', 'send=0'],
+    ['scheduled', 'revoked'], ['peer', 'revoked'],
+  ] as const)('settles a refused %s delivery (%s) and removes only its own listeners', async (source, reason) => {
+    const f = deliveryClient()
+    f.write.mockReturnValue(0)
+    let allowed = true
+    try {
+      const pending = f.submit(source, async () => {
+        if (reason === 'revoked') allowed = false
+        return true
+      }, () => allowed)
+      await expect(pending).rejects.toThrow(reason === 'revoked' ? 'not running' : 'not accepted')
+      expect(f.write).toHaveBeenCalledTimes(reason === 'revoked' ? 0 : 1)
+      expect(getSessionTurnState(f.sessionId)).toBe('idle')
+      expect(f.session.pendingControlRequests.size).toBe(0)
+      // The session observer and connected client stay subscribed.
+      expect(f.session.outputCallbacks).toHaveLength(2)
+      expect(f.statuses()).toEqual(['thinking', 'idle'])
+    } finally { f.close() }
+  })
+
+  it.each(deliverySources)('receives a %s result once after explicit same-ID retry of a refused write', async source => {
+    const f = deliveryClient()
+    f.write.mockReturnValueOnce(0)
+    try {
+      await expect(f.submit(source)).rejects.toThrow('not accepted')
+      expect(await f.submit(source)).toEqual({ status: 'queued' })
+      expect(f.statuses()).toEqual(['thinking', 'idle', 'thinking'])
+      expect(f.write.mock.calls.map(([line]) => JSON.parse(line).request.message_id)).toEqual([f.messageId, f.messageId])
+      expect(getSessionTurnState(f.sessionId)).toBe('running')
+      f.consume()
+      f.emit({ type: 'result', is_error: false, result: 'Done' })
+      expect(getSessionTurnState(f.sessionId)).toBe('idle')
+      expect(f.session.outputCallbacks).toHaveLength(2)
+      expect(f.client.sent.filter(frame => frame.type === 'message_complete')).toHaveLength(1)
+    } finally { f.close() }
+  })
+
+  it.each(deliverySources)('keeps an unknown %s delivery open for its late receipt', async source => {
+    const f = deliveryClient()
+    f.write.mockImplementationOnce(() => { throw new Error('connection lost after write') })
+    const consumed: string[] = []
+    const unobserve = observeSessionTurns(event => {
+      if (event.sessionId === f.sessionId && event.type === 'output' && event.message.subtype === 'session_message_receipt') {
+        consumed.push(event.message.message_id)
+      }
+    })
+    try {
+      await expect(f.submit(source)).rejects.toBeInstanceOf(ControlRequestOutcomeUnknownError)
+      expect(f.statuses()).toEqual(['thinking'])
+      f.consume()
+      await Promise.resolve()
+      expect(consumed).toEqual([f.messageId])
+      expect(f.write).toHaveBeenCalledTimes(1)
+      if (source === 'scheduled') expect(getSessionTurnState(f.sessionId)).toBe('running')
+    } finally {
+      unobserve()
+      f.close()
+    }
+  })
+
+  it.each(deliverySources)('keeps the replacement running when Stop revokes a pending %s write', async source => {
+    const f = deliveryClient()
+    const ready = Promise.withResolvers<void>()
+    const resume = Promise.withResolvers<boolean>()
+    const pending = f.submit(source, () => { ready.resolve(); return resume.promise })
+    try {
+      await Promise.race([ready.promise, pending])
+      f.input({ type: 'stop_generation' })
+      expect(f.statuses()).toEqual(['thinking', 'idle'])
+      f.input({ type: 'user_message', content: 'Replacement', clientMessageId: 'manual' })
+      await migrationMaintenance.drain()
+      resume.resolve(true)
+      await expect(pending).rejects.toThrow('not running')
+      expect(f.statuses()).toEqual(['thinking', 'idle', 'thinking'])
+      expect(getSessionTurnState(f.sessionId)).toBe('running')
+      expect(f.write.mock.calls.filter(([line]) => JSON.parse(line).type === 'user')).toHaveLength(1)
+    } finally {
+      resume.resolve(false)
+      await pending.catch(() => {})
+      f.close()
+    }
+  })
+
+  it.each(['Stop', 'replacement'])('keeps %s authoritative when a dispatched task is explicitly refused late', async action => {
+    const f = deliveryClient()
+    const written = Promise.withResolvers<string>()
+    f.write.mockImplementationOnce(line => { written.resolve(JSON.parse(line).request_id); return 1 })
+    try {
+      const pending = f.submit('scheduled')
+      const requestId = await Promise.race([written.promise, pending])
+      if (action === 'Stop') f.input({ type: 'stop_generation' })
+      else f.input({ type: 'user_message', content: 'Replacement', clientMessageId: 'manual' })
+      await migrationMaintenance.drain()
+      f.emit({ type: 'control_response', response: { request_id: requestId, subtype: 'error', error: 'Inbox full' } })
+      await expect(pending).rejects.toThrow('Inbox full')
+      expect(f.statuses()).toEqual(['thinking', action === 'Stop' ? 'idle' : 'thinking'])
+      const state = action === 'Stop' ? 'idle' : 'running'
+      expect(getSessionTurnState(f.sessionId)).toBe(state)
+      expect(getSessionChatActivityState(f.sessionId)).toBe(state)
+    } finally { f.close() }
+  })
+
+  it.each(['forward', 'reverse'])('keeps the worker slot across an earlier root result in %s callback order', async order => {
+    const directory = await mkdtemp(join(tmpdir(), 'turn-owner-'))
+    const previous = process.env.CLAUDE_CONFIG_DIR
+    process.env.CLAUDE_CONFIG_DIR = directory
+    const f = deliveryClient()
+    const results: string[] = []
+    const unobserve = observeSessionTurns(event => {
+      if (event.sessionId === f.sessionId && event.type === 'output' && event.message.type === 'result') {
+        results.push(event.message.result)
+      }
+    })
+    let dispose: (() => void) | undefined
+    try {
+      // The stopped parent retains completion mail without starting another CLI.
+      const stateDir = join(getEchoFlowInternalDir(directory), 'session-collaboration')
+      await mkdir(stateDir, { recursive: true })
+      const workers = [f.sessionId, 'second', 'third', 'waiting']
+      await writeFile(join(stateDir, 'state.json'), JSON.stringify({
+        version: 1, revision: 1, messages: [], members: {
+          root: { sessionId: 'root', rootSessionId: 'root', parentSessionId: null, state: 'stopped', stopped: true },
+          ...Object.fromEntries(workers.map(sessionId => [sessionId, {
+            sessionId, rootSessionId: 'root', parentSessionId: 'root', state: 'idle', stopped: false,
+          }])),
+        },
+      }))
+      dispose = configureSessionCollaborationHost('127.0.0.1', 0)
+      const service = await getSessionCollaborationService()
+      await service.onSessionState('second', 'running')
+      await service.onSessionState('third', 'running')
+      f.write.mockImplementationOnce(() => {
+        if (order === 'reverse') f.session.outputCallbacks.reverse()
+        f.emit({ type: 'system', subtype: 'input_turn_start', message_uuids: ['earlier'] })
+        return 1
+      })
+      f.input({ type: 'user_message', content: 'Human', clientMessageId: 'current' })
+      await migrationMaintenance.drain()
+      const uuid = JSON.parse(f.write.mock.calls[0]![0]).uuid
+      expect(uuid).toBeString()
+      // The registered capacity probe waits for the host's event queue.
+      expect(await turnEvents.hasSessionWorkerCapacity('waiting')).toBe(false)
+      f.emit({ type: 'result', is_error: false, result: 'earlier', uuid: 'old-result' })
+      await Promise.resolve()
+      expect(getSessionTurnState(f.sessionId)).toBe('running')
+      expect(await turnEvents.hasSessionWorkerCapacity('waiting')).toBe(false)
+      expect(results).toEqual([])
+      // The CLI can deliver multiple boundaries before observer microtasks run.
+      f.emit({ type: 'system', subtype: 'input_turn_start', message_uuids: ['also-earlier'] })
+      f.emit({ type: 'result', is_error: true, result: 'also earlier', uuid: 'old-error' })
+      f.emit({ type: 'system', subtype: 'input_turn_start', message_uuids: [uuid] })
+      f.emit({ type: 'result', is_error: false, result: 'current', uuid: 'current-result' })
+      await Promise.resolve()
+      expect(getSessionTurnState(f.sessionId)).toBe('idle')
+      expect(await turnEvents.hasSessionWorkerCapacity('waiting')).toBe(true)
+      expect(results).toEqual(['current'])
+      expect(await service.listCompletionStates()).toContainEqual(expect.objectContaining({ id: f.sessionId, state: 'completed' }))
+    } finally {
+      dispose?.()
+      unobserve()
+      f.close()
+      if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR
+      else process.env.CLAUDE_CONFIG_DIR = previous
+      await rm(directory, { recursive: true, force: true })
+    }
+  })
 
   it.each(['unreadable', 'missing', 'legacy'])('handles a cold %s session without changing its project authority', async source => {
     fixture()

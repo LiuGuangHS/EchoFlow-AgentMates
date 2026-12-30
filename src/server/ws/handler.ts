@@ -338,6 +338,7 @@ type ActiveUserTurnState = {
   steer?: (message: RuntimeInputMessage, historyText: string) => Promise<void>
   powerCompletionRecorded?: boolean
   admissionPending?: boolean
+  inboxDelivery?: boolean
   /** Set only by the host after a confirmed plan restart. */
   planExecution?: true
   nativeDispatch?: 'writing' | 'stopped' | 'started'
@@ -2085,6 +2086,18 @@ async function handleUserMessage(
     }
   }
 
+  const previous = activeUserTurns.get(sessionId)
+  const clientMessageId = delivery ? undefined : cliInputId(ws, message)
+  // An inbox reservation already owns its occurrence or assignment. A manual
+  // follow-up can take over once the host has committed the delivery.
+  if (!delivery && previous?.inboxDelivery && !previous.messageSent && !previous.cancelled) {
+    sendMessage(ws, {
+      type: 'error', code: 'RUNTIME_BUSY', retryable: true, clientMessageId, replyAnchor: message.replyAnchor,
+      message: 'A background message is starting. Retry once it has started.',
+    })
+    return
+  }
+
   // Keep a stopped-turn fence until the replacement replay proves that later
   // output belongs to this turn, while allowing validated input to start its
   // own activity lifecycle.
@@ -2097,8 +2110,7 @@ async function handleUserMessage(
   activeTurn.replacementAfterStop =
     sessionStopRequested.has(sessionId) || agentStopRequestedSessions.has(sessionId)
   activeTurn.admissionPending = !collaboration
-  const previous = activeUserTurns.get(sessionId)
-  const clientMessageId = delivery ? undefined : cliInputId(ws, message)
+  activeTurn.inboxDelivery = Boolean(delivery)
   if (clientMessageId) activeTurn.cliInput = { sender: ws, clientMessageId }
   activeUserTurns.set(sessionId, activeTurn)
   if (previous?.cliInput && !previous.messageSent && !previous.cancelled) {
@@ -2358,6 +2370,10 @@ async function handleUserMessage(
     const removeTitleOutputCallback = titleTurnNumber === null
       ? null
       : bindTitleSessionOutput(ws, sessionId, activeTurn, () => userMessageSent)
+    const discardTitle = () => {
+      removeTitleOutputCallback?.()
+      discardActiveTitleTurn(sessionId, titleTurnNumber)
+    }
 
     bindAllClientSessionOutputs(sessionId, {
       shouldForward: (cliMsg) => {
@@ -2401,13 +2417,19 @@ async function handleUserMessage(
             )
           } catch (error) {
             const dispatched = activeTurn.scheduledDelivery
-            if (error instanceof ControlRequestOutcomeUnknownError && dispatched?.consumed) {
+            const unknown = error instanceof ControlRequestOutcomeUnknownError
+            if (unknown && dispatched?.consumed) {
               // A live receipt is stronger evidence than a lost queue acknowledgment.
               activeTurn.collaborationAck = 'queued'
               return true
             }
-            if (!dispatched && delivery.scheduledTask) removeActiveTurnOutputCallback()
-            if (dispatched && !dispatched.started && !(error instanceof ControlRequestOutcomeUnknownError)) {
+            // Scheduled writes always bind their process first. A peer write
+            // can still produce a receipt after losing its acknowledgement.
+            if (!dispatched && (delivery.scheduledTask || (!unknown && !activeTurn.messageSent))) {
+              removeActiveTurnOutputCallback()
+              discardTitle()
+            }
+            if (dispatched && !dispatched.started && !unknown) {
               activeTurn.messageSent = false
               dispatched.finish()
             }
@@ -2451,8 +2473,7 @@ async function handleUserMessage(
       // that boundary; only an admission revoked before the socket write is safe
       // to detach immediately.
       if (!activeTurn.messageSent) removeActiveTurnOutputCallback()
-      removeTitleOutputCallback?.()
-      discardActiveTitleTurn(sessionId, titleTurnNumber)
+      discardTitle()
       if (!activeTurn.messageSent) {
         stopRuntimeStartedByCancelledAdmission(sessionId, activeTurn)
       }
@@ -2460,8 +2481,7 @@ async function handleUserMessage(
     }
     if (!sent) {
       removeActiveTurnOutputCallback()
-      removeTitleOutputCallback?.()
-      discardActiveTitleTurn(sessionId, titleTurnNumber)
+      discardTitle()
       if (sent === false && rejectChangedAdmission()) return
       releaseUserTurnWithoutResult(sessionId, activeTurn)
       sendMessage(ws, {
@@ -2492,6 +2512,18 @@ async function handleUserMessage(
   }
 }
 
+function failDeliveryTurn(sessionId: string, turn: ActiveUserTurnState, error: unknown): void {
+  // Releasing admission can yield to Stop or a replacement. Only the owner of
+  // the original thinking status can settle a definite refusal without a result.
+  if (turn.messageSent || activeUserTurns.get(sessionId) !== turn) return
+  releaseUserTurnWithoutResult(sessionId, turn)
+  if (turn.cancelled) return
+  failSessionChatActivity(sessionId)
+  if (!(error instanceof ControlRequestOutcomeUnknownError)) {
+    sendToSession(sessionId, { type: 'status', state: 'idle' })
+  }
+}
+
 export async function submitSessionTurn(
   sessionId: string,
   content: string,
@@ -2507,10 +2539,7 @@ export async function submitSessionTurn(
   try {
     await handleUserMessage(connection, { type: 'user_message', content }, turn, options)
   } catch (error) {
-    if (activeUserTurns.get(sessionId) === turn) {
-      releaseUserTurnWithoutResult(sessionId, turn)
-      failSessionChatActivity(sessionId)
-    }
+    failDeliveryTurn(sessionId, turn, error)
     throw error
   }
   if (!turn.messageSent) throw new Error(failure ?? 'Session turn was cancelled before delivery')
@@ -2567,10 +2596,7 @@ export async function submitScheduledTaskTurn(
   try {
     await handleUserMessage(connection, { type: 'user_message', content }, turn, options)
   } catch (error) {
-    if (!turn.messageSent && activeUserTurns.get(sessionId) === turn) {
-      releaseUserTurnWithoutResult(sessionId, turn)
-      failSessionChatActivity(sessionId)
-    }
+    failDeliveryTurn(sessionId, turn, error)
     throw error
   }
   if (!turn.messageSent || !turn.collaborationAck) throw new Error(failure ?? 'CLI did not acknowledge the scheduled task')
@@ -2749,6 +2775,12 @@ function bindSessionTurnObserver(sessionId: string): void {
       if (!taskLifecycle?.suppressForward) {
         persistThenForwardCliMessage(sessionId, message, () => {})
       }
+    }
+    // Check ownership while the result's batch is known. The next result can
+    // release the current worker before the observer microtask runs.
+    if (message?.type === 'result' && !message.parent_tool_use_id) {
+      const turn = activeUserTurns.get(sessionId)
+      if (turn && belongsToEarlierInput(sessionId, turn, message)) return
     }
     queueMicrotask(() => {
       if (sessionTurnObservers.get(sessionId) === callback) {
