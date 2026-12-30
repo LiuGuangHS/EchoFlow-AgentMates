@@ -2,6 +2,8 @@ import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, wr
 import { mkdtemp } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
+import { stripVTControlCharacters } from 'node:util'
 import treeKill from 'tree-kill'
 import { changedFiles, writeDiffPatch } from '../baseline/execute'
 import { applyUserStateGuard, createQualityGateSandbox } from '../sandbox'
@@ -242,27 +244,101 @@ async function runBrowserStep(
   }
 }
 
+function isTcpPort(port: number | undefined): port is number {
+  return typeof port === 'number' && Number.isInteger(port) && port > 0 && port <= 65535
+}
+
 export async function getDesktopSmokePorts() {
   // Keep the first socket bound until Vite has a distinct port.
   const listen = () => Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response() })
   const server = listen()
+  let vite: ReturnType<typeof listen> | undefined
+  let ports: { serverPort: number; vitePort: number }
+  let stopped: PromiseSettledResult<void>[]
   try {
-    const vite = listen()
-    const ports = { serverPort: server.port, vitePort: vite.port }
-    await vite.stop(true)
-    return ports
+    vite = listen()
+    const serverPort = server.port
+    const vitePort = vite.port
+    if (!isTcpPort(serverPort) || !isTcpPort(vitePort) || serverPort === vitePort) {
+      throw new Error('Desktop smoke requires two distinct loopback TCP ports')
+    }
+    ports = { serverPort, vitePort }
   } finally {
-    await server.stop(true)
+    stopped = await Promise.allSettled([vite, server].map(async socket => socket?.stop(true)))
   }
+  const failure = stopped.find(result => result.status === 'rejected')
+  if (failure) throw failure.reason
+  return ports
 }
 
-export async function pipeToFile(stream: ReadableStream<Uint8Array> | null, path: string) {
+export async function pipeToFile(
+  stream: ReadableStream<Uint8Array> | null,
+  path: string,
+  signal?: AbortSignal,
+  onData?: (chunk: Uint8Array) => void,
+) {
   if (!stream) return
-  const reader = stream.getReader()
-  while (true) {
-    const { done, value } = await reader.read()
-    if (done) break
-    appendFileSync(path, Buffer.from(value))
+  await stream.pipeTo(new WritableStream<Uint8Array>({
+    write(chunk) {
+      appendFileSync(path, chunk)
+      onData?.(chunk)
+    },
+  }), { signal })
+}
+
+type StartupProbe = {
+  child: Bun.ReadableSubprocess
+  label: string
+  listening: Promise<void>
+  url: string
+  timeoutMs: number
+}
+
+// The shared HTTP poller has no cancellation input. Both children must stay
+// alive through both probes, including while a request or retry is pending.
+async function waitForDesktopSmokeStartup(probes: StartupProbe[]) {
+  const startup = new AbortController()
+  const { signal } = startup
+  const cancelled = Promise.withResolvers<void>()
+  function abort(error: unknown) {
+    startup.abort(error)
+    cancelled.resolve()
+  }
+  for (const { child, label } of probes) {
+    void child.exited.then(code => {
+      abort(new Error(`Desktop smoke ${label} exited before readiness (code ${code})`))
+    }, abort)
+  }
+
+  for (const { url, timeoutMs, listening } of probes) {
+    const deadline = Date.now() + timeoutMs
+    let lastError = ''
+    const timeout = () => new Error(`Timed out waiting for ${url}${lastError ? ` (${lastError})` : ''}`)
+    const timer = setTimeout(() => abort(timeout()), timeoutMs)
+    try {
+      await Promise.race([listening, cancelled.promise])
+      while (true) {
+        signal.throwIfAborted()
+        if (Date.now() >= deadline) throw timeout()
+        try {
+          const response = await fetch(url, { signal })
+          await response.body?.cancel()
+          if (response.ok && Date.now() < deadline) break
+          lastError = `HTTP ${response.status}`
+        } catch (error) {
+          lastError = error instanceof Error ? error.message : String(error)
+        }
+        signal.throwIfAborted()
+        const remaining = deadline - Date.now()
+        if (remaining <= 0) throw timeout()
+        await delay(Math.min(500, remaining), undefined, { signal })
+      }
+      signal.throwIfAborted()
+    } catch (error) {
+      throw signal.reason ?? error
+    } finally {
+      clearTimeout(timer)
+    }
   }
 }
 
@@ -322,18 +398,32 @@ export async function runLoggedCommand(
   return { stdout: stdoutText, stderr: stderrText, exitCode }
 }
 
+async function waitUpTo<T>(work: Promise<T>, timeoutMs: number): Promise<T | null> {
+  const timeout = new AbortController()
+  try {
+    return await Promise.race([work, delay(timeoutMs, null, { signal: timeout.signal })])
+  } finally {
+    timeout.abort()
+  }
+}
+
 export async function stopDesktopSmokeProcess(
-  proc: { pid: number; kill: () => void; exited: Promise<number> },
+  proc: Pick<Bun.Subprocess, 'pid' | 'kill' | 'exited'> & Partial<Pick<Bun.Subprocess, 'exitCode' | 'signalCode'>>,
   label: string,
   logPath: string,
 ) {
-  try {
-    await killProcessTree(proc.pid, 'SIGTERM')
-  } catch (error) {
-    proc.kill()
-    appendFileSync(logPath, `\n[quality-gate] ${label} tree cleanup fell back to direct kill: ${error instanceof Error ? error.message : String(error)}\n`)
+  // Share the existing three-second exit budget between graceful and forced shutdown.
+  for (const signal of ['SIGTERM', 'SIGKILL'] as const) {
+    if (proc.exitCode != null || proc.signalCode != null) return
+    try {
+      await killProcessTree(proc.pid, signal)
+    } catch (error) {
+      proc.kill(signal)
+      appendFileSync(logPath, `\n[quality-gate] ${label} tree cleanup fell back to direct kill: ${error instanceof Error ? error.message : String(error)}\n`)
+    }
+    if (await waitUpTo(proc.exited, 1_500) !== null) return
   }
-  await Promise.race([proc.exited.catch(() => -1), Bun.sleep(3_000)])
+  throw new Error(`Desktop smoke ${label} did not exit after SIGKILL`)
 }
 
 export function removeDesktopSmokeTree(path: string) {
@@ -480,66 +570,107 @@ export async function executeDesktopSmoke(
   const serverLogPath = join(artifactDir, 'server.log')
   const viteLogPath = join(artifactDir, 'vite.log')
   const browserLogPath = join(artifactDir, 'browser.log')
-  const workRoot = await mkdtemp(join(tmpdir(), 'quality-gate-desktop-smoke-'))
-  const originalDir = join(workRoot, 'original')
-  const projectDir = join(workRoot, 'project')
-  const browserProfileDir = join(workRoot, 'browser-profile')
-  cpSync(join(rootDir, FIXTURE), originalDir, { recursive: true })
-  cpSync(join(rootDir, FIXTURE), projectDir, { recursive: true })
-
-  const { serverPort, vitePort } = await getDesktopSmokePorts()
-  const baseUrl = `http://127.0.0.1:${serverPort}`
-  const appUrl = desktopSmokeAppUrl(vitePort)
-  const sessionName = `quality-gate-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
-  const browserEnv = buildDesktopSmokeBrowserEnv(sessionName, browserProfileDir)
-  const browserStepContext = {
-    sessionName,
-    browserProfileDir,
-    artifactDir,
-    browserLogPath,
-    serverLogPath,
-    viteLogPath,
-    appUrl,
-    baseUrl,
-    serverPort,
-    vitePort,
-  }
-
-  // The smoke drives the real server through the real UI, including a global
-  // permission-mode switch to bypassPermissions. Without a sandbox that switch is
-  // written into the developer's real ~/.claude/settings.json and survives any
-  // interrupted run, so the server gets a throwaway config dir seeded with only the
-  // provider state the run needs.
-  const sandbox = createQualityGateSandbox({ label: 'desktop-smoke', seedProviders: true })
-  const server = Bun.spawn(['bun', 'run', 'src/server/index.ts', '--host', '127.0.0.1', '--port', String(serverPort)], {
-    cwd: rootDir,
-    stdout: 'pipe',
-    stderr: 'pipe',
-    env: { ...sandbox.env, SERVER_PORT: String(serverPort) },
-  })
-  void pipeToFile(server.stdout, serverLogPath)
-  void pipeToFile(server.stderr, serverLogPath)
-
   const viteExecutable = resolveDesktopViteExecutable(rootDir)
   if (!viteExecutable) {
     throw new Error('desktop Vite executable is missing; reinstall desktop dependencies')
   }
-  const vite = Bun.spawn([viteExecutable, '--host', '127.0.0.1', '--port', String(vitePort), '--strictPort'], {
-    cwd: join(rootDir, 'desktop'),
-    env: {
-      ...process.env,
-      VITE_DESKTOP_SERVER_URL: baseUrl,
-    },
-    stdout: 'pipe',
-    stderr: 'pipe',
-  })
-  void pipeToFile(vite.stdout, viteLogPath)
-  void pipeToFile(vite.stderr, viteLogPath)
-
+  const workRoot = await mkdtemp(join(tmpdir(), 'quality-gate-desktop-smoke-'))
+  const originalDir = join(workRoot, 'original')
+  const projectDir = join(workRoot, 'project')
+  const browserProfileDir = join(workRoot, 'browser-profile')
+  const sessionName = `quality-gate-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+  const browserEnv = buildDesktopSmokeBrowserEnv(sessionName, browserProfileDir)
+  let result: LaneResult = { id: resultId, title: resultTitle, status: 'passed', durationMs: 0, artifactDir }
+  let server: Bun.ReadableSubprocess | undefined
+  let vite: Bun.ReadableSubprocess | undefined
+  let sandbox: ReturnType<typeof createQualityGateSandbox> | undefined
+  let baseUrl = ''
   let previousPermissionMode: string | null = null
+  let browserStarted = false
+  const logDrain = new AbortController()
+  const pumps: Promise<void>[] = []
+
+  function recordFailure(error: unknown) {
+    result.status = 'failed'
+    result.error ??= error instanceof Error ? error.message : String(error)
+  }
+
+  async function cleanup(action: () => void | Promise<void>) {
+    try {
+      await action()
+    } catch (error) {
+      recordFailure(error)
+    }
+  }
+
+  // A process that wins the port after reservation can answer HTTP before
+  // our child reports EADDRINUSE. Require this launch's own bound address.
+  function captureLogs(proc: Bun.ReadableSubprocess, logPath: string, address: string) {
+    const listening = Promise.withResolvers<void>()
+    let tail: string | null = ''
+    function observe(chunk: Uint8Array) {
+      if (tail === null) return
+      const text = tail + Buffer.from(chunk).toString()
+      if (stripVTControlCharacters(text).replaceAll('\r', '').includes(address)) {
+        listening.resolve()
+        tail = null
+      } else {
+        tail = text.slice(-128)
+      }
+    }
+    pumps.push(pipeToFile(proc.stdout, logPath, logDrain.signal, observe).catch(recordFailure))
+    pumps.push(pipeToFile(proc.stderr, logPath, logDrain.signal).catch(recordFailure))
+    return listening.promise
+  }
+
   try {
-    await waitForHttp(`${baseUrl}/health`, 20_000)
-    await waitForHttp(appUrl, 30_000)
+    cpSync(join(rootDir, FIXTURE), originalDir, { recursive: true })
+    cpSync(join(rootDir, FIXTURE), projectDir, { recursive: true })
+
+    // The smoke drives the real server through the real UI, including a global
+    // permission-mode switch to bypassPermissions. Without a sandbox that switch is
+    // written into the developer's real ~/.claude/settings.json and survives any
+    // interrupted run, so the server gets a throwaway config dir seeded with only the
+    // provider state the run needs.
+    sandbox = createQualityGateSandbox({ label: 'desktop-smoke', seedProviders: true })
+    const { serverPort, vitePort } = await getDesktopSmokePorts()
+    baseUrl = `http://127.0.0.1:${serverPort}`
+    const appUrl = desktopSmokeAppUrl(vitePort)
+    const browserStepContext = {
+      sessionName,
+      browserProfileDir,
+      artifactDir,
+      browserLogPath,
+      serverLogPath,
+      viteLogPath,
+      appUrl,
+      baseUrl,
+      serverPort,
+      vitePort,
+    }
+
+    server = Bun.spawn(['bun', 'run', 'src/server/index.ts', '--host', '127.0.0.1', '--port', String(serverPort)], {
+      cwd: rootDir,
+      stdout: 'pipe',
+      stderr: 'pipe',
+      env: { ...sandbox.env, SERVER_PORT: String(serverPort) },
+    })
+    const serverListening = captureLogs(server, serverLogPath, `API server running at ${baseUrl}\n`)
+    vite = Bun.spawn([viteExecutable, '--host', '127.0.0.1', '--port', String(vitePort), '--strictPort'], {
+      cwd: join(rootDir, 'desktop'),
+      env: {
+        ...process.env,
+        VITE_DESKTOP_SERVER_URL: baseUrl,
+      },
+      stdout: 'pipe',
+      stderr: 'pipe',
+    })
+    const viteListening = captureLogs(vite, viteLogPath, `http://127.0.0.1:${vitePort}/`)
+
+    await waitForDesktopSmokeStartup([
+      { child: server, label: 'server', listening: serverListening, url: `${baseUrl}/health`, timeoutMs: 20_000 },
+      { child: vite, label: 'Vite', listening: viteListening, url: appUrl, timeoutMs: 30_000 },
+    ])
 
     const permission = await fetchJson<{ mode: string }>(`${baseUrl}/api/permissions/mode`)
     previousPermissionMode = permission.mode
@@ -555,6 +686,7 @@ export async function executeDesktopSmoke(
       ? { source: 'explicit-target', ...runtimeSelection }
       : { source: 'default-runtime' }, null, 2) + '\n')
 
+    browserStarted = true
     await runBrowserStep('open', ['open', appUrl], {
       cwd: rootDir,
       env: browserEnv,
@@ -641,45 +773,53 @@ export async function executeDesktopSmoke(
       timeoutMs: 20_000,
       allowFailure: true,
     }, browserStepContext)
-
-    return applyUserStateGuard({
-      id: resultId,
-      title: resultTitle,
-      status: 'passed' as const,
-      durationMs: Date.now() - started,
-      artifactDir,
-    }, sandbox, artifactDir)
   } catch (error) {
-    return applyUserStateGuard({
-      id: resultId,
-      title: resultTitle,
-      status: 'failed' as const,
-      durationMs: Date.now() - started,
-      error: error instanceof Error ? error.message : String(error),
-      artifactDir,
-    }, sandbox, artifactDir)
+    recordFailure(error)
   } finally {
+    result.durationMs = Date.now() - started
     if (previousPermissionMode) {
-      await setPermissionMode(baseUrl, previousPermissionMode).catch((error) => {
+      await setPermissionMode(baseUrl, previousPermissionMode).catch(error => {
+        recordFailure(error)
         appendFileSync(serverLogPath, `\n[quality-gate] Failed to restore permission mode: ${error instanceof Error ? error.message : String(error)}\n`)
+      }).catch(recordFailure)
+    }
+    if (browserStarted) {
+      await runLoggedCommand(agentBrowserCommand(['close']), {
+        cwd: rootDir,
+        env: browserEnv,
+        logPath: browserLogPath,
+        timeoutMs: 10_000,
+        allowFailure: true,
+      }).catch(() => {})
+      await cleanup(() => cleanupAgentBrowserSession(sessionName, browserLogPath))
+      await cleanup(() => cleanupBrowserProfileProcesses(browserProfileDir, browserLogPath))
+      await cleanup(() => {
+        removeDesktopSmokeTree(browserProfileDir)
+        appendFileSync(browserLogPath, `\n[quality-gate] Removed browser profile ${browserProfileDir}\n`)
       })
     }
-    await runLoggedCommand(agentBrowserCommand(['close']), {
-      cwd: rootDir,
-      env: browserEnv,
-      logPath: browserLogPath,
-      timeoutMs: 10_000,
-      allowFailure: true,
-    }).catch(() => {})
-    await cleanupAgentBrowserSession(sessionName, browserLogPath)
-    cleanupBrowserProfileProcesses(browserProfileDir, browserLogPath)
-    removeDesktopSmokeTree(browserProfileDir)
-    appendFileSync(browserLogPath, `\n[quality-gate] Removed browser profile ${browserProfileDir}\n`)
     await Promise.all([
-      stopDesktopSmokeProcess(server, 'server', serverLogPath),
-      stopDesktopSmokeProcess(vite, 'Vite', viteLogPath),
+      server && stopDesktopSmokeProcess(server, 'server', serverLogPath).catch(recordFailure),
+      vite && stopDesktopSmokeProcess(vite, 'Vite', viteLogPath).catch(recordFailure),
     ])
-    removeDesktopSmokeTree(workRoot)
-    sandbox.cleanup()
+    const drained = Promise.all(pumps)
+    if (await waitUpTo(drained, 250) === null) {
+      logDrain.abort(new Error('Desktop smoke process output did not close'))
+      await drained
+    }
+    await cleanup(() => removeDesktopSmokeTree(workRoot))
+    if (sandbox) {
+      try {
+        result = applyUserStateGuard(result, sandbox, artifactDir)
+      } catch (error) {
+        recordFailure(error)
+      }
+      try {
+        sandbox.cleanup()
+      } catch (error) {
+        recordFailure(error)
+      }
+    }
   }
+  return result
 }

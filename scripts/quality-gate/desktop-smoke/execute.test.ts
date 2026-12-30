@@ -1,13 +1,15 @@
 import { describe, expect, spyOn, test } from 'bun:test'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { createSandboxedTestEnvironment } from '../../pr/test-environment'
 import {
   buildDesktopSmokeBrowserEnv,
   DESKTOP_SMOKE_COMPOSER_SELECTOR,
   DESKTOP_SMOKE_RUN_SELECTOR,
   desktopSmokeAppUrl,
   desktopSmokeTextShowsProject,
+  executeDesktopSmoke,
   getDesktopSmokePorts,
   resolveAgentBrowserExecutable,
   resolveDesktopSmokeRuntimeSelection,
@@ -22,6 +24,50 @@ test('allocates distinct server and Vite ports and releases both for startup', a
     expect(port).toBeGreaterThan(0)
     const server = Bun.serve({ hostname: '127.0.0.1', port, fetch: () => new Response() })
     await server.stop(true)
+  }
+})
+
+test('rejects missing, invalid or identical TCP ports and closes both reservation sockets', async () => {
+  for (const pair of [[undefined, 4100], [4100, 0], [4100, 4100], [-1, 4100], [4100, 65536], [4100, 1.5]]) {
+    const closed: number[] = []
+    let next = 0
+    const sockets: { serve(options: { port: number; fetch(): Response }): Pick<Bun.Server<unknown>, 'port' | 'stop'> } = Bun
+    const listen = spyOn(sockets, 'serve').mockImplementation(() => {
+      const index = next++
+      return {
+        port: pair[index],
+        async stop(force) {
+          if (force) closed.push(index)
+        },
+      }
+    })
+    try {
+      await expect(getDesktopSmokePorts()).rejects.toThrow('two distinct loopback TCP ports')
+      expect(closed.sort()).toEqual([0, 1])
+    } finally {
+      listen.mockRestore()
+    }
+  }
+})
+
+test('a second bind failure releases the first reservation and leaves the occupying listener alone', async () => {
+  const serve = Bun.serve
+  const bind = (port: number) => serve({ hostname: '127.0.0.1', port, fetch: () => new Response() })
+  const occupied = bind(0)
+  const first = bind(0)
+  const firstPort = first.port!
+  try {
+    const listen = spyOn(Bun, 'serve').mockReturnValueOnce(first).mockImplementationOnce(() => bind(occupied.port!))
+    try {
+      await expect(getDesktopSmokePorts()).rejects.toMatchObject({ code: 'EADDRINUSE' })
+    } finally {
+      listen.mockRestore()
+    }
+    const rebindOccupied = async () => bind(occupied.port!).stop(true)
+    await expect(rebindOccupied()).rejects.toMatchObject({ code: 'EADDRINUSE' })
+    await bind(firstPort).stop(true)
+  } finally {
+    await Promise.all([first.stop(true), occupied.stop(true)])
   }
 })
 
@@ -44,6 +90,190 @@ test('health probes time out even if a late response succeeds', async () => {
     clock.mockRestore()
   }
 })
+
+const startupFailures = {
+  'listener failure': /reservation failed/,
+  'server spawn': /server spawn failed/,
+  'Vite spawn': /Vite spawn failed/,
+  'occupied server': /server exited.*23/,
+  'occupied Vite': /Vite exited.*23/,
+  'server exit': /server exited.*0/,
+  'late server': /Timed out waiting for http:\/\/127\.0\.0\.1:.*\/health/,
+  'late Vite': /Timed out waiting for http:\/\/localhost:/,
+  'session failure': /POST .*\/api\/sessions failed with HTTP 500/,
+  'restore failure': /POST .*\/api\/sessions failed with HTTP 500/,
+}
+
+// IPC orders the bind failure and the early exit relative to the probes.
+const smokeChild = `
+  try {
+    setTimeout(() => process.exit(25), 5000)
+    if (process.env.TEST_WAIT_FOR_PROBE === '1') {
+      await new Promise(resolve => {
+        process.once('message', resolve)
+        process.send('waiting')
+      })
+    }
+    const server = Bun.serve({ hostname: '127.0.0.1', port: Number(process.env.TEST_PORT), fetch: () => new Response() })
+    if (process.env.TEST_IGNORE_TERM === '1') process.on('SIGTERM', () => {})
+    process.on('message', () => process.exit(0))
+    const address = 'http://127.0.0.1:' + server.port
+    if (process.env.TEST_CHILD === 'server') console.log('[Server] Test API server running at ' + address)
+    else console.log('  Local:   http://127.0.0.1:\\x1b[1m' + server.port + '\\x1b[22m/')
+  } catch (error) {
+    console.error(error.code)
+    process.exit(error.code === 'EADDRINUSE' ? 23 : 24)
+  }
+`
+
+async function checkStartupFailure(fault: keyof typeof startupFailures) {
+  const root = mkdtempSync(join(tmpdir(), 'desktop-smoke-startup-'))
+  const env = createSandboxedTestEnvironment(join(root, 'home'), { PATH: process.env.PATH! })
+  const artifacts = join(root, 'artifacts')
+  const vite = join(root, 'desktop', 'node_modules', '.bin', process.platform === 'win32' ? 'vite.exe' : 'vite')
+  mkdirSync(dirname(vite), { recursive: true })
+  writeFileSync(vite, '')
+  mkdirSync(join(root, 'scripts/quality-gate/desktop-smoke/fixtures/chat-edit'), { recursive: true })
+  const originalEnv = new Map(['HOME', 'CLAUDE_CONFIG_DIR', 'TMPDIR', 'TEMP', 'TMP'].map(key => [key, process.env[key]]))
+  for (const key of originalEnv.keys()) process.env[key] = env[key]
+
+  const children: Bun.ReadableSubprocess[] = []
+  const waiting = Promise.withResolvers<void>()
+  const ports: number[] = []
+  const unexpectedCommands: string[] = []
+  const requests: string[] = []
+  const modes: string[] = []
+  let occupied: Bun.Server<undefined> | undefined
+  let now = 1_000
+  const clock = spyOn(Date, 'now').mockImplementation(() => now)
+  const listen = fault === 'listener failure' ? spyOn(Bun, 'serve').mockImplementationOnce(() => {
+    throw new Error('reservation failed')
+  }) : undefined
+  const spawn = Bun.spawn
+  const start = spyOn(Bun, 'spawn').mockImplementation(((command: string[], options: Parameters<typeof Bun.spawn>[1]) => {
+    const server = command.includes('src/server/index.ts')
+    if (!server && command[0] !== vite) {
+      unexpectedCommands.push(command[0])
+      throw new Error('unexpected browser launch')
+    }
+    const port = Number(command[command.indexOf('--port') + 1])
+    ports.push(port)
+    if (server) {
+      expect(options?.env?.SERVER_PORT).toBe(String(port))
+      expect(options?.env?.CLAUDE_CONFIG_DIR).toStartWith(env.TMPDIR)
+    } else {
+      expect(command).toContain('--strictPort')
+      expect(options?.env?.VITE_DESKTOP_SERVER_URL).toBe(`http://127.0.0.1:${ports[0]}`)
+    }
+    if (fault === (server ? 'server spawn' : 'Vite spawn')) throw new Error(`${fault} failed`)
+    if ((server && fault === 'occupied server') || (!server && fault === 'occupied Vite')) {
+      occupied = Bun.serve({ hostname: '127.0.0.1', port, fetch: () => new Response('unrelated') })
+    }
+    const child = spawn([process.execPath, '--no-env-file', '-e', smokeChild], {
+      cwd: root,
+      env: {
+        ...env,
+        TEST_PORT: String(port),
+        TEST_CHILD: server ? 'server' : 'Vite',
+        TEST_WAIT_FOR_PROBE: !server && fault === 'occupied Vite' ? '1' : '0',
+        TEST_IGNORE_TERM: server && fault === 'restore failure' ? '1' : '0',
+      },
+      stdout: 'pipe',
+      stderr: 'pipe',
+      ipc(message) {
+        if (message === 'waiting') waiting.resolve()
+      },
+    })
+    children.push(child)
+    return child
+  }) as typeof Bun.spawn)
+  const sync = spyOn(Bun, 'spawnSync').mockImplementation(() => {
+    unexpectedCommands.push('spawnSync')
+    throw new Error('unexpected browser cleanup')
+  })
+  const network: { fetch(url: string, options?: RequestInit): Promise<Response> } = globalThis
+  let cancelled = false
+  const request = spyOn(network, 'fetch').mockImplementation(async (url, options) => {
+    const path = new URL(url).pathname
+    requests.push(path)
+    if (fault === 'occupied Vite' && path === '/health') {
+      await Promise.race([waiting.promise, children[1].exited])
+      children[1].send('bind')
+      await children[1].exited
+    }
+    if (path === '/health' && fault === 'late server') now += 20_000
+    if (path === '/' && fault === 'late Vite') now += 30_000
+    if (path === '/' && fault === 'server exit') {
+      children[0].send('exit')
+      await children[0].exited
+    }
+    if (options?.signal?.aborted) cancelled = true
+    if (path === '/api/permissions/mode') {
+      if (options?.method === 'PUT') modes.push(JSON.parse(String(options.body)).mode)
+      if (fault === 'restore failure' && modes.length === 2) return new Response('restore failed', { status: 409 })
+      return Response.json({ mode: 'default' })
+    }
+    if (path === '/api/sessions') return new Response('fixture failure', { status: 500 })
+    return new Response('ready')
+  })
+  try {
+    const result = await executeDesktopSmoke(root, artifacts, 'smoke', 'Smoke', undefined)
+    expect(result.status).toBe('failed')
+    expect(result.error).toMatch(startupFailures[fault])
+    expect(unexpectedCommands).toEqual([])
+    expect(readdirSync(env.TMPDIR)).toEqual([])
+    const guard = JSON.parse(readFileSync(join(artifacts, 'user-state-guard.json'), 'utf8'))
+    expect(guard.realConfigMutations).toEqual([])
+    for (const child of children) {
+      expect(child.exitCode !== null || child.signalCode !== null).toBe(true)
+      expect(child.stdout.locked).toBe(false)
+      expect(child.stderr.locked).toBe(false)
+    }
+    if (fault === 'occupied Vite' || fault === 'server exit') expect(cancelled).toBe(true)
+    if (fault === 'session failure' || fault === 'restore failure') {
+      expect(modes).toEqual(['bypassPermissions', 'default'])
+      if (fault === 'restore failure') {
+        expect(readFileSync(join(artifacts, 'server.log'), 'utf8')).toContain('restore failed')
+        if (process.platform !== 'win32') expect(children[0].signalCode).toBe('SIGKILL')
+      }
+    } else if (fault.endsWith('spawn') || fault === 'listener failure' || fault === 'occupied server') {
+      expect(requests).toEqual([])
+    } else if (fault === 'late server' || fault === 'occupied Vite') {
+      expect(requests).toEqual(['/health'])
+    } else {
+      expect(requests).toEqual(['/health', '/'])
+    }
+    if (occupied) {
+      expect(occupied.port).toBe(ports[fault === 'occupied server' ? 0 : 1])
+      await occupied.stop(true)
+    }
+    for (const port of ports) {
+      const rebound = Bun.serve({ hostname: '127.0.0.1', port, fetch: () => new Response() })
+      await rebound.stop(true)
+    }
+    for (const key of originalEnv.keys()) expect(process.env[key]).toBe(env[key])
+  } finally {
+    request.mockRestore()
+    sync.mockRestore()
+    start.mockRestore()
+    listen?.mockRestore()
+    clock.mockRestore()
+    for (const [key, value] of originalEnv) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+    await occupied?.stop(true)
+    for (const child of children) {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+      await child.exited
+    }
+    rmSync(root, { recursive: true, force: true })
+  }
+}
+
+for (const fault of Object.keys(startupFailures) as (keyof typeof startupFailures)[]) {
+  test(`desktop smoke startup cleans up after ${fault}`, () => checkStartupFailure(fault))
+}
 
 test('uses localhost for the browser origin so Windows proxy bypass applies to Vite modules', () => {
   expect(desktopSmokeAppUrl(5173)).toBe('http://localhost:5173')
