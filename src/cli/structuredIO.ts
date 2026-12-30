@@ -1,9 +1,5 @@
 import { feature } from 'bun:bundle'
-import {
-  type ElicitResult,
-  isJSONRPCNotification,
-  type JSONRPCMessage,
-} from '@modelcontextprotocol/sdk/types.js'
+import type { ElicitResult, JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js'
 import { randomUUID } from 'crypto'
 import type { AssistantMessage } from 'src//types/message.js'
 import type {
@@ -29,6 +25,7 @@ import {
   type StdoutMessage,
 } from 'src/entrypoints/sdk/controlTypes.js'
 import type { CanUseToolFn } from 'src/hooks/useCanUseTool.js'
+import { getMcpRequestId, validateMcpResponse } from 'src/services/mcp/SdkControlTransport.js'
 import type { Tool, ToolUseContext } from 'src/Tool.js'
 import type { HookCallback } from 'src/types/hooks.js'
 import { logForDebugging } from 'src/utils/debug.js'
@@ -83,7 +80,7 @@ const NETWORK_RUNTIME_ENV_KEYS = new Set([
 
 // A control acknowledgement can omit the body or leave either wrapper empty.
 // A nonempty message still goes through the SDK's JSON-RPC validator.
-const mcpNotificationResponseSchema = lazySchema(() =>
+const mcpAcknowledgementSchema = lazySchema(() =>
   SDKControlMcpMessageResponseSchema().or(
     z.strictObject({ mcp_response: z.strictObject({}).optional() })
       .optional()
@@ -845,25 +842,20 @@ export class StructuredIO {
     message: JSONRPCMessage,
     signal?: AbortSignal,
   ): Promise<JSONRPCMessage | undefined> {
+    const requestId = getMcpRequestId(message)
     const response = await this.sendRequest(
       {
         subtype: 'mcp_message',
         server_name: serverName,
         message,
       },
-      isJSONRPCNotification(message)
-        ? mcpNotificationResponseSchema()
+      requestId === undefined
+        ? mcpAcknowledgementSchema()
         : SDKControlMcpMessageResponseSchema(),
       signal,
     )
     const reply = response?.mcp_response
-    if (
-      'method' in message &&
-      'id' in message &&
-      (!reply || 'method' in reply || reply.id !== message.id)
-    ) {
-      throw new Error('MCP response does not match the request')
-    }
+    validateMcpResponse(requestId, reply)
     return reply
   }
 }

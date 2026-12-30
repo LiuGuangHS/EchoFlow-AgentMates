@@ -1,6 +1,6 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { Server } from '@modelcontextprotocol/sdk/server/index.js'
-import type { JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js'
+import { type JSONRPCMessage, PingRequestSchema } from '@modelcontextprotocol/sdk/types.js'
 import { afterEach, describe, expect, spyOn, test } from 'bun:test'
 import type { SDKControlRequest, SDKControlResponse } from '../../entrypoints/sdk/controlTypes.js'
 import type { McpServerConfigForProcessTransport } from '../../entrypoints/sdk/coreTypes.js'
@@ -239,10 +239,10 @@ test('invalid input-only controls cannot fall back to future command handling', 
   ])
 })
 
-const notificationAcks = [undefined, {}, { mcp_response: {} }]
+const controlAcks = [undefined, {}, { mcp_response: {} }]
 
-for (const ack of notificationAcks) {
-  test(`SDK control transport accepts initialized acknowledgement ${JSON.stringify(ack)} and still correlates ping`, async () => {
+for (const ack of controlAcks) {
+  test(`SDK control transport accepts ${JSON.stringify(ack)} for initialization and reverse ping replies`, async () => {
     await checkSdkInitialization(ack)
   })
 }
@@ -265,10 +265,12 @@ async function checkSdkInitialization(ack: 'event' | Record<string, unknown> | u
   const errors: Error[] = []
   const received: string[] = []
   client.onerror = error => errors.push(error)
+  server.onerror = error => errors.push(error)
   client.fallbackNotificationHandler = async message => { received.push(message.method) }
 
   // The handshake and ping are sequential, with one outstanding control at a time.
   const methods: string[] = []
+  const reverseReplies: string[] = []
   let requestId: string
   function reply(response?: Record<string, unknown>) {
     input.enqueue(JSON.stringify({
@@ -276,7 +278,10 @@ async function checkSdkInitialization(ack: 'event' | Record<string, unknown> | u
       response: { subtype: 'success', request_id: requestId, response },
     }) + '\n')
   }
-  const host = new SdkControlServerTransport(message => reply({ mcp_response: message }))
+  const host = new SdkControlServerTransport(message => {
+    if ('method' in message && 'id' in message) transport.onmessage?.(message)
+    else reply({ mcp_response: message })
+  })
   server.oninitialized = () => ack === 'event' ? server.sendToolListChanged() : reply(ack)
   await server.connect(host)
   const reading = Array.fromAsync(io.structuredInput)
@@ -286,16 +291,27 @@ async function checkSdkInitialization(ack: 'event' | Record<string, unknown> | u
         throw Error('Expected MCP control request')
       }
       const { server_name, message } = frame.request
-      if (server_name !== 'docs' || !('method' in message)) throw Error('Unexpected SDK route')
+      if (server_name !== 'docs') throw Error('Unexpected SDK route')
       requestId = frame.request_id
-      methods.push(message.method)
+      if ('method' in message) {
+        methods.push(message.method)
+      } else {
+        reverseReplies.push('result' in message ? 'result' : 'error')
+        reply(ack === 'event' ? undefined : ack)
+      }
       host.onmessage?.(message)
     }
   })()
   try {
     await client.connect(transport, { timeout: 2_000 })
+    expect(await server.ping()).toEqual({})
+    client.setRequestHandler(PingRequestSchema, () => {
+      throw new Error('fixture ping rejected')
+    })
+    await expect(server.ping()).rejects.toThrow('fixture ping rejected')
     expect(await client.ping({ timeout: 2_000 })).toEqual({})
     expect(methods).toEqual(['initialize', 'notifications/initialized', 'ping'])
+    expect(reverseReplies).toEqual(['result', 'error'])
     expect(received).toEqual(ack === 'event' ? ['notifications/tools/list_changed'] : [])
     expect(errors).toEqual([])
   } finally {
@@ -352,12 +368,14 @@ test('cancelling MCP discovery retires just its pending control request', async 
   }
 })
 
-test('MCP acknowledgements are notification-only and requests require the matching result or error', async () => {
+test('MCP acknowledgements cover notifications and replies, while requests require a matching result or error', async () => {
   const input = new Stream<string>()
   const io = new StructuredIO(input)
   const reading = Array.fromAsync(io.structuredInput)
   const notification = { jsonrpc: '2.0', method: 'notifications/initialized' } satisfies JSONRPCMessage
   const request = { jsonrpc: '2.0', method: 'ping', id: 0 } satisfies JSONRPCMessage
+  const result = { jsonrpc: '2.0', id: 0, result: {} } satisfies JSONRPCMessage
+  const error = { jsonrpc: '2.0', id: 0, error: { code: -32603, message: 'fixture' } } satisfies JSONRPCMessage
   async function exchange(message: JSONRPCMessage, response: unknown) {
     const pending = io.sendMcpMessage('docs', message)
     const frame = await io.outbound.next()
@@ -369,19 +387,22 @@ test('MCP acknowledgements are notification-only and requests require the matchi
     return pending
   }
   try {
-    for (const ack of notificationAcks) {
+    for (const ack of controlAcks) {
       await expect(exchange(request, ack)).rejects.toThrow()
+      await expect(exchange(result, ack)).resolves.toBeUndefined()
+      await expect(exchange(error, ack)).resolves.toBeUndefined()
     }
     for (const invalid of [
       null, { unexpected: true }, { mcp_response: null }, { mcp_response: [] },
       { mcp_response: { jsonrpc: '1.0' } }, { mcp_response: {}, extra: true },
     ]) {
       await expect(exchange(notification, invalid)).rejects.toThrow()
+      await expect(exchange(result, invalid)).rejects.toThrow()
+      await expect(exchange(error, invalid)).rejects.toThrow()
     }
     for (const invalid of [notification, request, { jsonrpc: '2.0', id: '0', result: {} }]) {
       await expect(exchange(request, { mcp_response: invalid })).rejects.toThrow()
     }
-    const error = { jsonrpc: '2.0', id: 0, error: { code: -32603, message: 'fixture' } } satisfies JSONRPCMessage
     await expect(exchange(request, { mcp_response: error })).resolves.toEqual(error)
   } finally {
     input.done()

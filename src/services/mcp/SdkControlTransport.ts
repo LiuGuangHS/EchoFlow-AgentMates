@@ -37,15 +37,31 @@
  */
 
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js'
-import type { JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js'
+import { type JSONRPCMessage, JSONRPCResponseSchema, type RequestId } from '@modelcontextprotocol/sdk/types.js'
 
 /**
- * A notification may receive only a control acknowledgement.
+ * Notifications and replies to SDK requests may receive only a control acknowledgement.
  */
 export type SendMcpMessageCallback = (
   serverName: string,
   message: JSONRPCMessage,
 ) => Promise<JSONRPCMessage | undefined>
+
+export function getMcpRequestId(message: JSONRPCMessage): RequestId | undefined {
+  return 'method' in message && 'id' in message ? message.id : undefined
+}
+
+export function validateMcpResponse(
+  requestId: RequestId | undefined,
+  response: JSONRPCMessage | undefined,
+): void {
+  if (requestId === undefined) return
+  if (response === undefined) throw new Error('Missing MCP response')
+  const parsed = JSONRPCResponseSchema.safeParse(response)
+  if (!parsed.success || parsed.data.id !== requestId) {
+    throw new Error('MCP response does not match the request')
+  }
+}
 
 /**
  * CLI-side transport for SDK MCP servers.
@@ -76,12 +92,12 @@ export class SdkControlClientTransport implements Transport {
       throw new Error('Transport is closed')
     }
 
+    const requestId = getMcpRequestId(message)
     const response = await this.sendMcpMessage(this.serverName, message)
     if (this.isClosed) return
+    validateMcpResponse(requestId, response)
     if (response !== undefined) {
       this.onmessage?.(response)
-    } else if ('id' in message) {
-      throw new Error('Missing MCP response')
     }
   }
 
