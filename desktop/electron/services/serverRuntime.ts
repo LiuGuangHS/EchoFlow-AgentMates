@@ -837,10 +837,8 @@ export class ElectronServerRuntime {
     if (bridge) void bridge.stop()
   }
 
-  // On Windows, forward the user's chosen PowerShell to the agent sidecar so its
-  // PowerShellTool honors the same shell as the UI terminal (regression from the
-  // Tauri build, where this lived in src-tauri/src/lib.rs). Best-effort: never
-  // block sidecar startup, and never override an explicitly set env var.
+  // On Windows, forward the UI terminal’s PowerShell choice to the sidecar.
+  // Explicit environment settings take precedence, and lookup failures allow startup.
   private applyPowerShellOverride(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
     if (process.platform !== 'win32' || env[POWERSHELL_PATH_OVERRIDE_ENV]) return env
     try {

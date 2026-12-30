@@ -33,6 +33,34 @@ async function fixture() {
   return { home, source, profile, binding, mode, hooks, request }
 }
 
+async function tauriPortableFixture() {
+  const { source, profile, binding, hooks, request } = await fixture()
+  // Tauri at 47cc63c40 wrote the default selection in both locations. Distinct bytes expose swapped archives.
+  const selection = { mode: 'portable', portable_dir: null }
+  const modes = [
+    { directory: source, raw: JSON.stringify(selection, null, 2) },
+    { directory: profile, raw: JSON.stringify({ ...selection, unknown: { future: 42 } }) },
+  ]
+  for (const { directory, raw } of modes) await fs.writeFile(path.join(directory, 'app-mode.json'), raw)
+  async function expectOriginals() {
+    for (const { directory, raw } of modes) {
+      expect(await fs.readFile(path.join(directory, 'app-mode.json'), 'utf8')).toBe(raw)
+    }
+    expect(await fs.readFile(path.join(source, 'settings.json'), 'utf8')).toBe('{"unknown":{"future":42}}')
+    expect(await fs.readFile(path.join(source, 'opaque.bin'))).toEqual(Buffer.from([0, 255, 1, 128]))
+  }
+  async function expectRefusedTwice(error: string) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await expect(recoverInstallerStorage(request, { hooks })).rejects.toThrow(error)
+      await expectOriginals()
+      expect(await readStorageHandoff(source, binding.root)).toBeUndefined()
+      expect(await readStorageMigrationStatus(binding)).toBeNull()
+      expect(await fs.exists(binding.root)).toBe(false)
+    }
+  }
+  return { source, binding, hooks, request, modes, expectOriginals, expectRefusedTwice }
+}
+
 test('the installer cannot retain an arbitrary second profile before removing the old version', async () => {
   const f = await fixture()
   const args = ['--profile', f.profile, '--install-dir', f.request.installDirs[0]!, '--retained-browser', f.source]
@@ -58,6 +86,49 @@ test('installer bridge uses R and shared receipts, preserving unknown bytes with
   expect(await fs.exists(f.source)).toBe(false)
   expect((await readStorageMigrationStatus(f.binding))?.state).toBe('ready')
   expect((await fs.readdir(f.home)).some(name => name.startsWith('Recovered-'))).toBe(false)
+})
+
+test('owned Tauri portable data with null paths resumes validation and archives both selections', async () => {
+  const f = await tauriPortableFixture()
+  await expect(recoverInstallerStorage(f.request, {
+    hooks: f.hooks, validateRestrictedStartup: async () => { throw new Error('interrupted validation') },
+  })).rejects.toThrow('interrupted validation')
+  const pending = await readStorageMigrationStatus(f.binding)
+  expect(pending?.state).toBe('validation-required')
+  await f.expectOriginals()
+
+  const result = await recoverInstallerStorage(f.request, { hooks: f.hooks })
+  expect(result).toEqual({ root: f.binding.root, state: 'ready' })
+  expect(await readStorageMigrationStatus(f.binding)).toMatchObject({ id: pending?.id, state: 'ready' })
+  for (const { directory, raw } of f.modes) {
+    expect(await fs.readFile(path.join(result.root, legacyStorageArchive(directory), 'app-mode.json'), 'utf8')).toBe(raw)
+    expect(await fs.exists(path.join(directory, 'app-mode.json'))).toBe(false)
+  }
+  expect(await fs.exists(path.join(result.root, 'app-mode.json'))).toBe(false)
+  expect(await fs.exists(f.source)).toBe(false)
+  expect(await fs.readFile(path.join(result.root, 'settings.json'), 'utf8')).toBe('{"unknown":{"future":42}}')
+  expect(await fs.readFile(path.join(result.root, 'opaque.bin'))).toEqual(Buffer.from([0, 255, 1, 128]))
+  expect(JSON.parse(await fs.readFile(path.join(result.root, 'app.json'), 'utf8')).unknownOwner).toBe(42)
+})
+
+test('two Tauri null selections cannot establish ownership, even on retry', async () => {
+  const f = await tauriPortableFixture()
+  const marker = path.join(f.source, 'app.json')
+  await fs.unlink(marker)
+  await f.expectRefusedTwice('Unproven or future storage ownership')
+  expect(await fs.exists(marker)).toBe(false)
+})
+
+test('Tauri null selections with EBWebView require native validation even on retry', async () => {
+  const f = await tauriPortableFixture()
+  const marker = path.join(f.source, 'app.json')
+  const originalMarker = await fs.readFile(marker)
+  const nativeState = path.join(f.source, 'EBWebView', 'Local State')
+  await fs.mkdir(path.dirname(nativeState))
+  await fs.writeFile(nativeState, 'native fixture')
+  await f.expectRefusedTwice('restricted native desktop validation')
+  expect(await fs.readFile(marker)).toEqual(originalMarker)
+  expect(await fs.readFile(nativeState, 'utf8')).toBe('native fixture')
 })
 
 test('native Chromium validation failure retains the entire source and raw selection and never accepts', async () => {

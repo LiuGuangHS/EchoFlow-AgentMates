@@ -303,6 +303,17 @@ describe('electron desktop host', () => {
     expect(subscribe).toHaveBeenCalledWith(ELECTRON_EVENT_CHANNELS.appLocaleChanged, handler)
   })
 
+  it('returns cancelled file selections through the open and save channels', async () => {
+    const invoke = vi.fn().mockResolvedValue(null)
+    const { dialogs } = createElectronHost({ invoke, subscribe: vi.fn() })
+    await expect(dialogs.open({ multiple: true })).resolves.toBeNull()
+    await expect(dialogs.save({ defaultPath: 'transcript.md' })).resolves.toBeNull()
+    expect(invoke.mock.calls).toEqual([
+      [ELECTRON_IPC_CHANNELS.dialogOpen, { multiple: true }],
+      [ELECTRON_IPC_CHANNELS.dialogSave, { defaultPath: 'transcript.md' }],
+    ])
+  })
+
   it('wraps dialog, shell URL, and shell path calls in explicit IPC channels', async () => {
     const invoke = vi.fn().mockResolvedValue('/tmp/report.md')
     const host = createElectronHost({

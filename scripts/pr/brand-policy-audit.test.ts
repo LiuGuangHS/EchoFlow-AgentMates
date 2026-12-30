@@ -119,6 +119,16 @@ describe('unified brand policy gate', () => {
     expect(result.checkedFiles).toBeGreaterThan(1000)
   })
 
+  test('ignores staged and leftover desktop binaries while inspecting neighboring resources', () => {
+    const files = [
+      'desktop/src-tauri/binaries/manifest.json',
+      'desktop/resources/binaries/manifest.json',
+      'desktop/resources/icons/manifest.json',
+    ].map(path => ({ path, content: JSON.stringify({ name: 'claude-sidecar' }) }))
+    const result = auditBrandPolicy(files, { validateAllowlists: false })
+    expect(result.errors).toEqual([expect.stringContaining('desktop/resources/icons/manifest.json:1: retired-cc-haha')])
+  })
+
   test('retired cc-haha literals outside the compatibility module are rejected', () => {
     const result = auditBrandPolicy(
       [{ path: 'src/services/newBrand.ts', content: "export const dir = 'cc-haha'\n" }],

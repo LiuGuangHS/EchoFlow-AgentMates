@@ -931,27 +931,12 @@ describe('Electron sidecar manager', () => {
   })
 })
 
-/**
- * The launcher and Tauri shell maintain separate flag tables. Electron consumes
- * ADAPTER_FLAGS directly. serverRuntime.test.ts checks the arguments passed to
- * spawnSidecar for each platform with only that platform configured.
- */
-describe('adapter flag parity across the launch path', () => {
-  const repoRoot = path.resolve(import.meta.dirname, '../../..')
-
-  /** TypeScript quotes with `'`, Rust with `"`. */
-  const quoted = (source: string, flag: string) =>
-    source.includes(`'${flag}'`) || source.includes(`"${flag}"`)
-
-  it.each([
-    ['the sidecar launcher table', 'desktop/sidecars/agentmates-sidecar.ts'],
-    ['the Tauri shell spawn list', 'desktop/src-tauri/src/lib.rs'],
-  ])('lists every adapter flag in %s', (_label, relativePath) => {
-    const source = readFileSync(path.join(repoRoot, relativePath), 'utf8')
-
-    const missing = ADAPTER_FLAGS.filter((flag) => !quoted(source, flag))
-    expect(missing).toEqual([])
-  })
+// Exercise actual launches separately in serverRuntime.test.ts. Match the flag
+// declarations here so a mention in the launcher's usage comment cannot mask drift.
+it('keeps Electron and the sidecar launcher in sync for every IM adapter', () => {
+  const launcher = readFileSync(path.resolve(import.meta.dirname, '../../sidecars/agentmates-sidecar.ts'), 'utf8')
+  const flags = Array.from(launcher.matchAll(/^\s*flag:\s*['"](--[\w-]+)['"]/gm), match => match[1])
+  expect(flags.sort()).toEqual([...ADAPTER_FLAGS].sort())
 })
 
 describe('orphan sidecar cleanup', () => {

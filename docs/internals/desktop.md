@@ -34,7 +34,7 @@ Electron main
 - **CLI 子进程** 执行模型请求、工具调用和 Agent 编排。
 - **Adapter Sidecar** 把 IM 平台消息桥接到同一套 Server/CLI 会话。
 
-`desktop/src-tauri/` 目前只是保留打包资源和历史代码的位置，不是桌面运行时。当前桌面 Host 是 Electron。
+Electron 负责桌面宿主能力。图标、预览脚本和原生程序的构建输入位于 `desktop/src-tauri/`。
 
 ## 当前技术栈
 

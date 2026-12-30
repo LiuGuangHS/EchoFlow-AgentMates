@@ -32,7 +32,7 @@ Electron main
 - **CLI subprocess** executes model requests, tool calls, and agent orchestration.
 - **Adapter sidecar** bridges IM platform messages into the same server and CLI sessions.
 
-`desktop/src-tauri/` now only holds packaging assets and historical code. It is not the desktop runtime; Electron is the current host.
+Electron hosts the desktop app. The build stages icons, the preview script, and native executables under `desktop/src-tauri/`.
 
 ## Current stack
 

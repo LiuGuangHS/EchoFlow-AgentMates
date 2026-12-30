@@ -17,8 +17,8 @@ export function readWindowsSubsystem(executable: Uint8Array): number {
   return view.getUint16(subsystemOffset, true)
 }
 
-// The Windows sidecar must stay a console-subsystem program. Electron and Tauri
-// start it, and it starts its CLI, with CREATE_NO_WINDOW, which gives a console
+// The Windows sidecar must stay a console-subsystem program. Electron
+// starts it, and it starts its CLI, with CREATE_NO_WINDOW, which gives a console
 // program its own invisible console for its children to inherit. A GUI-subsystem
 // build ignores that flag and owns no console, so each console program spawned
 // without `windowsHide` (dependency probes, MCP servers, hooks) gets a new

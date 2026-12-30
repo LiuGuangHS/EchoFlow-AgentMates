@@ -263,8 +263,7 @@ describe('this repository', () => {
       !/(^|\/)__tests__\//.test(file) &&
       !/\.(test|spec)\.[cm]?[jt]sx?$/.test(file) &&
       !ASSET_SPECIFIER.test(specifier) &&
-      !specifier.includes('?raw') &&
-      !specifier.includes('src-tauri')
+      !specifier.includes('?raw')
     ))
 
     expect(graph.fileCount).toBeGreaterThan(1_000)
