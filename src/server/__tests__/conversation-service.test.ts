@@ -5,6 +5,7 @@ import * as path from 'node:path'
 import { StructuredIO } from '../../cli/structuredIO.js'
 import { PLAN_EXECUTION_CONTINUE_MESSAGE } from '../../constants/messages.js'
 import { SDKUserMessageSchema } from '../../entrypoints/sdk/coreSchemas.js'
+import { migrationMaintenance } from '../migrationMaintenance.js'
 import {
   buildConversationCliSpawnOptions,
   ConversationService,
@@ -15,7 +16,8 @@ import {
 import { diagnosticsService } from '../services/diagnosticsService.js'
 import { getEchoFlowInternalDir } from '../services/echoFlowConfigRoot.js'
 import { HahaOAuthService, hahaOAuthService } from '../services/hahaOAuthService.js'
-import type { WebSocketData } from '../ws/handler.js'
+import type { ServerMessage } from '../ws/events.js'
+import type { SessionConnection, WebSocketData } from '../ws/handler.js'
 import { ProviderService } from '../services/providerService.js'
 import { sessionService } from '../services/sessionService.js'
 import { updateTraceCaptureSettings, traceCaptureService } from '../services/traceCaptureService.js'
@@ -1319,6 +1321,168 @@ describe('ConversationService', () => {
     service.attachSdkConnection(id, { send: line => sent.push(line) })
     expect({ accepted, commits, sent }).toEqual({ accepted: false, commits: 0, sent: [] })
     expect(session.pendingOutbound).toEqual([])
+  })
+
+  function startOfflineInput() {
+    const service = new ConversationService()
+    const id = crypto.randomUUID()
+    const messageUuid = crypto.randomUUID()
+    const sent: string[] = []
+    const session = installNetworkTestSession(service, id, sent)
+    service.detachSdkConnection(id, session.sdkSocket)
+    let active = true
+    let commits = 0
+    const pending = service.sendMessage(id, 'offline input', undefined, {
+      messageUuid, canSend: () => active, onCommitted: () => { commits++ },
+    })
+    return {
+      pending, messageUuid,
+      get commits() { return commits },
+      async stop() {
+        active = false
+        expect(service.sendInterrupt(id)).toBe(true)
+        await service.waitForTeamWorkersStopped(id)
+      },
+      reconnect() {
+        expect(sent).toEqual([])
+        const frames: unknown[] = []
+        const socket = {
+          send(line: string) {
+            frames.push(JSON.parse(line))
+            return -1
+          },
+        }
+        expect(service.attachSdkConnection(id, socket)).toBe(true)
+        expect(session.pendingOutbound).toEqual([])
+        service.detachSdkConnection(id, socket)
+        return frames
+      },
+    }
+  }
+
+  test('SDK reconnect delivers an offline input committed before Stop exactly once, ahead of the interrupt', async () => {
+    const turn = startOfflineInput()
+    expect(await turn.pending).toBe(true)
+    expect(turn.commits).toBe(1)
+    await turn.stop()
+    expect(turn.reconnect()).toMatchObject([
+      { type: 'user', uuid: turn.messageUuid },
+      { type: 'control_request', request: { subtype: 'interrupt' } },
+    ])
+    expect(turn.reconnect()).toEqual([])
+    expect(turn.commits).toBe(1)
+  })
+
+  test('SDK reconnect delivers only the interrupt when Stop revokes an offline input during preparation', async () => {
+    const turn = startOfflineInput()
+    await turn.stop()
+    expect(await turn.pending).toBe(false)
+    expect(turn.reconnect()).toMatchObject([{ type: 'control_request', request: { subtype: 'interrupt' } }])
+    expect(turn.reconnect()).toEqual([])
+    expect(turn.commits).toBe(0)
+  })
+
+  test.each(['before', 'after'])('offline Stop %s commit preserves the next WebSocket result', async timing => {
+    const { closeSessionConnection, getSessionTurnState, handleWebSocket } = await import('../ws/handler.js')
+    // Hold admission at the title read until either the test or the Stop receipt releases it.
+    const title = Promise.withResolvers<string>()
+    using readTitle = spyOn(sessionService, 'getCustomTitle').mockReturnValue(title.promise)
+    const id = crypto.randomUUID()
+    const writes: string[] = []
+    const socket = installNetworkTestSession(conversationService, id, writes).sdkSocket
+    conversationService.detachSdkConnection(id, socket)
+    const session = conversationService['sessions'].get(id)!
+    session.sdkToken = crypto.randomUUID()
+    session.sdkMessages = []
+    session.cliRuntime = { cliRuntimeId: 'bundled', command: [] }
+    const data = { sessionId: id, connectedAt: Date.now(), serverHost: '127.0.0.1', serverPort: 0 }
+    const messages: ServerMessage[] = []
+    const client: SessionConnection = {
+      data: { ...data, channel: 'client', sdkToken: null },
+      send(line) {
+        const message: ServerMessage = JSON.parse(String(line))
+        messages.push(message)
+        if (message.type === 'stop_accepted' || message.type === 'error') title.resolve('Offline fixture')
+        return 1
+      },
+      close() {},
+    }
+    let sdk: SessionConnection = {
+      data: { ...data, channel: 'sdk', sdkToken: session.sdkToken },
+      send(line) {
+        writes.push(String(line))
+        return 1
+      },
+      close() {},
+    }
+    const submit = (content: string) => handleWebSocket.message(client, JSON.stringify({ type: 'user_message', content }))
+    const emit = (frame: object) => handleWebSocket.message(sdk, JSON.stringify(frame))
+    const terminals = () => messages.filter(message => message.type === 'message_complete' || message.type === 'error')
+    const committed = timing === 'after'
+    const originalUsage = { input_tokens: 2, output_tokens: 0 }
+    const originalTerminals = committed ? [{ type: 'message_complete' as const, usage: originalUsage }] : []
+    const nextUsage = { input_tokens: 5, output_tokens: 3 }
+    const interrupted = {
+      type: 'result', uuid: crypto.randomUUID(), subtype: 'error', is_error: true, result: 'Interrupted', usage: originalUsage,
+    }
+    try {
+      handleWebSocket.open(client)
+      submit('offline input')
+      if (committed) {
+        title.resolve('Offline fixture')
+        await migrationMaintenance.drain()
+      }
+      const turnId = messages.find(message => message.type === 'status')?.stopTurnId
+      expect(turnId).toBeString()
+      handleWebSocket.message(client, JSON.stringify({ type: 'stop_generation', target: { sessionId: id, turnId } }))
+      await migrationMaintenance.drain()
+      await conversationService.waitForTeamWorkersStopped(id)
+      expect(messages.filter(message => message.type === 'stop_accepted')).toHaveLength(1)
+      expect(messages.filter(message => message.type === 'status').map(message => message.state))
+        .toEqual(['thinking', 'idle'])
+      expect(writes).toEqual([])
+      expect(getSessionTurnState(id)).toBe(committed ? 'running' : 'idle')
+      handleWebSocket.open(sdk)
+      const frames = writes.map(line => JSON.parse(line))
+      expect(frames.map(frame => frame.request?.subtype ?? frame.type))
+        .toEqual(committed ? ['user', 'interrupt'] : ['interrupt'])
+      if (committed) {
+        expect(frames[0].uuid).toBe(turnId)
+        emit({ type: 'system', subtype: 'input_turn_start', message_uuids: [turnId] })
+      }
+      // The CLI acknowledges the interrupt separately from a running turn's result.
+      const requestId = frames.at(-1).request_id
+      expect(requestId).toBeString()
+      emit({ type: 'control_response', response: { subtype: 'success', request_id: requestId } })
+      expect(terminals()).toEqual([])
+      expect(getSessionTurnState(id)).toBe(committed ? 'running' : 'idle')
+      if (committed) emit(interrupted)
+      expect(getSessionTurnState(id)).toBe('idle')
+      expect(terminals()).toEqual(originalTerminals)
+
+      // A local command has no user replay to clear a phantom interrupted result.
+      submit('/compact')
+      await migrationMaintenance.drain()
+      expect(writes).toHaveLength(frames.length + 1)
+      const next = JSON.parse(writes.at(-1)!)
+      expect(next).toMatchObject({ type: 'user', uuid: expect.any(String) })
+      expect(next.uuid).not.toBe(turnId)
+      emit({ type: 'system', subtype: 'local_command', uuid: next.uuid, content: '<command-name>/compact</command-name>' })
+      handleWebSocket.close(sdk, 1006, 'reconnect')
+      sdk = { ...sdk }
+      handleWebSocket.open(sdk)
+      if (committed) emit(interrupted)
+      expect(writes).toHaveLength(frames.length + 1)
+      expect(getSessionTurnState(id)).toBe('running')
+      emit({ type: 'result', subtype: 'success', is_error: false, usage: nextUsage })
+      expect(getSessionTurnState(id)).toBe('idle')
+      expect(terminals()).toEqual([...originalTerminals, { type: 'message_complete', usage: nextUsage }])
+    } finally {
+      title.resolve('Offline fixture')
+      await migrationMaintenance.drain()
+      closeSessionConnection(id)
+      conversationService['sessions'].delete(id)
+    }
   })
 
   test('SDK routing refresh cannot publish an old turn to a replacement socket', async () => {
