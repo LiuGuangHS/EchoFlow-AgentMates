@@ -10,14 +10,44 @@ function withKit(check: string) {
     const runtime = { jsx, jsxs: jsx, jsxDEV: jsx, Fragment: 'Fragment' }
     mock.module('react/jsx-runtime', () => runtime)
     mock.module('react/jsx-dev-runtime', () => runtime)
+    const state = []
+    const cleanups = []
+    let cursor = 0
+    let effects = false
     mock.module('react', () => ({
-      default: {}, useMemo: fn => fn(), forwardRef: render => render, useState: initial => [initial, () => {}],
-      useEffect() {}, useRef: current => ({ current }), useCallback: fn => fn,
+      default: {}, useMemo: fn => fn(), forwardRef: render => render,
+      useState(initial) {
+        const index = cursor++
+        if (!(index in state)) state[index] = typeof initial === 'function' ? initial() : initial
+        return [state[index], value => { state[index] = typeof value === 'function' ? value(state[index]) : value }]
+      },
+      useEffect(fn) { if (effects) cleanups.push(fn()) }, useLayoutEffect(fn) { fn() },
+      useImperativeHandle(ref, create) { if (ref) ref(create()) },
+      useRef: current => ({ current }), useCallback: fn => fn,
     }))
     const stub = (name, ...keys) => mock.module(name, () => Object.fromEntries(keys.map(key => [key, key])))
-    stub('react-native', 'View', 'Pressable', 'Text', 'Alert', 'AccessibilityInfo', 'ActivityIndicator',
-      'Animated', 'Easing', 'FlatList', 'Modal', 'Platform', 'ScrollView', 'TextInput', 'useWindowDimensions')
-    stub('react-native-safe-area-context', 'SafeAreaView', 'useSafeAreaInsets')
+    const durations = []
+    let reduceMotion = false
+    const Animated = {
+      View: 'Animated.View',
+      Value: class {
+        constructor(value) { this.value = value }
+        setValue(value) { this.value = value }
+        interpolate() { return this.value }
+      },
+      timing(value, config) {
+        durations.push(config.duration)
+        return { start() { value.setValue(config.toValue) }, stop() {} }
+      },
+    }
+    mock.module('react-native', () => ({
+      View: 'View', Pressable: 'Pressable', Text: 'Text', Alert: {}, ActivityIndicator: 'ActivityIndicator',
+      FlatList: 'FlatList', Modal: 'Modal', Platform: { OS: 'ios' }, ScrollView: 'ScrollView', TextInput: 'TextInput',
+      useWindowDimensions: () => ({ height: 800 }), Animated, Easing: { out: v => v },
+      PanResponder: { create: panHandlers => ({ panHandlers }) },
+      AccessibilityInfo: { isReduceMotionEnabled: async () => reduceMotion, addEventListener: () => ({ remove() {} }) },
+    }))
+    mock.module('react-native-safe-area-context', () => ({ SafeAreaView: 'SafeAreaView', useSafeAreaInsets: () => ({ top: 0, bottom: 0 }) }))
     stub('expo-router', 'router')
     stub('react-native-svg', 'default', 'Circle', 'Path', 'Rect')
     stub('./KeyboardViewport', 'KeyboardViewport')
@@ -28,7 +58,6 @@ function withKit(check: string) {
     stub('./ComputerUseControl', 'ComputerUseRow', 'ComputerUseConsent')
     mock.module('./theme', () => ({ useTheme: () => ({ colors: { card: 'surface', ink3: 'muted', hair: 'edge' } }) }))
     mock.module('./RuntimePicker', () => ({ RuntimeSheet: 'RuntimeSheet', useRuntimeChoice: () => ({}) }))
-    mock.module('./DetentSheet', () => ({ DetentSheet: 'Sheet' }))
     mock.module('./compose/useTeamsSetting', () => ({ useTeamsSetting: () => 'on' }))
 
     const { Group, Switch } = require('./kit')
@@ -47,6 +76,138 @@ function withKit(check: string) {
     cwd: new URL('./', import.meta.url),
   })
 }
+
+test('sheet dismissal follows the current lock on the backdrop, system back, accessibility escape and page header', () => {
+  withKit(`
+    const { Sheet, PageSheet, TextButton } = require('./kit')
+    const { DetentSheet } = require('./DetentSheet')
+    for (const sheet of [Sheet, PageSheet, DetentSheet]) {
+      let closed = 0
+      const show = (dismissable, visible = true) => {
+        cursor = 0
+        const modal = sheet({ visible, onClose() { closed++ }, dismissable, title: '审阅' })
+        const content = nodes(modal).flatMap(node =>
+          typeof node.type === 'function' && node.type !== TextButton ? nodes(node.type(node.props)) : [node])
+        return {
+          back: modal.props.onRequestClose,
+          panel: content.find(node => node.props.accessibilityViewIsModal),
+          backdrop: content.find(node => node.props.accessibilityLabel === '关闭'),
+          cancel: content.find(node => node.type === TextButton && node.props.title === '取消'),
+        }
+      }
+      const locked = show(false)
+      locked.back()
+      locked.panel?.props.onAccessibilityEscape?.()
+      locked.cancel?.props.onPress()
+      locked.backdrop?.props.onPress?.()
+      assert.equal(closed, 0, sheet.name)
+      assert.ok(!locked.backdrop || locked.backdrop.props.disabled && !locked.backdrop.props.accessible, sheet.name)
+      if (sheet === PageSheet) assert.equal(locked.cancel.props.disabled, true)
+      const hidden = show(true, false)
+      hidden.back()
+      assert.equal(hidden.panel.props.onAccessibilityEscape, undefined)
+      assert.equal(hidden.backdrop, undefined)
+      assert.equal(closed, 0)
+      const open = show(true)
+      open.back()
+      open.panel.props.onAccessibilityEscape()
+      if (sheet === PageSheet) open.cancel.props.onPress()
+      else open.backdrop.props.onPress()
+      assert.equal(closed, 3, sheet.name)
+    }
+  `)
+})
+
+test('a blocked drag settles at the current detent, including a lock during the gesture and a changed viewport', () => {
+  withKit(`
+    const { DetentSheet } = require('./DetentSheet')
+    effects = true
+    let closed = 0
+    const levels = []
+    const show = (dismissable, detent = 'half') => {
+      cursor = 0
+      const modal = DetentSheet({ visible: true, dismissable, detent, onClose() { closed++ },
+        onDetentChange: next => levels.push(next), footer: '操作', children: '草稿' })
+      const frame = nodes(modal).find(node => node.props.onLayout)
+      const panel = frame.props.children
+      const view = panel.type(panel.props)
+      const grip = nodes(view).find(node => node.props.onPanResponderMove).props
+      const height = view.props.style.height
+      return { grip, height, resize: height => frame.props.onLayout({ nativeEvent: { layout: { height } } }) }
+    }
+    const { grip, height, resize } = show(true)
+    const down = { dy: 620, vy: 0 }
+    assert.equal(height.value, 491)
+    grip.onPanResponderMove(null, down)
+    assert.equal(height.value, 0)
+    assert.equal(show(false).grip.onPanResponderRelease, grip.onPanResponderRelease)
+    grip.onPanResponderMove(null, down)
+    grip.onPanResponderRelease(null, down)
+    assert.equal(closed, 0)
+    assert.equal(height.value, 491)
+    resize(508)
+    show(false)
+    grip.onPanResponderMove(null, down)
+    grip.onPanResponderTerminate()
+    assert.equal(height.value, 310)
+    resize(800)
+    show(false, 'full')
+    assert.equal(height.value, 744)
+    grip.onPanResponderRelease(null, down)
+    assert.deepEqual(levels, ['half'])
+    show(true)
+    grip.onPanResponderRelease(null, down)
+    assert.equal(closed, 1)
+  `)
+})
+
+test('reduced motion skips sheet slides and detent animations', () => {
+  withKit(`
+    effects = reduceMotion = true
+    const { Platform } = require('react-native')
+    const { Sheet, PageSheet } = require('./kit')
+    const { DetentSheet } = require('./DetentSheet')
+    for (const sheet of [Sheet, PageSheet, DetentSheet]) {
+      state.length = 0
+      function show() {
+        cursor = 0
+        return sheet({ visible: true, onClose() {}, dismissable: false })
+      }
+      show()
+      await Promise.resolve()
+      const modal = show()
+      assert.equal(modal.props.animationType, 'none', sheet.name)
+      if (sheet === DetentSheet) {
+        durations.length = 0
+        const panel = nodes(modal).find(node => node.props.onLayout).props.children
+        const view = panel.type(panel.props)
+        const grip = nodes(view).find(node => node.props.onPanResponderMove).props
+        grip.onPanResponderMove(null, { dy: 120 })
+        grip.onPanResponderTerminate()
+        assert.equal(view.props.style.height.value, 491)
+        assert.ok(durations.every(ms => ms === 0))
+      }
+    }
+    // Switching from slide to none mid-entry prevents react-native-web from activating Escape.
+    Platform.OS = 'web'
+    globalThis.window = { matchMedia: query => ({ matches: query === '(prefers-reduced-motion: reduce)' }) }
+    assert.equal(Sheet({ visible: true, onClose() {} }).props.animationType, 'none')
+  `)
+})
+
+test('web reduced motion can unmount when matchMedia supplies no subscription', () => {
+  withKit(`
+    const { Platform, AccessibilityInfo } = require('react-native')
+    Platform.OS = 'web'
+    globalThis.window = {}
+    AccessibilityInfo.addEventListener = () => undefined
+    effects = true
+    assert.equal(require('./kit').useReducedMotion(), true)
+    for (const cleanup of cleanups) cleanup?.()
+    await Promise.resolve()
+    assert.equal(state[0], true)
+  `)
+})
 
 test('run and team groups preserve accessibility, scaling, and row interactions', () => {
   withKit(`
@@ -105,7 +266,7 @@ test('search variants retain focus, accessible names, clearing and touch targets
     const ref = { current: null }
     const calls = []
     for (const [variant, height, target] of [
-      ['default', 40, 18], ['outlined', 44, 44], ['floating', 52, 36],
+      ['default', 44, 44], ['outlined', 44, 44], ['floating', 52, 52],
     ]) {
       const render = value => SearchField({
         variant, value, inputRef: ref, focused: true, placeholder: '查找', accessibilityLabel: '搜索材料',
@@ -114,6 +275,8 @@ test('search variants retain focus, accessible names, clearing and touch targets
       })
       const root = render('文件')
       assert.equal(Object.assign({}, ...root.props.style).height, height)
+      const frame = Object.assign({}, ...root.props.style)
+      if (variant === 'outlined') assert.equal(frame.outlineWidth, 1.5)
       const input = nodes(root).find(n => n.type === 'TextInput').props
       assert.equal(input.ref, ref)
       assert.equal(input.accessibilityLabel, '搜索材料')
@@ -122,10 +285,67 @@ test('search variants retain focus, accessible names, clearing and touch targets
       input.onChangeText('任务')
       const clear = nodes(root).find(n => n.props.accessibilityLabel === '清除搜索')
       assert.equal(clear.props.style.width, target)
+      assert.equal(clear.props.style.height, height)
+      assert.ok(clear.props.style.height <= frame.height - 2 * (frame.borderWidth ?? 0))
+      assert.ok((clear.props.style.marginRight ?? 0) >= 0)
+      ref.current = { isFocused: () => true, focus: () => calls.push('refocus') }
       clear.props.onPress()
       input.onBlur()
       assert.deepEqual(calls.splice(0), ['focus', '任务', '', 'blur'])
       assert.ok(!nodes(render('')).some(n => n.props.accessibilityLabel === '清除搜索'))
+    }
+  `)
+})
+
+test('clearing a search restores the input immediately and leaves the next focus decision to its owner', () => {
+  withKit(`
+    const { SearchField } = require('./kit')
+    for (const variant of ['default', 'outlined', 'floating']) {
+      const calls = []
+      const inputRef = variant === 'outlined' ? { current: null } : undefined
+      const root = SearchField({
+        variant, value: '文件', placeholder: '查找', inputRef,
+        onChangeText(value) {
+          calls.push(value)
+          ref.current = { focus: () => calls.push('other field') }
+        },
+      })
+      const ref = nodes(root).find(n => n.type === 'TextInput').props.ref
+      ref.current = { isFocused: () => false, focus: () => calls.push('focus') }
+      nodes(root).find(n => n.props.accessibilityLabel === '清除搜索').props.onPress()
+      assert.deepEqual(calls, ['focus', ''])
+    }
+  `)
+})
+
+test('web search shows focus and pointer clearing avoids a blur', () => {
+  withKit(`
+    const { SearchField } = require('./kit')
+    require('react-native').Platform.OS = 'web'
+    const calls = []
+    const inputRef = { current: { isFocused: () => true, focus: () => calls.push('focus') } }
+    for (const variant of ['default', 'outlined', 'floating']) {
+      const render = () => {
+        cursor = 0
+        const root = SearchField({
+          variant, inputRef, value: '文件', placeholder: '查找', onChangeText: value => calls.push(value),
+          onFocus: () => calls.push('in'), onBlur: () => calls.push('out'),
+        })
+        return {
+          style: Object.assign({}, ...root.props.style),
+          input: nodes(root).find(n => n.type === 'TextInput').props,
+          clear: nodes(root).find(n => n.props.accessibilityLabel === '清除搜索').props,
+        }
+      }
+      const before = render()
+      before.input.onFocus()
+      const active = render()
+      assert.ok(active.style.outlineWidth > 0)
+      active.clear.onPointerDown({ preventDefault: () => calls.push('retain') })
+      active.clear.onPress()
+      active.input.onBlur()
+      assert.deepEqual(calls.splice(0), ['in', 'retain', '', 'out'])
+      assert.deepEqual(render().style, before.style)
     }
   `)
 })
@@ -137,14 +357,54 @@ test('read-only searches cannot be cleared in any variant', () => {
       const calls = []
       const root = SearchField({
         variant, value: '文件', placeholder: '查找', editable: false, onChangeText: value => calls.push(value),
+        inputRef: { current: { isFocused: () => false, focus: () => calls.push('focus') } },
       })
       const clear = nodes(root).find(n => n.props.accessibilityLabel === '清除搜索').props
       assert.equal(nodes(root).find(n => n.type === 'TextInput').props.editable, false)
+      clear.onPointerDown?.({ preventDefault: () => calls.push('retain') })
       clear.onPress?.()
       assert.deepEqual(calls, [])
       assert.equal(clear.disabled, true)
       assert.equal(clear.accessibilityState.disabled, true)
     }
+  `)
+})
+
+test('loading and busy buttons expose one named status, while decorative spinners stay hidden', () => {
+  withKit(`
+    const { Loading, Button, Spinner } = require('./kit')
+    for (const label of [undefined, '正在读取输出']) {
+      const progress = Loading({ label }).props
+      assert.equal(progress.accessibilityRole, 'progressbar')
+      assert.equal(progress.accessibilityLabel, label ?? '正在加载')
+      assert.equal(progress.accessibilityState.busy, true)
+      assert.equal(progress['aria-busy'], true)
+    }
+    assert.equal(Spinner({}).props['aria-hidden'], true)
+    const submitting = Button({ title: '保存', busy: true })
+    assert.equal(submitting.props.accessibilityLabel, '保存')
+    assert.equal(submitting.props['aria-busy'], true)
+    assert.equal(nodes(submitting).find(n => n.type === 'ActivityIndicator').props['aria-hidden'], true)
+  `)
+})
+
+test('switch honors reduce motion, checked state and disabled input', () => {
+  withKit(`
+    effects = reduceMotion = true
+    const changes = []
+    const render = (value, disabled) => {
+      cursor = 0
+      return Switch({ label: '启用勿扰时段', value, disabled, onValueChange: v => changes.push(v) }).props
+    }
+    render(false, false).onPress()
+    await Promise.resolve()
+    durations.length = 0
+    const off = render(true, true)
+    assert.equal(off.accessibilityRole, 'switch')
+    assert.deepEqual(off.accessibilityState, { checked: true, disabled: true })
+    assert.ok(durations.every(ms => ms === 0))
+    off.onPress?.()
+    assert.deepEqual(changes, [true])
   `)
 })
 

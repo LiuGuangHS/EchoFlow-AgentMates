@@ -1,6 +1,14 @@
 import { formatDuration } from './dashboard'
 import type { ScheduledTask, TaskRun } from './operations'
-import { dateTimeInZone, parseCron, upcomingTaskRun } from '../../../src/shared/taskSchedule'
+import {
+  dateTimeInZone,
+  hostClockNotes,
+  parseCron,
+  pendingTaskRun,
+  upcomingTaskRun,
+  validScheduleInstant,
+  validScheduleTimeZone,
+} from '../../../src/shared/taskSchedule'
 export { taskIsActive } from '../../../src/shared/taskSchedule'
 
 /**
@@ -65,19 +73,48 @@ export function isClockValid(time: string) {
   return !!match && Number(match[1]) <= 23 && Number(match[2]) <= 59
 }
 
-type LegacyTaskMode = 'once' | 'recurring'
+export type LegacyTaskMode = 'once' | 'recurring'
 
-/** Tool lists omit recurring even for repeating tasks. Only full host records have a default. */
+/** Only full host records have a default when the projection is absent. */
 export function legacyTaskMode(task: Partial<ScheduledTask>): LegacyTaskMode | undefined {
-  if (task.schedule !== undefined || typeof task.id !== 'string' || !task.id ||
+  if (task.schedule !== undefined) return
+  if (task.cronRunsOnce === true) return 'once'
+  if (typeof task.id !== 'string' || !task.id ||
       typeof task.prompt !== 'string' || !Number.isFinite(task.createdAt) || !task.cron) return
   if (task.recurring === true) return 'recurring'
   if (task.recurring === false || task.recurring === undefined) return 'once'
 }
 
+/** Compare the rules themselves. Only the host knows its local clock. */
+export function legacyConversionSummary(task: Pick<ScheduledTask, 'cron'> & Partial<ScheduledTask>, schedule: NonNullable<ScheduledTask['schedule']>) {
+  const original = task.schedule?.kind === 'cron' ? task.schedule : undefined
+  const zone = original ? original.timeZone || '时区无效' : '电脑本地时间'
+  const mode = task.cronRunsOnce === true ? 'once' : legacyTaskMode(task)
+  const current = mode === 'once' ? '仅一次' : mode === 'recurring' ? '循环' : '次数未提供'
+  const lines = [
+    `原规则 · ${zone} · ${current}\n${original?.expression ?? task.cron}`,
+    schedule.kind === 'once'
+      ? `新规则 · ${schedule.timeZone} · 仅一次\n${dateTimeInZone(schedule.runAt, schedule.timeZone).replace('T', ' ')}（${schedule.runAt}）`
+      : `新规则 · ${schedule.timeZone} · 循环\n${schedule.expression}`,
+  ]
+  // Both structured rules already use the same weekday and calendar semantics.
+  if (original) return lines.join('\n')
+  const notes = {
+    hostSunday: '原规则的星期 7 不匹配，周日用 0 表示。',
+    zonedSunday: '新规则中，选中的星期 7 与 0 合并为周日。',
+    hostCalendarStep: '原规则的日期和月份步长 */N 从 N 起算。',
+    zonedCalendarStep: '新规则的日期和月份步长 */N 从 1 起算。',
+    zeroStep: '分钟、小时和星期的步长 */N 从 0 起算。',
+    rangeStep: '范围步长从范围起点算起。',
+    dayIntersection: '同时指定日期和星期时，日期和星期必须同时满足。',
+  }
+  for (const key of hostClockNotes(task.cron, schedule)) lines.push(notes[key])
+  return lines.join('\n')
+}
+
 /** Separate recurrence and clock captions; preserve unknown expressions verbatim. */
-export function scheduleParts(cron: string, legacy?: LegacyTaskMode) {
-  const once = legacy === 'once'
+export function scheduleParts(cron: string, legacy?: LegacyTaskMode, cronRunsOnce = false) {
+  const once = legacy === 'once' || cronRunsOnce === true
   const parsed = parseDailyCron(cron)
   if (!parsed) {
     const weekly = parseWeeklyCron(cron, legacy !== undefined)
@@ -99,11 +136,17 @@ export function scheduleParts(cron: string, legacy?: LegacyTaskMode) {
 
 const isWorkday = (date: Date) => date.getDay() >= 1 && date.getDay() <= 5
 
+function scheduleClockError(schedule: ScheduledTask['schedule']) {
+  if (!schedule) return
+  if (!validScheduleTimeZone(schedule.timeZone)) return { repeat: '时区无效', time: schedule.kind === 'cron' ? schedule.expression : '' }
+  if (schedule.kind === 'once' && !validScheduleInstant(schedule.runAt)) return { repeat: '仅一次', time: '日期无效' }
+}
+
 /** 任务沿用服务端的下次时间，旧 Cron 字符串按手机本地时区计算。 */
 export function nextRunAt(cron: string | ScheduledTask, now = new Date()): Date | null {
   if (typeof cron !== 'string') {
     const at = upcomingTaskRun(cron, now.getTime())
-    return at === null ? null : new Date(at)
+    return at === null ? null : toDate(at)
   }
   const parsed = parseDailyCron(cron)
   if (!parsed) {
@@ -167,11 +210,34 @@ export function nextDayLabel(value: Date, now = new Date()) {
   return `${value.getMonth() + 1}/${value.getDate()}`
 }
 
+/** 列表和详情已展示计划时区，设备摘要需要单独标出。 */
+export function pendingRunLabel(tasks: readonly ScheduledTask[], now: Date, summary = false) {
+  const pending = pendingTaskRun(tasks, now.getTime())
+  if (!pending) return ''
+  if (pending.kind === 'due') return '等待调度'
+  const { at, timeZone } = pending
+  const original = new Date(at)
+  let time: string
+  if (timeZone) {
+    const wall = dateTimeInZone(original.toISOString(), timeZone)
+    const today = dateTimeInZone(now.toISOString(), timeZone)
+    if (!wall || !today) return ''
+    time = wall.slice(0, 10) === today.slice(0, 10) ? wall.slice(11) : wall.replace('T', ' ')
+    if (summary) time += ` ${timeZone}`
+  } else {
+    time = dayOffset(original, now) === 0 ? clockLabel(original) : dayTimeLabel(original, now)
+  }
+  return summary ? `会话忙，已顺延 · 原定${time}` : `会话忙碌，已顺延 · 原定 ${time}`
+}
+
 /** The next occurrence caption uses the plan's timezone, like its clock above it. */
-export function taskNextRunLabel(task: ScheduledTask, next: Date, now = new Date()) {
+export function taskNextRunLabel(task: ScheduledTask, next: Date | null, now = new Date()) {
+  if (!next || next <= now) return pendingRunLabel([task], now)
+  if (!toDate(next) || !toDate(now) || scheduleClockError(task.schedule)) return ''
   if (!task.schedule) return `${nextDayLabel(next, now)} ${clockLabel(next)}`
   const wall = dateTimeInZone(next.toISOString(), task.schedule.timeZone)
   const today = dateTimeInZone(now.toISOString(), task.schedule.timeZone)
+  if (!wall || !today) return ''
   const offset = (Date.parse(wall.slice(0, 10)) - Date.parse(today.slice(0, 10))) / 86400000
   const date = new Date(`${wall}:00Z`)
   const day = offset === 0 ? (date.getUTCHours() >= 18 ? '今晚' : '今天') : offset === 1 ? '明天'
@@ -185,6 +251,10 @@ export function latestRunLine(
   cron: string | ScheduledTask,
   now = new Date()
 ): { tone: Tone; text: string } {
+  if (typeof cron !== 'string' && run?.status !== 'running') {
+    const pending = pendingRunLabel([cron], now)
+    if (pending) return { tone: 'attn', text: pending }
+  }
   if (!run) return { tone: 'none', text: '还没有执行记录' }
   const at = dayTimeLabel(run.startedAt, now)
   if (run.status === 'failed')
@@ -201,8 +271,10 @@ export function latestRunLine(
 }
 
 export function taskScheduleParts(task: Pick<ScheduledTask, 'cron'> & Partial<ScheduledTask>) {
+  const error = scheduleClockError(task.schedule)
+  if (error) return error
   if (task.schedule?.kind === 'once') return { repeat: '仅一次', time: dateTimeInZone(task.schedule.runAt, task.schedule.timeZone).replace('T', ' ') }
-  return scheduleParts(task.schedule?.expression ?? task.cron, legacyTaskMode(task))
+  return scheduleParts(task.schedule?.expression ?? task.cron, legacyTaskMode(task), task.cronRunsOnce)
 }
 
 const firstLine = (text?: string) =>

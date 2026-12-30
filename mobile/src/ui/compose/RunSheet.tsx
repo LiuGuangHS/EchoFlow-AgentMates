@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Alert, Platform, Pressable, View } from 'react-native'
 import { openDeviceSettings } from '../navigation'
 import { Text } from '../Text'
@@ -105,6 +105,77 @@ function ModeRow({ id, title, description, selected, disabled, onPress }: {
   )
 }
 
+function useModeConfirmation({ owner, visible, mode, workDir, blocked, local, onMode }: {
+  owner: ApiClient | AntigravityView['configuration'] | null
+  visible: boolean
+  mode?: PermissionMode
+  workDir?: string
+  blocked?: string
+  local?: boolean
+  onMode(value: PermissionMode): void
+}) {
+  // 确认仅对打开弹框时的连接、目录和本次可选状态有效，同一目标仍用最新回调。
+  const directory = projectKey(workDir?.trim() ?? '')
+  const selection = useMemo(
+    () => ({ owner, directory, visible, mode, blocked }),
+    [owner, directory, visible, mode, blocked]
+  )
+  const latest = useRef<{ selection: typeof selection; onMode: typeof onMode } | null>(null)
+  const pending = useRef<symbol | null>(null)
+  const [webPrompt, setWebPrompt] = useState<{
+    selection: typeof selection
+    copy: ReturnType<typeof modeConfirmation>
+    finish(confirmed: boolean): void
+  }>()
+  useLayoutEffect(() => {
+    if (!selection.visible || selection.blocked) return
+    latest.current = { selection, onMode }
+    return () => { latest.current = null }
+  }, [selection, onMode])
+  function cancel() {
+    pending.current = null
+    if (Platform.OS === 'web') setWebPrompt(undefined)
+  }
+  function chooseMode(next: PermissionMode) {
+    if (latest.current?.selection !== selection) return
+    pending.current = null
+    const change = modeChange(next, mode)
+    if (change === 'apply') latest.current.onMode(next)
+    if (change !== 'confirm' || !owner) return
+    const copy = modeConfirmation(next === 'auto' ? 'auto' : 'bypassPermissions', workDir, local)
+    const prompt = Symbol(next)
+    pending.current = prompt
+    const finish = (confirmed: boolean) => {
+      if (pending.current !== prompt || latest.current?.selection !== selection) return
+      pending.current = null
+      if (Platform.OS === 'web') setWebPrompt(undefined)
+      if (confirmed) latest.current.onMode(next)
+    }
+    // react-native-web 的 Alert.alert 是空实现。会话和新任务共用同一确认。
+    if (Platform.OS === 'web') {
+      setWebPrompt({ selection, copy, finish })
+      return
+    }
+    Alert.alert(copy.title, copy.message, [
+      { text: '取消', style: 'cancel', onPress: () => finish(false) },
+      { text: copy.confirm, style: copy.destructive ? 'destructive' : 'default', onPress: () => finish(true) },
+    ])
+  }
+  function isCurrent() {
+    return latest.current?.selection === selection
+  }
+  const prompt = webPrompt?.selection === selection ? webPrompt : undefined
+  const sheet = prompt && (
+    <DetentSheet visible={visible} onClose={() => prompt.finish(false)} title={prompt.copy.title} initialDetent="full">
+      <Callout>{prompt.copy.message}</Callout>
+      <Button title={prompt.copy.confirm} size="lg" variant={prompt.copy.destructive ? 'destructive' : 'primary'}
+        onPress={() => prompt.finish(true)} />
+      <Button title="取消" size="lg" variant="secondary" onPress={() => prompt.finish(false)} />
+    </DetentSheet>
+  )
+  return { chooseMode, isCurrent, cancel, sheet }
+}
+
 type RuntimeChange = Extract<ClientMessage, { type: 'set_permission_mode' | 'set_antigravity_config' }>
 
 export function AntigravitySheet({ visible, onClose, view, model, mode, workDir, blocked, error, onChange }: {
@@ -120,35 +191,20 @@ export function AntigravitySheet({ visible, onClose, view, model, mode, workDir,
 }) {
   const config = view.configuration
   const reason = blocked || (!view.canConfigure ? '请在电脑上更改' : undefined)
-  const selection = useMemo(
-    () => Symbol(`${visible}:${reason ?? ''}:${mode ?? ''}:${workDir ?? ''}:${view.configuration ? 'configured' : 'unconfigured'}:${view.canConfigure}`),
-    [visible, reason, mode, workDir, view.configuration, view.canConfigure]
-  )
-  const current = useRef<symbol | undefined>(undefined)
-  useEffect(() => {
-    if (visible && !reason) current.current = selection
-    return () => { current.current = undefined }
-  }, [selection, visible, reason])
-  function chooseMode(next: PermissionMode) {
-    if (current.current !== selection || !config?.permissionModes.some(item => item === next)) return
-    let confirmed = false
-    const apply = () => {
-      if (confirmed || current.current !== selection) return
-      confirmed = true
-      onChange({ type: 'set_permission_mode', mode: next })
-    }
-    const action = modeChange(next, mode)
-    if (action === 'apply') apply()
-    if (action !== 'confirm') return
-    const copy = modeConfirmation(next === 'auto' ? 'auto' : 'bypassPermissions', workDir)
-    Alert.alert(copy.title, copy.message, [
-      { text: '取消', style: 'cancel' },
-      { text: copy.confirm, style: copy.destructive ? 'destructive' : 'default', onPress: apply },
-    ])
+  const { chooseMode, isCurrent, cancel, sheet } = useModeConfirmation({
+    owner: config, visible, mode, workDir, blocked: reason,
+    onMode(next) {
+      if (config?.permissionModes.some(mode => mode === next)) onChange({ type: 'set_permission_mode', mode: next })
+    },
+  })
+  function close() {
+    cancel()
+    onClose()
   }
+  if (sheet) return sheet
   return (
-    <DetentSheet visible={visible} onClose={onClose} title="Antigravity" initialDetent="full"
-      footer={<Button title="完成" size="lg" onPress={onClose} />}>
+    <DetentSheet visible={visible} onClose={close} title="Antigravity" initialDetent="full"
+      footer={<Button title="完成" size="lg" onPress={close} />}>
       {view.state === 'resume' ? <Callout>请在电脑上恢复这个会话。</Callout> : null}
       {view.configStatus === 'deferred' ? <Callout>本轮结束后应用新配置。</Callout> : null}
       {view.configStatus === 'failed' ? <Callout tone="error">电脑未能应用配置，请核对当前选项。</Callout> : null}
@@ -169,7 +225,7 @@ export function AntigravitySheet({ visible, onClose, view, model, mode, workDir,
                 <ModeRow key={option.value} title={option.name} description={option.description ?? ''}
                   selected={option.value === value} disabled={reason}
                   onPress={() => {
-                    if (current.current === selection && config && option.value !== value)
+                    if (isCurrent() && config && option.value !== value)
                       onChange({ type: 'set_antigravity_config', key, value: option.value, revision: config.revision })
                   }} />
               ))}
@@ -228,13 +284,21 @@ export function RunSheet({
   workDir?: string
 }) {
   const colors = useColors()
-  const [modelOpen, setModelOpen] = useState(false)
   const local = client?.host?.id === phoneId
+  const reasons = runSheetReasons({ lean, teams: 'on', disabled })
   // 每次打开都重读电脑上的来源和设置，丢掉上一次没保存的选择。
   const [shown, setShown] = useState(visible)
   const [epoch, setEpoch] = useState(0)
+  const opening = useMemo(() => ({ visible, client }), [visible, client])
+  // 旧手势不能把一次选择交给换过的连接、模型或重新解锁的底单。
+  const source = useMemo(
+    () => ({ opening, providerId: runtime?.providerId, modelId: runtime?.modelId, blocked: reasons.runtime }),
+    [opening, runtime?.providerId, runtime?.modelId, reasons.runtime]
+  )
+  const [modelSource, setModelSource] = useState<typeof source>()
+  const openSheet = useRef<{ opening: typeof opening; source?: typeof source; submitEffort?: () => void } | null>(null)
   // 滑动中的思考强度只记在这里，关掉底单时才提交（见 effortToCommit）。
-  const [effortDraft, setEffortDraft] = useState<string>()
+  const [draft, setEffortDraft] = useState<{ source: typeof source; value: string }>()
   if (shown !== visible) {
     setShown(visible)
     if (visible) {
@@ -242,55 +306,31 @@ export function RunSheet({
       setEffortDraft(undefined)
     }
   }
-  const reasons = runSheetReasons({ lean, teams: 'on', disabled })
-  // 确认仅对打开弹框时的连接、目录和本次可选状态有效，同一目标仍用最新回调。
-  const directory = projectKey(workDir?.trim() ?? '')
-  const selection = useMemo(
-    () => ({ client, directory, visible, mode, blocked: reasons.mode }),
-    [client, directory, visible, mode, reasons.mode]
-  )
-  const latest = useRef<{ selection: typeof selection; onMode: typeof onMode } | null>(null)
-  const pending = useRef<symbol | null>(null)
-  const [webPrompt, setWebPrompt] = useState<{
-    selection: typeof selection
-    copy: ReturnType<typeof modeConfirmation>
-    finish(confirmed: boolean): void
-  }>()
+  const { chooseMode, cancel, sheet } = useModeConfirmation({
+    owner: client, visible, mode, workDir, blocked: reasons.mode, local, onMode,
+  })
+  const effortDraft = draft?.source === source ? draft.value : undefined
   useLayoutEffect(() => {
-    if (!selection.visible || selection.blocked) return
-    latest.current = { selection, onMode }
-    return () => { latest.current = null }
-  }, [selection, onMode])
+    if (!opening.visible) return
+    openSheet.current = { opening }
+    return () => { openSheet.current = null }
+  }, [opening])
+  useLayoutEffect(() => {
+    const current = openSheet.current
+    if (!current) return
+    current.source = source
+    // 抓手可能仍持有上一帧的关闭回调。提交时只取最新可用的配置。
+    const next = effortToCommit({ runtime, draft: effortDraft, blocked: source.blocked })
+    current.submitEffort = next ? () => onRuntime(next) : undefined
+  })
   function close() {
-    pending.current = null
-    const next = effortToCommit({ runtime, draft: effortDraft, blocked: reasons.runtime })
-    if (next) onRuntime(next)
+    // 完成按钮和系统返回可能先后触发，只消费本次打开的草稿一次。
+    const current = openSheet.current
+    if (current?.opening !== opening) return
+    openSheet.current = null
+    cancel()
+    current.submitEffort?.()
     onClose()
-  }
-  function chooseMode(next: PermissionMode) {
-    if (latest.current?.selection !== selection) return
-    pending.current = null
-    const change = modeChange(next, mode)
-    if (change === 'apply') onMode(next)
-    if (change !== 'confirm' || !client) return
-    const copy = modeConfirmation(next === 'auto' ? 'auto' : 'bypassPermissions', workDir, local)
-    const prompt = Symbol(next)
-    pending.current = prompt
-    const finish = (confirmed: boolean) => {
-      if (pending.current !== prompt || latest.current?.selection !== selection) return
-      pending.current = null
-      if (Platform.OS === 'web') setWebPrompt(undefined)
-      if (confirmed) latest.current.onMode(next)
-    }
-    // react-native-web 的 Alert.alert 是空实现。新任务在原底单内完成同一次确认。
-    if (Platform.OS === 'web' && profile) {
-      setWebPrompt({ selection, copy, finish })
-      return
-    }
-    Alert.alert(copy.title, copy.message, [
-      { text: '取消', style: 'cancel', onPress: () => finish(false) },
-      { text: copy.confirm, style: copy.destructive ? 'destructive' : 'default', onPress: () => finish(true) },
-    ])
   }
   // 这里只用它查当前供应商和模型的能力；不带强度，改强度时不会重读整个目录、让滑块闪成转圈。
   const choice = useRuntimeChoice({
@@ -316,17 +356,7 @@ export function RunSheet({
     model: choice.model?.name ?? runtime?.modelId ?? (local ? '本机默认模型' : undefined),
   })
 
-  if (webPrompt?.selection === selection) {
-    const { copy, finish } = webPrompt
-    const cancel = () => finish(false)
-    return (
-      <DetentSheet visible={visible} onClose={cancel} title={copy.title} initialDetent="full">
-        <Callout>{copy.message}</Callout>
-        <Button title={copy.confirm} size="lg" variant={copy.destructive ? 'destructive' : 'primary'} onPress={() => finish(true)} />
-        <Button title="取消" size="lg" variant="secondary" onPress={cancel} />
-      </DetentSheet>
-    )
-  }
+  if (sheet) return sheet
 
   return (
     <DetentSheet
@@ -362,10 +392,11 @@ export function RunSheet({
           accessibilityState={{ disabled: !!reasons.runtime || !client }}
           disabled={!!reasons.runtime || !client}
           onPress={() => {
+            if (openSheet.current?.source !== source || reasons.runtime || !client) return
             if (needsProvider) {
               onClose()
               openDeviceSettings(phoneId, 'providers')
-            } else setModelOpen(true)
+            } else setModelSource(source)
           }}
           style={({ pressed }) => ({
             height: 52,
@@ -396,7 +427,8 @@ export function RunSheet({
             options={efforts}
             value={effortDraft ?? effortValue ?? ''}
             onChange={(value) => {
-              if (efforts.some((option) => option.value === value)) setEffortDraft(value)
+              if (openSheet.current?.source !== source || reasons.runtime) return
+              if (efforts.some((option) => option.value === value)) setEffortDraft({ source, value })
             }}
           />
         ) : effortWaiting ? (
@@ -430,13 +462,14 @@ export function RunSheet({
       <InlineError text={error} />
 
       <RuntimeSheet
-        visible={modelOpen}
-        onClose={() => setModelOpen(false)}
+        visible={modelSource === source}
+        onClose={() => setModelSource((current) => current === source ? undefined : current)}
         client={client}
         initial={runtime}
         warning={warning}
         onApply={(value, model) => {
-          setModelOpen(false)
+          if (openSheet.current?.source !== source || modelSource !== source) return
+          setModelSource(undefined)
           // 换了模型就以新模型的强度为准，之前滑的草稿作废。
           setEffortDraft(undefined)
           onRuntime(value, model)

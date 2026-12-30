@@ -42,17 +42,27 @@ function LiveMeta({
     return () => clearInterval(timer)
   }, [])
   const stats = captionTokens({ tokens, rate, compact })
+  const elapsed = since !== undefined ? elapsedLabel(since, now) : ''
+  const label = [
+    elapsed && `已运行 ${elapsed}`,
+    tokens !== undefined && `已输出约 ${formatTokenCount(tokens)} tokens`,
+  ].filter(Boolean).join('，')
   return (
-    <>
-      {since !== undefined ? (
+    <View
+      accessible
+      accessibilityRole="text"
+      accessibilityLabel={label}
+      style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}
+    >
+      {elapsed ? (
         <Mono style={{ flexShrink: 0, ...type.meta, color: colors.ink3 }}>
-          {`· ${elapsedLabel(since, now)}`}
+          {`· ${elapsed}`}
         </Mono>
       ) : null}
       {stats ? (
         <Mono style={{ flexShrink: 0, ...type.caption, color: colors.ink3 }}>{`· ${stats}`}</Mono>
       ) : null}
-    </>
+    </View>
   )
 }
 
@@ -81,20 +91,9 @@ export function StatusCaption({
   const showTokens = !attention && !compacting && typeof tokens === 'number' && tokens > 0
   const liveTokens = showTokens ? tokens : undefined
   const timed = startedAt !== undefined && !attention
-  const label = [
-    text,
-    timed ? `已运行 ${elapsedLabel(startedAt)}` : '',
-    liveTokens !== undefined ? `已输出约 ${formatTokenCount(liveTokens)} tokens` : '',
-  ]
-    .filter(Boolean)
-    .join('，')
+  const ObjectText = parts.mono ? Mono : Text
   return (
-    <View
-      accessibilityRole="text"
-      accessibilityLiveRegion="polite"
-      accessibilityLabel={label}
-      style={{ height: 24, paddingHorizontal: 10, flexDirection: 'row', alignItems: 'center', gap: 6 }}
-    >
+    <View style={{ height: 24, paddingHorizontal: 10, flexDirection: 'row', alignItems: 'center', gap: 6 }}>
       {attention ? (
         <View style={{ marginHorizontal: 2 }}>
           <HaloDot size={8} />
@@ -102,34 +101,33 @@ export function StatusCaption({
       ) : (
         <Spinner size={13} thickness={2.4} />
       )}
-      <Text
-        style={{
-          flexShrink: 0,
-          ...type.meta,
-          fontWeight: attention ? '600' : '400',
-          color: attention ? colors.attn : colors.ink3,
-        }}
+      <View
+        accessible
+        accessibilityRole="text"
+        accessibilityLiveRegion="polite"
+        accessibilityLabel={text}
+        style={{ flexShrink: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 6 }}
       >
-        {parts.lead}
-      </Text>
-      {parts.object ? (
-        parts.mono ? (
-          <Mono
+        <Text
+          style={{
+            flexShrink: 0,
+            ...type.meta,
+            fontWeight: attention ? '600' : '400',
+            color: attention ? colors.attn : colors.ink3,
+          }}
+        >
+          {parts.lead}
+        </Text>
+        {parts.object ? (
+          <ObjectText
             numberOfLines={1}
             ellipsizeMode="tail"
             style={{ flexShrink: 1, minWidth: 0, ...type.meta, color: attention ? colors.attn : colors.ink2 }}
           >
             {parts.object}
-          </Mono>
-        ) : (
-          <Text
-            numberOfLines={1}
-            style={{ flexShrink: 1, minWidth: 0, ...type.meta, color: attention ? colors.attn : colors.ink2 }}
-          >
-            {parts.object}
-          </Text>
-        )
-      ) : null}
+          </ObjectText>
+        ) : null}
+      </View>
       {timed || liveTokens !== undefined ? (
         <LiveMeta since={timed ? startedAt : undefined} tokens={liveTokens} compact={!!parts.object} />
       ) : null}

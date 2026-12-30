@@ -563,8 +563,8 @@ test('Android downloads the selected literal percent escapes from the phone work
   `)
 })
 
-test('Android saves the full phone file without a share target and waits for the new copy', () => {
-  phoneScreen(saveSetup + `
+test.each(['@phone', 'paired'])('Android saves the full file from %s without a share target and waits for the new copy', host => {
+  phoneScreen("route.host = '" + host + "'\n" + saveSetup + `
     let finish, pickCount = 0
     Directory.pickDirectoryAsync = async () => { pickCount++; return folder }
     target.write = bytes => new Promise(resolve => { written.push(bytes); finish = resolve })
@@ -749,7 +749,9 @@ test('paired Android and iOS previews still share a completed cache file', () =>
     for (const os of ['android', 'ios']) {
       Platform.OS = os
       const file = await open('file')
-      const action = file.render().props.right
+      const right = file.render().props.right
+      const action = find(right, 'IconButton', '存储或分享文件')
+      assert.equal(!!find(right, 'TextButton', '另存为'), os === 'android')
       assert.equal(action.props.label, '存储或分享文件')
       action.props.onPress()
       await tick()

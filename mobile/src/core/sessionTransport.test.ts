@@ -2305,6 +2305,147 @@ describe('resumable streams', () => {
     return { socket, next }
   }
 
+  test.each(['first', 'direct', 'steer'])('a correlated CLI refusal after resume returns the %s input exactly once', async kind => {
+    const h = harness(undefined, undefined, undefined, { streams: true })
+    try {
+      const { socket, next } = await readyStream(h)
+      let seq = next
+      if (kind === 'steer') socket.frame(seq++, { type: 'status', state: 'streaming' })
+      const message = { type: 'user_message', content: 'same' } as const
+      let restored = 0
+      const onRejected = () => { restored++ }
+      const sent = kind === 'steer' ? h.transport.steer(message, undefined, onRejected)
+        : h.transport.send(message, { firstTask: kind === 'first', onRejected })
+      expect(sent).toBe(true)
+      const wire = socket.sent.at(-1) as { clientMessageId: string }
+      expect(wire.clientMessageId).toMatch(/^[\w-]{1,128}$/)
+      const id = wire.clientMessageId
+      socket.frame(seq++, { type: 'status', state: 'thinking', clientMessageId: id, stopTurnId: 'own' })
+      const refusal = { type: 'error', code: 'USER_TURN_FAILED', retryable: true, message: 'refused', clientMessageId: id }
+      socket.frame(seq++, { ...refusal, clientMessageId: 'earlier' })
+      socket.frame(seq++, { ...refusal, retryable: false })
+      socket.frame(seq++, { ...refusal, requestId: 'tool', permissionType: 'tool' })
+      expect(restored).toBe(0)
+      expect(h.transport.state.items.at(-1)?.pending).toBe(true)
+      socket.drop()
+      h.timers.advance(500)
+      await flush()
+      const resumed = h.sockets.at(-1)!
+      resumed.open()
+      resumed.attach({ resumed: true, next: seq, last: seq, cack: 0 })
+      resumed.frame(seq++, refusal)
+      resumed.frame(seq++, refusal)
+      expect(restored).toBe(1)
+      expect(resumed.sent.filter(item => item.type === 'user_message')).toHaveLength(0)
+      expect(h.transport.state.items.some(item => item.type === 'user')).toBe(false)
+      expect(h.transport.state.error?.code).toBe('USER_TURN_FAILED')
+      if (kind === 'steer') expect(h.transport.state.turnActive).toBe(true)
+      resumed.frame(seq++, { type: 'status', state: 'idle' })
+      expect(h.transport.send(message, { onRejected })).toBe(true)
+      const retry = resumed.sent.at(-1) as { clientMessageId: string }
+      expect(retry.clientMessageId).not.toBe(id)
+      resumed.frame(seq++, refusal)
+      resumed.frame(seq++, { type: 'user_message_replay', content: 'same', messageUuid: 'accepted' })
+      resumed.frame(seq++, { ...refusal, clientMessageId: retry.clientMessageId })
+      expect(restored).toBe(1)
+      expect(h.transport.state.items.at(-1)?.delivery).toBe('confirmed')
+    } finally { h.transport.dispose() }
+  })
+
+  test('a permanent CLI startup refusal restores the draft and asks for authoritative turn state', async () => {
+    const h = harness()
+    try {
+      const socket = await h.ready()
+      let restored = 0
+      const message = { type: 'user_message', content: 'draft' } as const
+      expect(h.transport.send(message, { onRejected() { restored++ } })).toBe(true)
+      const { clientMessageId } = socket.sent.at(-1) as { clientMessageId: string }
+      const refusal = { type: 'error', code: 'CLI_SPAWN_FAILED', message: 'failed', retryable: false, clientMessageId } as const
+      const before = socket.sent.length
+      socket.receive({ ...refusal, replyAnchor: null })
+      socket.receive({ ...refusal, clientMessageId: 'invalid id' })
+      expect(restored).toBe(0)
+      socket.receive(refusal)
+      socket.receive(refusal)
+      expect(restored).toBe(1)
+      expect(socket.sent.slice(before)).toEqual([{ type: 'sync_state' }])
+      socket.receive({ type: 'session_state', turnState: 'idle', activeBackgroundTaskIds: [] })
+      expect(h.transport.send(message)).toBe(true)
+    } finally { h.transport.dispose() }
+  })
+
+  test('a previous completion cannot let another send displace a CLI follow-up awaiting admission', async () => {
+    const h = harness()
+    try {
+      const socket = await h.ready()
+      socket.receive({ type: 'status', state: 'streaming' })
+      const message = { type: 'user_message', content: 'follow up' } as const
+      let restored = 0
+      expect(h.transport.steer(message, undefined, () => { restored++ })).toBe(true)
+      const { clientMessageId } = socket.sent.at(-1) as { clientMessageId: string }
+      socket.receive({ type: 'message_complete', usage: { input_tokens: 1, output_tokens: 1 } })
+      expect(h.transport.send(message)).toBe(false)
+      socket.receive({ type: 'error', code: 'RUNTIME_BUSY', message: 'try again', clientMessageId })
+      expect(restored).toBe(1)
+      expect(h.transport.send(message)).toBe(true)
+    } finally { h.transport.dispose() }
+  })
+
+  test('a superseded CLI refusal leaves the newer turn running and refreshes its status once', async () => {
+    const h = harness()
+    try {
+      const socket = await h.ready()
+      socket.receive({ type: 'connected', sessionId: 'session', stopTurnId: null })
+      const message = { type: 'user_message', content: 'superseded' } as const
+      let restored = 0
+      expect(h.transport.send(message, { onRejected() { restored++ } })).toBe(true)
+      const { clientMessageId } = socket.sent.at(-1) as { clientMessageId: string }
+      socket.receive({ type: 'status', state: 'thinking', stopTurnId: 'own', clientMessageId })
+      socket.receive({ type: 'status', state: 'streaming', stopTurnId: 'different' })
+      const before = socket.sent.length
+      const refusal = { type: 'error', code: 'RUNTIME_BUSY', message: 'busy', clientMessageId } as const
+      socket.receive(refusal)
+      socket.receive(refusal)
+      expect(restored).toBe(1)
+      expect(h.transport.state).toMatchObject({ status: 'streaming', turnActive: true, stopTurnId: 'different' })
+      expect(h.transport.send(message)).toBe(false)
+      expect(socket.sent.slice(before)).toEqual([{ type: 'sync_state' }])
+    } finally { h.transport.dispose() }
+  })
+
+  test('a refused CLI steer preserves the assistant stream and pending permission', async () => {
+    const h = harness()
+    try {
+      const socket = await h.ready()
+      socket.receive({ type: 'content_delta', text: 'Working' })
+      let restored = 0
+      expect(h.transport.steer({ type: 'user_message', content: 'follow up' }, undefined, () => { restored++ })).toBe(true)
+      const { clientMessageId } = socket.sent.at(-1) as { clientMessageId: string }
+      socket.receive({ type: 'permission_request', requestId: 'other', toolName: 'Read', input: {} })
+      socket.receive({ type: 'error', code: 'CONFLICT', retryable: true, message: 'retry', clientMessageId })
+      socket.receive({ type: 'content_delta', text: ' now' })
+      expect(restored).toBe(1)
+      expect(h.transport.state.permissions[0]?.requestId).toBe('other')
+      expect(h.transport.state.items.find(item => item.type === 'assistant')?.text).toBe('Working now')
+    } finally { h.transport.dispose() }
+  })
+
+  test('only the CLI turn announced for this input can confirm an identical first draft', async () => {
+    const h = harness()
+    try {
+      const socket = await h.ready()
+      let restored = 0
+      h.transport.send({ type: 'user_message', content: 'repeat' }, { firstTask: true, onRejected() { restored++ } })
+      const { clientMessageId } = socket.sent.at(-1) as { clientMessageId: string }
+      socket.receive({ type: 'status', state: 'thinking', stopTurnId: 'own', clientMessageId })
+      socket.receive({ type: 'user_message_replay', content: 'repeat', messageUuid: 'other' })
+      expect(h.transport.state.items[0]?.pending).toBe(true)
+      socket.receive({ type: 'error', code: 'CLI_NOT_RUNNING', message: 'not delivered', clientMessageId })
+      expect(restored).toBe(1)
+      expect(h.transport.state.items.filter(item => item.type === 'user').map(item => item.sourceMessageId)).toEqual(['other'])
+    } finally { h.transport.dispose() }
+  })
+
   test('a targeted stop stays on its original turn and is never replayed over a replacement', async () => {
     const h = harness(undefined, undefined, undefined, { streams: true })
     await flush()

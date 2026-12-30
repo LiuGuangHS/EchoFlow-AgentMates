@@ -1,14 +1,19 @@
-import { useEffect, useState } from 'react'
-import { Linking, Pressable, View } from 'react-native'
+import { useEffect, useState, type ComponentRef, type Ref } from 'react'
+import { Linking, Pressable, View, type GestureResponderEvent } from 'react-native'
 import type { ComposerVoiceDictation } from '../../core/useVoiceDictation'
 import { Text } from '../Text'
 import { type } from '../palette'
 import { Icon, Mono, Spinner, TextButton, useColors } from '../kit'
 
-export function VoiceMicrophone({ blocked, onPress }: { blocked: boolean, onPress(): void }) {
+export function VoiceMicrophone({ blocked, onPress, buttonRef }: {
+  blocked: boolean
+  onPress(): void
+  buttonRef?: Ref<ComponentRef<typeof Pressable>>
+}) {
   const colors = useColors()
   return (
     <Pressable
+      ref={buttonRef}
       accessibilityRole="button"
       accessibilityLabel="语音输入"
       accessibilityState={{ disabled: blocked }}
@@ -135,7 +140,12 @@ export function VoiceRecordingBar({ voice, canSend }: { voice: ComposerVoiceDict
   )
 }
 
-export function VoiceFeedback({ voice, blocked, onError }: { voice: ComposerVoiceDictation, blocked: boolean, onError(message: string): void }) {
+export function VoiceFeedback({ voice, blocked, onError, onDismissIssue = voice.dismissIssue }: {
+  voice: ComposerVoiceDictation
+  blocked: boolean
+  onError(message: string): void
+  onDismissIssue?(event: GestureResponderEvent): void
+}) {
   const colors = useColors()
   if (!voice.issue && voice.pendingText === null) return null
   return (
@@ -154,7 +164,12 @@ export function VoiceFeedback({ voice, blocked, onError }: { voice: ComposerVoic
               style={{ height: 'auto', paddingVertical: 10 }}
             />
           ) : null}
-          <Pressable accessibilityRole="button" accessibilityLabel="关闭语音提示" onPress={voice.dismissIssue} hitSlop={10}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="关闭语音提示"
+            onPress={onDismissIssue}
+            style={{ width: 44, height: 44, alignItems: 'center', justifyContent: 'center' }}
+          >
             <Icon name="x" size={16} color={colors.ink3} />
           </Pressable>
         </View>

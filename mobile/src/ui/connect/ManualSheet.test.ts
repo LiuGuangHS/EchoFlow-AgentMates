@@ -28,11 +28,12 @@ test('scanner connection form retains native parent boundaries as fields and key
     mock.module(${JSON.stringify(import.meta.resolve('./motion'))}, () => ({ useKeyboardShown: () => keyboard }))
     const { ManualSheet } = require(${JSON.stringify(import.meta.resolve('./ManualSheet'))})
     const noop = () => {}
+    let cancelled = 0
     const base = {
       visible: true, onClose: noop, mode: 'lan', onModeChange: noop,
       name: 'QA desktop', onNameChange: noop, address: '', onAddressChange: noop,
       token: '', onTokenChange: noop, onPasteToken: noop, busy: false,
-      status: '', error: '', onConnect: noop, onCancel: noop, onRescan: noop,
+      status: '', error: '', onConnect: noop, onCancel: () => { cancelled++ }, onRescan: noop,
     }
     const rendered = []
     for (const state of [
@@ -44,6 +45,14 @@ test('scanner connection form retains native parent boundaries as fields and key
     ]) {
       for (keyboard of [false, true]) {
         const sheet = ManualSheet({ ...base, ...state })
+        assert.equal(sheet.props.dismissable, !state.busy)
+        assert.equal(!!sheet.props.right.props.disabled, state.busy ?? false)
+        assert.equal(sheet.props.right.props.onPress, state.busy ? undefined : noop)
+        if (state.busy) {
+          const cancel = sheet.props.footer.props.children[0]
+          assert.equal(cancel.props.title, '取消连接')
+          cancel.props.onPress()
+        }
         const surface = sheet.props.children
         assert.equal(surface.type, 'View')
         assert.equal(surface.props.collapsable, false, 'form parent must remain native during sheet transitions')
@@ -60,10 +69,11 @@ test('scanner connection form retains native parent boundaries as fields and key
         rendered.push({ keyboard, busy: state.busy ?? false, mode: state.mode ?? 'lan' })
       }
     }
+    assert.equal(cancelled, 2)
     writeFileSync(${JSON.stringify(report)}, JSON.stringify(rendered))
   `
   try {
-    execFileSync(process.execPath, ['-e', script], { cwd: dir, encoding: 'utf8' })
+    execFileSync(process.execPath, ['--no-env-file', '--no-install', '-e', script], { cwd: dir, encoding: 'utf8' })
     expect(JSON.parse(readFileSync(report, 'utf8'))).toHaveLength(10)
   } finally {
     rmSync(dir, { recursive: true, force: true })

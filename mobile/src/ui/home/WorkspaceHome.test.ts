@@ -24,6 +24,7 @@ const setup = `
   stub('./src/ui/home/Dashboard', 'Dashboard')
   mock.module('./src/ui/kit', () => ({
     useColors: () => ({}), Button: 'Button', Loading: 'Loading', ScreenView: 'ScreenView', NavBar: 'NavBar',
+    DangerRowButton: 'DangerRowButton',
     ListRow: 'ListRow', Group: 'Group', SectionHeader: 'SectionHeader', Segmented: 'Segmented', Separator: 'Separator',
     Icon: 'Icon', Mono: 'Mono', LargeTitle: 'LargeTitle', InlineError: 'InlineError', Footnote: 'Footnote', Switch: 'Switch',
     Sheet: 'Sheet', TextButton: 'TextButton', Spinner: 'Spinner', Callout: 'Callout', Card: 'Card', Input: 'TextInput',
@@ -828,9 +829,20 @@ test('the focused workspace opens activity for its bound device and respects a n
       previous?.send(activity)
       page.send(activity)
       assert.deepEqual(navigation.splice(0), [{ pathname: '/activity', params: { host: host.id } }])
+      const navigate = (section, target = 'settings') => page.send({ type: 'navigate', page: target, section })
+      for (const section of ['notifications', 'permissions', 'about']) {
+        navigate(section)
+        assert.deepEqual(navigation.pop(), { pathname: '/settings', params: { source: 'workspace', section } })
+      }
+      navigate()
+      assert.deepEqual(navigation.pop(), { pathname: '/settings', params: { source: 'workspace' } })
+      navigate('../hosts')
+      navigate('about', 'hosts')
+      navigate('permissions', 'activity')
       page.send({ type: 'navigate', page: 'activity?host=other' })
       focused = false
       page.render()
+      navigate('notifications')
       page.send(activity)
       assert.deepEqual(navigation, [])
       if (host === phone) {
@@ -1292,28 +1304,244 @@ test('output files use the bound device and return to the same document on both 
   `)
 })
 
-test('dashboard model configuration returns to the live settings tab only for its own device', () => {
+const settingsSetup = (isH5 = false) => setup + `
+  mock.module('expo-constants', () => ({ default: {} }))
+  mock.module('./modules/echoflow-android-update', () => ({ androidUpdateNotice: async () => null }))
+  mock.module('./src/state/h5', () => ({ isH5: ${isH5} }))
+  mock.module('./src/state/PushRegistrationContext', () => ({
+    usePushRegistration() {}, useRetryPushRegistration() {},
+  }))
+  const preferences = require('./src/state/preferences').migratePreferences(null)
+  mock.module('./src/state/PreferencesContext', () => ({ usePreferences: () => ({ preferences }) }))
+  mock.module('./src/ui/settings/useDutyStatus', () => ({ useDutyStatus: () => null, requestBackgroundRunning() {} }))
+  const permissions = { notifications: null, channels: {} }
+  mock.module('./src/ui/settings/useSystemPermissions', () => ({ useSystemPermissions: () => permissions }))
+  mock.module('./src/ui/theme', () => ({ useTheme: () => ({ appearance: 'system' }), errorText: String }))
+  const systemSettings = []
+  mock.module('./src/core/systemPermissions', () => ({
+    openNotificationSettings: async () => systemSettings.push('notifications'),
+    openAppSettings: async () => systemSettings.push('permissions'),
+    openChannelSettings() {}, requestNotificationStatus() {}, scheduleTestNotification() {},
+  }))
+  stub('./src/ui/Logo', 'Logo')
+  stub('./src/ui/profile/ProfileEntry', 'ProfileEntry')
+  stub('./src/ui/settings/QuietHoursSheet', 'QuietHoursSheet')
+  mock.module('react-native-svg', () => ({ default: 'Svg', Circle: 'Circle', Path: 'Path' }))
+  const { DeliveryCard } = require('./src/ui/settings/DeliveryCard')
+  const Settings = require('./src/app/settings').default
+`
+
+test('phone settings scroll to the requested section once, leaving links and regular settings undisturbed', () => {
+  phoneScreen(settingsSetup() + `
+    function check(source, section, expected) {
+      Object.assign(route, { source, section })
+      const settings = screen(Settings)
+      const scroll = find(settings.render(), 'ScrollView')
+      const positions = []
+      scroll.props.ref.current = { scrollTo: value => positions.push(value.y) }
+      const children = scroll.props.children.flatMap(child =>
+        child?.type === React.Fragment ? child.props.children : child
+      )
+      const sections = [
+        [DeliveryCard, undefined, 96],
+        ['SectionHeader', '系统权限', 770],
+        ['SectionHeader', '关于', 1150],
+      ]
+      for (const [type, title, y] of sections) {
+        const layout = children.find(item => find(item, type, title))?.props.onLayout
+        layout?.({ nativeEvent: { layout: { y } } })
+        layout?.({ nativeEvent: { layout: { y: y + 17 } } })
+      }
+      assert.deepEqual(positions, expected, String(section))
+      settings.dispose()
+    }
+    check('workspace', 'permissions', [770])
+    check('workspace', 'about', [1150])
+    check('workspace', 'notifications', [96])
+    check('workspace', undefined, [])
+    check('workspace', ['permissions', 'about'], [])
+    check('workspace', 'unknown', [])
+    check(undefined, 'about', [])
+    app.workspaceAvailable = false
+    check('workspace', 'permissions', [])
+    home.dispose()
+    entry.dispose()
+  `)
+})
+
+test('H5 settings ignore native section links and keep system actions hidden', () => {
+  phoneScreen(settingsSetup(true) + `
+    for (const section of ['notifications', 'permissions', 'about']) {
+      Object.assign(route, { source: 'workspace', section })
+      const settings = screen(Settings)
+      const tree = settings.render()
+      assert.equal(find(tree, DeliveryCard), undefined)
+      assert.equal(find(tree, 'SectionHeader', '系统权限'), undefined)
+      const entries = find(tree, 'ScrollView').props.children
+      const about = entries.find(item => find(item, 'SectionHeader', '关于'))
+      assert.equal(about.props.onLayout, undefined)
+      assert.deepEqual(systemSettings, [])
+      settings.dispose()
+    }
+    home.dispose()
+    entry.dispose()
+  `)
+})
+
+test('notification deep links expand the existing diagnostics once and keep manual collapse available', () => {
+  phoneScreen(settingsSetup() + `
+    for (const [source, section, expected] of [
+      ['workspace', 'notifications', true], ['workspace', 'permissions', false],
+      ['workspace', 'about', false], ['workspace', undefined, false], [undefined, 'notifications', false],
+    ]) {
+      Object.assign(route, { source, section })
+      const settings = screen(Settings)
+      const card = screen(DeliveryCard)
+      const header = () => find(card.render(find(settings.render(), DeliveryCard).props), 'Pressable').props
+      assert.equal(header().accessibilityState.expanded, expected)
+      header().onPress()
+      assert.equal(header().accessibilityState.expanded, !expected)
+      assert.deepEqual(systemSettings, [])
+      assert.deepEqual(navigation, [])
+      assert.deepEqual(links, [])
+      card.dispose()
+      settings.dispose()
+    }
+    home.dispose()
+    entry.dispose()
+  `)
+})
+
+test.each(['phone', 'desk'])('Android back returns from phone settings to the same workspace before forwarding back to the renderer (%s)', device => {
+  phoneScreen(settingsSetup() + `
+    const { resolveHref } = require('expo-router/build/link/href')
+    const { getStateFromPath } = require('expo-router/build/fork/getStateFromPath')
+    const { StackRouter, StackActions } = require('expo-router/build/react-navigation/routers/StackRouter')
+    const CommonActions = require('expo-router/build/react-navigation/routers/CommonActions')
+    mock.module('expo-router/build/react-navigation/native/index.js', () => ({ CommonActions }))
+    const system = screen(require('expo-router/build/fork/useBackButton.native').useBackButton)
+    const router = StackRouter({ initialRouteName: 'index' })
+    const root = { name: 'index', key: 'original' }
+    let stack = { key: 'root', index: 0, routeKeySeq: 1, routeNames: ['index', 'settings'], routes: [root] }
+    const dispatchSync = action => {
+      stack = router.getStateForAction(stack, action, { routeGetIdList: {} }).state
+    }
+    system.render({ current: { canGoBack: () => stack.index > 0, dispatchSync } })
+    const pressBack = () => [...back].reverse().some(listener => listener())
+    function returnFromSystemSettings(section) {
+      assert.deepEqual(systemSettings.splice(0), [section])
+      appState('background')
+      permissions.notifications = { status: 'granted' }
+      appState('active')
+    }
+    permissions.notifications = { status: 'denied', canAskAgain: false }
+    const host = '${device}' === 'phone' ? phone : desk
+    select(host, 'fixture')
+    const page = open(home.render())
+    page.send({ type: 'ready' })
+    page.send({ type: 'backEnabled', enabled: true })
+    for (const section of ['notifications', 'permissions', 'about']) {
+      page.send({ type: 'navigate', page: 'settings', section })
+      const href = resolveHref(navigation.pop())
+      assert.equal(href, '/settings?source=workspace&section=' + section)
+      const [target] = getStateFromPath(href, { screens: { settings: 'settings' } }).routes
+      dispatchSync(StackActions.push(target.name, target.params))
+      Object.assign(route, stack.routes[stack.index].params)
+      focused = false
+      page.render()
+      const settings = screen(Settings)
+      const tree = settings.render()
+      assert.ok(find(tree, 'LargeTitle', '手机设置'))
+      if (section === 'notifications') {
+        const card = screen(DeliveryCard)
+        const details = card.render(find(tree, DeliveryCard).props)
+        find(details, 'Button', '打开系统设置').props.onPress()
+        returnFromSystemSettings(section)
+        const refreshed = card.render(find(settings.render(), DeliveryCard).props)
+        assert.ok(find(refreshed, 'Button', '测试通知'))
+        find(refreshed, 'Pressable').props.onPress()
+        const folded = card.render(find(settings.render(), DeliveryCard).props)
+        assert.equal(find(folded, 'Button', '测试通知'), undefined)
+        card.dispose()
+      } else if (section === 'permissions') {
+        const group = find(tree, 'ScrollView').props.children.find(item => find(item, 'SectionHeader', '系统权限'))
+        const camera = find(group, 'Group').props.children.find(item => item.props.title === '相机')
+        camera.props.onPress()
+        returnFromSystemSettings(section)
+      }
+      assert.equal(stack.routes[stack.index].name, 'settings')
+      assert.equal(stack.routes[stack.index].params.section, section)
+      assert.deepEqual(navigation, [])
+      assert.equal(pressBack(), true)
+      assert.equal(stack.routes[stack.index].key, root.key)
+      settings.dispose()
+      focused = true
+      assert.equal(entry.render().key, host.id)
+      assert.equal(find(page.render(home.render()), 'WorkspaceView').props.ref, page.view.props.ref)
+      const count = page.posts.length
+      assert.equal(pressBack(), true)
+      assert.deepEqual(page.posts.slice(count), [{ type: 'back' }])
+    }
+    assert.equal(loads, 1)
+    page.dispose()
+    system.dispose()
+    assert.equal(back.size, 0)
+    home.dispose()
+    entry.dispose()
+  `)
+})
+
+test.each(['lan', 'remote', 'local'])('only the matching ready workspace receives device settings controls (%s)', auth => {
   phoneScreen(setup + `
-    mock.module('expo-constants', () => ({ default: {} }))
-    mock.module('./modules/echoflow-android-update', () => ({ androidUpdateNotice: async () => null }))
-    mock.module('./src/state/h5', () => ({ isH5: false }))
-    mock.module('./src/state/PushRegistrationContext', () => ({
-      usePushRegistration() {}, useRetryPushRegistration() {},
+    const { openWorkspaceSettings } = require('./src/ui/navigation')
+    const host = '${auth}' === 'local' ? phone : { ...desk, auth: '${auth}' }
+    select(host, 'fixture-device')
+    stub('./src/ui/home/parts', 'StatusDot', 'useNow')
+    stub('./src/ui/compose/glyphs', 'Glyph')
+    stub('./src/ui/computer/parts', 'SettingRow', 'GaugeGlyph')
+    stub('./src/ui/computer/PermissionSheet', 'PermissionSheet')
+    stub('./src/ui/settings/AutoAnswerSheet', 'AutoAnswerSheet')
+    mock.module('./src/ui/computer/useComputerValues', () => ({
+      useComputerValues: () => ({ values: { mode: 'default', autoQuestion: { enabled: false }, errors: {} } }),
     }))
-    const preferences = require('./src/state/preferences').migratePreferences(null)
-    mock.module('./src/state/PreferencesContext', () => ({ usePreferences: () => ({ preferences }) }))
-    mock.module('./src/ui/settings/useDutyStatus', () => ({ useDutyStatus: () => null, requestBackgroundRunning() {} }))
-    mock.module('./src/ui/settings/useSystemPermissions', () => ({
-      useSystemPermissions: () => ({ notifications: null, channels: {} }),
-    }))
-    mock.module('./src/ui/theme', () => ({ useTheme: () => ({ appearance: 'system' }), errorText: String }))
-    stub('./src/core/systemPermissions', 'openAppSettings', 'openChannelSettings', 'openNotificationSettings',
-      'requestNotificationStatus', 'scheduleTestNotification')
-    stub('./src/ui/Logo', 'Logo')
-    stub('./src/ui/profile/ProfileEntry', 'ProfileEntry')
-    stub('./src/ui/settings/DeliveryCard', 'DeliveryCard')
-    stub('./src/ui/settings/QuietHoursSheet', 'QuietHoursSheet')
-    const settings = screen(require('./src/app/settings').default)
+    const device = screen(require('./src/ui/computer/DeviceSettings').DeviceSettings)
+    const row = (title, owner = host) => find(device.render({ host: owner, client: null, error: '' }), 'SettingRow', title).props
+    const page = open(home.render())
+    assert.equal(openWorkspaceSettings(host.id, 'general', 'effort'), false)
+    row('思考强度').onPress()
+    assert.deepEqual(navigation.pop(), { pathname: '/models', params: { host: host.id } })
+    if (host.auth === 'remote') assert.equal(row('权限').onPress, undefined)
+    page.send({ type: 'ready' })
+    focused = false
+    page.render()
+    for (const [title, control] of [['权限', 'permission'], ['思考强度', 'effort'], ['提问没人回，AI 代答', 'autoQuestion']]) {
+      row(title).onPress()
+      assert.deepEqual(page.posts.pop(), { type: 'settings', tab: 'general', control })
+      assert.equal(navigation.pop(), '/')
+    }
+    row('模型').onPress()
+    assert.deepEqual(page.posts.pop(), { type: 'settings', tab: 'providers' })
+    assert.equal(navigation.pop(), '/')
+    assert.equal(openWorkspaceSettings(host.id, 'providers', 'permission'), true)
+    assert.deepEqual(page.posts.pop(), { type: 'settings', tab: 'providers' })
+    assert.equal(navigation.pop(), '/')
+    const other = { ...desk, id: 'other' }
+    row('思考强度', other).onPress()
+    assert.deepEqual(navigation.pop(), { pathname: '/models', params: { host: other.id } })
+    assert.equal(row('权限', other).onPress, undefined)
+    assert.equal(page.posts.length, 1)
+    page.dispose()
+    assert.equal(openWorkspaceSettings(host.id, 'general', 'autoQuestion'), false)
+    assert.deepEqual(navigation, [])
+    device.dispose()
+    home.dispose()
+    entry.dispose()
+  `)
+})
+
+test('dashboard model configuration returns to the live settings tab only for its own device', () => {
+  phoneScreen(settingsSetup() + `
+    const settings = screen(Settings)
     for (const host of [phone, desk]) {
       select(host, 'fixture')
       app.workspaceAvailable = true
@@ -1326,7 +1554,7 @@ test('dashboard model configuration returns to the live settings tab only for it
       assert.ok(find(native, 'LargeTitle', '手机设置'))
       assert.ok(find(native, 'SectionHeader', '手机任务面板外观'))
       assert.equal(find(native, 'ListRow', '模型配置'), undefined)
-      assert.ok(find(native, 'DeliveryCard'))
+      assert.ok(find(native, DeliveryCard))
       assert.ok(find(native, 'ListRow', '切换设备'))
       delete route.source
       find(settings.render(), 'ListRow', '模型配置').props.onPress()

@@ -1,7 +1,10 @@
 import { expect, test } from 'bun:test'
 import { existsSync, readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
+import { CURRENT_PUSH_CATEGORIES, LEGACY_PERSISTED_TAGS } from '../../src/shared/brandCompatibility'
 import { withLocalRuntime } from '../app.config'
+import { redirectSystemPath } from '../src/app/+native-intent'
+import { cancelNotificationApproval, takeNotificationApproval } from '../src/core/approvalHandoff'
 
 /** Repo root, two levels above mobile/plugins/. */
 const root = new URL('../../', import.meta.url)
@@ -56,4 +59,45 @@ test('Duty notification links use the registered scheme and stay scoped to each 
   expect(duty).toContain('base != null && requestId != null')
   expect(duty).toContain('launchIntent("$base&notificationAction=allow")')
   expect(duty).toContain('launchIntent("$base&notificationAction=deny")')
+  const post = duty.slice(duty.indexOf('private fun post('), duty.indexOf('private fun enc('))
+  expect(post).toContain('data.has("requestInstanceId")')
+  expect(post).toContain('"&requestInstanceId=" + enc(data.opt("requestInstanceId") as? String ?: "")')
+  expect(post).toContain('(requestId?.let { id -> "&requestId=${enc(id)}" } ?: "") + instance')
+  expect(post).toContain('if (base != null && requestId != null &&')
+  expect(post).toContain(`(item.optString("category") == "${CURRENT_PUSH_CATEGORIES.tool}" || item.optString("category") == "${LEGACY_PERSISTED_TAGS.pushCategoryTool}")`)
+})
+
+test('Android duty marks plain result bodies from the pulling host in both apps, without approval fields', () => {
+  const duty = read('mobile/modules/agentmates-duty/android/src/main/java/app/agentmates/duty/DutyService.kt')
+  const post = duty.slice(duty.indexOf('private fun post('), duty.indexOf('private fun enc('))
+  expect(post).toContain(`val resultCategory = item.optString("category") == "${CURRENT_PUSH_CATEGORIES.result}" || item.optString("category") == "${LEGACY_PERSISTED_TAGS.pushCategoryResult}"`)
+  expect(post).toContain('val result = if (resultCategory &&')
+  expect(post).toContain('event == "completed" || event == "error"')
+  expect(post).toContain('data.length() == 3 && data.opt("hostId") == host.hostId && data.opt("sessionId") is String')
+  expect(post).toContain('val deliveryId = item.opt("id") as? String')
+  expect(post).toContain('!deliveryId.isNullOrBlank()')
+  expect(post).toContain('"&dutyResult=$event&dutyId=${enc(deliveryId)}" else ""')
+  expect(post).toContain('+ instance + result')
+})
+
+test('Duty notification action links keep the Android instance through cold launch and legacy links stay usable', () => {
+  const route = (path: string) => new URL(redirectSystemPath({ path, initial: true }), 'codemobile:///').searchParams
+  try {
+    for (const scheme of ['codemobile', 'agentmates-standalone']) {
+      const base = `${scheme}:///chat/task?host=desk&requestId=same`
+      const current = base + '&requestInstanceId=new%20%26%2B%23'
+      expect(route(current).has('notificationTap')).toBe(false)
+      expect(route(base + '&requestInstanceId=&notificationAction=allow').has('notificationTap')).toBe(false)
+      const action = scheme === 'codemobile' ? 'allow' : 'deny'
+      const path = current + '&notificationAction=' + action
+      const token = route(path).get('notificationTap')!
+      expect(takeNotificationApproval(token)).toMatchObject({
+        hostId: 'desk', sessionId: 'task', requestId: 'same', requestInstanceId: 'new &+#', action,
+      })
+      expect(takeNotificationApproval(route(path).get('notificationTap')!)).toBeUndefined()
+      const legacy = takeNotificationApproval(route(base + '&notificationAction=' + action).get('notificationTap')!)
+      expect(legacy?.action).toBe(action)
+      expect(legacy?.requestInstanceId).toBeUndefined()
+    }
+  } finally { cancelNotificationApproval() }
 })

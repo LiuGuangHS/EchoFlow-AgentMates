@@ -22,6 +22,7 @@ type Delivery = {
 export class NotificationFallback {
   private previous = new Map<string, { activity: MobileActivity[]; seen: Set<string> }>()
   private activeHost?: string
+  private dismissed = new Set<string>()
   private attempts = new Map<string, { startedAt?: number; refused: boolean }>()
   private legacyFailure = 0
   private epoch = 0
@@ -33,6 +34,7 @@ export class NotificationFallback {
   suspend() {
     this.cancel()
     this.attempts.clear()
+    this.dismissed.clear()
   }
 
   async observe(
@@ -48,6 +50,7 @@ export class NotificationFallback {
     const local = localOnly || pushStatus === 'notConfigured'
     const epoch = ++this.epoch
     if (!local || this.activeHost !== snapshot.hostId) this.attempts.clear()
+    if (!localOnly) this.dismissed.clear()
     this.activeHost = snapshot.hostId
     if (!local && pushStatus !== 'registered') return
     const previous = this.previous.get(snapshot.hostId)
@@ -83,17 +86,19 @@ export class NotificationFallback {
       return row?.activityState === 'waiting' && (row.requestId ?? '') === (requestId ?? '') &&
         row.requestInstanceId === instance
     }
-    const resolved = (item: MobileActivity) =>
-      item.activityState === 'waiting' && !matches(item.id, item.requestId, item.requestInstanceId)
-    const retryingDecision = events.some(event => event.kind === 'decision' && this.attempts.has(event.key))
-    if (localOnly && (!prior || prior.some(resolved) || retryingDecision)) {
+    // Native presentation can lag both the scheduling receipt and the resolving poll.
+    if (localOnly) {
       const presented = await delivery.presented().catch(() => [])
       if (epoch !== this.epoch) return
+      const dismissed = new Set<string>()
       for (const request of presented) {
         const data = notificationData(request)
         if (data?.hostId !== phoneId || data.eventType !== 'decision' || typeof data.sessionId !== 'string') continue
         if (!matches(data.sessionId, data.requestId, data.requestInstanceId)) {
-          await delivery.dismiss(request.identifier).catch(() => {})
+          // The OS may still report the same entry after acknowledging dismissal.
+          const key = JSON.stringify([request.identifier, data.sessionId, data.requestId, data.requestInstanceId])
+          if (this.dismissed.has(key)) dismissed.add(key)
+          else await delivery.dismiss(request.identifier).then(() => dismissed.add(key), () => {})
           if (epoch !== this.epoch) return
         } else {
           events = events.filter(event => {
@@ -103,6 +108,7 @@ export class NotificationFallback {
           })
         }
       }
+      this.dismissed = dismissed
     }
     if (events.length && (!await delivery.permitted() || epoch !== this.epoch)) return
     baseline()

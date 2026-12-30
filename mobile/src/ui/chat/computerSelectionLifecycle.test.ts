@@ -886,7 +886,10 @@ test('the phone chat retries one read before sending and restores the draft on u
     assert.equal(reads, 2)
     retry.resolve({ messages: [] })
     await sync()
-    assert.deepEqual(messages(), [{ cseq: 1, type: 'user_message', content: 'first' }])
+    assert.equal(messages().length, 1)
+    const { clientMessageId, ...sent } = messages()[0]
+    assert.match(clientMessageId, /^[A-Za-z0-9_-]{22}-[1-9][0-9]*$/)
+    assert.deepEqual(sent, { cseq: 1, type: 'user_message', content: 'first' })
     assert.equal(composer().draft, '')
     assert.ok(!find(composer().above, 'Callout'))
     sockets[0].onclose({ code: 1001 })
@@ -2084,7 +2087,8 @@ test.each(['remote', 'lan'])('a team edit reaching the exact %s frame limit pres
     host.auth = ${JSON.stringify(auth)}
     const { MESSAGE_LIMIT_BYTES, validateMessageSize } = require(${JSON.stringify(import.meta.resolve('../../core/chatComposer'))})
     const frame = buildComposerMessage('a', [], true, references)
-    const bytes = new TextEncoder().encode(JSON.stringify({ cseq: Number.MAX_SAFE_INTEGER, ...frame })).length
+    const clientMessageId = 'x'.repeat(22) + '-' + Number.MAX_SAFE_INTEGER
+    const bytes = new TextEncoder().encode(JSON.stringify({ cseq: Number.MAX_SAFE_INTEGER, ...frame, clientMessageId })).length
     const text = 'a'.repeat(MESSAGE_LIMIT_BYTES[host.auth] - bytes + 1)
     validateMessageSize(buildComposerMessage(text, [], false, references), host.auth)
     editor().onChange(text)

@@ -32,37 +32,35 @@ function installLocalRuntime(androidRoot, dir, desktopDir) {
   const destination = join(abi, filename)
   const assets = join(main, 'assets')
   const desktop = join(assets, 'desktop')
-  rmSync(join(assets, 'workspace'), { recursive: true, force: true })
-  if (!dir) {
-    rmSync(destination, { force: true })
-    rmSync(desktop, { recursive: true, force: true })
-    return
-  }
+  const workspace = join(assets, 'workspace')
+  if (!dir && !desktopDir && !existsSync(main)) return
   if (desktopDir && !isAbsolute(desktopDir))
     throw new Error('Expected an absolute ECHOFLOW_MOBILE_DESKTOP_DIR')
-  const binary = readAndroidRuntime(dir)
-  mkdirSync(abi, { recursive: true })
+  const binary = dir ? readAndroidRuntime(dir) : undefined
+  if (binary) mkdirSync(abi, { recursive: true })
+  if (desktopDir) mkdirSync(assets, { recursive: true })
   const staging = mkdtempSync(join(main, '.local-runtime-'))
   const stagedBinary = join(staging, filename)
   const stagedDesktop = join(staging, 'desktop')
   const previous = join(staging, 'previous')
+  const legacy = join(staging, 'workspace')
   let installed = false
   try {
-    writeFileSync(stagedBinary, binary, { flag: 'wx', mode: 0o755 })
-    if (desktopDir) {
-      stageDesktop(desktopDir, stagedDesktop)
-      mkdirSync(assets, { recursive: true })
-    }
-    // A core-only rebuild must also retire a previously installed renderer.
+    if (binary) writeFileSync(stagedBinary, binary, { flag: 'wx', mode: 0o755 })
+    if (desktopDir) stageDesktop(desktopDir, stagedDesktop)
+    // Keep both generations of renderer assets until the sidecar switch succeeds.
+    if (existsSync(workspace)) renameSync(workspace, legacy)
     if (existsSync(desktop)) renameSync(desktop, previous)
     if (desktopDir) {
       renameSync(stagedDesktop, desktop)
       installed = true
     }
-    renameSync(stagedBinary, destination)
+    if (binary) renameSync(stagedBinary, destination)
+    else rmSync(destination, { force: true })
   } catch (error) {
     if (installed) rmSync(desktop, { recursive: true, force: true })
     if (existsSync(previous)) renameSync(previous, desktop)
+    if (existsSync(legacy)) renameSync(legacy, workspace)
     throw error
   } finally {
     rmSync(staging, { recursive: true, force: true })

@@ -29,7 +29,7 @@ export function SearchRow({
   phoneProject?: string
   query: string
   snippet?: string
-  onPress(): void
+  onPress?(): void
   onOpenNative?(): void
 }) {
   const colors = useColors()

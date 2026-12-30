@@ -319,6 +319,53 @@ test('schedule summary uses explicit one-time and server-projected occurrences',
   expect(scheduleSummary([{ ...task, cron: '0 9 * * *', schedule: { kind: 'cron', expression: '0 9 * * *', timeZone: 'America/New_York' }, nextRunAt: next.getTime() }], now)).toBe('1 个开启 · 下次 18:00')
 })
 
+test('schedule deferral: only an independent legacy cron can infer tomorrow on the phone', () => {
+  const now = new Date('2026-10-24T10:30:00')
+  const independent = { id: 'old', prompt: '检查', createdAt: 1, cron: '0 9 * * *', recurring: true }
+  const bound = { ...independent, id: 'chat', execution: { kind: 'session' as const, targetSessionId: 's' } }
+  expect(scheduleSummary([independent], now)).toBe('1 个开启 · 下次 明天 09:00')
+  expect(scheduleSummary([bound], now)).toBe('1 个开启')
+  expect(scheduleSummary([independent, bound], now)).toBe('2 个开启')
+  const observed = { ...bound, deferredReason: 'session_busy' as const }
+  for (const nextRunAt of [undefined, NaN, -Infinity, Number.MAX_VALUE, 13.5])
+    expect(scheduleSummary([{ ...observed, nextRunAt }], now)).toBe('1 个开启')
+
+  const delayed = { ...observed, nextRunAt: new Date('2026-10-24T09:00:00').getTime() }
+  const evening = { ...independent, id: 'evening', cron: '0 18 * * *' }
+  const summary = scheduleSummary([evening, delayed], now)
+  expect(summary).toContain('2 个开启')
+  expect(summary).toMatch(/会话.*忙.*顺延.*原定.*09:00/)
+  expect(summary).not.toMatch(/下次|明天/)
+  expect(scheduleSummary([evening, { ...delayed, enabled: false }], now)).toBe('1 个开启 · 下次 18:00')
+})
+
+test('schedule deferral: the device shows the earliest observed busy occurrence ahead of due plans', () => {
+  const now = new Date('2026-10-24T03:00:00Z')
+  const due = {
+    id: 'plan', prompt: '检查', createdAt: 1, cron: '15 10 * * *', recurring: true,
+    schedule: { kind: 'cron' as const, expression: '15 10 * * *', timeZone: 'Asia/Shanghai' },
+    execution: { kind: 'session' as const, targetSessionId: 's' },
+    nextRunAt: Date.parse('2026-10-24T02:15:00Z'),
+  }
+  expect(scheduleSummary([due], now)).toBe('等待调度 · 1 个开启')
+  const busy = { ...due, id: 'busy', deferredReason: 'session_busy' as const }
+  const earlier = { ...busy, id: 'earlier', nextRunAt: Date.parse('2026-10-23T02:15:00Z') }
+  expect(scheduleSummary([busy], now)).toMatch(/会话.*忙.*顺延.*原定.*10:15 Asia\/Shanghai/)
+  for (const tasks of [[due, busy, earlier], [earlier, busy, due]]) {
+    const summary = scheduleSummary(tasks, now)
+    expect(summary).toMatch(/会话.*忙.*顺延.*原定.*2026-10-23 10:15 Asia\/Shanghai.*3 个开启/)
+    expect(summary).not.toMatch(/下次|等待调度/)
+  }
+  expect(scheduleSummary([{ ...busy, scheduleState: 'paused' }], now)).toBe('全部暂停')
+  expect(scheduleSummary([{ ...busy, scheduleState: 'completed' }], now)).toBe('全部完成')
+  expect(scheduleSummary([{ ...busy, lastFiredAt: now.toISOString() }], now)).toBe('1 个开启')
+  const claimed = {
+    ...busy, recurring: false, lastFiredAt: now.toISOString(), nextRunAt: undefined,
+    schedule: { kind: 'once' as const, runAt: new Date(busy.nextRunAt).toISOString(), timeZone: due.schedule.timeZone },
+  }
+  expect(scheduleSummary([claimed], now)).toBe('1 个开启')
+})
+
 test('search also matches the full working directory, like the previous home', () => {
   const r = row(session('整理发版说明', '/Users/me/code/cc-haha/mobile'))
   expect(matchesQuery(r, 'code/cc-haha')).toBe(true)

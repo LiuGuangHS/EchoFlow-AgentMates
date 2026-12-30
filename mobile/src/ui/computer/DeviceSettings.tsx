@@ -34,7 +34,7 @@ import { PermissionSheet } from './PermissionSheet'
 import { useComputerValues, type ComputerKey } from './useComputerValues'
 import {
   computerStatus,
-  connectionAddress,
+  connectionEndpoint,
   connectionMethod,
   defaultsFootnote,
   desktopOnlyText,
@@ -66,11 +66,11 @@ export function DeviceSettings({
     router.push({ pathname, params: { host: host.id } })
   }
   function openPermission() {
-    if (openWorkspaceSettings(host.id, 'general')) return
+    if (openWorkspaceSettings(host.id, 'general', 'permission')) return
     if (access.editable && values.mode !== undefined) setPermissionOpen(true)
   }
   function openAutoAnswer() {
-    if (openWorkspaceSettings(host.id, 'general')) return
+    if (openWorkspaceSettings(host.id, 'general', 'autoQuestion')) return
     if (values.autoQuestion) setAutoOpen(true)
   }
   // 一项读到就显示值；读失败显示“读取失败”；还没回来显示“读取中…”。
@@ -164,7 +164,7 @@ export function DeviceSettings({
             glyph={<GaugeGlyph color={colors.ink2} />}
             title="思考强度"
             value={shown('effort', values.effort && effortName(values.effort))}
-            onPress={() => openDeviceSettings(host.id, 'general')}
+            onPress={() => openDeviceSettings(host.id, 'general', 'effort')}
           />
           <Separator inset={48} />
           <SettingRow
@@ -246,22 +246,28 @@ export function DeviceSettings({
 export function PairedComputer(props: DeviceProps) {
   const { host } = props
   const colors = useColors()
-  const { remove } = useApp()
+  const { remove, registry } = useApp()
   const check = useHostCheck(host)
   const now = useNow(60000)
   const authLine = remoteAuthLine(host, check)
+  const { address, hostname, suffix } = connectionEndpoint(host)
+  const showAddress = !!suffix || registry.hosts?.some(other => other.id !== host.id && other.name === host.name)
+  const addressStyle = { fontSize: 14, color: colors.ink3 }
   const [removing, setRemoving] = useState(false)
   const [removeError, setRemoveError] = useState('')
 
   function removeHost() {
     if (removing) return
-    const text = removeConfirmText(host.name)
+    const text = removeConfirmText(host)
+    let active = true
     Alert.alert(text.title, text.message, [
-      { text: '取消', style: 'cancel' },
+      { text: '取消', style: 'cancel', onPress: () => { active = false } },
       {
         text: '移除连接',
         style: 'destructive',
         onPress: () => {
+          if (!active) return
+          active = false
           setRemoving(true)
           setRemoveError('')
           remove(host.id)
@@ -279,7 +285,22 @@ export function PairedComputer(props: DeviceProps) {
       <Group>
         <SettingRow title="方式" value={connectionMethod(host)} />
         <Separator />
-        <SettingRow title="地址" mono value={connectionAddress(host)} />
+        <SettingRow
+          title="地址"
+          mono
+          value={suffix ? (
+            <View
+              accessible
+              accessibilityLabel={address}
+              style={{ flexDirection: 'row', maxWidth: '100%', alignItems: 'flex-end' }}
+            >
+              <Mono style={{ ...addressStyle, minWidth: 0, flexShrink: 1, textAlign: 'right' }}>
+                {hostname}
+              </Mono>
+              <Mono style={addressStyle}>{suffix}</Mono>
+            </View>
+          ) : address}
+        />
         {authLine ? (
           <>
             <Separator />
@@ -313,7 +334,7 @@ export function PairedComputer(props: DeviceProps) {
         <>
           <DangerRowButton
             title="从这台手机移除"
-            accessibilityLabel={`从这台手机移除 ${host.name}`}
+            accessibilityLabel={`从这台手机移除 ${host.name}${showAddress ? `，${address}` : ''}`}
             disabled={removing}
             onPress={removeHost}
             style={{ marginTop: 28, minHeight: 52, borderRadius: radius.group }}

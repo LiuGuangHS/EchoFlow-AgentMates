@@ -3,20 +3,28 @@ import { Pressable, ScrollView, View } from 'react-native'
 import { Text } from '../Text'
 import { type } from '../palette'
 import { KeyboardViewport } from '../KeyboardViewport'
-import { EmptyState, SearchField, TextButton, useColors } from '../kit'
-import { canOpenSessionInWorkspace, nativeNewTaskDraft, openNativeNewTask, openNativeSession } from '../navigation'
+import { EmptyState, IconButton, SearchField, TextButton, useColors } from '../kit'
+import {
+  canOpenSessionInWorkspace,
+  canStartInWorkspace,
+  nativeNewTaskDraft,
+  openNativeNewTask,
+  openNativeSession,
+} from '../navigation'
+import type { ApiClient } from '../../core/client'
 import type { DashboardRow } from '../../core/dashboard'
 import { phoneId } from '../../core/localRuntime'
-import { useConnection } from '../../state/AppContext'
 import { inProject, matchesQuery, type Project } from './homeModel'
 import { RowGroup } from './parts'
 import { MoreRow, SearchRow } from './SessionRows'
 import { useSessionSearch } from './useSessionSearch'
 
 const page = 30
+const attachmentHint = '在工作区点「＋」可拍照、从相册选图或添加文件。'
 
 /** 搜索态：取消 · 项目筛选 chips · “在…中找到 N 个任务”。只过滤列表，不改首页任何计数。 */
 export function HomeSearch({
+  client,
   rows,
   projects,
   phoneProject,
@@ -25,7 +33,9 @@ export function HomeSearch({
   onCancel,
   onArchived,
   onOpen,
+  onNewTask,
 }: {
+  client: ApiClient | null
   rows: DashboardRow[]
   projects: Project[]
   phoneProject?: string
@@ -33,10 +43,10 @@ export function HomeSearch({
   initialProject: string | null
   onCancel(): void
   onArchived(): void
-  onOpen(row: DashboardRow): void
+  onOpen?(row: DashboardRow): void
+  onNewTask(dir: string): void
 }) {
   const colors = useColors()
-  const { client } = useConnection()
   const [query, setQuery] = useState('')
   const [project, setProject] = useState<string | null>(initialProject)
   const [shown, setShown] = useState(page)
@@ -87,6 +97,13 @@ export function HomeSearch({
               autoFocus
             />
           </View>
+          {nativeHost && dir && canStartInWorkspace(nativeHost, dir, phoneProject) ? (
+            <IconButton
+              icon="compose"
+              label={`在 ${scope} 新任务`}
+              onPress={() => onNewTask(dir)}
+            />
+          ) : null}
           <TextButton title="取消" color={colors.ink} onPress={onCancel} />
         </View>
         <ScrollView
@@ -118,8 +135,8 @@ export function HomeSearch({
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12, paddingHorizontal: 4 }}>
               <Text style={{ ...type.meta, flex: 1, color: colors.ink2 }}>
                 {nativeHost === phoneId
-                  ? '在原生页面点「＋」拍照、从相册选图或添加文件。'
-                  : '在原生页面点「＋」拍照或从相册选图。会话内还可查看浏览器实况、处理旧版审批。'}
+                  ? attachmentHint
+                  : `${attachmentHint}有浏览器实况时，可从同一菜单查看。旧版审批可选「原生打开」。`}
               </Text>
               <TextButton
                 title={newTaskLabel}
@@ -127,7 +144,7 @@ export function HomeSearch({
                 disabled={project !== null && !selectedProject}
                 onPress={() => {
                   // 搜索页可能一直挂在编辑器下面，返回时草稿刚刚暂存。
-                  const draft = nativeNewTaskDraft(nativeHost, dir, phoneProject) ?? resume
+                  const draft = nativeNewTaskDraft(nativeHost, dir, phoneProject)
                   openNativeNewTask(nativeHost, draft ? draft.dir : dir)
                 }}
               />
@@ -150,7 +167,7 @@ export function HomeSearch({
                     phoneProject={phoneProject}
                     query={needle}
                     snippet={snippets?.get(row.session.id)}
-                    onPress={() => onOpen(row)}
+                    onPress={onOpen ? () => onOpen(row) : undefined}
                     onOpenNative={nativeHost && canOpenSessionInWorkspace(nativeHost, row.session.id)
                       ? () => openNativeSession(nativeHost, row.session.id)
                       : undefined}

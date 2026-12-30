@@ -34,4 +34,37 @@ fun main() {
   check(!afterRestart(pairedAgain))
   check(!previous.canRetireAfterRestart(previous.hostId, "", proof, credential, proof))
   check(!previous.canRetireAfterRestart(previous.hostId, nextOrigin, "", credential, ""))
+
+  // A 404 from a pull started before re-registration cannot retire the new
+  // registration, even with identical host, credentials and pull token.
+  val registration = DutyRegistration()
+  val firstPull = registration.generation
+  registration.renew()
+  var removals = 0
+  check(!registration.retire(firstPull) { removals++ })
+  check(removals == 0)
+  val nextPull = registration.generation
+  check(runCatching { registration.retire(nextPull) { error("store unavailable") } }.isFailure)
+  check(registration.retire(nextPull) { removals++ })
+  check(removals == 1)
+
+  // A broken row must survive removal of a different, readable binding.
+  val office = previous.copy(hostId = "office")
+  val rows = listOf("laptop", "broken", "office-with-extra-fields")
+  fun snapshot(records: List<String>) = DutyRecords(records) { row ->
+    when (row) {
+      "laptop" -> previous
+      "office-with-extra-fields" -> office
+      else -> null
+    }
+  }
+  val mixed = snapshot(rows)
+  check(mixed.hosts == listOf(previous, office))
+  val kept = mixed.rewrite(listOf(office)) { error("unexpected registration") }
+  check(kept == rows.drop(1))
+  val restarted = snapshot(kept)
+  check(restarted.hosts == listOf(office))
+  check(restarted.rewrite(emptyList()) { error("unexpected registration") } == listOf("broken"))
+  check(runCatching { mixed.rewrite(listOf(moved, office)) { "replacement" } }.isFailure)
+  check(snapshot(listOf("laptop")).rewrite(listOf(moved)) { "replacement" } == listOf("replacement"))
 }

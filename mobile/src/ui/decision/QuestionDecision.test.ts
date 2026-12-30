@@ -12,13 +12,28 @@ function checkQuestionPage(body: string) {
     let cursor = 0
     let values = []
     const instances = new Map()
+    const pending = []
+    const layoutEffects = []
     mock.module(${JSON.stringify(import.meta.resolve('react'))}, () => ({
       useEffect: () => {},
+      useRef: initial => values[cursor++] ??= { current: initial },
+      useLayoutEffect: (effect, deps) => {
+        const slot = cursor++
+        const state = values
+        const previous = state[slot]
+        if (previous && deps.every((dep, index) => Object.is(dep, previous.deps[index]))) return
+        layoutEffects.push(() => {
+          previous?.cleanup?.()
+          state[slot] = { deps, cleanup: effect() }
+        })
+      },
       useState: (initial) => {
         const slot = cursor++
         const state = values
         if (!(slot in state)) state[slot] = typeof initial === 'function' ? initial() : initial
-        return [state[slot], (next) => { state[slot] = typeof next === 'function' ? next(state[slot]) : next }]
+        return [state[slot], next => pending.push(() => {
+          state[slot] = typeof next === 'function' ? next(state[slot]) : next
+        })]
       },
     }))
     const jsx = (type, props, key) => ({ type, props, key })
@@ -38,6 +53,7 @@ function checkQuestionPage(body: string) {
       CountdownPill: 'CountdownPill', NoteInput: 'NoteInput', SubmittedRow: 'SubmittedRow', webNoOutline: {},
     }))
     const { QuestionPage } = require(${JSON.stringify(import.meta.resolve('./QuestionDecision'))})
+    const { ApprovalDrafts } = require(${JSON.stringify(import.meta.resolve('./approvalDraft'))})
     // Keep each function component's hooks separate, including keyed option rows.
     const flat = (node, path = 'root', ancestors = []) => {
       if (!node || typeof node !== 'object') return []
@@ -51,14 +67,25 @@ function checkQuestionPage(body: string) {
       }
       return [{ ...node, ancestors }, ...flat(node.props?.children, path + '/children', [...ancestors, node])]
     }
-    const renderPage = (props) => flat({ type: QuestionPage, props })
+    const renderPage = (props) => {
+      for (const update of pending.splice(0)) update()
+      const rows = flat({ type: QuestionPage, props })
+      for (const commit of layoutEffects.splice(0)) commit()
+      return rows
+    }
+    const unmount = () => {
+      for (const state of instances.values()) for (const slot of state) slot?.cleanup?.()
+      // A preempted card never renders its pending React updates.
+      pending.length = 0
+      instances.clear()
+    }
     ${body}
   `
   const scriptPath = join(dir, 'render.ts')
   writeFileSync(scriptPath, script)
   try {
     try {
-      execFileSync(process.execPath, [scriptPath], {
+      execFileSync(process.execPath, ['--no-env-file', '--no-install', scriptPath], {
         cwd: join(import.meta.dir, '../../../'),
         encoding: 'utf8',
       })
@@ -138,6 +165,80 @@ test('real question page steps through, goes back, takes a custom answer and sub
     props.sent = true
     assert.equal(has('提交'), false)
     assert.ok(render().some((n) => n.type === 'SubmittedRow'))
+  `)
+})
+
+test('question drafts retain rapid choices across preemption and stay with the original owner', () => {
+  checkQuestionPage(`
+    const drafts = new ApprovalDrafts()
+    const request = { requestId: 'choices', toolName: 'AskUserQuestion' }
+    const props = {
+      visible: true, ready: true, sent: false, signalActivity: () => true,
+      draft: { saved: drafts.forRequest(request), ownerKey: 'first' },
+      request,
+      input: { question: 'Devices?', multiSelect: true, options: [{ label: 'Phone' }, { label: 'Tablet' }] },
+    }
+    const choices = () => renderPage(props).filter(row => ['Phone', 'Tablet'].includes(row.props.accessibilityLabel))
+    for (const row of choices()) row.props.onPress()
+    unmount()
+    assert.deepEqual(choices().map(row => row.props.accessibilityState.checked), [true, true])
+    unmount()
+    props.draft.ownerKey = 'second'
+    assert.deepEqual(choices().map(row => row.props.accessibilityState.checked), [false, false])
+  `)
+})
+
+test('draft notes and choices update together and ignore callbacks from retired cards', () => {
+  checkQuestionPage(`
+    const drafts = new ApprovalDrafts()
+    const input = { question: 'Devices?', multiSelect: true, options: [{ label: 'Phone' }, { label: 'Tablet' }] }
+    const request = { requestId: 'choices', requestInstanceId: 'a', toolName: 'AskUserQuestion', input }
+    const render = (ownerKey, current = request) => {
+      const rows = renderPage({
+        visible: true, ready: true, sent: false, signalActivity: () => true, request: current, input,
+        draft: { saved: drafts.forRequest(current), ownerKey },
+      })
+      return {
+        note: rows.find(row => row.type === 'NoteInput').props,
+        phone: rows.find(row => row.props.accessibilityLabel === 'Phone').props,
+      }
+    }
+    const first = render('one')
+    first.note.onChangeText('start')
+    first.phone.onPress()
+    first.note.onChangeText('latest')
+    const visible = render('one')
+    assert.equal(visible.note.value, 'latest')
+    assert.equal(visible.phone.accessibilityState.checked, true)
+    visible.note.onChangeText('unflushed')
+    unmount()
+    visible.note.onChangeText('late')
+    const resumed = render('one')
+    assert.equal(resumed.note.value, 'unflushed')
+    assert.equal(resumed.phone.accessibilityState.checked, true)
+    resumed.note.onChangeText('resumed')
+    first.phone.onPress()
+    first.note.onChangeText('obsolete')
+    unmount()
+    assert.equal(render('one').note.value, 'resumed')
+    assert.equal(render('one').phone.accessibilityState.checked, true)
+    unmount()
+    const other = render('two')
+    assert.equal(other.note.value, '')
+    assert.equal(other.phone.accessibilityState.checked, false)
+    other.note.onChangeText('private')
+    resumed.note.onChangeText('late owner')
+    unmount()
+    assert.equal(render('two').note.value, 'private')
+    unmount()
+    const next = { ...request, requestInstanceId: 'b' }
+    drafts.reconcile([next])
+    const replacement = render('two', next)
+    assert.equal(replacement.note.value, '')
+    replacement.note.onChangeText('new instance')
+    other.note.onChangeText('late instance')
+    unmount()
+    assert.equal(render('two', next).note.value, 'new instance')
   `)
 })
 

@@ -92,6 +92,11 @@ export class PushRegistrationCoordinator {
     private options: { revokeBudgetMs?: number } = {}
   ) {}
 
+  /** Local duty retries bypass register(), but share its removal fence. */
+  isBlocked(hostId: string) {
+    return this.blocked.has(hostId)
+  }
+
   register(
     client: PushClient,
     input: PushRegistrationInput,
@@ -197,28 +202,37 @@ export class PushRegistrationCoordinator {
   removeHost<T>(
     hostId: string,
     client: PushClient | null,
-    removeLocal: () => Promise<T>
+    removeLocal: () => Promise<T>,
+    stopDuty?: () => boolean
   ): Promise<T> {
     const pending = this.removals.get(hostId)
     if (pending) return pending as Promise<T>
     this.blocked.add(hostId)
+    const proofKey = pushProofKey(hostId)
     const result = (async () => {
-      await this.serial(hostId, async () => {
+      const savedProof = await this.serial(hostId, async () => {
         if (client && client.host.id !== hostId)
           throw new Error('通知注销的电脑不匹配')
-        const proof = migratePushProofs(
-          await this.secrets.getItem(pushProofKey(hostId))
-        )
+        const raw = await this.secrets.getItem(proofKey)
+        const proof = migratePushProofs(raw)
         if (client && proof.tokens.length)
           await this.revokeWithinBudget(client, proof.tokens)
+        return raw
       })
       // These callbacks only end the native UI. When the computer answered, the
       // collection DELETE already retired every associated Live Activity,
       // including process-recovered ones.
       for (const cleanup of this.localCleanup.get(hostId) ?? []) await cleanup()
       return this.serial(hostId, async () => {
-        await this.secrets.removeItem(pushProofKey(hostId))
-        return removeLocal()
+        if (stopDuty?.() === false) throw new Error('无法停止这台电脑的后台连接，请重试。')
+        try {
+          await this.secrets.removeItem(proofKey)
+          return await removeLocal()
+        } catch (error) {
+          // HostRepository retains the pairing on failure. Keep its exact proof for the next attempt.
+          if (savedProof !== null) await this.secrets.setItem(proofKey, savedProof)
+          throw error
+        }
       })
     })()
       .catch((error) => {

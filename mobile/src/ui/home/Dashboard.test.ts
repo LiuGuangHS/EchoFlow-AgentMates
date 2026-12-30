@@ -280,6 +280,43 @@ test.each(['@phone', 'desk'])('project and native search keep literal path escap
   `)
 })
 
+test.each(['@phone', 'lan', 'remote'])('project search offers the same workspace creation as the project header on %s', id => {
+  phoneScreen(connected + expoNavigation + `
+    const id = ${JSON.stringify(id)}
+    client.host = { ...host, id, auth: id === 'remote' ? 'remote' : 'lan' }
+    const dir = (id === '@phone' ? root : 'D:/Work') + '/项目%2F'
+    dashboard.snapshot = { hostId: id, sessions: [session('1', dir)], activity: [] }
+    const release = bind(id)
+    openSearch()
+    const start = () => find(results(), 'IconButton', '在 项目%2F 新任务')
+    assert.equal(start(), undefined)
+    press(render(chip(results(), '项目%2F')))
+    query('没有匹配')
+    press(start())
+    assert.deepEqual(targets.splice(0), [{ type: 'new', workDir: dir }])
+    assert.deepEqual(navigation.splice(0), ['/'])
+    const beforeEdit = start()
+    const { newTaskDraftKey } = require('./src/core/newTask')
+    drafts.set(newTaskDraftKey(id, dir), '待发送')
+    assert.equal(start(), undefined)
+    assert.ok(find(results(), 'TextButton', '继续原生草稿'))
+    press(beforeEdit)
+    const target = navigation.pop()
+    assert.deepEqual(target, { pathname: '/new', params: { host: id, dir: dir.replace('%', '%25') } })
+    Object.assign(route, routeParams(target))
+    const task = require('./src/app/new').default()
+    assert.equal(task.props.hostId, id)
+    assert.equal(task.props.initialDir, dir)
+    assert.deepEqual(targets, [])
+    drafts.clear()
+    dashboard.snapshot = { ...dashboard.snapshot, sessions: [] }
+    assert.equal(start(), undefined)
+    release()
+    search.dispose()
+    home.dispose()
+  `)
+})
+
 test('only the selected paired project resumes its native text or materials from the panel and search', () => {
   phoneScreen(connected + `
     const { parkComposer, clearParkedComposer } = require('./src/ui/chat/queue')
@@ -357,6 +394,24 @@ test('a named phone draft only diverts its own project and the unfiltered resume
   `)
 })
 
+test('a text-only draft in the phone root remains the active first task until cleared', () => {
+  phoneScreen(connected + `
+    const { taskDraftStore } = require('./src/ui/newtask/taskDraft')
+    const store = taskDraftStore(drafts, host.id)
+    const release = bind(host.id)
+    const saved = store.save({ ...store.load(root, root), draft: '首页草稿' })
+    create()
+    assert.deepEqual(navigation.pop(), { pathname: '/new', params: { host: host.id } })
+    assert.equal(store.load('', root).draft, '首页草稿')
+    store.save({ ...saved, draft: '' })
+    create()
+    assert.deepEqual(targets, [{ type: 'new' }])
+    assert.deepEqual(navigation, ['/'])
+    release()
+    home.dispose()
+  `)
+})
+
 test('recent, project and search rows and both new-task buttons return to the bound workspace', () => {
   phoneScreen(connected + `
     const release = bind(host.id)
@@ -392,6 +447,9 @@ test.each(['lan', 'remote'])('a paired search result opens native chat without d
     openSearch()
     press(render(chip(results(), '笔记')))
     assert.match(find(results(), 'Text').props.children, /浏览器实况.*旧版审批/)
+    const hint = find(results(), 'Text').props.children
+    assert.match(hint, /工作区.*「＋」.*拍照.*相册.*文件/)
+    assert.match(hint, /旧版审批.*「原生打开」/)
     const row = render(find(query('任务'), SearchRow))
     const native = find(row, 'TextButton', '原生打开')
     assert.ok(native, 'the secondary action must be visible alongside the search result')
@@ -422,6 +480,8 @@ test('native creation from search works on an empty phone and uses the selected 
     const hint = find(results(), 'Text').props.children
     assert.match(hint, /拍照.*相册/)
     assert.doesNotMatch(hint, /旧版审批/)
+    assert.match(hint, /工作区.*「＋」.*拍照.*相册.*文件/)
+    assert.doesNotMatch(hint, /浏览器实况/)
     press(native())
     dashboard.snapshot = { ...dashboard.snapshot, sessions: [session('1', root + '/笔记')] }
     press(render(chip(results(), '笔记')))
@@ -458,7 +518,12 @@ test('a search filter cannot move a parked native draft into a different project
     assert.deepEqual(navigation, [{ pathname: '/new', params: { host: '@phone' } }])
     assert.equal(parkedComposer('@phone:new').project, '原稿')
     assert.equal(parkedComposer('@phone:new').attachments[0].name, '照片')
+    press(find(results(), 'IconButton', '在 默认项目 新任务'))
+    assert.deepEqual(targets, [{ type: 'new', workDir: root }])
     clearParkedComposer('@phone:new')
+    // The native editor may have consumed the legacy draft while search was covered.
+    press(resume)
+    assert.deepEqual(navigation.pop(), { pathname: '/new', params: { host: '@phone', dir: root } })
     release()
     search.dispose()
     home.dispose()
@@ -597,6 +662,21 @@ test('the empty phone panel uses the workspace for new tasks and keeps native fi
     assert.ok(find(fallback.render(), 'NewTask'))
     ready()
     fallback.dispose()
+  `)
+})
+
+test('a phone panel waiting for its first snapshot uses the workspace that became ready before the editor mounted', () => {
+  phoneScreen(connected + `
+    dashboard.snapshot = null
+    assert.equal(find(home.render(), 'NewTask'), undefined)
+    const release = bind(host.id)
+    dashboard.snapshot = { hostId: host.id, sessions: [], activity: [] }
+    assert.equal(find(home.render(), 'NewTask'), undefined)
+    create()
+    assert.deepEqual(targets, [{ type: 'new' }])
+    assert.deepEqual(navigation, ['/'])
+    release()
+    home.dispose()
   `)
 })
 
@@ -803,6 +883,33 @@ test('debounced message search merges only current tasks, with project filters, 
     dashboard.snapshot = { ...dashboard.snapshot, sessions: dashboard.snapshot.sessions.slice(1) }
     assert.deepEqual(ids(), [])
     assert.match(find(results(), 'EmptyState').props.detail, /部分/)
+    search.dispose()
+    home.dispose()
+  `)
+})
+
+test.each(['offline', 'unauthorized'])('an open search becomes read-only when the selected computer goes %s', failure => {
+  phoneScreen(bodySearchSetup + `
+    client.host = { id: 'desk', name: '电脑', auth: 'remote' }
+    dashboard.snapshot = { hostId: 'desk', sessions: [session('1', '/笔记')], activity: [] }
+    const release = require('./src/ui/navigation').bindWorkspaceSettings('desk', assert.fail, {
+      drafts: new Map(), open: assert.fail,
+    })
+    openSearch()
+    query('任务')
+    const request = send()
+    dashboard.fresh = false
+    dashboard.failure = ${JSON.stringify(failure)}
+    assert.deepEqual(ids(), ['1'])
+    assert.ok(request.signal.aborted)
+    assert.equal(render(rows()[0]).props.onPress, undefined)
+    query('笔记')
+    assert.equal(timers.size, 0)
+    release()
+    dashboard.fresh = true
+    dashboard.failure = null
+    press(render(rows()[0]))
+    assert.deepEqual(navigation, [{ pathname: '/chat/[id]', params: { id: '1', host: 'desk' } }])
     search.dispose()
     home.dispose()
   `)

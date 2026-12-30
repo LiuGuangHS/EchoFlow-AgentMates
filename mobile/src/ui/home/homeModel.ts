@@ -2,7 +2,7 @@ import type { DashboardRow, MobileActivity } from '../../core/dashboard'
 import type { DashboardFailure } from '../../core/dashboardSync'
 import type { ScheduledTask } from '../../core/operations'
 import type { Host, Session } from '../../core/types'
-import { nextRunAt, taskIsActive } from '../../core/schedulesView'
+import { nextRunAt, pendingRunLabel, taskIsActive } from '../../core/schedulesView'
 import { projectDirectory, projectKey, projectNameFromPath } from '../../core/newTask'
 
 /* ───────────── 项目 ───────────── */
@@ -396,13 +396,20 @@ export function nextCronRun(cron: string, now: Date): Date | null {
 
 const weekdayNames = ['周日', '周一', '周二', '周三', '周四', '周五', '周六']
 
-/** “3 个开启 · 下次 18:00”；有任何一个开启的任务算不出时间时只显示数量。 */
+/** 到期提示优先。只有所有开启的计划都有可信时间时才提示下次执行。 */
 export function scheduleSummary(tasks: ScheduledTask[], now: Date) {
   const enabled = tasks.filter(taskIsActive)
   if (!tasks.length) return '未设置'
   if (!enabled.length) return tasks.every(task => task.scheduleState === 'completed') ? '全部完成' : '全部暂停'
-  const runs = enabled.map((task) => task.schedule || task.nextRunAt !== undefined ? nextRunAt(task, now) : nextCronRun(task.cron, now))
-  if (runs.some((run) => !run)) return `${enabled.length} 个开启`
+  const count = `${enabled.length} 个开启`
+  const pending = pendingRunLabel(enabled, now, true)
+  if (pending) return `${pending} · ${count}`
+  const runs = enabled.map((task) =>
+    task.schedule || task.execution?.kind === 'session' || task.nextRunAt !== undefined
+      ? nextRunAt(task, now)
+      : nextCronRun(task.cron, now)
+  )
+  if (runs.some((run) => !run)) return count
   const next = new Date(Math.min(...runs.map((run) => run!.getTime())))
   const time = `${pad(next.getHours())}:${pad(next.getMinutes())}`
   const tomorrow = new Date(now)
@@ -412,5 +419,5 @@ export function scheduleSummary(tasks: ScheduledTask[], now: Date) {
     : sameDay(next, tomorrow)
       ? '明天 '
       : `${weekdayNames[next.getDay()]} `
-  return `${enabled.length} 个开启 · 下次 ${day}${time}`
+  return `${count} · 下次 ${day}${time}`
 }

@@ -99,6 +99,7 @@ export function ActivitySheet({
   return (
     <DetentSheet
       visible={visible}
+      dismissable={!confirm && (!sessionId || !detail)}
       onClose={close}
       scroll={false}
       left={

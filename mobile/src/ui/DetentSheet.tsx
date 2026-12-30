@@ -1,10 +1,9 @@
-import { useEffect, useState, type PropsWithChildren, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useState, type PropsWithChildren, type ReactNode } from 'react'
 import {
   Animated,
   Easing,
   Modal,
   PanResponder,
-  Pressable,
   ScrollView,
   View,
   useWindowDimensions,
@@ -13,7 +12,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { Text } from './Text'
 import { KeyboardViewport } from './KeyboardViewport'
 import { type } from './palette'
-import { useColors } from './kit'
+import { SheetBackdrop, useColors, useSheetDismissal } from './kit'
 import { detentHeight, settleDetent, sheetAvailable, type Detent } from './detents'
 
 export type DetentSheetProps = PropsWithChildren<{
@@ -44,7 +43,7 @@ export type DetentSheetProps = PropsWithChildren<{
  * 搜索框聚焦时由调用方把 detent 设为 'full'。内容区自己滚动，不参与手势。
  */
 export function DetentSheet(props: DetentSheetProps) {
-  const colors = useColors()
+  const { reduced, close, onRequestClose } = useSheetDismissal(props.visible, props.onClose, props.dismissable)
   const { height: windowHeight } = useWindowDimensions()
   // 键盘弹出时 KeyboardViewport 会缩小内容区，这里量到的就是真正可用的高度。
   const [viewportHeight, setViewportHeight] = useState(windowHeight)
@@ -57,19 +56,12 @@ export function DetentSheet(props: DetentSheetProps) {
   }
   // 收起状态下窗口尺寸变了（旋转/分屏）也要跟上。
   if (!props.visible && viewportHeight !== windowHeight) setViewportHeight(windowHeight)
-  const close = () => {
-    if (props.dismissable !== false) props.onClose()
-  }
   return (
-    <Modal visible={props.visible} transparent animationType="slide" onRequestClose={close} onDismiss={props.onDismiss} statusBarTranslucent>
+    <Modal visible={props.visible} transparent animationType={reduced ? 'none' : 'slide'} onRequestClose={onRequestClose} onDismiss={props.onDismiss} statusBarTranslucent>
       <KeyboardViewport style={{ flex: 1 }}>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="关闭"
-          onPress={close}
-          style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, backgroundColor: colors.scrim }}
-        />
+        <SheetBackdrop onClose={close} />
         <View
+          pointerEvents="box-none"
           style={{ flex: 1, justifyContent: 'flex-end' }}
           onLayout={(event) => {
             const next = Math.round(event.nativeEvent.layout.height)
@@ -77,7 +69,7 @@ export function DetentSheet(props: DetentSheetProps) {
           }}
         >
           {/* Modal 关闭时子树被卸载，所以每次打开都从 initialDetent 开始。 */}
-          <Panel {...props} onClose={close} viewportHeight={viewportHeight} />
+          <Panel {...props} onClose={close} reduced={reduced} viewportHeight={viewportHeight} />
         </View>
       </KeyboardViewport>
     </Modal>
@@ -88,13 +80,14 @@ type GestureProps = {
   level: Detent
   available: number
   allowFull: boolean
-  close(): void
+  reduced: boolean
+  close?: () => void
   choose(next: Detent): void
 }
 
 /** 抓手手势：实例只创建一次，最新的档位和回调通过 sync() 更新，拖动中不会换掉响应器。 */
 class DetentGesture {
-  private props: GestureProps = { level: 'half', available: 0, allowFull: true, close() {}, choose() {} }
+  private props: GestureProps = { level: 'half', available: 0, allowFull: true, reduced: false, choose() {} }
   readonly responder = PanResponder.create({
     onStartShouldSetPanResponder: () => true,
     onMoveShouldSetPanResponder: (_event, state) => Math.abs(state.dy) > 4,
@@ -104,13 +97,13 @@ class DetentGesture {
       this.height.setValue(Math.min(max, Math.max(0, detentHeight(level, available) - state.dy)))
     },
     onPanResponderRelease: (_event, state) => {
-      const { level, allowFull } = this.props
+      const { level, allowFull, close } = this.props
       const outcome = settleDetent({ level, dy: state.dy, vy: state.vy, allowFull })
-      if (outcome === 'close') this.props.close()
-      else if (outcome !== level) this.props.choose(outcome)
-      else this.settle(160)
+      if (outcome === 'close' && close) close()
+      else if (outcome !== 'close' && outcome !== level) this.props.choose(outcome)
+      else this.settle()
     },
-    onPanResponderTerminate: () => this.settle(160),
+    onPanResponderTerminate: () => this.settle(),
   })
 
   constructor(private readonly height: Animated.Value) {}
@@ -119,11 +112,11 @@ class DetentGesture {
     this.props = props
   }
 
-  private settle(duration: number) {
-    const { level, available } = this.props
+  private settle() {
+    const { level, available, reduced } = this.props
     Animated.timing(this.height, {
       toValue: detentHeight(level, available),
-      duration,
+      duration: reduced ? 0 : 160,
       useNativeDriver: false,
     }).start()
   }
@@ -131,6 +124,7 @@ class DetentGesture {
 
 function Panel({
   viewportHeight,
+  reduced,
   onClose,
   title,
   left,
@@ -144,7 +138,7 @@ function Panel({
   scroll = true,
   background,
   children,
-}: DetentSheetProps & { viewportHeight: number }) {
+}: Omit<DetentSheetProps, 'onClose'> & { viewportHeight: number; reduced: boolean; onClose?: () => void }) {
   const colors = useColors()
   const insets = useSafeAreaInsets()
   const available = sheetAvailable(viewportHeight, insets.top)
@@ -153,11 +147,12 @@ function Panel({
   const target = detentHeight(level, available)
   const [height] = useState(() => new Animated.Value(target))
   const [gesture] = useState(() => new DetentGesture(height))
-  useEffect(() => {
+  useLayoutEffect(() => {
     gesture.sync({
       level,
       available,
       allowFull,
+      reduced,
       close: onClose,
       choose: (next) => {
         setInner(next)
@@ -166,13 +161,15 @@ function Panel({
     })
   })
   useEffect(() => {
-    Animated.timing(height, {
+    const animation = Animated.timing(height, {
       toValue: target,
-      duration: 220,
+      duration: reduced ? 0 : 220,
       easing: Easing.out(Easing.cubic),
       useNativeDriver: false,
-    }).start()
-  }, [height, target])
+    })
+    animation.start()
+    return () => animation.stop()
+  }, [height, target, reduced])
   const hasTitle = !!(title || left || right)
   return (
     <Animated.View

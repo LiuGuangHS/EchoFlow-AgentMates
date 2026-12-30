@@ -27,6 +27,7 @@ import {
   workDirCaption,
 } from './decisionCopy'
 import { fileChange } from './fileDiff'
+import { useApprovalDraft, type DecisionDraft } from './approvalDraft'
 import { relativePath } from '../chat/steps'
 import {
   DecisionHeader,
@@ -46,6 +47,7 @@ export type ToolRespond = (options: {
 /** 普通工具审批：命令 / 文件修改两种底座，加“拒绝并说明”状态。 */
 export function ToolDecision({
   request,
+  draft,
   input,
   ready,
   sent,
@@ -55,6 +57,7 @@ export function ToolDecision({
   workDir,
 }: {
   request: PermissionRequest
+  draft?: DecisionDraft
   input: Record<string, unknown>
   ready: boolean
   sent: boolean
@@ -65,8 +68,8 @@ export function ToolDecision({
 }) {
   const colors = useColors()
   const { height } = useWindowDimensions()
-  const [denying, setDenying] = useState(false)
-  const [note, setNote] = useState('')
+  const { note, setNote } = useApprovalDraft(draft)
+  const [denying, setDenying] = useState(!!note)
   const [remember, setRemember] = useState(false)
   const toolName = request.toolName
   const locked = !ready || sent

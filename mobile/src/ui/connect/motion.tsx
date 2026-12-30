@@ -1,25 +1,8 @@
 import { useEffect, useState } from 'react'
-import { AccessibilityInfo, Animated, Easing, Keyboard, Platform } from 'react-native'
+import { Animated, Easing, Keyboard, Platform } from 'react-native'
+import { useReducedMotion } from '../kit'
 
-/** 系统「减弱动态效果」打开时，扫描线和光圈都停在静止状态。 */
-export function useReducedMotion() {
-  const [reduced, setReduced] = useState(false)
-  useEffect(() => {
-    let alive = true
-    AccessibilityInfo.isReduceMotionEnabled()
-      .then((value) => alive && setReduced(value))
-      .catch(() => {})
-    const subscription = AccessibilityInfo.addEventListener(
-      'reduceMotionChanged',
-      setReduced
-    )
-    return () => {
-      alive = false
-      subscription.remove()
-    }
-  }, [])
-  return reduced
-}
+export { useReducedMotion }
 
 /** 键盘是否弹出：手动连接面板在键盘弹出时放弃固定高度，让输入框留在可见区。 */
 export function useKeyboardShown() {

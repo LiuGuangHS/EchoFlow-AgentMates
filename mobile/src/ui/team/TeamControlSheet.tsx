@@ -25,7 +25,7 @@ export function TeamControlSheet({ team, ready, onClose }: {
   const picked = resumable.filter(member => selected.includes(member.sessionId)).map(member => member.sessionId)
   const disabled = !ready || !!pending || control?.state === 'pausing' || control?.state === 'resuming'
   return (
-    <Sheet visible title="团队与任务" onClose={onClose}
+    <Sheet visible title="团队与任务" dismissable={!pending} onClose={onClose}
       right={<TextButton title="刷新" onPress={() => void team.reload()} />}>
       {team.error ? <Callout tone="error">{team.error}</Callout> : null}
       {!ready ? <Callout>重新连接后再核对成员状态。</Callout> : null}

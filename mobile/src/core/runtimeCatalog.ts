@@ -23,6 +23,7 @@ import { ApiError, type ApiClient } from './client'
 import type { RuntimeConfig } from './types'
 
 export type Provider = PairedProvider & {
+  editRevision?: string
   name: string
   presetId: string
   apiFormat: string
@@ -37,7 +38,11 @@ export type LocalModel = {
   model: string
   apiKey: string
 }
-export type ProviderList = { activeId: string | null; providers: Provider[] }
+export type ProviderList = {
+  activeId: string | null
+  providers: Provider[]
+  selectModelOnActivation?: boolean
+}
 
 export type Model = {
   id: string
@@ -89,6 +94,22 @@ export function runtimeSourceName(
 export const runtimeProviderIdentity = (id: string | null) =>
   id === 'claude-official' ? null : id
 
+export type CurrentModel = { model: Model; providerId?: string | null; selectedModelId?: string }
+
+// A catalog row can describe the base model. Its context capacity alone never selects a suffix.
+export function currentModelId(current: CurrentModel) {
+  return current.selectedModelId || current.model.id
+}
+
+// A pre-upgrade host can omit the model owner. An explicit null identifies Claude.
+export function checkRuntimeProvider(activeId: string | null, ...owners: (string | null | undefined)[]) {
+  const expected = runtimeProviderIdentity(activeId)
+  if (owners.some(owner => owner !== undefined && runtimeProviderIdentity(owner) !== expected)) {
+    throw new ApiError('服务商已切换，请重新读取或选择模型。', 409, 'PROVIDER_CHANGED')
+  }
+  return expected
+}
+
 function phoneProviderName(value: LocalModel, existing?: Provider) {
   const name = value.name?.trim() ?? existing?.name
   // Legacy rows used the main model ID as their automatic name.
@@ -138,22 +159,50 @@ export function modelInput(value: LocalModel, existing?: Provider) {
   }
 }
 
+type ModelSelectionReceipt = { modelSelectionCommitted?: boolean; committedModelId?: string }
+
+// A late receipt must not overwrite a selection made in the meantime.
+function confirmsModelSelection(receipt: ModelSelectionReceipt | undefined, modelId: string) {
+  return receipt?.modelSelectionCommitted === true && receipt.committedModelId === modelId
+}
+
+function missingSelectionReceipt() {
+  return new ApiError('未能确认模型选择，请刷新后核对当前服务商和模型。', 0, 'INVALID_RESPONSE')
+}
+
 export async function savePhoneModel(client: ApiClient, value: LocalModel, existing?: Provider) {
   if (client.host.id !== phoneId) throw new Error('请先切换到此手机。')
-  if (existing && isPhoneProviderRename(value, existing)) {
-    await client.put('/api/providers/' + encodeURIComponent(existing.id), { name: phoneProviderName(value, existing) })
-    return
+  let result: { provider: Provider } & ModelSelectionReceipt
+  if (existing) {
+    const rename = isPhoneProviderRename(value, existing)
+    const input = rename
+      ? { name: phoneProviderName(value, existing) }
+      : { ...modelInput(value, existing), activateOnSave: true }
+    try {
+      result = await client.put('/api/providers/' + encodeURIComponent(existing.id), {
+        ...input,
+        ...(typeof existing.editRevision === 'string' && { expectedRevision: existing.editRevision }),
+      })
+    } catch (error) {
+      // A rejected edit keeps the form open. Ambiguous failures still trigger a reload.
+      if (error instanceof ApiError && error.status === 409)
+        throw new Error('服务商设置已变更，请先保留填写内容，再重新打开模型设置核对。')
+      throw error
+    }
+    if (rename) return
+  } else {
+    result = await client.post('/api/providers', { ...modelInput(value), activateOnSave: true })
   }
-  const input = modelInput(value, existing)
-  const result = existing
-    ? await client.put<{ provider: Provider }>('/api/providers/' + encodeURIComponent(existing.id), input)
-    : await client.post<{ provider: Provider }>('/api/providers', input)
 
   const providerId = result?.provider?.id
   const modelId = result?.provider?.models && resolveProviderSlotModelId(result.provider, 'main')
   if (!providerId || !modelId || (existing && providerId !== existing.id))
     throw new ApiError('本机返回的服务商或模型无效', 0, 'INVALID_RESPONSE')
-  await saveRuntimeDefaults(client, { providerId, modelId })
+  if (confirmsModelSelection(result, modelId)) return
+  // Older hosts save the record first and require a separate activation.
+  const saved = await client.get<ProviderList>('/api/providers')
+  if (saved.selectModelOnActivation === true) throw missingSelectionReceipt()
+  await applyRuntimeDefaults(client, { providerId, modelId }, saved)
 }
 
 function hasPhoneProvider(list: ProviderList, id = list.activeId) {
@@ -161,11 +210,16 @@ function hasPhoneProvider(list: ProviderList, id = list.activeId) {
 }
 
 export async function saveRuntimeDefaults(client: ApiClient, config: RuntimeConfig) {
+  if (client.host.id === phoneId && !runtimeProviderIdentity(config.providerId))
+    throw new Error('请选择本机模型服务。')
+  const saved = await client.get<ProviderList>('/api/providers')
+  await applyRuntimeDefaults(client, config, saved)
+}
+
+async function applyRuntimeDefaults(client: ApiClient, config: RuntimeConfig, saved: ProviderList) {
   const { modelId, effortLevel } = config
   const providerId = runtimeProviderIdentity(config.providerId)
   const local = client.host.id === phoneId
-  if (local && !providerId) throw new Error('请选择本机模型服务。')
-  const saved = await client.get<ProviderList>('/api/providers')
   if (local && !hasPhoneProvider(saved, providerId))
     throw new ApiError('本机服务商已失效，请重新选择或编辑服务商并填写密钥', 0, 'PROVIDER_UNAVAILABLE')
   if (!local && Array.isArray(saved.providers)) {
@@ -174,22 +228,26 @@ export async function saveRuntimeDefaults(client: ApiClient, config: RuntimeConf
     if (!provider || !canUsePairedModel(provider, await sourceAccess(client, undefined, provider), modelId))
       throw new ApiError('电脑上的服务商授权或模型已变更，请重新读取。', 0, 'PROVIDER_UNAVAILABLE')
   }
+  let modelCommitted = false
   if (runtimeProviderIdentity(saved.activeId) !== providerId) {
     const path = providerId === null
       ? '/api/providers/official'
       : '/api/providers/' + encodeURIComponent(providerId) + '/activate'
-    await client.post(path, {})
+    const select = saved.selectModelOnActivation === true
+    const activation = await client.post<ModelSelectionReceipt>(path, select ? { selectModelId: modelId } : {})
+    modelCommitted = confirmsModelSelection(activation, modelId)
+    if (select && !modelCommitted) throw missingSelectionReceipt()
   }
-  await client.put('/api/models/current', { modelId, expectedProviderId: providerId })
+  if (!modelCommitted) await client.put('/api/models/current', { modelId, expectedProviderId: providerId })
   if (effortLevel) await client.put('/api/effort', { level: effortLevel, expectedProviderId: providerId })
 }
 
 export async function readDefaultModel(client: ApiClient, signal: AbortSignal) {
-  const [model, effort] = await Promise.all([
-    client.get<{ model: { id: string } }>('/api/models/current', { signal }),
+  const [current, effort] = await Promise.all([
+    client.get<CurrentModel>('/api/models/current', { signal }),
     client.get<{ level: string }>('/api/effort', { signal }),
   ])
-  return { modelId: model.model.id, effortLevel: effort.level }
+  return { modelId: currentModelId(current), effortLevel: effort.level, providerId: current.providerId }
 }
 
 async function sourceAccess(
@@ -241,6 +299,10 @@ export async function loadRuntimeDirectory(
       }))
     ),
   ])
+  if (configured) {
+    const catalogOwner = defaults.provider === null ? null : defaults.provider?.id
+    checkRuntimeProvider(saved.activeId, catalogOwner, current?.providerId)
+  }
   const savedSources = await Promise.all(
     saved.providers
       .filter(provider => !official.some(source => source.id === runtimeProviderIdentity(provider.id)))

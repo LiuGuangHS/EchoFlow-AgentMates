@@ -1,5 +1,8 @@
 import type { ClientMessage, ServerEvent } from './types'
 import { runtimeCatalog } from './composerReferences'
+import type { RuntimeApproval } from '../../../src/shared/runtimeModes'
+
+export { runtimeApproval, type RuntimeApproval } from '../../../src/shared/runtimeModes'
 
 type RuntimeTurn = Extract<ServerEvent, { type: 'runtime_turn' }>['runtime']
 type Snapshot = NonNullable<Extract<ServerEvent, { type: 'antigravity_session' }>['snapshot']>
@@ -26,15 +29,6 @@ export type RuntimeView = {
   runtimePlanId?: string
   runtimeModelId?: string
   title?: string
-}
-export type RuntimeApproval = {
-  runId: string
-  requestId: string
-  toolUseId?: string
-  kind: 'tool' | 'user-input'
-  allow: boolean
-  deny: boolean
-  alwaysLabel?: string
 }
 
 const count = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0
@@ -173,29 +167,4 @@ export function applyRuntimeFrame<T extends RuntimeView>(state: T, frame: Runtim
       id(item?.content) && ['pending', 'in_progress', 'completed'].includes(item.status))
   }
   return next
-}
-
-/** Only the subsequent permission_request can create a decision. This is its capability projection. */
-export function runtimeApproval(frame: RuntimeTurn): RuntimeApproval | undefined {
-  if (!id(frame.turnId) || !id(frame.requestId)) return
-  const { approval } = frame
-  if (approval?.kind !== 'tool' && approval?.kind !== 'user-input') return
-  const options = Array.isArray(approval.options) ? approval.options : []
-  // The server selects by effect, then forwards the option ID to the engine.
-  const unique = (effect: string) => {
-    const matches = options.filter(option => option?.effect === effect)
-    const match = matches[0]
-    if (matches.length !== 1 || !id(match?.id)) return
-    if (options.filter(option => option?.id === match.id).length === 1) return match
-  }
-  const always = approval.kind === 'tool' && unique('allow-always')?.label
-  return {
-    runId: frame.runId,
-    requestId: 'runtime:' + frame.turnId + ':' + frame.requestId,
-    ...(id(frame.toolUseId) && { toolUseId: frame.toolUseId }),
-    kind: approval.kind,
-    allow: !!unique('allow-once'),
-    deny: !!unique('deny'),
-    ...(id(always) && { alwaysLabel: always.trim() }),
-  }
 }

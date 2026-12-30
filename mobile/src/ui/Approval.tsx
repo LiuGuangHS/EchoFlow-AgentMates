@@ -11,6 +11,7 @@ import { Card, Mono, useColors } from './kit'
 import { type } from './palette'
 import { Text } from './Text'
 import { decisionResponse, validApprovalIdentity } from './approvalData'
+import type { ApprovalDraft } from './decision/approvalDraft'
 import { PlanDecision } from './decision/PlanDecision'
 import { PlanDocument } from './decision/PlanDocument'
 import { MISSING_PLAN_TEXT, planFilePath, planSource } from './decision/planText'
@@ -51,6 +52,8 @@ export function PlanPreview({ request }: { request: PermissionRequest }) {
 export function Approval({
   request,
   ownerKey,
+  draft,
+  submitted,
   send,
   ready,
   serverError,
@@ -63,6 +66,9 @@ export function Approval({
   request: PermissionRequest
   /** Local draft scope only. Replies use the server's request identity. */
   ownerKey?: string
+  draft?: ApprovalDraft
+  /** In chat the shared handoff can release this submission from another page. */
+  submitted?: boolean
   send(message: ClientMessage): boolean
   ready: boolean
   serverError?: ChatState['error']
@@ -79,7 +85,7 @@ export function Approval({
   const key = approvalKey(request)
   const instance = request.requestInstanceId ? { requestInstanceId: request.requestInstanceId } : {}
   const rejection = serverError?.requestId === request.requestId &&
-    (!serverError.requestInstanceId || serverError.requestInstanceId === request.requestInstanceId) &&
+    serverError.requestInstanceId === request.requestInstanceId &&
     serverError.permissionType === 'tool' && serverError.approvalOutcome === 'rejected'
     ? serverError : undefined
   const [submission, setSubmission] = useState({
@@ -89,11 +95,12 @@ export function Approval({
   })
   const reset = submission.key !== key ||
     (rejection !== undefined && submission.rejection !== rejection)
-  const sent = !reset && submission.sent
+  const sent = submitted ?? (!reset && submission.sent)
   if (reset) setSubmission({ key, rejection, sent: false })
   const enabled = ready && !sent && !request.submitting && validApprovalIdentity(request)
   // Reset local drafts on a source change without releasing the request's submission lock.
   const draftKey = JSON.stringify([key, request.agentId, ownerKey])
+  const scopedDraft = draft && { saved: draft, ownerKey }
 
   function respond(
     options: Omit<Parameters<typeof decisionResponse>[0], 'requestId' | 'toolName' | 'input'>
@@ -101,7 +108,7 @@ export function Approval({
     if (!enabled) return false
     const response = decisionResponse({ requestId: request.requestId, toolName: request.toolName, input, ...options })
     const accepted = send({ ...response, ...instance })
-    if (accepted) setSubmission({ key, rejection, sent: true })
+    if (accepted && submitted === undefined) setSubmission({ key, rejection, sent: true })
     return accepted
   }
 
@@ -109,6 +116,7 @@ export function Approval({
     return (
       <QuestionDecision
         key={draftKey}
+        draft={scopedDraft}
         request={request}
         input={input}
         ready={enabled}
@@ -124,6 +132,8 @@ export function Approval({
   if (request.toolName === 'ExitPlanMode')
     return (
       <PlanDecision
+        key={draftKey}
+        draft={scopedDraft}
         input={input}
         ready={enabled}
         sent={sent}
@@ -140,6 +150,7 @@ export function Approval({
   return (
     <ToolDecision
       key={draftKey}
+      draft={scopedDraft}
       request={request}
       input={input}
       ready={enabled}

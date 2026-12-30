@@ -11,7 +11,22 @@ function runBridge(body: string, platform = 'android') {
       events.set(name, callback)
       return { remove: () => events.delete(name) }
     }
-    const appState = { currentState: 'active', addEventListener: listen }
+    const changes = new Set()
+    const appState = {
+      currentState: 'active',
+      addEventListener(name, listener) {
+        assert.equal(name, 'change')
+        changes.add(listener)
+        events.set(name, state => {
+          appState.currentState = state
+          for (const change of changes) change(state)
+        })
+        return { remove() {
+          changes.delete(listener)
+          if (!changes.size) events.delete(name)
+        } }
+      },
+    }
     const resume = () => events.get('change')('active')
     const receive = () => events.get('onAddressChange')()
     const first = 'A'.repeat(64), second = 'B'.repeat(64), third = 'C'.repeat(64)
@@ -779,6 +794,171 @@ test('a failed navigation keeps the cached decision until a successful retry on 
     render(NotificationBridge)
     assert.equal(response, null)
     expectDecision('laptop', 'deny')
+  `)
+})
+
+test.each([
+  ['navigator', 'background', 'allow'],
+  ['failed push', 'switch', 'deny'],
+  ['phone startup', 'background', 'deny'],
+  ['registry', 'background', 'allow'],
+])('a decision waiting for %s expires on %s before chat opens', (wait, interruption, action) => {
+  runBridge(`
+    const { NotificationBridge } = await import('./src/state/NotificationBridge')
+    const wait = ${JSON.stringify(wait)}
+    const host = wait === 'phone startup' ? '@phone' : 'laptop'
+    const tap = tool(host, ${JSON.stringify(action)})
+    if (wait !== 'registry') tap.notification.request.content.data.requestInstanceId = 'original'
+    app.ready = wait !== 'registry'
+    app.phoneBusy = wait === 'phone startup'
+    app.registry = { selectedId: host, hosts: [{ id: 'office' }, { id: 'laptop' }] }
+    navigationReady = wait !== 'navigator'
+    navigationFails = wait === 'failed push'
+    response = tap
+    render(NotificationBridge)
+    assert.equal(response, tap)
+    assert.deepEqual(opened, [])
+    if (${JSON.stringify(interruption)} === 'switch') {
+      app.registry.selectedId = 'office'
+    } else {
+      appState.currentState = 'background'
+      events.get('change')('background')
+      appState.currentState = 'active'
+      resume()
+    }
+    app.ready = navigationReady = true
+    app.phoneBusy = navigationFails = false
+    if (host === '@phone') app.registry.hosts.push({ id: host })
+    render(NotificationBridge)
+    assert.equal(response, null)
+    const location = { pathname: '/chat/[id]', params: { id: 'session', host, requestId: 'read' } }
+    assert.deepEqual(opened, [location])
+    response = tap
+    deliver(tap)
+    assert.equal(response, null)
+    assert.deepEqual(opened, [location])
+  `)
+})
+
+test('a fresh background decision opens on return before chat can start a paused transport', () => {
+  runBridge(`
+    const { NotificationBridge } = await import('./src/state/NotificationBridge')
+    app.registry = { selectedId: 'laptop', hosts: [{ id: 'laptop' }] }
+    render(NotificationBridge)
+    events.get('change')('background')
+    const fresh = tool('laptop', 'deny')
+    response = fresh
+    deliver(fresh)
+    assert.deepEqual(opened, [])
+    assert.equal(response, fresh)
+    events.get('change')('background')
+    resume()
+    deliver(fresh)
+    assert.equal(response, null)
+    expectDecision('laptop', 'deny')
+  `)
+})
+
+test('expiring an older cached action preserves a new instance with the same notification identifier', () => {
+  runBridge(`
+    const { NotificationBridge } = await import('./src/state/NotificationBridge')
+    app.registry = { selectedId: 'office', hosts: [{ id: 'laptop' }, { id: 'office' }] }
+    const old = tool('laptop', 'allow')
+    const fresh = tool('laptop', 'allow')
+    old.notification.request.content.data.requestInstanceId = 'old'
+    fresh.notification.request.content.data.requestInstanceId = 'fresh'
+    response = old
+    navigationReady = false
+    render(NotificationBridge)
+    response = fresh
+    events.get('change')('background')
+    assert.equal(response, fresh)
+    navigationReady = true
+    resume()
+    render(NotificationBridge)
+    deliver(old)
+    assert.equal(opened.length, 1)
+    assert.equal(response, null)
+    const tap = takeNotificationApproval(opened[0].params.notificationTap)
+    assert.deepEqual([tap.hostId, tap.requestInstanceId, tap.action, tap.current()], ['laptop', 'fresh', 'allow', true])
+  `)
+})
+
+test.each(['waiting', 'ready'])('an older callback cannot replace the latest decision when navigation is %s', state => {
+  runBridge(`
+    const { NotificationBridge } = await import('./src/state/NotificationBridge')
+    app.registry = { selectedId: 'laptop', hosts: [{ id: 'laptop' }, { id: 'office' }] }
+    const old = tool('laptop', 'allow')
+    const fresh = tool('office', 'deny')
+    navigationReady = ${state === 'ready'}
+    if (!navigationReady) response = old
+    render(NotificationBridge)
+    response = fresh
+    if (!navigationReady) deliver(fresh)
+    deliver(old)
+    assert.deepEqual(opened, [])
+    events.get('change')('inactive')
+    resume()
+    assert.equal(response, fresh)
+    navigationReady = true
+    render(NotificationBridge)
+    deliver(old)
+    deliver(fresh)
+    expectDecision('office', 'deny')
+  `)
+})
+
+test('a delayed callback cannot supersede a cached decision already waiting for navigation', () => {
+  runBridge(`
+    const { NotificationBridge } = await import('./src/state/NotificationBridge')
+    app.registry = { selectedId: 'laptop', hosts: [{ id: 'laptop' }] }
+    navigationReady = false
+    const latest = tool('laptop', 'deny')
+    response = latest
+    render(NotificationBridge)
+    const stale = tool('laptop', 'allow')
+    deliver(stale)
+    navigationReady = true
+    render(NotificationBridge)
+    deliver(stale)
+    deliver(latest)
+    expectDecision('laptop', 'deny')
+  `)
+})
+
+test('a delayed view callback cannot cancel a newer decision after the cache clears', () => {
+  runBridge(`
+    const { NotificationBridge } = await import('./src/state/NotificationBridge')
+    app.registry = { selectedId: 'laptop', hosts: [{ id: 'laptop' }, { id: 'office' }] }
+    render(NotificationBridge)
+    const old = tool('laptop', 'open', 'older-view')
+    response = tool('office', 'deny')
+    deliver(old)
+    deliver(response)
+    assert.equal(response, null)
+    deliver(old)
+    expectDecision('office', 'deny')
+  `)
+})
+
+test('a new tap still waiting for the phone invalidates the previous chat handoff immediately', () => {
+  runBridge(`
+    const { NotificationBridge } = await import('./src/state/NotificationBridge')
+    app.registry = { selectedId: '@phone', hosts: [{ id: 'laptop' }] }
+    app.phoneBusy = true
+    render(NotificationBridge)
+    response = tool('laptop', 'allow')
+    deliver(response)
+    const previousToken = opened.pop().params.notificationTap
+    assert.ok(previousToken)
+    response = tool('@phone', 'deny')
+    deliver(response)
+    assert.equal(takeNotificationApproval(previousToken), undefined)
+    assert.deepEqual(opened, [])
+    app.phoneBusy = false
+    app.registry.hosts.push({ id: '@phone' })
+    render(NotificationBridge)
+    expectDecision('@phone', 'deny')
   `)
 })
 

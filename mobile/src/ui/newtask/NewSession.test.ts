@@ -831,6 +831,102 @@ test('new task confirms a checkout once per tap sequence and hands the exact dra
   `)
 })
 
+test('new task keeps the creating connection and the server-selected worktree for first delivery', () => {
+  phoneScreen(setup + `
+    where().onWorktree(true)
+    box().onSend()
+    reads[0].resolve(repo)
+    await tick()
+    creates[0].resolve({ sessionId: 'fresh', workDir: '/generated/worktree' })
+    await tick()
+    const pending = peekPendingTask('h', 'fresh')
+    assert.equal(pending.target.client, client)
+    assert.equal(pending.target.workDir, '/generated/worktree')
+    assert.equal(pending.target.permissionMode, 'default')
+    assert.equal(pending.target.agentProfile, 'standard')
+    page.dispose()
+  `)
+})
+
+test.each(['push', 'replace'])('a failed %s after creation leaves one manual draft and no automatic send', operation => {
+  phoneScreen('route.embedded = ' + String(operation === 'push') + '\n' + setup + `
+    const { router } = require('expo-router')
+    const { parkedComposer } = require('./src/ui/chat/queue')
+    const navigate = router.${operation}
+    router.${operation} = () => { throw new Error('Route unavailable') }
+    box().onAttachments([file])
+    box().onTeam(true)
+    const send = box().onSend
+    send()
+    reads[0].resolve(repo)
+    await tick()
+    creates[0].resolve({ sessionId: 'fresh', workDir: '/project' })
+    await tick()
+    assert.equal(peekPendingTask('h', 'fresh'), undefined)
+    assert.equal(drafts.get('h:fresh'), 'start')
+    assert.deepEqual(parkedComposer('h:fresh').attachments, [file])
+    assert.equal(parkedComposer('h:fresh').team, true)
+    assert.match(view('InlineError').text, /会话已创建/)
+    assert.equal(box().busy, false)
+    send()
+    assert.equal(reads.length, 1)
+    router.${operation} = navigate
+    const retry = find(page.render(), 'TextButton', '打开已创建的会话').props.onPress
+    retry()
+    retry()
+    assert.deepEqual(navigation, [{ pathname: '/chat/[id]', params: { id: 'fresh', host: 'h' } }])
+    assert.equal(creates.length, 1)
+    page.dispose()
+  `)
+})
+
+test('the first message reserves the client ID before checking the project or creating a session', () => {
+  phoneScreen(setup + `
+    const { MESSAGE_LIMIT_BYTES, validateMessageSize } = require('./src/core/chatComposer')
+    const content = 'x'.repeat(MESSAGE_LIMIT_BYTES.remote - 100)
+    validateMessageSize({ type: 'user_message', content }, 'remote')
+    box().onDraft(content)
+    box().onSend()
+    await tick()
+    assert.equal(reads.length, 0)
+    assert.equal(creates.length, 0)
+    assert.equal(box().draft, content)
+    assert.match(view('InlineError').text, /1 MB/)
+    page.dispose()
+  `)
+})
+
+test.each(['checking', 'posting'])('removing a material during %s revokes the first send', stage => {
+  phoneScreen(setup + `
+    const duringPost = ${stage === 'posting'}
+    const { parkedComposer } = require('./src/ui/chat/queue')
+    box().onAttachments([file])
+    const previous = box().onSend
+    previous()
+    if (duringPost) {
+      reads[0].resolve(repo)
+      await tick()
+      assert.equal(creates.length, 1)
+    }
+    box().onAttachments([])
+    if (duringPost) creates[0].resolve({ sessionId: 'after', workDir: '/project' })
+    else reads[0].resolve(repo)
+    await tick()
+    assert.equal(creates.length, duringPost ? 1 : 0)
+    assert.equal(peekPendingTask(host.id, 'after'), undefined)
+    assert.equal(navigation.length, 0)
+    assert.equal(box().busy, false)
+    assert.deepEqual(box().attachments, [])
+    assert.equal(box().draft, 'start')
+    previous()
+    assert.equal(reads.length, 1)
+    if (duringPost) assert.match(view('InlineError').text, /会话已创建/)
+    page.dispose()
+    assert.equal(parkedComposer('h:new:/project')?.attachments.length ?? 0, 0)
+    assert.equal(drafts.get('h:new:/project'), 'start')
+  `)
+})
+
 test('a lost create receipt recovers the original checkout and hands off the full draft only once', () => {
   phoneScreen(setup + materials + `
     fill(box())

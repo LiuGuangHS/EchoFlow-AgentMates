@@ -3,7 +3,10 @@ import {
   dateTimeInZone,
   isValidCron,
   parseCron,
+  parseTaskCron,
   phoneTaskBinding,
+  validScheduleInstant,
+  validScheduleTimeZone,
   zonedDateTimeToIso,
   type ParsedCron,
   type TaskExecution,
@@ -33,22 +36,14 @@ export function newScheduleDraft(timeZone = Intl.DateTimeFormat().resolvedOption
   }
 }
 
-function parseTaskCron(expression: string, legacy: boolean): ParsedCron {
-  const parsed = parseCron(expression)
-  if (parsed.frequency !== 'specificDays') return parsed
-  // The old host clock compares Date.getDay() directly. Only zoned plans alias 7 to Sunday.
-  if (legacy && parsed.selectedDays.includes(7)) {
-    // Switching to the weekly picker must not preselect a day the host never matched.
-    const selectedDays = [...new Set(parsed.selectedDays.filter(day => day !== 7))]
-    return { ...parsed, frequency: 'customCron', customCron: expression, selectedDays }
-  }
-  return { ...parsed, selectedDays: [...new Set(parsed.selectedDays.map(day => day % 7))] }
-}
-
 export function scheduleDraftForTask(task: Pick<ScheduledTask, 'cron' | 'schedule'>): ScheduleDraft {
-  const draft = newScheduleDraft(task.schedule?.timeZone)
+  const draft = task.schedule
+    ? newScheduleDraft(typeof task.schedule.timeZone === 'string' ? task.schedule.timeZone : '')
+    : newScheduleDraft()
   if (task.schedule?.kind === 'once') {
-    return { ...draft, frequency: 'once', runAt: dateTimeInZone(task.schedule.runAt, task.schedule.timeZone), runAtInstant: task.schedule.runAt }
+    const runAtInstant = validScheduleInstant(task.schedule.runAt) ? task.schedule.runAt : undefined
+    const runAt = runAtInstant ? dateTimeInZone(runAtInstant, draft.timeZone) : ''
+    return { ...draft, frequency: 'once', runAt, runAtInstant }
   }
   const parsed = parseTaskCron(task.schedule?.expression ?? task.cron, !task.schedule)
   return { ...draft, ...parsed, ...(!task.schedule ? { legacy: true } : {}) }
@@ -58,8 +53,7 @@ export type SchedulePreset = 'halfHour' | 'tomorrow' | 'workdays'
 
 /** Presets use the selected timezone, including when phone and computer differ. */
 export function applySchedulePreset(draft: ScheduleDraft, preset: SchedulePreset, now = Date.now()): ScheduleDraft {
-  try { new Intl.DateTimeFormat('en', { timeZone: draft.timeZone }).format(now) }
-  catch { throw new Error('请输入有效时区，例如 Asia/Shanghai') }
+  if (!validScheduleTimeZone(draft.timeZone)) throw new Error('请输入有效时区，例如 Asia/Shanghai')
   if (preset === 'workdays') return { ...draft, frequency: 'weekdays', time: '09:00', legacy: false }
   if (preset === 'halfHour') {
     const at = Math.ceil((now + 30 * 60_000) / 60_000) * 60_000
@@ -73,14 +67,13 @@ export function applySchedulePreset(draft: ScheduleDraft, preset: SchedulePreset
 }
 
 export function scheduleFromDraft(draft: ScheduleDraft, now = Date.now(), original?: TaskSchedule): TaskSchedule {
-  try { new Intl.DateTimeFormat('en', { timeZone: draft.timeZone }).format(now) }
-  catch { throw new Error('请输入有效时区，例如 Asia/Shanghai') }
+  if (!validScheduleTimeZone(draft.timeZone)) throw new Error('请输入有效时区，例如 Asia/Shanghai')
   if (draft.frequency === 'once') {
-    const anchoredRunAt = draft.runAtInstant && dateTimeInZone(draft.runAtInstant, draft.timeZone) === draft.runAt
-      ? draft.runAtInstant : undefined
+    const matchesWallTime = (instant?: string) => validScheduleInstant(instant) && dateTimeInZone(instant, draft.timeZone) === draft.runAt
+    const anchoredRunAt = matchesWallTime(draft.runAtInstant) ? draft.runAtInstant : undefined
     // An unchanged edit must retain seconds and the instant in a DST overlap.
     // A quick choice can deliberately select the other half of that same wall time.
-    if (original?.kind === 'once' && original.timeZone === draft.timeZone && dateTimeInZone(original.runAt, original.timeZone) === draft.runAt &&
+    if (original?.kind === 'once' && original.timeZone === draft.timeZone && matchesWallTime(original.runAt) &&
       (!anchoredRunAt || Date.parse(anchoredRunAt) === Date.parse(original.runAt))) return original
     const runAt = anchoredRunAt ?? zonedDateTimeToIso(draft.runAt, draft.timeZone)
     if (!runAt || Date.parse(runAt) <= now) throw new Error('请选择未来的有效日期和时间')

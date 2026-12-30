@@ -2,7 +2,35 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { execFileSync } from 'node:child_process'
-import { test } from 'bun:test'
+import { expect, test } from 'bun:test'
+import { ApprovalDrafts } from './decision/approvalDraft'
+
+test('only unchanged pending requests can recover editable input after another card takes focus', () => {
+  const drafts = new ApprovalDrafts()
+  const request = {
+    type: 'permission_request' as const, requestId: 'same', requestInstanceId: 'first',
+    toolName: 'Read', agentId: 'sam@one', toolUseId: 'tool', parentToolUseId: 'parent', input: { path: 'file' },
+  }
+  const other = { ...request, requestId: 'other' }
+  const draft = drafts.forRequest(request)
+  draft.current.note = 'revise'
+  drafts.reconcile([other, { ...request, input: { ...request.input }, autoAnswerDeadline: null }])
+  expect(drafts.forRequest(other).current.note).toBe('')
+  expect(drafts.forRequest(request)).toBe(draft)
+  for (const change of [
+    { requestInstanceId: 'next' }, { toolUseId: 'next' }, { parentToolUseId: 'next' },
+    { toolName: 'Write' }, { agentId: 'sam@two' }, { input: { path: 'next' } },
+  ]) {
+    drafts.forRequest(request).current.note = 'private'
+    const replacement = { ...request, ...change }
+    drafts.reconcile([replacement])
+    expect(drafts.forRequest(replacement).current.note).toBe('')
+    drafts.reconcile([request])
+  }
+  drafts.forRequest(request).current.note = 'resolved'
+  drafts.reconcile([])
+  expect(drafts.forRequest(request).current.note).toBe('')
+})
 
 test('Approval unlocks only its definite rejection, not unrelated errors or uncertain outcomes', () => {
   const dir = mkdtempSync(join(tmpdir(), 'mobile-approval-render-'))
@@ -86,11 +114,22 @@ test('Approval unlocks only its definite rejection, not unrelated errors or unce
       ['permission_response', 'new-question'],
       ['permission_response', 'new-tool'],
     ])
+    props.serverError = { ...props.serverError, requestId: 'next', approvalOutcome: 'rejected' }
+    assert.equal(render().sent, true, 'an unnumbered rejection cannot unlock an SDK instance')
+    props.request = { ...props.request, requestInstanceId: 'shared' }
+    props.submitted = false
+    assert.equal(render().respond({ allowed: false }), true)
+    props.submitted = true
+    assert.equal(render().sent, true)
+    assert.equal(render().respond({ allowed: true }), false)
+    props.submitted = false
+    assert.equal(render().sent, false, 'another page released the shared submission')
+    assert.equal(outbound.length, 4)
   `
   const file = join(dir, 'render.ts')
   writeFileSync(file, script)
   try {
-    execFileSync(process.execPath, ['--no-env-file', file], { cwd: dir, stdio: 'pipe' })
+    execFileSync(process.execPath, ['--no-env-file', '--no-install', file], { cwd: dir, stdio: 'pipe' })
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

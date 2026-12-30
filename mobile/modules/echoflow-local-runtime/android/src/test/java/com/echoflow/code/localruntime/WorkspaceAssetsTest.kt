@@ -13,16 +13,18 @@ class WorkspaceAssetsTest {
     </head><body></body></html>
   """.trimIndent()
 
-  @Test fun onlyStandalonePackagesWithABundledDesktopEntryAdvertiseTheView() {
+  @Test fun pairedAndStandalonePackagesRequireABundledDesktopEntry() {
     val ordinary = "com.echoflow.agentmates.mobile"
     val standalone = "$ordinary.standalone"
-    assertFalse(WorkspaceAssets.available(ordinary) { error("Unexpected asset access") })
-    assertFalse(WorkspaceAssets.available(standalone) { throw FileNotFoundException() })
-    assertFalse(WorkspaceAssets.available(standalone) { "".byteInputStream() })
-    assertTrue(WorkspaceAssets.available(standalone) {
-      assertEquals("desktop/index.html", it)
-      entry.byteInputStream()
-    })
+    assertFalse(WorkspaceAssets.available("unrelated") { error("Unexpected asset access") })
+    for (name in listOf(ordinary, standalone)) {
+      assertFalse(WorkspaceAssets.available(name) { throw FileNotFoundException() })
+      assertFalse(WorkspaceAssets.available(name) { "".byteInputStream() })
+      assertTrue(WorkspaceAssets.available(name) {
+        assertEquals("desktop/index.html", it)
+        entry.byteInputStream()
+      })
+    }
   }
 
   @Test fun onlyTheBundledMainDocumentReceivesTheBridgeBeforeDesktopStartup() {

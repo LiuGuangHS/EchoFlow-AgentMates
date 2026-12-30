@@ -2,6 +2,56 @@ import { execFileSync } from 'node:child_process'
 import { test } from 'bun:test'
 import { phoneScreen } from '../test/phoneScreen'
 
+test('a pending team operation or open picker blocks dismissal while offline reviews and read-only status stay accessible', () => {
+  phoneScreen(`
+    stub('./src/ui/EffortControl', 'EffortControl')
+    stub('./src/ui/RuntimePicker', 'RuntimeSheet')
+    stub('./src/ui/decision/parts', 'NoteInput', 'QuietButton')
+    stub('./src/ui/newtask/ChoiceRow', 'ChoiceRow')
+    const { TeamPlanSheet } = require('./src/ui/team/TeamPlanSheet')
+    const { TeamControlSheet } = require('./src/ui/team/TeamControlSheet')
+    const plan = { teamName: '审阅', members: [], tasks: [], leaderRuntime: { modelId: 'fixture' } }
+    const review = screen(TeamPlanSheet)
+    const control = screen(TeamControlSheet)
+    let closed = 0
+    const client = { get: async () => ({ providers: [] }) }
+    const view = (pending, ready = true) => review.render({ visible: true, plan, team: { pending },
+      client: ready ? client : null, ready, onClose() { closed++ } }).props
+    for (const kind of ['edit', 'approve', 'return', 'cancel']) {
+      const sheet = view(kind)
+      assert.equal(sheet.dismissable, false, kind)
+      assert.equal(sheet.left.props.disabled, true)
+      sheet.left.props.onPress()
+    }
+    assert.equal(closed, 0)
+    plan.members = ['A', 'B'].map(name => ({ id: name, name, runtime: plan.leaderRuntime }))
+    const members = view(null).children.find(child => child?.props?.title === '成员')
+    members.props.right.props.onPress()
+    const nested = view(null)
+    const picker = find({ props: nested }, 'RuntimeSheet')
+    assert.equal(picker.props.visible, true)
+    assert.equal(nested.dismissable, false)
+    assert.equal(nested.left.props.disabled, true)
+    nested.left.props.onPress()
+    nested.onClose()
+    assert.equal(closed, 0)
+    picker.props.onClose()
+    for (const ready of [false, true]) {
+      const sheet = view(null, ready)
+      assert.notEqual(sheet.dismissable, false)
+      assert.ok(!sheet.left.props.disabled)
+      sheet.left.props.onPress()
+    }
+    assert.equal(closed, 2)
+    const status = (pending, state) => control.render({ team: { pending, plan: { ...plan, state: 'running' },
+      control: { state, members: [] } }, ready: false }).props
+    for (const kind of ['pause', 'resume']) assert.equal(status(kind, 'running').dismissable, false)
+    for (const state of ['read_only', 'pausing', 'resuming']) assert.notEqual(status(null, state).dismissable, false)
+    review.dispose()
+    control.dispose()
+  `)
+})
+
 test('a released member can receive another instruction without a second resume', () => {
   phoneScreen(`
     const { TeamControlSheet } = require('./src/ui/team/TeamControlSheet')

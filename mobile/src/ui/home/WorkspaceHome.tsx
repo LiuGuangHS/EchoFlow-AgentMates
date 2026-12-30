@@ -186,9 +186,9 @@ function ConnectedWorkspace({ client, credential, setFailed }: {
       startup(ready) {
         clearTimeout(timeout)
         if (!ready) return fail()
-        releaseWorkspace.current ??= bindWorkspaceSettings(host, tab => {
+        releaseWorkspace.current ??= bindWorkspaceSettings(host, (tab, control) => {
           current.dismissBrowser()
-          void post({ type: 'settings', tab })
+          void post({ type: 'settings', tab, control })
         }, {
           drafts,
           open(target) {
@@ -202,12 +202,12 @@ function ConnectedWorkspace({ client, credential, setFailed }: {
         syncNetwork()
       },
       setBackEnabled(enabled) { backEnabled.current = enabled },
-      navigate(page) {
+      navigate(page, section) {
         if (!canInteract()) return
         if (page === 'phone') {
           if (host !== phoneId) void startPhone?.()
         } else if (page === 'settings') {
-          router.push({ pathname: '/settings', params: { source: 'workspace' } })
+          router.push({ pathname: '/settings', params: { source: 'workspace', ...(section && { section }) } })
         } else if (page === 'activity') {
           router.push({ pathname: '/activity', params: { host } })
         } else router.push(`/${page}`)

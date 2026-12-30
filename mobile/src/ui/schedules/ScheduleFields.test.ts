@@ -8,7 +8,11 @@ test('mobile schedule controls preserve weekday aliases, explicit execution targ
     const React = require(${JSON.stringify(import.meta.resolve('react'))})
     let states = [], cursor = 0
     mock.module(${JSON.stringify(import.meta.resolve('react'))}, () => ({
-      ...React, default: React, useEffect() {},
+      ...React, default: React, useEffect() {}, useLayoutEffect() {},
+      useRef(initial) {
+        const i = cursor++
+        return states[i] ??= { current: initial }
+      },
       useState(initial) {
         const i = cursor++
         if (!(i in states)) states[i] = typeof initial === 'function' ? initial() : initial
@@ -125,6 +129,7 @@ test('mobile schedule controls preserve weekday aliases, explicit execution targ
     const task = { id: 'legacy', prompt: 'check', cron: '0 9 * * 5,1', recurring: false, revision: 3, createdAt: 0 }
     let saves = [], closes = 0
     root = EditTimeSheet({ visible: true, task, busy: false, error: '', onSave: update => saves.push(update), onClose: () => closes++ })
+    assert.equal(root.props.dismissable, true)
     find(root, item => item.type === 'Button').props.onPress()
     assert.equal(closes, 1)
     assert.equal(saves.length, 0)
@@ -133,6 +138,12 @@ test('mobile schedule controls preserve weekday aliases, explicit execution targ
     root = EditTimeSheet({ visible: true, task: { ...task, revision: 9 }, busy: false, error: '', onSave: update => saves.push(update), onClose: () => closes++ })
     find(root, item => item.type === 'Button').props.onPress()
     assert.deepEqual(saves, [{ cron: '30 11 * * 1,5', expectedRevision: 3 }])
+    cursor = 0
+    root = EditTimeSheet({ visible: true, task, busy: true, error: '', onSave: update => saves.push(update), onClose: () => closes++ })
+    assert.equal(root.props.dismissable, false)
+    assert.equal(root.props.left, undefined)
+    root.props.onClose()
+    assert.equal(closes, 1)
   `
   expect(() => execFileSync(process.execPath, ['--no-env-file', '-e', script], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })).not.toThrow()
 })

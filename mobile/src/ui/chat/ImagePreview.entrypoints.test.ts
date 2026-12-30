@@ -77,13 +77,27 @@ function checkEntryPoint(entry: 'composer' | 'message') {
     assert.equal(nodes.some(node => node.type === 'ImagePreview'), false)
     if (${JSON.stringify(entry)} === 'composer') {
       assert.equal(nodes.find(node => node.type === 'TextInput').props.value, '保留这段草稿')
-      nodes.find(node => node.type === 'Pressable' && node.props.accessibilityLabel === '移除 照片二.jpg').props.onPress()
+      const removals = nodes.filter(node => node.type === 'Pressable' && node.props.accessibilityLabel?.startsWith('移除 '))
+      assert.equal(removals.length, 3)
+      for (const { props } of removals) {
+        assert.equal(props.accessibilityRole, 'button')
+        assert.ok(props.style.width >= 44 && props.style.height >= 44, props.accessibilityLabel)
+        assert.notEqual(props.style.position, 'absolute', 'removing must not cover the preview')
+        assert.equal(props.hitSlop ?? 0, 0)
+      }
+      removals[2].props.onPress()
       assert.deepEqual(removed.map(item => item.id), ['a', 'f'])
       assert.equal(render().some(node => node.type === 'ImagePreview'), false, 'remove must not open a preview')
+      props.attachments = attachments.map(item => ({ ...item, name: '同名' }))
+      const sameName = render().filter(node => node.props.accessibilityLabel === '移除 同名')
+      sameName[1].props.onPress()
+      assert.deepEqual(removed.map(item => item.id), ['a', 'b'])
+      sameName[0].props.onPress()
+      assert.deepEqual(removed.map(item => item.id), ['f', 'b'])
     }
   `
   try {
-    execFileSync(process.execPath, ['-e', script], { stdio: ['ignore', 'pipe', 'pipe'] })
+    execFileSync(process.execPath, ['--no-env-file', '-e', script], { stdio: ['ignore', 'pipe', 'pipe'] })
   } catch (error) {
     throw new Error(String((error as { stderr?: Buffer }).stderr || error))
   }

@@ -105,7 +105,8 @@ export function ManualSheet({
           strokeWidth={3}
           hitSlop={8}
           filled
-          onPress={onClose}
+          disabled={busy}
+          onPress={busy ? undefined : onClose}
         />
       }
       footer={

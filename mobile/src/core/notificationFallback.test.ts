@@ -76,6 +76,62 @@ test('a replacement SDK instance supersedes the same tray ID even while continuo
   expect(new Set(native.scheduled.map(item => item.key)).size).toBe(2)
 })
 
+test.each(['before', 'after'])('a phone alert presented late is withdrawn when scheduling resolves %s the decision', async order => {
+  const fallback = new NotificationFallback()
+  const started = deferred<void>()
+  const receipt = deferred<void>()
+  const tray: { identifier: string; content: { data: object } }[] = []
+  const dismissed: string[] = []
+  const native = {
+    ...delivery(),
+    presented: async () => [...tray],
+    dismiss: async (id: string) => {
+      dismissed.push(id)
+      tray.splice(tray.findIndex(entry => entry.identifier === id), 1)
+    },
+  }
+  const pending = fallback.observe(waiting('old', phoneId), undefined, preferences, {
+    ...native,
+    schedule: async event => {
+      native.scheduled.push(event)
+      started.resolve()
+      await receipt.promise
+    },
+  })
+  await started.promise
+  if (order === 'before') {
+    receipt.resolve()
+    await pending
+  }
+  const next = waiting('next', phoneId)
+  await fallback.observe(next, undefined, preferences, native)
+  receipt.resolve()
+  await pending
+  for (const requestId of ['old', 'next']) {
+    tray.push({ identifier: requestId, content: { data: { hostId: phoneId, sessionId: 'session', eventType: 'decision', requestId } } })
+  }
+  await fallback.observe(next, undefined, preferences, native)
+  await fallback.observe(next, undefined, preferences, native)
+  expect(dismissed).toEqual(['old'])
+  expect(native.scheduled.map(event => event.requestId)).toEqual(['old', 'next'])
+})
+
+test('stale tray entries retry failed dismissal and can appear again after disappearing', async () => {
+  const fallback = new NotificationFallback()
+  const notice = { identifier: 'old', content: { data: {
+    hostId: phoneId, sessionId: 'session', requestId: 'old', eventType: 'decision',
+  } } }
+  let attempts = 0
+  for (const visible of [true, true, true, false, true]) {
+    await fallback.observe({ hostId: phoneId, activity: [] }, undefined, preferences, {
+      ...delivery(),
+      presented: async () => visible ? [notice] : [],
+      dismiss: async () => { if (++attempts === 1) throw new Error('busy') },
+    })
+  }
+  expect(attempts).toBe(3)
+})
+
 test('leaving the phone while reading notifications preserves its pending decisions', async () => {
   const fallback = new NotificationFallback()
   const dismissed: string[] = []

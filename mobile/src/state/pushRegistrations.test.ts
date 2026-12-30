@@ -601,6 +601,32 @@ test('duplicate remove calls share one transaction and local cleanup failures re
   expect(removes).toBe(1)
 })
 
+test('offline removal fences pending duty installs before deleting the local proof', async () => {
+  const store = memory()
+  const api = server()
+  const coordinator = new PushRegistrationCoordinator(store)
+  await coordinator.register(api.client('a'), input('a'))
+  const proof = store.values.get(pushProofKey('a'))
+  const events: string[] = []
+  api.before(async () => { throw new Error('offline') })
+  const forget = async () => { events.push('forget') }
+  const stop = () => {
+    events.push('stop')
+    expect(store.values.get(pushProofKey('a'))).toBe(proof)
+    expect(coordinator.isBlocked('a')).toBe(true)
+    return events.length > 1
+  }
+  await expect(coordinator.removeHost('a', api.client('a'), forget, stop)).rejects.toThrow('移除未完成')
+  expect(events).toEqual(['stop'])
+  expect(coordinator.isBlocked('a')).toBe(false)
+  expect(store.values.get(pushProofKey('a'))).toBe(proof)
+  await coordinator.removeHost('a', api.client('a'), forget, stop)
+  expect(events).toEqual(['stop', 'stop', 'forget'])
+  expect(coordinator.isBlocked('a')).toBe(true)
+  expect(coordinator.isBlocked('b')).toBe(false)
+  expect(store.values.has(pushProofKey('a'))).toBe(false)
+})
+
 test('single revoke accepts already-removed registrations but propagates other errors', async () => {
   const store = memory(),
     api = server(),

@@ -59,26 +59,40 @@ class DutyService : Service() {
     val connected get() = instance?.anyConnected() == true
 
     internal fun setHost(context: Context, host: DutyHost) =
-      sync(context, DutyStore.update(context) { hosts -> hosts.filter { it.hostId != host.hostId } + host })
+      sync(context, host.hostId) {
+        DutyStore.update(context) { hosts -> hosts.filter { it.hostId != host.hostId } + host }
+      }
 
-    fun removeHost(context: Context, hostId: String) =
-      sync(context, DutyStore.update(context) { hosts -> hosts.filter { it.hostId != hostId } })
-
-    internal fun retireAddress(context: Context, hostId: String, matches: (DutyHost, String?) -> Boolean) {
-      val remaining = DutyStore.retireAddress(context, hostId, matches) ?: return
-      sync(context, remaining)
+    fun removeHost(context: Context, hostId: String) {
+      sync(context) { DutyStore.update(context) { hosts -> hosts.filter { it.hostId != hostId } } }
     }
 
-    fun retainHosts(context: Context, hostIds: Set<String>) =
-      sync(context, DutyStore.update(context) { hosts -> hosts.filter { it.hostId in hostIds } })
+    internal fun retireAddress(context: Context, hostId: String, matches: (DutyHost, String?) -> Boolean) {
+      sync(context) { DutyStore.retireAddress(context, hostId, matches) }
+    }
 
-    /** Start, reload or stop the service to match the stored list. */
-    private fun sync(context: Context, hosts: List<DutyHost>) {
-      val current = instance
-      when {
-        hosts.isEmpty() -> context.stopService(Intent(context, DutyService::class.java))
-        current != null -> current.reload()
-        else -> start(context)
+    fun retainHosts(context: Context, hostIds: Set<String>) {
+      sync(context) { DutyStore.update(context) { hosts -> hosts.filter { it.hostId in hostIds } } }
+    }
+
+    /** Keep the store change and worker handoff atomic with respect to a pull returning Gone. */
+    private fun sync(
+      context: Context,
+      registeredId: String? = null,
+      change: () -> List<DutyHost>?
+    ): Boolean {
+      synchronized(DutyStore) {
+        val hosts = change() ?: return true
+        val current = instance
+        when {
+          hosts.isEmpty() -> {
+            current?.stopWorkers()
+            context.stopService(Intent(context, DutyService::class.java))
+          }
+          current != null && !current.stopping -> current.reload(hosts, registeredId)
+          else -> return start(context)
+        }
+        return true
       }
     }
 
@@ -103,6 +117,7 @@ class DutyService : Service() {
   }
 
   private val workers = mutableMapOf<String, Worker>()
+  private var stopping = false
   private var networkCallback: ConnectivityManager.NetworkCallback? = null
   @Volatile private var destroyed = false
 
@@ -120,16 +135,18 @@ class DutyService : Service() {
   }
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-    reload()
+    synchronized(DutyStore) {
+      stopping = false
+      reload(DutyStore.load(this))
+    }
     return START_STICKY
   }
 
   override fun onDestroy() {
-    destroyed = true
-    instance = null
-    synchronized(workers) {
-      workers.values.forEach { it.halt() }
-      workers.clear()
+    synchronized(DutyStore) {
+      destroyed = true
+      instance = null
+      stopWorkers()
     }
     networkCallback?.let {
       try { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(it) } catch (_: Exception) {}
@@ -138,10 +155,20 @@ class DutyService : Service() {
     super.onDestroy()
   }
 
-  /** Re-read the stored host list; workers whose host or credentials changed restart. */
-  fun reload() {
-    val hosts = DutyStore.load(this)
+  // stopService is asynchronous. A registration arriving before onDestroy
+  // needs a new start and must not reuse a worker already exiting.
+  private fun stopWorkers() {
+    stopping = true
+    synchronized(workers) {
+      workers.values.forEach { it.halt() }
+      workers.clear()
+    }
+  }
+
+  /** Reuse the committed list. A second read could fail after a successful update. */
+  private fun reload(hosts: List<DutyHost>, registeredId: String? = null) {
     if (hosts.isEmpty()) {
+      stopWorkers()
       stopSelf()
       return
     }
@@ -153,6 +180,7 @@ class DutyService : Service() {
         if (stale) worker.halt()
         stale
       }
+      if (registeredId != null) workers[registeredId]?.registration?.renew()
       for (host in hosts) if (host.hostId !in workers) workers[host.hostId] = Worker(host).also { it.start() }
     }
     refreshOngoing()
@@ -164,12 +192,17 @@ class DutyService : Service() {
    * The computer says it no longer knows this phone. Remove exactly that host;
    * if the app re-registered it meanwhile (a new token or credential), keep it.
    */
-  private fun forget(host: DutyHost) {
-    val remaining = DutyStore.update(this) { hosts -> hosts.filter { it != host } }
-    synchronized(workers) {
-      if (workers[host.hostId]?.host == host) workers.remove(host.hostId)
+  private fun forget(worker: Worker, generation: Long): Boolean = synchronized(DutyStore) {
+    val host = worker.host
+    if (destroyed || stopping || synchronized(workers) { workers[host.hostId] !== worker }) return@synchronized true
+    worker.registration.retire(generation) {
+      val remaining = DutyStore.update(this) { hosts -> hosts.filter { it != host } }
+      synchronized(workers) { workers.remove(host.hostId) }
+      if (remaining.isEmpty()) {
+        stopping = true
+        stopSelf()
+      } else refreshOngoing()
     }
-    if (remaining.isEmpty()) stopSelf() else refreshOngoing()
   }
 
   private fun watchNetwork() {
@@ -258,15 +291,25 @@ class DutyService : Service() {
     val sessionId = data.optString("sessionId").ifEmpty { null }
     val requestId = data.optString("requestId").ifEmpty { null }
     val scheme = if (packageName.endsWith(".standalone")) "agentmates-standalone" else "codemobile"
-    val instance = if (data.has("requestInstanceId")) "&requestInstanceId=" + enc(data.opt("requestInstanceId") as? String ?: "") else ""
+    // An absent field preserves legacy links. An empty value opens the chat without acting.
+    val instance = if (data.has("requestInstanceId")) {
+      "&requestInstanceId=" + enc(data.opt("requestInstanceId") as? String ?: "")
+    } else ""
+    val resultCategory = item.optString("category") == "agentmatesResult" || item.optString("category") == "cchahaResult"
+    val event = data.opt("eventType") as? String
+    val deliveryId = item.opt("id") as? String
+    // Only a plain result from this pairing may return to an already open workspace.
+    val result = if (resultCategory && (event == "completed" || event == "error") &&
+      data.length() == 3 && data.opt("hostId") == host.hostId && data.opt("sessionId") is String &&
+      !deliveryId.isNullOrBlank()) "&dutyResult=$event&dutyId=${enc(deliveryId)}" else ""
     val base = sessionId?.let { "$scheme:///chat/${enc(it)}?host=${enc(host.hostId)}" +
-      (requestId?.let { id -> "&requestId=${enc(id)}" } ?: "") + instance }
+      (requestId?.let { id -> "&requestId=${enc(id)}" } ?: "") + instance + result }
     val requested = item.optString("channelId")
     val channel = if (requested.isNotEmpty() && (Build.VERSION.SDK_INT < 26 || getSystemService(NotificationManager::class.java).getNotificationChannel(requested) != null)) requested else FALLBACK_CHANNEL
     val body = item.optString("body")
     // The settings test is tapped inside the app and exists to show a banner, so the
     // in-app quiet below does not apply to it.
-    val test = data.optString("eventType") == "test"
+    val test = event == "test"
     val builder = NotificationCompat.Builder(this, channel)
       .setSmallIcon(R.drawable.agentmates_duty_icon)
       .setContentTitle(item.optString("title").ifEmpty { host.hostName })
@@ -274,12 +317,13 @@ class DutyService : Service() {
       .setStyle(NotificationCompat.BigTextStyle().bigText(body))
       .setSubText(host.hostName)
       .setAutoCancel(true)
-      .setCategory(if (item.optString("category") == "agentmatesResult" || item.optString("category") == "cchahaResult") NotificationCompat.CATEGORY_STATUS else NotificationCompat.CATEGORY_REMINDER)
+      .setCategory(if (resultCategory) NotificationCompat.CATEGORY_STATUS else NotificationCompat.CATEGORY_REMINDER)
       .setPriority(NotificationCompat.PRIORITY_HIGH)
       .setContentIntent(launchIntent(base))
       .setSilent(appActive && !test)
     // Like the iOS category: the app opens, re-checks the exact pending request, then answers it.
-    if ((item.optString("category") == "agentmatesTool" || item.optString("category") == "cchahaTool") && base != null && requestId != null) {
+    if (base != null && requestId != null &&
+        (item.optString("category") == "agentmatesTool" || item.optString("category") == "cchahaTool")) {
       builder.addAction(0, "拒绝", launchIntent("$base&notificationAction=deny"))
       builder.addAction(0, "允许", launchIntent("$base&notificationAction=allow"))
     }
@@ -299,6 +343,7 @@ class DutyService : Service() {
    * computer holds the pull, its reply is what wakes the phone again.
    */
   private inner class Worker(val host: DutyHost) : Thread("agentmates-duty") {
+    val registration = DutyRegistration()
     @Volatile private var stopped = false
     @Volatile private var connection: HttpURLConnection? = null
     /** `elapsedRealtime` when the current pull started, which keeps counting while asleep; 0 when idle. */
@@ -354,9 +399,10 @@ class DutyService : Service() {
       try {
         while (!stopped) {
           try {
+            val generation = registration.generation
             if (pull() == Gone) {
-              if (!stopped) forget(host)
-              return
+              if (stopped || forget(this, generation)) return
+              continue
             }
             backoff = 2_000L
             failingSince = 0L
@@ -451,7 +497,11 @@ class DutyService : Service() {
             if (stopped) return
             DutyStore.keepAddress(this@DutyService, host, proof)
           }
-          post(host, item)
+          // A response may already be buffered when the user removes this computer.
+          synchronized(DutyStore) {
+            if (stopped) return
+            post(host, item)
+          }
           seen.addLast(id)
           if (seen.size > 64) seen.removeFirst()
         }

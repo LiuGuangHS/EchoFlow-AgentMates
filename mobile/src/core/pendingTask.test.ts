@@ -1,12 +1,33 @@
 import { expect, test } from 'bun:test'
 import { buildComposerMessage } from './chatComposer'
+import { ApiClient } from './client'
 import {
   clearPendingTask,
+  matchesPendingTarget,
   peekPendingTask,
   pendingTaskDraft,
   putPendingTask,
   takePendingTask,
 } from './pendingTask'
+
+test('only the creating connection and unchanged empty session may claim automatic delivery', () => {
+  const host = { id: 'h', name: 'fixture', auth: 'lan' as const, url: 'http://127.0.0.1:3456' }
+  const client = new ApiClient(host, 'fixture')
+  const target = {
+    client, workDir: '/checkout', permissionMode: 'default' as const, agentProfile: 'standard' as const,
+  }
+  const task = { content: 'first', attachments: [], target }
+  const session = { messageCount: 0, workDir: '/checkout' }
+  const reopened = new ApiClient(host, 'fixture')
+  expect(matchesPendingTarget(task, reopened, session)).toBe(true)
+  expect(matchesPendingTarget(task, new ApiClient(host, 'rotated'), session)).toBe(false)
+  expect(matchesPendingTarget(task, reopened, session, 'plan')).toBe(false)
+  for (const change of [{ workDir: '/other' }, { archived: true }, { messageCount: 1 }, { agentProfile: 'lean' }] as const) {
+    expect(matchesPendingTarget(task, reopened, { ...session, ...change })).toBe(false)
+  }
+  host.url = 'http://127.0.0.1:3457'
+  expect(matchesPendingTarget(task, new ApiClient(host, 'fixture'), session)).toBe(false)
+})
 
 test('new-task handoff stays isolated by host and session', () => {
   putPendingTask('a', 'same', {

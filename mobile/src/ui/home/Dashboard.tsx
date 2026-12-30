@@ -145,9 +145,10 @@ export function Dashboard() {
   }
   const disconnected = link === 'offline' || link === 'unauthorized'
   const canStart = canStartTask(link)
-  // 面板按设备挂载，刷新和输入期间继续使用同一个首发编辑器。
-  const [inlineFirstTask] = useState(() => !canStartInWorkspace(phoneId))
-  const firstTask = local && (posting || (inlineFirstTask && snapshot && !all.length && canStart && !phoneError))
+  // 工作区可能先于首份快照就绪。进入空面板时选一次，输入或等待回执期间保留原编辑器。
+  const emptyPhone = !!(local && !searching && snapshot && !all.length && canStart && !phoneError)
+  const inlineFirstTask = useMemo(() => emptyPhone && !canStartInWorkspace(phoneId), [emptyPhone])
+  const firstTask = posting || inlineFirstTask
 
   if (mode === 'archived' && host)
     return (
@@ -160,6 +161,7 @@ export function Dashboard() {
     return (
       <ScreenView>
         <HomeSearch
+          client={disconnected ? null : client}
           rows={searchRows}
           projects={projects}
           phoneProject={phoneRoot}
@@ -167,7 +169,8 @@ export function Dashboard() {
           initialProject={null}
           onArchived={() => setMode('archived')}
           onCancel={() => setMode('home')}
-          onOpen={open}
+          onOpen={disconnected ? undefined : open}
+          onNewTask={newTask}
         />
       </ScreenView>
     )

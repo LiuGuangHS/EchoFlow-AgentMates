@@ -35,7 +35,7 @@ const setup = `
   }))
   const dashboard = { snapshot, fresh: true }
   mock.module('./src/state/DashboardContext', () => ({ useDashboard: () => dashboard }))
-  mock.module('./src/state/h5', () => ({ isH5: false }))
+  mock.module('./src/state/h5', () => ({ isH5: route.h5 === true }))
   mock.module('./src/ui/kit', () => ({
     useColors: () => ({}), type: {}, Button: 'Button', Mono: 'Mono', ListRow: 'ListRow', Spinner: 'Spinner',
     Chevron: 'Chevron', DangerRowButton: 'DangerRowButton', EmptyState: 'EmptyState', Loading: 'Loading',
@@ -47,7 +47,7 @@ const setup = `
   stub('./src/ui/newtask/ChoiceRow', 'ChoiceRow')
   const { AutoAnswerSheet } = require('./src/ui/settings/AutoAnswerSheet')
   stub('./src/ui/activity/TaskRow', 'TaskRow')
-  mock.module('./src/ui/home/parts', () => ({ StatusDot: 'StatusDot', useNow: () => 0 }))
+  mock.module('./src/ui/home/parts', () => ({ StatusDot: 'StatusDot', useNow: () => 0, useToneColor: () => () => '' }))
   const checked = []
   mock.module('./src/ui/home/useHostCheck', () => ({
     useHostCheck: device => { checked.push(device.id); return { state: 'online' } },
@@ -66,10 +66,15 @@ test('模型和思考强度在当前工作区打开桌面对应的设置分组',
   phoneScreen("route.host = '@phone'\n" + setup + `
     const tabs = []
     require('expo-router').router.dismissTo = target => navigation.push(target)
-    const release = require('./src/ui/navigation').bindWorkspaceSettings(host.id, tab => tabs.push(tab))
+    const controls = []
+    const release = require('./src/ui/navigation').bindWorkspaceSettings(host.id, (tab, control) => {
+      tabs.push(tab)
+      controls.push(control)
+    })
     row('模型').onPress()
     row('思考强度').onPress()
     assert.deepEqual(tabs, ['providers', 'general'])
+    assert.deepEqual(controls, [undefined, 'effort'])
     assert.deepEqual(navigation, ['/', '/'])
     release()
     page.dispose()
@@ -82,7 +87,11 @@ test.each(['@phone', 'lan', 'remote'])('同设备权限和代答回通用，定�
     const tabs = [], targets = []
     require('expo-router').router.dismissTo = target => navigation.push(target)
     const { bindWorkspaceSettings } = require('./src/ui/navigation')
-    const release = bindWorkspaceSettings(host.id, tab => tabs.push(tab), {
+    const controls = []
+    const release = bindWorkspaceSettings(host.id, (tab, control) => {
+      tabs.push(tab)
+      controls.push(control)
+    }, {
       drafts: new Map(), open: target => targets.push(target),
     })
     page.render()
@@ -92,6 +101,7 @@ test.each(['@phone', 'lan', 'remote'])('同设备权限和代答回通用，定�
       row(title).onPress()
     }
     assert.deepEqual(tabs, ['general', 'general'])
+    assert.deepEqual(controls, ['permission', 'autoQuestion'])
     assert.deepEqual(targets, [{ type: 'scheduled' }])
     assert.deepEqual(navigation, ['/', '/', '/', { pathname: '/activity', params: { host: host.id } }])
     assert.equal(find(page.render(), PermissionSheet)?.props.visible ?? false, false)
@@ -422,5 +432,174 @@ test('公网电脑保留连接信息、定时任务和只读权限', () => {
     row('定时任务').onPress()
     assert.deepEqual(navigation, [{ pathname: '/schedules', params: { host: 'desk' } }])
     page.dispose()
+  `)
+})
+
+const hostsSetup = `
+  mock.module('react-native', () => ({
+    AppState, Alert: { alert: (...args) => alerts.push(args) }, Platform: { OS: 'android' },
+    View: 'View', ScrollView: 'ScrollView', Pressable: 'Pressable', RefreshControl: 'RefreshControl',
+    Animated: { View: 'AnimatedView', Value: class { setValue() {} }, spring: () => ({ start() {} }) },
+    PanResponder: { create: events => ({ panHandlers: events }) },
+  }))
+  mock.module('expo-router', () => ({
+    Redirect: 'Redirect', useLocalSearchParams: () => route, useFocusEffect: fn => effect(fn, [fn]),
+    router: { dismissTo: target => navigation.push(target) },
+  }))
+`
+
+const paired = "route.host = 'lab'\n" + setup + `
+  const domain = 'long-computer-name.in-a-shared-office.example.com'
+  const desk = { id: 'desk', name: '书房', auth: 'remote', url: 'https://' + domain + ':8443' }
+  const lab = { ...desk, id: 'lab', url: 'https://' + domain + ':8444' }
+  const third = { ...desk, id: 'other', url: 'https://other.example.com' }
+  app.registry = { hosts: [desk, lab, third], selectedId: desk.id }
+  const removed = [], selected = []
+  app.select = async id => selected.push(id)
+  app.remove = async id => {
+    removed.push(id)
+    if (removed.length === 1) throw new Error('写入失败')
+  }
+  require('expo-router').router.dismissTo = target => navigation.push(target)
+  function dialog(device) {
+    const [title, message, buttons] = alerts.pop()
+    assert.equal(title, '移除「书房」？')
+    assert.ok(message.includes(new URL(device.url).host))
+    assert.ok(message.includes('电脑上的会话会保留'))
+    assert.ok(buttons.some(button => button.style === 'cancel'))
+    return buttons
+  }
+`
+
+test('同名电脑设置按路由区分端口，取消保留配对，失败可重试，成功才回首页', () => {
+  phoneScreen(paired + `
+    const button = () => find(page.render(), 'DangerRowButton').props
+    for (const device of [desk, lab]) {
+      route.host = device.id
+      Object.assign(host, device)
+      const address = new URL(device.url).host
+      assert.equal(button().accessibilityLabel, '从这台手机移除 书房，' + address)
+      const value = row('地址').value.props
+      assert.equal(value.accessibilityLabel, address)
+      assert.deepEqual(value.children.map(part => part.props.children), [domain, address.slice(domain.length)])
+      button().onPress()
+      dialog(device).find(b => b.style === 'cancel').onPress?.()
+    }
+    assert.deepEqual(removed, [])
+    for (const attempt of [1, 2]) {
+      button().onPress()
+      const confirm = dialog(lab).find(b => b.style === 'destructive').onPress
+      confirm()
+      confirm()
+      assert.equal(button().disabled, true)
+      await tick()
+      assert.equal(removed.length, attempt)
+      if (attempt === 1) {
+        assert.match(JSON.stringify(page.render()), /写入失败/)
+        assert.equal(button().disabled, false)
+        assert.deepEqual(navigation, [])
+      }
+    }
+    assert.deepEqual(removed, ['lab', 'lab'])
+    assert.deepEqual(navigation, ['/'])
+    page.dispose()
+  `)
+})
+
+test('同名电脑列表按端口选择，长按、左滑和读屏操作只移除确认的配对', () => {
+  phoneScreen(hostsSetup + paired + `
+    const HostsRoute = require('./src/app/hosts').default
+    const list = screen(HostsRoute().type)
+    const group = () => find(list.render(), 'Group').props.children
+    assert.equal(group().length, 3)
+    for (const device of [desk, lab]) {
+      const entry = group().find(item => item.key === device.id).props.children.at(-1)
+      const item = screen(entry.type)
+      const tree = item.render(entry.props)
+      const swipe = find(tree, 'AnimatedView')
+      const select = find(swipe, 'Pressable').props
+      const trash = find(tree, 'Pressable').props
+      const address = new URL(device.url).host
+      const parts = find(swipe, 'Mono').props
+      assert.equal(parts.children, address)
+      assert.equal(parts.ellipsizeMode, 'head')
+      assert.equal(parts.numberOfLines, 1)
+      assert.ok(JSON.stringify(swipe).includes(address.slice(domain.length)))
+      assert.ok(select.accessibilityLabel.includes('书房，' + address))
+      assert.equal(select.accessibilityLabel.includes('当前电脑'), device === desk)
+      assert.ok(select.accessibilityActions.find(a => a.name === 'delete').label.includes(address))
+      assert.equal(trash.accessibilityLabel, '移除 书房，' + address)
+      select.onLongPress()
+      dialog(device).find(b => b.style === 'cancel').onPress?.()
+      select.onAccessibilityAction({ nativeEvent: { actionName: 'delete' } })
+      dialog(device).find(b => b.style === 'cancel').onPress?.()
+      assert.deepEqual(removed, [])
+      swipe.props.onPanResponderRelease(null, { dx: -64 })
+      trash.onPress()
+      const buttons = dialog(device)
+      if (device === desk) buttons.find(b => b.style === 'cancel').onPress?.()
+      else {
+        buttons.find(b => b.style === 'destructive').onPress()
+        await tick()
+        const failure = find(list.render(), 'InlineError').props.text
+        assert.match(failure, /写入失败/)
+        assert.ok(failure.includes(address))
+        assert.deepEqual(navigation, [])
+        select.onAccessibilityAction({ nativeEvent: { actionName: 'delete' } })
+        dialog(lab).find(b => b.style === 'destructive').onPress()
+        await tick()
+        assert.ok(!find(list.render(), 'InlineError').props.text)
+        assert.deepEqual(removed, ['lab', 'lab'])
+      }
+      item.dispose()
+    }
+    const other = group().find(item => item.key === 'other').props.children.at(-1)
+    const rowScreen = screen(other.type)
+    find(find(rowScreen.render(other.props), 'AnimatedView'), 'Pressable').props.onPress()
+    await tick()
+    assert.deepEqual(selected, ['other'])
+    assert.deepEqual(navigation, ['/'])
+    rowScreen.dispose()
+    list.dispose()
+  `)
+})
+
+test('H5 的电脑列表回首页，设备设置保留地址且隐藏切换和移除', () => {
+  phoneScreen(hostsSetup + "route.host = 'desk'; route.h5 = true\n" + setup + `
+    const HostsRoute = require('./src/app/hosts').default
+    assert.equal(HostsRoute().props.href, '/')
+    assert.ok(row('地址'))
+    assert.equal(find(page.render(), 'DangerRowButton'), undefined)
+    assert.doesNotMatch(JSON.stringify(page.render()), /切换电脑|从这台手机移除/)
+    page.dispose()
+  `)
+})
+
+test('切换设备期间忽略重复选择、移除和启动本机，结束后才恢复操作', () => {
+  phoneScreen(hostsSetup + paired + `
+    let started = 0
+    app.startPhone = async () => { started++; return true }
+    const list = screen(require('./src/app/hosts').default().type)
+    const root = list.render()
+    const entries = find(root, 'ScrollView').props.children.find(node =>
+      node?.props?.children?.[0]?.type === 'Group'
+    ).props.children[0].props.children
+    const [a, b] = entries.map(item => item.props.children.at(-1).props)
+    const phone = find(root, 'ListRow', '此手机').props
+    a.onSelect()
+    b.onSelect()
+    b.onRemove()
+    phone.onPress()
+    await tick()
+    assert.deepEqual(selected, ['desk'])
+    assert.equal(started, 0)
+    assert.equal(alerts.length, 0)
+    phone.onPress()
+    a.onSelect()
+    await tick()
+    assert.deepEqual(selected, ['desk'])
+    assert.equal(started, 1)
+    assert.deepEqual(navigation, ['/', '/'])
+    list.dispose()
   `)
 })

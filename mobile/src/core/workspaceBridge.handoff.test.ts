@@ -77,6 +77,19 @@ test.each([lan, remote])('hands off through the paired $auth request transport o
   } finally { page.dispose() }
 })
 
+test('forwards the file digest once and consumes a stale preview before another submit', async () => {
+  const page = fixture(remote, async url => url.endsWith('/prepare')
+    ? Response.json(ticket)
+    : Response.json({ error: 'HANDOFF_STALE' }, { status: 409 }))
+  const input = { ...submission, target: { ...submission.target, version: 'f'.repeat(64) } }
+  try {
+    await page.request(2, prepare, '/prepare')
+    expect(await page.request(3, input)).toEqual({ type: 'response', id: 3, status: 409 })
+    expect(await page.request(4, submission)).toMatchObject({ status: 409 })
+    expect(page.calls.map(call => call.body)).toEqual([prepare, input])
+  } finally { page.dispose() }
+})
+
 test('draft receipts and handoffs share one request sequence and deliver each response once', async () => {
   const page = fixture(remote)
   const start = { type: 'request', method: 'POST', path: handoffRoute + '/prepare', body: prepare }

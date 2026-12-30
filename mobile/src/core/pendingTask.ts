@@ -1,8 +1,15 @@
 import type { ComposerReference } from './composerReferences'
 import { visibleMessageText, type ComposerAttachment } from './chatComposer'
-import type { RuntimeConfig } from './types'
+import type { ApiClient } from './client'
+import type { PermissionMode, RuntimeConfig, Session } from './types'
 
 export type PendingTask = {
+  target?: {
+    client: ApiClient
+    workDir?: string
+    permissionMode: PermissionMode
+    agentProfile: 'standard' | 'lean'
+  }
   content: string
   displayText?: string
   references?: ComposerReference[]
@@ -18,13 +25,32 @@ export function putPendingTask(
   sessionId: string,
   task: PendingTask
 ) {
-  tasks.set(key(hostId, sessionId), {
+  const snapshot: PendingTask = {
+    ...(task.target && { target: { ...task.target } }),
     content: task.content,
     ...(task.displayText !== undefined ? { displayText: task.displayText } : {}),
     ...(task.references?.length ? { references: task.references.map((value) => ({ ...value })) } : {}),
     runtime: task.runtime && { ...task.runtime },
     attachments: task.attachments.map((value) => ({ ...value })),
-  })
+  }
+  tasks.set(key(hostId, sessionId), snapshot)
+  return snapshot
+}
+
+/** The chat creates its own client. Recheck the original binding before changing runtime or sending. */
+export function matchesPendingTarget(
+  task: PendingTask,
+  client: ApiClient | null,
+  session: Pick<Session, 'archived' | 'messageCount' | 'workDir' | 'agentProfile' | 'permissionMode'>,
+  permissionMode?: string,
+) {
+  if (session.archived || session.messageCount > 0) return false
+  const target = task.target
+  if (!target) return true
+  return !!client && target.client.sameConnection(client) && session.messageCount === 0 &&
+    (target.workDir === undefined || target.workDir === session.workDir) &&
+    target.agentProfile === (session.agentProfile ?? 'standard') &&
+    target.permissionMode === (permissionMode ?? session.permissionMode ?? 'default')
 }
 export function peekPendingTask(hostId: string, sessionId: string) {
   return tasks.get(key(hostId, sessionId))

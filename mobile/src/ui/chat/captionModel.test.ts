@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import type { ChatItem } from '../../core/types'
+import { phoneScreen } from '../test/phoneScreen'
 import { captionParts, currentStepLabel, pendingStepLabel } from './captionModel'
 
 const tool = (id: string, toolName: string, input: unknown, patch: Partial<ChatItem> = {}): ChatItem => ({
@@ -53,6 +54,39 @@ describe('currentStepLabel', () => {
     ]
     expect(currentStepLabel(items)?.verb).toBe('搜索')
   })
+})
+
+test('elapsed time and token updates stay outside the live step announcement', () => {
+  phoneScreen(`
+    mock.module('./src/ui/kit', () => ({ HaloDot: 'HaloDot', Spinner: 'Spinner', Mono: 'Mono', useColors: () => ({}) }))
+    const { StatusCaption } = require('./src/ui/chat/StatusCaption')
+    const view = screen(StatusCaption)
+    const step = { verb: '运行', object: '测试', mono: true }
+    const render = patch => view.render({ step, startedAt: Date.now() - 3000, ...patch })
+    const nodes = node => node?.props ? [node, ...[node.props.children].flat().flatMap(nodes)] : []
+    const live = tree => {
+      const matches = nodes(tree).filter(node => node.props.accessibilityLiveRegion === 'polite')
+      assert.equal(matches.length, 1)
+      return matches[0]
+    }
+    for (const tokens of [1, 20, 300]) {
+      const tree = render({ tokens })
+      const speech = live(tree)
+      assert.equal(speech.props.accessibilityLabel, '正在运行 测试')
+      const meta = nodes(tree).find(node => node.props.tokens === tokens)
+      assert.ok(meta && !nodes(speech).includes(meta))
+      const stats = screen(meta.type)
+      const details = stats.render(meta.props)
+      assert.match(details.props.accessibilityLabel, new RegExp('已输出约 ' + tokens + ' tokens'))
+      assert.notEqual(details.props.accessibilityLiveRegion, 'polite')
+      stats.dispose()
+    }
+    const waiting = render({ tokens: 40, waiting: true })
+    assert.equal(live(waiting).props.accessibilityLabel, '等你批准 · 运行 测试')
+    assert.ok(!nodes(waiting).some(node => node.props.tokens))
+    assert.equal(live(render({ compacting: true })).props.accessibilityLabel, '正在整理上下文')
+    view.dispose()
+  `)
 })
 
 describe('captionParts 文案', () => {

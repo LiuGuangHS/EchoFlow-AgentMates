@@ -67,7 +67,7 @@ function runSliderCase(modulePath: string, exportName: string, body: string) {
       stop() { animations = animations.filter(item => item.node !== node) },
     })
     mock.module(${JSON.stringify(import.meta.resolve('react-native'))}, () => ({
-      View: 'View', PanResponder: { create: config => ({ panHandlers: config }) },
+      View: 'View', Platform: { OS: 'ios' }, PanResponder: { create: config => ({ panHandlers: config }) },
       Animated: {
         Value, View: 'AnimatedView', spring: animate('spring'), timing: animate('timing'),
         add: (a, b) => ({ read: () => read(a) + read(b) }),
@@ -76,7 +76,9 @@ function runSliderCase(modulePath: string, exportName: string, body: string) {
     }))
     mock.module(${JSON.stringify(import.meta.resolve('expo-linear-gradient'))}, () => ({ LinearGradient: 'Gradient' }))
     mock.module(${JSON.stringify(import.meta.resolve('../Text'))}, () => ({ Text: 'Text' }))
+    let reduced = false
     mock.module(${JSON.stringify(import.meta.resolve('../kit'))}, () => ({
+      useReducedMotion: () => reduced,
       useColors: () => ({ ink: '#222222', fill: '#eeeeee', chevron: '#aaaaaa', btnInk: '#ffffff', card: '#ffffff' }),
     }))
     const Component = (await import(${JSON.stringify(modulePath)}))[${JSON.stringify(exportName)}]
@@ -124,8 +126,43 @@ function runSliderCase(modulePath: string, exportName: string, body: string) {
       const pending = animations; animations = []
       pending.forEach(item => { item.node.value = item.target; item.callback?.({ finished: true }) })
     }
-    const event = x => ({ nativeEvent: { locationX: x } })
-    const state = dx => ({ dx, dy: 0, vx: 0, vy: 0 })
+    const event = (x, y = 0, count = 1) => {
+      const point = { locationX: x, locationY: 22 + y, pageX: x + 24, pageY: y + 360 }
+      return { nativeEvent: { ...point, touches: Array(count).fill(point), changedTouches: [point] } }
+    }
+    const state = (dx, dy = 0) => ({ dx, dy, vx: 0, vy: 0 })
+    // A grant resets RN's dx/dy, and a tap may end without ever being granted.
+    let origin, grant
+    const down = x => {
+      origin = x
+      grant = null
+      const view = control().props
+      const e = event(x)
+      if (view.onStartShouldSetPanResponder(e, state(0))) {
+        grant = state(0)
+        view.onPanResponderGrant(e, grant)
+      }
+      view.onTouchStart?.(e)
+      return !!grant
+    }
+    const move = (dx, dy = 0) => {
+      const view = control().props
+      const e = event(origin + dx, dy)
+      if (grant) view.onPanResponderMove(e, state(dx - grant.dx, dy - grant.dy))
+      else if (view.onMoveShouldSetPanResponder(e, state(dx, dy))) {
+        grant = state(dx, dy)
+        view.onPanResponderGrant(e, state(0))
+      }
+      view.onTouchMove?.(e)
+      return !!grant
+    }
+    const up = (dx = 0, dy = 0, touchFirst = false) => {
+      const view = control().props
+      const e = event(origin + dx, dy, 0)
+      if (touchFirst) view.onTouchEnd?.(e)
+      if (grant) view.onPanResponderRelease(e, state(dx - grant.dx, dy - grant.dy))
+      if (!touchFirst) view.onTouchEnd?.(e)
+    }
     const position = (index, count = props.options.length) => 22 + index * (340 - 44) / Math.max(1, count - 1)
     const close = (actual, expected, message) => assert.ok(Math.abs(actual - expected) < 0.01, message + ': ' + actual + ' !== ' + expected)
     const mount = patch => {
@@ -138,7 +175,7 @@ function runSliderCase(modulePath: string, exportName: string, body: string) {
   try {
     const path = join(dir, 'slider.ts')
     writeFileSync(path, script)
-    execFileSync(process.execPath, [path], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] })
+    execFileSync(process.execPath, ['--no-env-file', '--no-install', path], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] })
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -150,6 +187,170 @@ for (const [path, name] of [
 ]) {
   const modulePath = import.meta.resolve(path)
   describe(name, () => {
+    test('vertical scroll never captures the touch or selects the stop under the finger', () => {
+      runSliderCase(modulePath, name, `
+        mount()
+        const captured = [down(position(4)), move(0, -90)]
+        up(0, -90)
+        assert.deepEqual({ captured, changes }, { captured: [false, false], changes: [] })
+        close(thumbCenter(), position(2), 'vertical swipe keeps the original stop')
+        down(position(4))
+        move(2, 24)
+        assert.equal(move(-90, 1), false, 'a scroll cannot turn back into a slider drag')
+        up()
+        down(position(4))
+        up(0, 60)
+        assert.deepEqual(changes, [], 'a scroll may end near its start or skip a move event')
+      `)
+    })
+
+    test('diagonal input cancels before or after capture even if the finger turns back', () => {
+      runSliderCase(modulePath, name, `
+        mount()
+        down(position(1))
+        assert.equal(move(36, -24), false)
+        up(36, -24)
+        down(position(2))
+        assert.equal(move(12, 0), false)
+        assert.equal(move(76, 4), true)
+        close(thumbCenter(), position(2) + 76, 'drag follows the finger')
+        move(80, 75)
+        assert.equal(control().props.onPanResponderTerminationRequest(), true)
+        move(135, 2)
+        up(135, 2)
+        render(); finish()
+        close(thumbCenter(), position(2), 'cancelled drag snaps back')
+        down(position(2))
+        move(80)
+        up(82, -90)
+        assert.deepEqual(changes, [])
+      `)
+    })
+
+    test('cancel, rejection and re-enabling cannot revive a pending tap or an interrupted drag', () => {
+      runSliderCase(modulePath, name, `
+        mount()
+        down(position(2))
+        move(80)
+        update({ disabled: true })
+        update({ disabled: false })
+        up(80)
+        down(position(4))
+        update({ disabled: true })
+        update({ disabled: false })
+        up()
+        down(position(1))
+        control().props.onTouchCancel?.(event(position(1)))
+        up()
+        down(position(2))
+        move(80)
+        control().props.onPanResponderTerminate(event(position(3)), state(0))
+        up(80)
+        down(position(2))
+        move(80)
+        control().props.onPanResponderReject?.(event(position(3)), state(0))
+        up(80)
+        render(); finish()
+        assert.deepEqual(changes, [])
+        close(thumbCenter(), position(2), 'each cancellation restores the selected stop')
+        down(position(1))
+        up()
+        up()
+        assert.deepEqual(changes, ['low'], 'the next tap still works exactly once')
+      `)
+    })
+
+    test('unmount discards the active drag before a late release', () => {
+      runSliderCase(modulePath, name, `
+        mount()
+        down(position(1))
+        move(156)
+        for (const slot of slots) slot?.cleanup?.()
+        up(156)
+        assert.deepEqual(changes, [])
+      `)
+    })
+
+    test('an extra finger or changed stops invalidate the old drag', () => {
+      runSliderCase(modulePath, name, `
+        mount()
+        down(position(2))
+        move(76)
+        control().props.onPanResponderStart?.(event(position(1), 0, 2), state(0))
+        up(76)
+        down(position(2))
+        move(76)
+        update({ options: options.slice(0, 4) })
+        up(76)
+        assert.deepEqual(changes, [])
+        finish()
+        close(thumbCenter(), position(2), 'new geometry uses the original selection')
+      `)
+    })
+
+    test('web taps, mouse clicks and keyboard adjustments expose the current accessible value', () => {
+      runSliderCase(modulePath, name, `
+        const { Platform } = await import(${JSON.stringify(import.meta.resolve('react-native'))})
+        Platform.OS = 'web'
+        mount()
+        down(position(4))
+        control().props.onTouchEnd?.({ nativeEvent: { changedTouches: [{ pageX: position(4) + 24, pageY: 360 }], touches: [] } })
+        assert.deepEqual(changes, ['max'])
+        update({ value: 'max' })
+        down(position(1))
+        control().props.onPointerUp?.({ nativeEvent: { pointerType: 'mouse', pageX: position(1) + 24, pageY: 360 } })
+        assert.deepEqual(changes, ['max', 'low'])
+        update({ value: 'low' })
+        const view = control().props
+        assert.equal(view['aria-valuetext'], '低')
+        assert.equal(view.tabIndex, 0)
+        let prevented = 0
+        const keyDown = key => control().props.onKeyDown({ nativeEvent: { key }, preventDefault() { prevented++ } })
+        keyDown('ArrowRight')
+        update({ value: 'medium' })
+        keyDown('ArrowDown')
+        keyDown('Tab')
+        update({ disabled: true })
+        keyDown('ArrowUp')
+        assert.equal(prevented, 2)
+        assert.deepEqual(changes, ['max', 'low', 'medium', 'low'])
+        update({ disabled: false })
+        down(position(2))
+        move(-48)
+        // RN Web's responder can omit the top-level pageX at the left edge.
+        const edge = event(-24, 0, 0)
+        delete edge.nativeEvent.pageX
+        control().props.onPanResponderRelease(edge, state(-146))
+        assert.equal(changes.at(-1), 'minimal')
+      `)
+    })
+
+    test('screen reader steps use current bounds and reduced motion skips the snap animation', () => {
+      runSliderCase(modulePath, name, `
+        reduced = true
+        mount()
+        const act = actionName => control().props.onAccessibilityAction({ nativeEvent: { actionName } })
+        assert.deepEqual(control().props.accessibilityActions.map(item => item.name), ['increment', 'decrement'])
+        assert.equal(control().props.accessibilityValue.text, '中')
+        act('increment')
+        update({ value: changes.at(-1) })
+        assert.equal(control().props.accessibilityValue.text, '高')
+        close(thumbCenter(), position(3), 'reduced motion places the thumb immediately')
+        act('decrement')
+        update({ value: 'minimal' })
+        act('decrement')
+        update({ value: 'max' })
+        act('increment')
+        down(position(4))
+        up()
+        update({ disabled: true })
+        act('decrement')
+        assert.equal(control().props.accessibilityState.disabled, true)
+        assert.deepEqual(changes, ['high', 'medium'])
+        assert.equal(animations.length, 0)
+      `)
+    })
+
     test('middle effort fills only through the thumb and leaves later stops inactive', () => {
       runSliderCase(modulePath, name, `
         mount()
@@ -167,15 +368,15 @@ for (const [path, name] of [
       runSliderCase(modulePath, name, `
         mount({ value: 'low' })
         const previous = thumbCenter(), target = position(4)
-        control().props.onPanResponderGrant(event(target), state(0))
+        down(target)
         render()
         close(thumbCenter(), previous, 'touch down must preserve the animation start position')
         assert.equal(calls.some(call => call.kind === 'set' && call.to !== previous), false, 'touch down must not setValue at the tapped stop')
         assert.deepEqual(changes, [], 'touch down must not save effort')
-        control().props.onPanResponderMove(event(target + 2), state(2))
+        move(2)
         render()
         close(thumbCenter(), previous, 'small tap jitter must not turn into a jumping drag')
-        control().props.onPanResponderRelease(event(target + 2), state(2))
+        up(2)
         assert.deepEqual(changes, ['max'])
         update({ value: changes[0] })
         assert.ok(calls.some(call => call.kind !== 'set' && call.from === previous && call.to === target), 'tap should animate from the previous stop to the new stop')
@@ -188,14 +389,17 @@ for (const [path, name] of [
       runSliderCase(modulePath, name, `
         mount({ value: 'low' })
         const start = thumbCenter(), initialFill = fillRight(), distance = 63
-        control().props.onPanResponderGrant(event(start), state(0))
-        control().props.onPanResponderMove(event(start + distance), state(distance))
+        down(start)
+        move(18, 2)
+        close(thumbCenter(), start + 18, 'the first horizontal movement must not be lost on grant')
+        update({ options: options.map(option => ({ ...option })) })
+        move(distance)
         render()
         close(thumbCenter(), start + distance, 'drag must follow the finger')
         close(fillRight() - initialFill, distance, 'fill must travel with the thumb during drag')
         assert.ok(fillRight() <= thumbCenter() + 22, 'drag fill must stay underneath the thumb')
         assert.deepEqual(changes, [], 'dragging must not repeatedly save effort')
-        control().props.onPanResponderRelease(event(start + distance), state(distance))
+        up(distance, 0, true)
         assert.deepEqual(changes, ['medium'])
         update({ value: changes[0] })
         assert.ok(calls.some(call => call.kind !== 'set' && call.from === start + distance && call.to === position(2)), 'release should animate the final snap')
@@ -208,8 +412,8 @@ for (const [path, name] of [
       runSliderCase(modulePath, name, `
         mount()
         const start = thumbCenter()
-        control().props.onPanResponderGrant(event(start), state(0))
-        control().props.onPanResponderMove(event(start + 60), state(60))
+        down(start)
+        move(60)
         control().props.onPanResponderTerminate(event(start + 60), state(60))
         render()
         assert.deepEqual(changes, [])
@@ -224,14 +428,17 @@ for (const [path, name] of [
         mount({ disabled: true })
         assert.equal(control().props.onStartShouldSetPanResponder(), false)
         assert.equal(control().props.onMoveShouldSetPanResponder(), false)
+        assert.equal(down(position(4)), false)
+        assert.equal(move(-80), false)
+        up(-80)
         control().props.onAccessibilityAction({ nativeEvent: { actionName: 'increment' } })
         assert.deepEqual(changes, [])
         update({ disabled: false })
         const start = thumbCenter()
-        control().props.onPanResponderGrant(event(start), state(0))
-        control().props.onPanResponderMove(event(start + 100), state(100))
+        down(start)
+        move(100)
         update({ disabled: true })
-        control().props.onPanResponderRelease(event(start + 100), state(100))
+        up(100)
         render(); finish()
         assert.deepEqual(changes, [], 'becoming disabled must cancel an in-progress gesture')
         close(thumbCenter(), start, 'disabled drag should restore selected effort')
@@ -249,6 +456,9 @@ for (const [path, name] of [
         update({ options: [] })
         assert.equal(control().props.onStartShouldSetPanResponder(), false, 'empty options cannot start a gesture')
         assert.equal(control().props.onMoveShouldSetPanResponder(), false)
+        assert.equal(down(140), false, 'empty options cannot start a gesture')
+        assert.equal(move(100), false)
+        up(100)
         control().props.onAccessibilityAction({ nativeEvent: { actionName: 'increment' } })
         assert.deepEqual(changes, [])
       `)

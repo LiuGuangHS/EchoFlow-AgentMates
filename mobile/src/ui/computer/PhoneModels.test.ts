@@ -145,6 +145,137 @@ test('同型号服务商按名称区分，单独改名只更新选中项，不�
   `)
 })
 
+test('本机服务商编辑版本随单独改名提交，旧记录仍只发送名称', () => {
+  phoneScreen(setup + `
+    first.editRevision = 'revision-one'
+    await settle()
+    write = () => Response.json({ ok: true })
+    for (const provider of [first, second]) {
+      await choose(provider.name)
+      button('编辑服务商').onPress()
+      const field = form()
+      field('FieldRow', '服务商名').onChangeText('新名称')
+      field('Button', '保存名称').onPress()
+      await settle()
+    }
+    assert.deepEqual(writes, [
+      ['PUT', '/api/providers/' + first.id, { name: '新名称', expectedRevision: 'revision-one' }],
+      ['PUT', '/api/providers/' + second.id, { name: '新名称' }],
+    ])
+    page.dispose()
+  `)
+})
+
+test('本机服务商编辑版本冲突时保留密钥和模型草稿，只提交一次', () => {
+  phoneScreen(setup + `
+    first.editRevision = 'revision-one'
+    await settle()
+    button('编辑服务商').onPress()
+    const field = form()
+    field('FieldRow', 'API 密钥').onChangeText('fixture-new-key')
+    field('FieldRow', '模型 ID').onChangeText('new-model')
+    write = () => Response.json({ code: 'CONFLICT', message: 'Provider changed' }, { status: 409 })
+    const before = requests.length
+    field('Button', '保存并使用').onPress()
+    await settle()
+    assert.deepEqual(requests.slice(before), ['PUT /api/providers/' + first.id])
+    assert.equal(writes[0][2].expectedRevision, 'revision-one')
+    assert.equal(writes[0][2].activateOnSave, true)
+    assert.equal(writes[0][2].apiKey, 'fixture-new-key')
+    assert.ok(button('取消'))
+    assert.match(find(render(), 'ErrorCallout').props.text, /冲突|已变更/)
+    assert.equal(field('FieldRow', 'API 密钥').value, 'fixture-new-key')
+    assert.equal(field('FieldRow', '模型 ID').value, 'new-model')
+    page.dispose()
+  `)
+})
+
+test.each(['服务商', '模型', '模型（1M 主槽）'])('本机改主模型回执迟到时保留另一端切换的%s', change => {
+  phoneScreen(setup + `
+    const marked = ${change === '模型（1M 主槽）'}
+    if (marked) first.model1mSupport = { main: true }
+    await settle()
+    button('编辑服务商').onPress()
+    const field = form()
+    field('FieldRow', '模型 ID').onChangeText(marked ? 'new' : 'new:1m')
+    const later = ${change === '服务商' ? 'second' : 'first'}
+    write = body => {
+      if (body.models) {
+        const provider = { ...first, models: body.models }
+        providers = [provider, second]
+        // Another selection lands after the atomic edit but before its response.
+        activeId = later.id
+        current = 'fast'
+        return Response.json({ provider, modelSelectionCommitted: true, committedModelId: marked ? 'new[1m]' : 'new:1m' })
+      }
+      if (body.modelId) current = body.modelId
+      else activeId = first.id
+      return Response.json({ ok: true })
+    }
+    const before = requests.length
+    field('Button', '保存并使用').onPress()
+    await tick()
+    assert.deepEqual([activeId, current], [later.id, 'fast'])
+    assert.deepEqual(requests.slice(before), ['PUT /api/providers/' + first.id])
+    await settle()
+    assert.ok(find(render(), 'SettingRow', later.name))
+    assert.equal(find(render(), 'ModelOption', 'fast').props.selected, true)
+    page.dispose()
+  `)
+})
+
+test.each(['same[1m]', 'same'])('激活 1M 主槽的迟到回执只确认精确选择，保留手选同名槽位 %s', modelId => {
+  phoneScreen(setup + `
+    second.model1mSupport = { main: true, sonnet: false }
+    await settle()
+    await choose('个人')
+    find(render(), 'ModelOption', ${JSON.stringify(modelId)}).props.onPress()
+    write = body => {
+      if (writes.length === 1) {
+        activeId = second.id
+        current = 'fast'
+        return Response.json({ ok: true, modelSelectionCommitted: true, committedModelId: 'same[1m]' })
+      }
+      if (body.modelId) current = body.modelId
+      return Response.json({ ok: true })
+    }
+    button('保存').onPress()
+    await tick()
+    const expected = [['POST', '/api/providers/' + second.id + '/activate', {}]]
+    if (${modelId === 'same'}) expected.push(['PUT', '/api/models/current', { modelId: 'same', expectedProviderId: second.id }])
+    assert.deepEqual(writes.filter(([, path]) => path !== '/api/effort'), expected)
+    assert.equal(current, ${modelId === 'same' ? "'same'" : "'fast'"})
+    page.dispose()
+  `)
+})
+
+test.each([
+  { modelSelectionCommitted: true },
+  { committedModelId: 'new:1m' },
+  { modelSelectionCommitted: true, committedModelId: 'new' },
+])('本机改主模型回执未确认所选模型时仍启用并选择对应档位 %j', receipt => {
+  phoneScreen(setup + `
+    await settle()
+    await choose('个人')
+    button('编辑服务商').onPress()
+    const field = form()
+    field('FieldRow', '模型 ID').onChangeText('new:1m')
+    write = body => {
+      if (!body.models) return Response.json({ ok: true })
+      const provider = { ...second, models: body.models }
+      providers = [first, provider]
+      return Response.json({ provider, ...${JSON.stringify(receipt)} })
+    }
+    field('Button', '保存并使用').onPress()
+    await tick()
+    assert.deepEqual(writes.slice(1), [
+      ['POST', '/api/providers/' + second.id + '/activate', {}],
+      ['PUT', '/api/models/current', { modelId: 'new:1m', expectedProviderId: second.id }],
+    ])
+    page.dispose()
+  `)
+})
+
 test('同时改名和换模型时保留独立槽位，沿用原密钥，换地址时要求重新填写', () => {
   phoneScreen(setup + `
     await settle()
@@ -167,7 +298,7 @@ test('同时改名和换模型时保留独立槽位，沿用原密钥，换地�
     assert.equal(input.name, '项目')
     assert.equal(input.apiKey, '')
     assert.deepEqual(input.models, { main: 'new', haiku: 'fast', sonnet: 'new', opus: 'new', fable: 'deep' })
-    assert.deepEqual(writes.slice(1), [['PUT', '/api/models/current', { modelId: 'new' }]])
+    assert.deepEqual(writes.slice(1), [['PUT', '/api/models/current', { modelId: 'new', expectedProviderId: first.id }]])
     page.dispose()
   `)
 })

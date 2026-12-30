@@ -26,15 +26,19 @@ internal object DutyStore {
   private const val KEY_ALIAS = "agentmates_duty_config"
   private const val LEGACY_KEY_ALIAS = "cchaha_duty_config"
 
-  fun host(item: JSONObject): DutyHost? {
-    val origin = item.optString("origin")
-    val token = item.optString("token")
-    val hostId = item.optString("hostId")
+  fun host(item: JSONObject, forUpdate: Boolean = true): DutyHost? {
+    // Both shipped formats are unversioned. Keep reading other hosts but never rewrite a future format.
+    if (item.has("version") || item.has("schemaVersion")) {
+      check(!forUpdate) { "Unsupported duty configuration version" }
+      return null
+    }
+    val origin = item.opt("origin") as? String ?: return null
+    val token = item.opt("token") as? String ?: return null
+    val hostId = item.opt("hostId") as? String ?: return null
     if (hostId.isEmpty() || token.isEmpty() || !(origin.startsWith("http://") || origin.startsWith("https://"))) return null
     val headers = mutableMapOf<String, String>()
-    item.optJSONObject("headers")?.let { values ->
-      values.keys().forEach { key -> headers[key] = values.optString(key) }
-    }
+    val values = item.optJSONObject("headers") ?: return null
+    for (key in values.keys()) headers[key] = values.opt(key) as? String ?: return null
     return DutyHost(hostId, item.optString("hostName").ifEmpty { "电脑" }, origin.trimEnd('/'), headers, token)
   }
 
@@ -49,6 +53,7 @@ internal object DutyStore {
       val current = next.associateBy { it.hostId }
       val original = previous.associateBy { it.hostId }
       for ((id, proof) in pending) {
+        if (id !in original && id !in current) continue
         val host = current[id]
         if (host == null || !host.sameBinding(original[id])) {
           confirmAddress(context, id, proof)
@@ -97,22 +102,20 @@ internal object DutyStore {
   }
 
   // A temporarily unreadable store must never become an empty input to a write.
-  private class Snapshot(val records: JSONArray) {
-    val hosts = (0 until records.length()).mapNotNull { index ->
-      records.optJSONObject(index)?.let(DutyStore::host)
+  private fun snapshot(records: JSONArray, forUpdate: Boolean = true) =
+    DutyRecords<Any>(List(records.length()) { records.get(it) }) { row ->
+      (row as? JSONObject)?.let { host(it, forUpdate) }
     }
-    val complete = hosts.size == records.length()
-  }
 
-  private fun read(context: Context, forUpdate: Boolean = true): Snapshot {
+  private fun read(context: Context, forUpdate: Boolean = true): DutyRecords<Any> {
     val current = preferences(context).getString(CONFIG, null)
-    val stored = current ?: readLegacy(context) ?: return Snapshot(JSONArray())
+    val stored = current ?: readLegacy(context) ?: return snapshot(JSONArray())
     val sealed = Base64.decode(stored, Base64.NO_WRAP)
     val cipher = Cipher.getInstance("AES/GCM/NoPadding")
     val alias = if (current == null) LEGACY_KEY_ALIAS else KEY_ALIAS
     cipher.init(Cipher.DECRYPT_MODE, key(alias), GCMParameterSpec(128, sealed, 0, 12))
-    val snapshot = Snapshot(JSONArray(String(cipher.doFinal(sealed, 12, sealed.size - 12), Charsets.UTF_8)))
-    if (forUpdate) check(snapshot.complete)
+    val records = JSONArray(String(cipher.doFinal(sealed, 12, sealed.size - 12), Charsets.UTF_8))
+    val snapshot = snapshot(records, forUpdate)
     if (current == null && snapshot.complete && snapshot.hosts.isNotEmpty()) {
       save(context, snapshot.hosts, snapshot)
     }
@@ -122,24 +125,31 @@ internal object DutyStore {
   private fun readLegacy(context: Context): String? =
     context.getSharedPreferences(LEGACY_PREFS, Context.MODE_PRIVATE).getString(CONFIG, null)
 
-  private fun save(context: Context, hosts: List<DutyHost>, snapshot: Snapshot) {
-    val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-    // Keep the legacy ciphertext intact. An encrypted [] prevents re-import after the last removal.
-    if (hosts.isEmpty() && readLegacy(context) == null) {
-      prefs.edit().remove(CONFIG).apply()
-      return
-    }
-    val json = JSONArray(hosts.map { host ->
-      // Retiring one binding must preserve unknown fields on every other computer.
-      val index = snapshot.hosts.indexOf(host)
-      if (index >= 0) return@map snapshot.records.getJSONObject(index)
+  private fun save(context: Context, hosts: List<DutyHost>, snapshot: DutyRecords<Any>) {
+    val rows = snapshot.rewrite(hosts) { host ->
       JSONObject().put("hostId", host.hostId).put("hostName", host.hostName).put("origin", host.origin)
         .put("headers", JSONObject(host.headers)).put("token", host.token)
-    }).toString()
+    }
+    // Keep the legacy ciphertext intact. An encrypted [] prevents re-import after the last removal.
+    if (rows.isEmpty() && readLegacy(context) == null) {
+      commitConfig(context, null)
+      return
+    }
+    val json = JSONArray(rows).toString()
     val cipher = Cipher.getInstance("AES/GCM/NoPadding")
     cipher.init(Cipher.ENCRYPT_MODE, key(KEY_ALIAS, create = true))
     val sealed = cipher.iv + cipher.doFinal(json.toByteArray(Charsets.UTF_8))
-    prefs.edit().putString(CONFIG, Base64.encodeToString(sealed, Base64.NO_WRAP)).apply()
+    commitConfig(context, Base64.encodeToString(sealed, Base64.NO_WRAP))
+  }
+
+  private fun commitConfig(context: Context, value: String?) {
+    val prefs = preferences(context)
+    val original = prefs.getString(CONFIG, null)
+    if (!prefs.edit().putString(CONFIG, value).commit()) {
+      // A failed commit can still change the memory cache. A retry must see the original binding.
+      prefs.edit().putString(CONFIG, original).apply()
+      error("Could not persist duty configuration")
+    }
   }
 
   private fun key(alias: String, create: Boolean = false): SecretKey {

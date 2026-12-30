@@ -254,7 +254,9 @@ function NativeAppProvider({ children }: React.PropsWithChildren) {
       }),
     })
     if (pairing.aborted) return 'retry'
-    if (!next) return signal.aborted ? 'retry' : 'obsolete'
+    // Preserve the proof across restarts until the previous worker has retired.
+    const pending = signal.aborted || backgroundDuty.retirementPending(host.id, notice.addressProof)
+    if (!next) return pending ? 'retry' : 'obsolete'
     const updated = next.hosts.find(item => item.id === host.id)!
     if (updated.url !== host.url) hostLinks.forget(host.id)
     setRegistry(current => pairing.aborted ? current : ({
@@ -262,7 +264,7 @@ function NativeAppProvider({ children }: React.PropsWithChildren) {
       hosts: current.hosts.map(item => item.id === updated.id &&
         (item.addressUpdatedAt ?? 0) < updated.addressUpdatedAt! ? updated : item),
     }))
-    return signal.aborted ? 'retry' : 'verified'
+    return pending ? 'retry' : 'verified'
   }, [ready, error, registry.hosts])
   useEffect(() => {
     let disposed = false
@@ -339,8 +341,11 @@ function NativeAppProvider({ children }: React.PropsWithChildren) {
           // Not on unmount: Android unmounts React when the activity goes away,
           // exactly when the background connection has to keep running.
           applyRegistry(
-            await pushRegistrations.removeHost(id, client, () =>
-              repository.remove(id)
+            await pushRegistrations.removeHost(
+              id,
+              client,
+              () => repository.remove(id),
+              () => backgroundDuty.set(id, undefined)
             )
           )
           setAddressRecovery(current => {
@@ -348,7 +353,6 @@ function NativeAppProvider({ children }: React.PropsWithChildren) {
             remaining.delete(id)
             return remaining
           })
-          backgroundDuty.set(id, undefined)
           void pushTokens.forget(id).catch(() => {})
           // The unregister request above may have created this computer's link.
           hostLinks.forget(id)

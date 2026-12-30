@@ -23,3 +23,37 @@ internal data class DutyHost(
     previous != null && hostId == previous.hostId && token == previous.token &&
       headers - "Origin" == previous.headers - "Origin"
 }
+
+/** Keep the original rows, including unreadable records and fields owned by newer clients. */
+internal class DutyRecords<T>(private val rows: List<T>, parse: (T) -> DutyHost?) {
+  private val parsed = rows.map(parse)
+  val hosts = parsed.filterNotNull()
+  val complete = hosts.size == rows.size
+
+  fun rewrite(next: List<DutyHost>, encode: (DutyHost) -> T): List<T> {
+    // An opaque row could own the same ID as a new registration. Only prune known bindings.
+    val added = next.filterNot { it in hosts }
+    check(complete || added.isEmpty())
+    val kept = rows.filterIndexed { index, _ ->
+      val host = parsed[index]
+      host == null || host in next
+    }
+    return kept + added.map(encode)
+  }
+}
+
+/** One live worker. Renew and retire run under the store lock; a pull only reads the generation. */
+internal class DutyRegistration {
+  @Volatile var generation = 0L
+    private set
+
+  fun renew() {
+    generation++
+  }
+
+  fun retire(pullGeneration: Long, remove: () -> Unit): Boolean {
+    if (generation != pullGeneration) return false
+    remove()
+    return true
+  }
+}

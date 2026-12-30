@@ -1,18 +1,23 @@
 import { remoteComputerUseConsentPatch } from '../../../src/shared/computerUse'
+import { projectMcpServers } from '../../../src/shared/mcpInspection'
 import {
   PHONE_EXPORT_MAX_BYTES,
   PHONE_VOICE_MAX_BYTES,
+  isPhoneWorkflowSave,
   isPhoneWorkspaceFile,
   isPhoneWorkspaceRoute,
   isPhoneWorkspaceSession,
   phoneMarkdownFilename,
   phonePages,
+  phoneSettingsSections,
   type PhoneImageSource,
   type PhonePage,
+  type PhoneSettingsSection,
   type PhoneVoiceUpload,
   type WorkspaceEvent,
   type WorkspaceRequest,
 } from '../../../src/shared/phoneWorkspace'
+import { projectPhoneTrajectory, type TrajectoryPage } from '../../../src/shared/trajectory'
 import {
   handoffRoute, isHandoffSubmission, isHandoffTicket, isPhoneHandoffRoute,
   isPrepareHandoff, matchesTicket, type HandoffTicket,
@@ -54,7 +59,7 @@ type WorkspaceHost = {
   canStartPhone?: boolean
   socketFactory: SocketFactory
   post(event: WorkspaceEvent): void
-  navigate(page: PhonePage): void
+  navigate(page: PhonePage, section?: PhoneSettingsSection): void
   openExternal(url: string): void
   openFiles(sessionId: string): void
   openFile(sessionId: string, path: string): void
@@ -75,8 +80,20 @@ const sessionIdPattern = /^[\w-]{1,64}$/
 const permissionCardPath = '/api/computer-use/open-permission-card'
 const browserSettingsPath = '/api/browser-use'
 const recoverCreatePath = '/api/sessions/recover-create'
+const workflowSavePath = '/api/workflows/save'
+const workflowDetail = /^\/api\/workflows\/runs\/([^/]+)\/wf_[a-z0-9-]{6,}$/
 const transcribePath = '/api/voice/transcribe'
 const voiceLanguages: VoiceLanguage[] = ['auto', 'zh', 'en', 'ja', 'ko', 'yue']
+const sessionInspection = /^\/api\/sessions\/[^/?]+\/inspection(?:\?|$)/
+const sessionTrajectory = /^\/api\/sessions\/([^/?]+)\/trajectory(?:\?|$)/
+
+function projectInspection(value: unknown) {
+  if (!value || typeof value !== 'object' || !('status' in value)) return value
+  const status = value.status
+  if (!status || typeof status !== 'object' || !('mcpServers' in status)) return value
+  const mcpServers = projectMcpServers(status.mcpServers, 'bridge')
+  return { ...value, status: { ...status, mcpServers } }
+}
 
 function imageType(bytes: Uint8Array) {
   if (bytes.length > 8 && [137, 80, 78, 71, 13, 10, 26, 10].every((byte, i) => bytes[i] === byte)) return 'png'
@@ -147,6 +164,46 @@ function projectBrowserSwitch(value: unknown) {
   return { enabled, driver, revision }
 }
 
+function lanWorkflowSave(body: unknown) {
+  if (!body || typeof body !== 'object') return false
+  const { script, scope, name, cwd } = body as Record<string, unknown>
+  return (scope === 'project' || scope === 'user') && typeof script === 'string' && script.trim().length > 0 &&
+    typeof name === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(name) &&
+    typeof cwd === 'string' && /^(?:\/|[a-zA-Z]:[\\/]|\\\\)/.test(cwd) && !cwd.includes('\0') &&
+    Object.keys(body).length === 4
+}
+
+function repositoryBranchRequest(body: unknown) {
+  if (!body || typeof body !== 'object') return false
+  const { workDir, name, from } = body as Record<string, unknown>
+  return typeof workDir === 'string' && workDir.trim().length > 0 &&
+    typeof name === 'string' && name.trim().length > 0 &&
+    (from === undefined || from === null || typeof from === 'string') &&
+    Object.keys(body).every(key => key === 'workDir' || key === 'name' || key === 'from')
+}
+
+function reviewRead(url: URL, sessionId: string, diff: boolean) {
+  if (!isPhoneWorkspaceSession(sessionId)) return false
+  const query = url.searchParams
+  const source = query.get('source')
+  const allowed = ['source']
+  if (source === 'branch') {
+    const ref = query.get('baseRef')
+    if (!ref || ref.startsWith('-') || ref.includes('..') || ref.includes('@{') ||
+        /[\s\x00-\x1f\x7f~^:?*[\\]/.test(ref) || ref.split('/').some(part => !part || part.startsWith('.'))) return false
+    allowed.push('baseRef')
+  } else if (source === 'commit') {
+    if (!/^[0-9a-f]{4,64}$/i.test(query.get('commit') ?? '')) return false
+    allowed.push('commit')
+  } else if (source !== 'unstaged' && source !== 'staged' && source !== 'uncommitted') return false
+  if (diff) {
+    if (!isPhoneWorkspaceFile(sessionId, query.get('path') ?? '')) return false
+    if (query.has('oldPath') && !isPhoneWorkspaceFile(sessionId, query.get('oldPath')!)) return false
+    allowed.push('path', 'oldPath')
+  }
+  return [...query.keys()].every(key => allowed.includes(key) && query.getAll(key).length === 1)
+}
+
 // Only the packaged renderer owns this channel. It supplies relative paths,
 // never a host, a credential, redirect behavior, or a socket URL.
 function allowedPath(client: ApiClient, paired: boolean, { method, path, body, image }: WorkspaceApiRequest) {
@@ -154,6 +211,22 @@ function allowedPath(client: ApiClient, paired: boolean, { method, path, body, i
   const url = new URL(path, client.host.url)
   if (url.pathname !== path.split('?')[0] || url.origin !== client.host.url) return false
   if (['token', 'localToken', 'h5Token', 'serverUrl'].some(key => url.searchParams.has(key))) return false
+  if (url.pathname.startsWith('/api/sessions/') && url.pathname.endsWith('/discard-placeholder') &&
+      (path !== url.pathname || body !== undefined || image)) return false
+  if (sessionInspection.test(path) && image) return false
+  const trajectory = sessionTrajectory.exec(path)
+  if (trajectory) {
+    if (image || method !== 'GET' || body !== undefined || !isPhoneWorkspaceSession(trajectory[1])) return false
+    const query = url.searchParams
+    return !url.search || ([...query.keys()].length === 1 && !!(query.get('cursor') || query.get('after'))?.trim())
+  }
+  if (/^\/api\/(?:skills|plugins)(?:\/detail)?$/.test(url.pathname) && (image || body !== undefined)) return false
+  if (url.pathname.startsWith('/api/agents') && method !== 'GET') {
+    // The phone sidecar requires both the project and the selected scope on every edit.
+    if (path !== url.pathname || image || !body || typeof body !== 'object' ||
+        !('scope' in body) || (body.scope !== 'user' && body.scope !== 'project') ||
+        !('cwd' in body) || typeof body.cwd !== 'string' || !body.cwd.trim()) return false
+  }
   if (url.pathname === recoverCreatePath) {
     if (method !== 'POST' || path !== recoverCreatePath || (image !== undefined && image !== false)) return false
     if (!body || typeof body !== 'object' || !('requestId' in body) ||
@@ -164,8 +237,14 @@ function allowedPath(client: ApiClient, paired: boolean, { method, path, body, i
     if (!paired || client.host.auth !== 'remote' || path !== browserSettingsPath || image) return false
     return method === 'GET' ? body === undefined : method === 'PUT' && browserSwitchUpdate(body)
   }
+  if (url.pathname === workflowSavePath) {
+    if (path !== workflowSavePath || image || method !== 'POST') return false
+    if (client.host.id === phoneId) return isPhoneWorkflowSave(body)
+    return paired && client.host.auth === 'lan' && lanWorkflowSave(body)
+  }
   if (isPhoneWorkspaceRoute(method, url.pathname, client.host.id === phoneId)) return true
   if (!paired) return false
+  if (path === '/api/sessions/repository-branch') return method === 'POST' && !image && repositoryBranchRequest(body)
   if (path === '/api/computer-use/authorized-apps' && method === 'PUT') return remoteComputerUseConsentPatch(body)
   if (method === 'POST') {
     if (path === permissionCardPath) return body === undefined
@@ -176,12 +255,18 @@ function allowedPath(client: ApiClient, paired: boolean, { method, path, body, i
     return !!session && isPhoneWorkspaceRoute('DELETE', session[1]!)
   }
   if (method !== 'GET') return false
+  const run = workflowDetail.exec(path)
+  if (run) return client.host.auth === 'lan' && !image && body === undefined && isPhoneWorkspaceSession(run[1])
+  const review = /^\/api\/sessions\/([^/]+)\/review(?:\/(diff|revision))?$/.exec(url.pathname)
+  if (review) return !image && body === undefined && reviewRead(url, review[1]!, review[2] === 'diff')
   if (path === '/api/desktop-ui/preferences/profile' || path === '/api/voice/catalog' ||
       path === '/api/computer-use/status' || path === '/api/computer-use/authorized-apps')
     return body === undefined
   if (url.pathname === '/api/scheduled-tasks/notification-capabilities') return !url.search
-  const gitInfo = /^(\/api\/sessions\/[^/]+)\/git-info$/.exec(url.pathname)
-  if (gitInfo) return !url.search && isPhoneWorkspaceRoute('GET', gitInfo[1] + '/summary')
+  const git = /^\/api\/sessions\/([^/]+)\/(git-info|workspace\/git)$/.exec(url.pathname)
+  if (git && isPhoneWorkspaceSession(git[1])) {
+    return !image && body === undefined && (!url.search || (git[2] === 'workspace/git' && /^\?pr=[a-f0-9]{64}$/.test(url.search)))
+  }
   if (url.pathname === '/api/models/catalog')
     return url.searchParams.getAll('provider').length === 1 &&
       [...url.searchParams.keys()].every(key => key === 'provider' || key === 'refresh')
@@ -483,15 +568,25 @@ export function createWorkspaceBridge(host: WorkspaceHost) {
         const variant = url.searchParams.get('variant') === 'full' ? 'full' : 'thumb'
         url.searchParams.delete('variant')
         value = await client.image(url.pathname + url.search, variant, { signal })
+      } else if (sessionTrajectory.test(path)) {
+        value = projectPhoneTrajectory(await client.request<TrajectoryPage>(path, { signal }))
       } else if (workflow && client.host.auth === 'remote') {
         // The public session projection omits update times on older hosts.
         const { runs } = await fetchWorkflowHistory(client, workflow[1]!, signal)
         value = { runs: runs.map(run => ({ ...run, updatedAt: run.updatedAt ?? run.startedAt })) }
+      } else if (workflowDetail.test(path)) {
+        // The save panel only needs the completed definition. Keep other agents' outputs on the computer.
+        const { sessionId, runId, status, workflowName, script } = await client.request<Record<string, unknown>>(path, { signal })
+        value = { sessionId, runId, status, workflowName, script }
+      } else if (path === workflowSavePath) {
+        const { ok, name } = await client.request<Record<string, unknown>>(path, { method, body, signal })
+        value = { ok, name }
       } else {
         // The native permission dialog waits for the user on the computer.
         const timeoutMs = path === permissionCardPath ? 600_000 : undefined
         value = await client.request(path, { method, body, signal, timeoutMs })
         if (path === browserSettingsPath) value = projectBrowserSwitch(value)
+        if (sessionInspection.test(path)) value = projectInspection(value)
       }
       if (signal.aborted || !state.current()) return
       if (saveExport && method === 'GET' && !image && value && typeof value === 'object' &&
@@ -510,7 +605,10 @@ export function createWorkspaceBridge(host: WorkspaceHost) {
       if (!(error instanceof ApiError)) return respond({ type: 'response', id, status: 0 })
       // The native decoder can reject invalid JSON or an invalid image on a 2xx response.
       const status = error.status > 0 && error.status < 400 ? 502 : error.status
-      if (message.path === browserSettingsPath) return respond({ type: 'response', id, status })
+      const { path } = message
+      if (path === browserSettingsPath || sessionInspection.test(path) || sessionTrajectory.test(path)) {
+        return respond({ type: 'response', id, status })
+      }
       const detail = credential ? error.message.replaceAll(credential, '[REDACTED]') : error.message
       const code = credential && error.code?.includes(credential) ? undefined : error.code
       const body = { message: detail, code, error: code }
@@ -597,7 +695,9 @@ export function createWorkspaceBridge(host: WorkspaceHost) {
         host.setBackEnabled(message.enabled === true)
         break
       case 'navigate':
-        if (phonePages.includes(message.page)) host.navigate(message.page)
+        if (!phonePages.includes(message.page)) break
+        if (message.section !== undefined && (message.page !== 'settings' || !phoneSettingsSections.includes(message.section))) break
+        host.navigate(message.page, message.section)
         break
       case 'external':
         if (typeof message.url === 'string') host.openExternal(message.url)

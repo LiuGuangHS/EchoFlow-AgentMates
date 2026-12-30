@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ComponentRef } from 'react'
-import { Pressable, TextInput, View } from 'react-native'
+import { Platform, Pressable, TextInput, View } from 'react-native'
 import { Text } from '../Text'
 import { radius, type } from '../palette'
 import { DetentSheet } from '../DetentSheet'
@@ -317,8 +317,17 @@ function SearchBar({ value, onChange, focused, onFocus, onBlur, onCancel, inputR
   onCancel(): void
   inputRef: React.RefObject<ComponentRef<typeof TextInput> | null>
 }) {
+  const web = Platform.OS === 'web'
   return (
-    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+    <View
+      style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}
+      onBlur={web ? event => {
+        // Web 先失焦再触发点击。焦点转到行内的取消按钮时保留它，等点击或键盘激活。
+        const next = 'relatedTarget' in event ? event.relatedTarget : null
+        if (event.currentTarget instanceof HTMLElement && next instanceof Node && event.currentTarget.contains(next)) return
+        onBlur()
+      } : undefined}
+    >
       <SearchField
         variant="outlined"
         focused={focused}
@@ -327,7 +336,7 @@ function SearchBar({ value, onChange, focused, onFocus, onBlur, onCancel, inputR
         value={value}
         onChangeText={onChange}
         onFocus={onFocus}
-        onBlur={onBlur}
+        onBlur={web ? undefined : onBlur}
         placeholder="搜技能、命令、连接器、Agent"
         style={{ flex: 1, minWidth: 0 }}
       />

@@ -32,6 +32,7 @@ import {
   useBottomInset,
 } from './parts'
 import { PlanDocument } from './PlanDocument'
+import { useApprovalDraft, type DecisionDraft } from './approvalDraft'
 import {
   MISSING_PLAN_TEXT,
   planExcerpt,
@@ -44,6 +45,7 @@ const NOT_SENT = '操作尚未发出。请等待会话同步完成，或核对�
 /** ExitPlanMode：底部紧凑卡 + 挂载即弹出的全屏计划页。 */
 export function PlanDecision({
   input,
+  draft,
   ready,
   sent,
   serverError,
@@ -54,6 +56,7 @@ export function PlanDecision({
   revise,
 }: {
   input: Record<string, unknown>
+  draft?: DecisionDraft
   ready: boolean
   sent: boolean
   serverError?: ChatState['error']
@@ -71,8 +74,8 @@ export function PlanDecision({
   // RuntimeSheet 回传所选模型时用它的显示名；沿用当前模型时只有 modelId。
   const [executionModelName, setExecutionModelName] = useState<string>()
   const [runtimeOpen, setRuntimeOpen] = useState(false)
-  const [feedbackOpen, setFeedbackOpen] = useState(false)
-  const [feedback, setFeedback] = useState('')
+  const { note: feedback, setNote: setFeedback } = useApprovalDraft(draft)
+  const [feedbackOpen, setFeedbackOpen] = useState(!!feedback)
   const [notSent, setNotSent] = useState(false)
   // 打开前就存在的错误属于别的操作，计划页里只显示之后出现的错误。
   const [initialError] = useState(serverError)

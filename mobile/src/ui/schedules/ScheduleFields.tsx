@@ -1,13 +1,13 @@
 import { useState } from 'react'
 import { Pressable, View } from 'react-native'
 import { applySchedulePreset, scheduleFromDraft, type ScheduleDraft, type SchedulePreset } from '../../core/scheduleDraft'
-import { scheduleParts } from '../../core/schedulesView'
+import { scheduleParts, type LegacyTaskMode } from '../../core/schedulesView'
 import { Group, InlineError, Input, Separator, TextButton, useColors } from '../kit'
 import { type } from '../palette'
 import { Text } from '../Text'
 import { useNow } from '../activity/useNow'
 import { FormRow, TimeField } from './parts'
-import type { TaskSchedule } from '../../../../src/shared/taskSchedule'
+import { dateTimeInZone, type TaskSchedule } from '../../../../src/shared/taskSchedule'
 
 const fieldStyle = { paddingVertical: 8, borderRadius: 10, fontSize: type.body.fontSize, flex: 1 }
 const numberStyle = { ...fieldStyle, flex: 0, width: 72 }
@@ -50,7 +50,16 @@ const presets: { value: SchedulePreset; label: string }[] = [
 const days = [1, 2, 3, 4, 5, 6, 0]
 const dayNames = ['日', '一', '二', '三', '四', '五', '六']
 
-export function ScheduleFields({ value, onChange, disabled = false, originalSchedule }: { value: ScheduleDraft; onChange(value: ScheduleDraft): void; disabled?: boolean; originalSchedule?: TaskSchedule }) {
+export function ScheduleFields({ value, onChange, disabled = false, originalSchedule, cronRunsOnce = false, submitError, legacyMode, hostDraft }: {
+  value: ScheduleDraft
+  onChange(value: ScheduleDraft): void
+  disabled?: boolean
+  originalSchedule?: TaskSchedule
+  cronRunsOnce?: boolean
+  submitError?: string
+  legacyMode?: LegacyTaskMode
+  hostDraft?: ScheduleDraft
+}) {
   const colors = useColors()
   const now = useNow(true, 30_000)
   const [more, setMore] = useState(false)
@@ -63,22 +72,47 @@ export function ScheduleFields({ value, onChange, disabled = false, originalSche
     ? withSavedChoice([5, 10, 15, 20, 30], initial.minuteInterval)
     : withSavedChoice([1, 2, 3, 4, 6, 8, 12], initial.hourInterval)
   const edit = (patch: Partial<ScheduleDraft>) => onChange({ ...value, ...patch })
+  const changeFrequency = (frequency: ScheduleDraft['frequency']) => {
+    // A shortcut can overwrite the time as well as the frequency.
+    if (hostDraft && frequency !== 'once' && value.timeZone === hostDraft.timeZone) {
+      onChange({ ...hostDraft, frequency })
+    } else edit({ frequency })
+  }
+  const changeZone = (timeZone: string, picked = false) => {
+    // Returning to the prefilled zone discards shortcut changes, including their time of day.
+    // An explicit tap on that zone while already selected still offers conversion.
+    const legacy = !!initial.legacy && timeZone === initial.timeZone && !(picked && timeZone === value.timeZone)
+    if (legacy && hostDraft && value.frequency !== 'once') {
+      onChange(hostDraft)
+      return
+    }
+    // A valid prefix (Etc/GMT in Etc/GMT+5) must not move an instant while repairing a missing zone.
+    const instant = initial.runAtInstant
+    const runAt = !initial.runAt && instant && instant === value.runAtInstant && value.runAt === dateTimeInZone(instant, value.timeZone)
+      ? dateTimeInZone(instant, timeZone) : value.runAt
+    edit({ timeZone, runAt, legacy })
+  }
   const advanced = frequencies.slice(4).some(item => item.value === value.frequency)
   const showTime = ['daily', 'weekdays', 'specificDays', 'monthly'].includes(value.frequency)
   let preview = ''
   let invalid = ''
   try {
-    const schedule = scheduleFromDraft(value, now, originalSchedule?.kind === 'once' ? originalSchedule : undefined)
+    const schedule = scheduleFromDraft(value, now, cronRunsOnce || originalSchedule?.kind === 'once' ? originalSchedule : undefined)
     if (schedule.kind === 'once') preview = `仅一次 · ${value.runAt.replace('T', ' ')}`
-    else if (value.frequency === 'customCron') preview = schedule.expression
     else {
-      const parts = scheduleParts(schedule.expression)
-      preview = parts ? `${parts.repeat} ${parts.time}`.trim() : schedule.expression
+      const legacy = value.legacy ? legacyMode : undefined
+      const stillOnce = cronRunsOnce && originalSchedule?.kind === 'cron' &&
+        schedule.expression === originalSchedule.expression && schedule.timeZone === originalSchedule.timeZone
+      const parts = value.frequency === 'customCron' ? null : scheduleParts(schedule.expression, legacy, stillOnce)
+      if (parts) preview = `${parts.repeat} ${parts.time}`.trim()
+      else preview = legacy === 'once' || stillOnce ? `仅一次 · ${schedule.expression}` : schedule.expression
+      if (cronRunsOnce && !stillOnce) preview = `循环 · ${preview}`
     }
   } catch (e) { invalid = (e as Error).message }
   const selectedDate = value.runAt.slice(0, 10)
-  const shownMonth = month || selectedDate.slice(0, 7)
+  const shownMonth = month || selectedDate.slice(0, 7) || dateTimeInZone(new Date(now).toISOString(), value.timeZone).slice(0, 7)
   const monthDate = new Date(`${shownMonth}-01T12:00:00Z`)
+  const canOpenCalendar = Number.isFinite(monthDate.getTime())
   const monthDays = new Date(Date.UTC(monthDate.getUTCFullYear(), monthDate.getUTCMonth() + 1, 0)).getUTCDate()
   const monthOffset = (monthDate.getUTCDay() + 6) % 7
   const moveMonth = (offset: number) => {
@@ -96,7 +130,7 @@ export function ScheduleFields({ value, onChange, disabled = false, originalSche
       <View style={{ padding: 14, gap: 10 }}>
         <Text style={{ fontSize: 15, color: colors.ink2 }}>执行计划</Text>
         <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
-          {(more || advanced ? frequencies : frequencies.slice(0, 4)).map(item => <ScheduleChoice key={item.value} label={item.label} selected={value.frequency === item.value} disabled={disabled} onPress={() => edit({ frequency: item.value })} />)}
+          {(more || advanced ? frequencies : frequencies.slice(0, 4)).map(item => <ScheduleChoice key={item.value} label={item.label} selected={value.frequency === item.value} disabled={disabled} onPress={() => changeFrequency(item.value)} />)}
           {!more && !advanced ? <TextButton title="更多" disabled={disabled} onPress={() => setMore(true)} /> : null}
         </View>
       </View>
@@ -106,10 +140,14 @@ export function ScheduleFields({ value, onChange, disabled = false, originalSche
       {value.frequency === 'once' ? <View style={{ paddingHorizontal: 14, paddingBottom: 12, gap: 8 }}>
         <Text style={{ color: colors.ink2 }}>执行日期和时间</Text>
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-          <ScheduleChoice label={selectedDate} disabled={disabled} onPress={() => { setCalendar(!calendar); setMonth('') }} />
-          <TimeField value={value.runAt.slice(11)} onChangeText={time => edit({ runAt: `${selectedDate}T${time}` })} editable={!disabled} />
+          <ScheduleChoice label={selectedDate || '选择日期'} disabled={disabled} onPress={() => {
+            if (!canOpenCalendar) { setZoneOpen(true); return }
+            setCalendar(!calendar)
+            setMonth('')
+          }} />
+          <TimeField value={value.runAt.slice(11)} onChangeText={time => edit({ runAt: `${selectedDate}T${time}` })} editable={!disabled && !!selectedDate} />
         </View>
-        {calendar ? <View style={{ gap: 6 }}>
+        {calendar && canOpenCalendar ? <View style={{ gap: 6 }}>
           <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}><TextButton title="上个月" disabled={disabled} onPress={() => moveMonth(-1)} /><Text style={{ color: colors.ink }}>{shownMonth}</Text><TextButton title="下个月" disabled={disabled} onPress={() => moveMonth(1)} /></View>
           <View style={{ flexDirection: 'row' }}>{days.map(day => <Text key={day} style={{ width: `${100 / 7}%`, textAlign: 'center', color: colors.ink3 }}>{dayNames[day]}</Text>)}</View>
           <View style={{ flexDirection: 'row', flexWrap: 'wrap' }}>{Array.from({ length: monthOffset + monthDays }, (_, index) => {
@@ -142,13 +180,13 @@ export function ScheduleFields({ value, onChange, disabled = false, originalSche
       </View> : null}
       {value.frequency === 'customCron' ? <View style={{ padding: 14, gap: 6 }}><Input accessibilityLabel="自定义 Cron" value={value.customCron} onChangeText={customCron => edit({ customCron })} editable={!disabled} autoCapitalize="none" autoCorrect={false} placeholder="0 9 * * 1-5" style={fieldStyle} /><Text style={{ fontSize: 12, color: colors.ink3 }}>分 时 日 月 星期 · 与桌面端使用相同规则</Text></View> : null}
       <Separator />
-      <View style={{ paddingHorizontal: 14 }}><TextButton title={`时区 · ${value.legacy && value.frequency !== 'once' ? '电脑本地时间' : value.timeZone}`} disabled={disabled} onPress={() => setZoneOpen(!zoneOpen)} /></View>
+      <View style={{ paddingHorizontal: 14 }}><TextButton title={`时区 · ${value.legacy && value.frequency !== 'once' ? '电脑本地时间' : value.timeZone || '请选择时区'}`} disabled={disabled} onPress={() => setZoneOpen(!zoneOpen)} /></View>
       {zoneOpen ? <View style={{ paddingHorizontal: 14, paddingBottom: 12, gap: 8 }}>
-        <Input accessibilityLabel="时区" value={value.timeZone} onChangeText={timeZone => edit({ timeZone, legacy: false })} editable={!disabled} autoCapitalize="none" autoCorrect={false} style={fieldStyle} />
-        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>{[...new Set([Intl.DateTimeFormat().resolvedOptions().timeZone, 'Asia/Shanghai', 'UTC'])].map(zone => <ScheduleChoice key={zone} label={zone} disabled={disabled} onPress={() => edit({ timeZone: zone, legacy: false })} />)}</View>
+        <Input accessibilityLabel="时区" value={value.timeZone} onChangeText={changeZone} editable={!disabled} autoCapitalize="none" autoCorrect={false} style={fieldStyle} />
+        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>{[...new Set([Intl.DateTimeFormat().resolvedOptions().timeZone, 'Asia/Shanghai', 'UTC'])].map(zone => <ScheduleChoice key={zone} label={zone} disabled={disabled} onPress={() => changeZone(zone, true)} />)}</View>
       </View> : null}
     </Group>
     <Text accessibilityLiveRegion="polite" style={{ color: colors.ink2, ...type.meta }}>{preview ? `${preview} · ${value.legacy && value.frequency !== 'once' ? '电脑本地时间' : value.timeZone}` : ''}</Text>
-    <InlineError text={invalid} />
+    <InlineError text={invalid === submitError ? '' : invalid} />
   </View>
 }

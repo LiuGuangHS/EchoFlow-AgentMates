@@ -98,7 +98,17 @@ export function DraftTools({ tool, sessionId, onSelect, onApply, onClose }: {
           <Text selectable style={{ color: colors.ink, lineHeight: 22 }}>{suggestion}</Text>
           <Button title="替换输入框中的草稿" onPress={() => onApply(suggestion)} />
         </View>
-      ) : <Spinner />}
+      ) : (
+        <View
+          accessible
+          accessibilityRole="progressbar"
+          accessibilityLabel={sessions ? '正在读取会话' : '正在优化草稿'}
+          accessibilityState={{ busy: true }}
+          aria-busy
+        >
+          <Spinner />
+        </View>
+      )}
     </Sheet>
   )
 }

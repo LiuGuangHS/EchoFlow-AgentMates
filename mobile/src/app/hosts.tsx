@@ -1,4 +1,4 @@
-import { Fragment, useMemo, useState } from 'react'
+import { Fragment, useMemo, useRef, useState } from 'react'
 import { Alert, Animated, PanResponder, Pressable, RefreshControl, ScrollView, View } from 'react-native'
 import { Redirect, router } from 'expo-router'
 import { Text } from '../ui/Text'
@@ -34,12 +34,14 @@ const actionWidth = 84
 function HostRow({
   host,
   current,
+  disabled,
   refresh,
   onSelect,
   onRemove,
 }: {
   host: Host
   current: boolean
+  disabled: boolean
   refresh: number
   onSelect(): void
   onRemove(): void
@@ -54,6 +56,7 @@ function HostRow({
     () =>
       PanResponder.create({
         onMoveShouldSetPanResponder: (_, gesture) =>
+          !disabled &&
           Math.abs(gesture.dx) > 12 &&
           Math.abs(gesture.dx) > Math.abs(gesture.dy) * 1.5,
         onPanResponderMove: (_, gesture) =>
@@ -74,7 +77,7 @@ function HostRow({
             useNativeDriver: true,
           }).start(),
       }),
-    [offset, opened]
+    [offset, opened, disabled]
   )
   const detail = hostCheckLine(host, check, now)
   const badge = hostCheckBadge(check)
@@ -87,6 +90,8 @@ function HostRow({
       <Pressable
         accessibilityRole="button"
         accessibilityLabel={`移除 ${target}`}
+        accessibilityState={{ disabled }}
+        disabled={disabled}
         onPress={onRemove}
         style={{
           position: 'absolute',
@@ -110,8 +115,10 @@ function HostRow({
           accessibilityRole="button"
           accessibilityLabel={`${target}，${detail}${badge ? `，${badge.text}` : ''}${current ? '，当前电脑' : ''}`}
           accessibilityActions={[{ name: 'delete', label: `移除连接 ${target}` }]}
+          accessibilityState={{ disabled }}
+          disabled={disabled}
           onAccessibilityAction={(event) => {
-            if (event.nativeEvent.actionName === 'delete') onRemove()
+            if (!disabled && event.nativeEvent.actionName === 'delete') onRemove()
           }}
           onLongPress={onRemove}
           onPress={() => {
@@ -176,31 +183,38 @@ function Hosts() {
   const [error, setError] = useState('')
   const [refresh, setRefresh] = useState(0)
   const [busy, setBusy] = useState(false)
+  const pending = useRef(false)
+  const disabled = busy || !!phoneBusy
+
+  // 列表和本机入口共用一个同步互斥，挡住同一帧里的第二次点击。
+  async function runAction(action: () => Promise<void>, target?: Host) {
+    if (pending.current || disabled) return
+    pending.current = true
+    setBusy(true)
+    setError('')
+    try {
+      await action()
+    } catch (e) {
+      setError(target ? `${target.name}，${connectionAddress(target)}：${errorText(e)}` : errorText(e))
+    } finally {
+      pending.current = false
+      setBusy(false)
+    }
+  }
+
   function removeHost(host: Host) {
-    const text = removeConfirmText(host.name)
-    Alert.alert(text.title, `${connectionAddress(host)}\n\n${text.message}`, [
+    if (pending.current || disabled) return
+    const text = removeConfirmText(host)
+    Alert.alert(text.title, text.message, [
       { text: '取消', style: 'cancel' },
       {
         text: '移除连接',
         style: 'destructive',
         onPress: () => {
-          void remove(host.id).catch((e) => setError(errorText(e)))
+          void runAction(() => remove(host.id), host)
         },
       },
     ])
-  }
-  async function selectHost(host: Host) {
-    if (busy || phoneBusy) return
-    setBusy(true)
-    setError('')
-    try {
-      await select(host.id)
-      goHome()
-    } catch (e) {
-      setError(errorText(e))
-    } finally {
-      setBusy(false)
-    }
   }
   return (
     <ScreenView>
@@ -222,11 +236,11 @@ function Hosts() {
               title="此手机"
               subtitle={phoneBusy ? '正在启动…' : phoneError ? '重新连接本机' : '使用手机上的项目与模型'}
               trailing={registry.selectedId === phoneId && !phoneError ? <Icon name="check" size={18} color={colors.ink} /> : undefined}
-              onPress={async () => {
-                if (busy || phoneBusy) return
+              disabled={disabled}
+              onPress={() => runAction(async () => {
                 const current = registry.selectedId === phoneId && !phoneError
                 if (current || await startPhone()) goHome()
-              }}
+              })}
             />
           </Group>
         ) : null}
@@ -239,10 +253,12 @@ function Hosts() {
                   <HostRow
                     host={host}
                     current={registry.selectedId === host.id}
+                    disabled={disabled}
                     refresh={refresh}
-                    onSelect={() => {
-                      void selectHost(host)
-                    }}
+                    onSelect={() => runAction(async () => {
+                      await select(host.id)
+                      goHome()
+                    })}
                     onRemove={() => removeHost(host)}
                   />
                 </Fragment>
@@ -264,6 +280,7 @@ function Hosts() {
             leading={<Icon name="plus" size={20} color={colors.ink} strokeWidth={2} />}
             title="添加电脑"
             minHeight={52}
+            disabled={disabled}
             onPress={() => router.push('/connect')}
           />
         </Group>

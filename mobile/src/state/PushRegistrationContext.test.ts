@@ -1,12 +1,9 @@
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
 import { test as bunTest } from 'bun:test'
 
 const test = bunTest.serial
 
 function runCase(body: string) {
-  const directory = mkdtempSync(join(import.meta.dir, '../../.tmp-mobile-push-recovery-'))
   const script = `
     import { mock } from 'bun:test'
     import assert from 'node:assert/strict'
@@ -59,7 +56,7 @@ function runCase(body: string) {
     let tokenImpl = async () => 'fixture-token'
     const tokenProviders = [], duty = []
     const { BackgroundDuty } = await import(${JSON.stringify(import.meta.resolve('./backgroundDuty'))})
-    let dutyFailures = 0
+    let dutyFailures = 0, startRefused = false, removeRefused = false, removing = false
     const backgroundDuty = new BackgroundDuty({
       setHost(json) {
         const host = JSON.parse(json)
@@ -68,8 +65,12 @@ function runCase(body: string) {
           dutyFailures--
           throw Error('duty store unavailable')
         }
+        if (startRefused) return false
       },
-      removeHost(id) { duty.push([id, undefined]) },
+      removeHost(id) {
+        duty.push([id, undefined])
+        if (removeRefused) throw Error('duty removal unavailable')
+      },
       setAppActive() {}, retainHosts() {},
     })
     let registerImpl = async () => ({ registered: true, status: 'registered', id: 'fixture-registration' })
@@ -89,6 +90,7 @@ function runCase(body: string) {
       useApp: () => ({ registry: { hosts: [{ id: 'fixture-host' }] } }),
       useConnection: () => ({ client: connected ? client : null, error: connectionError, credential: 'fixture-credential' }),
       pushRegistrations: {
+        isBlocked: () => removing,
         register: async (_client, input, signal) => { registerCalls++; inputs.push(input); return registerImpl(signal) },
         clearRegistrations: async () => { revoked++; return revokeImpl() },
       },
@@ -123,17 +125,11 @@ function runCase(body: string) {
     ${body}
     unmount()
   `
-  try {
-    const path = join(directory, 'recovery.ts')
-    writeFileSync(path, script)
-    execFileSync(process.execPath, ['--no-env-file', path], {
-      cwd: join(import.meta.dir, '../..'),
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'inherit'],
-    })
-  } finally {
-    rmSync(directory, { recursive: true, force: true })
-  }
+  execFileSync(process.execPath, ['--no-env-file', '--no-install', '-'], {
+    cwd: new URL('../', import.meta.url),
+    input: script,
+    stdio: ['pipe', 'ignore', 'inherit'],
+  })
 }
 
 test('a transient foreground GET failure retries without reopening the app and recovers', () => {
@@ -448,6 +444,88 @@ test('Android duty failure retries only the local binding after an accepted regi
     assert.deepEqual(duty, [duty[0], duty[0], duty[0]])
     assert.equal(registerCalls, 1)
     assert.equal(revoked, 0)
+    assert.equal(timers.size, 0)
+  `)
+})
+
+test('Android retries a refused duty start without repeating an accepted PUT', () => {
+  runCase(`
+    hostImpl = async () => ({ platforms: { android: false }, providers: { desktop: true } })
+    startRefused = true
+    await render()
+    assert.deepEqual(status(), { status: 'error', provider: 'desktop', issue: 'deviceUnavailable' })
+    assert.equal(timers.size, 1)
+    startRefused = false
+    await advance(2000)
+    assert.deepEqual(status(), { status: 'registered', provider: 'desktop' })
+    assert.equal(hostCalls, 1)
+    assert.equal(tokenCalls, 1)
+    assert.equal(registerCalls, 1)
+    assert.deepEqual(duty, [duty[0], duty[0]])
+    assert.equal(timers.size, 0)
+  `)
+})
+
+test('a pending local duty retry cannot reinstall a computer during offline removal', () => {
+  runCase(`
+    hostImpl = async () => ({ platforms: { android: false }, providers: { desktop: true } })
+    dutyFailures = 1
+    await render()
+    assert.equal(status().status, 'error')
+    removing = true
+    await advance(2000)
+    assert.equal(duty.length, 1)
+    assert.equal(registerCalls, 1)
+    assert.notEqual(status().status, 'registered')
+    assert.equal(timers.size, 0)
+  `)
+})
+
+test('disabling reminders retries a failed local stop without registering again', () => {
+  runCase(`
+    hostImpl = async () => ({ platforms: { android: false }, providers: { desktop: true } })
+    preferences.notifications = { decisions: false, completed: false, errors: false }
+    removeRefused = true
+    await render()
+    assert.equal(status().status, 'error')
+    assert.equal(status().issue, 'storage')
+    removeRefused = false
+    await advance(2000)
+    assert.deepEqual(status(), { status: 'registered', provider: 'desktop' })
+    assert.deepEqual(duty, [['fixture-host', undefined], ['fixture-host', undefined]])
+    assert.equal(registerCalls, 1)
+    assert.equal(timers.size, 0)
+  `)
+})
+
+test('a fresh direct token supersedes a failed duty cleanup after channel change', () => {
+  runCase(`
+    removeRefused = true
+    await render()
+    assert.equal(status().issue, 'storage')
+    removeRefused = false
+    tokenListener({ data: 'rotated' })
+    await flush()
+    assert.deepEqual(inputs.map(input => input.token), ['fixture-token', 'rotated'])
+    assert.deepEqual(status(), { status: 'registered', provider: 'direct' })
+    assert.equal(timers.size, 0)
+  `)
+})
+
+test('permission revocation retries a failed duty stop without repeating remote cleanup', () => {
+  runCase(`
+    permission = false
+    removeRefused = true
+    await render()
+    assert.equal(status().status, 'permissionRequired')
+    assert.equal(status().issue, 'storage')
+    assert.equal(revoked, 1)
+    removeRefused = false
+    await advance(2000)
+    assert.deepEqual(status(), { status: 'permissionRequired' })
+    assert.equal(revoked, 1)
+    assert.equal(hostCalls, 0)
+    assert.equal(duty.length, 2)
     assert.equal(timers.size, 0)
   `)
 })

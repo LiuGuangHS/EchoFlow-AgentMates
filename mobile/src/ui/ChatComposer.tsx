@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ComponentRef, type ReactNode } from 'react'
-import { Image, Keyboard, Platform, Pressable, ScrollView, TextInput, View } from 'react-native'
+import { Image, Keyboard, Platform, Pressable, ScrollView, TextInput, View, type GestureResponderEvent } from 'react-native'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { LinearGradient } from 'expo-linear-gradient'
 import { Text } from './Text'
@@ -116,35 +116,33 @@ function Pill({
   )
 }
 
-function AttachmentChip({ attachment, onRemove, onPreview }: { attachment: ComposerAttachment; onRemove(): void; onPreview(): void }) {
+type ComposerButton = ComponentRef<typeof Pressable>
+
+function AttachmentChip({ attachment, actionRef, onRemove, onPreview }: {
+  attachment: ComposerAttachment
+  actionRef(button: ComposerButton | null): void
+  onRemove(event: GestureResponderEvent): void
+  onPreview(): void
+}) {
   const colors = useColors()
+  const uri = attachmentImageUri(attachment)
   const remove = (
     <Pressable
+      ref={uri ? undefined : actionRef}
       accessibilityRole="button"
       accessibilityLabel={`移除 ${attachment.name}`}
-      hitSlop={10}
       onPress={onRemove}
-      style={{
-        position: 'absolute',
-        top: -6,
-        right: -6,
-        width: 22,
-        height: 22,
-        borderRadius: 11,
-        backgroundColor: colors.ink,
-        alignItems: 'center',
-        justifyContent: 'center',
-        boxShadow: `0 0 0 2px ${colors.card}`,
-      }}
+      style={{ width: 44, height: 44, alignItems: 'center', justifyContent: 'center' }}
     >
-      <Icon name="x" size={10} color={colors.bg} strokeWidth={3.5} />
+      <View style={{ width: 22, height: 22, borderRadius: 11, backgroundColor: colors.ink, alignItems: 'center', justifyContent: 'center' }}>
+        <Icon name="x" size={10} color={colors.bg} strokeWidth={3.5} />
+      </View>
     </Pressable>
   )
-  const uri = attachmentImageUri(attachment)
   if (uri)
     return (
-      <View style={{ width: 52, height: 52 }}>
-        <Pressable accessibilityRole="button" accessibilityLabel={`预览 ${attachment.name}`} onPress={onPreview}>
+      <View style={{ flexDirection: 'row', alignItems: 'center', borderRadius: 12, backgroundColor: colors.fill }}>
+        <Pressable ref={actionRef} accessibilityRole="button" accessibilityLabel={`预览 ${attachment.name}`} onPress={onPreview}>
           <Image
             source={{ uri }}
             style={{ width: 52, height: 52, borderRadius: 12, backgroundColor: colors.fill }}
@@ -163,7 +161,7 @@ function AttachmentChip({ attachment, onRemove, onPreview }: { attachment: Compo
         flexDirection: 'row',
         alignItems: 'center',
         gap: 8,
-        paddingHorizontal: 12,
+        paddingLeft: 12,
       }}
     >
       <Icon name={attachment.type === 'image' ? 'image' : 'file'} size={20} color={colors.ink2} />
@@ -389,6 +387,8 @@ export function ChatComposer({
   const inset = useBottomInset()
   const keyboard = useKeyboardVisible()
   const input = useRef<ComponentRef<typeof TextInput>>(null)
+  const microphone = useRef<ComposerButton>(null)
+  const attachmentActions = useRef(new Map<string, ComposerButton>())
   const [bringOpen, setBringOpen] = useState(false)
   const [tool, setTool] = useState<DraftTool>()
   const [undo, setUndo] = useState<{ tool: DraftTool; result: string }>()
@@ -437,6 +437,37 @@ export function ChatComposer({
   const providerId = runtime?.providerId
   const hasRuntime = !!runtime
   const scope = JSON.stringify([sessionId, workDir, providerId, runtime?.modelId, hasRuntime, lean, runtimeCommands !== undefined])
+  const pendingFocus = useRef<{
+    trigger: HTMLElement
+    target: HTMLElement
+    client: ApiClient | null
+    scope: string
+    draft: string
+    attachments: ComposerAttachment[]
+  } | null>(null)
+  function rememberFocus(
+    event: GestureResponderEvent,
+    target: ComposerButton | ComponentRef<typeof TextInput> | null | undefined,
+    remaining = attachments,
+  ) {
+    if (Platform.OS !== 'web' || typeof document === 'undefined' || !(target instanceof HTMLElement)) return
+    const trigger = event.currentTarget instanceof HTMLElement ? event.currentTarget : event.target
+    if (!(trigger instanceof HTMLElement) || document.activeElement !== trigger || disabled || voice.live) return
+    // 键盘或辅助操作产生的 click 才回到输入框，触屏移除末项时不弹键盘。
+    if (target === input.current && !('detail' in event && event.detail === 0)) return
+    pendingFocus.current = { trigger, target, client, scope, draft, attachments: remaining }
+  }
+  useEffect(() => {
+    // 两个页面都会保留收到的附件数组。只在本稿接受移除、原按钮卸载且焦点空出后交接。
+    const request = pendingFocus.current
+    pendingFocus.current = null
+    if (!request || request.client !== client || request.scope !== scope || request.draft !== draft ||
+        request.attachments !== attachments || disabled || voice.live) return
+    const { trigger, target } = request
+    if (trigger.isConnected || !target.isConnected || document.hidden || document.activeElement !== document.body) return
+    if (target.closest('[hidden], [inert], [aria-hidden="true"], [aria-disabled="true"], [disabled], [readonly]')) return
+    target.focus()
+  }, [client, scope, draft, attachments, disabled, voice.live, voice.issue])
   const catalogScope = JSON.stringify([scope, catalogEpoch])
   const currentTool = tool?.client === client && tool?.scope === scope && tool.draft === draft && !disabled ? tool : undefined
   if (tool?.kind === 'optimize' && !currentTool) setTool(undefined)
@@ -702,7 +733,16 @@ export function ChatComposer({
               <AttachmentChip
                 key={attachment.id}
                 attachment={attachment}
-                onRemove={() => onAttachments(attachments.filter((value) => value.id !== attachment.id))}
+                actionRef={button => {
+                  if (button) attachmentActions.current.set(attachment.id, button)
+                  else attachmentActions.current.delete(attachment.id)
+                }}
+                onRemove={event => {
+                  const remaining = attachments.filter(value => value.id !== attachment.id)
+                  const neighbor = attachments[index + 1] ?? attachments[index - 1]
+                  rememberFocus(event, neighbor ? attachmentActions.current.get(neighbor.id) : input.current, remaining)
+                  onAttachments(remaining)
+                }}
                 onPreview={() => {
                   Keyboard.dismiss()
                   setPreview(attachmentImageSelection(attachments, index))
@@ -780,7 +820,15 @@ export function ChatComposer({
             color: colors.ink,
           }}
         />
-        <VoiceFeedback voice={voice} blocked={disabled} onError={onError} />
+        <VoiceFeedback
+          voice={voice}
+          blocked={disabled}
+          onError={onError}
+          onDismissIssue={event => {
+            rememberFocus(event, microphone.current)
+            voice.dismissIssue()
+          }}
+        />
         {voice.live ? <VoiceRecordingBar voice={voice} canSend={voiceCanSend} /> : <View style={{ flexDirection: 'row', alignItems: 'center', gap: 2 }}>
           <Pressable
             accessibilityRole="button"
@@ -803,6 +851,7 @@ export function ChatComposer({
           </View>
           {!local && (
             <VoiceMicrophone
+              buttonRef={microphone}
               blocked={!client || disabled || !!picking}
               onPress={() => {
                 input.current?.blur()

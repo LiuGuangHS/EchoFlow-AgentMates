@@ -9,6 +9,7 @@ import type { Delivery, RowTone } from './deliveryModel'
 /** 设置首页只显示通知状态，诊断和测试按需展开。 */
 export function DeliveryCard({
   delivery,
+  initiallyExpanded = false,
   busy,
   note,
   error,
@@ -16,6 +17,7 @@ export function DeliveryCard({
   onGuide,
 }: {
   delivery: Delivery
+  initiallyExpanded?: boolean
   busy?: Delivery['actions'][number]['kind'] | null
   note?: string
   error?: string
@@ -23,7 +25,7 @@ export function DeliveryCard({
   onGuide(): void
 }) {
   const colors = useColors()
-  const [expanded, setExpanded] = useState(false)
+  const [expanded, setExpanded] = useState(initiallyExpanded)
   const blocked = delivery.state === 'blocked'
   const tint = blocked ? colors.attn : delivery.state === 'ok' ? colors.ok : colors.ink3
   const soft = blocked ? colors.attnSoft : delivery.state === 'ok' ? colors.okSoft : colors.fill

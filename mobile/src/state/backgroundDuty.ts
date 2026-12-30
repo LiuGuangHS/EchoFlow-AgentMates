@@ -13,7 +13,7 @@ export type DutyHost = {
 /** `modules/agentmates-duty`; absent on iOS, web and builds without the module. */
 export type DutyNative = {
   retireAddress?(hostId: string, origin: string, proof: string, credential: string): void
-  setHost(json: string): void
+  setHost(json: string): boolean | void
   removeHost(hostId: string): void
   retainHosts(json: string): void
   setAppActive(active: boolean): void
@@ -27,7 +27,8 @@ export type DutyNative = {
  */
 export class BackgroundDuty {
   private active = false
-  private readonly deferredRetirements = new Map<string, () => void>()
+  private readonly deferredRetirements = new Map<string, { proof: string; retry(): void }>()
+  private pendingRetention?: string[]
 
   constructor(private native: DutyNative | null) {}
 
@@ -37,18 +38,25 @@ export class BackgroundDuty {
    * registration restores it. Unchanged hosts keep their connection.
    */
   set(hostId: string, host: DutyHost | undefined): boolean {
+    return this.update(hostId, host) === undefined
+  }
+
+  update(hostId: string, host?: DutyHost): 'storage' | 'deviceUnavailable' | undefined {
     try {
       if (host) {
-        if (!this.native) return false
-        this.native.setHost(JSON.stringify(host))
+        // Older bridges return void on success. A refused service start is retryable locally.
+        if (!this.native || this.native.setHost(JSON.stringify(host)) === false) return 'deviceUnavailable'
       } else {
         this.native?.removeHost(hostId)
         this.deferredRetirements.delete(hostId)
       }
-      return true
     } catch {
-      return false
+      return 'storage'
     }
+  }
+
+  retirementPending(hostId: string, proof: string) {
+    return this.deferredRetirements.get(hostId)?.proof === proof
   }
 
   /** A move can commit while backgrounded. Only the native binding check may retire it on return. */
@@ -61,7 +69,7 @@ export class BackgroundDuty {
         // Retry the exact binding on the next foreground transition.
       }
     }
-    this.deferredRetirements.set(hostId, retire)
+    this.deferredRetirements.set(hostId, { proof, retry: retire })
     if (this.active) retire()
   }
 
@@ -69,13 +77,17 @@ export class BackgroundDuty {
   retain(hostIds: string[]) {
     try {
       this.native?.retainHosts(JSON.stringify(hostIds))
-    } catch {}
+      this.pendingRetention = undefined
+    } catch {
+      this.pendingRetention = hostIds
+    }
   }
 
   setAppActive(active: boolean) {
     this.active = active
     if (active) {
-      for (const retire of this.deferredRetirements.values()) retire()
+      if (this.pendingRetention) this.retain(this.pendingRetention)
+      for (const { retry } of this.deferredRetirements.values()) retry()
     }
     try {
       this.native?.setAppActive(active)

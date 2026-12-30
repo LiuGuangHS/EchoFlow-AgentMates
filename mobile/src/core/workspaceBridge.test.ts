@@ -32,7 +32,7 @@ function workspace(host: Host, fetch: FetchAdapter = async () => Response.json({
     pickImages,
     saveExport,
     post(event) { events.push(event) },
-    navigate(page) { actions.push(page) },
+    navigate(page, section) { actions.push(section ? [page, section] : page) },
     openExternal(url) { actions.push(url) },
     openFiles(id) { actions.push(id) },
     openFile(id, path) { actions.push({ id, path }) },
@@ -137,7 +137,7 @@ test('image permission, read errors and the complete UTF-8 response limit are re
 })
 
 test.each([local, lan, paired])('gallery exports check the picked filename against the original raster bytes on $name', async host => {
-  const files: Array<{ name: string; bytes: Uint8Array; mimeType: string }> = []
+  const files: { name: string; bytes: Uint8Array; mimeType: string }[] = []
   const page = workspace(host, undefined, undefined, undefined, async file => {
     files.push(file)
     return true
@@ -682,6 +682,166 @@ test('only the connected workspace can navigate the native device, file and sett
   expect(page.actions).toEqual([true, false, 'hosts', 'settings', 'dashboard', 'phone', sessionId, false])
 })
 
+test('native settings navigation accepts the known destinations only on the settings screen', () => {
+  const page = workspace(local)
+  page.send({ type: 'hello' })
+  page.send({ type: 'ready' })
+  for (const section of ['notifications', 'permissions', 'about', '../connect', 'models', null]) {
+    page.send({ type: 'navigate', page: 'settings', section })
+  }
+  page.send({ type: 'navigate', page: 'dashboard', section: 'permissions' })
+  expect(page.actions).toEqual([true, ['settings', 'notifications'], ['settings', 'permissions'], ['settings', 'about']])
+  page.dispose()
+})
+
+test.each([local, lan, paired])('only trajectory counters, timings and cursors reach the workspace on $name', async host => {
+  const path = '/api/sessions/' + sessionId + '/trajectory'
+  const requests: string[] = []
+  const page = workspace(host, async url => {
+    requests.push(url)
+    if (url.includes('after=')) return Response.json({ message: 'private-path', error: 'private-code' }, { status: 409 })
+    return Response.json({
+      olderCursor: 'offset-1', tailToken: 'offset-2', historyComplete: false,
+      turnBase: 1, omittedOversizedEntries: 0, snapshots: [{ preview: 'private-prompt' }],
+      requestMetrics: [{ requestId: 'round', durationMs: 99, extra: 'private-trace' }],
+      rows: [
+        { id: 's:0', kind: 'system', preview: 'private-system' },
+        { id: 'u:0', kind: 'user', preview: 'private-message', loc: [[1, 20]] },
+        { id: 'a:0', kind: 'assistant', usage: { input: 5, output: 2, extra: 'private-stats' } },
+        { id: 't:0', kind: 'tool', toolName: 'Write', inputSummary: 'private-args', resultPreview: 'private-result' },
+      ],
+    })
+  })
+  try {
+    page.send({ type: 'hello' })
+    let id = 0
+    const request = { type: 'request', method: 'GET', path }
+    for (const suffix of ['', '?cursor=offset-1']) {
+      page.send({ ...request, id: ++id, path: path + suffix })
+      await tick()
+      const result = page.events.at(-1)
+      expect(JSON.stringify(result)).not.toContain('private')
+      expect(result).toMatchObject({ status: 200, body: {
+        olderCursor: 'offset-1', tailToken: 'offset-2', snapshots: [], turnBase: 1,
+        requestMetrics: [{ requestId: 'round', durationMs: 99 }],
+        rows: [
+          { id: 'u:0', preview: '', loc: [[1, 1]] },
+          { id: 'a:0', usage: { input: 5, output: 2 } },
+          { id: 't:0', toolName: 'Write', resultPreview: '…' },
+        ],
+      } })
+    }
+    page.send({ ...request, id: ++id, path: path + '?after=offset-2' })
+    await tick()
+    expect(page.events.at(-1)).toEqual({ type: 'response', id, status: 409 })
+    for (const input of [
+      { image: true }, { body: {} }, { method: 'POST' }, { path: path + '/rows/1' },
+      { path: path + '?cursor=' }, { path: path + '?after=' }, { path: path + '?cursor=%20' },
+      { path: '/api/sessions/bad%20id/trajectory' },
+      { path: path + '?agentId=agent' }, { path: path + '?cursor=a&after=b' }, { path: path + '?after=a&after=b' },
+    ]) {
+      page.send({ ...request, id: ++id, ...input })
+      await tick()
+      expect(page.events.at(-1)).toMatchObject({ id, status: 404 })
+    }
+    expect(requests).toHaveLength(3)
+  } finally {
+    page.dispose()
+  }
+})
+
+test.each([local, lan, paired])('session inspection exposes MCP names and status without connection configuration on $name', async host => {
+  const status = { sessionId, workDir: '/work', permissionMode: 'default', model: 'test-model' }
+  const usage = { totalTokens: 42 }
+  const page = workspace(host, async url => {
+    if (url.includes('contextOnly=1')) return Response.json({ message: 'private-url', error: 'credentials' }, { status: 403 })
+    return Response.json({
+      active: true, usage, status: { ...status, mcpServers: [
+        { name: 'fixture', status: 'connected', config: { headers: 'secret' }, error: 'private-url' },
+        null, { name: 1, status: 'failed' }, { name: 'invalid', status: {} },
+      ] },
+    })
+  })
+  page.send({ type: 'hello' })
+  const path = '/api/sessions/' + sessionId + '/inspection'
+  for (const [i, query] of ['', '?statusOnly=1', '?includeContext=0', '?usageOnly=1', '?includeContext=1&contextOnly=1'].entries()) {
+    page.send({ type: 'request', method: 'GET', path: path + query, id: i + 1 })
+    await tick()
+    const body = { active: true, usage, status: { ...status, mcpServers: [{ name: 'fixture', status: 'connected' }] } }
+    expect(page.events.at(-1)).toEqual(i === 4
+      ? { type: 'response', id: 5, status: 403 }
+      : { type: 'response', id: i + 1, status: 200, body })
+  }
+  page.dispose()
+})
+
+test.each([local, lan, paired])('session inspection forwards only public MCP details from new and older hosts on $name', async host => {
+  const page = workspace(host, async () => Response.json({
+    active: true,
+    status: { sessionId, mcpServers: [
+      { name: 'docs', status: 'connected', scope: 'project', transport: 'http', toolCount: 0,
+        summary: 'private-url', statusDetail: 'private-error' },
+      { name: 'legacy', status: 'Connected', scope: 'user', config: {
+        type: 'stdio', command: 'private-command', args: ['private-arg'], env: { KEY: 'private-key' },
+      }, tools: [{ name: 'private-tool' }] },
+      { name: 'login', status: 'needs-auth', config: {
+        type: 'sse', url: 'private-url', headers: { Authorization: 'private-key' }, oauth: { clientId: 'private-id' },
+      }, serverInfo: { name: 'private-info' } },
+      { name: 'future', status: 'private-detail', scope: 'private-path', transport: 'private-url', toolCount: -1 },
+    ] },
+  }))
+  try {
+    page.send({ type: 'hello' })
+    page.send({ type: 'request', method: 'GET', path: '/api/sessions/' + sessionId + '/inspection?statusOnly=1', id: 1 })
+    await tick()
+    expect(page.events.at(-1)).toEqual({
+      type: 'response', id: 1, status: 200,
+      body: { active: true, status: { sessionId, mcpServers: [
+        { name: 'docs', status: 'connected', scope: 'project', transport: 'http', toolCount: 0 },
+        { name: 'legacy', status: 'connected', scope: 'user', transport: 'stdio', toolCount: 1 },
+        { name: 'login', status: 'needs-auth', transport: 'sse' },
+        { name: 'future', status: 'unknown' },
+      ] } },
+    })
+    expect(page.connections).toHaveLength(0)
+  } finally {
+    page.dispose()
+  }
+})
+
+test.each([local, lan, paired])('only the local device can open installed extension files and save custom Agents on $name', async host => {
+  const calls: string[] = []
+  const page = workspace(host, async (url, init) => {
+    calls.push((init?.method ?? 'GET') + ' ' + url.slice(host.url.length))
+    return Response.json({})
+  })
+  const cwd = '%2Fprivate%2Fproject'
+  const body = { scope: 'project', cwd: '/private/project', name: 'reviewer' }
+  const reads = ['/api/skills?cwd=' + cwd, '/api/skills/detail?source=project&name=test&cwd=' + cwd,
+    '/api/plugins?cwd=' + cwd, '/api/plugins/detail?id=test&cwd=' + cwd]
+  page.send({ type: 'hello' })
+  for (const [i, path] of reads.entries()) page.send({ type: 'request', id: i + 1, method: 'GET', path })
+  page.send({ type: 'request', id: 5, method: 'POST', path: '/api/agents', body })
+  page.send({ type: 'request', id: 6, method: 'PUT', path: '/api/agents/reviewer', body })
+  page.send({ type: 'request', id: 7, method: 'PUT', path: '/api/agents/reviewer?cwd=other', body })
+  page.send({ type: 'request', id: 8, method: 'POST', path: '/api/plugins/reload' })
+  page.send({ type: 'request', id: 9, method: 'POST', path: '/api/agents/reload' })
+  page.send({ type: 'request', id: 10, method: 'POST', path: '/api/agents?', body })
+  page.send({ type: 'request', id: 11, method: 'PUT', path: '/api/agents/not.valid', body })
+  page.send({ type: 'request', id: 12, method: 'POST', path: '/api/agents', image: true, body })
+  page.send({ type: 'request', id: 13, method: 'GET', path: reads[0], image: true })
+  page.send({ type: 'request', id: 14, method: 'DELETE', path: '/api/agents/reviewer' })
+  page.send({ type: 'request', id: 15, method: 'GET', path: reads[2], body: {} })
+  page.send({ type: 'request', id: 16, method: 'POST', path: '/api/agents', body: { name: 'no-scope', cwd: '/private/project' } })
+  page.send({ type: 'request', id: 17, method: 'PUT', path: '/api/agents/reviewer', body: { ...body, cwd: '' } })
+  page.send({ type: 'request', id: 18, method: 'PUT', path: '/api/agents/reviewer', body: { ...body, scope: 'system' } })
+  await tick()
+  expect(calls).toEqual(host === local
+    ? [...reads.map(path => 'GET ' + path), 'POST /api/agents', 'PUT /api/agents/reviewer']
+    : [])
+  page.dispose()
+})
+
 test('phone memory stays on this device while usage belongs to the selected host', async () => {
   for (const host of [local, lan, paired]) {
     const calls: string[] = []
@@ -815,6 +975,68 @@ test('team recovery forwards the original request once to the phone or LAN host 
       page.dispose()
     }
   }
+})
+
+test.each([local, lan, paired])('only the phone can save a workflow by completed run identity ($name)', async host => {
+  const path = '/api/workflows/save'
+  const body = { sessionId, runId: 'wf_d72215ac-24b', taskId: 'task-a', scope: 'project', name: 'review' }
+  const calls: unknown[] = []
+  const page = workspace(host, async (url, request) => {
+    calls.push([url, JSON.parse(String(request.body))])
+    return Response.json({ ok: true, name: 'review', filePath: '/private/command.js' })
+  })
+  page.send({ type: 'hello' })
+  let id = 0
+  for (const value of [body, { ...body, cwd: '/other' }, { ...body, script: 'return 1' },
+    { ...body, sessionId: 'other' }, { ...body, taskId: '' }, { ...body, name: '../outside' }, { ...body, scope: 'team' }]) {
+    page.send({ type: 'request', id: ++id, method: 'POST', path, body: value })
+  }
+  page.send({ type: 'request', id: ++id, method: 'POST', path: path + '?extra=1', body })
+  page.send({ type: 'request', id: ++id, method: 'POST', path, image: true, body })
+  page.send({ type: 'request', id: ++id, method: 'PUT', path, body })
+  await tick()
+  expect(calls).toEqual(host === local ? [[host.url + path, body]] : [])
+  if (host === local) {
+    expect(page.events).toContainEqual({ type: 'response', id: 1, status: 200, body: { ok: true, name: 'review' } })
+  }
+  page.dispose()
+})
+
+test.each([local, lan, paired])('only an authenticated LAN computer can read a workflow run and save its command ($name)', async host => {
+  const calls: string[] = []
+  const runId = 'wf_d72215ac-24b'
+  const detail = '/api/workflows/runs/' + sessionId + '/' + runId
+  const save = '/api/workflows/save'
+  const body = { name: 'my-review', cwd: '/projects/a', scope: 'project', script: 'return "done"' }
+  const page = workspace(host, async (url, request) => {
+    calls.push(url)
+    if (url.endsWith(detail)) return Response.json({ sessionId, runId, status: 'completed', script: body.script, workflowName: 'review',
+      scriptPath: '/private/script.js', agents: [{ result: 'private' }] })
+    expect(JSON.parse(String(request.body))).toMatchObject({ name: body.name, script: body.script })
+    return Response.json({ ok: true, name: body.name, filePath: '/private/saved.js' })
+  })
+  page.send({ type: 'hello' })
+  let id = 0
+  for (const path of [detail, detail + '?x=1', detail + '/extra', detail.replace(sessionId, 'other'),
+    detail.replace(runId, 'file'), '/api/workflows/runs', save])
+    page.send({ type: 'request', id: ++id, method: 'GET', path })
+  for (const input of [body, { ...body, cwd: 'C:\\Dev\\a', scope: 'user' }, { ...body, scope: 'all' },
+    { ...body, script: '' }, { ...body, name: '../escape' }, { ...body, cwd: 'relative' }, { ...body, extra: true }])
+    page.send({ type: 'request', id: ++id, method: 'POST', path: save, body: input })
+  for (const path of [save + '?extra=1', detail, '/api/workflows/validate'])
+    page.send({ type: 'request', id: ++id, method: 'POST', path, body })
+  page.send({ type: 'request', id: ++id, method: 'GET', path: detail, body: {} })
+  page.send({ type: 'request', id: ++id, method: 'GET', path: detail, image: true })
+  await tick()
+  expect(calls).toEqual(host !== lan ? [] : [host.url + detail, host.url + save, host.url + save])
+  if (host === lan) {
+    expect(page.events).toContainEqual({ type: 'response', id: 1, status: 200, body: {
+      sessionId, runId, status: 'completed', workflowName: 'review', script: body.script,
+    } })
+    expect(page.events).toContainEqual({ type: 'response', id: 8, status: 200, body: { ok: true, name: body.name } })
+    expect(JSON.stringify(page.events)).not.toContain('private/')
+  }
+  page.dispose()
 })
 
 test('restores public workflow history through the paired session without a global history request', async () => {
@@ -1070,19 +1292,131 @@ test('git metadata is read-only on paired computers and unavailable on the phone
   }
 })
 
-test('only a paired computer can conditionally discard a valid placeholder', async () => {
+test.each([local, lan, paired])('paired Git status reads stay scoped to the chosen computer ($name)', async host => {
   const calls: string[] = []
-  const page = workspace(paired, async url => {
+  const page = workspace(host, async (url, request) => {
+    calls.push(request.method + ' ' + url)
+    return Response.json({})
+  })
+  page.send({ type: 'hello' })
+  const git = '/api/sessions/' + sessionId + '/workspace/git'
+  const checks = git + '?pr=' + 'a'.repeat(64)
+  const branch = '/api/sessions/repository-branch'
+  let id = 0
+  for (const path of [git, checks, checks + '&pr=other', git + '?pr=bad', git + '?cwd=/', git + '/extra',
+    git.replace(sessionId, 'other'), git.replace('workspace/git', 'git-info?pr=bad'), branch]) {
+    page.send({ type: 'request', id: ++id, method: 'GET', path })
+  }
+  for (const path of [branch, git, git + '/branch']) {
+    page.send({ type: 'request', id: ++id, method: 'POST', path, body: {} })
+  }
+  page.send({ type: 'request', id: ++id, method: 'GET', path: git, image: true })
+  page.send({ type: 'request', id: ++id, method: 'GET', path: git, body: {} })
+  await tick()
+  expect(calls).toEqual(host === local ? [] : ['GET ' + host.url + git, 'GET ' + host.url + checks])
+  page.dispose()
+})
+
+test.each([local, lan, paired, { ...paired, page: true as const }])('only a paired computer accepts an explicit repository branch on $name', async host => {
+  const calls: Parameters<FetchAdapter>[] = []
+  const page = workspace(host, async (...args) => {
+    calls.push(args)
+    return Response.json({ branch: 'fix/phone', baseRef: 'main' }, { status: 201 })
+  })
+  try {
+    page.send({ type: 'hello' })
+    const path = '/api/sessions/repository-branch'
+    const request = { type: 'request', method: 'POST', path }
+    const branch = { workDir: '/project', name: 'fix/phone' }
+    const bodies = [{ ...branch, from: 'main' }, { ...branch, from: null }, branch]
+    let id = 0
+    for (const body of bodies) {
+      const message = { ...request, id: ++id, body }
+      page.send(message)
+      page.send(message)
+    }
+    for (const change of [
+      { path: path + '?host=another' }, { path: path + '/extra' }, { path: path + '?' },
+      { method: 'GET' }, { method: 'DELETE' }, { method: 'PUT' }, { image: true },
+      { body: undefined }, { body: { name: branch.name } }, { body: { ...branch, workDir: ' ' } },
+      { body: { ...branch, name: '' } }, { body: { ...branch, from: 1 } },
+      { body: { ...branch, requestId: 'recover' } }, { body: { ...branch, host: 'another' } },
+    ]) page.send({ ...request, body: branch, id: ++id, ...change })
+    await tick()
+    const permitted = host.id !== phoneId && !host.page
+    expect(calls).toHaveLength(permitted ? bodies.length : 0)
+    if (permitted) {
+      for (const [index, body] of bodies.entries()) {
+        expect(calls[index]).toMatchObject([host.url + path, {
+          method: 'POST', headers: { Authorization: 'Bearer ' + credential }, body: JSON.stringify(body),
+        }])
+      }
+    }
+    expect(page.events.filter(event => event.type === 'response' && event.status === 404)).toHaveLength(id - calls.length)
+  } finally {
+    page.dispose()
+  }
+})
+
+test.each([local, lan, paired])('Git review accepts paired read-only sources and literal workspace paths on $name', async host => {
+  const path = '/api/sessions/' + sessionId + '/review'
+  const allowed = [
+    '?source=uncommitted', '?source=unstaged', '/revision?source=staged',
+    '?source=branch&baseRef=origin%2Ffeature%2F%E4%BB%BB%E5%8A%A1',
+    '/diff?source=commit&commit=153ca83&path=new%2Fa.txt&oldPath=old%2Ffile.txt',
+    '/diff?source=unstaged&path=a+b.txt',
+  ]
+  const denied = [
+    '', '?source=turn', '?source=commit', '?source=commit&commit=--all', '?source=staged&source=branch',
+    '?source=staged&path=test', '?source=staged&extra=1', '?source=branch&baseRef=-q',
+    '?source=branch&baseRef=origin%2F..%2Fmain', '?source=branch&baseRef=', '?source=branch&baseRef=one&baseRef=two',
+    '/stage?source=unstaged', '/diff?source=unstaged', '/diff?source=unstaged&path=..%2Fx',
+    '/diff?source=unstaged&path=test&oldPath=%2Ffile', '/diff?source=unstaged&path=A&path=B',
+    '/diff?source=unstaged&path=test&oldPath=', '/revision?source=unstaged&path=file',
+  ]
+  const calls: string[] = []
+  const page = workspace(host, async url => {
     calls.push(url)
+    return Response.json({ state: 'ready' })
+  })
+  page.send({ type: 'hello' })
+  let id = 0
+  for (const suffix of [...allowed, ...denied]) {
+    page.send({ type: 'request', id: ++id, method: 'GET', path: path + suffix })
+  }
+  for (const method of ['POST', 'PATCH', 'DELETE', 'PUT']) {
+    page.send({ type: 'request', id: ++id, method, path: path + allowed[0] })
+  }
+  page.send({ type: 'request', id: ++id, method: 'GET', path: path + allowed[0], image: true })
+  page.send({ type: 'request', id: ++id, method: 'GET', path: path + allowed[0], body: {} })
+  page.send({ type: 'request', id: ++id, method: 'GET', path: path.replace(sessionId, 'other') + allowed[0] })
+  await tick()
+  expect(calls).toEqual(host === local ? [] : allowed.map(suffix => host.url + path + suffix))
+  page.dispose()
+})
+
+test.each([local, lan, paired, { ...paired, page: true as const }])('only the selected device can conditionally discard an unused session on $name', async host => {
+  const calls: string[] = []
+  const page = workspace(host, async (url, init) => {
+    calls.push(init.method + ' ' + url)
     return Response.json({ ok: true })
   })
   page.send({ type: 'hello' })
   const path = '/api/sessions/' + sessionId + '/discard-placeholder'
-  for (const [index, target] of [path, path + '/extra', path.replace(sessionId, 'live-status')].entries()) {
-    page.send({ type: 'request', id: index + 1, method: 'POST', path: target })
+  const request = { type: 'request', id: 1, method: 'POST', path }
+  page.send(request)
+  page.send(request)
+  let id = 1
+  for (const change of [
+    { path: path + '/extra' }, { path: path.replace(sessionId, 'live-status') }, { path: path + '?force=1' },
+    { path: path + '?' }, { method: 'DELETE' }, { method: 'PATCH' }, { method: 'GET' }, { image: true },
+    { body: {} }, { body: null }, { body: { force: true } },
+  ]) {
+    page.send({ ...request, id: ++id, ...change })
   }
   await tick()
-  expect(calls).toEqual([paired.url + path])
+  expect(calls).toEqual(host.page ? [] : ['POST ' + host.url + path])
+  expect(page.events.filter(event => event.type === 'response' && event.status === 404)).toHaveLength(id - calls.length)
   page.dispose()
 })
 
@@ -1102,12 +1436,13 @@ test('phone writes stay on the allowed routes and API failures keep desktop erro
   page.send({ type: 'request', id: 5, method: 'GET', path: '/api/models/catalog?provider=claude-official' })
   page.send({ type: 'request', id: 6, method: 'DELETE', path, image: true })
   await tick()
-  expect(calls).toEqual(['/branch', '/rewind', '/optimize-draft'].map(suffix => 'POST ' + local.url + path + suffix))
+  expect(calls).toEqual(['/branch', '/rewind', '/optimize-draft', '/discard-placeholder'].map(suffix => 'POST ' + local.url + path + suffix))
   expect(page.events).toContainEqual({ type: 'response', id: 1, status: 409,
     body: { error: 'HISTORY_CHANGED', code: 'HISTORY_CHANGED', message: 'Changed' } })
   expect(page.events).toContainEqual(expect.objectContaining({ type: 'response', id: 2, status: 400 }))
   expect(JSON.stringify(page.events)).not.toContain(credential)
   expect(page.events).toContainEqual(expect.objectContaining({ type: 'response', id: 3, status: 502 }))
+  expect(page.events).toContainEqual(expect.objectContaining({ type: 'response', id: 4, status: 502 }))
   page.dispose()
 })
 

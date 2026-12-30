@@ -1,5 +1,5 @@
 import { router } from 'expo-router'
-import type { PhoneSettingsTab, PhoneWorkspaceTarget } from '../../../src/shared/phoneWorkspace'
+import type { PhoneSettingsControl, PhoneSettingsTab, PhoneWorkspaceTarget } from '../../../src/shared/phoneWorkspace'
 import { peekPendingTask } from '../core/pendingTask'
 import type { Drafts } from '../state/storage'
 import { parkedComposer } from './chat/queue'
@@ -28,7 +28,11 @@ type WorkspaceTargets = {
   open(target: PhoneWorkspaceTarget): void
   imported?(sessionId: string, path: string): void
 }
-type Workspace = { host: string; open(tab: PhoneSettingsTab): void; targets?: WorkspaceTargets }
+type Workspace = {
+  host: string
+  open(tab: PhoneSettingsTab, control?: PhoneSettingsControl): void
+  targets?: WorkspaceTargets
+}
 let workspace: Workspace | undefined
 
 // Native panels cover the live workspace. Reuse that document only while it owns this device.
@@ -103,15 +107,15 @@ export function openNativeNewTask(host: string, dir?: string) {
   router.push({ pathname: '/new', params: { host, ...(dir ? { dir: routePathParam(dir) } : {}) } })
 }
 
-export function openWorkspaceSettings(host: string, tab: PhoneSettingsTab) {
+export function openWorkspaceSettings(host: string, tab: PhoneSettingsTab, control?: PhoneSettingsControl) {
   if (workspace?.host !== host) return false
-  workspace.open(tab)
+  workspace.open(tab, tab === 'general' ? control : undefined)
   goHome()
   return true
 }
 
-export function openDeviceSettings(host?: string, tab?: PhoneSettingsTab) {
-  if (host && openWorkspaceSettings(host, tab ?? 'general')) return
+export function openDeviceSettings(host?: string, tab?: PhoneSettingsTab, control?: PhoneSettingsControl) {
+  if (host && openWorkspaceSettings(host, tab ?? 'general', control)) return
   // Older builds group the model and reasoning defaults on one native screen.
   if (host && tab) router.push({ pathname: '/models', params: { host } })
   else router.push('/settings')

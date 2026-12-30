@@ -66,7 +66,7 @@ function run(body: string) {
     console.log(JSON.stringify({ navigation, selected, removed, added }))
   `
   try {
-    const out = execFileSync(process.execPath, ['-e', script], { stdio: ['ignore', 'pipe', 'pipe'] })
+    const out = execFileSync(process.execPath, ['--no-env-file', '--no-install', '-e', script], { stdio: ['ignore', 'pipe', 'pipe'] })
     return JSON.parse(String(out).trim().split('\n').at(-1) ?? '{}') as {
       navigation: unknown[][]
       selected: string[]
@@ -187,7 +187,7 @@ test('在电脑设置页移除这台电脑后退回原来的首页', () => {
     mock.module(${JSON.stringify(import.meta.resolve('./PermissionSheet'))}, () => ({ PermissionSheet: 'PermissionSheet' }))
     mock.module(${JSON.stringify(import.meta.resolve('./useComputerValues'))}, () => ({ useComputerValues: () => ({ values: { errors: {} }, patch() {} }) }))
     mock.module(${JSON.stringify(import.meta.resolve('./computerModel'))}, () => ({
-      ...stub(['computerStatus', 'connectionAddress', 'connectionMethod', 'defaultsFootnote', 'desktopOnlyText', 'permissionAccess', 'remoteAuthLine'])(),
+      ...stub(['computerStatus', 'connectionEndpoint', 'connectionMethod', 'defaultsFootnote', 'desktopOnlyText', 'permissionAccess', 'remoteAuthLine'])(),
       removeConfirmText: () => ({ title: '移除', message: '' }),
     }))
     const { default: Computer } = require(${JSON.stringify(import.meta.resolve('../../app/computer'))})

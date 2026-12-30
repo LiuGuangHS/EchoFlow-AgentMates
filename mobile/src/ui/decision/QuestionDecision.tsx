@@ -17,6 +17,7 @@ import {
 } from '../approvalData'
 import { CountdownPill, NoteInput, SubmittedRow, webNoOutline } from './parts'
 import { changeQuestionFlow, initialQuestionFlow } from './questionFlow'
+import { useApprovalDraft, type DecisionDraft } from './approvalDraft'
 import { backQuestionStep, primaryQuestionStep, questionPageModel, questionPromptLabel } from './questionPage'
 import { simulatedPhoneChrome } from '../webChrome'
 
@@ -257,6 +258,7 @@ export type QuestionPageProps = {
   /** 收起分步页（作答进度保留，再点入口行接着答）。 */
   onClose(): void
   request: PermissionRequest
+  draft?: DecisionDraft
   input: Record<string, unknown>
   ready: boolean
   sent: boolean
@@ -278,6 +280,7 @@ export function QuestionPage({
   visible,
   onClose,
   request,
+  draft,
   input,
   ready,
   sent,
@@ -290,12 +293,12 @@ export function QuestionPage({
   const colors = useColors()
   const source = approvalSource(request)
   const questions = readQuestions(input)
-  const [flow, setFlow] = useState(initialQuestionFlow)
+  const { flow = initialQuestionFlow(), setFlow, note, setNote } = useApprovalDraft(draft)
   const change = (action: Parameters<typeof changeQuestionFlow>[2]) =>
     setFlow((current) => changeQuestionFlow(current, questions, action))
-  const [customOpen, setCustomOpen] = useState<Record<string, boolean>>({})
+  const [customOpen, setCustomOpen] = useState<Record<string, boolean>>(() =>
+    Object.fromEntries(Object.entries(flow.custom).map(([question, text]) => [question, !!text])))
   const [discussOpen, setDiscussOpen] = useState(false)
-  const [note, setNote] = useState('')
   const model = questionPageModel(flow, questions, { ready, sent })
   const { current } = model
   const locked = !ready || sent

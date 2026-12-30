@@ -1,6 +1,130 @@
 import { test } from 'bun:test'
 import { phoneScreen } from '../test/phoneScreen'
 
+const effortSheet = `
+  stub('./src/ui/compose/glyphs', 'Glyph')
+  stub('./src/ui/compose/EffortSlider', 'EffortSlider')
+  const choice = { source: { auth: 'ready' }, canSetEffort: true, catalogReady: true,
+    models: [{ id: 'model', supportedReasoningEfforts: ['low', 'medium', 'high'] }] }
+  mock.module('./src/ui/RuntimePicker', () => ({ RuntimeSheet: 'RuntimeSheet', useRuntimeChoice: () => choice }))
+  const page = screen(require('./src/ui/compose/RunSheet').RunSheet)
+  const sent = []
+  let closed = 0
+  const runtime = { providerId: 'source', modelId: 'model', effortLevel: 'medium' }
+  const props = { visible: true, lean: false, client: { host: { id: 'paired' } }, runtime,
+    onClose() { closed++ }, onRuntime(value) { sent.push(value) } }
+  const sheet = () => page.render(props).props
+  const slider = () => find(page.render(props), 'EffortSlider').props
+`
+
+test('effort draft commits once across the footer and system close, then resets on reopen', () => {
+  phoneScreen(effortSheet + `
+    slider().onChange('low')
+    slider().onChange('high')
+    assert.equal(slider().value, 'high')
+    assert.deepEqual(sent, [])
+    const staleChange = slider().onChange
+    const open = sheet()
+    open.footer.props.onPress()
+    open.onClose()
+    assert.deepEqual(sent, [{ ...runtime, effortLevel: 'high' }])
+    assert.equal(closed, 1)
+    props.visible = false
+    sheet()
+    props.visible = true
+    sheet()
+    staleChange('high')
+    open.onClose()
+    assert.equal(closed, 1)
+    assert.equal(slider().value, 'medium')
+    slider().onChange('low')
+    sheet().onClose()
+    open.onClose()
+    assert.deepEqual(sent, [{ ...runtime, effortLevel: 'high' }, { ...runtime, effortLevel: 'low' }])
+    assert.equal(closed, 2)
+    page.dispose()
+  `)
+})
+
+test('effort draft is discarded if the runtime becomes disabled before closing', () => {
+  phoneScreen(effortSheet + `
+    slider().onChange('high')
+    props.disabled = { runtime: '运行中' }
+    assert.equal(slider().disabled, true)
+    props.disabled = undefined
+    assert.equal(slider().value, 'medium')
+    sheet().onClose()
+    assert.deepEqual(sent, [])
+    assert.equal(closed, 1)
+    page.dispose()
+  `)
+})
+
+test('an open model picker loses its selection when the runtime locks or the connection changes', () => {
+  phoneScreen(effortSheet + `
+    const picker = () => find(page.render(props), 'RuntimeSheet').props
+    const choose = () => find(page.render(props), 'Pressable').props.onPress()
+    const next = { ...runtime, modelId: 'another' }
+    choose()
+    const blocked = picker()
+    assert.equal(blocked.visible, true)
+    props.disabled = { runtime: '运行中' }
+    assert.equal(picker().visible, false)
+    blocked.onApply(next)
+    props.disabled = undefined
+    assert.equal(picker().visible, false)
+    choose()
+    const original = picker()
+    props.client = { host: { id: 'another' } }
+    assert.equal(picker().visible, false)
+    original.onApply(next)
+    assert.deepEqual(sent, [])
+    choose()
+    picker().onApply(next)
+    assert.deepEqual(sent, [next])
+    page.dispose()
+  `)
+})
+
+test('an earlier slider cannot submit to a new model, connection or unblocked sheet', () => {
+  phoneScreen(effortSheet + `
+    const stale = slider().onChange
+    stale('high')
+    props.client = { host: { id: 'other' } }
+    assert.equal(slider().value, 'medium')
+    stale('high')
+    assert.equal(slider().value, 'medium')
+    slider().onChange('low')
+    props.runtime = { ...runtime, providerId: 'another' }
+    assert.equal(slider().value, 'medium')
+    const old = slider().onChange
+    props.disabled = { runtime: '运行中' }
+    sheet()
+    props.disabled = undefined
+    sheet()
+    old('high')
+    assert.equal(slider().value, 'medium')
+    sheet().onClose()
+    assert.deepEqual(sent, [])
+    assert.equal(closed, 1)
+    page.dispose()
+  `)
+})
+
+test('effort draft cannot be sent by a pending close after the runtime is blocked', () => {
+  phoneScreen(effortSheet + `
+    slider().onChange('high')
+    const pendingClose = sheet().onClose
+    props.disabled = { runtime: '运行中' }
+    sheet()
+    pendingClose()
+    sheet().onClose()
+    assert.deepEqual(sent, [])
+    assert.equal(closed, 1)
+    page.dispose()
+  `)
+})
+
 test('操作电脑只在配对电脑上提供，本机可以打开团队开关', () => {
   phoneScreen(`
     stub('./src/ui/ComputerUseControl', 'ComputerUseRow', 'ComputerUseConsent')
@@ -82,6 +206,52 @@ test('permission prompts expire on dismissal, blocking or unmount and apply once
   `)
 })
 
+test.each(['chat', 'ACP'])('web %s sessions require a live permission decision and ignore late taps', kind => {
+  phoneScreen(`
+    require('react-native').Platform.OS = 'web'
+    stub('./src/ui/compose/glyphs', 'Glyph')
+    stub('./src/ui/compose/EffortSlider', 'EffortSlider')
+    mock.module('./src/ui/RuntimePicker', () => ({ RuntimeSheet: 'RuntimeSheet', useRuntimeChoice: () => ({}) }))
+    const { RunSheet, AntigravitySheet } = require('./src/ui/compose/RunSheet')
+    const acp = ${kind === 'ACP'}
+    const page = screen(acp ? AntigravitySheet : RunSheet)
+    const sent = []
+    const props = {
+      client: { host: { id: 'paired' } }, visible: true, mode: 'default', workDir: '/before',
+      view: { state: 'active', canConfigure: true, configuration: {
+        revision: 'original', permissionMode: 'default', permissionModes: ['default', 'bypassPermissions'],
+      } },
+      onChange: message => sent.push(message.mode), onMode: mode => sent.push(mode), onClose() {},
+    }
+    const render = () => page.render(props)
+    function rows(node) {
+      if (!node?.props) return []
+      return [node, ...[node.props.children].flat(Infinity).flatMap(rows)]
+    }
+    const open = () => rows(render()).find(row => row.props.id === 'bypassPermissions').props.onPress()
+    const confirm = () => find(render(), 'Button', '启用全权限').props.onPress
+    open()
+    assert.equal(render().props.title, '启用全权限？')
+    assert.match(find(render(), 'Callout').props.children, /before/)
+    const stale = confirm()
+    props.workDir = '/after'
+    render()
+    stale()
+    open()
+    const cancelled = confirm()
+    render().props.onClose()
+    cancelled()
+    assert.deepEqual(sent, [])
+    open()
+    const accept = confirm()
+    accept()
+    accept()
+    assert.deepEqual(sent, ['bypassPermissions'])
+    assert.equal(alerts.length, 0)
+    page.dispose()
+  `)
+})
+
 test('paired ACP configuration shows actual names, only negotiates offered options, and expires old confirmations', () => {
   phoneScreen(`
     stub('./src/ui/compose/glyphs', 'Glyph')
@@ -120,6 +290,11 @@ test('paired ACP configuration shows actual names, only negotiates offered optio
     list()
     previous()
     assert.equal(sent.length, 0)
+    button('全权限').props.onPress()
+    const cancelled = alerts.pop()[2]
+    cancelled[0].onPress?.()
+    cancelled[1].onPress()
+    assert.deepEqual(sent, [])
     button('全权限').props.onPress()
     const accept = alerts.pop()[2][1].onPress
     accept()

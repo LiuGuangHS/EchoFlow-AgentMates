@@ -96,12 +96,15 @@ function runCase(body: string, platform: 'ios' | 'android' | 'web' = 'ios', setu
         hostId: hostA.id, url: 'https://new.fixture.invalid', issuedAt: Date.now(),
       })),
     }))
-    mock.module(${JSON.stringify(import.meta.resolve('./pushRegistrations'))}, () => ({ PushRegistrationCoordinator: class {} }))
-    mock.module(${JSON.stringify(import.meta.resolve('./pushProvider'))}, () => ({ PushTokens: class {} }))
+    const revocations = []
     mock.module(${JSON.stringify(import.meta.resolve('./devicePushToken'))}, () => ({ getDevicePushToken() {}, getExpoPushToken() {} }))
     mock.module(${JSON.stringify(import.meta.resolve('./h5'))}, () => ({ isH5: false, h5Location: () => null, reconnectH5() {} }))
     mock.module(${JSON.stringify(import.meta.resolve('./api'))}, () => ({ createApiClient: (host, credential, instanceId) => ({
       host, credential, instanceId, async verify() { assert.equal(instanceId, receipt.instanceId) },
+      async request(path, options) {
+        revocations.push([host.id, path, options.method])
+        throw Error('computer offline')
+      },
       async get() { return { providers: [], activeId: null } },
     }) }))
     const module = await import(${JSON.stringify(import.meta.resolve('./AppContext'))})
@@ -334,6 +337,92 @@ test('a failing retirement cannot fall back to clearing a replacement registrati
     assert.equal(attempts, 1)
     assert.equal(context.value.registry.hosts[0].url, moved.url)
     checkMove()
+  `, 'android', dutySetup)
+})
+
+test('a failed foreground retirement keeps the proof for a cold offline restart', () => {
+  const snapshot = JSON.parse(runCase(`
+    ${mountBridge}
+    duty.retireAddress = () => { throw Error('duty storage locked') }
+    await renderBridge()
+    await renderProvider()
+    assert.deepEqual(context.value.registry.hosts, [moved, hostB])
+    assert.equal(requests.length, 1)
+    assert.deepEqual(acknowledged, [])
+    assert.equal(pending[hostA.id], proof)
+    checkMove()
+    const { writeSync } = await import('node:fs')
+    writeSync(1, JSON.stringify({ registry: expectedMetadata, pending, issuedAt }))
+  `, 'android', dutySetup))
+  runCase(`
+    ${mountBridge}
+    await renderBridge()
+    await renderProvider()
+    assert.deepEqual(requests, [])
+    assert.deepEqual(retired, [hostA.id])
+    assert.deepEqual(acknowledged, [[hostA.id, proof]])
+    assert.deepEqual(pending, {})
+    assert.deepEqual(removed, [])
+  `, 'android', `
+    const snapshot = ${JSON.stringify(snapshot)}
+    Date.now = () => snapshot.issuedAt
+    metadata.set('agentmates.hosts', snapshot.registry)
+    ${dutySetup}
+    assert.deepEqual(pending, snapshot.pending)
+    duty.reconcileAddress = (id, origin, value, credential) => {
+      assert.deepEqual([id, origin, value, credential], [hostA.id, moved.url, proof, 'native_fake-a'])
+      if (pending[id] === value) retired.push(id)
+    }
+  `)
+})
+
+test('a failed offline duty removal preserves pairing and revocation proof until local retry', () => {
+  runCase(`
+    const key = 'agentmates.push.' + hostA.id
+    const raw = JSON.stringify({ version: 1, tokens: ['fixture-token'] })
+    secrets.set(key, raw)
+    const stop = duty.removeHost
+    duty.removeHost = () => { throw Error('duty storage unavailable') }
+    await assert.rejects(context.value.remove(hostA.id), /移除未完成/)
+    assert.equal(secrets.get(key), raw)
+    assert.equal(await context.value.credential(hostA.id), 'native_fake-a')
+    assert.equal(metadata.get('agentmates.hosts'), originalMetadata)
+    assert.deepEqual(writes, [])
+    assert.deepEqual(revocations, [[hostA.id, '/api/sessions/mobile-push', 'DELETE']])
+    duty.removeHost = stop
+    await context.value.remove(hostA.id)
+    await renderProvider()
+    assert.deepEqual(removed, [hostA.id])
+    assert.equal(revocations.length, 2)
+    assert.equal(secrets.has(key), false)
+    assert.equal(await context.value.credential(hostA.id), null)
+    assert.deepEqual(context.value.registry.hosts, [hostB])
+    expectedMetadata = JSON.stringify({ version: 1, hosts: [hostB], selectedId: hostB.id })
+    assert.ok(writes.splice(0).every(([action, key]) => action === 'secret-remove'
+      ? key.endsWith(hostA.id) : action === 'metadata-set' && key === 'agentmates.hosts'))
+  `, 'android', dutySetup)
+})
+
+test('a failed registry write after stopping duty preserves the original offline revocation proof', () => {
+  runCase(`
+    const key = 'agentmates.push.' + hostA.id
+    const original = JSON.stringify({ version: 1, tokens: ['offline-token'], extra: 'preserve' })
+    secrets.set(key, original)
+    beforeWrite = async () => { throw Error('registry unavailable') }
+    await assert.rejects(context.value.remove(hostA.id), /registry unavailable/)
+    assert.deepEqual(removed, [hostA.id])
+    assert.equal(metadata.get('agentmates.hosts'), originalMetadata)
+    assert.equal(await context.value.credential(hostA.id), 'native_fake-a')
+    assert.equal(secrets.get(key), original)
+    assert.equal(module.pushRegistrations.isBlocked(hostA.id), false)
+    beforeWrite = async () => {}
+    await context.value.remove(hostA.id)
+    await renderProvider()
+    assert.equal(revocations.length, 2)
+    assert.equal(secrets.has(key), false)
+    assert.deepEqual(context.value.registry.hosts, [hostB])
+    expectedMetadata = JSON.stringify({ version: 1, hosts: [hostB], selectedId: hostB.id })
+    assert.ok(writes.splice(0).every(([, key]) => key.endsWith(hostA.id) || key === 'agentmates.hosts'))
   `, 'android', dutySetup)
 })
 

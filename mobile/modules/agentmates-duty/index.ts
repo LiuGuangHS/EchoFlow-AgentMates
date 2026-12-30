@@ -15,8 +15,8 @@ type AgentMatesDutyModule = {
   retireAddress?(hostId: string, origin: string, proof: string, credential: string): void
   reconcileAddress?(hostId: string, currentOrigin: string, proof: string, credential: string): void
   addListener?(event: 'onAddressChange', listener: () => void): { remove(): void }
-  /** Adds or updates one `DutyHost` (JSON) and starts the service. */
-  setHost(json: string): void
+  /** Older bridges return void. False means the binding was saved but starting duty failed. */
+  setHost(json: string): boolean | void
   /** The service stops when its last computer is removed. */
   removeHost(hostId: string): void
   /** JSON array of host IDs to keep; every other computer is removed. */

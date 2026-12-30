@@ -9,11 +9,14 @@ test('notification diagnostics open on demand and preserve actions, feedback and
   const script = `
     import { mock } from 'bun:test'
     import assert from 'node:assert/strict'
-    let expanded = false
+    let expanded
     const React = await import(${JSON.stringify(import.meta.resolve('react'))})
     mock.module(${JSON.stringify(import.meta.resolve('react'))}, () => ({
       ...React,
-      useState: () => [expanded, (next) => { expanded = typeof next === 'function' ? next(expanded) : next }],
+      useState(initial) {
+        expanded ??= initial
+        return [expanded, (next) => { expanded = typeof next === 'function' ? next(expanded) : next }]
+      },
     }))
     mock.module(${JSON.stringify(import.meta.resolve('react-native'))}, () => ({
       View: 'View', Pressable: 'Pressable', ActivityIndicator: 'ActivityIndicator',
@@ -73,11 +76,24 @@ test('notification diagnostics open on demand and preserve actions, feedback and
     const permissionButton = nodes().find(node => node.type === 'Button')
     permissionButton.props.onPress()
     assert.deepEqual(actions, ['test', 'settings'])
+
+    // A new notification link expands diagnostics once, without running an action.
+    expanded = undefined
+    props.initiallyExpanded = true
+    tree = nodes()
+    assert.ok(tree.some(node => node.type === 'Button' && node.props.title === '打开系统设置'))
+    header(tree).props.onPress()
+    props.delivery = deliveryStatus(base)
+    assert.equal(header(nodes()).props.accessibilityState.expanded, false)
+    assert.equal(nodes().some(node => node.type === 'Button'), false)
+    header(nodes()).props.onPress()
+    assert.ok(nodes().some(node => node.type === 'Button' && node.props.title === '测试通知'))
+    assert.deepEqual(actions, ['test', 'settings'])
   `
   try {
     const path = join(dir, 'card.ts')
     writeFileSync(path, script)
-    execFileSync(process.execPath, [path], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+    execFileSync(process.execPath, ['--no-env-file', '--no-install', path], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

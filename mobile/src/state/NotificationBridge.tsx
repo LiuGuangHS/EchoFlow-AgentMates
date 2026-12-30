@@ -9,6 +9,7 @@ import { usePushRegistration } from './PushRegistrationContext'
 import { useApp } from './AppContext'
 import { usePreferences } from './PreferencesContext'
 import { useDashboard } from './DashboardContext'
+import { foregroundTransitions } from '../core/appVisibility'
 import { phoneId } from '../core/localRuntime'
 import {
   cancelNotificationApproval,
@@ -20,6 +21,7 @@ import {
   isResultNotification,
   notificationData,
   notificationResponseKey,
+  notificationTarget,
   routeNotificationResponse,
   type NotificationRequestData,
   type NotificationTarget,
@@ -32,6 +34,31 @@ import { CURRENT_PUSH_CATEGORIES, LEGACY_PERSISTED_TAGS } from '../../../src/sha
 
 type DutyResultHandler = (hostId: string, sessionId: string, protocol: string) => boolean
 export let openDutyResult: DutyResultHandler | undefined
+
+type Response = Notifications.NotificationResponse
+
+function clearIfLatest(key: string) {
+  const latest = Notifications.getLastNotificationResponse()
+  if (!latest || notificationResponseKey(latest) !== key) return false
+  Notifications.clearLastNotificationResponse()
+  return true
+}
+
+// Validate the tap independently of registry readiness. Routing still checks the actual host list.
+function tapTarget(response: Response) {
+  const data = notificationData(response.notification.request)
+  if (typeof data?.hostId !== 'string' || !data.hostId) return
+  return notificationTarget(data, response.actionIdentifier, new Set([data.hostId]))
+}
+
+function replacementInstance(previous: Response, current: Response) {
+  const before = tapTarget(previous)
+  const after = tapTarget(current)
+  return !!after?.requestInstanceId && before?.hostId === after.hostId && before.sessionId === after.sessionId &&
+    before.requestId === after.requestId && before.action === after.action &&
+    before.requestInstanceId !== after.requestInstanceId &&
+    previous.notification.request.identifier === current.notification.request.identifier
+}
 
 // Only the mounted Android bridge can take a live URL. An older cleanup must not detach its replacement.
 function bindDutyResult(open: DutyResultHandler) {
@@ -71,6 +98,7 @@ export function NotificationBridge() {
   const push = usePushRegistration(snapshot?.hostId)
   const fallback = useRef(new NotificationFallback())
   const handled = useRef(new Set<string>())
+  const deferredTap = useRef<{ key: string; decision?: Response } | null>(null)
   const selection = useRef<string | null | undefined>(undefined)
   const pendingLocation = useRef<Omit<NotificationTarget, 'action'> | null>(null)
   const recovery = useRef(recoverAddress)
@@ -147,7 +175,6 @@ export function NotificationBridge() {
     const response = Notifications.getLastNotificationResponse()
     if (response) receive(response.notification.request, true)
     const listener = AppState.addEventListener('change', state => {
-      if (state === 'background') cancelNotificationApproval()
       if (state === 'active') {
         if (lifetime.signal.aborted) lifetime = new AbortController()
         presented()
@@ -215,18 +242,45 @@ export function NotificationBridge() {
     ]).catch(() => {})
   }, [])
   useEffect(() => {
-    if (Platform.OS === 'web' || !ready) return
+    if (Platform.OS === 'web') return
     let active = true
     const hostIds = new Set(registry.hosts.map((host) => host.id))
     const waitingForPhone = (hostId: unknown) => restoringPhone && hostId === phoneId && !hostIds.has(phoneId)
+    function discard(key: string) {
+      handled.current.add(key)
+      if (handled.current.size > 256) handled.current.delete(handled.current.values().next().value!)
+    }
+    function expireDecision(response: Response) {
+      // An expired approval can only locate the chat, even if its host becomes available again.
+      routeNotificationResponse(response, {
+        ready: true,
+        hostIds: new Set(),
+        handled: handled.current,
+        open: () => false,
+        keepLocation: target => {
+          if (clearIfLatest(notificationResponseKey(response))) pendingLocation.current = target
+        },
+      })
+    }
+    function cancelDecision(cached?: Response | null) {
+      cancelNotificationApproval()
+      const deferred = deferredTap.current?.decision
+      if (deferred) {
+        deferredTap.current = null
+        expireDecision(deferred)
+      }
+      // The OS may have already replaced the same notification before the JS callback arrives.
+      if (cached && !(deferred && replacementInstance(deferred, cached))) expireDecision(cached)
+    }
     // Navigation can be queued before the destination has mounted its own listeners.
     const pendingHost = pendingNotificationHost()
     const switched = selection.current !== undefined && selection.current !== registry.selectedId
-    if (switched || (pendingHost && !hostIds.has(pendingHost) && !waitingForPhone(pendingHost)))
-      cancelNotificationApproval()
-    selection.current = registry.selectedId
+    if (ready) {
+      if (switched || (pendingHost && !hostIds.has(pendingHost) && !waitingForPhone(pendingHost))) cancelDecision()
+      selection.current = registry.selectedId
+    }
     function open(target: NotificationTarget, preferWorkspace = false) {
-      if (!navigation?.key) return false
+      if (!navigation?.key || (target.action && AppState.currentState === 'background')) return false
       const notificationTap = queueNotificationApproval(target)
       try {
         if (preferWorkspace && target.hostId === resultHostId &&
@@ -251,15 +305,34 @@ export function NotificationBridge() {
       pendingLocation.current = null
       return true
     }
-    function respond(response: Notifications.NotificationResponse | null, live = false) {
+    function respond(response: Response | null, live = false) {
       if (!active || !response) return
       const data = notificationData(response.notification.request)
-      if (waitingForPhone(data?.hostId)) return
       const key = notificationResponseKey(response)
+      const hadPendingTap = pendingNotificationHost() || pendingLocation.current
+      const target = tapTarget(response)
+      if (target && !handled.current.has(key)) {
+        const latest = Notifications.getLastNotificationResponse()
+        const latestKey = latest && notificationResponseKey(latest)
+        // An already observed, unavailable result can remain cached while a new live result opens.
+        const previousView = latestKey === deferredTap.current?.key && !deferredTap.current?.decision &&
+          !target.action && live && isResultNotification(data, response.notification.request.content.categoryIdentifier)
+        if (latestKey && latestKey !== key && !previousView) {
+          discard(key)
+          return
+        }
+        if (deferredTap.current?.key !== key) {
+          if (deferredTap.current) discard(deferredTap.current.key)
+          cancelNotificationApproval()
+          pendingLocation.current = null
+          deferredTap.current = { key, decision: target.action ? response : undefined }
+        }
+      }
+      if (!ready || waitingForPhone(data?.hostId)) return
       const unavailablePhone = data?.hostId === phoneId && !hostIds.has(phoneId)
       if (data?.eventType !== 'host_address') {
         // Only a live body tap may return to the workspace. Explicit buttons stay native.
-        const resultTap = live && !pendingNotificationHost() && !pendingLocation.current &&
+        const resultTap = live && !hadPendingTap &&
           response.actionIdentifier === Notifications.DEFAULT_ACTION_IDENTIFIER && data?.requestInstanceId === undefined &&
           isResultNotification(data, response.notification.request.content.categoryIdentifier)
         routeNotificationResponse(response, {
@@ -277,17 +350,23 @@ export function NotificationBridge() {
         })
         if (!unavailablePhone && !handled.current.has(key)) return
       }
-      // Expo clears the latest response, which may already belong to a newer tap.
-      const latest = Notifications.getLastNotificationResponse()
-      if (latest && notificationResponseKey(latest) === key) Notifications.clearLastNotificationResponse()
+      if (deferredTap.current?.key === key) deferredTap.current = null
+      clearIfLatest(key)
     }
+    const transition = foregroundTransitions(AppState.currentState)
+    const listener = AppState.addEventListener('change', state => {
+      const change = transition(state)
+      if (change === 'left') cancelDecision(Notifications.getLastNotificationResponse())
+      if (change === 'returned' && deferredTap.current?.decision) respond(deferredTap.current.decision)
+    })
     const subscription =
       Notifications.addNotificationResponseReceivedListener(response => respond(response, true))
     respond(Notifications.getLastNotificationResponse())
     const target = pendingLocation.current
-    if (target && hostIds.has(target.hostId) && !Notifications.getLastNotificationResponse()) open(target)
+    if (ready && target && hostIds.has(target.hostId) && !Notifications.getLastNotificationResponse()) open(target)
     return () => {
       active = false
+      listener.remove()
       subscription.remove()
     }
   }, [registry.hosts, registry.selectedId, ready, restoringPhone, navigation?.key, resultHostId])

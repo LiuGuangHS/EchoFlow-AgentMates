@@ -94,7 +94,7 @@ export function ScheduleDetail({ hostId, id, phoneProject }: { hostId: string; i
           `${schedulePath(id)}/runs?limit=20&summaryOnly=true`,
           { signal }
         )
-        return { source, task, runs: newestFirst(runs ?? []), afterSubmission }
+        return { source, task, runs: newestFirst(runs ?? []), afterSubmission, receivedAt: Date.now() }
       },
       [source, local]
     ),
@@ -112,12 +112,13 @@ export function ScheduleDetail({ hostId, id, phoneProject }: { hostId: string; i
     source,
     taskId: task?.id,
     revision: task?.revision,
+    cronRunsOnce: task?.cronRunsOnce,
     legacyTask,
     enabled: task?.enabled,
     scheduleState: task?.scheduleState,
     runId: latest?.id,
     status: latest?.status,
-  }), [source, task?.id, task?.revision, legacyTask, task?.enabled, task?.scheduleState, latest?.id, latest?.status])
+  }), [source, task?.id, task?.revision, task?.cronRunsOnce, legacyTask, task?.enabled, task?.scheduleState, latest?.id, latest?.status])
   const focused = useRef<typeof snapshot | null>(null)
   const [pending, setPending] = useState<{
     action: 'run' | 'delete'
@@ -157,7 +158,8 @@ export function ScheduleDetail({ hostId, id, phoneProject }: { hostId: string; i
     [task, completed]
   )
   const switches = usePendingSwitches(server)
-  const now = useNow(true, latest?.status === 'running' ? 1000 : 30000)
+  const tick = useNow(true, latest?.status === 'running' ? 1000 : 30000)
+  const now = Math.max(tick, data?.receivedAt ?? tick)
   if (resource.loading || (!data && !task && !connectionError && !resource.error))
     return (
       <ScreenView>
@@ -186,7 +188,9 @@ export function ScheduleDetail({ hostId, id, phoneProject }: { hostId: string; i
     )
   const name = task.name || '未命名任务'
   const enabled = switches.value(task.id)
-  const next = enabled ? nextRunAt(task, new Date(now)) : null
+  const current = new Date(now)
+  const next = enabled ? nextRunAt(task, current) : null
+  const timing = enabled ? taskNextRunLabel(task, next, current) : ''
   const toggle = (value: boolean) => {
     if (!client || !switches.canToggle(task.id)) return
     void resource.run(async (signal) => {
@@ -277,13 +281,16 @@ export function ScheduleDetail({ hostId, id, phoneProject }: { hostId: string; i
   const sheetOpen = !!confirm || editing
   const changed = conflict === source ? '任务状态已变化，请核对最新内容后重新确认。' : ''
   const pageError = connectionError || (sheetOpen ? '' : resource.error || changed)
+  const consumesSchedule = taskIsActive(task) && (
+    task.schedule?.kind === 'once' || task.cronRunsOnce === true || (!local && legacyTaskMode(task) === 'once')
+  )
   let runDetail: string = confirmCopy.run.detail
   if (local) {
-    runDetail = task.schedule?.kind === 'once' && taskIsActive(task)
+    runDetail = consumesSchedule
       ? '将在此手机上立即运行一次，原定时间不会再次执行。'
       : '将在此手机上立即运行。可在「最近运行」中查看结果。'
-  } else if (taskIsActive(task) && legacyTaskMode(task) === 'once') {
-    runDetail += '本次启动后，原定时间不会再次执行。'
+  } else if (consumesSchedule) {
+    runDetail += '本次启动后，无论成败，原定时间不会再次执行。'
   }
   return (
     <ScreenView>
@@ -299,9 +306,12 @@ export function ScheduleDetail({ hostId, id, phoneProject }: { hostId: string; i
               size={14}
               extras={[
                 scheduleTarget(task, phoneProject),
-                completed ? '已完成' : enabled ? (next ? `下次${taskNextRunLabel(task, next, new Date(now))}` : '') : '已暂停',
+                completed ? '已完成' : enabled ? (next && timing ? `下次${timing}` : '') : '已暂停',
               ]}
             />
+            {!next && timing && latest?.status !== 'running' ? (
+              <Text style={{ ...type.meta, color: colors.ink2 }}>{timing}</Text>
+            ) : null}
           </View>
           {!completed && (
             <View style={{ marginTop: 2 }}>

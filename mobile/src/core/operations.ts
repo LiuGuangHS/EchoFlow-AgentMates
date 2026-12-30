@@ -274,6 +274,8 @@ export type ScheduledTask = {
   prompt: string
   enabled?: boolean
   recurring?: boolean
+  /** Read-only projection for one-shot Cron rules, including tool summaries. */
+  cronRunsOnce?: true
   permanent?: boolean
   folderPath?: string
   lastFiredAt?: string
@@ -283,6 +285,7 @@ export type ScheduledTask = {
   execution?: TaskExecution
   revision?: number
   nextRunAt?: number
+  readonly deferredReason?: 'session_busy'
   scheduleState?: 'active' | 'paused' | 'completed'
   model?: string
   providerId?: string | null

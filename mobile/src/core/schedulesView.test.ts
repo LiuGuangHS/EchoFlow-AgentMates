@@ -5,6 +5,7 @@ import {
   isClockValid,
   latestByTask,
   latestRunLine,
+  legacyConversionSummary,
   newestFirst,
   nextDayLabel,
   nextRunAt,
@@ -72,6 +73,67 @@ test('旧计划摘要原样显示含星期 7 的表达式，结构化和独立�
     expect(taskScheduleParts({ cron })).toEqual(scheduleParts(cron))
   }
   expect(scheduleParts('0 9 * * 0,7')).toEqual({ repeat: '每周日', time: '09:00' })
+})
+
+test('一次性 Cron 的显式投影区分指定时区和主机时钟，缺省次数不替代标记', () => {
+  const schedule = { kind: 'cron' as const, expression: '00 09 * * 0,7', timeZone: 'Asia/Kathmandu' }
+  const summary = { id: 'one', cron: '0 1 * * *', promptPreview: '检查', revision: 4 }
+  const marked = { ...summary, cronRunsOnce: true as const }
+  const full = { ...summary, prompt: '检查', createdAt: 1, schedule }
+  for (const task of [{ ...marked, schedule }, { ...full, ...marked }, { ...full, ...marked, recurring: false }]) {
+    expect(taskScheduleParts(task)).toEqual({ repeat: '仅一次 · 周日', time: '09:00' })
+  }
+  const expression = '00 09 */2 */3 0,5-7/2'
+  expect(taskScheduleParts({ ...marked, schedule: { ...schedule, expression } })).toEqual({ repeat: '仅一次', time: expression })
+  expect(taskScheduleParts({ ...marked, cron: '0 9 * * 7' })).toEqual({ repeat: '仅一次', time: '0 9 * * 7' })
+  expect(taskScheduleParts(summary)).toEqual(scheduleParts(summary.cron))
+  for (const task of [full, { ...full, recurring: false }, { ...summary, schedule: { ...schedule, cronRunsOnce: true } }]) {
+    expect(taskScheduleParts(task)).toEqual({ repeat: '每周日', time: '09:00' })
+  }
+  for (const cronRunsOnce of [false, 1, 'true']) {
+    const wire = JSON.parse(JSON.stringify({ ...full, cronRunsOnce }))
+    expect(taskScheduleParts(wire)).toEqual({ repeat: '每周日', time: '09:00' })
+  }
+})
+
+test('转换说明区分电脑与指定时区的星期 7、日期步长及日期交集', () => {
+  const cron = '0 9 */2 */3 0,5-7/2'
+  const task = { id: 'old', prompt: '检查', createdAt: 1, cron }
+  const plan = { kind: 'cron' as const, expression: cron, timeZone: 'Asia/Kathmandu' }
+  const review = legacyConversionSummary(task, plan)
+  expect(review).toContain('原规则 · 电脑本地时间 · 仅一次')
+  expect(review).toContain('新规则 · Asia/Kathmandu · 循环')
+  expect(review.split(cron)).toHaveLength(3)
+  expect(review).toContain('星期 7 不匹配')
+  expect(review).toContain('与 0 合并为周日')
+  expect(review).toContain('从 N 起算')
+  expect(review).toContain('从 1 起算')
+  expect(review).toContain('范围起点')
+  expect(review).toContain('日期和星期必须同时满足')
+  expect(review).not.toContain('下次')
+  const interval = legacyConversionSummary({ ...task, cron: '*/7 * * * *', recurring: true }, { ...plan, expression: '13 */5 * * *' })
+  expect(interval).toContain('原规则 · 电脑本地时间 · 循环')
+  expect(interval).toContain('从 0 起算')
+  expect(interval).not.toMatch(/星期 7|从 1 起算|同时满足/)
+})
+
+test.each(['5-7/3', '1-07/4', '0,0-7/2'])('只在范围步长实际选中 7 时说明周日别名：%s', weekdays => {
+  const cron = '0 9 * * ' + weekdays
+  const review = legacyConversionSummary({ cron, recurring: false }, { kind: 'cron', expression: cron, timeZone: 'UTC' })
+  expect(review).toContain('范围起点')
+  expect(review).not.toContain('星期 7')
+})
+
+test('转换为单次标明所选时区和绝对时刻，旧记录次数不明时不推断', () => {
+  const task = { id: 'old', prompt: '检查', createdAt: 1, cron: '0 9 * * 07' }
+  const schedule = { kind: 'once' as const, runAt: '2030-11-03T06:30:00.000Z', timeZone: 'America/New_York' }
+  const review = legacyConversionSummary(task, schedule)
+  expect(review).toContain('星期 7 不匹配')
+  expect(review).not.toContain('合并为周日')
+  expect(review).toContain('新规则 · America/New_York · 仅一次')
+  expect(review).toContain('2030-11-03 01:30')
+  expect(review).toContain(schedule.runAt)
+  expect(legacyConversionSummary({ cron: task.cron }, schedule)).toContain('原规则 · 电脑本地时间 · 次数未提供')
 })
 
 test('next run rolls to tomorrow once today has passed, and skips weekends for workdays', () => {
@@ -211,6 +273,28 @@ test('explicit plans display their own timezone and use server occurrences, incl
   expect(latestRunLine(run({}), task, boundary).text.endsWith('下次今天 09:00')).toBe(true)
 })
 
+test('invalid structured clocks never label a phone-local or normalized occurrence as the next run', () => {
+  const now = new Date('2035-10-26T23:00:00Z')
+  const next = new Date('2036-03-01T01:30:00Z')
+  const task = { id: 'invalid', prompt: 'check', cron: '0 9 * * *', createdAt: 0, nextRunAt: next.getTime() }
+  for (const timeZone of [undefined as unknown as string, '', 'No/Such']) {
+    for (const schedule of [
+      { kind: 'once', runAt: next.toISOString(), timeZone },
+      { kind: 'cron', expression: task.cron, timeZone },
+    ] as const) {
+      const invalid = { ...task, schedule }
+      expect(taskScheduleParts(invalid)?.repeat).toContain('时区')
+      expect(nextRunAt(invalid, now)).toBeNull()
+      expect(taskNextRunLabel(invalid, next, now)).toBe('')
+      expect(latestRunLine(run({}), invalid, now).text).not.toContain('下次')
+    }
+  }
+  const schedule = { kind: 'once' as const, runAt: '2036-02-30T01:30:00Z', timeZone: 'UTC' }
+  expect(taskScheduleParts({ ...task, schedule })?.time).toContain('日期')
+  expect(nextRunAt({ ...task, schedule, nextRunAt: undefined }, now)).toBeNull()
+  expect(nextRunAt({ ...task, nextRunAt: Number.MAX_VALUE }, now)).toBeNull()
+})
+
 test('only an unclaimed legacy one-time plan can supply its own next run', () => {
   const now = new Date('2035-10-26T23:00:00Z')
   const schedule = { kind: 'once' as const, runAt: '2035-10-27T09:00:00+08:00', timeZone: 'Asia/Shanghai' }
@@ -228,6 +312,80 @@ test('only an unclaimed legacy one-time plan can supply its own next run', () =>
   expect(nextRunAt({ ...claimed, nextRunAt: nextRun }, now)).toEqual(new Date(nextRun))
   expect(nextRunAt({ ...claimed, scheduleState: 'paused', nextRunAt: nextRun }, now)).toBeNull()
   expect(nextRunAt({ ...claimed, nextRunAt: now.getTime() }, now)).toBeNull()
+})
+
+test('schedule deferral: the first one-shot waits until its exact due instant and keeps the time observed by the host', () => {
+  const runAt = '2035-10-27T09:12:42.345+08:00'
+  const original = new Date(runAt)
+  const task = {
+    id: 't', prompt: '检查', createdAt: 1, cron: '', revision: 3,
+    schedule: { kind: 'once' as const, runAt, timeZone: 'Asia/Shanghai' },
+    execution: { kind: 'session' as const, targetSessionId: 'chat' },
+    nextRunAt: original.getTime(),
+  }
+  expect(nextRunAt(task, new Date(task.nextRunAt - 1))).toEqual(original)
+  expect(nextRunAt(task, original)).toBeNull()
+  expect(latestRunLine(undefined, task, original).text).toBe('等待调度')
+  expect(taskNextRunLabel(task, original, original)).toBe('等待调度')
+
+  const busy = { ...task, deferredReason: 'session_busy' as const }
+  const now = new Date('2035-10-27T02:00:00Z')
+  for (const text of [latestRunLine(undefined, busy, now).text, taskNextRunLabel(busy, original, now)]) {
+    expect(text).toMatch(/会话.*忙.*顺延.*原定.*09:12/)
+    expect(text).not.toContain('下次')
+  }
+  for (const snapshot of [
+    { ...busy, nextRunAt: task.nextRunAt - 1 },
+    { ...busy, schedule: { ...task.schedule, timeZone: 'No/Such' } },
+    { ...busy, schedule: { ...task.schedule, runAt: 'bad-date' } },
+    { ...busy, lastFiredAt: runAt, nextRunAt: undefined },
+  ]) {
+    expect(taskNextRunLabel(snapshot, null, now)).toBe('')
+    expect(latestRunLine(undefined, snapshot, now).text).not.toMatch(/顺延|等待调度|下次/)
+  }
+})
+
+test('schedule deferral: a busy occurrence takes precedence over history but never over a running or claimed task', () => {
+  const now = at(23, 12)
+  const task = {
+    id: 't', prompt: '检查', createdAt: 1, cron: '0 * * * *', recurring: true,
+    execution: { kind: 'session' as const, targetSessionId: 'chat' },
+    nextRunAt: at(23, 11).getTime(), deferredReason: 'session_busy' as const,
+  }
+  expect(latestRunLine(run({}), task, now).text).toMatch(/原定.*11:00/)
+  expect(latestRunLine(run({ status: 'running' }), task, now).text).toContain('正在执行')
+  const lastFiredAt = at(23, 11).toISOString()
+  for (const snapshot of [
+    { ...task, enabled: false }, { ...task, scheduleState: 'paused' as const },
+    { ...task, scheduleState: 'completed' as const }, { ...task, lastFiredAt },
+    { ...task, nextRunAt: NaN }, { ...task, nextRunAt: task.nextRunAt + 0.5 },
+    { ...task, nextRunAt: -Number.MAX_VALUE },
+  ]) {
+    expect(latestRunLine(undefined, snapshot, now).text).not.toMatch(/顺延|等待调度|下次/)
+  }
+})
+
+test('schedule deferral: a due cron needs a busy session projection before showing a delay', () => {
+  const due = {
+    id: 't', prompt: '检查', createdAt: 1, cron: '*/5 * * * *', recurring: true,
+    execution: { kind: 'session' as const, targetSessionId: 'chat' },
+    schedule: { kind: 'cron' as const, expression: '*/5 * * * *', timeZone: 'Asia/Shanghai' },
+    scheduleState: 'active' as const, revision: 2, nextRunAt: Date.parse('2026-10-23T00:35:00Z'),
+  }
+  const now = new Date('2026-10-23T01:00:00Z')
+  const busy = { ...due, deferredReason: 'session_busy' as const }
+  expect(latestRunLine(undefined, due, new Date(due.nextRunAt)).text).toBe('等待调度')
+  expect(latestRunLine(undefined, due, now).text).toBe('等待调度')
+  expect(latestRunLine(undefined, { ...busy, execution: { kind: 'new-session' } }, now).text).toBe('等待调度')
+  for (const latest of [undefined, run({ startedAt: '2026-10-23T00:30:00Z' })]) {
+    const line = latestRunLine(latest, busy, now)
+    expect(line.tone).toBe('attn')
+    expect(line.text).toMatch(/会话.*忙.*顺延.*原定.*08:35/)
+    expect(line.text).not.toMatch(/下次|还没有执行记录/)
+  }
+  expect(nextRunAt(busy, now)).toBeNull()
+  const future = { ...busy, nextRunAt: Date.parse('2026-10-23T01:05:00Z') }
+  expect(latestRunLine(run({}), future, now).text).toContain('下次今天 09:05')
 })
 
 test('latest run per task keeps the newest start', () => {

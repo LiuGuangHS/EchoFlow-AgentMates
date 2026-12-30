@@ -1,11 +1,13 @@
 import { expect, test } from 'bun:test'
 import { chatReducer, createChatState, parseServerEvent } from './chat'
 import { acceptsRuntimeResponse, notificationPermissionResponse, runtimeChoices } from './chatActions'
+import { runtimeApproval } from './chatRuntime'
+import type { ServerEvent } from './types'
 
 const runtime = {
   sessionId: 'session', runId: 'run', turnId: '00000000-0000-4000-8000-000000000001',
   eventId: 'fixture', seq: 1, at: 100, source: 'engine', origin: 'user',
-}
+} as const
 const turn = (patch: object) => ({ type: 'runtime_turn', runtime: { ...runtime, ...patch } })
 const task = (subtype: string, data: object) => ({
   type: 'system_notification', subtype, data: { task_id: 'first', ...data },
@@ -102,6 +104,31 @@ test('projected runtime tools use one-shot responses and only the exact unambigu
   expect(notificationPermissionResponse(ambiguous, 'allow', requestId)).toBeNull()
   const wrongTool = receive(offer([once, always]), { ...card, toolName: 'Bash', toolUseId: 'other' })
   expect(notificationPermissionResponse(wrongTool, 'allow', requestId)).toBeNull()
+})
+
+test('mobile runtime questions require a complete identity and an explicit answer on the matching card', () => {
+  const frame: Extract<ServerEvent, { type: 'runtime_turn' }>['runtime'] = {
+    ...runtime, kind: 'approval.requested', requestId: 'question',
+    approval: { kind: 'user-input', title: 'Choose', options: [
+      { id: 'answer', effect: 'allow-once', label: 'Answer' },
+      { id: 'always', effect: 'allow-always', label: 'Always' },
+      { id: 'cancel', effect: 'deny', label: 'Cancel' },
+    ] },
+  }
+  const requestId = 'runtime:' + runtime.turnId + ':question'
+  expect(runtimeApproval({ ...frame, runId: ' ' })).toBeUndefined()
+  const offer = turn(frame)
+  expect(receive(offer).permissions).toEqual([])
+  const state = receive(offer, { type: 'permission_request', requestId, toolName: 'AskUserQuestion', input: {} })
+  const request = state.permissions[0]!
+  expect(runtimeChoices(state, request)).toEqual({
+    runId: runtime.runId, requestId, kind: 'user-input', allow: true, deny: true,
+  })
+  const reply = { type: 'permission_response', requestId, allowed: true } as const
+  expect(acceptsRuntimeResponse(state, request, reply)).toBe(false)
+  expect(acceptsRuntimeResponse(state, request, { ...reply, updatedInput: { answers: { Choose: 'A' } } })).toBe(true)
+  expect(notificationPermissionResponse(state, 'allow', requestId)).toBeNull()
+  expect(notificationPermissionResponse(state, 'deny', requestId)).toBeNull()
 })
 
 test('a runtime option ID shared across effects cannot authorize an action, while an independent denial remains valid', () => {
@@ -209,6 +236,24 @@ test('runtime notification actions respect the exact turn and offered one-shot e
   expect(notificationPermissionResponse(receive(offered, { ...tool, requestId: requestId + '2' }), 'deny', requestId + '2')).toBeNull()
   const other = receive(offered, tool, { type: 'permission_resolved', permissionType: 'tool', requestId, allowed: false })
   expect(notificationPermissionResponse(other, 'deny', requestId)).toBeNull()
+})
+
+test('legacy runtime taps work only on legacy cards and late receipts cannot settle a replacement', () => {
+  const requestId = 'runtime:' + runtime.turnId + ':read'
+  const offered = turn({ kind: 'approval.requested', requestId: 'read', approval: {
+    kind: 'tool', title: 'Read', options: [{ id: 'allow', effect: 'allow-once', label: 'Allow' }],
+  } })
+  const legacy = { type: 'permission_request', requestId, toolName: 'Read', input: {} }
+  const current = { ...legacy, requestInstanceId: 'current' }
+  const resolved = { type: 'permission_resolved', permissionType: 'tool', requestId }
+  const reply = { type: 'permission_response', requestId, allowed: true } as const
+  expect(notificationPermissionResponse(receive(offered, legacy), 'allow', requestId)).toEqual(reply)
+  const state = receive(offered, legacy, current, resolved, { ...resolved, requestInstanceId: 'old' }, legacy)
+  expect(notificationPermissionResponse(state, 'allow', requestId)).toBeNull()
+  expect(notificationPermissionResponse(state, 'allow', requestId, 'old')).toBeNull()
+  expect(notificationPermissionResponse(state, 'allow', requestId, 'current')).toEqual({ ...reply, requestInstanceId: 'current' })
+  const settled = receive(offered, current, { ...resolved, requestInstanceId: 'current' }, offered)
+  expect(notificationPermissionResponse(settled, 'allow', requestId, 'current')).toBeNull()
 })
 
 test('workflow progress is keyed by attempt, never resurrected by late progress or the old terminal', () => {

@@ -1,8 +1,9 @@
 import { phoneId } from '../core/localRuntime'
-import { useCallback, useState } from 'react'
-import { Linking, Platform, ScrollView, View } from 'react-native'
+import { useCallback, useRef, useState } from 'react'
+import { Linking, Platform, ScrollView, View, type LayoutChangeEvent, type ScrollViewInstance } from 'react-native'
 import { router, useFocusEffect, useLocalSearchParams } from 'expo-router'
 import Constants from 'expo-constants'
+import { phoneSettingsSections } from '../../../src/shared/phoneWorkspace'
 import { isH5 } from '../state/h5'
 import { pushTokens, useApp, useConnection } from '../state/AppContext'
 import { usePushRegistration, useRetryPushRegistration } from '../state/PushRegistrationContext'
@@ -74,8 +75,11 @@ export default function Settings() {
   const { appearance, setAppearance } = useTheme()
   const { preferences, update, error: preferenceError, awakeIssue } = usePreferences()
   const { registry, startPhone, workspaceAvailable } = useApp()
-  const { source } = useLocalSearchParams<{ source?: string }>()
+  const { source, section } = useLocalSearchParams<{ source?: string; section?: string }>()
   const fromWorkspace = workspaceAvailable && source === 'workspace'
+  const target = fromWorkspace && !isH5 ? phoneSettingsSections.find(name => name === section) : undefined
+  const scroll = useRef<ScrollViewInstance>(null)
+  const positioned = useRef(false)
   const { host, client } = useConnection()
   const local = host?.id === phoneId
   const push = usePushRegistration(host?.id)
@@ -119,6 +123,13 @@ export default function Settings() {
   })
   const note = local ? '' : deliveryNote(push, duty)
   const remind = remindFootnote(permissions.notifications)
+
+  function scrollToSection({ nativeEvent }: LayoutChangeEvent) {
+    // 读取权限和送达状态后布局可能变化，避免打断用户手动滚动。
+    if (positioned.current || !scroll.current) return
+    positioned.current = true
+    scroll.current.scrollTo({ y: nativeEvent.layout.y, animated: false })
+  }
 
   /** 向系统申请通知权限；申请过就记下，不再自动弹引导页。 */
   async function requestNotifications() {
@@ -201,6 +212,7 @@ export default function Settings() {
     <ScreenView>
       <NavBar floating />
       <ScrollView
+        ref={scroll}
         contentContainerStyle={{ paddingHorizontal: 16, paddingBottom: 40 }}
         keyboardShouldPersistTaps="handled"
       >
@@ -222,14 +234,17 @@ export default function Settings() {
         {/* 网页版收不到推送，也没有锁屏、系统权限：这些只在手机 App 里设置。 */}
         {isH5 ? null : (
           <>
-            <DeliveryCard
-              delivery={delivery}
-              busy={busy ?? (!local && push?.status === 'loading' ? 'retry' : null)}
-              note={testNote || note}
-              error={deliveryError}
-              onAction={(kind) => void runAction(kind)}
-              onGuide={() => void open(aboutLinks.pushSetup)}
-            />
+            <View onLayout={target === 'notifications' ? scrollToSection : undefined}>
+              <DeliveryCard
+                initiallyExpanded={target === 'notifications'}
+                delivery={delivery}
+                busy={busy ?? (!local && push?.status === 'loading' ? 'retry' : null)}
+                note={testNote || note}
+                error={deliveryError}
+                onAction={(kind) => void runAction(kind)}
+                onGuide={() => void open(aboutLinks.pushSetup)}
+              />
+            </View>
             <SectionHeader title="提醒我" />
             <Group>
               {notificationRows.map((item, index) => (
@@ -343,7 +358,9 @@ export default function Settings() {
 
         {isH5 ? null : (
           <>
-            <SectionHeader title="系统权限" />
+            <View onLayout={target === 'permissions' ? scrollToSection : undefined}>
+              <SectionHeader title="系统权限" />
+            </View>
             <Group>
               <PermissionRow
                 icon="camera"
@@ -418,7 +435,9 @@ export default function Settings() {
           )}
         </Group>
 
-        <SectionHeader title="关于" />
+        <View onLayout={target === 'about' ? scrollToSection : undefined}>
+          <SectionHeader title="关于" />
+        </View>
         <Group>
           <ListRow
             title={

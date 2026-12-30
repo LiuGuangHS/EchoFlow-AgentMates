@@ -11,7 +11,7 @@ internal class WorkspaceAssets(private val open: (String) -> InputStream) {
     private const val INDEX = "desktop/index.html"
 
     fun available(packageName: String, open: (String) -> InputStream): Boolean {
-      if (!packageName.endsWith(".standalone")) return false
+      if (packageName != "com.echoflow.agentmates.mobile" && !packageName.endsWith(".standalone")) return false
       return try {
         open(INDEX).use { it.read() != -1 }
       } catch (_: IOException) {

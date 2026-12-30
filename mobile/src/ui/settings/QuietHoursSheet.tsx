@@ -1,4 +1,5 @@
-import { useState } from 'react'
+import { useLayoutEffect, useRef, useState } from 'react'
+import { AccessibilityInfo } from 'react-native'
 import {
   FieldRow,
   Footnote,
@@ -31,36 +32,56 @@ export function QuietHoursSheet({
   const [draft, setDraft] = useState(initial)
   const [error, setError] = useState('')
   const [saving, setSaving] = useState(false)
+  // 键盘完成、标题按钮和返回手势可能在下一次渲染前相继触发。
+  const open = useRef<{ saving: boolean } | null>(null)
+  useLayoutEffect(() => {
+    open.current = visible ? { saving: false } : null
+    return () => { open.current = null }
+  }, [visible])
+  const cancel = () => {
+    if (!open.current || open.current.saving) return
+    open.current = null
+    onClose()
+  }
   const set = (patch: Partial<QuietHours>) => {
+    if (!open.current || open.current.saving) return
     setDraft((current) => ({ ...current, ...patch }))
     setError('')
   }
   async function done() {
-    if (saving) return
+    const current = open.current
+    if (!current || current.saving) return
     const checked = validateQuietHours(draft)
     if (checked.error !== undefined) {
       setError(checked.error)
       return
     }
+    current.saving = true
+    setError('')
     setSaving(true)
     try {
       await onSave(checked.value)
-      onClose()
     } catch (e) {
+      if (open.current !== current) return
+      current.saving = false
       setError(errorText(e))
-    } finally {
       setSaving(false)
+      return
     }
+    if (open.current !== current) return
+    open.current = null
+    onClose()
+    AccessibilityInfo.announceForAccessibility('勿扰时段已保存')
   }
   const hint = quietHint(draft)
   return (
     <Sheet
       visible={visible}
-      onClose={onClose}
+      onClose={cancel}
       dismissable={!saving}
       title="勿扰时段"
-      left={<TextButton title="取消" disabled={saving} onPress={onClose} />}
-      right={<TextButton title="完成" strong disabled={saving} onPress={() => void done()} />}
+      left={<TextButton title="取消" disabled={saving} onPress={cancel} />}
+      right={<TextButton title={saving ? '保存中' : '完成'} strong disabled={saving} onPress={() => void done()} />}
     >
       <Group style={{ marginTop: 4 }}>
         <ListRow

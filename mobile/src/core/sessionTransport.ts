@@ -7,6 +7,7 @@ import { runtimeAllows, runtimeTarget } from './chatRuntime'
 import {
   CommandOutbox,
   MAX_COMMAND_RESENDS,
+  newStreamId,
   readStreamFrame,
   STREAM_ACK_EVERY,
   streamSocketUrl,
@@ -15,8 +16,11 @@ import {
 import {
   appendFollowPage,
   appendPendingUserMessage,
+  canIdentifyCliInput,
   chatReducer,
   createChatState,
+  isCliInputRefusal,
+  matchesInputReplay,
   mergeHistoryPages,
   sameReferences,
   normalizeHistory,
@@ -43,6 +47,15 @@ export type ConnectionState =
 /** 翻更早历史的结果：界面据此区分加载成功、到底、正在翻和暂时不可用。 */
 export type LoadOlderResult = 'loaded' | 'busy' | 'unavailable' | 'end'
 type RuntimeGuide = { runId: string; guideId: string; onRejected(): void }
+type CliInput = {
+  clientMessageId: string
+  item: ChatItem & { expectedReplayUuid?: string }
+  cseq?: number
+  steering: boolean
+  announced?: boolean
+  onRejected(): void
+}
+let inputSequence = 0
 export type SocketLike = {
   readyState: number
   send(data: string): void
@@ -144,6 +157,7 @@ export class SessionTransport {
   >
   #pendingBaseIds = new Set<string>()
   #guide?: RuntimeGuide
+  #cliInput?: CliInput
   #turnBaseItems = new Map<string, ChatItem>()
   #preSubscribeHistory?: HistoryPage
   /** 订阅前那次读取已经接在已加载的历史后面（往后读），不用再拼接。 */
@@ -303,7 +317,7 @@ export class SessionTransport {
     this.#publish({ ...this.state, title: title.trim() })
   }
 
-  send(message: ClientMessage, options?: { firstTask: boolean }): boolean {
+  send(message: ClientMessage, options?: { firstTask?: boolean; onRejected?(): void }): boolean {
     if (
       this.#disposed ||
       this.connection !== 'ready' ||
@@ -343,7 +357,8 @@ export class SessionTransport {
     )
       return false
     if (!this.#approvals.canSend(this.state, message)) return false
-    const encoded = this.#encode(message)
+    const input = message.type === 'user_message' && this.#identifyInput(message, options?.onRejected)
+    const encoded = this.#encode(input || message)
     if (!encoded) return false
     const submission = this.#approvals.submitted(message, encoded.cseq)
     try {
@@ -380,6 +395,10 @@ export class SessionTransport {
         this.#pendingBaseIds = new Set(this.state.items.map((item) => item.id))
         this.#turnEpoch++
         const next = appendPendingUserMessage(this.state, message.content, message.attachments, message.sessionReferences)
+        if (input && options?.onRejected) this.#cliInput = {
+          clientMessageId: input.clientMessageId, item: next.items.at(-1)!,
+          cseq: encoded.cseq, steering: false, onRejected: options.onRejected,
+        }
         if (options?.firstTask) this.#firstTask = { cseq: encoded.cseq, id: next.items.at(-1)!.id }
         this.#publish({
           ...next,
@@ -403,7 +422,7 @@ export class SessionTransport {
    * 服务端收到新消息会替换当前 activeTurn，若上一条还在写 SDK 之前，
    * 它会被静默丢掉，客户端却只看到一条已发送的乐观消息。
    */
-  steer(message: ClientMessage, guide?: RuntimeGuide): boolean {
+  steer(message: ClientMessage, guide?: RuntimeGuide, onRejected?: () => void): boolean {
     if (message.type !== 'user_message' || message.guideId !== undefined) return false
     if (guide) {
       if (this.state.antigravity?.state !== 'active' || this.state.runtimeUsage?.runId !== guide.runId ||
@@ -431,7 +450,8 @@ export class SessionTransport {
       (!message.content.trim() && !message.attachments?.length)
     )
       return false
-    const encoded = this.#encode(guide ? { ...message, guideId: guide.guideId } : message)
+    const input = !guide && this.#identifyInput(message, onRejected)
+    const encoded = this.#encode(guide ? { ...message, guideId: guide.guideId } : input || message)
     if (!encoded) return false
     try {
       this.#socket.send(encoded.text)
@@ -439,15 +459,12 @@ export class SessionTransport {
       this.#pendingBaseIds = new Set(this.state.items.map(item => item.id))
       // 先显示在消息流里；服务端回放同一段文字时会按 pending 匹配并确认，
       // 不会出现两条一样的消息。
-      this.#publish(
-        appendPendingUserMessage(
-          this.state,
-          message.content,
-          message.attachments,
-          message.sessionReferences,
-          guide?.guideId
-        )
-      )
+      const next = appendPendingUserMessage(this.state, message.content, message.attachments, message.sessionReferences, guide?.guideId)
+      if (input && onRejected) this.#cliInput = {
+        clientMessageId: input.clientMessageId, item: next.items.at(-1)!,
+        cseq: encoded.cseq, steering: true, onRejected,
+      }
+      this.#publish(next)
       return true
     } catch {
       this.#unsent(encoded)
@@ -550,6 +567,7 @@ export class SessionTransport {
       return
     }
     // 没对齐完就断了的流续不上：换一条新流，从头对齐。
+    this.#cliInput = undefined
     if (this.#stream && (this.#stream.epoch || this.#stream.lastSeq)) {
       this.#stream = this.#freshStream()
       this.#outbox.clear()
@@ -815,6 +833,20 @@ export class SessionTransport {
   }
 
   #applyEvent(event: ServerEvent) {
+    const input = this.#cliInput
+    if ((event.type === 'error' || event.type === 'status') && event.clientMessageId !== undefined) {
+      if (!input || input.clientMessageId !== event.clientMessageId) return
+      if (event.type === 'error') {
+        if (!isCliInputRefusal(event)) return
+        this.#finishInput(input)
+        const items = this.state.items.filter(item => item.id !== input.item.id)
+        this.#publish(chatReducer({ ...this.state, items }, event))
+        input.onRejected()
+        // Optimistic thinking may already belong to another turn. Only the host can settle it.
+        if (this.state.turnActive) this.#requestSync()
+        return
+      }
+    }
     if (event.type === 'error' && event.code === 'STOP_TARGET_CHANGED') {
       this.#options.onError(new ApiError('停止目标已变化，请核对当前任务后重试。', 0, event.code))
       return
@@ -824,7 +856,7 @@ export class SessionTransport {
       if ((event.type === 'permission_resolved' || event.type === 'error') &&
           event.permissionType === 'tool' && event.requestInstanceId === undefined &&
           this.state.permissions.some(item => item.requestId === event.requestId && item.requestInstanceId))
-        this.#syncApproval('tool')
+        this.#requestSync('tool')
       return
     }
     const guide = this.#guide
@@ -851,6 +883,21 @@ export class SessionTransport {
       event.mode === pending.mode
     const wasActive = this.state.turnActive
     let next = chatReducer(this.state, event)
+    if (input && event.type === 'status' && event.clientMessageId === input.clientMessageId && event.state === 'thinking') {
+      // The server announces this turn before admission. A refusal may still follow.
+      input.announced = true
+      if (input.cseq !== undefined) this.#outbox.drop(input.cseq)
+      if (event.stopTurnId) {
+        input.item = { ...input.item, expectedReplayUuid: event.stopTurnId }
+        next = { ...next, items: next.items.map(item => item.id === input.item.id ? input.item : item) }
+      }
+    } else if (input?.steering && !input.announced && event.type === 'message_complete') {
+      // The previous turn may finish while this follow-up is still awaiting admission.
+      next = { ...next, items: next.items.map(item => item.id === input.item.id ? input.item : item) }
+    } else if (input && ((event.type === 'status' && event.state === 'idle' && event.clientMessageId === input.clientMessageId) ||
+        (event.type === 'user_message_replay' && !next.items.some(item => item.id === input.item.id && item.awaitingReplay)))) {
+      this.#finishInput(input)
+    }
     if (event.type === 'user_message_replay' && next.error?.code === 'DELIVERY_UNCONFIRMED' && this.#firstTask) {
       const { id } = this.#firstTask
       if (this.state.items.some(item => item.id === id && item.delivery === 'uncertain') &&
@@ -872,16 +919,16 @@ export class SessionTransport {
     }
     this.#publish(next)
     this.#collapseInitialOverlap()
-    if (event.type === 'error' && event.requestId && event.permissionType) this.#syncApproval(event.permissionType)
+    if (event.type === 'error' && event.requestId && event.permissionType) this.#requestSync(event.permissionType)
     // A stopped turn can finish with idle alone after its final tool results are persisted.
     if (event.type === 'message_complete' || (wasActive && event.type === 'status' && event.state === 'idle')) {
       this.#scheduleReconcile()
     }
   }
 
-  #syncApproval(kind: 'tool' | 'computer_use') {
+  #requestSync(kind?: 'tool' | 'computer_use') {
     if (this.#socket?.readyState !== 1) return
-    if (this.#replaying()) {
+    if (kind && this.#replaying()) {
       // 补发里可能紧跟着终态或快照，收完再统一查询。
       if (kind === 'tool') this.#toolPermissionSnapshotSeen = false
       return
@@ -914,6 +961,7 @@ export class SessionTransport {
 
   /** 还在等电脑确认的用户消息改成「未确认送达」，让用户决定要不要重发。 */
   #markUndelivered() {
+    this.#cliInput = undefined
     if (!this.state.items.some((item) => item.type === 'user' && item.pending)) return
     this.#publish({
       ...this.state,
@@ -937,6 +985,7 @@ export class SessionTransport {
   }
 
   #scheduleReconcile(attempt = 0, turnEpoch = this.#turnEpoch) {
+    if (this.#cliInput && this.state.items.some(item => item.id === this.#cliInput?.item.id && item.pending)) return
     this.#timers.clear(this.#refreshTimer)
     const generation = this.#generation
     this.#refreshTimer = this.#timers.set(
@@ -1275,6 +1324,9 @@ export class SessionTransport {
     return controller
   }
   #publish(state: ChatState) {
+    const input = this.#cliInput
+    if (input && state.items !== this.state.items && !state.items.some(item => item.id === input.item.id))
+      this.#finishInput(input)
     this.state = state
     this.#options.onState(state)
   }
@@ -1390,6 +1442,17 @@ export class SessionTransport {
   #streamActive() {
     return !this.#streamsUnsupported && !!this.#stream?.epoch && !this.#awaitingAttach
   }
+  #identifyInput(message: Extract<ClientMessage, { type: 'user_message' }>, onRejected?: () => void) {
+    if (!onRejected || this.state.antigravity || !canIdentifyCliInput(message)) return
+    const nonce = this.#options.newStreamId?.() ?? newStreamId(globalThis.crypto)
+    return { ...message, clientMessageId: `${nonce}-${++inputSequence}` }
+  }
+
+  #finishInput(input: CliInput) {
+    this.#cliInput = undefined
+    if (input.cseq !== undefined) this.#outbox.drop(input.cseq)
+  }
+
   #encode(message: ClientMessage): { text: string; cseq?: number } | undefined {
     const frame: { text: string; cseq?: number } = this.#streamActive()
       ? this.#outbox.encode(message, runtimeTarget(this.state)) : { text: JSON.stringify(message) }
@@ -1716,6 +1779,7 @@ function equivalent(a: ChatItem, b: ChatItem) {
   return (
     a.type === b.type &&
     !(b.guideId && b.awaitingReplay) &&
+    matchesInputReplay(b, a.sourceMessageId) &&
     (!a.sourceMessageId || !b.sourceMessageId || a.sourceMessageId === b.sourceMessageId) &&
     a.text === b.text &&
     sameReferences(a.sessionReferences, b.sessionReferences) &&
@@ -1749,6 +1813,7 @@ function endsWithItems(items: ChatItem[], suffix: ChatItem[]) {
 function compatiblePrefix(saved: ChatItem, live: ChatItem) {
   if (
     saved.type !== live.type ||
+    !matchesInputReplay(live, saved.sourceMessageId) ||
     (saved.sourceMessageId && live.sourceMessageId && saved.sourceMessageId !== live.sourceMessageId) ||
     !sameReferences(saved.sessionReferences, live.sessionReferences) ||
     (saved.type === 'tool' && saved.toolUseId !== live.toolUseId)

@@ -317,7 +317,12 @@ export function TeamPlanSheet({
   const [feedbackOpen, setFeedbackOpen] = useState(false)
   const [feedback, setFeedback] = useState('')
   const review = teamPlanReview(plan)
-  const locked = !ready || team.pending !== null
+  const saving = team.pending !== null
+  const locked = !ready || saving
+  const dismissable = !saving && !picker
+  const close = () => {
+    if (dismissable) onClose()
+  }
   const leader = leaderRuntime ?? plan.leaderRuntime
   // 给运行中的团队追加成员：已经在跑的成员不受这次确认或取消的影响。
   const addition = !!plan.parentPlanId
@@ -380,9 +385,10 @@ export function TeamPlanSheet({
   return (
     <DetentSheet
       visible={visible}
-      onClose={onClose}
+      dismissable={dismissable}
+      onClose={close}
       title={addition ? '追加成员' : 'Agent 团队'}
-      left={<TextButton title="稍后" onPress={onClose} />}
+      left={<TextButton title="稍后" disabled={!dismissable} onPress={close} />}
       initialDetent="full"
       footer={footer}
     >

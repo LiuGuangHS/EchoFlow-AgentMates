@@ -150,6 +150,51 @@ test('property order cannot rearm an unchanged recurring task', () => {
   expect(() => applySchedulePreset({ ...newScheduleDraft('UTC', now), timeZone: 'invalid' }, 'tomorrow', now)).toThrow('时区')
 })
 
+test('structured snapshots with a missing or invalid zone never inherit the phone clock', () => {
+  const task = { id: 'broken', prompt: 'check', cron: '00 09 * * 5,1', createdAt: 0, revision: 4 }
+  for (const invalid of [undefined, null, ['UTC'], '', 'No/Such']) {
+    const timeZone = invalid as string
+    for (const schedule of [
+      { kind: 'cron', expression: task.cron, timeZone },
+      { kind: 'once', runAt: '2036-01-01T08:00:27.123Z', timeZone },
+    ] as const) {
+      const broken = { ...task, schedule }
+      const draft = scheduleDraftForTask(broken)
+      expect(() => scheduleUpdate(draft, broken, now)).toThrow('时区')
+      expect(() => applySchedulePreset({ ...draft, timeZone }, 'tomorrow', now)).toThrow('时区')
+      expect(() => scheduleFromDraft({ ...draft, timeZone }, now)).toThrow('时区')
+      expect(draft.timeZone).toBe(typeof invalid === 'string' ? invalid : '')
+      if (schedule.kind === 'once') expect(draft.runAt).toBe('')
+      else expect(scheduleUpdate({ ...draft, timeZone: 'Etc/UTC' }, broken, now)).toEqual({
+        schedule: { ...schedule, timeZone: 'Etc/UTC' }, cron: task.cron, recurring: true, expectedRevision: 4,
+      })
+    }
+  }
+})
+
+test.each(['bad-date', '2036-02-30T03:00:00+05:30', '2036-01-31T24:00Z', '2036-03-10T09:00:00'])(
+  'a malformed saved instant %s cannot anchor a one-time edit', runAt => {
+    const task: ScheduledTask = { id: 'broken', prompt: 'check', cron: '', createdAt: 0,
+      schedule: { kind: 'once', runAt, timeZone: 'UTC' } }
+    const draft = scheduleDraftForTask(task)
+    expect(() => scheduleUpdate(draft, task, now)).toThrow('日期')
+    expect(() => scheduleUpdate({ ...draft, timeZone: 'Asia/Tokyo' }, task, now)).toThrow('日期')
+    expect(draft.runAt).toBe('')
+    expect(scheduleUpdate({ ...draft, runAt: '2036-02-29T03:00' }, task, now)).toEqual({
+      schedule: { kind: 'once', runAt: '2036-02-29T03:00:00.000Z', timeZone: 'UTC' }, recurring: false,
+    })
+  }
+)
+
+test('an alias and a later overlap instant keep the original offset and milliseconds after reopening', () => {
+  const schedule = { kind: 'once' as const, runAt: '2030-11-03T01:30:27.123-05:00', timeZone: 'US/Eastern' }
+  const task = { id: 'once', prompt: 'check', cron: '', createdAt: 0, name: 'Renamed', schedule }
+  const draft = scheduleDraftForTask(task)
+  expect(draft.runAt).toBe('2030-11-03T01:30')
+  expect(scheduleFromDraft(draft, Date.parse('2030-11-03T06:00Z'))).toEqual(schedule)
+  expect(scheduleUpdate({ ...draft, runAtInstant: undefined }, task, now)).toBeNull()
+})
+
 test('legacy edits retain computer-local timing and one-shot recurrence until explicitly converted', () => {
   const task: ScheduledTask = { id: 'legacy', prompt: 'check', cron: '0 9 * * 5,1', createdAt: 0, recurring: false, revision: 3 }
   const draft = scheduleDraftForTask(task)

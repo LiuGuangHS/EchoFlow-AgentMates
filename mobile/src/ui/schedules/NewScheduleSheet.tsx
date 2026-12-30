@@ -2,13 +2,14 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Platform, Pressable, ScrollView, TextInput, View } from 'react-native'
 import { getRandomValues, randomUUID } from 'expo-crypto'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
+import { hasPhoneProviderKey } from '../../../../src/shared/pairedProviderCatalog'
 import type { ApiClient } from '../../core/client'
 import { phoneId, projectDirectory } from '../../core/localRuntime'
 import { projectChoices, projectNameFromPath, type RecentProject } from '../../core/newTask'
 import { randomRequestId } from '../../core/requestId'
 import { configurePhoneModel, createScheduleInput, newScheduleDraft, type ScheduleCreateOptions } from '../../core/scheduleDraft'
 import { projectLabel } from '../../core/schedulesView'
-import { runtimeProviderIdentity, type Model, type ProviderList } from '../../core/runtimeCatalog'
+import { checkRuntimeProvider, currentModelId, type CurrentModel, type ProviderList } from '../../core/runtimeCatalog'
 import { Button, Chevron, FieldRow, Group, InlineError, PageSheet, Separator, TextButton, useColors } from '../kit'
 import { type } from '../palette'
 import { Text } from '../Text'
@@ -21,6 +22,13 @@ const emptyOptions = (local: boolean): ScheduleCreateOptions => ({
   name: '', prompt: '', execution: { kind: 'new-session' }, folderPath: '',
   useWorktree: false, notificationPolicy: 'none', channels: local ? [] : ['desktop'],
 })
+
+type ScheduleModel = Pick<ScheduleCreateOptions, 'runtime' | 'followDefaultRuntime'> & {
+  client: ApiClient
+  signal: AbortSignal
+  selected?: boolean
+  error?: string
+}
 
 function phoneProjects(projects: RecentProject[], root?: string) {
   if (!root) return []
@@ -36,19 +44,20 @@ function phoneProjects(projects: RecentProject[], root?: string) {
 async function scheduleRuntime(client: ApiClient, signal: AbortSignal) {
   if (client.host.id === phoneId) {
     const { activeId, providers } = await client.get<ProviderList>('/api/providers', { signal })
-    if (!activeId || !providers.some(provider => provider.id === activeId && provider.hasApiKey))
+    if (!activeId || !providers.some(provider => provider.id === activeId && hasPhoneProviderKey(provider)))
       throw new Error(configurePhoneModel)
-    const { model } = await client.get<{ model: Model }>('/api/models/current', { signal })
-    if (!model?.id?.trim()) throw new Error(configurePhoneModel)
-    return { runtime: { providerId: activeId, modelId: model.id } }
+    const current = await client.get<CurrentModel>('/api/models/current', { signal })
+    if (!current.model?.id?.trim()) throw new Error(configurePhoneModel)
+    checkRuntimeProvider(activeId, current.providerId)
+    return { runtime: { providerId: activeId, modelId: currentModelId(current) } }
   }
   const [current, catalog] = await Promise.all([
-    client.get<{ model: Model }>('/api/models/current', { signal }),
+    client.get<CurrentModel>('/api/models/current', { signal }),
     client.get<{ provider: { id: string } | null; runtimeSource?: 'standalone' }>('/api/models', { signal }),
   ])
   if (!current.model?.id) throw new Error('电脑没有可用的默认模型，请在执行设置中选择模型')
   return {
-    runtime: { providerId: runtimeProviderIdentity(catalog.provider?.id ?? null), modelId: current.model.id },
+    runtime: { providerId: checkRuntimeProvider(catalog.provider?.id ?? null, current.providerId), modelId: currentModelId(current) },
     followDefaultRuntime: catalog.runtimeSource === 'standalone',
   }
 }
@@ -64,7 +73,7 @@ export function NewScheduleSheet({ visible, client, phoneProject, onClose, onCre
   const colors = useColors()
   const insets = useSafeAreaInsets()
   const local = client?.host.id === phoneId
-  const [options, setOptions] = useState(() => emptyOptions(local))
+  const [draft, setDraft] = useState(() => emptyOptions(local))
   const [schedule, setSchedule] = useState(() => newScheduleDraft())
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -73,7 +82,14 @@ export function NewScheduleSheet({ visible, client, phoneProject, onClose, onCre
   const [pickerKey, setPickerKey] = useState(0)
   const [projects, setProjects] = useState<RecentProject[] | null>(null)
   const [projectsError, setProjectsError] = useState('')
-  const [runtimeError, setRuntimeError] = useState('')
+  const [model, setModel] = useState<ScheduleModel>()
+  const currentModel = useRef<ScheduleModel | undefined>(undefined)
+  function publishModel(next?: ScheduleModel) {
+    currentModel.current = next
+    setModel(next)
+  }
+  const selection = visible && model?.client === client && !model?.signal.aborted ? model : undefined
+  const options = { ...draft, runtime: selection?.runtime, followDefaultRuntime: selection?.followDefaultRuntime }
   const [reload, setReload] = useState(0)
   const request = useRef<AbortController | null>(null)
   const creation = useRef<{ signature: string; id: string } | null>(null)
@@ -86,11 +102,11 @@ export function NewScheduleSheet({ visible, client, phoneProject, onClose, onCre
     current = { client, visible, owner: switched ? client : binding.owner }
     setBinding(current)
     if (switched) {
-      setOptions(emptyOptions(local))
+      setDraft(emptyOptions(local))
       setSchedule(newScheduleDraft())
       setProjects(null)
       setProjectsError('')
-      setRuntimeError('')
+      setModel(undefined)
       setPicking(false)
       setAdvanced(false)
     }
@@ -98,6 +114,7 @@ export function NewScheduleSheet({ visible, client, phoneProject, onClose, onCre
     setError('')
   }
   useLayoutEffect(() => { creation.current = null }, [current.owner, visible])
+  useLayoutEffect(() => { currentModel.current = undefined }, [current.owner])
   useLayoutEffect(() => {
     active.current = current.visible ? current : null
     return () => {
@@ -109,41 +126,47 @@ export function NewScheduleSheet({ visible, client, phoneProject, onClose, onCre
   useEffect(() => {
     if (!visible || !client) return
     const controller = new AbortController()
-    client.get<{ projects: RecentProject[] }>('/api/sessions/recent-projects?limit=10', { signal: controller.signal })
+    const signal = controller.signal
+    client.get<{ projects: RecentProject[] }>('/api/sessions/recent-projects?limit=10', { signal })
       .then(data => {
-        if (controller.signal.aborted) return
+        if (signal.aborted) return
         const projects = data.projects ?? []
         setProjects(local ? phoneProjects(projects, phoneProject) : projects)
         setProjectsError('')
-        if (!local) setOptions(current => current.folderPath ? current : { ...current, folderPath: projects[0]?.realPath ?? '' })
-      }).catch(e => { if (!controller.signal.aborted) setProjectsError(e instanceof Error ? e.message : '读取最近项目失败') })
-    scheduleRuntime(client, controller.signal).then(defaults => {
-      if (controller.signal.aborted) return
-      setOptions(value => value.runtime && !local ? value : { ...value, ...defaults })
-      setRuntimeError('')
-    }).catch(e => {
-      if (controller.signal.aborted) return
-      if (local) setOptions(value => ({ ...value, runtime: undefined }))
-      setRuntimeError(e instanceof Error ? e.message : '读取默认模型失败')
-    })
+        if (!local) setDraft(current => current.folderPath ? current : { ...current, folderPath: projects[0]?.realPath ?? '' })
+      }).catch(e => { if (!signal.aborted) setProjectsError(e instanceof Error ? e.message : '读取最近项目失败') })
+    const previous = currentModel.current
+    if (previous?.selected) {
+      publishModel({ ...previous, client, signal })
+    } else {
+      const read = { client, signal }
+      publishModel(read)
+      scheduleRuntime(client, signal).then(defaults => {
+        if (!signal.aborted && currentModel.current === read) publishModel({ ...read, ...defaults })
+      }).catch(e => {
+        if (!signal.aborted && currentModel.current === read)
+          publishModel({ ...read, error: e instanceof Error ? e.message : '读取默认模型失败' })
+      })
+    }
     return () => controller.abort()
   }, [visible, client, reload, local, phoneProject])
-  const edit = (patch: Partial<ScheduleCreateOptions>) => {
-    setOptions(value => ({ ...value, ...patch, ...(patch.runtime ? { followDefaultRuntime: false } : {}) }))
+  const edit = ({ runtime, ...patch }: Partial<ScheduleCreateOptions>) => {
+    if (active.current !== current || request.current) return
+    if (runtime) {
+      if (!selection || selection.signal.aborted) return
+      publishModel({ client: selection.client, signal: selection.signal, runtime, selected: true })
+    }
+    setDraft(value => ({ ...value, ...patch }))
     setError('')
   }
   const close = () => {
-    if (active.current !== current || busy || request.current) return
-    setPicking(false)
-    if (local) setOptions(value => ({ ...value, runtime: undefined }))
+    if (active.current !== current || busy || request.current || picking) return
     onClose()
   }
   const create = async () => {
     if (!client || active.current !== current || busy || request.current) return
-    if (options.execution.kind === 'new-session' && !options.runtime) {
-      setError(runtimeError || '正在读取默认模型，请稍后再试')
-      return
-    }
+    if (!selection || selection.signal.aborted || currentModel.current?.signal !== selection.signal) return
+    if (options.execution.kind === 'new-session' && (!options.runtime || selection !== currentModel.current)) return
     let payload: ReturnType<typeof createScheduleInput>
     try { payload = createScheduleInput({ ...options, local }, schedule) }
     catch (e) { setError((e as Error).message); return }
@@ -162,7 +185,8 @@ export function NewScheduleSheet({ visible, client, phoneProject, onClose, onCre
       if (controller.signal.aborted) return
       if (typeof reply?.task?.id !== 'string' || !reply.task.id.trim()) throw new Error('创建未确认，请刷新后检查')
       creation.current = null
-      setOptions(emptyOptions(local))
+      publishModel()
+      setDraft(emptyOptions(local))
       setSchedule(newScheduleDraft())
       setAdvanced(false)
       onCreated()
@@ -175,7 +199,12 @@ export function NewScheduleSheet({ visible, client, phoneProject, onClose, onCre
   const project = options.folderPath
     ? projects?.find(item => item.realPath === options.folderPath)?.projectName ?? projectLabel(options.folderPath)
     : local ? '默认项目' : '选择电脑上的项目'
-  return <PageSheet visible={visible} onClose={close} title="新建定时任务">
+  return <PageSheet
+    visible={visible}
+    onClose={close}
+    title="新建定时任务"
+    dismissable={!busy && !picking}
+  >
     <KeyboardViewport style={{ flex: 1 }}>
       <ScrollView key={visible ? 'open' : 'closed'} keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingHorizontal: 16, paddingBottom: 16, gap: 16 }}>
         <Group>
@@ -202,7 +231,7 @@ export function NewScheduleSheet({ visible, client, phoneProject, onClose, onCre
         <ScheduleFields value={schedule} disabled={busy} onChange={value => { setSchedule(value); setError('') }} />
         {!local && <TextButton title={advanced ? '收起执行设置' : '执行设置 · 模型、会话、工作树、通知'} disabled={busy} onPress={() => setAdvanced(!advanced)} />}
         {(local ? visible : advanced) ? <ScheduleExecutionFields client={client} value={options} onChange={edit} disabled={busy} /> : null}
-        {options.execution.kind === 'new-session' && !options.runtime ? <View><InlineError text={runtimeError} /><TextButton title="重新读取默认模型" disabled={busy} onPress={() => setReload(value => value + 1)} /></View> : null}
+        {options.execution.kind === 'new-session' && !options.runtime ? <View><InlineError text={selection?.error ?? ''} /><TextButton title="重新读取默认模型" disabled={busy} onPress={() => setReload(value => value + 1)} /></View> : null}
         {!local && (
           <Text style={{ ...type.meta, color: colors.ink3 }}>
             {options.execution.kind === 'session' ? '到点后在所选会话中发送执行内容，沿用会话的项目、模型与权限。'
@@ -212,7 +241,7 @@ export function NewScheduleSheet({ visible, client, phoneProject, onClose, onCre
         <InlineError text={error} />
       </ScrollView>
       <View style={{ paddingHorizontal: 16, paddingTop: 12, paddingBottom: Math.max(insets.bottom, 16) }}>
-        <Button title="创建定时任务" size="lg" busy={busy} disabled={!client || !options.prompt.trim() || (local && options.execution.kind === 'new-session' && !options.runtime)} onPress={() => void create()} />
+        <Button title="创建定时任务" size="lg" busy={busy} disabled={!client || !options.prompt.trim() || (options.execution.kind === 'new-session' && !options.runtime)} onPress={() => void create()} />
       </View>
     </KeyboardViewport>
     <ProjectPickerSheet key={pickerKey} local={local} visible={picking} value={options.folderPath || null} projects={projects ?? []} loading={projects === null && !projectsError} error={projectsError} onPick={path => { edit({ folderPath: path ?? '' }); setPicking(false) }} onClose={() => setPicking(false)} />

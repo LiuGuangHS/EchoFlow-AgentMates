@@ -30,11 +30,12 @@ export function ScheduleRow({
   const name = task.name || '未命名任务'
   const completed = task.scheduleState === 'completed'
   const line = latestRunLine(run, task, now)
+  const waiting = enabled && line.tone === 'attn'
   return (
     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12, padding: 14 }}>
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={`打开 ${name}`}
+        accessibilityLabel={waiting ? `打开 ${name}，${line.text}` : `打开 ${name}`}
         onPress={onOpen}
         style={({ pressed }) => ({ flex: 1, minWidth: 0, gap: 3, opacity: pressed ? 0.6 : 1 })}
       >
@@ -49,7 +50,9 @@ export function ScheduleRow({
           extras={[scheduleTarget(task, phoneProject), completed ? '已完成' : enabled ? '' : '已暂停']}
           color={enabled ? colors.ink2 : colors.ink3}
         />
-        {enabled && <DotLine tone={line.tone} text={line.text} />}
+        {waiting ? (
+          <Text style={{ ...type.meta, color: colors.ink2 }}>{line.text}</Text>
+        ) : enabled && <DotLine tone={line.tone} text={line.text} />}
       </Pressable>
       {!completed && (
         <Switch

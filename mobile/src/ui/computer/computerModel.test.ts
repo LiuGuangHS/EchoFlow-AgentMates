@@ -4,6 +4,7 @@ import {
   activitySummary,
   computerStatus,
   connectionAddress,
+  connectionEndpoint,
   connectionMethod,
   defaultsFootnote,
   desktopOnlyText,
@@ -42,6 +43,10 @@ test('connection rows name the method and show host:port', () => {
   expect(connectionAddress(lan)).toBe('192.168.1.8:3600')
   expect(connectionAddress(remote)).toBe('haha.example.com')
   expect(connectionAddress({ url: 'not a url' })).toBe('not a url')
+  expect(connectionEndpoint({ url: 'http://[::1]:3600' })).toEqual({
+    address: '[::1]:3600', hostname: '[::1]', suffix: ':3600',
+  })
+  expect(connectionEndpoint(remote).suffix).toBe('')
 })
 
 test('public authorization countdown rounds up and is hidden on LAN', () => {
@@ -71,6 +76,15 @@ test('background activity never claims idle when some sessions were unreadable',
 test('desktop-only footnote keeps the shared list and points to the desktop', () => {
   expect(desktopOnlyText).toContain(desktopOnly)
   expect(desktopOnlyText).toContain('在电脑上打开 EchoFlow AgentMates')
+})
+
+test('removing a paired computer shows its address and port without URL credentials or paths', () => {
+  const text = removeConfirmText({ name: 'MacBook Pro', url: 'https://desk.example.com:8444/remote?token=fixture' })
+  expect(text.title).toBe('移除「MacBook Pro」？')
+  expect(text.message).toStartWith('desk.example.com:8444\n')
+  expect(text.message).not.toContain('https://')
+  expect(text.message).not.toContain('fixture')
+  expect(text.message).toContain('电脑上的会话会保留')
 })
 
 test('removing a computer quotes its name in the confirmation', () => {

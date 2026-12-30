@@ -37,7 +37,7 @@ export type SessionUsageStats = {
   /** 仅展示服务商返回的金额或没有已知报价缺口的估算。 */
   cost?: string
   costKind?: UsageCost['costKind'] | 'unknown' | 'includes-unknown'
-  modelCosts?: Array<UsageCost & { model: string }>
+  modelCosts?: (UsageCost & { model: string })[]
 }
 
 const record = (value: unknown): Record<string, unknown> | null =>

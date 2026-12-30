@@ -152,7 +152,59 @@ test('an invalid desktop or failed core replacement preserves the previously ins
   expect(readFileSync(join(installed, entry), 'utf8')).toBe('import "./lazy.js"')
 })
 
-test('core-only and ordinary prebuilds remove both stale renderers and preserve other assets', async () => {
+test('a fresh paired prebuild installs the full desktop without native libraries', async () => {
+  const { android, desktop, installed } = desktopFixture()
+  await prebuild(android, undefined, desktop)
+  expect(existsSync(join(android, 'app/src/main/jniLibs'))).toBe(false)
+  for (const file of ['index.html', 'assets/index-1.js', 'assets/lazy.js', 'fonts/inter.woff2']) {
+    expect(readFileSync(join(installed, file))).toEqual(readFileSync(join(desktop, file)))
+  }
+})
+
+test('switching to a paired build replaces the desktop and retires the sidecar and legacy workspace', async () => {
+  const { android, dir, desktop, assets, installed, dest, binary } = desktopFixture()
+  await prebuild(android, dir, desktop)
+  const workspace = join(assets, 'workspace')
+  mkdirSync(workspace)
+  writeFileSync(join(workspace, 'index.html'), 'legacy')
+  writeFileSync(join(assets, 'other.txt'), 'preserve')
+  await expect(prebuild(android, undefined, 'desktop')).rejects.toThrow('DESKTOP_DIR')
+  writeFileSync(join(desktop, 'index.html'), desktopEntry('production'))
+  await expect(prebuild(android, undefined, desktop)).rejects.toThrow('phone-workspace')
+  expect(readFileSync(dest)).toEqual(binary)
+  expect(readFileSync(join(workspace, 'index.html'), 'utf8')).toBe('legacy')
+  expect(readFileSync(join(installed, 'index.html'), 'utf8')).toBe(desktopEntry('phone-workspace'))
+
+  writeFileSync(join(desktop, 'index.html'), desktopEntry('phone-workspace'))
+  writeFileSync(join(desktop, 'assets/index-1.js'), 'export default 2')
+  rmSync(join(desktop, 'assets/lazy.js'))
+  await prebuild(android, undefined, desktop)
+  expect(existsSync(dest)).toBe(false)
+  expect(existsSync(workspace)).toBe(false)
+  expect(existsSync(join(installed, 'assets/lazy.js'))).toBe(false)
+  expect(readFileSync(join(installed, 'assets/index-1.js'), 'utf8')).toBe('export default 2')
+  expect(readFileSync(join(assets, 'other.txt'), 'utf8')).toBe('preserve')
+
+  await prebuild(android)
+  expect(existsSync(installed)).toBe(false)
+  await prebuild(android, undefined, desktop)
+  expect(existsSync(dest)).toBe(false)
+  expect(existsSync(join(installed, 'index.html'))).toBe(true)
+})
+
+test('a failed sidecar removal rolls back the paired renderer switch', async () => {
+  const { android, dir, desktop, assets, installed, dest } = desktopFixture()
+  await prebuild(android, dir, desktop)
+  mkdirSync(join(assets, 'workspace'))
+  writeFileSync(join(desktop, 'assets/index-1.js'), 'export default 2')
+  rmSync(dest)
+  mkdirSync(dest)
+  await expect(prebuild(android, undefined, desktop)).rejects.toThrow()
+  expect(readFileSync(join(installed, 'assets/index-1.js'), 'utf8')).toBe('import "./lazy.js"')
+  expect(existsSync(join(assets, 'workspace'))).toBe(true)
+})
+
+test('prebuilds without a desktop input remove both stale renderers and preserve other assets', async () => {
   const { android, dir, desktop, assets, installed, dest, binary } = desktopFixture()
   const workspace = join(assets, 'workspace')
   mkdirSync(assets, { recursive: true })
@@ -162,7 +214,7 @@ test('core-only and ordinary prebuilds remove both stale renderers and preserve 
     mkdirSync(join(workspace, 'assets'), { recursive: true })
     writeFileSync(join(workspace, 'index.html'), '<head></head>')
     writeFileSync(join(workspace, 'assets/stale.js'), 'stale')
-    await prebuild(android, runtime, runtime ? undefined : desktop)
+    await prebuild(android, runtime)
     expect(existsSync(workspace)).toBe(false)
     expect(existsSync(installed)).toBe(false)
     expect(readFileSync(join(assets, 'other.txt'), 'utf8')).toBe('preserve')

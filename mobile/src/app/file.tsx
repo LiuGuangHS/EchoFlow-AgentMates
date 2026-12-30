@@ -61,7 +61,7 @@ const DOWNLOAD_TIMEOUT_MS = 30000
 function FilePage({ hostId, id, path }: { hostId: string; id: string; path: string }) {
   const colors = useColors()
   const local = hostId === phoneId
-  const canSave = local && Platform.OS === 'android'
+  const canSave = Platform.OS === 'android'
   const { host, client, credential, error: connectionError } = useConnection(hostId)
   const root = `/api/sessions/${encodeURIComponent(id)}/workspace`
   const resource = useFocusedResource(

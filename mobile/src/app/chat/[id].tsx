@@ -14,7 +14,7 @@ import { useApp, useConnection } from '../../state/AppContext'
 import { phoneId } from '../../core/localRuntime'
 import { isH5, reconnectH5 } from '../../state/h5'
 import { useDashboard } from '../../state/DashboardContext'
-import { createChatState, sameReferences, type ChatState } from '../../core/chat'
+import { createChatState, sameReferences, validateCliInputSize, type ChatState } from '../../core/chat'
 import { approvalKey, selectToolApproval, takeNotificationApproval, watchToolApprovals } from '../../core/approvalHandoff'
 import { ChatRecovery } from '../../core/chatRecovery'
 import { setSessionArchived } from '../../core/sessionArchive'
@@ -32,7 +32,7 @@ import {
   runtimeChoices,
   runtimeMatches,
 } from '../../core/chatActions'
-import { clearPendingTask, peekPendingTask, pendingTaskDraft, takePendingTask, type PendingTask } from '../../core/pendingTask'
+import { clearPendingTask, matchesPendingTarget, peekPendingTask, pendingTaskDraft, takePendingTask, type PendingTask } from '../../core/pendingTask'
 import { equivalentChatItem, SessionTransport, type ConnectionState, type SocketLike } from '../../core/sessionTransport'
 import { sessionHistory } from '../../core/historyCache'
 import { foregroundTransitions } from '../../core/appVisibility'
@@ -50,6 +50,7 @@ import {
 } from '../../core/operations'
 import type { ChatItem, ClientMessage, PermissionMode, PermissionRequest, Session } from '../../core/types'
 import { Approval } from '../../ui/Approval'
+import { ApprovalDrafts, type ApprovalDraft } from '../../ui/decision/approvalDraft'
 import { validApprovalIdentity } from '../../ui/approvalData'
 import { teamLaunchNotice, teamPlanSurface, teamRuntime } from '../../core/teamPlan'
 import { teamStopTarget } from '../../../../src/shared/stopTarget'
@@ -88,9 +89,11 @@ import {
   FloatingButton,
   Icon,
   InlineError,
+  Input,
   Mono,
   NavBar,
   ScreenView,
+  Sheet,
   Spinner,
   Toast,
   goBack,
@@ -114,6 +117,7 @@ import {
   saveComposerDraft,
   withdrawQueuedComposer,
   type ComposerQueueState,
+  type QueuedMessage,
   type QueueGate,
 } from '../../ui/chat/queue'
 import { MessageMenu, type MessageAction } from '../../ui/chat/MessageMenu'
@@ -150,6 +154,7 @@ type EditPreview = RewindPreview & {
   team: boolean
   expectedContent: string
   submitted?: boolean
+  retryOnly?: boolean
 }
 type TaskHandoff = {
   task?: PendingTask
@@ -257,7 +262,7 @@ function ChatSession({
   const [loaded, setState] = useState<ChatState & {
     owner?: ApiClient
     taskNotifications?: unknown[]
-    approval?: ReturnType<typeof selectToolApproval>
+    approval?: NonNullable<ReturnType<typeof selectToolApproval>> & { draft: ApprovalDraft }
   }>(() => createChatState(id))
   const state: typeof loaded = loaded.owner && loaded.owner !== client ? createChatState(id) : loaded
   const [connection, setConnection] = useState<ConnectionState>('connecting')
@@ -357,7 +362,10 @@ function ChatSession({
       return
     }
     const item = value.items.findLast(item => item.id === receipt.item.id)
-    if (item?.pending) return
+    if (item?.pending) {
+      receipt.item = item
+      return
+    }
     // 服务端拒绝会解除 pending，但这条本地消息仍在等回放确认。
     if (item?.delivery === 'uncertain' || (item?.awaitingReplay && value.error)) {
       if (receipt.phase === 'pending') {
@@ -412,17 +420,23 @@ function ChatSession({
   }, [registryReady, host, selectedId, connectionError])
 
   const registration = useRef<ReturnType<typeof registerSessionSender> | undefined>(undefined)
-  const activeApproval = useRef<ReturnType<typeof selectToolApproval>>(undefined)
+  const activeApproval = useRef<typeof loaded.approval>(undefined)
+  const [approvalDrafts] = useState(() => new ApprovalDrafts())
   useEffect(() => {
     // An H5 page authenticated by its cookie or loopback address has credential ''.
     if (!client || credential === undefined) return
     let alive = true
+    let requests: ChatState['permissions'] | undefined
     // 同一请求离开后再显示、重连或明确拒绝后，都需要用户在当前卡片重新选择。
     function selectApproval(value: ChatState) {
+      if (requests !== value.permissions) {
+        requests = value.permissions
+        approvalDrafts.reconcile(requests)
+      }
       const next = selectToolApproval(hostId, value)
       const previous = activeApproval.current
       if (previous?.request !== next?.request || previous?.index !== next?.index || previous?.waiting !== next?.waiting)
-        activeApproval.current = next
+        activeApproval.current = next && { ...next, draft: approvalDrafts.forRequest(next.request) }
       return activeApproval.current
     }
     function refreshApproval() {
@@ -593,6 +607,7 @@ function ChatSession({
     return () => {
       alive = false
       activeApproval.current = undefined
+      approvalDrafts.reconcile([])
       stopApprovals()
       registered()
       registration.current = undefined
@@ -608,7 +623,7 @@ function ChatSession({
       channel.dispose()
       if (transport.current === channel) transport.current = null
     }
-  }, [client, credential, hostId, id, local, refreshDashboard, revision])
+  }, [client, credential, hostId, id, local, refreshDashboard, revision, approvalDrafts])
 
   const ready = connection === 'ready'
   const workbenchClient = ready && workbench?.client === client ? client : null
@@ -678,7 +693,7 @@ function ChatSession({
   const flushQueue = useEffectEvent(() => {
     const next = queue[0]
     if (!next || next.target !== target || !canFlushQueue(queueGate, focused.current)) return
-    if (dispatch(next.message, () => {})) {
+    if (dispatch(next.message, () => {}, restoreRejected(next))) {
       removeQueued(next.id)
       showLatest()
     }
@@ -708,6 +723,15 @@ function ChatSession({
     const restored = withdrawQueuedComposer(draftKey, current, drafts, ids)
     if (restored !== current) replaceComposer(restored)
   }, [draftKey, drafts, draftOwner, replaceComposer])
+  function restoreRejected(item: QueuedMessage) {
+    const channel = transport.current
+    return () => {
+      if (!mounted.current || transport.current !== channel || draftOwner.aborted || deleted.current) return
+      const current = leaving.current
+      restoreQueue({ ...current, queue: [item, ...current.queue.filter(entry => entry !== item)] }, [item.id])
+      showNotice('这条消息未送达，已退回输入框。')
+    }
+  }
   useEffect(() => {
     if (!queue.some(item => item.target !== target)) return
     restoreQueue(leaving.current)
@@ -729,9 +753,9 @@ function ChatSession({
     }, [restoreQueue])
   )
   function sendQueuedNow(itemId: string) {
-    const item = queue.find((value) => value.id === itemId)
+    const item = leaving.current.queue.find((value) => value.id === itemId)
     if (!item || item.target !== target || !ready || state.turnActive || waitingForDecision || pendingUser) return
-    if (dispatch(item.message)) {
+    if (dispatch(item.message, setError, restoreRejected(item))) {
       removeQueued(itemId)
       showLatest()
     }
@@ -744,22 +768,18 @@ function ChatSession({
         runtimeTarget(channel.state) !== target || draftOwner.aborted || deleted.current) return
     const runId = state.runtimeUsage?.runId
     if (agy && (!runId || agy.state !== 'active')) return
+    const onRejected = restoreRejected(item)
     const guide = agy && runId ? {
       runId,
       guideId: newStreamId(Platform.OS === 'web' ? globalThis.crypto : { getRandomValues }),
-      onRejected() {
-        if (transport.current !== channel || draftOwner.aborted || deleted.current) return
-        const current = leaving.current
-        restoreQueue({ ...current, queue: [item, ...current.queue.filter(entry => entry !== item)] }, [item.id])
-        showNotice('这次引导未生效，消息已退回输入框。')
-      },
+      onRejected,
     } : undefined
-    if (channel.steer(item.message, guide)) {
+    if (channel.steer(item.message, guide, onRejected)) {
       removeQueued(itemId)
       showLatest()
       return
     }
-    if (!guide && !state.turnActive && dispatch(item.message)) {
+    if (!guide && !state.turnActive && dispatch(item.message, setError, onRejected)) {
       removeQueued(itemId)
       showLatest()
       return
@@ -935,6 +955,25 @@ function ChatSession({
     return () => controller.abort()
   }, [client, id, backgroundKey])
 
+  function sendEditedMessage(edit: EditPreview, message: ReturnType<typeof buildComposerMessage>) {
+    const channel = transport.current
+    const onRejected = () => {
+      if (!mounted.current || draftOwner.aborted || deleted.current || transport.current !== channel || activeEdit.current) return
+      // The rewind already succeeded. Keep this edit separate from the current composer.
+      const retry = { ...edit, retryOnly: true, epoch: connectionEpoch.current }
+      activeEdit.current = retry
+      setRewindPreview(retry)
+      setEditText(edit.team ? stripAgentTeamRequest(message.content).content : message.content)
+      setSheetError('')
+      setPanel('edit')
+    }
+    if (!channel?.send(message, { onRejected })) throw new Error('回退后未能发送，请复制修改内容并核对会话。')
+    activeEdit.current = undefined
+    handoff.current = { phase: 'done' }
+    setPanel(null)
+    setRewindPreview(null)
+  }
+
   const deliverPendingTask = useEffectEvent(() => {
     const value = handoff.current
     const { task, edit } = value
@@ -957,7 +996,8 @@ function ChatSession({
       live.items.some(item => persistedMessageId(item) === edit.target.targetUserMessageId)
     )
     if (busy || workspaceMissing || staleEdit ||
-        (!edit && (agy || session.id !== id || client?.host.id !== hostId || session.messageCount > 0 || lastUser))) {
+        (!edit && (agy || session.id !== id || client?.host.id !== hostId || lastUser ||
+          !task || !matchesPendingTarget(task, client, session, live?.permissionMode ?? state.permissionMode)))) {
       value.phase = 'failed'
       if (edit) setSheetError('会话或回退目标已变化，修改内容未发送。请复制保存后核对会话。')
       else setNotice('首条任务留在输入框里了，确认会话状态后再发送。')
@@ -982,20 +1022,23 @@ function ChatSession({
         task.content, task.attachments, false, sessionTargets(task.references, hostId, id)
       ))
       if (!message) return
-      validateMessageSize(message, edit?.client.host.auth ?? host?.auth ?? 'lan')
+      validateCliInputSize(message, edit?.client.host.auth ?? host?.auth ?? 'lan')
       value.phase = 'done'
-      if (!transport.current?.send(message, { firstTask: !edit })) {
-        throw new Error(edit ? '回退后未能发送，请复制修改内容并核对会话。' : '首条任务没发出去，确认连接后手动发送。')
-      }
       if (edit) {
-        handoff.current = { task: undefined, phase: 'done' }
-        setPanel(null)
-        setRewindPreview(null)
+        sendEditedMessage(edit, message)
         return
       }
-      const pending = transport.current.state.items.at(-1)
+      const channel = transport.current
       const submitted = leaving.current
+      let cleared: ComposerQueueState
+      const onRejected = () => {
+        if (transport.current === channel && leaving.current === cleared) changeDraft(submitted)
+      }
+      if (!channel?.send(message, { firstTask: true, onRejected }))
+        throw new Error('首条任务没发出去，确认连接后手动发送。')
+      const pending = channel.state.items.at(-1)
       clearDraft()
+      cleared = leaving.current
       if (pending?.type === 'user' && pending.pending)
         firstDelivery.current = { item: pending, submitted, phase: 'pending' }
     } catch (e) {
@@ -1056,7 +1099,7 @@ function ChatSession({
   }, [ready, registryReady, notificationTap, state])
 
   /** 发出一条指令；失败原因写到调用处给的位置，同一个错误只显示一次。 */
-  function dispatch(message: ClientMessage, report: (message: string) => void = setError) {
+  function dispatch(message: ClientMessage, report: (message: string) => void = setError, onRejected?: () => void) {
     report('')
     try {
       const live = transport.current?.state
@@ -1064,7 +1107,7 @@ function ChatSession({
         report('会话运行环境已变化，请核对后重试。')
         return false
       }
-      const sent = transport.current?.send(message) ?? false
+      const sent = transport.current?.send(message, onRejected ? { onRejected } : undefined) ?? false
       if (!sent) report('操作还没发出。等会话同步完成，或核对当前任务状态。')
       return sent
     } catch (e) {
@@ -1228,25 +1271,18 @@ function ChatSession({
       const message = buildComposerMessage(serializeComposer(draft, references), attachments, team, sessionTargets(references, hostId, id))
       const blocked = runtimeInputError(agy, message)
       if (blocked) throw new Error(blocked)
-      validateMessageSize(message, host?.auth ?? 'lan')
+      if (agy) validateMessageSize(message, host?.auth ?? 'lan')
+      else validateCliInputSize(message, host?.auth ?? 'lan')
+      const item = {
+        id: `queued-${++queueSeq.current}`, target, text: draft.trim(), attachments, team, references, message,
+      }
       if (busy) {
         if (approval) return false
-        clearDraft([
-          ...queue,
-          {
-            id: `queued-${++queueSeq.current}`,
-            target,
-            text: draft.trim(),
-            attachments,
-            team,
-            references,
-            message,
-          },
-        ])
+        clearDraft([...queue, item])
         setError('')
         return true
       }
-      if (dispatch(message)) {
+      if (dispatch(message, setError, restoreRejected(item))) {
         clearDraft()
         showLatest()
         setNotice('')
@@ -1410,6 +1446,12 @@ function ChatSession({
     if (!matchesEditRuntime(rewindPreview, current, runtime)) {
       return '会话运行环境已变化，请核对后重试。'
     }
+    if (rewindPreview.retryOnly) {
+      if (client !== rewindPreview.client || session.id !== id || current.sessionId !== id ||
+          current.items.some(item => persistedMessageId(item) === rewindPreview.target.targetUserMessageId))
+        return '会话已变化，请复制修改内容后核对会话。'
+      return
+    }
     if (client !== rewindPreview.client || session.id !== id || current.sessionId !== id || !current.items.some(item =>
       persistedMessageId(item) === rewindPreview.target.targetUserMessageId &&
       item.editableText === rewindPreview.expectedContent && sameReferences(item.sessionReferences, rewindPreview.sessionReferences)
@@ -1429,7 +1471,11 @@ function ChatSession({
       const blocked = editBlockedReason(channel.state)
       if (blocked) throw new Error(blocked)
       message = buildComposerMessage(editText, [], rewindPreview.team, rewindPreview.sessionReferences)
-      validateMessageSize(message, client.host.auth)
+      validateCliInputSize(message, client.host.auth)
+      if (rewindPreview.retryOnly) {
+        sendEditedMessage(rewindPreview, message)
+        return
+      }
     } catch (error) {
       setSheetError(errorText(error))
       return
@@ -2086,8 +2132,10 @@ function ChatSession({
               />
             ) : (
               <Approval
-                key={approvalKey(approval)}
+                key={state.approval?.draft.key}
                 request={approval}
+                draft={state.approval?.draft}
+                submitted={!!state.approval?.waiting || !!approval.submitting}
                 ownerKey={legacyOwner}
                 client={client}
                 runtime={runtime}
@@ -2363,7 +2411,13 @@ function ChatSession({
           copy(selectText)
         }}
       />
-      <EditResendSheet
+      {rewindPreview?.retryOnly ? (
+        <Sheet visible={panel === 'edit'} onClose={closePanel} title="已回退，修改内容未送达">
+          <Input variant="card" value={editText} onChangeText={setEditText} accessibilityLabel="修改后的消息" multiline />
+          <InlineError text={editBlocked || sheetError} />
+          <Button title="发送修改内容" disabled={!!editBlocked || !editText.trim()} onPress={() => void resendEdit()} />
+        </Sheet>
+      ) : <EditResendSheet
         visible={panel === 'edit' && !!rewindPreview}
         onClose={closePanel}
         value={editText}
@@ -2375,7 +2429,7 @@ function ChatSession({
         disabledReason={editBlocked}
         error={sheetError}
         onConfirm={() => void resendEdit()}
-      />
+      />}
     </ScreenView>
     </ToolImageLoaderContext.Provider>
   )

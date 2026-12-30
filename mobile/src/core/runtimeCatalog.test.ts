@@ -15,6 +15,7 @@ import {
   runtimeModelSelection,
   runtimeSourceName,
   savedProviderModels,
+  savePhoneModel,
   saveRuntimeDefaults,
   type Provider,
   type ProviderPreset,
@@ -50,6 +51,9 @@ function clientFixture(
     globalAuthOnly?: boolean
     auth?: 'lan' | 'remote'
     providers?: Provider[]
+    currentProviderId?: string | null
+    catalogProviderId?: string
+    selectedModelId?: string
   } = {}
 ) {
   const requests: string[] = []
@@ -74,7 +78,11 @@ function clientFixture(
         providers,
         activeId: 'custom-active',
       }
-    else if (url.pathname === '/api/models/current') body = { model: { id: 'active-model' } }
+    else if (url.pathname === '/api/models/current') body = {
+      model: { id: 'active-model', context: '1m' },
+      providerId: options.currentProviderId,
+      selectedModelId: options.selectedModelId,
+    }
     else if (url.pathname === '/api/effort') body = { level: 'medium' }
     else if (url.pathname === '/api/models')
       body = {
@@ -85,7 +93,7 @@ function clientFixture(
             supportedReasoningEfforts: ['medium'],
           },
         ],
-        provider: { id: 'custom-active', name: 'Custom' },
+        provider: { id: options.catalogProviderId ?? 'custom-active', name: 'Custom' },
       }
     else if (url.pathname === '/api/providers/presets')
       body = { presets: providerPresets }
@@ -127,6 +135,19 @@ function clientFixture(
 }
 
 describe('runtime choices use desktop provider identities and capability contracts', () => {
+  test.each([{ currentProviderId: null }, { currentProviderId: 'other' }, { catalogProviderId: 'other' }])(
+    'does not offer a default whose provider changed between reads (%j)', async options => {
+      const { client } = clientFixture(options)
+      await expect(loadRuntimeDirectory(client, signal(), true)).rejects.toMatchObject({ status: 409 })
+    },
+  )
+
+  test('current default honors an explicit model suffix without deriving it from capacity', async () => {
+    const { client } = clientFixture({ selectedModelId: 'active-model:1m', currentProviderId: 'custom-active' })
+    const directory = await loadRuntimeDirectory(client, signal(), true)
+    expect(directory.current?.modelId).toBe('active-model:1m')
+  })
+
   test('model settings load the selected device defaults and directory in one pass', async () => {
     const { client, requests } = clientFixture()
     const directory = await loadRuntimeDirectory(client, signal(), true)
@@ -158,6 +179,136 @@ describe('runtime choices use desktop provider identities and capability contrac
       {},
       { modelId: 'official', expectedProviderId: null },
     ])
+  })
+
+  test.each(['create', 'key'])('phone save and use keeps a later choice after a delayed %s receipt', async mode => {
+    const existing = { ...provider('phone-local'), hasApiKey: true }
+    const writes: string[] = []
+    let activeId = 'previous'
+    const client = new ApiClient({ name: 'Phone', id: '@phone', auth: 'lan', url: 'http://127.0.0.1:41911' }, 'fixture', {
+      fetch: async (input, init) => {
+        const path = new URL(input).pathname
+        if (init.method === 'GET') return Response.json({ activeId, providers: [existing] })
+        writes.push(init.method + ' ' + path)
+        const body = JSON.parse(String(init.body))
+        if (body.models) {
+          const receipt = body.activateOnSave === true
+            ? { modelSelectionCommitted: true, committedModelId: existing.models.main }
+            : {}
+          activeId = 'chosen-later'
+          return Response.json({ provider: existing, ...receipt })
+        }
+        activeId = existing.id
+        return Response.json({ ok: true })
+      },
+    })
+    await savePhoneModel(client, {
+      name: existing.name, model: existing.models.main!, baseUrl: existing.baseUrl, apiKey: 'fixture-new', apiFormat: 'anthropic',
+    }, mode === 'create' ? undefined : existing)
+    expect(activeId).toBe('chosen-later')
+    expect(writes).toEqual([mode === 'create' ? 'POST /api/providers' : 'PUT /api/providers/phone-local'])
+  })
+
+  test('a missing phone save receipt on a capable host stops before reactivating the edited provider', async () => {
+    const existing = { ...provider('phone-local'), hasApiKey: true }
+    const writes: string[] = []
+    const client = new ApiClient({ name: 'Phone', id: '@phone', auth: 'lan', url: 'http://127.0.0.1:41911' }, 'fixture', {
+      fetch: async (input, init) => {
+        if (init.method === 'GET') return Response.json({
+          activeId: 'chosen-later', providers: [existing], selectModelOnActivation: true,
+        })
+        writes.push(init.method + ' ' + new URL(input).pathname)
+        return Response.json({ provider: existing, modelSelectionCommitted: true })
+      },
+    })
+    await expect(savePhoneModel(client, {
+      model: existing.models.main!, baseUrl: existing.baseUrl, apiFormat: 'anthropic', apiKey: 'fixture',
+    }, existing)).rejects.toMatchObject({ code: 'INVALID_RESPONSE' })
+    expect(writes).toEqual(['PUT /api/providers/phone-local'])
+  })
+
+  test.each(['saved', null])('a non-main activation preserves a later selection on a capable %s host', async providerId => {
+    const writes: string[] = []
+    let current = 'old'
+    const client = new ApiClient({ name: 'Desk', id: 'computer', auth: 'remote', url: 'https://fixture.invalid' }, 'fixture', {
+      fetch: async (input, init) => {
+        const path = new URL(input).pathname
+        if (init.method === 'GET') return Response.json({ activeId: 'old', selectModelOnActivation: true })
+        writes.push(init.method + ' ' + path)
+        const body = JSON.parse(String(init.body))
+        if (init.method === 'POST') {
+          current = 'chosen-later'
+          return Response.json({ ok: true, modelSelectionCommitted: true, committedModelId: body.selectModelId ?? 'main' })
+        }
+        current = body.modelId
+        return Response.json({ ok: true })
+      },
+    })
+    await saveRuntimeDefaults(client, { providerId, modelId: 'fast:1m' })
+    expect(current).toBe('chosen-later')
+    expect(writes).toEqual(['POST /api/providers/' + (providerId === null ? 'official' : 'saved/activate')])
+  })
+
+  test('a missing selection receipt on a capable host stops before any follow-up writes', async () => {
+    const writes: string[] = []
+    const client = new ApiClient({ name: 'Desk', id: 'computer', auth: 'remote', url: 'https://fixture.invalid' }, 'fixture', {
+      fetch: async (input, init) => {
+        if (init.method === 'GET') return Response.json({ activeId: 'old', selectModelOnActivation: true })
+        writes.push(init.method + ' ' + new URL(input).pathname)
+        return Response.json({ ok: true, modelSelectionCommitted: true })
+      },
+    })
+    await expect(saveRuntimeDefaults(client, { providerId: 'other', modelId: 'fast', effortLevel: 'medium' }))
+      .rejects.toMatchObject({ code: 'INVALID_RESPONSE' })
+    expect(writes).toEqual(['POST /api/providers/other/activate'])
+  })
+
+  test.each(['saved', null])('activation receipt preserves a later model choice for %s and still saves effort', async providerId => {
+    const activation = providerId === null ? '/api/providers/official' : '/api/providers/saved/activate'
+    const writes: string[] = []
+    let current = 'old'
+    const client = new ApiClient({ name: 'Desk', id: 'computer', auth: 'remote', url: 'https://fixture.invalid' }, 'fixture', {
+      fetch: async (input, init) => {
+        const path = new URL(input).pathname
+        if (init.method === 'GET') return Response.json({ activeId: 'previous' })
+        writes.push(init.method + ' ' + path)
+        if (path === activation) {
+          const receipt = { ok: true, modelSelectionCommitted: true, committedModelId: 'main:1m' }
+          // A second device picks a different model before this response arrives.
+          current = 'later'
+          return Response.json(receipt)
+        }
+        if (path === '/api/models/current') current = JSON.parse(String(init.body)).modelId
+        if (path === '/api/effort') expect(JSON.parse(String(init.body))).toEqual({ level: 'medium', expectedProviderId: providerId })
+        return Response.json({ ok: true })
+      },
+    })
+    await saveRuntimeDefaults(client, { providerId, modelId: 'main:1m', effortLevel: 'medium' })
+    expect(current).toBe('later')
+    expect(writes).toEqual(['POST ' + activation, 'PUT /api/effort'])
+  })
+
+  test.each([
+    { modelSelectionCommitted: true },
+    { committedModelId: 'main:1m' },
+    { modelSelectionCommitted: false, committedModelId: 'main:1m' },
+    { modelSelectionCommitted: true, committedModelId: 'main' },
+    { modelSelectionCommitted: true, committedModelId: 'other:1m' },
+  ])('activation receipt still requires the requested model write for %j', async receipt => {
+    const models: unknown[] = []
+    const client = new ApiClient({ name: 'Desk', id: 'computer', auth: 'remote', url: 'https://fixture.invalid' }, 'fixture', {
+      fetch: async (input, init) => {
+        const path = new URL(input).pathname
+        if (init.method === 'GET') return Response.json({ activeId: 'previous' })
+        if (path === '/api/providers/saved/activate') return Response.json({ ok: true, ...receipt })
+        expect(path).toBe('/api/models/current')
+        expect(init.method).toBe('PUT')
+        models.push(JSON.parse(String(init.body)))
+        return Response.json({ ok: true })
+      },
+    })
+    await saveRuntimeDefaults(client, { providerId: 'saved', modelId: 'main:1m' })
+    expect(models).toEqual([{ modelId: 'main:1m', expectedProviderId: 'saved' }])
   })
 
   test('the Claude alias checks official authorization and binds to the active null identity', async () => {

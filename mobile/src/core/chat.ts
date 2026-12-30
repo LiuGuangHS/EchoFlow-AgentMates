@@ -1,8 +1,10 @@
 import type {
   ChatItem,
   ChatState as BaseChatState,
+  ClientMessage,
   HistoryEntry,
   HistoryPage,
+  Host,
   ServerEvent,
   ToolImage,
 } from './types'
@@ -12,6 +14,7 @@ import {
   parseImageMetadata,
   restoreFileReferences,
   restoreImageReplay,
+  validateMessageSize,
 } from './chatComposer'
 import { reduceSubagents } from './subagentLive'
 import { isTeammateEnvelope, teammateMessages } from './teammateEnvelope'
@@ -47,6 +50,7 @@ const string = (value: unknown): value is string => typeof value === 'string'
 const strings = (value: unknown): value is string[] =>
   Array.isArray(value) && value.every(string)
 const requestId = (value: unknown): value is string => string(value) && value.trim().length > 0
+const clientMessageId = (value: unknown) => string(value) && /^[\w-]{1,128}$/.test(value)
 const requestIds = (value: unknown) => value === undefined || (Array.isArray(value) && value.every(requestId))
 const permissionType = (value: unknown) => value === 'tool' || value === 'computer_use'
 const states = [
@@ -104,6 +108,8 @@ export function parseServerEvent(raw: unknown): ServerEvent | null {
   }
   const v = record(value)
   if (!v || !string(v.type)) return null
+  if ((v.type === 'status' || v.type === 'error') && v.clientMessageId !== undefined &&
+      !clientMessageId(v.clientMessageId)) return null
   let valid = false
   switch (v.type) {
     case 'stop_accepted':
@@ -773,6 +779,43 @@ function permissionStatus(state: ChatState): ChatState['status'] {
       : 'idle'
 }
 
+type UserInput = Extract<ClientMessage, { type: 'user_message' }>
+
+export function canIdentifyCliInput(message: UserInput) {
+  return message.guideId === undefined && message.replyAnchor === undefined &&
+    message.attachmentRequestId === undefined && message.nativeMessageUuid === undefined &&
+    !message.content.trimStart().startsWith('/')
+}
+
+/** Check the complete frame before creating a session or rewinding the original turn. */
+export function validateCliInputSize(message: UserInput, auth: Host['auth']) {
+  const reserved = 'x'.repeat(22) + '-' + Number.MAX_SAFE_INTEGER
+  validateMessageSize(canIdentifyCliInput(message) ? { ...message, clientMessageId: reserved } : message, auth)
+}
+
+// Mirror the server's pre-dispatch failures. Other errors can follow a consumed input.
+const startupRefusals = new Set([
+  'RUNTIME_BUSY', 'CLI_NOT_RUNNING', 'CLI_START_FAILED', 'CLI_SPAWN_FAILED', 'CLI_AUTH_REQUIRED',
+  'CLI_SESSION_CONFLICT', 'WORKDIR_INVALID', 'SESSION_DELETED', 'SESSION_ENGINE_UNAVAILABLE', 'LEAN_CAPABILITY_UNAVAILABLE',
+])
+const admissionRefusals = new Set([
+  'MIGRATION_IN_PROGRESS', 'SESSION_ADMISSION_CHANGED', 'SESSION_WORKER_CAPACITY', 'CONFLICT', 'USER_TURN_FAILED',
+])
+
+export function isCliInputRefusal(event: Extract<ServerEvent, { type: 'error' }>) {
+  return clientMessageId(event.clientMessageId) && event.replyAnchor === undefined && event.guideId === undefined &&
+    event.requestId === undefined && event.requestInstanceId === undefined && event.permissionType === undefined &&
+    event.approvalOutcome === undefined && event.attachmentAttemptId === undefined &&
+    !('attachmentRequestId' in event) && !('nativeMessageUuid' in event) &&
+    (event.retryable === undefined || typeof event.retryable === 'boolean') &&
+    (startupRefusals.has(event.code) || (event.retryable === true && admissionRefusals.has(event.code)))
+}
+
+// A status binds the turn, but only replay or history can supply an editable message ID.
+export function matchesInputReplay(item: ChatItem & { expectedReplayUuid?: string }, uuid?: string) {
+  return item.expectedReplayUuid === undefined || item.expectedReplayUuid === uuid
+}
+
 /** Local user intent, separate from server events. Call only after socket.send succeeds. */
 export function appendPendingUserMessage(
   state: ChatState,
@@ -782,7 +825,7 @@ export function appendPendingUserMessage(
   guideId?: string
 ): ChatState {
   return append(
-    { ...(guideId ? state : clearActive(state)), error: undefined },
+    { ...(guideId || state.turnActive ? state : clearActive(state)), error: undefined },
     {
       type: 'user',
       text,
@@ -1122,6 +1165,7 @@ function reduceChat(state: ChatState, event: ServerEvent): ChatState {
         // 回合先结束时 pending 会被清掉，但 awaitingReplay 还留着：回放晚到也要对回原消息。
         if (item.type !== 'user' || !(item.pending || item.awaitingReplay)) return false
         if (item.guideId !== event.guideId) return false
+        if (!matchesInputReplay(item, replay.sourceMessageId)) return false
         if (!sameReferences(item.sessionReferences, replay.sessionReferences)) return false
         if (item.text === event.content || item.text === restored.text) {
           matchedText = item.text
@@ -1234,7 +1278,7 @@ function reduceChat(state: ChatState, event: ServerEvent): ChatState {
         'LEAN_CAPABILITY_UNAVAILABLE',
         'SIDE_CHAT_RUNTIME_RESTART_UNAVAILABLE',
       ].includes(event.code)
-      const next = configurationRejected || event.requestId !== undefined
+      const next = configurationRejected || event.requestId !== undefined || isCliInputRefusal(event)
         ? state
         : {
             ...clearActive(state),

@@ -44,7 +44,7 @@ export function ScheduleList({ hostId, phoneProject }: { hostId: string; phonePr
             { signal }
           ),
         ])
-        return { tasks: tasks.tasks, runs: runs.runs }
+        return { tasks: tasks.tasks, runs: runs.runs, receivedAt: Date.now() }
       },
       [client, local]
     ),
@@ -52,7 +52,9 @@ export function ScheduleList({ hostId, phoneProject }: { hostId: string; phonePr
   )
   const [creating, setCreating] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
-  const now = useNow(true, 30000)
+  // 两次时钟更新之间也可能收到刚到期的任务，整页共用同一时刻。
+  const tick = useNow(true, 30000)
+  const now = new Date(Math.max(tick, resource.value?.receivedAt ?? tick))
   const tasks = resource.value?.tasks
   const runs = useMemo(() => latestByTask(resource.value?.runs ?? []), [resource.value])
   const server = useMemo(
@@ -103,7 +105,7 @@ export function ScheduleList({ hostId, phoneProject }: { hostId: string; phonePr
           title="定时任务"
           subtitle={local
             ? '请保持应用在前台。切到后台后，任务可能延迟或暂停。重新打开应用时会检查已到期任务。'
-            : `${host?.name ?? '电脑'} 开着、${PRODUCT_NAME} 在运行时，按计划指定的时区执行`}
+            : `${host?.name ?? '电脑'} 需开机并运行 ${PRODUCT_NAME}。旧计划按电脑本地时间执行，其他计划按指定时区执行。`}
           style={{ paddingBottom: 16 }}
         />
         <InlineError text={connectionError || resource.error} style={{ marginBottom: 12 }} />
@@ -120,7 +122,7 @@ export function ScheduleList({ hostId, phoneProject }: { hostId: string; phonePr
                     phoneProject={phoneProject}
                     run={runs.get(task.id)}
                     enabled={switches.value(task.id)}
-                    now={new Date(now)}
+                    now={now}
                     disabled={resource.busy || !client}
                     onOpen={() =>
                       router.push({

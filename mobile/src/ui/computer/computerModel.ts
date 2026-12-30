@@ -27,14 +27,17 @@ export function computerStatus(
 export const connectionMethod = (host: Pick<Host, 'auth'>) =>
   host.auth === 'lan' ? '局域网直连' : '公网访问'
 
-/** 连接地址的主机和端口；已保存的地址都校验过，解析失败只是展示兜底。 */
-export function connectionAddress(host: Pick<Host, 'url'>) {
+/** 单独保留端口，窄屏只收缩主机名。IPv6 的方括号由 URL 处理。 */
+export function connectionEndpoint(host: Pick<Host, 'url'>) {
   try {
-    return new URL(host.url).host
+    const { host: address, hostname, port } = new URL(host.url)
+    return { address, hostname, suffix: port ? `:${port}` : '' }
   } catch {
-    return host.url
+    return { address: host.url, hostname: host.url, suffix: '' }
   }
 }
+
+export const connectionAddress = (host: Pick<Host, 'url'>) => connectionEndpoint(host).address
 
 /** 公网授权剩余天数；局域网或没读到到期时间时为 null。 */
 export function remoteAuthLine(
@@ -94,10 +97,12 @@ export const desktopOnlyText = `${desktopOnly}。在电脑上打开 ${PRODUCT_NA
 
 /* ───────────── 移除 ───────────── */
 
-export function removeConfirmText(hostName: string) {
+export function removeConfirmText(host: string | Pick<Host, 'name' | 'url'>) {
+  const name = typeof host === 'string' ? host : host.name
+  const address = typeof host === 'string' ? '' : `${connectionAddress(host)}\n\n`
   return {
-    title: `移除「${hostName}」？`,
-    message:
+    title: `移除「${name}」？`,
+    message: address +
       '只删除手机上的连接，电脑上的会话会保留。电脑在线时会一并注销手机通知；连不上也能移除，那边的通知登记最长 30 天后失效。',
   }
 }

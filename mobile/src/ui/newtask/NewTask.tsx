@@ -32,8 +32,10 @@ import {
   type RecentProject,
   type RepositoryContext,
 } from '../../core/newTask'
-import { putPendingTask } from '../../core/pendingTask'
-import { buildComposerMessage, validateMessageSize } from '../../core/chatComposer'
+import { putPendingTask, takePendingTask } from '../../core/pendingTask'
+import { saveComposerDraft } from '../chat/queue'
+import { buildComposerMessage } from '../../core/chatComposer'
+import { validateCliInputSize } from '../../core/chat'
 import {
   readDefaultModel,
   runtimeProviderIdentity,
@@ -118,6 +120,7 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
   const [branch, setBranch] = useState<string | null>(null)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+  const [unopened, setUnopened] = useState<{ id: string; client: ApiClient }>()
   const [whereOpen, setWhereOpen] = useState(false)
   const [runOpen, setRunOpen] = useState(false)
   const computer = useComputerUse(local ? null : client)
@@ -125,7 +128,7 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
   const [review, setReview] = useState<{ request: FocusedRequest; requestId: string }>()
   const owner = useRef<typeof destination | null>(null)
   const creating = useRef<'checking' | 'posting' | 'unknown' | undefined>(undefined)
-  const submitted = useRef(false)
+  const submitted = useRef<false | 'created' | 'opened'>(false)
   const touchedPath = useRef(Boolean(initialDir || content || composer.parked))
   const openingPhoneProject = useRef(local && !!initialDir)
   const touchedRuntime = useRef(false)
@@ -263,7 +266,12 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
       currentDraft.current.editor === composer.editor && !store.owner.aborted && !submitted.current
   }
   function changeDraft(changes: Partial<Pick<typeof composer, 'draft' | 'project' | 'attachments' | 'references' | 'team'>>) {
-    if (!ownsEditor() || creating.current || !ensureCurrent()) return
+    if (!ownsEditor() || !ensureCurrent()) return
+    // The remove actions on chips stay available while the editor is locked.
+    if (creating.current && !(currentDraft.current === composer && (
+      (changes.attachments && changes.attachments.length < attachments.length) ||
+      (changes.references && changes.references.length < references.length) || changes.team === false
+    ))) return
     if (changes.project !== undefined) openingPhoneProject.current = false
     const previous = currentDraft.current
     const next = { ...previous, ...changes }
@@ -291,6 +299,23 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
   }
   const configureModel = () => openDeviceSettings(hostId, 'providers')
 
+  function openCreatedSession(id: string, creator: ApiClient) {
+    if (submitted.current !== 'created' || owner.current !== destination || creator !== client || store.owner.aborted) return false
+    const chat = { pathname: '/chat/[id]' as const, params: { id, host: hostId } }
+    submitted.current = 'opened'
+    try {
+      if (onPosting) router.push(chat)
+      else router.replace(chat)
+      setUnopened(undefined)
+      return true
+    } catch {
+      submitted.current = 'created'
+      setUnopened({ id, client: creator })
+      setError('会话已创建，但未能打开。请打开会话，核对记录和草稿后再发送。')
+      return false
+    }
+  }
+
   function closeReview(replace: boolean) {
     if (!review?.request.isCurrent()) return
     creation.invalidate()
@@ -317,6 +342,7 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
     const recovering = !!requestId && !replaceId
     const request = creation.begin()
     if (!request) return
+    let opened = false
     const isCurrent = () => request.isCurrent() && ownsEditor() && currentDraft.current === composer &&
       ensureCurrent() && store.requestId(composer.key) === requestId
     creating.current = 'checking'
@@ -326,7 +352,7 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
     setError('')
     try {
       const message = buildComposerMessage(serializeComposer(content, references), attachments, teamOn, sessionTargets(references, hostId))
-      validateMessageSize(message, client.host.auth)
+      validateCliInputSize(message, client.host.auth)
       if (local) {
         const provider = runtime?.config.providerId
         const query = provider ? '?providerId=' + encodeURIComponent(provider) : ''
@@ -359,26 +385,28 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
         ...(repository ? { repository } : {}),
       })
       if (!isCurrent()) {
-        if (request.isCurrent() && !store.owner.aborted) setError(unconfirmed)
+        if (request.isCurrent() && !store.owner.aborted)
+          setError(result?.sessionId ? '会话已创建，草稿已修改，首条消息未发送。请先核对最近会话。' : unconfirmed)
         return
       }
       if (typeof result?.sessionId !== 'string' || !result.sessionId.trim()) throw new Error(unconfirmed)
       // The team block travels inside the content; the chat page sends it unchanged.
-      putPendingTask(client.host.id, result.sessionId, {
+      const pending = putPendingTask(hostId, result.sessionId, {
+        target: { client, workDir: result.workDir ?? workDir, permissionMode: mode, agentProfile: profile },
         content: message.content,
         displayText: content,
         references,
         attachments,
         runtime: runtime?.config,
       })
-      submitted.current = true
+      submitted.current = 'created'
       store.clear(composer.key)
-      const chat = {
-        pathname: '/chat/[id]' as const,
-        params: { id: result.sessionId, host: client.host.id },
+      opened = openCreatedSession(result.sessionId, client)
+      if (!opened && !store.owner.aborted && takePendingTask(hostId, result.sessionId, pending)) {
+        saveComposerDraft(`${hostId}:${result.sessionId}`, {
+          draft: content, attachments, references, team: teamOn,
+        }, drafts)
       }
-      if (onPosting) router.push(chat)
-      else router.replace(chat)
     } catch (e) {
       if (!isCurrent()) return
       if (creating.current !== 'posting') {
@@ -397,7 +425,7 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
       onPosting?.(false)
       if (request.isCurrent()) {
         creating.current = undefined
-        setBusy(submitted.current)
+        setBusy(opened)
       }
     }
   }
@@ -478,6 +506,9 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
             onPress={() => setWhereOpen(true)}
           />}
           <InlineError text={failure} />
+          {unopened && unopened.client === client && (
+            <TextButton title="打开已创建的会话" onPress={() => openCreatedSession(unopened.id, unopened.client)} />
+          )}
           {phoneRows.length > 0 && (
             <View>
               <SectionHeader title="最近项目" style={{ paddingTop: 0 }} />
@@ -515,7 +546,7 @@ export function NewTask({ hostId, initialDir, onPosting, children }: {
           lean={lean}
           empty
           busy={busy}
-          disabled={!client || busy || (local && !workDir) || repo?.state === 'missing_workdir'}
+          disabled={!client || busy || !!unopened || (local && !workDir) || repo?.state === 'missing_workdir'}
           run={run}
           onOpenRun={() => setRunOpen(true)}
           onConfigureModel={local && !runtime ? configureModel : undefined}

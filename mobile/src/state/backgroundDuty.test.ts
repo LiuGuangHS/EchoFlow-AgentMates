@@ -47,6 +47,15 @@ test('the host list is pruned to the computers the phone still has', () => {
   expect(f.calls).toEqual(['retain:home,office'])
 })
 
+test('failed duty pruning retries only the latest registry before resuming workers', () => {
+  const f = fixture(2)
+  f.duty.retain(['home'])
+  f.duty.retain(['office'])
+  f.duty.setAppActive(true)
+  f.duty.setAppActive(true)
+  expect(f.calls).toEqual(['retain:office', 'active:true', 'active:true'])
+})
+
 test('a failed stop retries before the next foreground restart and skips a replaced pairing', () => {
   const f = fixture(1)
   const removed = new AbortController()

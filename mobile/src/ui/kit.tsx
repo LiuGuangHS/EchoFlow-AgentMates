@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react'
 import {
   AccessibilityInfo,
   ActivityIndicator,
@@ -37,8 +37,12 @@ export function useColors(): Colors {
   return useTheme().colors
 }
 
-function useReducedMotion() {
-  const [reduced, setReduced] = useState(false)
+export function useReducedMotion() {
+  // Web 弹层在进场动画结束时启用焦点和 Escape，首帧就要确定是否播放。
+  const [reduced, setReduced] = useState(() =>
+    Platform.OS === 'web' && typeof window !== 'undefined' &&
+    (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? true)
+  )
   useEffect(() => {
     let alive = true
     AccessibilityInfo.isReduceMotionEnabled()
@@ -50,7 +54,7 @@ function useReducedMotion() {
     )
     return () => {
       alive = false
-      sub.remove()
+      sub?.remove()
     }
   }, [])
   return reduced
@@ -345,7 +349,7 @@ export type ActionMenuItem =
   | 'separator'
 
 /**
- * “…”会话菜单：白底圆角 16、268 宽，一行 48 高，图标在左（X2 画板）。
+ * “…”会话菜单：白底圆角 16、268 宽，每行至少 48 高，图标在左（X2 画板）。
  * 和 {@link Menu} 的区别只在外观，锚点语义相同（相对整块屏幕）。
  */
 export function ActionMenu({
@@ -365,6 +369,14 @@ export function ActionMenu({
   header?: React.ReactNode
 }) {
   const colors = useColors()
+  const { width: windowWidth, height } = useWindowDimensions()
+  const insets = useSafeAreaInsets()
+  const bottom = height - Math.max(insets.bottom, simulatedPhoneChrome ? 34 : 16)
+  // 极短窗口把锚点上移，给一行操作和上下内边距留出空间。
+  const top = Math.max(insets.top, Math.min(anchor.top, bottom - 60))
+  const left = anchor.left === undefined ? undefined : Math.max(anchor.left, insets.left)
+  const right = left === undefined ? Math.max(anchor.right ?? 16, insets.right) : undefined
+  const availableWidth = windowWidth - (left ?? insets.left) - (right ?? insets.right)
   return (
     <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose} statusBarTranslucent>
       <Pressable
@@ -373,17 +385,20 @@ export function ActionMenu({
         onPress={onClose}
         style={{ flex: 1, backgroundColor: colors.scrim }}
       />
-      <View
+      <ScrollView
         accessibilityRole="menu"
+        keyboardShouldPersistTaps="handled"
+        contentContainerStyle={{ paddingVertical: 6 }}
         accessibilityViewIsModal
         onAccessibilityEscape={onClose}
         style={{
           position: 'absolute',
-          top: anchor.top,
-          right: anchor.left === undefined ? (anchor.right ?? 16) : undefined,
-          left: anchor.left,
-          width,
-          paddingVertical: 6,
+          top,
+          right,
+          left,
+          width: Math.max(0, Math.min(width, availableWidth)),
+          maxHeight: Math.max(0, bottom - top),
+          flexGrow: 0,
           backgroundColor: colors.card,
           borderRadius: 16,
           boxShadow: `0 10px 32px rgba(28,25,23,0.14), 0 2px 6px rgba(28,25,23,0.06), 0 0 0 1px ${colors.hair}`,
@@ -416,7 +431,7 @@ export function ActionMenu({
                 item.onPress()
               }}
               style={({ pressed }) => ({
-                height: 48,
+                minHeight: 48,
                 paddingHorizontal: 16,
                 flexDirection: 'row',
                 alignItems: 'center',
@@ -426,7 +441,7 @@ export function ActionMenu({
               })}
             >
               {item.icon ? <Icon name={item.icon} size={20} color={tint} strokeWidth={1.75} /> : null}
-              <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontSize: 16, color: tint }}>
+              <Text style={{ flex: 1, minWidth: 0, fontSize: 16, color: tint }}>
                 {item.label}
               </Text>
               {item.trailing ??
@@ -434,7 +449,7 @@ export function ActionMenu({
                   <View
                     style={{
                       minWidth: 22,
-                      height: 22,
+                      minHeight: 22,
                       paddingHorizontal: 7,
                       borderRadius: 11,
                       backgroundColor: colors.fill,
@@ -448,7 +463,7 @@ export function ActionMenu({
             </Pressable>
           )
         })}
-      </View>
+      </ScrollView>
     </Modal>
   )
 }
@@ -822,6 +837,7 @@ export function Button({
       accessibilityRole="button"
       accessibilityLabel={accessibilityLabel ?? title}
       accessibilityState={{ disabled: inactive, busy }}
+      aria-busy={busy}
       disabled={inactive}
       onPress={onPress}
       style={({ pressed }) => [
@@ -843,6 +859,9 @@ export function Button({
     >
       {busy ? (
         <ActivityIndicator
+          aria-hidden
+          accessibilityElementsHidden
+          importantForAccessibility="no-hide-descendants"
           size="small"
           color={variant === 'primary' ? colors.ink3 : tone.fg}
         />
@@ -1051,14 +1070,22 @@ export function Switch({
 }) {
   const colors = useColors()
   const [position] = useState(() => new Animated.Value(value ? 1 : 0))
+  const reduced = useReducedMotion()
   useEffect(() => {
-    Animated.timing(position, {
-      toValue: value ? 1 : 0,
+    const toValue = value ? 1 : 0
+    if (reduced) {
+      position.setValue(toValue)
+      return
+    }
+    const animation = Animated.timing(position, {
+      toValue,
       duration: 180,
       easing: Easing.out(Easing.quad),
       useNativeDriver: true,
-    }).start()
-  }, [value, position])
+    })
+    animation.start()
+    return () => animation.stop()
+  }, [value, position, reduced])
   return (
     <Pressable
       accessibilityRole="switch"
@@ -1068,7 +1095,7 @@ export function Switch({
       aria-disabled={disabled}
       disabled={disabled}
       hitSlop={6}
-      onPress={() => onValueChange(!value)}
+      onPress={disabled ? undefined : () => onValueChange(!value)}
       style={{
         width: 51,
         height: 31,
@@ -1469,6 +1496,7 @@ export function Spinner({
   const r = 6
   return (
     <Animated.View
+      aria-hidden
       accessibilityElementsHidden
       importantForAccessibility="no-hide-descendants"
       style={{
@@ -1829,6 +1857,22 @@ export function DiffView({
 
 /* ───────────── 弹层 ───────────── */
 
+export function useSheetDismissal(visible: boolean, onClose: () => void, dismissable = true) {
+  const reduced = useReducedMotion()
+  const close = visible && dismissable ? onClose : undefined
+  // Android 始终需要系统返回回调；忙时不向读屏和手势提供关闭操作。
+  return { reduced, close, onRequestClose: () => close?.() }
+}
+
+export function SheetBackdrop({ onClose }: { onClose?: () => void }) {
+  const colors = useColors()
+  const style: ViewStyle = {
+    position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, backgroundColor: colors.scrim,
+  }
+  if (!onClose) return <View style={style} />
+  return <Pressable accessibilityRole="button" accessibilityLabel="关闭" onPress={onClose} style={style} />
+}
+
 /** 底部弹层：抓手、圆角 28、点遮罩关闭；内容超高时滚动。 */
 export function Sheet({
   visible,
@@ -1854,18 +1898,11 @@ export function Sheet({
 }>) {
   const colors = useColors()
   const insets = useSafeAreaInsets()
-  const close = () => {
-    if (dismissable) onClose()
-  }
+  const { reduced, close, onRequestClose } = useSheetDismissal(visible, onClose, dismissable)
   return (
-    <Modal visible={visible} transparent animationType="slide" onRequestClose={close} statusBarTranslucent>
+    <Modal visible={visible} transparent animationType={reduced ? 'none' : 'slide'} onRequestClose={onRequestClose} statusBarTranslucent>
       <KeyboardViewport style={{ flex: 1, justifyContent: 'flex-end' }}>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="关闭"
-          onPress={close}
-          style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, backgroundColor: colors.scrim }}
-        />
+        <SheetBackdrop onClose={close} />
         <View
           accessibilityViewIsModal
           // 遮罩在面板外，VoiceOver 读不到；双指 Z 手势走这里关闭。
@@ -1963,6 +2000,7 @@ export function TextButton({
 export function PageSheet({
   visible,
   onClose,
+  dismissable,
   title,
   left,
   right,
@@ -1971,20 +2009,24 @@ export function PageSheet({
 }: React.PropsWithChildren<{
   visible: boolean
   onClose(): void
+  dismissable?: boolean
   title: string
   left?: React.ReactNode
   right?: React.ReactNode
   background?: string
 }>) {
   const colors = useColors()
+  const { reduced, close, onRequestClose } = useSheetDismissal(visible, onClose, dismissable)
   return (
     <Modal
       visible={visible}
-      animationType="slide"
+      animationType={reduced ? 'none' : 'slide'}
       presentationStyle={Platform.OS === 'ios' ? 'pageSheet' : undefined}
-      onRequestClose={onClose}
+      onRequestClose={onRequestClose}
     >
       <SafeAreaView
+        accessibilityViewIsModal
+        onAccessibilityEscape={close}
         edges={Platform.OS === 'ios' ? ['left', 'right'] : ['top', 'left', 'right']}
         style={[
           { flex: 1, backgroundColor: background ?? colors.bg },
@@ -1992,7 +2034,7 @@ export function PageSheet({
         ]}
       >
         <View style={{ height: 56, flexDirection: 'row', alignItems: 'center', paddingHorizontal: 16 }}>
-          <View style={{ flex: 1, alignItems: 'flex-start' }}>{left ?? <TextButton title="取消" onPress={onClose} />}</View>
+          <View style={{ flex: 1, alignItems: 'flex-start' }}>{left ?? <TextButton title="取消" disabled={!close} onPress={onRequestClose} />}</View>
           <Text numberOfLines={1} style={[type.nav, { color: colors.ink }]}>
             {title}
           </Text>
@@ -2180,9 +2222,9 @@ export function FieldRow({
 }
 
 const searchSizes = {
-  default: { height: 40, icon: 17, target: 18, circle: 18, cross: 10, hitSlop: 8 },
-  outlined: { height: 44, icon: 18, target: 44, circle: 18, cross: 10, hitSlop: 0 },
-  floating: { height: 52, icon: 20, target: 36, circle: 20, cross: 11, hitSlop: 8 },
+  default: { height: 44, icon: 17, circle: 18, cross: 10 },
+  outlined: { height: 44, icon: 18, circle: 18, cross: 10 },
+  floating: { height: 52, icon: 20, circle: 20, cross: 11 },
 } as const
 
 export function SearchField({
@@ -2216,6 +2258,19 @@ export function SearchField({
   const size = searchSizes[variant]
   const floating = variant === 'floating'
   const outlined = variant === 'outlined'
+  const localInput = useRef<React.ComponentRef<typeof TextInput>>(null)
+  const input = typeof inputRef === 'function' ? localInput : inputRef ?? localInput
+  useImperativeHandle(typeof inputRef === 'function' ? inputRef : null, () => localInput.current!, [])
+  const [webFocused, setWebFocused] = useState(false)
+  const outlineWidth = webFocused ? 2 : 1.5
+
+  function clearSearch() {
+    // 清空回调可能打开其他面板，先同步回焦，避免稍后抢走新焦点。
+    const field = input.current
+    if (field && !field.isFocused()) field.focus()
+    onChangeText('')
+  }
+
   return (
     <View
       style={[
@@ -2227,31 +2282,36 @@ export function SearchField({
           alignItems: 'center',
           gap: floating ? 10 : 8,
           paddingLeft: floating ? 18 : 12,
-          paddingRight: outlined ? 0 : floating ? 8 : 10,
+          paddingRight: value || outlined ? 0 : floating ? 8 : 10,
         },
-        outlined && { borderWidth: 1.5, borderColor: focused ? colors.run : 'transparent' },
+        (webFocused || (outlined && focused)) && {
+          outlineWidth, outlineOffset: -outlineWidth, outlineStyle: 'solid', outlineColor: colors.run,
+        },
         style,
       ]}
     >
       <Icon name="search" size={size.icon} color={colors.ink3} strokeWidth={2} />
       <TextInput
-        ref={inputRef}
+        ref={input}
         accessibilityLabel={accessibilityLabel}
         value={value}
         onChangeText={onChangeText}
         placeholder={placeholder}
         placeholderTextColor={colors.ink3}
         autoFocus={autoFocus}
-        onFocus={onFocus}
-        onBlur={onBlur}
+        onFocus={() => {
+          if (Platform.OS === 'web') setWebFocused(true)
+          onFocus?.()
+        }}
+        onBlur={() => {
+          if (Platform.OS === 'web') setWebFocused(false)
+          onBlur?.()
+        }}
         editable={editable}
         autoCapitalize="none"
         autoCorrect={false}
         returnKeyType="search"
-        style={[
-          { flex: 1, minWidth: 0, fontSize: type.body.fontSize, color: colors.ink, paddingVertical: floating ? 10 : 8 },
-          Platform.OS === 'web' && variant === 'default' && ({ outlineStyle: 'none' } as object),
-        ]}
+        style={{ flex: 1, minWidth: 0, fontSize: type.body.fontSize, color: colors.ink, paddingVertical: floating ? 10 : 8 }}
       />
       {value ? (
         <Pressable
@@ -2259,9 +2319,9 @@ export function SearchField({
           accessibilityLabel="清除搜索"
           accessibilityState={{ disabled: !editable }}
           disabled={!editable}
-          hitSlop={size.hitSlop}
-          onPress={editable ? () => onChangeText('') : undefined}
-          style={{ width: size.target, height: size.target, marginRight: outlined ? -4 : 0, alignItems: 'center', justifyContent: 'center' }}
+          onPointerDown={editable && webFocused ? event => event.preventDefault() : undefined}
+          onPress={editable ? clearSearch : undefined}
+          style={{ width: size.height, height: size.height, alignItems: 'center', justifyContent: 'center' }}
         >
           <View style={{ width: size.circle, height: size.circle, borderRadius: size.circle / 2, backgroundColor: colors.chevron, alignItems: 'center', justifyContent: 'center' }}>
             <Icon name="x" size={size.cross} color="#FFFFFF" strokeWidth={3.5} />
@@ -2300,7 +2360,17 @@ export function EmptyState({
   )
 }
 
-export function Loading() {
+export function Loading({ label = '正在加载' }: { label?: string } = {}) {
   const colors = useColors()
-  return <ActivityIndicator style={{ padding: 30 }} color={colors.ink3} />
+  return (
+    <ActivityIndicator
+      accessible
+      accessibilityRole="progressbar"
+      accessibilityLabel={label}
+      accessibilityState={{ busy: true }}
+      aria-busy
+      style={{ padding: 30 }}
+      color={colors.ink3}
+    />
+  )
 }

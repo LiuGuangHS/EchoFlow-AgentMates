@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import { test } from 'bun:test'
+import { phoneScreen } from './test/phoneScreen'
 
 test('the actual composer wires microphone, recording controls, transcript feedback and queued sending', () => {
   const script = `
@@ -31,7 +32,8 @@ test('the actual composer wires microphone, recording controls, transcript feedb
     let voice = {
       phase: 'idle', live: false, startedAt: Date.now(), limitSeconds: 120, sendRequested: false, issue: null, pendingText: null,
       getLevel: () => 0.4, start: () => started++, stop: () => stopped++, stopAndSend: () => sent++, cancel: () => cancelled++,
-      edited: () => {}, insertPending: () => inserted++, dismissPending: () => {}, dismissIssue: () => {},
+      edited: () => {}, insertPending: () => inserted++, dismissPending: () => assert.fail('lost transcript'),
+      dismissIssue: () => { voice.issue = null },
     }
     let options
     mock.module(${JSON.stringify(import.meta.resolve('../core/useVoiceDictation'))}, () => ({ useVoiceDictation: input => { options = input; return voice } }))
@@ -91,6 +93,14 @@ test('the actual composer wires microphone, recording controls, transcript feedb
     assert.equal(inserted, 1)
     await button(nodes, '打开麦克风权限设置').props.onPress()
     assert.equal(settings, 1)
+    const close = button(nodes, '关闭语音提示').props
+    assert.equal(close.accessibilityRole, 'button')
+    assert.ok(close.style?.width >= 44 && close.style?.height >= 44, 'close has its own touch target')
+    assert.equal(close.hitSlop ?? 0, 0)
+    close.onPress()
+    assert.equal(button(render(), '关闭语音提示'), undefined)
+    assert.equal(voice.pendingText, '待插入的识别文字')
+    assert.deepEqual([started, inserted, sent, settings], [1, 1, 1, 1])
     props.disabled = true
     nodes = render()
     assert.equal(button(nodes, '插入转写文字').props.disabled, true)
@@ -101,4 +111,84 @@ test('the actual composer wires microphone, recording controls, transcript feedb
   } catch (error) {
     throw new Error(String((error as { stderr?: Buffer }).stderr || error))
   }
+})
+
+test('web composer restores keyboard focus on removal and voice dismissal without stealing it from another control', () => {
+  phoneScreen(`
+    mock.module('react-native', () => ({
+      Image: 'Image', Keyboard: {}, Linking: {}, Platform: { OS: 'web' },
+      Pressable: 'Pressable', ScrollView: 'ScrollView', TextInput: 'TextInput', View: 'View',
+    }))
+    mock.module('react-native-safe-area-context', () => ({ useSafeAreaInsets: () => ({ bottom: 12 }) }))
+    stub('expo-linear-gradient', 'LinearGradient')
+    stub('./src/ui/chatMaterials', 'pickChatMaterial')
+    stub('./src/ui/compose/BringSheet', 'BringSheet')
+    stub('./src/ui/compose/glyphs', 'Glyph')
+    stub('./src/ui/compose/DraftTools', 'DraftTools')
+    stub('./src/ui/compose/MaterialActions', 'MaterialActions')
+    stub('./src/ui/chat/ImagePreview', 'ImagePreview')
+    const voice = { live: false, pendingText: null, issue: { code: 'error', message: '语音不可用' },
+      dismissIssue: () => { voice.issue = null }, start: () => assert.fail('unexpected recording') }
+    mock.module('./src/core/useVoiceDictation', () => ({ useVoiceDictation: () => voice }))
+    const { ChatComposer } = require('./src/ui/ChatComposer')
+    globalThis.HTMLElement = class {
+      isConnected = true
+      focus() { document.activeElement = this }
+      closest() { return null }
+    }
+    globalThis.document = { body: new HTMLElement() }
+    const image = id => ({ id, name: '同名.png', type: 'image', data: 'AA==' })
+    const props = {
+      client: { host: { id: 'fixture' } }, draft: '保留草稿', references: [], attachments: [image('a'), image('b')],
+      computer: {}, run: { label: '模型', risk: 'normal' }, onAttachments: next => { props.attachments = next },
+      onSend: () => assert.fail('unexpected send'), onDraft: () => assert.fail('unexpected draft change'),
+    }
+    const page = screen(ChatComposer)
+    const flatten = node => {
+      if (Array.isArray(node)) return node.flatMap(flatten)
+      if (!node || typeof node !== 'object') return []
+      if (typeof node.type === 'function') return flatten(node.type(node.props))
+      return [node.props, ...flatten(node.props.children)]
+    }
+    const controls = () => flatten(page.render(props))
+    const mount = control => {
+      const node = new HTMLElement()
+      if (typeof control.ref === 'function') control.ref(node)
+      else if (control.ref) control.ref.current = node
+      return node
+    }
+    const activate = async (control, detail = 0, nextFocus = document.body) => {
+      const trigger = mount(control)
+      trigger.focus()
+      control.onPress({ currentTarget: trigger, target: trigger, detail })
+      trigger.isConnected = false
+      nextFocus.focus()
+      page.render(props)
+      await tick()
+      return document.activeElement
+    }
+    const first = controls()
+    const mic = mount(first.find(c => c.accessibilityLabel === '语音输入'))
+    assert.equal(await activate(first.find(c => c.accessibilityLabel === '关闭语音提示')), mic)
+    assert.equal(voice.issue, null)
+    props.disabled = true
+    voice.issue = { code: 'error', message: '语音不可用' }
+    assert.equal(await activate(controls().find(c => c.accessibilityLabel === '关闭语音提示')), document.body)
+    props.disabled = false
+    const preview = mount(first.filter(c => c.accessibilityLabel === '预览 同名.png')[1])
+    const remove = () => controls().find(c => c.accessibilityLabel === '移除 同名.png')
+    assert.equal(await activate(remove()), preview)
+    assert.deepEqual(props.attachments.map(item => item.id), ['b'])
+    const editor = mount(controls().find(c => c.accessibilityLabel === '新任务内容'))
+    assert.equal(await activate(remove()), editor)
+    props.attachments = [image('c')]
+    assert.equal(await activate(remove(), 1), document.body, 'a tap must not open the keyboard')
+    props.attachments = [image('d')]
+    assert.equal(await activate(remove(), 0, mic), mic)
+    props.attachments = [image('e')]
+    props.onAttachments = next => { props.attachments = next; props.sessionId = 'other' }
+    assert.equal(await activate(remove()), document.body, 'do not focus another draft')
+    assert.deepEqual(props.attachments, [])
+    page.dispose()
+  `)
 })

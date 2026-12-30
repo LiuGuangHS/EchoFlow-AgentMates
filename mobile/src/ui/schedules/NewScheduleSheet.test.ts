@@ -50,21 +50,28 @@ test('new schedule defaults distinguish native settings from an explicit model s
       },
       async post(path, body) { requests.push({ path, body }); return { task: { id: 'task' } } },
     }
-    let created = 0
+    let created = 0, closed = 0
     function find(root, predicate) {
       if (!root || typeof root !== 'object') return
       if (predicate(root)) return root
       for (const child of [root.props?.children].flat(Infinity)) { const found = find(child, predicate); if (found) return found }
     }
-    const render = () => { cursor = 0; return NewScheduleSheet({ visible: true, client, onClose() {}, onCreated() { created++ } }) }
+    const render = () => { cursor = 0; return NewScheduleSheet({ visible: true, client, onClose() { closed++ }, onCreated() { created++ } }) }
     let root = render()
     for (let i = 0; i < 5; i++) await Promise.resolve()
     root = render()
     find(root, node => node.type === 'TextInput' && node.props.accessibilityLabel === '要做什么').props.onChangeText('Check native build')
     root = render()
     find(root, node => node.type === 'Button').props.onPress()
+    root.props.onClose()
+    const submitting = render()
+    submitting.props.onClose()
+    assert.equal(closed, 0)
+    assert.equal(submitting.props.dismissable, false)
+    assert.equal(submitting.props.left, undefined)
     for (let i = 0; i < 5; i++) await Promise.resolve()
     assert.equal(created, 1)
+    assert.equal(render().props.dismissable, true)
     const url = new URL(requests[0].path, 'http://fixture')
     assert.equal(url.pathname, '/api/scheduled-tasks')
     assert.match(url.searchParams.get('requestId'), /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
