@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { getAutoMemPath } from '../../memdir/paths.js'
 import { FILE_UNEXPECTEDLY_MODIFIED_ERROR } from '../../tools/FileEditTool/constants.js'
 import { createAssistantAPIErrorMessage, createUserMessage } from '../../utils/messages.js'
-import { forkTool, receipt, withMemoryFork, writeRequest } from './memoryFork.testHelpers.js'
+import { forkTool, receipt, withMemoryFork, writeRequest } from '../__tests__/memoryFork.js'
 import { executeExtractMemories, initExtractMemories } from './extractMemories.js'
 
 beforeEach(initExtractMemories)

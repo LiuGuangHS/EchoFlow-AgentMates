@@ -12,7 +12,7 @@ import { getClaudeConfigHomeDir } from '../../utils/envUtils.js'
 import { createAssistantAPIErrorMessage, createAssistantMessage } from '../../utils/messages.js'
 import { writeSessionArchive } from '../../utils/sessionArchiveStore.js'
 import { getProjectDir } from '../../utils/sessionStorage.js'
-import { forkTool, type MemoryFork, receipt, withMemoryFork, writeRequest } from '../extractMemories/memoryFork.testHelpers.js'
+import { forkTool, type MemoryFork, receipt, withMemoryFork, writeRequest } from '../__tests__/memoryFork.js'
 import { executeAutoDream, initAutoDream } from './autoDream.js'
 import * as lock from './consolidationLock.js'
 
