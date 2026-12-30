@@ -13,7 +13,9 @@ vi.mock('../api/sessions', () => ({ sessionsApi: sessionsApiMock }))
 import { ApiError } from '../api/client'
 import { endConnection } from '../api/connectionLifetime'
 import { wsManager } from '../api/websocket'
+import { t } from '../i18n'
 import * as phone from '../lib/phoneWorkspace'
+import type { BackgroundAgentTask } from '../types/chat'
 import { createDefaultSessionState, useChatStore, type PerSessionState } from './chatStore'
 import { useSessionRuntimeStore } from './sessionRuntimeStore'
 import { useSessionStore } from './sessionStore'
@@ -21,6 +23,7 @@ import { captureTabStopTargets, closeTabsWithPolicy, getRunningSessionIds, reope
 import { useTabStore } from './tabStore'
 import { useTeamPlanStore, type TeamPlanEntry } from './teamPlanStore'
 import { useUIStore } from './uiStore'
+import { useWorkflowStore } from './workflowStore'
 
 const initialSessionState = useSessionStore.getState()
 const connectToSession = vi.fn()
@@ -71,6 +74,201 @@ beforeEach(() => {
 })
 
 describe('Stop & Close', () => {
+  describe('background attempt ownership', () => {
+    const id = 'workflow-close'
+    const task: BackgroundAgentTask = {
+      taskId: 'A', taskType: 'local_workflow', workflowRunId: 'review', toolUseId: 'tool-A',
+      status: 'running', startedAt: 100, updatedAt: 100,
+    }
+
+    function updateSession(change: Partial<PerSessionState>) {
+      const session = useChatStore.getState().sessions[id]!
+      useChatStore.setState({ sessions: { [id]: { ...session, ...change } } })
+    }
+
+    function confirmLater() {
+      const tabs = useTabStore.getState().tabs
+      const ids = getRunningSessionIds(tabs)
+      expect(ids).toEqual([id])
+      const targets = captureTabStopTargets(ids)
+      return (stop = true) => closeTabsWithPolicy(tabs, ids, stop, targets)
+    }
+
+    function expectRetired() {
+      expect(wsManager.send).not.toHaveBeenCalled()
+      expect(disconnectSession).not.toHaveBeenCalled()
+      expect(useTabStore.getState().activeTabId).toBe(id)
+      expect(useUIStore.getState().addToast).toHaveBeenCalledExactlyOnceWith({
+        type: 'error', message: t('chat.stopTargetChanged'),
+      })
+    }
+
+    function workflowEvent(taskId: string, subtype: 'task_started' | 'task_notification') {
+      useChatStore.getState().handleServerMessage(id, {
+        type: 'system_notification', subtype,
+        data: {
+          task_id: taskId, task_type: 'local_workflow', workflow_run_id: 'review',
+          tool_use_id: 'tool-' + taskId, workflow_name: 'Review',
+          ...(subtype === 'task_notification' ? { status: 'completed' } : {}),
+        },
+      })
+    }
+
+    beforeEach(() => {
+      openPlaceholder(id, { connectionState: 'connected' })
+      vi.spyOn(wsManager, 'send').mockImplementation(() => {})
+      vi.spyOn(useUIStore.getState(), 'addToast').mockImplementation(() => {})
+    })
+
+    afterEach(() => {
+      const timer = useChatStore.getState().sessions[id]?.elapsedTimer
+      if (timer) clearInterval(timer)
+      useWorkflowStore.getState().clearSession(id)
+      useTabStore.setState({ tabs: [], activeTabId: null })
+      vi.restoreAllMocks()
+    })
+
+    it('requires a fresh confirmation to stop a resumed workflow in the same run', () => {
+      workflowEvent('A', 'task_started')
+      const confirm = confirmLater()
+      workflowEvent('B', 'task_started')
+      expect(Object.keys(useChatStore.getState().sessions[id]!.backgroundAgentTasks!)).toEqual(['B'])
+      confirm()
+      expectRetired()
+
+      const confirmAgain = confirmLater()
+      confirmAgain()
+      expect(vi.mocked(wsManager.send).mock.calls).toEqual([
+        [id, { type: 'stop_generation' }],
+        [id, { type: 'stop_background_task', taskId: 'B' }],
+      ])
+      expect(disconnectSession).toHaveBeenCalledExactlyOnceWith(id)
+    })
+
+    it('never falls back to an untargeted stop after the only workflow finishes', () => {
+      workflowEvent('A', 'task_started')
+      const confirm = confirmLater()
+      workflowEvent('A', 'task_notification')
+      expect(getRunningSessionIds(useTabStore.getState().tabs)).toEqual([])
+      confirm()
+      expectRetired()
+    })
+
+    it('does not include a second workflow that joined while the original is still running', () => {
+      workflowEvent('A', 'task_started')
+      const confirm = confirmLater()
+      useChatStore.getState().handleServerMessage(id, {
+        type: 'system_notification', subtype: 'task_started',
+        data: { task_id: 'B', task_type: 'local_workflow', workflow_run_id: 'other', tool_use_id: 'tool-B' },
+      })
+      expect(Object.keys(useChatStore.getState().sessions[id]!.backgroundAgentTasks!)).toEqual(['A', 'B'])
+      confirm()
+      expectRetired()
+    })
+
+    it.each([
+      ['start time', { startedAt: 200 }],
+      ['workflow run', { workflowRunId: 'other' }],
+      ['tool use', { toolUseId: 'tool-new' }],
+    ] as const)('rejects a reused task id when only the %s changes', (_, change) => {
+      updateSession({ backgroundAgentTasks: { A: task } })
+      const confirm = confirmLater()
+      updateSession({ backgroundAgentTasks: { A: { ...task, ...change } } })
+      confirm()
+      expectRetired()
+    })
+
+    it('rejects a new background task even while the same foreground turn is active', () => {
+      updateSession({ chatState: 'thinking', stopTurnId: 'turn' })
+      const confirm = confirmLater()
+      workflowEvent('A', 'task_started')
+      confirm()
+      expectRetired()
+    })
+
+    it('does not let a background confirmation stop a new foreground turn without a turn id', () => {
+      workflowEvent('A', 'task_started')
+      const confirm = confirmLater()
+      useChatStore.getState().handleServerMessage(id, { type: 'status', state: 'thinking' })
+      confirm()
+      expectRetired()
+    })
+
+    it.each(['finished', 'replaced'])('retires Stop when a turn without an id has %s', change => {
+      const { handleServerMessage } = useChatStore.getState()
+      handleServerMessage(id, { type: 'status', state: 'thinking' })
+      const confirm = confirmLater()
+      handleServerMessage(id, { type: 'status', state: 'idle' })
+      if (change === 'replaced') handleServerMessage(id, { type: 'status', state: 'thinking' })
+      confirm()
+      expectRetired()
+    })
+
+    it('keeps a newly started workflow connected if it arrives just after stop acceptance', async () => {
+      updateSession({ chatState: 'thinking', stopTurnId: 'turn' })
+      const confirm = confirmLater()
+      confirm()
+      useChatStore.getState().handleServerMessage(id, { type: 'stop_accepted' })
+      workflowEvent('B', 'task_started')
+      await Promise.resolve()
+      expect(wsManager.send).toHaveBeenCalledExactlyOnceWith(id, {
+        type: 'stop_generation', target: { sessionId: id, turnId: 'turn' },
+      })
+      expect(disconnectSession).not.toHaveBeenCalled()
+      expect(useTabStore.getState().activeTabId).toBe(id)
+    })
+
+    it('honors the same attempt after progress and preserves the legacy stop order', () => {
+      workflowEvent('A', 'task_started')
+      const confirm = confirmLater()
+      useChatStore.getState().handleServerMessage(id, {
+        type: 'system_notification', subtype: 'task_progress',
+        data: { task_id: 'A', workflow_run_id: 'review', description: 'Reading files', usage: { total_tokens: 42 } },
+      })
+      expect(useChatStore.getState().sessions[id]?.backgroundAgentTasks?.A?.usage?.totalTokens).toBe(42)
+      confirm()
+      expect(vi.mocked(wsManager.send).mock.calls).toEqual([
+        [id, { type: 'stop_generation' }],
+        [id, { type: 'stop_background_task', taskId: 'A' }],
+      ])
+      expect(disconnectSession).toHaveBeenCalledExactlyOnceWith(id)
+    })
+
+    it('stops only the surviving confirmed task when a sibling finishes', () => {
+      workflowEvent('A', 'task_started')
+      useChatStore.getState().handleServerMessage(id, {
+        type: 'system_notification', subtype: 'task_started',
+        data: { task_id: 'shell', task_type: 'local_bash' },
+      })
+      const confirm = confirmLater()
+      workflowEvent('A', 'task_notification')
+      confirm()
+      expect(vi.mocked(wsManager.send).mock.calls).toEqual([
+        [id, { type: 'stop_generation' }],
+        [id, { type: 'stop_background_task', taskId: 'shell' }],
+      ])
+      expect(disconnectSession).toHaveBeenCalledExactlyOnceWith(id)
+    })
+
+    it('keeps immediate legacy stops for an active turn without a turn id', () => {
+      updateSession({ chatState: 'thinking' })
+      closeTabsWithPolicy(useTabStore.getState().tabs, [id], true)
+      expect(wsManager.send).toHaveBeenCalledExactlyOnceWith(id, { type: 'stop_generation' })
+      expect(disconnectSession).toHaveBeenCalledExactlyOnceWith(id)
+    })
+
+    it('still allows Keep Running when a workflow resumes during confirmation', () => {
+      workflowEvent('A', 'task_started')
+      const confirm = confirmLater()
+      workflowEvent('B', 'task_started')
+      confirm(false)
+      expect(wsManager.send).not.toHaveBeenCalled()
+      expect(disconnectSession).not.toHaveBeenCalled()
+      expect(useTabStore.getState().tabs).toHaveLength(0)
+      expect(useChatStore.getState().sessions[id]?.backgroundAgentTasks?.B?.status).toBe('running')
+    })
+  })
+
   describe('team and turn ownership', () => {
     const runtime = { providerId: 'fixture', modelId: 'model' }
     function showTeam(incarnationId = 'run', revision = 1, requestId = 'approve') {

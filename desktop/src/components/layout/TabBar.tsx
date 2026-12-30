@@ -2,7 +2,8 @@ import { WorkspaceMenuItem } from '@/components/workbench/WorkspaceMenuItem'
 import { useMenuKeyboard } from '@/components/workbench/menuKeyboard'
 import { forwardRef, useMemo, useRef, useState, useEffect, useLayoutEffect, useCallback, useId } from 'react'
 import { useShallow } from 'zustand/react/shallow'
-import { connectionSignal } from '../../api/connectionLifetime'
+import { shallow } from 'zustand/shallow'
+import { connectionSignal, subscribeConnection } from '../../api/connectionLifetime'
 import { sessionsApi } from '../../api/sessions'
 import { getIdleSessionTabs, isProtectedSessionTab } from '../../stores/sessionTabLimit'
 import {
@@ -30,6 +31,7 @@ import { StatusDot } from '@/components/ui/Badge'
 import { IconButton } from '@/components/ui/IconButton'
 import { TAB_CHIP_ACTIVE, TAB_CHIP_IDLE, tabChipClass, tabChipLabelClass } from '@/components/ui/tabChip'
 import { isTouchH5Document } from '@/lib/touchH5'
+import { isImeComposing } from '@/lib/ime'
 import { useAnchoredPosition } from '@/hooks/useAnchoredPosition'
 import { useDismissable } from '@/hooks/useDismissable'
 import { useTranslation } from '../../i18n'
@@ -46,7 +48,7 @@ import { SessionAttentionMark } from './SessionAttentionMark'
 import { TabAttentionJump } from './TabAttentionJump'
 import { WindowControls, showWindowControls } from './WindowControls'
 import { OpenProjectMenu } from './OpenProjectMenu'
-import { AppWindow, Bot, CalendarClock, ChevronLeft, ChevronRight, Folder, Link, Network, PanelRight, Settings, SquareTerminal, Store, X, type LucideIcon } from 'lucide-react'
+import { AppWindow, Bot, CalendarClock, ChevronLeft, ChevronRight, Ellipsis, Folder, Link, Network, PanelRight, Settings, SquareTerminal, Store, X, type LucideIcon } from 'lucide-react'
 import { WorkspaceLayoutControls } from './WorkspaceLayoutControls'
 import { useWorkspaceHeaderHost } from './WorkspaceHeaderContext'
 import { ActionDialog } from '@/components/ui/ActionDialog'
@@ -120,16 +122,22 @@ const EMPTY_DISMISSED_BACKGROUND_TASK_KEYS: readonly string[] = []
 const EMPTY_ACTIVITY_MESSAGES: UIMessage[] = []
 
 type PendingCloseRequest = {
+  kind: 'confirm'
   tabs: Tab[]
   runningSessionIds: string[]
   stopTargets: ReturnType<typeof captureTabStopTargets>
 }
 
 type TabMenu = {
-  sessionId: string
+  kind: 'menu'
+  tab: Tab
   owner: AbortSignal
-  x: number
-  y: number
+  anchor: DOMRect
+}
+
+// Labels and status can change while the same terminal, team or chat is open.
+function sameTab(tab: Tab, current: Tab | undefined) {
+  return tab === current || !!current && shallow(tab, { ...current, title: tab.title, status: tab.status })
 }
 
 export function TabBar({ liveActivity }: { liveActivity?: LiveActivityMap }) {
@@ -287,17 +295,18 @@ export function TabBar({ liveActivity }: { liveActivity?: LiveActivityMap }) {
   const attentionListRef = useRef<readonly string[]>([])
   const attentionHintId = useId()
   const [tabHitWidth, setTabHitWidth] = useState(0)
-  const [contextMenu, setContextMenu] = useState<TabMenu | null>(null)
+  const [action, setAction] = useState<TabMenu | PendingCloseRequest | null>(null)
+  const currentAction = useRef<typeof action>(null)
+  const contextMenu = action?.kind === 'menu' ? action : null
+  const pendingCloseRequest = action?.kind === 'confirm' ? action : null
   const [checkingIdle, setCheckingIdle] = useState(false)
   const idleRequest = useRef<AbortController | null>(null)
   useLayoutEffect(() => () => {
     idleRequest.current?.abort()
     idleRequest.current = null
   }, [])
-  const contextIndex = contextMenu ? tabs.findIndex(tab => tab.sessionId === contextMenu.sessionId) : -1
+  const contextIndex = contextMenu ? tabs.findIndex(tab => tab.sessionId === contextMenu.tab.sessionId) : -1
   const phoneMenu = usePhoneMenuBack(contextIndex >= 0)
-  const liveMenuRef = useRef<TabMenu | null>(null)
-  const [pendingCloseRequest, setPendingCloseRequest] = useState<PendingCloseRequest | null>(null)
   const [dragOverIndex, setDragOverIndex] = useState<number | null>(null)
   const [draggingSessionId, setDraggingSessionId] = useState<string | null>(null)
   const [dragOffsetX, setDragOffsetX] = useState(0)
@@ -444,29 +453,35 @@ export function TabBar({ liveActivity }: { liveActivity?: LiveActivityMap }) {
     return () => window.cancelAnimationFrame(frame)
   }, [activeTabId, tabs.length, updateScrollState])
 
-  const closeContextMenu = useCallback(() => {
-    liveMenuRef.current = null
-    setContextMenu(null)
+  const changeAction = useCallback((next: typeof action) => {
+    currentAction.current = next
+    setAction(next)
   }, [])
 
+  const closeContextMenu = useCallback(() => {
+    if (currentAction.current?.kind === 'menu') changeAction(null)
+  }, [changeAction])
+
   useLayoutEffect(() => {
-    if (!contextMenu) return
-    const { owner } = contextMenu
-    if (owner.aborted) return closeContextMenu()
-    liveMenuRef.current = contextMenu
-    const checkTarget = (currentTabs: Tab[]) => {
-      if (!currentTabs.some(tab => tab.sessionId === contextMenu.sessionId)) closeContextMenu()
-    }
-    checkTarget(useTabStore.getState().tabs)
-    owner.addEventListener('abort', closeContextMenu, { once: true })
+    // Observe the first removal even if the same ID reopens before React paints.
     const unsubscribe = useTabStore.subscribe((state, previous) => {
-      if (state.tabs !== previous.tabs) checkTarget(state.tabs)
+      const pending = currentAction.current
+      if (!pending || state.tabs === previous.tabs) return
+      // Menu ranges follow the current order. A confirmation owns an exact set.
+      if (pending.kind === 'menu') {
+        const anchor = state.tabs.find(tab => tab.sessionId === pending.tab.sessionId)
+        if (!sameTab(pending.tab, anchor)) changeAction(null)
+        return
+      }
+      const live = new Map(state.tabs.map(tab => [tab.sessionId, tab]))
+      if (!pending.tabs.every(tab => sameTab(tab, live.get(tab.sessionId)))) changeAction(null)
     })
+    const disconnect = subscribeConnection(() => changeAction(null))
     return () => {
-      owner.removeEventListener('abort', closeContextMenu)
       unsubscribe()
+      disconnect()
     }
-  }, [closeContextMenu, contextMenu])
+  }, [changeAction])
 
   useLayoutEffect(() => {
     if (contextIndex >= 0) return
@@ -481,12 +496,7 @@ export function TabBar({ liveActivity }: { liveActivity?: LiveActivityMap }) {
   const menuPosition = useAnchoredPosition({
     open: contextIndex >= 0,
     floatingRef: contextMenuRef,
-    anchorRect: {
-      top: contextMenu?.y ?? 0,
-      bottom: contextMenu?.y ?? 0,
-      left: contextMenu?.x ?? 0,
-      right: contextMenu?.x ?? 0,
-    },
+    anchorRect: contextMenu?.anchor ?? { top: 0, bottom: 0, left: 0, right: 0 },
     offset: 0,
     clampHeight: true,
   })
@@ -524,12 +534,19 @@ export function TabBar({ liveActivity }: { liveActivity?: LiveActivityMap }) {
 
     if (runningSessionIds.length > 0) {
       const stopTargets = captureTabStopTargets(runningSessionIds)
-      setPendingCloseRequest({ tabs: targetTabs, runningSessionIds, stopTargets })
+      changeAction({ kind: 'confirm', tabs: targetTabs, runningSessionIds, stopTargets })
       return
     }
 
     closeTabsWithPolicy(targetTabs, [], false)
-  }, [])
+  }, [changeAction])
+
+  const confirmClose = (stopRunning: boolean) => {
+    if (!pendingCloseRequest || currentAction.current !== pendingCloseRequest) return
+    changeAction(null)
+    const { tabs, runningSessionIds, stopTargets } = pendingCloseRequest
+    closeTabsWithPolicy(tabs, runningSessionIds, stopRunning, stopTargets)
+  }
 
   const handleClose = (sessionId: string) => {
     const tab = useTabStore.getState().tabs.find(tab => tab.sessionId === sessionId)
@@ -537,12 +554,14 @@ export function TabBar({ liveActivity }: { liveActivity?: LiveActivityMap }) {
     requestCloseTabs([tab])
   }
 
-  const handleContextMenu = (e: React.MouseEvent, sessionId: string) => {
-    e.preventDefault()
-    if (!contextMenu && document.activeElement instanceof HTMLElement) {
+  const openTabMenu = (tab: Tab, trigger: HTMLElement, point?: DOMRect) => {
+    if (currentAction.current?.kind === 'confirm' || !useTabStore.getState().tabs.includes(tab)) return
+    if (!point) {
+      priorFocusRef.current = trigger
+    } else if (!contextMenu && document.activeElement instanceof HTMLElement) {
       priorFocusRef.current = document.activeElement
     }
-    setContextMenu({ sessionId, owner: connectionSignal(), x: e.clientX, y: e.clientY })
+    changeAction({ kind: 'menu', tab, owner: connectionSignal(), anchor: point ?? trigger.getBoundingClientRect() })
   }
 
   const canCloseIdle = contextMenu && !checkingIdle && getIdleSessionTabs(tabs).length > 0
@@ -590,14 +609,14 @@ export function TabBar({ liveActivity }: { liveActivity?: LiveActivityMap }) {
   }
 
   const handleMenuAction = (action: 'close' | 'others' | 'left' | 'right' | 'idle' | 'all' | 'reopen') => {
-    if (!contextMenu || contextMenu !== liveMenuRef.current) return
+    if (!contextMenu || contextMenu !== currentAction.current || contextMenu.owner.aborted) return
     const currentTabs = useTabStore.getState().tabs
-    const index = currentTabs.findIndex(tab => tab.sessionId === contextMenu.sessionId)
+    const index = currentTabs.findIndex(tab => tab.sessionId === contextMenu.tab.sessionId)
     closeContextMenu()
     if (index < 0) return
     switch (action) {
       case 'close': return requestCloseTabs([currentTabs[index]!])
-      case 'others': return requestCloseTabs(currentTabs.filter(tab => tab.sessionId !== contextMenu.sessionId))
+      case 'others': return requestCloseTabs(currentTabs.filter(tab => tab.sessionId !== contextMenu.tab.sessionId))
       case 'left': return requestCloseTabs(currentTabs.slice(0, index))
       case 'right': return requestCloseTabs(currentTabs.slice(index + 1))
       case 'idle': return void closeIdleTabs(contextMenu.owner, currentTabs)
@@ -831,6 +850,8 @@ export function TabBar({ liveActivity }: { liveActivity?: LiveActivityMap }) {
               touch={touch}
               displayTitle={displayTitle}
               closeLabel={t('tabs.closeTab', { title: displayTitle })}
+              menuLabel={t('workspace.tabMenu')}
+              menuOpen={contextIndex === index}
               isRunning={runningSessionIds.has(tab.sessionId)}
               needsAttention={attentionSet.has(tab.sessionId)}
               isActive={tab.sessionId === activeTabId}
@@ -841,7 +862,7 @@ export function TabBar({ liveActivity }: { liveActivity?: LiveActivityMap }) {
               attentionLabel={t('sidebar.sessionNeedsAttention')}
               onClick={() => handleTabClick(tab.sessionId)}
               onClose={() => handleClose(tab.sessionId)}
-              onContextMenu={(e) => handleContextMenu(e, tab.sessionId)}
+              onOpenMenu={(trigger, point) => openTabMenu(tab, trigger, point)}
               onMouseDown={(event) => handleTabMouseDown(event, index)}
             />
           )
@@ -977,7 +998,9 @@ export function TabBar({ liveActivity }: { liveActivity?: LiveActivityMap }) {
           role="menu"
           data-phone-menu={phoneMenu}
           aria-label={t('workspace.tabMenu')}
-          onKeyDown={handleMenuKeyDown}
+          onKeyDown={event => {
+            if (!event.defaultPrevented && !isImeComposing(event.nativeEvent)) handleMenuKeyDown(event)
+          }}
           className="z-[var(--z-dropdown)] min-w-[min(180px,calc(100vw-16px))] max-w-[calc(100vw-16px)] overflow-y-auto overscroll-contain rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] p-1 shadow-[var(--shadow-dropdown)]"
           style={menuPosition.style}
         >
@@ -1000,7 +1023,7 @@ export function TabBar({ liveActivity }: { liveActivity?: LiveActivityMap }) {
       <ModalCloseLabelContext.Provider value={t('common.close')}>
         <ActionDialog
           open={pendingCloseRequest !== null}
-          onClose={() => setPendingCloseRequest(null)}
+          onClose={() => changeAction(null)}
           title={pendingCloseRequest && pendingCloseRequest.runningSessionIds.length > 1
             ? t('tabs.closeAllConfirmTitle')
             : t('tabs.closeConfirmTitle')}
@@ -1010,28 +1033,19 @@ export function TabBar({ liveActivity }: { liveActivity?: LiveActivityMap }) {
           actions={[
             {
               label: t('common.cancel'),
-              onClick: () => setPendingCloseRequest(null),
+              onClick: () => changeAction(null),
               variant: 'secondary',
             },
             {
               label: t('tabs.closeConfirmKeep'),
-              onClick: () => {
-                if (!pendingCloseRequest) return
-                closeTabsWithPolicy(pendingCloseRequest.tabs, pendingCloseRequest.runningSessionIds, false)
-                setPendingCloseRequest(null)
-              },
+              onClick: () => confirmClose(false),
               variant: 'secondary',
             },
             {
               label: pendingCloseRequest && pendingCloseRequest.runningSessionIds.length > 1
                 ? t('tabs.closeAllConfirmStop')
                 : t('tabs.closeConfirmStop'),
-              onClick: () => {
-                if (!pendingCloseRequest) return
-                const { tabs, runningSessionIds, stopTargets } = pendingCloseRequest
-                closeTabsWithPolicy(tabs, runningSessionIds, true, stopTargets)
-                setPendingCloseRequest(null)
-              },
+              onClick: () => confirmClose(true),
               variant: 'danger',
             },
           ]}
@@ -1046,6 +1060,8 @@ const TabItem = forwardRef<HTMLDivElement, {
   touch: boolean
   displayTitle: string
   closeLabel: string
+  menuLabel: string
+  menuOpen: boolean
   isRunning: boolean
   needsAttention: boolean
   isActive: boolean
@@ -1056,9 +1072,12 @@ const TabItem = forwardRef<HTMLDivElement, {
   attentionLabel: string
   onClick: () => void
   onClose: () => void
-  onContextMenu: (e: React.MouseEvent) => void
+  onOpenMenu: (trigger: HTMLElement, point?: DOMRect) => void
   onMouseDown: (event: React.MouseEvent) => void
-}>(({ tab, touch, displayTitle, closeLabel, isRunning, needsAttention, isActive, isDragOver, isDragging, dragOffsetX, runningLabel, attentionLabel, onClick, onClose, onContextMenu, onMouseDown }, ref) => {
+}>(({
+  tab, touch, displayTitle, closeLabel, menuLabel, menuOpen, isRunning, needsAttention, isActive,
+  isDragOver, isDragging, dragOffsetX, runningLabel, attentionLabel, onClick, onClose, onOpenMenu, onMouseDown,
+}, ref) => {
   // Chat tabs carry no glyph at all; the dot only appears when there is
   // something to say. Everything else identifies its section with one.
   //
@@ -1085,9 +1104,9 @@ const TabItem = forwardRef<HTMLDivElement, {
     </span>
   )
 
-  // The touch chip fits the available strip width and has two independent targets.
+  // Keep the title's touch area alongside separate 44px menu and close buttons.
   const chipClass = touch
-    ? `tab-bar-interactive group relative flex h-11 min-w-[112px] max-w-[min(100%,200px)] shrink-0 items-center rounded-[var(--radius-md)] ${isActive ? TAB_CHIP_ACTIVE : TAB_CHIP_IDLE}`
+    ? `tab-bar-interactive group relative flex h-11 min-w-[156px] max-w-[min(100%,200px)] shrink-0 items-center rounded-[var(--radius-md)] ${isActive ? TAB_CHIP_ACTIVE : TAB_CHIP_IDLE}`
     : tabChipClass(isActive || isDragging)
 
   return (
@@ -1099,7 +1118,10 @@ const TabItem = forwardRef<HTMLDivElement, {
       data-attention={needsAttention ? 'true' : 'false'}
       onClick={touch ? undefined : onClick}
       onMouseDown={touch ? undefined : onMouseDown}
-      onContextMenu={onContextMenu}
+      onContextMenu={event => {
+        event.preventDefault()
+        onOpenMenu(event.currentTarget, new DOMRect(event.clientX, event.clientY))
+      }}
       className={`
         ${chipClass} tab-strip-item
         ${touch ? '' : isDragging ? 'z-[var(--z-sticky)] cursor-grabbing opacity-95' : 'cursor-grab'}
@@ -1123,6 +1145,15 @@ const TabItem = forwardRef<HTMLDivElement, {
       <button
         type="button"
         aria-pressed={isActive}
+        aria-haspopup="menu"
+        aria-keyshortcuts="Shift+F10 ContextMenu ArrowDown"
+        onKeyDown={event => {
+          if (event.defaultPrevented || isImeComposing(event.nativeEvent)) return
+          if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10') || event.key === 'ArrowDown') {
+            event.preventDefault()
+            onOpenMenu(event.currentTarget)
+          }
+        }}
         onClick={touch ? onClick : undefined}
         className={`rounded-[var(--radius-md)] text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)] ${touch
           ? 'flex h-11 min-w-11 flex-1 items-center pl-2.5'
@@ -1135,6 +1166,17 @@ const TabItem = forwardRef<HTMLDivElement, {
           </>
         ) : displayTitle}
       </button>
+      {touch && (
+        <IconButton
+          icon={<Ellipsis size={16} strokeWidth={1.75} />}
+          label={`${menuLabel} · ${displayTitle}`}
+          size="2xl"
+          tone="muted"
+          aria-haspopup="menu"
+          aria-expanded={menuOpen}
+          onClick={event => onOpenMenu(event.currentTarget)}
+        />
+      )}
 
       {/*
         The fade lives on the wrapper, not on the button: `IconButton` pins

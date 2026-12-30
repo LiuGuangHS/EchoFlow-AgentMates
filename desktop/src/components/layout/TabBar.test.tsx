@@ -3634,6 +3634,160 @@ describe('TabBar', () => {
     })
   })
 
+  describe('tab action lifetime', () => {
+    afterEach(async () => {
+      cleanup()
+      const { useTabStore } = await import('../../stores/tabStore')
+      const { useChatStore } = await import('../../stores/chatStore')
+      useTabStore.setState(useTabStore.getInitialState(), true)
+      useChatStore.setState(useChatStore.getInitialState(), true)
+    })
+
+    async function openStrip(running = false) {
+      const { TabBar } = await import('./TabBar')
+      const { useTabStore } = await import('../../stores/tabStore')
+      const { useChatStore } = await import('../../stores/chatStore')
+      const disconnectSession = vi.fn()
+      const stopGeneration = vi.fn(() => true)
+      useTabStore.setState({
+        tabs: ['Left', 'Anchor', 'Right'].map(title => ({ sessionId: title, title, type: 'session', status: 'idle' })),
+        activeTabId: 'Left',
+        closedSessionTabs: [],
+        saveTabs: vi.fn(),
+      })
+      useChatStore.setState({
+        sessions: running ? { Right: makeChatSession('streaming', { stopTurnId: 'turn' }) } : {},
+        disconnectSession,
+        stopGeneration,
+      })
+      render(<TabBar />)
+      const ids = () => useTabStore.getState().tabs.map(tab => tab.sessionId)
+      return { user: userEvent.setup(), store: useTabStore.getState(), ids, disconnectSession, stopGeneration }
+    }
+
+    it.each(['Keep Running', 'Stop & Close'])('rejects %s on a reopened running tab, even within the same update', async action => {
+      const { store, ids, disconnectSession, stopGeneration } = await openStrip(true)
+      fireEvent.contextMenu(screen.getByText('Anchor'))
+      fireEvent.click(screen.getByText('Close Right'))
+      const confirm = screen.getByRole('button', { name: action })
+      act(() => {
+        store.closeTab('Right')
+        store.openTab('Right', 'Right')
+        fireEvent.click(confirm)
+      })
+      expect(stopGeneration).not.toHaveBeenCalled()
+      expect(disconnectSession).not.toHaveBeenCalled()
+      expect(ids()).toEqual(['Left', 'Anchor', 'Right'])
+      expect(screen.queryByRole('dialog')).toBeNull()
+    })
+
+    it('drops the confirmation when changing hosts while keeping the same tab IDs', async () => {
+      const { endConnection } = await import('../../api/connectionLifetime')
+      const { ids, disconnectSession, stopGeneration } = await openStrip(true)
+      fireEvent.contextMenu(screen.getByText('Anchor'))
+      fireEvent.click(screen.getByText('Close All'))
+      const confirm = screen.getByRole('button', { name: 'Stop & Close' })
+      act(() => {
+        endConnection()
+        fireEvent.click(confirm)
+      })
+      expect(stopGeneration).not.toHaveBeenCalled()
+      expect(disconnectSession).not.toHaveBeenCalled()
+      expect(ids()).toEqual(['Left', 'Anchor', 'Right'])
+      expect(screen.queryByRole('dialog')).toBeNull()
+    })
+
+    it('keeps confirmed targets through title and status updates and excludes newly added tabs', async () => {
+      const { store, ids, disconnectSession, stopGeneration } = await openStrip(true)
+      fireEvent.contextMenu(screen.getByText('Anchor'))
+      act(() => store.updateTabTitle('Anchor', 'Updated'))
+      fireEvent.click(screen.getByText('Close All'))
+      act(() => {
+        store.openTab('Extra', 'Extra')
+        store.updateTabStatus('Right', 'running')
+      })
+      fireEvent.click(screen.getByText('Stop & Close'))
+      expect(stopGeneration).toHaveBeenCalledExactlyOnceWith('Right', { turnId: 'turn', team: undefined })
+      expect(disconnectSession.mock.calls.map(([id]) => id)).toEqual(['Left', 'Anchor', 'Right'])
+      expect(ids()).toEqual(['Extra'])
+    })
+
+    it('retires a group confirmation if a background target changes type before paint', async () => {
+      const { store, ids, disconnectSession, stopGeneration } = await openStrip(true)
+      fireEvent.contextMenu(screen.getByText('Anchor'))
+      fireEvent.click(screen.getByText('Close All'))
+      const confirm = screen.getByRole('button', { name: 'Stop & Close' })
+      act(() => {
+        store.openTab('Anchor', 'Anchor', 'terminal')
+        fireEvent.click(confirm)
+      })
+      expect(stopGeneration).not.toHaveBeenCalled()
+      expect(disconnectSession).not.toHaveBeenCalled()
+      expect(ids()).toEqual(['Left', 'Anchor', 'Right'])
+      expect(screen.queryByRole('dialog')).toBeNull()
+    })
+
+    it('opens on the focused title without activating it and returns there on Escape', async () => {
+      const { user } = await openStrip()
+      const title = screen.getByRole('button', { name: 'Anchor' })
+      title.focus()
+      fireEvent.keyDown(title, { key: 'ArrowDown', isComposing: true })
+      expect(screen.queryByRole('menu')).toBeNull()
+      await user.keyboard('{Shift>}{F10}{/Shift}')
+      await waitFor(() => expect(screen.getByRole('menuitem', { name: 'Close' })).toHaveFocus())
+      await user.keyboard('{ArrowDown}')
+      expect(screen.getByRole('menuitem', { name: 'Close Others' })).toHaveFocus()
+      fireEvent.keyDown(document.activeElement!, { key: 'Escape', keyCode: 229 })
+      expect(screen.getByRole('menu')).toBeVisible()
+      await user.keyboard('{Escape}')
+      await waitFor(() => expect(title).toHaveFocus())
+      expect(title.closest('[data-session-tab]')).toHaveAttribute('data-active', 'false')
+      await user.keyboard('{Enter}')
+      expect(title.closest('[data-session-tab]')).toHaveAttribute('data-active', 'true')
+    })
+
+    it('returns from the running confirmation to its keyboard trigger and can reopen safely', async () => {
+      const { user, ids, stopGeneration } = await openStrip(true)
+      const title = screen.getByRole('button', { name: 'Anchor' })
+      title.focus()
+      await user.keyboard('{ArrowDown}')
+      await user.click(screen.getByRole('menuitem', { name: 'Close Right' }))
+      expect(screen.getByRole('dialog')).toBeVisible()
+      await user.keyboard('{Escape}')
+      await waitFor(() => expect(title).toHaveFocus())
+      await user.keyboard('{ContextMenu}')
+      await user.click(screen.getByRole('menuitem', { name: 'Close Left' }))
+      expect(ids()).toEqual(['Anchor', 'Right'])
+      expect(stopGeneration).not.toHaveBeenCalled()
+    })
+
+    it('opens the touch control for a background tab without activating or closing it', async () => {
+      window.desktopHost = browserHost
+      const phone = await import('../../lib/phoneWorkspace')
+      const host = vi.spyOn(phone, 'getPhoneWorkspace').mockReturnValue(new phone.PhoneWorkspace({ postMessage: vi.fn() }))
+      const root = document.documentElement
+      const previous = root.getAttribute(TOUCH_H5_ATTRIBUTE)
+      root.setAttribute(TOUCH_H5_ATTRIBUTE, 'true')
+      try {
+        const { user, ids } = await openStrip()
+        const more = screen.getByRole('button', { name: 'Tab actions · Anchor' })
+        expect(more).toHaveClass('h-11', 'w-11')
+        expect(more).toHaveAttribute('aria-haspopup', 'menu')
+        await user.pointer({ keys: '[TouchA]', target: more })
+        expect(more).toHaveAttribute('aria-expanded', 'true')
+        expect(screen.getByRole('menu', { name: 'Tab actions' })).toBeVisible()
+        expect(more.closest('[data-session-tab]')).toHaveAttribute('data-active', 'false')
+        expect(ids()).toEqual(['Left', 'Anchor', 'Right'])
+        await user.pointer({ keys: '[TouchA]', target: screen.getByRole('menuitem', { name: 'Close Left' }) })
+        expect(ids()).toEqual(['Anchor', 'Right'])
+      } finally {
+        host.mockRestore()
+        if (previous === null) root.removeAttribute(TOUCH_H5_ATTRIBUTE)
+        else root.setAttribute(TOUCH_H5_ATTRIBUTE, previous)
+      }
+    })
+  })
+
   async function renderTabMenu() {
     const { TabBar } = await import('./TabBar')
     const { useTabStore } = await import('../../stores/tabStore')

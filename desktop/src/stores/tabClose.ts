@@ -9,6 +9,7 @@ import { reconcileRuntimeSelection, resolveDefaultRuntimeSelection } from '../li
 import { isPlaceholderSessionTitle } from '../lib/sessionTitle'
 import { captureTeamStop, isSessionTeamRunning, matchesTeamControl } from '../lib/teamRunning'
 import { releaseWorkspaceSession } from '../lib/workspace/releaseSession'
+import type { BackgroundAgentTask } from '../types/chat'
 import { useChatStore, usesNativeAgent, type PerSessionState } from './chatStore'
 import { hasForegroundWork, hasSessionDraft, isCliStillWorking } from './hiddenSessionRelease'
 import { useProviderStore } from './providerStore'
@@ -93,14 +94,35 @@ export function getRunningSessionIds(targetTabs: Tab[]): string[] {
     .map((tab) => tab.sessionId)
 }
 
-/** A confirmation can outlive the turn or the team approval shown when it opened. */
+function foregroundRevision(session: PerSessionState | undefined) {
+  return session && session.chatState !== 'idle' ? session.turnStartRevision ?? 0 : null
+}
+
+function captureTabStopTarget(sessionId: string) {
+  const session = useChatStore.getState().sessions[sessionId]
+  const tasks = listRunningBackgroundTasks(session?.backgroundAgentTasks)
+  return {
+    turnId: session?.stopTurnId ?? null,
+    foregroundRevision: foregroundRevision(session),
+    ...captureTeamStop(useTeamPlanStore.getState().bySession[sessionId]),
+    background: new Map(tasks.map(({ taskId, taskType, startedAt, toolUseId, workflowRunId }) =>
+      [taskId, { taskType, startedAt, toolUseId, workflowRunId }] as const)),
+  }
+}
+
+/** A confirmation can outlive a turn, team approval or background attempt. */
 export function captureTabStopTargets(sessionIds: string[]) {
-  const { sessions } = useChatStore.getState()
-  const { bySession } = useTeamPlanStore.getState()
-  return new Map(sessionIds.map(id => [id, {
-    turnId: sessions[id]?.stopTurnId ?? null,
-    ...captureTeamStop(bySession[id]),
-  }] as const))
+  return new Map(sessionIds.map(id => [id, captureTabStopTarget(id)] as const))
+}
+
+// Tasks can finish or report progress. Every task still running must belong
+// to an attempt the user saw, even if a later attempt reused its task id.
+function matchesBackgroundAttempts(target: ReturnType<typeof captureTabStopTarget>, tasks: BackgroundAgentTask[]) {
+  return tasks.every(task => {
+    const previous = target.background.get(task.taskId)
+    return previous && previous.startedAt === task.startedAt && previous.taskType === task.taskType &&
+      previous.toolUseId === task.toolUseId && previous.workflowRunId === task.workflowRunId
+  })
 }
 
 // Desktop defers the model until the first turn. EmptySession also seeds the
@@ -155,7 +177,7 @@ function closeAfterStop(
   sessionId: string,
   owner: AbortSignal,
   result: Promise<string | undefined>,
-  target: ReturnType<typeof captureTeamStop>,
+  target: ReturnType<typeof captureTabStopTarget>,
   close: () => void,
 ) {
   const matches = (tab: Tab) => tab.sessionId === sessionId && isSessionTab(tab)
@@ -179,6 +201,7 @@ function closeAfterStop(
     // own this tab by the time this continuation runs.
     const session = useChatStore.getState().sessions[sessionId]
     if (!session || session.stopTurnId || session.pendingStop || hasForegroundWork(session)) return
+    if (!matchesBackgroundAttempts(target, listRunningBackgroundTasks(session.backgroundAgentTasks))) return
     const entry = useTeamPlanStore.getState().bySession[sessionId]
     if (!matchesTeamControl(sessionId, target, entry)) return
     const approval = entry?.plan?.approvedSnapshot
@@ -251,13 +274,18 @@ export function closeTabsWithPolicy(
     if (targets && isSessionTab(tab) && runningSessionSet.has(tab.sessionId)) {
       const target = targets.get(tab.sessionId)
       const entry = useTeamPlanStore.getState().bySession[tab.sessionId]
+      const chat = useChatStore.getState()
+      const session = chat.sessions[tab.sessionId]
+      const runningTasks = listRunningBackgroundTasks(session?.backgroundAgentTasks)
+      // The first stop frame can already stop the whole session, including
+      // its background work. Validate before sending even that first frame.
       if (!target || !matchesTeamControl(tab.sessionId, target, entry) ||
-          (target.team && !getRunningSessionIds([tab]).length)) {
+          ((stopTargets || target.team) && !getRunningSessionIds([tab]).length) ||
+          (!target.turnId && target.foregroundRevision !== foregroundRevision(session)) ||
+          !matchesBackgroundAttempts(target, runningTasks)) {
         useUIStore.getState().addToast({ type: 'error', message: t('chat.stopTargetChanged') })
         continue
       }
-      const chat = useChatStore.getState()
-      const runningTasks = listRunningBackgroundTasks(chat.sessions[tab.sessionId]?.backgroundAgentTasks)
       if (!chat.stopGeneration(tab.sessionId, { turnId: target.turnId, team: target.team })) continue
       const pending = useChatStore.getState().sessions[tab.sessionId]?.pendingStop
       if (pending) {
