@@ -25,6 +25,24 @@ if (feature('ABLATION_BASELINE') && process.env.CLAUDE_CODE_ABLATION_BASELINE) {
   }
 }
 
+// Generated placeholders can expose callable proxies. Check the marker before
+// reading the handler, and check real modules against the argument at each call.
+async function runOptionalCommand<K extends string, Arg extends string | string[] | undefined>(
+  source: { __stubMissing: true } | Record<NoInfer<K>, (arg: NoInfer<Arg>) => unknown>,
+  name: K,
+  arg: Arg,
+  capability: string,
+): Promise<boolean> {
+  const handler = '__stubMissing' in source ? undefined : source[name]
+  if (typeof handler !== 'function') {
+    process.stderr.write(`Error: ${capability} is unavailable in this build.\n`)
+    process.exitCode = 1
+    return false
+  }
+  await handler(arg)
+  return true
+}
+
 /**
  * Bootstrap entrypoint - checks for special flags before loading the full CLI.
  * All imports are dynamic to minimize module evaluation for fast paths.
@@ -107,16 +125,14 @@ async function main(): Promise<void> {
     return;
   }
 
-  // Fast-path for `--daemon-worker=<kind>` (internal — supervisor spawns this).
+  // Fast-path for `--daemon-worker <kind>` (internal — supervisor spawns this).
   // Must come before the daemon subcommand check: spawned per-worker, so
   // perf-sensitive. No enableConfigs(), no analytics sinks at this layer —
   // workers are lean. If a worker kind needs configs/auth (assistant will),
   // it calls them inside its run() fn.
   if (feature('DAEMON') && args[0] === '--daemon-worker') {
-    const {
-      runDaemonWorker
-    } = await import('../daemon/workerRegistry.js');
-    await runDaemonWorker(args[1]);
+    const workers = await import('../daemon/workerRegistry.js')
+    await runOptionalCommand(workers, 'runDaemonWorker', args[1], 'Daemon worker')
     return;
   }
 
@@ -187,10 +203,8 @@ async function main(): Promise<void> {
       initSinks
     } = await import('../utils/sinks.js');
     initSinks();
-    const {
-      daemonMain
-    } = await import('../daemon/main.js');
-    await daemonMain(args.slice(1));
+    const daemon = await import('../daemon/main.js')
+    await runOptionalCommand(daemon, 'daemonMain', args.slice(1), 'Daemon')
     return;
   }
 
@@ -204,21 +218,22 @@ async function main(): Promise<void> {
     } = await import('../utils/config.js');
     enableConfigs();
     const bg = await import('../cli/bg.js');
+    const capability = 'Background session support'
     switch (args[0]) {
       case 'ps':
-        await bg.psHandler(args.slice(1));
+        await runOptionalCommand(bg, 'psHandler', args.slice(1), capability)
         break;
       case 'logs':
-        await bg.logsHandler(args[1]);
+        await runOptionalCommand(bg, 'logsHandler', args[1], capability)
         break;
       case 'attach':
-        await bg.attachHandler(args[1]);
+        await runOptionalCommand(bg, 'attachHandler', args[1], capability)
         break;
       case 'kill':
-        await bg.killHandler(args[1]);
+        await runOptionalCommand(bg, 'killHandler', args[1], capability)
         break;
       default:
-        await bg.handleBgFlag(args);
+        await runOptionalCommand(bg, 'handleBgFlag', args, capability)
     }
     return;
   }
@@ -226,10 +241,9 @@ async function main(): Promise<void> {
   // Fast-path for template job commands.
   if (feature('TEMPLATES') && (args[0] === 'new' || args[0] === 'list' || args[0] === 'reply')) {
     profileCheckpoint('cli_templates_path');
-    const {
-      templatesMain
-    } = await import('../cli/handlers/templateJobs.js');
-    await templatesMain(args);
+    const templates = await import('../cli/handlers/templateJobs.js')
+    const handled = await runOptionalCommand(templates, 'templatesMain', args, 'Template job support')
+    if (!handled) return
     // process.exit (not return) — mountFleetView's Ink TUI can leave event
     // loop handles that prevent natural exit.
     // eslint-disable-next-line custom-rules/no-process-exit
@@ -240,10 +254,8 @@ async function main(): Promise<void> {
   // feature() must stay inline for build-time dead code elimination.
   if (feature('BYOC_ENVIRONMENT_RUNNER') && args[0] === 'environment-runner') {
     profileCheckpoint('cli_environment_runner_path');
-    const {
-      environmentRunnerMain
-    } = await import('../environment-runner/main.js');
-    await environmentRunnerMain(args.slice(1));
+    const runner = await import('../environment-runner/main.js')
+    await runOptionalCommand(runner, 'environmentRunnerMain', args.slice(1), 'Environment runner')
     return;
   }
 
@@ -252,10 +264,8 @@ async function main(): Promise<void> {
   // heartbeat). feature() must stay inline for build-time dead code elimination.
   if (feature('SELF_HOSTED_RUNNER') && args[0] === 'self-hosted-runner') {
     profileCheckpoint('cli_self_hosted_runner_path');
-    const {
-      selfHostedRunnerMain
-    } = await import('../self-hosted-runner/main.js');
-    await selfHostedRunnerMain(args.slice(1));
+    const runner = await import('../self-hosted-runner/main.js')
+    await runOptionalCommand(runner, 'selfHostedRunnerMain', args.slice(1), 'Self-hosted runner')
     return;
   }
 

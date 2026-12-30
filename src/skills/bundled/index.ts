@@ -3,6 +3,16 @@ import { shouldAutoEnableClaudeInChrome } from 'src/utils/claudeInChrome/setup.j
 import { getBundledSkills } from '../bundledSkills.js'
 import { isDesktopScheduleAvailable } from '../../tools/ScheduledTaskTool/gate.js'
 
+// Generated placeholders may expose callable proxies instead of real registrars.
+function registerOptionalSkill<K extends string>(
+  source: { __stubMissing: true } | Record<NoInfer<K>, () => void>,
+  name: K,
+): void {
+  if ('__stubMissing' in source) return
+  const register = source[name]
+  if (typeof register === 'function') register()
+}
+
 /**
  * Initialize all bundled skills.
  * Called at startup to register skills that ship with the CLI.
@@ -27,12 +37,12 @@ export function initBundledSkills(): void {
   require('./stuck.js').registerStuckSkill()
   require('./computerUse.js').registerComputerUseSkill()
   if (feature('KAIROS') || feature('KAIROS_DREAM')) {
-    const { registerDreamSkill } = require('./dream.js')
-    registerDreamSkill()
+    const dream: typeof import('./dream.js') = require('./dream.js')
+    registerOptionalSkill(dream, 'registerDreamSkill')
   }
   if (feature('REVIEW_ARTIFACT')) {
-    const { registerHunterSkill } = require('./hunter.js')
-    registerHunterSkill()
+    const hunter: typeof import('./hunter.js') = require('./hunter.js')
+    registerOptionalSkill(hunter, 'registerHunterSkill')
   }
   if (feature('AGENT_TRIGGERS') && !isDesktopScheduleAvailable()) {
     const { registerLoopSkill } = require('./loop.js')
@@ -57,8 +67,8 @@ export function initBundledSkills(): void {
     require('./claudeInChrome.js').registerClaudeInChromeSkill()
   }
   if (feature('RUN_SKILL_GENERATOR')) {
-    const { registerRunSkillGeneratorSkill } = require('./runSkillGenerator.js')
-    registerRunSkillGeneratorSkill()
+    const generator: typeof import('./runSkillGenerator.js') = require('./runSkillGenerator.js')
+    registerOptionalSkill(generator, 'registerRunSkillGeneratorSkill')
   }
   /* eslint-enable @typescript-eslint/no-require-imports */
 }
