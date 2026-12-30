@@ -1,10 +1,17 @@
-import { afterEach, expect, spyOn, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { activeAgentTasks, activeNonAgentTasks } from '../ws/agentTaskState.js'
-import { MAX_BACKGROUND_OUTPUT_BYTES, projectSessionBackgroundActivity, readSessionBackgroundTaskOutput } from './sessionBackgroundActivity.js'
-import type { MessageEntry } from './sessionService.js'
+import {
+  MAX_BACKGROUND_OUTPUT_BYTES,
+  projectSessionBackgroundActivity,
+  readSessionBackgroundTaskOutput,
+  readSessionBackgroundTaskOutputFromTranscript,
+} from './sessionBackgroundActivity.js'
+import { SessionService, type MessageEntry } from './sessionService.js'
+import type { LocalIndexGateway } from './localIndex/sessionIndex.js'
+import { getClaudeTempDir } from '../../utils/permissions/filesystem.js'
 import { sanitizePath } from '../../utils/sessionStoragePortable.js'
 
 test('activity uses session-owned runtime truth, hides nested tasks and keeps terminal output', () => {
@@ -67,6 +74,125 @@ test('terminal shell notifications retain the shell output reader after runtime 
   const rows = projectSessionBackgroundActivity('session-a', f.messages, [{ taskId: 'shell-task', toolUseId: 'bash-use', status: 'stopped' }])
   expect(rows[0]).toMatchObject({ taskType: 'local_bash', status: 'stopped' })
   expect((await f.read()).text).toBe('server listening\n')
+})
+
+describe('two root commands reuse a tool id and return in reverse order', () => {
+  const sessionId = 'a2d3e165-0bf5-45da-bf11-e14ea8e1f394'
+  const toolUseId = 'Bash:0'
+  const first = '2026-10-24T00:00:01Z'
+  const second = '2026-10-24T00:00:02Z'
+  let previousConfig: string | undefined
+  let transcript: string
+  let service: SessionService
+
+  beforeEach(async () => {
+    previousConfig = process.env.CLAUDE_CONFIG_DIR
+    const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'reused-shell-')))
+    directories.push(directory)
+    process.env.CLAUDE_CONFIG_DIR = directory
+    service = new SessionService({ getMode: () => 'off' as const } as LocalIndexGateway)
+    const cwdA = path.join(directory, 'a')
+    const cwdB = path.join(directory, 'b')
+    const writeOutput = async (cwd: string, task: string, text: string) => {
+      const file = path.join(getClaudeTempDir(), sanitizePath(cwd), sessionId, 'tasks', `${task}.output`)
+      await fs.mkdir(path.dirname(file), { recursive: true })
+      await fs.writeFile(file, text)
+      return file
+    }
+    await writeOutput(cwdA, 'task-a', 'A output')
+    await writeOutput(cwdB, 'task-a', 'wrong directory')
+    const originalB = await writeOutput(cwdA, 'task-b', 'B output')
+    const call = (uuid: string, cwd: string, timestamp: string) => ({
+      type: 'assistant', uuid, cwd, timestamp,
+      message: { role: 'assistant', content: [
+        { type: 'tool_use', id: toolUseId, name: 'Bash', input: { command: `echo ${uuid}`, run_in_background: true } },
+      ] },
+    })
+    const receipt = (issuer: string, parentUuid: string, content: string) => ({
+      type: 'user', uuid: `receipt-${issuer}`, parentUuid, sourceToolAssistantUUID: issuer,
+      toolUseResult: { backgroundTaskId: `task-${issuer}` },
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: toolUseId, content }] },
+    })
+    const rows = [
+      call('a', cwdA, first), call('b', cwdB, second),
+      receipt('b', 'b', `Command running in background with ID: task-b. Output is being written to: ${originalB}`),
+      receipt('a', 'receipt-b', 'Command running in background with ID: task-a.'),
+      { type: 'agentmates-task-notification', taskNotification: { taskId: 'task-a', toolUseId, status: 'completed' } },
+    ]
+    transcript = path.join(directory, 'projects', sanitizePath(cwdA), `${sessionId}.jsonl`)
+    await fs.mkdir(path.dirname(transcript), { recursive: true })
+    await fs.writeFile(transcript, rows.map(row => JSON.stringify({ sessionId, timestamp: second, ...row })).join('\n') + '\n')
+  })
+
+  afterEach(() => {
+    activeNonAgentTasks.delete(sessionId)
+    getClaudeTempDir.cache.delete?.(process.env.CLAUDE_CONFIG_DIR)
+    if (previousConfig === undefined) delete process.env.CLAUDE_CONFIG_DIR
+    else process.env.CLAUDE_CONFIG_DIR = previousConfig
+  })
+
+  test('activity joins the older completion and live task to their own commands across a page cut', async () => {
+    const recovery = await service.getSessionHistoryRecovery(sessionId)
+    const page = await service.getSessionHistoryPage(sessionId, { limit: 4 })
+    expect(page.page.hasMore).toBe(true)
+    activeNonAgentTasks.set(sessionId, new Map([['task-b', { taskId: 'task-b', toolUseId }]]))
+    const rows = projectSessionBackgroundActivity(sessionId, [...recovery.messages, ...page.messages], recovery.taskNotifications)
+    expect(rows).toMatchObject([
+      { taskId: 'task-a', status: 'completed', description: 'echo a', startedAt: first, taskType: 'local_bash' },
+      { taskId: 'task-b', status: 'running', description: 'echo b', startedAt: second, taskType: 'local_bash' },
+    ])
+  })
+
+  test('a receipt without an output path uses the cwd of the issuing command', async () => {
+    const { messages } = await service.getSessionHistoryRecovery(sessionId)
+    const output = await readSessionBackgroundTaskOutputFromTranscript(sessionId, 'task-a', messages, transcript)
+    expect(output.text).toBe('A output')
+  })
+
+  test('a later receipt cannot displace the original output location of the requested task', async () => {
+    const { messages } = await service.getSessionHistoryRecovery(sessionId)
+    const output = await readSessionBackgroundTaskOutputFromTranscript(sessionId, 'task-b', messages, transcript)
+    expect(output.text).toBe('B output')
+  })
+
+  test('re-reading a receipt with a changed issuer cannot authorize its output', async () => {
+    const { messages } = await service.getSessionHistoryRecovery(sessionId)
+    const source = await fs.readFile(transcript, 'utf8')
+    await fs.writeFile(transcript, source.replace('"sourceToolAssistantUUID":"a"', '"sourceToolAssistantUUID":"b"'))
+    await expect(readSessionBackgroundTaskOutputFromTranscript(sessionId, 'task-a', messages, transcript))
+      .rejects.toMatchObject({ statusCode: 404 })
+  })
+})
+
+test('a legacy receipt needs one pending issuer and cannot consume a command twice', async () => {
+  const f = await outputFixture()
+  const [call, receipt] = f.messages
+  delete receipt!.toolUseResult
+  receipt!.parentUuid = 'other'
+  f.messages.splice(1, 0, { ...call!, id: 'other' })
+  await expect(f.read()).rejects.toMatchObject({ statusCode: 404 })
+  f.messages.splice(2, 0, {
+    ...receipt!, id: 'foreground', sourceToolAssistantUUID: 'other',
+    content: [{ type: 'tool_result', tool_use_id: 'bash-use', content: 'done' }],
+  })
+  expect((await f.read()).text).toBe('server listening\n')
+  f.messages.splice(3, 0, {
+    ...receipt!, id: 'failed', sourceToolAssistantUUID: 'use',
+    content: [{ type: 'tool_result', tool_use_id: 'bash-use', is_error: true, content: '' }],
+  })
+  await expect(f.read()).rejects.toMatchObject({ statusCode: 404 })
+})
+
+test('an explicit missing issuer cannot borrow a same-id shell call', async () => {
+  const f = await outputFixture()
+  f.messages[1]!.sourceToolAssistantUUID = 'off-page'
+  await expect(f.read()).rejects.toMatchObject({ statusCode: 404 })
+  const [row] = projectSessionBackgroundActivity('session-a', f.messages, [
+    { taskId: 'shell-task', toolUseId: 'bash-use', status: 'completed' },
+  ])
+  expect(row).toMatchObject({ taskId: 'shell-task', status: 'completed' })
+  expect(row?.description).toBeUndefined()
+  expect(row?.startedAt).toBeUndefined()
 })
 
 test('reads a bounded tail without breaking the leading UTF-8 code point', async () => {

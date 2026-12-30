@@ -290,6 +290,119 @@ test('recovery retains tool lifecycle ownership and does not revive child tools 
   expect(recovery.messages.map(message => message.id)).toEqual(['root-call'])
 })
 
+const shellCall = (uuid: string, command: string, extra: object = {}) => entry('assistant', uuid, [
+  { type: 'tool_use', id: 'Bash:0', name: 'Bash', input: { command, run_in_background: true } },
+], extra)
+
+const shellReceipt = (taskId: string, sourceToolAssistantUUID?: string, extra: object = {}) => entry('user', taskId, [
+  { type: 'tool_result', tool_use_id: 'Bash:0', content: `Command running in background with ID: ${taskId}.` },
+], { sourceToolAssistantUUID, toolUseResult: { backgroundTaskId: taskId }, ...extra })
+
+async function recoverShellHistory(rows: unknown[]) {
+  await writeFile(file, rows.map(row => JSON.stringify(row)).join('\n') + '\n')
+  return service.getSessionHistoryRecovery(id)
+}
+
+test('a late background receipt restores its issuer even when the next command reused the tool id', async () => {
+  const recovery = await recoverShellHistory([
+    shellCall('a', 'echo A'),
+    shellCall('b', 'echo B'),
+    shellReceipt('task-a', 'a', { parentUuid: 'b' }),
+  ])
+  expect(recovery.messages).toMatchObject([
+    { id: 'a:background:Bash:0', content: [{ id: 'Bash:0', input: { command: 'echo A' } }] },
+    { id: 'task-a', sourceToolAssistantUUID: 'a', parentUuid: 'b', toolUseResult: { backgroundTaskId: 'task-a' } },
+  ])
+})
+
+test('reversed background receipts retain both commands and ignore missing or unrelated issuers', async () => {
+  const recovery = await recoverShellHistory([
+    shellCall('a', 'echo A'),
+    shellCall('b', 'echo B'),
+    shellReceipt('child', 'a', { isSidechain: true }),
+    shellReceipt('other-agent', 'a', { agentId: 'other' }),
+    shellReceipt('task-b', 'b', { toolUseResult: { background_task_id: 'task-b' } }),
+    shellReceipt('missing', 'off-page', { parentUuid: 'a' }),
+    shellReceipt('task-a', 'a', { parentUuid: 'task-b' }),
+  ])
+  expect(recovery.messages).toMatchObject([
+    { id: 'a:background:Bash:0', content: [{ input: { command: 'echo A' } }] },
+    { id: 'b:background:Bash:0', content: [{ input: { command: 'echo B' } }] },
+    { id: 'task-b', sourceToolAssistantUUID: 'b', toolUseResult: { backgroundTaskId: 'task-b' } },
+    { id: 'task-a', sourceToolAssistantUUID: 'a', toolUseResult: { backgroundTaskId: 'task-a' } },
+  ])
+})
+
+test('legacy background results require one outstanding call and never reuse a settled command', async () => {
+  const recovery = await recoverShellHistory([
+    shellCall('a', 'echo A'),
+    shellCall('b', 'echo B'),
+    shellReceipt('ambiguous', undefined, { parentUuid: 'b' }),
+    shellReceipt('foreground-b', 'b', { toolUseResult: { stdout: 'done' } }),
+    shellReceipt('task-a', undefined, { toolUseResult: undefined }),
+    shellReceipt('duplicate'),
+    shellCall('c', 'echo C', { uuid: undefined }),
+    shellReceipt('task-c'),
+  ])
+  expect(recovery.messages).toMatchObject([
+    { id: 'a:background:Bash:0', content: [{ input: { command: 'echo A' } }] },
+    { id: 'task-a', toolUseResult: { backgroundTaskId: 'task-a' } },
+    { content: [{ input: { command: 'echo C' } }] },
+    { id: 'task-c', toolUseResult: { backgroundTaskId: 'task-c' } },
+  ])
+  expect(recovery.messages[1]).not.toHaveProperty('sourceToolAssistantUUID')
+})
+
+test('an error or a shared result envelope cannot identify a successful background launch', async () => {
+  const recovery = await recoverShellHistory([
+    shellCall('failed', 'echo failed'),
+    entry('user', 'error', [
+      { type: 'tool_result', tool_use_id: 'Bash:0', is_error: true, content: 'Command running in background with ID: failed.' },
+    ], { sourceToolAssistantUUID: 'failed' }),
+    shellCall('a', 'echo A'),
+    entry('assistant', 'b', [{ type: 'tool_use', name: 'PowerShell', id: 'ps', input: { command: 'echo B' } }]),
+    entry('user', 'shared', [
+      { type: 'tool_result', tool_use_id: 'Bash:0', content: '' },
+      { type: 'tool_result', tool_use_id: 'ps', content: '' },
+    ], { toolUseResult: { backgroundTaskId: 'shared-task' } }),
+  ])
+  expect(recovery.messages).toEqual([])
+  expect(recovery.completeness?.activity).toBe(false)
+  expect(recovery.omittedRecords).toBe(1)
+})
+
+test('a truncated history gap blocks legacy pairing but preserves explicit background issuers', async () => {
+  await writeFile(file, [
+    JSON.stringify(shellCall('a', 'x'.repeat(5000))),
+    '{"type":"assistant","uuid":"b","message":',
+    JSON.stringify(shellReceipt('legacy')),
+    JSON.stringify(shellReceipt('lost', 'b')),
+    JSON.stringify(shellReceipt('task-a', 'a')),
+  ].join('\n') + '\n')
+  const recovery = await service.getSessionHistoryRecovery(id)
+  expect(recovery.completeness?.activity).toBe(false)
+  expect(recovery.omittedRecords).toBe(1)
+  expect(recovery.messages).toMatchObject([
+    { id: 'a:background:Bash:0', content: [{ input: { command: 'x'.repeat(4096) } }] },
+    { id: 'task-a', sourceToolAssistantUUID: 'a', content: [{ tool_use_id: 'Bash:0', content: '' }] },
+  ])
+})
+
+test('the recovery cap cannot leave a background receipt with another command using its tool id', async () => {
+  const recovery = await recoverShellHistory([
+    shellCall('a', 'echo A'),
+    shellCall('b', 'echo B'),
+    shellReceipt('task-b', 'b'),
+    shellReceipt('task-a'),
+    ...Array.from({ length: 2045 }, (_, index) => entry('assistant', `agent-${index}`, [
+      { type: 'tool_use', id: `agent-${index}`, name: 'Agent', input: {} },
+    ])),
+  ])
+  expect(recovery.completeness?.activity).toBe(false)
+  expect(recovery.messages.filter(message => !message.id.startsWith('agent-')).map(message => message.id))
+    .toEqual(['b:background:Bash:0', 'task-b'])
+})
+
 test('oversized evidence is explicitly incomplete and cancellation never returns an authoritative snapshot', async () => {
   await writeFile(file, JSON.stringify(entry('assistant', 'huge', [{ type: 'text', text: 'x'.repeat(9 * 1024 * 1024) }])) + '\n')
   const recovery = await service.getSessionHistoryRecovery(id)

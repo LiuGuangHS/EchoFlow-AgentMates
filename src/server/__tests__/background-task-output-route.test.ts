@@ -171,6 +171,47 @@ test('a completed shell and its notification older than the display page survive
   expect(await (await request()).json()).toMatchObject({ state: 'available', text: 'HTTP server listening on 127.0.0.1:3111\n' })
 })
 
+test('both finished commands with a reused tool id survive recovery, paging and the activity endpoint', async () => {
+  const toolUseId = 'shell-use'
+  const finished = { taskId: 'shell-task', toolUseId, status: 'completed', summary: 'first' }
+  const failed = { taskId: 'second-task', toolUseId, status: 'failed', summary: 'second' }
+  const notice = (taskNotification: typeof finished) => ({
+    type: 'agentmates-task-notification', isMeta: true, taskNotification,
+  })
+  const rows = [
+    notice(finished),
+    { type: 'assistant', message: { role: 'assistant', content: [
+      { type: 'tool_use', id: toolUseId, name: 'Bash', input: { command: 'bun lint', run_in_background: true } },
+    ] } },
+    { type: 'user', toolUseResult: { backgroundTaskId: failed.taskId }, message: { role: 'user', content: [
+      { type: 'tool_result', tool_use_id: toolUseId, content: 'Command running in background with ID: second-task.' },
+    ] } },
+    notice({ ...failed, summary: 'superseded' }),
+    notice(failed),
+  ]
+  await fs.appendFile(transcriptPath, rows.map((row, i) => JSON.stringify({
+    ...row, sessionId, uuid: crypto.randomUUID(), timestamp: new Date(Date.UTC(2026, 9, 24, 0, 1, i)).toISOString(),
+  })).join('\n') + '\n')
+
+  const { sessionService } = await import('../services/sessionService.js')
+  const page = await sessionService.getSessionHistoryPage(sessionId, { limit: 200 })
+  const recovery = await sessionService.getSessionHistoryRecovery(sessionId)
+  for (const notices of [page.taskNotifications, recovery.taskNotifications]) {
+    expect(notices).toHaveLength(2)
+    expect(notices).toEqual(expect.arrayContaining([expect.objectContaining(finished), expect.objectContaining(failed)]))
+  }
+  const response = await fetch(`${baseUrl}/api/sessions/${sessionId}/background-tasks`, {
+    headers: { Authorization: `Bearer ${token}` },
+  })
+  expect(response.status).toBe(200)
+  const { tasks } = await response.json() as { tasks: unknown[] }
+  expect(tasks).toHaveLength(2)
+  expect(tasks).toEqual(expect.arrayContaining([
+    expect.objectContaining({ ...finished, description: 'bun run server.ts' }),
+    expect.objectContaining({ ...failed, description: 'bun lint' }),
+  ]))
+})
+
 test('background activity rejects history drift during recovery and returns a consistent snapshot on retry', async () => {
   const { sessionService } = await import('../services/sessionService.js')
   const load = () => fetch(`${baseUrl}/api/sessions/${sessionId}/background-tasks`, {

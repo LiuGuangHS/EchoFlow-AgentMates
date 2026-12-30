@@ -22,7 +22,15 @@ export type SessionHistoryRecovery = {
   tokenUsage: { input_tokens: number; output_tokens: number; cache_read_tokens: number; cache_creation_tokens: number } | null
   omittedRecords: number
 }
-type Evidence = { ordinal: number; message: MessageEntry }
+/** A resumed task may emit a newer status. Separate tasks can reuse the
+ * same leaf tool id, even when the same agent launched both. */
+export function sessionTaskNotificationIdentity(
+  notification: Pick<SessionTaskNotification, 'ownerAgentId' | 'toolUseId' | 'taskId'>,
+): string {
+  return JSON.stringify([notification.ownerAgentId ?? null, notification.toolUseId, notification.taskId])
+}
+
+type Evidence = { ordinal: number; message: MessageEntry; commandId?: string | null }
 const record = (value: unknown): Record<string, any> | undefined => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, any> : undefined
 const text = (value: unknown): string => typeof value === 'string' ? value : Array.isArray(value) ? value.filter(block => block?.type === 'text').map(block => block.text ?? '').join('\n') : ''
 const brief = (value: unknown): string | undefined => typeof value === 'string' ? value.slice(0, 4096) : undefined
@@ -42,19 +50,42 @@ export async function recoverBoundedSessionHistory(options: {
     try {
       database = new Database(directory ? join(directory, 'state.sqlite') : ':memory:')
       // Persistent ordering indexes avoid whole-history sorts in SQLite's memory-only temp store.
-      database.exec('PRAGMA journal_mode=OFF; PRAGMA cache_size=-512; PRAGMA temp_store=MEMORY; CREATE TABLE usage_keys (id TEXT PRIMARY KEY, input INTEGER, output INTEGER, cache_read INTEGER, cache_creation INTEGER); CREATE TABLE parents (id TEXT PRIMARY KEY, owner TEXT); CREATE TABLE tools (id TEXT PRIMARY KEY, ordinal INTEGER, json TEXT, legacy INTEGER, name TEXT); CREATE TABLE evidence (id TEXT PRIMARY KEY, ordinal INTEGER, json TEXT, category TEXT); CREATE INDEX evidence_ordinal ON evidence (ordinal DESC); CREATE TABLE notices (id TEXT PRIMARY KEY, ordinal INTEGER, json TEXT); CREATE INDEX notices_ordinal ON notices (ordinal DESC); CREATE TABLE teammates (name TEXT PRIMARY KEY)')
+      database.exec(`
+        PRAGMA journal_mode=OFF; PRAGMA cache_size=-512; PRAGMA temp_store=MEMORY;
+        CREATE TABLE usage_keys (id TEXT PRIMARY KEY, input INTEGER, output INTEGER, cache_read INTEGER, cache_creation INTEGER);
+        CREATE TABLE parents (id TEXT PRIMARY KEY, owner TEXT);
+        CREATE TABLE workspace_tools (id TEXT PRIMARY KEY);
+        CREATE TABLE pending_calls (
+          id TEXT, agent TEXT, issuer TEXT, ordinal INTEGER, shell TEXT, legacy INTEGER,
+          PRIMARY KEY (id, agent, issuer)
+        );
+        CREATE TABLE evidence (id TEXT PRIMARY KEY, ordinal INTEGER, json TEXT, category TEXT, commandId TEXT);
+        CREATE INDEX evidence_ordinal ON evidence (ordinal DESC, category);
+        CREATE TABLE notices (id TEXT PRIMARY KEY, ordinal INTEGER, json TEXT);
+        CREATE INDEX notices_ordinal ON notices (ordinal DESC);
+        CREATE TABLE teammates (name TEXT PRIMARY KEY)
+      `)
       database.exec('BEGIN')
       const getUsageKey = database.query('SELECT input, output, cache_read, cache_creation FROM usage_keys WHERE id = ?')
       const saveUsageKey = database.query('INSERT OR REPLACE INTO usage_keys VALUES (?, ?, ?, ?, ?)')
       const saveParent = database.query('INSERT OR REPLACE INTO parents VALUES (?, ?)')
       const getParent = database.query('SELECT owner FROM parents WHERE id = ?')
-      const saveTool = database.query('INSERT OR REPLACE INTO tools VALUES (?, ?, ?, ?, ?)')
-      const getTool = database.query('SELECT ordinal, json, legacy, name FROM tools WHERE id = ?')
-      const saveEvidence = database.query('INSERT OR REPLACE INTO evidence VALUES (?, ?, ?, ?)')
+      const saveWorkspaceTool = database.query('INSERT OR IGNORE INTO workspace_tools VALUES (?)')
+      const forgetWorkspaceTool = database.query('DELETE FROM workspace_tools WHERE id = ?')
+      const getWorkspaceTool = database.query('SELECT id FROM workspace_tools WHERE id = ?')
+      const saveCall = database.query('INSERT OR REPLACE INTO pending_calls VALUES (?, ?, ?, ?, ?, ?)')
+      const pendingIssuers = database.query<{ issuer: string }, [string, string, number]>(
+        'SELECT issuer FROM pending_calls WHERE id = ? AND agent = ? AND ordinal > ? LIMIT 2',
+      )
+      const takeCall = database.query<{ ordinal: number; shell: string | null; legacy: number }, [string, string, string]>(
+        'DELETE FROM pending_calls WHERE id = ? AND agent = ? AND issuer = ? RETURNING ordinal, shell, legacy',
+      )
+      const saveEvidence = database.query('INSERT OR REPLACE INTO evidence VALUES (?, ?, ?, ?, ?)')
       const getEvidenceCategory = database.query('SELECT category FROM evidence WHERE id = ?')
       const saveNotice = database.query('INSERT OR REPLACE INTO notices VALUES (?, ?, ?)')
       const teammate = database.query('INSERT OR IGNORE INTO teammates VALUES (?)')
       let ordinal = 0
+      let lastGap = 0
       let lastUser: Evidence | undefined
       let lastTodo: Evidence | undefined
       let lastTask: Evidence | undefined
@@ -73,7 +104,7 @@ export async function recoverBoundedSessionHistory(options: {
           omitted++
           completeness[previous.category] = false
         }
-        saveEvidence.run(evidence.message.id, evidence.ordinal, json, category)
+        saveEvidence.run(evidence.message.id, evidence.ordinal, json, category, evidence.commandId ?? null)
       }
       const scan = await streamBoundedHistory(options.filePath, (entry) => {
         ordinal++
@@ -88,7 +119,7 @@ export async function recoverBoundedSessionHistory(options: {
           const compact = { ...notice, ...(notice.summary ? { summary: brief(notice.summary) } : {}), ...(notice.result ? { result: brief(notice.result) } : {}) }
           const json = JSON.stringify(compact)
           if (Buffer.byteLength(json) > STATE_RECORD_BYTES) { omitted++; completeness.activity = false; continue }
-          saveNotice.run(JSON.stringify([notice.ownerAgentId ?? null, notice.toolUseId]), ordinal, json)
+          saveNotice.run(sessionTaskNotificationIdentity(notice), ordinal, json)
         }
         const rawMessage = entry.message as { role?: string; content?: unknown } | undefined
         // The queued notification turn is plumbing (its data was saved above); the
@@ -157,6 +188,8 @@ export async function recoverBoundedSessionHistory(options: {
           return
         }
         if (!Array.isArray(message.content)) return
+        const agent = typeof entry.agentId === 'string' ? entry.agentId : ''
+        let omittedSharedResult = false
         const agentBlocks: unknown[] = []
         const workspaceCalls: Array<Record<string, any>> = []
         const workspaceResults: Array<Record<string, any>> = []
@@ -176,23 +209,55 @@ export async function recoverBoundedSessionHistory(options: {
             if (block.name === 'Agent' || block.name === 'Task') {
               agentBlocks.push({ type: 'tool_use', id: block.id, name: block.name, input: { name: input.name, description: brief(input.description), subagent_type: input.subagent_type, run_in_background: input.run_in_background } })
             }
+            // A different tool with the same id also makes an unowned receipt ambiguous.
+            let shell: string | null = null
             if (SHELL_TOOLS.has(block.name)) {
               const compact = { ...base, id: `${base.id}:background:${block.id}`, content: [{ type: 'tool_use', id: block.id, name: block.name, input: { description: brief(input.description), command: brief(input.command), run_in_background: input.run_in_background } }] }
               const json = JSON.stringify(compact)
-              if (Buffer.byteLength(json) <= STATE_RECORD_BYTES) saveTool.run(block.id, ordinal, json, input.run_in_background === true ? 1 : 0, block.name)
-              else { omitted++; completeness.activity = false }
+              if (Buffer.byteLength(json) <= STATE_RECORD_BYTES) {
+                shell = json
+                forgetWorkspaceTool.run(block.id)
+              } else { omitted++; completeness.activity = false }
             }
+            saveCall.run(block.id, agent, base.id, ordinal, shell, input.run_in_background === true ? 1 : 0)
           } else if (block?.type === 'tool_result' && typeof block.tool_use_id === 'string') {
-            const tool = getTool.get(block.tool_use_id) as { ordinal: number; json: string; legacy: number; name: string } | null
-            if (!tool) continue
-            if (WORKSPACE_TOOLS.has(tool.name)) { workspaceResults.push(block); continue }
+            // parentUuid is a sequential link. Only a unique outstanding call
+            // after the last gap can supply a missing legacy issuer.
+            let issuer = message.sourceToolAssistantUUID
+            if (!issuer && entry.sourceToolAssistantUUID == null) {
+              const open = pendingIssuers.all(block.tool_use_id, agent, lastGap)
+              if (open.length === 1) issuer = open[0]!.issuer
+            }
+            const tool = issuer ? takeCall.get(block.tool_use_id, agent, issuer) : null
+            if (!tool?.shell) {
+              if (getWorkspaceTool.get(block.tool_use_id)) workspaceResults.push(block)
+              continue
+            }
+            if (block.is_error || omittedSharedResult) continue
             const structured = record(message.toolUseResult)
             const taskId = structured
               ? structured.backgroundTaskId ?? structured.background_task_id
               : tool.legacy ? text(block.content).match(BACKGROUND_RESULT)?.[1] : undefined
             if (typeof taskId !== 'string' || !taskId) continue
-            saveActivity({ ordinal: tool.ordinal, message: JSON.parse(tool.json) })
-            saveActivity({ ordinal, message: { ...base, content: [{ type: 'tool_result', tool_use_id: block.tool_use_id, content: '' }], toolUseResult: { backgroundTaskId: taskId } } })
+            // Structured launch metadata belongs to the whole message. It
+            // cannot identify which of several result blocks started the task.
+            if (structured && message.content.filter(item => item?.type === 'tool_result').length > 1) {
+              omittedSharedResult = true
+              omitted++
+              completeness.activity = false
+              continue
+            }
+            const command: MessageEntry = JSON.parse(tool.shell)
+            saveActivity({ ordinal: tool.ordinal, message: command })
+            saveActivity({
+              ordinal,
+              commandId: command.id,
+              message: {
+                ...base,
+                content: [{ type: 'tool_result', tool_use_id: block.tool_use_id, content: '' }],
+                toolUseResult: { backgroundTaskId: taskId },
+              },
+            })
           }
         }
         if (workspaceCalls.length) {
@@ -201,18 +266,26 @@ export async function recoverBoundedSessionHistory(options: {
           if (Buffer.byteLength(json) > STATE_RECORD_BYTES) { omitted++; completeness.workspace = false }
           else {
             saveActivity({ ordinal, message: compact }, 'workspace')
-            for (const block of workspaceCalls) saveTool.run(block.id, ordinal, json, 0, block.name)
+            for (const block of workspaceCalls) saveWorkspaceTool.run(block.id)
           }
         }
         if (workspaceResults.length) saveActivity({ ordinal, message: { ...base, content: workspaceResults, toolUseResult: message.toolUseResult } }, 'workspace')
         if (agentBlocks.length) saveActivity({ ordinal, message: { ...base, content: agentBlocks } })
-      }, options.signal, { maxRecordBytes: HISTORY_SEMANTIC_RECORD_BYTES, projectFileResults: true })
+      }, options.signal, {
+        maxRecordBytes: HISTORY_SEMANTIC_RECORD_BYTES,
+        projectFileResults: true,
+        onSkipped: () => { lastGap = ordinal },
+      })
       database.exec('COMMIT')
       const priority = [goalBase, goalStatus, lastTodo, lastTask?.message.id === lastTodo?.message.id ? undefined : lastTask, lastUser].filter((value): value is Evidence => Boolean(value))
       const messages = new Map(priority.map(evidence => [evidence.message.id, evidence]))
       const taskNotifications: SessionTaskNotification[] = []
       let bytes = Buffer.byteLength(JSON.stringify(priority))
-      for (const row of database.query('SELECT ordinal, json, category FROM evidence ORDER BY ordinal DESC').iterate() as Iterable<{ ordinal: number; json: string; category: 'activity' | 'workspace' }>) {
+      // At a shared ordinal, retain the command for an already selected receipt first.
+      const rows = database.query<{ ordinal: number; json: string; commandId: string | null }, []>(
+        'SELECT ordinal, json, commandId FROM evidence ORDER BY ordinal DESC, category',
+      )
+      for (const row of rows.iterate()) {
         if (options.signal?.aborted) throw options.signal.reason ?? new DOMException('Aborted', 'AbortError')
         bytes += Buffer.byteLength(row.json)
         if (bytes > RECOVERY_BYTES || messages.size >= 2048) {
@@ -224,7 +297,7 @@ export async function recoverBoundedSessionHistory(options: {
           break
         }
         const message = JSON.parse(row.json)
-        messages.set(message.id, { ordinal: row.ordinal, message })
+        messages.set(message.id, { ordinal: row.ordinal, message, commandId: row.commandId })
         if (messages.size % 64 === 0) await new Promise<void>(resolve => setImmediate(resolve))
       }
       for (const row of database.query('SELECT json FROM notices ORDER BY ordinal DESC').iterate() as Iterable<{ json: string }>) {
@@ -242,7 +315,10 @@ export async function recoverBoundedSessionHistory(options: {
         sourceVersion: scan.sourceVersion,
         status: Object.values(completeness).every(Boolean) ? 'ready' : 'incomplete',
         completeness,
-        messages: [...messages.values()].sort((a, b) => a.ordinal - b.ordinal).map(item => item.message),
+        messages: [...messages.values()]
+          .filter(item => !item.commandId || messages.has(item.commandId))
+          .sort((a, b) => a.ordinal - b.ordinal)
+          .map(item => item.message),
         taskNotifications: taskNotifications.reverse(),
         tokenUsage: Object.values(usage).some(value => value > 0) ? usage : null,
         omittedRecords: omitted,

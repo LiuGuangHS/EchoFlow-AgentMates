@@ -33,17 +33,16 @@ export function projectSessionBackgroundActivity(sessionId: string, messages: Me
     if (task.ownerAgentId || task.taskType === 'in_process_teammate') continue
     tasks.set(task.taskId, { ...tasks.get(task.taskId), taskId: task.taskId, toolUseId: task.toolUseId, taskType: task.taskType, description: task.description, status: task.localStopConfirmed ? 'stopped' : 'running', stopping: task.stopRequested })
   }
-  const tools = new Map<string, { name: string; input: Record<string, unknown>; timestamp: string }>()
-  for (const message of messages) {
-    if (message.parentToolUseId || message.isSidechain || !Array.isArray(message.content)) continue
-    for (const block of message.content) {
-      if (block?.type === 'tool_use' && typeof block.id === 'string') tools.set(block.id, { name: block.name, input: block.input ?? {}, timestamp: message.timestamp })
-    }
-  }
+  const tools = indexBackgroundTools(messages)
   return [...tasks.values()].map(task => {
-    const tool = task.toolUseId ? tools.get(task.toolUseId) : undefined
+    const history = task.toolUseId ? tools.get(task.toolUseId) : undefined
+    const launch = history?.launches.get(task.taskId)
+    // Runtime tasks can predate the receipt. Only an unambiguous call can
+    // supply display metadata without a matching launch.
+    const tool = launch?.tool ?? (history?.calls.size === 1 && !history.launches.size && !history.unmatched
+      ? history.calls.values().next().value : undefined)
     const description = tool?.input.description ?? tool?.input.command
-    return { ...task, taskType: task.taskType ?? (tool?.name === 'Agent' || tool?.name === 'Task' ? 'local_agent' : tool?.name === 'Bash' || tool?.name === 'PowerShell' ? 'local_bash' : undefined), description: task.description ?? (typeof description === 'string' ? description : undefined), startedAt: tool?.timestamp }
+    return { ...task, taskType: task.taskType ?? (tool?.name === 'Agent' || tool?.name === 'Task' ? 'local_agent' : tool?.name === 'Bash' || tool?.name === 'PowerShell' ? 'local_bash' : undefined), description: task.description ?? (typeof description === 'string' ? description : undefined), startedAt: tool?.message.timestamp }
   })
 }
 
@@ -70,39 +69,97 @@ const record = (value: unknown): value is Record<string, unknown> => Boolean(val
 const rootMessage = (message: MessageEntry) => !message.parentToolUseId && !message.isSidechain
 const resultText = (content: unknown): string => typeof content === 'string' ? content : Array.isArray(content)
   ? content.filter((item: unknown) => record(item) && item.type === 'text' && typeof item.text === 'string').map((item: { text: string }) => item.text).join('\n') : ''
-const resultLaunchLine = (content: unknown, taskId: string) => resultText(content).split(/\r?\n/).find(line => legacyBackgroundResult.exec(line)?.[1] === taskId)
-
-/** A shell task must be evidenced by its own root tool_use/result pair, not a client path or a task notification. */
-function shellTaskLocation(messages: MessageEntry[], taskId: string): { cwd: string; toolUseId: string; outputFile?: string } | undefined {
-  const uses = new Map<string, { cwd: string; legacy: boolean }>()
-  for (const message of messages) {
-    if (!rootMessage(message) || !['assistant', 'tool_use'].includes(message.type) || !Array.isArray(message.content)) continue
-    for (const block of message.content) {
-      if (!record(block) || block.type !== 'tool_use' || typeof block.id !== 'string' || !['Bash', 'PowerShell'].includes(String(block.name)) || !record(block.input)) continue
-      if (typeof block.input.command !== 'string' || typeof message.cwd !== 'string' || !path.isAbsolute(message.cwd)) continue
-      uses.set(block.id, { cwd: message.cwd, legacy: block.input.run_in_background === true })
-    }
+function resultLaunch(content: unknown, expectedId?: string) {
+  for (const line of resultText(content).split(/\r?\n/)) {
+    const taskId = legacyBackgroundResult.exec(line)?.[1]
+    if (taskId && (expectedId === undefined || taskId === expectedId)) return { taskId, line }
   }
+}
+
+type ActivityTool = { message: MessageEntry; name: unknown; input: Record<string, unknown> }
+type ToolHistory = {
+  calls: Map<string, ActivityTool>
+  pending: Set<string>
+  unmatched: boolean
+  launches: Map<string, { tool: ActivityTool; receipt: MessageEntry; content: unknown }>
+}
+
+/** Recovery and the visible page can both contain the same call. A tool id
+ * alone only identifies a legacy receipt when exactly one call is pending. */
+function indexBackgroundTools(messages: MessageEntry[], requestedTaskId?: string) {
+  const tools = new Map<string, ToolHistory>()
+  const seenResults = new Set<string>()
+  function historyFor(id: string) {
+    let history = tools.get(id)
+    if (!history) {
+      history = { calls: new Map(), pending: new Set(), unmatched: false, launches: new Map() }
+      tools.set(id, history)
+    }
+    return history
+  }
+
   for (const message of messages) {
-    if (!rootMessage(message) || !['user', 'tool_result'].includes(message.type) || !Array.isArray(message.content)) continue
+    if (!rootMessage(message) || !Array.isArray(message.content)) continue
+    if (message.type === 'assistant' || message.type === 'tool_use') {
+      for (const block of message.content) {
+        if (!record(block) || block.type !== 'tool_use' || typeof block.id !== 'string') continue
+        const history = historyFor(block.id)
+        const suffix = `:background:${block.id}`
+        const issuer = message.id.endsWith(suffix) ? message.id.slice(0, -suffix.length) : message.id
+        const tool = { message, name: block.name, input: record(block.input) ? block.input : {} }
+        const previous = history.calls.get(issuer)
+        if (previous) {
+          // Prefer the full page input without reopening a settled call.
+          if (message.id === issuer && previous.name === tool.name) previous.input = tool.input
+        } else {
+          history.calls.set(issuer, tool)
+          history.pending.add(issuer)
+        }
+      }
+      continue
+    }
+    if (message.type !== 'user' && message.type !== 'tool_result') continue
+    if (seenResults.has(message.id)) continue
+    seenResults.add(message.id)
     const results = message.content.filter((block: unknown) => record(block) && block.type === 'tool_result') as Record<string, unknown>[]
+    const structured = record(message.toolUseResult) ? message.toolUseResult : undefined
     for (const block of results) {
-      const use = typeof block.tool_use_id === 'string' ? uses.get(block.tool_use_id) : undefined
-      if (!use || block.is_error) continue
-      const launchLine = resultLaunchLine(block.content, taskId)
-      const outputFile = launchLine?.split('Output is being written to: ')[1]?.replace(/\. In assistant mode,.*$/, '')
-      const location = { cwd: use.cwd, toolUseId: block.tool_use_id as string, ...(outputFile ? { outputFile } : {}) }
-      const structured = record(message.toolUseResult) ? message.toolUseResult : undefined
-      if (structured) {
-        // Per-message structured output cannot be attributed to one of several results.
-        if (results.length === 1 && (structured.backgroundTaskId ?? structured.background_task_id) === taskId) return location
+      if (typeof block.tool_use_id !== 'string') continue
+      const history = historyFor(block.tool_use_id)
+      const issuer = message.sourceToolAssistantUUID ??
+        (history.pending.size === 1 ? history.pending.values().next().value : undefined)
+      if (!issuer || !history.pending.delete(issuer)) {
+        // A missing issuer can be an off-page sibling of the only visible call.
+        history.unmatched = true
         continue
       }
-      if (!use.legacy) continue
-      if (launchLine) return location
+      const tool = history.calls.get(issuer)!
+      if (block.is_error || (tool.name !== 'Bash' && tool.name !== 'PowerShell')) continue
+      // Structured output belongs to the whole envelope, never one of several results.
+      if (structured && results.length !== 1) continue
+      const taskId = structured
+        ? structured.backgroundTaskId ?? structured.background_task_id
+        : tool.input.run_in_background === true ? resultLaunch(block.content, requestedTaskId)?.taskId : undefined
+      if (typeof taskId === 'string' && taskId && !history.launches.has(taskId)) {
+        history.launches.set(taskId, { tool, receipt: message, content: block.content })
+      }
     }
   }
-  return undefined
+  return tools
+}
+
+/** A shell task must be evidenced by its own root tool_use/result pair, not a client path or a task notification. */
+function shellTaskLocation(messages: MessageEntry[], taskId: string) {
+  for (const [toolUseId, history] of indexBackgroundTools(messages, taskId)) {
+    const launch = history.launches.get(taskId)
+    if (!launch || typeof launch.tool.input.command !== 'string') continue
+    const command = launch.tool.message
+    const cwd = command.cwd
+    if (typeof cwd !== 'string' || !path.isAbsolute(cwd)) continue
+    const launchLine = resultLaunch(launch.content, taskId)?.line
+    const outputFile = launchLine?.split('Output is being written to: ')[1]?.replace(/\. In assistant mode,.*$/, '')
+    return { cwd, toolUseId, command, receipt: launch.receipt, outputFile }
+  }
 }
 
 /** Recovery intentionally removes tool-result bodies. Hydrate only the addressed
@@ -120,33 +177,30 @@ export async function readSessionBackgroundTaskOutputFromTranscript(
   if (!safeId.test(sessionId) || !safeId.test(taskId)) throw ApiError.badRequest('Invalid session or task ID')
   const location = shellTaskLocation(recovery, taskId)
   if (!location) throw ApiError.notFound('Background shell task not found in this session')
-  const expectedIds = new Set(recovery.filter(message => rootMessage(message) &&
-    ['user', 'tool_result'].includes(message.type) && Array.isArray(message.content) &&
-    message.content.some(block => record(block) && block.type === 'tool_result' && block.tool_use_id === location.toolUseId)
-  ).map(message => message.id))
   let selected: MessageEntry | undefined
   await withHistoryReadBudget(signal, async () => {
     await streamBoundedHistory(transcriptPath, raw => {
       if (raw.sessionId !== undefined && raw.sessionId !== sessionId) return
-      if (typeof raw.uuid !== 'string' || !expectedIds.has(raw.uuid) || raw.isSidechain || raw.parent_tool_use_id) return
+      if (typeof raw.uuid !== 'string' || raw.uuid !== location.receipt.id || raw.isSidechain || raw.parent_tool_use_id) return
+      if ((raw.sourceToolAssistantUUID ?? undefined) !== location.receipt.sourceToolAssistantUUID) return
       const message = record(raw.message) ? raw.message : undefined
       if (message?.role !== 'user' || !Array.isArray(message.content)) return
       const results = message.content.filter(block => record(block) && block.type === 'tool_result') as Record<string, unknown>[]
       if (results.length !== 1 || results[0]?.tool_use_id !== location.toolUseId) return
       const result = results[0]!
-      const line = resultLaunchLine(result.content, taskId)
+      const line = resultLaunch(result.content, taskId)?.line
       if (line && line.length > 8192) return
       const structured = record(raw.toolUseResult) ? raw.toolUseResult : undefined
       selected = {
         id: raw.uuid, type: 'tool_result', timestamp: typeof raw.timestamp === 'string' ? raw.timestamp : '',
+        sourceToolAssistantUUID: location.receipt.sourceToolAssistantUUID,
         content: [{ type: 'tool_result', tool_use_id: location.toolUseId, is_error: result.is_error, content: line ?? '' }],
         ...(structured ? { toolUseResult: { backgroundTaskId: structured.backgroundTaskId ?? structured.background_task_id } } : {}),
       }
     }, signal, { maxRecordBytes: HISTORY_SEMANTIC_RECORD_BYTES })
   }, 'metadata')
   if (!selected) throw ApiError.notFound('Original background shell result is unavailable')
-  const uses = recovery.filter(message => rootMessage(message) && ['assistant', 'tool_use'].includes(message.type))
-  return readSessionBackgroundTaskOutput(sessionId, taskId, [...uses, selected], signal, getClaudeTempDir(), before)
+  return readSessionBackgroundTaskOutput(sessionId, taskId, [location.command, selected], signal, getClaudeTempDir(), before)
 }
 
 /** Read only this session's proven shell output. Never use diskOutput's process-global CLI session directory in the multi-session server. */

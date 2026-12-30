@@ -1,9 +1,11 @@
 import {
   sessionService,
+  sessionTaskNotificationIdentity,
   type MessageEntry,
   type MessageUsage,
   type SessionTaskNotification,
 } from './sessionService.js'
+import { createTrajectoryToolKey } from './trajectoryProjection.js'
 import { workflowService, type ReconstructedRun } from './workflowService.js'
 
 export type SubagentRunStatus = 'running' | 'completed' | 'failed' | 'stopped' | 'unknown'
@@ -65,6 +67,8 @@ export type SubagentRunResponse = {
 
 export type SubagentRunResolution = {
   agentId: string | null
+  /** A tool-only launch file or notification cannot identify this invocation. */
+  reusedToolUseId?: true
   description?: string
   prompt?: string
   result?: string
@@ -87,6 +91,13 @@ type ContentBlock = {
 }
 
 type MessageEntryLike = {
+  id?: string
+  uuid?: string
+  sourceToolAssistantUUID?: string
+  parentToolUseId?: string
+  parent_tool_use_id?: string
+  isSidechain?: boolean
+  agentId?: string
   type?: string
   content?: unknown
   timestamp?: string
@@ -154,7 +165,7 @@ export function mergeTeammateTranscriptTaskNotifications(
 ): SessionTaskNotification[] {
   const notifications = new Map<string, SessionTaskNotification>()
   for (const notification of fragments.flatMap((fragment) => fragment.taskNotifications)) {
-    notifications.set(notification.toolUseId, notification)
+    notifications.set(sessionTaskNotificationIdentity(notification), notification)
   }
   return [...notifications.values()]
 }
@@ -479,60 +490,85 @@ function stringField(value: unknown): string | undefined {
   return typeof value === 'string' && value.length > 0 ? value : undefined
 }
 
+const unknownResolution: SubagentRunResolution = {
+  agentId: null, hasResult: false, isAsyncLaunch: false, isError: false,
+}
+
 export function resolveSubagentRunFromMessages(
   messages: MessageEntryLike[],
   toolUseId: string,
+  taskId?: string,
 ): SubagentRunResolution | null {
-  let foundAgentToolUse = false
-  let description: string | undefined
-  let prompt: string | undefined
-  let agentId: string | null = null
-  let result: string | undefined
-  let usage: SubagentRunUsage | undefined
-  let updatedAt: string | undefined
-  let hasResult = false
-  let isAsyncLaunch = false
-  let isError = false
+  const toolKey = createTrajectoryToolKey()
+  const byIssuer = new Map<string, SubagentRunResolution>()
+  const calls: SubagentRunResolution[] = []
+  let useCount = 0
+  let position = 0
 
   for (const entry of messages) {
     for (const block of contentBlocks(contentFromMessage(entry))) {
-      if (
-        block.type === 'tool_use' &&
-        block.name === 'Agent' &&
-        block.id === toolUseId
-      ) {
-        foundAgentToolUse = true
-        updatedAt = latestTimestamp(updatedAt, entry.timestamp)
-        const input = isRecord(block.input) ? block.input : {}
-        description = stringField(input.description) ?? description
-        prompt = stringField(input.prompt) ?? prompt
-      }
+      const call = block.type === 'tool_use' && block.id === toolUseId
+      if (!call && !(block.type === 'tool_result' && block.tool_use_id === toolUseId)) continue
 
-      if (block.type === 'tool_result' && block.tool_use_id === toolUseId) {
-        hasResult = true
-        isError = block.is_error === true || isError
-        updatedAt = latestTimestamp(updatedAt, entry.timestamp)
-        const text = textFromContent(block.content)
-        agentId = extractAgentId(text) ?? agentId
-        isAsyncLaunch = isAsyncAgentLaunchResult(text) || isAsyncLaunch
-        result = cleanedAgentResultText(text) ?? result
-        usage = mergeUsage(extractUsage(text), usage)
+      // History projects the assistant UUID as id. In a sidechain it can
+      // also derive the receipt's parent tool from the very call we seek.
+      const record = {
+        type: call ? 'assistant' : 'user',
+        uuid: entry.uuid ?? entry.id,
+        sourceToolAssistantUUID: entry.sourceToolAssistantUUID,
+        agentId: entry.agentId,
+        isSidechain: entry.isSidechain,
+        parent_tool_use_id: entry.parent_tool_use_id ?? (
+          entry.isSidechain && entry.parentToolUseId === toolUseId ? undefined : entry.parentToolUseId
+        ),
       }
+      const key = toolKey(toolUseId, record, position++)
+      const run = byIssuer.get(key) ?? { ...unknownResolution }
+      if (call) {
+        // An early sourced receipt already settled this call. Close its
+        // slot before the next legacy receipt looks for an outstanding call.
+        if (run.hasResult) {
+          toolKey(toolUseId, { ...record, type: 'user', sourceToolAssistantUUID: record.uuid }, position)
+        }
+        // Other tools sharing the id also compete for legacy receipts.
+        useCount++
+        if (block.name !== 'Agent') continue
+        calls.push(run)
+        const input = isRecord(block.input) ? block.input : {}
+        const description = stringField(input.description)
+        const prompt = stringField(input.prompt)
+        if (description) run.description = description
+        if (prompt) run.prompt = prompt
+      } else {
+        run.hasResult = true
+        run.isError ||= block.is_error === true
+        const text = textFromContent(block.content)
+        run.agentId = extractAgentId(text) ?? run.agentId
+        run.isAsyncLaunch ||= isAsyncAgentLaunchResult(text)
+        const result = cleanedAgentResultText(text)
+        const usage = mergeUsage(extractUsage(text), run.usage)
+        if (result) run.result = result
+        if (usage) run.usage = usage
+      }
+      const updatedAt = latestTimestamp(run.updatedAt, entry.timestamp)
+      if (updatedAt) run.updatedAt = updatedAt
+      byIssuer.set(key, run)
     }
   }
 
-  if (!foundAgentToolUse) return null
+  const first = calls[0]
+  if (!first) return null
+  if (useCount === 1) return first
 
+  // The by-tool route has no issuer parameter. A task hint can select a
+  // repeated Agent call only when its own receipt confirms the identity.
+  const matches = calls.length === 1 ? calls : calls.filter(run => run.agentId === taskId)
+  if (matches.length === 1) return { ...matches[0]!, reusedToolUseId: true }
   return {
-    agentId,
-    ...(description ? { description } : {}),
-    ...(prompt ? { prompt } : {}),
-    ...(result ? { result } : {}),
-    ...(usage ? { usage } : {}),
-    ...(updatedAt ? { updatedAt } : {}),
-    hasResult,
-    isAsyncLaunch,
-    isError,
+    ...unknownResolution,
+    reusedToolUseId: true,
+    ...(first.description && calls.every(run => run.description === first.description) && { description: first.description }),
+    ...(first.prompt && calls.every(run => run.prompt === first.prompt) && { prompt: first.prompt }),
   }
 }
 
@@ -597,14 +633,14 @@ async function resolveRunFromToolRef(
   rootMessages: MessageEntry[],
   toolRef: string,
   rootComplete = true,
+  taskId?: string,
 ): Promise<{
   historyComplete: boolean
   resolution: SubagentRunResolution
   lookupToolUseId: string
   expectedOwnerAgentId: string | null
 } | null> {
-  const unknownResolution: SubagentRunResolution = { agentId: null, hasResult: false, isAsyncLaunch: false, isError: false }
-  const exactResolution = resolveSubagentRunFromMessages(rootMessages, toolRef)
+  const exactResolution = resolveSubagentRunFromMessages(rootMessages, toolRef, taskId)
   const nestedRef = parseCanonicalNestedAgentToolRef(toolRef)
   if (!nestedRef) {
     if (!exactResolution && rootComplete) return null
@@ -634,6 +670,7 @@ async function resolveRunFromToolRef(
     const nestedResolution = resolveSubagentRunFromMessages(
       parentTranscript.messages,
       nestedRef.leafToolUseId,
+      taskId,
     )
     return nestedResolution || parentTranscript.historyComplete === false || !rootComplete
       ? {
@@ -664,6 +701,7 @@ async function resolveRunFromToolRef(
     const nestedResolution = resolveSubagentRunFromMessages(
       fragment.messages,
       nestedRef.leafToolUseId,
+      taskId,
     )
     if (nestedResolution) {
       return {
@@ -780,16 +818,22 @@ export async function getSubagentRunByTool(
   // re-materialize every linked subagent on each card open.
   const parentLookup = await sessionService.getSubagentRunLookup(sessionId, toolUseId)
   const { messages: parentMessages, taskNotifications } = parentLookup
-  const resolvedToolRef = await resolveRunFromToolRef(sessionId, parentMessages, toolUseId, parentLookup.historyComplete !== false)
+  const taskIdHint = normalizeAgentIdHint(liveTaskId)
+  const resolvedToolRef = await resolveRunFromToolRef(
+    sessionId, parentMessages, toolUseId, parentLookup.historyComplete !== false, taskIdHint,
+  )
   if (!resolvedToolRef) return null
   const { resolution, lookupToolUseId, expectedOwnerAgentId } = resolvedToolRef
 
-  const notification = notificationForToolRef(
+  const candidate = notificationForToolRef(
     taskNotifications,
     lookupToolUseId,
     expectedOwnerAgentId,
   )
-  const safeLiveTaskId = normalizeAgentIdHint(liveTaskId)
+  const notification = !resolution.reusedToolUseId || candidate?.taskId === resolution.agentId
+    ? candidate : undefined
+  const safeLiveTaskId = !resolution.reusedToolUseId || taskIdHint === resolution.agentId
+    ? taskIdHint : undefined
   const teammateName = resolution.agentId?.includes('@')
     ? resolution.agentId.split('@')[0]
     : undefined
@@ -799,7 +843,7 @@ export async function getSubagentRunByTool(
   // Sidecar metadata is written before the agent starts, so it is the only
   // hint that exists while the run is still streaming. The other candidates
   // are all recovered from the completion result.
-  const metadataAgentId = normalizeAgentIdHint(
+  const metadataAgentId = resolution.reusedToolUseId ? undefined : normalizeAgentIdHint(
     (await sessionService.findSubagentAgentIdByToolUseId(
       sessionId,
       lookupToolUseId,
@@ -832,7 +876,8 @@ export async function getSubagentRunByTool(
           taskNotifications: transcript.taskNotifications,
         }
   const historyComplete = resolvedToolRef.historyComplete && transcript.historyComplete !== false
-  const status = !resolvedToolRef.historyComplete && !resolution.hasResult && !notification?.status
+  const status = (!resolvedToolRef.historyComplete || resolution.reusedToolUseId) &&
+    !resolution.hasResult && !notification?.status
     ? 'unknown' : statusFromResolution(resolution, notification)
   const resolvedAgentId = transcript.agentId
     ?? metadataAgentId

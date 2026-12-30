@@ -7,6 +7,7 @@ import {
   getSubagentRunByTool,
   dropSupersededTeammateFragments,
   mergeTeammateTranscriptFragments,
+  mergeTeammateTranscriptTaskNotifications,
   parseCanonicalNestedAgentToolRef,
   resolveSubagentRunFromMessages,
   truncateSubagentMessages,
@@ -284,6 +285,53 @@ describe('subagentRunService helpers', () => {
     })
   })
 
+  it('matches an early receipt by assistant UUID and ignores foreign and unowned receipts', () => {
+    const call = makeAgentToolUseEntry('Agent:0')
+    const receipt = makeAgentToolResultEntry('Agent:0', 'expected')
+    const foreign = {
+      ...makeAgentToolResultEntry('Agent:0', 'other'),
+      parentUuid: 'assistant-agent-use', sourceToolAssistantUUID: 'elsewhere',
+    }
+    expect(resolveSubagentRunFromMessages([
+      { ...receipt, sourceToolAssistantUUID: 'assistant-agent-use' },
+      call,
+      foreign,
+      makeAgentToolResultEntry('Agent:0', 'duplicate'),
+    ], 'Agent:0')).toMatchObject({ agentId: 'expected', hasResult: true })
+
+    expect(resolveSubagentRunFromMessages([
+      { ...receipt, sourceToolAssistantUUID: 'assistant-agent-use' },
+      call,
+      { ...call, uuid: 'next' },
+      makeAgentToolResultEntry('Agent:0', 'next-child'),
+    ], 'Agent:0', 'next-child')).toMatchObject({ agentId: 'next-child', hasResult: true })
+
+    expect(resolveSubagentRunFromMessages([
+      receipt, call, foreign,
+    ], 'Agent:0')).toEqual({
+      agentId: null, hasResult: false, isError: false, isAsyncLaunch: false,
+      description: 'Explore repo', prompt: 'Read files', updatedAt: '2026-01-01T00:00:01.000Z',
+    })
+  })
+
+  it('only pairs a legacy receipt with one outstanding call in its scope, including other tools', () => {
+    const agent = { ...makeAgentToolUseEntry('shared'), uuid: undefined }
+    const read = {
+      type: 'assistant', uuid: 'read',
+      message: { role: 'assistant', content: [{ type: 'tool_use', id: 'shared', name: 'Read' }] },
+    }
+    const legacy = { ...makeAgentToolResultEntry('shared', 'legacy'), uuid: undefined }
+    expect(resolveSubagentRunFromMessages([agent, read, legacy], 'shared')).toMatchObject({
+      agentId: null, hasResult: false,
+    })
+    expect(resolveSubagentRunFromMessages([
+      agent, read, { ...legacy, sourceToolAssistantUUID: 'read' }, legacy,
+    ], 'shared')).toMatchObject({ agentId: 'legacy', hasResult: true })
+    expect(resolveSubagentRunFromMessages([
+      agent, { ...legacy, parentToolUseId: 'other' }, { ...legacy, isSidechain: true },
+    ], 'shared')).toMatchObject({ agentId: null, hasResult: false })
+  })
+
   function transcriptMessage(index: number): MessageEntry {
     return {
       id: String(index),
@@ -325,6 +373,108 @@ describe('getSubagentRunByTool', () => {
       tmpDir = null
     }
     delete process.env.CLAUDE_CONFIG_DIR
+  })
+
+  it('keeps reversed Agent receipts with the issuing turn when a tool id is reused', async () => {
+    await setupTmpConfigDir()
+    const sessionId = 'aaaaaaaa-bbbb-cccc-dddd-111111111111'
+    const toolUseId = 'Agent:0'
+    await writeSessionFile('-tmp-subagent-reused', sessionId, [
+      { ...makeAgentToolUseEntry(toolUseId), uuid: 'call-a' },
+      {
+        type: 'assistant', uuid: 'call-b', timestamp: '2026-01-01T00:00:02.000Z',
+        message: { role: 'assistant', content: [
+          { type: 'tool_use', id: toolUseId, name: 'Agent', input: { description: 'Second run' } },
+        ] },
+      },
+      { ...makeAgentToolResultEntry(toolUseId, 'child-b'), sourceToolAssistantUUID: 'call-b' },
+      {
+        type: 'user', uuid: 'result-a', sourceToolAssistantUUID: 'call-a', parentUuid: 'call-b',
+        timestamp: '2026-01-01T00:00:04.000Z',
+        message: { role: 'user', content: [{
+          type: 'tool_result', tool_use_id: toolUseId, is_error: true,
+          content: 'First failed\nagentId: child-a\n<usage>input_tokens: 99</usage>',
+        }] },
+      },
+      makeTaskNotificationEntry(toolUseId, 'child-a', 'failed', {
+        summary: 'First run failed', timestamp: '2026-01-01T00:00:04.000Z',
+      }),
+    ])
+
+    const run = await getSubagentRunByTool(sessionId, toolUseId, 'child-b')
+    expect(run).toMatchObject({
+      description: 'Second run', agentId: 'child-b', status: 'completed',
+      result: 'Finished exploring the repo', usage: { inputTokens: 7, outputTokens: 11, totalTokens: 18 },
+      updatedAt: '2026-01-01T00:00:03.000Z',
+    })
+    expect(run).not.toHaveProperty('prompt')
+    expect(run).not.toHaveProperty('summary')
+    const first = await getSubagentRunByTool(sessionId, toolUseId, 'child-a')
+    expect(first).toMatchObject({
+      description: 'Explore repo', prompt: 'Read files', agentId: 'child-a',
+      status: 'failed', result: 'First failed', summary: 'First run failed', updatedAt: '2026-01-01T00:00:04.000Z',
+    })
+    expect(first?.usage).toEqual({ inputTokens: 99 })
+    const ambiguous = await getSubagentRunByTool(sessionId, toolUseId)
+    expect(ambiguous).toMatchObject({ agentId: null, status: 'unknown', canSendMessage: false })
+    expect(ambiguous).not.toHaveProperty('result')
+    expect(ambiguous).not.toHaveProperty('usage')
+  })
+
+  it('keeps sequential legacy Agent pairs separate even without message UUIDs', async () => {
+    await setupTmpConfigDir()
+    const sessionId = 'aaaaaaaa-bbbb-cccc-dddd-222222222222'
+    const toolUseId = 'Agent:0'
+    const call = { ...makeAgentToolUseEntry(toolUseId), uuid: undefined }
+    await writeSessionFile('-tmp-subagent-legacy', sessionId, [
+      call, { ...makeAgentToolResultEntry(toolUseId, 'older'), uuid: undefined },
+      call, { ...makeAgentToolResultEntry(toolUseId, 'newer'), uuid: undefined },
+    ])
+    for (const agentId of ['older', 'newer']) {
+      expect(await getSubagentRunByTool(sessionId, toolUseId, agentId)).toMatchObject({
+        agentId, status: 'completed', result: 'Finished exploring the repo',
+      })
+    }
+  })
+
+  it('does not substitute a stale launch or task hint for an ambiguous Agent receipt', async () => {
+    await setupTmpConfigDir()
+    const sessionId = 'aaaaaaaa-bbbb-cccc-dddd-333333333333'
+    const projectDir = '-tmp-subagent-ambiguous'
+    const toolUseId = 'Agent:0'
+    await writeSessionFile(projectDir, sessionId, [
+      { ...makeAgentToolUseEntry(toolUseId), uuid: 'a' },
+      { ...makeAgentToolUseEntry(toolUseId), uuid: 'b' },
+      { ...makeAgentToolResultEntry(toolUseId, 'older'), parentUuid: 'b' },
+      makeTaskNotificationEntry(toolUseId, 'older', 'failed'),
+    ])
+    await writeSubagentLaunchMetadata(projectDir, sessionId, 'older', { toolUseId, agentType: 'Explore' })
+    await writeSubagentTranscriptFile(projectDir, sessionId, 'older', [
+      { type: 'assistant', uuid: 'private', message: { role: 'assistant', content: 'Older answer' } },
+    ])
+    const run = await getSubagentRunByTool(sessionId, toolUseId, 'older')
+    expect(run).toMatchObject({ agentId: null, status: 'unknown', messages: [], canSendMessage: false })
+    expect(run).not.toHaveProperty('taskId')
+    expect(run).not.toHaveProperty('summary')
+    expect(run).not.toHaveProperty('result')
+  })
+
+  it('keeps a nested sidechain receipt with the call that supplied its derived parent tool id', async () => {
+    await setupTmpConfigDir()
+    const sessionId = 'aaaaaaaa-bbbb-cccc-dddd-444444444444'
+    const projectDir = '-tmp-subagent-nested-reuse'
+    await writeSessionFile(projectDir, sessionId, [makeAgentToolUseEntry('parent')])
+    await writeSubagentTranscriptFile(projectDir, sessionId, 'owner', [
+      { ...makeAgentToolUseEntry('Agent:0'), uuid: 'nested', isSidechain: true },
+      {
+        ...makeAgentToolResultEntry('Agent:0', 'child'), isSidechain: true,
+        sourceToolAssistantUUID: 'nested', parentUuid: 'nested',
+      },
+      { ...makeAgentToolResultEntry('Agent:0', 'foreign'), uuid: 'late', sourceToolAssistantUUID: 'other' },
+    ])
+    expect(await getSubagentRunByTool(sessionId, 'parent/owner/Agent:0')).toMatchObject({
+      agentId: 'child', status: 'completed',
+    })
   })
 
   for (const damaged of ['oversized', 'malformed'] as const) {
@@ -1510,6 +1660,16 @@ describe('getSubagentRunByTool', () => {
       `${olderAgentId}/shared-shell`,
       `${latestAgentId}/shared-shell`,
     ])
+  })
+
+  it('merges only repeated notifications for the same child task when a tool id is reused', () => {
+    const first = { toolUseId: 'Bash:0', taskId: 'a', status: 'completed' } as const
+    const second = { ...first, taskId: 'b', status: 'failed' } as const
+    const latest = { ...first, summary: 'first result' }
+    expect(mergeTeammateTranscriptTaskNotifications([
+      { taskNotifications: [first] },
+      { taskNotifications: [second, latest] },
+    ])).toEqual([latest, second])
   })
 
   it('deduplicates child task notifications across resumed teammate fragments', async () => {

@@ -21,7 +21,7 @@ import { parseSessionCollaborationEnvelope } from '../../utils/sessionCollaborat
 import { isShutdownTeamPrompt } from '../../utils/swarm/teamShutdownPrompt.js'
 import { isTeamLeadNotice } from '../../utils/swarm/teamLeadNotice.js'
 import { readHistoryContexts } from './sessionHistoryContext.js'
-import { recoverBoundedSessionHistory, type SessionHistoryRecovery } from './sessionHistoryRecovery.js'
+import { recoverBoundedSessionHistory, sessionTaskNotificationIdentity, type SessionHistoryRecovery } from './sessionHistoryRecovery.js'
 /**
  * Session Service — 会话文件的读写操作封装
  *
@@ -527,13 +527,7 @@ export type SessionTaskNotification = {
   timestamp?: string
 }
 
-/** Canonical terminal identity within a session. Child agents may reuse the
- * same raw leaf tool id, so toolUseId alone is not a stable dedupe key. */
-export function sessionTaskNotificationIdentity(
-  notification: Pick<SessionTaskNotification, 'ownerAgentId' | 'toolUseId'>,
-): string {
-  return JSON.stringify([notification.ownerAgentId ?? null, notification.toolUseId])
-}
+export { sessionTaskNotificationIdentity }
 
 export type TranscriptUsageSnapshot = CostDisplay & {
   source: 'transcript'
