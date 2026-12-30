@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test'
 import { mkdir, mkdtemp, readFile, rename, rm, unlink, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { createSandboxedTestEnvironment } from '../../../scripts/pr/test-environment.js'
 
 // Exercise the registered shutdown callback in another process. It caches
@@ -8,6 +8,9 @@ import { createSandboxedTestEnvironment } from '../../../scripts/pr/test-environ
 const scenarios = [
   'deleted-idle',
   'kept-idle',
+  'rewind-idle',
+  'rewind-queued',
+  'rewind-switched',
   'deleted-queued',
   'first-turn-exit',
   'deleted-then-new-turn',
@@ -25,7 +28,7 @@ for (const scenario of scenarios) {
       import { switchSession } from './src/bootstrap/state.ts'
       import { getSettings_DEPRECATED } from './src/utils/settings/settings.ts'
       import { runCleanupFunctions } from './src/utils/cleanupRegistry.ts'
-      import { cacheSessionTitle, flushSessionStorage, getTranscriptPathForSession, recordTranscript } from './src/utils/sessionStorage.ts'
+      import { cacheSessionTitle, clearSessionMetadata, flushSessionStorage, getTranscriptPathForSession, prepareSessionRewindExit, recordTranscript, resetSessionFilePointer } from './src/utils/sessionStorage.ts'
       const originalSetTimeout = globalThis.setTimeout
       // Hold the normal 100 ms transcript queue until the real exit callback
       // drains it, making the external deletion race deterministic.
@@ -48,6 +51,13 @@ for (const scenario of scenarios) {
       await new Promise(resolve => process.stdin.once('data', resolve))
       if (scenario.endsWith('new-turn')) await recordTranscript(scenario.includes('queued') ? [old, queued, fresh] : [old, fresh])
       if (getSettings_DEPRECATED().cleanupPeriodDays !== 365) throw new Error('Child observed disabled settings')
+      if (scenario.startsWith('rewind')) prepareSessionRewindExit()
+      if (scenario === 'rewind-switched') {
+        switchSession('deadbeef-0000-4000-8000-000000000005')
+        await resetSessionFilePointer()
+        clearSessionMetadata()
+        await recordTranscript([fresh])
+      }
       // This is the same cleanup registry invoked by gracefulShutdown.
       await runCleanupFunctions()
       process.exit(0)
@@ -92,6 +102,20 @@ for (const scenario of scenarios) {
         const final = await readFile(path, 'utf8')
         expect(final).toContain('"lastPrompt":"CACHED EXIT PRIVATE PROMPT"')
         expect(final.match(/CACHED EXIT TITLE/g)).toHaveLength(2)
+      } else if (scenario === 'rewind-idle') {
+        expect(await readFile(path, 'utf8')).toBe(initial)
+      } else if (scenario === 'rewind-switched') {
+        expect(await readFile(path, 'utf8')).toBe(initial)
+        const next = await readFile(join(dirname(path), 'deadbeef-0000-4000-8000-000000000005.jsonl'), 'utf8')
+        expect(next).toContain('"lastPrompt":"FRESH EXPLICIT TURN"')
+        expect(next).not.toContain('CACHED EXIT PRIVATE PROMPT')
+      } else if (scenario === 'rewind-queued') {
+        // Real new content must survive shutdown and invalidate a stale preview.
+        const final = await readFile(path, 'utf8')
+        expect(final.startsWith(initial)).toBe(true)
+        const appended = final.slice(initial.length).trim().split('\n').map(line => JSON.parse(line))
+        expect(appended).toHaveLength(1)
+        expect(appended[0]).toMatchObject({ type: 'user', message: { content: 'QUEUED BEFORE DELETE' } })
       } else {
         const final = await readFile(path, 'utf8')
         expect(final).not.toContain('CACHED EXIT PRIVATE PROMPT')

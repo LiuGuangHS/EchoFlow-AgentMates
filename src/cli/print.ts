@@ -231,6 +231,7 @@ import { parseSessionIdentifier } from 'src/utils/sessionUrl.js'
 import {
   hydrateRemoteSession,
   hydrateFromCCRv2InternalEvents,
+  prepareSessionRewindExit,
   resetSessionFilePointer,
   doesMessageExistInSession,
   restoreSessionMessageHistory,
@@ -3374,6 +3375,9 @@ function runHeadlessStreaming(
           suggestionState.pendingSuggestion = null
           sendControlResponseSuccess(message)
         } else if (message.request.subtype === 'end_session') {
+          if (message.request.reason === 'rewind' && readLegacyProductEnv('SESSION_ID') === getSessionId()) {
+            prepareSessionRewindExit()
+          }
           // Older turns may still be saving memory while the active turn drains.
           memorySessionGeneration = undefined
           sessionMessageInbox.cancelQueued(dequeueAllMatching)

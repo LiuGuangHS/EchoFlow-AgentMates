@@ -3,6 +3,7 @@ import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { ConversationService } from '../services/conversationService.js'
+import { diagnosticsService } from '../services/diagnosticsService.js'
 import { sessionService } from '../services/sessionService.js'
 import { deleteEnvWithLegacy, readLegacyProductEnv } from '../../shared/brandCompatibility.js'
 
@@ -291,6 +292,179 @@ describe('ConversationService process lifecycle', () => {
     })
   })
 
+  describe('strict CLI shutdown', () => {
+    const id = 'rewind'
+    const rewind = { requireExit: true, reason: 'rewind' } as const
+
+    function runningCli(extra: Record<string, unknown> = {}, exitOnKill = true) {
+      const service = track(new ConversationService({ platform: 'linux' }) as any)
+      const proc = createFakeProc(6500, { exitOnKill })
+      const requests: Array<{ request_id: string; request: unknown }> = []
+      const results: unknown[] = []
+      const session = createSession(proc, tmpDir, {
+        cliRuntime: { cliRuntimeId: 'bundled' },
+        sdkSocket: { send: (line: string) => requests.push(JSON.parse(line)) },
+        stderrLines: ['private CLI stderr'],
+        ...extra,
+      })
+      service.sessions.set(id, session)
+      service.onOutput(id, (message: { type: string }) => {
+        if (message.type === 'result') results.push(message)
+      })
+      const handled = proc.exited.then(code => service.handleProcessExit(id, proc, code))
+      const diagnostics = spyOn(diagnosticsService, 'recordEvent').mockResolvedValue({ ok: false, error: 'fixture' })
+      const acknowledge = () => service.handleSdkPayload(id, JSON.stringify({
+        type: 'control_response', response: { request_id: requests[0]!.request_id, subtype: 'success' },
+      }))
+      return { service, proc, session, requests, results, handled, diagnostics, acknowledge }
+    }
+
+    test('rewind waits for the acknowledged CLI to exit and drain before releasing its owner', async () => {
+      const drain = deferred()
+      const { service, proc, requests, results, handled, diagnostics, acknowledge } = runningCli({ outputDrain: drain.promise })
+      const first = service.stopSessionAndWait(id, 1000, rewind)
+      const second = service.stopSessionAndWait(id, 1000, rewind)
+      await waitUntil(() => requests.length > 0)
+      acknowledge()
+      await Bun.sleep(0)
+      proc.exit(0)
+      await Bun.sleep(0)
+      const heldUntilDrain = service.hasSession(id)
+      drain.resolve()
+      await Promise.all([first, second, handled])
+
+      expect(requests.map(frame => frame.request)).toEqual([{ subtype: 'end_session', reason: 'rewind' }])
+      expect(proc.signals).toEqual([])
+      expect(heldUntilDrain).toBe(true)
+      expect(service.hasSession(id)).toBe(false)
+      expect(results).toEqual([])
+      expect(diagnostics).not.toHaveBeenCalled()
+    })
+
+    test('an acknowledged rewind still fails if EOF misses the strict drain deadline', async () => {
+      const drain = deferred()
+      const { service, proc, requests, acknowledge, handled } = runningCli({ outputDrain: drain.promise })
+      // EOF arrives just after the owner's wait expires. A second wait on
+      // detached writers must not turn the first failure into permission to trim.
+      spyOn(service, 'waitForProcessOutputDrain').mockImplementationOnce(async () => {
+        drain.resolve()
+        return false
+      })
+      const stopping = service.stopSessionAndWait(id, 1000, rewind)
+      await waitUntil(() => requests.length > 0)
+      acknowledge()
+      proc.exit(0)
+      await expect(stopping).rejects.toMatchObject({ name: 'ProcessExitUnconfirmedError' })
+      await handled
+      expect(proc.signals).toEqual([])
+      expect(service.hasSession(id)).toBe(false)
+    })
+
+    test('a synchronous stop during provider cancellation joins the original rewind', async () => {
+      const controller = new AbortController()
+      const { service, proc, requests, acknowledge, handled } = runningCli({ providerBinding: { controller } })
+      let nested: Promise<void> | undefined
+      controller.signal.addEventListener('abort', () => {
+        nested = service.stopSessionAndWait(id, 1000, rewind)
+      })
+      const first = service.stopSessionAndWait(id, 1000, rewind)
+      await waitUntil(() => requests.length > 0)
+      acknowledge()
+      await Bun.sleep(0)
+      proc.exit(0)
+      await Promise.all([first, nested, handled])
+      expect(nested).toBeDefined()
+      expect(requests).toHaveLength(1)
+      expect(proc.signals).toEqual([])
+    })
+
+    test('rewind accepts an exit before the control reply without signalling the exited CLI', async () => {
+      const { service, proc, session, requests, results, handled } = runningCli()
+      const stopping = service.stopSessionAndWait(id, 1000, rewind)
+      await waitUntil(() => requests.length > 0)
+      proc.exit(0)
+      await Promise.all([stopping, handled])
+
+      expect(requests).toHaveLength(1)
+      expect(session.pendingControlRequests.size).toBe(0)
+      expect(proc.signals).toEqual([])
+      expect(results).toEqual([])
+      expect(service.hasSession(id)).toBe(false)
+    })
+
+    test('rewind fails closed if a new CLI takes the session during the control request', async () => {
+      const { service, requests, handled } = runningCli()
+      const replacement = createFakeProc(6501)
+      const stopping = service.stopSessionAndWait(id, 1000, rewind)
+      await waitUntil(() => requests.length > 0)
+      service.stopSession(id)
+      service.sessions.set(id, createSession(replacement, tmpDir))
+
+      await expect(stopping).rejects.toMatchObject({ name: 'ProcessExitUnconfirmedError' })
+      await handled
+      expect(service.sessions.get(id)?.proc).toBe(replacement)
+      expect(replacement.signals).toEqual([])
+    })
+
+    test('rewind never follows a replaced lead into its new team while a worker exits', async () => {
+      const { service, handled } = runningCli()
+      const worker = createFakeProc(6501, { exitOnKill: false })
+      const teamWorker = { parentSessionId: id, name: 'worker' }
+      service.sessions.set('old-worker', createSession(worker, tmpDir, { teamWorker }))
+      const stopping = service.stopSessionAndWait(id, 1000, rewind)
+      service.stopSession(id, { keepTeamWorkers: true })
+      const replacement = createFakeProc(6502)
+      const newWorker = createFakeProc(6503)
+      service.sessions.set(id, createSession(replacement, tmpDir))
+      service.sessions.set('new-worker', createSession(newWorker, tmpDir, { teamWorker }))
+      worker.exit(143)
+
+      await expect(stopping).rejects.toMatchObject({ name: 'ProcessExitUnconfirmedError' })
+      await handled
+      expect(worker.signals).toEqual(['SIGTERM'])
+      expect(replacement.signals).toEqual([])
+      expect(newWorker.signals).toEqual([])
+    })
+
+    test.each([
+      ['ordinary strict stop', {}, { requireExit: true }],
+      ['installed CLI', { cliRuntime: { cliRuntimeId: 'installed' } }, rewind],
+      ['custom CLI', { cliRuntime: {} }, rewind],
+      ['disconnected CLI', { sdkSocket: null }, rewind],
+      ['starting CLI', { startupPending: true }, rewind],
+      ['team worker', { teamWorker: { parentSessionId: 'lead', name: 'worker' } }, rewind],
+    ] as const)('skips the rewind control for %s', async (_, extra, options) => {
+      const { service, proc, requests, results, handled } = runningCli(extra)
+      await service.stopSessionAndWait(id, 100, options)
+      await handled
+      expect(requests).toEqual([])
+      expect(proc.signals).toEqual(['SIGTERM'])
+      expect(results).toEqual([])
+    })
+
+    test('a prior 143 exit still reports a real failure when rewind arrives before its callback', async () => {
+      const { service, proc, requests, results, handled } = runningCli()
+      proc.exit(143)
+      await Promise.all([service.stopSessionAndWait(id, 100, rewind), handled])
+      expect(requests).toEqual([])
+      expect(results).toMatchObject([{ type: 'result', is_error: true, result: expect.stringContaining('code 143') }])
+    })
+
+    test('rewind cannot confirm a stubborn CLI by control acknowledgement alone', async () => {
+      const { service, proc, requests, results, handled, acknowledge } = runningCli({}, false)
+      const stopping = service.stopSessionAndWait(id, 50, rewind)
+      await waitUntil(() => requests.length > 0)
+      acknowledge()
+      await expect(stopping).rejects.toMatchObject({ name: 'ProcessExitUnconfirmedError' })
+      expect(service.hasSession(id)).toBe(true)
+      expect(proc.signals).toEqual(['SIGTERM', 'SIGKILL'])
+      proc.exit(1)
+      await handled
+      expect(results).toMatchObject([{ type: 'result', is_error: true, result: expect.stringContaining('code 1') }])
+      expect(service.hasSession(id)).toBe(false)
+    })
+  })
+
   describe('startSession races', () => {
     function stubSpawn(): FakeProc[] {
       const spawned: FakeProc[] = []
@@ -302,6 +476,20 @@ describe('ConversationService process lifecycle', () => {
       }) as unknown as typeof Bun.spawn)
       return spawned
     }
+
+    test('a strict stop before SDK attach avoids startup errors and stale-lock retries', async () => {
+      const service = track(new ConversationService({ platform: 'linux' }) as any)
+      const id = crypto.randomUUID()
+      const spawned = stubSpawn()
+      service.buildChildEnv = async () => ({})
+      const retry = spyOn(service, 'clearStaleLock').mockReturnValue(false)
+      const startup = service.startSession(id, tmpDir, SDK_URL)
+      await waitUntil(() => service.hasSession(id))
+      await Promise.all([startup, service.stopSessionAndWait(id, 100, { requireExit: true, reason: 'rewind' })])
+      expect(retry).not.toHaveBeenCalled()
+      expect(spawned[0]!.signals).toEqual(['SIGTERM'])
+      expect(service.hasSession(id)).toBe(false)
+    })
 
     test('does not spawn a CLI for a session deleted while startup was awaiting (F4)', async () => {
       const service = track(new ConversationService({ platform: 'darwin' }) as any)

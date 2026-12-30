@@ -130,8 +130,7 @@ export const DESKTOP_CLI_GRACEFUL_SHUTDOWN_TIMEOUT_MS = 6_000
 /**
  * Severity for a CLI subprocess exit, by exit code.
  *
- * Reaching handleProcessExit already means the process left outside the clean
- * stop path, but the exit code still tells crash from teardown:
+ * For exits outside the explicit stop path, distinguish crash from teardown:
  *  - 0            clean exit
  *  - null         terminated by a signal with no numeric code
  *  - 143 (SIGTERM), 137 (SIGKILL): killed — shutdown / user stop / OS reclaim
@@ -346,6 +345,7 @@ type ProcessExit = {
 type SessionStopOptions = {
   keepTeamWorkers?: boolean
   requireExit?: boolean
+  reason?: 'rewind'
   signal?: AbortSignal
   worker?: Pick<TeamWorkerStart, 'parentSessionId' | 'memberId' | 'planId'>
 }
@@ -382,6 +382,8 @@ type SessionProcess = {
   stderrLines: string[]
   outputDrain: Promise<void>
   stopping?: ProcessExit
+  /** One deliberate stop attempt. The exit barrier outlives a timed-out attempt. */
+  requestedStop?: Promise<void>
   scheduledTaskLifetime?: AbortController
   /**
    * UUID 的 SDK 消息一旦处理过就记在这里，用于挡掉 CLI 重连时的整轮重放。
@@ -1254,6 +1256,7 @@ export class ConversationService {
 
     const startupExitCode = earlyExitCode ?? session.startupExitCode
     if (startupExitCode !== null) {
+      if (session.requestedStop) return
       await this.waitForProcessOutputDrain(session)
       if (this.sessions.get(sessionId) !== session) return
       const startupError = this.buildStartupError(sessionId, startupExitCode)
@@ -1292,6 +1295,10 @@ export class ConversationService {
     }
 
     session.startupPending = false
+    // A strict stop retains the CLI in sessions until exit and EOF. Registration
+    // alone no longer grants a late SDK attachment permission to publish startup.
+    const canPublishStartup = () => this.sessions.get(sessionId) === session && !session.stopping
+    if (!canPublishStartup()) return
 
     const shouldPersistRuntimeMetadata =
       options?.providerId !== undefined ||
@@ -1322,12 +1329,12 @@ export class ConversationService {
         }, undefined, prewarm ? 'prewarm' : undefined)
         // If init moved it during the write, restore init's cwd and drop the placeholder.
         signal?.throwIfAborted()
-        if (this.sessions.get(sessionId) !== session) return
+        if (!canPublishStartup()) return
         const initWorkDir = this.getSessionWorkDir(sessionId)
         if (initWorkDir && initWorkDir !== metadataWorkDir) {
           await sessionService.appendSessionMetadata(sessionId, { workDir: initWorkDir })
           signal?.throwIfAborted()
-          if (this.sessions.get(sessionId) !== session) return
+          if (!canPublishStartup()) return
           await sessionService.deletePlaceholderSessionFiles(sessionId, initWorkDir)
         }
       } catch (error) {
@@ -1339,7 +1346,7 @@ export class ConversationService {
     }
 
     signal?.throwIfAborted()
-    if (this.sessions.get(sessionId) !== session) return
+    if (!canPublishStartup()) return
     console.log(`[ConversationService] CLI started successfully for ${sessionId}`)
     for (const listener of this.teamRuntimeListeners) {
       try {
@@ -2835,10 +2842,13 @@ export class ConversationService {
         session.teamWorker.memberId !== expected.memberId || session.teamWorker.planId !== expected.planId)) {
       throw new Error('Team worker changed')
     }
+    const rewind = options.reason === 'rewind'
+    const requireExit = rewind || options.requireExit === true
     if (!options.keepTeamWorkers) {
       for (const [childId, child] of [...this.sessions]) {
         if (child.teamWorker?.parentSessionId === sessionId && this.sessions.get(childId) === child) {
           await this.stopOwnedSession(childId, timeoutMs, options)
+          if (rewind && this.sessions.get(sessionId) !== session) throw new ProcessExitUnconfirmedError(sessionId)
         }
       }
     }
@@ -2847,16 +2857,33 @@ export class ConversationService {
       for (const exit of this.pendingExits.get(sessionId) ?? []) exit.blocksStartup = true
     }
     if (session && this.sessions.get(sessionId) === session) {
-      this.prepareSessionStop(session)
-      // Keep strict stops retryable without reporting deliberate worker shutdown
-      // as a new model failure to the supervisor.
-      if (session.teamWorker && options.requireExit) session.outputCallbacks = []
-      if (options.requireExit) this.trackExit(sessionId, session)
-      else this.detachSession(sessionId, session)
-      await this.stopProcessAndWait(sessionId, session, timeoutMs, options.requireExit)
+      if (session.requestedStop) {
+        await session.requestedStop
+      } else {
+        if (session.teamWorker && requireExit) session.outputCallbacks = []
+        if (requireExit) this.trackExit(sessionId, session)
+        else this.detachSession(sessionId, session)
+
+        // Provider cancellation can synchronously re-enter stopSessionAndWait.
+        // A process that already exited must still report its original failure.
+        const live = session.proc.exitCode == null && session.proc.signalCode == null
+        const stop = Promise.withResolvers<void>()
+        if (requireExit && live) session.requestedStop = stop.promise
+        try {
+          this.prepareSessionStop(session)
+          stop.resolve(this.stopProcessAndWait(sessionId, session, timeoutMs, requireExit, rewind && live))
+        } catch (error) {
+          stop.reject(error)
+        }
+        try {
+          await stop.promise
+        } finally {
+          session.requestedStop = undefined
+        }
+      }
       if (this.sessions.get(sessionId) === session) this.sessions.delete(sessionId)
     }
-    if (!options.requireExit && !expected) return
+    if (!requireExit && !expected) return
     const pending = this.pendingExits.get(sessionId)
     if (pending && !await waitForMigrationExit(Promise.all(Array.from(pending, exit => exit.drained)), timeoutMs)) {
       throw new ProcessExitUnconfirmedError(sessionId)
@@ -2896,17 +2923,38 @@ export class ConversationService {
     session: SessionProcess,
     timeoutMs: number,
     requireExit = false,
+    rewind = false,
   ): Promise<void> {
-    this.killProcess(sessionId, session, 'SIGTERM')
-
     const exit = requireExit ? session.proc.exited : session.proc.exited.catch(() => undefined)
-    if (!await waitForMigrationExit(exit, timeoutMs)) {
+    let exited = false
+    if (rewind && session.cliRuntime?.cliRuntimeId === 'bundled' && session.sdkSocket &&
+        !session.startupPending && !session.teamWorker && this.sessions.get(sessionId) === session) {
+      const graceMs = Math.min(timeoutMs, 1_000)
+      try {
+        await this.requestControl(sessionId, { subtype: 'end_session', reason: 'rewind' }, graceMs)
+        // The reply precedes CLI cleanup. Give it time to finish writing.
+        exited = await waitForMigrationExit(exit, graceMs)
+      } catch {
+        // An older CLI may reject the request or exit before its reply arrives.
+        // Only process exit below confirms shutdown.
+      }
+    }
+    if (!exited && session.proc.exitCode == null && session.proc.signalCode == null) {
+      this.killProcess(sessionId, session, 'SIGTERM')
+    }
+
+    if (!exited && !await waitForMigrationExit(exit, timeoutMs)) {
       this.killProcess(sessionId, session, 'SIGKILL')
       const killed = await waitForMigrationExit(exit, 500)
       if (requireExit && !killed) throw new ProcessExitUnconfirmedError(sessionId)
     }
     const drained = await this.waitForProcessOutputDrain(session, timeoutMs)
-    if (requireExit && !drained) throw new ProcessExitUnconfirmedError(sessionId)
+    if (requireExit && !drained) {
+      // The CLI is dead. A retry must wait on the retained EOF barrier,
+      // not address another control request to this process.
+      this.detachSession(sessionId, session)
+      throw new ProcessExitUnconfirmedError(sessionId)
+    }
   }
 
   private killProcess(
@@ -3086,6 +3134,13 @@ export class ConversationService {
 
     const activeSession = this.sessions.get(sessionId)
     if (activeSession?.proc === proc) {
+      if (activeSession.requestedStop) {
+        // Exit may beat the end_session response. Wake its waiter and let the
+        // strict stop drain and retire this process without a synthetic error.
+        this.cancelPendingControlRequests(activeSession)
+        this.clearSessionAutoAnswerWaits(activeSession)
+        return
+      }
       // A lead process that dies on its own (crash, OOM, provider SDK fault)
       // must not take its approved team with it: members are independent
       // processes, their messages queue in the lead's mailbox, and the next

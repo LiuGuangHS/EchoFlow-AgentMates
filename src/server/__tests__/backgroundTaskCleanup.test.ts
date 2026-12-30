@@ -1,17 +1,23 @@
 import { afterEach, describe, expect, it, mock, spyOn } from 'bun:test'
+import { tmpdir } from 'node:os'
+import { handleSessionsApi } from '../api/sessions.js'
 import {
   __markActiveTurnForTests,
   __resetWebSocketHandlerStateForTests,
+  clearLegacySessionChatState,
   getSessionChatActivityState,
   getSessionTurnState,
   hasSessionPowerActivity,
   handleWebSocket,
   stopSessionTurn,
+  withSessionRewind,
 } from '../ws/handler.js'
 import { activeNonAgentTasks, authoritativeStoppedTaskIds, clearAgentRuntimeState } from '../ws/agentTaskState.js'
 import { conversationService } from '../services/conversationService.js'
 import { computerUseApprovalService } from '../services/computerUseApprovalService.js'
 import { sessionService } from '../services/sessionService.js'
+import { SettingsService } from '../services/settingsService.js'
+import * as titleService from '../services/titleService.js'
 import { executeSessionRewind } from '../services/sessionRewindService.js'
 import type { TeamPlanRecord } from '../../shared/teamPlan.js'
 import * as plans from '../../utils/swarm/teamPlanStore.js'
@@ -492,6 +498,170 @@ describe('background task cleanup boundaries', () => {
     await expect(rewind(turnId)).rejects.toThrow('reached drain')
     expect(stop).toHaveBeenCalledTimes(1)
     expect(conversationService.sendInterrupt).toHaveBeenCalledTimes(1)
+    handleWebSocket.message(ws, JSON.stringify({ type: 'sync_state' }))
+    expect(ws.sent.findLast((frame: any) => frame.type === 'session_state').stopTurnId).toBe(turnId)
+    expect(hasSessionPowerActivity()).toBe(true)
+  })
+
+  it('retires a targeted Stop after a successful rewind when the CLI exits without a result', async () => {
+    const s = setup()
+    const { sessionId, ws } = s
+    spyOn(plans, 'findTeamPlanForSession').mockResolvedValue(null)
+    spyOn(teamPlanRuntime, 'listTeamPlanRuntimeParentIds').mockReturnValue([])
+    mockRewindHistory()
+    spyOn(sessionService, 'getSessionWorkDir').mockResolvedValue(tmpdir())
+    const drain = spyOn(conversationService, 'stopSessionAndWait').mockImplementation(async () => {
+      s.stop(sessionId)
+    })
+    const trim = spyOn(sessionService, 'trimSessionMessagesFrom').mockImplementation(async (_id, target, options) => {
+      await options?.beforeCommit?.()
+      return { removedCount: 1, removedMessageIds: [target] }
+    })
+    handleWebSocket.message(ws, JSON.stringify({ type: 'user_message', content: 'Original' }))
+    await flushMicrotasks()
+    const turnId = ws.sent.findLast((frame: any) => frame.type === 'status').stopTurnId
+    expect(turnId).toBeString()
+    s.dispatch({ type: 'system', subtype: 'session_state_changed', state: 'running' })
+    s.dispatch({ type: 'system', subtype: 'input_turn_start', message_uuids: [turnId] })
+
+    const rewind = (options: object) => {
+      const url = new URL(`http://localhost/api/sessions/${sessionId}/rewind`)
+      const request = new Request(url, {
+        method: 'POST',
+        body: JSON.stringify({ targetUserMessageId: 'A', expectedContent: 'Original', mode: 'conversation', ...options }),
+      })
+      return handleSessionsApi(request, url, ['api', 'sessions', sessionId, 'rewind'])
+    }
+    const preview = await rewind({ dryRun: true })
+    expect(preview.status).toBe(200)
+    const { previewToken } = await preview.json() as { previewToken: string }
+    expect(previewToken).toBeString()
+    handleWebSocket.message(ws, JSON.stringify({ type: 'stop_generation', target: { sessionId, turnId, forRewind: true } }))
+    await flushMicrotasks()
+    expect(ws.sent).toContainEqual({ type: 'stop_accepted' })
+    const response = await rewind({ stoppedTurnId: turnId, previewToken })
+    expect(response.status).toBe(200)
+    expect(drain).toHaveBeenCalledWith(sessionId, undefined, { requireExit: true, reason: 'rewind' })
+    expect(trim).toHaveBeenCalledTimes(1)
+    expect(ws.sent).toContainEqual(expect.objectContaining({
+      subtype: 'session_state_changed', data: expect.objectContaining({ state: 'idle' }),
+    }))
+    expect(ws.sent.some((frame: any) => frame.type === 'message_complete')).toBe(false)
+
+    // The legacy idle flag can mask leaked ownership until its own stop endpoint clears it.
+    clearLegacySessionChatState(sessionId)
+    const url = new URL('http://localhost/api/sessions/live-status')
+    const live = await handleSessionsApi(new Request(url), url, ['api', 'sessions', 'live-status'])
+    const peer = s.client()
+    handleWebSocket.open(peer)
+    handleWebSocket.message(ws, JSON.stringify({ type: 'sync_state' }))
+    expect({
+      live: await live.json(),
+      turn: getSessionTurnState(sessionId),
+      power: hasSessionPowerActivity(),
+      reconnect: peer.sent.find((frame: any) => frame.type === 'connected').stopTurnId,
+      sync: ws.sent.findLast((frame: any) => frame.type === 'session_state').stopTurnId,
+    }).toEqual({ live: { sessions: [] }, turn: 'idle', power: false, reconnect: null, sync: undefined })
+  })
+
+  it.each(['conversation', 'both', 'code', 'failed'] as const)('isolates title sources across a %s rewind', async mode => {
+    const s = setup()
+    const { sessionId, ws } = s
+    mockRewindHistory()
+    spyOn(sessionService, 'getCustomTitle').mockResolvedValue(null)
+    spyOn(sessionService, 'getSessionWorkDir').mockResolvedValue(tmpdir())
+    spyOn(SettingsService.prototype, 'getUserSettings').mockResolvedValue({})
+    const firstTitle = Promise.withResolvers<string>()
+    const generate = spyOn(titleService, 'generateTitle').mockResolvedValue('Updated title')
+      .mockImplementationOnce(() => firstTitle.promise)
+    const append = spyOn(sessionService, 'appendAiTitle').mockResolvedValue()
+    spyOn(conversationService, 'stopSessionAndWait').mockImplementation(async () => {
+      s.stop(sessionId)
+    })
+    spyOn(sessionService, 'trimSessionMessagesFrom').mockImplementation(async (_id, target, options) => {
+      await options?.beforeCommit?.()
+      if (mode === 'failed') throw new Error('trim rejected')
+      return { removedCount: 1, removedMessageIds: [target] }
+    })
+    async function turn(content: string) {
+      handleWebSocket.message(ws, JSON.stringify({ type: 'user_message', content }))
+      await flushMicrotasks()
+      s.dispatch({ type: 'result', subtype: 'success', result: 'Reply to ' + content })
+      await flushMicrotasks()
+    }
+    await turn('Original')
+    expect(generate).toHaveBeenCalledTimes(1)
+    const rewind = executeSessionRewind(sessionId, { targetUserMessageId: 'A' }, mode === 'failed' ? 'conversation' : mode)
+    if (mode === 'failed') await expect(rewind).rejects.toThrow('trim rejected')
+    else await rewind
+    const trimmed = mode === 'conversation' || mode === 'both'
+    append.mockClear()
+    ws.sent.length = 0
+    firstTitle.resolve('Late original title')
+    await flushMicrotasks()
+    expect(append.mock.calls.map(call => call[1])).toEqual(trimmed ? [] : ['Late original title'])
+    expect(ws.sent.some((e: any) => e.type === 'session_title_updated')).toBe(!trimmed)
+    spyOn(conversationService, 'hasSession').mockReturnValue(true)
+    await turn('Replacement')
+    await turn('Continuation')
+    expect(generate).toHaveBeenCalledTimes(2)
+    const nextTitle = generate.mock.calls[1]![0]
+    expect(nextTitle).toContain('Replacement')
+    expect(nextTitle.includes('Original')).toBe(!trimmed)
+  })
+
+  it('joins a local title save before reading the history for rewind', async () => {
+    const s = setup()
+    const { sessionId, ws } = s
+    mockRewindHistory()
+    spyOn(sessionService, 'getCustomTitle').mockResolvedValue(null)
+    spyOn(sessionService, 'getSessionWorkDir').mockResolvedValue(tmpdir())
+    spyOn(SettingsService.prototype, 'getUserSettings').mockResolvedValue({})
+    spyOn(titleService, 'generateTitle').mockResolvedValue('Delayed summary')
+    const pending = Promise.withResolvers<boolean>()
+    const save = spyOn(titleService, 'saveAiTitle').mockResolvedValueOnce(true)
+      .mockImplementationOnce(() => pending.promise)
+    const stop = spyOn(conversationService, 'stopSessionAndWait').mockImplementation(async () => {
+      s.stop(sessionId)
+    })
+    spyOn(sessionService, 'trimSessionMessagesFrom').mockResolvedValue({ removedCount: 1, removedMessageIds: ['A'] })
+    handleWebSocket.message(ws, JSON.stringify({ type: 'user_message', content: 'Original' }))
+    await flushMicrotasks()
+    s.dispatch({ type: 'result', subtype: 'success', result: 'Reply' })
+    await flushMicrotasks()
+    expect(save).toHaveBeenCalledTimes(2)
+    const rewind = executeSessionRewind(sessionId, { targetUserMessageId: 'A' }, 'conversation')
+    await flushMicrotasks()
+    expect(sessionService.getSessionMessagesWithEvidence).not.toHaveBeenCalled()
+    expect(stop).not.toHaveBeenCalled()
+    pending.resolve(true)
+    await rewind
+    expect(stop).toHaveBeenCalledTimes(1)
+    expect(ws.sent).not.toContainEqual({ type: 'session_title_updated', sessionId, title: 'Delayed summary' })
+  })
+
+  it('keeps a replacement turn when the stopped CLI reports a late result during rewind', async () => {
+    const s = setup()
+    const { sessionId, ws } = s
+    spyOn(plans, 'findTeamPlanForSession').mockResolvedValue(null)
+    spyOn(teamPlanRuntime, 'listTeamPlanRuntimeParentIds').mockReturnValue([])
+    handleWebSocket.message(ws, JSON.stringify({ type: 'user_message', content: 'Original' }))
+    await flushMicrotasks()
+    const turnId = ws.sent.findLast((frame: any) => frame.type === 'status').stopTurnId
+    handleWebSocket.message(ws, JSON.stringify({ type: 'stop_generation', target: { sessionId, turnId, forRewind: true } }))
+    await flushMicrotasks()
+    expect(ws.sent).toContainEqual({ type: 'stop_accepted' })
+    await withSessionRewind(sessionId, turnId, async assertIdle => {
+      s.dispatch({ type: 'result', is_error: true, result: 'interrupted' })
+      s.stop(sessionId)
+      assertIdle()
+      // Another owner can appear after the last writer check, before cleanup.
+      __markActiveTurnForTests(sessionId)
+    })
+    expect(getSessionTurnState(sessionId)).toBe('running')
+    expect(hasSessionPowerActivity()).toBe(true)
+    handleWebSocket.message(ws, JSON.stringify({ type: 'sync_state' }))
+    expect(ws.sent.findLast((frame: any) => frame.type === 'session_state').turnState).toBe('running')
   })
 
   it('refuses a concurrent rewind and returns a retryable refusal for input during drain, releasing on failure', async () => {

@@ -190,14 +190,47 @@ test('aborting a strict stop releases the waiter but still escalates only the or
   expect(replacement.signals).toEqual([])
 })
 
+test('rewind holds the transcript and prewarm guard through end_session, exit and EOF', async () => {
+  const { start, rewind, filePath, sessionId, service } = await fixture()
+  const child = await start()
+  const before = await readFile(filePath)
+  const received = Promise.withResolvers<{ request_id: string; request: unknown }>()
+  service.attachSdkConnection(sessionId, { send(line) {
+    received.resolve(JSON.parse(line))
+    return 1
+  } })
+  const pending = rewind()
+  try {
+    const frame = await within(received.promise)
+    expect(frame.request).toEqual({ subtype: 'end_session', reason: 'rewind' })
+    service.handleSdkPayload(sessionId, JSON.stringify({
+      type: 'control_response', response: { request_id: frame.request_id, subtype: 'success' },
+    }))
+    await Bun.sleep(0)
+    expect(child.signals).toEqual([])
+    child.exit.resolve(0)
+    await expect(start({ prewarm: true })).rejects.toMatchObject({ code: 'CLI_SESSION_CONFLICT' })
+    expect(await readFile(filePath)).toEqual(before)
+  } finally {
+    child.finish()
+    await pending
+  }
+  expect((await pending).status).toBe(200)
+  expect(await readFile(filePath, 'utf8')).not.toContain('first prompt')
+  expect(child.signals).toEqual([])
+})
+
 test('rewind disconnect returns before exit and a retry still waits for the old output', async () => {
   const { start, rewind, strict, filePath, sessionId, service } = await fixture()
   const child = await start()
+  // Exercise the signal fallback immediately on a legacy CLI rejection.
+  const control = spyOn(service, 'requestControl').mockRejectedValueOnce(new Error('Unsupported end_session'))
   const before = await readFile(filePath)
   const controller = new AbortController()
   const pending = rewind(controller.signal)
   try {
     await within(child.term.promise)
+    expect(control).toHaveBeenCalledWith(sessionId, { subtype: 'end_session', reason: 'rewind' }, expect.any(Number))
     controller.abort()
     expect((await within(pending, 1_000)).status).toBe(499)
     expect(await readFile(filePath)).toEqual(before)
@@ -219,21 +252,27 @@ test('rewind disconnect returns before exit and a retry still waits for the old 
   expect((await rewind()).status).toBe(200)
 })
 
-test('a stopped startup cannot publish metadata or a started event after SDK attachment', async () => {
+test.each(['immediate', 'strict'])('a stopped startup cannot publish metadata or a started event after SDK attachment (%s)', async stop => {
   const { start, service, sessionId, filePath } = await fixture()
   const before = await readFile(filePath)
   const attach = service.attachSdkConnection.bind(service)
   const started = mock(() => {})
   const remove = service.addTeamRuntimeListener({ sessionStarted: started })
+  let stopping: Promise<void> | undefined
   spyOn(service, 'attachSdkConnection').mockImplementationOnce((...args) => {
     const attached = attach(...args)
-    service.stopSession(sessionId)
+    if (stop === 'strict') stopping = service.stopSessionAndWait(sessionId, 1000, { requireExit: true })
+    else service.stopSession(sessionId)
     return attached
   })
   try {
-    await start({ model: 'fixture' })
+    const child = await start({ model: 'fixture' })
+    if (stopping) {
+      child.finish()
+      await stopping
+    }
     expect(children).toHaveLength(1)
-    expect(children[0]!.signals).toEqual(['default'])
+    expect(children[0]!.signals).toEqual([stop === 'strict' ? 'SIGTERM' : 'default'])
     expect(await readFile(filePath)).toEqual(before)
     expect(started).not.toHaveBeenCalled()
     const replacement = await start()

@@ -2859,7 +2859,7 @@ export async function executeSessionRewind(
     }
     return conversationService.withRewindGuard(sessionId, () =>
       executeExclusiveRewind(sessionId, selector, mode, assertCanRewind, onDisconnect, signal))
-  })
+  }, { trimConversation: mode !== 'code' })
   return Promise.race([operation, disconnected.promise])
 }
 
@@ -2892,7 +2892,7 @@ async function executeExclusiveRewind(
   // must wait for rollback. During stop, keep both locks through exit and EOF.
   signal?.addEventListener('abort', onDisconnect, { once: true })
   try {
-    await conversationService.stopSessionAndWait(sessionId, undefined, { requireExit: true })
+    await conversationService.stopSessionAndWait(sessionId, undefined, { requireExit: true, reason: 'rewind' })
   } catch (error) {
     if (error instanceof ProcessExitUnconfirmedError) {
       throw ApiError.conflict('The session is still stopping. Review the rewind preview after it exits.')

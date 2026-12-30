@@ -535,6 +535,7 @@ function getProject(): Project {
         // custom-title entry gets pushed outside the window and --resume
         // shows the auto-generated firstPrompt instead.
         await project?.flush()
+        if (project?.rewindExitPath && project.rewindExitPath === project.sessionFile) return
         try {
           project?.reAppendSessionMetadata()
         } catch {
@@ -630,6 +631,7 @@ export function setRemoteIngressUrlForTesting(url: string): void {
 const REMOTE_FLUSH_INTERVAL_MS = 10
 
 class Project {
+  rewindExitPath?: string
   // Minimal cache for current session only (not all sessions)
   currentSessionTag: string | undefined
   currentSessionTitle: string | undefined
@@ -916,6 +918,7 @@ class Project {
   resetSessionFile(): void {
     this.sessionFile = null
     this.sessionFileOwner = undefined
+    this.rewindExitPath = undefined
     this.pendingEntries = []
   }
 
@@ -2039,6 +2042,11 @@ export async function recordContextCollapseSnapshot(snapshot: {
 export async function flushSessionStorage(deliveryUuid?: string): Promise<void> {
   if (deliveryUuid) return getProject().flushSessionMessage(deliveryUuid)
   await getProject().flush()
+}
+
+/** Flush real writes but skip the exit-only metadata copy for this rewind. */
+export function prepareSessionRewindExit(): void {
+  getProject().rewindExitPath = getTranscriptPath()
 }
 
 export async function hydrateRemoteSession(

@@ -294,6 +294,7 @@ const sessionTitleState = new Map<string, {
   completedTurns: TitleConversationTurn[]
   activeTurn?: TitleConversationTurn & { count: number }
   startedGenerationKeys: Set<string>
+  pendingSaves: Set<Promise<boolean>>
   generationSeq: number
 }>()
 
@@ -749,11 +750,11 @@ function hasActiveCliRun(sessionId: string): boolean {
   return activeCliRuns.has(sessionId)
 }
 
-function hasActiveSessionWork(sessionId: string, stoppedTurnId?: string): boolean {
+function hasActiveSessionWork(sessionId: string, stoppedTurn?: ActiveUserTurnState): boolean {
   // A targeted Stop is acknowledged before its CLI reports the final result.
   // Only this cancelled turn can be drained by the corresponding rewind.
-  const stopping = stoppedTurnId && interruptedSessionChats.has(sessionId) &&
-    activeUserTurns.get(sessionId)?.cancelled && stoppedTurnId === currentStopTurnId(sessionId)
+  const stopping = stoppedTurn?.cancelled && interruptedSessionChats.has(sessionId) &&
+    activeUserTurns.get(sessionId) === stoppedTurn
   return (!stopping && (hasPendingOrActiveUserTurn(sessionId) || hasActiveCliRun(sessionId))) ||
     hasActiveBackgroundTasks(sessionId) ||
     // An idle lead still owns a working team; reaping it after the renderer
@@ -790,10 +791,14 @@ export async function withSessionRewind<T>(
   sessionId: string,
   stoppedTurnId: string | undefined,
   run: (assertIdle: () => void) => Promise<T>,
+  options?: { trimConversation: boolean },
 ): Promise<T> {
   if (sessionRewinds.has(sessionId)) throw ApiError.conflict('A rewind is already in progress.')
+  const stoppedTurn = stoppedTurnId && stoppedTurnId === currentStopTurnId(sessionId)
+    ? activeUserTurns.get(sessionId)
+    : undefined
   const assertIdle = () => {
-    if (hasActiveSessionWork(sessionId, stoppedTurnId) || hasPendingSessionApprovals(sessionId) ||
+    if (hasActiveSessionWork(sessionId, stoppedTurn) || hasPendingSessionApprovals(sessionId) ||
         legacyQueuedSessionChats.has(sessionId) || sessionClearInProgress.has(sessionId) ||
         hasUnsettledApprovalTransition(sessionId) || runtimeTransitionPromises.has(sessionId)) {
       throw ApiError.conflict('The session is active. Wait for it to finish and review the turn again.')
@@ -802,7 +807,26 @@ export async function withSessionRewind<T>(
   assertIdle()
   sessionRewinds.add(sessionId)
   try {
-    return await run(assertIdle)
+    const titleState = sessionTitleState.get(sessionId)
+    // Only join local saves already in progress. A model may still be
+    // generating a title long after its source conversation is trimmed.
+    if (titleState?.pendingSaves.size) {
+      await Promise.allSettled(titleState.pendingSaves)
+      assertIdle()
+    }
+    const result = await run(assertIdle)
+    if (options?.trimConversation && sessionTitleState.get(sessionId) === titleState) {
+      sessionTitleState.delete(sessionId)
+    }
+    // A drained CLI can exit without result or idle. Retire only the owner
+    // captured before the drain, keeping the Stop fence for late output.
+    if (stoppedTurn?.cancelled && stoppedTurn.messageSent && !stoppedTurn.runtimeHost &&
+        activeUserTurns.get(sessionId) === stoppedTurn && !conversationService.hasSession(sessionId)) {
+      mobileActivityClock.finish(sessionId)
+      endReplacedCliRun(sessionId)
+      scheduleDisconnectedSessionCleanupIfIdle(sessionId)
+    }
+    return result
   } finally {
     sessionRewinds.delete(sessionId)
   }
@@ -2087,6 +2111,7 @@ async function handleUserMessage(
         firstUserMessage: '',
         completedTurns: [],
         startedGenerationKeys: new Set<string>(),
+        pendingSaves: new Set(),
         generationSeq: 0,
       }
       sessionTitleState.set(sessionId, titleState)
@@ -5555,6 +5580,20 @@ function triggerTitleGeneration(
   // refreshes must remain in memory even if retention is enabled again.
   state.persistTitleSource &&= sessionService.shouldPersistSession()
   const persist = state.persistTitleSource
+  const current = () => sessionTitleState.get(sessionId) === state && !sessionRewinds.has(sessionId)
+  const publish = async (title: string) => {
+    if (!current()) return
+    const save = saveAiTitle(sessionId, title, persist && state.persistTitleSource)
+    state.pendingSaves.add(save)
+    try {
+      const saved = await save
+      if (!current()) return
+      if (saved) sendSessionTitleUpdated(ws, sessionId, title)
+      else state.hasCustomTitle = true
+    } finally {
+      state.pendingSaves.delete(save)
+    }
+  }
 
   const count = phase === 'turn-complete'
     ? completedTurnCount ?? state.userMessageCount
@@ -5570,14 +5609,7 @@ function triggerTitleGeneration(
       try {
         const text = state.firstUserMessage
         const placeholder = deriveTitle(text)
-        if (placeholder) {
-          const saved = await saveAiTitle(sessionId, placeholder, persist)
-          if (!saved) {
-            state.hasCustomTitle = true
-            return
-          }
-          sendSessionTitleUpdated(ws, sessionId, placeholder)
-        }
+        if (placeholder) await publish(placeholder)
       } catch (err) {
         console.error(`[Title] Failed to derive title for ${sessionId}:`, err)
       }
@@ -5597,6 +5629,7 @@ function triggerTitleGeneration(
   void migrationMaintenance.track((async () => {
     try {
       const responseLanguage = await getResponseLanguageSetting()
+      if (!current() || generationSeq !== state.generationSeq) return
       const titleLanguagePreference = resolveTitleLanguagePreference(
         state.firstUserMessage,
         responseLanguage,
@@ -5607,15 +5640,7 @@ function triggerTitleGeneration(
         titleLanguagePreference,
         sessionId,
       )
-      if (generationSeq !== state.generationSeq) return
-      if (aiTitle) {
-        const saved = await saveAiTitle(sessionId, aiTitle, persist && state.persistTitleSource)
-        if (!saved) {
-          state.hasCustomTitle = true
-          return
-        }
-        sendSessionTitleUpdated(ws, sessionId, aiTitle)
-      }
+      if (aiTitle && generationSeq === state.generationSeq) await publish(aiTitle)
     } catch (err) {
       console.error(`[Title] Failed to generate title for ${sessionId}:`, err)
     }

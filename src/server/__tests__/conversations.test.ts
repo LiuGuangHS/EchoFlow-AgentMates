@@ -3261,6 +3261,24 @@ describe('WebSocket Chat Integration', () => {
     })
   }, 10_000)
 
+  it('does not publish an unexpected exit or captured stderr when rewind stops the idle CLI', async () => {
+    const sessionId = `chat-rewind-stop-${crypto.randomUUID()}`
+    const messages = await runTurnUntilComplete(sessionId, 'hello')
+    expect(messages.some(message => message.type === 'error')).toBe(false)
+    const session = (conversationService as any).sessions.get(sessionId)
+    session.stderrLines.push('private rewind stderr')
+    const results: unknown[] = []
+    conversationService.onOutput(sessionId, message => {
+      if (message.type === 'result') results.push(message)
+    })
+
+    // A custom CLI uses the signal path even with an attached SDK socket.
+    await conversationService.stopSessionAndWait(sessionId, 500, { requireExit: true, reason: 'rewind' })
+
+    expect(conversationService.hasSession(sessionId)).toBe(false)
+    expect(results).toEqual([])
+  }, 15_000)
+
   it('should complete the client turn when the CLI exits after startup', async () => {
     const messages = await withMockExitAfterFirstUser(50, () =>
       runTurnUntilComplete(`chat-late-exit-${crypto.randomUUID()}`, 'trigger late exit'),
