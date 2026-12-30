@@ -29,6 +29,23 @@ test('migration uses the CLI control stream and waits for scheduled-task exit', 
   await stopped
 })
 
+test('migration waits for receipt recovery even when no session task is running', async () => {
+  const scheduler = new CronScheduler()
+  const recovery = Promise.withResolvers<void>()
+  const tracked = scheduler['trackRecovery'](recovery.promise)
+  let completed = false
+  const stopped = scheduler.stopAndWait().then(() => { completed = true })
+  try {
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(scheduler.hasActiveWork()).toBe(true)
+    expect(completed).toBe(false)
+  } finally {
+    recovery.resolve()
+    await Promise.all([tracked, stopped])
+  }
+  expect(scheduler.hasActiveWork()).toBe(false)
+})
+
 test('maintenance rejects scheduled execution before any provider or filesystem work', async () => {
   migrationMaintenance.begin()
   try {

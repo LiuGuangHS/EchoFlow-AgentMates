@@ -346,6 +346,30 @@ describe('observed schedule deferral', () => {
     }
   })
 
+  test('a stale wait preserved by an older editor cannot take the session from a current wait', async () => {
+    const waiting = {
+      ...legacy, id: 'current', revision: 1, createdAt: noon - 60_000,
+      deferredScheduledFor: { at: noon, revision: 1, cron: legacy.cron, targetSessionId: execution.targetSessionId },
+    }
+    // An older editor echoed the public fields and kept the previous revision's private wait.
+    const edited = { ...waiting, id: 'edited', revision: 2, nextRunAt: noon, deferredReason: 'session_busy' }
+    const file = path.join(directory, 'scheduled_tasks.json')
+    await fs.writeFile(file, JSON.stringify({ schemaVersion: 1, tasks: [edited, waiting] }))
+    const deliveries: { id: string; scheduledFor: string }[] = []
+    install({ canStart: async () => true, execute: async ({ task, scheduledFor }) => {
+      deliveries.push({ id: task.id, scheduledFor })
+      return { status: 'completed' }
+    } })
+
+    setSystemTime(noon + 60_000)
+    const restored = await service.getTask(edited.id)
+    await tick(1)
+    expect(deliveries).toEqual([{ id: waiting.id, scheduledFor: new Date(noon).toISOString() }])
+    expect(restored).toMatchObject({ revision: 2 })
+    expect(restored?.nextRunAt).toBeUndefined()
+    expect(restored).not.toHaveProperty('deferredReason')
+  })
+
   test('a fresh match yields to the earlier waiting plan on the same session', async () => {
     const repeating = await service.createTask({ ...legacy, cron: '* * * * *' })
     const once = await service.createTask({ ...legacy, recurring: false })

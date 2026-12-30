@@ -842,7 +842,9 @@ export class CronScheduler {
     this.reminderLifetime = new AbortController()
     this.cancelActivation?.()
     for (const { controller } of this.sessionTasks.values()) controller.abort(new Error('Data migration is in progress'))
-    await Promise.allSettled([...this.sessionTaskPromises, this.recovery])
+    const pending: Promise<unknown>[] = [...this.sessionTaskPromises]
+    if (this.recovery) pending.push(this.recovery)
+    await Promise.allSettled(pending)
     const entries = [...this.runningTasks.values()]
     for (const entry of entries) {
       if (!entry.resultReceived) entry.migrationInterrupted = true
