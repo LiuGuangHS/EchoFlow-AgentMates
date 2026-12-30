@@ -11,6 +11,7 @@ import { computerUseApprovalService } from '../services/computerUseApprovalServi
 import { sessionService } from '../services/sessionService.js'
 import { SettingsService } from '../services/settingsService.js'
 import { ProviderService } from '../services/providerService.js'
+import type { SavedProvider } from '../types/provider.js'
 import { migrationMaintenance } from '../migrationMaintenance.js'
 
 async function flushMicrotasks() {
@@ -33,10 +34,15 @@ function setup() {
   spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue({
     runtimeModelId: 'fixture-model', runtimeProviderId: 'fixture-provider', permissionMode: 'default',
   } as any)
+  const provider: SavedProvider = {
+    id: 'fixture-provider', name: 'Fixture', presetId: 'custom', apiKey: 'fixture-key',
+    baseUrl: 'http://127.0.0.1:1', apiFormat: 'anthropic', runtimeKind: 'anthropic_compatible',
+    models: { main: 'fixture-model', haiku: 'fixture-model', sonnet: 'fixture-model', opus: 'fixture-model' },
+  }
   spyOn(ProviderService.prototype, 'listProviders').mockResolvedValue({
-    activeId: 'fixture-provider', providers: [{ id: 'fixture-provider' }],
-  } as any)
-  spyOn(ProviderService.prototype, 'getProvider').mockResolvedValue(null)
+    activeId: provider.id, providers: [provider], providerOrder: [provider.id],
+  })
+  spyOn(ProviderService.prototype, 'getProvider').mockResolvedValue(provider)
   spyOn(SettingsService.prototype, 'getUserSettings').mockResolvedValue({})
   const append = spyOn(sessionService, 'appendSessionTaskNotification').mockResolvedValue()
   spyOn(globalThis, 'setTimeout').mockImplementation(((callback: () => void, delay = 0) => {

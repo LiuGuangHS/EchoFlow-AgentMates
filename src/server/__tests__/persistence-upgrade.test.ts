@@ -187,6 +187,7 @@ describe('persistent storage upgrade migrations', () => {
     expect(rewritten.providers[0].imageGeneration.futureImage).toEqual({ keep: true })
     await service.activateProvider('future')
     const env = readActiveProviderManagedEnv(tempDir)
+    if (!env) throw new Error('Missing environment for the activated provider')
     expect(readEnvWithLegacy(env, 'IMAGE_PROTOCOL')).toBe('future_protocol')
     expect(getImageGenerationRuntimeConfig(env)).toBeNull()
   })

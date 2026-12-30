@@ -3,6 +3,10 @@ import { mkdtemp, mkdir, readFile, rename, rm, symlink, writeFile } from 'node:f
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { SessionService } from './sessionService.js'
+import { ProviderService } from './providerService.js'
+import { readActiveProviderManagedEnv } from './providerRuntimeEnv.js'
+import { MODEL_CONTEXT_WINDOW_DEFAULT } from '../../utils/context.js'
+import * as modelWindows from '../../utils/model/modelContextWindows.js'
 import { nativeHistory } from './nativeDelivery.js'
 import { prepareRuntimeBinding } from './sessionExecutionBinding.js'
 import { runtimeTurnOutput, RUNTIME_TEXT_CHECKPOINT_CHARS } from './runtimeTurnOutput.js'
@@ -703,6 +707,29 @@ test('a future binding prevents rewriting the transcript while its summary stays
   await expect(service.appendSessionMetadata(sessionId, { workDir: directory, permissionMode: 'plan' })).rejects.toThrow(/binding/i)
   await expect(service.clearSessionTranscript(sessionId)).rejects.toThrow(/binding/i)
   expect(await readFile(file, 'utf8')).toBe(before)
+})
+
+test('missing provider windows use the default until a saved model matches', async () => {
+  const providers = new ProviderService()
+  const provider = await providers.addProvider({
+    presetId: 'custom', name: 'Fixture', apiKey: 'fixture-key', apiFormat: 'anthropic',
+    baseUrl: 'http://127.0.0.1:1',
+    models: { main: 'configured', haiku: 'configured', sonnet: 'configured', opus: 'configured' },
+  })
+  const lookup = spyOn(modelWindows, 'getModelContextWindowFromEnvValue')
+  try {
+    const window = await service.getSessionModelContextWindow(sessionId, 'unlisted', { runtimeProviderId: provider.id })
+    expect(window).toBe(MODEL_CONTEXT_WINDOW_DEFAULT)
+    expect(lookup.mock.calls.map(([, raw]) => raw)).toEqual([undefined, undefined])
+  } finally {
+    lookup.mockRestore()
+  }
+  await providers.updateProvider(provider.id, { modelContextWindows: { configured: 128_000 } })
+  const cold = new SessionService()
+  expect(readActiveProviderManagedEnv(directory)).toBeNull()
+  expect(await cold.getSessionModelContextWindow(sessionId, 'unlisted', {})).toBe(MODEL_CONTEXT_WINDOW_DEFAULT)
+  expect(await cold.getSessionModelContextWindow(sessionId, 'configured', {})).toBe(128_000)
+  expect(await cold.getSessionModelContextWindow(sessionId, 'configured', { runtimeProviderId: 'deleted' })).toBe(128_000)
 })
 
 test('old transcripts default Fast off and explicit false replaces true in every metadata reader', async () => {

@@ -3635,7 +3635,7 @@ export class SessionService {
 
     for (const provider of providers) {
       const env = await this.providerService.getProviderRuntimeEnv(provider.id).catch(() => null)
-      const rawContextWindows = env?.[MODEL_CONTEXT_WINDOWS_ENV_KEY] ?? null
+      const rawContextWindows = env?.[MODEL_CONTEXT_WINDOWS_ENV_KEY]
       // Step 1: Try matching the transcript model name directly
       const contextWindow = getModelContextWindowFromEnvValue(
         model,

@@ -531,6 +531,58 @@ describe('free-tier status cache and stale fallback', () => {
     expect(counts.deliveryCount()).toBe(2)
   })
 
+  test('a cold status failure reports the device expiry only until the station rejects it', async () => {
+    const { service } = createService()
+    const { expiresAt } = await service.ensureAttest()
+    stubStatusSequence([
+      () => { throw new Error('offline') },
+      () => new Response(null, { status: 401 }),
+    ])
+    expect(await service.status()).toMatchObject({
+      ready: false, enabled: false, expiresAt, freeModels: ['model-free-a'], message: 'offline',
+    })
+    const rejected = await service.status()
+    expect(rejected).toMatchObject({ ready: false, enabled: false, message: 'status_401' })
+    expect(rejected).not.toHaveProperty('expiresAt')
+    expect(await service.hasLocalCredential()).toBe(false)
+  })
+
+  test.each([200, 502])('a fallback error after 401 omits the rejected expiry (initial grant %i)', async attestStatus => {
+    const options = { attestStatus }
+    const { service } = createService(options)
+    stubDelivery(['cached'])
+    const cached = await service.status()
+    expect(cached.expiresAt !== undefined).toBe(attestStatus === 200)
+    // Fail the first catalog read after the 401 has cleared the device.
+    const models = cached.freeModels
+    Object.defineProperty(cached, 'freeModels', {
+      get: mock(() => models).mockImplementationOnce(() => { throw new Error('catalog read failed') }),
+    })
+    options.attestStatus = 200
+    stubStatusSequence([() => new Response(null, { status: 401 })])
+    const failure = await service.status(true)
+    expect(failure).toMatchObject({ ready: false, enabled: false, freeModels: ['cached'], message: 'catalog read failed' })
+    expect(failure).not.toHaveProperty('expiresAt')
+    expect(await service.hasLocalCredential()).toBe(false)
+  })
+
+  test('cancelling a status request discards the response without revoking the device', async () => {
+    const { service } = createService()
+    const controller = new AbortController()
+    stubStatusSequence([
+      () => {
+        controller.abort()
+        return new Response(null, { status: 401 })
+      },
+      () => Response.json({ success: true, data: { enabled: true } }),
+    ])
+    expect(await service.status(false, controller.signal)).toEqual({
+      signedIn: false, ready: false, enabled: false, freeModels: [], chatFreeModels: [],
+    })
+    expect(await service.hasLocalCredential()).toBe(true)
+    expect((await service.status()).ready).toBe(true)
+  })
+
   test('never claims enabled:true on network failure and serves stale usage without lying', async () => {
     stubStatusSequence([
       () => Response.json({ success: true, data: { enabled: true, remaining_today: 12 } }),

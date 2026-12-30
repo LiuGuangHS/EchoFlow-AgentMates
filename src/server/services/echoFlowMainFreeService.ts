@@ -626,7 +626,7 @@ export class EchoFlowMainFreeService {
       const last = this.statusCache?.summary
       return {
         signedIn, ready: false, enabled: false,
-        expiresAt: last?.expiresAt ?? attest.expiresAt,
+        ...(attest ? { expiresAt: last?.expiresAt ?? attest.expiresAt } : {}),
         freeModels: last?.freeModels.length ? last.freeModels : freeModels,
         chatFreeModels: last?.chatFreeModels.length ? last.chatFreeModels : chatFreeModels,
         ...(last?.remainingToday !== undefined ? { remainingToday: last.remainingToday } : {}),
