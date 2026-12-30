@@ -53,6 +53,7 @@ class LocalRuntimeTest {
     val id = first["instanceId"] as String
     assertEquals(UUID.fromString(id).toString(), id)
     assertTrue(first == concurrent)
+    assertEquals(false, first["startupCleanupId"])
     assertEquals(listOf(id), File(temp.root, "started").readLines())
     assertEquals(41002, first["port"])
     assertFalse(first.containsKey("providerId"))
@@ -75,10 +76,40 @@ class LocalRuntimeTest {
     assertEquals(first["workDir"], next["workDir"])
     assertEquals("keep my work", File(project, "notes.md").readText())
     manager.stop(id)
-    assertTrue(next == manager.start(binary, cache))
+    assertEquals(next + ("startupCleanupId" to false), manager.start(binary, cache))
     manager.destroy()
     waitForCleanup()
     assertTrue(File(temp.root, "eof-${next["instanceId"]}").exists())
+  }
+
+  @Test fun aSecondStartDuringVerificationRevokesTheFirstCallersCleanup() = runBlocking {
+    mode("valid")
+    val first = manager.start(binary, cache)
+    val id = first["instanceId"] as String
+    val cleanupId = first["startupCleanupId"] as? String ?: id
+    val reused = manager.start(binary, cache)
+    manager.stop(cleanupId)
+    assertFalse(File(temp.root, "eof-$id").exists())
+    assertEquals(first + ("startupCleanupId" to false), reused)
+    assertEquals(reused, manager.start(binary, cache))
+    assertEquals(listOf(id), File(temp.root, "started").readLines())
+  }
+
+  @Test fun exclusiveStartupCleanupReapsOnlyItsOwnProcess() = runBlocking {
+    mode("valid")
+    val first = manager.start(binary, cache)
+    val id = first["instanceId"] as String
+    val cleanupId = first["startupCleanupId"] as String
+    assertTrue(cleanupId.isNotBlank())
+    assertNotEquals(id, cleanupId)
+    manager.stop(cleanupId)
+    assertTrue(File(temp.root, "eof-$id").exists())
+    waitForCleanup()
+
+    val next = manager.start(binary, cache)
+    manager.stop(cleanupId)
+    assertEquals(next + ("startupCleanupId" to false), manager.start(binary, cache))
+    assertEquals(listOf(id, next["instanceId"]), File(temp.root, "started").readLines())
   }
 
   @Test fun aRecreatedModuleWaitsForThePreviousOwnerToExit() = runBlocking {

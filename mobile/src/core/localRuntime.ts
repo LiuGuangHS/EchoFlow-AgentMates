@@ -11,7 +11,7 @@ export async function openPhone(
   runtime: LocalRuntime,
   createClient: (host: Host, credential: string, instanceId: string) => ApiClient
 ): Promise<PhoneRuntime> {
-  const connection = await runtime.start()
+  const { startupCleanupId, ...connection } = await runtime.start()
   const { instanceId, credential, port } = connection
   try {
     const host: Host = { id: phoneId, name: '此手机', url: 'http://127.0.0.1:' + port, auth: 'lan' }
@@ -19,7 +19,8 @@ export async function openPhone(
     await client.verify()
     return { ...connection, host }
   } catch (error) {
-    await runtime.stop(instanceId)
+    const cleanupId = startupCleanupId === undefined ? instanceId : startupCleanupId
+    if (cleanupId) await runtime.stop(cleanupId)
     throw error
   }
 }

@@ -36,6 +36,49 @@ test('a mismatched launch is stopped before reading providers or sessions', asyn
   expect(stopped).toEqual([launch.instanceId])
 })
 
+test('a legacy receipt without a credential fails locally and cleans up by instance ID', async () => {
+  const stopped: string[] = []
+  const requests: string[] = []
+  await expect(openPhone({
+    available: true, async start() { return { ...launch, credential: '' } }, async stop(id) { stopped.push(id) },
+  }, (device, key, localInstanceId) => new ApiClient(device, key, {
+    localInstanceId, fetch: async url => { requests.push(url); return Response.json({}) },
+  }))).rejects.toMatchObject({ code: 'INVALID_LOCAL_RUNTIME' })
+  expect(requests).toEqual([])
+  expect(stopped).toEqual([launch.instanceId])
+})
+
+test('a failed verification only releases the exclusive launch through its cleanup ID', async () => {
+  const stopped: string[] = []
+  const receipt = { ...launch, startupCleanupId: 'exclusive-launch' }
+  await expect(openPhone({
+    available: true, async start() { return receipt }, async stop(id) { stopped.push(id) },
+  }, (device, key, localInstanceId) => new ApiClient(device, key, {
+    localInstanceId, fetch: async () => Response.json({ status: 'ok', instanceId: 'previous' }),
+  }))).rejects.toMatchObject({ code: 'LOCAL_INSTANCE_MISMATCH' })
+  expect(stopped).toEqual([receipt.startupCleanupId])
+})
+
+test('a failed verification of a reused or concurrently shared phone cannot stop its other user', async () => {
+  const stopped: string[] = []
+  const runtime = {
+    available: true,
+    async start() { return { ...launch, startupCleanupId: false as const } },
+    async stop(id: string) { stopped.push(id) },
+  }
+  const verify = (instanceId: string) => openPhone(runtime, (device, key, localInstanceId) =>
+    new ApiClient(device, key, {
+      localInstanceId, fetch: async () => Response.json({ status: 'ok', instanceId }),
+    }))
+  const [phone] = await Promise.all([
+    verify(launch.instanceId),
+    expect(verify('previous')).rejects.toMatchObject({ code: 'LOCAL_INSTANCE_MISMATCH' }),
+  ])
+  await expect(verify('previous')).rejects.toMatchObject({ code: 'LOCAL_INSTANCE_MISMATCH' })
+  expect(stopped).toEqual([])
+  expect(phone).toEqual({ ...launch, host })
+})
+
 test('configure and switch a real custom model using the provider and model APIs only', async () => {
   const paths: string[] = []
   let selection: unknown

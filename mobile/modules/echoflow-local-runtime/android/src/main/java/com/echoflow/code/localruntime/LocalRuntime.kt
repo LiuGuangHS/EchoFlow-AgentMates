@@ -15,7 +15,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
@@ -39,6 +38,7 @@ internal class LocalRuntime(private val startupTimeoutMs: Long = 30_000) {
 
   private class Instance {
     val id = UUID.randomUUID().toString()
+    var startupCleanupId: String? = UUID.randomUUID().toString()
     val ready = CompletableDeferred<Map<String, Any>>()
     lateinit var job: Job
     @Volatile var process: Process? = null
@@ -55,16 +55,28 @@ internal class LocalRuntime(private val startupTimeoutMs: Long = 30_000) {
         val active = current
         stopping = active != null && (active.job.isCancelled ||
           (active.ready.isCompleted && active.process?.exited() == true))
+        // A caller can join while the first caller is still verifying its receipt.
+        active?.startupCleanupId = null
         instance = active ?: begin(binary, storage)
       }
-      if (!stopping) return instance.ready.await()
+      if (!stopping) {
+        val connection = instance.ready.await()
+        val cleanupId = synchronized(this) { instance.startupCleanupId }
+        return connection + ("startupCleanupId" to (cleanupId ?: false))
+      }
       instance.job.join()
     }
   }
 
-  suspend fun stop(instanceId: String) {
-    val instance = synchronized(this) { current?.takeIf { it.id == instanceId } } ?: return
-    instance.job.cancelAndJoin()
+  suspend fun stop(instanceIdOrCleanupId: String) {
+    val instance = synchronized(this) {
+      val active = current ?: return
+      if (active.id != instanceIdOrCleanupId && active.startupCleanupId != instanceIdOrCleanupId) return
+      // A new start must see cancellation as soon as the ownership check succeeds.
+      active.job.cancel()
+      active
+    }
+    instance.job.join()
     check(instance.cleaned) { "Could not clean up local runtime" }
   }
 
