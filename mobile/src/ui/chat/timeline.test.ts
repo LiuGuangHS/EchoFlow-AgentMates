@@ -19,6 +19,7 @@ test.each(['ios', 'android'])('%s: short conversations keep both messages mounte
       useMemo: fn => fn(),
       useCallback: fn => fn,
       useEffect: () => {},
+      useLayoutEffect: () => {},
       useEffectEvent: fn => fn,
     }))
     mock.module('react-native', () => ({
@@ -33,7 +34,8 @@ test.each(['ios', 'android'])('%s: short conversations keep both messages mounte
     mock.module('expo-network', () => ({ addNetworkStateListener: () => ({ remove() {} }) }))
     mock.module(${JSON.stringify(import.meta.resolve('../../state/api'))}, () => ({ hostLinkFor: () => undefined, nativeSocketFactory: () => ({}), watchDeviceNetwork: () => () => {} }))
     mock.module(${JSON.stringify(import.meta.resolve('../../state/AppContext'))}, () => ({
-      useApp: () => ({ drafts: new Map() }), useConnection: () => ({ client: null, host: { name: 'Fixture' } }),
+      useApp: () => ({ drafts: new Map(), registry: { hosts: [], selectedId: 'fixture' } }),
+      useConnection: () => ({ client: null, host: { name: 'Fixture' } }),
     }))
     mock.module(${JSON.stringify(import.meta.resolve('../../state/DashboardContext'))}, () => ({ useDashboard: () => ({ snapshot: null }) }))
     mock.module(${JSON.stringify(import.meta.resolve('../../core/useComputerUse'))}, () => ({ useComputerUse: () => ({ enabled: false }) }))

@@ -20,7 +20,7 @@ function renderHostlessChat(selectedId: string | undefined, action?: string) {
         return [slots[id], next => { slots[id] = typeof next === 'function' ? next(slots[id]) : next }]
       },
       useRef(initial) { const id = cursor++; if (!(id in slots)) slots[id] = { current: initial }; return slots[id] },
-      useMemo: fn => fn(), useCallback: fn => fn, useEffect: () => {}, useEffectEvent: fn => fn,
+      useMemo: fn => fn(), useCallback: fn => fn, useEffect: () => {}, useLayoutEffect: () => {}, useEffectEvent: fn => fn,
     }))
     mock.module('react-native', () => ({ Image: 'Image', TextInput: 'TextInput', View: 'View', FlatList: 'FlatList', Pressable: 'Pressable', ScrollView: 'ScrollView', Platform: { OS: 'android' }, AppState: {} }))
     mock.module('react-native-safe-area-context', () => ({ useSafeAreaInsets: () => ({ top: 24, bottom: 16 }) }))

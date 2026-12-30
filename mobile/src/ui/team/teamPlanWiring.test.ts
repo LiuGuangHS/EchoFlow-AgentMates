@@ -168,7 +168,7 @@ test('the real chat page keeps the composer and Stop while a team plan waits, po
         return [value && Array.isArray(value.items) ? { ...value, turnActive: running, ...native.state } : value, next => { slots[id] = typeof next === 'function' ? next(slots[id]) : next }]
       },
       useRef(initial) { const id = cursor++; if (!(id in slots)) slots[id] = { current: initial === null ? native : initial }; return slots[id] },
-      useMemo: fn => fn(), useCallback: fn => fn, useEffect: () => {}, useEffectEvent: fn => fn,
+      useMemo: fn => fn(), useCallback: fn => fn, useEffect: () => {}, useLayoutEffect: () => {}, useEffectEvent: fn => fn,
     }))
     mock.module('react-native', () => ({ View: 'View', Image: 'Image', TextInput: 'TextInput', Pressable: 'Pressable', ScrollView: 'ScrollView', FlatList: 'FlatList', Platform: { OS: 'ios' }, AppState: {} }))
     mock.module('react-native-safe-area-context', () => ({ useSafeAreaInsets: () => ({ top: 44, bottom: 34 }) }))
@@ -177,7 +177,10 @@ test('the real chat page keeps the composer and Stop while a team plan waits, po
     mock.module('expo-crypto', () => ({ getRandomValues: array => array, randomUUID: () => 'fixture-uuid' }))
     mock.module('expo-network', () => ({ addNetworkStateListener: () => ({ remove() {} }) }))
     mock.module(${JSON.stringify(import.meta.resolve('../../state/api'))}, () => ({ hostLinkFor: () => undefined, nativeSocketFactory: () => ({}), watchDeviceNetwork: () => () => {} }))
-    mock.module(${JSON.stringify(import.meta.resolve('../../state/AppContext'))}, () => ({ useApp: () => ({ drafts: new Map() }), useConnection: () => ({ client: null, host: { name: 'Fixture', auth: 'lan' } }) }))
+    mock.module(${JSON.stringify(import.meta.resolve('../../state/AppContext'))}, () => ({
+      useApp: () => ({ drafts: new Map(), registry: { hosts: [], selectedId: 'fixture' } }),
+      useConnection: () => ({ client: null, host: { name: 'Fixture', auth: 'lan' } }),
+    }))
     mock.module(${JSON.stringify(import.meta.resolve('../../state/DashboardContext'))}, () => ({ useDashboard: () => ({ snapshot: null }) }))
     mock.module(${JSON.stringify(import.meta.resolve('../../core/useComputerUse'))}, () => ({ useComputerUse: () => ({ enabled: true }) }))
     mock.module(${JSON.stringify(import.meta.resolve('../../core/sessionActivity'))}, () => ({ teamMembersAllStopped: () => membersStopped, useSessionActivity: () => ({ runningCount: 0 }) }))
