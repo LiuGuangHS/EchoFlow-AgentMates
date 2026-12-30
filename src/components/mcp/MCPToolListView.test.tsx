@@ -70,10 +70,11 @@ test('selection returns the original tool and its index within the connected ser
   const { screen, menu, onSelectTool, onBack } = renderList([foreign, lookup, remove])
   expect(scanPositions(screen, 'Tools for notes')).toHaveLength(1)
   expect(scanPositions(screen, '2 tools')).toHaveLength(1)
-  expect(menu?.options).toEqual([
+  const expectedOptions = [
     { label: 'Lookup', value: '0', description: 'read-only', descriptionColor: 'success' },
     { label: 'Remove note', value: '1', description: 'destructive, open-world', descriptionColor: 'error' },
-  ])
+  ] satisfies Array<select.OptionWithDescription<string> & { descriptionColor: 'success' | 'error' }>
+  expect(menu?.options).toEqual(expectedOptions)
   menu?.onChange?.(menu.options[1].value)
   expect(onSelectTool.mock.calls).toEqual([[remove, 1]])
   expect(onSelectTool.mock.calls[0][0]).toBe(remove)

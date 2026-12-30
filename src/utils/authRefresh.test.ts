@@ -29,8 +29,15 @@ test.each([
   using source = spyOn(settings, 'getSettingsForSource').mockReturnValue(null)
   using profiles = spyOn(bedrock, 'getBedrockInferenceProfiles').mockResolvedValue([])
   using load = spyOn(aws, 'loadStsClient')
-  if (available) load.mockResolvedValue({})
-  else load.mockRejectedValue(new Error('fixture: STS unavailable'))
+  if (available) {
+    load.mockResolvedValue({
+      get default() { return this },
+      get STSClient(): never { throw new Error('Preflight must only load the SDK') },
+      get GetCallerIdentityCommand(): never { throw new Error('Preflight must only load the SDK') },
+    })
+  } else {
+    load.mockRejectedValue(new Error('fixture: STS unavailable'))
+  }
   using sts = spyOn(aws, 'checkStsCallerIdentity').mockResolvedValue(undefined)
   try {
     Object.assign(process.env, env)

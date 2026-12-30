@@ -154,7 +154,8 @@ test('/web-setup leaves a manual link after a successful import when the browser
     action: { ok: true, result: { github_username: 'octo' } }, browserOpened: false,
   })
   expect(command.open.mock.calls).toEqual([[codeUrl]])
-  expect(command.done).toHaveBeenCalledWith(expect.stringContaining(codeUrl))
+  expect(command.done).toHaveBeenCalledWith(`Connected as octo. Please open ${codeUrl} in your browser.`)
+  expect(command.log).toHaveBeenCalledWith('tengu_remote_setup_result', { result: 'success' })
   expect(command.upload).toHaveBeenCalledTimes(1)
 })
 

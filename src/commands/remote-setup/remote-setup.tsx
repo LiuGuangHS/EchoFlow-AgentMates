@@ -143,11 +143,12 @@ function Web({
     // one extra click but still better than the OAuth dance.
     await createDefaultEnvironment();
     const url = getCodeWebUrl();
-    await openBrowser(url);
+    const opened = await openBrowser(url)
     logEvent('tengu_remote_setup_result', {
       result: 'success' as SafeString
     });
-    onDone(`Connected as ${result.result.github_username}. Opened ${url}`);
+    const nextStep = opened ? `Opened ${url}` : `Please open ${url} in your browser.`
+    onDone(`Connected as ${result.result.github_username}. ${nextStep}`)
   };
   if (step.name === 'checking') {
     return <LoadingState message="Checking login status…" />;

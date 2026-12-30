@@ -201,21 +201,34 @@ if (!mode) {
       return
     }
     let discovered = false
+    const lookup = mock(() => discovered ? { url: 'gs://fixture' } : undefined)
     mock.module('./remoteSkillState.js', () => ({
       stripCanonicalPrefix: (name: string) => name === input.skill ? 'demo' : null,
-      getDiscoveredRemoteSkill: () => discovered ? { url: 'gs://fixture' } : undefined,
+      getDiscoveredRemoteSkill: lookup,
     }))
+    // A partial remote installation must leave local resolution in charge,
+    // even for a canonical name. Do not consult session state in this case.
+    mock.module('./remoteSkillLoader.js', () => ({ loadRemoteSkill: undefined }))
+    mock.module('./telemetry.js', () => ({ logRemoteSkillLoaded() {} }))
+    expect(await SkillTool.validateInput?.(input, ctx)).toMatchObject({ result: false, errorCode: 2 })
     mock.module('./remoteSkillLoader.js', () => ({
       loadRemoteSkill: async () => ({
         skillPath: join(process.cwd(), 'SKILL.md'), content: 'REMOTE_MARKER',
         cacheHit: true, latencyMs: 0, fileCount: 1, totalBytes: 13, fetchMethod: 'cache',
       }),
     }))
+    mock.module('./telemetry.js', () => ({ logRemoteSkillLoaded: undefined }))
+    expect(await SkillTool.validateInput?.(input, ctx)).toMatchObject({ result: false, errorCode: 2 })
+    expect(lookup).not.toHaveBeenCalled()
     mock.module('./telemetry.js', () => ({ logRemoteSkillLoaded() {} }))
     expect(await SkillTool.validateInput?.(input, ctx)).toMatchObject({ result: false, errorCode: 6 })
     expect((await SkillTool.checkPermissions(input, ctx)).behavior).toBe('deny')
     discovered = true
     expect(await SkillTool.validateInput?.(input, ctx)).toEqual({ result: true })
+    expect(lookup).toHaveBeenCalledWith('demo')
+    enabled = false
+    expect(await SkillTool.validateInput?.(input, ctx)).toMatchObject({ result: false, errorCode: 2 })
+    enabled = true
     expect((await SkillTool.checkPermissions(input, ctx)).behavior).toBe('allow')
     const callTool = await loadToolCaller()
     expect(JSON.stringify((await callTool(SkillTool, input, ctx)).newMessages)).toContain('REMOTE_MARKER')

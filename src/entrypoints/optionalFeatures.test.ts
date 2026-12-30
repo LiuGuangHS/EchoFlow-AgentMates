@@ -90,12 +90,19 @@ test('unavailable compression modules preserve SDK context estimates and the nex
     const result = await runCli(['HISTORY_SNIP', 'CONTEXT_COLLAPSE', 'REACTIVE_COMPACT'], [
       '--bare', '-p', '--no-session-persistence', '--verbose',
       '--input-format', 'stream-json', '--output-format', 'stream-json',
-    ], input, { ANTHROPIC_BASE_URL: server.url, CLAUDE_CODE_MAX_RETRIES: '0' })
+    ], input, {
+      ANTHROPIC_BASE_URL: server.url,
+      CLAUDE_CODE_MAX_RETRIES: '0',
+      // Allow the loopback request in CI. The CLI records only in its temporary cwd.
+      CI: '1',
+      VCR_RECORD: '1',
+    })
     expect(result.exitCode, result.stderr + result.stdout).toBe(0)
     const events = result.stdout.trim().split('\n').map(line => JSON.parse(line))
     const usage = events.find(event => event.type === 'control_response')?.response
     expect(usage).toMatchObject({ request_id: 'usage', subtype: 'success' })
     expect(usage.response.categories.map(category => category.name)).toContain('Autocompact buffer')
+    expect(server.requests).toHaveLength(1)
     expect(events.filter(event => event.type === 'result')).toMatchObject([
       { is_error: false, result: 'context intact' },
     ])

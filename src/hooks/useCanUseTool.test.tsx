@@ -178,6 +178,8 @@ describe('speculative Bash approvals', () => {
     expect(approvals.setClassifierApproval).toHaveBeenCalledTimes(1)
     expect(approvals.setClassifierApproval).toHaveBeenCalledWith(id, rule)
     expect(approvals.getClassifierApproval(id)).toBe(nativeClassifier ? rule : undefined)
+    expect(vi.getTimerCount()).toBe(0)
+    expect(request.abortController.signal.aborted).toBe(false)
     vi.advanceTimersByTime(2000)
     await setImmediate()
     expect(request.queue).toHaveLength(0)
@@ -201,6 +203,7 @@ describe('speculative Bash approvals', () => {
     expect(request.queue).toHaveLength(1)
     expect(request.queue[0]).toMatchObject({ toolUseID: id, input: updatedInput })
     expect(request.queue[0].classifierCheckInProgress).toBe(nativeClassifier ? false : undefined)
+    expect(vi.getTimerCount()).toBe(0)
     request.queue[0].onAllow(updatedInput, [])
     expect(await request.decision).toEqual({ behavior: 'allow', updatedInput, userModified: false })
     expect(approvals.setClassifierApproval).not.toHaveBeenCalled()
@@ -231,6 +234,20 @@ describe('speculative Bash approvals', () => {
     expect(vi.getTimerCount()).toBe(0)
   })
 
+  test('cancelling a pending check settles before either the classifier or the grace timer fires', async () => {
+    const request = await requestPermission()
+    expect(vi.getTimerCount()).toBe(1)
+    request.abortController.abort()
+    const decision = await Promise.race([request.decision, setImmediate({ behavior: 'pending' })])
+    expect(decision).toMatchObject({ behavior: 'ask', message: messages.REJECT_MESSAGE })
+    expect(vi.getTimerCount()).toBe(0)
+    request.check.resolve(match)
+    await setImmediate()
+    expect(request.queue).toHaveLength(0)
+    expect(approvals.setClassifierApproval).not.toHaveBeenCalled()
+    expect(permissionLogging.logPermissionDecision).not.toHaveBeenCalled()
+  })
+
   test.each(['match', 'timeout'])('cancellation takes precedence over a later %s', async winner => {
     const request = await requestPermission()
     request.abortController.abort()
@@ -257,6 +274,7 @@ describe('speculative Bash approvals', () => {
       expect(await request.decision).toMatchObject({ behavior: 'ask', message: messages.REJECT_MESSAGE })
       expect(request.abortController.signal.aborted).toBe(true)
       expect(request.queue).toHaveLength(0)
+      expect(vi.getTimerCount()).toBe(0)
       expect(clear).toHaveBeenCalledWith(id)
       expect(approvals.setClassifierApproval).not.toHaveBeenCalled()
       if (error instanceof AbortError) {

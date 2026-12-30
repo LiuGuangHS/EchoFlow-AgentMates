@@ -1,18 +1,23 @@
 import '../../preload.ts'
-import { expect, test } from 'bun:test'
-import { spawnSync } from 'node:child_process'
+import { expect, mock, spyOn, test } from 'bun:test'
+import * as childProcess from 'node:child_process'
+import { EventEmitter } from 'node:events'
 import { copyFile, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
+import * as nodeModule from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { PassThrough } from 'node:stream'
 import { createSandboxedTestEnvironment } from '../../scripts/pr/test-environment.js'
+import * as bundledMode from '../utils/bundledMode.js'
+import * as log from '../utils/log.js'
 import { PRODUCT_NAME } from '../utils/productIdentity.generated.js'
-import { checkRecordingAvailability } from './voice.js'
+import * as voice from './voice.js'
 
 test('remote sessions direct the user to the local application for microphone access', async () => {
   const previous = process.env.CLAUDE_CODE_REMOTE
   process.env.CLAUDE_CODE_REMOTE = '1'
   try {
-    const result = await checkRecordingAvailability()
+    const result = await voice.checkRecordingAvailability()
     expect(result.available).toBe(false)
     expect(result.reason).toContain('microphone')
     expect(result.reason).toContain(`run ${PRODUCT_NAME} locally`)
@@ -21,6 +26,146 @@ test('remote sessions direct the user to the local application for microphone ac
     else process.env.CLAUDE_CODE_REMOTE = previous
   }
 })
+
+// The service caches the binding, but the device and its callbacks can change
+// between the permission probe and subsequent recordings.
+const capture = {
+  isNativeAudioAvailable(): unknown { return true },
+  isNativeRecordingActive(): unknown { return false },
+  startNativeRecording(_data: (chunk: unknown) => void, _end: () => void): unknown { return true },
+  stopNativeRecording(): unknown { return undefined },
+}
+
+async function withCapture(platform: 'win32' | 'darwin', run: () => Promise<void>) {
+  const previous = process.platform
+  using bundled = spyOn(bundledMode, 'isBundledWorkerHost').mockReturnValue(true)
+  const installed = Object.assign((name: string) => {
+    if (name !== 'audio-capture-napi') throw Error(name)
+    return { default: capture }
+  }, require)
+  using loader = spyOn(nodeModule, 'createRequire').mockReturnValue(installed)
+  Object.defineProperty(process, 'platform', { value: platform })
+  try {
+    await run()
+  } finally {
+    voice.stopRecording()
+    Object.defineProperty(process, 'platform', { value: previous })
+  }
+}
+
+test('microphone probe rechecks the device and cannot close the next push-to-talk stream', () =>
+  withCapture('win32', async () => {
+    using available = spyOn(capture, 'isNativeAudioAvailable')
+      .mockImplementationOnce(() => { throw Error('device asleep') })
+      .mockImplementationOnce(() => Promise.reject(Error('invalid async binding')))
+    using start = spyOn(capture, 'startNativeRecording')
+    using stop = spyOn(capture, 'stopNativeRecording')
+    expect((await voice.checkVoiceDependencies()).available).toBe(false)
+    expect((await voice.checkRecordingAvailability()).available).toBe(false)
+    expect(await voice.checkRecordingAvailability()).toEqual({ available: true, reason: null })
+    expect(await voice.requestMicrophonePermission()).toBe(true)
+    expect(stop).toHaveBeenCalledTimes(1)
+    const [probeData, probeEnd] = start.mock.calls[0]!
+    const data = mock((_chunk: Buffer) => {})
+    const end = mock(() => {})
+    expect(await voice.startRecording(data, end, { silenceDetection: false })).toBe(true)
+    const [send, silence] = start.mock.calls[1]!
+    probeData(Buffer.from('probe'))
+    probeEnd()
+    await new Promise<void>(resolve => setImmediate(resolve))
+    silence()
+    send('malformed')
+    send(Buffer.from('speech'))
+    voice.stopRecording()
+    voice.stopRecording()
+    queueMicrotask(() => send(Buffer.from('tail')))
+    await new Promise<void>(resolve => setImmediate(resolve))
+    send(Buffer.from('late'))
+    expect(data.mock.calls).toEqual([[Buffer.from('speech')], [Buffer.from('tail')]])
+    expect(end).not.toHaveBeenCalled()
+    expect(stop).toHaveBeenCalledTimes(2)
+  }))
+
+test('a cancelled or blocked attempt never starts a second native recorder', () =>
+  withCapture('win32', async () => {
+    using active = spyOn(capture, 'isNativeRecordingActive')
+      .mockImplementationOnce(() => { throw Error('device busy') })
+      .mockReturnValue(true)
+    using stop = spyOn(capture, 'stopNativeRecording')
+      .mockImplementationOnce(() => { throw Error('stop failed') })
+      .mockReturnValueOnce(false)
+      .mockReturnValue(true)
+    using start = spyOn(capture, 'startNativeRecording')
+      .mockImplementationOnce(() => { throw Error('access denied') })
+    const attempt = () => voice.startRecording(() => {}, () => {})
+    const cancelled = attempt()
+    voice.stopRecording()
+    expect(await cancelled).toBe(false)
+    expect(active).not.toHaveBeenCalled()
+    expect(await attempt(), 'unknown active state').toBe(false)
+    expect(await attempt(), 'previous stop threw').toBe(false)
+    expect(await attempt(), 'previous stop declined').toBe(false)
+    expect(start).not.toHaveBeenCalled()
+    expect(await voice.requestMicrophonePermission()).toBe(false)
+    expect(stop).toHaveBeenCalledTimes(4) // Three prior-device stops and one failed-start cleanup.
+    expect(await attempt()).toBe(true)
+    expect(start).toHaveBeenCalledTimes(2)
+  }))
+
+test('a synchronous silence callback ends only the accepted recording and discards later frames', () =>
+  withCapture('win32', async () => {
+    const events: string[] = []
+    using start = spyOn(capture, 'startNativeRecording').mockImplementation((data, end) => {
+      data(Buffer.from('first'))
+      end()
+      data(Buffer.from('stale'))
+      end()
+      events.push('accepted')
+      return true
+    })
+    expect(await voice.startRecording(
+      chunk => events.push(chunk.toString()), () => events.push('end'),
+    )).toBe(true)
+    expect(events).toEqual(['accepted', 'first', 'end'])
+  }))
+
+test('a rejected native start yields exclusively to SoX through restart, error and close', () =>
+  withCapture('darwin', async () => {
+    using start = spyOn(capture, 'startNativeRecording').mockImplementation((data, end) => {
+      data(Buffer.from('rejected'))
+      end()
+      return Promise.reject(Error('incompatible binding'))
+    })
+    using stop = spyOn(capture, 'stopNativeRecording')
+    const recorder = () => Object.assign(new EventEmitter() as childProcess.ChildProcess, {
+      pid: 42, stdout: new PassThrough(), stderr: new PassThrough(), kill: mock(() => true),
+    })
+    const first = recorder()
+    const next = recorder()
+    using spawn = spyOn(childProcess, 'spawn').mockReturnValueOnce(first).mockReturnValue(next)
+    using logError = spyOn(log, 'logError').mockImplementation(() => {})
+    const events: string[] = []
+    const record = () => voice.startRecording(
+      chunk => events.push(chunk.toString()), () => events.push('end'),
+    )
+    expect(await record()).toBe(true)
+    first.stdout.write('first')
+    expect(await record()).toBe(true)
+    expect(first.kill).toHaveBeenCalledWith('SIGTERM')
+    expect(stop).toHaveBeenCalledTimes(2)
+    expect(spawn.mock.calls.map(([cmd]) => cmd)).toEqual(['rec', 'rec'])
+    first.stdout.write('stale')
+    first.emit('close', 0, null)
+    const [lateData, lateEnd] = start.mock.calls[1]!
+    lateData(Buffer.from('late'))
+    lateEnd()
+    next.stdout.write('second')
+    const failure = Error('device lost')
+    next.emit('error', failure)
+    next.emit('close', 1, null)
+    expect(logError).toHaveBeenCalledWith(failure)
+    expect(events).toEqual(['first', 'second', 'end'])
+  }))
 
 // Exercise the real service with an isolated module tree, executable and PATH.
 // Neither installed native bindings nor host recorder commands are in the fixture.
@@ -52,7 +197,7 @@ async function runVoice(
     for (const [name, script] of Object.entries(commands)) {
       await writeFile(join(bin, name), '#!/bin/sh\n' + script, { mode: 0o755 })
     }
-    const result = spawnSync(process.execPath, [
+    const result = childProcess.spawnSync(process.execPath, [
       '--no-env-file', '--no-install', '--feature=TRANSCRIPT_CLASSIFIER',
       '--preload', join(import.meta.dir, '../../preload.ts'), '--eval', `
         import assert from 'node:assert/strict'

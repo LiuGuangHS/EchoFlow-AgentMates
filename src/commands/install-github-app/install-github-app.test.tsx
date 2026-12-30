@@ -51,15 +51,17 @@ function text(node: DOMNode): string {
   return node.nodeName === '#text' ? node.nodeValue : node.childNodes.map(text).join('')
 }
 
-function mockGitHubCLI(status: { exitCode: number; stdout: string }) {
-  mock.module('execa', () => ({
-    ...originalExeca,
-    execa: async (command: string) => {
-      if (command === 'gh --version') return { exitCode: 0, stdout: 'gh fixture' }
-      if (command === 'gh auth status -a') return status
-      throw new Error('Unexpected child process')
-    },
-  }))
+function mockGitHubCLI(
+  status: { exitCode: number; stdout: string },
+  version = Promise.resolve({ exitCode: 0, stdout: 'gh fixture' }),
+) {
+  const probes = mock(async (command: string, _options: execa.Options) => {
+    if (command === 'gh --version') return version
+    if (command === 'gh auth status -a') return status
+    throw new Error('Unexpected child process')
+  })
+  mock.module('execa', () => ({ ...originalExeca, execa: probes }))
+  return probes
 }
 
 test('repository selection waits for a valid repository before checking it with gh', async () => {
@@ -131,8 +133,9 @@ test('repository selection waits for a valid repository before checking it with 
 async function mount({
   key = '', workflow = false, secret = false, oauth = true,
   status = { exitCode: 0, stdout: 'Logged in' },
+  version = Promise.resolve({ exitCode: 0, stdout: 'gh fixture' }),
 } = {}) {
-  mockGitHubCLI(status)
+  const probes = mockGitHubCLI(status, version)
   spyOn(analytics, 'logEvent').mockImplementation(noop)
   spyOn(config, 'getGlobalConfig').mockReturnValue(config.DEFAULT_GLOBAL_CONFIG)
   spyOn(settings, 'getSettingsWithErrors').mockReturnValue({ settings: {}, errors: [] })
@@ -217,7 +220,7 @@ async function mount({
     await Bun.sleep(1)
     if (error) throw error
   }
-  return { press, screen, install, submission, login, credentials, done, gh }
+  return { press, screen, install, submission, login, credentials, done, gh, probes }
 }
 
 async function wizard(options: Parameters<typeof mount>[0] = {}) {
@@ -230,6 +233,30 @@ async function wizard(options: Parameters<typeof mount>[0] = {}) {
   await screen(options.workflow ? 'Existing Workflow Found' : 'Select GitHub workflows to install')
   return view
 }
+
+test('leaving the CLI probe before version returns prevents further account checks', async () => {
+  const version = Promise.withResolvers<{ exitCode: number; stdout: string }>()
+  const { probes, screen } = await mount({ version: version.promise })
+  await screen('Checking GitHub CLI installation')
+  expect(probes.mock.calls).toEqual([['gh --version', expect.anything()]])
+  unmount?.()
+  version.resolve({ exitCode: 0, stdout: 'gh fixture' })
+  await setImmediate()
+  expect(probes).toHaveBeenCalledTimes(1)
+  expect(git.getGithubRepo).not.toHaveBeenCalled()
+})
+
+test('leaving the repository warning cancels the queued browser launch', async () => {
+  const { press, screen, gh } = await mount()
+  await screen('Select GitHub repository')
+  gh.mockResolvedValueOnce({ code: 0, stdout: 'false', stderr: '' })
+  await press('\r')
+  await screen('Admin permissions required')
+  const confirming = press('\r')
+  unmount?.()
+  await confirming
+  expect(browser.openBrowser).not.toHaveBeenCalled()
+})
 
 test('explicit missing scopes block setup and show refresh instructions', async () => {
   const { screen, install } = await mount({ status: { exitCode: 0, stdout: 'Token scopes: repo' } })
@@ -309,6 +336,45 @@ test('skip with a local key configures only the secret', async () => {
   await press('\r')
   await screen('Your workflow file was kept unchanged')
   expect(submission()).toMatchObject({ skipWorkflow: true, credential: 'fixture-key' })
+})
+
+test('moving to Skip invalidates a pending update before the next confirmation', async () => {
+  const { press, gh, install, screen, submission } = await wizard({ key: 'fixture-key', workflow: true })
+  const pending = Promise.withResolvers<Awaited<ReturnType<typeof exec.execFileNoThrow>>>()
+  gh.mockImplementationOnce(() => pending.promise)
+  await press('\r')
+  expect(gh.mock.calls.at(-1)?.[1].slice(0, 2)).toEqual(['secret', 'list'])
+  await press('\x1b[B')
+  pending.resolve({ code: 0, stdout: '', stderr: '' })
+  await setImmediate()
+  expect(install).not.toHaveBeenCalled()
+  await press('\r')
+  await screen('Success')
+  expect(submission().skipWorkflow).toBe(true)
+})
+
+test('repeated Enter shares one pending secret lookup and starts setup once', async () => {
+  const { press, gh, install, screen, submission } = await wizard({ key: 'fixture-key' })
+  const pending = Promise.withResolvers<Awaited<ReturnType<typeof exec.execFileNoThrow>>>()
+  gh.mockImplementationOnce(() => pending.promise)
+  await press('\r')
+  await press('\r')
+  pending.resolve({ code: 0, stdout: '', stderr: '' })
+  expect(gh.mock.calls.filter(([, args]) => args[0] === 'secret')).toHaveLength(1)
+  expect(install).not.toHaveBeenCalled()
+  await screen('Success')
+  expect(submission().credential).toBe('fixture-key')
+})
+
+test('numeric Skip supersedes a pending update even without a navigation key', async () => {
+  const { press, gh, screen, submission } = await wizard({ key: 'fixture-key', workflow: true })
+  const pending = Promise.withResolvers<Awaited<ReturnType<typeof exec.execFileNoThrow>>>()
+  gh.mockImplementationOnce(() => pending.promise)
+  await press('\r')
+  await press('2')
+  pending.resolve({ code: 0, stdout: 'ANTHROPIC_API_KEY', stderr: '' })
+  await screen('Success')
+  expect(submission().skipWorkflow).toBe(true)
 })
 
 test('a late workflow update check cannot replace a confirmed skip', async () => {
@@ -482,22 +548,25 @@ test('choosing a different secret name keeps the selected local key', async () =
   await screen('Enter new secret name')
   await press('\r')
   expect(install).not.toHaveBeenCalled()
+  await screen('Enter a different, unused secret name.')
   await press('MY_KEY')
   await press('\r')
   await screen('Success')
   expect(submission()).toMatchObject({ credential: 'fixture-key', secretName: 'MY_KEY' })
 })
 
-test('a new secret cannot overwrite the existing key under the same name', async () => {
-  const { press, screen, install } = await wizard({ key: 'fixture-key', secret: true })
+test.each(['anthropic_api_key', 'other_key'])('a custom secret cannot overwrite %s', async name => {
+  const { press, screen, gh, install } = await wizard({ key: 'fixture-key', secret: true })
+  gh.mockResolvedValueOnce({ code: 0, stdout: 'ANTHROPIC_API_KEY\t2026-01-01\nOTHER_KEY', stderr: '' })
   await press('\r')
   await screen('Setup API key secret')
   await press('\x1b[B')
   await screen('Enter new secret name')
-  await press('anthropic_api_key')
+  await press(name)
   await press('\r')
   expect(install).not.toHaveBeenCalled()
   await screen('Enter new secret name')
+  await screen('Enter a different, unused secret name.')
 })
 
 test('without OAuth or a local key, submitting a blank API key stops setup', async () => {
