@@ -23,7 +23,7 @@ import {
   type ShellCommand,
   wrapSpawn,
 } from './ShellCommand.js'
-import { getTaskOutputDir } from './task/diskOutput.js'
+import { cleanupTaskOutput, getTaskOutputDir } from './task/diskOutput.js'
 import { TaskOutput } from './task/TaskOutput.js'
 import { which } from './which.js'
 
@@ -180,6 +180,14 @@ export type ExecOptions = {
   onStdout?: (data: string) => void
 }
 
+async function closeOutputHandle(handle: FileHandle): Promise<void> {
+  try {
+    await handle.close()
+  } catch {
+    // A close error must not mask cancellation or orphan an already running child.
+  }
+}
+
 /**
  * Execute a shell command using the environment snapshot
  * Creates a new shell process for each command execution
@@ -275,14 +283,17 @@ export async function exec(
     ? ['-c', commandString]
     : provider.getSpawnArgs(commandString)
   const envOverrides = await provider.getEnvironmentOverrides(command)
+  if (abortSignal.aborted) return createAbortedCommand()
 
   // When onStdout is provided, use pipe mode: stdout flows through
   // StreamWrapper → TaskOutput in-memory buffer instead of a file fd.
   // This lets callers receive real-time stdout callbacks.
   const usePipeMode = !!onStdout
+  await mkdir(getTaskOutputDir(), { recursive: true })
+  if (abortSignal.aborted) return createAbortedCommand()
+
   const taskId = generateTaskId('local_bash')
   const taskOutput = new TaskOutput(taskId, onProgress ?? null, !usePipeMode)
-  await mkdir(getTaskOutputDir(), { recursive: true })
 
   // In file mode, both stdout and stderr go to the same file fd.
   // On POSIX, O_APPEND makes each write atomic (seek-to-end + write), so
@@ -290,24 +301,40 @@ export async function exec(
   // On Windows, 'a' mode strips FILE_WRITE_DATA (only grants FILE_APPEND_DATA)
   // via libuv's fs__open. MSYS2/Cygwin probes inherited handles with
   // NtQueryInformationFile(FileAccessInformation) and treats handles without
-  // FILE_WRITE_DATA as read-only, silently discarding all output. Using 'w'
+  // FILE_WRITE_DATA as read-only, silently discarding all output. Using 'wx'
   // grants FILE_GENERIC_WRITE. Atomicity is preserved because duplicated
   // handles share the same FILE_OBJECT with FILE_SYNCHRONOUS_IO_NONALERT,
   // which serializes all I/O through a single kernel lock.
   // SECURITY: O_NOFOLLOW prevents symlink-following attacks from the sandbox.
+  // Exclusive creation ensures cancellation can only discard our own output.
   // On Windows, use string flags — numeric flags can produce EINVAL through libuv.
   let outputHandle: FileHandle | undefined
   if (!usePipeMode) {
     const O_NOFOLLOW = fsConstants.O_NOFOLLOW ?? 0
-    outputHandle = await open(
-      taskOutput.path,
-      process.platform === 'win32'
-        ? 'w'
-        : fsConstants.O_WRONLY |
-            fsConstants.O_CREAT |
-            fsConstants.O_APPEND |
-            O_NOFOLLOW,
-    )
+    try {
+      outputHandle = await open(
+        taskOutput.path,
+        process.platform === 'win32'
+          ? 'wx'
+          : fsConstants.O_WRONLY |
+              fsConstants.O_CREAT |
+              fsConstants.O_EXCL |
+              fsConstants.O_APPEND |
+              O_NOFOLLOW,
+      )
+    } catch (error) {
+      taskOutput.clear()
+      throw error
+    }
+
+    // File mode yields once more after mkdir. wrapSpawn's listener won't see
+    // an abort that already fired while the output file was opening.
+    if (abortSignal.aborted) {
+      taskOutput.clear()
+      await closeOutputHandle(outputHandle)
+      await cleanupTaskOutput(taskId)
+      return createAbortedCommand()
+    }
   }
 
   try {
@@ -345,14 +372,8 @@ export async function exec(
     // Close our copy of the fd — the child has its own dup.
     // Must happen after wrapSpawn attaches 'error' listener, since the await
     // yields and the child's ENOENT 'error' event can fire in that window.
-    // Wrapped in its own try/catch so a close failure (e.g. EIO) doesn't fall
-    // through to the spawn-failure catch block, which would orphan the child.
     if (outputHandle !== undefined) {
-      try {
-        await outputHandle.close()
-      } catch {
-        // fd may already be closed by the child; safe to ignore
-      }
+      await closeOutputHandle(outputHandle)
     }
 
     // In pipe mode, attach the caller's callbacks alongside StreamWrapper.
@@ -422,11 +443,7 @@ export async function exec(
   } catch (error) {
     // Close the fd if spawn failed (child never got its dup)
     if (outputHandle !== undefined) {
-      try {
-        await outputHandle.close()
-      } catch {
-        // May already be closed
-      }
+      await closeOutputHandle(outputHandle)
     }
     taskOutput.clear()
 
