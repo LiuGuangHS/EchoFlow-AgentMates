@@ -7,7 +7,7 @@ order: 30
 
 # 移动端维护资料
 
-这里集中原移动端模块中的长篇说明，供维护者查阅。此次仅整理文档，没有执行安装、构建、签名、发布、真实模型或推送测试；正文中的既有验证记录不代表本次重新验证。
+这里集中移动端的实现说明、发布与推送手册及历史验收记录。当前 Android 的工作区、配对与本机执行条件见[单一移动端实现](#单一移动端实现)。历史结果仅适用于所记载的构建、设备和通道。
 
 ## 来源与阅读边界
 
@@ -20,21 +20,23 @@ order: 30
 
 原路径保留兼容入口，包含应用设置页使用的推送链接和既有发布引用。原文未统一标注编写日期；正文中的日期、历史包身份、验证数字和未验证标记均保留。字体许可仍在 [mobile/assets/fonts/OFL.txt](../../mobile/assets/fonts/OFL.txt)，移动端许可仍在 [mobile/LICENSE](../../mobile/LICENSE)，未随资料整理改写。
 
-除 Markdown 链接重定位、标题层级调整、现行产品称谓统一和下文更新的发布操作外，其余内容保留原文。代码路径仍按来源文件的模块或仓库根目录解释；命令按各节原有工作目录说明执行，不以 `docs/_internal/` 为工作目录。
+原 README 的页面表保留原生配对阶段的设计和分工。当前入口按本仓路由、构建插件及发布工作流核对。代码路径按来源文件的模块或仓库根目录解释，命令在各节注明的原工作目录执行。
 
-**保留的口径差异，尚未在此次整理中核验：**
+**阅读历史记录时的适用范围**
 
-- 原 README「通知配置」把 APNs / FCM 配置写成后台推送前提，而推送与发布正文还记录了 Expo 中转和 Android 手机拉取。不要把直连凭据的要求泛化为所有通道都需要；本次没有新增任何通道的投递证据。
-- 原 README 页面表中「定时任务」提到手机时区推算及桌面修改高级配置，后续同名章节则记录更完整的手机编辑能力及电脑返回的下次执行时间。保留两处来源，待结合对应版本与验收证据核对，不以本次迁移裁定已发布行为。
+- 原 README 的 APNs / FCM 配置要求适用于电脑直连。iOS 的 Expo 中转与 Android 手机拉取分别按[推送通道](#mobile-push)核对。
+- 原 README 页面表记录了按手机时区推算和在桌面修改高级配置的早期流程。当前[定时任务](#定时任务)按执行设备返回的下次时间和计划时区核对。
 - 2026-10-24 的构建、模型与 APNs 记录只证明当时记录的边界；Android FCM、最终界面及真机等未完成项仍是未完成项。
 
 <a id="mobile-overview"></a>
 
 ## EchoFlow AgentMates 移动端
 
-React Native / Expo 58 / Expo Router 的 iOS、Android 客户端。按「EchoFlow Code 移动端主题提案」重做界面和功能分工：手机负责收到提醒、做决定、派任务、查看结果和及时停止；模型执行、仓库和配置保留在电脑上。
+iOS 和 Android 共用 React Native、Expo 58 和 Expo Router。所选设备持有项目、会话和模型配置并执行任务。Android 独立开发包提供「此手机」，也可选择配对电脑。用户操作见[中文指南](../mobile/index.md)和[英文指南](../en/mobile/index.md)。
 
 ### 页面与真实行为
+
+下表与配色说明保留「EchoFlow Code 移动端主题提案」的原生配对阶段记录。当时手机负责接收提醒、做决定、派任务、查看结果和停止任务，模型执行、仓库和配置留在电脑上。带包内工作区的 Android 构建按下一节核对首页、设置、草稿和文件操作。
 
 | 页面 | 行为与桌面端边界 |
 | --- | --- |
@@ -56,7 +58,34 @@ React Native / Expo 58 / Expo Router 的 iOS、Android 客户端。按「EchoFlo
 
 ### 单一移动端实现
 
-移动端只有本目录这一套 Expo 应用：旧的 `mobile/legacy-webview/` Android WebView 壳和它的 `release-mobile-apk.yml` 发版链路已删除，唯一发布链路是根目录 `.github/workflows/release-mobile.yml`（EAS）。桌面服务端托管的 H5（`desktop/dist/m`，路径 `/m/`）是给手机**浏览器**用的同一套界面，不是 APK，也不需要 WebView 壳。
+同一套 Expo 应用承接手机任务面板和 Android 包内工作区。[原生模块](../../mobile/modules/echoflow-local-runtime/android/src/main/java/com/echoflow/code/localruntime/LocalRuntimeModule.kt)分别报告工作区资源 `workspaceAvailable` 和本机核心 `available`。[首页路由](../../mobile/src/app/index.tsx)在资源可用、初始化正常且已选设备时进入 [WorkspaceHome](../../mobile/src/ui/home/WorkspaceHome.tsx)。缺少资源、尚未选择设备或初始化出错时显示 [Dashboard](../../mobile/src/ui/home/Dashboard.tsx)。iOS 和浏览器 H5 也使用该面板。工作区加载失败可重开、切换设备或进入手机任务面板。
+
+| Android 构建条件 | 首页与执行设备 |
+| --- | --- |
+| [Build Mobile (Dev)](../../.github/workflows/build-mobile-dev.yml) 同时传入 `ECHOFLOW_MOBILE_DESKTOP_DIR` 和 `ECHOFLOW_MOBILE_RUNTIME_DIR` | 工作流将包内 `assets/desktop/` 和 ARM64 核心与本次构建产物比对。独立包使用测试签名。首次安装且无配对电脑时默认启动「此手机」，后续保留上次选择，包括离线电脑。顶栏可切换设备或返回本机 |
+| [Android 插件](../../mobile/plugins/withLocalRuntime.js)仅收到桌面资源目录 | 普通配对包可载入 `phone-workspace` 模式的构建产物，保留原应用身份。首次连接走扫码或手动输入，选中电脑后进入其工作区。预构建移除旧核心，任务由电脑执行 |
+| 仅传入 `ECHOFLOW_MOBILE_RUNTIME_DIR` | 独立包从原生面板进入本机任务 |
+| [正式移动发布流程](../../.github/workflows/release-mobile.yml) | 当前 EAS 流程未构建或传入上述桌面资源。[上传规则](../../.easignore)排除 `desktop/`，[应用配置](../../mobile/app.config.ts)限制独立核心在 EAS 之外构建。未提供两项目录时，预构建清理旧资源和核心，配对后进入原生面板 |
+
+正式包若启用工作区，需核对资源传递、发布指纹、APK 文件清单、签名和覆盖升级。独立包的构建及真机验收见[本机方案](mobile-standalone-plan.md)。正式下载以对应公开附件为准。
+
+**连接和数据归属**
+
+[WorkspaceView](../../mobile/modules/echoflow-local-runtime/android/src/main/java/com/echoflow/code/localruntime/WorkspaceView.kt) 用系统 WebView 打开[包内资源](../../mobile/modules/echoflow-local-runtime/android/src/main/java/com/echoflow/code/localruntime/WorkspaceAssets.kt)，关闭网页直接联网、文件访问和 DOM 存储。Expo 持有地址与凭据，[原生桥](../../mobile/src/core/workspaceBridge.ts)核对允许的接口、参数、设备和连接。换设备、换址或凭据变化时重建对应页面。手机浏览器通过桌面托管的 `/m/` 使用 H5，局域网令牌或远程配对 Cookie 归浏览器。
+
+- [工作区存储](../../mobile/src/state/workspaceStorage.ts)按设备和来源项目保存新稿，按设备和会话保存首发、续稿和队列。打开另一项目读取该项目的草稿，改投只改变当前草稿的执行目标。外观偏好跟随手机，已打开的标签按设备恢复。[原生草稿](../../mobile/src/ui/newtask/taskDraft.ts)的文字、材料、引用和创建请求号只在当前进程保留。
+- [创建请求](../../desktop/src/components/chat/useDraftSessionCreation.tsx)丢失回执后，同稿手动重试先找回原会话。服务端校验原身份、目录、启动参数及占位会话是否仍可用。无法确认时先核对原设备历史，用户明确确认后才另建。首条消息已交接时核对会话记录、输入框与待发送队列。
+
+**工作区与原生面板交接**
+
+- 顶栏四格和「全部设置」里的「手机功能，通知、文件与管理」打开面板。[设置目录](../../desktop/src/pages/settings/settingsNavigation.ts)提供手机设置、系统通知、系统权限、关于和后台活动。[搜索](../../desktop/src/pages/settings/SettingsSearch.tsx)另可打开设备列表。面板齿轮回工作区「通用」，设备卡可定位模型、权限、思考强度、AI 代答与定时任务。
+- [导航](../../mobile/src/ui/navigation.ts)只将目标交给同设备已就绪的工作区。最近、项目、搜索、后台活动和定时结果可回聊天。[面板搜索](../../mobile/src/ui/home/HomeSearch.tsx)可从「全部项目」或指定项目新建，另有「原生新任务」「继续原生草稿」和「原生打开」。待首发、留有原生草稿或材料、旧会话标识不兼容时保留原生流程。系统返回从归档退至搜索、面板和原工作区。
+- 新会话默认权限在本机和 LAN 可改，外出连接只读。输入框的执行权限用于当前草稿或会话，自动模式和跳过权限需确认。AI 代答只处理提问。配对电脑的 Computer Use 经全局同意后覆盖所有受支持应用，仍需满足电脑系统权限。
+- [工作区文件树](../../desktop/src/components/workbench/PhoneWorkspaceFiles.tsx)在本机通过「导入」打开原生「所有文件」。[系统选择器](../../mobile/src/core/workspaceImport.ts)单次选取一个文件，复核目录后保存副本，返回原树定位。聊天附件从输入框「＋」添加。配对电脑的 Git 审查只读，PR 和 CI 详情从任务面板或原生聊天进入。[项目文件](../../mobile/src/core/workspaceDownload.ts)下载上限为 20 MiB，[工作区生成文件](../../src/shared/phoneWorkspace.ts)导出上限为 9 MiB，均按单文件计。
+
+**旧 Android 壳迁移记录**
+
+旧的 `mobile/legacy-webview/` Android WebView 壳和 `release-mobile-apk.yml` 发版链路已删除。迁移初期的 Expo 界面全部由原生组件实现，现有 Android 工作区另从安装包加载桌面资源。
 
 旧壳里值得保留的行为已由原生实现承接，并由 `src/core/mobileParity.test.ts` 与 `plugins/singleMobileApp.test.ts` 固定成回归契约：
 
@@ -65,15 +94,15 @@ React Native / Expo 58 / Expo Router 的 iOS、Android 客户端。按「EchoFlo
 | 扫描 / 粘贴桌面局域网二维码（`?serverUrl=&h5Token=`） | `src/core/connection.ts#parseConnectionInput` 仍解析同一格式；`src/ui/connect/Scanner.tsx` 用 expo-camera 取帧、本地 ML Kit 解码，不依赖 Google Play 服务 |
 | 连接前验证 `/health` 与访问令牌 | `src/core/connectHost.ts` 先 `verify()` / 原生 `pair` + `claim` 批准，凭据才写入 SecureStore；访问校验按认证方式分流，不再单独打 `/health` |
 | AndroidKeyStore 加密保存凭据、最近 5 个服务器地址回填 | `expo-secure-store` + AsyncStorage，每台电脑独立元数据与版本迁移，`hosts` 页可保存任意多台 |
-| 断开 / 切换时清除凭据与会话 | 移除电脑先撤销通知登记再清理凭据；原生应用没有 WebView，自然无 Cookie / WebStorage 残留 |
+| 断开 / 切换时清除凭据与会话 | 切换时保留各电脑的独立连接记录。移除电脑时先尝试撤销通知登记，再清理手机上的连接、凭据和对应草稿，电脑上的会话仍保留 |
 | WebSocket 权限审批（`permission_request` / `permission_response`） | `src/core/chatActions.ts` 与原生审批界面；通知动作重新校验后才提交 |
 | 同源校验、限制跳转到别的 origin | `normalizeHostUrl` 只收纯净 http(s) 主机地址；`plugins/withPinnedWebSockets.js` 关闭重定向 |
 | 网页文件上传 | `expo-document-picker` / `expo-image-picker` 选取材料，工作区文件走带认证、带大小限制的原生下载与分享 |
-| 旧 Android 壳的 `codemobile://` 深链接 | 当前 Expo 应用同样注册 `codemobile`；Android / iOS 包身份统一为 `com.echoflow.agentmates.mobile` |
+| 旧 Android 壳的 `codemobile://` 深链接 | 正式配对应用沿用 `codemobile`，Android / iOS 包身份统一为 `com.echoflow.agentmates.mobile`。Android 独立开发包追加 `.standalone`，使用 `agentmates-standalone` |
 
-这里的「scheme 沿用」只针对旧 Android 壳。旧 Expo 应用使用的是 `cchaha`，Android package 为 `app.cchaha.mobile`、iOS Bundle ID 为 `com.yunce.cchaha.mobile`；不能将两条历史混为同一次原地升级。当前应用仅注册 `codemobile`，不会认领旧 Expo 的 `cchaha` 链接。新包身份不自动继承旧 App 沙箱：请在新 App 重新连接 / 扫码配对，并重新授权通知、登记推送和 Live Activity；不承诺跨沙箱自动搬迁凭据。详见 [发布与迁移边界](#旧安装与新包的迁移边界)。
+这里的「scheme 沿用」只针对旧 Android 壳。旧 Expo 应用使用的是 `cchaha`，Android package 为 `app.cchaha.mobile`、iOS Bundle ID 为 `com.yunce.cchaha.mobile`。正式配对应用仅注册 `codemobile`。切换包身份后需在新 App 重新连接或扫码配对，重新授权通知、登记推送和 Live Activity。详见[发布与迁移边界](#旧安装与新包的迁移边界)。
 
-有意不迁移的旧做法：WebView 容器（新应用是纯原生 UI）、依赖 Google Play 服务的 Google Code Scanner（`plugins/cameraBarcodeAvailability.test.ts` 固化本地解码这一点）、把令牌放进 URL 查询串（现在原生请求走 `Authorization` 头）、以及旧品牌蓝色图标与脚手架占位资源。新应用另外提供旧壳没有的系统推送、Android 前台值守服务、iOS Live Activity、原生文件 / 图片 / 语音、定时任务与工作区等能力。
+当时淘汰了加载远端页面的旧容器、依赖 Google Play 服务的 Google Code Scanner、URL 查询串传令牌的请求方式、旧品牌蓝色图标与脚手架占位资源。现有扫码采用本地解码（`plugins/cameraBarcodeAvailability.test.ts`），原生请求通过 `Authorization` 头认证。Expo 应用另提供系统推送、Android 前台值守服务、iOS Live Activity、原生文件、图片、语音和定时任务等能力。
 
 ### 运行与构建
 
@@ -114,13 +143,15 @@ bunx expo prebuild --platform android --no-install
 
 外网：在桌面「设置 → 手机连接 → 外出连接」选择 **Cloudflare 快速连接**，开启连接后用手机扫码，再在电脑上批准。无需额外安装组网 App、注册账号或购买域名。桌面使用已打包的连接程序，连接过程遵循「设置 → 通用 → 网络代理」。手机网络仍需能够访问公网地址。
 
-快速连接使用临时的 `https://随机名称.trycloudflare.com` 地址，重新建立隧道后地址会变，需要重新扫码。希望重启后仍使用同一地址时，可选择 **固定域名**：在 Cloudflare 创建隧道，将 Published application 的 Service URL 指向桌面显示的**独立受限网关**（默认 `http://127.0.0.1:17463`），填写固定 HTTPS 地址和 Tunnel Token 后开启连接。不要映射桌面主服务端口。
+快速连接使用临时的 `https://随机名称.trycloudflare.com` 地址，重新建立隧道后地址会变。希望重启后仍使用同一地址时，可选择**固定域名**。在 Cloudflare 创建隧道，将 Published application 的 Service URL 指向桌面显示的**独立受限网关**（默认 `http://127.0.0.1:17463`），填写固定 HTTPS 地址和 Tunnel Token 后开启连接。不要映射桌面主服务端口。
 
 电脑会确认公网地址确实到达当前网关后再显示二维码。用蜂窝网络扫描 / 粘贴 `https://host/remote#pair=一次性码`，随后在电脑批准手机。旧远程配置不会自动启动，需要重新开启 Cloudflare 并配对。快速与固定连接的完整步骤、网络代理和故障定位见 [手机远程连接说明](../desktop/remote.md)。Quick Tunnel 适合临时使用，不保证持续可用；国内运营商和蜂窝网络需要实际验证。
 
 后端必须包含本次原生配对协议：`pair` 带 `clientType: native`；`claim` 返回 `native_` Bearer 凭据、设备 ID 和真实期限。后续请求及 WebSocket 在固定 origin 上发送凭据，拒绝公开 HTTP、重定向和 URL 查询 token。浏览器继续使用独立 Cookie 配对流程；电脑撤销授权后手机必须重新配对。
 
-每台电脑独立保存元数据（AsyncStorage）与连接凭据（SecureStore）。手机设置有版本迁移；不能读取的未来版本不会被覆盖。远程 HTTPS 地址保持不变时，临时断线或网关重启后使用原凭据重连并同步历史和运行状态，结果不确定的消息不自动重发；确认凭据失效才要求重新配对。远程设备凭据有效 30 天，当前不自动续期。电脑休眠或退出时 App 不能代替电脑执行任务，也不提供远程唤醒；桌面启动后恢复远程入口仍需用户主动开启对应选项。快速连接重建后要重新扫码；固定域名恢复后可继续使用已保存的连接。
+每台电脑独立保存元数据（AsyncStorage）与连接凭据（SecureStore）。手机设置有版本迁移，不能读取的未来版本会保留原数据。远程 HTTPS 地址保持不变时，临时断线或网关重启后使用原凭据重连并同步历史和运行状态，结果不确定的消息由用户核对后决定是否重发。远程设备凭据有效 30 天，当前不自动续期。配对任务需要电脑保持运行和唤醒，桌面启动后恢复远程入口仍需用户主动开启对应选项。
+
+快速连接换址时，支持换址通知的原生 App 会核验旧连接收到的新地址。Android 值守收到通知后需打开 App 完成核验。旧连接已断、通知过期或核验失败且无法重连时，重新扫码并在电脑上批准。远程凭据失效或被撤销后须重新配对，浏览器换域名也需重新配对。见[换址处理](../../mobile/src/state/AppContext.tsx)。
 
 移除电脑只取决于手机本身：先请电脑撤销已登记的通知和 Live Activity（只试一次，最多等 3 秒），再清理手机上的连接和凭据。电脑休眠、换了地址、拒绝凭据或没有回应，都不会拦住移除；没送达的登记留在电脑上，最长 30 天后失效；远程连接的手机在桌面撤销授权时也会一并清掉。电脑会话不会被删除。
 
@@ -134,7 +165,9 @@ bunx expo prebuild --platform android --no-install
 
 ### 通知配置
 
-详见 [PUSH_NOTIFICATIONS.md](#mobile-push)。前台本地提醒、系统通知授权和后台远程推送是不同路径。没有 APNs / FCM 配置时，设置页会明确提示，不能据此声称后台远程投递成功。
+共享工作区从「设置 → 全部设置 → 系统通知」进入[原生设置](../../mobile/src/app/settings.tsx)，旧版展开「设置 → 通知」。先核对系统授权、提醒类别和勿扰，再核对当前电脑的登记与送达状态。「此手机」测试本地提醒。配对测试若因缺少推送凭据或旧电脑缺少接口退回本地，仅记录手机横幅结果。各通道条件见[系统推送与实时活动](#mobile-push)。
+
+App 已在运行时，点按完成或失败通知的正文，[通知桥](../../mobile/src/state/NotificationBridge.tsx)与 [Android 值守链接](../../mobile/src/app/+native-intent.tsx)会在同设备工作区已就绪且无待恢复的原生操作时打开对应聊天。冷启动、旧链接、其他设备、显式按钮和审批由原生路由处理。会话页重新核对设备、会话、请求及实例，过期或已处理的动作失效。
 
 - iOS：构建包含通知与 ActivityKit entitlement，桌面端显式配置 APNs 密钥、Team ID、Key ID、topic 及环境。私钥不进入手机或仓库。
 - Android：构建前设置 `CC_HAHA_GOOGLE_SERVICES_FILE=/绝对路径/google-services.json`，文件必须含 `com.echoflow.agentmates.mobile` 的 Firebase 客户端；重新 prebuild / 构建。桌面另需 FCM 服务账户。这两个 JSON 用途不同，不能互相代替。参见 [Expo 官方配置说明](https://docs.expo.dev/push-notifications/fcm-credentials/)。
@@ -188,7 +221,7 @@ bun scripts/design-fixture.ts --port=3467 --second-port=3468
 
 #### 旧安装与新包的迁移边界
 
-旧 Android WebView 壳已使用 `codemobile`，当前 Expo 应用沿用这一 scheme；旧 Expo 应用则使用 `cchaha`，Android package 为 `app.cchaha.mobile`，iOS Bundle ID 为 `com.yunce.cchaha.mobile`。当前两个平台均为 `com.echoflow.agentmates.mobile`，只注册 `codemobile`，不注册旧 `cchaha` scheme，也不接管旧 App 的链接。
+旧 Android WebView 壳已使用 `codemobile`，正式配对应用沿用这一 scheme。旧 Expo 应用使用 `cchaha`，Android package 为 `app.cchaha.mobile`，iOS Bundle ID 为 `com.yunce.cchaha.mobile`。当前两个平台的正式包均为 `com.echoflow.agentmates.mobile`，只注册 `codemobile`。Android 独立开发包使用 `com.echoflow.agentmates.mobile.standalone` 和 `agentmates-standalone`，与正式包各自保存数据。
 
 scheme 相同不代表安装身份或沙箱相同。新身份的包不能视为旧包的原地升级，不自动继承旧沙箱的连接凭据、通知 token 或 Live Activity 登记。用户需在新 App 重新连接 / 扫码配对，并重新授权通知、登记推送和 Live Activity；不承诺跨 App、跨沙箱自动迁移凭据。发布验收须分别记录 Android 会话通知正文 / 允许 / 拒绝点击，以及 iOS 本地卡片、远端更新后的按钮和整体点击；远端 content-state 的 URL 正确并不证明原生卡片创建时的整体链接已被更新；离线契约测试或 H5 导出不能替代原生点击验收。
 
