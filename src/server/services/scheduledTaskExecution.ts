@@ -1,7 +1,7 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
-import { lock, withLease, type LockLease } from '../../utils/lockfile.js'
+import { lock, lockDirectoryGuard, withLease, type LockLease } from '../../utils/lockfile.js'
 import { ApiError } from '../middleware/errorHandler.js'
 import type { CronTask } from './cronService.js'
 import type { TaskReviewRange } from '../../shared/taskSchedule.js'
@@ -23,11 +23,16 @@ export async function withScheduledTaskExecution<T>(
   onLost?: (error: Error) => void,
 ): Promise<T> {
   await mkdir(directory, { recursive: true })
-  function acquire(kind: 'task' | 'session', id: string) {
+  function hold(kind: 'task' | 'session', id: string, operation: (lease: LockLease) => Promise<T>) {
     const path = join(directory, kind + '-' + createHash('sha256').update(id).digest('hex'))
-    return async (compromised: (error: Error) => void) => {
+    const lockfilePath = path + '.lock'
+    const guard = lockDirectoryGuard(lockfilePath)
+    return withLease(async compromised => {
       try {
-        return await lock(path, {
+        // Contenders share the directory, but each renewal and release must
+        // belong to the directory instance acquired by that specific attempt.
+        return await lock(path + '.' + randomUUID(), {
+          lockfilePath, fs: guard.fs,
           realpath: false, retries: 0, stale: 60_000, update: 10_000,
           onCompromised(error) {
             compromised(error)
@@ -38,12 +43,12 @@ export async function withScheduledTaskExecution<T>(
         if ((error as NodeJS.ErrnoException).code === 'ELOCKED') throw new ScheduledTaskBusyError(kind)
         throw error
       }
-    }
+    }, operation, guard.inspect)
   }
 
-  return withLease(acquire('task', task.id), lease => {
+  return hold('task', task.id, lease => {
     if (task.execution?.kind === 'session') {
-      return withLease(acquire('session', task.execution.targetSessionId), run)
+      return hold('session', task.execution.targetSessionId, run)
     }
     return run(lease)
   })
