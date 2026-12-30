@@ -163,6 +163,41 @@ export function persistedMessageId(item: ChatItem): string | null {
     ? item.sourceMessageId
     : null
 }
+
+/** A reply makes the question eligible. The selected record remains the cutoff. */
+export function forkTargetMessageId(
+  item: ChatItem,
+  items: readonly ChatItem[],
+  completedReplies?: WeakSet<ChatItem>
+): string | null {
+  function confirmed(row: ChatItem) {
+    return !row.pending && !row.parentToolUseId && !row.teammateFrom && !row.isError &&
+      !row.awaitingReplay && (!row.delivery || row.delivery === 'confirmed')
+  }
+  const target = persistedMessageId(item)
+  if (!target?.trim() || !confirmed(item)) return null
+  const index = items.indexOf(item)
+  if (index < 0) return null
+
+  function answered(row: ChatItem) {
+    if (row.type !== 'assistant' || !confirmed(row) || (!row.text.trim() && !row.attachments?.length)) return false
+    // Stopping a stream also clears pending. Only message_complete confirms live text.
+    return row.id.startsWith('live:') ? completedReplies?.has(row) : !!persistedMessageId(row)?.trim()
+  }
+
+  // A page of older history may start in the middle of a turn.
+  if (item.type === 'assistant') return answered(item) ? target : null
+  if (item.type !== 'user') return null
+  for (let i = index + 1; i < items.length; i++) {
+    const row = items[i]
+    if (row.parentToolUseId) continue
+    if (row.type === 'user' && row.sourceMessageId !== target) break
+    if (row.type === 'error' || (row.type === 'system' && row.text === '已停止')) break
+    if (answered(row)) return target
+  }
+  return null
+}
+
 export function withSkill(text: string, skill: SkillCommand): string {
   if (!skill.name.trim() || /[\r\n\s]/.test(skill.name))
     throw new Error('返回的技能名称无效。')

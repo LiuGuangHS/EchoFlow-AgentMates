@@ -2058,6 +2058,193 @@ test('the runtime card sends only one-shot decisions, unlocks on rejection, and 
   `, 'android')
 })
 
+const forkFixture = `
+  const requests = [], visits = []
+  require('expo-router').router.push = location => visits.push(location)
+  client = {
+    host,
+    async get() { return { id: route.id, title: 'Fixture' } },
+    post(path, body, options) {
+      return new Promise((resolve, reject) => requests.push({ path, body, signal: options?.signal, resolve, reject }))
+    },
+  }
+  const [question, reply] = chat.normalizeHistory([
+    { id: 'question', type: 'user', content: 'hello', timestamp: '' },
+    { id: 'reply', type: 'assistant', content: 'answer', timestamp: '' },
+  ])
+  const receipt = { sourceSessionId: route.id, targetMessageId: 'question', sessionId: 'child' }
+  const menu = () => view('MessageMenu')
+  function show(item) {
+    const list = view('FlatList')
+    const row = list.data.find(row => row.item === item)
+    list.renderItem({ item: row }).props.onLongPress(item, {})
+    return menu()
+  }
+  function history(next) {
+    items = next
+    channel.options.onState(channel.state = { ...channel.state, items })
+  }
+  const action = () => menu().actions.find(item => item.key === 'fork')
+  await enterChat()
+  const releases = focuses.map(start => start())
+  history([question, reply])
+`
+
+test('native fork requires an answer to this question and checks the running transport again on press', () => {
+  runChat(forkFixture + `
+    history([question])
+    show(question).onAction('fork')
+    assert.equal(requests.length, 0)
+    assert.equal(action().disabled, true)
+    history([question, reply])
+    const press = show(question).onAction
+    assert.equal(action().disabled, false)
+    running = true
+    channel.receive({ type: 'status', state: 'thinking' })
+    press('fork')
+    assert.equal(action().disabled, true)
+    assert.equal(requests.length, 0)
+    running = false
+    channel.receive({ type: 'status', state: 'idle' })
+    history([question, reply])
+    const beforeChange = show(question).onAction
+    history([question])
+    beforeChange('fork')
+    assert.equal(requests.length, 0)
+    assert.deepEqual(sends, [])
+  `)
+})
+
+test('native fork posts the selected cutoff only once and accepts a standalone historical assistant', () => {
+  runChat(forkFixture + `
+    const press = show(question).onAction
+    press('fork')
+    press('fork')
+    assert.equal(requests.length, 1)
+    assert.equal(action().busy, true)
+    assert.equal(requests[0].path, '/api/sessions/computer-lifecycle/branch')
+    assert.deepEqual(requests[0].body, { targetMessageId: question.sourceMessageId })
+    requests[0].resolve(receipt)
+    await Bun.sleep(0)
+    press('fork')
+    assert.equal(requests.length, 1)
+    assert.deepEqual(visits, [{ pathname: '/chat/[id]', params: { id: 'child', host: host.id } }])
+    history([reply])
+    show(reply).onAction('fork')
+    assert.deepEqual(requests[1].body, { targetMessageId: reply.sourceMessageId })
+    requests[1].resolve({ sessionId: 'legacy-child' })
+    await Bun.sleep(0)
+    assert.equal(visits[1].params.id, 'legacy-child')
+    assert.deepEqual(sends, [])
+  `)
+})
+
+test('native fork accepts a completed reply without its own UUID but idle alone cannot confirm partial output', () => {
+  runChat(forkFixture + `
+    for (const complete of [false, true]) {
+      history([question])
+      channel.receive({ type: 'content_start', blockType: 'text' })
+      channel.receive({ type: 'content_delta', text: 'reply without a UUID' })
+      if (complete) channel.receive({ type: 'message_complete', usage: { input_tokens: 1, output_tokens: 1 } })
+      else channel.receive({ type: 'status', state: 'idle' })
+      items = channel.state.items
+      show(items[1])
+      assert.equal(action().disabled, true)
+      show(question).onAction('fork')
+      assert.equal(requests.length, complete ? 1 : 0)
+    }
+    assert.deepEqual(requests[0].body, { targetMessageId: 'question' })
+    requests[0].resolve(receipt)
+    await Bun.sleep(0)
+    assert.equal(visits.length, 1)
+  `)
+})
+
+test('native fork rechecks execution, pending decisions and the current menu before any write', () => {
+  runChat(forkFixture + `
+    const initial = channel.state
+    for (const patch of [{ turnActive: true }, { activeTextId: 'streaming' }, { activeToolId: 'running' },
+      { permissions: [{}] }, { computerUsePermissions: [{}] },
+      { backgroundTaskIds: ['running'] }, { configPending: true }, { antigravity: { state: 'active' } }]) {
+      const press = show(question).onAction
+      channel.state = { ...initial, ...patch }
+      press('fork')
+      assert.equal(requests.length, 0)
+      channel.state = initial
+    }
+    const closed = show(question)
+    closed.onClose()
+    closed.onAction('fork')
+    const old = show(reply).onAction
+    app.registry.selectedId = 'other'
+    await flushEffects()
+    old('fork')
+    assert.equal(requests.length, 0)
+    assert.deepEqual(sends, [])
+  `)
+})
+
+test.each(['selection', 'client', 'reconnect', 'blur'])('native fork retires old buttons and late results after %s changes', change => {
+  runChat(forkFixture + `
+    const old = show(question).onAction
+    old('fork')
+    const change = ${JSON.stringify(change)}
+    if (change === 'selection') {
+      app.registry.selectedId = 'other'
+      await flushEffects()
+      app.registry.selectedId = host.id
+    } else if (change === 'client') {
+      client = { ...client }
+    } else if (change === 'reconnect') {
+      channel.options.onConnection('reconnecting')
+      channel.options.onConnection('ready')
+    } else {
+      releases.forEach(release => release?.())
+      focuses.forEach(start => start())
+    }
+    await enterChat()
+    history([question, reply])
+    assert.equal(requests[0].signal.aborted, true)
+    old('fork')
+    assert.equal(requests.length, 1)
+    assert.equal(menu().item, null)
+    const fresh = show(reply).onAction
+    fresh('fork')
+    assert.equal(requests.length, 2)
+    if (change === 'client') requests[0].reject(new Error('old connection error'))
+    else requests[0].resolve(receipt)
+    await Bun.sleep(0)
+    assert.deepEqual(visits, [])
+    assert.equal(find(composer().above, 'InlineError'), undefined)
+    assert.equal(menu().item, reply)
+    assert.equal(action().busy, true)
+    requests[1].resolve({ ...receipt, targetMessageId: 'reply', sessionId: 'current-child' })
+    await Bun.sleep(0)
+    assert.deepEqual(visits.map(visit => visit.params.id), ['current-child'])
+    assert.equal(requests.length, 2)
+    assert.deepEqual(sends, [])
+  `)
+})
+
+test('native fork never replays an uncertain request or opens a mismatched child', () => {
+  runChat(forkFixture + `
+    const results = [null, { ...receipt, sourceSessionId: 'other' }, { ...receipt, targetMessageId: 'other' },
+      { ...receipt, sessionId: route.id }, { ...receipt, sessionId: '' }]
+    for (const [index, result] of results.entries()) {
+      const press = show(question).onAction
+      press('fork')
+      if (result) requests[index].resolve(result)
+      else requests[index].reject(new ApiError('timeout', 0, 'TIMEOUT'))
+      await Bun.sleep(0)
+      press('fork')
+      assert.equal(requests.length, index + 1)
+      assert.match(find(composer().above, 'InlineError').props.text, result ? /分叉回执/ : /timeout/)
+      assert.deepEqual(visits, [])
+    }
+    assert.deepEqual(sends, [])
+  `)
+})
+
 function editFixture(teamRequest = false, teamsEnabled = true, previewToken?: string) {
   return `
   host.auth = 'remote'

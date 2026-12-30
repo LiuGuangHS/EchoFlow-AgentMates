@@ -1,8 +1,8 @@
 import { stripAgentTeamRequest } from '../../../../src/shared/agentTeamRequest'
-import { runtimeCatalog, serializeComposer, sessionTargets } from '../../core/composerReferences'
+import { runtimeCatalog, serializeComposer, sessionTargets, validSessionTarget } from '../../core/composerReferences'
 import { runtimeAllows, runtimeInputError, runtimeTarget } from '../../core/chatRuntime'
 import { KeyboardViewport } from '../../ui/KeyboardViewport'
-import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { AppState, FlatList, Platform, Pressable, View, type NativeScrollEvent } from 'react-native'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { router, useFocusEffect, useLocalSearchParams } from 'expo-router'
@@ -21,6 +21,7 @@ import { setSessionArchived } from '../../core/sessionArchive'
 import { ApiError, type ApiClient } from '../../core/client'
 import {
   buildComposerMessage,
+  forkTargetMessageId,
   persistedMessageId,
   validateMessageSize,
   visibleMessageText,
@@ -284,6 +285,18 @@ function ChatSession({
   const [working, setWorking] = useState(false)
   const [selected, setSelected] = useState<{ item: ChatItem; layout: BubbleLayout } | null>(null)
   const [menuBusy, setMenuBusy] = useState<'edit' | 'fork' | null>(null)
+  const [completedReplies] = useState(() => new WeakSet<ChatItem>())
+  const activeMenu = useRef<{ selection: NonNullable<typeof selected>; fork?: AbortController } | undefined>(undefined)
+  const dismissMessageMenu = useCallback(() => {
+    const menu = activeMenu.current
+    if (!menu) return
+    activeMenu.current = undefined
+    if (menu.fork) {
+      menu.fork.abort()
+      setMenuBusy(null)
+    }
+    setSelected(null)
+  }, [])
   const [selectText, setSelectText] = useState('')
   const [editText, setEditText] = useState('')
   const [rewindPreview, setRewindPreview] = useState<EditPreview | null>(null)
@@ -487,6 +500,7 @@ function ChatSession({
     const link = credential ? hostLinkFor(client.host, credential) : undefined
     let pendingRequest: string | undefined
     let wasRunning = false
+    let previousState: ChatState | undefined
     const channel = new SessionTransport({
       client,
       credential,
@@ -503,6 +517,17 @@ function ChatSession({
           : (link?.socketFactory ?? nativeSocketFactory)(options),
       onState: (value) => {
         if (alive) {
+          // Only message_complete advances usageRevision, even on hosts without usage or reply UUIDs.
+          if (previousState && value.usageRevision !== previousState.usageRevision) {
+            for (let i = value.items.length - 1; i >= 0; i--) {
+              const row = value.items[i]
+              if (row.type === 'user' && !row.parentToolUseId) break
+              const prior = previousState.items[i]
+              if (row.type === 'assistant' && prior?.id === row.id && prior.pending && !row.pending)
+                completedReplies.add(row)
+            }
+          }
+          previousState = value
           if (local) {
             // 后台计时器可能暂停。通知跟随服务端活动列表的队首，即使卡片已切到下一条。
             const request = value.permissions[0] && approvalKey(value.permissions[0])
@@ -623,11 +648,13 @@ function ChatSession({
       channel.dispose()
       if (transport.current === channel) transport.current = null
     }
-  }, [client, credential, hostId, id, local, refreshDashboard, revision, approvalDrafts])
+  }, [client, credential, hostId, id, local, refreshDashboard, revision, approvalDrafts, completedReplies])
 
   const ready = connection === 'ready'
   const workbenchClient = ready && workbench?.client === client ? client : null
   const workbenchEpoch = workbench?.epoch ?? 0
+  // An explicit host route may stay mounted while the selected computer changes.
+  useLayoutEffect(() => dismissMessageMenu, [dismissMessageMenu, client, registry.selectedId, hostId, id, ready, workbenchEpoch])
   const browserAvailable = !!workbenchClient && state.browserTabs !== undefined && (!local || state.browserTabs.length > 0)
   const agy = state.antigravity
   const target = runtimeTarget(state)
@@ -744,13 +771,14 @@ function ChatSession({
       return () => {
         // push 工作区等页面时聊天仍挂载；失焦即停止自动续发并退回输入框。
         focused.current = false
+        dismissMessageMenu()
         if (mounted.current) {
           notification.current = undefined
           cancelFirstTask(handoff.current)
         }
         restoreQueue(leaving.current)
       }
-    }, [restoreQueue])
+    }, [dismissMessageMenu, restoreQueue])
   )
   function sendQueuedNow(itemId: string) {
     const item = leaving.current.queue.find((value) => value.id === itemId)
@@ -1240,7 +1268,7 @@ function ChatSession({
     if (next === 'stop') setConfirmedStopKey(stopKey)
     if (next === 'browser') setBrowserSelection(undefined)
     const covered = panel !== null || selected !== null
-    setSelected(null)
+    dismissMessageMenu()
     if (Platform.OS === 'ios' && covered) {
       setPanel(null)
       setTimeout(() => {
@@ -1375,26 +1403,46 @@ function ChatSession({
       if (mounted.current) setWorking(false)
     }
   }
+  function forkOption(item: ChatItem, current: ChatState): { detail: string; targetMessageId?: string } {
+    if (lean) return { detail: '轻量档位不支持分叉' }
+    if (current.antigravity) return { detail: '请在电脑端分叉此会话' }
+    if (workbenchClient?.host.id !== hostId || session?.id !== id || current.sessionId !== id)
+      return { detail: '等会话同步后可用' }
+    if (chatBusy(current) || current.status !== 'idle' || current.activeTextId || current.activeThinkingId ||
+        current.activeToolId || current.configPending || current.backgroundTaskIds.length || teamWorking)
+      return { detail: '请等待当前操作完成后再分叉' }
+    if (!persistedMessageId(item)) return { detail: '等这条消息保存后可用' }
+    const targetMessageId = forkTargetMessageId(item, current.items, completedReplies)
+    return targetMessageId
+      ? { targetMessageId, detail: '保留到这条，另开一段新会话' }
+      : { detail: '等这条消息收到完整回复后可用' }
+  }
   async function fork(item: ChatItem) {
-    const targetMessageId = persistedMessageId(item)
-    if (!client || !targetMessageId || working || menuBusy) return
+    const menu = activeMenu.current
+    const channel = transport.current
+    if (!client || !channel || !menu || menu.fork || working || menuBusy) return
+    const current = () => activeMenu.current === menu && mounted.current && focused.current &&
+      !draftOwner.aborted && !deleted.current && transport.current === channel && channel.state.sessionId === id &&
+      connectionRef.current === 'ready' && connectionEpoch.current === workbenchEpoch
+    const { targetMessageId } = forkOption(item, channel.state)
+    if (!current() || !targetMessageId) return
+    // Claim this menu before React can render the busy state or receive a second tap.
+    menu.fork = new AbortController()
     setMenuBusy('fork')
     try {
-      const result = await client.post<{ sessionId: string }>(
-        `/api/sessions/${encodeURIComponent(id)}/branch`,
-        { targetMessageId }
+      const result = await client.post<{ sessionId: string; sourceSessionId?: string; targetMessageId?: string }>(
+        `${sessionPath(id)}/branch`, { targetMessageId }, { signal: menu.fork.signal }
       )
-      if (mounted.current) {
-        setSelected(null)
-        router.push({ pathname: '/chat/[id]', params: { id: result.sessionId, host: hostId } })
-      }
+      if (!current()) return
+      if (!validSessionTarget(result?.sessionId) || result.sessionId === id ||
+          (result.sourceSessionId !== undefined && result.sourceSessionId !== id) ||
+          (result.targetMessageId !== undefined && result.targetMessageId !== targetMessageId))
+        throw new Error('分叉回执与所选消息不匹配，请核对会话列表。')
+      router.push({ pathname: '/chat/[id]', params: { id: result.sessionId, host: hostId } })
     } catch (e) {
-      if (mounted.current) {
-        setSelected(null)
-        setError(errorText(e))
-      }
+      if (current()) setError(errorText(e))
     } finally {
-      if (mounted.current) setMenuBusy(null)
+      if (activeMenu.current === menu) dismissMessageMenu()
     }
   }
   async function previewEdit(item: ChatItem) {
@@ -1428,7 +1476,7 @@ function ChatSession({
       }
     } catch (e) {
       if (mounted.current) {
-        setSelected(null)
+        dismissMessageMenu()
         setError(errorText(e))
       }
     } finally {
@@ -1589,7 +1637,12 @@ function ChatSession({
     (key: string) => setUi((value) => ({ ...value, revealed: toggle(value.revealed, key) })),
     []
   )
-  const longPress = useCallback((item: ChatItem, layout: BubbleLayout) => setSelected({ item, layout }), [])
+  const longPress = useCallback((item: ChatItem, layout: BubbleLayout) => {
+    if (activeMenu.current?.fork) return
+    const selection = { item, layout }
+    activeMenu.current = { selection }
+    setSelected(selection)
+  }, [])
   const messageTabs = useMemo(() => {
     const byMessage = new Map<string, NonNullable<ChatState['browserTabs']>>()
     for (const tab of state.browserTabs ?? []) {
@@ -1898,33 +1951,30 @@ function ChatSession({
         disabled: busy || working || !persisted || item.editableText === undefined || menuBusy === 'fork',
         busy: menuBusy === 'edit',
       })
+    const option = forkOption(item, state)
     actions.push({
       key: 'fork',
       group: item.type !== 'user',
       label: '从这里分叉',
       icon: 'git-fork',
-      detail: lean
-        ? '轻量档位不支持分叉'
-        : !persisted
-          ? '等这条消息保存后可用'
-          : '保留到这条，另开一段新会话',
-      disabled: lean || !persisted || working || menuBusy === 'edit',
+      detail: option.detail,
+      disabled: !option.targetMessageId || working || menuBusy === 'edit',
       busy: menuBusy === 'fork',
     })
     return actions
   }
   function runMessageAction(key: MessageAction['key']) {
     const item = selected?.item
-    if (!item) return
+    if (!item || activeMenu.current?.selection !== selected) return
     const text = visibleMessageText(item.text)
     if (key === 'copy') {
-      setSelected(null)
+      dismissMessageMenu()
       copy(text)
     } else if (key === 'select') {
       setSelectText(text)
       openPanel('select')
     } else if (key === 'edit') void previewEdit(item)
-    else void fork(item)
+    else if (key === 'fork') void fork(item)
   }
 
   const modeUnavailable = busy
@@ -2309,7 +2359,7 @@ function ChatSession({
         actions={selected ? messageActions(selected.item) : []}
         onAction={runMessageAction}
         onClose={() => {
-          if (!menuBusy) setSelected(null)
+          if (!menuBusy && activeMenu.current?.selection === selected) dismissMessageMenu()
         }}
       />
       <RenameSheet

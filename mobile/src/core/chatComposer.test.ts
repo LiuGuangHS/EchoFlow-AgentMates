@@ -4,6 +4,7 @@ import {
   attachmentFromBase64,
   buildComposerMessage,
   draftSkill,
+  forkTargetMessageId,
   formatBytes,
   materialsFootnote,
   persistedMessageId,
@@ -14,6 +15,46 @@ import {
 } from './chatComposer'
 import { createChatState, normalizeHistory } from './chat'
 import { notificationPermissionResponse, runtimeMatches } from './chatActions'
+import type { ChatItem } from './types'
+
+describe('native fork targets', () => {
+  const [first, second, next, answer] = normalizeHistory([
+    { id: 'one', type: 'user', content: ['hello', 'again'], timestamp: '' },
+    { id: 'two', type: 'user', content: 'hello', timestamp: '' },
+    { id: 'three', type: 'assistant', content: 'answer', timestamp: '' },
+  ])
+
+  test('keeps the selected transcript id across text blocks without borrowing a later turn', () => {
+    const items = [first, second, next, answer]
+    expect(forkTargetMessageId(first, items)).toBeNull()
+    expect(forkTargetMessageId(second, items)).toBeNull()
+    expect(forkTargetMessageId(next, items)).toBe('two')
+    expect(forkTargetMessageId(first, [first, second, answer])).toBe('one')
+    expect(forkTargetMessageId(answer, [answer])).toBe('three')
+    expect(forkTargetMessageId(answer, [{ ...answer, text: 'replaced' }])).toBeNull()
+    expect(forkTargetMessageId(next, [next, { ...answer, text: '', attachments: [{ type: 'image' }] }])).toBe('two')
+  })
+
+  test('ignores unfinished, empty, child and non-reply rows and unconfirmed user deliveries', () => {
+    const incomplete: ChatItem[] = [
+      { ...answer, pending: true }, { ...answer, parentToolUseId: 'nested' },
+      { ...answer, awaitingReplay: true }, { ...answer, delivery: 'uncertain' },
+      { ...answer, text: '  ' }, { ...answer, sourceMessageId: undefined },
+      { ...answer, type: 'tool' }, { ...answer, type: 'thinking' },
+      { ...answer, type: 'error' }, { ...answer, type: 'system', text: '已停止' },
+    ]
+    for (const other of incomplete) {
+      expect(forkTargetMessageId(next, [next, other])).toBeNull()
+      expect(forkTargetMessageId(other, [other])).toBeNull()
+    }
+    for (const patch of [{ pending: true }, { awaitingReplay: true }, { parentToolUseId: 'nested' },
+      { delivery: 'uncertain' as const }, { sourceMessageId: ' ' }]) {
+      const user = { ...next, ...patch }
+      expect(forkTargetMessageId(user, [user, answer])).toBeNull()
+    }
+    expect(forkTargetMessageId(next, [next, ...incomplete, answer])).toBeNull()
+  })
+})
 
 describe('real mobile composition', () => {
   test('reloads desktop upload references as materials without exposing transport paths or offering lossy edits', () => {
