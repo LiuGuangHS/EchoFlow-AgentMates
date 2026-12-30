@@ -122,6 +122,11 @@ const sharedRuntimeInputs = [
   'scripts/whatsapp-runtime.ts',
 ]
 
+// Bun applies these during installation, outside the source import graph.
+function isSharedDependencyPatch(file: string) {
+  return file.endsWith('.patch') && (file.startsWith('patches/') || file.startsWith('adapters/patches/'))
+}
+
 // Bun.build takes the launcher by path. The graph reaches it from source
 // changes, but it cannot infer this edge from the build script's arguments.
 const mobileLauncher = 'scripts/mobile-runtime.ts'
@@ -143,6 +148,10 @@ const mobileRuntimeInputs = new Set([
   mobileSmoke,
   'scripts/quality-gate/mock-llm/mobileScenario.ts',
 ])
+
+function isMobileRuntimeInput(file: string) {
+  return mobileRuntimeInputs.has(file) || isSharedDependencyPatch(file)
+}
 
 const dedicatedLogin = 'desktop/src/components/settings/EchoFlowAPIOfficialLogin'
 
@@ -672,7 +681,8 @@ export function evaluateChangePolicy(
       file !== 'desktop/sidecars/installerStorageRecovery.test.ts') ||
     /^desktop\/[^/]+\.test\.[cm]?[jt]sx?$/.test(file) || desktopWebExactPaths.has(file)
   ))
-  const touchesSharedRuntime = sharedRuntimeInputs.some(file => changedSet.has(file))
+  const touchesDependencyPatch = files.some(isSharedDependencyPatch)
+  const touchesSharedRuntime = touchesDependencyPatch || sharedRuntimeInputs.some(file => changedSet.has(file))
   const touchesDesktopNative = touchesSharedRuntime || selectionFiles.some((file) => (
     // The directory package reads the worker and its lockfile by path in directory-harness.mjs.
     nativeWorkerExactPaths.has(file) ||
@@ -739,7 +749,7 @@ export function evaluateChangePolicy(
     checks: {
       desktop: touchesDesktopWeb,
       // The smoke shares its mock server and sandbox with unrelated suites.
-      mobile: files.some(file => mobileRuntimeInputs.has(file)) || selectionFiles.some((file) => (
+      mobile: files.some(isMobileRuntimeInput) || selectionFiles.some((file) => (
         (file.startsWith('mobile/') && !isAgentInstructionPath(file)) ||
         file === '.easignore' ||
         file === mobileLauncher ||
@@ -752,7 +762,7 @@ export function evaluateChangePolicy(
         file.startsWith('src/') || rootTestInputs.has(file) || startsWithAny(file, rootSupportPrefixes) ||
         nativeWorkerExactPaths.has(file)
       )),
-      adapters: selectionFiles.some((file) => (
+      adapters: touchesDependencyPatch || selectionFiles.some((file) => (
         (file.startsWith('adapters/') && !isAgentInstructionPath(file)) ||
         file === 'scripts/whatsapp-runtime.ts' ||
         file === 'package.json' || file === 'bun.lock' ||
@@ -908,7 +918,7 @@ export function buildChangePlan(files: string[], labels: string[], options: {
   // Follow production code to either side of the phone connection. Shared
   // mock fixtures imported by unrelated tests do not select a mobile build.
   const mobileRuntimeSmoke = dependency.degraded ||
-    result.files.some(file => mobileRuntimeInputs.has(file)) ||
+    result.files.some(isMobileRuntimeInput) ||
     dependency.dependents.includes(mobileLauncher) ||
     (result.files.some(file => file.startsWith('mobile/')) && dependency.dependents.includes(mobileSmoke))
   return { result, dependency, selectedBy, skillTests, mobileRuntimeSmoke, swift: requiresSwift(result, dependency.dependents) }

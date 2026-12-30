@@ -407,6 +407,28 @@ describe('evaluateChangePolicy', () => {
     },
   )
 
+  test.each([
+    { file: 'patches/react-reconciler-types-0.33.1.patch', server: true, persistence: false },
+    { file: 'adapters/patches/baileys-types-7.3.1.patch', server: false, persistence: true },
+    { file: 'adapters/patches/baileys-core-types-0.6.1.patch', server: false, persistence: true },
+  ])('routes a single dependency patch to both runtime builds: %j', ({ file, server, persistence }) => {
+    const plan = buildChangePlan([file], [], { dependencyGraph: false })
+    expect(plan.result.checks).toMatchObject({
+      policy: true, adapters: true, desktopNative: true, desktop: false, mobile: true, server, persistence,
+    })
+    expect(plan.mobileRuntimeSmoke).toBe(true)
+  })
+
+  test.each([
+    { file: 'patches/README.md', adapters: false, mobile: false },
+    { file: 'adapters/patches/README.md', adapters: true, mobile: false },
+    { file: 'mobile/patches/expo-router@58.0.25.patch', adapters: false, mobile: true },
+  ])('keeps unrelated patch inputs out of shared runtime builds: %j', ({ file, adapters, mobile }) => {
+    const plan = buildChangePlan([file], [], { dependencyGraph: false })
+    expect(plan.result.checks).toMatchObject({ adapters, mobile, desktopNative: false })
+    expect(plan.mobileRuntimeSmoke).toBe(false)
+  })
+
   test('requires a regression for every changed adapter, including common', () => {
     const files = [
       'adapters/common/chat-runtime.ts',
@@ -915,6 +937,8 @@ describe('independent harness check selection', () => {
     { file: 'harness/package-lock.json', selected: 'true', mobileSmoke: false },
     { file: 'docs/guide/install.md', selected: 'false', mobileSmoke: false },
     { file: 'scripts/build-mobile-runtime.ts', selected: 'false', mobileSmoke: true },
+    { file: 'patches/gaxios-types-7.1.4.patch', selected: 'false', mobileSmoke: true },
+    { file: 'adapters/patches/baileys-core-types-0.6.1.patch', selected: 'false', mobileSmoke: true },
   ])('publishes the explicit harness selection to workflow outputs and the mobile runtime step: %j', scenario => {
     const root = mkdtempSync(join(tmpdir(), 'harness-policy-output-'))
     try {

@@ -266,6 +266,45 @@ describe('findDeadImports', () => {
     expect(findDeadImports(source)).toEqual([])
   })
 
+  it('ignores a name used only in a negated path regex and reports its import line', () => {
+    const source = [
+      "import { path, divisor } from './x.js'",
+      "import { adapters } from './y.js'",
+      'export function local() {',
+      '  return /* scope */ !/^(?:adapters|desktop)\\//.test(path)',
+      '}',
+      'export function ratio(value?: number) {',
+      '  return value! / divisor',
+      '}',
+    ].join('\n')
+
+    expect(blankingIsSound(source)).toBe(true)
+    expect(findDeadImports(source)).toEqual([{ binding: 'adapters', line: 2 }])
+  })
+
+  it.each([
+    'values.return! / divisor + values.in / scale',
+    'values?. /* member */ in /* ratio */ / scale + values.return / divisor',
+  ])('keeps divisors after keyword-named properties in %s', expression => {
+    const source = [
+      "import { divisor, scale } from './x.js'",
+      `export const ratio = ${expression}`,
+    ].join('\n')
+
+    expect(findDeadImports(source)).toEqual([])
+    expect(blankingIsSound(source)).toBe(true)
+  })
+
+  it('does not treat a spread before a keyword as member access', () => {
+    const source = [
+      "import { pattern, probe } from './x.js'",
+      'export const letters = [...typeof /pattern/.test(probe)]',
+    ].join('\n')
+
+    expect(bindingsOf(source)).toEqual(['pattern'])
+    expect(blankingIsSound(source)).toBe(true)
+  })
+
   it('does not mistake division for a regular expression', () => {
     // `(a) / 2 ... /` would swallow the code between two divisions.
     const source = [

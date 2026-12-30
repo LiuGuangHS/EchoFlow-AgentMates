@@ -67,6 +67,14 @@ const REGEX_MAY_FOLLOW_KEYWORD = new Set(
   ['return', 'typeof', 'instanceof', 'in', 'of', 'new', 'delete', 'void', 'throw', 'case', 'do', 'else', 'yield', 'await'],
 )
 
+function keywordAllowsRegex(word: string, blanked: readonly string[], wordStart: number): boolean {
+  if (!REGEX_MAY_FOLLOW_KEYWORD.has(word)) return false
+  let cursor = wordStart - 1
+  while (cursor >= 0 && /\s/.test(blanked[cursor]!)) cursor -= 1
+  // A member like `values.in` is an operand. A spread like `...typeof` still introduces an expression.
+  return blanked[cursor] !== '.' || (blanked[cursor - 1] === '.' && blanked[cursor - 2] === '.')
+}
+
 /**
  * Whether the `!` before a slash ends an expression instead of negating one.
  *
@@ -84,12 +92,10 @@ function endsExpressionBeforeSlash(blanked: readonly string[], slashIndex: numbe
   if (cursor < 0) return false
   if (!/[\w$]/.test(blanked[cursor]!)) return /[)\]'"`]/.test(blanked[cursor]!)
 
-  // A keyword like `return` introduces an expression, but `obj.return` is an operand.
   const end = cursor + 1
   while (cursor >= 0 && /[\w$]/.test(blanked[cursor]!)) cursor -= 1
   const word = blanked.slice(cursor + 1, end).join('')
-  while (cursor >= 0 && /\s/.test(blanked[cursor]!)) cursor -= 1
-  return blanked[cursor] === '.' || !REGEX_MAY_FOLLOW_KEYWORD.has(word)
+  return !keywordAllowsRegex(word, blanked, cursor + 1)
 }
 
 /**
@@ -121,6 +127,7 @@ export function blankNonCode(source: string): string {
    * on the next line lex as a division.
    */
   let word = ''
+  let wordStart = 0
   /** Whether the cursor is inside that identifier, so `return false` stays two. */
   let inWord = false
   let index = 0
@@ -176,7 +183,7 @@ export function blankNonCode(source: string): string {
 
     if (char === '/') {
       const startsRegex = word
-        ? REGEX_MAY_FOLLOW_KEYWORD.has(word)
+        ? keywordAllowsRegex(word, out, wordStart)
         : REGEX_MAY_FOLLOW.has(previous) && !endsExpressionBeforeSlash(out, index)
       if (!startsRegex) {
         previous = '/'
@@ -251,6 +258,7 @@ export function blankNonCode(source: string): string {
     // Whitespace leaves both alone, so a line break does not look like a fresh
     // statement to the `/` decision above, and `return\n  /re/` still lexes.
     if (/[\w$]/.test(char)) {
+      if (!inWord) wordStart = index
       word = inWord ? word + char : char
       inWord = true
       previous = char
