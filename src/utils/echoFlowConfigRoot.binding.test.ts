@@ -114,6 +114,32 @@ test('app.json preserves precise extensions and rejects hidden future versions b
   expect(await readFile(marker, 'utf8')).toBe(hidden)
 })
 
+test.each(['new', 'legacy'])('app.json publishes a %s marker once for concurrent startup callers', async kind => {
+  const root = await freshModule()
+  const marker = root.getEchoFlowMarkerPath(directory)
+  const current = root.buildEchoFlowOwnershipMarker()
+  const extra = kind === 'legacy' ? { unknown: { keep: true } } : {}
+  if (kind === 'legacy') {
+    await writeFile(marker, JSON.stringify({ ...current, ...extra, owner: PRODUCT_IDENTITY.storageName }))
+  }
+  const write = spyOn(fs, 'writeFile')
+  try {
+    const results = await Promise.allSettled(Array.from({ length: 8 }, () => root.ensureEchoFlowConfigRoot(directory)))
+    expect(results.filter(result => result.status === 'rejected')).toEqual([])
+    expect(write).toHaveBeenCalledTimes(1)
+    expect(JSON.parse(await readFile(marker, 'utf8'))).toEqual({ ...current, ...extra })
+    expect(await fs.readdir(directory)).toEqual([root.ECHOFLOW_MARKER_FILE])
+  } finally {
+    write.mockRestore()
+  }
+
+  // A later startup must inspect the current file even if a previous one succeeded.
+  await writeFile(marker, JSON.stringify({ ...current, schemaVersion: 999 }))
+  await expect(root.ensureEchoFlowConfigRoot(directory)).rejects.toThrow('future version')
+  await writeFile(marker, JSON.stringify(current))
+  await root.ensureEchoFlowConfigRoot(directory)
+})
+
 test('app.json accepts a BOM on old and current markers and rejects unsupported versions', async () => {
   const root = await freshModule()
   const marker = root.getEchoFlowMarkerPath(directory)

@@ -232,7 +232,19 @@ export function upgradeEchoFlowOwnershipMarker(value: unknown, directory: string
   return { ...value, ...buildEchoFlowOwnershipMarker() }
 }
 
+// Concurrent startup consumers must not both create a marker or replace the
+// inode another consumer is validating. A later startup always checks again.
+const pendingRootChecks = new Map<string, Promise<void>>()
+
 export async function ensureEchoFlowConfigRoot(configDir = getEchoFlowConfigDir()): Promise<void> {
+  const active = pendingRootChecks.get(configDir)
+  if (active) return active
+  const check = ensureOwnershipMarker(configDir).finally(() => pendingRootChecks.delete(configDir))
+  pendingRootChecks.set(configDir, check)
+  return check
+}
+
+async function ensureOwnershipMarker(configDir: string): Promise<void> {
   await fs.mkdir(configDir, { recursive: true })
   const markerPath = getEchoFlowMarkerPath(configDir)
   const file = await fs.lstat(markerPath, { bigint: true }).catch(error => {

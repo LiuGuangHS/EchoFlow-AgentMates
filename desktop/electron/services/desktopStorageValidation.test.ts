@@ -271,7 +271,9 @@ describe('production desktop storage validators', () => {
     expect(await fs.readFile(path.join(shared, 'Partitions/foreign'), 'utf8')).toBe('foreign partition, never opened')
   })
 
-  it.each(['empty', 'dictionary download', 'other host', 'extra network data', 'saved origin', 'saved token', 'saved dictionary', 'extra preference', 'unknown file'])('validates a 0.7.7 browser partition with %s', async variant => {
+  // Each case durably migrates a full LevelDB partition and two SQLite databases.
+  // Keep the sandbox alive through validation and cleanup on slower filesystems.
+  it.each(['empty', 'dictionary download', 'other host', 'extra network data', 'saved origin', 'saved token', 'saved dictionary', 'extra preference', 'unknown file'])('validates a 0.7.7 browser partition with %s', { timeout: 20_000 }, async variant => {
     const home = await fixture()
     const source = path.join(home, 'source')
     const binding = resolveStorageBinding({ env: {}, roots: [path.join(home, 'target')] })
