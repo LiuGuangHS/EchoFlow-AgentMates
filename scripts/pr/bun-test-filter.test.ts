@@ -130,6 +130,7 @@ test.each([
 test.each([
   ['src/utils/managedEnv.test.ts', 'blocks an uncommitted provider route', 2],
   ['src/utils/managedEnv.test.ts', 'rejects damaged UTF-8', 2],
+  ['src/utils/managedEnv.test.ts', 'settings cannot re-enable interrupted turn recovery', 2],
   ['src/utils/settings/__tests__/updateSettingsRawFallback.test.ts', 'CLI settings writeback', 10],
   ['src/utils/settings/__tests__/updateSettingsRawFallback.test.ts', 'never poisons parses', 1],
   ['src/services/storageMigration.test.ts', 'precise storage metadata', 4],

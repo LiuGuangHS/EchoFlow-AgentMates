@@ -10,6 +10,9 @@ let tmpDir: string
 const originalEnv = {
   ECHOFLOW_AGENT_TEAMS_ENABLED: readLegacyProductEnv('AGENT_TEAMS_ENABLED'),
   ECHOFLOW_AGENT_TEAMS_DEFAULT: readLegacyProductEnv('AGENT_TEAMS_DEFAULT'),
+  ECHOFLOW_SESSION_ID: readLegacyProductEnv('SESSION_ID'),
+  CLAUDE_CODE_RESUME_INTERRUPTED_TURN: process.env.CLAUDE_CODE_RESUME_INTERRUPTED_TURN,
+  claude_code_resume_interrupted_turn: process.env.claude_code_resume_interrupted_turn,
   CLAUDE_CODE_ENTRYPOINT: process.env.CLAUDE_CODE_ENTRYPOINT,
   CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR,
   CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST: process.env.CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST,
@@ -99,6 +102,9 @@ describe('managedEnv', () => {
     restoreEnv('ECHOFLOW_LOCAL_ACCESS_TOKEN')
     restoreEnv('ECHOFLOW_AGENT_TEAMS_ENABLED')
     restoreEnv('ECHOFLOW_AGENT_TEAMS_DEFAULT')
+    restoreEnv('ECHOFLOW_SESSION_ID')
+    restoreEnv('CLAUDE_CODE_RESUME_INTERRUPTED_TURN')
+    restoreEnv('claude_code_resume_interrupted_turn')
     restoreEnv('CLAUDE_CODE_ENTRYPOINT')
     restoreEnv('ANTHROPIC_BASE_URL')
     restoreEnv('ANTHROPIC_API_KEY')
@@ -149,6 +155,31 @@ describe('managedEnv', () => {
       await writeJson(path.join(path.dirname(file), 'providers.json.pending'), { version: 2 })
       expect(() => apply()).toThrow(/pending/i)
       expect(process.env.ANTHROPIC_MODEL).toBeUndefined()
+    },
+  )
+
+  test.each([applySafeConfigEnvironmentVariables, applyConfigEnvironmentVariables])(
+    'settings cannot re-enable interrupted turn recovery in a desktop SDK child in %p', async apply => {
+      const file = path.join(tmpDir, 'echoflow-code', 'settings.json')
+      await writeJson(file, { env: { CLAUDE_CODE_RESUME_INTERRUPTED_TURN: '1', claude_code_resume_interrupted_turn: '1' } })
+      process.env.ECHOFLOW_SESSION_ID = 'fixture-session'
+      // The host removes the inherited flag for prewarm, Stop and revocation.
+      delete process.env.CLAUDE_CODE_RESUME_INTERRUPTED_TURN
+      delete process.env.claude_code_resume_interrupted_turn
+      apply()
+      expect(process.env.CLAUDE_CODE_RESUME_INTERRUPTED_TURN).toBeUndefined()
+      expect(process.env.claude_code_resume_interrupted_turn).toBeUndefined()
+      process.env.CLAUDE_CODE_RESUME_INTERRUPTED_TURN = '0'
+      apply()
+      expect(process.env.CLAUDE_CODE_RESUME_INTERRUPTED_TURN).toBe('0')
+      process.env.CLAUDE_CODE_RESUME_INTERRUPTED_TURN = '1'
+      apply()
+      expect(process.env.CLAUDE_CODE_RESUME_INTERRUPTED_TURN).toBe('1')
+
+      deleteEnvWithLegacy(process.env, 'SESSION_ID')
+      delete process.env.CLAUDE_CODE_RESUME_INTERRUPTED_TURN
+      apply()
+      expect(process.env.CLAUDE_CODE_RESUME_INTERRUPTED_TURN).toBe('1')
     },
   )
 

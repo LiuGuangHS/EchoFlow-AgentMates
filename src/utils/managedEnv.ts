@@ -23,7 +23,7 @@ import {
   getSettings_DEPRECATED,
   getSettingsForSource,
 } from './settings/settings.js'
-import { envNamesWithLegacy } from '../shared/brandCompatibility.js'
+import { envNamesWithLegacy, readLegacyProductEnv } from '../shared/brandCompatibility.js'
 
 /**
  * `claude ssh` remote: ANTHROPIC_UNIX_SOCKET routes auth through a -R forwarded
@@ -100,10 +100,14 @@ function withoutHostOwnedEnvVars(
 ): Record<string, string> {
   if (!env) return {}
   const hostManagedProvider = isEnvTruthy(process.env.CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST)
+  // The desktop removes this flag before prewarming and after Stop, including
+  // SDK sessions whose provider is not managed by the host.
+  const desktopSession = readLegacyProductEnv('SESSION_ID')
 
   return Object.fromEntries(
     Object.entries(env).filter(([key]) =>
       key.toUpperCase() !== 'ECHOFLOW_CLAUDE_OAUTH_GRANT_ID' &&
+      !(desktopSession && key.toUpperCase() === 'CLAUDE_CODE_RESUME_INTERRUPTED_TURN') &&
       !HOST_TEAM_ENV_KEYS.has(key) &&
       !(hostManagedProvider && HOST_OWNED_ENV_KEYS.has(key)),
     ),

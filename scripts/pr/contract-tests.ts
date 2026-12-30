@@ -61,6 +61,7 @@ const providerTests: Record<string, string[]> = {
   'src/utils/managedEnv.test.ts': ['applySafeConfigEnvironmentVariables', 'applyConfigEnvironmentVariables'].flatMap(apply => [
     `managedEnv > loads a PowerShell managed file and rejects damaged UTF-8 in [Function: ${apply}]`,
     `managedEnv > blocks an uncommitted provider route before applying process settings in [Function: ${apply}]`,
+    `managedEnv > settings cannot re-enable interrupted turn recovery in a desktop SDK child in [Function: ${apply}]`,
   ]),
   'src/utils/model/modelContextWindows.test.ts': [],
   'src/server/__tests__/providers.test.ts': [],

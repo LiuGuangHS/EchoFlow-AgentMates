@@ -1041,10 +1041,12 @@ const DEFAULT_PREWARM_IDLE_TIMEOUT_MS = 5 * 60_000
 
 const VALID_CLAUDE_EFFORT_LEVELS = new Set(['low', 'medium', 'high', 'xhigh', 'max'])
 
+type CliStartupReason = 'user_message' | 'prewarm_session' | 'inbox'
+
 async function sendRepositoryStartupStatus(
   ws: SessionConnection,
   sessionId: string,
-  reason: 'user_message' | 'prewarm_session',
+  reason: CliStartupReason,
 ): Promise<void> {
   if (reason !== 'user_message') return
 
@@ -2289,7 +2291,7 @@ async function handleUserMessage(
     }
     // 启动 CLI 子进程（如果还没有）
     try {
-      await ensureCliSessionStarted(ws, sessionId, 'user_message', sideStartup)
+      await ensureCliSessionStarted(ws, sessionId, delivery ? 'inbox' : 'user_message', sideStartup)
     } catch (err) {
       if (activeUserTurns.get(sessionId) !== activeTurn || activeTurn.cancelled) return
       const errMsg = err instanceof Error ? err.message : String(err)
@@ -3946,6 +3948,19 @@ async function handlePlanApprovalWithRuntimeOverride(
     await persistSessionRuntimeConfig(sessionId, appliedOverride)
     broadcastAppliedRuntimeConfig(sessionId)
     submitApproval()
+    return
+  }
+
+  // A restart would stop the scheduled occurrence and run its continuation
+  // outside the scheduler's timeout and result tracking.
+  if (submission.turn?.scheduledTask) {
+    sendApprovalError(ws, {
+      type: 'error', code: 'SCHEDULED_TASK_RUNTIME_RESTART_UNAVAILABLE',
+      message: 'Approve the scheduled plan with the current runtime, or stop the task before changing providers.',
+      requestId: message.requestId, requestInstanceId: message.requestInstanceId,
+      inputAttemptId: message.inputAttemptId,
+      permissionType: 'tool', approvalOutcome: 'rejected',
+    })
     return
   }
 
@@ -6308,7 +6323,7 @@ async function resolveSessionWorkDir(sessionId: string): Promise<string> {
 async function ensureCliSessionStarted(
   ws: SessionConnection,
   sessionId: string,
-  reason: 'user_message' | 'prewarm_session',
+  reason: CliStartupReason,
   sideStartup?: SideChatStartup,
 ): Promise<void> {
   const turn = activeUserTurns.get(sessionId)
@@ -6323,7 +6338,7 @@ async function ensureCliSessionStarted(
     const skipped = await pendingStartup
     if (!skipped) return
     // A skipped startup does not authorize a stopped or superseded waiter.
-    if (reason === 'user_message') {
+    if (reason !== 'prewarm_session') {
       if (!turn || turn.cancelled || activeUserTurns.get(sessionId) !== turn) return
     } else if (!prewarmPendingSessions.has(sessionId)) return
     if (skipped.stoppedInput) {
@@ -6346,7 +6361,7 @@ async function ensureCliSessionStarted(
     lastResolvedStartupWorkDirs.set(sessionId, workDir)
     const runtimeSettings = await getRuntimeSettings(sessionId)
     const prewarm = reason === 'prewarm_session'
-    const startupSettings = prewarm || hasStoppedTurnBoundary(sessionId) || interruptedSessionChats.has(sessionId)
+    const startupSettings = reason !== 'user_message' || hasStoppedTurnBoundary(sessionId) || interruptedSessionChats.has(sessionId)
       ? { ...runtimeSettings, resumeInterruptedTurn: false, ...(prewarm && { prewarm }) }
       : runtimeSettings
     const sdkUrl = buildSdkWebSocketUrl(ws, sessionId)

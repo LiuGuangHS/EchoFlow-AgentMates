@@ -459,6 +459,7 @@ export const checks: Check[] = [
       '--test-name-pattern', [
         'synchronous provider readers', 'model extensions', 'native model', 'trace updates', 'legacy settings fields',
         'PowerShell managed file', 'uncommitted provider route', 'provider write guard', 'clears prior account aliases',
+        'settings cannot re-enable interrupted turn recovery',
       ].join('|'),
     ],
     required: {

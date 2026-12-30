@@ -241,6 +241,50 @@ describe('background session turn admission', () => {
     expect(f.interrupt).not.toHaveBeenCalled()
   })
 
+  it('keeps a scheduled plan under its occurrence when the requested model needs a restart', async () => {
+    const f = scheduledFixture()
+    const ws = userSocket(f.sessionId)
+    const stopped = mock(() => {})
+    const unobserve = observeSessionTurns(event => {
+      if (event.sessionId === f.sessionId && event.type === 'stopped') stopped()
+    })
+    try {
+      await f.submit()
+      f.consume()
+      spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue({
+        filePath: '/tmp/scheduled-plan.jsonl', projectDir: '/tmp', workDir: '/tmp',
+        transcriptMessageCount: 0, customTitle: null, runtimeProviderId: 'deepseek', runtimeModelId: 'deepseek-v4-pro',
+      })
+      const metadata = spyOn(sessionService, 'appendSessionMetadata').mockResolvedValue(undefined)
+      spyOn(conversationService, 'getPendingPermissionToolName').mockReturnValue('ExitPlanMode')
+      const respond = spyOn(conversationService, 'respondToPermission').mockReturnValue(true)
+      const send = spyOn(conversationService, 'sendMessage').mockResolvedValue(true)
+      const request = { type: 'permission_response', requestId: 'plan', allowed: true }
+      handleWebSocket.message(ws, JSON.stringify({
+        ...request, inputAttemptId: 'switch', runtimeOverride: { providerId: null, modelId: 'claude-sonnet-5' },
+      }))
+      for (let i = 0; i < 60; i++) await Promise.resolve()
+      expect(respond).not.toHaveBeenCalled()
+      expect(ws.sent).toContainEqual(expect.objectContaining({
+        type: 'error', requestId: 'plan', inputAttemptId: 'switch', approvalOutcome: 'rejected',
+        code: 'SCHEDULED_TASK_RUNTIME_RESTART_UNAVAILABLE',
+      }))
+      expect(stopped).not.toHaveBeenCalled()
+      expect(f.interrupt).not.toHaveBeenCalled()
+      expect(metadata).not.toHaveBeenCalled()
+      expect(f.completed()).toBe(false)
+      handleWebSocket.message(ws, JSON.stringify(request))
+      expect(respond).toHaveBeenCalledTimes(1)
+      f.emit({ type: 'result', is_error: false, result: 'scheduled result' })
+      await Promise.resolve()
+      expect(f.result()).toMatchObject({ result: 'scheduled result' })
+      expect(send).not.toHaveBeenCalled()
+    } finally {
+      unobserve()
+      f.drained.abort()
+    }
+  })
+
   it.each(['batch', 'legacy replay'])('keeps the scheduled result separate after a human takes over via %s', async kind => {
     const f = scheduledFixture()
     await f.submit()
@@ -454,6 +498,32 @@ describe('background session turn admission', () => {
       await expect(attempt).rejects.toMatchObject({ code: source === 'missing' ? 'SESSION_DELETED' : 'WORKDIR_INVALID' })
       expect(start).not.toHaveBeenCalled()
     }
+  })
+
+  it.each(['scheduled', 'peer', 'manual'])('starts a cold %s turn with the correct interrupted prompt policy', async source => {
+    const f = scheduledFixture()
+    spyOn(conversationService, 'hasSession').mockReturnValue(false)
+    spyOn(sessionService, 'getSessionWorkDir').mockResolvedValue(tmpdir())
+    const start = spyOn(conversationService, 'startSession').mockResolvedValue()
+    const sent = Promise.withResolvers<void>()
+    const send = spyOn(conversationService, 'sendMessage').mockImplementation(async () => { sent.resolve(); return true })
+    try {
+      if (source === 'scheduled') await f.submit()
+      else if (source === 'peer') await submitSessionTurn(f.sessionId, 'Check', {
+        serverHost: '127.0.0.1', serverPort: 1234, messageId: 'assignment', sourceSessionId: 'root',
+      })
+      else {
+        handleWebSocket.message(userSocket(f.sessionId), JSON.stringify({ type: 'user_message', content: 'Human' }))
+        await sent.promise
+      }
+      expect(start).toHaveBeenCalledTimes(1)
+      const settings = start.mock.calls[0]?.[3]
+      expect(settings?.prewarm).not.toBe(true)
+      if (source === 'manual') expect(settings?.resumeInterruptedTurn).not.toBe(false)
+      else expect(settings?.resumeInterruptedTurn).toBe(false)
+      expect(send).toHaveBeenCalledTimes(source === 'manual' ? 1 : 0)
+      expect(f.control).toHaveBeenCalledTimes(source === 'manual' ? 0 : 1)
+    } finally { f.drained.abort() }
   })
 
   it.each(['registered', 'initially absent'])('revokes a %s admission when the host changes while preparing a manual input', async mode => {
