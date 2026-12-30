@@ -175,8 +175,9 @@ it('rechecks the live checkout when history arrives after a branch change', asyn
     },
   })
   const result = await service.getStatus(sessionId, all)
-  expect(result.git).toMatchObject({ branch: 'new-branch', headSha: git('rev-parse', 'HEAD') })
-  expect(result.source.resolvedBase).toBe(result.git?.headSha)
+  const headSha = git('rev-parse', 'HEAD')
+  expect(result.git).toMatchObject({ branch: 'new-branch', headSha })
+  expect(result.source.resolvedBase).toBe(headSha)
 })
 
 it('keeps complete hunks in an oversized tracked diff and flags the partial result', async () => {

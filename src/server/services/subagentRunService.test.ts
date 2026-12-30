@@ -746,10 +746,13 @@ describe('getSubagentRunByTool', () => {
     expect(firstPoll).toMatchObject({ truncated: true })
     expect(firstPoll?.messages).toHaveLength(1_000)
     expect(firstPoll?.messages.some(message => message.id === 'long-message-120')).toBe(false)
-    expect(firstPoll?.activityMessages).toHaveLength(1_200)
-    expect(firstPoll?.activityMessages.some(message => message.id === 'long-message-120')).toBe(true)
-    expect(secondPoll?.activityMessages.map(message => message.id)).toEqual(
-      firstPoll?.activityMessages.map(message => message.id),
+    if (!firstPoll?.activityMessages || !secondPoll?.activityMessages) {
+      throw new Error('Expected complete Activity messages on both truncated polls')
+    }
+    expect(firstPoll.activityMessages).toHaveLength(1_200)
+    expect(firstPoll.activityMessages.some(message => message.id === 'long-message-120')).toBe(true)
+    expect(secondPoll.activityMessages.map(message => message.id)).toEqual(
+      firstPoll.activityMessages.map(message => message.id),
     )
   })
 

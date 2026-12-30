@@ -763,27 +763,29 @@ describe('WorkspaceService', () => {
     const modified = await service.getDiff('session-1', 'tracked.txt')
     expect(modified.state).toBe('ok')
     expect(modified.diff).toContain('tracked.txt')
-    expect(modified.diff.length).toBeGreaterThan(0)
+    expect(modified.diff?.length).toBeGreaterThan(0)
 
     const added = await service.getDiff('session-1', 'new.txt')
     expect(added.state).toBe('ok')
     expect(added.diff).toContain('new.txt')
-    expect(added.diff.length).toBeGreaterThan(0)
+    expect(added.diff?.length).toBeGreaterThan(0)
 
     const deleted = await service.getDiff('session-1', 'deleted.txt')
     expect(deleted.state).toBe('ok')
     expect(deleted.diff).toContain('deleted.txt')
-    expect(deleted.diff.length).toBeGreaterThan(0)
+    expect(deleted.diff?.length).toBeGreaterThan(0)
 
     const untracked = await service.getDiff('session-1', 'untracked.txt')
     expect(untracked.state).toBe('ok')
     expect(untracked.diff).toContain('untracked.txt')
-    expect(untracked.diff.length).toBeGreaterThan(0)
+    expect(untracked.diff?.length).toBeGreaterThan(0)
 
-    await expect(service.getDiff('session-1', 'clean.txt')).resolves.toMatchObject({
+    const clean = await service.getDiff('session-1', 'clean.txt')
+    expect(clean).toMatchObject({
       state: 'missing',
       path: 'clean.txt',
     })
+    expect(clean.diff).toBeUndefined()
 
     const nonGitDir = await makeTempDir('workspace-service-diff-non-git-')
     const nonGitService = new WorkspaceService(async () => nonGitDir)

@@ -996,7 +996,7 @@ describe('session execution', () => {
     }
     expect(await claimScheduledTaskReceipt(receipt)).toBe(true)
     await finishScheduledTaskReceipt(receipt, {
-      id: receipt.runId, taskId: created.id, taskName: created.name, prompt: created.prompt,
+      id: receipt.runId, taskId: created.id, taskName: created.name || created.prompt.slice(0, 60), prompt: created.prompt,
       startedAt: receipt.claimedAt, completedAt: '2099-01-01T01:00:03.000Z', scheduledFor: receipt.scheduledFor,
       occurrenceId: receipt.occurrenceId, status: 'completed', output: 'recovered output',
     })
