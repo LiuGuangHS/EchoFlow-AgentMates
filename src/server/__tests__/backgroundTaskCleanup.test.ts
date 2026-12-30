@@ -416,7 +416,7 @@ describe('background task cleanup boundaries', () => {
       } as TeamPlanRecord)
       const target = { sessionId: s.sessionId, turnId: null, team }
       await flushMicrotasks()
-      if (field === 'sessionId') target.sessionId = 'other'
+      if (field === 'sessionId') target.sessionId = crypto.randomUUID()
       else team[field] = 'old'
       handleWebSocket.message(s.ws, JSON.stringify({ type: 'stop_generation', target }))
       await flushMicrotasks()
