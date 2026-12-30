@@ -18,6 +18,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
 import { executeAgentFlowAgainstProvider, LIVE_SCENARIO_RUNNERS } from '../agent-flow/live'
+import { withCleanup } from '../agent-flow/cleanup'
 import { startMockLlmServer } from './server'
 import { searchTransportBunOptions } from './searchTransportOptions'
 import { runLeanNotificationProvenanceScenario, runLeanProfileScenario } from './leanProfile'
@@ -122,10 +123,9 @@ async function main() {
   console.log(`[agent-e2e] mock upstream: ${upstream.url}`)
   console.log(`[agent-e2e] scenarios: ${scenarios.length}`)
 
-  let results
-  try {
+  const results = await withCleanup(async () => {
     const transport = searchTransportBunOptions(join(rootDir, 'scripts/quality-gate/mock-llm/searchTransport.ts'))
-    results = await executeAgentFlowAgainstProvider({
+    return executeAgentFlowAgainstProvider({
       rootDir,
       artifactDir,
       label: 'agent-e2e',
@@ -166,10 +166,9 @@ async function main() {
         }
       },
     })
-  } finally {
+  }, () => {
     if (!rewindScratch) writeFileSync(join(artifactDir, 'upstream-requests.json'), `${JSON.stringify(describeRequests(upstream.requests), null, 2)}\n`)
-    await upstream.stop()
-  }
+  }, () => upstream.stop())
 
   for (const result of results) {
     const suffix = result.detail ? ` — ${result.detail}` : ''

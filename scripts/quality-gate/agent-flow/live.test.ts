@@ -1,16 +1,18 @@
-import { afterAll, describe, expect, test } from 'bun:test'
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs'
+import { afterAll, describe, expect, onTestFinished, spyOn, test } from 'bun:test'
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { offlineFetch } from '../../../src/server/__tests__/helpers/offlineFetch'
 
 import {
   applyLiveTargetSandboxOverrides,
   collectLiveEffortFields,
   describeLiveTarget,
+  executeAgentFlowAgainstProvider,
   LIVE_SCENARIO_RUNNERS,
   resolveLiveTarget,
 } from './live'
-import { SessionSocket } from './execute'
+import { executeAgentFlow, pipeToFile, SessionSocket, waitForHttp } from './execute'
 import { lanesForMode } from '../modes'
 import { LIVE_AGENT_FLOW_SCENARIOS, LIVE_FLOW_COVERAGE, LIVE_FLOW_EXCLUSIONS } from './liveScenarios'
 
@@ -32,6 +34,275 @@ function configDirWith(providers: Array<{ id: string; name: string; models?: Rec
   )
   return dir
 }
+
+describe('agent server lifecycle', () => {
+  const runtime: {
+    spawn(command: string[], options: { env: Record<string, string>; stdout: 'pipe'; stderr: 'pipe' }): Bun.ReadableSubprocess
+  } = Bun
+
+  function fixture(code: number) {
+    const rootDir = mkdtempSync(join(root, 'runner-'))
+    mkdirSync(join(rootDir, 'scripts/quality-gate/agent-flow/fixtures/workspace'), { recursive: true })
+    const artifactDir = join(rootDir, 'artifacts')
+    const label = 'fixture-' + crypto.randomUUID()
+    const parentConfig = process.env.CLAUDE_CONFIG_DIR
+    const parentHome = process.env.HOME
+    process.env.CLAUDE_CONFIG_DIR = join(rootDir, 'parent')
+    const launch = Bun.spawn
+    let child: Bun.PipedSubprocess | undefined
+    let home: string | undefined
+    const spawn = spyOn(runtime, 'spawn').mockImplementation((_command, { env }) => {
+      home = env.HOME
+      child = launch([
+        process.execPath, '--no-env-file', '--no-install', '-e',
+        `await Bun.stdin.text(); console.log('fixture exit ${code}'); process.exit(${code})`,
+      ], { env: { ...env, PATH: process.env.PATH }, stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' })
+      return child
+    })
+    function processFixture() {
+      if (!child) throw new Error('Missing fixture process')
+      return child
+    }
+    async function finish() {
+      const server = processFixture()
+      await server.stdin.end()
+      await server.exited
+    }
+    const probe = spyOn(globalThis, 'fetch').mockImplementation(offlineFetch(async () => {
+      await finish()
+      return new Response('late ready')
+    }))
+    onTestFinished(async () => {
+      probe.mockRestore()
+      spawn.mockRestore()
+      if (parentConfig === undefined) delete process.env.CLAUDE_CONFIG_DIR
+      else process.env.CLAUDE_CONFIG_DIR = parentConfig
+      if (child) {
+        if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+        await child.exited
+      }
+    })
+    const options = {
+      rootDir, artifactDir, label, seedProviders: false, scenarios: [], runners: {}, stepTimeoutMs: 500,
+      async resolveTarget() { throw new Error('late health response selected a provider') },
+    }
+    function checkCleanup() {
+      expect(spawn).toHaveBeenCalledTimes(1)
+      expect(process.env.HOME).toBe(parentHome)
+      expect(process.env.CLAUDE_CONFIG_DIR).toBe(join(rootDir, 'parent'))
+      expect(readdirSync(tmpdir()).filter(name => name.includes(label))).toEqual([])
+      if (!home) throw new Error('Missing fixture HOME')
+      expect(existsSync(home)).toBe(false)
+      const server = processFixture()
+      expect(server.exitCode !== null || server.signalCode !== null).toBe(true)
+      expect(server.stdout.locked).toBe(false)
+      expect(server.stderr.locked).toBe(false)
+      if (!server.signalCode) {
+        expect(server.exitCode).toBe(code)
+        expect(readFileSync(join(artifactDir, 'server.log'), 'utf8')).toContain(`fixture exit ${code}`)
+      }
+    }
+    return { options, probe, spawn, finish, checkCleanup }
+  }
+
+  test.each([0, 23])('rejects a late health success after the child exits with %i', async code => {
+    const { options, checkCleanup } = fixture(code)
+    await expect(executeAgentFlowAgainstProvider(options)).rejects.toThrow(`exited before readiness (code ${code})`)
+    checkCleanup()
+  })
+
+  test('a healthy response past the deadline cannot start a scenario', async () => {
+    let now = 1000
+    const child = Promise.withResolvers<number>()
+    using clock = spyOn(Date, 'now').mockImplementation(() => now)
+    using probe = spyOn(globalThis, 'fetch').mockImplementation(offlineFetch(async () => {
+      now += 60_001
+      return new Response('late ready')
+    }))
+    await expect(waitForHttp('http://fixture.invalid/health', 60_000, { exited: child.promise }))
+      .rejects.toThrow('Timed out waiting')
+    child.resolve(0)
+    expect(probe).toHaveBeenCalledTimes(1)
+  })
+
+  test('the mock CLI lane rejects a late ready response and keeps its evidence', async () => {
+    const { options, checkCleanup } = fixture(19)
+    await expect(executeAgentFlow(options)).rejects.toThrow('exited before readiness (code 19)')
+    expect(existsSync(join(options.artifactDir, 'agent-flow-results.json'))).toBe(true)
+    checkCleanup()
+  })
+
+  test('child exit aborts an in-flight probe without a retry', async () => {
+    const { options, probe, finish, checkCleanup } = fixture(27)
+    const pending = Promise.withResolvers<Response>()
+    let aborted = false
+    probe.mockImplementation(offlineFetch(async (_input, init) => {
+      init?.signal?.addEventListener('abort', () => {
+        aborted = true
+        pending.resolve(new Response('late success'))
+      }, { once: true })
+      await finish()
+      return pending.promise
+    }))
+    await expect(executeAgentFlowAgainstProvider(options)).rejects.toThrow('exited before readiness (code 27)')
+    expect(aborted).toBe(true)
+    expect(probe).toHaveBeenCalledTimes(1)
+    checkCleanup()
+  })
+
+  test('target failure survives a second failure at shutdown', async () => {
+    const { options, probe, finish, checkCleanup } = fixture(29)
+    const first = new Error('fixture target failed')
+    probe.mockResolvedValueOnce(new Response('ready'))
+    await expect(executeAgentFlowAgainstProvider({
+      ...options,
+      async resolveTarget() {
+        await finish()
+        throw first
+      },
+    })).rejects.toBe(first)
+    checkCleanup()
+  })
+
+  test('a scenario failure stays visible when the server also exits unexpectedly', async () => {
+    const { options, probe, finish, checkCleanup } = fixture(31)
+    probe.mockResolvedValueOnce(new Response('ready'))
+    await expect(executeAgentFlowAgainstProvider({
+      ...options,
+      async resolveTarget() {
+        return { providerId: 'fixture', providerName: 'Fixture', modelId: 'offline', host: 'fixture.invalid', source: 'fixture' }
+      },
+      scenarios: [{ id: 'fixture', title: 'Fixture failure' }],
+      runners: {
+        async fixture() {
+          await finish()
+          throw new Error('fixture scenario failed')
+        },
+      },
+    })).rejects.toThrow(/fixture scenario failed[\s\S]*exited before shutdown \(code 31\)/)
+    checkCleanup()
+  })
+
+  test('a ready server is reaped and both log pipes are released before returning', async () => {
+    const { options, probe, checkCleanup } = fixture(0)
+    probe.mockResolvedValueOnce(new Response('ready'))
+    await expect(executeAgentFlowAgainstProvider({
+      ...options,
+      async resolveTarget() {
+        return { providerId: 'fixture', providerName: 'Fixture', modelId: 'offline', host: 'fixture.invalid', source: 'fixture' }
+      },
+    })).resolves.toEqual([])
+    checkCleanup()
+  })
+
+  test('a log write failure cancels the pipe and releases its reader even when cancellation fails', async () => {
+    let cancelled = false
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) { controller.enqueue(new TextEncoder().encode('diagnostic')) },
+      cancel() {
+        cancelled = true
+        throw new Error('fixture cancel failed')
+      },
+    })
+    await expect(pipeToFile(stream, join(root, 'absent', 'server.log'))).rejects.toThrow('ENOENT')
+    expect(cancelled).toBe(true)
+    expect(stream.locked).toBe(false)
+  })
+
+  test('a spawn failure releases both temporary roots and keeps the first error', async () => {
+    const { options, probe, spawn } = fixture(0)
+    const failure = new Error('fixture spawn failed')
+    spawn.mockImplementationOnce(() => { throw failure })
+    await expect(executeAgentFlowAgainstProvider(options)).rejects.toBe(failure)
+    expect(probe).not.toHaveBeenCalled()
+    expect(readdirSync(tmpdir()).filter(name => name.includes(options.label))).toEqual([])
+  })
+})
+
+describe('session socket lifecycle', () => {
+  function openFixture() {
+    const original = Object.getOwnPropertyDescriptor(globalThis, 'WebSocket')!
+    const wire = {
+      onopen: null as (() => void) | null,
+      onmessage: null as ((event: { data: string }) => void) | null,
+      onclose: null as (() => void) | null,
+      onerror: null as (() => void) | null,
+      closes: 0,
+      close() { this.closes++ },
+      send(_text: string) {},
+    }
+    Object.defineProperty(globalThis, 'WebSocket', { configurable: true, value: function () { return wire } })
+    const socket = new SessionSocket('http://fixture.invalid', 'fixture')
+    onTestFinished(() => {
+      Object.defineProperty(globalThis, 'WebSocket', original)
+      socket.close()
+    })
+    const opening = socket.open()
+    const deliver = wire.onmessage!
+    const receive = (type: string) => deliver({ data: JSON.stringify({ type }) })
+    const assertReleased = () => {
+      expect([wire.onopen, wire.onmessage, wire.onerror, wire.onclose]).toEqual([null, null, null, null])
+      receive('message_complete')
+      expect(socket.messages.some(message => message.type === 'message_complete')).toBe(false)
+    }
+    return { wire, socket, opening, receive, assertReleased }
+  }
+
+  test('a failed handshake releases the socket and ignores queued frames', async () => {
+    const { wire, opening, assertReleased } = openFixture()
+    wire.onerror!()
+    await expect(opening).rejects.toThrow('WebSocket failed to open')
+    expect(wire.closes).toBe(1)
+    assertReleased()
+  })
+
+  test('a disconnect after stop defeats a late completion and removes every handler', async () => {
+    const { wire, socket, opening, receive, assertReleased } = openFixture()
+    wire.onopen!()
+    receive('connected')
+    await opening
+    wire.send = text => {
+      if (JSON.parse(text).type === 'user_message') receive('content_delta')
+      else {
+        wire.onclose?.()
+        receive('message_complete')
+      }
+    }
+    await expect(LIVE_SCENARIO_RUNNERS['live-interrupt']!({
+      baseUrl: 'http://fixture.invalid', workRoot: root, configDir: root, artifactDir: root, stepTimeoutMs: 100,
+      target: { providerId: 'fixture', providerName: 'Fixture', modelId: 'offline', host: 'fixture.invalid', source: 'fixture' },
+      async createSession() { return 'fixture' },
+      async openSocket() { return socket },
+      pinRuntime() {},
+    })).rejects.toThrow('WebSocket closed')
+    assertReleased()
+  })
+
+  test('closing an active wait ignores late success and closes only once', async () => {
+    const { wire, socket, opening, receive, assertReleased } = openFixture()
+    wire.onopen!()
+    receive('connected')
+    await opening
+    const pending = socket.waitFor(message => message.type === 'message_complete', 250, 'completion')
+    socket.close()
+    socket.close()
+    receive('message_complete')
+    await expect(pending).rejects.toThrow('WebSocket closed')
+    expect(wire.closes).toBe(1)
+    assertReleased()
+  })
+
+  test('disconnecting during the quiet period cannot prove that streaming stopped', async () => {
+    const { wire, socket, opening, receive, assertReleased } = openFixture()
+    wire.onopen!()
+    receive('connected')
+    await opening
+    const observing = socket.waitWhileConnected(3_000)
+    wire.onclose!()
+    await expect(observing).rejects.toThrow('WebSocket closed')
+    assertReleased()
+  })
+})
 
 describe('live target resolution', () => {
   const configDir = configDirWith([

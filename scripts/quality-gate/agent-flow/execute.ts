@@ -3,8 +3,10 @@ import { mkdtemp } from 'node:fs/promises'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { createQualityGateSandbox, sandboxTranscriptEvidence } from '../sandbox'
+import { setTimeout as delay } from 'node:timers/promises'
+import { createQualityGateSandbox, sandboxTranscriptEvidence, type QualityGateSandbox } from '../sandbox'
 import { waitForHttp as pollUntilReady } from '../wait-for-http'
+import { withCleanup } from './cleanup'
 import {
   AGENT_FLOW_SCENARIOS,
   buildMockToolPrompt,
@@ -34,24 +36,143 @@ export function getPort() {
     server.listen(0, '127.0.0.1', () => {
       const address = server.address()
       const port = typeof address === 'object' && address ? address.port : 0
-      server.close(() => resolvePort(port))
+      server.close(error => {
+        server.off('error', reject)
+        if (error) reject(error)
+        else if (!port) reject(new Error('Agent server did not acquire a loopback port'))
+        else resolvePort(port)
+      })
     })
   })
 }
 
-export function waitForHttp(url: string, timeoutMs: number) {
-  return pollUntilReady(url, timeoutMs, 200)
+export async function waitForHttp(url: string, timeoutMs: number, server?: Pick<Bun.ReadableSubprocess, 'exited'>) {
+  if (!server) return pollUntilReady(url, timeoutMs, 200)
+
+  // A port can be reused after exit. Cancel the probe itself so it cannot
+  // continue polling a different process once this run has ended.
+  const controller = new AbortController()
+  const { signal } = controller
+  const deadline = Date.now() + timeoutMs
+  let lastError = ''
+  const timedOut = () => new Error(`Timed out waiting for ${url}${lastError ? ` (${lastError})` : ''}`)
+  const exited = server.exited.then(code => {
+    throw new Error(`Agent server exited before readiness (code ${code})`)
+  })
+  const timeout = delay(timeoutMs, undefined, { signal }).then(() => { throw timedOut() })
+  async function probe() {
+    while (!signal.aborted && Date.now() < deadline) {
+      try {
+        const response = await fetch(url, { signal })
+        await response.body?.cancel()
+        if (response.ok && Date.now() < deadline) return
+        lastError = `HTTP ${response.status}`
+      } catch (error) {
+        lastError = error instanceof Error ? error.message : String(error)
+      }
+      const remaining = deadline - Date.now()
+      if (remaining <= 0 || signal.aborted) break
+      await delay(Math.min(200, remaining), undefined, { signal })
+    }
+    throw timedOut()
+  }
+  try {
+    await Promise.race([exited, timeout, probe()])
+  } finally {
+    controller.abort()
+  }
 }
 
 export async function pipeToFile(stream: ReadableStream<Uint8Array> | null, path: string) {
   if (!stream) return
   const reader = stream.getReader()
   const decoder = new TextDecoder()
-  while (true) {
-    const { value, done } = await reader.read()
-    if (done) break
-    appendFileSync(path, decoder.decode(value, { stream: true }))
+  try {
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) break
+      appendFileSync(path, decoder.decode(value, { stream: true }))
+    }
+  } catch (error) {
+    await reader.cancel().catch(() => {})
+    throw error
+  } finally {
+    reader.releaseLock()
   }
+}
+
+async function stopAgentServer(server: Bun.ReadableSubprocess) {
+  if (server.exitCode !== null || server.signalCode !== null) {
+    throw new Error(`Agent server exited before shutdown (code ${await server.exited})`)
+  }
+  const timer = setTimeout(() => server.kill('SIGKILL'), 15_000)
+  try {
+    let code: number
+    try {
+      server.kill('SIGTERM')
+    } finally {
+      code = await server.exited
+    }
+    if (code !== 0 && server.signalCode !== 'SIGTERM') {
+      throw new Error(`Agent server shutdown failed (code ${code})`)
+    }
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+export async function withAgentFlowServer(
+  options: {
+    rootDir: string
+    artifactDir: string
+    label: string
+    seedProviders: boolean
+    envOverrides?: Record<string, string>
+    results: readonly { id: string; status: string; error?: string; detail?: string }[]
+  },
+  run: (context: { baseUrl: string; workRoot: string; configDir: string }) => Promise<void>,
+  report: (sandbox: QualityGateSandbox) => void,
+) {
+  const { rootDir, artifactDir, label, seedProviders, envOverrides } = options
+  const serverLogPath = join(artifactDir, 'server.log')
+  const port = await getPort()
+  const baseUrl = `http://127.0.0.1:${port}`
+  const workRoot = await mkdtemp(join(tmpdir(), `agentmates-${label}-`))
+  let sandbox: QualityGateSandbox | undefined
+  let server: Bun.ReadableSubprocess | undefined
+  let pumps: Promise<PromiseSettledResult<void>[]> | undefined
+  await withCleanup(
+    async () => {
+      cpSync(join(rootDir, FIXTURE), workRoot, { recursive: true })
+      sandbox = createQualityGateSandbox({ label, seedProviders, envOverrides })
+      server = Bun.spawn(['bun', 'run', 'src/server/index.ts', '--host', '127.0.0.1', '--port', String(port)], {
+        cwd: rootDir,
+        stdout: 'pipe',
+        stderr: 'pipe',
+        env: { ...sandbox.env, SERVER_PORT: String(port) },
+      })
+      pumps = Promise.allSettled([pipeToFile(server.stdout, serverLogPath), pipeToFile(server.stderr, serverLogPath)])
+      await waitForHttp(`${baseUrl}/health`, 60_000, server)
+      await run({ baseUrl, workRoot, configDir: sandbox.configDir })
+    },
+    () => server && stopAgentServer(server),
+    async () => {
+      if (!pumps) return
+      for (const pump of await pumps) {
+        if (pump.status === 'rejected') throw pump.reason
+      }
+    },
+    () => { if (sandbox) report(sandbox) },
+    () => sandbox?.cleanup(),
+    () => rmSync(workRoot, { recursive: true, force: true }),
+  ).catch(error => {
+    // Both lanes collect failed scenarios and continue. If shutdown then
+    // throws, the caller never receives that collection to print it.
+    const first = options.results.find(result => result.status === 'failed')
+    if (!first) throw error
+    const shutdown = error instanceof Error ? error.message : String(error)
+    throw new Error(`${first.id}: ${first.error ?? first.detail}\n${shutdown}`, { cause: error })
+  })
 }
 
 /**
@@ -66,25 +187,56 @@ export async function pipeToFile(stream: ReadableStream<Uint8Array> | null, path
 export class SessionSocket {
   readonly messages: ProtocolMessage[] = []
   private ws: WebSocket | null = null
+  private connection = new AbortController()
 
   /** `query`: extra URL parameters, e.g. a resumable stream (`stream=…&ack=…&epoch=…`). */
   constructor(private readonly baseUrl: string, private readonly sessionId: string, private readonly query = '') {}
 
   async open() {
+    if (this.ws) this.close()
+    this.connection = new AbortController()
+    const { signal } = this.connection
+    const start = this.messages.length
     const wsUrl = `${this.baseUrl.replace(/^http/, 'ws')}/ws/${this.sessionId}${this.query ? `?${this.query}` : ''}`
     const ws = new WebSocket(wsUrl)
     this.ws = ws
-    ws.onmessage = (event) => {
-      this.messages.push(JSON.parse(String(event.data)) as ProtocolMessage)
+    const opened = Promise.withResolvers<void>()
+    const timer = setTimeout(() => opened.reject(new Error('WebSocket open timed out')), DEFAULT_STEP_TIMEOUT_MS)
+    const onDisconnect = () => opened.reject(signal.reason)
+    signal.addEventListener('abort', onDisconnect, { once: true })
+    ws.onopen = () => opened.resolve()
+    ws.onerror = () => {
+      if (this.ws === ws) this.disconnect(new Error(ws.onopen ? 'WebSocket failed to open' : 'WebSocket error'))
     }
-    await new Promise<void>((resolveOpen, reject) => {
-      const timer = setTimeout(() => reject(new Error('WebSocket open timed out')), DEFAULT_STEP_TIMEOUT_MS)
-      ws.onopen = () => { clearTimeout(timer); resolveOpen() }
-      ws.onerror = () => { clearTimeout(timer); reject(new Error('WebSocket failed to open')) }
-    })
-    // A resumed stream continues the old connection, so the session sends no new `connected`.
-    await this.waitFor((message) => message.type === 'connected' || (message.type === 'stream_attached' && message.resumed === true))
-    return this
+    ws.onclose = () => {
+      if (this.ws === ws) this.disconnect(new Error('WebSocket closed'), true)
+    }
+    ws.onmessage = (event) => {
+      if (this.ws !== ws) return
+      try {
+        this.messages.push(JSON.parse(String(event.data)) as ProtocolMessage)
+      } catch {
+        this.disconnect(new Error('Invalid WebSocket message'))
+      }
+    }
+    try {
+      await opened.promise.finally(() => {
+        clearTimeout(timer)
+        signal.removeEventListener('abort', onDisconnect)
+        ws.onopen = null
+      })
+      signal.throwIfAborted()
+      // A resumed stream continues the old connection, so the session sends no new `connected`.
+      await this.waitFor(
+        message => message.type === 'connected' || (message.type === 'stream_attached' && message.resumed === true),
+        DEFAULT_STEP_TIMEOUT_MS, 'session connection', start,
+      )
+      signal.throwIfAborted()
+      return this
+    } catch (error) {
+      if (this.ws === ws) this.close()
+      throw error
+    }
   }
 
   send(message: Record<string, unknown>) {
@@ -94,6 +246,21 @@ export class SessionSocket {
   sendRaw(text: string) {
     if (!this.ws) throw new Error('socket is not open')
     this.ws.send(text)
+  }
+
+  throwIfDisconnected() {
+    this.connection.signal.throwIfAborted()
+  }
+
+  /** A disconnected observer cannot prove that a stream went quiet. */
+  async waitWhileConnected(ms: number) {
+    const { signal } = this.connection
+    try {
+      await delay(ms, undefined, { signal })
+    } catch (error) {
+      signal.throwIfAborted()
+      throw error
+    }
   }
 
   /**
@@ -110,19 +277,28 @@ export class SessionSocket {
     const deadline = Date.now() + timeoutMs
     let cursor = fromIndex
     while (Date.now() < deadline) {
+      this.throwIfDisconnected()
       while (cursor < this.messages.length) {
-        const message = this.messages[cursor]
+        const message = this.messages[cursor]!
         cursor += 1
         if (predicate(message)) return message
       }
-      await Bun.sleep(25)
+      await this.waitWhileConnected(Math.min(25, deadline - Date.now()))
     }
     throw new Error(`Timed out waiting for ${label}. Seen: ${this.messages.map((m) => m.type).join(', ')}`)
   }
 
-  close() {
-    this.ws?.close()
+  private disconnect(reason: Error, alreadyClosed = false) {
+    const ws = this.ws
     this.ws = null
+    this.connection.abort(reason)
+    if (!ws) return
+    ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null
+    if (!alreadyClosed) ws.close()
+  }
+
+  close() {
+    this.disconnect(new Error('WebSocket closed'))
   }
 }
 
@@ -498,40 +674,25 @@ export async function executeAgentFlow(options: {
 }): Promise<AgentFlowScenarioResult[]> {
   const { rootDir, artifactDir, scenarios } = options
   mkdirSync(artifactDir, { recursive: true })
-  const serverLogPath = join(artifactDir, 'server.log')
-
-  const port = await getPort()
-  const baseUrl = `http://127.0.0.1:${port}`
-  const workRoot = await mkdtemp(join(tmpdir(), 'agentmates-agent-flow-'))
-  cpSync(join(rootDir, FIXTURE), workRoot, { recursive: true })
+  const results: AgentFlowScenarioResult[] = []
 
   // No provider, no credentials, no network: the runtime is the repository's own
   // mock SDK CLI, and all user state lives in a throwaway config dir.
-  const sandbox = createQualityGateSandbox({
+  await withAgentFlowServer({
+    rootDir,
+    artifactDir,
+    results,
     label: 'agent-flow',
     seedProviders: false,
     envOverrides: {
       CLAUDE_CLI_PATH: resolve(rootDir, MOCK_CLI),
       ECHOFLOW_DISABLE_TERMINAL_SHELL_ENV: '1',
     },
-  })
-
-  const server = Bun.spawn(['bun', 'run', 'src/server/index.ts', '--host', '127.0.0.1', '--port', String(port)], {
-    cwd: rootDir,
-    stdout: 'pipe',
-    stderr: 'pipe',
-    env: { ...sandbox.env, SERVER_PORT: String(port) },
-  })
-  const pumps = [pipeToFile(server.stdout, serverLogPath), pipeToFile(server.stderr, serverLogPath)]
-
-  const results: AgentFlowScenarioResult[] = []
-  try {
-    await waitForHttp(`${baseUrl}/health`, 60_000)
-
+  }, async ({ baseUrl, workRoot, configDir }) => {
     const ctx: ScenarioContext = {
       baseUrl,
       workRoot,
-      sandboxConfigDir: sandbox.configDir,
+      sandboxConfigDir: configDir,
       artifactDir,
       async createSession() {
         const response = await fetch(`${baseUrl}/api/sessions`, {
@@ -580,7 +741,7 @@ export async function executeAgentFlow(options: {
         })
       }
     }
-  } finally {
+  }, sandbox => {
     const mutations = sandbox.detectUserStateMutations()
     writeFileSync(join(artifactDir, 'agent-flow-results.json'), JSON.stringify({
       sandboxConfigDir: sandbox.configDir,
@@ -598,13 +759,7 @@ export async function executeAgentFlow(options: {
         covers: [],
       })
     }
-
-    server.kill()
-    await server.exited.catch(() => undefined)
-    await Promise.all(pumps).catch(() => undefined)
-    rmSync(workRoot, { recursive: true, force: true })
-    sandbox.cleanup()
-  }
+  })
 
   return results
 }

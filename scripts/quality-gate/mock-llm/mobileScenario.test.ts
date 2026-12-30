@@ -132,6 +132,33 @@ test('disposing during file verification suppresses late success and closes the 
   }
 })
 
+test('cancelling at approval retires queued disconnect and completion callbacks', async () => {
+  const { run, socket, receive, ready, requests, sent, states } = fixture({ exists: true, matches: true })
+  try {
+    await ready()
+    receive({ type: 'runtime_config_applied', ...model })
+    receive(approval)
+    expect(states.at(-1)?.phase).toBe('approval')
+    const disconnect = socket.onclose!
+    const deliver = socket.onmessage!
+    const before = states.length
+    run.dispose()
+    expect(socket.readyState).toBe(3)
+    expect([socket.onopen, socket.onmessage, socket.onclose, socket.onerror]).toEqual([null, null, null, null])
+    const calls = [...requests]
+    disconnect({ code: 1006 })
+    deliver({ data: JSON.stringify({ seq: 7, ...complete }) })
+    await Bun.sleep(0)
+    expect(run.decide('allow')).toBe(false)
+    expect(states).toHaveLength(before)
+    expect(requests).toEqual(calls)
+    expect(sent.filter(frame => frame.type === 'stream_end')).toHaveLength(1)
+    expect(sent.some(frame => frame.type === 'permission_response')).toBe(false)
+  } finally {
+    run.dispose()
+  }
+})
+
 test('another model or file never receives the test message or an approval', async () => {
   for (const wrongModel of [true, false]) {
     const { run, states, sent, receive, ready } = fixture(null)

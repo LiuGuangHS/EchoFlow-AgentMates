@@ -32,10 +32,9 @@ test('a phone write result must belong to the issued tool call', () => {
   expect(reply({ messages: [{ role: 'user', content: [other, result] }] })).toMatchObject({ content: [text('已写入 tasks.md。')] })
 })
 
-function serverOnEof(code: number) {
+function fixtureServer(script: string) {
   const child = Bun.spawn([
-    process.execPath, '--no-env-file', '--no-install', '-e',
-    `await Bun.stdin.text()\nprocess.exit(${code})`,
+    process.execPath, '--no-env-file', '--no-install', '-e', script,
   ], { stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' })
   onTestFinished(async () => {
     if (child.exitCode === null) child.kill('SIGKILL')
@@ -44,9 +43,23 @@ function serverOnEof(code: number) {
   return child
 }
 
+function serverOnEof(code: number) {
+  return fixtureServer(`await Bun.stdin.text()\nprocess.exit(${code})`)
+}
+
 test('a successful mobile scenario waits for clean server EOF', async () => {
   const child = serverOnEof(0)
   await withMobileServer(child, 'fixture-token', async () => {})
+  expect(child.exitCode).toBe(0)
+})
+
+test('a clean exit before shutdown cannot turn a late mobile success into a pass', async () => {
+  const child = fixtureServer('process.exit(0)')
+  let disposed = false
+  await expect(withMobileServer(child, 'fixture-token', async () => {
+    await child.exited
+  }, () => { disposed = true })).rejects.toThrow('server exited before stdin EOF')
+  expect(disposed).toBeTrue()
   expect(child.exitCode).toBe(0)
 })
 

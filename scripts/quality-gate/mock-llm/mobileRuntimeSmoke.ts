@@ -17,6 +17,7 @@ import type { MockRequest } from './scriptedModel'
 import { SessionTransport, type SocketLike } from '../../../mobile/src/core/sessionTransport'
 import { buildMobileRuntime } from '../../build-mobile-runtime'
 import { assertCompiledCliZipInstall } from '../compiled-cli-zip'
+import { withCleanup, type Cleanup } from '../agent-flow/cleanup'
 import { createQualityGateSandbox, realUserConfigDir } from '../sandbox'
 
 const BunSocket = WebSocket as typeof WebSocket & { new(url: string, options: Bun.WebSocketOptions): SocketLike }
@@ -48,25 +49,6 @@ async function runPhoneSchedule(client: ApiClient, providerId: string, sessionId
     await Bun.sleep(100)
   }
   throw new Error('Phone schedule did not complete')
-}
-
-type Cleanup = () => void | Promise<void>
-
-async function withCleanup(run: () => Promise<void>, ...cleanup: Cleanup[]) {
-  const errors: unknown[] = []
-  try {
-    await run()
-  } finally {
-    for (const close of cleanup) {
-      try {
-        await close()
-      } catch (error) {
-        errors.push(error)
-      }
-    }
-  }
-  // A failed run has already thrown. Otherwise report the first shutdown failure.
-  if (errors.length) throw errors[0]
 }
 
 async function continueConversation(client: ApiClient, credential: string, sessionId: string) {
@@ -179,7 +161,9 @@ export async function withMobileServer(
   const logs = Promise.allSettled([child.stdout, child.stderr].map(async stream => new Response(stream).text()))
   let timer: ReturnType<typeof setTimeout> | undefined
   async function closeInput() {
-    if (child.exitCode !== null) return
+    if (child.exitCode !== null || child.signalCode !== null) {
+      throw new Error(`server exited before stdin EOF (${child.signalCode ?? child.exitCode})`)
+    }
     timer = setTimeout(() => child.kill('SIGKILL'), 15_000)
     try {
       await child.stdin.end()
@@ -190,6 +174,7 @@ export async function withMobileServer(
   }
   async function checkExit() {
     await child.exited.finally(() => clearTimeout(timer))
+    await logs
     assert.equal(child.exitCode, 0, 'server failed to exit on stdin EOF')
   }
   try {

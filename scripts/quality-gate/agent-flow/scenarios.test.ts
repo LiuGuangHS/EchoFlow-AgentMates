@@ -191,6 +191,7 @@ describe('interrupt while Write is waiting for permission', () => {
   test('rejects a result from the interrupted tool even without a visible edit', async () => {
     const result = { type: 'tool_result', toolUseId: request.toolUseId, isError: false }
     await expect(replay({ stopped: [cancelled, result] })).rejects.toThrow(/tool_result/)
+    await expect(replay({ synced: [cleared, idle, result] })).rejects.toThrow(/tool_result/)
   })
 
   test('detects an actual mock write even when Stop suppresses the tool result', async () => {

@@ -12,6 +12,8 @@ import { join } from 'node:path'
 
 import { PROVIDER_PRESETS } from '../../../src/server/config/providerPresets'
 import { createOfflineTestEnvironment } from '../../pr/test-environment'
+import { withCleanup } from '../agent-flow/cleanup'
+import type { SessionSocket } from '../agent-flow/execute'
 import type { LiveScenarioRunner } from '../agent-flow/live'
 import { LIVE_AGENT_FLOW_SCENARIOS } from '../agent-flow/liveScenarios'
 import { EXPERTISE_REWIND_SCENARIO, runExpertiseRewindScenario } from './expertise'
@@ -142,7 +144,7 @@ export function createMockOnlyRunners(
       const created = await ctx.createSession(project)
       await update([])
       const allowedPath = join(directory, 'allowed.txt')
-      const sockets = []
+      const sockets: SessionSocket[] = []
       try {
         const current = await ctx.openSocket(created)
         sockets.push(current)
@@ -567,9 +569,9 @@ export function createMockOnlyRunners(
         },
       })
       const name = 'late_start'
-      let socket: Awaited<ReturnType<typeof ctx.openSocket>> | undefined
-      let oldSocket: Awaited<ReturnType<typeof ctx.openSocket>> | undefined
-      try {
+      let socket: SessionSocket | undefined
+      let oldSocket: SessionSocket | undefined
+      await withCleanup(async () => {
         // Keep a CLI whose cached config predates this MCP alongside the CLI
         // that starts with the configured but unavailable service.
         oldSocket = await ctx.openSocket(await ctx.createSession(cwd))
@@ -615,15 +617,13 @@ export function createMockOnlyRunners(
           if (!roundtrip) throw new Error('Each reconnected CLI must return the actual MCP tool result to the model')
         }
         if (calls !== 2) throw new Error('Both reconnected CLIs must execute the MCP tool exactly once')
-      } finally {
-        socket?.close()
-        oldSocket?.close()
-        try {
-          await fetch(`${ctx.baseUrl}/api/mcp/${name}?scope=local&cwd=${encodeURIComponent(cwd)}`, { method: 'DELETE' })
-        } finally {
-          mcp.stop(true)
-        }
-      }
+      }, () => socket?.close(), () => oldSocket?.close(), async () => {
+        const response = await fetch(`${ctx.baseUrl}/api/mcp/${name}?scope=local&cwd=${encodeURIComponent(cwd)}`, {
+          method: 'DELETE', signal: AbortSignal.timeout(ctx.stepTimeoutMs),
+        })
+        await response.body?.cancel()
+        if (!response.ok) throw new Error(`removing the fixture MCP config failed: ${response.status}`)
+      }, () => mcp.stop(true))
     },
     async 'mock-session-delegation-review'(ctx) {
       const project = createFixtureProject(ctx.workRoot)
@@ -832,10 +832,13 @@ export function createMockOnlyRunners(
         await socket.waitFor((m) => m.type === 'content_delta', ctx.stepTimeoutMs, 'first content_delta', start)
         const stream = requests.slice(upstreamStart).find((request) => request.stream && (request.body.tools ?? []).length > 0)
         if (!stream) throw new Error('the counting turn never reached the upstream')
+        const beforeStop = stream.outcome
+        if (beforeStop !== 'pending') throw new Error(`upstream was already ${beforeStop} before stop`)
 
         socket.send({ type: 'stop_generation' })
         const deadline = Date.now() + 5_000
-        while (stream.outcome === 'pending' && Date.now() < deadline) await Bun.sleep(50)
+        while (stream.outcome === 'pending' && Date.now() < deadline) await socket.waitWhileConnected(50)
+        socket.throwIfDisconnected()
         if (stream.outcome !== 'cancelled') {
           throw new Error(`5s after stop the upstream stream was still ${stream.outcome}, not cancelled`)
         }

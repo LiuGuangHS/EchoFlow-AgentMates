@@ -13,18 +13,14 @@
  * the real `~/.claude` once and never writes to it.
  */
 
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { mkdtemp } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
-import { createQualityGateSandbox } from '../sandbox'
 import { loadProviderIndex, getProviderIndexPath } from '../providerTargets'
-import { getPort, pipeToFile, runTurn, SessionSocket, waitForHttp } from './execute'
+import { runTurn, SessionSocket, withAgentFlowServer } from './execute'
 import { LIVE_AGENT_FLOW_SCENARIOS } from './liveScenarios'
 import type { ProtocolMessage } from './scenarios'
 
-const FIXTURE = 'scripts/quality-gate/agent-flow/fixtures/workspace'
 /** Live turns wait on a real model, so every step gets far longer than the mock lane. */
 const LIVE_STEP_TIMEOUT_MS = 180_000
 
@@ -360,7 +356,7 @@ export const LIVE_SCENARIO_RUNNERS: Record<string, LiveScenarioRunner> = {
       // The real check is that it goes quiet: a stop that only flips a flag while the
       // model keeps streaming is the failure this scenario exists for.
       const settled = socket.messages.indexOf(terminal, stopped) + 1
-      await Bun.sleep(3_000)
+      await socket.waitWhileConnected(3_000)
       const arrivedAfter = socket.messages.slice(settled).filter((m) => m.type === 'content_delta')
       if (arrivedAfter.length > 0) {
         throw new Error(`${arrivedAfter.length} content_delta frames arrived 3s after the stream was stopped`)
@@ -381,7 +377,7 @@ export const LIVE_SCENARIO_RUNNERS: Record<string, LiveScenarioRunner> = {
       first.close()
 
       second = await ctx.openSocket(sessionId)
-      await Bun.sleep(3_000)
+      await second.waitWhileConnected(3_000)
       const replayed = assistantTextCount(second)
       if (replayed > before) {
         throw new Error(`reconnect replayed ${replayed - before} extra assistant message(s)`)
@@ -446,14 +442,14 @@ export async function executeAgentFlowAgainstProvider(
   rmSync(join(artifactDir, 'effort-evidence.json'), { force: true })
   writeFileSync(serverLogPath, '')
 
-  const port = await getPort()
-  const baseUrl = `http://127.0.0.1:${port}`
-  const workRoot = await mkdtemp(join(tmpdir(), `agentmates-${options.label}-`))
-  cpSync(join(rootDir, FIXTURE), workRoot, { recursive: true })
+  const results: LiveAgentFlowResult[] = []
 
   // Every write the run makes lands in the throwaway dir. CLAUDE_CLI_PATH is
   // deliberately left alone — unlike the mock-CLI lane, this one wants the real CLI.
-  const sandbox = createQualityGateSandbox({
+  await withAgentFlowServer({
+    rootDir,
+    artifactDir,
+    results,
     label: options.label,
     seedProviders: options.seedProviders,
     envOverrides: {
@@ -464,25 +460,13 @@ export async function executeAgentFlowAgainstProvider(
       CI: '',
       ...options.envOverrides,
     },
-  })
-
-  const server = Bun.spawn(['bun', 'run', 'src/server/index.ts', '--host', '127.0.0.1', '--port', String(port)], {
-    cwd: rootDir,
-    stdout: 'pipe',
-    stderr: 'pipe',
-    env: { ...sandbox.env, SERVER_PORT: String(port) },
-  })
-  const pumps = [pipeToFile(server.stdout, serverLogPath), pipeToFile(server.stderr, serverLogPath)]
-
-  const results: LiveAgentFlowResult[] = []
-  try {
-    await waitForHttp(`${baseUrl}/health`, 60_000)
-    const target = await options.resolveTarget({ baseUrl, configDir: sandbox.configDir })
+  }, async ({ baseUrl, workRoot, configDir }) => {
+    const target = await options.resolveTarget({ baseUrl, configDir })
 
     const ctx: LiveContext = {
       baseUrl,
       workRoot,
-      configDir: sandbox.configDir,
+      configDir,
       artifactDir,
       target,
       stepTimeoutMs: options.stepTimeoutMs,
@@ -528,18 +512,14 @@ export async function executeAgentFlowAgainstProvider(
         })
       }
     }
-  } finally {
-    server.kill()
-    await Promise.allSettled(pumps)
+  }, sandbox => {
     // Checked before teardown: a run that wrote to the real config dir has to be loud,
     // not quietly cleaned up.
     const mutations = sandbox.detectUserStateMutations()
-    sandbox.cleanup()
-    rmSync(workRoot, { recursive: true, force: true })
     if (mutations.length > 0) {
       throw new Error(`${options.label} mutated real user state:\n  ${mutations.join('\n  ')}`)
     }
-  }
+  })
 
   return results
 }

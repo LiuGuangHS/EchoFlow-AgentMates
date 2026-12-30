@@ -1,4 +1,7 @@
 import { afterEach, describe, expect, spyOn, test } from 'bun:test'
+import { mkdtempDisposableSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { offlineFetch } from '../../../src/server/__tests__/helpers/offlineFetch'
 import { isExpectedRoutingCliExit } from './agentModelRouting'
 import { forwardProvenanceRequest } from './leanSkillProvenance'
@@ -7,6 +10,7 @@ import { createMockOnlyRunners, MOCK_AGENT_SCENARIOS, toolResultsSentUpstream } 
 import { decideReply, UPSTREAM_ERROR_MESSAGE, UPSTREAM_ERROR_TRIGGER, UPSTREAM_REFUSAL_TRIGGER, type MockRequest } from './scriptedModel'
 import { startMockLlmServer, type MockLlmServer, type RecordedRequest } from './server'
 import { LIVE_AGENT_FLOW_SCENARIOS } from '../agent-flow/liveScenarios'
+import { SessionSocket } from '../agent-flow/execute'
 
 const AGENT_TOOLS = [{ name: 'Bash' }, { name: 'Write' }, { name: 'Read' }]
 const SYSTEM = [{ type: 'text', text: 'You are an agent.\n - Primary working directory: /tmp/work/project\n' }]
@@ -386,6 +390,81 @@ describe('lean provenance request gate', () => {
       await gate.stop(true)
       await upstream.stop(true)
     }
+  })
+})
+
+describe('mock scenario lifecycle', () => {
+  const baseUrl = 'http://fixture.invalid'
+  const context = {
+    baseUrl, workRoot: '/fixture', configDir: '/fixture/config', artifactDir: '/fixture/artifacts', stepTimeoutMs: 250,
+    target: { providerId: 'fixture', providerName: 'Fixture', modelId: 'offline', host: baseUrl, source: 'fixture' },
+    async createSession() { return 'fixture' },
+    pinRuntime() {},
+  }
+
+  test.each(['cancelled', 'already cancelled', 'completed', 'disconnect'])('stop observes the current upstream: %s', async outcome => {
+    const socket = new SessionSocket(baseUrl, 'fixture')
+    using close = spyOn(socket, 'close')
+    const stream: RecordedRequest = {
+      path: '/v1/messages', stream: true, receivedAt: 0, body: agentRequest([]),
+      outcome: outcome === 'already cancelled' ? 'cancelled' : 'pending',
+    }
+    const requests: RecordedRequest[] = [{ ...stream, outcome: 'cancelled' }]
+    socket.send = frame => {
+      if (frame.type === 'user_message') {
+        requests.push(stream)
+        socket.messages.push({ type: 'content_delta', text: '1' })
+      } else if (frame.type === 'stop_generation') {
+        queueMicrotask(() => {
+          if (outcome === 'disconnect') socket.close()
+          stream.outcome = outcome === 'completed' ? 'completed' : 'cancelled'
+          socket.messages.push({ type: 'message_complete' })
+        })
+      }
+    }
+    const run = createMockOnlyRunners(requests)['mock-interrupt-closes-upstream']!({
+      ...context, async openSocket() { return socket },
+    })
+    if (outcome === 'cancelled') await run
+    else if (outcome === 'disconnect') await expect(run).rejects.toThrow('WebSocket closed')
+    else if (outcome === 'completed') await expect(run).rejects.toThrow('completed')
+    else await expect(run).rejects.toThrow('before stop')
+    expect(close).toHaveBeenCalled()
+  })
+
+  test('late MCP failure survives failed cleanup and releases both sessions and the listener', async () => {
+    using project = mkdtempDisposableSync(join(tmpdir(), 'agentmates-late-mcp-'))
+    const first = new Error('fixture turn failed')
+    const original = new SessionSocket(baseUrl, 'original')
+    const current = new SessionSocket(baseUrl, 'current')
+    using closeOriginal = spyOn(original, 'close')
+    using closeCurrent = spyOn(current, 'close').mockImplementation(() => { throw new Error('socket cleanup failed') })
+    original.send = () => { original.messages.push({ type: 'message_complete' }) }
+    current.send = () => { throw first }
+    let port = 0
+    let deletes = 0
+    using request = spyOn(globalThis, 'fetch').mockImplementation(offlineFetch(async (_url, init) => {
+      if (init?.method === 'DELETE') {
+        deletes++
+        throw new Error('fixture cleanup failed')
+      }
+      const { cwd, config } = JSON.parse(String(init?.body))
+      port = Number(new URL(config.url).port)
+      return Response.json({ server: { scope: 'local', projectPath: cwd } })
+    }))
+    let opens = 0
+    const run = createMockOnlyRunners([])['mock-mcp-late-reconnect']!({
+      ...context, workRoot: project.path,
+      async openSocket() { return opens++ === 0 ? original : current },
+    })
+    await expect(run).rejects.toBe(first)
+    expect(request).toHaveBeenCalledTimes(2)
+    expect(deletes).toBe(1)
+    expect(closeOriginal).toHaveBeenCalledTimes(1)
+    expect(closeCurrent).toHaveBeenCalledTimes(1)
+    expect(port).toBeGreaterThan(0)
+    const rebound = Bun.serve({ hostname: '127.0.0.1', port, fetch: () => new Response() })
+    await rebound.stop(true)
   })
 })
 
