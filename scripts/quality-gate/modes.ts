@@ -31,7 +31,7 @@ export function lanesForMode(mode: QualityGateMode, baselineTargets: BaselineTar
     {
       id: 'impact-report',
       title: 'Impact report',
-      description: 'Summarize changed areas, required local checks, and risk notes.',
+      description: 'Summarize changed areas, checks selected by impact, and risk notes.',
       kind: 'command',
       command: ['bun', 'run', 'check:impact'],
       requiredForModes: ['pr', 'baseline', 'release'],

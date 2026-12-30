@@ -74,8 +74,9 @@ function riskNotes(files: string[]) {
   return notes
 }
 
+const explicitFiles = parseListArg('--files')
 const { result, dependency, selectedBy, mobileRuntimeSmoke } = await localChangePlan(
-  parseListArg('--files'), parseListArg('--labels'), !process.argv.includes('--no-dependency-graph'),
+  explicitFiles, parseListArg('--labels'), !process.argv.includes('--no-dependency-graph'),
 )
 const testSignalStatus = result.labels.includes('allow-missing-tests') ? 'OVERRIDDEN' : 'BLOCKING'
 const signals = [
@@ -123,7 +124,12 @@ function printMarkdown() {
   }
 
   console.log('')
-  console.log('## Required local checks')
+  console.log('## Checks selected by impact')
+  console.log('In WSL, run targeted regressions and required project checks. Use this list to plan CI.')
+  if (explicitFiles.length > 0) {
+    console.log('This `--files` preview covers the specified paths. Review the full delivery scope before handoff.')
+  }
+  console.log('')
   for (const command of localCheckCommands(plan.checks)) {
     console.log(`- \`${command.join(' ')}\``)
   }

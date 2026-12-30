@@ -4,6 +4,7 @@ import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createSandboxedTestEnvironment, removeTestSandbox } from './test-environment'
+import { withWslSlot } from './wsl-heavy'
 
 export function mobileCheckEnvironment(home: string, source: NodeJS.ProcessEnv = process.env) {
   return createSandboxedTestEnvironment(home, {
@@ -38,4 +39,4 @@ export async function runMobileChecks(root = join(import.meta.dir, '..', '..')) 
   }
 }
 
-if (import.meta.main) process.exitCode = await runMobileChecks()
+if (import.meta.main) process.exitCode = await withWslSlot(runMobileChecks)

@@ -72,7 +72,9 @@ bun run check:impact
 
 ### 按改动范围补充测试
 
-`bun run check:impact` 列出受影响的检查，不要求在 WSL 逐项运行。先核对已有证据，再跑定向回归和仓库要求的专项。跨模块行为仍未覆盖时，说明缺口并补最小相关检查。环境问题修复后只复验受阻项，不把局部通过记作整套通过。除必跑专项外，整模块测试和全量构建仅在用户明确要求本地执行时运行。其余检查标明待 CI 验证，PR、主线和发布门禁不变。
+并行开发可用 `bun run check:impact --files 路径1,路径2` 预览本任务。交付前由负责人对完整差异运行 `bun run check:impact`。WSL 先复用有效证据，跑定向回归和必跑专项，跨模块只补缺口，修复后只复验受影响项。整模块测试和全量构建限必跑专项或用户明确要求，其余标明待 CI 验证。
+
+同一 WSL 发行版和用户下，`check:types`、`check:desktop`、`check:server`、`check:mobile`、`check:coverage`、`check:pr`、`quality:gate` 和桌面 `electron:package:dir` 用 `flock` 跨工作树排队。可按 Ctrl+C 取消等待。其他大型任务用 `bun run wsl:heavy <命令> [参数...]`，例如 `bun run wsl:heavy bun run check:native`。定向小测和影响预览直接运行。只改公开文档正文或链接时，先用 `npm --prefix site run check:docs` 核对内容。
 
 命令映射见 [local-checks.ts](https://github.com/LiuGuangHS/EchoFlow-AgentMates/blob/main/scripts/pr/local-checks.ts)，脚本定义见[根 package.json](https://github.com/LiuGuangHS/EchoFlow-AgentMates/blob/main/package.json)，各模式的组合见 [modes.ts](https://github.com/LiuGuangHS/EchoFlow-AgentMates/blob/main/scripts/quality-gate/modes.ts)。`bun run check:pr` 在策略检查放行后执行所选命令，跳过覆盖率。
 
@@ -104,7 +106,8 @@ PR 和主线在 `local_index_checks` 为真时，由 `policy-enforcement` 单独
   if [[ "$(node -p 'require("./package.json").devDependencies.typescript')" != "$(node -p 'require(process.argv[1]).devDependencies.typescript' "$candidate/package.json")" ]]; then
     migration=(--compiler-options-from "$candidate/tsconfig.json")
   fi
-  node --max-old-space-size=6144 "$candidate/scripts/pr/type-diagnostics.ts" \
+  bun --no-env-file "$candidate/scripts/pr/wsl-heavy.ts" \
+    node --max-old-space-size=6144 "$candidate/scripts/pr/type-diagnostics.ts" \
     --write-baseline "$TYPE_BASELINE" "${migration[@]}"
   cd "$candidate"
   bun run check:types --baseline "$TYPE_BASELINE"

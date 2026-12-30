@@ -62,7 +62,7 @@ bun run issue-router enqueue --input - <<'JSON'
 JSON
 ```
 
-上例候选只是输入形状示例，正式 baseline 必须提交已完整读取的所有候选。启用后的每轮两小时扫描处理全部符合创建边界和其他派单条件的 issue；发现五个就可领取五个，不设在办总数上限。同模块也可并行，每个 issue 使用独立会话和 worktree；modules 保留为影响范围记录，业务交叉在集成和审查时核对。`cover` 输入 number/covered_by/reference，记录有复现证据支持的重复覆盖；相似标题不足以判重。
+正式 baseline 提交已完整读取的全部候选。每两小时扫描并领取所有符合条件的 issue，同模块也可并行，每个 issue 使用独立会话和 worktree。modules 记录影响范围，业务交叉在集成和审查时核对。`cover` 用 number/covered_by/reference 记录有复现证据的重复覆盖，相似标题不足以判重。
 
 claim 前适配器按 issue、稳定分支、PR 和历史标记搜索所有相关会话/PR，记录完整结果。discovery.observed_at 取 15 分钟内的真实查询时间。owner 是本轮协调持有者的稳定不透明 ID。claim 返回 run 和 action。后续操作只传对应的 `run_id` / `owner` / `generation`（下称 token）及命令字段。
 
@@ -159,7 +159,7 @@ backup 使用 SQLite VACUUM INTO 生成一致快照，返回主目录 .issue-rou
 - issues：稳定 repository_id 与 issue number、真实创建时间、类别、当前状态、材料指纹、已投递指纹、重复覆盖关系。
 - runs：run_id、owner 与递增代次、client/host/session 引用、worktree、分支、PR、base/head、审查与 CI 版本、最后活动、阻塞和下一步。
 - inbox/outbox：已观察事件、待派单/续单动作、唯一 action_key、发送状态和真实结果。
-- resources：一个桌面冒烟名额、一个 main 合并名额；不同 issue 的在办数量与模块并发不设上限。
+- resources 保留一个桌面冒烟名额和一个 main 合并名额。不同 issue 的在办数量与模块并发不设上限。WSL 大型任务按[根规范](../../AGENTS.md#并行与交接)跨会话串行，等待资源时可继续独立开发和小测。
 - events/meta：状态历史、证据位置、扫描游标、仓库身份、配置与 schema 版本。
 
 核心约束是同一个 issue 最多一个 active run；历史任务可以保留。建议用唯一部分索引约束 active=1 的 repository_id/issue_number。等待审查、CI 和合并仍保留唯一 owner，不能因为执行会话已结束就重新开任务。
@@ -183,7 +183,7 @@ backup 使用 SQLite VACUUM INTO 生成一致快照，返回主目录 .issue-rou
 1. 确认目标仓库、专属 worktree、当前版本、git status、真实入口、环境与有效配置，读取适用的 AGENTS.md。保护已有修改，不操作其他会话的工作区。
 2. Bug：区分现象、预期与根因猜测，从原用户入口复现，优先建立修前失败的同区域回归；比较竞争假设，只修证据支持的原因，再以原条件复测。无法复现时继续缩小差异，明确代码路径、局部测试与原环境证据的区别。
 3. 功能：明确谁在什么条件下做什么动作、应看到什么结果；沿现有链路完成输入到输出，验证失败和关键边界。缺产品决策时只派“仅分析”任务，交付范围、方案和待决定事项，不能使用实施模板直接改代码。
-4. 在最终差异上按[PR 提交流程](../../docs/internals/contributing.md#pr-提交流程)完成 check:impact、本地定向回归和受影响模块验证；PR-ready 另需候选 SHA 对应的 Actions 证据，不默认在 WSL 跑 verify。持久化、桌面与跨进程变更仍遵守根规范的专项验证要求。路由器另要求所有 selected（包括 advisory）成功，见上文 CI 适配契约。
+4. 按[PR 提交流程](../../docs/internals/contributing.md#pr-提交流程)对最终差异运行 `bun run check:impact`，本地跑定向回归和必跑专项。PR-ready 需候选 SHA 对应的 Actions 证据，所有 selected（包括 advisory）均须成功，见上文 CI 适配契约。
 5. 测试隔离真实 HOME、用户配置和 provider，使用确定性 fixture/mock。记录实际执行的平台、命令、产物和 passed/failed/skipped/blocked/not run；未运行不计通过。
 6. 给独立审查者原始需求、验收、适用规则、准确版本、完整 diff（含新文件）和原始材料，不附作者预设的根因或正确性结论。审查期间冻结版本；执行者逐条核实发现、修复，再跑受影响检查。后续代码变化使旧证据失效时补审与复测。
 
@@ -211,7 +211,7 @@ CI 失败回到原执行者、原 PR，同一版本同一次失败不重复派�
 
 当前 head 的 CI 全绿后，执行者向管家报告准确 PR、head/base 和 CI 证据，等待管家通过唯一协调入口授予该 PR 与 expected_head 的一个 main 合并名额，不能自行授权。前一个 PR 合入后，后一个重新检查最新 main；必要时集成、检查业务交叉影响、复验、更新原 PR 并等待新 CI。只有当前版本的验证、独立审查和必需 CI 满足要求，才由已获该次授权的执行者携带 expected_head 条件执行 merge，不绕过仓库保护；head 变化须重新核对授权。head 条件不能锁 base；自动合并启用前还要核实服务端最新分支要求或 merge queue，不能用本地串行假装约束了所有人工并发写入。
 
-合并结果未知时查询 PR merged 状态与 merge SHA，再对账。合入后执行者继续跟踪 main 的 CI 到终态，并验证原用户场景，保存真实证据；两者满足后才 complete 和结束任务。失败保持原 issue 的负责人并处理相关问题、报告阻塞，不自动回滚或另开重复实现。若发现外部已经合并，如实记录实际 actor、时间、head、merge SHA 和来源，继续合入后核验，不补造历史合并授权或发送动作，也不再次合并；CLI 无对应对账能力时保留 owner 并交管家协调修复。未交接的工作区不清理，完成后按授权由所属会话归档。
+合并结果未知时查询 PR merged 状态与 merge SHA，再对账。合入后执行者继续跟踪 main 的 CI 到终态，并验证原用户场景，保存真实证据；两者满足后才 complete 和结束任务。失败保持原 issue 的负责人并处理相关问题、报告阻塞，不自动回滚或另开重复实现。若发现外部已经合并，如实记录实际 actor、时间、head、merge SHA 和来源，继续合入后核验，不补造历史合并授权或发送动作，也不再次合并；CLI 无对应对账能力时保留 owner 并交管家协调修复。未交接的工作区不清理。完成后由所属会话按授权清理，复用 Git 和已有恢复点，按需补存独有内容。
 
 外部合并且没有既有 merge 动作时，使用 observe-external-merge。适配器重新读取 GitHub 的真实 merged 状态、merge SHA、actor 和时间，并用 Git/GitHub compare 核实 merge 是当前 main 的祖先；source/reference 和 ancestry_reference 指向这些真实结果，不能由 issue 文本提供。先 observe-main 登记最新 main，再传 main_sha；head/base 仍使用该 run 原先记录的 PR 版本，不能为适应当前 main 而猜改版本。CLI 校验这些规范化事实的身份、版本与新鲜度，不联网替代适配器查询。
 

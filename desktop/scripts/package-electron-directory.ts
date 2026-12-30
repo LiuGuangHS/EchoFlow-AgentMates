@@ -127,5 +127,6 @@ export function packageElectronDirectory({
 
 if (import.meta.main) {
   if (process.argv.length > 2) throw new Error('electron:package:dir accepts no arguments; use release entrypoints for cross-platform packaging')
-  packageElectronDirectory()
+  const { withWslSlot } = await import('../../scripts/pr/wsl-heavy')
+  process.exitCode = await withWslSlot(packageElectronDirectory)
 }

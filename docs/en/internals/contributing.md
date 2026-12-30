@@ -72,7 +72,9 @@ When local policy needs an exception decision but lacks a trusted PR author and 
 
 ### Area-Specific Checks
 
-`bun run check:impact` identifies affected checks. It is not a list of commands to run on WSL. Review existing evidence first, then run focused regressions and the repository's required checks. If cross-module behavior remains untested, state the gap and run the smallest check that covers it. After fixing an environment problem, rerun only the blocked cases. Do not report a partial pass as a full suite pass. Unless required by the repository, run entire module suites and full builds locally only on explicit user request. Mark outstanding checks as pending CI. PR, main and release gates remain unchanged.
+Use `bun run check:impact --files path1,path2` to preview one task. Before delivery, the owner runs `bun run check:impact` on the full diff. On WSL, reuse valid evidence, run focused regressions and required checks, and cover any remaining cross-module gaps. After a fix, rerun only affected cases. Reserve entire module suites and full builds for required checks or an explicit user request. Mark outstanding checks as pending CI.
+
+On WSL, `check:types`, `check:desktop`, `check:server`, `check:mobile`, `check:coverage`, `check:pr`, `quality:gate` and the desktop `electron:package:dir` use `flock` to queue across worktrees for the same user and distribution. Press Ctrl+C to cancel a wait. For other heavy jobs, use `bun run wsl:heavy <command> [args...]`, for example `bun run wsl:heavy bun run check:native`. Run focused tests and impact previews directly. For public documentation text or link edits, start with `npm --prefix site run check:docs`.
 
 See [local-checks.ts](https://github.com/LiuGuangHS/EchoFlow-AgentMates/blob/main/scripts/pr/local-checks.ts) for the command mapping, the root [package.json](https://github.com/LiuGuangHS/EchoFlow-AgentMates/blob/main/package.json) for script definitions and [modes.ts](https://github.com/LiuGuangHS/EchoFlow-AgentMates/blob/main/scripts/quality-gate/modes.ts) for the checks in each mode. Once policy permits execution, `bun run check:pr` runs the selected commands and skips coverage.
 
@@ -104,7 +106,8 @@ Start at the candidate root. Set `BASE_DIR` to the absolute path of the clean ba
   if [[ "$(node -p 'require("./package.json").devDependencies.typescript')" != "$(node -p 'require(process.argv[1]).devDependencies.typescript' "$candidate/package.json")" ]]; then
     migration=(--compiler-options-from "$candidate/tsconfig.json")
   fi
-  node --max-old-space-size=6144 "$candidate/scripts/pr/type-diagnostics.ts" \
+  bun --no-env-file "$candidate/scripts/pr/wsl-heavy.ts" \
+    node --max-old-space-size=6144 "$candidate/scripts/pr/type-diagnostics.ts" \
     --write-baseline "$TYPE_BASELINE" "${migration[@]}"
   cd "$candidate"
   bun run check:types --baseline "$TYPE_BASELINE"

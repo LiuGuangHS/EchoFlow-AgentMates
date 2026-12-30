@@ -8,6 +8,7 @@ import { basename, delimiter, dirname, isAbsolute, join } from 'node:path'
 const SAFE_INHERITED_ENV_NAMES = new Set([
   'CI',
   'COMSPEC',
+  'ECHOFLOW_WSL_HEAVY_PID',
   'GITHUB_ACTIONS',
   'HOME',
   'LANG',

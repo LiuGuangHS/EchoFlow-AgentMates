@@ -343,6 +343,22 @@ describe('runQualityGate', () => {
     }
   })
 
+  test('impact reports omit the --files preview when Git discovers the changes', () => {
+    const f = fixture()
+    try {
+      writeFileSync(join(f.root, 'tracked'), 'changed\n')
+      const args = ['--no-env-file', join(import.meta.dir, '../pr/impact-report.ts'), '--no-dependency-graph']
+      const markdown = execFileSync(process.execPath, args, {
+        cwd: f.root,
+        env: createSandboxedTestEnvironment(join(f.dir, 'home'), { PR_BASE_REF: 'HEAD' }),
+        encoding: 'utf8',
+      })
+      expect(markdown).toContain('Changed files: 1')
+      expect(markdown).toContain('## Checks selected by impact')
+      expect(markdown).not.toContain('--files')
+    } finally { rmSync(f.dir, { recursive: true, force: true }) }
+  })
+
   test('one harness policy decision runs both commands and a retry cannot reuse the previous plan', async () => {
     const f = fixture()
     try {
@@ -356,7 +372,12 @@ describe('runQualityGate', () => {
         'impact-report', 'public-content-checks', 'harness-checks', 'harness-audit',
       ])
       expect(report.impact?.requiredChecks).toEqual(['`bun run --cwd harness test`', '`bun run audit:harness`'])
-      expect(readFileSync(report.results[0].logPath!, 'utf8')).toContain('## Required local checks')
+      const markdown = readFileSync(report.results[0].logPath!, 'utf8')
+      expect(markdown).toContain('## Checks selected by impact')
+      expect(markdown).not.toContain('## Required local checks')
+      expect(markdown).toContain('targeted regressions and required project checks')
+      expect(markdown).toContain('`--files` preview')
+      expect(markdown).toContain('full delivery scope')
 
       const retry = await runQualityGateLanes(f.options, [{ ...impact, command: [process.execPath, '--version'] }])
       expect(retry.report.status).toBe('failed')
@@ -1188,6 +1209,11 @@ describe('renderMarkdownReport', () => {
 
     const markdown = renderMarkdownReport(report)
     expect(markdown).toContain('Changed files: 3')
+    expect(markdown).toContain('### Checks selected by impact')
+    expect(markdown).toContain('- `bun run check:desktop`')
+    expect(markdown).not.toMatch(/required local checks/i)
+    expect(lanesForMode('pr').find(lane => lane.id === 'impact-report')?.description)
+      .toContain('checks selected by impact')
     expect(markdown).toContain('| Desktop React | passed | 82% (82/100)')
     expect(markdown).toContain('Coverage report markdown: /tmp/coverage-report.md')
 

@@ -139,6 +139,7 @@ describe('offline test environment', () => {
     }, {
       Path: '/usr/bin',
       CI: 'true',
+      ECHOFLOW_WSL_HEAVY_PID: '2718',
       DATABASE_URL: 'postgres://user:secret@database.example/app',
       GITHUB_TOKEN: 'real-token',
       ANTHROPIC_API_KEY: 'real-key',
@@ -155,6 +156,7 @@ describe('offline test environment', () => {
 
     expect(environment.PATH).toBe('/usr/bin')
     expect(environment.CI).toBe('true')
+    expect(environment.ECHOFLOW_WSL_HEAVY_PID).toBe('2718')
     expect(environment.HOME).toBe('/tmp/test-home')
     expect(environment.Home).toBeUndefined()
     expect(environment.XDG_CONFIG_HOME).toBe('/tmp/test-home/.config')

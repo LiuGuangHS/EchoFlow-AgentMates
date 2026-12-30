@@ -108,7 +108,7 @@ export function renderMarkdownReport(report: QualityGateReport) {
     lines.push(`- Labels: ${report.impact.labels.length ? report.impact.labels.join(', ') : 'none'}`)
     lines.push(`- Blocked by policy: ${report.impact.blocked === undefined ? 'unknown' : report.impact.blocked ? 'yes' : 'no'}`)
     lines.push('')
-    renderSummaryList(lines, 'Required Local Checks', report.impact.requiredChecks)
+    renderSummaryList(lines, 'Checks selected by impact', report.impact.requiredChecks)
     renderSummaryList(lines, 'Test Coverage Signals', report.impact.testCoverageSignals)
     renderSummaryList(lines, 'Risk Notes', report.impact.riskNotes)
   } else {
