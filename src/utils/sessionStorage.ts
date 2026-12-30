@@ -34,6 +34,7 @@ import { builtInCommandNames } from '../commands.js'
 import { COMMAND_NAME_TAG, TICK_TAG } from '../constants/xml.js'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from '../services/analytics/growthbook.js'
 import * as sessionIngress from '../services/api/sessionIngress.js'
+import { FILE_READ_TOOL_NAME } from '../tools/FileReadTool/prompt.js'
 import { REPL_TOOL_NAME } from '../tools/REPLTool/constants.js'
 import {
   type AgentId,
@@ -80,7 +81,7 @@ import { getBranch } from './git.js'
 import { gracefulShutdownSync, isShuttingDown } from './gracefulShutdown.js'
 import { parseJSONL } from './json.js'
 import { logError } from './log.js'
-import { extractTag, isCompactBoundaryMessage } from './messages.js'
+import { extractTag, isCompactBoundaryMessage, isToolUseRequestMessage } from './messages.js'
 import type { EffortLevel } from './effort.js'
 import { sanitizePath } from './path.js'
 import type { PermissionMode } from './permissions/PermissionMode.js'
@@ -2338,43 +2339,49 @@ function applyPreservedSegmentRelinks(
   // no-op (walk stops at headUuid, doesn't need the relink to run first).
   const preservedUuids = new Set<UUID>()
   if (segIsLive) {
-    const walkSeen = new Set<UUID>()
+    const segment: TranscriptMessage[] = []
     let cur = messages.get(lastSeg.tailUuid)
-    let reachedHead = false
-    while (cur && !walkSeen.has(cur.uuid)) {
-      walkSeen.add(cur.uuid)
+    while (cur && !preservedUuids.has(cur.uuid)) {
       preservedUuids.add(cur.uuid)
-      if (cur.uuid === lastSeg.headUuid) {
-        reachedHead = true
-        break
-      }
+      segment.push(cur)
+      if (cur.uuid === lastSeg.headUuid) break
       cur = cur.parentUuid ? messages.get(cur.parentUuid) : undefined
     }
-    if (!reachedHead) {
-      // tail→head walk broke — a UUID in the preserved segment isn't in the
-      // transcript. Returning here skips the prune below, so resume loads
-      // the full pre-compact history. Known cause: mid-turn-yielded
-      // attachment pushed to mutableMessages but never recordTranscript'd
-      // (SDK subprocess restarted before next turn's qe:420 flush).
+    const head = segment.at(-1)
+    const anchorIndex = entryIndex.get(lastSeg.anchorUuid)
+    if (
+      !head ||
+      head.uuid !== lastSeg.headUuid ||
+      anchorIndex === undefined ||
+      anchorIndex < absoluteLastBoundaryIdx ||
+      preservedUuids.has(lastSeg.anchorUuid)
+    ) {
+      // An incomplete segment or a missing, pruned or cyclic anchor cannot
+      // be spliced safely. Leave the pre-compact chain available for resume.
       logEvent('tengu_relink_walk_broken', {
         tailInTranscript: messages.has(lastSeg.tailUuid),
         headInTranscript: messages.has(lastSeg.headUuid),
         anchorInTranscript: messages.has(lastSeg.anchorUuid),
-        walkSteps: walkSeen.size,
+        walkSteps: preservedUuids.size,
         transcriptSize: messages.size,
       })
       return
     }
-  }
-
-  if (segIsLive) {
-    const head = messages.get(lastSeg.headUuid)
-    if (head) {
-      messages.set(lastSeg.headUuid, {
-        ...head,
-        parentUuid: lastSeg.anchorUuid,
-      })
+    // The single parent walk misses parallel tool calls and their results.
+    // Preserve them before pruning so resume can rebuild the full response.
+    const inserts = parallelToolInserts(messages, segment.reverse(), preservedUuids)
+    for (const entries of inserts.values()) {
+      for (const entry of entries) {
+        preservedUuids.add(entry.uuid)
+        // Older writers attached every block to the prompt. When the head
+        // moves to the summary its peers would lose that common parent.
+        if (head.type === 'assistant' && entry.type === 'assistant' && entry.parentUuid === head.parentUuid) {
+          messages.set(entry.uuid, { ...entry, parentUuid: head.uuid })
+        }
+      }
     }
+
+    messages.set(head.uuid, { ...head, parentUuid: lastSeg.anchorUuid })
     // Tail-splice: anchor's other children → tail. No-op if already pointing
     // at tail (the useLogMessages race case).
     for (const [uuid, msg] of messages) {
@@ -2387,7 +2394,7 @@ function applyPreservedSegmentRelinks(
     // dedup-skipped. Without this, resume → immediate autocompact spiral.
     for (const uuid of preservedUuids) {
       const msg = messages.get(uuid)
-      if (msg?.type !== 'assistant') continue
+      if (msg?.type !== 'assistant' || !msg.message?.usage) continue
       messages.set(uuid, {
         ...msg,
         message: {
@@ -2568,17 +2575,75 @@ export function buildConversationChain(
       : undefined
   }
   transcript.reverse()
-  return recoverOrphanedParallelToolResults(messages, transcript, seen)
+  const inserts = parallelToolInserts(messages, transcript, seen)
+  if (!inserts.size) return transcript
+  const result: TranscriptMessage[] = []
+  for (const m of transcript) {
+    result.push(m)
+    const toInsert = inserts.get(m.uuid)
+    if (toInsert) result.push(...toInsert)
+  }
+  logEvent('tengu_chain_parallel_tr_recovered', {
+    recovered_count: result.length - transcript.length,
+  })
+  return result
+}
+
+// The provider can reuse its response ID. Without either identifier, only
+// results pointing to this exact row can be attributed to the response.
+function assistantResponseKey(row: AssistantMessage): string {
+  const id = row.message?.id
+  if (!id && !row.requestId) return row.uuid
+  return JSON.stringify([id || null, row.requestId || null])
+}
+
+function sameTranscriptThread(left: TranscriptMessage, right: TranscriptMessage): boolean {
+  return (
+    Boolean(left.isSidechain) === Boolean(right.isSidechain) &&
+    (!left.isSidechain || left.agentId === right.agentId) &&
+    (!left.sessionId || !right.sessionId || left.sessionId === right.sessionId)
+  )
+}
+
+function sortTranscriptSiblings(rows: TranscriptMessage[]): void {
+  // Missing legacy timestamps and ties retain append order.
+  if (rows.length < 2 || !rows.every(row => typeof row.timestamp === 'string')) return
+  rows.sort((a, b) => a.timestamp.localeCompare(b.timestamp))
+}
+
+function hasToolResultContent(
+  content: UserMessage['message']['content'],
+  matches?: (id: string) => boolean,
+): boolean {
+  if (!Array.isArray(content)) return false
+  return content.some(block =>
+    block?.type === 'tool_result' &&
+    typeof block.tool_use_id === 'string' &&
+    (!matches || matches(block.tool_use_id)),
+  )
+}
+
+// FileReadTool emits the PDF, extracted pages or image dimensions in a
+// separate meta message. Other tools can identify their supplement explicitly.
+function isToolSupplement(row: UserMessage): boolean {
+  if (!row.isMeta || row.isCompactSummary) return false
+  if (row.sourceToolUseID) return true
+  const content = row.message?.content
+  if (typeof content === 'string') return content.startsWith('[Image: original ')
+  return (
+    Array.isArray(content) && content.length > 0 &&
+    content.every(block => block?.type === 'document' || block?.type === 'image')
+  )
 }
 
 /**
  * Post-pass for buildConversationChain: recover sibling assistant blocks and
  * tool_results that the single-parent walk orphaned.
  *
- * Streaming (claude.ts:~2024) emits one AssistantMessage per content_block_stop
+ * Streaming emits one AssistantMessage per content_block_stop
  * — N parallel tool_uses → N messages, distinct uuid, same message.id. Each
  * tool_result's sourceToolAssistantUUID points to its own one-block assistant,
- * so insertMessageChain's override (line ~894) writes each TR's parentUuid to a
+ * so insertMessageChain's override writes each TR's parentUuid to a
  * DIFFERENT assistant. The topology is a DAG; the walk above is a linked-list
  * traversal and keeps only one branch.
  *
@@ -2593,99 +2658,145 @@ export function buildConversationChain(
  * Read-side fix: the write topology is already on disk for old transcripts;
  * this recovery pass handles them.
  */
-function recoverOrphanedParallelToolResults(
-  messages: Map<UUID, TranscriptMessage>,
-  chain: TranscriptMessage[],
-  seen: Set<UUID>,
-): TranscriptMessage[] {
-  type ChainAssistant = Extract<TranscriptMessage, { type: 'assistant' }>
-  const chainAssistants = chain.filter(
-    (m): m is ChainAssistant => m.type === 'assistant',
-  )
-  if (chainAssistants.length === 0) return chain
-
-  // Anchor = last on-chain member of each sibling group. chainAssistants is
-  // already in chain order, so later iterations overwrite → last wins.
-  const anchorByMsgId = new Map<string, ChainAssistant>()
-  for (const a of chainAssistants) {
-    if (a.message.id) anchorByMsgId.set(a.message.id, a)
-  }
-
-  // O(n) precompute: sibling groups and TR index.
-  // TRs indexed by parentUuid — insertMessageChain:~894 already wrote that
-  // as the srcUUID, and --fork-session strips srcUUID but keeps parentUuid.
-  const siblingsByMsgId = new Map<string, TranscriptMessage[]>()
-  const toolResultsByAsst = new Map<UUID, TranscriptMessage[]>()
-  for (const m of messages.values()) {
-    if (m.type === 'assistant' && m.message.id) {
-      const group = siblingsByMsgId.get(m.message.id)
-      if (group) group.push(m)
-      else siblingsByMsgId.set(m.message.id, [m])
-    } else if (
-      m.type === 'user' &&
-      m.parentUuid &&
-      Array.isArray(m.message.content) &&
-      m.message.content.some(b => b.type === 'tool_result')
-    ) {
-      const group = toolResultsByAsst.get(m.parentUuid)
-      if (group) group.push(m)
-      else toolResultsByAsst.set(m.parentUuid, [m])
-    }
-  }
-
-  // For each message.id group touching the chain: collect off-chain siblings,
-  // then off-chain TRs for ALL members. Splice right after the last on-chain
-  // member so the group stays contiguous for normalizeMessagesForAPI's merge
-  // and every TR lands after its tool_use.
-  const processedGroups = new Set<string>()
+function parallelToolInserts(
+  messages: ReadonlyMap<UUID, TranscriptMessage>,
+  chain: readonly TranscriptMessage[],
+  seen: ReadonlySet<UUID>,
+): Map<UUID, TranscriptMessage[]> {
   const inserts = new Map<UUID, TranscriptMessage[]>()
-  let recoveredCount = 0
-  for (const asst of chainAssistants) {
-    const msgId = asst.message.id
-    if (!msgId || processedGroups.has(msgId)) continue
-    processedGroups.add(msgId)
+  if (seen.size === messages.size) return inserts
 
-    // A provider message ID can recur in a fork or a sidechain. Keep real
-    // inherited ancestors, but don't splice unrelated blocks into this turn.
-    const anchor = anchorByMsgId.get(msgId)!
-    const sameTurn = (m: TranscriptMessage) =>
-      Boolean(m.isSidechain) === Boolean(anchor.isSidechain) &&
-      (!m.sessionId || !anchor.sessionId || m.sessionId === anchor.sessionId)
-    const group = (siblingsByMsgId.get(msgId) ?? [asst]).filter(sameTurn)
-    const orphanedSiblings = group.filter(s => !seen.has(s.uuid))
-    const orphanedTRs: TranscriptMessage[] = []
-    for (const member of group) {
-      const trs = toolResultsByAsst.get(member.uuid)
-      if (!trs) continue
-      for (const tr of trs) {
-        if (!seen.has(tr.uuid) && sameTurn(tr)) orphanedTRs.push(tr)
+  type UserRow = Extract<TranscriptMessage, { type: 'user' }>
+  type ToolResponse = {
+    key: string
+    anchor: TranscriptMessage
+    calls: Map<string, string>
+    answered: Set<string>
+    siblings: TranscriptMessage[]
+    results: UserRow[]
+  }
+  const responses: ToolResponse[] = []
+  const byMember = new Map<UUID, ToolResponse>()
+  const childByParent = new Map<UUID, AssistantMessage>()
+  const supplements = new Map<UUID, UserRow[]>()
+
+  function collectCalls(group: ToolResponse, message: AssistantMessage) {
+    if (!Array.isArray(message.message?.content)) return
+    for (const block of message.message.content) {
+      if (block?.type === 'tool_use' && typeof block.id === 'string') {
+        group.calls.set(block.id, block.name)
       }
     }
-    if (orphanedSiblings.length === 0 && orphanedTRs.length === 0) continue
-
-    // Timestamp sort keeps content-block / completion order; stable-sort
-    // preserves JSONL write order on ties.
-    orphanedSiblings.sort((a, b) => a.timestamp.localeCompare(b.timestamp))
-    orphanedTRs.sort((a, b) => a.timestamp.localeCompare(b.timestamp))
-
-    const recovered = [...orphanedSiblings, ...orphanedTRs]
-    for (const r of recovered) seen.add(r.uuid)
-    recoveredCount += recovered.length
-    inserts.set(anchor.uuid, recovered)
   }
 
-  if (recoveredCount === 0) return chain
-  logEvent('tengu_chain_parallel_tr_recovered', {
-    recovered_count: recoveredCount,
-  })
-
-  const result: TranscriptMessage[] = []
-  for (const m of chain) {
-    result.push(m)
-    const toInsert = inserts.get(m.uuid)
-    if (toInsert) result.push(...toInsert)
+  function missingResult(group: ToolResponse, id: string): boolean {
+    return group.calls.has(id) && !group.answered.has(id)
   }
-  return result
+
+  // A gateway can reuse an ID even for the final answer in the same turn.
+  // Anchor a result at the contiguous assistant blocks that issued its call.
+  // A later block following a result must not move that insertion point.
+  for (const row of chain) {
+    if (row.type === 'assistant') {
+      const key = assistantResponseKey(row)
+      let group = row.parentUuid ? byMember.get(row.parentUuid) : undefined
+      if (
+        !group ||
+        group.key !== key ||
+        group.anchor.uuid !== row.parentUuid ||
+        !sameTranscriptThread(group.anchor, row)
+      ) {
+        group = { key, anchor: row, calls: new Map(), answered: new Set(), siblings: [], results: [] }
+        responses.push(group)
+      }
+      group.anchor = row
+      byMember.set(row.uuid, group)
+      if (row.parentUuid) childByParent.set(row.parentUuid, row)
+      collectCalls(group, row)
+    } else if (row.type === 'user' && row.parentUuid && Array.isArray(row.message?.content)) {
+      const parent = byMember.get(row.parentUuid)
+      if (!parent || !sameTranscriptThread(parent.anchor, row)) continue
+      // Selected results win over earlier retries, including mixed rows.
+      for (const block of row.message.content) {
+        if (block?.type !== 'tool_result') continue
+        parent.answered.add(block.tool_use_id)
+        byMember.set(row.uuid, parent)
+      }
+    }
+  }
+
+  if (responses.length === 0) return inserts
+
+  // Parents precede children. A fast result can be the parent of a later
+  // streamed block. In forked sessions only parentUuid survives the copy.
+  for (const row of messages.values()) {
+    if (seen.has(row.uuid) || !row.parentUuid) continue
+    let group = byMember.get(row.parentUuid)
+    if (row.type === 'assistant') {
+      const key = assistantResponseKey(row)
+      const followsResult = group && messages.get(row.parentUuid)?.type === 'user'
+      if (key !== group?.key || (followsResult && seen.has(row.parentUuid))) {
+        // Some older writers attached every block to the same prompt.
+        // A reused response ID alone cannot distinguish a later retry.
+        const peer = childByParent.get(row.parentUuid)
+        if (!peer || assistantResponseKey(peer) !== key) continue
+        if (!row.requestId && (!row.timestamp || row.timestamp !== peer.timestamp)) continue
+        group = byMember.get(peer.uuid)
+      } else if (!row.requestId && followsResult) {
+        // A different answer may follow the orphaned result. A legacy ID
+        // alone can bridge interleaved calls, but cannot identify that answer.
+        if (!Array.isArray(row.message?.content) || !isToolUseRequestMessage(row)) continue
+      }
+    }
+    if (!group || !sameTranscriptThread(group.anchor, row)) continue
+    if (row.type === 'assistant') {
+      group.siblings.push(row)
+      collectCalls(group, row)
+    } else if (
+      row.type === 'user' &&
+      hasToolResultContent(row.message?.content, id => missingResult(group, id))
+    ) {
+      // A rejected result must not become a bridge to an abandoned answer.
+      group.results.push(row)
+    } else if (row.type === 'user' && isToolSupplement(row)) {
+      const children = supplements.get(row.parentUuid)
+      if (children) children.push(row)
+      else supplements.set(row.parentUuid, [row])
+      continue
+    } else {
+      continue
+    }
+    byMember.set(row.uuid, group)
+  }
+
+  for (const group of responses) {
+    const { anchor, siblings, results } = group
+    if (!siblings.length && !results.length) continue
+    sortTranscriptSiblings(siblings)
+    sortTranscriptSiblings(results)
+    for (const result of results) {
+      if (!Array.isArray(result.message.content)) continue
+      const kept = new Set<string>()
+      let hasRead = false
+      const content = result.message.content.filter(block => {
+        if (block?.type !== 'tool_result') return true
+        if (!missingResult(group, block.tool_use_id)) return false
+        group.answered.add(block.tool_use_id)
+        if (!block.is_error) {
+          kept.add(block.tool_use_id)
+          if (group.calls.get(block.tool_use_id) === FILE_READ_TOOL_NAME) hasRead = true
+        }
+        return true
+      })
+      if (!hasToolResultContent(content)) continue
+      siblings.push({ ...result, message: { ...result.message, content } })
+      for (const child of supplements.get(result.uuid) ?? []) {
+        if (child.sourceToolUseID ? kept.has(child.sourceToolUseID) : hasRead) siblings.push(child)
+      }
+    }
+    if (siblings.length) inserts.set(anchor.uuid, siblings)
+  }
+  return inserts
 }
 
 /**
@@ -3786,24 +3897,17 @@ async function scanPreBoundaryMetadata(
  */
 
 /**
- * Disambiguate multiple `"uuid":"<36>","timestamp":"` matches in one line by
- * finding the one at JSON nesting depth 1. String-aware brace counter:
+ * Find a candidate field at JSON nesting depth 1. String-aware brace counter:
  * `{`/`}` inside string values don't count; `\"` and `\\` inside strings are
  * handled. Candidates is sorted ascending (the scan loop produces them in
- * byte order). Returns the first depth-1 candidate, or the last candidate if
- * none are at depth 1 (shouldn't happen for well-formed JSONL — depth-1 is
- * where the top-level object's fields live).
- *
- * Only called when ≥2 suffix matches exist (agent_progress with a nested
- * Message, or mcpMeta with a coincidentally-suffixed object). Cost is
- * O(max(candidates) - lineStart) — one forward byte pass, stopping at the
- * first depth-1 hit.
+ * byte order). Stop at the first top-level match. Nested messages and tool
+ * metadata may use both uuid and isSidechain.
  */
-function pickDepthOneUuidCandidate(
+function pickDepthOneCandidate(
   buf: Buffer,
   lineStart: number,
   candidates: number[],
-): number {
+): number | undefined {
   const QUOTE = 0x22
   const BACKSLASH = 0x5c
   const OPEN_BRACE = 0x7b
@@ -3827,7 +3931,7 @@ function pickDepthOneUuidCandidate(
     else if (b === OPEN_BRACE) depth++
     else if (b === CLOSE_BRACE) depth--
   }
-  return candidates.at(-1)!
+  return undefined
 }
 
 function walkChainBeforeParse(buf: Buffer): Buffer {
@@ -3904,7 +4008,7 @@ function walkChainBeforeParse(buf: Buffer): Buffer {
         from = next + KEY_LEN
       }
       const uk = suffixN
-        ? pickDepthOneUuidCandidate(buf, pos, suffixN)
+        ? pickDepthOneCandidate(buf, pos, suffixN) ?? suffixN.at(-1)!
         : suffix0 >= 0
           ? suffix0
           : firstAny
@@ -3930,32 +4034,40 @@ function walkChainBeforeParse(buf: Buffer): Buffer {
   let leafSlot = -1
   for (let i = msgIdx.length - 3; i >= 0; i -= 3) {
     const sc = buf.indexOf(SIDECHAIN_TRUE, msgIdx[i]!)
-    if (sc === -1 || sc >= msgIdx[i + 1]!) {
+    if (
+      sc === -1 ||
+      sc >= msgIdx[i + 1]! ||
+      pickDepthOneCandidate(buf, msgIdx[i]!, [sc]) === undefined
+    ) {
       leafSlot = i
       break
     }
   }
   if (leafSlot < 0) return buf
 
-  // Walk parentUuid to root. Collect kept-message line starts and sum their
+  function parentSlot(slot: number): number | undefined {
+    const start = msgIdx[slot + 2]!
+    if (start < 0) return undefined
+    return uuidToSlot.get(buf.toString('latin1', start, start + UUID_LEN))
+  }
+
+  // Walk parentUuid to root. Collect kept-message slots and sum their
   // byte lengths so we can decide whether the concat is worth it. A dangling
   // parent (uuid not in file) is the normal termination for forked sessions
   // and post-boundary chains -- same semantics as buildConversationChain.
   // Correctness against index poisoning rests on the timestamp suffix check
   // above: a nested `"uuid":"` match without the suffix never becomes uk.
-  const seen = new Set<number>()
-  const chain = new Set<number>()
+  // Map each ancestor to its selected child so direct siblings can be
+  // recognized before dropping the other branches.
+  const chain = new Map<number, number | undefined>()
   let chainBytes = 0
   let slot: number | undefined = leafSlot
-  while (slot !== undefined) {
-    if (seen.has(slot)) break
-    seen.add(slot)
-    chain.add(msgIdx[slot]!)
+  let child: number | undefined
+  while (slot !== undefined && !chain.has(slot)) {
+    chain.set(slot, child)
     chainBytes += msgIdx[slot + 1]! - msgIdx[slot]!
-    const parentStart = msgIdx[slot + 2]!
-    if (parentStart < 0) break
-    const parent = buf.toString('latin1', parentStart, parentStart + UUID_LEN)
-    slot = uuidToSlot.get(parent)
+    child = slot
+    slot = parentSlot(slot)
   }
 
   // parseJSONL cost scales with bytes, not entry count. A session can have
@@ -3970,6 +4082,73 @@ function walkChainBeforeParse(buf: Buffer): Buffer {
   // winning side.
   if (len - chainBytes < len >> 1) return buf
 
+  // Leave possible parallel branches for parallelToolInserts. A large
+  // discarded user prompt can be rejected without decoding its contents.
+  const markers = ['"assistant"', '"progress"', '"tool_result"', '"isMeta"'].map(key => Buffer.from(key))
+  function branchEntry(slot: number) {
+    const bytes = buf.subarray(msgIdx[slot], msgIdx[slot + 1])
+    if (!markers.some(marker => bytes.includes(marker))) return
+    return parseJSONL<TranscriptMessage | LegacyProgressEntry>(bytes)[0]
+  }
+
+  // Only inspect a selected ancestor when another branch points at it.
+  // Bridge through progress and interleaved results, caching each hop.
+  const responses = new Map<number, string | null>()
+  function responseAt(slot: number): string | null {
+    const cached = responses.get(slot)
+    if (cached !== undefined) return cached
+    let key: string | null = null
+    const path: number[] = []
+    while (!responses.has(slot)) {
+      path.push(slot)
+      const row = branchEntry(slot)
+      if (row?.type === 'assistant' && row.message) {
+        key = assistantResponseKey(row)
+        break
+      }
+      if (row?.type !== 'progress' && !(row?.type === 'user' && hasToolResultContent(row.message?.content))) {
+        break
+      }
+      const parent = parentSlot(slot)
+      if (parent === undefined || parent >= slot) break
+      slot = parent
+    }
+    key = responses.get(slot) ?? key
+    for (const member of path) responses.set(member, key)
+    return key
+  }
+  for (let i = 0; i < msgIdx.length; i += 3) {
+    if (chain.has(i)) continue
+    const parent = parentSlot(i)
+    if (parent === undefined || (!chain.has(parent) && !responses.has(parent))) continue
+    let key = responseAt(parent)
+    const peer = chain.get(parent)
+    if (!key && peer === undefined) continue
+    const row = branchEntry(i)
+    if (row?.type === 'progress' && key) {
+      responses.set(i, key)
+      continue
+    }
+    if (row?.type === 'assistant' && row.message) {
+      const own = assistantResponseKey(row)
+      if (key !== own && (peer === undefined || responseAt(peer) !== own)) continue
+      key = own
+    } else if (
+      !key ||
+      row?.type !== 'user' ||
+      !(hasToolResultContent(row.message?.content) || isToolSupplement(row))
+    ) {
+      continue
+    }
+    responses.set(i, key)
+    // Keep only progress rows that actually link a recovered message.
+    let member: number | undefined = i
+    while (member !== undefined && !chain.has(member)) {
+      chain.set(member, undefined)
+      member = parentSlot(member)
+    }
+  }
+
   // Merge chain entries with metadata in original file order. Both msgIdx and
   // metaRanges are already sorted by offset; interleave them into subarray
   // views and concat once.
@@ -3981,7 +4160,7 @@ function walkChainBeforeParse(buf: Buffer): Buffer {
       parts.push(buf.subarray(metaRanges[m]!, metaRanges[m + 1]!))
       m += 2
     }
-    if (chain.has(start)) {
+    if (chain.has(i)) {
       parts.push(buf.subarray(start, msgIdx[i + 1]!))
     }
   }

@@ -29,6 +29,7 @@ import {
 import { createAssistantMessage, createUserMessage, normalizeMessagesForAPI } from '../messages.js'
 import { getSessionId, getSessionProjectDir, switchSession } from '../../bootstrap/state.js'
 import { asAgentId, asSessionId, type SessionId } from '../../types/ids.js'
+import { SKIP_PRECOMPACT_THRESHOLD } from '../sessionStoragePortable.js'
 import type { CustomTitleMessage } from '../../types/logs.js'
 import { deleteEnvWithLegacy, readLegacyProductEnv } from '../../shared/brandCompatibility.js'
 
@@ -454,6 +455,199 @@ describe('sessionStorage flush', () => {
       clearSessionMessagesCache()
       switchSession(previousSession, previousDir)
     }
+  })
+
+  describe('parallel transcript replay', () => {
+    const user = (parentUuid: string | null, content: string) => ({
+      parentUuid, uuid: crypto.randomUUID(), type: 'user', message: { role: 'user', content },
+    })
+    const call = (id: string) => ({
+      type: 'tool_use', id, name: 'Read', input: { file_path: id },
+    } satisfies ContentBlockParam)
+    const result = (id: string) => ({
+      type: 'tool_result', tool_use_id: id, content: 'read ' + id,
+    } satisfies ContentBlockParam)
+    const request = (parentUuid: string | null, ...ids: string[]) => ({
+      parentUuid, uuid: crypto.randomUUID(), type: 'assistant',
+      message: { role: 'assistant', id: 'shared', content: ids.map(call) },
+    })
+    const results = (parentUuid: string, ...ids: string[]) => ({
+      parentUuid, uuid: crypto.randomUUID(), type: 'user',
+      message: { role: 'user', content: ids.map(result) },
+    })
+    const answer = (parentUuid: string, id = 'done') => ({
+      parentUuid, uuid: crypto.randomUUID(), type: 'assistant',
+      message: { role: 'assistant', id, content: [{ type: 'text', text: 'complete' } satisfies ContentBlockParam] },
+    })
+
+    async function fixture(rows: { parentUuid: string | null; uuid: string; [key: string]: unknown }[]) {
+      const sessionId = crypto.randomUUID()
+      const file = path.join(tmpDir, sessionId + '.jsonl')
+      // The byte filter recognizes parentUuid first and adjacent uuid/timestamp fields.
+      const bytes = rows.map(({ parentUuid, uuid, ...fields }, index) => JSON.stringify({
+        parentUuid, isSidechain: false, uuid, timestamp: new Date(1_700_000_000_000 + index).toISOString(),
+        sessionId, ...fields,
+      })).join('\n') + '\n'
+      await fs.writeFile(file, bytes)
+      return { file, bytes }
+    }
+
+    it('keeps results in their own batch and the final answer last when a gateway reuses an ID', async () => {
+      const { loadMessagesFromJsonlPath, deserializeMessagesWithInterruptDetection } = await import('../conversationRecovery.js')
+      const prompt = user(null, 'read files')
+      const first = request(prompt.uuid, 'a', 'b')
+      const a = results(first.uuid, 'a')
+      const b = results(first.uuid, 'b')
+      const duplicate = results(first.uuid, 'b')
+      const stale = request(duplicate.uuid, 'stale')
+      const abandoned = request(b.uuid, 'other')
+      const second = request(b.uuid, 'c', 'd')
+      const c = results(second.uuid, 'c')
+      const d = results(second.uuid, 'd')
+      const final = answer(d.uuid, 'shared')
+      const { file, bytes } = await fixture([
+        prompt, first, a, answer(a.uuid, 'shared'), duplicate, stale, results(stale.uuid, 'stale'), b,
+        abandoned, results(abandoned.uuid, 'other'), second, c, d, final,
+      ])
+      const loaded = await loadMessagesFromJsonlPath(file)
+      const replay = deserializeMessagesWithInterruptDetection(loaded.messages)
+      expect(replay.turnInterruptionState.kind).toBe('none')
+      expect(replay.messages.map(row => row.uuid)).toEqual([
+        prompt.uuid, first.uuid, a.uuid, b.uuid, second.uuid, c.uuid, d.uuid, final.uuid,
+      ])
+      expect(await fs.readFile(file, 'utf8')).toBe(bytes)
+    })
+
+    it('keeps inherited turns distinct when the fork reuses response and call IDs', async () => {
+      const source = crypto.randomUUID()
+      const first = request(null, 'a', 'b')
+      const inherited = [first, results(first.uuid, 'a'), results(first.uuid, 'b')]
+      const prompt = user(inherited.at(-1)!.uuid, 'read again')
+      const second = request(prompt.uuid, 'a', 'b')
+      const current = [prompt, second, results(second.uuid, 'a'), results(second.uuid, 'b')]
+      const { file } = await fixture([
+        ...inherited.map(row => ({ ...row, sessionId: source })),
+        ...current,
+      ])
+      const { messages } = await loadTranscriptFile(file)
+      const chain = buildConversationChain(messages, messages.get(current.at(-1)!.uuid)!)
+      expect(chain.map(row => row.uuid)).toEqual([...inherited, ...current].map(row => row.uuid))
+    })
+
+    it.each(['chained', 'shared prompt'])('restores both branches of a compacted response (%s)', async layout => {
+      const prompt = user(null, 'read files')
+      const abandoned = { ...request(prompt.uuid, 'other'), requestId: 'previous' }
+      const first = { ...request(prompt.uuid, 'a'), requestId: 'current' }
+      const second = request(layout === 'chained' ? first.uuid : prompt.uuid, 'b')
+      const b = results(second.uuid, 'b')
+      const a = results(first.uuid, 'a')
+      const boundary = crypto.randomUUID()
+      const summary = crypto.randomUUID()
+      const next = answer(summary)
+      const { file, bytes } = await fixture([
+        prompt, abandoned, first,
+        {
+          ...second, requestId: 'current',
+          message: { ...second.message, usage: { input_tokens: 180000, output_tokens: 20, future_counter: 42 } },
+        },
+        b, a,
+        {
+          parentUuid: null, uuid: boundary, type: 'system', subtype: 'compact_boundary',
+          compactMetadata: {
+            trigger: 'auto', preTokens: 180000,
+            preservedSegment: { headUuid: first.uuid, tailUuid: a.uuid, anchorUuid: summary },
+          },
+        },
+        { parentUuid: boundary, uuid: summary, type: 'user', message: { role: 'user', content: 'summary' } },
+        next,
+      ])
+      const { messages } = await loadTranscriptFile(file)
+      const chain = buildConversationChain(messages, messages.get(next.uuid)!)
+      expect(chain.map(row => row.uuid)).toEqual([boundary, summary, first.uuid, second.uuid, b.uuid, a.uuid, next.uuid])
+      expect(messages.has(abandoned.uuid)).toBe(false)
+      expect(messages.has(prompt.uuid)).toBe(false)
+      expect(messages.get(first.uuid)).not.toHaveProperty('message.usage')
+      expect(messages.get(second.uuid)).toMatchObject({
+        message: { usage: { input_tokens: 0, output_tokens: 0, future_counter: 42 } },
+      })
+      expect(normalizeMessagesForAPI(chain).map(row => row.message.content)).toEqual([
+        'summary', [call('a'), call('b')], [result('b'), result('a')], next.message.content,
+      ])
+      expect(await fs.readFile(file, 'utf8')).toBe(bytes)
+    })
+
+    it('retains interleaved calls and their Read document across progress with either byte filter setting', async () => {
+      const prompt = user(null, 'read files')
+      const abandoned = user(prompt.uuid, 'x'.repeat(SKIP_PRECOMPACT_THRESHOLD))
+      const timestamp = '2023-11-14T22:13:20.002Z'
+      const first = { ...request(prompt.uuid, 'a', 'c'), timestamp }
+      const peer = { ...request(prompt.uuid, 'peer'), timestamp }
+      const peerResult = results(peer.uuid, 'peer')
+      const progress = { type: 'progress', uuid: crypto.randomUUID(), parentUuid: first.uuid }
+      const a = results(progress.uuid, 'a')
+      const second = request(a.uuid, 'b')
+      const b = results(second.uuid, 'b')
+      const document = {
+        parentUuid: b.uuid, uuid: crypto.randomUUID(), type: 'user', isMeta: true,
+        message: { role: 'user', content: [{ type: 'document', source: {
+          type: 'base64', media_type: 'application/pdf', data: 'JVBERg==',
+        } }] },
+      }
+      const c = results(first.uuid, 'c')
+      const next = answer(c.uuid)
+      const { file, bytes } = await fixture([
+        prompt, abandoned, first, peer, peerResult, progress, a, second, b, document,
+        { ...document, uuid: crypto.randomUUID(), sourceToolUseID: 'c' },
+        { ...document, uuid: crypto.randomUUID(), isSidechain: true },
+        { ...user(b.uuid, 'unrelated'), isMeta: true },
+        c, { ...next, metadata: { isSidechain: true } },
+      ])
+      for (const keepAllLeaves of [true, false]) {
+        const { messages } = await loadTranscriptFile(file, { keepAllLeaves })
+        expect(messages.has(abandoned.uuid)).toBe(keepAllLeaves)
+        const chain = buildConversationChain(messages, messages.get(next.uuid)!)
+        expect(chain.map(row => row.uuid)).toEqual([
+          prompt.uuid, first.uuid, peer.uuid, second.uuid, peerResult.uuid,
+          a.uuid, b.uuid, document.uuid, c.uuid, next.uuid,
+        ])
+      }
+      expect(await fs.readFile(file, 'utf8')).toBe(bytes)
+    })
+
+    it.each([true, false])('fills only missing results for legacy calls without response IDs (timestamps=%p)', async timestamps => {
+      const tools = request(null, 'a', 'b', 'c')
+      const a = results(tools.uuid, 'other', 'a', 'c')
+      const b = results(tools.uuid, 'b')
+      const selected = results(tools.uuid, 'c')
+      const rows = [
+        { ...tools, message: { ...tools.message, id: undefined } },
+        { ...results(tools.uuid, 'a'), sessionId: crypto.randomUUID() },
+        { ...results(tools.uuid, 'a'), isSidechain: true },
+        results(tools.uuid, 'c'), a, results(tools.uuid, 'a'), b, selected,
+      ]
+      const { file, bytes } = await fixture(timestamps ? rows : rows.map(row => ({ ...row, timestamp: undefined })))
+      const { messages } = await loadTranscriptFile(file)
+      const chain = buildConversationChain(messages, messages.get(selected.uuid)!)
+      expect(chain.map(row => row.uuid)).toEqual([tools.uuid, a.uuid, b.uuid, selected.uuid])
+      expect(normalizeMessagesForAPI(chain).at(-1)?.message.content).toEqual([result('a'), result('b'), result('c')])
+      expect(messages.get(a.uuid)).toMatchObject(a)
+      expect(await fs.readFile(file, 'utf8')).toBe(bytes)
+    })
+
+    it.each(['missing', 'pruned', 'self'])('keeps pre-compact history for a %s anchor', async kind => {
+      const prompt = user(null, 'read')
+      const reply = answer(prompt.uuid)
+      const anchorUuid = kind === 'missing' ? crypto.randomUUID() : kind === 'pruned' ? prompt.uuid : reply.uuid
+      const { file } = await fixture([
+        prompt, reply,
+        {
+          parentUuid: null, uuid: crypto.randomUUID(), type: 'system', subtype: 'compact_boundary',
+          compactMetadata: { preservedSegment: { headUuid: reply.uuid, tailUuid: reply.uuid, anchorUuid } },
+        },
+      ])
+      const { messages } = await loadTranscriptFile(file)
+      expect(buildConversationChain(messages, messages.get(reply.uuid)!).map(row => row.uuid)).toEqual([prompt.uuid, reply.uuid])
+    })
   })
 
   const keptUuid = 'cccccccc-1111-4111-8111-cccccccccccc'
