@@ -7682,6 +7682,143 @@ describe('MessageList nested tool calls', () => {
     })
   })
 
+  it.each([
+    { navigation: 'switch', selected: 'other' },
+    { navigation: 'return', selected: ACTIVE_TAB },
+    { navigation: 'close', selected: 'other' },
+    { navigation: 'stay', selected: 'fork' },
+    { navigation: 'late error', selected: 'other' },
+    { navigation: 'connection error', selected: 'fork' },
+  ])(
+    'branch navigation: only opens a delayed fork during the original tab visit ($navigation)',
+    async ({ navigation, selected }) => {
+      const tabs = useTabStore.getState()
+      const sessions = useSessionStore.getState()
+      const chat = useChatStore.getState()
+      onTestFinished(() => {
+        useChatStore.setState(chat, true)
+        useSessionStore.setState(sessions, true)
+        useTabStore.setState(tabs, true)
+        vi.useRealTimers()
+        vi.restoreAllMocks()
+      })
+      // A round trip can finish in one clock tick, before React renders B.
+      vi.useFakeTimers({ toFake: ['Date'] })
+      vi.setSystemTime(new Date('2026-05-19T00:00:00Z'))
+      const toast = vi.spyOn(useUIStore.getState(), 'addToast').mockImplementation(() => {})
+      const source = {
+        id: ACTIVE_TAB, title: 'Test', createdAt: '2026-05-19', modifiedAt: '2026-05-19', messageCount: 2,
+        projectPath: '/repo', workDir: '/repo', workDirExists: true,
+      }
+      const other = { ...source, id: 'other', title: 'Other' }
+      const fork = { ...source, id: 'fork', title: 'Fork' }
+      const { branchSession, fetchSessions } = useSessionStore.getInitialState()
+      useSessionStore.setState({ branchSession, fetchSessions, sessions: [source, other], activeSessionId: ACTIVE_TAB })
+      useTabStore.setState({
+        tabs: [...tabs.tabs, { sessionId: other.id, title: other.title, type: 'session', status: 'idle' }],
+        activeTabId: null, saveTabs: vi.fn(),
+      })
+      tabs.setActiveTab(ACTIVE_TAB)
+      const stay = navigation === 'stay' || navigation === 'connection error'
+      const connect = vi.fn()
+      if (navigation === 'connection error') connect.mockImplementation(() => { throw new Error('Offline') })
+      useChatStore.setState({ connectToSession: connect, sessions: {
+        [ACTIVE_TAB]: makeSessionState({ messages: [
+          { id: 'question', type: 'user_text', content: 'Question', transcriptMessageId: 'u', timestamp: 1 },
+          { id: 'answer', type: 'assistant_text', content: 'Answer', transcriptMessageId: 'a', timestamp: 2 },
+        ] }),
+        [other.id]: makeSessionState(),
+      } })
+      let finish!: (value: Awaited<ReturnType<typeof sessionsApi.branch>>) => void
+      let fail!: (reason: Error) => void
+      const branch = vi.spyOn(sessionsApi, 'branch').mockReturnValue(new Promise((resolve, reject) => {
+        finish = resolve
+        fail = reject
+      }))
+      const list = vi.spyOn(sessionsApi, 'list').mockResolvedValue({ sessions: [fork, source, other], total: 3 })
+      const view = render(<MessageList sessionId={ACTIVE_TAB} />)
+      fireEvent.click(screen.getAllByRole('button', { name: 'Fork a new conversation' })[1]!)
+      expect(branch).toHaveBeenCalledExactlyOnceWith(ACTIVE_TAB, { targetMessageId: 'a' })
+
+      if (navigation === 'close') view.unmount()
+      act(() => {
+        if (stay) tabs.updateTabTitle(ACTIVE_TAB, 'Renamed')
+        else if (navigation === 'close') tabs.closeTab(ACTIVE_TAB)
+        else tabs.setActiveTab(other.id)
+        if (navigation === 'return') tabs.setActiveTab(ACTIVE_TAB)
+        sessions.setActiveSession(useTabStore.getState().activeTabId)
+      })
+      if (navigation === 'stay') view.rerender(<MessageList sessionId={ACTIVE_TAB} compact />)
+      if (navigation === 'switch') view.rerender(<MessageList sessionId={other.id} />)
+      if (navigation === 'late error') {
+        await act(async () => fail(new Error('Branch failed')))
+        expect(toast).not.toHaveBeenCalled()
+        expect(list).not.toHaveBeenCalled()
+        expect(useTabStore.getState().activeTabId).toBe(selected)
+        return
+      }
+      await act(async () => finish({
+        sessionId: fork.id, title: fork.title, workDir: fork.workDir, sourceSessionId: ACTIVE_TAB, targetMessageId: 'a',
+      }))
+
+      expect(list).toHaveBeenCalledOnce()
+      expect(useSessionStore.getState().sessions.filter(row => row.id === fork.id)).toHaveLength(1)
+      const current = useTabStore.getState()
+      expect({
+        activeSessionId: useSessionStore.getState().activeSessionId,
+        activeTabId: current.activeTabId,
+        forkOpen: current.tabs.some(tab => tab.sessionId === fork.id),
+        connections: connect.mock.calls,
+      }).toEqual({
+        activeSessionId: selected,
+        activeTabId: selected,
+        forkOpen: stay,
+        connections: stay ? [[fork.id]] : [],
+      })
+      expect(toast).toHaveBeenCalledTimes(stay ? 1 : 0)
+      if (navigation === 'connection error') expect(toast).toHaveBeenCalledWith(expect.objectContaining({ type: 'error' }))
+    },
+  )
+
+  it('allows another tab to fork the same message ID while the first request is in flight', async () => {
+    const tabs = useTabStore.getState()
+    const sessions = useSessionStore.getState()
+    const chat = useChatStore.getState()
+    onTestFinished(() => {
+      useChatStore.setState(chat, true)
+      useSessionStore.setState(sessions, true)
+      useTabStore.setState(tabs, true)
+    })
+    type Result = Awaited<ReturnType<typeof sessions.branchSession>>
+    let finishFirst!: (result: Result) => void
+    let finishSecond!: (result: Result) => void
+    const branchSession = vi.fn()
+      .mockReturnValueOnce(new Promise<Result>(resolve => { finishFirst = resolve }))
+      .mockReturnValueOnce(new Promise<Result>(resolve => { finishSecond = resolve }))
+    const connectToSession = vi.fn()
+    const messages = () => makeSessionState({ messages: [
+      { id: 'question', type: 'user_text', content: 'Question', transcriptMessageId: 'u', timestamp: 1 },
+      { id: 'answer', type: 'assistant_text', content: 'Answer', transcriptMessageId: 'a', timestamp: 2 },
+    ] })
+    useSessionStore.setState({ sessions: [], branchSession })
+    useChatStore.setState({ connectToSession, sessions: { [ACTIVE_TAB]: messages(), other: messages() } })
+    useTabStore.setState({ saveTabs: vi.fn() })
+    const view = render(<MessageList sessionId={ACTIVE_TAB} />)
+    const fork = () => screen.getAllByRole('button', { name: 'Fork a new conversation' })[1]!
+    fireEvent.click(fork())
+    act(() => tabs.openTab('other', 'Other'))
+    view.rerender(<MessageList sessionId="other" />)
+    expect(fork()).toBeEnabled()
+    fireEvent.click(fork())
+    expect(branchSession.mock.calls).toEqual([[ACTIVE_TAB, 'a'], ['other', 'a']])
+    await act(async () => finishFirst({ sessionId: 'old-fork', title: 'Old', workDir: '/repo' }))
+    expect(fork()).toBeDisabled()
+    expect(connectToSession).not.toHaveBeenCalled()
+    await act(async () => finishSecond({ sessionId: 'new-fork', title: 'New', workDir: '/repo' }))
+    expect(connectToSession).toHaveBeenCalledExactlyOnceWith('new-fork')
+    expect(useTabStore.getState().activeTabId).toBe('new-fork')
+  })
+
   it('hides branch actions while the current session is still running', () => {
     useChatStore.setState({
       sessions: {

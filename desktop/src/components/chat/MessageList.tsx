@@ -20,7 +20,7 @@ import {
   listPendingPermissions, useChatStore, usesNativeAgent, type PendingPermission, type PerSessionState,
 } from '../../stores/chatStore'
 import { BrowserActivityCard } from '../workspace/BrowserActivityCard'
-import { useSessionStore } from '../../stores/sessionStore'
+import { captureBranchTabVisit, useSessionStore } from '../../stores/sessionStore'
 import { useSideChatStore } from '../../stores/sideChatStore'
 import { useWorkspaceChatContextStore } from '../../stores/workspaceChatContextStore'
 import { useWorkspaceStore, type WorkspaceOrigin } from '../../stores/workspaceStore'
@@ -2853,7 +2853,8 @@ export function MessageList({
   } | null>(null)
   const [turnActionErrors, setTurnActionErrors] = useState<Record<string, string>>({})
   const [isLoadingTurnChangeCards, setIsLoadingTurnChangeCards] = useState(false)
-  const [branchingMessageId, setBranchingMessageId] = useState<string | null>(null)
+  const [pendingBranch, setPendingBranch] = useState<{ messageId: string; isCurrentVisit: () => boolean } | null>(null)
+  const branchingMessageId = pendingBranch?.isCurrentVisit() ? pendingBranch.messageId : null
   const [rewindingTurnId, setRewindingTurnId] = useState<string | null>(null)
   const [turnUndo, setTurnUndo] = useState<TurnUndo | null>(null)
   const pendingUndo = useRef<TurnUndo | null>(null)
@@ -4049,24 +4050,32 @@ export function MessageList({
   const handleBranchMessage = useCallback(async (target: BranchableMessageTarget) => {
     if (!resolvedSessionId || branchingMessageId || hasActiveTeamWork(resolvedSessionId) ||
         !supportsTranscriptBranch(useChatStore.getState().sessions[resolvedSessionId])) return
+    const isCurrentVisit = captureBranchTabVisit(resolvedSessionId)
+    if (!isCurrentVisit) return
 
-    setBranchingMessageId(target.uiMessageId)
+    const branch = { messageId: target.uiMessageId, isCurrentVisit }
+    setPendingBranch(branch)
+    let forkId: string | undefined
     try {
       const result = await branchSession(resolvedSessionId, target.transcriptMessageId)
+      if (!isCurrentVisit()) return
+      forkId = result.sessionId
       const title = result.title.trim() || t('sidebar.newSession')
-      useTabStore.getState().openTab(result.sessionId, title)
-      useChatStore.getState().connectToSession(result.sessionId)
+      useTabStore.getState().openTab(forkId, title)
+      useChatStore.getState().connectToSession(forkId)
       addToast({
         type: 'success',
         message: t('chat.branchSuccess', { title }),
       })
     } catch (error) {
+      // Connecting can fail after opening the new tab.
+      if (!isCurrentVisit() && useTabStore.getState().activeTabId !== forkId) return
       addToast({
         type: 'error',
         message: t('chat.branchError', { detail: getApiErrorMessage(error) }),
       })
     } finally {
-      setBranchingMessageId(null)
+      setPendingBranch(current => current === branch ? null : current)
     }
   }, [addToast, branchSession, branchingMessageId, resolvedSessionId, t])
 

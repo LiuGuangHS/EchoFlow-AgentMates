@@ -16,7 +16,7 @@ import { newSessionExpertise, useExpertiseStore } from './expertiseStore'
 import { useSessionCliRuntimeStore, usesBundledCli } from './sessionCliRuntimeStore'
 import { useSessionRuntimeStore } from './sessionRuntimeStore'
 import { useSettingsStore } from './settingsStore'
-import { getRestorableSession, useTabStore } from './tabStore'
+import { getRestorableSession, getTabNavigationVersion, useTabStore } from './tabStore'
 import type { LocalIndexStatus, SessionListItem } from '../types/session'
 import type { PermissionMode } from '../types/settings'
 import type { RuntimeSelection } from '../types/runtime'
@@ -48,6 +48,14 @@ export type CreateSessionOptions = Omit<CreateSessionRequest, 'workDir'> & {
 }
 
 type BranchSessionResult = Pick<BranchSessionResponse, 'sessionId' | 'title' | 'workDir'>
+
+// A trip to another tab and back ends the visit even if React skips the intermediate render.
+export function captureBranchTabVisit(sessionId: string) {
+  if (useTabStore.getState().activeTabId !== sessionId) return
+  const owner = connectionSignal()
+  const visit = getTabNavigationVersion()
+  return () => !owner.aborted && getTabNavigationVersion() === visit
+}
 
 export type ArchiveSessionsFailure = { id: string; error: unknown }
 export type ArchiveSessionsResult = { successes: string[]; failures: ArchiveSessionsFailure[] }
@@ -459,6 +467,7 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
 
   branchSession: async (sourceSessionId, targetMessageId, options) => {
     const owner = connectionSignal()
+    const isCurrentVisit = captureBranchTabVisit(sourceSessionId)
     const result = await sessionsApi.branch(sourceSessionId, {
       targetMessageId,
       ...(options?.title ? { title: options.title } : {}),
@@ -487,7 +496,8 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
               ? { ...session, ...optimisticSession }
               : session)
         : [optimisticSession, ...state.sessions],
-      activeSessionId: result.sessionId,
+      // Direct store callers can branch without an active source tab.
+      activeSessionId: isCurrentVisit && !isCurrentVisit() ? state.activeSessionId : result.sessionId,
     }))
 
     void get().fetchSessions()
