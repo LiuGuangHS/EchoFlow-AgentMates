@@ -1,13 +1,19 @@
 import type { BetaUsage } from '@anthropic-ai/sdk/resources/beta/messages/messages.mjs'
 import { expect, spyOn, test } from 'bun:test'
+import { PassThrough } from 'node:stream'
 import React from 'react'
+import { Message } from '../../components/Message.js'
 import { TerminalSizeContext } from '../../ink/components/TerminalSizeContext.js'
 import { renderToScreen, scanPositions } from '../../ink/render-to-screen.js'
+import { renderSync } from '../../ink/root.js'
 import { AppStoreContext, getDefaultAppState } from '../../state/AppState.js'
 import { createStore } from '../../state/store.js'
 import { asAgentId } from '../../types/ids.js'
+import type { AssistantMessage, ProgressMessage } from '../../types/message.js'
 import type { AgentToolProgress } from '../../types/tools.js'
 import * as messages from '../../utils/messages.js'
+import { BashTool } from '../BashTool/BashTool.js'
+import { AgentTool } from './AgentTool.js'
 import type { AgentToolResult } from './agentToolResult.js'
 import { renderGroupedAgentToolUse, renderToolResultMessage, renderToolUseProgressMessage } from './UI.js'
 
@@ -165,4 +171,105 @@ test('only hidden tool calls count toward the progress overflow and results take
   for (const text of ['Parsing', 'Checking', 'Finishing']) {
     expect(scanPositions(screen, text)).toHaveLength(1)
   }
+})
+
+function backgroundBash(command: string) {
+  return messages.createAssistantMessage({
+    content: [{
+      type: 'tool_use', name: 'Bash', id: 'shared', caller: { type: 'direct' },
+      input: { command, run_in_background: true },
+    }],
+  })
+}
+
+function bashReceipt(issuer: AssistantMessage, isError = false) {
+  return messages.createUserMessage({
+    sourceToolAssistantUUID: issuer.uuid,
+    content: [{
+      type: 'tool_result', tool_use_id: 'shared', is_error: isError,
+      content: 'private result body',
+    }],
+    toolUseResult: isError ? undefined : {
+      stdout: '', stderr: '', interrupted: false, backgroundTaskId: 'task-1',
+    },
+  })
+}
+
+function mountAgent() {
+  const parent = messages.normalizeMessages([messages.createAssistantMessage({
+    content: [{
+      type: 'tool_use', name: 'Agent', id: 'agent', caller: { type: 'direct' },
+      input: { description: 'Review', prompt: 'Review' },
+    }],
+  })])[0]!
+  const store = createStore(getDefaultAppState())
+  const stdin = new PassThrough()
+  const stdout = new PassThrough()
+  let frame = ''
+  stdout.setEncoding('utf8')
+  stdout.on('data', chunk => { frame = Bun.stripANSI(chunk) })
+  const app = renderSync(null, { stdin, stdout, stderr: stdout, patchConsole: false })
+  return {
+    render(updates: ProgressMessage[]) {
+      const lookups = messages.buildMessageLookups([parent, ...updates], [parent])
+      app.rerender(
+        <AppStoreContext.Provider value={store}>
+          <Message
+            message={parent}
+            lookups={lookups}
+            progressMessagesForMessage={messages.getProgressMessagesFromLookup(parent, lookups)}
+            tools={[AgentTool, BashTool]}
+            commands={[]}
+            inProgressToolUseIDs={new Set(['agent'])}
+            verbose={false}
+            addMargin={false}
+            shouldAnimate={false}
+            shouldShowDot={false}
+            isTranscriptMode={false}
+            isStatic={false}
+          />
+        </AppStoreContext.Provider>,
+      )
+      return frame.split('\n').slice(1).map(line => line.trim().replace(/^⎿\s*/, ''))
+    },
+    async [Symbol.asyncDispose]() {
+      try {
+        app.unmount()
+        await app.waitUntilExit()
+      } finally {
+        stdin.destroy()
+        stdout.destroy()
+      }
+    },
+  }
+}
+
+test.each(['replay', 'live'])(
+  'Agent shows only the completed background Bash call (%s)',
+  async mode => {
+    await using view = mountAgent()
+    const call = backgroundBash('echo done')
+    const updates = messages.normalizeMessages([call, bashReceipt(call)]).map(agentProgress)
+    if (mode === 'live') {
+      expect(view.render(updates.slice(0, 1))).toEqual(['Bash(echo done)', 'Running…'])
+    }
+    expect(view.render(updates)).toEqual(['Bash(echo done)'])
+  },
+)
+
+test('Agent repaints only the issuing Bash call when two turns reuse its ID', async () => {
+  await using view = mountAgent()
+  const old = backgroundBash('echo old')
+  const current = backgroundBash('echo current')
+  const updates = messages.normalizeMessages([
+    old, messages.createUserMessage({ content: 'Next turn' }), current,
+    bashReceipt(old, true), bashReceipt(current),
+  ]).map(agentProgress)
+  expect(view.render(updates.slice(0, 3))).toEqual([
+    'Bash(echo old)', 'Running…', 'Bash(echo current)', 'Running…',
+  ])
+  expect(view.render(updates.slice(0, 4))).toEqual([
+    'Bash(echo old)', 'Bash(echo current)', 'Running…',
+  ])
+  expect(view.render(updates)).toEqual(['Bash(echo old)', 'Bash(echo current)'])
 })

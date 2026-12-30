@@ -26,6 +26,8 @@ import {
   getMessagesAfterCompactBoundary,
   getSiblingToolUseIDs,
   getToolUseID,
+  hasUnresolvedHooks,
+  hasUnresolvedHooksFromLookup,
   mergeUserContentBlocks,
   mergeUserMessages,
   normalizeAttachmentForAPI,
@@ -338,6 +340,110 @@ describe('terminal tool batches after restore', () => {
     expect(lookups.siblingToolUseIDs.get('shared')).toEqual(new Set(['shared', 'peer']))
   })
 
+  function hookProgress(id: string) {
+    return createProgressMessage({
+      toolUseID: id, parentToolUseID: id,
+      data: { type: 'hook_progress', hookEvent: 'PostToolUse', hookName: 'check', command: 'check' },
+    })
+  }
+
+  function legacy(id: string): AssistantMessage {
+    return JSON.parse(JSON.stringify({
+      ...assistant('reply', [toolUse(id)]), uuid: undefined,
+    }))
+  }
+
+  test('a late receipt does not change a legacy sibling render key or match a synthetic UUID', () => {
+    const rows = normalizeMessages([legacy('a'), legacy('b')])
+    const initial = reorderMessagesInUI(rows, [])
+    const forged = { ...toolResult('b'), sourceToolAssistantUUID: initial[1]!.uuid }
+    const visible = reorderMessagesInUI([...rows, ...normalizeMessages([toolResult('a'), forged])], [])
+    expect(visible.map(getToolUseID)).toEqual(['a', 'a', 'b'])
+    expect(visible[2]!.uuid).toBe(initial[1]!.uuid)
+    expect(rows.every(row => row.uuid === undefined)).toBe(true)
+  })
+
+  test('legacy display IDs agree with sparse progress when multiple tool IDs are reused', () => {
+    const progress = hookProgress('b')
+    const rows = normalizeMessages([
+      legacy('a'), legacy('b'), progress, createUserMessage({ content: 'again' }),
+      assistant('reply', [toolUse('a'), toolUse('b')]),
+    ])
+    const visible = reorderMessagesInUI(rows.filter(row => row.type !== 'progress'), [])
+    const oldID = getToolUseID(visible[1]!)!
+    expect(oldID).not.toBe('b')
+    const lookups = buildMessageLookups(rows, visible)
+    expect([...lookups.progressMessagesByToolUseID.keys()]).toEqual([oldID])
+    expect(lookups.progressMessagesByToolUseID.get(oldID)).toEqual([progress])
+    expect(hasUnresolvedHooksFromLookup(oldID, 'PostToolUse', lookups)).toBe(true)
+    expect(hasUnresolvedHooksFromLookup('b', 'PostToolUse', lookups)).toBe(false)
+    expect(getToolUseID(rows[1]!)).toBe('b')
+    expect(rows[1]!.uuid).toBeUndefined()
+  })
+
+  test('off-screen progress cannot claim the first visible legacy key after compaction', () => {
+    const hidden = hookProgress('shared')
+    const shown = hookProgress('shared')
+    const rows = normalizeMessages([
+      legacy('shared'), hidden, createUserMessage({ content: 'again' }),
+      legacy('shared'), shown, assistant('reply', [toolUse('shared')]),
+    ])
+    const visible = reorderMessagesInUI(rows.slice(3).filter(row => row.type !== 'progress'), [])
+    const lookups = buildMessageLookups(rows, visible)
+    expect(lookups.progressMessagesByToolUseID.get(getToolUseID(visible[0]!)!)).toEqual([shown])
+    expect(lookups.progressMessagesByToolUseID.has('shared')).toBe(false)
+  })
+
+  function hookDone() {
+    return createAttachmentMessage({
+      type: 'hook_success', content: '', hookEvent: 'PostToolUse', toolUseID: 'shared', hookName: 'check',
+    })
+  }
+
+  test('a PostToolUse attachment follows its late receipt when another call has reused the ID', () => {
+    const first = assistant('reply', [toolUse('shared')])
+    const next = assistant('reply', [toolUse('shared')])
+    const rows = normalizeMessages([
+      first, hookProgress('shared'), next, hookProgress('shared'), receipt(first, 'old'), hookDone(),
+    ])
+    const visible = reorderMessagesInUI(rows.filter(row => row.type !== 'progress'), [])
+    const oldID = getToolUseID(visible[0]!)!
+    const lookups = buildMessageLookups(rows, visible)
+    expect(visible.map(getToolUseID)).toEqual([oldID, oldID, oldID, 'shared'])
+    expect(hasUnresolvedHooksFromLookup(oldID, 'PostToolUse', lookups)).toBe(false)
+    expect(hasUnresolvedHooksFromLookup('shared', 'PostToolUse', lookups)).toBe(true)
+    const firstOnly = buildMessageLookups(rows, [first])
+    expect(firstOnly.toolResultByToolUseID.get('shared')).toBe(rows[4])
+    expect(hasUnresolvedHooksFromLookup('shared', 'PostToolUse', firstOnly)).toBe(false)
+  })
+
+  test('same-name PostToolUse hooks finish independently on reused calls and deduplicate attachments', () => {
+    const extra = createAttachmentMessage({
+      type: 'hook_additional_context', content: ['ok'], hookEvent: 'PostToolUse', toolUseID: 'shared', hookName: 'check',
+    })
+    const first = assistant('reply', [toolUse('shared')])
+    const next = assistant('reply', [toolUse('shared')])
+    const history = [
+      first, receipt(first, 'old'), hookProgress('shared'), hookDone(), extra,
+      createUserMessage({ content: 'again' }), next, receipt(next, 'new'), hookProgress('shared'),
+    ]
+    for (const completed of [false, true]) {
+      const rows = normalizeMessages(completed ? [...history, hookDone()] : history)
+      const visible = reorderMessagesInUI(rows.filter(row => row.type !== 'progress'), [])
+      const oldID = getToolUseID(visible[0]!)!
+      const lookups = buildMessageLookups(rows, visible)
+      expect(lookups.inProgressHookCounts.get('shared')?.get('PostToolUse')).toBe(1)
+      expect(lookups.inProgressHookCounts.get(oldID)?.get('PostToolUse')).toBe(1)
+      expect(lookups.resolvedHookCounts.get(oldID)?.get('PostToolUse')).toBe(1)
+      expect(lookups.resolvedHookCounts.get('shared')?.get('PostToolUse') ?? 0).toBe(completed ? 1 : 0)
+      expect(hasUnresolvedHooksFromLookup(oldID, 'PostToolUse', lookups)).toBe(false)
+      expect(hasUnresolvedHooksFromLookup('shared', 'PostToolUse', lookups)).toBe(!completed)
+      expect(hasUnresolvedHooks(rows, 'shared', 'PostToolUse')).toBe(!completed)
+      expect(visible.slice(2, 4).map(getToolUseID)).toEqual([oldID, oldID])
+      expect(getToolUseID(extra)).toBe('shared')
+    }
+  })
+
   test('scopes child receipts to the parent and agent, including separately normalized fragments', () => {
     const child = assistant('reply', [toolUse('peer'), toolUse('shared')])
     const [peer, shared] = normalizeMessages([child])
@@ -441,6 +547,63 @@ describe('terminal tool batches after restore', () => {
     expect(applyGrouping(stream, [AgentTool]).messages).toMatchObject([
       { type: 'grouped_tool_use', messages: [stream[0], stream[2]], results: [stream[1], stream[3]] },
     ])
+  })
+
+  test('old server and MCP calls cannot finish a new turn using the same IDs', () => {
+    const server = { type: 'server_tool_use', id: 'search', name: 'web_search', input: {} } as const
+    const mcp = { type: 'mcp_tool_use', id: 'mcp', name: 'find', server_name: 'test', input: {} } as const
+    const old = assistant('same', [
+      server, mcp, { type: 'mcp_tool_result', tool_use_id: 'mcp', content: 'ok', is_error: false },
+    ])
+    const active = assistant('same', [server, mcp])
+    const prompt = createUserMessage({ content: 'again' })
+    const history = [old, prompt, active]
+    const before = JSON.stringify(history)
+    const rows = normalizeMessages(history)
+    const visible = reorderMessagesInUI(rows, [])
+    const ids = visible.flatMap(row => {
+      if (row.type !== 'assistant') return []
+      const block = row.message.content[0]
+      return block.type === 'server_tool_use' || block.type === 'mcp_tool_use' ? [block.id] : []
+    })
+    const pending = buildMessageLookups(rows, visible)
+    expect(pending.resolvedToolUseIDs.has('search')).toBe(false)
+    expect(pending.resolvedToolUseIDs.has('mcp')).toBe(false)
+    expect(ids.slice(2)).toEqual(['search', 'mcp'])
+    expect(new Set(ids).size).toBe(4)
+    expect(pending.resolvedToolUseIDs).toEqual(new Set(ids.slice(0, 2)))
+    expect(pending.erroredToolUseIDs).toEqual(new Set([ids[0]!]))
+    expect(visible[2]).toMatchObject({ message: { content: [{ tool_use_id: ids[1] }] } })
+    const firstOnly = buildMessageLookups(rows, [old])
+    expect(firstOnly.resolvedToolUseIDs.has('search')).toBe(false)
+    expect(firstOnly.resolvedToolUseIDs.has('mcp')).toBe(true)
+    expect(firstOnly.erroredToolUseIDs.has('mcp')).toBe(false)
+    const ended = buildMessageLookups(rows, [...visible, prompt])
+    expect(ended.erroredToolUseIDs).toEqual(new Set([ids[0]!, 'search', 'mcp']))
+    expect(JSON.stringify(history)).toBe(before)
+  })
+
+  test('an interleaved advisor error resolves only the issuing request', () => {
+    const call = { type: 'server_tool_use', id: 'same', name: 'advisor', input: {} } as const
+    const a = assistant('reply', [call])
+    const b = assistant('reply', [call])
+    const error = assistant('reply', [{
+      type: 'advisor_tool_result', tool_use_id: 'same',
+      content: { type: 'advisor_tool_result_error', error_code: 'unavailable' },
+    }])
+    const tail = assistant('reply', [{ type: 'text', text: 'pending', citations: null }])
+    a.requestId = error.requestId = 'first'
+    b.requestId = tail.requestId = 'second'
+    const rows = normalizeMessages([a, b, error, tail])
+    const visible = reorderMessagesInUI(rows, [])
+    const [first] = visible
+    const block = first?.type === 'assistant' && first.message.content[0]
+    if (!block || block.type !== 'server_tool_use') throw new Error('missing advisor call')
+    expect(block.id).not.toBe('same')
+    expect(visible[2]).toMatchObject({ message: { content: [{ tool_use_id: block.id }] } })
+    const lookups = buildMessageLookups(rows, visible)
+    expect(lookups.resolvedToolUseIDs).toEqual(new Set([block.id]))
+    expect(lookups.erroredToolUseIDs).toEqual(new Set([block.id]))
   })
 
   test('only the current response can have pending server and MCP tools', () => {

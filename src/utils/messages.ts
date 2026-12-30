@@ -94,7 +94,6 @@ import type {
 } from '../types/message.js'
 import { isAdvisorBlock } from './advisor.js'
 import { isAgentSwarmsEnabled } from './agentSwarmsEnabled.js'
-import { count } from './array.js'
 import {
   type Attachment,
   type HookAttachment,
@@ -974,7 +973,16 @@ export function isToolUseResultMessage(
 type TerminalToolCall = {
   message: AssistantMessage
   block: ToolUseBlockParam
+  occurrence: number
   result?: NormalizedUserMessage
+  displayID?: string
+}
+
+type TerminalServerCall = {
+  id: string
+  response: UUID
+  resolved: boolean
+  errored: boolean
   displayID?: string
 }
 
@@ -982,7 +990,8 @@ type TerminalToolCall = {
 // change each row's UUID. Only the issuing message identifies a receipt.
 function createTerminalToolIndex() {
   const latest = new Map<string, TerminalToolCall>()
-  const displayIDs = new Set<string>()
+  const servers = new Map<string, TerminalServerCall>()
+  const displayed = new Map<string, TerminalToolCall | TerminalServerCall>()
   const parents = new Map<string, {
     issued: Map<string, Map<UUID | Message, TerminalToolCall>>
     pending: Map<string, Set<TerminalToolCall>>
@@ -1010,17 +1019,61 @@ function createTerminalToolIndex() {
     return issued.get(id)?.get(source.issuer)
   }
 
+  // The visible window can omit either end of the history. Reserve its actual
+  // keys before projecting updates from calls that are outside that window.
+  function bindVisible(row: TerminalRow, block: BetaContentBlock, response?: UUID) {
+    if (block.type !== 'tool_use' && block.type !== 'server_tool_use' && block.type !== 'mcp_tool_use') return
+    const original = row[originalToolID]
+    const call = block.type === 'tool_use'
+      ? find(row, block.id)
+      : servers.get(JSON.stringify([response, original ?? block.id]))
+    if (!call) return
+    displayed.set(block.id, call)
+    if (original) call.displayID = block.id
+    if ('block' in call) return call
+  }
+
   // Grouping and rendering both use the block ID. Give older occurrences a
   // distinct display key on copies only, keeping the live ID for progress.
-  function displayID(call: TerminalToolCall) {
+  function displayID(call: TerminalToolCall | TerminalServerCall) {
     if (call.displayID) return call.displayID
-    if (latest.get(call.block.id) === call) return call.block.id
-    const { issuer } = toolSource(call.message)
-    let id = JSON.stringify([call.block.id, typeof issuer === 'string' ? issuer : displayIDs.size])
-    while (latest.has(id) || displayIDs.has(id)) id += ':'
-    displayIDs.add(id)
+    let id: string
+    if ('response' in call) {
+      if (displayed.get(call.id) === call) return call.id
+      id = JSON.stringify([call.id, 'server', call.response])
+    } else {
+      if (displayed.get(call.block.id) === call) return call.block.id
+      const { issuer } = toolSource(call.message)
+      // Legacy occurrences are counted at issuance, independently of which
+      // calls later receive progress or have visible attachments.
+      id = JSON.stringify([call.block.id, typeof issuer === 'string' ? issuer : call.occurrence])
+    }
+    while (displayed.has(id)) id += ':'
+    displayed.set(id, call)
     call.displayID = id
     return id
+  }
+
+  // Server results are assistant blocks. They can arrive in another fragment
+  // of the same response, even after another response has reused the ID.
+  function observeServer(block: BetaContentBlock, response: UUID) {
+    const request = block.type === 'server_tool_use' || block.type === 'mcp_tool_use'
+    const id = request ? block.id : 'tool_use_id' in block ? block.tool_use_id : undefined
+    if (typeof id !== 'string') return
+    const key = JSON.stringify([response, id])
+    let call = servers.get(key)
+    if (!call) {
+      call = { id, response, resolved: false, errored: false }
+      servers.set(key, call)
+    }
+    if (!displayed.has(id) || (request && !latest.has(id))) displayed.set(id, call)
+    if (!request) {
+      call.resolved = true
+      if (block.type === 'advisor_tool_result' && block.content.type === 'advisor_tool_result_error') {
+        call.errored = true
+      }
+    }
+    return call
   }
 
   function observe(row: NormalizedMessage | AssistantMessage, parent?: ToolParent) {
@@ -1043,9 +1096,11 @@ function createTerminalToolIndex() {
         const key = source.issuer
         let call = calls.get(key)
         if (!call) {
-          call = { message: row, block }
+          const occurrence = (latest.get(block.id)?.occurrence ?? -1) + 1
+          call = { message: row, block, occurrence }
           calls.set(key, call)
           latest.set(block.id, call)
+          displayed.set(block.id, call)
           const open = pending.get(block.id)
           if (open) open.add(call)
           else pending.set(block.id, new Set([call]))
@@ -1071,7 +1126,7 @@ function createTerminalToolIndex() {
       return call
     }
   }
-  return { latest, find, observe, displayID }
+  return { latest, find, observe, displayID, bindVisible, servers, observeServer }
 }
 
 function terminalResult(call: TerminalToolCall, id: string) {
@@ -1138,6 +1193,67 @@ function projectChildProgress(updates: ProgressMessage[]) {
   return projected
 }
 
+type TerminalToolUpdates = {
+  progress: ProgressMessage[]
+  hooks: AttachmentMessage<HookAttachmentWithName>[]
+}
+
+// Resolve updates in arrival order, before the UI moves receipts and hooks.
+// A hook can precede its call, including at the start of a new user turn.
+function indexTerminalMessages(messages: NormalizedMessage[]) {
+  const tools = createTerminalToolIndex()
+  const responseFor = createTerminalResponseIndex(messages)
+  const serverRows = new Map<NormalizedAssistantMessage, TerminalServerCall>()
+  const active = new Map<string, TerminalToolCall>()
+  const receipts = new Map<string, TerminalToolCall>()
+  const updates = new Map<TerminalToolCall | string, TerminalToolUpdates>()
+
+  function updatesFor(id: string, receipt?: TerminalToolCall) {
+    const key = receipt ?? active.get(id) ?? id
+    let group = updates.get(key)
+    if (!group) {
+      group = { progress: [], hooks: [] }
+      updates.set(key, group)
+    }
+    return group
+  }
+
+  for (const [index, row] of messages.entries()) {
+    const response = responseFor(row, index)
+    const receipt = tools.observe(row)
+    if (receipt) {
+      // The executor emits PostToolUse attachments after the matched receipt,
+      // which may belong to an older call than the one reporting live progress.
+      receipts.set(receipt.block.id, receipt)
+    } else if (row.type === 'progress') {
+      updatesFor(row.parentToolUseID).progress.push(row)
+    } else if (isHookAttachmentMessage(row)) {
+      const { hookEvent, toolUseID } = row.attachment
+      const post = hookEvent === 'PostToolUse' || hookEvent === 'PostToolUseFailure'
+      updatesFor(toolUseID, post ? receipts.get(toolUseID) : undefined).hooks.push(row)
+    } else if (row.type === 'assistant') {
+      const block = row.message.content[0]
+      if (block.type !== 'tool_use') {
+        const server = tools.observeServer(block, response ?? deriveUUID(legacyTerminalID, index))
+        if (server) serverRows.set(row, server)
+        continue
+      }
+      const call = tools.latest.get(block.id)!
+      active.set(block.id, call)
+      receipts.delete(block.id)
+      const early = updates.get(block.id)
+      if (early) {
+        updates.set(call, early)
+        updates.delete(block.id)
+      }
+    } else if (toolSource(row).startsTurn) {
+      active.clear()
+      receipts.clear()
+    }
+  }
+  return { tools, updates, serverRows }
+}
+
 // Re-order, to move result messages to be after their tool use messages
 export function reorderMessagesInUI(
   messages: (
@@ -1153,27 +1269,34 @@ export function reorderMessagesInUI(
   | AttachmentMessage
   | SystemMessage
 )[] {
-  const tools = createTerminalToolIndex()
-  const hooks = new Map<TerminalToolCall | string, {
-    pre: AttachmentMessage[]
-    post: AttachmentMessage[]
-  }>()
-  for (const message of messages) {
-    tools.observe(message)
-    if (!isHookAttachmentMessage(message)) continue
-    const { toolUseID, hookEvent } = message.attachment
-    if (hookEvent !== 'PreToolUse' && hookEvent !== 'PostToolUse') continue
-    const key = tools.latest.get(toolUseID) ?? toolUseID
-    let group = hooks.get(key)
-    if (!group) {
-      group = { pre: [], post: [] }
-      hooks.set(key, group)
+  const { tools, updates, serverRows } = indexTerminalMessages(messages)
+  const result: typeof messages = []
+  let legacyPositions: Map<Message, number> | undefined
+
+  // Issue render keys only after matching. Use the original position so that
+  // moving a late receipt next to an earlier call cannot remount its siblings.
+  function append(row: typeof messages[number], original: Message = row) {
+    if (row.uuid) {
+      result.push(row)
+      return
     }
-    if (hookEvent === 'PreToolUse') group.pre.push(message)
-    else group.post.push(message)
+    legacyPositions ??= new Map(
+      [...messages, ...syntheticStreamingToolUseMessages].map((source, index) => [source, index]),
+    )
+    const uuid = deriveUUID(legacyTerminalID, legacyPositions.get(original)!)
+    result.push({ ...row, uuid })
   }
 
-  const result: typeof messages = []
+  function appendHooks(call: TerminalToolCall, id: string, event: 'PreToolUse' | 'PostToolUse') {
+    const hooks = updates.get(call)?.hooks
+    if (!hooks) return
+    for (const row of hooks) {
+      if (row.attachment.hookEvent !== event) continue
+      if (id === row.attachment.toolUseID) append(row)
+      else append({ ...row, attachment: { ...row.attachment, toolUseID: id } }, row)
+    }
+  }
+
   for (const message of messages) {
     if (isToolUseRequestMessage(message)) {
       const block = message.message.content[0]
@@ -1186,20 +1309,33 @@ export function reorderMessagesInUI(
           [originalToolID]: block.id,
           message: { ...message.message, content: [{ ...block, id }] },
         } satisfies NormalizedAssistantMessage & { [originalToolID]: string }
-        result.push(historical)
+        append(historical, message)
       } else {
-        result.push(message)
+        append(message)
       }
-      const early = hooks.get(block.id)
-      const group = hooks.get(call)
-      if (early) result.push(...early.pre)
-      if (group) result.push(...group.pre)
+      appendHooks(call, id, 'PreToolUse')
       const receipt = terminalResult(call, id)
-      if (receipt) result.push(receipt)
-      if (early) result.push(...early.post)
-      if (group) result.push(...group.post)
-      hooks.delete(block.id)
+      if (receipt) append(receipt, call.result)
+      appendHooks(call, id, 'PostToolUse')
       continue
+    }
+
+    if (message.type === 'assistant') {
+      const server = serverRows.get(message)
+      if (server) {
+        const id = tools.displayID(server)
+        if (id !== server.id) {
+          const block = message.message.content[0]
+          const projected = 'tool_use_id' in block ? { ...block, tool_use_id: id } : { ...block, id }
+          const historical = {
+            ...message,
+            [originalToolID]: server.id,
+            message: { ...message.message, content: [projected] },
+          } satisfies NormalizedAssistantMessage & { [originalToolID]: string }
+          append(historical, message)
+          continue
+        }
+      }
     }
 
     // Check if this message is part of a tool use group
@@ -1224,41 +1360,26 @@ export function reorderMessagesInUI(
     if (message.type === 'system' && message.subtype === 'api_error') {
       const last = result.at(-1)
       if (last?.type === 'system' && last.subtype === 'api_error') {
-        result[result.length - 1] = message
-      } else {
-        result.push(message)
+        result.pop()
       }
-      continue
     }
 
     // Add standalone messages
-    result.push(message)
+    append(message)
   }
 
   // Add synthetic streaming tool use messages
   for (const message of syntheticStreamingToolUseMessages) {
-    result.push(message)
+    append(message)
   }
 
-  // Legacy rows can lack a UUID. Supply a render key only after matching,
-  // so it can never be mistaken for a real issuing assistant UUID.
   const last = result.at(-1)
-  const visible: typeof result = []
-  for (const row of result) {
-    if (row.type === 'system' && row.subtype === 'api_error' && row !== last) continue
-    if (row.uuid) {
-      visible.push(row)
-    } else {
-      const uuid = deriveUUID(legacyTerminalID, visible.length)
-      visible.push({ ...row, uuid })
-    }
-  }
-  return visible
+  return result.filter(row => row === last || row.type !== 'system' || row.subtype !== 'api_error')
 }
 
 function isHookAttachmentMessage(
   message: Message,
-): message is AttachmentMessage<HookAttachment> {
+): message is AttachmentMessage<HookAttachmentWithName> {
   return (
     message.type === 'attachment' &&
     (message.attachment.type === 'hook_blocking_error' ||
@@ -1272,58 +1393,16 @@ function isHookAttachmentMessage(
   )
 }
 
-function getInProgressHookCount(
-  messages: NormalizedMessage[],
-  toolUseID: string,
-  hookEvent: HookEvent,
-): number {
-  return count(
-    messages,
-    _ =>
-      _.type === 'progress' &&
-      _.data.type === 'hook_progress' &&
-      _.data.hookEvent === hookEvent &&
-      _.parentToolUseID === toolUseID,
-  )
-}
-
-function getResolvedHookCount(
-  messages: NormalizedMessage[],
-  toolUseID: string,
-  hookEvent: HookEvent,
-): number {
-  // Count unique hook names, since a single hook can produce multiple
-  // attachment messages (e.g., hook_success + hook_additional_context)
-  const uniqueHookNames = new Set(
-    messages
-      .filter(
-        (_): _ is AttachmentMessage<HookAttachmentWithName> =>
-          isHookAttachmentMessage(_) &&
-          _.attachment.toolUseID === toolUseID &&
-          _.attachment.hookEvent === hookEvent,
-      )
-      .map(_ => _.attachment.hookName),
-  )
-  return uniqueHookNames.size
-}
-
 export function hasUnresolvedHooks(
   messages: NormalizedMessage[],
   toolUseID: string,
   hookEvent: HookEvent,
 ) {
-  const inProgressHookCount = getInProgressHookCount(
-    messages,
+  return hasUnresolvedHooksFromLookup(
     toolUseID,
     hookEvent,
+    buildMessageLookups(messages, messages),
   )
-  const resolvedHookCount = getResolvedHookCount(messages, toolUseID, hookEvent)
-
-  if (inProgressHookCount > resolvedHookCount) {
-    return true
-  }
-
-  return false
 }
 
 export function getToolResultIDs(normalizedMessages: NormalizedMessage[]): {
@@ -1383,6 +1462,7 @@ function indexToolUses(messages: Message[], tools?: ReturnType<typeof createTerm
     lastResponse = responseFor(msg, index)
     if (msg.type !== 'assistant') continue
     for (const content of msg.message.content) {
+      const call = tools?.bindVisible(msg, content, lastResponse)
       if (content.type !== 'tool_use') continue
       const response = lastResponse ?? toolSource(msg).issuer
       let siblings = toolsByResponse.get(response)
@@ -1394,7 +1474,6 @@ function indexToolUses(messages: Message[], tools?: ReturnType<typeof createTerm
       siblingToolUseIDs.set(content.id, siblings)
       toolUseByToolUseID.set(content.id, content)
       if (tools) {
-        const call = tools.find(msg, content.id)
         const receipt = call && terminalResult(call, content.id)
         if (receipt) toolResultByToolUseID.set(content.id, receipt)
         else toolResultByToolUseID.delete(content.id)
@@ -1415,131 +1494,59 @@ export function buildMessageLookups(
   normalizedMessages: NormalizedMessage[],
   messages: Message[],
 ): MessageLookups {
-  // Single pass over normalizedMessages to build progress, hook, and tool result lookups
-  const progressByCall = new Map<TerminalToolCall | string, ProgressMessage[]>()
+  const { tools, updates } = indexTerminalMessages(normalizedMessages)
+  const { siblingToolUseIDs, toolUseByToolUseID, toolResultByToolUseID, lastResponse } =
+    indexToolUses(messages, tools)
+  const progressMessagesByToolUseID = new Map<string, ProgressMessage[]>()
   const inProgressHookCounts = new Map<string, Map<HookEvent, number>>()
-  // Track unique hook names per (toolUseID, hookEvent) to match getResolvedHookCount behavior.
-  // A single hook can produce multiple attachment messages (e.g., hook_success + hook_additional_context),
-  // so we deduplicate by hookName.
-  const resolvedHookNames = new Map<string, Map<HookEvent, Set<string>>>()
-  const tools = createTerminalToolIndex()
+  const resolvedHookCounts = new Map<string, Map<HookEvent, number>>()
+  for (const [call, { progress, hooks }] of updates) {
+    const id = typeof call === 'string' ? call : tools.displayID(call)
+    if (progress.length) progressMessagesByToolUseID.set(id, projectChildProgress(progress))
+    for (const { data } of progress) {
+      if (data.type !== 'hook_progress') continue
+      let counts = inProgressHookCounts.get(id)
+      if (!counts) {
+        counts = new Map()
+        inProgressHookCounts.set(id, counts)
+      }
+      counts.set(data.hookEvent, (counts.get(data.hookEvent) ?? 0) + 1)
+    }
+
+    // A hook can emit multiple attachments. Deduplicate only within its call.
+    if (!hooks.length) continue
+    const resolved = new Map<HookEvent, Set<string>>()
+    for (const { attachment: { hookEvent, hookName } } of hooks) {
+      if (hookName === undefined) continue
+      let names = resolved.get(hookEvent)
+      if (!names) {
+        names = new Set()
+        resolved.set(hookEvent, names)
+      }
+      names.add(hookName)
+    }
+    const counts = new Map<HookEvent, number>()
+    for (const [event, names] of resolved) counts.set(event, names.size)
+    resolvedHookCounts.set(id, counts)
+  }
+
   // Track resolved/errored tool use IDs (replaces separate useMemos in Messages.tsx)
   const resolvedToolUseIDs = new Set<string>()
   const erroredToolUseIDs = new Set<string>()
 
-  for (const msg of normalizedMessages) {
-    tools.observe(msg)
-    if (msg.type === 'progress') {
-      // Build progress messages lookup
-      const toolUseID = msg.parentToolUseID
-      const key = tools.latest.get(toolUseID) ?? toolUseID
-      const existing = progressByCall.get(key)
-      if (existing) {
-        existing.push(msg)
-      } else {
-        progressByCall.set(key, [msg])
-      }
-
-      // Count in-progress hooks
-      if (msg.data.type === 'hook_progress') {
-        const hookEvent = msg.data.hookEvent
-        let byHookEvent = inProgressHookCounts.get(toolUseID)
-        if (!byHookEvent) {
-          byHookEvent = new Map()
-          inProgressHookCounts.set(toolUseID, byHookEvent)
-        }
-        byHookEvent.set(hookEvent, (byHookEvent.get(hookEvent) ?? 0) + 1)
-      }
-    }
-
-    if (msg.type === 'assistant') {
-      for (const content of msg.message.content) {
-        // Track all server-side *_tool_result blocks (advisor, web_search,
-        // code_execution, mcp, etc.) — any block with tool_use_id is a result.
-        if (
-          'tool_use_id' in content &&
-          typeof (content as { tool_use_id: string }).tool_use_id === 'string'
-        ) {
-          resolvedToolUseIDs.add(
-            (content as { tool_use_id: string }).tool_use_id,
-          )
-        }
-        if ((content.type as string) === 'advisor_tool_result') {
-          const result = content as {
-            tool_use_id: string
-            content: { type: string }
-          }
-          if (result.content.type === 'advisor_tool_result_error') {
-            erroredToolUseIDs.add(result.tool_use_id)
-          }
-        }
-      }
-    }
-
-    // Count resolved hooks (deduplicate by hookName)
-    if (isHookAttachmentMessage(msg)) {
-      const toolUseID = msg.attachment.toolUseID
-      const hookEvent = msg.attachment.hookEvent
-      const hookName = (msg.attachment as HookAttachmentWithName).hookName
-      if (hookName !== undefined) {
-        let byHookEvent = resolvedHookNames.get(toolUseID)
-        if (!byHookEvent) {
-          byHookEvent = new Map()
-          resolvedHookNames.set(toolUseID, byHookEvent)
-        }
-        let names = byHookEvent.get(hookEvent)
-        if (!names) {
-          names = new Set()
-          byHookEvent.set(hookEvent, names)
-        }
-        names.add(hookName)
-      }
-    }
+  // Only unresolved calls in the current response can still be in flight.
+  for (const server of tools.servers.values()) {
+    if (!server.resolved && server.response === lastResponse) continue
+    const id = tools.displayID(server)
+    resolvedToolUseIDs.add(id)
+    if (!server.resolved || server.errored) erroredToolUseIDs.add(id)
   }
 
-  const { siblingToolUseIDs, toolUseByToolUseID, toolResultByToolUseID, lastResponse } =
-    indexToolUses(messages, tools)
-  const progressMessagesByToolUseID = new Map<string, ProgressMessage[]>()
-  for (const [call, updates] of progressByCall) {
-    const id = typeof call === 'string' ? call : tools.displayID(call)
-    progressMessagesByToolUseID.set(id, projectChildProgress(updates))
-  }
   for (const [id, receipt] of toolResultByToolUseID) {
     resolvedToolUseIDs.add(id)
     if (receipt.type !== 'user') continue
     const block = receipt.message.content[0]
     if (block.type === 'tool_result' && block.is_error) erroredToolUseIDs.add(id)
-  }
-
-  // Convert resolved hook name sets to counts
-  const resolvedHookCounts = new Map<string, Map<HookEvent, number>>()
-  for (const [toolUseID, byHookEvent] of resolvedHookNames) {
-    const countMap = new Map<HookEvent, number>()
-    for (const [hookEvent, names] of byHookEvent) {
-      countMap.set(hookEvent, names.size)
-    }
-    resolvedHookCounts.set(toolUseID, countMap)
-  }
-
-  // Mark orphaned server_tool_use / mcp_tool_use blocks (no matching
-  // result) as errored so the UI shows them as failed instead of
-  // perpetually spinning.
-  const responseFor = createTerminalResponseIndex(normalizedMessages)
-  for (const [index, msg] of normalizedMessages.entries()) {
-    const response = responseFor(msg, index)
-    if (msg.type !== 'assistant') continue
-    if (lastResponse !== undefined && response === lastResponse) continue
-    for (const content of msg.message.content) {
-      if (
-        (content.type === 'server_tool_use' ||
-          content.type === 'mcp_tool_use') &&
-        !resolvedToolUseIDs.has((content as { id: string }).id)
-      ) {
-        const id = (content as { id: string }).id
-        resolvedToolUseIDs.add(id)
-        erroredToolUseIDs.add(id)
-      }
-    }
   }
 
   return {

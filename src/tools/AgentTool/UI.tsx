@@ -418,7 +418,7 @@ export function renderToolUseProgressMessage(progressMessages: ProgressMessage<P
               <AgentPromptDisplay prompt={prompt} />
             </Box>}
           {displayedMessages.map(pm =>
-            <MessageComponent key={pm.uuid} message={pm.data.message} lookups={subagentLookups} addMargin={false} tools={tools} commands={[]} verbose={verbose} inProgressToolUseIDs={collapsedInProgressIDs} progressMessagesForMessage={[]} shouldAnimate={false} shouldShowDot={false} style="condensed" isTranscriptMode={false} isStatic={true} />
+            <MessageComponent key={pm.uuid} message={pm.data.message} lookups={subagentLookups} addMargin={false} tools={tools} commands={[]} verbose={verbose} inProgressToolUseIDs={collapsedInProgressIDs} progressMessagesForMessage={[]} shouldAnimate={false} shouldShowDot={false} style="condensed" isTranscriptMode={false} isStatic={false} />
           )}
         </SubAgentProvider>
         {hiddenToolUseCount > 0 && <Text dimColor>
