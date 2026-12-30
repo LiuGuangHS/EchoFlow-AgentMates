@@ -16,8 +16,10 @@ import {
 } from '@opentelemetry/sdk-logs'
 import {
   ConsoleMetricExporter,
+  type IMetricReader,
   MeterProvider,
   PeriodicExportingMetricReader,
+  type PushMetricExporter,
 } from '@opentelemetry/sdk-metrics'
 import {
   BasicTracerProvider,
@@ -137,7 +139,8 @@ async function getOtlpReaders() {
       DEFAULT_METRICS_EXPORT_INTERVAL_MS.toString(),
   )
 
-  const exporters = []
+  const exporters: PushMetricExporter[] = []
+  let prometheus: (IMetricReader & { startServer(): Promise<void> }) | undefined
   for (const exporterType of exporterTypes) {
     if (exporterType === 'console') {
       // Custom console exporter that shows resource attributes
@@ -198,7 +201,7 @@ async function getOtlpReaders() {
       const { PrometheusExporter } = await import(
         '@opentelemetry/exporter-prometheus'
       )
-      exporters.push(new PrometheusExporter())
+      prometheus ??= new PrometheusExporter({ preventServerStart: true })
     } else {
       throw new Error(
         `Unknown exporter type set in OTEL_EXPORTER_OTLP_METRICS_PROTOCOL or OTEL_EXPORTER_OTLP_PROTOCOL env var: ${exporterType}`,
@@ -206,15 +209,15 @@ async function getOtlpReaders() {
     }
   }
 
-  return exporters.map(exporter => {
-    if ('export' in exporter) {
-      return new PeriodicExportingMetricReader({
+  const readers: IMetricReader[] = exporters.map(
+    exporter =>
+      new PeriodicExportingMetricReader({
         exporter,
         exportIntervalMillis: exportInterval,
-      })
-    }
-    return exporter
-  })
+      }),
+  )
+  if (prometheus) readers.push(prometheus)
+  return { readers, prometheus }
 }
 
 async function getOtlpLogExporters() {
@@ -455,16 +458,13 @@ export async function initializeTelemetry() {
     initializePerfettoTracing()
   }
 
-  const readers = []
-
   // Add customer exporters (if enabled)
   const telemetryEnabled = isTelemetryEnabled()
   logForDebugging(
     `[3P telemetry] isTelemetryEnabled=${telemetryEnabled} (CLAUDE_CODE_ENABLE_TELEMETRY=${process.env.CLAUDE_CODE_ENABLE_TELEMETRY})`,
   )
-  if (telemetryEnabled) {
-    readers.push(...(await getOtlpReaders()))
-  }
+  const metrics = telemetryEnabled ? await getOtlpReaders() : undefined
+  const readers = metrics?.readers ?? []
 
   // Add BigQuery exporter (for API customers, C4E users, and internal users)
   if (isBigQueryMetricsEnabled()) {
@@ -522,19 +522,27 @@ export async function initializeTelemetry() {
       ? await getOtlpTraceExporters()
       : []
 
+  const meterProvider = new MeterProvider({ resource, views: [], readers })
+  if (metrics?.prometheus) {
+    try {
+      // Bind only after configuration and reader registration have succeeded.
+      await metrics.prometheus.startServer()
+    } catch (error) {
+      // The meter provider owns the readers and their timers. Log and trace
+      // exporters have no provider yet. Preserve the original bind error.
+      const pending = [meterProvider, ...logExporters, ...traceExporters]
+      await Promise.allSettled(pending.map(async item => item.shutdown()))
+      throw error
+    }
+  }
+
   diag.setLogger(new ClaudeCodeDiagLogger(), DiagLogLevel.ERROR)
+  setMeterProvider(meterProvider)
 
   if (betaTracing) {
     void initializeBetaTracing(resource).catch(e =>
       logForDebugging(`Beta tracing init failed: ${e}`, { level: 'error' }),
     )
-    // Still set up meter provider for metrics (but skip regular logs/traces setup)
-    const meterProvider = new MeterProvider({
-      resource,
-      views: [],
-      readers,
-    })
-    setMeterProvider(meterProvider)
 
     // Register shutdown for beta tracing
     const shutdownTelemetry = async () => {
@@ -575,15 +583,6 @@ export async function initializeTelemetry() {
 
     return meterProvider.getMeter('com.anthropic.claude_code', MACRO.VERSION)
   }
-
-  const meterProvider = new MeterProvider({
-    resource,
-    views: [],
-    readers,
-  })
-
-  // Store reference in state for flushing
-  setMeterProvider(meterProvider)
 
   // Initialize logs if telemetry is enabled
   if (telemetryEnabled) {

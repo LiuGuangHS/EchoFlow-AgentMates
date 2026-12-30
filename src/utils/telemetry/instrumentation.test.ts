@@ -1,4 +1,5 @@
-import { expect, spyOn, test } from 'bun:test'
+import type { IMetricReader } from '@opentelemetry/sdk-metrics'
+import { expect, mock, spyOn, test } from 'bun:test'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -10,9 +11,36 @@ import {
 const scenario = process.env.TELEMETRY_TEST_SCENARIO
 const interval = 54_321
 
+async function mockPrometheusExporter() {
+  const { MetricReader } = await import('@opentelemetry/sdk-metrics')
+  const listeners = new Set<IMetricReader>()
+  const start = mock(async (reader: IMetricReader) => {
+    if (listeners.size) throw new Error('address already in use')
+    listeners.add(reader)
+  })
+  class PrometheusExporter extends MetricReader {
+    constructor(options?: { preventServerStart?: boolean }) {
+      super()
+      // The SDK starts listening in the constructor and reports errors asynchronously.
+      if (!options?.preventServerStart) void this.startServer().catch(() => {})
+    }
+    startServer() {
+      return start(this)
+    }
+    async onShutdown() {
+      listeners.delete(this)
+    }
+    async onForceFlush() {}
+  }
+  mock.module('@opentelemetry/exporter-prometheus', () => ({
+    PrometheusExporter,
+  }))
+  return { listeners, start }
+}
+
 if (!scenario) {
   // SDK globals, exit listeners and the cleanup registry are process-wide.
-  for (const signal of ['metrics', 'logs', 'traces', 'success']) {
+  for (const signal of ['metrics', 'logs', 'traces', 'prometheus', 'success']) {
     const title =
       signal === 'success'
         ? 'telemetry exports and shuts down on the first attempt'
@@ -23,9 +51,12 @@ if (!scenario) {
         const child = Bun.spawnSync([
           process.execPath, '--no-env-file', '--no-install',
           '--feature=TRANSCRIPT_CLASSIFIER',
-          ...(signal === 'metrics' ? ['--feature=PERFETTO_TRACING'] : []),
+          ...(signal === 'metrics' || signal === 'prometheus'
+            ? ['--feature=PERFETTO_TRACING']
+            : []),
           ...(signal === 'traces' ? ['--feature=ENHANCED_TELEMETRY_BETA'] : []),
-          'test', '--isolate', '--preload', './preload.ts', '--timeout=20000',
+          'test', '--isolate', '--preload', './preload.ts',
+          '--max-concurrency=1', '--timeout=20000',
           import.meta.path,
         ], {
           cwd: join(import.meta.dir, '../../..'),
@@ -50,7 +81,9 @@ if (!scenario) {
     })
   }
 } else {
-  test('telemetry owns one reader and one set of registrations', async () => {
+  test('telemetry owns its readers and one set of registrations', async () => {
+    const prometheus =
+      scenario === 'prometheus' ? await mockPrometheusExporter() : undefined
     const { diag, trace } = await import('@opentelemetry/api')
     const { logs } = await import('@opentelemetry/api-logs')
     const { ConsoleMetricExporter } = await import('@opentelemetry/sdk-metrics')
@@ -86,10 +119,36 @@ if (!scenario) {
       exit: process.listenerCount('exit'),
     })
     const initial = snapshot()
-    if (scenario === 'metrics') {
+    if (scenario === 'metrics' || prometheus) {
       // Perfetto starts independently and should survive the OTel retry exactly once.
       initial.beforeExit++
       initial.exit++
+    }
+    if (prometheus) {
+      process.env.OTEL_METRICS_EXPORTER = 'prometheus'
+      process.env.OTEL_LOGS_EXPORTER = 'invalid'
+      await expect(initializeTelemetry()).rejects.toThrow(
+        'Unknown exporter type set in OTEL_LOGS_EXPORTER',
+      )
+      expect(prometheus.listeners.size).toBe(0)
+      expect(prometheus.start).not.toHaveBeenCalled()
+      expect(snapshot()).toEqual(initial)
+
+      process.env.OTEL_METRICS_EXPORTER = 'prometheus,console,prometheus'
+      process.env.OTEL_LOGS_EXPORTER = 'console'
+      const { ConsoleLogRecordExporter } = await import('@opentelemetry/sdk-logs')
+      using shutdownExporter = spyOn(
+        ConsoleLogRecordExporter.prototype,
+        'shutdown',
+      ).mockRejectedValueOnce(new Error('log cleanup failed'))
+      prometheus.start.mockImplementationOnce(async reader => {
+        prometheus.listeners.add(reader)
+        throw new Error('listener unavailable')
+      })
+      await expect(initializeTelemetry()).rejects.toThrow('listener unavailable')
+      expect(prometheus.listeners.size).toBe(0)
+      expect(shutdownExporter).toHaveBeenCalledTimes(1)
+    } else if (scenario === 'metrics') {
       process.env.OTEL_METRIC_EXPORT_INTERVAL = '0'
       await expect(initializeTelemetry()).rejects.toThrow(
         'exportIntervalMillis must be greater than 0',
@@ -134,12 +193,22 @@ if (!scenario) {
       })
       expect(logs.getLoggerProvider()).toBe(logger)
       meter.createCounter('fixture.count').add(1)
+      if (prometheus) {
+        expect(prometheus.start).toHaveBeenCalledTimes(2)
+        expect(prometheus.listeners.size).toBe(1)
+        const [reader] = prometheus.listeners
+        const { resourceMetrics } = await reader.collect()
+        expect(resourceMetrics.scopeMetrics[0]?.metrics[0]?.descriptor.name).toBe(
+          'fixture.count',
+        )
+      }
       await flushTelemetry()
       expect(exportMetrics).toHaveBeenCalledTimes(1)
     } finally {
       await runCleanupFunctions()
     }
     expect(activeIntervals()).toBe(0)
+    if (prometheus) expect(prometheus.listeners.size).toBe(0)
     expect(shutdown).toHaveBeenCalledTimes(1)
     expect(shutdownLogs).toHaveBeenCalledTimes(1)
     expect(shutdownTraces).toHaveBeenCalledTimes(scenario === 'traces' ? 1 : 0)
