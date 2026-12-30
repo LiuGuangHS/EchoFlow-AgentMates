@@ -1,5 +1,5 @@
 import { feature } from 'bun:bundle'
-import { chmod, mkdir, readdir, readFile, unlink, writeFile } from 'fs/promises'
+import { chmod, mkdir, readdir, readFile, rm, unlink } from 'fs/promises'
 import { join } from 'path'
 import {
   getOriginalCwd,
@@ -11,15 +11,21 @@ import { logForDebugging } from './debug.js'
 import { getClaudeConfigHomeDir } from './envUtils.js'
 import { errorMessage, isFsInaccessible } from './errors.js'
 import { isProcessRunning } from './genericProcessUtils.js'
+import { replaceLockedFile } from './lockfile.js'
 import { getPlatform } from './platform.js'
 import { jsonParse, jsonStringify } from './slowOperations.js'
 import { getAgentId } from './teammate.js'
+import { validateUuid } from './uuid.js'
 
 export type SessionKind = 'interactive' | 'bg' | 'daemon' | 'daemon-worker'
 export type SessionStatus = 'busy' | 'idle' | 'waiting'
 
 function getSessionsDir(): string {
   return join(getClaudeConfigHomeDir(), 'sessions')
+}
+
+function isBackgroundKind(kind: unknown): kind is Exclude<SessionKind, 'interactive'> {
+  return kind === 'bg' || kind === 'daemon' || kind === 'daemon-worker'
 }
 
 /**
@@ -30,8 +36,8 @@ function getSessionsDir(): string {
  */
 function envSessionKind(): SessionKind | undefined {
   if (feature('BG_SESSIONS')) {
-    const k = process.env.CLAUDE_CODE_SESSION_KIND
-    if (k === 'bg' || k === 'daemon' || k === 'daemon-worker') return k
+    const kind = process.env.CLAUDE_CODE_SESSION_KIND
+    if (isBackgroundKind(kind)) return kind
   }
   return undefined
 }
@@ -43,6 +49,53 @@ function envSessionKind(): SessionKind | undefined {
  */
 export function isBgSession(): boolean {
   return envSessionKind() === 'bg'
+}
+
+// A PID has one writer. Order the entire read/merge/replace with initial
+// publication and removal, even if shutdown overlaps a new registration.
+let registration: { pidFile: string, initial: Promise<void> } | undefined
+let pidWrites = Promise.resolve()
+
+function enqueuePidWrite(write: () => Promise<void>): Promise<void> {
+  pidWrites = pidWrites.then(write).catch(error => {
+    logForDebugging(`[concurrentSessions] PID write failed: ${errorMessage(error)}`)
+  })
+  return pidWrites
+}
+
+function boundSocketPath(): string | undefined {
+  if (!feature('UDS_INBOX')) return
+  // An inherited environment variable can point at the parent's inbox.
+  const inbox: {
+    __stubMissing?: boolean
+    getUdsMessagingSocketPath?: () => string | undefined
+  } = require('./udsMessaging.js')
+  if (inbox.__stubMissing || typeof inbox.getUdsMessagingSocketPath !== 'function') {
+    return
+  }
+  return inbox.getUdsMessagingSocketPath() || undefined
+}
+
+function publishPidFile(path: string, fields: Record<string, unknown>) {
+  // Refresh live fields on every publication, including after a failed switch.
+  return replaceLockedFile(
+    path,
+    jsonStringify({
+      ...fields,
+      sessionId: getSessionId(),
+      messagingSocketPath: boundSocketPath(),
+    }),
+  )
+}
+
+async function readPidFile(
+  path: string,
+  pid: number,
+): Promise<Record<string, unknown> | undefined> {
+  const row: unknown = jsonParse(await readFile(path, 'utf8'))
+  if (row && typeof row === 'object' && 'pid' in row && row.pid === pid) {
+    return row
+  }
 }
 
 /**
@@ -58,34 +111,45 @@ export function isBgSession(): boolean {
  */
 export async function registerSession(): Promise<boolean> {
   if (getAgentId() != null) return false
+  if (!registration) registration = startRegistration()
+  const current = registration
+  await current.initial
+  // Include resumes and metadata changes queued during the first write.
+  await pidWrites
+  return registration === current
+}
 
+function startRegistration() {
   const kind: SessionKind = envSessionKind() ?? 'interactive'
   const dir = getSessionsDir()
   const pidFile = join(dir, `${process.pid}.json`)
-
-  registerCleanup(async () => {
-    try {
-      await unlink(pidFile)
-    } catch {
-      // ENOENT is fine (already deleted or never written)
-    }
+  const current = { pidFile, initial: enqueuePidWrite(initialize) }
+  const unsubscribe = onSessionSwitch(() => {
+    void updatePidFile()
   })
+  const unregister = registerCleanup(async () => {
+    detach()
+    await enqueuePidWrite(() => rm(pidFile, { force: true }))
+  })
+  return current
 
-  try {
-    await mkdir(dir, { recursive: true, mode: 0o700 })
-    await chmod(dir, 0o700)
-    await writeFile(
-      pidFile,
-      jsonStringify({
+  function detach() {
+    unsubscribe()
+    unregister()
+    if (registration === current) registration = undefined
+  }
+
+  async function initialize() {
+    if (registration !== current) return
+    try {
+      await mkdir(dir, { recursive: true, mode: 0o700 })
+      await chmod(dir, 0o700)
+      await publishPidFile(pidFile, {
         pid: process.pid,
-        sessionId: getSessionId(),
         cwd: getOriginalCwd(),
         startedAt: Date.now(),
         kind,
         entrypoint: process.env.CLAUDE_CODE_ENTRYPOINT,
-        ...(feature('UDS_INBOX')
-          ? { messagingSocketPath: process.env.CLAUDE_CODE_MESSAGING_SOCKET }
-          : {}),
         ...(feature('BG_SESSIONS')
           ? {
               name: process.env.CLAUDE_CODE_SESSION_NAME,
@@ -93,19 +157,22 @@ export async function registerSession(): Promise<boolean> {
               agent: process.env.CLAUDE_CODE_AGENT,
             }
           : {}),
-      }),
-    )
-    // --resume / /resume mutates getSessionId() via switchSession. Without
-    // this, the PID file's sessionId goes stale and `claude ps` sparkline
-    // reads the wrong transcript.
-    onSessionSwitch(id => {
-      void updatePidFile({ sessionId: id })
-    })
-    return true
-  } catch (e) {
-    logForDebugging(`[concurrentSessions] register failed: ${errorMessage(e)}`)
-    return false
+      })
+    } catch (error) {
+      detach()
+      throw error
+    }
   }
+}
+
+async function updatePidFile(patch: Record<string, unknown> = {}): Promise<void> {
+  const current = registration
+  if (!current) return
+  await enqueuePidWrite(async () => {
+    if (registration !== current) return
+    const data = await readPidFile(current.pidFile, process.pid)
+    if (data) await publishPidFile(current.pidFile, { ...data, ...patch })
+  })
 }
 
 /**
@@ -113,21 +180,6 @@ export async function registerSession(): Promise<boolean> {
  * can surface it. Best-effort: silently no-op if name is falsy, the
  * file doesn't exist (session not registered), or read/write fails.
  */
-async function updatePidFile(patch: Record<string, unknown>): Promise<void> {
-  const pidFile = join(getSessionsDir(), `${process.pid}.json`)
-  try {
-    const data = jsonParse(await readFile(pidFile, 'utf8')) as Record<
-      string,
-      unknown
-    >
-    await writeFile(pidFile, jsonStringify({ ...data, ...patch }))
-  } catch (e) {
-    logForDebugging(
-      `[concurrentSessions] updatePidFile failed: ${errorMessage(e)}`,
-    )
-  }
-}
-
 export async function updateSessionName(
   name: string | undefined,
 ): Promise<void> {
@@ -158,6 +210,52 @@ export async function updateSessionActivity(patch: {
 }): Promise<void> {
   if (!feature('BG_SESSIONS')) return
   await updatePidFile({ ...patch, updatedAt: Date.now() })
+}
+
+// Some builds support --bg without UDS discovery. Read the registry without
+// sweeping stale files, since the directory may be shared with another host.
+async function registeredBackgroundSessions(): Promise<Set<string>> {
+  const dir = getSessionsDir()
+  const active = new Set<string>()
+  const entries = await readdir(dir, { withFileTypes: true }).catch(() => [])
+  for (const entry of entries) {
+    if (!entry.isFile() || !/^[1-9]\d*\.json$/.test(entry.name)) continue
+    const pid = Number(entry.name.slice(0, -5))
+    if (!Number.isSafeInteger(pid) || !isProcessRunning(pid)) continue
+    try {
+      const row = await readPidFile(join(dir, entry.name), pid)
+      if (!row || !isBackgroundKind(row.kind)) continue
+      const id = validateUuid(row.sessionId)
+      if (id) active.add(id)
+    } catch {
+      // One incomplete or concurrently removed entry must not hide other writers.
+    }
+  }
+  return active
+}
+
+export async function getActiveBackgroundSessionIds(): Promise<Set<string>> {
+  if (!feature('BG_SESSIONS')) return new Set()
+  await pidWrites
+  try {
+    const client: {
+      __stubMissing?: boolean
+      listAllLiveSessions?: () => Promise<{ kind?: SessionKind, sessionId?: string }[]>
+    } = await import('./udsClient.js')
+    if (!client.__stubMissing && typeof client.listAllLiveSessions === 'function') {
+      const live = await client.listAllLiveSessions()
+      return new Set(
+        live.flatMap(session =>
+          session.kind && session.kind !== 'interactive' && session.sessionId
+            ? [session.sessionId]
+            : [],
+        ),
+      )
+    }
+  } catch (error) {
+    logForDebugging(`[concurrentSessions] discovery failed: ${errorMessage(error)}`)
+  }
+  return registeredBackgroundSessions()
 }
 
 /**

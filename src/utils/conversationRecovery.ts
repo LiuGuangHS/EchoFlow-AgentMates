@@ -29,6 +29,7 @@ import type {
 } from '../types/message.js'
 import { PERMISSION_MODES } from '../types/permissions.js'
 import { suppressNextSkillListing } from './attachments.js'
+import { getActiveBackgroundSessionIds } from './concurrentSessions.js'
 import { logForDebugging } from './debug.js'
 import {
   copyFileHistoryForResume,
@@ -719,24 +720,10 @@ export async function loadConversationForResume(
     if (source === undefined) {
       // --continue: most recent session, skipping live --bg/daemon sessions
       // that are actively writing their own transcript.
-      const logsPromise = loadMessageLogs()
-      let skip = new Set<string>()
-      if (feature('BG_SESSIONS')) {
-        try {
-          const { listAllLiveSessions } = await import('./udsClient.js')
-          const live = await listAllLiveSessions()
-          skip = new Set(
-            live.flatMap(s =>
-              s.kind && s.kind !== 'interactive' && s.sessionId
-                ? [s.sessionId]
-                : [],
-            ),
-          )
-        } catch {
-          // UDS unavailable — treat all sessions as continuable
-        }
-      }
-      const logs = await logsPromise
+      const [logs, skip] = await Promise.all([
+        loadMessageLogs(),
+        getActiveBackgroundSessionIds(),
+      ])
       log =
         logs.find(l => {
           const id = getSessionIdFromLog(l)

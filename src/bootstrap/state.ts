@@ -448,14 +448,8 @@ export function regenerateSessionId(
   if (options.setCurrentAsParent) {
     STATE.parentSessionId = STATE.sessionId
   }
-  // Drop the outgoing session's plan-slug entry so the Map doesn't
-  // accumulate stale keys. Callers that need to carry the slug across
-  // (REPL.tsx clearContext) read it before calling clearConversation.
-  STATE.planSlugCache.delete(STATE.sessionId)
-  // Regenerated sessions live in the current project: reset projectDir to
-  // null so getTranscriptPath() derives from originalCwd.
-  STATE.sessionId = randomUUID() as SessionId
-  STATE.sessionProjectDir = null
+  // A fresh session always belongs to the current project.
+  switchSession(randomUUID() as SessionId)
   return STATE.sessionId
 }
 
@@ -494,7 +488,7 @@ const sessionSwitched = createSignal<[id: SessionId]>()
  * Register a callback that fires when switchSession changes the active
  * sessionId. bootstrap can't import listeners directly (DAG leaf), so
  * callers register themselves. concurrentSessions.ts uses this to keep the
- * PID file's sessionId in sync with --resume.
+ * PID file's sessionId in sync with --resume and /clear.
  */
 export const onSessionSwitch = sessionSwitched.subscribe
 
