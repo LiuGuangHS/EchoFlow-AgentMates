@@ -1523,9 +1523,10 @@ describe('Settings > General tab', () => {
       // stretched an invisible input over the whole card.
       const toggle = screen.getByRole('switch', { name: label })
       expect(screen.getByLabelText(label)).toBe(toggle)
-      const row = toggle.closest('.min-h-\\[52px\\]') as HTMLElement | null
-      expect(row).not.toBeNull()
+      const row = toggle.closest<HTMLElement>('[data-setting-title]')
+      expect(row).toHaveAttribute('data-setting-title', label)
       expect(within(row!).getByText(label)).toBeVisible()
+      expect(within(row!).getByRole('switch')).toBe(toggle)
     }
   })
 

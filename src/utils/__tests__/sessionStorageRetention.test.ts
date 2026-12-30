@@ -3,7 +3,7 @@ import { randomUUID, type UUID } from 'node:crypto'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
-import { switchSession } from '../../bootstrap/state.js'
+import { getSessionId, getSessionProjectDir, switchSession } from '../../bootstrap/state.js'
 import { asSessionId } from '../../types/ids.js'
 import type { SystemMemorySavedMessage, UserMessage } from '../../types/message.js'
 import { validateUuid } from '../uuid.js'
@@ -13,6 +13,7 @@ import {
   doesMessageExistInSession,
   flushSessionStorage,
   getLastSessionLog,
+  getProjectDir,
   getTranscriptPathForSession,
   loadMessageLogs,
   reAppendSessionMetadata,
@@ -50,7 +51,12 @@ const user = (content: string): UserMessage => ({
 describe('session retention transitions', () => {
   let tmpDir: string
   let sessionId: UUID
+  let previousSession: ReturnType<typeof getSessionId>
+  let previousDir: string | null
   beforeEach(async () => {
+    previousSession = getSessionId()
+    previousDir = getSessionProjectDir()
+    getProjectDir.cache.clear?.()
     tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'session-retention-'))
     process.env.CLAUDE_CONFIG_DIR = tmpDir
     process.env.TEST_ENABLE_SESSION_PERSISTENCE = '1'
@@ -61,15 +67,20 @@ describe('session retention transitions', () => {
     retention(365)
   })
   afterEach(async () => {
-    await flushSessionStorage()
-    resetProjectForTesting()
-    clearSessionMessagesCache()
-    resetSettingsCache()
-    if (originalConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR
-    else process.env.CLAUDE_CONFIG_DIR = originalConfigDir
-    if (originalTestPersistence === undefined) delete process.env.TEST_ENABLE_SESSION_PERSISTENCE
-    else process.env.TEST_ENABLE_SESSION_PERSISTENCE = originalTestPersistence
-    await fs.rm(tmpDir, { recursive: true, force: true })
+    try {
+      await flushSessionStorage()
+    } finally {
+      switchSession(previousSession, previousDir)
+      getProjectDir.cache.clear?.()
+      resetProjectForTesting()
+      clearSessionMessagesCache()
+      resetSettingsCache()
+      if (originalConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR
+      else process.env.CLAUDE_CONFIG_DIR = originalConfigDir
+      if (originalTestPersistence === undefined) delete process.env.TEST_ENABLE_SESSION_PERSISTENCE
+      else process.env.TEST_ENABLE_SESSION_PERSISTENCE = originalTestPersistence
+      await fs.rm(tmpDir, { recursive: true, force: true })
+    }
   })
 
   for (const initiallyEnabled of [false, true]) {
@@ -173,6 +184,7 @@ describe('session retention transitions', () => {
 
   it('keeps --continue on the last conversation when an older session saves memory while idle', async () => {
     const older = getTranscriptPathForSession(sessionId)
+    expect(older.startsWith(path.join(tmpDir, 'projects') + path.sep)).toBe(true)
     const first = user('older conversation ' + 'a'.repeat(70 * 1024))
     await recordTranscript([first])
     await flushSessionStorage()
