@@ -6,6 +6,7 @@ import { Badge } from '@/components/ui/Badge'
 import { Button } from '@/components/ui/Button'
 import { EmptyState } from '@/components/ui/EmptyState'
 import { IconButton } from '@/components/ui/IconButton'
+import { useModalFocus } from '@/components/ui/Modal'
 import { SegmentedControl } from '@/components/ui/SegmentedControl'
 import { Spinner } from '@/components/ui/Spinner'
 import { formatClockTime, formatDurationMs, formatTokenCount } from '../../lib/trace/formatters'
@@ -91,11 +92,16 @@ export function TrajectoryDetailPanel({
   const subtitle = [turnLabel(row.turn, t), context, row.kind === 'tool' ? row.toolName : null].filter(Boolean).join(' · ')
 
   const drawer = mode === 'drawer'
+  const dialogRef = useModalFocus(drawer, onClose)
   return (
-    <aside
+    <div
+      ref={dialogRef}
+      role={drawer ? 'dialog' : 'complementary'}
+      aria-modal={drawer || undefined}
+      tabIndex={drawer ? -1 : undefined}
       className={cx(
-        'flex min-h-0 flex-col border-l border-[var(--color-border)] bg-[var(--color-surface)]',
-        drawer ? 'absolute inset-y-0 right-0 z-[var(--z-raised)] shadow-[var(--shadow-overlay)]' : 'relative shrink-0',
+        'flex min-h-0 min-w-0 flex-col bg-[var(--color-surface)]',
+        drawer ? 'absolute inset-0 z-[var(--z-drawer)]' : 'relative shrink-0 border-l border-[var(--color-border)]',
       )}
       style={{ width: drawer ? '100%' : Math.min(width, maxWidth) }}
       aria-label={t('trajectory.detail.label')}
@@ -103,7 +109,7 @@ export function TrajectoryDetailPanel({
       data-mode={mode}
     >
       {!drawer && <ResizeHandle width={Math.min(width, maxWidth)} maxWidth={maxWidth} onWidthChange={onWidthChange} />}
-      <header className="flex shrink-0 items-center gap-2 px-4 pt-3">
+      <header className="flex shrink-0 items-center gap-2 px-3 pt-2">
         {drawer && (
           <IconButton icon={<ArrowLeft size={14} strokeWidth={1.75} />} label={t('trajectory.detail.back')} size="sm" tone="muted" onClick={onClose} />
         )}
@@ -114,7 +120,7 @@ export function TrajectoryDetailPanel({
         </span>
         {!drawer && <IconButton icon={<X size={14} strokeWidth={1.75} />} label={t('common.close')} size="sm" tone="muted" className="ml-auto" onClick={onClose} />}
       </header>
-      <div className="shrink-0 px-4 pt-2">
+      <div className="shrink-0 px-3 pt-1">
         <SegmentedControl
           as="tablist"
           appearance="underline"
@@ -144,7 +150,7 @@ export function TrajectoryDetailPanel({
           />
         )}
       </div>
-    </aside>
+    </div>
   )
 }
 

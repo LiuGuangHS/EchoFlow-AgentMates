@@ -281,6 +281,8 @@ describe('PetSettings', () => {
     await screen.findByText('Moon Cat')
 
     const slider = screen.getByRole('slider', { name: 'Pet size' })
+    expect(slider).toHaveAttribute('aria-valuetext', '144px')
+    expect(slider.closest('.settings-zoom-control')).toHaveStyle({ '--settings-zoom-range-progress': '50%' })
     expect(slider).toHaveClass('accent-[var(--color-brand)]')
     expect(slider).not.toHaveClass('accent-[var(--color-accent)]')
 

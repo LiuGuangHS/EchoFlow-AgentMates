@@ -154,6 +154,13 @@ describe('SegmentedControl', () => {
     }
   })
 
+  it('aligns underline indicators with the bottom edge even for labels of different heights', () => {
+    render(<SegmentedControl items={ITEMS} value="all" onChange={() => {}} label="Filter" as="tablist" appearance="underline" />)
+    for (const tab of screen.getAllByRole('tab')) {
+      expect(tab.classList.contains('self-stretch')).toBe(true)
+    }
+  })
+
   describe('chip appearance', () => {
     it('wraps separate pills instead of pinning one framed track height', () => {
       // A long category list in a single fixed-height track clips or forces a

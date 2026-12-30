@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useId, useState, type ReactNode } from 'react'
 import {
   Check,
   ChevronDown,
@@ -7,6 +7,9 @@ import {
   ListChecks,
   Search,
   Shield,
+  ShieldAlert,
+  TriangleAlert,
+  type LucideIcon,
 } from 'lucide-react'
 import { getPendingPermission, permissionSource, useChatStore, type PendingPermission } from '../../stores/chatStore'
 import { useTabStore } from '../../stores/tabStore'
@@ -14,8 +17,9 @@ import { useSessionRuntimeStore } from '../../stores/sessionRuntimeStore'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { useProviderStore } from '../../stores/providerStore'
 import { useTranslation } from '../../i18n'
-import { Badge, StatusDot } from '@/components/ui/Badge'
+import { Badge } from '@/components/ui/Badge'
 import { Button } from '@/components/ui/Button'
+import { Spinner } from '@/components/ui/Spinner'
 import { TextArea } from '@/components/ui/TextArea'
 import { ModelSelector } from '../controls/ModelSelector'
 import { resolveDefaultRuntimeSelection } from '../../lib/runtimeSelection'
@@ -49,17 +53,63 @@ type Props = {
   markerWhenPending?: boolean
 }
 
-/** Card shell shared by the permission and plan-approval cards (「素」). */
-const PENDING_CARD =
-  'mb-4 overflow-hidden rounded-[var(--radius-lg)] border border-[var(--color-outline)] bg-[var(--color-surface-container-lowest)] shadow-[var(--shadow-raised)]'
-
 /** A request that has been answered collapses to one quiet line. */
 const RESOLVED_ROW =
   'mb-4 flex min-h-9 min-w-0 items-center gap-2 rounded-[var(--radius-lg)] border border-[var(--color-border)] py-1.5 pl-3 pr-2 text-[13px] text-[var(--color-text-secondary)]'
 
 /** Sunken inset for commands, paths and raw input inside the card. */
 const INSET_BLOCK =
-  'rounded-[var(--radius-md)] bg-[var(--color-surface-container)] px-3 py-2.5 font-mono text-xs leading-[1.6] text-[var(--color-text-primary)]'
+  'rounded-[var(--radius-md)] bg-[var(--color-surface-container-low)] px-2.5 py-2 font-mono text-[13px] leading-5 text-[var(--color-text-primary)] [overflow-wrap:anywhere]'
+
+function PendingApproval({
+  icon: Icon,
+  title,
+  label = title,
+  request,
+  children,
+}: {
+  icon: LucideIcon
+  title: string
+  label?: string
+  request: PendingPermission
+  children: ReactNode
+}) {
+  const translate = useTranslation()
+  const errorId = useId()
+  return (
+    <div
+      role="group"
+      aria-label={label}
+      aria-describedby={request.approvalError ? errorId : undefined}
+      className="mb-4 min-w-0 space-y-2.5 overflow-hidden rounded-[var(--radius-lg)] border border-[var(--color-outline)] bg-[var(--color-surface-container-lowest)] px-3 py-2.5"
+    >
+      <div className="flex min-w-0 items-center gap-2">
+        <Icon aria-hidden="true" size={15} strokeWidth={1.75} className="shrink-0 text-[var(--color-text-secondary)]" />
+        <span className="min-w-0 text-[13px] font-semibold leading-5 text-[var(--color-text-primary)] [overflow-wrap:anywhere]">
+          {title}
+        </span>
+        <Badge
+          role="status"
+          tone="warning"
+          icon={request.submitting
+            ? <Spinner size={12} />
+            : <ShieldAlert aria-hidden="true" size={13} strokeWidth={1.75} />}
+        >
+          {request.submitting ? translate('trace.waitingForResult') : translate('permission.awaitingApproval')}
+        </Badge>
+      </div>
+      {children}
+      {request.approvalError && (
+        <p id={errorId} role="alert" className="text-[13px] text-[var(--color-error)]">
+          {translate(request.approvalError)}
+        </p>
+      )}
+    </div>
+  )
+}
+
+const DECISION_ROW =
+  'flex flex-wrap items-center gap-1.5 [[data-touch-h5]_&>button]:min-h-11'
 
 function renderPermissionPreview(toolName: string, input: unknown) {
   const obj = (input && typeof input === 'object') ? input as Record<string, unknown> : {}
@@ -68,11 +118,10 @@ function renderPermissionPreview(toolName: string, input: unknown) {
 
   if (toolName === 'Bash' && typeof obj.command === 'string') {
     return (
-      <div className={`overflow-x-auto ${INSET_BLOCK}`}>
-        <pre className="whitespace-pre-wrap break-words font-mono">
-          <span className="select-none text-[var(--color-brand)]">$ </span>{obj.command}
-        </pre>
-      </div>
+      <pre className={`flex min-w-0 gap-2 whitespace-pre-wrap ${INSET_BLOCK}`}>
+        <span aria-hidden="true" className="shrink-0 select-none text-[var(--color-text-tertiary)]">$</span>
+        <code className="min-w-0 font-mono">{obj.command}</code>
+      </pre>
     )
   }
 
@@ -121,7 +170,7 @@ export function PermissionDialog({ sessionId, requestId, toolName, input, descri
     return <PendingDecisionMarker title={title} />
   }
 
-  if (!isPending) {
+  if (!pendingPermission) {
     return (
       <div role="group" aria-label={`${title}: ${permissionContext}`} className={RESOLVED_ROW}>
         <ToolIcon aria-hidden="true" size={14} strokeWidth={1.75} className="shrink-0 text-[var(--color-text-tertiary)]" />
@@ -139,38 +188,19 @@ export function PermissionDialog({ sessionId, requestId, toolName, input, descri
   }
 
   return (
-    <div
-      role="group"
-      aria-label={`${title}: ${permissionContext}`}
-      className={PENDING_CARD}
+    <PendingApproval
+      icon={ToolIcon}
+      title={title}
+      label={`${title}: ${permissionContext}`}
+      request={pendingPermission}
     >
-      {/* Header: icon block, title over context, "awaiting" pill. */}
-      <div className="flex items-start gap-3 px-4 pb-3 pt-3.5">
-        <div className="flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-[var(--radius-md)] bg-[var(--color-warning-container)] text-[var(--color-on-warning-container)]">
-          <ToolIcon aria-hidden="true" size={16} strokeWidth={1.75} />
-        </div>
-        <div className="min-w-0 flex-1">
-          <div className="break-words text-sm font-semibold leading-[1.4] text-[var(--color-text-primary)]">
-            {title}
-          </div>
-          {source.displayName && !source.agentId && (
-            <p className="break-all font-mono text-xs text-[var(--color-text-secondary)]">{requestId}</p>
-          )}
-          {description && (
-            <p className="mt-0.5 truncate text-xs text-[var(--color-text-tertiary)]">{description}</p>
-          )}
-        </div>
-        <Badge
-          tone="warning"
-          icon={<StatusDot tone="warning" pulse />}
-          className="shrink-0"
-        >
-          {t('permission.awaitingApproval')}
-        </Badge>
-      </div>
-
-      {/* Tool details */}
-      <div className="px-4">
+      <div className="min-w-0 space-y-1.5">
+        {source.displayName && !source.agentId && (
+          <p className="break-all font-mono text-xs text-[var(--color-text-secondary)]">{requestId}</p>
+        )}
+        {description && description !== details.secondary && (
+          <p className="text-[13px] text-[var(--color-text-secondary)] [overflow-wrap:anywhere]">{description}</p>
+        )}
         {preview ? (
           <div className="space-y-2">
             {details.primary && toolName !== 'Bash' ? (
@@ -190,9 +220,8 @@ export function PermissionDialog({ sessionId, requestId, toolName, input, descri
           </div>
         ) : null}
 
-        {/* Secondary detail */}
         {details.secondary && (
-          <p className="mt-2 text-xs text-[var(--color-text-tertiary)]">{details.secondary}</p>
+          <p className="text-[13px] text-[var(--color-text-secondary)] [overflow-wrap:anywhere]">{details.secondary}</p>
         )}
 
         {allowRawToggle && (
@@ -200,7 +229,8 @@ export function PermissionDialog({ sessionId, requestId, toolName, input, descri
             variant="ghost"
             size="sm"
             onClick={() => setShowRaw(!showRaw)}
-            className="-ml-2 mt-1.5"
+            aria-expanded={showRaw}
+            className="-ml-2 [[data-touch-h5]_&]:min-h-11"
             icon={showRaw
               ? <ChevronUp aria-hidden="true" size={14} strokeWidth={1.75} />
               : <ChevronDown aria-hidden="true" size={14} strokeWidth={1.75} />}
@@ -210,49 +240,46 @@ export function PermissionDialog({ sessionId, requestId, toolName, input, descri
         )}
 
         {allowRawToggle && showRaw && (
-          <pre className={`mt-1.5 max-h-[220px] overflow-auto whitespace-pre-wrap break-words ${INSET_BLOCK}`}>
+          <pre className={`max-h-[220px] overflow-auto whitespace-pre-wrap ${INSET_BLOCK}`}>
             {rawInput}
           </pre>
         )}
       </div>
 
-      {/* Actions: confirm on the left, the quiet way out on the right. */}
-      {pendingPermission?.approvalError && (
-        <p role="alert" className="px-4 pt-2 text-sm text-[var(--color-error)]">{t(pendingPermission.approvalError)}</p>
-      )}
-      <div className="flex flex-wrap items-center gap-2 px-4 pb-3.5 pt-3">
+      <div className={DECISION_ROW}>
         <Button
           variant="primary"
           size="base"
           aria-label={`${t('permission.allow')}: ${permissionContext}`}
-          disabled={pendingPermission?.submitting}
+          disabled={pendingPermission.submitting}
           onClick={() => targetSessionId && canDecide() && respondToPermission(targetSessionId, requestId, true)}
         >
           {t('permission.allow')}
         </Button>
-        {pendingPermission?.allowAlwaysLabel !== null && (
+        {pendingPermission.allowAlwaysLabel !== null && (
           <Button
-            variant="secondary"
+            variant="ghost"
             size="base"
-            aria-label={`${pendingPermission?.allowAlwaysLabel ?? t('permission.allowForSession')}: ${permissionContext}`}
-            disabled={pendingPermission?.submitting}
+            className="min-h-min max-w-full py-1.5 text-left [overflow-wrap:anywhere]"
+            aria-label={`${pendingPermission.allowAlwaysLabel ?? t('permission.allowForSession')}: ${permissionContext}`}
+            disabled={pendingPermission.submitting}
             onClick={() => targetSessionId && canDecide() && respondToPermission(targetSessionId, requestId, true, { rule: 'always' })}
           >
-            {pendingPermission?.allowAlwaysLabel ?? t('permission.allowForSession')}
+            {pendingPermission.allowAlwaysLabel ?? t('permission.allowForSession')}
           </Button>
         )}
-        <div className="flex-1" />
         <Button
-          variant="ghost"
+          variant="secondary"
           size="base"
+          className="ml-auto"
           aria-label={`${t('permission.deny')}: ${permissionContext}`}
-          disabled={pendingPermission?.submitting}
+          disabled={pendingPermission.submitting}
           onClick={() => targetSessionId && canDecide() && respondToPermission(targetSessionId, requestId, false)}
         >
           {t('permission.deny')}
         </Button>
       </div>
-    </div>
+    </PendingApproval>
   )
 }
 
@@ -306,6 +333,7 @@ function ExitPlanModePermissionDialog({
   // normalization artifact — strip it and let the server apply the target
   // provider's default instead of forcing the restart path.
   const handleExecutionRuntimeChange = (selection: RuntimeSelection) => {
+    if (!canDecide()) return
     const unchanged =
       selection.providerId === currentRuntime.providerId &&
       selection.modelId === currentRuntime.modelId
@@ -340,7 +368,7 @@ function ExitPlanModePermissionDialog({
     return <PendingDecisionMarker title={title} />
   }
 
-  if (!isPending) {
+  if (!pendingPermission) {
     return (
       <div className={RESOLVED_ROW}>
         <ListChecks aria-hidden="true" size={14} strokeWidth={1.75} className="shrink-0 text-[var(--color-text-tertiary)]" />
@@ -353,24 +381,10 @@ function ExitPlanModePermissionDialog({
   }
 
   return (
-    <div className={PENDING_CARD}>
-      <div className="flex min-h-[42px] items-center gap-2 border-b border-[var(--color-border)] px-3.5 py-1">
-        <ListChecks aria-hidden="true" size={15} strokeWidth={1.75} className="shrink-0 text-[var(--color-text-tertiary)]" />
-        <span className="min-w-0 flex-1 break-words text-[13px] font-semibold text-[var(--color-text-primary)]">
-          {title}
-        </span>
-        <Badge
-          tone="warning"
-          icon={<StatusDot tone="warning" pulse />}
-          className="shrink-0"
-        >
-          {t('permission.awaitingApproval')}
-        </Badge>
-      </div>
-
-      <div className="space-y-3 px-4 pt-3">
+    <PendingApproval icon={ListChecks} title={title} request={pendingPermission}>
+      <div className="min-w-0 space-y-2 border-t border-[var(--color-border)] pt-2.5">
         {description ? (
-          <p className="truncate text-xs text-[var(--color-text-tertiary)]">{description}</p>
+          <p className="text-[13px] text-[var(--color-text-secondary)] [overflow-wrap:anywhere]">{description}</p>
         ) : null}
         <PlanPreviewCard
           embedded
@@ -383,30 +397,30 @@ function ExitPlanModePermissionDialog({
         />
         <TextArea
           aria-label={t('permission.planFeedbackPlaceholder')}
+          disabled={submitting}
           value={feedback}
-          onChange={(event) => setFeedback(event.target.value)}
+          onChange={(event) => canDecide() && setFeedback(event.target.value)}
           placeholder={t('permission.planFeedbackPlaceholder')}
           rows={3}
           className="min-h-[72px] resize-y"
         />
-        <div className="flex items-center justify-between gap-3">
-          <span className="shrink-0 text-xs text-[var(--color-text-tertiary)]">
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+          <span className="text-[13px] text-[var(--color-text-secondary)]">
             {t('permission.planExecutionModel')}
           </span>
           <div
-            className={`flex min-w-0 items-center gap-1.5 rounded-[var(--radius-sm)] ${
-              executionRuntime ? 'bg-[var(--color-surface-container)] pr-2' : ''
-            }`}
+            className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-surface-container-low)]"
             data-testid="plan-execution-model"
           >
             <ModelSelector
               compact
+              disabled={submitting}
               ariaLabel={t('permission.planExecutionModel')}
               runtimeSelection={executionRuntime ?? currentRuntime}
               onRuntimeSelectionChange={handleExecutionRuntimeChange}
             />
             {executionRuntime ? (
-              <span className="shrink-0 text-[11px] font-medium text-[var(--color-text-secondary)]">
+              <span className="px-1.5 text-xs text-[var(--color-text-secondary)]">
                 {t('permission.planExecutionModelPending')}
               </span>
             ) : null}
@@ -414,10 +428,7 @@ function ExitPlanModePermissionDialog({
         </div>
       </div>
 
-      {pendingPermission?.approvalError && (
-        <p role="alert" className="px-4 pt-2 text-sm text-[var(--color-error)]">{t(pendingPermission.approvalError)}</p>
-      )}
-      <div className="flex flex-wrap items-center gap-2 px-4 pb-3.5 pt-3">
+      <div className={DECISION_ROW}>
         <Button
           variant="primary"
           size="base"
@@ -427,7 +438,7 @@ function ExitPlanModePermissionDialog({
           {t('permission.planApprove')}
         </Button>
         <Button
-          variant="secondary"
+          variant="ghost"
           size="base"
           disabled={submitting}
           onClick={() => approveWithMode('acceptEdits')}
@@ -437,21 +448,23 @@ function ExitPlanModePermissionDialog({
         <Button
           variant="danger-ghost"
           size="base"
+          icon={<TriangleAlert aria-hidden="true" size={14} strokeWidth={1.75} />}
+          title={t('permMode.badge.risky')}
           disabled={submitting}
           onClick={() => approveWithMode('bypassPermissions')}
         >
           {t('permission.planApproveBypass')}
         </Button>
-        <div className="flex-1" />
         <Button
-          variant="ghost"
+          variant="secondary"
           size="base"
+          className="ml-auto"
           disabled={submitting}
           onClick={() => sessionId && canDecide() && respondToPermission(sessionId, requestId, false, trimmedFeedback ? { denyMessage: trimmedFeedback } : undefined)}
         >
           {t('permission.planKeepPlanning')}
         </Button>
       </div>
-    </div>
+    </PendingApproval>
   )
 }

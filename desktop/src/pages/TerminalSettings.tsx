@@ -587,6 +587,7 @@ export function TerminalSettings({
                 layout="inline"
               >
                 <Dropdown<DesktopTerminalStartupShell>
+                  label={t('settings.terminal.startupShell')}
                   items={shellItems}
                   value={startupShell}
                   onChange={(value) => {

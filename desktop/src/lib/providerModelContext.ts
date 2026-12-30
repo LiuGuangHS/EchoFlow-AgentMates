@@ -1,8 +1,8 @@
 // desktop/src/lib/providerModelContext.ts
 
-import type { Model1mSupport } from '../types/provider'
+import type { Model1mSupport, ModelContextWindows, ModelMapping } from '../types/provider'
 
-import { MODEL_SLOTS, type ModelSlot } from '../../../src/shared/providerModelSlots'
+import { baseProviderModelId, MODEL_SLOTS, type ModelSlot } from '../../../src/shared/providerModelSlots'
 export { MODEL_SLOTS, type ModelSlot }
 export type ModelContextInputs = Record<ModelSlot, string>
 
@@ -84,4 +84,53 @@ export function apply1mSupportToContextInputs(
     nextInputs = apply1mSupportToContextInput(nextInputs, slot, model1mSupport[slot])
   }
   return nextInputs
+}
+
+export function modelContextKey(model: string | undefined): string {
+  return baseProviderModelId(model ?? '').toLowerCase()
+}
+
+function contextValues(windows?: ModelContextWindows): Map<string, string> {
+  return new Map(Object.entries(windows ?? {}).map(([model, value]) => [modelContextKey(model), String(value)]))
+}
+
+export type ModelContextDraft = {
+  values: Map<string, string>
+  extraModels: string[]
+}
+
+export function modelContextDraft(models: ModelMapping, windows: ModelContextWindows = {}): ModelContextDraft {
+  const mapped = new Set(MODEL_SLOTS.map(slot => modelContextKey(models[slot])))
+  return {
+    values: contextValues(windows),
+    extraModels: Object.keys(windows).filter(model => !mapped.has(modelContextKey(model))),
+  }
+}
+
+export function resolveModelContext(
+  models: ModelMapping,
+  model1mSupport: Model1mSupport,
+  presetWindows: ModelContextWindows | undefined,
+  draft: ModelContextDraft,
+) {
+  const presets = contextValues(presetWindows)
+  const marked = new Set(MODEL_SLOTS.filter(slot => model1mSupport[slot]).map(slot => modelContextKey(models[slot])))
+  const values = {} as ModelContextInputs
+  const fill = {} as Model1mSupport
+  for (const slot of MODEL_SLOTS) {
+    const key = modelContextKey(models[slot])
+    values[slot] = draft.values.get(key) ?? presets.get(key) ?? ''
+    fill[slot] = !!key && marked.has(key) && !draft.values.has(key)
+  }
+  const inputs = apply1mSupportToContextInputs(values, fill)
+  const windows = new Map<string, [string, number]>()
+  const addWindow = (model: string | undefined, input: string) => {
+    const key = modelContextKey(model)
+    if (!model || !key || windows.has(key)) return
+    const parsed = parseModelContextWindowsInput(input)
+    if (parsed !== undefined) windows.set(key, [baseProviderModelId(model), parsed])
+  }
+  for (const slot of MODEL_SLOTS) addWindow(models[slot], inputs[slot])
+  for (const model of draft.extraModels) addWindow(model, draft.values.get(modelContextKey(model)) ?? '')
+  return { inputs, windows: Object.fromEntries(windows.values()) }
 }

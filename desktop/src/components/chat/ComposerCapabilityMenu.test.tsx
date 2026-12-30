@@ -1,4 +1,5 @@
 import { fireEvent, render, screen, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { Plug } from 'lucide-react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import '@testing-library/jest-dom'
@@ -270,6 +271,93 @@ describe('ComposerCapabilityMenu', () => {
     expect(onAction).toHaveBeenCalledWith({ type: 'installSkill', id: 'pptx', name: 'pptx' })
   })
 
+  it.each(['keyboard', 'pointer'] as const)('requires the explicit install action after selecting a market search result by %s', async method => {
+    const user = userEvent.setup()
+    const { onAction } = renderMenu()
+    const search = searchInput()
+    fireEvent.change(search, { target: { value: 'pptx' } })
+    const candidate = screen.getByRole('option', { name: /pptx/ })
+    expect(search).toHaveAttribute('aria-activedescendant', candidate.id)
+    expect(candidate).toHaveAccessibleName(/Install/)
+    if (method === 'keyboard') await user.keyboard('{Enter}')
+    else await user.click(candidate)
+    expect(onAction).not.toHaveBeenCalled()
+    const install = screen.getByRole('button', { name: 'Install' })
+    expect(install).toHaveFocus()
+    expect(install).toHaveAccessibleDescription('pptx')
+    if (method === 'keyboard') await user.keyboard('{Enter}')
+    else await user.click(install)
+    expect(onAction).toHaveBeenCalledExactlyOnceWith({ type: 'installSkill', id: 'pptx', name: 'pptx' })
+    expect(search).toHaveFocus()
+  })
+
+  it('names the action on a market row and only submits from the install button', async () => {
+    const user = userEvent.setup()
+    const { onAction } = renderMenu()
+    await user.keyboard('{ArrowRight}{ArrowDown}{ArrowDown}{ArrowDown}')
+    const candidate = screen.getByRole('option', { name: /pptx/ })
+    expect(searchInput()).toHaveAttribute('aria-activedescendant', candidate.id)
+    expect(candidate).toHaveAccessibleName(/Install/)
+    const button = screen.getByRole('button', { name: 'Install' })
+    expect(button.closest('[role="listbox"], [role="option"]')).toBeNull()
+    await user.keyboard('{Enter}')
+    expect(button).toHaveFocus()
+    fireEvent.keyDown(button, { key: 'Enter', repeat: true })
+    await user.click(candidate)
+    expect(onAction).not.toHaveBeenCalled()
+    expect(button).toHaveFocus()
+    await user.keyboard(' ')
+    expect(onAction).toHaveBeenCalledExactlyOnceWith({ type: 'installSkill', id: 'pptx', name: 'pptx' })
+  })
+
+  it('keeps an installing skill visible and inert in both the skills panel and search', () => {
+    const sections = fixtureSections()
+    const item = sections[0]!.items[0]!.children![2]!
+    item.disabled = true
+    item.button = { ...item.button!, busy: true, label: 'Installing…' }
+    const { onAction } = renderMenu({ sections })
+    fireEvent.click(screen.getByRole('option', { name: 'Skills' }))
+    const install = screen.getByRole('button', { name: 'Installing…' })
+    expect(install).toBeDisabled()
+    expect(install).toHaveAttribute('aria-busy', 'true')
+    const row = screen.getByRole('option', { name: /pptx/ })
+    expect(row).toHaveAttribute('aria-disabled', 'true')
+    expect(row).toHaveAccessibleName(/Installing…/)
+    fireEvent.click(row)
+    fireEvent.change(searchInput(), { target: { value: 'pptx' } })
+    const result = screen.getByRole('option', { name: /pptx/ })
+    expect(result).toHaveAccessibleName(/Installing…/)
+    fireEvent.click(result)
+    fireEvent.keyDown(searchInput(), { key: 'Enter' })
+    fireEvent.keyDown(searchInput(), { key: 'Tab' })
+    expect(onAction).not.toHaveBeenCalled()
+    expect(searchInput()).toHaveValue('pptx')
+  })
+
+  it('keeps a matching installed reference first and targets only the chosen market skill on Tab', async () => {
+    const user = userEvent.setup()
+    const sections = fixtureSections()
+    const skills = sections[0]!.items[0]!.children!
+    const action = { type: 'installSkill', id: 'market:design', name: 'Design' } as const
+    skills.push({
+      key: 'market-skill:design', label: 'Design', icon: { kind: 'slash' }, action,
+      button: { label: 'Install', action },
+    })
+    const { onAction } = renderMenu({ sections })
+    fireEvent.change(searchInput(), { target: { value: 'design' } })
+    const mention = screen.getByRole('option', { name: 'Design' })
+    expect(searchInput()).toHaveAttribute('aria-activedescendant', mention.id)
+    await user.keyboard('{Enter}')
+    expect(onAction).toHaveBeenCalledExactlyOnceWith({ type: 'insertMention', reference: designSkill })
+    onAction.mockClear()
+    await user.keyboard('{ArrowDown}{Tab}')
+    const target = screen.getByRole('button', { name: 'Install', description: 'Design' })
+    expect(target).toHaveFocus()
+    expect(onAction).not.toHaveBeenCalled()
+    await user.keyboard('{Enter}')
+    expect(onAction).toHaveBeenCalledExactlyOnceWith(action)
+  })
+
   it('browses the full skill list in the side panel and returns with its back button', () => {
     renderMenu()
     fireEvent.mouseEnter(screen.getByRole('option', { name: /Skills/ }))
@@ -289,6 +377,14 @@ describe('ComposerCapabilityMenu', () => {
     fireEvent.click(row.querySelector('input[type="checkbox"]')!)
     expect(onAction).toHaveBeenCalledTimes(1)
     expect(onAction).toHaveBeenCalledWith({ type: 'toggleComputerUse' })
+  })
+
+  it('shows the switch state while searching and dispatches a single toggle', () => {
+    const { onAction } = renderMenu()
+    fireEvent.change(searchInput(), { target: { value: 'Computer Use' } })
+    expect(screen.getByRole('option', { name: 'Computer Use: Disabled' })).toHaveAttribute('aria-selected', 'true')
+    fireEvent.keyDown(searchInput(), { key: 'Enter' })
+    expect(onAction).toHaveBeenCalledExactlyOnceWith({ type: 'toggleComputerUse' })
   })
 
   it('searches everything from the root, closing an open category', async () => {
@@ -440,6 +536,20 @@ describe('the Agent mode row', () => {
     const detail = screen.getByTestId('agent-profile-detail')
     expect(detail).toHaveTextContent('Choose before the first message.')
     expect(detail).toHaveTextContent('Unavailable Connectors (MCP).')
+  })
+
+  it('reaches the selected mode from search before the keyboard changes it', async () => {
+    const user = userEvent.setup()
+    const { onAction } = renderMenu({ sections: modeSections(false) })
+    fireEvent.change(searchInput(), { target: { value: 'Agent mode' } })
+    expect(screen.getByRole('option', { name: /Agent mode.*Standard/ })).toBeInTheDocument()
+    await user.keyboard('{Enter}')
+    const selected = screen.getByRole('radio', { name: 'Standard' })
+    expect(selected).toHaveFocus()
+    expect(selected.closest('[role="option"], [role="listbox"]')).toBeNull()
+    expect(onAction).not.toHaveBeenCalled()
+    await user.keyboard('{ArrowRight}')
+    expect(onAction).toHaveBeenCalledExactlyOnceWith({ type: 'setAgentProfile', profile: 'lean' })
   })
 
   it('shows a locked row as it is, with nothing to pick', () => {

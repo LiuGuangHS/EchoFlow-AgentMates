@@ -1839,6 +1839,9 @@ describe('EmptySession', () => {
 
     const panel = screen.getByTestId('empty-session-composer-panel')
     expect(panel).toHaveClass('rounded-[var(--radius-3xl)]', 'p-3', 'glass-panel--composer')
+    expect(panel).toHaveClass('workbench-composer')
+    expect(screen.getByTestId('empty-session-toolbar')).toHaveClass('composer-controls')
+    expect(panel.querySelector('[contenteditable="true"]')).toHaveClass('min-h-12', 'max-h-[200px]')
     expect(panel).not.toHaveClass('rounded-b-none')
 
     await pickProject()

@@ -4,6 +4,7 @@ import { ModelSelector } from '../controls/ModelSelector'
 import { PERMISSION_MODE_LABEL_KEYS } from '../controls/permissionModeState'
 import { DirectoryPicker } from '@/components/composite/DirectoryPicker'
 import { useTranslation } from '../../i18n'
+import { cx } from '@/lib/cx'
 import { Badge } from '@/components/ui/Badge'
 import { SelectField, type SelectOption } from '@/components/ui/SelectField'
 
@@ -49,6 +50,8 @@ export function PromptEditor({
 }: Props) {
   const t = useTranslation()
   const promptId = useId()
+  const permissionId = useId()
+  const warningId = useId()
   const bypass = !inheritsPermissions && permissionMode === 'bypassPermissions'
   function permissionLabel() {
     if (inheritsPermissions) return t('scheduledChat.sourcePermissions')
@@ -57,59 +60,80 @@ export function PromptEditor({
     if (!Object.prototype.hasOwnProperty.call(PERMISSION_MODE_LABEL_KEYS, permissionMode)) return permissionMode
     return t(PERMISSION_MODE_LABEL_KEYS[permissionMode as keyof typeof PERMISSION_MODE_LABEL_KEYS])
   }
+  const permission = !phoneProjects && (
+    <Badge
+      id={permissionId}
+      tone={bypass ? 'warning' : 'neutral'}
+      wrap
+      size={touch ? 'md' : 'sm'}
+      className="max-w-full"
+      icon={<Gavel size={13} strokeWidth={1.75} aria-hidden="true" className="shrink-0" />}
+    >
+      {permissionLabel()}
+    </Badge>
+  )
+
   return (
-    <div className="overflow-visible rounded-[var(--radius-xl)] border border-[var(--color-border)] bg-[var(--color-surface)] transition-colors focus-within:border-[var(--color-border-focus)]">
-      {/* Prompt textarea */}
-      <label htmlFor={promptId} className="sr-only">{label}</label>
-      <textarea
-        id={promptId}
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-        placeholder={placeholder}
-        rows={4}
-        className="w-full resize-y bg-transparent px-4 py-3 text-sm leading-[1.7] text-[var(--color-text-primary)] outline-none placeholder:text-[var(--color-text-tertiary)]"
-        style={{ minHeight: 120 }}
-      />
-
-      {/* Bottom toolbar. The rule was `--color-border` at `/40`, which Safari 15
-          WebView drops entirely — the toolbar then floated with no seam. */}
-      <div className="flex flex-col gap-2 rounded-b-[var(--radius-xl)] border-t border-[var(--color-border)] bg-[var(--color-surface-sidebar)] px-3 py-2.5">
-        {/* Row 1: Permission + Model selectors */}
-        <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
-          {!phoneProjects && <Badge
-            tone={bypass ? 'danger' : 'neutral'}
-            wrap
-            size="md"
-            icon={<Gavel size={12} strokeWidth={2} aria-hidden="true" />}
-          >
-            {permissionLabel()}
-          </Badge>}
-          <ModelSelector
-            fluid={touch}
-            runtimeSelection={modelId ? { providerId: providerId ?? null, modelId } : undefined}
-            onRuntimeSelectionChange={(selection) => {
-              onProviderIdChange(selection.providerId)
-              onModelChange(selection.modelId)
-            }}
-          />
-        </div>
-
-        {/* Row 2: Folder picker */}
-        {phoneProjects ? (
-          <SelectField size={touch ? 'xl' : 'lg'} label={t('mobile.workspace.localProject')} options={phoneProjects} value={folderPath} onChange={onFolderPathChange} />
-        ) : (
-          <div className="flex min-w-0 items-center justify-between [&>div]:min-w-0">
-            <DirectoryPicker value={folderPath} onChange={onFolderPathChange} />
+    <div className="flex min-w-0 flex-col gap-1">
+      <div className={touch ? 'sr-only' : 'flex flex-wrap items-center justify-between gap-1.5'}>
+        <label htmlFor={promptId} className="text-sm font-medium text-[var(--color-text-primary)]">{label}</label>
+        {!touch && permission}
+      </div>
+      <div className={cx(
+        'min-w-0 border border-[var(--color-border)] bg-[var(--color-surface)] transition-colors focus-within:border-[var(--color-border-focus)] focus-within:shadow-[var(--shadow-focus-ring)]',
+        touch ? 'rounded-[var(--radius-xl)]' : 'rounded-[var(--radius-md)]',
+      )}>
+        <textarea
+          id={promptId}
+          value={value}
+          onChange={event => onChange(event.target.value)}
+          placeholder={placeholder}
+          aria-required="true"
+          aria-describedby={phoneProjects ? undefined : bypass ? `${permissionId} ${warningId}` : permissionId}
+          rows={touch ? 4 : 3}
+          className={cx(
+            'block w-full resize-y bg-transparent text-sm text-[var(--color-text-primary)] outline-none placeholder:text-[var(--color-text-tertiary)]',
+            touch ? 'min-h-[120px] px-4 py-3 leading-[1.7]' : 'min-h-20 px-2.5 py-2 leading-5',
+          )}
+        />
+        <div className={cx(
+          'flex min-w-0 gap-2 border-t border-[var(--color-border)]',
+          touch
+            ? 'flex-col rounded-b-[var(--radius-xl)] bg-[var(--color-surface-sidebar)] px-3 py-2.5'
+            : 'flex-wrap items-center justify-between rounded-b-[var(--radius-md)] bg-[var(--color-surface-container-low)] px-2 py-1.5',
+        )}>
+          <div className={touch ? 'flex min-w-0 flex-wrap items-center justify-between gap-2' : 'contents'}>
+            {touch && permission}
+            <ModelSelector
+              fluid={touch}
+              runtimeSelection={modelId ? { providerId: providerId ?? null, modelId } : undefined}
+              onRuntimeSelectionChange={selection => {
+                onProviderIdChange(selection.providerId)
+                onModelChange(selection.modelId)
+              }}
+            />
           </div>
-        )}
 
-        {/* `wrap` matters here: the sentence ends in an absolute folder path,
-            which a default badge would push onto one unbreakable line. Fill
-            only, no border: a tinted strip with an edge as well is the
-            "fill + border" double the spec rules out for inset blocks. */}
-        {!phoneProjects && bypass && <Badge tone="danger" size="sm" wrap pill={false} className="w-full" icon={<TriangleAlert size={12} strokeWidth={2} aria-hidden="true" className="shrink-0" />}>
-          {t('promptEditor.bypassWarning')}{folderPath ? ` ${t('promptEditor.within')} ${folderPath}` : ` ${t('promptEditor.selectFolder')}`}.
-        </Badge>}
+          {phoneProjects ? (
+            <SelectField size={touch ? 'xl' : 'md'} label={t('mobile.workspace.localProject')} options={phoneProjects} value={folderPath} onChange={onFolderPathChange} />
+          ) : (
+            <div className="flex min-w-0 max-w-full items-center justify-between [&>div]:min-w-0">
+              <DirectoryPicker value={folderPath} onChange={onFolderPathChange} />
+            </div>
+          )}
+          {!phoneProjects && bypass && (
+            <div
+              id={warningId}
+              role="note"
+              className="flex w-full min-w-0 items-start gap-1.5 rounded-[var(--radius-sm)] bg-[var(--color-warning-container)] px-2 py-1 text-[13px] leading-5 text-[var(--color-on-warning-container)]"
+            >
+              <TriangleAlert size={14} strokeWidth={1.75} aria-hidden="true" className="mt-0.5 shrink-0" />
+              <span className="min-w-0 [overflow-wrap:anywhere]">
+                {t('promptEditor.bypassWarning')} {folderPath ? `${t('promptEditor.within')} ${folderPath}` : t('promptEditor.selectFolder')}
+              </span>
+            </div>
+          )}
+        </div>
       </div>
     </div>
   )

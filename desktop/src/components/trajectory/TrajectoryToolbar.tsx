@@ -1,6 +1,7 @@
-import type { ReactNode } from 'react'
+import { useId, type ReactNode } from 'react'
 import { ChevronRight, Clock, ListCollapse, Wrench } from 'lucide-react'
 import { useTranslation } from '../../i18n'
+import { Button } from '@/components/ui/Button'
 import { SearchField } from '@/components/ui/SearchField'
 import { cx } from '@/lib/cx'
 import { formatTokenCount } from '../../lib/trace/formatters'
@@ -30,23 +31,17 @@ type Props = {
 /** A labeled on/off toggle; icon-only toggles were too hard to discover. */
 function ToggleButton({ pressed, onClick, icon, children, title }: { pressed: boolean; onClick: () => void; icon: ReactNode; children: ReactNode; title?: string }) {
   return (
-    <button
-      type="button"
+    <Button
+      size="sm"
+      variant="ghost"
       aria-pressed={pressed}
       onClick={onClick}
+      icon={icon}
       title={title}
-      className={cx(
-        'inline-flex h-7 shrink-0 items-center gap-1.5 rounded-[var(--radius-sm)] px-2 text-[12px] transition-colors active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]',
-        // A pressed toggle is the neutral selected fill; terracotta is kept for
-        // the brand and selection marks, not on/off state.
-        pressed
-          ? 'bg-[var(--color-surface-selected)] font-medium text-[var(--color-text-primary)]'
-          : 'text-[var(--color-text-secondary)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)]',
-      )}
+      className="shrink-0 whitespace-nowrap aria-pressed:bg-[var(--color-surface-selected)] aria-pressed:text-[var(--color-text-primary)]"
     >
-      {icon}
       {children}
-    </button>
+    </Button>
   )
 }
 
@@ -67,6 +62,7 @@ export function TrajectoryToolbar({
   actions,
 }: Props) {
   const t = useTranslation()
+  const totalsId = useId()
   const cacheBase = totals.input + totals.cacheRead + totals.cacheWrite
   const cacheHit = cacheBase > 0 ? (totals.cacheRead / cacheBase) * 100 : null
   const summary = [
@@ -81,39 +77,41 @@ export function TrajectoryToolbar({
     cacheHit !== null ? t('trajectory.toolbar.cacheHit', { percent: cacheHit.toFixed(cacheHit >= 99.95 ? 0 : 1) }) : null,
   ].filter(Boolean).join(' · ')
   return (
-    <div className="flex h-10 shrink-0 items-center gap-1 border-b border-[var(--color-border)] px-3">
-      <ToggleButton
-        pressed={durationMode}
-        onClick={() => onDurationModeChange(!durationMode)}
-        icon={<Clock size={14} strokeWidth={1.75} aria-hidden />}
-        title={t('trajectory.toolbar.durationHint')}
-      >
-        {t('trajectory.toolbar.duration')}
-      </ToggleButton>
-      <ToggleButton pressed={turnsCollapsed} onClick={() => onTurnsCollapsedChange(!turnsCollapsed)} icon={<ListCollapse size={14} strokeWidth={1.75} aria-hidden />}>
-        {t('trajectory.toolbar.collapseTurns')}
-      </ToggleButton>
-      <ToggleButton pressed={toolsHidden} onClick={() => onToolsHiddenChange(!toolsHidden)} icon={<Wrench size={14} strokeWidth={1.75} aria-hidden />}>
-        {t('trajectory.toolbar.hideTools')}
-      </ToggleButton>
+    <div className="@container flex min-h-10 min-w-0 shrink-0 flex-wrap items-center gap-1 border-b border-[var(--color-border)] px-2 py-1">
+      <div className="flex min-w-0 flex-wrap items-center gap-1">
+        <ToggleButton
+          pressed={durationMode}
+          onClick={() => onDurationModeChange(!durationMode)}
+          icon={<Clock size={14} strokeWidth={1.75} aria-hidden />}
+          title={t('trajectory.toolbar.durationHint')}
+        >
+          {t('trajectory.toolbar.duration')}
+        </ToggleButton>
+        <ToggleButton pressed={turnsCollapsed} onClick={() => onTurnsCollapsedChange(!turnsCollapsed)} icon={<ListCollapse size={14} strokeWidth={1.75} aria-hidden />}>
+          {t('trajectory.toolbar.collapseTurns')}
+        </ToggleButton>
+        <ToggleButton pressed={toolsHidden} onClick={() => onToolsHiddenChange(!toolsHidden)} icon={<Wrench size={14} strokeWidth={1.75} aria-hidden />}>
+          {t('trajectory.toolbar.hideTools')}
+        </ToggleButton>
+      </div>
       {agentLabel && (
-        <nav aria-label={t('trajectory.subagent.breadcrumb')} className="ml-2 flex min-w-0 items-center gap-1 text-[12px]">
-          <button
-            type="button"
-            onClick={onExitAgent}
-            className="shrink-0 rounded-[var(--radius-sm)] px-1 text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]"
-          >
+        <nav aria-label={t('trajectory.subagent.breadcrumb')} className="flex min-w-0 flex-[1_1_9rem] items-center gap-1 text-[12px]">
+          <Button size="sm" variant="ghost" onClick={onExitAgent} className="shrink-0 whitespace-nowrap">
             {t('trajectory.subagent.main')}
-          </button>
-          <ChevronRight size={12} strokeWidth={2} aria-hidden className="shrink-0 text-[var(--color-text-tertiary)]" />
-          <span className="truncate font-medium text-[var(--color-text-primary)]">{agentLabel}</span>
+          </Button>
+          <ChevronRight size={12} strokeWidth={1.75} aria-hidden className="shrink-0 text-[var(--color-text-tertiary)]" />
+          <span className="truncate font-medium text-[var(--color-text-primary)]" title={agentLabel}>{agentLabel}</span>
         </nav>
       )}
-      <div className="ml-auto flex min-w-0 items-center gap-3">
+      <div className="flex min-w-0 flex-[2_1_16rem] items-center justify-end gap-2">
         <span
-          className="hidden min-w-0 truncate text-[12px] tabular-nums text-[var(--color-text-tertiary)] lg:inline"
+          id={totalsId}
+          className={cx(
+            'min-w-0 truncate text-[12px] tabular-nums text-[var(--color-text-tertiary)]',
+            matchCount === null ? 'hidden @min-[760px]:block' : 'shrink-0',
+          )}
           data-testid="trajectory-totals"
-          title={t('trajectory.toolbar.totalsHint')}
+          title={matchCount === null ? t('trajectory.toolbar.totalsHint') : undefined}
         >
           {matchCount !== null ? t('trajectory.toolbar.matches', { count: matchCount }) : summary}
         </span>
@@ -121,11 +119,12 @@ export function TrajectoryToolbar({
           value={query}
           onChange={onQueryChange}
           label={t('trajectory.toolbar.search')}
+          aria-describedby={matchCount !== null ? totalsId : undefined}
           placeholder={t('trajectory.toolbar.search')}
           clearable
           clearLabel={t('trajectory.toolbar.clearSearch')}
           size="sm"
-          containerClassName="w-44"
+          containerClassName="flex-[1_1_10rem] @min-[560px]:max-w-44 @min-[760px]:shrink-0"
         />
         {actions}
       </div>

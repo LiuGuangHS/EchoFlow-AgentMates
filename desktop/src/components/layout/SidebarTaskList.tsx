@@ -30,12 +30,9 @@ export type SidebarTaskListProps = {
   attentionSessionIds: ReadonlySet<string>
   selectedSessionIds: ReadonlySet<string>
   isBatchMode: boolean
-  renamingId: string | null
-  renameValue: string
+  renamingId: string | undefined
+  renameField: React.ReactNode
   workspaceLabelFor: (session: SessionListItem) => string
-  onRenameChange: (value: string) => void
-  onFinishRename: () => void
-  onCancelRename: () => void
   onSessionClick: (event: React.MouseEvent, session: SessionListItem) => void
   onSessionContextMenu: (event: React.MouseEvent, sessionId: string) => void
   renderActions?: (session: SessionListItem) => React.ReactNode
@@ -50,11 +47,8 @@ export function SidebarTaskList({
   selectedSessionIds,
   isBatchMode,
   renamingId,
-  renameValue,
+  renameField,
   workspaceLabelFor,
-  onRenameChange,
-  onFinishRename,
-  onCancelRename,
   onSessionClick,
   onSessionContextMenu,
   renderActions,
@@ -80,33 +74,19 @@ export function SidebarTaskList({
                 data-sidebar-session-id={session.id}
                 className="relative mb-px flex items-center last:mb-0"
               >
-                {renamingId === session.id ? (
-                  <input
-                    autoFocus
-                    aria-label={t('common.rename')}
-                    value={renameValue}
-                    onChange={(event) => onRenameChange(event.target.value)}
-                    onBlur={onFinishRename}
-                    onKeyDown={(event) => {
-                      if (event.key === 'Enter') onFinishRename()
-                      if (event.key === 'Escape') onCancelRename()
-                    }}
-                    className={`${renderActions ? 'h-11' : 'h-[30px]'} min-w-0 w-full rounded-[var(--radius-sm)] border border-[var(--color-border-focus)] bg-[var(--color-surface)] px-2 text-[13px] text-[var(--color-text-primary)] outline-none`}
-                  />
-                ) : (
-                  <SidebarTaskRow
-                    session={session}
-                    isActive={session.id === activeTabId}
-                    isSelected={selectedSessionIds.has(session.id)}
-                    isRunning={runningSessionIds.has(session.id)}
-                    needsAttention={attentionSessionIds.has(session.id)}
-                    isBatchMode={isBatchMode}
-                    workspaceLabel={workspaceLabelFor(session)}
-                    onClick={onSessionClick}
-                    onContextMenu={onSessionContextMenu}
-                    t={t}
-                  />
-                )}
+                <SidebarTaskRow
+                  session={session}
+                  renameField={renamingId === session.id ? renameField : null}
+                  isActive={session.id === activeTabId}
+                  isSelected={selectedSessionIds.has(session.id)}
+                  isRunning={runningSessionIds.has(session.id)}
+                  needsAttention={attentionSessionIds.has(session.id)}
+                  isBatchMode={isBatchMode}
+                  workspaceLabel={workspaceLabelFor(session)}
+                  onClick={onSessionClick}
+                  onContextMenu={onSessionContextMenu}
+                  t={t}
+                />
                 {renamingId !== session.id && renderActions?.(session)}
               </div>
             ))}
@@ -119,6 +99,7 @@ export function SidebarTaskList({
 
 function SidebarTaskRow({
   session,
+  renameField,
   isActive,
   isSelected,
   isRunning,
@@ -130,6 +111,7 @@ function SidebarTaskRow({
   t,
 }: {
   session: SessionListItem
+  renameField: React.ReactNode
   isActive: boolean
   isSelected: boolean
   isRunning: boolean
@@ -142,6 +124,25 @@ function SidebarTaskRow({
 }) {
   const isWorktree = isWorktreeSession(session)
   const title = session.title || 'Untitled'
+  const workspace = (
+    <span className="mt-0.5 flex min-w-0 items-center gap-1 pl-0.5 text-[11px] text-[var(--color-text-secondary)]">
+      {isWorktree ? (
+        <GitBranch size={12} strokeWidth={2} className="flex-shrink-0" aria-hidden="true" />
+      ) : (
+        <Folder size={12} strokeWidth={2} className="flex-shrink-0" aria-hidden="true" />
+      )}
+      <span className="min-w-0 truncate">{workspaceLabel}</span>
+      {isWorktree && <span className="sr-only">{t('sidebar.worktree')}</span>}
+    </span>
+  )
+  if (renameField) {
+    return (
+      <div className="min-w-0 flex-1">
+        {renameField}
+        <div className="px-2">{workspace}</div>
+      </div>
+    )
+  }
 
   return (
     <button
@@ -189,15 +190,7 @@ function SidebarTaskRow({
       </span>
       {/* 所属目录是这个视图存在的理由（分组视图里恰恰是它被折叠掉了），不是
           装饰文字，所以用能过 4.5 的 secondary，层级交给字号和字重。 */}
-      <span className="mt-0.5 flex min-w-0 items-center gap-1 pl-0.5 text-[11px] text-[var(--color-text-secondary)]">
-        {isWorktree ? (
-          <GitBranch size={12} strokeWidth={2} className="flex-shrink-0" aria-hidden="true" />
-        ) : (
-          <Folder size={12} strokeWidth={2} className="flex-shrink-0" aria-hidden="true" />
-        )}
-        <span className="min-w-0 truncate">{workspaceLabel}</span>
-        {isWorktree && <span className="sr-only">{t('sidebar.worktree')}</span>}
-      </span>
+      {workspace}
     </button>
   )
 }

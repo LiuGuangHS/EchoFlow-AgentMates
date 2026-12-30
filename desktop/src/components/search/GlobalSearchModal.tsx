@@ -18,6 +18,7 @@ import { searchApi, type SessionSearchResult, type SessionMatch, type SessionMat
 import { Badge } from '@/components/ui/Badge'
 import { Button } from '@/components/ui/Button'
 import { IconButton } from '@/components/ui/IconButton'
+import { useModalFocus } from '@/components/ui/Modal'
 import { isTouchH5Document } from '@/lib/touchH5'
 import { SearchField } from '@/components/ui/SearchField'
 import { LoadingState } from '@/components/ui/LoadingState'
@@ -165,7 +166,7 @@ export function GlobalSearchModal({ open, onClose, projects, onProject }: Props)
   const [truncated, setTruncated] = useState(false)
   const [activeIndex, setActiveIndex] = useState(0)
 
-  const inputRef = useRef<HTMLInputElement>(null)
+  const dialogRef = useModalFocus(open, onClose)
   const listId = useId()
   const listRef = useRef<HTMLDivElement>(null)
   const requestRef = useRef<{ controller: AbortController; row?: Row } | null>(null)
@@ -184,12 +185,7 @@ export function GlobalSearchModal({ open, onClose, projects, onProject }: Props)
       setIsComposing(false)
     }
     reset()
-    const unsubscribe = subscribeConnection(reset)
-    const id = requestAnimationFrame(() => inputRef.current?.focus())
-    return () => {
-      cancelAnimationFrame(id)
-      unsubscribe()
-    }
+    return subscribeConnection(reset)
   }, [open])
 
   // Each visible query owns its debounce, search and any pending summary.
@@ -351,9 +347,6 @@ export function GlobalSearchModal({ open, onClose, projects, onProject }: Props)
       e.preventDefault()
       const row = rows[activeIndex]
       if (row) openRow(row)
-    } else if (e.key === 'Escape') {
-      e.preventDefault()
-      onClose()
     }
   }
 
@@ -369,15 +362,16 @@ export function GlobalSearchModal({ open, onClose, projects, onProject }: Props)
       {/* The command palette (「素」): a paper sheet with a 52px query row,
           sectioned 36px rows, and the key legend as its footer. */}
       <div
-        className="animate-overlay-in relative z-10 flex max-h-[70vh] w-[620px] max-w-[calc(100vw-48px)] flex-col overflow-hidden rounded-[var(--radius-xl)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] shadow-[var(--shadow-dropdown)]"
+        ref={dialogRef}
+        className="animate-overlay-in relative z-[var(--z-raised)] flex max-h-[70vh] w-[620px] max-w-[calc(100vw-48px)] flex-col overflow-hidden rounded-[var(--radius-xl)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] shadow-[var(--shadow-dropdown)]"
         role="dialog"
         aria-modal="true"
         aria-label={t('search.global.placeholder')}
+        tabIndex={-1}
       >
         {/* Search input */}
         <div className="flex h-[52px] shrink-0 items-center gap-2.5 border-b border-[var(--color-border)] px-3.5">
           <SearchField
-            ref={inputRef}
             aria-controls={listId}
             activeDescendantId={rows[activeIndex] ? `${listId}-${activeIndex}` : undefined}
             size={touch ? 'xl' : 'lg'}

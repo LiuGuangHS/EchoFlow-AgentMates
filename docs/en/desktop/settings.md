@@ -34,8 +34,8 @@ General covers four areas: appearance and replies, how the agent works, notifica
 
 ### Appearance and input
 
-- **Color theme:** Pure White, Paper, Warm Classic, Celadon, Ink Night, or Ink Blue. **Follow the system** lets you choose separate light and dark themes.
-- **Custom themes:** When editing an existing theme, you can keep working after clicking **Save and apply**. Save again to apply your later edits. If another window changed the theme, reopen the latest version or save a copy to keep your edits.
+- **Color theme:** Pure White, Paper, Warm Classic, Celadon, Ink Night, or Ink Blue. **Follow the system** lets you choose separate light and dark themes. A check mark in each group shows which theme will be used when the system switches to that mode.
+- **Custom themes:** Click a swatch or its label to open the system color picker. The hex value appears beside the swatch. When editing an existing theme, you can keep working after clicking **Save and apply**. Save again to apply your later edits. If another window changed the theme, reopen the latest version or save a copy to keep your edits.
 - **Language:** changes only the interface, with English, Simplified and Traditional Chinese, Japanese, and Korean choices. It does not set the response language.
 - **UI Zoom:** scales the whole window. Use `⌘+` / `⌘-` on macOS or `Ctrl+` / `Ctrl-` on Windows; press `0` to reset to 100%.
 - **Message sending:** defaults to Enter to send and Shift+Enter for a newline. If you write long prompts, choose `Ctrl/Cmd+Enter` to send.
@@ -92,7 +92,10 @@ This tab and the network block in **General** read and write the same settings; 
 
 ## Data & Storage
 
-Manage the location of the single data root and run storage migration (same root rules as **General → Data retention and storage**). It offers a wizard to preview the target directory, copy and verify data, and restart into the new location. If `CLAUDE_CONFIG_DIR` pins the data root, the page explains that an environment variable controls it. Close other instances using the same data root and back up important data before migrating. Retention cleanup (days to keep session history) stays under **General**.
+Manage the location of the single data root and run storage migration (same root rules as **General → Data retention and storage**). It offers a wizard to preview the target directory, copy and verify data, and restart into the new location. If `CLAUDE_CONFIG_DIR` pins the data root, the page explains that an environment variable controls it. Close other instances using the same data root and back up important data before migrating.
+
+- **Session retention**: On desktop, this page and **General** share the same retention period. Saving previews how many records the change affects. If you edit the number of days while the preview loads, save again to review the new result.
+- **Local request redaction**: Enable it and enter one term per line in **Custom words**. If saving fails, correct the draft and retry before leaving the page.
 
 ## Voice Input
 
@@ -145,6 +148,8 @@ External tools and data sources. STDIO, Streamable HTTP, and SSE transports are 
 - **Local** — only for you, but bound to one project.
 - **Project** — written to the project's `.mcp.json` and shared with the team.
 - **User** — written to your global config, active in every project.
+
+To import from a file, click **Import**, check the scope and target project, then click **Choose file** and select a JSON file containing `mcpServers`. Selecting the file only opens a preview. Check the filename, select the servers to add, then click **Import**. Existing servers with the same name are not overwritten.
 
 The three numbers at the top are total servers, currently connected, and needs attention. STDIO commands run directly on your machine, so runtimes like Node, Python, and Bun must be installed and on your `PATH`.
 

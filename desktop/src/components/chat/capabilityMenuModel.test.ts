@@ -172,6 +172,13 @@ describe('buildCapabilitySections', () => {
     })
   })
 
+  it('keeps a cached market suggestion out of the read-only catalog while retaining installed mentions', () => {
+    const item = rootItem(buildInput({ readOnlyCatalog: true, popularSkills: [popular], recentSkillIds: ['design'] }), 'skills')
+    expect(item.children![0]!.action).toEqual({ type: 'insertMention', reference: design })
+    expect(item.children!.some(child => child.action?.type === 'installSkill')).toBe(false)
+    expect(item.children!.some(child => child.button?.action.type === 'installSkill')).toBe(false)
+  })
+
   it('groups connectors into connected, needing attention and three suggestions', () => {
     // The pending Notion connector owns this plugin. Only its same-named peer gets an MCP fallback.
     const pendingPlugin = { ...mcpPlugin, id: 'notion@haha-connectors' }

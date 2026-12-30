@@ -1486,7 +1486,7 @@ export function EmptySession({ initialWorkDir: requestedWorkDir, visible = true,
             ref={panelRef}
             data-testid="empty-session-composer-panel"
             className={`glass-panel glass-panel--composer relative flex flex-col overflow-visible ${
-              isMobileComposer ? 'rounded-[var(--radius-xl)] p-2' : 'rounded-[var(--radius-3xl)] p-3'
+              isMobileComposer ? 'rounded-[var(--radius-xl)] p-2' : 'workbench-composer rounded-[var(--radius-3xl)] p-3'
             } ${isDragActive ? 'composer-drop-target-active' : ''}`}
             {...dragHandlers}
           >
@@ -1588,8 +1588,8 @@ export function EmptySession({ initialWorkDir: requestedWorkDir, visible = true,
                   // `min-w-0`: see ChatInput — an unbreakable long run (URL,
                   // hash) otherwise grows this flex item past the panel.
                   className="flex-1 min-w-0"
-                  editorClassName={`chat-reading-text min-h-[72px] overflow-y-auto px-2.5 pb-1 pt-2 text-[var(--color-text-primary)] ${
-                    isMobileComposer ? 'max-h-[132px]' : 'max-h-[200px]'
+                  editorClassName={`chat-reading-text overflow-y-auto px-2.5 text-[var(--color-text-primary)] ${
+                    isMobileComposer ? 'min-h-[72px] max-h-[132px] pb-1 pt-2' : 'min-h-12 max-h-[200px] py-1'
                   }`}
                   aria={{
                     'aria-label': t('chat.messageLabel'),
@@ -1618,12 +1618,13 @@ export function EmptySession({ initialWorkDir: requestedWorkDir, visible = true,
                   one it always was. */}
               <div
                 data-testid="empty-session-toolbar"
-                className={`flex min-w-0 items-center justify-between pt-1.5 ${
+                data-model-row={!dictationLive || undefined}
+                className={`composer-controls flex min-w-0 items-center justify-between pt-1.5 ${
                   isMobileComposer ? 'flex-wrap gap-1' : 'gap-2'
                 }`}
               >
                 {dictationLive && <VoiceRecordingBar dictation={dictation} mobile={isMobileComposer} />}
-                <div data-testid="empty-session-toolbar-leading" hidden={dictationLive} className="flex min-w-0 shrink items-center gap-1">
+                <div data-testid="empty-session-toolbar-leading" hidden={dictationLive} className="composer-controls-start flex min-w-0 shrink items-center gap-1">
                   <ComposerTools
                     mobile={isMobileComposer}
                     open={plusMenuOpen}
@@ -1672,7 +1673,7 @@ export function EmptySession({ initialWorkDir: requestedWorkDir, visible = true,
                 <div
                   data-testid="empty-session-toolbar-trailing"
                   hidden={dictationLive}
-                  className={isMobileComposer ? 'flex min-w-0 flex-1 items-center justify-end gap-1' : 'flex shrink-0 items-center gap-1'}
+                  className={isMobileComposer ? 'flex min-w-0 flex-1 items-center justify-end gap-1' : 'composer-controls-end flex shrink-0 items-center gap-1'}
                 >
                   {leanModeEnabled && isMobileComposer && <AgentProfileControl
                     ref={agentProfileRef}

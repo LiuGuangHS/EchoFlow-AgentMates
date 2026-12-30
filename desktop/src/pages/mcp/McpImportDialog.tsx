@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
+import { FolderOpen } from 'lucide-react'
 import { getBaseUrl } from '@/api/client'
 import { mcpApi } from '@/api/mcp'
 import { DirectoryPicker } from '@/components/composite/DirectoryPicker'
 import { Button } from '@/components/ui/Button'
 import { Checkbox } from '@/components/ui/Checkbox'
-import { Input } from '@/components/ui/Input'
+import { FilePickerButton } from '@/components/ui/FilePickerButton'
 import { Modal } from '@/components/ui/Modal'
 import { SelectField } from '@/components/ui/SelectField'
 import { useTranslation, type TranslationKey } from '@/i18n'
@@ -49,6 +50,7 @@ export function McpImportDialog({ currentWorkDir, onClose }: { currentWorkDir?: 
   const [path, setPath] = useState(currentWorkDir ?? '')
   const cwd = scope === 'user' ? undefined : path
   const [file, setFile] = useState<File>()
+  const fileNameId = useId()
   const [preview, setPreview] = useState<Preview>()
   const [selected, setSelected] = useState(new Set<string>())
   const [error, setError] = useState(false)
@@ -155,7 +157,15 @@ export function McpImportDialog({ currentWorkDir, onClose }: { currentWorkDir?: 
           hint={t(`settings.mcp.scopeDesc.${scope}`)}
         />
         {scope !== 'user' && <DirectoryPicker value={path} onChange={setPath} />}
-        <Input label="mcp.json" type="file" accept=".json,application/json" onChange={event => setFile(event.target.files?.[0])} />
+        <div className="flex min-w-0 flex-wrap items-center gap-2.5">
+          <FilePickerButton label="mcp.json" accept=".json,application/json" onPick={setFile} aria-describedby={fileNameId}>
+            <FolderOpen size={14} strokeWidth={1.75} aria-hidden="true" />
+            {t('common.chooseFile')}
+          </FilePickerButton>
+          <span id={fileNameId} aria-live="polite" dir="auto" className="min-w-0 flex-1 basis-36 font-mono text-xs text-[var(--color-text-secondary)] [overflow-wrap:anywhere]">
+            {file?.name ?? 'mcp.json'}
+          </span>
+        </div>
       </fieldset>
       {error && <p role="alert" className="mt-3 text-sm text-[var(--color-error)]">{t('configImport.failed')}</p>}
       {loading && <p role="status" className="mt-3 text-sm">{t('common.loading')}</p>}

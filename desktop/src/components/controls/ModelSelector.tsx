@@ -128,34 +128,6 @@ export type ModelSelectorHandle = {
   open: () => void
 }
 
-// The draft and the live composer both group their actions to the right of
-// the attachment button. Let the individual controls participate in the
-// same flex line, so the model name can yield space before controls wrap.
-// The effort track keeps its intrinsic width, including a Fast mode label.
-const COMPOSER_TOOLBAR_STYLES = `
-  .glass-panel--composer :has(> div:not([hidden]) > .composer-model).justify-between {
-    flex-wrap: wrap;
-    justify-content: flex-end;
-    gap: 0.25rem;
-  }
-  .glass-panel--composer :has(> div:not([hidden]) > .composer-model).justify-between > :first-child {
-    flex: 1 1 10rem;
-    max-width: max-content;
-    margin-inline-end: auto;
-  }
-  .glass-panel--composer :has(> div:not([hidden]) > .composer-model).justify-between > :last-child {
-    display: contents;
-  }
-  .glass-panel--composer .composer-model {
-    flex: 1 1 min-content;
-    max-width: max-content;
-  }
-  .glass-panel--composer .composer-model > div {
-    display: grid;
-    grid-template-columns: minmax(2.5rem, auto) max-content;
-  }
-`
-
 const PROVIDER_RETRY_DELAYS_MS = [1_000, 2_000, 4_000]
 function officialChoices(
   providerId: string | null,
@@ -1265,9 +1237,6 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
       data-testid="model-selector-shell"
       className={`relative min-w-0 ${appearance === 'field' ? 'flex-1' : fluid ? 'shrink' : desktopComposer ? 'composer-model' : 'shrink-0'}`}
     >
-      {/* No fill at rest: on the composer row the model name is type, not a
-          control chip — the handoff reserves filled pills for the permission
-          and context chips and gives this one a hover ground only. */}
       {/* On the phone composer this sits between two 44px buttons and opens a
           bottom sheet, so both halves stretch to the same 44px touch target
           `PermissionModeSelector` uses; `compact` alone would also shrink the
@@ -1276,8 +1245,8 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
         ref={ref}
         className={`flex min-w-0 items-stretch transition-colors ${
           appearance === 'field'
-            ? 'h-10 w-full rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-surface)] hover:border-[var(--color-outline)]'
-            : `h-7 rounded-[var(--radius-sm)] hover:bg-[var(--color-surface-hover)] ${open || effortOpen ? 'bg-[var(--color-surface-hover)]' : ''}`
+            ? 'h-10 w-full rounded-[var(--radius-md)] border border-[var(--color-outline)] bg-[var(--color-surface)] shadow-[var(--shadow-control-lift)] hover:border-[var(--color-border-strong)]'
+            : `h-7 rounded-[var(--radius-md)] hover:bg-[var(--color-surface-hover)] ${desktopComposer ? 'ring-1 ring-inset ring-[var(--color-border)]' : ''} ${open || effortOpen ? 'bg-[var(--color-surface-hover)]' : desktopComposer ? 'bg-[var(--color-surface-container-low)]' : ''}`
         } ${isMobileBrowser ? 'min-h-11' : ''} ${fluid ? 'w-full' : ''} ${disabled ? 'opacity-50' : ''}`}
       >
         <button
@@ -1367,7 +1336,6 @@ export const ModelSelector = forwardRef<ModelSelectorHandle, Props>(function Mod
         )}
       </div>
       {dropdown}
-      {desktopComposer && <style>{COMPOSER_TOOLBAR_STYLES}</style>}
     </div>
   )
 })

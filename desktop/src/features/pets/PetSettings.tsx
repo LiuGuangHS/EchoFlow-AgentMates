@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import {
   ArrowLeft,
   Check,
@@ -26,6 +26,7 @@ import { Input } from '@/components/ui/Input'
 import { LoadingState } from '@/components/ui/LoadingState'
 import { Modal } from '@/components/ui/Modal'
 import { TextArea } from '@/components/ui/TextArea'
+import { SettingsRange } from '@/components/settings/SettingsRange'
 import {
   SettingsGroup,
   SettingsPageHeader,
@@ -80,6 +81,7 @@ function petCreateErrorKey(method: PetCreationMethod, code: string): Translation
 
 export function PetSettings() {
   const t = useTranslation()
+  const sizeId = useId()
   const desktopAvailable = getDesktopHost().isDesktop
   const [preferences, setPreferences] = useState<DesktopPetPreferences | null>(null)
   const preferencesRef = useRef<DesktopPetPreferences | null>(null)
@@ -351,6 +353,7 @@ export function PetSettings() {
   }
 
   const pets: readonly PetDescriptor[] = [...BUILTIN_PETS, ...customPets]
+  const sizeText = preferences ? t('common.pixelSize', { size: preferences.size }) : ''
 
   return (
     <div className="w-full min-w-0">
@@ -442,24 +445,22 @@ export function PetSettings() {
               <SettingsRow
                 title={t('settings.pets.size')}
                 description={t('settings.pets.sizeDescription')}
-                htmlFor="pet-size"
+                htmlFor={sizeId}
                 layout="inline"
                 footer={(
-                  <input
-                    id="pet-size"
-                    aria-label={t('settings.pets.size')}
-                    className="w-full accent-[var(--color-brand)]"
-                    type="range"
+                  <SettingsRange
+                    id={sizeId}
                     min={PET_SIZE_MIN}
                     max={PET_SIZE_MAX}
                     step={8}
                     value={preferences.size}
-                    onChange={(event) => void updatePreferences({ size: Number(event.target.value) })}
+                    valueText={sizeText}
+                    onChange={size => void updatePreferences({ size })}
                   />
                 )}
               >
-                <output htmlFor="pet-size" className="font-mono text-xs tabular-nums text-[var(--color-text-secondary)]">
-                  {preferences.size}px
+                <output htmlFor={sizeId} className="font-mono text-xs tabular-nums text-[var(--color-text-secondary)]">
+                  {sizeText}
                 </output>
               </SettingsRow>
               <SettingsSwitchRow

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Plus, Search, Settings, X } from 'lucide-react'
 import { useTranslation } from '../../i18n'
+import { Button } from '@/components/ui/Button'
 import { EmptyState } from '@/components/ui/EmptyState'
 import { ErrorState } from '@/components/ui/ErrorState'
 import { IconButton } from '@/components/ui/IconButton'
@@ -120,7 +121,7 @@ export function MobileSessionBrowser({ variant, selectedSessionId = null, prefer
       data-testid={`mobile-session-browser-${variant}`}
       className="relative flex min-h-0 flex-1 flex-col bg-[var(--color-surface)]"
     >
-      <header className="flex h-14 shrink-0 items-center gap-1 pl-4 pr-1">
+      <header className="flex h-14 shrink-0 items-center pl-4 pr-1">
         <h1 className="min-w-0 flex-1 truncate text-[22px] font-semibold leading-tight tracking-tight text-[var(--color-text-primary)]">
           {t('mobile.home.title')}
         </h1>
@@ -161,7 +162,7 @@ export function MobileSessionBrowser({ variant, selectedSessionId = null, prefer
         <div
           role="group"
           aria-label={t('mobile.home.projectFilter')}
-          className="flex shrink-0 gap-2 overflow-x-auto px-4 pb-2 [scrollbar-width:none]"
+          className="flex shrink-0 gap-1 overflow-x-auto px-4 [scrollbar-width:none]"
         >
           <FilterChip active={effectiveProjectKey === null} onClick={() => setProjectKey(null)}>
             {t('mobile.home.allProjects')}
@@ -207,15 +208,15 @@ export function MobileSessionBrowser({ variant, selectedSessionId = null, prefer
         )}
       </div>
 
-      <button
-        type="button"
+      <Button
         data-testid="mobile-new-task"
+        size="lg"
+        icon={<Plus size={18} strokeWidth={1.75} aria-hidden="true" />}
         onClick={() => onNewTask(resolveNewTaskWorkDir(visibleSessions, effectiveProjectKey))}
-        className="absolute bottom-5 right-4 z-[var(--z-raised)] inline-flex h-12 items-center gap-1.5 rounded-[var(--radius-full)] bg-[var(--color-text-primary)] pl-4 pr-5 text-[15px] font-medium text-[var(--color-surface)] shadow-[var(--shadow-overlay)] transition-transform active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] focus-visible:ring-offset-2"
+        className="absolute bottom-4 right-4 z-[var(--z-raised)] min-h-11"
       >
-        <Plus size={18} strokeWidth={2} aria-hidden="true" />
         {t('mobile.home.newTask')}
-      </button>
+      </Button>
     </div>
   )
 }
@@ -226,13 +227,15 @@ function FilterChip({ active, onClick, children }: { active: boolean; onClick: (
       type="button"
       aria-pressed={active}
       onClick={onClick}
-      className={`h-9 max-w-[180px] shrink-0 truncate rounded-[var(--radius-full)] border px-3.5 text-[13px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] ${
-        active
-          ? 'border-[var(--color-text-primary)] bg-[var(--color-text-primary)] text-[var(--color-surface)]'
-          : 'border-[var(--color-border)] bg-[var(--color-surface)] text-[var(--color-text-secondary)]'
-      }`}
+      className="min-h-11 min-w-11 max-w-[180px] shrink-0 rounded-[var(--radius-md)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)]"
     >
-      {children}
+      <span className={`block truncate rounded-[var(--radius-md)] border px-3 py-1.5 text-[13px] font-medium ${
+        active
+          ? 'border-[var(--color-primary-fixed-dim)] bg-[var(--color-brand-soft)] text-[var(--color-on-brand-soft)]'
+          : 'border-[var(--color-border)] text-[var(--color-text-secondary)] active:bg-[var(--color-surface-hover)]'
+      }`}>
+        {children}
+      </span>
     </button>
   )
 }

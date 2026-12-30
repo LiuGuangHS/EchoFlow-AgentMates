@@ -199,6 +199,7 @@ vi.mock('../../i18n', () => {
       'openProject.openIn': 'Open in {target}',
       'openProject.openFailed': 'Could not open project',
       'common.cancel': 'Cancel',
+      'common.close': 'Close',
       'session.activity.title': 'Activity',
     }
 
@@ -3625,6 +3626,169 @@ describe('TabBar', () => {
       expect(useTabStore.getState().tabs.map((tab) => tab.sessionId)).toEqual(['tab-kept'])
       expect(useChatStore.getState().sessions['tab-kept']?.backgroundAgentTasks?.['kept-1']?.status).toBe('running')
     })
+  })
+
+  async function renderTabMenu() {
+    const { TabBar } = await import('./TabBar')
+    const { useTabStore } = await import('../../stores/tabStore')
+    const { useChatStore } = await import('../../stores/chatStore')
+    const disconnectSession = vi.fn()
+    const closeTab = vi.fn()
+    useChatStore.setState({ disconnectSession })
+    useTabStore.setState({
+      tabs: [
+        { sessionId: 'left', title: 'Left', type: 'session', status: 'idle' },
+        { sessionId: 'target', title: 'Target', type: 'session', status: 'idle' },
+        { sessionId: 'right', title: 'Right', type: 'session', status: 'idle' },
+      ],
+      activeTabId: 'left',
+      closeTab,
+    })
+    render(<TabBar />)
+    const previous = screen.getByRole('button', { name: 'Close Left' })
+    previous.focus()
+    fireEvent.contextMenu(screen.getByText('Target'))
+    const removeTarget = () => useTabStore.setState(state => ({ tabs: state.tabs.filter(tab => tab.sessionId !== 'target') }))
+    return { previous, removeTarget, closeTab, disconnectSession, useTabStore }
+  }
+
+  it('dismisses a lost tab menu without closing its neighbors and restores the previous control', async () => {
+    const { previous, removeTarget, closeTab, disconnectSession } = await renderTabMenu()
+    const closeRight = screen.getByRole('menuitem', { name: 'Close Right' })
+    act(removeTarget)
+    fireEvent.click(closeRight)
+    expect(closeTab).not.toHaveBeenCalled()
+    expect(disconnectSession).not.toHaveBeenCalled()
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(screen.queryByRole('menu')).toBeNull()
+    expect(previous).toHaveFocus()
+  })
+
+  it('returns focus to a surviving tab when the menu opener disappears with the target', async () => {
+    const { TabBar } = await import('./TabBar')
+    const { useTabStore } = await import('../../stores/tabStore')
+    useTabStore.setState({
+      tabs: [
+        { sessionId: 'target', title: 'Target', type: 'session', status: 'idle' },
+        { sessionId: 'survivor', title: 'Survivor', type: 'session', status: 'idle' },
+      ],
+      activeTabId: 'target',
+    })
+    render(<TabBar />)
+    screen.getByRole('button', { name: 'Close Target' }).focus()
+    fireEvent.contextMenu(screen.getByText('Target'))
+    act(() => useTabStore.getState().closeTab('target'))
+    expect(screen.queryByRole('menu')).toBeNull()
+    expect(screen.getByRole('button', { name: 'Survivor' })).toHaveFocus()
+    expect(useTabStore.getState().activeTabId).toBe('survivor')
+  })
+
+  it.each(['Close', 'Close Others', 'Close Left', 'Close Right', 'Close All'])(
+    'rejects %s when the target vanishes before the menu repaints', async command => {
+      const { removeTarget, disconnectSession, closeTab } = await renderTabMenu()
+      const item = screen.getByRole('menuitem', { name: command })
+      act(() => {
+        removeTarget()
+        fireEvent.click(item)
+      })
+      expect(disconnectSession).not.toHaveBeenCalled()
+      expect(closeTab).not.toHaveBeenCalled()
+      expect(screen.queryByRole('menu')).toBeNull()
+    },
+  )
+
+  it('drops a restored background tab menu if the session closes and reopens before paint', async () => {
+    const { removeTarget, useTabStore, closeTab, disconnectSession } = await renderTabMenu()
+    const closeOthers = screen.getByRole('menuitem', { name: 'Close Others' })
+    act(() => {
+      removeTarget()
+      useTabStore.getState().openTab('target', 'Reopened')
+      fireEvent.click(closeOthers)
+    })
+    expect(closeTab).not.toHaveBeenCalled()
+    expect(disconnectSession).not.toHaveBeenCalled()
+    expect(screen.queryByRole('menu')).toBeNull()
+  })
+
+  it('keeps the tab menu visible at the viewport edge and releases it on resize', async () => {
+    const { TabBar } = await import('./TabBar')
+    const { useTabStore } = await import('../../stores/tabStore')
+    useTabStore.setState({
+      tabs: [{ sessionId: 'edge', title: 'Edge', type: 'session', status: 'idle' }],
+      activeTabId: 'edge',
+    })
+    const measure = HTMLElement.prototype.getBoundingClientRect
+    const rect = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.getAttribute('role') !== 'menu') return measure.call(this)
+      return new DOMRect(0, 0, 200, 240)
+    })
+    try {
+      render(<TabBar />)
+      const trigger = screen.getByRole('button', { name: 'Edge' })
+      trigger.focus()
+      fireEvent.contextMenu(trigger, { clientX: window.innerWidth - 1, clientY: window.innerHeight - 1 })
+      const menu = screen.getByRole('menu')
+      expect(parseFloat(menu.style.left) + 200).toBeLessThanOrEqual(window.innerWidth)
+      expect(parseFloat(menu.style.top) + 240).toBeLessThanOrEqual(window.innerHeight)
+      expect(within(menu).getByRole('menuitem', { name: 'Close' })).toHaveFocus()
+      fireEvent.resize(window)
+      expect(menu).not.toBeInTheDocument()
+      expect(trigger).toHaveFocus()
+    } finally {
+      rect.mockRestore()
+    }
+  })
+
+  it('disables empty tab ranges and retires the menu when the same id is reopened', async () => {
+    const { TabBar } = await import('./TabBar')
+    const { useTabStore } = await import('../../stores/tabStore')
+    useTabStore.setState({
+      tabs: [{ sessionId: 'target', title: 'Target', type: 'session', status: 'idle' }],
+      activeTabId: 'target',
+    })
+    render(<TabBar />)
+    fireEvent.contextMenu(screen.getByText('Target'))
+    for (const name of ['Close Others', 'Close Left', 'Close Right']) {
+      expect(screen.getByRole('menuitem', { name })).toBeDisabled()
+    }
+    act(() => {
+      useTabStore.getState().closeTab('target')
+      useTabStore.getState().openTab('target', 'Reopened')
+    })
+    expect(screen.queryByRole('menu')).toBeNull()
+    expect(screen.getByText('Reopened')).toBeInTheDocument()
+  })
+
+  it('uses the current tab order and asks before closing the running right neighbor', async () => {
+    const { TabBar } = await import('./TabBar')
+    const { useTabStore } = await import('../../stores/tabStore')
+    const { useChatStore } = await import('../../stores/chatStore')
+    const stopGeneration = vi.fn()
+    const disconnectSession = vi.fn()
+    useChatStore.setState({ sessions: { running: makeChatSession('streaming') }, stopGeneration, disconnectSession })
+    useTabStore.setState({
+      tabs: [
+        { sessionId: 'running', title: 'Running', type: 'session', status: 'running' },
+        { sessionId: 'target', title: 'Target', type: 'session', status: 'idle' },
+        { sessionId: 'other', title: 'Other', type: 'session', status: 'idle' },
+      ],
+      activeTabId: 'target',
+    })
+    render(<TabBar />)
+    fireEvent.contextMenu(screen.getByText('Target'))
+    act(() => {
+      useTabStore.getState().moveTab(2, 0)
+      useTabStore.getState().moveTab(1, 2)
+      useTabStore.getState().updateTabTitle('target', 'Renamed')
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Close Right' }))
+    })
+    const dialog = screen.getByRole('dialog', { name: 'Session Running' })
+    expect(within(dialog).getByRole('button', { name: 'Close' })).toBeInTheDocument()
+    expect(useTabStore.getState().tabs).toHaveLength(3)
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Keep Running' }))
+    expect(useTabStore.getState().tabs.map(tab => tab.sessionId)).toEqual(['other', 'target'])
+    expect(stopGeneration).not.toHaveBeenCalled()
+    expect(disconnectSession).not.toHaveBeenCalled()
   })
 
   it('reopens a closed chat tab from the tab menu, and offers it only after one was closed', async () => {

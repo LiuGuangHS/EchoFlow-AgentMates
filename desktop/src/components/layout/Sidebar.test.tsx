@@ -708,6 +708,96 @@ describe('Sidebar', () => {
     expect(screen.queryByRole('button', { name: 'Cancel batch mode' })).not.toBeInTheDocument()
   })
 
+  describe('inline session rename', () => {
+    const renameSession = vi.fn()
+    const first = makeSession('first', 'First title', '/workspace/alpha', '2026-01-02')
+    const second = makeSession('second', 'Second title', '/workspace/alpha', '2026-01-01')
+
+    beforeEach(() => {
+      renameSession.mockReset().mockResolvedValue(undefined)
+      useSessionStore.setState({ sessions: [first, second], renameSession })
+    })
+
+    afterEach(() => {
+      useSessionStore.setState({ renameSession: useSessionStore.getInitialState().renameSession })
+    })
+
+    function startRename(title: string) {
+      fireEvent.contextMenu(screen.getByText(title))
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Rename' }))
+      return screen.getByRole('textbox', { name: 'Rename' })
+    }
+
+    it.each(['project', 'task'])('keeps IME candidates local and submits only once in %s view', async (view) => {
+      const pending = createDeferred<void>()
+      renameSession.mockReturnValueOnce(pending.promise)
+      render(<Sidebar />)
+      if (view === 'task') fireEvent.click(screen.getByRole('button', { name: 'Task view' }))
+      const field = startRename(first.title)
+      fireEvent.compositionStart(field)
+      fireEvent.change(field, { target: { value: 'xiangmu' } })
+      fireEvent.keyDown(field, { key: 'Enter' })
+      fireEvent.keyDown(field, { key: 'Escape' })
+      expect(renameSession).not.toHaveBeenCalled()
+      expect(field).toHaveFocus()
+      if (view === 'task') expect(field.closest('[data-sidebar-session-id]')).toHaveTextContent('alpha')
+      fireEvent.compositionEnd(field)
+      fireEvent.change(field, { target: { value: ' 项目 ' } })
+      fireEvent.keyDown(field, { key: 'Enter', keyCode: 229 })
+      expect(renameSession).not.toHaveBeenCalled()
+      fireEvent.keyDown(field, { key: 'Enter' })
+      fireEvent.keyDown(field, { key: 'Enter', repeat: true })
+      fireEvent.blur(field)
+      expect(renameSession.mock.calls).toEqual([[first.id, '项目']])
+      expect(field).toHaveAttribute('aria-busy', 'true')
+      await act(async () => pending.resolve())
+      expect(field).not.toBeInTheDocument()
+    })
+
+    it('keeps a failed draft editable without retrying it on blur', async () => {
+      renameSession.mockRejectedValueOnce(new Error('offline'))
+      render(<Sidebar />)
+      const field = startRename(first.title)
+      fireEvent.change(field, { target: { value: 'Revised title' } })
+      await act(async () => { fireEvent.keyDown(field, { key: 'Enter' }) })
+      expect(field).toHaveValue('Revised title')
+      expect(field).toHaveAccessibleDescription('mobile.session.renameFailed')
+      fireEvent.blur(field)
+      expect(renameSession).toHaveBeenCalledOnce()
+      await act(async () => { fireEvent.keyDown(field, { key: 'Enter' }) })
+      expect(renameSession).toHaveBeenCalledTimes(2)
+      expect(field).not.toBeInTheDocument()
+    })
+
+    it('drops an unsaved rename on a connection change and skips unchanged titles', () => {
+      render(<Sidebar />)
+      fireEvent.blur(startRename(first.title))
+      expect(screen.queryByRole('textbox', { name: 'Rename' })).not.toBeInTheDocument()
+      const field = startRename(first.title)
+      fireEvent.change(field, { target: { value: 'Local draft' } })
+      act(() => { endConnection() })
+      expect(field).not.toBeInTheDocument()
+      expect(renameSession).not.toHaveBeenCalled()
+    })
+
+    it('does not clear the next draft when a prior save finishes', async () => {
+      const pending = createDeferred<void>()
+      renameSession.mockReturnValueOnce(pending.promise)
+      render(<Sidebar />)
+      const previous = startRename(first.title)
+      fireEvent.change(previous, { target: { value: 'Previous draft' } })
+      fireEvent.blur(previous)
+      const current = startRename(second.title)
+      fireEvent.change(current, { target: { value: 'Current draft' } })
+      await act(async () => pending.resolve())
+      expect(current).toBeInTheDocument()
+      expect(current).toHaveValue('Current draft')
+      fireEvent.keyDown(current, { key: 'Escape' })
+      expect(renameSession.mock.calls).toEqual([[first.id, 'Previous draft']])
+      expect(current).not.toBeInTheDocument()
+    })
+  })
+
   it('archives from the session menu and offers one undo', async () => {
     useSessionStore.setState({ sessions: [makeSession('archive-target', 'Archive target', '/workspace/alpha', '2026-01-01')] })
     setSessionArchived.mockResolvedValueOnce(undefined)
@@ -2694,6 +2784,8 @@ describe('Sidebar', () => {
     const actionButton = screen.getByRole('button', { name: 'Project actions for alpha' })
     expect(screen.getByRole('button', { name: 'New Session' }).querySelector('kbd')).toHaveTextContent(/N$/)
     expect(screen.getByRole('button', { name: 'Search chats' }).querySelector('kbd')).toHaveTextContent(/K$/)
+    expect(screen.getByRole('button', { name: 'New Session' })).toHaveClass('workbench-key')
+    expect(screen.getByRole('button', { name: 'Search chats' })).toHaveClass('shadow-[var(--shadow-control-inset)]')
     expect(screen.queryByRole('button', { name: /More actions for/ })).not.toBeInTheDocument()
     expect(actionButton.parentElement).toHaveClass('opacity-0')
     expect(actionButton.parentElement).toHaveClass('group-hover/project:opacity-100')

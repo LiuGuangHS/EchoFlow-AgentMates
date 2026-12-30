@@ -140,6 +140,12 @@ describe('ToolCallBlock · timeline row', () => {
     openRow(container)
     const terminal = container.querySelector<HTMLElement>('[data-terminal-chrome]')!
     expect(within(terminal).getByText(t('tool.exitCode', { code: 128 }))).toBeTruthy()
+    const actions = terminal.querySelector('[data-shell-exit]')?.parentElement
+    expect(actions?.classList.contains('max-w-full')).toBe(true)
+    expect(actions?.classList.contains('flex-wrap')).toBe(true)
+    expect(actions?.parentElement?.classList.contains('min-h-8')).toBe(true)
+    expect(actions?.parentElement?.classList.contains('flex-wrap')).toBe(true)
+    expect(within(actions!).getByRole('button', { name: t('common.copy') })).toBeTruthy()
     expect(terminal.querySelector('[data-shell-exit]')?.className).toContain('--color-error-container')
     expect(terminal.textContent).toContain('420ms')
     expect(terminal.textContent).toContain('git show HEAD --no-stat')

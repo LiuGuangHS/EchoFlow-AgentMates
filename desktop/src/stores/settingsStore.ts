@@ -800,12 +800,14 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
     if (next === null) {
       throw new Error(`Invalid cleanup period: ${days}`)
     }
+    const owner = connectionSignal()
     const prev = get().cleanupPeriodDays
     set({ cleanupPeriodDays: next })
     try {
-      await settingsApi.updateUser({ cleanupPeriodDays: next })
+      await persistPreference(owner, { cleanupPeriodDays: next })
+      owner.throwIfAborted()
     } catch (error) {
-      set({ cleanupPeriodDays: prev })
+      if (!owner.aborted && get().cleanupPeriodDays === next) set({ cleanupPeriodDays: prev })
       throw error
     }
   },

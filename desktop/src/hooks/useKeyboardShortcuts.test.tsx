@@ -1,11 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { Modal } from '@/components/ui/Modal'
+import { ScheduledTasks } from '@/pages/ScheduledTasks'
+import { useTaskStore } from '@/stores/taskStore'
 import { APP_ZOOM_STORAGE_KEY } from '../lib/appZoom'
 import { useSettingsStore } from '../stores/settingsStore'
 import { useKeyboardShortcuts } from './useKeyboardShortcuts'
 import { useChatStore, type PerSessionState } from '../stores/chatStore'
 import { useTabStore } from '../stores/tabStore'
 import { useUIStore } from '../stores/uiStore'
+
+vi.mock('@/components/tasks/PromptEditor', () => ({ PromptEditor: () => null }))
 
 function ShortcutHost() {
   useKeyboardShortcuts()
@@ -276,6 +281,79 @@ describe('useKeyboardShortcuts new session', () => {
 
     expect(event.defaultPrevented).toBe(false)
     expect(useUIStore.getState().newSessionRequest).toBe(0)
+  })
+})
+
+describe('useKeyboardShortcuts foreground dialogs', () => {
+  const initialSettings = useSettingsStore.getInitialState()
+  const initialTasks = useTaskStore.getInitialState()
+  const initialUi = useUIStore.getInitialState()
+  const initialChat = useChatStore.getInitialState()
+  const initialTabs = useTabStore.getInitialState()
+
+  beforeEach(() => {
+    setNavigatorPlatform('Win32')
+    useSettingsStore.setState({ locale: 'en', uiZoom: 1 })
+    useTaskStore.setState({ fetchTasks: vi.fn(async () => {}), loaded: true })
+    useUIStore.setState({ activeModal: null, newSessionRequest: 0 })
+  })
+
+  afterEach(() => {
+    cleanup()
+    useUIStore.setState(initialUi, true)
+    useTaskStore.setState(initialTasks, true)
+    useSettingsStore.setState(initialSettings, true)
+    useChatStore.setState(initialChat, true)
+    useTabStore.setState(initialTabs, true)
+  })
+
+  it.each(['k', 'f', 'n'])('keeps a new task draft mounted on Ctrl+%s', key => {
+    render(<><ShortcutHost /><ScheduledTasks /></>)
+    fireEvent.click(screen.getAllByRole('button', { name: '+ New task' })[0]!)
+    const field = screen.getByLabelText(/^Name/)
+    field.focus()
+    fireEvent.change(field, { target: { value: 'Review draft' } })
+    fireEvent.keyDown(field, { key, ctrlKey: true })
+
+    expect(useUIStore.getState().activeModal).toBe('new-task')
+    expect(useUIStore.getState().newSessionRequest).toBe(0)
+    expect(screen.getByDisplayValue('Review draft')).toBe(field)
+    expect(document.activeElement).toBe(field)
+  })
+
+  it('protects a local confirmation from background shortcuts and still handles zoom', () => {
+    setNavigatorPlatform('MacIntel')
+    const stopGeneration = vi.fn<typeof initialChat.stopGeneration>().mockReturnValue(true)
+    useTabStore.setState({ activeTabId: 'working' })
+    useChatStore.setState({ sessions: { working: makeIdleSession({ chatState: 'streaming' }) }, stopGeneration })
+    const setUiZoom = vi.fn()
+    useSettingsStore.setState({ setUiZoom })
+    render(<><ShortcutHost /><Modal open title="Confirm" onClose={vi.fn()}>Continue?</Modal></>)
+    const close = screen.getByRole('button')
+    for (const key of ['k', 'f', 'n', '.', '=']) fireEvent.keyDown(close, { key, metaKey: true })
+
+    expect(useUIStore.getState().activeModal).toBeNull()
+    expect(useUIStore.getState().newSessionRequest).toBe(0)
+    expect(stopGeneration).not.toHaveBeenCalled()
+    expect(setUiZoom).toHaveBeenCalledWith(1.1)
+  })
+
+  it('leaves composed and handled keys to the field, and lets find switch to global search', () => {
+    render(<><ShortcutHost /><input onKeyDown={event => {
+      if (event.key === 'k') event.preventDefault()
+    }} /></>)
+    const field = screen.getByRole('textbox')
+    fireEvent.keyDown(field, { key: 'k', ctrlKey: true })
+    fireEvent.keyDown(field, { key: 'f', ctrlKey: true, isComposing: true })
+    expect(useUIStore.getState().activeModal).toBeNull()
+    fireEvent.keyDown(field, { key: 'f', ctrlKey: true })
+    fireEvent.keyDown(field, { key: 'Escape', keyCode: 229 })
+    expect(useUIStore.getState().activeModal).toBe('findInPage')
+    fireEvent.keyDown(field, { key: 'Escape' })
+    expect(useUIStore.getState().activeModal).toBeNull()
+    fireEvent.keyDown(field, { key: 'f', ctrlKey: true })
+    fireEvent.keyDown(document, { key: 'k', ctrlKey: true })
+    expect(useUIStore.getState().activeModal).toBe('globalSearch')
   })
 })
 

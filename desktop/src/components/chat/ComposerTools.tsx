@@ -45,11 +45,12 @@ export function ComposerTools({ mobile, open, onOpenChange, settings, ...menu }:
         label={t('chat.composerTools')}
         showTooltip={false}
         size={mobile ? '2xl' : 'sm'}
+        bordered={!mobile}
         tone="muted"
         aria-haspopup={mobile ? 'dialog' : undefined}
         aria-expanded={open}
         aria-controls={open ? panelId : undefined}
-        className="aria-expanded:bg-[var(--color-surface-hover)]"
+        className={mobile ? undefined : 'bg-[var(--color-surface-container-low)] shadow-[var(--shadow-raised)] aria-expanded:bg-[var(--color-surface-hover)]'}
         onClick={() => onOpenChange(!open)}
       />
       {mobile ? (

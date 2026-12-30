@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import '@testing-library/jest-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { providersApi } from '../../api/providers'
@@ -36,6 +36,7 @@ describe('per-provider network proxy override', () => {
     useProviderStore.setState({ presets: BUNDLED_PROVIDER_PRESETS })
     useSettingsStore.setState({ locale: 'en' })
     vi.spyOn(useSettingsStore.getState(), 'fetchAll').mockResolvedValue()
+    vi.spyOn(providersApi, 'magpie').mockRejectedValue(new Error('offline'))
     vi.spyOn(providersApi, 'list').mockResolvedValue({ providers: [], activeId: null })
     vi.spyOn(providersApi, 'getSettings').mockResolvedValue({})
     vi.spyOn(providersApi, 'updateSettings').mockResolvedValue({ ok: true })
@@ -100,11 +101,76 @@ describe('per-provider network proxy override', () => {
     })))
   })
 
-  it('requires a URL when the manual mode is selected', async () => {
+  it('blocks catalog, probe and save until a manual proxy is valid and uses the same URL for each', async () => {
+    const catalog = vi.spyOn(providersApi, 'fetchModels').mockResolvedValue({ ok: true, endpoint: savedProvider.baseUrl, models: [] })
+    const probe = vi.spyOn(providersApi, 'testConfig').mockResolvedValue({ result: { connectivity: { success: true, latencyMs: 8 } } })
+    const update = vi.spyOn(providersApi, 'update').mockResolvedValue({ provider: savedProvider })
     const dialog = await openEditDialog(savedProvider)
     fireEvent.click(dialog.getByRole('radio', { name: 'Manual' }))
-    expect(dialog.getByRole('textbox', { name: /Proxy URL/ })).toBeInTheDocument()
-    expect(dialog.getByRole('button', { name: 'Save' })).toBeDisabled()
+    const url = dialog.getByRole('textbox', { name: /Proxy URL/ })
+    const fetch = dialog.getByRole('button', { name: 'Fetch models' })
+    const test = dialog.getByRole('button', { name: 'Test Connection' })
+    const save = dialog.getByRole('button', { name: 'Save' })
+    for (const value of ['', '   ', 'not-a-url', 'socks://proxy.test:1080', 'https://proxy.test:0']) {
+      fireEvent.change(url, { target: { value } })
+      expect(fetch).toBeDisabled()
+      expect(test).toBeDisabled()
+      expect(save).toBeDisabled()
+      expect(url).toHaveAttribute('aria-invalid', 'true')
+      expect(url).toHaveAccessibleDescription('The proxy URL must be a valid http:// or https:// URL.')
+      expect(dialog.getByRole('alert')).toBeVisible()
+    }
+    const proxy = { mode: 'manual', url: 'https://proxy.test:7890' }
+    fireEvent.change(url, { target: { value: '  https://proxy.test:7890  ' } })
+    expect(url).toBeValid()
+    expect(dialog.queryByRole('alert')).toBeNull()
+    fireEvent.click(fetch)
+    fireEvent.click(test)
+    await waitFor(() => expect(catalog).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ proxy })))
+    expect(probe).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ proxy }))
+    fireEvent.click(save)
+    await waitFor(() => expect(update).toHaveBeenCalledExactlyOnceWith(savedProvider.id, expect.objectContaining({ proxy })))
+  })
+
+  it('ignores results from both pending requests after an invalid proxy edit and allows direct retry', async () => {
+    const catalog = Promise.withResolvers<Awaited<ReturnType<typeof providersApi.fetchModels>>>()
+    const probe = Promise.withResolvers<Awaited<ReturnType<typeof providersApi.testConfig>>>()
+    vi.spyOn(providersApi, 'fetchModels').mockReturnValue(catalog.promise)
+    vi.spyOn(providersApi, 'testConfig').mockReturnValue(probe.promise)
+    const dialog = await openEditDialog(savedProvider)
+    const fetch = dialog.getByRole('button', { name: 'Fetch models' })
+    const test = dialog.getByRole('button', { name: 'Test Connection' })
+    fireEvent.click(fetch)
+    fireEvent.click(test)
+    expect(providersApi.fetchModels).toHaveBeenCalledOnce()
+    expect(providersApi.testConfig).toHaveBeenCalledOnce()
+    fireEvent.click(dialog.getByRole('radio', { name: 'Manual' }))
+    await act(async () => {
+      catalog.resolve({ ok: true, endpoint: savedProvider.baseUrl, models: [{ id: 'stale' }] })
+      probe.resolve({ result: { connectivity: { success: false, latencyMs: 1, error: 'stale result' } } })
+    })
+    expect(dialog.queryByRole('combobox', { name: /Main Model/ })).toBeNull()
+    expect(dialog.queryByText(/stale result/)).toBeNull()
+    expect(fetch).toBeDisabled()
+    expect(test).toBeDisabled()
+    fireEvent.click(dialog.getByRole('radio', { name: 'Direct' }))
+    expect(dialog.queryByRole('alert')).toBeNull()
+    expect(fetch).toBeEnabled()
+    expect(test).toBeEnabled()
+  })
+
+  it('keeps a saved-key probe available without sending an empty credential to the catalog', async () => {
+    const probe = vi.spyOn(providersApi, 'test').mockResolvedValue({ result: { connectivity: { success: true, latencyMs: 3 } } })
+    const dialog = await openEditDialog({ ...savedProvider, apiKey: '' })
+    expect(dialog.getByRole('button', { name: 'Fetch models' })).toBeDisabled()
+    const test = dialog.getByRole('button', { name: 'Test Connection' })
+    fireEvent.click(test)
+    await waitFor(() => expect(probe).toHaveBeenCalledExactlyOnceWith(savedProvider.id, { modelId: 'model-main' }))
+    fireEvent.click(dialog.getByRole('radio', { name: 'Manual' }))
+    expect(test).toBeDisabled()
+    fireEvent.click(dialog.getByRole('radio', { name: 'Follow global' }))
+    expect(test).toBeEnabled()
+    expect(dialog.getByRole('button', { name: 'Fetch models' })).toBeDisabled()
   })
 
   it('saves a manual override with the entered URL', async () => {
@@ -136,6 +202,7 @@ describe('per-provider network proxy override', () => {
     if (mode === 'manual') {
       expect(dialog.getByRole('textbox', { name: /Proxy URL/ })).toHaveValue('')
       expect(dialog.getByPlaceholderText('Saved on the computer; leave blank to keep')).toBeInTheDocument()
+      expect(dialog.queryByRole('alert')).toBeNull()
     }
     const update = vi.spyOn(providersApi, 'update').mockResolvedValue({ provider })
     fireEvent.change(dialog.getByDisplayValue(savedProvider.name), { target: { value: 'Renamed on phone' } })

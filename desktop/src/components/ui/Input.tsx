@@ -32,10 +32,9 @@ export const FIELD_SIZE_CLASSES: Record<FieldSize, string> = {
  * sitting next to each other actually match.
  */
 export const FIELD_SURFACE_CLASSES = [
-  'w-full border outline-none',
-  'bg-[var(--color-surface)] text-[var(--color-text-primary)]',
+  'workbench-field w-full min-w-0 border outline-none text-[var(--color-text-primary)]',
   'placeholder:text-[var(--color-text-tertiary)]',
-  'transition-colors duration-150',
+  'transition-[background-color,border-color,box-shadow] duration-150 motion-reduce:transition-none',
   'disabled:cursor-not-allowed disabled:opacity-60 disabled:bg-[var(--color-surface-container)]',
 ].join(' ')
 
@@ -44,7 +43,7 @@ export const FIELD_BASE_CLASSES = cx(FIELD_SURFACE_CLASSES, 'rounded-[var(--radi
 export function fieldStateClasses(invalid: boolean): string {
   return invalid
     ? 'border-[var(--color-error)] focus:shadow-[var(--shadow-error-ring)]'
-    : 'border-[var(--color-border)] focus:border-[var(--color-border-focus)] focus:shadow-[var(--shadow-focus-ring)]'
+    : 'border-[var(--color-outline)] enabled:hover:border-[var(--color-border-strong)] focus:border-[var(--color-border-focus)] focus:shadow-[var(--shadow-focus-ring)]'
 }
 
 /**

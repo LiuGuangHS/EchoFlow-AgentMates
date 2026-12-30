@@ -453,8 +453,13 @@ describe('ChatInput file mentions', () => {
     const column = stubComposerColumnWidth(680)
     render(<ChatInput />)
     const editor = screen.getByRole('textbox', { name: 'Message' })
+    expect(editor).toHaveClass('min-h-7', 'max-h-[200px]', 'overflow-y-auto')
+    expect(screen.getByTestId('chat-input-panel')).toHaveClass('workbench-composer')
+    expect(screen.getByTestId('chat-input-toolbar')).toHaveClass('composer-controls')
     expect(editor).toHaveAttribute('aria-placeholder', 'Ask EchoFlow AgentMates to edit, debug or explain...')
     column.resizeTo(320)
+    expect(screen.getByRole('textbox', { name: 'Message' })).toBe(editor)
+    expect(editor).toHaveClass('min-h-[36px]')
     expect(editor).toHaveAccessibleName('Message')
     expect(editor).toHaveAttribute('aria-placeholder', 'Ask anything...')
     expect(editor).toHaveAttribute('data-placeholder', 'Ask anything...')
@@ -5601,6 +5606,7 @@ describe('ChatInput file mentions', () => {
     // to `.glass-panel`'s own `box-shadow` on stylesheet order — so the phone
     // composer silently rendered the floating-overlay shadow instead.
     expect(screen.getByTestId('chat-input-panel')).toHaveClass('glass-panel--composer')
+    expect(screen.getByTestId('chat-input-panel')).not.toHaveClass('workbench-composer')
     expect(screen.getByTestId('chat-input-panel')).toHaveClass('rounded-[var(--radius-xl)]')
     expect(screen.getByTestId('chat-input-panel')).not.toHaveClass('rounded-b-none')
     expect(screen.getByTestId('chat-input-toolbar-leading')).toHaveClass('shrink-0', 'gap-1')

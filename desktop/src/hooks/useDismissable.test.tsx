@@ -34,6 +34,15 @@ function Harness({ open = true, onDismiss, excludeTrigger = false, ...options }:
 }
 
 describe('useDismissable', () => {
+  it('does not intercept Escape during capture while a select option has focus', () => {
+    const dismiss = vi.fn()
+    render(<><Harness onDismiss={dismiss} stopEscapePropagation /><select><option>Weekly</option></select></>)
+    expect(fireEvent.keyDown(screen.getByRole('option'), { key: 'Escape' })).toBe(true)
+    expect(dismiss).not.toHaveBeenCalled()
+    fireEvent.keyDown(screen.getByRole('combobox'), { key: 'Escape' })
+    expect(dismiss).toHaveBeenCalledWith('escape')
+  })
+
   it('dismisses on a pointer press outside', () => {
     const onDismiss = vi.fn()
     render(<Harness onDismiss={onDismiss} />)

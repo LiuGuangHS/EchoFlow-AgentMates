@@ -1,5 +1,5 @@
 import { SessionScheduleMark } from '@/components/tasks/SessionScheduleMark'
-import { useCallback, useEffect, useId, useState, type FormEvent, type ReactNode } from 'react'
+import { useCallback, useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { connectionSignal, subscribeConnection } from '@/api/connectionLifetime'
 import { isSessionDeleteAbort } from '@/stores/tabClose'
 import { ChevronRight, PencilLine, Pin, PinOff, Trash2 } from 'lucide-react'
@@ -60,6 +60,7 @@ export function MobileSessionList({
 }: Props) {
   const t = useTranslation()
   const [actionSession, setActionSession] = useState<SessionListItem | null>(null)
+  const ignorePressRelease = useRef(false)
   const pinned = !!actionSession && pins.ids.includes(actionSession.id)
   const PinIcon = pinned ? PinOff : Pin
   const [renaming, setRenaming] = useState<SessionListItem | null>(null)
@@ -69,6 +70,10 @@ export function MobileSessionList({
   const deleteSession = useSessionStore((state) => state.deleteSession)
   const addToast = useUIStore((state) => state.addToast)
 
+  const openActions = (session: SessionListItem) => {
+    ignorePressRelease.current = true
+    setActionSession(session)
+  }
   const closeActions = useCallback(() => setActionSession(null), [])
   const rowHintId = useId()
 
@@ -115,7 +120,15 @@ export function MobileSessionList({
   }
 
   return (
-    <>
+    <div
+      onPointerDownCapture={() => { ignorePressRelease.current = false }}
+      onClickCapture={event => {
+        if (!ignorePressRelease.current || !event.detail) return
+        ignorePressRelease.current = false
+        event.preventDefault()
+        event.stopPropagation()
+      }}
+    >
       <div data-testid="mobile-session-list" className="flex flex-col pb-3">
         <p id={rowHintId} className="sr-only">{t('mobile.session.actionsHint')}</p>
         {groups.map((group) => (
@@ -142,10 +155,11 @@ export function MobileSessionList({
                     running={runningIds.has(session.id)}
                     waiting={attentionIds.has(session.id)}
                     selected={session.id === selectedSessionId}
+                    actionsOpen={session.id === actionSession?.id}
                     workspaceLabel={workspaceLabelFor(session)}
                     hintId={rowHintId}
                     onOpen={onOpen}
-                    onLongPress={setActionSession}
+                    onLongPress={openActions}
                   />
                 </li>
               ))}
@@ -196,7 +210,7 @@ export function MobileSessionList({
         closeLabel={t('common.close')}
         testId="mobile-session-rename"
       >
-        <form className="flex flex-col gap-3 p-4" onSubmit={submitRename}>
+        <form className="flex flex-col gap-3 px-4 py-3" onSubmit={submitRename}>
           <Input
             label={t('mobile.session.renameLabel')}
             size="xl"
@@ -205,10 +219,10 @@ export function MobileSessionList({
             onChange={(event) => setRenameValue(event.target.value)}
           />
           <div className="grid grid-cols-2 gap-2">
-            <Button type="button" variant="secondary" size="lg" block onClick={() => setRenaming(null)}>
+            <Button type="button" variant="secondary" size="lg" className="min-h-11" block onClick={() => setRenaming(null)}>
               {t('common.cancel')}
             </Button>
-            <Button type="submit" variant="primary" size="lg" block disabled={!renameValue.trim()}>
+            <Button type="submit" variant="primary" size="lg" className="min-h-11" block disabled={!renameValue.trim()}>
               {t('common.save')}
             </Button>
           </div>
@@ -225,7 +239,7 @@ export function MobileSessionList({
         cancelLabel={t('common.cancel')}
         confirmVariant="danger"
       />
-    </>
+    </div>
   )
 }
 
@@ -234,6 +248,7 @@ function MobileSessionRow({
   running,
   waiting,
   selected,
+  actionsOpen,
   workspaceLabel,
   hintId,
   onOpen,
@@ -243,13 +258,14 @@ function MobileSessionRow({
   running: boolean
   waiting: boolean
   selected: boolean
+  actionsOpen: boolean
   workspaceLabel: string
   hintId: string
   onOpen: (session: SessionListItem) => void
   onLongPress: (session: SessionListItem) => void
 }) {
   const t = useTranslation()
-  const longPress = useLongPress({ onLongPress: () => onLongPress(session) })
+  const { onClickCapture, ...longPress } = useLongPress({ onLongPress: () => onLongPress(session) })
   const relativeTime = formatRelativeTime(session.modifiedAt, t)
   const title = session.title || t('session.untitled')
 
@@ -259,9 +275,10 @@ function MobileSessionRow({
       data-mobile-session-id={session.id}
       aria-current={selected ? 'true' : undefined}
       aria-describedby={hintId}
+      onClickCapture={actionsOpen ? onClickCapture : undefined}
       onClick={() => onOpen(session)}
       {...longPress}
-      className={`flex min-h-[56px] w-full select-none items-center gap-3 px-1 py-2 text-left [-webkit-touch-callout:none] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)] ${
+      className={`flex min-h-12 w-full select-none items-center gap-2.5 px-1 py-1.5 text-left [-webkit-touch-callout:none] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)] ${
         selected ? 'rounded-[var(--radius-md)] bg-[var(--color-surface-selected)]' : 'active:bg-[var(--color-surface-hover)]'
       }`}
     >

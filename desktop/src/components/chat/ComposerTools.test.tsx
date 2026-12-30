@@ -24,6 +24,7 @@ function Toolbar() {
 it('keeps focus inside the tools available and lets keyboard focus leave without bouncing back', () => {
   render(<Toolbar />)
   const trigger = screen.getByRole('button', { name: 'Open composer tools' })
+  expect(trigger).toHaveClass('border', 'h-7')
   fireEvent.click(trigger)
   expect(screen.getByRole('combobox')).toHaveFocus()
   act(() => trigger.focus())

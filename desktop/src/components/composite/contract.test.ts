@@ -1,7 +1,8 @@
 import { readdirSync, readFileSync, statSync } from 'node:fs'
-import { basename, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 
 import { describe, expect, it } from 'vitest'
+import { runtimeImports } from '@/test/runtimeImports'
 
 /**
  * `composite/` holds components that legitimately reach into stores or the API
@@ -21,8 +22,9 @@ function collect(dir: string, out: string[] = []): string[] {
   for (const entry of readdirSync(dir)) {
     if (entry === 'node_modules' || entry === 'dist' || entry.startsWith('.')) continue
     const path = join(dir, entry)
+    if (path === COMPOSITE_DIR || path === join(SRC_DIR, 'dev') || path === join(SRC_DIR, 'test') || entry === '__tests__') continue
     if (statSync(path).isDirectory()) collect(path, out)
-    else if (/\.tsx?$/.test(entry)) out.push(path)
+    else if (/\.tsx?$/.test(entry) && !/\.(?:test|spec|d)\.tsx?$/.test(entry)) out.push(path)
   }
   return out
 }
@@ -36,9 +38,13 @@ const allSources = collect(SRC_DIR).map((path) => ({ path, code: readFileSync(pa
 describe('components/composite contract', () => {
   it.each(components)('%s has at least two callers', (name) => {
     const importers = allSources.filter(({ path, code }) => {
-      if (path.includes('/components/composite/')) return false
-      if (/\.test\.tsx?$/.test(path)) return false
-      return new RegExp(`from\\s+['"][^'"]*${name}['"]`).test(code)
+      if (!code.includes(name)) return false
+      return runtimeImports(path, code).some(specifier => {
+        const target = specifier.startsWith('@/')
+          ? join(SRC_DIR, specifier.slice(2))
+          : join(dirname(path), specifier)
+        return target.replace(/\.tsx?$/, '') === join(COMPOSITE_DIR, name)
+      })
     })
 
     expect(

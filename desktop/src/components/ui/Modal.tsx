@@ -1,12 +1,15 @@
-import { useEffect, useRef, type ReactNode } from 'react'
+import { createContext, useContext, useEffect, useRef, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { X } from 'lucide-react'
 import { isImeComposing } from '@/lib/ime'
+import { IconButton } from './IconButton'
+
+export const ModalCloseLabelContext = createContext<string | null>(null)
 
 // Dialogs and sheets are portaled to the body. A parent can receive the same
 // document event first, even when the child ignores dismissal while busy.
-function topDialog() {
-  const dialogs = document.querySelectorAll<HTMLElement>('[aria-modal="true"]:not([hidden])')
+export function topDialog() {
+  const dialogs = document.querySelectorAll<HTMLElement>('[aria-modal="true"]:not([hidden]), [data-mobile-sheet]:not([hidden])')
   return dialogs[dialogs.length - 1]
 }
 
@@ -23,29 +26,7 @@ function focusDialog(dialog: HTMLElement) {
   target.focus({ preventScroll: true })
 }
 
-type ModalProps = {
-  open: boolean
-  onClose: () => void
-  title?: string
-  children: ReactNode
-  width?: number
-  footer?: ReactNode
-  variant?: 'dialog' | 'media' | 'lightbox'
-  className?: string
-  typography?: 'editorial' | 'interface'
-}
-
-export function Modal({
-  open,
-  onClose,
-  title,
-  children,
-  width = 560,
-  footer,
-  variant = 'dialog',
-  className = '',
-  typography = 'editorial',
-}: ModalProps) {
+export function useModalFocus(open: boolean, onClose: () => void) {
   const dialogRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
@@ -54,7 +35,7 @@ export function Modal({
     const previousFocus = document.activeElement instanceof HTMLElement
       ? document.activeElement
       : null
-    focusDialog(dialog)
+    if (dialog === topDialog()) focusDialog(dialog)
 
     return () => {
       if (document.activeElement !== document.body && !dialog.contains(document.activeElement)) return
@@ -112,6 +93,35 @@ export function Modal({
     return () => document.removeEventListener('keydown', handleKeyDown)
   }, [open, onClose])
 
+  return dialogRef
+}
+
+type ModalProps = {
+  open: boolean
+  onClose: () => void
+  title?: string
+  children: ReactNode
+  width?: number
+  footer?: ReactNode
+  variant?: 'dialog' | 'media' | 'lightbox'
+  className?: string
+  typography?: 'editorial' | 'interface'
+}
+
+export function Modal({
+  open,
+  onClose,
+  title,
+  children,
+  width = 560,
+  footer,
+  variant = 'dialog',
+  className = '',
+  typography = 'editorial',
+}: ModalProps) {
+  const dialogRef = useModalFocus(open, onClose)
+  const closeLabel = useContext(ModalCloseLabelContext)
+
   if (!open) return null
 
   return createPortal(
@@ -137,6 +147,7 @@ export function Modal({
           ? { maxHeight: 'calc(100dvh - 24px)', maxWidth: 'calc(100vw - 24px)' }
           : { width, maxWidth: 'calc(100vw - 48px)' }}
         role="dialog"
+        data-modal-surface={variant}
         aria-modal="true"
         aria-label={title}
         tabIndex={-1}
@@ -151,14 +162,15 @@ export function Modal({
             >
               {title}
             </h2>
-            <button
-              type="button"
+            <IconButton
+              icon={<X size={16} strokeWidth={1.75} aria-hidden="true" />}
+              label={closeLabel ?? 'Close dialog'}
+              size="md"
+              tone="muted"
+              showTooltip={false}
+              className="-mr-1"
               onClick={onClose}
-              aria-label="Close dialog"
-              className="-mr-1 flex h-8 w-8 shrink-0 items-center justify-center rounded-[var(--radius-md)] text-[var(--color-text-tertiary)] transition-colors hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)]"
-            >
-              <X size={16} strokeWidth={1.75} aria-hidden="true" />
-            </button>
+            />
           </div>
         )}
 

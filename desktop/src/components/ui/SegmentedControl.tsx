@@ -37,8 +37,8 @@ export type SegmentedControlProps<T extends string> = {
 }
 
 const SIZE_CLASSES = {
-  sm: 'h-7 text-xs',
-  md: 'h-8 text-sm',
+  sm: 'min-h-7 text-xs',
+  md: 'min-h-8 text-sm',
 } as const
 
 const SEGMENT_PADDING = {
@@ -119,12 +119,13 @@ export function SegmentedControl<T extends string>({
       aria-label={label}
       onKeyDown={handleKeyDown}
       className={cx(
+        'workbench-segments min-w-0 max-w-full',
         isChip ? 'flex flex-wrap items-center gap-1.5' : 'inline-flex items-center',
         appearance === 'underline'
           ? 'gap-1 border-b border-[var(--color-border)]'
-          : !isChip && 'gap-0.5 rounded-[var(--radius-md)] bg-[var(--color-surface-container)] p-0.5',
+          : !isChip && 'segment-track gap-0.5 rounded-[var(--radius-md)] bg-[var(--color-surface-selected)] p-0.5 shadow-[var(--shadow-control-inset)]',
         layout === 'fill' && 'flex w-full',
-        wrap && 'max-w-full flex-wrap',
+        wrap && 'flex-wrap',
         !isChip && !wrap && SIZE_CLASSES[size],
         className,
       )}
@@ -144,13 +145,12 @@ export function SegmentedControl<T extends string>({
             title={item.title}
             onClick={() => onChange(item.value)}
             className={cx(
-              'inline-flex items-center justify-center font-medium whitespace-nowrap',
-              'transition-colors duration-150 cursor-pointer',
+              'inline-flex min-w-0 max-w-full items-center justify-center font-medium [overflow-wrap:anywhere] [&>svg]:shrink-0',
+              'transition-[background-color,color,box-shadow] duration-150 motion-reduce:transition-none cursor-pointer',
               'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]',
               'disabled:cursor-not-allowed disabled:opacity-50',
               isChip ? CHIP_SIZE_CLASSES[size] : SEGMENT_PADDING[size],
-              !isChip && !wrap && 'h-full',
-              wrap && (size === 'sm' ? 'h-6 text-xs' : 'h-7 text-sm'),
+              !isChip && (size === 'sm' ? 'min-h-6 text-xs' : 'min-h-7 text-sm'),
               layout === 'fill' && 'flex-1',
               isChip
                 ? cx(
@@ -163,7 +163,7 @@ export function SegmentedControl<T extends string>({
                 )
                 : appearance === 'underline'
                 ? cx(
-                  'rounded-none border-b-2 -mb-px',
+                  'self-stretch rounded-none border-b-2 -mb-px',
                   selected
                     ? 'border-[var(--color-brand)] text-[var(--color-brand)]'
                     : 'border-transparent text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)]',
@@ -175,7 +175,7 @@ export function SegmentedControl<T extends string>({
                   // "the one brand-colored thing on screen".
                   selected
                     ? 'bg-[var(--color-surface)] text-[var(--color-text-primary)] shadow-[var(--shadow-segment)]'
-                    : 'text-[var(--color-text-secondary)] hover:text-[var(--color-text-primary)]',
+                    : 'text-[var(--color-text-secondary)] hover:bg-[var(--color-surface-container-low)] hover:text-[var(--color-text-primary)]',
                 ),
             )}
           >

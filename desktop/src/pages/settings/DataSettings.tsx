@@ -1,53 +1,30 @@
-import { useEffect, useRef, useState } from 'react'
+import { Fragment, useEffect, useRef, useState } from 'react'
 
-import { Button } from '@/components/ui/Button'
-import { Card } from '@/components/ui/Card'
-import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
-import { Input } from '@/components/ui/Input'
 import { TextArea } from '@/components/ui/TextArea'
 import { Switch } from '@/components/ui/Switch'
-import { SettingsGroup, SettingsPageHeader, SettingsRow, SettingsSection } from '@/components/settings/SettingsSection'
+import { SettingsBlock, SettingsGroup, SettingsPageHeader, SettingsRow, SettingsSection } from '@/components/settings/SettingsSection'
 import { useTranslation } from '@/i18n'
-import { settingsApi } from '@/api/settings'
 import { isDesktopRuntime } from '@/lib/desktopRuntime'
 import { isTouchH5Document } from '@/lib/touchH5'
-import { useSessionStore } from '@/stores/sessionStore'
-import { useSettingsStore, DEFAULT_CLEANUP_PERIOD_DAYS, MAX_CLEANUP_PERIOD_DAYS } from '@/stores/settingsStore'
+import { useSettingsStore } from '@/stores/settingsStore'
 import { normalizeLocalRedactionSettings } from '../../../../src/shared/localRedactionSettings'
-import { useUIStore } from '@/stores/uiStore'
 import { DataMigrationSettings } from './DataMigrationSettings'
+import { useSettingsConnection } from './RuntimeBehaviorSettings'
+import { SessionRetentionSettings } from './SessionRetentionSettings'
 
 export function DataSettings() {
   const t = useTranslation()
-  const addToast = useUIStore((s) => s.addToast)
-  const { localRedaction, setLocalRedaction } = useSettingsStore()
-  const [localRedactionSaveError, setLocalRedactionSaveError] = useState<string | null>(null)
+  const { connection, owner } = useSettingsConnection()
   const {
-    cleanupPeriodDays,
-    setCleanupPeriodDays,
     appMode,
     appModeRequiresRestart,
     fetchAppMode,
   } = useSettingsStore()
   const pageRef = useRef<HTMLDivElement>(null)
-  const [retentionInput, setRetentionInput] = useState(String(cleanupPeriodDays ?? DEFAULT_CLEANUP_PERIOD_DAYS))
-  const [retentionConfirmOpen, setRetentionConfirmOpen] = useState(false)
-  const [retentionActionRunning, setRetentionActionRunning] = useState(false)
-  const [retentionSaveError, setRetentionSaveError] = useState<string | null>(null)
-  const [retentionPreviewFiles, setRetentionPreviewFiles] = useState<number | null>(null)
-  const [retentionPreviewLoading, setRetentionPreviewLoading] = useState(false)
-  const [retentionPendingDays, setRetentionPendingDays] = useState<number | null>(null)
-
-  /** Guards against a slow dry-run response overwriting a newer one. */
-  const retentionPreviewRequestId = useRef(0)
 
   const activeConfigDir = appMode.activeConfigDir ?? (appMode.mode === 'portable' ? appMode.portableDir : null)
   const isEnvironmentConfigDir = appMode.configDirSource === 'environment'
   const isDesktop = isDesktopRuntime()
-
-  useEffect(() => {
-    setRetentionInput(String(cleanupPeriodDays ?? DEFAULT_CLEANUP_PERIOD_DAYS))
-  }, [cleanupPeriodDays])
 
   useEffect(() => {
     if (!isDesktop) return
@@ -58,108 +35,6 @@ export function DataSettings() {
     // An in-pane shortcut unmounts its focused trigger; rail navigation keeps focus.
     if (document.activeElement === document.body) pageRef.current?.focus({ preventScroll: true })
   }, [])
-
-  const handleLocalRedactionChange = async (settings: Parameters<typeof setLocalRedaction>[0]) => {
-    setLocalRedactionSaveError(null)
-    try {
-      await setLocalRedaction(normalizeLocalRedactionSettings(settings))
-    } catch (error) {
-      setLocalRedactionSaveError(error instanceof Error ? error.message : String(error))
-    }
-  }
-
-  const effectiveRetentionDays = cleanupPeriodDays ?? DEFAULT_CLEANUP_PERIOD_DAYS
-  const parsedRetentionDays = (() => {
-    const trimmed = retentionInput.trim()
-    if (!/^\d+$/.test(trimmed)) return null
-    const days = Number(trimmed)
-    if (!Number.isInteger(days) || days < 0 || days > MAX_CLEANUP_PERIOD_DAYS) return null
-    return days
-  })()
-  const retentionInputError =
-    retentionInput.trim().length === 0
-      ? t('settings.general.sessionRetentionRequired')
-      : parsedRetentionDays === null
-        ? t('settings.general.sessionRetentionRange', { max: String(MAX_CLEANUP_PERIOD_DAYS) })
-        : null
-  const retentionDirty =
-    parsedRetentionDays !== null && parsedRetentionDays !== effectiveRetentionDays
-
-  /**
-   * Changing the retention period deletes transcripts immediately, so the save
-   * button never saves directly. It first asks the server for a dry-run count
-   * and only then opens the dialog with the blast radius already on screen —
-   * the dialog can therefore never be confirmed before the count is known.
-   */
-  const openRetentionConfirm = async () => {
-    if (parsedRetentionDays === null) {
-      setRetentionSaveError(
-        retentionInputError ??
-          t('settings.general.sessionRetentionRange', {
-            max: String(MAX_CLEANUP_PERIOD_DAYS),
-          }),
-      )
-      return
-    }
-    const days = parsedRetentionDays
-    const requestId = ++retentionPreviewRequestId.current
-    setRetentionSaveError(null)
-    setRetentionPreviewFiles(null)
-    setRetentionPreviewLoading(true)
-    try {
-      const preview = await settingsApi.cleanupSessions(days, true)
-      if (requestId !== retentionPreviewRequestId.current) return
-      setRetentionPreviewFiles(preview.files)
-      setRetentionPendingDays(days)
-      setRetentionConfirmOpen(true)
-    } catch (error) {
-      if (requestId !== retentionPreviewRequestId.current) return
-      setRetentionSaveError(error instanceof Error ? error.message : String(error))
-    } finally {
-      if (requestId === retentionPreviewRequestId.current) {
-        setRetentionPreviewLoading(false)
-      }
-    }
-  }
-
-  const closeRetentionConfirm = () => {
-    if (retentionActionRunning) return
-    setRetentionConfirmOpen(false)
-    setRetentionPendingDays(null)
-    setRetentionSaveError(null)
-  }
-
-  const confirmRetentionChange = async () => {
-    if (retentionPendingDays === null) return
-    setRetentionActionRunning(true)
-    setRetentionSaveError(null)
-    try {
-      await setCleanupPeriodDays(retentionPendingDays)
-      const result = await settingsApi.cleanupSessions(retentionPendingDays)
-      setRetentionConfirmOpen(false)
-      setRetentionPendingDays(null)
-      addToast({
-        type: 'success',
-        message:
-          result.errors > 0
-            ? t('settings.general.sessionRetentionSavedPartial', {
-                count: String(result.files),
-                errors: String(result.errors),
-              })
-            : t('settings.general.sessionRetentionSaved', {
-                count: String(result.files),
-              }),
-      })
-      void useSessionStore.getState().fetchSessions()
-    } catch (error) {
-      // Keep the dialog open: the error is rendered inside it and the target
-      // value stays pinned, so confirming again retries the same change even if
-      // the failed save already rolled the store back.
-      setRetentionSaveError(error instanceof Error ? error.message : String(error))
-    } finally {
-      setRetentionActionRunning(false)
-    }
-  }
 
   return (
     <div ref={pageRef} role="region" aria-labelledby="data-settings-title" tabIndex={-1} className="w-full min-w-0">
@@ -184,118 +59,90 @@ export function DataSettings() {
         </SettingsSection>
       )}
 
-      {/*
-        Retention changes delete transcripts irreversibly and the server only
-        accepts them with the desktop process token, so a paired phone browser
-        would only ever see a 403 here.
-      */}
-      {!isTouchH5Document() && (
-      <div className="mt-8 border-t border-[var(--color-border)] pt-8">
-        <h2 className="text-[18px] font-semibold leading-tight text-[var(--color-text-primary)] mb-1" style={{ fontFamily: 'var(--font-headline)' }}>{t('settings.general.sessionRetentionTitle')}</h2>
-        <p className="text-sm text-[var(--color-text-tertiary)] mb-3">{t('settings.general.sessionRetentionDescription')}</p>
-
-        <Card radius="xl" surface="low" padding="none" className="px-4 py-4">
-          <div className="mb-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
-            <label htmlFor="session-retention-days" className="text-sm font-medium text-[var(--color-text-primary)]">
-              {t('settings.general.sessionRetentionLabel')}
-            </label>
-            <span className="rounded-[var(--radius-md)] bg-[var(--color-surface)] px-2 py-1 text-xs font-medium text-[var(--color-text-secondary)]">
-              {effectiveRetentionDays === 0
-                ? t('settings.general.sessionRetentionCurrentOff')
-                : t('settings.general.sessionRetentionCurrent', { days: String(effectiveRetentionDays) })}
-            </span>
-          </div>
-          <Input
-            id="session-retention-days"
-            hint={t('settings.general.sessionRetentionHint')}
-            error={retentionInputError ?? undefined}
-            type="number"
-            min={0}
-            max={MAX_CLEANUP_PERIOD_DAYS}
-            step={1}
-            inputMode="numeric"
-            value={retentionInput}
-            onChange={(event) => {
-              const nextValue = event.currentTarget.value
-              if (!/^\d*$/.test(nextValue)) return
-              setRetentionInput(nextValue)
-              setRetentionSaveError(null)
-            }}
-            className="min-w-0 tabular-nums"
-            unit={t('settings.general.sessionRetentionUnit')}
-            actions={(
-              <Button
-                size="lg"
-                variant="secondary"
-                className="min-w-[72px] whitespace-nowrap"
-                disabled={
-                  !retentionDirty ||
-                  !!retentionInputError ||
-                  retentionActionRunning ||
-                  retentionPreviewLoading
-                }
-                loading={retentionPreviewLoading || retentionActionRunning}
-                onClick={() => void openRetentionConfirm()}
-              >
-                {t('settings.general.sessionRetentionSave')}
-              </Button>
-            )}
-          />
-          {retentionSaveError && (
-            <p className="mt-2 text-[11px] leading-4 text-[var(--color-error)]">{retentionSaveError}</p>
-          )}
-        </Card>
-      </div>
-      )}
-
-      <div className="mt-8 border-t border-[var(--color-border)] pt-8">
-        <h2 className="text-[18px] font-semibold leading-tight text-[var(--color-text-primary)] mb-1" style={{ fontFamily: 'var(--font-headline)' }}>{t('settings.general.localRedactionTitle')}</h2>
-        <p className="text-sm text-[var(--color-text-tertiary)] mb-3">{t('settings.general.localRedactionDescription')}</p>
-        <Card radius="xl" surface="low" padding="none" className="px-4 py-4">
-          <Switch label={t('settings.general.localRedactionEnabled')} description={t('settings.general.localRedactionEnabledHint')} checked={localRedaction.enabled} onChange={(enabled) => void handleLocalRedactionChange({ ...localRedaction, enabled })} />
-          {localRedaction.enabled && (
-            <div className="mt-4 space-y-4">
-              <Switch label={t('settings.general.localRedactionPersonalInfo')} checked={localRedaction.personalInfo} onChange={(personalInfo) => void handleLocalRedactionChange({ ...localRedaction, personalInfo })} />
-              <TextArea label={t('settings.general.localRedactionCustomWords')} rows={3} value={localRedaction.customWords.join('\n')} onChange={(event) => void handleLocalRedactionChange({ ...localRedaction, customWords: event.target.value.split(/\r?\n/) })} hint={t('settings.general.localRedactionCustomWordsHint')} />
-            </div>
-          )}
-          {localRedactionSaveError && (
-            <p role="alert" className="mt-3 text-xs text-[var(--color-error)]">{localRedactionSaveError}</p>
-          )}
-        </Card>
-      </div>
-
-      <ConfirmDialog
-        open={retentionConfirmOpen}
-        onClose={closeRetentionConfirm}
-        onConfirm={() => void confirmRetentionChange()}
-        title={t('settings.general.sessionRetentionConfirmTitle')}
-        body={(
-          <div className="space-y-2 text-sm leading-6">
-            <p>
-              {retentionPendingDays === 0
-                ? t('settings.general.sessionRetentionConfirmDisable')
-                : t('settings.general.sessionRetentionConfirmDelete', {
-                    days: String(retentionPendingDays ?? effectiveRetentionDays),
-                  })}
-            </p>
-            <p className="text-[var(--color-text-tertiary)]">
-              {retentionPreviewFiles === null
-                ? t('settings.general.sessionRetentionPreviewUnavailable')
-                : t('settings.general.sessionRetentionPreview', {
-                    count: String(retentionPreviewFiles),
-                  })}
-            </p>
-            {retentionSaveError && (
-              <p className="text-[var(--color-error)]">{retentionSaveError}</p>
-            )}
-          </div>
-        )}
-        confirmLabel={t('settings.general.sessionRetentionConfirmAction')}
-        cancelLabel={t('common.cancel')}
-        confirmVariant="danger"
-        loading={retentionActionRunning}
-      />
+      <Fragment key={connection}>
+        {!isTouchH5Document() && <SessionRetentionSettings owner={owner} />}
+        <LocalRedactionSettings owner={owner} />
+      </Fragment>
     </div>
+  )
+}
+
+function LocalRedactionSettings({ owner }: { owner: AbortSignal }) {
+  const translate = useTranslation()
+  const localRedaction = useSettingsStore(state => state.localRedaction)
+  const setLocalRedaction = useSettingsStore(state => state.setLocalRedaction)
+  const [wordDraft, setWordDraft] = useState<string>()
+  const [wordError, setWordError] = useState<string>()
+  const [saveError, setSaveError] = useState<string>()
+  const revision = useRef(0)
+
+  async function save(settings: typeof localRedaction, words?: string) {
+    if (owner.aborted) return
+    const version = ++revision.current
+    setSaveError(undefined)
+    if (words !== undefined) setWordError(undefined)
+    try {
+      await setLocalRedaction(normalizeLocalRedactionSettings(settings))
+    } catch (error) {
+      if (owner.aborted || version !== revision.current) return
+      const message = error instanceof Error ? error.message : String(error)
+      if (words === undefined) {
+        setSaveError(message)
+      } else {
+        setWordDraft(words)
+        setWordError(message)
+      }
+    }
+  }
+
+  return (
+    <SettingsSection
+      title={translate('settings.general.localRedactionTitle')}
+      description={translate('settings.general.localRedactionDescription')}
+    >
+      <SettingsGroup>
+        <SettingsBlock>
+          <Switch
+            label={translate('settings.general.localRedactionEnabled')}
+            description={translate('settings.general.localRedactionEnabledHint')}
+            checked={localRedaction.enabled}
+            onChange={enabled => void save({ ...localRedaction, enabled })}
+          />
+        </SettingsBlock>
+        {localRedaction.enabled && (
+          <>
+            <SettingsBlock>
+              <Switch
+                label={translate('settings.general.localRedactionPersonalInfo')}
+                checked={localRedaction.personalInfo}
+                onChange={personalInfo => void save({ ...localRedaction, personalInfo })}
+              />
+            </SettingsBlock>
+            <SettingsBlock>
+              <TextArea
+                label={translate('settings.general.localRedactionCustomWords')}
+                rows={3}
+                value={wordDraft ?? localRedaction.customWords.join('\n')}
+                onChange={event => {
+                  const words = event.currentTarget.value
+                  setWordDraft(words)
+                  void save({ ...localRedaction, customWords: words.split(/\r?\n/) }, words)
+                }}
+                onBlur={() => {
+                  if (!wordError) setWordDraft(undefined)
+                }}
+                hint={translate('settings.general.localRedactionCustomWordsHint')}
+                error={wordError}
+              />
+            </SettingsBlock>
+          </>
+        )}
+        {saveError && (
+          <SettingsBlock>
+            <p role="alert" className="text-xs text-[var(--color-error)]">{saveError}</p>
+          </SettingsBlock>
+        )}
+      </SettingsGroup>
+    </SettingsSection>
   )
 }

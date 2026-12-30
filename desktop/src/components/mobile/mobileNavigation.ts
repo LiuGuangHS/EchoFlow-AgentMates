@@ -1,4 +1,4 @@
-import { useEffect, useReducer, useRef, useState } from 'react'
+import { createContext, useEffect, useReducer, useRef, useState } from 'react'
 import type { PhoneWorkspace } from '../../lib/phoneWorkspace'
 import { useTabStore, type Tab } from '../../stores/tabStore'
 import { useSessionStore } from '../../stores/sessionStore'
@@ -16,6 +16,9 @@ export type MobileRoute =
   | { kind: 'detail'; tabId: string; parentSessionId: string | null }
 
 const HOME: MobileRoute = { kind: 'home' }
+
+export type MobileSettingsDetail = { onBack: () => void }
+export const MobileSettingsDetailContext = createContext<((detail: MobileSettingsDetail | null) => void) | null>(null)
 
 export function resolveMobileRoute(tabs: readonly Tab[], activeTabId: string | null): MobileRoute {
   if (!activeTabId) return HOME
@@ -86,13 +89,13 @@ export function navigateMobileUp(): void {
   goMobileHome()
 }
 
-const WORKSPACE_DIALOG = 'body > div > div[role="dialog"][aria-modal="true"]'
+const MOBILE_DIALOG = 'body > div > div[role="dialog"][aria-modal="true"]'
 
-function dismissWorkspaceDialog() {
+function dismissMobileDialog() {
   // Body portals stack by their wrapper's z-index, then by insertion order.
   let top: HTMLElement | undefined
   let highest = -Infinity
-  for (const dialog of document.querySelectorAll<HTMLElement>(WORKSPACE_DIALOG)) {
+  for (const dialog of document.querySelectorAll<HTMLElement>(MOBILE_DIALOG)) {
     const z = Number(getComputedStyle(dialog.parentElement!).zIndex) || 0
     if (z >= highest) {
       top = dialog
@@ -112,25 +115,28 @@ function dismissWorkspaceDialog() {
   return true
 }
 
-/** Android's back button goes through the same history entry as a swipe. */
-export function usePhoneWorkspaceBack(
-  workspace: PhoneWorkspace | null, tab: Tab | undefined, drawerOpen: boolean, closeDrawer: () => void,
-) {
+export function useMobileDialog(enabled: boolean) {
   const [dialog, setDialog] = useState<Element | null>(null)
   useEffect(() => {
-    if (!workspace) return
+    if (!enabled) return
     // Modal and MobileBottomSheet portal directly into the body. Observe only
     // its immediate children, never the streaming content inside the app.
-    const sync = () => setDialog(document.querySelector(WORKSPACE_DIALOG))
+    const sync = () => setDialog(document.querySelector(MOBILE_DIALOG))
     const observer = new MutationObserver(sync)
     observer.observe(document.body, { childList: true })
     sync()
     return () => observer.disconnect()
-  }, [workspace])
+  }, [enabled])
+  return dialog
+}
 
+/** Android's back button goes through the same history entry as a swipe. */
+export function usePhoneWorkspaceBack(
+  workspace: PhoneWorkspace | null, tab: Tab | undefined, drawerOpen: boolean, closeDrawer: () => void,
+) {
+  const dialog = useMobileDialog(!!workspace)
   const depth = Number(drawerOpen) + Number(!!tab)
   useMobileHistoryGuard(depth, !!workspace, () => {
-    if (dismissWorkspaceDialog()) return
     if (drawerOpen) closeDrawer()
     else if (isMobileRoutableTab(tab)) navigateMobileUp()
     else goMobileHome()
@@ -170,22 +176,22 @@ export function useMobileHistoryGuard(
   const ignoreNextPopRef = useRef(false)
   const [popCount, recordPop] = useReducer((count: number) => count + 1, 0)
   const goUpRef = useRef(goUp)
-  goUpRef.current = goUp
+  goUpRef.current = () => {
+    if (!dismissMobileDialog()) goUp()
+  }
 
   useEffect(() => {
     if (!enabled || ignoreNextPopRef.current) return
     // The last portal may already be gone before its observer reports the
     // removal. Re-arming then would require another back to undo the push.
-    const needsGuard = depth > 0 || dialog?.isConnected
-    if (needsGuard && !guardedRef.current) {
+    const needsGuard = depth > 0 || !!dialog?.isConnected
+    const hasGuard = isGuardState(window.history.state)
+    guardedRef.current = needsGuard
+    if (needsGuard && !hasGuard) {
       window.history.pushState({ agentMatesMobileGuard: true } satisfies HistoryGuardState, '')
-      guardedRef.current = true
-    } else if (!needsGuard && guardedRef.current) {
-      guardedRef.current = false
-      if (isGuardState(window.history.state)) {
-        ignoreNextPopRef.current = true
-        window.history.back()
-      }
+    } else if (!needsGuard && hasGuard) {
+      ignoreNextPopRef.current = true
+      window.history.back()
     }
   }, [depth, enabled, popCount, dialog])
 

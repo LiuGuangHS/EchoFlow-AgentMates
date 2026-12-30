@@ -862,11 +862,6 @@ export function SessionActivityPanel({
   // against the nearest positioned ancestor, which in `ActiveSession` is the
   // session-area wrapper the chat column and this panel both sit in.
   //
-  // `glass-panel` carries the frosted fill, hairline and `--shadow-overlay` the
-  // design gives every floating surface; the hand-rolled shadow it replaces was
-  // three hardcoded slate rgba layers plus a white gloss, none of which follow
-  // `data-theme`.
-  //
   // The level is pinned to the `z-40` this replaced: the panel has to clear
   // `MessageList`'s z-20 scroll button and stay under its fixed z-50 pill.
   // `--z-scrim` is that level on the scale; the name is about where 40 sits,
@@ -886,6 +881,7 @@ export function SessionActivityPanel({
       role="dialog"
       aria-label={t('session.activity.title')}
       data-testid="session-activity-panel"
+      data-material="paper"
       data-placement={placement}
       className={className}
     >

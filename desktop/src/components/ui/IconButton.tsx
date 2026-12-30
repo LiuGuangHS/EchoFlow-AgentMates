@@ -250,7 +250,7 @@ const PRESSED_CLASSES: Record<IconButtonSurface, string> = {
 
 const BASE_CLASSES = [
   'inline-flex shrink-0 items-center justify-center',
-  'transition-colors duration-150 cursor-pointer',
+  'workbench-icon transition-[background-color,color,border-color,box-shadow] duration-150 cursor-pointer motion-reduce:transition-none',
   // Offset matches Button: the two sit side by side in every toolbar, and a
   // flush ring next to a floated one reads as two different focus systems.
   'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]',
@@ -325,6 +325,7 @@ export const IconButton = forwardRef<HTMLButtonElement, IconButtonProps>(functio
             : (SURFACE_HOVER_TEXT[surface] ?? HOVER_TEXT)[tone]
         ),
         filled && !pressed && !solid && !soft && FILLED_CLASSES[tone],
+        filled && !pressed && !solid && !soft && surface === 'default' && 'workbench-key',
         bordered && !filled && 'border border-[var(--color-border)]',
         shape === 'circle' && 'rounded-full',
         className,

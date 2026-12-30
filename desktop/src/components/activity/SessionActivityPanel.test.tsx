@@ -849,6 +849,7 @@ describe('SessionActivityPanel', () => {
     expect(panel).toHaveClass('w-[340px]')
     expect(panel).toHaveClass('rounded-[var(--radius-xl)]')
     expect(panel).toHaveClass('glass-panel')
+    expect(panel).toHaveAttribute('data-material', 'paper')
     // Height is capped against the containing block now that the panel is
     // absolute, rather than against the viewport as the in-flow rail was.
     expect(panel).toHaveClass('max-h-[min(620px,calc(100%-80px))]')

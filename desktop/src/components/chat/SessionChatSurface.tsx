@@ -29,7 +29,7 @@ export function SessionChatHeader({
       data-testid="session-header"
       className={[
         'session-heading w-full shrink-0',
-        mobileLayout ? 'px-3 py-2.5' : compact ? 'px-4 py-2.5' : 'px-6 py-3.5',
+        mobileLayout ? 'px-3 py-2.5' : compact ? 'px-4 py-2.5' : 'px-6 py-3',
       ].join(' ')}
     >
       <div className="mx-auto w-full min-w-0 max-w-[var(--chat-content-max-width)]">

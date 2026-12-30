@@ -5,6 +5,13 @@ import { describe, expect, it, vi } from 'vitest'
 import { Checkbox } from './Checkbox'
 
 describe('Checkbox', () => {
+  it('retains its guidance alongside external descriptions even without a visible label', () => {
+    render(<><span id="warning">Local only</span>
+      <Checkbox label="Sync" labelHidden description="Saved offline" aria-describedby="warning" />
+    </>)
+    expect(screen.getByRole('checkbox', { name: 'Sync' })).toHaveAccessibleDescription('Local only Saved offline')
+  })
+
   it('uses the field-specific name when several options share a short label', () => {
     render(<Checkbox label="1M" aria-label="Main model 1M" />)
     expect(screen.getByRole('checkbox', { name: 'Main model 1M' })).toBeVisible()

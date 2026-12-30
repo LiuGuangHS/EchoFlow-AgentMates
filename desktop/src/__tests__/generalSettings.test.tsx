@@ -3,7 +3,9 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import '@testing-library/jest-dom'
 
 import { DesktopSettings as Settings } from '../pages/Settings'
+import { useSessionStore } from '../stores/sessionStore'
 import { useSettingsStore } from '../stores/settingsStore'
+import { useThemeStore } from '../stores/themeStore'
 import { initializeTheme, teardownTheme, useUIStore } from '../stores/uiStore'
 import { useUpdateStore } from '../stores/updateStore'
 import type { ProviderModelsResult, SavedProvider } from '../types/provider'
@@ -206,6 +208,8 @@ describe('Settings > General tab', () => {
     delete (window as unknown as { __TAURI_INTERNALS__?: object }).__TAURI_INTERNALS__
     delete (window as unknown as { __TAURI__?: object }).__TAURI__
     installElectronDesktopHost()
+    const { fetchSessions } = useSessionStore.getState()
+    useSessionStore.setState({ fetchSessions: vi.fn(async () => {}) })
     MOCK_GET_SETTINGS.mockResolvedValue({})
     MOCK_UPDATE_SETTINGS.mockResolvedValue({})
     providerStoreState.providers = []
@@ -402,6 +406,7 @@ describe('Settings > General tab', () => {
       installUpdate: vi.fn().mockResolvedValue(undefined),
       dismissPrompt: vi.fn(),
     })
+    return () => useSessionStore.setState({ fetchSessions })
   })
 
   it('shows WebFetch preflight toggle enabled by default', () => {
@@ -529,6 +534,42 @@ describe('Settings > General tab', () => {
     expect(screen.getByRole('button', { name: 'Ink Blue' })).toHaveAttribute('aria-pressed', 'true')
     expect(screen.getByRole('button', { name: 'Pure White' })).toHaveAttribute('aria-pressed', 'false')
     expect(screen.getByRole('button', { name: 'Ink Night' })).toHaveAttribute('aria-pressed', 'false')
+  })
+
+  it('names each system palette group and marks the selected option without relying on color', () => {
+    useUIStore.setState({ followSystemTheme: true, lightTheme: 'paper', darkTheme: 'ink-blue', activeSettingsTab: 'general' })
+    render(<Settings />)
+
+    for (const [name, selected, count] of [['Use in light mode', 'Paper', 4], ['Use in dark mode', 'Ink Blue', 2]] as const) {
+      const group = within(screen.getByRole('group', { name }))
+      expect(group.getAllByRole('button')).toHaveLength(count)
+      const chosen = group.getByRole('button', { pressed: true })
+      expect(chosen).toHaveAccessibleName(selected)
+      expect(chosen.querySelector('svg[aria-hidden="true"]')).toBeInTheDocument()
+      for (const button of group.getAllByRole('button', { pressed: false })) {
+        expect(button.querySelector('svg')).toBeNull()
+      }
+    }
+  })
+
+  it('disables built-in palette selection until the pending theme save completes', () => {
+    useUIStore.setState({ activeSettingsTab: 'general', followSystemTheme: false, theme: 'white' })
+    const previous = useThemeStore.getState().saving
+    try {
+      useThemeStore.setState({ saving: true })
+      render(<Settings />)
+      const paper = screen.getByRole('button', { name: 'Paper' })
+      expect(paper).toBeDisabled()
+      fireEvent.click(paper)
+      expect(useSettingsStore.getState().setTheme).not.toHaveBeenCalled()
+      act(() => useThemeStore.setState({ saving: false }))
+      expect(paper).toBeEnabled()
+      fireEvent.click(paper)
+      expect(useSettingsStore.getState().setTheme).toHaveBeenCalledWith('paper')
+      expect(paper).toHaveAttribute('aria-pressed', 'true')
+    } finally {
+      act(() => useThemeStore.setState({ saving: previous }))
+    }
   })
 
   it('keeps the theme swatches at preview size on a wide settings frame', () => {
@@ -776,6 +817,7 @@ describe('Settings > General tab', () => {
       expect(useSettingsStore.getState().setCleanupPeriodDays).toHaveBeenCalledWith(90)
       expect(cleanupSessions).toHaveBeenLastCalledWith(90)
       expect(useSettingsStore.getState().cleanupPeriodDays).toBe(90)
+      expect(useSessionStore.getState().fetchSessions).toHaveBeenCalledOnce()
       expect(
         screen.queryByRole('dialog', { name: 'Change session history retention?' }),
       ).not.toBeInTheDocument()
@@ -1078,6 +1120,9 @@ describe('Settings > General tab', () => {
     expect(screen.getByText('Shortcuts are faster:')).toBeInTheDocument()
     expect(screen.getByText('macOS')).toBeInTheDocument()
     expect(screen.getByText('Windows / Linux')).toBeInTheDocument()
+    expect(screen.getByText('Windows / Linux').parentElement).toHaveClass('flex-wrap')
+    expect(screen.getAllByText('Ctrl', { selector: 'kbd' }).map(modifier => modifier.parentElement?.textContent))
+      .toEqual(['Ctrl+', 'Ctrl-', 'Ctrl0'])
     expect(screen.getByText('0 resets zoom to 100%.')).toBeInTheDocument()
 
     const slider = screen.getByLabelText('UI Zoom')
@@ -1094,6 +1139,7 @@ describe('Settings > General tab', () => {
     expect(useSettingsStore.getState().setUiZoom).not.toHaveBeenCalledWith(1.25)
     expect(useSettingsStore.getState().uiZoom).toBe(1)
     expect(slider).toHaveValue('1.25')
+    expect(slider).toHaveAttribute('aria-valuetext', '125%')
     expect(slider).toHaveClass('settings-zoom-range')
     expect(slider.closest('.settings-zoom-control')).toHaveClass('is-dragging')
     expect(slider.closest('.settings-zoom-control')).toHaveStyle({ '--settings-zoom-range-progress': '50%' })
@@ -1126,6 +1172,22 @@ describe('Settings > General tab', () => {
     expect(slider).toHaveValue('1.1')
     expect(screen.getAllByText('110%')).toHaveLength(2)
     expect(slider.closest('.settings-zoom-control')).toHaveStyle({ '--settings-zoom-range-progress': '40%' })
+  })
+
+  it('restores UI zoom on a cancelled drag and accepts the next keyboard adjustment immediately', () => {
+    useUIStore.setState({ activeSettingsTab: 'general' })
+    render(<Settings />)
+    const slider = screen.getByRole('slider', { name: 'UI Zoom' })
+    const save = useSettingsStore.getState().setUiZoom
+    fireEvent.pointerDown(slider, { pointerId: 4 })
+    fireEvent.change(slider, { target: { value: '1.33' } })
+    expect(slider).toHaveAttribute('aria-valuetext', '133%')
+    fireEvent.pointerCancel(slider, { pointerId: 4 })
+    expect(save).not.toHaveBeenCalled()
+    expect(slider).toHaveValue('1')
+    expect(slider).toHaveAttribute('aria-valuetext', '100%')
+    fireEvent.change(slider, { target: { value: '1.01' } })
+    expect(save).toHaveBeenCalledExactlyOnceWith(1.01)
   })
 
   it('opens the Token usage tab from Settings navigation above Diagnostics', () => {

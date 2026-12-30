@@ -1,7 +1,9 @@
-import { useState, useEffect, useCallback, useId, useRef, type ReactNode } from 'react'
+import { useState, useEffect, useLayoutEffect, useCallback, useId, useRef, type ReactNode } from 'react'
 import { Bot, ChevronRight, CircleAlert, CircleCheck, ExternalLink, QrCode, TriangleAlert } from 'lucide-react'
 import { useAdapterStore } from '../stores/adapterStore'
 import { adaptersApi } from '@/api/adapters'
+import { useSettingsConnection } from '@/pages/settings/RuntimeBehaviorSettings'
+import type { AdapterFileConfig } from '@/types/adapter'
 import { getDesktopHost } from '@/lib/desktopHost'
 import { useTranslation } from '../i18n'
 import { cx } from '@/lib/cx'
@@ -276,7 +278,89 @@ function useQrBinding(options: {
   return { ...state, begin, reset }
 }
 
+function adapterAccounts(config: AdapterFileConfig) {
+  return {
+    telegram: config.telegram?.botToken ?? '',
+    feishu: config.feishu?.appId ?? '',
+    wechat: config.wechat?.accountId ?? '',
+    whatsapp: config.whatsapp?.accountJid ?? '',
+    dingtalk: config.dingtalk?.clientId ?? '',
+    wecom: config.wecom?.botId ?? '',
+    qq: config.qq?.appId ?? '',
+    slack: config.slack?.botToken ?? '',
+  }
+}
+
+type AdapterEdit = {
+  platform?: ImTab
+  value: string | boolean | string[]
+}
+
+function useAdapterDraft(config: AdapterFileConfig, updateConfig: (patch: Partial<AdapterFileConfig>) => Promise<void>) {
+  const [edits, setEdits] = useState<Record<string, AdapterEdit>>({})
+  const submitted = useRef<{ edits: typeof edits; accounts: ReturnType<typeof adapterAccounts> }>()
+
+  useLayoutEffect(() => useAdapterStore.subscribe((next, previous) => {
+    if (next.config === previous.config) return
+    const before = adapterAccounts(previous.config)
+    const after = adapterAccounts(next.config)
+    const pending = submitted.current
+    setEdits(current => {
+      const remaining = { ...current }
+      for (const [key, edit] of Object.entries(current)) {
+        const platform = edit.platform
+        if (!platform || before[platform] === after[platform]) continue
+        if (pending && after[platform] && edit !== pending.edits[key] && pending.accounts[platform] === after[platform]) continue
+        delete remaining[key]
+      }
+      return remaining
+    })
+  }), [])
+
+  function field<Value extends AdapterEdit['value']>(key: string, saved: Value, platform?: ImTab) {
+    const value = (edits[key]?.value ?? saved) as Value
+    const change = (next: Value | ((previous: Value) => Value)) => {
+      const saving = !!submitted.current
+      setEdits(current => {
+        const previous = (current[key]?.value ?? saved) as Value
+        const changed = typeof next === 'function' ? next(previous) : next
+        const reverted = Array.isArray(changed) && Array.isArray(saved)
+          ? changed.length === saved.length && changed.every((entry, index) => entry === saved[index])
+          : changed === saved
+        const updated = { ...current }
+        if (reverted && !saving) delete updated[key]
+        else updated[key] = { platform, value: changed }
+        return updated
+      })
+    }
+    return [value, change] as const
+  }
+
+  async function save(patch: Partial<AdapterFileConfig>) {
+    const accounts = adapterAccounts(patch)
+    for (const platform of ['telegram', 'slack'] as const) {
+      const token = accounts[platform].trim()
+      if (token) accounts[platform] = token.length > 4 ? `****${token.slice(-4)}` : '****'
+    }
+    submitted.current = { edits, accounts }
+    try {
+      await updateConfig(patch)
+      if (useAdapterStore.getState().config === config) return
+      setEdits(current => Object.fromEntries(Object.entries(current).filter(([key, edit]) => edit !== edits[key])))
+    } finally {
+      submitted.current = undefined
+    }
+  }
+
+  return { field, save }
+}
+
 export function AdapterSettings() {
+  const { connection } = useSettingsConnection()
+  return <AdapterSettingsForm key={connection} />
+}
+
+function AdapterSettingsForm() {
   const t = useTranslation()
   const {
     config,
@@ -310,29 +394,31 @@ export function AdapterSettings() {
 
   // Active IM tab
   const [activeIm, setActiveIm] = useState<ImTab>('telegram')
+  const { field, save } = useAdapterDraft(config, updateConfig)
+  const saveErrorId = useId()
 
   // Server —— serverUrl 不再暴露在 UI 里（见下方 Server URL 注释），
   // 桌面端用 sidecar env var 注入动态端口。
-  const [defaultProjectDir, setDefaultProjectDir] = useState('')
+  const [defaultProjectDir, setDefaultProjectDir] = field('defaultProjectDir', config.defaultProjectDir ?? '')
   // Which directories the IM bots may reach at all. Empty = the built-in default
   // (home directory + default project), which is what restores /projects (#1191).
-  const [allowedProjectRoots, setAllowedProjectRoots] = useState<string[]>([])
+  const [allowedProjectRoots, setAllowedProjectRoots] = field('allowedProjectRoots', config.allowedProjectRoots ?? [])
 
   // Telegram
-  const [tgBotToken, setTgBotToken] = useState('')
-  const [tgAllowedUsers, setTgAllowedUsers] = useState('')
+  const [tgBotToken, setTgBotToken] = field('tgBotToken', config.telegram?.botToken ?? '', 'telegram')
+  const [tgAllowedUsers, setTgAllowedUsers] = field('tgAllowedUsers', config.telegram?.allowedUsers?.join(', ') ?? '', 'telegram')
 
   // Feishu
   const [isUnbindingFeishuApp, setIsUnbindingFeishuApp] = useState(false)
-  const [fsAppId, setFsAppId] = useState('')
-  const [fsAppSecret, setFsAppSecret] = useState('')
-  const [fsEncryptKey, setFsEncryptKey] = useState('')
-  const [fsVerificationToken, setFsVerificationToken] = useState('')
-  const [fsAllowedUsers, setFsAllowedUsers] = useState('')
-  const [fsStreamingCard, setFsStreamingCard] = useState(false)
+  const [fsAppId, setFsAppId] = field('fsAppId', config.feishu?.appId ?? '', 'feishu')
+  const [fsAppSecret, setFsAppSecret] = field('fsAppSecret', config.feishu?.appSecret ?? '', 'feishu')
+  const [fsEncryptKey, setFsEncryptKey] = field('fsEncryptKey', config.feishu?.encryptKey ?? '', 'feishu')
+  const [fsVerificationToken, setFsVerificationToken] = field('fsVerificationToken', config.feishu?.verificationToken ?? '', 'feishu')
+  const [fsAllowedUsers, setFsAllowedUsers] = field('fsAllowedUsers', config.feishu?.allowedUsers?.join(', ') ?? '', 'feishu')
+  const [fsStreamingCard, setFsStreamingCard] = field('fsStreamingCard', config.feishu?.streamingCard ?? false, 'feishu')
 
   // WeChat
-  const [wcAllowedUsers, setWcAllowedUsers] = useState('')
+  const [wcAllowedUsers, setWcAllowedUsers] = field('wcAllowedUsers', config.wechat?.allowedUsers?.join(', ') ?? '', 'wechat')
   const [wechatQrUrl, setWechatQrUrl] = useState<string | null>(null)
   const [wechatSessionKey, setWechatSessionKey] = useState<string | null>(null)
   const [wechatStatus, setWechatStatus] = useState('')
@@ -340,7 +426,7 @@ export function AdapterSettings() {
   const [isUnbindingWechatAccount, setIsUnbindingWechatAccount] = useState(false)
 
   // WhatsApp
-  const [waAllowedUsers, setWaAllowedUsers] = useState('')
+  const [waAllowedUsers, setWaAllowedUsers] = field('waAllowedUsers', config.whatsapp?.allowedUsers?.join(', ') ?? '', 'whatsapp')
   const [whatsappQrUrl, setWhatsappQrUrl] = useState<string | null>(null)
   const [whatsappSessionKey, setWhatsappSessionKey] = useState<string | null>(null)
   const [whatsappStatus, setWhatsappStatus] = useState('')
@@ -348,11 +434,11 @@ export function AdapterSettings() {
   const [isUnbindingWhatsAppAccount, setIsUnbindingWhatsAppAccount] = useState(false)
 
   // DingTalk
-  const [dtClientId, setDtClientId] = useState('')
-  const [dtClientSecret, setDtClientSecret] = useState('')
-  const [dtAllowedUsers, setDtAllowedUsers] = useState('')
-  const [dtEndpoint, setDtEndpoint] = useState('')
-  const [dtPermissionCardTemplateId, setDtPermissionCardTemplateId] = useState('')
+  const [dtClientId, setDtClientId] = field('dtClientId', config.dingtalk?.clientId ?? '', 'dingtalk')
+  const [dtClientSecret, setDtClientSecret] = field('dtClientSecret', config.dingtalk?.clientSecret ?? '', 'dingtalk')
+  const [dtAllowedUsers, setDtAllowedUsers] = field('dtAllowedUsers', config.dingtalk?.allowedUsers?.join(', ') ?? '', 'dingtalk')
+  const [dtEndpoint, setDtEndpoint] = field('dtEndpoint', config.dingtalk?.endpoint ?? '', 'dingtalk')
+  const [dtPermissionCardTemplateId, setDtPermissionCardTemplateId] = field('dtPermissionCardTemplateId', config.dingtalk?.permissionCardTemplateId ?? '', 'dingtalk')
   const [dtRegistration, setDtRegistration] = useState<{
     deviceCode: string
     verificationUriComplete: string
@@ -366,17 +452,17 @@ export function AdapterSettings() {
   const [isUnbindingDtBot, setIsUnbindingDtBot] = useState(false)
 
   // WeCom (企业微信)
-  const [wecomAllowedUsers, setWecomAllowedUsers] = useState('')
+  const [wecomAllowedUsers, setWecomAllowedUsers] = field('wecomAllowedUsers', config.wecom?.allowedUsers?.join(', ') ?? '', 'wecom')
   const [isUnbindingWecomBot, setIsUnbindingWecomBot] = useState(false)
 
   // QQ
-  const [qqAllowedUsers, setQqAllowedUsers] = useState('')
+  const [qqAllowedUsers, setQqAllowedUsers] = field('qqAllowedUsers', config.qq?.allowedUsers?.join(', ') ?? '', 'qq')
   const [isUnbindingQqBot, setIsUnbindingQqBot] = useState(false)
 
   // Slack
-  const [slackBotToken, setSlackBotToken] = useState('')
-  const [slackAppToken, setSlackAppToken] = useState('')
-  const [slackAllowedUsers, setSlackAllowedUsers] = useState('')
+  const [slackBotToken, setSlackBotToken] = field('slackBotToken', config.slack?.botToken ?? '', 'slack')
+  const [slackAppToken, setSlackAppToken] = field('slackAppToken', config.slack?.appToken ?? '', 'slack')
+  const [slackAllowedUsers, setSlackAllowedUsers] = field('slackAllowedUsers', config.slack?.allowedUsers?.join(', ') ?? '', 'slack')
   const [slackManifest, setSlackManifest] = useState<{ manifest: string; createAppUrl: string } | null>(null)
   const [slackManifestError, setSlackManifestError] = useState('')
   const [slackStatus, setSlackStatus] = useState('')
@@ -399,34 +485,8 @@ export function AdapterSettings() {
   const [isUnbinding, setIsUnbinding] = useState(false)
 
   useEffect(() => {
-    fetchConfig()
-  }, [])
-
-  // Sync form state when config is loaded
-  useEffect(() => {
-    setDefaultProjectDir(config.defaultProjectDir ?? '')
-    setAllowedProjectRoots(config.allowedProjectRoots ?? [])
-    setTgBotToken(config.telegram?.botToken ?? '')
-    setTgAllowedUsers(config.telegram?.allowedUsers?.join(', ') ?? '')
-    setFsAppId(config.feishu?.appId ?? '')
-    setFsAppSecret(config.feishu?.appSecret ?? '')
-    setFsEncryptKey(config.feishu?.encryptKey ?? '')
-    setFsVerificationToken(config.feishu?.verificationToken ?? '')
-    setFsAllowedUsers(config.feishu?.allowedUsers?.join(', ') ?? '')
-    setFsStreamingCard(config.feishu?.streamingCard ?? false)
-    setWcAllowedUsers(config.wechat?.allowedUsers?.join(', ') ?? '')
-    setWaAllowedUsers(config.whatsapp?.allowedUsers?.join(', ') ?? '')
-    setDtClientId(config.dingtalk?.clientId ?? '')
-    setDtClientSecret(config.dingtalk?.clientSecret ?? '')
-    setDtAllowedUsers(config.dingtalk?.allowedUsers?.join(', ') ?? '')
-    setDtEndpoint(config.dingtalk?.endpoint ?? '')
-    setDtPermissionCardTemplateId(config.dingtalk?.permissionCardTemplateId ?? '')
-    setWecomAllowedUsers(config.wecom?.allowedUsers?.join(', ') ?? '')
-    setQqAllowedUsers(config.qq?.allowedUsers?.join(', ') ?? '')
-    setSlackBotToken(config.slack?.botToken ?? '')
-    setSlackAppToken(config.slack?.appToken ?? '')
-    setSlackAllowedUsers(config.slack?.allowedUsers?.join(', ') ?? '')
-  }, [config])
+    void fetchConfig()
+  }, [fetchConfig])
 
   useEffect(() => {
     if (!wechatSessionKey) return
@@ -627,7 +687,7 @@ export function AdapterSettings() {
     setSaveStatus('idle')
     setSaveError('')
     try {
-      const patch: Record<string, unknown> = {
+      const patch: Partial<AdapterFileConfig> = {
         defaultProjectDir,
         allowedProjectRoots,
       }
@@ -706,7 +766,7 @@ export function AdapterSettings() {
         allowedUsers: splitAllowedUsers(slackAllowedUsers),
       }
 
-      await updateConfig(patch)
+      await save(patch)
       setSaveStatus('saved')
     } catch (err) {
       setSaveStatus('error')
@@ -1024,12 +1084,11 @@ export function AdapterSettings() {
       />
 
       {/* Pairing */}
-      <section className="mt-7">
+      <section className="mt-5">
         <SettingsGroup>
           <SettingsRow
             title={t('settings.adapters.pairing')}
             description={t('settings.adapters.pairingDesc')}
-            layout="inline"
           >
             {!pairingCode && isPairingActive && (
               <span className="text-xs tabular-nums text-[var(--color-text-tertiary)]">
@@ -1099,20 +1158,21 @@ export function AdapterSettings() {
           运行时完全不会被读到。用户也根本不知道该填什么端口（每次启动随机）。
           Standalone 模式（直接 bun run adapters/...）保留 file 字段兜底就够了。 */}
 
-      <section className="mt-7">
+      <section className="mt-5">
         <SettingsGroup>
           {/* Default Project */}
           <SettingsRow
             title={t('settings.adapters.defaultProject')}
             description={t('settings.adapters.defaultProjectHint')}
-            layout="inline"
           >
             {defaultProjectDir && (
               <Button variant="ghost" size="sm" onClick={() => setDefaultProjectDir('')}>
                 {t('settings.adapters.clearDefaultProject')}
               </Button>
             )}
-            <DirectoryPicker value={defaultProjectDir} onChange={setDefaultProjectDir} />
+            <div className="min-w-0 max-w-full">
+              <DirectoryPicker value={defaultProjectDir} onChange={setDefaultProjectDir} />
+            </div>
           </SettingsRow>
 
           {/* Allowed project roots —— 这是 IM 通道真正的边界。刻意和「默认项目」分开：
@@ -1121,7 +1181,6 @@ export function AdapterSettings() {
           <SettingsRow
             title={t('settings.adapters.allowedRoots')}
             description={t('settings.adapters.allowedRootsHint')}
-            layout="inline"
             footer={(
               <>
                 {allowedProjectRoots.length > 0 ? (
@@ -1175,7 +1234,7 @@ export function AdapterSettings() {
       {/* IM Adapter Tabs */}
       <SettingsSection title={t('settings.adapters.imTabs')}>
         <SettingsGroup>
-          <div className="px-3 py-2.5">
+          <div className="@container flex min-w-0 px-3 py-2.5">
             <SegmentedControl
               as="tablist"
               label={t('settings.adapters.imTabs')}
@@ -1183,7 +1242,7 @@ export function AdapterSettings() {
               value={activeIm}
               onChange={setActiveIm}
               size="sm"
-              layout="fill"
+              className="w-full *:grow *:basis-[calc(50%-2px)] @[360px]:*:basis-[calc(25%-2px)] @[720px]:*:basis-0"
             />
           </div>
 
@@ -1638,8 +1697,9 @@ export function AdapterSettings() {
       </SettingsSection>
 
       {/* Save */}
-      <div className="mt-7 flex items-center gap-3">
-        <Button variant="primary" size="base" onClick={handleSave} loading={isSaving}>
+      <div className="mt-5 flex items-center gap-3">
+        <Button variant="primary" size="base" onClick={handleSave} loading={isSaving}
+          aria-describedby={saveStatus === 'error' ? saveErrorId : undefined}>
           {saveStatus === 'saved' ? t('settings.adapters.saved') : t('settings.adapters.save')}
         </Button>
         {saveStatus === 'saved' && (
@@ -1649,7 +1709,7 @@ export function AdapterSettings() {
           </span>
         )}
         {saveStatus === 'error' && (
-          <span className="inline-flex min-w-0 items-center gap-1.5 text-xs text-[var(--color-error)]">
+          <span role="alert" id={saveErrorId} className="inline-flex min-w-0 items-center gap-1.5 text-xs text-[var(--color-error)]">
             <CircleAlert size={14} strokeWidth={1.75} aria-hidden="true" className="shrink-0" />
             {saveError}
           </span>
@@ -1706,14 +1766,16 @@ function PanelHead({
   actions?: ReactNode
 }) {
   return (
-    <div className="flex items-start gap-3">
-      {tone && <StatusDot tone={tone} size="md" className="mt-1.5" />}
-      <div className="min-w-0 flex-1">
-        <h4 className={ROW_TITLE}>{title}</h4>
-        <p className={ROW_DESC}>{description}</p>
-        {detail}
+    <div className="flex flex-wrap items-start gap-3">
+      <div className="flex min-w-0 flex-1 basis-48 gap-3">
+        {tone && <StatusDot tone={tone} size="md" className="mt-1.5" />}
+        <div className="min-w-0 flex-1 [overflow-wrap:anywhere]">
+          <h4 className={ROW_TITLE}>{title}</h4>
+          <p className={ROW_DESC}>{description}</p>
+          {detail}
+        </div>
       </div>
-      {actions && <div className="flex shrink-0 items-center gap-2">{actions}</div>}
+      {actions && <div className="flex max-w-full flex-wrap items-center gap-2">{actions}</div>}
     </div>
   )
 }

@@ -56,7 +56,6 @@ export function TerminalAppearanceSettings() {
           min={MIN_TERMINAL_FONT_SIZE}
           max={MAX_TERMINAL_FONT_SIZE}
           value={fontSize}
-          valueText={t('settings.terminal.fontSizeValue', { size: fontSize })}
           disabled={saving}
           onChange={(value) => {
             setFontSize(value)

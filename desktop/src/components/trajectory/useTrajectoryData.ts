@@ -16,6 +16,7 @@ export type TrajectoryDataState = {
   historyComplete: boolean
   sourceMissing: boolean
   loadingOlder: boolean
+  olderError: string | null
   /** Bumps on every applied change, a cheap memo key for derived views. */
   version: number
 }
@@ -31,6 +32,7 @@ const EMPTY_STATE: TrajectoryDataState = {
   historyComplete: false,
   sourceMissing: false,
   loadingOlder: false,
+  olderError: null,
   version: 0,
 }
 
@@ -64,6 +66,8 @@ function isAbort(error: unknown): boolean {
 
 function applyPage(state: TrajectoryDataState, page: TrajectoryPage, mode: 'tail' | 'older' | 'append'): TrajectoryDataState {
   const base = mode === 'tail' ? EMPTY_STATE : state
+  const olderCursor = mode === 'append' ? state.olderCursor : page.olderCursor
+  const olderError = olderCursor === state.olderCursor ? state.olderError : null
   const rows = mergeRows(base.rows, page.rows)
   const pendingMetrics = new Map(base.pendingMetrics)
   for (const metrics of page.requestMetrics ?? []) {
@@ -81,15 +85,16 @@ function applyPage(state: TrajectoryDataState, page: TrajectoryPage, mode: 'tail
   return {
     ...state,
     status: 'ready',
-    error: null,
+    error: mode === 'older' ? state.error : null,
     rows,
     pendingMetrics,
     snapshots: page.snapshots ?? base.snapshots,
-    olderCursor: mode === 'append' ? state.olderCursor : page.olderCursor,
+    olderCursor,
     tailToken: mode === 'older' ? state.tailToken : page.tailToken,
     historyComplete: mode === 'append' ? state.historyComplete : page.historyComplete,
     sourceMissing: Boolean(page.sourceMissing),
     loadingOlder: mode === 'append' && state.loadingOlder,
+    olderError: mode === 'older' && olderCursor === state.olderCursor ? '' : olderError,
     version: state.version + 1,
   }
 }
@@ -156,7 +161,7 @@ export function useTrajectoryData(options: {
       commit(forKey, (previous) => applyPage(previous, page, 'tail'))
     } catch (error) {
       if (controller.signal.aborted || isAbort(error)) return
-      commit(forKey, (previous) => ({ ...previous, loadingOlder: false, status: previous.version ? previous.status : 'error', error: errorMessage(error) }))
+      commit(forKey, (previous) => ({ ...previous, loadingOlder: false, status: 'error', error: errorMessage(error) }))
     } finally {
       if (inflight.current === controller) {
         inflight.current = null
@@ -211,7 +216,7 @@ export function useTrajectoryData(options: {
   const loadOlder = useCallback(async () => {
     const forKey = key
     const cursor = stateRef.current.olderCursor
-    if (!visible || refreshing.current || !cursor || stateRef.current.loadingOlder) return false
+    if (!visible || refreshing.current || !cursor || stateRef.current.loadingOlder || stateRef.current.status === 'error') return false
     const controller = new AbortController()
     older.current = controller
     commit(forKey, (previous) => ({ ...previous, loadingOlder: true }))
@@ -219,50 +224,54 @@ export function useTrajectoryData(options: {
       const page = await read({ cursor }, controller.signal)
       if (controller.signal.aborted) return false
       commit(forKey, (previous) => applyPage(previous, page, 'older'))
-      return true
+      return page.olderCursor !== cursor
     } catch (error) {
       if (controller.signal.aborted || isAbort(error)) return false
-      if (error instanceof ApiError && error.status === 409) {
-        commit(forKey, (previous) => ({ ...previous, loadingOlder: false }))
-        await reload()
-        return false
-      }
-      commit(forKey, (previous) => ({ ...previous, loadingOlder: false, error: errorMessage(error) }))
+      const staleCursor = error instanceof ApiError && error.status === 409
+      commit(forKey, (previous) => ({ ...previous, loadingOlder: staleCursor, olderError: errorMessage(error) }))
+      if (staleCursor) await reload()
       return false
     } finally {
       if (older.current === controller) older.current = null
     }
   }, [commit, key, read, reload, visible])
 
+  const refresh = useCallback(() => {
+    if (stateRef.current.error === null) void append()
+  }, [append])
+
+  const retry = useCallback(() => {
+    if (inflight.current) return
+    return stateRef.current.status === 'error' ? reload() : append()
+  }, [append, reload])
+
   // First load, and a refresh of cached data when the view becomes visible.
   useEffect(() => {
-    if (!visible) return
-    if (stateRef.current.version === 0) void loadTail()
-    else void append()
-  }, [visible, key, loadTail, append])
+    if (visible) refresh()
+  }, [visible, refresh])
 
   // Activity-driven appends, trailing-throttled.
   const lastActivity = useRef(activityKey)
   useEffect(() => {
     if (!visible || lastActivity.current === activityKey) return
     lastActivity.current = activityKey
-    const timer = setTimeout(() => { void append() }, APPEND_THROTTLE_MS)
+    const timer = setTimeout(refresh, APPEND_THROTTLE_MS)
     return () => clearTimeout(timer)
-  }, [activityKey, append, visible])
+  }, [activityKey, refresh, visible])
 
   // Fallback poll while a turn runs, plus one final read when it ends.
   const wasRunning = useRef(running)
   useEffect(() => {
     if (!visible) return
-    if (wasRunning.current && !running) void append()
+    if (wasRunning.current && !running) refresh()
     wasRunning.current = running
     if (!running) return
     const timer = setInterval(() => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
-      void append()
+      refresh()
     }, RUNNING_POLL_MS)
     return () => clearInterval(timer)
-  }, [append, running, visible])
+  }, [refresh, running, visible])
 
-  return { state, loadOlder, reload }
+  return { state, loadOlder, reload, retry }
 }

@@ -332,6 +332,9 @@ describe('VoiceInputSettings layout', () => {
     expect(within(section).getByRole('button', { name: 'Language' })).toBeInTheDocument()
     expect(within(section).getByRole('button', { name: 'Download source' })).toBeInTheDocument()
     expect(list.className).toContain('divide-[var(--color-border)]')
+    expect(list).toHaveClass('@container/voice-models')
+    const source = within(section).getByRole('button', { name: 'Download source' })
+    expect(source.closest('[data-setting-controls]')?.firstElementChild).toHaveClass('min-w-0', 'max-w-full')
   })
 })
 
@@ -377,6 +380,17 @@ describe('VoiceInputSettings recognition models', () => {
     await waitFor(() => expect(api.updatePreferences).toHaveBeenCalledWith({ providerId: FUNASR.id, language: 'auto' }))
     await waitFor(() => expect(radio(FUNASR.id)).toBeChecked())
     expect(within(modelRow(FUNASR.id)).getByText('In use')).toBeInTheDocument()
+  })
+
+  it('allows selecting a ready model by its name without activating adjacent actions', async () => {
+    await renderPage(threeModels({ nano: READY }))
+    const row = within(modelRow(FUNASR.id))
+    const radio = row.getByRole('radio', { name: 'Fun-ASR-Nano' })
+    expect(radio).toHaveClass('workbench-radio')
+    fireEvent.click(row.getByText('Fun-ASR-Nano'))
+    await waitFor(() => expect(radio).toBeChecked())
+    expect(api.updatePreferences).toHaveBeenCalledTimes(1)
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
   })
 
   it('downloads a model from its own row', async () => {

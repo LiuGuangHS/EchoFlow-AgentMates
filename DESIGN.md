@@ -5,6 +5,7 @@
 ## 权威来源
 
 - `desktop/src/theme/globals.css` 负责主题值和语义设计 token。
+- 它引入的 `controls.css` 负责输入、按压、选中和焦点等控件状态，`workbench.css` 负责标签与纸面的衔接、项目树和输入栏排布。两者共享主题值，不单列色板。
 - 本文件负责视觉原则、页面角色、组件选择、实现、无障碍、本地化和测试契约。
 - [根规范](AGENTS.md)负责全仓授权、用户状态安全和验证流程。
 - [「纸·墨·印」历史交接](docs/_internal/archive/desktop-design.md#paper-ink-seal)的旧尺寸与实现清单不是现行权威依据。
@@ -104,6 +105,11 @@ EchoFlow AgentMates 是面向持续阅读、编辑和操作控制的高密度 Ag
 
 通用控件使用共享 UI 原语。领域专属行、标签页、树节点和窗口控件可以手写按钮，但必须保留相同的键盘、焦点、禁用和主题语义。使用语义 token，不用原始调色板值。焦点必须可见，悬停不能是唯一状态提示。尊重减少动效设置，为 H5 保持合适的触摸目标。
 
+- 文字输入和搜索用轻凹面，次操作用可按的边缘，选中项有对勾或明确的轮廓。优先让长标签和操作组换行，保留图标、快捷键组合与触摸热区。
+- 新建和已有会话的输入栏自行决定工具排布；模型选择器不注入父级样式。文件拖入、权限和正在等待的操作应保持清晰，不依赖玻璃效果。
+- 自定义强调色的选中底、悬停底、前景和边缘由 `ThemeRuntime` 统一派生，前景在两种底色上均须达到 4.5:1。退出预览恢复原值，不把派生色写进主题文件。
+- 内置主题的名称与顺序由 `theme/paletteOptions.ts` 复用设置类型中的主题清单。配色预览按设置栏可用宽度折列，选中状态有对勾与文字；跟随系统时分别标记浅色和深色偏好。
+
 抽取组件前核对键盘与焦点、Escape 与外部关闭、本地化、主题状态、触摸目标及业务耦合，调用方与放置要求见下文。优先已有原语而非新包装；新抽象必须保留现有 store、API、路由、权限载荷及状态流。
 
 ## 组件实现契约
@@ -117,17 +123,19 @@ EchoFlow AgentMates 是面向持续阅读、编辑和操作控制的高密度 Ag
 | 操作与复制 | `ui/Button.tsx`、`ui/IconButton.tsx`、`ui/CopyButton.tsx` |
 | 字段 | `ui/Checkbox.tsx`、`ui/Switch.tsx`、`ui/Input.tsx`、`ui/TextArea.tsx`、`ui/SearchField.tsx` |
 | 选择与切换 | 纯文本选项用 `ui/SelectField.tsx`，带图标/描述用 `ui/Dropdown.tsx`；分段/标签切换用 `ui/SegmentedControl.tsx` |
+| 单文件选择 | 主题与配置导入用 `ui/FilePickerButton.tsx` 唤起系统选择器；文件名、预览、校验与写入由调用方管理。多附件、拖放与原生路径选择保留各自协议。 |
 | 状态与进度 | `ui/Badge.tsx`（含 `StatusDot`）、`ui/Spinner.tsx`、`ui/Progress.tsx` |
 | 空、错、加载、骨架 | `ui/EmptyState.tsx`、`ui/ErrorState.tsx`、`ui/LoadingState.tsx`、`ui/Skeleton.tsx`（含 `SkeletonRows`、`SkeletonCards`） |
 | 容器与浮层 | `ui/Card.tsx`、`ui/Modal.tsx`、`ui/ActionDialog.tsx`（带按钮行）、`ui/ConfirmDialog.tsx`、`ui/MobileBottomSheet.tsx`、`ui/Tooltip.tsx` |
 | 业务复合件 | `composite/DirectoryPicker.tsx`、`composite/OpenWithMenu.tsx`、`composite/BrandSeal.tsx` |
 
 - 新功能面板独立成模块；单调用方组件放 `components/<feature>/`，至少两个真实调用方共享相同语义行为才抽取。纯 UI 放 `ui/`，不得 import store/API 或功能目录；业务复合件放 `composite/`，可依赖 store/API。既有两处 `contract.test.ts` 检查边界与调用方数量。
-- 新增产品组件必须通过路由或 import 从产品入口可达，由既有 `componentReachability` 检查验证；仅开发 gallery 不替代产品接入。
+- 新增产品组件必须通过路由或运行时 import 从产品入口可达。`componentReachability` 分开检查产品与开发 gallery；纯类型引用、测试和画廊演示不能替代产品调用方。
 - 不重建 `shared/`、`common/`；import 使用 `@/` 别名。不加 barrel `index.ts`。不新增通用 `Table`、`Divider`、`Avatar`，分别复用 CSS Grid、`divide-y`、`market/SkillAvatar`；不引虚拟滚动库，保留虚拟化项禁用 `content-visibility` 的不变量。
 - 桌面项目菜单和工作区添加菜单使用 `@base-ui/react/menu`，推理强度使用 Popover 和 Slider，共享提示使用 Tooltip。通过各自子路径引入，项目组件负责主题、翻译、业务值和异步状态。Dropdown 用 `useRender` 合并触发器事件和 ref，列表继续维护焦点、循环导航与显式选值。扩展前验证焦点、嵌套退出与触屏行为。其他 UI 依赖单独评估。
 - 通用能力不足时补 variant/tone/size 和测试，不以冲突 className 或退回手写按钮规避；领域列表项、树节点、标签页、拖拽把手及窗口控件保留自己的语义。在任务范围内验证调用方、交互和主题；仅缺产品决策或超出授权时确认，未完成项说明 blocker。
 - 设置页复用 `settings/SettingsSection.tsx` 的 PageHeader → Section → Group → Row 骨架。
+- 设置中的连续数值用 `settings/SettingsRange.tsx`，保留原生滑块、数值单位与键盘操作。缩放拖动时预览、松开时提交，字号和桌宠尺寸各保留自己的保存时机。带时间刻度的回放进度不套用设置滑块。
 
 ### 主题、样式与兼容
 
@@ -142,6 +150,9 @@ EchoFlow AgentMates 是面向持续阅读、编辑和操作控制的高密度 Ag
 
 ### 浮层、本地化与无障碍
 
+- `SelectField` 保留唯一的原生表单字段；支持 `base-select` 的桌面渲染器增强选项面板，触屏 H5 和不支持的渲染器沿用系统选择器。展开时第一次 Esc 只取消选择，不关闭外层表单。
+- 有 Enter、方向键或 Esc 行为的搜索、行内编辑与组合框复用 `SearchField` 或 `pickerInputHandlers`，输入法选词不触发提交、导航和关闭。带表单的入口同时检查隐式提交。
+- `Dropdown` 默认脱离滚动容器，位于对话框内时保留在对应可访问表面内。菜单按锚点可用空间翻转、限高，短菜单可轻透，详细选项和长列表用实底。键入定位与方向键只移动高亮，显式选择才改值。
 - 使用 Base UI 的浮层只注册一套定位、关闭和焦点管理。其余浮层复用 `hooks/useDismissable.ts`（pointerdown 外部关闭/Esc）、`hooks/useAnchoredPosition.ts`（锚定、翻转与夹取）、`hooks/useRoomAbove.ts`（向上浮层限高）；不另写 mousedown 外部关闭。Modal 内浮层每次 Esc 只关一层，使用 useDismissable 时传 `stopEscapePropagation: true`。
 - 被 Tooltip/Dropdown 锚定的组件必须 `forwardRef`，保留定位、关闭后焦点恢复与模态焦点契约。
 - 所有可见文案走 `useTranslation()`，含 `aria-label`、`title`；所有翻译 key 同步五种 locale，包括表达式生成的 key。组件默认文案由调用方传入，不写中文/英文字面量或拼接英文（包括 SearchField 的 `clearLabel`）。

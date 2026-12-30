@@ -59,28 +59,38 @@ afterEach(() => {
 describe('DeepSeek preset defaults', () => {
   const originalState = useProviderStore.getState()
 
+  beforeEach(() => {
+    useProviderStore.setState({ presets: BUNDLED_PROVIDER_PRESETS })
+    useSettingsStore.setState({ locale: 'en' })
+    vi.spyOn(useSettingsStore.getState(), 'fetchAll').mockResolvedValue()
+    vi.spyOn(providersApi, 'magpie').mockRejectedValue(new Error('offline'))
+    vi.spyOn(providersApi, 'list').mockResolvedValue({ providers: [], activeId: null })
+    vi.spyOn(providersApi, 'getSettings').mockResolvedValue({})
+    vi.spyOn(providersApi, 'updateSettings').mockResolvedValue({ ok: true })
+    vi.spyOn(providersApi, 'create').mockImplementation(async (input) => ({
+      provider: { ...input, id: 'new-deepseek', apiFormat: input.apiFormat ?? 'anthropic' },
+    }))
+  })
+
   afterEach(() => {
     cleanup()
     vi.restoreAllMocks()
     useProviderStore.setState(originalState)
   })
 
-  it('fills and saves all five slots as Flash with 1M enabled', async () => {
-    useProviderStore.setState({ presets: BUNDLED_PROVIDER_PRESETS })
-    useSettingsStore.setState({ locale: 'en' })
-    vi.spyOn(useSettingsStore.getState(), 'fetchAll').mockResolvedValue()
-    vi.spyOn(providersApi, 'list').mockResolvedValue({ providers: [], activeId: null })
-    vi.spyOn(providersApi, 'getSettings').mockResolvedValue({})
-    vi.spyOn(providersApi, 'updateSettings').mockResolvedValue({ ok: true })
-    const create = vi.spyOn(providersApi, 'create').mockImplementation(async (input) => ({
-      provider: { ...input, id: 'new-deepseek', apiFormat: input.apiFormat ?? 'anthropic' },
-    }))
-
+  const openDeepSeek = async () => {
     render(<ProviderSettings />)
     fireEvent.click(await screen.findByRole('button', { name: /Add Model/ }))
     const dialog = within(screen.getByRole('dialog'))
     expect(dialog.getByRole('button', { name: 'DeepSeek' }).closest('[role="group"]')).toHaveAttribute('aria-label')
     fireEvent.click(dialog.getByRole('button', { name: 'DeepSeek' }))
+    const editor = dialog.getByRole('textbox', { name: 'Settings JSON' }) as HTMLTextAreaElement
+    await waitFor(() => expect(editor.value).toContain('deepseek-flash[1m]'))
+    return { dialog, editor }
+  }
+
+  it('fills and saves all five slots as Flash with 1M enabled', async () => {
+    const { dialog } = await openDeepSeek()
     expect(dialog.getAllByDisplayValue('deepseek-flash')).toHaveLength(5)
     const contextCheckboxes = dialog.getAllByRole('checkbox', { name: /1M/ })
     expect(contextCheckboxes).toHaveLength(5)
@@ -88,7 +98,7 @@ describe('DeepSeek preset defaults', () => {
     fireEvent.change(dialog.getAllByPlaceholderText('sk-...')[0]!, { target: { value: 'fake-deepseek-key' } })
     fireEvent.click(dialog.getByRole('button', { name: 'Add' }))
 
-    await waitFor(() => expect(create).toHaveBeenCalledWith(expect.objectContaining({
+    await waitFor(() => expect(providersApi.create).toHaveBeenCalledWith(expect.objectContaining({
       presetId: 'deepseek',
       models: {
         main: 'deepseek-flash', fable: 'deepseek-flash', haiku: 'deepseek-flash',
@@ -96,6 +106,198 @@ describe('DeepSeek preset defaults', () => {
       },
       model1mSupport: { main: true, fable: true, haiku: true, sonnet: true, opus: true },
     })))
+  })
+
+  it('shares the Fable window edit across Flash slots, settings JSON and the saved provider', async () => {
+    const { dialog, editor } = await openDeepSeek()
+    fireEvent.click(dialog.getByRole('button', { name: /Context and auto-compact/ }))
+    const windows = dialog.getAllByPlaceholderText('e.g. 200000')
+    expect(windows).toHaveLength(5)
+    fireEvent.change(windows[1]!, { target: { value: '222000' } })
+    const expected = { 'deepseek-flash': 222000 }
+    expect(JSON.parse(JSON.parse(editor.value).env.CLAUDE_CODE_MODEL_CONTEXT_WINDOWS)).toEqual(expected)
+    expect(windows[1]).toHaveAccessibleName('Fable model context')
+    expect(windows[4]).toHaveAccessibleName('Opus model context')
+    for (const field of windows) expect(field).toHaveValue('222000')
+    fireEvent.change(dialog.getAllByPlaceholderText('sk-...')[0]!, { target: { value: 'fake-deepseek-key' } })
+    fireEvent.click(dialog.getByRole('button', { name: 'Add' }))
+    await waitFor(() => expect(providersApi.create).toHaveBeenCalledWith(expect.objectContaining({
+      modelContextWindows: expected,
+    })))
+    expect(providersApi.updateSettings).toHaveBeenCalledWith(expect.objectContaining({
+      env: expect.objectContaining({ CLAUDE_CODE_MODEL_CONTEXT_WINDOWS: JSON.stringify(expected) }),
+    }))
+  })
+
+  it('keeps explicit windows when reopening a marked model, changing IDs and returning to a shared ID', async () => {
+    const provider: SavedProvider = {
+      ...savedProviders[0]!, id: 'shared-window', presetId: 'deepseek',
+      models: { main: 'flash[1m]', fable: 'flash', haiku: 'flash', sonnet: 'flash', opus: 'flash' },
+      modelContextWindows: { flash: 222000 },
+    }
+    vi.mocked(providersApi.list).mockResolvedValue({ providers: [provider], activeId: null })
+    render(<ProviderSettings />)
+    fireEvent.click(within(await screen.findByTestId('provider-shared-window')).getByRole('button', { name: 'Edit' }))
+    const dialog = within(screen.getByRole('dialog'))
+    fireEvent.click(dialog.getByRole('button', { name: /Context and auto-compact/ }))
+    const main = dialog.getByRole('textbox', { name: 'Main model context' })
+    const fable = dialog.getByRole('textbox', { name: 'Fable model context' })
+    const fableModel = dialog.getByRole('textbox', { name: 'Fable Model' })
+    const editor = dialog.getByRole('textbox', { name: 'Settings JSON' }) as HTMLTextAreaElement
+    await waitFor(() => expect(editor.value).toContain('flash[1m]'))
+    expect(main).toHaveValue('222000')
+    fireEvent.change(main, { target: { value: '234000' } })
+    fireEvent.change(fableModel, { target: { value: 'other' } })
+    expect(fable).toHaveValue('')
+    fireEvent.change(fable, { target: { value: '330000' } })
+    expect(main).toHaveValue('234000')
+    fireEvent.change(fableModel, { target: { value: ' flash ' } })
+    expect(fable).toHaveValue('234000')
+    expect(JSON.parse(JSON.parse(editor.value).env.CLAUDE_CODE_MODEL_CONTEXT_WINDOWS)).toEqual({ flash: 234000 })
+    fireEvent.change(fableModel, { target: { value: 'other' } })
+    expect(fable).toHaveValue('330000')
+    fireEvent.change(fableModel, { target: { value: '' } })
+    expect(fable).toBeDisabled()
+    expect(JSON.parse(editor.value).env).not.toHaveProperty('ANTHROPIC_DEFAULT_FABLE_MODEL')
+  })
+
+  it('shares marker defaults until the last marked slot clears, while keeping per-slot suffixes', async () => {
+    const { dialog, editor } = await openDeepSeek()
+    const env = {
+      ANTHROPIC_MODEL: 'same:1M',
+      ANTHROPIC_DEFAULT_FABLE_MODEL: 'same[1m]',
+      ANTHROPIC_DEFAULT_HAIKU_MODEL: 'same',
+      ANTHROPIC_DEFAULT_SONNET_MODEL: 'same',
+      ANTHROPIC_DEFAULT_OPUS_MODEL: 'same',
+      CUSTOM_ENV: 'keep',
+    }
+    fireEvent.change(editor, { target: { value: JSON.stringify({ env }) } })
+    fireEvent.click(dialog.getByRole('button', { name: /Context and auto-compact/ }))
+    const fields = dialog.getAllByPlaceholderText('e.g. 200000')
+    for (const field of fields) expect(field).toHaveValue('1000000')
+    const mainMarker = dialog.getByRole('checkbox', { name: '1M support: main' })
+    const fableMarker = dialog.getByRole('checkbox', { name: '1M support: fable' })
+    expect(mainMarker).toBeChecked()
+    expect(fableMarker).toBeChecked()
+    expect(dialog.getByRole('checkbox', { name: '1M support: opus' })).not.toBeChecked()
+    fireEvent.click(mainMarker)
+    for (const field of fields) expect(field).toHaveValue('1000000')
+    expect(JSON.parse(editor.value).env).toMatchObject({
+      ANTHROPIC_MODEL: 'same', ANTHROPIC_DEFAULT_FABLE_MODEL: 'same[1m]',
+      CLAUDE_CODE_MODEL_CONTEXT_WINDOWS: '{"same":1000000}', CUSTOM_ENV: 'keep',
+    })
+    fireEvent.click(fableMarker)
+    for (const field of fields) expect(field).toHaveValue('')
+    expect(JSON.parse(editor.value).env).not.toHaveProperty('CLAUDE_CODE_MODEL_CONTEXT_WINDOWS')
+    fireEvent.change(fields[0]!, { target: { value: '2000000' } })
+    fireEvent.click(fableMarker)
+    for (const field of fields) expect(field).toHaveValue('2000000')
+    fireEvent.change(fields[2]!, { target: { value: '256000' } })
+    fireEvent.click(fableMarker)
+    for (const field of fields) expect(field).toHaveValue('256000')
+  })
+
+  it('drops a cleared Fable marker and follows main only for the three fallback slots', async () => {
+    const { dialog, editor } = await openDeepSeek()
+    for (const name of ['Fable Model', 'Haiku Model', 'Sonnet Model', 'Opus Model']) {
+      fireEvent.change(dialog.getByRole('textbox', { name }), { target: { value: '' } })
+    }
+    const fableMarker = dialog.getByRole('checkbox', { name: '1M support: fable' })
+    expect(fableMarker).not.toBeChecked()
+    expect(fableMarker).toBeDisabled()
+    fireEvent.click(dialog.getByRole('button', { name: /Context and auto-compact/ }))
+    fireEvent.change(dialog.getByRole('textbox', { name: 'Haiku model context' }), { target: { value: '218000' } })
+    expect(dialog.getAllByDisplayValue('218000')).toHaveLength(4)
+    expect(dialog.getByRole('textbox', { name: 'Fable model context' })).toHaveValue('')
+    expect(JSON.parse(editor.value).env).not.toHaveProperty('ANTHROPIC_DEFAULT_FABLE_MODEL')
+    fireEvent.change(dialog.getByRole('textbox', { name: 'Fable Model' }), { target: { value: 'separate:1m' } })
+    expect(fableMarker).toBeChecked()
+    expect(dialog.getByRole('textbox', { name: 'Fable model context' })).toHaveValue('1000000')
+    expect(JSON.parse(editor.value).env.ANTHROPIC_DEFAULT_FABLE_MODEL).toBe('separate[1m]')
+    expect(JSON.parse(JSON.parse(editor.value).env.CLAUDE_CODE_MODEL_CONTEXT_WINDOWS)).toEqual({
+      'deepseek-flash': 218000, separate: 1000000,
+    })
+  })
+
+  it('imports an explicit JSON window ahead of marker defaults and keeps the same map on save', async () => {
+    const { dialog, editor } = await openDeepSeek()
+    const settings = JSON.parse(editor.value)
+    settings.env.CLAUDE_CODE_MODEL_CONTEXT_WINDOWS = '{"deepseek-flash":222000}'
+    fireEvent.change(editor, { target: { value: JSON.stringify(settings) } })
+    fireEvent.click(dialog.getByRole('button', { name: /Context and auto-compact/ }))
+    for (const field of dialog.getAllByPlaceholderText('e.g. 200000')) expect(field).toHaveValue('222000')
+    fireEvent.change(dialog.getAllByPlaceholderText('sk-...')[0]!, { target: { value: 'fake-json-key' } })
+    fireEvent.click(dialog.getByRole('button', { name: 'Add' }))
+    await waitFor(() => expect(providersApi.create).toHaveBeenCalledWith(expect.objectContaining({
+      modelContextWindows: { 'deepseek-flash': 222000 },
+      model1mSupport: { main: true, fable: true, haiku: true, sonnet: true, opus: true },
+    })))
+    expect(providersApi.updateSettings).toHaveBeenCalledWith(expect.objectContaining({
+      env: expect.objectContaining({ CLAUDE_CODE_MODEL_CONTEXT_WINDOWS: '{"deepseek-flash":222000}' }),
+    }))
+  })
+
+  it('keeps extra JSON window entries through manual edits and rejects an incomplete nested map', async () => {
+    const { dialog, editor } = await openDeepSeek()
+    fireEvent.change(dialog.getAllByPlaceholderText('sk-...')[0]!, { target: { value: 'fake-extra-key' } })
+    const settings = JSON.parse(editor.value)
+    const add = dialog.getByRole('button', { name: 'Add' })
+    settings.env.CLAUDE_CODE_MODEL_CONTEXT_WINDOWS = '{"extra":'
+    fireEvent.change(editor, { target: { value: JSON.stringify(settings) } })
+    expect(editor).toBeInvalid()
+    expect(add).toBeDisabled()
+    settings.env.CLAUDE_CODE_MODEL_CONTEXT_WINDOWS = '{"extra":128000,"deepseek-flash:1M":222000}'
+    fireEvent.change(editor, { target: { value: JSON.stringify(settings) } })
+    expect(editor).toBeValid()
+    fireEvent.click(dialog.getByRole('button', { name: /Context and auto-compact/ }))
+    const windowField = dialog.getByRole('textbox', { name: 'Main model context' })
+    expect(windowField).toHaveValue('222000')
+    fireEvent.change(windowField, { target: { value: '300000' } })
+    const expected = { extra: 128000, 'deepseek-flash': 300000 }
+    expect(JSON.parse(JSON.parse(editor.value).env.CLAUDE_CODE_MODEL_CONTEXT_WINDOWS)).toEqual(expected)
+    fireEvent.click(add)
+    await waitFor(() => expect(providersApi.create).toHaveBeenCalledWith(expect.objectContaining({
+      modelContextWindows: expected,
+    })))
+  })
+
+  it('associates shared context and fallback errors with their inputs and permits correction from another slot', async () => {
+    const { dialog } = await openDeepSeek()
+    fireEvent.change(dialog.getAllByPlaceholderText('sk-...')[0]!, { target: { value: 'fake-validation-key' } })
+    fireEvent.click(dialog.getByRole('button', { name: /Context and auto-compact/ }))
+    const main = dialog.getByRole('textbox', { name: 'Main model context' })
+    const fable = dialog.getByRole('textbox', { name: 'Fable model context' })
+    const fallback = dialog.getByRole('textbox', { name: 'Unknown Model Fallback Window' })
+    const add = dialog.getByRole('button', { name: 'Add' })
+    fireEvent.change(fable, { target: { value: '12.5' } })
+    expect(add).toBeDisabled()
+    for (const field of [main, fable]) {
+      expect(field).toBeInvalid()
+      expect(field).toHaveAccessibleDescription(/Enter an integer/)
+    }
+    fireEvent.change(main, { target: { value: '256000' } })
+    expect(fable).toBeValid()
+    expect(add).toBeEnabled()
+    fireEvent.change(fallback, { target: { value: '15999' } })
+    expect(fallback).toBeInvalid()
+    expect(fallback).toHaveAccessibleDescription(/Must be between 16000 and 10000000/)
+    expect(dialog.getByRole('alert')).toBeVisible()
+    expect(add).toBeDisabled()
+    fireEvent.change(fallback, { target: { value: '' } })
+    expect(fallback).toBeValid()
+    expect(add).toBeEnabled()
+  })
+
+  it('names the protocol and authentication listboxes and keeps the form open on Escape', async () => {
+    const { dialog } = await openDeepSeek()
+    for (const [selection, label] of [[/Anthropic Messages/, 'API Format'], [/Bearer Token/, 'Auth Variable']] as const) {
+      const trigger = dialog.getByRole('button', { name: selection })
+      fireEvent.click(trigger)
+      const menu = screen.getByRole('listbox', { name: label })
+      fireEvent.keyDown(menu, { key: 'Escape' })
+      expect(menu).not.toBeInTheDocument()
+      expect(trigger).toHaveFocus()
+    }
   })
 })
 
@@ -555,7 +757,8 @@ describe('provider connection ownership', () => {
       fireEvent.change(dialog.getByDisplayValue(first.baseUrl), { target: { value: 'https://changed.invalid' } })
     } else {
       fireEvent.click(dialog.getByRole('button', { name: /Anthropic Messages/ }))
-      fireEvent.click(dialog.getByRole('option', { name: /OpenAI Chat Completions/ }))
+      const formats = screen.getByRole('listbox', { name: 'API Format' })
+      fireEvent.click(within(formats).getByRole('option', { name: /OpenAI Chat Completions/ }))
     }
     fireEvent.click(dialog.getByRole('button', { name: 'Save' }))
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
@@ -726,7 +929,7 @@ describe('provider connection ownership', () => {
     await screen.findByTestId('provider-first')
     const dialog = edit()
     fireEvent.click(dialog.getByRole('button', { name: /Anthropic Messages/ }))
-    const menu = dialog.getByRole('listbox')
+    const menu = screen.getByRole('listbox', { name: 'API Format' })
     fireEvent.keyDown(menu, { key: 'ArrowDown' })
     act(() => useProviderStore.setState({ providers: [{ ...first, baseUrl: 'https://changed.invalid' }, second] }))
     fireEvent.keyDown(menu, { key: 'Enter' })
@@ -748,8 +951,10 @@ describe('provider connection ownership', () => {
     await screen.findByTestId('provider-first')
     fireEvent.click(screen.getByRole('button', { name: /Add Model/ }))
     const dialog = within(screen.getByRole('dialog'))
-    fireEvent.click(dialog.getByRole('button', { name: trigger }))
-    const menu = dialog.getByRole('listbox')
+    const button = dialog.getByRole('button', { name: trigger })
+    fireEvent.click(button)
+    const menu = screen.getByRole('listbox')
+    expect(button).toHaveAttribute('aria-controls', menu.id)
     fireEvent.keyDown(menu, { key: 'ArrowDown' })
     fireEvent.click(dialog.getByRole('button', { name: 'Source B' }))
     expect(menu.isConnected).toBe(false)

@@ -1,4 +1,4 @@
-import { useState, useEffect, useLayoutEffect, useMemo, useRef, type CSSProperties, type ReactNode } from 'react'
+import { useState, useEffect, useLayoutEffect, useMemo, useRef, type ReactNode } from 'react'
 import { FolderOpen, RotateCw } from 'lucide-react'
 import {
   useSettingsStore,
@@ -6,16 +6,13 @@ import {
   UI_ZOOM_MIN,
   UI_ZOOM_MAX,
   UI_ZOOM_STEP,
-  DEFAULT_CLEANUP_PERIOD_DAYS,
-  MAX_CLEANUP_PERIOD_DAYS,
 } from '../../stores/settingsStore'
-import { settingsApi } from '../../api/settings'
 import { useTranslation } from '../../i18n'
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
 import { AgentAutomationSettings, type PhoneAutomation } from '@/components/settings/AgentAutomationSettings'
 import { Input } from '@/components/ui/Input'
+import { SettingsRange } from '@/components/settings/SettingsRange'
 import { Button } from '@/components/ui/Button'
-import { cx } from '@/lib/cx'
 import {
   SettingsBlock,
   SettingsGroup,
@@ -28,13 +25,12 @@ import { Dropdown } from '@/components/ui/Dropdown'
 import { SegmentedControl } from '@/components/ui/SegmentedControl'
 import { SelectField } from '@/components/ui/SelectField'
 import { AgentPreferences, PickerButton, RuntimeBehaviorSettings, useSettingsConnection } from './RuntimeBehaviorSettings'
-import { isAutoCompactPercent, isDarkThemeMode, isLightThemeMode, isMaxConcurrentSubagents } from '../../types/settings'
-import { useTheme } from '@/features/theme/useTheme'
+import { isAutoCompactPercent, isMaxConcurrentSubagents } from '../../types/settings'
+import { AppearancePicker } from './AppearancePicker'
 import { WorkbenchSettings } from './WorkbenchSettings'
 import { ThemeSettings } from './ThemeSettings'
-import type { ThemeMode, NetworkProxyMode, WebSearchMode, ChatSendBehavior } from '../../types/settings'
+import type { NetworkProxyMode, WebSearchMode, ChatSendBehavior } from '../../types/settings'
 import type { Locale } from '../../i18n'
-import { useSessionStore } from '../../stores/sessionStore'
 import { useUIStore } from '../../stores/uiStore'
 import { useOpenTargetStore } from '../../stores/openTargetStore'
 import { isDesktopRuntime } from '../../lib/desktopRuntime'
@@ -52,6 +48,7 @@ import { LeanModeSettings } from './LeanModeSettings'
 import { PreventSleepSettings } from './PreventSleepSettings'
 import { IdlePowerSettings } from './IdlePowerSettings'
 import { SettingsHelpTopic } from './SettingsHelpTopic'
+import { SessionRetentionSettings } from './SessionRetentionSettings'
 
 // An OS prompt can outlive this panel and the connection that started it.
 let pendingNotificationPrompt: Promise<DesktopNotificationPermission> | undefined
@@ -78,8 +75,6 @@ export function GeneralSettings({ phoneAutomation }: { phoneAutomation?: PhoneAu
     setDesktopNotificationsEnabled,
     webSearch,
     setWebSearch,
-    cleanupPeriodDays,
-    setCleanupPeriodDays,
     traceCapture,
     setTraceCaptureEnabled,
     responseLanguage,
@@ -92,10 +87,6 @@ export function GeneralSettings({ phoneAutomation }: { phoneAutomation?: PhoneAu
     proxyManagedSettingsWarning,
   } = useSettingsStore()
   const { connection, owner } = useSettingsConnection()
-  const { theme, custom, pending: themePending, setTheme, setFollowSystemTheme } = useTheme()
-  const followSystemTheme = useUIStore((s) => s.followSystemTheme)
-  const lightTheme = useUIStore((s) => s.lightTheme)
-  const darkTheme = useUIStore((s) => s.darkTheme)
   const t = useTranslation()
   const [webSearchDraft, setWebSearchDraft] = useState(webSearch)
   const network = useNetworkDraft()
@@ -114,22 +105,8 @@ export function GeneralSettings({ phoneAutomation }: { phoneAutomation?: PhoneAu
   const [subagentLimitError, setSubagentLimitError] = useState<string | null>(null)
   const [storageOpenError, setStorageOpenError] = useState<string | null>(null)
   const [uiZoomDraft, setUiZoomDraft] = useState(uiZoom)
-  const [retentionInput, setRetentionInput] = useState(String(cleanupPeriodDays ?? DEFAULT_CLEANUP_PERIOD_DAYS))
-  const [retentionConfirmOpen, setRetentionConfirmOpen] = useState(false)
-  const [retentionActionRunning, setRetentionActionRunning] = useState(false)
-  const [retentionSaveError, setRetentionSaveError] = useState<string | null>(null)
-  const [retentionPreviewFiles, setRetentionPreviewFiles] = useState<number | null>(null)
-  const [retentionPreviewLoading, setRetentionPreviewLoading] = useState(false)
-  /**
-   * The value the open dialog is asking about. Pinned when the dialog opens so
-   * a failed save (which rolls the store back and resets the input) cannot
-   * silently change what the user is about to confirm.
-   */
-  const [retentionPendingDays, setRetentionPendingDays] = useState<number | null>(null)
   const [isUiZoomDragging, setIsUiZoomDragging] = useState(false)
   const isUiZoomDraggingRef = useRef(false)
-  /** Guards against a slow dry-run response overwriting a newer one. */
-  const retentionPreviewRequestId = useRef(0)
   const addToast = useUIStore((s) => s.addToast)
   const openTargets = useOpenTargetStore((s) => s.targets)
   const ensureOpenTargets = useOpenTargetStore((s) => s.ensureTargets)
@@ -141,7 +118,6 @@ export function GeneralSettings({ phoneAutomation }: { phoneAutomation?: PhoneAu
   )
   const webSearchDirty = JSON.stringify(webSearchDraft) !== JSON.stringify(webSearch)
   const uiZoomPercent = Math.round(uiZoomDraft * 100)
-  const uiZoomRangeProgress = `${Math.round(((uiZoomDraft - UI_ZOOM_MIN) / (UI_ZOOM_MAX - UI_ZOOM_MIN)) * 1000) / 10}%`
   const activeConfigDir = appMode.activeConfigDir ?? (appMode.mode === 'portable' ? appMode.portableDir : null)
   const configDirSource = appMode.configDirSource ?? (appMode.mode === 'portable' ? 'portable' : 'system')
   const isEnvironmentConfigDir = configDirSource === 'environment'
@@ -153,10 +129,6 @@ export function GeneralSettings({ phoneAutomation }: { phoneAutomation?: PhoneAu
   useEffect(() => {
     if (!workspace) void ensureOpenTargets()
   }, [ensureOpenTargets, workspace])
-
-  useEffect(() => {
-    setRetentionInput(String(cleanupPeriodDays ?? DEFAULT_CLEANUP_PERIOD_DAYS))
-  }, [cleanupPeriodDays])
 
   useEffect(() => {
     setSubagentLimitInput(String(maxConcurrentSubagents ?? ''))
@@ -278,18 +250,6 @@ export function GeneralSettings({ phoneAutomation }: { phoneAutomation?: PhoneAu
   const selectedResponseLanguageLabel =
     RESPONSE_LANGUAGES.find(({ value }) => value === responseLanguage)?.label ??
       (workspace ? responseLanguage : RESPONSE_LANGUAGES[0]!.label)
-  const THEMES: Array<{ value: ThemeMode; label: string }> = [
-    { value: 'white', label: t('settings.general.appearance.white') },
-    { value: 'paper', label: t('settings.general.appearance.paper') },
-    { value: 'warm-classic', label: t('settings.general.appearance.warmClassic') },
-    { value: 'celadon', label: t('settings.general.appearance.celadon') },
-    { value: 'dark', label: t('settings.general.appearance.dark') },
-    { value: 'ink-blue', label: t('settings.general.appearance.inkBlue') },
-  ]
-  // Split by ground, in the order THEMES already lists them, so the two rows
-  // shown while following the system stay consistent with the flat picker.
-  const LIGHT_THEMES = THEMES.filter(({ value }) => isLightThemeMode(value))
-  const DARK_THEMES = THEMES.filter(({ value }) => isDarkThemeMode(value))
 
   const NETWORK_PROXY_MODES: Array<{ value: NetworkProxyMode; label: string; description: string }> = [
     {
@@ -411,99 +371,6 @@ export function GeneralSettings({ phoneAutomation }: { phoneAutomation?: PhoneAu
     }
   }
 
-  const effectiveRetentionDays = cleanupPeriodDays ?? DEFAULT_CLEANUP_PERIOD_DAYS
-  const parsedRetentionDays = (() => {
-    const trimmed = retentionInput.trim()
-    if (!/^\d+$/.test(trimmed)) return null
-    const days = Number(trimmed)
-    if (!Number.isInteger(days) || days < 0 || days > MAX_CLEANUP_PERIOD_DAYS) return null
-    return days
-  })()
-  const retentionInputError =
-    retentionInput.trim().length === 0
-      ? t('settings.general.sessionRetentionRequired')
-      : parsedRetentionDays === null
-        ? t('settings.general.sessionRetentionRange', { max: String(MAX_CLEANUP_PERIOD_DAYS) })
-        : null
-  const retentionDirty =
-    parsedRetentionDays !== null && parsedRetentionDays !== effectiveRetentionDays
-
-  /**
-   * Changing the retention period deletes transcripts immediately, so the save
-   * button never saves directly. It first asks the server for a dry-run count
-   * and only then opens the dialog with the blast radius already on screen —
-   * the dialog can therefore never be confirmed before the count is known.
-   */
-  const openRetentionConfirm = async () => {
-    if (parsedRetentionDays === null) {
-      setRetentionSaveError(
-        retentionInputError ??
-          t('settings.general.sessionRetentionRange', {
-            max: String(MAX_CLEANUP_PERIOD_DAYS),
-          }),
-      )
-      return
-    }
-    const days = parsedRetentionDays
-    const requestId = ++retentionPreviewRequestId.current
-    setRetentionSaveError(null)
-    setRetentionPreviewFiles(null)
-    setRetentionPreviewLoading(true)
-    try {
-      const preview = await settingsApi.cleanupSessions(days, true)
-      if (requestId !== retentionPreviewRequestId.current) return
-      setRetentionPreviewFiles(preview.files)
-      setRetentionPendingDays(days)
-      setRetentionConfirmOpen(true)
-    } catch (error) {
-      if (requestId !== retentionPreviewRequestId.current) return
-      setRetentionSaveError(error instanceof Error ? error.message : String(error))
-    } finally {
-      if (requestId === retentionPreviewRequestId.current) {
-        setRetentionPreviewLoading(false)
-      }
-    }
-  }
-
-  const closeRetentionConfirm = () => {
-    if (retentionActionRunning) return
-    setRetentionConfirmOpen(false)
-    setRetentionPendingDays(null)
-    setRetentionSaveError(null)
-  }
-
-  const confirmRetentionChange = async () => {
-    if (retentionPendingDays === null) return
-    setRetentionActionRunning(true)
-    setRetentionSaveError(null)
-    try {
-      await setCleanupPeriodDays(retentionPendingDays)
-      const result = await settingsApi.cleanupSessions(retentionPendingDays)
-      setRetentionConfirmOpen(false)
-      setRetentionPendingDays(null)
-      addToast({
-        type: 'success',
-        message:
-          result.errors > 0
-            ? t('settings.general.sessionRetentionSavedPartial', {
-                count: String(result.files),
-                errors: String(result.errors),
-              })
-            : t('settings.general.sessionRetentionSaved', {
-                count: String(result.files),
-              }),
-      })
-      void useSessionStore.getState().fetchSessions()
-    } catch (error) {
-      // Keep the dialog open: the error is rendered inside it and the target
-      // value stays pinned, so confirming again retries the same change even if
-      // the failed save already rolled the store back.
-      setRetentionSaveError(error instanceof Error ? error.message : String(error))
-    } finally {
-      setRetentionActionRunning(false)
-    }
-  }
-
   const openDataDirectory = async () => {
     if (!activeConfigDir) return
     setStorageOpenError(null)
@@ -529,28 +396,25 @@ export function GeneralSettings({ phoneAutomation }: { phoneAutomation?: PhoneAu
   const uiZoomShortcuts = (
     <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs leading-[1.5] text-[var(--color-text-tertiary)]">
       <span>{t('settings.general.uiZoomShortcutHint')}</span>
-      <span className="inline-flex items-center gap-1">
-        <span className="text-[var(--color-text-secondary)]">{t('settings.general.uiZoomShortcutMac')}</span>
-        <kbd className="settings-zoom-kbd">⌘</kbd>
-        <kbd className="settings-zoom-kbd">+</kbd>
-        <span>/</span>
-        <kbd className="settings-zoom-kbd">⌘</kbd>
-        <kbd className="settings-zoom-kbd">-</kbd>
-        <span>/</span>
-        <kbd className="settings-zoom-kbd">⌘</kbd>
-        <kbd className="settings-zoom-kbd">0</kbd>
-      </span>
-      <span className="inline-flex items-center gap-1">
-        <span className="text-[var(--color-text-secondary)]">{t('settings.general.uiZoomShortcutWindows')}</span>
-        <kbd className="settings-zoom-kbd">Ctrl</kbd>
-        <kbd className="settings-zoom-kbd">+</kbd>
-        <span>/</span>
-        <kbd className="settings-zoom-kbd">Ctrl</kbd>
-        <kbd className="settings-zoom-kbd">-</kbd>
-        <span>/</span>
-        <kbd className="settings-zoom-kbd">Ctrl</kbd>
-        <kbd className="settings-zoom-kbd">0</kbd>
-      </span>
+      {[
+        { platform: t('settings.general.uiZoomShortcutMac'), modifier: '⌘' },
+        { platform: t('settings.general.uiZoomShortcutWindows'), modifier: 'Ctrl' },
+      ].map(({ platform, modifier }) => (
+        <span key={modifier} className="inline-flex min-w-0 max-w-full flex-wrap items-center gap-1">
+          <span className="text-[var(--color-text-secondary)]">{platform}</span>
+          <span className="inline-flex min-w-0 flex-wrap items-center gap-1">
+            {['+', '-', '0'].map(key => (
+              <span key={key} className="inline-flex items-center gap-1">
+                <span className="inline-flex items-center gap-1">
+                  <kbd className="settings-zoom-kbd">{modifier}</kbd>
+                  <kbd className="settings-zoom-kbd">{key}</kbd>
+                </span>
+                {key !== '0' && <span aria-hidden="true">/</span>}
+              </span>
+            ))}
+          </span>
+        </span>
+      ))}
       <span>{t('settings.general.uiZoomShortcutResetHint')}</span>
     </div>
   )
@@ -559,66 +423,47 @@ export function GeneralSettings({ phoneAutomation }: { phoneAutomation?: PhoneAu
     <SettingsSection title={t('settings.general.uiZoom')} description={t('settings.general.uiZoomDescription')}>
       <SettingsGroup>
         <SettingsBlock className="space-y-3">
-          <div
-            className={`settings-zoom-control flex items-center gap-3 ${isUiZoomDragging ? 'is-dragging' : ''}`}
-            style={{ '--settings-zoom-range-progress': uiZoomRangeProgress } as CSSProperties}
-          >
-            <div className="settings-zoom-range-wrap min-w-0 flex-1">
-              <div className="settings-zoom-preview" aria-hidden="true">
-                {uiZoomPercent}%
-              </div>
-              <input
-                type="range"
-                aria-label={t('settings.general.uiZoom')}
-                min={UI_ZOOM_MIN}
-                max={UI_ZOOM_MAX}
-                step={UI_ZOOM_STEP}
-                value={uiZoomDraft}
-                onPointerDown={() => {
-                  setUiZoomDraggingState(true)
-                }}
-                onPointerUp={(e) => commitUiZoom(e.currentTarget.valueAsNumber)}
-                onPointerCancel={() => {
-                  setUiZoomDraggingState(false)
-                  setUiZoomDraft(uiZoom)
-                }}
-                onChange={(e) => {
-                  const nextZoom = Number.isFinite(e.currentTarget.valueAsNumber)
-                    ? e.currentTarget.valueAsNumber
-                    : UI_ZOOM_DEFAULT
-                  setUiZoomDraft(nextZoom)
-                  if (!isUiZoomDraggingRef.current) {
-                    setUiZoom(nextZoom)
-                  }
-                }}
-                onBlur={(e) => {
-                  if (uiZoomDraft !== uiZoom) {
-                    commitUiZoom(e.currentTarget.valueAsNumber)
-                  } else {
-                    setUiZoomDraggingState(false)
-                  }
-                }}
-                className="settings-zoom-range w-full"
-              />
-            </div>
-            <span className="w-11 shrink-0 text-right font-mono text-xs tabular-nums text-[var(--color-text-secondary)]">
-              {uiZoomPercent}%
-            </span>
-            <Button
-              variant="secondary"
-              size="sm"
-              className="shrink-0"
-              aria-label={t('settings.general.uiZoomReset')}
-              title={t('settings.general.uiZoomReset')}
-              onClick={() => {
-                setIsUiZoomDragging(false)
-                setUiZoomDraft(UI_ZOOM_DEFAULT)
-                setUiZoom(UI_ZOOM_DEFAULT)
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+            <SettingsRange
+              label={t('settings.general.uiZoom')}
+              min={UI_ZOOM_MIN}
+              max={UI_ZOOM_MAX}
+              step={UI_ZOOM_STEP}
+              value={uiZoomDraft}
+              valueText={`${uiZoomPercent}%`}
+              className="flex-[1_1_9rem]"
+              preview={isUiZoomDragging ? 'dragging' : 'idle'}
+              onPointerDown={() => setUiZoomDraggingState(true)}
+              onPointerUp={event => commitUiZoom(event.currentTarget.valueAsNumber)}
+              onPointerCancel={() => {
+                setUiZoomDraggingState(false)
+                setUiZoomDraft(uiZoom)
               }}
-              icon={<RotateCw size={12} strokeWidth={2} aria-hidden="true" />}
-            >
-              100%
-            </Button>
+              onChange={value => {
+                const nextZoom = Number.isFinite(value) ? value : UI_ZOOM_DEFAULT
+                setUiZoomDraft(nextZoom)
+                if (!isUiZoomDraggingRef.current) setUiZoom(nextZoom)
+              }}
+              onBlur={event => {
+                if (uiZoomDraft !== uiZoom) commitUiZoom(event.currentTarget.valueAsNumber)
+                else setUiZoomDraggingState(false)
+              }}
+            />
+            <div className="ml-auto flex max-w-full flex-wrap items-center justify-end gap-3">
+              <span className="w-11 shrink-0 text-right font-mono text-xs tabular-nums text-[var(--color-text-secondary)]">
+                {uiZoomPercent}%
+              </span>
+              <Button
+                variant="secondary"
+                size="sm"
+                aria-label={t('settings.general.uiZoomReset')}
+                title={t('settings.general.uiZoomReset')}
+                onClick={() => commitUiZoom(UI_ZOOM_DEFAULT)}
+                icon={<RotateCw size={12} strokeWidth={2} aria-hidden="true" />}
+              >
+                100%
+              </Button>
+            </div>
           </div>
           {uiZoomShortcuts}
         </SettingsBlock>
@@ -649,67 +494,9 @@ export function GeneralSettings({ phoneAutomation }: { phoneAutomation?: PhoneAu
         </div>
       )}
 
-      {/* Theme. The six palettes stay, drawn as cards; following the system
-          splits them into the ground each OS mode returns to. */}
       <SettingsSection title={t('settings.general.appearanceTitle')} description={t('settings.general.appearanceDescription')}>
         <SettingsGroup>
-          <SettingsBlock className="px-4 py-4">
-            {followSystemTheme ? (
-              <div className="flex flex-col gap-4">
-                <div>
-                  <p className="mb-2 text-xs text-[var(--color-text-tertiary)]">
-                    {t('settings.general.appearance.lightThemeLabel')}
-                  </p>
-                  <div className={`grid grid-cols-4 gap-3 ${THEME_GRID_WIDTH}`}>
-                    {LIGHT_THEMES.map(({ value, label }) => (
-                      <ThemeCard
-                        key={value}
-                        theme={value}
-                        label={label}
-                        selected={!custom && lightTheme === value}
-                        onSelect={() => void setTheme(value)}
-                      />
-                    ))}
-                  </div>
-                </div>
-                <div>
-                  <p className="mb-2 text-xs text-[var(--color-text-tertiary)]">
-                    {t('settings.general.appearance.darkThemeLabel')}
-                  </p>
-                  <div className={`grid grid-cols-4 gap-3 ${THEME_GRID_WIDTH}`}>
-                    {DARK_THEMES.map(({ value, label }) => (
-                      <ThemeCard
-                        key={value}
-                        theme={value}
-                        label={label}
-                        selected={!custom && darkTheme === value}
-                        onSelect={() => void setTheme(value)}
-                      />
-                    ))}
-                  </div>
-                </div>
-              </div>
-            ) : (
-              <div className={`grid grid-cols-3 gap-3.5 ${THEME_GRID_WIDTH}`}>
-                {THEMES.map(({ value, label }) => (
-                  <ThemeCard
-                    key={value}
-                    theme={value}
-                    label={label}
-                    selected={!custom && theme === value}
-                    onSelect={() => void setTheme(value)}
-                  />
-                ))}
-              </div>
-            )}
-          </SettingsBlock>
-          <SettingsSwitchRow
-            title={t('settings.general.appearance.followSystem')}
-            description={t('settings.general.appearance.followSystemHint')}
-            checked={followSystemTheme}
-            disabled={themePending}
-            onChange={setFollowSystemTheme}
-          />
+          <AppearancePicker />
           <WorkbenchSettings mobile={!!workspace} />
         </SettingsGroup>
       </SettingsSection>
@@ -734,7 +521,7 @@ export function GeneralSettings({ phoneAutomation }: { phoneAutomation?: PhoneAu
               items={RESPONSE_LANGUAGES}
               value={responseLanguage}
               onChange={value => void saveResponseLanguage(value)}
-              portal={!!workspace}
+              label={t('settings.general.responseLangTitle')}
               className="max-w-full"
               width="min(280px, calc(100vw - 16px))"
               maxHeight={320}
@@ -1167,63 +954,7 @@ export function GeneralSettings({ phoneAutomation }: { phoneAutomation?: PhoneAu
         accepts them with the desktop process token, so a paired phone browser
         would only ever see a 403 here.
       */}
-      {!isTouchH5Document() && (
-        <SettingsSection title={t('settings.general.sessionRetentionTitle')} description={t('settings.general.sessionRetentionDescription')}>
-          <SettingsGroup>
-            <SettingsRow
-              title={t('settings.general.sessionRetentionLabel')}
-              htmlFor="session-retention-days"
-              descriptionId="session-retention-help"
-              description={(
-                <>
-                  <span className="text-[var(--color-text-secondary)]">
-                    {effectiveRetentionDays === 0
-                      ? t('settings.general.sessionRetentionCurrentOff')
-                      : t('settings.general.sessionRetentionCurrent', { days: String(effectiveRetentionDays) })}
-                  </span>
-                  {' · '}
-                  {retentionInputError
-                    ? <span className="text-[var(--color-error)]">{retentionInputError}</span>
-                    : <span>{t('settings.general.sessionRetentionHint')}</span>}
-                </>
-              )}
-              footer={retentionSaveError ? (
-                <p className="text-xs text-[var(--color-error)]">{retentionSaveError}</p>
-              ) : undefined}
-            >
-              <NumberField
-                id="session-retention-days"
-                unit={t('settings.general.sessionRetentionUnit')}
-                min={0}
-                max={MAX_CLEANUP_PERIOD_DAYS}
-                value={retentionInput}
-                invalid={!!retentionInputError}
-                describedBy="session-retention-help"
-                onChange={(nextValue) => {
-                  if (!/^\d*$/.test(nextValue)) return
-                  setRetentionInput(nextValue)
-                  setRetentionSaveError(null)
-                }}
-              />
-              <Button
-                size="base"
-                variant="secondary"
-                className="whitespace-nowrap"
-                disabled={
-                  !retentionDirty ||
-                  !!retentionInputError ||
-                  retentionActionRunning ||
-                  retentionPreviewLoading
-                }
-                loading={retentionPreviewLoading || retentionActionRunning}
-                onClick={() => void openRetentionConfirm()}
-              >
-                {t('settings.general.sessionRetentionSave')}
-              </Button>
-            </SettingsRow>
-          </SettingsGroup>
-        </SettingsSection>
-      )}
+      {!isTouchH5Document() && <SessionRetentionSettings key={connection} owner={owner} />}
 
       {isDesktopRuntime() && (
         <SettingsSection title={t('settings.general.storageTitle')}>
@@ -1270,37 +1001,6 @@ export function GeneralSettings({ phoneAutomation }: { phoneAutomation?: PhoneAu
         confirmVariant="primary"
         loading={promptSuggestionsSaving}
       />
-      <ConfirmDialog
-        open={retentionConfirmOpen}
-        onClose={closeRetentionConfirm}
-        onConfirm={() => void confirmRetentionChange()}
-        title={t('settings.general.sessionRetentionConfirmTitle')}
-        body={(
-          <div className="space-y-2 text-[13px] leading-6">
-            <p>
-              {retentionPendingDays === 0
-                ? t('settings.general.sessionRetentionConfirmDisable')
-                : t('settings.general.sessionRetentionConfirmDelete', {
-                    days: String(retentionPendingDays ?? effectiveRetentionDays),
-                  })}
-            </p>
-            <p className="text-[var(--color-text-tertiary)]">
-              {retentionPreviewFiles === null
-                ? t('settings.general.sessionRetentionPreviewUnavailable')
-                : t('settings.general.sessionRetentionPreview', {
-                    count: String(retentionPreviewFiles),
-                  })}
-            </p>
-            {retentionSaveError && (
-              <p className="text-[var(--color-error)]">{retentionSaveError}</p>
-            )}
-          </div>
-        )}
-        confirmLabel={t('settings.general.sessionRetentionConfirmAction')}
-        cancelLabel={t('common.cancel')}
-        confirmVariant="danger"
-        loading={retentionActionRunning}
-      />
     </>
   )
 
@@ -1313,112 +1013,10 @@ export function GeneralSettings({ phoneAutomation }: { phoneAutomation?: PhoneAu
   )
 }
 
-/**
- * The swatches are previews, not content, so they keep the size they were drawn
- * at (about 190px across three columns) however wide the settings frame grows,
- * rather than swelling into 330px posters on a large display. The grid sits at
- * the start of its block, the way the rows' labels do.
- */
-const THEME_GRID_WIDTH = 'max-w-[600px] max-sm:grid-cols-2'
-
-/**
- * A palette card. The miniature is painted from the palette's own source
- * variables: `data-theme` re-declares the `--cc-*` ramp on the swatch, so it
- * shows the real colours of that theme without copying a single value here.
- * The selection ring and frame use the app's current tokens, which the swatch
- * inherits because the semantic layer resolves them on the root.
- */
-function ThemeCard({ theme, label, selected, onSelect }: {
-  theme: ThemeMode
-  label: string
-  selected: boolean
-  onSelect: () => void
-}) {
-  return (
-    <button
-      type="button"
-      aria-pressed={selected}
-      onClick={onSelect}
-      className="group grid min-w-0 justify-items-center gap-2 rounded-[var(--radius-md)] text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--color-surface-container-lowest)]"
-    >
-      <span
-        aria-hidden="true"
-        data-theme={theme}
-        className={cx(
-          'grid aspect-[16/10] w-full grid-cols-[28%_1fr] overflow-hidden rounded-[var(--radius-md)] transition-shadow duration-150',
-          selected
-            ? 'shadow-[0_0_0_2px_var(--color-brand)]'
-            : 'shadow-[inset_0_0_0_1px_var(--color-outline)] group-hover:shadow-[inset_0_0_0_1px_var(--color-border-strong)]',
-        )}
-      >
-        <span className="flex flex-col gap-1 bg-[var(--cc-s0)] px-[16%] pt-[26%]">
-          <span className="h-[3px] rounded-full bg-[var(--cc-bd2)]" />
-          <span className="h-[3px] w-2/3 rounded-full bg-[var(--cc-bd)]" />
-          <span className="h-[3px] w-3/4 rounded-full bg-[var(--cc-bd)]" />
-        </span>
-        <span className="flex flex-col gap-1.5 bg-[var(--cc-bg)] px-[14%] pb-[12%] pt-[20%]">
-          <span className="h-[3px] w-3/5 rounded-full bg-[var(--cc-t3)]" />
-          <span className="h-[3px] rounded-full bg-[var(--cc-bd2)]" />
-          <span className="h-[3px] w-4/5 rounded-full bg-[var(--cc-bd2)]" />
-          <span className="mt-auto h-2 w-2 self-end rounded-full bg-[var(--cc-ac)]" />
-        </span>
-      </span>
-      <span
-        className={cx(
-          'max-w-full truncate',
-          selected
-            ? 'font-medium text-[var(--color-text-primary)]'
-            : 'text-[var(--color-text-secondary)] group-hover:text-[var(--color-text-primary)]',
-        )}
-      >
-        {label}
-      </span>
-    </button>
-  )
-}
-
 function StorageNotice({ children }: { children: ReactNode }) {
   return (
     <div className="rounded-[var(--radius-md)] bg-[var(--color-warning-container)] px-3 py-2 text-xs leading-[1.5] text-[var(--color-on-warning-container)]">
       {children}
-    </div>
-  )
-}
-
-/**
- * A short whole-number field with its unit inside the box. Built on `Input`;
- * the invalid border comes from `aria-invalid` because the error text lives in
- * the row's description line, not under the field.
- */
-function NumberField({ id, unit, min, max, value, invalid, describedBy, onChange }: {
-  id: string
-  unit: string
-  min: number
-  max: number
-  value: string
-  invalid: boolean
-  describedBy: string
-  onChange: (value: string) => void
-}) {
-  return (
-    <div className="relative w-[120px]">
-      <Input
-        id={id}
-        type="number"
-        size="md"
-        min={min}
-        max={max}
-        step={1}
-        inputMode="numeric"
-        value={value}
-        aria-invalid={invalid ? true : undefined}
-        aria-describedby={describedBy}
-        onChange={(event) => onChange(event.currentTarget.value)}
-        className="pr-9 tabular-nums aria-[invalid=true]:border-[var(--color-error)]"
-      />
-      <span className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-xs text-[var(--color-text-tertiary)]">
-        {unit}
-      </span>
     </div>
   )
 }

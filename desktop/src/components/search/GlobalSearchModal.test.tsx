@@ -1,8 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { useState } from 'react'
 import '@testing-library/jest-dom'
 
 import { GlobalSearchModal } from './GlobalSearchModal'
+import { Button } from '@/components/ui/Button'
+import { Modal } from '@/components/ui/Modal'
+import { useKeyboardShortcuts } from '@/hooks/useKeyboardShortcuts'
 import { useSessionStore } from '../../stores/sessionStore'
 import { useTabStore } from '../../stores/tabStore'
 import { useSettingsStore } from '../../stores/settingsStore'
@@ -75,6 +80,83 @@ afterEach(() => {
 })
 
 describe('GlobalSearchModal', () => {
+  it('loops Tab over live results and restores the opener on Escape from the close action', async () => {
+    const user = userEvent.setup()
+    const onClose = vi.fn()
+    const navigate = vi.fn()
+    function SearchHost() {
+      const [open, setOpen] = useState(false)
+      return (
+        <>
+          <Button onClick={() => setOpen(true)}>Search</Button>
+          <Button onClick={navigate}>Behind search</Button>
+          <GlobalSearchModal open={open} onClose={() => { onClose(); setOpen(false) }} />
+        </>
+      )
+    }
+    useSessionStore.setState({ sessions: [makeSession('recent', 'Recent')] })
+    render(<SearchHost />)
+    const opener = screen.getByRole('button', { name: 'Search' })
+    await user.click(opener)
+    const input = screen.getByRole('searchbox')
+    await waitFor(() => expect(input).toHaveFocus())
+    await user.tab({ shift: true })
+    expect(screen.getByRole('option')).toHaveFocus()
+    await user.tab()
+    expect(input).toHaveFocus()
+    act(() => useSessionStore.setState({ sessions: [] }))
+    await user.tab({ shift: true })
+    expect(screen.getByRole('button', { name: 'Close' })).toHaveFocus()
+    await user.keyboard('{Escape}')
+    expect(onClose).toHaveBeenCalledOnce()
+    expect(opener).toHaveFocus()
+    expect(navigate).not.toHaveBeenCalled()
+  })
+
+  it('keeps search open under a nested decision and handles one Escape per layer', async () => {
+    const user = userEvent.setup()
+    const closeDecision = vi.fn()
+    const initialModal = useUIStore.getState().activeModal
+    function SearchHost({ decision }: { decision: boolean }) {
+      useKeyboardShortcuts()
+      const open = useUIStore(state => state.activeModal === 'globalSearch')
+      return (
+        <>
+          <Button onClick={() => useUIStore.getState().openModal('globalSearch')}>Search</Button>
+          <GlobalSearchModal open={open} onClose={useUIStore.getState().closeModal} />
+          <Modal open={decision} title="Confirm" onClose={closeDecision}>Decision</Modal>
+        </>
+      )
+    }
+    try {
+      useUIStore.setState({ activeModal: null })
+      const view = render(<SearchHost decision={false} />)
+      const opener = screen.getByRole('button', { name: 'Search' })
+      await user.click(opener)
+      const input = screen.getByRole('searchbox')
+      await waitFor(() => expect(input).toHaveFocus())
+      fireEvent.compositionStart(input)
+      fireEvent.keyDown(input, { key: 'Escape' })
+      fireEvent.compositionEnd(input)
+      expect(input).toHaveFocus()
+      view.rerender(<SearchHost decision />)
+      const decision = screen.getByRole('dialog', { name: 'Confirm' })
+      await user.tab({ shift: true })
+      expect(within(decision).getByRole('button')).toHaveFocus()
+      await user.keyboard('{Escape}')
+      expect(closeDecision).toHaveBeenCalledOnce()
+      expect(input).toBeInTheDocument()
+      view.rerender(<SearchHost decision={false} />)
+      expect(input).toHaveFocus()
+      await user.keyboard('{Escape}')
+      expect(screen.queryByRole('dialog')).toBeNull()
+      expect(opener).toHaveFocus()
+    } finally {
+      cleanup()
+      useUIStore.setState({ activeModal: initialModal })
+    }
+  })
+
   it('matches project titles and normalized paths locally and opens the project with Enter', () => {
     const onProject = vi.fn()
     const onClose = vi.fn()

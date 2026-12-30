@@ -28,7 +28,6 @@ import {
   Route,
   Search,
   SearchX,
-  Shrink,
   Wrench,
 } from 'lucide-react'
 import { getPhoneWorkspace } from '../../lib/phoneWorkspace'
@@ -52,11 +51,25 @@ import { SettingsPageHeader, SettingsPill } from '@/components/settings/Settings
 import { Dropdown } from '@/components/ui/Dropdown'
 import { SegmentedControl } from '@/components/ui/SegmentedControl'
 import { Tooltip } from '@/components/ui/Tooltip'
-import type { SavedProvider, UpdateProviderInput, ProviderTestResult, ModelMapping, Model1mSupport, ApiFormat, ModelApiFormat, ProviderAuthStrategy, ProviderModelInfo, ProviderModelsErrorCode, ProviderProxyMode } from '../../types/provider'
+import type { SavedProvider, UpdateProviderInput, ProviderTestResult, ModelMapping, Model1mSupport, ApiFormat, ModelApiFormat, ProviderAuthStrategy, ProviderModelInfo, ProviderModelsErrorCode, ProviderProxyConfig, ProviderProxyMode } from '../../types/provider'
 import { groupProviderModels, hasPhoneProviderKey, needsSiHubLogin, providerModelsErrorKey, usesPairedProviderApi } from '../../lib/providerModels'
 import { resolveModelApiFormat } from '../../../../src/shared/modelApiFormats'
 import { hasProjectedCatalog, isAccountCatalog } from '../../../../src/shared/pairedProviderCatalog'
-import { apply1mSupportToContextInput, apply1mSupportToContextInputs, getAutoCompactWindowErrorKey, getModelContextWindowErrorKey, MODEL_SLOTS, parseAutoCompactWindowInput, parseModelContextWindowsInput, type ModelContextInputs, type ModelSlot } from '../../lib/providerModelContext'
+import { baseProviderModelId as stripModel1mMarker } from '../../../../src/shared/providerModelSlots'
+import {
+  getAutoCompactWindowErrorKey,
+  getModelContextWindowErrorKey,
+  MODEL_1M_CONTEXT_WINDOW,
+  MODEL_SLOTS,
+  modelContextDraft,
+  modelContextKey,
+  parseAutoCompactWindowInput,
+  parseModelContextWindowsInput,
+  resolveModelContext,
+  shouldFill1mContextWindow,
+  type ModelContextDraft,
+  type ModelSlot,
+} from '../../lib/providerModelContext'
 import type { ProviderPreset } from '../../types/providerPreset'
 import { normalizeProviderBaseUrl, presetMatchesBaseUrl, selectableProviderPresets } from '../../config/providerPresets'
 import { isValidHttpProxyUrl } from './shared'
@@ -131,6 +144,14 @@ const MODEL_SLOT_LABEL_KEYS: Record<ModelSlot, TranslationKey> = {
   haiku: 'settings.providers.haikuModel',
   sonnet: 'settings.providers.sonnetModel',
   opus: 'settings.providers.opusModel',
+}
+
+const MODEL_CONTEXT_LABEL_KEYS: Record<ModelSlot, TranslationKey> = {
+  main: 'settings.providers.mainContextWindow',
+  fable: 'settings.providers.fableContextWindow',
+  haiku: 'settings.providers.haikuContextWindow',
+  sonnet: 'settings.providers.sonnetContextWindow',
+  opus: 'settings.providers.opusContextWindow',
 }
 
 function defaultProviderOrder(providers: SavedProvider[]): string[] {
@@ -1219,58 +1240,8 @@ function inferAuthStrategyFromEnv(env: Record<string, string>): ProviderAuthStra
   return null
 }
 
-function getPresetContextInputValue(model: string | undefined, preset: ProviderPreset): string {
-  const trimmedModel = model?.trim()
-  if (!trimmedModel) return ''
-  const value = preset.modelContextWindows?.[trimmedModel]
-  return value !== undefined ? String(value) : ''
-}
-
-function getModelContextInputValue(
-  model: string | undefined,
-  preset: ProviderPreset,
-  provider?: SavedProvider,
-): string {
-  const trimmedModel = model?.trim()
-  if (!trimmedModel) return ''
-  const saved = provider?.modelContextWindows?.[trimmedModel]
-  if (saved !== undefined) return String(saved)
-  return getPresetContextInputValue(trimmedModel, preset)
-}
-
-function getModelContextInputs(
-  models: ModelMapping,
-  preset: ProviderPreset,
-  provider?: SavedProvider,
-): ModelContextInputs {
-  const inputs = {} as ModelContextInputs
-  for (const slot of MODEL_SLOTS) {
-    inputs[slot] = getModelContextInputValue(models[slot], preset, provider)
-  }
-  return inputs
-}
-
-function buildModelContextWindows(
-  models: ModelMapping,
-  inputs: ModelContextInputs,
-): Record<string, number> {
-  const windows: Record<string, number> = {}
-  for (const slot of MODEL_SLOTS) {
-    const model = models[slot]?.trim()
-    const parsed = parseModelContextWindowsInput(inputs[slot])
-    if (model && parsed !== undefined) {
-      windows[model] = parsed
-    }
-  }
-  return windows
-}
-
 function hasModel1mMarker(model: string): boolean {
   return /\[1m\]$/i.test(model.trim()) || /:1m$/i.test(model.trim())
-}
-
-function stripModel1mMarker(model: string): string {
-  return model.trim().replace(/\[1m\]$/i, '').replace(/:1m$/i, '').trim()
 }
 
 function stripModel1mMarkers(models: ModelMapping): ModelMapping {
@@ -1289,7 +1260,7 @@ function getInitialModel1mSupport(
 ): Model1mSupport {
   return {
     main: provider?.model1mSupport?.main === true || hasModel1mMarker(models.main),
-    fable: provider?.model1mSupport?.fable === true || (models.fable ? hasModel1mMarker(models.fable) : false),
+    fable: !!models.fable?.trim() && (provider?.model1mSupport?.fable === true || hasModel1mMarker(models.fable)),
     haiku: provider?.model1mSupport?.haiku === true || hasModel1mMarker(models.haiku),
     sonnet: provider?.model1mSupport?.sonnet === true || hasModel1mMarker(models.sonnet),
     opus: provider?.model1mSupport?.opus === true || hasModel1mMarker(models.opus),
@@ -1464,6 +1435,29 @@ function updateSettingsJsonAutoCompactWindow(raw: string, value: string): string
   }
 }
 
+function readModelContextWindowsEnv(raw: unknown, translate: Translate): Record<string, number> {
+  if (raw === undefined || raw === '') return {}
+  const windows: unknown = typeof raw === 'string' ? JSON.parse(raw) : raw
+  if (!windows || typeof windows !== 'object' || Array.isArray(windows)) {
+    throw new Error(MODEL_CONTEXT_WINDOWS_ENV_KEY)
+  }
+  for (const [model, value] of Object.entries(windows)) {
+    if (!modelContextKey(model)) throw new Error(MODEL_CONTEXT_WINDOWS_ENV_KEY)
+    if (typeof value !== 'number' || !Number.isInteger(value)) {
+      throw new Error(translate('settings.providers.modelContextWindowNumberError'))
+    }
+    if (getModelContextWindowErrorKey(String(value))) {
+      throw new Error(translate('settings.providers.modelContextWindowRangeError'))
+    }
+  }
+  return windows as Record<string, number>
+}
+
+function applyModelContextWindowsEnv(env: Record<string, unknown>, windows: Record<string, number>) {
+  if (Object.keys(windows).length) env[MODEL_CONTEXT_WINDOWS_ENV_KEY] = JSON.stringify(windows)
+  else delete env[MODEL_CONTEXT_WINDOWS_ENV_KEY]
+}
+
 function updateSettingsJsonModelContextWindows(
   raw: string,
   modelContextWindows: Record<string, number>,
@@ -1474,11 +1468,7 @@ function updateSettingsJsonModelContextWindows(
       ? parsed.env
       : {}
     const env = { ...existingEnv }
-    if (Object.keys(modelContextWindows).length > 0) {
-      env[MODEL_CONTEXT_WINDOWS_ENV_KEY] = JSON.stringify(modelContextWindows)
-    } else {
-      delete env[MODEL_CONTEXT_WINDOWS_ENV_KEY]
-    }
+    applyModelContextWindowsEnv(env, modelContextWindows)
     parsed.env = env
     return JSON.stringify(parsed, null, 2)
   } catch {
@@ -1592,7 +1582,9 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
   const addToast = useUIStore((s) => s.addToast)
   const t = useTranslation()
   const baseUrlInputId = useId()
-  const proxyUrlInputId = useId()
+  const apiKeyInputId = useId()
+  const contextFieldsId = useId()
+  const contextSummaryId = useId()
   const jsonHintId = useId()
 
   const touch = isTouchH5Document()
@@ -1672,10 +1664,6 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
     provider?.models ?? initialPreset.defaultModels,
     provider,
   )
-  const initialModelContextInputs = apply1mSupportToContextInputs(
-    getModelContextInputs(initialModels, initialPreset, provider),
-    initialModel1mSupport,
-  )
 
   const [selectedPreset, setSelectedPreset] = useState<ProviderPreset>(initialPreset)
   const [name, setName] = useState(
@@ -1701,12 +1689,22 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
   // Older LAN responses may still include credentials. Leave untouched fields on the host.
   const keepRemoteProxy = browserMode && mode === 'edit' &&
     proxyMode === (provider?.proxy?.mode ?? 'follow_global') && proxyUrl === ''
-  const proxyUrlInvalid = proxyMode === 'manual' && proxyUrl.trim() !== '' && !isValidHttpProxyUrl(proxyUrl.trim())
+  const proxyUrlInvalid = !keepRemoteProxy && proxyMode === 'manual' && !isValidHttpProxyUrl(proxyUrl)
+  const proxyFormValue: ProviderProxyConfig | null = proxyMode === 'manual'
+    ? { mode: proxyMode, url: proxyUrl.trim() }
+    : proxyMode === 'direct' ? { mode: proxyMode } : null
   const [notes, setNotes] = useState(provider?.notes ?? '')
   const [compatibility, setCompatibility] = useState(() => compatibilityForm(provider?.requestCompatibility))
   const [models, setModels] = useState<ModelMapping>(initialModels)
   const [model1mSupport, setModel1mSupport] = useState<Model1mSupport>(initialModel1mSupport)
-  const [modelContextInputs, setModelContextInputs] = useState<ModelContextInputs>(initialModelContextInputs)
+  const normalizedModels = normalizeModelMapping(models)
+  const [contextDraft, setContextDraft] = useState(() => modelContextDraft(normalizedModels, provider?.modelContextWindows))
+  const { inputs: modelContextInputs, windows: configuredContextWindows } = resolveModelContext(
+    normalizedModels,
+    model1mSupport,
+    selectedPreset.modelContextWindows,
+    contextDraft,
+  )
   const [autoCompactWindow, setAutoCompactWindow] = useState(
     provider?.autoCompactWindow !== undefined
       ? String(provider.autoCompactWindow)
@@ -1758,7 +1756,7 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
     apiKey,
     models,
     model1mSupport,
-    modelContextInputs,
+    modelContextWindows: configuredContextWindows,
     autoCompactWindow,
     toolSearchEnabled,
     disableExperimentalBetas,
@@ -1789,7 +1787,7 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
           apiKey,
           models,
           model1mSupport,
-          modelContextInputs,
+          modelContextWindows,
           autoCompactWindow,
           toolSearchEnabled,
           disableExperimentalBetas,
@@ -1797,7 +1795,6 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
         } = providerSettingsRef.current
         const needsProxy = providerNeedsProxy(apiFormat, supportsNestedToolResultMedia)
         const autoCompactWindowEnv = autoCompactWindow.trim()
-        const modelContextWindows = buildModelContextWindows(models, modelContextInputs)
         const normalizedModels = normalizeModelMapping(models)
         const runtimeModels = applyModel1mSupportMapping(normalizedModels, model1mSupport)
         const existingEnv = (settings.env as Record<string, string>) || {}
@@ -1886,13 +1883,9 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
     setAuthStrategy(getPresetAuthStrategy(preset))
     const nextModels = stripModel1mMarkers(preset.defaultModels)
     const nextModel1mSupport = getInitialModel1mSupport(preset.defaultModels)
-    const nextModelContextInputs = apply1mSupportToContextInputs(
-      getModelContextInputs(nextModels, preset),
-      nextModel1mSupport,
-    )
     setModels(nextModels)
     setModel1mSupport(nextModel1mSupport)
-    setModelContextInputs(nextModelContextInputs)
+    setContextDraft(modelContextDraft(nextModels))
     setAutoCompactWindow(getPresetAutoCompactWindow(preset))
     setToolSearchEnabled(false)
     setToolSearchConfirmOpen(false)
@@ -1910,7 +1903,10 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
   const modelContextWindowErrorSlots = MODEL_SLOTS.filter((slot) => getModelContextWindowErrorKey(modelContextInputs[slot]))
   const compatibilityInvalid = invalidCompatibilityNumber(compatibility.maxOutputTokens)
     || (apiFormat !== 'anthropic' && invalidCompatibilityNumber(compatibility.outputTokenLimit))
-  const canSubmit = !compatibilityInvalid && !(!keepRemoteProxy && proxyMode === 'manual' && !isValidHttpProxyUrl(proxyUrl.trim())) && name.trim() && baseUrl.trim() && (keepSavedKey || hasCredential) && models.main.trim() && (!imageGeneration.enabled || imageGeneration.model.trim()) && !settingsJsonError && !autoCompactWindowErrorKey && modelContextWindowErrorSlots.length === 0
+  const canTestConnection = !proxyUrlInvalid && !compatibilityInvalid && !!baseUrl.trim()
+    && !!models.main.trim() && (keepSavedKey || hasCredential)
+  const canSubmit = canTestConnection && !!name.trim() && (!imageGeneration.enabled || !!imageGeneration.model.trim())
+    && !settingsJsonError && !autoCompactWindowErrorKey && modelContextWindowErrorSlots.length === 0
   const normalizedBaseUrl = normalizeProviderBaseUrl(baseUrl)
   const isPresetDefaultEndpoint = normalizedBaseUrl === normalizeProviderBaseUrl(echoFlowDraft ? echoFlowBaseUrl : selectedPreset.baseUrl)
   const apiKeyUrl = isPresetDefaultEndpoint ? selectedPreset.apiKeyUrl?.trim() : undefined
@@ -2005,9 +2001,8 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
   const toolSearchDescription = toolSearchUnsupported
     ? t('settings.providers.toolSearchUnsupported')
     : t('settings.providers.toolSearchDesc')
-  const configuredContextWindows = buildModelContextWindows(models, modelContextInputs)
   const configuredContextSummary = Object.entries(configuredContextWindows)
-    .filter(([model], index, entries) => entries.findIndex(([candidate]) => candidate === model) === index)
+    .filter(([model]) => MODEL_SLOTS.some(slot => normalizedModels[slot] === model))
     .map(([model, value]) => `${model}: ${formatContextWindow(value)}`)
   const parsedFallbackContextWindow = parseAutoCompactWindowInput(autoCompactWindow)
   const fallbackContextSummary = parsedFallbackContextWindow !== undefined
@@ -2094,61 +2089,45 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
     setSettingsJson((current) => updateSettingsJsonDisableExperimentalBetas(current, disabled))
   }
 
-  const handleModelChange = (slot: ModelSlot, value: string) => {
-    const hasMarker = hasModel1mMarker(value)
-    const nextModels = { ...models, [slot]: stripModel1mMarker(value) }
-    const nextModel1mSupport = hasMarker
-      ? { ...model1mSupport, [slot]: true }
-      : model1mSupport
-    const nextInputs = {
-      ...modelContextInputs,
-      [slot]: getModelContextInputValue(nextModels[slot], selectedPreset, provider),
-    }
-    const nextInputsWith1mSupport = apply1mSupportToContextInput(
-      nextInputs,
-      slot,
-      nextModel1mSupport[slot],
-      // The field was just re-derived for the new model id, so there is nothing
-      // left over from a previous 1M tick to revert.
-      nextInputs[slot],
-    )
+  const updateModelMapping = (nextModels: ModelMapping, nextSupport: Model1mSupport, nextDraft: ModelContextDraft) => {
+    const mapped = normalizeModelMapping(nextModels)
+    const { windows } = resolveModelContext(mapped, nextSupport, selectedPreset.modelContextWindows, nextDraft)
     setModels(nextModels)
-    setModel1mSupport(nextModel1mSupport)
-    setModelContextInputs(nextInputsWith1mSupport)
+    setModel1mSupport(nextSupport)
+    setContextDraft(nextDraft)
     setSettingsJson((current) => updateSettingsJsonModelContextWindows(
-      updateSettingsJsonModels(current, normalizeModelMapping(nextModels), nextModel1mSupport),
-      buildModelContextWindows(nextModels, nextInputsWith1mSupport),
+      updateSettingsJsonModels(current, mapped, nextSupport),
+      windows,
     ))
+  }
+  const handleModelChange = (slot: ModelSlot, value: string) => {
+    const nextModels = { ...models, [slot]: stripModel1mMarker(value) }
+    const nextSupport = { ...model1mSupport }
+    if (slot === 'fable' && !nextModels.fable) nextSupport.fable = false
+    else if (hasModel1mMarker(value)) nextSupport[slot] = true
+    updateModelMapping(nextModels, nextSupport, contextDraft)
   }
   const handleModel1mSupportChange = (slot: ModelSlot, enabled: boolean) => {
-    const nextModel1mSupport = { ...model1mSupport, [slot]: enabled }
-    // Rolls back to the preset window rather than the saved provider one: a
-    // provider saved while the box was ticked already holds the 1,000,000 the
-    // user is now taking back.
-    const nextInputs = apply1mSupportToContextInput(
-      modelContextInputs,
-      slot,
-      enabled,
-      getPresetContextInputValue(models[slot], selectedPreset),
-    )
-    setModel1mSupport(nextModel1mSupport)
-    setModelContextInputs(nextInputs)
-    setSettingsJson((current) => updateSettingsJsonModelContextWindows(
-      updateSettingsJsonModels(current, normalizeModelMapping(models), nextModel1mSupport),
-      buildModelContextWindows(models, nextInputs),
-    ))
+    const nextSupport = { ...model1mSupport, [slot]: enabled }
+    const key = modelContextKey(normalizedModels[slot])
+    const values = new Map(contextDraft.values)
+    const resetWindow = enabled
+      ? shouldFill1mContextWindow(modelContextInputs[slot])
+      : parseModelContextWindowsInput(modelContextInputs[slot]) === MODEL_1M_CONTEXT_WINDOW
+        && !MODEL_SLOTS.some(candidate => nextSupport[candidate] && modelContextKey(normalizedModels[candidate]) === key)
+    if (resetWindow) values.delete(key)
+    updateModelMapping(models, nextSupport, { ...contextDraft, values })
   }
   const handleModelContextWindowChange = (slot: ModelSlot, value: string) => {
-    const nextInputs = { ...modelContextInputs, [slot]: value }
-    setModelContextInputs(nextInputs)
-    setSettingsJson((current) => updateSettingsJsonModelContextWindows(
-      current,
-      buildModelContextWindows(models, nextInputs),
-    ))
+    const values = new Map(contextDraft.values).set(modelContextKey(normalizedModels[slot]), value)
+    const nextDraft = { ...contextDraft, values }
+    const { windows } = resolveModelContext(normalizedModels, model1mSupport, selectedPreset.modelContextWindows, nextDraft)
+    setContextDraft(nextDraft)
+    setSettingsJson((current) => updateSettingsJsonModelContextWindows(current, windows))
   }
   const hasModelsBaseUrl = Boolean(baseUrl.trim())
-  const hasModelsApiKey = environmentAuth || Boolean(apiKey.trim())
-  const canFetchModels = Boolean(echoFlowDraft) || (hasModelsBaseUrl && hasModelsApiKey)
+  const hasModelsApiKey = Boolean(echoFlowDraft) || environmentAuth || Boolean(apiKey.trim())
+  const canFetchModels = !proxyUrlInvalid && hasModelsApiKey && (Boolean(echoFlowDraft) || hasModelsBaseUrl)
   const handleFetchModels = async () => {
     if (!canFetchModels || isFetchingModels) return
     const requestId = modelsRequestRef.current + 1
@@ -2159,12 +2138,6 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
     try {
       // Upstream failures arrive as a resolved `ok: false`, so the catch below
       // only covers our own server being unreachable.
-      // Probe through the proxy this provider will actually use for chat.
-      const probeProxy = proxyMode === 'direct'
-        ? { mode: proxyMode }
-        : proxyMode === 'manual' && isValidHttpProxyUrl(proxyUrl.trim())
-          ? { mode: proxyMode, url: proxyUrl.trim() }
-          : undefined
       const result = echoFlowDraft
         ? await echoflowApi.fetchModelsFromToken({
             endpoint: echoFlowDraft.endpoint,
@@ -2175,7 +2148,7 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
             baseUrl: baseUrl.trim(),
             apiKey: apiKey.trim(),
             ...(apiFormat !== 'anthropic' && { apiFormat, authStrategy, presetId: selectedPreset.id }),
-            ...(probeProxy && { proxy: probeProxy }),
+            ...(proxyFormValue && { proxy: proxyFormValue }),
           })
       // The form moved on while we were probing — this answer describes a base
       // URL or key the user no longer has typed in.
@@ -2261,9 +2234,8 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
   const handleSubmit = async () => {
     if (!canSubmit || isSubmitting || owner.aborted) return
     const storedCompatibility = apiFormat === 'anthropic' ? parseAnthropicBudgetForm(compatibility) : parseCompatibilityForm(compatibility)
-    const normalizedModels = normalizeModelMapping(models)
     const parsedAutoCompactWindow = parseAutoCompactWindowInput(autoCompactWindow)
-    const parsedModelContextWindows = buildModelContextWindows(models, modelContextInputs)
+    const parsedModelContextWindows = configuredContextWindows
     const storedModel1mSupport = hasAnyModel1mSupport(model1mSupport)
       ? model1mSupport
       : undefined
@@ -2275,11 +2247,6 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
           ...(imageGeneration.apiKey.trim() ? { apiKey: imageGeneration.apiKey.trim() } : {}),
         }
       : undefined
-    const storedProxy = proxyMode === 'manual'
-      ? { mode: proxyMode, url: proxyUrl.trim() }
-      : proxyMode === 'follow_global'
-        ? null
-        : { mode: proxyMode }
     setIsSubmitting(true)
     setSaveFailed(false)
     setCredentialRequired(false)
@@ -2335,7 +2302,7 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
           ...(disableExperimentalBetas && { disableExperimentalBetas }),
           supportsNestedToolResultMedia,
           ...(storedImageGeneration !== undefined && { imageGeneration: storedImageGeneration }),
-          ...(storedProxy && { proxy: storedProxy }),
+          ...(proxyFormValue && { proxy: proxyFormValue }),
           notes: notes.trim() || undefined,
         })
       } else if (mode === 'create') {
@@ -2357,7 +2324,7 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
           ...(disableExperimentalBetas && { disableExperimentalBetas }),
           supportsNestedToolResultMedia,
           ...(storedImageGeneration !== undefined && { imageGeneration: storedImageGeneration }),
-          ...(storedProxy && { proxy: storedProxy }),
+          ...(proxyFormValue && { proxy: proxyFormValue }),
           notes: notes.trim() || undefined,
         })
       } else if (provider) {
@@ -2377,7 +2344,7 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
           disableExperimentalBetas,
           supportsNestedToolResultMedia,
           imageGeneration: storedImageGeneration ?? null,
-          ...(!keepRemoteProxy && { proxy: storedProxy }),
+          ...(!keepRemoteProxy && { proxy: proxyFormValue }),
           notes: notes.trim() || undefined,
         }
         if (apiKey.trim() || (environmentAuth && keyEdited && !browserMode)) input.apiKey = apiKey.trim()
@@ -2407,18 +2374,13 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
   }
 
   const handleTest = async () => {
-    if (!baseUrl.trim() || !models.main.trim() || compatibilityInvalid) return
+    if (!canTestConnection || isTesting) return
     const requestId = ++testRequestRef.current
     const formCompatibility = apiFormat === 'anthropic' ? parseAnthropicBudgetForm(compatibility) : parseCompatibilityForm(compatibility)
     setIsTesting(true)
     setTestResult(null)
     try {
       let result: ProviderTestResult
-      const proxyFormValue = proxyMode === 'manual'
-        ? { mode: proxyMode, url: proxyUrl.trim() }
-        : proxyMode === 'follow_global'
-          ? null
-          : { mode: proxyMode }
       const savedConfigUnchanged = mode === 'edit' && provider && !keyEdited && !apiKey.trim() &&
         baseUrl.trim() === provider.baseUrl.trim() &&
         apiFormat === provider.apiFormat &&
@@ -2571,13 +2533,13 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
           </div>
         ) : (
         <div className="flex flex-col gap-1">
-          <label htmlFor="provider-api-key" className={FORM_FIELD_LABEL}>
+          <label htmlFor={apiKeyInputId} className={FORM_FIELD_LABEL}>
             {t('settings.providers.apiKey')}
             {mode === 'create' && requiresApiKey && <span className="text-[var(--color-error)] ml-0.5">*</span>}
           </label>
           <div className="relative">
             <Input
-              id="provider-api-key"
+              id={apiKeyInputId}
               size={touch ? 'xl' : 'lg'}
               autoComplete="off"
               spellCheck={false}
@@ -2634,7 +2596,7 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
 
         {/* Model Mapping */}
         <div>
-          <div className="mb-2 flex items-center justify-between gap-2">
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
             <span className={FORM_SECTION_LABEL}>{t('settings.providers.modelMapping')}</span>
             {!browserMode && <Button
               variant="secondary"
@@ -2653,9 +2615,9 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
             <p className={cx(FORM_HINT, 'mb-2')}>{t('settings.providers.fetchModelsHint')}</p>
           ) : modelsErrorCode ? (
             <div role="alert" className="mb-2 flex flex-col gap-0.5">
-              <p className="text-[11px] text-[var(--color-error)]">{modelsErrorText}</p>
+              <p className="text-[13px] text-[var(--color-error)]">{modelsErrorText}</p>
               {modelsErrorUpstream && (
-                <p className="break-words text-[11px] text-[var(--color-text-tertiary)]">
+                <p className="break-words text-xs text-[var(--color-text-secondary)]">
                   {t('settings.providers.fetchModelsErrorUpstream')} {modelsErrorUpstream}
                 </p>
               )}
@@ -2669,12 +2631,15 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
           ) : (
             <p className={cx(FORM_HINT, 'mb-2')}>{t('settings.providers.fetchModelsSupportHint')}</p>
           )}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+          <div className="grid grid-cols-1 gap-x-5 gap-y-2 sm:grid-cols-2">
             {MODEL_SLOTS.map((slot) => {
               const label = t(MODEL_SLOT_LABEL_KEYS[slot])
               const pickLabel = t('settings.providers.fetchModelsPick', { label })
               return (
-                <div key={slot} className="min-w-0">
+                <div key={slot} className={cx(
+                  'grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-end gap-2',
+                  slot === 'main' && 'sm:col-span-2',
+                )}>
                   <ModelIdCombobox
                     label={label}
                     required={slot === 'main'}
@@ -2697,12 +2662,13 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
                     moreResultsLabel={t('settings.providers.fetchModelsMoreResults')}
                   />
                   <Tooltip content={t('settings.providers.model1mSupportTooltip')} placement="bottom-start">
-                    <div className="mt-1 w-fit">
+                    <div className="flex min-h-10 items-center">
                       <Checkbox
                         size="sm"
                         containerClassName={touch ? 'min-h-11 min-w-11 py-3' : undefined}
                         label={t('settings.providers.model1mSupportShort')}
                         aria-label={t('settings.providers.model1mSupportAria', { slot })}
+                        disabled={slot === 'fable' && !normalizedModels.fable}
                         checked={model1mSupport[slot]}
                         onChange={(event) => handleModel1mSupportChange(slot, event.target.checked)}
                       />
@@ -2712,7 +2678,7 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
               )
             })}
           </div>
-          <p className={cx(FORM_HINT, 'mt-2')}>
+          <p className="mt-2 text-xs leading-[1.5] text-[var(--color-text-secondary)]">
             {t('settings.providers.model1mSupportHint')}
           </p>
         </div>
@@ -2726,6 +2692,7 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
             <span className={FORM_FIELD_LABEL}>{t('settings.providers.apiFormat')}</span>
             <Dropdown<ApiFormat>
               key={selectedPreset.id}
+              label={t('settings.providers.apiFormat')}
               items={apiFormatItems}
               value={apiFormat}
               onChange={handleApiFormatChange}
@@ -2764,6 +2731,7 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
             <span className={FORM_FIELD_LABEL}>{t('settings.providers.authStrategy')}</span>
             <Dropdown<ProviderAuthStrategy>
               key={selectedPreset.id}
+              label={t('settings.providers.authStrategy')}
               items={authStrategyItems}
               value={authStrategy}
               onChange={handleAuthStrategyChange}
@@ -2807,23 +2775,22 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
           ))}
         </div>
 
-        <div className="overflow-hidden rounded-[var(--radius-lg)] border border-[var(--color-border)]">
+        <div className="border-y border-[var(--color-border)]">
           <button
             type="button"
             onClick={() => setShowContextSettings((visible) => !visible)}
-            className="flex w-full items-start gap-3 px-4 py-3 text-left outline-none transition-colors hover:bg-[var(--color-surface-hover)] focus-visible:shadow-[var(--shadow-focus-ring)]"
+            className="flex w-full items-center gap-3 rounded-[var(--radius-sm)] py-2 text-left outline-none hover:bg-[var(--color-surface-hover)] focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]"
+            aria-label={t('settings.providers.contextSettingsTitle')}
+            aria-describedby={contextSummaryId}
+            aria-controls={shouldShowContextFields ? contextFieldsId : undefined}
             aria-expanded={shouldShowContextFields}
           >
-            <Shrink size={16} strokeWidth={1.75} aria-hidden="true" className="mt-0.5 shrink-0 text-[var(--color-text-tertiary)]" />
             <span className="min-w-0 flex-1">
-              <span className="block text-[13px] font-medium text-[var(--color-text-primary)]">
+              <span className={FORM_FIELD_LABEL}>
                 {t('settings.providers.contextSettingsTitle')}
               </span>
-              <span className="mt-0.5 block truncate text-xs text-[var(--color-text-secondary)]">
+              <span id={contextSummaryId} className="mt-0.5 block truncate text-xs tabular-nums text-[var(--color-text-secondary)]">
                 {contextSummary}
-              </span>
-              <span className="mt-1 block text-xs leading-[1.5] text-[var(--color-text-tertiary)]">
-                {t('settings.providers.contextSettingsDesc')}
               </span>
             </span>
             <span className="mt-0.5 inline-flex shrink-0 items-center gap-1 text-xs font-medium text-[var(--color-text-secondary)]">
@@ -2837,61 +2804,46 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
           </button>
 
           {shouldShowContextFields && (
-            <div className="border-t border-[var(--color-border)] px-4 pb-4 pt-3">
-              <div>
-                <span className={cx(FORM_SECTION_LABEL, 'mb-2')}>{t('settings.providers.modelContextWindows')}</span>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  {MODEL_SLOTS.map((slot) => {
-                    const errorKey = getModelContextWindowErrorKey(modelContextInputs[slot])
-                    const labelKey = slot === 'main'
-                      ? 'settings.providers.mainContextWindow'
-                      : slot === 'haiku'
-                        ? 'settings.providers.haikuContextWindow'
-                        : slot === 'sonnet'
-                          ? 'settings.providers.sonnetContextWindow'
-                          : 'settings.providers.opusContextWindow'
-                    return (
-                      <div key={slot}>
-                        <Input
-                          label={t(labelKey)}
-                          value={modelContextInputs[slot]}
-                          onChange={(e) => handleModelContextWindowChange(slot, e.target.value)}
-                          placeholder={t('settings.providers.contextWindowPlaceholder')}
-                        />
-                        {errorKey && (
-                          <p className="text-[11px] text-[var(--color-error)] mt-1">
-                            {errorKey === 'number'
-                              ? t('settings.providers.modelContextWindowNumberError')
-                              : t('settings.providers.modelContextWindowRangeError')}
-                          </p>
-                        )}
-                      </div>
-                    )
-                  })}
-                </div>
-                <p className="text-[11px] text-[var(--color-text-tertiary)] mt-1">
-                  {t('settings.providers.modelContextWindowsDesc')}
-                </p>
-              </div>
-
-              <div className="mt-3">
+            <div id={contextFieldsId} className="space-y-2 pb-3 pt-1">
+              <div role="group" aria-label={t('settings.providers.modelContextWindows')} className="grid grid-cols-1 gap-x-3 gap-y-2 sm:grid-cols-2 md:grid-cols-3">
+                {MODEL_SLOTS.map((slot) => {
+                  const errorKey = getModelContextWindowErrorKey(modelContextInputs[slot])
+                  const model = normalizedModels[slot]
+                  return (
+                    <Input
+                      key={slot}
+                      label={t(MODEL_CONTEXT_LABEL_KEYS[slot])}
+                      disabled={!model}
+                      size={touch ? 'xl' : 'md'}
+                      inputMode="numeric"
+                      className="tabular-nums"
+                      value={modelContextInputs[slot]}
+                      onChange={(event) => handleModelContextWindowChange(slot, event.target.value)}
+                      placeholder={t('settings.providers.contextWindowPlaceholder')}
+                      hint={model ? <span className="block truncate font-mono">{model}</span> : undefined}
+                      error={errorKey ? t(errorKey === 'number'
+                        ? 'settings.providers.modelContextWindowNumberError'
+                        : 'settings.providers.modelContextWindowRangeError') : undefined}
+                    />
+                  )
+                })}
                 <Input
                   label={t('settings.providers.autoCompactWindow')}
+                  size={touch ? 'xl' : 'md'}
+                  inputMode="numeric"
+                  className="tabular-nums"
                   value={autoCompactWindow}
-                  onChange={(e) => handleAutoCompactWindowChange(e.target.value)}
+                  onChange={(event) => handleAutoCompactWindowChange(event.target.value)}
                   placeholder={t('settings.providers.autoCompactWindowPlaceholder')}
+                  aria-describedby={`${contextFieldsId}-fallback`}
+                  error={autoCompactWindowErrorKey ? t(autoCompactWindowErrorKey === 'number'
+                    ? 'settings.providers.autoCompactWindowNumberError'
+                    : 'settings.providers.autoCompactWindowRangeError') : undefined}
                 />
-                {autoCompactWindowErrorKey ? (
-                  <p className="text-[11px] text-[var(--color-error)] mt-1">
-                    {autoCompactWindowErrorKey === 'number'
-                      ? t('settings.providers.autoCompactWindowNumberError')
-                      : t('settings.providers.autoCompactWindowRangeError')}
-                  </p>
-                ) : (
-                  <p className="text-[11px] text-[var(--color-text-tertiary)] mt-1">
-                    {t('settings.providers.autoCompactWindowDesc')}
-                  </p>
-                )}
+              </div>
+              <div className="space-y-1 text-xs leading-[1.5] text-[var(--color-text-secondary)]">
+                <p>{t('settings.providers.modelContextWindowsDesc')}</p>
+                <p id={`${contextFieldsId}-fallback`}>{t('settings.providers.autoCompactWindowDesc')}</p>
               </div>
             </div>
           )}
@@ -2899,7 +2851,7 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
 
         {/* Test connection */}
         {!browserMode && <div className="flex items-center gap-3">
-          <Button variant="secondary" size="base" className="shrink-0 whitespace-nowrap" onClick={handleTest} loading={isTesting} disabled={!baseUrl.trim() || !models.main.trim() || compatibilityInvalid || (!hasCredential && !keepSavedKey)}>
+          <Button variant="secondary" size="base" className="shrink-0 whitespace-nowrap" onClick={handleTest} loading={isTesting} disabled={!canTestConnection}>
             {t('settings.providers.testConnection')}
           </Button>
           {testResult && (
@@ -2911,11 +2863,10 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
 
         {/* Settings JSON stays on the trusted desktop. */}
         {!browserMode && <div>
-          <span className={cx(FORM_SECTION_LABEL, 'mb-2')}>{t('settings.providers.settingsJson')}</span>
           <TextArea
+            label={t('settings.providers.settingsJson')}
             aria-describedby={jsonHintId}
             error={settingsJsonError ? t('settings.providers.jsonError', { error: settingsJsonError }) : undefined}
-            aria-label={t('settings.providers.settingsJson')}
             value={displayedSettingsJson}
             onChange={(e) => {
               settingsJsonUserEditedRef.current = true
@@ -2923,13 +2874,14 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
               try {
                 const parsed = restoreSettingsJsonSecrets(JSON.parse(raw), settingsJson, apiKey)
                 const nextCompatibility = readCompatibilityEditorJson(parsed, settingsJson)
+                const parsedContextWindows = readModelContextWindowsEnv(parsed.env?.[MODEL_CONTEXT_WINDOWS_ENV_KEY], t)
                 setCompatibility(compatibilityForm(nextCompatibility))
                 const synchronized = writeCompatibilityJson(parsed, apiFormat === 'anthropic' ? pickOutputBudget(nextCompatibility) : nextCompatibility)
-                setSettingsJson(JSON.stringify(synchronized, null, 2))
                 setSettingsJsonError(null)
                 // Auto-fill form fields from parsed JSON env
                 const env = parsed.env as Record<string, string> | undefined
                 if (env) {
+                  let contextPreset = selectedPreset
                   const baseUrl = env.ANTHROPIC_BASE_URL?.trim()
                   const importedEndpoint = baseUrl && normalizeProviderBaseUrl(baseUrl) !== normalizeProviderBaseUrl(providerProxyBaseUrl)
                   if (importedEndpoint) {
@@ -2944,6 +2896,7 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
                       )
                       if (targetPreset.id !== selectedPreset.id) {
                         jsonPastedRef.current = true
+                        contextPreset = targetPreset
                         setSelectedPreset(targetPreset)
                         if (targetPreset.id !== 'custom') setApiFormat(targetPreset.apiFormat)
                       }
@@ -2968,53 +2921,32 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
                   } else {
                     setAutoCompactWindow('')
                   }
-                  let parsedContextWindows: Record<string, number> = {}
-                  if (typeof env[MODEL_CONTEXT_WINDOWS_ENV_KEY] === 'string') {
-                    try {
-                      const parsedContext = JSON.parse(env[MODEL_CONTEXT_WINDOWS_ENV_KEY]) as Record<string, unknown>
-                      parsedContextWindows = Object.fromEntries(
-                        Object.entries(parsedContext)
-                          .filter(([, value]) => typeof value === 'number' && Number.isInteger(value)),
-                      ) as Record<string, number>
-                    } catch {
-                      parsedContextWindows = {}
-                    }
-                  }
                   const newModels = readModelMappingFromSettingsEnv(env)
-                  if (Object.keys(newModels).length > 0) {
-                    setModels((prev) => {
-                      const mergedModels = { ...prev, ...newModels }
-                      const nextModel1mSupport = {
-                        main: hasModel1mMarker(mergedModels.main),
-                        fable: mergedModels.fable ? hasModel1mMarker(mergedModels.fable) : false,
-                        haiku: hasModel1mMarker(mergedModels.haiku),
-                        sonnet: hasModel1mMarker(mergedModels.sonnet),
-                        opus: hasModel1mMarker(mergedModels.opus),
-                      }
-                      const nextModels = stripModel1mMarkers(mergedModels)
-                      setModel1mSupport(nextModel1mSupport)
-                      setModelContextInputs(apply1mSupportToContextInputs(
-                        getModelContextInputs(nextModels, {
-                          ...selectedPreset,
-                          modelContextWindows: parsedContextWindows,
-                        }),
-                        nextModel1mSupport,
-                      ))
-                      return nextModels
-                    })
-                  } else if (Object.keys(parsedContextWindows).length > 0) {
-                    setModelContextInputs(getModelContextInputs(models, {
-                      ...selectedPreset,
-                      modelContextWindows: parsedContextWindows,
-                    }))
+                  if (Object.keys(newModels).length || MODEL_CONTEXT_WINDOWS_ENV_KEY in env) {
+                    const merged = { ...applyModel1mSupportMapping(models, model1mSupport), ...newModels }
+                    const nextModels = stripModel1mMarkers(merged)
+                    const nextSupport = getInitialModel1mSupport(merged)
+                    const mapped = normalizeModelMapping(nextModels)
+                    const nextDraft = modelContextDraft(mapped, parsedContextWindows)
+                    const { windows } = resolveModelContext(
+                      mapped,
+                      nextSupport,
+                      contextPreset.modelContextWindows,
+                      nextDraft,
+                    )
+                    setModels(nextModels)
+                    setModel1mSupport(nextSupport)
+                    setContextDraft(nextDraft)
+                    applyModelContextWindowsEnv(synchronized.env as Record<string, unknown>, windows)
                   }
                 }
+                setSettingsJson(JSON.stringify(synchronized, null, 2))
               } catch (err) {
                 setSettingsJson(raw)
                 setSettingsJsonError(err instanceof Error && err.message === 'settings.providers.compatibilityNumberError' ? t('settings.providers.compatibilityNumberError') : err instanceof Error && err.message === 'settings.providers.compatibilityJsonError' ? t('settings.providers.compatibilityJsonError') : err instanceof Error ? err.message : 'Invalid JSON')
               }
             }}
-            rows={16}
+            rows={10}
             spellCheck={false}
             className="resize-y font-mono"
           />
@@ -3058,20 +2990,18 @@ function ProviderFormModal({ open, onClose, onCreated, onEditSubmitted, mode, pr
           />
           <p className="text-xs leading-[1.5] text-[var(--color-text-tertiary)]">{t('settings.providers.proxyModeHint')}</p>
           {proxyMode === 'manual' && (
-            <div className="flex flex-col gap-1">
-              <label htmlFor={proxyUrlInputId} className={FORM_FIELD_LABEL}>{t('settings.providers.proxyUrl')}</label>
-              <Input
-                id={proxyUrlInputId}
-                required={!keepRemoteProxy}
-                value={proxyUrl}
-                onChange={(e) => setProxyUrl(e.target.value)}
-                placeholder={t(keepRemoteProxy ? 'settings.providers.proxyUrlSaved' : 'settings.providers.proxyUrlPlaceholder')}
-                className="font-mono text-[13px]"
-              />
-              {proxyUrlInvalid && (
-                <p role="alert" className="text-xs leading-[1.5] text-[var(--color-error)]">{t('settings.providers.proxyUrlInvalid')}</p>
-              )}
-            </div>
+            <Input
+              label={t('settings.providers.proxyUrl')}
+              required={!keepRemoteProxy}
+              value={proxyUrl}
+              onChange={(event) => setProxyUrl(event.target.value)}
+              placeholder={t(keepRemoteProxy ? 'settings.providers.proxyUrlSaved' : 'settings.providers.proxyUrlPlaceholder')}
+              error={proxyUrlInvalid ? t('settings.providers.proxyUrlInvalid') : undefined}
+              size={touch ? 'xl' : 'md'}
+              autoComplete="off"
+              spellCheck={false}
+              className="font-mono"
+            />
           )}
         </div>
       </div>

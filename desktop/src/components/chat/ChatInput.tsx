@@ -1854,6 +1854,7 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
   // On a phone a waiting request takes the composer's place (MessageList shows
   // a marker where the card was). Not for a member's page or a side chat:
   // neither hosts its list with `decisionsInComposer`, so the card stays there.
+  const showSessionModel = !isMemberSession && !!activeTabId && (!boundEngine || retryNativeSelection)
   const approvalInComposer = isMobileComposer && !isMemberSession && !sideChat && !!activeTabId &&
     listPendingPermissions(sessionState).length > 0
   if (approvalInComposer) {
@@ -1899,7 +1900,7 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
         <div
           ref={panelRef}
           data-testid="chat-input-panel"
-          className={`glass-panel glass-panel--composer relative flex flex-col overflow-visible ${
+          className={`glass-panel glass-panel--composer ${isMobileComposer ? '' : 'workbench-composer'} relative flex flex-col overflow-visible ${
             useCompactControls ? 'rounded-[var(--radius-xl)] p-2' : 'rounded-[var(--radius-3xl)] p-3'
           } ${isDragActive ? 'composer-drop-target-active' : ''}`}
           {...dragHandlers}
@@ -2203,7 +2204,7 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
                 className="flex-1 min-w-0"
                 // The new-session card gives the prompt room to start: a taller
                 // resting editor than the docked composer, same type.
-                editorClassName="chat-reading-text min-h-[72px] max-h-[200px] overflow-y-auto px-2.5 pb-1 pt-2 text-[var(--color-text-primary)]"
+                editorClassName="chat-reading-text min-h-12 max-h-[200px] overflow-y-auto px-2.5 py-1 text-[var(--color-text-primary)]"
                 aria={{
                   'aria-label': t('chat.messageLabel'),
                   role: isSlashMenuVisible || isReferenceMenuVisible ? 'combobox' : 'textbox',
@@ -2231,7 +2232,7 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
               placeholder={composerPlaceholder}
               ghostText={promptSuggestionGhost}
               disabled={composerDisabled}
-              editorClassName={`chat-reading-text ${useCompactControls ? 'min-h-[36px]' : 'min-h-12'} max-h-[200px] overflow-y-auto px-2 pb-1 pt-1.5 text-[var(--color-text-primary)]`}
+              editorClassName={`chat-reading-text ${useCompactControls ? 'min-h-[36px] pb-1 pt-1.5' : 'min-h-7 py-0.5'} max-h-[200px] overflow-y-auto px-2 text-[var(--color-text-primary)]`}
               aria={{
                 'aria-label': t('chat.messageLabel'),
                 role: isSlashMenuVisible || isReferenceMenuVisible ? 'combobox' : 'textbox',
@@ -2264,13 +2265,14 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
           */}
           <div
             data-testid="chat-input-toolbar"
-            className={`flex min-w-0 items-center justify-between pt-1.5 ${isMobileComposer ? 'gap-1' : 'gap-2'}`}
+            data-model-row={!dictationLive && (showSessionModel || !!memberRuntimeSelection) || undefined}
+            className={`composer-controls flex min-w-0 items-center justify-between pt-1.5 ${isMobileComposer ? 'gap-1' : 'gap-2'}`}
           >
             {dictationLive && <VoiceRecordingBar dictation={dictation} mobile={isMobileComposer} />}
             <div
               data-testid="chat-input-toolbar-leading"
               hidden={dictationLive}
-              className={`flex min-w-0 items-center gap-1 ${isMobileComposer ? 'shrink-0' : 'shrink'}`}
+              className={`composer-controls-start flex min-w-0 items-center gap-1 ${isMobileComposer ? 'shrink-0' : 'shrink'}`}
             >
               {!isMemberSession && (
                 <>
@@ -2350,7 +2352,7 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
               hidden={dictationLive}
               className={isMobileComposer
                 ? 'flex min-w-0 flex-1 items-center justify-end gap-1'
-                : 'flex shrink-0 items-center justify-end gap-1'}
+                : 'composer-controls-end flex shrink-0 items-center justify-end gap-1'}
             >
               {!isMobileComposer ? permissionSelector : null}
               {!native && activeTabId && (!isMemberSession || memberCliSessionId) && (
@@ -2379,7 +2381,7 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
                   value={isLean ? 'lean' : 'standard'}
                 />
               )}
-              {!isMemberSession && activeTabId && (!boundEngine || retryNativeSelection) && (
+              {showSessionModel && (
                 <ModelSelector
                   ref={modelSelectorRef}
                   onModelSelected={isMobileComposer ? undefined : () => composerRef.current?.focus()}

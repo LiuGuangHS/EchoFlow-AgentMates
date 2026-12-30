@@ -1,5 +1,6 @@
 import '@testing-library/jest-dom'
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { TrajectoryPage, TrajectoryRow, TrajectoryRowDetail, TrajectorySnapshotBlob } from '../../types/trajectory'
 
@@ -102,6 +103,19 @@ describe('TrajectoryView', () => {
     getPage.mockResolvedValue(page(baseRows()))
     renderView({ visible: false })
     expect(getPage).not.toHaveBeenCalled()
+  })
+
+  it('waits for an explicit retry of the initial page before completing a chat jump', async () => {
+    getPage.mockRejectedValueOnce(new Error('Session unavailable')).mockResolvedValue(page(baseRows()))
+    getRow.mockResolvedValue({ rowId: 'u:p1', truncated: false, entries: [] })
+    useTrajectoryViewStore.getState().revealInTrajectory('session-1', 'u:p1')
+    const view = renderView({ running: true })
+    expect(await screen.findByRole('alert')).toHaveTextContent('Session unavailable')
+    view.rerender(<TrajectoryView sessionId="session-1" visible running={false} activityKey={0} />)
+    expect(getPage).toHaveBeenCalledTimes(1)
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    expect(await screen.findByRole('option', { selected: true })).toHaveAttribute('data-row-id', 'u:p1')
+    expect(getPage).toHaveBeenCalledTimes(2)
   })
 
   it('shows snapshot availability only after a response and offers access to earlier prompts', async () => {
@@ -233,6 +247,57 @@ describe('TrajectoryView', () => {
     expect(useTrajectoryViewStore.getState().nav).toBeNull()
   })
 
+  it('pauses a chat jump at a failed cursor across live appends and resumes only on retry', async () => {
+    const initial = baseRows()
+    const previous = row({ id: 'u:previous', kind: 'user', preview: 'Earlier prompt', ts: at(-10) })
+    const target = row({ id: 't:missing', kind: 'tool', toolName: 'Read', ts: at(-20) })
+    const appended = row({ id: 'u:latest', kind: 'user', preview: 'Latest prompt', ts: at(30) })
+    let recovered = false
+    getPage.mockImplementation(async (_sessionId, request) => {
+      if (request?.after) return page([appended], { tailToken: 'tail-2' })
+      if (request?.cursor === 'first') return page([previous], { olderCursor: 'second', historyComplete: false, tailToken: '' })
+      if (request?.cursor === 'second') {
+        if (!recovered) throw new Error('History unavailable')
+        return page([target], { tailToken: '' })
+      }
+      return page(initial, { olderCursor: 'first', historyComplete: false })
+    })
+    getRow.mockResolvedValue({ rowId: target.id, truncated: false, entries: [] })
+    const view = renderView({ running: true })
+    const table = await screen.findByRole('listbox')
+    await act(async () => useTrajectoryViewStore.getState().revealInTrajectory('session-1', target.id))
+    const cursors = () => getPage.mock.calls.map(([, request]) => request?.cursor).filter(Boolean)
+    expect(cursors()).toEqual(['first', 'second'])
+    expect(screen.getByRole('alert')).toHaveTextContent('History unavailable')
+    view.rerender(<TrajectoryView sessionId="session-1" visible running={false} activityKey={0} />)
+    await within(table).findByText('Latest prompt')
+    expect(within(table).getByText('Earlier prompt')).toBeInTheDocument()
+    expect(within(table).getByText('Build the console')).toBeInTheDocument()
+    expect(cursors()).toEqual(['first', 'second'])
+    recovered = true
+    fireEvent.click(screen.getByRole('button', { name: 'Retry', description: /History unavailable/ }))
+    expect(await within(table).findByRole('option', { selected: true })).toHaveAttribute('data-row-id', target.id)
+    expect(cursors()).toEqual(['first', 'second', 'second'])
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(useTrajectoryViewStore.getState().nav).toBeNull()
+  })
+
+  it('stops a jump when a history page repeats its cursor without making progress', async () => {
+    getPage.mockResolvedValueOnce(page(baseRows(), { olderCursor: 'stuck', historyComplete: false }))
+      .mockResolvedValue(page([], { olderCursor: 'stuck', historyComplete: false, tailToken: '' }))
+    getRow.mockResolvedValue({ rowId: 'u:p1', truncated: false, entries: [] })
+    renderView()
+    await screen.findByText('Build the console')
+    await act(async () => useTrajectoryViewStore.getState().revealInTrajectory('session-1', 'u:missing'))
+    expect(getPage).toHaveBeenCalledTimes(2)
+    expect(screen.getByRole('alert')).toHaveTextContent('Load earlier records')
+    expect(screen.getByRole('button', { name: 'Retry' })).toBeEnabled()
+    fireEvent.click(screen.getByText('Build the console'))
+    await screen.findByTestId('trajectory-detail')
+    expect(useTrajectoryViewStore.getState().nav).toBeNull()
+    expect(screen.getByRole('option', { selected: true })).toHaveAttribute('data-row-id', 'u:p1')
+  })
+
   it('asks the chat to scroll to the tool call from "Locate in chat"', async () => {
     getPage.mockResolvedValue(page(baseRows()))
     getRow.mockResolvedValue({ rowId: 't:toolu_1', truncated: false, entries: [] })
@@ -258,6 +323,25 @@ describe('TrajectoryView', () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(1600) })
     expect(getPage).toHaveBeenLastCalledWith('session-1', expect.objectContaining({ after: 'tail-1' }))
     expect(await screen.findByText('All dependencies installed')).toBeInTheDocument()
+  })
+
+  it('retries a failed append from its live token and keeps previously loaded history', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    getPage.mockResolvedValueOnce(page(baseRows(), { olderCursor: 'before', historyComplete: false }))
+      .mockResolvedValueOnce(page([row({ id: 'u:old', kind: 'user', preview: 'Past turn', ts: at(-10) })], { tailToken: '' }))
+      .mockRejectedValueOnce(new Error('Live update failed'))
+      .mockResolvedValueOnce(page([row({ id: 'u:new', kind: 'user', preview: 'New turn' })]))
+    renderView({ running: true })
+    fireEvent.click(await screen.findByRole('button', { name: 'Load earlier records' }))
+    await screen.findByText('Past turn')
+    await act(async () => { await vi.advanceTimersByTimeAsync(8100) })
+    expect(getPage).toHaveBeenCalledTimes(3)
+    expect(screen.getByRole('alert')).toHaveTextContent('Live update failed')
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    await screen.findByText('New turn')
+    expect(getPage).toHaveBeenLastCalledWith('session-1', expect.objectContaining({ after: 'tail-1' }))
+    expect(screen.getByText('Past turn')).toBeInTheDocument()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
   })
 
   it('polls the selected worker transcript while a turn runs', async () => {
@@ -319,14 +403,19 @@ describe('TrajectoryView', () => {
     await waitFor(() => expect(screen.getByRole('option', { selected: true }).dataset.rowId).toBe('t:toolu_1'))
   })
 
-  it('counts search matches, and says so when nothing matches', async () => {
+  it('keeps the search and its match count accessible when the toolbar wraps in a narrow pane', async () => {
     getPage.mockResolvedValue(page(baseRows(), { olderCursor: 'older-1' }))
     renderView()
     await screen.findByText('Build the console')
-    fireEvent.change(screen.getByRole('searchbox', { name: 'Search trajectory' }), { target: { value: 'ls -la' } })
+    const search = screen.getByRole('searchbox', { name: 'Search trajectory' })
+    fireEvent.change(search, { target: { value: 'ls -la' } })
     await waitFor(() => expect(screen.getByTestId('trajectory-totals')).toHaveTextContent('1 matches'))
-    fireEvent.change(screen.getByRole('searchbox', { name: 'Search trajectory' }), { target: { value: 'nothing-like-this' } })
+    expect(search).toHaveAccessibleDescription('1 matches')
+    expect(screen.getByTestId('trajectory-totals')).not.toHaveClass('hidden')
+    expect(search.closest('.flex-wrap')).toContainElement(screen.getByRole('button', { name: 'By duration' }))
+    fireEvent.change(search, { target: { value: 'nothing-like-this' } })
     expect(await screen.findByText('No matching records')).toBeInTheDocument()
+    expect(search).toHaveAccessibleDescription('0 matches')
     // Older history is unloaded, so the empty state offers to load it.
     expect(screen.getByText(/Only loaded records were searched/)).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Load earlier records' })).toBeInTheDocument()
@@ -358,6 +447,40 @@ describe('TrajectoryView', () => {
     expect(screen.getByTestId('trajectory-detail')).toBeInTheDocument()
     fireEvent.keyDown(table, { key: 'Escape' })
     expect(screen.queryByTestId('trajectory-detail')).not.toBeInTheDocument()
+  })
+
+  it('keeps chat jumps and Tab inside the narrow drawer, then returns focus to the same virtual list', async () => {
+    const user = userEvent.setup()
+    const rows = baseRows()
+    getPage.mockResolvedValue(page(rows))
+    getRow.mockResolvedValue({ rowId: 'u:p1', truncated: false, entries: [] })
+    const width = vi.spyOn(Element.prototype, 'clientWidth', 'get').mockReturnValue(420)
+    const view = renderView()
+    width.mockRestore()
+    const table = await screen.findByRole('listbox')
+    act(() => useTrajectoryViewStore.getState().revealInTrajectory('session-1', 'u:p1'))
+    const back = await screen.findByRole('button', { name: 'Back to list' })
+    await act(async () => { await new Promise(resolve => requestAnimationFrame(resolve)) })
+    expect(back).toHaveFocus()
+    const drawer = screen.getByRole('dialog', { name: 'Trajectory details' })
+    expect(drawer).toHaveAttribute('aria-modal', 'true')
+    expect(table.closest('[inert]')).toHaveAttribute('aria-hidden', 'true')
+    await user.tab({ shift: true })
+    expect(within(drawer).getByRole('button', { name: 'Locate in chat' })).toHaveFocus()
+    await user.tab()
+    expect(back).toHaveFocus()
+    await user.keyboard('{Escape}')
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    expect(table.closest('[inert]')).toBeNull()
+    expect(table).toHaveFocus()
+    await user.click(within(table).getByText('Build the console'))
+    await user.click(screen.getByRole('button', { name: 'Back to list' }))
+    expect(table).toHaveFocus()
+    await user.keyboard('{Home}')
+    expect(screen.getByRole('button', { name: 'Back to list' })).toHaveFocus()
+    view.rerender(<TrajectoryView sessionId="session-1" visible={false} running={false} activityKey={0} />)
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    expect(fireEvent.keyDown(document, { key: 'Tab' })).toBe(true)
   })
 
   it('tells a tool that is still running from one that ended without a result', async () => {

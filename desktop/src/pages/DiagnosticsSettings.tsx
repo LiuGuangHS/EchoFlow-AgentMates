@@ -473,8 +473,8 @@ function LocalIndexPanel({
 
   return (
     <section role="region" aria-labelledby={titleId} className="mt-7">
-      <div className="mb-2 flex items-end justify-between gap-3 px-0.5">
-        <div className="min-w-0">
+      <div className="mb-2 flex flex-wrap items-end justify-between gap-x-3 gap-y-2 px-0.5">
+        <div className="min-w-0 grow basis-64">
           <h3 id={titleId} className="text-[13px] font-semibold leading-5 text-[var(--color-text-secondary)]">
             {t('settings.diagnostics.localIndex.title')}
           </h3>

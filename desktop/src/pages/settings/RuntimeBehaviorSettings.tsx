@@ -199,7 +199,7 @@ function OutputStyleRow({ detailed }: { detailed: boolean }) {
         items={outputStyleItems}
         value={outputStyle}
         onChange={(value) => void handleOutputStyleChange(value)}
-        portal={!!workspace}
+        label={t('settings.general.outputStyleSelectLabel')}
         className="max-w-full"
         width="min(360px, calc(100vw - 16px))"
         maxHeight={360}

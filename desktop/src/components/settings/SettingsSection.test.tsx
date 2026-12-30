@@ -2,6 +2,7 @@ import { fireEvent, render, screen } from '@testing-library/react'
 import '@testing-library/jest-dom'
 import { describe, expect, it, vi } from 'vitest'
 
+import { Input } from '@/components/ui/Input'
 import {
   SettingsBlock,
   SettingsGroup,
@@ -94,6 +95,29 @@ describe('SettingsGroup / SettingsRow', () => {
       </SettingsRow>,
     )
     expect(screen.getByLabelText('Proxy URL')).toHaveAttribute('id', 'proxy')
+  })
+
+  it('reflows within the available pane while keeping help and validation tied to the field', () => {
+    render(
+      <SettingsRow
+        title="Port"
+        htmlFor="port"
+        descriptionId="port-hint"
+        description="Local connection"
+        help={<button type="button">About ports</button>}
+      >
+        <Input id="port" aria-describedby="port-hint" error="Invalid port" />
+      </SettingsRow>,
+    )
+    const field = screen.getByRole('textbox', { name: 'Port' })
+    expect(field).toHaveAccessibleDescription('Local connection Invalid port')
+    expect(screen.getByRole('alert')).toHaveTextContent('Invalid port')
+    expect(screen.getByRole('button', { name: 'About ports' })).toBeVisible()
+    const controls = field.closest('[data-setting-controls]')!
+    expect(controls.closest('[data-setting-title]')?.className).toContain('@container')
+    expect(controls.parentElement).toHaveClass('flex-col')
+    expect(controls.parentElement?.className).toMatch(/@\S+:flex-row/)
+    expect(controls.className).toMatch(/@\S+:w-auto/)
   })
 
   it('renders the footer below the row', () => {

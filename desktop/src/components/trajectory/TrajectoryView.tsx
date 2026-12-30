@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { subscribeConnection } from '../../api/connectionLifetime'
 import { trajectoryConnectionId } from '../../lib/trajectory/sharedRead'
 import { ChevronDown, ChevronRight } from 'lucide-react'
@@ -7,6 +7,8 @@ import { Button } from '@/components/ui/Button'
 import { EmptyState } from '@/components/ui/EmptyState'
 import { ErrorState } from '@/components/ui/ErrorState'
 import { LoadingState } from '@/components/ui/LoadingState'
+import { topDialog } from '@/components/ui/Modal'
+import { isImeComposing } from '@/lib/ime'
 import { useTrajectoryViewStore } from '../../stores/trajectoryViewStore'
 import { formatDurationMs } from '../../lib/trace/formatters'
 import { buildMinimap } from '../../lib/trajectory/minimap'
@@ -63,12 +65,33 @@ export default function TrajectoryView(props: Props) {
   return <SessionTrajectory key={JSON.stringify([connection, props.sessionId])} {...props} />
 }
 
+function TrajectoryLoadError({ error, older, onRetry, loading }: {
+  error: string
+  older?: boolean
+  onRetry: () => void
+  loading?: boolean
+}) {
+  const translate = useTranslation()
+  const errorId = useId()
+  return (
+    <div className="flex shrink-0 items-center gap-2 border-b border-[var(--color-border)] bg-[var(--color-error-container)] px-3 py-1 text-[13px] text-[var(--color-on-error-container)]">
+      <span id={errorId} role="alert" className="max-h-20 min-w-0 flex-1 overflow-y-auto [overflow-wrap:anywhere]">
+        {older && <>{translate('trajectory.table.loadOlder')} · </>}
+        {error ? translate('trajectory.detail.loadFailed', { error }) : translate('trajectory.loadFailed')}
+      </span>
+      <Button size="sm" variant="secondary" className="shrink-0" aria-describedby={errorId} loading={loading} onClick={onRetry}>
+        {translate('common.retry')}
+      </Button>
+    </div>
+  )
+}
+
 function SessionTrajectory({ sessionId, visible, running, activityKey }: Props) {
   const t = useTranslation()
   const [agentStack, setAgentStack] = useState<AgentFrame[]>([])
   const agent = agentStack[agentStack.length - 1]
   const agentId = agent?.agentId
-  const { state, loadOlder, reload } = useTrajectoryData({
+  const { state, loadOlder, retry } = useTrajectoryData({
     sessionId,
     agentId,
     visible,
@@ -110,6 +133,8 @@ function SessionTrajectory({ sessionId, visible, running, activityKey }: Props) 
   }, [])
 
   const hasOlder = Boolean(state.olderCursor)
+  const drawer = visible && splitWidth > 0 && splitWidth < DRAWER_BELOW
+  const olderBlocked = state.olderError !== null || state.status === 'error'
   const ordered = useMemo(
     () => orderTrajectoryRows(state.rows, state.snapshots, { hasOlder }),
     [hasOlder, state.rows, state.snapshots],
@@ -139,11 +164,16 @@ function SessionTrajectory({ sessionId, visible, running, activityKey }: Props) 
     setScrollRequest((previous) => ({ index, align, offset, nonce: (previous?.nonce ?? 0) + 1 }))
   }, [])
 
+  const selectRow = useCallback((rowId: string) => {
+    if (nav) consumeNav(nav.nonce)
+    setSelectedId(rowId)
+  }, [consumeNav, nav])
+
   // Make a row visible even when folding or the tool filter hides it, then scroll to it.
   const reveal = useCallback((rowId: string, align: TableScrollRequest['align'] = 'center') => {
     const row = rowsById.get(rowId)
     if (!row) return false
-    setSelectedId(rowId)
+    selectRow(rowId)
     if (row.turn !== null && collapsedTurns.has(row.turn)) {
       setCollapsedTurns((previous) => {
         const next = new Set(previous)
@@ -154,7 +184,7 @@ function SessionTrajectory({ sessionId, visible, running, activityKey }: Props) 
     if (row.kind === 'tool' && toolsHidden) setToolsHidden(false)
     setPendingReveal({ rowId, align })
     return true
-  }, [collapsedTurns, rowsById, toolsHidden])
+  }, [collapsedTurns, rowsById, selectRow, toolsHidden])
 
   // Finish a reveal once the row has an index in the rendered list.
   useEffect(() => {
@@ -205,32 +235,35 @@ function SessionTrajectory({ sessionId, visible, running, activityKey }: Props) 
     // `items` is read for its length at the moment rows grow.
   }, [ordered.length, pendingReveal, requestScroll, items.length])
 
+  const focusTable = useCallback(() => {
+    tableWrapRef.current?.querySelector<HTMLElement>('[role=listbox]')?.focus({ preventScroll: true })
+  }, [])
+
   // Jump requests from the chat ("view in trajectory").
-  const navAttempts = useRef(0)
+  const navAttempts = useRef({ nonce: 0, count: 0 })
   useEffect(() => {
-    if (!nav || nav.to !== 'trajectory') return
+    if (!visible || !nav || nav.to !== 'trajectory') return
     if (agentStack.length) {
       setAgentStack([])
       return
     }
-    if (state.status === 'loading' && state.version === 0) return
+    if (state.version === 0) return
     if (reveal(nav.rowId)) {
-      navAttempts.current = 0
-      consumeNav(nav.nonce)
-      // Keyboard users land on the list, ready to move through it.
-      requestAnimationFrame(() => tableWrapRef.current?.querySelector<HTMLElement>('[role=listbox]')?.focus({ preventScroll: true }))
+      if (!drawer) focusTable()
       return
     }
-    if (state.olderCursor && !state.loadingOlder && navAttempts.current < NAV_PAGE_BUDGET) {
-      navAttempts.current++
+    if (navAttempts.current.nonce !== nav.nonce) {
+      navAttempts.current = { nonce: nav.nonce, count: 0 }
+      if (drawer) setSelectedId(null)
+    }
+    if (state.loadingOlder || olderBlocked) return
+    if (state.olderCursor && navAttempts.current.count < NAV_PAGE_BUDGET) {
+      navAttempts.current.count++
       void loadOlder()
       return
     }
-    if (!state.loadingOlder) {
-      navAttempts.current = 0
-      consumeNav(nav.nonce)
-    }
-  }, [agentStack.length, consumeNav, loadOlder, nav, reveal, state.loadingOlder, state.olderCursor, state.status, state.version])
+    consumeNav(nav.nonce)
+  }, [agentStack.length, consumeNav, drawer, focusTable, loadOlder, nav, olderBlocked, reveal, state.loadingOlder, state.olderCursor, state.version, visible])
 
   // Coming back from a subagent: reselect the row that opened it once the main rows are in.
   const [pendingRestore, setPendingRestore] = useState<string | null>(null)
@@ -295,7 +328,12 @@ function SessionTrajectory({ sessionId, visible, running, activityKey }: Props) 
     return null
   }, [items, range])
 
-  const drawer = splitWidth > 0 && splitWidth < DRAWER_BELOW
+  const drawerOpen = drawer && selectedRow !== null
+  const wasDrawerOpen = useRef(false)
+  useLayoutEffect(() => {
+    if (wasDrawerOpen.current && !drawerOpen && visible && !selectedRow) focusTable()
+    wasDrawerOpen.current = drawerOpen
+  }, [drawerOpen, focusTable, selectedRow, visible])
   const maxDetailWidth = Math.max(320, splitWidth - LEDGER_MIN_WIDTH)
   const closeDetail = useCallback(() => setSelectedId(null), [])
   const missingSnapshots = ordered.some(row => row.kind === 'assistant') && !ordered.some(row => row.snapshot)
@@ -307,7 +345,7 @@ function SessionTrajectory({ sessionId, visible, running, activityKey }: Props) 
   } else if (state.status === 'error' && state.version === 0) {
     body = (
       <div className="flex flex-1 items-center justify-center p-8">
-        <ErrorState title={t('trajectory.loadFailed')} detail={state.error ?? undefined} onRetry={() => void reload()} retryLabel={t('common.retry')} />
+        <ErrorState title={t('trajectory.loadFailed')} detail={state.error ?? undefined} onRetry={() => void retry()} retryLabel={t('common.retry')} />
       </div>
     )
   } else if (!ordered.length) {
@@ -317,7 +355,7 @@ function SessionTrajectory({ sessionId, visible, running, activityKey }: Props) 
       <EmptyState
         title={t('trajectory.search.noResults')}
         description={t(hasOlder ? 'trajectory.search.noResultsPartial' : 'trajectory.search.noResultsHint')}
-        action={hasOlder ? { label: t('trajectory.table.loadOlder'), onClick: () => void loadOlder() } : undefined}
+        action={hasOlder && !olderBlocked ? { label: t('trajectory.table.loadOlder'), onClick: () => void loadOlder() } : undefined}
         className="flex-1"
       />
     )
@@ -329,7 +367,7 @@ function SessionTrajectory({ sessionId, visible, running, activityKey }: Props) 
         collapsedTurns={collapsedTurns}
         terms={terms}
         running={running && !agentId}
-        onSelect={setSelectedId}
+        onSelect={selectRow}
         onToggleTurn={handleToggleTurn}
         onEscape={closeDetail}
         scrollRequest={scrollRequest}
@@ -338,7 +376,7 @@ function SessionTrajectory({ sessionId, visible, running, activityKey }: Props) 
           <Button
             variant="ghost"
             size="sm"
-            disabled={state.loadingOlder}
+            disabled={state.loadingOlder || olderBlocked}
             onClick={() => void handleLoadOlder()}
           >
             {state.loadingOlder ? t('common.loading') : t(terms.length ? 'trajectory.table.searchLoaded' : 'trajectory.table.loadOlder')}
@@ -355,9 +393,9 @@ function SessionTrajectory({ sessionId, visible, running, activityKey }: Props) 
       className="flex min-h-0 min-w-0 flex-1 flex-col"
       data-testid="trajectory-view"
       onKeyDown={(event) => {
-        if (event.key === 'Escape' && selectedId) {
+        if (event.key === 'Escape' && selectedId && !drawerOpen && !topDialog() && !isImeComposing(event.nativeEvent)) {
           event.stopPropagation()
-          closeDetail()
+          if (!event.defaultPrevented) closeDetail()
         }
       }}
     >
@@ -390,13 +428,24 @@ function SessionTrajectory({ sessionId, visible, running, activityKey }: Props) 
             <Button
               variant="link"
               size="sm"
-              disabled={state.loadingOlder}
+              disabled={state.loadingOlder || olderBlocked}
               onClick={() => void handleLoadOlder()}
             >
               {t(state.loadingOlder ? 'common.loading' : 'trajectory.table.loadOlder')}
             </Button>
           ) : <span>{t('trajectory.detail.notLoaded')}</span>}
         </div>
+      )}
+      {state.version > 0 && state.error !== null && (
+        <TrajectoryLoadError error={state.error} onRetry={() => void retry()} />
+      )}
+      {state.olderError !== null && state.status !== 'error' && (
+        <TrajectoryLoadError
+          error={state.olderError}
+          older
+          loading={state.loadingOlder}
+          onRetry={() => void (nav ? loadOlder() : handleLoadOlder())}
+        />
       )}
       {currentTurn !== null && currentStats && !terms.length && (
         <div className="flex h-7 shrink-0 items-center gap-2 border-b border-[var(--color-border)] bg-[var(--color-surface-container-low)] px-3 text-[12px] tabular-nums text-[var(--color-text-tertiary)]" data-testid="trajectory-turn-bar">
@@ -415,7 +464,14 @@ function SessionTrajectory({ sessionId, visible, running, activityKey }: Props) 
         </div>
       )}
       <div ref={splitRef} className="relative flex min-h-0 flex-1">
-        <div ref={tableWrapRef} className="flex min-h-0 min-w-0 flex-1 flex-col">{body}</div>
+        <div
+          ref={tableWrapRef}
+          aria-hidden={drawerOpen || undefined}
+          {...(drawerOpen ? { inert: '' } : {})}
+          className="flex min-h-0 min-w-0 flex-1 flex-col"
+        >
+          {body}
+        </div>
         {selectedRow && (
           <TrajectoryDetailPanel
             sessionId={sessionId}

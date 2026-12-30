@@ -22,6 +22,27 @@ beforeEach(() => {
 afterEach(cleanup)
 
 describe('WorkspaceBrowserAddressBar', () => {
+  it('leaves candidate keys and form submission to the IME until composition ends', () => {
+    render(<WorkspaceBrowserAddressBar {...props} />)
+    const address = screen.getByRole('combobox')
+    act(() => address.focus())
+    fireEvent.compositionStart(address)
+    fireEvent.change(address, { target: { value: 'xiangmu' } })
+    const highlighted = address.getAttribute('aria-activedescendant')
+    fireEvent.keyDown(address, { key: 'ArrowDown' })
+    expect(address.getAttribute('aria-activedescendant')).toBe(highlighted)
+    fireEvent.keyDown(address, { key: 'Enter' })
+    fireEvent.keyDown(address, { key: 'Escape' })
+    fireEvent.submit(address.closest('form')!)
+    expect(onNavigate).not.toHaveBeenCalled()
+    expect(address).toHaveFocus()
+    expect(address).toHaveValue('xiangmu')
+    fireEvent.compositionEnd(address)
+    fireEvent.change(address, { target: { value: '项目' } })
+    fireEvent.keyDown(address, { key: 'Enter' })
+    expect(onNavigate).toHaveBeenCalledExactlyOnceWith('项目', expect.any(Function))
+  })
+
   it('forwards focus to the address and bounds recent suggestions to six keyboard-addressable rows', () => {
     const ref = createRef<HTMLInputElement>()
     render(<WorkspaceBrowserAddressBar {...props} ref={ref} />)

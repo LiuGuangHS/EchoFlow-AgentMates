@@ -368,9 +368,60 @@ describe('NewTaskModal', () => {
       expect(screen.getByLabelText('Frequency')).toHaveValue('daily')
     })
 
-    it('names the time field even though it shares the frequency caption', () => {
-      // One「频率」heading covers both controls, so the time input carries its
-      // name on `aria-label` rather than a second visible label.
+    it('puts the compact desktop schedule before instructions and describes the permission risk', () => {
+      renderModal()
+      const frequency = screen.getByRole<HTMLSelectElement>('combobox', { name: 'Frequency' })
+      const prompt = screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'Task instructions' })
+      const zone = screen.getByLabelText('Time zone')
+      fireEvent.change(zone, { target: { value: 'Asia/Tokyo' } })
+      expect(frequency.options).toHaveLength(8)
+      for (const option of frequency.options) {
+        fireEvent.change(frequency, { target: { value: option.value } })
+        expect(frequency).toHaveValue(option.value)
+        expect(screen.getByLabelText('Time zone')).toHaveValue('Asia/Tokyo')
+        for (const control of screen.getByRole('dialog').querySelectorAll('input:not([type="checkbox"]), select')) {
+          expect(control).toHaveClass('h-8')
+          expect(control.compareDocumentPosition(prompt) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+        }
+      }
+      fireEvent.change(frequency, { target: { value: 'specificDays' } })
+      const days = screen.getByRole('group', { name: 'Specific days of week' })
+      const runTime = screen.getByLabelText<HTMLInputElement>('Run time')
+      expect(days.compareDocumentPosition(prompt) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+      expect(runTime.labels?.[0]).toHaveTextContent('Run time')
+      expect(prompt.labels?.[0]).not.toHaveClass('sr-only')
+      expect(prompt).toBeRequired()
+      expect(prompt).toHaveAccessibleDescription(/Bypass mode grants full system access.*select a folder/)
+      expect(screen.getByRole('note')).toHaveTextContent(/Bypass mode grants full system access/)
+    })
+
+    it('distinguishes pending, failed and confirmed channel readiness without dropping the selection', async () => {
+      let fail!: (error: Error) => void
+      const capabilities = vi.spyOn(tasksApi, 'notificationCapabilities')
+        .mockReturnValueOnce(new Promise((_, reject) => { fail = reject }))
+        .mockResolvedValueOnce({ channels: { desktop: true, feishu: true, telegram: false } })
+      useSessionStore.setState({ activeSessionId: 'chat' })
+      renderModal()
+      const submit = fillCreateForm()
+      fireEvent.click(screen.getByRole('checkbox', { name: /Push notification on completion/ }))
+      expect(screen.queryAllByText('Not configured')).toHaveLength(0)
+      expect(screen.getByRole('status')).toHaveTextContent(translate('en', 'common.loading'))
+      expect(screen.getByRole('checkbox', { name: /Feishu/ })).toBeDisabled()
+      expect(screen.getByRole('checkbox', { name: 'Desktop' })).toBeChecked()
+      await act(async () => { fail(new Error('offline')) })
+      expect(screen.queryAllByText('Not configured')).toHaveLength(0)
+      expect(screen.getByRole('alert')).toHaveTextContent(translate('en', 'newTask.notifyChannelsLoadFailed'))
+      expect(screen.getByRole('checkbox', { name: /Telegram/ })).toBeDisabled()
+      expect(submit).toBeEnabled()
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Retry' })) })
+      expect(capabilities).toHaveBeenCalledTimes(2)
+      expect(screen.queryByRole('alert')).toBeNull()
+      expect(screen.getByRole('checkbox', { name: /Feishu/ })).toBeEnabled()
+      expect(screen.getByRole('checkbox', { name: /Telegram.*Not configured/ })).toBeDisabled()
+      expect(screen.getByRole('checkbox', { name: 'Desktop' })).toBeChecked()
+    })
+
+    it('keeps the named run time when switching between frequency types', () => {
       renderModal()
       const time = screen.getByLabelText('Run time')
       expect(time).toHaveValue('09:00')
@@ -670,6 +721,101 @@ describe('conversation schedules', () => {
     }
   }
 
+  it.each(['Pause', 'Resume'])('allows %s on an untouched legacy task without a name', async action => {
+    useSettingsStore.setState({ locale: 'en' })
+    const task = {
+      id: 'legacy', cron: '0 9 * * *', prompt: 'Check the build',
+      createdAt: 1, revision: 3, enabled: action === 'Pause',
+    }
+    vi.spyOn(api, 'get').mockResolvedValue({ tasks: [task] })
+    const updateTask = vi.fn(async () => {})
+    useTaskStore.setState({ editorTaskId: task.id, updateTask })
+    render(<TaskEditorHost />)
+    const toggle = await screen.findByRole('button', { name: action })
+    expect(screen.getByRole('button', { name: 'Save changes' })).toBeDisabled()
+    expect(toggle).toBeEnabled()
+    const name = screen.getByLabelText(/^Name/)
+    fireEvent.change(name, { target: { value: 'Has edits' } })
+    expect(toggle).toBeDisabled()
+    fireEvent.change(name, { target: { value: '' } })
+    await act(async () => { fireEvent.click(toggle) })
+    expect(updateTask).toHaveBeenCalledExactlyOnceWith(task.id, { enabled: !task.enabled, revision: 3 })
+  })
+
+  it.each(['Pause', 'Resume'])('protects an edited draft from %s until the edits are reverted', async action => {
+    const task = { ...inheritedNewChatTask(), enabled: action === 'Pause' }
+    const onClose = vi.fn()
+    const updateTask = vi.fn(async () => {})
+    useTaskStore.setState({ updateTask })
+    render(<NewTaskModal open onClose={onClose} editTask={task} />)
+    const toggle = screen.getByRole('button', { name: action })
+    const name = screen.getByLabelText(/^Name/)
+    const prompt = screen.getByLabelText('Task instructions')
+    expect(toggle).toBeEnabled()
+    fireEvent.change(name, { target: { value: 'Keep this name' } })
+    expect(toggle).toBeDisabled()
+    expect(toggle).toHaveAccessibleDescription(translate('en', 'newTask.saveBeforeToggle'))
+    expect(screen.getByText(translate('en', 'newTask.saveBeforeToggle'))).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Save changes' })).toBeEnabled()
+    fireEvent.change(prompt, { target: { value: 'Keep this prompt' } })
+    fireEvent.change(name, { target: { value: task.name } })
+    expect(toggle).toBeDisabled()
+    expect(prompt).toHaveValue('Keep this prompt')
+    expect(onClose).not.toHaveBeenCalled()
+    expect(updateTask).not.toHaveBeenCalled()
+    fireEvent.change(prompt, { target: { value: task.prompt } })
+    expect(toggle).toBeEnabled()
+    expect(toggle).not.toHaveAttribute('aria-describedby')
+    await act(async () => { fireEvent.click(toggle) })
+    expect(updateTask).toHaveBeenCalledExactlyOnceWith(task.id, { enabled: !task.enabled, revision: task.revision })
+    expect(onClose).toHaveBeenCalledOnce()
+  })
+
+  it('guards unsaved timing, execution, description and notification changes separately', async () => {
+    const task = inheritedNewChatTask()
+    vi.spyOn(tasksApi, 'notificationCapabilities').mockResolvedValue({ channels: { desktop: true, feishu: true, telegram: false } })
+    render(<NewTaskModal open onClose={vi.fn()} editTask={task} />)
+    const pause = screen.getByRole('button', { name: 'Pause' })
+    for (const [label, value] of [
+      ['Run time', ''], ['Time zone', 'Asia/Tokyo'], ['Frequency', 'once'],
+      ['Execution', 'session'], ['Description', 'Needs review'],
+    ] as const) {
+      const control = screen.getByLabelText<HTMLInputElement | HTMLSelectElement>(label)
+      const previous = control.value
+      fireEvent.change(control, { target: { value } })
+      expect(pause).toBeDisabled()
+      fireEvent.change(control, { target: { value: previous } })
+      expect(pause).toBeEnabled()
+    }
+    const notify = screen.getByRole('checkbox', { name: /Push notification/ })
+    await act(async () => { fireEvent.click(notify) })
+    expect(pause).toBeDisabled()
+    fireEvent.click(notify)
+    expect(pause).toBeEnabled()
+  })
+
+  it.each(['Pause', 'Resume', 'Save changes'])('shows a pending %s only on the requested action', async action => {
+    const task = { ...inheritedNewChatTask(), enabled: action !== 'Resume' }
+    let fail!: (error: Error) => void
+    const updateTask = vi.fn(() => new Promise<void>((_, reject) => { fail = reject }))
+    useTaskStore.setState({ updateTask })
+    render(<NewTaskModal open onClose={vi.fn()} editTask={task} />)
+    const requested = screen.getByRole('button', { name: action })
+    const other = screen.getByRole('button', { name: action === 'Save changes' ? 'Pause' : 'Save changes' })
+    fireEvent.click(requested)
+    expect(requested).toHaveAttribute('aria-busy', 'true')
+    expect(requested).toBeDisabled()
+    expect(other).toBeDisabled()
+    expect(other).not.toHaveAttribute('aria-busy')
+    expect(screen.getByLabelText(/^Name/)).toBeDisabled()
+    await act(async () => { fail(new Error('offline')) })
+    expect(screen.getByRole('alert')).toHaveTextContent('offline')
+    expect(requested).not.toHaveAttribute('aria-busy')
+    expect(requested).toBeEnabled()
+    expect(other).toBeEnabled()
+    expect(screen.getByLabelText(/^Name/)).toBeEnabled()
+  })
+
   it('uses the explicit paused state when an older snapshot omits enabled', async () => {
     const task = { ...inheritedNewChatTask(), enabled: undefined, scheduleState: 'paused' as const }
     const updateTask = vi.fn(async () => {})
@@ -710,18 +856,21 @@ describe('conversation schedules', () => {
     expect(screen.queryByRole('dialog')).toBeNull()
   })
 
-  it('guards a legacy revision, refreshes after a conflict and never retries a mutation automatically', async () => {
+  it.each(['Pause', 'Save changes'])('guards a legacy revision on %s, refreshes after conflict and never retries automatically', async action => {
     const task = { ...inheritedNewChatTask(), revision: undefined }
     const changed = { ...task, name: 'Already updated', revision: 2, enabled: false }
     vi.spyOn(tasksApi, 'list').mockResolvedValueOnce({ tasks: [task] }).mockResolvedValue({ tasks: [changed] })
     const update = vi.spyOn(api, 'put').mockRejectedValue(new ApiError(409, { message: 'revision conflict' }))
     useTaskStore.setState({ tasks: [task], editorTaskId: task.id })
     render(<TaskEditorHost />)
-    fireEvent.change(screen.getByLabelText(/^Name/), { target: { value: 'Keep me' } })
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Pause' })) })
-    expect(update).toHaveBeenCalledWith('/api/scheduled-tasks/task', { enabled: false, expectedRevision: 1 })
+    const draftName = action === 'Pause' ? task.name : 'Keep me'
+    if (action === 'Save changes') fireEvent.change(screen.getByLabelText(/^Name/), { target: { value: draftName } })
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: action })) })
+    expect(update).toHaveBeenCalledWith('/api/scheduled-tasks/task', action === 'Pause'
+      ? { enabled: false, expectedRevision: 1 }
+      : expect.objectContaining({ name: draftName, expectedRevision: 1 }))
     expect(update).toHaveBeenCalledOnce()
-    expect(screen.getByLabelText(/^Name/)).toHaveValue('Keep me')
+    expect(screen.getByLabelText(/^Name/)).toHaveValue(draftName)
     expect(screen.getByRole('button', { name: 'Save changes' })).toBeDisabled()
     fireEvent.click(screen.getByRole('button', { name: 'Discard draft and reload' }))
     expect(screen.getByLabelText(/^Name/)).toHaveValue('Already updated')
@@ -799,6 +948,7 @@ describe('conversation schedules', () => {
     render(<NewTaskModal open onClose={vi.fn()} editTask={task} />)
     fireEvent.click(screen.getByRole('checkbox', { name: /Push notification on completion/ }))
     fireEvent.change(screen.getByLabelText('Notifications'), { target: { value: 'failed' } })
+    expect(screen.getByRole('button', { name: 'Pause' })).toBeDisabled()
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save changes' })) })
     expect(updateTask).toHaveBeenCalledWith('task', expect.objectContaining({
       notification: { enabled: true, channels: ['desktop'] }, notificationPolicy: 'failed',
@@ -849,6 +999,7 @@ describe('conversation schedules', () => {
     render(<NewTaskModal open onClose={vi.fn()} editTask={task} />)
     fireEvent.click(screen.getByRole('button', { name: 'source' }))
     fireEvent.click(await screen.findByRole('option', { name: /Selected project/ }))
+    expect(screen.getByRole('button', { name: 'Pause' })).toBeDisabled()
     fireEvent.click(screen.getByRole('button', { name: 'Save changes' }))
     await waitFor(() => expect(updateTask).toHaveBeenCalledOnce())
     expect(updateTask.mock.calls[0]![1]).toMatchObject({ folderPath: '/workspace/selected' })
@@ -868,7 +1019,9 @@ describe('conversation schedules', () => {
       model: 'legacy-model', providerId: 'legacy-provider', permissionMode: 'bypassPermissions',
     }} />)
     expect(screen.getByLabelText('Date and time')).toHaveValue('2035-10-26T09:00')
+    expect(screen.getByRole('button', { name: 'Pause' })).toBeEnabled()
     fireEvent.change(screen.getByLabelText('Date and time'), { target: { value: '2035-10-26T10:00' } })
+    expect(screen.getByRole('button', { name: 'Pause' })).toBeDisabled()
     fireEvent.click(screen.getByRole('button', { name: 'Save changes' }))
     await waitFor(() => expect(updateTask).toHaveBeenCalledOnce())
     const payload = updateTask.mock.calls[0]![1]
@@ -953,8 +1106,10 @@ describe('conversation schedules', () => {
     useTaskStore.setState({ updateTask })
     render(<NewTaskModal open onClose={vi.fn()} editTask={task} />)
     const sunday = screen.getByRole('button', { name: 'Sun', pressed: true })
+    expect(screen.getByRole('button', { name: 'Pause' })).toBeEnabled()
     expect(screen.getByText(/Runs every/).textContent?.match(/Sun/g)).toHaveLength(1)
     fireEvent.click(screen.getByRole('button', { name: 'Mon', pressed: true }))
+    expect(screen.getByRole('button', { name: 'Pause' })).toBeDisabled()
     fireEvent.click(sunday)
     expect(sunday).toHaveAttribute('aria-pressed', 'true')
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save changes' })) })

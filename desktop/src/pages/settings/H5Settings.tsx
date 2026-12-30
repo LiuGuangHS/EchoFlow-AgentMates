@@ -1,8 +1,9 @@
-import { useEffect, useState } from 'react'
+import { useContext, useEffect, useId, useLayoutEffect, useState } from 'react'
 import { ChevronLeft, ChevronRight, Lock, Server, Unplug, UserRound } from 'lucide-react'
 import { useTranslation, type TranslationKey } from '@/i18n'
 import { useUIStore } from '@/stores/uiStore'
 import { useProviderStore } from '@/stores/providerStore'
+import { MobileSettingsDetailContext } from '@/components/mobile/mobileNavigation'
 import { SettingsGroup, SettingsRow, SettingsSection } from '@/components/settings/SettingsSection'
 import { Button } from '@/components/ui/Button'
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
@@ -15,6 +16,7 @@ import { ActivitySettings } from '../ActivitySettings'
 
 type DetailPage = 'providers' | 'activity' | null
 const detailPage = (tab: string | null): DetailPage => tab === 'providers' || tab === 'activity' ? tab : null
+const settingsContent = 'min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden bg-[var(--color-surface)] px-4 py-3 [[data-touch-h5]_&_:is(.workbench-button,.workbench-icon)]:min-h-11 [[data-touch-h5]_&_:is(.workbench-button,.workbench-icon)]:min-w-11'
 
 /**
  * The settings a computer keeps that a phone can see but not change: they
@@ -42,6 +44,8 @@ const DESKTOP_ONLY_SETTINGS: TranslationKey[] = [
  */
 export function H5Settings() {
   const t = useTranslation()
+  const registerDetail = useContext(MobileSettingsDetailContext)
+  const activityDescriptionId = useId()
   const pending = useUIStore((state) => state.pendingSettingsTab)
   const providerName = useProviderStore((state) => (
     state.providers.find((provider) => provider.id === state.activeId)?.name ?? null
@@ -54,6 +58,12 @@ export function H5Settings() {
   // directly on the requested page.
   const [page, setPage] = useState<DetailPage>(() => detailPage(pending))
 
+  useLayoutEffect(() => {
+    if (!registerDetail || !page) return
+    registerDetail({ onBack: () => setPage(null) })
+    return () => registerDetail(null)
+  }, [page, registerDetail])
+
   useEffect(() => {
     if (!pending) return
     setPage(detailPage(pending))
@@ -64,24 +74,24 @@ export function H5Settings() {
     void fetchProviders().catch(() => undefined)
   }, [fetchProviders])
 
-  const openList = () => setPage(null)
-
   if (page) {
     return (
       <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-[var(--color-surface)]">
-        <div className="shrink-0 border-b border-[var(--color-border)] px-1 py-1">
-          <Button
-            variant="ghost"
-            size="lg"
-            icon={<ChevronLeft size={18} strokeWidth={1.75} aria-hidden="true" />}
-            onClick={openList}
-          >
-            {t('h5Settings.allSettings')}
-          </Button>
-        </div>
-        <div className="min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden px-4 py-5">
+        {!registerDetail && (
+          <div className="shrink-0 border-b border-[var(--color-border)] p-1">
+            <Button
+              variant="ghost"
+              className="min-h-11"
+              icon={<ChevronLeft size={18} strokeWidth={1.75} aria-hidden="true" />}
+              onClick={() => setPage(null)}
+            >
+              {t('h5Settings.allSettings')}
+            </Button>
+          </div>
+        )}
+        <div className={settingsContent}>
           {page === 'providers' && isPublicAccessRuntime() && /Electron\//.test(navigator.userAgent) && (
-            <Button variant="secondary" onClick={() => window.open('/remote#provider-login', '_blank', 'noopener')}>
+            <Button variant="secondary" className="min-h-11" onClick={() => window.open('/remote#provider-login', '_blank', 'noopener')}>
               {t('remoteHost.login')}
             </Button>
           )}
@@ -100,17 +110,19 @@ export function H5Settings() {
   })()
 
   return (
-    <div className="min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden bg-[var(--color-surface)] px-4 py-5">
+    <div className={settingsContent}>
       <SettingsGroup>
         <button
           type="button"
           onClick={() => setPage('activity')}
-          className="flex min-h-16 w-full items-center gap-3 px-4 py-3 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)] active:bg-[var(--color-surface-hover)]"
+          aria-label={t('settings.tab.activity')}
+          aria-describedby={activityDescriptionId}
+          className="flex min-h-12 w-full items-center gap-3 px-4 py-2.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)] active:bg-[var(--color-surface-hover)]"
         >
-          <UserRound size={22} strokeWidth={1.75} aria-hidden="true" className="shrink-0 text-[var(--color-text-secondary)]" />
+          <UserRound size={18} strokeWidth={1.75} aria-hidden="true" className="shrink-0 text-[var(--color-text-secondary)]" />
           <span className="min-w-0 flex-1">
-            <span className="block text-[14px] font-semibold text-[var(--color-text-primary)]">{t('settings.tab.activity')}</span>
-            <span className="mt-1 block text-xs text-[var(--color-text-tertiary)]">{t('settings.activity.entryDescription')}</span>
+            <span className="block text-[14px] font-medium text-[var(--color-text-primary)]">{t('settings.tab.activity')}</span>
+            <span id={activityDescriptionId} className="mt-0.5 block text-xs text-[var(--color-text-tertiary)]">{t('settings.activity.entryDescription')}</span>
           </span>
           <ChevronRight size={16} strokeWidth={1.75} aria-hidden="true" className="shrink-0 text-[var(--color-text-tertiary)]" />
         </button>
@@ -118,10 +130,11 @@ export function H5Settings() {
 
       <SettingsSection title={t('h5Settings.connection')}>
         <SettingsGroup>
-          <SettingsRow title={t('h5Settings.connectedTo')} description={<span className="font-mono">{host}</span>}>
+          <SettingsRow layout="inline" title={t('h5Settings.connectedTo')} description={<span className="font-mono">{host}</span>}>
             <Button
               variant="danger-ghost"
-              size="md"
+              className="min-h-11"
+              size="base"
               icon={<Unplug size={16} strokeWidth={1.75} aria-hidden="true" />}
               onClick={() => setConfirmDisconnect(true)}
             >
@@ -140,7 +153,7 @@ export function H5Settings() {
             className="flex min-h-12 w-full items-center gap-3 px-4 py-2 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)] active:bg-[var(--color-surface-hover)]"
           >
             <Server size={18} strokeWidth={1.75} aria-hidden="true" className="shrink-0 text-[var(--color-text-secondary)]" />
-            <span className="min-w-0 flex-1 truncate text-[14px] text-[var(--color-text-primary)]">{t('h5Settings.activeProvider')}</span>
+            <span className="min-w-0 flex-1 text-[14px] font-medium text-[var(--color-text-primary)]">{t('h5Settings.activeProvider')}</span>
             <span className="max-w-[45%] truncate text-[13px] text-[var(--color-text-tertiary)]">{providerName ?? ''}</span>
             <ChevronRight size={16} strokeWidth={1.75} aria-hidden="true" className="shrink-0 text-[var(--color-text-tertiary)]" />
           </button>
@@ -153,7 +166,7 @@ export function H5Settings() {
       <SettingsSection title={t('h5Settings.desktopOnly')} description={t('h5Settings.desktopOnlyHint')}>
         <SettingsGroup data-testid="h5-settings-desktop-only">
           {DESKTOP_ONLY_SETTINGS.map((key) => (
-            <div key={key} className="flex min-h-11 items-center gap-3 px-4 text-[14px] text-[var(--color-text-tertiary)]">
+            <div key={key} className="flex min-h-9 items-center gap-3 px-4 text-[13px] text-[var(--color-text-tertiary)]">
               <span className="min-w-0 flex-1 truncate">{t(key)}</span>
               <Lock size={14} strokeWidth={1.75} aria-hidden="true" className="shrink-0" />
             </div>

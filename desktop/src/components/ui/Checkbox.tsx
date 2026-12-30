@@ -1,5 +1,5 @@
 import type { InputHTMLAttributes, ReactNode } from 'react'
-import { useEffect, useId, useRef } from 'react'
+import { useId, useLayoutEffect, useRef } from 'react'
 
 import { cx } from '@/lib/cx'
 
@@ -17,17 +17,6 @@ export type CheckboxProps =
 
 const BOX_SIZE = { sm: 'h-3.5 w-3.5', md: 'h-4 w-4' } as const
 
-/**
- * A checkbox with its label wired up.
- *
- * Keeps the native input — `accent-color` gives a themed check mark for free
- * and the browser handles keyboard, indeterminate rendering and form
- * participation. What varied across the 19 existing checkboxes was everything
- * around it: three sizes, two accent tokens for the same underlying color
- * (`--color-primary` and `--color-brand` are aliases), inconsistent class
- * ordering, and labels associated by wrapping in some places and not at all in
- * others.
- */
 export function Checkbox({
   label,
   labelHidden = false,
@@ -37,13 +26,14 @@ export function Checkbox({
   disabled,
   className,
   containerClassName,
+  'aria-describedby': describedBy,
   ...props
 }: CheckboxProps) {
   const inputRef = useRef<HTMLInputElement>(null)
   const labelId = useId()
   const descriptionId = useId()
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (inputRef.current) inputRef.current.indeterminate = indeterminate
   }, [indeterminate])
 
@@ -64,9 +54,9 @@ export function Checkbox({
         // that into the accessible name.
         aria-label={labelHidden && typeof label === 'string' ? label : undefined}
         aria-labelledby={labelHidden || props['aria-label'] ? undefined : labelId}
-        aria-describedby={description ? descriptionId : undefined}
+        aria-describedby={[describedBy, description && descriptionId].filter(Boolean).join(' ') || undefined}
         className={cx(
-          'mt-0.5 shrink-0 rounded-[var(--radius-sm)] border-[var(--color-border-strong)]',
+          'workbench-check mt-0.5 shrink-0 rounded-[var(--radius-xs)] border-[var(--color-border-strong)]',
           'accent-[var(--color-brand)]',
           'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]',
           disabled && 'cursor-not-allowed',
@@ -75,9 +65,9 @@ export function Checkbox({
         )}
         {...props}
       />
-      {!labelHidden && (
-        <span className="min-w-0">
-          <span id={labelId} className="block text-sm text-[var(--color-text-primary)]">{label}</span>
+      {(!labelHidden || description) && (
+        <span className={labelHidden ? 'sr-only' : 'min-w-0'}>
+          {!labelHidden && <span id={labelId} className="block text-sm text-[var(--color-text-primary)]">{label}</span>}
           {description && (
             <span id={descriptionId} className="mt-0.5 block text-xs text-[var(--color-text-secondary)]">
               {description}

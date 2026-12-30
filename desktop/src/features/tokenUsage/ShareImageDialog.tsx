@@ -7,8 +7,8 @@ import { Checkbox } from '@/components/ui/Checkbox'
 import { Modal } from '@/components/ui/Modal'
 import { SegmentedControl } from '@/components/ui/SegmentedControl'
 import { SelectField } from '@/components/ui/SelectField'
-import { useTranslation, type Locale, type TranslationKey } from '../../i18n'
-import { THEME_MODES, type ThemeMode } from '../../types/settings'
+import { useTranslation, type Locale } from '../../i18n'
+import { paletteOptions } from '@/theme/paletteOptions'
 import { PRODUCT_SLUG } from '../../lib/productIdentity.generated'
 import { buildShareImageData } from './shareImage/data'
 import { SHARE_SIZES, type ShareOptions, type ShareSize } from './shareImage/layout'
@@ -16,15 +16,6 @@ import { canvasToPngBlob } from './shareImage/paint'
 import { loadShareAssets, renderShareImage, type ShareAssets } from './shareImage/render'
 import { resolveShareTheme, type ShareThemeChoice } from './shareImage/theme'
 import type { DailyModelSeries, RankedModel } from './usageModel'
-
-const THEME_LABEL_KEYS: Record<ThemeMode, TranslationKey> = {
-  white: 'settings.general.appearance.white',
-  paper: 'settings.general.appearance.paper',
-  'warm-classic': 'settings.general.appearance.warmClassic',
-  celadon: 'settings.general.appearance.celadon',
-  dark: 'settings.general.appearance.dark',
-  'ink-blue': 'settings.general.appearance.inkBlue',
-}
 
 type Props = {
   open: boolean
@@ -171,9 +162,9 @@ export function ShareImageDialog({ open, onClose, stats, models, daily, totalTok
     { value: 'square', label: t('settings.activity.share.size.square') },
     { value: 'wide', label: t('settings.activity.share.size.wide') },
   ]
-  const themeOptions = [
-    { value: 'current' as ShareThemeChoice, label: t('settings.activity.share.theme.current') },
-    ...THEME_MODES.map((mode) => ({ value: mode as ShareThemeChoice, label: t(THEME_LABEL_KEYS[mode]) })),
+  const themeOptions: Array<{ value: ShareThemeChoice; label: string }> = [
+    { value: 'current', label: t('settings.activity.share.theme.current') },
+    ...paletteOptions(t),
   ]
   const ready = Boolean(previewUrl) && !pending && !renderError
 

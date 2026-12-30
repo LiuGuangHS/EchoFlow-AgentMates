@@ -171,6 +171,19 @@ describe('theme settings with the desktop runtime', () => {
     expect(root.dataset.customTheme).toBeUndefined()
     expect(useThemeStore.getState().draft).toBeNull()
   })
+  it('links the editable color to its name and current hex value without saving a preview', async () => {
+    render(page())
+    fireEvent.click(await screen.findByRole('button', { name: 'settings.themes.new' }))
+    fireEvent.change(screen.getByLabelText('settings.themes.base'), { target: { value: 'white' } })
+    const accent = screen.getByLabelText('settings.themes.accent')
+    expect(accent).toHaveAttribute('type', 'color')
+    fireEvent.change(accent, { target: { value: '#226655' } })
+    expect(accent).toHaveAccessibleName('settings.themes.accent')
+    expect(accent).toHaveAccessibleDescription('#226655')
+    expect(root.style.getPropertyValue('--cc-ac-rgb')).toBe('34, 102, 85')
+    expect(api.post).not.toHaveBeenCalled()
+  })
+
   it('previews successive edits, toggles them and undoes back to the manual system-following palette', async () => {
     render(page())
     fireEvent.click(await screen.findByRole('button', { name: 'settings.themes.new' }))

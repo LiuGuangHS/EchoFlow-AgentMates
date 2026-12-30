@@ -71,13 +71,13 @@ export function Switch({
     <label
       htmlFor={inputId}
       className={cx(
-        'flex items-center justify-between gap-6',
+        'workbench-switch flex min-w-0 items-center justify-between gap-3',
         disabled ? 'cursor-not-allowed opacity-60' : 'cursor-pointer',
         className,
       )}
     >
       {!labelHidden && (
-        <span className="min-w-0">
+        <span className="min-w-0 [overflow-wrap:anywhere]">
           {labelAdornment ? (
             <span className="flex min-w-0 items-center gap-1">
               <span id={labelId} className="block text-sm font-medium text-[var(--color-text-primary)]">
@@ -116,12 +116,12 @@ export function Switch({
         />
         <span
           aria-hidden="true"
-          className="absolute inset-0 rounded-full bg-[var(--color-outline)] transition-colors peer-checked:bg-[var(--color-switch-checked-bg)] peer-focus-visible:ring-2 peer-focus-visible:ring-[var(--color-border-focus)]"
+          className="switch-track absolute inset-0 rounded-full bg-[var(--color-outline)] shadow-[var(--shadow-control-inset)] transition-colors motion-reduce:transition-none peer-checked:bg-[var(--color-switch-checked-bg)] peer-focus-visible:ring-2 peer-focus-visible:ring-[var(--color-border-focus)] peer-focus-visible:ring-offset-2 peer-focus-visible:ring-offset-[var(--color-surface)]"
         />
         <span
           aria-hidden="true"
           className={cx(
-            'relative rounded-full bg-[var(--color-switch-thumb)] shadow-sm transition-transform',
+            'switch-thumb relative rounded-full bg-[var(--color-switch-thumb)] shadow-[var(--shadow-control-lift)] transition-transform motion-reduce:transition-none',
             THUMB_SIZE[size],
             THUMB_OFFSET[size],
           )}

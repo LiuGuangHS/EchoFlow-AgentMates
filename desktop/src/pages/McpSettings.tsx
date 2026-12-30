@@ -403,38 +403,44 @@ function ArraySection({
   addLabel: string
   displayValue?: (row: KeyValueRow | StringRow, index: number) => string
 }) {
+  const translate = useTranslation()
   return (
     <SettingsSection title={title}>
       <SettingsGroup>
         <SettingsBlock className="py-3.5">
           <div className="space-y-2">
-            {rows.map((row, index) => (
-              <div key={row.id} className={`grid gap-2 ${singleValue ? 'grid-cols-[minmax(0,1fr)_32px]' : 'grid-cols-[minmax(0,1fr)_minmax(0,1fr)_32px]'}`}>
-                {!singleValue && 'key' in row && (
+            {rows.map((row, index) => {
+              const rowLabel = `${title} ${index + 1}`
+              return (
+                <div key={row.id} className={`grid gap-2 ${singleValue ? 'grid-cols-[minmax(0,1fr)_32px]' : 'grid-cols-[minmax(0,1fr)_minmax(0,1fr)_32px]'}`}>
+                  {!singleValue && 'key' in row && (
+                    <Input
+                      size="md"
+                      aria-label={`${rowLabel} ${keyPlaceholder}`}
+                      value={row.key}
+                      onChange={(event) => onChange(row.id, 'key', event.target.value)}
+                      placeholder={keyPlaceholder}
+                    />
+                  )}
                   <Input
                     size="md"
-                    value={row.key}
-                    onChange={(event) => onChange(row.id, 'key', event.target.value)}
-                    placeholder={keyPlaceholder}
+                    aria-label={singleValue ? rowLabel : `${rowLabel} ${valuePlaceholder}`}
+                    value={displayValue ? displayValue(row, index) : row.value}
+                    onChange={(event) => onChange(row.id, 'value', event.target.value)}
+                    placeholder={valuePlaceholder}
                   />
-                )}
-                <Input
-                  size="md"
-                  value={displayValue ? displayValue(row, index) : row.value}
-                  onChange={(event) => onChange(row.id, 'value', event.target.value)}
-                  placeholder={valuePlaceholder}
-                />
-                <IconButton
-                  icon={<Trash2 {...ICON_PROPS} />}
-                  label={addLabel}
-                  showTooltip={false}
-                  size="md"
-                  tone="muted"
-                  hoverTone="danger"
-                  onClick={() => onRemove(row.id)}
-                />
-              </div>
-            ))}
+                  <IconButton
+                    icon={<Trash2 {...ICON_PROPS} />}
+                    label={translate('settings.agents.rowDelete', { name: rowLabel })}
+                    showTooltip={false}
+                    size="md"
+                    tone="muted"
+                    hoverTone="danger"
+                    onClick={() => onRemove(row.id)}
+                  />
+                </div>
+              )
+            })}
           </div>
           <Button
             variant="ghost"

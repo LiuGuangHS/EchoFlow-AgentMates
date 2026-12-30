@@ -187,7 +187,7 @@ export function VoiceModelList({ catalog, readOnly = false }: { catalog: VoiceCa
             </div>
           ) : undefined}
         />}
-        <div role={readOnly ? 'group' : 'radiogroup'} aria-label={t('voice.settings.models.title')} className="divide-y divide-[var(--color-border)]">
+        <div role={readOnly ? 'group' : 'radiogroup'} aria-label={t('voice.settings.models.title')} className="@container/voice-models divide-y divide-[var(--color-border)]">
           {providers.map(provider => (
             <VoiceModelRow
               key={provider.info.id}
@@ -290,6 +290,7 @@ function VoiceModelRow({ provider, readOnly, active, groupName, pending, onSelec
   const t = useTranslation()
   const nameId = useId()
   const detailId = useId()
+  const radioId = useId()
   const { info, preparation } = provider
   const { phase } = preparation
   const copy = voiceModelCopy(info.id)
@@ -327,9 +328,10 @@ function VoiceModelRow({ provider, readOnly, active, groupName, pending, onSelec
       data-provider={info.id}
       data-phase={phase}
       data-active={active || undefined}
-      className="flex items-start gap-3 px-4 py-3.5"
+      className="grid grid-cols-[auto_minmax(0,1fr)] items-start gap-x-3 gap-y-2 px-4 py-3.5 @md/voice-models:grid-cols-[auto_minmax(0,1fr)_auto]"
     >
       {!readOnly && <input
+        id={radioId}
         type="radio"
         name={groupName}
         checked={active}
@@ -339,12 +341,16 @@ function VoiceModelRow({ provider, readOnly, active, groupName, pending, onSelec
         onChange={onSelect}
         aria-labelledby={nameId}
         aria-describedby={detailId}
-        className="mt-0.5 h-4 w-4 shrink-0 accent-[var(--color-brand)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] disabled:cursor-not-allowed"
+        className="workbench-radio mt-0.5 h-4 w-4 cursor-pointer rounded-full border-[var(--color-border-strong)] accent-[var(--color-brand)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] disabled:cursor-not-allowed disabled:opacity-60"
       />}
 
-      <div className="min-w-0 flex-1 space-y-1">
+      <div className={`min-w-0 space-y-1 [overflow-wrap:anywhere] ${readOnly ? 'col-span-full' : ''}`}>
         <div className="flex flex-wrap items-center gap-2">
-          <span id={nameId} className="min-w-0 text-[13px] font-medium leading-5 text-[var(--color-text-primary)]">{info.name}</span>
+          <span id={nameId} className="min-w-0 text-[13px] font-medium leading-5 text-[var(--color-text-primary)]">
+            {readOnly ? info.name : (
+              <label htmlFor={radioId} className={phase === 'ready' ? 'cursor-pointer' : 'cursor-not-allowed'}>{info.name}</label>
+            )}
+          </span>
           {info.id === DEFAULT_VOICE_PROVIDER_ID ? <Badge tone="neutral" size="xs">{t('voice.settings.model.defaultBadge')}</Badge> : null}
           {active ? <Badge tone="success" size="xs">{t('voice.settings.model.activeBadge')}</Badge> : null}
           {readOnly && <Badge tone="neutral" size="xs">{t(`voice.settings.phase.${phase}`)}</Badge>}
@@ -357,16 +363,16 @@ function VoiceModelRow({ provider, readOnly, active, groupName, pending, onSelec
 
         {phase === 'downloading' ? (
           <div className="space-y-1.5 pt-1.5">
-            <div className="flex items-center gap-3">
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
               <Progress
                 label={t('voice.settings.model.downloadProgress', { name: info.name })}
                 value={percent}
                 indeterminate={percent === undefined}
                 size="sm"
-                className="min-w-0 flex-1"
+                className="min-w-0 grow basis-24"
               />
               {total > 0 ? (
-                <span className="shrink-0 text-xs tabular-nums text-[var(--color-text-tertiary)]">
+                <span className="min-w-0 text-xs tabular-nums text-[var(--color-text-tertiary)]">
                   {t('voice.settings.model.progress', { completed: formatBytes(completed), total: formatBytes(total) })}
                 </span>
               ) : null}
@@ -419,7 +425,7 @@ function VoiceModelRow({ provider, readOnly, active, groupName, pending, onSelec
         ) : null}
       </div>
 
-      {!readOnly && <div className="flex shrink-0 items-center gap-2">
+      {!readOnly && <div className="col-span-full flex min-w-0 flex-wrap items-center justify-end gap-2 empty:hidden @md/voice-models:col-span-1">
         {phase === 'ready' ? (
           <span className="inline-flex items-center gap-1 text-xs text-[var(--color-success)]">
             <Check size={14} strokeWidth={1.75} aria-hidden="true" />

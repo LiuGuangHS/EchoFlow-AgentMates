@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import '@testing-library/jest-dom'
 
 import { adaptersApi } from '../api/adapters'
+import { endConnection } from '@/api/connectionLifetime'
 import { browserHost } from '@/lib/desktopHost/browserHost'
 import { AdapterSettings } from './AdapterSettings'
 import { useAdapterStore } from '../stores/adapterStore'
@@ -86,6 +87,18 @@ afterEach(() => {
 })
 
 describe('AdapterSettings IM setup entry', () => {
+  it('wraps the eight platform tabs in a narrow pane and reaches the last one by keyboard', async () => {
+    renderAdapterSettings({})
+    const tabs = screen.getByRole('tablist', { name: 'IM adapter' })
+    expect(within(tabs).getAllByRole('tab')).toHaveLength(8)
+    expect(tabs).toHaveClass('flex-wrap', 'max-w-full')
+    const first = within(tabs).getByRole('tab', { name: 'Telegram' })
+    first.focus()
+    await act(async () => { fireEvent.keyDown(first, { key: 'End' }) })
+    expect(within(tabs).getByRole('tab', { name: 'Slack', selected: true })).toHaveFocus()
+    expect(screen.getByLabelText('App-Level Token')).toBeVisible()
+  })
+
   it('shows Telegram first by default and links to the unified documentation URL', () => {
     renderAdapterSettings({})
 
@@ -250,6 +263,102 @@ describe('AdapterSettings Feishu onboarding', () => {
 })
 
 describe('AdapterSettings config saving', () => {
+  it('keeps an edited allowlist through pairing and saves fresh untouched settings', async () => {
+    const telegram = { botToken: '****1234', allowedUsers: [101] }
+    const updateConfig = vi.fn(async (_patch: Partial<AdapterFileConfig>) => {})
+    const generatePairingCode = vi.fn(async () => {
+      useAdapterStore.setState({
+        config: {
+          telegram: { ...telegram, allowedUsers: [101] },
+          defaultProjectDir: '/fixture/new',
+          allowedProjectRoots: ['/fixture'],
+          feishu: { appId: 'fixture', appSecret: '****new1', streamingCard: true },
+          pairing: { code: '******', expiresAt: null, createdAt: null },
+        },
+      })
+      return 'ABC234'
+    })
+    renderAdapterSettings({ telegram }, { generatePairingCode, updateConfig })
+    const users = screen.getByLabelText('Allowed Users')
+    expect(users).toHaveValue('101')
+    fireEvent.change(users, { target: { value: '202' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Generate Code' }))
+    expect(await screen.findByText('ABC234')).toBeVisible()
+    expect(users).toHaveValue('202')
+    expect(updateConfig).not.toHaveBeenCalled()
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Save' })) })
+    expect(updateConfig).toHaveBeenCalledWith(expect.objectContaining({
+      telegram: { botToken: '****1234', allowedUsers: [202] },
+      defaultProjectDir: '/fixture/new',
+      allowedProjectRoots: ['/fixture'],
+      feishu: expect.objectContaining({ appId: 'fixture', appSecret: '****new1', streamingCard: true }),
+    }))
+  })
+
+  it('drops only the replaced account edits and clears all local edits on a new connection', () => {
+    const telegram = { botToken: '****1234', allowedUsers: [101] }
+    renderAdapterSettings({ telegram, feishu: { appId: 'first', appSecret: '****old1' } })
+    fireEvent.change(screen.getByLabelText('Allowed Users'), { target: { value: '202' } })
+    fireEvent.click(screen.getByRole('tab', { name: 'Feishu' }))
+    fireEvent.change(screen.getByLabelText('Allowed Users'), { target: { value: 'old-user' } })
+    fireEvent.change(screen.getByLabelText('App Secret'), { target: { value: 'fixture-secret' } })
+    act(() => useAdapterStore.setState({
+      config: { telegram, feishu: { appId: 'second', appSecret: '****new1', allowedUsers: ['new-user'] } },
+    }))
+    expect(screen.getByLabelText('Allowed Users')).toHaveValue('new-user')
+    expect(screen.getByLabelText('App Secret')).toHaveValue('****new1')
+    fireEvent.click(screen.getByRole('tab', { name: 'Telegram' }))
+    expect(screen.getByLabelText('Allowed Users')).toHaveValue('202')
+    act(() => endConnection())
+    expect(screen.getByLabelText('Allowed Users')).toHaveValue('101')
+  })
+
+  it('restores saved secret masks without discarding an edit made during save', async () => {
+    const pending = pendingResult<void>()
+    renderAdapterSettings({ telegram: { allowedUsers: [101] } }, { updateConfig: () => pending.promise })
+    fireEvent.change(screen.getByLabelText('Bot Token'), { target: { value: 'fixture-bot-token' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    fireEvent.change(screen.getByLabelText('Allowed Users'), { target: { value: '303' } })
+    await act(async () => {
+      useAdapterStore.setState({ config: { telegram: { botToken: '****oken', allowedUsers: [101] } } })
+      pending.resolve()
+    })
+    expect(screen.getByLabelText('Bot Token')).toHaveValue('****oken')
+    expect(screen.getByLabelText('Allowed Users')).toHaveValue('303')
+  })
+
+  it('discards the old connection’s pending pairing and unbind dialog', async () => {
+    const pending = pendingResult<string>()
+    renderAdapterSettings({ qq: { appId: 'fixture-old' } }, { generatePairingCode: () => pending.promise })
+    fireEvent.click(screen.getByRole('button', { name: 'Generate Code' }))
+    fireEvent.click(screen.getByRole('tab', { name: 'QQ' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Unbind bot account' }))
+    expect(screen.getByRole('dialog')).toBeVisible()
+    await act(async () => {
+      endConnection()
+      useAdapterStore.setState({ config: { qq: { appId: 'fixture-new' } } })
+      pending.resolve('ABC234')
+    })
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(screen.queryByText('ABC234')).toBeNull()
+  })
+
+  it('keeps a failed edit for retry and lets a reverted allowlist follow the next refresh', async () => {
+    const updateConfig = vi.fn().mockRejectedValueOnce(new Error('Fixture save failed'))
+    const telegram = { allowedUsers: [101] }
+    renderAdapterSettings({ telegram }, { updateConfig })
+    const users = screen.getByLabelText('Allowed Users')
+    fireEvent.change(users, { target: { value: '202' } })
+    const save = screen.getByRole('button', { name: 'Save' })
+    await act(async () => { fireEvent.click(save) })
+    expect(save).toHaveAccessibleDescription('Fixture save failed')
+    expect(screen.getByRole('alert')).toHaveTextContent('Fixture save failed')
+    expect(users).toHaveValue('202')
+    fireEvent.change(users, { target: { value: '101' } })
+    act(() => useAdapterStore.setState({ config: { telegram: { allowedUsers: [303] } } }))
+    expect(users).toHaveValue('303')
+  })
+
   it('does not send WeChat binding-owned fields when saving editable settings', async () => {
     const updateConfig = vi.fn(async (_patch: Partial<AdapterFileConfig>) => {})
     renderAdapterSettings(

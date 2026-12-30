@@ -1,9 +1,10 @@
 import { useSideChatStore } from '@/stores/sideChatStore'
 import { forwardRef, useState, useRef, useEffect, useCallback, useId, useImperativeHandle } from 'react'
+import { createPortal } from 'react-dom'
 import DOMPurify from 'dompurify'
 import { Check, ChevronDown, CirclePlay, DraftingCompass, Folder, Gavel, ShieldCheck, Zap, type LucideIcon } from 'lucide-react'
 import { useMenuKeyboard } from '@/components/workbench/menuKeyboard'
-import { useDismissable } from '@/hooks/useDismissable'
+import { isImeComposing } from '@/lib/ime'
 import { useSettingsStore } from '../../stores/settingsStore'
 import { useChatStore } from '../../stores/chatStore'
 import { useSessionStore } from '../../stores/sessionStore'
@@ -17,6 +18,7 @@ import { Badge, StatusDot, type Tone } from '@/components/ui/Badge'
 import { MobileBottomSheet } from '@/components/ui/MobileBottomSheet'
 import { ActionDialog } from '@/components/ui/ActionDialog'
 import { AutoModeOptInDialog } from './AutoModeOptInDialog'
+import { usePickerPopover } from './usePickerPopover'
 import { PERMISSION_MODE_LABEL_KEYS, useResolvedPermissionMode } from './permissionModeState'
 import { getPhoneWorkspace } from '@/lib/phoneWorkspace'
 import {
@@ -115,11 +117,11 @@ export const PermissionModeSelector = forwardRef<PermissionModeSelectorHandle, P
   const sideChat = useSideChatStore(s => activeTabId ? s.entries[activeTabId] : undefined)
   const sessions = useSessionStore((s) => s.sessions)
   const [open, setOpen] = useState(false)
+  const [initialFocus, setInitialFocus] = useState<'first' | 'last'>('first')
   const [confirmDialog, setConfirmDialog] = useState(false)
   const [autoDialog, setAutoDialog] = useState(false)
   const [autoConsentPending, setAutoConsentPending] = useState(false)
   const interactionTabIdRef = useRef<string | null>(null)
-  const ref = useRef<HTMLDivElement>(null)
   const triggerRef = useRef<HTMLButtonElement>(null)
   const menuRef = useRef<HTMLDivElement>(null)
 
@@ -179,10 +181,6 @@ export const PermissionModeSelector = forwardRef<PermissionModeSelectorHandle, P
       : 'h-7 w-7 justify-center rounded-[var(--radius-sm)] p-0'
     : 'h-7 gap-1.5 rounded-[var(--radius-sm)] px-2 text-xs'
   const TriggerIcon = MODE_ICONS[currentMode]
-  const menuPlacementClass = menuPlacement === 'bottom'
-    ? 'top-full mt-2'
-    : 'bottom-full mb-2'
-  const menuAlignClass = menuAlign === 'right' ? 'right-0' : 'left-0'
   // Generated, not hard-coded: the previous literal id was rendered by both the
   // sheet branch and the desktop branch, so `aria-controls` pointed at whichever
   // duplicate the browser resolved first.
@@ -202,29 +200,33 @@ export const PermissionModeSelector = forwardRef<PermissionModeSelectorHandle, P
 
   const closeMenu = useCallback(() => setOpen(false), [])
 
-  const openMenu = useCallback(() => {
+  const openMenu = useCallback((focus: 'first' | 'last' = 'first') => {
     if (disabled) return
     interactionTabIdRef.current = sessionId ?? useTabStore.getState().activeTabId
+    setInitialFocus(focus)
     setOpen(true)
   }, [disabled, sessionId])
 
   useImperativeHandle(handleRef, () => ({ open: openMenu }), [openMenu])
 
-  const onMenuKeyDown = useMenuKeyboard({
+  const { position, closePicker } = usePickerPopover({
     open: open && !isMobile,
-    menuRef,
     triggerRef,
+    panelRef: menuRef,
     onClose: closeMenu,
+    align: menuAlign === 'right' ? 'end' : 'start',
+    width: 340,
+    gap: 8,
+    margin: 16,
+    preferredHeight: menuPlacement === 'bottom' ? 320 : Infinity,
   })
 
-  // `ref` wraps the trigger and the desktop popup; `menuRef` covers the sheet,
-  // which portals out of it. `stopEscapePropagation` keeps one Escape from
-  // closing both this menu and a dialog it was opened inside.
-  useDismissable({
-    open,
-    refs: [ref, menuRef],
-    onDismiss: closeMenu,
-    stopEscapePropagation: true,
+  const onMenuKeyDown = useMenuKeyboard({
+    open: open && !isMobile && !!position,
+    menuRef,
+    triggerRef,
+    initialFocus,
+    onClose: closePicker,
   })
 
   if (engine?.state === 'active' && (!engine.canConfigure || !runtimeModes?.length)) return null
@@ -240,6 +242,11 @@ export const PermissionModeSelector = forwardRef<PermissionModeSelectorHandle, P
           type="button"
           tabIndex={isMobile ? undefined : -1}
           role="menuitem"
+          aria-current={item.value === currentMode || undefined}
+          aria-labelledby={`${menuId}-${item.value}-label`}
+          aria-describedby={item.badge
+            ? `${menuId}-${item.value}-badge ${menuId}-${item.value}-description`
+            : `${menuId}-${item.value}-description`}
           onClick={() => {
             const actionTabId = sessionId ?? useTabStore.getState().activeTabId
             if (actionTabId !== interactionTabIdRef.current) {
@@ -267,31 +274,33 @@ export const PermissionModeSelector = forwardRef<PermissionModeSelectorHandle, P
             setOpen(false)
             interactionTabIdRef.current = null
           }}
-          className={`${COMPOSER_MENU_ITEM} items-start ${isMobile ? 'min-h-11 [overflow-wrap:anywhere]' : ''} ${item.value === currentMode ? COMPOSER_MENU_ITEM_ACTIVE : ''}`}
+          className={`${COMPOSER_MENU_ITEM} [overflow-wrap:anywhere] ${isMobile ? 'min-h-11' : ''} ${item.value === currentMode ? COMPOSER_MENU_ITEM_ACTIVE : ''}`}
         >
           {/* Fixed 20px box so every title starts on the same column whatever
               the glyph's own width. */}
           <span
             data-mode-icon={item.value}
-            className={`mt-px flex w-5 shrink-0 justify-center ${item.color || 'text-[var(--color-text-tertiary)]'}`}
+            className={`mt-0.5 flex w-5 shrink-0 self-start justify-center ${item.color || 'text-[var(--color-text-tertiary)]'}`}
           >
             <ItemIcon mode={item.value} />
           </span>
           <div className="grid min-w-0 flex-1 gap-px">
             <div className="flex flex-wrap items-center gap-2">
-              <span className="text-[13px] font-medium text-[var(--color-text-primary)]">{item.label}</span>
+              <span id={`${menuId}-${item.value}-label`} className="font-medium">{item.label}</span>
               {item.badge && (
                 // `pill={false}` gives the handoff's 6px corner; the pill shape
                 // is reserved for status chips elsewhere.
-                <Badge tone={item.badge.tone} size="xs" pill={false}>
+                <Badge id={`${menuId}-${item.value}-badge`} tone={item.badge.tone} size="xs" pill={false}>
                   {item.badge.label}
                 </Badge>
               )}
             </div>
-            <div className="text-xs leading-snug text-[var(--color-text-tertiary)]">{item.description}</div>
+            <div id={`${menuId}-${item.value}-description`} className="text-xs leading-snug text-[var(--color-text-secondary)]">
+              {item.description}
+            </div>
           </div>
           {item.value === currentMode && (
-            <Check aria-hidden="true" size={14} strokeWidth={2} className="mt-0.5 shrink-0 text-[var(--color-brand)]" />
+            <Check aria-hidden="true" size={14} strokeWidth={1.75} className="mt-0.5 shrink-0 self-start text-[var(--color-brand)]" />
           )}
         </button>
       ))}
@@ -301,20 +310,24 @@ export const PermissionModeSelector = forwardRef<PermissionModeSelectorHandle, P
   const showTrigger = trigger !== 'elevatedOnly' || MODE_DOT_TONE[currentMode] !== 'success'
 
   return (
-    <div ref={ref} className="relative">
+    <div className="relative">
       {showTrigger ? (
       <button
         type="button"
         ref={triggerRef}
+        onKeyDown={event => {
+          if (isMobile || isImeComposing(event.nativeEvent)) return
+          if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
+          event.preventDefault()
+          openMenu(event.key === 'ArrowUp' ? 'last' : 'first')
+        }}
         onClick={() => {
-          const actionTabId = sessionId ?? useTabStore.getState().activeTabId
           if (open) {
-            setOpen(false)
+            closeMenu()
             interactionTabIdRef.current = null
             return
           }
-          interactionTabIdRef.current = actionTabId
-          setOpen(true)
+          openMenu()
         }}
         disabled={disabled}
         aria-label={modeLabel}
@@ -337,7 +350,7 @@ export const PermissionModeSelector = forwardRef<PermissionModeSelectorHandle, P
         {!glyphOnly && (
           <>
             <span className="truncate">{modeLabel}</span>
-            <ChevronDown aria-hidden="true" size={12} strokeWidth={2} className="text-[var(--color-text-tertiary)]" />
+            <ChevronDown aria-hidden="true" size={12} strokeWidth={1.75} className="text-[var(--color-text-tertiary)]" />
           </>
         )}
       </button>
@@ -347,23 +360,35 @@ export const PermissionModeSelector = forwardRef<PermissionModeSelectorHandle, P
         isMobile ? (
           <MobileBottomSheet
             open={open}
-            onClose={() => setOpen(false)}
+            onClose={closeMenu}
             title={t('permMode.executionPermissions')}
             closeLabel={t('tabs.close')}
             ariaLabel={t('permMode.executionPermissions')}
             contentClassName="py-2"
           >
-            <div id={menuId} ref={menuRef} role="menu">
+            <div id={menuId} role="menu" aria-label={t('permMode.executionPermissions')}>
               {permissionItems}
             </div>
           </MobileBottomSheet>
-        ) : (
-          <div id={menuId} ref={menuRef} role="menu" onKeyDown={onMenuKeyDown} className={`absolute ${menuAlignClass} ${menuPlacementClass} z-[var(--z-dropdown)] w-[340px] ${COMPOSER_POPOVER}`}>
-            <div className={COMPOSER_MENU_SECTION}>
+        ) : position && createPortal(
+          <div
+            id={menuId}
+            ref={menuRef}
+            role="menu"
+            aria-labelledby={`${menuId}-title`}
+            onKeyDown={event => {
+              if (isImeComposing(event.nativeEvent)) event.stopPropagation()
+              else onMenuKeyDown(event)
+            }}
+            style={position}
+            className={`fixed z-[var(--z-dropdown)] overflow-y-auto overscroll-contain ${COMPOSER_POPOVER}`}
+          >
+            <div id={`${menuId}-title`} className={COMPOSER_MENU_SECTION}>
               {t('permMode.executionPermissions')}
             </div>
             {permissionItems}
-          </div>
+          </div>,
+          document.body,
         )
       )}
 

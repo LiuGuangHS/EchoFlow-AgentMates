@@ -19,7 +19,7 @@ export type VoicePickerItem<T extends string> = { value: T; label: string }
 export function VoiceSettingRow({ label, hint, children }: { label: string; hint?: ReactNode; children: ReactNode }) {
   return (
     <SettingsRow title={label} description={hint ? <p>{hint}</p> : undefined}>
-      <div className="w-full sm:w-[240px]">{children}</div>
+      <div className="w-full min-w-0 max-w-full @lg/setting:w-[240px]">{children}</div>
     </SettingsRow>
   )
 }

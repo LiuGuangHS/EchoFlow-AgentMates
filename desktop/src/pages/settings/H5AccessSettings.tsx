@@ -1,6 +1,6 @@
 import { PublicAccessSettings } from './PublicAccessSettings'
 import { MobileAppInstall } from './MobileAppInstall'
-import { useState, useEffect, useMemo, useRef, useId } from 'react'
+import { useState, useEffect, useLayoutEffect, useMemo, useRef, useId } from 'react'
 import QRCode from 'qrcode'
 import { Copy, Eye, EyeOff, PowerOff, QrCode, RotateCw, Wifi, Globe } from 'lucide-react'
 import { useSettingsStore } from '../../stores/settingsStore'
@@ -22,6 +22,7 @@ import { useUIStore } from '../../stores/uiStore'
 import { isBrowserSafePort } from '../../lib/browserSafePort'
 import { copyTextToClipboard } from '@/lib/clipboard'
 import { getDesktopHost } from '@/lib/desktopHost'
+import { connectionSignal, subscribeConnection } from '@/api/connectionLifetime'
 
 /**
  * The H5 access panel: the settings tab that exposes the desktop app's built-in
@@ -144,10 +145,20 @@ export function H5AccessSettings() {
   const [connectionMethod, setConnectionMethod] = useState<'lan' | 'remote'>(() => getDesktopHost().kind === 'electron' ? 'remote' : 'lan')
   const connectionMethodsId = useId()
   const connectionMethodsRef = useRef<HTMLDivElement>(null)
+  const hostId = useId()
+  const portId = useId()
+  const currentPortId = useId()
+  const graceId = useId()
+  const errorId = useId()
   const addToast = useUIStore((s) => s.addToast)
-  const [h5PublicBaseUrlDraft, setH5PublicBaseUrlDraft] = useState(extractH5AccessAddressDraft(h5Access.publicBaseUrl))
-  const [h5FixedPortDraft, setH5FixedPortDraft] = useState(h5Access.fixedPort != null ? String(h5Access.fixedPort) : '')
-  const [h5GraceDraft, setH5GraceDraft] = useState(h5Access.disconnectGraceSeconds != null ? String(h5Access.disconnectGraceSeconds) : '')
+  const owner = connectionSignal()
+  const saved = {
+    publicBaseUrl: extractH5AccessAddressDraft(h5Access.publicBaseUrl),
+    fixedPort: String(h5Access.fixedPort ?? ''),
+    disconnectGraceSeconds: String(h5Access.disconnectGraceSeconds ?? ''),
+  }
+  const [draft, setDraft] = useState<Partial<typeof saved>>({})
+  const fields = { ...saved, ...draft }
   const [h5TokenVisible, setH5TokenVisible] = useState(false)
   const [h5EnableConfirmOpen, setH5EnableConfirmOpen] = useState(false)
   const [h5QrDataUrl, setH5QrDataUrl] = useState<string | null>(null)
@@ -163,10 +174,12 @@ export function H5AccessSettings() {
   const h5ActivePort = h5AccessDiagnostics?.activePort != null
     ? String(h5AccessDiagnostics.activePort)
     : extractH5AccessPort(h5AccessUrl)
-  const h5NextPublicBaseUrl = buildH5PublicBaseUrlFromHostDraft(h5PublicBaseUrlDraft, h5Access.publicBaseUrl)
-  const h5NextFixedPort = parseH5FixedPortDraft(h5FixedPortDraft)
+  const h5NextPublicBaseUrl = draft.publicBaseUrl === undefined
+    ? h5Access.publicBaseUrl
+    : buildH5PublicBaseUrlFromHostDraft(draft.publicBaseUrl, h5Access.publicBaseUrl)
+  const h5NextFixedPort = parseH5FixedPortDraft(fields.fixedPort)
   const h5FixedPortInvalid = h5NextFixedPort === 'invalid'
-  const h5NextGrace = parseH5GraceDraft(h5GraceDraft)
+  const h5NextGrace = parseH5GraceDraft(fields.disconnectGraceSeconds)
   const h5GraceInvalid = h5NextGrace === 'invalid'
   const h5AccessDirty = h5NextPublicBaseUrl !== (h5Access.publicBaseUrl ?? null) ||
     (!h5FixedPortInvalid && h5NextFixedPort !== h5Access.fixedPort) ||
@@ -175,11 +188,20 @@ export function H5AccessSettings() {
     h5ActivePort != null &&
     String(h5Access.fixedPort) !== h5ActivePort
 
-  useEffect(() => {
-    setH5PublicBaseUrlDraft(extractH5AccessAddressDraft(h5Access.publicBaseUrl))
-    setH5FixedPortDraft(h5Access.fixedPort != null ? String(h5Access.fixedPort) : '')
-    setH5GraceDraft(h5Access.disconnectGraceSeconds != null ? String(h5Access.disconnectGraceSeconds) : '')
-  }, [h5Access])
+  useLayoutEffect(() => subscribeConnection(() => {
+    setDraft({})
+    setH5TokenVisible(false)
+    setH5EnableConfirmOpen(false)
+    setH5ActionRunning(false)
+  }), [])
+
+  function changeField(field: keyof typeof saved, value: string) {
+    setDraft(current => {
+      const next = { ...current, [field]: value }
+      if (!h5ActionRunning && value === saved[field]) delete next[field]
+      return next
+    })
+  }
 
   useEffect(() => {
     let cancelled = false
@@ -204,25 +226,36 @@ export function H5AccessSettings() {
   }, [h5Access.enabled, h5LaunchUrl, h5Token])
 
   const runH5Action = async (action: () => Promise<void>) => {
+    if (owner.aborted) return
     setH5ActionRunning(true)
     try {
       await action()
     } catch {
       // The store owns H5-specific error state.
     } finally {
-      setH5ActionRunning(false)
+      if (!owner.aborted) setH5ActionRunning(false)
     }
+  }
+
+  const saveFields = async (patch: Parameters<typeof updateH5AccessSettings>[0]) => {
+    await updateH5AccessSettings(patch)
+    if (owner.aborted) return
+    setDraft(current => {
+      const next = { ...current }
+      for (const field of ['publicBaseUrl', 'fixedPort', 'disconnectGraceSeconds'] as const) {
+        if (field in patch && current[field] === draft[field]) delete next[field]
+      }
+      return next
+    })
   }
 
   const handleH5SettingsSave = async () => {
     if (h5FixedPortInvalid || h5GraceInvalid) return
-    await runH5Action(async () => {
-      await updateH5AccessSettings({
-        publicBaseUrl: h5NextPublicBaseUrl,
-        fixedPort: h5NextFixedPort,
-        disconnectGraceSeconds: h5NextGrace,
-      })
-    })
+    await runH5Action(() => saveFields({
+      publicBaseUrl: h5NextPublicBaseUrl,
+      fixedPort: h5NextFixedPort,
+      disconnectGraceSeconds: h5NextGrace,
+    }))
   }
 
   const handleH5SwitchToSuggestedHost = async () => {
@@ -232,7 +265,7 @@ export function H5AccessSettings() {
       // Build URL using current port if available, otherwise let backend pick.
       const port = extractH5AccessPort(h5Access.publicBaseUrl)
       const nextUrl = port ? `http://${suggested}:${port}` : `http://${suggested}`
-      await updateH5AccessSettings({ publicBaseUrl: nextUrl })
+      await saveFields({ publicBaseUrl: nextUrl })
     })
   }
 
@@ -388,7 +421,7 @@ export function H5AccessSettings() {
             <SettingsSection title={t('settings.general.h5AccessQrTitle')}>
               <SettingsGroup>
                 {h5AccessUrl && (
-                  <SettingsBlock className="flex flex-col gap-4 py-4 sm:flex-row">
+                  <SettingsBlock className="flex flex-wrap gap-4">
                     {/* A white box on purpose, in every theme: scanners need the
                         contrast, so its placeholder text uses stock neutrals that
                         stay dark under `data-theme="dark"` too. */}
@@ -408,7 +441,7 @@ export function H5AccessSettings() {
                         </div>
                       )}
                     </div>
-                    <div className="min-w-0 flex-1">
+                    <div className="min-w-0 flex-1 basis-56">
                       <p className="text-xs leading-[1.5] text-[var(--color-text-tertiary)]">
                         {h5Token
                           ? t('settings.general.h5AccessQrHint')
@@ -442,43 +475,45 @@ export function H5AccessSettings() {
             </SettingsSection>
           )}
 
-          <details className="mt-7" open={h5FixedPortPendingRestart || undefined}>
+          <details className="mt-5" open={h5FixedPortPendingRestart || undefined}>
             <summary className="cursor-pointer text-[13px] font-medium text-[var(--color-text-secondary)]">{t('settings.general.h5AccessAdvanced')}</summary>
             <SettingsSection title={t('settings.general.h5AccessUrl')} description={t('settings.general.h5AccessOpenHint')}>
               <SettingsGroup>
-                <SettingsRow title={t('settings.general.h5AccessPublicHost')} htmlFor="h5-access-public-url">
+                <SettingsRow title={t('settings.general.h5AccessPublicHost')} htmlFor={hostId}>
                   <Input
-                    id="h5-access-public-url"
+                    id={hostId}
                     size="md"
-                    containerClassName="w-full sm:w-[260px]"
+                    containerClassName="w-full @lg/setting:w-[260px]"
                     className="font-mono text-xs"
-                    value={h5PublicBaseUrlDraft}
+                    value={fields.publicBaseUrl}
                     placeholder={t('settings.general.h5AccessPublicHostPlaceholder')}
-                    onChange={(event) => setH5PublicBaseUrlDraft(event.target.value)}
+                    onChange={event => changeField('publicBaseUrl', event.target.value)}
                   />
                 </SettingsRow>
                 <SettingsRow
                   title={t('settings.general.h5AccessFixedPort')}
-                  htmlFor="h5-access-fixed-port"
+                  htmlFor={portId}
+                  descriptionId={`${portId}-help`}
                   description={t('settings.general.h5AccessFixedPortHint')}
                 >
                   <Input
-                    id="h5-access-fixed-port"
+                    id={portId}
+                    aria-describedby={`${portId}-help`}
                     size="md"
-                    containerClassName="w-full sm:w-[140px]"
+                    containerClassName="w-full @lg/setting:w-[140px]"
                     className="font-mono text-xs tabular-nums"
-                    value={h5FixedPortDraft}
+                    value={fields.fixedPort}
                     placeholder={t('settings.general.h5AccessFixedPortPlaceholder')}
                     inputMode="numeric"
                     error={h5FixedPortInvalid ? t('settings.general.h5AccessFixedPortInvalid') : undefined}
-                    onChange={(event) => setH5FixedPortDraft(event.target.value)}
+                    onChange={event => changeField('fixedPort', event.target.value)}
                   />
                 </SettingsRow>
-                <SettingsRow title={t('settings.general.h5AccessCurrentPort')} htmlFor="h5-access-current-port">
+                <SettingsRow title={t('settings.general.h5AccessCurrentPort')} htmlFor={currentPortId}>
                   <Input
-                    id="h5-access-current-port"
+                    id={currentPortId}
                     size="md"
-                    containerClassName="w-full sm:w-[140px]"
+                    containerClassName="w-full @lg/setting:w-[140px]"
                     value={h5ActivePort ?? t('settings.general.h5AccessCurrentPortUnknown')}
                     readOnly
                     className="font-mono text-xs tabular-nums text-[var(--color-text-tertiary)]"
@@ -486,19 +521,21 @@ export function H5AccessSettings() {
                 </SettingsRow>
                 <SettingsRow
                   title={t('settings.general.h5AccessDisconnectGrace')}
-                  htmlFor="h5-access-disconnect-grace"
+                  htmlFor={graceId}
+                  descriptionId={`${graceId}-help`}
                   description={t('settings.general.h5AccessDisconnectGraceHint')}
                 >
                   <Input
-                    id="h5-access-disconnect-grace"
+                    id={graceId}
+                    aria-describedby={`${graceId}-help`}
                     size="md"
-                    containerClassName="w-full sm:w-[140px]"
+                    containerClassName="w-full @lg/setting:w-[140px]"
                     className="font-mono text-xs tabular-nums"
-                    value={h5GraceDraft}
+                    value={fields.disconnectGraceSeconds}
                     placeholder={t('settings.general.h5AccessDisconnectGracePlaceholder')}
                     inputMode="numeric"
                     error={h5GraceInvalid ? t('settings.general.h5AccessDisconnectGraceInvalid') : undefined}
-                    onChange={(event) => setH5GraceDraft(event.target.value)}
+                    onChange={event => changeField('disconnectGraceSeconds', event.target.value)}
                   />
                 </SettingsRow>
                 {h5FixedPortPendingRestart && (
@@ -577,6 +614,7 @@ export function H5AccessSettings() {
                     onClick={() => void handleH5SettingsSave()}
                     disabled={!h5AccessDirty || h5FixedPortInvalid || h5GraceInvalid || h5ActionRunning}
                     aria-label={t('settings.general.h5AccessSave')}
+                    aria-describedby={h5AccessError ? errorId : undefined}
                   >
                     {t('settings.general.h5AccessSave')}
                   </Button>
@@ -590,7 +628,7 @@ export function H5AccessSettings() {
             {t('settings.general.h5AccessSafetyNote')}
           </p>
           {h5AccessError && (
-            <p className="mt-2 px-0.5 text-xs text-[var(--color-error)]">
+            <p id={errorId} role="alert" className="mt-2 px-0.5 text-xs text-[var(--color-error)]">
               {h5AccessError}
             </p>
           )}

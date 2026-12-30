@@ -51,14 +51,13 @@ const LANGUAGE_NEUTRAL: Record<string, string[]> = {
   'components/settings/ProviderImageGenerationFields.tsx': ['sk-...'], // key format
   'components/workbench/WorkspaceReviewTab.tsx': ['feature/base', 'HEAD~1'], // example git refs
   'components/workspace/WorkspaceDiffSurface.tsx': ['diff --git'], // the git header, read to screen readers
-  'features/pets/PetSettings.tsx': ['px', 'moon-cat'], // unit, example ID
+  'features/pets/PetSettings.tsx': ['moon-cat'],
   'pages/Connectors.tsx': ['MCP', 'CLI'], // transport names
   'pages/MemorySettings.tsx': ['Markdown'], // file format
   'pages/mcp/McpImportDialog.tsx': ['mcp.json'], // configuration file name
   'pages/settings/AboutSettings.tsx': [ // product, repository and author; example proxy
     'GitHub', 'http://127.0.0.1:7890',
   ],
-  'pages/settings/ChatAppearanceSettings.tsx': ['${}px'], // unit
   'pages/settings/GeneralSettings.tsx': ['http://127.0.0.1:7890', 'tvly-...'], // example proxy, key format
   'pages/settings/NetworkSettings.tsx': ['http://127.0.0.1:7890', 'tvly-...'], // same example fields in the split-out network page
   'pages/settings/ProviderSettings.tsx': [

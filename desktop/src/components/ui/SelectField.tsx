@@ -12,10 +12,6 @@ export type SelectOption<T extends string = string> = {
 
 export type SelectFieldProps<T extends string = string> =
   Omit<SelectHTMLAttributes<HTMLSelectElement>, 'size' | 'onChange' | 'value' | 'children'> & {
-    /**
-     * Required. All 7 native selects in the app shipped without a label or an
-     * `aria-label`, leaving them nameless in the accessibility tree.
-     */
     label: string
     labelHidden?: boolean
     options: ReadonlyArray<SelectOption<T>>
@@ -27,14 +23,6 @@ export type SelectFieldProps<T extends string = string> =
     containerClassName?: string
   }
 
-/**
- * A native `<select>` with its label wired up.
- *
- * Deliberately native rather than a custom listbox: the platform control gets
- * keyboard interaction, type-ahead, mobile pickers and screen-reader support
- * for free, and none of the 7 call sites needs custom option rendering. Use
- * `Dropdown` when the options need custom markup.
- */
 export function SelectField<T extends string = string>({
   label,
   labelHidden = false,
@@ -49,12 +37,18 @@ export function SelectField<T extends string = string>({
   id,
   'aria-describedby': describedBy,
   disabled,
+  required,
+  onKeyDown,
+  onMouseDown,
+  onClick,
   ...props
 }: SelectFieldProps<T>) {
+  const pending = props['aria-disabled'] === true || props['aria-disabled'] === 'true'
   return (
     <Field
       id={id}
       label={labelHidden ? undefined : label}
+      required={required}
       className={containerClassName}
       describedBy={describedBy}
       hint={hint}
@@ -65,14 +59,33 @@ export function SelectField<T extends string = string>({
           {...control}
           value={value}
           disabled={disabled}
+          required={required}
           aria-label={labelHidden ? label : undefined}
           aria-invalid={error ? true : undefined}
-          onChange={(event) => onChange(event.target.value as T)}
-          className={cx(FIELD_BASE_CLASSES, FIELD_SIZE_CLASSES[size], fieldStateClasses(!!error), 'cursor-pointer', className)}
+          onMouseDown={event => {
+            if (pending) event.preventDefault()
+            else onMouseDown?.(event)
+          }}
+          onClick={event => {
+            if (pending) event.preventDefault()
+            else onClick?.(event)
+          }}
+          onKeyDown={event => {
+            if (pending && event.key !== 'Tab' && event.key !== 'Escape' && !event.ctrlKey && !event.metaKey) {
+              event.preventDefault()
+              return
+            }
+            if (event.target instanceof HTMLOptionElement && event.key === 'Escape') event.stopPropagation()
+            onKeyDown?.(event)
+          }}
+          onChange={event => {
+            if (!pending && !disabled) onChange(event.currentTarget.value as T)
+          }}
+          className={cx(FIELD_BASE_CLASSES, FIELD_SIZE_CLASSES[size], fieldStateClasses(!!error), 'choice-select cursor-pointer', className)}
           {...props}
         >
           {options.map((option) => (
-            <option key={option.value} value={option.value} disabled={option.disabled}>
+            <option key={option.value} value={option.value} disabled={option.disabled} className="choice-row">
               {option.label}
             </option>
           ))}

@@ -68,7 +68,7 @@ it('shows one grouped list: connection, provider, phone-editable preferences, an
   // No tab strip of two pills any more, and nothing desktop-only opens.
   expect(screen.queryByRole('navigation', { name: 'Settings' })).not.toBeInTheDocument()
   expect(screen.queryByRole('button', { name: 'Terminal' })).not.toBeInTheDocument()
-  expect(screen.getByRole('button', { name: 'Disconnect' })).toBeInTheDocument()
+  expect(screen.getByRole('button', { name: 'Disconnect' })).toHaveClass('min-h-11')
   expect(screen.getByText('Appearance and interface language apply only to this browser.')).toBeInTheDocument()
   const update = vi.spyOn(settingsApi, 'updateUser').mockResolvedValue({ ok: true })
   fireEvent.change(screen.getByLabelText('Output Style'), { target: { value: 'Learning' } })
@@ -93,6 +93,18 @@ it('explains thinking mode and Ultracode on the browser settings list too', () =
   expect(screen.getByRole('dialog', { name: 'What is thinking mode?' })).toHaveTextContent('non-thinking mode')
 })
 
+it('links the visible preference labels to native pickers and retains every built-in theme', () => {
+  render(<H5Settings />)
+  const appearance = screen.getByRole<HTMLSelectElement>('combobox', { name: 'Appearance' })
+  expect(Array.from(appearance.options, option => option.value)).toEqual([
+    'white', 'paper', 'warm-classic', 'celadon', 'dark', 'ink-blue',
+  ])
+  for (const label of ['Appearance', 'Output Style', 'Reasoning effort', 'Keyboard send behavior']) {
+    const picker = screen.getByRole<HTMLSelectElement>('combobox', { name: label })
+    expect(picker.labels?.[0]).toHaveTextContent(label)
+  }
+})
+
 it('opens the model provider page from the list and comes back', async () => {
   useUIStore.setState({ activeSettingsTab: 'general' })
   render(<H5Settings />)
@@ -108,9 +120,13 @@ it('opens on the list even when the providers page was the last one seen', () =>
 })
 it('opens the token usage page from the list in browser mode and returns to settings', () => {
   render(<H5Settings />)
-  fireEvent.click(screen.getByRole('button', { name: /Token usage/ }))
+  const activity = screen.getByRole('button', { name: 'Token usage' })
+  expect(activity).toHaveAccessibleDescription('Profile, token usage and activity')
+  fireEvent.click(activity)
   expect(screen.getByText('Connected personal homepage')).toBeInTheDocument()
-  fireEvent.click(screen.getByRole('button', { name: 'All settings' }))
+  const back = screen.getByRole('button', { name: 'All settings' })
+  expect(back).toHaveClass('min-h-11')
+  fireEvent.click(back)
   expect(screen.getByRole('button', { name: /Token usage/ })).toBeInTheDocument()
 })
 it('honours a link to the token usage page without changing the remembered desktop settings section', () => {

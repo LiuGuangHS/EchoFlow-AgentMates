@@ -117,7 +117,7 @@ export function ContentRouter({ homePage }: ContentRouterProps = {}) {
   }
 
   return (
-    <div className="relative min-h-0 flex-1 overflow-hidden">
+    <div className="workbench-paper relative min-h-0 flex-1 overflow-hidden">
       {/*
         Always rendered, even with no task to retain: the browser page layer
         inside it must outlive every task switch, because a page whose element

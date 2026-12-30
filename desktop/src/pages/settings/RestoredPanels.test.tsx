@@ -1,7 +1,9 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import '@testing-library/jest-dom'
+import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { settingsApi } from '@/api/settings'
 import { DataSettings } from './DataSettings'
 import { RuntimeBehaviorSettings } from './RuntimeBehaviorSettings'
 import { NetworkSettings } from './NetworkSettings'
@@ -134,6 +136,23 @@ describe('settings form controls', () => {
     }
   })
 
+  it('names the portalled response language list after its trigger', () => {
+    const initialTargets = useOpenTargetStore.getState()
+    useSettingsStore.setState({ fetchAppMode: async () => {} })
+    useOpenTargetStore.setState({ ensureTargets: async () => {} })
+    try {
+      const { container } = render(<GeneralSettings />)
+      const trigger = screen.getByRole('button', { name: 'Response Language' })
+      fireEvent.click(trigger)
+      const list = screen.getByRole('listbox', { name: 'Response Language' })
+      expect(container).not.toContainElement(list)
+      expect(trigger).toHaveAttribute('aria-controls', list.id)
+    } finally {
+      cleanup()
+      useOpenTargetStore.setState(initialTargets)
+    }
+  })
+
   it('keeps Ctrl+End from saving a different language in General settings', () => {
     const initialTargets = useOpenTargetStore.getState()
     const initialLang = document.documentElement.lang
@@ -232,6 +251,57 @@ describe('settings form controls', () => {
     expect(days).toHaveValue(0)
     expect(days).not.toHaveAttribute('aria-invalid')
     expect(save).toBeEnabled()
+  })
+
+  it('keeps custom word line breaks while saving distinct trimmed terms', async () => {
+    const user = userEvent.setup()
+    const localRedaction = { enabled: true, personalInfo: false, customWords: [] }
+    useSettingsStore.setState({ localRedaction, fetchAppMode: async () => {} })
+    const update = vi.spyOn(settingsApi, 'updateUser').mockResolvedValue({ ok: true })
+    try {
+      render(<DataSettings />)
+      const words = screen.getByRole('textbox', { name: 'Custom words' })
+      await user.type(words, 'alpha{Enter}beta')
+      expect(words).toHaveValue('alpha\nbeta')
+      await user.type(words, '{Enter}  alpha  {Enter}{Enter}')
+      expect(words).toHaveValue('alpha\nbeta\n  alpha  \n\n')
+      await user.tab()
+      expect(words).toHaveValue('alpha\nbeta')
+      expect(update).toHaveBeenLastCalledWith({ localRedaction: { ...localRedaction, customWords: ['alpha', 'beta'] } })
+    } finally {
+      update.mockRestore()
+    }
+  })
+
+  it('retains failed custom words for correction and clears obsolete errors on newer edits', async () => {
+    const localRedaction = { enabled: true, personalInfo: true, customWords: ['saved'] }
+    useSettingsStore.setState({ localRedaction, fetchAppMode: async () => {} })
+    const delayed = Promise.withResolvers<{ ok: true }>()
+    const update = vi.spyOn(settingsApi, 'updateUser')
+      .mockRejectedValueOnce(new Error('save failed'))
+      .mockResolvedValueOnce({ ok: true })
+      .mockReturnValueOnce(delayed.promise)
+      .mockResolvedValue({ ok: true })
+    try {
+      render(<DataSettings />)
+      const words = screen.getByRole('textbox', { name: 'Custom words' })
+      fireEvent.change(words, { target: { value: 'alpha\n' } })
+      expect(await screen.findByRole('alert')).toHaveTextContent('save failed')
+      fireEvent.blur(words)
+      expect(words).toHaveValue('alpha\n')
+      expect(words).toHaveAccessibleDescription('save failed')
+      expect(useSettingsStore.getState().localRedaction).toEqual(localRedaction)
+      await act(async () => { fireEvent.click(screen.getByRole('switch', { name: 'Include personal information' })) })
+      expect(words).toHaveAccessibleDescription('save failed')
+      expect(update).toHaveBeenLastCalledWith({ localRedaction: { ...localRedaction, personalInfo: false } })
+      fireEvent.change(words, { target: { value: 'alpha\nb' } })
+      fireEvent.change(words, { target: { value: 'alpha\nbeta' } })
+      await act(async () => delayed.reject(new Error('superseded')))
+      expect(screen.queryByRole('alert')).toBeNull()
+      expect(update).toHaveBeenLastCalledWith({ localRedaction: { enabled: true, personalInfo: false, customWords: ['alpha', 'beta'] } })
+    } finally {
+      update.mockRestore()
+    }
   })
 
   it('links the preflight hint and toggles skipping from the label', () => {

@@ -10,7 +10,7 @@ import { dateTimeInZone, zonedDateTimeToIso, formatTaskDate, taskIsActive } from
 import { reconcileRuntimeSelection, resolveDefaultRuntimeSelection } from '@/lib/runtimeSelection'
 import { useProviderStore } from '@/stores/providerStore'
 import { useSettingsStore } from '@/stores/settingsStore'
-import { useState, useEffect, useLayoutEffect, useMemo, useRef, type ReactNode } from 'react'
+import { useState, useEffect, useId, useLayoutEffect, useMemo, useRef, type ReactNode } from 'react'
 import { Clock, Info, TriangleAlert } from 'lucide-react'
 import { useTaskStore } from '../../stores/taskStore'
 import { useSessionStore } from '../../stores/sessionStore'
@@ -26,11 +26,13 @@ import { PromptEditor } from './PromptEditor'
 import { DayOfWeekPicker } from './DayOfWeekPicker'
 import { useTaskTouchLayout } from './useTaskTouchLayout'
 import { useTranslation } from '../../i18n'
+import { cx } from '@/lib/cx'
 import { buildCron, describeCron, isValidCron, parseCron, type FrequencyKey } from '@/lib/cronDescribe'
 import { getSessionBrowsablePath, getSessionSeedWorkDir } from '../../lib/sessionWorkspace'
 import type { CronTask, TaskNotificationPolicy } from '../../types/task'
 
 type NotificationChannel = TaskNotificationConfig['channels'][number]
+type SubmitAction = 'save' | 'toggle'
 
 type Props = {
   open: boolean
@@ -109,7 +111,7 @@ export function TaskEditorDialog({ touch, title, open, onClose, width, children,
     <MobileBottomSheet
       open={open}
       onClose={onClose}
-      title={<h2 className="text-base font-semibold">{title}</h2>}
+      title={<h2 className="text-[15px] font-semibold">{title}</h2>}
       ariaLabel={title}
       closeLabel={t('common.close')}
       panelRef={panelRef}
@@ -144,7 +146,7 @@ export function NewTaskModal({ open, onClose, editTask }: Props) {
 function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open'> & { onReload: () => void }) {
   const t = useTranslation()
   const touch = useTaskTouchLayout()
-  const fieldSize = touch ? 'xl' : 'lg'
+  const fieldSize = touch ? 'xl' : 'md'
   const actionClass = touch ? 'min-h-11 min-w-11' : undefined
   const { createTask, updateTask, fetchTasks } = useTaskStore()
   // Save, pause and resume all belong to the version the user actually opened.
@@ -210,10 +212,12 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
     { value: 'customCron',    label: t('newTask.customCron') },
   ]
 
-  const [name, setName] = useState(editTask?.name || '')
+  const initialName = editTask?.name ?? ''
+  const [name, setName] = useState(initialName)
   const [description, setDescription] = useState(editTask?.description || '')
   const [prompt, setPrompt] = useState(editTask?.prompt || '')
-  const [frequency, setFrequency] = useState<FrequencyKey | 'once'>(editTask?.schedule?.kind === 'once' ? 'once' : parsed?.frequency || 'daily')
+  const originalFrequency = editTask?.schedule?.kind === 'once' ? 'once' : parsed?.frequency || 'daily'
+  const [frequency, setFrequency] = useState<FrequencyKey | 'once'>(originalFrequency)
   const [time, setTime] = useState(parsed?.time || DEFAULT_TIME)
   const [initialRuntime] = useState(() => ({
     model: editTask?.model || '',
@@ -230,7 +234,9 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
   const [useWorktree, setUseWorktree] = useState(editTask?.useWorktree || false)
   const [notifyEnabled, setNotifyEnabled] = useState(editTask?.notification?.enabled || false)
   const [notifyChannels, setNotifyChannels] = useState<NotificationChannel[]>(editTask?.notification?.channels || [])
-  const [isSubmitting, setIsSubmitting] = useState(false)
+  const [pendingAction, setPendingAction] = useState<SubmitAction | null>(null)
+  const isSubmitting = pendingAction !== null
+  const toggleHintId = useId()
   const [submitError, setSubmitError] = useState<string | null>(null)
   const errorRef = useRef<HTMLParagraphElement>(null)
   useEffect(() => {
@@ -241,17 +247,20 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
   const [executionMode, setExecutionMode] = useState<'legacy' | 'session' | 'new-session'>(editTask ? editTask.execution?.kind ?? 'legacy' : 'new-session')
   const [targetSessionId, setTargetSessionId] = useState(editTask?.execution?.kind === 'session' ? editTask.execution.targetSessionId : activeSessionId ?? '')
   const [notificationPolicy, setNotificationPolicy] = useState<TaskNotificationPolicy>(editTask?.notificationPolicy ?? 'all')
-  const [channels, setChannels] = useState<Record<NotificationChannel, boolean>>()
+  const [channelStatus, setChannelStatus] = useState<Record<NotificationChannel, boolean> | 'loading' | 'failed'>('loading')
+  const channels = typeof channelStatus === 'object' ? channelStatus : undefined
+  const channelStatusId = useId()
+  const channelErrorId = useId()
   useEffect(() => {
-    if (projectRoot || !notifyEnabled) return
+    if (projectRoot || !notifyEnabled || channelStatus !== 'loading') return
     const controller = new AbortController()
     tasksApi.notificationCapabilities(controller.signal).then(result => {
-      if (!controller.signal.aborted) setChannels(result.channels)
+      if (!controller.signal.aborted) setChannelStatus(result.channels)
     }).catch(() => {
-      if (!controller.signal.aborted) setChannels(undefined)
+      if (!controller.signal.aborted) setChannelStatus('failed')
     })
     return () => controller.abort()
-  }, [projectRoot, notifyEnabled])
+  }, [projectRoot, notifyEnabled, channelStatus])
 
   const runAtIso = frequency === 'once'
     ? editTask?.schedule?.kind === 'once' && timeZone === editTask.schedule.timeZone && runAt === dateTimeInZone(editTask.schedule.runAt, timeZone)
@@ -318,9 +327,31 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
     (frequency !== 'specificDays' || selectedDays.length > 0) &&
     (!!projectRoot || !notifyEnabled || notifyChannels.length > 0)
 
-  const submit = async (write: () => Promise<void>) => {
-    if (conflict || isSubmitting) return
-    setIsSubmitting(true)
+  const savedSchedule = editTask?.schedule
+  const scheduleChanged = !savedSchedule || savedSchedule.timeZone !== timeZone ||
+    (savedSchedule.kind === 'once'
+      ? frequency !== 'once' || savedSchedule.runAt !== runAtIso
+      : frequency === 'once' || savedSchedule.expression !== cronValue)
+  const previousChannels = editTask?.notification?.channels ?? []
+  const notificationChanged = !editTask || notifyEnabled !== !!editTask.notification?.enabled ||
+    (notifyEnabled && (notificationPolicy !== (editTask.notificationPolicy ?? 'all') ||
+      notifyChannels.length !== previousChannels.length ||
+      notifyChannels.some(channel => !previousChannels.includes(channel))))
+  const modelChanged = model !== initialRuntime.model || providerId !== initialRuntime.providerId
+  const folderChanged = folderPath !== initialRuntime.folderPath
+  const showToggle = !!editTask && !completed && !latestCompleted
+  const dirty = !!editTask && (
+    name !== initialName || description !== (editTask.description ?? '') || prompt !== editTask.prompt ||
+    frequency !== originalFrequency || missingTime || (legacyClock ? cronValue !== originalCron : scheduleChanged) ||
+    executionMode !== (editTask.execution?.kind ?? 'legacy') ||
+    (editTask.execution?.kind === 'session' && targetSessionId !== editTask.execution.targetSessionId) ||
+    modelChanged || folderChanged || useWorktree !== !!editTask.useWorktree || notificationChanged
+  )
+  const showToggleHint = showToggle && dirty && !conflict
+
+  const submit = async (action: SubmitAction, write: () => Promise<void>) => {
+    if (conflict || isSubmitting || (action === 'toggle' && dirty)) return
+    setPendingAction(action)
     setSubmitError(null)
     try {
       await write()
@@ -334,34 +365,25 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
         setSubmitError(error instanceof Error ? error.message : String(error))
       }
     } finally {
-      if (mounted.current) setIsSubmitting(false)
+      if (mounted.current) setPendingAction(null)
     }
   }
 
   const handleSubmit = () => {
     if (!canSubmit || (!editTask && owner.aborted)) return
-    return submit(async () => {
+    return submit('save', async () => {
       const schedule = frequency === 'once'
         ? { kind: 'once' as const, runAt: runAtIso!, timeZone }
         : { kind: 'cron' as const, expression: cronValue, timeZone }
-      const scheduleChanged = !editTask?.schedule ||
-        editTask.schedule.kind !== schedule.kind || editTask.schedule.timeZone !== schedule.timeZone ||
-        (schedule.kind === 'once' && editTask.schedule.kind === 'once' && schedule.runAt !== editTask.schedule.runAt) ||
-        (schedule.kind === 'cron' && editTask.schedule.kind === 'cron' && schedule.expression !== editTask.schedule.expression)
-      const previousChannels = editTask?.notification?.channels ?? []
-      const notificationChanged = !editTask || notifyEnabled !== !!editTask.notification?.enabled ||
-        (notifyEnabled && (notificationPolicy !== (editTask.notificationPolicy ?? 'all') ||
-          notifyChannels.length !== previousChannels.length ||
-          notifyChannels.some(channel => !previousChannels.includes(channel))))
       // Phone edits keep the original execution binding, even if its model is no longer listed.
       const binding = projectRoot ? phoneBinding : {
         ...(executionMode === 'legacy' ? {} : { execution }),
         ...(executionMode !== 'session' ? {
-          ...(!editTask || needsStandaloneRuntime || model !== initialRuntime.model || providerId !== initialRuntime.providerId
+          ...(!editTask || needsStandaloneRuntime || modelChanged
             ? { model: model || defaultRuntime?.modelId || undefined, providerId: providerId === undefined ? defaultRuntime?.providerId : providerId }
             : {}),
           ...(createWithBypass ? { permissionMode } : {}),
-          ...(!editTask || needsStandaloneRuntime || folderPath !== initialRuntime.folderPath
+          ...(!editTask || needsStandaloneRuntime || folderChanged
             ? { folderPath: folderPath.trim() || undefined }
             : {}),
           useWorktree: useWorktree || undefined,
@@ -402,310 +424,362 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
     ? t('newTask.invalidCron')
     : describeCron(cronValue, t, legacyClock)
 
+  const promptFields = (
+    <>
+      {executionMode === 'session' || phoneEdit ?
+        <TextArea
+          label={t('scheduledChat.prompt')}
+          placeholder={t('newTask.promptPlaceholder')}
+          value={prompt}
+          onChange={event => setPrompt(event.target.value)}
+          aria-required="true"
+        />
+      : <PromptEditor
+        touch={touch}
+        label={t('scheduledChat.prompt')}
+        value={prompt}
+        onChange={setPrompt}
+        placeholder={t('newTask.promptPlaceholder')}
+        modelId={model}
+        onModelChange={setModel}
+        providerId={providerId}
+        onProviderIdChange={setProviderId}
+        folderPath={folderPath}
+        onFolderPathChange={setFolderPath}
+        phoneProjects={phoneProjects}
+        permissionMode={permissionMode}
+        inheritsPermissions={executionMode === 'new-session' && !!editTask?.sourceSessionId}
+        useWorktree={useWorktree}
+        onUseWorktreeChange={setUseWorktree}
+      />}
+
+      {needsWorkspace ? <p role="alert" className="text-[13px] text-[var(--color-error)]">{t('scheduledChat.workspaceRequired')}</p> : null}
+      {phoneBinding === null && hasLoadedProviders && <p role="alert" className="text-xs text-[var(--color-error)]">{t('mobile.workspace.taskModel')}</p>}
+    </>
+  )
+  const zoneField = legacyClock
+    ? <p className={cx('text-[13px] text-[var(--color-text-secondary)]', !touch && 'md:pt-6')}>{t('scheduledChat.hostTime')}</p>
+    : <Input
+        size={fieldSize}
+        label={t('scheduledChat.zone')}
+        value={timeZone}
+        onChange={event => setTimeZone(event.target.value)}
+        error={!zoneValid ? t('scheduledChat.invalidTime') : undefined}
+      />
+  const formColumns = touch
+    ? 'flex flex-col gap-4'
+    : 'grid min-w-0 grid-cols-1 gap-3 md:grid-cols-[minmax(0,1fr)_minmax(0,1.15fr)_minmax(0,1.2fr)]'
+  const scheduleColumns = {
+    monthly: 'grid min-w-0 grid-cols-1 gap-3 md:grid-cols-[minmax(0,0.75fr)_minmax(0,0.8fr)_minmax(0,1.3fr)_minmax(0,1.15fr)]',
+    everyNHours: 'grid min-w-0 grid-cols-1 gap-3 md:grid-cols-[minmax(0,1fr)_minmax(0,1.6fr)_minmax(0,1fr)]',
+  }
+  const scheduleLayout = !touch && (frequency === 'monthly' || frequency === 'everyNHours')
+    ? scheduleColumns[frequency]
+    : formColumns
+
   return (
     <TaskEditorDialog
       touch={touch}
       open
       onClose={onClose}
-      // 760px, per the handoff: the prompt editor's embedded toolbar puts a
-      // permission chip, a folder chip and a model picker on one line, which
-      // wraps into three rows at the 560px default.
       width={760}
       title={isEdit ? t('tasks.editTitle') : t('newTask.title')}
       footer={
-        <div className="flex w-full flex-wrap items-center gap-2 border-t border-[var(--color-border)] pt-2 sm:pt-4">
-          {/* The human-readable schedule reads as the sentence the buttons are
-              about to commit to, so it sits with them rather than in the body. */}
+        <div className="flex w-full flex-wrap items-center gap-2 border-t border-[var(--color-border)] pt-2 sm:pt-3">
           {conflict ? <div className="flex w-full flex-wrap items-center justify-between gap-2">
             <span role="alert" className="text-[13px] text-[var(--color-text-primary)]">{t('scheduledChat.changed')}</span>
             <Button variant="secondary" size="sm" className={actionClass} disabled={isSubmitting} onClick={changed ? onReload : () => void fetchTasks()}>
               {changed ? t('scheduledChat.reload') : t('common.retry')}
             </Button>
-          </div> : !missingTime && <>
-            <Clock size={14} strokeWidth={1.75} aria-hidden="true" className="shrink-0 text-[var(--color-text-tertiary)]" />
-            <span className="min-w-0 max-w-[calc(100%-1.5rem)] text-[13px] text-[var(--color-text-secondary)] [overflow-wrap:anywhere]">{cronPreview}</span>
-          </>}
+          </div> : (
+            <div className="min-w-0 flex-[1_1_12rem] space-y-1 text-[13px] text-[var(--color-text-secondary)] [overflow-wrap:anywhere]">
+              {!missingTime && <div className="flex items-center gap-1.5">
+                <Clock size={14} strokeWidth={1.75} aria-hidden="true" className="shrink-0" />
+                <span>{cronPreview}</span>
+              </div>}
+              {showToggleHint && <p id={toggleHintId} role="status">{t('newTask.saveBeforeToggle')}</p>}
+            </div>
+          )}
           <div className="ml-auto flex max-w-full flex-wrap justify-end gap-2">
-            {editTask && !completed && !latestCompleted ? <Button variant="secondary" size="base" className={actionClass} disabled={isSubmitting || conflict}
-              onClick={() => submit(() => updateTask(editTask.id, { enabled: !active, revision }))}
-            >{active ? t('scheduledChat.pause') : t('scheduledChat.resume')}</Button> : null}
+            {showToggle && <Button
+              variant="secondary"
+              size="base"
+              className={actionClass}
+              disabled={isSubmitting || conflict || dirty}
+              aria-describedby={showToggleHint ? toggleHintId : undefined}
+              loading={pendingAction === 'toggle'}
+              onClick={() => submit('toggle', () => updateTask(editTask.id, { enabled: !active, revision }))}
+            >
+              {active ? t('scheduledChat.pause') : t('scheduledChat.resume')}
+            </Button>}
             <Button variant="secondary" size="base" className={actionClass} onClick={onClose}>{t('common.cancel')}</Button>
-            <Button size="base" className={actionClass} onClick={handleSubmit} disabled={!canSubmit || conflict} loading={isSubmitting}>
+            <Button size="base" className={actionClass} onClick={handleSubmit} disabled={!canSubmit || conflict || isSubmitting} loading={pendingAction === 'save'}>
               {isEdit ? t('tasks.saveChanges') : t('newTask.create')}
             </Button>
           </div>
         </div>
       }
     >
-      {/* Info banner — the same light info strip the page uses for its
-          desktop-online notice. */}
-      <div className="mb-5 flex items-center gap-2 rounded-[var(--radius-md)] bg-[var(--color-info-container)] px-3 py-2 text-[13px] leading-[1.5] text-[var(--color-on-info-container)]">
+      <div className={cx(
+        'flex items-center gap-2 text-[13px]',
+        touch
+          ? 'mb-5 rounded-[var(--radius-md)] bg-[var(--color-info-container)] px-3 py-2 text-[var(--color-on-info-container)]'
+          : 'mb-3 text-[var(--color-text-secondary)]',
+      )}>
         <Info size={14} strokeWidth={1.75} aria-hidden="true" className="shrink-0" />
         <span>{t(projectRoot ? 'mobile.workspace.scheduleNotice' : 'newTask.localWarning')}</span>
       </div>
 
-      <div className="flex flex-col gap-4">
+      <fieldset disabled={isSubmitting} className={cx('flex min-w-0 flex-col', touch ? 'gap-4' : 'gap-3')}>
         {submitError ? <p ref={errorRef} role="alert" tabIndex={-1} className="text-[13px] text-[var(--color-error)]">{submitError}</p> : null}
-        <Input
-          size={fieldSize}
-          label={t('newTask.name')}
-          required
-          value={name}
-          onChange={(e) => setName(e.target.value)}
-          placeholder={t('newTask.namePlaceholder')}
-        />
-
-        <Input
-          size={fieldSize}
-          label={t('newTask.description')}
-          value={description}
-          onChange={(e) => setDescription(e.target.value)}
-          placeholder={t('newTask.descPlaceholder')}
-        />
-
-        <SelectField
-          size={fieldSize}
-          label={t('scheduledChat.execution')}
-          value={executionMode}
-          disabled={phoneEdit}
-          onChange={setExecutionMode}
-          options={[
-            ...(isEdit && !editTask.execution ? [{ value: 'legacy' as const, label: t('scheduledChat.legacy') }] : []),
-            { value: 'session' as const, label: t('scheduledChat.session') },
-            { value: 'new-session' as const, label: t('scheduledChat.newChat') },
-          ]}
-        />
-        {executionMode === 'session' ? <>
-          <SelectField size={fieldSize} label={t('scheduledChat.runIn')} value={targetSessionId} disabled={phoneEdit} onChange={setTargetSessionId} options={[
-            { value: '', label: t('scheduledChat.selectSession') },
-            ...(!sessions.some(session => session.id === targetSessionId) && targetSessionId ? [{ value: targetSessionId, label: targetSessionId }] : []),
-            ...sessions.map(session => ({ value: session.id, label: session.title || t('tabs.untitled') })),
-          ]} />
-          <p className="text-[12px] text-[var(--color-text-secondary)]">{t('scheduledChat.inherited')}</p>
-        </> : null}
+        <div className={formColumns}>
+          <Input
+            size={fieldSize}
+            label={t('newTask.name')}
+            required
+            value={name}
+            onChange={event => setName(event.target.value)}
+            placeholder={t('newTask.namePlaceholder')}
+          />
+          <Input
+            size={fieldSize}
+            label={t('newTask.description')}
+            value={description}
+            onChange={event => setDescription(event.target.value)}
+            placeholder={t('newTask.descPlaceholder')}
+          />
+          <SelectField
+            size={fieldSize}
+            label={t('scheduledChat.execution')}
+            value={executionMode}
+            disabled={phoneEdit}
+            onChange={setExecutionMode}
+            options={[
+              ...(isEdit && !editTask.execution ? [{ value: 'legacy' as const, label: t('scheduledChat.legacy') }] : []),
+              { value: 'session' as const, label: t('scheduledChat.session') },
+              { value: 'new-session' as const, label: t('scheduledChat.newChat') },
+            ]}
+          />
+        </div>
+        {executionMode === 'session' && (
+          <div className={touch ? 'flex flex-col gap-4' : 'grid min-w-0 grid-cols-1 items-end gap-3 md:grid-cols-2'}>
+            <SelectField
+              size={fieldSize}
+              label={t('scheduledChat.runIn')}
+              value={targetSessionId}
+              disabled={phoneEdit}
+              onChange={setTargetSessionId}
+              options={[
+                { value: '', label: t('scheduledChat.selectSession') },
+                ...(!sessions.some(session => session.id === targetSessionId) && targetSessionId ? [{ value: targetSessionId, label: targetSessionId }] : []),
+                ...sessions.map(session => ({ value: session.id, label: session.title || t('tabs.untitled') })),
+              ]}
+            />
+            <p className="text-[13px] text-[var(--color-text-secondary)]">{t('scheduledChat.inherited')}</p>
+          </div>
+        )}
         {phoneEdit && executionMode !== 'session' && (
           <div className="flex flex-wrap gap-2 break-all text-sm text-[var(--color-text-secondary)]">
             <span>{folderPath === projectRoot ? t('mobile.workspace.defaultProject') : folderPath.split('/').pop()}</span>
             <span>{model}</span>
           </div>
         )}
-        {executionMode === 'session' || phoneEdit ?
-          <TextArea label={t('scheduledChat.prompt')} placeholder={t('newTask.promptPlaceholder')} value={prompt} onChange={event => setPrompt(event.target.value)} />
-        : <PromptEditor
-          touch={touch}
-          label={t('scheduledChat.prompt')}
-          value={prompt}
-          onChange={setPrompt}
-          placeholder={t('newTask.promptPlaceholder')}
-          modelId={model}
-          onModelChange={setModel}
-          providerId={providerId}
-          onProviderIdChange={setProviderId}
-          folderPath={folderPath}
-          onFolderPathChange={setFolderPath}
-          phoneProjects={phoneProjects}
-          permissionMode={permissionMode}
-          inheritsPermissions={executionMode === 'new-session' && !!editTask?.sourceSessionId}
-          useWorktree={useWorktree}
-          onUseWorktreeChange={setUseWorktree}
-        />}
+        {touch && promptFields}
 
-        {needsWorkspace ? <p role="alert" className="text-xs text-[var(--color-error)]">{t('scheduledChat.workspaceRequired')}</p> : null}
-        {phoneBinding === null && hasLoadedProviders && <p role="alert" className="text-xs text-[var(--color-error)]">{t('mobile.workspace.taskModel')}</p>}
+        <div className={scheduleLayout}>
+          <div className={touch ? 'flex flex-wrap items-end gap-2.5' : 'contents'}>
+            <SelectField<FrequencyKey | 'once'>
+              size={fieldSize}
+              containerClassName={touch ? 'grow basis-[220px]' : undefined}
+              label={t('newTask.frequency')}
+              value={frequency}
+              onChange={setFrequency}
+              options={FREQUENCY_OPTIONS}
+            />
+            {showTime && (
+              <Input
+                size={fieldSize}
+                type="time"
+                label={touch ? undefined : t('newTask.time')}
+                aria-label={touch ? t('newTask.time') : undefined}
+                error={missingTime ? t('newTask.timeRequired') : undefined}
+                value={time}
+                onChange={event => setTime(event.target.value)}
+                containerClassName={touch ? 'w-full sm:w-40' : undefined}
+                className="font-mono tabular-nums"
+              />
+            )}
+          </div>
 
-        {/* Frequency, with the time of day beside it — the handoff pairs
-            「每天」and「09:00」on one line because they are one sentence.
-            The selects are `SelectField` rather than bare `<select>`: all seven
-            native selects in the app shipped nameless, and the hand-rolled
-            chevron needed `appearance-none` plus an absolutely positioned icon
-            to reproduce what the platform control draws for free. */}
-        <div className="flex flex-wrap items-end gap-2.5">
-          <SelectField<FrequencyKey | 'once'>
-            size={fieldSize}
-            containerClassName="grow basis-[220px]"
-            label={t('newTask.frequency')}
-            value={frequency}
-            onChange={setFrequency}
-            options={FREQUENCY_OPTIONS}
-          />
-
-          {/* Time picker — shown for daily, weekdays, specificDays, monthly.
-              Named by `aria-label` rather than a visible label: the handoff puts
-              one「频率」heading over both controls, and a second caption here
-              would break that pairing. Same treatment `SelectField` gives its
-              own `labelHidden` fields. */}
-          {showTime && (
+          {touch && zoneField}
+          {frequency === 'once' && (
             <Input
               size={fieldSize}
-              type="time"
-              aria-label={t('newTask.time')}
-              error={missingTime ? t('newTask.timeRequired') : undefined}
-              value={time}
-              onChange={(e) => setTime(e.target.value)}
-              containerClassName="w-full sm:w-40"
-              className="font-mono tabular-nums"
+              type="datetime-local"
+              label={t('scheduledChat.runAt')}
+              value={runAt}
+              onChange={event => setRunAt(event.target.value)}
+              error={runAt && !onceValid ? t('scheduledChat.invalidTime') : undefined}
             />
           )}
-        </div>
-
-        {legacyClock
-          ? <p className="text-xs text-[var(--color-text-secondary)]">{t('scheduledChat.hostTime')}</p>
-          : <Input size={fieldSize} label={t('scheduledChat.zone')} value={timeZone} onChange={event => setTimeZone(event.target.value)} error={!zoneValid ? t('scheduledChat.invalidTime') : undefined} />}
-        {frequency === 'once' ? <Input size={fieldSize} type="datetime-local" label={t('scheduledChat.runAt')} value={runAt} onChange={event => setRunAt(event.target.value)} error={runAt && !onceValid ? t('scheduledChat.invalidTime') : undefined} /> : null}
-
-        {/* Sub-controls based on frequency */}
-        {frequency === 'everyNMinutes' && (
-          <SelectField
-            size={fieldSize}
-            label={t('newTask.everyNMinutes')}
-            labelHidden
-            value={String(minuteInterval)}
-            onChange={(value) => setMinuteInterval(Number(value))}
-            options={includeSavedValue(MINUTE_INTERVALS, parsed?.minuteInterval).map((n) => ({ value: String(n), label: t('newTask.intervalMinutes', { n }) }))}
-          />
-        )}
-
-        {frequency === 'everyNHours' && (
-          <div className="flex flex-col gap-2.5 sm:flex-row sm:flex-wrap">
+          {frequency === 'everyNMinutes' && (
             <SelectField
               size={fieldSize}
-              containerClassName="min-w-0 sm:flex-[1_1_150px]"
-              label={t('newTask.everyNHours')}
+              label={t('newTask.everyNMinutes')}
               labelHidden
-              value={String(hourInterval)}
-              onChange={(value) => setHourInterval(Number(value))}
-              options={includeSavedValue(HOUR_INTERVALS, parsed?.hourInterval).map((n) => ({ value: String(n), label: t('newTask.intervalHours', { n }) }))}
-            />
-            <SelectField
-              size={fieldSize}
-              containerClassName="min-w-0 sm:flex-[1_1_150px]"
-              label={t('newTask.atMinute', { m: '00' })}
-              labelHidden
-              value={String(minuteOffset)}
-              onChange={(value) => setMinuteOffset(Number(value))}
-              options={includeSavedValue(MINUTE_OFFSETS, parsed?.minuteOffset).map((m) => ({
-                value: String(m),
-                label: t('newTask.atMinute', { m: m.toString().padStart(2, '0') }),
+              containerClassName={touch ? undefined : 'md:pt-6'}
+              value={String(minuteInterval)}
+              onChange={value => setMinuteInterval(Number(value))}
+              options={includeSavedValue(MINUTE_INTERVALS, parsed?.minuteInterval).map(interval => ({
+                value: String(interval), label: t('newTask.intervalMinutes', { n: interval }),
               }))}
             />
-          </div>
-        )}
-
+          )}
+          {frequency === 'everyNHours' && (
+            <div className={touch ? 'flex flex-col gap-2.5 sm:flex-row sm:flex-wrap' : 'grid min-w-0 grid-cols-2 gap-2 md:pt-6'}>
+              <SelectField
+                size={fieldSize}
+                containerClassName={touch ? 'sm:flex-[1_1_150px]' : undefined}
+                label={t('newTask.everyNHours')}
+                labelHidden
+                value={String(hourInterval)}
+                onChange={value => setHourInterval(Number(value))}
+                options={includeSavedValue(HOUR_INTERVALS, parsed?.hourInterval).map(interval => ({
+                  value: String(interval), label: t('newTask.intervalHours', { n: interval }),
+                }))}
+              />
+              <SelectField
+                size={fieldSize}
+                containerClassName={touch ? 'sm:flex-[1_1_150px]' : undefined}
+                label={t('newTask.atMinute', { m: '00' })}
+                labelHidden
+                value={String(minuteOffset)}
+                onChange={value => setMinuteOffset(Number(value))}
+                options={includeSavedValue(MINUTE_OFFSETS, parsed?.minuteOffset).map(offset => ({
+                  value: String(offset),
+                  label: t('newTask.atMinute', { m: offset.toString().padStart(2, '0') }),
+                }))}
+              />
+            </div>
+          )}
+          {frequency === 'monthly' && (
+            <SelectField
+              size={fieldSize}
+              label={t('newTask.monthly')}
+              labelHidden
+              containerClassName={touch ? undefined : 'md:pt-6'}
+              value={String(monthDay)}
+              onChange={value => setMonthDay(Number(value))}
+              hint={monthDay > 28 ? t('newTask.shortMonth') : undefined}
+              options={Array.from({ length: 31 }, (_, index) => ({
+                value: String(index + 1),
+                label: t('newTask.onMonthDay', { d: index + 1 }),
+              }))}
+            />
+          )}
+          {frequency === 'customCron' && (
+            <Input
+              size={fieldSize}
+              label={touch ? undefined : t('newTask.customCron')}
+              aria-label={touch ? t('newTask.customCron') : undefined}
+              value={customCron}
+              onChange={event => setCustomCron(event.target.value)}
+              placeholder={t('newTask.cronFormatHint')}
+              className="font-mono"
+              hint={t('newTask.cronFormatHint')}
+              error={customCron.trim() && !isValidCron(customCron) ? t('newTask.invalidCron') : undefined}
+            />
+          )}
+          {!touch && zoneField}
+        </div>
         {frequency === 'specificDays' && (
           <DayOfWeekPicker touch={touch} selected={selectedDays} onChange={setSelectedDays} />
         )}
 
-        {frequency === 'monthly' && (
-          <SelectField
-            size={fieldSize}
-            label={t('newTask.monthly')}
-            labelHidden
-            value={String(monthDay)}
-            onChange={(value) => setMonthDay(Number(value))}
-            hint={monthDay > 28 ? t('newTask.shortMonth') : undefined}
-            options={Array.from({ length: 31 }, (_, i) => i + 1).map((d) => ({
-              value: String(d),
-              label: t('newTask.onMonthDay', { d }),
-            }))}
-          />
-        )}
+        {!touch && promptFields}
 
-        {frequency === 'customCron' && (
-          <Input
-            size={fieldSize}
-            aria-label={t('newTask.customCron')}
-            value={customCron}
-            onChange={(e) => setCustomCron(e.target.value)}
-            placeholder={t('newTask.cronFormatHint')}
-            className="font-mono"
-            hint={t('newTask.cronFormatHint')}
-            // `error` gives the message `role="alert"` and points the field's
-            // `aria-describedby` at it; the loose span it replaces was never
-            // announced.
-            error={customCron.trim() && !isValidCron(customCron) ? t('newTask.invalidCron') : undefined}
-          />
-        )}
-
-        {/* Notification. The three hand-rolled checkboxes here were part of the
-            19 across the app that varied in size, accent token and how the
-            label was associated; `Checkbox` also carries the disabled styling
-            the channel rows were spelling out by hand. */}
-        {!projectRoot && <Card radius="lg" surface="lowest" padding="none" className="flex flex-col gap-3 px-4 py-3.5">
+        {!projectRoot && <Card
+          radius="lg"
+          surface={touch ? 'lowest' : 'none'}
+          border={touch ? 'solid' : 'none'}
+          padding="none"
+          className={cx('flex min-w-0 flex-col gap-3', touch && 'px-4 py-3.5')}
+        >
           <Checkbox
             containerClassName={actionClass}
             label={t('newTask.notifyOnComplete')}
             description={t('newTask.notifyHint')}
             checked={notifyEnabled}
-            onChange={(e) => {
-              setNotifyEnabled(e.target.checked)
-              if (e.target.checked && notifyChannels.length === 0) {
-                setNotifyChannels(['desktop'])
+            onChange={event => {
+              setNotifyEnabled(event.target.checked)
+              if (event.target.checked) {
+                setChannelStatus('loading')
+                if (notifyChannels.length === 0) setNotifyChannels(['desktop'])
               }
             }}
           />
           {notifyEnabled && (
-            <div className="flex min-w-0 flex-col gap-2 sm:pl-6">
-              <SelectField<TaskNotificationPolicy> size={fieldSize} label={t('scheduledChat.policy')} value={notificationPolicy} onChange={setNotificationPolicy} options={[
-                { value: 'important', label: t('scheduledChat.important') },
-                { value: 'all', label: t('scheduledChat.all') },
-                { value: 'failed', label: t('scheduledChat.failed') },
-                { value: 'none', label: t('scheduledChat.none') },
-              ]} />
-              <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
-                <Checkbox
-                  containerClassName={actionClass}
-                  size="sm"
-                  label={t('newTask.notifyDesktop')}
-                  checked={notifyChannels.includes('desktop')}
-                  onChange={(e) => {
-                    setNotifyChannels((prev) =>
-                      e.target.checked ? [...prev, 'desktop'] : prev.filter((c) => c !== 'desktop'),
-                    )
-                  }}
-                />
-                <Checkbox
-                  containerClassName={actionClass}
-                  size="sm"
-                  label={
-                    <span className="inline-flex items-center gap-1.5">
-                      {t('settings.adapters.feishu')}
-                      {!channels?.feishu && <Badge tone="warning">{t('newTask.notConfigured')}</Badge>}
-                    </span>
-                  }
-                  checked={notifyChannels.includes('feishu')}
-                  disabled={!channels?.feishu}
-                  onChange={(e) => {
-                    setNotifyChannels((prev) =>
-                      e.target.checked ? [...prev, 'feishu'] : prev.filter((c) => c !== 'feishu'),
-                    )
-                  }}
-                />
-                <Checkbox
-                  containerClassName={actionClass}
-                  size="sm"
-                  label={
-                    <span className="inline-flex items-center gap-1.5">
-                      {t('settings.adapters.telegram')}
-                      {!channels?.telegram && <Badge tone="warning">{t('newTask.notConfigured')}</Badge>}
-                    </span>
-                  }
-                  checked={notifyChannels.includes('telegram')}
-                  disabled={!channels?.telegram}
-                  onChange={(e) => {
-                    setNotifyChannels((prev) =>
-                      e.target.checked ? [...prev, 'telegram'] : prev.filter((c) => c !== 'telegram'),
-                    )
-                  }}
-                />
-              </div>
+            <div className={touch ? 'flex min-w-0 flex-col gap-2 sm:pl-6' : 'grid min-w-0 grid-cols-1 gap-3 pl-6 md:grid-cols-[12rem_minmax(0,1fr)]'}>
+              <SelectField<TaskNotificationPolicy>
+                size={fieldSize}
+                label={t('scheduledChat.policy')}
+                value={notificationPolicy}
+                onChange={setNotificationPolicy}
+                options={[
+                  { value: 'important', label: t('scheduledChat.important') },
+                  { value: 'all', label: t('scheduledChat.all') },
+                  { value: 'failed', label: t('scheduledChat.failed') },
+                  { value: 'none', label: t('scheduledChat.none') },
+                ]}
+              />
+              <fieldset className="min-w-0" aria-describedby={notifyChannels.length === 0 ? channelErrorId : undefined}>
+                <legend className={touch ? 'sr-only' : 'mb-1 text-sm font-medium text-[var(--color-text-primary)]'}>
+                  {t('newTask.notifyChannels')}
+                </legend>
+                <div className="flex min-h-8 flex-wrap items-center gap-x-4 gap-y-1">
+                  {(['desktop', 'feishu', 'telegram'] as const).map(channel => (
+                    <Checkbox
+                      key={channel}
+                      containerClassName={actionClass}
+                      size="sm"
+                      label={channel === 'desktop' ? t('newTask.notifyDesktop') :
+                        <span className="inline-flex flex-wrap items-center gap-1.5">
+                          {t(`settings.adapters.${channel}`)}
+                          {channels?.[channel] === false && <Badge tone="warning">{t('newTask.notConfigured')}</Badge>}
+                        </span>
+                      }
+                      checked={notifyChannels.includes(channel)}
+                      disabled={channel !== 'desktop' && !channels?.[channel]}
+                      aria-describedby={channel === 'desktop' || channels ? undefined : channelStatusId}
+                      onChange={event => {
+                        const checked = event.target.checked
+                        setNotifyChannels(previous => checked ? [...previous, channel] : previous.filter(selected => selected !== channel))
+                      }}
+                    />
+                  ))}
+                </div>
+                {channelStatus === 'loading' && (
+                  <p id={channelStatusId} role="status" className="text-[13px] text-[var(--color-text-secondary)]">{t('common.loading')}</p>
+                )}
+                {channelStatus === 'failed' && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <p id={channelStatusId} role="alert" className="text-[13px] text-[var(--color-error)]">{t('newTask.notifyChannelsLoadFailed')}</p>
+                    <Button variant="secondary" size="sm" className={actionClass} onClick={() => setChannelStatus('loading')}>
+                      {t('common.retry')}
+                    </Button>
+                  </div>
+                )}
+              </fieldset>
               {notifyChannels.length === 0 && (
                 <Badge
+                  id={channelErrorId}
                   tone="warning"
                   size="sm"
                   wrap
                   pill={false}
                   role="alert"
-                  icon={<TriangleAlert size={12} strokeWidth={2} aria-hidden="true" className="shrink-0" />}
+                  className="col-span-full justify-self-start"
+                  icon={<TriangleAlert size={12} strokeWidth={1.75} aria-hidden="true" className="shrink-0" />}
                 >
                   {t('newTask.noChannelSelected')}
                 </Badge>
@@ -713,7 +787,7 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
             </div>
           )}
         </Card>}
-      </div>
+      </fieldset>
     </TaskEditorDialog>
   )
 }

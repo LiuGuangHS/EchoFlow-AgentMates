@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it } from 'vitest'
 import { fireEvent, render, screen, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import '@testing-library/jest-dom'
 import { ActivityGroup } from './ActivityGroup'
 import { buildActivitySegments, formatActivitySummary, type ActivityStep } from './activityGroupModel'
@@ -58,6 +59,64 @@ describe('ActivityGroup', () => {
     toolName: 'Bash',
     input: { command: 'bun run lint' },
     timestamp: 2_000,
+  })
+
+  it.each(['inline', 'sheet'] as const)('prioritizes approval and failure over live progress in the %s summary', (presentation) => {
+    const steps: ActivityStep[] = [
+      { kind: 'tool', toolCall: readCall },
+      { kind: 'tool', toolCall: { ...bashCall, originalToolUseId: 'original-bash' } },
+    ]
+    const props = { presentation, steps, childToolCallsByParent: new Map(), isLive: true }
+    const failed = resultsOf([toolResult({ id: 'failed-read', toolUseId: 'read-1', isError: true })])
+    const { rerender } = render(
+      <ActivityGroup {...props} resultMap={failed} awaitingToolUseIds={new Set(['original-bash'])} />,
+    )
+    const header = screen.getByRole('button', { name: /Read 1 file, ran a command/ })
+    expect(header).toHaveAccessibleName(/Awaiting approval.*1 failed/)
+    expect(within(header).getByText('Awaiting approval')).toHaveClass('bg-[var(--color-warning-container)]', 'text-[var(--color-on-warning-container)]')
+    expect(within(header).getByText('1 failed')).toHaveClass('bg-[var(--color-error-container)]', 'text-[var(--color-on-error-container)]')
+    expect(header).not.toHaveTextContent('Running')
+
+    rerender(<ActivityGroup {...props} resultMap={failed} />)
+    expect(header).toHaveTextContent('1 failed')
+    expect(header).not.toHaveTextContent(/Awaiting approval|Running/)
+    expect(header.querySelector('.animate-spin')).toBeNull()
+    expect(screen.getByTestId('activity-group')).toHaveAttribute('data-running', 'true')
+    expect(screen.getByText('bun run lint')).toBeVisible()
+
+    rerender(<ActivityGroup {...props} resultMap={new Map()} />)
+    expect(within(header).getByText('Running')).toHaveClass('bg-[var(--color-info-container)]', 'text-[var(--color-on-info-container)]')
+    expect(header).not.toHaveTextContent('1 failed')
+  })
+
+  it('keeps the timing close to the action and opens the full timeline from the keyboard', async () => {
+    const user = userEvent.setup()
+    render(
+      <ActivityGroup
+        steps={[{ kind: 'tool', toolCall: readCall }, { kind: 'tool', toolCall: bashCall }]}
+        resultMap={resultsOf([
+          toolResult({ id: 'file', toolUseId: 'read-1', timestamp: 1_500 }),
+          toolResult({ id: 'command', toolUseId: 'bash-1', timestamp: 3_000 }),
+        ])}
+        childToolCallsByParent={new Map()}
+      />,
+    )
+    const header = screen.getByRole('button', { name: /Read 1 file, ran a command/ })
+    expect(header).toHaveClass('w-fit', 'max-w-full', 'min-h-[28px]', 'pointer-coarse:min-h-11', '[[data-touch-h5]_&]:min-h-11')
+    expect(header).toHaveClass('focus-visible:ring-2', 'focus-visible:ring-[var(--color-border-focus)]')
+    expect(header).toHaveTextContent('2.0s')
+    expect(header).toHaveAccessibleName(/Done/)
+    expect(header.querySelector('.lucide-check')).toHaveClass('text-[var(--color-success)]')
+    await user.tab()
+    expect(header).toHaveFocus()
+    await user.keyboard('{Enter}')
+    expect(header).toHaveAttribute('aria-expanded', 'true')
+    const timeline = screen.getByText('bun run lint').closest('[data-tool-timeline]')
+    expect(timeline).toHaveClass('bg-[var(--color-surface-container-lowest)]')
+    expect(timeline?.parentElement).not.toHaveClass('w-fit')
+    await user.keyboard(' ')
+    expect(header).toHaveAttribute('aria-expanded', 'false')
+    expect(screen.queryByText('bun run lint')).toBeNull()
   })
 
   it('keeps stable tool anchors when an expanded group gains older steps', () => {
@@ -220,6 +279,7 @@ describe('ActivityGroup', () => {
     )
 
     expect(screen.getByText(t('toolGroup.failedCount', { count: 1 }))).toBeTruthy()
+    expect(screen.getByRole('button', { name: /Read 1 file/ })).toHaveTextContent('2.0s')
   })
 
   it('reports the run as running while any step is still unresolved', () => {
@@ -445,6 +505,7 @@ describe('ActivityGroup on a phone', () => {
 
     const card = screen.getByTestId('activity-group')
     expect(card).toHaveAttribute('data-presentation', 'sheet')
+    expect(within(card).getByRole('button')).toHaveClass('w-fit', 'max-w-full', 'min-h-11')
     expect(card).toHaveTextContent(formatActivitySummary(buildActivitySegments(steps, t), t))
     // Nothing unfolds in place: the transcript keeps its place on a small screen.
     expect(within(card).queryByText('bun test')).toBeNull()
@@ -468,6 +529,36 @@ describe('ActivityGroup on a phone', () => {
 
     expect(screen.getByTestId('activity-group')).toHaveAttribute('data-running', 'true')
     expect(within(screen.getByTestId('activity-live-step')).getByText('bun test')).toBeTruthy()
+  })
+
+  it('keeps child approvals visible above a failed step and clears them when the child finishes', () => {
+    const child = { ...bash, id: 'child', toolUseId: 'child-bash', parentToolUseId: read.toolUseId }
+    const props = {
+      presentation: 'sheet' as const,
+      steps,
+      childToolCallsByParent: new Map([[read.toolUseId, [child]]]),
+      awaitingToolUseIds: new Set([child.toolUseId]),
+      isLive: true,
+    }
+    const results = [
+      toolResult({ id: 'read', toolUseId: read.toolUseId, timestamp: 1_500 }),
+      toolResult({ id: 'fail', toolUseId: bash.toolUseId, timestamp: 2_500, isError: true }),
+    ]
+    const { rerender } = render(<ActivityGroup {...props} resultMap={resultsOf(results)} />)
+    const summary = screen.getByRole('button', { name: /Read 1 file/ })
+    expect(summary).toHaveAccessibleName(/Awaiting approval.*1 failed/)
+    const settled = resultsOf([...results, toolResult({ id: 'ok', toolUseId: child.toolUseId, timestamp: 2_600 })])
+    rerender(<ActivityGroup {...props} resultMap={settled} />)
+    expect(summary).not.toHaveTextContent(/Running|Awaiting approval/)
+    expect(summary).toHaveTextContent('1 failed')
+    expect(summary).toHaveTextContent('1.5s')
+  })
+
+  it('does not mark a replayed unfinished call as completed', () => {
+    render(<ActivityGroup presentation="sheet" steps={steps} resultMap={new Map()} childToolCallsByParent={new Map()} />)
+    const summary = screen.getByRole('button', { name: /Read 1 file/ })
+    expect(summary).not.toHaveAccessibleName(/Done|Running/)
+    expect(summary.querySelector('.lucide-check, .animate-spin')).toBeNull()
   })
 
   it('gives even a single call the card, so every run reads the same', () => {

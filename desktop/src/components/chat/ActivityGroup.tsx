@@ -2,7 +2,8 @@ import { memo, useEffect, useMemo, useState, type ReactNode } from 'react'
 import { useWorkbenchPreferences } from '@/stores/workbenchPreferences'
 import { getDisclosure, setDisclosure } from '../../lib/disclosureMemory'
 import { toolResultImagesFor, type ToolResultImageExtraction } from '@/lib/toolResultContent'
-import { Check, ChevronRight, CirclePause, CircleX } from 'lucide-react'
+import { Check, ChevronRight, CirclePause, CircleStop, CircleX } from 'lucide-react'
+import { Badge } from '@/components/ui/Badge'
 import { Spinner } from '@/components/ui/Spinner'
 import { MobileBottomSheet } from '@/components/ui/MobileBottomSheet'
 import { ToolCallBlock, formatDuration } from './ToolCallBlock'
@@ -62,6 +63,109 @@ function isAwaiting(toolCall: ToolCall, awaiting?: ReadonlySet<string>): boolean
   if (!awaiting || awaiting.size === 0) return false
   return awaiting.has(toolCall.toolUseId) ||
     (toolCall.originalToolUseId !== undefined && awaiting.has(toolCall.originalToolUseId))
+}
+
+export function ToolSummaryButton({
+  icons,
+  label,
+  expanded,
+  onClick,
+  touch = false,
+  durationMs,
+  children,
+}: {
+  icons: ReactNode
+  label: string
+  expanded?: boolean
+  onClick: () => void
+  touch?: boolean
+  durationMs?: number
+  children: ReactNode
+}) {
+  return (
+    <button
+      type="button"
+      data-chat-disclosure="true"
+      aria-haspopup={expanded === undefined ? 'dialog' : undefined}
+      aria-expanded={expanded}
+      onClick={onClick}
+      title={label}
+      className={`flex w-fit max-w-full items-center gap-1.5 rounded-[var(--radius-sm)] border border-[var(--color-border)] bg-[var(--color-surface-container-low)] px-2 py-0.5 text-left text-[13px] text-[var(--color-text-secondary)] transition-colors hover:border-[var(--color-outline)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)] hover:shadow-[var(--shadow-control-lift)] focus:outline-hidden focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] ${touch ? 'min-h-11' : 'min-h-[28px] pointer-coarse:min-h-11 [[data-touch-h5]_&]:min-h-11'}`}
+    >
+      <span aria-hidden="true" className="flex shrink-0 items-center gap-0.5 text-[var(--color-text-tertiary)]">
+        {icons}
+      </span>
+      <span className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5">
+        <span data-activity-summary="" className="min-w-0 truncate font-medium">{label}</span>
+        {children}
+        {typeof durationMs === 'number' && (
+          <span className="shrink-0 whitespace-nowrap font-mono text-[11px] tabular-nums text-[var(--color-text-secondary)]">
+            {formatDuration(durationMs)}
+          </span>
+        )}
+      </span>
+      <ChevronRight
+        size={14}
+        strokeWidth={1.75}
+        aria-hidden="true"
+        className={`shrink-0 text-[var(--color-text-tertiary)] transition-transform duration-150 motion-reduce:transition-none ${expanded ? 'rotate-90' : ''}`}
+      />
+    </button>
+  )
+}
+
+export function ToolActivityStatus({
+  toolCalls,
+  resultMap,
+  childToolCallsByParent,
+  awaitingToolUseIds,
+  showsProgress,
+  settled,
+}: Pick<Props, 'resultMap' | 'childToolCallsByParent' | 'awaitingToolUseIds'> & {
+  toolCalls: ToolCall[]
+  showsProgress: boolean
+  settled: boolean
+}) {
+  const translate = useTranslation()
+  const failedCount = countFailedToolCalls(toolCalls, resultMap, childToolCallsByParent)
+  function hasApproval(toolCall: ToolCall): boolean {
+    if (!resultMap.has(toolCall.toolUseId) && toolCall.status !== 'stopped' && isAwaiting(toolCall, awaitingToolUseIds)) return true
+    return childToolCallsByParent.get(toolCall.toolUseId)?.some(hasApproval) ?? false
+  }
+  const waiting = Boolean(awaitingToolUseIds?.size) && toolCalls.some(hasApproval)
+  if (waiting || failedCount > 0) {
+    return (
+      <>
+        {waiting && (
+          <Badge tone="warning" icon={<CirclePause size={12} strokeWidth={1.75} aria-hidden="true" />} wrap className="max-w-full">
+            {translate('permission.awaitingApproval')}
+          </Badge>
+        )}
+        {failedCount > 0 && (
+          <Badge tone="danger" icon={<CircleX size={12} strokeWidth={1.75} aria-hidden="true" />} wrap className="max-w-full">
+            {translate('toolGroup.failedCount', { count: failedCount })}
+          </Badge>
+        )}
+      </>
+    )
+  }
+  if (showsProgress) {
+    return (
+      <Badge tone="info" icon={<Spinner size={12} />} wrap className="max-w-full">
+        {translate('agentStatus.running')}
+      </Badge>
+    )
+  }
+  if (!settled) return null
+  const stopped = toolCalls.some(call => call.status === 'stopped' && !resultMap.has(call.toolUseId))
+  return (
+    <span className="inline-flex shrink-0">
+      {stopped
+        ? <CircleStop size={14} strokeWidth={1.75} aria-hidden="true" />
+        : <Check size={14} strokeWidth={1.75} aria-hidden="true" className="text-[var(--color-success)]" />}
+      <span className="sr-only">{translate(stopped ? 'agentStatus.stopped' : 'agentStatus.done')}</span>
+    </span>
+  )
 }
 
 /**
@@ -130,7 +234,6 @@ export const ActivityGroup = memo(function ActivityGroup({
     // Pin once per request; `setPinnedCollapsed` is recreated every render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [revealsHere, revealToolUseId])
-  const failedCount = countFailedToolCalls(toolCalls, resultMap, childToolCallsByParent)
   const hasActiveThinking = Boolean(activeThinkingId) && steps.some(
     (step) => step.kind === 'thinking' && step.message.id === activeThinkingId,
   )
@@ -142,7 +245,6 @@ export const ActivityGroup = memo(function ActivityGroup({
   // transcript whose last call never got a result (the process died) is
   // unresolved forever, and a spinner on it would be a lie.
   const showsProgress = isRunning && (isLive || Boolean(isStreaming) || hasActiveThinking)
-  const awaitingCount = toolCalls.filter((toolCall) => !resultMap.has(toolCall.toolUseId) && isAwaiting(toolCall, awaitingToolUseIds)).length
   // Keyed off "still being written to", never off "a tool is executing right
   // now". The latter flickers: a run of six tools resolves and restarts six
   // times, and folding on each gap made the whole block open and shut under the
@@ -175,8 +277,6 @@ export const ActivityGroup = memo(function ActivityGroup({
   }
 
   const segments = buildActivitySegments(steps, t)
-  const elapsed = activityDurationMs(steps, resultMap)
-  const durationLabel = !isRunning && typeof elapsed === 'number' ? formatDuration(elapsed) : ''
   const summaryText = formatActivitySummary(segments, t)
   // One glyph per kind of work: searching the web and reading a page share the
   // globe, and two globes side by side read as a rendering glitch.
@@ -184,7 +284,28 @@ export const ActivityGroup = memo(function ActivityGroup({
     .filter((segment, index) => segments.findIndex((other) => other.icon === segment.icon) === index)
     .slice(0, MAX_HEADER_ICONS)
 
-  if (presentation === 'sheet' && !detailed) {
+  const opensSheet = presentation === 'sheet' && !detailed
+  const summary = (
+    <ToolSummaryButton
+      icons={headerIcons.map(segment => <segment.icon key={segment.key} size={14} strokeWidth={1.75} />)}
+      label={summaryText}
+      expanded={opensSheet ? undefined : !collapsed}
+      onClick={opensSheet ? () => setSheetOpen(true) : () => setPinnedCollapsed(!collapsed)}
+      touch={presentation === 'sheet'}
+      durationMs={isRunning ? undefined : activityDurationMs(steps, resultMap)}
+    >
+      <ToolActivityStatus
+        toolCalls={toolCalls}
+        resultMap={resultMap}
+        childToolCallsByParent={childToolCallsByParent}
+        awaitingToolUseIds={awaitingToolUseIds}
+        showsProgress={showsProgress}
+        settled={!isRunning}
+      />
+    </ToolSummaryButton>
+  )
+
+  if (opensSheet) {
     const lastToolStep = [...steps].reverse().find((step) => step.kind === 'tool')
     const liveToolCall = showsProgress && lastToolStep?.kind === 'tool' ? lastToolStep.toolCall : null
     const timeline = (
@@ -205,55 +326,11 @@ export const ActivityGroup = memo(function ActivityGroup({
         data-testid="activity-group"
         data-presentation="sheet"
         data-running={isRunning ? 'true' : 'false'}
-        className={`overflow-hidden rounded-[var(--radius-lg)] border bg-[var(--color-surface-container-lowest)] ${
-          showsProgress ? 'border-[var(--color-info)]' : 'border-[var(--color-border)]'
-        }`}
+        className="min-w-0"
       >
-        <button
-          type="button"
-          data-chat-disclosure="true"
-          aria-haspopup="dialog"
-          onClick={() => setSheetOpen(true)}
-          className="flex min-h-11 w-full items-center gap-2 px-3 py-2 text-left text-[13px] focus:outline-none focus-visible:shadow-[var(--shadow-focus-ring)]"
-        >
-          <span
-            aria-hidden="true"
-            className={`flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-full border ${
-              awaitingCount > 0
-                ? 'border-[var(--color-warning)] bg-[var(--color-warning-container)] text-[var(--color-on-warning-container)]'
-                : showsProgress
-                ? 'border-[var(--color-info)] bg-[var(--color-info-container)] text-[var(--color-on-info-container)]'
-                : failedCount > 0
-                ? 'border-[var(--color-error-container)] bg-[var(--color-error-container)] text-[var(--color-on-error-container)]'
-                : 'border-[var(--color-success)] bg-[var(--color-success-container)] text-[var(--color-on-success-container)]'
-            }`}
-          >
-            {awaitingCount > 0 ? <CirclePause size={12} strokeWidth={2} />
-              : showsProgress ? <Spinner size={12} />
-              : failedCount > 0 ? <CircleX size={12} strokeWidth={2} />
-              : <Check size={12} strokeWidth={2} />}
-          </span>
-          <span data-activity-summary="" className="min-w-0 flex-1 truncate font-medium text-[var(--color-text-primary)]">
-            {summaryText}
-          </span>
-          {failedCount > 0 && (
-            <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-[12px] text-[var(--color-error)]">
-              {t('toolGroup.failedCount', { count: failedCount })}
-            </span>
-          )}
-          {awaitingCount > 0 ? (
-            <span className="shrink-0 whitespace-nowrap text-[12px] font-medium text-[var(--color-on-warning-container)]">
-              {t('permission.awaitingApproval')}
-            </span>
-          ) : showsProgress ? (
-            <span className="shrink-0 whitespace-nowrap text-[12px] text-[var(--color-info)]">{t('agentStatus.running')}</span>
-          ) : durationLabel ? (
-            <span className="shrink-0 whitespace-nowrap font-mono text-[11px] tabular-nums text-[var(--color-text-tertiary)]">{durationLabel}</span>
-          ) : null}
-          <ChevronRight size={16} strokeWidth={1.75} aria-hidden="true" className="shrink-0 text-[var(--color-text-tertiary)]" />
-        </button>
+        {summary}
         {liveToolCall ? (
-          <div data-testid="activity-live-step" className="border-t border-[var(--color-border)] px-2 pb-1 pt-1">
+          <div data-testid="activity-live-step" className="mt-1 min-w-0 bg-[var(--color-surface-container-lowest)]">
             <ToolTimeline>
               <ActivityToolRow toolCall={liveToolCall} {...rowProps} />
             </ToolTimeline>
@@ -282,65 +359,14 @@ export const ActivityGroup = memo(function ActivityGroup({
         data-expanded={collapsed ? 'false' : 'true'}
         data-running={isRunning ? 'true' : 'false'}
       >
-        {/*
-          One quiet line: the families' glyphs, the counted sentence, then what
-          needs the reader — failures in red, a pending approval in amber, live
-          work in blue — and otherwise the run's duration. The counts are what
-          make it worth having at all.
-        */}
-        <button
-          type="button"
-          data-chat-disclosure="true"
-          onClick={() => setPinnedCollapsed(!collapsed)}
-          aria-expanded={!collapsed}
-          title={summaryText}
-          className="group/activity flex min-h-[28px] w-full items-center gap-2 rounded-[var(--radius-sm)] text-left text-[13px] focus:outline-none focus-visible:shadow-[var(--shadow-focus-ring)]"
-        >
-          <span aria-hidden="true" className="flex shrink-0 items-center gap-0.5 text-[var(--color-text-tertiary)]">
-            {headerIcons.map((segment) => {
-              const Icon = segment.icon
-              return <Icon key={segment.key} size={14} strokeWidth={1.75} />
-            })}
-          </span>
-          <span
-            data-activity-summary=""
-            className="min-w-0 flex-1 truncate text-[var(--color-text-secondary)] transition-colors group-hover/activity:text-[var(--color-text-primary)]"
-          >
-            {summaryText}
-          </span>
-          {failedCount > 0 && (
-            <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-[12px] text-[var(--color-error)]">
-              <CircleX size={12} strokeWidth={2} aria-hidden="true" />
-              {t('toolGroup.failedCount', { count: failedCount })}
-            </span>
-          )}
-          {awaitingCount > 0 ? (
-            <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-[12px] font-medium text-[var(--color-on-warning-container)]">
-              <CirclePause size={12} strokeWidth={2} aria-hidden="true" />
-              {t('permission.awaitingApproval')}
-            </span>
-          ) : showsProgress ? (
-            <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-[12px] text-[var(--color-info)]">
-              <Spinner size={12} />
-              {t('agentStatus.running')}
-            </span>
-          ) : durationLabel ? (
-            <span className="shrink-0 whitespace-nowrap font-mono text-[11px] tabular-nums text-[var(--color-text-tertiary)]">{durationLabel}</span>
-          ) : null}
-          <ChevronRight
-            size={14}
-            strokeWidth={1.75}
-            aria-hidden="true"
-            className={`shrink-0 text-[var(--color-text-tertiary)] transition-transform duration-150 ${collapsed ? '' : 'rotate-90'}`}
-          />
-        </button>
+        {summary}
 
         {/* Folding hides the rows, and with them any picture a tool returned.
             Open, each row shows its own, so these exist only while folded. */}
         {collapsed ? <CollapsedRunImages toolCalls={toolCalls} resultMap={resultMap} /> : null}
 
         {!collapsed && (
-          <ToolTimeline className="mt-0.5">
+          <ToolTimeline className="mt-0.5 min-w-0 bg-[var(--color-surface-container-lowest)]">
             {steps.map((step) => step.kind === 'thinking' ? (
               <TimelineThinking
                 key={step.message.id}
@@ -465,7 +491,7 @@ function sameRowInputs(
 }
 
 /** A tool row plus, indented under it on its own rail, the rows of anything it dispatched. */
-const ActivityToolRow = memo(function ActivityToolRow({
+export const ActivityToolRow = memo(function ActivityToolRow({
   toolCall,
   resultMap,
   childToolCallsByParent,

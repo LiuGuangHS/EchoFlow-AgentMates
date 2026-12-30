@@ -3,6 +3,7 @@ import { ExternalLink, Globe, Lock, Search } from 'lucide-react'
 import { IconButton } from '@/components/ui/IconButton'
 import { useDismissable } from '@/hooks/useDismissable'
 import { useTranslation } from '@/i18n'
+import { pickerInputHandlers } from '@/lib/ime'
 import { normalizeBrowserAddress } from '@/lib/workspace/browserAddress'
 import type { WorkspaceBrowserVisit } from '@/stores/workspaceBrowserStore'
 
@@ -97,6 +98,7 @@ export const WorkspaceBrowserAddressBar = forwardRef<HTMLInputElement, Workspace
       }}
       onSubmit={(event) => {
         event.preventDefault()
+        if (inputRef.current?.dataset.imeComposing) return
         submit(open && selectedIndex >= 0 ? suggestions[selectedIndex]!.input : draft)
       }}
     >
@@ -126,24 +128,24 @@ export const WorkspaceBrowserAddressBar = forwardRef<HTMLInputElement, Workspace
           setHighlighted(!currentAddress && draft.trim() ? 0 : -1)
           event.currentTarget.select()
         }}
-        onKeyDown={(event) => {
-          // Enter used to confirm an IME candidate must never navigate.
-          if (event.nativeEvent.isComposing || event.keyCode === 229) return
-          if (event.key === 'Escape') {
-            event.preventDefault()
-            event.stopPropagation()
-            finishEditing(true)
-            event.currentTarget.blur()
-          } else if (open && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
-            event.preventDefault()
-            setHighlighted(event.key === 'ArrowDown'
-              ? (selectedIndex + 1) % suggestions.length
-              : (selectedIndex <= 0 ? suggestions.length : selectedIndex) - 1)
-          } else if (event.key === 'Enter') {
-            event.preventDefault()
-            submit(open && selectedIndex >= 0 ? suggestions[selectedIndex]!.input : draft)
-          }
-        }}
+        {...pickerInputHandlers({
+          onKeyDown: event => {
+            if (event.key === 'Escape') {
+              event.preventDefault()
+              event.stopPropagation()
+              finishEditing(true)
+              event.currentTarget.blur()
+            } else if (open && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
+              event.preventDefault()
+              setHighlighted(event.key === 'ArrowDown'
+                ? (selectedIndex + 1) % suggestions.length
+                : (selectedIndex <= 0 ? suggestions.length : selectedIndex) - 1)
+            } else if (event.key === 'Enter') {
+              event.preventDefault()
+              submit(open && selectedIndex >= 0 ? suggestions[selectedIndex]!.input : draft)
+            }
+          },
+        })}
         spellCheck={false}
         autoComplete="off"
         aria-label={t('workspace.browser.address')}

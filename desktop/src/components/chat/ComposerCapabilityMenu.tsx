@@ -1,10 +1,11 @@
-import { Fragment, useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, useCallback, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { ChevronLeft, ChevronRight, Search } from 'lucide-react'
 import { useTranslation } from '@/i18n'
 import { useRoomAbove } from '@/hooks/useRoomAbove'
 import { isImeComposing, pickerInputHandlers } from '@/lib/ime'
 import { publicAssetPath } from '@/lib/publicAsset'
 import { Button } from '@/components/ui/Button'
+import { Spinner } from '@/components/ui/Spinner'
 import { Switch } from '@/components/ui/Switch'
 import { SegmentedControl } from '@/components/ui/SegmentedControl'
 import { IconButton } from '@/components/ui/IconButton'
@@ -56,6 +57,22 @@ export function getCapabilitySubMenuOptionId(id: string, index: number): string 
 
 function descendants(items: CapabilityMenuItem[], path: string[] = []): Array<{ item: CapabilityMenuItem, path: string[] }> {
   return items.flatMap(item => [{ item, path }, ...descendants(item.children ?? [], [...path, item.key])])
+}
+
+function optionList(
+  id: string,
+  label: string | undefined,
+  groups: { content: ReactNode, optionIds: string[], hasControls: boolean }[],
+) {
+  const firstControl = groups.findIndex(group => group.hasControls)
+  const split = firstControl < 0 ? groups.length : firstControl
+  const separate = groups.slice(split)
+  return <>
+    <div id={id} role="listbox" aria-label={label} aria-owns={separate.flatMap(group => group.optionIds).join(' ') || undefined}>
+      {groups.slice(0, split).map(group => group.content)}
+    </div>
+    {separate.map(group => group.content)}
+  </>
 }
 
 /** App assets are relative to the base URL; market icons are absolute URLs. */
@@ -111,6 +128,7 @@ export function ComposerCapabilityMenu({ id, sections, cwd = '', referencesLoadi
   const flyoutRef = useRef<HTMLDivElement>(null)
   const [flyoutTop, setFlyoutTop] = useState(0)
   const referenceRef = useRef<ComposerReferenceMenuHandle>(null)
+  const pendingControlFocus = useRef<string | null>(null)
   // A narrow chat column uses the same single-panel navigation as the sheet.
   const inPlace = sheet || (roomRight !== undefined && roomRight < ROOT_WIDTH + PANEL_GAP + FLYOUT_WIDTH)
 
@@ -145,6 +163,18 @@ export function ComposerCapabilityMenu({ id, sections, cwd = '', referencesLoadi
   const controlsId = showReferences ? referencesId : drillParent ? subListId : listId
   const flyoutAnchorIndex = flyoutOpen ? rootItems.findIndex(item => item.key === path[0]) : -1
 
+  useLayoutEffect(() => {
+    const key = pendingControlFocus.current
+    if (!key) return
+    pendingControlFocus.current = null
+    const index = items.findIndex(item => item.key === key)
+    if (index < 0) return
+    const optionId = path.length ? getCapabilitySubMenuOptionId(id, index) : getCapabilityMenuOptionId(id, index)
+    const control = containerRef.current?.ownerDocument.getElementById(`${optionId}-action`)
+    const target = control?.querySelector<HTMLElement>('[role="radio"][aria-checked="true"]') ?? control
+    target?.focus()
+  }, [id, items, path])
+
   // Like a desktop submenu, the side panel opens level with its row and only
   // moves off it when it would otherwise run past the window.
   useLayoutEffect(() => {
@@ -176,15 +206,31 @@ export function ComposerCapabilityMenu({ id, sections, cwd = '', referencesLoadi
     setHighlight(-1)
   }
   const activate = (item: CapabilityMenuItem | undefined, parentPath: string[]) => {
-    if (!item || item.disabled || item.switch?.disabled) return
-    if (item.children) openCategory([...parentPath, item.key])
-    else if (item.action) onAction(item.action)
+    if (!item || item.disabled || item.switch?.disabled || item.button?.busy || item.choice?.locked) return
+    if (item.action?.type === 'installSkill' || item.choice) {
+      pendingControlFocus.current = item.key
+      openCategory([...parentPath])
+    } else if (item.children) {
+      openCategory([...parentPath, item.key])
+    } else if (item.action) {
+      onAction(item.action)
+    }
   }
-  const actions = scoped.filter(({ item }) => item.action?.type !== 'insertMention' && !item.disabled && !item.switch?.disabled)
+  const actionLabel = (item: CapabilityMenuItem) => {
+    if (item.button) return `${item.button.label} · ${item.label}`
+    if (item.switch) return `${item.label}: ${t(item.switch.checked ? 'settings.plugins.status.enabled' : 'settings.plugins.status.disabled')}`
+    const current = item.choice?.options.find(option => option.value === item.choice?.value)
+    return current ? `${item.label} · ${current.label}` : item.label
+  }
+  const actions = scoped
+    .filter(({ item }) => item.action?.type !== 'insertMention' && (!item.disabled || item.button?.busy) && !item.switch?.disabled && !item.choice?.locked)
     .map(({ item, path: parentPath }) => ({
-      key: item.key, label: item.label, description: item.description,
-      icon: <RowIcon icon={item.icon} iconColor={item.iconColor} />,
-      onSelect: () => item.children ? openCategory([...parentPath, item.key]) : item.action && onAction(item.action),
+      key: item.key,
+      label: actionLabel(item),
+      searchTerms: [item.label],
+      description: item.description,
+      icon: item.button?.busy ? <Spinner size={16} /> : <RowIcon icon={item.icon} iconColor={item.iconColor} />,
+      onSelect: () => activate(item, parentPath),
     }))
   const goBack = () => {
     const parentKey = path[0]
@@ -208,7 +254,9 @@ export function ComposerCapabilityMenu({ id, sections, cwd = '', referencesLoadi
     }
   }
   const handleKeyDown = (event: React.KeyboardEvent) => {
-    if ((event.key === 'ArrowLeft' || event.key === 'Backspace') && !query && path.length) {
+    if (event.key === 'Enter' && event.repeat) {
+      event.preventDefault()
+    } else if ((event.key === 'ArrowLeft' || event.key === 'Backspace') && !query && path.length) {
       event.preventDefault()
       goBack()
     } else if (showReferences) {
@@ -252,42 +300,28 @@ export function ComposerCapabilityMenu({ id, sections, cwd = '', referencesLoadi
       ? <span aria-hidden="true" className={`h-1.5 w-1.5 shrink-0 rounded-full ${item.status === 'ok' ? 'bg-[var(--color-success)]' : 'bg-[var(--color-warning)]'}`} />
       : null
     const choice = item.choice
-    const trailing = choice
-      ? <span className="-my-1 shrink-0" onClick={event => event.stopPropagation()}>
-        <SegmentedControl
-          size="sm"
-          layout="auto"
-          label={item.label}
-          value={choice.value}
-          items={choice.options.map(option => ({ value: option.value, label: option.label, disabled: choice.locked }))}
-          onChange={value => {
-            const option = choice.options.find(candidate => candidate.value === value)
-            if (option) onAction(option.action)
-          }}
-        />
-      </span>
-      : item.switch
+    const trailing = item.switch
       ? <span className="-my-1 shrink-0" onClick={event => event.stopPropagation()}>
         <Switch size="sm" checked={item.switch.checked} disabled={item.switch.disabled} label={item.label} labelHidden onChange={() => item.action && onAction(item.action)} />
       </span>
-      : item.button
-        ? <>{status}<Button size="sm" variant="secondary" loading={item.button.busy} className="-my-1 shrink-0 px-2"
-          onClick={event => { event.stopPropagation(); if (!item.button?.busy) onAction(item.button!.action) }}>{item.button.label}</Button></>
-        : item.children
-          ? <>
-            {item.count ? <span className="shrink-0 text-xs tabular-nums text-[var(--color-text-tertiary)]">{item.count}</span> : null}
-            <ChevronRight aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-[var(--color-text-tertiary)]" />
-          </>
-          : item.key === 'slash-commands' ? <kbd className={COMPOSER_KBD}>/</kbd> : status
-    return <ComposerSuggestionRow
+      : item.children
+        ? <>
+          {item.count ? <span className="shrink-0 text-xs tabular-nums text-[var(--color-text-tertiary)]">{item.count}</span> : null}
+          <ChevronRight aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-[var(--color-text-tertiary)]" strokeWidth={1.75} />
+        </>
+        : item.key === 'slash-commands' ? <kbd className={COMPOSER_KBD}>/</kbd> : status
+    const button = item.button
+    const option = <ComposerSuggestionRow
       key={item.key} id={optionId} label={item.label}
       // The root stays a short list of names; sub-lists say what each row is.
       description={level === 'sub' ? item.description : undefined}
       // A finger has no keyboard cursor to show; the sheet keeps rows plain.
       selected={selected} icon={<RowIcon icon={item.icon} iconColor={item.iconColor} />}
-      aria-label={item.switch ? `${item.label}: ${t(item.switch.checked ? 'settings.plugins.status.enabled' : 'settings.plugins.status.disabled')}` : undefined}
-      aria-labelledby={item.switch ? undefined : `${optionId}-label`}
-      aria-disabled={item.disabled || item.switch?.disabled || undefined}
+      aria-label={item.switch || choice ? actionLabel(item) : undefined}
+      aria-labelledby={item.switch || choice ? undefined : button ? `${optionId}-label ${optionId}-action` : `${optionId}-label`}
+      aria-disabled={item.disabled || item.switch?.disabled || button?.busy || choice?.locked || undefined}
+      aria-busy={button?.busy || undefined}
+      className={button || choice ? 'flex-1' : undefined}
       title={item.disabledReason ?? item.description}
       touch={sheet}
       onMouseEnter={() => {
@@ -305,32 +339,75 @@ export function ComposerCapabilityMenu({ id, sections, cwd = '', referencesLoadi
       onClick={() => activate(item, level === 'root' ? [] : path)}
       trailing={trailing}
     />
+    if (choice) return <div className="flex min-w-0 items-center gap-1 pr-2">
+      {option}
+      <div id={`${optionId}-action`} className="max-w-[60%]" onFocus={() => setRootHighlight(index)}>
+        <SegmentedControl
+          size="sm"
+          layout="auto"
+          label={item.label}
+          value={choice.value}
+          items={choice.options.map(option => ({ value: option.value, label: option.label, disabled: choice.locked }))}
+          onChange={value => {
+            const option = choice.options.find(candidate => candidate.value === value)
+            if (option && !choice.locked) onAction(option.action)
+          }}
+        />
+      </div>
+    </div>
+    if (!button) return option
+    return <div className="flex min-w-0 items-center gap-1 pr-2">
+      {option}
+      <Button
+        id={`${optionId}-action`}
+        aria-describedby={`${optionId}-label`}
+        size="sm"
+        variant="secondary"
+        loading={button.busy}
+        disabled={item.disabled}
+        className={sheet ? 'min-h-11 shrink-0' : 'shrink-0'}
+        onFocus={() => setHighlight(index)}
+        onKeyDown={event => {
+          if (event.repeat && event.key === 'Enter') event.preventDefault()
+        }}
+        onClick={() => {
+          if (button.busy || item.disabled) return
+          if (!sheet) searchRef.current?.focus({ preventScroll: true })
+          onAction(button.action)
+        }}
+      >
+        {button.label}
+      </Button>
+    </div>
   }
 
-  const renderSubList = (listItems: CapabilityMenuItem[]) => <div id={subListId} role="listbox" aria-label={drillParent?.label}
-    className={sheet ? 'p-2' : 'min-h-0 max-h-[min(360px,50vh)] overflow-y-auto p-1'}>
-    {listItems.map((item, index) => {
+  const renderSubList = (listItems: CapabilityMenuItem[]) => {
+    const rows = listItems.map((item, index) => {
       const previous = listItems[index - 1]
       const heading = item.group && item.group !== previous?.group
       // Footer rows (browse, manage) under a titled group get a hairline.
       const separator = !item.group && !!previous?.group
-      return <Fragment key={item.key}>
+      const content = <Fragment key={item.key}>
         {heading ? <div role="presentation" className={COMPOSER_MENU_SECTION}>{item.group}</div> : null}
         {separator ? <div role="presentation" className={COMPOSER_MENU_SEPARATOR} /> : null}
         {renderRow(item, index, 'sub')}
       </Fragment>
-    })}
-  </div>
+      return { content, optionIds: [getCapabilitySubMenuOptionId(id, index)], hasControls: !!item.button }
+    })
+    return <div className={sheet ? 'p-2' : 'min-h-0 max-h-[min(360px,50vh)] overflow-y-auto overscroll-contain p-1'}>
+      {optionList(subListId, drillParent?.label, rows)}
+    </div>
+  }
 
   const referenceMenu = <ComposerReferenceMenu key={path.join('/')} ref={referenceRef} id={referencesId} cwd={cwd} filter={query} embedded touch={sheet} browseReferences={browseReferences && !searching} references={references} actions={actions}
     referencesLoading={referencesLoading} referencesError={referencesError} onSelect={selectMention} onActiveChange={setReferenceOptionId} />
 
   let offset = 0
-  const rootList = <div id={listId} role="listbox" aria-label={t('chat.composerTools')} className={sheet ? 'p-2' : 'min-h-0 max-h-[min(420px,60vh)] overflow-y-auto p-1'}>
-    {sections.map(section => {
+  const rootList = <div className={sheet ? 'p-2' : 'min-h-0 max-h-[min(420px,60vh)] overflow-y-auto overscroll-contain p-1'}>
+    {optionList(listId, t('chat.composerTools'), sections.map(section => {
       const start = offset
       offset += section.items.length
-      return <div key={section.id} role="group" aria-label={section.title} className="border-b border-[var(--color-border)] py-1 first:pt-0 last:border-b-0 last:pb-0">
+      const content = <div key={section.id} role="group" aria-label={section.title} className="border-b border-[var(--color-border)] py-1 first:pt-0 last:border-b-0 last:pb-0">
         {section.showTitle ? <div role="presentation" className={COMPOSER_MENU_SECTION}>{section.title}</div> : null}
         {section.items.map((item, index) => <Fragment key={item.key}>
           {renderRow(item, start + index, 'root')}
@@ -339,7 +416,9 @@ export function ComposerCapabilityMenu({ id, sections, cwd = '', referencesLoadi
           </div> : null}
         </Fragment>)}
       </div>
-    })}
+      const optionIds = section.items.map((_item, index) => getCapabilityMenuOptionId(id, start + index))
+      return { content, optionIds, hasControls: section.items.some(item => item.choice || item.button) }
+    }))}
   </div>
 
   const searchRow = <div className={`flex shrink-0 items-center gap-2 border-b border-[var(--color-border)] px-3 ${sheet ? 'h-12' : 'h-10'}`}>

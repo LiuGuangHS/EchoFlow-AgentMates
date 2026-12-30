@@ -119,8 +119,8 @@ export function DoctorPanel({ compact = false }: DoctorPanelProps) {
 
   return (
     <Card as="section" radius="lg" surface="lowest" padding={compact ? 'sm' : 'md'}>
-      <div className={`flex ${compact ? 'flex-col gap-3' : 'items-start justify-between gap-4'}`}>
-        <div className="min-w-0">
+      <div className={`flex ${compact ? 'flex-col gap-3' : 'flex-wrap items-start justify-between gap-x-4 gap-y-3'}`}>
+        <div className={compact ? 'min-w-0' : 'min-w-0 grow basis-64'}>
           <div className="text-[13px] font-semibold text-[var(--color-text-primary)]">
             {t('settings.diagnostics.doctorTitle')}
           </div>
@@ -131,7 +131,7 @@ export function DoctorPanel({ compact = false }: DoctorPanelProps) {
             {t('settings.diagnostics.doctorProtectedData')}
           </p>
         </div>
-        <div className={`flex flex-wrap gap-2 ${compact ? 'justify-start' : 'justify-end'} shrink-0`}>
+        <div className={`flex min-w-0 max-w-full flex-wrap gap-2 ${compact ? 'justify-start' : 'justify-end'}`}>
           <Button
             size="sm"
             onClick={handleRunDoctor}
@@ -152,7 +152,7 @@ export function DoctorPanel({ compact = false }: DoctorPanelProps) {
         </div>
       </div>
 
-      <div className="mt-3 text-xs leading-[1.5] text-[var(--color-text-tertiary)]">
+      <div className="mt-3 text-xs leading-[1.5] text-[var(--color-text-tertiary)] [overflow-wrap:anywhere]">
         {t('settings.diagnostics.doctorSafeKeys', { keys: SAFE_DOCTOR_STORAGE_KEYS.join(', ') })}
       </div>
       <div className="mt-2 text-xs text-[var(--color-text-secondary)]">

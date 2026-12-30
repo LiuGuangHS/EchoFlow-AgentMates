@@ -8,7 +8,9 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 
 import { endConnection } from '@/api/connectionLifetime'
 import { useUIStore } from '../../stores/uiStore'
-import { useTabStore, type Tab } from '../../stores/tabStore'
+import { SETTINGS_TAB_ID, useTabStore, type Tab } from '../../stores/tabStore'
+import { useProviderStore } from '../../stores/providerStore'
+import { H5Settings } from '../../pages/settings/H5Settings'
 
 import { useSessionStore } from '../../stores/sessionStore'
 
@@ -46,9 +48,15 @@ vi.mock('../layout/ContentRouter', () => ({
   ContentRouter: ({ homePage }: { homePage?: ReactNode }) => {
     const activeTabId = useTabStore((state) => state.activeTabId)
     if (!activeTabId) return <>{homePage ?? <div>desktop new-session page</div>}</>
+    if (activeTabId === SETTINGS_TAB_ID) return <H5Settings />
     return <div data-testid="routed-page">page for {activeTabId}</div>
   },
 }))
+
+vi.mock('../../pages/settings/H5GeneralSettings', () => ({ H5GeneralSettings: () => null }))
+vi.mock('../../pages/settings/ProviderSettings', () => ({ ProviderSettings: () => <div>Provider detail</div> }))
+vi.mock('../../pages/ActivitySettings', () => ({ ActivitySettings: () => <div>Activity detail</div> }))
+vi.mock('../../pages/BrowserUseSettings', () => ({ RemoteBrowserSettings: () => null }))
 
 vi.mock('../../pages/EmptySession', () => ({
   EmptySession: ({ initialWorkDir }: { initialWorkDir?: string }) => (
@@ -118,6 +126,14 @@ function renderShell(layout: 'phone' | 'tablet' = 'phone') {
   return render(<MobileShell layout={layout} preferencesRequest={null} />)
 }
 
+async function systemBack() {
+  await act(async () => {
+    const popped = new Promise(resolve => window.addEventListener('popstate', resolve, { once: true }))
+    window.history.back()
+    await popped
+  })
+}
+
 describe('MobileShell', () => {
   beforeAll(() => {
     if (!('PointerEvent' in window)) {
@@ -128,6 +144,8 @@ describe('MobileShell', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     mocks.live = []
+    useUIStore.setState({ pendingSettingsTab: null })
+    useProviderStore.setState({ fetchProviders: vi.fn(async () => {}) })
     window.history.replaceState(null, '', '/')
     seed()
   })
@@ -169,7 +187,9 @@ describe('MobileShell', () => {
     })
     renderShell()
 
-    fireEvent.click(await screen.findByRole('button', { name: 'media-crawler' }))
+    const filter = await screen.findByRole('button', { name: 'media-crawler' })
+    expect(filter).toHaveClass('min-h-11', 'min-w-11')
+    fireEvent.click(filter)
     fireEvent.click(screen.getByTestId('mobile-new-task'))
 
     const sheet = screen.getByTestId('mobile-new-task-sheet')
@@ -258,6 +278,62 @@ describe('MobileShell', () => {
 
     await waitFor(() => expect(useTabStore.getState().activeTabId).toBeNull())
     expect(screen.getByTestId('mobile-session-list')).toBeInTheDocument()
+  })
+
+  it('goes up one level from settings details with the system and header back buttons', async () => {
+    window.history.replaceState({ source: 'fixture' }, '', '/')
+    renderShell()
+    fireEvent.click(await screen.findByRole('button', { name: 'sidebar.settings' }))
+    const guardedLength = window.history.length
+    fireEvent.click(screen.getByTestId('h5-settings-providers'))
+    expect(screen.getByText('Provider detail')).toBeVisible()
+    await systemBack()
+    expect(useTabStore.getState().activeTabId).toBe(SETTINGS_TAB_ID)
+    expect(screen.getByTestId('h5-settings-providers')).toBeVisible()
+    expect(window.history.state).toEqual({ agentMatesMobileGuard: true })
+
+    fireEvent.click(screen.getByRole('button', { name: /settings.tab.activity/ }))
+    expect(screen.getByText('Activity detail')).toBeVisible()
+    expect(screen.getByTestId('mobile-top-bar')).toHaveTextContent('sidebar.settings')
+    expect(screen.getByTestId('mobile-back')).toHaveAccessibleName('h5Settings.allSettings')
+    fireEvent.click(screen.getByTestId('mobile-back'))
+    expect(await screen.findByTestId('h5-settings-providers')).toBeVisible()
+    expect(window.history.length).toBe(guardedLength)
+    await systemBack()
+    expect(screen.getByTestId('mobile-session-list')).toBeVisible()
+    expect(window.history.state).toEqual({ source: 'fixture' })
+  })
+
+  it('reuses the current history guard after remounting on settings', async () => {
+    const first = renderShell()
+    fireEvent.click(await screen.findByRole('button', { name: 'sidebar.settings' }))
+    const guardedLength = window.history.length
+    first.unmount()
+    renderShell()
+    expect(window.history.length).toBe(guardedLength)
+    await systemBack()
+    expect(screen.getByTestId('mobile-session-list')).toBeVisible()
+    expect(window.history.state).toBeNull()
+  })
+
+  it('keeps a linked settings detail local to its tab when switching away and reopening', async () => {
+    useUIStore.setState({ pendingSettingsTab: 'activity', activeSettingsTab: 'general' })
+    renderShell('tablet')
+    const pane = within(screen.getByTestId('mobile-tablet-pane'))
+    const settings = pane.getByRole('button', { name: 'sidebar.settings' })
+    fireEvent.click(settings)
+    expect(screen.getByText('Activity detail')).toBeVisible()
+    await systemBack()
+    expect(screen.getByTestId('h5-settings-providers')).toBeVisible()
+    expect(useUIStore.getState().activeSettingsTab).toBe('general')
+    fireEvent.click(screen.getByTestId('h5-settings-providers'))
+    fireEvent.click(pane.getByText('Fix login i18n'))
+    expect(useTabStore.getState().activeTabId).toBe('s-login')
+    fireEvent.click(settings)
+    expect(screen.getByTestId('h5-settings-providers')).toBeVisible()
+    await systemBack()
+    expect(useTabStore.getState().activeTabId).toBeNull()
+    expect(window.history.state).toBeNull()
   })
 
   it('lets the system back gesture leave a detail page for its session', async () => {
@@ -358,6 +434,86 @@ describe('MobileShell', () => {
     expect(within(list).getAllByText('Draft release notes')).toHaveLength(1)
   })
 
+  it.each(['scrim', 'menu item', 'neighbouring row'])('ignores the long-press release retargeted to the %s', async target => {
+    renderShell()
+    const row = (await screen.findByText('Fix login i18n')).closest('button')!
+    vi.useFakeTimers()
+    fireEvent.pointerDown(row, { pointerType: 'touch', isPrimary: true })
+    act(() => { vi.advanceTimersByTime(LONG_PRESS_DELAY_MS) })
+    const actions = screen.getByTestId('mobile-session-actions')
+    const scrim = actions.parentElement!
+    const rename = within(actions).getByRole('menuitem', { name: 'common.rename' })
+    const releaseTarget = target === 'scrim' ? scrim : target === 'menu item' ? rename : screen.getByText('Draft release notes')
+    fireEvent.pointerUp(row)
+    fireEvent.click(releaseTarget, { detail: 1 })
+    vi.useRealTimers()
+    expect(actions).toBeVisible()
+    expect(connectToSession).not.toHaveBeenCalled()
+    fireEvent.pointerDown(scrim)
+    fireEvent.pointerUp(scrim)
+    fireEvent.click(scrim, { detail: 1 })
+    expect(actions).not.toBeInTheDocument()
+    fireEvent.pointerDown(row)
+    fireEvent.pointerUp(row)
+    fireEvent.click(row, { detail: 1 })
+    expect(connectToSession).toHaveBeenCalledExactlyOnceWith('s-login')
+  })
+
+  it('closes the top session sheet before the tablet route and keeps only one guard', async () => {
+    seed({
+      tabs: [{ sessionId: 's-login', title: 'Fix login i18n', type: 'session', status: 'idle' }],
+      activeTabId: 's-login',
+    })
+    renderShell('tablet')
+    const guardedLength = window.history.length
+    fireEvent.contextMenu(await screen.findByText('Draft release notes'))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'common.rename' }))
+    expect(screen.getByTestId('mobile-session-rename')).toBeVisible()
+    await systemBack()
+    expect(screen.queryByTestId('mobile-session-rename')).toBeNull()
+    expect(useTabStore.getState().activeTabId).toBe('s-login')
+    expect(renameSession).not.toHaveBeenCalled()
+    expect(window.history.length).toBe(guardedLength)
+    await systemBack()
+    expect(useTabStore.getState().activeTabId).toBeNull()
+    expect(window.history.state).toBeNull()
+  })
+
+  it('allows keyboard activation of the original row after a retargeted release and Escape', async () => {
+    renderShell()
+    const row = (await screen.findByText('Fix login i18n')).closest('button')!
+    row.focus()
+    vi.useFakeTimers()
+    fireEvent.pointerDown(row, { pointerType: 'touch' })
+    act(() => { vi.advanceTimersByTime(LONG_PRESS_DELAY_MS) })
+    fireEvent.pointerUp(row)
+    const actions = screen.getByTestId('mobile-session-actions')
+    fireEvent.click(actions.parentElement!, { detail: 1 })
+    fireEvent.keyDown(actions, { key: 'Escape' })
+    vi.useRealTimers()
+    expect(row).toHaveFocus()
+    fireEvent.click(row, { detail: 0 })
+    expect(connectToSession).toHaveBeenCalledExactlyOnceWith('s-login')
+  })
+
+  it('reopens actions during an explicit close without leaving history above the list', async () => {
+    renderShell()
+    const row = await screen.findByText('Fix login i18n')
+    fireEvent.contextMenu(row)
+    await waitFor(() => expect(window.history.state).toEqual({ agentMatesMobileGuard: true }))
+    const guardedLength = window.history.length
+    const popped = new Promise(resolve => window.addEventListener('popstate', resolve, { once: true }))
+    fireEvent.click(screen.getByRole('button', { name: 'common.close' }))
+    await act(async () => { await Promise.resolve() })
+    fireEvent.contextMenu(screen.getByText('Draft release notes'))
+    await act(async () => { await popped })
+    expect(screen.getByRole('dialog', { name: 'Draft release notes' })).toBeVisible()
+    expect(window.history.length).toBe(guardedLength)
+    await systemBack()
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(window.history.state).toBeNull()
+  })
+
   it('renames a session from the press-and-hold sheet', async () => {
     renderShell()
     const row = (await screen.findByText('Fix login i18n')).closest('button')!
@@ -375,6 +531,8 @@ describe('MobileShell', () => {
     fireEvent.click(within(sheet).getByRole('menuitem', { name: 'common.rename' }))
 
     const field = within(screen.getByTestId('mobile-session-rename')).getByRole('textbox')
+    expect(screen.getByRole('button', { name: 'common.save' })).toHaveClass('min-h-11')
+    expect(screen.getByRole('button', { name: 'common.cancel' })).toHaveClass('min-h-11')
     fireEvent.change(field, { target: { value: 'Login copy in five languages' } })
     fireEvent.click(screen.getByRole('button', { name: 'common.save' }))
 

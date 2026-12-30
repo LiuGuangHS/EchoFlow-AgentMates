@@ -17,6 +17,8 @@ import { Button } from '@/components/ui/Button'
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
 import { EmptyState } from '@/components/ui/EmptyState'
 import { IconButton } from '@/components/ui/IconButton'
+import { Input } from '@/components/ui/Input'
+import { pickerInputHandlers } from '@/lib/ime'
 import { SessionRunningMark } from '@/components/layout/SessionRunningMark'
 import { useDismissable } from '@/hooks/useDismissable'
 import { GlobalSearchModal } from '../search/GlobalSearchModal'
@@ -222,8 +224,11 @@ export function Sidebar({
   const [pendingBatchDeleteSessionIds, setPendingBatchDeleteSessionIds] = useState<string[] | null>(null)
   const [isDeleting, setIsDeleting] = useState(false)
   const [isBatchArchiving, setIsBatchArchiving] = useState(false)
-  const [renamingId, setRenamingId] = useState<string | null>(null)
-  const [renameValue, setRenameValue] = useState('')
+  const [rename, setRename] = useState<{
+    id: string
+    value: string
+    status: 'editing' | 'saving' | 'failed'
+  } | null>(null)
   const [lastSelectedSessionId, setLastSelectedSessionId] = useState<string | null>(null)
   const [expandedProjectKeys, setExpandedProjectKeys] = useState<Set<string>>(new Set())
   const [storedCollapsed, setCollapsedProjectKeys] = useState<Set<string>>(() => readStoredProjectCollapsed())
@@ -960,6 +965,7 @@ export function Sidebar({
   }, [addToast, t])
 
   useEffect(() => subscribeConnection(() => {
+    setRename(null)
     setPendingDeleteSessionId(null)
     setPendingBatchDeleteSessionIds(null)
     setIsDeleting(false)
@@ -1178,24 +1184,50 @@ export function Sidebar({
     })
   }, [])
 
-  const handleStartRename = useCallback((id: string, currentTitle: string) => {
-    setContextMenu(null)
-    setRenamingId(id)
-    setRenameValue(currentTitle)
-  }, [])
-
-  const handleFinishRename = useCallback(async () => {
-    if (renamingId && renameValue.trim()) {
-      await renameSession(renamingId, renameValue.trim())
+  async function finishRename() {
+    if (!rename || rename.status === 'saving') return
+    const title = rename.value.trim()
+    if (!title || title === sessionsById.get(rename.id)?.title) {
+      setRename(null)
+      return
     }
-    setRenamingId(null)
-    setRenameValue('')
-  }, [renamingId, renameValue, renameSession])
+    const pending = { ...rename, status: 'saving' as const }
+    setRename(pending)
+    try {
+      await renameSession(rename.id, title)
+      setRename(current => current === pending ? null : current)
+    } catch {
+      setRename(current => current === pending ? { ...rename, status: 'failed' } : current)
+    }
+  }
 
-  const cancelRename = useCallback(() => {
-    setRenamingId(null)
-    setRenameValue('')
-  }, [])
+  const renameField = rename && (
+    <Input
+      key={rename.id}
+      autoFocus
+      size={touch ? 'xl' : 'md'}
+      containerClassName={isTaskView || pinned.has(rename.id) ? 'flex-1' : 'flex-1 pl-5'}
+      aria-label={t('common.rename')}
+      aria-busy={rename.status === 'saving'}
+      readOnly={rename.status === 'saving'}
+      error={rename.status === 'failed' ? t('mobile.session.renameFailed') : undefined}
+      value={rename.value}
+      onChange={event => setRename({ ...rename, value: event.target.value, status: 'editing' })}
+      {...pickerInputHandlers({
+        onBlur: () => {
+          if (rename.status === 'editing') void finishRename()
+        },
+        onKeyDown: event => {
+          if (event.key !== 'Enter' && event.key !== 'Escape') return
+          event.preventDefault()
+          event.stopPropagation()
+          if (rename.status === 'saving' || event.repeat) return
+          if (event.key === 'Escape') setRename(null)
+          else void finishRename()
+        },
+      })}
+    />
+  )
 
   useEffect(() => {
     if (!isBatchMode || (touch && menuOpen) || createOpen || projectEditor?.mode === 'create') return
@@ -1356,7 +1388,7 @@ export function Sidebar({
             <button
               type="button"
               onClick={() => openModal('globalSearch')}
-              className={`flex ${touch ? 'h-11' : 'h-8'} w-full min-w-0 items-center gap-2.5 rounded-[var(--radius-md)] border border-[var(--color-sidebar-search-border)] bg-[var(--color-sidebar-search-bg)] pl-2.5 pr-2 text-left text-[13px] text-[var(--color-text-tertiary)] transition-colors hover:border-[var(--color-outline)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--color-surface-sidebar)]`}
+              className={`flex ${touch ? 'h-11' : 'h-8'} w-full min-w-0 items-center gap-2.5 rounded-[var(--radius-md)] border border-[var(--color-sidebar-search-border)] bg-[var(--color-sidebar-search-bg)] shadow-[var(--shadow-control-inset)] pl-2.5 pr-2 text-left text-[13px] text-[var(--color-text-tertiary)] transition-colors hover:border-[var(--color-border-strong)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--color-surface-sidebar)]`}
               aria-label={t('search.global.trigger')}
               title={t('search.global.trigger')}
             >
@@ -1475,12 +1507,9 @@ export function Sidebar({
                   attentionSessionIds={attentionSessionIds}
                   selectedSessionIds={selectedSessionIds}
                   isBatchMode={isBatchMode}
-                  renamingId={renamingId}
-                  renameValue={renameValue}
+                  renamingId={rename?.id}
+                  renameField={renameField}
                   workspaceLabelFor={workspaceLabelFor}
-                  onRenameChange={setRenameValue}
-                  onFinishRename={handleFinishRename}
-                  onCancelRename={cancelRename}
                   onSessionClick={handleSessionRowClick}
                   onSessionContextMenu={handleContextMenu}
                   renderActions={renderSessionActions}
@@ -1539,12 +1568,10 @@ export function Sidebar({
                         aria-label={t(projectCollapsed ? 'sidebar.expandProject' : 'sidebar.collapseProject', { project: project.title })}
                         title={project.subtitle || project.title}
                       >
-                        {/* Open and closed differ by glyph, not by ink: every
-                            project header reads at the same weight. */}
                         <span
                           data-testid={`sidebar-project-icon-${domSafeProjectKey(project.key)}`}
                           data-icon-state={projectCollapsed ? 'closed' : 'open'}
-                          className="flex h-4 w-4 flex-shrink-0 items-center justify-center text-[var(--color-text-tertiary)]"
+                          className={`project-folder flex h-4 w-4 shrink-0 items-center justify-center ${project.sessions.some(session => session.id === activeTabId) ? 'text-[var(--color-brand)]' : 'text-[var(--color-text-tertiary)]'}`}
                         >
                           {projectCollapsed ? (
                             <Folder size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />
@@ -1637,22 +1664,9 @@ export function Sidebar({
                             <div
                               key={session.id}
                               data-sidebar-session-id={session.id}
-                              className="relative mb-px flex items-center last:mb-0"
+                              className="project-session-branch relative mb-px flex items-center last:mb-0"
                             >
-                              {renamingId === session.id ? (
-                                <input
-                                  autoFocus
-                                  aria-label={t('common.rename')}
-                                  value={renameValue}
-                                  onChange={(e) => setRenameValue(e.target.value)}
-                                  onBlur={handleFinishRename}
-                                  onKeyDown={(e) => {
-                                    if (e.key === 'Enter') handleFinishRename()
-                                    if (e.key === 'Escape') cancelRename()
-                                  }}
-                                  className={`min-w-0 w-full rounded-[var(--radius-sm)] border border-[var(--color-border-focus)] bg-[var(--color-surface)] pl-[31px] pr-2 text-[13px] text-[var(--color-text-primary)] outline-none ${touch ? 'h-11' : 'h-[30px]'}`}
-                                />
-                              ) : (
+                              {rename?.id === session.id ? renameField : (
                                 <button
                                   onClick={(event) => handleSessionRowClick(event, session)}
                                   onContextMenu={(e) => handleContextMenu(e, session.id)}
@@ -1715,7 +1729,7 @@ export function Sidebar({
                                   </span>
                                 </button>
                               )}
-                              {renamingId !== session.id && renderSessionActions?.(session)}
+                              {rename?.id !== session.id && renderSessionActions?.(session)}
                             </div>
                           ))}
                         </ProjectSessionList>
@@ -1823,8 +1837,9 @@ export function Sidebar({
           <SidebarMenuItem
             icon={<Pencil size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />}
             onClick={() => {
-              const session = sessions.find((s) => s.id === contextMenu.id)
-              handleStartRename(contextMenu.id, session?.title || '')
+              const session = sessionsById.get(contextMenu.id)
+              setContextMenu(null)
+              if (session) setRename({ id: session.id, value: session.title, status: 'editing' })
             }}
           >
             {t('common.rename')}
@@ -2632,7 +2647,7 @@ function NavItem({
         ${touch ? 'h-11' : primary || collapsed ? 'h-9' : 'h-8'}
         ${collapsed ? 'w-9 justify-center' : 'w-full min-w-0 gap-2.5 px-2.5'}
         ${primary
-          ? 'mb-1.5 rounded-[var(--radius-md)] bg-[var(--color-brand-soft)] font-medium text-[var(--color-on-brand-soft)] hover:bg-[var(--color-brand-soft-hover)]'
+          ? 'workbench-key mb-1.5 rounded-[var(--radius-md)] border border-[var(--color-outline)] bg-[var(--color-surface)] font-medium text-[var(--color-brand)] hover:border-[var(--color-border-strong)]'
           : active
             ? `rounded-[var(--radius-md)] ${SIDEBAR_ROW_RAISED} font-medium`
             : 'rounded-[var(--radius-md)] text-[var(--color-text-secondary)] hover:bg-[var(--color-sidebar-item-hover)] hover:text-[var(--color-text-primary)]'
@@ -2646,7 +2661,7 @@ function NavItem({
         {children}
       </span>
       {shortcut && !collapsed && !touch ? (
-        <kbd className="shrink-0 font-mono text-[11px]">{shortcut}</kbd>
+        <kbd className={KBD_CLASS}>{shortcut}</kbd>
       ) : null}
     </button>
   )

@@ -7,6 +7,7 @@ import { createDefaultSessionState, useChatStore } from '@/stores/chatStore'
 import { useProviderStore } from '@/stores/providerStore'
 import { DRAFT_RUNTIME_SELECTION_KEY, useSessionRuntimeStore } from '@/stores/sessionRuntimeStore'
 import { useSettingsStore } from '@/stores/settingsStore'
+import workbenchCss from '@/theme/workbench.css?raw'
 import { ChatInput } from './ChatInput'
 
 const modelId = 'claude-opus-5-long-context-enterprise-reasoning-deployment'
@@ -56,8 +57,12 @@ it.each([
     dialogs: { ...browserHost.dialogs, open: openFiles },
   })
   useSessionRuntimeStore.getState().setSelection(key, { providerId: 'fixture', modelId, effortLevel: 'xhigh' })
-  render(key === 'chat' ? <ChatInput compact sessionId={key} /> : <EmptySession />)
+  render(<>
+    <style>{workbenchCss}</style>
+    {key === 'chat' ? <ChatInput compact sessionId={key} /> : <EmptySession />}
+  </>)
   const toolbar = screen.getByTestId(toolbarId)
+  expect(toolbar.querySelector('style')).toBeNull()
   const controls = within(toolbar)
   const model = controls.getByRole('button', { name: modelId + ', Fixture' })
   const effort = controls.getByRole('button', { name: 'Effort: X-High' })

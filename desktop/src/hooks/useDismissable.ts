@@ -78,6 +78,7 @@ export function useDismissable({
 
     const handleKey = (nativeEvent: KeyboardEvent) => {
       if (nativeEvent.defaultPrevented || nativeEvent.key !== 'Escape' || isImeComposing(nativeEvent)) return
+      if (nativeEvent.target instanceof HTMLOptionElement && nativeEvent.target.closest('select:not([multiple])')) return
       if (stopEscapePropagation) {
         nativeEvent.preventDefault()
         nativeEvent.stopPropagation()

@@ -56,7 +56,6 @@ export function ChatAppearanceSettings() {
           min={12}
           max={24}
           value={appearance.fontSize}
-          valueText={`${appearance.fontSize}px`}
           onChange={(fontSize) => setAppearance({ fontSize })}
         />
         <SettingsRow title={t('settings.chatAppearance.width')}>

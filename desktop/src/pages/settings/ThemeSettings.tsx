@@ -6,6 +6,7 @@ import {
 } from '@/components/settings/SettingsSection'
 import { Button } from '@/components/ui/Button'
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
+import { FilePickerButton } from '@/components/ui/FilePickerButton'
 import { Input } from '@/components/ui/Input'
 import { Modal } from '@/components/ui/Modal'
 import { SelectField } from '@/components/ui/SelectField'
@@ -18,16 +19,7 @@ import { subscribeConnection } from '@/api/connectionLifetime'
 import { useSideChatStore } from '@/stores/sideChatStore'
 import { draftFailure, useThemeStore } from '@/stores/themeStore'
 import { useUIStore } from '@/stores/uiStore'
-import { THEME_MODES, type ThemeMode } from '@/types/settings'
-
-const paletteLabels: Record<ThemeMode, TranslationKey> = {
-  white: 'settings.general.appearance.white',
-  paper: 'settings.general.appearance.paper',
-  'warm-classic': 'settings.general.appearance.warmClassic',
-  celadon: 'settings.general.appearance.celadon',
-  dark: 'settings.general.appearance.dark',
-  'ink-blue': 'settings.general.appearance.inkBlue',
-}
+import { paletteOptions } from '@/theme/paletteOptions'
 
 const fields = [
   ['--cc-bg', 'background'], ['--cc-s0', 'sidebar'], ['--cc-t1', 'foreground'],
@@ -44,34 +36,23 @@ function themeKey(label: ThemeLabel) {
 }
 
 function FilePicker({ kind, disabled }: { kind?: 'wallpaper' | 'mascot'; disabled: boolean }) {
-  const id = useId()
   const t = useTranslation()
   const label = kind ? t(themeKey(kind)) : t('configImport.import')
   const importFile = useThemeStore(state => state.importFile)
   return (
-    <>
-      <Button size="sm" variant="secondary" disabled={disabled} onClick={() => document.getElementById(id)?.click()}>
-        {label}
-      </Button>
-      <Input
-        id={id}
-        hidden
-        disabled={disabled}
-        type="file"
-        accept={kind ? 'image/png,image/jpeg,image/webp' : '.json,.zip'}
-        aria-label={label}
-        onChange={event => {
-          const file = event.currentTarget.files?.[0]
-          event.currentTarget.value = ''
-          if (file) void importFile(file, kind)
-        }}
-      />
-    </>
+    <FilePickerButton
+      label={label}
+      size="sm"
+      disabled={disabled}
+      accept={kind ? 'image/png,image/jpeg,image/webp' : '.json,.zip'}
+      onPick={file => void importFile(file, kind)}
+    />
   )
 }
 
 function ThemeEditor({ draft }: { draft: ThemeManifest }) {
   const t = useTranslation()
+  const paletteId = useId()
   const [prompt, setPrompt] = useState('')
   const store = useThemeStore()
   const { saving, patch, save, targetId, preview, setPreview, history, future } = store
@@ -82,9 +63,9 @@ function ThemeEditor({ draft }: { draft: ThemeManifest }) {
   const canSave = !saving && !invalid && !expired
 
   return (
-    <SettingsGroup>
+    <SettingsGroup className="@container/theme-editor">
       <SettingsSwitchRow title={t('workspace.preview')} checked={preview} onChange={setPreview} disabled={!!invalid} />
-      <SettingsBlock className="grid gap-3 sm:grid-cols-2">
+      <SettingsBlock className="grid gap-3 @md/theme-editor:grid-cols-2">
         <Input
           label={t('settings.mcp.form.name')}
           value={draft.name}
@@ -93,23 +74,33 @@ function ThemeEditor({ draft }: { draft: ThemeManifest }) {
         />
         <SelectField
           label={t(themeKey('base'))}
-          options={THEME_MODES.map(value => ({ value, label: t(paletteLabels[value]) }))}
+          options={paletteOptions(t)}
           value={draft.base}
           onChange={base => patch({ base })}
         />
       </SettingsBlock>
-      <SettingsBlock className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
-        {fields.map(([token, label]) => (
-          <Input
-            key={token}
-            type="color"
-            label={t(themeKey(label))}
-            value={colors[token]}
-            hint={colors[token]}
-            className="cursor-pointer"
-            onChange={event => patch({ tokens: { [token]: event.currentTarget.value } })}
-          />
-        ))}
+      <SettingsBlock className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,8rem),1fr))] gap-3">
+        {fields.map(([token, label]) => {
+          const id = `${paletteId}-${label}`
+          return (
+            <div key={token} className="flex min-w-0 items-center gap-2.5">
+              <Input
+                id={id}
+                type="color"
+                size="xl"
+                aria-describedby={`${id}-value`}
+                containerClassName="w-11 shrink-0"
+                value={colors[token]}
+                className="cursor-pointer"
+                onChange={event => patch({ tokens: { [token]: event.currentTarget.value } })}
+              />
+              <div className="min-w-0 [overflow-wrap:anywhere]">
+                <label htmlFor={id} className="block cursor-pointer text-[13px] font-medium text-[var(--color-text-primary)]">{t(themeKey(label))}</label>
+                <span id={`${id}-value`} className="block font-mono text-xs text-[var(--color-text-secondary)]">{colors[token]}</span>
+              </div>
+            </div>
+          )
+        })}
       </SettingsBlock>
       <SettingsBlock>
         <form
@@ -121,7 +112,7 @@ function ThemeEditor({ draft }: { draft: ThemeManifest }) {
         >
           <Input
             label={t(themeKey('prompt'))}
-            containerClassName="min-w-0 flex-1"
+            containerClassName="min-w-0 grow basis-48"
             value={prompt}
             placeholder={t(themeKey('hint'))}
             maxLength={512}

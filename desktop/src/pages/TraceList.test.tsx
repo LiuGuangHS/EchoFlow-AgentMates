@@ -6,6 +6,7 @@ import { tracesApi } from '../api/traces'
 import { useTabStore } from '../stores/tabStore'
 import { useSettingsStore } from '../stores/settingsStore'
 import { useUIStore } from '../stores/uiStore'
+import { TOUCH_H5_ATTRIBUTE } from '@/lib/touchH5'
 import type { TraceSessionList } from '../types/trace'
 
 vi.mock('../api/traces', () => ({
@@ -90,14 +91,21 @@ async function findTraceRow(title: RegExp) {
   return await screen.findByRole('listitem', { name: title })
 }
 
+function confirmTraceDelete(row: HTMLElement) {
+  fireEvent.click(within(row).getByRole('button', { name: 'Delete trace' }))
+  const dialog = screen.getByRole('dialog', { name: 'Delete trace session' })
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }))
+  return dialog
+}
+
 describe('TraceList', () => {
   beforeEach(() => {
     useSettingsStore.setState({ locale: 'en' })
     useTabStore.setState({ tabs: [], activeTabId: null })
     hostState.hasTraceHost = true
-    vi.mocked(tracesApi.list).mockResolvedValue(traceList)
-    vi.mocked(tracesApi.deleteSession).mockResolvedValue({ sessionId: 'session-trace-list', deleted: true })
-    vi.mocked(tracesApi.updateSettings).mockResolvedValue(traceList.settings)
+    vi.mocked(tracesApi.list).mockReset().mockResolvedValue(traceList)
+    vi.mocked(tracesApi.deleteSession).mockReset().mockResolvedValue({ sessionId: 'session-trace-list', deleted: true })
+    vi.mocked(tracesApi.updateSettings).mockReset().mockResolvedValue(traceList.settings)
     useSettingsStore.setState({
       traceCapture: { enabled: true, storageDir: '/tmp/echoflow-code/traces' },
     })
@@ -148,6 +156,19 @@ describe('TraceList', () => {
       })
     })
     expect(useSettingsStore.getState().traceCapture.enabled).toBe(true)
+  })
+
+  it('keeps the saved capture status visible when the subsequent refresh fails', async () => {
+    vi.mocked(tracesApi.updateSettings).mockResolvedValue({ ...traceList.settings, enabled: false })
+    vi.mocked(tracesApi.list).mockResolvedValueOnce(traceList).mockRejectedValueOnce(new Error('refresh failed'))
+    render(<TraceList />)
+    const row = await findTraceRow(/Debug stuck agent/)
+    const capture = screen.getByRole('switch', { name: 'Collect agent traces' })
+    fireEvent.click(capture)
+    expect(await screen.findByRole('alert')).toHaveTextContent('refresh failed')
+    expect(row).toBeInTheDocument()
+    expect(capture).not.toBeChecked()
+    expect(screen.getByText('Paused')).toBeInTheDocument()
   })
 
   it('keeps one poll in flight and aborts it when the settings page closes', async () => {
@@ -206,8 +227,7 @@ describe('TraceList', () => {
     // row line 1: failed-call indicator
     expect(within(row).getByTitle('Failed')).toHaveTextContent('1')
 
-    // row line 2: short session id + project path
-    expect(within(row).getByText('session-')).toBeInTheDocument()
+    expect(within(row).getByText('session-trace-list')).toHaveAttribute('title', 'session-trace-list')
     expect(within(row).getByText('/tmp/project')).toBeInTheDocument()
 
     // right metrics: calls / duration / compact tokens
@@ -217,6 +237,77 @@ describe('TraceList', () => {
     // whole point — see the minutes case below.
     expect(within(row).getByText('4.71s')).toBeInTheDocument()
     expect(within(row).getByText('1.5k')).toBeInTheDocument()
+  })
+
+  it('keeps long capture guidance out of the filter bar and available on demand', async () => {
+    render(<TraceList />)
+    await findTraceRow(/Debug stuck agent/)
+
+    const search = screen.getByRole('search')
+    expect(within(search).getByRole('searchbox')).toHaveAccessibleName('Search title, session ID, or project path')
+    expect(within(search).getByRole('button', { name: 'Refresh trace' })).toBeEnabled()
+    expect(screen.queryByText(/New sessions write compact requests/)).not.toBeInTheDocument()
+    const help = screen.getByRole('button', { name: 'What is Agent Trace?' })
+    fireEvent.click(help)
+    const dialog = await screen.findByRole('dialog', { name: 'What is Agent Trace?' })
+    expect(dialog).toHaveTextContent(/New sessions write compact requests/)
+    expect(screen.getByRole('switch', { name: 'Collect agent traces' })).toBeChecked()
+    expect(tracesApi.updateSettings).not.toHaveBeenCalled()
+    fireEvent.keyDown(dialog, { key: 'Escape' })
+    expect(help).toHaveFocus()
+  })
+
+  it('retains long identifiers and exact metrics in a flexible inspectable row', async () => {
+    const sessionId = 'session-' + '1a2b'.repeat(32)
+    const title = 'Long trace ' + 'test'.repeat(100)
+    const projectPath = '/tmp/' + 'nested/'.repeat(60)
+    const model = 'provider/' + 'model'.repeat(60)
+    const trace = traceList.traces[0]!
+    vi.mocked(tracesApi.list).mockResolvedValue({
+      ...traceList,
+      storageDir: projectPath + 'traces',
+      traces: [{
+        ...trace,
+        sessionId,
+        session: { id: sessionId, title, projectPath, workDir: projectPath },
+        summary: { ...trace.summary, models: [{ model, calls: 3 }], totalInputTokens: 123456789 },
+      }],
+    })
+    render(<TraceList />)
+
+    const row = await findTraceRow(/Long trace/)
+    expect(screen.getByText(projectPath + 'traces')).toHaveClass('truncate')
+    expect(within(row).getByText(title)).toHaveAttribute('title', title)
+    expect(within(row).getByText(projectPath)).toHaveAttribute('title', projectPath)
+    expect(within(row).getByText(sessionId)).toHaveAttribute('title', sessionId)
+    expect(within(row).getByText(model)).toHaveClass('truncate')
+    expect(within(row).getByText('123.5M')).toHaveAttribute('title', '123457089')
+    const open = within(row).getByRole('button', { name: /Long trace/ })
+    expect(open).toHaveClass('min-w-0', 'focus-visible:ring-2')
+    fireEvent.click(open)
+    expect(useTabStore.getState().activeTabId).toBe('__trace__' + sessionId)
+  })
+
+  it('exposes touch-sized filter and row actions without hover on H5', async () => {
+    document.documentElement.setAttribute(TOUCH_H5_ATTRIBUTE, 'true')
+    try {
+      render(<TraceList />)
+      const row = await findTraceRow(/Debug stuck agent/)
+      expect(screen.getByRole('searchbox')).toHaveClass('h-11')
+      expect(screen.getByRole('button', { name: 'Refresh trace' })).toHaveClass('h-11', 'w-11')
+      for (const name of ['Open in separate window', 'Delete trace']) {
+        const action = within(row).getByRole('button', { name })
+        expect(action).toHaveClass('h-11', 'w-11')
+        expect(action.closest('.opacity-0')).toBeNull()
+        action.focus()
+        expect(action).toHaveFocus()
+      }
+      fireEvent.click(within(row).getByRole('button', { name: 'Delete trace' }))
+      expect(screen.getByRole('dialog', { name: 'Delete trace session' })).toBeVisible()
+      expect(useTabStore.getState().activeTabId).toBeNull()
+    } finally {
+      document.documentElement.removeAttribute(TOUCH_H5_ATTRIBUTE)
+    }
   })
 
   it('localizes a trace whose session title is still the placeholder', async () => {
@@ -277,7 +368,7 @@ describe('TraceList', () => {
     expect(useTabStore.getState().activeTabId).toBe('__trace__session-trace-list')
   })
 
-  it('runs hover actions without triggering the row click', async () => {
+  it('runs inline actions without triggering the row click', async () => {
     render(<TraceList />)
 
     const row = await findTraceRow(/Debug stuck agent/)
@@ -336,6 +427,68 @@ describe('TraceList', () => {
     expect(useTabStore.getState().activeTabId).toBeNull()
   })
 
+  it('shows a delete failure inside the confirmation and keeps the list on cancel', async () => {
+    vi.mocked(tracesApi.deleteSession).mockRejectedValueOnce(new Error('trace is locked'))
+    render(<TraceList />)
+    const row = await findTraceRow(/Debug stuck agent/)
+    const dialog = confirmTraceDelete(row)
+
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent('trace is locked')
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }))
+    expect(row).toBeInTheDocument()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(tracesApi.list).toHaveBeenCalledTimes(1)
+  })
+
+  it('invalidates a pending page after deletion and keeps the remaining rows if refresh fails', async () => {
+    let resolvePage!: (data: TraceSessionList) => void
+    vi.mocked(tracesApi.list)
+      .mockResolvedValueOnce({ ...traceList, traces: [...traceList.traces, ...secondTraceList.traces], total: 3 })
+      .mockImplementationOnce(() => new Promise((resolve) => { resolvePage = resolve }))
+      .mockRejectedValueOnce(new Error('refresh unavailable'))
+      .mockResolvedValueOnce(secondTraceList)
+
+    render(<TraceList />)
+    const deletedRow = await findTraceRow(/Debug stuck agent/)
+    const remainingRow = await findTraceRow(/Second trace session/)
+    fireEvent.click(screen.getByRole('button', { name: 'Load more' }))
+    confirmTraceDelete(deletedRow)
+    await act(async () => { await Promise.resolve() })
+
+    expect(vi.mocked(tracesApi.list).mock.calls[1]?.[1]?.signal?.aborted).toBe(true)
+    await act(async () => { resolvePage(traceList) })
+    expect(screen.queryByText('Debug stuck agent')).not.toBeInTheDocument()
+    expect(remainingRow).toBeInTheDocument()
+    expect(screen.getByText('Showing 1 of 2')).toBeInTheDocument()
+    const alert = screen.getByRole('alert')
+    expect(alert).toHaveTextContent('refresh unavailable')
+    fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }))
+    await screen.findByText('Showing 1 of 1')
+    expect(tracesApi.deleteSession).toHaveBeenCalledTimes(1)
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
+  it('refreshes the latest filter if the search debounce finishes during a delete', async () => {
+    let finishDelete!: () => void
+    vi.mocked(tracesApi.deleteSession).mockImplementationOnce((sessionId) => new Promise((resolve) => {
+      finishDelete = () => resolve({ sessionId, deleted: true })
+    }))
+    vi.mocked(tracesApi.list).mockResolvedValueOnce(traceList).mockResolvedValue(secondTraceList)
+    render(<TraceList />)
+    const row = await findTraceRow(/Debug stuck agent/)
+    fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'second' } })
+    confirmTraceDelete(row)
+    await screen.findByText('Second trace session')
+
+    await act(async () => { finishDelete() })
+    expect(tracesApi.list).toHaveBeenLastCalledWith(
+      { limit: 50, offset: 0, query: 'second' },
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    )
+    expect(screen.getByRole('searchbox')).toHaveValue('second')
+    expect(screen.getByText('Second trace session')).toBeInTheDocument()
+  })
+
   it('announces a failed load and retries from inside the error', async () => {
     vi.mocked(tracesApi.list)
       .mockRejectedValueOnce(new Error('trace store unreachable'))
@@ -348,7 +501,8 @@ describe('TraceList', () => {
 
     fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }))
 
-    expect(await screen.findByText('/tmp/echoflow-code/traces')).toBeInTheDocument()
+    expect(await findTraceRow(/Debug stuck agent/)).toBeInTheDocument()
+    expect(screen.getByText('/tmp/echoflow-code/traces')).toBeInTheDocument()
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
   })
 
@@ -370,6 +524,65 @@ describe('TraceList', () => {
     expect(tracesApi.list).toHaveBeenNthCalledWith(2, { limit: 50, offset: 1, query: '' }, expect.objectContaining({ signal: expect.any(AbortSignal) }))
   })
 
+  it('keeps loaded rows and retries a failed page at the same filtered offset', async () => {
+    vi.mocked(tracesApi.list)
+      .mockResolvedValueOnce(traceList)
+      .mockResolvedValueOnce({ ...traceList, total: 2 })
+      .mockRejectedValueOnce(new Error('next page unavailable'))
+      .mockResolvedValueOnce({ ...secondTraceList, total: 2 })
+
+    render(<TraceList />)
+    fireEvent.change(screen.getByRole('searchbox'), { target: { value: ' session- ' } })
+    const more = await screen.findByRole('button', { name: 'Load more' })
+    const firstRow = await findTraceRow(/Debug stuck agent/)
+    fireEvent.click(more)
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('next page unavailable')
+    expect(firstRow).toBeInTheDocument()
+    expect(screen.getByText('Showing 1 of 2')).toBeInTheDocument()
+    const retry = screen.getByRole('button', { name: 'Retry' })
+    expect(retry).toBe(more)
+    expect(retry).toHaveAccessibleDescription(/next page unavailable/)
+    fireEvent.click(retry)
+
+    await findTraceRow(/Second trace session/)
+    expect(tracesApi.list).toHaveBeenLastCalledWith(
+      { limit: 50, offset: 1, query: 'session-' },
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    )
+    expect(firstRow).toBeInTheDocument()
+    expect(screen.getByText('Showing 2 of 2')).toBeInTheDocument()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
+  it('keeps the loaded range when a refresh spans multiple server pages', async () => {
+    const firstPage = { ...traceList, total: 2 }
+    const lastPage = { ...secondTraceList, total: 2 }
+    vi.mocked(tracesApi.list)
+      .mockResolvedValueOnce(firstPage)
+      .mockResolvedValueOnce(lastPage)
+      .mockResolvedValueOnce(firstPage)
+      .mockRejectedValueOnce(new Error('last refresh page unavailable'))
+      .mockResolvedValueOnce(firstPage)
+      .mockResolvedValueOnce(lastPage)
+
+    render(<TraceList />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Load more' }))
+    const secondRow = await findTraceRow(/Second trace session/)
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Refresh trace' })) })
+
+    expect(secondRow).toBeInTheDocument()
+    const alert = screen.getByRole('alert')
+    expect(alert).toHaveTextContent('last refresh page unavailable')
+    fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }))
+    await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument())
+    expect(screen.getByText('Showing 2 of 2')).toBeInTheDocument()
+    expect(tracesApi.list).toHaveBeenLastCalledWith(
+      { limit: 1, offset: 1, query: '' },
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    )
+  })
+
   it('sends title search text to the trace list API', async () => {
     render(<TraceList />)
 
@@ -383,6 +596,19 @@ describe('TraceList', () => {
     })
   })
 
+  it('distinguishes an empty filter from an empty trace store and clears the search', async () => {
+    const empty = { ...traceList, traces: [], total: 0 }
+    vi.mocked(tracesApi.list).mockResolvedValueOnce(traceList).mockResolvedValue(empty)
+    render(<TraceList />)
+    await findTraceRow(/Debug stuck agent/)
+    fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'unmatched' } })
+    expect(await screen.findByText('No matching records')).toBeInTheDocument()
+    expect(screen.queryByText('No trace records yet')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Clear search' }))
+    expect(await screen.findByText('No trace records yet')).toBeInTheDocument()
+    expect(screen.getByRole('searchbox')).toHaveValue('')
+  })
+
   it('shows the paused badge when capture is disabled', async () => {
     vi.mocked(tracesApi.list).mockResolvedValue({
       ...traceList,
@@ -392,6 +618,7 @@ describe('TraceList', () => {
     render(<TraceList />)
 
     expect(await screen.findByText('Paused')).toBeInTheDocument()
+    expect(screen.getByRole('switch', { name: 'Collect agent traces' })).not.toBeChecked()
     expect(screen.queryByText('Collecting')).not.toBeInTheDocument()
   })
 })

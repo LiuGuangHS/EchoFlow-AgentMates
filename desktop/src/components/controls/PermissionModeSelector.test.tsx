@@ -1,5 +1,6 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import userEvent from '@testing-library/user-event'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import '@testing-library/jest-dom'
 
 const viewportMocks = vi.hoisted(() => ({
@@ -51,6 +52,7 @@ vi.mock('../../i18n', () => ({
 }))
 
 import { createRef } from 'react'
+import { Modal } from '@/components/ui/Modal'
 import * as phone from '@/lib/phoneWorkspace'
 import { PermissionModeSelector, type PermissionModeSelectorHandle } from './PermissionModeSelector'
 import { useChatStore, type PerSessionState } from '../../stores/chatStore'
@@ -85,6 +87,10 @@ function makeChatSession(chatState: PerSessionState['chatState']): PerSessionSta
 }
 
 describe('PermissionModeSelector', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
   beforeEach(() => {
     viewportMocks.isMobile = false
     useSettingsStore.setState({
@@ -456,21 +462,91 @@ describe('PermissionModeSelector', () => {
   it('opens the desktop menu from the trigger start edge by default', () => {
     render(<PermissionModeSelector value="default" onChange={vi.fn()} />)
 
-    fireEvent.click(screen.getByRole('button', { name: 'Ask permissions' }))
+    const trigger = screen.getByRole('button', { name: 'Ask permissions' })
+    vi.spyOn(trigger, 'getBoundingClientRect').mockReturnValue(new DOMRect(200, 640, 100, 28))
+    fireEvent.click(trigger)
 
     const menu = screen.getByRole('menu')
-    expect(menu).toHaveClass('left-0')
-    expect(menu).not.toHaveClass('right-0')
+    expect(menu).toHaveStyle({ left: '200px', width: '340px' })
+    expect(menu.style.bottom).toBe(`${window.innerHeight - 632}px`)
   })
 
   it('anchors the desktop menu to the trigger end edge when asked to align right', () => {
-    render(<PermissionModeSelector value="default" onChange={vi.fn()} menuAlign="right" />)
+    render(<PermissionModeSelector value="default" onChange={vi.fn()} menuAlign="right" menuPlacement="bottom" />)
 
-    fireEvent.click(screen.getByRole('button', { name: 'Ask permissions' }))
+    const trigger = screen.getByRole('button', { name: 'Ask permissions' })
+    vi.spyOn(trigger, 'getBoundingClientRect').mockReturnValue(new DOMRect(420, 90, 100, 28))
+    fireEvent.click(trigger)
 
     const menu = screen.getByRole('menu')
-    expect(menu).toHaveClass('right-0')
-    expect(menu).not.toHaveClass('left-0')
+    expect(menu).toHaveStyle({ left: '180px', top: '126px', width: '340px' })
+  })
+
+  it('escapes the clipped chat column and keeps all five modes reachable as the window shrinks', () => {
+    vi.stubGlobal('innerWidth', 1280)
+    vi.stubGlobal('innerHeight', 820)
+    const { container } = render(
+      <div style={{ overflow: 'hidden', width: 152 }}>
+        <PermissionModeSelector trigger="quiet" menuAlign="right" value="default" onChange={vi.fn()} />
+      </div>,
+    )
+    const trigger = screen.getByRole('button', { name: 'Ask permissions' })
+    const anchor = vi.spyOn(trigger, 'getBoundingClientRect').mockReturnValue(new DOMRect(724, 730, 28, 28))
+    fireEvent.click(trigger)
+    const menu = screen.getByRole('menu')
+    expect(container).not.toContainElement(menu)
+    expect(menu).toHaveAccessibleName('Execution Permissions')
+    expect(trigger).toHaveAttribute('aria-controls', menu.id)
+    expect(menu).toHaveClass('fixed', 'overflow-y-auto')
+    expect(menu).toHaveStyle({ left: '412px', width: '340px', bottom: '98px' })
+    expect(screen.getAllByRole('menuitem')).toHaveLength(5)
+    const first = screen.getByRole('menuitem', { name: 'Ask permissions' })
+    expect(first).toHaveFocus()
+    expect(first).toHaveAccessibleDescription('Ask before changing files or running commands')
+
+    vi.stubGlobal('innerWidth', 320)
+    vi.stubGlobal('innerHeight', 270)
+    anchor.mockReturnValue(new DOMRect(272, 145, 28, 28))
+    fireEvent.resize(window)
+    expect(menu).toHaveStyle({ width: '288px', left: '16px', bottom: '133px', maxHeight: '121px' })
+    fireEvent.keyDown(first, { key: 'End' })
+    fireEvent.scroll(menu)
+    expect(screen.getByRole('menuitem', { name: 'Bypass permissions' })).toHaveFocus()
+    anchor.mockReturnValue(new DOMRect(20, 36, 28, 28))
+    fireEvent.scroll(container)
+    expect(menu).toHaveStyle({ top: '72px', maxHeight: '182px' })
+    expect(menu.style.bottom).toBe('')
+    fireEvent.pointerDown(container)
+    expect(screen.queryByRole('menu')).not.toBeInTheDocument()
+  })
+
+  it('opens at either end with arrows and dismisses only the active layer on Escape', async () => {
+    const keyboard = userEvent.setup()
+    const onClose = vi.fn()
+    const onChange = vi.fn()
+    render(
+      <Modal open title="Settings" onClose={onClose}>
+        <PermissionModeSelector value="default" onChange={onChange} />
+      </Modal>,
+    )
+    const trigger = screen.getByRole('button', { name: 'Ask permissions' })
+    trigger.focus()
+    await keyboard.keyboard('{ArrowDown}')
+    expect(screen.getByRole('menuitem', { name: 'Ask permissions' })).toHaveFocus()
+    await keyboard.keyboard('{Escape}')
+    expect(trigger).toHaveFocus()
+    expect(onClose).not.toHaveBeenCalled()
+    await keyboard.keyboard('{ArrowUp}')
+    expect(screen.getByRole('menuitem', { name: 'Bypass permissions' })).toHaveFocus()
+    await keyboard.keyboard('{Enter}')
+    expect(screen.queryByRole('menu')).not.toBeInTheDocument()
+    expect(screen.getByRole('dialog', { name: 'Enable bypass mode' })).toContainElement(document.activeElement as HTMLElement)
+    await keyboard.keyboard('{Escape}')
+    expect(trigger).toHaveFocus()
+    expect(onChange).not.toHaveBeenCalled()
+    expect(onClose).not.toHaveBeenCalled()
+    await keyboard.keyboard('{Escape}')
+    expect(onClose).toHaveBeenCalledOnce()
   })
 
   it('shows Auto beside the existing permission modes', () => {
@@ -768,6 +844,22 @@ describe('PermissionModeSelector', () => {
     fireEvent.keyDown(last, { key: 'Escape' })
     expect(trigger).toHaveFocus()
     expect(screen.queryByRole('menu')).not.toBeInTheDocument()
+  })
+
+  it('leaves composition keys alone and continues Tab order at the trigger after closing the portal', async () => {
+    const user = userEvent.setup()
+    const onChange = vi.fn()
+    render(<><PermissionModeSelector value="default" onChange={onChange} /><button type="button">Next</button></>)
+    const trigger = screen.getByRole('button', { name: 'Ask permissions' })
+    await user.click(trigger)
+    const first = screen.getByRole('menuitem', { name: 'Ask permissions' })
+    fireEvent.keyDown(first, { key: 'ArrowDown', isComposing: true })
+    fireEvent.keyDown(first, { key: 'Escape', keyCode: 229 })
+    expect(first).toHaveFocus()
+    await user.tab()
+    expect(screen.getByRole('button', { name: 'Next' })).toHaveFocus()
+    expect(trigger).toHaveAttribute('aria-expanded', 'false')
+    expect(onChange).not.toHaveBeenCalled()
   })
 
   it('closes the permission menu when its trigger is clicked again', () => {

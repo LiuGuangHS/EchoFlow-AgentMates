@@ -29,7 +29,7 @@ type DropdownItem<T extends string> = {
 }
 
 type DropdownProps<T extends string> = {
-  items: DropdownItem<T>[]
+  items: ReadonlyArray<DropdownItem<T>>
   value: T
   onChange: (value: T) => void
   trigger: ReactNode
@@ -78,16 +78,20 @@ export function Dropdown<T extends string>({
   align = 'left',
   placement = 'bottom',
   className = '',
-  portal = false,
+  portal = true,
 }: DropdownProps<T>) {
-  const [open, setOpen] = useState(false)
+  const [popup, setPopup] = useState<{ host: Element; anchorWidth?: number } | null>(null)
+  const open = popup !== null
+  const search = useRef({ prefix: '', time: 0 })
+  const pointerNavigation = useRef(false)
   // A refresh may move the same value or put another option in its old slot.
   // Home/End can focus disabled rows, but a change in availability retires the target.
   const [activeItem, setActiveItem] = useState<{ value: T; disabled: boolean }>()
   const activeIndex = activeItem
     ? items.findIndex(item => item.value === activeItem.value && !!item.disabled === activeItem.disabled)
     : -1
-  const highlight = (item: DropdownItem<T> | undefined) => {
+  const highlight = (item: DropdownItem<T> | undefined, pointer = false) => {
+    pointerNavigation.current = pointer
     setActiveItem(item && { value: item.value, disabled: !!item.disabled })
   }
   const containerRef = useRef<HTMLDivElement>(null)
@@ -99,18 +103,28 @@ export function Dropdown<T extends string>({
     anchorRef: triggerRef,
     floatingRef: listRef,
     placement: `${placement}-${align === 'right' ? 'end' : 'start'}`,
-    clampHeight: true,
+    clampHeight: 'side',
   })
 
   const triggerDisabled = () => triggerRef.current?.matches(':disabled, [aria-disabled="true"]')
 
+  const show = () => {
+    if (triggerDisabled()) return
+    search.current = { prefix: '', time: 0 }
+    const anchor = triggerRef.current
+    setPopup({
+      host: anchor?.closest('[data-modal-surface="dialog"]') ?? document.body,
+      anchorWidth: portal && width === '100%' ? anchor?.getBoundingClientRect().width : undefined,
+    })
+  }
+
   const close = useCallback(() => {
-    setOpen(false)
+    setPopup(null)
     setActiveItem(undefined)
     // Return focus to the trigger. Of the 28 hand-rolled dropdowns, exactly one
     // did this; everywhere else closing a menu dropped the keyboard user back
     // at the top of the document.
-    triggerRef.current?.focus()
+    triggerRef.current?.focus({ preventScroll: true })
   }, [])
 
   // A loading button or disabled fieldset can change the DOM state even for the same trigger.
@@ -134,7 +148,7 @@ export function Dropdown<T extends string>({
   useEffect(() => {
     if (!listVisible) return
     highlight(items.find(item => item.value === value) ?? items[0])
-    listRef.current?.focus()
+    listRef.current?.focus({ preventScroll: true })
     // Only on open: re-running on every `items` identity change would steal
     // focus back from a user who tabbed away.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -160,6 +174,7 @@ export function Dropdown<T extends string>({
       setActiveItem(undefined)
       return
     }
+    if (pointerNavigation.current) return
     const options = listRef.current?.querySelectorAll<HTMLElement>('[role="option"]')
     // Optional call: scrollIntoView's options argument is not universally
     // supported, and jsdom omits the method entirely.
@@ -172,6 +187,22 @@ export function Dropdown<T extends string>({
     const current = enabled.findIndex(item => item.value === activeItem?.value)
     const start = current < 0 && delta < 0 ? 0 : current
     highlight(enabled[(start + delta + enabled.length) % enabled.length])
+  }
+
+  const typeAhead = (key: string) => {
+    const time = performance.now()
+    const previous = time - search.current.time < 650 ? search.current.prefix : ''
+    const letter = key.toLocaleLowerCase()
+    const find = (prefix: string) => {
+      const start = Math.max(0, activeIndex + (prefix.length === 1 ? 1 : 0))
+      const ordered = [...items.slice(start), ...items.slice(0, start)]
+      return ordered.find(item => !item.disabled && item.label.trimStart().toLocaleLowerCase().startsWith(prefix))
+    }
+    const combined = previous + letter
+    const match = find(combined)
+    const next = match ?? find(letter)
+    search.current = { prefix: match ? combined : next ? letter : '', time }
+    if (next) highlight(next)
   }
 
   const select = (item: DropdownItem<T> | undefined) => {
@@ -191,9 +222,9 @@ export function Dropdown<T extends string>({
     }
     if (triggerDisabled()) return
     if (event.key === 'Tab' && open) close()
-    if (event.key === 'Enter' || event.key === ' ' || event.key === 'ArrowDown') {
+    if (event.key === 'Enter' || event.key === ' ' || event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault()
-      setOpen(true)
+      show()
       return
     }
     if (event.key === 'Escape' && open) {
@@ -208,6 +239,7 @@ export function Dropdown<T extends string>({
       event.stopPropagation()
       return
     }
+    if (event.key.length !== 1) search.current.prefix = ''
     switch (event.key) {
       case 'Tab':
         // Continue the browser tab order from the trigger, not the body portal.
@@ -235,6 +267,10 @@ export function Dropdown<T extends string>({
         select(items[activeIndex])
         break
       default:
+        if (event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey) {
+          event.preventDefault()
+          typeAhead(event.key)
+        }
         break
     }
   }
@@ -258,7 +294,7 @@ export function Dropdown<T extends string>({
       'aria-controls': open ? listId : undefined,
       onClick: () => {
         if (open) close()
-        else if (!triggerDisabled()) setOpen(true)
+        else show()
       },
       onKeyDown: handleTriggerKeyDown,
     },
@@ -267,7 +303,8 @@ export function Dropdown<T extends string>({
   const menuStyle: CSSProperties = portal
     ? {
       ...anchored.style,
-      width,
+      width: width === '100%' ? popup?.anchorWidth : width,
+      maxWidth: 'calc(100vw - 16px)',
       maxHeight: maxHeight == null ? anchored.style.maxHeight
         : anchored.style.maxHeight == null ? maxHeight
         : `min(${typeof maxHeight === 'number' ? `${maxHeight}px` : maxHeight}, ${anchored.style.maxHeight}px)`,
@@ -283,11 +320,8 @@ export function Dropdown<T extends string>({
       tabIndex={-1}
       onKeyDown={handleListKeyDown}
       className={cx(
-        // Menus are cards (12px) with padded rows; one value here settles
-        // the corner for every Dropdown menu in the app.
-        'z-[var(--z-dropdown)] rounded-[var(--radius-lg)] p-1',
-        'bg-[var(--color-surface-container-lowest)] border border-[var(--color-border)]',
-        'shadow-[var(--shadow-dropdown)] focus:outline-none',
+        'choice-menu z-[var(--z-dropdown)] focus:outline-none',
+        items.length <= 6 && !items.some(item => item.description) && 'glass-panel',
         portal || maxHeight ? 'overflow-y-auto' : 'overflow-hidden',
         !portal && (align === 'right' ? 'right-0' : 'left-0'),
         portal ? 'animate-overlay-in' : 'absolute',
@@ -302,15 +336,17 @@ export function Dropdown<T extends string>({
           role="option"
           aria-selected={item.value === value}
           aria-disabled={item.disabled || undefined}
+          data-active={index === activeIndex || undefined}
           onClick={() => select(item)}
           onPointerDown={event => {
-            if (event.isPrimary && event.button === 0) highlight(item)
+            if (event.isPrimary && event.button === 0) highlight(item, true)
           }}
-          onMouseEnter={() => highlight(item)}
+          onPointerMove={event => {
+            if (event.pointerType !== 'touch' && index !== activeIndex) highlight(item, true)
+          }}
           className={cx(
-            'flex w-full items-center gap-2.5 rounded-[var(--radius-sm)] px-2.5 py-2 text-left transition-colors',
-            item.disabled ? 'cursor-not-allowed opacity-50' : 'cursor-pointer',
-            (index === activeIndex || item.value === value) && !item.disabled && 'bg-[var(--color-surface-hover)]',
+            'choice-row w-full text-left',
+            item.description && 'choice-row-detailed',
           )}
         >
           {item.icon && (
@@ -319,13 +355,13 @@ export function Dropdown<T extends string>({
             </span>
           )}
           <div className="min-w-0 flex-1">
-            <div className="text-[13px] font-medium text-[var(--color-text-primary)]">{item.label}</div>
+            <div className="font-medium">{item.label}</div>
             {item.description && (
-              <div className="mt-0.5 text-xs text-[var(--color-text-tertiary)]">{item.description}</div>
+              <div className="mt-0.5 text-xs font-normal text-[var(--color-text-secondary)]">{item.description}</div>
             )}
           </div>
           {item.value === value && (
-            <Check size={15} strokeWidth={2} aria-hidden="true" className="flex-shrink-0 text-[var(--color-brand)]" />
+            <Check size={15} strokeWidth={1.75} aria-hidden="true" className="shrink-0 text-[var(--color-on-brand-soft)]" />
           )}
         </div>
       ))}
@@ -335,7 +371,7 @@ export function Dropdown<T extends string>({
   return (
     <div ref={containerRef} className={cx('relative', className || 'inline-block')}>
       {triggerNode}
-      {portal && menu ? createPortal(menu, document.body) : menu}
+      {portal && menu && popup ? createPortal(menu, popup.host) : menu}
     </div>
   )
 }

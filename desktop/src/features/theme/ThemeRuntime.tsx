@@ -12,6 +12,24 @@ import './theme.css'
 
 const rgbSources = new Set(['--cc-bg', '--cc-s1', '--cc-t1', '--cc-t2', '--cc-bd2', '--cc-ac'])
 
+function controlAccent(ground: string, accent: string, text: string) {
+  for (const strength of [1, 0.75, 0.5, 0.25, 0]) {
+    const selected = mixThemeColors(ground, accent, 0.1 * strength)
+    const hover = mixThemeColors(ground, accent, 0.16 * strength)
+    for (let step = 0; step <= 20; step++) {
+      const ink = mixThemeColors(accent, text, step / 20)
+      if (themeContrast(ink, selected) < 4.5 || themeContrast(ink, hover) < 4.5) continue
+      return {
+        '--cc-ac-soft': selected,
+        '--cc-ac-soft-hover': hover,
+        '--cc-ac-ink': ink,
+        '--cc-ac-border': mixThemeColors(ground, accent, 0.3),
+      }
+    }
+  }
+  return {}
+}
+
 function paint(theme: ThemeManifest, id: string) {
   const root = document.documentElement
   const meta = document.querySelector('meta[name="theme-color"]')
@@ -30,6 +48,10 @@ function paint(theme: ThemeManifest, id: string) {
   for (const [key, value] of Object.entries(colors)) {
     override(key, value)
     if (rgbSources.has(key)) override(key + '-rgb', themeRgb(value).join(', '))
+  }
+  if (colors['--cc-ac'].toLowerCase() !== themePalettes[theme.base]['--cc-ac'].toLowerCase()) {
+    const controls = controlAccent(colors['--cc-bg'], colors['--cc-ac'], colors['--cc-t1'])
+    for (const [key, value] of Object.entries(controls)) override(key, value)
   }
   // Error buttons use the original palette's foreground independently of a
   // user-supplied accent, which may now require the opposite foreground.

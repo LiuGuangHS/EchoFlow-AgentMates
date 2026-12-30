@@ -29,7 +29,7 @@ Tasks run locally and require the desktop app to be open and the computer awake.
 ## Time and execution location
 
 - **Name, description, and instructions** — use a recognizable name; description is optional. Specify the work and expected output. A task that opens a new chat especially needs self-contained instructions.
-- **Repeat** — once, every N minutes, every N hours, daily, weekdays, specific days, monthly, or a custom five-field cron expression (minute, hour, day, month, weekday).
+- **Frequency** — once, every N minutes, every N hours, daily, weekdays, specific days, monthly, or a custom five-field cron expression (minute, hour, day, month, weekday). On desktop, open the menu and use the arrow keys to browse. Enter confirms a choice. Esc closes just the menu and keeps your edits.
 - **One-time date and time zone** — choose **Once**, then enter the date, time, and time zone, such as `Asia/Shanghai`. Recurring plans also use the saved time zone. Check the displayed time before saving. A one-time task stops firing automatically after its run ends; its history remains available.
 - **Continue a chat** — select a target under **Run in**. The task uses that chat's model, permissions, and workspace; scheduling does not grant it full permissions. Execution waits while the chat is busy.
 - **Open a new chat each time** — each run gets an independent conversation. Configure its model, workspace, and optional isolated worktree. Tasks created from a chat inherit default runtime settings from their source chat. For tasks created independently on the task page, check the model, directory, and permissions shown in the editor.
@@ -39,7 +39,7 @@ The working directory is the starting location, not a file-access sandbox. An is
 
 ## Cards and markers in chat
 
-- Creating, viewing, or updating a task produces a chat card. Cards and the task list share the same editor for instructions, timing, notification preferences, pause, and resume. Delete tasks from the task list menu.
+- Creating, viewing, or updating a task produces a chat card. Cards and the task list share the same editor. Save any changes to instructions, timing, or notifications before pausing or resuming the task. Delete tasks from the task list menu.
 - Chats with attached plans show a clock in the sidebar. Hover to see the task count, next run, or paused state. Completed one-time tasks and deleted tasks no longer appear as active plans.
 - When a task fires, the chat shows a dedicated **Sent by scheduled task** introduction with its name and time. Select it to open the task. This provenance remains visible after reopening the conversation.
 - Deleting a task preserves its previous chat card and execution records. It prevents future runs and does not undo completed actions.

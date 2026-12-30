@@ -1,5 +1,6 @@
 import '@testing-library/jest-dom/vitest'
 import { act, fireEvent, render, screen, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createDefaultSessionState, useChatStore } from '@/stores/chatStore'
 import { useSettingsStore } from '@/stores/settingsStore'
@@ -98,12 +99,18 @@ describe('Agent dispatch status', () => {
         review: { taskId: 'task', toolUseId: call.id, status: 'completed', usage: { toolUses: 127, durationMs: 543200 } },
       },
     }))
-    fireEvent.click(screen.getByRole('button', { name: /dispatched an agent/i }))
+    const summary = screen.getByRole('button', { name: /dispatched an agent/i })
+    expect(summary).toHaveClass('w-fit', 'max-w-full', 'min-h-[28px]', 'pointer-coarse:min-h-11', '[[data-touch-h5]_&]:min-h-11')
+    expect(summary).toHaveTextContent('9m3s')
+    expect(summary.querySelector('[data-agent-status]')).toHaveClass('bg-[var(--color-success-container)]')
+    fireEvent.click(summary)
     const heading = screen.getByText(title)
     const expand = screen.getByRole('button', { name: 'Expand agent' })
     const open = screen.getByRole('button', { name: `Open run ${title}` })
     // jsdom has no layout engine. Both lines need to wrap independently of viewport width.
     const row = screen.getByRole('img', { name: 'Done' }).parentElement!
+    expect(row.parentElement?.parentElement).toHaveClass('bg-[var(--color-surface-container-lowest)]')
+    expect(row.parentElement?.parentElement).not.toHaveClass('w-fit')
     expect(row).toHaveClass('flex-wrap')
     expect(heading.parentElement).toHaveClass('flex-wrap')
     expect(heading.parentElement).toContainElement(screen.getByText('general-purpose'))
@@ -141,12 +148,41 @@ describe('Agent dispatch status', () => {
     rerender(group(calls, [failed, result(second.id, 'Async agent launched successfully.')]))
     expect(header).toHaveAccessibleName(/1 failed · 1 running/)
     expect(header.querySelector('[data-agent-status]')).toHaveAttribute('data-agent-status', 'failed')
+    expect(header.querySelector('[data-agent-status]')).toHaveClass('bg-[var(--color-error-container)]', 'text-[var(--color-on-error-container)]')
+    expect(header).not.toHaveTextContent('1ms')
     fireEvent.click(header)
     expect(screen.getByRole('img', { name: 'Failed' })).toBeTruthy()
     expect(screen.getByRole('img', { name: 'Running' })).toBeTruthy()
     rerender(group(calls, [failed, result(second.id, 'Built')]))
     expect(header).toHaveAccessibleName(/1 failed · 1 done/)
     expect(screen.getByRole('img', { name: 'Done' })).toBeTruthy()
+  })
+
+  it('surfaces a failed dispatch while a running task update is stale', () => {
+    const failure = result(first.id, 'Cannot launch agent', true)
+    render(group([first], [failure], { agentTaskStatuses: { review: 'running' }, activityPresentation: 'sheet' }))
+    const summary = screen.getByRole('button', { name: /dispatched an agent/i })
+    expect(summary).toHaveTextContent('Failed')
+    expect(summary).toHaveClass('min-h-11')
+    fireEvent.click(summary)
+    expect(screen.getByRole('img', { name: 'Failed' })).toBeVisible()
+    expect(screen.getByText('Cannot launch agent')).toBeVisible()
+  })
+
+  it('shows the elapsed span of parallel results without timing a background launch as completion', () => {
+    const calls = [first, { ...second, timestamp: 501 }]
+    const review = result(first.id, 'Reviewed')
+    const build = result(second.id, 'Built')
+    review[1].timestamp = 1_501
+    build[1].timestamp = 2_001
+    const { rerender } = render(group(calls, [review, build]))
+    const summary = screen.getByRole('button', { name: /dispatched 2 agents/ })
+    expect(summary).toHaveTextContent('2.0s')
+    rerender(group(calls, [review, result(second.id, 'Async agent launched successfully.')], {
+      agentTaskStatuses: { build: 'completed' },
+    }))
+    expect(summary).toHaveTextContent('Done')
+    expect(summary).not.toHaveTextContent(/\d+(\.\d+)?m?s/)
   })
 
   it('keeps a resultless explicit stop on the header and row until authoritative task updates arrive', () => {
@@ -208,6 +244,8 @@ describe('Agent dispatch status', () => {
     const header = screen.getByRole('button', { name: /dispatched 3 agents/i })
     expect(header).toHaveAccessibleName(/1 awaiting approval · 1 failed · 1 running/)
     expect(header.querySelector('[data-agent-status]')).toHaveAttribute('data-agent-status', 'waiting')
+    expect(header.querySelector('[data-agent-status]')).toHaveClass('max-w-full', 'bg-[var(--color-warning-container)]')
+    expect(header.querySelector('[data-agent-status]')?.parentElement).toHaveClass('flex-wrap')
     fireEvent.click(header)
     expect(screen.getByRole('img', { name: 'Awaiting approval' })).toBeTruthy()
     expect(screen.queryByText(/source.ts · Running/)).toBeNull()
@@ -224,5 +262,74 @@ describe('Agent dispatch status', () => {
     fireEvent.click(header)
     expect(screen.getAllByRole('img', { name: '失败' })).toHaveLength(2)
     expect(screen.getByRole('img', { name: '完成' })).toBeTruthy()
+  })
+})
+
+describe('Memory tool summaries', () => {
+  const originalLocale = useSettingsStore.getState().locale
+  const originalSessions = useChatStore.getState().sessions
+  const memory: Call = { ...agent('read-memory'), toolName: 'Read', input: { file_path: '/repo/memory/project.md' } }
+  const pending: Call = { ...agent('next-memory'), toolName: 'Read', input: { file_path: '/repo/memory/tasks.md' } }
+  beforeEach(() => useSettingsStore.setState({ locale: 'en' }))
+  afterEach(() => {
+    act(() => {
+      useSettingsStore.setState({ locale: originalLocale })
+      useChatStore.setState({ sessions: originalSessions })
+    })
+  })
+
+  it('keeps approval and failure visible with full technical details on touch', async () => {
+    const user = userEvent.setup()
+    useChatStore.setState({ sessions: { local: {
+      ...createDefaultSessionState(),
+      pendingPermission: { requestId: 'request', toolUseId: pending.id, toolName: 'Read', input: {} },
+    } } })
+    const calls = [memory, pending]
+    const failed = result(memory.id, 'File unavailable', true)
+    const props = { sessionId: 'local', isStreaming: true, activityPresentation: 'sheet' as const }
+    const { rerender } = render(group(calls, [failed], props))
+    const summary = screen.getByRole('button', { name: /2 memory reference/ })
+    expect(summary).toHaveClass('w-fit', 'max-w-full', 'min-h-11')
+    expect(summary).toHaveAccessibleName(/Awaiting approval.*1 failed/)
+    expect(summary).not.toHaveTextContent('Running')
+    await user.tab()
+    await user.keyboard('{Enter}')
+    expect(summary).toHaveAttribute('aria-expanded', 'true')
+    expect(screen.getByText('project.md')).toBeVisible()
+    expect(screen.getByText('tasks.md')).toBeVisible()
+    await user.click(screen.getByRole('button', { name: 'Tool details' }))
+    const timeline = screen.getByTestId('memory-tool-activity-card').querySelector('[data-tool-timeline]')
+    expect(timeline).toHaveClass('bg-[var(--color-surface-container-lowest)]')
+    expect(timeline?.querySelectorAll('[data-tool-call-chrome="row"]')).toHaveLength(2)
+    expect(timeline?.querySelector('[data-tool-status="waiting"]')).toBeVisible()
+    expect(timeline?.querySelector('[data-tool-status="error"]')).toBeVisible()
+
+    rerender(group(calls, [failed, result(pending.id, 'Tasks')], { ...props, isStreaming: false }))
+    expect(summary).not.toHaveTextContent(/Awaiting approval|Running/)
+    expect(summary).toHaveTextContent('1 failed')
+    expect(summary).toHaveTextContent('1ms')
+  })
+
+  it('keeps completed memory separate from ongoing regular calls', () => {
+    const regular = { ...agent('regular'), toolName: 'Bash', input: { command: 'bun test' } }
+    render(group([memory, regular], [result(memory.id, 'Preferences')], { isStreaming: true, isLive: true }))
+    const summary = screen.getByRole('button', { name: /1 memory reference/ })
+    expect(summary).toHaveClass('w-fit', 'max-w-full', 'min-h-[28px]')
+    expect(summary).toHaveAccessibleName(/Done.*1ms/)
+    expect(summary.querySelector('.animate-pulse-dot, .animate-spin')).toBeNull()
+    expect(screen.getByText('bun test').closest('[data-tool-status]')).toHaveAttribute('data-tool-status', 'running')
+  })
+
+  it('only reports a memory write as saved after a successful result', () => {
+    const write = { ...memory, toolName: 'Write' }
+    const { rerender } = render(group([write], [], { isLive: true }))
+    const summary = screen.getByRole('button', { name: /memory/i })
+    expect(summary).toHaveTextContent('Running')
+    expect(summary).not.toHaveTextContent('Saved')
+    rerender(group([write], [result(write.id, 'No permission', true)]))
+    expect(summary).toHaveTextContent('1 failed')
+    expect(summary).not.toHaveTextContent('Saved')
+    rerender(group([write], [result(write.id, 'Written')]))
+    expect(summary).toHaveAccessibleName(/Saved 1 memory item.*Done/)
   })
 })

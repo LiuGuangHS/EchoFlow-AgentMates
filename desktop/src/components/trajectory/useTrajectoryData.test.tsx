@@ -1,5 +1,6 @@
 import { act, renderHook, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { ApiError } from '../../api/client'
 import { trajectoryApi } from '../../api/trajectory'
 import type { TrajectoryPage, TrajectoryRow, TrajectoryRowDetail } from '../../types/trajectory'
 import { clearTrajectoryDataCache, useTrajectoryData } from './useTrajectoryData'
@@ -91,6 +92,19 @@ describe('trajectory history readers', () => {
     expect(getPage).toHaveBeenCalledTimes(2)
     await act(async () => fresh.resolve(page({ rows: [] })))
     expect(view.result.current.state.rows.size).toBe(0)
+  })
+
+  it.each(['before', 'replacement'])('refreshes a stale page without silently retrying a rejected cursor returned as %s', async cursor => {
+    const conflict = new ApiError(409, { error: 'History changed' })
+    getPage.mockResolvedValueOnce(page({ olderCursor: 'before' }))
+      .mockRejectedValueOnce(conflict)
+      .mockResolvedValueOnce(page({ olderCursor: cursor, tailToken: 'fresh' }))
+    const view = renderHook(() => useTrajectoryData(options))
+    await waitFor(() => expect(view.result.current.state.olderCursor).toBe('before'))
+    await act(async () => { expect(await view.result.current.loadOlder()).toBe(false) })
+    expect(view.result.current.state.tailToken).toBe('fresh')
+    expect(view.result.current.state.olderCursor).toBe(cursor)
+    expect(view.result.current.state.olderError).toBe(cursor === 'before' ? conflict.message : null)
   })
 
   it('cancels pagination on reload and cannot revive a removed row', async () => {

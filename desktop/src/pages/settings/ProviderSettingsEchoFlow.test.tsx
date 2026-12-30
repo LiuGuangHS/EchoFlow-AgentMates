@@ -109,6 +109,7 @@ describe('ProviderSettings EchoFlow official account entry', () => {
     apiMocks.fetchModelsFromToken.mockResolvedValue({ ok: true, models: [] })
 
     vi.spyOn(providersApi, 'list').mockResolvedValue({ providers: [], activeId: null })
+    vi.spyOn(providersApi, 'magpie').mockRejectedValue(new Error('offline'))
     vi.spyOn(providersApi, 'getSettings').mockResolvedValue({})
     vi.spyOn(providersApi, 'create').mockResolvedValue({ provider: { id: 'unexpected' } } as never)
     vi.spyOn(useSettingsStore.getState(), 'fetchAll').mockResolvedValue()
@@ -361,6 +362,26 @@ describe('ProviderSettings EchoFlow official account entry', () => {
     render(<ProviderSettings />)
     await waitFor(() => expect(screen.getByTestId('echoflow-account-status').className).toContain('bg-[var(--color-text-tertiary)]'))
     expect(await screen.findByRole('button', { name: L('echoflowApiOfficialLogin.signIn') })).toBeInTheDocument()
+  })
+
+  it('requires a valid manual proxy even when the account supplies the credential', async () => {
+    render(<ProviderSettings />)
+    fireEvent.click(await screen.findByRole('button', { name: L('echoflowsihub.tokens') }))
+    fireEvent.click(screen.getByRole('button', { name: L('echoflowsihub.advanced') }))
+    const dialog = within(await screen.findByRole('dialog'))
+    fireEvent.change(dialog.getByRole('textbox', { name: /Main Model/ }), { target: { value: 'fixture-model' } })
+    const catalog = dialog.getByRole('button', { name: 'Fetch models' })
+    const probe = dialog.getByRole('button', { name: 'Test Connection' })
+    const save = dialog.getByRole('button', { name: 'Add' })
+    expect(dialog.queryByText(L('settings.providers.fetchModelsApiKeyHint'))).toBeNull()
+    fireEvent.click(dialog.getByRole('radio', { name: 'Manual' }))
+    for (const action of [catalog, probe, save]) expect(action).toBeDisabled()
+    fireEvent.change(dialog.getByRole('textbox', { name: /Proxy URL/ }), { target: { value: 'http://proxy.test:7890' } })
+    for (const action of [catalog, probe, save]) expect(action).toBeEnabled()
+    fireEvent.click(catalog)
+    await waitFor(() => expect(apiMocks.fetchModelsFromToken).toHaveBeenCalledExactlyOnceWith({
+      endpoint: 'main', userId: 'main-user', tokenId: 'shared-token-id',
+    }))
   })
 
   it('creates a provider from the account token through the real add-from-token callback', async () => {

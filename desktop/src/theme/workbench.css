@@ -1,0 +1,101 @@
+@media (min-width: 800px) {
+  html:not([data-touch-h5]) .app-shell #content-area {
+    background-color: var(--color-surface-sidebar);
+  }
+
+  html:not([data-touch-h5]) .app-shell .workbench-paper {
+    background-color: var(--color-surface);
+    border-start-start-radius: var(--radius-xl);
+    border-start-end-radius: var(--radius-xl);
+  }
+
+  html:not([data-touch-h5]) .tab-strip-scroll [data-session-tab][data-active="true"][data-dragging="false"] {
+    color: var(--color-brand);
+    border-radius: var(--radius-lg) var(--radius-lg) 0 0;
+  }
+
+  html:not([data-touch-h5]) .tab-strip-scroll [data-session-tab][data-active="true"][data-dragging="false"]::after {
+    content: "";
+    pointer-events: none;
+    position: absolute;
+    inset-inline: -9px;
+    inset-block-start: 100%;
+    height: 12px;
+    background:
+      radial-gradient(circle at 0 0, transparent 8px, var(--color-tab-edge) 8.5px, var(--color-surface) 9.5px) left bottom / 9px 9px no-repeat,
+      radial-gradient(circle at 100% 0, transparent 8px, var(--color-tab-edge) 8.5px, var(--color-surface) 9.5px) right bottom / 9px 9px no-repeat,
+      linear-gradient(var(--color-surface), var(--color-surface)) center / calc(100% - 18px) 100% no-repeat;
+  }
+}
+
+.project-folder svg {
+  fill: currentColor;
+  fill-opacity: 0.18;
+}
+
+.project-session-branch::before {
+  content: "";
+  pointer-events: none;
+  position: absolute;
+  inset: -1px auto 0 16px;
+  width: 10px;
+  border-inline-start: 1px solid var(--color-outline);
+}
+
+.project-session-branch:last-child::before {
+  bottom: 50%;
+  border-bottom: 1px solid var(--color-outline);
+  border-end-start-radius: var(--radius-sm);
+}
+
+.sidebar-session-row--active {
+  color: var(--color-brand);
+  background-image: var(--gradient-control);
+}
+
+.glass-panel[data-material="paper"] {
+  background-color: var(--color-surface-dialog);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+.workbench-composer {
+  isolation: isolate;
+}
+
+.workbench-composer::before {
+  content: "";
+  position: absolute;
+  z-index: calc(var(--z-base) - 1);
+  inset: 3px;
+  pointer-events: none;
+  border: 1px solid var(--color-outline);
+  border-radius: var(--radius-xl);
+  background-color: var(--color-surface);
+}
+
+.workbench-composer .composer-controls[data-model-row] {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0.25rem;
+}
+
+.workbench-composer .composer-controls[data-model-row] > .composer-controls-start {
+  flex: 1 1 10rem;
+  max-width: max-content;
+  margin-inline-end: auto;
+}
+
+.workbench-composer .composer-controls[data-model-row] > .composer-controls-end:not([hidden]) {
+  display: contents;
+}
+
+.workbench-composer .composer-model {
+  flex: 1 1 min-content;
+  max-width: max-content;
+}
+
+.workbench-composer .composer-model > div {
+  display: grid;
+  grid-template-columns: minmax(2.5rem, auto) max-content;
+}

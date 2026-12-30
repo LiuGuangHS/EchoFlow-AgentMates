@@ -22,6 +22,7 @@ import type { PreviewLinkTarget } from '@/lib/previewLinkRouter'
 const DEFAULT_MEMORY_PATH = 'MEMORY.md'
 
 type PendingDiscard = {
+  projectId: string | null
   file: MemoryFileSnapshot
   draft: string
   action: () => void
@@ -70,21 +71,23 @@ export function MemorySettings() {
   const selectedProject = projects.find((project) => project.id === selectedProjectId) ?? null
   const isDirty = Boolean(selectedFile && draftContent !== selectedFile.content)
   const requestDiscard = useCallback((action: () => void) => {
-    if (touch && isSaving) return
+    if (isSaving) return
     if (!isDirty || !selectedFile) {
       action()
-    } else if (touch) {
-      setPendingDiscard({ file: selectedFile, draft: draftContent, action })
-    } else if (window.confirm(t('settings.memory.discardUnsavedConfirm'))) {
-      action()
+    } else {
+      setPendingDiscard({ projectId: selectedProjectId, file: selectedFile, draft: draftContent, action })
     }
-  }, [draftContent, isDirty, isSaving, selectedFile, t, touch])
+  }, [draftContent, isDirty, isSaving, selectedFile, selectedProjectId])
 
   const confirmDiscard = () => {
     setPendingDiscard(null)
     const current = useMemoryStore.getState()
-    if (!pendingDiscard || current.isSaving || current.selectedFile !== pendingDiscard.file ||
-        current.draftContent !== pendingDiscard.draft) return
+    if (
+      !pendingDiscard || current.isSaving || useUIStore.getState().pendingMemoryPath ||
+      current.selectedProjectId !== pendingDiscard.projectId ||
+      current.selectedFile !== pendingDiscard.file ||
+      current.draftContent !== pendingDiscard.draft
+    ) return
     pendingDiscard.action()
   }
   const filteredProjects = useMemo(
@@ -133,13 +136,15 @@ export function MemorySettings() {
 
   useEffect(() => {
     if (!pendingMemoryPath || isLoadingProjects || useMemoryStore.getState().isLoadingProjects) return
-    if (pendingDiscard || (touch && isSaving)) return
+    if (pendingDiscard || isSaving) return
     const target = resolveMemoryFileTarget(projects, pendingMemoryPath)
     // Consume this request before starting I/O. A late read must never
     // acknowledge another chat link or trigger a second open on rerender.
     setPendingMemoryPath(null)
     if (!target) return
     requestDiscard(() => {
+      const latest = resolveMemoryFileTarget(useMemoryStore.getState().projects, pendingMemoryPath)
+      if (latest?.projectId !== target.projectId || latest.path !== target.path) return
       if (selectedProjectId !== target.projectId) selectProject(target.projectId)
       void openFile(target.projectId, target.path)
     })
@@ -154,7 +159,6 @@ export function MemorySettings() {
     selectProject,
     selectedProjectId,
     setPendingMemoryPath,
-    touch,
   ])
 
   const handleRefresh = () => requestDiscard(() => {
@@ -171,17 +175,23 @@ export function MemorySettings() {
       return
     }
     requestDiscard(() => {
+      if (!useMemoryStore.getState().projects.some(project => project.id === projectId)) return
       setExpandedProjectId(projectId)
       selectProject(projectId)
     })
   }
 
-  const handleFileOpen = (file: MemoryFile) => {
-    if (selectedProjectId) requestDiscard(() => void openFile(selectedProjectId, file.path))
+  const handleFileOpen = (path: string) => {
+    if (!selectedProjectId) return
+    requestDiscard(() => {
+      const currentFiles = useMemoryStore.getState().files
+      if (currentFiles !== files && !currentFiles.some(file => file.path === path)) return
+      void openFile(selectedProjectId, path)
+    })
   }
 
   const handleSave = async () => {
-    if (!selectedFile) return
+    if (!selectedFile || isSaving || pendingDiscard) return
     if (!isDirty) {
       setIsEditing(false)
       return
@@ -190,6 +200,7 @@ export function MemorySettings() {
     const current = useMemoryStore.getState()
     if (
       saved &&
+      !current.isSaving &&
       current.selectedProjectId === selectedProjectId &&
       current.selectedFile?.path === selectedFile.path &&
       current.draftContent === current.selectedFile.content
@@ -203,7 +214,7 @@ export function MemorySettings() {
     const handleKeyDown = (event: KeyboardEvent) => {
       if (!(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== 's') return
       event.preventDefault()
-      if (!pendingDiscard) void handleSave()
+      void handleSave()
     }
     document.addEventListener('keydown', handleKeyDown)
     return () => document.removeEventListener('keydown', handleKeyDown)
@@ -218,7 +229,7 @@ export function MemorySettings() {
       files,
     )
     if (!targetPath || targetPath === selectedFile.path) return false
-    requestDiscard(() => void openFile(selectedProjectId, targetPath))
+    handleFileOpen(targetPath)
     return true
   }
 
@@ -247,9 +258,66 @@ export function MemorySettings() {
   }
 
   const touchButton = touch ? 'min-h-11 min-w-11' : undefined
-  const toolbarClass = cx(
-    'flex shrink-0 items-center justify-between gap-2 border-b border-[var(--color-border)] bg-[var(--color-surface-sidebar)] pl-4 pr-2 text-xs text-[var(--color-text-tertiary)]',
-    touch ? 'sticky top-0 z-10 flex-wrap py-1' : 'h-10',
+  const fileActions = selectedFile && (isEditing ? (
+    <div className="ml-auto flex max-w-full flex-wrap items-center justify-end gap-1">
+      <Button
+        type="button"
+        variant="ghost"
+        size="sm"
+        className={touchButton}
+        disabled={isSaving}
+        onClick={() => resetEdit(true)}
+      >
+        {t('common.cancel')}
+      </Button>
+      <Button
+        type="button"
+        variant="ghost"
+        size="sm"
+        className={touchButton}
+        disabled={!isDirty || isSaving}
+        onClick={() => resetEdit(false)}
+        icon={<RotateCcw size={14} strokeWidth={1.75} aria-hidden="true" />}
+      >
+        {t('settings.memory.revert')}
+      </Button>
+      <Button
+        type="button"
+        variant="primary"
+        size="sm"
+        className={touchButton}
+        loading={isSaving}
+        onClick={() => void handleSave()}
+        icon={<Save size={14} strokeWidth={1.75} aria-hidden="true" />}
+      >
+        {t('common.save')}
+      </Button>
+    </div>
+  ) : (
+    <Button
+      type="button"
+      variant={touch ? 'ghost' : 'secondary'}
+      size="sm"
+      className={touchButton}
+      aria-label={t('settings.memory.edit')}
+      title={t('settings.memory.edit')}
+      onClick={() => setIsEditing(true)}
+      icon={<PencilLine size={14} strokeWidth={1.75} aria-hidden="true" />}
+    >
+      {t('settings.memory.edit')}
+    </Button>
+  ))
+  const touchToolbar = touch && (
+    <div className="sticky top-0 z-[var(--z-sticky)] flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--color-border)] bg-[var(--color-surface-sidebar)] py-1 pl-4 pr-2 text-xs text-[var(--color-text-tertiary)]">
+      <div className="flex min-w-0 items-center gap-1.5">
+        <span className="font-medium text-[var(--color-text-secondary)]">
+          {isEditing ? t('settings.memory.editor') : t('settings.memory.preview')}
+        </span>
+        <span aria-hidden="true" className="h-[3px] w-[3px] rounded-full bg-[var(--color-text-tertiary)]" />
+        {isEditing ? <span>Markdown</span> : <span>{t('settings.memory.rendered')}</span>}
+      </div>
+      {fileActions}
+    </div>
   )
   const errorAlert = error && (
     <div id={errorId} role="alert" className={cx(
@@ -262,14 +330,14 @@ export function MemorySettings() {
   )
 
   return (
-    <div className="min-w-0">
+    <div className={cx('min-w-0', !touch && '@container')}>
       <SettingsPageHeader
         title={t('settings.memory.title')}
         description={t('settings.memory.description')}
         action={(
           <Button
             type="button"
-            variant="secondary"
+            variant={touch ? 'secondary' : 'ghost'}
             size="base"
             className={touchButton}
             onClick={handleRefresh}
@@ -285,17 +353,20 @@ export function MemorySettings() {
       {!touch && errorAlert}
 
       <div className={cx(
-        'mt-6 grid rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)]',
+        'grid min-w-0 grid-cols-[minmax(0,1fr)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)]',
         touch
-          ? 'grid-cols-[minmax(0,1fr)] overflow-clip'
-          : 'h-[calc(100vh_-_260px)] min-h-[520px] grid-rows-[minmax(0,240px)_minmax(0,1fr)] overflow-hidden sm:grid-cols-[216px_minmax(0,1fr)] sm:grid-rows-1',
+          ? 'mt-6 overflow-clip rounded-[var(--radius-lg)]'
+          : 'mt-4 h-[calc(100vh_-_240px)] min-h-[28rem] grid-rows-[clamp(10rem,28vh,14rem)_minmax(0,1fr)] overflow-hidden rounded-[var(--radius-md)] @[600px]:min-h-[20rem] @[600px]:grid-cols-[clamp(13rem,26%,15rem)_minmax(0,1fr)] @[600px]:grid-rows-1',
       )}>
-        <aside className={cx(
-          'flex min-h-0 min-w-0 flex-col border-b border-[var(--color-border)] bg-[var(--color-surface-sidebar)]',
-          touch ? 'h-[clamp(12rem,38dvh,18rem)]' : 'sm:border-b-0 sm:border-r',
-        )}>
-          <div className="flex h-10 shrink-0 items-center justify-between gap-2 px-3">
-            <h3 className="truncate text-xs font-semibold text-[var(--color-text-tertiary)]">
+        <aside
+          aria-label={t('settings.memory.resourceManager')}
+          className={cx(
+            'flex min-h-0 min-w-0 flex-col border-b border-[var(--color-border)] bg-[var(--color-surface-sidebar)]',
+            touch ? 'h-[clamp(12rem,38dvh,18rem)]' : '@[600px]:border-b-0 @[600px]:border-r',
+          )}
+        >
+          <div className={cx('flex shrink-0 items-center justify-between gap-2 px-3', touch ? 'h-10' : 'h-9')}>
+            <h3 className="truncate text-xs font-semibold text-[var(--color-text-secondary)]">
               {t('settings.memory.resourceManager')}
             </h3>
             {isLoadingProjects ? (
@@ -310,16 +381,17 @@ export function MemorySettings() {
               placeholder={t('settings.memory.resourceSearchPlaceholder')}
               clearLabel={t('settings.memory.clearSearch')}
               size={touch ? 'xl' : 'sm'}
+              className={touch ? undefined : 'text-ellipsis'}
               containerClassName={touch ? '[&_button]:min-h-11 [&_button]:min-w-11 [&_input]:pr-14' : undefined}
             />
           </div>
-          <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-2">
+          <div className="min-h-0 min-w-0 flex-1 overflow-y-auto px-2 pb-2">
             {projects.length === 0 && !isLoadingProjects ? (
               <EmptyState icon={<FolderGit2 size={18} strokeWidth={1.75} />} description={t('settings.memory.emptyProjects')} variant="plain" size="sm" />
             ) : filteredProjects.length === 0 ? (
               <EmptyState icon={<Search size={18} strokeWidth={1.75} />} description={t('settings.memory.noProjectMatches')} variant="plain" size="sm" />
             ) : (
-              <fieldset disabled={touch && isSaving} className="flex min-w-0 flex-col gap-px">
+              <fieldset disabled={isSaving} className="flex min-w-0 flex-col gap-px">
                 {filteredProjects.map((project) => {
                   const isExpanded = project.id === expandedProjectId
                   const isSelected = project.id === selectedProjectId
@@ -338,7 +410,7 @@ export function MemorySettings() {
                       forceExpanded={forceExpandFiles}
                       onToggle={() => handleProjectToggle(project.id)}
                       onToggleFolder={toggleFolder}
-                      onFileSelect={handleFileOpen}
+                      onFileSelect={file => handleFileOpen(file.path)}
                       emptyText={t('settings.memory.emptyFiles')}
                     />
                   )
@@ -350,138 +422,95 @@ export function MemorySettings() {
 
         <section className={cx('flex min-h-0 min-w-0 flex-col', !touch && 'overflow-hidden')}>
           <div className={cx(
-            'flex min-h-[52px] shrink-0 items-start border-b border-[var(--color-border)] px-4 py-2.5',
-            touch ? 'flex-col gap-1' : 'gap-3',
+            'flex shrink-0 border-b border-[var(--color-border)]',
+            touch ? 'min-h-[52px] flex-col items-start gap-1 px-4 py-2.5' : 'flex-wrap items-center gap-x-2 gap-y-1 px-3 py-2',
           )}>
-            <div className={cx('min-w-0', touch ? 'w-full' : 'flex-1')}>
-              <div className={cx('flex min-w-0 items-center gap-2', touch && 'flex-wrap')}>
-                <h3 className={cx('text-sm font-semibold text-[var(--color-text-primary)]', touch ? '[overflow-wrap:anywhere]' : 'truncate')}>
-                  {selectedFile?.path ? fileNameFromPath(selectedFile.path) : t('settings.memory.noFileSelected')}
-                </h3>
-                {isDirty && <Badge tone="warning">{t('settings.memory.unsaved')}</Badge>}
-                {lastSavedAt && !isDirty && <Badge tone="success">{t('settings.memory.saved')}</Badge>}
-              </div>
+            <div className={cx('flex min-w-0 items-center gap-2', touch ? 'w-full flex-wrap' : 'flex-1 basis-36')}>
+              <h3
+                className={cx('text-sm font-semibold text-[var(--color-text-primary)]', touch ? '[overflow-wrap:anywhere]' : 'truncate')}
+                title={touch ? undefined : selectedFile?.path}
+              >
+                {selectedFile?.path ? fileNameFromPath(selectedFile.path) : t('settings.memory.noFileSelected')}
+              </h3>
+              <span role="status" className="shrink-0 empty:hidden">
+                {isSaving && !touch ? (
+                  <Badge tone="info">{t('settings.general.leanModeSaving')}</Badge>
+                ) : isDirty ? (
+                  <Badge tone="warning">{t('settings.memory.unsaved')}</Badge>
+                ) : lastSavedAt && <Badge tone="success">{t('settings.memory.saved')}</Badge>}
+              </span>
+            </div>
+            {!touch && fileActions}
+            <div className={cx(
+              'flex w-full min-w-0 text-[var(--color-text-tertiary)]',
+              touch ? 'flex-col gap-1' : 'items-center justify-between gap-3',
+            )}>
               {selectedProject?.memoryDir ? (
                 <p className={cx(
-                  'mt-0.5 font-mono text-[11px] text-[var(--color-text-tertiary)]',
+                  'min-w-0 font-mono text-[11px]',
                   touch ? '[overflow-wrap:anywhere]' : 'truncate',
                 )} title={selectedProject.memoryDir}>
                   {selectedProject.memoryDir}
                 </p>
               ) : (
-                <p className="mt-0.5 truncate text-xs text-[var(--color-text-tertiary)]">
-                  {t('settings.memory.selectProject')}
-                </p>
+                <p className="truncate text-xs">{t('settings.memory.selectProject')}</p>
+              )}
+              {selectedFile && (
+                <div className="flex max-w-full shrink-0 flex-wrap items-center gap-1.5 font-mono text-[11px] tabular-nums">
+                  <span>{formatBytes(selectedFile.bytes)}</span>
+                  {selectedFile.updatedAt && (
+                    <>
+                      <span aria-hidden="true" className="h-[3px] w-[3px] rounded-full bg-[var(--color-text-tertiary)]" />
+                      <span>{formatDate(selectedFile.updatedAt)}</span>
+                    </>
+                  )}
+                </div>
               )}
             </div>
-            {selectedFile ? (
-              <div className={cx(
-                'mt-0.5 flex shrink-0 items-center gap-1.5 font-mono text-[11px] tabular-nums text-[var(--color-text-tertiary)]',
-                touch && 'max-w-full flex-wrap',
-              )}>
-                <span>{formatBytes(selectedFile.bytes)}</span>
-                {selectedFile.updatedAt ? (
-                  <>
-                    <span aria-hidden="true" className="h-[3px] w-[3px] rounded-full bg-[var(--color-text-tertiary)]" />
-                    <span>{formatDate(selectedFile.updatedAt)}</span>
-                  </>
-                ) : null}
-              </div>
-            ) : null}
           </div>
 
           {touch && !isEditing && errorAlert}
           {selectedFile ? (
-            isEditing ? (
-              <div className={cx('flex min-h-0 flex-col', !touch && 'flex-1')}>
-                <div className={toolbarClass}>
-                  <div className="flex min-w-0 items-center gap-1.5">
-                    <span className="font-medium text-[var(--color-text-secondary)]">{t('settings.memory.editor')}</span>
-                    <span aria-hidden="true" className="h-[3px] w-[3px] rounded-full bg-[var(--color-text-tertiary)]" />
-                    <span>Markdown</span>
-                  </div>
-                  <div className={cx('flex items-center gap-1', touch ? 'ml-auto max-w-full flex-wrap justify-end' : 'shrink-0')}>
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="sm"
-                      className={touchButton}
-                      disabled={isSaving}
-                      onClick={() => resetEdit(true)}
-                    >
-                      {t('common.cancel')}
-                    </Button>
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="sm"
-                      className={touchButton}
-                      disabled={!isDirty || isSaving}
-                      onClick={() => resetEdit(false)}
-                      icon={<RotateCcw size={14} strokeWidth={1.75} aria-hidden="true" />}
-                    >
-                      {t('settings.memory.revert')}
-                    </Button>
-                    <Button
-                      type="button"
-                      variant="primary"
-                      size="sm"
-                      className={touchButton}
-                      disabled={isSaving}
-                      loading={isSaving}
-                      onClick={() => void handleSave()}
-                      icon={<Save size={14} strokeWidth={1.75} aria-hidden="true" />}
-                    >
-                      {t('common.save')}
-                    </Button>
-                  </div>
-                </div>
-                {touch && errorAlert}
-                <textarea
-                  aria-label={t('settings.memory.editor')}
-                  aria-describedby={error ? errorId : undefined}
-                  value={draftContent}
-                  onChange={(event) => updateDraft(event.target.value)}
-                  spellCheck={false}
+            <div className={cx('flex min-h-0 min-w-0 flex-col', !touch && 'flex-1 overflow-hidden')}>
+              {touchToolbar}
+              {isEditing ? (
+                <>
+                  {touch && errorAlert}
+                  <textarea
+                    autoFocus={!touch}
+                    aria-label={t('settings.memory.editor')}
+                    aria-describedby={error ? errorId : undefined}
+                    value={draftContent}
+                    onChange={(event) => updateDraft(event.target.value)}
+                    spellCheck={false}
+                    className={cx(
+                      'w-full resize-none overflow-auto bg-transparent font-mono text-[13px] leading-6 text-[var(--color-text-primary)] outline-none placeholder:text-[var(--color-text-tertiary)]',
+                      touch
+                        ? 'h-[clamp(10rem,calc(var(--touch-h5-viewport-height,100dvh)_-_16rem),34rem)] scroll-mt-24 px-5 py-4'
+                        : 'min-h-0 flex-1 px-4 py-3 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)]',
+                    )}
+                  />
+                </>
+              ) : (
+                <div
+                  role="region"
+                  aria-label={t('settings.memory.preview')}
+                  tabIndex={touch ? undefined : 0}
                   className={cx(
-                    'w-full resize-none overflow-auto bg-transparent px-5 py-4 font-mono text-[13px] leading-6 text-[var(--color-text-primary)] outline-none placeholder:text-[var(--color-text-tertiary)]',
-                    touch ? 'h-[clamp(10rem,calc(var(--touch-h5-viewport-height,100dvh)_-_16rem),34rem)] scroll-mt-24' : 'min-h-0 flex-1',
+                    'min-h-0 min-w-0 overflow-auto [overflow-wrap:anywhere]',
+                    touch
+                      ? 'max-h-[65dvh] px-4 py-5'
+                      : 'flex-1 px-4 py-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)]',
                   )}
-                />
-              </div>
-            ) : (
-              <div className={cx('flex min-h-0 min-w-0 flex-col', !touch && 'flex-1 overflow-hidden')}>
-                <div className={toolbarClass}>
-                  <div className="flex min-w-0 items-center gap-1.5">
-                    <span className="font-medium text-[var(--color-text-secondary)]">{t('settings.memory.preview')}</span>
-                    <span aria-hidden="true" className="h-[3px] w-[3px] rounded-full bg-[var(--color-text-tertiary)]" />
-                    <span>{t('settings.memory.rendered')}</span>
-                  </div>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    className={touchButton}
-                    aria-label={t('settings.memory.edit')}
-                    title={t('settings.memory.edit')}
-                    onClick={() => setIsEditing(true)}
-                    icon={<PencilLine size={14} strokeWidth={1.75} aria-hidden="true" />}
-                  >
-                    {t('settings.memory.edit')}
-                  </Button>
-                </div>
-                <div className={cx(
-                  'min-h-0 overflow-auto py-5',
-                  touch ? 'max-h-[65dvh] px-4 [overflow-wrap:anywhere]' : 'flex-1 px-6',
-                )}>
+                >
                   <MarkdownRenderer
                     content={previewContent || ' '}
                     variant="document"
                     onLinkClick={handlePreviewLinkClick}
                   />
                 </div>
-              </div>
-            )
+              )}
+            </div>
           ) : (
             <div className="flex min-h-0 flex-1 items-center justify-center p-8">
               <EmptyState icon={<FileText size={18} strokeWidth={1.75} />} description={isLoadingFile ? t('common.loading') : t('settings.memory.selectFile')} variant="plain" size="sm" />
@@ -507,7 +536,7 @@ export function MemorySettings() {
 }
 
 const TREE_ROW_BASE =
-  'flex w-full items-center gap-1.5 rounded-[var(--radius-sm)] pr-2 text-left text-[13px] transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-border-focus)]'
+  'flex w-full min-w-0 items-center gap-1.5 rounded-[var(--radius-sm)] pr-2 text-left text-[13px] transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)] disabled:opacity-50 motion-reduce:transition-none'
 const TREE_ROW_IDLE =
   'text-[var(--color-text-secondary)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text-primary)]'
 const TREE_ROW_ACTIVE =
@@ -516,7 +545,7 @@ const TREE_ROW_ACTIVE =
 function treeRowClass(touch: boolean, active = false) {
   return cx(
     TREE_ROW_BASE,
-    touch ? 'min-h-11 py-1.5 disabled:opacity-50' : 'h-7',
+    touch ? 'min-h-11 py-1.5' : 'h-7',
     active ? TREE_ROW_ACTIVE : TREE_ROW_IDLE,
   )
 }
@@ -565,8 +594,16 @@ function ProjectTreeRow({
         title={project.label}
         aria-expanded={expanded}
         aria-label={t('settings.memory.toggleFolder', { name: display })}
-        className={cx(treeRowClass(touch, active), 'pl-2')}
+        className={cx(treeRowClass(touch, active && (touch || !expanded)), touch ? 'pl-2' : 'pl-1 font-medium')}
       >
+        {!touch && (
+          <ChevronRight
+            size={12}
+            strokeWidth={1.75}
+            className={cx('shrink-0 text-[var(--color-text-tertiary)]', expanded && 'rotate-90')}
+            aria-hidden="true"
+          />
+        )}
         <Folder
           size={14}
           strokeWidth={1.75}
@@ -580,7 +617,7 @@ function ProjectTreeRow({
       </button>
 
       {expanded ? (
-        <div className="my-0.5 ml-[15px] flex flex-col gap-px border-l border-[var(--color-border)] pl-1.5">
+        <div className={cx('my-0.5 flex min-w-0 flex-col gap-px border-l border-[var(--color-border)]', touch ? 'ml-[15px] pl-1.5' : 'ml-2.5 pl-1')}>
           {loading ? (
             <div className="px-2 py-1.5 text-xs text-[var(--color-text-tertiary)]">{t('common.loading')}</div>
           ) : fileTree.length === 0 ? (
@@ -623,6 +660,8 @@ function FileRow({
     <button
       type="button"
       onClick={onSelect}
+      aria-current={active ? 'true' : undefined}
+      title={touch ? undefined : file.path}
       style={{ paddingLeft: 6 + indent }}
       className={treeRowClass(touch, active)}
     >
@@ -657,7 +696,7 @@ function MemoryTreeRow({
   onFileSelect: (file: MemoryFile) => void
 }) {
   const t = useTranslation()
-  const indent = touch ? Math.min(depth - 1, 4) * 12 : (depth - 1) * 14
+  const indent = Math.min(depth - 1, 4) * 12
   if (node.kind === 'file') {
     return (
       <FileRow
@@ -678,20 +717,18 @@ function MemoryTreeRow({
         onClick={() => onToggleFolder(node.path)}
         aria-expanded={!isCollapsed}
         aria-label={t('settings.memory.toggleFolder', { name: node.name })}
+        title={touch ? undefined : node.path}
         className={treeRowClass(touch)}
         style={{ paddingLeft: 2 + indent }}
       >
         {isCollapsed
-          ? <ChevronRight size={12} strokeWidth={2} className="shrink-0 text-[var(--color-text-tertiary)]" aria-hidden="true" />
-          : <ChevronDown size={12} strokeWidth={2} className="shrink-0 text-[var(--color-text-tertiary)]" aria-hidden="true" />}
+          ? <ChevronRight size={12} strokeWidth={1.75} className="shrink-0 text-[var(--color-text-tertiary)]" aria-hidden="true" />
+          : <ChevronDown size={12} strokeWidth={1.75} className="shrink-0 text-[var(--color-text-tertiary)]" aria-hidden="true" />}
         <Folder size={14} strokeWidth={1.75} className="shrink-0 text-[var(--color-text-tertiary)]" aria-hidden="true" />
         <span className={treeLabelClass(touch)}>{node.name}</span>
       </button>
       {!isCollapsed ? (
-        <div className={cx(
-          'my-0.5 flex flex-col gap-px',
-          !touch && 'ml-[15px] border-l border-[var(--color-border)] pl-1.5',
-        )}>
+        <div className={cx('flex min-w-0 flex-col gap-px', touch ? 'my-0.5' : 'mt-px')}>
           {node.children.map((child) => (
             <MemoryTreeRow
               key={child.id}

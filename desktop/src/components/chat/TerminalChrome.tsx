@@ -24,10 +24,12 @@ export function TerminalChrome({ label, meta, children, className = '' }: Props)
       data-terminal-chrome=""
       className={`overflow-hidden rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-code-bg)] ${className}`}
     >
-      <div className="flex h-8 items-center gap-2.5 border-b border-[var(--color-border)] bg-[var(--color-surface-container)] pl-2.5 pr-1.5 text-[var(--color-text-tertiary)]">
-        <SquareTerminal size={14} strokeWidth={1.75} aria-hidden="true" className="shrink-0" />
-        <span className="min-w-0 flex-1 truncate font-mono text-[11px]">{label}</span>
-        {meta ? <span className="flex shrink-0 items-center gap-2">{meta}</span> : null}
+      <div className="flex min-h-8 flex-wrap items-center gap-x-2.5 gap-y-0.5 border-b border-[var(--color-border)] bg-[var(--color-surface-container)] py-0.5 pl-2.5 pr-1.5 text-[var(--color-text-tertiary)]">
+        <span className="inline-flex min-w-0 items-center gap-2.5">
+          <SquareTerminal size={14} strokeWidth={1.75} aria-hidden="true" className="shrink-0" />
+          <span className="truncate font-mono text-[11px]">{label}</span>
+        </span>
+        {meta ? <span className="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-x-2 gap-y-0.5">{meta}</span> : null}
       </div>
       <div className="text-[var(--color-code-fg)]">
         {children}

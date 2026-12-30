@@ -100,7 +100,7 @@ const VARIANT_CLASSES: Record<ButtonVariant, string> = {
   accent:
     `bg-[var(--color-brand)] text-[var(--color-on-primary)] shadow-[var(--shadow-button-primary)] hover:bg-[var(--color-brand-hover)] active:scale-[0.98] ${DISABLED_FILL}`,
   secondary:
-    `bg-[var(--color-surface)] text-[var(--color-text-primary)] border border-[var(--color-border)] hover:border-[var(--color-outline)] hover:bg-[var(--color-surface-hover)] active:scale-[0.98] ${DISABLED_FILL}`,
+    `workbench-key bg-[var(--color-surface)] text-[var(--color-text-primary)] border border-[var(--color-outline)] hover:border-[var(--color-border-strong)] hover:bg-[var(--color-surface-container-low)] ${DISABLED_FILL}`,
   tonal:
     // Text is the darkened pair, not `--color-brand`: the raw accent only makes
     // 4.3:1 on its own soft fill under the two ink palettes.
@@ -182,7 +182,7 @@ const SHAPE_RADIUS: Record<ButtonShape, string> = {
 
 const BASE_CLASSES = [
   'inline-flex items-center justify-center',
-  'font-medium cursor-pointer',
+  'workbench-button font-medium cursor-pointer',
   // The handoff pins one motion curve on every button: .16s on paint, .14s on
   // transform. `transition-colors` alone would leave the hover lift snapping.
   'transition-[background-color,color,border-color,box-shadow,transform,opacity] duration-150 ease-out',
@@ -238,6 +238,7 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button
         SHAPE_RADIUS[shape],
         VARIANT_CLASSES[variant],
         SIZE_CLASSES[size],
+        shape === 'default' && size !== 'xs' && 'workbench-multiline',
         // A circle carries no label, so it takes a matching width instead of
         // horizontal padding.
         shape === 'circle' ? SIZE_SQUARE[size] : variant !== 'link' && SIZE_PX[size],

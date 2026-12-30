@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import { Check, Ellipsis, Filter, Folder, RefreshCw, Settings, SlidersHorizontal, Trash2, X } from 'lucide-react'
 
 import { AgentProfileChip } from '@/components/chat/AgentProfileChip'
@@ -8,6 +8,7 @@ import { AgentTeamsPlanCard } from '@/components/agentTeams/AgentTeamsPlanCard'
 import { installTeamPlanGalleryFixture, TEAM_PLAN_GALLERY_SESSION } from './teamPlanGalleryFixture'
 import { AgentTeamsWorkbench } from '@/components/agentTeams/AgentTeamsWorkbench'
 import { SessionChatHeader, SessionChatSurface } from '@/components/chat/SessionChatSurface'
+import { SettingsRange } from '@/components/settings/SettingsRange'
 import { Badge, StatusDot, type Tone } from '@/components/ui/Badge'
 import { Button, type ButtonSize, type ButtonVariant } from '@/components/ui/Button'
 import { Card } from '@/components/ui/Card'
@@ -451,12 +452,13 @@ export function ComponentGallery() {
   const [segment, setSegment] = useState('all')
   const [checked, setChecked] = useState(true)
   const [switched, setSwitched] = useState(true)
+  const [fontSize, setFontSize] = useState(15)
+  const fontSizeId = useId()
   const [model, setModel] = useState('sonnet')
   const [transport, setTransport] = useState('stdio')
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme)
-    document.documentElement.style.colorScheme = theme === 'dark' ? 'dark' : 'light'
   }, [theme])
 
   useEffect(() => {
@@ -614,7 +616,7 @@ export function ComponentGallery() {
         </div>
       </Section>
 
-      <Section title="Badge / StatusDot" note="Contrast check: the label must stay readable on its own fill in all three themes.">
+      <Section title="Badge / StatusDot" note="Contrast check: the label must stay readable on its own fill in every theme.">
         <div className="flex flex-wrap items-center gap-2">
           {TONES.map((tone) => <Badge key={tone} tone={tone}>{tone}</Badge>)}
         </div>
@@ -655,6 +657,11 @@ export function ComponentGallery() {
           <Checkbox label="Indeterminate" indeterminate />
           <Checkbox label="Disabled" disabled />
           <div className="w-64"><Switch label="Auto update" description="Checks on launch." checked={switched} onChange={setSwitched} /></div>
+          <div className="flex w-64 max-w-full items-center gap-2 text-xs">
+            <label htmlFor={fontSizeId}>Font size</label>
+            <SettingsRange className="flex-1" id={fontSizeId} min={12} max={24} value={fontSize} valueText={`${fontSize}px`} onChange={setFontSize} />
+            <output htmlFor={fontSizeId} className="font-mono tabular-nums">{fontSize}px</output>
+          </div>
         </div>
         <div className="flex flex-wrap items-center gap-4">
           <SegmentedControl

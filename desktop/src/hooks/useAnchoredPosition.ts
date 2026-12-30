@@ -28,7 +28,7 @@ export type UseAnchoredPositionOptions = AnchorSource & {
    * `max-height`, and one whose content is meant to size the box would be
    * silently clipped by it.
    */
-  clampHeight?: boolean
+  clampHeight?: boolean | 'side'
 }
 
 export type AnchoredPosition = {
@@ -88,7 +88,17 @@ export function useAnchoredPosition({
     let resolved: AnchoredPlacement = placement
     let top = wantsTop ? anchorBox.top - height - offset : anchorBox.bottom + offset
 
-    if (flip && height > 0) {
+    const above = Math.max(0, anchorBox.top - offset - viewportMargin)
+    const below = Math.max(0, viewportHeight - anchorBox.bottom - offset - viewportMargin)
+    if (clampHeight === 'side') {
+      const preferred = wantsTop ? above : below
+      const opposite = wantsTop ? below : above
+      const placeAbove = flip && height > preferred && opposite > preferred ? !wantsTop : wantsTop
+      resolved = `${placeAbove ? 'top' : 'bottom'}-${wantsEnd ? 'end' : 'start'}`
+      top = placeAbove
+        ? anchorBox.top - Math.min(height, above) - offset
+        : anchorBox.bottom + offset
+    } else if (flip && height > 0) {
       const overflowsBottom = !wantsTop && top + height > viewportHeight - viewportMargin
       const overflowsTop = wantsTop && top < viewportMargin
       if (overflowsBottom) {
@@ -118,9 +128,9 @@ export function useAnchoredPosition({
 
     // Measured from where the overlay actually ended up, so a flip or an
     // edge-clamp is already accounted for.
-    const maxHeight = clampHeight
-      ? Math.max(0, viewportHeight - viewportMargin - top)
-      : null
+    const maxHeight = clampHeight === 'side'
+      ? resolved.startsWith('top') ? above : below
+      : clampHeight ? Math.max(0, viewportHeight - viewportMargin - top) : null
 
     setState({ top, left, maxHeight, placement: resolved, ready: true })
   }, [
@@ -144,14 +154,18 @@ export function useAnchoredPosition({
       return
     }
     measure()
-  }, [open, measure])
+    if (clampHeight !== 'side' || !floatingRef.current || typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(measure)
+    observer.observe(floatingRef.current)
+    return () => observer.disconnect()
+  }, [open, measure, clampHeight, floatingRef])
 
   return {
     style: {
       position: 'fixed',
       top: state.top,
       left: state.left,
-      ...(state.maxHeight == null ? {} : { maxHeight: state.maxHeight }),
+      ...(!state.ready || state.maxHeight == null ? {} : { maxHeight: state.maxHeight }),
       visibility: state.ready ? 'visible' : 'hidden',
     },
     placement: state.placement,

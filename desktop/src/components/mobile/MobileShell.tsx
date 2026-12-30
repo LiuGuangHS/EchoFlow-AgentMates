@@ -22,11 +22,14 @@ import type { MobileShellLayout } from './mobileShellLayout'
 import {
   goMobileHome,
   isMobileRoutableTab,
+  MobileSettingsDetailContext,
   mobileRouteDepth,
   navigateMobileUp,
   resolveMobileRoute,
+  useMobileDialog,
   useMobileHistoryGuard,
   type MobileRoute,
+  type MobileSettingsDetail,
 } from './mobileNavigation'
 
 type Props = {
@@ -53,12 +56,16 @@ export function MobileShell({ layout, preferencesRequest }: Props) {
   const route = resolveMobileRoute(tabs, activeTabId)
   const activeTab = tabs.find((tab) => tab.sessionId === activeTabId)
   const [newTask, setNewTask] = useState<NewTaskRequest | null>(null)
+  const [settingsDetail, setSettingsDetail] = useState<MobileSettingsDetail | null>(null)
+  const dialog = useMobileDialog(true)
   const sheetOpen = layout === 'phone' && newTask !== null
   const goUp = useCallback(() => {
     if (sheetOpen) setNewTask(null)
+    else if (route.kind === 'settings' && settingsDetail) settingsDetail.onBack()
     else navigateMobileUp()
-  }, [sheetOpen])
-  const goBack = useMobileHistoryGuard(mobileRouteDepth(route) + (sheetOpen ? 1 : 0), true, goUp)
+  }, [route.kind, settingsDetail, sheetOpen])
+  const depth = mobileRouteDepth(route) + Number(sheetOpen) + Number(!!settingsDetail)
+  const goBack = useMobileHistoryGuard(depth, true, goUp, dialog)
 
   const nextNewTaskId = useRef(0)
   const startNewTask = useCallback((workDir: string) => {
@@ -109,16 +116,18 @@ export function MobileShell({ layout, preferencesRequest }: Props) {
         className="app-shell-main--mobile flex min-w-0 flex-1 flex-col overflow-hidden"
       >
         {route.kind !== 'home' ? (
-          <MobileRouteBar route={route} onBack={showBack ? goBack : undefined} />
+          <MobileRouteBar route={route} settingsDetailOpen={!!settingsDetail} onBack={showBack ? goBack : undefined} />
         ) : null}
-        <WorkspaceHeaderProvider>
-          <ContentRouter
-            homePage={layout === 'phone'
-              ? <MobileSessionBrowser variant="home" preferencesRequest={preferencesRequest} onNewTask={startNewTask} />
-              // Keyed so each New task starts clean, in the folder it asked for.
-              : <EmptySession key={newTask?.id ?? 0} initialWorkDir={newTask?.workDir} />}
-          />
-        </WorkspaceHeaderProvider>
+        <MobileSettingsDetailContext.Provider value={setSettingsDetail}>
+          <WorkspaceHeaderProvider>
+            <ContentRouter
+              homePage={layout === 'phone'
+                ? <MobileSessionBrowser variant="home" preferencesRequest={preferencesRequest} onNewTask={startNewTask} />
+                // Keyed so each New task starts clean, in the folder it asked for.
+                : <EmptySession key={newTask?.id ?? 0} initialWorkDir={newTask?.workDir} />}
+            />
+          </WorkspaceHeaderProvider>
+        </MobileSettingsDetailContext.Provider>
       </main>
       {sheetOpen ? <MobileNewTaskSheet key={newTask.id} workDir={newTask.workDir} onCancel={goBack} /> : null}
       <ToastContainer />
@@ -127,12 +136,22 @@ export function MobileShell({ layout, preferencesRequest }: Props) {
   )
 }
 
-function MobileRouteBar({ route, onBack }: { route: Exclude<MobileRoute, { kind: 'home' }>; onBack?: () => void }) {
+function MobileRouteBar({ route, settingsDetailOpen, onBack }: {
+  route: Exclude<MobileRoute, { kind: 'home' }>
+  settingsDetailOpen: boolean
+  onBack?: () => void
+}) {
   const t = useTranslation()
   const tab = useTabStore((state) => state.tabs.find((candidate) => candidate.sessionId === route.tabId))
 
   if (route.kind === 'settings') {
-    return <MobileTopBar title={t('sidebar.settings')} onBack={onBack} backLabel={t('mobile.nav.backToSessions')} />
+    return (
+      <MobileTopBar
+        title={t('sidebar.settings')}
+        onBack={onBack}
+        backLabel={settingsDetailOpen ? t('h5Settings.allSettings') : t('mobile.nav.backToSessions')}
+      />
+    )
   }
   if (route.kind === 'detail') {
     return <MobileTopBar title={tab?.title || t('session.untitled')} onBack={onBack} activeSessionId={route.parentSessionId} />

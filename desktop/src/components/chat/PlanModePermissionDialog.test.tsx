@@ -145,17 +145,101 @@ describe('plan mode permission UI', () => {
     })
   })
 
-  it('keeps the plan actionable only after correlated rejection, not transport send', () => {
+  it('locks the plan and its draft until a correlated rejection restores editing', async () => {
     render(<PermissionDialog sessionId="session-1" requestId="perm-plan" toolName="ExitPlanMode" input={{ plan: PLAN }} />)
+    const feedback = screen.getByRole('textbox', { name: 'What should change?' })
+    const model = screen.getByRole('button', { name: 'Execution model' })
     const approve = screen.getByRole('button', { name: 'Approve plan' })
+    const keepPlanning = screen.getByRole('button', { name: 'Keep planning' })
+    fireEvent.change(feedback, { target: { value: '  Include rollback steps.  ' } })
+    fireEvent.click(model)
+    fireEvent.click(await screen.findByRole('option', { name: /^Sonnet 5(?![.\d])/ }))
+    fireEvent.click(model)
+    await screen.findByTestId('model-selector-dropdown')
     fireEvent.click(approve)
     expect(approve).toBeDisabled()
+    expect(keepPlanning).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Approve & auto-accept edits' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Approve & bypass permissions' })).toBeDisabled()
+    expect(feedback).toBeDisabled()
+    expect(model).toBeDisabled()
+    expect(screen.queryByTestId('model-selector-dropdown')).toBeNull()
+    expect(screen.getByRole('status')).toHaveTextContent(t('trace.waitingForResult'))
     expect(screen.queryByText('Responded')).toBeNull()
+    act(() => useChatStore.getState().handleServerMessage('session-1', {
+      type: 'error', code: 'CLI_ERROR', message: 'unconfirmed', requestId: 'perm-plan', permissionType: 'tool', approvalOutcome: 'uncertain',
+    }))
+    expect(screen.getByRole('alert')).toHaveTextContent(t('permission.outcomeUnknown'))
+    expect(feedback).toBeDisabled()
+    expect(model).toBeDisabled()
+    expect(approve).toBeDisabled()
     act(() => useChatStore.getState().handleServerMessage('session-1', {
       type: 'error', code: 'RUNTIME_CONFIG_INVALID', message: 'invalid model', requestId: 'perm-plan', permissionType: 'tool', approvalOutcome: 'rejected',
     }))
     expect(approve).not.toBeDisabled()
+    expect(feedback).toBeEnabled()
+    expect(feedback).toHaveValue('  Include rollback steps.  ')
+    expect(model).toBeEnabled()
+    expect(model).toHaveTextContent('Sonnet 5')
+    expect(model).toHaveAttribute('aria-expanded', 'false')
+    expect(screen.getByRole('status')).toHaveTextContent(t('permission.awaitingApproval'))
     expect(useChatStore.getState().sessions['session-1']?.messages).toContainEqual(expect.objectContaining({ type: 'error', message: 'invalid model' }))
+    fireEvent.click(keepPlanning)
+    expect(sendMock).toHaveBeenLastCalledWith('session-1', {
+      type: 'permission_response', requestId: 'perm-plan', allowed: false, denyMessage: 'Include rollback steps.',
+    })
+    expect(feedback).toBeDisabled()
+    expect(model).toBeDisabled()
+  })
+
+  it('keeps a concurrent command and its exact approval scope actionable while a plan is submitting', () => {
+    const command = {
+      requestId: 'perm-status',
+      toolName: 'Bash',
+      input: { command: 'git status --short', description: 'Inspect working tree' },
+      description: 'Inspect working tree',
+      allowAlwaysLabel: 'Always allow git status in this folder',
+    }
+    useChatStore.getState().handleServerMessage('session-1', { type: 'permission_request', ...command })
+    render(
+      <>
+        <PermissionDialog sessionId="session-1" requestId="perm-plan" toolName="ExitPlanMode" input={{ plan: PLAN }} />
+        <PermissionDialog sessionId="session-1" {...command} />
+      </>,
+    )
+    const bypass = screen.getByRole('button', { name: 'Approve & bypass permissions' })
+    expect(bypass).toHaveAccessibleDescription(t('permMode.badge.risky'))
+    fireEvent.click(bypass)
+    expect(screen.getByRole('textbox', { name: 'What should change?' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Execution model' })).toBeDisabled()
+    expect(screen.getByText('Inspect working tree')).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Allow: git status --short' })).toBeEnabled()
+    const deny = screen.getByRole('button', { name: 'Deny: git status --short' })
+    expect(deny).toBeEnabled()
+    fireEvent.click(screen.getByRole('button', { name: 'Always allow git status in this folder: git status --short' }))
+    expect(deny).toBeDisabled()
+    expect(sendMock).toHaveBeenCalledTimes(2)
+    expect(sendMock).toHaveBeenLastCalledWith('session-1', {
+      type: 'permission_response', requestId: 'perm-status', allowed: true, rule: 'always',
+    })
+  })
+
+  it('offers only a single decision for a command without a persistent approval scope', () => {
+    const command = {
+      requestId: 'perm-once',
+      toolName: 'Bash',
+      input: { command: 'git diff' },
+      allowAlwaysLabel: null,
+    }
+    useChatStore.getState().handleServerMessage('session-1', { type: 'permission_request', ...command })
+    render(<PermissionDialog sessionId="session-1" {...command} />)
+    expect(screen.getByText('git diff')).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Allow: git diff' })).toBeEnabled()
+    expect(screen.queryByRole('button', { name: /Allow for session/ })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Deny: git diff' }))
+    expect(sendMock).toHaveBeenCalledExactlyOnceWith('session-1', {
+      type: 'permission_response', requestId: 'perm-once', allowed: false,
+    })
   })
 
   it('renders ExitPlanMode as a plan preview instead of raw tool input', () => {
@@ -525,6 +609,8 @@ describe('plan mode permission UI', () => {
       await waitFor(() => expect(screen.getByTestId('model-selector-dropdown')).toBeTruthy())
       fireEvent.click(screen.getByRole('option', { name: /^Sonnet 5(?![.\d])/ }))
       await waitFor(() => expect(screen.getByTestId('plan-execution-model').textContent).toContain('applies on approve'))
+      const feedback = screen.getByRole('textbox', { name: 'What should change?' })
+      fireEvent.change(feedback, { target: { value: 'Keep this draft.' } })
       fireEvent.click(screen.getByRole('button', { name: 'Approve plan' }))
 
       expect(errors).toEqual([])
@@ -537,6 +623,11 @@ describe('plan mode permission UI', () => {
         expect(pending?.requestId).toBe('perm-plan')
         expect(pending?.submitting).toBeFalsy()
         expect(screen.getByRole('button', { name: 'Approve plan' })).not.toBeDisabled()
+        expect(feedback).toBeEnabled()
+        expect(feedback).toHaveValue('Keep this draft.')
+        const model = screen.getByRole('button', { name: 'Execution model' })
+        expect(model).toBeEnabled()
+        expect(model).toHaveTextContent('Sonnet 5')
       } else if (outcome === 'submitting') {
         expect(pending?.submitting).toBe(true)
       } else {

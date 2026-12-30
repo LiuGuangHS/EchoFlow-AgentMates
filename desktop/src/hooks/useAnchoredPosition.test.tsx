@@ -26,7 +26,7 @@ function renderAnchored(options: {
   flip?: boolean
   shift?: boolean
   offset?: number
-  clampHeight?: boolean
+  clampHeight?: boolean | 'side'
 }) {
   const captured: { current: Result | null } = { current: null }
 
@@ -97,6 +97,20 @@ describe('useAnchoredPosition', () => {
     })
 
     expect(result.style.maxHeight).toBeUndefined()
+  })
+
+  it.each([
+    [280, 310, 'bottom-start', 316, 476],
+    [440, 470, 'top-start', 8, 426],
+  ] as const)('keeps a long menu beside the trigger at y=%s', (top, bottom, placement, position, height) => {
+    const result = renderAnchored({
+      anchor: { top, bottom, left: 200, right: 300 },
+      floating: { width: 180, height: 2000 },
+      clampHeight: 'side',
+    })
+    expect(result.placement).toBe(placement)
+    expect(result.style.top).toBe(position)
+    expect(result.style.maxHeight).toBe(height)
   })
 
   it('caps the overlay at the space left below it when clamping', () => {

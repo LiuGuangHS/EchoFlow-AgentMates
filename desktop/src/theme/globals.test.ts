@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest'
 
 import css from './globals.css?raw'
+import controls from './controls.css?raw'
+import gallery from '../dev/ComponentGallery.tsx?raw'
 import { THEME_MODES } from '../types/settings'
 import { THEME_BACKGROUNDS } from './systemAppearance'
 
@@ -178,6 +180,20 @@ describe('desktop theme tokens', () => {
     expect(normalizedCss).toContain('[data-theme="ink-blue"], [data-theme="ink-blue"] *')
   })
 
+  it('lets the current palette supply the color scheme for gallery controls', () => {
+    expect(gallery).toContain("setAttribute('data-theme', theme)")
+    expect(gallery).not.toMatch(/style\.colorScheme\s*=/)
+  })
+
+  it('keeps the picker on the form control and preserves platform touch selection', () => {
+    expect(controls).toContain('@supports (appearance: base-select) and selector(::picker(select))')
+    expect(controls).toContain('html:not([data-touch-h5]) .choice-select:not([multiple])::picker(select)')
+    expect(controls).toMatch(/\.choice-select::picker\(select\)\s*\{[^}]*background:\s*var\(--color-surface-dialog\)/)
+    expect(controls).toMatch(/\.choice-row:is\(:checked, \[aria-selected="true"\]\)\s*\{[^}]*--color-brand-soft[^}]*--color-on-brand-soft/)
+    expect(controls).toMatch(/html\[data-touch-h5\][^{]*\.choice-select[^{]*\{[^}]*min-height:\s*44px/)
+    expect(controls).toMatch(/@media \(forced-colors: none\)\s*\{\s*\.workbench-check\s*\{\s*appearance:\s*none/)
+  })
+
   it('keeps activity heatmap colors on the app theme accent instead of the old blue ramp', () => {
     expect(css).not.toContain('#DCEEFF')
     expect(css).not.toContain('#B6D9FF')
@@ -243,6 +259,14 @@ describe('desktop theme tokens', () => {
     expect(css).toContain('--settings-zoom-thumb-bg: var(--color-surface-bright);')
     expect(css).toContain('--settings-zoom-thumb-border: var(--color-brand);')
     expect(css).toContain('box-shadow: var(--settings-zoom-thumb-shadow);')
+  })
+
+  it('keeps settings ranges native in forced colors and the preview still in reduced motion', () => {
+    const range = getCssBetween('.settings-zoom-kbd {', '/* ─── Agent Teams Workbench')
+    expect(range).toMatch(/@media \(forced-colors: none\)\s*\{\s*\.settings-zoom-range\s*\{\s*appearance:\s*none/)
+    expect(range).toMatch(/html\[data-touch-h5\] \.settings-zoom-range\s*\{[^}]*height:\s*44px/)
+    expect(range).toMatch(/@media \(prefers-reduced-motion: reduce\)\s*\{\s*\.settings-zoom-preview\s*\{\s*transition:\s*none/)
+    expect(range).not.toMatch(/::-webkit-slider-thumb,\s*\.settings-zoom-range::-moz-/)
   })
 
   it('maps markdown typography colors to theme tokens', () => {

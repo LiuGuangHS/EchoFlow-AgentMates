@@ -7,11 +7,11 @@ import {
   Globe,
   MousePointer2,
   RefreshCw,
-  Search,
   X,
 } from 'lucide-react'
 import { Button } from '@/components/ui/Button'
 import { IconButton } from '@/components/ui/IconButton'
+import { SearchField } from '@/components/ui/SearchField'
 import { Spinner } from '@/components/ui/Spinner'
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
 import { WorkspaceBrowserAddressBar } from '@/components/workbench/WorkspaceBrowserAddressBar'
@@ -607,17 +607,20 @@ export function WorkspaceBrowserTab({ sessionId, tab, active }: WorkspaceBrowser
       {findOpen ? (
         <div
           data-testid="workspace-browser-find"
-          className="flex h-9 shrink-0 items-center gap-2 border-b border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] pl-3 pr-2"
+          className="flex h-9 shrink-0 items-center gap-2 border-b border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] px-2"
         >
-          <Search size={14} strokeWidth={1.75} aria-hidden="true" className="shrink-0 text-[var(--color-text-tertiary)]" />
-          <input
+          <SearchField
             autoFocus
+            size="sm"
+            containerClassName="flex-1"
             value={findText}
-            aria-label={t('workspace.browser.findInPage')}
+            label={t('workspace.browser.findInPage')}
+            clearable={false}
+            clearLabel={t('common.clearSearch')}
             placeholder={t('workspace.browser.findPlaceholder')}
-            onChange={(event) => {
-              setFindText(event.target.value)
-              runFind(event.target.value, false)
+            onChange={value => {
+              setFindText(value)
+              runFind(value, false)
             }}
             onKeyDown={(event) => {
               if (event.key === 'Enter') {
@@ -630,7 +633,6 @@ export function WorkspaceBrowserTab({ sessionId, tab, active }: WorkspaceBrowser
                 runCommand(() => workspaceBrowserHost.stopFind(browserTabId))
               }
             }}
-            className="h-6 min-w-0 flex-1 bg-transparent text-[12px] text-[var(--color-text-primary)] outline-none placeholder:text-[var(--color-text-tertiary)]"
           />
           <span className="shrink-0 font-mono text-[11px] tabular-nums text-[var(--color-text-tertiary)]">
             {page?.find

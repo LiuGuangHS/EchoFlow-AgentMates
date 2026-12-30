@@ -12,10 +12,12 @@ import {
 } from 'lucide-react'
 import { ToolCallBlock, formatDuration, type ToolCallChrome } from './ToolCallBlock'
 import { extractTextContent as toolResultText } from './ToolResultBlock'
-import { ActivityGroup, ToolTimeline } from './ActivityGroup'
+import { ActivityGroup, ActivityToolRow, ToolActivityStatus, ToolSummaryButton, ToolTimeline } from './ActivityGroup'
 import { ThinkingBlock } from './ThinkingBlock'
 import {
+  activityDurationMs,
   activityStepToolCalls,
+  hasUnresolvedToolCalls,
   toActivitySteps,
   toolCallDurationMs,
   type ActivityStep,
@@ -165,10 +167,13 @@ export const ToolCallGroup = memo(function ToolCallGroup({
       <div className={regularSteps.length > 0 ? 'space-y-2' : ''}>
         <MemoryToolActivityGroup
           activity={memoryActivity}
+          sessionId={sessionId}
           toolCalls={memoryToolCalls}
           resultMap={resultMap}
           childToolCallsByParent={childToolCallsByParent}
           isStreaming={isStreaming}
+          isLive={isLive}
+          activityPresentation={activityPresentation}
         />
         {regularSteps.length > 0 ? (
           <ToolCallGroupContent
@@ -182,7 +187,8 @@ export const ToolCallGroup = memo(function ToolCallGroup({
             agentTaskStatuses={agentTaskStatuses}
             activeThinkingId={activeThinkingId}
             showOpenRun={showOpenRun}
-            isStreaming={isStreaming}
+            isStreaming={isStreaming && regularSteps.some(step => step.kind === 'tool' && !resultMap.has(step.toolCall.toolUseId))}
+            isLive={isLive}
             disclosureKey={disclosureKey}
             revealToolUseId={revealToolUseId}
             activityPresentation={activityPresentation}
@@ -325,6 +331,7 @@ function ToolCallGroupContent({
         agentTaskNotifications={agentTaskNotifications}
         agentTaskStatuses={agentTaskStatuses}
         showOpenRun={showOpenRun}
+        activityPresentation={activityPresentation}
       />
     )
   }
@@ -379,55 +386,56 @@ function useAwaitingToolUseIds(sessionId: string | null | undefined, forAgents: 
 
 function MemoryToolActivityGroup({
   activity,
+  sessionId,
   toolCalls,
   resultMap,
   childToolCallsByParent,
   isStreaming,
-}: {
+  isLive,
+  activityPresentation,
+}: Pick<Props, 'sessionId' | 'toolCalls' | 'resultMap' | 'childToolCallsByParent' | 'isStreaming' | 'isLive' | 'activityPresentation'> & {
   activity: MemoryToolActivity
-  toolCalls: ToolCall[]
-  resultMap: Map<string, ToolResult>
-  childToolCallsByParent: Map<string, ToolCall[]>
-  isStreaming?: boolean
 }) {
   const { expanded, toggleExpanded } = useExpandableCardState()
   const [detailsExpanded, setDetailsExpanded] = useState(false)
   const t = useTranslation()
-  const titleKey = activity.action === 'saved'
-    ? 'chat.memorySavedFromToolsTitle'
-    : 'chat.memoryReferencedTitle'
+  const awaitingToolUseIds = useAwaitingToolUseIds(sessionId, false)
+  const settled = !hasUnresolvedToolCalls(toolCalls, resultMap, childToolCallsByParent)
+  const showsProgress = !settled && Boolean(isLive || isStreaming)
+  const count = activity.files.length
+  const label = activity.action === 'referenced'
+    ? t('chat.memoryReferencedTitle', { count })
+    : toolCalls.every(call => resultMap.get(call.toolUseId)?.isError === false) && activity.files.every(file => file.action === 'saved')
+      ? t('chat.memorySavedFromToolsTitle', { count })
+      : `${t('settings.memory.files')} (${count})`
   const visibleFiles = activity.files.slice(0, 4)
   const openMemorySettings = memorySettingsLink()
   const FileRow = openMemorySettings ? 'button' : 'div'
   const hiddenCount = Math.max(0, activity.files.length - visibleFiles.length)
 
   return (
-    <div>
+    <div className="min-w-0">
       <div
         data-testid="memory-tool-activity-card"
-        className="overflow-hidden rounded-[var(--radius-lg)] border border-[var(--color-memory-border)] bg-[var(--color-memory-surface)]"
+        className={expanded ? 'rounded-[var(--radius-md)] border border-[var(--color-memory-border)] bg-[var(--color-memory-surface)]' : undefined}
       >
-        <button
-          type="button"
-          data-chat-disclosure="true"
-          aria-expanded={expanded}
+        <ToolSummaryButton
+          icons={<BookMarked size={14} strokeWidth={1.75} className="text-[var(--color-memory-accent)]" />}
+          label={label}
+          expanded={expanded}
           onClick={toggleExpanded}
-          className="flex min-h-10 w-full items-center gap-2 px-3 text-left transition-colors hover:bg-[var(--color-surface-hover)] focus:outline-none focus-visible:shadow-[var(--shadow-focus-ring)]"
+          touch={activityPresentation === 'sheet'}
+          durationMs={settled ? activityDurationMs(toActivitySteps(toolCalls), resultMap) : undefined}
         >
-          <BookMarked size={15} strokeWidth={1.75} className="shrink-0 text-[var(--color-memory-accent)]" aria-hidden="true" />
-          <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-[var(--color-text-primary)]">
-            {t(titleKey, { count: activity.files.length })}
-          </span>
-          {isStreaming ? (
-            <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-memory-accent)] animate-pulse-dot" />
-          ) : null}
-          <ChevronRight
-            size={14}
-            strokeWidth={1.75}
-            aria-hidden="true"
-            className={`shrink-0 text-[var(--color-text-tertiary)] transition-transform duration-150 ${expanded ? 'rotate-90' : ''}`}
+          <ToolActivityStatus
+            toolCalls={toolCalls}
+            resultMap={resultMap}
+            childToolCallsByParent={childToolCallsByParent}
+            awaitingToolUseIds={awaitingToolUseIds}
+            settled={settled}
+            showsProgress={showsProgress}
           />
-        </button>
+        </ToolSummaryButton>
 
         {expanded ? (
           <div className="border-t border-[var(--color-border)] px-3 py-2.5">
@@ -483,15 +491,15 @@ function MemoryToolActivityGroup({
             </Button>
 
             {detailsExpanded ? (
-              <ToolTimeline className="mt-2">
+              <ToolTimeline className="mt-2 min-w-0 bg-[var(--color-surface-container-lowest)]">
                 {toolCalls.map((toolCall) => (
-                  <ToolCallTree
+                  <ActivityToolRow
                     key={toolCall.id}
                     toolCall={toolCall}
                     resultMap={resultMap}
                     childToolCallsByParent={childToolCallsByParent}
-                    compact
-                    chrome="row"
+                    awaitingToolUseIds={awaitingToolUseIds}
+                    live={showsProgress}
                   />
                 ))}
               </ToolTimeline>
@@ -505,6 +513,7 @@ function MemoryToolActivityGroup({
 
 function AgentToolGroup({
   awaitingToolUseIds,
+  activityPresentation,
   sessionId,
   onOpenAgentRun,
   resolveAgentActivityTarget,
@@ -532,38 +541,37 @@ function AgentToolGroup({
       taskStatus: agentTaskNotification?.status ?? agentTaskStatuses?.[id],
     })
     counts[status === 'starting' ? 'running' : status]++
-    return { toolCall, status, isLaunchResult, agentTaskNotification }
+    const elapsedMs = agentTaskNotification?.usage?.durationMs ?? (isLaunchResult ? undefined : toolCallDurationMs(toolCall, result))
+    return { toolCall, status, isLaunchResult, agentTaskNotification, elapsedMs }
   })
   const states = AGENT_STATUS_PRIORITY.filter(status => counts[status] > 0)
   const groupStatus = states[0]!
   const label = states.length === 1
     ? getAgentStatusLabel(groupStatus, t)
     : states.map(status => t(`agentStatus.${status}Count`, { count: counts[status] })).join(' · ')
+  let durationMs: number | undefined
+  if (!counts.waiting && !counts.running) {
+    if (agents.length === 1) durationMs = agents[0]?.elapsedMs
+    else if (agents.every(agent => !agent.isLaunchResult && resultMap.has(agent.toolCall.toolUseId))) {
+      durationMs = activityDurationMs(toActivitySteps(toolCalls), resultMap)
+    }
+  }
 
   return (
-    <div className="overflow-hidden rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)]">
-      <button
-        type="button"
-        data-chat-disclosure="true"
-        aria-expanded={expanded}
+    <div className="min-w-0">
+      <ToolSummaryButton
+        icons={<Bot size={14} strokeWidth={1.75} />}
+        label={toolCalls.length === 1 ? t('toolGroup.agentOne') : t('toolGroup.agentMany', { count: toolCalls.length })}
+        expanded={expanded}
         onClick={toggleExpanded}
-        className="flex min-h-10 w-full items-center gap-2 px-3 text-left transition-colors hover:bg-[var(--color-surface-hover)] focus:outline-none focus-visible:shadow-[var(--shadow-focus-ring)]"
+        touch={activityPresentation === 'sheet'}
+        durationMs={durationMs}
       >
-        <Bot size={15} strokeWidth={1.75} aria-hidden="true" className="shrink-0 text-[var(--color-text-tertiary)]" />
-        <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-[var(--color-text-primary)]">
-          {toolCalls.length === 1 ? t('toolGroup.agentOne') : t('toolGroup.agentMany', { count: toolCalls.length })}
-        </span>
         <AgentStatusBadge status={groupStatus} label={label} />
-        <ChevronRight
-          size={14}
-          strokeWidth={1.75}
-          aria-hidden="true"
-          className={`shrink-0 text-[var(--color-text-tertiary)] transition-transform duration-150 ${expanded ? 'rotate-90' : ''}`}
-        />
-      </button>
+      </ToolSummaryButton>
 
       {expanded && (
-        <div className="divide-y divide-[var(--color-border)] border-t border-[var(--color-border)]">
+        <div className="mt-1 min-w-0 divide-y divide-[var(--color-border)] rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)]">
           {agents.map(agent => (
             <AgentCallCard
               key={agent.toolCall.id}
@@ -591,7 +599,7 @@ function AgentStatusBadge({
 }) {
   const icon = agentStatusIcon(status, 11)
   return (
-    <Badge tone={getAgentStatusTone(status)} icon={icon} data-agent-status={status} wrap className="max-w-[75%]">
+    <Badge tone={getAgentStatusTone(status)} icon={icon} data-agent-status={status} wrap className="max-w-full">
       <span className="min-w-0 [word-break:normal] [overflow-wrap:anywhere]">{label}</span>
     </Badge>
   )
@@ -607,6 +615,7 @@ function AgentCallCard({
   agentTaskNotification,
   status: agentStatus,
   isLaunchResult,
+  elapsedMs,
   showOpenRun = true,
 }: {
   sessionId?: string | null
@@ -618,6 +627,7 @@ function AgentCallCard({
   agentTaskNotification?: AgentTaskNotification
   status: AgentStatus
   isLaunchResult: boolean
+  elapsedMs?: number
   showOpenRun?: boolean
 }) {
   const [expanded, setExpanded] = useState(false)
@@ -673,7 +683,6 @@ function AgentCallCard({
     : 'Agent'
   const usage = agentTaskNotification?.usage
   const toolUseCount = usage?.toolUses ?? (childToolCalls.length || undefined)
-  const elapsedMs = usage?.durationMs ?? (result && !isLaunchResult ? toolCallDurationMs(toolCall, result) : undefined)
   const stats = [
     typeof toolUseCount === 'number' ? t('agentStatus.toolUses', { count: toolUseCount }) : '',
     typeof elapsedMs === 'number' ? formatDuration(elapsedMs) : '',
@@ -1065,8 +1074,9 @@ function getAgentStatus({
   if (taskStatus === 'failed') return 'failed'
   if (taskStatus === 'stopped') return 'stopped'
   if (taskStatus === 'completed') return 'done'
+  if (result?.isError) return 'failed'
   if (taskStatus !== 'running') {
-    if (result && !isLaunchResult) return result.isError ? 'failed' : 'done'
+    if (result && !isLaunchResult) return 'done'
     if (!result && stopped) return 'stopped'
   }
   if (awaiting) return 'waiting'

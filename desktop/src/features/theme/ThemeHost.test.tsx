@@ -3,6 +3,7 @@ import { StrictMode } from 'react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { App } from '@/App'
 import { api, getBaseUrl, setBaseUrl } from '@/api/client'
+import { themeContrast, themeGround, themePalettes, themeRgb } from '@/api/themes'
 import { useThemeStore } from '@/stores/themeStore'
 import { ThemeHost } from './ThemeHost'
 
@@ -23,6 +24,38 @@ afterEach(() => {
   setBaseUrl(previous)
   vi.restoreAllMocks()
 })
+
+it.each(['white', 'paper', 'warm-classic', 'celadon', 'dark', 'ink-blue'] as const)(
+  'keeps selected controls in the custom accent on %s and restores the original tokens',
+  async base => {
+    ready.mockResolvedValue(undefined)
+    vi.spyOn(api, 'get').mockResolvedValue({ schemaVersion: 1, revision: 1, activeId: null, themes: [] })
+    const read = useThemeStore.getState
+    const style = document.documentElement.style
+    const token = (key: string) => style.getPropertyValue(key)
+    const keys = ['--cc-ac-soft', '--cc-ac-soft-hover', '--cc-ac-ink', '--cc-ac-border']
+    const before = keys.map(token)
+    const view = render(<ThemeHost />)
+    await waitFor(() => expect(read().snapshot?.revision).toBe(1))
+    act(() => read().start(base, 'Ocean'))
+    expect(keys.map(token)).toEqual(before)
+    const accent = themeGround(base) === 'dark' ? '#68cbd0' : '#04656a'
+    act(() => read().patch({ tokens: { '--cc-ac': accent } }))
+    expect(read().error).toBeNull()
+    expect(read().draft?.tokens).toEqual({ '--cc-ac': accent })
+    const [selected, hover, ink, border] = keys.map(token)
+    expect(selected).not.toBe(themePalettes[base]['--cc-bg'])
+    expect(new Set([selected, hover, border]).size).toBe(3)
+    for (const fill of [selected!, hover!]) {
+      const [red, green] = themeRgb(fill)
+      expect(green).toBeGreaterThan(red!)
+      expect(themeContrast(ink!, fill)).toBeGreaterThanOrEqual(4.5)
+    }
+    act(() => read().cancel())
+    expect(keys.map(token)).toEqual(before)
+    view.unmount()
+  },
+)
 
 it('initializes a standalone trace only once and retires its generation immediately on a shell change', async () => {
   initialize.mockResolvedValue(getBaseUrl())

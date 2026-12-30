@@ -87,8 +87,8 @@ vi.mock('../api/doctor', () => ({
   doctorApi: doctorApiMock,
 }))
 
-vi.mock('../stores/providerStore', () => ({
-  useProviderStore: () => ({
+vi.mock('../stores/providerStore', () => {
+  const state = {
     providers: [],
     activeId: null,
     hasLoadedProviders: true,
@@ -102,8 +102,14 @@ vi.mock('../stores/providerStore', () => ({
     createProvider: vi.fn(),
     updateProvider: vi.fn(),
     testConfig: vi.fn(),
-  }),
-}))
+  }
+  return {
+    useProviderStore: Object.assign(
+      (selector?: (current: typeof state) => unknown) => selector ? selector(state) : state,
+      { getState: () => state, subscribe: () => () => {} },
+    ),
+  }
+})
 
 vi.mock('../api/providers', () => ({
   providersApi: {
@@ -327,7 +333,9 @@ describe('Settings > Diagnostics tab', () => {
 
     render(<Settings />)
     fireEvent.click(screen.getByText('Diagnostics'))
-    fireEvent.click(await screen.findByRole('button', { name: 'Rebuild local index' }))
+    const rebuild = await screen.findByRole('button', { name: 'Rebuild local index' })
+    expect(rebuild.parentElement).toHaveClass('flex-wrap')
+    fireEvent.click(rebuild)
 
     const dialog = await screen.findByRole('dialog', { name: 'Rebuild local index' })
     expect(within(dialog).getByText(/transcripts and settings are untouched/i)).toBeInTheDocument()
@@ -778,7 +786,11 @@ describe('Settings > Diagnostics tab', () => {
     render(<Settings />)
 
     fireEvent.click(screen.getByText('Diagnostics'))
-    fireEvent.click(await screen.findByRole('button', { name: /Run Doctor/i }))
+    const run = await screen.findByRole('button', { name: /Run Doctor/i })
+    expect(run.parentElement).toHaveClass('min-w-0', 'flex-wrap')
+    expect(run.parentElement?.parentElement).toHaveClass('flex-wrap')
+    expect(screen.getByText(/Reset removes only:/)).toHaveClass('[overflow-wrap:anywhere]')
+    fireEvent.click(run)
 
     await waitFor(() => {
       expect(doctorApiMock.report).toHaveBeenCalledWith('/workspace/project')

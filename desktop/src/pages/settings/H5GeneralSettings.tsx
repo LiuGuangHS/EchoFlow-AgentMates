@@ -1,7 +1,8 @@
-import { useState } from 'react'
+import { useId, useState } from 'react'
 import { useTranslation, type Locale } from '@/i18n'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { useTheme } from '@/features/theme/useTheme'
+import { paletteOptions } from '@/theme/paletteOptions'
 import { WorkbenchSettings } from './WorkbenchSettings'
 import { ThemeSettings } from './ThemeSettings'
 import { settingsApi } from '@/api/settings'
@@ -10,6 +11,24 @@ import { SettingsGroup, SettingsRow, SettingsSection, SettingsSwitchRow } from '
 import { SelectField, type SelectFieldProps } from '@/components/ui/SelectField'
 import type { ChatSendBehavior, ThemeMode, UserSettings, EffortLevel } from '@/types/settings'
 import { SettingsHelpTopic } from './SettingsHelpTopic'
+
+function PreferenceSelect<Value extends string>({
+  label, inline = false, ...field
+}: Omit<SelectFieldProps<Value>, 'labelHidden' | 'size' | 'id'> & { inline?: boolean }) {
+  const fieldId = useId()
+  return (
+    <SettingsRow title={label} htmlFor={fieldId} layout={inline ? 'inline' : 'responsive'}>
+      <SelectField<Value>
+        {...field}
+        id={fieldId}
+        label={label}
+        labelHidden
+        size="md"
+        containerClassName={inline ? 'w-[min(42vw,11rem)]' : 'w-full sm:w-[220px]'}
+      />
+    </SettingsRow>
+  )
+}
 
 export function H5GeneralSettings() {
   const t = useTranslation()
@@ -36,11 +55,7 @@ export function H5GeneralSettings() {
   const languages: { value: Locale, label: string }[] = [
     { value: 'en', label: 'English' }, { value: 'zh', label: '简体中文' }, { value: 'zh-TW', label: '繁體中文' }, { value: 'jp', label: '日本語' }, { value: 'kr', label: '한국어' },
   ]
-  const themes: { value: ThemeMode, label: string }[] = [
-    { value: 'white', label: t('settings.general.appearance.white') }, { value: 'paper', label: t('settings.general.appearance.paper') },
-    { value: 'warm-classic', label: t('settings.general.appearance.warmClassic') }, { value: 'celadon', label: t('settings.general.appearance.celadon') },
-    { value: 'dark', label: t('settings.general.appearance.dark') }, { value: 'ink-blue', label: t('settings.general.appearance.inkBlue') },
-  ]
+  const themes = paletteOptions(t)
   const effortLabels = {
     low: t('settings.general.effort.low'), medium: t('settings.general.effort.medium'), high: t('settings.general.effort.high'),
     xhigh: t('settings.general.effort.xhigh'), max: t('settings.general.effort.max'),
@@ -55,36 +70,62 @@ export function H5GeneralSettings() {
   const styles = [{ value: 'default', label: t('settings.general.outputStyleBuiltin.default.label') },
     { value: 'Explanatory', label: t('settings.general.outputStyleBuiltin.explanatory.label') }, { value: 'Learning', label: t('settings.general.outputStyleBuiltin.learning.label') }]
   if (settings.outputStyle && !styles.some((item) => item.value === settings.outputStyle)) styles.push({ value: settings.outputStyle, label: settings.outputStyle })
-  // Native selects on purpose: this pane renders on a phone, where the OS
-  // picker is the usable one. Each sits in a settings row, named by its title.
-  const select = <T extends string>(label: string, field: Omit<SelectFieldProps<T>, 'label' | 'labelHidden' | 'size'>) => (
-    <SettingsRow title={label}>
-      <SelectField<T> {...field} label={label} labelHidden size="md" containerClassName="w-full sm:w-[220px]" />
-    </SettingsRow>
-  )
   return <div className="w-full min-w-0">
     {failed && <p role="alert" className="mb-4 text-[13px] text-[var(--color-error)]">{t('publicAccess.genericError')}</p>}
-    <SettingsSection className="mt-0" title={t('settings.general.appearanceTitle')} description={t('h5Settings.browserOnly')}>
+    <SettingsSection title={t('settings.general.appearanceTitle')} description={t('h5Settings.browserOnly')}>
       <SettingsGroup>
-        {select<ThemeMode | ''>(t('settings.general.appearanceTitle'), {
-          value: custom ? '' : theme,
-          disabled: themePending,
-          options: custom ? [{
+        <PreferenceSelect<ThemeMode | ''>
+          label={t('settings.general.appearanceTitle')}
+          inline={!custom}
+          value={custom ? '' : theme}
+          disabled={themePending}
+          options={custom ? [{
             value: '', label: [t('settings.themes.title'), customName].filter(Boolean).join(' · '), disabled: true,
-          }, ...themes] : themes,
-          onChange: (value) => { if (value) void setTheme(value, false) },
-        })}
+          }, ...themes] : themes}
+          onChange={value => { if (value) void setTheme(value, false) }}
+        />
         <WorkbenchSettings mobile />
-        {select<Locale>(t('settings.general.languageTitle'), { value: settings.locale, options: languages, onChange: settings.setLocale })}
+        <PreferenceSelect<Locale>
+          label={t('settings.general.languageTitle')}
+          inline
+          value={settings.locale}
+          options={languages}
+          onChange={settings.setLocale}
+        />
       </SettingsGroup>
     </SettingsSection>
     <ThemeSettings embedded />
     <SettingsSection title={t('h5Settings.agentPreferences')} description={t('h5Settings.agentPreferencesHint')}>
       <SettingsGroup>
-        {select(t('settings.general.responseLangTitle'), { disabled: busy, value: settings.responseLanguage, options: responseLanguages, onChange: (language) => void save({ language }) })}
-        {select(t('settings.general.outputStyleTitle'), { disabled: busy, value: settings.outputStyle || 'default', options: styles, onChange: (outputStyle) => void save({ outputStyle }) })}
-        {select<EffortLevel>(t('h5Settings.effort'), { disabled: busy || !effortOptions.length, value: selectedEffort, options: effortOptions.map((value) => ({ value, label: effortLabels[value] })), onChange: (value) => void effort(value) })}
-        {select<ChatSendBehavior>(t('h5Settings.sendBehavior'), { disabled: busy, value: settings.chatSendBehavior, options: [{ value: 'enter', label: t('h5Settings.enter') }, { value: 'modifierEnter', label: t('h5Settings.modifierEnter') }], onChange: (chatSendBehavior) => void save({ chatSendBehavior }) })}
+        <PreferenceSelect
+          label={t('settings.general.responseLangTitle')}
+          disabled={busy}
+          value={settings.responseLanguage}
+          options={responseLanguages}
+          onChange={language => void save({ language })}
+        />
+        <PreferenceSelect
+          label={t('settings.general.outputStyleTitle')}
+          disabled={busy}
+          value={settings.outputStyle || 'default'}
+          options={styles}
+          onChange={outputStyle => void save({ outputStyle })}
+        />
+        <PreferenceSelect<EffortLevel>
+          label={t('h5Settings.effort')}
+          inline
+          disabled={busy || !effortOptions.length}
+          value={selectedEffort}
+          options={effortOptions.map(value => ({ value, label: effortLabels[value] }))}
+          onChange={value => void effort(value)}
+        />
+        <PreferenceSelect<ChatSendBehavior>
+          label={t('h5Settings.sendBehavior')}
+          disabled={busy}
+          value={settings.chatSendBehavior}
+          options={[{ value: 'enter', label: t('h5Settings.enter') }, { value: 'modifierEnter', label: t('h5Settings.modifierEnter') }]}
+          onChange={chatSendBehavior => void save({ chatSendBehavior })}
+        />
         <SettingsSwitchRow disabled={busy} checked={settings.thinkingEnabled} title={t('settings.general.thinkingEnabled')} description={t('settings.general.thinkingDescription')} help={<SettingsHelpTopic topic="thinking" />} onChange={(alwaysThinkingEnabled) => void save({ alwaysThinkingEnabled })} />
         <SettingsSwitchRow disabled={busy} checked={settings.workflowKeywordTriggerEnabled} title={t('settings.general.workflowKeywordEnabled')} description={t('settings.general.workflowKeywordDescription')} help={<SettingsHelpTopic topic="ultracode" />} onChange={(workflowKeywordTriggerEnabled) => void save({ workflowKeywordTriggerEnabled })} />
       </SettingsGroup>

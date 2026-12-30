@@ -18,6 +18,64 @@ function open() {
 }
 
 describe('Dropdown', () => {
+  it('portals outside the scrolling form but stays inside the accessible modal surface', () => {
+    render(
+      <Modal open title="Settings" onClose={() => {}}>
+        <form aria-label="Project" className="overflow-hidden">
+          <Dropdown label="Model" items={ITEMS} value="sonnet" onChange={() => {}} trigger={<Button>Model</Button>} />
+        </form>
+      </Modal>,
+    )
+    open()
+    const list = screen.getByRole('listbox', { name: 'Model' })
+    expect(screen.getByRole('form')).not.toContainElement(list)
+    expect(screen.getByRole('dialog')).toContainElement(list)
+    expect(list).toHaveFocus()
+  })
+
+  it('escapes clipping by default and sizes a full-width menu to its trigger, not the viewport', () => {
+    const { container } = render(
+      <div className="overflow-hidden">
+        <Dropdown label="Model" items={ITEMS} value="sonnet" width="100%" onChange={() => {}} trigger={<Button>Model</Button>} />
+      </div>,
+    )
+    const trigger = screen.getByRole('button')
+    vi.spyOn(trigger, 'getBoundingClientRect').mockReturnValue(new DOMRect(100, 30, 218, 32))
+    open()
+    const menu = screen.getByRole('listbox', { name: 'Model' })
+    expect(container).not.toContainElement(menu)
+    expect(menu).toHaveStyle({ width: '218px', position: 'fixed', left: '100px' })
+    expect(menu).toHaveFocus()
+  })
+
+  it('does not let rows scrolling under a still pointer change the keyboard target', () => {
+    const change = vi.fn()
+    render(<Dropdown items={ITEMS} value="sonnet" onChange={change} trigger={<Button>Model</Button>} />)
+    open()
+    const list = screen.getByRole('listbox')
+    fireEvent.keyDown(list, { key: 'ArrowDown' })
+    fireEvent.mouseEnter(screen.getByRole('option', { name: 'Sonnet' }))
+    fireEvent.keyDown(list, { key: 'Enter' })
+    expect(change).toHaveBeenCalledExactlyOnceWith('opus')
+  })
+
+  it('supports type-ahead on the open list without committing or moving to a disabled match', () => {
+    const change = vi.fn()
+    const items = [...ITEMS, { value: 'other', label: 'Other' }]
+    render(<Dropdown items={items} value="sonnet" onChange={change} trigger={<Button>Model</Button>} />)
+    open()
+    const list = screen.getByRole('listbox')
+    fireEvent.keyDown(list, { key: 'h' })
+    expect(list).toHaveAttribute('aria-activedescendant', screen.getByRole('option', { name: 'Sonnet' }).id)
+    fireEvent.keyDown(list, { key: 'O' })
+    expect(list).toHaveAttribute('aria-activedescendant', screen.getByRole('option', { name: 'Opus' }).id)
+    fireEvent.keyDown(list, { key: 't' })
+    expect(list).toHaveAttribute('aria-activedescendant', screen.getByRole('option', { name: 'Other' }).id)
+    expect(change).not.toHaveBeenCalled()
+    fireEvent.keyDown(list, { key: 'Enter' })
+    expect(change).toHaveBeenCalledExactlyOnceWith('other')
+  })
+
   describe('live options', () => {
     const next = { value: 'next', label: 'Next' }
     const items = [ITEMS[0]!, ITEMS[1]!, next]

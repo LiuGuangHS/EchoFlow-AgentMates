@@ -40,8 +40,8 @@ export type SettingsPageHeaderProps = {
  */
 export function SettingsPageHeader({ title, description, action, titleId, className }: SettingsPageHeaderProps) {
   return (
-    <header className={cx('flex flex-wrap items-end gap-x-4 gap-y-3', className)}>
-      <div className="min-w-0 flex-1">
+    <header className={cx('flex flex-wrap items-end gap-x-4 gap-y-2', className)}>
+      <div className="min-w-0 flex-1 basis-48 [overflow-wrap:anywhere]">
         <h2 id={titleId} className="text-[22px] font-semibold leading-tight tracking-[-0.015em] text-[var(--color-text-primary)]">
           {title}
         </h2>
@@ -49,7 +49,7 @@ export function SettingsPageHeader({ title, description, action, titleId, classN
           <p className="mt-1.5 max-w-[72ch] text-[13px] leading-5 text-[var(--color-text-tertiary)]">{description}</p>
         ) : null}
       </div>
-      {action ? <div className="flex shrink-0 flex-wrap items-center gap-2">{action}</div> : null}
+      {action ? <div className="flex max-w-full flex-wrap items-center gap-2">{action}</div> : null}
     </header>
   )
 }
@@ -66,12 +66,11 @@ export type SettingsSectionProps = {
 
 /**
  * One labelled block of a pane: a 13px semibold secondary label sitting on top
- * of (normally) one `SettingsGroup`. Sections are spaced 28px apart and from
- * the page header.
+ * of (normally) one `SettingsGroup`.
  */
 export function SettingsSection({ title, description, action, className, children }: SettingsSectionProps) {
   return (
-    <section data-setting-section={typeof title === 'string' ? title : undefined} className={cx('mt-7 min-w-0 scroll-mt-4', className)}>
+    <section data-setting-section={typeof title === 'string' ? title : undefined} className={cx('mt-5 min-w-0 scroll-mt-4', className)}>
       <div className="mb-2 flex flex-wrap items-end justify-between gap-x-3 gap-y-2 px-0.5">
         <div className="min-w-0 flex-1 basis-48">
           <h3 className="text-[13px] font-semibold leading-5 text-[var(--color-text-secondary)]">{title}</h3>
@@ -79,7 +78,7 @@ export function SettingsSection({ title, description, action, className, childre
             <p className="mt-0.5 text-xs leading-[1.5] text-[var(--color-text-tertiary)]">{description}</p>
           ) : null}
         </div>
-        {action ? <div className="flex shrink-0 items-center gap-2">{action}</div> : null}
+        {action ? <div className="flex max-w-full flex-wrap items-center gap-2">{action}</div> : null}
       </div>
       {children}
     </section>
@@ -143,18 +142,18 @@ export type SettingsRowProps = {
 const ROW_LAYOUT = {
   inline: 'flex-row items-center',
   stack: 'flex-col items-stretch',
-  responsive: 'flex-col items-stretch sm:flex-row sm:items-center',
+  responsive: 'flex-col items-stretch @lg/setting:flex-row @lg/setting:items-center',
 } as const
 
 const CONTROL_LAYOUT = {
   inline: 'shrink-0',
   stack: 'w-full',
-  responsive: 'w-full max-w-full sm:w-auto sm:shrink-0',
+  responsive: 'w-full @lg/setting:w-auto @lg/setting:max-w-[60%] @lg/setting:shrink-0',
 } as const
 
 /**
  * One setting: 13px medium title and 12px tertiary description on the left,
- * the control on the right, at least 52px tall.
+ * the control on the right.
  */
 export function SettingsRow({
   title,
@@ -181,9 +180,9 @@ export function SettingsRow({
   )
   return (
     <div data-testid={testId} data-setting-title={typeof title === 'string' ? title : undefined}
-      className={cx('min-h-[52px] px-4 py-3', className)}>
-      <div className={cx('flex gap-x-6 gap-y-2.5', ROW_LAYOUT[layout])}>
-        <div className="min-w-0 flex-1">
+      className={cx('min-h-11 min-w-0 px-4 py-2.5', layout === 'responsive' && '@container/setting', className)}>
+      <div className={cx('flex gap-x-4 gap-y-2', ROW_LAYOUT[layout])}>
+        <div className="min-w-0 flex-1 [overflow-wrap:anywhere]">
           {help ? (
             <div className="flex min-w-0 items-center gap-1">
               {titleNode}
@@ -201,7 +200,7 @@ export function SettingsRow({
           <div data-setting-controls="" className={cx('flex min-w-0 flex-wrap items-center gap-2', CONTROL_LAYOUT[layout])}>{children}</div>
         ) : null}
       </div>
-      {footer ? <div className="mt-3">{footer}</div> : null}
+      {footer ? <div className="mt-2 min-w-0">{footer}</div> : null}
     </div>
   )
 }

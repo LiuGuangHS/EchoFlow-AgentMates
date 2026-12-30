@@ -4,10 +4,14 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 const uninstallHiddenSessionRelease = vi.hoisted(() => vi.fn())
 const installHiddenSessionRelease = vi.hoisted(() => vi.fn(() => uninstallHiddenSessionRelease))
-const shell = vi.hoisted(() => ({ layout: 'desktop' as 'desktop' | 'phone' | 'tablet' }))
+const shell = vi.hoisted(() => ({ layout: 'desktop' as 'desktop' | 'phone' | 'tablet', dialog: false }))
 
 const runtime = vi.hoisted(() => ({ publicAccess: false }))
-vi.mock('./components/layout/AppShell', () => ({ AppShell: () => <div data-testid="app-shell" /> }))
+vi.mock('./components/layout/AppShell', () => ({ AppShell: () => (
+  <div data-testid="app-shell">
+    {shell.dialog && <Modal open title="Dialog" onClose={() => {}}><input aria-label="Draft" /></Modal>}
+  </div>
+) }))
 vi.mock('@/pages/TraceSession', () => ({
   TraceSession: ({ sessionId, standalone }: { sessionId: string; standalone?: boolean }) => (
     <div data-testid="trace-session" data-session-id={sessionId} data-standalone={String(standalone)} />
@@ -27,6 +31,8 @@ vi.mock('./stores/hiddenSessionRelease', () => ({ installHiddenSessionRelease })
 import { t } from './i18n'
 import type { RemoteHostRequest } from './lib/desktopHost/remoteHosts'
 import { App } from './App'
+import { Modal } from './components/ui/Modal'
+import { useSettingsStore } from './stores/settingsStore'
 import { useChatStore } from './stores/chatStore'
 import { usePowerSettingsStore } from './stores/powerSettingsStore'
 import { browserHost } from './lib/desktopHost/browserHost'
@@ -35,12 +41,30 @@ describe('App', () => {
   afterEach(() => {
     cleanup()
     shell.layout = 'desktop'
+    shell.dialog = false
     runtime.publicAccess = false
     window.history.replaceState(null, '', '/')
     installHiddenSessionRelease.mockClear()
     uninstallHiddenSessionRelease.mockClear()
     Reflect.deleteProperty(window, 'desktopHost')
     vi.restoreAllMocks()
+  })
+
+  it('updates the dialog close control in place when the workbench language changes', () => {
+    const { locale } = useSettingsStore.getState()
+    try {
+      shell.dialog = true
+      useSettingsStore.setState({ locale: 'zh' })
+      render(<App />)
+      const close = screen.getByRole('button', { name: t('common.close') })
+      const draft = screen.getByRole('textbox', { name: 'Draft' })
+      fireEvent.change(draft, { target: { value: 'Keep me' } })
+      act(() => { useSettingsStore.setState({ locale: 'en' }) })
+      expect(screen.getByRole('button', { name: t('common.close') })).toBe(close)
+      expect(screen.getByRole('textbox')).toHaveValue('Keep me')
+    } finally {
+      act(() => { useSettingsStore.setState({ locale }) })
+    }
   })
 
   it('mounts the requested standalone trace instead of the normal shell', () => {

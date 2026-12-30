@@ -27,6 +27,7 @@ import { StatusDot } from '@/components/ui/Badge'
 import { IconButton } from '@/components/ui/IconButton'
 import { TAB_CHIP_ACTIVE, TAB_CHIP_IDLE, tabChipClass, tabChipLabelClass } from '@/components/ui/tabChip'
 import { isTouchH5Document } from '@/lib/touchH5'
+import { useAnchoredPosition } from '@/hooks/useAnchoredPosition'
 import { useDismissable } from '@/hooks/useDismissable'
 import { useTranslation } from '../../i18n'
 import { getDesktopHost } from '../../lib/desktopHost'
@@ -43,6 +44,7 @@ import { AppWindow, Bot, CalendarClock, ChevronLeft, ChevronRight, Folder, Link,
 import { WorkspaceLayoutControls } from './WorkspaceLayoutControls'
 import { useWorkspaceHeaderHost } from './WorkspaceHeaderContext'
 import { ActionDialog } from '@/components/ui/ActionDialog'
+import { ModalCloseLabelContext } from '@/components/ui/Modal'
 import { getMainSessionActivityModel, hasVisibleSessionActivity } from '../activity/sessionActivityModel'
 import { EMPTY_DELEGATED_SESSION_ROWS, useSessionDelegationStore } from '../../stores/sessionDelegationStore'
 import { SessionActivityButton } from '../activity/SessionActivityButton'
@@ -115,6 +117,12 @@ type PendingCloseRequest = {
   tabs: Tab[]
   runningSessionIds: string[]
   stopTargets: ReturnType<typeof captureTabStopTargets>
+}
+
+type TabMenu = {
+  sessionId: string
+  x: number
+  y: number
 }
 
 export function TabBar() {
@@ -268,7 +276,9 @@ export function TabBar() {
   const attentionListRef = useRef<readonly string[]>([])
   const attentionHintId = useId()
   const [tabHitWidth, setTabHitWidth] = useState(0)
-  const [contextMenu, setContextMenu] = useState<{ sessionId: string; x: number; y: number } | null>(null)
+  const [contextMenu, setContextMenu] = useState<TabMenu | null>(null)
+  const contextIndex = contextMenu ? tabs.findIndex(tab => tab.sessionId === contextMenu.sessionId) : -1
+  const liveMenuRef = useRef<TabMenu | null>(null)
   const [pendingCloseRequest, setPendingCloseRequest] = useState<PendingCloseRequest | null>(null)
   const [dragOverIndex, setDragOverIndex] = useState<number | null>(null)
   const [draggingSessionId, setDraggingSessionId] = useState<string | null>(null)
@@ -416,10 +426,48 @@ export function TabBar() {
     return () => window.cancelAnimationFrame(frame)
   }, [activeTabId, tabs.length, updateScrollState])
 
-  const closeContextMenu = useCallback(() => setContextMenu(null), [])
+  const closeContextMenu = useCallback(() => {
+    liveMenuRef.current = null
+    setContextMenu(null)
+  }, [])
+
+  useLayoutEffect(() => {
+    if (!contextMenu) return
+    liveMenuRef.current = contextMenu
+    const checkTarget = (currentTabs: Tab[]) => {
+      if (!currentTabs.some(tab => tab.sessionId === contextMenu.sessionId)) closeContextMenu()
+    }
+    checkTarget(useTabStore.getState().tabs)
+    return useTabStore.subscribe((state, previous) => {
+      if (state.tabs !== previous.tabs) checkTarget(state.tabs)
+    })
+  }, [closeContextMenu, contextMenu])
+
+  useLayoutEffect(() => {
+    if (contextIndex >= 0) return
+    const previous = priorFocusRef.current
+    if (!previous || (previous.isConnected && previous !== document.body && !previous.matches(':disabled'))) return
+    const strip = scrollRef.current
+    priorFocusRef.current = strip?.querySelector<HTMLButtonElement>('button[aria-pressed="true"]')
+      ?? strip?.querySelector<HTMLButtonElement>('button[aria-pressed]')
+      ?? strip
+  }, [contextIndex])
+
+  const menuPosition = useAnchoredPosition({
+    open: contextIndex >= 0,
+    floatingRef: contextMenuRef,
+    anchorRect: {
+      top: contextMenu?.y ?? 0,
+      bottom: contextMenu?.y ?? 0,
+      left: contextMenu?.x ?? 0,
+      right: contextMenu?.x ?? 0,
+    },
+    offset: 0,
+    clampHeight: true,
+  })
 
   const handleMenuKeyDown = useMenuKeyboard({
-    open: contextMenu !== null,
+    open: contextIndex >= 0 && menuPosition.ready,
     menuRef: contextMenuRef,
     triggerRef: priorFocusRef,
     onClose: closeContextMenu,
@@ -429,9 +477,11 @@ export function TabBar() {
   // from "outside" keeps the previous behavior while dropping the hand-rolled
   // document listener.
   useDismissable({
-    open: contextMenu !== null,
+    open: contextIndex >= 0,
     refs: [contextMenuRef],
     onDismiss: closeContextMenu,
+    stopEscapePropagation: true,
+    closeOnViewportChange: true,
   })
 
   const scroll = (direction: 'left' | 'right') => {
@@ -457,7 +507,7 @@ export function TabBar() {
   }, [])
 
   const handleClose = (sessionId: string) => {
-    const tab = tabs.find((t) => t.sessionId === sessionId)
+    const tab = useTabStore.getState().tabs.find(tab => tab.sessionId === sessionId)
     if (!tab) return
     requestCloseTabs([tab])
   }
@@ -470,29 +520,20 @@ export function TabBar() {
     setContextMenu({ sessionId, x: e.clientX, y: e.clientY })
   }
 
-  const handleCloseOthers = (sessionId: string) => {
-    setContextMenu(null)
-    const otherTabs = tabs.filter((t) => t.sessionId !== sessionId)
-    requestCloseTabs(otherTabs)
-  }
-
-  const handleCloseLeft = (sessionId: string) => {
-    setContextMenu(null)
-    const idx = tabs.findIndex((t) => t.sessionId === sessionId)
-    const leftTabs = tabs.slice(0, idx)
-    requestCloseTabs(leftTabs)
-  }
-
-  const handleCloseRight = (sessionId: string) => {
-    setContextMenu(null)
-    const idx = tabs.findIndex((t) => t.sessionId === sessionId)
-    const rightTabs = tabs.slice(idx + 1)
-    requestCloseTabs(rightTabs)
-  }
-
-  const handleCloseAll = () => {
-    setContextMenu(null)
-    requestCloseTabs(tabs)
+  const handleMenuAction = (action: 'close' | 'others' | 'left' | 'right' | 'all' | 'reopen') => {
+    if (!contextMenu || contextMenu !== liveMenuRef.current) return
+    const currentTabs = useTabStore.getState().tabs
+    const index = currentTabs.findIndex(tab => tab.sessionId === contextMenu.sessionId)
+    closeContextMenu()
+    if (index < 0) return
+    switch (action) {
+      case 'close': return requestCloseTabs([currentTabs[index]!])
+      case 'others': return requestCloseTabs(currentTabs.filter(tab => tab.sessionId !== contextMenu.sessionId))
+      case 'left': return requestCloseTabs(currentTabs.slice(0, index))
+      case 'right': return requestCloseTabs(currentTabs.slice(index + 1))
+      case 'all': return requestCloseTabs(currentTabs)
+      case 'reopen': void reopenClosedSessionTab()
+    }
   }
 
   const getTargetIndexFromClientX = useCallback((clientX: number) => {
@@ -680,6 +721,7 @@ export function TabBar() {
       <div
         ref={scrollRef}
         data-testid="tab-bar-scroll-region"
+        tabIndex={-1}
         onMouseDownCapture={event => {
           if (event.button !== 1) return
           event.preventDefault()
@@ -856,71 +898,70 @@ export function TabBar() {
       {!right && <WindowControls />}
       </div>
 
-      {contextMenu && (
+      {contextMenu && contextIndex >= 0 && (
         <div
           ref={contextMenuRef}
           role="menu"
           aria-label={t('workspace.tabMenu')}
           onKeyDown={handleMenuKeyDown}
-          className="fixed z-[var(--z-dropdown)] min-w-[180px] overflow-hidden rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] p-1 shadow-[var(--shadow-dropdown)]"
-          style={{ left: contextMenu.x, top: contextMenu.y }}
+          className="z-[var(--z-dropdown)] min-w-[min(180px,calc(100vw-16px))] max-w-[calc(100vw-16px)] overflow-y-auto overscroll-contain rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-surface-container-lowest)] p-1 shadow-[var(--shadow-dropdown)]"
+          style={menuPosition.style}
         >
-          <WorkspaceMenuItem
-            label={t('tabs.close')}
-            onSelect={() => { handleClose(contextMenu.sessionId); closeContextMenu() }}
-          />
-          <WorkspaceMenuItem label={t('tabs.closeOthers')} onSelect={() => handleCloseOthers(contextMenu.sessionId)} />
-          <WorkspaceMenuItem label={t('tabs.closeLeft')} onSelect={() => handleCloseLeft(contextMenu.sessionId)} />
-          <WorkspaceMenuItem label={t('tabs.closeRight')} onSelect={() => handleCloseRight(contextMenu.sessionId)} />
+          <WorkspaceMenuItem label={t('tabs.close')} onSelect={() => handleMenuAction('close')} />
+          <WorkspaceMenuItem label={t('tabs.closeOthers')} disabled={tabs.length === 1} onSelect={() => handleMenuAction('others')} />
+          <WorkspaceMenuItem label={t('tabs.closeLeft')} disabled={contextIndex === 0} onSelect={() => handleMenuAction('left')} />
+          <WorkspaceMenuItem label={t('tabs.closeRight')} disabled={contextIndex === tabs.length - 1} onSelect={() => handleMenuAction('right')} />
           <div role="separator" className="mx-1 my-1 border-t border-[var(--color-border)]" />
-          <WorkspaceMenuItem label={t('tabs.closeAll')} onSelect={handleCloseAll} />
+          <WorkspaceMenuItem label={t('tabs.closeAll')} onSelect={() => handleMenuAction('all')} />
           <div role="separator" className="mx-1 my-1 border-t border-[var(--color-border)]" />
           <WorkspaceMenuItem
             label={t('tabs.reopenClosed')}
             disabled={!canReopenClosedTab}
-            onSelect={() => { closeContextMenu(); void reopenClosedSessionTab() }}
+            onSelect={() => handleMenuAction('reopen')}
           />
         </div>
       )}
 
-      <ActionDialog
-        open={pendingCloseRequest !== null}
-        onClose={() => setPendingCloseRequest(null)}
-        title={pendingCloseRequest && pendingCloseRequest.runningSessionIds.length > 1
-          ? t('tabs.closeAllConfirmTitle')
-          : t('tabs.closeConfirmTitle')}
-        body={pendingCloseRequest && pendingCloseRequest.runningSessionIds.length > 1
-          ? t('tabs.closeAllConfirmMessage', { count: pendingCloseRequest.runningSessionIds.length })
-          : t('tabs.closeConfirmMessage')}
-        actions={[
-          {
-            label: t('common.cancel'),
-            onClick: () => setPendingCloseRequest(null),
-            variant: 'secondary',
-          },
-          {
-            label: t('tabs.closeConfirmKeep'),
-            onClick: () => {
-              if (!pendingCloseRequest) return
-              closeTabsWithPolicy(pendingCloseRequest.tabs, pendingCloseRequest.runningSessionIds, false)
-              setPendingCloseRequest(null)
+      <ModalCloseLabelContext.Provider value={t('common.close')}>
+        <ActionDialog
+          open={pendingCloseRequest !== null}
+          onClose={() => setPendingCloseRequest(null)}
+          title={pendingCloseRequest && pendingCloseRequest.runningSessionIds.length > 1
+            ? t('tabs.closeAllConfirmTitle')
+            : t('tabs.closeConfirmTitle')}
+          body={pendingCloseRequest && pendingCloseRequest.runningSessionIds.length > 1
+            ? t('tabs.closeAllConfirmMessage', { count: pendingCloseRequest.runningSessionIds.length })
+            : t('tabs.closeConfirmMessage')}
+          actions={[
+            {
+              label: t('common.cancel'),
+              onClick: () => setPendingCloseRequest(null),
+              variant: 'secondary',
             },
-            variant: 'secondary',
-          },
-          {
-            label: pendingCloseRequest && pendingCloseRequest.runningSessionIds.length > 1
-              ? t('tabs.closeAllConfirmStop')
-              : t('tabs.closeConfirmStop'),
-            onClick: () => {
-              if (!pendingCloseRequest) return
-              const { tabs, runningSessionIds, stopTargets } = pendingCloseRequest
-              closeTabsWithPolicy(tabs, runningSessionIds, true, stopTargets)
-              setPendingCloseRequest(null)
+            {
+              label: t('tabs.closeConfirmKeep'),
+              onClick: () => {
+                if (!pendingCloseRequest) return
+                closeTabsWithPolicy(pendingCloseRequest.tabs, pendingCloseRequest.runningSessionIds, false)
+                setPendingCloseRequest(null)
+              },
+              variant: 'secondary',
             },
-            variant: 'danger',
-          },
-        ]}
-      />
+            {
+              label: pendingCloseRequest && pendingCloseRequest.runningSessionIds.length > 1
+                ? t('tabs.closeAllConfirmStop')
+                : t('tabs.closeConfirmStop'),
+              onClick: () => {
+                if (!pendingCloseRequest) return
+                const { tabs, runningSessionIds, stopTargets } = pendingCloseRequest
+                closeTabsWithPolicy(tabs, runningSessionIds, true, stopTargets)
+                setPendingCloseRequest(null)
+              },
+              variant: 'danger',
+            },
+          ]}
+        />
+      </ModalCloseLabelContext.Provider>
     </div>
   )
 }
@@ -961,28 +1002,12 @@ const TabItem = forwardRef<HTMLDivElement, {
           : null)
     : <TabTypeIcon type={tab.type} />
 
-  const content = (
-    <>
-      {/*
-        One slot, not a run of conditional siblings, and it animates its own
-        width rather than appearing. The status dot used to be *inserted* ahead
-        of the label, so a session shoved its own title sideways the moment it
-        started running and pulled it back when it finished. Now that idle chat
-        tabs have no glyph the slot has to collapse, so the jump is spread over
-        150ms instead. That is also why the gap is per-child margin: flex `gap`
-        is charged between children whatever their width, so a zero-width slot
-        would still cost 6px.
-      */}
-      <span
-        className={`flex h-[14px] flex-shrink-0 items-center justify-center overflow-hidden transition-[width,margin-right] duration-150 ease-out ${leadingGlyph ? 'mr-1.5 w-[14px]' : 'mr-0 w-0'}`}
-      >
-        {leadingGlyph}
-      </span>
-
-      <span className={tabChipLabelClass(isActive)}>
-        {displayTitle}
-      </span>
-    </>
+  const leadingSlot = (
+    <span
+      className={`flex h-[14px] flex-shrink-0 items-center justify-center overflow-hidden transition-[width,margin-right] duration-150 ease-out ${leadingGlyph ? 'mr-1.5 w-[14px]' : 'mr-0 w-0'}`}
+    >
+      {leadingGlyph}
+    </span>
   )
 
   // The touch chip fits the available strip width and has two independent targets.
@@ -1009,16 +1034,32 @@ const TabItem = forwardRef<HTMLDivElement, {
         transform: isDragging ? `translateX(${dragOffsetX}px) scale(1.02)` : undefined,
       }}
     >
-      {touch ? (
-        <button
-          type="button"
-          aria-pressed={isActive}
-          onClick={onClick}
-          className="flex h-11 min-w-11 flex-1 items-center rounded-[var(--radius-md)] pl-2.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)]"
-        >
-          {content}
-        </button>
-      ) : content}
+      {/*
+        One slot, not a run of conditional siblings, and it animates its own
+        width rather than appearing. The status dot used to be *inserted* ahead
+        of the label, so a session shoved its own title sideways the moment it
+        started running and pulled it back when it finished. Now that idle chat
+        tabs have no glyph the slot has to collapse, so the jump is spread over
+        150ms instead. That is also why the gap is per-child margin: flex `gap`
+        is charged between children whatever their width, so a zero-width slot
+        would still cost 6px.
+      */}
+      {!touch && leadingSlot}
+      <button
+        type="button"
+        aria-pressed={isActive}
+        onClick={touch ? onClick : undefined}
+        className={`rounded-[var(--radius-md)] text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)] ${touch
+          ? 'flex h-11 min-w-11 flex-1 items-center pl-2.5'
+          : `h-full cursor-inherit ${tabChipLabelClass(isActive)}`}`}
+      >
+        {touch ? (
+          <>
+            {leadingSlot}
+            <span className={tabChipLabelClass(isActive)}>{displayTitle}</span>
+          </>
+        ) : displayTitle}
+      </button>
 
       {/*
         The fade lives on the wrapper, not on the button: `IconButton` pins

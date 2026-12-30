@@ -126,6 +126,21 @@ describe('McpSettings', () => {
     })
   })
 
+  it('names the selected import file and keeps it visible when picking another file is cancelled', async () => {
+    await renderLoadedMcpSettings()
+    fireEvent.click(screen.getByRole('button', { name: 'Import' }))
+    const dialog = within(screen.getByRole('dialog'))
+    const choose = dialog.getByRole('button', { name: 'Choose file' })
+    expect(choose).toHaveAccessibleDescription('mcp.json')
+    const input = dialog.getByLabelText('mcp.json')
+    fireEvent.change(input, { target: { files: [new File(['{}'], 'project.settings.json')] } })
+    expect(await dialog.findByRole('alert')).toBeVisible()
+    expect(choose).toHaveAccessibleDescription('project.settings.json')
+    fireEvent.change(input, { target: { files: [] } })
+    expect(choose).toHaveAccessibleDescription('project.settings.json')
+    expect(dialog.getByRole('button', { name: 'Import' })).toBeDisabled()
+  })
+
   it('previews a file without exposing credentials and waits for the accepted write before a cancelled import reloads', async () => {
     const first = { command: 'node', env: { TOKEN: 'private-value' } }
     const mcpServers = { first, second: first, old: first, bad: {} }
@@ -150,6 +165,7 @@ describe('McpSettings', () => {
       const reload = vi.mocked(useMcpStore.getState().fetchServers)
       reload.mockClear()
       fireEvent.click(dialog.getByRole('button', { name: 'Import' }))
+      expect(dialog.getByRole('button', { name: 'Choose file' })).toBeDisabled()
       fireEvent.click(dialog.getByRole('button', { name: 'Cancel' }))
       expect(reload).not.toHaveBeenCalled()
       await act(async () => finish())
@@ -409,6 +425,28 @@ describe('McpSettings', () => {
 
     fireEvent.change(screen.getByLabelText(/Name/), { target: { value: '某某服务器' } })
     expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled()
+  })
+
+  it('names each dynamic MCP input and deletes only the selected row', async () => {
+    await renderLoadedMcpSettings()
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /add server/i })) })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Add argument' }))
+    fireEvent.change(screen.getByRole('textbox', { name: 'Arguments 2' }), { target: { value: '--verbose' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Delete Arguments 1' }))
+    expect(screen.getByRole('textbox', { name: 'Arguments 1' })).toHaveValue('--verbose')
+    expect(screen.queryByRole('textbox', { name: 'Arguments 2' })).toBeNull()
+
+    for (const [title, addLabel] of [['Environment variables', 'Add environment variable'], ['Headers', 'Add header']] as const) {
+      if (title === 'Headers') fireEvent.click(screen.getByRole('radio', { name: 'Streamable HTTP' }))
+      fireEvent.click(screen.getByRole('button', { name: addLabel }))
+      fireEvent.change(screen.getByRole('textbox', { name: `${title} 2 Key` }), { target: { value: 'fixture' } })
+      fireEvent.change(screen.getByRole('textbox', { name: `${title} 2 Value` }), { target: { value: 'retained' } })
+      fireEvent.click(screen.getByRole('button', { name: `Delete ${title} 1` }))
+      expect(screen.getByRole('textbox', { name: `${title} 1 Key` })).toHaveValue('fixture')
+      expect(screen.getByRole('textbox', { name: `${title} 1 Value` })).toHaveValue('retained')
+      expect(screen.queryByRole('button', { name: `Delete ${title} 2` })).toBeNull()
+    }
   })
 
   it('switches transport from the segmented control on create and locks it while editing', async () => {

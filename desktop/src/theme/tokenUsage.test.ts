@@ -40,6 +40,7 @@ function collectSourceFiles(dir: string, out: string[] = []): string[] {
     if (entry === 'node_modules' || entry === 'dist' || entry.startsWith('.')) continue
     const path = join(dir, entry)
     if (statSync(path).isDirectory()) collectSourceFiles(path, out)
+    else if (dir === join(SRC_ROOT, 'theme') && entry.endsWith('.css') && entry !== 'globals.css') out.push(path)
     else if (/\.tsx?$/.test(entry) && !/\.test\.tsx?$/.test(entry)) out.push(path)
   }
   return out
@@ -52,6 +53,11 @@ const definedTokens = new Set(
 const sourceFiles = collectSourceFiles(SRC_ROOT)
 
 describe('css custom property usage', () => {
+  it.each(['controls.css', 'workbench.css'])('loads and checks the shared %s rules', (file) => {
+    expect(css).toContain(`@import "./${file}"`)
+    expect(sourceFiles).toContain(join(SRC_ROOT, 'theme', file))
+  })
+
   it('resolves every var(--token) referenced from components', () => {
     const unresolved: string[] = []
 

@@ -201,7 +201,8 @@ function buildSkillChildren(input: CapabilityMenuInput): CapabilityMenuItem[] {
       },
     ],
   })
-  for (const skill of input.popularSkills.slice(0, POPULAR_SKILL_LIMIT)) {
+  const suggestions = input.readOnlyCatalog ? [] : input.popularSkills.slice(0, POPULAR_SKILL_LIMIT)
+  for (const skill of suggestions) {
     const busy = input.installingSkillIds.has(skill.id)
     const install: CapabilityAction = { type: 'installSkill', id: skill.id, name: skill.name }
     children.push({

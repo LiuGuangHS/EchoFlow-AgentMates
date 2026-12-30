@@ -2,9 +2,28 @@ import '@testing-library/jest-dom'
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import { ConfirmDialog } from './ConfirmDialog'
-import { Modal } from './Modal'
+import { Modal, ModalCloseLabelContext } from './Modal'
 
 describe('Modal', () => {
+  it('uses the current page close label through a portaled confirmation', () => {
+    const onClose = vi.fn()
+    const view = (label: string) => (
+      <ModalCloseLabelContext.Provider value={label}>
+        <ConfirmDialog open title="Confirm" body="Continue?" onConfirm={vi.fn()} onClose={onClose}
+          confirmLabel="Continue" cancelLabel="Cancel" />
+      </ModalCloseLabelContext.Provider>
+    )
+    const { rerender } = render(view('关闭'))
+    const close = screen.getByRole('button', { name: '关闭' })
+    for (const label of ['關閉', 'Close', '閉じる', '닫기']) {
+      rerender(view(label))
+      expect(close).toHaveAccessibleName(label)
+      expect(close).toHaveFocus()
+    }
+    fireEvent.click(close)
+    expect(onClose).toHaveBeenCalledOnce()
+  })
+
   it('keeps the app visible through a lightbox scrim without an opaque panel', () => {
     render(<Modal open onClose={vi.fn()} title="Picture" variant="lightbox"><span>Image</span></Modal>)
     const dialog = screen.getByRole('dialog', { name: 'Picture' })

@@ -1,5 +1,6 @@
 import { useTabStore } from '@/stores/tabStore'
 import { fireEvent, render, screen } from '@testing-library/react'
+import '@testing-library/jest-dom'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 const openPreviewLink = vi.hoisted(() => vi.fn(() => true))
@@ -47,6 +48,7 @@ describe('UserMessage', () => {
     useSettingsStore.setState({ locale: 'en' })
     const editAction = makeEditAction()
     const { container } = render(<UserMessage content="A prompt" branchAction={{ label: 'Fork', onBranch: vi.fn() }} editAction={editAction} />)
+    expect(bubbleOf(container)).toHaveClass('rounded-br-[var(--radius-xs)]', 'break-words')
     const button = screen.getByRole('button', { name: 'Edit and resend' })
     const actions = button.closest('[data-message-actions]')
     expect(actions).toBeTruthy()

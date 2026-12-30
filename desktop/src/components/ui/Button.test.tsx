@@ -28,6 +28,13 @@ describe('Button', () => {
     expect(container.firstElementChild?.className).toMatch(/\bh-\d/)
   })
 
+  it('lets a translated action grow with wrapped text without stretching square controls', () => {
+    const { rerender } = render(<Button size="sm">Reset safe UI state</Button>)
+    expect(screen.getByRole('button')).toHaveClass('workbench-multiline')
+    rerender(<Button size="sm" shape="circle" aria-label="Send" />)
+    expect(screen.getByRole('button')).not.toHaveClass('workbench-multiline')
+  })
+
   it.each(VARIANTS)('renders variant=%s with a focus ring', (variant) => {
     const { container } = render(<Button variant={variant}>Label</Button>)
     expect(container.firstElementChild?.className).toContain('focus-visible:ring-2')

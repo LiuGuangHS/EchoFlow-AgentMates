@@ -1233,12 +1233,33 @@ describe('load failures', () => {
 })
 
 describe('find in page', () => {
+  it('does not advance or close the search while choosing an IME candidate', async () => {
+    const tab = openBrowserTab()
+    await renderReady(<WorkspaceBrowserTab sessionId={SESSION} tab={tab} active />)
+    await openMenuItem('find')
+    const input = screen.getByLabelText('Find in page', { selector: 'input' })
+    fireEvent.compositionStart(input)
+    fireEvent.change(input, { target: { value: 'xiangmu' } })
+    host.find.mockClear()
+    fireEvent.keyDown(input, { key: 'Enter' })
+    fireEvent.keyDown(input, { key: 'Escape' })
+    expect(host.find).not.toHaveBeenCalled()
+    expect(host.stopFind).not.toHaveBeenCalled()
+    expect(input).toHaveFocus()
+    fireEvent.compositionEnd(input)
+    fireEvent.change(input, { target: { value: '项目' } })
+    fireEvent.keyDown(input, { key: 'Enter', keyCode: 229 })
+    expect(host.find).toHaveBeenCalledExactlyOnceWith(tab.browserTabId, '项目', { findNext: false, forward: true })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(host.find).toHaveBeenLastCalledWith(tab.browserTabId, '项目', { findNext: true, forward: true })
+  })
+
   it('searches as the user types and shows the host match counter', async () => {
     const tab = openBrowserTab()
     await renderReady(<WorkspaceBrowserTab sessionId={SESSION} tab={tab} active />)
 
     await openMenuItem('find')
-    const input = screen.getByRole('textbox', { name: 'Find in page' })
+    const input = screen.getByRole('searchbox', { name: 'Find in page' })
     fireEvent.change(input, { target: { value: 'needle' } })
 
     expect(host.find).toHaveBeenCalledWith(tab.browserTabId, 'needle', {
@@ -1255,7 +1276,7 @@ describe('find in page', () => {
     await renderReady(<WorkspaceBrowserTab sessionId={SESSION} tab={tab} active />)
 
     await openMenuItem('find')
-    const input = screen.getByRole('textbox', { name: 'Find in page' })
+    const input = screen.getByRole('searchbox', { name: 'Find in page' })
     fireEvent.change(input, { target: { value: 'needle' } })
     fireEvent.keyDown(input, { key: 'Enter' })
 
@@ -1272,7 +1293,7 @@ describe('find in page', () => {
     await renderReady(<WorkspaceBrowserTab sessionId={SESSION} tab={tab} active />)
 
     await openMenuItem('find')
-    const input = screen.getByRole('textbox', { name: 'Find in page' })
+    const input = screen.getByRole('searchbox', { name: 'Find in page' })
     fireEvent.change(input, { target: { value: 'needle' } })
     fireEvent.change(input, { target: { value: '' } })
 
@@ -1284,7 +1305,7 @@ describe('find in page', () => {
     await renderReady(<WorkspaceBrowserTab sessionId={SESSION} tab={tab} active />)
 
     await openMenuItem('find')
-    fireEvent.keyDown(screen.getByRole('textbox', { name: 'Find in page' }), { key: 'Escape' })
+    fireEvent.keyDown(screen.getByRole('searchbox', { name: 'Find in page' }), { key: 'Escape' })
 
     expect(screen.queryByTestId('workspace-browser-find')).toBeNull()
     expect(host.stopFind).toHaveBeenCalledWith(tab.browserTabId)

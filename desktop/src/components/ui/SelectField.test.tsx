@@ -3,6 +3,7 @@ import '@testing-library/jest-dom'
 import { describe, expect, it, vi } from 'vitest'
 
 import { SelectField } from './SelectField'
+import { Modal } from './Modal'
 
 const OPTIONS = [
   { value: 'stdio', label: 'stdio' },
@@ -11,6 +12,44 @@ const OPTIONS = [
 ] as const
 
 describe('SelectField', () => {
+  it('leaves Escape on the open picker to the browser, then lets the dialog close', () => {
+    const dismiss = vi.fn()
+    const handleKey = vi.fn()
+    render(
+      <Modal open title="Settings" onClose={dismiss}>
+        <SelectField label="Transport" options={OPTIONS} value="stdio" onChange={() => {}} onKeyDown={handleKey} />
+      </Modal>,
+    )
+    expect(fireEvent.keyDown(screen.getByRole('option', { name: 'HTTP' }), { key: 'Escape' })).toBe(true)
+    expect(handleKey).toHaveBeenCalledOnce()
+    expect(dismiss).not.toHaveBeenCalled()
+    fireEvent.keyDown(screen.getByRole('combobox'), { key: 'Escape' })
+    expect(dismiss).toHaveBeenCalledOnce()
+  })
+
+  it('keeps a pending field focusable but blocks reopening and duplicate changes', () => {
+    const change = vi.fn()
+    render(<SelectField label="Transport" options={OPTIONS} value="stdio" onChange={change} aria-disabled="true" aria-busy />)
+    const select = screen.getByRole('combobox')
+    select.focus()
+    expect(fireEvent.mouseDown(select)).toBe(false)
+    expect(fireEvent.keyDown(select, { key: 'ArrowDown' })).toBe(false)
+    expect(fireEvent.keyDown(select, { key: 'Tab' })).toBe(true)
+    fireEvent.change(select, { target: { value: 'http' } })
+    expect(change).not.toHaveBeenCalled()
+    expect(select).toHaveValue('stdio')
+    expect(select).toHaveFocus()
+  })
+
+  it('keeps a single named native form control, including when its label is hidden', () => {
+    render(<form aria-label="Setup">
+      <SelectField label="Transport" labelHidden required name="transport" options={OPTIONS} value="http" onChange={() => {}} />
+    </form>)
+    expect(screen.getByRole('combobox', { name: 'Transport' })).toBeRequired()
+    expect(new FormData(screen.getByRole<HTMLFormElement>('form')).getAll('transport')).toEqual(['http'])
+    expect(screen.queryByRole('button')).not.toBeInTheDocument()
+  })
+
   it('always has an accessible name', () => {
     // All 7 native selects in the app shipped without one.
     render(<SelectField label="Transport" options={OPTIONS} value="stdio" onChange={() => {}} />)
