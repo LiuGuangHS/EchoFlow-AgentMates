@@ -144,6 +144,11 @@ function startUpstream(compactionReply: (index: number) => Response) {
   return { server, requests }
 }
 
+function requireLoopbackPort(port: number | undefined): number {
+  if (port === undefined) throw new Error('Loopback upstream did not bind a TCP port')
+  return port
+}
+
 async function runCli(port: number, args: string[], env: Record<string, string> = {}) {
   // Not --bare: bare mode does not persist the session we resume.
   const child = Bun.spawn([CLI, ...args], {
@@ -199,14 +204,15 @@ async function compactSeededSession(
   await mkdir(join(sandbox, 'project'))
   const { server, requests } = startUpstream(compactionReply)
   try {
+    const port = requireLoopbackPort(server.port)
     const seed = await runCli(
-      server.port,
+      port,
       ['-p', 'Look at the build script.', '--session-id', SESSION_ID],
       env,
     )
     expect({ code: seed.exitCode, output: seed.stdout + seed.stderr }).toMatchObject({ code: 0 })
     const compact = await runCli(
-      server.port,
+      port,
       [
         '-p',
         '/compact',
@@ -220,11 +226,15 @@ async function compactSeededSession(
     )
     return { ...compact, requests, events: jsonLines(compact.stdout) }
   } finally {
-    server.stop(true)
+    await server.stop(true)
   }
 }
 
 describe('print mode compaction', () => {
+  test('rejects a missing loopback TCP port before launching the CLI', () => {
+    expect(() => requireLoopbackPort(undefined)).toThrow('Loopback upstream did not bind a TCP port')
+  })
+
   test(
     'sends the lean prompt by default and streams compaction progress',
     async () => {
