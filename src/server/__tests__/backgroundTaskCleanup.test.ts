@@ -1,5 +1,8 @@
-import { afterEach, describe, expect, it, mock, spyOn } from 'bun:test'
+import { afterAll, afterEach, beforeAll, describe, expect, it, mock, spyOn } from 'bun:test'
+import { mkdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { createServerTestSandbox, removeTestSandbox } from '../../../scripts/pr/test-environment.js'
 import { handleSessionsApi } from '../api/sessions.js'
 import {
   __markActiveTurnForTests,
@@ -26,12 +29,27 @@ import * as teamPlanRuntime from '../services/teamPlanRuntime.js'
 import { migrationMaintenance } from '../migrationMaintenance.js'
 import { powerActivityClock } from '../services/powerActivityClock.js'
 
+const previousConfigDir = process.env.CLAUDE_CONFIG_DIR
+let configDir: string
+
+beforeAll(async () => {
+  configDir = await createServerTestSandbox()
+  process.env.CLAUDE_CONFIG_DIR = configDir
+  mkdirSync(join(configDir, 'projects', 'fixture'), { recursive: true })
+})
+
+afterAll(() => {
+  if (previousConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR
+  else process.env.CLAUDE_CONFIG_DIR = previousConfigDir
+  if (configDir) removeTestSandbox(configDir, 'background task cleanup')
+})
+
 async function flushMicrotasks() {
   for (let index = 0; index < 30; index++) await Promise.resolve()
 }
 
 function setup() {
-  const sessionId = `background-cleanup-${crypto.randomUUID()}`
+  const sessionId = crypto.randomUUID()
   const clients: any[] = []
   function client() {
     const sent: any[] = []
@@ -407,16 +425,18 @@ describe('background task cleanup boundaries', () => {
     },
   )
 
-  function mockRewindHistory(duringRead?: () => Promise<void>) {
+  function seedRewindHistory(sessionId: string, duringRead?: () => Promise<void>) {
+    // Rewind checks the same transcript before and after draining the CLI.
+    const entry = {
+      type: 'user', uuid: 'A', sessionId, timestamp: '2026-01-01T00:00:00Z',
+      cwd: tmpdir(), message: { role: 'user', content: 'Original' },
+    }
+    writeFileSync(join(configDir, 'projects', 'fixture', `${sessionId}.jsonl`), JSON.stringify(entry) + '\n', { flag: 'wx' })
     spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue(null)
-    spyOn(sessionService, 'getSessionMessagesSignature').mockResolvedValue('original-history')
-    spyOn(sessionService, 'getSessionFileHistorySnapshots').mockResolvedValue([])
-    spyOn(sessionService, 'getSessionMessagesWithEvidence').mockImplementation(async () => {
+    const read = sessionService.getSessionMessagesWithEvidence.bind(sessionService)
+    spyOn(sessionService, 'getSessionMessagesWithEvidence').mockImplementation(async (...args) => {
       await duringRead?.()
-      return {
-        messages: [{ id: 'A', type: 'user', content: 'Original', timestamp: '2026-01-01T00:00:00Z' }],
-        transcriptEvidenceComplete: true,
-      }
+      return read(...args)
     })
   }
 
@@ -425,7 +445,7 @@ describe('background task cleanup boundaries', () => {
     const stop = spyOn(conversationService, 'stopSessionAndWait').mockResolvedValue()
     const cancel = spyOn(computerUseApprovalService, 'cancelSession').mockImplementation(() => {})
     const trim = spyOn(sessionService, 'trimSessionMessagesFrom')
-    mockRewindHistory(async () => {
+    seedRewindHistory(s.sessionId, async () => {
       handleWebSocket.message(s.ws, JSON.stringify({ type: 'user_message', content: 'Replacement B' }))
       await flushMicrotasks()
       // New input is refused under the rewind lock. Already accepted work
@@ -481,7 +501,7 @@ describe('background task cleanup boundaries', () => {
     const { sessionId, ws } = setup()
     spyOn(plans, 'findTeamPlanForSession').mockResolvedValue(null)
     spyOn(teamPlanRuntime, 'listTeamPlanRuntimeParentIds').mockReturnValue([])
-    mockRewindHistory()
+    seedRewindHistory(sessionId)
     const stop = spyOn(conversationService, 'stopSessionAndWait').mockRejectedValue(new Error('reached drain'))
     handleWebSocket.message(ws, JSON.stringify({ type: 'user_message', content: 'Original' }))
     await flushMicrotasks()
@@ -508,7 +528,7 @@ describe('background task cleanup boundaries', () => {
     const { sessionId, ws } = s
     spyOn(plans, 'findTeamPlanForSession').mockResolvedValue(null)
     spyOn(teamPlanRuntime, 'listTeamPlanRuntimeParentIds').mockReturnValue([])
-    mockRewindHistory()
+    seedRewindHistory(sessionId)
     spyOn(sessionService, 'getSessionWorkDir').mockResolvedValue(tmpdir())
     const drain = spyOn(conversationService, 'stopSessionAndWait').mockImplementation(async () => {
       s.stop(sessionId)
@@ -567,7 +587,7 @@ describe('background task cleanup boundaries', () => {
   it.each(['conversation', 'both', 'code', 'failed'] as const)('isolates title sources across a %s rewind', async mode => {
     const s = setup()
     const { sessionId, ws } = s
-    mockRewindHistory()
+    seedRewindHistory(sessionId)
     spyOn(sessionService, 'getCustomTitle').mockResolvedValue(null)
     spyOn(sessionService, 'getSessionWorkDir').mockResolvedValue(tmpdir())
     spyOn(SettingsService.prototype, 'getUserSettings').mockResolvedValue({})
@@ -613,7 +633,7 @@ describe('background task cleanup boundaries', () => {
   it('joins a local title save before reading the history for rewind', async () => {
     const s = setup()
     const { sessionId, ws } = s
-    mockRewindHistory()
+    seedRewindHistory(sessionId)
     spyOn(sessionService, 'getCustomTitle').mockResolvedValue(null)
     spyOn(sessionService, 'getSessionWorkDir').mockResolvedValue(tmpdir())
     spyOn(SettingsService.prototype, 'getUserSettings').mockResolvedValue({})
@@ -666,7 +686,7 @@ describe('background task cleanup boundaries', () => {
 
   it('refuses a concurrent rewind and returns a retryable refusal for input during drain, releasing on failure', async () => {
     const { sessionId, ws } = setup()
-    mockRewindHistory()
+    seedRewindHistory(sessionId)
     const rewind = () => executeSessionRewind(sessionId, { targetUserMessageId: 'A' }, 'conversation')
     const send = () => handleWebSocket.message(ws, JSON.stringify({ type: 'user_message', content: 'New input' }))
     const stop = spyOn(conversationService, 'stopSessionAndWait').mockRejectedValue(new Error('duplicate stop'))

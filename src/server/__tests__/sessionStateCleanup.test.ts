@@ -101,6 +101,10 @@ const CONTAINERS: Record<string, Classification> = {
     kind: 'not-session-state',
     reason: 'WeakMap keyed by the pending question input. Replacing the input makes its rejection unreachable even when the session and request IDs repeat.',
   },
+  rejectedPlanAttempts: {
+    kind: 'not-session-state',
+    reason: 'WeakMap keyed by the pending plan input. Replay also checks the request instance, so a replacement plan cannot inherit rejected attempts.',
+  },
   resultInputs: {
     kind: 'not-session-state',
     reason: 'WeakMap keyed by the terminal CLI message, which shares ownership across output callbacks.',
