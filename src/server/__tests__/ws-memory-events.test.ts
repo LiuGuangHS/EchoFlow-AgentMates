@@ -792,6 +792,19 @@ describe('WebSocket stream event translation', () => {
     expect(receipt()[0]).not.toHaveProperty('sourceToolAssistantUUID')
   })
 
+  it('links split SDK tool calls to their transcript issuer, preserving the old single-row fallback', () => {
+    const frame = {
+      type: 'assistant', uuid: 'derived-block-id',
+      message: { content: [{ type: 'tool_use', id: 'Read:0', name: 'Read', input: {} }] },
+    }
+    expect(translateCliMessage({ ...frame, sourceToolAssistantUUID: 'original' }, 'split-row')).toMatchObject([
+      { type: 'tool_use_complete', messageUuid: 'original' },
+    ])
+    expect(translateCliMessage({ ...frame, sourceToolAssistantUUID: '  ' }, 'legacy-row')).toMatchObject([
+      { type: 'tool_use_complete', messageUuid: 'derived-block-id' },
+    ])
+  })
+
   it('does not consume a different API message’s deferred tool when the same tool id streams again', () => {
     const sessionId = 'interleaved-tool-issuers'
     const stream = (event: object) => translateCliMessage({ type: 'stream_event', event }, sessionId)

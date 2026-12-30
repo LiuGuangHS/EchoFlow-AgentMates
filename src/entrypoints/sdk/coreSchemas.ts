@@ -1390,6 +1390,7 @@ export const SDKAssistantMessageSchema = lazySchema(() =>
   z.object({
     type: z.literal('assistant'),
     message: APIAssistantMessagePlaceholder(),
+    sourceToolAssistantUUID: UUIDPlaceholder().regex(/\S/).optional(),
     parent_tool_use_id: z.string().nullable(),
     error: SDKAssistantMessageErrorSchema().optional(),
     // Stable code for synthetic errors (see constants/businessErrors.ts) so

@@ -152,6 +152,7 @@ export function* normalizeMessage(message: Message): Generator<SDKMessage> {
           parent_tool_use_id: null,
           session_id: getSessionId(),
           uuid: _.uuid,
+          ...(_.sourceToolAssistantUUID && { sourceToolAssistantUUID: _.sourceToolAssistantUUID }),
           error: _.error,
           ...(_.businessErrorCode ? { businessErrorCode: _.businessErrorCode } : {}),
         }
@@ -176,6 +177,7 @@ export function* normalizeMessage(message: Message): Generator<SDKMessage> {
                 parent_tool_use_id: message.parentToolUseID,
                 session_id: getSessionId(),
                 uuid: _.uuid,
+                ...(_.sourceToolAssistantUUID && { sourceToolAssistantUUID: _.sourceToolAssistantUUID }),
                 error: _.error,
               }
               break

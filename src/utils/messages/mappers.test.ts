@@ -4,7 +4,13 @@ import { StdinMessageSchema, StdoutMessageSchema } from '../../entrypoints/sdk/c
 import { SDKMessageSchema } from '../../entrypoints/sdk/coreSchemas.js'
 import { convertSDKMessage } from '../../remote/sdkMessageAdapter.js'
 import { userMessageToMessageParam } from '../../services/api/claude.js'
-import { createAssistantMessage, createUserMessage, normalizeMessages } from '../messages.js'
+import {
+  buildMessageLookups,
+  createAssistantMessage,
+  createUserMessage,
+  normalizeMessages,
+  reorderMessagesInUI,
+} from '../messages.js'
 import { normalizeMessage } from '../queryHelpers.js'
 import { toInternalMessages, toSDKMessages } from './mappers.js'
 
@@ -54,6 +60,51 @@ test('bridge round trip keeps reversed receipts for a reused tool ID outside the
   const request = userMessageToMessageParam(row, false, false)
   expect(request).toStrictEqual(row.message)
   expect(JSON.stringify(request)).not.toContain('sourceToolAssistantUUID')
+})
+
+test('split SDK assistant frames keep distinct row ids and the original issuer through terminal replay', () => {
+  const parallel = createAssistantMessage({ content: [
+    { type: 'text', text: 'reading', citations: null }, call, { ...call, id: 'Read:1' },
+  ] })
+  const receipts = ['Read:1', 'Read:0'].map(id => createUserMessage({
+    sourceToolAssistantUUID: parallel.uuid,
+    content: [{ ...result, tool_use_id: id, content: id }],
+  }))
+  const frames = [parallel, ...receipts].flatMap(message => [...normalizeMessage(message)])
+  const wire: SDKMessage[] = JSON.parse(JSON.stringify(frames.map(frame => SDKMessageSchema().parse(frame))))
+  const remote = wire.map(frame => {
+    const converted = convertSDKMessage(frame, { convertToolResults: true })
+    if (converted.type !== 'message') throw Error('Missing SDK row')
+    return converted.message
+  })
+  for (const restored of [remote, toInternalMessages(wire)]) {
+    const normalized = normalizeMessages(restored)
+    const display = reorderMessagesInUI(normalized.filter(row => row.type !== 'progress'), [])
+    const lookups = buildMessageLookups(normalized, display)
+    expect(lookups.toolResultByToolUseID.get('Read:0')?.uuid).toBe(receipts[1]!.uuid)
+    expect(lookups.toolResultByToolUseID.get('Read:1')?.uuid).toBe(receipts[0]!.uuid)
+    expect(new Set(display.map(row => row.uuid)).size).toBe(5)
+    const exported = toSDKMessages(restored)
+    for (const frame of exported.slice(1, 3)) {
+      if (frame.type !== 'assistant') throw Error('Missing tool call')
+      expect(frame).toHaveProperty('sourceToolAssistantUUID', parallel.uuid)
+      expect(JSON.stringify(frame.message)).not.toContain('sourceToolAssistantUUID')
+    }
+  }
+  expect(wire[0]).not.toHaveProperty('sourceToolAssistantUUID')
+  expect([...normalizeMessage(first)][0]).not.toHaveProperty('sourceToolAssistantUUID')
+})
+
+test('late split receipts cannot finish a reused tool id after SDK serialization', () => {
+  const previous = createAssistantMessage({ content: [{ type: 'text', text: 'first', citations: null }, call] })
+  const late = createUserMessage({ sourceToolAssistantUUID: previous.uuid, content: [{ ...result, is_error: true }] })
+  const frames = [previous, createUserMessage({ content: 'next' }), second, late]
+    .flatMap(message => [...normalizeMessage(message)])
+  const rows = normalizeMessages(toInternalMessages(JSON.parse(JSON.stringify(frames))))
+  const visible = reorderMessagesInUI(rows.filter(row => row.type !== 'progress'), [])
+  const lookups = buildMessageLookups(rows, visible)
+  expect(lookups.toolResultByToolUseID.has(call.id)).toBe(false)
+  expect([...lookups.toolResultByToolUseID.values()].map(row => row.uuid)).toEqual([late.uuid])
 })
 
 test('remote display keeps an explicit issuer even when the issuing page is absent', () => {

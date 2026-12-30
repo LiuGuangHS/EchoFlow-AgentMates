@@ -24,18 +24,20 @@ import { hasToolResultContent } from '../messagePredicates.js'
 import { createAssistantMessage } from '../messages.js'
 import { getPlan } from '../plans.js'
 
-// Tool IDs can be reused. Only the explicit issuer on a receipt identifies
-// the assistant, even when the corresponding call is on another history page.
-export function toolResultSource(row: {
+// Split SDK frames have their own row UUIDs. The issuer still names the
+// original transcript entry on both the tool call and its receipt.
+export function toolMessageSource(row: {
+  type: 'assistant' | 'user'
   message: { content: unknown }
   sourceToolAssistantUUID?: string
 }) {
   const { sourceToolAssistantUUID } = row
-  if (
-    typeof sourceToolAssistantUUID !== 'string' ||
-    !sourceToolAssistantUUID.trim() ||
-    !hasToolResultContent(row.message?.content)
-  ) return {}
+  if (typeof sourceToolAssistantUUID !== 'string' || !sourceToolAssistantUUID.trim()) return {}
+  const content = row.message?.content
+  const hasTool = row.type === 'assistant'
+    ? Array.isArray(content) && content.some(block => block?.type === 'tool_use')
+    : hasToolResultContent(content)
+  if (!hasTool) return {}
 
   // Like SDK message UUIDs, older issuer IDs can be opaque strings.
   return { sourceToolAssistantUUID: sourceToolAssistantUUID as UUID }
@@ -51,6 +53,7 @@ export function toInternalMessages(
           {
             type: 'assistant',
             message: message.message,
+            ...toolMessageSource(message),
             uuid: message.uuid,
             requestId: undefined,
             timestamp: new Date().toISOString(),
@@ -64,7 +67,7 @@ export function toInternalMessages(
             uuid: message.uuid ?? randomUUID(),
             timestamp: message.timestamp ?? new Date().toISOString(),
             isMeta: message.isSynthetic,
-            ...toolResultSource(message),
+            ...toolMessageSource(message),
           } as Message,
         ]
       case 'system':
@@ -139,6 +142,7 @@ export function toSDKMessages(messages: Message[]): SDKMessage[] {
           {
             type: 'assistant',
             message: normalizeAssistantMessageForSDK(message),
+            ...toolMessageSource(message),
             session_id: getSessionId(),
             parent_tool_use_id: null,
             uuid: message.uuid,
@@ -155,7 +159,7 @@ export function toSDKMessages(messages: Message[]): SDKMessage[] {
             uuid: message.uuid,
             timestamp: message.timestamp,
             isSynthetic: message.isMeta || message.isVisibleInTranscriptOnly,
-            ...toolResultSource(message),
+            ...toolMessageSource(message),
             // Structured tool output (not the string content sent to the
             // model — the full Output object). Rides the protobuf catchall
             // so web viewers can read things like BriefTool's file_uuid

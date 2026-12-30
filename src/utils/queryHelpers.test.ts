@@ -78,6 +78,18 @@ describe('normalizeMessage', () => {
     type => {
       const first = createAssistantMessage({ content: [call] })
       const second = createAssistantMessage({ content: [call] })
+      const parallel = createAssistantMessage({ content: [call, { ...call, id: 'Read:1' }] })
+      for (const message of normalizeMessages([parallel])) {
+        const progress = createProgressMessage({
+          parentToolUseID: 'parent', toolUseID: 'progress',
+          data: { type, message, agentId: asAgentId('worker'), prompt: 'Read' },
+        })
+        const [frame] = [...normalizeMessage(progress)]
+        expect(frame).toMatchObject({
+          type: 'assistant', parent_tool_use_id: 'parent', uuid: message.uuid,
+          sourceToolAssistantUUID: parallel.uuid,
+        })
+      }
       for (const sourceToolAssistantUUID of [second.uuid, first.uuid, undefined]) {
         const receipt = createUserMessage({ content: [result], sourceToolAssistantUUID })
         const [row] = normalizeMessages([receipt])

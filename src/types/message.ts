@@ -63,6 +63,8 @@ type AssistantPayload = SDKAssistantMessage['message']
 export type AssistantMessage = MessageBase & {
   type: 'assistant'
   message: AssistantPayload
+  /** Original tool issuer when the SDK split this block into a separate row. */
+  sourceToolAssistantUUID?: UUID
   requestId?: string
   sourceModel?: string
   advisorModel?: string

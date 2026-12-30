@@ -6565,8 +6565,10 @@ export function translateCliMessage(cliMsg: any, sessionId: string): ServerMessa
         const streamScope = cliStreamScope(cliMsg)
         // Only the assistant envelope names a transcript entry. Each raw
         // stream_event has its own UUID and an API id can span several blocks.
-        const issuer = typeof cliMsg.uuid === 'string' && cliMsg.uuid.trim()
-          ? { messageUuid: cliMsg.uuid }
+        const toolSource = cliMsg.sourceToolAssistantUUID
+        const transcriptId = typeof toolSource === 'string' && toolSource.trim() ? toolSource : cliMsg.uuid
+        const issuer = typeof transcriptId === 'string' && transcriptId.trim()
+          ? { messageUuid: transcriptId }
           : undefined
         const messageId = typeof cliMsg.message.id === 'string'
           ? cliMsg.message.id

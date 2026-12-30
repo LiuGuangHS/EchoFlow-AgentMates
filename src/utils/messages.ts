@@ -811,7 +811,9 @@ function toolSource(row: TerminalRow, turns?: Map<string, number>): TerminalTool
   const parent = toolParentKey(row)
   const startsTurn = startsToolTurn(row)
   if (turns && startsTurn) turns.set(parent, (turns.get(parent) ?? 0) + 1)
-  return { issuer: row.uuid ?? row, parent, turn: turns?.get(parent), startsTurn }
+  const source = row.type === 'assistant' ? row.sourceToolAssistantUUID : undefined
+  const issuer = typeof source === 'string' && source.trim() ? source : row.uuid ?? row
+  return { issuer, parent, turn: turns?.get(parent), startsTurn }
 }
 
 export function createTerminalResponseIndex(messages: Message[]) {
@@ -870,6 +872,9 @@ export function normalizeMessages(messages: Message[]): NormalizedMessage[] {
             requestId: message.requestId,
             [sourceResponse]: response ?? deriveUUID(legacyTerminalID, position),
             [sourceToolMessage]: _.type === 'tool_use' ? source : undefined,
+            ...(_.type === 'tool_use' && typeof source?.issuer === 'string' && source.issuer !== uuid
+              ? { sourceToolAssistantUUID: source.issuer }
+              : {}),
             uuid,
             error: message.error,
             isApiErrorMessage: message.isApiErrorMessage,

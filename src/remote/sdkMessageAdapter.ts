@@ -17,7 +17,7 @@ import type {
 import { logForDebugging } from '../utils/debug.js'
 import {
   fromSDKCompactMetadata,
-  toolResultSource,
+  toolMessageSource,
 } from '../utils/messages/mappers.js'
 import { createUserMessage } from '../utils/messages.js'
 
@@ -35,6 +35,7 @@ function convertAssistantMessage(msg: SDKAssistantMessage): AssistantMessage {
   return {
     type: 'assistant',
     message: msg.message,
+    ...toolMessageSource(msg),
     uuid: msg.uuid,
     requestId: undefined,
     timestamp: new Date().toISOString(),
@@ -191,7 +192,7 @@ export function convertSDKMessage(
           message: createUserMessage({
             content,
             toolUseResult: msg.tool_use_result,
-            ...toolResultSource(msg),
+            ...toolMessageSource(msg),
             uuid: msg.uuid,
             timestamp: msg.timestamp,
           }),
