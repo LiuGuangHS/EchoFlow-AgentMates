@@ -8,20 +8,24 @@ import {
   getImageTooLargeErrorMessage,
 } from '../services/api/errors.js'
 import type { Tool } from '../Tool.js'
+import { asAgentId } from '../types/ids.js'
 import type { AssistantMessage, Message, NormalizedMessage, UserMessage } from '../types/message.js'
 import { createAttachmentMessage } from './attachments.js'
 import { applyGrouping } from './groupToolUses.js'
 import * as toolSearch from './toolSearch.js'
 import {
   buildMessageLookups,
+  buildSubagentLookups,
   createAssistantAPIErrorMessage,
   createAssistantMessage,
   createCompactBoundaryMessage,
+  createProgressMessage,
   createUserMessage,
   ensureToolResultPairing,
   filterOrphanedThinkingOnlyMessages,
   getMessagesAfterCompactBoundary,
   getSiblingToolUseIDs,
+  getToolUseID,
   mergeUserContentBlocks,
   mergeUserMessages,
   normalizeAttachmentForAPI,
@@ -31,6 +35,7 @@ import {
   reorderAttachmentsForAPI,
   reorderMessagesInUI,
   replaceMediaWithPlaceholders,
+  shouldShowUserMessage,
   stripCallerFieldFromAssistantMessage,
   stripSignatureBlocksAfterModelChange,
   stripToolReferenceBlocksFromUserMessage,
@@ -214,6 +219,169 @@ test('normalization keeps tool pairs and the compaction boundary across a transc
 })
 
 describe('terminal tool batches after restore', () => {
+  function receipt(issuer: AssistantMessage, text: string, error = false) {
+    return createUserMessage({
+      sourceToolAssistantUUID: issuer.uuid,
+      content: [{ type: 'tool_result', tool_use_id: 'shared', content: text, is_error: error }],
+    })
+  }
+
+  test('keeps both terminal calls and their own receipts when a late failure reuses the active id', () => {
+    const first = assistant('reply', [toolUse('shared'), toolUse('peer')])
+    const next = assistant('reply', [toolUse('shared')])
+    const history = [
+      first, toolResult('peer'), createUserMessage({ content: 'continue' }),
+      next, receipt(next, 'new'), receipt(first, 'old', true),
+    ]
+    const before = JSON.stringify(history)
+    const rows = normalizeMessages(history)
+    const visible = reorderMessagesInUI(rows, [])
+    const lookups = buildMessageLookups(rows, visible)
+    expect(lookups.toolResultByToolUseID.get('shared')).toBe(rows[5])
+    expect(lookups.erroredToolUseIDs.has('shared')).toBe(false)
+    expect(visible.map(row => row.uuid)).toEqual([0, 6, 1, 2, 3, 4, 5].map(i => rows[i]!.uuid))
+    const firstID = getToolUseID(visible[0]!)!
+    expect(getToolUseID(visible[1]!)).toBe(firstID)
+    expect(lookups.toolResultByToolUseID.get(firstID)?.uuid).toBe(rows[6]!.uuid)
+    expect(lookups.erroredToolUseIDs.has(firstID)).toBe(true)
+    expect(lookups.siblingToolUseIDs.get(firstID)).toEqual(new Set([firstID, 'peer']))
+    expect(lookups.siblingToolUseIDs.get('shared')).toEqual(new Set(['shared']))
+    expect(JSON.stringify(history)).toBe(before)
+  })
+
+  test('a prior subagent receipt cannot finish a new call with the same tool id', () => {
+    const first = assistant('reply', [toolUse('shared')])
+    const next = assistant('reply', [toolUse('shared')])
+    const rows = normalizeMessages([first, next, receipt(first, 'old', true)])
+    const { lookups, inProgressToolUseIDs } = buildSubagentLookups(rows.map(message => ({ message })))
+    expect(inProgressToolUseIDs).toEqual(new Set(['shared']))
+    expect(lookups.resolvedToolUseIDs.has('shared')).toBe(false)
+    expect(lookups.toolResultByToolUseID.has('shared')).toBe(false)
+  })
+
+  test('matches split calls of one streaming response by issuer before grouping them', async () => {
+    const { AgentTool } = await import('../tools/AgentTool/AgentTool.js')
+    const block = { type: 'tool_use', name: AgentTool.name, id: 'shared', input: {} } as const
+    const a = assistant('reply', [block])
+    const b = assistant('reply', [block])
+    a.requestId = b.requestId = 'request'
+    const rows = normalizeMessages([a, b, receipt(b, 'B'), receipt(a, 'A')])
+    const visible = reorderMessagesInUI(rows, [])
+    const [group] = applyGrouping(visible, [AgentTool]).messages
+    expect(group?.type).toBe('grouped_tool_use')
+    if (group?.type !== 'grouped_tool_use') return
+    expect(group.messages.map(msg => msg.uuid)).toEqual([a.uuid, b.uuid])
+    expect(group.results.map(msg => msg.sourceToolAssistantUUID)).toEqual([a.uuid, b.uuid])
+    expect(group.results.map(getToolUseID)).toEqual(group.messages.map(getToolUseID))
+    expect(buildMessageLookups(rows, [a]).toolResultByToolUseID.get('shared')).toBe(rows[3])
+    expect(buildMessageLookups(rows, [b]).toolResultByToolUseID.get('shared')).toBe(rows[2])
+  })
+
+  test('ambiguous, off-page and wrong-parent receipts cannot replace a matching result', () => {
+    const a = assistant('reply', [toolUse('shared')])
+    const b = assistant('reply', [toolUse('shared')])
+    const ambiguous = { ...toolResult('shared'), parentUuid: b.uuid }
+    const unknown = receipt(assistant('off-page', [toolUse('shared')]), 'off-page', true)
+    const foreign = { ...receipt(b, 'wrong parent', true), parent_tool_use_id: 'other' }
+    const rows = normalizeMessages([a, b, ambiguous, unknown, foreign])
+    expect(reorderMessagesInUI(rows, []).map(row => row.uuid)).toEqual([a.uuid, b.uuid])
+    expect(buildMessageLookups(rows, [b]).resolvedToolUseIDs.has('shared')).toBe(false)
+    const complete = normalizeMessages([a, b, receipt(b, 'matched'), receipt(a, 'A'), ambiguous, unknown, foreign])
+    for (const visible of [complete, reorderMessagesInUI(complete, [])]) {
+      const lookups = buildMessageLookups(complete, visible)
+      expect(lookups.toolResultByToolUseID.get('shared')).toBe(complete[2])
+      expect(lookups.erroredToolUseIDs.has('shared')).toBe(false)
+    }
+  })
+
+  test('legacy receipts require one outstanding call in the original turn and keep hook order', () => {
+    const first = assistant('reply', [toolUse('shared')])
+    const next = assistant('reply', [toolUse('shared')])
+    const prompt = createUserMessage({ content: 'again' })
+    const hook = (hookEvent: 'PreToolUse' | 'PostToolUse') => createAttachmentMessage({
+      type: 'hook_success', content: '', hookEvent, toolUseID: 'shared', hookName: 'test',
+    })
+    const rows = normalizeMessages([
+      hook('PreToolUse'), first, hook('PostToolUse'), toolResult('shared'),
+      prompt, next, toolResult('shared'),
+    ]).filter(row => row.type !== 'progress')
+    const visible = reorderMessagesInUI(rows, [])
+    expect(visible.map(row => row.uuid)).toEqual([1, 0, 3, 2, 4, 5, 6].map(i => rows[i]!.uuid))
+    expect(buildMessageLookups(rows, visible).toolResultByToolUseID.get('shared')).toBe(rows[6])
+    const ended = normalizeMessages([first, prompt, toolResult('shared')])
+    expect(buildMessageLookups(ended, ended).resolvedToolUseIDs.has('shared')).toBe(false)
+    expect(reorderMessagesInUI(ended, [])).toEqual(ended.slice(0, 2))
+  })
+
+  test('filtering a transcript-only prompt cannot move a legacy result into the previous turn', () => {
+    const first = assistant('reply', [toolUse('shared')])
+    const prompt = createUserMessage({ content: 'again', isVisibleInTranscriptOnly: true })
+    const rows = normalizeMessages([first, prompt, toolResult('shared')])
+    const visible = reorderMessagesInUI(rows.filter(row => shouldShowUserMessage(row, false)), [])
+    expect(visible).toEqual([rows[0]])
+    expect(buildMessageLookups(rows, visible).toolResultByToolUseID.has('shared')).toBe(false)
+  })
+
+  test('a legacy call without a row UUID can still receive its only pending result after splitting', () => {
+    const old: AssistantMessage = JSON.parse(JSON.stringify({
+      ...assistant('reply', [toolUse('shared'), toolUse('peer')]), uuid: undefined,
+    }))
+    const result: UserMessage = JSON.parse(JSON.stringify({ ...toolResult('shared'), uuid: undefined }))
+    const rows = normalizeMessages([old, result])
+    const visible = reorderMessagesInUI(rows, [])
+    expect(visible.map(row => row.type)).toEqual(['assistant', 'user', 'assistant'])
+    expect(visible.map(getToolUseID)).toEqual(['shared', 'shared', 'peer'])
+    expect(new Set(visible.map(row => row.uuid)).size).toBe(3)
+    expect(rows.every(row => row.uuid === undefined)).toBe(true)
+    const lookups = buildMessageLookups(rows, visible)
+    expect(lookups.toolResultByToolUseID.get('shared')).toBe(rows[2])
+    expect(lookups.siblingToolUseIDs.get('shared')).toEqual(new Set(['shared', 'peer']))
+  })
+
+  test('scopes child receipts to the parent and agent, including separately normalized fragments', () => {
+    const child = assistant('reply', [toolUse('peer'), toolUse('shared')])
+    const [peer, shared] = normalizeMessages([child])
+    const [good, other] = normalizeMessages([receipt(child, 'ok'), receipt(child, 'foreign', true)])
+    const scope = { parentToolUseID: 'parent', agentId: 'child' }
+    const { lookups, inProgressToolUseIDs } = buildSubagentLookups([
+      { ...scope, message: peer! }, { ...scope, message: shared! },
+      { ...scope, message: good! },
+      { ...scope, message: other!, parentToolUseID: 'other' },
+      { ...scope, message: other!, agentId: 'other' },
+    ])
+    expect(lookups.toolResultByToolUseID.get('shared')).toBe(good)
+    expect(inProgressToolUseIDs).toEqual(new Set(['peer']))
+  })
+
+  test.each(['agent_progress', 'skill_progress'] as const)(
+    '%s keeps old child errors separate from a pending call and a reused parent',
+    type => {
+      const a = assistant('reply', [toolUse('shared')])
+      const b = assistant('reply', [toolUse('shared')])
+      const children = normalizeMessages([a, b, receipt(a, 'old', true)])
+      const progress = children.map(message => createProgressMessage({
+        parentToolUseID: 'agent', toolUseID: 'step',
+        data: { type, message, agentId: asAgentId('worker'), prompt: '' },
+      }))
+      const parent = assistant('outer', [toolUse('agent')])
+      const next = assistant('outer', [toolUse('agent')])
+      const rows = normalizeMessages([parent, ...progress, next])
+      const visible = reorderMessagesInUI(rows.filter(row => row.type !== 'progress'), [])
+      const { progressMessagesByToolUseID } = buildMessageLookups(rows, visible)
+      expect(progressMessagesByToolUseID.has('agent')).toBe(false)
+      const updates = progressMessagesByToolUseID.get(getToolUseID(visible[0]!)!)!
+      const frames = updates.flatMap(pm => pm.data.type === type ? [pm.data] : [])
+      const { lookups, inProgressToolUseIDs } = buildSubagentLookups(frames)
+      const block = frames[0]!.message.message.content[0]
+      expect(block?.type).toBe('tool_use')
+      if (block?.type !== 'tool_use') return
+      expect(lookups.toolResultByToolUseID.get(block.id)?.uuid).toBe(children[2]!.uuid)
+      expect(lookups.erroredToolUseIDs.has(block.id)).toBe(true)
+      expect(inProgressToolUseIDs).toEqual(new Set(['shared']))
+      expect(children.map(getToolUseID)).toEqual(['shared', 'shared', 'shared'])
+    },
+  )
+
   test.each(['legacy', 'reused', 'request-only', 'completed', 'new turn'])(
     'keeps sibling lookups scoped to the original response (%s)',
     identity => {

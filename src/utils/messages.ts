@@ -176,6 +176,7 @@ import { formatFileSize } from './format.js'
 import { validateImagesForAPI } from './imageValidation.js'
 import { safeParseJSON } from './json.js'
 import { logError, logMCPDebug } from './log.js'
+import { isHumanTurn } from './messagePredicates.js'
 import { normalizeLegacyToolName } from './permissions/permissionRuleParser.js'
 import {
   normalizeModelStringForAPI,
@@ -767,9 +768,51 @@ export function deriveUUID(parentUUID: UUID, index: number): UUID {
 
 // The terminal moves each result next to its call. Capture the response before
 // that reorder can make parallel calls look like separate completed batches.
-// The symbol stays off both the transcript and the wire.
+// Symbols keep the original identities off both the transcript and the wire.
 const sourceResponse = Symbol('sourceResponse')
-type TerminalRow = Message & { [sourceResponse]?: UUID }
+const sourceToolMessage = Symbol('sourceToolMessage')
+const originalToolID = Symbol('originalToolID')
+const legacyTerminalID = '00000000-0000-0000-0000-000000000000'
+type ToolParent = {
+  parent_tool_use_id?: string | null
+  parentToolUseID?: string
+  agentId?: string
+  isSidechain?: boolean
+}
+type TerminalToolSource = {
+  issuer: UUID | Message
+  parent: string
+  turn?: number
+  startsTurn: boolean
+}
+type TerminalRow = Message & ToolParent & {
+  [sourceResponse]?: UUID
+  [sourceToolMessage]?: TerminalToolSource
+  [originalToolID]?: string
+}
+
+function toolParentKey(parent: ToolParent) {
+  const id = parent.parentToolUseID ?? parent.parent_tool_use_id
+  return id || parent.agentId || parent.isSidechain
+    ? JSON.stringify([id, parent.agentId, parent.isSidechain === true])
+    : ''
+}
+
+function startsToolTurn(row: Message): boolean {
+  return (
+    isHumanTurn(row) ||
+    (row.type === 'system' &&
+      (row.subtype === 'local_command' || row.subtype === 'compact_boundary'))
+  )
+}
+
+function toolSource(row: TerminalRow, turns?: Map<string, number>): TerminalToolSource {
+  if (row[sourceToolMessage]) return row[sourceToolMessage]
+  const parent = toolParentKey(row)
+  const startsTurn = startsToolTurn(row)
+  if (turns && startsTurn) turns.set(parent, (turns.get(parent) ?? 0) + 1)
+  return { issuer: row.uuid ?? row, parent, turn: turns?.get(parent), startsTurn }
+}
 
 export function createTerminalResponseIndex(messages: Message[]) {
   const fragments = createAssistantFragmentIndex()
@@ -800,13 +843,18 @@ export function normalizeMessages(messages: Message[]): NormalizedMessage[] {
   // and remains true for all subsequent messages in the normalization process.
   let isNewChain = false
   const responseFor = createTerminalResponseIndex(messages)
+  // A transcript-only prompt can disappear before UI reordering.
+  const turns = new Map<string, number>()
   return messages.flatMap((message, position) => {
     const response = responseFor(message, position)
+    const source = message.type === 'progress' || message.type === 'attachment'
+      ? undefined
+      : toolSource(message, turns)
     switch (message.type) {
       case 'assistant': {
         isNewChain = isNewChain || message.message.content.length > 1
         return message.message.content.map((_, index) => {
-          const uuid = isNewChain
+          const uuid = isNewChain && message.uuid
             ? deriveUUID(message.uuid, index)
             : message.uuid
           return {
@@ -820,7 +868,8 @@ export function normalizeMessages(messages: Message[]): NormalizedMessage[] {
             isMeta: message.isMeta,
             isVirtual: message.isVirtual,
             requestId: message.requestId,
-            [sourceResponse]: response,
+            [sourceResponse]: response ?? deriveUUID(legacyTerminalID, position),
+            [sourceToolMessage]: _.type === 'tool_use' ? source : undefined,
             uuid,
             error: message.error,
             isApiErrorMessage: message.isApiErrorMessage,
@@ -839,7 +888,7 @@ export function normalizeMessages(messages: Message[]): NormalizedMessage[] {
         return [message]
       case 'user': {
         if (typeof message.message.content === 'string') {
-          const uuid = isNewChain ? deriveUUID(message.uuid, 0) : message.uuid
+          const uuid = isNewChain && message.uuid ? deriveUUID(message.uuid, 0) : message.uuid
           return [
             {
               ...message,
@@ -861,23 +910,27 @@ export function normalizeMessages(messages: Message[]): NormalizedMessage[] {
               ? message.imagePasteIds[imageIndex]
               : undefined
           if (isImage) imageIndex++
+          const content: [ContentBlockParam] = [_]
+          const row = createUserMessage({
+            content,
+            toolUseResult: message.toolUseResult,
+            sourceToolAssistantUUID: _.type === 'tool_result'
+              ? message.sourceToolAssistantUUID
+              : undefined,
+            mcpMeta: message.mcpMeta,
+            isMeta: message.isMeta,
+            isVisibleInTranscriptOnly: message.isVisibleInTranscriptOnly,
+            isVirtual: message.isVirtual,
+            timestamp: message.timestamp,
+            imagePasteIds: imageId !== undefined ? [imageId] : undefined,
+            origin: message.origin,
+          })
           return {
-            ...createUserMessage({
-              content: [_],
-              toolUseResult: message.toolUseResult,
-              sourceToolAssistantUUID: _.type === 'tool_result'
-                ? message.sourceToolAssistantUUID
-                : undefined,
-              mcpMeta: message.mcpMeta,
-              isMeta: message.isMeta,
-              isVisibleInTranscriptOnly: message.isVisibleInTranscriptOnly,
-              isVirtual: message.isVirtual,
-              timestamp: message.timestamp,
-              imagePasteIds: imageId !== undefined ? [imageId] : undefined,
-              origin: message.origin,
-            }),
-            uuid: isNewChain ? deriveUUID(message.uuid, index) : message.uuid,
-          } as NormalizedMessage
+            ...row,
+            message: { ...row.message, content },
+            [sourceToolMessage]: source,
+            uuid: isNewChain && message.uuid ? deriveUUID(message.uuid, index) : message.uuid,
+          }
         })
       }
     }
@@ -913,6 +966,173 @@ export function isToolUseResultMessage(
   )
 }
 
+type TerminalToolCall = {
+  message: AssistantMessage
+  block: ToolUseBlockParam
+  result?: NormalizedUserMessage
+  displayID?: string
+}
+
+// A response can span several assistant UUIDs, and splitting its blocks can
+// change each row's UUID. Only the issuing message identifies a receipt.
+function createTerminalToolIndex() {
+  const latest = new Map<string, TerminalToolCall>()
+  const displayIDs = new Set<string>()
+  const parents = new Map<string, {
+    issued: Map<string, Map<UUID | Message, TerminalToolCall>>
+    pending: Map<string, Set<TerminalToolCall>>
+    turn?: number
+  }>()
+
+  function scope(source: TerminalToolSource, parent?: ToolParent) {
+    const key = parent ? JSON.stringify([toolParentKey(parent), source.parent]) : source.parent
+    let state = parents.get(key)
+    if (!state) {
+      state = { issued: new Map(), pending: new Map() }
+      parents.set(key, state)
+    }
+    return state
+  }
+
+  function find(row: TerminalRow, id: string, parent?: ToolParent) {
+    const source = toolSource(row)
+    const { issued } = scope(source, parent)
+    const original = row[originalToolID]
+    if (original) {
+      const call = issued.get(original)?.get(source.issuer)
+      if (call) return call
+    }
+    return issued.get(id)?.get(source.issuer)
+  }
+
+  // Grouping and rendering both use the block ID. Give older occurrences a
+  // distinct display key on copies only, keeping the live ID for progress.
+  function displayID(call: TerminalToolCall) {
+    if (call.displayID) return call.displayID
+    if (latest.get(call.block.id) === call) return call.block.id
+    const { issuer } = toolSource(call.message)
+    let id = JSON.stringify([call.block.id, typeof issuer === 'string' ? issuer : displayIDs.size])
+    while (latest.has(id) || displayIDs.has(id)) id += ':'
+    displayIDs.add(id)
+    call.displayID = id
+    return id
+  }
+
+  function observe(row: NormalizedMessage | AssistantMessage, parent?: ToolParent) {
+    if (row.type === 'progress' || row.type === 'attachment') return
+    const source = toolSource(row)
+    const state = scope(source, parent)
+    const { issued, pending } = state
+    if (source.startsTurn || (source.turn !== undefined && state.turn !== source.turn)) {
+      pending.clear()
+      state.turn = source.turn
+    }
+    if (row.type === 'assistant') {
+      for (const block of row.message.content) {
+        if (block.type !== 'tool_use') continue
+        let calls = issued.get(block.id)
+        if (!calls) {
+          calls = new Map()
+          issued.set(block.id, calls)
+        }
+        const key = source.issuer
+        let call = calls.get(key)
+        if (!call) {
+          call = { message: row, block }
+          calls.set(key, call)
+          latest.set(block.id, call)
+          const open = pending.get(block.id)
+          if (open) open.add(call)
+          else pending.set(block.id, new Set([call]))
+        } else {
+          call.message = row
+          call.block = block
+        }
+      }
+    } else if (row.type === 'user') {
+      const result = row.message.content[0]
+      if (result.type !== 'tool_result') return
+      const id = result.tool_use_id
+      const open = pending.get(id)
+      const uuid = row.sourceToolAssistantUUID
+      // parentUuid is a transcript link. Never use it, or the last call,
+      // to guess between overlapping requests or replace an explicit result.
+      if (uuid == null && open?.size !== 1) return
+      const call = uuid == null ? open?.values().next().value : issued.get(id)?.get(uuid)
+      if (!call) return
+      call.result = row
+      open?.delete(call)
+      if (open?.size === 0) pending.delete(id)
+      return call
+    }
+  }
+  return { latest, find, observe, displayID }
+}
+
+function terminalResult(call: TerminalToolCall, id: string) {
+  const row = call.result
+  if (!row || id === call.block.id) return row
+  const block = row.message.content[0]
+  if (block.type !== 'tool_result') return
+  return {
+    ...row,
+    message: { ...row.message, content: [{ ...block, tool_use_id: id }] },
+  } satisfies NormalizedUserMessage
+}
+
+// AgentTool renders the progress rows themselves, in arrival order. Give its
+// lookup and the rendered blocks the same IDs without editing the live stream.
+function projectChildProgress(updates: ProgressMessage[]) {
+  if (!updates.some(({ data }) => data.type === 'agent_progress' || data.type === 'skill_progress')) {
+    return updates
+  }
+  const tools = createTerminalToolIndex()
+  const receipts = new Map<ProgressMessage, TerminalToolCall>()
+  for (const update of updates) {
+    const { data } = update
+    if (data.type !== 'agent_progress' && data.type !== 'skill_progress') continue
+    const call = tools.observe(data.message, data)
+    if (call) receipts.set(update, call)
+  }
+  if (!tools.latest.size) return updates
+
+  const projected: ProgressMessage[] = []
+  for (const update of updates) {
+    const { data } = update
+    if (data.type !== 'agent_progress' && data.type !== 'skill_progress') {
+      projected.push(update)
+      continue
+    }
+    const row = data.message
+    if (row.type === 'user' && row.message.content[0].type === 'tool_result') {
+      const call = receipts.get(update)
+      if (!call || call.result !== row) continue
+      const message = terminalResult(call, tools.displayID(call))!
+      projected.push(message === row ? update : { ...update, data: { ...data, message } })
+      continue
+    }
+    if (row.type === 'assistant') {
+      let content: BetaContentBlock[] | undefined
+      for (const [index, block] of row.message.content.entries()) {
+        if (block.type !== 'tool_use') continue
+        const call = tools.find(row, block.id, data)
+        if (!call || tools.latest.get(block.id) === call) continue
+        content ??= row.message.content.slice()
+        content[index] = { ...block, id: tools.displayID(call) }
+      }
+      if (content) {
+        const projectedData: Progress = data.type === 'agent_progress'
+          ? { ...data, message: { ...row, message: { ...row.message, content } } }
+          : { ...data, message: { ...row, message: { ...row.message, content: [content[0]!] } } }
+        projected.push({ ...update, data: projectedData })
+        continue
+      }
+    }
+    projected.push(update)
+  }
+  return projected
+}
+
 // Re-order, to move result messages to be after their tool use messages
 export function reorderMessagesInUI(
   messages: (
@@ -928,117 +1148,52 @@ export function reorderMessagesInUI(
   | AttachmentMessage
   | SystemMessage
 )[] {
-  // Maps tool use ID to its related messages
-  const toolUseGroups = new Map<
-    string,
-    {
-      toolUse: ToolUseRequestMessage | null
-      preHooks: AttachmentMessage[]
-      toolResult: NormalizedUserMessage | null
-      postHooks: AttachmentMessage[]
-    }
-  >()
-
-  // First pass: group messages by tool use ID
+  const tools = createTerminalToolIndex()
+  const hooks = new Map<TerminalToolCall | string, {
+    pre: AttachmentMessage[]
+    post: AttachmentMessage[]
+  }>()
   for (const message of messages) {
-    // Handle tool use messages
-    if (isToolUseRequestMessage(message)) {
-      const toolUseID = message.message.content[0]?.id
-      if (toolUseID) {
-        if (!toolUseGroups.has(toolUseID)) {
-          toolUseGroups.set(toolUseID, {
-            toolUse: null,
-            preHooks: [],
-            toolResult: null,
-            postHooks: [],
-          })
-        }
-        toolUseGroups.get(toolUseID)!.toolUse = message
-      }
-      continue
+    tools.observe(message)
+    if (!isHookAttachmentMessage(message)) continue
+    const { toolUseID, hookEvent } = message.attachment
+    if (hookEvent !== 'PreToolUse' && hookEvent !== 'PostToolUse') continue
+    const key = tools.latest.get(toolUseID) ?? toolUseID
+    let group = hooks.get(key)
+    if (!group) {
+      group = { pre: [], post: [] }
+      hooks.set(key, group)
     }
-
-    // Handle pre-tool-use hooks
-    if (
-      isHookAttachmentMessage(message) &&
-      message.attachment.hookEvent === 'PreToolUse'
-    ) {
-      const toolUseID = message.attachment.toolUseID
-      if (!toolUseGroups.has(toolUseID)) {
-        toolUseGroups.set(toolUseID, {
-          toolUse: null,
-          preHooks: [],
-          toolResult: null,
-          postHooks: [],
-        })
-      }
-      toolUseGroups.get(toolUseID)!.preHooks.push(message)
-      continue
-    }
-
-    // Handle tool results
-    if (
-      message.type === 'user' &&
-      message.message.content[0]?.type === 'tool_result'
-    ) {
-      const toolUseID = message.message.content[0].tool_use_id
-      if (!toolUseGroups.has(toolUseID)) {
-        toolUseGroups.set(toolUseID, {
-          toolUse: null,
-          preHooks: [],
-          toolResult: null,
-          postHooks: [],
-        })
-      }
-      toolUseGroups.get(toolUseID)!.toolResult = message
-      continue
-    }
-
-    // Handle post-tool-use hooks
-    if (
-      isHookAttachmentMessage(message) &&
-      message.attachment.hookEvent === 'PostToolUse'
-    ) {
-      const toolUseID = message.attachment.toolUseID
-      if (!toolUseGroups.has(toolUseID)) {
-        toolUseGroups.set(toolUseID, {
-          toolUse: null,
-          preHooks: [],
-          toolResult: null,
-          postHooks: [],
-        })
-      }
-      toolUseGroups.get(toolUseID)!.postHooks.push(message)
-      continue
-    }
+    if (hookEvent === 'PreToolUse') group.pre.push(message)
+    else group.post.push(message)
   }
 
-  // Second pass: reconstruct the message list in the correct order
-  const result: (
-    | NormalizedUserMessage
-    | NormalizedAssistantMessage
-    | AttachmentMessage
-    | SystemMessage
-  )[] = []
-  const processedToolUses = new Set<string>()
-
+  const result: typeof messages = []
   for (const message of messages) {
-    // Check if this is a tool use
     if (isToolUseRequestMessage(message)) {
-      const toolUseID = message.message.content[0]?.id
-      if (toolUseID && !processedToolUses.has(toolUseID)) {
-        processedToolUses.add(toolUseID)
-        const group = toolUseGroups.get(toolUseID)
-        if (group && group.toolUse) {
-          // Output in order: tool use, pre hooks, tool result, post hooks
-          result.push(group.toolUse)
-          result.push(...group.preHooks)
-          if (group.toolResult) {
-            result.push(group.toolResult)
-          }
-          result.push(...group.postHooks)
-        }
+      const block = message.message.content[0]
+      const call = tools.find(message, block.id)
+      if (!call || call.message !== message || !block.id) continue
+      const id = tools.displayID(call)
+      if (id !== block.id) {
+        const historical = {
+          ...message,
+          [originalToolID]: block.id,
+          message: { ...message.message, content: [{ ...block, id }] },
+        } satisfies NormalizedAssistantMessage & { [originalToolID]: string }
+        result.push(historical)
+      } else {
+        result.push(message)
       }
+      const early = hooks.get(block.id)
+      const group = hooks.get(call)
+      if (early) result.push(...early.pre)
+      if (group) result.push(...group.pre)
+      const receipt = terminalResult(call, id)
+      if (receipt) result.push(receipt)
+      if (early) result.push(...early.post)
+      if (group) result.push(...group.post)
+      hooks.delete(block.id)
       continue
     }
 
@@ -1080,11 +1235,20 @@ export function reorderMessagesInUI(
     result.push(message)
   }
 
-  // Filter to keep only the last api error message
+  // Legacy rows can lack a UUID. Supply a render key only after matching,
+  // so it can never be mistaken for a real issuing assistant UUID.
   const last = result.at(-1)
-  return result.filter(
-    _ => _.type !== 'system' || _.subtype !== 'api_error' || _ === last,
-  )
+  const visible: typeof result = []
+  for (const row of result) {
+    if (row.type === 'system' && row.subtype === 'api_error' && row !== last) continue
+    if (row.uuid) {
+      visible.push(row)
+    } else {
+      const uuid = deriveUUID(legacyTerminalID, visible.length)
+      visible.push({ ...row, uuid })
+    }
+  }
+  return visible
 }
 
 function isHookAttachmentMessage(
@@ -1203,28 +1367,36 @@ export type MessageLookups = {
   erroredToolUseIDs: Set<string>
 }
 
-function indexToolUses(messages: Message[]) {
+function indexToolUses(messages: Message[], tools?: ReturnType<typeof createTerminalToolIndex>) {
   const responseFor = createTerminalResponseIndex(messages)
-  const toolsByResponse = new Map<UUID, Set<string>>()
+  const toolsByResponse = new Map<UUID | Message, Set<string>>()
   const siblingToolUseIDs = new Map<string, Set<string>>()
   const toolUseByToolUseID = new Map<string, ToolUseBlockParam>()
+  const toolResultByToolUseID = new Map<string, NormalizedMessage>()
   let lastResponse: UUID | undefined
   for (const [index, msg] of messages.entries()) {
     lastResponse = responseFor(msg, index)
-    if (msg.type !== 'assistant' || lastResponse === undefined) continue
+    if (msg.type !== 'assistant') continue
     for (const content of msg.message.content) {
       if (content.type !== 'tool_use') continue
-      let siblings = toolsByResponse.get(lastResponse)
+      const response = lastResponse ?? toolSource(msg).issuer
+      let siblings = toolsByResponse.get(response)
       if (!siblings) {
         siblings = new Set()
-        toolsByResponse.set(lastResponse, siblings)
+        toolsByResponse.set(response, siblings)
       }
       siblings.add(content.id)
       siblingToolUseIDs.set(content.id, siblings)
       toolUseByToolUseID.set(content.id, content)
+      if (tools) {
+        const call = tools.find(msg, content.id)
+        const receipt = call && terminalResult(call, content.id)
+        if (receipt) toolResultByToolUseID.set(content.id, receipt)
+        else toolResultByToolUseID.delete(content.id)
+      }
     }
   }
-  return { siblingToolUseIDs, toolUseByToolUseID, lastResponse }
+  return { siblingToolUseIDs, toolUseByToolUseID, toolResultByToolUseID, lastResponse }
 }
 
 /**
@@ -1238,29 +1410,29 @@ export function buildMessageLookups(
   normalizedMessages: NormalizedMessage[],
   messages: Message[],
 ): MessageLookups {
-  const { siblingToolUseIDs, toolUseByToolUseID, lastResponse } = indexToolUses(messages)
-
   // Single pass over normalizedMessages to build progress, hook, and tool result lookups
-  const progressMessagesByToolUseID = new Map<string, ProgressMessage[]>()
+  const progressByCall = new Map<TerminalToolCall | string, ProgressMessage[]>()
   const inProgressHookCounts = new Map<string, Map<HookEvent, number>>()
   // Track unique hook names per (toolUseID, hookEvent) to match getResolvedHookCount behavior.
   // A single hook can produce multiple attachment messages (e.g., hook_success + hook_additional_context),
   // so we deduplicate by hookName.
   const resolvedHookNames = new Map<string, Map<HookEvent, Set<string>>>()
-  const toolResultByToolUseID = new Map<string, NormalizedMessage>()
+  const tools = createTerminalToolIndex()
   // Track resolved/errored tool use IDs (replaces separate useMemos in Messages.tsx)
   const resolvedToolUseIDs = new Set<string>()
   const erroredToolUseIDs = new Set<string>()
 
   for (const msg of normalizedMessages) {
+    tools.observe(msg)
     if (msg.type === 'progress') {
       // Build progress messages lookup
       const toolUseID = msg.parentToolUseID
-      const existing = progressMessagesByToolUseID.get(toolUseID)
+      const key = tools.latest.get(toolUseID) ?? toolUseID
+      const existing = progressByCall.get(key)
       if (existing) {
         existing.push(msg)
       } else {
-        progressMessagesByToolUseID.set(toolUseID, [msg])
+        progressByCall.set(key, [msg])
       }
 
       // Count in-progress hooks
@@ -1272,19 +1444,6 @@ export function buildMessageLookups(
           inProgressHookCounts.set(toolUseID, byHookEvent)
         }
         byHookEvent.set(hookEvent, (byHookEvent.get(hookEvent) ?? 0) + 1)
-      }
-    }
-
-    // Build tool result lookup and resolved/errored sets
-    if (msg.type === 'user') {
-      for (const content of msg.message.content) {
-        if (content.type === 'tool_result') {
-          toolResultByToolUseID.set(content.tool_use_id, msg)
-          resolvedToolUseIDs.add(content.tool_use_id)
-          if (content.is_error) {
-            erroredToolUseIDs.add(content.tool_use_id)
-          }
-        }
       }
     }
 
@@ -1331,6 +1490,20 @@ export function buildMessageLookups(
         names.add(hookName)
       }
     }
+  }
+
+  const { siblingToolUseIDs, toolUseByToolUseID, toolResultByToolUseID, lastResponse } =
+    indexToolUses(messages, tools)
+  const progressMessagesByToolUseID = new Map<string, ProgressMessage[]>()
+  for (const [call, updates] of progressByCall) {
+    const id = typeof call === 'string' ? call : tools.displayID(call)
+    progressMessagesByToolUseID.set(id, projectChildProgress(updates))
+  }
+  for (const [id, receipt] of toolResultByToolUseID) {
+    resolvedToolUseIDs.add(id)
+    if (receipt.type !== 'user') continue
+    const block = receipt.message.content[0]
+    if (block.type === 'tool_result' && block.is_error) erroredToolUseIDs.add(id)
   }
 
   // Convert resolved hook name sets to counts
@@ -1409,35 +1582,24 @@ export const EMPTY_STRING_SET: ReadonlySet<string> = Object.freeze(
  * `AssistantMessage | NormalizedUserMessage`.
  */
 export function buildSubagentLookups(
-  messages: { message: AssistantMessage | NormalizedUserMessage }[],
+  messages: (ToolParent & { message: AssistantMessage | NormalizedUserMessage })[],
 ): { lookups: MessageLookups; inProgressToolUseIDs: Set<string> } {
+  const tools = createTerminalToolIndex()
+  for (const frame of messages) tools.observe(frame.message, frame)
+
   const toolUseByToolUseID = new Map<string, ToolUseBlockParam>()
+  const toolResultByToolUseID = new Map<string, NormalizedMessage>()
   const resolvedToolUseIDs = new Set<string>()
-  const toolResultByToolUseID = new Map<
-    string,
-    NormalizedUserMessage & { type: 'user' }
-  >()
-
-  for (const { message: msg } of messages) {
-    if (msg.type === 'assistant') {
-      for (const content of msg.message.content) {
-        if (content.type === 'tool_use') {
-          toolUseByToolUseID.set(content.id, content as ToolUseBlockParam)
-        }
-      }
-    } else if (msg.type === 'user') {
-      for (const content of msg.message.content) {
-        if (content.type === 'tool_result') {
-          resolvedToolUseIDs.add(content.tool_use_id)
-          toolResultByToolUseID.set(content.tool_use_id, msg)
-        }
-      }
-    }
-  }
-
+  const erroredToolUseIDs = new Set<string>()
   const inProgressToolUseIDs = new Set<string>()
-  for (const id of toolUseByToolUseID.keys()) {
-    if (!resolvedToolUseIDs.has(id)) {
+  for (const [id, call] of tools.latest) {
+    toolUseByToolUseID.set(id, call.block)
+    if (call.result) {
+      resolvedToolUseIDs.add(id)
+      toolResultByToolUseID.set(id, call.result)
+      const block = call.result.message.content[0]
+      if (block.type === 'tool_result' && block.is_error) erroredToolUseIDs.add(id)
+    } else {
       inProgressToolUseIDs.add(id)
     }
   }
@@ -1447,6 +1609,7 @@ export function buildSubagentLookups(
       ...EMPTY_LOOKUPS,
       toolUseByToolUseID,
       resolvedToolUseIDs,
+      erroredToolUseIDs,
       toolResultByToolUseID,
     },
     inProgressToolUseIDs,
