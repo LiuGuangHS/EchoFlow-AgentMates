@@ -64,14 +64,16 @@ export default function SpreadsheetSurface({
 }: SpreadsheetSurfaceProps) {
   const t = useTranslation()
   const delimited = delimitedFormatOf(path)
-  const { current, error, retry } = useSpreadsheetDocument(engine, blob, delimited)
+  const { current: workbook, error, retry } = useSpreadsheetDocument(engine, blob, delimited)
+  const current = workbook?.document
   // A reference to a line of the file (`data.csv:12`) is about its text, so it opens there.
   const [view, setView] = useState<DelimitedView>(delimited && source?.reveal ? 'source' : 'table')
   const showSource = delimited !== undefined && source !== undefined && view === 'source'
 
-  const { selected, grid, gridName, error: gridError } = useSheetGrid(current, sheet)
-  // The sheet asked for is the one on screen. While it is not, the last one stays up.
-  const onScreen = selected !== null && gridName === selected.name
+  const { selected, grid, gridName, gridBlob, error: gridError } = useSheetGrid(workbook, sheet)
+  // The previous version of the same sheet stays readable, but annotations belong to the new bytes.
+  const sameSheet = selected !== null && gridName === selected.name
+  const ready = sameSheet && gridBlob === blob
 
   // ---- scroll: one position per sheet, and back where it was when the panel returns ----
 
@@ -138,15 +140,17 @@ export default function SpreadsheetSurface({
       : <PanelMessage busy message={t('workspace.document.loading')} />
   } else if (!selected) {
     cover = <PanelMessage icon={Table} message={t('workspace.sheet.empty')} />
-  } else if (!onScreen) {
+  } else if (!sameSheet) {
     if (gridError) cover = <DocumentFailure message={failureMessage(gridError, t)} absolutePath={absolutePath} />
     else if (grid === null) cover = <PanelMessage busy message={t('workspace.document.loading')} />
   } else if (grid && (grid.rows === 0 || grid.columns === 0)) {
     cover = <PanelMessage icon={Table} message={t('workspace.sheet.empty')} />
   }
 
-  // A newer version that would not open, or would not read, leaves the last good one up.
-  const refreshFailure = current ? (error ?? (onScreen ? gridError : null)) : null
+  // A failed sheet belongs to the workbook that read it, even as a newer version starts opening.
+  const sheetFailure = sameSheet && workbook?.blob === blob ? gridError : null
+  const refreshFailure = current ? error ?? sheetFailure : null
+  const busy = selected !== null && (sameSheet ? !ready && !refreshFailure : !gridError)
 
   const viewToggle = delimited && source
     ? (
@@ -203,15 +207,17 @@ export default function SpreadsheetSurface({
           data-workspace-scroll-surface="deferred"
           role="tabpanel"
           aria-label={gridName ?? fileNameOf(path)}
-          aria-busy={selected !== null && !onScreen && !gridError}
+          aria-busy={busy}
           aria-hidden={cover ? true : undefined}
           tabIndex={cover ? -1 : 0}
           onScroll={(event) => {
             lastScroll.current = { top: event.currentTarget.scrollTop, left: event.currentTarget.scrollLeft }
+            // The reader can keep scrolling the old sheet after choosing the next tab.
+            if (placed.current !== null) leftAt.current.set(placed.current, lastScroll.current)
           }}
           className="absolute inset-0 overflow-auto bg-[var(--color-surface)] outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--color-border-focus)]"
         >
-          {grid && gridName !== null ? <SheetGrid key={gridName} grid={grid} label={gridName} selectionResetKey={blob} onAnnotate={onScreen ? onAnnotate : undefined} /> : null}
+          {grid && gridName !== null ? <SheetGrid key={gridName} grid={grid} label={gridName} selectionResetKey={blob} onAnnotate={ready ? onAnnotate : undefined} /> : null}
         </div>
         {cover ? <div className="absolute inset-0 bg-[var(--color-surface)]">{cover}</div> : null}
       </div>

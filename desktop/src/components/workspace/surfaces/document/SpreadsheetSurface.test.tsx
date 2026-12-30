@@ -260,18 +260,34 @@ describe('SpreadsheetSurface', () => {
       await act(async () => reads[0]!.finish())
       await screen.findByRole('cell', { name: 'Rent' })
 
-      fireEvent.click(tab('Notes'))
+      const panel = screen.getByRole('tabpanel', { name: 'Budget' })
+      scrollTo(74, 10)
+      tab('Budget').focus()
+      fireEvent.keyDown(tab('Budget'), { key: 'ArrowRight' })
       await waitFor(() => expect(reads).toHaveLength(2))
 
       // The reader is not shown a blank page while a sheet of any size is read.
+      expect(tab('Notes')).toHaveFocus()
+      expect(tab('Notes')).toHaveAttribute('aria-selected', 'true')
+      expect(screen.getByRole('tabpanel', { name: 'Budget' })).toBe(panel)
       expect(screen.getByRole('cell', { name: 'Rent' })).toBeInTheDocument()
       expect(scroller()).toHaveAttribute('aria-busy', 'true')
       expect(screen.queryByText('Loading document...')).not.toBeInTheDocument()
+      scrollTo(133, 21)
 
       await act(async () => reads[1]!.finish())
       await screen.findByRole('cell', { name: 'the milk' })
       expect(screen.queryByRole('cell', { name: 'Rent' })).not.toBeInTheDocument()
       expect(scroller()).toHaveAttribute('aria-busy', 'false')
+      expect(screen.getByRole('tabpanel', { name: 'Notes' })).toBe(panel)
+      expect(tab('Notes')).toHaveFocus()
+      expect(panel.scrollTop).toBe(0)
+
+      fireEvent.keyDown(tab('Notes'), { key: 'ArrowLeft' })
+      expect(screen.getByRole('tabpanel', { name: 'Budget' })).toBe(panel)
+      expect(tab('Budget')).toHaveFocus()
+      expect([panel.scrollTop, panel.scrollLeft]).toEqual([133, 21])
+      expect(reads).toHaveLength(2)
     })
 
     it('goes back to a sheet it has read without reading it again', async () => {
@@ -366,8 +382,8 @@ describe('SpreadsheetSurface', () => {
   })
 
   describe('when one sheet cannot be read', () => {
-    async function opened() {
-      const fake = createFakeSpreadsheetEngine({ sheets: WORKBOOK })
+    async function opened(sheets = WORKBOOK) {
+      const fake = createFakeSpreadsheetEngine({ sheets })
       render(<Surface engine={fake.engine} />)
       await waitFor(() => expect(fake.opens).toHaveLength(1))
       await act(async () => fake.opens[0]!.finish())
@@ -388,6 +404,28 @@ describe('SpreadsheetSurface', () => {
 
       expect(await screen.findByRole('cell', { name: 'the milk' })).toBeInTheDocument()
       expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    })
+
+    it('clears a failed read when retrying before another sheet has arrived', async () => {
+      const { reads } = await opened([BUDGET, NOTES, { ...SCRATCH, hidden: false }])
+      await act(async () => reads[0]!.finish())
+      const panel = screen.getByRole('tabpanel', { name: 'Budget' })
+      fireEvent.click(tab('Notes'))
+      await act(async () => reads[1]!.fail(new SpreadsheetError('invalid', 'bad sheet')))
+      expect(screen.getByRole('alert')).toBeInTheDocument()
+      expect(panel).toHaveAttribute('aria-hidden', 'true')
+
+      fireEvent.click(tab('Scratch'))
+      fireEvent.click(tab('Notes'))
+      await act(async () => reads[2]!.finish())
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+      expect(screen.getByRole('tabpanel', { name: 'Budget' })).toBe(panel)
+      expect(panel).toHaveAttribute('aria-busy', 'true')
+      expect(screen.getByRole('cell', { name: 'Rent' })).toBeInTheDocument()
+      await act(async () => reads[3]!.finish())
+      expect(screen.getByRole('tabpanel', { name: 'Notes' })).toBe(panel)
+      expect(panel).toHaveAttribute('aria-busy', 'false')
+      expect(reads.map((read) => read.index)).toEqual([0, 1, 2, 1])
     })
 
     it('covers the sheet that was on show with the failure, and uncovers it on going back', async () => {
@@ -416,16 +454,45 @@ describe('SpreadsheetSurface', () => {
     const blobA = blobWithBytes([1], 'application/octet-stream')
     const blobB = blobWithBytes([2], 'application/octet-stream')
 
-    async function firstVersion(sheets = WORKBOOK) {
-      const fake = createFakeSpreadsheetEngine({ sheets })
-      const view = render(<Surface engine={fake.engine} blob={blobA} />)
+    async function firstVersion(onAnnotate?: SurfaceProps['onAnnotate']) {
+      const fake = createFakeSpreadsheetEngine({ sheets: WORKBOOK })
+      const view = render(<Surface engine={fake.engine} blob={blobA} onAnnotate={onAnnotate} />)
       await waitFor(() => expect(fake.opens).toHaveLength(1))
       await act(async () => fake.opens[0]!.finish())
       await waitFor(() => expect(fake.reads).toHaveLength(1))
       await act(async () => fake.reads[0]!.finish())
-      await screen.findByRole('cell', { name: 'Rent' })
+      if (onAnnotate) await screen.findByRole('gridcell', { name: 'A2: Rent' })
+      else await screen.findByRole('cell', { name: 'Rent' })
       return { ...view, ...fake }
     }
+
+    it('keeps a same-name sheet read-only until its replacement is on screen', async () => {
+      const onAnnotate = vi.fn()
+      const { rerender, engine, opens, reads, setSheets } = await firstVersion(onAnnotate)
+      const panel = scroller()
+      fireEvent.click(screen.getByRole('gridcell', { name: 'B2: 1200' }))
+      setSheets([{ name: 'Budget', grid: gridOf([['Item', 'Cost'], ['Rent', 1300]]) }, NOTES])
+      rerender(<Surface engine={engine} blob={blobB} onAnnotate={onAnnotate} />)
+      await waitFor(() => expect(opens).toHaveLength(2))
+
+      const expectOldSheet = () => {
+        expect(screen.getByRole('tabpanel', { name: 'Budget' })).toBe(panel)
+        expect(panel).toHaveAttribute('aria-busy', 'true')
+        expect(screen.getByRole('cell', { name: '1200' })).toBeInTheDocument()
+        expect(screen.queryByRole('button', { name: 'Add comment' })).not.toBeInTheDocument()
+      }
+      expectOldSheet()
+      await act(async () => opens[1]!.finish())
+      expectOldSheet()
+      await act(async () => reads[1]!.finish())
+
+      expect(scroller()).toBe(panel)
+      expect(panel).toHaveAttribute('aria-busy', 'false')
+      expect(screen.getByRole('button', { name: 'Add comment' })).toBeDisabled()
+      fireEvent.click(screen.getByRole('gridcell', { name: 'B2: 1300' }))
+      fireEvent.click(screen.getByRole('button', { name: 'Add comment' }))
+      expect(onAnnotate).toHaveBeenCalledExactlyOnceWith({ text: '1300', location: 'Budget!B2' })
+    })
 
     it('keeps the version on show while the next one opens, without a word about loading', async () => {
       const { rerender, engine, opens } = await firstVersion()
@@ -513,30 +580,45 @@ describe('SpreadsheetSurface', () => {
     })
 
     it('keeps the last good version, and says why, when the new one will not open', async () => {
-      const { rerender, engine, opens } = await firstVersion()
+      const onAnnotate = vi.fn()
+      const { rerender, engine, opens } = await firstVersion(onAnnotate)
 
-      rerender(<Surface engine={engine} blob={blobB} />)
+      rerender(<Surface engine={engine} blob={blobB} onAnnotate={onAnnotate} />)
       await waitFor(() => expect(opens).toHaveLength(2))
       await act(async () => opens[1]!.fail(new SpreadsheetError('invalid', 'unzip failed: incomplete file')))
 
       // The agent was mid-write. The reader's page survives it.
+      expect(scroller()).toHaveAttribute('aria-busy', 'false')
+      expect(screen.queryByRole('button', { name: 'Add comment' })).not.toBeInTheDocument()
       expect(screen.getByRole('cell', { name: 'Rent' })).toBeInTheDocument()
       expect(await screen.findByRole('status')).toHaveTextContent('Showing the last loaded version — refresh failed: This document could not be displayed.')
       expect(screen.queryByRole('alert')).not.toBeInTheDocument()
     })
 
     it('keeps the last good version when the new one opens but its sheet will not read', async () => {
-      const { rerender, engine, opens, reads } = await firstVersion()
+      const onAnnotate = vi.fn()
+      const { rerender, engine, opens, reads } = await firstVersion(onAnnotate)
 
-      rerender(<Surface engine={engine} blob={blobB} />)
+      rerender(<Surface engine={engine} blob={blobB} onAnnotate={onAnnotate} />)
       await waitFor(() => expect(opens).toHaveLength(2))
       await act(async () => opens[1]!.finish())
       await waitFor(() => expect(reads).toHaveLength(2))
       await act(async () => reads[1]!.fail(new SpreadsheetError('invalid', 'half a sheet')))
 
+      expect(scroller()).toHaveAttribute('aria-busy', 'false')
+      expect(screen.queryByRole('button', { name: 'Add comment' })).not.toBeInTheDocument()
       expect(screen.getByRole('cell', { name: 'Rent' })).toBeInTheDocument()
       expect(await screen.findByRole('status')).toHaveTextContent('refresh failed')
       expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+
+      rerender(<Surface engine={engine} blob={xlsxBlob} onAnnotate={onAnnotate} />)
+      await waitFor(() => expect(opens).toHaveLength(3))
+      expect(scroller()).toHaveAttribute('aria-busy', 'true')
+      expect(screen.queryByText(/refresh failed/)).not.toBeInTheDocument()
+      await act(async () => opens[2]!.finish())
+      await act(async () => reads[2]!.finish())
+      expect(scroller()).toHaveAttribute('aria-busy', 'false')
+      expect(screen.getByRole('gridcell', { name: 'A2: Rent' })).toBeInTheDocument()
     })
 
     it('forgets the failure once a version opens', async () => {

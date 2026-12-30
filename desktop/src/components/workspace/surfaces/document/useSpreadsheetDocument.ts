@@ -8,12 +8,14 @@ import {
   type SpreadsheetEngine,
 } from './spreadsheetEngine'
 
+type OpenWorkbook = { document: SpreadsheetDocument; blob: Blob }
+
 export type SpreadsheetDocumentState = {
   /**
    * The workbook to show. It stays in place while a newer version of the same file opens,
    * and is only replaced once the new one is ready.
    */
-  current: SpreadsheetDocument | null
+  current: OpenWorkbook | null
   /**
    * Why the newest version could not be opened. With `current` set, that is the previous
    * version, still on screen; without, there is nothing to show.
@@ -40,7 +42,7 @@ export function useSpreadsheetDocument(
   blob: Blob,
   delimited?: DelimitedFormat,
 ): SpreadsheetDocumentState {
-  const [current, setCurrent] = useState<SpreadsheetDocument | null>(null)
+  const [current, setCurrent] = useState<OpenWorkbook | null>(null)
   const [error, setError] = useState<SpreadsheetError | null>(null)
   const [attempt, setAttempt] = useState(0)
 
@@ -53,7 +55,7 @@ export function useSpreadsheetDocument(
         // Our own copy of the bytes: the Blob is held for the next tab switch.
         const bytes = new Uint8Array(await blob.arrayBuffer())
         const document = await engine.open(bytes, delimited ? { delimited } : undefined)
-        if (!superseded) setCurrent(document)
+        if (!superseded) setCurrent({ document, blob })
       } catch (reason) {
         if (!superseded) setError(toSpreadsheetError(reason))
       }
@@ -82,12 +84,14 @@ export type SheetGridState = {
    * have a sheet added in front, and the sheet on screen is still the same sheet.
    */
   gridName: string | null
+  /** The bytes behind the visible cells, even while a same-name replacement is being read. */
+  gridBlob: Blob | null
   /** The selected sheet could not be read. */
   error: SpreadsheetError | null
 }
 
 /**
- * Choose a sheet of `document` and read it. Sheets already read are kept, so switching back to
+ * Choose a sheet of `workbook` and read it. Sheets already read are kept, so switching back to
  * one is instant; and the sheet on screen is not blanked while the next is read, which for a
  * sheet of any size is a beat during which the panel would otherwise flash empty.
  *
@@ -95,23 +99,26 @@ export type SheetGridState = {
  * happens to be first is the one they are on, and a sheet inserted in front of it by the next
  * version of the file does not move them.
  */
-export function useSheetGrid(document: SpreadsheetDocument | null, preferred: string | undefined): SheetGridState {
+export function useSheetGrid(workbook: OpenWorkbook | null, preferred: string | undefined): SheetGridState {
   const cache = useRef(new WeakMap<SpreadsheetDocument, Map<number, Grid>>())
-  const [shown, setShown] = useState<{ grid: Grid; name: string } | null>(null)
+  const [shown, setShown] = useState<{ grid: Grid; name: string; blob: Blob } | null>(null)
   const [failure, setFailure] = useState<{ document: SpreadsheetDocument; index: number; error: SpreadsheetError } | null>(null)
 
+  const document = workbook?.document
+  const blob = workbook?.blob
   const wanted = preferred ?? shown?.name
   const selected = document ? (document.sheets.find((sheet) => sheet.name === wanted) ?? document.sheets[0] ?? null) : null
   const index = selected?.index ?? null
   const name = selected?.name ?? null
 
   useEffect(() => {
-    if (!document || index === null || name === null) return
+    // Switching away and retrying can start a fresh read before any other sheet succeeds.
+    setFailure(null)
+    if (!document || !blob || index === null || name === null) return
     let superseded = false
     const known = cache.current.get(document)?.get(index)
     if (known) {
-      setShown({ grid: known, name })
-      setFailure(null)
+      setShown({ grid: known, name, blob })
       return
     }
     void (async () => {
@@ -121,8 +128,7 @@ export function useSheetGrid(document: SpreadsheetDocument | null, preferred: st
         const forDocument = cache.current.get(document) ?? new Map<number, Grid>()
         forDocument.set(index, grid)
         cache.current.set(document, forDocument)
-        setShown({ grid, name })
-        setFailure(null)
+        setShown({ grid, name, blob })
       } catch (reason) {
         if (!superseded) setFailure({ document, index, error: toSpreadsheetError(reason) })
       }
@@ -130,12 +136,13 @@ export function useSheetGrid(document: SpreadsheetDocument | null, preferred: st
     return () => {
       superseded = true
     }
-  }, [document, index, name])
+  }, [document, blob, index, name])
 
   return {
     selected,
     grid: shown?.grid ?? null,
     gridName: shown?.name ?? null,
+    gridBlob: shown?.blob ?? null,
     error: failure && failure.document === document && failure.index === index ? failure.error : null,
   }
 }
