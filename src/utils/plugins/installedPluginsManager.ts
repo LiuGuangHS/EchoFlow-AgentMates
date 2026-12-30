@@ -18,15 +18,12 @@ import { logForDebugging } from '../debug.js'
 import { errorMessage, isENOENT, toError } from '../errors.js'
 import { getFsImplementation } from '../fsOperations.js'
 import { logError } from '../log.js'
-import {
-  jsonParse,
-  jsonStringify,
-  writeFileSync_DEPRECATED,
-} from '../slowOperations.js'
+import { jsonParse } from '../slowOperations.js'
+import { commitPluginRegistry, parsePluginRegistry, readPluginRegistry } from './pluginRegistry.js'
 import { getPluginsDirectory } from './pluginDirectories.js'
 import {
   type InstalledPlugin,
-  InstalledPluginsFileSchemaV1,
+  InstalledPluginsFileSchema,
   InstalledPluginsFileSchemaV2,
   type InstalledPluginsFileV1,
   type InstalledPluginsFileV2,
@@ -41,7 +38,6 @@ type InstalledPluginsMapV2 = Record<string, PluginInstallationEntry[]>
 export type PersistableScope = Exclude<PluginScope, never> // All scopes are persistable in the schema
 
 import { getOriginalCwd } from '../../bootstrap/state.js'
-import { getCwd } from '../cwd.js'
 import { getHeadForDir } from '../git/gitFilesystem.js'
 import type { EditableSettingSource } from '../settings/constants.js'
 import {
@@ -53,7 +49,9 @@ import {
   parsePluginIdentifier,
   settingSourceToScope,
 } from './pluginIdentifier.js'
-import { getPluginCachePath, getVersionedCachePath } from './pluginLoader.js'
+import { getLegacyCachePath, getPluginCachePath, getVersionedCachePath, hasPluginPayload, resolvePluginPath } from './pluginLoader.js'
+import { getMarketplaceDirectory, validatePathWithinBase } from './pluginInstallationHelpers.js'
+import { isPluginZipCacheEnabled } from './zipCache.js'
 
 // Migration state to prevent running migration multiple times per session
 let migrationCompleted = false
@@ -79,10 +77,7 @@ export function getInstalledPluginsFilePath(): string {
   return join(getPluginsDirectory(), 'installed_plugins.json')
 }
 
-/**
- * Get the path to the legacy installed_plugins_v2.json file.
- * Used only during migration to consolidate into single file.
- */
+/** Path of the pre-consolidation V2 registry. */
 export function getInstalledPluginsV2FilePath(): string {
   return join(getPluginsDirectory(), 'installed_plugins_v2.json')
 }
@@ -102,13 +97,22 @@ export function clearInstalledPluginsCache(): void {
   logForDebugging('Cleared installed plugins cache')
 }
 
+/** Browsing and startup must agree on whether the legacy file is authoritative. */
+function parseLegacyRegistry(legacy: Buffer, main?: InstalledPluginsFileV1): InstalledPluginsFileV2 {
+  const data = InstalledPluginsFileSchemaV2().parse(parsePluginRegistry(legacy))
+  if (main && (Object.keys(main.plugins).length || Object.keys(main).length > 2)) {
+    throw new Error('Both plugin registries contain state; reconcile them before upgrading')
+  }
+  return data
+}
+
 /**
  * Migrate to single plugin file format.
  *
  * This consolidates the V1/V2 dual-file system into a single file:
- * 1. Promote a valid legacy V2 file when the main file is missing or valid V1
+ * 1. Promote a valid legacy V2 file when the main file is missing or empty V1
  * 2. If only a valid main V1 file exists, convert it to V2 in-place
- * 3. Clean up legacy non-versioned cache directories
+ * Non-empty cache trees are left to the orphan collector after successful validation.
  *
  * This migration runs once per session at startup.
  */
@@ -117,48 +121,25 @@ export function migrateToSinglePluginFile(): void {
     return
   }
 
-  const fs = getFsImplementation()
   const mainFilePath = getInstalledPluginsFilePath()
   const v2FilePath = getInstalledPluginsV2FilePath()
 
   try {
-    const main = readInstalledPluginsFileRaw()
-    if (main && main.version !== 1) {
+    const original = readPluginRegistry(mainFilePath)
+    const main = original && InstalledPluginsFileSchema().parse(parsePluginRegistry(original))
+    if (main?.version === 2) {
       migrationCompleted = true
       return
     }
-    const v1Data = main ? InstalledPluginsFileSchemaV1().parse(main.data) : null
-
-    let legacyContent: string | undefined
-    try {
-      legacyContent = fs.readFileSync(v2FilePath, { encoding: 'utf-8' })
-    } catch (e) {
-      if (!isENOENT(e)) throw e
-    }
-
-    if (legacyContent !== undefined) {
-      const v2Data = InstalledPluginsFileSchemaV2().parse(jsonParse(legacyContent))
-      const normalized = normalizePortableInstallPaths(v2Data)
-      fs.renameSync(v2FilePath, mainFilePath)
+    const legacy = readPluginRegistry(v2FilePath)
+    if (legacy) {
+      parseLegacyRegistry(legacy, main)
+      commitPluginRegistry(mainFilePath, original, { promote: v2FilePath, contents: legacy })
       clearInstalledPluginsCache()
-      logForDebugging('Renamed installed_plugins_v2.json to installed_plugins.json')
-      cleanupLegacyCache(normalized.data)
-    } else if (v1Data) {
-      const v2Data = migrateV1ToV2(v1Data)
-
-      writeFileSync_DEPRECATED(mainFilePath, jsonStringify(v2Data, null, 2), {
-        encoding: 'utf-8',
-        flush: true,
-      })
-      logForDebugging(
-        `Converted installed_plugins.json from V1 to V2 format (${Object.keys(v1Data.plugins).length} plugins)`,
-      )
-
-      // Clean up legacy cache directories
-      cleanupLegacyCache(v2Data)
+    } else if (main) {
+      saveInstalledPluginsV2(migrateV1ToV2(main), original)
+      clearInstalledPluginsCache()
     }
-    // If version=2, already in correct format, no action needed
-
     migrationCompleted = true
   } catch (error) {
     const errorMsg = errorMessage(error)
@@ -172,99 +153,44 @@ export function migrateToSinglePluginFile(): void {
 }
 
 /**
- * Clean up legacy non-versioned cache directories.
- *
- * Legacy cache structure: ~/.claude/plugins/cache/{plugin-name}/
- * Versioned cache structure: ~/.claude/plugins/cache/{marketplace}/{plugin}/{version}/
- *
- * This function removes legacy directories that are not referenced by any installation.
- */
-function cleanupLegacyCache(v2Data: InstalledPluginsFileV2): void {
-  const fs = getFsImplementation()
-  const cachePath = getPluginCachePath()
-  try {
-    // Collect all install paths that are referenced
-    const referencedPaths = new Set<string>()
-    for (const installations of Object.values(v2Data.plugins)) {
-      for (const entry of installations) {
-        referencedPaths.add(entry.installPath)
-      }
-    }
-
-    // List top-level directories in cache
-    const entries = fs.readdirSync(cachePath)
-
-    for (const dirent of entries) {
-      if (!dirent.isDirectory()) {
-        continue
-      }
-
-      const entry = dirent.name
-      const entryPath = join(cachePath, entry)
-
-      // Check if this is a versioned cache (marketplace dir with plugin/version subdirs)
-      // or a legacy cache (flat plugin directory)
-      const subEntries = fs.readdirSync(entryPath)
-      const hasVersionedStructure = subEntries.some(subDirent => {
-        if (!subDirent.isDirectory()) return false
-        const subPath = join(entryPath, subDirent.name)
-        // Check if subdir contains version directories (semver-like or hash)
-        const versionEntries = fs.readdirSync(subPath)
-        return versionEntries.some(vDirent => vDirent.isDirectory())
-      })
-
-      if (hasVersionedStructure) {
-        // This is a marketplace directory with versioned structure - skip
-        continue
-      }
-
-      // This is a legacy flat cache directory
-      // Check if it's referenced by any installation
-      if (!referencedPaths.has(entryPath)) {
-        // Not referenced - safe to delete
-        fs.rmSync(entryPath, { recursive: true, force: true })
-        logForDebugging(`Cleaned up legacy cache directory: ${entry}`)
-      }
-    }
-  } catch (error) {
-    const errorMsg = errorMessage(error)
-    logForDebugging(`Failed to clean up legacy cache: ${errorMsg}`, {
-      level: 'warn',
-    })
-  }
-}
-
-/**
  * Reset migration state (for testing)
  */
 export function resetMigrationState(): void {
   migrationCompleted = false
 }
 
-/**
- * Read raw file data from installed_plugins.json
- * Returns null if file doesn't exist.
- * Throws error if file exists but can't be parsed.
- */
-function readInstalledPluginsFileRaw(): {
-  version: number
-  data: unknown
-} | null {
-  const fs = getFsImplementation()
-  const filePath = getInstalledPluginsFilePath()
-
-  let fileContent: string
-  try {
-    fileContent = fs.readFileSync(filePath, { encoding: 'utf-8' })
-  } catch (e) {
-    if (isENOENT(e)) {
-      return null
-    }
-    throw e
+/** A pending legacy file is never evidence of an empty registry. */
+function readInstalledSnapshot(options?: { allowLegacyRead: boolean }) {
+  const original = readPluginRegistry(getInstalledPluginsFilePath())
+  const raw = original && InstalledPluginsFileSchema().parse(parsePluginRegistry(original))
+  if (raw?.version === 2) {
+    return { original, version: 2, ...normalizePortableInstallPaths(raw) }
   }
-  const data = jsonParse(fileContent)
-  const version = typeof data?.version === 'number' ? data.version : 1
-  return { version, data }
+  const legacy = readPluginRegistry(getInstalledPluginsV2FilePath())
+  if (legacy) {
+    if (!options?.allowLegacyRead) throw new Error('Pending plugin registry migration')
+    const data = parseLegacyRegistry(legacy, raw)
+    return { original, version: 2, ...normalizePortableInstallPaths(data) }
+  }
+  const data: InstalledPluginsFileV2 = raw ? migrateV1ToV2(raw) : { version: 2, plugins: {} }
+  return { original, version: raw?.version, data, changed: false }
+}
+
+function migratedInstallPath(pluginId: string, plugin: InstalledPlugin): string {
+  const fs = getFsImplementation()
+  try {
+    fs.lstatSync(plugin.installPath)
+    return plugin.installPath
+  } catch (error) {
+    if (!isENOENT(error)) throw error
+  }
+  const versioned = getVersionedCachePath(pluginId, plugin.version)
+  try {
+    if (fs.statSync(versioned).isDirectory()) return versioned
+  } catch (error) {
+    if (!isENOENT(error)) throw error
+  }
+  return plugin.installPath
 }
 
 /**
@@ -275,23 +201,15 @@ function migrateV1ToV2(v1Data: InstalledPluginsFileV1): InstalledPluginsFileV2 {
   const v2Plugins: InstalledPluginsMapV2 = {}
 
   for (const [pluginId, plugin] of Object.entries(v1Data.plugins)) {
-    // V2 format uses versioned cache path: ~/.claude/plugins/cache/{marketplace}/{plugin}/{version}
-    // Compute it from pluginId and version instead of using the V1 installPath
-    const versionedCachePath = getVersionedCachePath(pluginId, plugin.version)
-
+    if ((plugin.scope !== undefined && plugin.scope !== 'user') || plugin.projectPath !== undefined) {
+      throw new Error('V1 plugin metadata conflicts with the default installation scope')
+    }
     v2Plugins[pluginId] = [
-      {
-        scope: 'user', // Default all existing installs to user scope
-        installPath: versionedCachePath,
-        version: plugin.version,
-        installedAt: plugin.installedAt,
-        lastUpdated: plugin.lastUpdated,
-        gitCommitSha: plugin.gitCommitSha,
-      },
+      { ...plugin, scope: 'user', installPath: migratedInstallPath(pluginId, plugin) },
     ]
   }
 
-  return { version: 2, plugins: v2Plugins }
+  return { ...v1Data, version: 2, plugins: v2Plugins }
 }
 
 function normalizePortableInstallPaths(
@@ -344,86 +262,24 @@ export function loadInstalledPluginsV2(): InstalledPluginsFileV2 {
     return installedPluginsCacheV2
   }
 
-  const filePath = getInstalledPluginsFilePath()
-
   try {
-    const rawData = readInstalledPluginsFileRaw()
-
-    if (rawData) {
-      if (rawData.version === 2) {
-        // V2 format - validate and return
-        const validated = InstalledPluginsFileSchemaV2().parse(rawData.data)
-        const normalized = normalizePortableInstallPaths(validated)
-        if (normalized.changed) {
-          saveInstalledPluginsV2(normalized.data)
-          logForDebugging(
-            `Rebased installed plugin cache paths under ${getPluginsDirectory()}`,
-          )
-        }
-        installedPluginsCacheV2 = normalized.data
-        logForDebugging(
-          `Loaded ${Object.keys(normalized.data.plugins).length} installed plugins from ${filePath}`,
-        )
-        return normalized.data
-      }
-
-      // V1 format - convert to V2
-      const v1Validated = InstalledPluginsFileSchemaV1().parse(rawData.data)
-      const v2Data = normalizePortableInstallPaths(migrateV1ToV2(v1Validated)).data
-      installedPluginsCacheV2 = v2Data
-      logForDebugging(
-        `Loaded and converted ${Object.keys(v1Validated.plugins).length} plugins from V1 format`,
-      )
-      return v2Data
-    }
-
-    // File doesn't exist - return empty V2
-    logForDebugging(
-      `installed_plugins.json doesn't exist, returning empty V2 object`,
-    )
-    installedPluginsCacheV2 = { version: 2, plugins: {} }
-    return installedPluginsCacheV2
+    const { data, original, changed } = readInstalledSnapshot()
+    if (changed) saveInstalledPluginsV2(data, original)
+    installedPluginsCacheV2 = data
+    return data
   } catch (error) {
-    const errorMsg = errorMessage(error)
-    logForDebugging(
-      `Failed to load installed_plugins.json: ${errorMsg}. Starting with empty state.`,
-      { level: 'error' },
-    )
+    logForDebugging(`Failed to load installed_plugins.json: ${errorMessage(error)}`, { level: 'error' })
     logError(toError(error))
-
-    installedPluginsCacheV2 = { version: 2, plugins: {} }
-    return installedPluginsCacheV2
+    // Read-only callers can start without plugins. Never cache this fallback for a writer.
+    return { version: 2, plugins: {} }
   }
 }
 
-/**
- * Save installed plugins in V2 format to installed_plugins.json.
- * This is the single source of truth after V1/V2 consolidation.
- */
-function saveInstalledPluginsV2(data: InstalledPluginsFileV2): void {
-  const fs = getFsImplementation()
-  const filePath = getInstalledPluginsFilePath()
-
-  try {
-    fs.mkdirSync(getPluginsDirectory())
-
-    const jsonContent = jsonStringify(data, null, 2)
-    writeFileSync_DEPRECATED(filePath, jsonContent, {
-      encoding: 'utf-8',
-      flush: true,
-    })
-
-    // Update cache
-    installedPluginsCacheV2 = data
-
-    logForDebugging(
-      `Saved ${Object.keys(data.plugins).length} installed plugins to ${filePath}`,
-    )
-  } catch (error) {
-    const _errorMsg = errorMessage(error)
-    logError(toError(error))
-    throw error
-  }
+/** Preserve the session snapshot during background updates. */
+function saveInstalledPluginsV2(data: InstalledPluginsFileV2, original: Buffer | undefined): void {
+  InstalledPluginsFileSchemaV2().parse(data)
+  commitPluginRegistry(getInstalledPluginsFilePath(), original, { data })
+  installedPluginsCacheV2 = data
 }
 
 /**
@@ -443,7 +299,7 @@ export function addPluginInstallation(
   metadata: Partial<PluginInstallationEntry>,
   projectPath?: string,
 ): void {
-  const data = loadInstalledPluginsFromDisk()
+  const { data, original } = readInstalledSnapshot()
 
   // Get or create array for this plugin
   const installations = data.plugins[pluginId] || []
@@ -472,7 +328,7 @@ export function addPluginInstallation(
   }
 
   data.plugins[pluginId] = installations
-  saveInstalledPluginsV2(data)
+  saveInstalledPluginsV2(data, original)
 }
 
 /**
@@ -487,7 +343,7 @@ export function removePluginInstallation(
   scope: PersistableScope,
   projectPath?: string,
 ): void {
-  const data = loadInstalledPluginsFromDisk()
+  const { data, original } = readInstalledSnapshot()
   const installations = data.plugins[pluginId]
 
   if (!installations) {
@@ -503,7 +359,7 @@ export function removePluginInstallation(
     delete data.plugins[pluginId]
   }
 
-  saveInstalledPluginsV2(data)
+  saveInstalledPluginsV2(data, original)
   logForDebugging(`Removed installation for ${pluginId} at scope ${scope}`)
 }
 
@@ -530,32 +386,11 @@ export function getInMemoryInstalledPlugins(): InstalledPluginsFileV2 {
  * Used by background updater to check for changes without affecting
  * the running session's view.
  *
+ * Only read-only browsers may opt into an unpromoted legacy registry.
  * @returns V2 format data read fresh from disk
  */
-export function loadInstalledPluginsFromDisk(): InstalledPluginsFileV2 {
-  try {
-    // Read from main file
-    const rawData = readInstalledPluginsFileRaw()
-
-    if (rawData) {
-      if (rawData.version === 2) {
-        return normalizePortableInstallPaths(
-          InstalledPluginsFileSchemaV2().parse(rawData.data),
-        ).data
-      }
-      // V1 format - convert to V2
-      const v1Data = InstalledPluginsFileSchemaV1().parse(rawData.data)
-      return normalizePortableInstallPaths(migrateV1ToV2(v1Data)).data
-    }
-
-    return { version: 2, plugins: {} }
-  } catch (error) {
-    const errorMsg = errorMessage(error)
-    logForDebugging(`Failed to load installed plugins from disk: ${errorMsg}`, {
-      level: 'error',
-    })
-    throw error
-  }
+export function loadInstalledPluginsFromDisk(options?: { allowLegacyRead: boolean }): InstalledPluginsFileV2 {
+  return readInstalledSnapshot(options).data
 }
 
 /**
@@ -576,49 +411,31 @@ export function updateInstallationPathOnDisk(
   newPath: string,
   newVersion: string,
   gitCommitSha?: string,
-): void {
-  const diskData = loadInstalledPluginsFromDisk()
-  const installations = diskData.plugins[pluginId]
-
-  if (!installations) {
-    logForDebugging(
-      `Cannot update ${pluginId} on disk: plugin not found in installed plugins`,
-    )
-    return
-  }
-
-  const entry = installations.find(
-    e => e.scope === scope && e.projectPath === projectPath,
+  expected?: PluginInstallationEntry,
+): boolean {
+  const { data: diskData, original } = readInstalledSnapshot()
+  const entry = diskData.plugins[pluginId]?.find(
+    item => item.scope === scope && item.projectPath === projectPath,
   )
-
-  if (entry) {
-    entry.installPath = newPath
-    entry.version = newVersion
-    entry.lastUpdated = new Date().toISOString()
-    if (gitCommitSha !== undefined) {
-      entry.gitCommitSha = gitCommitSha
-    }
-
-    const filePath = getInstalledPluginsFilePath()
-
-    // Write to single file (V2 format with version=2)
-    writeFileSync_DEPRECATED(filePath, jsonStringify(diskData, null, 2), {
-      encoding: 'utf-8',
-      flush: true,
-    })
-
-    // Clear cache since disk changed, but do NOT update inMemoryInstalledPlugins
-    installedPluginsCacheV2 = null
-
-    logForDebugging(
-      `Updated ${pluginId} on disk to version ${newVersion} at ${newPath}`,
-    )
-  } else {
-    logForDebugging(
-      `Cannot update ${pluginId} on disk: no installation for scope ${scope}`,
-    )
+  // Staging may span a download. Never revive a removed install or move a
+  // newer choice backwards. Other entries and metadata come from the fresh read.
+  if (!entry || (expected && (
+    entry.installPath !== expected.installPath || entry.version !== expected.version ||
+    entry.gitCommitSha !== expected.gitCommitSha || entry.installedAt !== expected.installedAt ||
+    entry.lastUpdated !== expected.lastUpdated
+  ))) {
+    logForDebugging(`Cannot update ${pluginId} on disk: installation changed for scope ${scope}`)
+    return false
   }
-  // Note: inMemoryInstalledPlugins is NOT updated
+
+  entry.installPath = newPath
+  entry.version = newVersion
+  entry.lastUpdated = new Date().toISOString()
+  if (gitCommitSha !== undefined) entry.gitCommitSha = gitCommitSha
+  saveInstalledPluginsV2(diskData, original)
+  installedPluginsCacheV2 = null
+  logForDebugging(`Updated ${pluginId} on disk to version ${newVersion} at ${newPath}`)
+  return true
 }
 
 /**
@@ -747,7 +564,7 @@ export function resetInMemoryState(): void {
  * @returns Promise that resolves when initialization is complete
  */
 export async function initializeVersionedPlugins(): Promise<void> {
-  // Step 1: Migrate to single file format (consolidates V1/V2 files, cleans up legacy cache)
+  // Step 1: Consolidate V1/V2 registries before cleanup inspects installed paths.
   migrateToSinglePluginFile()
 
   // Step 2: Sync enabledPlugins from settings.json to installed_plugins.json
@@ -786,7 +603,7 @@ export function removeAllPluginsForMarketplace(marketplaceName: string): {
     return { orphanedPaths: [], removedPluginIds: [] }
   }
 
-  const data = loadInstalledPluginsFromDisk()
+  const { data, original } = readInstalledSnapshot()
   const suffix = `@${marketplaceName}`
   const orphanedPaths = new Set<string>()
   const removedPluginIds: string[] = []
@@ -810,7 +627,7 @@ export function removeAllPluginsForMarketplace(marketplaceName: string): {
   }
 
   if (removedPluginIds.length > 0) {
-    saveInstalledPluginsV2(data)
+    saveInstalledPluginsV2(data, original)
   }
 
   return { orphanedPaths: Array.from(orphanedPaths), removedPluginIds }
@@ -912,7 +729,7 @@ export function addInstalledPlugin(
   scope: PersistableScope = 'user',
   projectPath?: string,
 ): void {
-  const v2Data = loadInstalledPluginsFromDisk()
+  const { data: v2Data, original } = readInstalledSnapshot()
   const v2Entry: PluginInstallationEntry = {
     scope,
     installPath: metadata.installPath,
@@ -939,7 +756,7 @@ export function addInstalledPlugin(
   }
 
   v2Data.plugins[pluginId] = installations
-  saveInstalledPluginsV2(v2Data)
+  saveInstalledPluginsV2(v2Data, original)
 
   logForDebugging(
     `${isUpdate ? 'Updated' : 'Added'} installed plugin: ${pluginId} (scope: ${scope})`,
@@ -959,7 +776,7 @@ export function addInstalledPlugin(
 export function removeInstalledPlugin(
   pluginId: string,
 ): InstalledPlugin | undefined {
-  const v2Data = loadInstalledPluginsFromDisk()
+  const { data: v2Data, original } = readInstalledSnapshot()
   const installations = v2Data.plugins[pluginId]
 
   if (!installations || installations.length === 0) {
@@ -979,7 +796,7 @@ export function removeInstalledPlugin(
     : undefined
 
   delete v2Data.plugins[pluginId]
-  saveInstalledPluginsV2(v2Data)
+  saveInstalledPluginsV2(v2Data, original)
 
   logForDebugging(`Removed installed plugin: ${pluginId}`)
 
@@ -1105,10 +922,9 @@ export async function migrateFromEnabledPlugins(): Promise<void> {
   }
 
   // Check if main file exists and has V2 format
-  const rawFileData = readInstalledPluginsFileRaw()
-  const fileExists = rawFileData !== null
-  const isV2Format = fileExists && rawFileData?.version === 2
-  const existingData = loadInstalledPluginsFromDisk()
+  const { original, data: existingData, version: registryVersion } = readInstalledSnapshot()
+  const fileExists = original !== undefined
+  const isV2Format = registryVersion === 2
 
   // If file exists with V2 format, check if we can skip the expensive migration
   if (isV2Format) {
@@ -1134,7 +950,7 @@ export async function migrateFromEnabledPlugins(): Promise<void> {
   )
 
   const now = new Date().toISOString()
-  const projectPath = getCwd()
+  const projectPath = getOriginalCwd()
 
   // Step 1: Build a map of pluginId -> scope from all settings.json files
   // Settings.json is the source of truth for scope
@@ -1174,132 +990,65 @@ export async function migrateFromEnabledPlugins(): Promise<void> {
   // Step 2: Start with the validated disk snapshot, not the session cache
   const v2Plugins: InstalledPluginsMapV2 = { ...existingData.plugins }
 
-  // Step 3: Update V2 scopes based on settings.json (settings is source of truth)
-  let updatedCount = 0
+  // Settings overrides enable/disable an installation without transferring
+  // ownership. Only fill gaps, including when another plugin triggered sync.
   let addedCount = 0
-
   for (const [pluginId, scopeInfo] of pluginScopeFromSettings) {
-    const existingInstallations = v2Plugins[pluginId]
+    if (v2Plugins[pluginId]?.length) continue
+    const { name, marketplace } = parsePluginIdentifier(pluginId)
+    if (!name || !marketplace) continue
 
-    if (existingInstallations && existingInstallations.length > 0) {
-      // Plugin exists in V2 - update scope if different (settings is source of truth)
-      const existingEntry = existingInstallations[0]
-      if (
-        existingEntry &&
-        (existingEntry.scope !== scopeInfo.scope ||
-          existingEntry.projectPath !== scopeInfo.projectPath)
-      ) {
-        existingEntry.scope = scopeInfo.scope
-        if (scopeInfo.projectPath) {
-          existingEntry.projectPath = scopeInfo.projectPath
-        } else {
-          delete existingEntry.projectPath
-        }
-        existingEntry.lastUpdated = now
-        updatedCount++
-        logForDebugging(
-          `Updated ${pluginId} scope to ${scopeInfo.scope} (settings.json is source of truth)`,
-        )
+    try {
+      const pluginInfo = await getPluginById(pluginId)
+      if (!pluginInfo) continue
+      const { entry, marketplaceInstallLocation } = pluginInfo
+      let source: string
+      if (typeof entry.source === 'string') {
+        const root = await getMarketplaceDirectory(marketplaceInstallLocation)
+        source = validatePathWithinBase(root, entry.source)
+      } else {
+        source = await resolvePluginPath(pluginId, entry.version)
       }
-    } else {
-      // Plugin not in V2 - try to add it by looking up in marketplace
-      const { name: pluginName, marketplace } = parsePluginIdentifier(pluginId)
 
-      if (!pluginName || !marketplace) {
+      const manifestVersion = getPluginVersionFromManifest(source, pluginId)
+      const gitCommitSha = await getGitCommitSha(source)
+      const version = manifestVersion === 'unknown'
+        ? entry.version || gitCommitSha?.slice(0, 12) || 'unknown'
+        : manifestVersion
+
+      // Prefer a real versioned cache. A newly computed path may have never
+      // been populated, especially for a flat installation from an older CLI.
+      const versioned = getVersionedCachePath(pluginId, version)
+      const zip = versioned + '.zip'
+      let installPath = source
+      if (isPluginZipCacheEnabled() && await hasPluginPayload(zip)) {
+        installPath = zip
+      } else if (await hasPluginPayload(versioned)) {
+        installPath = versioned
+      } else if (!(await hasPluginPayload(source, source === getLegacyCachePath(name)))) {
         continue
       }
 
-      try {
-        logForDebugging(
-          `Looking up plugin ${pluginId} in marketplace ${marketplace}`,
-        )
-        const pluginInfo = await getPluginById(pluginId)
-        if (!pluginInfo) {
-          logForDebugging(
-            `Plugin ${pluginId} not found in any marketplace, skipping`,
-          )
-          continue
-        }
-
-        const { entry, marketplaceInstallLocation } = pluginInfo
-
-        let installPath: string
-        let version = 'unknown'
-        let gitCommitSha: string | undefined = undefined
-
-        if (typeof entry.source === 'string') {
-          installPath = join(marketplaceInstallLocation, entry.source)
-          version = getPluginVersionFromManifest(installPath, pluginId)
-          gitCommitSha = await getGitCommitSha(installPath)
-        } else {
-          const cachePath = getPluginCachePath()
-          const sanitizedName = pluginName.replace(/[^a-zA-Z0-9-_]/g, '-')
-          const pluginCachePath = join(cachePath, sanitizedName)
-
-          // Read the cache directory directly — readdir is the first real
-          // operation, not a pre-check. Its ENOENT tells us the cache
-          // doesn't exist; its result gates the manifest read below.
-          // Not a TOCTOU — downstream operations handle ENOENT gracefully,
-          // so a race (dir removed between readdir and read) degrades to
-          // version='unknown', not a crash.
-          let dirEntries: string[]
-          try {
-            dirEntries = (
-              await getFsImplementation().readdir(pluginCachePath)
-            ).map(e => (typeof e === 'string' ? e : e.name))
-          } catch (e) {
-            if (!isENOENT(e)) throw e
-            logForDebugging(
-              `External plugin ${pluginId} not in cache, skipping`,
-            )
-            continue
-          }
-
-          installPath = pluginCachePath
-
-          // Only read manifest if the .claude-plugin dir is present
-          if (dirEntries.includes('.claude-plugin')) {
-            version = getPluginVersionFromManifest(pluginCachePath, pluginId)
-          }
-
-          gitCommitSha = await getGitCommitSha(pluginCachePath)
-        }
-
-        if (version === 'unknown' && entry.version) {
-          version = entry.version
-        }
-        if (version === 'unknown' && gitCommitSha) {
-          version = gitCommitSha.substring(0, 12)
-        }
-
-        v2Plugins[pluginId] = [
-          {
-            scope: scopeInfo.scope,
-            installPath: getVersionedCachePath(pluginId, version),
-            version,
-            installedAt: now,
-            lastUpdated: now,
-            gitCommitSha,
-            ...(scopeInfo.projectPath && {
-              projectPath: scopeInfo.projectPath,
-            }),
-          },
-        ]
-
-        addedCount++
-        logForDebugging(`Added ${pluginId} with scope ${scopeInfo.scope}`)
-      } catch (error) {
-        logForDebugging(`Failed to add plugin ${pluginId}: ${error}`)
-      }
+      v2Plugins[pluginId] = [{
+        scope: scopeInfo.scope,
+        installPath,
+        version,
+        installedAt: now,
+        lastUpdated: now,
+        gitCommitSha,
+        ...(scopeInfo.projectPath && { projectPath: scopeInfo.projectPath }),
+      }]
+      addedCount++
+      logForDebugging(`Added ${pluginId} with scope ${scopeInfo.scope}`)
+    } catch (error) {
+      logForDebugging(`Failed to add plugin ${pluginId}: ${error}`)
     }
   }
 
   // Step 4: Save to single file (V2 format)
-  if (!fileExists || updatedCount > 0 || addedCount > 0) {
+  if (!isV2Format || addedCount > 0) {
     const v2Data: InstalledPluginsFileV2 = { ...existingData, plugins: v2Plugins }
-    saveInstalledPluginsV2(v2Data)
-    logForDebugging(
-      `Sync completed: ${addedCount} added, ${updatedCount} updated in installed_plugins.json`,
-    )
+    saveInstalledPluginsV2(v2Data, original)
+    logForDebugging(`Sync completed: ${addedCount} added in installed_plugins.json`)
   }
 }

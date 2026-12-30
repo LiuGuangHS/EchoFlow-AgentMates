@@ -3,6 +3,7 @@ import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import type { AppState } from '../../state/AppStateStore.js'
+import { runWithCwdOverride } from '../../utils/cwd.js'
 import { isEnabledPluginSettingValue } from '../../utils/plugins/dependencyResolver.js'
 import { clearInstalledPluginsCache } from '../../utils/plugins/installedPluginsManager.js'
 import { clearPluginCache, loadAllPluginsCacheOnly } from '../../utils/plugins/pluginLoader.js'
@@ -356,6 +357,30 @@ describe('Plugins API', () => {
       expect(body.marketplaces).toEqual([expect.objectContaining({ name, autoUpdate: expected })])
     },
   )
+
+  it('reload without a cwd counts agents in the active project and honors an explicit project', async () => {
+    const project = path.join(tmpDir, 'active-project')
+    const other = path.join(tmpDir, 'other-project')
+    const agents = path.join(project, '.claude', 'agents')
+    await fs.mkdir(agents, { recursive: true })
+    await fs.mkdir(other)
+    await fs.writeFile(path.join(agents, 'review.md'), [
+      '---', 'name: project-review', 'description: Review this project', '---', 'Review the changes.',
+    ].join('\n'))
+    async function count(cwd?: string) {
+      const route = '/api/plugins/reload' + (cwd ? '?cwd=' + encodeURIComponent(cwd) : '')
+      const { req, url, segments } = makeRequest('POST', route, {})
+      const response = await handlePluginsApi(req, url, segments)
+      expect(response.status).toBe(200)
+      const body = await response.json()
+      return body.summary.agents
+    }
+    await runWithCwdOverride(project, async () => {
+      const baseline = await count(other)
+      expect(await count(project)).toBe(baseline + 1)
+      expect(await count()).toBe(baseline + 1)
+    })
+  })
 
   it('POST /api/plugins/reload returns numeric counters', async () => {
     const { req, url, segments } = makeRequest('POST', '/api/plugins/reload', {})

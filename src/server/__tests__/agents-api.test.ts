@@ -3,9 +3,11 @@ import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import YAML from 'yaml'
+import { getAllowedSettingSources, setAllowedSettingSources } from '../../bootstrap/state.js'
 import type { AppState } from '../../state/AppStateStore.js'
 import { handleAgentsApi } from '../api/agents.js'
 import { clearAgentDefinitionsCache } from '../../tools/AgentTool/loadAgentsDir.js'
+import { runWithCwdOverride } from '../../utils/cwd.js'
 import { resetSettingsCache } from '../../utils/settings/settingsCache.js'
 import { findGitRoot } from '../../utils/git.js'
 import { refreshActivePlugins } from '../../utils/plugins/refresh.js'
@@ -520,6 +522,7 @@ describe('Agents API Markdown CRUD', () => {
       `/api/agents?cwd=${encodeURIComponent(projectCwd)}`,
     )
     expect(userList.status).toBe(200)
+    expect(userList.data.mobileAgentEditing).toBeUndefined()
     expect(userList.data.availableTools).toEqual(
       expect.arrayContaining(['Read', 'Grep', 'Bash']),
     )
@@ -1773,6 +1776,246 @@ describe('Agents API Markdown CRUD', () => {
         userContext,
       ),
     ).rejects.toMatchObject({ statusCode: 400 })
+  })
+})
+
+describe('Mobile Agents API', () => {
+  const execPath = process.execPath
+  const embedded = Bun.embeddedFiles
+  const appRoot = process.env.CLAUDE_APP_ROOT
+  const definition = { name: 'reviewer', description: 'Review changes', systemPrompt: 'Review the diff.' }
+
+  beforeEach(async () => {
+    const root = await fs.realpath(tempRoot)
+    configDir = path.join(root, '.claude')
+    projectRoot = path.join(root, 'project')
+    projectCwd = path.join(projectRoot, 'src')
+    await fs.mkdir(configDir)
+    process.env.CLAUDE_CONFIG_DIR = configDir
+    process.env.CLAUDE_APP_ROOT = root
+    process.env.HOME = root
+    process.execPath = path.join(root, 'libagentmates-sidecar.so')
+    Object.assign(Bun, { embeddedFiles: [new Blob(['compiled fixture'])] })
+  })
+
+  afterEach(() => {
+    process.execPath = execPath
+    Object.assign(Bun, { embeddedFiles: embedded })
+    if (appRoot === undefined) delete process.env.CLAUDE_APP_ROOT
+    else process.env.CLAUDE_APP_ROOT = appRoot
+  })
+
+  it('uses the default phone project when the caller omits cwd and advertises its scopes', async () => {
+    const dir = path.join(projectRoot, '.claude', 'agents')
+    await fs.mkdir(dir, { recursive: true })
+    const target = path.join(dir, 'default.md')
+    await fs.writeFile(target, '---\nname: default\ndescription: Default project\n---\nReview.')
+    for (const suffix of ['', '?cwd=']) {
+      const result = await runWithCwdOverride(path.dirname(projectRoot), () => api('GET', '/api/agents' + suffix))
+      expect(result.status).toBe(200)
+      expect(result.data.activeAgents).toContainEqual(expect.objectContaining({
+        agentType: 'default', source: 'projectSettings', editable: true, target,
+      }))
+      expect(result.data.mobileAgentEditing).toEqual({ cwd: projectRoot, user: true, project: true })
+    }
+    const query = '?cwd=' + encodeURIComponent(projectCwd)
+    expect((await api('GET', '/api/agents' + query + '&cwd=')).status).toBe(400)
+    expect((await api('GET', '/api/agents?cwd=' + encodeURIComponent(configDir))).status).toBe(400)
+  })
+
+  it('creates in the named project even inside a parent repository and keeps personal agents separate', async () => {
+    const project = { scope: 'project', cwd: projectCwd }
+    const user = { scope: 'user', cwd: projectCwd }
+    const parentFile = path.join(projectRoot, '.claude', 'agents', 'reviewer.md')
+    const projectFile = path.join(projectCwd, '.claude', 'agents', 'reviewer.md')
+    const userFile = path.join(configDir, 'agents', 'reviewer.md')
+    const created = await api('POST', '/api/agents', { ...project, ...definition })
+    expect(created.status).toBe(201)
+    expect(created.data.agent).toMatchObject({ editable: true, target: projectFile, isActive: true })
+    expect(await fileExists(parentFile)).toBe(false)
+    const personal = await api('POST', '/api/agents', { ...user, ...definition })
+    expect(personal.status).toBe(201)
+    expect(personal.data.agent).toMatchObject({ editable: true, target: userFile, isActive: false })
+    for (const [context, target] of [[project, projectFile], [user, userFile]] as const) {
+      const updated = await api('PUT', '/api/agents/reviewer', {
+        ...context, target, systemPrompt: context.scope,
+      })
+      expect(updated.status).toBe(200)
+      expect(updated.data.agent).toMatchObject({ target, systemPrompt: context.scope })
+    }
+    const root = await api('GET', '/api/agents')
+    expect(root.data.activeAgents.find((a: { agentType: string }) => a.agentType === 'reviewer'))
+      .toMatchObject({ source: 'userSettings', systemPrompt: 'user' })
+    const named = await api('GET', '/api/agents?cwd=' + encodeURIComponent(projectCwd))
+    expect(named.data.activeAgents.find((a: { agentType: string }) => a.agentType === 'reviewer'))
+      .toMatchObject({ source: 'projectSettings', systemPrompt: 'project' })
+  })
+
+  it('excludes parent and linked definitions from the catalog and duplicate check', async () => {
+    const parent = path.join(projectRoot, '.claude', 'agents')
+    const dir = path.join(projectCwd, '.claude', 'agents')
+    const other = path.join(projectRoot, 'other', '.claude', 'agents')
+    for (const root of [parent, dir, other]) await fs.mkdir(root, { recursive: true })
+    const original = '---\nname: reviewer\ndescription: Parent reviewer\n---\nParent.'
+    await fs.writeFile(path.join(parent, 'reviewer.md'), original)
+    const outside = path.join(other, 'other.md')
+    await fs.writeFile(outside, '---\nname: other\ndescription: Other project\n---\nOther.')
+    await fs.symlink(other, path.join(dir, 'linked'))
+    await fs.symlink(outside, path.join(dir, 'linked.md'))
+    await fs.link(outside, path.join(dir, 'alias.md'))
+
+    const list = await api('GET', '/api/agents?cwd=' + encodeURIComponent(projectCwd))
+    expect(list.status).toBe(200)
+    expect(list.data.allAgents.filter((a: { source: string }) => a.source === 'projectSettings')).toEqual([])
+    const project = { scope: 'project', cwd: projectCwd }
+    const created = await api('POST', '/api/agents', { ...project, ...definition })
+    expect(created.status).toBe(201)
+    expect(created.data.agent.target).toBe(path.join(dir, 'reviewer.md'))
+    expect(await fs.readFile(path.join(parent, 'reviewer.md'), 'utf8')).toBe(original)
+  })
+
+  it('requires explicit write scopes and existing phone projects even for personal agents', async () => {
+    const missing = path.join(projectRoot, 'not-created')
+    const nested = path.join(projectCwd, 'nested')
+    const alias = path.join(projectRoot, 'alias')
+    await fs.mkdir(nested)
+    await fs.symlink(projectCwd, alias)
+    for (const cwd of [undefined, '', configDir, tempRoot, missing, nested, alias, projectCwd + '/..']) {
+      for (const scope of ['user', 'project']) {
+        const result = await api('POST', '/api/agents', { ...definition, scope, cwd })
+        expect(result.status).toBe(400)
+      }
+    }
+    expect((await api('POST', '/api/agents', { ...definition, cwd: projectCwd })).status).toBe(400)
+    expect(await fileExists(missing)).toBe(false)
+    expect(await fileExists(path.join(configDir, 'agents'))).toBe(false)
+    expect(await fileExists(path.join(projectCwd, '.claude'))).toBe(false)
+  })
+
+  it('advertises and enforces only enabled sources with real directory roots', async () => {
+    const query = '/api/agents?cwd=' + encodeURIComponent(projectCwd)
+    const allowed = getAllowedSettingSources()
+    try {
+      setAllowedSettingSources(['userSettings'])
+      const list = await api('GET', query)
+      expect(list.data.mobileAgentEditing).toEqual({ cwd: projectCwd, user: true, project: false })
+      const disabled = await api('POST', '/api/agents', { ...definition, scope: 'project', cwd: projectCwd })
+      expect(disabled.status).toBe(403)
+      expect(await fileExists(path.join(projectCwd, '.claude'))).toBe(false)
+    } finally {
+      setAllowedSettingSources(allowed)
+    }
+
+    const outside = path.join(tempRoot, 'unrelated')
+    await fs.mkdir(outside)
+    await fs.symlink(outside, path.join(projectCwd, '.claude'))
+    expect((await api('GET', query)).data.mobileAgentEditing).toEqual({ cwd: projectCwd, user: true, project: false })
+    await fs.rename(configDir, path.join(tempRoot, 'old-config'))
+    await fs.symlink(outside, configDir)
+    expect((await api('GET', query)).data.mobileAgentEditing).toEqual({ cwd: projectCwd, user: false, project: false })
+    for (const scope of ['user', 'project']) {
+      const rejected = await api('POST', '/api/agents', { ...definition, scope, cwd: projectCwd })
+      expect(rejected.status).toBe(403)
+    }
+    expect(await fileExists(path.join(outside, 'agents'))).toBe(false)
+  })
+
+  it('checks source policy again before an edit even when the file is already cached', async () => {
+    const dir = path.join(projectCwd, '.claude', 'agents')
+    const target = path.join(dir, 'reviewer.md')
+    const original = '---\nname: reviewer\ndescription: Local\n---\nReview.'
+    await fs.mkdir(dir, { recursive: true })
+    await fs.writeFile(target, original)
+    const personal = path.join(configDir, 'agents', 'personal.md')
+    await fs.mkdir(path.dirname(personal))
+    await fs.writeFile(personal, '---\nname: reviewer\ndescription: Personal\n---\nPersonal prompt.')
+    const query = '/api/agents?cwd=' + encodeURIComponent(projectCwd)
+    const list = await api('GET', query)
+    expect(list.data.mobileAgentEditing).toEqual({ cwd: projectCwd, user: true, project: true })
+    expect(list.data.activeAgents).toContainEqual(expect.objectContaining({ target }))
+    const allowed = getAllowedSettingSources()
+    const simple = process.env.CLAUDE_CODE_SIMPLE
+    try {
+      setAllowedSettingSources(['userSettings'])
+      const disabled = await api('PUT', '/api/agents/reviewer', {
+        cwd: projectCwd, scope: 'project', target, description: 'Changed',
+      })
+      expect(disabled.status).toBe(403)
+      const restricted = await api('GET', query)
+      expect(restricted.data.allAgents.some((agent: { source: string }) => agent.source === 'projectSettings')).toBe(false)
+      expect(restricted.data.activeAgents.some((agent: { source: string }) => agent.source === 'projectSettings')).toBe(false)
+      expect(restricted.data.activeAgents).toContainEqual(expect.objectContaining({ target: personal }))
+      const detail = await api('GET', '/api/agents/reviewer?cwd=' + encodeURIComponent(projectCwd))
+      expect(detail.data.agent).toMatchObject({ source: 'userSettings', target: personal })
+      setAllowedSettingSources(allowed)
+      process.env.CLAUDE_CODE_SIMPLE = '1'
+      const result = await api('GET', query)
+      expect(result.data.mobileAgentEditing).toEqual({ cwd: projectCwd, user: false, project: false })
+      expect(result.data.allAgents.every((agent: { source: string }) => agent.source === 'built-in')).toBe(true)
+      const blocked = await api('POST', '/api/agents', { ...definition, cwd: projectCwd, scope: 'user' })
+      expect(blocked.status).toBe(403)
+      expect(await fs.readFile(target, 'utf8')).toBe(original)
+    } finally {
+      setAllowedSettingSources(allowed)
+      if (simple === undefined) delete process.env.CLAUDE_CODE_SIMPLE
+      else process.env.CLAUDE_CODE_SIMPLE = simple
+    }
+  })
+
+  it('keeps reload, delete, overrides and built-in shadowing out of mobile writes', async () => {
+    const context = { scope: 'user', cwd: projectCwd }
+    const create = { ...context, ...definition }
+    expect((await api('POST', '/api/agents?scope=user', create)).status).toBe(404)
+    expect((await api('PUT', '/api/agents/reviewer?cwd=other', create)).status).toBe(404)
+    expect((await api('POST', '/api/agents/reload?sessionId=existing')).status).toBe(404)
+    expect((await api('PUT', '/api/agents/general-purpose/override', { model: 'opus' })).status).toBe(404)
+    expect((await api('PUT', '/api/agents/reviewer/other', create)).status).toBe(404)
+    expect((await api('DELETE', '/api/agents/reviewer')).status).toBe(404)
+    expect((await api('POST', '/api/agents', { ...create, name: 'general-purpose' })).status).toBe(409)
+    expect(await fileExists(path.join(configDir, 'agents'))).toBe(false)
+    expect(await fileExists(path.join(configDir, 'settings.json'))).toBe(false)
+  })
+
+  it('edits only the listed file for the same project, scope and name, preserving unknown YAML', async () => {
+    const dir = path.join(projectCwd, '.claude', 'agents')
+    const nested = path.join(dir, 'team')
+    await fs.mkdir(nested, { recursive: true })
+    const target = path.join(nested, 'custom-file.md')
+    const original = '---\nname: reviewer\ndescription: Legacy\ntools: [FutureTool]\nfuture: { flags: [a, b] }\n---\nLegacy prompt.\n'
+    await fs.writeFile(target, original)
+    const list = await api('GET', '/api/agents?cwd=' + encodeURIComponent(projectCwd))
+    const row = list.data.allAgents.find((a: { agentType: string }) => a.agentType === 'reviewer')
+    expect(row).toMatchObject({ editable: true, target })
+    const route = '/api/agents/reviewer'
+    const edit = { cwd: projectCwd, scope: 'project', target: row.target, description: 'Updated' }
+    const alias = path.join(dir, 'alias')
+    await fs.symlink(nested, alias)
+    expect((await api('PUT', route, { ...edit, target: undefined })).status).toBe(400)
+    expect((await api('PUT', route, { ...edit, target: path.join(alias, 'custom-file.md') })).status).toBe(403)
+    expect((await api('PUT', route, { ...edit, scope: 'user' })).status).toBe(403)
+    expect((await api('PUT', route, { ...edit, cwd: projectRoot })).status).toBe(403)
+    expect((await api('PUT', route, { ...edit, cwd: configDir })).status).toBe(400)
+    expect((await api('PUT', '/api/agents/another', edit)).status).toBe(409)
+    expect((await api('PUT', route, { ...edit, future: 'replace' })).status).toBe(400)
+    expect(await fs.readFile(target, 'utf8')).toBe(original)
+
+    const updated = await api('PUT', route, edit)
+    expect(updated.status).toBe(200)
+    expect(updated.data.agent).toMatchObject({ target, tools: ['FutureTool'], description: 'Updated' })
+    const markdown = await fs.readFile(target, 'utf8')
+    expect(YAML.parse(markdown.split('---')[1]!)).toMatchObject({ future: { flags: ['a', 'b'] } })
+    expect(markdownBody(markdown)).toBe('Legacy prompt.\n')
+    expect(await fileExists(path.join(dir, 'reviewer.md'))).toBe(false)
+    const link = path.join(tempRoot, 'linked-after-load.md')
+    await fs.link(target, link)
+    expect((await api('PUT', route, { ...edit, description: 'Stale' })).status).toBe(403)
+    expect(await fs.readFile(target, 'utf8')).toBe(markdown)
+    await fs.unlink(link)
+    const moved = path.join(dir, 'moved.md')
+    await fs.rename(target, moved)
+    await fs.symlink(moved, target)
+    expect((await api('PUT', route, { ...edit, target: moved, description: 'Moved' })).status).toBe(403)
+    expect(await fs.readFile(moved, 'utf8')).toBe(markdown)
   })
 })
 

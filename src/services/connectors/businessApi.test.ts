@@ -13,6 +13,7 @@ import { clearServerCache, connectToServer, fetchToolsForClient } from '../mcp/c
 import { customConnectorDefinition } from './customConnector.js'
 import { buildRemotePlugin, createRemoteConnectorBridge } from './remoteConnector.js'
 import { remoteRecipeFor } from './remoteCatalog.js'
+import { connectorToolPolicy } from './toolPolicy.js'
 import { readBusinessJson } from './businessApi.js'
 
 const id = 'custom-0123456789abcdef01234567'
@@ -68,6 +69,25 @@ afterEach(async () => {
     else process.env.CLAUDE_CONFIG_DIR = previous
     rmSync(root, { recursive: true, force: true })
   }
+})
+
+test('connector permissions honor a BOM and reject damaged or unrecognized tool state', () => {
+  const file = join(root, 'connectors', 'state.json')
+  const state = { schemaVersion: 0, connectors: { [id]: { pluginId: recipe.pluginId, enabled: false, disabledTools: ['read_json'] } } }
+  writeFileSync(file, '\uFEFF' + JSON.stringify(state))
+  expect(connectorToolPolicy(name, recipe.pluginId)).toEqual({ enabled: false, disabled: new Set(['read_json']) })
+  for (const invalid of [
+    Buffer.from(JSON.stringify({ ...state, extension: '\xff' }), 'latin1'),
+    JSON.stringify({ ...state, schemaVersion: 2 }),
+    JSON.stringify({ ...state, connectors: 'invalid' }),
+    JSON.stringify({ ...state, connectors: { [id]: 1 } }),
+    '{"schemaVersion":2,"schemaVersion":1,"connectors":{}}',
+    '{"schemaVersion":1.0000000000000001,"connectors":{}}',
+  ]) {
+    writeFileSync(file, invalid)
+    expect(() => connectorToolPolicy(name, recipe.pluginId)).toThrow('Cannot read connector tool settings')
+  }
+  expect(requests).toHaveLength(0)
 })
 
 test('the real tool inventory exposes a fixed GET, supports local projection and respects changed grants', async () => {

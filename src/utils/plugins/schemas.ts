@@ -1482,7 +1482,7 @@ export const InstalledPluginSchema = lazySchema(() =>
       .string()
       .optional()
       .describe('Git commit SHA for git-based plugins (for version tracking)'),
-  }),
+  }).passthrough(),
 )
 
 /**
@@ -1512,7 +1512,7 @@ export const InstalledPluginsFileSchemaV1 = lazySchema(() =>
         InstalledPluginSchema(),
       )
       .describe('Map of plugin IDs to their installation metadata'),
-  }),
+  }).passthrough(),
 )
 
 /**

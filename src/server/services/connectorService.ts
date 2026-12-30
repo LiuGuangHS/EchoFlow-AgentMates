@@ -48,7 +48,32 @@ export class ConnectorService {
     return { ...definition, pluginId: state.pluginId ?? definition.pluginId }
   }
 
+  private refresh(id: string) {
+    if (this.persistence.refresh(id)) {
+      this.storageFailures.delete(id)
+      this.discoveredTools.delete(id)
+    }
+  }
+
+  private refreshForRead(id: string) {
+    // An in-flight operation owns its progress and transient authorization URL.
+    if (this.operations.has(id)) return
+    const record = this.persistence.get(id)
+    if (!record.installed && !record.enabled && !record.custom && !record.installation) return
+    try {
+      this.refresh(id)
+    } catch {
+      this.discoveredTools.delete(id)
+      this.storageFailed(id, 'Could not read connector state. Check the stored configuration and retry.')
+    }
+  }
+
   get(id: string): ConnectorDto {
+    this.refreshForRead(id)
+    return this.describe(id)
+  }
+
+  private describe(id: string): ConnectorDto {
     const def = this.definition(id)
     const state = { ...this.persistence.get(id), ...this.storageFailures.get(id) }
     return { ...def, supported: def.platforms.includes(this.deps.platform ?? `${process.platform}-${process.arch}`),
@@ -74,8 +99,9 @@ export class ConnectorService {
   list(): ConnectorDto[] {
     const items = this.deps.definitions.map(def => this.get(def.id))
     for (const id of this.persistence.customIds()) {
+      this.refreshForRead(id)
       const record = this.persistence.get(id)
-      if (customConnectorDefinition(id, record.custom, record.authMode)) items.push(this.get(id))
+      if (customConnectorDefinition(id, record.custom, record.authMode)) items.push(this.describe(id))
     }
     return items
   }
@@ -101,9 +127,10 @@ export class ConnectorService {
     }
   }
 
-  private storageFailed(id: string) {
+  private storageFailed(id: string, error = 'Could not save connector state. Check available disk space and retry.') {
     this.storageFailures.set(id, { enabled: false, runtime: 'error', status: 'error', operation: undefined,
-      failedPhase: 'persistence', error: 'Could not save connector state. Check available disk space and retry.' })
+      connection: 'disconnected', accountLabel: undefined, verification: undefined,
+      failedPhase: 'persistence', error })
   }
 
   private validateAction(id: string, action: ConnectorAction, options: ConnectorActionOptions) {
@@ -157,10 +184,7 @@ export class ConnectorService {
     let def: ConnectorDefinition
     let previous: ConnectorRecord
     try {
-      if (this.persistence.refresh(id)) {
-        this.storageFailures.delete(id)
-        this.discoveredTools.delete(id)
-      }
+      this.refresh(id)
       def = this.validateAction(id, action, options)
       previous = { ...this.persistence.get(id) }
       delete previous.operation

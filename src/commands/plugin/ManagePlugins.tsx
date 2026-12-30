@@ -21,7 +21,7 @@ import { getBuiltinPluginDefinition } from '../../plugins/builtinPlugins.js';
 import { useMcpToggleEnabled } from '../../services/mcp/MCPConnectionManager.js';
 import type { MCPServerConnection, McpClaudeAIProxyServerConfig, McpHTTPServerConfig, McpSSEServerConfig, McpStdioServerConfig } from '../../services/mcp/types.js';
 import { filterToolsByServer } from '../../services/mcp/utils.js';
-import { disablePluginOp, enablePluginOp, getPluginInstallationFromV2, isInstallableScope, isPluginEnabledAtProjectScope, uninstallPluginOp, updatePluginOp } from '../../services/plugins/pluginOperations.js';
+import { assertInstallableScope, disablePluginOp, enablePluginOp, getPluginInstallationFromV2, isInstallableScope, isPluginEnabledAtProjectScope, uninstallPluginOp, updatePluginOp } from '../../services/plugins/pluginOperations.js';
 import { useAppState } from '../../state/AppState.js';
 import type { Tool } from '../../Tool.js';
 import type { LoadedPlugin } from '../../types/plugin.js';
@@ -30,17 +30,17 @@ import { logForDebugging } from '../../utils/debug.js';
 import { errorMessage, toError } from '../../utils/errors.js';
 import { logError } from '../../utils/log.js';
 import { clearAllCaches } from '../../utils/plugins/cacheUtils.js';
-import { loadInstalledPluginsV2 } from '../../utils/plugins/installedPluginsManager.js';
+import { loadInstalledPluginsFromDisk, loadInstalledPluginsV2 } from '../../utils/plugins/installedPluginsManager.js';
 import { getMarketplace } from '../../utils/plugins/marketplaceManager.js';
 import { firstMcpbSource, loadMcpbFile, type McpbNeedsConfigResult, type UserConfigValues } from '../../utils/plugins/mcpbHandler.js';
 import { getPluginDataDirSize, pluginDataDirPath } from '../../utils/plugins/pluginDirectories.js';
 import { getFlaggedPlugins, markFlaggedPluginsSeen, removeFlaggedPlugin } from '../../utils/plugins/pluginFlagging.js';
-import { parsePluginIdentifier } from '../../utils/plugins/pluginIdentifier.js';
+import { parsePluginIdentifier, scopeToSettingSource } from '../../utils/plugins/pluginIdentifier.js';
 import { loadAllPlugins } from '../../utils/plugins/pluginLoader.js';
 import { loadPluginOptions, type PluginOptionSchema, savePluginOptions } from '../../utils/plugins/pluginOptionsStorage.js';
 import { isPluginBlockedByPolicy } from '../../utils/plugins/pluginPolicy.js';
 import { getPluginEditableScopes } from '../../utils/plugins/pluginStartupCheck.js';
-import { getSettings_DEPRECATED, getSettingsForSource, updateSettingsForSource } from '../../utils/settings/settings.js';
+import { getSettings_DEPRECATED, updateSettingsForSource } from '../../utils/settings/settings.js';
 import { jsonParse } from '../../utils/slowOperations.js';
 import { plural } from '../../utils/stringUtils.js';
 import { formatErrorMessage, getErrorGuidance } from './PluginErrors.js';
@@ -91,6 +91,32 @@ type ViewState = 'plugin-list' | 'plugin-details' | 'configuring' | {
 };
 type PluginItem = Extract<UnifiedInstalledItem, { type: 'plugin' }>
 type PluginState = Pick<PluginItem, 'plugin' | 'marketplace' | 'scope' | 'pendingEnable' | 'pendingUpdate'>
+
+async function removeFailedPlugin({ id, scope }: FailedPluginInfo) {
+  assertInstallableScope(scope)
+  // The list groups session flags under User for display only.
+  if (getPluginEditableScopes().get(id) === 'flag') {
+    throw new Error(`Plugin "${id}" is session-only. Restart without the plugin flag to remove it.`)
+  }
+  // A failed uninstall can mean a busy writer or an install in another scope.
+  // Only a fresh, readable registry can establish a settings-only reference.
+  if (loadInstalledPluginsFromDisk().plugins[id]?.length) {
+    // Recovery must preserve the plugin's data for a subsequent reinstall.
+    const result = await uninstallPluginOp(id, scope, false)
+    if (!result.success) throw new Error(result.message)
+    return
+  }
+
+  const { error } = updateSettingsForSource(scopeToSettingSource(scope), current => {
+    const plugins = current.enabledPlugins
+    if (!plugins || typeof plugins !== 'object' || Array.isArray(plugins) || !Object.hasOwn(plugins, id)) {
+      throw new Error(`Plugin "${id}" not found in ${scope} settings`)
+    }
+    return Reflect.deleteProperty(plugins, id)
+  })
+  if (error) throw error
+  clearAllCaches()
+}
 
 /**
  * Get list of base file names (without .md extension) from a directory
@@ -1287,60 +1313,23 @@ export function ManagePlugins({
     isActive: viewState === 'plugin-details' && !!selectedPlugin
   });
 
-  // Failed-plugin-details: only "Uninstall" option, handle Enter
-  useKeybindings({
-    'select:accept': () => {
-      if (typeof viewState === 'object' && viewState.type === 'failed-plugin-details') {
-        void (async () => {
-          setIsProcessing(true);
-          setProcessError(null);
-          const pluginId_7 = viewState.plugin.id;
-          const pluginScope_1 = viewState.plugin.scope;
-          // Pass scope to uninstallPluginOp so it can find the correct V2
-          // installation record and clean up on-disk files. Fall back to
-          // default scope if not installable (e.g. 'managed', though that
-          // case is guarded by isActive below). deleteDataDir=false: this
-          // is a recovery path for a plugin that failed to load — it may
-          // be reinstallable, so don't nuke ${CLAUDE_PLUGIN_DATA} silently.
-          // The normal uninstall path prompts; this one preserves.
-          const result_2 = isInstallableScope(pluginScope_1) ? await uninstallPluginOp(pluginId_7, pluginScope_1, false) : await uninstallPluginOp(pluginId_7, 'user', false);
-          let success = result_2.success;
-          if (!success) {
-            // Plugin was never installed (only in enabledPlugins settings).
-            // Remove directly from all editable settings sources.
-            const editableSources = ['userSettings' as const, 'projectSettings' as const, 'localSettings' as const];
-            for (const source of editableSources) {
-              const settings = getSettingsForSource(source);
-              if (settings?.enabledPlugins?.[pluginId_7] !== undefined) {
-                updateSettingsForSource(source, {
-                  enabledPlugins: {
-                    ...settings.enabledPlugins,
-                    [pluginId_7]: undefined
-                  }
-                });
-                success = true;
-              }
-            }
-            // Clear memoized caches so next loadAllPlugins() picks up settings changes
-            clearAllCaches();
-          }
-          if (success) {
-            if (onManageComplete) {
-              await onManageComplete();
-            }
-            setIsProcessing(false);
-            // Return to list (don't setResult — that closes the whole dialog)
-            setViewState('plugin-list');
-          } else {
-            setIsProcessing(false);
-            setProcessError(result_2.message);
-          }
-        })();
-      }
+  const handleFailedPluginRemoval = async () => {
+    if (typeof viewState !== 'object' || viewState.type !== 'failed-plugin-details') return
+    setIsProcessing(true)
+    setProcessError(null)
+    try {
+      await removeFailedPlugin(viewState.plugin)
+      await onManageComplete?.()
+      setViewState('plugin-list')
+    } catch (error) {
+      setProcessError(errorMessage(error))
+    } finally {
+      setIsProcessing(false)
     }
-  }, {
+  }
+  useKeybinding('select:accept', () => void handleFailedPluginRemoval(), {
     context: 'Select',
-    isActive: typeof viewState === 'object' && viewState.type === 'failed-plugin-details' && viewState.plugin.scope !== 'managed'
+    isActive: !isProcessing && typeof viewState === 'object' && viewState.type === 'failed-plugin-details' && viewState.plugin.scope !== 'managed'
   });
 
   // Confirm-project-uninstall: y/enter disables in settings.local.json, n/escape cancels
@@ -1357,7 +1346,6 @@ export function ManagePlugins({
         error: error_2
       } = updateSettingsForSource('localSettings', {
         enabledPlugins: {
-          ...getSettingsForSource('localSettings')?.enabledPlugins,
           [pluginId_8]: false
         }
       });

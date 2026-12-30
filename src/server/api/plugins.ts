@@ -1,6 +1,7 @@
 import type { PluginScope } from '../../utils/plugins/schemas.js'
 import { statSync } from 'node:fs'
 import { isAbsolute, resolve } from 'node:path'
+import { isMobileSidecar } from '../../utils/desktopBundledCli.js'
 import { ApiError, errorResponse } from '../middleware/errorHandler.js'
 import { PluginService } from '../services/pluginService.js'
 import { reloadSessionComponents } from '../services/sessionComponentReloadService.js'
@@ -16,7 +17,15 @@ export async function handlePluginsApi(
     const method = req.method
     const sub = segments[2]
     const nestedSub = segments[3]
-    const cwd = coerceProjectRoot(url.searchParams.get('cwd') || undefined)
+    let cwd = url.searchParams.get('cwd') || undefined
+    if (isMobileSidecar()) {
+      if (method !== 'GET' || (sub && sub !== 'detail') || nestedSub) {
+        throw ApiError.notFound('Unknown plugins endpoint')
+      }
+      if (url.searchParams.getAll('cwd').length > 1) throw ApiError.badRequest('Ambiguous project directory')
+    } else {
+      cwd = coerceProjectRoot(cwd)
+    }
 
     if (method === 'GET' && sub === 'marketplace' && nestedSub === 'presets') {
       return Response.json({ presets: pluginService.listMarketplacePresets() })

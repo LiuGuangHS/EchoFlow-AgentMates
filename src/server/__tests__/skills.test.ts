@@ -5,8 +5,9 @@ import * as path from 'node:path'
 import { getCwdState, setCwdState } from '../../bootstrap/state.js'
 import { enableConfigs } from '../../utils/config.js'
 import { invalidateComputerUseSkillGate } from '../../utils/computerUse/skillGate.js'
+import * as bundledCli from '../../utils/desktopBundledCli.js'
 import { clearInstalledPluginsCache } from '../../utils/plugins/installedPluginsManager.js'
-import { clearPluginCache } from '../../utils/plugins/pluginLoader.js'
+import * as pluginLoader from '../../utils/plugins/pluginLoader.js'
 import { resetSettingsCache } from '../../utils/settings/settingsCache.js'
 import { getAgentProfile, isAgentProfileCommandSupported, setAgentProfile } from '../../utils/agentProfile.js'
 import type { Command } from '../../types/command.js'
@@ -14,6 +15,7 @@ import { handlePluginsApi } from '../api/plugins.js'
 import { getEchoFlowInternalDir } from '../services/echoFlowConfigRoot.js'
 import { handleComputerUseApi } from '../api/computer-use.js'
 import { handleSkillsApi, listSkillSlashCommands, type SkillSlashCommand } from '../api/skills.js'
+import * as installations from '../services/market/installationIdentity.js'
 import { legacyEnvName } from '../../shared/brandCompatibility.js'
 
 let tmpHome: string
@@ -22,8 +24,9 @@ let originalUserProfile: string | undefined
 let originalClaudeConfigDir: string | undefined
 let originalCwdState: string
 
-function makeRequest(urlStr: string): { req: Request; url: URL; segments: string[] } {
+function makeRequest(urlStr: string, cwd?: string): { req: Request; url: URL; segments: string[] } {
   const url = new URL(urlStr, 'http://localhost:3456')
+  if (cwd !== undefined) url.searchParams.append('cwd', cwd)
   const req = new Request(url.toString(), { method: 'GET' })
   return {
     req,
@@ -50,7 +53,7 @@ async function writeSkill(root: string, skillName: string, content: string): Pro
 
 describe('Skills API', () => {
   beforeEach(async () => {
-    tmpHome = await fs.mkdtemp(path.join(os.tmpdir(), 'claude-skills-test-'))
+    tmpHome = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'claude-skills-test-')))
     originalHome = process.env.HOME
     originalUserProfile = process.env.USERPROFILE
     originalClaudeConfigDir = process.env.CLAUDE_CONFIG_DIR
@@ -66,14 +69,14 @@ describe('Skills API', () => {
     // cover, hidden by a test process that differs from production.
     enableConfigs()
     clearInstalledPluginsCache()
-    clearPluginCache('skills-api-test-setup')
+    pluginLoader.clearPluginCache('skills-api-test-setup')
     resetSettingsCache()
     invalidateComputerUseSkillGate()
   })
 
   afterEach(async () => {
     clearInstalledPluginsCache()
-    clearPluginCache('skills-api-test-teardown')
+    pluginLoader.clearPluginCache('skills-api-test-teardown')
     resetSettingsCache()
     invalidateComputerUseSkillGate()
     if (originalHome === undefined) {
@@ -96,6 +99,355 @@ describe('Skills API', () => {
 
     setCwdState(originalCwdState)
     await fs.rm(tmpHome, { recursive: true, force: true })
+  })
+
+  describe('mobile skill reads', () => {
+    let originalAppRoot: string | undefined
+    let restoreSidecar: () => void
+    let projects: string
+    let cwd: string
+    let sibling: string
+
+    beforeEach(async () => {
+      originalAppRoot = process.env.CLAUDE_APP_ROOT
+      const sidecar = spyOn(bundledCli, 'isMobileSidecar').mockReturnValue(true)
+      restoreSidecar = () => sidecar.mockRestore()
+      process.env.CLAUDE_APP_ROOT = tmpHome
+      projects = path.join(tmpHome, 'project')
+      cwd = path.join(projects, '项目 A')
+      sibling = path.join(projects, '项目 AB')
+      await fs.mkdir(cwd, { recursive: true })
+      await fs.mkdir(sibling)
+    })
+
+    afterEach(() => {
+      restoreSidecar()
+      if (originalAppRoot === undefined) delete process.env.CLAUDE_APP_ROOT
+      else process.env.CLAUDE_APP_ROOT = originalAppRoot
+    })
+
+    function read(endpoint: string, directory?: string) {
+      const { req, url, segments } = makeRequest('/api/skills' + endpoint, directory)
+      return handleSkillsApi(req, url, segments)
+    }
+
+    it('requires one existing mobile project before any plugin lookup, including for details', async () => {
+      const cache = spyOn(pluginLoader, 'loadAllPluginsCacheOnly').mockRejectedValue(new Error('global cache'))
+      const full = spyOn(pluginLoader, 'loadAllPlugins').mockRejectedValue(new Error('global load'))
+      const installed = spyOn(pluginLoader, 'loadInstalledPluginsForProject').mockRejectedValue(new Error('project load'))
+      try {
+        const link = path.join(projects, 'alias')
+        await fs.symlink(cwd, link, 'dir')
+        for (const dir of [undefined, '', 'relative', tmpHome, path.join(projects, 'missing'), link]) {
+          for (const endpoint of ['', '/detail?source=user&name=custom', '/detail?source=plugin&name=draw:render']) {
+            expect((await read(endpoint, dir)).status).toBe(400)
+          }
+        }
+        expect((await read('?cwd=' + encodeURIComponent(cwd), sibling)).status).toBe(400)
+        expect(cache).not.toHaveBeenCalled()
+        expect(full).not.toHaveBeenCalled()
+        expect(installed).not.toHaveBeenCalled()
+      } finally {
+        cache.mockRestore()
+        full.mockRestore()
+        installed.mockRestore()
+      }
+    })
+
+    it('keeps custom user and project copies, safe links and original paths without inheriting the parent', async () => {
+      const user = path.join(tmpHome, '.claude', 'skills')
+      const agents = path.join(tmpHome, '.agents', 'skills')
+      const project = path.join(cwd, '.claude', 'skills')
+      const name = '自定义 + 工具..v2'
+      await writeSkill(agents, name, '---\nuser-invocable: false\n---\nPersonal')
+      await fs.mkdir(user, { recursive: true })
+      await fs.symlink(path.join(agents, name), path.join(user, name), 'dir')
+      await writeSkill(path.join(projects, '.claude', 'skills'), 'parent', 'Default project')
+      await writeSkill(path.join(cwd, '.agents', 'skills'), name, 'Alternate')
+      await fs.mkdir(path.join(project, name), { recursive: true })
+      await fs.writeFile(path.join(cwd, 'entry.md'), 'Project copy')
+      await fs.symlink(path.join(cwd, 'entry.md'), path.join(project, name, 'SKILL.md'))
+
+      const { skills } = await (await read('', cwd)).json()
+      expect(skills).toHaveLength(2)
+      expect(skills).toContainEqual(expect.objectContaining({ name, source: 'user', rootFlavor: 'claude', userInvocable: false }))
+      expect(skills).toContainEqual(expect.objectContaining({ name, source: 'project', rootFlavor: 'claude', description: 'Project copy' }))
+      for (const [source, root, body] of [['user', user, 'Personal'], ['project', project, 'Project copy']] as const) {
+        const { detail } = await (await read('/detail?' + new URLSearchParams({ source, name }), cwd)).json()
+        expect(detail.skillRoot).toBe(path.join(root, name))
+        expect(detail.files).toContainEqual(expect.objectContaining({ path: 'SKILL.md', body, isEntry: true }))
+      }
+      expect((await read('/detail?source=project&name=parent', cwd)).status).toBe(404)
+      expect((await read('/detail?source=project&name=parent', projects)).status).toBe(200)
+    })
+
+    it('rejects hidden names and path segments even when the target is inside the project', async () => {
+      await writeSkill(path.join(cwd, '.claude', 'skills'), '.internal', 'Hidden')
+      for (const name of ['.', '..', '.internal', '../other', 'folder/file', 'folder\\file', 'bad\0name']) {
+        const query = new URLSearchParams({ source: 'project', name })
+        expect((await read('/detail?' + query, cwd)).status).toBe(400)
+      }
+    })
+
+    it('skips escaping roots, directories and entry files before choosing a same-name fallback', async () => {
+      const foreign = path.join(sibling, '.claude', 'skills')
+      const project = path.join(cwd, '.claude', 'skills')
+      await writeSkill(foreign, 'other', 'Other project')
+      await fs.mkdir(path.join(project, 'entry'), { recursive: true })
+      await fs.symlink(path.join(foreign, 'other', 'SKILL.md'), path.join(project, 'entry', 'SKILL.md'))
+      await fs.symlink(path.join(foreign, 'other'), path.join(project, 'alias'), 'dir')
+      await fs.mkdir(path.join(tmpHome, '.agents'))
+      await fs.symlink(foreign, path.join(tmpHome, '.agents', 'skills'), 'dir')
+      await fs.mkdir(path.join(projects, '.claude'))
+      await fs.symlink(foreign, path.join(projects, '.claude', 'skills'), 'dir')
+      const alternate = path.join(cwd, '.agents', 'skills')
+      await writeSkill(alternate, 'alias', 'Allowed fallback')
+      await fs.symlink(path.join(foreign, 'other', 'SKILL.md'), path.join(alternate, 'alias', 'hidden.txt'))
+
+      expect((await (await read('', cwd)).json()).skills).toEqual([
+        expect.objectContaining({ name: 'alias', rootFlavor: 'agents', description: 'Allowed fallback' }),
+      ])
+      const { detail } = await (await read('/detail?source=project&name=alias', cwd)).json()
+      expect(detail.skillRoot).toBe(path.join(alternate, 'alias'))
+      expect(detail.files).toEqual([expect.objectContaining({ body: 'Allowed fallback' })])
+      expect((await read('/detail?source=project&name=entry', cwd)).status).toBe(404)
+      expect((await read('/detail?source=user&name=other', cwd)).status).toBe(404)
+      expect((await read('/detail?source=project&name=other', projects)).status).toBe(404)
+      process.env.CLAUDE_APP_ROOT = tmpHome + path.sep
+      expect((await read('/detail?source=project&name=other', projects)).status).toBe(404)
+    })
+
+    const reviewMarker = {
+      id: 'skillhub:review', source: 'skillhub', slug: 'review', version: '1.0', installedAt: '2026-01-01', fileCount: 1,
+    }
+
+    it.each([
+      { source: 'skillhub', owner: '', expected: '1.0' },
+      { source: 'clawhub', owner: 'alice', expected: '1.0' },
+      { source: 'clawhub', owner: '', expected: null },
+    ])('mobile installed version agrees in list and detail for $source with owner "$owner"', async ({ source, owner, expected }) => {
+      const user = path.join(tmpHome, '.claude', 'skills')
+      await writeSkill(user, 'review', '---\nversion: "9.0"\n---\nDescription from the body.')
+      const record = { ...reviewMarker, id: source + ':review', source, ...(owner ? { owner } : {}) }
+      const file = path.join(user, 'review', '.market-meta.json')
+      const original = JSON.stringify({ ...record, privateExtension: true, marketUninstallToken: 'ignored' })
+      await fs.writeFile(file, original)
+      const recover = spyOn(installations, 'recoverMarketRemovals')
+      const inspect = spyOn(installations, 'inspectLocalInstallation')
+      try {
+        const { skills } = await (await read('', cwd)).json()
+        const { detail } = await (await read('/detail?source=user&name=review', cwd)).json()
+        expect(detail.marketMeta).toEqual(record)
+        expect(detail).not.toHaveProperty('localUninstall')
+        expect(detail).not.toHaveProperty('marketUninstallToken')
+        expect(recover).not.toHaveBeenCalled()
+        expect(inspect).not.toHaveBeenCalled()
+        expect(await fs.readFile(file, 'utf8')).toBe(original)
+        expect(skills).toHaveLength(1)
+        expect(skills[0]).toEqual(detail.meta)
+        expect(skills[0]).toMatchObject({
+          name: 'review', source: 'user', rootFlavor: 'claude', description: 'Description from the body.',
+          version: '9.0', installedVersion: expected,
+        })
+      } finally {
+        inspect.mockRestore()
+        recover.mockRestore()
+      }
+    })
+
+    it('mobile installed version leaves project, alternate-root and custom file versions independent', async () => {
+      const user = path.join(tmpHome, '.claude', 'skills')
+      const project = path.join(cwd, '.claude', 'skills')
+      const alternate = path.join(tmpHome, '.agents', 'skills')
+      for (const root of [project, alternate]) {
+        await writeSkill(root, 'review', '---\nversion: "9.0"\n---\nIndependent')
+        await fs.writeFile(path.join(root, 'review', '.market-meta.json'), JSON.stringify(reviewMarker))
+      }
+      await writeSkill(user, 'custom', '---\nversion: "9.0"\n---\nCustom')
+      const { skills } = await (await read('', cwd)).json()
+      expect(skills).toHaveLength(3)
+      for (const skill of skills) {
+        const { detail } = await (await read('/detail?' + new URLSearchParams({
+          source: skill.source, name: skill.name,
+        }), cwd)).json()
+        expect(detail.meta).toEqual(skill)
+        expect(skill.version).toBe('9.0')
+        expect(skill).not.toHaveProperty('installedVersion')
+        expect(detail).not.toHaveProperty('marketMeta')
+      }
+    })
+
+    it('mobile installed version never treats an allowed alias of a project root as a user install', async () => {
+      const user = path.join(tmpHome, '.claude', 'skills')
+      const project = path.join(cwd, '.claude', 'skills')
+      await writeSkill(project, 'review', '---\nversion: "9.0"\n---\nProject copy')
+      await fs.writeFile(path.join(project, 'review', '.market-meta.json'), JSON.stringify(reviewMarker))
+      await fs.mkdir(path.dirname(user), { recursive: true })
+      await fs.symlink(project, user, 'dir')
+      const { skills } = await (await read('', cwd)).json()
+      expect(skills).toHaveLength(2)
+      for (const row of skills) expect(row).not.toHaveProperty('installedVersion')
+      const { detail } = await (await read('/detail?source=user&name=review', cwd)).json()
+      expect(detail.meta.description).toBe('Project copy')
+      expect(detail).not.toHaveProperty('marketMeta')
+    })
+
+    it('mobile installed version skips marker reads for slash commands and mentions', async () => {
+      const user = path.join(tmpHome, '.claude', 'skills')
+      await writeSkill(user, 'review', '---\nversion: "9.0"\n---\nBody description')
+      const marker = path.join(user, 'review', '.market-meta.json')
+      await fs.writeFile(marker, JSON.stringify(reviewMarker))
+      const readFile = spyOn(fs, 'readFile')
+      const open = spyOn(fs, 'open')
+      try {
+        for (const endpoint of ['/commands?agentProfile=lean', '/mentions']) {
+          const result = await (await read(endpoint, cwd)).json()
+          expect(result.commands ?? result.skills).toContainEqual(expect.objectContaining({ name: 'review' }))
+        }
+        expect(readFile.mock.calls.map(([file]) => file)).not.toContain(marker)
+        expect(open.mock.calls.map(([file]) => file)).not.toContain(marker)
+      } finally {
+        open.mockRestore()
+        readFile.mockRestore()
+      }
+    })
+
+    it('does not borrow an unrelated or linked market marker for a custom skill', async () => {
+      const user = path.join(tmpHome, '.claude', 'skills')
+      const marker = JSON.stringify({ id: 'clawhub:custom', source: 'clawhub', slug: 'custom', installedAt: '2026-01-01', fileCount: 1 })
+      await writeSkill(user, 'custom', 'Personal')
+      const local = path.join(user, 'custom', '.market-meta.json')
+      const outside = path.join(sibling, 'marker.json')
+      await fs.writeFile(outside, marker)
+      await fs.symlink(outside, local)
+      const detail = async () => (await (await read('/detail?source=user&name=custom', cwd)).json()).detail
+      expect((await detail()).marketMeta).toBeUndefined()
+      expect((await (await read('', cwd)).json()).skills[0]).not.toHaveProperty('installedVersion')
+      await fs.unlink(local)
+      await fs.writeFile(local, marker)
+      const installed = await detail()
+      expect(installed.marketMeta?.id).toBe('clawhub:custom')
+      expect(installed.localUninstall).toBeUndefined()
+      expect(installed.marketUninstallToken).toBeUndefined()
+      expect(await fs.readFile(local, 'utf8')).toBe(marker)
+      await fs.unlink(path.join(user, 'custom', 'SKILL.md'))
+      await writeSkill(path.join(tmpHome, '.agents', 'skills'), 'custom', 'Alternate')
+      expect((await detail()).meta.rootFlavor).toBe('agents')
+      expect((await detail()).marketMeta).toBeUndefined()
+    })
+
+    async function installDrawPlugin(projectPath: string, installPath?: string) {
+      const plugins = path.join(tmpHome, '.claude', 'plugins')
+      const market = path.join(plugins, 'marketplaces', 'fixture')
+      const plugin = path.join(market, 'draw')
+      const date = new Date(0).toISOString()
+      await fs.mkdir(path.join(market, '.claude-plugin'), { recursive: true })
+      await fs.mkdir(path.join(plugin, '.claude-plugin'), { recursive: true })
+      await fs.writeFile(path.join(plugin, '.claude-plugin', 'plugin.json'), JSON.stringify({ name: 'draw', version: '1.0.0' }))
+      await fs.writeFile(path.join(market, '.claude-plugin', 'marketplace.json'), JSON.stringify({
+        name: 'fixture', owner: { name: 'Fixture' }, plugins: [{ name: 'draw', source: './draw', version: '1.0.0' }],
+      }))
+      await fs.writeFile(path.join(plugins, 'known_marketplaces.json'), JSON.stringify({
+        fixture: { source: { source: 'directory', path: market }, installLocation: market, lastUpdated: date },
+      }))
+      await fs.writeFile(path.join(plugins, 'installed_plugins.json'), JSON.stringify({
+        version: 2, plugins: { 'draw@fixture': [{
+          scope: 'project', projectPath, installPath: installPath ?? plugin, version: '1.0.0', installedAt: date, lastUpdated: date,
+        }] },
+      }))
+      await fs.writeFile(path.join(tmpHome, '.claude', 'settings.json'), JSON.stringify({ enabledPlugins: { 'draw@fixture': true } }))
+      await writeSkill(path.join(plugin, 'skills'), 'render', 'Render fixture')
+      return plugin
+    }
+
+    it('reads enabled installed plugin skills only for their project and within trusted roots', async () => {
+      const plugin = await installDrawPlugin(cwd)
+      await writeSkill(sibling, 'private', 'Other project')
+      await fs.symlink(path.join(sibling, 'private'), path.join(plugin, 'skills', 'leak'), 'dir')
+      const endpoint = '/detail?source=plugin&name=draw:render'
+      expect((await (await read(endpoint, cwd)).json()).detail.files).toContainEqual(expect.objectContaining({ body: 'Render fixture' }))
+      expect((await read(endpoint, sibling)).status).toBe(404)
+      expect((await (await read('', cwd)).json()).skills).toEqual([
+        expect.objectContaining({ name: 'draw:render', source: 'plugin', pluginName: 'draw' }),
+      ])
+      expect((await read('/detail?source=plugin&name=draw:leak', cwd)).status).toBe(404)
+      await fs.mkdir(path.join(cwd, '.claude'))
+      await fs.writeFile(path.join(cwd, '.claude', 'settings.local.json'), JSON.stringify({ enabledPlugins: { 'draw@fixture': false } }))
+      expect((await read(endpoint, cwd)).status).toBe(404)
+    })
+
+    it('does not inherit a default-project installation in a named mobile project', async () => {
+      await installDrawPlugin(projects)
+      const endpoint = '/detail?source=plugin&name=draw:render'
+      expect((await read(endpoint, projects)).status).toBe(200)
+      expect((await read(endpoint, cwd)).status).toBe(404)
+      expect((await (await read('', cwd)).json()).skills).toEqual([])
+      const mentions = await (await read('/mentions', cwd)).json()
+      expect(mentions.plugins.map((plugin: { id: string }) => plugin.id)).not.toContain('draw@fixture')
+      expect(mentions.skills.map((skill: { id: string }) => skill.id)).not.toContain('draw:render')
+      const { commands } = await (await read('/commands?agentProfile=lean', cwd)).json()
+      expect(commands.map((command: { name: string }) => command.name)).not.toContain('draw:render')
+    })
+
+    it('shares the selected directory across skill settings, slash commands and mentions', async () => {
+      await writeSkill(path.join(projects, '.claude', 'skills'), 'parent-only', 'Parent')
+      await writeSkill(path.join(cwd, '.claude', 'skills'), 'child-only', 'Child')
+      for (const endpoint of ['/commands?agentProfile=lean', '/mentions']) {
+        expect((await read(endpoint, tmpHome)).status).toBe(400)
+        const data = await (await read(endpoint, cwd)).json()
+        const names = (data.skills ?? data.commands).map((item: { name: string }) => item.name)
+        expect(names).toContain('child-only')
+        expect(names).not.toContain('parent-only')
+      }
+      expect((await read('/mentions?cwd=' + encodeURIComponent(cwd), sibling)).status).toBe(400)
+    })
+
+    it('keeps linked skill entries in mobile mentions within the selected project', async () => {
+      const root = path.join(cwd, '.claude', 'skills')
+      await writeSkill(sibling, 'other', 'Other project')
+      await fs.mkdir(path.join(root, 'local'), { recursive: true })
+      await fs.writeFile(path.join(cwd, 'local.md'), 'Local')
+      await fs.symlink(path.join(cwd, 'local.md'), path.join(root, 'local', 'SKILL.md'))
+      await fs.mkdir(path.join(root, 'foreign'))
+      await fs.symlink(path.join(sibling, 'other', 'SKILL.md'), path.join(root, 'foreign', 'SKILL.md'))
+      const { skills } = await (await read('/mentions', cwd)).json()
+      const names = skills.map((skill: { name: string }) => skill.name)
+      expect(names).toContain('local')
+      expect(names).not.toContain('foreign')
+    })
+
+    it('does not borrow an enabled checkout when its installation points outside the project', async () => {
+      await installDrawPlugin(cwd, sibling)
+      await writeSkill(path.join(cwd, '.agents', 'skills'), 'custom', 'Local skill')
+      expect((await read('/detail?source=plugin&name=draw:render', cwd)).status).toBe(404)
+      expect((await (await read('', cwd)).json()).skills).toEqual([expect.objectContaining({ name: 'custom' })])
+    })
+
+    it('does not enable an installed plugin through a settings link into another project', async () => {
+      await installDrawPlugin(cwd)
+      await fs.writeFile(path.join(tmpHome, '.claude', 'settings.json'), JSON.stringify({ enabledPlugins: { 'draw@fixture': false } }))
+      await fs.mkdir(path.join(cwd, '.claude'))
+      const settings = path.join(sibling, 'settings.json')
+      await fs.writeFile(settings, JSON.stringify({ enabledPlugins: { 'draw@fixture': true } }))
+      await fs.symlink(settings, path.join(cwd, '.claude', 'settings.local.json'))
+      expect((await read('/detail?source=plugin&name=draw:render', cwd)).status).toBe(404)
+    })
+
+    it('still serves custom skills without triggering ZIP plugin extraction', async () => {
+      await writeSkill(path.join(cwd, '.claude', 'skills'), 'custom', 'Project skill')
+      const previous = process.env.CLAUDE_CODE_PLUGIN_USE_ZIP_CACHE
+      const loader = spyOn(pluginLoader, 'loadInstalledPluginsForProject').mockRejectedValue(new Error('would extract'))
+      try {
+        process.env.CLAUDE_CODE_PLUGIN_USE_ZIP_CACHE = '1'
+        expect((await (await read('', cwd)).json()).skills).toEqual([expect.objectContaining({ name: 'custom' })])
+        expect((await read('/detail?source=plugin&name=draw:render', cwd)).status).toBe(404)
+        expect(loader).not.toHaveBeenCalled()
+      } finally {
+        loader.mockRestore()
+        if (previous === undefined) delete process.env.CLAUDE_CODE_PLUGIN_USE_ZIP_CACHE
+        else process.env.CLAUDE_CODE_PLUGIN_USE_ZIP_CACHE = previous
+      }
+    })
   })
 
   it('lists draft slash commands by cwd before a session exists and respects lean', async () => {

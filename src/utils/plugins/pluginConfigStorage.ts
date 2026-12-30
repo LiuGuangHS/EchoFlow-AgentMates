@@ -1,17 +1,17 @@
 import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from 'node:crypto'
 import { lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 import { getClaudeConfigHomeDir, getInternalStorageDir } from '../envUtils.js'
 import { getErrnoCode, isENOENT } from '../errors.js'
-import { safeParseJSONWithoutCache } from '../json.js'
+import { decodeJsonText, parseStoredJson, stringifyJsonUpdate } from '../jsonRead.js'
 import { lockSync } from '../lockfile.js'
 import { resolveManagedStoragePath } from '../managedStoragePath.js'
 import { getSecureStorage } from '../secureStorage/index.js'
 import { clearKeychainCache } from '../secureStorage/macOsKeychainHelpers.js'
 import { macOsKeychainStorage } from '../secureStorage/macOsKeychainStorage.js'
 import { plainTextStorage } from '../secureStorage/plainTextStorage.js'
-import { markInternalWrite } from '../settings/internalWrites.js'
-import { getSettingsFilePathForSource } from '../settings/settings.js'
+import { getSettingsFilePathForSource, updateSettingsForSource } from '../settings/settings.js'
 import { resetSettingsCache } from '../settings/settingsCache.js'
 import type { UserConfigSchema, UserConfigValues } from './mcpbHandler.js'
 
@@ -36,20 +36,21 @@ function fields(value: unknown): Fields {
   return value as Fields
 }
 
-function readFile(path: string) {
+function readCredentials(path: string) {
   try {
     if (!lstatSync(path).isFile()) throw new Error('Invalid plugin storage path')
-    return readFileSync(path, 'utf8')
+    return readFileSync(path)
   } catch (error) {
     if (isENOENT(error)) return undefined
     throw error
   }
 }
 
-function replaceFile(path: string, content: string) {
+function replaceCredentials(path: string, previous: Buffer | undefined, content: Buffer) {
   const temporary = path + '.' + randomUUID() + '.tmp'
   try {
     writeFileSync(temporary, content, { mode: 0o600, flag: 'wx', flush: true })
+    if (!isDeepStrictEqual(readCredentials(path), previous)) throw new Error('Credentials changed')
     renameSync(temporary, path)
   } finally {
     rmSync(temporary, { force: true })
@@ -158,24 +159,19 @@ function acquireLock() {
   }
 }
 
-function persist(pluginId: string, change?: Change) {
-  const settingsPath = getSettingsFilePathForSource('userSettings')!
-  const raw = readFile(settingsPath)
-  const settings = fields(raw === undefined ? undefined : safeParseJSONWithoutCache(raw, false))
-  const configs = { ...fields(settings.pluginConfigs) }
+function applyPluginConfig(pluginId: string, configs: Fields, change?: Change) {
   const credentialsPath = join(getClaudeConfigHomeDir(), '.credentials.json')
   let storage = getSecureStorage()
   if (process.platform === 'darwin' && storage.name === 'keychain-with-plaintext-fallback') {
     clearKeychainCache()
     if (macOsKeychainStorage.read()) storage = macOsKeychainStorage
-    else if (readFile(credentialsPath) !== undefined) storage = plainTextStorage
+    else if (readCredentials(credentialsPath) !== undefined) storage = plainTextStorage
   }
-  const original = storage === plainTextStorage ? readFile(credentialsPath) : undefined
+  const original = storage === plainTextStorage ? readCredentials(credentialsPath) : undefined
   const previous = storage === plainTextStorage
-    ? fields(original === undefined ? undefined : safeParseJSONWithoutCache(original, false))
+    ? fields(original === undefined ? undefined : parseStoredJson(decodeJsonText(original)))
     : fields(storage.read() ?? undefined)
   const secrets = { ...fields(previous.pluginSecrets) }
-  const before = JSON.stringify(secrets)
   if (change) {
     applyChange(pluginId, configs, secrets, change)
   } else {
@@ -185,43 +181,72 @@ function persist(pluginId: string, change?: Change) {
     }
   }
 
-  const changed = JSON.stringify(secrets) !== before
-  let published: string | undefined
-  if (changed) {
-    const next = { ...previous, pluginSecrets: Object.keys(secrets).length ? secrets : undefined }
-    if (storage === plainTextStorage) {
-      if (readFile(credentialsPath) !== original) throw new Error('Credentials changed')
-      published = JSON.stringify(next)
-      replaceFile(credentialsPath, published)
-    } else if (!storage.update(next).success) throw new Error('Plugin secret write failed')
-  }
-  try {
-    if (JSON.stringify(configs) !== JSON.stringify(settings.pluginConfigs ?? {})) {
-      markInternalWrite(settingsPath)
-      if (readFile(settingsPath) !== raw) throw new Error('Settings changed')
-      replaceFile(settingsPath, JSON.stringify({ ...settings, pluginConfigs: configs }, null, 2) + '\n')
-    }
-  } catch (error) {
-    if (changed) {
-      try {
-        if (storage !== plainTextStorage) {
-          if (!storage.update(previous).success) throw new Error()
-        } else if (readFile(credentialsPath) !== published) {
-          throw new Error('Credentials changed')
-        } else if (original === undefined) {
-          rmSync(credentialsPath)
-        } else {
-          replaceFile(credentialsPath, original)
-        }
-      } catch {
-        throw new PluginRollbackError('Could not restore previous plugin credentials')
+  if (isDeepStrictEqual(secrets, previous.pluginSecrets ?? {})) return
+  const next = { ...previous }
+  if (Object.keys(secrets).length) next.pluginSecrets = secrets
+  else delete next.pluginSecrets
+
+  // Roll back only the credential snapshot published by this operation.
+  if (storage === plainTextStorage) {
+    const published = Buffer.from(stringifyJsonUpdate(next, original))
+    replaceCredentials(credentialsPath, original, published)
+    return () => {
+      if (original) replaceCredentials(credentialsPath, published, original)
+      else {
+        if (!readCredentials(credentialsPath)?.equals(published)) throw new Error('Credentials changed')
+        rmSync(credentialsPath)
       }
     }
-    throw error
+  }
+  if (!storage.update(next).success) throw new Error('Plugin secret write failed')
+  return () => {
+    if (process.platform === 'darwin') clearKeychainCache()
+    if (!isDeepStrictEqual(storage.read(), next)) throw new Error('Credentials changed')
+    if (!storage.update(previous).success) throw new Error('Plugin secret rollback failed')
   }
 }
 
 class PluginRollbackError extends Error {}
+
+// Notification or unlock failures can arrive after the settings rename.
+// Check the edited plugin on disk before undoing its matching credentials.
+function pluginConfigPublished(pluginId: string, expected: Fields): boolean {
+  try {
+    const file = getSettingsFilePathForSource('userSettings')!
+    const current = fields(parseStoredJson(decodeJsonText(readFileSync(file))))
+    return isDeepStrictEqual(fields(current.pluginConfigs)[pluginId], expected[pluginId])
+  } catch {
+    return false
+  }
+}
+
+function persist(pluginId: string, change?: Change) {
+  let rollback: (() => void) | undefined
+  let expected: Fields | undefined
+  const { error } = updateSettingsForSource('userSettings', settings => {
+    const current = fields(settings.pluginConfigs)
+    const configs = { ...current }
+    try {
+      rollback = applyPluginConfig(pluginId, configs, change)
+    } catch {
+      // The shared writer logs errors. Keep secure backend details private.
+      throw new Error('Failed to update plugin configuration')
+    }
+    if (isDeepStrictEqual(configs, current)) return false
+    expected = configs
+    settings.pluginConfigs = configs
+    return true
+  })
+  if (!error) return
+  resetSettingsCache()
+  if (expected && pluginConfigPublished(pluginId, expected)) return
+  try {
+    rollback?.()
+  } catch {
+    throw new PluginRollbackError('Could not restore previous plugin credentials')
+  }
+  throw error
+}
 
 export function updatePluginConfig(pluginId: string, change?: Change) {
   try {
@@ -230,7 +255,6 @@ export function updatePluginConfig(pluginId: string, change?: Change) {
       persist(pluginId, change)
     } finally {
       release()
-      resetSettingsCache()
     }
   } catch (error) {
     if (error instanceof PluginRollbackError) throw error

@@ -1,5 +1,5 @@
-import { readdir, rm, stat, unlink, writeFile } from 'fs/promises'
-import { join } from 'path'
+import { lstat, readdir, realpath, rm, rmdir, unlink, utimes, writeFile } from 'fs/promises'
+import { isAbsolute, join, relative, resolve, sep } from 'path'
 import { clearCommandsCache } from '../../commands.js'
 import { clearAllOutputStylesCache } from '../../constants/outputStyles.js'
 import { clearAgentDefinitionsCache } from '../../tools/AgentTool/loadAgentsDir.js'
@@ -7,9 +7,13 @@ import { clearPromptCache } from '../../tools/SkillTool/prompt.js'
 import { resetSentSkillNames } from '../attachments.js'
 import { logForDebugging } from '../debug.js'
 import { getErrnoCode } from '../errors.js'
+import { getFsImplementation } from '../fsOperations.js'
 import { logError } from '../log.js'
-import { loadInstalledPluginsFromDisk } from './installedPluginsManager.js'
-import { clearInstalledPluginsCache } from './installedPluginsManager.js'
+import {
+  clearInstalledPluginsCache,
+  getInstalledPluginsV2FilePath,
+  loadInstalledPluginsFromDisk,
+} from './installedPluginsManager.js'
 import { clearPluginAgentCache } from './loadPluginAgents.js'
 import { clearPluginCommandCache } from './loadPluginCommands.js'
 import {
@@ -17,11 +21,10 @@ import {
   pruneRemovedPluginHooks,
 } from './loadPluginHooks.js'
 import { clearPluginOutputStyleCache } from './loadPluginOutputStyles.js'
-import { clearPluginCache, getPluginCachePath } from './pluginLoader.js'
+import { clearPluginCache, getPluginCachePath, ORPHANED_AT_FILENAME } from './pluginLoader.js'
 import { clearPluginOptionsCache } from './pluginOptionsStorage.js'
 import { isPluginZipCacheEnabled } from './zipCache.js'
 
-const ORPHANED_AT_FILENAME = '.orphaned_at'
 const CLEANUP_AGE_MS = 7 * 24 * 60 * 60 * 1000 // 7 days
 
 export function clearAllPluginCaches(): void {
@@ -59,7 +62,18 @@ export async function markPluginVersionOrphaned(
   versionPath: string,
 ): Promise<void> {
   try {
-    await writeFile(getOrphanedAtPath(versionPath), `${Date.now()}`, 'utf-8')
+    if (!(await isManagedDirectory(versionPath))) return
+    const markerPath = getOrphanedAtPath(versionPath)
+    try {
+      await writeFile(markerPath, `${Date.now()}`, { flag: 'wx' })
+    } catch (error) {
+      if (getErrnoCode(error) !== 'EEXIST') throw error
+      const marker = await lstat(markerPath)
+      if (marker.isFile() && marker.nlink === 1) {
+        const now = new Date()
+        await utimes(markerPath, now, now)
+      }
+    }
   } catch (error) {
     logForDebugging(`Failed to write .orphaned_at: ${versionPath}: ${error}`)
   }
@@ -74,9 +88,7 @@ export async function markPluginVersionOrphaned(
  *   - If .orphaned_at exists and > 7 days old: delete the version
  */
 export async function cleanupOrphanedPluginVersionsInBackground(): Promise<void> {
-  // Zip cache mode stores plugins as .zip files, not directories. readSubdirs
-  // filters to directories only, so removeIfEmpty would see plugin dirs as empty
-  // and delete them (including the ZIPs). Skip cleanup entirely in zip mode.
+  // Zip mode has no per-version directories to collect.
   if (isPluginZipCacheEnabled()) {
     return
   }
@@ -96,14 +108,17 @@ export async function cleanupOrphanedPluginVersionsInBackground(): Promise<void>
 
     // Pass 2: Process orphaned versions
     for (const marketplace of await readSubdirs(cachePath)) {
+      if (marketplace.startsWith('.stage-')) continue
       const marketplacePath = join(cachePath, marketplace)
+      if (insideInstallation(marketplacePath, installedVersions)) continue
 
       for (const plugin of await readSubdirs(marketplacePath)) {
         const pluginPath = join(marketplacePath, plugin)
+        if (insideInstallation(pluginPath, installedVersions)) continue
 
         for (const version of await readSubdirs(pluginPath)) {
           const versionPath = join(pluginPath, version)
-          if (installedVersions.has(versionPath)) continue
+          if (overlapsInstallation(versionPath, installedVersions)) continue
           await processOrphanedPluginVersion(versionPath, now)
         }
 
@@ -117,6 +132,32 @@ export async function cleanupOrphanedPluginVersionsInBackground(): Promise<void>
   }
 }
 
+function containsPath(root: string, file: string) {
+  const child = relative(root, file)
+  return !isAbsolute(child) && child !== '..' && !child.startsWith('..' + sep)
+}
+
+async function isManagedDirectory(path: string) {
+  const root = getPluginCachePath()
+  if (!relative(root, path) || !containsPath(root, path)) return false
+  const [cache, target] = await Promise.all([realpath(root), realpath(path)])
+  return relative(cache, target) === relative(root, path)
+}
+
+function insideInstallation(path: string, installed: Set<string>) {
+  for (const root of installed) {
+    if (containsPath(root, path)) return true
+  }
+  return false
+}
+
+function overlapsInstallation(path: string, installed: Set<string>) {
+  for (const root of installed) {
+    if (containsPath(root, path) || containsPath(path, root)) return true
+  }
+  return false
+}
+
 function getOrphanedAtPath(versionPath: string): string {
   return join(versionPath, ORPHANED_AT_FILENAME)
 }
@@ -124,6 +165,7 @@ function getOrphanedAtPath(versionPath: string): string {
 async function removeOrphanedAtMarker(versionPath: string): Promise<void> {
   const orphanedAtPath = getOrphanedAtPath(versionPath)
   try {
+    if (!(await isManagedDirectory(versionPath))) return
     await unlink(orphanedAtPath)
   } catch (error) {
     const code = getErrnoCode(error)
@@ -136,9 +178,11 @@ function getInstalledVersionPaths(): Set<string> | null {
   try {
     const paths = new Set<string>()
     const diskData = loadInstalledPluginsFromDisk()
+    // A second registry can still own an installation absent from the active one.
+    if (getFsImplementation().existsSync(getInstalledPluginsV2FilePath())) return null
     for (const installations of Object.values(diskData.plugins)) {
       for (const entry of installations) {
-        paths.add(entry.installPath)
+        paths.add(resolve(entry.installPath))
       }
     }
     return paths
@@ -156,7 +200,9 @@ async function processOrphanedPluginVersion(
 
   let orphanedAt: number
   try {
-    orphanedAt = (await stat(orphanedAtPath)).mtimeMs
+    const marker = await lstat(orphanedAtPath)
+    if (!marker.isFile()) return
+    orphanedAt = marker.mtimeMs
   } catch (error) {
     const code = getErrnoCode(error)
     if (code === 'ENOENT') {
@@ -169,6 +215,10 @@ async function processOrphanedPluginVersion(
 
   if (now - orphanedAt > CLEANUP_AGE_MS) {
     try {
+      // A plugin can be reinstalled while the asynchronous scan is in progress.
+      if (!(await isManagedDirectory(versionPath))) return
+      const current = getInstalledVersionPaths()
+      if (!current || overlapsInstallation(versionPath, current)) return
       await rm(versionPath, { recursive: true, force: true })
     } catch (error) {
       logForDebugging(
@@ -179,12 +229,11 @@ async function processOrphanedPluginVersion(
 }
 
 async function removeIfEmpty(dirPath: string): Promise<void> {
-  if ((await readSubdirs(dirPath)).length === 0) {
-    try {
-      await rm(dirPath, { recursive: true, force: true })
-    } catch (error) {
-      logForDebugging(`Failed to remove empty dir: ${dirPath}: ${error}`)
-    }
+  try {
+    await rmdir(dirPath)
+  } catch (error) {
+    if (['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(getErrnoCode(error) ?? '')) return
+    logForDebugging(`Failed to remove empty dir: ${dirPath}: ${error}`)
   }
 }
 

@@ -16,9 +16,10 @@ import { clearAllCaches } from '../../utils/plugins/cacheUtils.js';
 import { loadMarketplacesWithGracefulDegradation } from '../../utils/plugins/marketplaceHelpers.js';
 import { loadKnownMarketplacesConfig, removeMarketplaceSource } from '../../utils/plugins/marketplaceManager.js';
 import { buildPluginId, parsePluginIdentifier } from '../../utils/plugins/pluginIdentifier.js';
+import { parsePluginRegistry, readPluginRegistry } from '../../utils/plugins/pluginRegistry.js'
 import { getPluginEditableScopes } from '../../utils/plugins/pluginStartupCheck.js';
 import type { EditableSettingSource } from '../../utils/settings/constants.js';
-import { getSettingsForSource, updateSettingsForSource } from '../../utils/settings/settings.js';
+import { getSettingsFilePathForSource, getSettingsForSource, updateSettingsForSource } from '../../utils/settings/settings.js'
 import { AddMarketplace } from './AddMarketplace.js';
 import { BrowseMarketplace } from './BrowseMarketplace.js';
 import { DiscoverPlugins } from './DiscoverPlugins.js';
@@ -312,48 +313,65 @@ function buildErrorRows(failedMarketplaces: Array<{
   return rows;
 }
 
-/**
- * Remove a marketplace from extraKnownMarketplaces in the given settings sources,
- * and also remove any associated enabled plugins.
- */
-function removeExtraMarketplace(name: string, sources: Array<{
-  source: EditableSettingSource;
-}>): void {
-  for (const {
-    source
-  } of sources) {
-    const settings = getSettingsForSource(source);
-    if (!settings) continue;
-    const updates: Record<string, unknown> = {};
+function settingsMap(value: unknown): Record<string, unknown> {
+  if (value === undefined) return {}
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error('Invalid marketplace settings object')
+  }
+  return value as Record<string, unknown>
+}
 
-    // Remove from extraKnownMarketplaces
-    if (settings.extraKnownMarketplaces?.[name]) {
-      updates.extraKnownMarketplaces = {
-        ...settings.extraKnownMarketplaces,
-        [name]: undefined
-      };
-    }
+// A failed declaration may never have been installed. Only edit the sources
+// shown in Errors, leaving the catalog and installed plugin data alone.
+function removeExtraMarketplace(name: string, sources: Array<{ source: EditableSettingSource }>) {
+  const undo: Array<() => { error: Error | null }> = []
+  for (const { source } of sources) {
+    const file = getSettingsFilePathForSource(source)
+    if (!file) continue
+    const removed = new Map<string, Record<string, unknown>>()
+    const { error } = updateSettingsForSource(source, current => {
+      const markets = settingsMap(current.extraKnownMarketplaces)
+      const plugins = settingsMap(current.enabledPlugins)
+      const related = Object.keys(plugins).filter(id => id.endsWith('@' + name))
+      if (!Object.hasOwn(markets, name) && !related.length) return false
 
-    // Remove associated enabled plugins (format: "plugin@marketplace")
-    if (settings.enabledPlugins) {
-      const suffix = `@${name}`;
-      let removedPlugins = false;
-      const updatedPlugins = {
-        ...settings.enabledPlugins
-      };
-      for (const pluginId in updatedPlugins) {
-        if (pluginId.endsWith(suffix)) {
-          updatedPlugins[pluginId] = undefined;
-          removedPlugins = true;
+      // Earlier scopes may need restoring. Capture extension numbers exactly
+      // while the settings lease still protects the original bytes.
+      if (source !== sources.at(-1)?.source) {
+        const bytes = readPluginRegistry(file)
+        if (!bytes) throw new Error('Marketplace settings changed during removal')
+        const stored = settingsMap(parsePluginRegistry(bytes))
+        if (Object.hasOwn(markets, name)) {
+          removed.set('extraKnownMarketplaces', { [name]: settingsMap(stored.extraKnownMarketplaces)[name] })
+        }
+        if (related.length) {
+          const original = settingsMap(stored.enabledPlugins)
+          removed.set('enabledPlugins', Object.fromEntries(related.map(id => [id, original[id]])))
         }
       }
-      if (removedPlugins) {
-        updates.enabledPlugins = updatedPlugins;
+      delete markets[name]
+      for (const id of related) delete plugins[id]
+      return true
+    })
+    if (error) {
+      const failures = undo.reverse().map(restore => restore().error).filter(Boolean)
+      if (failures.length) throw new Error(`${error.message}. Rollback failed: ${failures.map(errorMessage).join(', ')}`)
+      throw error
+    }
+    if (!removed.size) continue
+
+    // A reintroduced key or a removed map belongs to a subsequent writer.
+    undo.push(() => updateSettingsForSource(source, current => {
+      let changed = false
+      for (const [field, entries] of removed) {
+        if (current[field] === undefined) continue
+        const live = settingsMap(current[field])
+        if (Object.keys(entries).every(key => Object.hasOwn(live, key))) continue
+        current[field] = { ...entries, ...live }
+        changed = true
       }
-    }
-    if (Object.keys(updates).length > 0) {
-      updateSettingsForSource(source, updates);
-    }
+      return changed
+    }))
   }
 }
 function ErrorsTabContent(t0: {
@@ -371,7 +389,7 @@ function ErrorsTabContent(t0: {
   const installationStatus = useAppState(_temp3);
   const setAppState = useSetAppState();
   const [selectedIndex, setSelectedIndex] = useState(0);
-  const [actionMessage, setActionMessage] = useState(null);
+  const [actionMessage, setActionMessage] = useState<string | null>(null)
   let t1;
   if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
     t1 = [];
@@ -450,7 +468,12 @@ function ErrorsTabContent(t0: {
       case "remove-extra-marketplace":
         {
           const scopes = action.sources.map(_temp8).join(", ");
-          removeExtraMarketplace(action.name, action.sources);
+          try {
+            removeExtraMarketplace(action.name, action.sources)
+          } catch (error) {
+            setActionMessage(`Failed to remove "${action.name}": ${errorMessage(error)}`)
+            break bb77
+          }
           clearAllCaches();
           setAppState(prev_0 => ({
             ...prev_0,

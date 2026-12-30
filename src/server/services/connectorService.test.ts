@@ -3,6 +3,7 @@ import * as fs from 'node:fs'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { createConnectorsApi } from '../api/connectors.js'
 import { ConnectorService, type ConnectorServiceDependencies } from './connectorService.js'
 import type { ConnectorAdapter, ConnectorProgress } from '../../services/connectors/types.js'
 
@@ -275,6 +276,80 @@ describe('connector ownership', () => {
       await settled(f.service)
       expect(f.service.get('feishu')).toMatchObject({ enabled: true, runtime: 'ready' })
     } finally { read.mockRestore(); f.release(); f.cleanup() }
+  })
+
+  test.each(['list', 'detail'])('connector GET %s observes OAuth revocation from another instance', async view => {
+    const f = fixture({ check: async () => ({
+      authenticated: true, verification: 'remote', tools: ['search'], accountLabel: 'fixture account',
+    }) })
+    f.deps.definitions = [
+      { ...definition, credentialMode: 'isolated', transport: 'mcp', authMode: 'oauth' },
+      { ...skill, id: 'other', pluginId: 'other@test' },
+    ]
+    try {
+      const second = new ConnectorService(f.deps)
+      f.service.action('other', 'prepare')
+      await settled(f.service, 'other')
+      f.service.action('feishu', 'prepare')
+      await settled(f.service)
+      f.service.action('feishu', 'check')
+      await settled(f.service)
+      expect(f.service.get('feishu')).toMatchObject({ runtime: 'ready', enabled: true, tools: ['search'] })
+      second.action('feishu', 'revoke')
+      await settled(second)
+      expect(second.get('feishu')).toMatchObject({ connection: 'needs-auth', enabled: false, tools: [] })
+      const file = join(f.deps.root, 'state.json')
+      const before = readFileSync(file)
+      f.calls.length = 0
+      const handler = createConnectorsApi(async () => f.service)
+      const url = new URL(view === 'list' ? 'http://localhost/api/connectors' : 'http://localhost/api/connectors/feishu')
+      const response = await handler(new Request(url), url, url.pathname.split('/').filter(Boolean))
+      expect(response.status).toBe(200)
+      const body = await response.json()
+      const item = view === 'list' ? body.items[0] : body.connector
+      expect(item).toMatchObject({ connection: 'needs-auth', enabled: false, runtime: 'missing', tools: [] })
+      expect(item.accountLabel).toBeUndefined()
+      expect(f.service.get('other')).toMatchObject({ runtime: 'ready', enabled: true })
+      expect(readFileSync(file)).toEqual(before)
+      expect(f.calls).toEqual([])
+    } finally { f.cleanup() }
+  })
+
+  test('connector GET omits a custom connector removed by another instance', async () => {
+    const f = fixture()
+    const id = 'custom-0123456789abcdef01234567'
+    f.deps.platform = 'linux-x64'
+    f.deps.definitions = []
+    try {
+      f.service.action(id, 'prepare', {
+        authMode: 'oauth', custom: { name: 'Fixture', transport: 'http', endpoint: 'https://fixture.invalid/mcp' },
+      })
+      await settled(f.service, id)
+      expect(f.service.list()).toMatchObject([{ id, installed: true }])
+      const second = new ConnectorService(f.deps)
+      second.action(id, 'remove')
+      for (let index = 0; index < 100 && second.list().length; index++) await Bun.sleep(1)
+      expect(second.list()).toEqual([])
+      expect(f.service.list()).toEqual([])
+      expect(() => f.service.get(id)).toThrow('Unknown connector')
+    } finally { f.cleanup() }
+  })
+
+  test('connector GET hides cached tools on an unsupported state version', async () => {
+    const f = fixture({ check: async () => ({ authenticated: true, verification: 'remote', tools: ['search'] }) })
+    f.deps.definitions = [{ ...definition, credentialMode: 'isolated', transport: 'mcp' }]
+    try {
+      f.service.action('feishu', 'prepare')
+      await settled(f.service)
+      f.service.action('feishu', 'check')
+      await settled(f.service)
+      expect(f.service.get('feishu').tools).toEqual(['search'])
+      const file = join(f.deps.root, 'state.json')
+      const future = '{"schemaVersion":9,"connectors":{},"unknown":true}'
+      writeFileSync(file, future)
+      expect(f.service.list()[0]).toMatchObject({ enabled: false, runtime: 'error', tools: [], failedPhase: 'persistence' })
+      expect(readFileSync(file, 'utf8')).toBe(future)
+    } finally { f.cleanup() }
   })
 
   test('a stale service retries from the current installation without claiming runtime readiness', async () => {

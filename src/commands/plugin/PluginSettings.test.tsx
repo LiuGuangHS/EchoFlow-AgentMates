@@ -1,11 +1,13 @@
 import '../../../preload.ts'
 import { afterEach, beforeEach, expect, mock, spyOn, test } from 'bun:test'
+import figures from 'figures'
 import memoize from 'lodash-es/memoize.js'
-import { mkdirSync, mkdtempDisposableSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempDisposableSync, readFileSync, rmdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import React from 'react'
 import { LegacyRoot } from 'react-reconciler/constants.js'
+import { getOriginalCwd, setOriginalCwd } from '../../bootstrap/state.js'
 import StdinContext from '../../ink/components/StdinContext.js'
 import { TerminalSizeContext } from '../../ink/components/TerminalSizeContext.js'
 import { createNode, type DOMNode } from '../../ink/dom.js'
@@ -25,6 +27,7 @@ import type { LocalJSXCommandOnDone } from '../../types/command.js'
 import type { LoadedPlugin } from '../../types/plugin.js'
 import * as config from '../../utils/config.js'
 import { validateManifest } from '../../utils/dxt/helpers.js'
+import * as gitignore from '../../utils/git/gitignore.js'
 import * as logging from '../../utils/log.js'
 import * as cache from '../../utils/plugins/cacheUtils.js'
 import * as counts from '../../utils/plugins/installCounts.js'
@@ -40,6 +43,7 @@ import * as policy from '../../utils/plugins/pluginPolicy.js'
 import * as startup from '../../utils/plugins/pluginStartupCheck.js'
 import { type KnownMarketplace, type PluginMarketplace, PluginMarketplaceEntrySchema } from '../../utils/plugins/schemas.js'
 import * as settings from '../../utils/settings/settings.js'
+import { resetSettingsCache } from '../../utils/settings/settingsCache.js'
 import { PluginSettings } from './PluginSettings.js'
 
 const noop = () => {}
@@ -510,4 +514,285 @@ test('an action on an empty installation reports the missing full ID', async () 
   using panel = openPanel('disable sample@wanted')
   await panel.waitFor()
   expect(panel.done.mock.calls).toEqual([['Plugin "sample@wanted" is not installed in this project']])
+})
+
+// Exercise the real file leases and installation registry behind the Ink actions.
+const readSource = settings.getSettingsForSource
+const readMarkets = markets.loadKnownMarketplacesConfig
+const readInstallations = installed.loadInstalledPluginsV2
+const readScopes = startup.getPluginEditableScopes
+const sampleId = 'sample@wanted'
+const sample = { ...builtin, isBuiltin: false, source: sampleId, repository: sampleId }
+const declaration = { source: marketplace.source }
+const previous = {
+  extraKnownMarketplaces: { wanted: declaration },
+  enabledPlugins: { [sampleId]: true, 'keep@other': true },
+}
+const concurrent = {
+  extraKnownMarketplaces: { other: { ...declaration, future: 42 } },
+  enabledPlugins: { 'keep@other': false, 'new@other': ['2.0.0'] },
+  future: { keep: true },
+}
+
+function writeJson(file: string, value: unknown) {
+  writeFileSync(file, JSON.stringify(value))
+}
+
+function readJson(file: string) {
+  return JSON.parse(readFileSync(file, 'utf8'))
+}
+
+function pluginFiles() {
+  const dir = mkdtempDisposableSync(join(tmpdir(), 'plugin-panel-'))
+  const cwd = getOriginalCwd()
+  const config = process.env.CLAUDE_CONFIG_DIR
+  const cacheDir = process.env.CLAUDE_CODE_PLUGIN_CACHE_DIR
+  const root = join(dir.path, 'project')
+  const plugins = join(dir.path, 'plugins')
+  mkdirSync(plugins)
+  mkdirSync(join(root, '.claude'), { recursive: true })
+  const user = join(dir.path, 'settings.json')
+  const project = join(root, '.claude', 'settings.json')
+  const local = join(root, '.claude', 'settings.local.json')
+  const registry = join(plugins, 'installed_plugins.json')
+  const catalog = join(plugins, 'known_marketplaces.json')
+  writeJson(user, previous)
+  writeJson(catalog, { wanted: marketplace })
+  spyOn(logging, 'logError').mockImplementation(noop)
+  spyOn(gitignore, 'addFileGlobRuleToGitignore').mockResolvedValue(undefined)
+  spyOn(settings, 'getSettingsForSource').mockImplementation((source, path) =>
+    source === 'policySettings' || source === 'flagSettings' ? {} : readSource(source, path))
+  spyOn(installed, 'loadInstalledPluginsV2').mockImplementation(readInstallations)
+  spyOn(startup, 'getPluginEditableScopes').mockImplementation(readScopes)
+  spyOn(markets, 'loadKnownMarketplacesConfig').mockImplementation(readMarkets)
+  process.env.CLAUDE_CONFIG_DIR = dir.path
+  process.env.CLAUDE_CODE_PLUGIN_CACHE_DIR = plugins
+  setOriginalCwd(root)
+  resetSettingsCache()
+  installed.clearInstalledPluginsCache()
+  return {
+    user, project, local, registry, catalog,
+    userEntry: { scope: 'user', installPath: join(plugins, 'user') },
+    projectEntry: { scope: 'project', projectPath: root, installPath: join(plugins, 'project') },
+    [Symbol.dispose]() {
+      setOriginalCwd(cwd)
+      if (config === undefined) delete process.env.CLAUDE_CONFIG_DIR
+      else process.env.CLAUDE_CONFIG_DIR = config
+      if (cacheDir === undefined) delete process.env.CLAUDE_CODE_PLUGIN_CACHE_DIR
+      else process.env.CLAUDE_CODE_PLUGIN_CACHE_DIR = cacheDir
+      resetSettingsCache()
+      installed.clearInstalledPluginsCache()
+      dir.remove()
+    },
+  }
+}
+
+function publishConcurrentEdit(file: string) {
+  writeJson(file, {
+    ...concurrent,
+    extraKnownMarketplaces: { ...concurrent.extraKnownMarketplaces, wanted: declaration },
+    enabledPlugins: { ...concurrent.enabledPlugins, [sampleId]: true, 'late@wanted': true },
+  })
+}
+
+test('marketplace removal keeps concurrent settings and delegates cleanup to the registry owner', async () => {
+  using files = pluginFiles()
+  spyOn(loader, 'loadAllPlugins').mockResolvedValue({ enabled: [sample], disabled: [], errors: [] })
+  expect(settings.getSettingsForSource('userSettings')?.enabledPlugins?.['keep@other']).toBe(true)
+  publishConcurrentEdit(files.user)
+  using panel = openPanel('marketplace remove wanted')
+  await panel.waitFor()
+  expect(panel.done.mock.calls).toEqual([[`${figures.tick} Removed 1 marketplace`]])
+  expect(readJson(files.user)).toEqual(concurrent)
+  expect(readJson(files.catalog)).toEqual({})
+})
+
+test('marketplace confirmation shows the settings lock failure and supports retry', async () => {
+  using files = pluginFiles()
+  spyOn(loader, 'loadAllPlugins').mockResolvedValue({ enabled: [sample], disabled: [], errors: [] })
+  using panel = openPanel('manage')
+  await panel.waitFor('sample')
+  await panel.press('\x1b[C')
+  await panel.waitFor('1 installed')
+  await panel.press('\x1b[B')
+  await panel.press('r')
+  await panel.waitFor('This will also uninstall')
+  mkdirSync(files.user + '.lock')
+  await panel.press('y')
+  await panel.waitFor('Failed to update settings')
+  expect(readJson(files.catalog)).toHaveProperty('wanted')
+  expect(readJson(files.user)).toEqual(previous)
+  expect(panel.store.getState().plugins.needsRefresh).toBe(false)
+  rmdirSync(files.user + '.lock')
+  await panel.press('y')
+  await panel.waitFor()
+  expect(panel.done.mock.calls).toEqual([[`${figures.tick} Removed 1 marketplace`]])
+})
+
+function marketplaceError() {
+  const state = getDefaultAppState()
+  state.plugins.errors = [{
+    type: 'marketplace-load-failed', source: 'wanted', marketplace: 'wanted', reason: 'missing catalog',
+  }]
+  return state
+}
+
+async function openErrors(panel: ReturnType<typeof openPanel>) {
+  await panel.waitFor('Discover plugins')
+  await panel.press('\x1b[D')
+  await panel.waitFor('missing catalog')
+}
+
+test('Errors removal edits the latest marketplace and plugin maps together', async () => {
+  using files = pluginFiles()
+  using panel = openPanel('install', marketplaceError())
+  await openErrors(panel)
+  publishConcurrentEdit(files.user)
+  await panel.press('\r')
+  await panel.waitFor('No plugin errors')
+  expect(readJson(files.user)).toEqual(concurrent)
+  expect(panel.store.getState().plugins.needsRefresh).toBe(true)
+})
+
+test('Errors removal retains the failed row on a busy settings file and retries', async () => {
+  using files = pluginFiles()
+  using panel = openPanel('install', marketplaceError())
+  await openErrors(panel)
+  mkdirSync(files.user + '.lock')
+  await panel.press('\r')
+  expect(await panel.waitFor('Failed to update settings')).toContain('missing catalog')
+  expect(readJson(files.user)).toEqual(previous)
+  expect(panel.store.getState().plugins.needsRefresh).toBe(false)
+  rmdirSync(files.user + '.lock')
+  await panel.press('\r')
+  await panel.waitFor('No plugin errors')
+  expect(readJson(files.user).enabledPlugins).toEqual({ 'keep@other': true })
+})
+
+test('Errors removal keeps both declarations when the second scope is busy', async () => {
+  using files = pluginFiles()
+  const settingsText = JSON.stringify(previous).replace('"wanted":{', '"wanted":{"opaqueId":9007199254740993,')
+  writeFileSync(files.user, settingsText)
+  writeJson(files.project, previous)
+  using panel = openPanel('install', marketplaceError())
+  await openErrors(panel)
+  mkdirSync(files.project + '.lock')
+  await panel.press('\r')
+  await panel.waitFor('Failed to update settings')
+  expect(readJson(files.user)).toEqual(JSON.parse(settingsText))
+  expect(readFileSync(files.user, 'utf8')).toContain('9007199254740993')
+  expect(readJson(files.project)).toEqual(previous)
+  expect(panel.store.getState().plugins.needsRefresh).toBe(false)
+  rmdirSync(files.project + '.lock')
+  await panel.press('\r')
+  await panel.waitFor('No plugin errors')
+  expect(readJson(files.user).extraKnownMarketplaces).toEqual({})
+  expect(readJson(files.project).extraKnownMarketplaces).toEqual({})
+})
+
+function failedPlugin() {
+  const state = getDefaultAppState()
+  state.plugins.errors = [{ type: 'generic-error', source: sampleId, plugin: 'sample', error: 'broken sample' }]
+  return state
+}
+
+test('failed plugin removal preserves a remaining project installation and reports the scope error', async () => {
+  using files = pluginFiles()
+  const registry = { version: 2, plugins: { [sampleId]: [files.projectEntry] } }
+  writeJson(files.registry, registry)
+  using panel = openPanel('uninstall sample@wanted', failedPlugin())
+  await panel.waitFor('sample @ wanted (user)')
+  writeJson(files.project, previous)
+  await panel.press('\r')
+  await panel.waitFor('enabled at project scope')
+  expect(readJson(files.registry)).toEqual(registry)
+  expect(readJson(files.project)).toEqual(previous)
+  expect(readJson(files.user)).toEqual(previous)
+  expect(panel.store.getState().plugins.needsRefresh).toBe(false)
+})
+
+test.each(['user', 'registry'] as const)('failed plugin removal reports a busy %s file and keeps the project copy on retry', async target => {
+  using files = pluginFiles()
+  const registry = { version: 2, plugins: { [sampleId]: [files.userEntry, files.projectEntry] } }
+  writeJson(files.registry, registry)
+  using panel = openPanel('uninstall sample@wanted', failedPlugin())
+  await panel.waitFor('sample @ wanted (user)')
+  // Another writer enables the project install while the user detail is open.
+  writeJson(files.project, previous)
+  const lock = files[target] + '.lock'
+  mkdirSync(lock)
+  await panel.press('\r')
+  await panel.waitFor(target === 'user' ? 'Failed to update settings' : 'Lock file is already being held')
+  expect(readJson(files.registry)).toEqual(registry)
+  expect(readJson(files.user)).toEqual(previous)
+  expect(readJson(files.project)).toEqual(previous)
+  expect(panel.store.getState().plugins.needsRefresh).toBe(false)
+  rmdirSync(lock)
+  await panel.press('\r')
+  await panel.waitFor('Search…')
+  expect(readJson(files.registry).plugins[sampleId]).toEqual([files.projectEntry])
+  expect(readJson(files.project)).toEqual(previous)
+  expect(readJson(files.user).enabledPlugins).toEqual({ 'keep@other': true })
+  expect(panel.store.getState().plugins.needsRefresh).toBe(true)
+})
+
+test('failed plugin removal never maps a session-only reference to a user setting', async () => {
+  using files = pluginFiles()
+  spyOn(startup, 'getPluginEditableScopes').mockReturnValue(new Map([[sampleId, 'flag']]))
+  using panel = openPanel('uninstall sample@wanted', failedPlugin())
+  await panel.waitFor('broken sample')
+  await panel.press('\r')
+  await panel.waitFor('session-only')
+  expect(readJson(files.user)).toEqual(previous)
+  expect(panel.store.getState().plugins.needsRefresh).toBe(false)
+})
+
+test('failed plugin removal refuses to infer an empty registry during migration', async () => {
+  using files = pluginFiles()
+  const legacy = files.registry.replace('installed_plugins.json', 'installed_plugins_v2.json')
+  writeJson(legacy, { version: 2, plugins: { [sampleId]: [files.projectEntry] } })
+  using panel = openPanel('uninstall sample@wanted', failedPlugin())
+  await panel.waitFor('broken sample')
+  await panel.press('\r')
+  await panel.waitFor('Pending plugin registry migration')
+  expect(readJson(files.user)).toEqual(previous)
+  expect(panel.store.getState().plugins.needsRefresh).toBe(false)
+})
+
+test('failed plugin removal only clears a settings-only reference in the selected scope', async () => {
+  using files = pluginFiles()
+  writeJson(files.project, previous)
+  using panel = openPanel('uninstall sample@wanted', failedPlugin())
+  await panel.waitFor('sample @ wanted (project)')
+  expect(settings.getSettingsForSource('projectSettings')?.enabledPlugins?.[sampleId]).toBe(true)
+  publishConcurrentEdit(files.project)
+  mkdirSync(files.project + '.lock')
+  await panel.press('\r')
+  await panel.waitFor('Failed to update settings')
+  expect(readJson(files.project).enabledPlugins[sampleId]).toBe(true)
+  expect(panel.store.getState().plugins.needsRefresh).toBe(false)
+  rmdirSync(files.project + '.lock')
+  await panel.press('\r')
+  await panel.waitFor('Search…')
+  expect(readJson(files.user)).toEqual(previous)
+  expect(readJson(files.project).enabledPlugins).toEqual({ ...concurrent.enabledPlugins, 'late@wanted': true })
+  expect(panel.store.getState().plugins.needsRefresh).toBe(true)
+})
+
+test('project uninstall confirmation only writes the selected local override', async () => {
+  using files = pluginFiles()
+  writeJson(files.project, previous)
+  writeJson(files.local, { enabledPlugins: { 'keep@other': true } })
+  spyOn(loader, 'loadAllPlugins').mockResolvedValue({ enabled: [sample], disabled: [], errors: [] })
+  using panel = openPanel('uninstall sample@wanted')
+  await panel.waitFor('Disable it just for you')
+  expect(settings.getSettingsForSource('localSettings')?.enabledPlugins?.['keep@other']).toBe(true)
+  writeJson(files.local, concurrent)
+  await panel.press('y')
+  await panel.waitFor()
+  expect(panel.done.mock.calls[0]?.[0]).toContain('Disabled sample')
+  expect(readJson(files.local)).toEqual({
+    ...concurrent, enabledPlugins: { ...concurrent.enabledPlugins, [sampleId]: false },
+  })
+  expect(readJson(files.project)).toEqual(previous)
 })

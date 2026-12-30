@@ -1,10 +1,12 @@
 import '../../../preload.ts'
 import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test'
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { withJsonFileLease } from '../../server/services/recoverableJsonFile.js'
 import { saveRemoteApiKey } from '../../services/connectors/remoteConnector.js'
 import { getInternalStorageDir } from '../envUtils.js'
+import { getFsImplementation } from '../fsOperations.js'
 import * as secureStorage from '../secureStorage/index.js'
 import { plainTextStorage } from '../secureStorage/plainTextStorage.js'
 import * as internalWrites from '../settings/internalWrites.js'
@@ -95,6 +97,49 @@ test('partial saves migrate legacy plugin and MCP slots and retain unknown field
   })
 })
 
+test.each(['server lease', 'pending provider recovery'])('plugin configuration respects the %s before changing either store', async reason => {
+  savePluginOptions(pluginId, { apiKey: 'fixture-old', count: 1 }, schema)
+  const originalSettings = readFileSync(settings)
+  const originalCredentials = readFileSync(credentials)
+  const blocked = () => {
+    expect(() => savePluginOptions(pluginId, { apiKey: 'fixture-new', count: 2 }, schema)).toThrow()
+    expect(() => saveMcpServerUserConfig(pluginId, 'service', { apiKey: 'fixture-server' }, schema)).toThrow()
+    deletePluginOptions(pluginId)
+    expect(readFileSync(settings)).toEqual(originalSettings)
+    expect(readFileSync(credentials)).toEqual(originalCredentials)
+  }
+  if (reason === 'server lease') {
+    await withJsonFileLease(settings, async () => blocked())
+  } else {
+    const pending = join(getInternalStorageDir(), 'providers.json.pending')
+    mkdirSync(getInternalStorageDir(), { recursive: true })
+    writeFileSync(pending, '{}')
+    blocked()
+    expect(readFileSync(pending, 'utf8')).toBe('{}')
+    rmSync(pending)
+  }
+  savePluginOptions(pluginId, { count: 3 }, schema)
+  expect(loadPluginOptions(pluginId)).toEqual({ apiKey: 'fixture-old', count: 3 })
+})
+
+test('plugin and MCP edits preserve precise user extensions through removal', () => {
+  const future = '"future":{"id":9007199254740993,"ratio":0.10000000000000001}'
+  writeFileSync(settings, '{' + future + ',"enabledPlugins":{"other@fixture":false}}')
+  writeFileSync(credentials, '{' + future + ',"pluginSecrets":{"other":{"key":"fixture-value"}}}')
+  savePluginOptions(pluginId, { apiKey: 'fixture-key', count: 1 }, schema)
+  saveMcpServerUserConfig(pluginId, 'service', { enabled: true }, schema)
+  expect(loadPluginOptions(pluginId)).toEqual({ apiKey: 'fixture-key', count: 1 })
+  expect(loadMcpServerUserConfig(pluginId, 'service')).toEqual({ enabled: true })
+  deletePluginOptions(pluginId)
+  for (const file of [settings, credentials]) {
+    const raw = readFileSync(file, 'utf8')
+    expect(raw.replace(/\s/g, '')).toContain(future)
+    expect(raw).not.toContain(pluginId)
+  }
+  expect(JSON.parse(readFileSync(settings, 'utf8')).enabledPlugins).toEqual({ 'other@fixture': false })
+  expect(JSON.parse(readFileSync(credentials, 'utf8')).pluginSecrets).toEqual({ other: { key: 'fixture-value' } })
+})
+
 test('a failed secure backend leaves its cached object and legacy settings intact', () => {
   const original = { pluginSecrets: { [pluginId]: { apiKey: 'fixture-old' } } }
   const storage = spyOn(secureStorage, 'getSecureStorage').mockReturnValue({
@@ -120,10 +165,23 @@ test('damaged credentials prevent both writes', () => {
   expect(readFileSync(settings, 'utf8')).toBe('{"future":true}')
 })
 
+test.each(['settings', 'credentials'])('ambiguous or damaged %s preserve both stores', target => {
+  for (const damaged of [
+    Buffer.from('{"future":1,"future":2}'),
+    Buffer.from('{"future":"\xff"}', 'latin1'),
+  ]) {
+    writeFileSync(settings, target === 'settings' ? damaged : '{}')
+    writeFileSync(credentials, target === 'credentials' ? damaged : '{}')
+    const before = [readFileSync(settings), readFileSync(credentials)]
+    expect(() => savePluginOptions(pluginId, { apiKey: 'fixture-key', count: 1 }, schema)).toThrow()
+    expect([readFileSync(settings), readFileSync(credentials)]).toEqual(before)
+  }
+})
+
 test('settings failure restores the previous ciphertext and clears cached values', () => {
   savePluginOptions(pluginId, { apiKey: 'fixture-old', count: 1 }, schema)
   const original = readFileSync(credentials, 'utf8')
-  const fail = spyOn(internalWrites, 'markInternalWrite').mockImplementationOnce(() => {
+  const fail = spyOn(getFsImplementation(), 'renameSync').mockImplementationOnce(() => {
     throw new Error('fixture-error-detail')
   })
   try {
@@ -138,9 +196,62 @@ test('settings failure restores the previous ciphertext and clears cached values
   expect(loadPluginOptions(pluginId).count).toBe(3)
 })
 
+test.each(['lease', 'pending receipt'])('a changed %s during staging rolls back the protected edit', conflict => {
+  savePluginOptions(pluginId, { apiKey: 'fixture-old', count: 1 }, schema)
+  const originalSettings = readFileSync(settings)
+  const originalCredentials = readFileSync(credentials)
+  const lock = settings + '.lock'
+  const pending = join(getInternalStorageDir(), 'providers.json.pending')
+  using stage = spyOn(getFsImplementation(), 'chmodSync').mockImplementationOnce(() => {
+    if (conflict === 'lease') {
+      renameSync(lock, lock + '.retired')
+      mkdirSync(lock)
+    } else {
+      writeFileSync(pending, '{}')
+    }
+  })
+  expect(() => savePluginOptions(pluginId, { apiKey: 'fixture-new', count: 2 }, schema)).toThrow()
+  expect(stage).toHaveBeenCalled()
+  expect(readFileSync(settings)).toEqual(originalSettings)
+  expect(readFileSync(credentials)).toEqual(originalCredentials)
+  if (conflict === 'lease') expect(statSync(lock).isDirectory()).toBe(true)
+  else expect(readFileSync(pending, 'utf8')).toBe('{}')
+})
+
+test('a notification failure after settings publication keeps the matching credential update', () => {
+  savePluginOptions(pluginId, { apiKey: 'fixture-old', count: 1 }, schema)
+  expect(loadPluginOptions(pluginId).count).toBe(1)
+  using notification = spyOn(internalWrites, 'markInternalWrite').mockImplementationOnce(() => {
+    throw new Error('fixture-notification-failed')
+  })
+  savePluginOptions(pluginId, { apiKey: 'fixture-new', count: 2 }, schema)
+  expect(notification).toHaveBeenCalled()
+  expect(loadPluginOptions(pluginId)).toEqual({ apiKey: 'fixture-new', count: 2 })
+})
+
+test('rollback preserves an intervening secure storage update after a settings failure', () => {
+  let current: Record<string, unknown> = { other: 'fixture-original' }
+  using storage = spyOn(secureStorage, 'getSecureStorage').mockReturnValue({
+    name: 'fixture', read: () => current, readAsync: async () => current,
+    update(data) {
+      current = data
+      return { success: true }
+    },
+    delete: () => false,
+  })
+  using fail = spyOn(getFsImplementation(), 'renameSync').mockImplementationOnce(() => {
+    current = { other: 'fixture-newer' }
+    throw new Error('fixture-rename-failed')
+  })
+  expect(() => savePluginOptions(pluginId, { apiKey: 'fixture-key', count: 1 }, schema))
+    .toThrow('Could not restore previous plugin credentials')
+  expect(current).toEqual({ other: 'fixture-newer' })
+})
+
 test('another settings writer cannot lose its update during plugin publication', () => {
   const external = JSON.stringify({ unrelated: 'new' })
-  const hook = spyOn(internalWrites, 'markInternalWrite').mockImplementationOnce(() => {
+  writeFileSync(settings, '{}')
+  const hook = spyOn(getFsImplementation(), 'chmodSync').mockImplementationOnce(() => {
     writeFileSync(settings, external)
   })
   try {

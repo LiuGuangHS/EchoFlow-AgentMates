@@ -523,7 +523,7 @@ export function marketReviewId(detail: NormalizedSkillDetail, files: ProviderFil
 export async function getMarketSkillDetail(
   source: MarketSource,
   slug: string,
-  options: { owner?: string; fresh?: boolean; reviewedOwner?: string } = {},
+  options: { owner?: string; fresh?: boolean; reviewedOwner?: string; cacheResult?: boolean } = {},
 ): Promise<{ skill: NormalizedSkillDetail; sourceStatus: SourceStatusInfo }> {
   const owner = requestOwner(source, options.owner)
   const cacheKey = `detail:${source}:${slug}${ownerCacheSuffix(source, owner)}`
@@ -538,7 +538,7 @@ export async function getMarketSkillDetail(
       const fetched = await withMarketOwner(source, slug, owner, () =>
         providers[source].detail(slug, { requireOwner }))
       detail = { ...fetched, reviewId: marketReviewId(fetched) }
-      marketCache.set(cacheKey, detail, MARKET_TTL.detail)
+      if (options.cacheResult !== false) marketCache.set(cacheKey, detail, MARKET_TTL.detail)
       sourceStatus = { status: 'ok', fetchedAt: Date.now(), fromCache: false }
     } catch (error) {
       if (options.fresh) throw error

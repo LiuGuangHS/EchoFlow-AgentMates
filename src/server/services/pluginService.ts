@@ -11,6 +11,8 @@ import {
 import { getAgentDefinitionsWithOverrides } from '../../tools/AgentTool/loadAgentsDir.js'
 import type { LoadedPlugin, PluginError } from '../../types/plugin.js'
 import { getPluginErrorMessage } from '../../types/plugin.js'
+import { getCwd } from '../../utils/cwd.js'
+import { isMobileSidecar } from '../../utils/desktopBundledCli.js'
 import { clearAllCaches } from '../../utils/plugins/cacheUtils.js'
 import {
   getMarketplaceSourceDisplay,
@@ -44,6 +46,7 @@ import {
   type PluginScope,
 } from '../../utils/plugins/schemas.js'
 import { ApiError } from '../middleware/errorHandler.js'
+import { mobileExtensionScope, readMobilePlugins } from './mobileExtensions.js'
 import { walkPluginMarkdown } from '../../utils/plugins/walkPluginMarkdown.js'
 import type { HookCommand, HooksSettings } from '../../utils/settings/types.js'
 
@@ -158,6 +161,39 @@ type HydratedPluginState = {
   errors: PluginError[]
 }
 
+// Match capability mentions: resolving even one bundle can download and unpack it.
+function hasMcpBundle(plugin: LoadedPlugin): boolean {
+  const { mcpServers } = plugin.manifest
+  const specs = Array.isArray(mcpServers) ? mcpServers : [mcpServers]
+  return specs.some(spec => typeof spec === 'string' && /\.(?:mcpb|dxt)(?:$|[?#])/i.test(spec))
+}
+
+// Desktop falls back to prompt text. Only a declared description is display metadata on the phone.
+function componentDescription(value: unknown, fallback: () => string): string {
+  if (typeof value === 'string' && value.trim()) return value.trim()
+  return isMobileSidecar() ? '' : fallback()
+}
+
+function mobilePluginDetail(detail: ApiPluginDetail): ApiPluginDetail {
+  const {
+    id, name, marketplace, scope, enabled, hasErrors, isBuiltin, version, description, authorName,
+    componentCounts, capabilities,
+  } = detail
+  return {
+    id, name, marketplace, scope, enabled, hasErrors, isBuiltin, version, description, authorName,
+    componentCounts, capabilities, errors: [],
+    commandEntries: detail.commandEntries.map(({ name, description }) => ({ name, description })),
+    agentEntries: detail.agentEntries.map(({ name, displayName, description }) => ({ name, displayName, description })),
+    skillEntries: detail.skillEntries.map(({ name, displayName, description, version }) => ({
+      name, displayName, description, version,
+    })),
+    hookEntries: capabilities.hooks.map(event => ({ event, actions: [] })),
+    mcpServerEntries: detail.mcpServerEntries.map(({ name, displayName, transport }) => ({
+      name, displayName, transport, summary: '',
+    })),
+  }
+}
+
 function declaredMarketplaces(cwd?: string) {
   if (!cwd) return getDeclaredMarketplaces()
   return {
@@ -231,14 +267,14 @@ export class PluginService {
   }
 
   async listPlugins(cwd?: string): Promise<ApiPluginListResponse> {
-    const { plugins, marketplaces } = await this.collectPluginState(cwd)
+    const { plugins, marketplaces, errorCount } = await this.collectPluginState(cwd)
     return {
       plugins,
       marketplaces,
       summary: {
         total: plugins.length,
         enabled: plugins.filter((plugin) => plugin.enabled).length,
-        errorCount: plugins.reduce((sum, plugin) => sum + plugin.errors.length, 0),
+        errorCount,
         marketplaceCount: marketplaces.length,
       },
     }
@@ -339,7 +375,7 @@ export class PluginService {
 
     const [skills, agentDefinitions] = await Promise.all([
       cwd ? loadPluginSkillsFromEnabledPlugins(enabled) : getPluginSkills(),
-      getAgentDefinitionsWithOverrides(cwd),
+      getAgentDefinitionsWithOverrides(cwd ?? getCwd()),
     ])
 
     const hookCount = await this.getHookCount(enabled)
@@ -375,11 +411,23 @@ export class PluginService {
     plugins: ApiPluginSummary[]
     detailById: Map<string, ApiPluginDetail>
     marketplaces: ApiPluginMarketplaceSummary[]
+    errorCount: number
   }> {
-    const installedData = loadInstalledPluginsFromDisk()
+    let mobile: HydratedPluginState | undefined
+    let installedData: InstalledPluginsFileV2
+    if (isMobileSidecar()) {
+      if (!cwd) throw ApiError.badRequest('Missing mobile project directory')
+      resetSettingsCache()
+      const result = await readMobilePlugins(await mobileExtensionScope(cwd))
+      if (!result) throw ApiError.conflict('Cannot browse the ZIP plugin cache without extraction')
+      installedData = result.installed
+      mobile = result
+    } else {
+      installedData = loadInstalledPluginsFromDisk()
+    }
     const [pluginState, marketplaceConfig] = await Promise.all([
-      this.loadPluginState(cwd, installedData),
-      loadKnownMarketplacesConfig(),
+      this.loadPluginState(cwd, installedData, mobile),
+      mobile ? null : loadKnownMarketplacesConfig(),
     ])
 
     const allLoaded = [...pluginState.enabled, ...pluginState.disabled]
@@ -397,6 +445,7 @@ export class PluginService {
     ])
 
     const detailById = new Map<string, ApiPluginDetail>()
+    let errorCount = 0
 
     for (const pluginId of [...pluginIds].sort()) {
       const installation = pickProjectInstallation(
@@ -411,12 +460,14 @@ export class PluginService {
         loaded,
         pluginState.errors,
       )
-      detailById.set(pluginId, detail)
+      errorCount += detail.errors.length
+      detailById.set(pluginId, mobile ? mobilePluginDetail(detail) : detail)
     }
 
     const plugins = [...detailById.values()].map((detail) =>
       this.toSummary(detail),
     )
+    if (!marketplaceConfig) return { plugins, detailById, errorCount, marketplaces: [] }
 
     // known_marketplaces.json is the flat record validated by
     // KnownMarketplacesFileSchema (marketplace name → entry); it has no
@@ -432,19 +483,24 @@ export class PluginService {
       }))
       .sort((a, b) => a.name.localeCompare(b.name))
 
-    return { plugins, detailById, marketplaces }
+    return { plugins, detailById, errorCount, marketplaces }
   }
 
-  private async loadPluginState(cwd?: string, installed?: InstalledPluginsFileV2): Promise<HydratedPluginState> {
-    const result = cwd ? await loadInstalledPluginsForProject(cwd, installed) : await loadAllPluginsCacheOnly()
-    if (cwd) {
+  private async loadPluginState(cwd?: string, installed?: InstalledPluginsFileV2, mobile?: HydratedPluginState): Promise<HydratedPluginState> {
+    const result = mobile ?? (cwd ? await loadInstalledPluginsForProject(cwd, installed) : await loadAllPluginsCacheOnly())
+    if (mobile) {
+      // The project loader demotes missing dependencies without changing the saved preference.
+      for (const plugin of result.disabled) plugin.enabled = false
+    } else if (cwd) {
       const builtins = getBuiltinPlugins()
       result.enabled.push(...builtins.enabled)
       result.disabled.push(...builtins.disabled)
     }
     await Promise.all(
       result.enabled.map(async (plugin) => {
-        plugin.mcpServers = plugin.mcpServers || await loadPluginMcpServers(plugin, result.errors)
+        if (!mobile || !hasMcpBundle(plugin)) {
+          plugin.mcpServers = plugin.mcpServers || await loadPluginMcpServers(plugin, result.errors)
+        }
         plugin.lspServers = plugin.lspServers || await loadPluginLspServers(plugin, result.errors)
       }),
     )
@@ -656,10 +712,10 @@ export class PluginService {
             : options.useNamespace
               ? `${pluginName}:${leafName}`
               : leafName
-          const description =
-            (typeof parsed.frontmatter.description === 'string' && parsed.frontmatter.description.trim()) ||
+          const description = componentDescription(parsed.frontmatter.description, () =>
             (typeof parsed.frontmatter['when-to-use'] === 'string' && parsed.frontmatter['when-to-use'].trim()) ||
-            extractDescriptionFromMarkdown(parsed.content, 'No description')
+            extractDescriptionFromMarkdown(parsed.content, 'No description'),
+          )
 
           if (!entries.has(name)) {
             entries.set(name, {
@@ -738,13 +794,9 @@ export class PluginService {
         ? parsed.frontmatter.name.trim()
         : basename(skillDir)
 
-      const description =
-        (typeof parsed.frontmatter.description === 'string' && parsed.frontmatter.description.trim()) ||
-        body
-          .split('\n')
-          .find((line) => line.trim().length > 0)
-          ?.trim() ||
-        'No description'
+      const description = componentDescription(parsed.frontmatter.description, () =>
+        body.split('\n').find((line) => line.trim().length > 0)?.trim() || 'No description',
+      )
 
       return {
         name: `${pluginName}:${basename(skillDir)}`,

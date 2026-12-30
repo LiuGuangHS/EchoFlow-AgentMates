@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { z } from 'zod/v4'
 import { createToolUseContext, loadToolCaller } from '../../../tests/fixtures/toolUseContext.js'
+import { getAutoMemPath } from '../../memdir/paths.js'
 import { getDefaultAppState } from '../../state/AppStateStore.js'
 import type { ToolUseContext } from '../../Tool.js'
 import { getAgentProfile, setAgentProfile } from '../../utils/agentProfile.js'
@@ -39,6 +40,8 @@ let configDir: string
 beforeEach(() => {
   configDir = mkdtempSync(join(tmpdir(), 'agentmates-lean-agent-'))
   process.env.CLAUDE_CONFIG_DIR = configDir
+  // The project stays the same while each test selects a fresh storage root.
+  getAutoMemPath.cache.clear?.()
   resetSettingsCache()
   setAgentProfile('lean')
 })
@@ -46,6 +49,7 @@ beforeEach(() => {
 afterEach(() => {
   mock.restore()
   setAgentProfile(originalProfile)
+  getAutoMemPath.cache.clear?.()
   resetSettingsCache()
   if (originalConfig === undefined) delete process.env.CLAUDE_CONFIG_DIR
   else process.env.CLAUDE_CONFIG_DIR = originalConfig

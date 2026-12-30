@@ -14,6 +14,7 @@
 
 import * as path from 'node:path'
 import * as fs from 'node:fs/promises'
+import { isPhoneWorkspaceRoute } from '../../shared/phoneWorkspace.js'
 import {
   AgentService,
   type AgentDefinition as EditableAgentDefinition,
@@ -33,10 +34,13 @@ import {
 } from '../../tools/AgentTool/agentDisplay.js'
 import {
   clearAgentDefinitionsCache,
+  getActiveAgentsFromList,
   getAgentDefinitionsWithOverrides,
   type AgentDefinition as SharedAgentDefinition,
 } from '../../tools/AgentTool/loadAgentsDir.js'
 import { getCwd } from '../../utils/cwd.js'
+import { isMobileSidecar } from '../../utils/desktopBundledCli.js'
+import { resolveMobileProject } from '../services/mobileProject.js'
 import { AGENT_COLORS } from '../../tools/AgentTool/agentColorManager.js'
 import { getBuiltInAgentsWithoutOverrides } from '../../tools/AgentTool/builtInAgents.js'
 import {
@@ -45,11 +49,12 @@ import {
 } from '../../tools/AgentTool/builtInAgentOverrides.js'
 import { isRestrictedToPluginOnly } from '../../utils/settings/pluginOnlyPolicy.js'
 import {
+  isSettingSourceEnabled,
   SETTING_SOURCES,
   type SettingSource,
 } from '../../utils/settings/constants.js'
 import { parseEffortValue } from '../../utils/effort.js'
-import { getClaudeConfigHomeDir } from '../../utils/envUtils.js'
+import { getClaudeConfigHomeDir, isEnvTruthy } from '../../utils/envUtils.js'
 import { readSavedProviderRuntime } from '../services/providerRuntimeEnv.js'
 import { reloadSessionComponents } from '../services/sessionComponentReloadService.js'
 import { getAllBaseTools } from '../../tools.js'
@@ -78,12 +83,60 @@ export async function handleAgentsApi(
 
 // ─── Agent CRUD ─────────────────────────────────────────────────────────────
 
+async function resolveAgentCwd(url: URL): Promise<string> {
+  const cwd = url.searchParams.get('cwd') || undefined
+  if (!isMobileSidecar()) return cwd || getCwd()
+  if (url.searchParams.getAll('cwd').length > 1) {
+    throw ApiError.badRequest('Expected one mobile project cwd')
+  }
+  // The phone server starts one level above the default project.
+  return resolveMobileProject(cwd)
+}
+
+async function canEditMobileScope(cwd: string, scope: AgentScope): Promise<boolean> {
+  const source = scope === 'user' ? 'userSettings' : 'projectSettings'
+  if (
+    isEnvTruthy(process.env.CLAUDE_CODE_SIMPLE) ||
+    isRestrictedToPluginOnly('agents') ||
+    !isSettingSourceEnabled(source)
+  ) return false
+  // Resolve without creating anything. An unsafe root disables only its own scope.
+  return agentService.resolveAgentsDir({ cwd, scope }).then(() => true, () => false)
+}
+
+async function getAgentCatalog(cwd: string) {
+  const definitions = await getAgentDefinitionsWithOverrides(cwd)
+  if (!isMobileSidecar()) return { ...definitions, mobileAgentEditing: undefined }
+
+  const [user, project] = await Promise.all([
+    canEditMobileScope(cwd, 'user'),
+    canEditMobileScope(cwd, 'project'),
+  ])
+  // The shared loader caches by cwd. A disabled source must stop contributing
+  // definitions and shadowing other agents even while that cache is warm.
+  const simple = isEnvTruthy(process.env.CLAUDE_CODE_SIMPLE)
+  const allAgents = definitions.allAgents.filter(({ source }) => {
+    if (simple) return source === 'built-in'
+    if (source === 'userSettings') return user
+    if (source === 'projectSettings') return project
+    return true
+  })
+  return {
+    allAgents,
+    activeAgents: getActiveAgentsFromList(allAgents),
+    mobileAgentEditing: { cwd, user, project },
+  }
+}
+
 async function handleAgents(
   req: Request,
   url: URL,
   segments: string[],
 ): Promise<Response> {
   const method = req.method
+  if (isMobileSidecar() && method !== 'GET' && (url.search || !isPhoneWorkspaceRoute(method, url.pathname))) {
+    throw ApiError.notFound('Unknown mobile agents endpoint')
+  }
   const agentName = segments[2] ? decodeAgentName(segments[2]) : undefined
 
   // ── POST /api/agents/reload ──────────────────────────────────────────
@@ -100,11 +153,12 @@ async function handleAgents(
 
   // ── GET /api/agents ──────────────────────────────────────────────────
   if (method === 'GET' && !agentName) {
-    const cwd = url.searchParams.get('cwd') || getCwd()
-    const { activeAgents, allAgents } = await getAgentDefinitionsWithOverrides(cwd)
+    const cwd = await resolveAgentCwd(url)
+    const { activeAgents, allAgents, mobileAgentEditing } = await getAgentCatalog(cwd)
     const resolvedAgents = resolveAgentOverrides(allAgents, activeAgents)
 
     return Response.json({
+      mobileAgentEditing,
       availableTools: getAvailableCustomAgentTools(),
       activeAgents: await Promise.all(
         activeAgents.map(agent => serializeAgentForRequest(agent, true, cwd)),
@@ -118,8 +172,8 @@ async function handleAgents(
   // ── GET /api/agents/:name ────────────────────────────────────────────
   if (method === 'GET' && agentName) {
     agentService.assertValidName(agentName)
-    const cwd = url.searchParams.get('cwd') || getCwd()
-    const { activeAgents } = await getAgentDefinitionsWithOverrides(cwd)
+    const cwd = await resolveAgentCwd(url)
+    const { activeAgents } = await getAgentCatalog(cwd)
     const agent = activeAgents.find(candidate => candidate.agentType === agentName)
     if (!agent) {
       throw ApiError.notFound(`Agent not found: ${agentName}`)
@@ -133,7 +187,7 @@ async function handleAgents(
   if (method === 'POST' && !agentName) {
     const body = await parseJsonBody(req)
     assertAllowedFields(body, CREATE_AGENT_FIELDS)
-    const context = parseMutationContext(body, false)
+    const context = await parseMutationContext(body, false)
     const agent = parseCreateAgent(body)
     await assertCreateIdentityAvailable(agent.name, context)
     const mutation = await agentService.createAgent(agent, context)
@@ -190,7 +244,7 @@ async function handleAgents(
   if (method === 'PUT' && agentName) {
     const body = await parseJsonBody(req)
     assertAllowedFields(body, UPDATE_AGENT_FIELDS)
-    const context = parseMutationContext(body, true)
+    const context = await parseMutationContext(body, true)
     const saved = await agentService.getAgent(agentName, context).catch(() => null)
     const updates = parseAgentUpdates(body, agentName, saved?.agent.provider)
     await assertMutableTarget(agentName, context)
@@ -572,10 +626,10 @@ function assertAllowedFields(
   }
 }
 
-function parseMutationContext(
+async function parseMutationContext(
   body: Record<string, unknown>,
   allowTarget: boolean,
-): AgentMutationContext {
+): Promise<AgentMutationContext> {
   const scope = parseScope(body.scope)
   if (body.cwd !== undefined && typeof body.cwd !== 'string') {
     throw ApiError.badRequest('Agent cwd must be a string')
@@ -587,9 +641,22 @@ function parseMutationContext(
   ) {
     throw ApiError.badRequest('Agent target must be a non-empty string')
   }
+  let cwd = body.cwd as string | undefined
+  if (isMobileSidecar()) {
+    if (!body.scope || !cwd) {
+      throw ApiError.badRequest('Mobile agent writes require scope and cwd')
+    }
+    if (allowTarget && !body.target) {
+      throw ApiError.badRequest('Mobile agent edits require a target')
+    }
+    cwd = await resolveMobileProject(cwd)
+    if (!(await canEditMobileScope(cwd, scope))) {
+      throw new ApiError(403, 'Agent scope is disabled', 'READ_ONLY_AGENT')
+    }
+  }
   return {
     scope,
-    cwd: body.cwd as string | undefined,
+    cwd,
     target: allowTarget ? (body.target as string | undefined) : undefined,
   }
 }
@@ -774,6 +841,11 @@ async function assertCreateIdentityAvailable(
   const cwd = context.cwd || getCwd()
   const source = context.scope === 'user' ? 'userSettings' : 'projectSettings'
   const { allAgents } = await getAgentDefinitionsWithOverrides(cwd)
+  if (isMobileSidecar() && allAgents.some(agent =>
+    agent.agentType === name && (agent.source === 'built-in' || agent.source === 'plugin')
+  )) {
+    throw ApiError.conflict(`Agent name is already provided by a built-in or plugin: ${name}`)
+  }
   if (
     allAgents.some(
       agent => agent.agentType === name && agent.source === source,

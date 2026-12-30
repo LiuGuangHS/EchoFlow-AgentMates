@@ -10,9 +10,11 @@ import { isLeanCompatibleSkill } from '../../utils/agentProfile.js'
  */
 
 import * as path from 'path'
+import { readSync } from 'node:fs'
 import * as fs from 'fs/promises'
 import { parseFrontmatter } from '../../utils/frontmatterParser.js'
 import { getCwd } from '../../utils/cwd.js'
+import { isMobileSidecar } from '../../utils/desktopBundledCli.js'
 import {
   getProjectSkillRoots,
   getUserSkillRoots,
@@ -26,7 +28,10 @@ import { getSkillDirCommands } from '../../skills/loadSkillsDir.js'
 import { resetSettingsCache } from '../../utils/settings/settingsCache.js'
 import type { LoadedPlugin } from '../../types/plugin.js'
 import { ApiError, errorResponse } from '../middleware/errorHandler.js'
-import { inspectLocalInstallation, recoverMarketRemovals } from '../services/market/installationIdentity.js'
+import { inspectLocalInstallation, readInstalledMarketMeta, recoverMarketRemovals } from '../services/market/installationIdentity.js'
+import { MARKET_META_FILENAME, parseMarketMeta, type MarketMeta } from '../services/market/marketService.js'
+import { sanitizeDirName } from '../services/market/types.js'
+import { mobileExtensionScope, readMobilePlugins, type MobileExtensionScope } from '../services/mobileExtensions.js'
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -45,6 +50,8 @@ type SkillMeta = {
   /** Whether a lean session can run it (`isLeanCompatibleSkill`): a skill that forks a subagent cannot. */
   leanCompatible?: boolean
   version?: string
+  /** A market release distinct from the version declared in SKILL.md. */
+  installedVersion?: string | null
   contentLength: number
   hasDirectory: boolean
   pluginName?: string
@@ -100,8 +107,109 @@ function normalizeFrontmatter(content: string, sourcePath?: string): {
   }
 }
 
-function getRequestedCwd(url: URL): string {
-  return url.searchParams.get('cwd') || getCwd()
+type SkillReadScope = { cwd?: string; mobile?: MobileExtensionScope; browserList?: boolean }
+
+async function getSkillReadScope(url: URL, requireProject = true): Promise<SkillReadScope> {
+  const cwd = url.searchParams.get('cwd') || undefined
+  if (!isMobileSidecar()) return { cwd }
+  if ((requireProject && !cwd) || url.searchParams.getAll('cwd').length > 1) {
+    throw ApiError.badRequest('Expected one mobile project cwd')
+  }
+  const mobile = await mobileExtensionScope(cwd)
+  return { cwd: mobile.cwd, mobile }
+}
+
+// Follow valid aliases for I/O, keeping their original names and paths in the API.
+async function skillReadPath(candidate: string, mobile?: MobileExtensionScope) {
+  return mobile ? mobile.readPath(candidate) : candidate
+}
+
+async function skillEntryFile(skillDir: string, mobile?: MobileExtensionScope): Promise<string | null> {
+  const dir = await skillReadPath(skillDir, mobile)
+  if (!dir) return null
+  const file = await skillReadPath(path.join(dir, 'SKILL.md'), mobile)
+  if (!file || !(await fs.stat(file).catch(() => null))?.isFile()) return null
+  return file
+}
+
+// The browser needs just the YAML header and a size estimate. Stop at the
+// closing fence and keep a missing or unterminated header out of the preview.
+async function readSkillHeader(file: string) {
+  const handle = await fs.open(file, 'r')
+  try {
+    const stat = await handle.stat()
+    if (!stat.isFile()) throw new Error('Expected a skill file')
+    const empty = { raw: '', contentLength: stat.size, truncated: false }
+    const bytes = Buffer.allocUnsafe(Math.min(stat.size, MAX_FILE_SIZE))
+    let offset = 0
+    let lineStart = 0
+    let reads = 0
+    while (offset < bytes.length) {
+      // The shortest closing line is "---\n". Never read past its newline,
+      // even for a small file whose entire body would fit in a single buffer.
+      const lineLength = offset - lineStart
+      const possibleFence = lineLength > 0 && bytes[lineStart] === 45 &&
+        (lineLength < 3 || bytes.toString('utf8', lineStart, lineStart + 3) === '---')
+      const window = possibleFence ? Math.max(1, 4 - lineLength) : 4
+      const length = Math.min(offset < 3 ? 3 - offset : window, bytes.length - offset)
+      // Start asynchronously and yield again at least every 512 bytes without
+      // scheduling a separate worker-pool job for each four-byte probe.
+      const bytesRead = reads++ % 128 === 0
+        ? (await handle.read(bytes, offset, length, offset)).bytesRead
+        : readSync(handle.fd, bytes, offset, length, offset)
+      if (!bytesRead) break
+      const end = offset + bytesRead
+      if (end === 3 && bytes.toString('utf8', 0, end) !== '---') return empty
+      for (let i = offset; i < end; i++) {
+        // A Markdown rule or a heading starting with dashes isn't a YAML header.
+        if (!lineStart && i >= 3 && ![9, 10, 13, 32].includes(bytes[i]!)) return empty
+        if (bytes[i] !== 10 && i + 1 !== stat.size) continue
+        const fence = /^---[\t ]*\r?\n?$/.test(bytes.toString('utf8', lineStart, i + 1))
+        if (!lineStart && !fence) return empty
+        if (lineStart && fence) return { ...empty, raw: bytes.toString('utf8', 0, i + 1) }
+        lineStart = i + 1
+      }
+      offset = end
+    }
+    // Truncated YAML could hide a restrictive user-invocable or context field.
+    return { ...empty, truncated: stat.size > offset }
+  } finally {
+    await handle.close()
+  }
+}
+
+async function hasMarketMarker(skillDir: string) {
+  const marker = await fs.lstat(path.join(skillDir, MARKET_META_FILENAME)).catch(() => null)
+  return marker?.isFile()
+}
+
+function recordedVersion(record: MarketMeta | null, inspected?: MarketMeta) {
+  if (!record || (record.source === 'clawhub' && !record.owner)) return null
+  if (inspected && (record.id !== inspected.id || record.owner !== inspected.owner ||
+      record.installedAt !== inspected.installedAt || record.version !== inspected.version)) return null
+  return record.version?.trim() || null
+}
+
+// A phone may browse aliases within its workspace. Only the original user
+// directory can supply a market record, without opening the host's receipt store.
+async function applyMobileMarketMeta(mobile: MobileExtensionScope, skillDir: string, meta: SkillMeta) {
+  if (meta.source !== 'user' || meta.rootFlavor !== 'claude') return
+  const root = mobile.user.find(item => item.flavor === 'claude')
+  if (root?.path !== path.dirname(skillDir)) return
+  const marker = path.join(skillDir, MARKET_META_FILENAME)
+  if (await mobile.readPath(marker) !== marker) return
+  try {
+    const file = await fs.lstat(marker)
+    if (!file.isFile() || file.nlink !== 1 || file.size > 64 * 1024) return
+    const record = parseMarketMeta(JSON.parse(await fs.readFile(marker, 'utf8')))
+    if (!record || sanitizeDirName(record.slug) !== meta.name) return
+    const entry = await fs.lstat(path.join(skillDir, 'SKILL.md'))
+    meta.installedVersion = entry.isFile() && entry.nlink === 1 ? recordedVersion(record) : null
+    return record
+  } catch {
+    // Missing or invalid metadata must not hide a readable custom skill.
+    return
+  }
 }
 
 async function loadSkillMeta(
@@ -110,10 +218,13 @@ async function loadSkillMeta(
   source: SkillSource,
   pluginName?: string,
   rootFlavor?: SkillRootFlavor,
+  { mobile, browserList }: SkillReadScope = {},
 ): Promise<SkillMeta | null> {
-  const skillFile = path.join(skillDir, 'SKILL.md')
+  const skillFile = mobile ? await skillEntryFile(skillDir, mobile) : path.join(skillDir, 'SKILL.md')
+  if (!skillFile) return null
   try {
-    const raw = await fs.readFile(skillFile, 'utf-8')
+    const header = browserList && !mobile ? await readSkillHeader(skillFile) : undefined
+    const raw = header?.raw ?? await fs.readFile(skillFile, 'utf-8')
     const { frontmatter, body } = normalizeFrontmatter(raw, skillFile)
 
     const description =
@@ -132,10 +243,10 @@ async function loadSkillMeta(
       source,
       rootFlavor,
       context,
-      userInvocable: frontmatter['user-invocable'] !== false,
-      leanCompatible: isLeanCompatibleSkill({ type: 'prompt', context, source }),
+      userInvocable: !header?.truncated && frontmatter['user-invocable'] !== false,
+      leanCompatible: !header?.truncated && isLeanCompatibleSkill({ type: 'prompt', context, source }),
       version: frontmatter.version != null ? String(frontmatter.version) : undefined,
-      contentLength: raw.length,
+      contentLength: header?.contentLength ?? raw.length,
       hasDirectory: true,
       pluginName,
     }
@@ -146,12 +257,13 @@ async function loadSkillMeta(
 
 async function buildFileTree(
   dirPath: string,
+  mobile?: MobileExtensionScope,
 ): Promise<{ tree: FileTreeNode[]; files: SkillFile[] }> {
   const tree: FileTreeNode[] = []
   const files: SkillFile[] = []
   let fileCount = 0
 
-  async function walk(currentPath: string, nodes: FileTreeNode[]) {
+  async function walk(currentPath: string, nodes: FileTreeNode[], prefix = '') {
     if (fileCount >= MAX_FILES) return
 
     let entries: import('fs').Dirent[]
@@ -171,8 +283,13 @@ async function buildFileTree(
       if (fileCount >= MAX_FILES) break
       if (SKIP_ENTRIES.has(entry.name) || entry.name.startsWith('.')) continue
 
-      const fullPath = path.join(currentPath, entry.name)
-      const relPath = path.relative(dirPath, fullPath)
+      const relPath = path.join(prefix, entry.name)
+      // The entry point may itself be a link. Keep the existing tree policy
+      // for other links so a skill cannot pull in unrelated directory trees.
+      const linkedEntry = mobile && entry.isSymbolicLink() && relPath === 'SKILL.md'
+      if (!entry.isDirectory() && !entry.isFile() && !linkedEntry) continue
+      const fullPath = await skillReadPath(path.join(currentPath, entry.name), mobile)
+      if (!fullPath) continue
 
       if (entry.isDirectory()) {
         const node: FileTreeNode = {
@@ -182,14 +299,14 @@ async function buildFileTree(
           children: [],
         }
         nodes.push(node)
-        await walk(fullPath, node.children!)
+        await walk(fullPath, node.children!, relPath)
         if (node.children!.length === 0) delete node.children
-      } else if (entry.isFile()) {
+      } else {
         nodes.push({ name: entry.name, path: relPath, type: 'file' })
 
         try {
           const stat = await fs.stat(fullPath)
-          if (stat.size <= MAX_FILE_SIZE) {
+          if (stat.isFile() && stat.size <= MAX_FILE_SIZE) {
             const content = await fs.readFile(fullPath, 'utf-8')
             const language = detectLanguage(entry.name)
             const isEntry = relPath === 'SKILL.md'
@@ -221,21 +338,25 @@ async function buildFileTree(
     }
   }
 
-  await walk(dirPath, tree)
+  const root = await skillReadPath(dirPath, mobile)
+  if (root) await walk(root, tree)
   return { tree, files }
 }
 
 async function collectSkillsFromRoots(
   skillRoots: SkillRoot[],
   source: SkillSource,
+  scope: SkillReadScope = {},
 ): Promise<SkillMeta[]> {
   const skills: SkillMeta[] = []
   const seenNames = new Set<string>()
 
   for (const root of skillRoots) {
+    const dir = await skillReadPath(root.path, scope.mobile)
+    if (!dir) continue
     let entries: import('fs').Dirent[]
     try {
-      entries = await fs.readdir(root.path, { withFileTypes: true })
+      entries = await fs.readdir(dir, { withFileTypes: true })
     } catch {
       continue
     }
@@ -251,15 +372,27 @@ async function collectSkillsFromRoots(
         continue
       }
 
+      const skillDir = path.join(dir, entry.name)
       const meta = await loadSkillMeta(
-        path.join(root.path, entry.name),
+        skillDir,
         entry.name,
         source,
         undefined,
         root.flavor,
+        scope,
       )
       if (!meta) continue
 
+      if (scope.browserList && source === 'user' && root.flavor === 'claude') {
+        if (scope.mobile) {
+          await applyMobileMarketMeta(scope.mobile, skillDir, meta)
+        } else if (await hasMarketMarker(skillDir)) {
+          const file = await fs.lstat(path.join(skillDir, 'SKILL.md')).catch(() => null)
+          meta.installedVersion = entry.isDirectory() && file?.isFile() && file.nlink === 1
+            ? recordedVersion(await readInstalledMarketMeta(entry.name))
+            : null
+        }
+      }
       seenNames.add(entry.name)
       skills.push(meta)
     }
@@ -268,32 +401,39 @@ async function collectSkillsFromRoots(
   return skills
 }
 
+function skillRoots(source: 'user' | 'project', { cwd, mobile }: SkillReadScope): SkillRoot[] {
+  if (mobile) return mobile[source]
+  return source === 'user' ? getUserSkillRoots() : getProjectSkillRoots(cwd ?? getCwd())
+}
+
+type SkillLocation = {
+  skillDir: string
+  pluginName?: string
+  rootFlavor?: SkillRootFlavor
+  meta?: SkillMeta
+}
+
 async function resolveSkillDir(
   source: SkillSource,
   name: string,
-  cwd: string,
-): Promise<{ skillDir: string; rootFlavor: SkillRootFlavor } | null> {
-  const skillRoots =
-    source === 'user'
-      ? getUserSkillRoots()
-      : source === 'project'
-        ? getProjectSkillRoots(cwd)
-        : []
-
-  for (const root of skillRoots) {
-    const skillDir = path.join(root.path, name)
-    try {
-      const stat = await fs.stat(skillDir)
-      if (stat.isDirectory()) {
-        // Same first-wins order as the listing, so detail and list agree on
-        // which copy of a colliding name they describe.
-        return { skillDir, rootFlavor: root.flavor }
-      }
-    } catch {
-      // Try the next candidate root.
-    }
+  scope: SkillReadScope,
+): Promise<SkillLocation | null> {
+  if (source === 'plugin') {
+    return (await collectPluginSkillDirectories(scope)).get(name) ?? null
   }
 
+  for (const root of skillRoots(source, scope)) {
+    const skillDir = path.join(root.path, name)
+    if (scope.mobile) {
+      // Skip the same invalid or out-of-scope copies as the listing.
+      const dir = await skillReadPath(root.path, scope.mobile)
+      if (!dir) continue
+      const meta = await loadSkillMeta(path.join(dir, name), name, source, undefined, root.flavor, scope)
+      if (meta) return { skillDir, rootFlavor: root.flavor, meta }
+    } else if ((await fs.stat(skillDir).catch(() => null))?.isDirectory()) {
+      return { skillDir, rootFlavor: root.flavor }
+    }
+  }
   return null
 }
 
@@ -331,7 +471,7 @@ function buildPluginSkillName(pluginName: string, skillDir: string): string {
   return `${pluginName}:${path.basename(skillDir)}`
 }
 
-async function collectPluginSkillDirectories(cwd?: string): Promise<Map<string, PluginSkillLocation>> {
+async function collectPluginSkillDirectories({ cwd, mobile }: SkillReadScope): Promise<Map<string, PluginSkillLocation>> {
   const locations = new Map<string, PluginSkillLocation>()
 
   let enabledPlugins: LoadedPlugin[]
@@ -341,7 +481,9 @@ async function collectPluginSkillDirectories(cwd?: string): Promise<Map<string, 
     if (cwd) {
       // Match capability mentions on the very first request. A cache miss
       // in this project must never fall back to another project's plugins.
-      enabledPlugins = (await loadInstalledPluginsForProject(cwd)).enabled
+      enabledPlugins = mobile
+        ? (await readMobilePlugins(mobile))?.enabled ?? []
+        : (await loadInstalledPluginsForProject(cwd)).enabled
     } else {
       clearPluginCache('skills-api-external-plugin-state')
       const result = await loadAllPluginsCacheOnly()
@@ -352,29 +494,25 @@ async function collectPluginSkillDirectories(cwd?: string): Promise<Map<string, 
     return locations
   }
 
+  async function register(pluginName: string, skillDir: string): Promise<boolean> {
+    if (!await skillEntryFile(skillDir, mobile)) return false
+    const name = buildPluginSkillName(pluginName, skillDir)
+    if (!locations.has(name)) locations.set(name, { skillDir, pluginName })
+    return true
+  }
+
   for (const plugin of enabledPlugins) {
     const candidateRoots = [plugin.skillsPath, ...(plugin.skillsPaths ?? [])]
 
     for (const root of candidateRoots) {
       if (!root) continue
 
-      const directSkillFile = path.join(root, 'SKILL.md')
-      try {
-        const stat = await fs.stat(directSkillFile)
-        if (stat.isFile()) {
-          const name = buildPluginSkillName(plugin.name, root)
-          if (!locations.has(name)) {
-            locations.set(name, { skillDir: root, pluginName: plugin.name })
-          }
-          continue
-        }
-      } catch {
-        // Fall through and inspect as a skills root.
-      }
+      const dir = await skillReadPath(root, mobile)
+      if (!dir || await register(plugin.name, root)) continue
 
       let entries: import('fs').Dirent[]
       try {
-        entries = await fs.readdir(root, { withFileTypes: true })
+        entries = await fs.readdir(dir, { withFileTypes: true })
       } catch {
         continue
       }
@@ -382,19 +520,7 @@ async function collectPluginSkillDirectories(cwd?: string): Promise<Map<string, 
       for (const entry of entries) {
         if (!entry.isDirectory() && !entry.isSymbolicLink()) continue
 
-        const skillDir = path.join(root, entry.name)
-        const skillFile = path.join(skillDir, 'SKILL.md')
-        try {
-          const stat = await fs.stat(skillFile)
-          if (!stat.isFile()) continue
-        } catch {
-          continue
-        }
-
-        const name = buildPluginSkillName(plugin.name, skillDir)
-        if (!locations.has(name)) {
-          locations.set(name, { skillDir, pluginName: plugin.name })
-        }
+        await register(plugin.name, path.join(root, entry.name))
       }
     }
   }
@@ -402,8 +528,8 @@ async function collectPluginSkillDirectories(cwd?: string): Promise<Map<string, 
   return locations
 }
 
-async function collectPluginSkills(cwd?: string): Promise<SkillMeta[]> {
-  const locations = await collectPluginSkillDirectories(cwd)
+async function collectPluginSkills(scope: SkillReadScope): Promise<SkillMeta[]> {
+  const locations = await collectPluginSkillDirectories(scope)
   const skills: SkillMeta[] = []
 
   for (const [name, location] of locations) {
@@ -412,6 +538,8 @@ async function collectPluginSkills(cwd?: string): Promise<SkillMeta[]> {
       name,
       'plugin',
       location.pluginName,
+      undefined,
+      scope,
     )
     if (meta) {
       skills.push(meta)
@@ -421,11 +549,11 @@ async function collectPluginSkills(cwd?: string): Promise<SkillMeta[]> {
   return skills
 }
 
-async function collectAllSkills(cwd?: string): Promise<SkillMeta[]> {
+async function collectAllSkills(scope: SkillReadScope): Promise<SkillMeta[]> {
   const [userSkills, projectSkills, pluginSkills] = await Promise.all([
-    collectSkillsFromRoots(getUserSkillRoots(), 'user'),
-    collectSkillsFromRoots(getProjectSkillRoots(cwd ?? getCwd()), 'project'),
-    collectPluginSkills(cwd),
+    collectSkillsFromRoots(skillRoots('user', scope), 'user', scope),
+    collectSkillsFromRoots(skillRoots('project', scope), 'project', scope),
+    collectPluginSkills(scope),
   ])
 
   const skills = [...userSkills, ...projectSkills, ...pluginSkills]
@@ -500,9 +628,10 @@ export async function listSkillSlashCommands(
     agentProfile?: 'lean'
   } = {},
 ): Promise<SkillSlashCommand[]> {
-  const requestedCwd = cwd || getCwd()
+  const mobile = isMobileSidecar() ? await mobileExtensionScope(cwd) : undefined
+  const requestedCwd = mobile?.cwd ?? (cwd || getCwd())
   const [skills, legacyCommands, compiledInCommands] = await Promise.all([
-    collectAllSkills(cwd),
+    collectAllSkills({ cwd: mobile?.cwd ?? cwd, mobile }),
     collectLegacySlashCommands(requestedCwd, options.agentProfile === 'lean'),
     options.includeCompiledIn === false
       ? Promise.resolve([])
@@ -575,10 +704,17 @@ export async function handleSkillsApi(
       case undefined:
         return await listSkills(url)
       case 'commands': {
-        const cwd = getRequestedCwd(url)
-        if (!path.isAbsolute(cwd) || cwd.includes('\0')) throw ApiError.badRequest('cwd must be an absolute directory path')
-        const directory = await fs.stat(cwd).catch(() => null)
-        if (!directory?.isDirectory()) throw ApiError.badRequest('cwd must be an existing directory')
+        const directories = url.searchParams.getAll('cwd')
+        const mobile = isMobileSidecar()
+        const cwd = directories[0] || (mobile ? undefined : getCwd())
+        if (mobile) {
+          // listSkillSlashCommands validates the same project for every caller.
+          if (directories.length > 1) throw ApiError.badRequest('Ambiguous mobile project cwd')
+        } else {
+          if (!cwd || !path.isAbsolute(cwd) || cwd.includes('\0')) throw ApiError.badRequest('cwd must be an absolute directory path')
+          const directory = await fs.stat(cwd).catch(() => null)
+          if (!directory?.isDirectory()) throw ApiError.badRequest('cwd must be an existing directory')
+        }
         const lean = url.searchParams.get('agentProfile') === 'lean'
         return Response.json({ commands: await listSkillSlashCommands(cwd, {
           includeCompiledIn: !lean,
@@ -586,17 +722,30 @@ export async function handleSkillsApi(
         }) })
       }
       case 'mentions': {
+        const scope = await getSkillReadScope(url, false)
+        const cwd = scope.cwd ?? getCwd()
         if (url.searchParams.get('engine') === 'antigravity') {
-          const cwd = getRequestedCwd(url)
+          if (scope.mobile) throw ApiError.notFound('Unavailable mobile engine')
           if (!path.isAbsolute(cwd) || cwd.includes('\0')) throw ApiError.badRequest('Invalid skill directory')
           const { listAntigravitySkills } = await import('../services/antigravityTurnTools.js')
           return Response.json(await listAntigravitySkills(cwd))
         }
         const { listCapabilityMentions } = await import('../services/capabilityMentionService.js')
-        return Response.json(await listCapabilityMentions(url.searchParams.get('cwd') || getCwd(), {
+        const mentions = await listCapabilityMentions(cwd, {
+          mobile: scope.mobile,
           providerId: url.searchParams.get('providerId') || undefined,
           agentProfile: url.searchParams.get('agentProfile') === 'lean' ? 'lean' : undefined,
-        }))
+        })
+        if (scope.mobile) {
+          // The command loader follows aliases. Match the entry check used by mobile detail.
+          const visible = []
+          for (const skill of mentions.skills) {
+            if (skill.path && skill.source !== 'bundled' && !await skillEntryFile(skill.path, scope.mobile)) continue
+            visible.push(skill)
+          }
+          mentions.skills = visible
+        }
+        return Response.json(mentions)
       }
       case 'detail':
         return await getSkillDetail(url)
@@ -611,8 +760,9 @@ export async function handleSkillsApi(
 // ─── Handlers ────────────────────────────────────────────────────────────────
 
 async function listSkills(url: URL): Promise<Response> {
-  await recoverMarketRemovals()
-  const skills = await collectAllSkills(url.searchParams.get('cwd') || undefined)
+  const scope = await getSkillReadScope(url)
+  if (!scope.mobile) await recoverMarketRemovals()
+  const skills = await collectAllSkills({ ...scope, browserList: true })
   return Response.json({ skills })
 }
 
@@ -624,8 +774,11 @@ async function getSkillDetail(url: URL): Promise<Response> {
     throw ApiError.badRequest('Missing required query parameters: source, name')
   }
 
-  // Prevent path traversal
-  if (name.includes('..') || name.includes('/') || name.includes('\\')) {
+  const scope = await getSkillReadScope(url)
+  // Mobile skill names are single directory entries, including custom names
+  // with consecutive dots. Hidden folders are never listed.
+  if (name.includes('/') || name.includes('\\') ||
+    (scope.mobile ? name.startsWith('.') || name.includes('\0') : name.includes('..'))) {
     throw ApiError.badRequest('Invalid skill name')
   }
 
@@ -633,44 +786,42 @@ async function getSkillDetail(url: URL): Promise<Response> {
     throw ApiError.badRequest(`Unsupported source: ${source}`)
   }
 
-  const cwd = getRequestedCwd(url)
-  if (source === 'user') await recoverMarketRemovals(name)
-  const pluginLocations =
-    source === 'plugin' ? await collectPluginSkillDirectories(url.searchParams.get('cwd') || undefined) : null
-
-  const pluginLocation = pluginLocations?.get(name)
-  const resolved =
-    source === 'plugin'
-      ? pluginLocation?.skillDir
-        ? { skillDir: pluginLocation.skillDir, rootFlavor: undefined }
-        : null
-      : await resolveSkillDir(source, name, cwd)
+  if (!scope.mobile && source === 'user') await recoverMarketRemovals(name)
+  const resolved = await resolveSkillDir(source, name, scope)
 
   if (!resolved) {
     throw ApiError.notFound(`Skill not found: ${name}`)
   }
 
   const { skillDir, rootFlavor } = resolved
-  const install = source === 'user' && rootFlavor === 'claude' ? await inspectLocalInstallation(name) : undefined
-
-  const meta = await loadSkillMeta(
+  const userInstall = source === 'user' && rootFlavor === 'claude'
+  const install = userInstall && !scope.mobile ? await inspectLocalInstallation(name) : undefined
+  const meta = resolved.meta ?? await loadSkillMeta(
     skillDir,
     name,
     source,
-    pluginLocation?.pluginName,
+    resolved.pluginName,
     rootFlavor,
+    scope,
   )
   if (!meta) {
     throw ApiError.notFound(`Skill missing SKILL.md: ${name}`)
   }
 
-  const { tree, files } = await buildFileTree(skillDir)
+  const { tree, files } = await buildFileTree(skillDir, scope.mobile)
+  if (scope.mobile) {
+    const marketMeta = await applyMobileMarketMeta(scope.mobile, skillDir, meta)
+    return Response.json({ detail: { meta, tree, files, skillRoot: skillDir, marketMeta } })
+  }
   if (install) {
+    meta.installedVersion = recordedVersion(await readInstalledMarketMeta(name), install.marketMeta)
     const current = await inspectLocalInstallation(name)
     if (install.skillRoot !== skillDir || current?.marketUninstallToken !== install.marketUninstallToken ||
         current.localUninstall.instanceId !== install.localUninstall.instanceId) {
       throw ApiError.conflict('Local skill changed while loading its files')
     }
+  } else if (userInstall && await hasMarketMarker(skillDir)) {
+    meta.installedVersion = null
   }
 
   return Response.json({

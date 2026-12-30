@@ -1,7 +1,7 @@
 import { PRODUCT_NAME } from '../../utils/productIdentity.generated.js'
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { getClaudeConfigHomeDir } from '../../utils/envUtils.js'
 import { getSettingsForSource, updateSettingsForSource } from '../../utils/settings/settings.js'
 import { clearAllCaches } from '../../utils/plugins/cacheUtils.js'
@@ -9,6 +9,7 @@ import { cacheAndRegisterPlugin } from '../../utils/plugins/pluginInstallationHe
 import { loadAllPluginsCacheOnly } from '../../utils/plugins/pluginLoader.js'
 import { addMarketplaceSource, clearMarketplacesCache, loadKnownMarketplacesConfig } from '../../utils/plugins/marketplaceManager.js'
 import { isPluginBlockedByPolicy } from '../../utils/plugins/pluginPolicy.js'
+import { commitPluginRegistry, parsePluginRegistry } from '../../utils/plugins/pluginRegistry.js'
 import { loadInstalledPluginsFromDisk } from '../../utils/plugins/installedPluginsManager.js'
 import { CONNECTOR_MARKETPLACE, LEGACY_CONNECTOR_MARKETPLACE, connectorPluginName as pluginName } from './pluginIdentity.js'
 import { uninstallPluginOp } from '../plugins/pluginOperations.js'
@@ -102,8 +103,10 @@ async function connectorState(definition: ConnectorDefinition) {
   }
   const marketFile = join(root, '.claude-plugin', 'marketplace.json')
   let market: ManagedMarketplace | undefined
+  let marketBytes: Buffer | undefined
   try {
-    const value = JSON.parse(await readFile(marketFile, 'utf8'))
+    marketBytes = await readFile(marketFile)
+    const value = parsePluginRegistry(marketBytes) as ManagedMarketplace
     if (!value || ![MARKETPLACE, LEGACY_CONNECTOR_MARKETPLACE].includes(value.name) || !Array.isArray(value.plugins) || value.plugins.some((entry: ManagedMarketplace['plugins'][number]) => !entry || typeof entry.name !== 'string' || typeof entry.source !== 'string')) {
       throw new Error('Invalid managed connector marketplace')
     }
@@ -127,8 +130,7 @@ async function connectorState(definition: ConnectorDefinition) {
     : userIds.includes(definition.pluginId) ? definition.pluginId
     : userIds[0] ?? (owned(LEGACY_CONNECTOR_MARKETPLACE) && !owned(MARKETPLACE) ? `${name}@${LEGACY_CONNECTOR_MARKETPLACE}` : definition.pluginId)
   if (!managedIds.includes(pluginId)) throw new Error('The echoflow-connectors marketplace name is already used by another source')
-  const hasOtherAlias = managedIds.some(id => id !== pluginId && installed[id]?.length)
-  return { root, marketFile, market, known, userIds, hasOtherAlias, allManagedIds: managedIds, managedIds: managedIds.filter(id => id === pluginId || userIds.includes(id) || Object.hasOwn(enabled, id)), definition: { ...definition, pluginId } }
+  return { root, marketFile, marketBytes, market, known, userIds, allManagedIds: managedIds, managedIds: managedIds.filter(id => id === pluginId || userIds.includes(id) || Object.hasOwn(enabled, id)), definition: { ...definition, pluginId } }
 }
 
 export async function resolveConnectorPluginDefinition(definition: ConnectorDefinition): Promise<ConnectorDefinition> {
@@ -144,9 +146,8 @@ function writeEnabled(definition: ConnectorDefinition, enabled: boolean, managed
   if (enabled && isPluginBlockedByPolicy(definition.pluginId)) {
     throw new Error('This connector plugin is disabled by organization policy')
   }
-  const settings = getSettingsForSource('userSettings')
   const { error } = updateSettingsForSource('userSettings', {
-    enabledPlugins: { ...settings?.enabledPlugins, ...Object.fromEntries(managedIds.map(id => [id, enabled && id === definition.pluginId])) },
+    enabledPlugins: Object.fromEntries(managedIds.map(id => [id, enabled && id === definition.pluginId])),
   })
   if (error) throw error
   clearAllCaches()
@@ -174,20 +175,26 @@ export function installConnectorPlugin(definition: ConnectorDefinition, installa
       await mkdir(dirname(path), { recursive: true })
       await writeAtomic(path, Buffer.from(file.bytes))
     }
-    const version = definition.custom
-      ? `${definition.version}-connector.1.${definition.authMode}`
-      : `${definition.version}-connector.1`
-    const manifest = { ...remote?.manifest, name, version, description: `${definition.displayName ?? recipes[definition.id]?.name ?? name} desktop connector`, skills: './skills', ...(remote ? { mcpServers: './.mcp.json' } : {}) }
+    // A move or reinstall can change the executable or the service configuration
+    // without changing the upstream release. Keep active older scopes readable.
+    const description = `${definition.displayName ?? recipes[definition.id]?.name ?? name} desktop connector`
+    const revision = createHash('sha256').update(JSON.stringify([skill, description, remote?.manifest, remote?.mcpConfig]))
+    for (const file of bundleFiles) {
+      revision.update(JSON.stringify([file.target, file.bytes.length])).update(file.bytes)
+    }
+    const mode = definition.custom ? '.' + definition.authMode : ''
+    const version = `${definition.version}-connector.1${mode}.c${revision.digest('hex').slice(0, 16)}`
+    const manifest = { ...remote?.manifest, name, version, description, skills: './skills', ...(remote ? { mcpServers: './.mcp.json' } : {}) }
     if (remote) await writeAtomic(join(pluginRoot, '.mcp.json'), JSON.stringify(remote.mcpConfig, null, 2))
     await writeAtomic(join(pluginRoot, '.claude-plugin', 'plugin.json'), JSON.stringify(manifest, null, 2))
     await writeAtomic(join(pluginRoot, 'skills', name, 'SKILL.md'), skill)
 
     const market = state.market ?? { name: definition.pluginId.split('@')[1]!, owner: { name: PRODUCT_NAME }, plugins: [] }
     const entry = { ...market.plugins.find(item => item.name === name), name, source: `./plugins/${name}`, version, strict: true }
-    await writeAtomic(marketFile, JSON.stringify({
+    commitPluginRegistry(marketFile, state.marketBytes, { data: {
       ...market,
       plugins: [...market.plugins.filter(item => item.name !== name), entry],
-    }, null, 2))
+    } })
     clearMarketplacesCache()
     if (!state.known[market.name]) await addMarketplaceSource({ source: 'directory', path: root })
     // Do not briefly expose an unauthenticated skill via installPluginOp's
@@ -233,9 +240,15 @@ export function removeConnectorPlugin(definition: ConnectorDefinition): Promise<
       if (!result.success) throw new Error(result.message)
       if (result.pluginId !== definition.pluginId) throw new Error('Connector uninstall resolved a different plugin identity')
     }
-    // A coexisting managed alias still owns the same source files.
-    if (!state.hasOtherAlias) {
-      if (state.market) await writeAtomic(state.marketFile, JSON.stringify({ ...state.market, plugins: state.market.plugins.filter(entry => entry.name !== name) }, null, 2))
+    // Project and local installs load from this catalog and source directory too.
+    // Re-read after uninstall, which can yield while another scope registers.
+    const remaining = loadInstalledPluginsFromDisk().plugins
+    if (!state.allManagedIds.some(id => remaining[id]?.length)) {
+      if (state.market) {
+        commitPluginRegistry(state.marketFile, state.marketBytes, {
+          data: { ...state.market, plugins: state.market.plugins.filter(entry => entry.name !== name) },
+        })
+      }
       await rm(join(state.root, 'plugins', name), { recursive: true, force: true })
     }
     clearMarketplacesCache()

@@ -142,6 +142,8 @@ test('registers a JSON endpoint, persists tool policy across restart and removes
     expect(read).toHaveBeenCalledTimes(1)
     expect((await action('set-tool', { tool: { name: 'read_json', enabled: false } })).status).toBe(202)
     await settled()
+    const statePath = join(deps.root, 'state.json')
+    await writeFile(statePath, '\uFEFF' + await readFile(statePath, 'utf8'))
     service = new ConnectorService(deps)
     expect(service.get(id)).toMatchObject({ custom, disabledTools: ['read_json'] })
     expect(connectorToolPolicy(name, source)?.disabled.has('read_json')).toBe(true)

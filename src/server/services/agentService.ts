@@ -12,13 +12,16 @@ import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import YAML from 'yaml'
+import { AGENT_SLUG_PATTERN } from '../../shared/agentName.js'
 import { getCwd } from '../../utils/cwd.js'
+import { isMobileSidecar } from '../../utils/desktopBundledCli.js'
 import { getClaudeConfigHomeDir } from '../../utils/envUtils.js'
 import { findCanonicalGitRoot, findGitRoot } from '../../utils/git.js'
 import { getAgentDefinitionsWithOverrides } from '../../tools/AgentTool/loadAgentsDir.js'
 import { quoteProblematicValues } from '../../utils/frontmatterParser.js'
 import { parseYaml } from '../../utils/yaml.js'
 import { ApiError } from '../middleware/errorHandler.js'
+import { resolveMobileProject } from './mobileProject.js'
 
 export type AgentScope = 'user' | 'project'
 
@@ -69,7 +72,6 @@ type ResolvedAgentTarget = {
   filePath: string
 }
 
-const AGENT_SLUG_PATTERN = /^[a-z0-9](?:[a-z0-9_-]{0,62}[a-z0-9])?$/
 const FRONTMATTER_PATTERN =
   /^---[\t ]*\r?\n([\s\S]*?)\r?\n---[\t ]*(?:\r?\n|$)/
 const agentMutationTails = new Map<string, Promise<void>>()
@@ -265,6 +267,9 @@ export class AgentService {
       throw unsafeAgentDirectory('Claude config root must be a directory')
     }
     const realConfiguredRoot = await fs.realpath(configuredRoot)
+    if (isMobileSidecar() && realConfiguredRoot !== configuredRoot) {
+      throw unsafeAgentDirectory('Mobile config root must be a real directory')
+    }
     return this.resolveDirectoryChain(realConfiguredRoot, ['agents'], create)
   }
 
@@ -272,6 +277,12 @@ export class AgentService {
     context: AgentMutationContext,
     create: boolean,
   ): Promise<string> {
+    // A named phone project stays independent even when its parent is a Git repository.
+    if (isMobileSidecar()) {
+      const project = await resolveMobileProject(context.cwd)
+      await this.assertDisjointProjectAgentsRoot(path.join(project, '.claude', 'agents'))
+      return this.resolveDirectoryChain(project, ['.claude', 'agents'], create)
+    }
     const requestedCwd = context.cwd?.trim() || getCwd()
     let realCwd: string
     try {
@@ -416,7 +427,8 @@ export class AgentService {
     name: string,
     context: AgentMutationContext,
   ): Promise<ResolvedAgentTarget> {
-    if (!context.target) {
+    const mobile = isMobileSidecar()
+    if (!mobile && !context.target) {
       const agentsDir = await this.resolveAgentsDir(context)
       return {
         agentsDir,
@@ -424,8 +436,22 @@ export class AgentService {
       }
     }
 
-    if (!path.isAbsolute(context.target) || !context.target.endsWith('.md')) {
+    if (
+      !context.target ||
+      !path.isAbsolute(context.target) ||
+      !context.target.endsWith('.md')
+    ) {
       throw ApiError.badRequest('Agent target must be an absolute Markdown file path')
+    }
+
+    if (mobile) {
+      const agentsDir = await this.resolveAgentsDir(context)
+      if (!isPathWithin(agentsDir, context.target)) {
+        throw new ApiError(403, 'Agent target is outside the selected scope', 'AGENT_SCOPE_MISMATCH')
+      }
+      // A moved definition must not authorize a new path through an alias at its old location.
+      await this.assertLoadedTargetIdentity(name, context, context.target)
+      return { agentsDir, filePath: context.target }
     }
 
     const requestedStat = await this.safeAgentFileStat(context.target)
@@ -556,7 +582,8 @@ export class AgentService {
     context: AgentMutationContext,
     realTarget: string,
   ): Promise<void> {
-    const cwd = context.cwd?.trim() || getCwd()
+    const mobile = isMobileSidecar()
+    const cwd = (mobile ? context.cwd : context.cwd?.trim()) || getCwd()
     const expectedSource =
       context.scope === 'user' ? 'userSettings' : 'projectSettings'
     const { allAgents } = await getAgentDefinitionsWithOverrides(cwd)
@@ -566,7 +593,7 @@ export class AgentService {
       }
       let sourceTarget: string
       try {
-        sourceTarget = await fs.realpath(agent.sourceFilePath)
+        sourceTarget = mobile ? agent.sourceFilePath : await fs.realpath(agent.sourceFilePath)
       } catch {
         continue
       }
@@ -636,7 +663,11 @@ export class AgentService {
   ): Promise<Stats | null> {
     try {
       const fileStat = await fs.lstat(filePath)
-      if (!fileStat.isFile()) {
+      if (
+        !fileStat.isFile() ||
+        (isMobileSidecar() &&
+          (fileStat.nlink !== 1 || (await fs.realpath(filePath)) !== filePath))
+      ) {
         throw new ApiError(
           403,
           'Only regular Markdown agent files are editable',

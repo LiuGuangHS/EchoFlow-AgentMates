@@ -1,11 +1,12 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { cp, readFile } from 'node:fs/promises'
+import { cp, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { uninstallPluginOp } from '../plugins/pluginOperations.js'
 import { getConnectorDefinition } from './catalog.js'
 import { REMOTE_RECIPES } from './remoteCatalog.js'
-import { loadAllPluginsCacheOnly } from '../../utils/plugins/pluginLoader.js'
+import { loadAllPlugins, loadAllPluginsCacheOnly, loadInstalledPluginsForProject } from '../../utils/plugins/pluginLoader.js'
 import { migrateFromEnabledPlugins } from '../../utils/plugins/installedPluginsManager.js'
+import { cleanupSessionPluginCache, createZipFromDirectory } from '../../utils/plugins/zipCache.js'
 import { installConnectorPlugin, isConnectorPluginReady, removeConnectorPlugin, resolveConnectorPluginDefinition, setConnectorPluginEnabled } from './pluginBridge.js'
 import { canonicalId, legacyId, releasedConnectorFixture, releasedFeishu } from './fixtures/releasedConnector.js'
 
@@ -20,6 +21,40 @@ describe('released connector bridge compatibility', () => {
   let f: Awaited<ReturnType<typeof releasedConnectorFixture>>
   beforeEach(async () => { f = await releasedConnectorFixture() })
   afterEach(async () => { await f?.cleanup() })
+
+  test.each(['install', 'enable', 'revoke', 'remove'])('%s preserves concurrent plugin choices and defaults', async action => {
+    if (action === 'revoke') await f.useLegacy()
+    const id = action === 'revoke' ? legacyId : canonicalId
+    const settings = await f.readJson(f.files.settings)
+    const initial = {
+      [id]: action !== 'enable',
+      'other@fixture': true,
+      'default@fixture': false,
+      'versioned@fixture': ['1.0.0'],
+    }
+    await f.json(f.files.settings, { ...settings, enabledPlugins: initial })
+    f.resetCaches()
+    const definition = await resolveConnectorPluginDefinition(releasedFeishu)
+    expect(definition.pluginId).toBe(id)
+
+    // Another writer changes its selection after resolution and clears an override.
+    const otherChoices = {
+      'other@fixture': false,
+      'versioned@fixture': ['2.0.0'],
+      'new@fixture': false,
+    }
+    const latest = { ...settings, futureSettings: { keep: true, added: 42 } }
+    await f.json(f.files.settings, { ...latest, enabledPlugins: { [id]: initial[id], ...otherChoices } })
+
+    if (action === 'install') await installConnectorPlugin(definition, f.installation)
+    else if (action === 'remove') await removeConnectorPlugin(definition)
+    else await setConnectorPluginEnabled(definition, action === 'enable')
+
+    expect(await f.readJson(f.files.settings)).toEqual({
+      ...latest,
+      enabledPlugins: action === 'remove' ? otherChoices : { ...otherChoices, [id]: action === 'enable' },
+    })
+  })
 
   test('discovers a preinstalled v0.7.4 plugin without rewriting its records, then disables and re-enables it', async () => {
     const before = await f.snapshot()
@@ -152,6 +187,179 @@ describe('released connector bridge compatibility', () => {
     expect(saved.plugins[canonicalId][0].installPath).toBe(f.userEntry.installPath)
   })
 
+  test.each(['empty', 'marker', 'other marketplace'])('startup sync skips a cache containing only %s', async kind => {
+    const market = await f.readJson(f.files.market)
+    market.plugins[0].source = { source: 'github', repo: 'fixture/office-feishu' }
+    const flat = join(f.config, 'plugins', 'cache', 'office-feishu')
+    const versioned = f.userEntry.installPath
+    await rename(versioned, join(f.config, 'displaced'))
+    if (kind === 'other marketplace') {
+      await cp(f.plugin, join(flat, 'different', '1.2.3'), { recursive: true })
+    } else {
+      await mkdir(versioned)
+      if (kind === 'marker') await writeFile(join(versioned, '.orphaned_at'), '0')
+    }
+    await f.json(f.files.market, market)
+    await f.json(f.files.installed, { version: 2, plugins: {} })
+    f.resetCaches()
+    await migrateFromEnabledPlugins()
+    expect((await f.readJson(f.files.installed)).plugins).toEqual({})
+    const loaded = await loadAllPluginsCacheOnly()
+    expect(loaded.enabled.some(plugin => plugin.source === canonicalId)).toBe(false)
+  })
+
+  test('connector replacement at the same release version updates the executable seen by both loaders', async () => {
+    const oldSkill = join(f.projectEntry.installPath, 'skills/office-feishu/SKILL.md')
+    const original = await readFile(oldSkill)
+    let previous = f.userEntry.installPath
+    for (const command of ['first-cli', 'next-cli']) {
+      const installation = { ...f.installation, command: join(f.config, command) }
+      await installConnectorPlugin(releasedFeishu, installation)
+      await setConnectorPluginEnabled(releasedFeishu, true)
+      const expected = await readFile(f.files.skill, 'utf8')
+      expect(expected).toContain(installation.command)
+      const installs = (await f.readJson(f.files.installed)).plugins[canonicalId]
+      const current = installs.find((item: { scope: string }) => item.scope === 'user')
+      for (const load of [loadAllPluginsCacheOnly, loadAllPlugins]) {
+        f.resetCaches()
+        const active = (await load()).enabled.find(plugin => plugin.source === canonicalId)
+        expect(active).toBeDefined()
+        expect(await readFile(join(active!.path, 'skills/office-feishu/SKILL.md'), 'utf8')).toBe(expected)
+      }
+      expect(await readFile(join(current.installPath, 'skills/office-feishu/SKILL.md'), 'utf8')).toBe(expected)
+      expect(current.installPath).not.toBe(previous)
+      expect(installs).toContainEqual(f.projectEntry)
+      expect(await readFile(oldSkill)).toEqual(original)
+      previous = current.installPath
+    }
+  })
+
+  test('connector replacement retains the BOM catalog extension across install and removal', async () => {
+    await f.json(f.files.installed, { version: 2, plugins: { [canonicalId]: [f.userEntry] } })
+    const catalog = await readFile(f.files.market, 'utf8')
+    const withExtension = '\uFEFF' + catalog.replace('{', '{"futureId":9007199254740993,')
+    await writeFile(f.files.market, withExtension)
+    await installConnectorPlugin(releasedFeishu, f.installation)
+    expect(await readFile(f.files.market, 'utf8')).toContain('9007199254740993')
+    await removeConnectorPlugin(releasedFeishu)
+    expect(await readFile(f.files.market, 'utf8')).toContain('9007199254740993')
+    expect((await f.readJson(f.files.market)).plugins).toEqual([])
+    expect(await readFile(f.files.skill).catch(error => error.code)).toBe('ENOENT')
+  })
+
+  test.each(['invalid bytes', 'duplicate key'])('connector replacement refuses %s without changing any originals', async kind => {
+    const catalog = await readFile(f.files.market, 'utf8')
+    const addition = kind === 'invalid bytes' ? '"future":"\xff",' : '"plugins":[],'
+    await writeFile(f.files.market, Buffer.from(catalog.replace('{', '{' + addition), 'latin1'))
+    const before = await f.snapshot()
+    await expect(installConnectorPlugin(releasedFeishu, f.installation)).rejects.toThrow()
+    expect(await f.snapshot()).toEqual(before)
+  })
+
+  async function withExternalZip(run: (archive: string) => Promise<void>) {
+    const previous = process.env.CLAUDE_CODE_PLUGIN_USE_ZIP_CACHE
+    process.env.CLAUDE_CODE_PLUGIN_USE_ZIP_CACHE = '1'
+    try {
+      const archive = f.userEntry.installPath + '.zip'
+      const market = await f.readJson(f.files.market)
+      market.plugins[0].source = { source: 'pip', package: 'fixture' }
+      await f.json(f.files.market, market)
+      await f.json(f.files.installed, { version: 2, plugins: { [canonicalId]: [{ ...f.userEntry, installPath: archive }] } })
+      await run(archive)
+    } finally {
+      await cleanupSessionPluginCache()
+      if (previous === undefined) delete process.env.CLAUDE_CODE_PLUGIN_USE_ZIP_CACHE
+      else process.env.CLAUDE_CODE_PLUGIN_USE_ZIP_CACHE = previous
+    }
+  }
+
+  test.each(['startup', 'refresh'])('ZIP replacement isolates the previous extraction on %s', async mode => {
+    await withExternalZip(async archive => {
+      const load = async () => {
+        f.resetCaches()
+        const result = mode === 'startup' ? await loadAllPluginsCacheOnly() : await loadAllPlugins()
+        return result.enabled.find(plugin => plugin.source === canonicalId)
+      }
+      const stale = join(f.plugin, 'obsolete.txt')
+      await writeFile(stale, 'old')
+      await writeFile(archive, await createZipFromDirectory(f.plugin))
+      const first = await load()
+      expect(first).toBeDefined()
+      expect(await readFile(join(first!.path, 'obsolete.txt'), 'utf8')).toBe('old')
+      await unlink(stale)
+      await writeFile(f.files.skill, 'updated')
+      await writeFile(archive, await createZipFromDirectory(f.plugin))
+      const next = await load()
+      expect(next).toBeDefined()
+      expect(await readFile(join(next!.path, 'skills/office-feishu/SKILL.md'), 'utf8')).toBe('updated')
+      await expect(readFile(join(next!.path, 'obsolete.txt'))).rejects.toMatchObject({ code: 'ENOENT' })
+      expect(await readFile(join(first!.path, 'skills/office-feishu/SKILL.md'), 'utf8')).toContain('Released Feishu connector')
+    })
+  })
+
+  test('ZIP replacement keeps an unreadable archive on explicit refresh for recovery', async () => {
+    await withExternalZip(async archive => {
+      await writeFile(archive, 'truncated')
+      f.resetCaches()
+      const loaded = await loadAllPlugins()
+      expect(loaded.enabled.some(plugin => plugin.source === canonicalId)).toBe(false)
+      expect(loaded.errors.some(error => error.source === canonicalId)).toBe(true)
+      expect(await readFile(archive, 'utf8')).toBe('truncated')
+    })
+  })
+
+  test('startup sync keeps existing scope owners when a second plugin is missing', async () => {
+    const installed = await f.readJson(f.files.installed)
+    const settings = await f.readJson(f.files.settings)
+    const project = join(dirname(f.config), '.claude', 'settings.json')
+    await f.json(project, { enabledPlugins: { [canonicalId]: false } })
+    await f.json(f.files.settings, { ...settings, enabledPlugins: { ...settings.enabledPlugins, [legacyId]: true } })
+    f.resetCaches()
+
+    await migrateFromEnabledPlugins()
+
+    expect(await f.readJson(f.files.installed)).toEqual(installed)
+    expect(await f.readJson(project)).toEqual({ enabledPlugins: { [canonicalId]: false } })
+  })
+
+  test.each(['flat', 'versioned', 'local'] as const)('startup sync records the actual %s installation and reloads its skills', async kind => {
+    const market = await f.readJson(f.files.market)
+    const entry = market.plugins[0]
+    const flat = join(f.config, 'plugins', 'cache', entry.name)
+    const actual = kind === 'local' ? f.plugin : kind === 'flat' ? flat : f.userEntry.installPath
+    if (kind !== 'local') entry.source = { source: 'github', repo: 'fixture/office-feishu' }
+    if (kind !== 'versioned') await rename(f.userEntry.installPath, kind === 'flat' ? flat : join(f.config, 'displaced'))
+    await f.json(f.files.market, market)
+    await f.json(f.files.installed, { version: 2, plugins: {} })
+    f.resetCaches()
+
+    await migrateFromEnabledPlugins()
+
+    const saved = await f.readJson(f.files.installed)
+    expect(saved.plugins[canonicalId]).toMatchObject([{ scope: 'user', installPath: actual, version: entry.version }])
+    f.resetCaches()
+    const plugin = (await loadAllPluginsCacheOnly()).enabled.find(row => row.source === canonicalId)
+    expect(plugin?.path).toBe(actual)
+    expect(await readFile(join(actual, 'skills/office-feishu/SKILL.md'), 'utf8')).toContain('Released Feishu connector')
+  })
+
+  test.each([true, false])('cache-only startup ignores a foreign project installation (user installed: %s)', async global => {
+    const market = await f.readJson(f.files.market)
+    market.plugins[0].source = { source: 'github', repo: 'fixture/office-feishu' }
+    await f.json(f.files.market, market)
+    const foreign = join(f.config, 'other-project-cache')
+    await cp(f.plugin, foreign, { recursive: true })
+    const entries = [{ ...f.projectEntry, installPath: foreign }, ...(global ? [f.userEntry] : [])]
+    await f.json(f.files.installed, { version: 2, plugins: { [canonicalId]: entries } })
+    f.resetCaches()
+
+    await migrateFromEnabledPlugins()
+
+    expect((await f.readJson(f.files.installed)).plugins[canonicalId]).toEqual(entries)
+    const plugin = (await loadAllPluginsCacheOnly()).enabled.find(row => row.source === canonicalId)
+    expect(plugin?.path).toBe(global ? f.userEntry.installPath : undefined)
+  })
+
   test('a missing qualified installation never removes its installed namesake', async () => {
     const before = await f.snapshot()
     const result = await uninstallPluginOp(legacyId, 'user', false)
@@ -184,7 +392,11 @@ describe('released connector bridge compatibility', () => {
     // Put the foreign name first, opposite to the fully-qualified uninstall request.
     settings.enabledPlugins = { [legacyId]: true, [canonicalId]: false }
     await f.json(f.files.settings, settings)
+    const project = f.projectEntry.projectPath
+    await f.json(join(project, '.claude', 'settings.json'), { enabledPlugins: { [canonicalId]: true } })
     f.resetCaches()
+    const marketBefore = await readFile(f.files.market)
+    const skillBefore = await readFile(f.files.skill)
     const foreignBefore = await readFile(foreignManifest, 'utf8')
     const foreignPluginBefore = await readFile(join(foreignPlugin, '.claude-plugin', 'plugin.json'), 'utf8')
     const credentialsBefore = await readFile(f.files.credentials, 'utf8')
@@ -200,7 +412,12 @@ describe('released connector bridge compatibility', () => {
     expect(await readFile(foreignManifest, 'utf8')).toBe(foreignBefore)
     expect(await readFile(join(foreignPlugin, '.claude-plugin', 'plugin.json'), 'utf8')).toBe(foreignPluginBefore)
     expect(await readFile(f.files.credentials, 'utf8')).toBe(credentialsBefore)
-    expect((await f.readJson(f.files.market)).plugins).toEqual([])
+    f.resetCaches()
+    const reloaded = await loadInstalledPluginsForProject(project)
+    const plugin = reloaded.enabled.find(item => item.source === canonicalId)
+    expect(plugin?.path).toBe(f.plugin)
+    expect(await readFile(join(plugin!.path, 'skills/office-feishu/SKILL.md'))).toEqual(skillBefore)
+    expect(await readFile(f.files.market)).toEqual(marketBefore)
     expect((await f.readJson(f.files.market)).futureMarketplace).toEqual({ keep: true })
   })
 

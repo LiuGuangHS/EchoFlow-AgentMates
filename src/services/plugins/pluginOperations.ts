@@ -15,7 +15,7 @@ import { dirname, join } from 'path'
 import { getOriginalCwd } from '../../bootstrap/state.js'
 import { isBuiltinPluginId } from '../../plugins/builtinPlugins.js'
 import type { LoadedPlugin, PluginManifest } from '../../types/plugin.js'
-import { isENOENT, toError } from '../../utils/errors.js'
+import { errorMessage, isENOENT, toError } from '../../utils/errors.js'
 import { getFsImplementation } from '../../utils/fsOperations.js'
 import { logError } from '../../utils/log.js'
 import {
@@ -52,6 +52,7 @@ import {
   copyPluginToVersionedCache,
   getVersionedCachePath,
   getVersionedZipCachePath,
+  hasPluginPayload,
   loadAllPlugins,
   loadPluginManifest,
 } from '../../utils/plugins/pluginLoader.js'
@@ -60,6 +61,7 @@ import { isPluginBlockedByPolicy } from '../../utils/plugins/pluginPolicy.js'
 import { getPluginEditableScopes } from '../../utils/plugins/pluginStartupCheck.js'
 import { calculatePluginVersion } from '../../utils/plugins/pluginVersioning.js'
 import type {
+  PluginInstallationEntry,
   PluginMarketplaceEntry,
   PluginScope,
 } from '../../utils/plugins/schemas.js'
@@ -446,8 +448,8 @@ export async function uninstallPluginOp(
   const foundPlugin = findPluginByIdentifier(plugin, allPlugins)
 
   const settingSource = scopeToSettingSource(scope)
-  const settingsRoot = getProjectPathForScope(scope, projectRoot)
-  const settings = getSettingsForSource(settingSource, settingsRoot)
+  const projectPath = getProjectPathForScope(scope, projectRoot)
+  const settings = getSettingsForSource(settingSource, projectPath)
 
   let pluginId: string
   let pluginName: string
@@ -479,12 +481,11 @@ export async function uninstallPluginOp(
   }
 
   // Check if the plugin is installed in this scope (in V2 file)
-  const projectPath = getProjectPathForScope(scope, projectRoot)
   const installedData = loadInstalledPluginsV2()
   const installations = installedData.plugins[pluginId]
-  const scopeInstallation = installations?.find(
-    i => i.scope === scope && i.projectPath === projectPath,
-  )
+  const matchesScope = (entry: PluginInstallationEntry) =>
+    entry.scope === scope && entry.projectPath === projectPath
+  const scopeInstallation = installations?.find(matchesScope)
 
   if (!scopeInstallation) {
     // Try to find where the plugin is actually installed to provide a helpful error
@@ -514,15 +515,19 @@ export async function uninstallPluginOp(
 
   const installPath = scopeInstallation.installPath
 
-  // Remove the plugin from the appropriate settings file (delete key entirely)
-  // Use undefined to signal deletion via mergeWith in updateSettingsForSource
-  const newEnabledPlugins: Record<string, boolean | string[] | undefined> = {
-    ...settings?.enabledPlugins,
-  }
-  newEnabledPlugins[pluginId] = undefined
-  const { error: settingsError } = updateSettingsForSource(settingSource, {
-    enabledPlugins: newEnabledPlugins,
-  }, settingsRoot)
+  // Capture the actual choice under the settings lease, including false and
+  // version constraints. The settings used for name resolution may be stale.
+  let removedChoice: unknown
+  const { error: settingsError } = updateSettingsForSource(settingSource, current => {
+    const plugins = current.enabledPlugins
+    if (plugins === undefined) return false
+    if (!plugins || typeof plugins !== 'object' || Array.isArray(plugins)) {
+      throw new Error('Invalid enabledPlugins settings')
+    }
+    if (!Object.hasOwn(plugins, pluginId)) return false
+    removedChoice = Reflect.get(plugins, pluginId)
+    return Reflect.deleteProperty(plugins, pluginId)
+  }, projectPath)
   if (settingsError) {
     return {
       success: false,
@@ -533,13 +538,43 @@ export async function uninstallPluginOp(
     }
   }
 
-  clearAllCaches()
+  try {
+    removePluginInstallation(pluginId, scope, projectPath)
+  } catch (failure) {
+    if (removedChoice !== undefined) {
+      const { error } = updateSettingsForSource(settingSource, current => {
+        const plugins = current.enabledPlugins
+        // Respect a concurrent removal of the map or a new choice for this key.
+        if (
+          !plugins ||
+          typeof plugins !== 'object' ||
+          Array.isArray(plugins) ||
+          Object.hasOwn(plugins, pluginId)
+        ) {
+          return false
+        }
+        // Unlock can fail after publication. Another scope alone is not a
+        // reason to re-enable an installation that was actually removed.
+        const entries = loadInstalledPluginsFromDisk().plugins[pluginId]
+        if (!entries?.some(matchesScope)) return false
+        current.enabledPlugins = { ...plugins, [pluginId]: removedChoice }
+        return true
+      }, projectPath)
+      if (error) {
+        throw new AggregateError(
+          [failure, error],
+          `Plugin uninstall failed: ${errorMessage(failure)}. Settings rollback failed: ${error.message}`,
+          { cause: failure },
+        )
+      }
+    }
+    throw failure
+  } finally {
+    // Hook pruning must observe the final settings, including any rollback.
+    clearAllCaches()
+  }
 
-  // Remove from installed_plugins_v2.json for this scope
-  removePluginInstallation(pluginId, scope, projectPath)
-
-  const updatedData = loadInstalledPluginsV2()
-  const remainingInstallations = updatedData.plugins[pluginId]
+  const remainingInstallations = loadInstalledPluginsFromDisk().plugins[pluginId]
   const isLastScope =
     !remainingInstallations || remainingInstallations.length === 0
   if (isLastScope && installPath) {
@@ -602,10 +637,7 @@ export async function setPluginEnabledOp(
   // scope-resolution + installed_plugins lookup (they're not installed).
   if (isBuiltinPluginId(plugin)) {
     const { error } = updateSettingsForSource('userSettings', {
-      enabledPlugins: {
-        ...getSettingsForSource('userSettings')?.enabledPlugins,
-        [plugin]: enabled,
-      },
+      enabledPlugins: { [plugin]: enabled },
     })
     if (error) {
       return {
@@ -742,10 +774,7 @@ export async function setPluginEnabledOp(
 
   // ── ACTION: write settings ──
   const { error } = updateSettingsForSource(settingSource, {
-    enabledPlugins: {
-      ...getSettingsForSource(settingSource, settingsRoot)?.enabledPlugins,
-      [pluginId]: enabled,
-    },
+    enabledPlugins: { [pluginId]: enabled },
   }, settingsRoot)
   if (error) {
     return {
@@ -931,7 +960,7 @@ async function performPluginUpdate({
   pluginName: string
   entry: PluginMarketplaceEntry
   marketplaceInstallLocation: string
-  installation: { version?: string; installPath: string }
+  installation: PluginInstallationEntry
   scope: PluginScope
   projectPath: string | undefined
 }): Promise<PluginUpdateResult> {
@@ -939,8 +968,8 @@ async function performPluginUpdate({
   const oldVersion = installation.version
 
   let sourcePath: string
-  let newVersion: string
-  let shouldCleanupSource = false
+  let pluginManifest: PluginManifest | undefined
+  let staged = false
   let gitCommitSha: string | undefined
 
   // Handle remote vs local plugins
@@ -950,21 +979,9 @@ async function performPluginUpdate({
       manifest: { name: entry.name },
     })
     sourcePath = cacheResult.path
-    shouldCleanupSource = true
+    staged = true
     gitCommitSha = cacheResult.gitCommitSha
-
-    // Calculate version from downloaded plugin. For git-subdir sources,
-    // cachePlugin captured the commit SHA before discarding the ephemeral
-    // clone (the extracted subdir has no .git, so the installPath-based
-    // fallback in calculatePluginVersion can't recover it).
-    newVersion = await calculatePluginVersion(
-      pluginId,
-      entry.source,
-      cacheResult.manifest,
-      cacheResult.path,
-      entry.version,
-      cacheResult.gitCommitSha,
-    )
+    pluginManifest = cacheResult.manifest
   } else {
     // Local plugin: use path from marketplace
     // Stat directly — handle ENOENT inline rather than pre-checking existence
@@ -1010,7 +1027,6 @@ async function performPluginUpdate({
     }
 
     // Try to load manifest from plugin directory (for version info)
-    let pluginManifest: PluginManifest | undefined
     const manifestPath = join(sourcePath, '.claude-plugin', 'plugin.json')
     try {
       pluginManifest = await loadPluginManifest(
@@ -1021,19 +1037,12 @@ async function performPluginUpdate({
     } catch {
       // Failed to load - will use other version sources
     }
-
-    // Calculate version from plugin source path
-    newVersion = await calculatePluginVersion(
-      pluginId,
-      entry.source,
-      pluginManifest,
-      sourcePath,
-      entry.version,
-    )
   }
 
-  // Use try/finally to ensure temp directory cleanup on any error
   try {
+    const newVersion = await calculatePluginVersion(
+      pluginId, entry.source, pluginManifest, sourcePath, entry.version, gitCommitSha,
+    )
     // Check if this version already exists in cache
     let versionedPath = getVersionedCachePath(pluginId, newVersion)
 
@@ -1043,7 +1052,7 @@ async function performPluginUpdate({
       installation.version === newVersion ||
       installation.installPath === versionedPath ||
       installation.installPath === zipPath
-    if (isUpToDate) {
+    if (isUpToDate && await hasPluginPayload(installation.installPath)) {
       return {
         success: true,
         message: `${pluginName} is already at the latest version (${newVersion}).`,
@@ -1057,7 +1066,7 @@ async function performPluginUpdate({
 
     // Copy to versioned cache (returns actual path, which may be .zip)
     versionedPath = await copyPluginToVersionedCache(
-      sourcePath,
+      staged ? { stagedPath: sourcePath } : sourcePath,
       pluginId,
       newVersion,
       entry,
@@ -1068,14 +1077,18 @@ async function performPluginUpdate({
 
     // Update disk JSON file for this installation
     // (memory stays unchanged until restart)
-    updateInstallationPathOnDisk(
+    const published = updateInstallationPathOnDisk(
       pluginId,
       scope,
       projectPath,
       versionedPath,
       newVersion,
       gitCommitSha,
+      installation,
     )
+    if (!published) {
+      return { success: false, message: `Installation of ${pluginName} changed during update. Refresh before retrying.`, pluginId, scope }
+    }
 
     if (oldVersionPath && oldVersionPath !== versionedPath) {
       const updatedDiskData = loadInstalledPluginsFromDisk()
@@ -1102,11 +1115,7 @@ async function performPluginUpdate({
       scope,
     }
   } finally {
-    // Clean up temp source if it was a remote download
-    if (
-      shouldCleanupSource &&
-      sourcePath !== getVersionedCachePath(pluginId, newVersion)
-    ) {
+    if (staged) {
       await fs.rm(sourcePath, { recursive: true, force: true })
     }
   }

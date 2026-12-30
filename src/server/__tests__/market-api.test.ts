@@ -142,6 +142,134 @@ describe('local market installation identity', () => {
     }
   })
 
+  it('installed skill version keeps a market upgrade separate from the installed release and same-name project', async () => {
+    await installAlice()
+    const project = path.join(tmpHome, 'project')
+    const other = path.join(project, '.claude', 'skills', slug)
+    await fs.mkdir(other, { recursive: true })
+    await fs.writeFile(path.join(other, 'SKILL.md'), [
+      '---', 'description: |', '  Project', '  ---', 'version: "0.7"', 'user-invocable: false', '---', 'Project copy',
+    ].join('\r\n'))
+    await fs.copyFile(path.join(target(), '.market-meta.json'), path.join(other, '.market-meta.json'))
+    resetMarketCacheForTests()
+    stubUpstreams(raw => {
+      const url = new URL(raw)
+      if (url.pathname.includes('/versions/')) {
+        return { body: JSON.stringify({ version: { version: '2', files: [{ path: 'SKILL.md', size: 30 }] } }) }
+      }
+      const owner = url.searchParams.get('owner') || 'alice'
+      if (url.pathname.endsWith('/file')) return { body: content(owner + ' v2') }
+      return { body: JSON.stringify({ skill: { slug }, owner: { handle: owner }, latestVersion: { version: '2' } }) }
+    })
+    const current = (await detail('alice')).body.skill
+    expect(current).toMatchObject({ version: '2', installState: 'installed', installedInfo: { version: '1', owner: 'alice' } })
+    expect((await detail('bob')).body.skill.installedInfo).toBeUndefined()
+    const inspected = (await local()).body.detail
+    expect(inspected.marketMeta).toMatchObject({ owner: 'alice', version: '1' })
+    expect(inspected.meta.version).toBeUndefined()
+
+    const open = spyOn(fs, 'open')
+    const read = spyOn(fs, 'readFile')
+    try {
+      const listed = await call('/api/skills?cwd=' + encodeURIComponent(project))
+      expect(listed.status).toBe(200)
+      const rows = listed.body.skills.filter((row: { name: string }) => row.name === slug)
+      const user = rows.find((row: { source: string }) => row.source === 'user')
+      const projectCopy = rows.find((row: { source: string }) => row.source === 'project')
+      expect(projectCopy).toMatchObject({ version: '0.7', userInvocable: false })
+      expect(projectCopy.description).not.toContain('Project copy')
+      expect(projectCopy).not.toHaveProperty('installedVersion')
+      expect(open.mock.calls.map(([file]) => file)).not.toContain(path.join(target(), 'scripts', 'run'))
+      expect(user).not.toHaveProperty('localUninstall')
+      expect(user).not.toHaveProperty('marketUninstallToken')
+      expect(user).not.toHaveProperty('version')
+      expect(user).toMatchObject({ installedVersion: '1' })
+      expect(inspected.meta.installedVersion).toBe('1')
+      expect(user.description).not.toContain('From alice')
+      const wholeFiles = read.mock.calls.map(([file]) => file)
+      expect(wholeFiles).not.toContain(path.join(target(), 'SKILL.md'))
+      expect(wholeFiles).not.toContain(path.join(other, 'SKILL.md'))
+      expect(wholeFiles).not.toContain(path.join(target(), 'scripts', 'run'))
+    } finally {
+      read.mockRestore()
+      open.mockRestore()
+    }
+  })
+
+  it.each([
+    { source: 'skillhub', version: undefined, expected: null },
+    { source: 'skillhub', version: '1.3', expected: '1.3' },
+    { source: 'clawhub', version: '1.3', expected: null },
+  ])('installed skill version separates legacy $source $version without a recorded author from a file declaration', async ({
+    source, version, expected,
+  }) => {
+    const marker = { id: source + ':' + slug, slug, source, installedAt: 'legacy', fileCount: 1,
+      ...(version ? { version } : {}) }
+    await fs.mkdir(target(), { recursive: true })
+    await fs.writeFile(path.join(target(), 'SKILL.md'), '---\nversion: "0.7"\n---\nLegacy copy')
+    await fs.writeFile(path.join(target(), '.market-meta.json'), JSON.stringify(marker))
+    const inspected = (await local()).body.detail
+    expect(inspected.marketMeta).toEqual(marker)
+    const listed = await call('/api/skills?cwd=' + encodeURIComponent(tmpHome))
+    expect(listed.body.skills).toContainEqual(expect.objectContaining({
+      name: slug, source: 'user', version: '0.7', installedVersion: expected,
+    }))
+    expect(inspected.meta.installedVersion).toBe(expected)
+  })
+
+  it('installed skill version stops reporting a release when its required receipt is lost', async () => {
+    await installAlice()
+    const list = async () => {
+      const result = await call('/api/skills?cwd=' + encodeURIComponent(tmpHome))
+      return result.body.skills.find((row: { source: string; name: string }) => row.source === 'user' && row.name === slug)
+    }
+    expect(await list()).toMatchObject({ installedVersion: '1' })
+    await fs.rename(await receiptFile(), path.join(tmpHome, 'saved-receipt'))
+    const row = await list()
+    expect(row).toMatchObject({ name: slug })
+    expect(row.installedVersion ?? null).toBeNull()
+    const inspected = (await local()).body.detail
+    expect(inspected.meta.installedVersion).toBeNull()
+    expect(inspected.localUninstall.dirName).toBe(slug)
+  })
+
+  it('installed skill version does not identify a shared entry file as a verified local copy', async () => {
+    await installAlice()
+    await fs.link(path.join(target(), 'SKILL.md'), path.join(tmpHome, 'shared-entry'))
+    const listed = await call('/api/skills?cwd=' + encodeURIComponent(tmpHome))
+    expect(listed.body.skills).toContainEqual(expect.objectContaining({
+      name: slug, source: 'user', installedVersion: null,
+    }))
+    const inspected = (await local()).body.detail
+    expect(inspected.meta.installedVersion).toBeNull()
+    expect(inspected.marketMeta).toBeUndefined()
+    expect(inspected.localUninstall).toBeUndefined()
+    expect(inspected.marketUninstallToken).toBeUndefined()
+  })
+
+  it('does not attach a same-name reinstall to an earlier uninstall refresh', async () => {
+    const installed = await installAlice()
+    const { uninstallToken } = installed.body.skill.installedInfo
+    resetMarketCacheForTests()
+    const fixture = globalThis.fetch
+    let nextToken: string | undefined
+    globalThis.fetch = Object.assign(async () => {
+      globalThis.fetch = fixture
+      const next = await installAlice()
+      nextToken = next.body.skill.installedInfo.uninstallToken
+      return Response.json({ skill: { slug }, owner: { handle: 'alice' }, latestVersion: { version: 'old' } })
+    }, { preconnect() { throw new Error('Unexpected preconnect during offline market test') } })
+    const removed = await post('uninstall', { owner: 'alice', uninstallToken })
+    expect(removed.status).toBe(200)
+    expect(removed.body.skill).toBeNull()
+    expect(nextToken).toMatch(/^[a-f0-9]{64}$/)
+    expect(nextToken).not.toBe(uninstallToken)
+    expect((await post('uninstall', { owner: 'alice', uninstallToken })).status).toBe(409)
+    const latest = (await detail('alice')).body.skill
+    expect(latest.version).toBe('1')
+    expect(latest.installedInfo.uninstallToken).toBe(nextToken)
+  })
+
   it('pins both confirmations to the installation even after an identical directory replacement', async () => {
     await installAlice()
     const { uninstallToken } = (await detail('alice')).body.skill.installedInfo
@@ -152,6 +280,118 @@ describe('local market installation identity', () => {
     expect((await post('uninstall', { owner: 'alice', uninstallToken })).status).toBe(409)
     expect((await post('uninstall', { local: true, uninstallToken: marketUninstallToken })).status).toBe(409)
     expect(await fs.readFile(path.join(target(), 'SKILL.md'), 'utf8')).toBe(content('alice'))
+  })
+
+  it.each(['directory', 'marker', 'cross-device'] as const)(
+    'market transaction binds the install response to the published instance before an identical %s replacement',
+    async scenario => {
+      const original = path.join(tmpHome, 'published')
+      const replaced = scenario === 'marker' ? path.join(target(), '.market-meta.json') : target()
+      const move = fs.rename
+      let attempts = 0
+      const rename = spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+        if (to !== target()) return move(from, to)
+        attempts++
+        if (scenario === 'cross-device' && attempts === 1) {
+          throw Object.assign(new Error('Different volumes'), { code: 'EXDEV' })
+        }
+        await move(from, to)
+        // Keep the published object alive so the identical copy has a distinct identity.
+        await move(replaced, original)
+        await fs.cp(original, replaced, { recursive: true })
+      })
+      let installed
+      try {
+        installed = await installAlice()
+      } finally {
+        rename.mockRestore()
+      }
+      expect(attempts).toBe(scenario === 'cross-device' ? 2 : 1)
+      const info = installed.body.skill.installedInfo
+      expect(info).toMatchObject({ owner: 'alice', version: '1', dirName: slug })
+      expect(info.uninstallToken).toMatch(/^[a-f0-9]{64}$/)
+      const proof = { owner: 'alice', uninstallToken: info.uninstallToken }
+      expect((await post('uninstall', proof)).status).toBe(409)
+      expect(await fs.readFile(path.join(target(), '.data'), 'utf8')).toBe('data')
+      const reopened = (await detail('alice')).body.skill.installedInfo
+      expect(reopened.uninstallToken).toMatch(/^[a-f0-9]{64}$/)
+      expect(reopened.uninstallToken).not.toBe(info.uninstallToken)
+      await fs.rename(replaced, path.join(tmpHome, 'copy'))
+      await fs.rename(original, replaced)
+      expect((await post('uninstall', proof)).status).toBe(200)
+    },
+  )
+
+  it.each([
+    ['market', 'before'], ['instance', 'before'],
+    ['market', 'displaced'], ['instance', 'displaced'], ['legacy-local', 'displaced'],
+  ] as const)('market transaction cancels %s removal at %s without committing it', async (route, when) => {
+    const installed = await installAlice()
+    const { uninstallToken } = installed.body.skill.installedInfo
+    const inspected = (await local()).body.detail
+    const confirmation = route === 'instance' ? inspected.localUninstall
+      : route === 'legacy-local' ? { id, local: true, uninstallToken: inspected.marketUninstallToken }
+        : { id, owner: 'alice', uninstallToken }
+    const endpoint = route === 'instance' ? '/api/market/uninstall-local' : '/api/market/uninstall'
+    const receipt = await receiptFile()
+    const proof = await fs.readFile(receipt, 'utf8')
+    const controller = new AbortController()
+    const { req, url, segments } = request(endpoint, {
+      method: 'POST', body: JSON.stringify(confirmation), signal: controller.signal,
+    })
+    const move = fs.rename
+    let displaced = false
+    const rename = spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+      await move(from, to)
+      if (from === target()) {
+        displaced = true
+        if (when === 'displaced') controller.abort()
+      }
+    })
+    try {
+      if (when === 'before') controller.abort()
+      const result = await handleMarketApi(req, url, segments)
+      expect(displaced).toBe(when === 'displaced')
+      expect(result.status).toBe(499)
+    } finally {
+      rename.mockRestore()
+    }
+    // Check the live directory before any detail GET can run startup recovery.
+    expect(await fs.readFile(path.join(target(), 'SKILL.md'), 'utf8')).toBe(content('alice'))
+    expect(await fs.readFile(path.join(target(), '.data'), 'utf8')).toBe('data')
+    expect(await fs.readFile(receipt, 'utf8')).toBe(proof)
+    expect(await fs.readFile(receipt + '.required', 'utf8')).toBe('')
+    expect((await detail('alice')).body.skill.installedInfo.uninstallToken).toBe(uninstallToken)
+    const fresh = (await local()).body.detail.localUninstall
+    expect((await call('/api/market/uninstall-local', { method: 'POST', body: JSON.stringify(fresh) })).status).toBe(200)
+  })
+
+  it('market transaction keeps a committed removal successful and skips refresh on late cancellation', async () => {
+    const installed = await installAlice()
+    const receipt = await receiptFile()
+    resetMarketCacheForTests()
+    const reads: string[] = []
+    stubUpstreams(url => { reads.push(url); return undefined })
+    const controller = new AbortController()
+    const move = fs.rename
+    const rename = spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+      await move(from, to)
+      if (String(to).endsWith('.removed')) controller.abort()
+    })
+    try {
+      const result = await call('/api/market/uninstall', {
+        method: 'POST', signal: controller.signal,
+        body: JSON.stringify({ id, owner: 'alice', uninstallToken: installed.body.skill.installedInfo.uninstallToken }),
+      })
+      expect(controller.signal.aborted).toBe(true)
+      expect(result).toMatchObject({ status: 200, body: { ok: true, removedPath: target(), skill: null } })
+    } finally {
+      rename.mockRestore()
+    }
+    expect(reads).toEqual([])
+    for (const file of [target(), receipt, receipt + '.required']) {
+      await expect(fs.lstat(file)).rejects.toMatchObject({ code: 'ENOENT' })
+    }
   })
 
   it.each(['SKILL.md', 'scripts/run', '.data', '.extra'])('protects a changed %s on both paths', async file => {

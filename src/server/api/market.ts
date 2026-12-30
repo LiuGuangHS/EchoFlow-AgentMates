@@ -75,11 +75,14 @@ function parseOwner(raw: unknown, source: MarketSource): string | undefined {
 }
 
 async function parseJsonBody(req: Request): Promise<Record<string, unknown>> {
+  req.signal.throwIfAborted()
   try {
     const body = (await req.json()) as Record<string, unknown>
+    req.signal.throwIfAborted()
     if (typeof body !== 'object' || body === null) throw new Error('not an object')
     return body
   } catch {
+    req.signal.throwIfAborted()
     throw ApiError.badRequest('Invalid JSON body')
   }
 }
@@ -186,7 +189,7 @@ export async function handleMarketApi(
       if (Object.keys(body).length !== 2 || typeof body.dirName !== 'string' || typeof body.instanceId !== 'string') {
         throw ApiError.badRequest('Expected a local installation confirmation')
       }
-      const removedPath = await uninstallLocalMarketSkill(body.dirName, body.instanceId)
+      const removedPath = await uninstallLocalMarketSkill(body.dirName, body.instanceId, req.signal)
       return Response.json({ ok: true, removedPath })
     }
 
@@ -200,7 +203,7 @@ export async function handleMarketApi(
         owner: parseOwner(body.owner, source),
         local: body.local === true,
         uninstallToken: typeof body.uninstallToken === 'string' ? body.uninstallToken : undefined,
-      }, url.searchParams.get('refresh') !== 'false')
+      }, url.searchParams.get('refresh') !== 'false', req.signal)
       return Response.json({ ok: true, removedPath: result.removedPath, skill: result.skill })
     }
 
@@ -210,6 +213,7 @@ export async function handleMarketApi(
       'METHOD_NOT_ALLOWED',
     )
   } catch (error) {
+    if (req.signal.aborted && error === req.signal.reason) return new Response(null, { status: 499 })
     if (error instanceof MarketUpstreamError) {
       const status = error.code === MARKET_ERROR_CODES.upstreamBadResponse ? 404 : 502
       return errorResponse(new ApiError(status, error.message, error.code))

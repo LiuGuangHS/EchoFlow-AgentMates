@@ -15,12 +15,11 @@ import { count } from '../../utils/array.js';
 import { shouldSkipPluginAutoupdate } from '../../utils/config.js';
 import { errorMessage } from '../../utils/errors.js';
 import { clearAllCaches } from '../../utils/plugins/cacheUtils.js';
-import { createPluginId, formatMarketplaceLoadingErrors, getMarketplaceSourceDisplay, loadMarketplacesWithGracefulDegradation } from '../../utils/plugins/marketplaceHelpers.js';
+import { formatMarketplaceLoadingErrors, getMarketplaceSourceDisplay, loadMarketplacesWithGracefulDegradation } from '../../utils/plugins/marketplaceHelpers.js';
 import { loadKnownMarketplacesConfig, refreshMarketplace, removeMarketplaceSource, setMarketplaceAutoUpdate } from '../../utils/plugins/marketplaceManager.js';
 import { updatePluginsForMarketplaces } from '../../utils/plugins/pluginAutoupdate.js';
 import { loadAllPlugins } from '../../utils/plugins/pluginLoader.js';
 import { isMarketplaceAutoUpdate } from '../../utils/plugins/schemas.js';
-import { getSettingsForSource, updateSettingsForSource } from '../../utils/settings/settings.js';
 import { plural } from '../../utils/stringUtils.js';
 import type { ViewState } from './types.js';
 type Props = {
@@ -190,29 +189,12 @@ export function ManageMarketplaces({
     setSuccessMessage(null);
     setProgressMessage(null);
     try {
-      const settings = getSettingsForSource('userSettings');
       let updatedCount = 0;
       let removedCount = 0;
       const refreshedMarketplaces = new Set<string>();
       for (const state of statesToProcess) {
-        // Handle remove
         if (state.pendingRemove) {
-          // First uninstall all plugins from this marketplace
-          if (state.installedPlugins && state.installedPlugins.length > 0) {
-            const newEnabledPlugins = {
-              ...settings?.enabledPlugins
-            };
-            for (const plugin of state.installedPlugins) {
-              const pluginId = createPluginId(plugin.name, state.name);
-              // Mark as disabled/uninstalled
-              newEnabledPlugins[pluginId] = false;
-            }
-            updateSettingsForSource('userSettings', {
-              enabledPlugins: newEnabledPlugins
-            });
-          }
-
-          // Then remove the marketplace
+          // The manager owns both the settings edits and their rollback.
           await removeMarketplaceSource(state.name);
           removedCount++;
           logEvent('tengu_marketplace_removed', {
@@ -350,7 +332,6 @@ export function ManageMarketplaces({
       ...state,
       pendingRemove: true
     } : state);
-    setMarketplaceStates(newStates);
     await applyChanges(newStates);
   };
 
@@ -583,6 +564,7 @@ export function ManageMarketplaces({
                     • {plugin.name}
                   </Text>)}
               </Box>}
+          {processError && <Text color="error">{processError}</Text>}
           <Box marginTop={1}>
             <Text>
               Press <Text bold>y</Text> to confirm or <Text bold>n</Text> to

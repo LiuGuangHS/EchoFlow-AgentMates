@@ -34,6 +34,7 @@
 
 import {
   copyFile,
+  mkdtemp,
   readdir,
   readFile,
   readlink,
@@ -42,10 +43,11 @@ import {
   rm,
   rmdir,
   symlink,
+  unlink,
 } from 'fs/promises'
 import memoize from 'lodash-es/memoize.js'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'path'
-import { getInlinePlugins } from '../../bootstrap/state.js'
+import { getInlinePlugins, getOriginalCwd } from '../../bootstrap/state.js'
 import {
   BUILTIN_MARKETPLACE_NAME,
   getBuiltinPlugins,
@@ -58,6 +60,7 @@ import type {
   PluginManifest,
 } from '../../types/plugin.js'
 import { logForDebugging } from '../debug.js'
+import { readAndUnzipFile } from '../dxt/zip.js'
 import { isEnvTruthy } from '../envUtils.js'
 import {
   errorMessage,
@@ -134,6 +137,33 @@ export function getPluginCachePath(): string {
   return join(getPluginsDirectory(), 'cache')
 }
 
+export const ORPHANED_AT_FILENAME = '.orphaned_at'
+
+// A flat pre-versioning plugin shares its parent with marketplace directories.
+// Require a known plugin component before adopting an unregistered flat tree.
+const flatComponents = new Set([
+  '.claude-plugin', 'plugin.json', '.mcp.json', '.lsp.json', 'settings.json',
+  'commands', 'agents', 'skills', 'hooks', 'workflows', 'output-styles',
+])
+
+export async function hasPluginPayload(path: string, flat = false): Promise<boolean> {
+  try {
+    if (isPluginZipCacheEnabled() && path.endsWith('.zip')) {
+      const files = await readAndUnzipFile(path)
+      if (!Object.keys(files).some(name => name !== ORPHANED_AT_FILENAME)) {
+        throw new Error('Plugin ZIP has no content')
+      }
+      return true
+    }
+    const entries = await readdir(path)
+    return entries.some(name => name !== ORPHANED_AT_FILENAME && name !== '.git' &&
+      (!flat || flatComponents.has(name)))
+  } catch (error) {
+    if (isENOENT(error)) return false
+    throw error
+  }
+}
+
 /**
  * Compute the versioned cache path under a specific base plugins directory.
  * Used to probe both primary and seed caches.
@@ -159,6 +189,9 @@ export function getVersionedCachePathIn(
   )
   // Sanitize version to prevent path traversal attacks
   const sanitizedVersion = version.replace(/[^a-zA-Z0-9\-_.]/g, '-')
+  if (!sanitizedVersion || sanitizedVersion === '.' || sanitizedVersion === '..') {
+    throw new Error('Invalid plugin cache version')
+  }
   return join(
     baseDir,
     'cache',
@@ -206,8 +239,7 @@ async function probeSeedCache(
   for (const seedDir of getPluginSeedDirs()) {
     const seedPath = getVersionedCachePathIn(seedDir, pluginId, version)
     try {
-      const entries = await readdir(seedPath)
-      if (entries.length > 0) return seedPath
+      if (await hasPluginPayload(seedPath)) return seedPath
     } catch {
       // Try next seed
     }
@@ -235,8 +267,7 @@ export async function probeSeedCacheAnyVersion(
       const versions = await readdir(pluginDir)
       if (versions.length !== 1) continue
       const versionDir = join(pluginDir, versions[0]!)
-      const entries = await readdir(versionDir)
-      if (entries.length > 0) return versionDir
+      if (await hasPluginPayload(versionDir)) return versionDir
     } catch {
       // Try next seed
     }
@@ -277,7 +308,7 @@ export async function resolvePluginPath(
   // Try versioned path first
   if (version) {
     const versionedPath = getVersionedCachePath(pluginId, version)
-    if (await pathExists(versionedPath)) {
+    if (await hasPluginPayload(versionedPath)) {
       return versionedPath
     }
   }
@@ -285,7 +316,7 @@ export async function resolvePluginPath(
   // Fall back to legacy path for existing installations
   const pluginName = parsePluginIdentifier(pluginId).name || pluginId
   const legacyPath = getLegacyCachePath(pluginName)
-  if (await pathExists(legacyPath)) {
+  if (await hasPluginPayload(legacyPath, true)) {
     return legacyPath
   }
 
@@ -370,7 +401,7 @@ export async function copyDir(src: string, dest: string): Promise<void> {
  * @throws Error if the destination directory is empty after copy
  */
 export async function copyPluginToVersionedCache(
-  sourcePath: string,
+  sourcePath: string | { stagedPath: string },
   pluginId: string,
   version: string,
   entry?: PluginMarketplaceEntry,
@@ -383,7 +414,7 @@ export async function copyPluginToVersionedCache(
 
   // If cache already exists (directory or ZIP), return it
   if (zipCacheMode) {
-    if (await pathExists(zipPath)) {
+    if (await hasPluginPayload(zipPath)) {
       logForDebugging(
         `Plugin ${pluginId} version ${version} already cached at ${zipPath}`,
       )
@@ -391,7 +422,7 @@ export async function copyPluginToVersionedCache(
     }
   } else if (await pathExists(cachePath)) {
     const entries = await readdir(cachePath)
-    if (entries.length > 0) {
+    if (entries.some(name => name !== ORPHANED_AT_FILENAME && name !== '.git')) {
       logForDebugging(
         `Plugin ${pluginId} version ${version} already cached at ${cachePath}`,
       )
@@ -401,6 +432,7 @@ export async function copyPluginToVersionedCache(
     logForDebugging(
       `Removing empty cache directory for ${pluginId} at ${cachePath}`,
     )
+    if (entries.includes(ORPHANED_AT_FILENAME)) await unlink(join(cachePath, ORPHANED_AT_FILENAME))
     await rmdir(cachePath)
   }
 
@@ -414,61 +446,39 @@ export async function copyPluginToVersionedCache(
     return seedPath
   }
 
-  // Create parent directories
   await getFsImplementation().mkdir(dirname(cachePath))
-
-  // For local plugins: copy entry.source directory (the single source of truth)
-  // For remote plugins: marketplaceDir is undefined, fall back to copying sourcePath
-  if (entry && typeof entry.source === 'string' && marketplaceDir) {
-    const sourceDir = validatePathWithinBase(marketplaceDir, entry.source)
-
-    logForDebugging(
-      `Copying source directory ${entry.source} for plugin ${pluginId}`,
-    )
-    try {
-      await copyDir(sourceDir, cachePath)
-    } catch (e: unknown) {
-      // Only remap ENOENT from the top-level sourceDir itself — nested ENOENTs
-      // from recursive copyDir (broken symlinks, raced deletes) should preserve
-      // their original path in the error.
-      if (isENOENT(e) && getErrnoPath(e) === sourceDir) {
-        throw new Error(
-          `Plugin source directory not found: ${sourceDir} (from entry.source: ${entry.source})`,
-        )
+  const stage = typeof sourcePath === 'string'
+    ? await mkdtemp(join(getPluginCachePath(), '.stage-copy-'))
+    : sourcePath.stagedPath
+  try {
+    if (typeof sourcePath === 'string') {
+      const local = entry && typeof entry.source === 'string' && marketplaceDir
+        ? validatePathWithinBase(marketplaceDir, entry.source) : undefined
+      const source = local ?? sourcePath
+      try {
+        await copyDir(source, stage)
+      } catch (error) {
+        if (local && isENOENT(error) && getErrnoPath(error) === local) {
+          throw new Error(`Plugin source directory not found: ${local} (from entry.source: ${entry?.source})`)
+        }
+        throw error
       }
-      throw e
     }
-  } else {
-    // Fallback for remote plugins (already downloaded) or plugins without entry.source
-    logForDebugging(
-      `Copying plugin ${pluginId} to versioned cache (fallback to full copy)`,
-    )
-    await copyDir(sourcePath, cachePath)
+
+    await rm(join(stage, '.git'), { recursive: true, force: true })
+    if (!(await hasPluginPayload(stage))) {
+      throw new Error(`Failed to copy plugin ${pluginId} to versioned cache: destination is empty after copy`)
+    }
+    if (zipCacheMode) {
+      await convertDirectoryToZipInPlace(stage, zipPath)
+      return zipPath
+    }
+    await rename(stage, cachePath)
+    return cachePath
+  } finally {
+    // The caller owns a supplied stage, including on a cache hit.
+    if (typeof sourcePath === 'string') await rm(stage, { recursive: true, force: true })
   }
-
-  // Remove .git directory from cache if present
-  const gitPath = join(cachePath, '.git')
-  await rm(gitPath, { recursive: true, force: true })
-
-  // Validate that cache has content - if empty, throw so fallback can be used
-  const cacheEntries = await readdir(cachePath)
-  if (cacheEntries.length === 0) {
-    throw new Error(
-      `Failed to copy plugin ${pluginId} to versioned cache: destination is empty after copy`,
-    )
-  }
-
-  // Zip cache mode: convert directory to ZIP and remove the directory
-  if (zipCacheMode) {
-    await convertDirectoryToZipInPlace(cachePath, zipPath)
-    logForDebugging(
-      `Successfully cached plugin ${pluginId} as ZIP at ${zipPath}`,
-    )
-    return zipPath
-  }
-
-  logForDebugging(`Successfully cached plugin ${pluginId} at ${cachePath}`)
-  return cachePath
 }
 
 /**
@@ -913,7 +923,7 @@ export function generateTemporaryCacheNameForPlugin(
 }
 
 /**
- * Cache a plugin from an external source
+ * Stage a plugin for version calculation. Callers remove the private path in finally.
  */
 export async function cachePlugin(
   source: PluginSource,
@@ -926,17 +936,13 @@ export async function cachePlugin(
   await getFsImplementation().mkdir(cachePath)
 
   const tempName = generateTemporaryCacheNameForPlugin(source)
-  const tempPath = join(cachePath, tempName)
-
-  let shouldCleanup = false
+  const tempPath = await mkdtemp(join(cachePath, '.stage-' + tempName + '-'))
   let gitCommitSha: string | undefined
 
   try {
     logForDebugging(
       `Caching plugin from source: ${jsonStringify(source)} to temporary path ${tempPath}`,
     )
-
-    shouldCleanup = true
 
     if (typeof source === 'string') {
       await installFromLocal(source, tempPath)
@@ -955,6 +961,8 @@ export async function cachePlugin(
           await installFromGit(source.url, tempPath, source.ref, source.sha)
           break
         case 'git-subdir':
+          // The subdirectory is renamed into place and needs an absent target on Windows.
+          await rmdir(tempPath)
           gitCommitSha = await installFromGitSubdir(
             source.url,
             tempPath,
@@ -969,138 +977,20 @@ export async function cachePlugin(
           throw new Error(`Unsupported plugin source type`)
       }
     }
+    const currentPath = join(tempPath, '.claude-plugin', 'plugin.json')
+    const manifestPath = await pathExists(currentPath) ? currentPath : join(tempPath, 'plugin.json')
+    const sourceName = typeof source === 'string' ? source : source.source
+    const manifest = await pathExists(manifestPath)
+      ? await loadPluginManifest(manifestPath, options?.manifest?.name ?? tempName, sourceName)
+      : options?.manifest ?? { name: tempName, description: `Plugin cached from ${sourceName}` }
+    return { path: tempPath, manifest, ...(gitCommitSha && { gitCommitSha }) }
   } catch (error) {
-    if (shouldCleanup && (await pathExists(tempPath))) {
-      logForDebugging(`Cleaning up failed installation at ${tempPath}`)
-      try {
-        await rm(tempPath, { recursive: true, force: true })
-      } catch (cleanupError) {
-        logForDebugging(`Failed to clean up installation: ${cleanupError}`, {
-          level: 'error',
-        })
-      }
+    try {
+      await rm(tempPath, { recursive: true, force: true })
+    } catch (cleanupError) {
+      logForDebugging(`Failed to clean up installation: ${cleanupError}`, { level: 'error' })
     }
     throw error
-  }
-
-  const manifestPath = join(tempPath, '.claude-plugin', 'plugin.json')
-  const legacyManifestPath = join(tempPath, 'plugin.json')
-  let manifest: PluginManifest
-
-  if (await pathExists(manifestPath)) {
-    try {
-      const content = await readFile(manifestPath, { encoding: 'utf-8' })
-      const parsed = jsonParse(content)
-      const result = PluginManifestSchema().safeParse(parsed)
-
-      if (result.success) {
-        manifest = result.data
-      } else {
-        // Manifest exists but is invalid - throw error
-        const errors = result.error.issues
-          .map(err => `${err.path.join('.')}: ${err.message}`)
-          .join(', ')
-
-        logForDebugging(`Invalid manifest at ${manifestPath}: ${errors}`, {
-          level: 'error',
-        })
-
-        throw new Error(
-          `Plugin has an invalid manifest file at ${manifestPath}. Validation errors: ${errors}`,
-        )
-      }
-    } catch (error) {
-      // Check if this is a validation error we just threw
-      if (
-        error instanceof Error &&
-        error.message.includes('invalid manifest file')
-      ) {
-        throw error
-      }
-
-      // JSON parse error
-      const errorMsg = errorMessage(error)
-      logForDebugging(
-        `Failed to parse manifest at ${manifestPath}: ${errorMsg}`,
-        {
-          level: 'error',
-        },
-      )
-
-      throw new Error(
-        `Plugin has a corrupt manifest file at ${manifestPath}. JSON parse error: ${errorMsg}`,
-      )
-    }
-  } else if (await pathExists(legacyManifestPath)) {
-    try {
-      const content = await readFile(legacyManifestPath, {
-        encoding: 'utf-8',
-      })
-      const parsed = jsonParse(content)
-      const result = PluginManifestSchema().safeParse(parsed)
-
-      if (result.success) {
-        manifest = result.data
-      } else {
-        // Manifest exists but is invalid - throw error
-        const errors = result.error.issues
-          .map(err => `${err.path.join('.')}: ${err.message}`)
-          .join(', ')
-
-        logForDebugging(
-          `Invalid legacy manifest at ${legacyManifestPath}: ${errors}`,
-          { level: 'error' },
-        )
-
-        throw new Error(
-          `Plugin has an invalid manifest file at ${legacyManifestPath}. Validation errors: ${errors}`,
-        )
-      }
-    } catch (error) {
-      // Check if this is a validation error we just threw
-      if (
-        error instanceof Error &&
-        error.message.includes('invalid manifest file')
-      ) {
-        throw error
-      }
-
-      // JSON parse error
-      const errorMsg = errorMessage(error)
-      logForDebugging(
-        `Failed to parse legacy manifest at ${legacyManifestPath}: ${errorMsg}`,
-        {
-          level: 'error',
-        },
-      )
-
-      throw new Error(
-        `Plugin has a corrupt manifest file at ${legacyManifestPath}. JSON parse error: ${errorMsg}`,
-      )
-    }
-  } else {
-    manifest = options?.manifest || {
-      name: tempName,
-      description: `Plugin cached from ${typeof source === 'string' ? source : source.source}`,
-    }
-  }
-
-  const finalName = manifest.name.replace(/[^a-zA-Z0-9-_]/g, '-')
-  const finalPath = join(cachePath, finalName)
-
-  if (await pathExists(finalPath)) {
-    logForDebugging(`Removing old cached version at ${finalPath}`)
-    await rm(finalPath, { recursive: true, force: true })
-  }
-
-  await rename(tempPath, finalPath)
-
-  logForDebugging(`Successfully cached plugin ${manifest.name} to ${finalPath}`)
-
-  return {
-    path: finalPath,
-    manifest,
-    ...(gitCommitSha && { gitCommitSha }),
   }
 }
 
@@ -2091,9 +1981,11 @@ async function loadPluginsFromMarketplaces({
       // installed_plugins.json records what's actually cached on disk
       // (version for the full loader's first-pass probe, installPath for
       // the cache-only loader's direct read).
+      const installations = installedPluginsData?.plugins[pluginId]
       const installEntry = project
         ? project.installations.get(pluginId)
-        : installedPluginsData?.plugins[pluginId]?.[0]
+        : pickProjectInstallation(installations ?? [], getOriginalCwd())
+      if (installations?.length && !installEntry) return null
       // A different project's cached installation is not an installed capability here.
       // Relative marketplace entries are already local files under the selected
       // marketplace root, so an enabled setting can use them before a CLI install
@@ -2196,7 +2088,8 @@ async function loadPluginFromMarketplaceEntryCacheOnly(
     // surfaces ENOENT as a load failure, no need to pre-check here.
   } else {
     // External source (npm/github/url/git-subdir) — use recorded installPath.
-    if (!installPath || !(await pathExists(installPath))) {
+    const zip = isPluginZipCacheEnabled() && installPath?.endsWith('.zip')
+    if (!installPath || (!zip && !(await hasPluginPayload(installPath)))) {
       errorsOut.push({
         type: 'plugin-cache-miss',
         source: pluginId,
@@ -2210,14 +2103,8 @@ async function loadPluginFromMarketplaceEntryCacheOnly(
 
   // Zip cache extraction — must still happen in cacheOnly mode (invariant 4)
   if (isPluginZipCacheEnabled() && pluginPath.endsWith('.zip')) {
-    const sessionDir = await getSessionPluginCachePath()
-    const extractDir = join(
-      sessionDir,
-      pluginId.replace(/[^a-zA-Z0-9@\-_]/g, '-'),
-    )
     try {
-      await extractZipToDirectory(pluginPath, extractDir)
-      pluginPath = extractDir
+      pluginPath = await extractPluginZip(pluginPath, pluginId)
     } catch (error) {
       logForDebugging(`Failed to extract plugin ZIP ${pluginPath}: ${error}`, {
         level: 'error',
@@ -2367,7 +2254,7 @@ async function loadPluginFromMarketplaceEntry(
           `Using versioned cached plugin ZIP ${entry.name} from ${zipPath}`,
         )
         pluginPath = zipPath
-      } else if (await pathExists(versionedPath)) {
+      } else if (await hasPluginPayload(versionedPath)) {
         logForDebugging(
           `Using versioned cached plugin ${entry.name} from ${versionedPath}`,
         )
@@ -2395,38 +2282,17 @@ async function loadPluginFromMarketplaceEntry(
             manifest: { name: entry.name },
           })
 
-          // If the pre-clone version was deterministic (source.sha /
-          // entry.version / installedVersion), REUSE it. The post-clone
-          // recomputation with cached.manifest can return a DIFFERENT value
-          // — manifest.version (step 1) outranks gitCommitSha (step 3) —
-          // which would cache at e.g. "2.0.0/" while every warm start
-          // probes "{sha12}-{hash}/". Mismatched keys = re-clone forever.
-          // Recomputation is only needed when pre-clone was 'unknown'
-          // (ref-tracked, no hints) — the clone is the ONLY way to learn.
-          const actualVersion =
-            version !== 'unknown'
+          try {
+            // Keep a deterministic pre-clone key: otherwise a manifest version
+            // could replace a pinned SHA key and force a clone on every start.
+            const actualVersion = version !== 'unknown'
               ? version
               : await calculatePluginVersion(
-                  pluginId,
-                  entry.source,
-                  cached.manifest,
-                  cached.path,
-                  installedVersion ?? entry.version,
-                  cached.gitCommitSha,
+                  pluginId, entry.source, cached.manifest, cached.path,
+                  installedVersion ?? entry.version, cached.gitCommitSha,
                 )
-
-          // Copy to versioned cache
-          // For external sources, marketplaceDir is not applicable (already downloaded)
-          pluginPath = await copyPluginToVersionedCache(
-            cached.path,
-            pluginId,
-            actualVersion,
-            entry,
-            undefined,
-          )
-
-          // Clean up temp path
-          if (cached.path !== pluginPath) {
+            pluginPath = await copyPluginToVersionedCache({ stagedPath: cached.path }, pluginId, actualVersion)
+          } finally {
             await rm(cached.path, { recursive: true, force: true })
           }
         }
@@ -2446,25 +2312,8 @@ async function loadPluginFromMarketplaceEntry(
     }
   }
 
-  // Zip cache mode: extract ZIP to session temp dir before loading
   if (isPluginZipCacheEnabled() && pluginPath.endsWith('.zip')) {
-    const sessionDir = await getSessionPluginCachePath()
-    const extractDir = join(
-      sessionDir,
-      pluginId.replace(/[^a-zA-Z0-9@\-_]/g, '-'),
-    )
-    try {
-      await extractZipToDirectory(pluginPath, extractDir)
-      logForDebugging(`Extracted plugin ZIP to session dir: ${extractDir}`)
-      pluginPath = extractDir
-    } catch (error) {
-      // Corrupt ZIP: delete it so next install attempt re-creates it
-      logForDebugging(
-        `Failed to extract plugin ZIP ${pluginPath}, deleting corrupt file: ${error}`,
-      )
-      await rm(pluginPath, { force: true }).catch(() => {})
-      throw error
-    }
+    pluginPath = await extractPluginZip(pluginPath, pluginId)
   }
 
   return finishLoadingPluginFromPath(
@@ -2474,6 +2323,22 @@ async function loadPluginFromMarketplaceEntry(
     errorsOut,
     pluginPath,
   )
+}
+
+// Active commands can keep the old directory until session cleanup. A new
+// archive must not inherit removed skills or overwrite an in-flight tool.
+async function extractPluginZip(archive: string, pluginId: string) {
+  const sessionDir = await getSessionPluginCachePath()
+  const prefix = pluginId.replace(/[^a-zA-Z0-9@\-_]/g, '-')
+  const directory = await mkdtemp(join(sessionDir, prefix + '-'))
+  try {
+    await extractZipToDirectory(archive, directory)
+    if (!(await hasPluginPayload(directory))) throw new Error('Plugin ZIP has no content')
+    return directory
+  } catch (error) {
+    await rm(directory, { recursive: true, force: true })
+    throw error
+  }
 }
 
 /**

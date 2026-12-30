@@ -21,6 +21,7 @@
 import { PRODUCT_NAME } from '../productIdentity.generated.js'
 import axios from 'axios'
 import { writeFile } from 'fs/promises'
+import { randomBytes } from 'node:crypto'
 import isEqual from 'lodash-es/isEqual.js'
 import memoize from 'lodash-es/memoize.js'
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'path'
@@ -37,13 +38,16 @@ import {
 import { execFileNoThrow, execFileNoThrowWithCwd } from '../execFileNoThrow.js'
 import { getFsImplementation } from '../fsOperations.js'
 import { gitExe } from '../git.js'
+import { decodeJsonText } from '../jsonRead.js'
 import { logError } from '../log.js'
+import type { EditableSettingSource } from '../settings/constants.js'
 import {
   getInitialSettings,
+  getSettingsFilePathForSource,
   getSettingsForSource,
   updateSettingsForSource,
 } from '../settings/settings.js'
-import type { SettingsJson } from '../settings/types.js'
+import { resetSettingsCache } from '../settings/settingsCache.js'
 import {
   jsonParse,
   jsonStringify,
@@ -55,7 +59,7 @@ import {
 } from './addDirPluginSettings.js'
 import { markPluginVersionOrphaned } from './cacheUtils.js'
 import { classifyFetchError, logPluginFetch } from './fetchTelemetry.js'
-import { removeAllPluginsForMarketplace } from './installedPluginsManager.js'
+import { loadInstalledPluginsFromDisk, removeAllPluginsForMarketplace } from './installedPluginsManager.js'
 import {
   extractHostFromSource,
   formatSourceForDisplay,
@@ -75,6 +79,7 @@ import {
   getPluginsDirectory,
 } from './pluginDirectories.js'
 import { parsePluginIdentifier } from './pluginIdentifier.js'
+import { commitPluginRegistry, parsePluginRegistry, readPluginRegistry } from './pluginRegistry.js'
 import { deletePluginOptions } from './pluginOptionsStorage.js'
 import {
   isLocalMarketplaceSource,
@@ -82,6 +87,7 @@ import {
   type KnownMarketplacesFile,
   KnownMarketplacesFileSchema,
   type MarketplaceSource,
+  MarketplaceSourceSchema,
   type PluginMarketplace,
   type PluginMarketplaceEntry,
   PluginMarketplaceSchema,
@@ -119,12 +125,7 @@ export function isStrictMarketplaceCachePath(targetPath: string): boolean {
 }
 
 /**
- * Memoized inner function to get marketplace data.
- * This caches the marketplace in memory after loading from disk or network.
- */
-
-/**
- * Clear all cached marketplace data (for testing)
+ * Drop memoized catalogs when a registration changes.
  */
 export function clearMarketplacesCache(): void {
   getMarketplace.cache?.clear?.()
@@ -134,6 +135,10 @@ export function clearMarketplacesCache(): void {
  * Configuration for known marketplaces
  */
 export type KnownMarketplacesConfig = KnownMarketplacesFile
+
+// Callers edit the validated view. Keep the source bytes out of that view so
+// policy comparisons use known fields and saves can detect stale refreshes.
+const marketplaceSnapshots = new WeakMap<KnownMarketplacesConfig, Buffer>()
 
 /**
  * Declared marketplace entry (intent layer).
@@ -229,26 +234,31 @@ export function getMarketplaceDeclaringSource(
   return null
 }
 
-/**
- * Save a marketplace entry to settings (intent layer).
- * Does NOT touch known_marketplaces.json (state layer).
- *
- * @param name - The marketplace name
- * @param entry - The marketplace config
- * @param settingSource - Which settings source to write to (defaults to userSettings)
- */
+function settingsMap(value: unknown): Record<string, unknown> {
+  if (value === undefined) return {}
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error('Invalid marketplace settings object')
+  }
+  return value as Record<string, unknown>
+}
+
+/** A source change replaces the entire source, including its request headers. */
 export function saveMarketplaceToSettings(
   name: string,
   entry: DeclaredMarketplace,
-  settingSource:
-    | 'userSettings'
-    | 'projectSettings'
-    | 'localSettings' = 'userSettings',
+  settingSource: EditableSettingSource = 'userSettings',
 ): void {
-  const existing = getSettingsForSource(settingSource) ?? {}
-  const current = { ...existing.extraKnownMarketplaces }
-  current[name] = entry
-  updateSettingsForSource(settingSource, { extraKnownMarketplaces: current })
+  const { error } = updateSettingsForSource(settingSource, current => {
+    const markets = settingsMap(current.extraKnownMarketplaces)
+    const previous = settingsMap(Object.hasOwn(markets, name) ? markets[name] : undefined)
+    const parsed = MarketplaceSourceSchema().safeParse(previous.source)
+    const source = parsed.success && isEqual(parsed.data, entry.source) ? previous.source : entry.source
+    current.extraKnownMarketplaces = {
+      ...markets, [name]: { ...previous, ...entry, source },
+    }
+    return true
+  })
+  if (error) throw error
 }
 
 /**
@@ -280,10 +290,8 @@ export async function loadKnownMarketplacesConfig(): Promise<KnownMarketplacesCo
   const configFile = getKnownMarketplacesFile()
 
   try {
-    const content = await fs.readFile(configFile, {
-      encoding: 'utf-8',
-    })
-    const data = jsonParse(content)
+    const content = await fs.readFileBytes(configFile)
+    const data = parsePluginRegistry(content)
     // Validate against schema
     const parsed = KnownMarketplacesFileSchema().safeParse(data)
     if (!parsed.success) {
@@ -293,6 +301,7 @@ export async function loadKnownMarketplacesConfig(): Promise<KnownMarketplacesCo
       })
       throw new ConfigParseError(errorMsg, configFile, data)
     }
+    marketplaceSnapshots.set(parsed.data, content)
     return parsed.data
   } catch (error) {
     if (isENOENT(error)) {
@@ -353,14 +362,18 @@ export async function saveKnownMarketplacesConfig(
     )
   }
 
-  const fs = getFsImplementation()
-  // Get directory from config file path to ensure consistency
-  const dir = join(configFile, '..')
-  await fs.mkdir(dir)
-  writeFileSync_DEPRECATED(configFile, jsonStringify(parsed.data, null, 2), {
-    encoding: 'utf-8',
-    flush: true,
-  })
+  const original = marketplaceSnapshots.get(config)
+  const previous = original ? parsePluginRegistry(original) as KnownMarketplacesConfig : {}
+  const previousView = KnownMarketplacesFileSchema().parse(previous)
+  const data = Object.fromEntries(Object.entries(parsed.data).map(([name, entry]) => {
+    const saved = previous[name]
+    if (!saved) return [name, entry]
+    // Preserve extensions on the same source without forwarding its fields
+    // (e.g. headers) when the user deliberately changes the source.
+    const source = isEqual(previousView[name]?.source, entry.source) ? saved.source : entry.source
+    return [name, { ...saved, ...entry, source }]
+  }))
+  marketplaceSnapshots.set(config, commitPluginRegistry(configFile, original, { data }))
 }
 
 /**
@@ -452,10 +465,8 @@ async function readSeedKnownMarketplaces(
 ): Promise<KnownMarketplacesConfig | null> {
   const seedJsonPath = join(seedDir, 'known_marketplaces.json')
   try {
-    const content = await getFsImplementation().readFile(seedJsonPath, {
-      encoding: 'utf-8',
-    })
-    const parsed = KnownMarketplacesFileSchema().safeParse(jsonParse(content))
+    const content = await getFsImplementation().readFileBytes(seedJsonPath)
+    const parsed = KnownMarketplacesFileSchema().safeParse(parsePluginRegistry(content))
     if (!parsed.success) {
       logForDebugging(
         `Seed known_marketplaces.json invalid at ${seedDir}: ${parsed.error.message}`,
@@ -1364,23 +1375,6 @@ async function cacheMarketplaceFromUrl(
 }
 
 /**
- * Generate a cache path for a marketplace source
- */
-function getCachePathForSource(source: MarketplaceSource): string {
-  const tempName =
-    source.source === 'github'
-      ? source.repo.replace('/', '-')
-      : source.source === 'npm'
-        ? source.package.replace('@', '').replace('/', '-')
-        : source.source === 'file'
-          ? basename(source.path).replace('.json', '')
-          : source.source === 'directory'
-            ? basename(source.path)
-            : 'temp_' + Date.now()
-  return tempName
-}
-
-/**
  * Parse and validate JSON file with a Zod schema
  */
 async function parseFileWithSchema<T>(
@@ -1396,7 +1390,7 @@ async function parseFileWithSchema<T>(
   },
 ): Promise<T> {
   const fs = getFsImplementation()
-  const content = await fs.readFile(filePath, { encoding: 'utf-8' })
+  const content = decodeJsonText(await fs.readFileBytes(filePath))
   let data: unknown
   try {
     data = jsonParse(content)
@@ -1428,16 +1422,8 @@ async function parseFileWithSchema<T>(
  * - NPM: (Not yet implemented) Would fetch from npm package
  * - File: Reads from local filesystem
  *
- * After loading, validates the marketplace schema and renames the cache
- * to match the marketplace's actual name from the manifest.
- *
- * Cache structure:
- * ~/.claude/plugins/marketplaces/
- *   ├── official-marketplace.json     # From URL source
- *   ├── github-marketplace/          # From GitHub/Git source
- *   │   └── .claude-plugin/
- *   │       └── marketplace.json
- *   └── local-marketplace.json       # From file source
+ * Non-local sources are prepared at a unique path. The old catalog remains
+ * available until the registry references the complete new cache.
  *
  * @param source - The marketplace source to load from
  * @param onProgress - Optional callback to report progress
@@ -1458,8 +1444,7 @@ async function loadAndCacheMarketplace(
   let marketplacePath: string
   let cleanupNeeded = false
 
-  // Generate a temp name for the cache path
-  const tempName = getCachePathForSource(source)
+  const tempName = '.stage-' + randomBytes(12).toString('hex')
 
   try {
     switch (source.source) {
@@ -1635,14 +1620,13 @@ async function loadAndCacheMarketplace(
       }
 
       case 'file': {
-        // For local files, resolve paths relative to marketplace root directory
-        // File sources point to .claude-plugin/marketplace.json, so the marketplace
-        // root is two directories up (parent of .claude-plugin/)
-        // Resolve to absolute so error messages show the actual path checked
-        // (legacy known_marketplaces.json entries may have relative paths)
-        const absPath = resolve(source.path)
-        marketplacePath = absPath
-        temporaryCachePath = dirname(dirname(absPath))
+        // A checkout manifest resolves plugins against the checkout root.
+        // A standalone file stays addressable as a file across restarts.
+        marketplacePath = resolve(source.path)
+        temporaryCachePath = basename(dirname(marketplacePath)) === '.claude-plugin' &&
+          basename(marketplacePath) === 'marketplace.json'
+          ? dirname(dirname(marketplacePath))
+          : marketplacePath
         cleanupNeeded = false
         break
       }
@@ -1666,18 +1650,14 @@ async function loadAndCacheMarketplace(
         // the post-switch parseFileWithSchema re-validates the full
         // PluginMarketplaceSchema (catches schema drift between the two).
         //
-        // Writing to source.name up front means the rename below is a no-op
-        // (temporaryCachePath === finalCachePath). known_marketplaces.json
-        // stores this source object including the plugins array, so
-        // diffMarketplaces detects settings edits via isEqual — no special
-        // dirty-tracking needed.
-        temporaryCachePath = join(cacheDir, source.name)
+        // A rejected registration must leave the previous manifest intact.
+        temporaryCachePath = join(cacheDir, tempName)
+        cleanupNeeded = true
         marketplacePath = join(
           temporaryCachePath,
           '.claude-plugin',
           'marketplace.json',
         )
-        cleanupNeeded = false
         await fs.mkdir(dirname(marketplacePath))
         // No `satisfies PluginMarketplace` here: source.plugins is the narrow
         // SettingsMarketplacePlugin type (no strict/.default(), no manifest
@@ -1719,45 +1699,15 @@ async function loadAndCacheMarketplace(
       )
     }
 
-    // Now rename the cache path to use the marketplace's actual name
-    const finalCachePath = join(cacheDir, marketplace.name)
-    // Defense-in-depth: the schema rejects path separators, .., and . in marketplace.name,
-    // but verify the computed path is a strict subdirectory of cacheDir before fs.rm.
-    // A malicious marketplace.json with a crafted name must never cause us to rm outside
-    // cacheDir, nor rm cacheDir itself (e.g. name "." → join normalizes to cacheDir).
-    const resolvedFinal = resolve(finalCachePath)
-    const resolvedCacheDir = resolve(cacheDir)
-    if (!resolvedFinal.startsWith(resolvedCacheDir + sep)) {
-      throw new Error(
-        `Marketplace name '${marketplace.name}' resolves to a path outside the cache directory`,
-      )
-    }
-    // Don't rename if it's a local file or directory, or already has the right name
-    if (
-      temporaryCachePath !== finalCachePath &&
-      !isLocalMarketplaceSource(source)
-    ) {
-      try {
-        // Remove the destination if it already exists, then rename
-        try {
-          onProgress?.('Cleaning up old marketplace cache…')
-        } catch (callbackError) {
-          logForDebugging(
-            `Progress callback error: ${errorMessage(callbackError)}`,
-            { level: 'warn' },
-          )
-        }
-        await fs.rm(finalCachePath, { recursive: true, force: true })
-        // Rename temp cache to final name
-        await fs.rename(temporaryCachePath, finalCachePath)
-        temporaryCachePath = finalCachePath
-        cleanupNeeded = false // Successfully renamed, no cleanup needed
-      } catch (error) {
-        const errorMsg = errorMessage(error)
-        throw new Error(
-          `Failed to finalize marketplace cache. Please manually delete the directory at ${finalCachePath} if it exists and try again.\n\nTechnical details: ${errorMsg}`,
-        )
+    if (!isLocalMarketplaceSource(source)) {
+      const extension = source.source === 'url' ? '.json' : ''
+      const finalName = marketplace.name + '.cache-' + randomBytes(8).toString('hex') + extension
+      const destination = join(cacheDir, finalName)
+      if (dirname(resolve(destination)) !== resolve(cacheDir)) {
+        throw new Error(`Invalid marketplace cache name '${marketplace.name}'`)
       }
+      await fs.rename(temporaryCachePath, destination)
+      temporaryCachePath = destination
     }
 
     return { marketplace, cachePath: temporaryCachePath }
@@ -1855,96 +1805,139 @@ export async function addMarketplaceSource(
     }
   }
 
-  // Load and cache the marketplace to validate it and get its name
-  const { marketplace, cachePath } = await loadAndCacheMarketplace(
-    resolvedSource,
-    onProgress,
-  )
-
-  // Validate that reserved names come from official sources
-  const sourceValidationError = validateOfficialNameSource(
-    marketplace.name,
-    resolvedSource,
-  )
-  if (sourceValidationError) {
-    throw new Error(sourceValidationError)
-  }
-
-  // Name collision with different source: overwrite (settings intent wins).
-  // Seed-managed entries are admin-controlled and cannot be overwritten.
-  // Re-read config after clone (may take a while; another process may have written).
-  const config = await loadKnownMarketplacesConfig()
-  const oldEntry = config[marketplace.name]
-  if (oldEntry) {
-    const seedDir = seedDirFor(oldEntry.installLocation)
-    if (seedDir) {
-      throw new Error(
-        `Marketplace '${marketplace.name}' is seed-managed (${seedDir}). ` +
-          `To use a different source, ask your admin to update the seed, ` +
-          `or use a different marketplace name.`,
-      )
-    }
-    logForDebugging(
-      `Marketplace '${marketplace.name}' exists with different source — overwriting`,
-    )
-    // Clean up the old cache if it's not a user-owned local path AND it
-    // actually differs from the new cachePath. loadAndCacheMarketplace writes
-    // to cachePath BEFORE we get here — rm-ing the same dir deletes the fresh
-    // write. Settings sources always land on the same dir (name → path);
-    // git sources hit this latently when the source repo changes but the
-    // fetched marketplace.json declares the same name. Only rm when locations
-    // genuinely differ (the only case where there's a stale dir to clean).
-    //
-    // Defensively validate the stored path before rm: a corrupted
-    // installLocation (gh-32793, gh-32661) could point at the user's project
-    // dir. If it's outside the cache dir, skip cleanup — the stale dir (if
-    // any) is harmless, and blocking the re-add would prevent the user from
-    // fixing the corruption.
-    if (!isLocalMarketplaceSource(oldEntry.source)) {
-      const resolvedOld = resolve(oldEntry.installLocation)
-      const resolvedNew = resolve(cachePath)
-      if (resolvedOld === resolvedNew) {
-        // Same dir — loadAndCacheMarketplace already overwrote in place.
-        // Nothing to clean.
-      } else if (isStrictMarketplaceCachePath(oldEntry.installLocation)) {
-        const fs = getFsImplementation()
-        await fs.rm(oldEntry.installLocation, { recursive: true, force: true })
-      } else {
-        const cacheDir = resolve(getMarketplacesCacheDir())
-        logForDebugging(
-          `Skipping cleanup of old installLocation (${oldEntry.installLocation}) — ` +
-            `outside ${cacheDir}. The path is corrupted; leaving it alone and ` +
-            `overwriting the config entry.`,
-          { level: 'warn' },
-        )
-      }
-    }
-  }
-
-  // Update config using the marketplace's actual name
-  config[marketplace.name] = {
-    source: resolvedSource,
-    installLocation: cachePath,
-    lastUpdated: new Date().toISOString(),
-  }
-  await saveKnownMarketplacesConfig(config)
-
-  logForDebugging(`Added marketplace source: ${marketplace.name}`)
-
+  const marketplace = await publishMarketplaceSource(existingConfig, resolvedSource, undefined, onProgress)
   return { name: marketplace.name, alreadyMaterialized: false, resolvedSource }
 }
 
-/**
- * Remove a marketplace source from known marketplaces
- *
- * Removes the marketplace configuration and cleans up cached files.
- * Deletes both directory caches (for git sources) and file caches (for URL sources).
- * Also cleans up the marketplace from settings.json (extraKnownMarketplaces) and
- * removes related plugin entries from enabledPlugins.
- *
- * @param name - The marketplace name to remove
- * @throws If marketplace with given name is not found
- */
+async function publishMarketplaceSource(
+  config: KnownMarketplacesConfig,
+  source: MarketplaceSource,
+  expectedName?: string,
+  onProgress?: MarketplaceProgressCallback,
+) {
+  const { marketplace, cachePath } = await loadAndCacheMarketplace(source, onProgress)
+  const name = marketplace.name
+  const previous = config[name]
+  try {
+    if (expectedName && name !== expectedName) {
+      throw new Error(`Expected marketplace '${expectedName}' but found '${name}'`)
+    }
+    const sourceError = validateOfficialNameSource(name, source)
+    if (sourceError) throw new Error(sourceError)
+    if (previous) {
+      const seed = seedDirFor(previous.installLocation)
+      if (seed) {
+        throw new Error(
+          `Marketplace '${name}' is seed-managed (${seed}). To use a different source, ask your admin to update the seed.`,
+        )
+      }
+    }
+    // Publish against the pre-fetch snapshot. A newer source selection wins.
+    config[name] = { ...previous, source, installLocation: cachePath, lastUpdated: new Date().toISOString() }
+    await saveKnownMarketplacesConfig(config)
+  } catch (error) {
+    if (previous) config[name] = previous
+    else delete config[name]
+    if (!isLocalMarketplaceSource(source)) {
+      try {
+        const live = await loadKnownMarketplacesConfig()
+        await removeUnusedMarketplaceCache(name, { source, installLocation: cachePath }, live)
+      } catch (cleanupError) {
+        logForDebugging(`Cannot confirm marketplace cache ownership: ${errorMessage(cleanupError)}`, { level: 'warn' })
+      }
+    }
+    throw error
+  }
+  if (previous) await removeUnusedMarketplaceCache(name, previous, config)
+  clearMarketplacesCache()
+  return marketplace
+}
+
+// A catalog can be shared across names or contain another catalog. Only remove
+// the exact managed path released by this commit, never a guessed sibling.
+async function removeUnusedMarketplaceCache(
+  name: string,
+  previous: Pick<KnownMarketplace, 'source' | 'installLocation'>,
+  current: KnownMarketplacesConfig,
+) {
+  if (isLocalMarketplaceSource(previous.source)) return
+  const cacheDir = resolve(getMarketplacesCacheDir())
+  const target = resolve(previous.installLocation)
+  if (dirname(target) !== cacheDir || !isStrictMarketplaceCachePath(target)) return
+  const leaf = basename(target)
+  const generated = leaf.startsWith(name + '.cache-') &&
+    /^[a-f0-9]{16}(?:\.json)?$/.test(leaf.slice(name.length + '.cache-'.length))
+  if (leaf !== name && leaf !== name + '.json' && !generated) return
+  const stillUsed = Object.values(current).some(entry => {
+    const location = resolve(entry.installLocation)
+    return location === target || location.startsWith(target + sep) || target.startsWith(location + sep)
+  })
+  if (stillUsed) return
+  try {
+    const snapshot = marketplaceSnapshots.get(current)
+    const latest = readPluginRegistry(getKnownMarketplacesFile())
+    if (snapshot ? !latest?.equals(snapshot) : latest !== undefined) return
+    await getFsImplementation().rm(target, { recursive: true, force: true })
+  } catch (error) {
+    logForDebugging(`Unable to clean up previous marketplace cache: ${errorMessage(error)}`, { level: 'warn' })
+  }
+}
+
+function removeMarketplaceIntent(name: string, source: EditableSettingSource) {
+  const file = getSettingsFilePathForSource(source)
+  const fs = getFsImplementation()
+  if (!file || !fs.existsSync(file)) return
+  const removed = new Map<'extraKnownMarketplaces' | 'enabledPlugins', Record<string, unknown>>()
+  const { error } = updateSettingsForSource(source, current => {
+    const markets = settingsMap(current.extraKnownMarketplaces)
+    const plugins = settingsMap(current.enabledPlugins)
+    const related = Object.keys(plugins).filter(id => id.endsWith('@' + name))
+    if (Object.hasOwn(markets, name)) {
+      // Capture extension numbers losslessly while the settings lease protects the original.
+      const stored = settingsMap(parsePluginRegistry(fs.readFileBytesSync(file)))
+      removed.set('extraKnownMarketplaces', { [name]: settingsMap(stored.extraKnownMarketplaces)[name] })
+      delete markets[name]
+    }
+    if (related.length) {
+      removed.set('enabledPlugins', Object.fromEntries(related.map(id => [id, plugins[id]])))
+      for (const id of related) delete plugins[id]
+    }
+    return removed.size > 0
+  })
+  if (error) throw error
+  if (!removed.size) return
+
+  // Register undo only after publication. We left the maps in place, so a
+  // missing map or a reintroduced key belongs to a later writer.
+  return () => {
+    if (getSettingsFilePathForSource(source) !== file || !fs.existsSync(file)) return
+    const { error } = updateSettingsForSource(source, current => {
+      let changed = false
+      for (const [field, entries] of removed) {
+        if (current[field] === undefined) continue
+        const live = settingsMap(current[field])
+        if (Object.keys(entries).every(key => Object.hasOwn(live, key))) continue
+        current[field] = { ...entries, ...live }
+        changed = true
+      }
+      return changed
+    })
+    if (error) throw error
+  }
+}
+
+function restoreMarketplaceRegistration(file: string, name: string, original: Buffer) {
+  const latest = readPluginRegistry(file)
+  if (!latest) return
+  const current = parsePluginRegistry(latest) as KnownMarketplacesConfig
+  KnownMarketplacesFileSchema().parse(current)
+  if (Object.hasOwn(current, name)) return
+  const previous = parsePluginRegistry(original) as KnownMarketplacesConfig
+  commitPluginRegistry(file, latest, { data: { ...current, [name]: previous[name] } })
+  clearMarketplacesCache()
+}
+
+/** Clear editable intent before releasing the installation and its cache. */
 export async function removeMarketplaceSource(name: string): Promise<void> {
   const config = await loadKnownMarketplacesConfig()
 
@@ -1965,89 +1958,42 @@ export async function removeMarketplaceSource(name: string): Promise<void> {
     )
   }
 
-  // Remove from config
-  delete config[name]
-  await saveKnownMarketplacesConfig(config)
-
-  // Clean up cached files (both directory and JSON formats)
-  const fs = getFsImplementation()
-  const cacheDir = getMarketplacesCacheDir()
-  const cachePath = join(cacheDir, name)
-  await fs.rm(cachePath, { recursive: true, force: true })
-  const jsonCachePath = join(cacheDir, `${name}.json`)
-  await fs.rm(jsonCachePath, { force: true })
-
-  // Clean up settings.json - remove marketplace from extraKnownMarketplaces
-  // and remove related plugin entries from enabledPlugins
-
-  // Check each editable settings source
-  const editableSources: Array<
-    'userSettings' | 'projectSettings' | 'localSettings'
-  > = ['userSettings', 'projectSettings', 'localSettings']
-
-  for (const source of editableSources) {
-    const settings = getSettingsForSource(source)
-    if (!settings) continue
-
-    let needsUpdate = false
-    const updates: {
-      extraKnownMarketplaces?: typeof settings.extraKnownMarketplaces
-      enabledPlugins?: typeof settings.enabledPlugins
-    } = {}
-
-    // Remove from extraKnownMarketplaces if present
-    if (settings.extraKnownMarketplaces?.[name]) {
-      const updatedMarketplaces: Partial<
-        SettingsJson['extraKnownMarketplaces']
-      > = { ...settings.extraKnownMarketplaces }
-      // Use undefined values (NOT delete) to signal key removal via mergeWith
-      updatedMarketplaces[name] = undefined
-      updates.extraKnownMarketplaces =
-        updatedMarketplaces as SettingsJson['extraKnownMarketplaces']
-      needsUpdate = true
+  // Refuse unreadable or newer installation state before editing any scope.
+  loadInstalledPluginsFromDisk()
+  const undo: Array<() => void> = []
+  let removed: ReturnType<typeof removeAllPluginsForMarketplace>
+  try {
+    for (const source of ['userSettings', 'projectSettings', 'localSettings'] as const) {
+      const restore = removeMarketplaceIntent(name, source)
+      if (restore) undo.push(restore)
     }
-
-    // Remove related plugins from enabledPlugins (format: "plugin@marketplace")
-    if (settings.enabledPlugins) {
-      const marketplaceSuffix = `@${name}`
-      const updatedPlugins = { ...settings.enabledPlugins }
-      let removedPlugins = false
-
-      for (const pluginId in updatedPlugins) {
-        if (pluginId.endsWith(marketplaceSuffix)) {
-          updatedPlugins[pluginId] = undefined
-          removedPlugins = true
-        }
-      }
-
-      if (removedPlugins) {
-        updates.enabledPlugins = updatedPlugins
-        needsUpdate = true
+    const file = getKnownMarketplacesFile()
+    const original = marketplaceSnapshots.get(config)!
+    delete config[name]
+    await saveKnownMarketplacesConfig(config)
+    undo.push(() => restoreMarketplaceRegistration(file, name, original))
+    clearMarketplacesCache()
+    removed = removeAllPluginsForMarketplace(name)
+  } catch (error) {
+    const failures: unknown[] = []
+    for (const restore of undo.reverse()) {
+      try {
+        restore()
+      } catch (failure) {
+        failures.push(failure)
       }
     }
-
-    // Update settings if changes were made
-    if (needsUpdate) {
-      const result = updateSettingsForSource(source, updates)
-      if (result.error) {
-        logError(result.error)
-        logForDebugging(
-          `Failed to clean up marketplace '${name}' from ${source} settings: ${result.error.message}`,
-        )
-      } else {
-        logForDebugging(
-          `Cleaned up marketplace '${name}' from ${source} settings`,
-        )
-      }
+    if (failures.length) {
+      throw new AggregateError(
+        [error, ...failures],
+        `Marketplace removal failed and rollback was incomplete: ${errorMessage(error)}`,
+        { cause: error },
+      )
     }
+    throw error
   }
-
-  // Remove plugins from installed_plugins.json and mark orphaned paths.
-  // Also wipe their stored options/secrets — after marketplace removal
-  // zero installations remain, same "last scope gone" condition as
-  // uninstallPluginOp.
-  const { orphanedPaths, removedPluginIds } =
-    removeAllPluginsForMarketplace(name)
+  await removeUnusedMarketplaceCache(name, entry, config)
+  const { orphanedPaths, removedPluginIds } = removed
   for (const installPath of orphanedPaths) {
     await markPluginVersionOrphaned(installPath)
   }
@@ -2096,8 +2042,7 @@ export async function getMarketplaceCacheOnly(
   const configFile = getKnownMarketplacesFile()
 
   try {
-    const content = await fs.readFile(configFile, { encoding: 'utf-8' })
-    const config = jsonParse(content) as KnownMarketplacesConfig
+    const config = parsePluginRegistry(await fs.readFileBytes(configFile)) as KnownMarketplacesConfig
     const entry = config[name]
 
     if (!entry) {
@@ -2170,21 +2115,13 @@ export const getMarketplace = memoize(
       )
     }
 
-    // Cache doesn't exist or is invalid, fetch from source
-    let marketplace: PluginMarketplace
     try {
-      ;({ marketplace } = await loadAndCacheMarketplace(entry.source))
+      return await publishMarketplaceSource(config, entry.source, name)
     } catch (error) {
       throw new Error(
         `Failed to load marketplace "${name}" from source (${entry.source.source}): ${errorMessage(error)}`,
       )
     }
-
-    // Update lastUpdated only when we actually fetch
-    config[name]!.lastUpdated = new Date().toISOString()
-    await saveKnownMarketplacesConfig(config)
-
-    return marketplace
   },
 )
 
@@ -2210,18 +2147,14 @@ export async function getPluginByIdCacheOnly(pluginId: string): Promise<{
   const configFile = getKnownMarketplacesFile()
 
   try {
-    const content = await fs.readFile(configFile, { encoding: 'utf-8' })
-    const config = jsonParse(content) as KnownMarketplacesConfig
+    const config = parsePluginRegistry(await fs.readFileBytes(configFile)) as KnownMarketplacesConfig
     const marketplaceConfig = config[marketplaceName]
 
     if (!marketplaceConfig) {
       return null
     }
 
-    const marketplace = await getMarketplaceCacheOnly(marketplaceName)
-    if (!marketplace) {
-      return null
-    }
+    const marketplace = await readCachedMarketplace(marketplaceConfig.installLocation)
 
     const plugin = marketplace.plugins.find(p => p.name === pluginName)
     if (!plugin) {
@@ -2264,23 +2197,9 @@ export async function getPluginById(pluginId: string): Promise<{
   }
 
   try {
-    const config = await loadKnownMarketplacesConfig()
-    const marketplaceConfig = config[marketplaceName]
-    if (!marketplaceConfig) {
-      return null
-    }
-
-    const marketplace = await getMarketplace(marketplaceName)
-    const plugin = marketplace.plugins.find(p => p.name === pluginName)
-
-    if (!plugin) {
-      return null
-    }
-
-    return {
-      entry: plugin,
-      marketplaceInstallLocation: marketplaceConfig.installLocation,
-    }
+    await getMarketplace(marketplaceName)
+    // Reopen both the entry and the location after a possible cache repair.
+    return await getPluginByIdCacheOnly(pluginId)
   } catch (error) {
     logForDebugging(
       `Could not find plugin ${pluginId}: ${errorMessage(error)}`,
@@ -2329,6 +2248,7 @@ export async function refreshAllMarketplaces(): Promise<void> {
       )
       if (sha !== null) {
         config[name]!.lastUpdated = new Date().toISOString()
+        await saveKnownMarketplacesConfig(config)
         continue
       }
       if (
@@ -2345,9 +2265,7 @@ export async function refreshAllMarketplaces(): Promise<void> {
       // fall through to git
     }
     try {
-      const { cachePath } = await loadAndCacheMarketplace(entry.source)
-      config[name]!.lastUpdated = new Date().toISOString()
-      config[name]!.installLocation = cachePath
+      await publishMarketplaceSource(config, entry.source, name)
     } catch (error) {
       logForDebugging(
         `Failed to refresh marketplace ${name}: ${errorMessage(error)}`,
@@ -2357,8 +2275,6 @@ export async function refreshAllMarketplaces(): Promise<void> {
       )
     }
   }
-
-  await saveKnownMarketplacesConfig(config)
 }
 
 /**
@@ -2619,30 +2535,28 @@ export async function setMarketplaceAutoUpdate(
     )
   }
 
-  // Only update if the value is actually changing
-  if (entry.autoUpdate === autoUpdate) {
-    return
-  }
-
-  config[name] = {
-    ...entry,
-    autoUpdate,
-  }
-  await saveKnownMarketplacesConfig(config)
-
-  // Also update intent in settings if declared there — write to the SAME
-  // source that declared it to avoid creating duplicates at wrong scope
+  // A previous attempt may have committed only one of the two files.
+  // Re-read the declaring scope and edit just this flag under the settings lease.
+  resetSettingsCache()
   const declaringSource = getMarketplaceDeclaringSource(name)
   if (declaringSource) {
-    const declared =
-      getSettingsForSource(declaringSource)?.extraKnownMarketplaces?.[name]
-    if (declared) {
-      saveMarketplaceToSettings(
-        name,
-        { source: declared.source, autoUpdate },
-        declaringSource,
-      )
-    }
+    const { diffMarketplaces } = await import('./reconciler.js')
+    const { error } = updateSettingsForSource(declaringSource, current => {
+      const markets = settingsMap(current.extraKnownMarketplaces)
+      const declaration = settingsMap(markets[name])
+      const source = MarketplaceSourceSchema().safeParse(declaration.source)
+      if (!source.success || diffMarketplaces({ [name]: { source: source.data } }, config).sourceChanged.length) {
+        throw new Error('Marketplace source changed. Reload before retrying.')
+      }
+      if (declaration.autoUpdate === autoUpdate) return false
+      declaration.autoUpdate = autoUpdate
+      return true
+    })
+    if (error) throw error
+  }
+  if (entry.autoUpdate !== autoUpdate) {
+    entry.autoUpdate = autoUpdate
+    await saveKnownMarketplacesConfig(config)
   }
 
   logForDebugging(`Set autoUpdate=${autoUpdate} for marketplace: ${name}`)

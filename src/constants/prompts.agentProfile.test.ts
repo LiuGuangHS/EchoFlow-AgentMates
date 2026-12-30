@@ -60,6 +60,8 @@ test('memory prompts preserve scope, substitution and tool limits', async () => 
   const extraction = buildExtractAutoOnlyPrompt(7, '')
   expect(extraction).toContain('last ~7 messages')
   expect(extraction).toContain('inside the memory directory only')
+  expect(extraction).toContain('an absolute file path')
+  expect(extraction).toContain('Shell commands, directory searches and access to other sessions are unavailable')
   expect(extraction).toContain('one-off instructions')
 })
 

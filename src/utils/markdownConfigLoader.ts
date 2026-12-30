@@ -10,7 +10,9 @@ import {
   logEvent,
 } from 'src/services/analytics/index.js'
 import { getProjectRoot } from '../bootstrap/state.js'
+import { resolveMobileProject } from '../server/services/mobileProject.js'
 import { logForDebugging } from './debug.js'
+import { isMobileSidecar } from './desktopBundledCli.js'
 import { getClaudeConfigHomeDir, isEnvTruthy } from './envUtils.js'
 import { isFsInaccessible } from './errors.js'
 import { normalizePathForComparison } from './file.js'
@@ -235,6 +237,9 @@ function resolveStopBoundary(cwd: string): string | null {
  * @returns Array of directory paths, from most specific (cwd) to least specific
  */
 export function walkProjectDirsUpToHome(cwd: string): string[] {
+  // Named phone projects sit inside the default project, which has its own configuration.
+  if (isMobileSidecar()) return [resolve(cwd)]
+
   const home = resolve(homedir()).normalize('NFC')
   const gitRoot = resolveStopBoundary(cwd)
   let current = resolve(cwd)
@@ -322,7 +327,12 @@ export const loadMarkdownFilesForSubdir = memoize(
     const searchStartTime = Date.now()
     const userDir = join(getClaudeConfigHomeDir(), subdir)
     const managedDir = join(getManagedFilePath(), '.claude', subdir)
-    const projectDirs = getProjectDirsUpToHome(subdir, cwd)
+    const mobile = isMobileSidecar()
+    const mobileAgents = mobile && subdir === 'agents'
+    const projectDirs = getProjectDirsUpToHome(
+      subdir,
+      mobileAgents ? await resolveMobileProject(cwd) : cwd,
+    )
 
     // For git worktrees where the worktree does NOT have .claude/<subdir> checked
     // out (e.g. sparse-checkout), fall back to the main repository's copy.
@@ -337,8 +347,8 @@ export const loadMarkdownFilesForSubdir = memoize(
     //
     // projectDirs already reflects existence (getProjectDirsUpToHome checked
     // each dir), so we compare against that instead of stat'ing again.
-    const gitRoot = findGitRoot(cwd)
-    const canonicalRoot = findCanonicalGitRoot(cwd)
+    const gitRoot = !mobile && findGitRoot(cwd)
+    const canonicalRoot = !mobile && findCanonicalGitRoot(cwd)
     if (gitRoot && canonicalRoot && canonicalRoot !== gitRoot) {
       const worktreeSubdir = normalizePathForComparison(
         join(gitRoot, '.claude', subdir),
@@ -366,7 +376,7 @@ export const loadMarkdownFilesForSubdir = memoize(
       // Conditionally load user files
       isSettingSourceEnabled('userSettings') &&
       !(subdir === 'agents' && isRestrictedToPluginOnly('agents'))
-        ? loadMarkdownFiles(userDir).then(_ =>
+        ? loadMarkdownFiles(userDir, mobileAgents).then(_ =>
             _.map(file => ({
               ...file,
               baseDir: userDir,
@@ -379,7 +389,7 @@ export const loadMarkdownFilesForSubdir = memoize(
       !(subdir === 'agents' && isRestrictedToPluginOnly('agents'))
         ? Promise.all(
             projectDirs.map(projectDir =>
-              loadMarkdownFiles(projectDir).then(_ =>
+              loadMarkdownFiles(projectDir, mobileAgents).then(_ =>
                 _.map(file => ({
                   ...file,
                   baseDir: projectDir,
@@ -458,7 +468,7 @@ export const loadMarkdownFilesForSubdir = memoize(
  * 3. Can be explicitly enabled via CLAUDE_CODE_USE_NATIVE_FILE_SEARCH env var
  *
  * Symlink handling:
- * - Follows symlinks (equivalent to ripgrep's --follow flag)
+ * - Follows symlinks (equivalent to ripgrep's --follow flag) unless skipLinks is set
  * - Uses device+inode tracking to detect cycles (same as ripgrep's same_file library)
  * - Falls back to realpath on systems without inode support
  *
@@ -471,6 +481,7 @@ export const loadMarkdownFilesForSubdir = memoize(
 async function findMarkdownFilesNative(
   dir: string,
   signal: AbortSignal,
+  skipLinks: boolean,
 ): Promise<string[]> {
   const files: string[] = []
   const visitedDirs = new Set<string>()
@@ -485,6 +496,7 @@ async function findMarkdownFilesNative(
     // that exceed JavaScript's Number precision (53 bits).
     // See: https://github.com/anthropics/claude-code/issues/13893
     try {
+      if (skipLinks && await realpath(currentDir) !== currentDir) return
       const stats = await stat(currentDir, { bigint: true })
       if (stats.isDirectory()) {
         const dirKey =
@@ -520,6 +532,7 @@ async function findMarkdownFilesNative(
         try {
           // Handle symlinks: isFile() and isDirectory() return false for symlinks
           if (entry.isSymbolicLink()) {
+            if (skipLinks) continue
             try {
               const stats = await stat(fullPath) // stat() follows symlinks
               if (stats.isDirectory()) {
@@ -563,7 +576,7 @@ async function findMarkdownFilesNative(
  * @param dir Directory (eg. "~/.claude/commands")
  * @returns Array of parsed markdown files with metadata
  */
-async function loadMarkdownFiles(dir: string): Promise<
+async function loadMarkdownFiles(dir: string, skipLinks = false): Promise<
   {
     filePath: string
     sourceContentHash: string
@@ -576,13 +589,13 @@ async function loadMarkdownFiles(dir: string): Promise<
   // - Fallback: native Node.js when explicitly requested or ripgrep is missing
   //
   // Why both? Ripgrep has poor startup performance in native builds.
-  const useNative = isEnvTruthy(process.env.CLAUDE_CODE_USE_NATIVE_FILE_SEARCH) ||
+  const useNative = skipLinks || isEnvTruthy(process.env.CLAUDE_CODE_USE_NATIVE_FILE_SEARCH) ||
     getRipgrepStatus().mode === 'unavailable'
   const signal = AbortSignal.timeout(3000)
   let files: string[]
   try {
     files = useNative
-      ? await findMarkdownFilesNative(dir, signal)
+      ? await findMarkdownFilesNative(dir, signal, skipLinks)
       : await ripGrep(
           ['--files', '--hidden', '--follow', '--no-ignore', '--glob', '*.md'],
           dir,
@@ -603,6 +616,10 @@ async function loadMarkdownFiles(dir: string): Promise<
   const results = await Promise.all(
     files.map(async filePath => {
       try {
+        if (skipLinks) {
+          const file = await lstat(filePath)
+          if (!file.isFile() || file.nlink !== 1 || await realpath(filePath) !== filePath) return null
+        }
         const rawContent = await readFile(filePath, { encoding: 'utf-8' })
         const { frontmatter, content } = parseFrontmatter(rawContent, filePath)
 

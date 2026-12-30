@@ -5,22 +5,17 @@
  * system to reduce code duplication and improve maintainability.
  */
 
-import { randomBytes } from 'crypto'
-import { rename, rm, stat } from 'fs/promises'
-import { dirname, join, resolve, sep } from 'path'
+import { rm, stat } from 'fs/promises'
+import { dirname, resolve, sep } from 'path'
 import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_PII_TAGGED,
   logEvent,
 } from '../../services/analytics/index.js'
-import { getCwd } from '../cwd.js'
+import { getOriginalCwd } from '../../bootstrap/state.js'
 import { toError } from '../errors.js'
-import { getFsImplementation } from '../fsOperations.js'
 import { logError } from '../log.js'
-import {
-  getSettingsForSource,
-  updateSettingsForSource,
-} from '../settings/settings.js'
+import { updateSettingsForSource } from '../settings/settings.js'
 import { buildPluginTelemetryFields } from '../telemetry/pluginTelemetry.js'
 import { clearAllCaches } from './cacheUtils.js'
 import {
@@ -40,11 +35,7 @@ import {
   parsePluginIdentifier,
   scopeToSettingSource,
 } from './pluginIdentifier.js'
-import {
-  cachePlugin,
-  getVersionedCachePath,
-  getVersionedZipCachePath,
-} from './pluginLoader.js'
+import { cachePlugin, copyPluginToVersionedCache } from './pluginLoader.js'
 import { isPluginBlockedByPolicy } from './pluginPolicy.js'
 import { calculatePluginVersion } from './pluginVersioning.js'
 import {
@@ -53,10 +44,6 @@ import {
   type PluginScope,
   type PluginSource,
 } from './schemas.js'
-import {
-  convertDirectoryToZipInPlace,
-  isPluginZipCacheEnabled,
-} from './zipCache.js'
 
 /**
  * Plugin installation metadata for installed_plugins.json
@@ -147,86 +134,23 @@ export async function cacheAndRegisterPlugin(
 
   const cacheResult = await cachePlugin(source, { manifest: entry })
 
-  // For local plugins, use the original source path for Git SHA calculation
-  // because the cached temp directory doesn't have .git (it's copied from a
-  // subdirectory of the marketplace git repo). For external plugins, use the
-  // cached path. For git-subdir sources, cachePlugin already captured the SHA
-  // before discarding the ephemeral clone (the extracted subdir has no .git).
-  const pathForGitSha = localSourcePath || cacheResult.path
-  const gitCommitSha =
-    cacheResult.gitCommitSha ?? (await getGitCommitSha(pathForGitSha))
-
-  const now = getCurrentTimestamp()
-  const version = await calculatePluginVersion(
-    pluginId,
-    entry.source,
-    cacheResult.manifest,
-    pathForGitSha,
-    entry.version,
-    cacheResult.gitCommitSha,
-  )
-
-  // Move the cached plugin to the versioned path: cache/marketplace/plugin/version/
-  const versionedPath = getVersionedCachePath(pluginId, version)
-  let finalPath = cacheResult.path
-
-  // Only move if the paths are different and plugin was cached to a different location
-  if (cacheResult.path !== versionedPath) {
-    // Create the versioned directory structure
-    await getFsImplementation().mkdir(dirname(versionedPath))
-
-    // Remove existing versioned path if present (force: no-op if missing)
-    await rm(versionedPath, { recursive: true, force: true })
-
-    // Check if versionedPath is a subdirectory of cacheResult.path
-    // This happens when marketplace name equals plugin name (e.g., "exa-mcp-server@exa-mcp-server")
-    // In this case, we can't directly rename because we'd be moving a directory into itself
-    const normalizedCachePath = cacheResult.path.endsWith(sep)
-      ? cacheResult.path
-      : cacheResult.path + sep
-    const isSubdirectory = versionedPath.startsWith(normalizedCachePath)
-
-    if (isSubdirectory) {
-      // Move to a temp location first, then to final destination
-      // We can't directly rename/copy a directory into its own subdirectory
-      // Use the parent of cacheResult.path (same filesystem) to avoid EXDEV
-      // errors when /tmp is on a different filesystem (e.g., tmpfs)
-      const tempPath = join(
-        dirname(cacheResult.path),
-        `.claude-plugin-temp-${Date.now()}-${randomBytes(4).toString('hex')}`,
-      )
-      await rename(cacheResult.path, tempPath)
-      await getFsImplementation().mkdir(dirname(versionedPath))
-      await rename(tempPath, versionedPath)
-    } else {
-      // Move the cached plugin to the versioned location
-      await rename(cacheResult.path, versionedPath)
-    }
-    finalPath = versionedPath
+  try {
+    // Local copies no longer have .git. Subdirectory installs capture the
+    // source SHA before the private clone is discarded.
+    const pathForGitSha = localSourcePath || cacheResult.path
+    const gitCommitSha = cacheResult.gitCommitSha ?? (await getGitCommitSha(pathForGitSha))
+    const version = await calculatePluginVersion(
+      pluginId, entry.source, cacheResult.manifest, pathForGitSha, entry.version, cacheResult.gitCommitSha,
+    )
+    const installPath = await copyPluginToVersionedCache({ stagedPath: cacheResult.path }, pluginId, version)
+    const now = getCurrentTimestamp()
+    addInstalledPlugin(pluginId, {
+      version, installedAt: now, lastUpdated: now, installPath, gitCommitSha,
+    }, scope, projectPath)
+    return installPath
+  } finally {
+    await rm(cacheResult.path, { recursive: true, force: true })
   }
-
-  // Zip cache mode: convert directory to ZIP and remove the directory
-  if (isPluginZipCacheEnabled()) {
-    const zipPath = getVersionedZipCachePath(pluginId, version)
-    await convertDirectoryToZipInPlace(finalPath, zipPath)
-    finalPath = zipPath
-  }
-
-  // Add to both V1 and V2 installed_plugins files with correct scope
-  addInstalledPlugin(
-    pluginId,
-    {
-      version,
-      installedAt: now,
-      lastUpdated: now,
-      installPath: finalPath,
-      gitCommitSha,
-    },
-    scope,
-    projectPath,
-  )
-
-  return finalPath
 }
 
 /**
@@ -431,14 +355,11 @@ export async function installResolvedPlugin({
     }
   }
 
-  // ── ACTION: write entire closure to settings in one call ──
+  // Patch only the closure. Other choices may have changed during resolution.
   const closureEnabled: Record<string, true> = {}
   for (const id of resolution.closure) closureEnabled[id] = true
   const { error } = updateSettingsForSource(settingSource, {
-    enabledPlugins: {
-      ...getSettingsForSource(settingSource)?.enabledPlugins,
-      ...closureEnabled,
-    },
+    enabledPlugins: closureEnabled,
   })
   if (error) {
     return {
@@ -449,7 +370,7 @@ export async function installResolvedPlugin({
   }
 
   // ── Materialize: cache each closure member ──
-  const projectPath = scope !== 'user' ? getCwd() : undefined
+  const projectPath = scope !== 'user' ? getOriginalCwd() : undefined
   for (const id of resolution.closure) {
     const info = depInfo.get(id)
     if (!info) throw new Error(`Missing resolved marketplace entry for "${id}"`)
@@ -477,6 +398,21 @@ export async function installResolvedPlugin({
     resolution.closure.filter(id => id !== pluginId),
   )
   return { ok: true, closure: resolution.closure, depNote }
+}
+
+export function formatInstallFailure(result: Extract<InstallCoreResult, { ok: false }>): string {
+  switch (result.reason) {
+    case 'local-source-no-location':
+      return `Cannot install local plugin "${result.pluginName}" without marketplace install location`
+    case 'settings-write-failed':
+      return `Failed to update settings: ${result.message}`
+    case 'resolution-failed':
+      return formatResolutionError(result.resolution)
+    case 'blocked-by-policy':
+      return `Plugin "${result.pluginName}" is blocked by your organization's policy and cannot be installed`
+    case 'dependency-blocked-by-policy':
+      return `Cannot install "${result.pluginName}": dependency "${result.blockedDependency}" is blocked by your organization's policy`
+  }
 }
 
 /**
@@ -524,35 +460,7 @@ export async function installPluginFromMarketplace({
       marketplaceInstallLocation,
     })
 
-    if (result.ok === false) {
-      switch (result.reason) {
-        case 'local-source-no-location':
-          return {
-            success: false,
-            error: `Cannot install local plugin "${result.pluginName}" without marketplace install location`,
-          }
-        case 'settings-write-failed':
-          return {
-            success: false,
-            error: `Failed to update settings: ${result.message}`,
-          }
-        case 'resolution-failed':
-          return {
-            success: false,
-            error: formatResolutionError(result.resolution),
-          }
-        case 'blocked-by-policy':
-          return {
-            success: false,
-            error: `Plugin "${result.pluginName}" is blocked by your organization's policy and cannot be installed`,
-          }
-        case 'dependency-blocked-by-policy':
-          return {
-            success: false,
-            error: `Cannot install "${result.pluginName}": dependency "${result.blockedDependency}" is blocked by your organization's policy`,
-          }
-      }
-    }
+    if (result.ok === false) return { success: false, error: formatInstallFailure(result) }
 
     // _PROTO_* routes to PII-tagged plugin_name/marketplace_name BQ columns.
     // plugin_id kept in additional_metadata (redacted to 'third-party' for

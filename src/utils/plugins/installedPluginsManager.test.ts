@@ -1,7 +1,9 @@
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
+import { getFsImplementation } from '../fsOperations.js'
+import { cleanupOrphanedPluginVersionsInBackground, markPluginVersionOrphaned } from './cacheUtils.js'
 import {
   addInstalledPlugin,
   addPluginInstallation,
@@ -144,6 +146,177 @@ describe('deletePluginCache', () => {
 
     const v1 = JSON.stringify({ version: 1, plugins: {} })
     const v2 = JSON.stringify({ version: 2, plugins: {}, registryMetadata: { keep: true } })
+
+    async function installationFixture(...segments: string[]) {
+      const dir = path.join(process.env.CLAUDE_CONFIG_DIR!, 'plugins')
+      const installPath = path.join(dir, 'cache', ...segments)
+      const manifest = path.join(installPath, 'plugin.json')
+      const marker = path.join(installPath, '.orphaned_at')
+      await fs.mkdir(installPath, { recursive: true })
+      await fs.writeFile(manifest, '{"name":"tool"}')
+      await fs.writeFile(marker, '1')
+      await fs.utimes(marker, 1, 1)
+      const entry = { installPath, version: '1', installedAt: '2026-01-01', extra: { keep: true } }
+      return {
+        installPath, manifest, marker, entry,
+        registry: path.join(dir, 'installed_plugins.json'),
+        legacy: path.join(dir, 'installed_plugins_v2.json'),
+      }
+    }
+
+    test('promotes a BOM legacy V2 and keeps its only installed version through startup cleanup', async () => {
+      const { legacy, registry, entry, manifest, marker } = await installationFixture('market', 'tool', '1')
+      const original = '\uFEFF' + JSON.stringify({ version: 2, plugins: { 'tool@market': [{ ...entry, scope: 'user' }] } })
+      await fs.writeFile(legacy, original)
+      expect(() => addPluginInstallation('new@market', 'user', entry.installPath, {})).toThrow('Pending plugin registry migration')
+      migrateToSinglePluginFile()
+      await cleanupOrphanedPluginVersionsInBackground()
+      expect(await fs.readFile(manifest, 'utf8')).toBe('{"name":"tool"}')
+      expect(await fs.readFile(registry, 'utf8')).toBe(original)
+      expect((await fs.stat(legacy).catch(e => e.code))).toBe('ENOENT')
+      expect((await fs.stat(marker).catch(e => e.code))).toBe('ENOENT')
+      expect(loadInstalledPluginsV2().plugins['tool@market']?.[0]).toMatchObject(entry)
+    })
+
+    test.each([
+      ['bad bytes', Buffer.from('{"version":2,"plugins":{},"future":"\xff"}', 'latin1')],
+      ['newer version', Buffer.from('{"version":3,"plugins":{}}')],
+      ['hidden newer version', Buffer.from('{"version":3,"ver\\u0073ion":2,"plugins":{}}')],
+      ['incomplete', Buffer.from('{"version":2')],
+    ] as const)('blocks writes and garbage collection when the only legacy registry has %s', async (_case, contents) => {
+      const { legacy, registry, manifest, marker, installPath } = await installationFixture('market', 'tool', '1')
+      await fs.writeFile(legacy, contents)
+      migrateToSinglePluginFile()
+      await cleanupOrphanedPluginVersionsInBackground()
+      expect(await fs.readFile(manifest, 'utf8')).toBe('{"name":"tool"}')
+      expect(await fs.readFile(marker, 'utf8')).toBe('1')
+      expect(() => loadInstalledPluginsFromDisk()).toThrow()
+      expect(() => loadInstalledPluginsFromDisk({ allowLegacyRead: true })).toThrow()
+      expect(() => addPluginInstallation('new@market', 'user', installPath, {})).toThrow()
+      expect(await fs.readFile(legacy)).toEqual(contents)
+      expect(await fs.stat(registry).catch(e => e.code)).toBe('ENOENT')
+    })
+
+    test.each([false, true])('preserves flat V1 contents and unknown metadata through conversion and cleanup (nested: %s)', async nested => {
+      const { registry, manifest, entry, installPath } = await installationFixture('tool')
+      const child = nested ? (await installationFixture('tool', 'skills', 'read')).manifest : manifest
+      const contents = JSON.stringify({ version: 1, plugins: { 'tool@market': entry }, future: { id: 'numeric-id' } })
+        .replace('"numeric-id"', '9007199254740993')
+      await fs.writeFile(registry, contents)
+      migrateToSinglePluginFile()
+      await cleanupOrphanedPluginVersionsInBackground()
+      expect(await fs.readFile(child, 'utf8')).toBe('{"name":"tool"}')
+      expect(await fs.readFile(manifest, 'utf8')).toBe('{"name":"tool"}')
+      const saved = await fs.readFile(registry, 'utf8')
+      expect(saved).toContain('9007199254740993')
+      expect(JSON.parse(saved)).toMatchObject({ version: 2, plugins: { 'tool@market': [{ ...entry, scope: 'user' }] } })
+      expect(loadInstalledPluginsFromDisk().plugins['tool@market']?.[0]?.installPath).toBe(installPath)
+    })
+
+    test('resolves a missing legacy installation only to an existing versioned cache', async () => {
+      const { registry, entry, installPath } = await installationFixture('market', 'tool', '1')
+      const missing = path.join(tempDir, 'missing')
+      const old = { ...entry, installPath: missing }
+      await fs.writeFile(registry, '\uFEFF' + JSON.stringify({ version: 1, plugins: { 'tool@market': old, 'missing@market': old } }))
+      migrateToSinglePluginFile()
+      const { plugins } = loadInstalledPluginsFromDisk()
+      expect(plugins['tool@market']?.[0]?.installPath).toBe(installPath)
+      expect(plugins['missing@market']?.[0]?.installPath).toBe(missing)
+    })
+
+    test.each([{ scope: 'project' }, { projectPath: 'other' }])('preserves conflicting scope data in V1 %j', async conflict => {
+      const { registry, entry, manifest } = await installationFixture('tool')
+      const original = JSON.stringify({ version: 1, plugins: { 'tool@market': { ...entry, ...conflict } } })
+      await fs.writeFile(registry, original)
+      migrateToSinglePluginFile()
+      await cleanupOrphanedPluginVersionsInBackground()
+      expect(() => loadInstalledPluginsFromDisk()).toThrow()
+      expect(await fs.readFile(registry, 'utf8')).toBe(original)
+      expect(await fs.readFile(manifest, 'utf8')).toBe('{"name":"tool"}')
+    })
+
+    test('leaves diverging nonempty V1 and legacy V2 registries intact for reconciliation', async () => {
+      const { registry, legacy, entry, manifest } = await installationFixture('tool')
+      const original = JSON.stringify({ version: 1, plugins: { 'tool@market': entry } })
+      await fs.writeFile(registry, original)
+      await fs.writeFile(legacy, v2)
+      migrateToSinglePluginFile()
+      await cleanupOrphanedPluginVersionsInBackground()
+      expect(await fs.readFile(registry, 'utf8')).toBe(original)
+      expect(await fs.readFile(legacy, 'utf8')).toBe(v2)
+      expect(await fs.readFile(manifest, 'utf8')).toBe('{"name":"tool"}')
+      expect(() => loadInstalledPluginsFromDisk({ allowLegacyRead: true })).toThrow('Both plugin registries contain state')
+      expect(() => addPluginInstallation('new@market', 'user', entry.installPath, {})).toThrow()
+    })
+
+    test('does not collect a version still referenced by a second V2 registry', async () => {
+      const { registry, legacy, entry, manifest } = await installationFixture('market', 'tool', '1')
+      await fs.writeFile(registry, v2)
+      await fs.writeFile(legacy, JSON.stringify({ version: 2, plugins: { 'tool@market': [{ ...entry, scope: 'user' }] } }))
+      migrateToSinglePluginFile()
+      await cleanupOrphanedPluginVersionsInBackground()
+      expect(await fs.readFile(manifest, 'utf8')).toBe('{"name":"tool"}')
+      expect(loadInstalledPluginsFromDisk().plugins).toEqual({})
+    })
+
+    test('keeps external installation metadata out of orphan marker maintenance', async () => {
+      const { registry, entry } = await installationFixture('market', 'tool', '1')
+      const external = path.join(tempDir, 'external')
+      const marker = path.join(external, '.orphaned_at')
+      await fs.mkdir(external)
+      await fs.writeFile(marker, 'external metadata')
+      await fs.writeFile(registry, JSON.stringify({ version: 1, plugins: { 'tool@market': { ...entry, installPath: external } } }))
+      migrateToSinglePluginFile()
+      await cleanupOrphanedPluginVersionsInBackground()
+      await markPluginVersionOrphaned(external)
+      expect(await fs.readFile(marker, 'utf8')).toBe('external metadata')
+      expect(loadInstalledPluginsFromDisk().plugins['tool@market']?.[0]?.installPath).toBe(external)
+    })
+
+    test('refreshes the grace period for a recently uninstalled version with a stale marker', async () => {
+      const { registry, manifest, installPath } = await installationFixture('market', 'tool', '1')
+      await fs.writeFile(registry, v2)
+      await markPluginVersionOrphaned(installPath)
+      await cleanupOrphanedPluginVersionsInBackground()
+      expect(await fs.readFile(manifest, 'utf8')).toBe('{"name":"tool"}')
+    })
+
+    test('keeps V1 and its only install if publication fails, then retries on a new startup', async () => {
+      const { registry, entry, manifest } = await installationFixture('tool')
+      const before = JSON.stringify({ version: 1, plugins: { 'tool@market': entry } })
+      await fs.writeFile(registry, before)
+      const publish = spyOn(getFsImplementation(), 'renameSync').mockImplementationOnce(() => {
+        throw Object.assign(new Error('temporary file is busy'), { code: 'EBUSY' })
+      })
+      try {
+        migrateToSinglePluginFile()
+        expect(await fs.readFile(registry, 'utf8')).toBe(before)
+        expect(await fs.readFile(manifest, 'utf8')).toBe('{"name":"tool"}')
+        expect((await fs.readdir(path.dirname(registry))).sort()).toEqual(['cache', 'installed_plugins.json'])
+      } finally {
+        publish.mockRestore()
+      }
+      resetMigrationState()
+      migrateToSinglePluginFile()
+      expect(JSON.parse(await fs.readFile(registry, 'utf8')).version).toBe(2)
+      expect(loadInstalledPluginsFromDisk().plugins['tool@market']?.[0]).toMatchObject(entry)
+    })
+
+    test('prunes an expired version without removing files or installed descendants in its parent', async () => {
+      const { registry, manifest, installPath } = await installationFixture('market', 'tool', '1')
+      const sibling = path.join(path.dirname(installPath), 'notes.txt')
+      await fs.writeFile(sibling, 'keep me')
+      await fs.writeFile(registry, v2)
+      await cleanupOrphanedPluginVersionsInBackground()
+      expect(await fs.stat(manifest).catch(e => e.code)).toBe('ENOENT')
+      expect(await fs.readFile(sibling, 'utf8')).toBe('keep me')
+      const parent = await installationFixture('market', 'tool', '2')
+      const nested = await installationFixture('market', 'tool', '2', 'linked')
+      await fs.writeFile(registry, JSON.stringify({ version: 2, plugins: { 'tool@market': [{ ...nested.entry, scope: 'user' }] } }))
+      await cleanupOrphanedPluginVersionsInBackground()
+      expect(await fs.readFile(parent.manifest, 'utf8')).toBe('{"name":"tool"}')
+      expect(await fs.readFile(nested.manifest, 'utf8')).toBe('{"name":"tool"}')
+    })
 
     test.each([
       ['current', v2],

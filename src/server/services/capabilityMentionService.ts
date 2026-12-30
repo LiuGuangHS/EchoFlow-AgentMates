@@ -2,6 +2,7 @@ import { isLeanCompatibleSkill } from '../../utils/agentProfile.js'
 import type { Command, CommandBase, PromptCommand } from '../../types/command.js'
 import type { LoadedPlugin } from '../../types/plugin.js'
 import type { CapabilityMentionCandidate, CapabilityMentionResponse } from '../../types/composerMention.js'
+import type { MobileExtensionScope } from './mobileExtensions.js'
 
 type Brand = { pluginId: string, id: string, displayName?: string, description?: string }
 export type CapabilityMentionSnapshot = {
@@ -86,7 +87,10 @@ export async function resolveMentionRuntimeEnv(providerId?: string): Promise<Rec
 }
 
 /** Cache-only local discovery: never installs packages, connects MCP, or logs in. */
-export async function listCapabilityMentions(cwd: string, options: { providerId?: string; agentProfile?: 'lean' } = {}): Promise<CapabilityMentionResponse> {
+export async function listCapabilityMentions(
+  cwd: string,
+  options: { providerId?: string; agentProfile?: 'lean'; mobile?: MobileExtensionScope } = {},
+): Promise<CapabilityMentionResponse> {
   const [local, plugins, { loadInstalledPluginsForProject }, { loadPluginMcpServers }, { ALL_CONNECTORS }, { resetSettingsCache }, { clearInstalledPluginsCache }, { getInitializedBundledSkills }, { IMAGEGEN_SKILL_NAME, isImagegenAvailable }, runtimeEnv] = await Promise.all([
     import('../../skills/loadSkillsDir.js'), import('../../utils/plugins/loadPluginCommands.js'),
     import('../../utils/plugins/pluginLoader.js'), import('../../utils/plugins/mcpPluginIntegration.js'), import('../../services/connectors/catalog.js'),
@@ -98,9 +102,13 @@ export async function listCapabilityMentions(cwd: string, options: { providerId?
   resetSettingsCache()
   clearInstalledPluginsCache()
   local.clearSkillCaches()
-  const [localCommands, state] = await Promise.all([
-    local.getSkillDirCommands(cwd), loadInstalledPluginsForProject(cwd),
+  const mobile = options.mobile
+  const [localCommands, installed] = await Promise.all([
+    local.getSkillDirCommands(cwd),
+    mobile ? import('./mobileExtensions.js').then(({ readMobilePlugins }) => readMobilePlugins(mobile))
+      : loadInstalledPluginsForProject(cwd),
   ])
+  const state = installed ?? { enabled: [], errors: [] }
   const [pluginCommands, pluginSkills] = await Promise.all([
     plugins.loadPluginCommandsFromEnabledPlugins(state.enabled), plugins.loadPluginSkillsFromEnabledPlugins(state.enabled),
   ])

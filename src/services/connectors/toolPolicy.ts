@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { getClaudeConfigHomeDir } from '../../utils/envUtils.js'
+import { decodeJsonText, parseStoredJson } from '../../utils/jsonRead.js'
 import { CONNECTOR_MARKETPLACE, LEGACY_CONNECTOR_MARKETPLACE } from './pluginIdentity.js'
 
 export function managedConnectorId(server: string, pluginSource?: string) {
@@ -10,16 +11,24 @@ export function managedConnectorId(server: string, pluginSource?: string) {
   return id
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
 // Session processes can retain tool closures across a failed reload. Consult
 // the atomic connector record at discovery and execution, outside MCP caches.
 export function readConnectorRecord(server: string, pluginSource?: string) {
   const id = managedConnectorId(server, pluginSource)
   if (!id) return
   try {
-    const raw = JSON.parse(readFileSync(join(getClaudeConfigHomeDir(), 'connectors', 'state.json'), 'utf8'))
-    if (![undefined, 0, 1].includes(raw.schemaVersion) || !raw.connectors || Array.isArray(raw.connectors)) throw new Error()
+    const bytes = readFileSync(join(getClaudeConfigHomeDir(), 'connectors', 'state.json'))
+    const raw = parseStoredJson(decodeJsonText(bytes))
+    if (!isRecord(raw) || !isRecord(raw.connectors)) throw new Error()
+    if (raw.schemaVersion !== undefined && raw.schemaVersion !== 0 && raw.schemaVersion !== 1) throw new Error()
+    if (!Object.hasOwn(raw.connectors, id)) return
     const record = raw.connectors[id]
-    if (!record || (record.pluginId && record.pluginId !== pluginSource)) return
+    if (!isRecord(record)) throw new Error()
+    if (record.pluginId && record.pluginId !== pluginSource) return
     return record as Partial<import('./types.js').ConnectorDto>
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return

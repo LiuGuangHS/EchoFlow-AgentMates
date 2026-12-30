@@ -7,6 +7,7 @@
  */
 
 import { createHash } from 'node:crypto'
+import type { Stats } from 'node:fs'
 import * as fs from 'fs/promises'
 import * as path from 'path'
 import { clearSkillCaches } from '../../../skills/loadSkillsDir.js'
@@ -18,23 +19,22 @@ import {
   inspectLocalInstallation,
   publishWithReceipt,
   removeConfirmedInstallation,
+  sameDirectory,
   verifyMarketInstallation,
   withInstallationLock,
   type UninstallConfirmation,
 } from './installationIdentity.js'
 import { skillhubProvider } from './skillhubProvider.js'
 import {
-  annotateInstallState,
   getMarketSkillDetail,
   getMarketSkillsDir,
   MARKET_META_FILENAME,
   marketReviewId,
-  resolveMarketSkill,
   withMarketOwner,
   type MarketMeta,
 } from './marketService.js'
 import { marketCache } from './cache.js'
-import { withMarketInstallSignal } from './providerFetch.js'
+import { getProviderBase, providerFetchJson, withMarketInstallSignal } from './providerFetch.js'
 import {
   MARKET_ERROR_CODES,
   MARKET_LIMITS,
@@ -60,13 +60,15 @@ const inFlight = new Set<string>()
 // HTTP and remote sync always pass the signal argument and need a fresh confirmation.
 const legacyConfirmations = new Map<string, { owner?: string; uninstallToken: string; unpinned: boolean }>()
 
-async function mutateInstallation<T>(dirName: string, action: () => Promise<T>): Promise<T> {
+async function mutateInstallation<T>(
+  dirName: string, action: () => Promise<T>, operation: 'market' | 'sync', signal?: AbortSignal,
+): Promise<T> {
   if (inFlight.has(dirName)) {
     throw new ApiError(409, `Installation already in progress for ${dirName}`, MARKET_ERROR_CODES.installInProgress)
   }
   inFlight.add(dirName)
   try {
-    return await withInstallationLock(dirName, action)
+    return await withInstallationLock(dirName, action, operation, signal)
   } finally {
     inFlight.delete(dirName)
   }
@@ -86,16 +88,57 @@ function sha256Hex(content: string): string {
   return createHash('sha256').update(content, 'utf-8').digest('hex')
 }
 
-async function moveIntoPlace(tmpDir: string, target: string, signal?: AbortSignal): Promise<void> {
+type SyncBinding = { expectedVersion: string | undefined; isCurrent?: () => boolean }
+
+function checkSelection(signal?: AbortSignal, binding?: SyncBinding) {
   signal?.throwIfAborted()
-  assertHeld()
+  if (binding?.isCurrent?.() === false) throw ApiError.conflict('The selected host changed')
+}
+
+async function discardStaging(folder: string, original: Stats) {
   try {
-    await fs.rename(tmpDir, target)
+    if (sameDirectory(await fs.lstat(folder), original)) {
+      await fs.rm(folder, { recursive: true, force: true })
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      console.warn('[Market] Installation staging cleanup incomplete')
+    }
+  }
+}
+
+async function moveIntoPlace(
+  tmpDir: string, target: string, confirm: (from: string) => Promise<string>,
+  signal?: AbortSignal, binding?: SyncBinding,
+): Promise<string> {
+  const publish = async (from: string) => {
+    const uninstallToken = await confirm(from)
+    const { assertNoPendingSkillReplacement } = await import('../remoteHostSkillSync.js')
+    const skillsDir = path.dirname(target)
+    const dirName = path.basename(target)
+    await assertNoPendingSkillReplacement(skillsDir, dirName)
+    // Receipt creation and EXDEV copies both give a manual install time to claim the name.
+    if (!(await fs.lstat(skillsDir)).isDirectory()) throw ApiError.conflict('Invalid skills directory')
+    try {
+      await fs.lstat(target)
+      throw new ApiError(409, `Skill directory already exists: ${dirName}`, MARKET_ERROR_CODES.alreadyInstalled)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    }
+    checkSelection(signal, binding)
+    if (skillsDir !== getMarketSkillsDir()) throw ApiError.conflict('The selected skills directory changed')
+    assertHeld()
+    await fs.rename(from, target)
+    return uninstallToken
+  }
+  try {
+    return await publish(tmpDir)
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code
     if (code === 'EXDEV') {
       signal?.throwIfAborted()
       const staging = await fs.mkdtemp(path.join(path.dirname(target), '.market-install-'))
+      const original = await fs.lstat(staging)
       try {
         const copy = path.join(staging, 'new')
         await fs.cp(tmpDir, copy, {
@@ -105,15 +148,10 @@ async function moveIntoPlace(tmpDir: string, target: string, signal?: AbortSigna
             return true
           },
         })
-        signal?.throwIfAborted()
-        assertHeld()
-        await fs.rename(copy, target)
+        return await publish(copy)
       } finally {
-        await fs.rm(staging, { recursive: true, force: true }).catch(() => {
-          console.warn('[Market] Installation staging cleanup incomplete')
-        })
+        await discardStaging(staging, original)
       }
-      return
     }
     throw error
   }
@@ -139,7 +177,7 @@ export async function installMarketSkill(
   slug: string,
   owner?: string,
   signal?: AbortSignal,
-  review?: InstallReview,
+  selection?: InstallReview | SyncBinding,
 ): Promise<InstallResult> {
   signal?.throwIfAborted()
   const dirName = sanitizeDirName(slug)
@@ -148,9 +186,11 @@ export async function installMarketSkill(
   }
   const unpinned = arguments.length === 2
   const legacy = unpinned || (arguments.length === 3 && typeof owner === 'string')
+  const binding = selection && 'expectedVersion' in selection ? { ...selection } : undefined
+  const review = selection && 'acknowledged' in selection ? { ...selection } : undefined
   return mutateInstallation(dirName, async () => {
     const result = await withMarketInstallSignal(signal, () =>
-      performInstall(source, slug, dirName, owner, signal, review))
+      performInstall(source, slug, dirName, owner, signal, review, binding))
     const uninstallToken = result.skill.installedInfo?.uninstallToken
     if (legacy && uninstallToken && !legacyConfirmations.has(result.installedPath)) {
       legacyConfirmations.set(result.installedPath, {
@@ -160,7 +200,25 @@ export async function installMarketSkill(
       legacyConfirmations.delete(result.installedPath)
     }
     return result
-  })
+  }, binding ? 'sync' : 'market', signal)
+}
+
+function releaseChanged() {
+  return new ApiError(409, 'Skill release no longer matches the selected version', MARKET_ERROR_CODES.notInstallable)
+}
+
+// SkillHub's normal detail loader downloads SKILL.md for the overview. Check
+// the metadata alone first so a mismatched release never starts that download.
+async function checkSkillHubRelease(slug: string, expectedVersion: string) {
+  const url = new URL('/api/v1/skills/' + encodeURIComponent(slug), getProviderBase('skillhub'))
+  const data = await providerFetchJson<{
+    skill?: { slug?: string; version?: string }
+    latestVersion?: { version?: string }
+  }>('skillhub', url.toString())
+  const versions = [data.latestVersion?.version, data.skill?.version].filter(version => version !== undefined)
+  if (data.skill?.slug !== slug || !versions.length || versions.some(version => version !== expectedVersion)) {
+    throw releaseChanged()
+  }
 }
 
 async function performInstall(
@@ -170,12 +228,19 @@ async function performInstall(
   owner: string | undefined,
   signal?: AbortSignal,
   review?: InstallReview,
+  binding?: SyncBinding,
 ): Promise<InstallResult> {
-  signal?.throwIfAborted()
+  checkSelection(signal, binding)
   const pinned = source === 'clawhub' ? owner || clawhubOwnerFor(slug) : undefined
+  const expectedVersion = binding?.expectedVersion
+  if (expectedVersion !== undefined && !expectedVersion.trim()) throw releaseChanged()
   // Resolve detail (includes file list + limits + install state).
   let detail: NormalizedSkillDetail
   try {
+    if (source === 'skillhub' && expectedVersion !== undefined) {
+      await checkSkillHubRelease(slug, expectedVersion)
+      checkSelection(signal, binding)
+    }
     detail = (await getMarketSkillDetail(source, slug, {
       owner: pinned, fresh: true,
       reviewedOwner: review?.acknowledged && review.reviewId ? owner : undefined,
@@ -184,7 +249,7 @@ async function performInstall(
     signal?.throwIfAborted()
     throw toUpstreamApiError(error)
   }
-  signal?.throwIfAborted()
+  checkSelection(signal, binding)
   if (detail.id !== skillId(source, slug) || detail.source !== source || detail.slug !== slug ||
       (pinned && pinned !== detail.author.handle)) {
     throw new ApiError(502, 'Market returned a different skill', MARKET_ERROR_CODES.upstreamBadResponse)
@@ -193,6 +258,8 @@ async function performInstall(
   if (source === 'clawhub' && (!publisher || !MARKET_OWNER_PATTERN.test(publisher))) {
     throw new ApiError(502, 'Market returned no valid publisher', MARKET_ERROR_CODES.upstreamBadResponse)
   }
+  // Only genuinely unversioned legacy sources may select the current release.
+  if (expectedVersion !== undefined && expectedVersion !== detail.version) throw releaseChanged()
   detail = await verifyMarketInstallation(detail)
   signal?.throwIfAborted()
   if (detail.installState === 'installed') {
@@ -206,18 +273,17 @@ async function performInstall(
     )
   }
 
-  // REST callers always supply a review object. Legacy clean installs need no
-  // checkbox; the internal sync caller retains its existing signal argument.
+  // A sync selection supplies no review acknowledgement.
   const needsCheck = detail.securityStatus === 'flagged' || (review && detail.securityStatus === 'unknown')
   if (review?.reviewId && review.reviewId !== detail.reviewId) throw reviewRequired()
   if (needsCheck && (!review?.reviewId || review.acknowledged !== true)) throw reviewRequired()
 
   return withMarketOwner(source, slug, publisher, () =>
-    downloadInstallation(detail, dirName, publisher, signal))
+    downloadInstallation(detail, dirName, publisher, signal, binding))
 }
 
 async function downloadInstallation(
-  detail: NormalizedSkillDetail, dirName: string, publisher: string | undefined, signal?: AbortSignal,
+  detail: NormalizedSkillDetail, dirName: string, publisher: string | undefined, signal?: AbortSignal, binding?: SyncBinding,
 ): Promise<InstallResult> {
   const { source, slug } = detail
   // Re-fetch the file list at install time (detail may be cached).
@@ -228,7 +294,7 @@ async function downloadInstallation(
     signal?.throwIfAborted()
     throw toUpstreamApiError(error)
   }
-  signal?.throwIfAborted()
+  checkSelection(signal, binding)
   if (!files.length || !files.some((f) => f.path === 'SKILL.md')) {
     throw new ApiError(422, `Skill has no installable files: ${slug}`, MARKET_ERROR_CODES.notInstallable)
   }
@@ -245,6 +311,8 @@ async function downloadInstallation(
   const target = path.join(skillsDir, dirName)
 
   const tmpDir = await createPrivateStorageTempDirectory('market-install-')
+  const original = await fs.lstat(tmpDir)
+  let installedInfo: NonNullable<NormalizedSkill['installedInfo']>
   try {
     let actualTotalSize = 0
     for (const file of files) {
@@ -287,18 +355,21 @@ async function downloadInstallation(
       await fs.writeFile(filePath, fetched.content, { encoding: 'utf-8', flag: 'wx', signal })
     }
 
-    // ClawHub's versioned manifest binds each checked download. SkillHub
-    // lists current files only. Recheck unbound releases without the cache.
-    if (source === 'skillhub' || files.some(file => !file.sha256)) {
-      signal?.throwIfAborted()
-      const current = await providers[source].detail(slug).catch(error => {
+    // A checksum binds the downloaded bytes. A remote selection also depends
+    // on the current release, publisher and review verdict at the destination.
+    if (binding || source === 'skillhub' || files.some(file => !file.sha256)) {
+      checkSelection(signal, binding)
+      const current = await providers[source].detail(slug, { requireOwner: !!binding && !!publisher }).catch(error => {
         signal?.throwIfAborted()
         throw toUpstreamApiError(error)
       })
-      signal?.throwIfAborted()
+      checkSelection(signal, binding)
       if (current.id !== detail.id || current.version !== detail.version ||
           (publisher && current.author.handle && current.author.handle !== publisher)) {
         throw new ApiError(409, 'Skill changed during the download', MARKET_ERROR_CODES.notInstallable)
+      }
+      if (binding && (current.securityStatus === 'flagged' || marketReviewId(current) !== detail.reviewId)) {
+        throw reviewRequired()
       }
     }
 
@@ -322,29 +393,24 @@ async function downloadInstallation(
       throw new ApiError(500, `Cannot create skills directory: ${String(error)}`, MARKET_ERROR_CODES.diskError)
     }
 
-    // Last-moment conflict check (races with manual installs).
     try {
-      await fs.lstat(target)
-      throw new ApiError(409, `Skill directory already exists: ${dirName}`, MARKET_ERROR_CODES.alreadyInstalled)
-    } catch (error) {
-      if (error instanceof ApiError) throw error
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-    }
-
-    try {
-      await publishWithReceipt(tmpDir, meta, marker, publisher, () => moveIntoPlace(tmpDir, target, signal))
+      const uninstallToken = await publishWithReceipt(tmpDir, meta, marker, signal, confirm =>
+        moveIntoPlace(tmpDir, target, confirm, signal, binding))
+      installedInfo = { dirName, version: meta.version, installedAt: meta.installedAt, owner: meta.owner, uninstallToken }
     } catch (error) {
       signal?.throwIfAborted()
+      if (error instanceof ApiError) throw error
       throw new ApiError(500, `Failed to write skill to disk: ${String(error)}`, MARKET_ERROR_CODES.diskError)
     }
   } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {})
+    await discardStaging(tmpDir, original)
   }
 
   clearSkillCaches()
-
-  const annotated = await verifyMarketInstallation(await annotateInstallState(detail), true)
-  return { installedPath: target, skill: annotated }
+  return {
+    installedPath: target,
+    skill: { ...detail, installState: 'installed', notInstallableReason: undefined, installedInfo },
+  }
 }
 
 function toUpstreamApiError(error: unknown): ApiError {
@@ -362,7 +428,9 @@ export async function uninstallMarketSkill(
   slug: string,
   expected?: UninstallConfirmation | string,
   refresh = true,
+  signal?: AbortSignal,
 ): Promise<UninstallResult> {
+  signal?.throwIfAborted()
   const dirName = sanitizeDirName(slug)
   if (!dirName) throw ApiError.badRequest(`Invalid skill slug: ${slug}`)
   const target = path.join(getMarketSkillsDir(), dirName)
@@ -373,39 +441,45 @@ export async function uninstallMarketSkill(
   } else if (typeof expected === 'string') {
     if (expected === original?.owner) confirmation = original
   } else {
-    confirmation = expected
+    confirmation = { ...expected }
   }
   const { removedPath, owner } = await mutateInstallation(dirName, async () => {
-    const removed = await removeConfirmedInstallation(dirName, skillId(source, slug), confirmation ?? {})
+    const removed = await removeConfirmedInstallation(dirName, skillId(source, slug), confirmation ?? {}, signal)
     legacyConfirmations.delete(target)
     return removed
-  })
-  if (!refresh || confirmation?.local) return { removedPath, skill: null }
+  }, 'market', signal)
+  if (!refresh || confirmation?.local || signal?.aborted) return { removedPath, skill: null }
 
-  // Refresh only the copy the user removed. Removal succeeds while offline too.
-  const current = await resolveMarketSkill(source, slug, owner).catch(() => null)
-  const skill = current && current.id === skillId(source, slug) && current.source === source &&
-    current.slug === slug && (!owner || current.author.handle === owner)
-    ? await verifyMarketInstallation(current)
-    : null
-  return { skill, removedPath }
+  // A slow refresh must not overwrite the cached detail of a newer installation.
+  const refreshed = await withMarketInstallSignal(signal, () =>
+    getMarketSkillDetail(source, slug, { owner, cacheResult: false })).catch(() => null)
+  const skill = refreshed?.skill
+  if (!skill || signal?.aborted || skill.id !== skillId(source, slug) || skill.source !== source ||
+      skill.slug !== slug || (owner && skill.author.handle !== owner) ||
+      skill.installState === 'installed' || skill.notInstallableReason === 'name-conflict') {
+    return { removedPath, skill: null }
+  }
+  return { removedPath, skill }
 }
 
-export async function uninstallLocalMarketSkill(dirName: string, instanceId: string): Promise<string> {
+export async function uninstallLocalMarketSkill(dirName: string, instanceId: string, signal?: AbortSignal): Promise<string> {
+  signal?.throwIfAborted()
   if (sanitizeDirName(dirName) !== dirName || !/^[a-f0-9]{64}$/.test(instanceId)) {
     throw ApiError.badRequest('Invalid local installation confirmation')
   }
   return mutateInstallation(dirName, async () => {
-    const current = await inspectLocalInstallation(dirName)
+    signal?.throwIfAborted()
+    const current = await inspectLocalInstallation(dirName, signal)
+    signal?.throwIfAborted()
     if (!current || current.localUninstall.instanceId !== instanceId) {
       throw ApiError.conflict('Local skill installation changed. Reopen its details before uninstalling.')
     }
     const result = await removeConfirmedInstallation(dirName, current.marketMeta.id, {
       local: true, uninstallToken: current.marketUninstallToken,
-    })
+    }, signal)
     legacyConfirmations.delete(result.removedPath)
     return result.removedPath
-  })
+  }, 'market', signal)
 }
 
 export function resetInstallLocksForTests(): void {
