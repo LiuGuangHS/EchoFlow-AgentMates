@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test'
 import { attachmentImageUri } from '../ui/chat/attachmentPreview'
-import { appendPendingUserMessage, chatReducer, createChatState, normalizeHistory } from './chat'
+import { appendPendingUserMessage, chatReducer, createChatState, normalizeHistory, parseServerEvent } from './chat'
 import { displayedSessionReferences } from './commandHistory'
 import { equivalentChatItem } from './sessionTransport'
 import type { ChatItem, HistoryEntry } from './types'
@@ -28,6 +28,114 @@ const upload = {
   type: 'image' as const, mimeType: 'image/png',
   path: 'C:\\fixture\\uploads\\session\\00000000-0000-0000-0000-000000000000-chart.png',
 }
+
+const agentReplay = {
+  type: 'user_message_replay' as const, messageUuid: 'turn', content: '/agent debugger 检查 <src>',
+  sessionReferences: references,
+  promptCommand: {
+    xml: metadata('agent', 'debugger 检查 &lt;src&gt;' + envelope),
+    selectedCommand: { kind: 'agent' as const, name: 'debugger', contextLength: context.length },
+    commandMaterials: { context, attachments: [directory, upload] },
+  },
+}
+
+test('a late selected command fills only its identified user row and never confirms a newer identical draft', () => {
+  const plain = { ...agentReplay, promptCommand: undefined }
+  const first = chatReducer(createChatState('session'), plain)
+  const finished = chatReducer(first, { type: 'status', state: 'idle' })
+  const pending = appendPendingUserMessage(finished, plain.content, [file], references)
+  const enriched = chatReducer(pending, agentReplay)
+  expect(enriched.items).toHaveLength(2)
+  expect(enriched.items[0]).toMatchObject({
+    id: first.items[0].id, sourceMessageId: 'turn', text: plain.content,
+    attachments: [{ ...directory, name: 'old.png' }, { ...upload, name: 'chart.png' }],
+  })
+  expect(enriched.items[0].sessionReferences).toBeUndefined()
+  expect(displayedSessionReferences(enriched.items[0])).toEqual(references)
+  expect(enriched.items[0].editableText).toBeUndefined()
+  expect(JSON.stringify(enriched.items)).not.toContain('保密选区')
+  expect(enriched.items[1]).toEqual(pending.items[1])
+  expect(enriched.turnActive).toBe(false)
+  expect(chatReducer(enriched, plain).items).toEqual(enriched.items)
+})
+
+test('repeated selected command acknowledgements retain the local image bytes and identity', () => {
+  const image = { type: 'image' as const, name: 'local.png', mimeType: 'image/png', data: 'aGk=' }
+  const pending = appendPendingUserMessage(createChatState('session'), agentReplay.content, [image], references)
+  const confirmed = chatReducer(pending, agentReplay)
+  const repeated = chatReducer(confirmed, agentReplay)
+  expect(repeated.items).toHaveLength(1)
+  expect(repeated.items[0]).toMatchObject({
+    id: pending.items[0].id, delivery: 'confirmed', sourceMessageId: 'turn', attachments: [image],
+  })
+  expect(repeated.items[0].editableText).toBeUndefined()
+  expect(attachmentImageUri(repeated.items[0].attachments![0])).toBe('data:image/png;base64,aGk=')
+})
+
+test('an exact selected context confirms the existing draft without rendering the hidden prefix', () => {
+  const pending = appendPendingUserMessage(createChatState('session'), context + agentReplay.content, undefined, references)
+  const confirmed = chatReducer(pending, agentReplay)
+  expect(confirmed.items).toHaveLength(1)
+  expect(confirmed.items[0]).toMatchObject({
+    id: pending.items[0].id, text: agentReplay.content, delivery: 'confirmed', attachments: [directory, upload],
+  })
+  expect(confirmed.items[0].editableText).toBeUndefined()
+  expect(JSON.stringify(confirmed.items)).not.toContain('保密选区')
+})
+
+test('a late receipt protects a material-bearing XML row and cannot overwrite known attachments', () => {
+  const { xml, selectedCommand } = agentReplay.promptCommand
+  const legacy = createChatState('session', [entry(xml)])
+  const enriched = chatReducer(legacy, agentReplay)
+  expect(enriched.items).toMatchObject([{ id: 'turn:0', attachments: [directory, upload] }])
+  expect(enriched.items[0].editableText).toBeUndefined()
+  expect(enriched.turnActive).toBe(false)
+  const saved = createChatState('session', [{
+    ...entry(xml), selectedCommand, commandMaterials: { context, attachments: [file] },
+  }])
+  expect(chatReducer(saved, agentReplay).items).toEqual(saved.items)
+})
+
+test('only matching single-command replay metadata can supply attachment labels', () => {
+  const { xml, selectedCommand, commandMaterials } = agentReplay.promptCommand
+  const receive = (fields: unknown) => chatReducer(createChatState('session'), parseServerEvent(JSON.stringify(fields))!)
+  for (const change of [
+    { xml: null }, { xml: xml + xml }, { xml: xml.replace('>agent<', '>other<') },
+    { xml: xml.replace('检查', '执行') }, { xml: xml.replace('prior', 'other') },
+    { selectedCommand: undefined }, { selectedCommand: { kind: 'workflow', name: 'agent', contextLength: context.length } },
+    { selectedCommand: { ...selectedCommand, contextLength: [...context].length } },
+    { commandMaterials: { ...commandMaterials, instructions: 'hidden' } },
+    ...[
+      { ...file, data: 'YQ==' }, { ...upload, uri: 'file:///private' }, { ...upload, path: '/work/raw.png' },
+      { ...upload, path: '/root/uploads/session/file.txt' }, { ...directory, isDirectory: 1 }, null,
+    ].map(invalid => ({ commandMaterials: { context, attachments: [file, invalid] } })),
+  ]) {
+    const { items } = receive({ ...agentReplay, promptCommand: { ...agentReplay.promptCommand, ...change } })
+    expect(items).toHaveLength(1)
+    expect(items[0].text).toBe(agentReplay.content)
+    expect(items[0].attachments).toBeUndefined()
+    expect(items[0].editableText).toBeUndefined()
+    expect(JSON.stringify(items)).not.toContain('保密选区')
+  }
+  for (const fields of [
+    { guideId: 'guide' }, { collaboration: { sourceSessionId: 'prior' } }, { scheduledTask: {} },
+    { isMeta: true }, { isSidechain: true }, { parentToolUseId: 'parent' }, { origin: { kind: 'channel' } },
+  ]) {
+    expect(receive({ ...agentReplay, ...fields }).items[0].attachments).toBeUndefined()
+    const [saved] = normalizeHistory([{ ...entry(xml), selectedCommand, commandMaterials, ...fields }])
+    expect(saved.attachments).toBeUndefined()
+    expect(saved.editableText).toBeUndefined()
+  }
+  const literal = '@"/work/example.png" [Image source: /work/quoted.png]'
+  const { items } = receive({
+    ...agentReplay, content: '/agent debugger ' + literal,
+    promptCommand: { xml: metadata('agent', 'debugger ' + literal + envelope), selectedCommand, commandMaterials: { context } },
+  })
+  expect(items[0].attachments).toBeUndefined()
+  expect(items[0].editableText).toBeUndefined()
+  expect(items[0].sessionReferences).toBeUndefined()
+  expect(displayedSessionReferences(items[0])).toEqual(references)
+})
 
 test.each([
   ['agent', 'debugger', 'debugger 检查 &lt;src&gt;'],

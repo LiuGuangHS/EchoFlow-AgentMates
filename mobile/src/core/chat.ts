@@ -17,7 +17,12 @@ import {
   restoreImageReplay,
   validateMessageSize,
 } from './chatComposer'
-import { commandHistoryFields, displayedSessionReferences } from './commandHistory'
+import {
+  commandHistoryFields,
+  commandReplayAttachments,
+  displayedSessionReferences,
+  replayCommandFields,
+} from './commandHistory'
 import { reduceSubagents } from './subagentLive'
 import { isTeammateEnvelope, teammateMessages } from './teammateEnvelope'
 import { antigravityView, applyRuntimeFrame, runtimeApproval, runtimeFrame, type RuntimeView } from './chatRuntime'
@@ -829,8 +834,11 @@ export function matchesInputReplay(item: ChatItem, uuid?: string) {
   return item.expectedReplayUuid === undefined || item.expectedReplayUuid === uuid
 }
 
-export function replaysStoredCommand(item: ChatItem, replay: Extract<ServerEvent, { type: 'user_message_replay' }>) {
-  return !!item.commandHistory && !replay.guideId && requestId(replay.messageUuid) &&
+export function replaysStoredCommand(
+  item: ChatItem, replay: Extract<ServerEvent, { type: 'user_message_replay' }>, allowConfirmedReplay = false
+) {
+  return (!!item.commandHistory || (allowConfirmedReplay && item.delivery === 'confirmed' && !item.awaitingReplay)) &&
+    item.type === 'user' && !item.guideId && !replay.guideId && requestId(replay.messageUuid) &&
     item.sourceMessageId === replay.messageUuid && item.text === replay.content &&
     sameReferences(displayedSessionReferences(item), replay.sessionReferences)
 }
@@ -1164,8 +1172,24 @@ function reduceChat(state: ChatState, event: ServerEvent): ChatState {
       return { ...next, status: permissionStatus(next) }
     }
     case 'user_message_replay': {
-      // The identified XML record already owns this bubble. A late frame cannot confirm another draft.
-      if (event.messageUuid && state.items.some(item => replaysStoredCommand(item, event))) return state
+      const fields = replayCommandFields(event)
+      const command = fields && sameReferences(fields.commandHistory.sessionReferences, event.sessionReferences)
+        ? fields : undefined
+      // A late frame belongs to its identified row, even if a newer draft has the same text.
+      const previous = event.messageUuid && state.items.find(item => replaysStoredCommand(item, event, !!command))
+      if (previous) {
+        if (!command) return state
+        const addsAttachments = !previous.attachments?.length && command.attachments.length > 0
+        const protectsContext = command.context && previous.editableText !== undefined
+        if (previous.commandHistory && !addsAttachments && !protectsContext) return state
+        const attachments = commandReplayAttachments(previous.attachments, command.attachments)
+        return updateItem(state, previous.id, {
+          commandHistory: command.commandHistory,
+          ...(previous.delivery === 'confirmed' && { sessionReferences: undefined }),
+          ...(attachments.length && { attachments }),
+          editableText: undefined,
+        })
+      }
       if (event.guideId && state.items.some(item => item.type === 'user' && !item.awaitingReplay &&
           (item.guideId === event.guideId || (!!event.messageUuid && item.sourceMessageId === event.messageUuid)))) return state
       // 成员发给队长的消息开启了队长的新一轮，但不是用户发言（和桌面端一致）。
@@ -1175,9 +1199,12 @@ function reduceChat(state: ChatState, event: ServerEvent): ChatState {
           turnActive: true,
           status: state.status === 'idle' ? ('thinking' as const) : state.status,
         }
-      const restored = restoreFileReferences(event.content)
+      const references = referenceFields(event.sessionReferences)
+      const legacy = event.promptCommand === undefined
+      const restored = legacy ? restoreFileReferences(event.content) : { text: event.content, attachments: [] }
       const replay = {
-        ...referenceFields(event.sessionReferences),
+        ...(legacy && references),
+        ...(command && { commandHistory: command.commandHistory }),
         ...(event.guideId && { guideId: event.guideId }),
         ...(requestId(event.messageUuid) ? { sourceMessageId: event.messageUuid } : {}),
       }
@@ -1193,11 +1220,12 @@ function reduceChat(state: ChatState, event: ServerEvent): ChatState {
           if (item.pending ? !item.legacyReplayAcknowledged : state.items.some(other => other.type === 'user' && other.pending))
             return false
         } else if (!matchesInputReplay(item, replay.sourceMessageId)) return false
-        if (!sameReferences(item.sessionReferences, replay.sessionReferences)) return false
+        if (!sameReferences(item.sessionReferences, references.sessionReferences)) return false
         if (item.text === event.content || item.text === restored.text) {
           matchedText = item.text
           return true
         }
+        if (!legacy) return !!command?.context && item.text === command.context + event.content
         const normalized = restoreImageReplay(
           restored.text,
           item.attachments?.filter((attachment) => attachment.type === 'image')
@@ -1221,30 +1249,26 @@ function reduceChat(state: ChatState, event: ServerEvent): ChatState {
         turnActive: true,
         status: state.status === 'idle' ? ('thinking' as const) : state.status,
       }
+      let attachments: ChatItem['attachments'] = restored.attachments
+      if (command) attachments = commandReplayAttachments(matched?.attachments, command.attachments)
+      else if (matched?.attachments?.length) attachments = applyImageMetadata(matched.attachments, metadata)
+      const confirmed = {
+        ...replay,
+        ...(attachments.length && { attachments }),
+        delivery: 'confirmed' as const,
+      }
       return matched
         ? updateItem(next, matched.id, {
-            ...replay,
+            ...confirmed,
             ...(matched.expectedReplayUuid === null && { expectedReplayUuid: undefined, legacyReplayAcknowledged: undefined }),
             text:
               matched.attachments?.length && attachmentOnlyPlaceholder(matchedText)
                 ? matched.text
                 : matchedText,
-            ...(matched.attachments?.length
-              ? { attachments: applyImageMetadata(matched.attachments, metadata) }
-              : restored.attachments.length
-                ? { attachments: restored.attachments }
-                : {}),
             pending: false,
-            delivery: 'confirmed',
             awaitingReplay: false,
           })
-        : append(next, {
-            type: 'user',
-            ...replay,
-            text: restored.text,
-            ...(restored.attachments.length ? { attachments: restored.attachments } : {}),
-            delivery: 'confirmed',
-          })
+        : append(next, { type: 'user', ...confirmed, text: restored.text })
     }
     case 'message_complete':
       return {

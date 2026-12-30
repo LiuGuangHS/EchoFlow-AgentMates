@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { ApiError, type ApiClient } from './client'
 import { buildComposerMessage } from './chatComposer'
+import { displayedSessionReferences } from './commandHistory'
 import { queueNotificationApproval, takeNotificationApproval } from './approvalHandoff'
 import { acceptsRuntimeResponse, notificationPermissionResponse } from './chatActions'
 import { routeNotificationResponse } from './notifications'
@@ -1273,6 +1274,116 @@ describe('session synchronization', () => {
       h.transport.state.items.every((item) => !item.id.startsWith('live:'))
     ).toBe(true)
     h.transport.dispose()
+  })
+
+  test('a replay-only workflow shows its directory and staged image from the first socket frame through reconnect', async () => {
+    const xml = '<command-message>audit</command-message>\n<command-name>/audit</command-name>\n' +
+      '<command-args>\n\n<session_references>\nReferences\n[{"sessionId":"prior"}]\n</session_references></command-args>'
+    const selectedCommand = { kind: 'workflow' as const, name: 'audit' }
+    const attachments = [
+      { type: 'file' as const, path: '/work/src.png', isDirectory: true },
+      { type: 'image' as const, path: '/tmp/fixture/uploads/session/photo.png', mimeType: 'image/png' },
+    ]
+    const replay = {
+      type: 'user_message_replay' as const, messageUuid: 'turn', content: '/audit',
+      sessionReferences: [{ sessionId: 'prior' }],
+      promptCommand: { xml, selectedCommand, commandMaterials: { attachments } },
+    }
+    let saved = history()
+    const h = harness(async () => saved)
+    try {
+      const first = await h.ready()
+      const check = () => {
+        const { items } = h.transport.state
+        expect(items).toHaveLength(1)
+        expect(items[0]).toMatchObject({ sourceMessageId: 'turn', text: '/audit', attachments })
+        expect(displayedSessionReferences(items[0])).toEqual(replay.sessionReferences)
+        expect(items[0].sessionReferences).toBeUndefined()
+        expect(items[0].editableText).toBeUndefined()
+      }
+      first.receive(replay)
+      check()
+      first.receive({ type: 'status', state: 'idle' })
+      first.receive(replay)
+      check()
+      expect(h.transport.state.turnActive).toBe(false)
+      saved = history([{ ...entry('turn', 'user', xml), selectedCommand, commandMaterials: { attachments } }], 'v2')
+      first.drop()
+      h.timers.advance(500)
+      await flush()
+      const socket = h.sockets.at(-1)!
+      socket.open()
+      socket.snapshots()
+      socket.receive(replay)
+      await flush()
+      check()
+      expect(h.transport.state.items[0].id).toBe('turn:0')
+      expect(h.transport.state.turnActive).toBe(false)
+      expect(h.sockets.flatMap(socket => socket.sent).filter(frame => frame.type === 'user_message')).toEqual([])
+    } finally { h.transport.dispose() }
+  })
+
+  test('loading the page that owns a replayed command keeps its single saved row before the reply', async () => {
+    const xml = '<command-name>/audit</command-name>'
+    const selectedCommand = { kind: 'workflow' as const, name: 'audit' }
+    const commandMaterials = { attachments: [{ type: 'file' as const, path: '/work/src', isDirectory: true }] }
+    const older = history([{ ...entry('turn', 'user', xml), selectedCommand, commandMaterials }])
+    const latest = history([entry('answer', 'assistant', 'Done')], 'v1', 'older')
+    const h = harness(async (_id, cursor) => cursor ? older : latest, latest)
+    try {
+      const socket = await h.ready()
+      socket.receive({
+        type: 'user_message_replay', messageUuid: 'turn', content: '/audit',
+        promptCommand: { xml, selectedCommand, commandMaterials },
+      })
+      expect(await h.transport.loadOlder()).toBe('loaded')
+      expect(h.transport.state.items.map(item => item.id)).toEqual(['turn:0', 'answer:0'])
+      expect(h.transport.state.items[0].attachments).toMatchObject(commandMaterials.attachments)
+      expect(h.transport.state.items[0].editableText).toBeUndefined()
+    } finally { h.transport.dispose() }
+  })
+
+  test.each(['refresh', 'reconnect'])('a local command preview survives a path-only acknowledgement and matching history on %s', async mode => {
+    const xml = '<command-name>/agent</command-name><command-args>debugger 检查</command-args>'
+    const selectedCommand = { kind: 'agent' as const, name: 'debugger' }
+    const image = { type: 'image' as const, name: 'photo.png', mimeType: 'image/png' }
+    const local = { ...image, data: 'aGk=' }
+    const staged = { ...image, path: '/tmp/fixture/uploads/session/photo.png' }
+    const commandMaterials = { attachments: [staged] }
+    let saved = history()
+    const h = harness(async () => saved)
+    try {
+      const socket = await h.ready()
+      const message = buildComposerMessage('/agent debugger 检查', [{ ...local, id: 'image', bytes: 2 }], false, [], selectedCommand)
+      expect(h.transport.send(message, { firstTask: true })).toBe(true)
+      const replay = {
+        type: 'user_message_replay' as const, messageUuid: 'turn', content: message.content,
+        promptCommand: { xml, selectedCommand, commandMaterials },
+      }
+      socket.receive(replay)
+      expect(h.transport.state.items).toMatchObject([{ delivery: 'confirmed', attachments: [local] }])
+      saved = history([{ ...entry('turn', 'user', xml), selectedCommand, commandMaterials }], 'v2')
+      socket.receive({ type: 'message_complete', usage: { input_tokens: 1, output_tokens: 1 } })
+      if (mode === 'refresh') {
+        h.timers.advance(100)
+        await flush()
+      } else {
+        socket.drop()
+        h.timers.advance(500)
+        await h.ready()
+      }
+      h.sockets.at(-1)!.receive(replay)
+      expect(h.transport.state.items).toMatchObject([{ id: 'turn:0', attachments: [{ ...staged, data: local.data }] }])
+      expect(h.transport.state.items[0].editableText).toBeUndefined()
+      expect(h.sockets.flatMap(s => s.sent).filter(frame => frame.type === 'user_message')).toHaveLength(1)
+      expect(JSON.stringify(h.transport.historyPage)).not.toContain(local.data)
+      const moved = { ...staged, path: '/tmp/fixture/uploads/session/other-photo.png' }
+      saved = history([{ ...entry('turn', 'user', xml), selectedCommand, commandMaterials: { attachments: [moved] } }], 'v3')
+      h.sockets.at(-1)!.drop()
+      h.timers.advance(500)
+      await h.ready()
+      expect(h.transport.state.items[0].attachments).toEqual([moved])
+    } finally { h.transport.dispose() }
   })
 
   test('a buffered command replay keeps the matching history image and reference without another send', async () => {

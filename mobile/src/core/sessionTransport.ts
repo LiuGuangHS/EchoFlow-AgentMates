@@ -520,10 +520,7 @@ export class SessionTransport {
         this.#setHistory(merged)
         this.#publish({
           ...this.state,
-          items: [
-            ...normalizeHistory(merged.messages),
-            ...this.state.items.filter((item) => item.id.startsWith('live:')),
-          ],
+          items: this.#historyItems(merged, true),
         })
         current = merged
         cursor = merged.page?.nextCursor ?? null
@@ -798,7 +795,7 @@ export class SessionTransport {
       if (!this.#valid(generation)) return
       this.#setHistory(history)
       this.#historyEpoch++
-      const items = normalizeHistory(history.messages)
+      const items = this.#historyItems(history)
       this.#hydrating = true
       this.#captureTurnBaseline()
       // Keep uncertain local sends/partial output visible until server persistence catches up.
@@ -1053,7 +1050,7 @@ export class SessionTransport {
           controller.signal
         ))
       if (stale()) return
-      const items = normalizeHistory(history.messages)
+      const items = this.#historyItems(history)
       const live = this.state.items.filter(
         (item) =>
           item.id.startsWith('live:') &&
@@ -1120,10 +1117,7 @@ export class SessionTransport {
       this.#setHistory(history)
       this.#publish({
         ...this.state,
-        items: [
-          ...normalizeHistory(history.messages),
-          ...this.state.items.filter((item) => item.id.startsWith('live:')),
-        ],
+        items: this.#historyItems(history, true),
       })
     } catch (error) {
       if (!this.#valid(generation) || controller.signal.aborted) return
@@ -1360,6 +1354,27 @@ export class SessionTransport {
   #setHistory(page: HistoryPage) {
     this.historyPage = page
     this.#options.history?.write(page)
+  }
+  #historyItems(page: HistoryPage, keepLive = false) {
+    const items = normalizeHistory(page.messages)
+    const commands = new Map(items.filter(item => item.commandHistory && item.sourceMessageId)
+      .map(item => [item.sourceMessageId, item]))
+    for (const current of this.state.items) {
+      const saved = commands.get(current.sourceMessageId)
+      // Keep previews in the view only, after the same command and staged paths agree.
+      if (saved?.attachments && current.commandHistory && current.attachments?.some(value => value.data)) {
+        const attachments = saved.attachments.map((value, index) => {
+          const local = current.attachments?.[index]
+          return value.path && !value.data && local?.data && local.path === value.path
+            ? { ...value, data: local.data } : value
+        })
+        if (equivalent({ ...saved, attachments }, current)) saved.attachments = attachments
+      }
+      if (!keepLive || !current.id.startsWith('live:')) continue
+      if (saved && identifiedCommandReplay(saved, current) && equivalent(saved, current)) continue
+      items.push(current)
+    }
+    return items
   }
   /**
    * 把重新读到的最新一页接到已加载的历史上。新增超过一页时往前补几页再接；
@@ -1833,7 +1848,7 @@ function equivalent(a: ChatItem, b: ChatItem) {
     ((!a.attachments?.length && !b.attachments?.length) || sameMaterials(a, b))
   )
 }
-// The WS projection carries the command text and references, while history owns its materials.
+// Older hosts replay only the command text and references.
 function identifiedCommandReplay(saved: ChatItem, live: ChatItem) {
   return !!saved.commandHistory && !live.guideId &&
     live.delivery === 'confirmed' && !live.pending && !live.awaitingReplay && !!live.sourceMessageId &&
