@@ -341,6 +341,68 @@ describe('MemorySettings', () => {
     expect(useMemoryStore.getState().selectedProjectId).toBe('-workspace-demo')
   })
 
+  const recovered = {
+    id: '-workspace-demo', label: '/workspace/demo', memoryDir: '/tmp/claude/projects/-workspace-demo/memory',
+    exists: true, fileCount: 1, isCurrent: true, isExplicitlySelected: true,
+  }
+
+  it.each(['Refresh', 'remount'])('drops an explicitly recovered legacy folder on %s after a CLI reset', async action => {
+    memoryApiMock.listProjects.mockResolvedValueOnce({ projects: [recovered] })
+    const view = render(<MemorySettings />)
+    expect(await screen.findByTestId('markdown-preview')).toHaveTextContent('Project Memory')
+    expect(memoryApiMock.listFiles).toHaveBeenCalledWith(recovered.id)
+    expect(memoryApiMock.readFile).toHaveBeenCalledWith(recovered.id, 'MEMORY.md')
+
+    if (action === 'remount') view.unmount()
+    let finishLookup!: () => void
+    memoryApiMock.listProjects.mockReturnValueOnce(new Promise(resolve => {
+      finishLookup = () => resolve({ projects: [{ ...recovered, isExplicitlySelected: false }] })
+    }))
+    if (action === 'remount') render(<MemorySettings />)
+    else fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+    expect(memoryApiMock.listProjects).toHaveBeenCalledTimes(2)
+    expect(memoryApiMock.listFiles).toHaveBeenCalledTimes(1)
+    expect(memoryApiMock.readFile).toHaveBeenCalledTimes(1)
+    await act(async () => finishLookup())
+    expect(useMemoryStore.getState().selectedProjectId).toBeNull()
+    expect(screen.queryByTestId('markdown-preview')).toBeNull()
+    expect(memoryApiMock.listFiles).toHaveBeenCalledTimes(1)
+    expect(memoryApiMock.readFile).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps a recovered draft with its original owner without reloading the reset folder', async () => {
+    memoryApiMock.listProjects.mockResolvedValueOnce({ projects: [recovered] })
+    const view = render(<MemorySettings />)
+    await editDraft()
+    view.unmount()
+    render(<MemorySettings />)
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Refresh' })).toBeEnabled())
+    expect(useMemoryStore.getState()).toMatchObject({
+      selectedProjectId: recovered.id, draftContent: 'keep my draft', selectedFile: { path: 'MEMORY.md' },
+    })
+    expect(memoryApiMock.listFiles).toHaveBeenCalledTimes(1)
+    expect(memoryApiMock.readFile).toHaveBeenCalledTimes(1)
+  })
+
+  it('waits for a fresh project lookup before reopening a cached file list after a failed read', async () => {
+    memoryApiMock.listProjects.mockResolvedValueOnce({ projects: [recovered] })
+    memoryApiMock.readFile.mockRejectedValueOnce(new Error('read failed'))
+    const view = render(<MemorySettings />)
+    expect(await screen.findByRole('alert')).toHaveTextContent('read failed')
+    view.unmount()
+    memoryApiMock.listProjects.mockRejectedValueOnce(new Error('lookup failed'))
+    render(<MemorySettings />)
+    expect(await screen.findByRole('alert')).toHaveTextContent('lookup failed')
+    expect(memoryApiMock.listFiles).toHaveBeenCalledTimes(1)
+    expect(memoryApiMock.readFile).toHaveBeenCalledTimes(1)
+
+    memoryApiMock.listProjects.mockResolvedValueOnce({ projects: [recovered] })
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+    expect(await screen.findByTestId('markdown-preview')).toHaveTextContent('Project Memory')
+    expect(memoryApiMock.listFiles).toHaveBeenCalledTimes(2)
+    expect(memoryApiMock.readFile).toHaveBeenCalledTimes(2)
+  })
+
   it('opens the active checkout automatically when the server returns a scoped memory id', async () => {
     const id = 'memory~' + 'a'.repeat(32) + '~v2-' + 'b'.repeat(24)
     memoryApiMock.listProjects.mockResolvedValue({ projects: [{

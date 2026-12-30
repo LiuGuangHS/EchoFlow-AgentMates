@@ -5,6 +5,7 @@ export type MemoryProject = {
   exists: boolean
   fileCount: number
   isCurrent: boolean
+  isExplicitlySelected?: boolean
 }
 
 export type MemoryFile = {

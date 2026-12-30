@@ -16,6 +16,7 @@ test('the phone CLI keeps auto-memory in each selected project even when the par
       globalThis.fetch = async () => { throw new Error('Unexpected network request') }
       const root = path.join(process.env.HOME, 'project')
       await fs.mkdir(path.join(root, '.git'), { recursive: true })
+      const { memoryProjectLabel } = await import(${JSON.stringify(join(repository, 'src/memdir/projectMemory.ts'))})
       const { setProjectRoot } = await import(${JSON.stringify(join(repository, 'src/bootstrap/state.ts'))})
       const { getAutoMemEntrypoint, getAutoMemPath } = await import(${JSON.stringify(join(repository, 'src/memdir/paths.ts'))})
       const projects = path.join(process.env.CLAUDE_CONFIG_DIR, 'projects')
@@ -27,10 +28,12 @@ test('the phone CLI keeps auto-memory in each selected project even when the par
         assert.equal(entry, path.join(projects, id, 'memory', 'MEMORY.md'))
         return entry
       }
-      const a = path.join(root, 'Alpha')
-      const b = path.join(root, 'Beta')
+      const a = path.join(root, 'Project-A')
+      const b = path.join(root, 'Project A')
       for (const dir of [a, b]) await fs.mkdir(dir)
+      const label = file => memoryProjectLabel(path.basename(path.dirname(path.dirname(file))))
       const shared = entrypoint(root)
+      assert.equal(label(shared), root)
       assert.equal(entrypoint(a), shared)
       assert.equal(entrypoint(b), shared)
       process.execPath = path.join(process.env.HOME, 'libagentmates-sidecar.so')
@@ -39,7 +42,9 @@ test('the phone CLI keeps auto-memory in each selected project even when the par
       const alpha = entrypoint(a)
       const beta = entrypoint(b)
       assert.equal(new Set([shared, alpha, beta]).size, 3)
-      for (const [entry, text] of [[alpha, 'Alpha'], [beta, 'Beta']]) {
+      assert.equal(label(alpha), a)
+      assert.equal(label(beta), b)
+      for (const [entry, text] of [[alpha, path.basename(a)], [beta, path.basename(b)]]) {
         await fs.mkdir(path.dirname(entry), { recursive: true })
         await fs.writeFile(entry, text, { flag: 'wx' })
       }
@@ -70,10 +75,11 @@ test('phone session and team launches separate named memories while honoring cus
       await fs.mkdir(a)
       await fs.mkdir(b)
       const { ConversationService } = await import(${JSON.stringify(join(repository, 'src/server/services/conversationService.ts'))})
+      const { memoryProjectLabel } = await import(${JSON.stringify(join(repository, 'src/memdir/projectMemory.ts'))})
       const { setProjectRoot } = await import(${JSON.stringify(join(repository, 'src/bootstrap/state.ts'))})
       const { resetSettingsCache } = await import(${JSON.stringify(join(repository, 'src/utils/settings/settingsCache.ts'))})
       const { getProjectDir } = await import(${JSON.stringify(join(repository, 'src/utils/sessionStoragePortable.ts'))})
-      const { getAutoMemPath, getAutoMemEntrypoint, hasAutoMemPathOverride, isAutoMemPath } =
+      const { getAutoMemPath, getAutoMemEntrypoint, getMemoryLaunchOptions, hasAutoMemPathOverride, isAutoMemPath } =
         await import(${JSON.stringify(join(repository, 'src/memdir/paths.ts'))})
       const service = new ConversationService()
       service.shouldMarkManagedOAuth = () => false
@@ -98,20 +104,35 @@ test('phone session and team launches separate named memories while honoring cus
         getAutoMemPath.cache.clear()
         assert.equal(hasAutoMemPathOverride(), true)
         assert.equal(getAutoMemEntrypoint(), direct.get(dir))
+        const id = path.basename(path.dirname(path.dirname(getAutoMemEntrypoint())))
+        assert.equal(memoryProjectLabel(id), dir)
+        assert.equal(getAutoMemEntrypoint(), path.join(process.env.CLAUDE_CONFIG_DIR, 'projects', id, 'memory', 'MEMORY.md'))
         assert.equal(isAutoMemPath(oldFile), false)
       }
+      const user = path.join(process.env.CLAUDE_CONFIG_DIR, 'custom-user')
+      await fs.writeFile(path.join(process.env.CLAUDE_CONFIG_DIR, 'settings.json'), JSON.stringify({ autoMemoryDirectory: user }))
+      resetSettingsCache()
+      getAutoMemPath.cache.clear()
+      assert.equal(getAutoMemPath(), user + path.sep)
       const local = path.join(process.env.CLAUDE_CONFIG_DIR, 'custom-local')
       await fs.mkdir(path.join(a, '.claude'), { recursive: true })
       await fs.writeFile(path.join(a, '.claude', 'settings.local.json'), JSON.stringify({ autoMemoryDirectory: local }))
       resetSettingsCache()
       getAutoMemPath.cache.clear()
       assert.equal(getAutoMemPath(), local + path.sep)
+      assert.deepEqual(getMemoryLaunchOptions(b), { cwd: b, override: user + path.sep })
+      assert.deepEqual(getMemoryLaunchOptions(), { cwd: a, override: local + path.sep })
       const explicit = path.join(process.env.CLAUDE_CONFIG_DIR, 'custom-sdk')
       process.env.CLAUDE_COWORK_MEMORY_PATH_OVERRIDE = explicit
       getAutoMemPath.cache.clear()
       assert.equal(getAutoMemPath(), explicit + path.sep)
-      delete process.env.ECHOFLOW_TRANSCRIPT_ENTRYPOINT
+      // Only the host-generated spelling includes the trailing separator here.
       process.env.CLAUDE_COWORK_MEMORY_PATH_OVERRIDE = parent
+      getAutoMemPath.cache.clear()
+      assert.equal(getAutoMemPath(), parent + path.sep)
+      assert.deepEqual(getMemoryLaunchOptions(b), { cwd: b, override: parent + path.sep })
+      delete process.env.ECHOFLOW_TRANSCRIPT_ENTRYPOINT
+      process.env.CLAUDE_COWORK_MEMORY_PATH_OVERRIDE = parent + path.sep
       getAutoMemPath.cache.clear()
       assert.equal(getAutoMemPath(), parent + path.sep)
       assert.equal(await fs.readFile(oldFile, 'utf8'), 'existing parent notes')

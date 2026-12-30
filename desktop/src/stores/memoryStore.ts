@@ -13,6 +13,7 @@ function canSelectMemoryProject(project: MemoryProject): boolean {
 
 function canOpenAutomatically(project: MemoryProject): boolean {
   if (!project.isCurrent || !project.fileCount) return false
+  if (project.isExplicitlySelected === true && project.exists) return true
   // A legacy POSIX/UNC or drive path slug can identify several repositories.
   // The settings API retains isCurrent as a display hint on older directories.
   if (/^(?:-|[a-z]--)/i.test(project.id)) return false
@@ -20,6 +21,14 @@ function canOpenAutomatically(project: MemoryProject): boolean {
     return /^memory~[a-f0-9]{32}~v2-[a-f0-9]{24}(?:~[a-zA-Z0-9_-]+)?$/.test(project.id)
   }
   return true
+}
+
+export function canReloadMemoryProject(state: MemoryStore, projectId: string): boolean {
+  if (state.selectedProjectId !== projectId) return false
+  if (!state.selectedAutomatically) return true
+  if (state.isLoadingProjects || state.error !== null || state.isSaving) return false
+  const project = state.projects.find(item => item.id === projectId)
+  return !!project && canOpenAutomatically(project)
 }
 
 function hasDraft(state: MemoryStore): boolean {
@@ -105,7 +114,7 @@ export const useMemoryStore = create<MemoryStore>((set, get) => ({
     set({
       isLoadingProjects: true,
       error: null,
-      ...(changing && { ...resetSelection(null), projectCwd: context }),
+      ...(changing && { ...resetSelection(null), projects: [], projectCwd: context }),
     })
     try {
       const { projects } = await memoryApi.listProjects(cwd)
@@ -118,8 +127,11 @@ export const useMemoryStore = create<MemoryStore>((set, get) => ({
       // Check ownership on arrival: a user can start editing while the list loads.
       if (previousSelectedProjectId && (hasDraft(state) || state.isSaving)) {
         const missing = previous && !projects.some(project => project.id === previous.id)
+        const retained = missing
+          ? { ...previous, exists: false, fileCount: 0, isCurrent: false, isExplicitlySelected: false }
+          : undefined
         set({
-          projects: missing ? [{ ...previous, exists: false, fileCount: 0 }, ...projects] : projects,
+          projects: retained ? [retained, ...projects] : projects,
           isLoadingProjects: false,
         })
         return

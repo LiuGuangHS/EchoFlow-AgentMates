@@ -8,6 +8,9 @@ import * as bundledCli from '../../utils/desktopBundledCli.js'
 import { sanitizePath } from '../../utils/path.js'
 import { getProjectRoot, setProjectRoot } from '../../bootstrap/state.js'
 import { getAutoMemPath } from '../../memdir/paths.js'
+import { projectMemoryIdentity } from '../../memdir/projectMemory.js'
+import { getSettingsForSource } from '../../utils/settings/settings.js'
+import { resetSettingsCache } from '../../utils/settings/settingsCache.js'
 
 let tmpDir: string
 let originalConfigDir: string | undefined
@@ -47,11 +50,165 @@ async function listProjects(cwd: string) {
   const response = await request('GET', `/api/memory/projects?cwd=${encodeURIComponent(cwd)}`)
   expect(response.status).toBe(200)
   return (await response.json() as {
-    projects: Array<{ id: string; label: string; isCurrent: boolean; memoryDir: string }>
+    projects: Array<{ id: string; label: string; isCurrent: boolean; memoryDir: string; isExplicitlySelected?: true }>
   }).projects
 }
 
 describe('memory API', () => {
+  it('memory recovery follows an external CLI choice and reset only for the selected launch directory', async () => {
+    const base = await fs.realpath(tmpDir)
+    const repo = path.join(base, 'demo-a')
+    const other = path.join(base, 'demo_a')
+    const launch = path.join(repo, 'client')
+    const settings = path.join(launch, '.claude', 'settings.local.json')
+    const old = path.join(tmpDir, 'projects', sanitizePath(repo), 'memory')
+    const choice = JSON.stringify({ autoMemoryDirectory: old, future: { keep: true } })
+    const active = async (cwd: string) => (await listProjects(cwd)).filter(project => project.isCurrent)
+    const original = getProjectRoot()
+    try {
+      for (const dir of [repo, other]) await fs.mkdir(path.join(dir, '.git'), { recursive: true })
+      await fs.mkdir(path.dirname(settings), { recursive: true })
+      await fs.mkdir(old, { recursive: true })
+      await fs.writeFile(path.join(old, 'topic.md'), 'older notes')
+      setProjectRoot(repo)
+      resetSettingsCache()
+      const dedicated = path.resolve(getAutoMemPath())
+      await fs.mkdir(dedicated, { recursive: true })
+      await fs.writeFile(path.join(dedicated, 'MEMORY.md'), 'dedicated notes')
+
+      // A checked-in project setting cannot authorize the switch. A separate
+      // CLI process can change the local file while the settings server stays up.
+      await fs.writeFile(path.join(launch, '.claude', 'settings.json'), choice)
+      const untrusted = await active(launch)
+      expect(untrusted).toMatchObject([{ memoryDir: dedicated }])
+      expect(untrusted[0]).not.toHaveProperty('isExplicitlySelected')
+      await fs.writeFile(settings, choice)
+      const selected = await active(launch)
+      expect(selected).toMatchObject([{ memoryDir: old, isExplicitlySelected: true }])
+      expect(await active(repo)).toMatchObject([{ memoryDir: dedicated }])
+      expect(await active(other)).toEqual([])
+      const projectId = selected[0]!.id
+      const read = await request('GET', '/api/memory/file?projectId=' + encodeURIComponent(projectId) + '&path=topic.md')
+      expect(read.status).toBe(200)
+      const { file } = await read.json() as { file: { content: string; updatedAt: string; bytes: number; revision: string } }
+      expect(file.content).toBe('older notes')
+      const saved = await request('PUT', '/api/memory/file', {
+        projectId, path: 'topic.md', content: 'updated legacy topic',
+        expectedRevision: file.revision, expectedBytes: file.bytes, expectedUpdatedAt: file.updatedAt,
+      })
+      expect(saved.status).toBe(200)
+      expect(await fs.readFile(settings, 'utf8')).toBe(choice)
+      await fs.writeFile(settings, JSON.stringify({ future: { keep: true } }))
+      const reset = await active(launch)
+      expect(reset).toMatchObject([{ memoryDir: dedicated }])
+      expect(reset[0]).not.toHaveProperty('isExplicitlySelected')
+      expect(await fs.readFile(path.join(old, 'topic.md'), 'utf8')).toBe('updated legacy topic')
+      expect(await fs.readdir(dedicated)).toEqual(['MEMORY.md'])
+      expect(await fs.readFile(path.join(dedicated, 'MEMORY.md'), 'utf8')).toBe('dedicated notes')
+    } finally {
+      setProjectRoot(original)
+      getAutoMemPath.cache.clear?.()
+      resetSettingsCache()
+    }
+  })
+
+  it('memory recovery marks only an available, locally selected checkout of this project as explicit', async () => {
+    const root = await fs.realpath(tmpDir)
+    const cwd = path.join(root, 'sample')
+    const other = path.join(root, 'other')
+    const local = path.join(cwd, '.claude', 'settings.local.json')
+    const user = path.join(tmpDir, 'settings.json')
+    const custom = path.join(tmpDir, 'outside-projects')
+    const writeChoice = (file: string, directory: string) =>
+      fs.writeFile(file, JSON.stringify({ autoMemoryDirectory: directory }))
+    const explicit = async () => (await listProjects(cwd)).filter(row => row.isExplicitlySelected)
+    try {
+      await fs.mkdir(path.dirname(local), { recursive: true })
+      await fs.mkdir(path.join(cwd, '.git'))
+      await fs.mkdir(path.join(other, '.git'), { recursive: true })
+      const older = path.join(tmpDir, 'projects', projectMemoryIdentity(cwd).id, 'memory')
+      const foreign = path.join(tmpDir, 'projects', projectMemoryIdentity(other).id, 'memory')
+      for (const dir of [older, foreign, custom]) {
+        await fs.mkdir(dir, { recursive: true })
+        await fs.writeFile(path.join(dir, 'MEMORY.md'), 'keep')
+      }
+      await fs.rename(path.join(cwd, '.git'), path.join(root, 'old-git'))
+      await fs.mkdir(path.join(cwd, '.git'))
+      await writeChoice(user, older)
+      resetSettingsCache()
+      expect(await explicit()).toEqual([])
+      await writeChoice(local, foreign)
+      expect((await listProjects(cwd)).filter(row => row.isCurrent || row.isExplicitlySelected)).toEqual([])
+      await writeChoice(local, custom)
+      expect(await explicit()).toEqual([])
+      await writeChoice(local, older)
+      expect(await explicit()).toMatchObject([{ memoryDir: older, isCurrent: true }])
+      await fs.unlink(path.join(older, 'MEMORY.md'))
+      expect(await explicit()).toEqual([])
+      expect(await fs.readFile(path.join(foreign, 'MEMORY.md'), 'utf8')).toBe('keep')
+    } finally {
+      resetSettingsCache()
+    }
+  })
+
+  it('memory recovery keeps a legacy display hint manual and refreshes only the needed settings', async () => {
+    const cwd = path.join(await fs.realpath(tmpDir), 'plain')
+    const memory = path.join(tmpDir, 'projects', sanitizePath(cwd), 'memory')
+    const unrelated = path.join(tmpDir, 'elsewhere')
+    const settings = path.join(unrelated, '.claude', 'settings.local.json')
+    const previousOverride = process.env.CLAUDE_COWORK_MEMORY_PATH_OVERRIDE
+    try {
+      await fs.mkdir(path.join(cwd, '.git'), { recursive: true })
+      await fs.mkdir(memory, { recursive: true })
+      await fs.writeFile(path.join(memory, 'MEMORY.md'), 'manual')
+      await fs.mkdir(path.dirname(settings), { recursive: true })
+      await fs.writeFile(settings, JSON.stringify({ autoMemoryEnabled: true }))
+      expect(getSettingsForSource('localSettings', unrelated)?.autoMemoryEnabled).toBe(true)
+      await fs.writeFile(settings, JSON.stringify({ autoMemoryEnabled: false }))
+      const hint = await listProjects(cwd)
+      expect(hint).toMatchObject([{ memoryDir: memory, isCurrent: true }])
+      expect(hint[0]).not.toHaveProperty('isExplicitlySelected')
+      await fs.writeFile(path.join(tmpDir, 'settings.json'), JSON.stringify({ autoMemoryDirectory: path.join(tmpDir, 'custom') }))
+      expect((await listProjects(cwd)).filter(row => row.isCurrent)).toEqual([])
+      process.env.CLAUDE_COWORK_MEMORY_PATH_OVERRIDE = memory
+      expect((await listProjects(cwd))[0]).not.toHaveProperty('isExplicitlySelected')
+      expect(getSettingsForSource('localSettings', unrelated)?.autoMemoryEnabled).toBe(true)
+    } finally {
+      if (previousOverride === undefined) delete process.env.CLAUDE_COWORK_MEMORY_PATH_OVERRIDE
+      else process.env.CLAUDE_COWORK_MEMORY_PATH_OVERRIDE = previousOverride
+      resetSettingsCache()
+    }
+  })
+
+  it('memory recovery never substitutes a managed project for a custom SDK directory with the same suffix', async () => {
+    const cwd = path.join(tmpDir, 'repo')
+    const previous = getProjectRoot()
+    const override = process.env.CLAUDE_COWORK_MEMORY_PATH_OVERRIDE
+    try {
+      await fs.mkdir(path.join(cwd, '.git'), { recursive: true })
+      setProjectRoot(cwd)
+      const dedicated = path.resolve(getAutoMemPath())
+      const custom = path.join(tmpDir, 'custom', 'projects', path.basename(path.dirname(dedicated)), 'memory')
+      for (const dir of [dedicated, custom]) {
+        await fs.mkdir(dir, { recursive: true })
+        await fs.writeFile(path.join(dir, 'MEMORY.md'), dir)
+      }
+      process.env.CLAUDE_COWORK_MEMORY_PATH_OVERRIDE = custom
+      getAutoMemPath.cache.clear?.()
+      expect(path.resolve(getAutoMemPath())).toBe(custom)
+      expect(await listProjects(cwd)).toMatchObject([{ memoryDir: dedicated, isCurrent: false }])
+      const save = await request('PUT', '/api/memory/file', { projectId: custom, path: 'MEMORY.md', content: 'wrong' })
+      expect(save.status).toBe(400)
+      expect(await fs.readFile(path.join(custom, 'MEMORY.md'), 'utf8')).toBe(custom)
+    } finally {
+      if (override === undefined) delete process.env.CLAUDE_COWORK_MEMORY_PATH_OVERRIDE
+      else process.env.CLAUDE_COWORK_MEMORY_PATH_OVERRIDE = override
+      setProjectRoot(previous)
+      getAutoMemPath.cache.clear?.()
+      resetSettingsCache()
+    }
+  })
+
   it('selects only the phone project that wrote the memory, including after a checkout replacement', async () => {
     const original = getProjectRoot()
     const appRoot = process.env.CLAUDE_APP_ROOT
@@ -254,6 +411,45 @@ describe('memory API', () => {
       expect(await listProjects(cwd)).toMatchObject([{ id, isCurrent: false }])
     }
   })
+
+  it('memory recovery withdraws a plain-path hint when the legacy session names a different former checkout', async () => {
+    const base = await fs.realpath(tmpDir)
+    const cwd = path.join(base, 'workspace', 'app')
+    const former = path.join(base, 'workspace-app')
+    const id = sanitizePath(former)
+    const project = path.join(tmpDir, 'projects', id)
+    expect(sanitizePath(cwd)).toBe(id)
+    await fs.mkdir(path.join(cwd, '.git'), { recursive: true })
+    await fs.mkdir(path.join(project, 'memory'), { recursive: true })
+    await fs.writeFile(path.join(project, 'memory', 'MEMORY.md'), 'only the former project')
+    await fs.writeFile(path.join(project, 'prior.jsonl'), JSON.stringify({ type: 'user', cwd: former }))
+    expect(await listProjects(cwd)).toMatchObject([{ id, isCurrent: false }])
+    expect(await fs.readdir(path.dirname(project))).toEqual([id])
+  })
+
+  it.each(['two matching folders', 'a truncated transcript'])(
+    'memory recovery uses a neutral label for a legacy collision with %s when viewing another project',
+    async evidence => {
+      const base = await fs.realpath(tmpDir)
+      const a = path.join(base, 'demo-a')
+      const b = path.join(base, 'demo_a')
+      const viewer = path.join(base, 'viewer')
+      const id = sanitizePath(a)
+      const project = path.join(tmpDir, 'projects', id)
+      await fs.mkdir(path.join(viewer, '.git'), { recursive: true })
+      await fs.mkdir(path.join(project, 'memory'), { recursive: true })
+      await fs.writeFile(path.join(project, 'memory', 'MEMORY.md'), 'legacy')
+      if (evidence === 'two matching folders') {
+        for (const dir of [a, b]) await fs.mkdir(path.join(dir, '.git'), { recursive: true })
+      } else {
+        const records = [{ cwd: a }, { content: 'x'.repeat(70 * 1024) }, { cwd: b }]
+        await fs.writeFile(path.join(project, 'history.jsonl'), records.map(record => JSON.stringify(record)).join('\n'))
+      }
+      expect(await listProjects(viewer)).toMatchObject([{ id, label: id, isCurrent: false }])
+      const file = await request('GET', '/api/memory/file?projectId=' + encodeURIComponent(id) + '&path=MEMORY.md')
+      expect(await file.json()).toMatchObject({ file: { content: 'legacy' } })
+    },
+  )
 
   it('rejects a project directory alias to a sibling before reading or writing memory', async () => {
     const projects = path.join(tmpDir, 'projects')

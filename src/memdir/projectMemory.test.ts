@@ -8,6 +8,7 @@ import { getProjectRoot, setProjectRoot } from '../bootstrap/state.js'
 import { getProjectDir } from '../utils/sessionStoragePortable.js'
 import { scanMemoryFiles } from './memoryScan.js'
 import { getAutoMemDailyLogPath, getAutoMemEntrypoint, getAutoMemPath, isAutoMemPath } from './paths.js'
+import { resolveProjectMemory } from './projectMemory.js'
 import { getTeamMemEntrypoint } from './teamMemPaths.js'
 
 let home: string
@@ -194,6 +195,36 @@ test('a new Git repository at the same path does not inherit active project memo
   getAutoMemPath.cache.clear?.()
   expect(getAutoMemPath()).not.toBe(before)
   expect(await readFile(join(before, 'MEMORY.md'), 'utf8')).toBe('first checkout')
+})
+
+test.each(['removed', 'replaced'])('memory recovery does not label a legacy folder current after its checkout is %s', async change => {
+  const root = await realpath(await project('sample'))
+  const legacy = await legacyMemory(root)
+  const projects = dirname(getProjectDir(root))
+  const homeKey = process.platform === 'win32' ? 'USERPROFILE' : 'HOME'
+  const previousHome = process.env[homeKey]
+  try {
+    process.env[homeKey] = dirname(root)
+    setProjectRoot(root)
+    const index = getAutoMemEntrypoint()
+    if (change === 'replaced') {
+      await mkdir(dirname(index), { recursive: true })
+      await writeFile(index, 'previous checkout', { flag: 'wx' })
+    }
+    await rename(root, join(home, 'retired'))
+    if (change === 'replaced') await project('sample')
+    getAutoMemPath.cache.clear?.()
+    const before = await readdir(projects)
+    const current = resolveProjectMemory(root, projects)
+    expect(current.id).not.toBe(basename(getProjectDir(root)))
+    expect(isAutoMemPath(join(legacy, 'MEMORY.md'))).toBe(false)
+    expect(await readFile(join(legacy, 'MEMORY.md'), 'utf8')).toBe('legacy')
+    if (change === 'replaced') expect(await readFile(index, 'utf8')).toBe('previous checkout')
+    expect(await readdir(projects)).toEqual(before)
+  } finally {
+    if (previousHome === undefined) delete process.env[homeKey]
+    else process.env[homeKey] = previousHome
+  }
 })
 
 test('even a single recorded cwd cannot identify who wrote a shared legacy directory', async () => {

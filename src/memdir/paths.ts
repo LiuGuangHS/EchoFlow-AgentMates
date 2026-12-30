@@ -6,6 +6,7 @@ import {
   getProjectRoot,
 } from '../bootstrap/state.js'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from '../services/analytics/growthbook.js'
+import { isMobileSidecar } from '../utils/desktopBundledCli.js'
 import { getClaudeConfigHomeDir, isEnvDefinedFalsy, isEnvTruthy } from '../utils/envUtils.js'
 import { resolveManagedStoragePath } from '../utils/managedStoragePath.js'
 import {
@@ -192,6 +193,9 @@ function desktopProjectForOverride(override: string): string | undefined {
   const entry = process.env.ECHOFLOW_TRANSCRIPT_ENTRYPOINT
   const cwd = process.env.CALLER_DIR
   if (!cwd || !isAbsolute(cwd) || (entry !== 'claude-desktop' && entry !== 'claude-desktop-team-worker')) return
+  // The phone launcher always supplies a trailing separator. An explicit
+  // SDK path without it can normalize to the same legacy directory.
+  if (isMobileSidecar() && process.env.CLAUDE_COWORK_MEMORY_PATH_OVERRIDE !== override) return
   const slug = basename(dirname(override))
   if (!/^(?:-|[a-z]--)[a-z0-9-]*$/i.test(slug)) return
   const legacy = join(getClaudeConfigHomeDir(), 'projects', slug, AUTO_MEM_DIRNAME)
@@ -213,10 +217,10 @@ function nativeLaunchRoot(): string {
 
 // An older desktop host passes its calculated default as an environment
 // override. A real SDK override still takes precedence over trusted settings.
-export function getMemoryLaunchOptions() {
+export function getMemoryLaunchOptions(requestedCwd?: string) {
   const host = getAutoMemPathOverride()
   const desktop = host ? desktopProjectForOverride(host) : undefined
-  const cwd = desktop ?? nativeLaunchRoot()
+  const cwd = requestedCwd ?? desktop ?? nativeLaunchRoot()
   return {
     cwd,
     override: (desktop ? undefined : host) ?? getAutoMemPathSetting(cwd),

@@ -16,11 +16,16 @@ import { parseFrontmatter } from '../../utils/frontmatterParser.js'
 import { sanitizePath } from '../../utils/path.js'
 import { isMobileSidecar } from '../../utils/desktopBundledCli.js'
 import { getCwd } from '../../utils/cwd.js'
+import { relocateManagedStoragePath } from '../../utils/managedStoragePath.js'
 import { parseMemoryType } from '../../memdir/memoryTypes.js'
+import { getMemoryLaunchOptions } from '../../memdir/paths.js'
 import {
+  checkMemoryLink,
   getMemoryBaseDir,
+  matchesMemoryProject,
   memoryProjectLabel,
   parseMemorySession,
+  refreshMemorySettings,
   resolveProjectMemory,
 } from '../../memdir/projectMemory.js'
 import { resolveMobileProject } from '../services/mobileProject.js'
@@ -44,6 +49,7 @@ type MemoryProject = {
   exists: boolean
   fileCount: number
   isCurrent: boolean
+  isExplicitlySelected?: true
 }
 
 type MemoryFile = {
@@ -100,6 +106,34 @@ export async function handleMemoryApi(
   }
 }
 
+async function activeMemoryProject(
+  cwd: string,
+  current: ReturnType<typeof resolveProjectMemory>,
+  projects: string,
+) {
+  try {
+    const local = refreshMemorySettings(cwd)
+    const { override } = getMemoryLaunchOptions(cwd)
+    if (!override) return { id: current.id, explicit: false }
+    const directory = relocateManagedStoragePath(override, 'auto-memory directory')
+    const id = path.basename(path.dirname(directory))
+    // Only match an entry under this host's projects root. A custom path can
+    // have the same suffix without granting the file API access to it.
+    if (directory !== path.join(projects, id, 'memory') || !matchesMemoryProject(current, id)) return
+    if (id === current.checkoutId) return { id, explicit: false }
+
+    // An old slug is only a hint unless this launch directory explicitly
+    // selected the same managed path that the CLI will actually use.
+    if (!local || !path.isAbsolute(local) || relocateManagedStoragePath(local, 'local memory directory') !== directory) return
+    const memory = await resolveMemoryDirectory(id)
+    checkMemoryLink(memory, path.join(memory, 'MEMORY.md'))
+    return { id, explicit: true }
+  } catch {
+    // Invalid settings or a retired storage mapping cannot authorize a folder.
+    return
+  }
+}
+
 async function listMemoryProjects(cwd?: string): Promise<MemoryProject[]> {
   const currentCwd = isMobileSidecar() ? await resolveMobileProject(cwd) : cwd || getCwd()
   let entries: import('node:fs').Dirent[]
@@ -111,8 +145,15 @@ async function listMemoryProjects(cwd?: string): Promise<MemoryProject[]> {
     return []
   }
 
-  const current = resolveProjectMemory(currentCwd, projectsDir)
+  const current = resolveProjectMemory(currentCwd, projectsDir, entries)
+  if (current.id === current.legacyId) {
+    const owner = await inferProjectPathFromSessionFiles(path.join(projectsDir, current.id))
+    if (owner && owner !== current.root) current.id = current.checkoutId
+  }
   const projects = path.join(getMemoryBaseDir(), 'projects')
+  const active = entries.some(entry => entry.isDirectory() && matchesMemoryProject(current, entry.name))
+    ? await activeMemoryProject(currentCwd, current, projects)
+    : undefined
   const resolved = await Promise.all(
     entries.map(async (entry): Promise<MemoryProject | undefined> => {
       const id = entry.name
@@ -130,11 +171,13 @@ async function listMemoryProjects(cwd?: string): Promise<MemoryProject[]> {
         resolveProjectLabel(id, current, projectsDir),
       ])
       if (!files.length && memoryProjectLabel(id)) return
+      const isCurrent = id === active?.id && files.length > 0
       return {
         id,
         label,
         memoryDir: path.join(projects, id, 'memory'),
-        isCurrent: id === current.id && files.length > 0,
+        isCurrent,
+        ...(isCurrent && active?.explicit ? { isExplicitlySelected: true as const } : {}),
         exists: true,
         fileCount: files.length,
       }
@@ -330,7 +373,7 @@ async function resolveProjectLabel(
   projectsDir: string,
 ): Promise<string> {
   if (projectId === current.id) return current.root
-  if (projectId === current.legacyId) return current.legacyOwner ?? projectId
+  if (projectId === current.legacyId) return projectId
   const label = memoryProjectLabel(projectId)
   if (label) return label
 
@@ -352,8 +395,9 @@ async function inferProjectPathFromSessionFiles(projectDir: string): Promise<str
     let owner: string | undefined
     for (const entry of sessions) {
       if (!entry.isFile()) return id
-      const head = await readFileHead(path.join(projectDir, entry.name), PROJECT_LABEL_HEAD_BYTES)
-      const candidate = parseMemorySession(head)?.owner
+      const text = await readLabelSession(path.join(projectDir, entry.name))
+      if (text === undefined) return id
+      const candidate = parseMemorySession(text)?.owner
       if (!candidate || sanitizePath(candidate) !== id || (owner && owner !== candidate)) return id
       owner = candidate
     }
@@ -363,13 +407,14 @@ async function inferProjectPathFromSessionFiles(projectDir: string): Promise<str
   }
 }
 
-async function readFileHead(filePath: string, bytes: number): Promise<string> {
+async function readLabelSession(filePath: string): Promise<string | undefined> {
   const handle = await fs.open(filePath, 'r')
   try {
-    const buffer = Buffer.alloc(bytes)
-    const { bytesRead } = await handle.read(buffer, 0, bytes, 0)
-    const head = buffer.subarray(0, bytesRead).toString('utf-8')
-    return bytesRead === bytes ? head.slice(0, head.lastIndexOf('\n') + 1) : head
+    // A prefix can hide a conflicting cwd later in the same transcript.
+    const buffer = Buffer.alloc(PROJECT_LABEL_HEAD_BYTES + 1)
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0)
+    if (bytesRead > PROJECT_LABEL_HEAD_BYTES || bytesRead !== (await handle.stat()).size) return
+    return buffer.subarray(0, bytesRead).toString('utf-8')
   } finally {
     await handle.close()
   }
@@ -384,47 +429,48 @@ async function inferProjectPathFromExistingDirectory(projectId: string): Promise
     '/tmp',
   ].filter((root): root is string => Boolean(root && path.isAbsolute(root)))))
 
+  const state = { visited: 0, matches: new Set<string>() }
   for (const root of roots) {
     const resolvedRoot = path.resolve(root)
     if (!sanitizedPrefixCanMatch(projectId, sanitizePath(resolvedRoot))) continue
-    const state = { visited: 0 }
-    const match = await findDirectoryBySanitizedPath(projectId, resolvedRoot, 0, state)
-    if (match) return match.normalize('NFC')
+    await findDirectoriesBySanitizedPath(projectId, resolvedRoot, 0, state)
+    if (state.matches.size > 1 || state.visited >= PROJECT_LABEL_FS_SEARCH_NODE_LIMIT) return projectId
   }
 
-  return undefined
+  return [...state.matches][0]?.normalize('NFC')
 }
 
-async function findDirectoryBySanitizedPath(
+async function findDirectoriesBySanitizedPath(
   projectId: string,
   candidate: string,
   depth: number,
-  state: { visited: number },
-): Promise<string | undefined> {
-  if (state.visited >= PROJECT_LABEL_FS_SEARCH_NODE_LIMIT) return undefined
+  state: { visited: number; matches: Set<string> },
+): Promise<void> {
   state.visited += 1
 
   const candidateId = sanitizePath(candidate)
-  if (candidateId === projectId) return candidate
+  if (candidateId === projectId) {
+    state.matches.add(candidate)
+    return
+  }
   if (depth >= PROJECT_LABEL_FS_SEARCH_DEPTH || !sanitizedPrefixCanMatch(projectId, candidateId)) {
-    return undefined
+    return
   }
 
   let entries: import('node:fs').Dirent[]
   try {
     entries = await fs.readdir(candidate, { withFileTypes: true })
   } catch {
-    return undefined
+    return
   }
 
-  entries.sort((a, b) => a.name.localeCompare(b.name))
   for (const entry of entries) {
+    if (state.matches.size > 1 || state.visited >= PROJECT_LABEL_FS_SEARCH_NODE_LIMIT) return
     if (!entry.isDirectory() && !entry.isSymbolicLink()) continue
     const child = path.join(candidate, entry.name)
     if (!sanitizedPrefixCanMatch(projectId, sanitizePath(child))) continue
     if (entry.isSymbolicLink() && !(await directoryExists(child))) continue
-    const match = await findDirectoryBySanitizedPath(projectId, child, depth + 1, state)
-    if (match) return match
+    await findDirectoriesBySanitizedPath(projectId, child, depth + 1, state)
   }
 
   return undefined

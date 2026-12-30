@@ -80,6 +80,42 @@ describe('memoryStore request ownership', () => {
     expect(useMemoryStore.getState().selectedProjectId).toBeNull()
   })
 
+  it('follows a recovered memory only for the active project and preserves an edited recovery on reset', async () => {
+    const legacy = { ...project('C--workspace-demo', true), isExplicitlySelected: true }
+    const store = useMemoryStore.getState()
+    memoryApiMock.listProjects.mockResolvedValueOnce({ projects: [{ ...legacy, isCurrent: false }] })
+      .mockResolvedValueOnce({ projects: [legacy] })
+      .mockResolvedValue({ projects: [project(legacy.id, true)] })
+    await store.fetchProjects('C:/workspace/other')
+    expect(useMemoryStore.getState().selectedProjectId).toBeNull()
+    await store.fetchProjects('C:/workspace/demo')
+    expect(useMemoryStore.getState()).toMatchObject({ selectedProjectId: legacy.id, selectedAutomatically: true })
+    useMemoryStore.setState({ selectedFile: { ...file('MEMORY.md'), content: 'saved' }, draftContent: 'draft' })
+    await store.fetchProjects('C:/workspace/demo')
+    expect(useMemoryStore.getState()).toMatchObject({ selectedProjectId: legacy.id, draftContent: 'draft' })
+    store.updateDraft('saved')
+    await store.fetchProjects('C:/workspace/demo')
+    expect(useMemoryStore.getState()).toMatchObject({ selectedProjectId: null, selectedFile: null })
+  })
+
+  it('keeps a recovered draft on a phone switch without carrying its recovery into the new project', async () => {
+    const legacy = { ...project('-workspace-demo', true), isExplicitlySelected: true }
+    const next = project('second', true)
+    const store = useMemoryStore.getState()
+    memoryApiMock.listProjects.mockResolvedValueOnce({ projects: [legacy] })
+      .mockResolvedValue({ projects: [next] })
+    await store.fetchProjects('/workspace/demo')
+    useMemoryStore.setState({ selectedFile: { ...file('MEMORY.md'), content: 'saved' }, draftContent: 'draft' })
+    await store.fetchProjects('/workspace/second', { followCurrent: true })
+    const state = useMemoryStore.getState()
+    expect(state).toMatchObject({ selectedProjectId: legacy.id, draftContent: 'draft' })
+    expect(state.projects[0]).toMatchObject({ id: legacy.id, exists: false, isCurrent: false })
+    expect(state.projects[0]?.isExplicitlySelected).not.toBe(true)
+    store.updateDraft('saved')
+    await store.fetchProjects('/workspace/second', { followCurrent: true })
+    expect(useMemoryStore.getState()).toMatchObject({ projects: [next], selectedProjectId: next.id, selectedFile: null })
+  })
+
   it('leaves other projects available for explicit selection when the active project has no memory', async () => {
     memoryApiMock.listProjects.mockResolvedValue({ projects: [project('legacy')] })
     const store = useMemoryStore.getState()
@@ -134,6 +170,87 @@ describe('memoryStore request ownership', () => {
     store.updateDraft(previous.content)
     await store.fetchProjects('/workspace/b')
     expect(useMemoryStore.getState()).toMatchObject({ selectedProjectId: 'b', selectedFile: null })
+  })
+
+  async function openFirstProject() {
+    const original = { ...file('MEMORY.md'), content: 'original', revision: 'r1' }
+    memoryApiMock.listProjects.mockResolvedValueOnce({ projects: [project('first', true)] })
+    memoryApiMock.listFiles.mockResolvedValueOnce({ files: [original] })
+    memoryApiMock.readFile.mockResolvedValueOnce({ file: original })
+    const store = useMemoryStore.getState()
+    await store.fetchProjects('/workspace/first')
+    await store.fetchFiles('first')
+    await store.openFile('first', original.path)
+    return store
+  }
+
+  it.each(['missing', 'empty'])('keeps selection empty when phone memory is %s until manual selection', async mode => {
+    const store = await openFirstProject()
+    const projects = [project('first')]
+    if (mode === 'empty') projects.push({ ...project('second', true), fileCount: 0 })
+    memoryApiMock.listProjects.mockResolvedValue({ projects })
+
+    await store.fetchProjects('/workspace/second')
+    expect(useMemoryStore.getState()).toMatchObject({
+      projects, selectedProjectId: null, selectedFile: null, files: [], draftContent: '',
+    })
+    await store.fetchProjects('/workspace/second')
+    expect(useMemoryStore.getState().selectedProjectId).toBeNull()
+
+    store.selectProject('first')
+    await store.fetchProjects('/workspace/second')
+    expect(useMemoryStore.getState().selectedProjectId).toBe('first')
+  })
+
+  it('detaches a clean phone editor before lookup and ignores late reads even if lookup fails', async () => {
+    const store = await openFirstProject()
+    const read = deferred<{ file: ReturnType<typeof file> & { content: string } }>()
+    const lookup = deferred<{ projects: ReturnType<typeof project>[] }>()
+    memoryApiMock.readFile.mockReturnValueOnce(read.promise)
+    memoryApiMock.listProjects.mockReturnValueOnce(lookup.promise)
+    const oldRead = store.openFile('first', 'MEMORY.md')
+    const switching = store.fetchProjects('/workspace/second')
+    expect(useMemoryStore.getState()).toMatchObject({
+      projects: [], selectedProjectId: null, files: [], selectedFile: null, draftContent: '',
+      isLoadingProjects: true, isLoadingFile: false,
+    })
+    lookup.reject(new Error('offline'))
+    await switching
+    read.resolve({ file: { ...file('MEMORY.md'), content: 'stale' } })
+    await expect(oldRead).resolves.toBe(false)
+    expect(useMemoryStore.getState()).toMatchObject({
+      selectedProjectId: null, selectedFile: null, draftContent: '', error: 'offline',
+    })
+  })
+
+  it('keeps edits with their original revision owner across a phone switch and a pending save', async () => {
+    const store = await openFirstProject()
+    const save = deferred<{ file: ReturnType<typeof file> & { revision: string } }>()
+    memoryApiMock.saveFile.mockReturnValueOnce(save.promise)
+    memoryApiMock.listProjects.mockResolvedValue({ projects: [project('second', true)] })
+    memoryApiMock.listFiles.mockResolvedValue({ files: [] })
+    store.updateDraft('submitted')
+    const saving = store.saveFile()
+    // The editor temporarily matches the old disk content while a different value is in flight.
+    store.updateDraft('original')
+    await store.fetchProjects('/workspace/second')
+    expect(useMemoryStore.getState()).toMatchObject({
+      selectedProjectId: 'first', draftContent: 'original', isSaving: true,
+      projects: [{ id: 'first', exists: false, isCurrent: false }, { id: 'second', isCurrent: true }],
+    })
+    save.resolve({ file: { ...file('MEMORY.md'), revision: 'r2' } })
+    await expect(saving).resolves.toBe(true)
+    await store.fetchProjects('/workspace/second')
+    expect(useMemoryStore.getState()).toMatchObject({
+      selectedProjectId: 'first', selectedFile: { content: 'submitted', revision: 'r2' },
+      draftContent: 'original', isSaving: false,
+    })
+    memoryApiMock.saveFile.mockRejectedValueOnce(new Error('conflict'))
+    await expect(store.saveFile()).resolves.toBe(false)
+    expect(memoryApiMock.saveFile).toHaveBeenLastCalledWith(expect.objectContaining({
+      projectId: 'first', path: 'MEMORY.md', content: 'original', expectedRevision: 'r2',
+    }))
+    expect(useMemoryStore.getState().draftContent).toBe('original')
   })
 
   it('follows the current project only on request and invalidates the previous file read', async () => {

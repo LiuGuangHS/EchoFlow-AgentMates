@@ -13,7 +13,7 @@ import { cx } from '../lib/cx'
 import { formatBytes } from '../lib/formatBytes'
 import { getPhoneWorkspace } from '../lib/phoneWorkspace'
 import { isTouchH5Document } from '../lib/touchH5'
-import { useMemoryStore } from '../stores/memoryStore'
+import { canReloadMemoryProject, useMemoryStore } from '../stores/memoryStore'
 import { useSessionStore } from '../stores/sessionStore'
 import { useUIStore } from '../stores/uiStore'
 import type { MemoryFile, MemoryProject } from '../types/memory'
@@ -35,6 +35,7 @@ export function MemorySettings() {
     projects,
     files,
     selectedProjectId,
+    selectedAutomatically,
     selectedFile,
     draftContent,
     isLoadingProjects,
@@ -109,10 +110,13 @@ export function MemorySettings() {
     void fetchProjects(activeCwd, { followCurrent: !!workspace })
   }, [activeCwd, fetchProjects, workspace])
 
+  // A retained automatic selection needs a fresh lookup even at the same cwd.
+  // Check the live store too: the preceding effect starts the lookup in this commit.
+  const listProjectId = selectedAutomatically && isLoadingProjects ? null : selectedProjectId
   useEffect(() => {
-    if (!selectedProjectId) return
-    void fetchFiles(selectedProjectId)
-  }, [fetchFiles, selectedProjectId])
+    if (!listProjectId || !canReloadMemoryProject(useMemoryStore.getState(), listProjectId)) return
+    void fetchFiles(listProjectId)
+  }, [fetchFiles, listProjectId])
 
   useEffect(() => {
     if (!selectedProjectId) return
@@ -127,7 +131,8 @@ export function MemorySettings() {
 
   useEffect(() => {
     if (!selectedProjectId || selectedFile || isLoadingFiles || isLoadingFile || isLoadingProjects) return
-    if (pendingMemoryPath || error || useMemoryStore.getState().isLoadingFiles) return
+    const current = useMemoryStore.getState()
+    if (pendingMemoryPath || error || current.isLoadingFiles || !canReloadMemoryProject(current, selectedProjectId)) return
     const firstFile = files[0]
     if (firstFile) {
       void openFile(selectedProjectId, firstFile.path)
@@ -161,12 +166,20 @@ export function MemorySettings() {
     setPendingMemoryPath,
   ])
 
-  const handleRefresh = () => requestDiscard(() => {
-    void fetchProjects(activeCwd)
-    if (selectedProjectId) {
+  const handleRefresh = () => requestDiscard(async () => {
+    const lookup = fetchProjects(activeCwd)
+    if (!selectedProjectId) return
+    if (selectedAutomatically) {
+      // The list effect follows the validated project. Only reread the body
+      // if the same file and draft still own the refresh after the lookup.
+      await lookup
+      const current = useMemoryStore.getState()
+      if (!current.selectedAutomatically || !canReloadMemoryProject(current, selectedProjectId) || current.isLoadingFile ||
+          current.selectedFile !== selectedFile || current.draftContent !== draftContent) return
+    } else {
       void fetchFiles(selectedProjectId)
-      if (selectedFile) void openFile(selectedProjectId, selectedFile.path)
     }
+    if (selectedFile) void openFile(selectedProjectId, selectedFile.path)
   })
 
   const handleProjectToggle = (projectId: string) => {

@@ -6,9 +6,17 @@ import * as nativePath from 'node:path'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { isMobileSidecar } from '../utils/desktopBundledCli.js'
 import { getClaudeConfigHomeDir } from '../utils/envUtils.js'
+import { isENOENT } from '../utils/errors.js'
+import { readFileSync } from '../utils/fileRead.js'
 import { findNativeGitRoot, resolveCanonicalNativeGitRoot } from '../utils/git/projectRoot.js'
+import { safeParseJSONWithoutCache } from '../utils/json.js'
 import { resolveManagedStoragePath } from '../utils/managedStoragePath.js'
 import { sanitizePath } from '../utils/path.js'
+import { getManagedSettingsDropInDir } from '../utils/settings/managedPath.js'
+import { getSettingsFilePathForSource, getSettingsForSource } from '../utils/settings/settings.js'
+import { getCachedParsedFile, setCachedParsedFile, setCachedSettingsForSource } from '../utils/settings/settingsCache.js'
+import { SettingsSchema } from '../utils/settings/types.js'
+import { filterInvalidPermissionRules, formatZodError } from '../utils/settings/validation.js'
 
 export function getMemoryBaseDir(): string {
   const remote = process.env.CLAUDE_CODE_REMOTE_MEMORY_DIR
@@ -64,6 +72,14 @@ export function memoryProjectLabel(id: string): string | undefined {
   return isAbsolute(label) && digest(label) === match[1] ? label : id
 }
 
+// Recovery accepts the native spelling used by older desktop launches as
+// well as the NFC slug. A labelled checkout must describe this exact root.
+export function matchesMemoryProject(project: ReturnType<typeof projectMemoryIdentity>, id: string): boolean {
+  if (id === project.legacyId || id === sanitizePath(project.root) || id === project.prefix) return true
+  if (!id.startsWith(project.prefix + '~')) return false
+  return memoryProjectLabel(id) === project.root || /^v2-[a-f0-9]{24}$/.test(id.slice(project.prefix.length + 1))
+}
+
 // A project alias could borrow another project's entire memory. An alias
 // within a project (e.g. memory -> saved-memory) is still supported.
 export function checkMemoryLink(parent: string, child: string): void {
@@ -84,9 +100,71 @@ export function checkProjectMemoryDirectory(project: string): void {
   checkMemoryLink(project, memory)
 }
 
+// A local recovery belongs to the launch directory, never to a linked settings file.
+export function checkMemoryLocalSettings(file: string) {
+  const parent = lstatSync(dirname(file), { throwIfNoEntry: false })
+  if (parent && !parent.isDirectory()) throw new Error('Choose a regular local settings directory.')
+  const entry = lstatSync(file, { throwIfNoEntry: false })
+  if (entry && (!entry.isFile() || entry.nlink !== 1)) {
+    throw new Error('Choose a regular local settings file.')
+  }
+  return entry
+}
+
+// Even a missing settings file is cached by path. A CLI in another process
+// can save or remove the choice without notifying this process.
+function refreshCachedMemoryFile(file: string) {
+  if (getCachedParsedFile(file)) {
+    try {
+      const text = readFileSync(file)
+      const raw = text.trim() ? safeParseJSONWithoutCache(text, false) : {}
+      const { data, warnings } = filterInvalidPermissionRules(raw, file)
+      const parsed = SettingsSchema().safeParse(data)
+      setCachedParsedFile(file, parsed.success
+        ? { settings: parsed.data, errors: warnings }
+        : { settings: null, errors: [...warnings, ...formatZodError(parsed.error, file)] })
+    } catch (error) {
+      if (!isENOENT(error)) throw error
+      setCachedParsedFile(file, { settings: null, errors: [] })
+    }
+  }
+}
+
+function refreshMemorySource(source: 'localSettings' | 'userSettings' | 'flagSettings' | 'policySettings', cwd: string) {
+  const file = getSettingsFilePathForSource(source, cwd)
+  if (file) refreshCachedMemoryFile(file)
+  if (source === 'policySettings') {
+    // The policy loader merges these files over managed-settings.json. Recheck
+    // cached fragments too, leaving precedence and discovery to the loader.
+    const dir = getManagedSettingsDropInDir()
+    if (statSync(dir, { throwIfNoEntry: false })?.isDirectory()) {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        if ((entry.isFile() || entry.isSymbolicLink()) && entry.name.endsWith('.json') && !entry.name.startsWith('.')) {
+          refreshCachedMemoryFile(join(dir, entry.name))
+        }
+      }
+    }
+  }
+  const settings = getSettingsForSource(source, cwd)
+  // Local entries are keyed by launch directory, never install one as the
+  // process-wide local settings of a different project.
+  if (source !== 'localSettings') setCachedSettingsForSource(source, settings)
+  return settings?.autoMemoryDirectory
+}
+
+export function refreshMemorySettings(cwd: string) {
+  checkMemoryLocalSettings(getSettingsFilePathForSource('localSettings', cwd)!)
+  refreshMemorySource('policySettings', cwd)
+  const local = refreshMemorySource('localSettings', cwd)
+  const flag = refreshMemorySource('flagSettings', cwd)
+  if (local === undefined && flag === undefined) refreshMemorySource('userSettings', cwd)
+  return local
+}
+
 // Preserve the historical settings list's current-project hint only for
 // simple, unambiguous paths. This hint never selects a CLI memory directory.
 function uniquePlainPath(root: string): boolean {
+  if (!statSync(root, { throwIfNoEntry: false })?.isDirectory()) return false
   const home = process.platform === 'win32' ? process.env.USERPROFILE : process.env.HOME
   let parent = realpathSync.native(home || homedir())
   const parts = relative(parent, root).split(sep)
@@ -124,13 +202,17 @@ export function parseMemorySession(text: string) {
   if (owner) return { owner }
 }
 
-export function resolveProjectMemory(cwd: string, projects: string) {
-  const { root, id, legacyId } = projectMemoryIdentity(cwd)
-  const current = { root, id, legacyId, legacyOwner: undefined }
+export function resolveProjectMemory(cwd: string, projects: string, entries?: nativeFs.Dirent[]) {
+  const project = projectMemoryIdentity(cwd)
+  const { root, id, legacyId } = project
+  const current = { ...project, checkoutId: id }
   try {
+    // A previous physical checkout at this path invalidates the old display hint.
     if (!lstatSync(join(projects, id), { throwIfNoEntry: false }) &&
         lstatSync(join(projects, legacyId), { throwIfNoEntry: false })?.isDirectory() &&
-        uniquePlainPath(root)) {
+        uniquePlainPath(root) &&
+        !(entries ?? readdirSync(projects, { withFileTypes: true })).some(entry =>
+          entry.isDirectory() && entry.name.startsWith(project.prefix + '~v2-'))) {
       return { ...current, id: legacyId }
     }
   } catch {

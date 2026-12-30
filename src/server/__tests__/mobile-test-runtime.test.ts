@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path'
 import { createQualityGateSandbox, realUserConfigDir } from '../../../scripts/quality-gate/sandbox.js'
 import { startMockLlmServer } from '../../../scripts/quality-gate/mock-llm/server.js'
 import { resolveClaudeCliLauncher } from '../../utils/desktopBundledCli.js'
+import { projectMemoryIdentity } from '../../memdir/projectMemory.js'
 import { sanitizePath } from '../../utils/path.js'
 import { withTimeout } from '../../utils/sleep.js'
 import { createMobileRuntimeAccess } from '../localAccessAuth.js'
@@ -305,7 +306,7 @@ test('phone project history and memory keep named directories separate inside a 
       const session = await createPhoneSession([
         { type: 'user', message: { role: 'user', content: 'Notes for ' + name } },
       ], workDir)
-      const projectId = sanitizePath(workDir)
+      const { id: projectId } = projectMemoryIdentity(workDir)
       const saved = await fetch(base + '/api/memory/file', {
         method: 'PUT', headers, body: JSON.stringify({ projectId, path: 'MEMORY.md', content: name, createOnly: true }),
       })
