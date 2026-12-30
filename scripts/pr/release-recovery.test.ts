@@ -1,7 +1,8 @@
 import { expect, test } from 'bun:test'
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { zipSync } from 'fflate'
 import { parse } from 'yaml'
 import { desktopNames, inspectPair, switchRepairAssets, verifyInventory } from '../release-windows-repair'
 
@@ -18,6 +19,7 @@ test('the staged release reports the actual coverage base independently of the f
   expect(jobs['release-verify-gate'].outputs.coverage_base_sha).toBe('${{ needs.verify-full-quality.outputs.coverage_base_sha }}')
   const report = jobs['publish-release'].steps.find((step: { name?: string }) => step.name === 'Report release comparison ranges')
   expect(report.env.COVERAGE_BASE_SHA).toBe('${{ needs.release-verify-gate.outputs.coverage_base_sha }}')
+  expect(report.env.PREVIOUS_RELEASE).toBe('${{ needs.release-contract.outputs.previous }}')
   const root = mkdtempSync(join(tmpdir(), 'release-comparison-'))
   const summary = join(root, 'summary')
   const coverageBase = 'a'.repeat(40)
@@ -26,10 +28,10 @@ test('the staged release reports the actual coverage base independently of the f
   try {
     mkdirSync(join(root, 'artifacts/evidence'), { recursive: true })
     const run = (sha: string) => {
-      writeFileSync(join(root, 'artifacts/evidence/previous.json'), JSON.stringify({ previous_release_sha: previous, candidate_sha: sha }))
       return Bun.spawnSync(['bash', '-euo', 'pipefail', '-c', report.run], {
         cwd: root, env: {
           PATH: process.env.PATH, HOME: root, COVERAGE_BASE_SHA: coverageBase, RELEASE_SHA: candidate,
+          RUNNER_TEMP: root, PREVIOUS_RELEASE: JSON.stringify({ previous_release_sha: previous, candidate_sha: sha }),
           GITHUB_REPOSITORY: 'fixture/repo', GITHUB_STEP_SUMMARY: summary,
         },
       })
@@ -71,10 +73,12 @@ test('official staging stops at a draft until a main dispatch approves its recei
   expect(jobs['release-mobile'].with.release_tag).toBe('${{ needs.promote-release.outputs.release_tag }}')
 })
 
-test('promotion verifies receipt provenance and all remote bytes before changing the draft', () => {
+function promotionFixture(directory: string) {
   const script = workflow().jobs['promote-release']?.steps.find((step: { id?: string }) => step.id === 'promote')?.run
   expect(typeof script).toBe('string')
-  const directory = mkdtempSync(join(tmpdir(), 'release-promotion-'))
+  mkdirSync(join(directory, 'desktop'))
+  symlinkSync(join(process.cwd(), 'desktop/scripts'), join(directory, 'desktop/scripts'), 'junction')
+  symlinkSync(join(process.cwd(), 'scripts'), join(directory, 'scripts'), 'junction')
   const output = join(directory, 'output')
   const log = join(directory, 'gh.log')
   const sha = '1'.repeat(40)
@@ -83,73 +87,272 @@ test('promotion verifies receipt provenance and all remote bytes before changing
   const tag = 'v1.2.3'
   const metadata = { name: 'EchoFlow AgentMates v1.2.3', body: 'First line.\n\nSecond line.\n', prerelease: false }
   const release = { id: 42, tag_name: tag, draft: true, ...metadata }
-  const assets = [
-    { name: 'fixture.exe', digest, state: 'uploaded' },
-    { name: 'latest.yml', digest, state: 'uploaded' },
-  ]
+  const assets = desktopNames.map(name => name.replace('0.8.0', '1.2.3')).sort()
+    .map(name => ({ name, digest, state: 'uploaded' }))
   const sourceRun = { id: 123, run_attempt: 2, head_sha: head, head_branch: 'main', status: 'completed', conclusion: 'success', event: 'push', path: '.github/workflows/release-please.yml', repository: { id: 7 }, head_repository: { id: 7 } }
-  const receipt = { run_id: 123, run_attempt: 2, workflow_sha: head, release_id: 42, tag, release_sha: sha, metadata, assets }
-  try {
-    writeFileSync(join(directory, 'gh'), `#!/usr/bin/env bash
+  const legacy = { run_id: 123, run_attempt: 2, workflow_sha: head, release_id: 42, tag, release_sha: sha, metadata, assets }
+  const comparison = { candidate_sha: sha, previous_release_sha: '6'.repeat(40), coverage_base_sha: '7'.repeat(40) }
+  const receipt = { ...legacy, schema_version: 1, comparison }
+  const previous = {
+    id: 41, tag_name: 'v1.2.2', draft: false, prerelease: false, run_id: 123, candidate_version: '1.2.3',
+    candidate_sha: sha, previous_release_sha: comparison.previous_release_sha, candidate_draft_id: 42,
+    assets: [] as { name: string, state: string, digest: string }[],
+  }
+  const reports: Record<string, unknown> = { previous, comparison }
+  for (const arch of ['x64', 'arm64']) {
+    for (const [platform, suffix] of [
+      ['windows', 'win-' + arch + '.exe'], ['macos', 'mac-' + arch + '.dmg'],
+      ['linux', 'linux-' + (arch === 'x64' ? 'x86_64' : arch) + '.AppImage'],
+    ] as const) {
+      const target = platform + '-' + arch
+      const name = 'EchoFlow-AgentMates-1.2.2-' + suffix
+      const previousSha256 = new Bun.CryptoHasher('sha256').update(name).digest('hex')
+      previous.assets.push({ name, state: 'uploaded', digest: 'sha256:' + previousSha256 })
+      reports['upgrade-' + target] = {
+        schemaVersion: 1, status: 'passed', target, nativeArch: arch, releaseSha: sha, runId: 123,
+        runAttempt: target === 'linux-arm64' ? 2 : 1, previousVersion: '1.2.2', previousReportedVersion: '1.2.2',
+        previousSha256, installerSha256: digest.slice(7), upgradedVersion: '1.2.3', relaunchVersion: '1.2.3',
+        sessionId: crypto.randomUUID(), messageId: crypto.randomUUID(), sessionReopened: true, contentVerified: true,
+        ...(platform === 'windows' && { source: { name, version: '1.2.2', sha256: previousSha256 } }),
+      }
+    }
+  }
+  writeFileSync(join(directory, 'gh'), `#!/usr/bin/env bash
 set -eu
 printf '%s\\n' "$*" >> "$GH_LOG"
 case "$*" in
   'api repos/fixture/release/actions/artifacts/456') printf '%s' "$ARTIFACT" ;;
   'api repos/fixture/release/actions/runs/123') printf '%s' "$SOURCE_RUN" ;;
   'api repos/fixture/release/actions/artifacts/456/zip') base64 --decode <<< "$ARCHIVE" ;;
-  'api repos/fixture/release/releases/42') printf '%s' "$RELEASE" ;;
+  'api repos/fixture/release/releases/41') printf '%s' "$REMOTE_PREVIOUS" ;;
+  'api repos/fixture/release/releases/42')
+    if grep -q -- '--method PATCH' "$GH_LOG"; then
+      if [[ "$DRIFT" == patch-metadata ]]; then jq '.name = "edited"' <<< "$PUBLISHED_RELEASE"
+      else printf '%s' "$PUBLISHED_RELEASE"; fi
+    elif [[ "$DRIFT" == latest-metadata ]] && grep -q '/releases/latest' "$GH_LOG"; then
+      jq '.body = "edited"' <<< "$RELEASE"
+    else printf '%s' "$RELEASE"; fi ;;
   'api repos/fixture/release/releases/latest')
     if [[ "$LATEST_STATUS" != 200 ]]; then
       printf 'gh: fixture failure (HTTP %s)\\n' "$LATEST_STATUS" >&2
       exit 1
     fi
     printf '%s' "$LATEST_RELEASE" ;;
-  'api repos/fixture/release/releases/42/assets?per_page=100 --paginate --slurp') printf '%s' "$ASSETS" ;;
+  'api repos/fixture/release/releases/42/assets?per_page=100 --paginate --slurp')
+    if { [[ "$DRIFT" == latest-assets ]] && grep -q '/releases/latest' "$GH_LOG"; } ||
+        { [[ "$DRIFT" == patch-assets ]] && grep -q -- '--method PATCH' "$GH_LOG"; } ||
+        { [[ "$DRIFT" == public-assets ]] && grep -q '/releases/42$' "$GH_LOG"; }; then
+      jq '.[0][0].digest = ("sha256:" + ("b"*64))' <<< "$ASSETS"
+    else printf '%s' "$ASSETS"; fi ;;
   'api repos/fixture/release/git/ref/tags/v1.2.3') printf '%s' "$TAG_REF" ;;
   "api repos/fixture/release/git/tags/$TAG_OBJECT_SHA") printf '%s' "$TAG_OBJECT" ;;
+  'api repos/fixture/release/git/ref/tags/v1.2.2') printf '%s' "$PREVIOUS_REF" ;;
+  "api repos/fixture/release/git/tags/$PREVIOUS_OBJECT_SHA") printf '%s' "$PREVIOUS_TARGET" ;;
   'api --method PATCH repos/fixture/release/releases/42 -F draft=false'*)
     [[ "$PATCH_RESPONSE_LOST" != true ]] || exit 17
     printf '%s' "$PUBLISHED_RELEASE" ;;
   *) exit 88 ;;
 esac
 `)
-    chmodSync(join(directory, 'gh'), 0o755)
-    const run = (overrides: Record<string, string> = {}, contents = receipt) => {
-      for (const file of [output, log]) writeFileSync(file, '')
-      // The GitHub Actions digest covers the ZIP bytes, not the JSON member.
-      writeFileSync(join(directory, 'desktop-release-receipt.json'), JSON.stringify(contents))
-      const archive = Bun.spawnSync(['python3', '-I', '-m', 'zipfile', '-c', 'receipt.zip', 'desktop-release-receipt.json'], { cwd: directory })
-      expect(archive.exitCode, archive.stderr.toString()).toBe(0)
-      const bytes = readFileSync(join(directory, 'receipt.zip'))
-      const metadata = { id: 456, name: 'desktop-release-receipt-2', expired: false,
-        digest: `sha256:${new Bun.CryptoHasher('sha256').update(bytes).digest('hex')}`,
-        workflow_run: { id: 123, repository_id: 7, head_repository_id: 7, head_sha: head, head_branch: 'main' } }
-      const result = Bun.spawnSync(['bash', '-e', '-o', 'pipefail', '-c', script], {
-        cwd: directory, env: {
-          PATH: `${directory}:${process.env.PATH}`, HOME: directory, CLAUDE_CONFIG_DIR: directory,
-          RUNNER_TEMP: directory, GITHUB_REPOSITORY: 'fixture/release', GITHUB_REPOSITORY_ID: '7', GITHUB_OUTPUT: output,
-          RELEASE_TAG: tag, RELEASE_SHA: sha, STAGED_ARTIFACT_ID: '456', GH_LOG: log,
-          ARTIFACT: JSON.stringify(metadata), SOURCE_RUN: JSON.stringify(sourceRun), ARCHIVE: bytes.toString('base64'),
-          RELEASE: JSON.stringify(release), ASSETS: JSON.stringify([[assets[1]], [assets[0]]]),
-          TAG_REF: JSON.stringify({ object: { type: 'tag', sha: '3'.repeat(40) } }), TAG_OBJECT_SHA: '3'.repeat(40),
-          TAG_OBJECT: JSON.stringify({ object: { type: 'commit', sha } }),
-          LATEST_STATUS: '200', LATEST_RELEASE: JSON.stringify({ id: 41, tag_name: 'v1.2.2', draft: false, prerelease: false }),
-          PATCH_RESPONSE_LOST: 'false', PUBLISHED_RELEASE: JSON.stringify({ ...release, draft: false }), ...overrides,
-        },
+  chmodSync(join(directory, 'gh'), 0o755)
+  const run = (overrides: Record<string, string> = {}, contents: unknown = receipt, evidence: Record<string, unknown> = reports) => {
+    for (const file of [output, log]) writeFileSync(file, '')
+    // The GitHub Actions digest covers the ZIP bytes, not the JSON member.
+    const bytes = Buffer.from(zipSync({
+      'desktop-release-receipt.json': Buffer.from(JSON.stringify(contents)),
+      ...Object.fromEntries(Object.entries(evidence).map(([name, data]) => ['evidence/' + name + '.json', Buffer.from(JSON.stringify(data))])),
+    }))
+    const metadata = { id: 456, name: 'desktop-release-receipt-2', expired: false,
+      digest: `sha256:${new Bun.CryptoHasher('sha256').update(bytes).digest('hex')}`,
+      workflow_run: { id: 123, repository_id: 7, head_repository_id: 7, head_sha: head, head_branch: 'main' } }
+    const result = Bun.spawnSync(['bash', '-e', '-o', 'pipefail', '-c', script], {
+      cwd: directory, env: {
+        PATH: `${directory}:${process.env.PATH}`, HOME: directory, CLAUDE_CONFIG_DIR: directory,
+        RUNNER_TEMP: directory, GITHUB_REPOSITORY: 'fixture/release', GITHUB_REPOSITORY_ID: '7', GITHUB_OUTPUT: output,
+        RELEASE_TAG: tag, RELEASE_SHA: sha, STAGED_ARTIFACT_ID: '456', GH_LOG: log,
+        ARTIFACT: JSON.stringify(metadata), SOURCE_RUN: JSON.stringify(sourceRun), ARCHIVE: bytes.toString('base64'),
+        RELEASE: JSON.stringify(release), ASSETS: JSON.stringify([assets.slice(1), [assets[0]]]), DRIFT: '',
+        TAG_REF: JSON.stringify({ object: { type: 'tag', sha: '3'.repeat(40) } }), TAG_OBJECT_SHA: '3'.repeat(40),
+        TAG_OBJECT: JSON.stringify({ object: { type: 'commit', sha } }),
+        PREVIOUS_REF: JSON.stringify({ object: { type: 'tag', sha: '8'.repeat(40) } }), PREVIOUS_OBJECT_SHA: '8'.repeat(40),
+        PREVIOUS_TARGET: JSON.stringify({ object: { type: 'commit', sha: previous.previous_release_sha } }),
+        LATEST_STATUS: '200', LATEST_RELEASE: JSON.stringify({ id: 41, tag_name: 'v1.2.2', draft: false, prerelease: false }),
+        REMOTE_PREVIOUS: JSON.stringify(previous),
+        PATCH_RESPONSE_LOST: 'false', PUBLISHED_RELEASE: JSON.stringify({ ...release, draft: false }), ...overrides,
+      },
+    })
+    return { code: result.exitCode, stderr: result.stderr.toString(), log: readFileSync(log, 'utf8'), output: readFileSync(output, 'utf8') }
+  }
+  return { run, release, receipt, legacy, previous, reports, tag, assets, sourceRun, metadata, sha, head }
+}
+
+test.each(['latest-assets', 'latest-metadata', 'patch-assets', 'patch-metadata', 'public-assets'])(
+  'promotion withholds delivery on remote drift: %s', scenario => {
+    const directory = mkdtempSync(join(tmpdir(), 'release-promotion-'))
+    try {
+      const { run, release, assets } = promotionFixture(directory)
+      expect(assets).toHaveLength(21)
+      const result = run({
+        DRIFT: scenario, RELEASE: JSON.stringify({ ...release, draft: scenario !== 'public-assets' }),
       })
-      return { code: result.exitCode, stderr: result.stderr.toString(), log: readFileSync(log, 'utf8'), output: readFileSync(output, 'utf8') }
+      expect(result.log.match(/--method PATCH/g) ?? []).toHaveLength(scenario.startsWith('patch-') ? 1 : 0)
+      expect(result.output).toBe('')
+      expect(result.code).not.toBe(0)
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
     }
+  })
+
+test('desktop promotion peels the previous tag and stops before publishing on drift', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'release-previous-tag-'))
+  try {
+    const { run, previous } = promotionFixture(directory)
+    for (const object of [
+      { type: 'commit', sha: '9'.repeat(40) },
+      { type: 'tree', sha: previous.previous_release_sha },
+      { type: 'tag', sha: '8'.repeat(40) },
+    ]) {
+      const result = run({ PREVIOUS_TARGET: JSON.stringify({ object }) })
+      expect(result.log).not.toContain('--method')
+      expect(result.output).toBe('')
+      expect(result.code).not.toBe(0)
+    }
+    const valid = run()
+    expect(valid.code, valid.stderr).toBe(0)
+    expect(valid.log).toContain('/git/tags/' + '8'.repeat(40))
+    expect(valid.log.match(/--method PATCH/g)).toHaveLength(1)
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test('desktop promotion checks the frozen previous installers even for a historical backfill', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'release-backfill-'))
+  try {
+    const { run, previous, release, tag } = promotionFixture(directory)
+    const [installer, ...others] = previous.assets
+    const backups = ['.original', '.before-workspace'].map(suffix => ({
+      ...installer, name: installer!.name + suffix, digest: 'sha256:' + 'c'.repeat(64),
+    }))
+    const backfill = { LATEST_RELEASE: JSON.stringify({ id: 55, tag_name: 'v1.2.10', draft: false, prerelease: false }) }
+    const valid = run({ ...backfill, REMOTE_PREVIOUS: JSON.stringify({ ...previous, assets: [...backups, ...others, installer] }) })
+    expect(valid.code, valid.stderr).toBe(0)
+    expect(valid.log).toContain('make_latest=false')
+    const replacement = { ...installer, digest: 'sha256:' + 'b'.repeat(64) }
+    for (const change of [
+      { assets: [...others, replacement, { ...installer, name: installer!.name + '.before-workspace' }] },
+      { assets: [...others, ...backups] }, { assets: [...previous.assets, installer] },
+      { assets: [...others, { ...installer, state: 'starter' }] },
+      { id: 40 }, { tag_name: 'v1.2.1' }, { draft: true }, { prerelease: true },
+    ]) {
+      const result = run({ ...backfill, REMOTE_PREVIOUS: JSON.stringify({ ...previous, ...change }) })
+      expect(result.code, JSON.stringify(change)).not.toBe(0)
+      expect(result.log).not.toContain('--method')
+      expect(result.output).toBe('')
+    }
+    const resumed = run({ RELEASE: JSON.stringify({ ...release, draft: false }), REMOTE_PREVIOUS: 'null' })
+    expect(resumed.code, resumed.stderr).toBe(0)
+    expect(resumed.log).not.toMatch(/--method|releases\/41/)
+    expect(resumed.output).toBe('release_tag=' + tag + '\n')
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test('desktop promotion requires six matching reports and the complete frozen installer set', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'release-promotion-'))
+  try {
+    const { run, receipt, previous, reports } = promotionFixture(directory)
+    const valid = run()
+    expect(valid.code, valid.stderr).toBe(0)
+    expect(valid.log.match(/--method PATCH/g)).toHaveLength(1)
+    const windows = reports['upgrade-windows-x64'] as Record<string, unknown>
+    const missing = { ...reports }
+    delete missing['upgrade-macos-arm64']
+    for (const changed of [
+      { previous, comparison: receipt.comparison }, missing,
+      { ...reports, previous: { ...previous, assets: previous.assets.slice(1) } },
+      { ...reports, 'upgrade-windows-x64': { ...windows, contentVerified: false } },
+      { ...reports, 'upgrade-windows-x64': { ...windows, previousSha256: '8'.repeat(64) } },
+      { ...reports, 'upgrade-windows-x64': { ...windows, runAttempt: 3 } },
+      { ...reports, 'upgrade-extra': windows },
+    ]) {
+      const rejected = run({}, receipt, changed)
+      expect(rejected.log).not.toContain('--method')
+      expect(rejected.output).toBe('')
+      expect(rejected.code).not.toBe(0)
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test('receipts predating draft binding retain their original promotion and recovery behavior', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'legacy-release-'))
+  try {
+    const { run, release, legacy, reports, previous, tag } = promotionFixture(directory)
+    const historical = { ...reports, previous: { ...previous, candidate_draft_id: undefined } }
+    for (const evidence of [{}, historical]) {
+      const draft = run({}, legacy, evidence)
+      expect(draft.code, draft.stderr).toBe(0)
+      expect(draft.log.match(/--method PATCH/g)).toHaveLength(1)
+      expect(draft.output).toBe('release_tag=' + tag + '\n')
+      const read = run({ RELEASE: JSON.stringify({ ...release, draft: false }) }, legacy, evidence)
+      expect(read.code, read.stderr).toBe(0)
+      expect(read.log).not.toContain('--method')
+      expect(read.output).toBe('release_tag=' + tag + '\n')
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test.each(['missing', 'coverage', 'previous', 'draft', 'downgrade', 'future'])('promotion binds archived comparison evidence: %s', scenario => {
+  const directory = mkdtempSync(join(tmpdir(), 'release-promotion-'))
+  try {
+    const { run, receipt: bound, previous, reports, legacy } = promotionFixture(directory)
+    const comparison = bound.comparison
+    const valid = run()
+    expect(valid.code, valid.stderr).toBe(0)
+    expect(valid.output).toBe('release_tag=v1.2.3\n')
+    const evidence = { ...reports }
+    if (scenario === 'missing') delete evidence.comparison
+    if (scenario === 'coverage') evidence.comparison = { ...comparison, coverage_base_sha: '9'.repeat(40) }
+    if (scenario === 'previous') evidence.previous = { ...previous, previous_release_sha: '8'.repeat(40) }
+    if (scenario === 'draft') evidence.previous = { ...previous, candidate_draft_id: 43 }
+    if (scenario === 'future') bound.schema_version = 2
+    const invalid = run({}, scenario === 'downgrade' ? legacy : bound, evidence)
+    expect(invalid.log).not.toContain('--method')
+    expect(invalid.output).toBe('')
+    expect(invalid.code).not.toBe(0)
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test('promotion verifies receipt provenance and all remote bytes before changing the draft', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'release-promotion-'))
+  try {
+    const { run, release, receipt, legacy, tag, assets, sourceRun, metadata, head } = promotionFixture(directory)
     const valid = run()
     expect(valid.code, valid.stderr).toBe(0)
     expect(valid.output).toBe(`release_tag=${tag}\n`)
     const patch = 'api --method PATCH repos/fixture/release/releases/42 -F draft=false'
-    expect(valid.log.trim().split('\n').at(-1)).toBe(`${patch} -f make_latest=true`)
+    const mutations = (log: string) => log.split('\n').filter(line => line.includes('--method'))
+    expect(mutations(valid.log)).toEqual([`${patch} -f make_latest=true`])
+    const previous = { candidate_sha: receipt.release_sha, previous_release_sha: '6'.repeat(40), candidate_version: '1.2.3', run_id: 123 }
+    const comparison = { candidate_sha: previous.candidate_sha, previous_release_sha: previous.previous_release_sha, coverage_base_sha: '7'.repeat(40) }
+    const historical = run({}, legacy, { previous, comparison })
+    expect(historical.code, historical.stderr).toBe(0)
+    const partial = run({}, legacy, { previous })
+    expect(partial.log).not.toContain('--method')
+    expect(partial.code).not.toBe(0)
     const backfill = run({ LATEST_RELEASE: JSON.stringify({ id: 55, tag_name: 'v1.2.10', draft: false, prerelease: false }) })
     expect(backfill.code, backfill.stderr).toBe(0)
-    expect(backfill.log.trim().split('\n').at(-1)).toBe(`${patch} -f make_latest=false`)
+    expect(mutations(backfill.log)).toEqual([`${patch} -f make_latest=false`])
     const first = run({ LATEST_STATUS: '404' })
     expect(first.code, first.stderr).toBe(0)
-    expect(first.log.trim().split('\n').at(-1)).toBe(`${patch} -f make_latest=true`)
+    expect(mutations(first.log)).toEqual([`${patch} -f make_latest=true`])
     for (const overrides of [{ LATEST_STATUS: '500' }, { LATEST_RELEASE: '{"tag_name":"v1.2.10"}' }]) {
       const uncertain = run(overrides)
       expect(uncertain.code).not.toBe(0)
@@ -166,8 +369,8 @@ esac
     }
     for (const changed of [
       [], [assets[0]], [...assets, { ...assets[0], name: 'extra.exe' }],
-      [assets[0], { ...assets[1], digest: `sha256:${'b'.repeat(64)}` }],
-      [assets[0], { ...assets[1], digest: null }], [assets[0], { ...assets[1], state: 'starter' }],
+      [...assets.slice(0, -1), { ...assets.at(-1), digest: `sha256:${'b'.repeat(64)}` }],
+      [...assets.slice(0, -1), { ...assets.at(-1), digest: null }], [...assets.slice(0, -1), { ...assets.at(-1), state: 'starter' }],
     ]) {
       const result = run({ ASSETS: JSON.stringify([changed]) })
       expect(result.code, JSON.stringify(changed)).not.toBe(0)
@@ -204,7 +407,7 @@ esac
     const lostResponse = run({ PATCH_RESPONSE_LOST: 'true' })
     expect(lostResponse.code).not.toBe(0)
     expect(lostResponse.output).toBe('')
-    expect(lostResponse.log).toContain('--method PATCH')
+    expect(mutations(lostResponse.log)).toEqual([`${patch} -f make_latest=true`])
     const reconciled = run({ RELEASE: JSON.stringify({ ...release, draft: false }) })
     expect(reconciled.code, reconciled.stderr).toBe(0)
     expect(reconciled.output).toBe(`release_tag=${tag}\n`)
@@ -224,7 +427,10 @@ test('release recovery uses the main trusted publisher without creating a new ve
   expect(jobs['resolve-release'].if).toBe("github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.windows_repair && !inputs.desktop_repair")
   expect(jobs['publish-release'].if).toBe("always() && needs.resolve-release.result == 'success' && !inputs.staged_artifact_id")
   expect(jobs['publish-release'].uses).toBe('./.github/workflows/release-desktop.yml')
-  expect(jobs['publish-release'].with).toMatchObject({ official_release: true, draft: false })
+  expect(jobs['resolve-release'].outputs.release_id).toBe('${{ steps.resolve.outputs.release_id }}')
+  expect(jobs['publish-release'].with).toMatchObject({
+    official_release: true, draft: false, release_id: '${{ needs.resolve-release.outputs.release_id }}',
+  })
   const resolver = jobs['resolve-release'].steps.find((step: { id?: string }) => step.id === 'resolve')
   expect(resolver.env.PREPARE_DRAFT).toBe('${{ inputs.prepare_draft }}')
   expect(resolver.env.EXPECTED_SHA).toBe('${{ inputs.release_sha }}')
@@ -333,6 +539,62 @@ test('official recovery preserves signed macOS notarization and Gatekeeper check
   expect(step('Warn macOS notarization skipped').if).toContain('inputs.official_release != true')
 })
 
+test('release preparation pins a unique draft ID and never recreates a missing draft on retry', () => {
+  const script = workflow().jobs['resolve-release'].steps.find((step: { id?: string }) => step.id === 'resolve').run
+  const root = mkdtempSync(join(tmpdir(), 'release-prepare-'))
+  const output = join(root, 'output')
+  const writes = join(root, 'writes')
+  try {
+    writeFileSync(join(root, 'git'), `#!/bin/bash
+case "$*" in
+  'merge-base '*) exit 0 ;;
+  'show-ref '*) [[ "$TAG_EXISTS" == true ]] ;;
+  'show '*:desktop/package.json) echo '{"version":"1.2.3"}' ;;
+  'show '*:release-notes/v1.2.3.md) echo fixture ;;
+  'rev-parse '*) echo "$EXPECTED_SHA" ;;
+  *) exit 88 ;;
+esac
+`, { mode: 0o700 })
+    writeFileSync(join(root, 'gh'), `#!/bin/bash
+case "$1 $2" in
+  'api --method') echo tag >> "$HOME/writes"; echo "$EXPECTED_SHA" ;;
+  'release create') echo draft >> "$HOME/writes" ;;
+  'api repos/fixture/release/releases?per_page=100')
+    if [[ -s "$HOME/writes" ]]; then echo "$CREATED"; else echo "$DRAFTS"; fi ;;
+  *) exit 88 ;;
+esac
+`, { mode: 0o700 })
+    const pages = '[[{"tag_name":"v1.2.3","id":42,"draft":true}]]'
+    const run = (attempt: string, initial: string, created = pages, tagExists = true) => {
+      writeFileSync(writes, '')
+      writeFileSync(output, '')
+      return Bun.spawnSync(['bash', '-eo', 'pipefail', '-c', script], {
+        cwd: root, env: {
+          HOME: root, RUNNER_TEMP: root, CLAUDE_CONFIG_DIR: root, PATH: root + ':' + process.env.PATH, GITHUB_OUTPUT: output,
+          GITHUB_REPOSITORY: 'fixture/release', GITHUB_RUN_ATTEMPT: attempt, PREPARE_DRAFT: 'true', RELEASE_TAG: 'v1.2.3',
+          EXPECTED_SHA: '1'.repeat(40), EVENT_NAME: 'workflow_dispatch', WORKFLOW_REF: 'refs/heads/main', STAGED_ARTIFACT_ID: '',
+          DRAFTS: initial, CREATED: created, TAG_EXISTS: String(tagExists),
+        },
+      })
+    }
+    const retry = run('2', '[[]]')
+    expect(readFileSync(writes, 'utf8')).toBe('')
+    expect(retry.exitCode).not.toBe(0)
+    expect(run('2', pages, pages, false).exitCode).not.toBe(0)
+    expect(readFileSync(writes, 'utf8')).toBe('')
+    for (const initial of ['[[]]', pages]) {
+      const result = run('1', initial)
+      expect(result.exitCode, result.stderr.toString()).toBe(0)
+      expect(readFileSync(writes, 'utf8')).toBe(initial === pages ? '' : 'draft\n')
+      expect(readFileSync(output, 'utf8')).toContain('release_id=42\n')
+    }
+    expect(run('1', '[[]]', '[[]]').exitCode).not.toBe(0)
+    expect(readFileSync(output, 'utf8')).toBe('')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('release recovery rejects wrong refs, tag identity, off-main commits and invalid drafts', () => {
   const script = workflow().jobs['resolve-release'].steps.find((step: { id?: string }) => step.id === 'resolve').run
   const directory = mkdtempSync(join(tmpdir(), 'release-recovery-'))
@@ -373,7 +635,9 @@ case "$1 $2" in
     [[ "$3" == "$RELEASE_TAG" && "$4" == --verify-tag && "$5" == --draft && "$8" == --notes-file ]]
     grep -qx 'Fixture notes' "$9"
     echo draft >> "$MUTATIONS" ;;
-  "api repos/fixture/release/releases?per_page=100") echo "$FAKE_RELEASE_PAGES" ;;
+  "api repos/fixture/release/releases?per_page=100")
+    if grep -qx draft "$MUTATIONS"; then echo '[[{"tag_name":"v1.2.3","id":42,"draft":true}]]'
+    else echo "$FAKE_RELEASE_PAGES"; fi ;;
   *) exit 2 ;;
 esac
 `)
@@ -387,7 +651,7 @@ esac
         env: {
           ...env, RUNNER_TEMP: directory, MUTATIONS: mutations, PREPARE_DRAFT: 'false', EXPECTED_SHA: sha, RELEASE_TAG: 'v1.2.3', EVENT_NAME: 'workflow_dispatch',
           WORKFLOW_REF: 'refs/heads/main', GITHUB_OUTPUT: output, GITHUB_REPOSITORY: 'fixture/release',
-          CLAUDE_CONFIG_DIR: directory, STAGED_ARTIFACT_ID: '',
+          CLAUDE_CONFIG_DIR: directory, STAGED_ARTIFACT_ID: '', GITHUB_RUN_ATTEMPT: '1',
           FAKE_RELEASE_PAGES: JSON.stringify([[], [release]]), FAKE_API_FAILURE: 'false', ...overrides,
         },
       })
@@ -395,7 +659,8 @@ esac
     }
     const valid = run()
     expect(valid.code, valid.stderr).toBe(0)
-    expect(valid.output).toBe(`release_tag=v1.2.3\nrelease_sha=${sha}\n`)
+    const identity = `release_tag=v1.2.3\nrelease_sha=${sha}\n`
+    expect(valid.output).toBe(identity + 'release_id=42\n')
     const invalidInputs: Record<string, string>[] = [
       { EVENT_NAME: 'push' },
       { WORKFLOW_REF: 'refs/heads/feature' },
@@ -418,7 +683,7 @@ esac
     // Promotion checks the receipt's exact release ID instead of the staging-only draft lookup.
     const promotion = run({ STAGED_ARTIFACT_ID: '456', FAKE_RELEASE_PAGES: JSON.stringify([[{ ...release, draft: false }]]) })
     expect(promotion.code, promotion.stderr).toBe(0)
-    expect(promotion.output).toBe(valid.output)
+    expect(promotion.output).toBe(identity)
     expect(run({ STAGED_ARTIFACT_ID: '456', EXPECTED_SHA: unmerged }).code).not.toBe(0)
 
     const prepare = { PREPARE_DRAFT: 'true', FAKE_RELEASE_PAGES: '[[]]' }

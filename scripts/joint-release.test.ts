@@ -21,14 +21,19 @@ const fingerprint = digest('mobile tree')
 const buildId = '12345678-1234-1234-1234-123456789abc'
 const asset = `${PRODUCT_IDENTITY.mobileArtifactPrefix}-${version}-${buildId}.apk`
 const identity = { tag, release_sha: sha, workflow_sha: sha, release_id: 42, run_id: 123, run_attempt: 2 }
-const previous = {
+const legacyPrevious = {
   release_id: 41, tag: 'v0.8.0', version: '0.1.7', versionCode: 3,
   certificateSha256: digest('production'), sha256: digest('old'),
+}
+const previous = {
+  ...legacyPrevious,
+  asset: PRODUCT_IDENTITY.legacyMobileArtifactPrefixes[0] + '-0.1.7-' + buildId + '.apk',
+  manifestSha256: digest('old manifest'),
 }
 const context = {
   ...identity, version, fingerprint, repoUrl: PRODUCT_IDENTITY.repoUrl,
   artifact: { id: 567, digest: 'sha256:' + digest('archive'), attempt: 1 },
-  previous: { id: previous.release_id, tag_name: previous.tag },
+  previous: { id: previous.release_id, tag_name: previous.tag, android_manifest_sha256: previous.manifestSha256 },
 }
 
 function fixture() {
@@ -98,6 +103,35 @@ test.each([false, true])('joint receipt retains a strict desktop child and binds
     { ...combined, assets: [...combined.assets, original.assets[0]!] },
     { ...combined, android_artifact: { ...context.artifact, id: 568 } },
   ]) expect(() => verifyJointReceipt(original, mobile, changed, manifest)).toThrow()
+})
+
+test('joint receipts preserve desktop comparison evidence without adding it to Android identity', async () => {
+  const { directory } = fixture()
+  const mobile = await buildMobileReceipt(directory, context)
+  const original = desktop(false)
+  const comparison = { coverage_base_sha: '2'.repeat(40), previous_release_sha: '3'.repeat(40), candidate_sha: sha }
+  const bound = { ...original, schema_version: 1, comparison }
+  const combined = jointReceipt(bound, mobile)
+  const manifest = readFileSync(join(directory, 'mobile-release-android.json'))
+  expect(combined).toMatchObject({ schema_version: 1, comparison })
+  expect(mobile).not.toHaveProperty('comparison')
+  expect(combined.assets).toHaveLength(23)
+  expect(() => jointReceipt({ ...bound, schema_version: 2 }, mobile)).toThrow()
+  expect(verifyJointReceipt(bound, mobile, combined, manifest)).toEqual(combined.assets)
+  expect(() => jointReceipt({ ...original, comparison }, mobile)).toThrow()
+  expect(() => jointReceipt({ ...original, schema_version: 1 }, mobile)).toThrow()
+  expect(() => jointReceipt({ ...bound, comparison: { ...comparison, candidate_sha: '4'.repeat(40) } }, mobile)).toThrow()
+  expect(() => verifyJointReceipt(bound, mobile, { ...combined, comparison: undefined }, manifest)).toThrow()
+})
+
+test('new staging cannot mint a receipt from a legacy or partially bound Android build', async () => {
+  const { directory, build } = fixture()
+  for (const source of [legacyPrevious, { ...legacyPrevious, asset: previous.asset },
+    { ...legacyPrevious, manifestSha256: previous.manifestSha256 }, { ...previous, asset },
+    { ...previous, manifestSha256: digest('replaced manifest') }]) {
+    writeFileSync(join(directory, 'android-build.json'), JSON.stringify({ ...build, previous: source }))
+    await expect(buildMobileReceipt(directory, context)).rejects.toThrow()
+  }
 })
 
 test('mobile input must be a complete, same-run, same-certificate version increment', async () => {
@@ -170,6 +204,18 @@ test('only trusted opt-in staging enables the read-only Android producer and the
   expect(release.on.workflow_call.inputs.joint_android.default).toBe(false)
   expect(caller.jobs['publish-release'].with.joint_android).toBe('${{ inputs.joint_android }}')
   expect(caller.jobs['release-mobile'].if).toContain('!inputs.joint_android')
+  const gate = release.jobs['release-verify-gate']
+  expect(caller.jobs['publish-release'].permissions.contents).toBe('write')
+  expect((gate.permissions ?? release.permissions).contents).toBe('write')
+  expect(gate.steps[0].name).toBe('Require all verification to pass')
+  expect(gate.steps[1]).toMatchObject({
+    if: 'success() && inputs.joint_android == true',
+    env: {
+      GH_TOKEN: '${{ github.token }}', RELEASE_TAG: '${{ inputs.release_tag }}',
+      CANDIDATE_DRAFT_ID: '${{ inputs.release_id }}',
+    },
+  })
+  expect(gate.steps[1]['continue-on-error']).toBeUndefined()
   const producer = release.jobs['stage-android']
   expect(producer.if).toContain('inputs.official_release == true && inputs.joint_android == true')
   expect(producer.permissions).toEqual({ contents: 'read' })

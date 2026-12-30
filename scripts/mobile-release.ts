@@ -23,6 +23,8 @@ export type Delivery = Partial<ApkMetadata> & {
 }
 type ReleaseAsset = { id: number, name: string, digest?: string | null, state?: string, size?: number }
 type Release = { id: number, tag_name: string, draft: boolean, prerelease: boolean, assets: ReleaseAsset[] }
+type FrozenAsset = { name: string, state: 'uploaded', digest: string }
+type FrozenInstallers = { tag_name: string, previous_release_sha: string, assets: FrozenAsset[] }
 type Build = { id: string, status: string, platform: string, gitCommitHash: string, message?: string, appVersion: string, buildProfile: string, distribution: string, isForIosSimulator?: boolean, artifacts?: { buildUrl?: string, applicationArchiveUrl?: string } }
 type Submission = { status: string, submittedBuild?: { id: string }, iosConfig?: { ascAppIdentifier: string } }
 const semver = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
@@ -237,16 +239,45 @@ function androidStage(repo: string, platform: Platform, tag: string, commit: str
     tag, release_sha: commit, workflow_sha: GITHUB_SHA, release_id: positiveId('RELEASE_ID'),
     run_id: positiveId('GITHUB_RUN_ID'), run_attempt: positiveId('GITHUB_RUN_ATTEMPT'),
   }
-  const frozen: Pick<Release, 'id' | 'tag_name' | 'draft' | 'prerelease'> & {
-    candidate_sha: string, candidate_version: string, previous_release_sha: string, run_id: number, assets: unknown[],
+  const frozen: FrozenInstallers & Pick<Release, 'id' | 'draft' | 'prerelease'> & {
+    candidate_sha: string, candidate_version: string, candidate_draft_id: number,
+    android_manifest_sha256: string, run_id: number,
   } = JSON.parse(process.env.PREVIOUS_RELEASE ?? 'null')
   if (!frozen || !Number.isSafeInteger(frozen.id) || frozen.id <= 0 || frozen.id === candidate.release_id
+    || frozen.candidate_draft_id !== candidate.release_id
+    || typeof frozen.android_manifest_sha256 !== 'string' || !digest.test(frozen.android_manifest_sha256)
     || frozen.candidate_sha !== commit || frozen.candidate_version !== tag.slice(1) || frozen.run_id !== candidate.run_id
     || frozen.draft !== false || frozen.prerelease !== false || typeof frozen.previous_release_sha !== 'string' || !sha.test(frozen.previous_release_sha)
-    || !Array.isArray(frozen.assets) || frozen.assets.length !== 6) {
+    || !Array.isArray(frozen.assets) || frozen.assets.length !== 6 || new Set(frozen.assets.map(file => file.name)).size !== 6) {
     throw new Error('Frozen previous release does not match this candidate and run')
   }
   return { candidate, frozen, outputDir: resolve(RUNNER_TEMP, 'mobile-release-android') }
+}
+
+// Same-tag repairs can come from a later commit. Check the live bytes and the
+// peeled tag independently, without treating the tag as the installer build SHA.
+export async function verifyPreviousRelease(frozen: FrozenInstallers,
+  assets: Pick<ReleaseAsset, 'name' | 'state' | 'digest'>[], paired: FrozenAsset[] = []) {
+  for (const expected of [...frozen.assets, ...paired]) {
+    const matches = assets.filter(file => file.name === expected.name)
+    if (!expected.name || expected.state !== 'uploaded' || !/^sha256:[0-9a-f]{64}$/.test(expected.digest)
+      || matches.length !== 1 || matches[0]!.state !== 'uploaded' || matches[0]!.digest !== expected.digest) {
+      throw new Error('Previous asset changed: ' + expected.name)
+    }
+  }
+  const readTarget = async (path: string) => {
+    const output = await command(['gh', 'api', `repos/${process.env.GITHUB_REPOSITORY}/git/${path}`], process.cwd())
+    const target = JSON.parse(output)?.object
+    if (typeof target?.sha !== 'string' || !sha.test(target.sha)) throw new Error('Invalid previous release tag target')
+    return target
+  }
+  let target = await readTarget('ref/tags/' + frozen.tag_name)
+  for (let depth = 0; target.type === 'tag' && depth < 10; depth++) {
+    target = await readTarget('tags/' + target.sha)
+  }
+  if (target.type !== 'commit' || target.sha !== frozen.previous_release_sha) {
+    throw new Error('Previous release tag moved: ' + frozen.tag_name)
+  }
 }
 
 function uploadedAsset(release: Release, name: string) {
@@ -256,6 +287,29 @@ function uploadedAsset(release: Release, name: string) {
     throw new Error(`Expected one uploaded ${name} on ${release.tag_name}`)
   }
   return asset
+}
+
+function verifyExistingApk(release: Release, expected: Pick<Delivery, 'asset' | 'sha256' | 'size'>, manifestId?: number) {
+  if (!expected.asset || !expected.sha256) throw new Error('Missing Android APK identity')
+  const apk = uploadedAsset(release, expected.asset)
+  // Older schema 1 records only carry the APK name and SHA-256.
+  if (apk.id === manifestId || apk.digest !== 'sha256:' + expected.sha256 ||
+    !Number.isSafeInteger(apk.size) || (apk.size ?? 0) <= 0 ||
+    (expected.size !== undefined && apk.size !== expected.size)) {
+    throw new Error(`The existing APK on ${release.tag_name} does not match the expected digest or size`)
+  }
+}
+
+function verifyAndroidPair(releases: Release[], manifestId: number, body: string, delivery: Delivery) {
+  const manifestSha256 = createHash('sha256').update(body).digest('hex')
+  for (const release of releases) {
+    const manifest = uploadedAsset(release, 'mobile-release-android.json')
+    if (manifest.id !== manifestId || manifest.digest !== 'sha256:' + manifestSha256 || manifest.size !== Buffer.byteLength(body)) {
+      throw new Error(`Android manifest on ${release.tag_name} does not match its GitHub ID, digest or size`)
+    }
+    verifyExistingApk(release, delivery, manifest.id)
+  }
+  return manifestSha256
 }
 
 async function previousAndroidDelivery(releases: Release[], stage: ReturnType<typeof androidStage>,
@@ -272,11 +326,12 @@ async function previousAndroidDelivery(releases: Release[], stage: ReturnType<ty
     || stable[1]?.tag_name === previous.tag_name || compareVersions(candidate.tag.slice(1), previous.tag_name.slice(1)) <= 0) {
     throw new Error('Frozen release must be the latest public stable release before the candidate')
   }
+  await verifyPreviousRelease(frozen, previous.assets)
   const manifest = uploadedAsset(previous, 'mobile-release-android.json')
-  const body = await readManifest(manifest.id)
-  if (manifest.digest !== 'sha256:' + createHash('sha256').update(body).digest('hex') || manifest.size !== Buffer.byteLength(body)) {
-    throw new Error('Previous Android manifest does not match its GitHub digest or size')
+  if (manifest.digest !== 'sha256:' + frozen.android_manifest_sha256) {
+    throw new Error('Previous Android manifest changed after the release was frozen')
   }
+  const body = await readManifest(manifest.id)
   const delivery = parseDelivery(JSON.parse(body), repoUrl)
   const prefixes = [PRODUCT_IDENTITY.mobileArtifactPrefix, ...PRODUCT_IDENTITY.legacyMobileArtifactPrefixes]
   if (!isAndroidUpdate(delivery, repoUrl) || delivery.tag !== previous.tag_name || delivery.commit !== frozen.previous_release_sha
@@ -285,11 +340,8 @@ async function previousAndroidDelivery(releases: Release[], stage: ReturnType<ty
     || !prefixes.some(prefix => delivery.asset === `${prefix}-${delivery.version}-${delivery.buildId}.apk`)) {
     throw new Error('Expected a complete paired Android delivery for the frozen previous release')
   }
-  const apk = uploadedAsset(previous, delivery.asset)
-  if (apk.digest !== 'sha256:' + delivery.sha256 || apk.size !== delivery.size || apk.id === manifest.id) {
-    throw new Error('Previous APK does not match its GitHub digest or size')
-  }
-  return delivery
+  const manifestSha256 = verifyAndroidPair([previous], manifest.id, body, delivery)
+  return { ...delivery, manifestSha256 }
 }
 
 async function command(args: string[], cwd: string, stream = false) {
@@ -332,7 +384,7 @@ async function main() {
   let target: Release | undefined
   if (!request) {
     const published: Release = JSON.parse(await gh('api', `repos/${repo}/releases/tags/${tag}`))
-    if (published.draft || published.prerelease || published.tag_name !== tag) throw new Error('Mobile delivery requires an existing published stable GitHub Release')
+    if (published.draft !== false || published.prerelease !== false || published.tag_name !== tag) throw new Error('Mobile delivery requires an existing published stable GitHub Release')
     target = published
   }
   const projectId = process.env.EXPO_PROJECT_ID ?? ''
@@ -351,8 +403,30 @@ async function main() {
   const readManifest = (id: number) => gh('api', '-H', 'Accept: application/octet-stream', `repos/${repo}/releases/assets/${id}`)
   const stage = request && { ...request, previous: await previousAndroidDelivery(releases, request, repoUrl, readManifest) }
   const deliveries: Delivery[] = stage ? [stage.previous] : []
-  if (!stage) {
-    for (const release of releases.filter(item => !item.draft && !item.prerelease)) {
+  const androidTargets: Release[] = []
+  if (target) {
+    const published = releases.filter(item => !item.draft && !item.prerelease)
+    if (platform === 'android') {
+      // Check both GitHub responses before skipping a delivery or completing a partial upload.
+      const matches = releases.filter(item => item.tag_name === tag || item.id === target.id)
+      const listed = matches[0]
+      if (!Number.isSafeInteger(target.id) || target.id <= 0 || matches.length !== 1 ||
+        !listed || listed.id !== target.id || listed.tag_name !== tag ||
+        listed.draft !== false || listed.prerelease !== false) {
+        throw new Error('Published Android release changed during retry')
+      }
+      androidTargets.push(target, listed)
+      if (androidTargets.some(item => item.assets.some(asset => asset.name === manifestName))) {
+        const manifest = uploadedAsset(target, manifestName)
+        const body = await readManifest(manifest.id)
+        const delivery = parseDelivery(JSON.parse(body), repoUrl)
+        if (delivery.tag !== tag || delivery.platform !== platform) throw new Error('Mobile delivery manifest does not match its release')
+        verifyAndroidPair(androidTargets, manifest.id, body, delivery)
+        deliveries.push(delivery)
+      }
+    }
+    for (const release of published) {
+      if (platform === 'android' && release.tag_name === tag) continue
       const asset = release.assets.find(item => item.name === manifestName)
       if (!asset) continue
       const delivery = parseDelivery(JSON.parse(await readManifest(asset.id)), repoUrl)
@@ -375,10 +449,10 @@ async function main() {
     const path = resolve(outputDir, manifestName)
     writeFileSync(path, JSON.stringify(delivery, null, 2) + '\n')
     if (stage) {
-      const { tag, version: previousVersion, versionCode, certificateSha256, sha256 } = stage.previous
+      const { tag, version: previousVersion, versionCode, certificateSha256, sha256, asset, manifestSha256 } = stage.previous
       const receipt = {
         ...stage.candidate, fingerprint, version,
-        previous: { release_id: stage.frozen.id, tag, version: previousVersion, versionCode, certificateSha256, sha256 },
+        previous: { release_id: stage.frozen.id, tag, version: previousVersion, versionCode, certificateSha256, sha256, asset, manifestSha256 },
       }
       writeFileSync(resolve(outputDir, 'android-build.json'), JSON.stringify(receipt, null, 2) + '\n')
       return
@@ -403,16 +477,8 @@ async function main() {
     if (!isAndroidUpdate(candidate, repoUrl)) throw new Error('Invalid Android update metadata')
     if (!target) return metadata
     // A retry can find the APK already public after losing the manifest upload.
-    const existing = target.assets.find(item => item.name === asset)
-    if (existing) {
-      let digest = existing.digest
-      if (!digest) {
-        const dir = resolve(outputDir, 'existing')
-        mkdirSync(dir, { recursive: true })
-        await gh('release', 'download', tag, '--pattern', asset, '--dir', dir, '--clobber', '--repo', repo)
-        digest = 'sha256:' + createHash('sha256').update(readFileSync(resolve(dir, asset))).digest('hex')
-      }
-      if (digest !== 'sha256:' + sha256) throw new Error('Refusing to replace an existing APK with different bytes')
+    if (androidTargets.some(release => release.assets.some(item => item.name === asset))) {
+      for (const release of androidTargets) verifyExistingApk(release, { asset, sha256, size: metadata.size })
     } else {
       await gh('release', 'upload', tag, path, '--repo', repo)
     }
