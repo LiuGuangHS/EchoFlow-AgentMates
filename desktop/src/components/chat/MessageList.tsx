@@ -55,7 +55,7 @@ import { InlineTaskSummary } from './InlineTaskSummary'
 import { CurrentTurnChangeCard } from './CurrentTurnChangeCard'
 import {
   captureRewindState, describeRewindResult, getApiErrorMessage, hasActiveTeamWork, isCurrentRewind, isRewindHostCurrent,
-  isRewindPanelCurrent, previewTurnRewind, reloadRewoundHistory, RewindOutcomeUnknownError,
+  isRewindPanelCurrent, previewTurnRewind, reloadRewoundHistory, retryRewoundHistory, RewindOutcomeUnknownError,
   rewindToTurnCheckpoint, supportsTurnRewind, type RewindState,
 } from './turnRewind'
 import { restoreUserMessageDraft, useUserMessageEditResend, type EditableTurnCard } from './useUserMessageEditResend'
@@ -2746,7 +2746,8 @@ export function MessageList({
   }, [teamSnapshot])
   const addToast = useUIStore((s) => s.addToast)
   const messages = sessionState?.messages ?? EMPTY_MESSAGES
-  const checkpointHistoryReady = sessionState?.historyStatus === 'ready' && sessionState?.historyHydrated === true
+  const rewindRetry = sessionState?.rewindHistoryRetry
+  const checkpointHistoryReady = !rewindRetry && sessionState?.historyStatus === 'ready' && sessionState?.historyHydrated === true
   const chatState = sessionState?.chatState ?? 'idle'
   const isPreparingTurn = Boolean(sessionState?.isPreparingTurn)
   const historyMutationEpoch = sessionState?.historyMutationEpoch ?? 0
@@ -4686,7 +4687,7 @@ export function MessageList({
           // the agent-teams workbench appeared.
           className="mx-auto max-w-[var(--chat-content-max-width)]"
         >
-          {sessionState?.historyWindowed && sessionState?.historyPage?.nextCursor ? (
+          {!rewindRetry && sessionState?.historyWindowed && sessionState?.historyPage?.nextCursor ? (
             // The server's byte budget cut history short; this is the only
             // remaining pagination seam, and it is user-driven.
             <div className="flex items-center justify-center gap-2 py-2 text-xs text-[var(--color-text-tertiary)]">
@@ -4786,6 +4787,21 @@ export function MessageList({
             // item exists yet and the status has to stand on its own.
             <div className={renderItems.length === 0 ? undefined : turnRailClass('end')}>
               <StreamingIndicator sessionId={resolvedSessionId} />
+            </div>
+          )}
+
+          {rewindRetry && resolvedSessionId && isRewindHostCurrent(rewindRetry.host) && (
+            <div className="flex flex-wrap items-center justify-center gap-2 py-2 text-sm text-[var(--color-text-secondary)]">
+              <span role="alert">{t('chat.history.loadFailed')}</span>
+              <Button
+                variant="secondary"
+                size="sm"
+                loading={sessionState?.historyStatus === 'loading'}
+                disabled={chatState !== 'idle' || !turnUndoReady(sessionState, phoneWorkspace, teamBusy || hasRunningBackgroundTasks)}
+                onClick={() => retryRewoundHistory(resolvedSessionId, rewindRetry)}
+              >
+                {t('chat.history.retry')}
+              </Button>
             </div>
           )}
 

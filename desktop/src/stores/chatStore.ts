@@ -282,7 +282,7 @@ function captureRewindHost() {
   return { owner: connectionSignal(), workspace, projectRoot: workspace?.projectRoot, remote: workspace?.remote }
 }
 
-function isCurrentRewindHost(host: ReturnType<typeof captureRewindHost> | undefined) {
+export function isCurrentRewindHost(host: ReturnType<typeof captureRewindHost> | undefined) {
   const workspace = getPhoneWorkspace()
   return !!host && !host.owner.aborted && host.workspace === workspace &&
     host.projectRoot === workspace?.projectRoot && host.remote === workspace?.remote
@@ -428,6 +428,8 @@ export type PerSessionState = {
   /** True once durable transcript history has been applied for this lifecycle. */
   historyHydrated?: boolean
   historyError?: string | null
+  /** A committed rewind can only retry its read, never the destructive request. */
+  rewindHistoryRetry?: { messageId: string; host: ReturnType<typeof captureRewindHost> }
   historyPage?: SessionHistoryPage['page']
   /** True while the server's byte budget left older rows unloaded. */
   historyWindowed?: boolean
@@ -967,7 +969,7 @@ export function canSendQueuedUserMessage(
       (session.chatState !== 'idle' || !session.connectionSnapshotReady || session.historyStatus !== 'ready')) return false
   const runtime = session.antigravity?.state === 'active'
   if (message.recoveredFromRewind) {
-    if (message.delivery === 'uncertain' || submittedInputs.has(message) || !isCurrentRewindHost(message[rewindHost]) ||
+    if (session.rewindHistoryRetry || message.delivery === 'uncertain' || submittedInputs.has(message) || !isCurrentRewindHost(message[rewindHost]) ||
         session.chatState !== 'idle' || session.cliRunState === 'running' || session.isPreparingTurn || session.isSwitchingProject ||
         session.pendingStop || session.pendingQueuedMessageId || session.pendingCliInputs?.length ||
         !approvalConnectionReady(session) || hasPendingPermissionRequests(session) ||
@@ -1250,6 +1252,7 @@ type ChatStore = {
       messages: UIMessage[]
       backgroundAgentTasks?: Record<string, BackgroundAgentTask>
       rewoundMessageId?: string
+      rewindConfirmed?: boolean
     },
     /** Reject errors and skipped/incomplete reloads after a destructive rewind. */
     options?: { requireApplied?: boolean },
@@ -2551,6 +2554,11 @@ function mergeRestoredParentToolMessages(
 // Only UUID-backed receipts can be reconciled. Restored rows replace their live
 // copies, so an unflushed save survives reads only until history confirms it.
 const memoryReceiptSources = new WeakMap<UIMessage, 'live' | 'history'>()
+
+function containsRewoundPrompt(messages: UIMessage[], removed: string) {
+  return messages.some(message => message.type === 'user_text' &&
+    (message.transcriptMessageId === removed || message.id === removed))
+}
 
 function historyReadEpoch(session: PerSessionState | undefined, strict = false): number {
   const epoch = session?.historyMutationEpoch ?? 0
@@ -5632,6 +5640,8 @@ export const useChatStore = create<ChatStore>((setState, get) => {
               )
               return {
                 historyStatus: 'ready',
+                ...(s.rewindHistoryRetry && historyComplete && !containsRewoundPrompt(messages, s.rewindHistoryRetry.messageId) &&
+                  { rewindHistoryRetry: undefined }),
                 historyPage: page,
                 ...cliInputs,
                 historyWindowed: !historyComplete,
@@ -5720,6 +5730,8 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             )
             return {
               historyStatus: 'ready',
+              ...(s.rewindHistoryRetry && historyComplete && !containsRewoundPrompt(messages, s.rewindHistoryRetry.messageId) &&
+                { rewindHistoryRetry: undefined }),
               historyPage: page,
               ...cliInputs,
               historyWindowed: !historyComplete,
@@ -5851,8 +5863,13 @@ export const useChatStore = create<ChatStore>((setState, get) => {
 
   reloadHistory: async (sessionId, guard, options) => {
     const owner = connectionSignal()
+    const retry = get().sessions[sessionId]?.rewindHistoryRetry
+    const recovery = retry ?? (guard?.rewindConfirmed && guard.rewoundMessageId
+      ? { messageId: guard.rewoundMessageId, host: captureRewindHost() }
+      : undefined)
+    const requireApplied = options?.requireApplied || !!recovery
     const skipReload = () => {
-      if (options?.requireApplied) throw new Error('History reload was not applied')
+      if (requireApplied) throw new Error('History reload was not applied')
     }
     if (isSideChatSession(sessionId)) return skipReload()
     if (historyPageControllers.has(sessionId)) {
@@ -5867,8 +5884,12 @@ export const useChatStore = create<ChatStore>((setState, get) => {
     const controller = new AbortController()
     historyReloadControllers.set(sessionId, controller)
     try {
+      if (retry) {
+        if (!isCurrentRewindHost(retry.host)) return skipReload()
+        set(state => ({ sessions: updateSessionIn(state.sessions, sessionId, () => ({ historyStatus: 'loading', historyError: null })) }))
+      }
       const sessionAtReloadStart = get().sessions[sessionId]
-      const strictReload = options?.requireApplied === true || guard?.rewoundMessageId !== undefined
+      const strictReload = requireApplied || guard?.rewoundMessageId !== undefined
       const requestedMutationEpoch = historyReadEpoch(sessionAtReloadStart, strictReload)
       const pendingLoad = historyLoadsInFlight.get(sessionId)
       if (pendingLoad?.lifecycleGeneration === lifecycleGeneration) {
@@ -5909,12 +5930,12 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       )
       // A partial reload merges existing rows. It cannot prove that a rewound
       // turn disappeared, so strict callers must keep their draft for retry.
-      if (options?.requireApplied && !historyComplete) return skipReload()
-      const removed = guard?.rewoundMessageId
-      if (removed && uiMessages.some(message => message.type === 'user_text' &&
-          (message.transcriptMessageId === removed || message.id === removed))) return skipReload()
+      if (requireApplied && !historyComplete) return skipReload()
+      const removed = recovery?.messageId ?? guard?.rewoundMessageId
+      if (removed && containsRewoundPrompt(uiMessages, removed)) return skipReload()
       if (
         owner.aborted ||
+        (recovery && !isCurrentRewindHost(recovery.host)) ||
         !isCurrentHistoryLifecycle(sessionId, lifecycleGeneration) ||
         historyReloadGenerations.get(sessionId) !== reloadGeneration
       ) return skipReload()
@@ -5925,7 +5946,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           !current ||
           current.chatState !== 'idle' ||
           current.isPreparingTurn || current.pendingStop || hasPendingPermissionRequests(current) ||
-          (options?.requireApplied && (!approvalConnectionReady(current) || current.isSwitchingProject)) ||
+          (requireApplied && (!approvalConnectionReady(current) || current.isSwitchingProject)) ||
           current.turnStartRevision !== sessionAtReloadStart?.turnStartRevision ||
           historyReadEpoch(current, strictReload) !== requestedMutationEpoch
         ) {
@@ -5993,6 +6014,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         return {
           sessions: updateSessionIn(state.sessions, sessionId, () => ({
             historyStatus: 'ready',
+            rewindHistoryRetry: undefined,
             historyPage: page,
             ...cliInputsAfterHistory(session, uiMessages),
             historyWindowed: !historyComplete,
@@ -6064,6 +6086,9 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       }
       const reloadedSession = get().sessions[sessionId]
       if (reloadedSession) {
+        if (removed && historyComplete && reloadedSession.messages.length === 0) {
+          useSessionStore.getState().updateSessionMessageCount(sessionId, 0)
+        }
         const isRunning = reloadedSession.chatState !== 'idle' ||
           hasRunningBackgroundTasks(reloadedSession.backgroundAgentTasks)
         useTabStore.getState().updateTabStatus(
@@ -6101,16 +6126,19 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           historyReloadGenerations.get(sessionId) !== reloadGeneration
         ) return state
         const session = state.sessions[sessionId]
-        if (!session || Object.keys(session.pendingBackgroundTaskStopFailures ?? {}).length === 0) {
-          return state
-        }
+        if (!session) return state
+        const retryRead = recovery && isCurrentRewindHost(recovery.host) &&
+          (retry ? session.rewindHistoryRetry === retry : session.messages === guard?.messages)
+        if (!retryRead && Object.keys(session.pendingBackgroundTaskStopFailures ?? {}).length === 0) return state
         return {
-          sessions: updateSessionIn(state.sessions, sessionId, (current) =>
-            reconcilePendingBackgroundTaskStopFailures(
-              current,
-              current.backgroundAgentTasks ?? {},
-              current.messages,
-            )),
+          sessions: updateSessionIn(state.sessions, sessionId, current => ({
+            ...reconcilePendingBackgroundTaskStopFailures(current, current.backgroundAgentTasks ?? {}, current.messages),
+            ...(retryRead && {
+              historyStatus: 'error' as const,
+              historyError: t('chat.history.loadFailed'),
+              rewindHistoryRetry: recovery,
+            }),
+          })),
         }
       })
       if (options?.requireApplied) throw error
@@ -6447,6 +6475,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       ...EMPTY_TEXT_STREAM,
       chatState: 'idle',
       historyStatus: 'ready',
+      rewindHistoryRetry: undefined,
       historyHydrated: true,
       historyError: null,
       awaitingReconnectSync: false,
@@ -8421,6 +8450,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
             pendingRuntimeAttachment: undefined,
             historyMutationEpoch: (session?.historyMutationEpoch ?? 0) + 1,
             historyStatus: 'ready',
+            rewindHistoryRetry: undefined,
             historyPage: undefined,
             historyWindowed: false,
             historyHydrated: true,

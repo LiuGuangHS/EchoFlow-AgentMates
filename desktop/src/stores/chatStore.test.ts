@@ -23598,6 +23598,37 @@ describe('chatStore strict history reload', () => {
     expect(useChatStore.getState().sessions[sessionId]?.messages).toBe(oldMessages)
   })
 
+  it('holds a confirmed rewind through a partial background refresh until a complete read removes its target', async () => {
+    const store = useChatStore.getState()
+    const guard = { messages: oldMessages, rewoundMessageId: 'rewound-user', rewindConfirmed: true }
+    vi.mocked(sessionsApi.getFullHistory)
+      .mockRejectedValueOnce(new Error('Offline'))
+      .mockResolvedValueOnce({ messages: [], page: {
+        nextCursor: 'older', hasMore: true, historyComplete: false,
+        sourceVersion: 'version', scannedBytes: 2, omittedOversizedEntries: 1,
+      } })
+    await expect(store.reloadHistory(sessionId, guard, strict)).rejects.toThrow('Offline')
+    const retry = store.getSession(sessionId).rewindHistoryRetry
+    expect(retry?.messageId).toBe('rewound-user')
+    await store.reloadHistory(sessionId, { messages: oldMessages })
+    expect(store.getSession(sessionId).rewindHistoryRetry).toBe(retry)
+    expect(store.getSession(sessionId).historyStatus).toBe('error')
+    await store.reloadHistory(sessionId, { messages: oldMessages })
+    expect(store.getSession(sessionId).rewindHistoryRetry).toBeUndefined()
+    expect(store.getSession(sessionId).messages).toEqual([])
+  })
+
+  it.each(['missing receipt', 'host changed'])('does not publish a committed rewind retry after %s', async scenario => {
+    const store = useChatStore.getState()
+    const guard = { messages: oldMessages, rewoundMessageId: 'rewound-user', rewindConfirmed: scenario !== 'missing receipt' }
+    vi.mocked(sessionsApi.getFullHistory).mockImplementationOnce(async () => {
+      if (scenario === 'host changed') endConnection()
+      throw new Error('Offline')
+    })
+    await expect(store.reloadHistory(sessionId, guard, strict)).rejects.toThrow('Offline')
+    expect(useChatStore.getState().sessions[sessionId]?.rewindHistoryRetry).toBeUndefined()
+  })
+
   it('resolves once complete authoritative history replaces the removed turn', async () => {
     await expect(useChatStore.getState().reloadHistory(sessionId, undefined, strict)).resolves.toBeUndefined()
     expect(useChatStore.getState().sessions[sessionId]?.messages).toEqual([])

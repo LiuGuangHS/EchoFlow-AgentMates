@@ -14,7 +14,7 @@ import { hasRunningBackgroundTasks } from '../../lib/backgroundTasks'
 import { isTeamPlanActive } from '../../lib/teamRunning'
 import { getMemberWorkState, resolveTeamMemberIdentity } from '../agentTeams/agentTeamsModel'
 import {
-  approvalConnectionReady, currentHistoryLifecycle, hasPendingPermissionRequests, isEngineUnresolved,
+  approvalConnectionReady, currentHistoryLifecycle, hasPendingPermissionRequests, isCurrentRewindHost as isRewindHostCurrent, isEngineUnresolved,
   lastTranscriptUserMessageId, useChatStore, usesNativeAgent, type PerSessionState,
 } from '../../stores/chatStore'
 import { useSessionStore } from '../../stores/sessionStore'
@@ -77,7 +77,7 @@ export function isCurrentRewind(sessionId: string, guard: RewindGuard) {
 }
 
 /** The receipt commits the rewind. Only a verified refresh can authorize a follow-up send. */
-export async function reloadRewoundHistory(source: RewindState, rewoundMessageId: string) {
+export async function reloadRewoundHistory(source: RewindState, rewoundMessageId: string, receipt: 'confirmed' | 'unknown' = 'confirmed') {
   const { sessionId } = source
   const chat = useChatStore.getState()
   const session = chat.sessions[sessionId]
@@ -87,11 +87,20 @@ export async function reloadRewoundHistory(source: RewindState, rewoundMessageId
       messages: session.messages,
       backgroundAgentTasks: session.backgroundAgentTasks,
       rewoundMessageId,
+      rewindConfirmed: receipt === 'confirmed',
     }, { requireApplied: true })
     return isRewindIdle(source, { historyReplaced: true })
   } catch {
     return false
   }
+}
+
+export function retryRewoundHistory(sessionId: string, retry: NonNullable<PerSessionState['rewindHistoryRetry']>) {
+  const source = captureRewindState(sessionId)
+  if (source.session?.rewindHistoryRetry !== retry || source.session.historyStatus === 'loading' ||
+      !isRewindHostCurrent(retry.host) || !approvalConnectionReady(source.session) ||
+      useTabStore.getState().activeTabId !== sessionId) return
+  void reloadRewoundHistory(source, retry.messageId)
 }
 
 // The local sidecar accepts only the saved id and exact original prompt.
@@ -144,7 +153,7 @@ export async function previewTurnRewind(sessionId: string, request: TurnRewindRe
   const source = request.source ?? captureRewindState(sessionId)
   const current = useChatStore.getState().sessions[sessionId]
   if (source.sessionId !== sessionId || !isRewindHostCurrent(source) || !isRewindPanelCurrent(source) ||
-      !supportsTurnRewind(current) || hasActiveTeamWork(sessionId)) {
+      current?.rewindHistoryRetry || !supportsTurnRewind(current) || hasActiveTeamWork(sessionId)) {
     throw new RewindTargetChangedError()
   }
   const { body } = rewindRequest(request)
@@ -196,11 +205,7 @@ function rewindWorkspaceAvailable(source: RewindState) {
   return !!source.projectRoot || getSessionWorkspaceState(listed) === 'available'
 }
 
-export function isRewindHostCurrent(source: RewindState) {
-  const workspace = getPhoneWorkspace()
-  return !source.owner.aborted && source.workspace === workspace &&
-    source.projectRoot === workspace?.projectRoot && source.remote === workspace?.remote
-}
+export { isRewindHostCurrent }
 
 export function supportsTurnRewind(session: PerSessionState | undefined) {
   return !!session && !usesNativeAgent(session) && !isEngineUnresolved(session) && session.antigravity?.state !== 'active'
@@ -278,7 +283,7 @@ export async function rewindToTurnCheckpoint(
       !isRewindPanelCurrent(source) || !rewindWorkspaceAvailable(source) || request.isCurrent?.() === false) {
     throw new Error(t('chat.stopTargetChanged'))
   }
-  if (!isCurrentRewind(sessionId, source) || current.isSwitchingProject || !supportsTurnRewind(current)) {
+  if (!isCurrentRewind(sessionId, source) || current.isSwitchingProject || current.rewindHistoryRetry || !supportsTurnRewind(current)) {
     throw new Error(t('chat.stopTargetChanged'))
   }
   if (request.source && !approvalConnectionReady(current)) throw new Error(t('chat.stopUnavailable'))
@@ -322,7 +327,7 @@ export async function rewindToTurnCheckpoint(
     if (!isRewindHostCurrent(source) || !mayHaveCommitted(error)) throw error
     // Only read back the original history. A missing receipt cannot authorize
     // another rewind, a file restore or a follow-up send.
-    const applied = await reloadRewoundHistory(source, body.targetUserMessageId)
+    const applied = await reloadRewoundHistory(source, body.targetUserMessageId, 'unknown')
     throw new RewindOutcomeUnknownError(applied)
   }
   if (!isRewindHostCurrent(source) || !matchesTarget(result, checkpointTarget) ||

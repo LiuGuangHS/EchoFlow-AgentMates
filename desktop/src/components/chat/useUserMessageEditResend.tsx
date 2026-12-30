@@ -176,7 +176,7 @@ function editBlocked(
   const listed = useSessionStore.getState().sessions.find(row => row.id === sessionId)
   if (payload.options.expertise?.ids.length && !supportsSessionExpertise(sessionId, session)) return 'expertise.unavailable'
   if (draft.agentTeam && !useSettingsStore.getState().agentTeamsEnabled) return 'chat.capabilities.teamsDisabled'
-  if (!session || !approvalConnectionReady(session) || !wsManager.isConnected(sessionId) ||
+  if (!session || session.rewindHistoryRetry || !approvalConnectionReady(session) || !wsManager.isConnected(sessionId) ||
       !isCurrentRewind(sessionId, guard) ||
       usesNativeAgent(session) || isEngineUnresolved(session) ||
       session.antigravity?.state === 'active' || session.isSwitchingProject || (draft.agentTeam && listed?.agentProfile === 'lean') ||
@@ -531,11 +531,6 @@ export function useUserMessageEditResend({
     }
     if (!isCurrentContext(requestContext) || pendingRequest.current !== request) return
     setSubmitting(null)
-    if (!isRewindIdle(source)) {
-      pendingRequest.current = null
-      useUIStore.getState().addToast({ type: 'warning', message: t('chat.rewindStale') })
-      return
-    }
 
     const hasFileChanges = !source.projectRoot && !card.conversationOnly &&
       preview.code.available && preview.code.filesChanged.length > 0
@@ -548,6 +543,11 @@ export function useUserMessageEditResend({
     // the edit is the whole consequence, so it goes straight through.
     if (!hasFileChanges && preview.restoreAvailable !== false && card.checkpoint.restoreAvailable !== false && laterTurns === 0) {
       await runResend(confirmation, 'conversation')
+      return
+    }
+    if (!isRewindIdle(source)) {
+      pendingRequest.current = null
+      useUIStore.getState().addToast({ type: 'warning', message: t('chat.rewindStale') })
       return
     }
     setConfirm(confirmation)
