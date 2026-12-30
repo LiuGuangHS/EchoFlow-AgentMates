@@ -290,7 +290,13 @@ describe('SearchService.searchSessions', () => {
     })
     const targetedService = new SearchService({
       readEntriesAtLines: targetedRead,
-    } as never)
+      getMetadataForPaths: async () => new Map([[path.resolve(filePath), {
+        title: '',
+        modifiedAt: '2026-07-16T00:00:00.000Z',
+        workDir: null,
+        projectPath: 'proj-a',
+      }]]),
+    })
     const metrics = {
       candidateFiles: 0,
       filesOpened: 0,
@@ -298,9 +304,10 @@ describe('SearchService.searchSessions', () => {
       fallbackFiles: 0,
     }
 
-    const result = await targetedService.searchSessions('boundedneedle', { metrics } as never)
+    const result = await targetedService.searchSessions('boundedneedle', { metrics })
 
     expect(result.results.map((item) => item.sessionId)).toEqual(['bounded-session'])
+    expect(result.results[0]?.title).toBe('bounded-session')
     expect(metrics).toEqual({
       candidateFiles: 1,
       filesOpened: 1,
@@ -634,7 +641,7 @@ describe('SearchService.searchSessions', () => {
     }])
     const sourceBefore = await fs.stat(transcriptPath)
     const directoryBefore = await fs.stat(path.dirname(transcriptPath))
-    const sourceSnapshot = (snapshot: Awaited<ReturnType<typeof fs.stat>>) => ({
+    const sourceSnapshot = (snapshot: typeof sourceBefore) => ({
       dev: snapshot.dev,
       ino: snapshot.ino,
       size: snapshot.size,
@@ -656,7 +663,7 @@ describe('SearchService.searchSessions', () => {
         }]])
       },
       getMetadataForPaths: async () => null,
-    } as never)
+    })
     let rgCalls = 0
     ;(indexed as unknown as {
       runCommand: (_command: string, args: string[]) => Promise<string>

@@ -1,15 +1,16 @@
 import type { Stats } from 'node:fs'
-import { open } from 'node:fs/promises'
+import { type FileHandle, open } from 'node:fs/promises'
 import { ApiError } from '../middleware/errorHandler.js'
 
 export const LEGACY_TRANSCRIPT_BYTES = 8 * 1024 * 1024
+type TranscriptFragment = { bytes: Buffer; stat: Stats }
 
 /** Legacy parsers may materialize only a small, fixed aggregate source budget. */
-export async function readLegacyTranscriptFiles(paths: string[]): Promise<Array<{ bytes: Buffer; stat: Stats }>> {
+export async function readLegacyTranscriptFiles(paths: string[]): Promise<TranscriptFragment[]> {
   if (paths.length > 128) throw new ApiError(413, 'Too many transcript fragments for legacy history', 'TEAM_TRANSCRIPT_TOO_LARGE')
-  const handles: Awaited<ReturnType<typeof open>>[] = []
+  const handles: FileHandle[] = []
   try {
-    const sources = []
+    const sources: { handle: FileHandle; stat: Stats }[] = []
     let total = 0
     for (const filePath of paths) {
       const handle = await open(filePath, 'r')
@@ -19,7 +20,7 @@ export async function readLegacyTranscriptFiles(paths: string[]): Promise<Array<
       if (total > LEGACY_TRANSCRIPT_BYTES) throw new ApiError(413, 'Transcript exceeds the legacy history budget; use paged session history', 'TEAM_TRANSCRIPT_TOO_LARGE')
       sources.push({ handle, stat })
     }
-    const result = []
+    const result: TranscriptFragment[] = []
     for (const source of sources) {
       const bytes = Buffer.allocUnsafe(source.stat.size)
       let position = 0

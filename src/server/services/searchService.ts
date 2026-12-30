@@ -6,7 +6,7 @@
  */
 
 import { spawn } from 'child_process'
-import { createReadStream } from 'fs'
+import { createReadStream, type Stats } from 'fs'
 import * as fs from 'fs/promises'
 import * as path from 'path'
 import { getEchoFlowConfigDir } from '../../utils/echoFlowConfigRoot.js'
@@ -157,7 +157,7 @@ function isDirectProjectName(value: unknown): value is string {
 }
 
 type DirectorySnapshot = Pick<
-  Awaited<ReturnType<typeof fs.stat>>,
+  Stats,
   'dev' | 'ino' | 'size' | 'mtimeMs' | 'ctimeMs'
 >
 
@@ -378,7 +378,7 @@ export class SearchService {
       throw ApiError.badRequest('Invalid project filter')
     }
 
-    let candidateRootSnapshot: Awaited<ReturnType<typeof fs.stat>>
+    let candidateRootSnapshot: Stats
     try {
       candidateRootSnapshot = await fs.stat(candidateRoot)
       throwIfAborted(options?.signal)
@@ -594,7 +594,7 @@ export class SearchService {
         ? new Date(mtimeMs).toISOString()
         : new Date(0).toISOString()
       if (indexed && indexedMetadataVerified) {
-        title = indexed.title
+        title = indexed.title || sessionId
         projectPath = indexed.projectPath
         workDir = indexed.workDir
         modifiedAt = indexed.modifiedAt
@@ -678,8 +678,8 @@ export class SearchService {
           }
 
           const locatorKey = `${normalizedSource}\0${match.byteStart}\0${match.byteLength}`
-          let entry = canonicalLines.get(locatorKey)
-          if (!entry) {
+          let entry: RawSearchEntry | null | undefined = canonicalLines.get(locatorKey)
+          if (entry === undefined) {
             entry = await this.readCanonicalIndexedEntry(
               normalizedSource,
               match.byteStart,
@@ -687,7 +687,7 @@ export class SearchService {
               fingerprint,
               options,
             )
-            if (!entry) return null
+            if (entry === null) return null
             canonicalLines.set(locatorKey, entry)
           }
 
@@ -834,7 +834,7 @@ export class SearchService {
         ? new Date(session.modifiedAtMs).toISOString()
         : new Date(0).toISOString()
       if (indexed) {
-        title = indexed.title
+        title = indexed.title || session.ownerSessionId
         projectPath = indexed.projectPath
         workDir = indexed.workDir
         modifiedAt = indexed.modifiedAt

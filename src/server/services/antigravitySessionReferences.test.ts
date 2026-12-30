@@ -115,6 +115,34 @@ test('ReadSession and ListSessions consult only the structured scope, paginate i
   }
 })
 
+test('ListSessions omits missing and mismatched summaries before counting and exposes only visible fields', async () => {
+  const { sessionId } = await service.createSession(root)
+  const outside = await session('Outside the grant')
+  const other = await service.getSessionSummary(outside)
+  expect(other).not.toBeNull()
+  const missing = crypto.randomUUID()
+  const bridge = api.createAntigravitySessionReferences()
+  const scope = bridge.setScope('local', 'user-1', refs(missing, sessionId))
+  const summary = spyOn(service, 'getSessionSummary').mockResolvedValueOnce(other)
+  const history = spyOn(service, 'getSessionHistoryPage')
+  try {
+    const page = payload(await bridge.call('ListSessions', { limit: 1 }, context))
+    expect(page).toEqual({
+      sessions: [{ id: sessionId, title: 'Untitled Session', modifiedAt: expect.any(String) }],
+      total: 1, hasMore: false,
+    })
+    const empty = payload(await bridge.call('ListSessions', { query: 'Outside the grant' }, context))
+    expect(empty).toEqual({ sessions: [], total: 0, hasMore: false })
+    expect((await bridge.call('ReadSession', { sessionId: outside }, context)).isError).toBe(true)
+    expect(summary.mock.calls.map(([id]) => id)).toEqual([missing, sessionId, missing, sessionId])
+    expect(history).not.toHaveBeenCalled()
+  } finally {
+    scope.dispose()
+    summary.mockRestore()
+    history.mockRestore()
+  }
+})
+
 test('late reads and old scope handles cannot affect an acknowledged steer or a later user turn', async () => {
   const a = await session('A', [message('user', 'old data')])
   const b = await session('B', [message('user', 'new data')])

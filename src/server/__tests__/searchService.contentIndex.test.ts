@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, mkdtemp, rm, stat, truncate, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { SearchService } from '../services/searchService.js'
@@ -210,6 +210,77 @@ describe('SearchService SQLite content path', () => {
       }],
       truncated: false,
     })
+  })
+
+  test('verifies two visible segments at one locator with a single line read and an empty indexed title', async () => {
+    const indexed = indexedResult()
+    const session = indexed.sessions[0]!
+    const match = session.matches[0]!
+    const secondBody = 'second needle'
+    await writeFile(match.sourcePath, JSON.stringify({
+      type: match.role, uuid: match.messageId, timestamp: match.timestamp,
+      message: { role: match.role, content: [
+        { type: 'text', text: match.body },
+        { type: 'thinking', thinking: 'hidden needle' },
+        { type: 'text', text: secondBody },
+      ] },
+    }) + '\n')
+    attachVerification(indexed, await verificationFields(match.sourcePath))
+    session.matches.push({ ...match, segmentIndex: 1, body: secondBody })
+    session.matchCount = 2
+    const service = new SearchService({
+      searchIndexedContent: () => indexed,
+      getMetadataForPaths: async () => new Map([[resolve(match.sourcePath), {
+        title: '', modifiedAt: new Date(session.modifiedAtMs).toISOString(), workDir: null, projectPath: session.projectPath,
+      }]]),
+      resolveRipgrepCommand: () => { throw new Error('Expected a verified content projection') },
+    })
+    const metrics = { candidateFiles: 0, filesOpened: 0, bytesRead: 0, fallbackFiles: 0 }
+    const { results } = await service.searchSessions('needle', { metrics })
+    expect(results[0]?.matches.map(item => item.snippet)).toEqual([match.body, secondBody])
+    expect(metrics.filesOpened).toBe(2) // One fingerprint and one canonical line.
+    expect(metrics.fallbackFiles).toBe(0)
+    expect(results[0]?.title).toBe(session.ownerSessionId)
+  })
+
+  test('falls back when a fingerprinted locator has no canonical entry', async () => {
+    const indexed = indexedResult()
+    const match = indexed.sessions[0]!.matches[0]!
+    const invalidLine = 'null\n'
+    await writeFile(match.sourcePath, invalidLine + JSON.stringify({
+      type: 'user', uuid: 'real', message: { role: 'user', content: 'real needle' },
+    }) + '\n')
+    attachVerification(indexed, await verificationFields(match.sourcePath, 0, Buffer.byteLength(invalidLine)))
+    const service = new SearchService({
+      searchIndexedContent: () => indexed,
+      resolveRipgrepCommand: noRipgrep,
+      getMetadataForPaths: async () => null,
+    })
+    const { results } = await service.searchSessions('needle')
+    expect(results[0]?.matches.map(item => item.messageId)).toEqual(['real'])
+  })
+
+  test('rechecks a cached locator after append and truncation across searches', async () => {
+    const indexed = indexedResult()
+    const match = indexed.sessions[0]!.matches[0]!
+    const line = (uuid: string, content: string) => JSON.stringify({
+      type: 'user', uuid, timestamp: match.timestamp, message: { role: 'user', content },
+    }) + '\n'
+    await writeFile(match.sourcePath, line('message-1', match.body))
+    attachVerification(indexed, await verificationFields(match.sourcePath))
+    const service = new SearchService({
+      searchIndexedContent: () => indexed,
+      resolveRipgrepCommand: noRipgrep,
+      getMetadataForPaths: async () => null,
+      readEntriesAtLines: async () => null,
+    })
+    const first = await service.searchSessions('needle')
+    expect(first.results[0]?.matchCount).toBe(1)
+    await appendFile(match.sourcePath, line('message-2', 'appended needle'))
+    const grown = await service.searchSessions('needle')
+    expect(grown.results[0]?.matches.map(item => item.messageId)).toEqual(['message-1', 'message-2'])
+    await truncate(match.sourcePath, 0)
+    expect(await service.searchSessions('needle')).toEqual({ results: [], truncated: false })
   })
 
   test('falls back to canonical JSONL when the content projection is not ready', async () => {

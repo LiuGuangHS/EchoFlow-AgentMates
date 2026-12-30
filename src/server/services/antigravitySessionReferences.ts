@@ -6,6 +6,7 @@ import type { CallToolResult, Tool } from '@modelcontextprotocol/sdk/types.js'
 import { z } from 'zod/v4'
 import { toolError, type AntigravityToolContext } from './antigravityLocalMcpBridge.js'
 import { readBoundedHistoryPage } from './boundedSessionHistory.js'
+import type { SessionListItem } from './sessionService.js'
 import {
   projectReferenceHistory, runtimeReferenceContext, sessionReferenceIds,
   type ReferencePage, type SessionReferences,
@@ -159,7 +160,7 @@ function response(value: unknown): CallToolResult {
 
 async function list(grant: Grant, args: z.infer<typeof listSchema>, signal: AbortSignal) {
   const { sessionService } = await import('./sessionService.js')
-  const matches = []
+  const matches: Pick<SessionListItem, 'id' | 'title' | 'modifiedAt'>[] = []
   const query = args.query?.trim().toLowerCase() ?? ''
   // Limit the lookup itself. Filtering a global search after pagination would
   // expose other sessions through counts, offsets and full-text matches.
