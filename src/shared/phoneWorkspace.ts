@@ -7,8 +7,9 @@ export type PhoneSettingsTab = 'providers' | 'general'
 export const phoneSettingsSections = ['notifications', 'permissions', 'about'] as const
 export type PhoneSettingsSection = typeof phoneSettingsSections[number]
 export type PhoneSettingsControl = 'permission' | 'effort' | 'autoQuestion'
+export type PhoneSearchMatch = { messageId: string; role: 'user' | 'assistant' }
 export type PhoneWorkspaceTarget =
-  | { type: 'session'; sessionId: string; title?: string }
+  | { type: 'session'; sessionId: string; title?: string; match?: PhoneSearchMatch }
   | { type: 'scheduled' }
   | { type: 'new'; workDir?: string }
 export type PhoneDraft = { composer: string; attachments?: string }
@@ -88,6 +89,13 @@ const idPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}
 
 export function isPhoneWorkspaceSession(id: unknown): id is string {
   return typeof id === 'string' && idPattern.test(id)
+}
+
+/** Only the transcript address crosses the bridge. Excerpts and JSONL offsets stay in search. */
+export function isPhoneSearchMatch(value: unknown): value is PhoneSearchMatch {
+  if (!value || typeof value !== 'object') return false
+  const { messageId, role } = value as Partial<PhoneSearchMatch>
+  return typeof messageId === 'string' && idPattern.test(messageId) && (role === 'user' || role === 'assistant')
 }
 
 /** The picker accepts only the name derived from the transcript's first heading. */

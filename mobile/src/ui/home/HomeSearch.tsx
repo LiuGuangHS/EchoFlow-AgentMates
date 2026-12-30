@@ -1,5 +1,6 @@
-import { useMemo, useState } from 'react'
+import { useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Pressable, ScrollView, View } from 'react-native'
+import type { PhoneSearchMatch } from '../../../../src/shared/phoneWorkspace'
 import { Text } from '../Text'
 import { type } from '../palette'
 import { KeyboardViewport } from '../KeyboardViewport'
@@ -43,7 +44,7 @@ export function HomeSearch({
   initialProject: string | null
   onCancel(): void
   onArchived(): void
-  onOpen?(row: DashboardRow): void
+  onOpen?(row: DashboardRow, match?: PhoneSearchMatch): void
   onNewTask(dir?: string): void
 }) {
   const colors = useColors()
@@ -55,14 +56,20 @@ export function HomeSearch({
     setShown(page)
   }
   const needle = query.trim()
-  const { snippets, truncated, pending } = useSessionSearch(client, needle)
+  const { hits, truncated, pending } = useSessionSearch(client, needle)
   const results = useMemo(
     () => rows.filter((row) =>
       inProject(row, project, phoneProject) &&
-      (matchesQuery(row, needle, phoneProject) || snippets?.has(row.session.id))
+      (matchesQuery(row, needle, phoneProject) || hits?.has(row.session.id))
     ),
-    [rows, project, needle, phoneProject, snippets]
+    [rows, project, needle, phoneProject, hits]
   )
+  // A press can finish after the query, device or authorization has changed.
+  const activeResults = useRef<DashboardRow[] | null>(null)
+  useLayoutEffect(() => {
+    activeResults.current = onOpen ? results : null
+    return () => { activeResults.current = null }
+  }, [results, onOpen])
   const selectedProject = projects.find((item) => item.key === project)
   const scope = selectedProject?.name
   const dir = selectedProject?.dir
@@ -72,7 +79,7 @@ export function HomeSearch({
   const emptyDetail = scope ? `${scope} 里没有匹配的任务，换个关键词或看看全部项目。` : '换个关键词试试。'
   let notice = ''
   if (pending) notice = '正在搜索正文…'
-  else if (needle && !snippets) notice = '正文搜索暂不可用，仅按标题和项目筛选。'
+  else if (needle && !hits) notice = '正文搜索暂不可用，仅按标题和项目筛选。'
   else if (truncated) notice = '仅显示部分正文结果，试试更具体的关键词。'
   return (
     <KeyboardViewport style={{ flex: 1 }}>
@@ -166,10 +173,14 @@ export function HomeSearch({
                     row={row}
                     phoneProject={phoneProject}
                     query={needle}
-                    snippet={snippets?.get(row.session.id)}
-                    onPress={onOpen ? () => onOpen(row) : undefined}
+                    snippet={hits?.get(row.session.id)?.snippet}
+                    onPress={onOpen ? () => {
+                      if (activeResults.current === results) onOpen(row, hits?.get(row.session.id)?.match)
+                    } : undefined}
                     onOpenNative={nativeHost && canOpenSessionInWorkspace(nativeHost, row.session.id)
-                      ? () => openNativeSession(nativeHost, row.session.id)
+                      ? () => {
+                          if (activeResults.current === results) openNativeSession(nativeHost, row.session.id)
+                        }
                       : undefined}
                   />
                 ))}

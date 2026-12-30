@@ -864,6 +864,105 @@ const bodySearchSetup = searchSetup + `
   const summary = () => find(results(), 'Text').props.children.join('')
 `
 
+const workspaceSearch = bodySearchSetup + `
+  const { bindWorkspaceSettings } = require('./src/ui/navigation')
+  const targets = [], drafts = new Map()
+  require('expo-router').router.dismissTo = target => navigation.push(target)
+  const bind = id => bindWorkspaceSettings(id, assert.fail, { drafts, open: target => targets.push(target) })
+  const sessionId = '073b8670-9249-4ea5-8241-93295d30d2e6'
+  const first = 'c305de69-edf6-4c53-a9cf-35dc807a9e24'
+  const second = 'c4f01411-69f4-4181-8986-f9e015321768'
+  const result = messageId => ({
+    sessionId, matches: [{ role: 'assistant', messageId, snippet: '同一段正文', lineNumber: 99 }],
+  })
+  const target = { type: 'session', sessionId, title: '原会话' }
+  dashboard.snapshot.sessions = [{ ...session(sessionId), title: target.title }]
+  const reply = async (...results) => {
+    send().resolve({ results, truncated: false })
+    await tick()
+  }
+`
+
+test('native body search sends only the displayed match address and keeps old hosts and drafts on their original paths', () => {
+  phoneScreen(workspaceSearch + `
+    const release = bind(host.id)
+    openSearch()
+    query('正文')
+    await reply(result(first), result(second))
+    const row = rows()[0]
+    assert.equal(row.props.snippet, '同一段正文')
+    press(row)
+    assert.deepEqual(targets.pop(), { ...target, match: { messageId: first, role: 'assistant' } })
+    assert.equal(navigation.pop(), '/')
+    drafts.set(host.id + ':' + sessionId, '本机草稿')
+    press(row)
+    assert.deepEqual(navigation.pop(), { pathname: '/chat/[id]', params: { host: host.id, id: sessionId } })
+    assert.deepEqual(targets, [])
+    drafts.clear()
+    for (const messageId of [null, undefined, ' ', '../invalid']) {
+      query('')
+      query('同一段')
+      await reply(result(messageId), result(second))
+      press(rows()[0])
+      assert.deepEqual(targets.pop(), target)
+    }
+    query('原会话')
+    press(rows()[0])
+    assert.deepEqual(targets.pop(), target)
+    release()
+    search.dispose()
+    home.dispose()
+  `)
+})
+
+test('a retired body hit cannot reopen after a device, query, authorization or archive change', () => {
+  phoneScreen(workspaceSearch + `
+    const release = bind(host.id)
+    openSearch()
+    query('同一段')
+    await reply(result(first))
+    const oldDevice = rows()[0]
+    query('正文')
+    const stale = send()
+    release()
+    client = { ...client, host: { id: 'desk', name: '另一台电脑', auth: 'remote' } }
+    dashboard.snapshot = { ...dashboard.snapshot, hostId: client.host.id }
+    const stop = bind(client.host.id)
+    assert.deepEqual(ids(), [])
+    assert.equal(stale.signal.aborted, true)
+    await reply(result(second))
+    stale.resolve({ results: [result(first)], truncated: false })
+    await tick()
+    press(oldDevice)
+    assert.deepEqual(navigation, [])
+    const current = rows()[0]
+    press(current)
+    assert.deepEqual(targets.splice(0), [{ ...target, match: { messageId: second, role: 'assistant' } }])
+    assert.deepEqual(navigation.splice(0), ['/'])
+    query('同一段')
+    press(current)
+    await reply(result(first))
+    const revoked = rows()[0]
+    dashboard.fresh = false
+    dashboard.failure = 'unauthorized'
+    assert.deepEqual(ids(), [])
+    press(revoked)
+    dashboard.fresh = true
+    dashboard.failure = null
+    results()
+    await reply(result(second))
+    const archived = rows()[0]
+    dashboard.snapshot = { ...dashboard.snapshot, sessions: [{ ...session(sessionId), archived: true }] }
+    assert.deepEqual(ids(), [])
+    press(archived)
+    assert.deepEqual(targets, [])
+    assert.deepEqual(navigation, [])
+    stop()
+    search.dispose()
+    home.dispose()
+  `)
+})
+
 test('active archived summaries stay on the dashboard but out of search and its project filters', () => {
   phoneScreen(bodySearchSetup + `
     const { loadDashboardSnapshot } = require('./src/core/dashboardSync')

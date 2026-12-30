@@ -2,6 +2,7 @@ import { useCallback, useMemo, useState } from 'react'
 import { BackHandler, Pressable, RefreshControl, ScrollView, View } from 'react-native'
 import { router, useFocusEffect } from 'expo-router'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
+import type { PhoneSearchMatch } from '../../../../src/shared/phoneWorkspace'
 import { Text } from '../Text'
 import {
   canStartInWorkspace,
@@ -9,6 +10,7 @@ import {
   hasWorkspaceTargets,
   openDeviceSettings,
   openNativeNewTask,
+  openNativeSession,
   openSession,
   openWorkspaceTarget,
 } from '../navigation'
@@ -134,8 +136,14 @@ export function Dashboard() {
       ...next,
     })
 
-  const open = ({ session }: DashboardRow) => {
-    if (host) openSession(host.id, session.id, session.title)
+  const open = ({ session }: DashboardRow, match?: PhoneSearchMatch) => {
+    if (!host) return
+    if (!match) return openSession(host.id, session.id, session.title)
+    if (client?.host.id !== host.id) return
+    const { id: sessionId, title } = session
+    if (!openWorkspaceTarget(host.id, { type: 'session', sessionId, title, match })) {
+      openNativeSession(host.id, sessionId)
+    }
   }
   // dir 是新任务页已有的参数：带上就把工作目录预选为这个项目。
   const newTask = (dir?: string) => {

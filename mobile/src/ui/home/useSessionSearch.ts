@@ -1,8 +1,14 @@
 import { useEffect, useMemo, useState } from 'react'
+import { isPhoneSearchMatch, type PhoneSearchMatch } from '../../../../src/shared/phoneWorkspace'
 import type { ApiClient } from '../../core/client'
 
+type SearchHit = { snippet: string; match?: PhoneSearchMatch }
 type SessionSearchResponse = {
-  results: { sessionId: string; matches: { snippet: string }[] }[]
+  results: {
+    sessionId: string
+    archived?: boolean
+    matches: { snippet: string; messageId?: string | null; role?: PhoneSearchMatch['role'] }[]
+  }[]
   truncated: boolean
 }
 
@@ -11,7 +17,7 @@ export function useSessionSearch(client: ApiClient | null, query: string) {
   const request = useMemo(() => client && query ? { client, query } : null, [client, query])
   const [result, setResult] = useState<{
     request: typeof request
-    snippets?: Map<string, string>
+    hits?: Map<string, SearchHit>
     truncated?: boolean
   }>()
 
@@ -25,12 +31,15 @@ export function useSessionSearch(client: ApiClient | null, query: string) {
           '/api/search/sessions', { query: request.query, matchesPerSession: 1 }, { signal }
         )
         if (signal.aborted) return
-        const snippets = new Map<string, string>()
-        for (const { sessionId, matches } of results) {
-          const snippet = matches[0]?.snippet.trim()
-          if (snippet && !snippets.has(sessionId)) snippets.set(sessionId, snippet)
+        const hits = new Map<string, SearchHit>()
+        for (const { sessionId, archived, matches } of results) {
+          const first = matches[0]
+          const snippet = first?.snippet.trim()
+          if (archived || !snippet || hits.has(sessionId)) continue
+          const match = isPhoneSearchMatch(first) ? { messageId: first.messageId, role: first.role } : undefined
+          hits.set(sessionId, { snippet, match })
         }
-        setResult({ request, snippets, truncated })
+        setResult({ request, hits, truncated })
       } catch {
         if (!signal.aborted) setResult({ request })
       }
@@ -43,7 +52,7 @@ export function useSessionSearch(client: ApiClient | null, query: string) {
 
   const current = result?.request === request ? result : undefined
   return {
-    snippets: current?.snippets,
+    hits: current?.hits,
     truncated: current?.truncated,
     pending: !!request && !current,
   }

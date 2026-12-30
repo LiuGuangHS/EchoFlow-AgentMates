@@ -40,6 +40,7 @@ import { StartupErrorView } from './StartupErrorView'
 import { getTabNavigationVersion, useTabStore, SETTINGS_TAB_ID } from '../../stores/tabStore'
 import { isSessionTabId } from '../../stores/tabClose'
 import { useChatStore } from '../../stores/chatStore'
+import { revealSearchMatch } from '../search/revealSearchMatch'
 import { readMobileSessionSummary, useSessionStore } from '../../stores/sessionStore'
 import { useSessionRuntimeStore } from '../../stores/sessionRuntimeStore'
 import { useTranslation } from '../../i18n'
@@ -275,7 +276,11 @@ export function AppShell() {
         return
       }
       if (target.type === 'session') showMobileSessionChat(target.sessionId)
-      openDesktopNotificationTarget(target)
+      if (!openDesktopNotificationTarget(target) || target.type !== 'session' || !target.match || !workspace) return
+      const request = new AbortController()
+      opening = request
+      const { messageId, role } = target.match
+      revealSearchMatch(target.sessionId, { messageId, role }, request.signal, () => isCurrent() && workspace.connected)
     }
     const releaseTarget = workspace?.onNativeTarget(target => {
       if (!isCurrent() || workspace.connected === false) return

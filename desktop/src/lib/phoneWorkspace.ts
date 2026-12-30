@@ -1,5 +1,5 @@
 import {
-  isPhoneWorkspaceFile, isPhoneWorkspaceSession, phonePreferenceScope, PHONE_EXPORT_MAX_BYTES,
+  isPhoneSearchMatch, isPhoneWorkspaceFile, isPhoneWorkspaceSession, phonePreferenceScope, PHONE_EXPORT_MAX_BYTES,
   type PhoneDraft, type PhoneImage, type PhoneImageSource, type PhoneMethod, type PhonePage, type PhonePreferences,
   type PhoneSettingsControl, type PhoneSettingsSection, type PhoneWorkspaceTarget, type WorkspaceEvent, type WorkspaceRequest,
 } from '../../../src/shared/phoneWorkspace'
@@ -83,7 +83,8 @@ function validTarget(target: PhoneWorkspaceTarget) {
   if (target?.type === 'scheduled') return true
   if (target?.type === 'new') return target.workDir === undefined || typeof target.workDir === 'string'
   return target?.type === 'session' && typeof target.sessionId === 'string' &&
-    sessionKey.test(target.sessionId) && (target.title === undefined || typeof target.title === 'string')
+    sessionKey.test(target.sessionId) && (target.title === undefined || typeof target.title === 'string') &&
+    (target.match === undefined || isPhoneSearchMatch(target.match))
 }
 export type SessionSocket = {
   readonly readyState: number
