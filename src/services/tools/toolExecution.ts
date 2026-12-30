@@ -101,6 +101,7 @@ import {
 } from '../../utils/telemetry/sessionTracing.js'
 import {
   formatError,
+  formatToolErrorText,
   formatZodValidationError,
 } from '../../utils/toolErrors.js'
 import {
@@ -1709,7 +1710,10 @@ async function checkPermissionsAndCallTool(
         ...(mcpServerScope && { mcp_server_scope: mcpServerScope }),
       })
     }
-    const content = formatError(error)
+    const mcpError = error instanceof McpToolCallError_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS
+      ? error
+      : undefined
+    const content = mcpError ? formatToolErrorText(mcpError.toolResultText) : formatError(error)
 
     // Determine if this was a user interrupt
     const isInterrupt = error instanceof AbortError
@@ -1745,12 +1749,7 @@ async function checkPermissionsAndCallTool(
             },
           ],
           toolUseResult: `Error: ${content}`,
-          mcpMeta: toolUseContext.agentId
-            ? undefined
-            : error instanceof
-                McpToolCallError_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS
-              ? error.mcpMeta
-              : undefined,
+          mcpMeta: toolUseContext.agentId ? undefined : mcpError?.mcpMeta,
           sourceToolAssistantUUID: assistantMessage.uuid,
         }),
       },

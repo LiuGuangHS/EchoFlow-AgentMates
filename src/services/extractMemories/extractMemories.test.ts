@@ -1,13 +1,14 @@
 import '../../../preload.ts'
-import { beforeEach, expect, test } from 'bun:test'
+import { beforeEach, expect, spyOn, test } from 'bun:test'
 import { join } from 'node:path'
 import { getFlagSettingsInline, setFlagSettingsInline } from '../../bootstrap/state.js'
 import { getAutoMemPath, isAutoMemoryEnabled } from '../../memdir/paths.js'
 import { FILE_UNEXPECTEDLY_MODIFIED_ERROR } from '../../tools/FileEditTool/constants.js'
-import { createAssistantAPIErrorMessage, createUserMessage } from '../../utils/messages.js'
+import { createAssistantAPIErrorMessage, createAssistantMessage, createUserMessage } from '../../utils/messages.js'
 import { settingsChangeDetector } from '../../utils/settings/changeDetector.js'
 import { resetSettingsCache } from '../../utils/settings/settingsCache.js'
 import { forkTool, receipt, withMemoryFork, writeRequest } from '../__tests__/memoryFork.js'
+import * as growthbook from '../analytics/growthbook.js'
 import { executeExtractMemories, initExtractMemories } from './extractMemories.js'
 
 beforeEach(initExtractMemories)
@@ -102,17 +103,15 @@ test('a trailing turn keeps both sides of a partially rejected main write', () =
   const { context } = fork
   fork.beforeReply = async () => {
     fork.beforeReply = undefined
-    await executeExtractMemories({
-      ...context,
-      messages: [
-        ...context.messages,
-        writeRequest('ok', join(getAutoMemPath(), 'topic.md')), receipt('ok'),
-        writeRequest('failed', join(getAutoMemPath(), 'second.md')), receipt('failed', true),
-      ],
-    })
+    context.messages.push(
+      writeRequest('ok', join(getAutoMemPath(), 'topic.md')), receipt('ok'),
+      writeRequest('failed', join(getAutoMemPath(), 'second.md')), receipt('failed', true),
+    )
+    await executeExtractMemories(context)
   }
   await executeExtractMemories(context)
   expect(fork.calls).toHaveLength(2)
+  expect(fork.calls[0]!.cacheSafeParams.forkContextMessages).toHaveLength(1)
   expect(fork.prompt).toContain('~4 messages')
 }))
 
@@ -212,6 +211,40 @@ test.each(['cancelled', 'api-error', 'unmatched'] as const)(
   }),
 )
 
+test('missing results, rejected tools and API failures preserve the cursor under turn throttling', () => withMemoryFork(async fork => {
+  const topic = join(getAutoMemPath(), 'topic.md')
+  let turns = 2
+  using gates = spyOn(growthbook, 'getFeatureValue_CACHED_MAY_BE_STALE')
+    .mockImplementation(<T>(key: string, fallback: T): T => {
+      if (key === 'tengu_bramble_lintel') return turns as T
+      if (key === 'tengu_passport_quail') return true as T
+      return fallback
+    })
+  const run = () => executeExtractMemories(fork.context, fork.append)
+  fork.output = [writeRequest('missing', topic), receipt('wrong')]
+  await run()
+  expect(fork.calls).toHaveLength(0)
+  await run()
+  expect(fork.calls).toHaveLength(1)
+  fork.context.messages.push(createUserMessage({ content: 'Second' }))
+  fork.output = [writeRequest('denied', topic), receipt('denied', true)]
+  await run()
+  expect(fork.calls).toHaveLength(1)
+  await run()
+  expect(fork.prompt).toContain('~2 messages')
+  turns = 1
+  fork.output = [createAssistantAPIErrorMessage({ content: 'Offline' })]
+  await run()
+  fork.context.messages.push(createUserMessage({ content: 'Third' }))
+  fork.output = [createAssistantMessage({ content: 'Nothing to save' })]
+  await run()
+  expect(fork.prompt).toContain('~3 messages')
+  expect(fork.notices).toEqual([])
+  fork.context.messages.push(createUserMessage({ content: 'Fourth' }))
+  await run()
+  expect(fork.prompt).toContain('~1 messages')
+}))
+
 test('the extraction fork only reads the selected memory, even with a shared transcript slug', () => withMemoryFork(async fork => {
   const decisions: string[] = []
   fork.beforeReply = async () => {
@@ -232,10 +265,12 @@ test('the fork checks scope before edit validation and honors explicit read rule
     toolPermissionContext: {
       ...state.toolPermissionContext,
       alwaysDenyRules: { policySettings: ['Read'] },
+      alwaysAskRules: { policySettings: ['Write'] },
     },
   }))
   await executeExtractMemories(fork.context)
   expect(await fork.read(path)).toBe('deny')
+  expect(await forkTool(fork, 'ask', 'Write', { file_path: path, content: 'notes' })).toBe('deny')
   const edit = fork.calls[0]!.overrides!.options!.tools.find(tool => tool.name === 'Edit')!
   const result = await edit.validateInput!(
     { file_path: join(fork.other, 'notes.md'), old_string: 'a', new_string: 'b' },

@@ -5,6 +5,7 @@ import * as path from 'node:path'
 import { createSandboxedTestEnvironment } from '../../../scripts/pr/test-environment.js'
 import { handleMemoryApi } from '../api/memory.js'
 import * as bundledCli from '../../utils/desktopBundledCli.js'
+import { getEchoFlowInternalDir } from '../../utils/echoFlowConfigRoot.js'
 import { sanitizePath } from '../../utils/path.js'
 import { getProjectRoot, setProjectRoot } from '../../bootstrap/state.js'
 import { getAutoMemPath } from '../../memdir/paths.js'
@@ -105,6 +106,45 @@ describe('memory API', () => {
       expect(await fs.readFile(path.join(old, 'topic.md'), 'utf8')).toBe('updated legacy topic')
       expect(await fs.readdir(dedicated)).toEqual(['MEMORY.md'])
       expect(await fs.readFile(path.join(dedicated, 'MEMORY.md'), 'utf8')).toBe('dedicated notes')
+    } finally {
+      setProjectRoot(original)
+      getAutoMemPath.cache.clear?.()
+      resetSettingsCache()
+    }
+  })
+
+  it('memory recovery rechecks the CLI storage relocation before marking a local choice explicit', async () => {
+    const cwd = path.join(await fs.realpath(tmpDir), 'demo-a')
+    const data = path.join(tmpDir, 'data')
+    const retired = path.join(tmpDir, 'retired')
+    const id = sanitizePath(cwd)
+    const legacy = path.join(data, 'projects', id, 'memory')
+    const settings = path.join(cwd, '.claude', 'settings.local.json')
+    const local = JSON.stringify({ autoMemoryDirectory: path.join(retired, 'projects', id, 'memory') })
+    const mapping = path.join(getEchoFlowInternalDir(data), 'storage-relocations.json')
+    const relocate = (to: string) => fs.writeFile(mapping, JSON.stringify({
+      version: 2, previousRoots: [retired], mappings: [{ from: retired, to }],
+    }))
+    const active = async () => (await listProjects(cwd)).filter(row => row.isCurrent || row.isExplicitlySelected)
+    const original = getProjectRoot()
+    try {
+      process.env.CLAUDE_CONFIG_DIR = data
+      setProjectRoot(cwd)
+      resetSettingsCache()
+      await fs.mkdir(path.join(cwd, '.git'), { recursive: true })
+      await fs.mkdir(path.dirname(settings))
+      await fs.mkdir(path.dirname(mapping), { recursive: true })
+      await fs.mkdir(legacy, { recursive: true })
+      await fs.writeFile(path.join(legacy, 'MEMORY.md'), 'relocated')
+      await fs.writeFile(settings, local)
+      expect(await active()).toEqual([])
+      await relocate('.')
+      expect(path.resolve(getAutoMemPath())).toBe(legacy)
+      expect(await active()).toMatchObject([{ memoryDir: legacy, isCurrent: true, isExplicitlySelected: true }])
+      await relocate('other')
+      expect(await active()).toEqual([])
+      expect(await fs.readFile(settings, 'utf8')).toBe(local)
+      await expect(fs.stat(retired)).rejects.toMatchObject({ code: 'ENOENT' })
     } finally {
       setProjectRoot(original)
       getAutoMemPath.cache.clear?.()

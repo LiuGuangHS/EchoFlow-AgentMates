@@ -124,5 +124,12 @@ describe('DreamTask SDK events', () => {
       output_file: '',
       session_id: 'dream-task-sdk-events',
     }))
+    addDreamTurn(taskId, { text: 'late', toolUseCount: 1 }, ['late.md'], harness.setAppState)
+    completeDreamTask(taskId, harness.setAppState)
+    failDreamTask(taskId, harness.setAppState)
+    expect(harness.state.tasks[taskId]).toMatchObject({
+      status: 'killed', turns: [], filesTouched: [],
+    })
+    expect(drainSdkEvents()).toEqual([])
   })
 })

@@ -1,16 +1,22 @@
 import { afterEach, beforeEach, expect, spyOn, test } from 'bun:test'
+import { mkdirSync, renameSync, writeFileSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 import { Children, isValidElement, type ReactNode } from 'react'
+import { createToolUseContext } from '../../../tests/fixtures/toolUseContext.js'
 import {
   getOriginalCwd, getProjectRoot, setOriginalCwd, setProjectRoot,
 } from '../../bootstrap/state.js'
 import { getAutoMemEntrypoint, getAutoMemPath } from '../../memdir/paths.js'
+import { getDefaultAppState } from '../../state/AppStateStore.js'
 import { getAgentMemoryEntrypoint, isAgentMemoryPath } from '../../tools/AgentTool/agentMemory.js'
+import { FileWriteTool } from '../../tools/FileWriteTool/FileWriteTool.js'
 import * as instructions from '../../utils/claudemd.js'
+import { runWithCwdOverride } from '../../utils/cwd.js'
 import { getEchoFlowInternalDir } from '../../utils/echoFlowConfigRoot.js'
 import * as gitignore from '../../utils/git/gitignore.js'
+import * as lockfile from '../../utils/lockfile.js'
 import { getProjectDir } from '../../utils/sessionStoragePortable.js'
 import * as managed from '../../utils/settings/managedPath.js'
 import { getSettingsForSource } from '../../utils/settings/settings.js'
@@ -160,6 +166,50 @@ test.each(['managed-settings.json', 'managed-settings.d/10-memory.json'])(
   },
 )
 
+test.each(['override', 'checkout'])(
+  'memory recovery rechecks the %s after the shared settings writer acquires its lock',
+  async change => {
+    const pending = await open('recover')
+    const initial = await readFile(local, 'utf8')
+    const replacement = JSON.stringify({ autoMemoryDirectory: join(home, 'explicit'), future: 42 })
+    const acquire = lockfile.lockSync
+    using locks = spyOn(lockfile, 'lockSync').mockImplementation((path, options) => {
+      const release = acquire(path, options)
+      if (options?.lockfilePath === local + '.lock') {
+        if (change === 'override') writeFileSync(local, replacement)
+        else {
+          renameSync(join(root, '.git'), join(home, 'previous-git'))
+          mkdirSync(join(root, '.git'))
+        }
+      }
+      return release
+    })
+    pending.menu!.onChange(legacy)
+    expect(locks).toHaveBeenCalledTimes(1)
+    expect(pending.messages).toEqual([change === 'override'
+      ? 'Memory settings changed. Reopen /memory.'
+      : 'The project changed. Reopen /memory.'])
+    expect(await readFile(local, 'utf8')).toBe(change === 'override' ? replacement : initial)
+    expect(await readdir(dirname(local))).toEqual(['settings.local.json'])
+  },
+)
+
+test('memory recovery fails on a busy settings lock and can retry after release', async () => {
+  const initial = await readFile(local, 'utf8')
+  const pending = await open('recover')
+  const release = lockfile.lockSync(local + '.other', { realpath: false, lockfilePath: local + '.lock' })
+  try {
+    pending.menu!.onChange(legacy)
+    expect(pending.messages[0]).toContain('Lock file is already being held')
+    expect(await readFile(local, 'utf8')).toBe(initial)
+  } finally {
+    release()
+  }
+  const retry = await open('recover')
+  retry.menu!.onChange(legacy)
+  expect(JSON.parse(await readFile(local, 'utf8'))).toEqual({ ...JSON.parse(initial), autoMemoryDirectory: legacy })
+})
+
 test('memory recovery offers remote Agent-only notes by explicit choice and revokes access on reset', async () => {
   await rm(legacy, { recursive: true })
   const agents = join(dirname(legacy), 'agent-memory-local')
@@ -176,33 +226,79 @@ test('memory recovery offers remote Agent-only notes by explicit choice and revo
   process.env.CLAUDE_CODE_REMOTE_MEMORY_DIR = process.env.CLAUDE_CONFIG_DIR!
   restart()
   const current = getAgentMemoryEntrypoint('reviewer', 'local')
+  const currentIndex = getAutoMemEntrypoint()
+  await mkdir(dirname(currentIndex), { recursive: true })
+  await writeFile(currentIndex, 'current project', { flag: 'wx' })
   await mkdir(dirname(current), { recursive: true })
   await writeFile(current, 'current review', { flag: 'wx' })
+  const oldWritePermission = () => runWithCwdOverride(getProjectRoot(), async () => {
+    const decision = await FileWriteTool.checkPermissions(
+      { file_path: old, content: 'new review' }, createToolUseContext(getDefaultAppState()),
+    )
+    return decision.behavior
+  })
   expect(isAgentMemoryPath(old)).toBe(false)
+  expect(await oldWritePermission()).not.toBe('allow')
   const choice = await open('recover')
   expect(choice.menu?.options.map(option => option.value)).toEqual(['cancel', legacy])
   expect(choice.menu!.options[1]!.label).toContain(agents)
+  expect(choice.menu!.options[1]!.label).toContain('no project notes found')
   choice.menu!.onCancel()
   expect(await readFile(local, 'utf8')).toBe(settings)
 
   const recover = await open('recover')
   recover.menu!.onChange(legacy)
+  expect(recover.messages[0]).toContain(agents)
   restart()
   expect(getAgentMemoryEntrypoint('reviewer', 'local')).toBe(old)
   expect(isAgentMemoryPath(old)).toBe(true)
+  expect(await oldWritePermission()).toBe('allow')
   expect(isAgentMemoryPath(current)).toBe(false)
   expect(resolve(getAutoMemPath())).toBe(legacy)
   expect(await readdir(dirname(legacy))).toEqual(['agent-memory-local'])
 
+  const other = join(home, '其他-repo')
+  await mkdir(join(other, '.git'), { recursive: true })
+  await mkdir(join(other, '.claude'))
+  await writeFile(join(other, '.claude', 'settings.json'), JSON.stringify({ autoMemoryDirectory: legacy }))
+  setOriginalCwd(other)
+  setProjectRoot(other)
+  restart()
+  expect(await oldWritePermission()).not.toBe('allow')
+  setOriginalCwd(root)
+  setProjectRoot(root)
+  restart()
   const reset = await open('reset')
   expect(reset.menu?.options.find(option => option.value === 'reset')?.label).toContain(agents)
   reset.menu!.onChange('reset')
   restart()
   expect(getAgentMemoryEntrypoint('reviewer', 'local')).toBe(current)
+  expect(await readFile(getAutoMemEntrypoint(), 'utf8')).toBe('current project')
   expect(isAgentMemoryPath(old)).toBe(false)
+  expect(await oldWritePermission()).not.toBe('allow')
   expect(await readFile(old, 'utf8')).toBe('older review')
   expect(await readFile(current, 'utf8')).toBe('current review')
   expect(JSON.parse(await readFile(local, 'utf8'))).toEqual(JSON.parse(settings))
+})
+
+test.each(['removed', 'replaced'])('memory recovery refuses an Agent-only note %s during confirmation', async change => {
+  process.env.CLAUDE_CODE_REMOTE_MEMORY_DIR = process.env.CLAUDE_CONFIG_DIR!
+  await rm(legacy, { recursive: true })
+  const note = join(dirname(legacy), 'agent-memory-local', 'reviewer', 'topic.md')
+  await mkdir(dirname(note), { recursive: true })
+  await writeFile(note, 'reviewed')
+  const initial = await readFile(local, 'utf8')
+  const pending = await open('recover')
+  expect(pending.menu?.options.map(option => option.value)).toContain(legacy)
+  await rename(note, join(home, 'original.md'))
+  if (change === 'replaced') await writeFile(note, 'new note')
+  pending.menu!.onChange(legacy)
+  expect(pending.messages[0]).toContain('The memory folder changed. Reopen /memory recover.')
+  expect(await readFile(local, 'utf8')).toBe(initial)
+  expect(await readFile(join(home, 'original.md'), 'utf8')).toBe('reviewed')
+  const fresh = await open('recover')
+  if (change === 'removed') expect(fresh.menu).toBeUndefined()
+  else expect(fresh.menu?.options.map(option => option.value)).toContain(legacy)
 })
 
 test('memory recovery rejects a replaced Agent folder even when the ordinary index is unchanged', async () => {

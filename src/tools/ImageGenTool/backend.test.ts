@@ -1,4 +1,5 @@
-import { afterAll, beforeAll, afterEach, describe, expect, test } from 'bun:test'
+import { afterAll, beforeAll, afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
+import { unlinkSync } from 'fs'
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'fs/promises'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -10,6 +11,9 @@ import {
   registerUserProvidedImage,
 } from '../../utils/userProvidedImages.js'
 import { OPENAI_CODEX_OAUTH_FILE_ENV_KEY } from '../../services/openaiAuth/storage.js'
+import { clearFreshGrokTokenCache } from '../../services/grokAuth/refresh.js'
+import { GROK_OAUTH_FILE_ENV_KEY, saveGrokOAuthTokens } from '../../services/grokAuth/storage.js'
+import type { GrokFetch } from '../../services/grokAuth/types.js'
 import {
   getImageGenerationRuntimeConfig,
   type ImageGenerationRuntimeConfig,
@@ -818,6 +822,173 @@ describe('ImageGen backend', () => {
       },
     })
     expect(await readFile(result.images[0]!.path)).toEqual(PNG_BYTES)
+  })
+
+  describe('Grok image authorization', () => {
+    const config: ImageGenerationRuntimeConfig = {
+      kind: 'grok_oauth', providerId: 'grok', model: 'grok-imagine-image-quality',
+    }
+    const initial = {
+      accessToken: 'fixture-first', refreshToken: 'fixture-refresh', expiresAt: 4_100_000_000_000,
+    }
+    const transport: { fetch: GrokFetch } = globalThis
+    let tokenFile: string
+    let previous: string | undefined
+
+    function rejectedImage(onCancel: () => void, noRetry = false) {
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('rejected fixture-first'))
+          controller.close()
+        },
+        cancel: onCancel,
+      })
+      return new Response(body, {
+        status: 401,
+        headers: noRetry ? { 'x-should-retry': 'false' } : undefined,
+      })
+    }
+
+    beforeEach(async () => {
+      previous = process.env[GROK_OAUTH_FILE_ENV_KEY]
+      outputDir = await mkdtemp(join(tmpdir(), 'imagegen-grok-'))
+      tokenFile = join(outputDir, 'grant.json')
+      process.env[GROK_OAUTH_FILE_ENV_KEY] = tokenFile
+    })
+
+    afterEach(() => {
+      clearFreshGrokTokenCache()
+      if (previous === undefined) delete process.env[GROK_OAUTH_FILE_ENV_KEY]
+      else process.env[GROK_OAUTH_FILE_ENV_KEY] = previous
+    })
+
+    test.each(['new login', 'logout', 'late login'])('sends no POST after %s during image preparation', async outcome => {
+      if (!outputDir) throw new Error('Missing image fixture directory')
+      const source = join(outputDir, 'source.png')
+      await writeFile(source, PNG_BYTES)
+      if (outcome !== 'late login') expect(saveGrokOAuthTokens(initial)).toBe(true)
+      using requests = spyOn(transport, 'fetch').mockRejectedValue(new Error('Unexpected POST'))
+      const pending = generateImages({
+        prompt: 'Edit for the original account', count: 1, referenced_image_paths: [source],
+      }, config, { outputDir, inputRootDirs: [outputDir] })
+      if (outcome === 'logout') {
+        unlinkSync(tokenFile)
+      } else {
+        expect(saveGrokOAuthTokens({ ...initial, accessToken: 'other-login' })).toBe(true)
+      }
+      await expect(pending).rejects.toThrow('Grok OAuth is missing or expired')
+      expect(requests).not.toHaveBeenCalled()
+    })
+
+    test.each(['initial', '401'])('stops sending if the login is cleared during the %s refresh', async phase => {
+      expect(saveGrokOAuthTokens(phase === 'initial' ? { ...initial, expiresAt: 1 } : initial)).toBe(true)
+      using refresh = spyOn(transport, 'fetch').mockImplementation(async () => {
+        unlinkSync(tokenFile)
+        return Response.json({ access_token: 'stale-rotation', expires_in: 3600 })
+      })
+      const sent: (string | null)[] = []
+      const pending = generateImages({ prompt: 'Still life', count: 1 }, config, {
+        outputDir,
+        fetchImpl: async (_url, init) => {
+          sent.push(new Headers(init?.headers).get('Authorization'))
+          return new Response('rejected fixture-first', { status: 401 })
+        },
+      })
+      await expect(pending).rejects.toThrow(phase === 'initial'
+        ? 'Grok OAuth is missing or expired'
+        : 'Grok image generation failed with HTTP 401: rejected [redacted]')
+      expect(refresh).toHaveBeenCalledTimes(1)
+      expect(sent).toEqual(phase === 'initial' ? [] : ['Bearer fixture-first'])
+      await expect(readFile(tokenFile)).rejects.toMatchObject({ code: 'ENOENT' })
+    })
+
+    test.each(['initial', '401'])('cancels the %s refresh wait while a peer continues', async phase => {
+      expect(saveGrokOAuthTokens(phase === 'initial' ? { ...initial, expiresAt: 1 } : initial)).toBe(true)
+      const started = Promise.withResolvers<void>()
+      const reply = Promise.withResolvers<Response>()
+      using refresh = spyOn(transport, 'fetch').mockImplementation(() => {
+        started.resolve()
+        return reply.promise
+      })
+      let released = false
+      const sent: (string | null)[] = []
+      const send = (signal?: AbortSignal) => generateImages({ prompt: 'Still life', count: 1 }, config, {
+        outputDir,
+        signal,
+        fetchImpl: async (_url, init) => {
+          const authorization = new Headers(init?.headers).get('Authorization')
+          sent.push(authorization)
+          if (authorization === 'Bearer fixture-first') {
+            return rejectedImage(() => { released = true })
+          }
+          return Response.json({ data: [{ b64_json: PNG_BYTES.toString('base64') }] })
+        },
+      })
+      const controller = new AbortController()
+      const first = send(controller.signal)
+      await Promise.race([started.promise, first])
+      const peer = send()
+      try {
+        controller.abort()
+        await expect(Promise.race([
+          first,
+          new Promise(resolve => setImmediate(() => resolve('still waiting for refresh'))),
+        ])).rejects.toMatchObject({ name: 'AbortError' })
+        expect(released).toBe(phase === '401')
+        expect(refresh.mock.calls[0]?.[1]?.signal?.aborted).toBe(false)
+      } finally {
+        reply.resolve(Response.json({ access_token: 'fixture-first-rotated', expires_in: 3600 }))
+        await Promise.allSettled([first, peer])
+      }
+      expect((await peer).images).toHaveLength(1)
+      expect(refresh).toHaveBeenCalledTimes(1)
+      expect(sent).toEqual(phase === '401'
+        ? ['Bearer fixture-first', 'Bearer fixture-first-rotated']
+        : ['Bearer fixture-first-rotated'])
+    })
+
+    for (const outcome of ['logout', 'new login', 'no retry', 'refresh failure', 'second rejection', 'success']) {
+      test(`Grok image 401 stays bound to the original authorization on ${outcome}`, async () => {
+        using refresh = spyOn(transport, 'fetch').mockResolvedValue(Response.json({
+          access_token: 'fixture-first-rotated', expires_in: 3600,
+        }))
+        if (outcome === 'refresh failure') refresh.mockRejectedValue(new Error('offline'))
+        expect(saveGrokOAuthTokens(initial)).toBe(true)
+        let released = false
+        const sent: (string | null)[] = []
+        const result = generateImages({ prompt: 'Still life', count: 1 }, config, {
+          outputDir,
+          fetchImpl: async (_url, init) => {
+            sent.push(new Headers(init?.headers).get('Authorization'))
+            if (sent.length === 1) {
+              if (outcome === 'logout') await rm(tokenFile)
+              if (outcome === 'new login') {
+                expect(saveGrokOAuthTokens({ ...initial, accessToken: 'other-login' })).toBe(true)
+              }
+              return rejectedImage(() => { released = true }, outcome === 'no retry')
+            }
+            if (outcome === 'success') {
+              return Response.json({ data: [{ b64_json: PNG_BYTES.toString('base64') }] })
+            }
+            return new Response('rejected fixture-first and fixture-first-rotated', { status: 401 })
+          },
+        })
+        if (outcome === 'success') {
+          expect((await result).images).toHaveLength(1)
+        } else {
+          const detail = outcome === 'second rejection' ? '[redacted] and [redacted]' : '[redacted]'
+          await expect(result).rejects.toThrow(new Error(
+            `Grok image generation failed with HTTP 401: rejected ${detail}`,
+          ))
+        }
+        expect(refresh).toHaveBeenCalledTimes(['logout', 'new login', 'no retry'].includes(outcome) ? 0 : 1)
+        const retried = outcome === 'success' || outcome === 'second rejection'
+        expect(released).toBe(retried)
+        expect(sent).toEqual(retried
+          ? ['Bearer fixture-first', 'Bearer fixture-first-rotated']
+          : ['Bearer fixture-first'])
+      })
+    }
   })
 
   test('redacts the configured API key from provider error bodies', async () => {

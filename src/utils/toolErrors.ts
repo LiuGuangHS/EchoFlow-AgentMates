@@ -9,9 +9,11 @@ export function formatError(error: unknown): string {
   if (!(error instanceof Error)) {
     return String(error)
   }
-  const parts = getErrorParts(error)
-  const fullMessage =
-    parts.filter(Boolean).join('\n').trim() || 'Command failed with no output'
+  return formatToolErrorText(getErrorParts(error).filter(Boolean).join('\n'))
+}
+
+export function formatToolErrorText(text: string): string {
+  const fullMessage = text.trim() || 'Command failed with no output'
   if (fullMessage.length <= 10000) {
     return fullMessage
   }

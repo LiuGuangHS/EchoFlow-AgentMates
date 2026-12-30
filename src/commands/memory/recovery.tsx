@@ -1,6 +1,6 @@
 import { lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { readdir } from 'node:fs/promises'
-import { basename, dirname, join } from 'node:path'
+import { basename, dirname, join, sep } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { getOriginalCwd } from '../../bootstrap/state.js'
 import { Select } from '../../components/CustomSelect/index.js'
@@ -14,16 +14,19 @@ import {
 } from '../../memdir/projectMemory.js'
 import type { LocalJSXCommandOnDone } from '../../types/command.js'
 import { safeParseJSONWithoutCache } from '../../utils/json.js'
-import { lockSync } from '../../utils/lockfile.js'
 import { resolveManagedStoragePath } from '../../utils/managedStoragePath.js'
 import { getSettingsFilePathForSource, parseSettingsFile, updateSettingsForSource } from '../../utils/settings/settings.js'
 
-function localDirectory(file: string): string | undefined {
+function localDirectory(file: string, snapshot?: Record<string, unknown>): string | undefined {
   if (!checkMemoryLocalSettings(file)) return
   const { settings, errors } = parseSettingsFile(file)
-  const raw = readFileSync(file, 'utf8').trim()
-  // The settings writer normalizes invalid rules. Refuse a lossy round trip.
-  if (!settings || errors.length || !isDeepStrictEqual(settings, raw ? safeParseJSONWithoutCache(raw) : {})) {
+  let raw: unknown = snapshot
+  if (raw === undefined) {
+    const text = readFileSync(file, 'utf8').trim()
+    raw = text ? safeParseJSONWithoutCache(text) : {}
+  }
+  // A normalized settings view can omit invalid rules. Check the original object.
+  if (!settings || errors.length || !isDeepStrictEqual(settings, raw)) {
     throw new Error('Review the local settings file before changing memory.')
   }
   return settings.autoMemoryDirectory
@@ -68,12 +71,33 @@ function candidateIdentity(directory: string) {
   return { project: directoryIdentity(project), memory, agentRoot, agents }
 }
 
-async function hasNotes(directories: Iterable<string>) {
+type NotePath = { directory: string; path: string }
+type RecoveryCandidate = {
+  identity: ReturnType<typeof candidateIdentity>
+  agentNote?: NotePath & { id: string }
+}
+
+async function firstNote(directories: Iterable<string>): Promise<NotePath | undefined> {
   for (const directory of directories) {
-    const files = await collectMemoryMarkdown(realpathSync(directory), { limit: 1 })
-    if (files.length) return true
+    const [file] = await collectMemoryMarkdown(realpathSync(directory), { limit: 1 })
+    if (file) return { directory, path: join(directory, file.relativePath) }
   }
-  return false
+}
+
+function noteIdentity(note: NotePath) {
+  const stat = statSync(note.path, { bigint: true, throwIfNoEntry: false })
+  if (!stat?.isFile() || !realpathSync(note.path).startsWith(realpathSync(note.directory) + sep)) return
+  return memoryDirectoryIdentity(stat)
+}
+
+async function recoveryCandidate(directory: string): Promise<RecoveryCandidate | undefined> {
+  const identity = candidateIdentity(directory)
+  if (identity.memory && await firstNote([directory])) return { identity }
+  // With no project notes, the Agent note itself is the reason for the offer.
+  const note = await firstNote(identity.agents.keys())
+  if (!note) return
+  const id = noteIdentity(note)
+  if (id) return { identity, agentNote: { ...note, id } }
 }
 
 export async function chooseProjectMemory(action: 'recover' | 'reset', onDone: LocalJSXCommandOnDone) {
@@ -99,7 +123,7 @@ export async function chooseProjectMemory(action: 'recover' | 'reset', onDone: L
     const local = localDirectory(file)
     const projects = resolveManagedStoragePath(join(getMemoryBaseDir(), 'projects'), 'auto-memory projects')
     const project = projectMemoryIdentity(launch)
-    const candidates = new Map<string, ReturnType<typeof candidateIdentity>>()
+    const candidates = new Map<string, RecoveryCandidate>()
     const options = [{ label: 'Keep current settings', value: 'cancel' }]
     const recovered = action === 'reset' && local
       ? resolveManagedStoragePath(local, 'auto-memory directory')
@@ -122,11 +146,10 @@ export async function chooseProjectMemory(action: 'recover' | 'reset', onDone: L
           if (id === project.id || !matchesMemoryProject(project, id)) continue
           const directory = join(projects, id, 'memory')
           try {
-            const identity = candidateIdentity(directory)
-            const projectNotes = !!identity.memory && await hasNotes([directory])
-            if (!projectNotes && !(await hasNotes(identity.agents.keys()))) continue
-            candidates.set(directory, identity)
-            const label = 'Use ' + recoveryLabel(directory) + (projectNotes ? '' : ' (no project notes found)')
+            const candidate = await recoveryCandidate(directory)
+            if (!candidate) continue
+            candidates.set(directory, candidate)
+            const label = 'Use ' + recoveryLabel(directory) + (candidate.agentNote ? ' (no project notes found)' : '')
             options.push({ label, value: directory })
           } catch {
             // One unavailable or linked folder must not hide its siblings.
@@ -139,39 +162,55 @@ export async function chooseProjectMemory(action: 'recover' | 'reset', onDone: L
         return null
       }
     }
+    function checkLaunchProject() {
+      if (!launchIdentity || directoryIdentity(launch) !== launchIdentity ||
+          getOriginalCwd() !== original || getMemoryLaunchOptions().cwd !== launch ||
+          projectMemoryIdentity(launch).id !== project.id) {
+        throw new Error('The project changed. Reopen /memory.')
+      }
+    }
+
+    function checkSelection(value: string, snapshot: Record<string, unknown>) {
+      checkLaunchProject()
+      refreshMemorySettings(launch)
+      if (remote !== !!process.env.CLAUDE_CODE_REMOTE_MEMORY_DIR ||
+          localDirectory(file, snapshot) !== local || getMemoryLaunchOptions().override !== override ||
+          resolveManagedStoragePath(join(getMemoryBaseDir(), 'projects'), 'auto-memory projects') !== projects ||
+          (local && recovered && resolveManagedStoragePath(local, 'auto-memory directory') !== recovered)) {
+        throw new Error('Memory settings changed. Reopen /memory.')
+      }
+      if (action === 'reset') return
+      const selected = candidates.get(value)
+      if (!selected || !isDeepStrictEqual(candidateIdentity(value), selected.identity) ||
+          (selected.agentNote && noteIdentity(selected.agentNote) !== selected.agentNote.id)) {
+        throw new Error('The memory folder changed. Reopen /memory recover.')
+      }
+    }
+
     function select(value: string) {
       if (finished) return
       if (value === 'cancel' || (action === 'reset' && value !== 'reset')) return cancel()
       try {
-        if (!launchIdentity || directoryIdentity(launch) !== launchIdentity ||
-            getOriginalCwd() !== original || getMemoryLaunchOptions().cwd !== launch ||
-            projectMemoryIdentity(launch).id !== project.id) {
-          throw new Error('The project changed. Reopen /memory.')
-        }
+        checkLaunchProject()
         checkMemoryLocalSettings(file)
         mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
-        const release = lockSync(file, { realpath: false })
-        try {
-          refreshMemorySettings(launch)
-          if (remote !== !!process.env.CLAUDE_CODE_REMOTE_MEMORY_DIR ||
-              localDirectory(file) !== local || getMemoryLaunchOptions().override !== override ||
-              resolveManagedStoragePath(join(getMemoryBaseDir(), 'projects'), 'auto-memory projects') !== projects ||
-              (local && recovered && resolveManagedStoragePath(local, 'auto-memory directory') !== recovered)) {
-            throw new Error('Memory settings changed. Reopen /memory.')
+        let rejection: Error | undefined
+        const { error } = updateSettingsForSource('localSettings', current => {
+          try {
+            checkSelection(value, current)
+          } catch (cause) {
+            rejection = cause instanceof Error ? cause : new Error(String(cause))
+            return false
           }
-          if (action === 'recover' && (!candidates.has(value) || !isDeepStrictEqual(candidateIdentity(value), candidates.get(value)))) {
-            throw new Error('The memory folder changed. Reopen /memory recover.')
-          }
-          const { error } = updateSettingsForSource('localSettings', {
-            autoMemoryDirectory: action === 'reset' ? undefined : value,
-          }, launch)
-          if (error) throw error
-        } finally {
-          release()
-        }
+          if (action === 'reset') delete current.autoMemoryDirectory
+          else current.autoMemoryDirectory = value
+          return true
+        }, launch)
+        if (error) throw error
+        if (rejection) throw rejection
         finish(action === 'reset'
           ? 'Removed the local memory override. Restart to apply.'
-          : 'Restart in ' + launch + ' to use ' + value + '. Use /memory reset to undo.')
+          : 'Restart in ' + launch + ' to use ' + recoveryLabel(value) + '. Use /memory reset to undo.')
       } catch (error) {
         failed(error)
       }

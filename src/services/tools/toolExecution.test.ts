@@ -5,9 +5,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createSandboxedTestEnvironment } from '../../../scripts/pr/test-environment.js'
-import { createToolUseContext } from '../../../tests/fixtures/toolUseContext.js'
+import { createToolUseContext, permissionTool } from '../../../tests/fixtures/toolUseContext.js'
 import { buildTool, type ValidationResult } from '../../Tool.js'
 import { readLegacyProductEnv } from '../../shared/brandCompatibility.js'
+import { asAgentId } from '../../types/ids.js'
 
 const childScenario = readLegacyProductEnv('TOOL_INPUT_GUARD_SCENARIO')
 
@@ -25,6 +26,45 @@ async function runScenario(root: string, source: string) {
   const { createUnparsedToolInput } = await import('../../utils/unparsedToolInput.js')
   const { runToolUse } = await import('./toolExecution.js')
   const { getDefaultAppState } = await import('../../state/AppStateStore.js')
+  if (source === 'mcp') {
+    const { enableConfigs } = await import('../../utils/config.js')
+    const { McpToolCallError_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS: McpError } = await import('../mcp/client.js')
+    enableConfigs()
+    const meta = { _meta: { traceId: 'private-trace' } }
+    const head = 'Invalid field\n'.padEnd(5000, 'a')
+    const tail = '{"code":"LIMIT"}'.padStart(5000, 'b')
+    const diagnostic = head + 'omitted' + tail
+    const expected = head + '\n\n... [7 characters truncated] ...\n\n' + tail
+    const tool = {
+      ...permissionTool({ name: 'mcp__fixture__echo', permissionDecision: { behavior: 'allow', updatedInput: {} } }),
+      isMcp: true,
+      async call() { throw new McpError('Invalid field', 'MCP tool returned error', meta, diagnostic) },
+    }
+    for (const agentId of [undefined, asAgentId('fixture')]) {
+      const context = createToolUseContext(getDefaultAppState(), { tools: [tool] })
+      const block: ToolUseBlock = {
+        type: 'tool_use', name: tool.name, id: 'failed-call', input: {}, caller: { type: 'direct' },
+      }
+      const assistant = createAssistantMessage({ content: [block] })
+      const updates = runToolUse(block, assistant, async () => ({ behavior: 'allow', updatedInput: {} }), {
+        ...context, agentId,
+      })
+      const results = []
+      for await (const { message } of updates) {
+        if (message.type === 'user') results.push(message)
+      }
+      expect(results).toHaveLength(1)
+      expect(results[0]!.toolUseResult).toContain('Invalid field')
+      expect(results[0]!.mcpMeta).toEqual(agentId ? undefined : meta)
+      expect(results[0]!.toolUseResult).toContain('[7 characters truncated]')
+      expect(results[0]!.message.content).toEqual([{
+        type: 'tool_result', tool_use_id: block.id, is_error: true, content: expected,
+      }])
+      expect(results[0]!.toolUseResult).toBe(`Error: ${expected}`)
+      expect(results[0]!.sourceToolAssistantUUID).toBe(assistant.uuid)
+    }
+    return
+  }
   const raw = '{"path":' + 'x'.repeat(3000)
   const marker = createUnparsedToolInput(raw)
   const normalized = normalizeContentFromAPI([{ type: 'tool_use', id: 'bad-call', name: 'OptionalTool', input: raw }], [])[0]!
@@ -77,9 +117,12 @@ async function runScenario(root: string, source: string) {
 
 }
 
-for (const scenario of ['provider', 'history']) {
+for (const scenario of ['provider', 'history', 'mcp']) {
   if (childScenario && childScenario !== scenario) continue
-  test(`rejects ${scenario} markers before permissive schema, permission checks or tool side effects`, async () => {
+  const title = scenario === 'mcp'
+    ? 'MCP failures retain bounded diagnostics and expose metadata only to the main caller'
+    : `rejects ${scenario} markers before permissive schema, permission checks or tool side effects`
+  test(title, async () => {
     if (childScenario) {
       await runScenario(process.env.HOME!, scenario)
       return

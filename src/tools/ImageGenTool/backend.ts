@@ -4,6 +4,7 @@ import { chmod, mkdir, open, realpath, stat } from 'fs/promises'
 import { basename, join, relative, resolve } from 'path'
 
 import { getSessionId } from '../../bootstrap/state.js'
+import { waitForGrant } from '../../services/api/requestAuthorization.js'
 import {
   OPENAI_CODEX_API_ENDPOINT,
   OPENAI_CODEX_ORIGINATOR,
@@ -11,10 +12,8 @@ import {
 } from '../../services/openaiAuth/client.js'
 import { ensureFreshOpenAITokens } from '../../services/openaiAuth/index.js'
 import { OPENAI_DEFAULT_MAIN_MODEL } from '../../services/openaiAuth/models.js'
-import {
-  ensureFreshGrokTokens,
-  forceRefreshGrokTokens,
-} from '../../services/grokAuth/refresh.js'
+import { getFreshGrokGrant } from '../../services/grokAuth/refresh.js'
+import { getGrokOAuthGrant } from '../../services/grokAuth/storage.js'
 import type {
   ImageGenerationProviderKind,
   ImageGenerationRuntimeConfig,
@@ -112,6 +111,8 @@ export async function generateImages(
   })
 
   try {
+    // Attachment reads can outlive the login that initiated this request.
+    const grokGeneration = config.kind === 'grok_oauth' ? getGrokOAuthGrant()?.generation : undefined
     const inputImages = await prepareInputImages(input, options.inputRootDirs)
     const rawImages = await requestImages(
       { ...input, model },
@@ -119,6 +120,7 @@ export async function generateImages(
       fetchImpl,
       signal,
       inputImages,
+      grokGeneration,
     )
     if (rawImages.length === 0) {
       throw new Error('The image provider completed without returning an image.')
@@ -168,12 +170,13 @@ async function requestImages(
   fetchImpl: FetchLike,
   signal: AbortSignal,
   inputImages: PreparedInputImage[],
+  grokGeneration: string | undefined,
 ): Promise<RawGeneratedImage[]> {
   switch (config.kind) {
     case 'openai_oauth':
       return requestChatGPTImages(input, fetchImpl, signal, inputImages)
     case 'grok_oauth':
-      return requestGrokImages(input, fetchImpl, signal, inputImages)
+      return requestGrokImages(input, fetchImpl, signal, inputImages, grokGeneration)
     case 'openai_images':
       return requestCompatibleImages(input, config, fetchImpl, signal, inputImages)
   }
@@ -234,9 +237,15 @@ async function requestGrokImages(
   fetchImpl: FetchLike,
   signal: AbortSignal,
   inputImages: PreparedInputImage[],
+  expectedGeneration: string | undefined,
 ): Promise<RawGeneratedImage[]> {
-  let tokens = await ensureFreshGrokTokens()
-  if (!tokens) {
+  const readGrant = (generation: string, force = false) => waitForGrant(
+    () => getFreshGrokGrant({ expectedGeneration: generation, force }),
+    signal,
+  )
+  const grant = expectedGeneration ? await readGrant(expectedGeneration) : null
+  signal.throwIfAborted()
+  if (!grant || getGrokOAuthGrant()?.generation !== grant.generation) {
     throw new Error(
       'Grok OAuth is missing or expired. Reconnect Grok in provider settings.',
     )
@@ -248,18 +257,20 @@ async function requestGrokImages(
   const body = inputImages.length > 0
     ? buildGrokEditRequestBody(input, inputImages)
     : buildGrokRequestBody(input)
-  let response = await postImages(fetchImpl, url, tokens.accessToken, body, signal)
-  if (response.status === 401) {
-    tokens = await forceRefreshGrokTokens().catch(() => null)
-    if (tokens) {
-      response = await postImages(fetchImpl, url, tokens.accessToken, body, signal)
+  const secrets = [grant.tokens.accessToken]
+  let response = await postImages(fetchImpl, url, grant.tokens.accessToken, body, signal)
+  if (response.status === 401 && response.headers.get('x-should-retry') !== 'false') {
+    // Keep the original 401 for error reporting unless we retry or the caller cancels.
+    const refreshed = await readGrant(grant.generation, true).catch(() => null)
+    const canRetry = refreshed !== null && getGrokOAuthGrant()?.generation === refreshed.generation
+    if (signal.aborted || canRetry) void response.body?.cancel().catch(() => {})
+    signal.throwIfAborted()
+    if (canRetry) {
+      secrets.push(refreshed.tokens.accessToken)
+      response = await postImages(fetchImpl, url, refreshed.tokens.accessToken, body, signal)
     }
   }
-  await assertUpstreamSuccess(
-    response,
-    'Grok image generation',
-    [tokens.accessToken],
-  )
+  await assertUpstreamSuccess(response, 'Grok image generation', secrets)
   return parseCompatibleImageResponse(await response.json())
 }
 
@@ -505,6 +516,7 @@ async function assertUpstreamSuccess(
 function safeUpstreamError(body: string, secrets: string[]): string {
   const withoutExactSecrets = secrets
     .filter(Boolean)
+    .sort((a, b) => b.length - a.length)
     .reduce((value, secret) => value.split(secret).join('[redacted]'), body)
   const compact = withoutExactSecrets
     .replace(/Bearer\s+[A-Za-z0-9._~-]+/gi, 'Bearer [redacted]')

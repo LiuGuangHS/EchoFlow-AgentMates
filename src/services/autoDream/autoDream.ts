@@ -30,6 +30,8 @@ import { isAutoMemoryEnabled, getAutoMemPath } from '../../memdir/paths.js'
 import { collectMemoryMarkdown } from '../../memdir/memoryScan.js'
 import { ENTRYPOINT_NAME } from '../../memdir/memdir.js'
 import { createChildAbortController } from '../../utils/abortController.js'
+import { getClaudeConfigHomeDir } from '../../utils/envUtils.js'
+import { readSessionArchiveSnapshot } from '../../utils/sessionArchiveStore.js'
 import { settingsChangeDetector } from '../../utils/settings/changeDetector.js'
 import { isAutoDreamEnabled } from './config.js'
 import { getProjectDir } from '../../utils/sessionStorage.js'
@@ -233,12 +235,15 @@ export function initAutoDream(): void {
         signal,
       })
       // Files at the start of a long scan may already have changed.
+      const configDir = getClaudeConfigHomeDir()
+      const { revision } = readSessionArchiveSnapshot(configDir)
       for (const candidate of sessions) {
         if (signal.aborted) return
         if (await candidate.isCurrent()) selected.set(candidate.path, candidate)
       }
       if (!force && selected.size < cfg.minSessions) return
-      if (!current()) return
+      // An earlier candidate may have been archived while checking later files.
+      if (!current() || readSessionArchiveSnapshot(configDir).revision !== revision) return
       const prompt = buildConsolidationPrompt(memoryRoot, getProjectDir(getOriginalCwd()), '', {
         memories: memories.map(file => join(memoryRoot, file.relativePath)),
         transcripts: [...selected.keys()],
