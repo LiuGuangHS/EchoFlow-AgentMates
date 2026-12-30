@@ -1407,6 +1407,16 @@ export class ConversationService {
     return session?.cliRuntime?.cliRuntimeId === 'bundled' && !session.lean && !session.teamWorker && !isMobileSidecar()
   }
 
+  private trackInputChannel(sessionId: string, session: SessionProcess) {
+    let socket = session.sdkSocket
+    return () => {
+      // An offline turn can queue or pick up its first connection. Once it has
+      // a writer, losing that writer must never turn it into a queued send.
+      socket ??= session.sdkSocket
+      return this.sessions.get(sessionId) === session && session.sdkSocket === socket
+    }
+  }
+
   async sendMessage(
     sessionId: string,
     content: string,
@@ -1415,24 +1425,25 @@ export class ConversationService {
   ): Promise<boolean> {
     const session = this.sessions.get(sessionId)
     if (!session || migrationMaintenance.isActive) return false
+    const ownsChannel = this.trackInputChannel(sessionId, session)
     const expertise = parseExpertiseSelection(options?.expertise)
     if (options?.expertise !== undefined && (!expertise || options.synthetic || !this.supportsExpertise(sessionId))) {
       throw new ApiError(409, 'Expertise requires the bundled standard CLI.', 'EXPERTISE_UNAVAILABLE')
     }
     sessionService.claimPlaceholder(sessionId)
     const userContent = await this.buildUserContent(content, sessionId, attachments)
-    // A migration or process replacement can start while attachments are written.
-    if (migrationMaintenance.isActive || this.sessions.get(sessionId) !== session) return false
-    if (!await this.refreshNetworkEnvironmentBeforeTurn(sessionId, session)) return false
+    if (migrationMaintenance.isActive || !ownsChannel()) return false
+    if (!await this.refreshNetworkEnvironmentBeforeTurn(sessionId, session, ownsChannel) || !ownsChannel()) return false
     let applyKeyRefresh: (() => void) | undefined
     if (session.providerBinding) {
       if (!options?.synthetic && !session.providerTurnPending && !session.providerRunActive) {
         applyKeyRefresh = await session.providerBinding.prepareKeyRefresh()
       }
-    } else if (!await this.refreshProviderCredentialsBeforeTurn(sessionId, session)) {
+    } else if (!await this.refreshProviderCredentialsBeforeTurn(sessionId, session, ownsChannel)) {
       return false
     }
-    if (!await this.refreshOfficialOAuthToken(sessionId, session)) return false
+    if (!ownsChannel()) return false
+    if (!await this.refreshOfficialOAuthToken(sessionId, session) || !ownsChannel()) return false
     if (options?.browserSessions && options.messageUuid && !options.synthetic &&
         !session.lean && !session.teamWorker && session.cliRuntime?.cliRuntimeId === 'bundled') {
       const sessions = options.browserSessions
@@ -1443,7 +1454,7 @@ export class ConversationService {
         const response = await this.requestControl(sessionId, {
           subtype: 'mcp_set_servers', scope: 'echoflow-browser',
           servers: spec ? { [spec.name]: { type: 'http', url: spec.url, headers: spec.headers } } : {},
-        }, 10_000, owner, () => this.sessions.get(sessionId) === session && (options.canSend?.() ?? true))
+        }, 10_000, owner, () => ownsChannel() && (options.canSend?.() ?? true))
         if (!response.errors || Object.keys(response.errors).length > 0) {
           throw new Error('Browser MCP registration failed')
         }
@@ -1453,8 +1464,8 @@ export class ConversationService {
     // can all suspend this call. Stop may revoke the owning desktop turn while
     // one of those awaits is pending, so check ownership at the last possible
     // point before writing the user message to the SDK socket.
-    if (this.sessions.get(sessionId) !== session || session.providerBinding?.controller.signal.aborted) return false
     if (migrationMaintenance.isActive || (options?.canSend && !options.canSend())) return false
+    if (!ownsChannel() || session.providerBinding?.controller.signal.aborted) return false
     if (options?.requireConnected && !session.sdkSocket) return false
     if (this.syncOfficialOAuth(sessionId, session) !== 'ready') return false
     if (session.providerBinding) {
@@ -1491,6 +1502,7 @@ export class ConversationService {
   private async refreshProviderCredentialsBeforeTurn(
     sessionId: string,
     session: SessionProcess,
+    ownsChannel: () => boolean,
   ): Promise<boolean> {
     if (!session.providerId || !session.providerAuth) return true
     let env: Record<string, string>
@@ -1498,9 +1510,9 @@ export class ConversationService {
       env = await this.providerService.getProviderRuntimeEnv(session.providerId)
     } catch {
       // A removed provider must not silently switch this session to another one.
-      return this.sessions.get(sessionId) === session
+      return ownsChannel()
     }
-    if (this.sessions.get(sessionId) !== session) return false
+    if (!ownsChannel()) return false
     // A credential saved for a new address must never reach the old endpoint.
     if ((env.ANTHROPIC_BASE_URL ?? '') !== session.providerAuth.baseUrl) return true
     const apiKey = env.ANTHROPIC_API_KEY ?? ''
@@ -1510,13 +1522,15 @@ export class ConversationService {
       type: 'update_environment_variables',
       variables: { ANTHROPIC_API_KEY: apiKey, ANTHROPIC_AUTH_TOKEN: authToken },
     })
-    if (sent) session.providerAuth = { ...session.providerAuth, apiKey, authToken }
-    return sent
+    if (!sent || !ownsChannel()) return false
+    session.providerAuth = { ...session.providerAuth, apiKey, authToken }
+    return true
   }
 
   private async refreshNetworkEnvironmentBeforeTurn(
     sessionId: string,
     session: SessionProcess,
+    ownsChannel = this.trackInputChannel(sessionId, session),
   ): Promise<boolean> {
     // The session may pin a provider whose proxy override diverges from the
     // global network settings; the hot update must keep honoring it.
@@ -1534,7 +1548,7 @@ export class ConversationService {
       ...networkEnv,
     })
 
-    if (this.sessions.get(sessionId) !== session) return false
+    if (!ownsChannel()) return false
     if (!session.networkRoutingFingerprint) {
       session.networkRoutingFingerprint = fingerprint
       return true
@@ -1569,10 +1583,9 @@ export class ConversationService {
       type: 'update_environment_variables',
       variables,
     })
-    if (sent && this.sessions.get(sessionId) === session) {
-      session.networkRoutingFingerprint = fingerprint
-    }
-    return sent
+    if (!sent || !ownsChannel()) return false
+    session.networkRoutingFingerprint = fingerprint
+    return true
   }
 
   respondToPermission(

@@ -1306,6 +1306,90 @@ describe('ConversationService', () => {
     })
   })
 
+  test.each(['disconnect', 'replacement'])('SDK input keeps its original socket across %s during preparation', async change => {
+    const service = new ConversationService()
+    const id = 'input-fixture'
+    const sent: string[] = []
+    const session = installNetworkTestSession(service, id, sent)
+    let commits = 0
+    const pending = service.sendMessage(id, 'stale', undefined, { onCommitted: () => { commits++ } })
+    if (change === 'disconnect') service.detachSdkConnection(id, session.sdkSocket)
+    else service.attachSdkConnection(id, { send: line => sent.push(line) })
+    const accepted = await pending
+    service.attachSdkConnection(id, { send: line => sent.push(line) })
+    expect({ accepted, commits, sent }).toEqual({ accepted: false, commits: 0, sent: [] })
+    expect(session.pendingOutbound).toEqual([])
+  })
+
+  test('SDK routing refresh cannot publish an old turn to a replacement socket', async () => {
+    const service = new ConversationService()
+    const id = 'routing-fixture'
+    const sent: string[] = []
+    installNetworkTestSession(service, id, sent)
+    const session = service['sessions'].get(id)!
+    session.providerId = 'former-provider'
+    session.networkRoutingFingerprint = 'previous-route'
+    using lookup = spyOn(service['providerService'], 'getProvider').mockImplementationOnce(async () => {
+      service.attachSdkConnection(id, { send: line => sent.push(line) })
+      throw new Error('fixture provider removed')
+    })
+    let commits = 0
+    const accepted = await service.sendMessage(id, 'stale', undefined, { onCommitted: () => { commits++ } })
+    expect(lookup).toHaveBeenCalledTimes(1)
+    expect({ accepted, commits, sent }).toEqual({ accepted: false, commits: 0, sent: [] })
+    expect(session.networkRoutingFingerprint).toBe('previous-route')
+  })
+
+  test('SDK provider refresh cannot queue credentials after the input socket disconnects', async () => {
+    const service = new ConversationService()
+    const id = 'provider-fixture'
+    const sent: string[] = []
+    const socket = installNetworkTestSession(service, id, sent).sdkSocket
+    const session = service['sessions'].get(id)!
+    session.providerId = 'provider'
+    session.providerAuth = { baseUrl: 'https://fixture.invalid', apiKey: 'old-fixture', authToken: '' }
+    using load = spyOn(service['providerService'], 'getProviderRuntimeEnv').mockImplementationOnce(async () => {
+      service.detachSdkConnection(id, socket)
+      return { ANTHROPIC_BASE_URL: 'https://fixture.invalid', ANTHROPIC_API_KEY: 'new-fixture' }
+    })
+    let commits = 0
+    const accepted = await service.sendMessage(id, 'stale', undefined, { onCommitted: () => { commits++ } })
+    expect(load).toHaveBeenCalledTimes(1)
+    service.attachSdkConnection(id, { send: line => sent.push(line) })
+    expect({ accepted, commits, sent }).toEqual({ accepted: false, commits: 0, sent: [] })
+    expect(session.providerAuth.apiKey).toBe('old-fixture')
+  })
+
+  test('SDK input can use the first connection established during preparation', async () => {
+    const { service, id, session, sent } = await runningOAuthSession('original')
+    await hahaOAuthService.recoverFromUnauthorized('original')
+    session.sdkSocket = null
+    session.resolveSdkAttached = () => {}
+    const pending = service.sendMessage(id, 'first input')
+    service.attachSdkConnection(id, { send: line => sent.push(JSON.parse(line).type) })
+    expect(await pending).toBe(true)
+    expect(sent).toEqual(['update_environment_variables', 'user'])
+    expect(session.pendingOutbound).toEqual([])
+  })
+
+  test('SDK input commits once when its socket is replaced during an accepted write', async () => {
+    const service = new ConversationService()
+    const id = 'accepted-fixture'
+    const sent: string[] = []
+    const replacement: string[] = []
+    const session = installNetworkTestSession(service, id, sent)
+    session.sdkSocket.send = line => {
+      sent.push(JSON.parse(line).type)
+      service.attachSdkConnection(id, { send: next => replacement.push(next) })
+      return -1
+    }
+    let commits = 0
+    expect(await service.sendMessage(id, 'accepted', undefined, { onCommitted: () => { commits++ } })).toBe(true)
+    expect(sent).toEqual(['user'])
+    expect(replacement).toEqual([])
+    expect(commits).toBe(1)
+  })
+
   test('sendMessage does not enqueue a user turn after its owner is cancelled', async () => {
     const service = new ConversationService() as any
     const sent: string[] = []
