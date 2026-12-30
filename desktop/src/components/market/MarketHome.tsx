@@ -1,4 +1,7 @@
-import { forwardRef, useEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent, type ReactNode } from 'react'
+import {
+  forwardRef, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore,
+  type KeyboardEvent, type MutableRefObject, type ReactNode,
+} from 'react'
 import { ArrowUpRight, CloudOff, PackageSearch, RefreshCw, Store } from 'lucide-react'
 import { connectionSignal, subscribeConnection } from '../../api/connectionLifetime'
 import { useTranslation } from '../../i18n'
@@ -10,7 +13,7 @@ import { ErrorState } from '@/components/ui/ErrorState'
 import { SearchField } from '@/components/ui/SearchField'
 import { SkeletonCards } from '@/components/ui/Skeleton'
 import { EXTENSION_PAGE_COLUMN } from './pageLayout'
-import { marketKeyOf, marketOwnerOf, marketSecurityStatus, useMarketStore } from '../../stores/marketStore'
+import { marketKeyOf, marketOwnerOf, marketSecurityStatus, marketSkillKey, useMarketStore } from '../../stores/marketStore'
 import { useSkillStore } from '../../stores/skillStore'
 import { SETTINGS_TAB_ID, useTabStore } from '../../stores/tabStore'
 import { useUIStore } from '../../stores/uiStore'
@@ -56,7 +59,27 @@ export function InstalledSkillsButton() {
   )
 }
 
-export function MarketHome({ onRequestInstall, featured }: { onRequestInstall: (id: string, owner?: string) => void, featured?: ReactNode }) {
+export type MarketListPosition = {
+  connection: AbortSignal
+  results: string
+  top: number
+  opener?: string
+}
+
+function resultKey({ scope, category, query, liveQuery, filters }: ReturnType<typeof useMarketStore.getState>) {
+  // Match the list request. A live search can have an unsubmitted draft.
+  const catalog = scope === 'catalog'
+  return JSON.stringify([
+    scope, catalog ? category : null, (catalog ? query : liveQuery).trim(),
+    filters.source, filters.security, filters.installed,
+  ])
+}
+
+export function MarketHome({ onRequestInstall, featured, positionRef }: {
+  onRequestInstall: (id: string, owner?: string) => void
+  featured?: ReactNode
+  positionRef?: MutableRefObject<MarketListPosition | null>
+}) {
   const t = useTranslation()
   const {
     items,
@@ -94,6 +117,33 @@ export function MarketHome({ onRequestInstall, featured }: { onRequestInstall: (
    */
   const [canAutoLoad] = useState(() => typeof IntersectionObserver === 'function')
   const connection = useSyncExternalStore(subscribeConnection, connectionSignal)
+
+  useLayoutEffect(() => {
+    const list = scrollRef.current
+    if (!list || !positionRef) return
+    const saved = positionRef.current
+    positionRef.current = null
+    if (saved && saved.connection === connection && saved.results === resultKey(useMarketStore.getState())) {
+      list.scrollTop = saved.top
+      if (saved.opener) {
+        const buttons = list.querySelectorAll<HTMLButtonElement>('[data-market-skill-open-key]')
+        Array.from(buttons).find(button => button.dataset.marketSkillOpenKey === saved.opener)?.focus({ preventScroll: true })
+      }
+    }
+
+    // Capture the list before navigation unmounts its scroll container and focused card.
+    return useMarketStore.subscribe((next, previous) => {
+      if (!next.selectedId || previous.selectedId) return
+      const focused = document.activeElement
+      const key = marketSkillKey(next.selectedId, next.selectedOwner)
+      positionRef.current = {
+        connection,
+        results: resultKey(previous),
+        top: list.scrollTop,
+        opener: list.contains(focused) && focused?.getAttribute('data-market-skill-open-key') === key ? key : undefined,
+      }
+    })
+  }, [connection, positionRef])
 
   useEffect(() => {
     if (!connection.aborted && items.length === 0 && !nextCursor && !isLoading && !error) {

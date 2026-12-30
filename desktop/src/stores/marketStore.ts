@@ -530,7 +530,7 @@ export const useMarketStore = create<MarketStore>((set, get) => ({
       set({
         items,
         detail: reconcileDetail(state.detail, items.slice(state.items.length)),
-        nextCursor: result.nextCursor,
+        nextCursor: result.nextCursor === nextCursor ? null : result.nextCursor,
         sources: result.sources,
         isLoadingMore: false,
         loadMoreError: null,

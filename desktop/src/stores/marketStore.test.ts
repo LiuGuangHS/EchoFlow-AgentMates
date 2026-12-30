@@ -98,6 +98,19 @@ beforeEach(() => {
 })
 
 describe('marketStore list', () => {
+  it('deduplicates each page by publisher and stops at a repeated cursor', async () => {
+    const alice = makeSkill()
+    const bob = makeSkill({ author: { handle: 'bob' } })
+    mockedApi.list.mockResolvedValueOnce(listResponse([alice, alice], 'next'))
+      .mockResolvedValueOnce(listResponse([alice, bob, bob], 'next'))
+    await useMarketStore.getState().fetchList()
+    await useMarketStore.getState().loadMore()
+    expect(useMarketStore.getState().items).toEqual([alice, bob])
+    expect(useMarketStore.getState().nextCursor).toBeNull()
+    await useMarketStore.getState().loadMore()
+    expect(mockedApi.list).toHaveBeenCalledTimes(2)
+  })
+
   it('fetches and stores items with source statuses', async () => {
     mockedApi.list.mockResolvedValue(listResponse([makeSkill()], 'cursor-1'))
 

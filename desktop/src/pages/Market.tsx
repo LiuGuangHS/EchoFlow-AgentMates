@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react'
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { connectionSignal, subscribeConnection } from '../api/connectionLifetime'
 import { useTranslation } from '../i18n'
 import {
@@ -8,7 +8,7 @@ import {
 import { useSkillStore } from '../stores/skillStore'
 import { useUIStore } from '../stores/uiStore'
 import { InstallConfirmDialog } from '../components/market/InstallConfirmDialog'
-import { MarketHome } from '../components/market/MarketHome'
+import { MarketHome, type MarketListPosition } from '../components/market/MarketHome'
 import { MarketSkillDetail } from '../components/market/MarketSkillDetail'
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
 import type { NormalizedSkill } from '../types/market'
@@ -33,7 +33,8 @@ function confirmedRemoval(state: ReturnType<typeof useMarketStore.getState>, tar
 
 export function Market({ featured }: { featured?: ReactNode } = {}) {
   const t = useTranslation()
-  const selectedId = useMarketStore((s) => s.selectedId)
+  const selectedKey = useMarketStore(s => s.selectedId && marketSkillKey(s.selectedId, s.selectedOwner))
+  const listPosition = useRef<MarketListPosition | null>(null)
   const installingIds = useMarketStore((s) => s.installingIds)
   const [target, setTarget] = useState<NormalizedSkill | null>(null)
   const confirmInstall = useMarketStore((s) =>
@@ -193,10 +194,10 @@ export function Market({ featured }: { featured?: ReactNode } = {}) {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col bg-[var(--color-surface)]">
-      {selectedId ? (
-        <MarketSkillDetail onRequestInstall={requestInstall} onRequestUninstall={requestUninstall} />
+      {selectedKey ? (
+        <MarketSkillDetail key={selectedKey} onRequestInstall={requestInstall} onRequestUninstall={requestUninstall} />
       ) : (
-        <MarketHome onRequestInstall={requestInstall} featured={featured} />
+        <MarketHome positionRef={listPosition} onRequestInstall={requestInstall} featured={featured} />
       )}
 
       <InstallConfirmDialog

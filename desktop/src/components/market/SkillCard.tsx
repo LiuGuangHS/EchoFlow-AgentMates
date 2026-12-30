@@ -4,6 +4,7 @@ import { useTranslation } from '../../i18n'
 import { Badge } from '@/components/ui/Badge'
 import { Button } from '@/components/ui/Button'
 import { Card } from '@/components/ui/Card'
+import { marketKeyOf } from '../../stores/marketStore'
 import type { NormalizedSkill } from '../../types/market'
 import { skillSummary, useMarketLocale, visibleTags } from './catalogLocale'
 import { InstallStateBadge } from './InstallStateBadge'
@@ -68,6 +69,7 @@ export function SkillCard({
         aria-label={skill.name}
         aria-describedby={authorId}
         data-market-skill-open-id={skill.id}
+        data-market-skill-open-key={marketKeyOf(skill)}
         onClick={() => onOpen(skill.id)}
         className="absolute inset-0 z-0 rounded-[var(--radius-lg)] focus-visible:outline-none focus-visible:shadow-[var(--shadow-focus-ring)]"
       />

@@ -49,6 +49,113 @@ const installedAlice: NormalizedSkillDetail = {
   ...alice, installState: 'installed', installedInfo: { dirName: 'demo', owner: 'alice', uninstallToken },
 }
 
+it('restores the market result position and exact opener when the live search draft differs', () => {
+  useMarketStore.setState({
+    scope: 'market', query: 'unsubmitted', liveQuery: 'demo', items: [alice, bob],
+    detailCache: new Map([['clawhub:demo@bob', bob]]),
+  })
+  render(<Market />)
+  const open = screen.getAllByRole('button', { name: 'Demo' })[1]!
+  open.focus()
+  screen.getByTestId('market-scroll').scrollTop = 480
+  fireEvent.click(open)
+  expect(useMarketStore.getState().selectedOwner).toBe('bob')
+  act(() => useMarketStore.setState({ query: 'another draft', items: [bob, alice] }))
+  fireEvent.click(screen.getByRole('button', { name: 'Back to market' }))
+  expect(screen.getByTestId('market-scroll').scrollTop).toBe(480)
+  expect(screen.getByTestId('market-search-input')).toHaveValue('another draft')
+  expect(screen.getAllByRole('button', { name: 'Demo' })[0]).toHaveFocus()
+  expect(api.post).not.toHaveBeenCalled()
+})
+
+it('restores catalog position after a failed detail and ignores its late response', async () => {
+  useMarketStore.setState({ items: [publisher], query: 'demo', category: 'docs' })
+  let finish!: (result: Awaited<ReturnType<typeof marketApi.detail>>) => void
+  const late = new Promise<Awaited<ReturnType<typeof marketApi.detail>>>(resolve => { finish = resolve })
+  vi.spyOn(marketApi, 'detail').mockRejectedValueOnce(new Error('offline')).mockReturnValueOnce(late)
+  render(<Market />)
+  const button = screen.getByRole('button', { name: 'Demo' })
+  button.focus()
+  screen.getByTestId('market-scroll').scrollTop = 380
+  await act(async () => button.click())
+  expect(screen.getByTestId('market-detail-error')).toBeInTheDocument()
+  fireEvent.click(screen.getByRole('button', { name: 'Back to market' }))
+  expect(screen.getByTestId('market-scroll').scrollTop).toBe(380)
+  expect(screen.getByRole('button', { name: 'Demo' })).toHaveFocus()
+  screen.getByTestId('market-scroll').scrollTop = 720
+  fireEvent.click(screen.getByRole('button', { name: 'Demo' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Back to market' }))
+  await act(async () => finish({ skill: publisher, sourceStatus: { status: 'ok' } }))
+  expect(screen.getByTestId('market-scroll').scrollTop).toBe(720)
+  expect(screen.getByRole('button', { name: 'Demo' })).toHaveFocus()
+  expect(screen.queryByTestId('skill-detail-view')).toBeNull()
+})
+
+it.each([
+  { query: 'different' },
+  { category: 'new' },
+  { filters: { source: 'all', security: 'all', installed: 'installable' } as const },
+  { scope: 'market' as const, liveQuery: 'demo' },
+])('does not restore a different market result set %o', change => {
+  useMarketStore.setState({ items: [publisher], query: 'demo', detailCache: new Map([[publisher.id, publisher]]) })
+  render(<Market />)
+  const open = screen.getByRole('button', { name: 'Demo' })
+  open.focus()
+  screen.getByTestId('market-scroll').scrollTop = 480
+  fireEvent.click(open)
+  act(() => useMarketStore.setState(change))
+  fireEvent.click(screen.getByRole('button', { name: 'Back to market' }))
+  expect(screen.getByTestId('market-scroll').scrollTop).toBe(0)
+  expect(screen.getByRole('button', { name: 'Demo' })).not.toHaveFocus()
+})
+
+it('restores the original card across same-id publisher changes and never substitutes a missing opener', async () => {
+  useMarketStore.setState({
+    items: [alice, bob],
+    detailCache: new Map([['clawhub:demo@alice', alice], ['clawhub:demo@bob', bob]]),
+  })
+  render(<Market />)
+  const openAlice = () => {
+    const button = screen.getAllByRole('button', { name: 'Demo' })[0]!
+    button.focus()
+    screen.getByTestId('market-scroll').scrollTop = 320
+    fireEvent.click(button)
+  }
+  openAlice()
+  screen.getByTestId('skill-detail-view').scrollTop = 560
+  await act(() => useMarketStore.getState().openDetail(bob.id, 'bob'))
+  expect(screen.getByTestId('skill-detail-view').scrollTop).toBe(0)
+  screen.getByTestId('skill-detail-view').scrollTop = 810
+  await act(() => useMarketStore.getState().openDetail(alice.id, 'alice'))
+  expect(screen.getByTestId('skill-detail-view').scrollTop).toBe(0)
+  fireEvent.click(screen.getByRole('button', { name: 'Back to market' }))
+  expect(screen.getByTestId('market-scroll').scrollTop).toBe(320)
+  expect(screen.getAllByRole('button', { name: 'Demo' })[0]).toHaveFocus()
+  openAlice()
+  act(() => useMarketStore.setState({ items: [bob] }))
+  fireEvent.click(screen.getByRole('button', { name: 'Back to market' }))
+  expect(screen.getByTestId('market-scroll').scrollTop).toBe(320)
+  expect(screen.getByRole('button', { name: 'Demo' })).not.toHaveFocus()
+  expect(api.post).not.toHaveBeenCalled()
+})
+
+it('discards a saved market position after a connection round trip with identical results', () => {
+  const listing = { items: [alice], detailCache: new Map([['clawhub:demo@alice', alice]]) }
+  useMarketStore.setState(listing)
+  render(<Market />)
+  const button = screen.getByRole('button', { name: 'Demo' })
+  button.focus()
+  screen.getByTestId('market-scroll').scrollTop = 540
+  fireEvent.click(button)
+  act(() => {
+    endConnection()
+    endConnection()
+    useMarketStore.setState(listing)
+  })
+  expect(screen.getByTestId('market-scroll').scrollTop).toBe(0)
+  expect(screen.getByRole('button', { name: 'Demo' })).not.toHaveFocus()
+})
+
 function renderMarketDetail(skill: NormalizedSkillDetail, nextListing = skill) {
   useMarketStore.setState({
     items: [skill], selectedId: skill.id, selectedOwner: skill.source === 'clawhub' ? skill.author.handle : null, detail: skill,
