@@ -674,7 +674,10 @@ export const useSessionStore = create<SessionStore>((set, get) => ({
   },
 
   renameSession: async (id: string, title: string) => {
+    const owner = connectionSignal()
+    const workspace = getPhoneWorkspace()
     await sessionsApi.rename(id, title)
+    assertSessionOwner(owner, workspace)
     pendingSessionTitles.set(id, title)
     set((s) => ({
       sessions: s.sessions.map((session) =>

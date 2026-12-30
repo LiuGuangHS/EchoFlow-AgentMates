@@ -44,6 +44,7 @@ import { useSettingsStore } from './settingsStore'
 import { useTabStore } from './tabStore'
 import { ApiError, getBaseUrl, setBaseUrl } from '../api/client'
 import { connectionSignal, endConnection } from '../api/connectionLifetime'
+import { sessionsApi } from '../api/sessions'
 import { wsManager } from '../api/websocket'
 import { goMobileHome } from '../components/mobile/mobileNavigation'
 import { browserHost } from '../lib/desktopHost/browserHost'
@@ -647,6 +648,18 @@ describe('sessionStore', () => {
     expect(useSessionStore.getState()).toBe(current)
     expect(invalidateRecentProjectsCacheMock).not.toHaveBeenCalled()
     expect(listMock).not.toHaveBeenCalled()
+  })
+
+  it('does not rename a new host’s session with an accepted response from the previous host', async () => {
+    const old = makeSession('shared', '2026-01-01T00:00:00Z', 'Original')
+    useSessionStore.setState({ sessions: [old] })
+    vi.mocked(sessionsApi.rename).mockResolvedValueOnce({ ok: true })
+    const saving = useSessionStore.getState().renameSession(old.id, 'Edited')
+    endConnection()
+    const current = { ...old, title: 'Another host' }
+    useSessionStore.setState({ sessions: [current] })
+    await expect(saving).rejects.toMatchObject({ name: 'AbortError' })
+    expect(useSessionStore.getState().sessions).toEqual([current])
   })
 
   it('rejects a single archive success when its batch settles before the connection changes', async () => {

@@ -82,6 +82,7 @@ type PendingRestore = TabPersistence & {
   workspace: PhoneWorkspace | null
   initialDraft?: PhoneWorkspace['newDraft']
   draftEdited?: boolean
+  selectedDraftRevision?: number
 }
 
 function tabSelection(activeTabId: string | null, pending: PendingRestore | null) {
@@ -93,10 +94,10 @@ function tabSelection(activeTabId: string | null, pending: PendingRestore | null
   return { activeTabId }
 }
 
-function draftKeepsFocus({ workspace, initialDraft, draftEdited }: PendingRestore): boolean {
+function draftKeepsFocus({ workspace, initialDraft, draftEdited, selectedDraftRevision }: PendingRestore): boolean {
   const draft = useUIStore.getState().newSessionDraft
   if (!draft) return false
-  if (!workspace) return draft.hasContent
+  if (!workspace) return draft.hasContent || draft.revision === selectedDraftRevision
 
   // The directory picker updates the UI before the phone receives the draft.
   const initialDir = initialDraft?.workDir ?? (initialDraft?.origin || workspace.projectRoot || '')
@@ -526,7 +527,14 @@ export const useTabStore = create<TabStore>((set, get) => ({
   },
 
   setActiveTab: (sessionId) => {
-    set(tabSelection(sessionId, get().pendingRestore))
+    const pending = get().pendingRestore
+    if (sessionId === null && pending?.workspace === null) {
+      // Selecting New Session explicitly owns focus, even before the first edit.
+      const selectedDraftRevision = useUIStore.getState().newSessionDraft?.revision
+      set({ activeTabId: null, pendingRestore: { ...pending, selectedDraftRevision } })
+    } else {
+      set(tabSelection(sessionId, pending))
+    }
     get().saveTabs()
   },
 

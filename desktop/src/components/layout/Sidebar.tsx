@@ -117,6 +117,45 @@ function dismissExpiredArchiveUndos() {
 
 type SidebarHeaderMenuType = 'main' | 'organize' | 'sort'
 
+type SessionTarget = {
+  id: string
+  createdAt: string
+  projectKey: string
+  owner: AbortSignal
+  inboxOnly: boolean
+}
+
+type SessionAction = SessionTarget & ({ kind: 'menu'; x: number; y: number } | { kind: 'confirm' | 'deleting' })
+type SessionRename = SessionTarget & { value: string; status: 'editing' | 'saving' | 'failed' }
+
+function currentSessionFor(target: SessionTarget, inboxRow?: SessionListItem) {
+  if (target.owner.aborted) return
+  const row = useSessionStore.getState().sessions.find(session => session.id === target.id)
+    ?? (target.inboxOnly ? inboxRow : undefined)
+  if (row && !row.archived && row.createdAt === target.createdAt && getSessionProjectCompareKey(row) === target.projectKey) {
+    return row
+  }
+}
+
+// A withdrawal and a restore can share a render. Retire the old action before a
+// click or blur on the previous DOM can commit it against a replacement row.
+function useSessionAction<T extends SessionTarget>() {
+  const [action, setAction] = useState<T | null>(null)
+  const active = useRef<T | null>(null)
+  const update = useCallback((next: T | null) => {
+    active.current = next
+    setAction(next)
+  }, [])
+  useEffect(() => useSessionStore.subscribe((next, previous) => {
+    const target = active.current
+    if (!target || next.sessions === previous.sessions) return
+    if (target.inboxOnly && !previous.sessions.some(row => row.id === target.id) &&
+        !next.sessions.some(row => row.id === target.id)) return
+    if (!currentSessionFor(target)) update(null)
+  }), [update])
+  return [action, active, update] as const
+}
+
 type ProjectGroup = {
   key: string
   archiveRoot: string
@@ -224,22 +263,23 @@ export function Sidebar({
     s.platform ?? s.targets.find((target) => target.kind === 'file_manager')?.platform ?? null
   ))
   const ensureOpenTargets = useOpenTargetStore((s) => s.ensureTargets)
-  const [contextMenu, setContextMenu] = useState<{ id: string; x: number; y: number } | null>(null)
+  const menuOwner = connectionSignal()
+  const [sessionAction, activeAction, updateSessionAction] = useSessionAction<SessionAction>()
+  const contextMenu = sessionAction?.kind === 'menu' ? sessionAction : null
+  const pendingDelete = sessionAction?.kind === 'menu' ? null : sessionAction
+  const closeSessionMenu = useCallback(() => {
+    if (activeAction.current?.kind === 'menu') updateSessionAction(null)
+  }, [activeAction, updateSessionAction])
   // Archived sessions replace the project list in place, for one project or all.
   const [locateProject, setLocateProject] = useState<string | null>(null)
   const [archiveView, setArchiveView] = useState<{ projectRoot?: string } | null>(null)
   const [projectContextMenu, setProjectContextMenu] = useState<{ key: string; x: number; y: number } | null>(null)
   const [projectHeaderMenu, setProjectHeaderMenu] = useState<{ type: 'main'; x: number; y: number } | { type: 'create' } | null>(null)
   const [projectHeaderSubmenu, setProjectHeaderSubmenu] = useState<{ type: 'organize' | 'sort'; x: number; y: number } | null>(null)
-  const [pendingDeleteSessionId, setPendingDeleteSessionId] = useState<string | null>(null)
   const [pendingBatchDeleteSessionIds, setPendingBatchDeleteSessionIds] = useState<string[] | null>(null)
   const [isDeleting, setIsDeleting] = useState(false)
   const [isBatchArchiving, setIsBatchArchiving] = useState(false)
-  const [rename, setRename] = useState<{
-    id: string
-    value: string
-    status: 'editing' | 'saving' | 'failed'
-  } | null>(null)
+  const [rename, activeRename, setRename] = useSessionAction<SessionRename>()
   const [lastSelectedSessionId, setLastSelectedSessionId] = useState<string | null>(null)
   const [expandedProjectKeys, setExpandedProjectKeys] = useState<Set<string>>(new Set())
   const [storedCollapsed, setCollapsedProjectKeys] = useState<Set<string>>(() => readStoredProjectCollapsed())
@@ -312,11 +352,11 @@ export function Sidebar({
   }, [ensureOpenTargets, projectContextMenu, workspace])
 
   const closeAllSidebarMenus = useCallback(() => {
-    setContextMenu(null)
+    closeSessionMenu()
     setProjectContextMenu(null)
     setProjectHeaderMenu(null)
     setProjectHeaderSubmenu(null)
-  }, [])
+  }, [closeSessionMenu])
 
   useEffect(() => {
     if (!sidebarOpen || (touch && activeModal)) closeAllSidebarMenus()
@@ -434,6 +474,12 @@ export function Sidebar({
     }
     return rows
   }, [inbox.items, isTaskView, sessions])
+  const actionSession = sessionAction && sessionsById.get(sessionAction.id)
+  useLayoutEffect(() => {
+    // A task outside the recent list can disappear in an inbox refresh alone.
+    if (sessionAction?.inboxOnly && !currentSessionFor(sessionAction, sessionsById.get(sessionAction.id))) updateSessionAction(null)
+    if (rename?.inboxOnly && !currentSessionFor(rename, sessionsById.get(rename.id))) setRename(null)
+  }, [rename, sessionAction, sessionsById, setRename, updateSessionAction])
   const pinnedRows = useMemo(() => pinnedIds.flatMap(id => {
     const row = sessionsById.get(id)
     return row && !row.archived && !hiddenProjectKeys.has(currentProjectKey(getSessionProjectKey(row))) ? [row] : []
@@ -576,9 +622,22 @@ export function Sidebar({
 
   const handleContextMenu = useCallback((e: React.MouseEvent, id: string) => {
     e.preventDefault()
-    if (isBatchMode) return
-    setContextMenu({ id, x: e.clientX, y: e.clientY })
-  }, [isBatchMode])
+    const session = sessionsById.get(id)
+    if (isBatchMode || !session || session.archived || isDeleting) return
+    const action: SessionAction = {
+      kind: 'menu', x: e.clientX, y: e.clientY, id, owner: menuOwner,
+      inboxOnly: isTaskView && !sessions.some(row => row.id === id),
+      createdAt: session.createdAt, projectKey: getSessionProjectCompareKey(session),
+    }
+    if (currentSessionFor(action, session)) updateSessionAction(action)
+  }, [isBatchMode, isDeleting, isTaskView, menuOwner, sessions, sessionsById, updateSessionAction])
+
+  const onSessionMenuItem = (run: (session: SessionListItem) => void) => () => {
+    if (!contextMenu || activeAction.current !== contextMenu) return
+    const session = currentSessionFor(contextMenu, sessionsById.get(contextMenu.id))
+    closeSessionMenu()
+    if (session) run(session)
+  }
 
   const renderSessionActions = touch && !isBatchMode ? (session: SessionListItem) => (
     <IconButton
@@ -711,14 +770,14 @@ export function Sidebar({
     const rect = event.currentTarget.getBoundingClientRect()
     const width = 270
     setProjectContextMenu(null)
-    setContextMenu(null)
+    closeSessionMenu()
     setProjectHeaderSubmenu(null)
     setProjectHeaderMenu({
       type: 'main',
       x: Math.max(10, Math.min(rect.right - width, window.innerWidth - width - 10)),
       y: rect.bottom + 8,
     })
-  }, [])
+  }, [closeSessionMenu])
 
   const openProjectHeaderSubmenu = useCallback((event: React.MouseEvent, type: 'organize' | 'sort') => {
     event.stopPropagation()
@@ -1018,16 +1077,11 @@ export function Sidebar({
 
   useEffect(() => subscribeConnection(() => {
     setRename(null)
-    setPendingDeleteSessionId(null)
+    updateSessionAction(null)
     setPendingBatchDeleteSessionIds(null)
     setIsDeleting(false)
     setIsBatchArchiving(false)
-  }), [])
-
-  const handleDelete = useCallback((id: string) => {
-    setContextMenu(null)
-    setPendingDeleteSessionId(id)
-  }, [])
+  }), [setRename, updateSessionAction])
 
   const showArchiveUndo = useCallback((owner: AbortSignal, ids: string[], message: string) => {
     const undo = async () => {
@@ -1045,10 +1099,10 @@ export function Sidebar({
     })
   }, [addToast, setSessionsArchived, t])
 
-  const handleArchive = useCallback(async (id: string) => {
+  const handleArchive = useCallback(async (session: SessionListItem) => {
     const owner = connectionSignal()
-    setContextMenu(null)
-    const title = sessionsById.get(id)?.title || t('tabs.untitled')
+    const { id } = session
+    const title = session.title || t('tabs.untitled')
     try {
       await setSessionArchived(id, true)
     } catch (error) {
@@ -1062,30 +1116,40 @@ export function Sidebar({
     if (owner.aborted) return
     forgetInboxRows([id])
     showArchiveUndo(owner, [id], t('sidebar.archivedToast', { title }))
-  }, [addToast, forgetInboxRows, sessionsById, setSessionArchived, showArchiveUndo, t])
+  }, [addToast, forgetInboxRows, setSessionArchived, showArchiveUndo, t])
 
   const confirmDelete = useCallback(async () => {
-    if (!pendingDeleteSessionId || isDeleting) return
-    const owner = connectionSignal()
+    if (pendingDelete?.kind !== 'confirm' || activeAction.current !== pendingDelete || isDeleting) return
+    if (!currentSessionFor(pendingDelete, sessionsById.get(pendingDelete.id))) {
+      updateSessionAction(null)
+      return
+    }
+    const { id, owner } = pendingDelete
+    const request = { ...pendingDelete, kind: 'deleting' as const }
+    updateSessionAction(request)
     setIsDeleting(true)
     try {
-      await deleteSession(pendingDeleteSessionId)
+      await deleteSession(id)
     } catch (error) {
-      if (owner.aborted) return
-      if (isSessionDeleteAbort(error)) setPendingDeleteSessionId(null)
-      else addToast({ type: 'error', message: t('mobile.session.deleteFailed') })
+      if (owner.aborted || activeAction.current !== request) return
+      if (isSessionDeleteAbort(error)) updateSessionAction(null)
+      else {
+        updateSessionAction(pendingDelete)
+        addToast({ type: 'error', message: t('mobile.session.deleteFailed') })
+      }
       return
     } finally {
       if (!owner.aborted) setIsDeleting(false)
     }
     if (owner.aborted) return
-    forgetPins([pendingDeleteSessionId])
-    forgetInboxRows([pendingDeleteSessionId])
-    disconnectSession(pendingDeleteSessionId)
-    releaseWorkspaceSession(pendingDeleteSessionId)
-    closeTab(pendingDeleteSessionId)
-    setPendingDeleteSessionId(null)
-  }, [addToast, closeTab, deleteSession, disconnectSession, forgetInboxRows, forgetPins, isDeleting, pendingDeleteSessionId, t])
+    // A successful store delete removes the row before this continuation runs.
+    forgetPins([id])
+    forgetInboxRows([id])
+    disconnectSession(id)
+    releaseWorkspaceSession(id)
+    closeTab(id)
+    if (activeAction.current === request) updateSessionAction(null)
+  }, [activeAction, addToast, closeTab, deleteSession, disconnectSession, forgetInboxRows, forgetPins, isDeleting, pendingDelete, sessionsById, t, updateSessionAction])
 
   const handleBatchSessionClick = useCallback((event: React.MouseEvent, id: string) => {
     if (event.shiftKey && lastSelectedSessionId) {
@@ -1247,9 +1311,10 @@ export function Sidebar({
   }, [])
 
   async function finishRename() {
-    if (!rename || rename.status === 'saving') return
+    if (!rename || rename.status === 'saving' || activeRename.current !== rename) return
     const title = rename.value.trim()
-    if (!title || title === sessionsById.get(rename.id)?.title) {
+    const session = currentSessionFor(rename, sessionsById.get(rename.id))
+    if (!session || !title || title === session.title) {
       setRename(null)
       return
     }
@@ -1257,9 +1322,9 @@ export function Sidebar({
     setRename(pending)
     try {
       await renameSession(rename.id, title)
-      setRename(current => current === pending ? null : current)
+      if (activeRename.current === pending) setRename(null)
     } catch {
-      setRename(current => current === pending ? { ...rename, status: 'failed' } : current)
+      if (activeRename.current === pending) setRename({ ...rename, status: 'failed' })
     }
   }
 
@@ -1274,7 +1339,9 @@ export function Sidebar({
       readOnly={rename.status === 'saving'}
       error={rename.status === 'failed' ? t('mobile.session.renameFailed') : undefined}
       value={rename.value}
-      onChange={event => setRename({ ...rename, value: event.target.value, status: 'editing' })}
+      onChange={event => {
+        if (activeRename.current === rename) setRename({ ...rename, value: event.target.value, status: 'editing' })
+      }}
       {...pickerInputHandlers({
         onBlur: () => {
           if (rename.status === 'editing') void finishRename()
@@ -1693,7 +1760,7 @@ export function Sidebar({
                               aria-expanded={projectContextMenu?.key === project.key}
                               onClick={(event) => {
                                 event.stopPropagation()
-                                setContextMenu(null)
+                                closeSessionMenu()
                                 setProjectContextMenu({ key: project.key, x: event.clientX, y: event.clientY })
                               }}
                               size={touch ? '2xl' : 'sm'}
@@ -1879,11 +1946,11 @@ export function Sidebar({
         </div>
       )}
 
-      {contextMenu && (
+      {contextMenu && actionSession && (
         <SidebarMenu
           ref={sessionContextMenuRef}
           touch={touch}
-          title={sessionsById.get(contextMenu.id)?.title || t('tabs.untitled')}
+          title={actionSession.title || t('tabs.untitled')}
           onClose={closeAllSidebarMenus}
           className="min-w-[180px]"
           style={{ left: Math.max(4, Math.min(contextMenu.x, window.innerWidth - 224)), top: Math.max(4, Math.min(contextMenu.y, window.innerHeight - 250)) }}
@@ -1891,7 +1958,7 @@ export function Sidebar({
           {!workspace && canPin && <SidebarMenuItem
             icon={pinned.has(contextMenu.id) ? <PinOff size={16} strokeWidth={ICON_STROKE} /> : <Pin size={16} strokeWidth={ICON_STROKE} />}
             disabled={savingPin}
-            onClick={() => { setContextMenu(null); void togglePin(contextMenu.id) }}
+            onClick={onSessionMenuItem(session => void togglePin(session.id))}
           >
             {t(pinned.has(contextMenu.id) ? 'sidebar.unpinSession' : 'sidebar.pinSession')}
           </SidebarMenuItem>}
@@ -1900,25 +1967,22 @@ export function Sidebar({
               key={action}
               icon={action === 'copy' ? <Copy size={16} strokeWidth={ICON_STROKE} /> : <Download size={16} strokeWidth={ICON_STROKE} />}
               disabled={action === 'export' && !!workspace && (!workspace.markdownExport || !isPhoneWorkspaceSession(contextMenu.id))}
-              onClick={async () => {
-                setContextMenu(null)
-                const title = sessionsById.get(contextMenu.id)?.title || t('tabs.untitled')
-                const message = await runSessionMarkdown(contextMenu.id, title, action)
-                if (!message) return
+              onClick={onSessionMenuItem(async session => {
+                const title = session.title || t('tabs.untitled')
+                const message = await runSessionMarkdown(session.id, title, action, contextMenu.owner)
+                if (!message || contextMenu.owner.aborted) return
                 const success = message === 'common.copied' || message === 'common.fileSaved'
                 addToast({ type: success ? 'success' : 'error', message: t(message) })
-              }}
+              })}
             >
               {t(action === 'copy' ? 'sidebar.copyMarkdown' : 'sidebar.exportMarkdown')}
             </SidebarMenuItem>
           ))}
           <SidebarMenuItem
             icon={<Pencil size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />}
-            onClick={() => {
-              const session = sessionsById.get(contextMenu.id)
-              setContextMenu(null)
-              if (session) setRename({ id: session.id, value: session.title, status: 'editing' })
-            }}
+            onClick={onSessionMenuItem(session => {
+              setRename({ ...contextMenu, value: session.title, status: 'editing' })
+            })}
           >
             {t('common.rename')}
           </SidebarMenuItem>
@@ -1926,14 +1990,14 @@ export function Sidebar({
             icon={<Archive size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />}
             disabled={archiveBusy(contextMenu.id)}
             title={archiveBusy(contextMenu.id) ? t('sidebar.archiveBusy') : undefined}
-            onClick={() => void handleArchive(contextMenu.id)}
+            onClick={onSessionMenuItem(handleArchive)}
           >
             {t('sidebar.archiveSession')}
           </SidebarMenuItem>
           <div className="mx-1 my-1 border-t border-[var(--color-border)]" role="separator" />
           <SidebarMenuItem
             icon={<Trash2 size={16} strokeWidth={ICON_STROKE} aria-hidden="true" />}
-            onClick={() => handleDelete(contextMenu.id)}
+            onClick={onSessionMenuItem(() => updateSessionAction({ ...contextMenu, kind: 'confirm' }))}
             danger
           >
             {t('common.delete')}
@@ -2098,12 +2162,20 @@ export function Sidebar({
       })()}
 
       <ConfirmDialog
-        open={pendingDeleteSessionId !== null}
-        onClose={() => setPendingDeleteSessionId(null)}
+        open={pendingDelete !== null}
+        onClose={() => updateSessionAction(null)}
         onConfirm={confirmDelete}
         loading={isDeleting}
         title={t('common.delete')}
-        body={pendingDeleteSessionId ? t('sidebar.confirmDelete') : ''}
+        body={pendingDelete && actionSession && (
+          <div className="space-y-3">
+            <p className="text-sm leading-6 text-[var(--color-text-secondary)]">{t('sidebar.confirmDelete')}</p>
+            <div className="max-h-32 overflow-y-auto rounded-[var(--radius-md)] bg-[var(--color-surface-container)] p-2 [overflow-wrap:anywhere]">
+              <div className="text-sm font-medium text-[var(--color-text-primary)]" dir="auto">{actionSession.title || t('tabs.untitled')}</div>
+              <div className="text-xs text-[var(--color-text-secondary)]" dir="auto">{workspaceLabelFor(actionSession)}</div>
+            </div>
+          </div>
+        )}
         confirmLabel={t('common.delete')}
         cancelLabel={t('common.cancel')}
         confirmVariant="danger"

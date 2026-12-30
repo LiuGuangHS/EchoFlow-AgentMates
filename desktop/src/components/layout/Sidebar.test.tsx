@@ -796,6 +796,19 @@ describe('Sidebar', () => {
       expect(renameSession).not.toHaveBeenCalled()
     })
 
+    it('retires an inline edit when the session is removed and reappears before repaint', () => {
+      render(<Sidebar />)
+      const field = startRename(first.title)
+      fireEvent.change(field, { target: { value: 'Local draft' } })
+      act(() => {
+        useSessionStore.setState({ sessions: [second] })
+        useSessionStore.setState({ sessions: [first, second] })
+        fireEvent.keyDown(field, { key: 'Enter' })
+      })
+      expect(renameSession).not.toHaveBeenCalled()
+      expect(field).not.toBeInTheDocument()
+    })
+
     it('does not clear the next draft when a prior save finishes', async () => {
       const pending = createDeferred<void>()
       renameSession.mockReturnValueOnce(pending.promise)
@@ -1145,6 +1158,37 @@ describe('Sidebar', () => {
     expect(useTabStore.getState().activeTabId).toBeNull()
     expect(screen.getByTestId('new-session-draft-panel')).not.toHaveAttribute('inert')
     expect(createSession).not.toHaveBeenCalled()
+  })
+
+  it('keeps a project draft selected while saved tabs are loading even before any typing', async () => {
+    const saved = makeSession('previous', 'Previous', '/workspace/beta', '2026-01-02')
+    const current = makeSession('alpha', 'Alpha', '/workspace/alpha', '2026-01-01')
+    useSessionStore.setState({ sessions: [current] })
+    const pending = createDeferred<{ sessions: typeof saved[]; total: number }>()
+    sessionsApiMock.list.mockReturnValueOnce(pending.promise)
+    const storageKey = 'agentmates-open-tabs'
+    const previous = localStorage.getItem(storageKey)
+    localStorage.setItem(storageKey, JSON.stringify({
+      openTabs: [{ sessionId: saved.id, title: saved.title, type: 'session' }],
+      activeTabId: saved.id,
+    }))
+    try {
+      const restore = useTabStore.getState().restoreTabs()
+      render(<><Sidebar /><ContentRouter /></>)
+      fireEvent.click(screen.getByRole('button', { name: 'New session in alpha' }))
+      expect(useUIStore.getState().newSessionDraft).toMatchObject({ workDir: '/workspace/alpha', hasContent: false })
+      await act(async () => {
+        pending.resolve({ sessions: [saved, current], total: 2 })
+        await restore
+      })
+      expect(useTabStore.getState().tabs.map(tab => tab.sessionId)).toEqual([saved.id])
+      expect(useTabStore.getState().activeTabId).toBeNull()
+      expect(screen.getByTestId('new-session-draft-panel')).not.toHaveAttribute('inert')
+      expect(createSession).not.toHaveBeenCalled()
+    } finally {
+      if (previous === null) localStorage.removeItem(storageKey)
+      else localStorage.setItem(storageKey, previous)
+    }
   })
 
   it('moves an empty draft to the project whose + was pressed, without a toast', () => {
@@ -3674,6 +3718,111 @@ describe('Sidebar', () => {
     expect(createSession).not.toHaveBeenCalled()
     expect(addToast).not.toHaveBeenCalled()
     expect(useTabStore.getState().tabs).toEqual([])
+  })
+
+  describe('session menu and delete target', () => {
+    const row = makeSession('shared', 'Planning', '/workspace/alpha', '2026-01-02')
+    const other = makeSession('other', 'Notes', '/workspace/alpha', '2026-01-01')
+
+    function openMenu() {
+      useSessionStore.setState({ sessions: [row, other] })
+      useTabStore.setState({
+        tabs: [row, other].map(({ id, title }) => ({ sessionId: id, title, type: 'session', status: 'idle' })),
+        activeTabId: row.id,
+      })
+      render(<Sidebar />)
+      fireEvent.contextMenu(screen.getByRole('button', { name: /Planning/ }))
+      return screen.getByRole('menuitem', { name: 'Delete' })
+    }
+
+    function openConfirmation() {
+      fireEvent.click(openMenu())
+      return within(screen.getByRole('dialog')).getByRole('button', { name: 'Delete' })
+    }
+
+    it.each(['menu', 'confirmation'])('retires the %s when a list refresh archives the row', async stage => {
+      const action = stage === 'menu' ? openMenu() : openConfirmation()
+      sessionsApiMock.list.mockResolvedValueOnce({
+        sessions: [other], archivedSessionIds: [row.id], index: { mode: 'on', state: 'building' },
+      })
+      await act(async () => useSessionStore.getInitialState().fetchSessions())
+      expect(useSessionStore.getState().sessions.find(item => item.id === row.id)?.archived).toBe(true)
+      expect(action).not.toBeInTheDocument()
+      act(() => useSessionStore.setState({ sessions: [row, other] }))
+      expect(screen.queryByRole('menu')).not.toBeInTheDocument()
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+      expect(deleteSession).not.toHaveBeenCalled()
+    })
+
+    it.each(['withdrawal', 'archive', 'project', 'creation', 'connection'])(
+      'rejects the old confirm before repaint, even after %s and immediate return', async change => {
+        const confirm = openConfirmation()
+        await act(async () => {
+          if (change === 'connection') endConnection()
+          if (change === 'withdrawal') useSessionStore.setState({ sessions: [other] })
+          if (change === 'archive') useSessionStore.setState({ sessions: [{ ...row, archived: true }, other] })
+          if (change === 'project') useSessionStore.setState({ sessions: [{ ...row, projectRoot: '/workspace/beta' }] })
+          if (change === 'creation') useSessionStore.setState({ sessions: [{ ...row, createdAt: '2026-01-03' }] })
+          useSessionStore.setState({ sessions: [row, other] })
+          fireEvent.click(confirm)
+        })
+        expect(deleteSession).not.toHaveBeenCalled()
+        expect(disconnectSession).not.toHaveBeenCalled()
+        expect(useTabStore.getState().activeTabId).toBe(row.id)
+        expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+      },
+    )
+
+    it.each(['Delete', 'Rename', 'sidebar.archiveSession', 'sidebar.pinSession', 'sidebar.exportMarkdown'])(
+      'blocks a stale %s click before the withdrawn menu unmounts', async name => {
+        openMenu()
+        const item = screen.getByRole('menuitem', { name })
+        sessionsApiMock.pinSession.mockClear()
+        sessionsApiMock.getFullHistory.mockClear()
+        await act(async () => {
+          useSessionStore.setState({ sessions: [other] })
+          useSessionStore.setState({ sessions: [row, other] })
+          fireEvent.click(item)
+        })
+        expect(screen.queryByRole('menu')).not.toBeInTheDocument()
+        expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+        expect(screen.queryByRole('textbox')).not.toBeInTheDocument()
+        expect(setSessionArchived).not.toHaveBeenCalled()
+        expect(sessionsApiMock.pinSession).not.toHaveBeenCalled()
+        expect(sessionsApiMock.getFullHistory).not.toHaveBeenCalled()
+      },
+    )
+
+    it('retires the ordinary menu on a connection change even for an identical row', () => {
+      const action = openMenu()
+      act(() => endConnection())
+      expect(action).not.toBeInTheDocument()
+    })
+
+    it('identifies the live session through reordering and renaming and finishes an accepted delete', async () => {
+      const result = createDeferred<void>()
+      deleteSession.mockReturnValueOnce(result.promise)
+      const remove = openMenu()
+      const renamed = { ...row, title: 'Updated plan', modifiedAt: '2026-01-04' }
+      act(() => useSessionStore.setState({ sessions: [{ ...other, modifiedAt: '2026-01-05' }, renamed] }))
+      fireEvent.click(remove)
+      const dialog = screen.getByRole('dialog')
+      expect(dialog).toHaveTextContent(renamed.title)
+      expect(dialog).toHaveTextContent('alpha')
+      act(() => useSessionStore.setState({ sessions: [other, { ...renamed, title: 'Final plan' }] }))
+      expect(dialog).toHaveTextContent('Final plan')
+      const confirm = within(dialog).getByRole('button', { name: 'Delete' })
+      act(() => {
+        fireEvent.click(confirm)
+        fireEvent.click(confirm)
+      })
+      expect(deleteSession.mock.calls).toEqual([[row.id]])
+      act(() => useSessionStore.setState({ sessions: [other] }))
+      await act(async () => result.resolve())
+      expect(disconnectSession.mock.calls).toEqual([[row.id]])
+      expect(useTabStore.getState().tabs.map(tab => tab.sessionId)).toEqual([other.id])
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    })
   })
 
   it('requires confirmation before deleting a session from the sidebar', async () => {
