@@ -24,6 +24,7 @@ import { OPENAI_CODEX_CLIENT_VERSION } from '../../services/openaiAuth/client.js
 import { OPENAI_CODEX_RELEASE_SOURCES } from '../../services/openaiAuth/clientVersion.js'
 import {
   clearOpenAICodexModelCatalogCache,
+  waitForOpenAICodexModelCatalogRefresh,
 } from '../../services/openaiAuth/modelCatalog.js'
 import {
   clearOpenAIOAuthTokenCache,
@@ -2149,12 +2150,14 @@ describe('Models API', () => {
     })
     const originalFetch = globalThis.fetch
     const requests: Headers[] = []
+    const releaseCatalog = Promise.withResolvers<void>()
     clearOpenAICodexModelCatalogCache()
     globalThis.fetch = (async (input, init) => {
       if ((OPENAI_CODEX_RELEASE_SOURCES as readonly string[]).includes(String(input))) {
         return Response.json({ version: OPENAI_CODEX_CLIENT_VERSION })
       }
       requests.push(new Headers(init?.headers))
+      await releaseCatalog.promise
       return Response.json({ models: [{
         slug: 'gpt-desktop-account-only',
         display_name: 'Desktop account model',
@@ -2166,9 +2169,13 @@ describe('Models API', () => {
     }) as typeof fetch
     try {
       const { req, url, segments } = makeRequest('GET', '/api/models')
-      expect((await handleModelsApi(req, url, segments)).status).toBe(200)
-      // Let the immediate background catalog response settle before reading it.
-      await new Promise(resolve => setTimeout(resolve, 0))
+      const initial = await handleModelsApi(req, url, segments)
+      expect(initial.status).toBe(200)
+      expect((await initial.json()).models).toContainEqual(expect.objectContaining({ id: 'gpt-6-astra' }))
+      // The first GET returns the bundled list while its account refresh runs.
+      // Wait for that same request to populate the cache before the next GET.
+      releaseCatalog.resolve()
+      await waitForOpenAICodexModelCatalogRefresh()
       const res = await handleModelsApi(req, url, segments)
       expect(res.status).toBe(200)
       const body = await res.json()
@@ -2184,6 +2191,8 @@ describe('Models API', () => {
       expect(requests[0]?.get('Authorization')).toBe('Bearer desktop-catalog-token')
       expect(requests[0]?.get('ChatGPT-Account-Id')).toBe('desktop-account')
     } finally {
+      releaseCatalog.resolve()
+      await Promise.allSettled([waitForOpenAICodexModelCatalogRefresh()])
       globalThis.fetch = originalFetch
       clearOpenAICodexModelCatalogCache()
     }

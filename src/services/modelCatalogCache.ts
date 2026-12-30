@@ -40,6 +40,8 @@ export interface ResolveCatalogInput<T> {
 
 export interface ModelCatalogCache<T> {
   resolve(input: ResolveCatalogInput<T>): Promise<T>
+  /** Join the current refresh, if any, without starting or superseding a request. */
+  waitForRefresh(): Promise<void>
   /** Drops the cached entry and any failure backoff. */
   clear(): void
 }
@@ -111,6 +113,10 @@ export function createModelCatalogCache<T>(
       }
       // Stale data still beats the bundled fallback for the account in question.
       return usable ? usable.models : fallback
+    },
+
+    async waitForRefresh() {
+      await inFlight
     },
 
     clear() {

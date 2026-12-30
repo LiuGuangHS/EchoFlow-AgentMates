@@ -62,14 +62,18 @@ describe('model catalog cache', () => {
 
   test('clear invalidates pending responses as well as cached entries', async () => {
     const cache = makeCache()
-    let complete!: (models: string[]) => void
+    const reply = Promise.withResolvers<string[]>()
     await cache.resolve({ accountKey: 'a', fallback: FALLBACK,
-      fetchCatalog: () => new Promise<string[]>(resolve => { complete = resolve }) })
+      fetchCatalog: () => reply.promise })
+    const pending = cache.waitForRefresh()
     cache.clear()
-    complete(REMOTE)
-    await sleep(5)
+    reply.resolve(REMOTE)
+    await pending
     expect(await cache.resolve({ accountKey: 'a', fallback: FALLBACK,
-      fetchCatalog: () => new Promise<string[]>(() => {}) })).toEqual(FALLBACK)
+      fetchCatalog: async () => ['new'] })).toEqual(FALLBACK)
+    await cache.waitForRefresh()
+    expect(await cache.resolve({ accountKey: 'a', fallback: FALLBACK,
+      fetchCatalog: async () => REMOTE })).toEqual(['new'])
   })
 
   test('answers from the fallback without waiting on the upstream request', async () => {
@@ -88,10 +92,13 @@ describe('model catalog cache', () => {
 
   test('serves the refreshed catalog once the background request lands', async () => {
     const cache = makeCache()
-    const fetchCatalog = async () => REMOTE
+    const reply = Promise.withResolvers<string[]>()
+    const fetchCatalog = () => reply.promise
 
     expect(await cache.resolve({ accountKey: 'a', fetchCatalog, fallback: FALLBACK })).toEqual(FALLBACK)
-    await sleep(5)
+    const pending = cache.waitForRefresh()
+    reply.resolve(REMOTE)
+    await pending
     expect(await cache.resolve({ accountKey: 'a', fetchCatalog, fallback: FALLBACK })).toEqual(REMOTE)
   })
 

@@ -186,6 +186,10 @@ export async function getOpenAICodexModelCatalog(options?: {
   })
 }
 
+export function waitForOpenAICodexModelCatalogRefresh(): Promise<void> {
+  return catalogCache.waitForRefresh()
+}
+
 export function clearOpenAICodexModelCatalogCache(): void {
   catalogCache.clear()
   clearOpenAICodexClientVersionCache()
