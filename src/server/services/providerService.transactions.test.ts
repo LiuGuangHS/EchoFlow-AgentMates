@@ -3,8 +3,11 @@ import * as fs from 'node:fs/promises'
 import { join } from 'node:path'
 import { createServerTestSandbox, removeTestSandbox } from '../../../scripts/pr/test-environment.js'
 import { resetSettingsCache } from '../../utils/settings/settingsCache.js'
+import { getRuntimeSettings } from '../ws/handler.js'
 import { getEchoFlowInternalDir } from './echoFlowConfigRoot.js'
+import { ManagedSettingsService } from './managedSettingsService.js'
 import { providerEditRevision, ProviderService } from './providerService.js'
+import { SettingsService } from './settingsService.js'
 
 const draft = {
   presetId: 'custom', name: 'Existing', apiKey: 'fixture-only', baseUrl: 'https://fixture.invalid',
@@ -32,6 +35,44 @@ afterEach(() => {
   else process.env.CLAUDE_CONFIG_DIR = originalConfig
   resetSettingsCache()
   removeTestSandbox(sandbox, 'provider transactions')
+})
+
+test.each([false, true])('a default launch rejects a model read during a provider switch (switched back=%s)', async switchedBack => {
+  const service = new ProviderService()
+  const first = await service.addProvider(draft)
+  const next = await service.addProvider({ ...draft, name: 'Other', models: { ...draft.models, main: 'other' } })
+  await service.activateProvider(first.id, undefined, 'first:1m')
+  const read = ManagedSettingsService.prototype.readSettings
+  const trap = spyOn(ManagedSettingsService.prototype, 'readSettings').mockImplementationOnce(async (...args) => {
+    await service.activateProvider(next.id, undefined, 'next:1m')
+    const result = await read.call(new ManagedSettingsService(), ...args)
+    if (switchedBack) await service.activateProvider(first.id, undefined, 'first:1m')
+    return result
+  })
+  try {
+    await expect(getRuntimeSettings()).rejects.toMatchObject({ statusCode: 409 })
+  } finally {
+    trap.mockRestore()
+  }
+  expect(await getRuntimeSettings()).toMatchObject(switchedBack
+    ? { providerId: first.id, model: 'first:1m' }
+    : { providerId: next.id, model: 'next:1m' })
+})
+
+test('a default launch rechecks the managed model after async preparation even for the same provider', async () => {
+  const service = new ProviderService()
+  const provider = await service.addProvider({ ...draft, activateOnSave: true })
+  await service.setCurrentModel('local:7b:1m', provider.id)
+  const permission = spyOn(SettingsService.prototype, 'getPermissionMode').mockImplementationOnce(async () => {
+    await service.setCurrentModel('replacement:1m', provider.id)
+    return 'default'
+  })
+  try {
+    await expect(getRuntimeSettings()).rejects.toMatchObject({ statusCode: 409 })
+  } finally {
+    permission.mockRestore()
+  }
+  expect(await getRuntimeSettings()).toMatchObject({ providerId: provider.id, model: 'replacement:1m' })
 })
 
 test('a remote batch reserves trimmed names inside the index lease and skips a fully duplicated write', async () => {

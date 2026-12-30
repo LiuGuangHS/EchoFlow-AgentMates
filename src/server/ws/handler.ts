@@ -112,6 +112,7 @@ import {
 } from '../services/sessionService.js'
 
 import { SettingsService } from '../services/settingsService.js'
+import { getEchoFlowConfigDir } from '../services/echoFlowConfigRoot.js'
 
 import { ProviderService } from '../services/providerService.js'
 
@@ -8166,6 +8167,7 @@ async function resolveDefaultRuntimeModel(runtime: RuntimeSettings): Promise<str
 
 async function getDefaultRuntimeSettings(): Promise<RuntimeSettings> {
   // Check if a custom provider is active
+  const root = getEchoFlowConfigDir()
   const { providers, activeId } = await providerService.listProviders()
   let resolvedActiveId = activeId
   if (activeId && !isKnownRuntimeProviderId(activeId, providers)) {
@@ -8174,11 +8176,7 @@ async function getDefaultRuntimeSettings(): Promise<RuntimeSettings> {
     resolvedActiveId = null
   }
 
-  const userSettings = await settingsService.getUserSettings()
-  const providerSettings = resolvedActiveId
-    ? await providerService.getManagedSettings()
-    : undefined
-  const modelSettings = providerSettings ?? userSettings
+  const { userSettings, modelSettings, assertCurrent } = await providerService.readActiveModelSettings(resolvedActiveId, root)
   const modelContext =
     typeof modelSettings.modelContext === 'string' && modelSettings.modelContext.trim()
       ? modelSettings.modelContext
@@ -8235,8 +8233,10 @@ async function getDefaultRuntimeSettings(): Promise<RuntimeSettings> {
       ?? (baseModel ? (modelContext ? `${baseModel}:${modelContext}` : baseModel) : undefined)
   }
 
+  const permissionMode = await settingsService.getPermissionMode().catch(() => undefined)
+  await assertCurrent()
   return {
-    permissionMode: await settingsService.getPermissionMode().catch(() => undefined),
+    permissionMode,
     model,
     effort,
     thinking,

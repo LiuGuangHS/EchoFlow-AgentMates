@@ -563,8 +563,24 @@ export class ProviderService {
     return committedModelId
   }
 
-  async getManagedSettings(): Promise<Record<string, unknown>> {
-    return this.managedSettingsService.readSettings()
+  async getManagedSettings(snapshot?: JsonFileSnapshot): Promise<Record<string, unknown>> {
+    return this.managedSettingsService.readSettings(undefined, snapshot)
+  }
+
+  async readActiveModelSettings(expectedId: string | null, root: string) {
+    const userSettings = await this.settingsService.getUserSettings()
+    const snapshot: JsonFileSnapshot = {}
+    const modelSettings = expectedId ? await this.getManagedSettings(snapshot) : userSettings
+    const assertCurrent = async () => {
+      if (this.getConfigDir() !== root || (await this.listProviders()).activeId !== expectedId) {
+        throw ApiError.conflict('The active provider changed. Reload the model list.')
+      }
+      // An A → B → A switch can restore the ID after we read B's model.
+      if (expectedId) {
+        await assertJsonFileUnchanged(path.join(getEchoFlowInternalDir(root), 'settings.json'), snapshot.raw)
+      }
+    }
+    return { userSettings, modelSettings, assertCurrent }
   }
 
   async applyManagedSettingsEdit(settings: Record<string, unknown>): Promise<void> {

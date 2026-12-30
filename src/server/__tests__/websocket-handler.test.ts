@@ -53,6 +53,7 @@ import * as teleportApi from '../../utils/teleport/api.js'
 import { resetSettingsCache, setSessionSettingsCache } from '../../utils/settings/settingsCache.js'
 import { clearGrokModelCatalogCache, getGrokModelCatalog } from '../../services/grokAuth/modelCatalog.js'
 import { hahaGrokOAuthService } from '../services/hahaGrokOAuthService.js'
+import { hahaOAuthService } from '../services/hahaOAuthService.js'
 import { createResumableSocketHandler, parseResumeRequest } from '../ws/resumableStreams.js'
 import { submitImPermissionDecision, syncImPermissionState } from '../../../adapters/common/permission-sync.js'
 import { WsBridge } from '../../../adapters/common/ws-bridge.js'
@@ -136,7 +137,58 @@ function deferred<T = void>() {
 }
 
 describe('WebSocket default provider selection', () => {
-  afterEach(() => mock.restore())
+  afterEach(() => {
+    __resetWebSocketHandlerStateForTests()
+    mock.restore()
+  })
+
+  it('stops a default launch before dispatch when the model belongs to a different provider', async () => {
+    const sessionId = crypto.randomUUID()
+    const ws = makeClientSocket(sessionId)
+    mockSavedDeepSeekProvider()
+    spyOn(SettingsService.prototype, 'getUserSettings').mockResolvedValue({})
+    spyOn(SettingsService.prototype, 'getPermissionMode').mockResolvedValue('default')
+    spyOn(ProviderService.prototype, 'getManagedSettings').mockImplementationOnce(async () => {
+      spyOn(ProviderService.prototype, 'listProviders').mockResolvedValue({
+        providers: [], activeId: 'openai-official', providerOrder: [],
+      })
+      return { model: 'new-provider-model' }
+    })
+    spyOn(sessionService, 'getCustomTitle').mockResolvedValue('Existing title')
+    spyOn(sessionService, 'getSessionLaunchInfo').mockResolvedValue(null)
+    spyOn(sessionService, 'getSessionWorkDir').mockResolvedValue('/tmp')
+    spyOn(conversationService, 'hasSession').mockReturnValue(false)
+    const start = spyOn(conversationService, 'startSession').mockResolvedValue()
+    const send = spyOn(conversationService, 'sendMessage').mockResolvedValue(true)
+
+    handleWebSocket.open(ws)
+    handleWebSocket.message(ws, JSON.stringify({ type: 'user_message', content: 'hello', clientMessageId: 'draft' }))
+    await migrationMaintenance.drain()
+
+    expect(start).not.toHaveBeenCalled()
+    expect(send).not.toHaveBeenCalled()
+    expect(ws.sent.map(raw => JSON.parse(raw)).filter(frame => frame.type === 'error')).toEqual([
+      expect.objectContaining({ code: 'CLI_START_FAILED', clientMessageId: 'draft' }),
+    ])
+  })
+
+  it('rechecks an official default while keeping the user model and permission fallback on a stable read', async () => {
+    const official = { activeId: null, providers: [], providerOrder: [] }
+    const providers = spyOn(ProviderService.prototype, 'listProviders').mockResolvedValue(official)
+    const managed = spyOn(ProviderService.prototype, 'getManagedSettings')
+    spyOn(hahaOAuthService, 'ensureFreshTokens').mockResolvedValue(null)
+    spyOn(SettingsService.prototype, 'getUserSettings').mockResolvedValue({
+      model: 'manual', modelContext: '1m', alwaysThinkingEnabled: false,
+    })
+    spyOn(SettingsService.prototype, 'getPermissionMode').mockRejectedValue(new Error('Permission unavailable'))
+
+    expect(await getRuntimeSettings()).toMatchObject({
+      providerId: null, model: 'manual:1m', thinking: 'disabled', permissionMode: undefined,
+    })
+    providers.mockResolvedValueOnce(official).mockResolvedValue({ ...official, activeId: 'openai-official' })
+    await expect(getRuntimeSettings()).rejects.toMatchObject({ statusCode: 409 })
+    expect(managed).not.toHaveBeenCalled()
+  })
 
   it('guards automatic fallback with the stale provider observed during lookup', async () => {
     spyOn(ProviderService.prototype, 'listProviders').mockResolvedValue({
