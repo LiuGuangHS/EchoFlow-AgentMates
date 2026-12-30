@@ -186,9 +186,6 @@ const BRIEF_TOOL_NAME: string | null =
         require('../tools/BriefTool/prompt.js') as typeof import('../tools/BriefTool/prompt.js')
       ).BRIEF_TOOL_NAME
     : null
-const sessionTranscriptModule = feature('KAIROS')
-  ? (require('../services/sessionTranscript/sessionTranscript.js') as typeof import('../services/sessionTranscript/sessionTranscript.js'))
-  : null
 /* eslint-enable @typescript-eslint/no-require-imports */
 import { hasUltrathinkKeyword, isUltrathinkEnabled } from './thinking.js'
 import {
@@ -1484,17 +1481,20 @@ export function getDateChangeAttachments(
   // the /dream skill (1–5am local) finds it even if no compaction fires
   // today. Fire-and-forget; writeSessionTranscriptSegment buckets by
   // message timestamp so a multi-day gap flushes each day correctly.
-  if (feature('KAIROS') && getKairosActive() && messages !== undefined && sessionTranscriptModule) {
+  if (feature('KAIROS') && getKairosActive() && messages !== undefined) {
     // Keep the date announcement independent of the optional writer, even
     // when it throws synchronously after the new date was recorded.
     type Transcript = { __stubMissing: true } | {
       flushOnDateChange(messages: Message[], currentDate: string): void | Promise<void>
     }
-    const flush = async (transcript: Transcript) => {
+    const flush = async () => {
+      // Loading the optional writer can itself fail. Capture that failure in the same promise.
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const transcript: Transcript = require('../services/sessionTranscript/sessionTranscript.js')
       if ('__stubMissing' in transcript || typeof transcript.flushOnDateChange !== 'function') return
       await transcript.flushOnDateChange(messages, currentDate)
     }
-    void flush(sessionTranscriptModule).catch(logError)
+    void flush().catch(logError)
   }
 
   return [{ type: 'date_change', newDate: currentDate }]

@@ -1,12 +1,6 @@
 import { feature } from 'bun:bundle'
 import type { UUID } from 'crypto'
 import uniqBy from 'lodash-es/uniqBy.js'
-
-/* eslint-disable @typescript-eslint/no-require-imports */
-const sessionTranscriptModule = feature('KAIROS')
-  ? (require('../sessionTranscript/sessionTranscript.js') as typeof import('../sessionTranscript/sessionTranscript.js'))
-  : null
-
 import { APIUserAbortError } from '@anthropic-ai/sdk'
 import { markPostCompaction } from 'src/bootstrap/state.js'
 import { getInvokedSkillsForAgent, getSdkBetas } from '../../bootstrap/state.js'
@@ -88,7 +82,6 @@ import {
 } from '../../utils/sessionStorage.js'
 import { sleep } from '../../utils/sleep.js'
 import { jsonStringify } from '../../utils/slowOperations.js'
-/* eslint-enable @typescript-eslint/no-require-imports */
 import { asSystemPrompt } from '../../utils/systemPromptType.js'
 import { getTaskOutputPath } from '../../utils/task/diskOutput.js'
 import {
@@ -135,6 +128,22 @@ import {
   getCompactUserSummaryMessage,
   getPartialCompactPrompt,
 } from './prompt.js'
+
+// Start the optional write before PostCompact hooks without blocking the summary.
+async function writeTranscriptSegment(messages: Message[]): Promise<void> {
+  type Transcript = { __stubMissing: true } | {
+    writeSessionTranscriptSegment(messages: Message[]): void | Promise<void>
+  }
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const transcript: Transcript = require('../sessionTranscript/sessionTranscript.js')
+  if (
+    '__stubMissing' in transcript ||
+    typeof transcript.writeSessionTranscriptSegment !== 'function'
+  ) {
+    return
+  }
+  await transcript.writeSessionTranscriptSegment(messages)
+}
 
 export const POST_COMPACT_MAX_FILES_TO_RESTORE = 5
 export const POST_COMPACT_TOKEN_BUDGET = 50_000
@@ -836,10 +845,8 @@ export async function compactConversation(
     // instead of the user-set session name.
     reAppendSessionMetadata()
 
-    // Write a reduced transcript segment for the pre-compaction messages
-    // (assistant mode only). Fire-and-forget — errors are logged internally.
     if (feature('KAIROS')) {
-      void sessionTranscriptModule?.writeSessionTranscriptSegment(messages)
+      void writeTranscriptSegment(messages).catch(logError)
     }
 
     context.onCompactProgress?.({
@@ -1185,9 +1192,7 @@ export async function partialCompactConversation(
     reAppendSessionMetadata()
 
     if (feature('KAIROS')) {
-      void sessionTranscriptModule?.writeSessionTranscriptSegment(
-        messagesToSummarize,
-      )
+      void writeTranscriptSegment(messagesToSummarize).catch(logError)
     }
 
     context.onCompactProgress?.({

@@ -744,23 +744,34 @@ export async function performPostCreationSetup(
   // not the worktree's — `git rev-parse --git-path hooks` echoes the config
   // value verbatim when it's absolute.
   if (feature('COMMIT_ATTRIBUTION')) {
+    type Installer = {
+      installPrepareCommitMsgHook(
+        path: string,
+        hooksDir?: string,
+      ): void | Promise<void>
+    }
     const worktreeHooksDir =
       hooksPath === huskyPath ? join(worktreePath, '.husky') : undefined
     void import('./postCommitAttribution.js')
-      .then(m =>
-        m
-          .installPrepareCommitMsgHook(worktreePath, worktreeHooksDir)
-          .catch(error => {
-            logForDebugging(
-              `Failed to install attribution hook in worktree: ${error}`,
-            )
-          }),
-      )
+      .then(async (installer: Installer | { __stubMissing: true }) => {
+        if (
+          '__stubMissing' in installer ||
+          typeof installer.installPrepareCommitMsgHook !== 'function'
+        ) {
+          return
+        }
+        try {
+          await installer.installPrepareCommitMsgHook(
+            worktreePath,
+            worktreeHooksDir,
+          )
+        } catch (error) {
+          logForDebugging(
+            `Failed to install attribution hook in worktree: ${error}`,
+          )
+        }
+      })
       .catch(error => {
-        // Dynamic import() itself rejected (module load failure). The inner
-        // .catch above only handles installPrepareCommitMsgHook rejection —
-        // without this outer handler an import failure would surface as an
-        // unhandled promise rejection.
         logForDebugging(`Failed to load postCommitAttribution module: ${error}`)
       })
   }
