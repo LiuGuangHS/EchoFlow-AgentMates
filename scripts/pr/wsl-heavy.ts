@@ -69,8 +69,12 @@ function inheritedSlot(fd: number) {
   return false
 }
 
-export async function withWslSlot(task: () => number | void | Promise<number>, lock = wslLockPath()) {
-  if (!lock) return (await task()) ?? 0
+export async function withWslSlot(task: () => number | void | Promise<number>, lock = wslLockPath()): Promise<number> {
+  async function runTask() {
+    const status = await task()
+    return typeof status === 'number' ? status : 0
+  }
+  if (!lock) return runTask()
   const owner = process.env.ECHOFLOW_WSL_HEAVY_PID
 
   // Keep the shared file description in this process. A nested execve can close the child's copy.
@@ -78,7 +82,7 @@ export async function withWslSlot(task: () => number | void | Promise<number>, l
   try {
     const flock = '/usr/bin/flock'
     let status = await run([flock, '--nonblock', '0'], fd)
-    if (status === 1 && inheritedSlot(fd)) return (await task()) ?? 0
+    if (status === 1 && inheritedSlot(fd)) return await runTask()
     if (status === 1) {
       const waiting = run([flock, '0'], fd)
       console.error('[wsl:heavy] Waiting for another WSL check. Press Ctrl+C to cancel.')
@@ -86,7 +90,7 @@ export async function withWslSlot(task: () => number | void | Promise<number>, l
     }
     if (status !== 0) return status
     process.env.ECHOFLOW_WSL_HEAVY_PID = String(process.pid)
-    return (await task()) ?? 0
+    return await runTask()
   } finally {
     if (owner === undefined) delete process.env.ECHOFLOW_WSL_HEAVY_PID
     else process.env.ECHOFLOW_WSL_HEAVY_PID = owner

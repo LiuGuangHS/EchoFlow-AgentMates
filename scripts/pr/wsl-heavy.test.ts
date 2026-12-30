@@ -3,7 +3,15 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createSandboxedTestEnvironment } from './test-environment'
-import { wslLockPath } from './wsl-heavy'
+import { withWslSlot, wslLockPath } from './wsl-heavy'
+
+test('WSL entrypoints return numeric exit codes for packaging and async checks', async () => {
+  let packaged = false
+  const success: number = await withWslSlot(() => { packaged = true }, '')
+  expect(packaged).toBe(true)
+  expect(success).toBe(0)
+  expect(await withWslSlot(async () => 7, '')).toBe(7)
+})
 
 test.skipIf(process.platform !== 'linux')('offline WSL builds queue even with local CI flags', () => {
   const kernel = '6.18-microsoft-standard-WSL2'
