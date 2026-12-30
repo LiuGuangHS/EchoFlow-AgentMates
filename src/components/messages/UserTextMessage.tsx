@@ -26,7 +26,31 @@ type Props = {
   isTranscriptMode?: boolean;
   timestamp?: string;
 };
-export function UserTextMessage(t0) {
+
+type MessageRenderer = React.ComponentType<Pick<Props, 'addMargin' | 'param'>>
+
+function optionalRenderer<K extends string>(
+  source: Record<K, MessageRenderer> | { __stubMissing: true },
+  name: K,
+): MessageRenderer | null {
+  if ('__stubMissing' in source) return null
+  const Renderer = source[name]
+  return typeof Renderer === 'function' ? Renderer : null
+}
+
+// A recognized envelope may contain other tags. Keep its body in the original prompt.
+function renderPrompt({ addMargin, param, isTranscriptMode, timestamp }: Props) {
+  return (
+    <UserPromptMessage
+      addMargin={addMargin}
+      param={param}
+      isTranscriptMode={isTranscriptMode}
+      timestamp={timestamp}
+    />
+  )
+}
+
+export function UserTextMessage(props: Props) {
   const $ = _c(49);
   const {
     addMargin,
@@ -35,7 +59,7 @@ export function UserTextMessage(t0) {
     planContent,
     isTranscriptMode,
     timestamp
-  } = t0;
+  } = props
   if (param.text.trim() === NO_CONTENT_MESSAGE) {
     return null;
   }
@@ -99,9 +123,11 @@ export function UserTextMessage(t0) {
       } else {
         t1 = $[9];
       }
-      const {
-        UserGitHubWebhookMessage
-      } = t1 as typeof import('./UserGitHubWebhookMessage.js');
+      const UserGitHubWebhookMessage = optionalRenderer(
+        t1 as typeof import('./UserGitHubWebhookMessage.js'),
+        'UserGitHubWebhookMessage',
+      )
+      if (!UserGitHubWebhookMessage) return renderPrompt(props)
       let t2;
       if ($[10] !== addMargin || $[11] !== param) {
         t2 = <UserGitHubWebhookMessage addMargin={addMargin} param={param} />;
@@ -196,9 +222,11 @@ export function UserTextMessage(t0) {
       } else {
         t1 = $[32];
       }
-      const {
-        UserForkBoilerplateMessage
-      } = t1 as typeof import('./UserForkBoilerplateMessage.js');
+      const UserForkBoilerplateMessage = optionalRenderer(
+        t1 as typeof import('./UserForkBoilerplateMessage.js'),
+        'UserForkBoilerplateMessage',
+      )
+      if (!UserForkBoilerplateMessage) return renderPrompt(props)
       let t2;
       if ($[33] !== addMargin || $[34] !== param) {
         t2 = <UserForkBoilerplateMessage addMargin={addMargin} param={param} />;
@@ -220,9 +248,11 @@ export function UserTextMessage(t0) {
       } else {
         t1 = $[36];
       }
-      const {
-        UserCrossSessionMessage
-      } = t1 as typeof import('./UserCrossSessionMessage.js');
+      const UserCrossSessionMessage = optionalRenderer(
+        t1 as typeof import('./UserCrossSessionMessage.js'),
+        'UserCrossSessionMessage',
+      )
+      if (!UserCrossSessionMessage) return renderPrompt(props)
       let t2;
       if ($[37] !== addMargin || $[38] !== param) {
         t2 = <UserCrossSessionMessage addMargin={addMargin} param={param} />;
@@ -261,7 +291,7 @@ export function UserTextMessage(t0) {
   }
   let t1;
   if ($[44] !== addMargin || $[45] !== isTranscriptMode || $[46] !== param || $[47] !== timestamp) {
-    t1 = <UserPromptMessage addMargin={addMargin} param={param} isTranscriptMode={isTranscriptMode} timestamp={timestamp} />;
+    t1 = renderPrompt(props)
     $[44] = addMargin;
     $[45] = isTranscriptMode;
     $[46] = param;

@@ -1,4 +1,5 @@
 import '../../preload.ts'
+import { feature } from 'bun:bundle'
 import { afterAll, beforeAll, expect, mock, spyOn, test } from 'bun:test'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -125,7 +126,7 @@ test('slow successful stop hooks stay hidden while errors, stops and transcript 
   expect(summary(labeled, true)).toEndWith('prompt: Review notes')
 })
 
-test('task status displays stopped work alongside a hidden skill discovery attachment', () => {
+test('task status displays stopped work and skill discovery follows its display flag', () => {
   const text = frame(<>
     <AttachmentMessage addMargin={false} verbose attachment={{
       type: 'task_status', taskType: 'local_agent', taskId: 'review', status: 'killed',
@@ -137,7 +138,11 @@ test('task status displays stopped work alongside a hidden skill discovery attac
     }} />
   </>)
   expect(text).toContain('Task "Review notes" stopped')
-  expect(text).not.toContain('review-notes')
+  if (feature('EXPERIMENTAL_SKILL_SEARCH')) {
+    expect(text).toContain('1 relevant skill: review-notes [r1]')
+  } else {
+    expect(text).not.toContain('review-notes')
+  }
   expect(text).not.toContain('/skill-feedback')
 })
 
