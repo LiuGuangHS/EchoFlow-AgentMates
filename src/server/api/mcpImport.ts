@@ -4,18 +4,18 @@ import {
   addMcpConfig, readProjectMcpJsonSnapshot, resolveProjectMcpDirectorySync, validateMcpConfigForWrite,
 } from '../../services/mcp/config.js'
 import type { McpServerConfig } from '../../services/mcp/types.js'
+import type { McpImportItem, McpWritableScope } from '../../shared/mcpImport.js'
 import { getCurrentProjectConfig, getGlobalConfig } from '../../utils/config.js'
 import { getCwd, runWithCwdOverride } from '../../utils/cwd.js'
 import { ApiError } from '../middleware/errorHandler.js'
 
-type Scope = 'local' | 'project' | 'user'
 type CheckHost = (name: string, config: McpServerConfig, cwd: string) => Promise<boolean>
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value)
 }
 
-function readTarget(scope: Scope): Record<string, unknown> {
+function readTarget(scope: McpWritableScope): Record<string, unknown> {
   if (scope === 'project') return readProjectMcpJsonSnapshot(join(getCwd(), '.mcp.json')).servers
   const settings = scope === 'user' ? getGlobalConfig() : getCurrentProjectConfig(getCwd())
   return settings.mcpServers ?? {}
@@ -72,7 +72,7 @@ export async function importMcpServers(
     } catch {
       throw ApiError.badRequest('Cannot read MCP import target')
     }
-    const items = []
+    const items: McpImportItem[] = []
     for (const [name, raw] of entries) {
       const entry = await validateEntry(name, raw, checkHost).catch(() => undefined)
       const transport = entry ? entry.type ?? 'stdio' : undefined
@@ -93,7 +93,7 @@ export async function importMcpServers(
           // The file can already be committed when project registration fails.
         }
         const after = readTarget(scope)
-        let status = 'failed'
+        let status: McpImportItem['status'] = 'failed'
         if (Object.hasOwn(after, name)) {
           status = isDeepStrictEqual(after[name], entry) ? 'added' : 'conflict'
         }

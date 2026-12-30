@@ -8,6 +8,7 @@ import { getOriginalCwd, setCwdState, setOriginalCwd } from '../../bootstrap/sta
 import * as mcpClient from '../../services/mcp/client.js'
 import * as mcpConfig from '../../services/mcp/config.js'
 import type { ConnectedMCPServer, ScopedMcpServerConfig } from '../../services/mcp/types.js'
+import type { McpImportItem } from '../../shared/mcpImport.js'
 import { _setGlobalConfigCacheForTesting, getProjectPathForConfig } from '../../utils/config.js'
 import { getGlobalClaudeFile } from '../../utils/env.js'
 import { runWithCwdOverride } from '../../utils/cwd.js'
@@ -174,10 +175,17 @@ describe('MCP API', () => {
     expect(response.status).toBe(200)
     const text = await response.text()
     expect(text).not.toContain('private-value')
-    expect(JSON.parse(text).items.map(({ name, status }: { name: string; status: string }) => [name, status])).toEqual([
-      ['good', 'add'], ['taken', 'conflict'], ['invalid', 'invalid'], ['malformed', 'invalid'],
-      ['ambiguous', 'invalid'], ['remote', 'add'], ['constructor', 'invalid'],
-    ])
+    expect(JSON.parse(text)).toEqual({
+      items: [
+        { name: 'good', transport: 'stdio', status: 'add' },
+        { name: 'taken', transport: 'http', status: 'conflict' },
+        { name: 'invalid', status: 'invalid' },
+        { name: 'malformed', status: 'invalid' },
+        { name: 'ambiguous', status: 'invalid' },
+        { name: 'remote', transport: 'http', status: 'add' },
+        { name: 'constructor', status: 'invalid' },
+      ] satisfies McpImportItem[],
+    })
     expect(await fs.readFile(file, 'utf8')).toBe(original)
     expect(connectSpy).not.toHaveBeenCalled()
   })
@@ -186,15 +194,45 @@ describe('MCP API', () => {
     const file = path.join(projectRoot, '.mcp.json')
     const entry = { type: 'http', url: 'https://example.invalid/mcp', oauth: { clientId: 'client', xaa: true } }
     const existing = { command: 'old', future: { mode: 2 } }
-    expect((await importServers('preview', { taken: entry })).status).toBe(200)
+    const preview = await importServers('preview', { taken: entry })
+    expect(preview.status).toBe(200)
+    expect(await preview.json()).toEqual({ items: [{ name: 'taken', transport: 'http', status: 'add' }] })
     await fs.writeFile(file, JSON.stringify({ future: true, mcpServers: { taken: existing } }))
     for (const [name, status] of [['taken', 'conflict'], ['fresh', 'added'], ['fresh', 'conflict']] as const) {
       const response = await importServers('apply', { [name]: entry })
-      expect(await response.json()).toMatchObject({ items: [{ name, status }] })
+      expect(await response.json()).toEqual({ items: [{ name, transport: 'http', status }] })
     }
     expect(JSON.parse(await fs.readFile(file, 'utf8'))).toEqual({
       future: true, mcpServers: { taken: existing, fresh: entry },
     })
+    expect(connectSpy).not.toHaveBeenCalled()
+  })
+
+  it('reports local import failures per entry and persists only the accepted legacy command', async () => {
+    const stream = { type: 'sse', url: 'https://fixture.invalid/events' }
+    const invalid = { command: 'fixture', args: [1] }
+    const legacy = { command: 'fixture' }
+    const preview = await importServers('preview', { stream, invalid, legacy }, projectRoot, 'local')
+    expect(await preview.json()).toEqual({ items: [
+      { name: 'stream', transport: 'sse', status: 'add' },
+      { name: 'invalid', status: 'invalid' },
+      { name: 'legacy', transport: 'stdio', status: 'add' },
+    ] })
+
+    const write = spyOn(mcpConfig, 'addMcpConfig').mockRejectedValueOnce(new Error('write failed'))
+    try {
+      const failed = await importServers('apply', { stream }, projectRoot, 'local')
+      expect(await failed.json()).toEqual({ items: [{ name: 'stream', transport: 'sse', status: 'failed' }] })
+      const rejected = await importServers('apply', { invalid }, projectRoot, 'local')
+      expect(await rejected.json()).toEqual({ items: [{ name: 'invalid', status: 'invalid' }] })
+      expect(write).toHaveBeenCalledTimes(1)
+    } finally { write.mockRestore() }
+
+    const accepted = await importServers('apply', { legacy }, projectRoot, 'local')
+    expect(await accepted.json()).toEqual({ items: [{ name: 'legacy', transport: 'stdio', status: 'added' }] })
+    const saved = JSON.parse(await fs.readFile(path.join(tmpDir, '.claude.json'), 'utf8'))
+    expect(saved.projects[normalizePathForConfigKey(projectRoot)].mcpServers).toEqual({ legacy: { ...legacy, args: [] } })
+    expect(await fs.readdir(projectRoot)).not.toContain('.mcp.json')
     expect(connectSpy).not.toHaveBeenCalled()
   })
 
@@ -207,9 +245,9 @@ describe('MCP API', () => {
     })
     try {
       const response = await importServers('apply', { confirmed: entry })
-      expect(await response.json()).toMatchObject({ items: [{ name: 'confirmed', status: 'added' }] })
+      expect(await response.json()).toEqual({ items: [{ name: 'confirmed', transport: 'http', status: 'added' }] })
       const repeat = await importServers('apply', { confirmed: entry })
-      expect(await repeat.json()).toMatchObject({ items: [{ name: 'confirmed', status: 'conflict' }] })
+      expect(await repeat.json()).toEqual({ items: [{ name: 'confirmed', transport: 'http', status: 'conflict' }] })
       expect(write).toHaveBeenCalledTimes(1)
     } finally { write.mockRestore() }
   })
@@ -231,7 +269,13 @@ describe('MCP API', () => {
     const entry = { command: 'node' }
     expect((await importServers('apply', { a: entry, b: entry })).status).toBe(400)
     expect((await importServers('apply', { a: entry }, '')).status).toBe(400)
-    expect((await importServers('apply', { a: entry }, projectRoot, 'managed')).status).toBe(400)
+    for (const scope of ['managed', 'dynamic', 'enterprise', 'claudeai']) {
+      for (const action of ['preview', 'apply'] as const) {
+        const response = await importServers(action, { a: entry }, projectRoot, scope)
+        expect(response.status).toBe(400)
+        expect(await response.json()).toEqual({ error: 'BAD_REQUEST', message: 'Invalid MCP scope' })
+      }
+    }
     expect((await importServers('preview', {})).status).toBe(400)
     expect(await fs.readdir(projectRoot)).not.toContain('.mcp.json')
   })

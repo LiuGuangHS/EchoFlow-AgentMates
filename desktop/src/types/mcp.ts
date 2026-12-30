@@ -1,3 +1,6 @@
+import type { McpWritableScope } from '../../../src/shared/mcpImport'
+export type { McpImportItem, McpWritableScope } from '../../../src/shared/mcpImport'
+
 export type McpEditableConfig =
   | {
       type: 'stdio'
@@ -36,14 +39,6 @@ export type McpServerRecord = {
   config: McpEditableConfig
   projectPath?: string
   activeInCurrentContext?: boolean
-}
-
-export type McpWritableScope = 'local' | 'project' | 'user'
-
-export type McpImportItem = {
-  name: string
-  transport?: 'stdio' | 'http' | 'sse'
-  status: 'add' | 'invalid' | 'conflict' | 'added' | 'failed'
 }
 
 export type McpUpsertPayload = {

@@ -23,7 +23,7 @@ describe('user MCP import', () => {
       return true
     }, () => !grant.signal.aborted)
 
-    expect(await response.json()).toMatchObject({ items: [{ name: 'shared', status: 'failed' }] })
+    expect(await response.json()).toEqual({ items: [{ name: 'shared', status: 'failed' }] })
     expect(config.saveGlobalConfig).not.toHaveBeenCalled()
     expect(state.mcpServers).toEqual({})
   })
@@ -32,21 +32,21 @@ describe('user MCP import', () => {
     const grant = new AbortController()
     const allowed = () => !grant.signal.aborted
     const preview = await importMcpServers('preview', body, async () => true, allowed)
-    expect(await preview.json()).toMatchObject({ items: [{ status: 'add' }] })
+    expect(await preview.json()).toEqual({ items: [{ name: 'shared', transport: 'stdio', status: 'add' }] })
     spyOn(config, 'saveGlobalConfig').mockImplementationOnce(update => {
       grant.abort()
       state = update(state)
     })
 
     const applied = await importMcpServers('apply', body, async () => true, allowed)
-    expect(await applied.json()).toMatchObject({ items: [{ status: 'failed' }] })
+    expect(await applied.json()).toEqual({ items: [{ name: 'shared', transport: 'stdio', status: 'failed' }] })
     expect(state.mcpServers).toEqual({})
   })
 
   test('keeps local imports and duplicate detection when no remote grant is required', async () => {
     const apply = () => importMcpServers('apply', body, async () => true)
-    expect(await (await apply()).json()).toMatchObject({ items: [{ status: 'added' }] })
-    expect(await (await apply()).json()).toMatchObject({ items: [{ status: 'conflict' }] })
+    expect(await (await apply()).json()).toEqual({ items: [{ name: 'shared', transport: 'stdio', status: 'added' }] })
+    expect(await (await apply()).json()).toEqual({ items: [{ name: 'shared', transport: 'stdio', status: 'conflict' }] })
     expect(state.mcpServers).toEqual({ shared: entry })
     expect(config.saveGlobalConfig).toHaveBeenCalledTimes(1)
   })
