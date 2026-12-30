@@ -343,8 +343,13 @@ test('queued edits share one startup failure and subsequent attempts honor maxRe
   ]).flat())
   expect(starts).toHaveLength(1)
   expect(edits.every(edit => edit.status === 'rejected')).toBe(true)
+  expect(server.lastError?.message).toContain('invalid initialization options')
   expect(LSPTool.isEnabled()).toBe(true)
-  await expect(manager.changeFile(file, 'retry')).rejects.toThrow('invalid initialization options')
+  // Bun's .rejects matcher waits synchronously and can stall the stdio
+  // handshake. Let the request settle before checking its original rejection.
+  const retry = manager.changeFile(file, 'retry')
+  await Promise.allSettled([retry])
+  await expect(retry).rejects.toThrow('invalid initialization options')
   await expect(manager.changeFile(file, 'again')).rejects.toThrow('exceeded max')
   expect(starts).toHaveLength(2)
   expect(LSPTool.isEnabled()).toBe(false)
@@ -356,7 +361,9 @@ test('a recoverable clean exit keeps the LSP tool available for the next read', 
   server.config.maxRestarts = 1
   using current = spyOn(lsp, 'getLspServerManager').mockReturnValue(manager)
   expect(LSPTool.isEnabled()).toBe(true)
-  await expect(manager.sendRequest(file, 'quit', {})).rejects.toThrow('LSP request')
+  const quit = manager.sendRequest(file, 'quit', {})
+  await Promise.allSettled([quit])
+  await expect(quit).rejects.toThrow('LSP request')
   expect(server.state).toBe('error')
   expect(LSPTool.isEnabled()).toBe(true)
   await manager.openFile(file, 'fresh')
