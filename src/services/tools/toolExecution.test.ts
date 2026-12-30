@@ -9,6 +9,7 @@ import { createToolUseContext, permissionTool } from '../../../tests/fixtures/to
 import { buildTool, type ValidationResult } from '../../Tool.js'
 import { readLegacyProductEnv } from '../../shared/brandCompatibility.js'
 import { asAgentId, type AgentId } from '../../types/ids.js'
+import type { MessageUpdateLazy } from './toolExecution.js'
 
 const childScenario = readLegacyProductEnv('TOOL_INPUT_GUARD_SCENARIO')
 const globals = globalThis as typeof globalThis & { MACRO?: { BUILD_TIME: string } }
@@ -158,13 +159,15 @@ async function runScenario(root: string, source: string) {
     type: 'tool_use', id: 'bad-call', name: tool.name, input, caller: { type: 'direct' },
   }
   const assistant = createAssistantMessage({ content: [toolUse] })
+  if (source === 'legacy history') delete assistant.message.id
   const context = createToolUseContext(getDefaultAppState(), { tools: [tool] })
-  const updates = []
+  const updates: MessageUpdateLazy[] = []
   for await (const update of runToolUse(toolUse, assistant, canUseTool, context)) updates.push(update)
   expect(updates).toHaveLength(1)
   const message = updates[0]!.message
   expect(message.type).toBe('user')
   if (message.type !== 'user') throw new Error('Expected tool error result')
+  expect(message.sourceToolAssistantUUID).toBe(assistant.uuid)
   expect(message.message.content).toEqual([{
     type: 'tool_result', tool_use_id: 'bad-call', is_error: true,
     content: expect.stringContaining('InputValidationError: OptionalTool was called with input that could not be parsed as JSON.'),
@@ -181,7 +184,7 @@ async function runScenario(root: string, source: string) {
 
 }
 
-for (const scenario of ['provider', 'history']) {
+for (const scenario of ['provider', 'history', 'legacy history']) {
   if (childScenario && childScenario !== scenario) continue
   const title = `rejects ${scenario} markers before permissive schema, permission checks or tool side effects`
   test(title, async () => {
