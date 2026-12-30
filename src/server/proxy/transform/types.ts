@@ -244,9 +244,9 @@ export type AnthropicContentBlock =
   | { type: 'image'; source: AnthropicImageSource; cache_control?: unknown }
   | { type: 'document'; source: AnthropicDocumentSource; title?: string; context?: string; citations?: unknown; cache_control?: unknown }
   | { type: 'search_result'; source: string; title: string; content: Array<{ type: 'text'; text: string }>; citations?: unknown; cache_control?: unknown }
-  | { type: 'tool_use'; id: string; name: string; input: Record<string, unknown>; cache_control?: unknown }
+  | { type: 'tool_use'; id: string; name: string; input: Record<string, unknown>; toolset_name?: string | null; cache_control?: unknown }
   | { type: 'server_tool_use'; id: string; name: string; input: unknown; cache_control?: unknown }
-  | { type: 'tool_result'; tool_use_id: string; content: string | AnthropicContentBlock[]; is_error?: boolean; cache_control?: unknown }
+  | { type: 'tool_result'; tool_use_id: string; content: string | AnthropicContentBlock[]; toolset_name?: string | null; is_error?: boolean; cache_control?: unknown }
   | { type: 'thinking'; thinking: string; signature?: string }
   | { type: 'redacted_thinking'; data: string }
 

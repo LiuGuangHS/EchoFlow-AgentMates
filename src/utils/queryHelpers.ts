@@ -4,7 +4,7 @@ import {
   getSessionId,
   isSessionPersistenceDisabled,
 } from 'src/bootstrap/state.js'
-import type { SDKMessage } from 'src/entrypoints/agentSdkTypes.js'
+import type { SDKMessage, SDKUserMessage } from 'src/entrypoints/agentSdkTypes.js'
 import type { CanUseToolFn } from '../hooks/useCanUseTool.js'
 import { runTools } from '../services/tools/toolOrchestration.js'
 import { findToolByName, type Tool, type Tools } from '../Tool.js'
@@ -16,7 +16,7 @@ import {
   FILE_UNCHANGED_STUB,
 } from '../tools/FileReadTool/prompt.js'
 import { FILE_WRITE_TOOL_NAME } from '../tools/FileWriteTool/prompt.js'
-import type { Message } from '../types/message.js'
+import type { Message, NormalizedUserMessage } from '../types/message.js'
 import type { OrphanedPermission } from '../types/textInputTypes.js'
 import { logForDebugging } from './debug.js'
 import { isEnvTruthy } from './envUtils.js'
@@ -115,6 +115,29 @@ const MAX_TOOL_PROGRESS_TRACKING_ENTRIES = 100
 const TOOL_PROGRESS_THROTTLE_MS = 30000
 const toolProgressLastSentTime = new Map<string, number>()
 
+function sdkUserMessage(
+  row: NormalizedUserMessage,
+  parentToolUseID: string | null,
+): SDKUserMessage & Pick<NormalizedUserMessage, 'sourceToolAssistantUUID'> {
+  const { sourceToolAssistantUUID } = row
+  return {
+    type: 'user',
+    message: row.message,
+    parent_tool_use_id: parentToolUseID,
+    session_id: getSessionId(),
+    uuid: row.uuid,
+    timestamp: row.timestamp,
+    isSynthetic: row.isMeta || row.isVisibleInTranscriptOnly,
+    tool_use_result: row.mcpMeta
+      ? { content: row.toolUseResult, ...row.mcpMeta }
+      : row.toolUseResult,
+    ...(row.message.content[0].type === 'tool_result' &&
+      typeof sourceToolAssistantUUID === 'string' && sourceToolAssistantUUID.trim()
+      ? { sourceToolAssistantUUID }
+      : {}),
+  }
+}
+
 export function* normalizeMessage(message: Message): Generator<SDKMessage> {
   switch (message.type) {
     case 'assistant':
@@ -157,18 +180,7 @@ export function* normalizeMessage(message: Message): Generator<SDKMessage> {
               }
               break
             case 'user':
-              yield {
-                type: 'user',
-                message: _.message,
-                parent_tool_use_id: message.parentToolUseID,
-                session_id: getSessionId(),
-                uuid: _.uuid,
-                timestamp: _.timestamp,
-                isSynthetic: _.isMeta || _.isVisibleInTranscriptOnly,
-                tool_use_result: _.mcpMeta
-                  ? { content: _.toolUseResult, ..._.mcpMeta }
-                  : _.toolUseResult,
-              }
+              yield sdkUserMessage(_, message.parentToolUseID)
               break
           }
         }
@@ -220,18 +232,7 @@ export function* normalizeMessage(message: Message): Generator<SDKMessage> {
       break
     case 'user':
       for (const _ of normalizeMessages([message])) {
-        yield {
-          type: 'user',
-          message: _.message,
-          parent_tool_use_id: null,
-          session_id: getSessionId(),
-          uuid: _.uuid,
-          timestamp: _.timestamp,
-          isSynthetic: _.isMeta || _.isVisibleInTranscriptOnly,
-          tool_use_result: _.mcpMeta
-            ? { content: _.toolUseResult, ..._.mcpMeta }
-            : _.toolUseResult,
-        }
+        yield sdkUserMessage(_, null)
       }
       return
     default:

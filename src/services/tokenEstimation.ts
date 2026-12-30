@@ -9,7 +9,11 @@ import type { Attachment } from '../utils/attachments.js'
 import { getModelBetas } from '../utils/betas.js'
 import { getVertexRegionForModel, isEnvTruthy } from '../utils/envUtils.js'
 import { logError } from '../utils/log.js'
-import { normalizeAttachmentForAPI } from '../utils/messages.js'
+import {
+  filterToolResultReferences,
+  normalizeAttachmentForAPI,
+  toolUseWithoutCaller,
+} from '../utils/messages.js'
 import { parseOpenAIReasoningEnvelope } from '../utils/openAIReasoningEnvelope.js'
 import {
   createBedrockRuntimeClient,
@@ -23,7 +27,6 @@ import {
   normalizeModelStringForAPI,
 } from '../utils/model/model.js'
 import { jsonStringify } from '../utils/slowOperations.js'
-import { isToolReferenceBlock } from '../utils/toolSearch.js'
 import { getAPIMetadata, getAPIRequestIdentity, getExtraBodyParams } from './api/claude.js'
 import { getAnthropicClient } from './api/client.js'
 import { withTokenCountVCR } from './vcr.js'
@@ -56,69 +59,19 @@ function hasThinkingBlocks(
   return false
 }
 
-/**
- * Strip tool search-specific fields from messages before sending for token counting.
- * This removes 'caller' from tool_use blocks and 'tool_reference' from tool_result content.
- * These fields are only valid with the tool search beta and will cause errors otherwise.
- *
- * Note: We use 'as unknown as' casts because the SDK types don't include tool search beta fields,
- * but at runtime these fields may exist from API responses when tool search was enabled.
- */
-function stripToolSearchFieldsFromMessages(
-  messages: Anthropic.Beta.Messages.BetaMessageParam[],
-): Anthropic.Beta.Messages.BetaMessageParam[] {
+// The fallback model may not support the tool search beta used in the session.
+function stripToolSearchFieldsFromMessages(messages: MessageParam[]): MessageParam[] {
   return messages.map(message => {
-    if (!Array.isArray(message.content)) {
-      return message
-    }
+    if (!Array.isArray(message.content)) return message
 
-    const normalizedContent = message.content.map(block => {
-      // Strip 'caller' from tool_use blocks (assistant messages)
-      if (block.type === 'tool_use') {
-        // Destructure to exclude any extra fields like 'caller'
-        const toolUse =
-          block as Anthropic.Beta.Messages.BetaToolUseBlockParam & {
-            caller?: unknown
-          }
-        return {
-          type: 'tool_use' as const,
-          id: toolUse.id,
-          name: toolUse.name,
-          input: toolUse.input,
-        }
-      }
+    const content = message.content.map(block => {
+      if (block.type === 'tool_use') return toolUseWithoutCaller(block)
+      if (block.type !== 'tool_result' || !Array.isArray(block.content)) return block
 
-      // Strip tool_reference blocks from tool_result content (user messages)
-      if (block.type === 'tool_result') {
-        const toolResult =
-          block as Anthropic.Beta.Messages.BetaToolResultBlockParam
-        if (Array.isArray(toolResult.content)) {
-          const filteredContent = (toolResult.content as unknown[]).filter(
-            c => !isToolReferenceBlock(c),
-          ) as typeof toolResult.content
-
-          if (filteredContent.length === 0) {
-            return {
-              ...toolResult,
-              content: [{ type: 'text' as const, text: '[tool references]' }],
-            }
-          }
-          if (filteredContent.length !== toolResult.content.length) {
-            return {
-              ...toolResult,
-              content: filteredContent,
-            }
-          }
-        }
-      }
-
-      return block
+      const filtered = filterToolResultReferences(block.content, '[tool references]')
+      return filtered === block.content ? block : { ...block, content: filtered }
     })
-
-    return {
-      ...message,
-      content: normalizedContent,
-    }
+    return { ...message, content }
   })
 }
 
@@ -165,6 +118,7 @@ export async function countMessagesTokensWithAPI(
         model,
         source: 'count_tokens',
       })
+      if (typeof anthropic.beta?.messages?.countTokens !== 'function') return null
 
       const filteredBetas =
         getAPIProvider() === 'vertex'
@@ -343,7 +297,7 @@ export async function countTokensViaHaikuFallback(
 
   const messagesToSend: MessageParam[] =
     normalizedMessages.length > 0
-      ? (normalizedMessages as MessageParam[])
+      ? normalizedMessages
       : [{ role: 'user', content: 'count' }]
 
   const betas = getModelBetas(model)
@@ -413,7 +367,13 @@ export function roughTokenCountEstimationForMessage(message: {
   }
 
   if (message.type === 'attachment' && message.attachment) {
-    const userMessages = normalizeAttachmentForAPI(message.attachment)
+    let userMessages: ReturnType<typeof normalizeAttachmentForAPI>
+    try {
+      userMessages = normalizeAttachmentForAPI(message.attachment)
+    } catch {
+      // normalizeMessagesForAPI also drops malformed attachments on resume.
+      return 0
+    }
     let total = 0
     for (const userMsg of userMessages) {
       total += roughTokenCountEstimationForContent(userMsg.message.content)
@@ -443,6 +403,7 @@ export function roughTokenCountEstimationForContent(
   }
   let totalTokens = 0
   for (const block of content) {
+    if (block == null) continue
     totalTokens += roughTokenCountEstimationForBlock(block)
   }
   return totalTokens

@@ -1,3 +1,5 @@
+import Anthropic from '@anthropic-ai/sdk'
+import type { BetaMessageParam } from '@anthropic-ai/sdk/resources/beta/messages/messages.mjs'
 import { BedrockRuntimeClient } from '@aws-sdk/client-bedrock-runtime'
 import { describe, expect, spyOn, test } from 'bun:test'
 import { mkdtemp, rm } from 'node:fs/promises'
@@ -5,16 +7,82 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createSandboxedTestEnvironment } from '../../scripts/pr/test-environment.js'
 import { getModelStrings, resetModelStringsForTestingOnly, setModelStrings } from '../bootstrap/state.js'
+import { createAttachmentMessage } from '../utils/attachments.js'
 import { clearBetasCaches } from '../utils/betas.js'
+import * as log from '../utils/log.js'
+import { createUserMessage, normalizeMessagesForAPI } from '../utils/messages.js'
 import * as bedrock from '../utils/model/bedrock.js'
 import { CLAUDE_SONNET_4_5_CONFIG } from '../utils/model/configs.js'
+import * as api from './api/claude.js'
+import * as clients from './api/client.js'
 import {
+  countTokensViaHaikuFallback,
   countTokensWithAPI,
   roughTokenCountEstimation,
   roughTokenCountEstimationForContent,
   roughTokenCountEstimationForMessages,
 } from './tokenEstimation.js'
+import * as vcr from './vcr.js'
 import { OPENAI_REASONING_ENVELOPE_PREFIX } from '../utils/openAIReasoningEnvelope.js'
+
+test('a client without countTokens returns unknown without reporting an SDK failure', async () => {
+  const client = new Anthropic({
+    apiKey: 'fixture-only',
+    fetch: async () => Response.json({ input_tokens: 13 }),
+  })
+  using replay = spyOn(vcr, 'withTokenCountVCR').mockImplementation((_, _tools, count) => count())
+  using makeClient = spyOn(clients, 'getAnthropicClient').mockResolvedValue(client)
+  using errors = spyOn(log, 'logError').mockImplementation(() => {})
+
+  expect(await countTokensWithAPI('supported')).toBe(13)
+  Object.defineProperty(client.beta.messages, 'countTokens', { value: undefined })
+  expect(await countTokensWithAPI('unsupported')).toBeNull()
+  expect(makeClient).toHaveBeenCalledTimes(2)
+  expect(errors).not.toHaveBeenCalled()
+})
+
+test('token fallback strips search fields and keeps paired toolset and cache metadata', async () => {
+  const requests: BetaMessageParam[][] = []
+  const client = new Anthropic({
+    apiKey: 'fixture-only',
+    fetch: async (_, init) => {
+      requests.push(JSON.parse(String(init?.body)).messages)
+      return Response.json({
+        usage: { input_tokens: 4, cache_creation_input_tokens: 2, cache_read_input_tokens: 1 },
+      })
+    },
+  })
+  using makeClient = spyOn(clients, 'getAnthropicClient').mockResolvedValue(client)
+  using metadata = spyOn(api, 'getAPIMetadata').mockReturnValue({ user_id: 'fixture-only', session_id: 'fixture' })
+  const call = {
+    type: 'tool_use', id: 'call', name: 'Read', input: {}, toolset_name: 'files',
+    cache_control: { type: 'ephemeral', ttl: '1h' },
+  } as const
+  const text = { type: 'text', text: 'ok' } as const
+  const result = {
+    type: 'tool_result', tool_use_id: call.id, toolset_name: call.toolset_name,
+    cache_control: { type: 'ephemeral' },
+  } as const
+  const search = { type: 'tool_use', id: 'legacy', name: 'ToolSearch', input: {} } as const
+  const reference = { type: 'tool_reference', tool_name: 'Read' } as const
+  const history: BetaMessageParam[] = [
+    { role: 'assistant', content: [{ ...call, caller: { type: 'direct' } }, search] },
+    { role: 'user', content: [
+      { ...result, content: [reference, text] },
+      { type: 'tool_result', tool_use_id: search.id, content: [reference] },
+    ] },
+  ]
+  const before = structuredClone(history)
+  expect(await countTokensViaHaikuFallback(history, [])).toBe(7)
+  expect(requests).toEqual([[
+    { role: 'assistant', content: [call, search] },
+    { role: 'user', content: [
+      { ...result, content: [text] },
+      { type: 'tool_result', tool_use_id: search.id, content: [{ type: 'text', text: '[tool references]' }] },
+    ] },
+  ]])
+  expect(history).toEqual(before)
+})
 
 describe('Bedrock CountTokens', () => {
   const id = 'anthropic.claude-sonnet-4-5-20250929-v1:0'
@@ -84,6 +152,14 @@ describe('Bedrock CountTokens', () => {
 })
 
 describe('roughTokenCountEstimationForContent', () => {
+  test('counts the surviving text beside a damaged tool result entry', () => {
+    const restored = JSON.parse(`[{
+      "type":"tool_result", "tool_use_id":"search",
+      "content":[null, {"type":"text","text":"查找工具"}]
+    }]`)
+    expect(roughTokenCountEstimationForContent(restored)).toBe(4)
+  })
+
   test('does not treat OpenAI encrypted reasoning bytes as plaintext tokens', () => {
     const data = `${OPENAI_REASONING_ENVELOPE_PREFIX}${JSON.stringify({
       id: 'rs_test',
@@ -174,6 +250,22 @@ describe('roughTokenCountEstimationForContent', () => {
 })
 
 describe('roughTokenCountEstimationForMessages', () => {
+  test.each(['null', '[null]'])(
+    'skips the same broken todo reminder as API normalization on resume (content=%s)',
+    content => {
+      const broken = createAttachmentMessage({
+        type: 'todo_reminder', content: JSON.parse(content), itemCount: 0,
+      })
+      const prompt = createUserMessage({ content: 'continue from the valid part' })
+      const history = [broken, prompt]
+      const normalized = normalizeMessagesForAPI(history)
+      expect(normalized).toEqual([prompt])
+      expect(roughTokenCountEstimationForMessages(history)).toBe(
+        roughTokenCountEstimationForMessages(normalized),
+      )
+    },
+  )
+
   test('does not underestimate a Chinese conversation', () => {
     const question = '请帮我分析这个项目的上下文压缩为什么没有触发'.repeat(20)
     const answer = '自动压缩依赖用量统计，中转站没有返回用量时只能靠本地估算。'.repeat(20)

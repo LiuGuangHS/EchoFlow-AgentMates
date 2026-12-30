@@ -28,10 +28,12 @@ import {
   normalizeMessages,
   normalizeMessagesForAPI,
   normalizeContentFromAPI,
+  reorderAttachmentsForAPI,
   reorderMessagesInUI,
   replaceMediaWithPlaceholders,
   stripCallerFieldFromAssistantMessage,
   stripSignatureBlocksAfterModelChange,
+  stripToolReferenceBlocksFromUserMessage,
 } from './messages.js'
 
 function assistant(
@@ -93,6 +95,17 @@ test('without history snipping, normalization preserves the compact slice and sk
   expect(normalizeMessagesForAPI([after])[0]?.message.content).toBe('new')
 })
 
+test('drops a corrupt todo reminder from both attachment expansion and the 413 input', () => {
+  const valid = createAttachmentMessage({ type: 'todo_reminder', content: [], itemCount: 0 })
+  const broken = JSON.parse(JSON.stringify(valid))
+  broken.attachment.content = null
+  const prompt = createUserMessage({ content: 'continue' })
+  expect(normalizeAttachmentForAPI(broken.attachment)).toEqual([])
+  expect(normalizeAttachmentForAPI(valid.attachment)).toHaveLength(1)
+  expect(reorderAttachmentsForAPI([prompt, broken, valid])).toEqual([valid, prompt])
+  expect(broken.attachment.content).toBeNull()
+})
+
 test('tool result merging preserves string, media, reference and error shapes', () => {
   using gate = spyOn(growthbook, 'checkStatsigFeatureGate_CACHED_MAY_BE_STALE').mockReturnValue(true)
   const result = { type: 'tool_result', tool_use_id: 'tool' } satisfies ContentBlockParam
@@ -124,19 +137,51 @@ test('disabling tool search keeps the restored toolset on both sides and strips 
   using enabled = spyOn(toolSearch, 'isToolSearchEnabledOptimistic').mockReturnValue(false)
   const call = {
     type: 'tool_use', id: 'tool', name: 'Read', input: { file_path: 'README.md' }, toolset_name: 'files',
+    cache_control: { type: 'ephemeral', ttl: '1h' },
   } satisfies ContentBlockParam
   const reply = assistant('toolset', [{ ...call, caller: { type: 'direct' } }])
   const result = {
     type: 'tool_result', tool_use_id: call.id, toolset_name: call.toolset_name, content: 'ok',
+    cache_control: { type: 'ephemeral', ttl: '5m' },
   } satisfies ContentBlockParam
   const history = [reply, createUserMessage({ content: [result] })]
   const before = JSON.stringify(history)
   const wire = normalizeMessagesForAPI(history)
   expect(wire.map(row => row.message.content)).toEqual([[call], [result]])
+  expect(ensureToolResultPairing(wire)).toEqual(wire)
   expect(stripCallerFieldFromAssistantMessage(reply).message.content).toEqual([call])
   enabled.mockReturnValue(true)
   expect(normalizeMessagesForAPI(history)[0]?.message.content).toEqual(reply.message.content)
   expect(JSON.stringify(history)).toBe(before)
+})
+
+test('restored tool references respect search availability without changing the stored result', () => {
+  using enabled = spyOn(toolSearch, 'isToolSearchEnabledOptimistic').mockReturnValue(false)
+  const call = { type: 'tool_use', id: 'search', name: 'ToolSearch', input: {} } as const
+  const reply = assistant('lookup', [call])
+  const reference = { type: 'tool_reference', tool_name: 'Read' } as const
+  const text = { type: 'text', text: 'Write' } as const
+  const result = {
+    type: 'tool_result', tool_use_id: call.id, toolset_name: null,
+    cache_control: { type: 'ephemeral' },
+    content: [text],
+  } satisfies ContentBlockParam
+  const malformed = [null, { type: 'tool_reference' }, { type: 'tool_reference', tool_name: 42 }]
+  const restored = createUserMessage({
+    content: JSON.parse(JSON.stringify([{ ...result, content: [...malformed, text, reference] }])),
+  })
+  const history = [reply, restored]
+  const before = structuredClone(history)
+  expect([...toolSearch.extractDiscoveredToolNames(history)]).toEqual(['Read'])
+  const disabled = normalizeMessagesForAPI(history)
+  expect(ensureToolResultPairing(disabled).map(row => row.message.content)).toEqual([[call], [result]])
+  expect(stripToolReferenceBlocksFromUserMessage(restored).message.content).toEqual([result])
+
+  enabled.mockReturnValue(true)
+  const available = normalizeMessagesForAPI(history, [{ name: 'Read' } as Tool])
+  expect(available[1]?.message.content[0]).toEqual({ ...result, content: [text, reference] })
+  expect(normalizeMessagesForAPI(history)[1]?.message.content).toEqual([result])
+  expect(history).toEqual(before)
 })
 
 test('normalization keeps tool pairs and the compaction boundary across a transcript round trip', () => {

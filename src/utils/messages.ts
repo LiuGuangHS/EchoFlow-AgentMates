@@ -119,6 +119,7 @@ import type {
   BetaRedactedThinkingBlock,
   BetaThinkingBlock,
   BetaToolUseBlock,
+  BetaToolUseBlockParam,
 } from '@anthropic-ai/sdk/resources/beta/messages/messages.mjs'
 import type {
   HookEvent,
@@ -864,6 +865,9 @@ export function normalizeMessages(messages: Message[]): NormalizedMessage[] {
             ...createUserMessage({
               content: [_],
               toolUseResult: message.toolUseResult,
+              sourceToolAssistantUUID: _.type === 'tool_result'
+                ? message.sourceToolAssistantUUID
+                : undefined,
               mcpMeta: message.mcpMeta,
               isMeta: message.isMeta,
               isVisibleInTranscriptOnly: message.isVisibleInTranscriptOnly,
@@ -1507,6 +1511,11 @@ export function getToolUseIDs(
   )
 }
 
+// An empty list is a valid reminder. Some old transcripts stored null instead.
+function isMalformedTodoReminder(attachment: Attachment): boolean {
+  return attachment?.type === 'todo_reminder' && !Array.isArray(attachment.content)
+}
+
 /**
  * Reorders messages so that attachments bubble up until they hit either:
  * - A tool call result (user message with tool_result content)
@@ -1525,7 +1534,8 @@ export function reorderAttachmentsForAPI(messages: Message[]): Message[] {
     const message = messages[i]!
 
     if (message.type === 'attachment') {
-      // Collect attachment to bubble up
+      // Text-only 413 recovery keeps the original row if expansion finds no media.
+      if (isMalformedTodoReminder(message.attachment)) continue
       pendingAttachments.push(message)
     } else {
       // Check if this is a stopping point
@@ -1566,84 +1576,29 @@ export function isSystemLocalCommandMessage(
   return message.type === 'system' && message.subtype === 'local_command'
 }
 
-/**
- * Strips tool_reference blocks for tools that no longer exist from tool_result content.
- * This handles the case where a session was saved with MCP tools that are no longer
- * available (e.g., MCP server was disconnected, renamed, or removed).
- * Without this filtering, the API rejects with "Tool reference not found in available tools".
- */
-function stripUnavailableToolReferencesFromUserMessage(
-  message: UserMessage,
-  availableToolNames: Set<string>,
-): UserMessage {
-  const content = message.message.content
-  if (!Array.isArray(content)) {
-    return message
-  }
-
-  // Check if any tool_reference blocks point to unavailable tools
-  const hasUnavailableReference = content.some(
-    block =>
-      block.type === 'tool_result' &&
-      Array.isArray(block.content) &&
-      block.content.some(c => {
-        if (!isToolReferenceBlock(c)) return false
-        const toolName = (c as { tool_name?: string }).tool_name
-        return (
-          toolName && !availableToolNames.has(normalizeLegacyToolName(toolName))
-        )
-      }),
-  )
-
-  if (!hasUnavailableReference) {
-    return message
-  }
-
-  return {
-    ...message,
-    message: {
-      ...message.message,
-      content: content.map(block => {
-        if (block.type !== 'tool_result' || !Array.isArray(block.content)) {
-          return block
-        }
-
-        // Filter out tool_reference blocks for unavailable tools
-        const filteredContent = block.content.filter(c => {
-          if (!isToolReferenceBlock(c)) return true
-          const rawToolName = (c as { tool_name?: string }).tool_name
-          if (!rawToolName) return true
-          const toolName = normalizeLegacyToolName(rawToolName)
-          const isAvailable = availableToolNames.has(toolName)
-          if (!isAvailable) {
-            logForDebugging(
-              `Filtering out tool_reference for unavailable tool: ${toolName}`,
-              { level: 'warn' },
-            )
-          }
-          return isAvailable
-        })
-
-        // If all content was filtered out, replace with a placeholder
-        if (filteredContent.length === 0) {
-          return {
-            ...block,
-            content: [
-              {
-                type: 'text' as const,
-                text: '[Tool references removed - tools no longer available]',
-              },
-            ],
-          }
-        }
-
-        return {
-          ...block,
-          content: filteredContent,
-        }
-      }),
-    },
-  }
+// Restored results may contain broken references or refer to disconnected MCP
+// tools. Without tool search, even a valid reference must be removed.
+export function filterToolResultReferences<T extends { type: string; tool_name?: string }>(
+  content: T[],
+  placeholder: string,
+  availableToolNames?: ReadonlySet<string>,
+) {
+  const filtered = content.filter(item => {
+    if (item == null) return false
+    if (item.type !== 'tool_reference') return true
+    if (!availableToolNames || typeof item.tool_name !== 'string' || !item.tool_name) {
+      return false
+    }
+    const toolName = normalizeLegacyToolName(item.tool_name)
+    if (availableToolNames.has(toolName)) return true
+    logForDebugging(
+      `Filtering out tool_reference for unavailable tool: ${toolName}`,
+      { level: 'warn' },
+    )
+    return false
+  })
+  if (filtered.length === content.length) return content
+  return filtered.length > 0 ? filtered : [{ type: 'text' as const, text: placeholder }]
 }
 
 /**
@@ -1703,76 +1658,39 @@ function appendMessageTagToUserMessage(message: UserMessage): UserMessage {
   }
 }
 
-/**
- * Strips tool_reference blocks from tool_result content in a user message.
- * tool_reference blocks are only valid when the tool search beta is enabled.
- * When tool search is disabled, we need to remove these blocks to avoid API errors.
- */
 export function stripToolReferenceBlocksFromUserMessage(
   message: UserMessage,
+  availableToolNames?: ReadonlySet<string>,
 ): UserMessage {
   const content = message.message.content
-  if (!Array.isArray(content)) {
-    return message
+  if (!Array.isArray(content)) return message
+
+  const placeholder = availableToolNames
+    ? '[Tool references removed - tools no longer available]'
+    : '[Tool references removed - tool search not enabled]'
+  let updated: ContentBlockParam[] | undefined
+  for (const [index, block] of content.entries()) {
+    if (block.type !== 'tool_result' || !Array.isArray(block.content)) continue
+    const filtered = filterToolResultReferences(block.content, placeholder, availableToolNames)
+    if (filtered === block.content) continue
+    updated ??= [...content]
+    updated[index] = { ...block, content: filtered }
   }
-
-  const hasToolReference = content.some(
-    block =>
-      block.type === 'tool_result' &&
-      Array.isArray(block.content) &&
-      block.content.some(isToolReferenceBlock),
-  )
-
-  if (!hasToolReference) {
-    return message
-  }
-
-  return {
-    ...message,
-    message: {
-      ...message.message,
-      content: content.map(block => {
-        if (block.type !== 'tool_result' || !Array.isArray(block.content)) {
-          return block
-        }
-
-        // Filter out tool_reference blocks from tool_result content
-        const filteredContent = block.content.filter(
-          c => !isToolReferenceBlock(c),
-        )
-
-        // If all content was tool_reference blocks, replace with a placeholder
-        if (filteredContent.length === 0) {
-          return {
-            ...block,
-            content: [
-              {
-                type: 'text' as const,
-                text: '[Tool references removed - tool search not enabled]',
-              },
-            ],
-          }
-        }
-
-        return {
-          ...block,
-          content: filteredContent,
-        }
-      }),
-    },
-  }
+  if (!updated) return message
+  return { ...message, message: { ...message.message, content: updated } }
 }
 
-// Allow only standard fields when replaying a tool call without tool search.
-function toolUseWithoutCaller(
-  block: BetaToolUseBlock,
+// Allow only standard request fields when replaying a tool call without tool search.
+export function toolUseWithoutCaller(
+  block: BetaToolUseBlockParam,
   name = block.name,
   input = block.input,
-): BetaToolUseBlock {
-  const { type, id, toolset_name } = block
+): BetaToolUseBlockParam {
+  const { type, id, toolset_name, cache_control } = block
   return {
     type, id, name, input,
     ...((typeof toolset_name === 'string' || toolset_name === null) && { toolset_name }),
+    ...((cache_control === null || cache_control?.type === 'ephemeral') && { cache_control }),
   }
 }
 
@@ -2266,19 +2184,10 @@ export function normalizeMessagesForAPI(
           // multiple user messages in a row; 1P API does and merges them
           // into a single user turn
 
-          // When tool search is NOT enabled, strip all tool_reference blocks from
-          // tool_result content, as these are only valid with the tool search beta.
-          // When tool search IS enabled, strip only tool_reference blocks for
-          // tools that no longer exist (e.g., MCP server was disconnected).
-          let normalizedMessage = message
-          if (!isToolSearchEnabledOptimistic()) {
-            normalizedMessage = stripToolReferenceBlocksFromUserMessage(message)
-          } else {
-            normalizedMessage = stripUnavailableToolReferencesFromUserMessage(
-              message,
-              availableToolNames,
-            )
-          }
+          let normalizedMessage = stripToolReferenceBlocksFromUserMessage(
+            message,
+            isToolSearchEnabledOptimistic() ? availableToolNames : undefined,
+          )
 
           // Before the merge below: the rejected turn and the retry become
           // adjacent once the synthetic error is filtered out, and only the
@@ -3922,6 +3831,7 @@ Read the team config to discover your teammates' names. Check the task list peri
       ])
     }
     case 'todo_reminder': {
+      if (isMalformedTodoReminder(attachment)) return []
       const todoItems = attachment.content
         .map((todo, index) => `${index + 1}. [${todo.status}] ${todo.content}`)
         .join('\n')
