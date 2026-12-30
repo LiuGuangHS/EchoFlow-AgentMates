@@ -1,3 +1,4 @@
+import { imageUpload, isInlineImageAttachment, uploadName } from '../../shared/attachmentReferences.js'
 import { readRuntimeModes, supportsClaudeFast, type RuntimeModes } from '../../shared/runtimeModes.js'
 import { sanitizeRetryDiagnosticText } from '../../services/api/errorUtils.js'
 import { closeSideChatsForParent, getSideChat, isSideChatId, SIDE_CHAT_BOUNDARY } from './sideChatRegistry.js'
@@ -3841,7 +3842,7 @@ export class ConversationService {
       (item.data !== undefined && typeof item.data !== 'string') ||
       (!item.path && !item.data)
     )) throw ApiError.badRequest('Invalid runtime attachment')
-    const images = attachments.filter(item => this.shouldInlineImageAttachment(item))
+    const images = attachments.filter(isInlineImageAttachment)
     if (images.length && !supportsImages) throw ApiError.conflict('The selected runtime does not support image attachments')
     const prepared = await this.materializeAttachments(sessionId, attachments)
     if (prepared.imageBlocks.length !== images.length || prepared.paths.length + images.length !== attachments.length) {
@@ -3907,7 +3908,7 @@ export class ConversationService {
       const attachment = originalAttachment.path
         ? { ...originalAttachment, path: resolveRelocatedAttachmentPath(originalAttachment.path) }
         : originalAttachment
-      if (this.shouldInlineImageAttachment(attachment)) {
+      if (isInlineImageAttachment(attachment)) {
         const image = await this.materializeImageAttachment(attachment, uploadDir)
         if (image) {
           imageBlocks.push(image.block)
@@ -3930,7 +3931,7 @@ export class ConversationService {
         ...attachment,
         mimeType: attachment.mimeType ?? parsed.mimeType,
       })
-      const fileName = this.sanitizeAttachmentName(attachment.name, attachment.type, ext)
+      const fileName = uploadName(attachment, ext)
       const outPath = this.writeUploadAttachment(uploadDir, fileName, parsed.payload)
       savedPaths.push(outPath)
     }
@@ -3971,11 +3972,7 @@ export class ConversationService {
         source.payload.length,
         source.ext,
       )
-      const normalizedExt = this.normalizeImageExtension(resized.mediaType)
-      const storedName = this.replaceFileExtension(
-        this.sanitizeAttachmentName(attachment.name, attachment.type, normalizedExt),
-        normalizedExt,
-      )
+      const { extension: normalizedExt, name: storedName } = imageUpload(attachment, resized.mediaType)
       // Always stage the normalized bytes. ImageGen only accepts session uploads
       // and prior generated outputs, so an attachment can be edited without
       // granting the tool arbitrary filesystem read/upload access.
@@ -4041,30 +4038,11 @@ export class ConversationService {
     }
   }
 
-  private shouldInlineImageAttachment(attachment: AttachmentRef): boolean {
-    if (attachment.isDirectory) return false
-    if (attachment.type === 'image') return true
-    if (attachment.mimeType?.startsWith('image/')) return true
-    const candidate = attachment.path ?? attachment.name ?? ''
-    return /\.(png|jpe?g|gif|webp)$/i.test(candidate)
-  }
-
   private writeUploadAttachment(uploadDir: string, fileName: string, payload: Buffer): string {
     fs.mkdirSync(uploadDir, { recursive: true })
     const outPath = path.join(uploadDir, `${crypto.randomUUID()}-${fileName}`)
     fs.writeFileSync(outPath, payload)
     return outPath
-  }
-
-  private normalizeImageExtension(ext: string): string {
-    const clean = ext.split('/').pop()?.split('+')[0]?.toLowerCase() || 'png'
-    return clean === 'jpg' ? 'jpeg' : clean
-  }
-
-  private replaceFileExtension(fileName: string, ext: string): string {
-    const cleanExt = this.normalizeImageExtension(ext)
-    const base = fileName.replace(/\.[a-z0-9]+$/i, '')
-    return `${base}.${cleanExt}`
   }
 
   private getAttachmentExtension(attachment: AttachmentRef): string {
@@ -4078,16 +4056,6 @@ export class ConversationService {
     if (byMime) return byMime
 
     return attachment.type === 'image' ? 'png' : 'bin'
-  }
-
-  private sanitizeAttachmentName(
-    name: string | undefined,
-    type: AttachmentRef['type'],
-    ext: string,
-  ): string {
-    const fallback = `${type}-attachment.${ext}`
-    const normalized = (name || fallback).replace(/[^a-zA-Z0-9._-]/g, '_')
-    return normalized || fallback
   }
 
   private getSdkTokenFromUrl(sdkUrl: string): string {

@@ -126,6 +126,21 @@ describe('ConversationService attachment materialization', () => {
     expect(await fs.readFile(uploadPath!)).toEqual(original)
   })
 
+  test('uses the encoded extension and a sanitized source name for phone uploads', async () => {
+    const svc = new ConversationService()
+    const data = Buffer.from('fixture-image')
+    const blocks = await (svc as any).buildUserContent('review', 'phone-photo', [{
+      type: 'image', name: 'photo 1.JPG', mimeType: 'image/jpeg', data: data.toString('base64'),
+    }])
+    const image = blocks.find((block: { type: string }) => block.type === 'image')
+    const uploaded = await fs.readdir(path.join(tmpDir, 'uploads', 'phone-photo'))
+    const extension = image.source.media_type.split('/')[1]
+    expect(uploaded).toHaveLength(1)
+    expect(uploaded[0]).toEndWith('-photo_1.' + extension)
+    expect(JSON.stringify(blocks)).toContain(uploaded[0])
+    expect(image.source.data).toBe(data.toString('base64'))
+  })
+
   test('falls back to an upload path when image normalization cannot produce a block', async () => {
     const svc = new ConversationService()
     const sent: unknown[] = []

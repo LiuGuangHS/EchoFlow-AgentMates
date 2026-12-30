@@ -2,7 +2,9 @@ import { useTaskStore } from '@/stores/taskStore'
 import { buildPartialToolInputPreview } from '@/lib/toolInputPreview'
 import { parseScheduledTaskResult, validScheduledTaskTrigger } from '@/lib/scheduledTask'
 import type { ScheduledTaskTrigger } from '@/types/task'
-import { isInlineImagePath } from '@/lib/attachmentImages'
+import {
+  attachmentName, attachmentOnlyPlaceholder, imageUpload, isInlineImageAttachment, isInlineImagePath, uploadName,
+} from '../../../src/shared/attachmentReferences'
 import { isSideChatSession } from '@/lib/sideChatSessions'
 import { getSessionSeedWorkDir } from '@/lib/sessionWorkspace'
 import { isDesktopRuntime } from '@/lib/desktopRuntime'
@@ -7975,7 +7977,7 @@ function applyImageMetadataSourcePaths(attachments: UIAttachment[], sourcePaths:
     imageIndex = attachments.indexOf(attachment) + 1
     attachment.path = sourcePath
     if (!attachment.name || attachment.name === 'image') {
-      attachment.name = getReferenceName(sourcePath)
+      attachment.name = attachmentName(sourcePath)
     }
   }
 }
@@ -9297,13 +9299,6 @@ export function extractRestoredUserDisplay(text: string): RestoredUserDisplay {
 const MATERIALIZED_UPLOAD_NAME_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}-(.+)$/i
 const IMAGE_ONLY_REPLAY_FALLBACK = 'Please analyze the attached image.'
 
-function isLikelyInlineImageAttachment(attachment: UIAttachment): boolean {
-  if (attachment.type === 'image') return true
-  if (attachment.mimeType?.startsWith('image/')) return true
-  const candidate = attachment.path ?? attachment.name
-  return /\.(png|jpe?g|gif|webp)$/i.test(candidate)
-}
-
 function replayAttachmentMatchesCurrent(
   replayAttachment: UIAttachment,
   currentAttachment: UIAttachment,
@@ -9315,8 +9310,10 @@ function replayAttachmentMatchesCurrent(
   const materializedName = replayName.match(MATERIALIZED_UPLOAD_NAME_RE)?.[1]
   if (!materializedName) return false
 
-  const currentName = currentAttachment.name.replace(/[^a-zA-Z0-9._-]/g, '_')
-  return Boolean(currentName) && materializedName === currentName
+  if (!currentAttachment.name) return false
+  if (materializedName === uploadName(currentAttachment)) return true
+  return !!replayAttachment.mimeType && replayAttachment.type === 'image' &&
+    isInlineImageAttachment(currentAttachment) && materializedName === imageUpload(currentAttachment, replayAttachment.mimeType).name
 }
 
 function replayAttachmentsMatchCurrent(
@@ -9336,7 +9333,7 @@ function replayAttachmentsMatchCurrent(
   }
 
   return [...unmatchedCurrent].every((index) =>
-    isLikelyInlineImageAttachment(currentAttachments[index]!),
+    isInlineImageAttachment(currentAttachments[index]!),
   )
 }
 
@@ -9374,7 +9371,7 @@ function replayMatchesCurrentUserMessage(
     replayDisplay.content.trim() === IMAGE_ONLY_REPLAY_FALLBACK &&
     !replayDisplay.attachments?.length &&
     currentAttachments.length > 0 &&
-    currentAttachments.every(isLikelyInlineImageAttachment)
+    currentAttachments.every(isInlineImageAttachment)
   ) {
     return true
   }
@@ -9392,11 +9389,13 @@ function replayMatchesCurrentUserMessage(
   )
 }
 
-function matchesFirstDraftAttachment(file: UIAttachment, original: UIAttachment): boolean {
+function matchesFirstDraftAttachment(file: UIAttachment, original: UIAttachment, sessionId: string): boolean {
   if (file.data && original.data && file.data !== original.data) return false
-  if (replayAttachmentMatchesCurrent(file, original)) return true
-  // A native upload may have only a display name until the host materializes it.
-  return !original.path && file.type === original.type && file.name === original.name
+  if (original.path) return pathsReferToSameFile(file.path, original.path)
+  if (!file.path) return file.type === original.type && file.name === original.name
+  const parts = file.path.split(/[\\/]/)
+  return parts.at(-3) === 'uploads' && parts.at(-2) === sessionId &&
+    replayAttachmentMatchesCurrent(file, original)
 }
 
 /** A recovered first turn may be edited again, but is never submitted by recovery. */
@@ -9408,16 +9407,27 @@ export function reconcileFirstDraft(
   const draft = workspace.getPendingFirstDraft(sessionId)
   if (!draft || session.isPreparingTurn) return
   const submitted = typeof draft.pendingFirstSend === 'string' ? draft.pendingFirstSend : draft.input
-  const message = { content: draft.input, modelContent: buildModelContent(submitted, draft.attachments), attachments: draft.attachments }
+  // History projects leading @paths and annotated workspace context as files.
+  const references = extractRestoredUserDisplay(submitted).attachments ?? []
+  const attachments = [...draft.attachments, ...references]
+  const message = { content: draft.input, modelContent: buildModelContent(submitted, draft.attachments), attachments }
   for (const row of session.messages) {
     if (row.type !== 'user_text' || row.scheduledTask || row.collaboration || row.teammateFrom) continue
     if (row.pending || row.optimisticQueued || row.awaitingReplay) return
-    // A legacy text-only replay may omit inline uploads. Explicit lists and
-    // original disk references still need to match the pending draft.
-    if ((row.attachments !== undefined || draft.attachments.some(file => file.path)) &&
-        (row.attachments?.length || draft.attachments.length) &&
-        !replayAttachmentsMatchCurrent(row.attachments ?? [], draft.attachments, matchesFirstDraftAttachment)) continue
-    if (row.content.trim() === draft.input.trim() || replayMatchesCurrentUserMessage(message, row, row.modelContent ?? row.content)) {
+    // Live receipts keep the optimistic bubble. Only history turns mentions into attachments.
+    const originalDisplay = row.content.trim() === draft.input.trim() && row.modelContent === message.modelContent &&
+      (row.attachments?.length ?? 0) === draft.attachments.length
+    const expected = originalDisplay ? draft.attachments : attachments
+    if (row.attachments === undefined) {
+      // Older text-only echoes omit inlined images, but never disk references.
+      if (expected.some(file => file.path || !isInlineImageAttachment(file))) continue
+    } else {
+      if (row.attachments.length !== expected.length) continue
+      if (expected.length && !replayAttachmentsMatchCurrent(row.attachments, expected,
+        (file, original) => matchesFirstDraftAttachment(file, original, sessionId))) continue
+    }
+    const uploadOnly = !draft.input.trim() && row.attachments?.length && attachmentOnlyPlaceholder(row.content.trim())
+    if (uploadOnly || row.content.trim() === draft.input.trim() || replayMatchesCurrentUserMessage(message, row, row.modelContent ?? row.content)) {
       workspace.saveSessionDraft(sessionId)
       return
     }

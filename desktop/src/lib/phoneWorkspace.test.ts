@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { WorkspaceEvent, WorkspaceRequest } from '../../../src/shared/phoneWorkspace'
 import { encodeWav } from '../features/voiceInput/wav'
-import { reconcileFirstDraft } from '../stores/chatStore'
+import { appendReplayedUserMessage, extractRestoredUserDisplay, mapHistoryMessagesToUiMessages, reconcileFirstDraft } from '../stores/chatStore'
 
 const sessionId = '073b8670-9249-4ea5-8241-93295d30d2e6'
 const localDevice = { name: 'Fixture phone', projectRoot: '/private/project' }
@@ -490,6 +490,92 @@ describe('phone workspace bootstrap', () => {
     },
   )
 
+  it.each(['confirmed', 'different path', 'with an upload', 'changed upload'] as const)(
+    'matches a leading file mention after history projects it as a file (%s)', async situation => {
+      const phone = await start()
+      const command = '@"/project/backend" review'
+      const hasUpload = situation === 'with an upload' || situation === 'changed upload'
+      const upload = { id: 'upload', name: 'notes.md', type: 'file' as const, data: 'data:text/plain;base64,YQ==' }
+      phone.transferFirstDraft(sessionId, {
+        input: '@backend/ review', workDir: '/project', team: false, attachments: hasUpload ? [upload] : [],
+      }, '/project', command)
+      const row = extractRestoredUserDisplay(situation === 'different path' ? '@"/other/backend" review' : command)
+      if (hasUpload) row.attachments!.push(situation === 'changed upload' ? { ...upload, data: 'data:text/plain;base64,Yg==' } : upload)
+      const retry = reconcileFirstDraft(phone, sessionId, {
+        connectionSnapshotReady: true, historyStatus: 'ready', chatState: 'idle',
+        messages: [{ id: 'row', type: 'user_text', timestamp: 1, ...row }],
+      })
+      if (situation === 'different path' || situation === 'changed upload') expect(retry?.input).toBe('@backend/ review')
+      else expect(phone.hasSessionDraft(sessionId)).toBe(false)
+    },
+  )
+
+  it('recognizes a live receipt that kept the original file mention in its optimistic bubble', async () => {
+    const phone = await start()
+    const input = '@backend/ review'
+    const command = '@"/project/backend" review'
+    phone.transferFirstDraft(sessionId, { input, workDir: '/project', team: false, attachments: [] }, '/project', command)
+    const messages = appendReplayedUserMessage([{
+      type: 'user_text', id: 'first', content: input, modelContent: command, timestamp: 1, awaitingReplay: true,
+    }], command, 2, undefined, undefined, undefined, 'received', 'first')
+    expect(messages).toMatchObject([{ content: input, transcriptMessageId: 'received' }])
+    reconcileFirstDraft(phone, sessionId, {
+      connectionSnapshotReady: true, historyStatus: 'ready', chatState: 'idle', messages,
+    })
+    expect(phone.hasSessionDraft(sessionId)).toBe(false)
+  })
+
+  it('keeps a pending image reference when another device sends just its caption', async () => {
+    const phone = await start()
+    const input = '@picture.png review'
+    phone.transferFirstDraft(sessionId, { input, workDir: '/project', team: false, attachments: [] },
+      '/project', '@"/project/picture.png" review')
+    const restored = reconcileFirstDraft(phone, sessionId, {
+      connectionSnapshotReady: true, historyStatus: 'ready', chatState: 'idle',
+      messages: [{ type: 'user_text', id: 'other', content: 'review', timestamp: 1 }],
+    })
+    expect(restored?.input).toBe(input)
+  })
+
+  it.each(['file', 'image'] as const)('accepts an omitted %s on a legacy text-only replay only for inline images', async type => {
+    const phone = await start()
+    const file = { type, id: 'upload', name: type === 'image' ? 'a.png' : 'a.txt', data: 'data:;base64,YQ==' }
+    phone.transferFirstDraft(sessionId, { input: 'review', workDir: '', team: false, attachments: [file] }, '')
+    const restored = reconcileFirstDraft(phone, sessionId, {
+      connectionSnapshotReady: true, historyStatus: 'ready', chatState: 'idle',
+      messages: [{ type: 'user_text', id: 'echo', content: 'review', timestamp: 1 }],
+    })
+    if (type === 'image') expect(phone.hasSessionDraft(sessionId)).toBe(false)
+    else expect(restored?.attachments).toEqual([file])
+  })
+
+  it('keeps all pending pictures if history contains only one of two image blocks', async () => {
+    const phone = await start()
+    const first = { type: 'image' as const, id: 'a', name: 'a.png', data: 'data:image/png;base64,YQ==' }
+    const pictures = [first, { ...first, id: 'b', name: 'b.png', data: 'data:image/png;base64,Yg==' }]
+    phone.transferFirstDraft(sessionId, { input: '', workDir: '', team: false, attachments: pictures }, '')
+    const restored = reconcileFirstDraft(phone, sessionId, {
+      connectionSnapshotReady: true, historyStatus: 'ready', chatState: 'idle',
+      messages: [{ type: 'user_text', id: 'other', content: 'Please analyze the attached image.',
+        timestamp: 1, attachments: [first] }],
+    })
+    expect(restored?.attachments).toEqual(pictures)
+  })
+
+  it.each(['/other/notes.md', '/uploads/other-session/05e54b73-79e2-4959-9c8c-ef69b81d61ba-notes.md'])(
+    'keeps the phone upload when the receipt refers to an unrelated path %s', async path => {
+      const phone = await start()
+      const file = { type: 'file' as const, id: 'upload', name: 'notes.md', data: 'data:text/plain;base64,YQ==' }
+      phone.transferFirstDraft(sessionId, { input: '', workDir: '', team: false, attachments: [file] }, '')
+      const display = extractRestoredUserDisplay('@"' + path + '" Please analyze the attached files.')
+      const restored = reconcileFirstDraft(phone, sessionId, {
+        connectionSnapshotReady: true, historyStatus: 'ready', chatState: 'idle',
+        messages: [{ type: 'user_text', id: 'other', ...display, timestamp: 1 }],
+      })
+      expect(restored?.attachments).toEqual([file])
+    },
+  )
+
   it('keeps a pending draft through a partial history and refuses a different attachment with the same text', async () => {
     const phone = await start()
     phone.transferFirstDraft(sessionId, {
@@ -526,6 +612,48 @@ describe('phone workspace bootstrap', () => {
     expect(reconcileFirstDraft(phone, sessionId, session)?.attachments).toEqual(attachments)
     expect(phone.getSessionDraft(sessionId)?.phoneFirstTurn).toEqual({ team: false })
   })
+
+  it('confirms a phone file without a caption when history uses the file placeholder', async () => {
+    const phone = await start()
+    const file = { type: 'file' as const, id: 'upload', name: 'notes 1.md', data: 'data:text/plain;base64,YQ==' }
+    phone.transferFirstDraft(sessionId, { input: '', workDir: '', team: false, attachments: [file] }, '')
+    const path = '/uploads/' + sessionId + '/05e54b73-79e2-4959-9c8c-ef69b81d61ba-notes_1.md'
+    const row = extractRestoredUserDisplay('@"' + path + '" Please analyze the attached files.')
+    reconcileFirstDraft(phone, sessionId, {
+      connectionSnapshotReady: true, historyStatus: 'ready', chatState: 'idle',
+      messages: [{ id: 'row', type: 'user_text', timestamp: 1, ...row }],
+    })
+    expect(phone.hasSessionDraft(sessionId)).toBe(false)
+  })
+
+  it.each(['photo', 'photo only', 'different photo', 'different file'])(
+    'reconciles a phone JPEG after the server normalizes its upload name (%s)', async scenario => {
+      const phone = await start()
+      const image = {
+        type: 'image' as const, id: 'photo', name: 'review.JPG',
+        data: 'data:image/jpeg;base64,YQ==', mimeType: 'image/jpeg',
+      }
+      const input = scenario === 'photo only' ? '' : 'inspect'
+      phone.transferFirstDraft(sessionId, { input, workDir: '', team: false, attachments: [image] }, '')
+      const name = scenario === 'different file' ? 'other.jpeg' : 'review.jpeg'
+      const data = scenario === 'different photo' ? 'Yg==' : 'YQ=='
+      const sourcePath = '/uploads/' + sessionId + '/05e54b73-79e2-4959-9c8c-ef69b81d61ba-' + name
+      const messages = mapHistoryMessagesToUiMessages([{
+        type: 'user', id: 'received', timestamp: '2026-12-29T20:00:00.000Z',
+        content: [
+          { type: 'text', text: input || 'Please analyze the attached image.' },
+          { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data } },
+          { type: 'text', text: '[Image source: ' + sourcePath + ']' },
+        ],
+      }])
+      expect(messages).toMatchObject([{ attachments: [{ name, path: sourcePath }] }])
+      const restored = reconcileFirstDraft(phone, sessionId, {
+        connectionSnapshotReady: true, historyStatus: 'ready', chatState: 'idle', messages,
+      })
+      if (scenario.startsWith('different')) expect(restored?.attachments).toEqual([image])
+      else expect(phone.hasSessionDraft(sessionId)).toBe(false)
+    },
+  )
 
   it('confirms a named native upload only when the replay has no conflicting bytes', async () => {
     const phone = await start()

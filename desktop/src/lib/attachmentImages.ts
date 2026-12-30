@@ -1,21 +1,9 @@
 import { getBaseUrl } from '../api/client'
 import { filesystemImageUrl, isAbsoluteLocalPath } from './handlePreviewLink'
 import { LEGACY_INTERNAL_DIRNAMES } from '../../../src/shared/brandCompatibility'
+import { isInlineImagePath } from '../../../src/shared/attachmentReferences'
 
-/**
- * Extensions that count as an inline image attachment.
- *
- * Deliberately kept in sync with `ConversationService.shouldInlineImageAttachment`
- * (src/server/services/conversationService.ts): the server inlines exactly these
- * as base64 image blocks. Promoting anything else to `type: 'image'` would make
- * the server inline a media type the API rejects (e.g. `image/svg`), so the wider
- * set that `/api/filesystem/file` can serve is intentionally NOT used here.
- */
-const INLINE_IMAGE_EXTENSION_RE = /\.(png|jpe?g|gif|webp)$/i
-
-export function isInlineImagePath(pathOrName: string | undefined): boolean {
-  return !!pathOrName && INLINE_IMAGE_EXTENSION_RE.test(pathOrName)
-}
+export { isInlineImagePath }
 
 /** Host-managed ImageGen results already render through their dedicated result card. */
 export function isManagedGeneratedImagePath(filePath: string): boolean {
