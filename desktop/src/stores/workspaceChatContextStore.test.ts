@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { endConnection } from '@/api/connectionLifetime'
+import { reviewLocation } from '@/lib/workspace/reviewNote'
 import { useWorkspaceReviewStore } from './workspaceReviewStore'
 import { useWorkspaceStore } from './workspaceStore'
 import {
@@ -131,6 +132,37 @@ describe('workspaceChatContextStore', () => {
       store.clearSession('main')
       expect(notes()).toEqual([])
       expect(notes('side')).toHaveLength(1)
+    })
+
+    it.each(['remove', 'clear'])('keeps a rewound turn unlocatable after cancelling a follow-up via %s', cancel => {
+      const store = useWorkspaceChatContextStore.getState()
+      for (const userMessageIndex of [0, 1]) {
+        store.addReference('main', {
+          ...comment, source: { kind: 'turn', turnKey: 'turn', userMessageIndex },
+          snapshot: `turn:turn:${userMessageIndex}`, hunkId: `turn:turn:${userMessageIndex}:file-0-hunk-0`,
+        })
+      }
+      store.submitReferences('main', references(), { deliveryId: 'msg1' })
+      store.confirmReviewDelivery('main', 'msg1')
+      store.completeReviewTurn('main')
+      const earlier = notes()[0]!
+      const original = notes()[1]!
+      expect(original.status).toBe('pending')
+      store.followUpReviewNote('main', original, 'What changed?')
+      useWorkspaceReviewStore.getState().clearTurnReviews('main', 1)
+      expect(notes()[1]).toMatchObject({
+        status: 'draft', location: null, version: 2,
+        previous: { status: 'stale', location: null, version: 1 },
+      })
+      if (cancel === 'remove') store.removeReference('main', original.id)
+      else store.clearReferences('main')
+
+      expect(notes()[0]).toBe(earlier)
+      expect(notes()[1]).toMatchObject({
+        id: original.id, version: 1, status: 'stale', quote: 'return result', note: 'Review', lineStart: 11,
+      })
+      expect(reviewLocation(notes()[1]!)).toBeNull()
+      expect(store.getPendingReviewCount('main')).toBe(2)
     })
 
     it.each(['removed', 'deleted', 'moved'])('rechecks a cancelled follow-up when the original line was %s', change => {

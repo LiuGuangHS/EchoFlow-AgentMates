@@ -250,7 +250,15 @@ export const useWorkspaceChatContextStore = create<WorkspaceChatContextStore>((s
   updateReviewNotes: (sessionId, update) => set(state => {
     const notes = state.reviewNotesBySession[sessionId]
     if (!notes?.length) return state
-    const next = notes.flatMap(note => update(note) ?? [])
+    const next = notes.flatMap<WorkspaceReviewNote>(note => {
+      const updated = update(note)
+      // Cancelling a draft or a queued follow-up restores the previous note.
+      // Both versions lose their location when their frozen turn is rewound.
+      if (updated?.previous?.status === 'pending' && updated.source.kind === 'turn' && updated.location === null) {
+        return { ...updated, previous: { ...updated.previous, status: 'stale', location: null } }
+      }
+      return updated ?? []
+    })
     if (next.length === notes.length && next.every((note, index) => note === notes[index])) return state
     return { reviewNotesBySession: { ...state.reviewNotesBySession, [sessionId]: next } }
   }),
