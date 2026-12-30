@@ -5,10 +5,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { resolveTestNodeExecutable } from '../../../../scripts/pr/test-environment.js'
-import { runRuntimeCapabilitySuite, runScriptedTurn } from '../__fixtures__/contractSuite.js'
+import { runRuntimeCapabilitySuite, runScriptedTurn, startContractDriver } from '../__fixtures__/contractSuite.js'
 import {
   NativeHistoryMismatchError, RuntimeBusyError, UnsupportedRuntimeCapabilityError,
-  type RuntimeDriver, type RuntimeEvent, type RuntimeInstallation, type RuntimeSession,
+  type RuntimeDriver, type RuntimeEvent, type RuntimeExit, type RuntimeInstallation,
+  type RuntimeSession, type RuntimeStartInput,
 } from '../contract.js'
 import { createDshNativeDriver } from '../dshNativeDriver.js'
 import { createRuntimeHost } from '../controlPlane.js'
@@ -24,7 +25,7 @@ const model = { provider: 'my-provider', model: 'demo/model' }
 const fingerprint = 'a'.repeat(64)
 const cleanup: Array<() => Promise<void> | void> = []
 afterEach(async () => {
-  while (cleanup.length) await cleanup.pop()!()
+  for (let release = cleanup.pop(); release; release = cleanup.pop()) await release()
 })
 
 function directories() {
@@ -60,9 +61,12 @@ async function fixture(sequence = ['success'], instrument = '') {
       }
     },
   })
-  async function start(overrides: Partial<RuntimeInstallation> = {}) {
+  async function start(
+    options: Pick<RuntimeStartInput, 'installation' | 'runId' | 'startupTimeoutMs'> = { installation, runId: 'run-contract' },
+  ) {
     const connection = await driver.start({
-      installation: { ...installation, ...overrides }, runId: 'run-contract', cwd,
+      ...options,
+      cwd,
       env: { NODE_OPTIONS: '--invalid-option', HTTPS_PROXY: 'http://127.0.0.1:1', DSH_HOME: cwd },
     })
     cleanup.push(() => connection.close())
@@ -181,7 +185,7 @@ test('two turns, restart, duplicate protection and an actual third model input',
     ])
     expect(JSON.stringify(events)).not.toContain(apiKey)
   }
-  const exits: unknown[] = []
+  const exits: RuntimeExit[] = []
   first.onExit(exit => exits.push(exit))
   await Promise.all([session.close(), first.close(), first.close()])
   expect(exits).toHaveLength(1)
@@ -199,19 +203,23 @@ test('two turns, restart, duplicate protection and an actual third model input',
   expect(closed).toEqual([1, 2])
 }, 20_000)
 
-// The shared fixture supplies /tmp, an empty installation and a synthetic
-// approval prompt. Inject the installed Node and bind approval to its real API.
+// Run the shared contract in a private workspace with the installed Node worker.
 // A native resume needs a fresh process to acquire the original write lease.
 function contractDriver(): RuntimeDriver {
   return {
     ...createDshNativeDriver({ workerPath, home: tmpdir(), async openRoute() { throw new Error('fixture not started') } }),
-    async start() {
+    async start({ installation: requested, runId, startupTimeoutMs }) {
       const { start, input } = await fixture()
-      let connection = await start()
+      // Only the shared Bun runner needs translating to the installed Node binary.
+      const workerInstallation = requested.executablePath === process.execPath
+        ? { ...requested, executablePath: node, distribution: installation.distribution }
+        : requested
+      const startWorker = () => start({ installation: workerInstallation, runId, startupTimeoutMs })
+      let connection = await startWorker()
       return {
         ...connection,
-        async openSession() {
-          const session = await connection.openSession(input)
+        async openSession(request) {
+          const session = await connection.openSession({ ...input, ...request, cwd: input.cwd })
           return {
             ...session,
             send(turn) {
@@ -220,10 +228,10 @@ function contractDriver(): RuntimeDriver {
             },
           }
         },
-        async resumeSession({ sessionId, nativeSessionId }) {
+        async resumeSession(request) {
           await connection.close()
-          connection = await start()
-          return connection.resumeSession({ ...input, sessionId, nativeSessionId })
+          connection = await startWorker()
+          return connection.resumeSession({ ...input, ...request, cwd: input.cwd })
         },
         close: () => connection.close(),
       }
@@ -232,6 +240,27 @@ function contractDriver(): RuntimeDriver {
 }
 runRuntimeCapabilitySuite('DSH native Node worker', contractDriver, {
   text: 'ordinary text', usage: 'usage request', approval: 'approval request',
+})
+
+test('the native contract preserves the supplied run ID across worker restarts', async () => {
+  const connection = await startContractDriver(contractDriver(), 'native-run')
+  try {
+    const request = { sessionId: 'native-product', cwd: '/tmp' }
+    const session = await connection.openSession(request)
+    expect(session.snapshot).toMatchObject({ runId: 'native-run', seq: 0 })
+    const resumed = await connection.resumeSession({ ...request, nativeSessionId: session.nativeSessionId })
+    expect(resumed.nativeSessionId).toBe(session.nativeSessionId)
+    expect(resumed.snapshot).toMatchObject({ runId: 'native-run', seq: 0 })
+  } finally {
+    await connection.close()
+  }
+})
+
+test('the native contract rejects a mismatched driver or missing executable before opening a session', async () => {
+  const driver = contractDriver()
+  for (const invalid of [{ ...installation, driverId: 'dsh-host' as const }, { ...installation, executablePath: '' }]) {
+    await expect(driver.start({ installation: invalid, runId: 'invalid', cwd: '/tmp' })).rejects.toThrow('Invalid native installation')
+  }
 })
 
 test('real host shares only matching installations, serializes opens, and rejects hidden capabilities', async () => {
@@ -277,7 +306,15 @@ test('busy, cancellation before text, mid-stream stop, stale iterator and comple
     else expect(visible(events).length).toBeGreaterThan(0)
   }
   const old = session.send({ text: 'done' })[Symbol.asyncIterator]()
-  while ((await old.next()).value?.kind !== 'turn.completed') { /* hold the final idle event */ }
+  // Hold the final idle event until the next turn has started.
+  while (true) {
+    const step = await old.next()
+    if (step.done) throw new Error('Native turn ended before turn.completed')
+    if (step.value.kind === 'turn.completed') {
+      expect(step.value.reason).toBe('end_turn')
+      break
+    }
+  }
   expect(await session.interrupt()).toMatchObject({ status: 'not-running' })
   const next = runScriptedTurn(session, 'next')
   await old.return?.()
@@ -316,7 +353,7 @@ test('resume rejects changed installation, workspace, route and missing logs wit
   await session.close()
   const files = () => readdirSync(home, { recursive: true, encoding: 'utf8' }).filter(f => f.endsWith('.jsonl.zstd'))
   expect(files()).toHaveLength(1)
-  const changed = await start({ installationId: 'native:other' })
+  const changed = await start({ installation: { ...installation, installationId: 'native:other' }, runId: 'run-contract' })
   await expect(changed.resumeSession(target)).rejects.toThrow()
   const workspace = await start()
   await expect(workspace.resumeSession({ ...target, cwd: root })).rejects.toThrow('workspace')
@@ -345,7 +382,7 @@ test('authorization revoked during the request stops the worker and settles the 
   const { start, input, routes, closed, server } = await fixture(['stall'])
   const connection = await start()
   const session = await connection.openSession(input)
-  const exits: unknown[] = []
+  const exits: RuntimeExit[] = []
   connection.onExit(exit => exits.push(exit))
   const pending = send(session, 'original', 'stop')
   await waitFor(() => server.requests.length === 1)

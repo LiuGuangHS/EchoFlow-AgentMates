@@ -1,6 +1,7 @@
 import { afterEach, expect, mock, test } from 'bun:test'
 import { join } from 'node:path'
 import { createHostSessions } from '../../../../harness/src/hostSessions.js'
+import { startContractDriver } from '../__fixtures__/contractSuite.js'
 import { createDshHostDriver, type HostSessionLike } from '../dshHostDriver.js'
 
 const accepted = { ok: true, value: { accepted: true } } as const
@@ -125,6 +126,7 @@ test('a synchronous transport throw is shared with reentrant and later callers',
   const send = async () => session.prompt(content, 'queue', undefined, 'id')
   const first = send()
   const results = await Promise.allSettled([first, nested])
+  expect(nested).toBeDefined()
   for (const result of results) expect(result).toEqual({ status: 'rejected', reason: failure })
   await expect(send()).rejects.toBe(failure)
   expect(prompt).toHaveBeenCalledTimes(1)
@@ -176,7 +178,7 @@ test('a closed follow stream settles an accepted prompt and rejects later sends'
     },
   })
   const driver = createDshHostDriver({ connectHost: async () => ({ sessions, close: async () => sessions.dispose() }) })
-  const connection = await driver.start({ installation: {} as never, runId: 'follow', cwd: '/tmp' })
+  const connection = await startContractDriver(driver, 'follow')
   try {
     const view = await connection.resumeSession({ sessionId: 'product', nativeSessionId: 'native', cwd: '/tmp' })
     const background: string[] = []
@@ -190,7 +192,9 @@ test('a closed follow stream settles an accepted prompt and rejects later sends'
     const events = Array.fromAsync(view.send({ text: 'hello', messageUuid: 'id' }))
     await reading.promise
     finish.resolve()
-    const result = await Promise.race([events, Bun.sleep(500).then(() => [])])
+    const result = await Promise.race([events, Bun.sleep(500)])
+    if (!result) throw new Error('Timed out waiting for the closed Host stream to settle the turn')
+    expect(result.every(event => event.runId === 'follow' && event.sessionId === 'product')).toBe(true)
     expect(result.filter(event => event.kind === 'turn.completed')).toEqual([
       expect.objectContaining({ reason: 'error' }),
     ])

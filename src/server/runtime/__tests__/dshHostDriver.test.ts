@@ -1,33 +1,43 @@
-import { describe, expect, test } from 'bun:test'
+import { afterEach, describe, expect, test } from 'bun:test'
+import { runScriptedTurn, startContractDriver } from '../__fixtures__/contractSuite.js'
 import { createDshHostDriver, type HostClientLike, type HostRemoteResult, type HostSessionBinding } from '../dshHostDriver.js'
-import type { RuntimeEvent } from '../contract.js'
+import type { RuntimeConnection, RuntimeEvent } from '../contract.js'
 import { projectHostRecord, type HostRecord } from '../hostProjection.js'
+
+const connections: RuntimeConnection[] = []
+afterEach(async () => {
+  for (const connection of connections.splice(0)) await connection.close()
+})
 
 function createHost(options: {
   beginSubmissionError?: Error
   promptGate?: { promise: Promise<HostRemoteResult<{ accepted: true }>>; resolve: (result: HostRemoteResult<{ accepted: true }>) => void }
 } = {}) {
-  const records = new Map<string, HostRecord[]>()
-  const listeners = new Map<string, Set<() => void>>()
+  const sessions = new Map<string, { records: HostRecord[]; listeners: Set<() => void> }>()
   const calls: string[] = []
+  const promptStarted = Promise.withResolvers<void>()
   let nextId = 0
   let beginAttempts = 0
+  function requireSession(sessionId: string) {
+    const state = sessions.get(sessionId)
+    if (!state) throw Object.assign(new Error('missing session'), { openError: 'session/not-found' })
+    return state
+  }
   const client: HostClientLike = {
     sessions: {
-      list: { getSnapshot: () => ({ items: [...records.keys()].map(sessionId => ({ sessionId })) }) },
+      list: { getSnapshot: () => ({ items: [...sessions.keys()].map(sessionId => ({ sessionId })) }) },
       async create() {
         const id = `host-${++nextId}`
-        records.set(id, [])
-        listeners.set(id, new Set())
+        sessions.set(id, { records: [], listeners: new Set() })
         return id
       },
       retain(sessionId) {
-        if (!records.has(sessionId)) throw Object.assign(new Error('missing session'), { openError: 'session/not-found' })
+        requireSession(sessionId)
         const source = {
-          getSnapshot: () => ({ entries: records.get(sessionId)!.map(event => ({ type: 'event', event })) }),
+          getSnapshot: () => ({ entries: requireSession(sessionId).records.map(event => ({ type: 'event', event })) }),
           subscribe(listener: () => void) {
-            listeners.get(sessionId)!.add(listener)
-            return () => listeners.get(sessionId)!.delete(listener)
+            requireSession(sessionId).listeners.add(listener)
+            return () => requireSession(sessionId).listeners.delete(listener)
           },
         }
         const session = {
@@ -39,6 +49,7 @@ function createHost(options: {
           },
           async prompt() {
             calls.push('prompt')
+            promptStarted.resolve()
             push(sessionId, { seq: 1, type: 'assistant/message', time: 1, data: { text: 'hello' } })
             if (options.promptGate) return options.promptGate.promise
             push(sessionId, { seq: 2, type: 'turn/end', time: 2, data: { reason: 'end_turn' } })
@@ -59,8 +70,7 @@ function createHost(options: {
           binding,
           ready: Promise.resolve(binding),
           release() {
-            records.delete(sessionId)
-            listeners.delete(sessionId)
+            sessions.delete(sessionId)
           },
         }
       },
@@ -68,16 +78,17 @@ function createHost(options: {
     close: async () => {},
   }
   function push(sessionId: string, event: HostRecord) {
-    records.get(sessionId)!.push(event)
-    for (const listener of listeners.get(sessionId) ?? []) listener()
+    const { records, listeners } = requireSession(sessionId)
+    records.push(event)
+    for (const listener of listeners) listener()
   }
-  return { client, calls, push }
-}
-
-function deferred<T>() {
-  let resolve!: (value: T) => void
-  const promise = new Promise<T>(value => { resolve = value })
-  return { promise, resolve }
+  async function start(runId = 'run-1') {
+    const driver = createDshHostDriver({ connectHost: async () => client })
+    const connection = await startContractDriver(driver, runId)
+    connections.push(connection)
+    return connection
+  }
+  return { client, calls, push, start, promptStarted: promptStarted.promise }
 }
 
 describe('Host record projection', () => {
@@ -94,26 +105,24 @@ describe('Host record projection', () => {
 describe('dsh Host runtime driver', () => {
   test('creates a session, projects assistant text, and completes the turn', async () => {
     const host = createHost()
-    const driver = createDshHostDriver({ connectHost: async () => host.client })
-    const connection = await driver.start({ installation: {} as never, runId: 'run-1', cwd: '/tmp' })
+    const connection = await host.start()
     const session = await connection.openSession({ sessionId: 'product-1', cwd: '/tmp' })
-    const events = []
-    for await (const event of session.send({ text: 'hello' })) events.push(event)
+    const events = await runScriptedTurn(session, 'hello')
     expect(events.some(event => event.kind === 'assistant.delta' && event.text === 'hello')).toBe(true)
+    expect(events.every(event => event.runId === 'run-1' && event.sessionId === 'product-1')).toBe(true)
     expect(events.findLast(event => event.kind === 'turn.completed')).toMatchObject({ kind: 'turn.completed', reason: 'end_turn' })
   })
 
   test('shares concurrent opens and exposes queue mutation', async () => {
     const host = createHost()
-    const driver = createDshHostDriver({ connectHost: async () => host.client })
-    const connection = await driver.start({ installation: {} as never, runId: 'run-1', cwd: '/tmp' })
+    const connection = await host.start()
     const [first, second] = await Promise.all([
       connection.openSession({ sessionId: 'same', cwd: '/tmp' }),
       connection.openSession({ sessionId: 'same', cwd: '/tmp' }),
     ])
     expect(first.nativeSessionId).toBe(second.nativeSessionId)
     const inFlight = first.send({ text: 'hello', messageUuid: 'message' })[Symbol.asyncIterator]()
-    await inFlight.next()
+    expect(await inFlight.next()).toMatchObject({ done: false, value: { kind: 'session.state', state: 'running' } })
     for (const messageUuid of ['message', 'different']) {
       const other = second.send({ text: 'hello', messageUuid })[Symbol.asyncIterator]()
       await expect(other.next()).rejects.toMatchObject({ name: 'RuntimeBusyError' })
@@ -126,8 +135,7 @@ describe('dsh Host runtime driver', () => {
 
   test('concurrent views keep their shared reference until the last close', async () => {
     const host = createHost()
-    const connection = await createDshHostDriver({ connectHost: async () => host.client })
-      .start({ installation: {} as never, runId: 'views', cwd: '/tmp' })
+    const connection = await host.start('views')
     try {
       const input = { sessionId: 'product', cwd: '/tmp' }
       const [first, second] = await Promise.all([connection.openSession(input), connection.openSession(input)])
@@ -146,8 +154,7 @@ describe('dsh Host runtime driver', () => {
 
   test('an opening view cannot inherit a different workspace or native identity', async () => {
     const host = createHost()
-    const connection = await createDshHostDriver({ connectHost: async () => host.client })
-      .start({ installation: {} as never, runId: 'mismatch', cwd: '/tmp' })
+    const connection = await host.start('mismatch')
     try {
       const input = { sessionId: 'product', cwd: '/tmp' }
       const opening = connection.openSession(input)
@@ -165,7 +172,7 @@ describe('dsh Host runtime driver', () => {
 
   test('a connection closed during creation never retains the late native session', async () => {
     const host = createHost()
-    const created = deferred<string>()
+    const created = Promise.withResolvers<string>()
     host.client.sessions.create = () => created.promise
     let attempts = 0
     const retain = host.client.sessions.retain
@@ -173,8 +180,7 @@ describe('dsh Host runtime driver', () => {
       attempts++
       return retain(...args)
     }
-    const connection = await createDshHostDriver({ connectHost: async () => host.client })
-      .start({ installation: {} as never, runId: 'late-create', cwd: '/tmp' })
+    const connection = await host.start('late-create')
     const opening = connection.openSession({ sessionId: 'product', cwd: '/tmp' })
     await connection.close()
     created.resolve('late')
@@ -184,8 +190,8 @@ describe('dsh Host runtime driver', () => {
 
   test('closing during the initial snapshot releases exactly once and rejects both waiters', async () => {
     const host = createHost()
-    const retained = deferred<void>()
-    const ready = deferred<HostSessionBinding>()
+    const retained = Promise.withResolvers<void>()
+    const ready = Promise.withResolvers<HostSessionBinding>()
     const retain = host.client.sessions.retain
     let releases = 0
     host.client.sessions.retain = (...args) => {
@@ -201,8 +207,7 @@ describe('dsh Host runtime driver', () => {
         },
       }
     }
-    const connection = await createDshHostDriver({ connectHost: async () => host.client })
-      .start({ installation: {} as never, runId: 'late-snapshot', cwd: '/tmp' })
+    const connection = await host.start('late-snapshot')
     const input = { sessionId: 'product', cwd: '/tmp' }
     const outcomes = Promise.allSettled([connection.openSession(input), connection.openSession(input)])
     await retained.promise
@@ -215,12 +220,11 @@ describe('dsh Host runtime driver', () => {
   test('resume retains the native session while events keep the product session id', async () => {
     const host = createHost()
     const nativeSessionId = await host.client.sessions.create({ cwd: '/tmp' })
-    const connection = await createDshHostDriver({ connectHost: async () => host.client }).start({ installation: {} as never, runId: 'resume-run', cwd: '/tmp' })
+    const connection = await host.start('resume-run')
     try {
       const session = await connection.resumeSession({ sessionId: 'product-resumed', nativeSessionId, cwd: '/tmp' })
       expect(session.nativeSessionId).toBe(nativeSessionId)
-      const events: RuntimeEvent[] = []
-      for await (const event of session.send({ text: 'hello' })) events.push(event)
+      const events = await runScriptedTurn(session, 'hello')
       expect(events.some(event => event.kind === 'assistant.delta')).toBe(true)
       expect(events.every(event => event.sessionId === 'product-resumed' && event.runId === 'resume-run')).toBe(true)
       expect(host.client.sessions.list.getSnapshot().items).toHaveLength(1)
@@ -231,7 +235,7 @@ describe('dsh Host runtime driver', () => {
 
   test('advertises list and resume as Host capabilities while leaving fork unsupported', async () => {
     const host = createHost()
-    const connection = await createDshHostDriver({ connectHost: async () => host.client }).start({ installation: {} as never, runId: 'capabilities-run', cwd: '/tmp' })
+    const connection = await host.start('capabilities-run')
     expect(connection.capabilities.session.list).toMatchObject({ state: 'native', source: 'extension' })
     expect(connection.capabilities.session.resume).toMatchObject({ state: 'native', source: 'extension' })
     expect(connection.capabilities.session.fork.state).toBe('unsupported')
@@ -240,8 +244,7 @@ describe('dsh Host runtime driver', () => {
 
   test('a missing resumed session rejects with an open error', async () => {
     const host = createHost()
-    const driver = createDshHostDriver({ connectHost: async () => host.client })
-    const connection = await driver.start({ installation: {} as never, runId: 'run-1', cwd: '/tmp' })
+    const connection = await host.start()
     await expect(connection.resumeSession({ sessionId: 'missing', nativeSessionId: '', cwd: '/tmp' })).rejects.toThrow('native session ID')
     expect(host.client.sessions.list.getSnapshot().items).toHaveLength(0)
     await expect(connection.resumeSession({ sessionId: 'missing', nativeSessionId: 'missing', cwd: '/tmp' })).rejects.toMatchObject({ openError: 'session/not-found' })
@@ -249,8 +252,7 @@ describe('dsh Host runtime driver', () => {
 
   test('rejects unsupported options before creating or resuming a Host session and reports unavailable approvals', async () => {
     const host = createHost()
-    const driver = createDshHostDriver({ connectHost: async () => host.client })
-    const connection = await driver.start({ installation: {} as never, runId: 'options', cwd: '/tmp' })
+    const connection = await host.start('options')
     const input = { sessionId: 'product', cwd: '/tmp' }
     try {
       await expect(connection.openSession({ ...input, textOnly: true })).rejects.toThrow('prompt.textOnly')
@@ -274,10 +276,9 @@ describe('dsh Host runtime driver', () => {
   })
 
   test('streams records before prompt resolves', async () => {
-    const gate = deferred<HostRemoteResult<{ accepted: true }>>()
+    const gate = Promise.withResolvers<HostRemoteResult<{ accepted: true }>>()
     const host = createHost({ promptGate: gate })
-    const driver = createDshHostDriver({ connectHost: async () => host.client })
-    const connection = await driver.start({ installation: {} as never, runId: 'run-1', cwd: '/tmp' })
+    const connection = await host.start()
     const session = await connection.openSession({ sessionId: 'same', cwd: '/tmp' })
     const iterator = session.send({ text: 'hello' })[Symbol.asyncIterator]()
     expect(await iterator.next()).toMatchObject({ value: { kind: 'session.state', state: 'running' }, done: false })
@@ -292,28 +293,25 @@ describe('dsh Host runtime driver', () => {
 
   test('beginSubmission failure does not poison the next send', async () => {
     const host = createHost({ beginSubmissionError: new Error('reject') })
-    const driver = createDshHostDriver({ connectHost: async () => host.client })
-    const connection = await driver.start({ installation: {} as never, runId: 'run-1', cwd: '/tmp' })
+    const connection = await host.start()
     const session = await connection.openSession({ sessionId: 'same', cwd: '/tmp' })
-    const first: RuntimeEvent[] = []
-    for await (const event of session.send({ text: 'hello' })) first.push(event)
+    const first = await runScriptedTurn(session, 'hello')
     expect(first.some(event => event.kind === 'turn.completed' && event.reason === 'error')).toBe(true)
-    const retry: RuntimeEvent[] = []
-    for await (const event of session.send({ text: 'retry' })) retry.push(event)
+    const retry = await runScriptedTurn(session, 'retry')
     expect(retry.some(event => event.kind === 'turn.completed' && event.reason === 'end_turn')).toBe(true)
   })
 
   test.each(['interrupt', 'close'] as const)('%s after running prevents a late prompt', async operation => {
     const host = createHost()
-    const driver = createDshHostDriver({ connectHost: async () => host.client })
-    const connection = await driver.start({ installation: {} as never, runId: 'before-prompt', cwd: '/tmp' })
+    const connection = await host.start('before-prompt')
     try {
       const session = await connection.openSession({ sessionId: 'product', cwd: '/tmp' })
       const turn = session.send({ text: 'stop' })[Symbol.asyncIterator]()
-      expect((await turn.next()).value).toMatchObject({ kind: 'session.state', state: 'running' })
+      expect(await turn.next()).toMatchObject({ done: false, value: { kind: 'session.state', state: 'running' } })
       await session[operation]()
-      expect((await turn.next()).value).toMatchObject({
-        kind: 'turn.completed', reason: operation === 'interrupt' ? 'cancelled' : 'error',
+      expect(await turn.next()).toMatchObject({
+        done: false,
+        value: { kind: 'turn.completed', reason: operation === 'interrupt' ? 'cancelled' : 'error' },
       })
       expect(host.calls).not.toContain('prompt')
       expect(host.calls).not.toContain('cancel')
@@ -328,34 +326,24 @@ describe('dsh Host runtime driver', () => {
   })
 
   test('interrupt completes a pending turn as cancelled', async () => {
-    const gate = deferred<HostRemoteResult<{ accepted: true }>>()
+    const gate = Promise.withResolvers<HostRemoteResult<{ accepted: true }>>()
     const host = createHost({ promptGate: gate })
-    const driver = createDshHostDriver({ connectHost: async () => host.client })
-    const connection = await driver.start({ installation: {} as never, runId: 'run-1', cwd: '/tmp' })
+    const connection = await host.start()
     const session = await connection.openSession({ sessionId: 'same', cwd: '/tmp' })
-    const collecting = (async () => {
-      const events = []
-      for await (const event of session.send({ text: 'hello' })) events.push(event)
-      return events
-    })()
-    await new Promise(resolve => setTimeout(resolve, 0))
-    await session.interrupt()
+    const collecting = runScriptedTurn(session, 'hello')
+    await host.promptStarted
+    expect(await session.interrupt()).toMatchObject({ status: 'cancelled', forcedTerminate: false })
     gate.resolve({ value: { accepted: true } })
     await expect(collecting).resolves.toEqual(expect.arrayContaining([expect.objectContaining({ kind: 'turn.completed', reason: 'cancelled' })]))
   })
 
   test('close completes a pending turn with an error', async () => {
-    const gate = deferred<HostRemoteResult<{ accepted: true }>>()
+    const gate = Promise.withResolvers<HostRemoteResult<{ accepted: true }>>()
     const host = createHost({ promptGate: gate })
-    const driver = createDshHostDriver({ connectHost: async () => host.client })
-    const connection = await driver.start({ installation: {} as never, runId: 'run-1', cwd: '/tmp' })
+    const connection = await host.start()
     const session = await connection.openSession({ sessionId: 'same', cwd: '/tmp' })
-    const collecting = (async () => {
-      const events = []
-      for await (const event of session.send({ text: 'hello' })) events.push(event)
-      return events
-    })()
-    await new Promise(resolve => setTimeout(resolve, 0))
+    const collecting = runScriptedTurn(session, 'hello')
+    await host.promptStarted
     await session.close()
     gate.resolve({ value: { accepted: true } })
     await expect(collecting).resolves.toEqual(expect.arrayContaining([expect.objectContaining({ kind: 'turn.completed', reason: 'error' })]))
@@ -363,8 +351,7 @@ describe('dsh Host runtime driver', () => {
 
   test('delivers engine turns to the registered listener', async () => {
     const host = createHost()
-    const driver = createDshHostDriver({ connectHost: async () => host.client })
-    const connection = await driver.start({ installation: {} as never, runId: 'run-1', cwd: '/tmp' })
+    const connection = await host.start()
     const session = await connection.openSession({ sessionId: 'same', cwd: '/tmp' })
     const received: RuntimeEvent[] = []
     const stop = session.onEngineTurn(async events => {
@@ -378,8 +365,7 @@ describe('dsh Host runtime driver', () => {
 
   test('starts an engine listener after the existing Host history', async () => {
     const host = createHost()
-    const driver = createDshHostDriver({ connectHost: async () => host.client })
-    const connection = await driver.start({ installation: {} as never, runId: 'run-1', cwd: '/tmp' })
+    const connection = await host.start()
     const session = await connection.openSession({ sessionId: 'same', cwd: '/tmp' })
     host.push('host-1', { seq: 1, type: 'assistant/message', time: 1, data: { text: 'old' } })
     const received: RuntimeEvent[] = []
@@ -399,8 +385,7 @@ describe('dsh Host runtime driver', () => {
 
   test('one subscription follows multiple Host turns across and within snapshots', async () => {
     const host = createHost()
-    const driver = createDshHostDriver({ connectHost: async () => host.client })
-    const connection = await driver.start({ installation: {} as never, runId: 'run-1', cwd: '/tmp' })
+    const connection = await host.start()
     const session = await connection.openSession({ sessionId: 'same', cwd: '/tmp' })
     const turns: string[][] = []
     const stop = session.onEngineTurn(async events => {
@@ -421,10 +406,9 @@ describe('dsh Host runtime driver', () => {
   })
 
   test('background listeners do not consume foreground turn events', async () => {
-    const gate = deferred<HostRemoteResult<{ accepted: true }>>()
+    const gate = Promise.withResolvers<HostRemoteResult<{ accepted: true }>>()
     const host = createHost({ promptGate: gate })
-    const driver = createDshHostDriver({ connectHost: async () => host.client })
-    const connection = await driver.start({ installation: {} as never, runId: 'run-1', cwd: '/tmp' })
+    const connection = await host.start()
     const session = await connection.openSession({ sessionId: 'same', cwd: '/tmp' })
     const background: RuntimeEvent[] = []
     const stop = session.onEngineTurn(async events => {
@@ -442,8 +426,7 @@ describe('dsh Host runtime driver', () => {
 
   test('stopping an engine listener prevents later delivery', async () => {
     const host = createHost()
-    const driver = createDshHostDriver({ connectHost: async () => host.client })
-    const connection = await driver.start({ installation: {} as never, runId: 'run-1', cwd: '/tmp' })
+    const connection = await host.start()
     const session = await connection.openSession({ sessionId: 'same', cwd: '/tmp' })
     const received: RuntimeEvent[] = []
     const stop = session.onEngineTurn(async events => {
@@ -457,8 +440,7 @@ describe('dsh Host runtime driver', () => {
 
   test('deduplicates repeated Host records for each consumer', async () => {
     const host = createHost()
-    const driver = createDshHostDriver({ connectHost: async () => host.client })
-    const connection = await driver.start({ installation: {} as never, runId: 'run-1', cwd: '/tmp' })
+    const connection = await host.start()
     const session = await connection.openSession({ sessionId: 'same', cwd: '/tmp' })
     const iterator = session.send({ text: 'hello' })[Symbol.asyncIterator]()
     await iterator.next()
@@ -472,8 +454,7 @@ describe('dsh Host runtime driver', () => {
 
   test('closing a view after turn/end cannot replace or duplicate its terminal event', async () => {
     const host = createHost()
-    const driver = createDshHostDriver({ connectHost: async () => host.client })
-    const connection = await driver.start({ installation: {} as never, runId: 'terminal', cwd: '/tmp' })
+    const connection = await host.start('terminal')
     try {
       const view = await connection.openSession({ sessionId: 'product', cwd: '/tmp' })
       const events: RuntimeEvent[] = []
@@ -492,8 +473,7 @@ describe('dsh Host runtime driver', () => {
 
   test('early iterator return releases the active turn', async () => {
     const host = createHost()
-    const driver = createDshHostDriver({ connectHost: async () => host.client })
-    const connection = await driver.start({ installation: {} as never, runId: 'run-1', cwd: '/tmp' })
+    const connection = await host.start()
     const session = await connection.openSession({ sessionId: 'same', cwd: '/tmp' })
     const iterator = session.send({ text: 'hello' })[Symbol.asyncIterator]()
     await iterator.next()
@@ -506,8 +486,7 @@ describe('dsh Host runtime driver', () => {
 
   test('close releases a reference idempotently', async () => {
     const host = createHost()
-    const driver = createDshHostDriver({ connectHost: async () => host.client })
-    const connection = await driver.start({ installation: {} as never, runId: 'run-1', cwd: '/tmp' })
+    const connection = await host.start()
     const session = await connection.openSession({ sessionId: 'same', cwd: '/tmp' })
     await session.close()
     await session.close()
