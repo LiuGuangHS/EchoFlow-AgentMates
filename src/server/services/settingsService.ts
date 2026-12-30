@@ -187,7 +187,7 @@ export class SettingsService {
   /** 同一路径在进程内顺序排队，取得跨进程写锁后才读取本次更新的基线。 */
   private async withWriteLock(
     filePath: string,
-    task: (current: Record<string, unknown>, previous: Buffer | undefined) => Promise<void>,
+    task: (current: Record<string, unknown>, previous: JsonFileSnapshot) => Promise<void>,
   ): Promise<void> {
     const previousWrite = SettingsService.writeLocks.get(filePath) ?? Promise.resolve()
     const nextWrite = previousWrite
@@ -196,7 +196,7 @@ export class SettingsService {
       .then(() => withJsonFileLease(filePath, async () => {
         const snapshot: JsonFileSnapshot = {}
         const current = await this.readJsonFile(filePath, snapshot)
-        await task(current, snapshot.raw)
+        await task(current, snapshot)
       }))
 
     SettingsService.writeLocks.set(filePath, nextWrite)
@@ -213,7 +213,7 @@ export class SettingsService {
   private async writeJsonFile(
     filePath: string,
     data: Record<string, unknown>,
-    previous: Buffer | undefined,
+    previous: JsonFileSnapshot,
     commitProvider?: CommitJsonUpdate,
   ): Promise<void> {
     let lastError: unknown

@@ -1,12 +1,19 @@
 import * as fs from 'fs/promises'
+import type { BigIntStats } from 'node:fs'
 import { randomBytes } from 'node:crypto'
 import { basename, dirname, resolve } from 'node:path'
 import { ApiError } from '../middleware/errorHandler.js'
 import { assertHeld, lock, lockDirectoryGuard, withLease } from '../../utils/lockfile.js'
 import { AmbiguousJsonError, decodeJsonText, parseStoredJson, stringifyJsonUpdate, type VersionField } from '../../utils/jsonRead.js'
 
-export type JsonFileSnapshot = { raw?: Buffer }
-type SettingsTarget = { path: string; mode?: number; identity?: string }
+export type SettingsTarget = {
+  path: string
+  linkIdentity?: string
+  mode?: number
+  identity?: string
+  changedAt?: bigint
+}
+export type JsonFileSnapshot = { raw?: Buffer; settingsTarget?: SettingsTarget }
 export type JsonFileUpdate = {
   filePath: string
   previous: Buffer | undefined
@@ -66,37 +73,56 @@ function isSettingsPath(filePath: string) {
   return name === 'settings.json' || name === 'settings.local.json'
 }
 
+// A rename changes ctime. Keep it separate from the identity of a staged file.
+function fileIdentity(stat: BigIntStats) {
+  return [stat.dev, stat.ino, stat.birthtimeNs, stat.mtimeNs, stat.mode].join(':')
+}
+
 // Match the CLI: lock the logical settings path, stage beside the actual file.
-async function resolveSettingsTarget(filePath: string): Promise<SettingsTarget> {
+export async function resolveSettingsTarget(filePath: string, quarantinedPath?: string): Promise<SettingsTarget> {
   let path = filePath
-  let stat
-  try {
-    stat = await fs.lstat(path, { bigint: true })
-    if (stat.isSymbolicLink()) {
-      path = resolve(dirname(filePath), await fs.readlink(filePath))
-      stat = await fs.lstat(path, { bigint: true })
-    }
-  } catch (error) {
-    if (errnoCode(error) === 'ENOENT') return { path }
-    throw error
+  const links: string[] = []
+  let stat: BigIntStats | undefined
+  for (;;) {
+    stat = await fs.lstat(path, { bigint: true }).catch(error => {
+      if (errnoCode(error) === 'ENOENT') return undefined
+      throw error
+    })
+    if (!stat?.isSymbolicLink()) break
+    const identity = fileIdentity(stat)
+    if (links.includes(identity)) throw ApiError.conflict('Circular settings link.')
+    links.push(identity)
+    path = resolve(await fs.realpath(dirname(path)), await fs.readlink(path))
   }
-  if (stat.isSymbolicLink()) {
-    // A missing direct target can be created. A broken chain has no safe destination.
-    path = await fs.realpath(filePath)
-    stat = await fs.lstat(path, { bigint: true })
+  const linkIdentity = links.length ? links.join('/') : undefined
+  if (!stat) {
+    // Only a direct link or the exact file we just quarantined may be recreated.
+    if (links.length > 1 && path !== quarantinedPath) throw ApiError.conflict('Broken settings link chain.')
+    return { path, linkIdentity }
   }
   if (!stat.isFile()) throw ApiError.conflict('Expected a regular settings file.')
   return {
     path,
+    linkIdentity,
     mode: Number(stat.mode & 0o777n),
-    identity: `${stat.dev}:${stat.ino}:${stat.birthtimeNs}:${stat.ctimeNs}`,
+    identity: fileIdentity(stat),
+    changedAt: stat.ctimeNs,
   }
+}
+
+export async function assertSettingsTargetUnchanged(filePath: string, target: SettingsTarget) {
+  const latest = await resolveSettingsTarget(filePath, target.identity === undefined ? target.path : undefined)
+  if (target.path !== latest.path || target.linkIdentity !== latest.linkIdentity ||
+      target.identity !== latest.identity || target.changedAt !== latest.changedAt) {
+    throw ApiError.conflict('Settings target changed during the update. Reload before retrying.')
+  }
+  assertHeld()
 }
 
 export async function replaceSnapshot(
   { filePath, previous, contents, settingsTarget, beforePublish }: JsonFileUpdate,
   signal?: AbortSignal,
-  verifyParticipants?: () => Promise<void>,
+  verifyParticipants?: (stagedPath: string) => Promise<void>,
 ) {
   signal?.throwIfAborted()
   const target = settingsTarget ?? (isSettingsPath(filePath) ? await resolveSettingsTarget(filePath) : undefined)
@@ -107,15 +133,9 @@ export async function replaceSnapshot(
     await fs.writeFile(tmpFile, contents, { mode: 0o600, flag: 'wx', flush: true })
     staged = true
     if (target?.mode !== undefined) await fs.chmod(tmpFile, target.mode)
-    await verifyParticipants?.()
+    await verifyParticipants?.(tmpFile)
     await assertJsonFileUnchanged(filePath, previous)
-    if (target) {
-      const latest = await resolveSettingsTarget(filePath)
-      if (target.path !== latest.path || target.mode !== latest.mode || target.identity !== latest.identity) {
-        throw ApiError.conflict('Settings target changed during the update. Reload before retrying.')
-      }
-      assertHeld()
-    }
+    if (target) await assertSettingsTargetUnchanged(filePath, target)
     beforePublish?.()
     signal?.throwIfAborted()
     await fs.rename(tmpFile, destination)
@@ -128,13 +148,14 @@ export async function replaceSnapshot(
 /** A provider change needs all participating leases before its first publication. */
 export async function publishJsonFile(
   filePath: string,
-  previous: Buffer | undefined,
+  source: Buffer | JsonFileSnapshot | undefined,
   value: unknown,
   commit: CommitJsonUpdate = replaceSnapshot,
 ): Promise<void> {
+  const { raw: previous, settingsTarget }: JsonFileSnapshot = Buffer.isBuffer(source) ? { raw: source } : source ?? {}
   const contents = Buffer.from(stringifyJsonUpdate(value, previous) + '\n')
   const update: JsonFileUpdate = { filePath, previous, contents }
-  if (isSettingsPath(filePath)) update.settingsTarget = await resolveSettingsTarget(filePath)
+  if (isSettingsPath(filePath)) update.settingsTarget = settingsTarget ?? await resolveSettingsTarget(filePath)
   await commit(update)
 }
 
@@ -156,12 +177,20 @@ async function quarantineInvalidJsonFile(
   label: string,
   reason: string,
   original: Buffer,
+  target?: SettingsTarget,
 ): Promise<void> {
-  const backupPath = `${filePath}.invalid-${Date.now()}-${randomBytes(3).toString('hex')}`
+  const source = target?.path ?? filePath
+  const backupPath = `${source}.invalid-${Date.now()}-${randomBytes(3).toString('hex')}`
   await assertJsonFileUnchanged(filePath, original)
+  if (target) await assertSettingsTargetUnchanged(filePath, target)
   try {
-    await fs.rename(filePath, backupPath)
-    console.warn(`[desktop] Recovered invalid ${label}; moved ${filePath} to ${backupPath}: ${reason}`)
+    await fs.rename(source, backupPath)
+    // A subsequent write recreates the quarantined file with its original mode.
+    if (target) {
+      target.identity = undefined
+      target.changedAt = undefined
+    }
+    console.warn(`[desktop] Recovered invalid ${label}; moved ${source} to ${backupPath}: ${reason}`)
   } catch (error) {
     console.warn(
       `[desktop] Recovered invalid ${label} from ${filePath}, but failed to quarantine it: ${
@@ -186,6 +215,10 @@ export async function readRecoverableJsonFile<T>({
   isVersionField,
   snapshot,
 }: RecoverableJsonFileOptions<T>): Promise<T> {
+  // Pin the destination before reading. An async updater may outlive a link
+  // redirection or a same-content replacement made by a previous client.
+  const target = isSettingsPath(filePath) ? await resolveSettingsTarget(filePath) : undefined
+  if (snapshot && target) snapshot.settingsTarget = target
   let raw: Buffer
   try {
     raw = await fs.readFile(filePath)
@@ -212,13 +245,14 @@ export async function readRecoverableJsonFile<T>({
       label,
       error instanceof Error ? error.message : String(error),
       raw,
+      target,
     )
     return cloneDefault(defaultValue)
   }
 
   const normalized = normalize(parsed, text)
   if (normalized === null) {
-    await quarantineInvalidJsonFile(filePath, label, 'unexpected JSON shape', raw)
+    await quarantineInvalidJsonFile(filePath, label, 'unexpected JSON shape', raw, target)
     return cloneDefault(defaultValue)
   }
 

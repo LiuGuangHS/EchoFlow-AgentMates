@@ -5,6 +5,8 @@ import { createServerTestSandbox, removeTestSandbox } from '../../../scripts/pr/
 import { getSettingsFilePathForSource, updateSettingsForSource } from '../../utils/settings/settings.js'
 import { resetSettingsCache } from '../../utils/settings/settingsCache.js'
 import { ApiError } from '../middleware/errorHandler.js'
+import { getEchoFlowInternalDir } from './echoFlowConfigRoot.js'
+import { ManagedSettingsService } from './managedSettingsService.js'
 import { resetPersistentStorageMigrationsForTests } from './persistentStorageMigrations.js'
 import { publishJsonFile, replaceSnapshot, withJsonFileLease } from './recoverableJsonFile.js'
 import { SettingsService } from './settingsService.js'
@@ -77,6 +79,73 @@ describe.skipIf(process.platform === 'win32')('relative user settings links', ()
     expect(await service.getUserSettings()).toEqual(JSON.parse(saved))
     expect(await fs.readlink(file)).toBe(relative(config, target))
     expect((await fs.stat(target)).mode & 0o777).toBe(0o640)
+    await expectNoStagingFiles()
+  })
+
+  test('a missing direct target is created privately without replacing the link', async () => {
+    await fs.unlink(target)
+    await new SettingsService().updateUserSettings({ model: 'created' })
+    expect(await fs.readlink(file)).toBe(relative(config, target))
+    expect((await fs.stat(target)).mode & 0o777).toBe(0o600)
+    expect(JSON.parse(await fs.readFile(target, 'utf8'))).toEqual({ model: 'created' })
+    await expectNoStagingFiles()
+  })
+
+  test('updates the final file through two relative links and leaves a broken chain alone', async () => {
+    const last = join(shared, 'last.json')
+    await fs.rename(target, last)
+    await fs.symlink('last.json', target)
+    const service = new SettingsService()
+    await service.updateUserSettings({ model: 'nested' })
+    expect(JSON.parse(await fs.readFile(last, 'utf8')).model).toBe('nested')
+    expect((await fs.stat(last)).mode & 0o777).toBe(0o640)
+    await fs.unlink(last)
+    await expect(service.updateUserSettings({ model: 'stale' })).rejects.toThrow()
+    expect(await fs.readlink(file)).toBe(relative(config, target))
+    expect(await fs.readlink(target)).toBe('last.json')
+    expect(await fs.exists(last)).toBe(false)
+    await expectNoStagingFiles()
+  })
+
+  test.each(['direct', 'nested'])('a settings recovery keeps the %s link, mode and malformed bytes', async kind => {
+    const invalid = Buffer.from('{"future":')
+    const destination = kind === 'nested' ? join(shared, 'last.json') : target
+    if (kind === 'nested') {
+      await fs.rename(target, destination)
+      await fs.symlink('last.json', target)
+    }
+    await fs.writeFile(destination, invalid)
+    await new SettingsService().updateUserSettings({ model: 'recovered' })
+    expect((await fs.lstat(file)).isSymbolicLink()).toBe(true)
+    expect(await fs.readlink(file)).toBe(relative(config, target))
+    expect((await fs.stat(target)).mode & 0o777).toBe(0o640)
+    expect(JSON.parse(await fs.readFile(target, 'utf8'))).toEqual({ model: 'recovered' })
+    if (kind === 'nested') expect(await fs.readlink(target)).toBe('last.json')
+    const backups = (await fs.readdir(shared)).filter(name => name.includes('.invalid-'))
+    expect(backups).toHaveLength(1)
+    expect(await fs.readFile(join(shared, backups[0]!))).toEqual(invalid)
+    await expectNoStagingFiles()
+  })
+
+  test('a managed edit cannot publish to an identical replacement made after reading and before staging', async () => {
+    const internal = getEchoFlowInternalDir(config)
+    await fs.mkdir(internal, { recursive: true })
+    const managed = join(internal, 'settings.json')
+    await fs.symlink(relative(internal, target), managed)
+    const other = join(shared, 'other.json')
+    await fs.writeFile(other, original)
+    await fs.chmod(other, 0o640)
+    const next = (await fs.stat(other, { bigint: true })).ino
+    const write = new ManagedSettingsService().updateSettings(async current => {
+      expect(current.model).toBe('initial')
+      await fs.rename(other, target)
+      return { settings: { ...current, model: 'stale' }, result: undefined }
+    })
+    await expect(write).rejects.toMatchObject({ statusCode: 409 })
+    expect(await fs.readlink(managed)).toBe(relative(internal, target))
+    expect((await fs.stat(target, { bigint: true })).ino).toBe(next)
+    expect(await fs.readFile(target, 'utf8')).toBe(original)
+    expect((await fs.readdir(internal)).some(name => name.endsWith('.lock') || name.includes('.tmp.'))).toBe(false)
     await expectNoStagingFiles()
   })
 

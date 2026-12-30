@@ -8,7 +8,8 @@ import { ProvidersIndexSchema } from '../types/provider.js'
 import { getEchoFlowInternalDir } from './echoFlowConfigRoot.js'
 import { ApiError } from '../middleware/errorHandler.js'
 import {
-  assertJsonFileUnchanged, normalizeJsonObject, readOptionalBytes, replaceSnapshot, withJsonFileLease, type JsonFileUpdate,
+  assertJsonFileUnchanged, assertSettingsTargetUnchanged, normalizeJsonObject, readOptionalBytes, replaceSnapshot,
+  resolveSettingsTarget, withJsonFileLease, type JsonFileUpdate, type SettingsTarget,
 } from './recoverableJsonFile.js'
 
 // The index rename is the commit point. An interrupted operation may restore
@@ -18,6 +19,8 @@ const settingsBackup = z.object({
   before: z.string().nullable(),
   beforeHash: digest.nullable(),
   afterHash: digest,
+  // An older receipt has no identity. Null means this participant is still waiting to stage.
+  afterIdentity: digest.nullable().optional(),
 }).strict()
 const receiptSchema = z.object({
   version: z.literal(1),
@@ -41,13 +44,29 @@ function hash(data: Buffer | undefined) {
   return data === undefined ? null : createHash('sha256').update(data).digest('hex')
 }
 
-function backup(update?: JsonFileUpdate) {
+function backup(update?: JsonFileUpdate): z.infer<typeof settingsBackup> | undefined {
   if (!update) return
   return {
     before: update.previous?.toString('base64') ?? null,
     beforeHash: hash(update.previous),
     afterHash: hash(update.contents)!,
+    afterIdentity: null,
   }
+}
+
+function publicationIdentity(target: SettingsTarget, identity: string) {
+  return createHash('sha256').update(JSON.stringify([target.path, target.linkIdentity, identity])).digest('hex')
+}
+
+async function publishedTarget(filePath: string, expected: string | undefined) {
+  const target = await resolveSettingsTarget(filePath)
+  // A byte-only receipt cannot authorize following a replacement link.
+  if (!target.identity || (expected === undefined
+    ? target.linkIdentity !== undefined
+    : publicationIdentity(target, target.identity) !== expected)) {
+    throw ApiError.conflict('Provider settings target changed. Preserve the pending update for inspection.')
+  }
+  return target
 }
 
 function settingsObject(data: Buffer | undefined) {
@@ -73,13 +92,16 @@ async function removeSnapshot(filePath: string, expected: Buffer) {
 }
 
 async function restore(
-  filePath: string, current: Buffer, previous: Buffer | undefined, verify: () => Promise<void>,
+  filePath: string, identity: string | undefined, current: Buffer, previous: Buffer | undefined, verify: () => Promise<void>,
 ) {
+  const target = await publishedTarget(filePath, identity)
   if (previous === undefined) {
     await verify()
-    return removeSnapshot(filePath, current)
+    await assertJsonFileUnchanged(filePath, current)
+    await assertSettingsTargetUnchanged(filePath, target)
+    return unlink(target.path)
   }
-  await replaceSnapshot({ filePath, previous: current, contents: previous }, undefined, verify)
+  await replaceSnapshot({ filePath, settingsTarget: target, previous: current, contents: previous }, undefined, verify)
 }
 
 export async function recoverProviderSettings(root: string): Promise<void> {
@@ -97,6 +119,7 @@ export async function recoverProviderSettings(root: string): Promise<void> {
     }
     const recover = async () => {
       const changes = []
+      let published = true
       for (const key of ['managed', 'user'] as const) {
         const saved = receipt[key]
         if (!saved) continue
@@ -104,18 +127,23 @@ export async function recoverProviderSettings(root: string): Promise<void> {
         const filePath = files[key]
         const data = await readOptionalBytes(filePath)
         const actual = hash(data)
-        if (actual === saved.afterHash && data) changes.push({ filePath, data, before })
-        else if (actual !== saved.beforeHash) throw ApiError.conflict('Settings changed during provider recovery.')
+        if (actual === saved.afterHash && data && saved.afterIdentity !== null) {
+          // A no-op can still have the opening inode if the process stopped
+          // after persisting the receipt but before renaming the settings.
+          if (actual !== saved.beforeHash) changes.push({ filePath, identity: saved.afterIdentity, data, before })
+        } else {
+          if (actual !== saved.beforeHash) throw ApiError.conflict('Settings changed during provider recovery.')
+          published = false
+        }
       }
       // Re-selecting the same index can still change the current model. All
       // requested files already published means that update also completed.
-      const published = changes.length === Number(!!receipt.managed) + Number(!!receipt.user)
       if (current !== receipt.beforeIndex && !published) {
         throw ApiError.conflict('Committed provider settings changed during recovery.')
       }
       if (current !== receipt.afterIndex || !published) {
         for (const change of changes.reverse()) {
-          await restore(change.filePath, change.data, change.before, async () => {
+          await restore(change.filePath, change.identity, change.data, change.before, async () => {
             await assertJsonFileUnchanged(files.receipt, raw)
             await assertJsonFileUnchanged(files.index, index)
           })
@@ -201,41 +229,65 @@ export async function commitProviderSettings(
       (user && user.filePath !== files.user)) throw ApiError.conflict('Provider storage changed.')
   await assertProviderSettingsReady(root)
   if (!managed && !user) return replaceSnapshot(index, signal)
-  const receipt = Buffer.from(JSON.stringify({
+  const transaction = {
     version: 1,
     beforeIndex: hash(index.previous),
     afterIndex: hash(index.contents),
     managed: backup(managed),
     user: backup(user),
-  }))
-  await assertJsonFileUnchanged(files.index, index.previous)
-  await replaceSnapshot({ filePath: files.receipt, previous: undefined, contents: receipt }, signal)
-  const published: JsonFileUpdate[] = []
+  }
+  let receipt: Buffer | undefined
+  const published: { update: JsonFileUpdate; identity: string }[] = []
   try {
-    for (const update of [managed, user]) {
-      if (!update) continue
-      await replaceSnapshot(update, signal)
-      published.push(update)
+    for (const [key, update] of [['managed', managed], ['user', user]] as const) {
+      const saved = transaction[key]
+      if (!update || !saved) continue
+      const target = update.settingsTarget ?? await resolveSettingsTarget(update.filePath)
+      const bound = { ...update, settingsTarget: target }
+      await replaceSnapshot(bound, signal, async stagedPath => {
+        // Persist the staged inode before rename so restart and live rollback
+        // both recognize our publication even if another writer copies its bytes.
+        const staged = await resolveSettingsTarget(stagedPath)
+        if (!staged.identity || staged.linkIdentity) throw ApiError.conflict('Provider settings staging file changed.')
+        saved.afterIdentity = publicationIdentity(target, staged.identity)
+        const next = Buffer.from(JSON.stringify(transaction))
+        await assertJsonFileUnchanged(files.index, index.previous)
+        await replaceSnapshot({ filePath: files.receipt, previous: receipt, contents: next }, signal)
+        receipt = next
+      })
+      published.push({ update: bound, identity: saved.afterIdentity! })
     }
     await replaceSnapshot(index, signal, async () => {
-      for (const update of published) await assertJsonFileUnchanged(update.filePath, update.contents)
+      for (const { update, identity } of published) {
+        await assertJsonFileUnchanged(update.filePath, update.contents)
+        await publishedTarget(update.filePath, identity)
+      }
       await assertJsonFileUnchanged(files.receipt, receipt)
     })
   } catch (error) {
+    if (!receipt) throw error
     let unresolved = false
     const snapshot = published.length ? await rollbackIndexSnapshot(index) : index.previous
     const verify = async () => {
       await assertJsonFileUnchanged(files.receipt, receipt)
       await assertJsonFileUnchanged(files.index, snapshot)
     }
-    for (const update of published.reverse()) {
+    for (const { update, identity } of published.reverse()) {
       // A newer edit belongs to another writer, even if it ignored our lease.
       const data = await readOptionalBytes(update.filePath)
-      if (!data || update.previous?.equals(data)) continue
-      if (data.equals(update.contents)) {
-        await restore(update.filePath, data, update.previous, verify)
+      if (data?.equals(update.contents) && !update.previous?.equals(data)) {
+        await restore(update.filePath, identity, data, update.previous, verify)
         continue
       }
+      // A redirect can hide the whole publication, even when the new file
+      // has no fields in common with it. Keep the receipt for a later retry.
+      if (update.settingsTarget?.linkIdentity) {
+        const current = await resolveSettingsTarget(update.filePath)
+        if (current.linkIdentity !== update.settingsTarget.linkIdentity || current.path !== update.settingsTarget.path) {
+          throw ApiError.conflict('Provider settings link changed during rollback.')
+        }
+      }
+      if (!data || update.previous?.equals(data)) continue
       const overlap = publishedOverlap(settingsObject(update.previous), settingsObject(update.contents), settingsObject(data))
       if (overlap === 'changed') unresolved = true
     }
@@ -246,7 +298,7 @@ export async function commitProviderSettings(
     throw error
   }
   // Cleanup errors cannot undo a committed change or suppress revocations.
-  await removeSnapshot(files.receipt, receipt).catch(() => {
+  await removeSnapshot(files.receipt, receipt!).catch(() => {
     console.warn('[provider] Committed settings. Pending receipt cleanup will retry on recovery.')
   })
 }

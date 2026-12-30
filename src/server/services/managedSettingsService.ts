@@ -83,7 +83,7 @@ export class ManagedSettingsService {
       const { settings, result } = await updater(current)
       assertSupportedSchema(settings, CURRENT_MANAGED_SETTINGS_SCHEMA_VERSION)
       try {
-        await publishJsonFile(filePath, snapshot.raw, settings, commitProvider)
+        await publishJsonFile(filePath, snapshot, settings, commitProvider)
       } catch (error) {
         if (error instanceof ApiError) throw error
         throw ApiError.internal(`Failed to write settings.json: ${error}`)
