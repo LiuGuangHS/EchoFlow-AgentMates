@@ -1482,21 +1482,21 @@ describe('SessionService', () => {
 
     const staleRequest = service.listSessions({ limit: 10, offset: 0 })
     await firstScanStarted
-    await service.renameSession(sessionId, 'Renamed while scanning')
-
-    const freshRequest = service.listSessions({ limit: 10, offset: 0 })
-    await new Promise((resolve) => setTimeout(resolve, 10))
-    expect(scanCount).toBe(2)
-
-    const freshResult = await freshRequest
-    expect(freshResult.sessions[0]?.title).toBe('Renamed while scanning')
-
-    releaseFirstScan()
+    try {
+      await service.renameSession(sessionId, 'Renamed while scanning')
+      // The fresh request must finish while the stale scan is still blocked.
+      const freshResult = await service.listSessions({ limit: 10, offset: 0 })
+      expect(scanCount).toBe(2)
+      expect(freshResult.sessions[0]?.title).toBe('Renamed while scanning')
+    } finally {
+      releaseFirstScan()
+    }
     const staleResult = await staleRequest
     expect(staleResult.sessions[0]?.title).toBe('Original title')
 
     const cachedResult = await service.listSessions({ limit: 10, offset: 0 })
     expect(cachedResult.sessions[0]?.title).toBe('Renamed while scanning')
+    expect(scanCount).toBe(2)
   })
 
   it('should reuse unchanged file summaries after the list response cache is cleared', async () => {
