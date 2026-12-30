@@ -20,11 +20,12 @@ function run(body: string) {
         return [slots[id], next => { slots[id] = typeof next === 'function' ? next(slots[id]) : next }]
       },
       useRef(initial) { const id = cursor++; if (!(id in slots)) slots[id] = { current: initial }; return slots[id] },
-      useMemo: fn => fn(), useCallback: fn => fn, useEffect: () => {},
+      useMemo: fn => fn(), useCallback: fn => fn, useEffect: () => {}, useLayoutEffect: () => {},
     }))
     const alerts = []
     mock.module(${JSON.stringify(import.meta.resolve('react-native'))}, () => ({
       Alert: { alert: (title, message, buttons) => alerts.push({ title, message, buttons }) },
+      AppState: { currentState: 'active', addEventListener: () => ({ remove() {} }) },
       Animated: { View: 'Animated.View', Value: class {} }, PanResponder: { create: () => ({ panHandlers: {} }) },
       Platform: { OS: 'android' }, Pressable: 'Pressable', RefreshControl: 'RefreshControl', ScrollView: 'ScrollView', View: 'View',
     }))
