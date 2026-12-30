@@ -242,6 +242,23 @@ describe('UserMessageEditor', () => {
   })
 
   describe('slash commands and skills', () => {
+    it('keeps a recorded pick across argument edits and permanently drops it on a changed command head', () => {
+      useSettingsStore.setState({ locale: 'en' })
+      const selectedCommand = { kind: 'agent', name: 'debugger' } as const
+      const { onDraftChange, onSubmit } = renderEditor({
+        initialDraft: { ...DRAFT, text: '/agent debugger original', selectedCommand },
+      })
+      setComposerText('/agent debugger changed')
+      expect(vi.mocked(onDraftChange).mock.calls.at(-1)![0].selectedCommand).toEqual(selectedCommand)
+      act(() => {
+        setComposerText('/agent debugger2 changed')
+        expect(vi.mocked(onDraftChange).mock.calls.at(-1)![0].selectedCommand).toBeUndefined()
+        setComposerText('/agent debugger retyped')
+      })
+      fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+      expect(vi.mocked(onSubmit).mock.calls[0]![0].selectedCommand).toBeUndefined()
+    })
+
     function seedSession() {
       useChatStore.setState({
         sessions: {

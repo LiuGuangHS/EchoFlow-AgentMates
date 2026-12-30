@@ -17,6 +17,19 @@ describe('composer attachment payloads', () => {
     Reflect.deleteProperty(window, 'desktopHost')
   })
 
+  it('keeps roles and selection-only paths out of command uploads across draft recovery', () => {
+    const { payload, displayAttachments } = composerMessageAttachments([], [
+      { id: 'a', kind: 'chat-selection', sourceRole: 'assistant', name: 'Answer', path: '', quote: 'question' },
+      { id: 'b', kind: 'code-selection', name: 'app.ts', path: 'src/app.ts', lineStart: 8, quote: 'sample', contextOnly: true },
+    ])
+    expect(payload).toEqual([])
+    expect(displayAttachments).toMatchObject([
+      { referenceKind: 'chat-selection', sourceRole: 'assistant', quote: 'question' },
+      { referencePath: 'src/app.ts', quote: 'sample' },
+    ])
+    expect(displayAttachments[1]?.path).toBeUndefined()
+  })
+
   it('preserves the review preview and directory markers without leaking editor metadata into a retry', () => {
     const review: WorkspaceChatReference = {
       id: 'r', kind: 'code-comment', name: 'app.ts', path: 'src/app.ts', absolutePath: '/repo/src/app.ts',

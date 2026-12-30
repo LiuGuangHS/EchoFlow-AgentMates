@@ -23,6 +23,7 @@ import { registerSideChatSession, unregisterSideChatSession } from '../lib/sideC
 import { decisionIdentity, permissionDecision } from '../../../src/shared/sessionAttentionSnapshot'
 import { bindInboxHost, changeReminder, REMINDER_STORAGE_KEY } from '../features/taskInbox/inboxReminders'
 import { useWorkspaceChatContextStore } from './workspaceChatContextStore'
+import { buildUserMessageResendPayload, createUserMessageEditDraft } from '../components/chat/userMessageEdit'
 import { submitWorkspaceReferences } from '../lib/workspace/reviewNoteDelivery'
 
 const {
@@ -5409,6 +5410,167 @@ describe('chatStore history mapping', () => {
       'user-tool-results-1-block-0',
       'user-tool-results-1-block-1',
     ])
+  })
+
+  describe('selected command materials', () => {
+    const context = [
+      'Referenced workspace context:', '@"src/app.ts:new:L4-L5":', 'Comment: inspect', '  here',
+      '```typescript', '  const icon = "📎"', '  return icon  ', '```',
+      '@"other.ts:L2":', 'Comment: selection only',
+      'Referenced chat context:', 'Assistant message:', '````', 'test ``` example', '', '/audit quoted', '````',
+      'User message:', '```', '  compare  ', '```', '', '',
+    ].join('\n')
+    const selectedCommand = { kind: 'agent', name: 'reviewer', contextLength: context.length } as const
+    const xml = '<command-message>agent</command-message>\n<command-name>/agent</command-name>\n' +
+      '<command-args>reviewer check\n\n<session_references>\nReferences\n[{"sessionId":"previous"}]\n</session_references></command-args>'
+    const commandMaterials = {
+      context,
+      attachments: [
+        { type: 'file' as const, path: '/repo/icons.png', isDirectory: true },
+        { type: 'image' as const, path: '/home/me/uploads/s1/abc.png', name: 'photo.png', mimeType: 'image/png' },
+        { type: 'file' as const, path: '/repo/src/app.ts' },
+      ],
+    }
+    const history: MessageEntry = {
+      type: 'user', id: 'cmd-1', content: xml, selectedCommand, commandMaterials, timestamp: '2026-01-01T00:00:00Z',
+    }
+    const event = {
+      type: 'user_message_replay' as const, messageUuid: history.id,
+      content: '/agent reviewer check', sessionReferences: [{ sessionId: 'previous' }],
+      promptCommand: { xml, selectedCommand, commandMaterials },
+    }
+    const expected = {
+      type: 'user_text', content: event.content, commandInput: event.content,
+      modelContent: xml, selectedCommand, sessionReferences: event.sessionReferences,
+      transcriptMessageId: history.id,
+    }
+
+    it('restores exact quote boundaries, directories and staged images from one XML record', () => {
+      const rows = mapHistoryMessagesToUiMessages([history])
+      expect(rows).toMatchObject([{ ...expected, attachments: [
+        { type: 'file', name: 'icons.png', path: '/repo/icons.png', isDirectory: true },
+        { type: 'image', name: 'photo.png', path: '/home/me/uploads/s1/abc.png' },
+        {
+          path: '/repo/src/app.ts', referencePath: 'src/app.ts', diffSide: 'new', lineStart: 4, lineEnd: 5,
+          note: 'inspect\n  here', quote: '  const icon = "📎"\n  return icon  ',
+        },
+        { referencePath: 'other.ts', lineStart: 2, note: 'selection only' },
+        { referenceKind: 'chat-selection', sourceRole: 'assistant', quote: 'test ``` example\n\n/audit quoted' },
+        { referenceKind: 'chat-selection', sourceRole: 'user', quote: '  compare  ' },
+      ] }])
+      if (rows[0]?.type !== 'user_text') throw new Error('missing command')
+      expect(rows[0].attachments?.[3]?.path).toBeUndefined()
+      expect(rows[0].attachments?.[4]?.path).toBeUndefined()
+    })
+
+    it('rebuilds a selected command from disk through the editor without promoting context-only quotes to uploads', () => {
+      const [row] = mapHistoryMessagesToUiMessages([history])
+      if (row?.type !== 'user_text') throw new Error('missing command')
+      const draft = createUserMessageEditDraft(row)
+      expect(draft.text).toBe(event.content)
+      expect(draft.selectedCommand).toEqual({ kind: 'agent', name: 'reviewer' })
+      const labels = { contextReferencesOnly: () => 'context only' }
+      const payload = buildUserMessageResendPayload(draft, labels)
+      expect(payload?.content).toBe(context + event.content)
+      expect(payload?.options.selectedCommand).toEqual(selectedCommand)
+      expect(payload?.options.sessionReferences).toEqual(event.sessionReferences)
+      expect(payload?.attachments).toMatchObject(commandMaterials.attachments)
+      expect(payload?.options.displayAttachments).toMatchObject(row.attachments!)
+      expect(payload?.droppedAttachmentCount).toBe(0)
+
+      // Removing the first quote must also drop its upload and change the UTF-16 offset.
+      const remaining = context.replace(context.slice(context.indexOf('@"'), context.indexOf('@"other.ts')), '')
+      const reduced = buildUserMessageResendPayload({
+        ...draft, attachments: draft.attachments.filter(file => file.referencePath !== 'src/app.ts'),
+      }, labels)
+      expect(reduced?.content).toBe(remaining + event.content)
+      expect(reduced?.options.selectedCommand?.contextLength).toBe(remaining.length)
+      expect(reduced?.attachments).toMatchObject(commandMaterials.attachments.slice(0, 2))
+    })
+
+    it('does not bind an ambiguous basename, stale selection, automation or plain XML to a file', () => {
+      const items = ['/a/src/app.ts', '/b/src/app.ts'].map(path => ({ type: 'file' as const, path }))
+      const [row] = mapHistoryMessagesToUiMessages([{ ...history, commandMaterials: { context, attachments: items } }])
+      if (row?.type !== 'user_text') throw new Error('missing command')
+      expect(row.attachments?.slice(0, 2)).toMatchObject(items)
+      expect(row.attachments?.[2]?.path).toBeUndefined()
+      for (const override of [
+        { selectedCommand: undefined }, { selectedCommand: { ...selectedCommand, contextLength: 1 } },
+        { collaboration: { sourceSessionId: 'other' } }, { isSidechain: true }, { bodyTruncated: true },
+        { content: [xml, xml].map(text => ({ type: 'text', text })) },
+      ]) {
+        const [plain] = mapHistoryMessagesToUiMessages([{ ...history, ...override }])
+        expect(plain).not.toHaveProperty('selectedCommand')
+        expect(plain).not.toHaveProperty('attachments')
+      }
+    })
+
+    it('gives an identified live echo the same editable input and materials as a cold read', () => {
+      useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession() } })
+      const receive = () => useChatStore.getState().handleServerMessage(TEST_SESSION_ID, event)
+      receive()
+      receive()
+      const [cold] = mapHistoryMessagesToUiMessages([history])
+      if (cold?.type !== 'user_text') throw new Error('missing command')
+      expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.messages).toMatchObject([
+        { ...expected, attachments: cold.attachments },
+      ])
+    })
+
+    it('never matches a same-text peer command with different context or session references by text alone', () => {
+      const [cold] = mapHistoryMessagesToUiMessages([history])
+      if (cold?.type !== 'user_text') throw new Error('missing command')
+      const pending = {
+        ...cold, id: 'local', awaitingReplay: true, transcriptMessageId: undefined, commandInput: undefined,
+        modelContent: '@"/repo/src/app.ts" ' + context + event.content,
+      }
+      for (const changed of [
+        { sessionReferences: [{ sessionId: 'other' }] },
+        { attachments: cold.attachments?.map(file => file.sourceRole ? { ...file, quote: 'edited' } : file) },
+        { attachments: cold.attachments?.slice(1) },
+      ]) {
+        const rows = appendReplayedUserMessage(
+          [{ ...pending, ...changed }], event.content, 2, event.sessionReferences, undefined, undefined,
+          event.messageUuid, undefined, undefined, event.promptCommand,
+        )
+        expect(rows).toMatchObject([{ id: 'local', awaitingReplay: true }, expected])
+      }
+      const confirmed = appendReplayedUserMessage(
+        [pending], event.content, 2, event.sessionReferences, undefined, undefined,
+        event.messageUuid, undefined, undefined, event.promptCommand,
+      )
+      expect(confirmed).toMatchObject([{ ...expected, id: 'local' }])
+    })
+
+    it('ignores command materials if the replay references differ from the recorded XML', () => {
+      const rows = appendReplayedUserMessage(
+        [], event.content, 3, [{ sessionId: 'different' }], undefined, undefined,
+        'peer', undefined, undefined, event.promptCommand,
+      )
+      expect(rows[0]).not.toHaveProperty('selectedCommand')
+      expect(rows[0]).not.toHaveProperty('modelContent')
+      expect(rows[0]).not.toHaveProperty('attachments')
+    })
+
+    it('confirms one queued selection without replacing the original image or claiming a different turn', () => {
+      const data = 'data:image/png;base64,YQ=='
+      const optimistic: UIMessage = {
+        id: 'queued', type: 'user_text', timestamp: 1, selectedCommand, awaitingReplay: true,
+        content: event.content, modelContent: '@"/repo/src/app.ts" ' + context + event.content,
+        sessionReferences: event.sessionReferences,
+        attachments: [{ type: 'image', name: 'photo.png', data }],
+      }
+      const first = appendReplayedUserMessage(
+        [optimistic], event.content, 2, event.sessionReferences, undefined, undefined,
+        event.messageUuid, 'queued', undefined, event.promptCommand,
+      )
+      expect(first).toMatchObject([{ ...expected, id: 'queued', attachments: [{ data }] }])
+      const second = appendReplayedUserMessage(
+        first, event.content, 3, event.sessionReferences, undefined, undefined,
+        'cmd-2', undefined, undefined, event.promptCommand,
+      )
+      expect(second).toMatchObject([expected, { ...expected, transcriptMessageId: 'cmd-2' }])
+    })
   })
 
   it('restores slash-command metadata as readable history while skipping malformed breadcrumbs', () => {

@@ -8,7 +8,7 @@ import { getSessionReferences } from '@/lib/composerMentions'
 import { isInlineImageAttachment } from '../../../../src/shared/attachmentReferences'
 import { supportsClaudeXHigh } from '../../../../src/shared/runtimeModes'
 import { hasWorkflowKeyword } from '../../../../src/utils/workflows/keyword'
-import { expandCapabilityPills, withSessionMentions } from './userMessageEdit'
+import { expandCapabilityPills, hasUploadSource, toWorkspaceReference, withSessionMentions } from './userMessageEdit'
 import { isComposerReferenceVisible, isComposerSlashCommandVisible } from '@/lib/composerCapabilityVisibility'
 import { useState, useRef, useEffect, useCallback, useMemo, useId } from 'react'
 import { useShallow } from 'zustand/react/shallow'
@@ -757,17 +757,28 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
     if (!composerPrefill || !activeTabId || !ownsEditor()) return
     if (useChatStore.getState().sessions[activeTabId]?.composerPrefill !== composerPrefill) return
     // Recovery may finish before this editor mounts with a newer saved draft.
-    // Keep explicit replacements, same-text file refreshes and appends working.
+    // A typed slash line and a menu pick can have identical text. Only refresh
+    // same-text files when both drafts also agree on the recorded selection.
     if (!composerPrefill.mode) {
       const current = currentComposerDraft(activeTabId)
-      if (current && (current.input !== composerPrefill.text || current.mentions?.length ||
+      if (current && (current.input !== composerPrefill.text ||
+          current.selectedCommand?.kind !== composerPrefill.selectedCommand?.kind ||
+          current.selectedCommand?.name !== composerPrefill.selectedCommand?.name || current.mentions?.length ||
           current.attachments.length || current.workspaceReferences?.length || current.agentTeam)) return
     }
 
-    const nextAttachments = (composerPrefill.attachments ?? [])
-      .filter((attachment) => attachment.path || attachment.data)
-      .map((attachment, index) => ({
-        id: `composer-prefill-${composerPrefill.nonce}-${index}`,
+    const uploads: Attachment[] = []
+    const references: WorkspaceChatReference[] = []
+    for (const [index, attachment] of (composerPrefill.attachments ?? []).entries()) {
+      const id = `composer-prefill-${composerPrefill.nonce}-${index}`
+      const reference = toWorkspaceReference(attachment, id, composerPrefill.mode === undefined)
+      if (reference) {
+        references.push(reference)
+        continue
+      }
+      if (!hasUploadSource(attachment)) continue
+      uploads.push({
+        id,
         name: attachment.name,
         type: attachment.type,
         mimeType: attachment.mimeType,
@@ -781,11 +792,8 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
         hunkId: attachment.hunkId,
         note: attachment.note,
         quote: attachment.quote,
-      }))
-    const contextAttachments = nextAttachments.filter((attachment) => attachment.type === 'file' && attachment.path && (
-      attachment.lineStart || attachment.note?.trim() || attachment.quote?.trim() || attachment.diffSide || attachment.hunkId
-    ))
-    const uploads = nextAttachments.filter((attachment) => !contextAttachments.includes(attachment))
+      })
+    }
 
     if (composerPrefill.mode === 'append') {
       setComposerAttachments((previous) => [...previous, ...uploads])
@@ -804,13 +812,7 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
       restoreTeamSelection(composerPrefill.agentTeam)
       clearWorkspaceReferences(activeTabId)
     }
-    for (const attachment of contextAttachments) {
-      addWorkspaceReference(activeTabId, {
-        ...attachment,
-        path: attachment.path!,
-        kind: attachment.diffSide || attachment.hunkId ? 'code-comment' : attachment.lineStart ? 'code-selection' : 'file',
-      })
-    }
+    for (const reference of references) addWorkspaceReference(activeTabId, reference)
     setPlusMenuOpen(false)
     setSlashMenuOpen(false)
     setFileSearchOpen(false)
@@ -1433,7 +1435,13 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
     // Agent Team armed in the + menu: the model gets the team instruction, the
     // bubble keeps what the user typed.
     const sendAsTeam = agentTeamArmed && !isMemberSession
-    const { payload, displayAttachments } = composerMessageAttachments(attachments, workspaceReferences)
+    const context = sendAsTeam ? withAgentTeamRequest(workspaceReferencePrompt) : workspaceReferencePrompt
+    const contentForModel = [context, prompt].filter(Boolean).join('\n\n')
+    const prefix = context ? context + '\n\n' : ''
+    const selectedCommand = picked && !sendAsTeam && !isMemberSession && !isLean && !boundEngine && !native
+      ? { ...picked, ...(prefix && { contextLength: prefix.length }) }
+      : undefined
+    const { payload, displayAttachments } = composerMessageAttachments(attachments, workspaceReferences, selectedCommand)
     if (engineState === 'active' && !sessionState?.antigravity?.image && payload.some(isInlineImageAttachment)) {
       useUIStore.getState().addToast({ type: 'info', message: t('settings.runtime.antigravity.imageUnsupported') })
       return
@@ -1444,12 +1452,6 @@ function SessionComposer({ variant = 'default', compact = false, sessionId, visi
       })
       return
     }
-    const context = sendAsTeam ? withAgentTeamRequest(workspaceReferencePrompt) : workspaceReferencePrompt
-    const contentForModel = [context, prompt].filter(Boolean).join('\n\n')
-    const prefix = context ? context + '\n\n' : ''
-    const selectedCommand = picked && !sendAsTeam && !isMemberSession && !isLean && !boundEngine && !native
-      ? { ...picked, ...(prefix && { contextLength: prefix.length }) }
-      : undefined
     const displayContent = text || (
       workspaceReferences.length > 0
         ? t('chat.contextReferencesOnly', { count: workspaceReferences.length })

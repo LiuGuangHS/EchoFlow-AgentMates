@@ -296,6 +296,25 @@ describe('workspaceChatContextStore', () => {
       expect(references()[0]!.absolutePath).toBe('/repo/a.pdf')
     })
 
+    it('distinguishes restored indentation without changing how ordinary quotes deduplicate', () => {
+      const store = useWorkspaceChatContextStore.getState()
+      for (const quote of ['return result', '  return result  ']) {
+        store.addReference('main', { ...comment, quote, preserveWhitespace: true })
+        store.addReference('ordinary', { ...comment, quote })
+      }
+      expect(references().map(ref => ref.quote)).toEqual(['return result', '  return result  '])
+      expect(references('ordinary')).toHaveLength(1)
+      expect(notes()).toEqual([])
+    })
+
+    it('keeps a context-only selection separate from an identically located file upload', () => {
+      const store = useWorkspaceChatContextStore.getState()
+      const selection = { kind: 'code-selection' as const, name: 'a.ts', path: 'src/a.ts', lineStart: 3, quote: 'run()' }
+      store.addReference('main', { ...selection, absolutePath: '/repo/src/a.ts' })
+      store.addReference('main', { ...selection, contextOnly: true })
+      expect(references()).toMatchObject([{ absolutePath: '/repo/src/a.ts' }, { contextOnly: true }])
+    })
+
     it('keeps long code and chat selections independently removable across sources', () => {
       const store = useWorkspaceChatContextStore.getState()
       const selection = { kind: 'chat-selection' as const, name: 'Selection', path: '', messageId: 'm:1' }
@@ -401,6 +420,20 @@ describe('workspaceChatContextStore', () => {
     expect(prompt).toContain('```tsx\nconst value = 1\nreturn value\n```')
     expect(prompt).not.toContain('Comment:')
   })
+
+  it.each(['code-comment', 'code-selection', 'chat-selection'] as const)(
+    'preserves both edges of a restored %s quote and trims an ordinary one', kind => {
+      const quote = '  let x = 1\n    next()  '
+      const reference = {
+        id: 'original', kind, name: 'app.ts', path: 'src/app.ts', lineStart: 2, lineEnd: 3, quote,
+        sourceRole: 'assistant' as const,
+      }
+      const opening = kind === 'chat-selection' ? '```' : '```typescript'
+      expect(formatWorkspaceReferencePrompt([reference])).toContain(opening + '\n' + quote.trim() + '\n```')
+      expect(formatWorkspaceReferencePrompt([{ ...reference, preserveWhitespace: true }]))
+        .toContain(opening + '\n' + quote + '\n```')
+    },
+  )
 
   it('keeps an embedded code fence inside a selected chat message', () => {
     const quote = 'Compare `a` with\n```ts\nconst b = 2\n```'

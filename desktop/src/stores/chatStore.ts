@@ -21,14 +21,16 @@ import { checkUserMessageBudget, userMessageFrame } from '../lib/userMessageBudg
 import { randomRequestId } from '../lib/requestId'
 import { getPhoneWorkspace, type PhoneWorkspace } from '@/lib/phoneWorkspace'
 import { PHONE_MESSAGE_LIMIT_BYTES } from '../../../src/shared/phoneWorkspace'
-import { getCommandMetadata, shouldHideCommandMetadataContent } from '../../../src/utils/commandMetadata'
+import { getCommandMetadata, readStoredPromptCommand, shouldHideCommandMetadataContent } from '../../../src/utils/commandMetadata'
 import { hasWorkflowKeyword } from '../../../src/utils/workflows/keyword'
 import { ASK_USER_QUESTION_CLARIFY_WITH_QUESTIONS_PREFIX, ASK_USER_QUESTION_EXPIRED_ANSWER_PREFIX } from '../../../src/constants/messages'
 import { sessionsApi, type CreateSessionRepositoryOptions, type SessionHistoryPage } from '../api/sessions'
 import { ApiError, ApiResponseParseError } from '../api/client'
 import { subagentsApi } from '../api/subagents'
 import { parseExpertiseSelection, type ExpertiseSelection } from '../../../src/shared/expertise'
-import { matchPromptCommand, type PromptCommandSelection } from '../../../src/shared/promptCommand'
+import {
+  matchPromptCommand, parsePromptCommandContext, type PromptCommandMaterials, type PromptCommandSelection,
+} from '../../../src/shared/promptCommand'
 import { teamStopTarget } from '../../../src/shared/stopTarget'
 import { parseGoalCommandOutput } from '../../../src/shared/goalCommandOutput'
 import { useTeamPlanStore } from './teamPlanStore'
@@ -2353,19 +2355,33 @@ function mergeRestoredTerminalGoalEvents(
     : messages
 }
 
+function optimisticPromptBody(message: Pick<Extract<UIMessage, { type: 'user_text' }>,
+  'content' | 'modelContent' | 'commandInput' | 'selectedCommand'>) {
+  if (message.commandInput) return message.commandInput
+  const input = message.modelContent ?? message.content
+  if (!message.selectedCommand) return input
+  const prompt = extractLeadingFileReferences(input).content
+  const selection = matchPromptCommand(prompt, message.selectedCommand)
+  return selection ? prompt.slice(selection.contextLength ?? 0) : input
+}
+
+function samePromptReferences(
+  first: RestoredUserDisplay['sessionReferences'] = [],
+  second: RestoredUserDisplay['sessionReferences'] = [],
+) {
+  return first.length === second.length && first.every((ref, index) => ref.sessionId === second[index]?.sessionId)
+}
+
 function matchesRestoredCommand(
   live: Extract<UIMessage, { type: 'user_text' }>,
   restored: Extract<UIMessage, { type: 'user_text' }>,
 ): boolean {
   if (!restored.commandInput || live.commandInput) return false
   // CLI formatting trims the separator before the arguments. Keep the body comparison strict.
-  const input = (live.modelContent ?? live.content).trim().replace(/^(\/\S+) +/, '$1 ')
+  const input = optimisticPromptBody(live).trim().replace(/^(\/\S+) +/, '$1 ')
   if (input.replace(/\r\n/g, '\n') !== restored.commandInput.replace(/\r\n/g, '\n')) return false
-  const references = live.sessionReferences
-  return !references || !restored.sessionReferences || (
-    references.length === restored.sessionReferences.length &&
-    references.every((reference, index) => reference.sessionId === restored.sessionReferences?.[index]?.sessionId)
-  )
+  return !live.sessionReferences || !restored.sessionReferences ||
+    samePromptReferences(live.sessionReferences, restored.sessionReferences)
 }
 
 /** A replay carries the visible command. Only its own transcript row can supply the rewind text. */
@@ -2377,6 +2393,10 @@ function restoredUserInput(message: UIMessage, restored: UIMessage | undefined) 
   return {
     ...(expertise && { expertise }),
     ...(commandInput && { commandInput, modelContent: restored.modelContent }),
+    ...(commandInput && restored.selectedCommand && {
+      selectedCommand: restored.selectedCommand,
+      attachments: message.attachments?.length ? message.attachments : restored.attachments,
+    }),
     ...(commandInput && !message.sessionReferences && restored.sessionReferences && {
       sessionReferences: restored.sessionReferences,
     }),
@@ -4937,25 +4957,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         : options?.displayContent?.trim() || content.trim()
     const modelFacingContent = buildModelContent(content, attachments)
     const visibleAttachments = options?.displayAttachments ?? attachments
-    const uiAttachments: UIAttachment[] | undefined =
-      visibleAttachments && visibleAttachments.length > 0
-        ? visibleAttachments.map((a) => ({
-            type: a.type,
-            name: a.name || a.path || a.mimeType || a.type,
-            path: a.path,
-            data: a.data,
-            mimeType: a.mimeType,
-            isDirectory: a.isDirectory,
-            lineStart: a.lineStart,
-            lineEnd: a.lineEnd,
-            diffSide: a.diffSide,
-            hunkId: a.hunkId,
-            note: a.note,
-            quote: a.quote,
-            referenceKind: a.referenceKind,
-            selectionNumber: a.selectionNumber,
-          }))
-        : undefined
+    const uiAttachments = mapQueuedDisplayAttachments(visibleAttachments)
 
     const taskStore = useCLITaskStore.getState()
     const sessionTasks = taskStore.sessionId === sessionId ? taskStore.tasks : []
@@ -4997,6 +4999,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       newMessages.push({
         id: userMessageId,
         type: 'user_text',
+        ...(frame.selectedCommand && { selectedCommand: frame.selectedCommand }),
         ...(options?.sessionReferences?.length ? { sessionReferences: options.sessionReferences } : {}),
         ...(frame.expertise && { expertise: frame.expertise }),
         content: userFacingContent,
@@ -8186,6 +8189,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           const messages = appendReplayedUserMessage(
             baseMessages, msg.content, Date.now(), msg.sessionReferences, msg.collaboration,
             msg.scheduledTask, msg.messageUuid, matchId, msg.expertise ?? rejected?.expertise,
+            msg.promptCommand,
           )
           // Older servers can replay a phone prompt without a tagged status.
           // Retire only the local bubble that actually acquired this SDK ID.
@@ -10249,6 +10253,60 @@ type RestoredUserDisplay = {
   content: string
   attachments?: UIAttachment[]
   modelContent?: string
+  commandInput?: string
+  selectedCommand?: PromptCommandSelection
+}
+
+function commandAttachments(materials: PromptCommandMaterials | undefined): UIAttachment[] {
+  const files: UIAttachment[] = (materials?.attachments ?? []).map(file => ({
+    ...file, name: file.name || attachmentName(file.path),
+  }))
+  if (!materials?.context) return files
+  const references: UIAttachment[] = []
+  for (const reference of parsePromptCommandContext(materials.context) ?? []) {
+    if ('sourceRole' in reference) {
+      references.push({
+        type: 'file', referenceKind: 'chat-selection', ...reference,
+        name: reference.sourceRole === 'assistant' ? t('chat.assistantMessageReference') : t('chat.userMessageReference'),
+      })
+      continue
+    }
+    // A quoted location identifies text. Only a separately selected file can
+    // supply an upload path, even if two projects contain the same filename.
+    const { path: referencePath, ...range } = parseWorkspaceReferenceLocation(reference.location)
+    const candidates = files.filter(file => file.type === 'file' && !file.isDirectory &&
+      pathsReferToSameFile(file.path, referencePath))
+    const file = candidates.length === 1 ? candidates[0] : candidates.find(item => item.path === referencePath)
+    if (file) files.splice(files.indexOf(file), 1)
+    references.push({
+      type: 'file', name: getReferenceName(referencePath), ...file, referencePath, ...range,
+      note: reference.note, quote: reference.quote,
+    })
+  }
+  return [...files, ...references]
+}
+
+function commandHistoryDisplay(msg: Pick<MessageEntry, 'content' | 'selectedCommand' | 'commandMaterials' |
+  'sessionReferences' | 'collaboration' | 'scheduledTask' | 'isSidechain' | 'parentToolUseId' | 'bodyTruncated'>): RestoredUserDisplay | undefined {
+  const command = getCommandMetadata(msg.content, splitSessionReferenceContext)
+  if (!command) return
+  const selection = !msg.collaboration && !msg.scheduledTask && !msg.isSidechain && !msg.parentToolUseId && !msg.bodyTruncated
+    ? readStoredPromptCommand(msg.content, msg) : undefined
+  const attachments = commandAttachments(selection?.commandMaterials)
+  if (Array.isArray(msg.content)) {
+    for (const block of msg.content as UserHistoryBlock[]) {
+      if (block?.type === 'image') attachments.push(normalizeHistoryImageAttachment(block))
+      if (block?.type === 'file') attachments.push({ type: 'file', name: block.name || 'file' })
+    }
+  }
+  // Nested references belong to the edit draft, not the session's read grants.
+  const references = normalizeSessionReferences(msg.sessionReferences ?? command.sessionReferences)
+  return {
+    content: command.displayText, commandInput: command.displayText, modelContent: command.rawText,
+    ...(selection && { selectedCommand: selection.selectedCommand }),
+    ...(attachments.length && { attachments }),
+    ...(references.length && { sessionReferences: references }),
+  }
 }
 
 export function extractRestoredUserDisplay(text: string): RestoredUserDisplay {
@@ -10334,12 +10392,32 @@ function collapseWhitespaceRuns(text: string): string {
   return text.replace(/\s+/g, ' ').trim()
 }
 
+function sameCommandAttachment(recorded: UIAttachment, current: UIAttachment) {
+  if (recorded.type !== current.type || !!recorded.isDirectory !== !!current.isDirectory ||
+      recorded.referenceKind !== current.referenceKind || recorded.sourceRole !== current.sourceRole ||
+      recorded.lineStart !== current.lineStart ||
+      (recorded.lineEnd ?? recorded.lineStart) !== (current.lineEnd ?? current.lineStart) ||
+      recorded.diffSide !== current.diffSide || recorded.quote !== current.quote || recorded.note !== current.note) return false
+  if (recorded.path || current.path) return replayAttachmentMatchesCurrent(recorded, current)
+  return recorded.referencePath === current.referencePath
+}
+
 function replayMatchesCurrentUserMessage(
-  message: Pick<Extract<UIMessage, { type: 'user_text' }>, 'content' | 'modelContent' | 'commandInput' | 'attachments'>,
+  message: RestoredUserDisplay,
   replayDisplay: RestoredUserDisplay,
   replayModelContent: string,
 ): boolean {
-  const storedModelContent = (message.commandInput ?? message.modelContent ?? message.content).trim()
+  if (replayDisplay.selectedCommand) {
+    const selected = message.selectedCommand
+    const recorded = replayDisplay.attachments ?? []
+    const current = message.attachments ?? []
+    if (!selected || selected.kind !== replayDisplay.selectedCommand.kind ||
+        selected.name !== replayDisplay.selectedCommand.name ||
+        !samePromptReferences(message.sessionReferences, replayDisplay.sessionReferences) ||
+        current.length !== recorded.length ||
+        (current.length && !replayAttachmentsMatchCurrent(recorded, current, sameCommandAttachment))) return false
+  }
+  const storedModelContent = optimisticPromptBody(message).trim()
   // History can hydrate a guide before its delayed replay arrives. It retains
   // the image source/resize notes in modelContent, whereas replay comparison
   // already strips them. Normalize both sides without changing the stored
@@ -10415,7 +10493,9 @@ export function reconcileFirstDraft(
   const draft = workspace.getPendingFirstDraft(sessionId)
   if (!draft || session.isPreparingTurn) return
   const submitted = typeof draft.pendingFirstSend === 'string' ? draft.pendingFirstSend : draft.input
-  const { payload, displayAttachments } = composerMessageAttachments(draft.attachments, draft.workspaceReferences)
+  const { payload, displayAttachments } = composerMessageAttachments(
+    draft.attachments, draft.workspaceReferences, draft.selectedCommand,
+  )
   const modelContent = buildModelContent(submitted, payload)
   // History projects paths and annotated context as files, while the live
   // bubble keeps relative labels and display-only selections.
@@ -10480,6 +10560,7 @@ export function appendReplayedUserMessage(
   /** An explicit null records a known mismatch and disables text fallback. */
   receiptId?: string | null,
   expertise?: ExpertiseSelection,
+  promptCommand?: Extract<ServerMessage, { type: 'user_message_replay' }>['promptCommand'],
 ): UIMessage[] {
   if (transcriptMessageId && messages.some(message =>
     message.type === 'user_text' && message.transcriptMessageId === transcriptMessageId)) return messages
@@ -10491,11 +10572,15 @@ export function appendReplayedUserMessage(
   // optimistic message never had. Normalize them away (same as the history
   // mapping) so the dedupe below can match the already-rendered message instead
   // of appending the raw prompt — paths and all — as a duplicate bubble.
-  const sanitized = stripGeneratedImageMetadataLines(content) || content.trim()
-  const parsed = extractRestoredUserDisplay(sanitized)
+  const replay = promptCommand && transcriptMessageId && !collaboration
+    ? commandHistoryDisplay({ ...promptCommand, content: promptCommand.xml }) : undefined
+  const command = replay?.selectedCommand && replay.content === content &&
+    samePromptReferences(sessionReferences, replay.sessionReferences) ? replay : undefined
+  const sanitized = command ? content : stripGeneratedImageMetadataLines(content) || content.trim()
+  const parsed = command ?? extractRestoredUserDisplay(sanitized)
   const references = normalizeSessionReferences(sessionReferences ?? parsed.sessionReferences)
   const displayContent = parsed.content.trim()
-  const modelContent = parsed.modelContent ?? sanitized
+  const modelContent = command?.commandInput ?? parsed.modelContent ?? sanitized
   const currentTurnUserIndex = receiptId === undefined
     ? findCurrentTurnUserMessageIndex(messages, modelContent, parsed, transcriptMessageId)
     : messages.findIndex(message => message.id === receiptId && message.type === 'user_text' && (message.optimisticQueued || message.awaitingReplay))
@@ -10510,7 +10595,13 @@ export function appendReplayedUserMessage(
           (transcriptMessageId && !optimisticMessage.transcriptMessageId))) {
       const { optimisticQueued: _optimisticQueued, awaitingReplay: _awaitingReplay, ...confirmedMessage } = optimisticMessage
       const imageCount = confirmedMessage.attachments?.filter(isInlineImageAttachment).length
-      if (transcriptMessageId && imageCount && !collaboration) {
+      if (command) {
+        confirmedMessage.commandInput = command.commandInput
+        confirmedMessage.modelContent = command.modelContent
+        confirmedMessage.selectedCommand = command.selectedCommand
+        if (!confirmedMessage.attachments?.length) confirmedMessage.attachments = command.attachments
+        if (!confirmedMessage.sessionReferences?.length && references.length) confirmedMessage.sessionReferences = references
+      } else if (transcriptMessageId && imageCount && !collaboration) {
         const replay = content.replace(/\r\n?/g, '\n').trim()
         const body = stripGeneratedImageMetadataLines(replay, imageCount)
         if (body !== replay || body === IMAGE_ONLY_REPLAY_FALLBACK) {
@@ -10539,6 +10630,7 @@ export function appendReplayedUserMessage(
       ...expertiseSnapshot(expertise),
       ...(parsed.modelContent ? { modelContent: parsed.modelContent } : {}),
       ...(parsed.attachments ? { attachments: parsed.attachments } : {}),
+      ...(command && { commandInput: command.commandInput, selectedCommand: command.selectedCommand }),
       timestamp,
     },
   ]
@@ -10573,6 +10665,7 @@ function appendOptimisticQueuedUserMessage(
       content: displayContent,
       ...(message.sessionReferences?.length ? { sessionReferences: message.sessionReferences } : {}),
       ...(message.expertise && { expertise: message.expertise }),
+      ...(message.selectedCommand && { selectedCommand: message.selectedCommand }),
       ...(modelContent && modelContent !== displayContent ? { modelContent } : {}),
       ...(attachments ? { attachments } : {}),
       timestamp,
@@ -10597,6 +10690,8 @@ function mapQueuedDisplayAttachments(attachments?: AttachmentRef[]): UIAttachmen
     note: attachment.note,
     quote: attachment.quote,
     referenceKind: attachment.referenceKind,
+    sourceRole: attachment.sourceRole,
+    referencePath: attachment.referencePath,
     selectionNumber: attachment.selectionNumber,
   }))
 }
@@ -10763,25 +10858,12 @@ export function mapHistoryMessagesToUiMessages(
     // and stays visible.
     if (msg.type === 'user' && isTaskNotificationContent(msg.content)) continue
     if (msg.type === 'user') {
-      const command = getCommandMetadata(msg.content, splitSessionReferenceContext)
+      const command = commandHistoryDisplay(msg)
       if (command) {
-        // Keep the nested IDs local to this draft. Server history references also grant read access.
-        const references = normalizeSessionReferences(msg.sessionReferences ?? command.sessionReferences)
-        const attachments: UIAttachment[] = []
-        if (Array.isArray(msg.content)) {
-          for (const block of msg.content as UserHistoryBlock[]) {
-            if (block?.type === 'image') attachments.push(normalizeHistoryImageAttachment(block))
-            if (block?.type === 'file') attachments.push({ type: 'file', name: block.name || 'file' })
-          }
-        }
         uiMessages.push({
           id: msg.id || nextId(),
           type: 'user_text',
-          content: command.displayText,
-          commandInput: command.displayText,
-          modelContent: command.rawText,
-          ...(attachments.length ? { attachments } : {}),
-          ...(references.length ? { sessionReferences: references } : {}),
+          ...command,
           ...(msg.collaboration ? { collaboration: msg.collaboration } : {}),
           ...(validScheduledTaskTrigger(msg.scheduledTask) ? { scheduledTask: msg.scheduledTask } : {}),
           ...expertiseSnapshot(msg.expertise),

@@ -21,6 +21,8 @@ export type WorkspaceChatReference = {
   kind: WorkspaceChatReferenceKind
   path: string
   absolutePath?: string
+  /** The displayed location has no file binding and belongs only in the prompt. */
+  contextOnly?: boolean
   name: string
   isDirectory?: boolean
   lineStart?: number
@@ -33,6 +35,8 @@ export type WorkspaceChatReference = {
   version?: number
   note?: string
   quote?: string
+  /** Recovered quotes already contain the exact text from the original turn. */
+  preserveWhitespace?: boolean
   sourceRole?: 'user' | 'assistant'
   messageId?: string
 }
@@ -84,6 +88,7 @@ function getReferenceDedupKey(reference: Omit<WorkspaceChatReference, 'id'>) {
   return JSON.stringify([
     reference.kind,
     reference.path,
+    !!reference.contextOnly,
     reference.oldPath ?? '',
     reference.source ? reviewSourceKey(reference.source) : '',
     reference.snapshot ?? '',
@@ -94,7 +99,7 @@ function getReferenceDedupKey(reference: Omit<WorkspaceChatReference, 'id'>) {
     reference.diffSide ?? '',
     reference.hunkId ?? '',
     reference.note?.trim() ?? '',
-    reference.snapshot ? reference.quote : reference.quote?.trim() ?? '',
+    reference.snapshot || reference.preserveWhitespace ? reference.quote : reference.quote?.trim() ?? '',
   ])
 }
 
@@ -159,7 +164,7 @@ export function formatWorkspaceReferencePrompt(references: WorkspaceChatReferenc
             const fence = getFenceForQuote(reference.quote)
             const languageHint = getLanguageHint(reference)
             parts.push(`${fence}${languageHint}`)
-            parts.push(isReviewReference(reference) ? reference.quote : reference.quote.trim())
+            parts.push(reference.preserveWhitespace || isReviewReference(reference) ? reference.quote : reference.quote.trim())
             parts.push(fence)
           }
           return parts.join('\n')
@@ -175,7 +180,7 @@ export function formatWorkspaceReferencePrompt(references: WorkspaceChatReferenc
           return [
             `${location}:`,
             fence,
-            reference.quote?.trim() ?? '',
+            reference.preserveWhitespace ? reference.quote : reference.quote?.trim() ?? '',
             fence,
           ].join('\n')
         }),

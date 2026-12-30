@@ -6,6 +6,7 @@ import { getDesktopHost } from './desktopHost'
 import { encodePhoneBlob, getPhoneWorkspace } from './phoneWorkspace'
 import { isReviewReference } from './workspace/reviewNote'
 import { PHONE_MESSAGE_LIMIT_BYTES } from '../../../src/shared/phoneWorkspace'
+import type { PromptCommandSelection } from '../../../src/shared/promptCommand'
 
 export type ComposerAttachment = {
   id: string
@@ -22,6 +23,8 @@ export type ComposerAttachment = {
   hunkId?: string
   note?: string
   referenceKind?: 'chat-selection'
+  sourceRole?: 'user' | 'assistant'
+  referencePath?: string
   quote?: string
 }
 
@@ -32,7 +35,9 @@ export function workspaceReferenceToAttachment(reference: WorkspaceChatReference
     name: reference.name,
     type: 'file' as const,
     referenceKind: selection ? 'chat-selection' as const : undefined,
-    path: selection ? undefined : reference.path,
+    ...(selection && reference.sourceRole && { sourceRole: reference.sourceRole }),
+    ...(reference.contextOnly && { referencePath: reference.path }),
+    path: selection || reference.contextOnly ? undefined : reference.path,
     isDirectory: reference.isDirectory,
     lineStart: reference.lineStart,
     lineEnd: reference.lineEnd,
@@ -48,13 +53,18 @@ export function workspaceReferenceToAttachment(reference: WorkspaceChatReference
 export function composerMessageAttachments(
   attachments: readonly ComposerAttachment[],
   references: readonly WorkspaceChatReference[] = [],
+  selectedCommand?: PromptCommandSelection,
 ) {
   const payload: AttachmentRef[] = []
   const displayAttachments: AttachmentRef[] = []
   for (const attachment of attachments) {
     const { type, name, path, data, mimeType, isDirectory, lineStart, lineEnd, note, quote, referenceKind, diffSide, hunkId } = attachment
     if (referenceKind === 'chat-selection') {
-      displayAttachments.push({ type: 'file', name, referenceKind, note, quote })
+      displayAttachments.push({ type: 'file', name, referenceKind, note, quote, sourceRole: attachment.sourceRole })
+      continue
+    }
+    if (attachment.referencePath && !path && !data) {
+      displayAttachments.push({ type, name, referencePath: attachment.referencePath, lineStart, lineEnd, diffSide, note, quote })
       continue
     }
     // Sharing the upload object lets the phone queue store the data URL once.
@@ -64,8 +74,16 @@ export function composerMessageAttachments(
   }
   for (const reference of references) {
     const { id: _id, review: _review, ...visible } = workspaceReferenceToAttachment(reference)
+    // After the XML echo, command edits rely on the chips for both the
+    // quoted location and the upload. Keep their distinct paths on the row.
+    if (selectedCommand && visible.path && reference.absolutePath) {
+      if (reference.kind !== 'file' || reference.lineStart || reference.note || reference.quote) {
+        visible.referencePath = visible.path
+      }
+      visible.path = reference.absolutePath
+    }
     displayAttachments.push(visible)
-    if (reference.kind === 'chat-selection') continue
+    if (reference.kind === 'chat-selection' || reference.contextOnly) continue
     const { name, path, isDirectory, lineStart, lineEnd, note, quote } = reference
     payload.push({ type: 'file', name, path: reference.absolutePath ?? path, isDirectory, lineStart, lineEnd, note, quote })
   }

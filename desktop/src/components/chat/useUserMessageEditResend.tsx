@@ -175,6 +175,7 @@ function editBlocked(
   const session = useChatStore.getState().sessions[sessionId]
   const listed = useSessionStore.getState().sessions.find(row => row.id === sessionId)
   if (payload.options.expertise?.ids.length && !supportsSessionExpertise(sessionId, session)) return 'expertise.unavailable'
+  if (payload.options.selectedCommand && listed?.agentProfile === 'lean') return 'agentProfile.commandUnavailable'
   if (draft.agentTeam && !useSettingsStore.getState().agentTeamsEnabled) return 'chat.capabilities.teamsDisabled'
   if (!session || session.rewindHistoryRetry || !approvalConnectionReady(session) || !wsManager.isConnected(sessionId) ||
       !isCurrentRewind(sessionId, guard) ||
@@ -199,11 +200,16 @@ function editBlocked(
       ('checkpoint' in card && message.transcriptMessageId && message.transcriptMessageId !== card.checkpoint.target.targetUserMessageId)) {
     return 'chat.rewindTargetChanged'
   }
+  const pick = payload.options.selectedCommand
+  if (pick && (message.selectedCommand?.kind !== pick.kind || message.selectedCommand.name !== pick.name)) {
+    return 'chat.rewindTargetChanged'
+  }
 }
 
 function fitsBudget(payload: UserMessageResendPayload, preparedCliInput: PreparedCliInput | undefined) {
   const frame = userMessageFrame(
-    payload.content, payload.attachments, payload.options.sessionReferences, undefined, payload.options.expertise,
+    payload.content, payload.attachments, payload.options.sessionReferences,
+    undefined, payload.options.expertise, payload.options.selectedCommand,
   )
   if (preparedCliInput) frame.clientMessageId = preparedCliInput.clientMessageId
   return checkUserMessageBudget(frame)

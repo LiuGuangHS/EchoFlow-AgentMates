@@ -59,6 +59,9 @@ export type AttachmentRef = {
   hunkId?: string
   note?: string
   referenceKind?: 'chat-selection'
+  sourceRole?: 'user' | 'assistant'
+  /** Location in the quoted context. Only path is a selected upload. */
+  referencePath?: string
   quote?: string
   selectionNumber?: number
 }
@@ -81,22 +84,7 @@ export type PermissionUpdate =
       destination: 'userSettings' | 'projectSettings' | 'localSettings' | 'session' | 'cliArg'
     }
 
-export type UIAttachment = {
-  type: 'file' | 'image'
-  name: string
-  path?: string
-  data?: string
-  mimeType?: string
-  isDirectory?: boolean
-  lineStart?: number
-  lineEnd?: number
-  diffSide?: 'old' | 'new'
-  hunkId?: string
-  note?: string
-  referenceKind?: 'chat-selection'
-  quote?: string
-  selectionNumber?: number
-}
+export type UIAttachment = AttachmentRef & { name: string }
 
 // ─── Server → Client ──────────────────────────────────────────────
 

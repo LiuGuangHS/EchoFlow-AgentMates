@@ -8,6 +8,7 @@ import {
   buildUserMessageResendPayload,
   countLaterUserTurns,
   createUserMessageEditDraft,
+  userMessageComposerPrefill,
   withSessionMentions,
   type UserMessageEditDraft,
 } from './userMessageEdit'
@@ -24,6 +25,118 @@ const WORKSPACE_PROMPT = [
 ].join('\n')
 
 describe('createUserMessageEditDraft', () => {
+  it('rebuilds a picked command from the remaining references without moving quotes into its arguments', () => {
+    const commandInput = '/agent debugger 对比 @source'
+    const selectedCommand = { kind: 'agent', name: 'debugger' } as const
+    const quote = '  const value = 1\n    return value  '
+    const chat = '  引用 🐳 @source\n\n/agent debugger quoted\n```  '
+    const workspace = [
+      'Referenced workspace context:', '@"src/app.ts:old:L3-L4":', 'Comment: 检查缩进',
+      '```typescript', quote, '```',
+    ].join('\n')
+    const conversation = ['Referenced chat context:', 'Assistant message:', '````', chat, '````'].join('\n')
+    const prefix = workspace + '\n' + conversation + '\n\n'
+    const sessionReferences = [{ sessionId: 'source' }]
+    const draft = withSessionMentions(createUserMessageEditDraft({
+      content: commandInput, commandInput, sessionReferences,
+      modelContent: '<command-name>/agent</command-name><command-args>debugger 对比 @source</command-args>',
+      selectedCommand: { ...selectedCommand, contextLength: prefix.length },
+      attachments: [
+        { type: 'file', name: 'app.ts', path: 'src/app.ts', diffSide: 'old', lineStart: 3, lineEnd: 4, note: '检查缩进', quote },
+        { type: 'file', name: '引用', referenceKind: 'chat-selection', sourceRole: 'assistant', quote: chat },
+      ],
+    }))
+    expect(draft.text).toBe(commandInput)
+    expect(draft.selectedCommand).toEqual(selectedCommand)
+    expect(draft.mentions).toMatchObject([{ kind: 'session', id: 'source', tokenOrdinal: 0 }])
+    const edited = { ...draft, text: commandInput + ' 再查' }
+    const payload = buildUserMessageResendPayload(edited, labels)!
+    expect(payload.content).toBe(prefix + edited.text)
+    expect(payload.options.selectedCommand).toEqual({ ...selectedCommand, contextLength: prefix.length })
+    expect(payload.options.sessionReferences).toEqual(sessionReferences)
+    expect(payload.attachments).toMatchObject([{ path: 'src/app.ts', quote }])
+    expect(payload.options.displayAttachments).toMatchObject([
+      { diffSide: 'old' }, { referenceKind: 'chat-selection', sourceRole: 'assistant', quote: chat },
+    ])
+    expect(payload.droppedAttachmentCount).toBe(0)
+    const chatOnly = { ...edited, attachments: edited.attachments.slice(1) }
+    const retry = buildUserMessageResendPayload(chatOnly, labels)!
+    expect(retry.content).toBe(conversation + '\n\n' + edited.text)
+    expect(retry.attachments).toEqual([])
+    expect(retry.options.selectedCommand).toEqual({ ...selectedCommand, contextLength: conversation.length + 2 })
+    expect(buildUserMessageResendPayload({ ...edited, attachments: [] }, labels)!.options.selectedCommand).toEqual(selectedCommand)
+    expect(userMessageComposerPrefill(edited)).toMatchObject({ text: edited.text, selectedCommand, attachments: edited.attachments })
+  })
+
+  it('uses the recorded role before legacy chat labels and preserves selected code verbatim', () => {
+    const commandInput = '/audit 检查'
+    const selectedCommand = { kind: 'workflow', name: 'audit' } as const
+    const draft = createUserMessageEditDraft({
+      content: commandInput, commandInput, selectedCommand,
+      attachments: [
+        { type: 'file', name: 'Assistant message', referenceKind: 'chat-selection', sourceRole: 'user', quote: 'first' },
+        { type: 'file', name: 'x.py', path: 'x.py', lineStart: 4, quote: '    pass  ' },
+        { type: 'file', name: 'Assistant message', referenceKind: 'chat-selection', quote: 'second' },
+      ],
+    })
+    const prefix = [
+      'Referenced workspace context:', '@"x.py:L4":', '```python', '    pass  ', '```',
+      'Referenced chat context:', 'User message:', '```', 'first', '```', 'Assistant message:', '```', 'second', '```', '', '',
+    ].join('\n')
+    const payload = buildUserMessageResendPayload(draft, labels)!
+    expect(payload.content).toBe(prefix + commandInput)
+    expect(payload.options.selectedCommand).toEqual({ ...selectedCommand, contextLength: prefix.length })
+    expect(payload.attachments).toMatchObject([{ path: 'x.py', quote: '    pass  ' }])
+  })
+
+  it('requires an explicit matching selection at the start of the editable command', () => {
+    const content = '/audit 检查'
+    const xml = '<command-name>/audit</command-name><command-args>检查</command-args>'
+    const selectedCommand = { kind: 'workflow', name: 'audit' } as const
+    for (const message of [
+      { content },
+      { content, commandInput: content, modelContent: xml },
+      { content, commandInput: '/audit2 检查', modelContent: xml, selectedCommand },
+    ]) {
+      const draft = createUserMessageEditDraft(message)
+      expect(draft.selectedCommand).toBeUndefined()
+      expect(buildUserMessageResendPayload(draft, labels)!.options.selectedCommand).toBeUndefined()
+    }
+    const draft = createUserMessageEditDraft({ content, commandInput: content, modelContent: xml, selectedCommand })
+    expect(buildUserMessageResendPayload(draft, labels)!.options.selectedCommand).toEqual(selectedCommand)
+    for (const text of [' /audit 检查', '/audit2 检查', '/other 检查', '/audit\n检查']) {
+      const changed = { ...draft, text }
+      expect(buildUserMessageResendPayload(changed, labels)!.options.selectedCommand).toBeUndefined()
+      expect(userMessageComposerPrefill(changed).selectedCommand).toBeUndefined()
+    }
+  })
+
+  it('reopens a live command before XML replay using the recorded boundary and chips', () => {
+    const content = '/audit 检查'
+    const quote = '  🐳\n\n/audit quoted  '
+    const prefix = ['Referenced chat context:', 'Assistant message:', '```', quote, '```', '', ''].join('\n')
+    const selectedCommand = { kind: 'workflow', name: 'audit', contextLength: prefix.length } as const
+    const attachments: UIAttachment[] = [
+      { type: 'file', name: 'notes.md', path: '/repo/notes.md' },
+      { type: 'file', name: '引用', referenceKind: 'chat-selection', sourceRole: 'assistant', quote },
+    ]
+    const draft = createUserMessageEditDraft({
+      content, modelContent: '@"/repo/notes.md" ' + prefix + content, selectedCommand, attachments,
+    })
+    expect(draft.text).toBe(content)
+    expect(draft.attachments).toMatchObject(attachments)
+    const payload = buildUserMessageResendPayload(draft, labels)!
+    expect(payload.content).toBe(prefix + content)
+    expect(payload.options.selectedCommand).toEqual(selectedCommand)
+    expect(payload.attachments).toMatchObject([{ path: '/repo/notes.md' }])
+
+    const stale = createUserMessageEditDraft({
+      content, modelContent: WORKSPACE_PROMPT + '\n\n' + content,
+      selectedCommand: { ...selectedCommand, contextLength: WORKSPACE_PROMPT.length },
+    })
+    expect(stale.selectedCommand).toBeUndefined()
+  })
+
   it('keeps command block boundaries for rewind and uses the recorded session IDs for a removable edit', () => {
     const first = '<command-name>/audit</command-name>\n<command-args>检查 &lt;src&gt;</command-args>  '
     const second = '  <command-name>/agent</command-name>\n<command-args>debugger @source\n\n<session_references>\nRead the referenced history.\n[{"sessionId":"source"}]\n</session_references></command-args>'
@@ -249,6 +362,46 @@ describe('createUserMessageEditDraft', () => {
 })
 
 describe('buildUserMessageResendPayload', () => {
+  it('formats both recorded selections but only uploads the explicitly bound file', () => {
+    const commandInput = '/audit 检查'
+    const selectedCommand = { kind: 'workflow', name: 'audit' } as const
+    const bound = {
+      type: 'file', name: 'app.ts', path: '/repo/src/app.ts', referencePath: 'src/app.ts', lineStart: 3, quote: '  bound()',
+    } as const
+    const unbound = {
+      type: 'file', name: 'app.ts', referencePath: 'app.ts', lineStart: 8, quote: '  quoted()\r\n    next()  ',
+    } as const
+    const draft = createUserMessageEditDraft({
+      content: commandInput, commandInput, selectedCommand, attachments: [bound, unbound],
+    })
+    const header = 'Referenced workspace context:\n'
+    const first = '@"src/app.ts:L3":\n```typescript\n  bound()\n```'
+    const second = '@"app.ts:L8":\n```typescript\n  quoted()\r\n    next()  \n```'
+    const prefix = header + first + '\n' + second + '\n\n'
+    const payload = buildUserMessageResendPayload(draft, labels)!
+    expect(payload.content).toBe(prefix + commandInput)
+    expect(payload.options.selectedCommand).toEqual({ ...selectedCommand, contextLength: prefix.length })
+    expect(payload.attachments).toMatchObject([{ path: bound.path, quote: bound.quote }])
+    expect(payload.options.displayAttachments).toEqual([bound, unbound])
+    expect(payload.droppedAttachmentCount).toBe(0)
+    const quoteOnly = buildUserMessageResendPayload({ ...draft, attachments: draft.attachments.slice(1) }, labels)!
+    expect(quoteOnly.content).toBe(header + second + '\n\n' + commandInput)
+    expect(quoteOnly.attachments).toEqual([])
+
+    // After removing the slash head, the next live bubble has the ordinary
+    // model-facing prefix. Its shorter location must not claim the bound upload.
+    const edited = buildUserMessageResendPayload({ ...draft, text: 'plain follow-up' }, labels)!
+    const reopened = createUserMessageEditDraft({
+      content: edited.options.displayContent,
+      modelContent: `@"${bound.path}" ${edited.content}`,
+      attachments: [bound, unbound],
+    })
+    const retried = buildUserMessageResendPayload(reopened, labels)!
+    expect(retried.attachments).toEqual(edited.attachments)
+    expect(retried.content).toBe(edited.content)
+    expect(retried.options.selectedCommand).toBeUndefined()
+  })
+
   it('sends the edited text alone when nothing is attached', () => {
     const payload = buildUserMessageResendPayload(
       { text: '  Fix the signup bug  ', attachments: [], sessionReferences: [] },

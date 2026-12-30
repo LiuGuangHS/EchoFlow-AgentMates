@@ -1,4 +1,4 @@
-import type { ClientMessage, ServerMessage } from '../../types/chat'
+import type { ClientMessage, ServerMessage, UIAttachment } from '../../types/chat'
 import { t } from '@/i18n'
 import { ApiError } from '@/api/client'
 import { endConnection } from '@/api/connectionLifetime'
@@ -194,6 +194,7 @@ vi.mock('../controls/ModelSelector', async () => {
 })
 
 import { ChatInput } from './ChatInput'
+import { buildUserMessageResendPayload, createUserMessageEditDraft } from './userMessageEdit'
 import { restoreUserMessageDraft } from './useUserMessageEditResend'
 import { AskUserQuestion } from './AskUserQuestion'
 import { getComposerElement, getComposerText, getComposerView, setComposerSelection, setComposerText } from './composerTestUtils'
@@ -1532,6 +1533,131 @@ describe('ChatInput file mentions', () => {
       [expect.objectContaining({ name: 'shot.png' })], expect.objectContaining({ displayContent: 'Recovered' }))
     expect(screen.queryByTestId('agent-team-chip')).toBeNull()
     view.unmount()
+  })
+
+  describe('restoring an edited command', () => {
+    const commandInput = '/audit 检查 @source'
+    const modelContent = '<command-name>/audit</command-name><command-args>检查 @source</command-args>'
+    const selectedCommand = { kind: 'workflow', name: 'audit' } as const
+    const sessionReferences = [{ sessionId: 'source' }]
+    const file = { type: 'file', name: 'example.ts', path: '/repo/src/example.ts', lineStart: 2 } as const
+    const original = { type: 'file', name: 'notes.md', path: '/repo/notes.md' } as const
+    const cases: { kind: string; attachments: UIAttachment[]; context: string }[] = [
+      { kind: 'plain input', attachments: [], context: '' },
+      {
+        kind: 'code selection',
+        attachments: [{ ...file, quote: '  const value = "🐳"  ' }],
+        context: 'Referenced workspace context:\n@"/repo/src/example.ts:L2":\n```typescript\n  const value = "🐳"  \n```',
+      },
+      {
+        kind: 'a bound and a context-only code selection',
+        attachments: [
+          { ...file, referencePath: 'src/example.ts', quote: '  bound()' },
+          { type: 'file', name: 'example.ts', referencePath: 'example.ts', lineStart: 9, quote: '  quoted()  ' },
+        ],
+        context: [
+          'Referenced workspace context:', '@"src/example.ts:L2":', '```typescript', '  bound()', '```',
+          '@"example.ts:L9":', '```typescript', '  quoted()  ', '```',
+        ].join('\n'),
+      },
+      {
+        kind: 'indented diff comment and original upload',
+        attachments: [original, { ...file, diffSide: 'old', hunkId: 'h1', note: '检查缩进', quote: '  return value  ' }],
+        context: 'Referenced workspace context:\n@"/repo/src/example.ts:old:L2":\nComment: 检查缩进\n```typescript\n  return value  \n```',
+      },
+      {
+        kind: 'pathless chat quote',
+        attachments: [{
+          type: 'file', name: '引用', referenceKind: 'chat-selection', sourceRole: 'assistant',
+          quote: '  🐳 @source\n\n/audit quoted  ',
+        }],
+        context: 'Referenced chat context:\nAssistant message:\n```\n  🐳 @source\n\n/audit quoted  \n```',
+      },
+    ]
+    it.each(cases)('resends $kind once in the original project after switching tabs', async ({ attachments, context }) => {
+      const prefix = context ? context + '\n\n' : ''
+      const selection = prefix ? { ...selectedCommand, contextLength: prefix.length } : selectedCommand
+      const draft = createUserMessageEditDraft({
+        content: commandInput, commandInput, modelContent, sessionReferences, attachments, selectedCommand: selection,
+      })
+      useSessionStore.setState(state => ({ sessions: [...state.sessions, {
+        ...state.sessions[0]!, id: 'other', workDir: '/other', projectPath: '/other',
+      }] }))
+      useChatStore.setState(state => ({ sessions: { ...state.sessions, other: { ...state.sessions[sessionId]! } } }))
+      useTabStore.setState(state => ({
+        tabs: [...state.tabs, { sessionId: 'other', title: 'Other', type: 'session', status: 'idle' }],
+      }))
+      render(<ChatInput compact />)
+      await act(async () => { expect(restoreUserMessageDraft(sessionId, draft, t)).toBe(true) })
+      act(() => useTabStore.setState({ activeTabId: 'other' }))
+      expect(getComposerText()).toBe('')
+      expect(screen.queryByTestId('composer-attachment-tray')).toBeNull()
+      act(() => useTabStore.setState({ activeTabId: sessionId }))
+      expect(getComposerText()).toBe(commandInput)
+      expect(getComposerElement().querySelectorAll('[data-mention-kind="session"]')).toHaveLength(1)
+      expect(mocks.wsSend).not.toHaveBeenCalled()
+      await act(async () => { fireEvent.keyDown(getComposerElement(), { key: 'Enter' }) })
+      expect(mocks.wsSend).toHaveBeenCalledExactlyOnceWith(sessionId, expect.objectContaining({
+        type: 'user_message', content: prefix + commandInput, sessionReferences, selectedCommand: selection,
+        attachments: attachments.filter(item => item.path).map(({ path, quote }) => expect.objectContaining({ path, quote })),
+      }))
+      expect(useSessionStore.getState().sessions.find(row => row.id === sessionId)?.workDir).toBe('/repo')
+      expect(reviewNotes()).toEqual([])
+      expect(mocks.create).not.toHaveBeenCalled()
+
+      const envelope = '\n\n<session_references>\nReferences\n[{"sessionId":"source"}]\n</session_references>'
+      const xml = modelContent.replace('</command-args>', envelope + '</command-args>')
+      const files = attachments.flatMap(item => item.path ? [{ type: item.type, name: item.name, path: item.path }] : [])
+      act(() => useChatStore.getState().handleServerMessage(sessionId, {
+        type: 'user_message_replay', content: commandInput, messageUuid: 'mine', sessionReferences,
+        promptCommand: {
+          xml, selectedCommand: selection,
+          ...(prefix && { commandMaterials: { context: prefix, ...(files.length && { attachments: files }) } }),
+        },
+      }))
+      const rows = useChatStore.getState().sessions[sessionId]!.messages.filter(row => row.type === 'user_text')
+      expect(rows).toMatchObject([{ commandInput, modelContent: xml, transcriptMessageId: 'mine' }])
+      const second = buildUserMessageResendPayload(createUserMessageEditDraft(rows[0]!), {
+        contextReferencesOnly: () => 'context only',
+      })
+      expect(second?.content).toBe(prefix + commandInput)
+      expect(second?.options.selectedCommand).toEqual(selection)
+      expect(second?.attachments).toMatchObject(files)
+    })
+
+    it('keeps legacy command XML and slashes inside recovered quotes unselected', async () => {
+      const draft = createUserMessageEditDraft({
+        content: commandInput, commandInput, modelContent,
+        attachments: [{ type: 'file', name: 'Assistant message', referenceKind: 'chat-selection', quote: '/audit quoted' }],
+      })
+      render(<ChatInput compact />)
+      await act(async () => { expect(restoreUserMessageDraft(sessionId, draft, t)).toBe(true) })
+      await act(async () => { fireEvent.keyDown(getComposerElement(), { key: 'Enter' }) })
+      expect(mocks.wsSend).toHaveBeenCalledExactlyOnceWith(sessionId, {
+        type: 'user_message', content: 'Referenced chat context:\nAssistant message:\n```\n/audit quoted\n```\n\n' + commandInput,
+        attachments: [],
+      })
+    })
+
+    it('keeps a delayed Agent pick separate from identical text already typed in the composer', async () => {
+      const text = '/agent debugger 检查'
+      const pick = { kind: 'agent', name: 'debugger' } as const
+      render(<ChatInput compact />)
+      setComposerText(text)
+      await act(async () => useChatStore.getState().queueComposerPrefill(sessionId, { text, selectedCommand: pick }))
+      expect(useChatStore.getState().sessions[sessionId]?.composerPrefill?.selectedCommand).toEqual(pick)
+      await act(async () => { fireEvent.keyDown(getComposerElement(), { key: 'Enter' }) })
+      expect(mocks.wsSend).toHaveBeenCalledExactlyOnceWith(sessionId, { type: 'user_message', content: text, attachments: [] })
+      expect(getComposerText()).toBe(text)
+      act(() => useChatStore.getState().handleServerMessage(sessionId, {
+        type: 'message_complete', usage: { input_tokens: 1, output_tokens: 2 },
+      }))
+      await act(async () => { fireEvent.keyDown(getComposerElement(), { key: 'Enter' }) })
+      expect(mocks.wsSend).toHaveBeenCalledTimes(2)
+      expect(mocks.wsSend).toHaveBeenLastCalledWith(sessionId, {
+        type: 'user_message', content: text, attachments: [], selectedCommand: pick,
+      })
+    })
   })
 
   it('restores path-only files and images from an edit fallback without losing their paths', async () => {

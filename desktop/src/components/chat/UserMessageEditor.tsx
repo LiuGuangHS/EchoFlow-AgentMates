@@ -6,6 +6,7 @@ import { cx } from '@/lib/cx'
 import { isDesktopRuntime } from '@/lib/desktopRuntime'
 import { useTranslation } from '../../i18n'
 import { useSettingsStore } from '../../stores/settingsStore'
+import { matchPromptCommand } from '../../../../src/shared/promptCommand'
 import { AgentTeamChip } from './AgentTeamChip'
 import { AttachmentGallery, useAttachmentEditorFocus } from './AttachmentGallery'
 import { MentionComposer, type MentionComposerHandle } from './MentionComposer'
@@ -39,6 +40,7 @@ export function UserMessageEditor({
   const touch = useMobileViewport() && !isDesktopRuntime()
   const chatSendBehavior = useSettingsStore((state) => state.chatSendBehavior)
   const [draft, setDraft] = useState(initialDraft)
+  const selection = useRef(initialDraft.selectedCommand)
   const composerRef = useRef<MentionComposerHandle>(null)
   const cardRef = useRef<HTMLDivElement>(null)
   const focusAfterRemoval = useAttachmentEditorFocus(composerRef, cardRef, !disabled && !submitting, sessionId)
@@ -52,6 +54,12 @@ export function UserMessageEditor({
   }, [])
 
   const updateDraft = (next: UserMessageEditDraft) => {
+    // A second transaction can arrive before React renders the first edit.
+    // Once the head changes, retyping it cannot restore the original pick.
+    if (next.selectedCommand) {
+      selection.current = matchPromptCommand(next.text, selection.current)
+      next = { ...next, selectedCommand: selection.current }
+    }
     setDraft(next)
     onDraftChange(next)
   }

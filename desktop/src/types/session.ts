@@ -80,6 +80,7 @@ export type MessageEntry = {
   parentUuid?: string
   parentToolUseId?: string
   isSidechain?: boolean
+  bodyTruncated?: boolean
 }
 
 export type SessionDetail = SessionListItem & {

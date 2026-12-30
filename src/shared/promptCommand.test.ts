@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { matchPromptCommand } from './promptCommand.js'
+import { matchPromptCommand, parsePromptCommandContext } from './promptCommand.js'
 
 const agent = { kind: 'agent', name: 'debugger' } as const
 const workflow = { kind: 'workflow', name: 'tools:audit' } as const
@@ -19,9 +19,24 @@ test('the full composer prefix is measured in UTF-16 and cannot end inside quote
   const selected = { ...agent, contextLength: prefix.length }
   const input = prefix + '/agent debugger actual'
   expect(matchPromptCommand(input, selected)).toEqual(selected)
+  expect(parsePromptCommandContext(prefix)).toEqual([{ sourceRole: 'user', quote: '📎\n\n/agent debugger quoted' }])
   for (const contextLength of [prefix.indexOf('/agent'), -1, NaN, 1.5, prefix.length + 1, input.length]) {
     expect(matchPromptCommand(input, { ...agent, contextLength })).toBeUndefined()
   }
   const malformed = 'Referenced workspace context:\nordinary text\n\n'
   expect(matchPromptCommand(malformed + '/agent debugger', { ...agent, contextLength: malformed.length })).toBeUndefined()
+})
+
+test('selection-only locations do not consume the following chat quote or trim the selected lines', () => {
+  const prefix = [
+    'Referenced workspace context:', '@"src/a.ts:new:L1-L2":', '```typescript', '  value  ', '```',
+    '@"b.ts":', 'Comment: first', '  next', 'Referenced chat context:', 'Assistant message:',
+    '````', '```', '  answer', '````', '', '',
+  ].join('\n')
+  expect(parsePromptCommandContext(prefix)).toEqual([
+    { location: 'src/a.ts:new:L1-L2', quote: '  value  ' },
+    { location: 'b.ts', note: 'first\n  next' },
+    { sourceRole: 'assistant', quote: '```\n  answer' },
+  ])
+  expect(parsePromptCommandContext(prefix.replace('  answer', '````'))).toBeUndefined()
 })

@@ -118,6 +118,24 @@ describe('useUserMessageEditResend expertise', () => {
 
   describe('CLI input identity', () => {
     const clientMessageId = '4294967295-4294967295-4294967295-4294967295'
+    const prefix = 'Referenced chat context:\nUser message:\n```\n复核 🐳\n\n/audit quoted\n```\n\n'
+    const commandInput = '/audit 检查 @source'
+    const sessionReferences = [{ sessionId: 'source' }]
+    const selectedCommand = { kind: 'workflow', name: 'audit', contextLength: prefix.length } as const
+    const modelContent = '<command-name>/audit</command-name>\n<command-args>检查 @source</command-args>'
+
+    function editWorkflow() {
+      const original: UIMessage = {
+        ...prompt, content: commandInput, commandInput, modelContent, sessionReferences, selectedCommand,
+        attachments: [{ type: 'file', name: 'User message', referenceKind: 'chat-selection', quote: '复核 🐳\n\n/audit quoted' }],
+      }
+      const rows = [original, messages[1]!]
+      useChatStore.setState({ sessions: { [sessionId]: { ...makeSession(), messages: rows } } })
+      const { result } = setup({
+        messages: rows, turnCards: [{ target: { messageId: prompt.id, expectedContent: modelContent }, checkpoint: { target } }],
+      })
+      return result.current.editActionByMessageId.get(prompt.id)!
+    }
 
     beforeEach(() => {
       const { sendMessage, reloadHistory } = useChatStore.getInitialState()
@@ -140,6 +158,83 @@ describe('useUserMessageEditResend expertise', () => {
       const remaining = 1024 * 1024 - new TextEncoder().encode(JSON.stringify(frame)).byteLength
       return { ...draft, text: text + 'x'.repeat(remaining), sessionReferences }
     }
+
+    it('counts the selected workflow before rewind and sends exactly the budgeted frame once', async () => {
+      const check = vi.spyOn(budget, 'checkUserMessageBudget')
+      const action = editWorkflow()
+      const text = commandInput + ' 再查'
+      const frame = {
+        type: 'user_message', content: prefix + text, attachments: [], expertise, sessionReferences, selectedCommand, clientMessageId,
+      }
+      await act(async () => action.onSubmit({ ...action.getDraft(), text }))
+      expect(check.mock.calls[0]![0]).toEqual(frame)
+      expect(sessionsApi.rewind).toHaveBeenCalledTimes(2)
+      expect(sessionsApi.rewind).toHaveBeenLastCalledWith(sessionId, expect.objectContaining({ expectedContent: modelContent }))
+      expect(wsManager.send).toHaveBeenCalledExactlyOnceWith(sessionId, frame)
+    })
+
+    it('keeps the original turn when the selected command puts the complete frame one byte over budget', async () => {
+      const action = editWorkflow()
+      const frame = {
+        type: 'user_message', content: prefix + commandInput, attachments: [], expertise, sessionReferences, selectedCommand, clientMessageId,
+      }
+      const remaining = 1024 * 1024 - new TextEncoder().encode(JSON.stringify(frame)).byteLength
+      const original = useChatStore.getState().getSession(sessionId).messages
+      await act(async () => action.onSubmit({ ...action.getDraft(), text: commandInput + 'x'.repeat(remaining + 1) }))
+      expect(sessionsApi.rewind).not.toHaveBeenCalled()
+      expect(useChatStore.getState().getSession(sessionId).messages).toBe(original)
+      expect(wsManager.send).not.toHaveBeenCalled()
+      expect(useUIStore.getState().toasts.at(-1)?.type).toBe('error')
+    })
+
+    it('prefills the editable command without a stale context offset when the write is refused', async () => {
+      const action = editWorkflow()
+      const store = useChatStore.getState()
+      vi.spyOn(store, 'sendMessage').mockReturnValueOnce(false)
+      const text = commandInput + ' 再查'
+      await act(async () => action.onSubmit({ ...action.getDraft(), text }))
+      const prefill = store.getSession(sessionId).composerPrefill!
+      expect(prefill.selectedCommand).toEqual({ kind: 'workflow', name: 'audit' })
+      expect(prefill).toMatchObject({
+        text, expertise, mentions: [{ kind: 'session', id: 'source' }],
+        attachments: [{ referenceKind: 'chat-selection', quote: '复核 🐳\n\n/audit quoted' }],
+      })
+      expect(wsManager.send).not.toHaveBeenCalled()
+    })
+
+    it('refuses to rewind if the original message loses its selection while the editor is open', async () => {
+      const action = editWorkflow()
+      const edited = action.getDraft()
+      useChatStore.setState(state => ({
+        sessions: { [sessionId]: {
+          ...state.sessions[sessionId]!,
+          messages: state.sessions[sessionId]!.messages.map(row =>
+            row.type === 'user_text' ? { ...row, selectedCommand: undefined } : row),
+        } },
+      }))
+      await act(async () => action.onSubmit(edited))
+      expect(sessionsApi.rewind).not.toHaveBeenCalled()
+      expect(wsManager.send).not.toHaveBeenCalled()
+      expect(useUIStore.getState().toasts.at(-1)?.message).toBe('chat.rewindTargetChanged')
+    })
+
+    it('keeps a recovered command paused alongside a newer draft until an explicit retry', () => {
+      const action = editWorkflow()
+      const store = useChatStore.getState()
+      vi.spyOn(wsManager, 'isSynchronized').mockReturnValue(true)
+      store.setComposerDraft(sessionId, { input: 'newer draft', attachments: [] })
+      expect(restoreUserMessageDraft(sessionId, action.getDraft(), translate)).toBe(false)
+      const queued = store.getSession(sessionId).queuedUserMessages![0]!
+      expect(queued).toMatchObject({ paused: true, selectedCommand, sessionReferences, composer: { prefix, text: commandInput } })
+      expect(wsManager.send).not.toHaveBeenCalled()
+      const text = commandInput + ' 再查'
+      expect(store.updateQueuedUserMessage(sessionId, queued.id, { text, mentions: queued.composer!.mentions, modelText: text })).toBe(true)
+      expect(store.sendQueuedUserMessage(sessionId, queued.id)).toBe(true)
+      expect(wsManager.send).toHaveBeenCalledExactlyOnceWith(sessionId, {
+        type: 'user_message', content: prefix + text, attachments: [], expertise, sessionReferences, selectedCommand, clientMessageId,
+      })
+      expect(store.getSession(sessionId).composerDraft?.input).toBe('newer draft')
+    })
 
     it.each(['rewind', 'unconfirmed'])('keeps the original %s history when the client ID puts the frame one byte over budget', async path => {
       const { result } = path === 'unconfirmed' ? editUnconfirmed() : setup({ messages: [prompt, messages[1]!] })

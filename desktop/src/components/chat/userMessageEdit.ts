@@ -1,3 +1,4 @@
+import { t } from '@/i18n'
 import { stripAgentTeamRequest, withAgentTeamRequest } from '@/lib/agentTeamRequest'
 import { normalizeSessionReferences, splitSessionReferenceContext } from '@/lib/sessionReferences'
 import { sessionSourceTitle } from '@/lib/sessionNavigation'
@@ -24,17 +25,19 @@ import {
   type WorkspaceChatReference,
 } from '../../stores/workspaceChatContextStore'
 import type { AttachmentRef, UIAttachment, UIMessage } from '../../types/chat'
+import { matchPromptCommand } from '../../../../src/shared/promptCommand'
 
 type UserTextMessage = Extract<UIMessage, { type: 'user_text' }>
 
 export type EditableAttachment = UIAttachment & {
   id: string
-  /** False when neither inline data nor a path survived; it cannot be resent. */
+  /** A selection can be sent as context even when it has no upload. */
   sendable: boolean
 }
 
 export type UserMessageEditDraft = {
   expertise?: UserTextMessage['expertise']
+  selectedCommand?: UserTextMessage['selectedCommand']
   text: string
   attachments: EditableAttachment[]
   sessionReferences: Array<{ sessionId: string }>
@@ -49,6 +52,7 @@ export type UserMessageResendPayload = {
   attachments: AttachmentRef[]
   options: {
     expertise?: UserTextMessage['expertise']
+    selectedCommand?: UserTextMessage['selectedCommand']
     sessionReferences?: Array<{ sessionId: string }>
     displayContent: string
     displayAttachments: AttachmentRef[]
@@ -65,7 +69,14 @@ const ATTACHMENT_ONLY_PLACEHOLDERS = new Set([
 ])
 
 function isSendable(attachment: UIAttachment): boolean {
-  return Boolean(attachment.data || attachment.path)
+  if (attachment.referenceKind === 'chat-selection') return attachment.type === 'file' && Boolean(attachment.quote?.trim())
+  return Boolean(attachment.data || attachment.path || (attachment.type === 'file' && attachment.referencePath))
+}
+
+/** A recorded location labels a quote. Only a separate upload path binds it to a file. */
+export function hasUploadSource(attachment: UIAttachment): boolean {
+  if (attachment.referenceKind === 'chat-selection') return false
+  return Boolean(attachment.path || (!attachment.referencePath && attachment.data))
 }
 
 function normalizeAttachmentPath(path: string | undefined): string | undefined {
@@ -73,12 +84,13 @@ function normalizeAttachmentPath(path: string | undefined): string | undefined {
 }
 
 function referenceContextKey(attachment: UIAttachment): string {
+  // History normalizes line endings while the original chip retains the quote.
   return JSON.stringify([
     attachment.lineStart,
     attachment.lineEnd ?? attachment.lineStart,
     attachment.diffSide,
-    attachment.note?.trim() || undefined,
-    attachment.quote?.trim() || undefined,
+    attachment.note?.trim().replace(/\r\n?/g, '\n') || undefined,
+    attachment.quote?.trim().replace(/\r\n?/g, '\n') || undefined,
   ])
 }
 
@@ -90,7 +102,17 @@ function reconstructAttachments(
   originals: UIAttachment[],
 ): UIAttachment[] {
   const unmatchedLeading = leading.map((attachment) => ({ attachment, paths: [attachment.path] }))
-  const references: AttachmentCandidate[] = workspace.map((attachment) => ({ attachment, paths: [attachment.path] }))
+  const unmatchedOriginals = originals.filter(attachment => attachment.referenceKind !== 'chat-selection')
+  // A resent command can become ordinary text. Recover its recorded bindings
+  // before legacy suffix matching can assign a file to a quote-only selection.
+  const references: AttachmentCandidate[] = workspace.map(attachment => {
+    const index = unmatchedOriginals.findIndex(original =>
+      original.referencePath && normalizeAttachmentPath(original.referencePath) === normalizeAttachmentPath(attachment.path) &&
+      referenceContextKey(original) === referenceContextKey(attachment),
+    )
+    const reference = index < 0 ? attachment : unmatchedOriginals.splice(index, 1)[0]!
+    return { attachment: reference, paths: [reference.path] }
+  })
   const findLeading = (path: string | undefined, exact: boolean) => {
     for (let index = unmatchedLeading.length - 1; index >= 0; index -= 1) {
       const candidatePath = unmatchedLeading[index]!.attachment.path
@@ -106,8 +128,9 @@ function reconstructAttachments(
   // with the same suffix; retain every unmatched absolute transport path.
   for (let index = references.length - 1; index >= 0; index -= 1) {
     const reference = references[index]!
+    if (!reference.attachment.path) continue
     let matchingIndex = findLeading(reference.attachment.path, true)
-    if (matchingIndex < 0) matchingIndex = findLeading(reference.attachment.path, false)
+    if (matchingIndex < 0 && !reference.attachment.referencePath) matchingIndex = findLeading(reference.attachment.path, false)
     if (matchingIndex >= 0) {
       const [matched] = unmatchedLeading.splice(matchingIndex, 1)
       reference.paths.push(matched!.attachment.path)
@@ -116,8 +139,8 @@ function reconstructAttachments(
   }
 
   const candidates: AttachmentCandidate[] = [...unmatchedLeading, ...references]
-  const unmatchedOriginals = originals.filter((attachment) => attachment.referenceKind !== 'chat-selection')
   for (const candidate of candidates) {
+    if (candidate.attachment.referencePath) continue
     const matchingIndex = unmatchedOriginals.findIndex((original) =>
       original.path && candidate.paths.some((path) =>
         normalizeAttachmentPath(path) === normalizeAttachmentPath(original.path),
@@ -139,7 +162,20 @@ function reconstructAttachments(
   return [...candidates.map((candidate) => candidate.attachment), ...extraAttachments]
 }
 
-function restoreEditInput(source: string, attachments: UIAttachment[]) {
+function restoreEditInput(source: string, attachments: UIAttachment[], pick?: UserTextMessage['selectedCommand']) {
+  // Before XML replay the live bubble still carries the original composer
+  // frame, possibly preceded by transport paths. Only its recorded boundary
+  // can separate quoted slashes from the actual command.
+  if (pick) {
+    const { content } = extractLeadingFileReferences(source)
+    const selectedCommand = matchPromptCommand(content, pick)
+    if (selectedCommand) {
+      return {
+        content: content.slice(selectedCommand.contextLength ?? 0),
+        attachments, selectedCommand, sessionReferences: [],
+      }
+    }
+  }
   const hasImage = attachments.some(attachment => attachment.type === 'image')
   const sanitized = hasImage ? stripGeneratedImageMetadataLines(source) : source
   const referenceContext = splitSessionReferenceContext(sanitized)
@@ -162,14 +198,15 @@ function restoreEditInput(source: string, attachments: UIAttachment[]) {
  * text is the prompt body.
  */
 export function createUserMessageEditDraft(
-  message: Pick<UserTextMessage, 'content' | 'modelContent' | 'commandInput' | 'attachments' | 'sessionReferences' | 'expertise'>,
+  message: Pick<UserTextMessage,
+    'content' | 'modelContent' | 'commandInput' | 'selectedCommand' | 'attachments' | 'sessionReferences' | 'expertise'>,
 ): UserMessageEditDraft {
   const messageAttachments = message.attachments ?? []
   const source = message.commandInput ?? message.modelContent ?? message.content
   // Command arguments have already been split. Treat decoded examples as user text.
   const parsed = message.commandInput !== undefined
-    ? { content: source, attachments: messageAttachments, sessionReferences: [] }
-    : restoreEditInput(source, messageAttachments)
+    ? { content: source, attachments: messageAttachments, selectedCommand: message.selectedCommand, sessionReferences: [] }
+    : restoreEditInput(source, messageAttachments, message.selectedCommand)
   const attachments = parsed.attachments
     .map((attachment, index) => ({
       ...attachment,
@@ -177,6 +214,10 @@ export function createUserMessageEditDraft(
       sendable: isSendable(attachment),
     }))
 
+  // The recorded offset belongs to the original frame. The editor holds only
+  // the command body, with its context in independently removable chips.
+  const pick = parsed.selectedCommand
+  const selectedCommand = pick && matchPromptCommand(parsed.content, { kind: pick.kind, name: pick.name })
   const capabilities = projectCapabilityPills(parsed.content.trim())
   const body = capabilities.text
   const text = attachments.length > 0 && ATTACHMENT_ONLY_PLACEHOLDERS.has(body) ? '' : body
@@ -184,9 +225,10 @@ export function createUserMessageEditDraft(
   return {
     text,
     attachments,
+    ...(selectedCommand && { selectedCommand }),
     ...(message.expertise && { expertise: message.expertise }),
     sessionReferences: message.sessionReferences ?? parsed.sessionReferences,
-    ...(stripAgentTeamRequest(source).requested ? { agentTeam: true } : {}),
+    ...(message.commandInput === undefined && stripAgentTeamRequest(source).requested ? { agentTeam: true } : {}),
     ...(capabilities.mentions.length > 0 ? { mentions: capabilities.mentions } : {}),
   }
 }
@@ -241,9 +283,11 @@ export function withSessionMentions(draft: UserMessageEditDraft): UserMessageEdi
 
 /** Undo and a failed edit both restore the same editable prompt to the composer. */
 export function userMessageComposerPrefill(draft: UserMessageEditDraft) {
+  const selectedCommand = !draft.agentTeam && matchPromptCommand(draft.text, draft.selectedCommand)
   return {
     text: draft.text,
     attachments: draft.attachments.filter(attachment => attachment.sendable),
+    ...(selectedCommand && { selectedCommand }),
     ...(draft.agentTeam && { agentTeam: true }),
     ...(draft.sessionReferences.length > 0 && { sessionReferences: draft.sessionReferences }),
     ...(draft.mentions?.length && { mentions: draft.mentions }),
@@ -310,15 +354,37 @@ function hasReferenceContext(attachment: UIAttachment): boolean {
   )
 }
 
-function toWorkspaceReference(attachment: EditableAttachment): WorkspaceChatReference {
+/** Rebuild the same reference for a direct resend and a recovered composer draft. */
+export function toWorkspaceReference(
+  attachment: UIAttachment,
+  id: string,
+  preserveWhitespace = true,
+): WorkspaceChatReference | undefined {
+  if (attachment.type !== 'file') return
+  if (attachment.referenceKind === 'chat-selection') {
+    if (!attachment.quote?.trim()) return
+    const sourceRole = attachment.sourceRole ?? (
+      attachment.name === 'Assistant message' || attachment.name === t('chat.assistantMessageReference') ? 'assistant' : 'user'
+    )
+    return {
+      id, kind: 'chat-selection', path: '', name: attachment.name,
+      sourceRole, quote: attachment.quote, preserveWhitespace,
+    }
+  }
+  const path = attachment.referencePath || attachment.path
+  if (!path || (!attachment.referencePath && !hasReferenceContext(attachment))) return
   return {
-    id: attachment.id,
+    id,
     kind: attachment.diffSide || attachment.hunkId
       ? 'code-comment'
-      : attachment.lineStart
+      : attachment.lineStart || attachment.referencePath
         ? 'code-selection'
         : 'file',
-    path: attachment.path!,
+    path,
+    ...(attachment.referencePath && {
+      absolutePath: attachment.path,
+      ...(!attachment.path && { contextOnly: true }),
+    }),
     name: attachment.name,
     isDirectory: attachment.isDirectory,
     lineStart: attachment.lineStart,
@@ -327,14 +393,15 @@ function toWorkspaceReference(attachment: EditableAttachment): WorkspaceChatRefe
     hunkId: attachment.hunkId,
     note: attachment.note,
     quote: attachment.quote,
+    preserveWhitespace,
   }
 }
 
 /**
  * Turn an edited draft back into `sendMessage` arguments, in the same shape the
  * composer produces (`ChatInput` handleSubmit): the workspace reference prompt
- * goes in front of the text, and every file keeps travelling as an attachment
- * so the server still prefixes its `@"path"`.
+ * goes in front of the text. Only uploads travel separately as attachments
+ * for the server's `@"path"` prefix.
  */
 export function buildUserMessageResendPayload(
   draft: UserMessageEditDraft,
@@ -347,11 +414,16 @@ export function buildUserMessageResendPayload(
   const prompt = expandCapabilityPills(text, draft.mentions ?? []).trim()
   if (!prompt && sendable.length === 0) return null
   const content = [context, prompt].filter(Boolean).join('\n\n')
+  const pick = !draft.agentTeam && matchPromptCommand(draft.text, draft.selectedCommand)
+  const selectedCommand = pick && matchPromptCommand(content, context
+    ? { ...pick, contextLength: context.length + 2 }
+    : pick)
   const sessionReferences = draft.sessionReferences.length
     ? draft.sessionReferences
     : getSessionReferences(draft.text, draft.mentions ?? [])
 
-  const attachments: AttachmentRef[] = sendable.map((attachment) =>
+  const uploads = sendable.filter(hasUploadSource)
+  const attachments: AttachmentRef[] = uploads.map((attachment) =>
     attachment.type === 'image'
       ? {
           type: 'image',
@@ -379,6 +451,7 @@ export function buildUserMessageResendPayload(
     content,
     attachments,
     options: {
+      ...(selectedCommand && { selectedCommand }),
       ...(expertise ? { expertise } : {}),
       ...(sessionReferences.length > 0 ? { sessionReferences } : {}),
       displayContent: text || labels.contextReferencesOnly(sendable.length),
@@ -390,9 +463,13 @@ export function buildUserMessageResendPayload(
 
 /** The non-editable prefix is also needed if the user edits a paused recovery. */
 export function userMessageEditContext(draft: UserMessageEditDraft): string {
-  const prompt = formatWorkspaceReferencePrompt(draft.attachments
-    .filter(attachment => attachment.sendable && attachment.type === 'file' && attachment.path && hasReferenceContext(attachment))
-    .map(toWorkspaceReference))
+  const references: WorkspaceChatReference[] = []
+  for (const attachment of draft.attachments) {
+    if (!attachment.sendable) continue
+    const reference = toWorkspaceReference(attachment, attachment.id)
+    if (reference) references.push(reference)
+  }
+  const prompt = formatWorkspaceReferencePrompt(references)
   return draft.agentTeam ? withAgentTeamRequest(prompt) : prompt
 }
 
