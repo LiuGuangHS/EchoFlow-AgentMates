@@ -168,7 +168,7 @@ export type RuntimeTranscriptBlock = {
   | { type: 'guide'; content: string | Record<string, unknown>[] }
   | { type: 'text'; text: string }
   | { type: 'tool_use'; id: string; name: string; input: Record<string, unknown> }
-  | { type: 'tool_result'; tool_use_id: string; content: string; is_error: boolean }
+  | { type: 'tool_result'; tool_use_id: string; content: string; is_error: boolean; sourceToolAssistantUUID?: string }
 )
 
 export type SessionListItem = RuntimeModes & {
@@ -398,6 +398,8 @@ export type MessageEntry = {
   content: unknown
   bodyTruncated?: boolean
   toolUseResult?: unknown
+  /** The issuing assistant record, independent of the sequential parentUuid. */
+  sourceToolAssistantUUID?: string
   timestamp: string
   model?: string
   usage?: MessageUsage
@@ -611,6 +613,7 @@ type RawEntry = {
   parentUuid?: string | null
   logicalParentUuid?: string | null
   parent_tool_use_id?: string | null
+  sourceToolAssistantUUID?: string
   isSidechain?: boolean
   isMeta?: boolean
   forkedFrom?: unknown
@@ -640,6 +643,10 @@ type RawEntry = {
 }
 
 type RawMessageUsage = NonNullable<RawEntry['message']>['usage']
+
+function toolResultSource(source: unknown) {
+  return typeof source === 'string' && source.trim() ? { sourceToolAssistantUUID: source } : {}
+}
 
 type TranscriptContextAccumulator = {
   latestModel: string | null
@@ -2536,6 +2543,7 @@ export class SessionService {
       ...(scheduledTask ? { scheduledTask } : {}),
       ...(entry.bodyTruncated === true ? { bodyTruncated: true } : {}),
       ...(entry.toolUseResult !== undefined ? { toolUseResult: entry.toolUseResult } : {}),
+      ...(type === 'tool_result' && toolResultSource(entry.sourceToolAssistantUUID)),
       timestamp: entry.timestamp || new Date().toISOString(),
       model: msg.model,
       ...(usage ? { usage } : {}),
@@ -6577,10 +6585,16 @@ export class SessionService {
           const entry = {
             ...base, type: role, uuid, parentUuid,
             ...(parentToolUseId && { parent_tool_use_id: parentToolUseId }),
-            message: role === 'user' ? { role, content: [block] } : { role, type: 'message', id: uuid, content: [block] },
           }
           parentUuid = uuid
-          return entry
+          if (block.type === 'tool_result') {
+            const { sourceToolAssistantUUID, ...result } = block
+            return {
+              ...entry, ...toolResultSource(sourceToolAssistantUUID),
+              message: { role, content: [result] },
+            }
+          }
+          return { ...entry, message: { role, type: 'message', id: uuid, content: [block] } }
         })
         if (message.usage) {
           // Keep cumulative ACP totals out of message.usage, which is billed per request.

@@ -2,7 +2,13 @@ import { afterEach, beforeEach, expect, test } from 'bun:test'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import type { RuntimeSession } from '../runtime/contract.js'
+import { createEventStamper } from '../runtime/eventStamp.js'
+import type { ServerMessage } from '../ws/events.js'
+import { readBoundedHistoryPage } from './boundedSessionHistory.js'
+import { runtimeTurnOutput } from './runtimeTurnOutput.js'
 import { SessionService } from './sessionService.js'
+import { projectTrajectoryRows } from './trajectoryProjection.js'
 import { legacyEnvName } from '../../shared/brandCompatibility.js'
 
 const sessionId = '90662085-722d-42b3-b9c1-4342ca05ff66'
@@ -45,6 +51,119 @@ const entry = (uuid: string | undefined, role: 'user' | 'assistant', content: un
 async function seed(entries: unknown[]) {
   await writeFile(transcript, entries.map(value => JSON.stringify(value)).join('\n') + '\n')
 }
+
+test('cold history only attributes tool results with an explicit transcript issuer', async () => {
+  const result = { type: 'tool_result', tool_use_id: 'Read:0', content: 'read' }
+  await seed([
+    entry('call', 'assistant', [{ type: 'tool_use', id: 'Read:0', name: 'Read', input: {} }]),
+    entry(undefined, 'user', [result], 'call'),
+    { ...entry('empty', 'user', [result], 'call'), sourceToolAssistantUUID: '  ' },
+    { ...entry('invalid', 'user', [result], 'call'), sourceToolAssistantUUID: 42 },
+    { ...entry('prompt', 'user', 'continue'), sourceToolAssistantUUID: 'call' },
+    { ...entry('receipt', 'user', [result], 'prompt'), sourceToolAssistantUUID: 'call' },
+  ])
+  const original = await readFile(transcript, 'utf8')
+  const cold = new SessionService()
+  for (const messages of [
+    await cold.getSessionMessages(sessionId),
+    (await cold.getSessionHistory(sessionId)).messages,
+    (await cold.getSessionHistoryPage(sessionId, { full: true })).messages,
+  ]) {
+    expect(messages).toHaveLength(6)
+    for (const message of messages.slice(0, -1)) expect(message).not.toHaveProperty('sourceToolAssistantUUID')
+    expect(messages.at(-1)).toMatchObject({ id: 'receipt', parentUuid: 'prompt', sourceToolAssistantUUID: 'call' })
+  }
+  expect(await readFile(transcript, 'utf8')).toBe(original)
+})
+
+async function seedRuntime() {
+  const owner = { nativeSessionId: 'external', accountFingerprint: 'a'.repeat(64) }
+  await seed([{
+    type: 'session-meta', workDir: directory,
+    executionBinding: {
+      schemaVersion: 1, engineId: 'antigravity', driverId: 'antigravity-acp',
+      installationId: 'fixture', cwd: directory, ...owner,
+    },
+  }])
+  return owner
+}
+
+test('a single runtime batch keeps reversed receipts linked across a history page cut', async () => {
+  const owner = await seedRuntime()
+  const call = { type: 'tool_use', id: 'Read:0', name: 'Read', parentToolUseId: 'parent' } as const
+  const result = { type: 'tool_result', tool_use_id: 'Read:0', parentToolUseId: 'parent' } as const
+  await service.appendRuntimeMessage(sessionId, owner, { blocks: [
+    { ...call, uuid: 'a', input: { file_path: 'a.txt' } },
+    { ...call, uuid: 'b', input: { file_path: 'b.txt' } },
+    { ...result, uuid: 'rb', sourceToolAssistantUUID: 'b', content: 'B done', is_error: false },
+    { ...result, uuid: 'ra', sourceToolAssistantUUID: 'a', content: 'Tool outcome unknown.', is_error: true },
+  ] })
+
+  const cold = new SessionService()
+  const page = await cold.getSessionHistoryPage(sessionId, { limit: 2, mediaRefs: true })
+  expect(page.messages).toMatchObject([
+    { id: 'rb', parentUuid: 'b', parentToolUseId: 'parent', sourceToolAssistantUUID: 'b' },
+    { id: 'ra', parentUuid: 'rb', parentToolUseId: 'parent', sourceToolAssistantUUID: 'a' },
+  ])
+  expect(page.messages[1]!.content).toEqual([
+    { type: 'tool_result', tool_use_id: 'Read:0', content: 'Tool outcome unknown.', is_error: true },
+  ])
+  const older = await cold.getSessionHistoryPage(sessionId, { cursor: page.page.nextCursor!, limit: 2 })
+  expect(older.messages.map(message => message.id)).toEqual(['a', 'b'])
+
+  const { entries } = await readBoundedHistoryPage(transcript)
+  const rows = projectTrajectoryRows(entries, { turnBase: 0, skipSidechain: true })
+  expect(rows.filter(row => row.kind === 'tool').map(row => [row.parentId, row.inputSummary, row.resultPreview, row.isError])).toEqual([
+    ['a:a', 'a.txt', 'Tool outcome unknown.', true],
+    ['a:b', 'b.txt', 'B done', undefined],
+  ])
+
+  await service.appendRuntimeMessage(sessionId, owner, { blocks: [
+    { ...call, uuid: 'manual', input: {} },
+    { ...result, uuid: 'unattributed', content: 'manual result', is_error: false },
+  ] })
+  const last = (await cold.getSessionHistoryPage(sessionId, { limit: 1 })).messages[0]
+  expect(last).toMatchObject({ id: 'unattributed', parentUuid: 'manual' })
+  expect(last).not.toHaveProperty('sourceToolAssistantUUID')
+})
+
+test('interrupted runtime turns preserve live tool issuers across separate transcript flushes', async () => {
+  const owner = await seedRuntime() as RuntimeSession
+  const frames: ServerMessage[] = []
+  const stamp = createEventStamper({ sessionId, runId: 'run' })
+  const output = runtimeTurnOutput(service, sessionId, owner, frame => frames.push(frame), () => true)
+  for (const toolCallId of ['a', 'b']) {
+    output.consume(stamp({
+      kind: 'tool.started', toolCallId, toolUseId: 'Read:0', name: 'Read', input: null, native: null,
+      preview: { name: 'Read', input: { file_path: toolCallId } },
+    }))
+  }
+  output.consume(stamp({ kind: 'tool.completed', toolCallId: 'b', resultSummary: 'B done', isError: false, output: null, native: null }))
+  output.guide('guide', 'stop after B')
+  await output.drain()
+  output.consume(stamp({ kind: 'turn.completed', reason: 'cancelled', native: null }))
+  expect(await output.finish(true)).toMatchObject({ saved: true, completed: false })
+
+  const [a, b] = frames.filter(frame => frame.type === 'tool_use_complete').map(frame => frame.messageUuid)
+  expect(a).toBeString()
+  expect(b).toBeString()
+  expect(a).not.toBe(b)
+  expect(frames.filter(frame => frame.type === 'tool_result').map(frame => frame.sourceToolAssistantUUID)).toEqual([b, a])
+  const cold = new SessionService()
+  const { messages } = await cold.getSessionHistory(sessionId)
+  expect(messages.filter(row => row.type === 'tool_result')).toMatchObject([
+    { sourceToolAssistantUUID: b, parentUuid: b },
+    { sourceToolAssistantUUID: a, parentUuid: 'guide' },
+  ])
+  const tail = await cold.getSessionHistoryPage(sessionId, { limit: 1 })
+  expect(tail.messages).toMatchObject([{ type: 'tool_result', sourceToolAssistantUUID: a }])
+  const { entries } = await readBoundedHistoryPage(transcript)
+  const rows = projectTrajectoryRows(entries, { turnBase: 0, skipSidechain: true })
+  expect(rows.filter(row => row.kind === 'tool').map(row => [row.parentId, row.inputSummary, row.resultPreview])).toEqual([
+    [`a:${a}`, 'a', 'Tool outcome unknown.'],
+    [`a:${b}`, 'b', 'B done'],
+  ])
+})
 
 test('history projects repeated transcript UUIDs once before they become duplicate desktop row keys', async () => {
   const entries: unknown[] = [entry('prompt', 'user', 'Read the files one by one')]

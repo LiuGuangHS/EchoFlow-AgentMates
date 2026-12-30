@@ -6563,6 +6563,11 @@ export function translateCliMessage(cliMsg: any, sessionId: string): ServerMessa
         const messages: ServerMessage[] = []
         const parentToolUseId = cliParentToolUseId(cliMsg)
         const streamScope = cliStreamScope(cliMsg)
+        // Only the assistant envelope names a transcript entry. Each raw
+        // stream_event has its own UUID and an API id can span several blocks.
+        const issuer = typeof cliMsg.uuid === 'string' && cliMsg.uuid.trim()
+          ? { messageUuid: cliMsg.uuid }
+          : undefined
         const messageId = typeof cliMsg.message.id === 'string'
           ? cliMsg.message.id
           : undefined
@@ -6583,7 +6588,7 @@ export function translateCliMessage(cliMsg: any, sessionId: string): ServerMessa
             // input JSON failed to parse in content_block_stop was deferred.
             // Emit those now with the complete input from the assistant message.
             const pendingKey = block.type === 'tool_use'
-              ? pendingToolBlockKey(parentToolUseId, block.id)
+              ? pendingToolBlockKey(parentToolUseId, JSON.stringify([messageId, block.id]))
               : undefined
             if (pendingKey && streamState.pendingToolBlocks.has(pendingKey)) {
               const pending = streamState.pendingToolBlocks.get(pendingKey)!
@@ -6591,17 +6596,27 @@ export function translateCliMessage(cliMsg: any, sessionId: string): ServerMessa
               rememberToolParentUseId(streamState, block.id, pending.parentToolUseId)
               messages.push({
                 type: 'tool_use_complete',
+                ...issuer,
                 toolName: pending.toolName || block.name,
                 toolUseId: scopedToolUseId(pending.parentToolUseId, block.id),
                 ...(pending.parentToolUseId ? { originalToolUseId: block.id } : {}),
                 input: block.input,
                 parentToolUseId: pending.parentToolUseId,
               })
+            } else if (issuer && block.type === 'tool_use' && block.id) {
+              // The parsed input was already delivered at block stop. Bind
+              // its transcript address without replaying a tool completion.
+              messages.push({
+                type: 'content_delta',
+                toolUseId: scopedToolUseId(parentToolUseId, block.id),
+                ...issuer,
+              })
             }
           } else if (block.type === 'tool_use') {
             rememberToolParentUseId(streamState, block.id, parentToolUseId)
             messages.push({
               type: 'tool_use_complete',
+              ...issuer,
               toolName: block.name,
               toolUseId: scopedToolUseId(parentToolUseId, block.id),
               ...(parentToolUseId ? { originalToolUseId: block.id } : {}),
@@ -6676,6 +6691,9 @@ export function translateCliMessage(cliMsg: any, sessionId: string): ServerMessa
             messages.push({
               type: 'tool_result',
               toolUseId: scopedToolUseId(parentToolUseId, block.tool_use_id),
+              ...(typeof cliMsg.sourceToolAssistantUUID === 'string' && cliMsg.sourceToolAssistantUUID.trim()
+                ? { sourceToolAssistantUUID: cliMsg.sourceToolAssistantUUID }
+                : {}),
               ...(parentToolUseId ? { originalToolUseId: block.tool_use_id } : {}),
               content: normalizeAskUserQuestionToolResult(block.content, cliMsg.toolUseResult),
               isError: !!block.is_error,
@@ -6822,8 +6840,9 @@ export function translateCliMessage(cliMsg: any, sessionId: string): ServerMessa
               console.debug(
                 `[WS] Tool input JSON parse failed for ${toolBlock.toolName} (${toolBlock.toolUseId}), deferring to assistant message`,
               )
+              const messageId = streamState.activeMessageIdsByScope.get(activeBlock.scope)
               streamState.pendingToolBlocks.set(
-                pendingToolBlockKey(parentToolUseId, toolBlock.toolUseId),
+                pendingToolBlockKey(parentToolUseId, JSON.stringify([messageId, toolBlock.toolUseId])),
                 {
                   toolName: toolBlock.toolName,
                   toolUseId: toolBlock.toolUseId,

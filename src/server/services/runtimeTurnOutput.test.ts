@@ -1,15 +1,15 @@
 import { expect, test } from 'bun:test'
-import type { RuntimeSession } from '../runtime/contract.js'
-import type { SessionService } from './sessionService.js'
+import type { RuntimeEventBody, RuntimeSession } from '../runtime/contract.js'
+import type { RuntimeTranscriptBlock, SessionService } from './sessionService.js'
 import { RUNTIME_TEXT_CHECKPOINT_CHARS, runtimeTurnOutput } from './runtimeTurnOutput.js'
 
 function fixture() {
-  const calls: Array<{ blocks?: unknown[]; compactBoundary?: unknown }> = []
+  const calls: Array<{ blocks: RuntimeTranscriptBlock[]; compactBoundary?: unknown }> = []
   let writeIndex = 0
   const failOnWrite = new Set<number>()
   const failAfterWrite = new Set<number>()
   const sessions = {
-    appendRuntimeMessage: async (_id: string, _owner: unknown, message: { blocks?: unknown[] }) => {
+    appendRuntimeMessage: async (_id: string, _owner: unknown, message: { blocks: RuntimeTranscriptBlock[] }) => {
       const index = writeIndex++
       if (failOnWrite.has(index)) throw new Error('injected disk failure')
       calls.push(structuredClone(message))
@@ -21,6 +21,92 @@ function fixture() {
   const event = (text: string) => ({ kind: 'assistant.delta', text } as never)
   return { calls, failOnWrite, failAfterWrite, frames, sessions, owner, event }
 }
+
+function toolTurn() {
+  const { sessions, owner, frames, calls } = fixture()
+  const output = runtimeTurnOutput(sessions, 's1', owner, frame => frames.push(frame), () => true)
+  let seq = 0
+  function consume(event: RuntimeEventBody) {
+    seq++
+    output.consume({ sessionId: 's1', runId: 'run', eventId: String(seq), seq, at: seq, source: 'engine', ...event })
+  }
+  return { consume, output, frames, calls }
+}
+
+test('binds interleaved receipts to their own transcript calls when a tool use id is reused', async () => {
+  const { consume, output, frames, calls } = toolTurn()
+  const toolUseId = 'Read:0'
+  for (const toolCallId of ['a', 'b']) {
+    consume({
+      kind: 'tool.started', toolCallId, toolUseId, parentToolUseId: 'parent', name: 'Read',
+      preview: { name: 'Read', input: { file_path: toolCallId } }, input: null, native: null,
+    })
+  }
+  for (const toolCallId of [toolUseId, 'b', 'a', 'b']) {
+    consume({ kind: 'tool.completed', toolCallId, resultSummary: toolCallId, isError: false, output: null, native: null })
+  }
+  consume({ kind: 'turn.completed', reason: 'end_turn', native: null })
+  await output.finish(false)
+
+  const blocks = calls.flatMap(call => call.blocks)
+  expect(blocks).toMatchObject([
+    { type: 'tool_use', id: toolUseId, input: { file_path: 'a' } },
+    { type: 'tool_use', id: toolUseId, input: { file_path: 'b' } },
+    { type: 'tool_result', tool_use_id: toolUseId, content: 'b' },
+    { type: 'tool_result', tool_use_id: toolUseId, content: 'a' },
+  ])
+  expect(new Set(blocks.map(block => block.uuid)).size).toBe(4)
+  expect(blocks.slice(2)).toMatchObject([
+    { sourceToolAssistantUUID: blocks[1]!.uuid },
+    { sourceToolAssistantUUID: blocks[0]!.uuid },
+  ])
+  expect(frames).toMatchObject([
+    { type: 'tool_use_complete', toolUseId, messageUuid: blocks[0]!.uuid, input: { file_path: 'a' } },
+    { type: 'tool_use_complete', toolUseId, messageUuid: blocks[1]!.uuid, input: { file_path: 'b' } },
+    { type: 'tool_result', toolUseId, sourceToolAssistantUUID: blocks[1]!.uuid, content: 'b', parentToolUseId: 'parent' },
+    { type: 'tool_result', toolUseId, sourceToolAssistantUUID: blocks[0]!.uuid, content: 'a', parentToolUseId: 'parent' },
+  ])
+})
+
+test('does not assign a completion to the last of two open calls sharing the runtime call id', async () => {
+  const { consume, output, frames, calls } = toolTurn()
+  for (const toolUseId of ['a', 'b']) {
+    consume({ kind: 'tool.started', toolCallId: 'shared', toolUseId, name: 'Read', input: null, native: null })
+  }
+  consume({ kind: 'tool.completed', toolCallId: 'shared', resultSummary: 'ambiguous', isError: false, output: null, native: null })
+  expect(frames).toHaveLength(2)
+  consume({ kind: 'turn.completed', reason: 'cancelled', native: null })
+  await output.finish(true)
+  expect(frames.slice(2)).toMatchObject(['a', 'b'].map((toolUseId, index) => ({
+    type: 'tool_result', toolUseId, sourceToolAssistantUUID: calls[index]!.blocks[0]!.uuid,
+    content: 'Tool outcome unknown.', isError: true,
+  })))
+  expect(calls.at(-1)!.blocks).toMatchObject(['a', 'b'].map((toolUseId, index) => ({
+    type: 'tool_result', tool_use_id: toolUseId, sourceToolAssistantUUID: calls[index]!.blocks[0]!.uuid,
+    content: 'Tool outcome unknown.', is_error: true,
+  })))
+})
+
+test('retains the issuer for interrupted tools without tagging permission-only questions', async () => {
+  const { consume, output, frames, calls } = toolTurn()
+  consume({ kind: 'tool.started', toolCallId: 'a', name: 'Read', input: null, native: null })
+  consume({ kind: 'approval.requested', request: {
+    kind: 'user-input', requestId: 'request', toolUseId: 'question', title: 'Question', options: [],
+    form: { questions: [], readAnswers: () => undefined }, details: null, native: null,
+  } })
+  consume({ kind: 'turn.completed', reason: 'cancelled', native: null })
+  await output.finish(true)
+  const issuer = calls[0]!.blocks[0]!.uuid
+  expect(frames).toMatchObject([
+    { type: 'tool_use_complete', messageUuid: issuer },
+    { type: 'tool_result', toolUseId: 'question', content: 'Question cancelled.', isError: true },
+    { type: 'tool_result', sourceToolAssistantUUID: issuer, content: 'Tool outcome unknown.', isError: true },
+  ])
+  expect(frames[1]).not.toHaveProperty('sourceToolAssistantUUID')
+  const [question, interrupted] = calls.at(-1)!.blocks
+  expect(question).not.toHaveProperty('sourceToolAssistantUUID')
+  expect(interrupted).toMatchObject({ type: 'tool_result', sourceToolAssistantUUID: issuer, is_error: true })
+})
 
 test('checkpoints oversized text segments without duplicating earlier output', async () => {
   const f = fixture()

@@ -9,7 +9,7 @@ export const runtimeIncomplete = {
   type: 'error', code: 'RUNTIME_TURN_INCOMPLETE', message: 'Check the session before sending again.', retryable: false,
 } as const
 
-type Tool = { id: string; parentToolUseId?: string }
+type Tool = { id: string; parentToolUseId?: string; messageUuid?: string }
 
 /** Bound the largest unflushed text segment so a stalled stream still has durable output. */
 export const RUNTIME_TEXT_CHECKPOINT_CHARS = 16_000
@@ -20,7 +20,7 @@ export function runtimeTurnOutput(
   current: () => boolean, parentUuid?: string, preserveTextPrefix = false,
 ) {
   const blocks: RuntimeTranscriptBlock[] = []
-  const tools = new Map<string, Tool>()
+  const tools = new Map<string, Tool[]>()
   const questions = new Map<string, Tool>()
   let reply = ''
   let title: string | undefined
@@ -38,9 +38,13 @@ export function runtimeTurnOutput(
   let reason: Extract<RuntimeEvent, { kind: 'turn.completed' }>['reason'] = 'error'
 
   function result(tool: Tool, content: string, isError: boolean) {
-    const { id, parentToolUseId } = tool
-    blocks.push({ type: 'tool_result', uuid: randomUUID(), tool_use_id: id, content, is_error: isError, parentToolUseId })
-    emit({ type: 'tool_result', toolUseId: id, content, isError, parentToolUseId })
+    const { id, parentToolUseId, messageUuid } = tool
+    // Permission-only questions have no matching tool frame on the client.
+    const source = messageUuid ? { sourceToolAssistantUUID: messageUuid } : {}
+    blocks.push({
+      type: 'tool_result', uuid: randomUUID(), tool_use_id: id, content, is_error: isError, parentToolUseId, ...source,
+    })
+    emit({ type: 'tool_result', toolUseId: id, content, isError, parentToolUseId, ...source })
   }
 
   function flush(final: boolean, fileHistory?: FileHistorySnapshot) {
@@ -116,22 +120,27 @@ export function runtimeTurnOutput(
       case 'tool.started': {
         if (compactRequested) break
         const id = event.toolUseId ?? randomUUID()
+        const messageUuid = randomUUID()
         const name = runtimeToolName(event.name)
         const input = event.preview?.input ?? {}
         const parentToolUseId = event.parentToolUseId
-        tools.set(event.toolCallId, { id, parentToolUseId })
+        const pending = tools.get(event.toolCallId) ?? []
+        pending.push({ id, parentToolUseId, messageUuid })
+        tools.set(event.toolCallId, pending)
         hadTools = true
         hasFileOperations ||= name === 'Edit' || name === 'Write' || name === 'Bash'
-        blocks.push({ type: 'tool_use', uuid: randomUUID(), id, name, input, parentToolUseId })
-        emit({ type: 'tool_use_complete', toolUseId: id, toolName: name, input, parentToolUseId })
+        blocks.push({ type: 'tool_use', uuid: messageUuid, id, name, input, parentToolUseId })
+        emit({ type: 'tool_use_complete', toolUseId: id, messageUuid, toolName: name, input, parentToolUseId })
         return flush(false)
       }
       case 'tool.completed': {
         if (compactRequested) break
-        const tool = tools.get(event.toolCallId)
-        if (!tool) break
+        const pending = tools.get(event.toolCallId)
+        // A completion names only the runtime call id. Overlapping calls with
+        // that same id must each finish with an unknown outcome.
+        if (pending?.length !== 1) break
         tools.delete(event.toolCallId)
-        result(tool, event.incomplete ? 'Tool outcome unknown.' : event.resultSummary ?? '', event.isError)
+        result(pending[0]!, event.incomplete ? 'Tool outcome unknown.' : event.resultSummary ?? '', event.isError)
         break
       }
       case 'assistant.thinking':
@@ -186,7 +195,9 @@ export function runtimeTurnOutput(
         saved: !lostBatch, title, reply: ok ? '' : failureMessage ?? '', timing, compacted: ok }
     }
     for (const form of questions.values()) result(form, 'Question cancelled.', true)
-    for (const tool of tools.values()) result(tool, 'Tool outcome unknown.', true)
+    for (const pending of tools.values()) {
+      for (const tool of pending) result(tool, 'Tool outcome unknown.', true)
+    }
     if (reason === 'error' && !cancelled && hadTools) {
       blocks.push({ type: 'text', uuid: randomUUID(), text: '[' + runtimeIncomplete.code + '] ' + runtimeIncomplete.message })
     }

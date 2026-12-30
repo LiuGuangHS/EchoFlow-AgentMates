@@ -765,6 +765,69 @@ describe('WebSocket goal command events', () => {
 })
 
 describe('WebSocket stream event translation', () => {
+  it('keeps the issuing assistant UUID for whole and deferred tools and the explicit source on receipts', () => {
+    const sessionId = 'tool-issuer'
+    const block = { type: 'tool_use', id: 'Read:0', name: 'Read' }
+    const assistant = (uuid: string, id: string) => translateCliMessage({
+      type: 'assistant', uuid, message: { id, content: [{ ...block, input: { file_path: uuid } }] },
+    }, sessionId)
+    expect(assistant('first', 'api-1')).toMatchObject([
+      { type: 'tool_use_complete', toolUseId: 'Read:0', messageUuid: 'first', input: { file_path: 'first' } },
+    ])
+    const stream = (event: object) => translateCliMessage({ type: 'stream_event', uuid: 'event-only', event }, sessionId)
+    stream({ type: 'message_start', message: { id: 'api-2' } })
+    const start = stream({ type: 'content_block_start', index: 0, content_block: block })
+    expect(start[0]).not.toHaveProperty('messageUuid')
+    expect(stream({ type: 'content_block_stop', index: 0 })).toEqual([])
+    expect(assistant('second', 'api-2')).toMatchObject([
+      { type: 'tool_use_complete', toolUseId: 'Read:0', messageUuid: 'second', input: { file_path: 'second' } },
+    ])
+    const receipt = (sourceToolAssistantUUID?: string) => translateCliMessage({
+      type: 'user', uuid: 'receipt-only', parentUuid: 'sequential', sourceToolAssistantUUID,
+      message: { content: [{ type: 'tool_result', tool_use_id: block.id, content: 'done' }] },
+    }, sessionId)
+    for (const sourceToolAssistantUUID of ['second', 'first']) {
+      expect(receipt(sourceToolAssistantUUID)).toMatchObject([{ type: 'tool_result', sourceToolAssistantUUID }])
+    }
+    expect(receipt()[0]).not.toHaveProperty('sourceToolAssistantUUID')
+  })
+
+  it('does not consume a different API message’s deferred tool when the same tool id streams again', () => {
+    const sessionId = 'interleaved-tool-issuers'
+    const stream = (event: object) => translateCliMessage({ type: 'stream_event', event }, sessionId)
+    const tool = { type: 'tool_use', id: 'shared', name: 'Read' }
+    for (const id of ['deferred', 'parsed']) {
+      stream({ type: 'message_start', message: { id } })
+      stream({ type: 'content_block_start', index: 0, content_block: tool })
+      if (id === 'parsed') {
+        stream({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{}' } })
+      }
+      stream({ type: 'content_block_stop', index: 0 })
+    }
+    const assistant = (id: string, uuid: string) => translateCliMessage({
+      type: 'assistant', uuid, message: { id, content: [{ ...tool, input: { file_path: uuid } }] },
+    }, sessionId)
+    expect(assistant('parsed', 'second')).toEqual([{ type: 'content_delta', toolUseId: 'shared', messageUuid: 'second' }])
+    expect(assistant('deferred', 'first')).toMatchObject([
+      { type: 'tool_use_complete', toolUseId: 'shared', messageUuid: 'first', input: { file_path: 'first' } },
+    ])
+  })
+
+  it('fills the streamed tool issuer without replaying a completed input or using the stream event UUID', () => {
+    const sessionId = 'late-tool-issuer'
+    const block = { type: 'tool_use', id: 'Read:0', name: 'Read' }
+    const stream = (event: object) => translateCliMessage({ type: 'stream_event', uuid: 'event-only', event }, sessionId)
+    stream({ type: 'message_start', message: { id: 'api-id' } })
+    stream({ type: 'content_block_start', index: 0, content_block: block })
+    stream({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{}' } })
+    const completed = stream({ type: 'content_block_stop', index: 0 })
+    expect(completed).toMatchObject([{ type: 'tool_use_complete', toolUseId: 'Read:0', input: {} }])
+    expect(completed[0]).not.toHaveProperty('messageUuid')
+    expect(translateCliMessage({
+      type: 'assistant', uuid: 'issued', message: { id: 'api-id', content: [{ ...block, input: {} }] },
+    }, sessionId)).toEqual([{ type: 'content_delta', toolUseId: 'Read:0', messageUuid: 'issued' }])
+  })
+
   it('does not replay buffered assistant blocks after their raw stream events', () => {
     const sessionId = `buffered-assistant-${crypto.randomUUID()}`
 
