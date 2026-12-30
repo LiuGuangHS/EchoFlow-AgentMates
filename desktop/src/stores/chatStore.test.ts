@@ -17047,6 +17047,132 @@ describe('chatStore history mapping', () => {
     expect(useChatStore.getState().sessions[TEST_SESSION_ID]?.streamingFallback).toBeNull()
   })
 
+  describe('memory receipt reconciliation', () => {
+    const ask: MessageEntry = {
+      id: 'ask', type: 'user', content: 'remember this', timestamp: '2026-01-01T00:00:00Z',
+    }
+    const reply: MessageEntry = {
+      id: 'reply', type: 'assistant', content: 'Remembered.', timestamp: '2026-01-01T00:00:01Z',
+    }
+    const writtenPaths = ['/fixture/memory/preferences.md']
+    const saved = (id: string): MessageEntry => ({
+      id, type: 'system', content: { subtype: 'memory_saved', writtenPaths },
+      timestamp: '2026-01-01T00:00:02Z',
+    })
+    const announce = (uuid: string) => useChatStore.getState().handleServerMessage(TEST_SESSION_ID, {
+      type: 'system_notification', subtype: 'memory_saved',
+      data: { uuid, writtenPaths, timestamp: '2026-01-01T00:00:03Z' },
+    })
+    const messages = () => useChatStore.getState().sessions[TEST_SESSION_ID]!.messages
+
+    beforeEach(() => {
+      useChatStore.setState({ sessions: { [TEST_SESSION_ID]: makeSession({
+        chatState: 'idle', historyHydrated: true,
+        messages: [{ id: 'live-ask', type: 'user_text', content: 'remember this', timestamp: 1 }],
+      }) } })
+    })
+
+    it('restores the completed reconnect reply even when a save beats the transcript flush', async () => {
+      const history = Promise.withResolvers<SessionHistoryPage>()
+      vi.mocked(sessionsApi.getFullHistory)
+        .mockResolvedValueOnce({ messages: [ask] })
+        .mockReturnValueOnce(history.promise)
+      const store = useChatStore.getState()
+      store.handleServerMessage(TEST_SESSION_ID, { type: 'session_state', turnState: 'running' })
+      await store.loadHistory(TEST_SESSION_ID)
+      store.handleServerMessage(TEST_SESSION_ID, { type: 'thinking', text: 'orphan partial' })
+      store.handleServerMessage(TEST_SESSION_ID, {
+        type: 'message_complete', usage: { input_tokens: 5, output_tokens: 8 },
+      })
+      expect(sessionsApi.getFullHistory).toHaveBeenCalledTimes(2)
+      announce('saved-1')
+      announce('saved-1')
+      announce('saved-2')
+      history.resolve({ messages: [ask, reply, saved('saved-1'), saved('saved-1')] })
+
+      await vi.waitFor(() => expect(messages()).toMatchObject([
+        { id: 'ask' }, { type: 'assistant_text', content: 'Remembered.' },
+        { id: 'saved-1', type: 'memory_event' }, { id: 'saved-2', type: 'memory_event' },
+      ]))
+      // A second snapshot can still lag the write. Only the unconfirmed save survives it.
+      vi.mocked(sessionsApi.getFullHistory).mockResolvedValueOnce({ messages: [ask, reply] })
+      await store.loadHistory(TEST_SESSION_ID, { mode: 'terminal-reconnect' })
+      expect(messages().map(row => row.id)).toEqual(['ask', 'reply', 'saved-2'])
+    })
+
+    it('hydrates live text and backfills missed receipts on a warm refresh by UUID', async () => {
+      const history = Promise.withResolvers<SessionHistoryPage>()
+      vi.mocked(sessionsApi.getFullHistory).mockReturnValueOnce(history.promise)
+      const store = useChatStore.getState()
+      const load = store.loadHistory(TEST_SESSION_ID)
+      announce('both')
+      announce('live')
+      history.resolve({ messages: [ask, saved('offline'), saved('both')] })
+      await load
+      announce('offline')
+      announce('later')
+      expect(messages()).toMatchObject([
+        { id: 'live-ask', transcriptMessageId: 'ask' },
+        { id: 'offline' }, { id: 'both' }, { id: 'live' }, { id: 'later' },
+      ])
+
+      vi.mocked(sessionsApi.getFullHistory).mockResolvedValueOnce({ messages: [ask] })
+      await store.reloadHistory(TEST_SESSION_ID)
+      expect(messages().map(row => row.id)).toEqual(['ask', 'live', 'later'])
+    })
+
+    it('keeps a single copy of the prompt when a save arrives during a bounded reload', async () => {
+      vi.mocked(sessionsApi.getFullHistory).mockResolvedValueOnce({
+        messages: [ask, reply],
+        page: {
+          nextCursor: null, hasMore: false, historyComplete: false,
+          sourceVersion: 'bounded', scannedBytes: 100, omittedOversizedEntries: 1,
+        },
+      })
+      const reload = useChatStore.getState().reloadHistory(TEST_SESSION_ID, { messages: messages() })
+      announce('live')
+      await reload
+      expect(messages()).toMatchObject([
+        { type: 'user_text', transcriptMessageId: 'ask' }, { id: 'reply' }, { id: 'live' },
+      ])
+    })
+
+    it('keeps a concurrent goal mutation protected even when followed by a save', async () => {
+      const store = useChatStore.getState()
+      vi.mocked(sessionsApi.getFullHistory).mockResolvedValueOnce({ messages: [ask, reply] })
+      const reload = store.reloadHistory(TEST_SESSION_ID, { messages: messages() })
+      store.handleServerMessage(TEST_SESSION_ID, {
+        type: 'system_notification', subtype: 'goal_event',
+        data: { action: 'created', status: 'active', objective: 'new goal' },
+      })
+      announce('live')
+      await reload
+      expect(messages()).toMatchObject([{ id: 'live-ask' }, { type: 'goal_event' }, { id: 'live' }])
+    })
+
+    it('accepts the pending stop when only a background save arrived before the turn replay', async () => {
+      const store = useChatStore.getState()
+      store.handleServerMessage(TEST_SESSION_ID, { type: 'session_state', turnState: 'running', stopTurnId: 'turn-A' })
+      expect(store.stopGeneration(TEST_SESSION_ID, { notifyOnFailure: false })).toBe(true)
+      const pending = store.getSession(TEST_SESSION_ID).pendingStop!
+      announce('late')
+      store.handleServerMessage(TEST_SESSION_ID, { type: 'stop_accepted' })
+      expect(await pending.result).toBeUndefined()
+      expect(store.getSession(TEST_SESSION_ID).chatState).toBe('idle')
+      expect(messages().some(message => message.id === 'late')).toBe(true)
+    })
+
+    it('keeps rewind validation strict and drops pending receipts on clear', async () => {
+      const store = useChatStore.getState()
+      const reload = store.reloadHistory(TEST_SESSION_ID, { messages: messages() }, { requireApplied: true })
+      announce('pending')
+      await expect(reload).rejects.toThrow('History reload was not applied')
+      store.clearMessages(TEST_SESSION_ID)
+      await store.reloadHistory(TEST_SESSION_ID)
+      expect(messages()).toEqual([])
+    })
+  })
+
   it('merges a background memory receipt into cold history once and preserves subsequent saves to the same file', async () => {
     const receipt = {
       uuid: 'saved-1', writtenPaths: ['/fixture/memory/preferences.md'], verb: 'Improved',

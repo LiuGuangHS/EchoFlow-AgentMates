@@ -4267,6 +4267,51 @@ describe('WebSocket handler session isolation', () => {
     })
   })
 
+  it('delivers a late memory save after result while the next input is still being prepared', async () => {
+    const sessionId = crypto.randomUUID()
+    const ws = makeClientSocket(sessionId)
+    const sdk = makeSdkSocket(sessionId, 'fixture')
+    const emit = (frame: object) => handleWebSocket.message(sdk, JSON.stringify({ session_id: sessionId, ...frame }))
+    const preparing = deferred<boolean>()
+    const send = spyOn(conversationService, 'sendMessage').mockReturnValue(preparing.promise).mockResolvedValueOnce(true)
+    spyOn(sessionService, 'getCustomTitle').mockResolvedValue('Fixture')
+    const sessions = (conversationService as unknown as { sessions: Map<string, object> }).sessions
+    sessions.set(sessionId, {
+      sdkToken: 'fixture', pendingOutbound: [], sdkMessages: [], outputCallbacks: [],
+      pendingPermissionRequests: new Map(), cliRuntime: { cliRuntimeId: 'bundled' },
+    })
+    try {
+      handleWebSocket.open(sdk)
+      handleWebSocket.open(ws)
+      handleWebSocket.message(ws, JSON.stringify({ type: 'user_message', content: 'first' }))
+      await flushMicrotasks(30)
+      const firstUuid = send.mock.calls[0]?.[3]?.messageUuid
+      expect(firstUuid).toBeString()
+      emit({ type: 'system', subtype: 'input_turn_start', message_uuids: [firstUuid] })
+      emit({ type: 'result', subtype: 'success', is_error: false })
+      expect(getSessionTurnState(sessionId)).toBe('idle')
+
+      handleWebSocket.message(ws, JSON.stringify({ type: 'user_message', content: 'second' }))
+      await flushMicrotasks(30)
+      expect(send).toHaveBeenCalledTimes(2)
+      ws.sent.length = 0
+      const receipt = {
+        type: 'system', subtype: 'memory_saved', uuid: crypto.randomUUID(), writtenPaths: ['/fixture/memory/topic.md'],
+      }
+      emit({ type: 'system', subtype: 'status', status: 'compacting' })
+      emit({ ...receipt, uuid: crypto.randomUUID(), session_id: crypto.randomUUID() })
+      emit(receipt)
+      expect(ws.sent.map(raw => JSON.parse(raw))).toEqual([{
+        type: 'system_notification', subtype: 'memory_saved',
+        data: { uuid: receipt.uuid, writtenPaths: receipt.writtenPaths },
+      }])
+    } finally {
+      preparing.resolve(true)
+      await flushMicrotasks()
+      sessions.delete(sessionId)
+    }
+  })
+
   it('restores the executing batch and a later tool-time replay across disconnects', async () => {
     const sessionId = crypto.randomUUID()
     const ws = makeClientSocket(sessionId)

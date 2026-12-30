@@ -417,6 +417,8 @@ export type PerSessionState = {
   preHydrationSocketGapPending?: boolean
   historyBootstrapDisabled?: boolean
   historyMutationEpoch?: number
+  /** UUID-backed saves included in historyMutationEpoch, mergeable on ordinary reads. */
+  memoryReceiptRevision?: number
   /** Changes when a directed child stream starts or settles. */
   agentStreamRevision?: number
   replaceHistoryOnCompletion?: boolean
@@ -2084,6 +2086,37 @@ function mergeRestoredParentToolMessages(
   }
   merged.push(...unanchored)
   return merged
+}
+
+// Only UUID-backed receipts can be reconciled. Restored rows replace their live
+// copies, so an unflushed save survives reads only until history confirms it.
+const memoryReceiptSources = new WeakMap<UIMessage, 'live' | 'history'>()
+
+function historyReadEpoch(session: PerSessionState | undefined, strict = false): number {
+  const epoch = session?.historyMutationEpoch ?? 0
+  return strict ? epoch : epoch - (session?.memoryReceiptRevision ?? 0)
+}
+
+function unchangedExceptForMemoryReceipts(
+  messages: UIMessage[],
+  baseline: UIMessage[] | undefined,
+): boolean {
+  if (messages === baseline) return true
+  if (!baseline || messages.length <= baseline.length) return false
+  // Hydrate transcript ids only if the entire original prefix is untouched.
+  return messages.every((row, index) => index < baseline.length
+    ? row === baseline[index]
+    : memoryReceiptSources.get(row) === 'live')
+}
+
+function mergeRestoredMemoryReceipts(messages: UIMessage[], restored: UIMessage[]): UIMessage[] {
+  const receipts = restored.filter(row => memoryReceiptSources.get(row) === 'history')
+  if (!receipts.length) return messages
+  const ids = new Set(receipts.map(row => row.id))
+  return [
+    ...messages.filter(row => row.type !== 'memory_event' || !ids.has(row.id)),
+    ...receipts,
+  ]
 }
 
 function mergeRestoredHistoryIntoLiveMessages(
@@ -4627,7 +4660,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       const pendingStop = {
         ...target, result, finish, notifyOnFailure: options?.notifyOnFailure ?? true,
         approvals: new Set(session ? stopApprovals(session) : []),
-        historyMutationEpoch: session?.historyMutationEpoch ?? 0,
+        historyMutationEpoch: historyReadEpoch(session),
       }
       set(state => ({ sessions: updateSessionIn(state.sessions, sessionId, () => ({ pendingStop })) }))
       return true
@@ -4723,7 +4756,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
       terminalReconnectBoundary
       ? terminalReconnectBoundary.latestTerminalBaselineMessagesById
       : terminalReconnectBoundary?.baselineMessagesById
-    const requestedMutationEpoch = sessionAtLoadStart?.historyMutationEpoch ?? 0
+    const requestedMutationEpoch = historyReadEpoch(sessionAtLoadStart)
     const requestedMessages = sessionAtLoadStart?.messages
     const requestedTokenUsage = terminalReconnectBoundary
       ? useLatestReconnectBaselines
@@ -4806,7 +4839,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
               requestedReloadCompletionGeneration
           if (
             !shouldBackfillColdHistory &&
-            (session.historyMutationEpoch ?? 0) !== requestedMutationEpoch
+            historyReadEpoch(session) !== requestedMutationEpoch
           ) {
             const abortedLoadUpdate = buildAbortedHistoryLoadUpdate(session)
             return Object.keys(abortedLoadUpdate).length > 0
@@ -4870,6 +4903,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
                   )
               const currentLiveMessages = discardBaselineMessages
                 ? s.messages.filter((message) =>
+                    memoryReceiptSources.get(message) === 'live' ||
                     discardedBaselineMessagesById?.get(message.id) !== message)
                 : terminalReconnectBoundary
                   ? s.messages.filter((message) =>
@@ -4884,7 +4918,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
               const liveMessages = !discardBaselineMessages &&
                 shouldBackfillColdHistory &&
                 s.chatState === 'idle' &&
-                s.messages === requestedMessages
+                unchangedExceptForMemoryReceipts(s.messages, requestedMessages)
                 ? dropDuplicateTranscriptTextMessages(
                     mergeRestoredTranscriptMessageIds(s.messages, uiMessages, s.pendingCliInputs),
                   )
@@ -4899,7 +4933,10 @@ export const useChatStore = create<ChatStore>((setState, get) => {
                     backgroundAgentTasks,
                   )
                 : mergeRestoredHistoryIntoLiveMessages(
-                    mergeBackgroundTaskMessages(s.messages, backgroundAgentTasks),
+                    mergeBackgroundTaskMessages(
+                      mergeRestoredMemoryReceipts(s.messages, uiMessages),
+                      backgroundAgentTasks,
+                    ),
                     uiMessages,
                     s.pendingCliInputs,
                   )
@@ -5091,7 +5128,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
               requestedReloadCompletionGeneration
           if (
             !shouldBackfillColdHistory &&
-            (session.historyMutationEpoch ?? 0) !== requestedMutationEpoch
+            historyReadEpoch(session) !== requestedMutationEpoch
           ) {
             const abortedLoadUpdate = buildAbortedHistoryLoadUpdate(session)
             return Object.keys(abortedLoadUpdate).length > 0
@@ -5161,7 +5198,8 @@ export const useChatStore = create<ChatStore>((setState, get) => {
     historyReloadControllers.set(sessionId, controller)
     try {
       const sessionAtReloadStart = get().sessions[sessionId]
-      const requestedMutationEpoch = sessionAtReloadStart?.historyMutationEpoch ?? 0
+      const strictReload = options?.requireApplied === true || guard?.rewoundMessageId !== undefined
+      const requestedMutationEpoch = historyReadEpoch(sessionAtReloadStart, strictReload)
       const pendingLoad = historyLoadsInFlight.get(sessionId)
       if (pendingLoad?.lifecycleGeneration === lifecycleGeneration) {
         await pendingLoad.promise
@@ -5219,7 +5257,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           current.isPreparingTurn || current.pendingStop || hasPendingPermissionRequests(current) ||
           (options?.requireApplied && (!approvalConnectionReady(current) || current.isSwitchingProject)) ||
           current.turnStartRevision !== sessionAtReloadStart?.turnStartRevision ||
-          (current.historyMutationEpoch ?? 0) !== requestedMutationEpoch
+          historyReadEpoch(current, strictReload) !== requestedMutationEpoch
         ) {
           return skipReload()
         }
@@ -5237,13 +5275,12 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         )
         const activeGoalChangedWhileLoading =
           (session.activeGoalRevision ?? 0) !== requestedActiveGoalRevision
-        // Keep only goal events that arrived after this authoritative reload
-        // started. Reusing the full live array would also retain stale partial
-        // output, while dropping these rows would make the timeline disagree
-        // with the guarded activeGoal state (especially after a live clear).
-        const liveGoalEventsWhileLoading = session.messages.filter((message) =>
-          message.type === 'goal_event' &&
-          !requestedGoalEventIds.has(message.id))
+        // Keep new goal events and unconfirmed saves without carrying stale
+        // foreground output into the authoritative reply. A rewind replaces
+        // even unconfirmed rows from the removed turn.
+        const liveEvents = session.messages.filter((message) =>
+          (message.type === 'goal_event' && !requestedGoalEventIds.has(message.id)) ||
+          (!strictReload && memoryReceiptSources.get(message) === 'live'))
         const tokenUsageChangedWhileLoading =
           session.tokenUsage !== requestedTokenUsage
         // A bounded read may omit oversized records (including tool calls).
@@ -5252,17 +5289,14 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         const reloadedMessages = !historyComplete
           ? mergeColdRestoredHistoryIntoLiveMessages(
               uiMessages,
-              session.messages === sessionAtFetchStart?.messages
+              unchangedExceptForMemoryReceipts(session.messages, sessionAtFetchStart?.messages)
                 ? dropDuplicateTranscriptTextMessages(
                     mergeRestoredTranscriptMessageIds(session.messages, uiMessages, session.pendingCliInputs),
                   )
                 : session.messages,
             )
-          : liveGoalEventsWhileLoading.length > 0
-          ? mergeColdRestoredHistoryIntoLiveMessages(
-              uiMessages,
-              liveGoalEventsWhileLoading,
-            )
+          : liveEvents.length > 0
+          ? mergeColdRestoredHistoryIntoLiveMessages(uiMessages, liveEvents)
           : uiMessages
         const messages = mergeBackgroundTaskMessages(
           reloadedMessages,
@@ -5779,7 +5813,7 @@ export const useChatStore = create<ChatStore>((setState, get) => {
         if (!session || !pending) break
         // The receipt acknowledges the old target only. A replay from another
         // client can arrive without this socket ever seeing its thinking status.
-        const replaced = pending.historyMutationEpoch !== (session.historyMutationEpoch ?? 0) &&
+        const replaced = pending.historyMutationEpoch !== historyReadEpoch(session) &&
           (!pending.turnId || lastTranscriptUserMessageId(session) !== pending.turnId)
         if (pending.turnId !== (session.stopTurnId ?? null) || replaced ||
             stopApprovals(session).some(request => !pending.approvals.has(request))) {
@@ -7562,23 +7596,23 @@ export const useChatStore = create<ChatStore>((setState, get) => {
           const files = normalizeMemoryEventFiles(msg.data)
           if (files.length > 0) {
             const { uuid, timestamp } = msg.data as { uuid?: unknown; timestamp?: unknown }
-            const id = typeof uuid === 'string' && uuid ? uuid : nextId()
+            const id = typeof uuid === 'string' ? nonEmptyHistoryIdentityPart(uuid) : undefined
             update((session) => {
-              if (session.messages.some(item => item.type === 'memory_event' && item.id === id)) return {}
+              if (id && session.messages.some(item => item.type === 'memory_event' && item.id === id)) return {}
+              const receipt: UIMessage = {
+                id: id ?? nextId(),
+                type: 'memory_event',
+                event: 'saved',
+                files,
+                message: msg.message,
+                teamCount: normalizeMemoryTeamCount(msg.data),
+                timestamp: typeof timestamp === 'string' ? transcriptTimestamp(timestamp) : Date.now(),
+              }
+              if (id) memoryReceiptSources.set(receipt, 'live')
               return {
                 historyMutationEpoch: (session.historyMutationEpoch ?? 0) + 1,
-                messages: [
-                  ...session.messages,
-                  {
-                    id,
-                    type: 'memory_event',
-                    event: 'saved',
-                    files,
-                    message: msg.message,
-                    teamCount: normalizeMemoryTeamCount(msg.data),
-                    timestamp: typeof timestamp === 'string' ? transcriptTimestamp(timestamp) : Date.now(),
-                  },
-                ],
+                memoryReceiptRevision: (session.memoryReceiptRevision ?? 0) + (id ? 1 : 0),
+                messages: [...session.messages, receipt],
               }
             })
           }
@@ -9697,6 +9731,7 @@ export function mapHistoryMessagesToUiMessages(
 ): UIMessage[] {
   const includeTeammateMessages = options?.includeTeammateMessages === true
   const uiMessages: UIMessage[] = []
+  const memoryReceiptIds = new Set<string>()
   const calls = indexHistoryToolCalls(messages)
   let pendingGoalCommand: { name: string; args: string } | null = null
 
@@ -9965,10 +10000,12 @@ export function mapHistoryMessagesToUiMessages(
     if (msg.type === 'system' && msg.content && typeof msg.content === 'object') {
       const subtype = (msg.content as { subtype?: unknown }).subtype
       if (subtype === 'memory_saved') {
+        const id = nonEmptyHistoryIdentityPart(msg.id)
+        if (id && memoryReceiptIds.has(id)) continue
         const files = normalizeMemoryEventFiles(msg.content)
         if (files.length > 0) {
-          uiMessages.push({
-            id: msg.id || nextId(),
+          const receipt: UIMessage = {
+            id: id ?? nextId(),
             type: 'memory_event',
             event: 'saved',
             files,
@@ -9977,7 +10014,12 @@ export function mapHistoryMessagesToUiMessages(
               : undefined,
             teamCount: normalizeMemoryTeamCount(msg.content),
             timestamp,
-          })
+          }
+          if (id) {
+            memoryReceiptIds.add(id)
+            memoryReceiptSources.set(receipt, 'history')
+          }
+          uiMessages.push(receipt)
         }
       }
     }

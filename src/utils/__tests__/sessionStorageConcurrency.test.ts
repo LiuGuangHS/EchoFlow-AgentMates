@@ -22,6 +22,7 @@ import * as git from '../git.js'
 import {
   createAssistantMessage,
   createCompactBoundaryMessage,
+  createMemorySavedMessage,
   createProgressMessage,
   createUserMessage,
 } from '../messages.js'
@@ -285,6 +286,37 @@ describe('concurrent transcript recording', () => {
     const { messages } = await loadTranscriptFile(path)
     expect(messages.get(prompt.uuid)).toMatchObject({ sessionId, promptId, parentUuid: null })
     expect(messages.get(reply.uuid)).toMatchObject({ sessionId, parentUuid: prompt.uuid })
+  })
+
+  it('marks only inherited memory receipts on the first --resume --fork-session write', async () => {
+    const prompt = createUserMessage({ content: 'Parent question', timestamp: '2026-01-01T00:00:00Z' })
+    const receipt = { ...createMemorySavedMessage(['parent.md']), timestamp: '2026-01-01T00:00:01Z' }
+    const reply = { ...createAssistantMessage({ content: 'Parent answer' }), timestamp: '2026-01-01T00:00:02Z' }
+    await recordTranscript([prompt, receipt, reply])
+    await flushSessionStorage()
+
+    const forkId = randomUUID()
+    switchSession(asSessionId(forkId))
+    await resetSessionFilePointer()
+    const parent = await getLastSessionLog(sessionId)
+    expect(parent?.messages[1]).toMatchObject({ uuid: receipt.uuid, sessionId })
+    expect(parent?.messages[1]).not.toHaveProperty('forkedFrom')
+
+    const next = createUserMessage({ content: 'Fork question' })
+    const local = { ...createMemorySavedMessage(['child.md']), sessionId: forkId }
+    await recordTranscript([...parent!.messages, next, local])
+    await flushSessionStorage()
+
+    const { messages } = await loadTranscriptFile(getTranscriptPathForSession(forkId))
+    expect(messages.get(receipt.uuid)).toMatchObject({
+      ...receipt, sessionId: forkId, parentUuid: prompt.uuid,
+      forkedFrom: { sessionId, messageUuid: receipt.uuid },
+    })
+    expect(messages.get(reply.uuid)).toMatchObject({ sessionId: forkId, parentUuid: receipt.uuid })
+    expect(messages.get(reply.uuid)).not.toHaveProperty('forkedFrom')
+    expect(messages.get(next.uuid)?.parentUuid).toBe(reply.uuid)
+    expect(messages.get(local.uuid)).toMatchObject({ ...local, parentUuid: next.uuid })
+    expect(messages.get(local.uuid)).not.toHaveProperty('forkedFrom')
   })
 
   it('flushes the final assistant block even when shutdown begins before its UUID lookup finishes', async () => {

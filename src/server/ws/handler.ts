@@ -2185,6 +2185,8 @@ async function handleUserMessage(
         if (
           userMessageSent ||
           belongsToEarlierInput(sessionId, activeTurn, cliMsg) ||
+          // Background memory saves can arrive after result while the next input is being prepared.
+          (cliMsg.type === 'system' && cliMsg.subtype === 'memory_saved') ||
           (cliMsg.type === 'result' && cliMsg.is_error) ||
           isAgentRunMessageFrame(cliMsg)
         ) {

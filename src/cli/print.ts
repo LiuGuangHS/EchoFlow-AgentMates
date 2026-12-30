@@ -1388,8 +1388,10 @@ function runHeadlessStreaming(
   }, initialMessages)
   const removeAgentRunMessageSink = bindAgentRunMessageSink(structuredIO)
   // Switching away and back to the same session also invalidates an old fork.
-  let memorySessionGeneration = 0
-  const stopTrackingMemorySession = onSessionSwitch(() => { memorySessionGeneration++ })
+  let memorySessionGeneration: symbol | undefined = Symbol()
+  const stopTrackingMemorySession = onSessionSwitch(() => {
+    if (memorySessionGeneration) memorySessionGeneration = Symbol()
+  })
 
   const {
     publish: publishTaskNotification,
@@ -2651,6 +2653,7 @@ function runHeadlessStreaming(
               orphanedPermission: cmd.orphanedPermission,
               requiredComputerUse,
               createSystemMessageHandler: () => {
+                if (!memoryGeneration || memoryGeneration !== memorySessionGeneration) return
                 const record = captureMemorySavedRecorder()
                 const delivered = new Set<UUID>()
                 return event => {
@@ -3371,6 +3374,8 @@ function runHeadlessStreaming(
           suggestionState.pendingSuggestion = null
           sendControlResponseSuccess(message)
         } else if (message.request.subtype === 'end_session') {
+          // Older turns may still be saving memory while the active turn drains.
+          memorySessionGeneration = undefined
           sessionMessageInbox.cancelQueued(dequeueAllMatching)
           logForDebugging(
             `[print.ts] end_session received, reason=${message.request.reason ?? 'unspecified'}`,

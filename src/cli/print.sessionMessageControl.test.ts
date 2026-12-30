@@ -292,6 +292,61 @@ test.each(['idle', 'interrupted', 'switched', 'closed'] as const)(
   15_000,
 )
 
+test('end_session retires older memory callbacks before the active turn drains', async () => {
+  clearCommandQueue()
+  const { createMemorySavedMessage } = await import('../utils/messages.js')
+  const saved = createMemorySavedMessage([join(home, 'memory', 'older-turn.md')])
+  const input = new Stream<string>()
+  const send = (frame: unknown) => input.enqueue(JSON.stringify(frame) + '\n')
+  const prompt = (content: string) => send({
+    type: 'user', uuid: crypto.randomUUID(), message: { role: 'user', content },
+  })
+  let state = getDefaultAppState()
+  let firstTurn: ToolUseContext['appendSystemMessage']
+  const drain = Promise.withResolvers<void>()
+  const query = spyOn(queryModule, 'query').mockImplementation(async function* (params) {
+    if (firstTurn) {
+      send({ type: 'control_request', request_id: 'end', request: { subtype: 'end_session' } })
+      await drain.promise
+      return { reason: 'completed' } as const
+    }
+    firstTurn = params.toolUseContext.appendSystemMessage
+    yield createAssistantMessage({ content: 'first reply' })
+    return { reason: 'completed' } as const
+  })
+  const output = __runHeadlessStreamingForTests(
+    new StructuredIO(input), [], [], [], [], unexpectedToolCall,
+    {}, () => state, update => { state = update(state) }, [],
+    { ...streamJsonOptions, systemPrompt: 'fixture', userSpecifiedModel: 'claude-sonnet-4-5' },
+  )
+  const receipts: StdoutMessage[] = []
+  let ended = false
+  try {
+    prompt('first prompt')
+    for await (const frame of output) {
+      if (frame.type === 'system' && frame.subtype === 'memory_saved') receipts.push(frame)
+      if (frame.type === 'result' && !ended) {
+        expect(firstTurn).toBeFunction()
+        prompt('next prompt')
+      }
+      if (frame.type === 'control_response' && frame.response.request_id === 'end') {
+        expect(frame.response.subtype).toBe('success')
+        ended = true
+        firstTurn?.(saved)
+        drain.resolve()
+      }
+    }
+    expect(ended).toBe(true)
+    expect(query).toHaveBeenCalledTimes(2)
+    expect(receipts).toEqual([])
+  } finally {
+    drain.resolve()
+    input.done()
+    clearCommandQueue()
+    query.mockRestore()
+  }
+}, 15_000)
+
 test('SDK control and receipt schemas preserve stable IDs and reject invalid wire messages', () => {
   expect(sessionMessageInputSchema.parse({ ...peer, start_if_idle: true }).start_if_idle).toBe(true)
   expect(sessionMessageInputSchema.safeParse({ ...peer, start_if_idle: 'true' }).success).toBe(false)

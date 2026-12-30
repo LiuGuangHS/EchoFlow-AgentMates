@@ -1363,6 +1363,14 @@ class Project {
           effectiveParentUuid = message.sourceToolAssistantUUID
         }
 
+        // --fork-session replays interactive receipts as links in the chain.
+        // Keep their source so history can hide saves made in the parent.
+        const receiptSessionId =
+          message.type === 'system' && message.subtype === 'memory_saved' &&
+          'sessionId' in message && typeof message.sessionId === 'string'
+            ? message.sessionId
+            : undefined
+
         const transcriptMessage: TranscriptMessage = {
           parentUuid: isCompactBoundary ? null : effectiveParentUuid,
           logicalParentUuid: isCompactBoundary ? parentUuid : undefined,
@@ -1372,6 +1380,9 @@ class Project {
           promptId: message.type === 'user' ? promptId : undefined,
           agentId,
           ...message,
+          ...(!isSidechain && receiptSessionId && receiptSessionId !== sessionId && {
+            forkedFrom: { sessionId: receiptSessionId, messageUuid: message.uuid },
+          }),
           // Session-stamp fields MUST come after the spread. On --fork-session
           // and --resume, messages arrive as SerializedMessage (carries source
           // sessionId/cwd/etc. because removeExtraFields only strips parentUuid
