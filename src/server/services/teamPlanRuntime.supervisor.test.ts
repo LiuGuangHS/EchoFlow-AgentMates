@@ -1130,41 +1130,88 @@ test('an older inbox acknowledgement cannot clear a different admission with the
 test.each(['accepted', 'uncertain'])('a cold restart never replays %s mail after an interrupted receipt', async outcome => {
   const runtime = await import('./teamPlanRuntime.js')
   const locks = await import('../../utils/lockfile.js')
-  const { getInboxPath, readUnreadMessages } = await import('../../utils/teammateMailbox.js')
+  const { getTeamFilePath } = await import('../../utils/swarm/teamHelpers.js')
+  const { memberControl, receiptKey } = await import('./teamRuntimeControl.js')
+  const { migrationMaintenance } = await import('../migrationMaintenance.js')
+  const { getInboxPath, readMailboxHistory, readUnreadMessages } = await import('../../utils/teammateMailbox.js')
   const h = await startHarness(['reader'])
   try {
     await h.waitFor(async () => (await h.leadNotifications()).length === 1, 'initial result')
+    const reader = h.memberIds.reader
+    if (!reader) throw new Error('Missing reader session')
     const inbox = getInboxPath('reader', h.teamName)
+    const roster = getTeamFilePath(h.teamName)
     const lock = locks.lock
     const send = h.service.sendMessage.bind(h.service)
-    let attempts = 0
+    const writes: boolean[] = []
+    let resultSeen = false
+    const onResult = (message: { type: string; parent_tool_use_id?: string }) => {
+      if (message.type === 'result' && !message.parent_tool_use_id) resultSeen = true
+    }
+    h.service.onOutput(reader, onResult)
+    const resumeRoster = Promise.withResolvers<void>()
+    let inboxAttempts = 0
     const blocked = spyOn(locks, 'lock').mockImplementation(async (file, options) => {
-      if (file === inbox && attempts) throw Object.assign(new Error('receipt unavailable'), { code: 'ELOCKED' })
+      // A fast worker can finish while the roster still shows the previous idle turn.
+      if (file === roster && writes.length) await resumeRoster.promise
+      if (file === inbox && writes.length) {
+        inboxAttempts++
+        throw Object.assign(new Error('receipt unavailable'), { code: 'ELOCKED' })
+      }
       return lock(file, options)
     })
     const sender = spyOn(h.service, 'sendMessage').mockImplementation(async (...args: Parameters<typeof send>) => {
       const accepted = await send(...args)
-      if (args[0] === h.memberIds.reader) {
-        attempts++
+      if (args[0] === reader) {
+        writes.push(accepted)
         if (outcome === 'uncertain') throw new Error('fixture socket disconnected after write')
       }
       return accepted
     })
     try {
       await messageMember(h, 'reader', 'user', 'Only once')
-      await h.waitFor(async () => h.requests.some(item => item.prompt.includes('Only once')) &&
-        (await h.teamMember('reader'))?.isActive === false, 'worker result before receipt')
+      await h.waitFor(() => resultSeen && h.requests.some(item => item.prompt.includes('Only once')), 'worker result before receipt')
+      expect(writes).toEqual([true])
+      expect(await h.teamMember('reader')).toMatchObject({ mailDelivery: { state: 'sending' } })
+      resumeRoster.resolve()
+      // Finish the tracked send and result writes before discarding the owner.
+      // Only a durable acceptance can authorize receipt repair on restart.
+      await migrationMaintenance.drain()
+      const unread = await readUnreadMessages('reader', h.teamName)
+      expect(unread).toMatchObject([{ text: 'Only once' }])
+      expect(await h.teamMember('reader')).toMatchObject({
+        isActive: false,
+        mailDelivery: { state: outcome === 'accepted' ? 'accepted' : 'sending', keys: unread.map(receiptKey) },
+      })
+      expect(inboxAttempts > 0).toBe(outcome === 'accepted')
       runtime.forgetTeamPlanRuntimesForTests()
-      await h.service.stopSessionAndWait(h.memberIds.reader!)
+      await h.service.stopSessionAndWait(reader)
     } finally {
+      resumeRoster.resolve()
+      h.service.removeOutputCallback(reader, onResult)
       blocked.mockRestore()
       sender.mockRestore()
     }
+    using starts = spyOn(h.service, 'startSession')
     expect(await runtime.rehydrateTeamPlanRuntimesForSession(h.parentId)).toBe(true)
-    await Bun.sleep(900)
+    // Every pass checks the lead, even when an uncertain delivery freezes the worker.
+    // Allow the receipt pass and subsequent opportunities to pick up the same mail.
+    using live = spyOn(h.service, 'hasSession')
+    await h.waitFor(() => live.mock.calls.filter(([id]) => id === h.parentId).length >= 3, 'recovered supervisor passes')
+    await migrationMaintenance.drain()
+    expect(starts).not.toHaveBeenCalled()
     expect(h.requests.filter(item => item.prompt.includes('Only once'))).toHaveLength(1)
-    expect(h.service.hasSession(h.memberIds.reader!)).toBe(false)
+    expect(h.service.hasSession(reader)).toBe(false)
     expect(await readUnreadMessages('reader', h.teamName)).toHaveLength(outcome === 'accepted' ? 0 : 1)
+    expect(await readMailboxHistory('reader', h.teamName)).toMatchObject([{ text: 'Only once', read: outcome === 'accepted' }])
+    const member = await h.teamMember('reader')
+    if (!member) throw new Error('Missing recovered reader')
+    if (outcome === 'accepted') {
+      expect(memberControl(member).mailDelivery).toBeUndefined()
+    } else {
+      expect(memberControl(member).mailDelivery?.state).toBe('sending')
+      expect((await planRequest(h)).control.members[0]).toMatchObject({ state: 'unknown', selectable: false })
+    }
   } finally { await h.cleanup() }
 }, 30_000)
 
