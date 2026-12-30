@@ -1,5 +1,6 @@
 import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
+import { AutocompletePositionerCssVariables } from '@base-ui/react/autocomplete'
 
 import { describe, expect, it } from 'vitest'
 
@@ -23,6 +24,12 @@ const TAILWIND_BUILTIN = new Set([
   '--spacing', '--container-sm', '--container-md', '--container-lg',
   '--text-xs', '--text-sm', '--text-base', '--text-lg', '--text-xl',
   '--ease-in', '--ease-out', '--ease-in-out',
+])
+
+const autocompleteDimensions = new Set<string>([
+  AutocompletePositionerCssVariables.availableWidth,
+  AutocompletePositionerCssVariables.availableHeight,
+  AutocompletePositionerCssVariables.anchorWidth,
 ])
 
 /** Set on an element at runtime rather than declared in the stylesheet. */
@@ -70,6 +77,7 @@ describe('css custom property usage', () => {
       const source = readFileSync(file, 'utf8')
       // Base UI writes the available space on its Positioner at runtime.
       const hasPositioner = /<(Menu|Popover)\.Positioner\b/.test(source)
+      const hasAutocomplete = /<Autocomplete\.Positioner\b/.test(source)
       const lines = source.split('\n')
       lines.forEach((line, index) => {
         for (const match of line.matchAll(/var\(\s*(--[a-zA-Z0-9-]+)/g)) {
@@ -78,6 +86,7 @@ describe('css custom property usage', () => {
           if (TAILWIND_BUILTIN.has(token)) continue
           if (RUNTIME_INJECTED.has(token)) continue
           if (hasPositioner && (token === '--available-width' || token === '--available-height')) continue
+          if (hasAutocomplete && autocompleteDimensions.has(token)) continue
           unresolved.push(`${file.replace(SRC_ROOT, 'src')}:${index + 1}  ${token}`)
         }
       })

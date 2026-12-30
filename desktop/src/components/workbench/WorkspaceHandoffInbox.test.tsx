@@ -42,6 +42,7 @@ afterEach(() => {
   useWorkspaceContentStore.getState().clearSession(sessionId)
   useWorkspaceStore.setState({ bySession: {} })
   vi.restoreAllMocks()
+  useUIStore.setState(useUIStore.getInitialState(), true)
   vi.unstubAllGlobals()
 })
 
