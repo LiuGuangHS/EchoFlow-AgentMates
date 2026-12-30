@@ -186,10 +186,12 @@ export class AntigravityLocalMcpBridge {
   constructor(private protectPort?: (port: number) => void | (() => void)) {}
 
   private listen() {
+    const hostname = '127.0.0.1'
+    let boundHost: string
     const server = Bun.serve({
-      hostname: '127.0.0.1', port: 0, maxRequestBodySize: 2 * 1024 * 1024, idleTimeout: 90,
-      fetch: (request, host) => {
-        if (request.headers.has('origin') || request.headers.get('host') !== '127.0.0.1:' + host.port) {
+      hostname, port: 0, maxRequestBodySize: 2 * 1024 * 1024, idleTimeout: 90,
+      fetch: request => {
+        if (request.headers.has('origin') || request.headers.get('host') !== boundHost) {
           return new Response(null, { status: 403 })
         }
         const url = new URL(request.url)
@@ -199,8 +201,13 @@ export class AntigravityLocalMcpBridge {
       },
     })
     try {
-      const unprotect = this.protectPort?.(server.port!)
-      return { server, unprotect }
+      const port = server.port
+      if (port === undefined || !Number.isInteger(port) || port < 1 || port > 65535) {
+        throw new Error('The local MCP bridge requires a TCP port')
+      }
+      boundHost = hostname + ':' + port
+      const unprotect = this.protectPort?.(port)
+      return { server, unprotect, origin: 'http://' + boundHost }
     } catch (error) {
       void server.stop(true)
       throw error
@@ -208,7 +215,7 @@ export class AntigravityLocalMcpBridge {
   }
 
   mount(services: LocalToolService[], runtime: RuntimeAccess) {
-    const { server } = this.listener ??= this.listen()
+    const { origin } = this.listener ??= this.listen()
     const paths = services.map(service => {
       const path = '/mcp/' + randomUUID()
       this.routes.set(path, new Route(service, runtime))
@@ -217,7 +224,7 @@ export class AntigravityLocalMcpBridge {
     const specs = paths.map(path => {
       const route = this.routes.get(path)!
       return {
-        kind: 'http', name: route.service.name, url: new URL(path, server.url).href,
+        kind: 'http', name: route.service.name, url: new URL(path, origin).href,
         headers: { Authorization: route.authorization },
       } satisfies McpServerSpec
     })

@@ -36,6 +36,7 @@ let sandbox: ReturnType<typeof createQualityGateSandbox>
 let project: string
 let executable: string
 let server: ReturnType<typeof startServer>
+let serverPort: number
 let base: string
 let desktopStarts: number
 
@@ -69,10 +70,20 @@ beforeAll(async () => {
   Object.assign(Bun, { embeddedFiles: [new Blob(['compiled fixture'])] })
   const install = spyOn(desktop, 'ensureDesktopCliLauncherInstalled').mockRejectedValue(new Error('unexpected install'))
   const schedule = spyOn(cronScheduler, 'start').mockImplementation(() => {})
+  let listener: typeof server | undefined
   try {
-    server = startServer(0, '127.0.0.1')
-    base = 'http://127.0.0.1:' + server.port
+    listener = startServer(0, '127.0.0.1')
+    const port = listener.port
+    if (port === undefined || !Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new Error('Expected a bound TCP port for the mobile server')
+    }
+    server = listener
+    serverPort = port
+    base = 'http://127.0.0.1:' + serverPort
     desktopStarts = install.mock.calls.length + schedule.mock.calls.length
+  } catch (error) {
+    await listener?.stop(true)
+    throw error
   } finally {
     install.mockRestore()
     schedule.mockRestore()
@@ -226,7 +237,7 @@ test('the phone API limits authenticated requests to supported methods and resou
   const session = '/api/sessions/' + id
   function rejection(method: string, path: string) {
     const url = new URL(path, base)
-    return access.reject(new Request(url, { method, headers }), url, '127.0.0.1', server.port)
+    return access.reject(new Request(url, { method, headers }), url, '127.0.0.1', serverPort)
   }
   for (const [method, paths] of Object.entries({
     GET: ['/api/status', '/ws/' + id, '/sdk/' + id + '?token=fixture',

@@ -938,6 +938,7 @@ describe('ConversationService', () => {
     const { handleWebSocket } = await import('../ws/handler.js')
     const id = crypto.randomUUID()
     const sdkToken = crypto.randomUUID()
+    let serverPort: number
     const server = Bun.serve<WebSocketData>({
       hostname: '127.0.0.1', port: 0,
       fetch(req, host) {
@@ -945,7 +946,7 @@ describe('ConversationService', () => {
         if (url.pathname !== '/sdk/' + id) return new Response(null, { status: 404 })
         const upgraded = host.upgrade(req, { data: {
           sessionId: id, channel: 'sdk', connectedAt: Date.now(), sdkToken: url.searchParams.get('token'),
-          serverHost: '127.0.0.1', serverPort: host.port,
+          serverHost: '127.0.0.1', serverPort,
         } })
         return upgraded ? undefined : new Response(null, { status: 400 })
       },
@@ -953,6 +954,11 @@ describe('ConversationService', () => {
     })
     let client: WebSocket | undefined
     try {
+      const port = server.port
+      if (port === undefined || !Number.isInteger(port) || port < 1 || port > 65535) {
+        throw new Error('Expected a bound TCP port for the SDK server')
+      }
+      serverPort = port
       const { service, session } = await runningOAuthSession('original', true, conversationService, id)
       session.sdkToken = sdkToken
       if (!session.sdkSocket) throw new Error('Missing initial socket')
@@ -976,7 +982,7 @@ describe('ConversationService', () => {
       const opened = Promise.withResolvers<void>()
       const frames: string[] = []
       const delivered: string[] = []
-      const socket = new WebSocket('ws://127.0.0.1:' + server.port + '/sdk/' + id + '?token=' + sdkToken)
+      const socket = new WebSocket('ws://127.0.0.1:' + serverPort + '/sdk/' + id + '?token=' + sdkToken)
       client = socket
       socket.onopen = () => opened.resolve()
       socket.onerror = () => opened.reject(new Error('SDK connection failed'))
@@ -1012,7 +1018,7 @@ describe('ConversationService', () => {
       }
     } finally {
       client?.close()
-      server.stop(true)
+      await server.stop(true)
       conversationService['sessions'].delete(id)
     }
   })

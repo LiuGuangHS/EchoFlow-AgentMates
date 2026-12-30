@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, expect, test } from 'bun:test'
+import { afterAll, afterEach, beforeAll, expect, spyOn, test } from 'bun:test'
 import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { request as httpRequest } from 'node:http'
 import { tmpdir } from 'node:os'
@@ -126,6 +126,79 @@ test('missing, disabled and malformed consent plus stdio-only handshakes allocat
     return {} as RuntimeSession
   })
   expect(count).toBe(0)
+})
+
+function listen(port = 0) {
+  return Bun.serve<unknown>({ hostname: '127.0.0.1', port, fetch: () => new Response('') })
+}
+
+for (const reported of [undefined, 0, -1, 1.5, 65536, NaN, new Error('port read failed')]) {
+  test(`MCP listener releases the socket on an invalid port (${reported})`, async () => {
+    const registered: number[] = []
+    const instance = manager({
+      themeDiy: { enabled: () => true },
+      protectPort: reported instanceof Error ? undefined : port => { registered.push(port) },
+    })
+    const listener = listen()
+    const serve = spyOn(Bun, 'serve').mockReturnValueOnce(listener)
+    try {
+      const port = listener.port
+      if (!port) throw new Error('Expected a bound probe port')
+      Object.defineProperty(listener, 'port', {
+        get() {
+          if (reported instanceof Error) throw reported
+          return reported
+        },
+      })
+      await expect(connect(instance)).rejects.toThrow(reported instanceof Error ? reported : /TCP port/)
+      expect(registered).toEqual([])
+      await listen(port).stop(true)
+    } finally {
+      serve.mockRestore()
+      await listener.stop(true)
+    }
+  })
+}
+
+test('MCP listener retries failed port protection and keeps the registered host until the last release', async () => {
+  const registered: number[] = []
+  const released: number[] = []
+  const instance = manager({
+    themeDiy: { enabled: () => true },
+    protectPort(port) {
+      registered.push(port)
+      if (registered.length === 1) throw new Error('protection failed')
+      return () => { released.push(port) }
+    },
+  })
+  await expect(connect(instance)).rejects.toThrow('protection failed')
+  const [failedPort] = registered
+  if (!failedPort) throw new Error('Expected a failed registration with a bound port')
+  await listen(failedPort).stop(true)
+
+  const serve = spyOn(Bun, 'serve')
+  try {
+    const a = await connect(instance, 'a')
+    const b = await connect(instance, 'b')
+    const listener = serve.mock.results[0]
+    if (listener?.type !== 'return') throw new Error('Expected an MCP listener')
+    const [retired] = a.specs
+    const [spec] = b.specs
+    if (!retired?.headers?.Authorization || !spec) throw new Error('Expected two authorized MCP routes')
+    const port = Number(new URL(spec.url).port)
+    expect(registered).toEqual([failedPort, port])
+    Object.defineProperty(listener.value, 'port', { value: undefined })
+    await instance.release('a', a.owner)
+    expect(released).toEqual([])
+    expect((await post({ ...spec, headers: retired.headers }, 'initialize', initialize)).status).toBe(401)
+    expect((await post(spec, 'initialize', initialize, { host: 'localhost' })).status).toBe(403)
+    await client(spec)
+    await instance.release('b', b.owner)
+    expect(released).toEqual([port])
+    await listen(port).stop(true)
+  } finally {
+    serve.mockRestore()
+  }
 })
 
 test('one listener isolates routes, bearer credentials, initialized transports and submitted owner turns', async () => {
