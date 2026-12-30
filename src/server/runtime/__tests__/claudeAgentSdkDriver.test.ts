@@ -2,14 +2,28 @@ import { afterEach, describe, expect, test } from 'bun:test'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { RuntimeBusyError, RuntimeStartupError, UnsupportedRuntimeCapabilityError, type RuntimeEvent } from '../contract.js'
+import {
+  RuntimeBusyError,
+  RuntimeStartupError,
+  UnsupportedRuntimeCapabilityError,
+  type RuntimeEvent,
+  type RuntimeInstallation,
+} from '../contract.js'
 import { createClaudeAgentSdkDriver, type ClaudeAgentSdkDriverOptions } from '../claudeAgentSdkDriver.js'
-import { createFakeSdk, sdkDelta } from '../__fixtures__/fakeSdkQuery.js'
-import { runRuntimeContractSuite, runScriptedTurn } from '../__fixtures__/contractSuite.js'
+import { createFakeSdk, sdkDelta, type FakeSdk } from '../__fixtures__/fakeSdkQuery.js'
+import { drainRuntimeEvents, readScriptedApproval, runRuntimeContractSuite, runScriptedTurn } from '../__fixtures__/contractSuite.js'
 
 runRuntimeContractSuite('claude-agent-sdk over a fake query()', () => createClaudeAgentSdkDriver({ query: createFakeSdk().query }))
 
-const installation = {} as never
+const installation: RuntimeInstallation = {
+  installationId: 'claude-agent-sdk:test',
+  engineId: 'claude-code',
+  driverId: 'claude-agent-sdk',
+  distribution: 'custom',
+  location: { kind: 'local' },
+  executablePath: process.execPath,
+  version: null,
+}
 const sandboxes: string[] = []
 afterEach(() => {
   for (const dir of sandboxes.splice(0)) rmSync(dir, { recursive: true, force: true })
@@ -27,10 +41,10 @@ async function open(overrides: Partial<ClaudeAgentSdkDriverOptions> = {}) {
   return { sdk, connection, session, config }
 }
 
-async function drain(iterator: AsyncIterator<RuntimeEvent>) {
-  const events: RuntimeEvent[] = []
-  for (let step = await iterator.next(); !step.done; step = await iterator.next()) events.push(step.value)
-  return events
+function queryCall(sdk: FakeSdk) {
+  const [call] = sdk.calls
+  if (!call) throw new Error('Expected the session to start an SDK query')
+  return call
 }
 
 const kinds = (events: RuntimeEvent[]) => events.map((event) => event.kind)
@@ -43,7 +57,7 @@ describe('claudeAgentSdkDriver', () => {
   test('a synchronous query startup failure closes the input and aborts only that attempt', async () => {
     const sdk = createFakeSdk()
     let signal: AbortSignal | undefined
-    let firstRead: Promise<IteratorResult<unknown>>
+    let firstRead: Promise<IteratorResult<unknown>> | undefined
     const driver = createClaudeAgentSdkDriver({
       query(args) {
         if (signal) return sdk.query(args)
@@ -59,23 +73,25 @@ describe('claudeAgentSdkDriver', () => {
     try {
       await expect(connection.openSession(request)).rejects.toBeInstanceOf(RuntimeStartupError)
       expect(signal?.aborted).toBe(true)
-      expect((await firstRead!).done).toBe(true)
+      if (!firstRead) throw new Error('Expected the failed query to read its input')
+      expect((await firstRead).done).toBe(true)
       const session = await connection.openSession(request)
       expect(kinds(await runScriptedTurn(session, 'hello'))).toContain('assistant.delta')
       expect(sdk.calls).toHaveLength(1)
     } finally {
       await connection.close()
     }
-    expect(sdk.calls[0]!.aborted).toBe(true)
+    expect(queryCall(sdk).aborted).toBe(true)
   })
 
   test('opens the SDK in streaming-input mode with the given env and manual approvals', async () => {
     const { sdk, session, config, connection } = await open()
     expect(sdk.calls).toHaveLength(1)
-    const { options } = sdk.calls[0]!
+    const { options } = queryCall(sdk)
     expect(options.permissionMode).toBe('default')
     expect(options.includePartialMessages).toBe(true)
     expect(options.cwd).toBe(config)
+    expect(options.pathToClaudeCodeExecutable).toBe(process.execPath)
     expect(options.env.CLAUDE_CONFIG_DIR).toBe(config)
     expect(options.env.ANTHROPIC_API_KEY).toBe('sk-test-fake')
     expect(options.sessionId).toBe(session.nativeSessionId)
@@ -107,7 +123,7 @@ describe('claudeAgentSdkDriver', () => {
     const { sdk, session, connection } = await open()
     try {
       await expect(session.updateQueue('item-1', { kind: 'remove' })).rejects.toMatchObject({ name: 'UnsupportedRuntimeCapabilityError', message: 'the runtime does not support prompt.queue' })
-      expect(sdk.calls[0]!.prompts).toHaveLength(0)
+      expect(queryCall(sdk).prompts).toHaveLength(0)
     } finally {
       await connection.close()
     }
@@ -136,7 +152,7 @@ describe('claudeAgentSdkDriver', () => {
     try {
       const iterator = session.send({ text: 'hello' })[Symbol.asyncIterator]()
       sdk.emit({ ...sdkDelta('child only'), parent_tool_use_id: 'child-tool' })
-      const events = await drain(iterator)
+      const events = await drainRuntimeEvents(iterator)
       expect(events.filter(event => event.kind === 'assistant.delta').map(event => event.text)).toEqual(['one', 'two'])
       expect(events.filter(event => event.kind === 'turn.completed').map(event => event.reason)).toEqual(['end_turn'])
     } finally {
@@ -146,18 +162,23 @@ describe('claudeAgentSdkDriver', () => {
 
   test('a denied approval reaches the SDK as a deny with a message', async () => {
     const { sdk, session, connection } = await open()
-    const iterator = session.send({ text: 'ask' })[Symbol.asyncIterator]()
-    await iterator.next()
-    const requested = (await iterator.next()).value as Extract<RuntimeEvent, { kind: 'approval.requested' }>
-    expect(requested.kind).toBe('approval.requested')
-    expect(requested.request.options.map((option) => option.effect)).toEqual(['allow-once', 'deny'])
-    await session.respondApproval(requested.request.requestId, 'deny')
-    const rest = await drain(iterator)
-    expect(sdk.permissionResults[0]).toMatchObject({ behavior: 'deny' })
-    expect(typeof (sdk.permissionResults[0] as { message: unknown }).message).toBe('string')
-    expect(rest[0]).toMatchObject({ kind: 'approval.resolved', decision: { optionId: 'deny', decidedBy: 'user' } })
-    expect(kinds(rest)).toContain('turn.completed')
-    await connection.close()
+    try {
+      const iterator = session.send({ text: 'ask' })[Symbol.asyncIterator]()
+      const { requestId, options } = await readScriptedApproval(iterator)
+      expect(options.map((option) => option.effect)).toEqual(['allow-once', 'deny'])
+      await session.respondApproval(requestId, 'deny')
+      const rest = await drainRuntimeEvents(iterator)
+      const [decision] = sdk.permissionResults
+      expect(decision).toMatchObject({ behavior: 'deny' })
+      if (!decision || typeof decision !== 'object' || !('message' in decision)) {
+        throw new Error('Expected an SDK denial message')
+      }
+      expect(typeof decision.message).toBe('string')
+      expect(rest[0]).toMatchObject({ kind: 'approval.resolved', requestId, decision: { optionId: 'deny', decidedBy: 'user' } })
+      expect(kinds(rest)).toContain('turn.completed')
+    } finally {
+      await connection.close()
+    }
   })
 
   test('interrupt reaches the SDK, ends the turn as cancelled, and the next send works', async () => {
@@ -165,9 +186,10 @@ describe('claudeAgentSdkDriver', () => {
     const iterator = session.send({ text: 'slow' })[Symbol.asyncIterator]()
     await iterator.next()
     const result = await session.interrupt()
-    expect(sdk.calls[0]!.interrupts).toBe(1)
+    expect(queryCall(sdk).interrupts).toBe(1)
     expect(result).toMatchObject({ status: 'cancelled', forcedTerminate: false })
-    expect((await drain(iterator)).find((event) => event.kind === 'turn.completed')).toMatchObject({ reason: 'cancelled' })
+    const rest = await drainRuntimeEvents(iterator)
+    expect(rest.filter(event => event.kind === 'turn.completed').map(event => event.reason)).toEqual(['cancelled'])
     expect(kinds(await runScriptedTurn(session, 'hello'))).toContain('turn.completed')
     await connection.close()
   })
@@ -177,7 +199,7 @@ describe('claudeAgentSdkDriver', () => {
     const iterator = session.send({ text: 'stuck' })[Symbol.asyncIterator]()
     await iterator.next()
     const result = await session.interrupt()
-    expect(sdk.calls[0]!.interrupts).toBe(1)
+    expect(queryCall(sdk).interrupts).toBe(1)
     expect(result).toMatchObject({ status: 'cancelling', forcedTerminate: false })
     expect(() => session.send({ text: 'hello' })).toThrow(RuntimeBusyError)
     await connection.close()
@@ -188,8 +210,9 @@ describe('claudeAgentSdkDriver', () => {
     const iterator = session.send({ text: 'slow' })[Symbol.asyncIterator]()
     await iterator.next()
     await session.close()
-    expect(sdk.calls[0]!.aborted).toBe(true)
-    expect((await drain(iterator)).find((event) => event.kind === 'turn.completed')).toMatchObject({ reason: 'cancelled' })
+    expect(queryCall(sdk).aborted).toBe(true)
+    const rest = await drainRuntimeEvents(iterator)
+    expect(rest.filter(event => event.kind === 'turn.completed').map(event => event.reason)).toEqual(['cancelled'])
     await connection.close()
   })
 })
@@ -248,7 +271,7 @@ describe('claudeAgentSdkDriver transport faults', () => {
       await runScriptedTurn(session, 'hello')
       await session.close()
       sdk.emit(sdkDelta('too late'))
-      expect(sdk.calls[0]!.aborted).toBe(true)
+      expect(queryCall(sdk).aborted).toBe(true)
       expect(sdk.lateOutput).toBe(1)
       await new Promise((resolve) => setTimeout(resolve, 50))
       expect(engineTurns).toEqual([])

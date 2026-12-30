@@ -67,10 +67,12 @@ test('Antigravity negotiates model and resume, rejects stale ids, and routes one
     })
     expect(resumed.nativeSessionId).toBe(opened.nativeSessionId)
     await expect(host.resumeSession({ ...session, sessionId: 'other', nativeSessionId: opened.nativeSessionId })).rejects.toThrow()
-    const answer = []
+    const answer: RuntimeEvent[] = []
     for await (const frame of host.send('product', { text: 'hello' })) answer.push(frame)
     expect(answer).toContainEqual(expect.objectContaining({ kind: 'assistant.delta', text: 'hello from fixture' }))
-    const toolResults = []
+    expect(answer.every(frame => frame.runId === next.runId && frame.sessionId === session.sessionId)).toBe(true)
+    expect(answer.filter(frame => frame.kind === 'turn.completed').map(frame => frame.reason)).toEqual(['end_turn'])
+    const toolResults: (string | undefined)[] = []
     for await (const frame of host.send('product', { text: 'tool-only' })) {
       if (frame.kind === 'tool.completed') toolResults.push(frame.resultSummary)
     }
@@ -112,7 +114,11 @@ test('Antigravity drops a replayed terminal call across turns but accepts new st
     const next = await tools('product', 'tool-only')
     expect(next.starts.map(frame => frame.toolCallId)).toEqual(['progress'])
     expect(next.results).toEqual(['progress'])
-    expect(next.starts[0]!.toolUseId).not.toBe(first.starts[1]!.toolUseId)
+    const previousId = first.starts[1]?.toolUseId
+    const nextId = next.starts[0]?.toolUseId
+    expect(previousId).toBeString()
+    expect(nextId).toBeString()
+    expect(nextId).not.toBe(previousId)
     expect((await tools('product', 'tool-new-input')).results).toEqual(['single', 'progress'])
     await host.openSession({ ...session, sessionId: 'other' })
     expect((await tools('other', 'tool-only')).results).toEqual(['single', 'progress'])
@@ -157,16 +163,19 @@ test('Antigravity links an early permission request to its own tool before the d
       events.push(event)
       if (event.kind === 'tool.started' && event.toolCallId === 'tool-2') {
         const [approval] = host.pendingApprovals('product')
-        await host.respondApproval('product', approval!.event.request.requestId, 'allow')
+        if (!approval) throw new Error('Expected a pending approval before tool-2 started')
+        await host.respondApproval('product', approval.event.request.requestId, 'allow')
       }
     }
     const approval = events.find(event => event.kind === 'approval.requested')
     const starts = events.filter(event => event.kind === 'tool.started')
-    expect(approval?.request.toolUseId).toBeString()
-    expect(events.indexOf(approval!)).toBeLessThan(events.indexOf(starts[0]!))
     expect(starts.map(event => event.toolCallId)).toEqual(['tool-1', 'tool-2'])
-    expect(approval?.request.toolUseId).toBe(starts[0]!.toolUseId)
-    expect(approval?.request.toolUseId).not.toBe(starts[1]!.toolUseId)
+    const [first, second] = starts
+    if (!approval || !first || !second) throw new Error('Expected an approval and two tool starts')
+    expect(approval.request.toolUseId).toBeString()
+    expect(events.indexOf(approval)).toBeLessThan(events.indexOf(first))
+    expect(approval.request.toolUseId).toBe(first.toolUseId)
+    expect(approval.request.toolUseId).not.toBe(second.toolUseId)
     expect(events.filter(event => event.kind === 'tool.completed')).toMatchObject([
       { toolCallId: 'tool-2', isError: false }, { toolCallId: 'tool-1', isError: false },
     ])

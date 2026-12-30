@@ -1,7 +1,8 @@
 import { describe, expect, test } from 'bun:test'
 import { join } from 'node:path'
 import { createFakeDshShapedDriver, createFakeMinimalDriver, createMemoryContractDriver } from '../__fixtures__/fakeDrivers.js'
-import { runRuntimeContractSuite, runRuntimeCapabilitySuite, runScriptedTurn } from '../__fixtures__/contractSuite.js'
+import { runRuntimeContractSuite, runRuntimeCapabilitySuite, runScriptedTurn, startContractDriver } from '../__fixtures__/contractSuite.js'
+import type { RuntimeEvent } from '../contract.js'
 import { createDshDriver } from '../dshDriver.js'
 
 runRuntimeContractSuite('fake dsh-shaped', createFakeDshShapedDriver)
@@ -17,13 +18,18 @@ runRuntimeCapabilitySuite('independent memory fixture, not a production engine',
   text: 'ordinary text', approval: 'approval fixture', usage: 'usage fixture',
 })
 const acpFixture = join(import.meta.dir, '..', '__fixtures__', 'fixtureAcpAgent.ts')
-runRuntimeContractSuite('acp fixture', () => createDshDriver({ resolveCommand: () => [process.execPath, acpFixture, JSON.stringify({ contractScript: true })] }))
+runRuntimeContractSuite('acp fixture', () => createDshDriver({
+  resolveCommand: installation => {
+    expect(installation).toMatchObject({ engineId: 'dsh', driverId: 'dsh-acp', executablePath: process.execPath })
+    return [installation.executablePath, acpFixture, JSON.stringify({ contractScript: true })]
+  },
+}))
 
 describe('the two fakes are interchangeable', () => {
   test('produce the same contract events for the same script', async () => {
-    const streams = []
+    const streams: ReturnType<typeof stripVolatile>[][] = []
     for (const makeDriver of [createFakeDshShapedDriver, createFakeMinimalDriver]) {
-      const connection = await makeDriver().start({ installation: {} as never, runId: 'run-1', cwd: '/tmp' })
+      const connection = await startContractDriver(makeDriver(), 'run-1')
       const session = await connection.openSession({ sessionId: 'session-1', cwd: '/tmp' })
       streams.push((await runScriptedTurn(session, 'hello')).map(stripVolatile))
       await connection.close()
@@ -32,7 +38,11 @@ describe('the two fakes are interchangeable', () => {
   })
 })
 
-function stripVolatile(event) {
-  const { eventId, at, native, ...rest } = event
+function stripVolatile(event: RuntimeEvent) {
+  const { eventId, at, ...rest } = event
+  if ('native' in rest) {
+    const { native, ...stable } = rest
+    return stable
+  }
   return rest
 }

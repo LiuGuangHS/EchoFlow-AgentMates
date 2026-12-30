@@ -233,7 +233,7 @@ export function createClaudeAgentSdkDriver(options: ClaudeAgentSdkDriverOptions 
       const exitListeners = new Set<(exit: RuntimeExit) => void>()
       let closing: Promise<void> | null = null
 
-      function createSession(sessionId: string, cwd: string, onClosed: () => void): RuntimeSession {
+      const createSession = (sessionId: string, cwd: string, onClosed: () => void): RuntimeSession => {
         const nativeSessionId = randomUUID()
         const stamp = createEventStamper({ sessionId, runId: input.runId, now })
         const abort = new AbortController()

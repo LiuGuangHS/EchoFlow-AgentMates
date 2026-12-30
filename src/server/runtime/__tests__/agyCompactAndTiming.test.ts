@@ -10,7 +10,6 @@ const installation: RuntimeInstallation = {
   engineId: 'antigravity', driverId: 'antigravity-acp', installationId: 'agy-local',
   executablePath: fixture, version: null, distribution: 'custom', location: { kind: 'local' },
 }
-const command = () => [process.execPath, fixture, 'acp', '--stdio']
 
 const sandboxes: string[] = []
 afterEach(() => {
@@ -20,7 +19,10 @@ afterEach(() => {
 async function open(now?: () => number) {
   const cwd = mkdtempSync(join(tmpdir(), 'agy-compact-'))
   sandboxes.push(cwd)
-  const driver = createAntigravityDriver({ resolveCommand: () => command(), now })
+  const driver = createAntigravityDriver({
+    resolveCommand: ({ executablePath }) => [process.execPath, executablePath, 'acp', '--stdio'],
+    now,
+  })
   const connection = await driver.start({ installation, runId: 'run-1', cwd, env: {} })
   const session = await connection.openSession({ sessionId: 'session-1', cwd })
   return { connection, session }
@@ -35,19 +37,30 @@ async function collect(stream: AsyncIterable<RuntimeEvent>, onEvent?: (event: Ru
   return events
 }
 
+function compactBoundary(events: RuntimeEvent[]) {
+  const frame = events.find(event => event.kind === 'compact.boundary')
+  if (!frame) throw new Error('Expected a compact.boundary event')
+  return frame
+}
+
+function completedTurn(events: RuntimeEvent[]) {
+  const [end, duplicate] = events.filter(event => event.kind === 'turn.completed')
+  if (!end || duplicate) throw new Error('Expected exactly one turn.completed event')
+  return end
+}
+
 describe('AGY /compact', () => {
   test('a successful compact reports compacting, then a reloadable boundary with the compacted estimate', async () => {
     const { connection, session } = await open()
     try {
       const events = await collect(session.send({ text: '/compact' }))
       const compacting = events.findIndex(event => event.kind === 'compact.status' && event.status === 'compacting')
-      const boundary = events.findIndex(event => event.kind === 'compact.boundary')
+      const frame = compactBoundary(events)
       expect(compacting).toBeGreaterThanOrEqual(0)
-      expect(boundary).toBeGreaterThan(compacting)
+      expect(events.indexOf(frame)).toBeGreaterThan(compacting)
       expect(events[compacting]).toMatchObject({ kind: 'compact.status', status: 'compacting' })
       // No raw `/compact` is ever replayed as a user entry by the driver.
       expect(events.some(event => event.kind === 'input.steered')).toBe(false)
-      const frame = events[boundary] as Extract<RuntimeEvent, { kind: 'compact.boundary' }>
       expect(frame.native).toEqual({
         type: 'system', subtype: 'compact_boundary', content: 'Conversation compacted',
         compact_metadata: { trigger: 'manual' },
@@ -56,7 +69,7 @@ describe('AGY /compact', () => {
       expect(frame.contextSize).toBe(200_000)
       expect(events.filter(event => event.kind === 'compact.status' && event.status === null)).toHaveLength(0)
       // The snapshot's context estimate follows the compacted window.
-      expect(session.snapshot.contextUsed).toBe(4200)
+      expect(session.snapshot).toMatchObject({ runId: 'run-1', contextUsed: 4200 })
       expect(events.at(-1)).toMatchObject({ kind: 'session.state', state: 'idle' })
     } finally {
       await connection.close()
@@ -82,10 +95,10 @@ describe('AGY /compact', () => {
       await collect(session.send({ text: 'first-turn' }))
       // first-turn's prompt (26,000) minus the user text ("first-turn" = 10 chars -> 3 tokens) is the fixed part.
       await collect(session.send({ text: 'grow-context' }))
-      expect(session.snapshot.contextUsed).toBe(508_514)
+      expect(session.snapshot).toMatchObject({ runId: 'run-1', contextUsed: 508_514 })
 
       const events = await collect(session.send({ text: '/compact checkpoint' }))
-      const frame = events.find(event => event.kind === 'compact.boundary') as Extract<RuntimeEvent, { kind: 'compact.boundary' }>
+      const frame = compactBoundary(events)
       expect(frame).toBeDefined()
       // The pre-compact reading from the turn before, not the 512,967 summary request.
       expect(frame.preTokens).toBe(508_514)
@@ -96,7 +109,7 @@ describe('AGY /compact', () => {
         type: 'system', subtype: 'compact_boundary', content: 'Conversation compacted',
         compact_metadata: { trigger: 'manual', pre_tokens: 508_514 },
       })
-      expect(session.snapshot.contextUsed).toBe(29_475)
+      expect(session.snapshot).toMatchObject({ runId: 'run-1', contextUsed: 29_475 })
     } finally {
       await connection.close()
     }
@@ -108,12 +121,12 @@ describe('AGY /compact', () => {
       await collect(session.send({ text: 'first-turn' }))
       await collect(session.send({ text: 'grow-context' }))
       const events = await collect(session.send({ text: '/compact silent' }))
-      const frame = events.find(event => event.kind === 'compact.boundary') as Extract<RuntimeEvent, { kind: 'compact.boundary' }>
+      const frame = compactBoundary(events)
       // No usage_update this turn; the 508,514 from before is stale and the
       // summary ("Summary written", 15 chars -> 4 tokens) sizes the new window.
       expect(frame.preTokens).toBe(508_514)
       expect(frame.contextUsed).toBe(26_001)
-      expect(session.snapshot.contextUsed).toBe(26_001)
+      expect(session.snapshot).toMatchObject({ runId: 'run-1', contextUsed: 26_001 })
     } finally {
       await connection.close()
     }
@@ -125,10 +138,10 @@ describe('AGY /compact', () => {
       await collect(session.send({ text: 'first-turn' }))
       await collect(session.send({ text: 'grow-context' }))
       const events = await collect(session.send({ text: '/compact followup' }))
-      const frame = events.find(event => event.kind === 'compact.boundary') as Extract<RuntimeEvent, { kind: 'compact.boundary' }>
+      const frame = compactBoundary(events)
       expect(frame.preTokens).toBe(508_514)
       expect(frame.contextUsed).toBe(33_299)
-      expect(session.snapshot.contextUsed).toBe(33_299)
+      expect(session.snapshot).toMatchObject({ runId: 'run-1', contextUsed: 33_299 })
     } finally {
       await connection.close()
     }
@@ -140,10 +153,10 @@ describe('AGY /compact', () => {
       await collect(session.send({ text: 'first-turn' }))
       await collect(session.send({ text: 'grow-context' }))
       const events = await collect(session.send({ text: '/compact authoritative' }))
-      const frame = events.find(event => event.kind === 'compact.boundary') as Extract<RuntimeEvent, { kind: 'compact.boundary' }>
+      const frame = compactBoundary(events)
       expect(frame.preTokens).toBe(508_514)
       expect(frame.contextUsed).toBe(30_500)
-      expect(session.snapshot.contextUsed).toBe(30_500)
+      expect(session.snapshot).toMatchObject({ runId: 'run-1', contextUsed: 30_500 })
     } finally {
       await connection.close()
     }
@@ -190,10 +203,10 @@ describe('AGY request-level timing', () => {
         if (event.kind === 'approval.resolved') clock += 60
         if (event.kind === 'tool.completed') clock += 20
       }
-      const end = events.find(event => event.kind === 'turn.completed') as Extract<RuntimeEvent, { kind: 'turn.completed' }>
+      const end = completedTurn(events)
       expect(end.reason).toBe('end_turn')
-      const timing = end.timing!
-      expect(timing).toBeDefined()
+      const timing = end.timing
+      if (!timing) throw new Error('Expected timing for the model output')
       // Model phases: 5ms prefill + 70ms decode, then 20ms to the last chunk.
       // Exclude tool setup (5ms), permission (80ms) and execution (60ms).
       expect(timing.duration_ms - timing.duration_api_ms).toBeGreaterThanOrEqual(120)
@@ -220,10 +233,10 @@ describe('AGY request-level timing', () => {
         events.push(event)
         if (event.kind === 'assistant.delta') await session.interrupt()
       }
-      const end = events.find(event => event.kind === 'turn.completed') as Extract<RuntimeEvent, { kind: 'turn.completed' }>
+      const end = completedTurn(events)
       expect(end.reason).toBe('cancelled')
       expect(end.timing).toBeDefined()
-      expect(end.timing!.ttft_ms).toBeGreaterThanOrEqual(0)
+      expect(end.timing?.ttft_ms).toBeGreaterThanOrEqual(0)
     } finally {
       await connection.close()
     }
@@ -233,7 +246,7 @@ describe('AGY request-level timing', () => {
     const { connection, session } = await open()
     try {
       const events = await collect(session.send({ text: 'tool-only' }))
-      const end = events.find(event => event.kind === 'turn.completed') as Extract<RuntimeEvent, { kind: 'turn.completed' }>
+      const end = completedTurn(events)
       expect(end.timing).toBeUndefined()
     } finally {
       await connection.close()
@@ -246,7 +259,7 @@ describe('AGY tool projection', () => {
     const { connection, session } = await open()
     try {
       const events = await collect(session.send({ text: 'projection-script' }))
-      const started = events.filter(event => event.kind === 'tool.started') as Extract<RuntimeEvent, { kind: 'tool.started' }>[]
+      const started = events.filter(event => event.kind === 'tool.started')
       expect(started.find(event => event.toolCallId === 'ls-1')).toMatchObject({
         name: 'Glob', preview: { name: 'Glob', input: { pattern: '*.ts', path: 'src/' } },
       })
@@ -263,15 +276,16 @@ describe('AGY tool projection', () => {
     const { connection, session } = await open()
     try {
       const events = await collect(session.send({ text: 'projection-script' }))
-      const steps = events.filter(event => event.kind === 'tool.updated' && event.toolCallId === 'steps-1') as
-        Extract<RuntimeEvent, { kind: 'tool.updated' }>[]
-      const start = events.find(event => event.kind === 'tool.started' && event.toolCallId === 'steps-1') as Extract<RuntimeEvent, { kind: 'tool.started' }>
+      const steps = events.filter(event => event.kind === 'tool.updated').filter(event => event.toolCallId === 'steps-1')
+      const start = events.find(event => event.kind === 'tool.started' && event.toolCallId === 'steps-1')
+      if (start?.kind !== 'tool.started') throw new Error('Expected a tool start for steps-1')
       expect(start.preview).toEqual({ name: 'TodoWrite', input: { todos: [
         { content: 'Read files', status: 'completed' },
         { content: 'Edit code', status: 'in_progress', activeForm: 'Edit code' },
         { content: 'Run tests', status: 'pending' },
       ] } })
-      const merged = steps[0]!.preview!
+      const merged = steps[0]?.preview
+      if (!merged) throw new Error('Expected a merged preview for steps-1')
       expect(merged.name).toBe('TodoWrite')
       // Three steps survive the one-step diff; only the changed status moves.
       expect(merged.input.todos).toEqual([
@@ -280,7 +294,7 @@ describe('AGY tool projection', () => {
         { content: 'Run tests', status: 'pending' },
       ])
       // The completed update without input keeps the merged card.
-      expect(steps.at(-1)!.preview!.input.todos).toHaveLength(3)
+      expect(steps.at(-1)?.preview?.input.todos).toHaveLength(3)
     } finally {
       await connection.close()
     }
@@ -290,14 +304,17 @@ describe('AGY tool projection', () => {
     const { connection, session } = await open()
     try {
       const events = await collect(session.send({ text: 'projection-script' }))
-      const started = events.filter(event => event.kind === 'tool.started') as Extract<RuntimeEvent, { kind: 'tool.started' }>[]
-      const parent = started.find(event => event.toolCallId === 'delegate-2')!
-      const child = started.find(event => event.toolCallId === 'child-2:call_shell')!
+      const started = events.filter(event => event.kind === 'tool.started')
+      const parent = started.find(event => event.toolCallId === 'delegate-2')
+      const child = started.find(event => event.toolCallId === 'child-2:call_shell')
+      const ordinary = started.find(event => event.toolCallId === 'ls-1')
+      if (!parent || !child || !ordinary) throw new Error('Expected the parent, child and ordinary tool calls')
       expect(parent.preview).toMatchObject({ name: 'Agent', input: { prompt: 'Check files', subagent_type: 'research' } })
+      expect(parent.toolUseId).toBeString()
       expect(child.parentToolUseId).toBe(parent.toolUseId)
       expect(child.preview).toMatchObject({ name: 'Bash', input: { command: 'echo ok' } })
       // Ordinary calls have no parent.
-      expect(started.find(event => event.toolCallId === 'ls-1')!.parentToolUseId).toBeUndefined()
+      expect(ordinary.parentToolUseId).toBeUndefined()
     } finally {
       await connection.close()
     }

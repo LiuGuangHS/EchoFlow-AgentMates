@@ -6,27 +6,67 @@ import { describe, expect, test } from 'bun:test'
 import {
   RuntimeBusyError,
   UnsupportedRuntimeCapabilityError,
+  type NativeSessionSummary,
+  type RuntimeConnection,
   type RuntimeDriver,
   type RuntimeEvent,
+  type RuntimeExit,
   type RuntimeSession,
 } from '../contract.js'
 
+export function startContractDriver(driver: RuntimeDriver, runId: string) {
+  return driver.start({
+    installation: {
+      installationId: `contract:${driver.driverId}`,
+      engineId: driver.engineId,
+      driverId: driver.driverId,
+      distribution: 'custom',
+      location: { kind: 'local' },
+      executablePath: process.execPath,
+      version: null,
+    },
+    runId,
+    cwd: '/tmp',
+  })
+}
+
 export async function runScriptedTurn(session: RuntimeSession, text: string) {
-  const events = []
+  const events: RuntimeEvent[] = []
   for await (const event of session.send({ text })) events.push(event)
   return events
 }
 
+export async function drainRuntimeEvents(iterator: AsyncIterator<RuntimeEvent>) {
+  const events: RuntimeEvent[] = []
+  for (let step = await iterator.next(); !step.done; step = await iterator.next()) events.push(step.value)
+  return events
+}
+
+export async function readScriptedApproval(iterator: AsyncIterator<RuntimeEvent>) {
+  const running = await iterator.next()
+  if (running.done) throw new Error('Turn ended before session.state')
+  expect(running.value).toMatchObject({ kind: 'session.state', state: 'running' })
+  const requested = await iterator.next()
+  if (requested.done) throw new Error('Turn ended before approval.requested')
+  if (requested.value.kind !== 'approval.requested') {
+    throw new Error(`Expected approval.requested, received ${requested.value.kind}`)
+  }
+  const { request } = requested.value
+  expect(request.requestId).toBeString()
+  expect(request.requestId.length).toBeGreaterThan(0)
+  return request
+}
+
 export function runRuntimeContractSuite(label: string, makeDriver: () => RuntimeDriver): void {
   async function open() {
-    const connection = await makeDriver().start({ installation: {} as never, runId: 'run-1', cwd: '/tmp' })
+    const connection = await startContractDriver(makeDriver(), 'run-1')
     const session = await connection.openSession({ sessionId: 'session-1', cwd: '/tmp' })
     return { connection, session }
   }
 
   describe(`runtime contract: ${label}`, () => {
     test('start returns a connection with an explicit capability snapshot', async () => {
-      const connection = await makeDriver().start({ installation: {} as never, runId: 'run-1', cwd: '/tmp' })
+      const connection = await startContractDriver(makeDriver(), 'run-1')
       const leaves = Object.values(connection.capabilities).flatMap((group) => Object.values(group))
       expect(leaves.length).toBeGreaterThan(0)
       for (const leaf of leaves) {
@@ -62,28 +102,37 @@ export function runRuntimeContractSuite(label: string, makeDriver: () => Runtime
 
     test('a second send while a turn is active throws RuntimeBusyError', async () => {
       const { connection, session } = await open()
-      const iterator = session.send({ text: 'slow' })[Symbol.asyncIterator]()
-      await iterator.next()
-      expect(() => session.send({ text: 'hello' })).toThrow(RuntimeBusyError)
-      await session.interrupt()
-      await connection.close()
+      try {
+        const iterator = session.send({ text: 'slow' })[Symbol.asyncIterator]()
+        expect((await iterator.next()).done).not.toBe(true)
+        expect(() => session.send({ text: 'hello' })).toThrow(RuntimeBusyError)
+        expect(await session.interrupt()).toMatchObject({ status: 'cancelled' })
+        const rest = await drainRuntimeEvents(iterator)
+        expect(rest.filter(event => event.kind === 'turn.completed').map(event => event.reason)).toEqual(['cancelled'])
+      } finally {
+        await connection.close()
+      }
     })
 
     test('an approval request is answered by request id', async () => {
       const { connection, session } = await open()
-      const iterator = session.send({ text: 'ask' })[Symbol.asyncIterator]()
-      await iterator.next()
-      const requested = await iterator.next()
-      const request = requested.value as { kind: string; request: { requestId: string } }
-      expect(request.kind).toBe('approval.requested')
-      await session.respondApproval(request.request.requestId, 'allow')
-      const resolved = await iterator.next()
-      expect(resolved.value).toMatchObject({
-        kind: 'approval.resolved',
-        requestId: request.request.requestId,
-        decision: { optionId: 'allow', decidedBy: 'user' },
-      })
-      await connection.close()
+      try {
+        const iterator = session.send({ text: 'ask' })[Symbol.asyncIterator]()
+        const { requestId } = await readScriptedApproval(iterator)
+        await session.respondApproval(requestId, 'allow')
+        const resolved = await iterator.next()
+        if (resolved.done) throw new Error('Turn ended before approval.resolved')
+        expect(resolved.value).toMatchObject({
+          kind: 'approval.resolved',
+          requestId,
+          decision: { optionId: 'allow', decidedBy: 'user' },
+        })
+        const rest = await drainRuntimeEvents(iterator)
+        expect(rest.filter(event => event.kind === 'turn.completed').map(event => event.reason)).toEqual(['end_turn'])
+        expect(rest.at(-1)).toMatchObject({ kind: 'session.state', state: 'idle' })
+      } finally {
+        await connection.close()
+      }
     })
 
     test('respondApproval with an unknown request id rejects', async () => {
@@ -116,11 +165,12 @@ export function runRuntimeContractSuite(label: string, makeDriver: () => Runtime
 
     test('close is idempotent and onExit fires once', async () => {
       const { connection } = await open()
-      const exits: unknown[] = []
+      const exits: RuntimeExit[] = []
       connection.onExit((exit) => exits.push(exit))
       await connection.close()
       await connection.close()
       expect(exits).toHaveLength(1)
+      expect(exits[0]).toEqual({ code: 0, signal: null })
     })
 
     test('abandoning a turn stream cancels only that turn', async () => {
@@ -198,8 +248,8 @@ export function runRuntimeCapabilitySuite(
   makeDriver: () => RuntimeDriver,
   scenarios: RuntimeContractScenarios,
 ): void {
-  async function withSession(check: (session: RuntimeSession, connection: Awaited<ReturnType<RuntimeDriver['start']>>) => Promise<void>) {
-    const connection = await makeDriver().start({ installation: {} as never, runId: 'run-contract', cwd: '/tmp' })
+  async function withSession(check: (session: RuntimeSession, connection: RuntimeConnection) => Promise<void>) {
+    const connection = await startContractDriver(makeDriver(), 'run-contract')
     try {
       const session = await connection.openSession({ sessionId: 'product-session', cwd: '/tmp' })
       await check(session, connection)
@@ -261,7 +311,7 @@ export function runRuntimeCapabilitySuite(
     test('list and resume agree with their connection capability claims', async () => {
       await withSession(async (session, connection) => {
         const list = async () => {
-          const items = []
+          const items: NativeSessionSummary[] = []
           for await (const item of connection.listSessions({ cwd: '/tmp' })) items.push(item)
           return items
         }
@@ -290,7 +340,7 @@ export function runRuntimeCapabilitySuite(
     test('image support accepts an image or rejects explicitly, never silently downgrades', async () => {
       await withSession(async (session) => {
         const image = async () => {
-          const events = []
+          const events: RuntimeEvent[] = []
           for await (const event of session.send({ text: scenarios.text, attachments: [
             { kind: 'image', mimeType: 'image/png', dataBase64: 'AA==' },
           ] })) events.push(event)
@@ -316,13 +366,13 @@ export function runRuntimeCapabilitySuite(
           if (event.kind === 'approval.requested') {
             expect(event.request.kind).toBe('tool')
             const option = event.request.options[0]
-            expect(option).toBeDefined()
-            await session.respondApproval(event.request.requestId, option!.id)
+            if (!option) throw new Error('Expected a tool approval option')
+            await session.respondApproval(event.request.requestId, option.id)
           }
         }
         const requested = events.find((event) => event.kind === 'approval.requested')
-        expect(requested).toBeDefined()
-        expect(events.some((event) => event.kind === 'approval.resolved' && event.requestId === requested!.request.requestId)).toBe(true)
+        if (!requested) throw new Error('Expected an approval.requested event')
+        expect(events.some((event) => event.kind === 'approval.resolved' && event.requestId === requested.request.requestId)).toBe(true)
         expect(events.some((event) => event.kind === 'turn.completed')).toBe(true)
       })
     })
@@ -346,7 +396,8 @@ async function expectUnsupported(operation: () => Promise<unknown>, capability: 
     await operation()
   } catch (error) {
     expect(error).toBeInstanceOf(UnsupportedRuntimeCapabilityError)
-    expect((error as Error).message).toContain(capability)
+    if (!(error instanceof Error)) throw error
+    expect(error.message).toContain(capability)
     return
   }
   throw new Error(`expected explicit unsupported error for ${capability}`)

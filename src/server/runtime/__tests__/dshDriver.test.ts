@@ -4,12 +4,23 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PROTOCOL_VERSION } from '@agentclientprotocol/sdk'
-import { RuntimeBusyError, RuntimeStartupError, UnsupportedRuntimeCapabilityError, type RuntimeEvent } from '../contract.js'
+import { drainRuntimeEvents } from '../__fixtures__/contractSuite.js'
+import {
+  RuntimeBusyError,
+  RuntimeStartupError,
+  UnsupportedRuntimeCapabilityError,
+  type RuntimeEvent,
+  type RuntimeExit,
+  type RuntimeInstallation,
+} from '../contract.js'
 import { createDshDriver } from '../dshDriver.js'
 
 const fixture = join(import.meta.dir, '..', '__fixtures__', 'fixtureAcpAgent.ts')
-const command = () => [process.execPath, fixture]
-const installation = { executablePath: fixture } as never
+const command = ({ executablePath }: RuntimeInstallation) => [process.execPath, executablePath]
+const installation: RuntimeInstallation = {
+  engineId: 'dsh', driverId: 'dsh-acp', installationId: 'dsh-local',
+  executablePath: fixture, version: null, distribution: 'custom', location: { kind: 'local' },
+}
 
 const sandboxes: string[] = []
 afterEach(() => {
@@ -22,12 +33,13 @@ async function open(env: Record<string, string> = {}) {
   const session = await connection.openSession({ sessionId: 'session-1', cwd: process.cwd() })
   return { driver, connection, session }
 }
-async function collect(iterable) {
-  const events = []
+async function collect(iterable: AsyncIterable<RuntimeEvent>) {
+  const events: RuntimeEvent[] = []
   for await (const event of iterable) events.push(event)
   return events
 }
-const lastDelta = events => events.filter(event => event.kind === 'assistant.delta').at(-1)
+
+const lastDelta = (events: RuntimeEvent[]) => events.filter(event => event.kind === 'assistant.delta').at(-1)
 async function waitForFile(path: string) {
   for (let i = 0; i < 100; i += 1) {
     if (existsSync(path)) return
@@ -80,7 +92,7 @@ describe('dshDriver over a real ACP child process', () => {
 
   test('surfaces an approval request and continues after allow', async () => {
     const { connection, session } = await open()
-    const events = []
+    const events: RuntimeEvent[] = []
     for await (const event of session.send({ text: 'needs-approval' })) {
       events.push(event)
       if (event.kind === 'approval.requested') await session.respondApproval(event.request.requestId, 'allow')
@@ -93,7 +105,7 @@ describe('dshDriver over a real ACP child process', () => {
   test('keeps an approval pending for a valid option and accepts only one concurrent response', async () => {
     const { connection, session } = await open()
     try {
-      const events = []
+      const events: RuntimeEvent[] = []
       for await (const event of session.send({ text: 'needs-approval' })) {
         events.push(event)
         if (event.kind !== 'approval.requested') continue
@@ -111,7 +123,7 @@ describe('dshDriver over a real ACP child process', () => {
 
   test('continues with the deny outcome when the user denies', async () => {
     const { connection, session } = await open()
-    const events = []
+    const events: RuntimeEvent[] = []
     for await (const event of session.send({ text: 'needs-approval' })) {
       if (event.kind === 'approval.requested') await session.respondApproval(event.request.requestId, 'deny')
       events.push(event)
@@ -125,9 +137,8 @@ describe('dshDriver over a real ACP child process', () => {
     const iterator = session.send({ text: 'slow' })[Symbol.asyncIterator]()
     await iterator.next()
     expect(await session.interrupt()).toMatchObject({ status: 'cancelled', forcedTerminate: false })
-    const rest = []
-    for (let next = await iterator.next(); !next.done; next = await iterator.next()) rest.push(next.value)
-    expect(rest.filter(event => event.kind === 'turn.completed').at(-1)).toMatchObject({ reason: 'cancelled' })
+    const rest = await drainRuntimeEvents(iterator)
+    expect(rest.filter(event => event.kind === 'turn.completed').map(event => event.reason)).toEqual(['cancelled'])
     expect(lastDelta(await collect(session.send({ text: 'hello' })))).toMatchObject({ text: 'hello from fixture' })
     await connection.close()
   })
@@ -169,9 +180,7 @@ describe('dshDriver over a real ACP child process', () => {
   test("a finished turn's iterator return does not cancel the next turn", async () => {
     const { connection, session } = await open()
     const first = session.send({ text: 'hello' })[Symbol.asyncIterator]()
-    for (let next = await first.next(); !next.done; next = await first.next()) {
-      // drain the finished turn
-    }
+    await drainRuntimeEvents(first)
     const second = session.send({ text: 'slow' })[Symbol.asyncIterator]()
     await second.next()
     // A late cleanup of the finished turn must not touch the running one.
@@ -245,7 +254,7 @@ describe('dshDriver over a real ACP child process', () => {
     const driver = createDshDriver({
       resolveCommand: () => [process.execPath, fixture, JSON.stringify({ agentInfo: { name: 'fixture', version: '9.9.9' } })],
     })
-    expect(await driver.probe({ executablePath: fixture, version: '1.0.0' } as never))
+    expect(await driver.probe({ ...installation, version: '1.0.0' }))
       .toMatchObject({ ok: true, version: '9.9.9', agentVersion: '9.9.9' })
   })
 
@@ -253,7 +262,7 @@ describe('dshDriver over a real ACP child process', () => {
     const driver = createDshDriver({
       resolveCommand: () => [process.execPath, fixture, JSON.stringify({ agentInfo: { name: 'fixture' } })],
     })
-    expect(await driver.probe({ executablePath: fixture, version: '1.0.0' } as never))
+    expect(await driver.probe({ ...installation, version: '1.0.0' }))
       .toMatchObject({ ok: true, version: '1.0.0', agentVersion: null })
   })
 
@@ -268,12 +277,12 @@ describe('dshDriver over a real ACP child process', () => {
 
   test('close is idempotent and onExit fires once', async () => {
     const { connection } = await open()
-    const exits = []
+    const exits: RuntimeExit[] = []
     connection.onExit(exit => exits.push(exit))
     await connection.close()
     await connection.close()
     expect(exits).toHaveLength(1)
-    expect(exits[0].code).toBe(0)
+    expect(exits[0]).toEqual({ code: 0, signal: null })
   })
 
   test('applies the requested model and reasoning effort through set_config_option', async () => {
@@ -297,6 +306,7 @@ describe('dshDriver over a real ACP child process', () => {
     const session = await connection.openSession({ sessionId: 'session-1', cwd: process.cwd() })
     const events = await collect(session.send({ text: 'config-update' }))
     const changed = events.find(event => event.kind === 'config.changed')
+    if (!changed) throw new Error('Expected a config.changed event')
     // The whole option table crosses the process boundary: candidates and groups
     // for a select, and a boolean kept as a boolean.
     expect(changed.options).toEqual([
@@ -376,7 +386,7 @@ describe('dshDriver over a real ACP child process', () => {
       .openSession({ sessionId: 'session-1', cwd: process.cwd() })
       .catch((error: unknown) => error)
     expect(failure).toBeInstanceOf(Error)
-    expect((failure as Error).message).toContain('session/new')
+    expect(failure).toHaveProperty('message', expect.stringContaining('session/new'))
     await connection.close()
   })
 
@@ -427,7 +437,7 @@ describe('dshDriver over a real ACP child process', () => {
       .catch((error: unknown) => error)
     expect(failure).toBeInstanceOf(Error)
     // The whole open budget ran out, not just this one option.
-    expect((failure as Error).message).toContain('budget')
+    expect(failure).toHaveProperty('message', expect.stringContaining('budget'))
     // Closing waits for the engine to exit, so its call log is complete.
     await connection.close()
     const calls = existsSync(callsPath)
@@ -469,7 +479,7 @@ describe('dshDriver over a real ACP child process', () => {
       })
       .catch((error: unknown) => error)
     expect(failure).toBeInstanceOf(Error)
-    expect((failure as Error).message).toContain('budget')
+    expect(failure).toHaveProperty('message', expect.stringContaining('budget'))
     // Closing waits for the engine to exit, so its call log is complete.
     await connection.close()
     const calls = existsSync(callsPath)
@@ -499,7 +509,7 @@ describe('dshDriver over a real ACP child process', () => {
       })
       .catch((error: unknown) => error)
     expect(failure).toBeInstanceOf(Error)
-    expect((failure as Error).message).toContain('budget')
+    expect(failure).toHaveProperty('message', expect.stringContaining('budget'))
     // Closing waits for the engine to exit, so a request that was sent would
     // have been written to the log by now.
     await connection.close()
@@ -567,8 +577,7 @@ describe('dshDriver over a real ACP child process', () => {
     // The fixture answers cancel at once; only a dropped stop makes close sit
     // out the whole 2 s session budget.
     expect(Date.now() - started).toBeLessThan(1_000)
-    const rest = []
-    for (let next = await iterator.next(); !next.done; next = await iterator.next()) rest.push(next.value)
+    const rest = await drainRuntimeEvents(iterator)
     expect(rest.filter(event => event.kind === 'turn.completed')).toHaveLength(1)
     await connection.close()
   })
@@ -580,8 +589,7 @@ describe('dshDriver over a real ACP child process', () => {
     const started = Date.now()
     await session.close()
     expect(Date.now() - started).toBeLessThan(1_000)
-    const rest = []
-    for (let next = await iterator.next(); !next.done; next = await iterator.next()) rest.push(next.value)
+    const rest = await drainRuntimeEvents(iterator)
     expect(rest.filter(event => event.kind === 'turn.completed').map(event => event.reason)).toEqual(['cancelled'])
     await connection.close()
   })
@@ -607,7 +615,7 @@ describe('dshDriver over a real ACP child process', () => {
     const onCrash = (error: unknown) => crashes.push(error)
     process.on('uncaughtException', onCrash)
     try {
-      const exited = new Promise(resolve => connection.onExit(resolve))
+      const exited = new Promise<RuntimeExit>(resolve => connection.onExit(resolve))
       await connection.close()
       await exited
       // Let any late 'data' callback run before looking.
@@ -676,9 +684,9 @@ describe('dshDriver over a real ACP child process', () => {
     const driver = createDshDriver({ resolveCommand: command })
     const connection = await driver.start({ installation, runId: 'run-1', cwd: process.cwd() })
     const session = await connection.openSession({ sessionId: 'session-1', cwd: process.cwd() })
-    const exited = new Promise(resolve => connection.onExit(resolve))
+    const exited = new Promise<RuntimeExit>(resolve => connection.onExit(resolve))
     await collect(session.send({ text: 'die' }))
-    await exited
+    expect(await exited).toEqual({ code: 3, signal: null })
     const events = await collect(session.send({ text: 'hello' }))
     expect(events.filter(event => event.kind === 'turn.completed')).toHaveLength(1)
     await connection.close()
@@ -707,7 +715,8 @@ describe('dshDriver over a real ACP child process', () => {
     const turn = session.send({ text: 'slow' })
     // A destroyed pipe emits 'close' with neither 'end' nor 'error'. The engine
     // is still alive, so only the pipe can tell the driver this turn is over.
-    child!.stdout!.destroy()
+    if (!child?.stdout) throw new Error('Expected a piped ACP child process')
+    child.stdout.destroy()
     const events = await collect(turn)
     expect(events.filter(event => event.kind === 'turn.completed').map(event => event.reason)).toEqual(['error'])
     await connection.close()
@@ -761,8 +770,7 @@ describe('dshDriver over a real ACP child process', () => {
     await iterator.next()
     // Stop reading while the engine keeps talking: the buffer must cap itself.
     await new Promise(resolve => setTimeout(resolve, 400))
-    const rest = []
-    for (let next = await iterator.next(); !next.done; next = await iterator.next()) rest.push(next.value)
+    const rest = await drainRuntimeEvents(iterator)
     expect(rest.some(event => event.kind === 'diagnostic' && event.code === 'runtime.turn_buffer_overflow')).toBe(true)
     await connection.close()
   })
@@ -815,13 +823,14 @@ describe('dshDriver over a real ACP child process', () => {
     await collect(session.send({ text: 'schedule-fired' }))
     await waitUntil(() => streams.length === 1)
     const events = await collect(streams[0])
-    expect(events.some((event: { kind?: string; code?: string }) => event.kind === 'diagnostic' && event.code === 'runtime.engine_listener_failed')).toBe(true)
+    const failure = events.find(event => event.kind === 'diagnostic' && event.code === 'runtime.engine_listener_failed')
+    expect(failure).toBeDefined()
     // The contract only knows info/warn/error; any other level falls through
     // a consumer's switch.
-    expect(events.find((event: { code?: string }) => event.code === 'runtime.engine_listener_failed')).toMatchObject({ level: 'warn' })
-    expect(events.some((event: { kind?: string }) => event.kind === 'turn.completed')).toBe(true)
+    expect(failure).toMatchObject({ level: 'warn' })
+    expect(events.some(event => event.kind === 'turn.completed')).toBe(true)
     const after = await collect(session.send({ text: 'hello' }))
-    expect(after.filter((event: { kind?: string }) => event.kind === 'turn.completed')).toHaveLength(1)
+    expect(after.filter(event => event.kind === 'turn.completed')).toHaveLength(1)
     await connection.close()
   })
 
@@ -837,10 +846,10 @@ describe('dshDriver over a real ACP child process', () => {
     await collect(session.send({ text: 'schedule-fired' }))
     await waitUntil(() => streams.length === 1)
     const events = await collect(streams[0])
-    expect(events.some((event: { kind?: string; code?: string }) => event.kind === 'diagnostic' && event.code === 'runtime.engine_listener_failed')).toBe(true)
-    expect(events.some((event: { kind?: string }) => event.kind === 'turn.completed')).toBe(true)
+    expect(events.some(event => event.kind === 'diagnostic' && event.code === 'runtime.engine_listener_failed')).toBe(true)
+    expect(events.some(event => event.kind === 'turn.completed')).toBe(true)
     const after = await collect(session.send({ text: 'hello' }))
-    expect(after.filter((event: { kind?: string }) => event.kind === 'turn.completed')).toHaveLength(1)
+    expect(after.filter(event => event.kind === 'turn.completed')).toHaveLength(1)
     await connection.close()
   })
 

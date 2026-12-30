@@ -1,9 +1,11 @@
 import { describe, expect, test } from 'bun:test'
+import { readScriptedApproval } from '../__fixtures__/contractSuite.js'
 import { createFakeDshShapedDriver } from '../__fixtures__/fakeDrivers.js'
 import {
   UnsupportedRuntimeCapabilityError,
   type RuntimeDriver,
   type RuntimeEvent,
+  type RuntimeExit,
   type RuntimeInstallation,
 } from '../contract.js'
 import {
@@ -29,21 +31,22 @@ const installation: RuntimeInstallation = {
 async function hostWithSession(driver: RuntimeDriver = createFakeDshShapedDriver()) {
   const host = createRuntimeHost()
   host.registerDriver(driver)
-  await host.connect({ installation, cwd: '/tmp' })
+  const { runId } = await host.connect({ installation, cwd: '/tmp' })
   const session = await host.openSession({ installationId: 'inst-1', sessionId: 'session-1', cwd: '/tmp' })
-  return { host, session }
+  return { host, session, runId }
 }
 
-async function collect(iterable: AsyncIterable<{ kind: string }>) {
-  const events = []
+async function collect(iterable: AsyncIterable<RuntimeEvent>) {
+  const events: RuntimeEvent[] = []
   for await (const event of iterable) events.push(event)
   return events
 }
 
 describe('runtime control plane', () => {
   test('send routes to the session opened for that product id', async () => {
-    const { host } = await hostWithSession()
+    const { host, runId } = await hostWithSession()
     const events = await collect(host.send('session-1', { text: 'hello' }))
+    expect(events.every(event => event.sessionId === 'session-1' && event.runId === runId)).toBe(true)
     expect(events.map((event) => event.kind)).toEqual([
       'session.state',
       'assistant.delta',
@@ -180,7 +183,7 @@ describe('runtime control plane', () => {
   })
 
   test('a late exit from the replaced connection leaves the new one usable', async () => {
-    const exits: Array<(exit: { code: number | null; signal: string | null }) => void> = []
+    const exits: Array<(exit: RuntimeExit) => void> = []
     const base = createFakeDshShapedDriver()
     const driver: RuntimeDriver = {
       ...base,
@@ -202,8 +205,13 @@ describe('runtime control plane', () => {
     await host.connect({ installation, cwd: '/tmp' })
     const second = await host.connect({ installation, cwd: '/tmp', replace: true })
     await host.openSession({ installationId: 'inst-1', sessionId: 'session-1', cwd: '/tmp' })
-    exits[0]?.({ code: 1, signal: null })
+    expect(exits).toHaveLength(2)
+    const [previousExit] = exits
+    if (!previousExit) throw new Error('Expected an exit listener for the replaced connection')
+    previousExit({ code: 1, signal: null })
     expect(host.capabilitiesOf('session-1')).toBeDefined()
+    const events = await collect(host.send('session-1', { text: 'hello' }))
+    expect(events.filter(event => event.kind === 'turn.completed')).toMatchObject([{ runId: second.runId, reason: 'end_turn' }])
     await second.connection.close()
     await host.close()
   })
@@ -260,15 +268,15 @@ describe('runtime control plane', () => {
     ])
     expect(opened).toBe(1)
     expect(results.map(result => result.status).sort()).toEqual(['fulfilled', 'rejected'])
-    expect((results.find(result => result.status === 'rejected') as PromiseRejectedResult).reason)
-      .toBeInstanceOf(RuntimeSessionAlreadyOpenError)
+    const rejected = results.find(result => result.status === 'rejected')
+    if (!rejected) throw new Error('Expected one of the concurrent opens to be rejected')
+    expect(rejected.reason).toBeInstanceOf(RuntimeSessionAlreadyOpenError)
     await host.close()
   })
 
   test('close waits for an in-flight connect and closes its eventual connection', async () => {
     const base = createFakeDshShapedDriver()
-    let release!: () => void
-    const gate = new Promise<void>(resolve => { release = resolve })
+    const { promise: gate, resolve: release } = Promise.withResolvers<void>()
     let closed = 0
     const host = createRuntimeHost()
     host.registerDriver({
@@ -411,8 +419,7 @@ describe('runtime control plane', () => {
 
   test('an open finishing after connection replacement is closed and never registered', async () => {
     const base = createFakeDshShapedDriver()
-    let release!: () => void
-    const gate = new Promise<void>(resolve => { release = resolve })
+    const { promise: gate, resolve: release } = Promise.withResolvers<void>()
     let staleClosed = 0
     let starts = 0
     const host = createRuntimeHost()
@@ -452,8 +459,7 @@ describe('runtime control plane', () => {
 
   test('close waits for an in-flight session open and closes its eventual session', async () => {
     const base = createFakeDshShapedDriver()
-    let release!: () => void
-    const gate = new Promise<void>(resolve => { release = resolve })
+    const { promise: gate, resolve: release } = Promise.withResolvers<void>()
     let sessionClosed = 0
     const host = createRuntimeHost()
     host.registerDriver({
@@ -491,8 +497,7 @@ describe('runtime control plane', () => {
 
   test('close does not wait forever for a session open the engine never answers', async () => {
     const base = createFakeDshShapedDriver()
-    let release!: () => void
-    const gate = new Promise<void>(resolve => { release = resolve })
+    const { promise: gate, resolve: release } = Promise.withResolvers<void>()
     let connectionClosed = 0
     const host = createRuntimeHost()
     host.registerDriver({
@@ -542,14 +547,16 @@ describe('runtime control plane', () => {
 
   test('approvals and interrupts reach the right session', async () => {
     const { host } = await hostWithSession()
-    const iterator = host.send('session-1', { text: 'ask' })[Symbol.asyncIterator]()
-    await iterator.next()
-    const requested = await iterator.next()
-    const request = requested.value as { kind: string; request: { requestId: string } }
-    await host.respondApproval('session-1', request.request.requestId, 'allow')
-    const resolved = await iterator.next()
-    expect(resolved.value).toMatchObject({ kind: 'approval.resolved', decision: { optionId: 'allow' } })
-    await host.close()
+    try {
+      const iterator = host.send('session-1', { text: 'ask' })[Symbol.asyncIterator]()
+      const { requestId } = await readScriptedApproval(iterator)
+      await host.respondApproval('session-1', requestId, 'allow')
+      const resolved = await iterator.next()
+      if (resolved.done) throw new Error('Turn ended before approval.resolved')
+      expect(resolved.value).toMatchObject({ kind: 'approval.resolved', requestId, decision: { optionId: 'allow' } })
+    } finally {
+      await host.close()
+    }
   })
 
   test('interrupt reaches the running turn', async () => {
@@ -570,7 +577,7 @@ describe('runtime control plane', () => {
 
   test('a connection exit is forwarded once and forgets its sessions', async () => {
     const { host } = await hostWithSession()
-    const exits: Array<{ installationId: string, exit: { code: number | null, signal: string | null } }> = []
+    const exits: Array<{ installationId: string, exit: RuntimeExit }> = []
     host.onConnectionExit((event) => exits.push(event))
     await host.close()
     expect(exits).toEqual([{ installationId: 'inst-1', exit: { code: 0, signal: null } }])
