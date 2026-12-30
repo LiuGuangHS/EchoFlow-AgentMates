@@ -39,6 +39,16 @@ export const BRIDGE_FAILURE_DISMISS_MS = 10_000;
  */
 const MAX_CONSECUTIVE_INIT_FAILURES = 3;
 
+type InboundContent = NonNullable<ReturnType<typeof extractInboundMessageFields>>['content']
+
+function getWebhookSanitizer(
+  source: { sanitizeInboundWebhookContent(content: InboundContent): InboundContent } | { __stubMissing: true } | null,
+) {
+  if (!source || '__stubMissing' in source) return null
+  const sanitize = source.sanitizeInboundWebhookContent
+  return typeof sanitize === 'function' ? sanitize : null
+}
+
 /**
  * Hook that initializes an always-on bridge connection in the background
  * and writes new user/assistant messages to the bridge session.
@@ -127,6 +137,7 @@ export function useReplBridge(messages: Message[], setMessages: (action: React.S
         return;
       }
       let cancelled = false;
+      let inboundClosed = outboundOnly
       // Capture messages.length now so we don't re-send initial messages
       // through writeMessages after the bridge connects.
       const initialMessageCount = messages.length;
@@ -172,27 +183,41 @@ export function useReplBridge(messages: Message[], setMessages: (action: React.S
           // await — messages with attachments just land in the queue slightly
           // later, which is fine (web messages aren't rapid-fire).
           async function handleInboundMessage(msg: SDKMessage): Promise<void> {
+            if (cancelled || inboundClosed) return
             try {
               const fields = extractInboundMessageFields(msg);
               if (!fields) return;
-              const {
-                uuid
-              } = fields;
+              const { uuid } = fields
+              // Reconnecting in place keeps the session. Recreating it changes
+              // the ID on the same handle, even while attachments are pending.
+              const sessionId = handleRef.current?.bridgeSessionId
+              const isCurrent = () => !cancelled && !inboundClosed &&
+                (sessionId === undefined || handleRef.current?.bridgeSessionId === sessionId)
+
+              let sanitized = fields.content
+              if (feature('KAIROS_GITHUB_WEBHOOKS')) {
+                // Webhook text and ordinary prompts share the same envelope.
+                const sanitize = getWebhookSanitizer(await import('../bridge/webhookSanitizer.js').catch(() => null))
+                if (!sanitize) {
+                  logForDebugging('[bridge:repl] Dropping inbound message: webhook sanitizer unavailable', { level: 'error' })
+                  return
+                }
+                if (!isCurrent()) return
+                sanitized = await sanitize(fields.content)
+                const { APIUserMessagePlaceholder } = await import('../entrypoints/sdk/coreSchemas.js')
+                if (!sanitized?.length || !APIUserMessagePlaceholder().safeParse({ role: 'user', content: sanitized }).success) {
+                  logForDebugging('[bridge:repl] Dropping inbound message: invalid webhook sanitizer result', { level: 'error' })
+                  return
+                }
+              }
 
               // Dynamic import keeps the bridge code out of non-BRIDGE_MODE builds.
               const {
                 resolveAndPrepend
               } = await import('../bridge/inboundAttachments.js');
-              let sanitized = fields.content;
-              if (feature('KAIROS_GITHUB_WEBHOOKS')) {
-                /* eslint-disable @typescript-eslint/no-require-imports */
-                const {
-                  sanitizeInboundWebhookContent
-                } = require('../bridge/webhookSanitizer.js') as typeof import('../bridge/webhookSanitizer.js');
-                /* eslint-enable @typescript-eslint/no-require-imports */
-                sanitized = sanitizeInboundWebhookContent(fields.content);
-              }
+              if (!isCurrent()) return
               const content = await resolveAndPrepend(msg, sanitized);
+              if (!isCurrent()) return
               const preview = typeof content === 'string' ? content.slice(0, 80) : `[${content.length} content blocks]`;
               logForDebugging(`[bridge:repl] Injecting inbound user message: ${preview}${uuid ? ` uuid=${uuid}` : ''}`);
               enqueue({
@@ -207,16 +232,16 @@ export function useReplBridge(messages: Message[], setMessages: (action: React.S
                 skipSlashCommands: true,
                 bridgeOrigin: true
               });
-            } catch (e) {
-              logForDebugging(`[bridge:repl] handleInboundMessage failed: ${e}`, {
-                level: 'error'
-              });
+            } catch {
+              // An optional module's thrown error can include the raw payload.
+              logForDebugging('[bridge:repl] Dropping inbound message: processing failed', { level: 'error' })
             }
           }
 
           // State change callback — maps bridge lifecycle events to AppState.
           function handleStateChange(state: BridgeState, detail_0?: string): void {
             if (cancelled) return;
+            if (state === 'failed') inboundClosed = true
             if (outboundOnly) {
               logForDebugging(`[bridge:repl] Mirror state=${state}${detail_0 ? ` detail=${detail_0}` : ''}`);
               // Sync replBridgeConnected so the forwarding effect starts/stops
@@ -485,6 +510,7 @@ export function useReplBridge(messages: Message[], setMessages: (action: React.S
             return;
           }
           if (!handle_0) {
+            inboundClosed = true
             // initReplBridge returned null — a precondition failed. For most
             // cases (no_oauth, policy_denied, etc.) onStateChange('failed')
             // already fired with a specific hint. The GrowthBook-gate-off case
@@ -610,6 +636,7 @@ export function useReplBridge(messages: Message[], setMessages: (action: React.S
             logForDebugging(`[bridge:repl] Hook initialized, session=${handle_0.bridgeSessionId}`);
           }
         } catch (err) {
+          inboundClosed = true
           // Never crash the REPL — surface the error in the UI.
           // Check cancelled first (symmetry with the !handle path at line ~386):
           // if initReplBridge threw during rapid toggle-off (in-flight network
