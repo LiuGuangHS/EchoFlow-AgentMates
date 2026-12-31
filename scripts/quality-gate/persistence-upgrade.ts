@@ -115,7 +115,21 @@ export const checks: Check[] = [
   },
   {
     title: 'Cold desktop storage admission and merged sidecar ownership',
-    command: ['bun', 'run', 'test', '--run', 'electron/services/desktopStorageStartup.test.ts', 'electron/services/desktopStorageColdRecovery.test.ts', 'electron/services/desktopStorageAdoption.test.ts', 'electron/services/desktopStorageProvenance.test.ts', 'electron/services/appMode.test.ts', 'electron/services/appModeLifecycle.test.ts', 'electron/storageBootstrap.test.ts', 'electron/services/desktopStorageValidation.test.ts', 'electron/main.security.test.ts', 'sidecars/storageStartup.test.ts'],
+    // The startup and recovery fixtures both fsync complete desktop profiles.
+    // Run one file at a time to keep disk contention outside the per-test budget.
+    command: [
+      'bun', 'run', 'test', '--', '--run', '--maxWorkers=1', '--no-file-parallelism',
+      'electron/services/desktopStorageStartup.test.ts',
+      'electron/services/desktopStorageColdRecovery.test.ts',
+      'electron/services/desktopStorageAdoption.test.ts',
+      'electron/services/desktopStorageProvenance.test.ts',
+      'electron/services/appMode.test.ts',
+      'electron/services/appModeLifecycle.test.ts',
+      'electron/storageBootstrap.test.ts',
+      'electron/services/desktopStorageValidation.test.ts',
+      'electron/main.security.test.ts',
+      'sidecars/storageStartup.test.ts',
+    ],
     cwd: 'desktop',
   },
   {
