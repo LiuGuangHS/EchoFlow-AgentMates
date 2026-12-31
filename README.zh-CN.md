@@ -14,7 +14,7 @@ EchoFlow AgentMates 是一款**本地优先的 AI 编程工作台**，支持 mac
 [下载桌面端](https://agentmates.echoflow.cn/download) · [开始第一条会话](docs/start/first-session.md) · [实战案例](docs/cases/index.md) · [使用文档](https://agentmates.echoflow.cn/start) · [反馈与讨论](https://github.com/LiuGuangHS/EchoFlow-AgentMates/discussions)
 
 <!-- release:start -->
-> **[v0.9.0 · 更新日志](release-notes/v0.9.0.md)** — 在同一个会话里组合科研、编程、数据分析和专业写作。侧边栏集中列出待审批和待验收的任务，团队交接、定时任务和手机续聊都能先核对进度再继续。
+> **[v0.9.1 · 更新日志](release-notes/v0.9.1.md)** — 在同一个会话里组合科研、编程、数据分析和专业写作。侧边栏集中列出待审批和待验收的任务，团队交接、定时任务和手机续聊都能先核对进度再继续。
 <!-- release:end -->
 
 [![在 EchoFlow AgentMates 工作区对照示例会话和文件差异](docs/images/app/zh-CN/workspace-diff.webp)](docs/desktop/workspace.md)

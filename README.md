@@ -14,7 +14,7 @@ EchoFlow AgentMates is a **local-first AI coding workspace for macOS, Windows, a
 [Download for desktop](https://agentmates.echoflow.cn/en/download) · [Start a session](docs/en/start/first-session.md) · [Try an example](docs/en/cases/index.md) · [Documentation](https://agentmates.echoflow.cn/en/start) · [Discussions](https://github.com/LiuGuangHS/EchoFlow-AgentMates/discussions)
 
 <!-- release:start -->
-> **[v0.9.0 · Release notes](release-notes/v0.9.0.md)** — Combine research, coding, data analysis and writing in one chat. Review pending decisions in the sidebar, check team handoffs and scheduled runs, and pick up conversations from your phone.
+> **[v0.9.1 · Release notes](release-notes/v0.9.1.md)** — Combine research, coding, data analysis and writing in one chat. Review pending decisions in the sidebar, check team handoffs and scheduled runs, and pick up conversations from your phone.
 <!-- release:end -->
 
 [![Review a sample conversation and its file changes side by side in EchoFlow AgentMates](docs/images/app/en/workspace-diff.webp)](docs/en/desktop/workspace.md)
