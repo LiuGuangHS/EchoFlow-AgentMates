@@ -12,7 +12,24 @@ export type MobilePushPlatform = 'ios' | 'android'
  */
 export type MobilePushProvider = 'expo' | 'desktop'
 export type PushDelivery = { token: string; platform: MobilePushPlatform; kind: 'notification' | 'liveActivity'; provider?: MobilePushProvider; payload: Record<string, unknown> }
-export type PushTransport = { configured(platform: MobilePushPlatform, provider?: MobilePushProvider): boolean; send(delivery: PushDelivery): Promise<'sent' | 'invalidToken'> }
+type QueueFilter = (payload: Record<string, unknown>) => boolean
+export type PushTransport = {
+  configured(platform: MobilePushPlatform, provider?: MobilePushProvider): boolean
+  send(delivery: PushDelivery): Promise<'sent' | 'invalidToken'>
+  retainDesktop?(tokenHash: string, keep: QueueFilter): void
+}
+
+/** A negative acknowledgement or an authorization failure before the send. */
+export class PushDeliveryRejectedError extends Error {}
+
+function pushResponseError(label: string, status: number) {
+  const message = `${label} (${status})`
+  // A gateway can lose the reply after the provider accepted the message.
+  // Keep the existing service-unavailable retry and explicit client rejections.
+  const rejected = Number.isInteger(status) && status >= 400 && status < 500 && status !== 408 && status !== 499
+  return rejected || status === 503 ? new PushDeliveryRejectedError(message) : new Error(message)
+}
+
 const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url')
 
 /** Only explicitly configured files are opened. No keychain or ambient ADC discovery. */
@@ -45,7 +62,7 @@ export class DirectMobilePushTransport implements PushTransport {
       request.on('end', () => {
         if (status === 200) finish()
         else if (status === 410 || status === 400 && /BadDeviceToken|DeviceTokenNotForTopic/.test(body)) finish(undefined, 'invalidToken')
-        else finish(new Error(`APNs rejected delivery (${status})`))
+        else finish(pushResponseError('APNs rejected delivery', status))
       })
       request.end(JSON.stringify(delivery.payload))
     })
@@ -57,14 +74,14 @@ export class DirectMobilePushTransport implements PushTransport {
     const unsigned = `${encode({ alg: 'RS256', typ: 'JWT' })}.${encode({ iss: account.client_email, scope: 'https://www.googleapis.com/auth/firebase.messaging', aud: 'https://oauth2.googleapis.com/token', iat: now, exp: now + 3600 })}`
     const assertion = `${unsigned}.${sign('RSA-SHA256', Buffer.from(unsigned), account.private_key).toString('base64url')}`
     const access = await (this.io.fetch ?? fetch)('https://oauth2.googleapis.com/token', { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(15000), headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer', assertion }) })
-    if (!access.ok) throw new Error(`FCM authorization failed (${access.status})`)
+    if (!access.ok) throw new PushDeliveryRejectedError(`FCM authorization failed (${access.status})`)
     const auth = await access.json() as { access_token?: string }
-    if (!auth.access_token) throw new Error('FCM authorization returned no access token')
+    if (!auth.access_token) throw new PushDeliveryRejectedError('FCM authorization returned no access token')
     const response = await (this.io.fetch ?? fetch)(`https://fcm.googleapis.com/v1/projects/${encodeURIComponent(account.project_id)}/messages:send`, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(15000), headers: { Authorization: `Bearer ${auth.access_token}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ message: { token: delivery.token, ...delivery.payload } }) })
     if (response.ok) return 'sent'
     const body = await response.text()
     if (response.status === 404 && body.includes('UNREGISTERED')) return 'invalidToken'
-    throw new Error(`FCM rejected delivery (${response.status})`)
+    throw pushResponseError('FCM rejected delivery', response.status)
   }
 }
 
@@ -88,12 +105,14 @@ export class ExpoPushTransport implements PushTransport {
     // Many desktops reach the internet only through the proxy set in AgentMates.
     const proxy = await (this.io.fetchOptions ?? (this.io.fetch ? async () => ({}) : networkProxyOptions))(EXPO_PUSH_URL)
     const response = await (this.io.fetch ?? fetch)(EXPO_PUSH_URL, { ...proxy, method: 'POST', redirect: 'error', signal: AbortSignal.timeout(15000), headers: { Accept: 'application/json', 'Content-Type': 'application/json' }, body: JSON.stringify([{ ...delivery.payload, to: delivery.token }]) })
-    if (!response.ok) throw new Error(`Expo push rejected delivery (${response.status})`)
+    if (!response.ok) throw pushResponseError('Expo push rejected delivery', response.status)
     const body = await response.json().catch(() => undefined) as { data?: { status?: string; details?: { error?: string } }[] } | undefined
     const ticket = Array.isArray(body?.data) ? body.data[0] : undefined
     if (ticket?.status === 'ok') return 'sent'
-    if (ticket?.details?.error === 'DeviceNotRegistered') return 'invalidToken'
-    throw new Error(`Expo push rejected delivery (${ticket?.details?.error ?? 'invalid response'})`)
+    const message = `Expo push rejected delivery (${ticket?.details?.error ?? 'invalid response'})`
+    if (ticket?.status !== 'error' || body?.data?.length !== 1) throw new Error(message)
+    if (ticket.details?.error === 'DeviceNotRegistered') return 'invalidToken'
+    throw new PushDeliveryRejectedError(message)
   }
 }
 
@@ -148,6 +167,11 @@ export class DesktopPullTransport implements PushTransport {
     }
     return queue.map(item => ({ ...item.payload, id: item.id }))
   }
+  retainDesktop(tokenHash: string, keep: QueueFilter) {
+    const queue = this.live(tokenHash).filter(item => keep(item.payload))
+    if (queue.length) this.queues.set(tokenHash, queue)
+    else this.queues.delete(tokenHash)
+  }
   forget(token: string) { this.queues.delete(queueKey(token)) }
   private live(key: string) { return (this.queues.get(key) ?? []).filter(item => item.expiresAt > this.now()) }
 }
@@ -155,6 +179,7 @@ export class DesktopPullTransport implements PushTransport {
 /** Routes each delivery to the transport its registration chose. */
 export class MobilePushRouter implements PushTransport {
   constructor(readonly direct: PushTransport = new DirectMobilePushTransport(), readonly expo: PushTransport = new ExpoPushTransport(), readonly desktop = new DesktopPullTransport()) {}
+  retainDesktop(tokenHash: string, keep: QueueFilter) { this.desktop.retainDesktop(tokenHash, keep) }
   configured(platform: MobilePushPlatform, provider?: MobilePushProvider) {
     if (provider === 'expo') return this.expo.configured(platform)
     if (provider === 'desktop') return platform === 'android' && this.desktop.configured()

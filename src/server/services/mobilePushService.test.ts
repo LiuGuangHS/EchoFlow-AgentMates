@@ -3,18 +3,22 @@ import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { MobilePushService, inQuietHours, migrateMobilePushStore, pushEvent, validatePushInput, type MobileActivity, type PushInput } from './mobilePushService.js'
-import { DesktopPullTransport, MobilePushRouter, type PushDelivery } from './mobilePushTransport.js'
+import { DesktopPullTransport, ExpoPushTransport, MobilePushRouter, PushDeliveryRejectedError, type PushDelivery } from './mobilePushTransport.js'
+import type { ScheduledRunNotice } from '../../shared/taskSchedule.js'
 
 const cleanups: (() => void)[] = []
 afterEach(() => { for (const cleanup of cleanups.splice(0)) cleanup() })
 const input = (extra: Partial<PushInput> = {}): PushInput => ({ platform: 'ios', token: 'a'.repeat(64), hostId: 'local-phone-host-a', preferences: { decisions: true, completed: true, errors: true }, quietHours: { enabled: false, start: '22:00', end: '08:00' }, timeZone: 'Asia/Shanghai', ...extra })
 const completed = (at = Date.parse('2026-10-24T04:00:00Z')): MobileActivity => ({ id: 's', activityState: 'idle', terminalOutcome: 'completed', completedAt: at })
-function fixture(configured = true) {
+function fixture(configured = true, beforeRead?: () => void) {
   const directory = mkdtempSync(path.join(tmpdir(), 'mobile-push-'))
   let activities: MobileActivity[] = [], now = Date.parse('2026-10-24T04:00:00Z'), remoteActive = true
   const sent: PushDelivery[] = []
   const transport = { configured: () => configured, send: async (delivery: PushDelivery): Promise<'sent' | 'invalidToken'> => { sent.push(delivery); return 'sent' } }
-  const service = new MobilePushService({ directory, transport, activities: async () => activities, summary: async () => ({ title: 'fixture session' }), now: () => now })
+  const service = new MobilePushService({ directory, transport, activities: async () => {
+    beforeRead?.()
+    return activities
+  }, summary: async () => ({ title: 'fixture session' }), now: () => now })
   service.start(() => remoteActive)
   cleanups.push(() => { service.stop(); rmSync(directory, { recursive: true, force: true }) })
   return { service, directory, sent, transport, now: () => now, state: (value: MobileActivity[]) => { activities = value }, advance: (ms: number) => { now += ms }, revoke: () => { remoteActive = false } }
@@ -80,14 +84,14 @@ test('address changes retry only failed remote notifications and discard superse
   expect(host.sent).toHaveLength(5)
 })
 
-function relayFixture() {
+function relayFixture(now?: () => number) {
   const directory = mkdtempSync(path.join(tmpdir(), 'mobile-push-relay-'))
   let activities: MobileActivity[] = [], remoteActive = true
   const sent: PushDelivery[] = []
-  const desktop = new DesktopPullTransport()
+  const desktop = new DesktopPullTransport(now)
   // Only the publisher's own computer has APNs / FCM keys; relays need none.
   const transport = new MobilePushRouter({ configured: () => false, send: async () => { throw new Error('direct push is not configured') } }, { configured: () => true, send: async delivery => { sent.push(delivery); return 'sent' } }, desktop)
-  const service = new MobilePushService({ directory, transport, pull: (token, ack, signal) => desktop.pull(token, ack, signal, 0), activities: async () => activities, summary: async () => ({ title: 'fixture session' }) })
+  const service = new MobilePushService({ directory, now, transport, pull: (token, ack, signal) => desktop.pull(token, ack, signal, 0), activities: async () => activities, summary: async () => ({ title: 'fixture session' }) })
   service.start(() => remoteActive)
   cleanups.push(() => { service.stop(); rmSync(directory, { recursive: true, force: true }) })
   return { service, directory, sent, state: (value: MobileActivity[]) => { activities = value }, revoke: () => { remoteActive = false } }
@@ -633,6 +637,505 @@ const android = (extra: Partial<PushInput> = {}) => input({ platform: 'android',
 const channelOf = (delivery: PushDelivery) => ((delivery.payload.android as { notification: { channel_id: string } }).notification.channel_id)
 const live = (extra: Partial<PushInput> = {}) => input({ kind: 'liveActivity', deviceToken: 'b'.repeat(64), sessionId: 's', activityId: 'activity-a', name: 'AgentMatesTaskActivity', ...extra })
 const props = (delivery: PushDelivery) => JSON.parse(((delivery.payload.aps as Record<string, unknown>)['content-state'] as { props: string }).props) as Record<string, unknown>
+
+function notice(runId: string, completedAt: number, status: ScheduledRunNotice['status'] = 'completed', notify = true): ScheduledRunNotice {
+  return { runId, completedAt, status, notify }
+}
+
+test('scheduled runs establish a registration baseline and deliver each new result once per session and phone', async () => {
+  const f = fixture()
+  f.service.register(android({ delivery: { channels: 'split' } }), {})
+  const baseline = f.now()
+  const history = notice('history', baseline)
+  f.state([{ ...completed(baseline), scheduledResult: true, scheduledRuns: [history] }])
+  await f.service.tick()
+  expect(f.sent).toHaveLength(0)
+
+  f.advance(5000)
+  const first = notice('R_one', baseline + 1)
+  const second = notice('R-two', baseline + 1, 'failed')
+  const latest = notice('R3', f.now(), 'timeout')
+  const results: MobileActivity[] = [
+    { id: 's', activityState: 'failed', scheduledResult: true, scheduledRuns: [history, first, second, latest] },
+    { id: 'new', activityState: 'idle', scheduledRuns: [notice('pre-registration', baseline - 1), first] },
+  ]
+  f.state(results)
+  f.service.register(input({ hostId: 'second-host' }), {})
+  await f.service.tick()
+  await f.service.tick()
+  expect(f.sent.map(item => item.payload.data)).toEqual([
+    { hostId: 'local-phone-host-a', sessionId: 's', eventType: 'completed', runId: 'R_one' },
+    { hostId: 'local-phone-host-a', sessionId: 's', eventType: 'error', runId: 'R-two' },
+    { hostId: 'local-phone-host-a', sessionId: 's', eventType: 'error', runId: 'R3' },
+    { hostId: 'local-phone-host-a', sessionId: 'new', eventType: 'completed', runId: 'R_one' },
+  ])
+  expect(f.sent.map(channelOf)).toEqual(['agentmates-completed', 'agentmates-errors', 'agentmates-errors', 'agentmates-completed'])
+
+  f.state([])
+  await f.service.tick()
+  f.advance(5000)
+  f.state([{ ...completed(f.now()), scheduledResult: true, scheduledRuns: [first, notice('next', f.now())] }])
+  await f.service.tick()
+  expect(f.sent).toHaveLength(6)
+  expect(f.sent[4]?.payload.data).toEqual({ hostId: 'local-phone-host-a', sessionId: 's', eventType: 'completed', runId: 'next' })
+  expect(f.sent[5]?.payload).toMatchObject({ hostId: 'second-host', sessionId: 's', eventType: 'completed', runId: 'next', aps: { category: 'agentmatesResult' } })
+})
+
+test('scheduled Expo and desktop results carry only a valid run target even alongside a tool decision', async () => {
+  let now = Date.parse('2026-10-24T04:00:00Z')
+  const f = relayFixture(() => now)
+  f.service.register(input({ provider: 'expo', token: expoToken, delivery: { timeSensitive: true } }), {})
+  f.service.register(android({ provider: 'desktop', token: pullToken, delivery: { channels: 'split' } }), {})
+  await f.service.tick()
+  now += 5000
+  const runId = 'A'.repeat(200)
+  const silent = notice('silent', now, 'completed', false)
+  const row: MobileActivity = {
+    id: 's', activityState: 'waiting', requestId: 'approve', requestInstanceId: 'instance', toolName: 'Bash',
+    preview: 'private command', scheduledResult: true, scheduledRuns: [
+      silent, ...['', 'bad/id', 'a b', 'z'.repeat(201)].map(id => notice(id, now)),
+      notice('bad-time', Infinity), notice(runId, now, 'timeout'), notice(runId, now, 'timeout'),
+    ],
+  }
+  f.state([row])
+  await f.service.tick()
+  f.state([{ ...row, scheduledRuns: [{ ...silent, notify: true }] }])
+  await f.service.tick()
+  const pulled = await f.service.pull(pullToken, undefined, {}, new AbortController().signal)
+  expect(f.sent.map(item => item.payload.categoryId)).toEqual(['agentmatesTool', 'agentmatesResult'])
+  expect(pulled?.map(item => item.category)).toEqual(['agentmatesTool', 'agentmatesResult'])
+  for (const result of [f.sent[1]!.payload, pulled![1]!]) {
+    expect(result.data).toEqual({ hostId: 'local-phone-host-a', sessionId: 's', eventType: 'error', runId })
+    expect(result.interruptionLevel).toBeUndefined()
+    expect(JSON.stringify(result)).not.toContain('private command')
+    expect(JSON.stringify(result)).not.toContain('fixture session')
+  }
+  expect(pulled![1]!.channelId).toBe('agentmates-errors')
+})
+
+test('desktop removes an unacknowledged scheduled completion on renewal and keeps the approval and its ACK', async () => {
+  let now = Date.parse('2026-10-24T04:00:00Z')
+  const f = relayFixture(() => now)
+  const phone = android({ provider: 'desktop', token: pullToken })
+  const pull = (ack?: string) => f.service.pull(pullToken, ack, {}, new AbortController().signal)
+  f.service.register(phone, {})
+  await f.service.tick()
+  now += 5000
+  f.state([{ id: 's', activityState: 'waiting', requestId: 'approve', scheduledRuns: [notice('result', now)] }])
+  await f.service.tick()
+  const queued = await pull()
+  expect(queued).toMatchObject([{ data: { requestId: 'approve' } }, { data: { runId: 'result' } }])
+  f.service.register({ ...phone, preferences: { ...phone.preferences, completed: false } }, {})
+  expect(await pull()).toEqual([queued![0]!])
+  f.service.register(phone, {})
+  expect(await pull()).toEqual([queued![0]!])
+  expect(await pull(queued![0]!.id)).toEqual([])
+})
+
+test.each(['disabled', 'quiet', 'quiet while asleep', 'host changed', 'registered again'])('desktop permanently retires pending alerts when %s and still allows an explicit test', async reason => {
+  let now = Date.parse('2026-10-24T04:00:00Z')
+  const f = relayFixture(() => now)
+  const owner = { remoteDeviceId: 'paired' }
+  const phone = android({ provider: 'desktop', token: pullToken, quietHours: { enabled: true, start: '12:01', end: '12:02' } })
+  const pull = () => f.service.pull(pullToken, undefined, owner, new AbortController().signal)
+  f.service.register(phone, owner)
+  await f.service.tick()
+  now += 5000
+  f.state([{ id: 's', activityState: 'waiting', requestId: 'q', scheduledRuns: [notice('ok', now), notice('failure', now, 'failed')] }])
+  await f.service.tick()
+  expect(await pull()).toHaveLength(3)
+  if (reason === 'disabled') {
+    f.service.register({ ...phone, preferences: { completed: false, decisions: false, errors: false } }, owner)
+    f.service.register(phone, owner)
+  }
+  if (reason === 'registered again') {
+    expect(f.service.unregisterDevice(pullToken, phone.hostId, owner)).toBe(1)
+    f.service.register(phone, owner)
+  }
+  if (reason === 'host changed') {
+    f.service.register({ ...phone, hostId: 'another' }, owner)
+    f.service.register(phone, owner)
+  }
+  if (reason === 'quiet' || reason === 'quiet while asleep') {
+    now += 55_000
+    if (reason === 'quiet') expect(await pull()).toEqual([])
+    else await f.service.tick()
+    now += 60_000
+  }
+  expect(await pull()).toEqual([])
+  f.service.register({ ...phone, preferences: { completed: false, decisions: false, errors: false },
+    quietHours: { enabled: true, start: '00:00', end: '00:00' } }, owner)
+  expect(await f.service.sendTest(pullToken, phone.hostId, owner)).toEqual({ status: 'sent' })
+  expect(await pull()).toMatchObject([{ data: { eventType: 'test', hostId: phone.hostId } }])
+})
+
+test('desktop renewals during a long poll cannot return stale results or stop the valid listener', async () => {
+  let now = Date.parse('2026-10-24T04:00:00Z')
+  const f = relayFixture(() => now)
+  const phone = android({ provider: 'desktop', token: pullToken })
+  f.service.register(phone, {})
+  await f.service.tick()
+  now += 5000
+  f.state([{ id: 's', activityState: 'idle', scheduledRuns: [notice('pending', now)] }])
+  await f.service.tick()
+  const pending = f.service.pull(pullToken, undefined, {}, new AbortController().signal)
+  f.service.register({ ...phone, preferences: { ...phone.preferences, completed: false } }, {})
+  f.service.register(phone, {})
+  expect(await pending).toEqual([])
+  expect(await f.service.pull(pullToken, undefined, {}, new AbortController().signal)).toEqual([])
+})
+
+test('desktop same-token pairings cannot pull or acknowledge another registration’s alerts', async () => {
+  let now = Date.parse('2026-10-24T04:00:00Z')
+  const f = relayFixture(() => now)
+  const first = { remoteDeviceId: 'phone-a' }
+  const second = { remoteDeviceId: 'phone-b' }
+  const phone = android({ provider: 'desktop', token: pullToken })
+  const pull = (owner: typeof first, ack?: string) => f.service.pull(pullToken, ack, owner, new AbortController().signal)
+  f.service.register(phone, first)
+  await f.service.tick()
+  now += 5000
+  f.state([{ id: 's', activityState: 'idle', scheduledRuns: [notice('first-only', now)] }])
+  await f.service.tick()
+  const pending = await pull(first)
+  expect(pending).toHaveLength(1)
+  f.service.register(phone, second)
+  expect(await pull(second)).toEqual([])
+  expect(await f.service.sendTest(pullToken, phone.hostId, second)).toEqual({ status: 'sent' })
+  expect(await pull(first)).toEqual(pending)
+  const testAlert = await pull(second, pending![0]!.id)
+  expect(testAlert).toMatchObject([{ data: { eventType: 'test' } }])
+  expect(await pull(second, testAlert![0]!.id)).toEqual([])
+  expect(await pull(first)).toEqual(pending)
+})
+
+test('scheduled retries follow the exact failed run independently of the session and stop after three attempts', async () => {
+  const f = fixture()
+  const attempts: unknown[] = []
+  const send = f.transport.send
+  f.transport.send = async delivery => {
+    const target = delivery.payload.runId ?? delivery.payload.requestId
+    const first = !attempts.includes(target)
+    attempts.push(target)
+    if (target === 'limit' || first && target !== 'ok') throw new PushDeliveryRejectedError('APNs rejected delivery (503)')
+    return send(delivery)
+  }
+  f.service.register(input(), {})
+  await f.service.tick()
+  f.advance(5000)
+  const at = f.now()
+  const runs = ['ok', 'retry', 'limit', 'removed', 'muted', 'changed', 'retimed'].map(id => notice(id, at))
+  const approval: MobileActivity = { id: 's', activityState: 'waiting', requestId: 'approval', scheduledRuns: runs }
+  f.state([approval])
+  await f.service.tick()
+  expect(attempts).toEqual(['approval', 'ok', 'retry', 'limit', 'removed', 'muted', 'changed', 'retimed'])
+  f.advance(4999)
+  f.state([{ ...approval, scheduledRuns: [
+    ...runs.slice(0, 3), notice('muted', at, 'completed', false), notice('changed', at, 'failed'), notice('retimed', at + 1),
+  ] }])
+  await f.service.tick()
+  expect(attempts).toHaveLength(8)
+  f.advance(1)
+  f.state([approval])
+  await f.service.tick()
+  expect(attempts.slice(8)).toEqual(['approval', 'retry', 'limit'])
+  expect(f.sent.map(item => item.payload.runId ?? item.payload.requestId)).toEqual(['ok', 'approval', 'retry'])
+  f.state([{ id: 's', activityState: 'running', scheduledRuns: runs }])
+  f.advance(9999)
+  await f.service.tick()
+  expect(attempts).toHaveLength(11)
+  f.advance(1)
+  await f.service.tick()
+  f.advance(20000)
+  await f.service.tick()
+  expect(attempts.slice(11)).toEqual(['limit'])
+})
+
+test.each([
+  { channel: 'APNs', phone: input(), rejected: 'APNs rejected delivery (503)', unknown: 'APNs delivery timed out' },
+  { channel: 'FCM', phone: android(), rejected: 'FCM rejected delivery (503)', unknown: 'fetch failed' },
+  { channel: 'Expo', phone: input({ provider: 'expo', token: expoToken }), rejected: 'Expo push rejected delivery (MessageRateExceeded)', unknown: 'Expo push rejected delivery (invalid response)' },
+])('scheduled $channel retries only explicit rejections and retires invalid tokens', async ({ phone, rejected, unknown }) => {
+  const f = fixture()
+  const attempts: unknown[] = []
+  f.service.register(phone, {})
+  await f.service.tick()
+  f.advance(5000)
+  const at = f.now()
+  f.transport.send = async ({ payload }) => {
+    const { runId } = (payload.data ?? payload) as Record<string, string>
+    attempts.push(runId)
+    if (runId === 'unknown') throw new Error(unknown)
+    if (runId === 'refused' && attempts.length === 1) throw new PushDeliveryRejectedError(rejected)
+    return runId === 'invalid' ? 'invalidToken' : 'sent'
+  }
+  const runs = [notice('refused', at), notice('unknown', at)]
+  f.state([{ id: 's', activityState: 'idle', scheduledRuns: runs }])
+  await f.service.tick()
+  f.advance(5000)
+  await f.service.tick()
+  expect(attempts).toEqual(['refused', 'unknown', 'refused'])
+  f.state([{ id: 's', activityState: 'idle', scheduledRuns: [notice('invalid', f.now()), notice('next', f.now())] }])
+  await f.service.tick()
+  await f.service.tick()
+  expect(attempts.slice(3)).toEqual(['invalid'])
+  expect(f.service.unregisterDevice(phone.token, phone.hostId, {})).toBe(0)
+})
+
+test('scheduled Expo retries require a rejection receipt even when an ordinary error has identical text', async () => {
+  const f = fixture()
+  const attempts: string[] = []
+  const expo = new ExpoPushTransport({ fetch: async (_url, init) => {
+    const [{ data }] = JSON.parse(String(init.body))
+    const target = data.runId ?? data.requestId
+    const retry = attempts.includes(target)
+    attempts.push(target)
+    if (retry) return Response.json({ data: [{ status: 'ok' }] })
+    if (target === 'http') return new Response(null, { status: 503 })
+    if (target === 'ticket') return Response.json({ data: [{ status: 'error', details: { error: 'MessageRateExceeded' } }] })
+    if (target === 'no-code') return Response.json({ data: [{ status: 'error' }] })
+    if (target === 'lost') return new Response('incomplete response')
+    if (target === 'malformed') return Response.json({ data: [{ details: { error: 'MessageRateExceeded' } }] })
+    throw new Error('Expo push rejected delivery (MessageRateExceeded)')
+  } })
+  f.transport.send = delivery => expo.send(delivery)
+  f.service.register(input({ provider: 'expo', token: expoToken }), {})
+  await f.service.tick()
+  f.advance(5000)
+  const ids = ['http', 'ticket', 'no-code', 'lost', 'malformed', 'plain']
+  f.state([{ id: 's', activityState: 'waiting', requestId: 'approval', scheduledRuns: ids.map(id => notice(id, f.now())) }])
+  await f.service.tick()
+  expect(attempts).toEqual(['approval', ...ids])
+  f.advance(5000)
+  await f.service.tick()
+  expect(attempts.slice(7)).toEqual(['approval', 'http', 'ticket', 'no-code'])
+})
+
+test.each([
+  { reason: 'gateway timeout', response: () => new Response(null, { status: 504 }), count: 1, registered: true },
+  { reason: 'lost response', response: () => { throw new Error('timed out') }, count: 1, registered: true },
+  { reason: 'incomplete token receipt', response: () => Response.json({ data: [{ details: { error: 'DeviceNotRegistered' } }] }), count: 1, registered: true },
+  { reason: 'confirmed dead token', response: () => Response.json({ data: [{ status: 'error', details: { error: 'DeviceNotRegistered' } }] }), count: 1, registered: false },
+  { reason: 'confirmed rejection', response: () => Response.json({ data: [{ status: 'error', details: { error: 'MessageRateExceeded' } }] }), count: 2, registered: true },
+])('scheduled Expo attempts and registration after $reason', async ({ response, count, registered }) => {
+  const f = fixture()
+  let attempts = 0
+  const expo = new ExpoPushTransport({ fetch: async () => {
+    attempts++
+    return attempts === 1 ? response() : Response.json({ data: [{ status: 'ok' }] })
+  } })
+  f.transport.send = delivery => expo.send(delivery)
+  const phone = input({ provider: 'expo', token: expoToken })
+  f.service.register(phone, {})
+  await f.service.tick()
+  f.advance(5000)
+  f.state([{ id: 's', activityState: 'idle', scheduledRuns: [notice('once', f.now())] }])
+  await f.service.tick()
+  f.advance(5000)
+  await f.service.tick()
+  f.advance(10_000)
+  await f.service.tick()
+  expect({ attempts, registered: f.service.unregisterDevice(phone.token, phone.hostId, {}) === 1 }).toEqual({ attempts: count, registered })
+})
+
+test('scheduled runs stay seen across quiet hours and preference changes, including late history', async () => {
+  const f = fixture()
+  const start = f.now() // 12:00 in Shanghai
+  const quietHours = { enabled: true, start: '12:01', end: '12:02' }
+  const configure = (completed: boolean, errors: boolean) => f.service.register(input({
+    quietHours, preferences: { decisions: true, completed, errors },
+  }), {})
+  configure(false, true)
+  await f.service.tick()
+  f.advance(5000)
+  const muted = notice('disabled', f.now())
+  const allowed = notice('error', f.now(), 'failed')
+  f.state([{ ...completed(f.now()), scheduledResult: true, scheduledRuns: [muted, allowed] }])
+  await f.service.tick()
+  expect(f.sent.map(item => item.payload.runId)).toEqual(['error'])
+  f.advance(55_000)
+  const quiet = notice('quiet', f.now(), 'timeout')
+  f.state([{ id: 's', activityState: 'failed', scheduledResult: true, scheduledRuns: [quiet] }])
+  await f.service.tick()
+  configure(true, false)
+  f.advance(60_001)
+  const runs = [muted, allowed, notice('disabled-late', start + 30_000), quiet, notice('quiet-late', start + 119_999),
+    notice('fresh', f.now()), notice('disabled-error', f.now(), 'timeout')]
+  f.state([{ id: 's', activityState: 'idle', scheduledRuns: runs }])
+  await f.service.tick()
+  configure(true, true)
+  await f.service.tick()
+  expect(f.sent.map(item => item.payload.runId)).toEqual(['error', 'fresh'])
+})
+
+test.each(['listener', 'provider', 'listener and snapshot'])('scheduled history and retries expire across a %s outage while approvals still catch up', async outage => {
+  let online = true
+  const f = fixture(true, () => {
+    if (!online && outage === 'listener and snapshot') throw new Error('activity snapshot unavailable')
+  })
+  f.service.start(() => outage === 'provider' || online, () => true)
+  f.transport.configured = () => outage !== 'provider' || online
+  f.service.register(input(), { remoteDeviceId: 'phone' })
+  await f.service.tick()
+  f.advance(5000)
+  const pending = notice('retry', f.now())
+  f.state([{ id: 's', activityState: 'running', scheduledRuns: [pending] }])
+  const send = f.transport.send
+  f.transport.send = async () => { throw new PushDeliveryRejectedError('APNs rejected delivery (503)') }
+  await f.service.tick()
+  expect(f.service.status().error).toContain('投递失败')
+  f.transport.send = send
+  online = false
+  f.advance(5000)
+  const waiting: MobileActivity = { id: 's', activityState: 'waiting', requestId: 'q', scheduledRuns: [pending, notice('offline', f.now())] }
+  f.state([waiting])
+  await f.service.tick()
+  expect(f.sent).toEqual([])
+  online = true
+  f.advance(5000)
+  const runs = [...waiting.scheduledRuns!, notice('before-recovery', f.now() - 1)]
+  f.state([{ ...waiting, scheduledRuns: runs }])
+  await f.service.tick()
+  f.advance(5000)
+  f.state([{ ...waiting, scheduledRuns: [...runs, notice('after-recovery', f.now())] }])
+  await f.service.tick()
+  expect(f.sent.map(item => item.payload.runId ?? item.payload.requestId)).toEqual(['q', 'after-recovery'])
+})
+
+test('scheduled attribution cancels an ordinary terminal retry but keeps team, stall, later foreground and Live Activity events', async () => {
+  const f = fixture()
+  f.service.register(input(), {})
+  const failed: MobileActivity = { id: 's', activityState: 'failed' }
+  const running: MobileActivity = { id: 's', activityState: 'running' }
+  const send = f.transport.send
+  for (const terminal of [failed, completed(f.now())]) {
+    f.state([running])
+    await f.service.tick()
+    f.transport.send = async () => { throw new Error('refused') }
+    f.state([terminal])
+    await f.service.tick()
+    f.transport.send = send
+    f.advance(5000)
+    f.state([{ ...terminal, scheduledResult: true, scheduledRuns: [notice('none', f.now(), 'completed', false)] }])
+    await f.service.tick()
+  }
+  expect(f.sent).toEqual([])
+  f.service.register(live(), {})
+  f.state([{ id: 's', activityState: 'waiting', decision: 'team_plan', scheduledResult: true, scheduledRuns: [notice('team', f.now())] }])
+  await f.service.tick()
+  f.state([{ ...running, stalled: true, scheduledResult: true, scheduledRuns: [notice('stall', f.now())] }])
+  await f.service.tick()
+  f.state([{ ...completed(f.now()), scheduledResult: true, scheduledRuns: [notice('done', f.now())] }])
+  await f.service.tick()
+  f.advance(5000)
+  f.state([{ ...completed(f.now()), scheduledRuns: [notice('other', f.now())] }])
+  await f.service.tick()
+  const ordinary = f.sent.filter(item => item.kind === 'notification')
+  expect(ordinary.map(item => item.payload.runId ?? item.payload.eventType)).toEqual([
+    'decision', 'team', 'error', 'stall', 'done', 'completed', 'other',
+  ])
+  const updates = f.sent.filter(item => item.kind === 'liveActivity')
+  expect(updates.map(item => props(item).status)).toEqual(['waiting', 'running', 'completed'])
+  expect(updates.map(item => item.payload.runId)).toEqual([undefined, undefined, undefined])
+  expect(updates[2]!.payload.aps).toMatchObject({ event: 'end' })
+})
+
+test.each(['quiet', 'replaced', 'revoked', 'expired', 'stopped'])('scheduled delivery rechecks the phone immediately before sending when %s', async reason => {
+  let onRead: (() => void) | undefined
+  let stopped: Promise<void> | undefined
+  const f = fixture(true, () => onRead?.())
+  const owner = { remoteDeviceId: 'phone', remoteDeviceExpiresAt: f.now() + 180_000 }
+  f.service.register(input({ quietHours: { enabled: true, start: '12:01', end: '12:02' } }), owner)
+  await f.service.tick()
+  f.advance(5000)
+  f.state([{ id: 's', activityState: 'idle', scheduledRuns: [notice('pending', f.now())] }])
+  const pending = f.service.tick()
+  // tick reads its snapshot synchronously. Race only the pre-send read.
+  onRead = () => {
+    if (reason === 'quiet') f.advance(55_000)
+    if (reason === 'replaced') f.service.register(input({ hostId: 'replacement' }), owner)
+    if (reason === 'revoked') f.revoke()
+    if (reason === 'expired') f.advance(175_000)
+    if (reason === 'stopped') stopped = f.service.stop()
+  }
+  await pending
+  await stopped
+  onRead = undefined
+  f.advance(60_000)
+  await f.service.tick()
+  expect(f.sent).toEqual([])
+})
+
+test('scheduled preflight requires the same bound session, terminal result and affirmative decision', async () => {
+  const f = fixture()
+  f.service.register(input(), {})
+  await f.service.tick()
+  f.advance(5000)
+  const at = f.now()
+  const runs = ['gone', 'different-session', 'changed', 'retimed', 'muted', 'mixed', 'ok'].map(id => notice(id, at))
+  const row: MobileActivity = { id: 's', activityState: 'running', scheduledRuns: runs }
+  f.state([row, { ...row, id: '', scheduledRuns: [notice('unbound', at)] }])
+  const pending = f.service.tick()
+  f.state([
+    { ...row, scheduledRuns: [
+      notice('changed', at, 'failed'), notice('retimed', at + 1), notice('muted', at, 'completed', false),
+      notice('mixed', at), notice('mixed', at, 'completed', false), notice('ok', at),
+    ] },
+    { ...row, id: 'other', scheduledRuns: [notice('different-session', at)] },
+    { ...row, id: '', scheduledRuns: [notice('unbound', at)] },
+  ])
+  await pending
+  f.state([row])
+  await f.service.tick()
+  expect(f.sent.map(item => item.payload.runId)).toEqual(['ok'])
+})
+
+test('scheduled runs keep a legacy phone baseline on refresh and reset it on expiry, host replacement and restart', async () => {
+  const f = fixture()
+  const owner = { remoteDeviceId: 'phone' }
+  const expiring = { ...owner, remoteDeviceExpiresAt: f.now() + 10_000 }
+  const observe = async (runId: string) => {
+    f.state([{ id: 's', activityState: 'idle', scheduledRuns: [notice(runId, f.now())] }])
+    await f.service.tick()
+    f.advance(5000)
+  }
+  f.service.register(android(), expiring)
+  await observe('baseline')
+  f.service.register(android(), expiring)
+  await observe('refresh')
+  f.service.register(android(), owner)
+  await observe('expired')
+  f.service.register(android({ hostId: 'another' }), owner)
+  await observe('replacement')
+  await f.service.stop()
+  f.service.start(() => true)
+  await observe('restart')
+  await observe('fresh')
+  expect(f.sent.map(item => item.payload.data)).toEqual([
+    { hostId: 'local-phone-host-a', sessionId: 's', runId: 'refresh', eventType: 'completed' },
+    { hostId: 'another', sessionId: 's', runId: 'fresh', eventType: 'completed' },
+  ])
+  expect(f.sent.map(channelOf)).toEqual(['cc-haha', 'cc-haha'])
+})
+
+test('a scheduled run interrupted by an identical phone renewal is verified again on the current registration', async () => {
+  let refresh = false
+  const f = fixture(true, () => {
+    if (refresh) f.service.register(input(), {})
+  })
+  f.service.register(input(), {})
+  await f.service.tick()
+  f.advance(5000)
+  f.state([{ id: 's', activityState: 'idle', scheduledRuns: [notice('fresh', f.now())] }])
+  const pending = f.service.tick()
+  refresh = true
+  await pending
+  expect(f.sent).toEqual([])
+  refresh = false
+  await f.service.tick()
+  await f.service.tick()
+  expect(f.sent.map(item => item.payload.runId)).toEqual(['fresh'])
+})
 
 test.each([
   { hostId: 'host-a', sessionId: 'session-a', requestId: 'request-a' },

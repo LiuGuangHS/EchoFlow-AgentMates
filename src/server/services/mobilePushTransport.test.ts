@@ -1,11 +1,116 @@
 import { expect, test } from 'bun:test'
 import { generateKeyPairSync, verify } from 'node:crypto'
-import { once } from 'node:events'
-import { createServer, connect, type IncomingHttpHeaders } from 'node:http2'
+import { EventEmitter, once } from 'node:events'
+import { createServer, connect, type ClientHttp2Session, type IncomingHttpHeaders } from 'node:http2'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
-import { DesktopPullTransport, DirectMobilePushTransport, EXPO_PUSH_URL, ExpoPushTransport, MobilePushRouter } from './mobilePushTransport.js'
+import { DesktopPullTransport, DirectMobilePushTransport, EXPO_PUSH_URL, ExpoPushTransport, MobilePushRouter, PushDeliveryRejectedError } from './mobilePushTransport.js'
+
+test('APNs marks an explicit rejection but leaves a missing response or broken stream unconfirmed', async () => {
+  const directory = mkdtempSync(path.join(os.tmpdir(), 'apns-receipt-'))
+  try {
+    const keyPath = path.join(directory, 'fixture.p8')
+    const { privateKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' })
+    writeFileSync(keyPath, privateKey.export({ format: 'pem', type: 'pkcs8' }))
+    let response: number | 'missing' | 'broken' = 503
+    const transport = new DirectMobilePushTransport({
+      ECHOFLOW_APNS_KEY_PATH: keyPath, ECHOFLOW_APNS_KEY_ID: 'FIXTUREKEY',
+      ECHOFLOW_APNS_TEAM_ID: 'FIXTURETEAM', ECHOFLOW_APNS_TOPIC: 'app.fixture.mobile',
+    }, { connect: () => {
+      const request = new EventEmitter()
+      const end = () => {
+        if (response === 'broken') return request.emit('error', new Error('stream closed'))
+        if (response !== 'missing') request.emit('response', { ':status': response })
+        request.emit('end')
+      }
+      return Object.assign(new EventEmitter(), {
+        request: () => Object.assign(request, { end }), close() {},
+      }) as unknown as ClientHttp2Session
+    } })
+    const send = () => transport.send({ platform: 'ios', kind: 'notification', token: 'a'.repeat(64), payload: {} })
+      .catch((error: unknown) => error)
+    const rejected = await send()
+    expect(rejected).toBeInstanceOf(PushDeliveryRejectedError)
+    expect(rejected).toMatchObject({ message: 'APNs rejected delivery (503)' })
+    response = 504
+    const timeout = await send()
+    expect(timeout).not.toBeInstanceOf(PushDeliveryRejectedError)
+    expect(timeout).toMatchObject({ message: 'APNs rejected delivery (504)' })
+    response = 'missing'
+    const missing = await send()
+    expect(missing).not.toBeInstanceOf(PushDeliveryRejectedError)
+    expect(missing).toMatchObject({ message: 'APNs rejected delivery (0)' })
+    response = 'broken'
+    const broken = await send()
+    expect(broken).not.toBeInstanceOf(PushDeliveryRejectedError)
+    expect(broken).toMatchObject({ message: 'APNs delivery failed' })
+  } finally { rmSync(directory, { recursive: true, force: true }) }
+})
+
+test('FCM distinguishes rejected authorization and delivery from losing an identical-looking response', async () => {
+  const directory = mkdtempSync(path.join(os.tmpdir(), 'fcm-receipt-'))
+  try {
+    const keyPath = path.join(directory, 'fixture.json')
+    const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
+    writeFileSync(keyPath, JSON.stringify({
+      type: 'service_account', client_email: 'fixture@example.test', project_id: 'fixture-project',
+      private_key: privateKey.export({ format: 'pem', type: 'pkcs8' }),
+    }))
+    let access = () => Response.json({ access_token: 'fixture-access-token' })
+    let reply = () => new Response('unavailable', { status: 503 })
+    let posts = 0
+    const transport = new DirectMobilePushTransport({ GOOGLE_APPLICATION_CREDENTIALS: keyPath }, {
+      fetch: async url => {
+        if (url.includes('oauth2')) return access()
+        posts++
+        return reply()
+      },
+    })
+    const send = () => transport.send({ platform: 'android', kind: 'notification', token: 'fixture', payload: {} })
+      .catch((error: unknown) => error)
+    const rejected = await send()
+    expect(rejected).toBeInstanceOf(PushDeliveryRejectedError)
+    expect(rejected).toMatchObject({ message: 'FCM rejected delivery (503)' })
+    const lost = new Error('FCM rejected delivery (503)')
+    reply = () => { throw lost }
+    expect(await send()).toBe(lost)
+    access = () => new Response(null, { status: 403 })
+    const denied = await send()
+    expect(denied).toBeInstanceOf(PushDeliveryRejectedError)
+    expect(denied).toMatchObject({ message: 'FCM authorization failed (403)' })
+    access = () => Response.json({})
+    const missing = await send()
+    expect(missing).toBeInstanceOf(PushDeliveryRejectedError)
+    expect(missing).toMatchObject({ message: 'FCM authorization returned no access token' })
+    expect(posts).toBe(2)
+    access = () => Response.json({ access_token: 'fixture-access-token' })
+    reply = () => new Response(null, { status: 504 })
+    const timeout = await send()
+    expect(timeout).not.toBeInstanceOf(PushDeliveryRejectedError)
+    expect(timeout).toMatchObject({ message: 'FCM rejected delivery (504)' })
+    expect(posts).toBe(3)
+  } finally { rmSync(directory, { recursive: true, force: true }) }
+})
+
+test('Expo keeps the failure text but only one negative ticket can confirm a single send was rejected', async () => {
+  let reply = () => Response.json({ data: [{ status: 'error' }] })
+  const transport = new ExpoPushTransport({ fetch: async () => reply() })
+  const send = () => transport.send({ platform: 'ios', provider: 'expo', kind: 'notification', token: 'ExponentPushToken[fixture]', payload: {} })
+    .catch((error: unknown) => error)
+  const rejected = await send()
+  expect(rejected).toBeInstanceOf(PushDeliveryRejectedError)
+  expect(rejected).toMatchObject({ message: 'Expo push rejected delivery (invalid response)' })
+  for (const response of [
+    () => new Response('lost receipt'),
+    () => Response.json({ data: [{ status: 'error' }, { status: 'ok' }] }),
+  ]) {
+    reply = response
+    const uncertain = await send()
+    expect(uncertain).not.toBeInstanceOf(PushDeliveryRejectedError)
+    expect(uncertain).toMatchObject({ message: 'Expo push rejected delivery (invalid response)' })
+  }
+})
 
 test('APNs HTTP/2 transport signs ES256 and uses the dedicated Live Activity topic', async () => {
   const directory = mkdtempSync(path.join(os.tmpdir(), 'apns-wire-'))

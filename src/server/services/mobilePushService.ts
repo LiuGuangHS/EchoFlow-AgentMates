@@ -3,8 +3,9 @@ import { mkdirSync, readFileSync, writeFileSync, renameSync } from 'node:fs'
 import path from 'node:path'
 import { getEchoFlowInternalDir } from '../../utils/echoFlowConfigRoot.js'
 import { CURRENT_NOTIFICATION_CHANNELS, LEGACY_NOTIFICATION_CHANNELS, LEGACY_PERSISTED_TAGS } from '../../shared/brandCompatibility.js'
+import type { ScheduledRunNotice } from '../../shared/taskSchedule.js'
 import { PRODUCT_NAME } from '../../utils/productIdentity.generated.js'
-import type { PushTransport, MobilePushPlatform, MobilePushProvider, PushDelivery, PulledNotification } from './mobilePushTransport.js'
+import { PushDeliveryRejectedError, type PushTransport, type MobilePushPlatform, type MobilePushProvider, type PushDelivery, type PulledNotification } from './mobilePushTransport.js'
 import type { MobileSessionActivity } from './mobileSessionActivity.js'
 
 export type MobileActivity = MobileSessionActivity
@@ -14,6 +15,17 @@ export type PushOwner = { remoteDeviceId?: string; remoteDeviceExpiresAt?: numbe
 type Registration = Omit<PushInput, 'token' | 'deviceToken'> & { id: string; kind: 'notification' | 'liveActivity'; tokenHash: string; parentDeviceTokenHash: string; encryptedToken: string; owner: string; expiresAt: number }
 /** `pull`: phones that pull from this computer; `relay`: Expo and this computer's own APNs / FCM. */
 type Lane = 'pull' | 'relay'
+type Retry = { attempts: number; nextAt: number }
+type ScheduledRetry = Retry & { status: ScheduledRunNotice['status'] }
+type ScheduledResults = Map<string, ScheduledRunNotice & { sessionId: string }>
+type PushHistory = {
+  sessions: Map<string, MobileActivity>
+  scheduled?: {
+    since: { completed: number; errors: number }
+    seen: Map<string, number>
+    retries: Map<string, ScheduledRetry>
+  }
+}
 type Stored = Record<string, unknown> & { version: 1; registrations: Registration[] }
 const hash = (value: string) => createHash('sha256').update(value).digest('hex')
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value)
@@ -92,16 +104,47 @@ export function inQuietHours(input: Pick<PushInput, 'quietHours' | 'timeZone'>, 
   const { start, end } = input.quietHours
   return start === end || (start < end ? current >= start && current < end : current >= start || current < end)
 }
+// A LAN pull token already identifies its owner. Two remote pairings can use
+// the same token, so their in-memory queues and ACKs need separate keys.
+function remoteQueue(row: Registration) {
+  return row.provider === 'desktop' && row.owner.startsWith('remote:') ? `remote:${row.id}` : undefined
+}
+function allowedOnPull(row: Registration, payload: Record<string, unknown>, quiet: boolean) {
+  const data = payload.data
+  if (!record(data) || data.hostId !== row.hostId) return false
+  if (data.eventType === 'test' || data.eventType === 'host_address') return true
+  if (quiet) return false
+  if (data.eventType === 'decision') return row.preferences.decisions
+  if (data.eventType === 'completed') return row.preferences.completed
+  return data.eventType === 'error' && row.preferences.errors
+}
 function hasSuccessfulCompletion(activity: MobileActivity) {
   return (activity.activityState === 'idle' || activity.activityState === 'review') &&
     activity.terminalOutcome === 'completed' && typeof activity.completedAt === 'number' &&
     Number.isFinite(activity.completedAt) && activity.completedAt > 0
+}
+function scheduledResults(activities: MobileActivity[]): ScheduledResults {
+  const results: ScheduledResults = new Map()
+  for (const { id: sessionId, scheduledRuns } of activities) {
+    if (!safeString(sessionId, 200) || !Array.isArray(scheduledRuns)) continue
+    for (const run of scheduledRuns) {
+      if (typeof run?.runId !== 'string' || !/^[A-Za-z0-9_-]{1,200}$/.test(run.runId)) continue
+      const { runId, completedAt, status, notify } = run
+      if (!Number.isSafeInteger(completedAt) || completedAt <= 0 || typeof notify !== 'boolean'
+        || !['completed', 'failed', 'timeout'].includes(status)) continue
+      // A run ID cannot contain a colon. A silent copy always wins a duplicate.
+      const key = `${sessionId}:${runId}`
+      if (!results.has(key) || !notify) results.set(key, { sessionId, runId, completedAt, status, notify })
+    }
+  }
+  return results
 }
 export function pushEvent(previous: MobileActivity | undefined, current: MobileActivity): 'decision' | 'completed' | 'error' | undefined {
   if (current.activityState === 'waiting' && (!previous || previous.activityState !== 'waiting' ||
       previous.requestId !== current.requestId ||
       (current.requestInstanceId && previous.requestInstanceId !== current.requestInstanceId))) return 'decision'
   if (current.activityState === 'running' && current.stalled && !previous?.stalled) return 'error'
+  if (current.scheduledResult === true) return undefined
   if (current.activityState === 'failed' && previous && previous.activityState !== 'failed') return 'error'
   if (previous && hasSuccessfulCompletion(current) &&
     (!hasSuccessfulCompletion(previous) || previous.completedAt !== current.completedAt)) return 'completed'
@@ -113,9 +156,9 @@ export class MobilePushService {
   private readonly addressSends = new Set<Promise<void>>()
   private stored?: Stored
   private key?: Buffer
-  private previous = new Map<string, Map<string, MobileActivity>>()
+  private previous = new Map<string, PushHistory>()
   private liveDeliveredAt = new Map<string, number>()
-  private retries = new Map<string, { signature: string; event: 'decision' | 'completed' | 'error' | 'activity'; attempts: number; nextAt: number; activity: MobileActivity }>()
+  private retries = new Map<string, Retry & { signature: string; event: 'decision' | 'completed' | 'error' | 'activity' }>()
   private timer?: ReturnType<typeof setInterval>
   /** One in-flight pass per lane; see `tick`. */
   private lanes: Record<Lane, { ticking: boolean; done?: Promise<void>; finish?: () => void }> = { pull: { ticking: false }, relay: { ticking: false } }
@@ -129,9 +172,11 @@ export class MobilePushService {
   constructor(private deps: { transport: PushTransport; pull?: (token: string, ack: string | undefined, signal: AbortSignal) => Promise<PulledNotification[]>; activities(): MobileActivity[] | Promise<MobileActivity[]>; summary(id: string): Promise<{ title?: string } | null>; directory?: string; now?: () => number }) {
     this.file = path.join(deps.directory ?? getEchoFlowInternalDir(), 'mobile-push.json')
   }
-  private signature(activity: MobileActivity) {
+  private signature(activity: MobileActivity, kind: Registration['kind']) {
+    const scheduledResult = kind === 'notification' && activity.scheduledResult === true
+      && (activity.activityState === 'failed' || hasSuccessfulCompletion(activity))
     return JSON.stringify([activity.activityState, activity.requestId, activity.requestInstanceId,
-      Boolean(activity.stalled), activity.terminalOutcome, activity.completedAt])
+      Boolean(activity.stalled), activity.terminalOutcome, activity.completedAt, scheduledResult])
   }
   private now() { return this.deps.now?.() ?? Date.now() }
   /**
@@ -146,6 +191,7 @@ export class MobilePushService {
   private recordExpo(row: Pick<Registration, 'provider'>, error?: unknown) {
     if (row.provider !== 'expo') return
     if (error === undefined) { this.expoError = undefined; return }
+    // This legacy text is for display only. The transport marks confirmed rejections.
     const detail = error instanceof Error ? /^Expo push rejected delivery \((.+)\)$/.exec(error.message)?.[1] : undefined
     this.expoError = detail ? `Expo 推送服务拒绝了发送（${detail}）` : '电脑连不上 Expo 推送服务（exp.host）'
   }
@@ -172,6 +218,14 @@ export class MobilePushService {
   private decrypt(value: string) { const bytes = Buffer.from(value, 'base64'); const cipher = createDecipheriv('aes-256-gcm', this.encryptionKey(), bytes.subarray(0, 12)); cipher.setAuthTag(bytes.subarray(12, 28)); return Buffer.concat([cipher.update(bytes.subarray(28)), cipher.final()]).toString('utf8') }
   private persist() { mkdirSync(path.dirname(this.file), { recursive: true, mode: 0o700 }); const temporary = `${this.file}.${randomBytes(6).toString('hex')}.tmp`; writeFileSync(temporary, JSON.stringify(this.stored), { mode: 0o600 }); renameSync(temporary, this.file) }
   private owner(input: PushInput, context: PushOwner) { return context.remoteDeviceId ? `remote:${context.remoteDeviceId}` : `lan:${hash(input.deviceToken ?? input.token)}` }
+  private deliveryToken(row: Registration) {
+    const token = this.decrypt(row.encryptedToken)
+    return remoteQueue(row) ?? token
+  }
+  private retainDesktop(row: Registration, keep: (payload: Record<string, unknown>) => boolean) {
+    const queue = remoteQueue(row)
+    this.deps.transport.retainDesktop?.(queue ? hash(queue) : row.tokenHash, keep)
+  }
   register(input: PushInput, context: PushOwner) {
     if (!this.configured(input)) return { registered: false, status: 'notConfigured' as const }
     this.load()
@@ -184,6 +238,26 @@ export class MobilePushService {
     const remaining = this.stored!.registrations.filter(row => row.id !== id && !(row.owner === owner && row.kind === kind && (kind === 'notification' ? row.platform === input.platform : row.activityId === input.activityId)))
     if (remaining.length >= 64) throw new Error('Mobile push device limit reached')
     this.stored!.registrations = [...remaining, registration]; this.persist()
+    if (registration.provider === 'desktop') {
+      const now = this.now()
+      const renewed = existing.provider === 'desktop' && existing.hostId === registration.hostId && (existing.expiresAt ?? 0) > now
+      const quiet = inQuietHours(registration, now)
+      this.retainDesktop(registration, payload => renewed && allowedOnPull(registration, payload, quiet))
+    }
+    // A token refresh keeps the baseline. Re-enabling one preference must not
+    // backfill results that were still being persisted while it was off.
+    const history = this.previous.get(id)
+    if (history?.scheduled) {
+      const now = this.now()
+      if (!existing.expiresAt || existing.expiresAt <= now || existing.hostId !== registration.hostId
+        || existing.platform !== registration.platform || existing.provider !== registration.provider) {
+        history.scheduled = undefined
+      } else {
+        for (const key of ['completed', 'errors'] as const) {
+          if (!existing.preferences?.[key] && registration.preferences[key]) history.scheduled.since[key] = now
+        }
+      }
+    }
     return { registered: true, status: 'registered' as const, id, expiresAt }
   }
   unregister(id: string, token: string, context: PushOwner) {
@@ -254,7 +328,7 @@ export class MobilePushService {
       data: { hostId: row.hostId, eventType: 'host_address', addressProof },
     })
     const result = await this.deps.transport.send({
-      platform: row.platform, kind: 'notification', provider: row.provider, token: this.decrypt(row.encryptedToken), payload,
+      platform: row.platform, kind: 'notification', provider: row.provider, token: this.deliveryToken(row), payload,
     })
     if (result === 'invalidToken' && this.stored!.registrations.includes(row)) {
       this.stored!.registrations = this.stored!.registrations.filter(item => item !== row)
@@ -284,7 +358,7 @@ export class MobilePushService {
       // the same one the phone's local test uses.
       const payload = alertPayload(row, { title: `测试通知 · ${PRODUCT_NAME}`, body: '电脑推送正常：这条是电脑发给你手机的。', category: 'agentmatesResult', channel: androidChannel(row.delivery, 'decision'), timeSensitive: false, data: { hostId: row.hostId, eventType: 'test' } })
       try {
-        const result = await this.deps.transport.send({ platform: row.platform, kind: 'notification', ...(row.provider ? { provider: row.provider } : {}), token: this.decrypt(row.encryptedToken), payload } satisfies PushDelivery)
+        const result = await this.deps.transport.send({ platform: row.platform, kind: 'notification', ...(row.provider ? { provider: row.provider } : {}), token: this.deliveryToken(row), payload } satisfies PushDelivery)
         this.recordExpo(row)
         if (result === 'invalidToken') { this.stored!.registrations = this.stored!.registrations.filter(item => item !== row); this.previous.delete(row.id); this.persist(); failed = true }
       } catch (error) { this.recordExpo(row, error); failed = true }
@@ -297,8 +371,20 @@ export class MobilePushService {
     this.load()
     const tokenHash = hash(token)
     const owner = context.remoteDeviceId ? `remote:${context.remoteDeviceId}` : `lan:${tokenHash}`
-    const registered = this.stored!.registrations.some(row => row.kind === 'notification' && row.provider === 'desktop' && row.owner === owner && row.tokenHash === tokenHash && this.active(row))
-    return registered ? this.deps.pull(token, ack, signal) : undefined
+    const current = () => this.stored!.registrations.find(row => row.kind === 'notification' && row.provider === 'desktop'
+      && row.owner === owner && row.tokenHash === tokenHash && this.active(row) && this.retained(row))
+    const registration = current()
+    if (!registration) return undefined
+    const pending = await this.deps.pull(remoteQueue(registration) ?? token, ack, signal)
+    // A renewal may have pruned a batch already copied by the long poll.
+    // Keep the phone polling a valid replacement without delivering that batch.
+    const latest = current()
+    if (registration !== latest) return latest ? [] : undefined
+    const quiet = inQuietHours(registration, this.now())
+    const keep = (payload: Record<string, unknown>) => allowedOnPull(registration, payload, quiet)
+    const allowed = pending.filter(keep)
+    if (allowed.length !== pending.length) this.retainDesktop(registration, keep)
+    return allowed
   }
   /**
    * `remoteActive`: the remote listener accepts this device now, so it may be
@@ -325,6 +411,90 @@ export class MobilePushService {
   }
   private active(row: Registration) { return row.expiresAt > this.now() && (!row.owner.startsWith('remote:') || this.remoteActive(row.owner.slice(7))) }
   private retained(row: Registration) { return row.expiresAt > this.now() && (!row.owner.startsWith('remote:') || this.remotePaired(row.owner.slice(7))) }
+  private available(row: Registration) {
+    if (this.configured(row) && this.active(row) && this.retained(row)) return true
+    // Let pending approvals catch up, but start a fresh run baseline on recovery.
+    const history = this.previous.get(row.id)
+    if (history) history.scheduled = undefined
+    return false
+  }
+  private async deliver(
+    registration: Registration, payload: Record<string, unknown>, generation: number,
+    retry: Retry | undefined, options: { scheduled?: boolean; endLive?: boolean },
+  ): Promise<Retry | undefined> {
+    let result: 'sent' | 'invalidToken'
+    try {
+      result = await this.deps.transport.send({
+        platform: registration.platform, kind: registration.kind,
+        ...(registration.provider ? { provider: registration.provider } : {}),
+        token: this.deliveryToken(registration), payload,
+      } satisfies PushDelivery)
+    } catch (error) {
+      if (generation !== this.generation) return
+      this.lastError = '系统推送投递失败，请检查电脑的 APNs / FCM 配置与网络。'
+      this.recordExpo(registration, error)
+      if (options.scheduled && !(error instanceof PushDeliveryRejectedError)) return
+      const attempts = retry?.attempts ?? 0
+      return { attempts: attempts + 1, nextAt: this.now() + 5000 * 2 ** attempts }
+    }
+    if (generation !== this.generation) return
+    this.lastError = undefined
+    this.recordExpo(registration)
+    if (registration.kind === 'liveActivity') this.liveDeliveredAt.set(registration.id, this.now())
+    if ((result === 'invalidToken' || options.endLive) && this.stored!.registrations.includes(registration)) {
+      this.stored!.registrations = this.stored!.registrations.filter(row => row !== registration)
+      this.previous.delete(registration.id)
+      this.persist()
+    }
+  }
+
+  private async sendScheduled(registration: Registration, history: PushHistory, results: ScheduledResults, observedAt: number, generation: number) {
+    // One baseline per phone, including an empty first snapshot. A new session
+    // can already have several results when it first appears.
+    const initial = !history.scheduled
+    const scheduled = history.scheduled ??= {
+      since: { completed: observedAt, errors: observedAt },
+      seen: new Map<string, number>(), retries: new Map<string, ScheduledRetry>(),
+    }
+    const { seen, retries } = scheduled
+    // A session can disappear and return within the activity projection's 48h window.
+    const cutoff = observedAt - 48 * 60 * 60 * 1000
+    for (const [key, at] of seen) if (at < cutoff) seen.delete(key)
+    for (const key of retries.keys()) if (!results.has(key) || !seen.has(key)) retries.delete(key)
+    for (const [key, { sessionId, runId, completedAt, status, notify }] of results) {
+      const retry = retries.get(key)
+      if (seen.has(key) && !retry) continue
+      if (completedAt < cutoff) {
+        retries.delete(key)
+        continue
+      }
+      const changed = retry && (retry.status !== status || seen.get(key) !== completedAt)
+      const event = status === 'completed' ? 'completed' : 'error'
+      const preference = event === 'completed' ? 'completed' : 'errors'
+      if (initial || changed || !notify || !registration.preferences[preference] || completedAt < scheduled.since[preference]
+        || inQuietHours(registration, completedAt) || inQuietHours(registration, this.now())) {
+        seen.set(key, completedAt)
+        retries.delete(key)
+        continue
+      }
+      if (retry && retry.nextAt > this.now()) continue
+      const latest = (await this.deps.activities()).find(row => row.id === sessionId)
+      if (generation !== this.generation || !this.stored!.registrations.includes(registration) || !this.available(registration)) return
+      seen.set(key, completedAt)
+      retries.delete(key)
+      if (!registration.preferences[preference] || inQuietHours(registration, this.now())) continue
+      const confirmed = latest && scheduledResults([latest]).get(key)
+      if (!confirmed?.notify || confirmed.status !== status || confirmed.completedAt !== completedAt) continue
+      const payload = alertPayload(registration, {
+        title: PRODUCT_NAME, body: event === 'completed' ? '任务已完成' : '任务遇到错误，请打开查看',
+        category: 'agentmatesResult', channel: androidChannel(registration.delivery, event), timeSensitive: false,
+        data: { hostId: registration.hostId, sessionId, eventType: event, runId },
+      })
+      const next = await this.deliver(registration, payload, generation, retry, { scheduled: true })
+      if (generation !== this.generation || !this.stored!.registrations.includes(registration)) return
+      if (next && next.attempts < 3) retries.set(key, { ...next, status })
+    }
+  }
   /**
    * Pulled alerts only enqueue; relays (Expo, APNs, FCM) wait on the network, up
    * to 15 s per attempt when it is unreachable. Each lane skips a tick while its
@@ -341,10 +511,11 @@ export class MobilePushService {
     }
     // One activity read per tick, shared by the lanes that start now; issued
     // synchronously so a caller may settle it right after calling tick().
+    const observedAt = this.now()
     const snapshot = (async () => this.deps.activities())()
-    await Promise.all(lanes.map(lane => this.tickLane(lane, snapshot)))
+    await Promise.all(lanes.map(lane => this.tickLane(lane, snapshot, observedAt)))
   }
-  private async tickLane(lane: Lane, snapshot: Promise<MobileActivity[]>) {
+  private async tickLane(lane: Lane, snapshot: Promise<MobileActivity[]>, observedAt: number) {
     const state = this.lanes[lane]
     const generation = this.generation
     try {
@@ -352,17 +523,26 @@ export class MobilePushService {
       const before = this.stored!.registrations.length
       this.stored!.registrations = this.stored!.registrations.filter(row => this.retained(row))
       if (before !== this.stored!.registrations.length) this.persist()
+      // A listener outage invalidates run history even if the snapshot also fails.
+      const registrations = this.stored!.registrations.filter(row =>
+        (row.provider === 'desktop') === (lane === 'pull') && this.available(row))
+      for (const row of registrations) {
+        if (row.provider === 'desktop' && inQuietHours(row, observedAt)) {
+          this.retainDesktop(row, payload => allowedOnPull(row, payload, true))
+        }
+      }
       const current = await snapshot
       if (generation !== this.generation) return
       const registeredIds = new Set(this.stored!.registrations.map(row => row.id))
       for (const id of this.previous.keys()) if (!registeredIds.has(id)) this.previous.delete(id)
       for (const id of this.liveDeliveredAt.keys()) if (!registeredIds.has(id)) this.liveDeliveredAt.delete(id)
       for (const key of this.retries.keys()) if (!registeredIds.has(key.split(':')[0]!)) this.retries.delete(key)
-      for (const registration of this.stored!.registrations.filter(row => (row.provider === 'desktop') === (lane === 'pull'))) {
-        // A remote phone whose listener is down keeps its registration and catches up when it returns.
-        if (!this.configured(registration) || !this.active(registration)) continue
-        const prior = this.previous.get(registration.id) ?? new Map<string, MobileActivity>()
-        this.previous.set(registration.id, prior)
+      let results: ScheduledResults | undefined
+      for (const registration of registrations) {
+        if (!this.stored!.registrations.includes(registration) || !this.available(registration)) continue
+        const history: PushHistory = this.previous.get(registration.id) ?? { sessions: new Map() }
+        this.previous.set(registration.id, history)
+        const prior = history.sessions
         const observed = new Map(current.map(item => [item.id, item]))
         // Disappearance may close a Live Activity, but it is never evidence of
         // success and must not retain a previous completion retry.
@@ -375,19 +555,19 @@ export class MobilePushService {
           const previous = prior.get(activity.id)
           prior.set(activity.id, activity)
           const retryKey = `${registration.id}:${activity.id}`
-          const signature = this.signature(activity)
+          const signature = this.signature(activity, registration.kind)
           let retry = this.retries.get(retryKey)
           if (retry && retry.signature !== signature) { this.retries.delete(retryKey); retry = undefined }
           const event = pushEvent(previous, activity) ?? retry?.event
           if (retry && (retry.attempts >= 3 || retry.nextAt > this.now())) continue
-          const changed = !previous || this.signature(previous) !== signature
+          const changed = !previous || this.signature(previous, registration.kind) !== signature
           if (registration.kind === 'notification' && (!event || !registration.preferences[event === 'decision' ? 'decisions' : event === 'completed' ? 'completed' : 'errors'] || inQuietHours(registration, this.now()))) continue
           if (registration.kind === 'liveActivity' && !changed && !retry && this.now() - (this.liveDeliveredAt.get(registration.id) ?? 0) < 60000) continue
           const summary = await this.deps.summary(activity.id)
           if (generation !== this.generation) return
           const latest = (await this.deps.activities()).find(row => row.id === activity.id)
           if (generation !== this.generation) return
-          if (latest ? this.signature(latest) !== signature : activity.activityState !== 'idle' || hasSuccessfulCompletion(activity)) { this.retries.delete(retryKey); continue }
+          if (latest ? this.signature(latest, registration.kind) !== signature : activity.activityState !== 'idle' || hasSuccessfulCompletion(activity)) { this.retries.delete(retryKey); continue }
           if (!this.active(registration) || !this.stored!.registrations.includes(registration)) continue
           const title = summary?.title?.slice(0, 100) || `${PRODUCT_NAME} 会话`
           const data = {
@@ -400,6 +580,7 @@ export class MobilePushService {
           const hideCommand = registration.delivery?.showCommand === false && activity.toolName === 'Bash'
           const body = event === 'decision' ? hideCommand ? '打开 App 查看命令' : activity.preview || '需要你做决定' : event === 'error' ? activity.stalled ? '超过 5 分钟没有进展，请打开查看' : '任务遇到错误，请打开查看' : '任务已完成'
           let payload: Record<string, unknown>
+          let ended = false
           if (registration.kind === 'liveActivity') {
             const base = `codemobile:///chat/${encodeURIComponent(activity.id)}?host=${encodeURIComponent(registration.hostId)}`
             const request = activity.requestId ? `&requestId=${encodeURIComponent(activity.requestId)}` : ''
@@ -408,7 +589,7 @@ export class MobilePushService {
             const terminal = activity.activityState === 'idle' || activity.activityState === 'review' || activity.activityState === 'failed'
             // 'decisions' mode keeps remote pushes from reviving a running-only activity: end it instead.
             const decisionsOnly = registration.delivery?.liveActivity === 'decisions' && activity.activityState === 'running'
-            const ended = terminal || decisionsOnly
+            ended = terminal || decisionsOnly
             const completed = hasSuccessfulCompletion(activity)
             const unknownEnd = terminal && !completed && activity.activityState !== 'failed'
             const timestamp = Math.floor(this.now() / 1000)
@@ -417,19 +598,16 @@ export class MobilePushService {
               : activity.preview ?? (activity.activityState === 'running' ? '正在运行' : '本次运行已结束')
             payload = { aps: { timestamp, event: ended ? 'end' : 'update', 'stale-date': unknownEnd ? timestamp - 1 : timestamp + 90, ...(ended ? { 'dismissal-date': timestamp + (unknownEnd || decisionsOnly ? 0 : 60) } : {}), 'content-state': { name: 'AgentMatesTaskActivity', props: JSON.stringify({ hostId: registration.hostId, hostName: registration.hostName ?? '电脑', sessionId: activity.id, title, detail: detail, status: completed ? 'completed' : unknownEnd ? 'running' : activity.activityState, ...(unknownEnd ? { connectionState: 'stale' } : {}), activeCount: current.filter(row => row.activityState === 'running' || row.activityState === 'waiting').length, requestId: activity.requestId, openUrl: base + request, ...(tool ? { allowUrl: `${actionTarget}&notificationAction=allow`, denyUrl: `${actionTarget}&notificationAction=deny` } : {}) }) } } }
           } else payload = alertPayload(registration, { title, body, category: tool ? 'agentmatesTool' : event === 'decision' ? 'agentmatesDecision' : 'agentmatesResult', channel: androidChannel(registration.delivery, event === 'decision' || event === 'completed' || event === 'error' ? event : 'completed'), timeSensitive: event === 'decision' && registration.delivery?.timeSensitive === true, data })
-          try {
-            const result = await this.deps.transport.send({ platform: registration.platform, kind: registration.kind, ...(registration.provider ? { provider: registration.provider } : {}), token: this.decrypt(registration.encryptedToken), payload } satisfies PushDelivery)
-            if (generation !== this.generation) return
-            this.retries.delete(retryKey)
-            if (registration.kind === 'liveActivity') this.liveDeliveredAt.set(registration.id, this.now())
-            this.lastError = undefined
-            this.recordExpo(registration)
-            if (result === 'invalidToken' || registration.kind === 'liveActivity' && (['idle', 'review', 'failed'].includes(activity.activityState) || registration.delivery?.liveActivity === 'decisions' && activity.activityState === 'running')) { this.stored!.registrations = this.stored!.registrations.filter(row => row !== registration); this.previous.delete(registration.id); this.persist(); break }
-          } catch (error) {
-            this.retries.set(retryKey, { signature, event: event ?? 'activity', activity, attempts: (retry?.attempts ?? 0) + 1, nextAt: this.now() + 5000 * 2 ** (retry?.attempts ?? 0) })
-            this.lastError = '系统推送投递失败，请检查电脑的 APNs / FCM 配置与网络。'
-            if (generation === this.generation) this.recordExpo(registration, error)
-          }
+          const next = await this.deliver(registration, payload, generation, retry, { endLive: ended })
+          if (generation !== this.generation) return
+          if (next) this.retries.set(retryKey, { ...next, signature, event: event ?? 'activity' })
+          else this.retries.delete(retryKey)
+          if (!this.stored!.registrations.includes(registration)) break
+        }
+        if (registration.kind === 'notification' && this.stored!.registrations.includes(registration)) {
+          results ??= scheduledResults(current)
+          await this.sendScheduled(registration, history, results, observedAt, generation)
+          if (generation !== this.generation) return
         }
       }
     } catch { this.lastError = '系统推送存储不可用，请检查电脑上的推送配置。' }
