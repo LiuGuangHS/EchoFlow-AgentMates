@@ -42,6 +42,7 @@ type Props = {
   value: string
   onChange: (path: string) => void
   variant?: 'chip' | 'workbar'
+  describedBy?: string
   placeholder?: string
   isGitProject?: boolean
   disabled?: boolean
@@ -524,7 +525,7 @@ export function DirectoryPicker(props: Props) {
 }
 
 function DirectoryField({
-  value, onChange, variant = 'chip', isGitProject = false, placeholder, disabled, localProject,
+  value, onChange, variant = 'chip', isGitProject = false, placeholder, disabled, localProject, describedBy,
 }: Props) {
   const t = useTranslation()
   const [isOpen, setIsOpen] = useState(false)
@@ -626,6 +627,7 @@ function DirectoryField({
     <div className={containerClassName} onKeyDown={handlePanelKey}>
       <Button
         ref={triggerRef}
+        aria-describedby={describedBy}
         variant={!localProject && (isWorkbar || value) ? 'secondary' : 'ghost'}
         disabled={disabled}
         aria-haspopup={isMobileBrowser ? 'dialog' : undefined}

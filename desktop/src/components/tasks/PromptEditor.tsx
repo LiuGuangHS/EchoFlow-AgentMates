@@ -16,11 +16,13 @@ type Props = {
   placeholder?: string
 
   modelId: string
+  modelDescribedBy?: string
   onModelChange: (modelId: string) => void
   providerId?: string | null
   onProviderIdChange: (providerId: string | null) => void
 
   folderPath: string
+  folderDescribedBy?: string
   onFolderPathChange: (path: string) => void
   phoneProjects?: SelectOption[]
   permissionMode?: string
@@ -37,10 +39,12 @@ export function PromptEditor({
   label,
   placeholder,
   modelId,
+  modelDescribedBy,
   onModelChange,
   providerId,
   onProviderIdChange,
   folderPath,
+  folderDescribedBy,
   onFolderPathChange,
   phoneProjects,
   permissionMode,
@@ -106,6 +110,7 @@ export function PromptEditor({
             {touch && permission}
             <ModelSelector
               fluid={touch}
+              describedBy={modelDescribedBy}
               runtimeSelection={modelId ? { providerId: providerId ?? null, modelId } : undefined}
               onRuntimeSelectionChange={selection => {
                 onProviderIdChange(selection.providerId)
@@ -115,10 +120,17 @@ export function PromptEditor({
           </div>
 
           {phoneProjects ? (
-            <SelectField size={touch ? 'xl' : 'md'} label={t('mobile.workspace.localProject')} options={phoneProjects} value={folderPath} onChange={onFolderPathChange} />
+            <SelectField
+              size={touch ? 'xl' : 'md'}
+              label={t('mobile.workspace.localProject')}
+              aria-describedby={folderDescribedBy}
+              options={phoneProjects}
+              value={folderPath}
+              onChange={onFolderPathChange}
+            />
           ) : (
             <div className="flex min-w-0 max-w-full items-center justify-between [&>div]:min-w-0">
-              <DirectoryPicker value={folderPath} onChange={onFolderPathChange} />
+              <DirectoryPicker value={folderPath} onChange={onFolderPathChange} describedBy={folderDescribedBy} />
             </div>
           )}
           {!phoneProjects && bypass && (

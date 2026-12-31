@@ -529,10 +529,12 @@ function TaskForm({ editTask: latestTask, onClose, onReload }: Omit<Props, 'open
           onChange={setPrompt}
           placeholder={t('newTask.promptPlaceholder')}
           modelId={model}
+          modelDescribedBy={needsPhoneModel ? modelErrorId : undefined}
           onModelChange={setModel}
           providerId={providerId}
           onProviderIdChange={setProviderId}
           folderPath={folderPath}
+          folderDescribedBy={needsWorkspace ? workspaceErrorId : undefined}
           onFolderPathChange={setFolderPath}
           phoneProjects={phoneProjects}
           permissionMode={permissionMode}

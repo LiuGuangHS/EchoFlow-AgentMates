@@ -104,6 +104,7 @@ type Props = {
   /** Server-authoritative catalog for delegation, without changing global provider state. */
   runtimeChoices?: ModelProviderChoice[]
   ariaLabel?: string
+  describedBy?: string
   appearance?: 'toolbar' | 'field'
   runtimeSelection?: RuntimeSelection
   onRuntimeSelectionChange?: (selection: RuntimeSelection) => void
@@ -373,6 +374,7 @@ const ModelPicker = forwardRef<ModelSelectorHandle, Props>(function ModelPicker(
   models,
   runtimeChoices,
   ariaLabel,
+  describedBy,
   appearance = 'toolbar',
   runtimeSelection: controlledRuntimeSelection,
   onRuntimeSelectionChange,
@@ -1360,7 +1362,7 @@ const ModelPicker = forwardRef<ModelSelectorHandle, Props>(function ModelPicker(
           aria-label={ariaLabel ?? (buttonProviderLabel ? `${buttonModelLabel}, ${buttonProviderLabel}` : buttonModelLabel)}
           aria-haspopup="listbox"
           aria-controls={open ? listboxId : undefined}
-          aria-describedby={defaultError ? defaultErrorId : undefined}
+          aria-describedby={[describedBy, defaultError && defaultErrorId].filter(Boolean).join(' ') || undefined}
           aria-busy={savingDefault || undefined}
           title={summary}
           // `focus-visible:rounded-*` restores the other pair of corners while
