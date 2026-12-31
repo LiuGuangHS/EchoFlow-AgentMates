@@ -159,6 +159,10 @@ When the workspace is ready, the panel’s gear opens **General**. Tap **本机�
 4. Approval alerts open the app to recheck the device, chat, and pending request. For tools, use the available allow or deny buttons. For questions and plans, tap **查看并处理** (View and respond) to answer or review the plan in the chat.
 :::
 
+When scheduling a task on a paired computer, choose **不通知** (Off), **重要结果** (Important results), **每次结果** (Every result), or **仅失败** (Failures only) under **运行通知** (Run notifications). Each run linked to a chat can trigger its own alert. Failures include timeouts. Important results skip successful runs marked as silent. The phone also checks your completion and error preferences and quiet hours. Tap the notification to return to the chat.
+
+Set up Feishu and Telegram on the computer before choosing those channels. Tasks created on **This phone** are silent by default. Open the task details to check recent runs.
+
 ### Set up a local model in the older task panel
 
 These steps apply to Android standalone development builds that open directly on the task panel.
