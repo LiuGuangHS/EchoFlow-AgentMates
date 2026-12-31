@@ -104,7 +104,8 @@ export async function sha512File(filePath: string) {
 
 export function findAppBuilder() {
   const modulePath = 'node_modules/app-builder-lib/out/targets/blockmap/blockmap.js'
-  return [resolve(import.meta.dir, '../desktop', modulePath), resolve(import.meta.dir, '..', modulePath)].find(existsSync)
+  // Recovery can run with only root dependencies and a linked scripts directory.
+  return [resolve('desktop', modulePath), resolve(modulePath)].find(existsSync)
 }
 
 export async function generateBlockmap(artifactPath: string, outputPath: string) {

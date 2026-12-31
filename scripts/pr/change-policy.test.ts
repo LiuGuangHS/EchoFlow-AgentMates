@@ -632,6 +632,11 @@ describe('evaluateChangePolicy', () => {
     expect(evaluateChangePolicy(['desktop/src/pages/Settings.tsx']).checks.policy).toBe(false)
   })
 
+  test('checks workflow lint configuration in the policy lane alone', () => {
+    const { checks } = evaluateChangePolicy(['.github/actionlint.yaml'])
+    expect(Object.entries(checks).filter(([, enabled]) => enabled)).toEqual([['policy', true]])
+  })
+
   test('keeps quality ownership and contributor contracts on the policy lane', () => {
     const result = evaluateChangePolicy([
       '.github/CODEOWNERS',

@@ -460,6 +460,7 @@ const policyExactPaths = new Set([
   nativePatchNotes,
   '.agents/workflows/issue-router.md',
   '.easignore',
+  '.github/actionlint.yaml',
   '.github/CODEOWNERS',
   '.github/copilot-instructions.md',
   '.github/pull_request_template.md',

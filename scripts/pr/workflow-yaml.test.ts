@@ -9,6 +9,28 @@ const workflowDir = '.github/workflows'
 const files = readdirSync(workflowDir).filter(name => name.endsWith('.yml') || name.endsWith('.yaml'))
 
 describe('workflow YAML', () => {
+  // actionlint 1.7.12 does not parse concurrency.queue. Check every occurrence
+  // in the two workflows covered by the path-specific compatibility rule.
+  test.each([
+    ['release-desktop.yml', ['workflow', 'publish-release']],
+    ['release-please.yml', ['resolve-release', 'desktop-repair', 'promote-release']],
+  ] as const)('%s serializes release writes without dropping pending releases', (file, expected) => {
+    const workflow = parse(readFileSync(join(workflowDir, file), 'utf8'))
+    const queued: string[] = []
+    for (const name of ['workflow', ...Object.keys(workflow.jobs)]) {
+      const owner = name === 'workflow' ? workflow : workflow.jobs[name]
+      const settings = owner.concurrency
+      if (settings?.queue === undefined) continue
+      queued.push(name)
+      expect(settings, name).toEqual({
+        group: name === 'workflow' ? 'release-desktop-${{ github.ref }}' : 'desktop-release-mutation',
+        queue: 'max',
+        'cancel-in-progress': false,
+      })
+    }
+    expect(queued.sort()).toEqual([...expected].sort())
+  })
+
   test('label runs validate the coverage flag from metadata without running the technical gate', () => {
     const { jobs } = parse(readFileSync(`${workflowDir}/pr-quality.yml`, 'utf8'))
     const plan = jobs['scope-plan']
