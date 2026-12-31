@@ -7,9 +7,30 @@ order: 12
 
 # EchoFlow AgentMates 产品功能差距与验收
 
-2026-12-29 以 `origin/main` `288a315ada18d216250b4e3f14cd31e6f895d4e8` 为开发基线，较交接 `7463aee69` 多 10 次提交。[公开版 v0.8.0](https://github.com/LiuGuangHS/EchoFlow-AgentMates/releases/tag/v0.8.0) 对应 `ccbbca5c8`。桌面 v0.8.1 与移动 0.1.8 处于准备阶段。
-
 ## 当前开发清单
+
+2026-12-31 按本地基线 `24bf13e6d` 回查。`505f5e600` 保留的 22 项中，原 E「已完成计划的未发提醒恢复」已有按收件人恢复的入口。第二稿（基线 `79abe6bf8`）增加「后台记忆保存和结果提示」「关闭通知与更换主机」，共 24 项（C 18、D 5、G 1）。增量稿（基线 `c82aea881`）再加 15 项，共 39 项（C 36、E 2、G 1）。后续已补齐两项 E（#2238 图片链接、#2298 身份提示）。#2273 已在四档宽度复验输入区，#2267 已补两组新建页回归。候选环境和复验结果见[验收记录](backlog-delivery.md#增量回查)。
+
+下表沿用 39 项增量稿的行序。原清单 #1～#50、实施任务 T1～T49 和参照项目的问题号各自保留编号。
+
+| 行序 | 当前入口与行为 | 在库回归或专项归属 |
+| --- | --- | --- |
+| 1、25 | #2238 [MCP 工具结果](../../desktop/src/components/chat/ToolResultImages.tsx)和独立历史仅对成功结果提供外链预览。用户确认后无凭据读取合规 HTTPS 图片，与内嵌图片共用 6 张、单张 8 MiB、合计 24 MiB 上限。手机工作区和公开访问禁用外链加载。失败正文按调用保留。 | `ToolResultBlock.images.test.tsx`、`mcpImages.test.ts`、`client.progress.test.ts` |
+| 2、3 | #2298 [服务商设置](../../desktop/src/pages/settings/ProviderSettings.tsx)允许自选的 Anthropic 兼容、Chat 或 Responses 服务商显式省略客户端身份提示（`requestCompatibility.omitClientIdentity`）。主请求和辅助请求按[实际模型路由](../../src/utils/model/providers.ts)判断，默认、官方账号和不支持的协议保留前缀。并发保存和远程导入在写入前重查授权与目标。 | `ProviderSettings.test.tsx`、`providerRequestCompatibility.test.ts`、`claudeRequestIdentity.test.ts`、`providers.test.ts` |
+| 4、7、11、17、22 | T18 回滚复核文件和历史，等待旧 CLI 排空，恢复行保留原附件与引用。跨主机迟到结果失效。#2290 分叉只在来源标签的同一次访问中打开。T17 侧聊按创建时的副本发首问。T1 过期引用提示用 `@` 重选。 | `sessions.rewind.test.ts`、`useUserMessageEditResend.test.tsx`、`MessageList.test.tsx`、`side-chat.test.ts`、`sessionReferencesPersistence.test.ts` |
+| 5、6、26 | #40 项目记忆按物理根和检出身份隔离，旧笔记可[手动恢复](../../src/commands/memory/recovery.tsx)。关闭提取或整理会中止旧任务，快速重开也不能继续写入。时间线逐文件显示已确认的保存和失败。 | `memorySettings.test.tsx`、`extractMemories.test.ts`、`autoDream.test.ts`、`ToolCallGroup.test.tsx` |
+| 8、27、28、34、35 | #2287 回切沿用已确认模型。#2300 有明确路由组窗口时优先按组计算占用，按响应模型计费。#38 按请求归并用量，分列缓存命中和写入，区分实报、估算、未知和零金额，按币种展示。分享图默认隐藏费用。 | `sessionRuntimeNavigation.test.ts`、`modelContextWindows.test.ts`、`requestUsage.test.ts`、`shareImage.test.ts`。真实余额、账单和网关窗口归账号与服务商专项。 |
+| 9、20、24、30 | #7 / T9 技能先分页预览目录，再读取所选内容。安装版本和来源按作者、实例及内容核对。T10 远程新增 MCP 可在原进程、原授权及 15 分钟窗口内核对版本后撤销。 | `Market.ownership.test.tsx`、`SkillList.test.tsx`、`remoteHostManager.test.ts`、`remoteHostMcpSync.test.ts` |
+| 10、12、13 | T41 钉钉按绑定和有序回合恢复未提交正文。飞书换回合时结束旧卡。QQ 流式回复丢回执时保留原目标，结果未知的正文由用户回查。 | `dingtalk-runtime.test.ts`、`feishu-runtime.test.ts`、`platform-runtime.test.ts`。各平台实收归 IM 专项。 |
+| 14、36、37 | 降低标签上限和 #2274 关闭空闲标签均逐项复核活动、草稿及依赖。#2267 方向键翻阅默认开启，关闭时取消未完成的历史读取。 | `sessionTabLimit.test.ts`、`TabBar.test.tsx`、`useComposerDraftActions.test.tsx`。新建页回归见[验收记录](backlog-delivery.md#增量回查)。 |
+| 15、23、39 | #2259 大历史按预算投影，#2279 定位工作目录时核对文件身份和尾记录。后台输出分页遇历史替换返回 `409 HISTORY_CHANGED`。 | `sessions.checkpointBudget.test.ts`、`sessionService.metadata.test.ts`、`background-task-output-route.test.ts` |
+| 16 | #2294 交互终端、无头 CLI 和 SDK 按当前连接替换工具目录。刷新失败保留旧值，有效空列表清除旧工具，同名替换同步更新搜索和模型请求。 | `client.initialToolUpdates.test.tsx`、`headlessMcp.test.ts`、`print.mcpReconnect.test.ts`、`print.mcpToolUpdates.test.ts` |
+| 18、19、21、29 | 计划历史按受理快照还原，只补确定未提交的提醒。#2286 自动计划按观察到的忙碌时间顺延，手动忙碌仍拒绝。桌面关闭通知或换连接时作废待发请求，旧连接的通知点击失效。 | `scheduledTaskRuntime.test.ts`、`cronScheduler.ownership.test.ts`、`useScheduledTaskDesktopNotifications.test.tsx`、`desktopNotifications.test.ts` |
+| 31、32、33、38 | #2288 远程文件菜单仅复制已确认路径。#2277 失焦滚动交给浏览器。#2269 仅 macOS 单目录选择允许创建目录。#2273 已联验模型、附件、权限菜单和模拟录音。 | `AssistantMessage.filepaths.test.tsx`、`TerminalSettings.test.tsx`、`dialogs.test.ts`、`ComposerToolbar.test.tsx`。窄屏回归见 `EmptySession.test.tsx`，实机录音归桌面与移动专项。 |
+
+## 2026-12-29 开发清单与分工快照
+
+2026-12-29 以 `origin/main` `288a315ada18d216250b4e3f14cd31e6f895d4e8` 为开发基线，较交接 `7463aee69` 多 10 次提交。[公开版 v0.8.0](https://github.com/LiuGuangHS/EchoFlow-AgentMates/releases/tag/v0.8.0) 对应 `ccbbca5c8`。桌面 v0.8.1 与移动 0.1.8 处于准备阶段。
 
 按一次用户操作及其恢复结果去重。A 已入主线且表述范围内的行为通过验证，B 已有实现但缺指定环境验收，C 本地已实现待集成，D 部分实现，E 确认缺失，F 产品不采用，G 其他对话负责。以下 22 项中 C 有 11 项，D 有 10 项，E 有 1 项。尚需开发 11 项，含 10 项增强和 1 项新增恢复能力。市场同名作者的本地卸载和远端核对共用一项，连接切换的扩展验证也只计一项。
 
@@ -57,7 +78,7 @@ order: 12
 | 模型、服务商与用量 | A。预设、模型能力、键盘选择、额度切换、请求去重已走协议和设置入口。见 `provider-presets.test.ts`、`providerQuota.test.ts`、`usageAccounting.test.ts`。 | B。实际余额与账单需对应厂商账号及额度授权。官方登录与 SiHub 属账号专项。 |
 | 聊天、附件、历史 | A。普通附件、消息恢复及编辑入口可达。回滚和大历史边界见开发清单。 | B。真实模型的附件能力依赖所选驱动和模型。 |
 | 会话协作、侧聊与 Fork | A。引用只读，普通侧聊可追加，工具结果和旧 progress 链有回归。见 `sessionCollaborationService.test.ts`、`sessionBranching.test.ts`。 | 分叉和首问分别按用户操作验收。 |
-| 团队、子任务与工作流 | A。连续交办、审批、停止后恢复、普通工作流已验证。G。父子同提示的嵌套工作流冷恢复会串结果并重跑，`ts-quality` 已在改共享顺序和快照传递。 | G。交由该线用同名与异名任务验证旧日志、重启、并行完成；单独记录这一项，不计产品线待开发。 |
+| 团队、子任务与工作流 | A。连续交办、审批、停止后恢复、普通工作流已验证。原 G 项中父子同提示的冷恢复已按执行尝试隔离，见 `e1a625a49` 和[嵌套恢复回归](../../src/tools/WorkflowTool/launchWorkflow.owner.test.ts)。 | 归属不明的旧日志停止恢复，避免串用结果或重跑。#2299 队长请求失败与主动停止分别见 `team-power-activity.test.ts`。 |
 | 计划、后台、通知 | A。已受理一次性任务在中断后只投递一次，见 G47.10。 | B。平台实际收到提醒需 IM 账号。终态提醒与计划改绑见开发清单。 |
 | 项目、Git、工作树、PR、CI 与文件 | A。分组、检查详情和迟到结果失效可达。回滚需另验文件内容。 | B。远端真实工作流结果取决于目标仓库授权与运行。 |
 | 浏览器与电脑操作 | A。内置及系统切换、撤权、释放、全局授权和投递未知的桥接回归通过。 | B。真实键鼠、系统权限与窗口恢复需 macOS、Windows。 |
@@ -67,9 +88,9 @@ order: 12
 | 手机独立工作区、配对、审批与 H5 | A。配对协议、H5 操作、移动审批、首稿及换址信号经过隔离验证。 | G。Android 独立运行时与移动发版属移动专项。B。系统杀进程后的通知、弱网换址和安装需 Android 真机。 |
 | 记忆、搜索、索引和数据恢复 | A。索引恢复、内容搜索与记忆文件冲突检查已验证。 | 目录碰撞与首次定位分别按正确性、性能处理。 |
 | 桌面设置、主题与交互 | A。主题编辑、多窗口草稿、设置终端已有定向验证。 | G。整体视觉、组件体系由桌面专项负责。窄行、终端滚动和窗口高度见增量审查。 |
-| 安装、升级与兼容 | A。CLI 安装失败保护已入主线。 | B。#45 Windows ARM64 升级恢复与 #46 六目标正式升级为 2 项验收，需对应系统和签名制品，由发版专项负责。 |
+| 安装、升级与兼容 | A。CLI 安装失败保护已入主线。 | B。#45 Windows ARM64 升级恢复与 #46 六目标正式升级为 2 项验收，发版专项核对同批制品、实际签名模式及原生结果。 |
 
-安装升级共 2 项 B，其他环境边界详见上表，已验的模拟协议与原生设备分开签收。独立专项的嵌套工作流恢复与授权回调归 G。工程治理、类型与 CI 归质量专项，164 条架构工作分解归运行时专项。产品规则共 4 条，F 指规则明确排除的行为。原 T1～T49、F01～F06 沿用[开发与验收记录](backlog-delivery.md)。G47.1～10 的六个提交 `12da1a3b3`、`d3a698ae7`、`2df3e42bf`、`a44ee2285`、`3bbf94b56`、`4be369934` 均为基线祖先，逐项范围见[项目交接](project-handoff.md)。
+安装升级共 2 项 B，其他环境边界详见上表。授权回调归账号专项，工程治理、类型与 CI 归质量专项，164 条架构工作分解归运行时专项。产品规则共 4 条，F 指规则明确排除的行为。原 T1～T49、F01～F06 沿用[开发与验收记录](backlog-delivery.md)。G47.1～10 的六个提交 `12da1a3b3`、`d3a698ae7`、`2df3e42bf`、`a44ee2285`、`3bbf94b56`、`4be369934` 均为基线祖先，逐项范围见[项目交接](project-handoff.md)。
 
 ## 参照项目增量
 
@@ -85,14 +106,14 @@ order: 12
 | [#2287](https://github.com/NanmiCoder/cc-haha/pull/2287) `41e3f2ef` 侧栏回切 | 已重现确认后的旧配置出站。 |
 | [#2288](https://github.com/NanmiCoder/cc-haha/pull/2288) `877daa50` 文件右键操作 | 对应无预览格式定位和复制。 |
 | [#2279](https://github.com/NanmiCoder/cc-haha/issues/2279) `4d8109e3` 索引已命中仍扫描 | 对应工作目录定位。 |
-| [#2282](https://github.com/NanmiCoder/cc-haha/pull/2282) `7b9393fe`、[#2297](https://github.com/NanmiCoder/cc-haha/pull/2297) `e40803ca` 本机双栈与关闭回调 | G。账号与类型专项正在修改 `auth-code-listener.ts`。核对 IPv4、IPv6、取消后重开、重复回调及释放端口。 |
+| [#2282](https://github.com/NanmiCoder/cc-haha/pull/2282) `7b9393fe`、[#2297](https://github.com/NanmiCoder/cc-haha/pull/2297) `e40803ca` 本机双栈与关闭回调 | G。`24bf13e6d` 的 `wireHeaders.test.ts` 覆盖指定 IPv4 的重复回调。`50b8a8b95` 已验证 `localhost` 双栈、单栈、重复回调及取消重开。真实系统浏览器和在线授权另验。 |
 | [#2294](https://github.com/NanmiCoder/cc-haha/issues/2294) `2df19724` 动态工具目录 | 对应 MCP 继续对话，实测通知和手动重连两条路径。 |
 | [#2290](https://github.com/NanmiCoder/cc-haha/issues/2290) `0f804e01` 历史分叉 | 对应指定消息分叉，另验隐藏尾记录、缺失父节点与旧记录。 |
 | [#2295](https://github.com/NanmiCoder/cc-haha/pull/2295) `69e5ea75` 目标评估超时 | A。现有 `/goal` 45 秒总预算、保留目标、停止与替换释放均有回归。只在能证明评估可单独重试时考虑重试。 |
 
 ## 原始 50 项的历史范围
 
-截至开发基线，#1～44 均有可达入口。按各条的主要验收范围，A 有 30 项、B 有 8 项、D 有 4 项、G 有 2 项。这个表用于回查历史需求，交叉缺口只在上面的开发清单计一次。具体场景与原始拆分见[历史实施清单](backlog-implementation-plan.md)和[验收记录](backlog-delivery.md)。
+截至 `288a315ad`，#1～44 均有可达入口。下表保留当时的 A 30 项、B 8 项、D 4 项、G 2 项。四项 D（#7、#21、#22、#38）的后续实现和 #40 的项目隔离增强见[当前开发清单](#当前开发清单)。原 G 项 #24 见[入口复核与专项归属](#入口复核与专项归属)，#42 仍归移动专项。原始拆分见[历史实施清单](backlog-implementation-plan.md)和[验收记录](backlog-delivery.md)。
 
 | 原编号 | 用户能力与入口 | 状态 | 已有证据与范围 |
 | --- | --- | --- | --- |
@@ -143,7 +164,7 @@ order: 12
 
 ### 安装与升级验收
 
-- **#45 Windows ARM64** 属 B。发版专项用对应硬件、旧版数据和签名制品核对原生安装、升级与失败恢复。
+- **#45 Windows ARM64** 属 B。发版专项用对应硬件、旧版数据和同批签名制品核对普通用户原生安装、升级与失败恢复。签名要求与本版说明的差异见[专项分工](backlog-delivery.md#待专项验收)。
 - **#46 六平台升级** 属 B。发版专项按 Windows、macOS、Linux 两种架构验证全新安装、旧版升级、数据保留和正式更新源。见[升级准备](backlog-delivery.md#t28准备-windows-升级测试)。
 
 ### 已确定的四条产品规则

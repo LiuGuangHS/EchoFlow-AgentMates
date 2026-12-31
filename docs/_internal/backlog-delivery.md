@@ -9,6 +9,29 @@ order: 14
 
 本文保留 EchoFlow AgentMates `ccbbca5c8` 起各批候选的验收记录，需求参照 cc-haha v0.9.6（`34e79af4`）及主线 `849dd388`。编号沿用[实施清单](backlog-implementation-plan.md)。接手时按[当前产品差距与验收](unimplemented-features-backlog.md)核对主线与待开发项。
 
+## 增量回查
+
+2026-12-29 至 30 日的先行验证及增量候选 `5705d5494`、`c7a5e071f` 使用临时用户目录、假凭据、模拟平台和本机回环。原样本包括四进程新增 15 项并编辑 1 项后冷读 16 项、35 个 512 KiB 技能分两页只传所选一项、35,697,037 字节历史取齐 70 条。原分叉导航 10 例、桌面通知 119 例各有筛选范围。按[增量清单](unimplemented-features-backlog.md#当前开发清单)定位现行回归，各批计数有重叠。
+
+2026-12-31 在 `24bf13e6d` 隔网选检，随后补测新建会话及 `50b8a8b95` 的登录回调，使用临时用户和配置目录、假服务商及模拟回执。桌面用单 worker Vitest，其他用 Bun 单文件筛选。
+
+| 操作 | 复现条件与本次结果 |
+| --- | --- |
+| #2238、#2298 | [工具历史](../../desktop/src/components/chat/ToolResultBlock.images.test.tsx)与[图片提取及请求](../../desktop/src/lib/mcpImages.test.ts)共 20 例通过。确认前零请求，模拟失败后保留原文并可重试。[服务商表单](../../desktop/src/pages/settings/ProviderSettings.test.tsx) 7 例、[配置与路由](../../src/server/services/providerRequestCompatibility.test.ts) 5 例通过，含切换、清空、官方入口和混合协议。主辅请求、并发及回退的回环用例在 `claudeRequestIdentity.test.ts`。 |
+| #2290、定时通知 | `08e62f031` 的[分叉导航](../../desktop/src/components/chat/MessageList.test.tsx) 6 例通过。切走、同毫秒切回或关闭来源后只收录一次，停留才打开并连接。`df35a7035` 的[通知归属](../../desktop/src/lib/desktopNotifications.test.ts)选检 2 例通过。两主机复用运行和会话 ID 时，旧 ID、`extra`、嵌套序列化目标均失效，当前点击导航一次。 |
+| 计划提醒、#24 | [计划回执](../../src/server/services/scheduledTaskRuntime.test.ts) 3 例通过，含日志失败后重启两次、分收件人恢复、应答丢失及未知回执保护。[工作流恢复](../../src/tools/WorkflowTool/launchWorkflow.owner.test.ts) 3 例通过，父子同提示各取自己的结果，无法确认归属时停止。 |
+| #2267 | [输入逻辑](../../desktop/src/components/chat/useComposerDraftActions.test.tsx) 6 例通过。[新建页](../../desktop/src/pages/EmptySession.test.tsx)两组回归已补齐。关闭后上下键零读取、首发只记一次。A 的读取未完成时切 B 取消旧读，关闭翻阅恢复 B 草稿，A 迟到仍保留 B 草稿。 |
+| #2273 | Chromium 用真实页面和模拟录音、会话服务验证 400、529、530、580 px。400 px 权限菜单五项可点，Esc 恢复焦点。长分支、取消录音和首发切换后附件按钮可点宽度 28 px，录音按钮各 32 px，横向溢出为零。 |
+| #2282、#2297 | [回环专测](../../src/services/oauth/wireHeaders.test.ts) 21 项通过，覆盖双栈同端口、单栈回退、冲突、重复回调和取消重开。[CLI 登录](../../src/services/openaiAuth/storage.test.ts)验证旧回执无法覆盖新一轮登录。 |
+| #2268、T28 | [手机表格列宽](../../mobile/src/ui/chat/markdown.test.ts) 6 例通过，列宽下限为 72。[升级夹具](../../scripts/quality-gate/package-smoke/upgrade.test.ts) 3 例通过，覆盖上版选择、六目标摘要与报告归属。[冻结回执](../../scripts/pr/windows-installer-upgrade.test.ts) 3 例通过，覆盖残缺标记、缺少对照表及提交不符。 |
+
+### 待专项验收
+
+- **桌面与宿主**　#2273 实机核对麦克风权限与录音。#2269 用图形会话验证 Mac 新建目录、取消与多选。#2277 窗口还原、跨屏缩放和单实例唤起需 Windows 安装版，失效通知应保持原窗口焦点。
+- **账号与服务商**　#2282 / #2297 仍需跨平台系统浏览器验证。T8 远程登录、T44 真实授权撤销、平台实收与账单需各自授权。PV-2 四协议普通、流式、工具续轮和取消沿用服务商专项，身份开关选检仅覆盖表单及路由。
+- **移动**　#14 / T14、#42 / T22、#43 / T40 分别核对 Android 杀进程后换址通知只确认一次、配对后切换失败可重选且旧稿不重发、匹配制品的断点续传与安装重开。#2268 真机核五列中英文和长单元格横滑至末列、纵向滚动。
+- **发版**　桌面清单为 `0.9.0`，移动清单为 `0.1.8`。[v0.9.0 说明](../../release-notes/v0.9.0.md)列 Windows 和 macOS 未签名、Mac 手动更新，手机单独发版，配对版沿用 v0.8.0 附件中的 Android 0.1.7。#45 原要求的 Windows ARM64 签名制品验收仍待发版负责人确认。#46 按实际签名模式、冻结的上版和同批六份升级报告验收安装、中断恢复、重启、数据保留及正式更新源。公开交付以对应发布回执和附件为准。
+
 ## 第一批补齐（基于本地候选 `701bf1e4c`）
 
 | 编号 | 用户入口与行为 | 验收边界 |
@@ -85,7 +108,7 @@ order: 14
 
 由维护者独立确认同一候选的发布回执和上一正式版来源。0.7.7 的原版包还必须匹配 `scripts/quality-gate/package-smoke/previous.ts` 固定的对应架构摘要。原生升级保留原数据目录，核对旧卸载程序、升级后启动、重启及卸载后的数据。在一次性原生 Windows 测试机上，用普通用户准备目录 `DIR`：
 
-1. 放入 `desktop-release-receipt.json`、`release-assets/`、`update-metadata-standard/` 和上一正式版的 `evidence/previous.json`。后者包含正式标签、草稿和预发布标记、资产名称、上传状态及摘要。
+1. 放入 `desktop-release-receipt.json`、`release-assets/`、`update-metadata-standard/` 和上一正式版的 `evidence/previous.json`。后者包含正式标签、草稿和预发布标记、资产名称、上传状态及摘要。冻结上版时还须取同一回执包的 `evidence/comparison.json`，由[校验器](../../desktop/scripts/verify-desktop-upgrade.ts)核对候选、上版和覆盖率基线。仅有部分冻结字段的回执会被拒绝。
 2. 分别在 `windows-<架构>-inputs/` 和 `windows-<架构>-previous/` 放入该架构的新、旧安装包各一份，保留原文件名。不要把测试输出写入发布资产目录。
 3. 在仓库根目录运行 `bun --no-env-file desktop/scripts/verify-desktop-upgrade.ts --bundle DIR --version 新版本 --sha 候选完整提交 --macos signed --phase windows-inputs --previous 旧版本 --arch x64`。按实际情况使用 `unsigned` 或 `arm64`，版本不带 v。校验失败时重新准备材料，不继续安装。
 4. 输出的 `parameters` 对应 `desktop/scripts/windows-installer-smoke.ps1` 的具名参数。仅在符合脚本要求的临时 CI 环境单独执行，保留原新装检查。重试请使用干净的暂存目录。离线参数核对不执行安装、不证明来源可信，也不替代实机报告。
