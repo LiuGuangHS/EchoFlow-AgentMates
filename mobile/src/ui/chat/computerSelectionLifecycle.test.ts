@@ -4100,9 +4100,17 @@ test('resync with a stale target, switched client or failed socket leaves the ed
       assert.equal(writes.length, 1)
       assert.equal(sends.length, scenario === 'offline' ? 1 : 0)
       if (scenario !== 'cancel') {
-        assert.equal(editor().visible, true)
+        assert.equal(editor().visible, true, scenario)
         assert.equal(editor().value, 'replacement')
         assert.ok(editor().error)
+      }
+      if (scenario === 'switched') {
+        assert.equal(editor().disabled, true)
+        editor().onConfirm()
+        await flushEffects()
+        assert.equal(writes.length, 1)
+        assert.equal(sends.length, 0)
+        assert.equal(editor().value, 'replacement')
       }
       checkDraft()
     `, 'android')
