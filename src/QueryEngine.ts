@@ -19,6 +19,7 @@ import { isGoalLocalCommandOutputContent } from './goals/goalState.js'
 import type {
   PermissionMode,
   SDKCompactBoundaryMessage,
+  SDKLocalCommandOutputMessage,
   SDKMessage,
   SDKPermissionDenial,
   SDKResultMessage,
@@ -83,7 +84,7 @@ import { SKILL_TOOL_NAME } from './tools/SkillTool/constants.js'
 
 import { SYNTHETIC_OUTPUT_TOOL_NAME } from './tools/SyntheticOutputTool/SyntheticOutputTool.js'
 
-import type { Message, MessageOrigin } from './types/message.js'
+import type { Message, MessageOrigin, SystemLocalCommandMessage } from './types/message.js'
 
 import { isUserStartedCommand, type OrphanedPermission, type PromptSegment } from './types/textInputTypes.js'
 
@@ -1561,11 +1562,11 @@ function* localGoalCommandOutputMessages(
   }
 }
 
-function toSDKLocalCommandOutputMessage(message: Message): SDKMessage {
+function toSDKLocalCommandOutputMessage(message: SystemLocalCommandMessage): SDKLocalCommandOutputMessage {
   return {
     type: 'system',
     subtype: 'local_command_output',
-    content: message.type === 'system' ? stripAnsi(message.content) : '',
+    content: stripAnsi(message.content),
     uuid: message.uuid,
     session_id: getSessionId(),
   }

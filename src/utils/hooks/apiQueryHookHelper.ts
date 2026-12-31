@@ -1,7 +1,7 @@
 import { randomUUID } from 'crypto'
 import type { QuerySource } from '../../constants/querySource.js'
 import { queryModelWithoutStreaming } from '../../services/api/claude.js'
-import type { Message } from '../../types/message.js'
+import type { AssistantMessage, Message } from '../../types/message.js'
 import { createAbortController } from '../../utils/abortController.js'
 import { logError } from '../../utils/log.js'
 import { toError } from '../errors.js'
@@ -42,7 +42,7 @@ export type ApiQueryResult<TResult> =
       type: 'success'
       queryName: string
       result: TResult
-      messageId: string
+      messageId: AssistantMessage['message']['id']
       model: string
       uuid: string
     }

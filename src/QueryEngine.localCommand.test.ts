@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createSandboxedTestEnvironment } from '../scripts/pr/test-environment.js'
+import type { SystemLocalCommandMessage } from './types/message.js'
 
 const home = mkdtempSync(join(tmpdir(), 'query-local-command-'))
 const originalEnv = { ...process.env }
@@ -16,19 +17,21 @@ const originals = {
   context: { ...await import('./utils/queryContext.js') },
 }
 let inputOptions: any
+let commandMessages: SystemLocalCommandMessage[] = []
 mock.module('./utils/queryContext.js', () => ({ ...originals.context,
   fetchSystemPromptParts: async () => ({ defaultSystemPrompt: [], userContext: {}, systemContext: {} }),
 }))
 mock.module('./utils/processUserInput/processUserInput.js', () => ({ ...originals.input,
   processUserInput: async (options: any) => {
     inputOptions = options
-    return { messages: [], shouldQuery: false, allowedTools: [] }
+    return { messages: commandMessages, shouldQuery: false, allowedTools: [] }
   },
 }))
 mock.module('./utils/sessionStorage.js', () => ({ ...originals.storage,
   recordTranscript: async () => {}, flushSessionStorage: async () => {},
 }))
 const { QueryEngine } = await import('./QueryEngine.js')
+const { createCommandInputMessage, formatCommandInputTags } = await import('./utils/messages.js')
 const { getDefaultAppState } = await import('./state/AppStateStore.js')
 const { createSessionMessageInbox, sessionMessageUuid } = await import('./utils/sessionMessageInbox.js')
 
@@ -36,6 +39,7 @@ function engine() {
   let state = getDefaultAppState()
   return new QueryEngine({ cwd: home, tools: [], commands: [
     { name: 'compact', type: 'local', description: 'Fixture compact' },
+    { name: 'goal', type: 'local', description: 'Fixture goal' },
     { name: 'secret', type: 'local', description: 'Fixture sensitive command', isSensitive: true },
     { name: 'review', type: 'prompt', description: 'Fixture skill' },
   ] as any, mcpClients: [], agents: [], readFileCache: new Map() as any,
@@ -45,7 +49,10 @@ function engine() {
   })
 }
 
-beforeEach(() => { inputOptions = undefined })
+beforeEach(() => {
+  inputOptions = undefined
+  commandMessages = []
+})
 afterAll(() => {
   mock.module('./utils/processUserInput/processUserInput.js', () => originals.input)
   mock.module('./utils/sessionStorage.js', () => originals.storage)
@@ -55,6 +62,24 @@ afterAll(() => {
   if (previousMacro === undefined) delete (globalThis as any).MACRO
   else (globalThis as any).MACRO = previousMacro
   rmSync(home, { recursive: true, force: true })
+})
+
+test('goal output keeps its system frame while ordinary local output stays an assistant message', async () => {
+  const goal = createCommandInputMessage('<local-command-stdout>\x1b[32mGoal set\x1b[0m</local-command-stdout>')
+  const ordinary = createCommandInputMessage('<local-command-stderr>\x1b[31mCompact failed\x1b[0m</local-command-stderr>')
+  commandMessages = [
+    createCommandInputMessage(formatCommandInputTags('goal', 'finish')),
+    goal,
+    createCommandInputMessage(formatCommandInputTags('compact', '')),
+    ordinary,
+  ]
+  const frames = await Array.fromAsync(engine().submitMessage('/goal finish'))
+  expect(frames.filter(frame => frame.type === 'system' && frame.subtype === 'local_command_output')).toMatchObject([
+    { uuid: goal.uuid, content: '<local-command-stdout>Goal set</local-command-stdout>' },
+  ])
+  expect(frames.filter(frame => frame.type === 'assistant')).toMatchObject([
+    { uuid: ordinary.uuid, message: { content: [{ type: 'text', text: 'Compact failed' }] } },
+  ])
 })
 
 test.each([

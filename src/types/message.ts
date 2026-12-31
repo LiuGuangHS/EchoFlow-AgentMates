@@ -185,7 +185,7 @@ export type CompactMetadata = {
 export type SystemCompactBoundaryMessage = SystemEntry<'compact_boundary'> & {
   content: string
   compactMetadata: CompactMetadata
-  logicalParentUuid?: UUID
+  logicalParentUuid?: UUID | null
 }
 
 export type SystemMicrocompactBoundaryMessage = SystemEntry<'microcompact_boundary'> & {
@@ -263,7 +263,7 @@ export type GroupedToolUseMessage = Omit<MessageBase, 'uuid'> & {
   type: 'grouped_tool_use'
   uuid: `grouped-${UUID}`
   toolName: string
-  messageId: string
+  messageId: AssistantPayload['id']
   messages: NormalizedAssistantMessage<BetaToolUseBlock>[]
   results: NormalizedUserMessage[]
   displayMessage: NormalizedAssistantMessage
