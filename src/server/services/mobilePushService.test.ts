@@ -286,6 +286,22 @@ test('saved registrations keep metadata checks without requiring the original de
   expect(migrateMobilePushStore({ ...saved, registrations }).registrations).toEqual([activity])
 })
 
+test.each(['decisions', 'completed', 'errors'])('new and stored registrations require a boolean %s preference', key => {
+  const f = fixture()
+  const original = input()
+  f.service.register(original, {})
+  const file = path.join(f.directory, 'mobile-push.json')
+  const bytes = readFileSync(file, 'utf8')
+  const saved = JSON.parse(bytes)
+  const preferences = { ...original.preferences, [key]: 'false' }
+  expect(validatePushInput({ ...original, preferences })).toBe(false)
+  const invalid = { ...saved.registrations[0], id: 'invalid', preferences }
+  const mixed = { ...saved, registrations: [invalid, ...saved.registrations] }
+  const originalRecords = structuredClone(mixed)
+  expect(migrateMobilePushStore(mixed)).toEqual(saved)
+  expect(mixed).toEqual(originalRecords)
+})
+
 test('registration rejects client ownership, malformed preferences and invalid time zones', () => {
   expect(validatePushInput(input())).toBe(true)
   for (const value of [input({ timeZone: 'not-a-zone' }), { ...input(), owner: 'remote:someone' }, { ...input(), preferences: { decisions: true } }, input({ token: '../secret' }), input({ kind: 'liveActivity', platform: 'android' }), { ...input(), quietHours: { enabled: true, start: '24:00', end: '08:00' } }]) expect(validatePushInput(value)).toBe(false)
