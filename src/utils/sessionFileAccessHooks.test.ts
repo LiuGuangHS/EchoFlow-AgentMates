@@ -1,6 +1,7 @@
 import type { ToolUseBlock } from '@anthropic-ai/sdk/resources/index.mjs'
 import { feature } from 'bun:bundle'
 import { afterAll, afterEach, beforeAll, expect, spyOn, test } from 'bun:test'
+import { deepStrictEqual } from 'node:assert'
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, sep } from 'node:path'
@@ -144,7 +145,7 @@ test('session reads and searches distinguish summaries from transcripts and reda
       events.mockClear()
       expect(isMemoryFileAccess(tool, input)).toBe(event === 'tengu_session_memory_accessed')
       expect(await Array.fromAsync(executePostToolHooks(tool, 'search', input, {}, context))).toEqual([])
-      expect(events.mock.calls.filter(isAccessEvent)).toEqual(event ? [[event, { subagent_name: 'user-defined' }]] : [])
+      deepStrictEqual(events.mock.calls.filter(isAccessEvent), event ? [[event, { subagent_name: 'user-defined' }]] : [])
     }
   })
 })
@@ -177,7 +178,7 @@ test('personal memory writes, reads and edits complete independently of optional
   await run('Read', { file_path: file })
   await run('Edit', edit)
   expect(readFileSync(file, 'utf8')).toBe('Use the linter.')
-  expect(events.mock.calls.filter(isAccessEvent)).toEqual([
+  deepStrictEqual(events.mock.calls.filter(isAccessEvent), [
     ['tengu_memdir_accessed', { tool: 'Write' }],
     ['tengu_memdir_file_write', {}],
     ['tengu_memdir_accessed', { tool: 'Read' }],
